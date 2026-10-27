@@ -151,7 +151,7 @@ func TestInPlaceUpdateReadinessWithZeroTimeout(t *testing.T) {
 	defer logger.Destroy(false)
 	line := logger.Line(0)
 	require.NoError(t, md.waitForMachine(ctx, entry, fly.MachineStateStopped, line))
-	require.NoError(t, md.checkUpdatedMachine(ctx, previous, target, true, line, ios, &healthcheckResult{}))
+	require.NoError(t, md.checkUpdatedMachine(ctx, previous, target, true, previous.State, line, ios, &healthcheckResult{}))
 }
 
 // Ensure readiness owns the state-wait operation even when a Machine intentionally stays stopped.
@@ -319,7 +319,7 @@ func testUpdateMachineWChecksAcceptsPreservedStoppedUpdate(t *testing.T, strateg
 	}
 	line := statuslogger.Create(ctx, 1, false).Line(0)
 
-	require.NoError(t, md.updateMachineWChecks(ctx, oldMachine, newMachine, false, line, ios, &healthcheckResult{}, newMachine.ID))
+	require.NoError(t, md.updateMachineWChecks(ctx, oldMachine, newMachine, false, oldMachine.State, line, ios, &healthcheckResult{}, newMachine.ID))
 	assertReadinessSpan(t, recorder)
 	require.False(t, sawSkipLaunch.Load(), "observed outcome must not rewrite retry-stable launch intent")
 	require.True(t, sawMachineGet.Load())
