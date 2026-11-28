@@ -1,16 +1,17 @@
 package ssh
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
 	"math/rand"
 	"net"
 	"net/mail"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/ejcx/sshcert"
@@ -101,7 +102,14 @@ func runSSHIssue(ctx context.Context) (err error) {
 	case 0:
 		// neither
 	case 1:
-		// org only
+		// org only, unless --org or FLY_ORG already named it
+		if flag.GetOrg(ctx) != "" {
+			if _, err = mail.ParseAddress(args[0]); err == nil {
+				emails = args[0]
+			} else {
+				rootname = args[0]
+			}
+		}
 	case 2:
 		// org+email or org+path
 		if _, err = mail.ParseAddress(args[1]); err == nil {
@@ -152,12 +160,12 @@ func runSSHIssue(ctx context.Context) (err error) {
 			return err
 		}
 
-		fmt.Printf("Populated agent with cert:\n%s\n", icert.Certificate)
+		fmt.Fprintf(out, "Populated agent with cert:\n%s\n", icert.Certificate)
 
 		return nil
 	}
 
-	fmt.Printf(`
+	fmt.Fprintf(out, `
 !!!! WARNING: We're now prompting you to save an SSH private key and certificate       !!!!
 !!!! (the private key in "id_whatever" and the certificate in "id_whatever-cert.pub"). !!!!
 !!!! These SSH credentials are time-limited and handling them in files is clunky;      !!!!
@@ -166,11 +174,12 @@ func runSSHIssue(ctx context.Context) (err error) {
 `)
 
 	var (
-		pf *os.File
-		cf *os.File
+		pf      *os.File
+		cf      *os.File
+		existed bool
 	)
 
-	for pf == nil && cf == nil {
+	for pf == nil || cf == nil {
 		if rootname == "" {
 			message := "Path to store private key: "
 			if err := prompt.String(ctx, &rootname, message, "", true); err != nil {
@@ -183,16 +192,22 @@ func runSSHIssue(ctx context.Context) (err error) {
 			rootname = fmt.Sprintf("%s/.ssh/%s", os.Getenv("HOME"), rootname)
 		}
 
-		mode := os.O_WRONLY | os.O_TRUNC | os.O_CREATE
+		// Existing files are only truncated once both are open, so a failure
+		// to open either leaves them as they were.
+		mode := os.O_WRONLY | os.O_CREATE
+		existed = false
 		if !flag.GetBool(ctx, "overwrite") {
 			mode |= os.O_EXCL
 		} else if _, err = os.Stat(rootname); err == nil {
+			existed = true
 			if buf, err := os.ReadFile(rootname); err != nil {
 				fmt.Fprintf(out, "File exists, but we can't read it to make sure it's safe to overwrite: %s\n", err)
+				rootname = ""
 
 				continue
-			} else if !strings.Contains(string(buf), "fly.io" /* BUG(tqbf): do better */) {
+			} else if !isFlyPrivateKey(buf) {
 				fmt.Fprintf(out, "File exists, but isn't a fly.io ed25519 private key\n")
+				rootname = ""
 
 				continue
 			}
@@ -209,20 +224,121 @@ func runSSHIssue(ctx context.Context) (err error) {
 		cf, err = os.OpenFile(rootname+"-cert.pub", mode, 0o600)
 		if err != nil {
 			pf.Close()
-			fmt.Fprintf(out, "Can't open certificate file %s: %s", rootname+"-cert.pub", err)
+			pf = nil
+			if !existed {
+				os.Remove(rootname)
+			}
+			fmt.Fprintf(out, "Can't open certificate file %s: %s\n", rootname+"-cert.pub", err)
+			rootname = ""
 		}
 	}
 
-	io.WriteString(cf, icert.Certificate)
+	// The open files only reserve the paths. The contents are written to
+	// temporary files and renamed into place, so a failed write never leaves
+	// a truncated key behind.
+	pf.Close()
 	cf.Close()
 
-	buf := MarshalED25519PrivateKey(priv, "fly.io")
-	pf.Write(buf)
-	pf.Close()
+	if err := writeCredential(rootname, MarshalED25519PrivateKey(priv, flyKeyComment), []byte(icert.Certificate)); err != nil {
+		if !existed {
+			os.Remove(rootname)
+			os.Remove(rootname + "-cert.pub")
+		}
 
-	fmt.Printf("Wrote %d-hour SSH credential to %s, %s-cert.pub\n", hours, rootname, rootname)
+		return err
+	}
+
+	fmt.Fprintf(out, "Wrote %d-hour SSH credential to %s, %s-cert.pub\n", hours, rootname, rootname)
 
 	return nil
+}
+
+// flyKeyComment marks the private keys that fly ssh issue writes.
+const flyKeyComment = "fly.io"
+
+// isFlyPrivateKey reports whether buf is an unencrypted OpenSSH private key
+// with the comment that fly ssh issue gives the keys it writes.
+func isFlyPrivateKey(buf []byte) bool {
+	block, _ := pem.Decode(buf)
+	if block == nil || block.Type != "OPENSSH PRIVATE KEY" {
+		return false
+	}
+
+	data, ok := bytes.CutPrefix(block.Bytes, []byte("openssh-key-v1\x00"))
+	if !ok {
+		return false
+	}
+
+	var w struct {
+		CipherName   string
+		KdfName      string
+		KdfOpts      string
+		NumKeys      uint32
+		PubKey       []byte
+		PrivKeyBlock []byte
+	}
+	if err := ssh.Unmarshal(data, &w); err != nil || w.CipherName != "none" {
+		return false
+	}
+
+	var pk struct {
+		Check1  uint32
+		Check2  uint32
+		Keytype string
+		Pub     []byte
+		Priv    []byte
+		Comment string
+		Pad     []byte `ssh:"rest"`
+	}
+	if err := ssh.Unmarshal(w.PrivKeyBlock, &pk); err != nil {
+		return false
+	}
+
+	return pk.Keytype == ssh.KeyAlgoED25519 && pk.Comment == flyKeyComment
+}
+
+// writeCredential writes the private key to path and the certificate to
+// path-cert.pub. Both are written to temporary files first, so the existing
+// files stay intact unless both writes succeed.
+func writeCredential(path string, key, cert []byte) error {
+	keyTmp, err := writeTemp(path, key)
+	if err != nil {
+		return fmt.Errorf("can't write private key file: %w", err)
+	}
+	defer os.Remove(keyTmp)
+
+	certTmp, err := writeTemp(path+"-cert.pub", cert)
+	if err != nil {
+		return fmt.Errorf("can't write certificate file: %w", err)
+	}
+	defer os.Remove(certTmp)
+
+	if err := os.Rename(certTmp, path+"-cert.pub"); err != nil {
+		return fmt.Errorf("can't write certificate file: %w", err)
+	}
+
+	if err := os.Rename(keyTmp, path); err != nil {
+		return fmt.Errorf("can't write private key file: %w", err)
+	}
+
+	return nil
+}
+
+// writeTemp is a variable so tests can make writes fail.
+var writeTemp = func(path string, data []byte) (string, error) {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp*")
+	if err != nil {
+		return "", err
+	}
+
+	_, err = f.Write(data)
+	if err = errors.Join(err, f.Close()); err != nil {
+		os.Remove(f.Name())
+
+		return "", err
+	}
+
+	return f.Name(), nil
 }
 
 // stolen from `mikesmitty`, thanks, you are a mikesmitty and a scholar
