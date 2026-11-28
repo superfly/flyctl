@@ -254,12 +254,12 @@ func newRun() *cobra.Command {
 		short = "Create and start a Fly Machine from an image"
 		long  = `Create a new Fly Machine from a container image and start it. The image is a
 registry reference such as nginx, or "." to build the Dockerfile in the
-working directory, or the one set by ` + "`--dockerfile`" + ` or fly.toml. Any image
+working directory, or the one set by ` + "`--dockerfile`" + ` or ` + "`fly.toml`" + `. Any image
 argument that starts with "." or "/" builds from the working directory,
 whatever path it names. Arguments after the image become the machine's
 command.
 
-The machine goes into the app from ` + "`--app`" + `, ` + "`FLY_APP`" + ` or fly.toml. With no
+The machine goes into the app from ` + "`--app`" + `, ` + "`FLY_APP`" + ` or ` + "`fly.toml`" + `. With no
 app, or an app that doesn't exist yet, fly asks whether to create one; this
 needs a terminal. After starting the machine, fly waits for its health
 checks unless you pass ` + "`--detach`" + `.
@@ -323,11 +323,11 @@ func newCreate() *cobra.Command {
 		long  = `Create a new Fly Machine from a container image without starting it. It
 takes the same arguments as ` + "`fly machine run`" + `: the image is a registry
 reference, or "." to build the Dockerfile in the working directory, or the
-one set by ` + "`--dockerfile`" + ` or fly.toml. Any image argument that starts with
+one set by ` + "`--dockerfile`" + ` or ` + "`fly.toml`" + `. Any image argument that starts with
 "." or "/" builds from the working directory, whatever path it names.
 Arguments after the image become the machine's command.
 
-The machine goes into the app from ` + "`--app`" + `, ` + "`FLY_APP`" + ` or fly.toml. With no
+The machine goes into the app from ` + "`--app`" + `, ` + "`FLY_APP`" + ` or ` + "`fly.toml`" + `. With no
 app, or an app that doesn't exist yet, fly asks whether to create one; this
 needs a terminal. Start the machine later with ` + "`fly machine start`" + `.`
 

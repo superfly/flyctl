@@ -25,9 +25,11 @@ func newClone() *cobra.Command {
 	const (
 		short = "Clone a Fly Machine"
 		long  = `Create a new Fly Machine in the same app with the same config and image as
-an existing one. It goes in the source machine's region, or the region of
-the volume given by ` + "`--attach-volume`" + `, unless you pass ` + "`--region`" + `. With no machine ID, you pick a machine of the app from a list
-in a terminal; without a terminal, the ID is required.
+an existing one. It goes in the region given by ` + "`--region`" + `, or else the
+source machine's region. With ` + "`--attach-volume`" + `, it goes in the volume's
+region, and a different ` + "`--region`" + ` is an error. With no machine ID, you
+pick a machine of the app from a list in a terminal; without a terminal, the
+ID is required.
 
 If the source machine has a volume, a new empty volume is created for the
 clone, or one restored from a snapshot with ` + "`--from-snapshot`" + `; use

@@ -25,8 +25,10 @@ looked up from the first ID unless ` + "`--app`" + `, ` + "`FLY_APP`" + ` or ` +
 With no IDs, you pick machines of the app from a list in a terminal; without
 a terminal, IDs are required.
 
-Each machine gets ` + "`--signal`" + ` (SIGINT by default) and is killed if it hasn't
-exited after ` + "`--timeout`" + ` seconds. The command doesn't wait for machines to
+Each machine gets ` + "`--signal`" + ` and is killed if it hasn't exited after
+` + "`--timeout`" + ` seconds. Without them, the machine's configured stop signal and
+kill timeout apply (` + "`kill_signal`" + ` and ` + "`kill_timeout`" + ` in ` + "`fly.toml`" + `), and
+the signal is SIGINT if none is set. The command doesn't wait for machines to
 reach the stopped state unless you set ` + "`--wait-timeout`" + `, which waits at most
 60 seconds for each machine. Start them again with ` + "`fly machine start`" + `.`
 
