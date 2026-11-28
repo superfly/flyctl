@@ -3,6 +3,7 @@ package cmdv2
 import (
 	"context"
 	"fmt"
+	"github.com/superfly/flyctl/internal/tracing"
 	"net/url"
 	"strconv"
 	"time"
@@ -12,12 +13,14 @@ import (
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/mpgutil"
 	"github.com/superfly/flyctl/internal/prompt"
+	"github.com/superfly/flyctl/internal/requestauth"
 	"github.com/superfly/flyctl/iostreams"
 )
 
 type CreateClusterParams struct {
 	Name           string
 	OrgSlug        string
+	OrgID          uint64
 	Plan           string
 	StorageInGb    int
 	PGMajorVersion int
@@ -120,7 +123,10 @@ func RunCreate(ctx context.Context, orgRawSlug string, params *CreateClusterPara
 		PostGISEnabled: params.PostGISEnabled,
 	}
 
-	cluster, err := flapsClient.CreateManagedPostgresCluster(ctx, createReq)
+	ctx = requestauth.WithOrganizations(ctx, params.OrgID)
+	cluster, err := tracing.WorkflowStep(ctx, "request_cluster", func(ctx context.Context) (flaps.ManagedPostgresCluster, error) {
+		return flapsClient.CreateManagedPostgresCluster(ctx, createReq)
+	})
 	if err != nil {
 		return fmt.Errorf("failed creating managed postgres cluster: %w", err)
 	}
@@ -140,42 +146,48 @@ func RunCreate(ctx context.Context, orgRawSlug string, params *CreateClusterPara
 	fmt.Fprintf(io.Out, "You can view the cluster in the UI at: https://fly.io/dashboard/%s/managed_postgres/%s\n", params.OrgSlug, clusterID)
 	fmt.Fprintf(io.Out, "You can cancel this wait with Ctrl+C - the cluster will continue provisioning in the background.\n")
 	fmt.Fprintf(io.Out, "Once ready, you can connect to the database with: fly mpg connect %s\n\n", clusterID)
-	for {
-		res, err := flapsClient.GetManagedPostgresCluster(ctx, clusterID)
-		if err != nil {
-			return fmt.Errorf("failed checking cluster status: %w", err)
-		}
-
-		if res.ID == "" {
-			return fmt.Errorf("invalid cluster response: no cluster ID")
-		}
-
-		switch res.Status {
-		case flaps.ManagedPostgresStatusReady:
-			creds, credErr := flapsClient.GetManagedPostgresUserCredentials(ctx, clusterID, flyUser)
-			if credErr != nil {
-				return fmt.Errorf("failed retrieving credentials for cluster %s: %w", clusterID, credErr)
+	if err := tracing.WorkflowPhase(ctx, "wait_for_ready", func(ctx context.Context) error {
+		for {
+			res, err := flapsClient.GetManagedPostgresCluster(ctx, clusterID)
+			if err != nil {
+				return fmt.Errorf("failed checking cluster status: %w", err)
 			}
 
-			// The connection URI's username is the fixed "fly-user" the plan
-			// requested credentials for, NOT whatever Username the credentials
-			// response carries — invariant #6 keeps the URI user stable
-			// regardless of any unexpected payload drift.
-			uri, buildErr := buildConnectionURI(res.Endpoints.Primary.Pooler, flyUser, creds.Password, flyDB)
-			if buildErr != nil {
-				return fmt.Errorf("failed to build connection URI for cluster %s: %w", clusterID, buildErr)
+			if res.ID == "" {
+				return fmt.Errorf("invalid cluster response: no cluster ID")
 			}
-			connectionURI = uri
 
-		case flaps.ManagedPostgresStatusFailed, flaps.ManagedPostgresStatusError:
-			return fmt.Errorf("cluster creation failed")
+			switch res.Status {
+			case flaps.ManagedPostgresStatusReady:
+				creds, credErr := flapsClient.GetManagedPostgresUserCredentials(ctx, clusterID, flyUser)
+				if credErr != nil {
+					return fmt.Errorf("failed retrieving credentials for cluster %s: %w", clusterID, credErr)
+				}
+
+				// The connection URI's username is the fixed "fly-user" the plan
+				// requested credentials for, NOT whatever Username the credentials
+				// response carries — invariant #6 keeps the URI user stable
+				// regardless of any unexpected payload drift.
+				uri, buildErr := buildConnectionURI(mpgutil.AppEndpoint(res), flyUser, creds.Password, flyDB)
+				if buildErr != nil {
+					return fmt.Errorf("failed to build connection URI for cluster %s: %w", clusterID, buildErr)
+				}
+				connectionURI = uri
+
+			case flaps.ManagedPostgresStatusFailed, flaps.ManagedPostgresStatusError:
+				return fmt.Errorf("cluster creation failed")
+			}
+
+			if connectionURI != "" {
+				break
+			}
+
+			time.Sleep(5 * time.Second)
 		}
 
-		if connectionURI != "" {
-			break
-		}
-
-		time.Sleep(5 * time.Second)
+		return nil
+	}); err != nil {
+		return err
 	}
 
 	fmt.Fprintf(io.Out, "\nManaged Postgres cluster created successfully!\n")
@@ -191,19 +203,19 @@ func RunCreate(ctx context.Context, orgRawSlug string, params *CreateClusterPara
 	return nil
 }
 
-// buildConnectionURI composes a pooled (PgBouncer-style) connection URI for
-// the given endpoint + credentials. The password is URL-escaped via
+// buildConnectionURI composes a connection URI for the given endpoint +
+// credentials. The password is URL-escaped via
 // url.UserPassword so that reserved characters in the password do not corrupt
 // the URI.
 //
 // The endpoint Host/Port are validated before composition: a cluster that
-// reports status "ready" can still carry a zero-valued pooler endpoint during
+// reports status "ready" can still carry a zero-valued endpoint during
 // the propagation-lag race between readiness and endpoint population. Without
 // this check, the function would silently return a broken URI such as
 // "postgres://fly-user:secret@:0/fly-db" with a nil error.
 func buildConnectionURI(endpoint flaps.ManagedPostgresEndpoint, username, password, dbName string) (string, error) {
 	if endpoint.Host == "" || endpoint.Port == 0 {
-		return "", fmt.Errorf("cluster ready but pooler endpoint not yet available")
+		return "", fmt.Errorf("cluster ready but endpoint not yet available")
 	}
 
 	u := &url.URL{

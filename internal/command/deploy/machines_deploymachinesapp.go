@@ -18,6 +18,7 @@ import (
 	"github.com/avast/retry-go/v4"
 	"github.com/cenkalti/backoff/v5"
 	"github.com/miekg/dns"
+	"github.com/oklog/ulid/v2"
 	"github.com/samber/lo"
 	"github.com/sourcegraph/conc/pool"
 	fly "github.com/superfly/fly-go"
@@ -29,6 +30,7 @@ import (
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/machine"
+	"github.com/superfly/flyctl/internal/requestauth"
 	"github.com/superfly/flyctl/internal/statuslogger"
 	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
@@ -45,6 +47,7 @@ type ProcessGroupsDiff struct {
 }
 
 func (md *machineDeployment) DeployMachinesApp(ctx context.Context) error {
+	ctx = requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID))
 	ctx, span := tracing.GetTracer().Start(ctx, "deploy_machines")
 	defer span.End()
 
@@ -232,11 +235,11 @@ func (md *machineDeployment) updateMachine(ctx context.Context, e *machineUpdate
 
 func (md *machineDeployment) waitForMachine(ctx context.Context, e *machineUpdateEntry, launchBasisState string, sl statuslogger.StatusLine) (err error) {
 	lm := e.leasableMachine
-	// Don't wait for SkipLaunch machines, they are updated but not started
-	if e.launchInput.SkipLaunch {
-		return nil
+	target := lm.Machine()
+	previous := e.previousMachine
+	if previous != nil && (previous.ID != target.ID || previous.Version == target.Version) {
+		previous = nil
 	}
-
 	ctx, span := tracing.GetTracer().Start(ctx, "deployment_readiness", trace.WithAttributes(
 		attribute.String("machine.ID", lm.Machine().ID),
 		attribute.Bool("deployment.skip_health_checks", md.skipHealthChecks),
@@ -246,9 +249,32 @@ func (md *machineDeployment) waitForMachine(ctx context.Context, e *machineUpdat
 		tracing.RecordError(ctx, span, err, "machine readiness failed")
 		span.End()
 	}()
+	readinessCtx := ctx
+	waitTimeout := md.waitTimeout
+	if previous != nil {
+		var cancel context.CancelFunc
+		readinessCtx, cancel, waitTimeout = machine.ResolveWaitTimeoutContext(ctx, waitTimeout, false)
+		defer cancel()
+	}
+	if previous != nil && (e.launchInput.SkipLaunch || md.skipHealthChecks) {
+		waitErr := lm.WaitForState(readinessCtx, "settled", waitTimeout, machine.WithVersion(target.Version))
+		if _, err := machine.VerifyUpdateApplied(readinessCtx, md.flapsClient, md.app.Name, previous, target, waitErr); err != nil {
+			return suggestChangeWaitTimeout(err, "wait-timeout")
+		}
+	}
+	if e.launchInput.SkipLaunch {
+		return nil
+	}
 
 	if !md.skipHealthChecks {
-		preservedStopped, err := md.waitForStartedOrPreservedStoppedUpdate(ctx, lm, launchBasisState, md.waitTimeout)
+		var waitOpts []machine.WaitOption
+		if previous != nil {
+			waitOpts = append(waitOpts, machine.WithVersion(target.Version))
+		}
+		preservedStopped, err := md.waitForStartedOrPreservedStoppedUpdate(readinessCtx, lm, launchBasisState, waitTimeout, previous, waitOpts...)
+		if previous != nil && !preservedStopped {
+			_, err = machine.VerifyUpdateApplied(readinessCtx, md.flapsClient, md.app.Name, previous, target, err)
+		}
 		if err != nil {
 			err = suggestChangeWaitTimeout(err, "wait-timeout")
 
@@ -353,7 +379,7 @@ func (md *machineDeployment) deployCanaryMachines(ctx context.Context) (err erro
 		idx := idx
 		errors.Go(func() error {
 			var err error
-			lm, err := md.spawnMachineInGroup(ctx, name, nil,
+			lm, err := md.spawnMachineInGroup(ctx, name,
 				withMeta(metadata{key: "fly_canary", value: "true"}),
 				withGuest(md.inferCanaryGuest(name)),
 				withDns(&fly.DNSConfig{SkipRegistration: true}),
@@ -408,8 +434,7 @@ func (md *machineDeployment) deployCreateMachinesForGroups(ctx context.Context, 
 		ctx := statuslogger.NewContext(ctx, sl.Line(idx))
 		statuslogger.LogStatus(ctx, statuslogger.StatusRunning, "Launching new machine")
 		fmt.Fprintf(md.io.Out, "No machines in group %s, launching a new machine\n", md.colorize.Bold(name))
-		leasableMachine, err := md.spawnMachineInGroup(ctx, name, nil)
-		if err != nil {
+		if _, err := md.spawnMachineInGroup(ctx, name); err != nil {
 			statuslogger.Failed(ctx, err)
 
 			return err
@@ -447,33 +472,25 @@ func (md *machineDeployment) deployCreateMachinesForGroups(ctx context.Context, 
 			continue
 		}
 
-		// TODO(Ali): This overwrites the main machine's status log with the standby machine's status log.
+		// TODO(Ali): This overwrites the main machine's status log with the second machine's status log.
 
 		// We strive to provide a HA setup according to:
-		// - Create only 1 machine if the group has mounts
-		// - Create 2 machines for groups with services
-		// - Create 1 always-on and 1 standby machine for groups without services
-		switch {
-		case len(groupConfig.Mounts) > 0:
+		// - Create 2 machines for groups with services and no mounts
+		// - Create only 1 machine for every other group: a second copy of
+		//   a volume or of a worker without services changes how the app
+		//   behaves, so that is left for the user to scale explicitly.
+		if len(groupConfig.Mounts) > 0 || len(services) == 0 {
 			continue
-		case len(services) > 0:
-			fmt.Fprintf(md.io.Out, "Creating a second machine for high availability and zero downtime deployments.\n")
-			// Recorded before the attempt: a failed spawn can still leave
-			// the machine behind (it's created before the health checks).
-			md.secondMachineGroups = append(md.secondMachineGroups, name)
-			if _, err := md.spawnMachineInGroup(ctx, name, nil); err != nil {
-				statuslogger.Failed(ctx, err)
+		}
 
-				return err
-			}
-		default:
-			fmt.Fprintf(md.io.Out, "Creating a standby machine for %s\n", md.colorize.Bold(leasableMachine.Machine().ID))
-			standbyFor := []string{leasableMachine.Machine().ID}
-			if _, err := md.spawnMachineInGroup(ctx, name, standbyFor); err != nil {
-				statuslogger.Failed(ctx, err)
+		fmt.Fprintf(md.io.Out, "Creating a second machine for high availability and zero downtime deployments.\n")
+		// Recorded before the attempt: a failed spawn can still leave
+		// the machine behind (it's created before the health checks).
+		md.secondMachineGroups = append(md.secondMachineGroups, name)
+		if _, err := md.spawnMachineInGroup(ctx, name); err != nil {
+			statuslogger.Failed(ctx, err)
 
-				return err
-			}
+			return err
 		}
 	}
 
@@ -577,6 +594,7 @@ func (md *machineDeployment) deployMachinesApp(ctx context.Context) error {
 }
 
 type machineUpdateEntry struct {
+	previousMachine *fly.Machine
 	leasableMachine machine.LeasableMachine
 	launchInput     *fly.LaunchMachineInput
 }
@@ -741,6 +759,13 @@ func (md *machineDeployment) updateExistingMachinesWRecovery(ctx context.Context
 			newMach.State = "replacing"
 		}
 		newMach.Config = e.launchInput.Config
+		if newMach.Config != nil {
+			config := *newMach.Config
+			config.Metadata = lo.Assign(config.Metadata, map[string]string{
+				deployUpdateIDMetadataKey: ulid.Make().String(),
+			})
+			newMach.Config = &config
+		}
 
 		return newMach
 	})
@@ -759,10 +784,9 @@ func (md *machineDeployment) updateExistingMachinesWRecovery(ctx context.Context
 		return md.updateUsingBlueGreenStrategy(ctx, updateEntries)
 	case "immediate":
 		return md.updateMachinesWRecovery(ctx, oldAppState, oldAppState, &newAppState, nil, updateMachineSettings{
-			pushForward:          true,
-			skipHealthChecks:     true,
-			skipSmokeChecks:      true,
-			skipLeaseAcquisition: false,
+			pushForward:      true,
+			skipHealthChecks: true,
+			skipSmokeChecks:  true,
 		})
 	case "canary":
 		// Prefer a started machine as the canary, otherwise take the first machine.
@@ -789,10 +813,9 @@ func (md *machineDeployment) updateExistingMachinesWRecovery(ctx context.Context
 		newCanaryAppState.Machines = []*fly.Machine{canaryMach}
 
 		if err := md.updateMachinesWRecovery(ctx, &canaryAppState, &canaryAppState, &newCanaryAppState, nil, updateMachineSettings{
-			pushForward:          true,
-			skipHealthChecks:     md.skipHealthChecks,
-			skipSmokeChecks:      md.skipSmokeChecks,
-			skipLeaseAcquisition: false,
+			pushForward:      true,
+			skipHealthChecks: md.skipHealthChecks,
+			skipSmokeChecks:  md.skipSmokeChecks,
 		}); err != nil {
 			return err
 		}
@@ -805,19 +828,17 @@ func (md *machineDeployment) updateExistingMachinesWRecovery(ctx context.Context
 		}
 
 		return md.updateMachinesWRecovery(ctx, oldAppState, refreshedState, &newAppState, nil, updateMachineSettings{
-			pushForward:          true,
-			skipHealthChecks:     md.skipHealthChecks,
-			skipSmokeChecks:      md.skipSmokeChecks,
-			skipLeaseAcquisition: false,
+			pushForward:      true,
+			skipHealthChecks: md.skipHealthChecks,
+			skipSmokeChecks:  md.skipSmokeChecks,
 		})
 	case "rolling":
 		fallthrough
 	default:
 		return md.updateMachinesWRecovery(ctx, oldAppState, oldAppState, &newAppState, nil, updateMachineSettings{
-			pushForward:          true,
-			skipHealthChecks:     md.skipHealthChecks,
-			skipSmokeChecks:      md.skipSmokeChecks,
-			skipLeaseAcquisition: false,
+			pushForward:      true,
+			skipHealthChecks: md.skipHealthChecks,
+			skipSmokeChecks:  md.skipSmokeChecks,
 		})
 	}
 }
@@ -1163,6 +1184,7 @@ const (
 
 func (md *machineDeployment) updateMachineInPlace(ctx context.Context, e *machineUpdateEntry) error {
 	lm := e.leasableMachine
+	e.previousMachine = lm.Machine()
 
 	return retry.Do(
 		func() error { return lm.Update(ctx, *e.launchInput) },
@@ -1211,7 +1233,7 @@ type metadata struct {
 	value string
 }
 
-func (md *machineDeployment) spawnMachineInGroup(ctx context.Context, groupName string, standbyFor []string, opts ...spawnOptionsFn) (machine.LeasableMachine, error) {
+func (md *machineDeployment) spawnMachineInGroup(ctx context.Context, groupName string, opts ...spawnOptionsFn) (machine.LeasableMachine, error) {
 	options := spawnOptions{
 		meta:  []metadata{},
 		guest: md.machineGuest,
@@ -1220,7 +1242,7 @@ func (md *machineDeployment) spawnMachineInGroup(ctx context.Context, groupName 
 		opt(&options)
 	}
 
-	launchInput, err := md.launchInputForLaunch(groupName, options.guest, standbyFor)
+	launchInput, err := md.launchInputForLaunch(groupName, options.guest)
 	if err != nil {
 		return nil, fmt.Errorf("error creating machine configuration: %w", err)
 	}
@@ -1354,13 +1376,11 @@ func (md *machineDeployment) warnAboutProcessGroupChanges(diff ProcessGroupsDiff
 			switch {
 			case err != nil:
 				continue
-			case !md.increasedAvailability || len(groupConfig.Mounts) > 0:
-				description = fmt.Sprintf("1 \"%s\" machine", name)
-			case len(groupConfig.AllServices()) > 0:
+			case md.increasedAvailability && len(groupConfig.Mounts) == 0 && len(groupConfig.AllServices()) > 0:
 				description = fmt.Sprintf("2 \"%s\" machines", name)
 				secondMachines = true
 			default:
-				description = fmt.Sprintf("1 \"%s\" machine and 1 standby machine for it", name)
+				description = fmt.Sprintf("1 \"%s\" machine", name)
 			}
 			fmt.Fprintf(md.io.Out, " %s create %s\n", bullet, description)
 		}
@@ -1667,7 +1687,7 @@ func (md *machineDeployment) checkDNS(ctx context.Context) error {
 	defer cancel()
 
 	flapsClient := flapsutil.ClientFromContext(ctx)
-	ipRes, err := flapsClient.GetIPAssignments(ctx, md.appConfig.AppName)
+	ipRes, err := flapsClient.GetIPAssignments(requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID)), md.app.Name)
 	if err != nil {
 		tracing.RecordError(ctx, span, err, "failed to get ip addresses")
 

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/superfly/flyctl/internal/tracing"
 
 	"github.com/spf13/cobra"
 	"github.com/superfly/flyctl/internal/appconfig"
@@ -12,6 +13,7 @@ import (
 	"github.com/superfly/flyctl/internal/command/deploy"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/requestauth"
 	"github.com/superfly/flyctl/internal/sentry"
 	"github.com/superfly/flyctl/iostreams"
 )
@@ -82,6 +84,7 @@ func DeploySecrets(ctx context.Context, appName string, args DeploymentArgs) err
 		return fmt.Errorf("error getting app: %w", err)
 	}
 
+	ctx = requestauth.WithOrganizations(ctx, uint64(app.Organization.InternalNumericID))
 	machines, _, err := flapsClient.ListFlyAppsMachines(ctx, app.Name)
 	if err != nil {
 		return err
@@ -112,7 +115,7 @@ func DeploySecrets(ctx context.Context, appName string, args DeploymentArgs) err
 		return err
 	}
 
-	err = md.DeployMachinesApp(ctx)
+	err = tracing.WorkflowPhase(ctx, "rollout_secrets", md.DeployMachinesApp)
 	if err != nil {
 		sentry.CaptureExceptionWithFlapsAppInfo(ctx, err, "secrets", app)
 	}

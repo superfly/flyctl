@@ -10,6 +10,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/iostreams"
 	"github.com/superfly/flyctl/terminal"
 	"github.com/superfly/macaroon"
 	"github.com/superfly/macaroon/flyio"
@@ -226,7 +227,9 @@ func run3PAdd(ctx context.Context) error {
 		return err
 	}
 
-	m.Add3P(secret, loc)
+	if err := m.Add3P(secret, loc); err != nil {
+		return fmt.Errorf("failed to add third-party caveat: %w", err)
+	}
 
 	tok, err := m.Encode()
 	if err != nil {
@@ -246,7 +249,7 @@ func run3PAdd(ctx context.Context) error {
 
 	toks = append(disToks, tok)
 
-	fmt.Println(macaroon.ToAuthorizationHeader(toks...))
+	fmt.Fprintln(iostreams.FromContext(ctx).Out, macaroon.ToAuthorizationHeader(toks...))
 
 	return nil
 }
@@ -271,7 +274,7 @@ func run3PTicket(ctx context.Context) error {
 		return errors.New("no 3p ticket in token")
 	}
 
-	fmt.Println(base64.StdEncoding.EncodeToString(ticket))
+	fmt.Fprintln(iostreams.FromContext(ctx).Out, base64.StdEncoding.EncodeToString(ticket))
 
 	return nil
 }
@@ -310,7 +313,7 @@ func run3PDischarge(ctx context.Context) error {
 		return err
 	}
 
-	fmt.Println(base64.StdEncoding.EncodeToString(tok))
+	fmt.Fprintln(iostreams.FromContext(ctx).Out, base64.StdEncoding.EncodeToString(tok))
 
 	return nil
 }
@@ -333,7 +336,7 @@ func run3PAddDischarge(ctx context.Context) error {
 
 	toks = append(toks, tok)
 
-	fmt.Println(macaroon.ToAuthorizationHeader(toks...))
+	fmt.Fprintln(iostreams.FromContext(ctx).Out, macaroon.ToAuthorizationHeader(toks...))
 
 	return nil
 }

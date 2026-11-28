@@ -16,6 +16,7 @@ import (
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/render"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
 
 	"github.com/spf13/cobra"
@@ -280,7 +281,11 @@ func runCertificatesList(ctx context.Context) error {
 
 	if resp.NextCursor != "" {
 		io := iostreams.FromContext(ctx)
-		fmt.Fprintf(io.Out, "\nShowing %d of %d certificates. Use the Machines API to paginate through all results.\n",
+		out := io.Out
+		if config.FromContext(ctx).JSONOutput {
+			out = io.ErrOut // keep stdout valid JSON
+		}
+		fmt.Fprintf(out, "\nShowing %d of %d certificates. Use the Machines API to paginate through all results.\n",
 			len(resp.Certificates), resp.TotalCount)
 	}
 
@@ -360,8 +365,8 @@ func runCertificatesAdd(ctx context.Context) error {
 	appName := appconfig.NameFromContext(ctx)
 	hostname := flag.FirstArg(ctx)
 
-	resp, err := flapsClient.CreateACMECertificate(ctx, appName, fly.CreateCertificateRequest{
-		Hostname: hostname,
+	resp, err := tracing.WorkflowStep(ctx, "request_certificate", func(ctx context.Context) (*fly.CertificateDetailResponse, error) {
+		return flapsClient.CreateACMECertificate(ctx, appName, fly.CreateCertificateRequest{Hostname: hostname})
 	})
 	if err != nil {
 		return err

@@ -27,6 +27,7 @@ import (
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/prompt"
+	"github.com/superfly/flyctl/internal/requestauth"
 	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/internal/uiexutil"
@@ -120,6 +121,9 @@ func argsFromManifest(manifest *DeployManifest, app *flaps.App) MachineDeploymen
 }
 
 type machineDeployment struct {
+	// recoveryMachines maps planned IDs to accepted replacements across retries and canary phases.
+	recoveryMachines sync.Map
+
 	// apiClient is a client to use web GraphQL.
 	apiClient webClient
 	// flapsClient is a client to use flaps.
@@ -183,7 +187,7 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 	if args.RestartOnly && args.DeploymentImage != "" {
 		return nil, fmt.Errorf("BUG: restartOnly machines deployment created and specified an image")
 	}
-	appConfig, err := determineAppConfigForMachines(ctx, args.EnvFromFlags, args.PrimaryRegionFlag, args.Strategy, args.MaxUnavailable, args.Files)
+	appConfig, err := determineAppConfigForMachines(ctx, args)
 	if err != nil {
 		tracing.RecordError(ctx, span, err, "failed to determine app config for machines")
 
@@ -355,7 +359,7 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 	ctx, span := tracing.GetTracer().Start(ctx, "set_machines_for_deployment")
 	defer span.End()
 
-	machines, releaseCmdMachine, err := md.flapsClient.ListFlyAppsMachines(ctx, md.app.Name)
+	machines, releaseCmdMachine, err := md.flapsClient.ListFlyAppsMachines(requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID)), md.app.Name)
 	if err != nil {
 		tracing.RecordError(ctx, span, err, "failed to list machines")
 
@@ -370,7 +374,7 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 		}
 
 		var err error
-		activeMachines, err = md.flapsClient.ListActive(ctx, md.app.Name)
+		activeMachines, err = md.flapsClient.ListActive(requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID)), md.app.Name)
 		if err != nil {
 			tracing.RecordError(ctx, span, err, "failed to list machines")
 
@@ -541,7 +545,7 @@ func (md *machineDeployment) setVolumes(ctx context.Context) error {
 		return nil
 	}
 
-	volumes, err := md.flapsClient.GetVolumes(ctx, md.app.Name)
+	volumes, err := md.flapsClient.GetVolumes(requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID)), md.app.Name)
 	if err != nil {
 		return fmt.Errorf("Error fetching application volumes: %w", err)
 	}
@@ -699,7 +703,7 @@ func (md *machineDeployment) setImg(ctx context.Context) error {
 	if md.img != "" {
 		return nil
 	}
-	release, err := uiexutil.LatestRelease(ctx, md.uiexClient, md.app.Name)
+	release, err := uiexutil.LatestRelease(requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID)), md.uiexClient, md.app.Name)
 	if err == nil && release != nil && release.ImageRef != "" {
 		md.img = release.ImageRef
 
@@ -730,7 +734,7 @@ func (md *machineDeployment) createReleaseInBackend(ctx context.Context) error {
 	ctx, span := tracing.GetTracer().Start(ctx, "create_backend_release")
 	defer span.End()
 
-	resp, err := md.uiexClient.CreateRelease(ctx, uiex.CreateReleaseRequest{
+	resp, err := md.uiexClient.CreateRelease(requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID)), uiex.CreateReleaseRequest{
 		AppName:    md.app.Name,
 		Strategy:   uiex.DeploymentStrategy(strings.ToUpper(md.strategy)),
 		Definition: md.appConfig,
@@ -772,7 +776,7 @@ func (md *machineDeployment) updateReleaseInBackend(ctx context.Context, status 
 	err := retry.Do(
 		func() error {
 			attempts++
-			_, err := md.uiexClient.UpdateRelease(ctx, md.releaseId, status, metadata)
+			_, err := md.uiexClient.UpdateRelease(requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID)), md.releaseId, status, metadata)
 
 			return err
 		},
@@ -839,37 +843,37 @@ func (md *machineDeployment) logClearLinesAbove(count int) {
 	}
 }
 
-func determineAppConfigForMachines(ctx context.Context, envFromFlags []string, primaryRegion, strategy string, maxUnavailable *float64, files []*fly.File) (*appconfig.Config, error) {
+func determineAppConfigForMachines(ctx context.Context, args MachineDeploymentArgs) (*appconfig.Config, error) {
 	appConfig := appconfig.ConfigFromContext(ctx)
 	if appConfig == nil {
 		return nil, fmt.Errorf("BUG: application configuration must come in the context, be sure to pass it before calling NewMachineDeployment")
 	}
 
-	if len(envFromFlags) > 0 {
+	if len(args.EnvFromFlags) > 0 {
 		var parsedEnv map[string]string
-		parsedEnv, err := cmdutil.ParseKVStringsToMap(envFromFlags)
+		parsedEnv, err := cmdutil.ParseKVStringsToMap(args.EnvFromFlags)
 		if err != nil {
 			return nil, fmt.Errorf("failed parsing environment: %w", err)
 		}
 		appConfig.SetEnvVariables(parsedEnv)
 	}
 
-	if strategy != "" {
+	if args.Strategy != "" {
 		if appConfig.Deploy == nil {
 			appConfig.Deploy = &appconfig.Deploy{}
 		}
-		appConfig.Deploy.Strategy = strategy
+		appConfig.Deploy.Strategy = args.Strategy
 	}
-	if maxUnavailable != nil {
+	if args.MaxUnavailable != nil {
 		if appConfig.Deploy == nil {
 			appConfig.Deploy = &appconfig.Deploy{}
 		}
-		appConfig.Deploy.MaxUnavailable = maxUnavailable
+		appConfig.Deploy.MaxUnavailable = args.MaxUnavailable
 	}
 
 	// deleting this block will result in machines not being deployed in the user selected region
-	if primaryRegion != "" {
-		appConfig.PrimaryRegion = primaryRegion
+	if args.PrimaryRegionFlag != "" {
+		appConfig.PrimaryRegion = args.PrimaryRegionFlag
 	}
 
 	// Always prefer the app name passed via --app
@@ -878,9 +882,11 @@ func determineAppConfigForMachines(ctx context.Context, envFromFlags []string, p
 		appConfig.AppName = appName
 	}
 
-	// Merge in any files passed via --file flags.
-	if err := appConfig.MergeFiles(files); err != nil {
-		return nil, err
+	// Restarts reuse the files in each Machine's deployed config.
+	if !args.RestartOnly {
+		if err := appConfig.MergeFiles(args.Files); err != nil {
+			return nil, err
+		}
 	}
 
 	return appConfig, nil

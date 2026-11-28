@@ -15,8 +15,10 @@ import (
 
 func newStatus() *cobra.Command {
 	const (
-		short = "Show status of a Redis database"
-		long  = short + "\n"
+		short = "Show the status of an Upstash Redis database"
+		long  = `Show details of the Upstash Redis database given by name as the
+argument: its ID, plan, primary and replica regions, eviction,
+auto-upgrade and ProdPack settings, and connection URL.`
 
 		usage = "status <name>"
 	)
@@ -39,7 +41,7 @@ func runStatus(ctx context.Context) (err error) {
 		client = flyutil.ClientFromContext(ctx).GenqClient()
 	)
 
-	response, err := gql.GetAddOn(ctx, client, name, string(gql.AddOnTypeUpstashRedis))
+	response, err := gql.GetAddOn(ctx, client, name, redisProvider)
 	if err != nil {
 		return err
 	}

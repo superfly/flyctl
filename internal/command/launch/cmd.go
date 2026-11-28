@@ -26,18 +26,53 @@ import (
 	"github.com/superfly/flyctl/internal/flag/validation"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyerr"
+	"github.com/superfly/flyctl/internal/logger"
 	"github.com/superfly/flyctl/internal/metrics"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/state"
 	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/iostreams"
+	"github.com/superfly/flyctl/terminal"
 	"go.opentelemetry.io/otel/attribute"
 )
 
 func New() (cmd *cobra.Command) {
 	const (
-		long  = `Create and configure a new app from source code or a Docker image.  Options passed after double dashes ("--") will be passed to the language specific scanner/dockerfile generator.`
+		long = `Create a new Fly app from the source code in the working directory (or
+--path), or from a prebuilt image given with --image, write its fly.toml,
+and deploy it. flyctl scans the source to detect the framework and builds a
+plan: app name, organization, region, Machine size, and any databases or
+storage the app needs. Arguments after ` + "`--`" + ` go to the framework's scanner.
+
+By default the name comes from --name, an existing fly.toml or the directory
+name, the organization is --org, FLY_ORG or your personal one, and the
+region is --region, the primary_region of a fly.toml you launch with, or the
+fastest one for you. If the plan includes Managed Postgres in another
+region, the app launches there instead. In a terminal you see the plan and
+can adjust it in the Fly.io web UI before anything is created; --yes skips
+that question, and without a terminal the plan is used as is.
+
+If the plan includes a new Managed Postgres cluster, which is billed
+monthly, you're asked to confirm it after the app is created. --yes, or
+running without a terminal, creates it without asking; pass --no-db to leave
+it out.
+
+--path sets the directory to scan and to write fly.toml in. An existing
+fly.toml is looked for only in the working directory (or at --config), so
+one in a different --path directory is overwritten without asking, and the
+image is still built from the working directory.
+
+If a fly.toml already exists, you're asked whether to launch with it; with
+--yes or without a terminal, pass --copy-config to use it or
+--copy-config=false to replace it. If an app you can access already has the
+name, you're asked whether to continue, since ` + "`fly deploy`" + ` deploys to an
+existing app; without a terminal that stops the launch. A name that's taken
+otherwise, or under --yes, gets a generated suffix.
+
+--no-deploy writes fly.toml without deploying, but the app and any planned
+databases are still created; --no-db, --no-redis and --no-object-storage
+skip those.`
 		short = `Create and configure a new app from source code or a Docker image`
 	)
 
@@ -232,6 +267,19 @@ func launchUiAvailable(ctx context.Context) bool {
 		!env.IsCI()
 }
 
+func stdoutToStderr(ctx context.Context) (context.Context, func()) {
+	streams := *iostreams.FromContext(ctx)
+	streams.Out = streams.ErrOut
+
+	stdout, termLogger := os.Stdout, terminal.DefaultLogger
+	os.Stdout = os.Stderr
+	terminal.DefaultLogger = logger.New(os.Stderr, termLogger.Level(), true).AndLogToFile()
+
+	return iostreams.NewContext(ctx, &streams), func() {
+		os.Stdout, terminal.DefaultLogger = stdout, termLogger
+	}
+}
+
 func setupFromTemplate(ctx context.Context) (context.Context, *appconfig.Config, error) {
 	from := flag.GetString(ctx, "from")
 	if from == "" {
@@ -417,6 +465,13 @@ func run(ctx context.Context) (err error) {
 		if err := resolveManifestRegion(ctx, launchManifest.Plan); err != nil {
 			return err
 		}
+	}
+
+	if launchManifest == nil && flag.GetBool(ctx, "manifest") &&
+		flag.GetString(ctx, "manifest-path") == "" && !io.IsStdoutTTY() {
+		var restore func()
+		ctx, restore = stdoutToStderr(ctx)
+		defer restore()
 	}
 
 	// "--from" arg handling
