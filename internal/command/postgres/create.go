@@ -35,7 +35,9 @@ In a terminal, you're asked for anything you don't pass as a flag: the app
 name (--name or --generate-name), organization (--org or FLY_ORG), region
 (--region or FLY_REGION), and a preset configuration. Passing a sizing flag
 such as --vm-size, --initial-cluster-size or --volume-size skips the preset
-list; you're asked for the sizes you didn't pass.
+list; you're asked for the sizes you didn't pass. Choosing a single-node
+Flex preset on shared-cpu-1x also asks whether to scale it to zero after an
+hour, and no flag answers that.
 
 Clusters are managed by repmgr (Flex) unless you pass --stolon. Use
 --fork-from to start from a copy of another Fly Postgres app's volume. A

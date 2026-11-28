@@ -17,7 +17,9 @@ func newDetach() *cobra.Command {
 		long  = `Remove the ` + consulUrlDefaultVariableName + ` secret (or the one named by
 ` + "`--variable-name`" + `) from the app, then update the Machines that Fly Launch
 manages, restarting the running ones, so they drop it. Only the secret is
-removed; this command does not delete the Consul cluster.`
+removed; this command does not delete the Consul cluster. If the app has
+never been deployed and has no Machines, the change is staged for the first
+deploy instead.`
 		usage = "detach"
 	)
 	cmd := command.New(usage, short, long, runDetach,

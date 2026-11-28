@@ -54,7 +54,7 @@ the ` + "`repmgr standby promote`" + ` run on the new primary.`
 		flag.AppConfig(),
 		flag.Bool{
 			Name:        "force",
-			Description: "Force a failover even if we can't connect to the active leader",
+			Description: "On Flex clusters, pass -F to repmgr standby promote. Doesn't help when there is no primary",
 			Default:     false,
 		},
 		flag.Bool{
