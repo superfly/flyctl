@@ -23,7 +23,7 @@ names before you confirm. With neither, you pick from the organizations you
 administer in a terminal. You're asked to confirm unless you pass ` + "`--yes`" + `;
 without a terminal, both an organization and ` + "`--yes`" + ` are required.`
 		short = "Delete an organization"
-		usage = "delete [-yes] [slug]"
+		usage = "delete [slug]"
 	)
 
 	cmd := command.New(usage, short, long, runDelete,

@@ -39,7 +39,9 @@ unless you set ` + "`--hours`" + ` (1-72).
 With ` + "`--agent`" + `, the key and certificate are added to your running SSH agent
 and nothing is written to disk. Otherwise they are written to a private key
 file and a matching -cert.pub file; pass the path as the second argument,
-after the organization, or you are prompted for it. Existing files are never
+after the organization (or as the only argument when ` + "`--org`" + ` or
+` + "`FLY_ORG`" + ` sets the organization), or you are prompted for it. An email
+address in that position is used as a principal instead of a path. Existing files are never
 replaced without ` + "`--overwrite`" + `, and even then only if the key file is one
 flyctl generated.`
 		short = `Issue a new SSH credential`

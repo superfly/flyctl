@@ -140,8 +140,9 @@ By default the first started Machine is used (filtered by ` + "`--region`" + `
 or ` + "`--process-group`" + ` if set). Pick one with ` + "`--machine`" + `, or choose
 from a list with ` + "`--select`" + `. On a Machine with several containers,
 the first is used unless you pass ` + "`--container`" + ` or ` + "`--select`" + `.
-To reach a specific host, pass its address as the argument or with
-` + "`--address`" + `.`
+To connect to another address, pass it as the argument or with
+` + "`--address`" + `. A started Machine is still selected first, so the app
+needs one, and the container comes from that Machine.`
 		usage = "console"
 	)
 
