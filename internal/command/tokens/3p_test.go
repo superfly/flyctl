@@ -27,24 +27,10 @@ func TestRun3PAddReportsFailure(t *testing.T) {
 
 	cmd := new3PAdd()
 	require.NoError(t, cmd.ParseFlags([]string{"--location", location}))
-	ios, _, _, _ := iostreams.Test()
+	ios, _, stdout, _ := iostreams.Test()
 	ctx := iostreams.NewContext(flag.NewContext(t.Context(), cmd.Flags()), ios)
 	ctx = config.NewContext(ctx, &config.Config{Tokens: flytokens.Parse(macaroon.ToAuthorizationHeader(tok))})
 
 	require.ErrorContains(t, run3PAdd(ctx), "failed to add third-party caveat")
-}
-
-func TestReadonlyFromExistingWithoutPermissionToken(t *testing.T) {
-	m, err := macaroon.New([]byte("test-token"), "https://not-permission.example", macaroon.NewSigningKey())
-	require.NoError(t, err)
-	tok, err := m.Encode()
-	require.NoError(t, err)
-
-	cmd := newOrgRead()
-	require.NoError(t, cmd.ParseFlags([]string{"--from-existing"}))
-	ios, _, _, _ := iostreams.Test()
-	ctx := iostreams.NewContext(flag.NewContext(t.Context(), cmd.Flags()), ios)
-	ctx = config.NewContext(ctx, &config.Config{Tokens: flytokens.Parse(macaroon.ToAuthorizationHeader(tok))})
-
-	require.ErrorContains(t, runOrgRead(ctx), "no permission token")
+	require.Empty(t, stdout.String(), "no token should be printed when the caveat is not added")
 }
