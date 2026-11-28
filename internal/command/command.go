@@ -444,7 +444,8 @@ func promptAndAutoUpdate(ctx context.Context) (context.Context, error) {
 		return ctx, nil
 	}
 
-	promptForUpdate := false
+	// Shown unless a background update has been started below.
+	promptForUpdate := true
 
 	// The env.IsCI check is technically redundant (it should be done in update.Check), but
 	// it's nice to be extra cautious.
