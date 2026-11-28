@@ -9,6 +9,7 @@ import (
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/command"
+	tracecmd "github.com/superfly/flyctl/internal/command/trace"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
@@ -25,9 +26,9 @@ an optional machine ID. This isn't an interactive session; for a shell, use
 ` + "`fly ssh console`" + `.
 
 With no machine ID, you pick a machine of the app from a list in a
-terminal; without a terminal, the ID is required. A non-zero exit code from
-the command is printed, but fly itself still exits 0; use ` + "`--json`" + ` to
-get the exit code, stdout and stderr as fields.`
+terminal; without a terminal, the ID is required. fly exits with the
+command's exit code, and prints it when it isn't zero. Use ` + "`--json`" + ` to get
+the exit code, stdout and stderr as fields.`
 		usage = "exec [machine-id] <command>"
 	)
 
@@ -111,7 +112,11 @@ func runMachineExec(ctx context.Context) (err error) {
 	}
 
 	if config.JSONOutput {
-		return render.JSON(io.Out, out)
+		if err := render.JSON(io.Out, out); err != nil {
+			return err
+		}
+
+		return exitStatus(out.ExitCode)
 	}
 
 	if out.ExitCode != 0 {
@@ -125,5 +130,15 @@ func runMachineExec(ctx context.Context) (err error) {
 		fmt.Fprint(io.ErrOut, out.StdErr)
 	}
 
-	return
+	return exitStatus(out.ExitCode)
+}
+
+// exitStatus makes fly exit with the remote command's status, without
+// printing another error.
+func exitStatus(code int32) error {
+	if code == 0 {
+		return nil
+	}
+
+	return &tracecmd.ExitError{Code: int(code)}
 }

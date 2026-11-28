@@ -152,7 +152,7 @@ func runUpdate(ctx context.Context) (err error) {
 			return err
 		}
 		if !confirmed {
-			fmt.Fprintf(io.Out, "No changes to apply\n")
+			fmt.Fprintf(io.Out, "Update cancelled\n")
 
 			return nil
 		}

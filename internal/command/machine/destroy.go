@@ -88,6 +88,12 @@ func runMachineDestroy(ctx context.Context) (err error) {
 			}
 		}
 
+		if len(machinesToBeDeleted) == 0 {
+			fmt.Fprintf(iostreams.FromContext(ctx).Out, "No machine uses image %s, exiting\n", image)
+
+			return nil
+		}
+
 		confirmed, err := prompt.Confirm(ctx,
 			fmt.Sprintf("%d Machines (%s) will be destroyed, continue?",
 				len(machinesToBeDeleted),

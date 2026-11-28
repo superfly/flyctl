@@ -167,8 +167,10 @@ func TestRunMachineDestroyHeadlessSelection(t *testing.T) {
 			ctx = appconfig.WithName(ctx, "selected-app")
 			calls := 0
 			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
-				ListActiveFunc: func(context.Context, string) ([]*fly.Machine, error) { return nil, nil },
-				DestroyFunc:    func(context.Context, string, fly.RemoveMachineInput, string) error { calls++; return nil },
+				ListActiveFunc: func(context.Context, string) ([]*fly.Machine, error) {
+					return []*fly.Machine{{ID: "m1", ImageRef: fly.MachineImageRef{Repository: "nginx", Tag: "latest"}}}, nil
+				},
+				DestroyFunc: func(context.Context, string, fly.RemoveMachineInput, string) error { calls++; return nil },
 			})
 			err := runMachineDestroy(ctx)
 			if tc.wantErr != nil {
@@ -179,4 +181,21 @@ func TestRunMachineDestroyHeadlessSelection(t *testing.T) {
 			require.Zero(t, calls)
 		})
 	}
+}
+
+func TestRunMachineDestroyImageWithNoMatchDoesNotPrompt(t *testing.T) {
+	cmd := newDestroy()
+	require.NoError(t, cmd.ParseFlags([]string{"--image", "nginx:typo"}))
+	ios, _, out, _ := iostreams.Test()
+	ctx := iostreams.NewContext(flag.NewContext(t.Context(), cmd.Flags()), ios)
+	ctx = appconfig.WithName(ctx, "selected-app")
+	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+		ListActiveFunc: func(context.Context, string) ([]*fly.Machine, error) {
+			return []*fly.Machine{{ID: "m1", ImageRef: fly.MachineImageRef{Repository: "nginx", Tag: "latest"}}}, nil
+		},
+	})
+
+	// Without a terminal, a prompt would fail with ErrNonInteractive.
+	require.NoError(t, runMachineDestroy(ctx))
+	require.Contains(t, out.String(), "No machine uses image nginx:typo")
 }
