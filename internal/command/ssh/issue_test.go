@@ -5,8 +5,10 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/pem"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -24,7 +26,13 @@ import (
 
 func runIssueForTest(t *testing.T, args ...string) error {
 	t.Helper()
-	t.Setenv("FLY_ORG", "")
+
+	return runIssueWithOrgEnv(t, "", args...)
+}
+
+func runIssueWithOrgEnv(t *testing.T, orgEnv string, args ...string) error {
+	t.Helper()
+	t.Setenv("FLY_ORG", orgEnv)
 
 	io, _, _, _ := iostreams.Test()
 	ctx := iostreams.NewContext(t.Context(), io)
@@ -135,4 +143,66 @@ func TestIssueUsesLoneArgumentAsPathWithOrgFlag(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "id_fly")
 	require.NoError(t, runIssueForTest(t, "--org", "acme", path))
 	requireCredential(t, path)
+}
+
+func TestIssueUsesLoneArgumentAsPathWithOrgEnv(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "id_fly")
+	require.NoError(t, runIssueWithOrgEnv(t, "acme", path))
+	requireCredential(t, path)
+}
+
+func failWritesTo(t *testing.T, suffix string) {
+	t.Helper()
+	orig := writeTemp
+	t.Cleanup(func() { writeTemp = orig })
+	writeTemp = func(path string, data []byte) (string, error) {
+		if strings.HasSuffix(path, suffix) {
+			return "", errors.New("disk full")
+		}
+
+		return orig(path, data)
+	}
+}
+
+func TestIssueFailedWriteLeavesNoFiles(t *testing.T) {
+	for _, suffix := range []string{"id_fly", "-cert.pub"} {
+		t.Run(suffix, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "id_fly")
+			failWritesTo(t, suffix)
+
+			require.ErrorContains(t, runIssueForTest(t, "acme", path), "disk full")
+
+			entries, err := os.ReadDir(dir)
+			require.NoError(t, err)
+			require.Empty(t, entries)
+		})
+	}
+}
+
+func TestIssueFailedOverwriteKeepsOldCredential(t *testing.T) {
+	for _, suffix := range []string{"id_fly", "-cert.pub"} {
+		t.Run(suffix, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "id_fly")
+			require.NoError(t, runIssueForTest(t, "acme", path))
+			key, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(path+"-cert.pub", []byte("old-cert"), 0o600))
+
+			failWritesTo(t, suffix)
+			require.ErrorContains(t, runIssueForTest(t, "acme", path, "--overwrite"), "disk full")
+
+			after, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.Equal(t, key, after)
+			cert, err := os.ReadFile(path + "-cert.pub")
+			require.NoError(t, err)
+			require.Equal(t, "old-cert", string(cert))
+
+			entries, err := os.ReadDir(dir)
+			require.NoError(t, err)
+			require.Len(t, entries, 2, "no temporary files left behind")
+		})
+	}
 }

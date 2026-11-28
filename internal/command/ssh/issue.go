@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/mail"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/ejcx/sshcert"
@@ -22,7 +23,6 @@ import (
 	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/command/orgs"
 	"github.com/superfly/flyctl/internal/flag"
-	"github.com/superfly/flyctl/internal/flag/flagnames"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/iostreams"
@@ -102,8 +102,8 @@ func runSSHIssue(ctx context.Context) (err error) {
 	case 0:
 		// neither
 	case 1:
-		// org only, unless --org already named it
-		if flag.IsSpecified(ctx, flagnames.Org) {
+		// org only, unless --org or FLY_ORG already named it
+		if flag.GetOrg(ctx) != "" {
 			if _, err = mail.ParseAddress(args[0]); err == nil {
 				emails = args[0]
 			} else {
@@ -160,12 +160,12 @@ func runSSHIssue(ctx context.Context) (err error) {
 			return err
 		}
 
-		fmt.Printf("Populated agent with cert:\n%s\n", icert.Certificate)
+		fmt.Fprintf(out, "Populated agent with cert:\n%s\n", icert.Certificate)
 
 		return nil
 	}
 
-	fmt.Printf(`
+	fmt.Fprintf(out, `
 !!!! WARNING: We're now prompting you to save an SSH private key and certificate       !!!!
 !!!! (the private key in "id_whatever" and the certificate in "id_whatever-cert.pub"). !!!!
 !!!! These SSH credentials are time-limited and handling them in files is clunky;      !!!!
@@ -174,8 +174,9 @@ func runSSHIssue(ctx context.Context) (err error) {
 `)
 
 	var (
-		pf *os.File
-		cf *os.File
+		pf      *os.File
+		cf      *os.File
+		existed bool
 	)
 
 	for pf == nil || cf == nil {
@@ -194,7 +195,7 @@ func runSSHIssue(ctx context.Context) (err error) {
 		// Existing files are only truncated once both are open, so a failure
 		// to open either leaves them as they were.
 		mode := os.O_WRONLY | os.O_CREATE
-		existed := false
+		existed = false
 		if !flag.GetBool(ctx, "overwrite") {
 			mode |= os.O_EXCL
 		} else if _, err = os.Stat(rootname); err == nil {
@@ -232,17 +233,22 @@ func runSSHIssue(ctx context.Context) (err error) {
 		}
 	}
 
-	if err := writeAndClose(cf, []byte(icert.Certificate)); err != nil {
-		pf.Close()
+	// The open files only reserve the paths. The contents are written to
+	// temporary files and renamed into place, so a failed write never leaves
+	// a truncated key behind.
+	pf.Close()
+	cf.Close()
 
-		return fmt.Errorf("can't write certificate file: %w", err)
+	if err := writeCredential(rootname, MarshalED25519PrivateKey(priv, flyKeyComment), []byte(icert.Certificate)); err != nil {
+		if !existed {
+			os.Remove(rootname)
+			os.Remove(rootname + "-cert.pub")
+		}
+
+		return err
 	}
 
-	if err := writeAndClose(pf, MarshalED25519PrivateKey(priv, flyKeyComment)); err != nil {
-		return fmt.Errorf("can't write private key file: %w", err)
-	}
-
-	fmt.Printf("Wrote %d-hour SSH credential to %s, %s-cert.pub\n", hours, rootname, rootname)
+	fmt.Fprintf(out, "Wrote %d-hour SSH credential to %s, %s-cert.pub\n", hours, rootname, rootname)
 
 	return nil
 }
@@ -291,14 +297,48 @@ func isFlyPrivateKey(buf []byte) bool {
 	return pk.Keytype == ssh.KeyAlgoED25519 && pk.Comment == flyKeyComment
 }
 
-// writeAndClose replaces f's contents with data and closes it.
-func writeAndClose(f *os.File, data []byte) error {
-	err := f.Truncate(0)
-	if err == nil {
-		_, err = f.Write(data)
+// writeCredential writes the private key to path and the certificate to
+// path-cert.pub. Both are written to temporary files first, so the existing
+// files stay intact unless both writes succeed.
+func writeCredential(path string, key, cert []byte) error {
+	keyTmp, err := writeTemp(path, key)
+	if err != nil {
+		return fmt.Errorf("can't write private key file: %w", err)
+	}
+	defer os.Remove(keyTmp)
+
+	certTmp, err := writeTemp(path+"-cert.pub", cert)
+	if err != nil {
+		return fmt.Errorf("can't write certificate file: %w", err)
+	}
+	defer os.Remove(certTmp)
+
+	if err := os.Rename(certTmp, path+"-cert.pub"); err != nil {
+		return fmt.Errorf("can't write certificate file: %w", err)
 	}
 
-	return errors.Join(err, f.Close())
+	if err := os.Rename(keyTmp, path); err != nil {
+		return fmt.Errorf("can't write private key file: %w", err)
+	}
+
+	return nil
+}
+
+// writeTemp is a variable so tests can make writes fail.
+var writeTemp = func(path string, data []byte) (string, error) {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp*")
+	if err != nil {
+		return "", err
+	}
+
+	_, err = f.Write(data)
+	if err = errors.Join(err, f.Close()); err != nil {
+		os.Remove(f.Name())
+
+		return "", err
+	}
+
+	return f.Name(), nil
 }
 
 // stolen from `mikesmitty`, thanks, you are a mikesmitty and a scholar
