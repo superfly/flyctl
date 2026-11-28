@@ -78,15 +78,15 @@ the private network are rejected.
 		},
 		flag.String{
 			Name:        "bearer-token",
-			Description: "Bearer token to authenticate with. Defaults to the value of the FLY_MCP_BEARER_TOKEN environment variable.",
+			Description: "Bearer token to authenticate with. Ignored when FLY_MCP_BEARER_TOKEN is set.",
 		},
 		flag.String{
 			Name:        "user",
-			Description: "User to authenticate with. Defaults to the value of the FLY_MCP_USER environment variable.",
+			Description: "User to authenticate with. Ignored when FLY_MCP_USER is set.",
 		},
 		flag.String{
 			Name:        "password",
-			Description: "Password to authenticate with. Defaults to the value of the FLY_MCP_PASSWORD environment variable.",
+			Description: "Password to authenticate with. Ignored when FLY_MCP_PASSWORD is set.",
 		},
 		flag.Bool{
 			Name:        "private",

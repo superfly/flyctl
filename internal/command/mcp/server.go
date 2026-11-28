@@ -49,7 +49,10 @@ access token: apps, machines, volumes, secrets, certificates, IPs, logs,
 organizations and status. Those tools include destructive ones, such as
 destroying apps, Machines and volumes. By default it serves MCP over stdio.
 With ` + "`--stream`" + ` or ` + "`--sse`" + `, it serves HTTP on 127.0.0.1 port 8080
-instead (see ` + "`--port`" + ` and ` + "`--bind-addr`" + `).
+instead (see ` + "`--port`" + ` and ` + "`--bind-addr`" + `). HTTP mode has no
+authentication: a request without its own token runs with yours, so anyone
+who can reach the port can run these tools as you. Don't bind it to an
+address other machines can reach.
 
 With a client flag (such as ` + "`--claude`" + `) or ` + "`--config`" + `, the server doesn't
 start: instead an entry named "flyctl" (or ` + "`--server`" + `) is written to that

@@ -31,14 +31,16 @@ or use ` + "`--image`" + ` to run an image's own entrypoint and CMD.
 
 The app is created with ` + "`fly launch --yes --no-deploy`" + ` and then deployed
 to a single Machine, which suspends when idle unless you change
-` + "`--auto-stop`" + `. The app name defaults to ` + "`--name`" + ` or a name derived
-from the command. This creates billable resources; remove them with
+` + "`--auto-stop`" + `. The app is named after ` + "`--name`" + `, else ` + "`--server`" + `, else a
+name derived from the command, and gets a random suffix if that name is
+taken. This creates billable resources; remove them with
 ` + "`fly mcp destroy`" + `.
 
 With a client flag (such as ` + "`--claude`" + `) or ` + "`--config`" + ` (an absolute path),
 the server is also added to that client's config with ` + "`fly mcp add`" + `, which
-by default sets up bearer-token authentication. Without one, no client is
-configured and no token is generated.
+by default sets up bearer-token authentication. Without one (and without
+` + "`--inspector`" + `, which also runs ` + "`fly mcp add`" + `), no client is configured
+and no token is generated.
 `
 		usage = "launch command"
 	)
