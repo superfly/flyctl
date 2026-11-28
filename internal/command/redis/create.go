@@ -79,8 +79,8 @@ To skip every prompt in a terminal, pass ` + "`--org`" + `, ` + "`--name`" + `, 
 fixed-price plan, also pass ` + "`--enable-auto-upgrade`" + ` (or
 ` + "`--enable-auto-upgrade=false`" + `).
 
-Without a terminal, only the organization and the region are required. The
-name is generated if you don't pass one, and eviction, auto-upgrade,
+Without a terminal, only the region is required, plus the organization
+unless your personal organization is your only one. The name is generated if you don't pass one, and eviction, auto-upgrade,
 ProdPack and replicas are off unless you turn them on with flags. When the
 database is ready, its connection URL is printed.`
 

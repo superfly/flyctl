@@ -28,8 +28,7 @@ func New() *cobra.Command {
 
 		long = `Create, list, extend, fork and destroy Fly Volumes, the persistent
 storage for Fly Machines. Each volume is pinned to one physical host in
-one region. Start with
-` + "`fly volumes list`" + ` or ` + "`fly volumes create`" + `.
+one region. Start with ` + "`fly volumes list`" + ` or ` + "`fly volumes create`" + `.
 
 Learn how volumes work: https://docs.fly.io/volumes/overview`
 

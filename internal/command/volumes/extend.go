@@ -24,9 +24,9 @@ func newExtend() *cobra.Command {
 
 		long = `Grow a Fly Volume to the size given by ` + "`--size`" + `, which is required. Give a
 size in gigabytes (such as 20) or with units (such as 20gb), or prefix it
-with + to add to the current size (such as +10 with a volume ID). With no
-volume ID, you pick a volume of the app from a list in a terminal; without a
-terminal, the ID is required. The app comes from ` + "`--app`" + `, ` + "`FLY_APP`" + ` or
+with + to add to the current size (such as +10). With no volume ID, you pick
+a volume of the app from a list in a terminal; without a terminal, the ID is
+required. The app comes from ` + "`--app`" + `, ` + "`FLY_APP`" + ` or
 fly.toml, even when you pass a volume ID.
 
 Most machines see the new size without a restart. If a machine needs one,

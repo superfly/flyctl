@@ -22,8 +22,8 @@ func newUpdate() *cobra.Command {
 
 		long = `Change a Fly Volume's snapshot settings: how many days snapshots are kept,
 and whether scheduled snapshots are taken. Settings you don't pass are left
-as they are. The app comes from ` + "`--app`" + `, ` + "`FLY_APP`" + ` or fly.toml. To change
-the size, use ` + "`fly volumes extend`" + `.`
+as they are. Unless ` + "`--app`" + `, ` + "`FLY_APP`" + ` or fly.toml sets the app, it's
+looked up from the volume ID. To change the size, use ` + "`fly volumes extend`" + `.`
 
 		usage = "update <volume id>"
 	)
