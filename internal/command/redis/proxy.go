@@ -3,6 +3,7 @@ package redis
 import (
 	"context"
 	"fmt"
+	"io"
 
 	"github.com/spf13/cobra"
 	"github.com/superfly/flyctl/agent"
@@ -12,15 +13,21 @@ import (
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/uiexutil"
+	"github.com/superfly/flyctl/iostreams"
 	"github.com/superfly/flyctl/proxy"
-	"github.com/superfly/flyctl/terminal"
 )
 
 func newProxy() (cmd *cobra.Command) {
 	const (
-		long = `Proxy to a Redis database`
+		short = "Proxy a local port to an Upstash Redis database"
+		long  = `Forward local port 16379 to an Upstash Redis database over your
+organization's private network, and print the database password so you can
+connect with any Redis client. You pick the database from a list, so this
+needs a terminal; pass ` + "`--org`" + ` or set ` + "`FLY_ORG`" + ` to list only one
+organization's databases.
 
-		short = long
+For a redis-cli session, use ` + "`fly redis connect`" + ` instead.`
+
 		usage = "proxy"
 	)
 
@@ -41,9 +48,16 @@ func runProxy(ctx context.Context) (err error) {
 		return err
 	}
 
-	terminal.Infof("Proxying redis to port \"%s\" with password \"%s\"", localProxyPort, password)
+	printProxyInfo(iostreams.FromContext(ctx).Out, localProxyPort, password)
 
 	return proxy.Connect(ctx, params)
+}
+
+// printProxyInfo tells the user where to connect and with which password. It
+// writes to out rather than through the logger, which also writes to
+// flyctl's log file and hides Info lines at higher log levels.
+func printProxyInfo(out io.Writer, port, password string) {
+	fmt.Fprintf(out, "Proxying redis to port \"%s\" with password \"%s\"\n", port, password)
 }
 
 func getRedisProxyParams(ctx context.Context, localProxyPort string) (*proxy.ConnectParams, string, error) {
