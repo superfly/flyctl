@@ -5,6 +5,7 @@ import (
 	"fmt"
 
 	"github.com/spf13/cobra"
+	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
@@ -42,15 +43,19 @@ func runList(ctx context.Context) (err error) {
 		return fmt.Errorf("failed to list postgres clusters: %w", err)
 	}
 
+	// if --json
+	if cfg.JSONOutput {
+		if apps == nil {
+			apps = []fly.App{} // [] rather than null
+		}
+
+		return render.JSON(io.Out, apps)
+	}
+
 	if len(apps) == 0 {
 		fmt.Fprintln(io.Out, "No postgres clusters found")
 
 		return
-	}
-
-	// if --json
-	if cfg.JSONOutput {
-		return render.JSON(io.Out, apps)
 	}
 
 	rows := make([][]string, 0, len(apps))

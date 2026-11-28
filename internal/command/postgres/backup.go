@@ -158,6 +158,11 @@ func runBackupRestore(ctx context.Context) error {
 		imageRef = leader.FullImageRef()
 	}
 
+	autostart, volumeSize, err := restoreSettingsFrom(leader)
+	if err != nil {
+		return err
+	}
+
 	// Build the input for the new cluster using the leader's configuration.
 	input := &flypg.CreateClusterInput{
 		AppName:                   destAppName,
@@ -167,9 +172,9 @@ func runBackupRestore(ctx context.Context) error {
 		ImageRef:                  imageRef,
 		Region:                    leader.Region,
 		Manager:                   flypg.ReplicationManager,
-		Autostart:                 *leader.Config.Services[0].Autostart,
+		Autostart:                 autostart,
 		BackupsEnabled:            false,
-		VolumeSize:                &leader.Config.Mounts[0].SizeGb,
+		VolumeSize:                &volumeSize,
 		Guest:                     leader.Config.Guest,
 		BarmanRemoteRestoreConfig: restoreSecret,
 	}
@@ -177,6 +182,25 @@ func runBackupRestore(ctx context.Context) error {
 	launcher := flypg.NewLauncher(client)
 
 	return launcher.LaunchMachinesPostgres(ctx, input, false)
+}
+
+// restoreSettingsFrom returns the autostart setting and volume size the
+// restored cluster copies from the source primary. Autostart is false when
+// the primary has no service or doesn't set it, as with fly postgres create.
+func restoreSettingsFrom(leader *fly.Machine) (autostart bool, volumeSize int, err error) {
+	if leader.Config == nil {
+		return false, 0, fmt.Errorf("machine %s has no config to copy", leader.ID)
+	}
+
+	if len(leader.Config.Mounts) == 0 {
+		return false, 0, fmt.Errorf("machine %s has no volume, so there's no volume size to copy", leader.ID)
+	}
+
+	if services := leader.Config.Services; len(services) > 0 && services[0].Autostart != nil {
+		autostart = *services[0].Autostart
+	}
+
+	return autostart, leader.Config.Mounts[0].SizeGb, nil
 }
 
 func newBackupCreate() *cobra.Command {

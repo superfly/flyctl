@@ -2,6 +2,7 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 
@@ -76,7 +77,7 @@ func newImport() *cobra.Command {
 	return cmd
 }
 
-func runImport(ctx context.Context) error {
+func runImport(ctx context.Context) (err error) {
 	var (
 		appName = appconfig.NameFromContext(ctx)
 
@@ -138,6 +139,14 @@ func runImport(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("failed to set secrets: %s", err)
 	}
+
+	// The secret holds the source database's password, so remove it however
+	// the import ends, including on Ctrl-C.
+	defer func() {
+		if unsetErr := unsetSourceURI(context.WithoutCancel(ctx), flapsClient, app.Name); unsetErr != nil {
+			err = errors.Join(err, unsetErr)
+		}
+	}()
 
 	ctx, err = apps.BuildContextForApp(ctx, app)
 	if err != nil {
@@ -209,10 +218,13 @@ func runImport(ctx context.Context) error {
 		return fmt.Errorf("failed to run ssh: %s", err)
 	}
 
-	// Unset secret
-	err = appsecrets.Update(ctx, flapsClient, app.Name, nil, []string{"SOURCE_DATABASE_URI"})
-	if err != nil {
-		return fmt.Errorf("failed to unset secrets: %s", err)
+	return nil
+}
+
+// unsetSourceURI removes the SOURCE_DATABASE_URI secret that runImport sets.
+func unsetSourceURI(ctx context.Context, flapsClient flapsutil.FlapsClient, appName string) error {
+	if err := appsecrets.Update(ctx, flapsClient, appName, nil, []string{"SOURCE_DATABASE_URI"}); err != nil {
+		return fmt.Errorf("failed to unset the SOURCE_DATABASE_URI secret, which holds the source database's password; remove it with `fly secrets unset SOURCE_DATABASE_URI -a %s`: %w", appName, err)
 	}
 
 	return nil

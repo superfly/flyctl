@@ -129,15 +129,7 @@ func showSettings(ctx context.Context, app *flaps.App, manager string, leaderIP 
 		case "integer":
 			desc = fmt.Sprintf("%s (%s, %s)", desc, setting.MinVal, setting.MaxVal)
 		case "real":
-			min, err := strconv.ParseFloat(setting.MinVal, 32)
-			if err != nil {
-				return nil
-			}
-			max, err := strconv.ParseFloat(setting.MaxVal, 32)
-			if err != nil {
-				return err
-			}
-			desc = fmt.Sprintf("%s (%.1f, %.1f)", desc, min, max)
+			desc = fmt.Sprintf("%s (%s, %s)", desc, formatReal(setting.MinVal), formatReal(setting.MaxVal))
 		case "bool":
 			desc = fmt.Sprintf("%s [on, off]", desc)
 		}
@@ -168,4 +160,15 @@ func showSettings(ctx context.Context, app *flaps.App, manager string, leaderIP 
 	}
 
 	return nil
+}
+
+// formatReal shows a real-typed bound to one decimal place, or as reported
+// when it isn't a number, so one odd bound doesn't hide the whole table.
+func formatReal(v string) string {
+	f, err := strconv.ParseFloat(v, 32)
+	if err != nil {
+		return v
+	}
+
+	return fmt.Sprintf("%.1f", f)
 }
