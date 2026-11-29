@@ -188,15 +188,22 @@ func runSSHIssue(ctx context.Context) (err error) {
 		pf      *os.File
 		cf      *os.File
 		existed bool
+		// rejected is why the last path couldn't be used. When flyctl can't
+		// prompt for another path, it is returned instead of the prompt
+		// error, since retrying the same path would never succeed.
+		rejected error
 	)
 
 	for pf == nil || cf == nil {
 		if rootname == "" {
 			message := "Path to store private key: "
 			if err := prompt.String(ctx, &rootname, message, "", true); err != nil {
+				if rejected != nil && prompt.IsNonInteractive(err) {
+					return &rejectedPathError{reason: rejected, promptErr: err}
+				}
+
 				return err
 			}
-
 		}
 
 		if flag.GetBool(ctx, "dotssh") {
@@ -213,11 +220,14 @@ func runSSHIssue(ctx context.Context) (err error) {
 			existed = true
 			if buf, err := os.ReadFile(rootname); err != nil {
 				fmt.Fprintf(out, "File exists, but we can't read it to make sure it's safe to overwrite: %s\n", err)
+				// The read error already names the path.
+				rejected = fmt.Errorf("file exists, but we can't read it to make sure it's safe to overwrite: %w", err)
 				rootname = ""
 
 				continue
 			} else if !isFlyPrivateKey(buf) {
 				fmt.Fprintf(out, "File exists, but isn't a fly.io ed25519 private key\n")
+				rejected = fmt.Errorf("%s exists, but isn't a fly.io ed25519 private key, so it won't be overwritten", rootname)
 				rootname = ""
 
 				continue
@@ -227,6 +237,7 @@ func runSSHIssue(ctx context.Context) (err error) {
 		pf, err = os.OpenFile(rootname, mode, 0o600)
 		if err != nil {
 			fmt.Fprintf(out, "Can't open private key file: %s\n", err)
+			rejected = fmt.Errorf("can't open private key file: %w", err)
 			rootname = ""
 
 			continue
@@ -240,6 +251,7 @@ func runSSHIssue(ctx context.Context) (err error) {
 				os.Remove(rootname)
 			}
 			fmt.Fprintf(out, "Can't open certificate file %s: %s\n", rootname+"-cert.pub", err)
+			rejected = fmt.Errorf("can't open certificate file: %w", err)
 			rootname = ""
 		}
 	}
@@ -263,6 +275,18 @@ func runSSHIssue(ctx context.Context) (err error) {
 
 	return nil
 }
+
+// rejectedPathError is returned when fly ssh issue rejected a path and can't
+// prompt for another. It reads as the reason the path was rejected, and still
+// matches prompt.IsNonInteractive through the prompt error it wraps.
+type rejectedPathError struct {
+	reason    error
+	promptErr error
+}
+
+func (e *rejectedPathError) Error() string { return e.reason.Error() }
+
+func (e *rejectedPathError) Unwrap() []error { return []error{e.reason, e.promptErr} }
 
 // flyKeyComment marks the private keys that fly ssh issue writes.
 const flyKeyComment = "fly.io"
