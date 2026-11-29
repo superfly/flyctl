@@ -39,7 +39,7 @@ sent, and the user will be pending until they respond.
 func runInvite(ctx context.Context) error {
 	client := flyutil.ClientFromContext(ctx)
 
-	org, err := OrgFromEnvVarOrFirstArgOrSelect(ctx, AdminOnly)
+	org, err := orgFromSlugArg(ctx, AdminOnly)
 	if err != nil {
 		return err
 	}

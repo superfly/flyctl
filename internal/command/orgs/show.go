@@ -39,7 +39,7 @@ associated member. Details full list of members and roles.
 
 func runShow(ctx context.Context) (err error) {
 	client := flyutil.ClientFromContext(ctx)
-	selectedOrg, err := OrgFromEnvVarOrFirstArgOrSelect(ctx)
+	selectedOrg, err := orgFromSlugArg(ctx)
 	if err != nil {
 		return err
 	}

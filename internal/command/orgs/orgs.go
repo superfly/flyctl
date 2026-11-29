@@ -119,6 +119,21 @@ func OrgFromEnvVarOrFirstArgOrSelect(ctx context.Context, filters ...Filter) (*u
 	return OrgFromSlug(ctx, slug)
 }
 
+// orgFromSlugArg resolves the organization for the orgs subcommands whose
+// first argument is an organization slug. OrgFromEnvVarOrFirstArgOrSelect
+// prefers --org and FLY_ORG over that argument, so with FLY_ORG exported
+// `fly orgs delete staging` would act on the FLY_ORG organization instead.
+// A slug argument that disagrees with them is an error instead.
+func orgFromSlugArg(ctx context.Context, filters ...Filter) (*uiex.Organization, error) {
+	if args := flag.Args(ctx); len(args) > 0 {
+		if org := flag.GetOrg(ctx); org != "" && org != args[0] {
+			return nil, fmt.Errorf("the organization argument %q doesn't match %q from --org or FLY_ORG; unset FLY_ORG or pass the same organization", args[0], org)
+		}
+	}
+
+	return OrgFromEnvVarOrFirstArgOrSelect(ctx, filters...)
+}
+
 func OrgFromFlagOrSelect(ctx context.Context, filters ...Filter) (*uiex.Organization, error) {
 	slug, err := slugFromArgOrSelect(ctx, flag.GetOrg(ctx), filters...)
 	if err != nil {

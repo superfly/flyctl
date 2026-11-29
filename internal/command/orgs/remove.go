@@ -32,7 +32,7 @@ invitation to join (if not, see orgs revoke).
 
 func runRemove(ctx context.Context) error {
 	client := flyutil.ClientFromContext(ctx)
-	selectedOrg, err := OrgFromEnvVarOrFirstArgOrSelect(ctx, AdminOnly)
+	selectedOrg, err := orgFromSlugArg(ctx, AdminOnly)
 	if err != nil {
 		return err
 	}

@@ -34,7 +34,7 @@ func newDelete() *cobra.Command {
 }
 
 func runDelete(ctx context.Context) error {
-	org, err := OrgFromEnvVarOrFirstArgOrSelect(ctx, AdminOnly)
+	org, err := orgFromSlugArg(ctx, AdminOnly)
 	if err != nil {
 		return err
 	}
