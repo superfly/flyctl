@@ -49,13 +49,18 @@ if you have work you want to keep.
 func newCheckpointCreate() *cobra.Command {
 	const (
 		short = "Create a checkpoint."
-		long  = short + "\n"
+
+		long = `Save the sprite's current writable filesystem state as a new checkpoint,
+which 'fly sprites restore' can roll back to later. Use --comment to say what
+the checkpoint holds.
+`
 	)
 
 	cmd := newCommand("create [flags]", short, long, runCheckpointCreate)
 	cmd.Args = cobra.NoArgs
 
 	flag.Add(cmd,
+		flag.JSONOutput(),
 		flag.String{
 			Name:        "comment",
 			Description: "A comment describing this checkpoint",
@@ -102,6 +107,13 @@ func consumeProgress(stream progressStream, what string, handle func(*sprites.St
 	}
 }
 
+// checkpointResultJSON is what the checkpoint commands that change something
+// print with --json.
+type checkpointResultJSON struct {
+	Sprite     string `json:"sprite"`
+	Checkpoint string `json:"checkpoint,omitempty"`
+}
+
 func runCheckpointCreate(ctx context.Context, s *session) error {
 	io := iostreams.FromContext(ctx)
 	colorize := io.ColorScheme()
@@ -135,6 +147,10 @@ func runCheckpointCreate(ctx context.Context, s *session) error {
 		return err
 	}
 
+	if flag.GetBool(ctx, "json") {
+		return writeJSON(io.Out, checkpointResultJSON{Sprite: name, Checkpoint: id})
+	}
+
 	if id == "" {
 		fmt.Fprintf(io.Out, "%s Checkpoint created\n", colorize.SuccessIcon())
 		return nil
@@ -149,7 +165,10 @@ func runCheckpointCreate(ctx context.Context, s *session) error {
 func newCheckpointList() *cobra.Command {
 	const (
 		short = "List checkpoints."
-		long  = short + "\n"
+
+		long = `List a sprite's checkpoints, newest first, with when each was created and
+its comment. Automatic checkpoints are left out unless --include-auto is set.
+`
 	)
 
 	cmd := newCommand("list [flags]", short, long, runCheckpointList)
@@ -220,7 +239,10 @@ func runCheckpointList(ctx context.Context, s *session) error {
 func newCheckpointInfo() *cobra.Command {
 	const (
 		short = "Show a checkpoint's details."
-		long  = short + "\n"
+
+		long = `Show when a checkpoint was created, its comment, and the history of
+versions it was built from.
+`
 	)
 
 	cmd := newCommand("info [flags] <version-id>", short, long, runCheckpointInfo)
@@ -272,13 +294,19 @@ func runCheckpointInfo(ctx context.Context, s *session) error {
 func newCheckpointDelete() *cobra.Command {
 	const (
 		short = "Delete a checkpoint."
-		long  = short + "\n"
+
+		long = `Permanently delete a checkpoint, which can then no longer be restored. The
+active checkpoint cannot be deleted. Asks for confirmation unless --yes is set.
+`
 	)
 
 	cmd := newCommand("delete [flags] <version-id>", short, long, runCheckpointDelete)
 	cmd.Args = cobra.ExactArgs(1)
 	cmd.Aliases = []string{"rm"}
-	cmd.Example = `  fly sprites checkpoint delete v3`
+	cmd.Example = `  fly sprites checkpoint delete v3
+  fly sprites checkpoint delete --yes v3`
+
+	flag.Add(cmd, flag.Yes(), flag.JSONOutput())
 
 	return cmd
 }
@@ -294,6 +322,18 @@ func runCheckpointDelete(ctx context.Context, s *session) error {
 
 	id := flag.FirstArg(ctx)
 
+	if !flag.GetYes(ctx) {
+		msg := fmt.Sprintf("Delete checkpoint %s of sprite %s? It cannot be restored afterwards.", id, name)
+
+		switch confirmed, err := confirm(ctx, msg, "deleting a checkpoint"); {
+		case err != nil:
+			return err
+		case !confirmed:
+			fmt.Fprintln(io.Out, "Cancelled.")
+			return nil
+		}
+	}
+
 	resp, err := s.request(ctx, http.MethodDelete,
 		"/v1/sprites/"+url.PathEscape(name)+"/checkpoints/"+url.PathEscape(id))
 	if err != nil {
@@ -303,7 +343,12 @@ func runCheckpointDelete(ctx context.Context, s *session) error {
 
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusNoContent:
+		if flag.GetBool(ctx, "json") {
+			return writeJSON(io.Out, checkpointResultJSON{Sprite: name, Checkpoint: id})
+		}
+
 		fmt.Fprintf(io.Out, "%s Checkpoint %s deleted\n", colorize.SuccessIcon(), colorize.Bold(id))
+
 		return nil
 	case http.StatusNotFound:
 		return fmt.Errorf("checkpoint %s not found", id)
@@ -342,6 +387,8 @@ func newCheckpointRestore() *cobra.Command {
 	cmd := newCommand("restore [flags] <version-id>", "Restore from a checkpoint.", restoreLong, runRestore)
 	cmd.Args = cobra.ExactArgs(1)
 
+	flag.Add(cmd, flag.JSONOutput())
+
 	return cmd
 }
 
@@ -350,6 +397,8 @@ func newRestore() *cobra.Command {
 	cmd.Args = cobra.ExactArgs(1)
 	cmd.Example = `  fly sprites restore v1
   fly sprites restore -o my-org -s my-sprite v2`
+
+	flag.Add(cmd, flag.JSONOutput())
 
 	return cmd
 }
@@ -382,6 +431,10 @@ func runRestore(ctx context.Context, s *session) error {
 	})
 	if err != nil {
 		return err
+	}
+
+	if flag.GetBool(ctx, "json") {
+		return writeJSON(io.Out, checkpointResultJSON{Sprite: name, Checkpoint: id})
 	}
 
 	fmt.Fprintf(io.Out, "%s Restored to checkpoint %s\n", colorize.SuccessIcon(), colorize.Bold(id))

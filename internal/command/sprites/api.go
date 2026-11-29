@@ -38,7 +38,7 @@ Everything after the path is passed to curl.
 	// Stop parsing flags at the path so curl's options reach curl.
 	cmd.Flags().SetInterspersed(false)
 
-	return cmd
+	return streaming(cmd)
 }
 
 func runAPI(ctx context.Context, s *session) error {

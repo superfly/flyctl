@@ -636,7 +636,7 @@ func TestCheckpointDeleteStatuses(t *testing.T) {
 			w.WriteHeader(tt.status)
 		})
 
-		e := newEnv(t, newCheckpointDelete(), "--sprite", "dev", "v3")
+		e := newEnv(t, newCheckpointDelete(), "--sprite", "dev", "--yes", "v3")
 		err := runCheckpointDelete(e.ctx, testSession(api))
 
 		assert.Equal(t, []string{"DELETE /v1/sprites/dev/checkpoints/v3"}, api.requests)
@@ -648,6 +648,28 @@ func TestCheckpointDeleteStatuses(t *testing.T) {
 			require.ErrorContains(t, err, tt.wantErr)
 		}
 	}
+}
+
+func TestCheckpointDeleteNeedsConfirmation(t *testing.T) {
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	e := newEnv(t, newCheckpointDelete(), "--sprite", "dev", "v3")
+
+	err := runCheckpointDelete(e.ctx, testSession(api))
+	require.ErrorContains(t, err, "deleting a checkpoint needs confirmation")
+	assert.Empty(t, api.requests, "nothing is deleted without confirmation")
+}
+
+func TestCheckpointDeleteJSON(t *testing.T) {
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	e := newEnv(t, newCheckpointDelete(), "--sprite", "dev", "--yes", "--json", "v3")
+	require.NoError(t, runCheckpointDelete(e.ctx, testSession(api)))
+	assert.JSONEq(t, `{"sprite":"dev","checkpoint":"v3"}`, e.out.String())
 }
 
 // scriptedStream replays checkpoint progress messages.
@@ -704,10 +726,23 @@ func TestSessionsKill(t *testing.T) {
 	assert.Equal(t, "Signaling TERM\nSession ended with exit status 143\n", e.out.String())
 }
 
+func TestSessionsKillJSON(t *testing.T) {
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, `{"type":"signal","message":"Signaling TERM"}`+"\n")
+		io.WriteString(w, `{"type":"complete","exit_code":143}`+"\n")
+	})
+
+	e := newEnv(t, newSessionsKill(), "--sprite", "dev", "--json", "42")
+	require.NoError(t, runSessionsKill(e.ctx, testSession(api)))
+
+	assert.JSONEq(t, `{"sprite":"dev","session":"42","exit_code":143}`, e.out.String())
+	assert.Contains(t, e.errOut.String(), "Signaling TERM")
+}
+
 func TestPrintKillProgressError(t *testing.T) {
 	var out bytes.Buffer
 
-	err := printKillProgress(&out, strings.NewReader(`{"type":"error","message":"session not found: 9"}`+"\n"))
+	_, err := printKillProgress(&out, strings.NewReader(`{"type":"error","message":"session not found: 9"}`+"\n"))
 	require.ErrorContains(t, err, "session not found: 9")
 }
 

@@ -103,7 +103,7 @@ input is refused rather than emptying the file.
 	cmd := newCommand("edit [flags] [<sprite>:]<path>", short, long, runFileEdit)
 	cmd.Args = cobra.ExactArgs(1)
 
-	return cmd
+	return streaming(cmd)
 }
 
 func runFileEdit(ctx context.Context, s *session) error {
@@ -226,6 +226,7 @@ func findEditor() ([]string, error) {
 
 func transferFlags(parentsWhere string) []flag.Flag {
 	return []flag.Flag{
+		flag.JSONOutput(),
 		flag.Bool{
 			Name:        "parents",
 			Shorthand:   "p",
@@ -237,6 +238,55 @@ func transferFlags(parentsWhere string) []flag.Flag {
 			Description: "Copy directories recursively",
 		},
 	}
+}
+
+// transferLog reports the files a push or pull copies and skips: as it goes,
+// one path per line, or with --json as one object at the end.
+type transferLog struct {
+	out  io.Writer
+	json bool
+
+	Copied  []string       `json:"copied"`
+	Skipped []skippedEntry `json:"skipped"`
+}
+
+type skippedEntry struct {
+	Path   string `json:"path"`
+	Reason string `json:"reason"`
+}
+
+func newTransferLog(ctx context.Context) *transferLog {
+	return &transferLog{
+		out:     iostreams.FromContext(ctx).Out,
+		json:    flag.GetBool(ctx, "json"),
+		Copied:  []string{},
+		Skipped: []skippedEntry{},
+	}
+}
+
+func (l *transferLog) copied(path string) {
+	l.Copied = append(l.Copied, path)
+
+	if !l.json {
+		fmt.Fprintln(l.out, path)
+	}
+}
+
+func (l *transferLog) skipped(path, reason string) {
+	l.Skipped = append(l.Skipped, skippedEntry{Path: path, Reason: reason})
+
+	if !l.json {
+		fmt.Fprintf(l.out, "skipping %s: %s\n", path, reason)
+	}
+}
+
+// finish writes the JSON report, if --json asked for one.
+func (l *transferLog) finish() error {
+	if !l.json {
+		return nil
+	}
+
+	return writeJSON(l.out, l)
 }
 
 func newFilePush() *cobra.Command {
@@ -264,7 +314,7 @@ directory that each source is copied into.
 }
 
 func runFilePush(ctx context.Context, s *session) error {
-	ios := iostreams.FromContext(ctx)
+	log := newTransferLog(ctx)
 
 	var (
 		args      = flag.Args(ctx)
@@ -331,7 +381,7 @@ func runFilePush(ctx context.Context, s *session) error {
 		}
 
 		if !info.IsDir() {
-			if err := pushFile(ctx, ios.Out, fsys, source, dest); err != nil {
+			if err := pushFile(ctx, log, fsys, source, dest); err != nil {
 				return err
 			}
 
@@ -342,15 +392,15 @@ func runFilePush(ctx context.Context, s *session) error {
 			return flyerr.WithSuggestion(fmt.Errorf("%s is a directory", source), "Pass --recursive to copy directories.")
 		}
 
-		if err := pushDir(ctx, ios.Out, target, source, dest); err != nil {
+		if err := pushDir(ctx, log, target, source, dest); err != nil {
 			return err
 		}
 	}
 
-	return nil
+	return log.finish()
 }
 
-func pushDir(ctx context.Context, out io.Writer, target remotePath, localDir, remoteDir string) error {
+func pushDir(ctx context.Context, log *transferLog, target remotePath, localDir, remoteDir string) error {
 	fsys := target.fs()
 
 	// Uploading a file creates its parent directories, so only directories
@@ -378,12 +428,12 @@ func pushDir(ctx context.Context, out io.Writer, target remotePath, localDir, re
 		case !d.Type().IsRegular():
 			// Symlinks, devices and sockets have no portable representation
 			// over the file API.
-			fmt.Fprintf(out, "skipping %s: not a regular file\n", local)
+			log.skipped(local, "not a regular file")
 			return nil
 		default:
 			delete(empty, path.Dir(remote))
 
-			return pushFile(ctx, out, fsys, local, remote)
+			return pushFile(ctx, log, fsys, local, remote)
 		}
 	})
 	if err != nil || len(empty) == 0 {
@@ -407,7 +457,7 @@ func pushDir(ctx context.Context, out io.Writer, target remotePath, localDir, re
 	return nil
 }
 
-func pushFile(ctx context.Context, out io.Writer, fsys sprites.FS, local, remote string) error {
+func pushFile(ctx context.Context, log *transferLog, fsys sprites.FS, local, remote string) error {
 	info, err := os.Stat(local)
 	if err != nil {
 		return err
@@ -422,7 +472,7 @@ func pushFile(ctx context.Context, out io.Writer, fsys sprites.FS, local, remote
 		return fmt.Errorf("failed to upload %s to %s: %w", local, remote, err)
 	}
 
-	fmt.Fprintln(out, remote)
+	log.copied(remote)
 
 	return nil
 }
@@ -453,7 +503,7 @@ sprites.
 }
 
 func runFilePull(ctx context.Context, s *session) error {
-	ios := iostreams.FromContext(ctx)
+	log := newTransferLog(ctx)
 
 	var (
 		args      = flag.Args(ctx)
@@ -530,7 +580,7 @@ func runFilePull(ctx context.Context, s *session) error {
 		}
 
 		if !info.IsDir() {
-			if err := pullFile(ctx, ios.Out, fsys, source.path, dest, info.Mode()); err != nil {
+			if err := pullFile(ctx, log, fsys, source.path, dest, info.Mode()); err != nil {
 				return err
 			}
 
@@ -544,7 +594,7 @@ func runFilePull(ctx context.Context, s *session) error {
 			)
 		}
 
-		n, err := pullDir(ctx, ios.Out, fsys, source.path, dest)
+		n, err := pullDir(ctx, log, fsys, source.path, dest)
 		skipped += n
 
 		if err != nil {
@@ -552,8 +602,17 @@ func runFilePull(ctx context.Context, s *session) error {
 		}
 	}
 
+	if err := log.finish(); err != nil {
+		return err
+	}
+
 	if skipped > 0 {
-		return fmt.Errorf("%d entries could not be copied; they are listed above, and are usually symlinks", skipped)
+		where := "above"
+		if log.json {
+			where = `in "skipped"`
+		}
+
+		return fmt.Errorf("%d entries could not be copied; they are listed %s, and are usually symlinks", skipped, where)
 	}
 
 	return nil
@@ -563,7 +622,7 @@ func runFilePull(ctx context.Context, s *session) error {
 // reported and skipped rather than ending the copy: the API lists symlinks as
 // ordinary files, so a dangling link, or a link to a directory, only shows
 // itself when reading it fails. It returns how many entries were skipped.
-func pullDir(ctx context.Context, out io.Writer, fsys sprites.FS, remoteDir, localDir string) (skipped int, err error) {
+func pullDir(ctx context.Context, log *transferLog, fsys sprites.FS, remoteDir, localDir string) (skipped int, err error) {
 	if err := ctx.Err(); err != nil {
 		return 0, err
 	}
@@ -588,7 +647,7 @@ func pullDir(ctx context.Context, out io.Writer, fsys sprites.FS, remoteDir, loc
 		local := filepath.Join(localDir, name)
 
 		if entry.IsDir() {
-			n, err := pullDir(ctx, out, fsys, remote, local)
+			n, err := pullDir(ctx, log, fsys, remote, local)
 			skipped += n
 
 			if err != nil {
@@ -603,7 +662,7 @@ func pullDir(ctx context.Context, out io.Writer, fsys sprites.FS, remoteDir, loc
 			return skipped, err
 		}
 
-		if err := pullFile(ctx, out, fsys, remote, local, info.Mode()); err != nil {
+		if err := pullFile(ctx, log, fsys, remote, local, info.Mode()); err != nil {
 			// An interrupt or a local write failure ends the copy. Anything
 			// else is this one entry's problem.
 			var pathErr *fs.PathError
@@ -611,7 +670,7 @@ func pullDir(ctx context.Context, out io.Writer, fsys sprites.FS, remoteDir, loc
 				return skipped, err
 			}
 
-			fmt.Fprintf(out, "skipping %s: %v\n", remote, pathErr.Err)
+			log.skipped(remote, pathErr.Err.Error())
 			skipped++
 		}
 	}
@@ -637,7 +696,7 @@ func readRemoteFile(ctx context.Context, fsys sprites.FS, name string) ([]byte, 
 	return fsys.ReadFile(name)
 }
 
-func pullFile(ctx context.Context, out io.Writer, fsys sprites.FS, remote, local string, mode fs.FileMode) error {
+func pullFile(ctx context.Context, log *transferLog, fsys sprites.FS, remote, local string, mode fs.FileMode) error {
 	// Stop between files when interrupted, and mid-download where the SDK
 	// allows it.
 	if err := ctx.Err(); err != nil {
@@ -664,7 +723,7 @@ func pullFile(ctx context.Context, out io.Writer, fsys sprites.FS, remote, local
 		return err
 	}
 
-	fmt.Fprintln(out, local)
+	log.copied(local)
 
 	return nil
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
+	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/flag/flagnames"
 )
 
@@ -271,10 +272,11 @@ func TestCommandTree_DestructiveCommandsHaveYes(t *testing.T) {
 }
 
 // Every command that does something itself, including a group that also runs
-// on its own, should be able to return its result as JSON.
+// on its own, should be able to return its result as JSON. A command tagged
+// as streaming has no result, only a live stream, so it is out of scope.
 func TestCommandTree_HasJSONOutput(t *testing.T) {
 	checkRule(t, missingJSONAllowlist, rule{
-		inScope: func(c *cobra.Command) bool { return c.Runnable() },
+		inScope: func(c *cobra.Command) bool { return c.Runnable() && !command.IsStreamingCommand(c) },
 		problem: func(c *cobra.Command) string { return missingFlag(c, flagnames.JSONOutput) },
 	})
 }

@@ -55,7 +55,7 @@ ProxyCommand:
 		},
 	)
 
-	return cmd
+	return streaming(cmd)
 }
 
 func runProxy(ctx context.Context, s *session) error {

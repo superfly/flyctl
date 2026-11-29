@@ -177,7 +177,7 @@ runs, unless --no-port-forward is passed.
 		},
 	)
 
-	return cmd
+	return streaming(cmd)
 }
 
 func runExec(ctx context.Context, s *session) error {

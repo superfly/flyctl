@@ -51,7 +51,7 @@ running, and 'fly sprites attach' reconnects to it.
 
 	flag.Add(cmd, noPortForwardFlag("console"))
 
-	return cmd
+	return streaming(cmd)
 }
 
 func noPortForwardFlag(what string) flag.Bool {
@@ -113,7 +113,10 @@ command started with 'fly sprites exec' or 'fly sprites console'.
 func newSessionsList() *cobra.Command {
 	const (
 		short = "List running sessions."
-		long  = short + "\n"
+
+		long = `List the sessions running in a sprite, with each one's ID, command, whether
+it has a TTY, its age, and whether it is active or idle.
+`
 	)
 
 	cmd := newCommand("list [flags]", short, long, runSessionsList)
@@ -186,7 +189,10 @@ func yesNo(v bool) string {
 func newSessionsAttach() *cobra.Command {
 	const (
 		short = "Attach to a running session by ID."
-		long  = short + "\n"
+
+		long = `Connect your terminal to a running session, given the ID that 'fly sprites
+sessions list' shows. In a TTY session, Ctrl+\ detaches without ending it.
+`
 	)
 
 	cmd := newCommand("attach [flags] <session-id>", short, long, runSessionsAttach)
@@ -194,7 +200,7 @@ func newSessionsAttach() *cobra.Command {
 
 	flag.Add(cmd, noPortForwardFlag("session"))
 
-	return cmd
+	return streaming(cmd)
 }
 
 func runSessionsAttach(ctx context.Context, s *session) error {
@@ -250,6 +256,8 @@ func newSessionsKill() *cobra.Command {
 
 		long = `Kill a running session. The session is sent --signal, then SIGKILL if it is
 still running after --timeout.
+
+It does not ask for confirmation; --yes is accepted so scripts can pass it.
 `
 	)
 
@@ -257,6 +265,8 @@ still running after --timeout.
 	cmd.Args = cobra.ExactArgs(1)
 
 	flag.Add(cmd,
+		flag.Yes(),
+		flag.JSONOutput(),
 		flag.String{
 			Name:        "signal",
 			Description: "Signal to send",
@@ -273,7 +283,14 @@ still running after --timeout.
 }
 
 func runSessionsKill(ctx context.Context, s *session) error {
-	out := iostreams.FromContext(ctx).Out
+	ios := iostreams.FromContext(ctx)
+	jsonOut := flag.GetBool(ctx, "json")
+
+	// With --json, progress goes to stderr and the result to stdout.
+	progress := ios.Out
+	if jsonOut {
+		progress = ios.ErrOut
+	}
 
 	name, err := s.spriteName(ctx, "")
 	if err != nil {
@@ -284,8 +301,9 @@ func runSessionsKill(ctx context.Context, s *session) error {
 	query.Set("signal", strings.TrimPrefix(strings.ToUpper(flag.GetString(ctx, "signal")), "SIG"))
 	query.Set("timeout", flag.GetDuration(ctx, "timeout").String())
 
+	id := flag.FirstArg(ctx)
 	path := fmt.Sprintf("/v1/sprites/%s/exec/%s/kill?%s",
-		url.PathEscape(name), url.PathEscape(flag.FirstArg(ctx)), query.Encode())
+		url.PathEscape(name), url.PathEscape(id), query.Encode())
 
 	resp, err := s.request(ctx, http.MethodPost, path)
 	if err != nil {
@@ -297,12 +315,22 @@ func runSessionsKill(ctx context.Context, s *session) error {
 		return fmt.Errorf("failed to kill session: %w", responseError(resp))
 	}
 
-	return printKillProgress(out, resp.Body)
+	exitCode, err := printKillProgress(progress, resp.Body)
+	if err != nil || !jsonOut {
+		return err
+	}
+
+	return writeJSON(ios.Out, struct {
+		Sprite   string `json:"sprite"`
+		Session  string `json:"session"`
+		ExitCode *int   `json:"exit_code"`
+	}{name, id, exitCode})
 }
 
 // printKillProgress relays the API's progress as it signals and reaps a
-// session. The API streams one JSON object per line.
-func printKillProgress(out io.Writer, body io.Reader) error {
+// session. The API streams one JSON object per line. It returns the session's
+// exit status, if the API reported one.
+func printKillProgress(out io.Writer, body io.Reader) (exitCode *int, err error) {
 	scanner := bufio.NewScanner(body)
 
 	for scanner.Scan() {
@@ -319,15 +347,16 @@ func printKillProgress(out io.Writer, body io.Reader) error {
 			// Not the format this was written against: show it as is.
 			fmt.Fprintln(out, line)
 		case event.Type == "error":
-			return fmt.Errorf("failed to kill session: %s", event.Message)
+			return exitCode, fmt.Errorf("failed to kill session: %s", event.Message)
 		case event.Message != "":
 			fmt.Fprintln(out, event.Message)
 		case event.ExitCode != nil:
+			exitCode = event.ExitCode
 			fmt.Fprintf(out, "Session ended with exit status %d\n", *event.ExitCode)
 		}
 	}
 
-	return scanner.Err()
+	return exitCode, scanner.Err()
 }
 
 func newAttach() *cobra.Command {
@@ -350,7 +379,7 @@ console when there are none.
 
 	flag.Add(cmd, noPortForwardFlag("session"))
 
-	return cmd
+	return streaming(cmd)
 }
 
 func runAttach(ctx context.Context, s *session) error {

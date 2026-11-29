@@ -50,3 +50,11 @@ to use a Sprites API token instead.
 
 	return cmd
 }
+
+// streaming tags a command whose output is a live stream, such as a terminal
+// session, rather than a result that --json could describe.
+func streaming(cmd *cobra.Command) *cobra.Command {
+	command.TagStreamingCommand(cmd)
+
+	return cmd
+}

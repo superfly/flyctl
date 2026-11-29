@@ -45,7 +45,7 @@ A sprite runs a base Ubuntu image with a writable overlay that holds your
 changes. It pauses when idle and resumes on demand.
 
 After creating the sprite, this command opens a console in it unless
---skip-console is passed or the command is not running in a terminal.
+--skip-console or --json is passed or the command is not running in a terminal.
 `
 	)
 
@@ -56,6 +56,7 @@ After creating the sprite, this command opens a console in it unless
   fly sprites create my-sprite --skip-console`
 
 	flag.Add(cmd,
+		flag.JSONOutput(),
 		flag.Bool{
 			Name:        "skip-console",
 			Description: "Exit after creating the sprite instead of opening a console",
@@ -92,13 +93,29 @@ func runCreate(ctx context.Context, s *session) error {
 		return err
 	}
 
-	fmt.Fprintf(io.Out, "Creating sprite %s in organization %s...\n", colorize.Bold(name), s.orgDisplay())
+	// With --json, progress goes to stderr and the result to stdout.
+	jsonOut := flag.GetBool(ctx, "json")
+	progress := io.Out
+	if jsonOut {
+		progress = io.ErrOut
+	}
+
+	fmt.Fprintf(progress, "Creating sprite %s in organization %s...\n", colorize.Bold(name), s.orgDisplay())
 
 	start := time.Now()
 
 	sprite, err := s.Client.CreateSpriteWithOrg(ctx, name, nil, nil, flag.GetStringArray(ctx, "label"))
 	if err != nil {
 		return fmt.Errorf("failed to create sprite: %w", err)
+	}
+
+	if jsonOut {
+		// The create call returns only the name, so look up the rest.
+		if created, err := s.Client.GetSprite(ctx, sprite.Name()); err == nil {
+			sprite = created
+		}
+
+		return writeJSON(io.Out, spriteToJSON(sprite))
 	}
 
 	fmt.Fprintf(io.Out, "%s Created sprite %s in %.1fs\n",
@@ -134,6 +151,7 @@ This cannot be undone.
 
 	flag.Add(cmd,
 		flag.Yes(),
+		flag.JSONOutput(),
 		flag.Bool{
 			Name:        "force",
 			Description: "Skip the confirmation prompt (same as --yes)",
@@ -158,12 +176,7 @@ func runDestroy(ctx context.Context, s *session) error {
 		msg := fmt.Sprintf("Destroy sprite %s in organization %s? This permanently deletes the sprite and all its data.",
 			name, s.orgDisplay())
 
-		switch confirmed, err := prompt.Confirm(ctx, msg); {
-		case prompt.IsNonInteractive(err):
-			return flyerr.WithSuggestion(
-				errors.New("destroying a sprite needs confirmation"),
-				"Pass --yes to confirm when not running interactively.",
-			)
+		switch confirmed, err := confirm(ctx, msg, "destroying a sprite"); {
 		case err != nil:
 			return err
 		case !confirmed:
@@ -186,9 +199,30 @@ func runDestroy(ctx context.Context, s *session) error {
 		}
 	}
 
+	if flag.GetBool(ctx, "json") {
+		return writeJSON(io.Out, struct {
+			Sprite    string `json:"sprite"`
+			Destroyed bool   `json:"destroyed"`
+		}{name, true})
+	}
+
 	fmt.Fprintf(io.Out, "%s Sprite %s destroyed\n", colorize.SuccessIcon(), colorize.Bold(name))
 
 	return nil
+}
+
+// confirm asks the user to confirm an action. Not running interactively, it
+// fails and points at --yes; what names the action for that error.
+func confirm(ctx context.Context, msg, what string) (bool, error) {
+	confirmed, err := prompt.Confirm(ctx, msg)
+	if prompt.IsNonInteractive(err) {
+		return false, flyerr.WithSuggestion(
+			fmt.Errorf("%s needs confirmation", what),
+			"Pass --yes to confirm when not running interactively.",
+		)
+	}
+
+	return confirmed, err
 }
 
 func newUse() *cobra.Command {
@@ -207,6 +241,7 @@ The file is the same one the standalone sprite CLI reads and writes.
 	cmd.Args = cobra.MaximumNArgs(1)
 
 	flag.Add(cmd,
+		flag.JSONOutput(),
 		flag.Bool{
 			Name:        "unset",
 			Description: "Remove the .sprite file from the current directory",
@@ -233,6 +268,12 @@ func runUnset(cmd *cobra.Command) error {
 		}
 
 		return fmt.Errorf("failed to remove the .sprite file: %w", err)
+	}
+
+	if jsonOut, _ := cmd.Flags().GetBool("json"); jsonOut {
+		return writeJSON(cmd.OutOrStdout(), struct {
+			Removed bool `json:"removed"`
+		}{true})
 	}
 
 	fmt.Fprintln(cmd.OutOrStdout(), "Removed the .sprite file from the current directory")
@@ -282,6 +323,13 @@ func runUse(ctx context.Context, s *session) error {
 		return fmt.Errorf("failed to write the .sprite file: %w", err)
 	}
 
+	if flag.GetBool(ctx, "json") {
+		return writeJSON(io.Out, struct {
+			Sprite       string `json:"sprite"`
+			Organization string `json:"organization"`
+		}{name, org})
+	}
+
 	orgDisplay := s.orgDisplay()
 	if org != "" {
 		orgDisplay = org
@@ -298,7 +346,10 @@ func runUse(ctx context.Context, s *session) error {
 func newInfo() *cobra.Command {
 	const (
 		short = "Show a sprite's details, including its URL and labels."
-		long  = short + "\n"
+
+		long = `Show a sprite's details: its organization, ID, status, runtime version,
+creation and last running times, URL, who may reach the URL, and labels.
+`
 	)
 
 	cmd := newCommand("info [flags] [sprite-name]", short, long, runInfo)
@@ -386,14 +437,14 @@ Use 'fly sprites config update' to change them.
 	cmd := newCommand("config [flags] [sprite-name]", short, long, runConfigShow)
 	cmd.Args = cobra.MaximumNArgs(1)
 
+	flag.Add(cmd, flag.JSONOutput())
+
 	cmd.AddCommand(newConfigUpdate())
 
 	return cmd
 }
 
 func runConfigShow(ctx context.Context, s *session) error {
-	io := iostreams.FromContext(ctx)
-
 	name, err := s.spriteName(ctx, flag.FirstArg(ctx))
 	if err != nil {
 		return err
@@ -404,9 +455,37 @@ func runConfigShow(ctx context.Context, s *session) error {
 		return fmt.Errorf("failed to get sprite config: %w", err)
 	}
 
+	return printConfig(ctx, sprite)
+}
+
+// configJSON is a sprite's configuration as printed by --json.
+type configJSON struct {
+	Sprite        string   `json:"sprite"`
+	URLAuth       string   `json:"url_auth"`
+	PrivateAccess string   `json:"private_access"`
+	Labels        []string `json:"labels"`
+}
+
+func printConfig(ctx context.Context, sprite *sprites.Sprite) error {
+	io := iostreams.FromContext(ctx)
+
 	privateAccess := "admins"
 	if sprite.URLSettings != nil && sprite.URLSettings.PrivateAccess != "" {
 		privateAccess = sprite.URLSettings.PrivateAccess
+	}
+
+	if flag.GetBool(ctx, "json") {
+		labels := sprite.Labels
+		if labels == nil {
+			labels = []string{}
+		}
+
+		return writeJSON(io.Out, configJSON{
+			Sprite:        sprite.Name(),
+			URLAuth:       urlAuth(sprite),
+			PrivateAccess: privateAccess,
+			Labels:        labels,
+		})
 	}
 
 	labels := "(none)"
@@ -439,6 +518,7 @@ only). --private-access applies to private URLs and is "admins" or "org_users".
   fly sprites config update --clear-labels`
 
 	flag.Add(cmd,
+		flag.JSONOutput(),
 		flag.String{
 			Name:        "url-auth",
 			Description: `URL authentication: "public" or "sprite"`,
@@ -499,6 +579,15 @@ func runConfigUpdate(ctx context.Context, s *session) error {
 		return fmt.Errorf("failed to update sprite: %w", err)
 	}
 
+	if flag.GetBool(ctx, "json") {
+		sprite, err := s.Client.GetSprite(ctx, name)
+		if err != nil {
+			return fmt.Errorf("updated sprite %s, but failed to read back its config: %w", name, err)
+		}
+
+		return printConfig(ctx, sprite)
+	}
+
 	fmt.Fprintf(io.Out, "Updated %s\n", name)
 
 	return nil
@@ -516,6 +605,8 @@ To change who may reach it, use 'fly sprites config update --url-auth'.
 
 	cmd := newCommand("url [flags] [sprite-name]", short, long, runURL)
 	cmd.Args = cobra.MaximumNArgs(1)
+
+	flag.Add(cmd, flag.JSONOutput())
 
 	cmd.AddCommand(newURLUpdate())
 
@@ -537,6 +628,14 @@ func printURL(ctx context.Context, s *session, name string, withAuth bool) error
 	sprite, err := s.Client.GetSprite(ctx, name)
 	if err != nil {
 		return fmt.Errorf("failed to get sprite info: %w", err)
+	}
+
+	if withAuth && flag.GetBool(ctx, "json") {
+		return writeJSON(io.Out, struct {
+			Sprite string `json:"sprite"`
+			URL    string `json:"url"`
+			Auth   string `json:"auth"`
+		}{name, sprite.URL, urlAuth(sprite)})
 	}
 
 	if sprite.URL == "" {
