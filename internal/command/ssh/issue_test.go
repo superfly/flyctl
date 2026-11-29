@@ -123,6 +123,25 @@ func TestIssueExistingCertificateLeavesNoKey(t *testing.T) {
 	require.Equal(t, "old-cert", string(cert))
 }
 
+func TestIssueOverwriteExistingCertificateWithoutKey(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "id_work")
+	require.NoError(t, os.WriteFile(path+"-cert.pub", []byte("other-ca-cert"), 0o600))
+
+	err := runIssueForTest(t, "acme", path, "--overwrite")
+	require.True(t, prompt.IsNonInteractive(err), "got %v", err)
+	require.NoFileExists(t, path)
+
+	cert, err := os.ReadFile(path + "-cert.pub")
+	require.NoError(t, err)
+	require.Equal(t, "other-ca-cert", string(cert))
+}
+
+func TestIssueOverwriteCreatesNewCredential(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "id_fly")
+	require.NoError(t, runIssueForTest(t, "acme", path, "--overwrite"))
+	requireCredential(t, path)
+}
+
 func TestIssueOverwriteKeepsKeyWhenCertificateFails(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "id_fly")
 	_, priv, err := ed25519.GenerateKey(rand.Reader)
