@@ -369,14 +369,24 @@ func renderPGStatus(ctx context.Context, app *fly.AppCompact, machines []*fly.Ma
 }
 
 func isQuorumMet(machines []*fly.Machine) (bool, string) {
-	primaryRegion := machines[0].Config.Env["PRIMARY_REGION"]
+	// Config is nil when a machine's host isn't reporting ok, so its env is
+	// unknown: take the primary region from the first machine that has one,
+	// and count a machine with no config as a Postgres member.
+	primaryRegion := ""
+	for _, m := range machines {
+		if region := machineEnv(m, "PRIMARY_REGION"); region != "" {
+			primaryRegion = region
+
+			break
+		}
+	}
 
 	// We are only considering machines in the primary region.
 	total := 0
 	active := 0
 
 	for _, m := range machines {
-		if m.Config.Env["IS_BARMAN"] != "" {
+		if machineEnv(m, "IS_BARMAN") != "" {
 			continue
 		}
 
@@ -399,4 +409,14 @@ func isQuorumMet(machines []*fly.Machine) (bool, string) {
 	}
 
 	return true, ""
+}
+
+// machineEnv returns an env var from the machine's config, or "" when the
+// config isn't available.
+func machineEnv(m *fly.Machine, key string) string {
+	if cfg := m.GetConfig(); cfg != nil {
+		return cfg.Env[key]
+	}
+
+	return ""
 }

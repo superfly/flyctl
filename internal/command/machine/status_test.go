@@ -89,3 +89,38 @@ func TestMachineStatusRootfsUsage(t *testing.T) {
 		})
 	}
 }
+
+// FLYCTL-12YB: a machine whose host isn't reporting ok has no config, and a
+// partial config can have no guest.
+func TestMachineStatusWithoutConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		machine *fly.Machine
+		warning string
+	}{
+		{name: "no config", machine: &fly.Machine{ID: "abc", HostStatus: "unreachable"}, warning: `config isn't available (host status "unreachable")`},
+		{name: "no guest", machine: &fly.Machine{ID: "abc", Config: &fly.MachineConfig{}}},
+		{name: "incomplete config", machine: &fly.Machine{ID: "abc", HostStatus: "unknown", IncompleteConfig: &fly.MachineConfig{Guest: &fly.MachineGuest{CPUKind: "shared", CPUs: 2}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &mock.FlapsClient{GetFunc: func(context.Context, string, string) (*fly.Machine, error) { return tc.machine, nil }}
+			cmd := newStatus()
+			require.NoError(t, cmd.Flags().Parse([]string{tc.machine.ID}))
+			ios, _, out, errOut := iostreams.Test()
+			ctx := iostreams.NewContext(t.Context(), ios)
+			ctx = appconfig.WithName(ctx, "test")
+			ctx = flapsutil.NewContextWithClient(ctx, client)
+			ctx = flag.NewContext(ctx, cmd.Flags())
+			require.NoError(t, runMachineStatus(ctx))
+			require.Contains(t, out.String(), "Machine ID: abc")
+			if tc.warning != "" {
+				require.Contains(t, errOut.String(), tc.warning)
+			} else {
+				require.Empty(t, errOut.String())
+			}
+			if tc.machine.IncompleteConfig != nil {
+				require.Contains(t, out.String(), "shared")
+			}
+		})
+	}
+}

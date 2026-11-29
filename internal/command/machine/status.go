@@ -145,6 +145,17 @@ func runMachineStatus(ctx context.Context) (err error) {
 		return nil
 	}
 
+	// Config is nil when the machine's host isn't reporting ok, and Guest can
+	// be missing from a partial config: show what's known.
+	if mConfig == nil {
+		fmt.Fprintf(io.ErrOut, "Machine %s's config isn't available (host status %q); some fields are blank\n", machine.ID, machine.HostStatus)
+		mConfig = &fly.MachineConfig{}
+	}
+	cpuKind, cpus, memory := "", "", ""
+	if guest := mConfig.Guest; guest != nil {
+		cpuKind, cpus, memory = guest.CPUKind, fmt.Sprint(guest.CPUs), fmt.Sprint(guest.MemoryMB)
+	}
+
 	fmt.Fprintf(io.Out, "Machine ID: %s\n", machine.ID)
 	fmt.Fprintf(io.Out, "Version: %s\n", machine.Version)
 	fmt.Fprintf(io.Out, "State: %s\n", machine.State)
@@ -161,9 +172,9 @@ func runMachineStatus(ctx context.Context) (err error) {
 			machine.PrivateIP,
 			machine.Region,
 			machine.ProcessGroup(),
-			fmt.Sprint(mConfig.Guest.CPUKind),
-			fmt.Sprint(mConfig.Guest.CPUs),
-			fmt.Sprint(mConfig.Guest.MemoryMB),
+			cpuKind,
+			cpus,
+			memory,
 			machine.CreatedAt,
 			machine.UpdatedAt,
 			optJSONStrings(mConfig.Init.Entrypoint),
