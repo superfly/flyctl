@@ -36,11 +36,11 @@ can share with support. It uploads without asking for confirmation. Run it
 from the app's directory: without a fly.toml there, it stops unless --force
 is set.
 
-The upload contains fly.toml and Dockerfile from the working directory, your
-flyctl config file minus lines containing tokens or "private", flyctl agent
-logs minus lines containing "private" or "password", the flyctl version,
-whether local Docker is reachable, and the total size of the working
-directory.`
+The upload contains your flyctl config file minus lines containing tokens
+or "private", flyctl agent logs minus lines containing "private" or
+"password", the flyctl version, and whether local Docker is reachable. It also has
+fly.toml and Dockerfile from the working directory when they exist (even with
+--config), and the directory's total size when there's a fly.toml.`
 	)
 
 	cmd = command.New("diag", short, long, Run,
