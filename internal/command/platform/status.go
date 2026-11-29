@@ -21,6 +21,10 @@ import (
 
 const StatusURL = "https://status.fly.io/"
 
+// statusAPIURL is where --json reads the status from. Tests point it at a
+// local server.
+var statusAPIURL = StatusURL
+
 func newStatus() (cmd *cobra.Command) {
 	const (
 		long = `Show current Fly platform status in a browser or via json with the json flag
@@ -62,7 +66,7 @@ func runStatus(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		res, err := httpClient.Get(StatusURL + getStatusEndpoint)
+		res, err := httpClient.Get(statusAPIURL + getStatusEndpoint)
 		if err != nil {
 			return err
 		}
@@ -76,7 +80,7 @@ func runStatus(ctx context.Context) error {
 
 		var result = map[string]any{}
 		if err = json.NewDecoder(res.Body).Decode(&result); err != nil {
-			return nil
+			return fmt.Errorf("failed to decode status from %s: %w", StatusURL, err)
 		}
 		out := iostreams.FromContext(ctx).Out
 

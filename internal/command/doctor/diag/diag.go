@@ -169,7 +169,8 @@ func grepv(r io.Reader, excludes []string) *bytes.Buffer {
 
 	for {
 		line, err := rdr.ReadString('\n')
-		if err != nil {
+		// The last line has no newline when the file doesn't end with one.
+		if line == "" && err != nil {
 			break
 		}
 
@@ -184,6 +185,10 @@ func grepv(r io.Reader, excludes []string) *bytes.Buffer {
 
 		if !exclude {
 			buf.WriteString(line)
+		}
+
+		if err != nil {
+			break
 		}
 	}
 

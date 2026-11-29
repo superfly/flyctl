@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/spf13/pflag"
@@ -50,4 +51,13 @@ func TestRunReportsRejectedUpload(t *testing.T) {
 	status = http.StatusOK
 	require.NoError(t, Run(ctx))
 	require.Equal(t, 2, uploads)
+}
+
+func TestGrepvKeepsLastLineWithoutNewline(t *testing.T) {
+	in := "keep: 1\ntoken: secret\nwire_guard_websockets: true"
+	got := grepv(strings.NewReader(in), []string{"token"}).String()
+	require.Equal(t, "keep: 1\nwire_guard_websockets: true", got)
+
+	got = grepv(strings.NewReader("a\nb\n"), nil).String()
+	require.Equal(t, "a\nb\n", got)
 }

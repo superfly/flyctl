@@ -2,6 +2,7 @@ package image
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/spf13/pflag"
@@ -37,6 +38,7 @@ func TestUpdateImageSkipsUnchangedMachines(t *testing.T) {
 		wantOut  string
 	}{
 		{"all current", machines(current, current), "", "No changes to apply"},
+		{"all current with --yes", machines(current, current), "", "No changes to apply"},
 		// Getting past the first Machine shows as the prompt failing, since
 		// the test has no terminal.
 		{"one outdated", machines(current, "registry.fly.io/test-app:old"), "yes flag must be specified", ""},
@@ -50,7 +52,7 @@ func TestUpdateImageSkipsUnchangedMachines(t *testing.T) {
 				ReleaseLeaseFunc: func(context.Context, string, string, string) error { return nil },
 			}
 			flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
-			flags.Bool("yes", false, "")
+			flags.Bool("yes", strings.HasSuffix(tc.name, "--yes"), "")
 			flags.Bool("skip-health-checks", false, "")
 			flags.String("image", current, "")
 			io, _, out, _ := iostreams.Test()
@@ -67,4 +69,14 @@ func TestUpdateImageSkipsUnchangedMachines(t *testing.T) {
 			require.Contains(t, out.String(), tc.wantOut)
 		})
 	}
+}
+
+func TestHasReplicaInRegion(t *testing.T) {
+	withRole := func(region, role string) *fly.Machine {
+		return &fly.Machine{Region: region, Checks: []*fly.MachineCheckStatus{{Name: "role", Status: fly.Passing, Output: role}}}
+	}
+	machines := []*fly.Machine{withRole("iad", "leader"), withRole("iad", "replica"), withRole("ord", "leader")}
+
+	require.True(t, hasReplicaInRegion(machines, "iad"))
+	require.False(t, hasReplicaInRegion(machines, "ord"))
 }

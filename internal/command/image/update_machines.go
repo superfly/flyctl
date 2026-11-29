@@ -44,6 +44,12 @@ func updateImageForMachines(ctx context.Context, app *flaps.App) error {
 			return err
 		}
 
+		// Skip Machines already on the image, also with --yes, which skips
+		// the prompt that would otherwise notice.
+		if machine.Config.Image == image {
+			continue
+		}
+
 		machineConf.Image = image
 
 		if !autoConfirm {
@@ -234,14 +240,9 @@ func updatePostgresOnMachines(ctx context.Context, app *flaps.App) (err error) {
 			machine := leader.Machine
 
 			// Verify that we have an in region replica before attempting failover.
-			attemptFailover := false
-			for _, replica := range members["replicas"] {
-				if replica.Machine.Region == leader.Machine.Region {
-					attemptFailover = true
-
-					break
-				}
-			}
+			// Replicas already on the new image aren't in members, but can
+			// still take over.
+			attemptFailover := hasReplicaInRegion(machines, leader.Machine.Region)
 
 			// Skip failover if we don't have any replicas.
 			if attemptFailover {
@@ -269,6 +270,18 @@ func updatePostgresOnMachines(ctx context.Context, app *flaps.App) (err error) {
 	fmt.Fprintln(io.Out, "Postgres cluster has been successfully updated!")
 
 	return nil
+}
+
+// hasReplicaInRegion reports whether a Stolon replica in region can take over
+// from the leader. machineRole files replicas under "replica".
+func hasReplicaInRegion(machines []*fly.Machine, region string) bool {
+	for _, machine := range machines {
+		if machine.Region == region && machineRole(machine) == "replica" {
+			return true
+		}
+	}
+
+	return false
 }
 
 func machineRole(machine *fly.Machine) (role string) {
