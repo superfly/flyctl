@@ -650,7 +650,7 @@ func JSONOutput() Bool {
 	return Bool{
 		Name:        flagnames.JSONOutput,
 		Shorthand:   "j",
-		Description: "JSON output",
+		Description: "JSON output; errors go to stderr as a JSON envelope",
 		Default:     false,
 	}
 }

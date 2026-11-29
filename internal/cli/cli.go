@@ -84,6 +84,7 @@ func Run(ctx context.Context, io *iostreams.IOStreams, args ...string) int {
 
 	cmd.SetArgs(args)
 	cmd.SilenceErrors = true
+	cmd.SetFlagErrorFunc(newFlagErrorFunc(args))
 
 	// configure help templates and helpers
 	cobra.AddTemplateFuncs(template.FuncMap{
@@ -105,28 +106,48 @@ func Run(ctx context.Context, io *iostreams.IOStreams, args ...string) int {
 	task.FromContext(ctx).ShutdownWithTimeout(5 * time.Second)
 
 	var childExit *tracecmd.ExitError
-	switch {
-	case errors.As(err, &childExit):
+	if errors.As(err, &childExit) {
 		return childExit.Code
-	case err == nil:
+	}
+
+	if err == nil {
 		return 0
+	}
+
+	// An unknown command never reaches the flag error func, so tag it here.
+	var findErr error
+	if cmd != nil {
+		_, _, findErr = cmd.Find(args)
+	}
+	if findErr != nil && flyerr.GetErrorCode(err) == "" {
+		err = usageError{err}
+	}
+
+	jsonErrors := jsonErrorsWanted(cmd, args, err)
+
+	switch {
 	case errors.Is(err, context.Canceled), errors.Is(err, terminal.InterruptErr):
+		if jsonErrors {
+			writeErrorEnvelope(io.ErrOut, err)
+		}
+
 		return 127
 	case errors.Is(err, context.DeadlineExceeded):
-		printError(io, cs, cmd, err)
+		printError(io, cs, cmd, err, jsonErrors)
 
 		return 126
 	case isUnchangedError(err):
 		// This means the deployment was a noop, which is noteworthy but not something we should
 		// fail CI on. Print a warning and exit 0. Remove this once we're fully on Machines!
-		printError(io, cs, cmd, err)
+		printError(io, cs, cmd, err, jsonErrors)
 
 		return 0
 	default:
-		printError(io, cs, cmd, err)
+		printError(io, cs, cmd, err, jsonErrors)
 
-		_, _, e := cmd.Find(args)
-		if e != nil {
+		// In JSON mode stdout is data-only; the envelope already says it's a
+		// usage error.
+		if findErr != nil && !jsonErrors {
 			fmt.Printf("Run '%v --help' for usage.\n", cmd.CommandPath())
 			fmt.Println()
 		}
@@ -165,9 +186,15 @@ func isValidTraceID(id string) bool {
 	return t.IsValid()
 }
 
-func printError(io *iostreams.IOStreams, cs *iostreams.ColorScheme, cmd *cobra.Command, err error) {
+func printError(io *iostreams.IOStreams, cs *iostreams.ColorScheme, cmd *cobra.Command, err error, jsonErrors bool) {
 	if cmd != nil && env.IS_GH_ACTION() && env.IsTruthy("FLY_GHA_ERROR_ANNOTATION") {
 		printGHAErrorAnnotation(cmd, err)
+	}
+
+	if jsonErrors {
+		writeErrorEnvelope(io.ErrOut, err)
+
+		return
 	}
 
 	var requestId, traceID string

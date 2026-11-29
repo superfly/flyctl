@@ -42,6 +42,10 @@ If you're trying to decide whether to write a unit test, or an integration test 
 
 With the trifecta of the development process nearly complete, let's talk about linting. The linter we run is [golangci-lint](https://golangci-lint.run/). It helps with finding potential bugs in programs, as well as helping you follow standard go conventions. To run it locally, just run `golangci-lint --path-prefix=. run`. If you'd like to run all of our [pre-commit lints](https://pre-commit.com/), then run `pre-commit run --all-files`
 
+## JSON output and errors
+
+`--json` output and the JSON error envelope are a public contract that scripts and coding agents depend on. Before adding or changing `--json` output, read [docs/json-output.md](docs/json-output.md), and check new output with `internal/jsoncontract` in tests. To give an error a stable code, wrap it with `flyerr.WithCode`.
+
 # Generating the GraphQL Schema
 
 As of writing this, we host our GraphQL schema on `web`, an internal repo that hosts our GQL based API. Unfortunately, that means that outside contributors can't updated the GraphQL schema used by `flyctl`. While there isn't much of a reason why you may want to do so, we're working on automating update the GQL schema in `flyctl`.

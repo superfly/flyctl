@@ -762,7 +762,7 @@ func reloginError(reason string) error {
 		return flyerr.WithSuggestion(fly.ErrNoAuthToken, noTokenSuggestion)
 	}
 
-	return errSessionExpired
+	return flyerr.WithCode(errSessionExpired, flyerr.CodeUnauthenticated)
 }
 
 const ssoTokensHelpURL = "https://docs.fly.io/security/tokens"

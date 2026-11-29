@@ -3,9 +3,6 @@ package flyerr
 import (
 	"context"
 	"errors"
-	"fmt"
-
-	"github.com/logrusorgru/aurora"
 )
 
 type GenericErr struct {
@@ -40,6 +37,63 @@ func WithSuggestion(err error, suggestion string) error {
 	}
 
 	return suggestedError{err: err, suggestion: suggestion}
+}
+
+// Code is a stable, machine-readable error class reported in the JSON error
+// envelope. The values are a public contract (see docs/json-output.md): add
+// new ones freely, but never change the meaning of an existing one.
+type Code string
+
+const (
+	CodeUsage           Code = "usage"
+	CodeNeedsInput      Code = "needs_input"
+	CodeUnauthenticated Code = "unauthenticated"
+	CodeForbidden       Code = "forbidden"
+	CodeNotFound        Code = "not_found"
+	CodeConflict        Code = "conflict"
+	CodeRateLimited     Code = "rate_limited"
+	CodeServerError     Code = "server_error"
+	CodeTimeout         Code = "timeout"
+	CodeCanceled        Code = "canceled"
+	CodeUnchanged       Code = "unchanged"
+	CodeError           Code = "error"
+)
+
+// ErrorCode is an error that declares its own Code.
+type ErrorCode interface {
+	error
+	ErrorCode() Code
+}
+
+type codedError struct {
+	err  error
+	code Code
+}
+
+func (e codedError) Error() string   { return e.err.Error() }
+func (e codedError) Unwrap() error   { return e.err }
+func (e codedError) ErrorCode() Code { return e.code }
+
+// WithCode tags err with a Code while preserving its wrapping chain, so
+// description, suggestion and request ID lookups still see through it. A nil
+// error or empty code is returned unchanged.
+func WithCode(err error, code Code) error {
+	if err == nil || code == "" {
+		return err
+	}
+
+	return codedError{err: err, code: code}
+}
+
+// GetErrorCode returns the outermost Code declared on err's chain, or "" when
+// none is.
+func GetErrorCode(err error) Code {
+	var cerr ErrorCode
+	if errors.As(err, &cerr) {
+		return cerr.ErrorCode()
+	}
+
+	return ""
 }
 
 func (e GenericErr) Error() string {
@@ -102,34 +156,6 @@ func GetErrorSuggestion(err error) string {
 	}
 
 	return ""
-}
-
-func PrintCLIOutput(err error) {
-	if err == nil {
-		return
-	}
-
-	if IsCancelledError(err) {
-		return
-	}
-
-	fmt.Println()
-	fmt.Println(aurora.Red("Error"), err)
-
-	description := GetErrorDescription(err)
-	suggestion := GetErrorSuggestion(err)
-
-	if description != "" {
-		fmt.Printf("\n\n%s", description)
-	}
-
-	if suggestion != "" {
-		if description != "" {
-			fmt.Println()
-		}
-		fmt.Printf("\n%s", suggestion)
-	}
-	fmt.Println()
 }
 
 func IsCancelledError(err error) bool {
