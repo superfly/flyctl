@@ -89,8 +89,10 @@ func SaveToken(ctx context.Context, token string) error {
 
 	// The lookup may have failed because ctx ended, and dropping the default
 	// must still happen then. It is a quick local file update.
-	if keepErr := spritestate.KeepDefaultOrgFor(context.WithoutCancel(ctx), state.ConfigDirectory(ctx), userID); keepErr != nil {
-		fmt.Fprintf(iostreams.FromContext(ctx).ErrOut, "Warning: failed to update the saved Sprites organization: %v\n", keepErr)
+	if dir := state.ConfigDirectory(ctx); spritestate.Used(dir) {
+		if keepErr := spritestate.KeepDefaultOrgFor(context.WithoutCancel(ctx), dir, userID); keepErr != nil {
+			fmt.Fprintf(iostreams.FromContext(ctx).ErrOut, "Warning: failed to update the saved Sprites organization: %v\n", keepErr)
+		}
 	}
 
 	if err != nil {
@@ -274,16 +276,20 @@ func persistAccessToken(ctx context.Context, token string) (err error) {
 		fmt.Fprintf(iostreams.FromContext(ctx).ErrOut, "Warning: %s\n", msg)
 	}
 
-	if unlock, lockErr := spritestate.LockMintForLogin(ctx, state.ConfigDirectory(ctx)); lockErr != nil {
-		warn(fmt.Sprintf("Going ahead without waiting: %v", lockErr))
-	} else {
-		defer unlock()
-	}
-
 	// Sprites API tokens saved by an earlier login belong to that login, which
 	// may have been a different user. That login, still saved, can revoke them.
-	for _, msg := range spritestate.RevokeForLoginChange(ctx, state.ConfigDirectory(ctx), path, true) {
-		warn(msg)
+	// Someone who never used the sprites commands has none, and nothing here
+	// runs.
+	if dir := state.ConfigDirectory(ctx); spritestate.Used(dir) {
+		if unlock, lockErr := spritestate.LockMintForLogin(ctx, dir); lockErr != nil {
+			warn(fmt.Sprintf("Going ahead without waiting: %v", lockErr))
+		} else {
+			defer unlock()
+		}
+
+		for _, msg := range spritestate.RevokeForLoginChange(ctx, dir, path, true) {
+			warn(msg)
+		}
 	}
 
 	// Only now forget the previous login: revoking needed it.

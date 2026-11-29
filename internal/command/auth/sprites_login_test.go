@@ -23,6 +23,7 @@ import (
 	"github.com/superfly/flyctl/internal/spritestate"
 	"github.com/superfly/flyctl/internal/state"
 	"github.com/superfly/flyctl/iostreams"
+	"gopkg.in/yaml.v3"
 )
 
 // These tests run a whole `fly auth login` and `fly auth logout`, through
@@ -314,5 +315,92 @@ func TestLoginAndLogoutWithoutSprites(t *testing.T) {
 	assert.NotContains(t, logoutErr.String(), "Warning")
 
 	assert.Empty(t, api.revoked())
-	assert.NoFileExists(t, spritestate.Path(dir))
+	assertNoSpritesFiles(t, dir)
+}
+
+// assertNoSpritesFiles checks that nothing Sprites-related was created in dir.
+func assertNoSpritesFiles(t *testing.T, dir string) {
+	t.Helper()
+
+	matches, err := filepath.Glob(filepath.Join(dir, "sprites*"))
+	require.NoError(t, err)
+	assert.Empty(t, matches, "login and logout must leave no Sprites files for someone who never used Sprites")
+	assert.False(t, spritestate.Used(dir))
+}
+
+// The previous login is cleared exactly as it was before the sprites
+// commands: its token, metrics token, WireGuard state and secrets minimums
+// go, settings stay. This pins the one change to the order of things, that
+// clearing now happens inside persistAccessToken.
+func TestLoginReplacesPreviousLoginExactly(t *testing.T) {
+	for _, usedSprites := range []bool{false, true} {
+		t.Run(fmt.Sprintf("used sprites %v", usedSprites), func(t *testing.T) {
+			api := newFakeAPI(t, user1, works)
+
+			var dir string
+			if usedSprites {
+				dir = spritesUser(t, api)
+			} else {
+				dir = logoutTestDir(t)
+				t.Setenv("FLY_AGENT_SOCKET_PATH", "")
+			}
+
+			cfg := filepath.Join(dir, config.FileName)
+			require.NoError(t, os.WriteFile(cfg, []byte(`access_token: `+oldFlyT+`
+metrics_token: old-metrics
+wire_guard_state:
+  personal:
+    peerip: fdaa::1
+app_secrets_minvers:
+  some-app: 3
+auto_update: false
+send_metrics: false
+synthetics_agent: true
+`), 0o600))
+
+			err, _, _, _ := runCodeLogin(t, dir, api.fly.URL, 20*time.Second)
+			require.NoError(t, err)
+
+			data, err := os.ReadFile(cfg)
+			require.NoError(t, err)
+
+			var got map[string]any
+			require.NoError(t, yaml.Unmarshal(data, &got))
+			delete(got, "last_login") // a timestamp; checked to be set below
+			assert.Equal(t, map[string]any{
+				"access_token":        "tok123",
+				"metrics_token":       "",
+				"wire_guard_state":    map[string]any{},
+				"app_secrets_minvers": map[string]any{},
+				"auto_update":         false,
+				"send_metrics":        false,
+				"synthetics_agent":    true,
+			}, got)
+			assert.Contains(t, string(data), "last_login:")
+
+			if !usedSprites {
+				assertNoSpritesFiles(t, dir)
+			}
+		})
+	}
+}
+
+// Someone who ran a sprites command once but has nothing saved still logs
+// in and out cleanly, with no Sprites requests and no warnings.
+func TestLoginAndLogoutWithOnlyTheSpritesLock(t *testing.T) {
+	api := newFakeAPI(t, user1, works)
+	dir := logoutTestDir(t)
+	t.Setenv("FLY_AGENT_SOCKET_PATH", "")
+	require.NoError(t, config.SetAccessToken(filepath.Join(dir, config.FileName), oldFlyT))
+	require.NoError(t, os.WriteFile(spritestate.Path(dir)+".mint.lock", nil, 0o600))
+
+	err, _, stderr, _ := runCodeLogin(t, dir, api.fly.URL, 20*time.Second)
+	require.NoError(t, err)
+	assert.NotContains(t, stderr, "Warning")
+
+	flyAPI := logoutTestServer(t, `{"data":{"logOut":{"ok":true}}}`)
+	ctx, _, logoutErr := logoutTestContext(t, dir, flyAPI.URL, false)
+	require.NoError(t, runLogout(ctx))
+	assert.NotContains(t, logoutErr.String(), "Warning")
+	assert.Empty(t, api.revoked())
 }

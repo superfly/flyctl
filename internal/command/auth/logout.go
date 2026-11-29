@@ -52,15 +52,18 @@ func runLogout(ctx context.Context) error {
 	path := state.ConfigFile(ctx)
 
 	// Sprites API tokens were minted from this login and outlive it unless
-	// revoked, which only this login can do. So revoke them first.
-	if unlock, err := spritestate.LockMintForLogin(ctx, state.ConfigDirectory(ctx)); err != nil {
-		warn(io, fmt.Sprintf("Going ahead without waiting: %v", err))
-	} else {
-		defer unlock()
-	}
+	// revoked, which only this login can do. So revoke them first. Someone
+	// who never used the sprites commands has none, and nothing here runs.
+	if dir := state.ConfigDirectory(ctx); spritestate.Used(dir) {
+		if unlock, err := spritestate.LockMintForLogin(ctx, dir); err != nil {
+			warn(io, fmt.Sprintf("Going ahead without waiting: %v", err))
+		} else {
+			defer unlock()
+		}
 
-	for _, msg := range spritestate.RevokeForLoginChange(ctx, state.ConfigDirectory(ctx), path, false) {
-		warn(io, msg)
+		for _, msg := range spritestate.RevokeForLoginChange(ctx, dir, path, false) {
+			warn(io, msg)
+		}
 	}
 
 	// Log out the local access token that `fly auth login` manages, rather than an

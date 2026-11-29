@@ -182,6 +182,22 @@ func LockMintForLogin(ctx context.Context, configDir string) (unlock func(), err
 	return unlock, nil
 }
 
+// Used reports whether the sprites commands have ever run with this config
+// directory: whether the state file or the mint lock, which a sprites command
+// takes before it saves anything, exists. Login and logout skip all Sprites
+// work when it is false, so they are unchanged for people who never use
+// Sprites. Anything but a definite "not there" counts as used, so that the
+// cleanup is attempted rather than skipped.
+func Used(configDir string) bool {
+	for _, path := range []string{Path(configDir), Path(configDir) + ".mint.lock"} {
+		if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+			return true
+		}
+	}
+
+	return false
+}
+
 // Clear removes the state file. A missing file is not an error.
 func Clear(configDir string) error {
 	if err := os.Remove(Path(configDir)); err != nil && !errors.Is(err, fs.ErrNotExist) {

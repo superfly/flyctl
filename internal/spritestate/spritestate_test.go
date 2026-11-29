@@ -315,3 +315,25 @@ func TestKeepDefaultOrgFor(t *testing.T) {
 	require.NoError(t, KeepDefaultOrgFor(context.Background(), dir, "user-1"))
 	assert.NoFileExists(t, Path(dir))
 }
+
+func TestUsed(t *testing.T) {
+	dir := t.TempDir()
+	assert.False(t, Used(dir), "nothing there")
+
+	require.NoError(t, os.WriteFile(Path(dir)+".mint.lock", nil, 0o600))
+	assert.True(t, Used(dir), "a sprites command ran")
+
+	other := t.TempDir()
+	require.NoError(t, Save(other, &State{DefaultOrg: "acme"}))
+	assert.True(t, Used(other), "state was saved")
+
+	if runtime.GOOS != "windows" && os.Getuid() != 0 {
+		// A directory that can't be looked in might hold tokens: try the
+		// cleanup rather than skip it.
+		locked := filepath.Join(t.TempDir(), "locked")
+		require.NoError(t, os.Mkdir(locked, 0o700))
+		require.NoError(t, os.Chmod(locked, 0))
+		t.Cleanup(func() { _ = os.Chmod(locked, 0o700) })
+		assert.True(t, Used(locked))
+	}
+}
