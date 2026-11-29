@@ -228,7 +228,7 @@ even with --yes.
 
 To disable colorized output and show full Docker build output, set the
 environment variable NO_COLOR=1.`
-		short = "Deploy Fly applications"
+		short = "Deploy an app"
 	)
 
 	cmd := &Command{}

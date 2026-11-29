@@ -255,7 +255,7 @@ func wrapParagraphs(s string, width int) string {
 
 		lines := strings.Split(para, "\n")
 		if !isLineBased(lines) {
-			out = append(out, text.Wrap(para, width))
+			out = append(out, wrapKeepingCode(para, width))
 			continue
 		}
 
@@ -276,7 +276,7 @@ func wrapLine(line string, width int) string {
 
 	if marker := listItem.FindString(line); marker != "" {
 		hang := strings.Repeat(" ", len(marker))
-		body := text.Wrap(line[len(marker):], width-len(marker))
+		body := wrapKeepingCode(line[len(marker):], width-len(marker))
 
 		return marker + strings.ReplaceAll(body, "\n", "\n"+hang)
 	}
@@ -285,7 +285,40 @@ func wrapLine(line string, width int) string {
 		return line
 	}
 
-	return text.Wrap(line, width)
+	return wrapKeepingCode(line, width)
+}
+
+// codeSpace stands in for a space inside a `code span` while wrapping, so the
+// span is never split across lines and stays copyable. It is one byte, like a
+// space, because text.Wrap measures lines in bytes.
+const codeSpace = "\x1f"
+
+// wrapKeepingCode wraps s like text.Wrap, but keeps each `code span` on one
+// line.
+//
+// If s has an odd number of backticks, it is wrapped plainly instead, so a
+// missing closing backtick can't stop the rest of the paragraph wrapping.
+func wrapKeepingCode(s string, width int) string {
+	s = strings.ReplaceAll(s, "\n", " ")
+	if strings.Count(s, "`")%2 != 0 {
+		return text.Wrap(s, width)
+	}
+
+	var b strings.Builder
+	inCode := false
+	for _, r := range s {
+		switch {
+		case r == '`':
+			inCode = !inCode
+		case r == ' ' && inCode:
+			b.WriteString(codeSpace)
+
+			continue
+		}
+		b.WriteRune(r)
+	}
+
+	return strings.ReplaceAll(text.Wrap(b.String(), width), codeSpace, " ")
 }
 
 var (

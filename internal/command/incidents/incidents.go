@@ -18,7 +18,7 @@ import (
 
 func New() *cobra.Command {
 	const (
-		short = "Show incidents"
+		short = "Show Fly.io incidents that may affect your apps"
 		long  = `Check for problems that may affect your apps. ` + "`fly incidents list`" + ` shows
 unresolved incidents from the Fly.io status page, and
 ` + "`fly incidents hosts list`" + ` shows issues on the hosts that run an app's

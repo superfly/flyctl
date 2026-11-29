@@ -192,6 +192,12 @@ func TestCommandTree_HasLongDescription(t *testing.T) {
 
 		return ""
 	}})
+
+	// The tree holds root's subcommands, not root itself, and `fly --help`
+	// is the first page people and agents read.
+	if extra := extraWords(rootCmd.Long, rootCmd.Short); extra < minExtraLongWords {
+		t.Errorf("root: Long adds %d words to Short, want at least %d", extra, minExtraLongWords)
+	}
 }
 
 func TestExtraWords(t *testing.T) {
@@ -374,5 +380,21 @@ func TestIsDestructiveCoversSubcommands(t *testing.T) {
 	// The root's own name doesn't count.
 	if isDestructive(list) {
 		t.Error("list is destructive")
+	}
+}
+
+// TestImportantCommandsFit checks that bare `fly` lists its starter commands
+// within 80 columns: two spaces, the padded command path, a space, then the
+// summary.
+func TestImportantCommandsFit(t *testing.T) {
+	rootCmd := New()
+	for _, path := range importantCommands {
+		c, _, err := rootCmd.Traverse(path)
+		if err != nil {
+			t.Fatalf("%v: %v", path, err)
+		}
+		if width := 2 + importantCommandWidth + 1 + len(c.Short); width > 80 {
+			t.Errorf("%s: summary line is %d columns, want at most 80: %q", c.Name(), width, c.Short)
+		}
 	}
 }
