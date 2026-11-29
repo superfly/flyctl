@@ -470,7 +470,10 @@ func TestListWatchPipedKeepsListing(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- runList(ctx, api.session()) }()
 
-	require.Eventually(t, func() bool { return len(api.requested()) >= 2 }, 3*watchInterval, 10*time.Millisecond)
+	// Each listing is printed before the next is fetched, so a third request
+	// means the second listing has been printed. Waiting for only two raced
+	// with printing the second.
+	require.Eventually(t, func() bool { return len(api.requested()) >= 3 }, 4*watchInterval, 10*time.Millisecond)
 	cancel()
 
 	select {
