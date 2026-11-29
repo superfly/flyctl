@@ -87,7 +87,9 @@ func SaveToken(ctx context.Context, token string) error {
 		userID = user.ID
 	}
 
-	if keepErr := spritestate.KeepDefaultOrgFor(ctx, state.ConfigDirectory(ctx), userID); keepErr != nil {
+	// The lookup may have failed because ctx ended, and dropping the default
+	// must still happen then. It is a quick local file update.
+	if keepErr := spritestate.KeepDefaultOrgFor(context.WithoutCancel(ctx), state.ConfigDirectory(ctx), userID); keepErr != nil {
 		fmt.Fprintf(iostreams.FromContext(ctx).ErrOut, "Warning: failed to update the saved Sprites organization: %v\n", keepErr)
 	}
 

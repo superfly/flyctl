@@ -167,6 +167,11 @@ func KeepDefaultOrgFor(ctx context.Context, configDir, userID string) error {
 	})
 }
 
+// RevokeTimeout caps how long a login or logout spends revoking Sprites
+// tokens, so an unreachable Sprites API delays it by at most this much. It is
+// a variable so tests can shorten it.
+var RevokeTimeout = 30 * time.Second
+
 // RevokeForLoginChange revokes and forgets the saved tokens before the Fly.io
 // login saved in configFile is replaced or removed, since that login minted
 // them and is the only one that can revoke them. It never fails the login
@@ -181,7 +186,7 @@ func RevokeForLoginChange(ctx context.Context, configDir, configFile string, kee
 		warnings = append(warnings, fmt.Sprintf("Failed reading the login for Sprites token revocation: %v", err))
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, RevokeTimeout)
 	defer cancel()
 
 	failed, err := RevokeAll(ctx, configDir, macaroon, keepDefaultOrg)
