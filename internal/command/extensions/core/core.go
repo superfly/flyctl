@@ -286,7 +286,7 @@ func AgreeToProviderTos(ctx context.Context, provider gql.ExtensionProviderData)
 	client := flyutil.ClientFromContext(ctx).GenqClient()
 	out := iostreams.FromContext(ctx).Out
 
-	// Internal providers like kubernetes don't need ToS agreement
+	// Internal (Fly.io-run) providers don't need ToS agreement
 	if provider.Internal {
 		return nil
 	}
