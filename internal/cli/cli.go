@@ -84,6 +84,7 @@ func Run(ctx context.Context, io *iostreams.IOStreams, args ...string) int {
 
 	cmd.SetArgs(args)
 	cmd.SilenceErrors = true
+	prepareUsageErrors(cmd)
 
 	// configure help templates and helpers
 	cobra.AddTemplateFuncs(template.FuncMap{
@@ -125,11 +126,8 @@ func Run(ctx context.Context, io *iostreams.IOStreams, args ...string) int {
 	default:
 		printError(io, cs, cmd, err)
 
-		_, _, e := cmd.Find(args)
-		if e != nil {
-			fmt.Printf("Run '%v --help' for usage.\n", cmd.CommandPath())
-			fmt.Println()
-		}
+		_, _, findErr := cmd.Find(args)
+		printUsageHint(io, cmd, err, findErr != nil)
 
 		return 1
 	}
