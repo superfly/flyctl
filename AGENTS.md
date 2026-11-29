@@ -47,3 +47,11 @@ make pre    # pre-commit run --all-files (whitespace, go mod tidy, golangci-lint
 - Fill in `.github/pull_request_template.md`, including the Documentation checkbox.
 - PRs are squash merged, so the PR title becomes the commit message: make it descriptive.
 - Keep commits small and say why the change is needed.
+- When a change fixes a Sentry issue (project `flyctl` in the `flyio` org), add
+  `Fixes FLYCTL-<id>` on its own line, one line per issue, to both the commit message body and
+  the PR description's "Related to:" field. The squash commit's body is built from the branch's
+  commit messages, not from the PR description, so the commit message is the only one that lands on master.
+  Sentry links the issue to the PR and commit, and resolves it once a release that contains
+  the commit is associated with commits in Sentry. Only use `Fixes` when the change removes the
+  cause seen in the issue's stack trace for the current code. If the issue was fixed earlier,
+  resolve it in Sentry instead.
