@@ -2,9 +2,11 @@ package sprites
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"os"
 	"strings"
 	"time"
@@ -543,11 +545,65 @@ func (s *session) namedSprite(ctx context.Context, arg string) (string, error) {
 	// A .sprite file names a sprite in one organization. It does not apply
 	// when the command targets a different one.
 	if sf != nil && sf.Sprite != "" && (sf.Organization == "" || s.Org == "" || sf.Organization == s.Org) {
+		if s.Org == "" && sf.Organization != "" {
+			if err := s.checkTokenOrg(ctx, sf); err != nil {
+				return "", err
+			}
+		}
+
 		return sf.Sprite, nil
 	}
 
 	return "", flyerr.WithSuggestion(errNoSprite,
 		"Pass --sprite, or run 'fly sprites use <sprite>' to set one for this directory.")
+}
+
+// checkTokenOrg makes sure a .sprite file's sprite is the one a token from the
+// environment reaches. Such a token works in its own organization, which the
+// session doesn't know, so a same-named sprite there would otherwise be
+// mistaken for the file's.
+func (s *session) checkTokenOrg(ctx context.Context, sf *spriteFile) error {
+	// The SDK reports a missing sprite only as an error string, so ask the
+	// API directly.
+	resp, err := s.request(ctx, http.MethodGet, "/v1/sprites/"+url.PathEscape(sf.Sprite))
+	if err != nil {
+		return fmt.Errorf("failed to look up sprite %s: %w", sf.Sprite, err)
+	}
+	defer resp.Body.Close() //nolint:errcheck
+
+	suggestion := "Use a token for organization " + sf.Organization + ", unset " + tokenEnv +
+		" to use your Fly.io login, or pass --sprite."
+
+	switch resp.StatusCode {
+	case http.StatusOK:
+	case http.StatusNotFound:
+		return flyerr.WithSuggestion(
+			fmt.Errorf("the .sprite file names sprite %s in organization %s, which %s cannot reach",
+				sf.Sprite, sf.Organization, tokenEnv),
+			suggestion,
+		)
+	default:
+		return fmt.Errorf("failed to look up sprite %s: %w", sf.Sprite, responseError(resp))
+	}
+
+	var info struct {
+		Organization string `json:"organization"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+		return fmt.Errorf("failed to look up sprite %s: %w", sf.Sprite, err)
+	}
+
+	// An API that doesn't say which organization the sprite is in gives
+	// nothing to compare.
+	if info.Organization != "" && info.Organization != sf.Organization {
+		return flyerr.WithSuggestion(
+			fmt.Errorf("the .sprite file names sprite %s in organization %s, but %s is for organization %s",
+				sf.Sprite, sf.Organization, tokenEnv, info.Organization),
+			suggestion,
+		)
+	}
+
+	return nil
 }
 
 // spriteName is namedSprite, except that it offers a list to pick from when

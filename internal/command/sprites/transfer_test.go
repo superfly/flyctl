@@ -164,10 +164,34 @@ func TestFilePushSkipsSpecialFiles(t *testing.T) {
 	require.NoError(t, os.Symlink("real.txt", filepath.Join(src, "link.txt")))
 
 	e := newEnv(t, newFilePush(), "--sprite", "dev", "-r", src, "/tmp/tree")
-	require.NoError(t, runFilePush(e.ctx, api.session()))
+
+	// What can be copied is, but leaving something out is not a success.
+	require.ErrorContains(t, runFilePush(e.ctx, api.session()), "1 entries could not be copied")
 
 	assert.Equal(t, map[string]string{"/tmp/tree/real.txt": "R"}, remoteFiles(sp))
-	assert.Contains(t, e.out.String(), "link.txt: not a regular file")
+	assert.Contains(t, e.out.String(), "skipping "+filepath.Join(src, "link.txt")+": not a regular file")
+}
+
+func TestFilePushFollowsSymlinkedSourceDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need privileges on Windows")
+	}
+
+	api := newSpritesAPI(t)
+	sp := api.addSprite("dev")
+
+	build := localTree(t, map[string]string{"index.html": "<p>", "assets/app.js": "js"})
+	dist := filepath.Join(t.TempDir(), "dist")
+	require.NoError(t, os.Symlink(build, dist))
+
+	e := newEnv(t, newFilePush(), "--sprite", "dev", "-r", dist, "/tmp/site")
+	require.NoError(t, runFilePush(e.ctx, api.session()))
+
+	assert.Equal(t, map[string]string{
+		"/tmp/site/index.html":    "<p>",
+		"/tmp/site/assets/app.js": "js",
+	}, remoteFiles(sp))
+	assert.NotContains(t, e.out.String(), "skipping")
 }
 
 func TestFilePushMissingLocalFile(t *testing.T) {

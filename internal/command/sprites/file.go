@@ -397,22 +397,44 @@ func runFilePush(ctx context.Context, s *session) error {
 		}
 	}
 
-	return log.finish()
+	if err := log.finish(); err != nil {
+		return err
+	}
+
+	// As with pull, a copy that left things out is not a success.
+	if skipped := len(log.Skipped); skipped > 0 {
+		where := "above"
+		if log.json {
+			where = `in "skipped"`
+		}
+
+		return fmt.Errorf("%d entries could not be copied; they are listed %s, and are usually symlinks", skipped, where)
+	}
+
+	return nil
 }
 
 func pushDir(ctx context.Context, log *transferLog, target remotePath, localDir, remoteDir string) error {
 	fsys := target.fs()
 
+	// The source may be a symlink to a directory. WalkDir doesn't follow a
+	// symlinked root, so walk what it resolves to; links inside it are still
+	// skipped. Messages keep the path as given.
+	root, err := filepath.EvalSymlinks(localDir)
+	if err != nil {
+		return err
+	}
+
 	// Uploading a file creates its parent directories, so only directories
 	// that end up with no files in them need creating.
 	empty := map[string]bool{}
 
-	err := filepath.WalkDir(localDir, func(local string, d fs.DirEntry, err error) error {
+	err = filepath.WalkDir(root, func(local string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 
-		rel, err := filepath.Rel(localDir, local)
+		rel, err := filepath.Rel(root, local)
 		if err != nil {
 			return err
 		}
@@ -428,7 +450,7 @@ func pushDir(ctx context.Context, log *transferLog, target remotePath, localDir,
 		case !d.Type().IsRegular():
 			// Symlinks, devices and sockets have no portable representation
 			// over the file API.
-			log.skipped(local, "not a regular file")
+			log.skipped(filepath.Join(localDir, rel), "not a regular file")
 			return nil
 		default:
 			delete(empty, path.Dir(remote))

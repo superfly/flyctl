@@ -512,3 +512,61 @@ func TestDestroyKeepsParentDirectorySpriteFile(t *testing.T) {
 	assert.NotContains(t, api.sprites, "dev")
 	assert.FileExists(t, filepath.Join(parent, ".sprite"))
 }
+
+// tokenSession is a session as SPRITE_TOKEN makes it: the token decides the
+// organization, so the session doesn't know it.
+func tokenSession(api *spritesAPI) *session {
+	s := api.session()
+	s.Org = ""
+
+	return s
+}
+
+func TestSpriteFileOrgCheckedAgainstEnvToken(t *testing.T) {
+	api := newSpritesAPI(t)
+	api.addSprite("dev").info["organization"] = "personal"
+
+	// The file names acme/dev; the token reaches personal/dev.
+	e := newEnv(t, newDestroy(), "--yes")
+	require.NoError(t, writeSpriteFile(e.workDir, "acme", "dev"))
+
+	err := runDestroy(e.ctx, tokenSession(api))
+	require.ErrorContains(t, err, "names sprite dev in organization acme, but SPRITE_TOKEN is for organization personal")
+	assert.Contains(t, flyerr.GetErrorSuggestion(err), "pass --sprite")
+	assert.Contains(t, api.sprites, "dev", "the other organization's sprite is not destroyed")
+}
+
+func TestSpriteFileOrgMatchesEnvToken(t *testing.T) {
+	api := newSpritesAPI(t)
+	api.addSprite("dev")
+
+	e := newEnv(t, newInfo())
+	require.NoError(t, writeSpriteFile(e.workDir, "acme", "dev"))
+
+	name, err := tokenSession(api).namedSprite(e.ctx, "")
+	require.NoError(t, err)
+	assert.Equal(t, "dev", name)
+}
+
+func TestSpriteFileSpriteUnreachableWithEnvToken(t *testing.T) {
+	api := newSpritesAPI(t)
+
+	e := newEnv(t, newInfo())
+	require.NoError(t, writeSpriteFile(e.workDir, "acme", "dev"))
+
+	_, err := tokenSession(api).namedSprite(e.ctx, "")
+	require.ErrorContains(t, err, "which SPRITE_TOKEN cannot reach")
+}
+
+func TestSpriteFlagSkipsOrgCheckWithEnvToken(t *testing.T) {
+	api := newSpritesAPI(t)
+
+	// --sprite names the sprite outright, so the file isn't consulted.
+	e := newEnv(t, newInfo(), "--sprite", "other")
+	require.NoError(t, writeSpriteFile(e.workDir, "acme", "dev"))
+
+	name, err := tokenSession(api).namedSprite(e.ctx, "")
+	require.NoError(t, err)
+	assert.Equal(t, "other", name)
+	assert.Empty(t, api.requested())
+}
