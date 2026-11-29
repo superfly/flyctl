@@ -76,8 +76,8 @@ func newCertificatesAdd() *cobra.Command {
 ` + "`www.example.com`" + ` or ` + "`'*.example.com'`" + ` (quoted, so your shell doesn't expand
 the asterisk). fly prints the DNS records to create: A and AAAA records
 pointing at the app's IPs, plus a CNAME for the ACME DNS challenge for
-wildcard hostnames. If the app has no public IPs, run ` + "`fly ips allocate`" + `
-first.
+wildcard hostnames. If fly reports that the app has no public IPs, run
+` + "`fly ips allocate`" + `, then ` + "`fly certs setup`" + ` for the records to create.
 
 After creating the records, follow validation with ` + "`fly certs check`" + `,
 and see other DNS setups with ` + "`fly certs setup`" + `.`
@@ -103,8 +103,8 @@ func newCertificatesImport() *cobra.Command {
 		long  = `Upload your own TLS certificate for a hostname. Pass the certificate chain and private key as PEM files
 with ` + "`--fullchain`" + ` and ` + "`--private-key`" + `.
 
-If the certificate isn't active yet, fly prints the DNS record that proves
-you own the domain; add it, then run ` + "`fly certs check`" + `. Remove only the
+If fly still needs proof that you own the domain, it prints the DNS record
+to add; add it, then run ` + "`fly certs check`" + `. Remove only the
 custom certificate later with ` + "`fly certs remove --custom`" + `.`
 	)
 	cmd := command.New("import <hostname>", short, long, runCertificatesImport,

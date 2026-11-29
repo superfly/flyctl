@@ -20,10 +20,11 @@ func newAllocate() *cobra.Command {
 	const (
 		long = `Allocate the public IP addresses fly recommends for the app, based on the
 services in its Machines' configs and the addresses it already has. A shared
-IPv4 and a dedicated IPv6 are the usual choice; a dedicated IPv4, which
-costs money, is suggested for TCP services that need one, such as on
-non-HTTP ports, and for UDP services, unless the app already has a dedicated
-IPv4, or a shared IPv4 and an IPv6. In that last case, run
+IPv4 and a dedicated IPv6 are the usual choice. A dedicated IPv4, which costs
+money, is suggested for TCP services that need one, such as on non-HTTP
+ports, unless the app already has one. For UDP services, fly suggests only a
+dedicated IPv4, with no IPv6, unless the app already has a dedicated IPv4,
+or a shared IPv4 and an IPv6; in that last case, run
 ` + "`fly ips allocate-v4`" + ` yourself to serve UDP.
 
 If none of the app's Machines has services, fly first asks whether to go on.

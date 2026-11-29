@@ -33,7 +33,8 @@ or fly.toml, which reaches one of the app's Machines; pass a host name or
 6PN address as the second argument to connect elsewhere, or use `+"`--select`"+`
 to choose a Machine from a list. With no app, pass the remote host yourself,
 and set the organization with `+"`-o`"+` or `+"`FLY_ORG`"+`, or you are prompted for it.
-When an app is set, its organization is used, whatever `+"`-o`"+` says.
+When an app is set, its organization is used instead of `+"`-o`"+`, though an
+`+"`-o`"+` or `+"`FLY_ORG`"+` value must still name an organization you can access.
 
 The local listener binds to 127.0.0.1 unless you change it with
 `+"`--bind-addr`"+`. Starts the Fly agent if it isn't running.`, "\n")
