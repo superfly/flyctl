@@ -130,7 +130,7 @@ func TestMintAndRevokeAll(t *testing.T) {
 		TokenKey(api.URL, "broken"): "tok-broken",
 	}}))
 
-	failed, err := RevokeAll(context.Background(), dir, "fm2_login")
+	failed, err := RevokeAll(context.Background(), dir, "fm2_login", false)
 	require.NoError(t, err)
 
 	// What could not be revoked is reported, and the file goes either way.
@@ -143,7 +143,7 @@ func TestRevokeAllWithoutLoginStillClears(t *testing.T) {
 	dir := t.TempDir()
 	require.NoError(t, Save(dir, &State{Tokens: map[string]string{TokenKey("https://api.example", "acme"): "tok"}}))
 
-	failed, err := RevokeAll(context.Background(), dir, "")
+	failed, err := RevokeAll(context.Background(), dir, "", false)
 	require.NoError(t, err)
 	assert.Equal(t, []string{"acme"}, failed)
 	assert.NoFileExists(t, Path(dir))
@@ -262,4 +262,56 @@ func TestRevokeTokenTreatsMissingAsRevoked(t *testing.T) {
 	defer api.Close()
 
 	require.NoError(t, RevokeToken(context.Background(), api.URL, "acme", "fm2_login", "already-gone"))
+}
+
+func TestRevokeAllKeepsDefaultOrgOnlyWithItsUser(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		user  string
+		keep  bool
+		wants string
+	}{
+		{"login, user known", "user-1", true, "acme"},
+		{"login, user unknown", "", true, ""},
+		{"logout", "user-1", false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			require.NoError(t, Save(dir, &State{DefaultOrg: "acme", DefaultOrgUser: tc.user}))
+
+			_, err := RevokeAll(context.Background(), dir, "", tc.keep)
+			require.NoError(t, err)
+
+			st, err := Load(dir)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wants, st.DefaultOrg)
+			assert.Empty(t, st.Tokens)
+		})
+	}
+}
+
+func TestKeepDefaultOrgFor(t *testing.T) {
+	for _, tc := range []struct {
+		name, user, wants string
+	}{
+		{"same user", "user-1", "acme"},
+		{"other user", "user-2", ""},
+		{"unknown user", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			require.NoError(t, Save(dir, &State{DefaultOrg: "acme", DefaultOrgUser: "user-1"}))
+
+			require.NoError(t, KeepDefaultOrgFor(context.Background(), dir, tc.user))
+
+			st, err := Load(dir)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wants, st.DefaultOrg)
+		})
+	}
+
+	// Nothing saved: nothing to do, and no file is created.
+	dir := t.TempDir()
+	require.NoError(t, KeepDefaultOrgFor(context.Background(), dir, "user-1"))
+	assert.NoFileExists(t, Path(dir))
 }

@@ -329,7 +329,7 @@ func runCheckpointDelete(ctx context.Context, s *session) error {
 		case err != nil:
 			return err
 		case !confirmed:
-			fmt.Fprintln(io.Out, "Cancelled.")
+			printCancelled(ctx)
 			return nil
 		}
 	}
@@ -381,13 +381,15 @@ current state cannot be recovered afterwards unless you checkpoint it first:
 
   fly sprites checkpoint create --comment "before rollback"
   fly sprites restore v1
+
+It asks for confirmation unless --yes is set.
 `
 
 func newCheckpointRestore() *cobra.Command {
 	cmd := newCommand("restore [flags] <version-id>", "Restore from a checkpoint.", restoreLong, runRestore)
 	cmd.Args = cobra.ExactArgs(1)
 
-	flag.Add(cmd, flag.JSONOutput())
+	flag.Add(cmd, flag.Yes(), flag.JSONOutput())
 
 	return cmd
 }
@@ -396,9 +398,9 @@ func newRestore() *cobra.Command {
 	cmd := newCommand("restore [flags] <version-id>", "Restore a sprite from a checkpoint.", restoreLong, runRestore)
 	cmd.Args = cobra.ExactArgs(1)
 	cmd.Example = `  fly sprites restore v1
-  fly sprites restore -o my-org -s my-sprite v2`
+  fly sprites restore -o my-org -s my-sprite --yes v2`
 
-	flag.Add(cmd, flag.JSONOutput())
+	flag.Add(cmd, flag.Yes(), flag.JSONOutput())
 
 	return cmd
 }
@@ -413,6 +415,18 @@ func runRestore(ctx context.Context, s *session) error {
 	}
 
 	id := flag.FirstArg(ctx)
+
+	if !flag.GetYes(ctx) {
+		msg := fmt.Sprintf("Restore sprite %s to checkpoint %s? Its current filesystem is replaced and its sessions end.", name, id)
+
+		switch confirmed, err := confirm(ctx, msg, "restoring a checkpoint"); {
+		case err != nil:
+			return err
+		case !confirmed:
+			printCancelled(ctx)
+			return nil
+		}
+	}
 
 	stream, err := s.Client.RestoreCheckpoint(ctx, name, id)
 	if err != nil {

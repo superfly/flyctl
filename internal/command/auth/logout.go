@@ -59,7 +59,7 @@ func runLogout(ctx context.Context) error {
 		defer unlock()
 	}
 
-	for _, msg := range spritestate.RevokeForLoginChange(ctx, state.ConfigDirectory(ctx), path) {
+	for _, msg := range spritestate.RevokeForLoginChange(ctx, state.ConfigDirectory(ctx), path, false) {
 		warn(io, msg)
 	}
 

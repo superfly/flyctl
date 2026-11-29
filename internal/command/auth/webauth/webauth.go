@@ -79,6 +79,18 @@ func SaveToken(ctx context.Context, token string) error {
 	user, err := flyutil.NewClientFromOptions(ctx, fly.ClientOptions{
 		AccessToken: token,
 	}).GetCurrentUser(ctx)
+
+	// The sprites default organization survives a login only as the user
+	// who chose it; an unknown user loses it.
+	var userID string
+	if err == nil {
+		userID = user.ID
+	}
+
+	if keepErr := spritestate.KeepDefaultOrgFor(ctx, state.ConfigDirectory(ctx), userID); keepErr != nil {
+		fmt.Fprintf(iostreams.FromContext(ctx).ErrOut, "Warning: failed to update the saved Sprites organization: %v\n", keepErr)
+	}
+
 	if err != nil {
 		return fmt.Errorf("failed retrieving current user: %w", err)
 	}
@@ -268,7 +280,7 @@ func persistAccessToken(ctx context.Context, token string) (err error) {
 
 	// Sprites API tokens saved by an earlier login belong to that login, which
 	// may have been a different user. That login, still saved, can revoke them.
-	for _, msg := range spritestate.RevokeForLoginChange(ctx, state.ConfigDirectory(ctx), path) {
+	for _, msg := range spritestate.RevokeForLoginChange(ctx, state.ConfigDirectory(ctx), path, true) {
 		warn(msg)
 	}
 

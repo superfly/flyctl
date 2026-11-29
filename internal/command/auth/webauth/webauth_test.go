@@ -366,6 +366,26 @@ func TestPersistAccessTokenRevokesSavedSpritesTokens(t *testing.T) {
 	require.NotContains(t, string(file), "old-metrics")
 }
 
+func TestPersistAccessTokenKeepsDefaultOrgForTheNextCheck(t *testing.T) {
+	ctx, _, _ := headlessContext(t)
+	dir := state.ConfigDirectory(ctx)
+	t.Setenv("FLY_CONFIG_DIR", dir)
+	api, _ := spritesTokenAPI(t)
+	require.NoError(t, config.SetAccessToken(state.ConfigFile(ctx), "fm2_old-login"))
+	require.NoError(t, spritestate.Save(dir, &spritestate.State{
+		DefaultOrg:     "acme",
+		DefaultOrgUser: "user-1",
+		Tokens:         map[string]string{spritestate.TokenKey(api.URL, "acme"): "old"},
+	}))
+
+	require.NoError(t, persistAccessToken(ctx, "new-login-token"))
+
+	// The tokens go; the default waits for SaveToken to learn who logged in.
+	st, err := spritestate.Load(dir)
+	require.NoError(t, err)
+	require.Equal(t, &spritestate.State{DefaultOrg: "acme", DefaultOrgUser: "user-1"}, st)
+}
+
 func TestPersistAccessTokenWithoutPreviousLoginForgetsSpritesTokens(t *testing.T) {
 	ctx, _, errOut := headlessContext(t)
 	dir := state.ConfigDirectory(ctx)

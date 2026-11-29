@@ -642,7 +642,7 @@ func sshClient(t *testing.T, api *spritesAPI) *ssh.Client {
 		_ = serveSSH(ctx, serverSide, s, s.Client.Sprite("dev"))
 	}()
 
-	hostKey, err := sshHostKey(s, "dev")
+	hostKey, err := sshHostKey(s.APIURL, s.Org, "dev")
 	require.NoError(t, err)
 
 	conn, channels, requests, err := ssh.NewClientConn(clientSide, "dev", &ssh.ClientConfig{
@@ -929,7 +929,7 @@ func TestProxySSHOverStdio(t *testing.T) {
 	done := make(chan error, 1)
 	go func() { done <- runProxy(e.ctx, s) }()
 
-	hostKey, err := sshHostKey(s, "dev")
+	hostKey, err := sshHostKey(s.APIURL, s.Org, "dev")
 	require.NoError(t, err)
 
 	conn, channels, requests, err := ssh.NewClientConn(pipeConn{r: clientReads, w: clientWrites}, "dev", &ssh.ClientConfig{

@@ -342,7 +342,13 @@ func printKillProgress(out io.Writer, body io.Reader) (exitCode *int, err error)
 			ExitCode *int   `json:"exit_code"`
 		}
 
-		switch err := json.Unmarshal([]byte(line), &event); {
+		err := json.Unmarshal([]byte(line), &event)
+		if err == nil && event.ExitCode != nil {
+			// Any event may carry the exit status, with or without a message.
+			exitCode = event.ExitCode
+		}
+
+		switch {
 		case err != nil:
 			// Not the format this was written against: show it as is.
 			fmt.Fprintln(out, line)
@@ -351,7 +357,6 @@ func printKillProgress(out io.Writer, body io.Reader) (exitCode *int, err error)
 		case event.Message != "":
 			fmt.Fprintln(out, event.Message)
 		case event.ExitCode != nil:
-			exitCode = event.ExitCode
 			fmt.Fprintf(out, "Session ended with exit status %d\n", *event.ExitCode)
 		}
 	}

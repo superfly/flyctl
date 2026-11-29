@@ -640,10 +640,21 @@ func remoteResult(err error) error {
 	case err == nil:
 		return nil
 	case errors.As(err, &exitErr):
-		return &flyerr.ExitCodeError{Code: exitErr.ExitCode()}
+		return &flyerr.ExitCodeError{Code: remoteExitCode(exitErr)}
 	default:
 		return err
 	}
+}
+
+// remoteExitCode is a remote command's exit status as a process exit status.
+// A status outside 0-255, which a process can't exit with, becomes 255
+// rather than wrapping around (os.Exit(-1) is 4294967295 on Windows).
+func remoteExitCode(exitErr *sprites.ExitError) int {
+	if code := exitErr.ExitCode(); code >= 0 && code <= 255 {
+		return code
+	}
+
+	return 255
 }
 
 // interruptsToDisconnect is how many local interrupts, the first included,

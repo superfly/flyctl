@@ -217,7 +217,8 @@ func TestRunLogoutRevokesSpritesTokens(t *testing.T) {
 	t.Cleanup(spritesAPI.Close)
 
 	require.NoError(t, spritestate.Save(dir, &spritestate.State{
-		DefaultOrg: "acme",
+		DefaultOrg:     "acme",
+		DefaultOrgUser: "user-1", // a logout drops it even for its own user
 		Tokens: map[string]string{
 			spritestate.TokenKey(spritesAPI.URL, "acme"):  "tok-acme",
 			spritestate.TokenKey(spritesAPI.URL, "stuck"): "tok-stuck",

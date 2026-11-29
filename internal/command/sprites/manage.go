@@ -180,7 +180,7 @@ func runDestroy(ctx context.Context, s *session) error {
 		case err != nil:
 			return err
 		case !confirmed:
-			fmt.Fprintln(io.Out, "Cancelled.")
+			printCancelled(ctx)
 			return nil
 		}
 	}
@@ -211,10 +211,26 @@ func runDestroy(ctx context.Context, s *session) error {
 	return nil
 }
 
+// printCancelled says a declined command did nothing: on stdout, unless
+// --json reserves stdout for a result.
+func printCancelled(ctx context.Context) {
+	ios := iostreams.FromContext(ctx)
+
+	out := ios.Out
+	if flag.GetBool(ctx, "json") {
+		out = ios.ErrOut
+	}
+
+	fmt.Fprintln(out, "Cancelled.")
+}
+
+// confirmPrompt asks a yes/no question. Tests replace it to answer.
+var confirmPrompt = prompt.Confirm
+
 // confirm asks the user to confirm an action. Not running interactively, it
 // fails and points at --yes; what names the action for that error.
 func confirm(ctx context.Context, msg, what string) (bool, error) {
-	confirmed, err := prompt.Confirm(ctx, msg)
+	confirmed, err := confirmPrompt(ctx, msg)
 	if prompt.IsNonInteractive(err) {
 		return false, flyerr.WithSuggestion(
 			fmt.Errorf("%s needs confirmation", what),

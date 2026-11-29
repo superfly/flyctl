@@ -22,6 +22,7 @@ import (
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flag/flagnames"
 	"github.com/superfly/flyctl/internal/flyerr"
+	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/spritestate"
 	"github.com/superfly/flyctl/internal/state"
@@ -253,7 +254,9 @@ func resolveOrg(ctx context.Context) (string, error) {
 	// A token from the environment works in its own organization whatever
 	// else names one, so no other organization is reported or recorded.
 	if os.Getenv(tokenEnv) != "" {
-		if slug := flag.GetOrg(ctx); slug != "" {
+		// Only an --org passed to this command is worth a warning. FLY_ORG
+		// is often exported for other fly commands, and is ignored quietly.
+		if slug := flag.GetString(ctx, flagnames.Org); slug != "" {
 			fmt.Fprintf(iostreams.FromContext(ctx).ErrOut,
 				"Warning: --org %s is ignored because %s is set; the token decides the organization.\n", slug, tokenEnv)
 		}
@@ -320,12 +323,33 @@ func resolveOrg(ctx context.Context) (string, error) {
 		return "", err
 	}
 
-	err = spritestate.Update(ctx, configDir, func(st *spritestate.State) { st.DefaultOrg = slug })
+	// Record who chose it, so a later login as the same user keeps it.
+	userID := currentUserID(ctx)
+
+	err = spritestate.Update(ctx, configDir, func(st *spritestate.State) {
+		st.DefaultOrg, st.DefaultOrgUser = slug, userID
+	})
 	if err = warnCorruptState(ctx, err); err != nil {
 		return "", fmt.Errorf("failed to save the default organization: %w", err)
 	}
 
 	return slug, nil
+}
+
+// currentUserID returns the logged-in Fly.io user's ID, or "" if it can't be
+// found, which only means the saved default won't outlast the next login.
+func currentUserID(ctx context.Context) string {
+	client := flyutil.ClientFromContext(ctx)
+	if client == nil {
+		return ""
+	}
+
+	user, err := client.GetCurrentUser(ctx)
+	if err != nil || user == nil {
+		return ""
+	}
+
+	return user.ID
 }
 
 // canonicalOrg turns the "personal" alias into the organization's real slug,

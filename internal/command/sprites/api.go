@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"syscall"
 
 	"github.com/spf13/cobra"
 
@@ -96,10 +97,30 @@ func runAPI(ctx context.Context, s *session) error {
 		return nil
 	case errors.As(err, &exitErr):
 		// curl has already reported what went wrong.
-		return &flyerr.ExitCodeError{Code: exitErr.ExitCode()}
+		return &flyerr.ExitCodeError{Code: localExitCode(ctx, exitErr)}
 	default:
 		return err
 	}
+}
+
+// localExitCode is the status to exit with for a local command that failed.
+// A command ended by a signal has no exit code of its own (ExitCode is -1),
+// so report it the way a shell does: 130 for an interrupt, 128 plus the
+// signal otherwise.
+func localExitCode(ctx context.Context, exitErr *exec.ExitError) int {
+	if code := exitErr.ExitCode(); code >= 0 {
+		return code
+	}
+
+	if ctx.Err() != nil {
+		return interruptedExitCode
+	}
+
+	if ws, ok := exitErr.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
+		return 128 + int(ws.Signal())
+	}
+
+	return 1
 }
 
 // apiPath maps the path given to `api` onto an API path.

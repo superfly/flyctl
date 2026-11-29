@@ -405,6 +405,18 @@ func TestResolveOrgWithEnvTokenNeedsNoOrg(t *testing.T) {
 	org, err := resolveOrg(e.ctx)
 	require.NoError(t, err)
 	assert.Empty(t, org)
+	assert.Contains(t, e.errOut.String(), "Warning: --org staging is ignored because SPRITE_TOKEN is set")
+}
+
+func TestResolveOrgWithEnvTokenIgnoresFlyOrgQuietly(t *testing.T) {
+	e := newEnv(t, newList())
+	t.Setenv(tokenEnv, "from-env")
+	t.Setenv("FLY_ORG", "acme")
+
+	org, err := resolveOrg(e.ctx)
+	require.NoError(t, err)
+	assert.Empty(t, org)
+	assert.Empty(t, e.errOut.String(), "no warning about a flag nobody passed")
 }
 
 func TestNamedSprite(t *testing.T) {
@@ -739,6 +751,16 @@ func TestSessionsKillJSON(t *testing.T) {
 	assert.Contains(t, e.errOut.String(), "Signaling TERM")
 }
 
+func TestPrintKillProgressKeepsExitCodeWithMessage(t *testing.T) {
+	var out bytes.Buffer
+
+	code, err := printKillProgress(&out, strings.NewReader(`{"type":"complete","message":"Session terminated","exit_code":143}`+"\n"))
+	require.NoError(t, err)
+	require.NotNil(t, code)
+	assert.Equal(t, 143, *code)
+	assert.Equal(t, "Session terminated\n", out.String())
+}
+
 func TestPrintKillProgressError(t *testing.T) {
 	var out bytes.Buffer
 
@@ -1056,17 +1078,40 @@ func TestEnvNames(t *testing.T) {
 }
 
 func TestSSHHostKeyIsStablePerSprite(t *testing.T) {
-	s := &session{APIURL: defaultAPIURL, Org: "acme"}
-
-	a, err := sshHostKey(s, "dev")
+	a, err := sshHostKey(defaultAPIURL, "acme", "dev")
 	require.NoError(t, err)
 
-	b, err := sshHostKey(s, "dev")
+	b, err := sshHostKey(defaultAPIURL, "acme", "dev")
 	require.NoError(t, err)
 
-	other, err := sshHostKey(s, "prod")
+	other, err := sshHostKey(defaultAPIURL, "acme", "prod")
+	require.NoError(t, err)
+
+	otherOrg, err := sshHostKey(defaultAPIURL, "personal", "dev")
 	require.NoError(t, err)
 
 	assert.Equal(t, a.PublicKey().Marshal(), b.PublicKey().Marshal())
 	assert.NotEqual(t, a.PublicKey().Marshal(), other.PublicKey().Marshal())
+	assert.NotEqual(t, a.PublicKey().Marshal(), otherOrg.PublicKey().Marshal(), "same name, other organization")
+}
+
+func TestSpriteOrgWithEnvTokenAsksTheAPI(t *testing.T) {
+	api := newSpritesAPI(t)
+	api.addSprite("dev").info["organization"] = "personal"
+
+	e := newEnv(t, newProxy())
+	s := api.session()
+	s.Org = ""
+
+	org, err := spriteOrg(e.ctx, s, s.Client.Sprite("dev"))
+	require.NoError(t, err)
+	assert.Equal(t, "personal", org)
+
+	// With a login the session already knows, and nothing is asked.
+	s.Org = "acme"
+	before := len(api.requested())
+	org, err = spriteOrg(e.ctx, s, s.Client.Sprite("dev"))
+	require.NoError(t, err)
+	assert.Equal(t, "acme", org)
+	assert.Len(t, api.requested(), before)
 }

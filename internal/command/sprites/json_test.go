@@ -1,6 +1,7 @@
 package sprites
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"os"
@@ -103,9 +104,42 @@ func TestRestoreJSON(t *testing.T) {
 	api.addSprite("dev").checkpoints = []map[string]any{{"id": "v1"}}
 
 	for _, cmd := range []*cobra.Command{newRestore(), newCheckpointRestore()} {
-		e := newEnv(t, cmd, "--sprite", "dev", "--json", "v1")
+		e := newEnv(t, cmd, "--sprite", "dev", "--yes", "--json", "v1")
 		require.NoError(t, runRestore(e.ctx, api.session()))
 		assert.JSONEq(t, `{"sprite":"dev","checkpoint":"v1"}`, e.out.String())
+	}
+}
+
+// answer makes confirmation prompts answer yes or no for the rest of the test.
+func answer(t *testing.T, yes bool) {
+	t.Helper()
+
+	original := confirmPrompt
+	confirmPrompt = func(context.Context, string) (bool, error) { return yes, nil }
+
+	t.Cleanup(func() { confirmPrompt = original })
+}
+
+func TestDeclinedConfirmationKeepsStdoutForJSON(t *testing.T) {
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected request %s %s", r.Method, r.URL)
+	})
+	answer(t, false)
+
+	for _, tc := range []struct {
+		cmd  *cobra.Command
+		run  func(context.Context, *session) error
+		args []string
+	}{
+		{newDestroy(), runDestroy, []string{"dev"}},
+		{newCheckpointDelete(), runCheckpointDelete, []string{"--sprite", "dev", "v1"}},
+		{newRestore(), runRestore, []string{"--sprite", "dev", "v1"}},
+	} {
+		e := newEnv(t, tc.cmd, append(tc.args, "--json")...)
+		require.NoError(t, tc.run(e.ctx, testSession(api)))
+
+		assert.Empty(t, e.out.String(), "%s: stdout is for the JSON result", tc.cmd.Name())
+		assert.Equal(t, "Cancelled.\n", e.errOut.String(), tc.cmd.Name())
 	}
 }
 

@@ -24,6 +24,10 @@ type State struct {
 	// DefaultOrg is the organization used when none is specified.
 	DefaultOrg string `json:"default_org,omitempty"`
 
+	// DefaultOrgUser is the ID of the Fly.io user who chose DefaultOrg. A
+	// login as that same user keeps the default; any other login drops it.
+	DefaultOrgUser string `json:"default_org_user,omitempty"`
+
 	// Tokens holds Sprites API tokens keyed by TokenKey.
 	Tokens map[string]string `json:"tokens,omitempty"`
 }

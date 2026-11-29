@@ -11,10 +11,12 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	fly "github.com/superfly/fly-go"
 	sprites "github.com/superfly/sprites-go"
 
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flyerr"
+	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/spritestate"
 	"github.com/superfly/flyctl/internal/uiex"
@@ -251,4 +253,20 @@ func TestResolveOrgDoesNotSaveChoiceWithSuppliedFlyToken(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "ci-123", org)
 	assert.NoFileExists(t, spritestate.Path(e.configDir), "nothing is saved for a one-off token")
+}
+
+func TestResolveOrgRecordsWhoChoseTheDefault(t *testing.T) {
+	e := newEnv(t, newList())
+	ctx := withOrgs(e.ctx, uiex.Organization{Slug: "personal", RawSlug: "alex-123", Personal: true})
+	ctx = flyutil.NewContextWithClient(ctx, &mock.Client{
+		GetCurrentUserFunc: func(context.Context) (*fly.User, error) { return &fly.User{ID: "user-1"}, nil },
+	})
+
+	_, err := resolveOrg(ctx)
+	require.NoError(t, err)
+
+	st, err := spritestate.Load(e.configDir)
+	require.NoError(t, err)
+	assert.Equal(t, "alex-123", st.DefaultOrg)
+	assert.Equal(t, "user-1", st.DefaultOrgUser)
 }

@@ -123,9 +123,11 @@ func RevokeToken(ctx context.Context, apiURL, org, flyMacaroon, token string) er
 }
 
 // RevokeAll revokes every saved token and then removes the state file. It
-// returns the tokens' organizations that could not be revoked; the file is
-// removed regardless, since the login that could revoke them is going away.
-func RevokeAll(ctx context.Context, configDir, flyMacaroon string) (failed []string, err error) {
+// returns the tokens' organizations that could not be revoked; the tokens are
+// forgotten regardless, since the login that could revoke them is going away.
+// With keepDefaultOrg, a default organization whose user is known is kept, for
+// KeepDefaultOrgFor to check once the next login's user is known.
+func RevokeAll(ctx context.Context, configDir, flyMacaroon string, keepDefaultOrg bool) (failed []string, err error) {
 	st, err := Load(configDir)
 	if err != nil {
 		return nil, err
@@ -142,14 +144,36 @@ func RevokeAll(ctx context.Context, configDir, flyMacaroon string) (failed []str
 		}
 	}
 
+	if keepDefaultOrg && st.DefaultOrg != "" && st.DefaultOrgUser != "" {
+		return failed, Save(configDir, &State{DefaultOrg: st.DefaultOrg, DefaultOrgUser: st.DefaultOrgUser})
+	}
+
 	return failed, Clear(configDir)
+}
+
+// KeepDefaultOrgFor drops the saved default organization unless userID, the
+// user now logged in, is the one who chose it. An empty userID, for a user
+// that couldn't be found, always drops it.
+func KeepDefaultOrgFor(ctx context.Context, configDir, userID string) error {
+	st, err := Load(configDir)
+	if err != nil || st.DefaultOrg == "" || (userID != "" && st.DefaultOrgUser == userID) {
+		return err
+	}
+
+	return Update(ctx, configDir, func(st *State) {
+		if userID == "" || st.DefaultOrgUser != userID {
+			st.DefaultOrg, st.DefaultOrgUser = "", ""
+		}
+	})
 }
 
 // RevokeForLoginChange revokes and forgets the saved tokens before the Fly.io
 // login saved in configFile is replaced or removed, since that login minted
 // them and is the only one that can revoke them. It never fails the login
 // change: what went wrong comes back as warnings for the caller to print.
-func RevokeForLoginChange(ctx context.Context, configDir, configFile string) (warnings []string) {
+// keepDefaultOrg is for a login, which may be the same user again; see
+// RevokeAll.
+func RevokeForLoginChange(ctx context.Context, configDir, configFile string, keepDefaultOrg bool) (warnings []string) {
 	var macaroon string
 	if saved, err := config.ReadAccessToken(configFile); err == nil {
 		macaroon = tokens.Parse(saved).Flaps()
@@ -160,7 +184,7 @@ func RevokeForLoginChange(ctx context.Context, configDir, configFile string) (wa
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 
-	failed, err := RevokeAll(ctx, configDir, macaroon)
+	failed, err := RevokeAll(ctx, configDir, macaroon, keepDefaultOrg)
 	if err != nil {
 		warnings = append(warnings, fmt.Sprintf("Failed removing saved Sprites tokens: %v", err))
 	}

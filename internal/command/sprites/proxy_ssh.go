@@ -34,7 +34,12 @@ func proxySSH(ctx context.Context, s *session, sprite *sprites.Sprite) error {
 
 // serveSSH serves one SSH connection arriving on client.
 func serveSSH(ctx context.Context, client net.Conn, s *session, sprite *sprites.Sprite) error {
-	signer, err := sshHostKey(s, sprite.Name())
+	org, err := spriteOrg(ctx, s, sprite)
+	if err != nil {
+		return err
+	}
+
+	signer, err := sshHostKey(s.APIURL, org, sprite.Name())
 	if err != nil {
 		return err
 	}
@@ -87,12 +92,31 @@ func serveSSH(ctx context.Context, client net.Conn, s *session, sprite *sprites.
 	}
 }
 
+// spriteOrg returns the organization a sprite is in. With SPRITE_TOKEN the
+// session doesn't know it, so ask the API.
+func spriteOrg(ctx context.Context, s *session, sprite *sprites.Sprite) (string, error) {
+	switch {
+	case s.Org != "":
+		return s.Org, nil
+	case sprite.OrganizationName != "":
+		return sprite.OrganizationName, nil
+	}
+
+	info, err := s.Client.GetSprite(ctx, sprite.Name())
+	if err != nil {
+		return "", fmt.Errorf("failed to look up sprite %s: %w", sprite.Name(), err)
+	}
+
+	return info.OrganizationName, nil
+}
+
 // sshHostKey derives a stable host key for a sprite, so OpenSSH's known_hosts
-// check passes on later connections. The key is not a secret: the transport is
+// check passes on later connections, and same-named sprites in different
+// organizations get different keys. The key is not a secret: the transport is
 // already authenticated and encrypted by the Sprites API connection.
-func sshHostKey(s *session, sprite string) (ssh.Signer, error) {
+func sshHostKey(apiURL, org, sprite string) (ssh.Signer, error) {
 	mac := hmac.New(sha256.New, []byte("fly-sprites-proxy-ssh-host-key-v1"))
-	for _, part := range []string{s.APIURL, s.Org, sprite} {
+	for _, part := range []string{apiURL, org, sprite} {
 		mac.Write([]byte(part))
 		mac.Write([]byte{0})
 	}
@@ -318,7 +342,7 @@ func (s *sshSession) start(ctx context.Context, done context.CancelFunc, command
 		case err == nil:
 			status = 0
 		case errors.As(err, &exitErr):
-			status = uint32(exitErr.ExitCode())
+			status = uint32(remoteExitCode(exitErr))
 		}
 
 		var payload [4]byte

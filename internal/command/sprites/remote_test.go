@@ -129,15 +129,34 @@ func TestRestore(t *testing.T) {
 
 	// Both spellings of the command run the same thing.
 	for _, cmd := range []*cobra.Command{newRestore(), newCheckpointRestore()} {
-		e := newEnv(t, cmd, "--sprite", "dev", "v1")
+		e := newEnv(t, cmd, "--sprite", "dev", "--yes", "v1")
 		require.NoError(t, runRestore(e.ctx, api.session()))
 
 		assert.Contains(t, e.out.String(), "Restored to checkpoint v1")
 		assert.Contains(t, e.errOut.String(), "Warning: active sessions were ended")
 	}
 
-	e := newEnv(t, newRestore(), "--sprite", "dev", "v9")
+	e := newEnv(t, newRestore(), "--sprite", "dev", "--yes", "v9")
 	require.ErrorContains(t, runRestore(e.ctx, api.session()), "failed to restore checkpoint")
+}
+
+func TestRestoreNeedsConfirmation(t *testing.T) {
+	api := newSpritesAPI(t)
+	api.addSprite("dev").checkpoints = []map[string]any{{"id": "v1"}}
+
+	// Not interactive: refused, pointing at --yes.
+	e := newEnv(t, newRestore(), "--sprite", "dev", "v1")
+	err := runRestore(e.ctx, api.session())
+	require.ErrorContains(t, err, "restoring a checkpoint needs confirmation")
+	assert.Contains(t, flyerr.GetErrorSuggestion(err), "--yes")
+
+	// Declined: nothing is restored.
+	answer(t, false)
+	before := len(api.requested())
+	e = newEnv(t, newRestore(), "--sprite", "dev", "v1")
+	require.NoError(t, runRestore(e.ctx, api.session()))
+	assert.Equal(t, "Cancelled.\n", e.out.String())
+	assert.Len(t, api.requested(), before, "no restore request")
 }
 
 func TestSessionsList(t *testing.T) {
