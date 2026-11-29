@@ -342,6 +342,7 @@ func TestPersistAccessTokenRevokesSavedSpritesTokens(t *testing.T) {
 
 	// Tokens minted by whoever was logged in before, who is still saved.
 	require.NoError(t, config.SetAccessToken(state.ConfigFile(ctx), "fm2_old-login"))
+	require.NoError(t, config.SetMetricsToken(state.ConfigFile(ctx), "old-metrics"))
 	require.NoError(t, spritestate.Save(dir, &spritestate.State{
 		DefaultOrg: "their-org",
 		Tokens:     map[string]string{spritestate.TokenKey(api.URL, "their-org"): "theirs"},
@@ -358,6 +359,11 @@ func TestPersistAccessTokenRevokesSavedSpritesTokens(t *testing.T) {
 	saved, err := config.ReadAccessToken(state.ConfigFile(ctx))
 	require.NoError(t, err)
 	require.Equal(t, "new-login-token", saved)
+
+	// The rest of the previous login is cleared, after it was used to revoke.
+	file, err := os.ReadFile(state.ConfigFile(ctx))
+	require.NoError(t, err)
+	require.NotContains(t, string(file), "old-metrics")
 }
 
 func TestPersistAccessTokenWithoutPreviousLoginForgetsSpritesTokens(t *testing.T) {

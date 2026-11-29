@@ -66,7 +66,6 @@ func SaveToken(ctx context.Context, token string) error {
 	if ac, err := agent.DefaultClient(ctx); err == nil {
 		_ = ac.Kill(ctx)
 	}
-	config.Clear(state.ConfigFile(ctx))
 
 	if err := persistAccessToken(ctx, token); err != nil {
 		return err
@@ -250,6 +249,8 @@ func waitForCLISession(parent context.Context, logger *logger.Logger, w io.Write
 	return
 }
 
+// persistAccessToken replaces the saved login with token, clearing what
+// belonged to the previous login.
 func persistAccessToken(ctx context.Context, token string) (err error) {
 	path := state.ConfigFile(ctx)
 
@@ -270,6 +271,9 @@ func persistAccessToken(ctx context.Context, token string) (err error) {
 	for _, msg := range spritestate.RevokeForLoginChange(ctx, state.ConfigDirectory(ctx), path) {
 		warn(msg)
 	}
+
+	// Only now forget the previous login: revoking needed it.
+	config.Clear(path)
 
 	if err = config.SetAccessToken(path, token); err != nil {
 		err = fmt.Errorf("failed persisting %s in %s: %w\n",
