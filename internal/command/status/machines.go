@@ -370,8 +370,7 @@ func renderPGStatus(ctx context.Context, app *fly.AppCompact, machines []*fly.Ma
 
 func isQuorumMet(machines []*fly.Machine) (bool, string) {
 	// Config is nil when a machine's host isn't reporting ok, so its env is
-	// unknown: take the primary region from the first machine that has one,
-	// and count a machine with no config as a Postgres member.
+	// unknown: take the primary region from the first machine that has one.
 	primaryRegion := ""
 	for _, m := range machines {
 		if region := machineEnv(m, "PRIMARY_REGION"); region != "" {
@@ -379,6 +378,11 @@ func isQuorumMet(machines []*fly.Machine) (bool, string) {
 
 			break
 		}
+	}
+	if primaryRegion == "" {
+		// No machine's config is available, so quorum can't be judged. The
+		// status table still shows each machine's state.
+		return true, ""
 	}
 
 	// We are only considering machines in the primary region.
@@ -395,7 +399,9 @@ func isQuorumMet(machines []*fly.Machine) (bool, string) {
 		if isPrimaryRegion {
 			total++
 
-			if m.IsActive() {
+			// A machine with no config may be a member, but it isn't known to
+			// be healthy: count it toward the cluster size, not toward quorum.
+			if m.Config != nil && m.IsActive() {
 				active++
 			}
 		}

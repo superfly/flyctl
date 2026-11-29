@@ -82,22 +82,28 @@ func TestGetImage(t *testing.T) {
 
 // FLYCTL-1P3: a machine whose host isn't reporting ok has no config.
 func TestIsQuorumMetWithoutConfig(t *testing.T) {
-	pg := func(id, region string) *fly.Machine {
-		return &fly.Machine{ID: id, Region: region, State: fly.MachineStateStarted, Config: &fly.MachineConfig{Env: map[string]string{"PRIMARY_REGION": "ord"}}}
+	pg := func(id string) *fly.Machine {
+		return &fly.Machine{ID: id, Region: "ord", State: fly.MachineStateStarted, Config: &fly.MachineConfig{Env: map[string]string{"PRIMARY_REGION": "ord"}}}
+	}
+	unreachable := func(id string) *fly.Machine {
+		return &fly.Machine{ID: id, Region: "ord", State: fly.MachineStateStarted, HostStatus: "unreachable"}
 	}
 
 	t.Run("first machine has no config", func(t *testing.T) {
-		machines := []*fly.Machine{
-			{ID: "unreachable", Region: "ord", State: fly.MachineStateStarted, HostStatus: "unreachable"},
-			pg("a", "ord"),
-			pg("b", "ord"),
-		}
-		ok, note := isQuorumMet(machines)
+		ok, note := isQuorumMet([]*fly.Machine{unreachable("x"), pg("a"), pg("b")})
 		require.True(t, ok, note)
 	})
 
+	t.Run("machines with no config don't count toward quorum", func(t *testing.T) {
+		ok, note := isQuorumMet([]*fly.Machine{pg("a"), unreachable("x"), unreachable("y")})
+		require.False(t, ok)
+		require.Contains(t, note, `primary region "ord"`)
+		require.Contains(t, note, "got 1")
+	})
+
 	t.Run("no machine has config", func(t *testing.T) {
-		machines := []*fly.Machine{{ID: "unreachable", Region: "ord", HostStatus: "unreachable"}}
-		require.NotPanics(t, func() { isQuorumMet(machines) })
+		ok, note := isQuorumMet([]*fly.Machine{unreachable("x")})
+		require.True(t, ok)
+		require.Empty(t, note)
 	})
 }
