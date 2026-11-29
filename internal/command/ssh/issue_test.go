@@ -6,8 +6,10 @@ import (
 	"crypto/rand"
 	"encoding/pem"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -68,6 +70,16 @@ func requireCredential(t *testing.T, path string) {
 	require.Equal(t, "new-cert", string(cert))
 }
 
+// requireRejected checks that, with no one to ask for another path, fly ssh
+// issue says why the path was rejected rather than only that it can't prompt.
+func requireRejected(t *testing.T, err error, want string) {
+	t.Helper()
+
+	require.Error(t, err)
+	require.False(t, prompt.IsNonInteractive(err), "got only the prompt error: %v", err)
+	require.Contains(t, err.Error(), want)
+}
+
 func TestIssueOverwritesFlyKey(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "id_fly")
 	require.NoError(t, runIssueForTest(t, "acme", path))
@@ -100,7 +112,7 @@ func TestIssueRefusesToOverwriteOtherFiles(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, content, 0o600))
 
 			err := runIssueForTest(t, "acme", path, "--overwrite")
-			require.True(t, prompt.IsNonInteractive(err), "got %v", err)
+			requireRejected(t, err, path+" exists, but isn't a fly.io ed25519 private key")
 
 			after, err := os.ReadFile(path)
 			require.NoError(t, err)
@@ -115,7 +127,8 @@ func TestIssueExistingCertificateLeavesNoKey(t *testing.T) {
 	require.NoError(t, os.WriteFile(path+"-cert.pub", []byte("old-cert"), 0o600))
 
 	err := runIssueForTest(t, "acme", path)
-	require.True(t, prompt.IsNonInteractive(err), "got %v", err)
+	requireRejected(t, err, "can't open certificate file "+path+"-cert.pub")
+	require.ErrorIs(t, err, fs.ErrExist)
 	require.NoFileExists(t, path)
 
 	cert, err := os.ReadFile(path + "-cert.pub")
@@ -132,7 +145,7 @@ func TestIssueOverwriteKeepsKeyWhenCertificateFails(t *testing.T) {
 	require.NoError(t, os.Mkdir(path+"-cert.pub", 0o700)) // can't be opened for writing
 
 	err = runIssueForTest(t, "acme", path, "--overwrite")
-	require.True(t, prompt.IsNonInteractive(err), "got %v", err)
+	requireRejected(t, err, "can't open certificate file "+path+"-cert.pub")
 
 	after, err := os.ReadFile(path)
 	require.NoError(t, err)
@@ -205,4 +218,20 @@ func TestIssueFailedOverwriteKeepsOldCredential(t *testing.T) {
 			require.Len(t, entries, 2, "no temporary files left behind")
 		})
 	}
+}
+
+func TestIssueRejectsUnreadableFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("windows ignores unix permission bits, so the file stays readable")
+	}
+	if os.Getuid() == 0 {
+		t.Skip("root can read any file")
+	}
+
+	path := filepath.Join(t.TempDir(), "id_fly")
+	require.NoError(t, os.WriteFile(path, []byte("fly.io"), 0o200))
+
+	err := runIssueForTest(t, "acme", path, "--overwrite")
+	requireRejected(t, err, path+" exists, but we can't read it")
+	require.ErrorIs(t, err, fs.ErrPermission)
 }
