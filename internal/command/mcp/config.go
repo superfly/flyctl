@@ -482,7 +482,7 @@ func SelectServerAndConfig(ctx context.Context, configIsArray bool) (string, []C
 			switch index, err = selectConfigFile(ctx, choices); {
 			case err == nil:
 			case prompt.IsNonInteractive(err):
-				return "", nil, prompt.NonInteractiveError("MCP client or config file must be specified when not running interactively")
+				return "", nil, mcpChoiceRequired(ctx, "config", "an MCP client or config file must be specified when not running interactively", "pass --config <path> or a client flag such as --claude or --cursor")
 			default:
 				return "", nil, fmt.Errorf("failed to select configuration file: %w", err)
 			}
@@ -523,7 +523,7 @@ func SelectServerAndConfig(ctx context.Context, configIsArray bool) (string, []C
 				server = choices[index]
 				log.Debugf("Selected MCP server: %s", server)
 			case prompt.IsNonInteractive(err):
-				return "", nil, prompt.NonInteractiveError("server must be specified when not running interactively")
+				return "", nil, mcpChoiceRequired(ctx, "server", "an MCP server must be specified when not running interactively", "pass --server <name>")
 			default:
 				return "", configPaths, fmt.Errorf("failed to select MCP server: %w", err)
 			}
@@ -781,4 +781,15 @@ func unmarshalJSONC(data []byte, v any) error {
 	}
 
 	return json.Unmarshal(standardized, v)
+}
+
+// mcpChoiceRequired is the error for a selection that can't be prompted for.
+// It names the flag only when the running command registers it: mcp proxy
+// reaches the same selection without --server or --config.
+func mcpChoiceRequired(ctx context.Context, flagName, msg, hint string) error {
+	if flag.FromContext(ctx).Lookup(flagName) != nil {
+		msg += ": " + hint
+	}
+
+	return prompt.NonInteractiveError(msg)
 }

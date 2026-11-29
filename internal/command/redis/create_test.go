@@ -86,7 +86,7 @@ func TestCreateWithoutTTYRequiresRegion(t *testing.T) {
 	api := createAPI()
 
 	_, err := runCreateWithoutTTY(t, api, "--name", "cache")
-	require.ErrorContains(t, err, "region code must be specified when not running interactively")
+	require.ErrorContains(t, err, "a region must be specified when not running interactively: pass --region <code>")
 	assert.True(t, prompt.IsNonInteractive(err))
 
 	for _, req := range api.requests {

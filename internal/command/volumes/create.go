@@ -240,7 +240,7 @@ func confirmVolumeCreate(ctx context.Context, appName string) (bool, error) {
 	case err == nil:
 		return confirmed, nil
 	case prompt.IsNonInteractive(err):
-		return false, prompt.NonInteractiveError("yes flag must be specified when not running interactively")
+		return false, prompt.NonInteractiveError("--yes flag must be specified when not running interactively")
 	default:
 		return false, err
 	}
