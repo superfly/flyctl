@@ -258,8 +258,10 @@ func writeFakeLaravelGenerator(t *testing.T) string {
 	require.NoError(t, os.MkdirAll(filepath.Join("vendor", "bin"), 0o755))
 
 	recordFile := filepath.Join(t.TempDir(), "record")
-	script := "#!/bin/sh\nread answer\necho \"args=$* stdin=$answer\" > " + recordFile + "\necho 'FROM php:8.2' > Dockerfile\n"
+	script := "#!/bin/sh\nread answer\necho \"args=$* stdin=$answer\" > \"$RECORD_FILE\"\necho 'FROM php:8.2' > Dockerfile\n"
 	require.NoError(t, os.WriteFile(filepath.Join("vendor", "bin", "dockerfile-laravel"), []byte(script), 0o755))
+
+	t.Setenv("RECORD_FILE", recordFile)
 
 	return recordFile
 }

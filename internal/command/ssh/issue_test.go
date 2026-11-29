@@ -71,12 +71,14 @@ func requireCredential(t *testing.T, path string) {
 }
 
 // requireRejected checks that, with no one to ask for another path, fly ssh
-// issue says why the path was rejected rather than only that it can't prompt.
+// issue says why the path was rejected rather than only that it can't prompt,
+// and that the error is still recognised as a non-interactive one.
 func requireRejected(t *testing.T, err error, want string) {
 	t.Helper()
 
 	require.Error(t, err)
-	require.False(t, prompt.IsNonInteractive(err), "got only the prompt error: %v", err)
+	require.True(t, prompt.IsNonInteractive(err), "lost the non-interactive error: %v", err)
+	require.NotContains(t, err.Error(), "non interactive", "got only the prompt error: %v", err)
 	require.Contains(t, err.Error(), want)
 }
 
@@ -127,7 +129,7 @@ func TestIssueExistingCertificateLeavesNoKey(t *testing.T) {
 	require.NoError(t, os.WriteFile(path+"-cert.pub", []byte("old-cert"), 0o600))
 
 	err := runIssueForTest(t, "acme", path)
-	requireRejected(t, err, "can't open certificate file "+path+"-cert.pub")
+	requireRejected(t, err, "can't open certificate file: open "+path+"-cert.pub")
 	require.ErrorIs(t, err, fs.ErrExist)
 	require.NoFileExists(t, path)
 
@@ -145,7 +147,7 @@ func TestIssueOverwriteKeepsKeyWhenCertificateFails(t *testing.T) {
 	require.NoError(t, os.Mkdir(path+"-cert.pub", 0o700)) // can't be opened for writing
 
 	err = runIssueForTest(t, "acme", path, "--overwrite")
-	requireRejected(t, err, "can't open certificate file "+path+"-cert.pub")
+	requireRejected(t, err, "can't open certificate file: open "+path+"-cert.pub")
 
 	after, err := os.ReadFile(path)
 	require.NoError(t, err)
@@ -232,6 +234,7 @@ func TestIssueRejectsUnreadableFile(t *testing.T) {
 	require.NoError(t, os.WriteFile(path, []byte("fly.io"), 0o200))
 
 	err := runIssueForTest(t, "acme", path, "--overwrite")
-	requireRejected(t, err, path+" exists, but we can't read it")
+	requireRejected(t, err, "file exists, but we can't read it to make sure it's safe to overwrite: open "+path+":")
+	require.Equal(t, 1, strings.Count(err.Error(), path), "the path should appear once: %v", err)
 	require.ErrorIs(t, err, fs.ErrPermission)
 }

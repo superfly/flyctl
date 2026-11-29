@@ -199,7 +199,7 @@ func runSSHIssue(ctx context.Context) (err error) {
 			message := "Path to store private key: "
 			if err := prompt.String(ctx, &rootname, message, "", true); err != nil {
 				if rejected != nil && prompt.IsNonInteractive(err) {
-					return rejected
+					return &rejectedPathError{reason: rejected, promptErr: err}
 				}
 
 				return err
@@ -220,7 +220,8 @@ func runSSHIssue(ctx context.Context) (err error) {
 			existed = true
 			if buf, err := os.ReadFile(rootname); err != nil {
 				fmt.Fprintf(out, "File exists, but we can't read it to make sure it's safe to overwrite: %s\n", err)
-				rejected = fmt.Errorf("%s exists, but we can't read it to make sure it's safe to overwrite: %w", rootname, err)
+				// The read error already names the path.
+				rejected = fmt.Errorf("file exists, but we can't read it to make sure it's safe to overwrite: %w", err)
 				rootname = ""
 
 				continue
@@ -250,7 +251,7 @@ func runSSHIssue(ctx context.Context) (err error) {
 				os.Remove(rootname)
 			}
 			fmt.Fprintf(out, "Can't open certificate file %s: %s\n", rootname+"-cert.pub", err)
-			rejected = fmt.Errorf("can't open certificate file %s: %w", rootname+"-cert.pub", err)
+			rejected = fmt.Errorf("can't open certificate file: %w", err)
 			rootname = ""
 		}
 	}
@@ -274,6 +275,18 @@ func runSSHIssue(ctx context.Context) (err error) {
 
 	return nil
 }
+
+// rejectedPathError is returned when fly ssh issue rejected a path and can't
+// prompt for another. It reads as the reason the path was rejected, and still
+// matches prompt.IsNonInteractive through the prompt error it wraps.
+type rejectedPathError struct {
+	reason    error
+	promptErr error
+}
+
+func (e *rejectedPathError) Error() string { return e.reason.Error() }
+
+func (e *rejectedPathError) Unwrap() []error { return []error{e.reason, e.promptErr} }
 
 // flyKeyComment marks the private keys that fly ssh issue writes.
 const flyKeyComment = "fly.io"
