@@ -16,6 +16,7 @@ import (
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flyutil"
+	"github.com/superfly/flyctl/internal/spritestate"
 	"github.com/superfly/flyctl/internal/state"
 	"github.com/superfly/flyctl/iostreams"
 )
@@ -49,6 +50,21 @@ those. Run ` + "`fly auth login`" + ` to log in again.`
 func runLogout(ctx context.Context) error {
 	io := iostreams.FromContext(ctx)
 	path := state.ConfigFile(ctx)
+
+	// Sprites API tokens were minted from this login and outlive it unless
+	// revoked, which only this login can do. So revoke them first. Someone
+	// who never used the sprites commands has none, and nothing here runs.
+	if dir := state.ConfigDirectory(ctx); spritestate.Used(dir) {
+		if unlock, err := spritestate.LockMintForLogin(ctx, dir); err != nil {
+			warn(io, fmt.Sprintf("Going ahead without waiting: %v", err))
+		} else {
+			defer unlock()
+		}
+
+		for _, msg := range spritestate.RevokeForLoginChange(ctx, dir, path, false) {
+			warn(io, msg)
+		}
+	}
 
 	// Log out the local access token that `fly auth login` manages, rather than an
 	// externally supplied token that happened to take precedence for this run.
