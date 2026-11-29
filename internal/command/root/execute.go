@@ -25,21 +25,9 @@ func ExecuteContextC(ctx context.Context, cmd *cobra.Command) (*cobra.Command, e
 			// runs, so `fly launch plan -- bogus` arrives here without it.
 			positional = flag.ExtraArgsFromContext(ctx)
 		}
-		if !explicitHelp && !target.Runnable() && target.HasSubCommands() &&
+		if !explicitHelp && IsHelpOnlyGroup(target) &&
 			len(positional) > 0 && positional[0] != "help" {
-			message := fmt.Sprintf("unknown command %q for %q", positional[0], target.CommandPath())
-			if positional[0] != "" && !target.DisableSuggestions {
-				if target.SuggestionsMinimumDistance <= 0 {
-					target.SuggestionsMinimumDistance = 2
-				}
-				if suggestions := target.SuggestionsFor(positional[0]); len(suggestions) > 0 {
-					message += "\n\nDid you mean this?\n"
-					for _, suggestion := range suggestions {
-						message += "\t" + suggestion + "\n"
-					}
-				}
-			}
-			unknown = flyerr.WithSuggestion(errors.New(message), fmt.Sprintf("Run '%s --help' for usage.", target.CommandPath()))
+			unknown = UnknownSubcommandError(target, positional[0])
 
 			return
 		}
@@ -52,4 +40,29 @@ func ExecuteContextC(ctx context.Context, cmd *cobra.Command) (*cobra.Command, e
 	}
 
 	return target, err
+}
+
+// IsHelpOnlyGroup reports whether cmd only groups subcommands: running it
+// without one shows help.
+func IsHelpOnlyGroup(cmd *cobra.Command) bool {
+	return !cmd.Runnable() && cmd.HasSubCommands()
+}
+
+// UnknownSubcommandError is the error for running group with a subcommand
+// name it doesn't have.
+func UnknownSubcommandError(group *cobra.Command, name string) error {
+	message := fmt.Sprintf("unknown command %q for %q", name, group.CommandPath())
+	if name != "" && !group.DisableSuggestions {
+		if group.SuggestionsMinimumDistance <= 0 {
+			group.SuggestionsMinimumDistance = 2
+		}
+		if suggestions := group.SuggestionsFor(name); len(suggestions) > 0 {
+			message += "\n\nDid you mean this?\n"
+			for _, suggestion := range suggestions {
+				message += "\t" + suggestion + "\n"
+			}
+		}
+	}
+
+	return flyerr.WithSuggestion(errors.New(message), fmt.Sprintf("Run '%s --help' for usage.", group.CommandPath()))
 }

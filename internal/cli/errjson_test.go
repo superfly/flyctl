@@ -188,3 +188,101 @@ func TestRunHumanErrorsUnchanged(t *testing.T) {
 	assert.Equal(t, 1, code)
 	assert.True(t, strings.HasPrefix(stderr.String(), "Error: "), "stderr: %s", stderr.String())
 }
+
+func TestRunUnknownSubcommandWithJSON(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("FLY_JSON", "")
+
+	ios, _, stdout, stderr := iostreams.Test()
+	code := Run(context.Background(), ios, "apps", "bogus", "--json")
+
+	assert.Equal(t, 1, code)
+	assert.Empty(t, stdout.String())
+
+	var got errorEnvelope
+	require.NoError(t, json.Unmarshal(stderr.Bytes(), &got), "stderr: %s", stderr.String())
+	assert.Equal(t, flyerr.CodeUsage, got.Error.Code)
+	assert.Contains(t, got.Error.Message, `unknown command "bogus"`, "not the --json the group doesn't define")
+}
+
+func TestRunUnknownSubcommandWithBadFlagHuman(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("FLY_JSON", "")
+
+	ios, _, stdout, stderr := iostreams.Test()
+	code := Run(context.Background(), ios, "apps", "bogus", "--nope")
+
+	assert.Equal(t, 1, code)
+	assert.Empty(t, stdout.String(), "no usage block, like `fly apps bogus`")
+	assert.True(t, strings.HasPrefix(stderr.String(), `Error: unknown command "bogus"`), "stderr: %s", stderr.String())
+}
+
+func TestRunGroupBadFlagWithoutSubcommand(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("FLY_JSON", "1")
+
+	ios, _, _, stderr := iostreams.Test()
+	code := Run(context.Background(), ios, "apps", "--nope")
+
+	assert.Equal(t, 1, code)
+
+	var got errorEnvelope
+	require.NoError(t, json.Unmarshal(stderr.Bytes(), &got), "stderr: %s", stderr.String())
+	assert.Contains(t, got.Error.Message, "unknown flag: --nope")
+}
+
+func TestRunFormatJSONFlagWithBadFlagIsHuman(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("FLY_JSON", "")
+
+	// launch's --json picks a config file format, not JSON output.
+	ios, _, _, stderr := iostreams.Test()
+	code := Run(context.Background(), ios, "launch", "--json", "--no-such-flag")
+
+	assert.Equal(t, 1, code)
+	assert.True(t, strings.HasPrefix(stderr.String(), "Error: "), "stderr: %s", stderr.String())
+}
+
+func TestJSONInArgs(t *testing.T) {
+	shared := &cobra.Command{Use: "x"}
+	flag.Add(shared, flag.JSONOutput())
+
+	format := &cobra.Command{Use: "x"}
+	flag.Add(format, flag.Bool{Name: "json", Description: "Generate configuration in JSON format"})
+
+	other := &cobra.Command{Use: "x"}
+	flag.Add(other, flag.Bool{Name: "jobs", Shorthand: "j"})
+
+	assert.True(t, jsonInArgs(shared, []string{"--json"}))
+	assert.True(t, jsonInArgs(shared, []string{"-j"}))
+	assert.True(t, jsonInArgs(nil, []string{"--json"}))
+	assert.False(t, jsonInArgs(format, []string{"--json"}))
+	assert.True(t, jsonInArgs(format, []string{"-j"}), "-j isn't taken on format")
+	assert.False(t, jsonInArgs(other, []string{"-j"}))
+	assert.True(t, jsonInArgs(other, []string{"--json"}))
+}
+
+func TestFirstPositional(t *testing.T) {
+	rootCmd := &cobra.Command{Use: "fly"}
+	group := &cobra.Command{Use: "apps"}
+	group.Flags().StringP("org", "o", "", "")
+	group.Flags().Bool("yes", false, "")
+	group.AddCommand(&cobra.Command{Use: "list", RunE: func(*cobra.Command, []string) error { return nil }})
+	rootCmd.AddCommand(group)
+
+	cases := []struct {
+		args []string
+		want string
+	}{
+		{[]string{"apps", "bogus"}, "bogus"},
+		{[]string{"apps", "--yes"}, ""},
+		{[]string{"apps", "-o", "personal", "bogus"}, "bogus"},
+		{[]string{"apps", "--org", "personal", "--yes", "bogus"}, "bogus"},
+		{[]string{"apps", "--org=personal", "bogus"}, "bogus"},
+		{[]string{"apps", "--", "bogus"}, ""},
+	}
+
+	for _, tc := range cases {
+		assert.Equal(t, tc.want, firstPositional(group, tc.args), "%v", tc.args)
+	}
+}

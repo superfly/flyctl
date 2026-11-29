@@ -11,10 +11,12 @@ import (
 
 	"github.com/AlecAivazis/survey/v2/terminal"
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/graphql"
 
+	"github.com/superfly/flyctl/internal/command/root"
 	"github.com/superfly/flyctl/internal/env"
 	"github.com/superfly/flyctl/internal/flag/flagnames"
 	"github.com/superfly/flyctl/internal/flyerr"
@@ -47,14 +49,60 @@ func (usageError) ErrorCode() flyerr.Code { return flyerr.CodeUsage }
 
 // newFlagErrorFunc tags flag parse errors as usage errors. In JSON mode it
 // also stops cobra from printing the usage block, which goes to stdout.
+//
+// Cobra parses flags before it notices a group was given a subcommand it
+// doesn't have, so `fly apps bogus --json` would fail on --json, a flag the
+// apps group doesn't define. Report the unknown subcommand instead.
 func newFlagErrorFunc(args []string) func(*cobra.Command, error) error {
 	return func(cmd *cobra.Command, err error) error {
-		if env.IsTruthy("FLY_JSON") || jsonInArgs(args) {
+		if env.IsTruthy("FLY_JSON") || jsonInArgs(cmd, args) {
 			cmd.SilenceUsage = true
+		}
+
+		if root.IsHelpOnlyGroup(cmd) {
+			if name := firstPositional(cmd, args); name != "" && name != "help" {
+				// Match `fly apps bogus`, which prints no usage block.
+				cmd.SilenceUsage = true
+
+				return usageError{root.UnknownSubcommandError(cmd, name)}
+			}
 		}
 
 		return usageError{err}
 	}
+}
+
+// firstPositional returns the first argument after cmd's own path that isn't
+// a flag or a flag's value, or "".
+func firstPositional(cmd *cobra.Command, args []string) string {
+	_, rest, err := cmd.Root().Find(args)
+	if err != nil {
+		return ""
+	}
+
+	for i := 0; i < len(rest); i++ {
+		a := rest[i]
+		switch {
+		case a == "--":
+			return ""
+		case strings.HasPrefix(a, "--"):
+			if !strings.Contains(a, "=") && takesValue(cmd.Flags().Lookup(a[2:])) {
+				i++
+			}
+		case strings.HasPrefix(a, "-") && len(a) > 1:
+			if len(a) == 2 && takesValue(cmd.Flags().ShorthandLookup(a[1:])) {
+				i++
+			}
+		default:
+			return a
+		}
+	}
+
+	return ""
+}
+
+func takesValue(f *pflag.Flag) bool {
+	return f != nil && f.NoOptDefVal == ""
 }
 
 var ansiEscape = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
@@ -200,17 +248,37 @@ func jsonErrorsWanted(cmd *cobra.Command, args []string, err error) bool {
 		return f != nil && f.Shorthand == "j" && f.Value.String() == "true"
 	}
 
-	return jsonInArgs(args)
+	return jsonInArgs(cmd, args)
 }
 
-func jsonInArgs(args []string) bool {
+// jsonInArgs reports whether the raw arguments ask for JSON output. Some
+// commands (launch, config save) define their own --json that picks a file
+// format; on those, --json doesn't count.
+func jsonInArgs(cmd *cobra.Command, args []string) bool {
+	longMeansJSON, shortMeansJSON := true, true
+	if cmd != nil {
+		if f := cmd.Flags().Lookup(flagnames.JSONOutput); f != nil && f.Shorthand != "j" {
+			longMeansJSON = false
+		}
+		if f := cmd.Flags().ShorthandLookup("j"); f != nil && f.Name != flagnames.JSONOutput {
+			shortMeansJSON = false
+		}
+	}
+
 	for _, a := range args {
 		if a == "--" {
 			break
 		}
 
-		if a == "--json" || a == "-j" || a == "--json=true" {
-			return true
+		switch a {
+		case "--json", "--json=true":
+			if longMeansJSON {
+				return true
+			}
+		case "-j":
+			if shortMeansJSON {
+				return true
+			}
 		}
 	}
 
