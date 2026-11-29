@@ -110,6 +110,7 @@ func TestJSONErrorsWanted(t *testing.T) {
 			flag.Add(cmd, flag.Bool{Name: "json", Description: "Generate configuration in JSON format"})
 		}
 		require.NoError(t, cmd.ParseFlags(args))
+
 		return cmd
 	}
 
