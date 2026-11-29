@@ -26,7 +26,7 @@ the original and the caveats allow. This happens locally, with no API call.
 The token to restrict is the one fly is using, normally passed with ` + "`-t`" + `
 or ` + "`FLY_API_TOKEN`" + `. Caveats are a JSON-encoded caveat set read from
 ` + "`--file`" + ` or standard input. See https://github.com/superfly/macaroon
-for the caveat format.`
+for the caveat format.` + tokenFormatNote
 		usage = "attenuate"
 	)
 

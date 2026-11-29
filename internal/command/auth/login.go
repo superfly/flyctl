@@ -18,7 +18,8 @@ import (
 
 func newLogin() *cobra.Command {
 	const (
-		long = `Log in to Fly.io and save the access token to your fly config. By
+		long = `Log in to Fly.io and save the access token to your fly config, clearing
+saved WireGuard peer state and other per-login settings from a previous login. By
 default, it opens a login page in your browser (or prints its URL if it
 can't) and waits up to 15 minutes for you to approve.
 

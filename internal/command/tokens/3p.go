@@ -114,7 +114,7 @@ func new3PAdd() *cobra.Command {
 token from the third-party service identified by ` + "`--location`" + ` (a URL),
 and print the new token. Requires the shared secret.
 
-Get the caveat's ticket with ` + "`fly tokens 3p ticket`" + `.`
+Get the caveat's ticket with ` + "`fly tokens 3p ticket`" + `.` + tokenFormatNote
 		usage = "add"
 	)
 
@@ -211,7 +211,7 @@ API token and print the combined token. Use the combined token so the
 discharge is sent along with every request.
 
 Get the discharge token from the third-party service by giving it the
-caveat's ticket from ` + "`fly tokens 3p ticket`" + `.`
+caveat's ticket from ` + "`fly tokens 3p ticket`" + `.` + tokenFormatNote
 		usage = "add-discharge"
 	)
 

@@ -23,7 +23,8 @@ import (
 func newLogout() *cobra.Command {
 	const (
 		long = `Log out by revoking the access token saved by ` + "`fly auth login`" + ` and
-removing it from your fly config. It also stops the fly agent if it's running.
+removing it from your fly config, along with saved WireGuard peer state and
+other per-login settings. It also stops the fly agent if it's running.
 
 If the token can't be revoked, the command fails and keeps the token so
 you can retry; ` + "`--force`" + ` removes it anyway, leaving it valid until you

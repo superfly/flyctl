@@ -25,7 +25,8 @@ import (
 	"github.com/superfly/flyctl/internal/flag"
 )
 
-// tokenFormatNote is appended to the help of every command that prints a token.
+// tokenFormatNote is appended to the help of the commands that print a token
+// in the "FlyV1 ..." form.
 const tokenFormatNote = "\n\nThe token is printed with its authorization scheme, as in \"FlyV1 fm2_...\". The \"FlyV1 \" prefix and the space after it are part of the token: copy the whole string, and quote it when you set it in a shell or a secret."
 
 func newCreate() *cobra.Command {
@@ -225,8 +226,10 @@ func newMachineExec() *cobra.Command {
 app's Machines, and print it. Beyond those commands, the token has
 read-only access to the app.
 
-Pass one allowed command as arguments, or use ` + "`--command`" + ` (exact match)
-and ` + "`--command-prefix`" + ` (prefix match), which can be repeated. With no
+Pass one allowed command as arguments after ` + "`--`" + `, as in
+` + "`fly tokens create machine-exec -- ls -la`" + `, so its own flags aren't read as
+fly's. Or use ` + "`--command`" + ` (exact match) and ` + "`--command-prefix`" + ` (prefix
+match), which can be repeated. With no
 command at all, any command is allowed.
 
 The app comes from ` + "`--app`" + `, ` + "`FLY_APP`" + ` or fly.toml, in that order. The token
