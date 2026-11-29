@@ -295,8 +295,14 @@ const codeSpace = "\x1f"
 
 // wrapKeepingCode wraps s like text.Wrap, but keeps each `code span` on one
 // line.
+//
+// If s has an odd number of backticks, it is wrapped plainly instead, so a
+// missing closing backtick can't stop the rest of the paragraph wrapping.
 func wrapKeepingCode(s string, width int) string {
 	s = strings.ReplaceAll(s, "\n", " ")
+	if strings.Count(s, "`")%2 != 0 {
+		return text.Wrap(s, width)
+	}
 
 	var b strings.Builder
 	inCode := false

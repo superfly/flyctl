@@ -87,8 +87,8 @@ To get started, log in with ` + "`fly auth login`" + ` (or create an account wit
 create an app and deploy it. Deploy later changes with ` + "`fly deploy`" + `.
 
 In CI and other places without a browser, set ` + "`FLY_API_TOKEN`" + ` to a token from
-` + "`fly tokens create deploy`" + `. An exported ` + "`FLY_ACCESS_TOKEN`" + ` takes precedence; if it's
-empty, ` + "`FLY_API_TOKEN`" + ` is ignored.
+` + "`fly tokens create deploy`" + `. An exported ` + "`FLY_ACCESS_TOKEN`" + ` takes
+precedence; if it's empty, ` + "`FLY_API_TOKEN`" + ` is ignored.
 
 Most commands that ask for confirmation take ` + "`--yes`" + ` to skip it, and many
 take ` + "`--json`" + ` for machine-readable output. Setting ` + "`FLY_NO_PROMPT=1`" + ` turns
@@ -230,7 +230,7 @@ func run(ctx context.Context) error {
 	cmd.Println()
 
 	if !flyutil.ClientFromContext(ctx).Authenticated() {
-		msg := `It doesn't look like you're logged in. Try "fly auth signup" to create an account, or "fly auth login" to log in to an existing account.`
+		msg := `It doesn't look like you're logged in yet; see "To get started" above.`
 		cmd.Println(text.Wrap(msg, 80))
 		cmd.Println()
 	}

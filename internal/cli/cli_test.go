@@ -63,3 +63,12 @@ func TestWrapKeepsCodeSpansWhole(t *testing.T) {
 		require.Equal(t, in, strings.Join(strings.Fields(out), " "), "width %d changed the text", width)
 	}
 }
+
+func TestWrapUnmatchedBacktickStillWraps(t *testing.T) {
+	in := "Run `fly deploy to ship, then check the logs with fly logs and watch the dashboard for errors."
+	out := wrapKeepingCode(in, 30)
+	for _, line := range strings.Split(out, "\n") {
+		require.LessOrEqual(t, len(line), 30, "line too long: %q", out)
+	}
+	require.Equal(t, in, strings.Join(strings.Fields(out), " "))
+}
