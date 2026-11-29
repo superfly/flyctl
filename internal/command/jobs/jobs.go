@@ -11,7 +11,7 @@ import (
 
 func New() *cobra.Command {
 	const (
-		short = "Show open engineering roles at Fly.io"
+		short = "Show where to find jobs at Fly.io"
 
 		long = `Print a short description of engineering work at Fly.io and where to find
 open roles. ` + "`fly jobs open`" + ` opens the jobs page in your browser.`

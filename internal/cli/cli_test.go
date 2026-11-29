@@ -52,3 +52,14 @@ func TestUnknownGroupSubcommand(t *testing.T) {
 	assert.Empty(t, stdout.String())
 	assert.Equal(t, strings.ReplaceAll("Error: unknown command \"lst\" for \"fly mpg\"\n\nDid you mean this?\n\tlist\n\nRun 'fly mpg --help' for usage.\n\n", "fly", filepath.Base(executable)), stderr.String())
 }
+
+func TestWrapKeepsCodeSpansWhole(t *testing.T) {
+	in := "Log in with `fly auth login` or create an account with `fly auth signup` today."
+	for width := 20; width <= 80; width++ {
+		out := wrapKeepingCode(in, width)
+		for _, line := range strings.Split(out, "\n") {
+			require.Equal(t, 0, strings.Count(line, "`")%2, "width %d split a code span: %q", width, out)
+		}
+		require.Equal(t, in, strings.Join(strings.Fields(out), " "), "width %d changed the text", width)
+	}
+}

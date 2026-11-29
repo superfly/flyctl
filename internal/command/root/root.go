@@ -87,9 +87,14 @@ To get started, log in with ` + "`fly auth login`" + ` (or create an account wit
 create an app and deploy it. Deploy later changes with ` + "`fly deploy`" + `.
 
 In CI and other places without a browser, set ` + "`FLY_API_TOKEN`" + ` to a token from
-` + "`fly tokens create deploy`" + `. Most commands that ask for confirmation take
-` + "`--yes`" + ` to skip it, many take ` + "`--json`" + ` for machine-readable output, and
-setting FLY_NO_PROMPT=1 makes any prompt fail instead of waiting for input.`
+` + "`fly tokens create deploy`" + `. An exported ` + "`FLY_ACCESS_TOKEN`" + ` takes precedence; if it's
+empty, ` + "`FLY_API_TOKEN`" + ` is ignored.
+
+Most commands that ask for confirmation take ` + "`--yes`" + ` to skip it, and many
+take ` + "`--json`" + ` for machine-readable output. Setting ` + "`FLY_NO_PROMPT=1`" + ` turns
+prompts off, even in a terminal: commands that need an answer fail, but some
+go ahead with their default instead, so pass the flags for choices that
+matter.`
 		short = "The Fly.io command line interface"
 	)
 
