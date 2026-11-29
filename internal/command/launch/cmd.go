@@ -70,6 +70,11 @@ name, you're asked whether to continue, since ` + "`fly deploy`" + ` deploys to 
 existing app; without a terminal that stops the launch. A name that's taken
 otherwise, or under --yes, gets a generated suffix.
 
+An app with no volume or database runs on two Machines (--ha) that stop when
+idle (--auto-stop). If the app keeps data in memory or in a local SQLite
+file, pass --ha=false --auto-stop=off for one Machine that stays on, or add
+a volume with --volume to keep the data across restarts.
+
 --no-deploy writes fly.toml without deploying, but the app and any planned
 databases are still created; --no-db, --no-redis and --no-object-storage
 skip those.`
