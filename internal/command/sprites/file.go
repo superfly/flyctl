@@ -28,7 +28,7 @@ const remoteHome = "/home/sprite"
 
 func newFile() *cobra.Command {
 	const (
-		short = "Copy files to and from a sprite, or edit one in place."
+		short = "Copy files to and from a sprite, or edit one in place"
 
 		long = `Manage files in a sprite.
 
@@ -90,7 +90,7 @@ func parseRemotePaths(ctx context.Context, s *session, args []string) ([]remoteP
 
 func newFileEdit() *cobra.Command {
 	const (
-		short = "Edit a file in a sprite with your local editor."
+		short = "Edit a file in a sprite with your local editor"
 
 		long = `Download a file from a sprite, open it in $VISUAL or $EDITOR, and upload it
 if it changed.
@@ -291,7 +291,7 @@ func (l *transferLog) finish() error {
 
 func newFilePush() *cobra.Command {
 	const (
-		short = "Copy local files into a sprite."
+		short = "Copy local files into a sprite"
 
 		long = `Copy one or more local files or directories into a sprite.
 
@@ -501,7 +501,7 @@ func pushFile(ctx context.Context, log *transferLog, fsys sprites.FS, local, rem
 
 func newFilePull() *cobra.Command {
 	const (
-		short = "Copy files out of a sprite."
+		short = "Copy files out of a sprite"
 
 		long = `Copy one or more files or directories from a sprite to the local machine.
 

@@ -22,7 +22,7 @@ import (
 
 func newCheckpoint() *cobra.Command {
 	const (
-		short = "Save and restore a sprite's filesystem state."
+		short = "Save and restore a sprite's filesystem state"
 
 		long = `Manage checkpoints, which capture a sprite's writable filesystem overlay.
 
@@ -48,7 +48,7 @@ if you have work you want to keep.
 
 func newCheckpointCreate() *cobra.Command {
 	const (
-		short = "Create a checkpoint."
+		short = "Create a checkpoint"
 
 		long = `Save the sprite's current writable filesystem state as a new checkpoint,
 which 'fly sprites restore' can roll back to later. Use --comment to say what
@@ -164,7 +164,7 @@ func runCheckpointCreate(ctx context.Context, s *session) error {
 
 func newCheckpointList() *cobra.Command {
 	const (
-		short = "List checkpoints."
+		short = "List checkpoints"
 
 		long = `List a sprite's checkpoints, newest first, with when each was created and
 its comment. Automatic checkpoints are left out unless --include-auto is set.
@@ -238,7 +238,7 @@ func runCheckpointList(ctx context.Context, s *session) error {
 
 func newCheckpointInfo() *cobra.Command {
 	const (
-		short = "Show a checkpoint's details."
+		short = "Show a checkpoint's details"
 
 		long = `Show when a checkpoint was created, its comment, and the history of
 versions it was built from.
@@ -293,7 +293,7 @@ func runCheckpointInfo(ctx context.Context, s *session) error {
 
 func newCheckpointDelete() *cobra.Command {
 	const (
-		short = "Delete a checkpoint."
+		short = "Delete a checkpoint"
 
 		long = `Permanently delete a checkpoint, which can then no longer be restored. The
 active checkpoint cannot be deleted. Asks for confirmation unless --yes is set.
@@ -386,7 +386,7 @@ It asks for confirmation unless --yes is set.
 `
 
 func newCheckpointRestore() *cobra.Command {
-	cmd := newCommand("restore [flags] <version-id>", "Restore from a checkpoint.", restoreLong, runRestore)
+	cmd := newCommand("restore [flags] <version-id>", "Restore from a checkpoint", restoreLong, runRestore)
 	cmd.Args = cobra.ExactArgs(1)
 
 	flag.Add(cmd, flag.Yes(), flag.JSONOutput())
@@ -395,7 +395,7 @@ func newCheckpointRestore() *cobra.Command {
 }
 
 func newRestore() *cobra.Command {
-	cmd := newCommand("restore [flags] <version-id>", "Restore a sprite from a checkpoint.", restoreLong, runRestore)
+	cmd := newCommand("restore [flags] <version-id>", "Restore a sprite from a checkpoint", restoreLong, runRestore)
 	cmd.Args = cobra.ExactArgs(1)
 	cmd.Example = `  fly sprites restore v1
   fly sprites restore -o my-org -s my-sprite --yes v2`

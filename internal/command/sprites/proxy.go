@@ -18,7 +18,7 @@ import (
 
 func newProxy() *cobra.Command {
 	const (
-		short = "Forward local ports to a sprite."
+		short = "Forward local ports to a sprite"
 
 		long = `Forward TCP ports on localhost to ports in a sprite, for as long as the
 command runs. This works with any TCP protocol, such as databases or dev

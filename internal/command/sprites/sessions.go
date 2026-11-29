@@ -34,7 +34,7 @@ var shellEnv = []string{"BASH_VERSION", "ZSH_VERSION", "FISH_VERSION", "KSH_VERS
 
 func newConsole() *cobra.Command {
 	const (
-		short = "Open an interactive shell in a sprite."
+		short = "Open an interactive shell in a sprite"
 
 		long = `Open an interactive shell in a sprite, in a new session with a
 pseudo-terminal.
@@ -91,7 +91,7 @@ func openConsole(ctx context.Context, sprite *sprites.Sprite, portForward bool) 
 
 func newSessions() *cobra.Command {
 	const (
-		short = "Manage a sprite's running sessions."
+		short = "Manage a sprite's running sessions"
 
 		long = `List, attach to, and kill the sessions running in a sprite. A session is a
 command started with 'fly sprites exec' or 'fly sprites console'.
@@ -112,7 +112,7 @@ command started with 'fly sprites exec' or 'fly sprites console'.
 
 func newSessionsList() *cobra.Command {
 	const (
-		short = "List running sessions."
+		short = "List running sessions"
 
 		long = `List the sessions running in a sprite, with each one's ID, command, whether
 it has a TTY, its age, and whether it is active or idle.
@@ -188,7 +188,7 @@ func yesNo(v bool) string {
 
 func newSessionsAttach() *cobra.Command {
 	const (
-		short = "Attach to a running session by ID."
+		short = "Attach to a running session by ID"
 
 		long = `Connect your terminal to a running session, given the ID that 'fly sprites
 sessions list' shows. In a TTY session, Ctrl+\ detaches without ending it.
@@ -252,7 +252,7 @@ func attachSession(ctx context.Context, sprite *sprites.Sprite, session *sprites
 
 func newSessionsKill() *cobra.Command {
 	const (
-		short = "Kill a running session."
+		short = "Kill a running session"
 
 		long = `Kill a running session. The session is sent --signal, then SIGKILL if it is
 still running after --timeout.
@@ -366,7 +366,7 @@ func printKillProgress(out io.Writer, body io.Reader) (exitCode *int, err error)
 
 func newAttach() *cobra.Command {
 	const (
-		short = "Attach to a running session."
+		short = "Attach to a running session"
 
 		long = `Attach to a running session, by session ID or by the command it is running.
 

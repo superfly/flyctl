@@ -18,7 +18,7 @@ import (
 
 func newAPI() *cobra.Command {
 	const (
-		short = "Make an authenticated Sprites API request with curl."
+		short = "Make an authenticated Sprites API request with curl"
 
 		long = `Call the Sprites API with curl, adding the API address and your token.
 

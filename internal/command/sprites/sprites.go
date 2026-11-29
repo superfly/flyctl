@@ -12,7 +12,7 @@ import (
 
 func New() *cobra.Command {
 	const (
-		short = "Manage Sprites: persistent Linux environments for development and agents."
+		short = "Manage Sprites: persistent Linux environments for development and agents"
 
 		long = `Manage Sprites: persistent, hardware-isolated Linux environments.
 

@@ -37,7 +37,7 @@ func validateSpriteName(name string) error {
 
 func newCreate() *cobra.Command {
 	const (
-		short = "Create a new sprite."
+		short = "Create a new sprite"
 
 		long = `Create a new sprite in the selected organization.
 
@@ -138,7 +138,7 @@ func runCreate(ctx context.Context, s *session) error {
 
 func newDestroy() *cobra.Command {
 	const (
-		short = "Destroy a sprite."
+		short = "Destroy a sprite"
 
 		long = `Permanently destroy a sprite and all of its data, including its checkpoints.
 This cannot be undone.
@@ -243,7 +243,7 @@ func confirm(ctx context.Context, msg, what string) (bool, error) {
 
 func newUse() *cobra.Command {
 	const (
-		short = "Set the sprite used in the current directory."
+		short = "Set the sprite used in the current directory"
 
 		long = `Write a .sprite file in the current directory that names a sprite and its
 organization. Other sprites commands run in this directory, or below it, use
@@ -361,7 +361,7 @@ func runUse(ctx context.Context, s *session) error {
 
 func newInfo() *cobra.Command {
 	const (
-		short = "Show a sprite's details, including its URL and labels."
+		short = "Show a sprite's details, including its URL and labels"
 
 		long = `Show a sprite's details: its organization, ID, status, runtime version,
 creation and last running times, URL, who may reach the URL, and labels.
@@ -443,7 +443,7 @@ func urlAuth(sprite *sprites.Sprite) string {
 
 func newConfig() *cobra.Command {
 	const (
-		short = "Show or update a sprite's configuration."
+		short = "Show or update a sprite's configuration"
 
 		long = `Show a sprite's URL authentication, private access setting and labels.
 Use 'fly sprites config update' to change them.
@@ -518,7 +518,7 @@ func printConfig(ctx context.Context, sprite *sprites.Sprite) error {
 
 func newConfigUpdate() *cobra.Command {
 	const (
-		short = "Update a sprite's configuration."
+		short = "Update a sprite's configuration"
 
 		long = `Update a sprite's URL authentication, private access setting or labels.
 
@@ -611,7 +611,7 @@ func runConfigUpdate(ctx context.Context, s *session) error {
 
 func newURL() *cobra.Command {
 	const (
-		short = "Show a sprite's URL."
+		short = "Show a sprite's URL"
 
 		long = `Show a sprite's always-on HTTP URL and who may reach it.
 
@@ -670,8 +670,8 @@ func printURL(ctx context.Context, s *session, name string, withAuth bool) error
 
 func newURLUpdate() *cobra.Command {
 	const (
-		short = "Update a sprite's URL authentication."
-		long  = short + "\n"
+		short = "Update a sprite's URL authentication"
+		long  = short + ".\n"
 	)
 
 	cmd := newCommand("update --auth <type> [flags]", short, long, runURLUpdate)

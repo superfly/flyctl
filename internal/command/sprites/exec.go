@@ -108,7 +108,7 @@ var terminalEnv = []string{"TERM", "COLORTERM", "LANG", "LC_ALL"}
 
 func newExec() *cobra.Command {
 	const (
-		short = "Run a command in a sprite."
+		short = "Run a command in a sprite"
 
 		long = `Run a command in a sprite and exit with its exit status.
 

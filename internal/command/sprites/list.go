@@ -22,7 +22,7 @@ const watchInterval = 2 * time.Second
 
 func newList() *cobra.Command {
 	const (
-		short = "List sprites."
+		short = "List sprites"
 
 		long = `List the sprites in the selected organization.
 
