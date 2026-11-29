@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"sort"
 	"strings"
 
 	fly "github.com/superfly/fly-go"
+	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/iostreams"
@@ -233,14 +236,40 @@ func getMachineRole(machine *fly.Machine) string {
 	return ""
 }
 
+// rewriteMachineNotFoundErrors turns flaps' "machine not found" into an error
+// that names the machine and app, or returns nil for any other error. Flaps
+// also says "machine not found" when the app itself doesn't exist, so it
+// checks the app first: a mistyped app name shouldn't send anyone looking for
+// a different machine ID.
 func rewriteMachineNotFoundErrors(ctx context.Context, err error, machineID string) error {
-	if strings.Contains(err.Error(), "machine not found") {
-		appName := appconfig.NameFromContext(ctx)
-
-		return fmt.Errorf("machine %s was not found in app '%s'", machineID, appName)
-	} else {
+	if !strings.Contains(err.Error(), "machine not found") {
 		return nil
 	}
+
+	appName := appconfig.NameFromContext(ctx)
+	if appMissing(ctx, appName) {
+		return flyerr.GenericErr{
+			Err:     fmt.Sprintf("app '%s' was not found", appName),
+			Suggest: "Check the app name (from --app or fly.toml) against `fly apps list`.",
+		}
+	}
+
+	return fmt.Errorf("machine %s was not found in app '%s'", machineID, appName)
+}
+
+// appMissing reports whether flaps says appName doesn't exist. Any other
+// outcome, including a failed lookup, counts as the app existing, so callers
+// keep their original error.
+func appMissing(ctx context.Context, appName string) bool {
+	if appName == "" {
+		return false
+	}
+
+	_, err := flapsutil.ClientFromContext(ctx).GetApp(ctx, appName)
+
+	var ferr *flaps.FlapsError
+
+	return errors.As(err, &ferr) && ferr.ResponseStatusCode == http.StatusNotFound
 }
 
 func checkSelectConditions(ctx context.Context, haveMachineIDs bool) error {
