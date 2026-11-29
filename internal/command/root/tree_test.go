@@ -382,3 +382,19 @@ func TestIsDestructiveCoversSubcommands(t *testing.T) {
 		t.Error("list is destructive")
 	}
 }
+
+// TestImportantCommandsFit checks that bare `fly` lists its starter commands
+// within 80 columns: two spaces, the padded command path, a space, then the
+// summary.
+func TestImportantCommandsFit(t *testing.T) {
+	rootCmd := New()
+	for _, path := range importantCommands {
+		c, _, err := rootCmd.Traverse(path)
+		if err != nil {
+			t.Fatalf("%v: %v", path, err)
+		}
+		if width := 2 + importantCommandWidth + 1 + len(c.Short); width > 80 {
+			t.Errorf("%s: summary line is %d columns, want at most 80: %q", c.Name(), width, c.Short)
+		}
+	}
+}

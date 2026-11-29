@@ -219,6 +219,21 @@ matter.`
 	return root
 }
 
+// importantCommands are listed, with their summaries, when fly runs with no
+// arguments.
+var importantCommands = [][]string{
+	{"launch"},
+	{"status"},
+	{"deploy"},
+	{"logs"},
+	{"apps"},
+	{"machines"},
+}
+
+// importantCommandWidth is the column the summaries of importantCommands
+// start at, after a two-space indent.
+const importantCommandWidth = 16
+
 func run(ctx context.Context) error {
 	cmd := command.FromContext(ctx)
 
@@ -237,21 +252,12 @@ func run(ctx context.Context) error {
 
 	cmd.Println("Here's a few commands to get you started:")
 
-	importantCommands := [][]string{
-		{"launch"},
-		{"status"},
-		{"deploy"},
-		{"logs"},
-		{"apps"},
-		{"machines"},
-	}
-
 	for _, path := range importantCommands {
 		c, _, err := cmd.Traverse(path)
 		if err != nil {
 			panic(err)
 		}
-		cmd.Printf("  %s %s\n", tw.PadRight(c.CommandPath(), " ", 16), c.Short)
+		cmd.Printf("  %s %s\n", tw.PadRight(c.CommandPath(), " ", importantCommandWidth), c.Short)
 	}
 
 	cmd.Println()
