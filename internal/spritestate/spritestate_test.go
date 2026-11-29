@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
@@ -50,11 +51,41 @@ func TestSaveIsOwnerOnly(t *testing.T) {
 
 func TestLoadCorruptFileStartsOver(t *testing.T) {
 	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(Path(dir), []byte(`{"tokens":{"x|acme":"live-token"`), 0o600))
+
+	st, err := Load(dir)
+	require.ErrorIs(t, err, ErrCorrupt)
+	assert.Equal(t, &State{}, st)
+
+	// The file is kept, owner-only, where the error says, not left to be
+	// overwritten by the next save.
+	assert.NoFileExists(t, Path(dir))
+	aside, globErr := filepath.Glob(Path(dir) + ".corrupt-*")
+	require.NoError(t, globErr)
+	require.Len(t, aside, 1)
+	assert.Contains(t, err.Error(), aside[0])
+
+	data, readErr := os.ReadFile(aside[0])
+	require.NoError(t, readErr)
+	assert.Contains(t, string(data), "live-token")
+
+	if runtime.GOOS != "windows" {
+		info, statErr := os.Stat(aside[0])
+		require.NoError(t, statErr)
+		assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+	}
+}
+
+func TestUpdateOverCorruptFileSavesAndReports(t *testing.T) {
+	dir := t.TempDir()
 	require.NoError(t, os.WriteFile(Path(dir), []byte("{not json"), 0o600))
+
+	err := Update(context.Background(), dir, func(st *State) { st.DefaultOrg = "acme" })
+	require.ErrorIs(t, err, ErrCorrupt)
 
 	st, err := Load(dir)
 	require.NoError(t, err)
-	assert.Equal(t, &State{}, st)
+	assert.Equal(t, "acme", st.DefaultOrg)
 }
 
 func TestClear(t *testing.T) {

@@ -273,13 +273,19 @@ func resolveOrg(ctx context.Context) (string, error) {
 
 	configDir := state.ConfigDirectory(ctx)
 
-	st, err := spritestate.Load(configDir)
-	if err != nil {
-		return "", err
-	}
+	// The saved default belongs to the saved login. A Fly.io token supplied
+	// for this run may be someone else's, so it neither uses nor sets it.
+	external := hasExternalFlyToken(ctx)
 
-	if st.DefaultOrg != "" {
-		return st.DefaultOrg, nil
+	if !external {
+		st, err := spritestate.Load(configDir)
+		if err = warnCorruptState(ctx, err); err != nil {
+			return "", err
+		}
+
+		if st.DefaultOrg != "" {
+			return st.DefaultOrg, nil
+		}
 	}
 
 	org, err := prompt.Org(ctx)
@@ -294,26 +300,28 @@ func resolveOrg(ctx context.Context) (string, error) {
 		return "", err
 	}
 
-	// Remember the choice so the prompt appears once, not on every command.
 	slug := org.RawSlug
 	if slug == "" {
 		slug = org.Slug
 	}
 
+	if external {
+		return slug, nil
+	}
+
+	// Remember the choice so the prompt appears once, not on every command.
 	unlock, err := spritestate.LockMint(ctx, configDir)
 	if err != nil {
 		return "", err
 	}
 	defer unlock()
 
-	if !hasExternalFlyToken(ctx) {
-		if err := checkSavedLogin(ctx); err != nil {
-			return "", err
-		}
+	if err := checkSavedLogin(ctx); err != nil {
+		return "", err
 	}
 
 	err = spritestate.Update(ctx, configDir, func(st *spritestate.State) { st.DefaultOrg = slug })
-	if err != nil {
+	if err = warnCorruptState(ctx, err); err != nil {
 		return "", fmt.Errorf("failed to save the default organization: %w", err)
 	}
 
@@ -384,7 +392,7 @@ func resolveToken(ctx context.Context, apiURL, org string) (token string, cached
 		}
 
 		st, err := spritestate.Load(configDir)
-		if err != nil {
+		if err = warnCorruptState(ctx, err); err != nil {
 			return "", false, err
 		}
 
@@ -408,7 +416,7 @@ func resolveToken(ctx context.Context, apiURL, org string) (token string, cached
 		}
 		st.Tokens[key] = token
 	})
-	if err != nil {
+	if err = warnCorruptState(ctx, err); err != nil {
 		return "", false, fmt.Errorf("failed to save the Sprites token: %w", err)
 	}
 
@@ -440,12 +448,26 @@ func forgetToken(ctx context.Context, s *session) error {
 		return err
 	}
 
-	return spritestate.Update(ctx, state.ConfigDirectory(ctx), func(st *spritestate.State) {
+	err = spritestate.Update(ctx, state.ConfigDirectory(ctx), func(st *spritestate.State) {
 		key := spritestate.TokenKey(s.APIURL, s.Org)
 		if st.Tokens[key] == s.Token {
 			delete(st.Tokens, key)
 		}
 	})
+
+	return warnCorruptState(ctx, err)
+}
+
+// warnCorruptState turns spritestate.ErrCorrupt, which leaves a usable empty
+// state, into a warning. Other errors are returned as they are.
+func warnCorruptState(ctx context.Context, err error) error {
+	if !errors.Is(err, spritestate.ErrCorrupt) {
+		return err
+	}
+
+	fmt.Fprintf(iostreams.FromContext(ctx).ErrOut, "Warning: %v\n", err)
+
+	return nil
 }
 
 // checkSavedLogin must be called while holding LockMint. An older command

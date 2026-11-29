@@ -39,6 +39,12 @@ func TokenKey(apiURL, org string) string {
 	return apiURL + "|" + org
 }
 
+// ErrCorrupt reports that the state file could not be parsed. Load moves such
+// a file aside, so that saving doesn't overwrite tokens that may still be
+// valid, and returns an empty state along with the error. Callers can warn
+// and carry on.
+var ErrCorrupt = errors.New("the saved Sprites state could not be read")
+
 // Load reads the state file. A missing file is an empty state.
 func Load(configDir string) (*State, error) {
 	st := &State{}
@@ -52,9 +58,21 @@ func Load(configDir string) (*State, error) {
 	}
 
 	if err := json.Unmarshal(data, st); err != nil {
-		// A corrupt state file only costs a new token, so start over rather
-		// than block every sprites command.
-		return &State{}, nil
+		// Start over rather than block every sprites command, but keep the
+		// file: the tokens in it may still be valid and need revoking.
+		aside := fmt.Sprintf("%s.corrupt-%s", Path(configDir), time.Now().Format("20060102-150405.000"))
+
+		switch renameErr := os.Rename(Path(configDir), aside); {
+		case errors.Is(renameErr, fs.ErrNotExist):
+			// Another command moved it aside first.
+			return &State{}, nil
+		case renameErr != nil:
+			return nil, fmt.Errorf("%w (%v), and moving it aside failed: %w", ErrCorrupt, err, renameErr)
+		}
+
+		return &State{}, fmt.Errorf(
+			"%w (%v), so it was moved to %s. Any Sprites tokens in it may still be valid; revoke them in the Sprites dashboard",
+			ErrCorrupt, err, aside)
 	}
 
 	return st, nil
@@ -119,14 +137,20 @@ func Update(ctx context.Context, configDir string, fn func(*State)) error {
 	}
 	defer unlock()
 
-	st, err := Load(configDir)
-	if err != nil {
-		return err
+	// A corrupt file has been moved aside, so saving doesn't lose it; still
+	// report it, after saving.
+	st, loadErr := Load(configDir)
+	if loadErr != nil && !errors.Is(loadErr, ErrCorrupt) {
+		return loadErr
 	}
 
 	fn(st)
 
-	return Save(configDir, st)
+	if err := Save(configDir, st); err != nil {
+		return err
+	}
+
+	return loadErr
 }
 
 // LockMint serializes cached token reads and minting with login and logout.

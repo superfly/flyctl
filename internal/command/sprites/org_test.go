@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"os/exec"
 	"testing"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 	sprites "github.com/superfly/sprites-go"
 
+	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/spritestate"
@@ -205,4 +207,48 @@ func TestCompileTerminfo(t *testing.T) {
 	assert.NotEmpty(t, data)
 
 	assert.Nil(t, compileTerminfo(context.Background(), "no-such-terminal-zzz", []string{"n", "6e"}))
+}
+
+func TestResolveOrgWarnsAboutCorruptState(t *testing.T) {
+	e := newEnv(t, newList())
+	ctx := withOrgs(e.ctx,
+		uiex.Organization{Slug: "personal", RawSlug: "alex-123", Personal: true},
+		uiex.Organization{Slug: "acme", RawSlug: "acme"},
+	)
+	require.NoError(t, os.WriteFile(spritestate.Path(e.configDir), []byte("{not json"), 0o600))
+
+	// The broken file doesn't stop the command, which carries on as if
+	// nothing was saved, but the user is told where it went.
+	_, err := resolveOrg(ctx)
+	require.ErrorContains(t, err, "no organization specified")
+	assert.Contains(t, e.errOut.String(), "Warning: the saved Sprites state could not be read")
+	assert.Contains(t, e.errOut.String(), "revoke them in the Sprites dashboard")
+}
+
+func TestResolveOrgIgnoresSavedDefaultWithSuppliedFlyToken(t *testing.T) {
+	e := newEnv(t, newList())
+	require.NoError(t, spritestate.Save(e.configDir, &spritestate.State{DefaultOrg: "saved-logins-org"}))
+
+	// A token for this run may be someone else's: the saved login's
+	// default isn't theirs to use.
+	t.Setenv(config.APITokenEnvKey, "fm2_ci")
+
+	ctx := withOrgs(e.ctx,
+		uiex.Organization{Slug: "personal", RawSlug: "ci-123", Personal: true},
+		uiex.Organization{Slug: "acme", RawSlug: "acme"},
+	)
+	_, err := resolveOrg(ctx)
+	require.ErrorContains(t, err, "no organization specified")
+}
+
+func TestResolveOrgDoesNotSaveChoiceWithSuppliedFlyToken(t *testing.T) {
+	e := newEnv(t, newList())
+	t.Setenv(config.APITokenEnvKey, "fm2_ci")
+
+	ctx := withOrgs(e.ctx, uiex.Organization{Slug: "personal", RawSlug: "ci-123", Personal: true})
+
+	org, err := resolveOrg(ctx)
+	require.NoError(t, err)
+	assert.Equal(t, "ci-123", org)
+	assert.NoFileExists(t, spritestate.Path(e.configDir), "nothing is saved for a one-off token")
 }
