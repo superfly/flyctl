@@ -109,29 +109,27 @@ func runSSHIssue(ctx context.Context) (err error) {
 		emails   string
 		rootname string
 	)
-	switch args := flag.Args(ctx); len(args) {
+	args := flag.Args(ctx)
+	if flag.GetOrg(ctx) == "" && len(args) > 0 {
+		// The first argument named the organization, so drop it. What is
+		// left is [email|path] or [email, path].
+		args = args[1:]
+	}
+
+	switch len(args) {
 	case 0:
 		// neither
 	case 1:
-		// org only, unless --org or FLY_ORG already named it
-		if flag.GetOrg(ctx) != "" {
-			if _, err = mail.ParseAddress(args[0]); err == nil {
-				emails = args[0]
-			} else {
-				rootname = args[0]
-			}
+		// email or path
+		if _, err = mail.ParseAddress(args[0]); err == nil {
+			emails = args[0]
+		} else {
+			rootname = args[0]
 		}
 	case 2:
-		// org+email or org+path
-		if _, err = mail.ParseAddress(args[1]); err == nil {
-			emails = args[1]
-		} else {
-			rootname = args[1]
-		}
-	case 3:
-		// org+email+path
-		emails = args[1]
-		rootname = args[2]
+		// email+path
+		emails = args[0]
+		rootname = args[1]
 	default:
 		return errors.New("Too many positional arguments\n")
 	}
