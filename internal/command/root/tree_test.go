@@ -187,7 +187,7 @@ const minExtraLongWords = 8
 func TestCommandTree_HasLongDescription(t *testing.T) {
 	checkRule(t, missingLongAllowlist, rule{problem: func(c *cobra.Command) string {
 		if extra := extraWords(c.Long, c.Short); extra < minExtraLongWords {
-			return fmt.Sprintf("Long adds %d words to Short, want at least %d (URLs don't count)", extra, minExtraLongWords)
+			return fmt.Sprintf("Long adds %d words to Short, want at least %d (http:// and https:// URLs don't count)", extra, minExtraLongWords)
 		}
 
 		return ""

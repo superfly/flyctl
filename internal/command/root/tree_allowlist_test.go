@@ -4,7 +4,7 @@ package root
 // when you fix the command; the test fails if a listed command now passes.
 // Never add an entry for a new command.
 
-// Commands whose Long is empty or only repeats Short.
+// Commands whose Long adds fewer than minExtraLongWords words to Short.
 var missingLongAllowlist []string
 
 // Destructive commands with no --yes. Some may never prompt; add --yes anyway so scripts can pass it uniformly.
