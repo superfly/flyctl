@@ -118,10 +118,15 @@ func runMachineStatus(ctx context.Context) (err error) {
 			roleOutput = c.Output
 		}
 
+		updated := ""
+		if c.UpdatedAt != nil {
+			updated = format.RelativeTime(*c.UpdatedAt)
+		}
+
 		fields := []string{
 			c.Name,
 			string(c.Status),
-			format.RelativeTime(*c.UpdatedAt),
+			updated,
 			c.Output,
 		}
 		checksRows = append(checksRows, fields)
@@ -132,7 +137,16 @@ func runMachineStatus(ctx context.Context) (err error) {
 		checksSummary = fmt.Sprintf("%d/%d", checksPassing, checksTotal)
 	}
 
+	// Config is nil when the machine's host isn't reporting ok. GetConfig then
+	// falls back to IncompleteConfig, which can be partial or missing.
 	mConfig := machine.GetConfig()
+	if machine.Config == nil {
+		if mConfig == nil {
+			fmt.Fprintf(io.ErrOut, "Machine %s's config isn't available (host status %q); some fields are blank\n", machine.ID, machine.HostStatus)
+		} else {
+			fmt.Fprintf(io.ErrOut, "Only part of machine %s's config is available (host status %q); some fields may be blank\n", machine.ID, machine.HostStatus)
+		}
+	}
 
 	// When -d/--display-config is set, print only the machine config as JSON and return.
 	if flag.GetBool(ctx, "display-config") {
@@ -143,6 +157,22 @@ func runMachineStatus(ctx context.Context) (err error) {
 		_, _ = fmt.Fprintln(io.Out, string(prettyConfig))
 
 		return nil
+	}
+
+	if mConfig == nil {
+		mConfig = &fly.MachineConfig{}
+	}
+	// A partial config can lack the guest or some of its fields: leave unknown
+	// values blank rather than showing 0.
+	cpuKind, cpus, memory := "", "", ""
+	if guest := mConfig.Guest; guest != nil {
+		cpuKind = guest.CPUKind
+		if guest.CPUs > 0 {
+			cpus = fmt.Sprint(guest.CPUs)
+		}
+		if guest.MemoryMB > 0 {
+			memory = fmt.Sprint(guest.MemoryMB)
+		}
 	}
 
 	fmt.Fprintf(io.Out, "Machine ID: %s\n", machine.ID)
@@ -161,9 +191,9 @@ func runMachineStatus(ctx context.Context) (err error) {
 			machine.PrivateIP,
 			machine.Region,
 			machine.ProcessGroup(),
-			fmt.Sprint(mConfig.Guest.CPUKind),
-			fmt.Sprint(mConfig.Guest.CPUs),
-			fmt.Sprint(mConfig.Guest.MemoryMB),
+			cpuKind,
+			cpus,
+			memory,
 			machine.CreatedAt,
 			machine.UpdatedAt,
 			optJSONStrings(mConfig.Init.Entrypoint),
@@ -210,6 +240,9 @@ func runMachineStatus(ctx context.Context) (err error) {
 	eventLogs := [][]string{}
 
 	for _, event := range machine.Events {
+		if event == nil {
+			continue
+		}
 		timeInUTC := time.Unix(0, event.Timestamp*int64(time.Millisecond))
 		fields := []string{
 			event.Status,
