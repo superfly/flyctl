@@ -303,7 +303,7 @@ func (c *Client) GetCluster(ctx context.Context, orgSlug string, id string) (Get
 	case http.StatusNotFound:
 		return response, fmt.Errorf("cluster %s not found in organization %s", id, orgSlug)
 	default:
-		return response, fmt.Errorf("failed to get cluster (status %d): %s", res.StatusCode, string(body))
+		return response, uiex.WithStatus(res.StatusCode, fmt.Errorf("failed to get cluster (status %d): %s", res.StatusCode, string(body)))
 	}
 }
 
@@ -379,7 +379,7 @@ func (c *Client) ListRegions(ctx context.Context, orgSlug string) (ListRegionsRe
 
 		return response, nil
 	default:
-		return response, fmt.Errorf("failed to list MPG regions (status %d): %s", res.StatusCode, string(body))
+		return response, uiex.WithStatus(res.StatusCode, fmt.Errorf("failed to list MPG regions (status %d): %s", res.StatusCode, string(body)))
 	}
 }
 
@@ -420,7 +420,7 @@ func (c *Client) ListDatabases(ctx context.Context, id string) (ListDatabasesRes
 	case http.StatusForbidden:
 		return response, fmt.Errorf("access denied: you don't have permission to list databases for cluster %s", id)
 	default:
-		return response, fmt.Errorf("failed to list databases (status %d): %s", res.StatusCode, string(body))
+		return response, uiex.WithStatus(res.StatusCode, fmt.Errorf("failed to list databases (status %d): %s", res.StatusCode, string(body)))
 	}
 }
 
@@ -460,7 +460,7 @@ func (c *Client) CreateDatabase(ctx context.Context, id string, input CreateData
 	case http.StatusForbidden:
 		return fmt.Errorf("access denied: you don't have permission to create databases for cluster %s", id)
 	default:
-		return fmt.Errorf("failed to create database (status %d): %s", res.StatusCode, string(body))
+		return uiex.WithStatus(res.StatusCode, fmt.Errorf("failed to create database (status %d): %s", res.StatusCode, string(body)))
 	}
 }
 
@@ -506,7 +506,7 @@ func (c *Client) CreateUserWithRole(ctx context.Context, id string, input Create
 	case http.StatusForbidden:
 		return response, fmt.Errorf("access denied: you don't have permission to create users for cluster %s", id)
 	default:
-		return response, fmt.Errorf("failed to create user (status %d): %s", res.StatusCode, string(body))
+		return response, uiex.WithStatus(res.StatusCode, fmt.Errorf("failed to create user (status %d): %s", res.StatusCode, string(body)))
 	}
 }
 
@@ -546,7 +546,7 @@ func (c *Client) UpdateUserRole(ctx context.Context, id string, username string,
 	case http.StatusForbidden:
 		return fmt.Errorf("access denied: you don't have permission to update users for cluster %s", id)
 	default:
-		return fmt.Errorf("failed to update user role (status %d): %s", res.StatusCode, string(body))
+		return uiex.WithStatus(res.StatusCode, fmt.Errorf("failed to update user role (status %d): %s", res.StatusCode, string(body)))
 	}
 }
 
@@ -581,7 +581,7 @@ func (c *Client) DeleteUser(ctx context.Context, id string, username string) err
 	case http.StatusForbidden:
 		return fmt.Errorf("access denied: you don't have permission to delete users for cluster %s", id)
 	default:
-		return fmt.Errorf("failed to delete user (status %d): %s", res.StatusCode, string(body))
+		return uiex.WithStatus(res.StatusCode, fmt.Errorf("failed to delete user (status %d): %s", res.StatusCode, string(body)))
 	}
 }
 
@@ -622,7 +622,7 @@ func (c *Client) GetUserCredentials(ctx context.Context, id string, username str
 	case http.StatusForbidden:
 		return response, fmt.Errorf("access denied: you don't have permission to get credentials for user %s in cluster %s", username, id)
 	default:
-		return response, fmt.Errorf("failed to get user credentials (status %d): %s", res.StatusCode, string(body))
+		return response, uiex.WithStatus(res.StatusCode, fmt.Errorf("failed to get user credentials (status %d): %s", res.StatusCode, string(body)))
 	}
 }
 
@@ -663,7 +663,7 @@ func (c *Client) ListUsers(ctx context.Context, id string) (ListUsersResponse, e
 	case http.StatusForbidden:
 		return response, fmt.Errorf("access denied: you don't have permission to list users for cluster %s", id)
 	default:
-		return response, fmt.Errorf("failed to list users (status %d): %s", res.StatusCode, string(body))
+		return response, uiex.WithStatus(res.StatusCode, fmt.Errorf("failed to list users (status %d): %s", res.StatusCode, string(body)))
 	}
 }
 
@@ -713,11 +713,11 @@ func (c *Client) CreateCluster(ctx context.Context, input CreateClusterInput) (C
 			}
 		}
 
-		return response, fmt.Errorf("failed to create cluster (status %d): %s", res.StatusCode, string(body))
+		return response, uiex.WithStatus(res.StatusCode, fmt.Errorf("failed to create cluster (status %d): %s", res.StatusCode, string(body)))
 	case http.StatusInternalServerError:
 		return response, fmt.Errorf("server error: %s", string(body))
 	default:
-		return response, fmt.Errorf("failed to create cluster (status %d): %s", res.StatusCode, string(body))
+		return response, uiex.WithStatus(res.StatusCode, fmt.Errorf("failed to create cluster (status %d): %s", res.StatusCode, string(body)))
 	}
 }
 
@@ -752,7 +752,7 @@ func (c *Client) DestroyCluster(ctx context.Context, orgSlug string, id string) 
 	case http.StatusForbidden:
 		return fmt.Errorf("access denied: you don't have permission to destroy cluster %s", id)
 	default:
-		return fmt.Errorf("failed to destroy cluster (status %d): %s", res.StatusCode, string(body))
+		return uiex.WithStatus(res.StatusCode, fmt.Errorf("failed to destroy cluster (status %d): %s", res.StatusCode, string(body)))
 	}
 }
 
@@ -793,7 +793,7 @@ func (c *Client) ListClusterBackups(ctx context.Context, clusterID string) (List
 	case http.StatusForbidden:
 		return response, fmt.Errorf("access denied: you don't have permission to list backups for cluster %s", clusterID)
 	default:
-		return response, fmt.Errorf("failed to list backups (status %d): %s", res.StatusCode, string(body))
+		return response, uiex.WithStatus(res.StatusCode, fmt.Errorf("failed to list backups (status %d): %s", res.StatusCode, string(body)))
 	}
 }
 
@@ -833,7 +833,7 @@ func (c *Client) CreateClusterBackup(ctx context.Context, clusterID string, inpu
 	case http.StatusForbidden:
 		return fmt.Errorf("access denied: you don't have permission to create backups for cluster %s", clusterID)
 	default:
-		return fmt.Errorf("failed to create backup (status %d): %s", res.StatusCode, string(body))
+		return uiex.WithStatus(res.StatusCode, fmt.Errorf("failed to create backup (status %d): %s", res.StatusCode, string(body)))
 	}
 }
 
@@ -879,7 +879,7 @@ func (c *Client) RestoreClusterBackup(ctx context.Context, clusterID string, inp
 	case http.StatusForbidden:
 		return response, fmt.Errorf("access denied: you don't have permission to restore cluster %s", clusterID)
 	default:
-		return response, fmt.Errorf("failed to restore cluster (status %d): %s", res.StatusCode, string(body))
+		return response, uiex.WithStatus(res.StatusCode, fmt.Errorf("failed to restore cluster (status %d): %s", res.StatusCode, string(body)))
 	}
 }
 
@@ -925,7 +925,7 @@ func (c *Client) CreateAttachment(ctx context.Context, clusterId string, input C
 	case http.StatusForbidden:
 		return response, fmt.Errorf("access denied: you don't have permission to attach cluster %s", clusterId)
 	default:
-		return response, fmt.Errorf("failed to create attachment (status %d): %s", res.StatusCode, string(body))
+		return response, uiex.WithStatus(res.StatusCode, fmt.Errorf("failed to create attachment (status %d): %s", res.StatusCode, string(body)))
 	}
 }
 
@@ -967,7 +967,7 @@ func (c *Client) ListExtensions(ctx context.Context, id, database string) (ListE
 	case http.StatusForbidden:
 		return response, fmt.Errorf("access denied: you don't have permission to list extensions for cluster %s", id)
 	default:
-		return response, fmt.Errorf("failed to list extensions (status %d): %s", res.StatusCode, decodeError(body))
+		return response, uiex.WithStatus(res.StatusCode, fmt.Errorf("failed to list extensions (status %d): %s", res.StatusCode, decodeError(body)))
 	}
 }
 
@@ -1012,7 +1012,7 @@ func (c *Client) EnableExtension(ctx context.Context, id, database string, input
 	case http.StatusForbidden:
 		return fmt.Errorf("access denied: you don't have permission to enable extensions for cluster %s", id)
 	default:
-		return fmt.Errorf("failed to enable extension (status %d): %s", res.StatusCode, decodeError(body))
+		return uiex.WithStatus(res.StatusCode, fmt.Errorf("failed to enable extension (status %d): %s", res.StatusCode, decodeError(body)))
 	}
 }
 
@@ -1053,7 +1053,7 @@ func (c *Client) DisableExtension(ctx context.Context, id, database, name string
 	case http.StatusForbidden:
 		return fmt.Errorf("access denied: you don't have permission to disable extensions for cluster %s", id)
 	default:
-		return fmt.Errorf("failed to disable extension (status %d): %s", res.StatusCode, decodeError(body))
+		return uiex.WithStatus(res.StatusCode, fmt.Errorf("failed to disable extension (status %d): %s", res.StatusCode, decodeError(body)))
 	}
 }
 
@@ -1106,6 +1106,6 @@ func (c *Client) DeleteAttachment(ctx context.Context, clusterId string, appName
 	case http.StatusForbidden:
 		return response, fmt.Errorf("access denied: you don't have permission to detach from cluster %s", clusterId)
 	default:
-		return response, fmt.Errorf("failed to delete attachment (status %d): %s", res.StatusCode, string(body))
+		return response, uiex.WithStatus(res.StatusCode, fmt.Errorf("failed to delete attachment (status %d): %s", res.StatusCode, string(body)))
 	}
 }

@@ -112,7 +112,7 @@ func (c *Client) GetAllAppsCurrentReleaseTimestamps(ctx context.Context, orgSlug
 
 		return out, nil
 	default:
-		return nil, fmt.Errorf("failed to get current release timestamps (status %d): %s", res.StatusCode, string(body))
+		return nil, WithStatus(res.StatusCode, fmt.Errorf("failed to get current release timestamps (status %d): %s", res.StatusCode, string(body)))
 	}
 }
 
@@ -157,7 +157,7 @@ func (c *Client) ListReleases(ctx context.Context, appName string, limit int) ([
 
 		return response.Releases, nil
 	default:
-		return []Release{}, fmt.Errorf("failed to list releases (status %d): %s", res.StatusCode, string(body))
+		return []Release{}, WithStatus(res.StatusCode, fmt.Errorf("failed to list releases (status %d): %s", res.StatusCode, string(body)))
 	}
 }
 
@@ -196,7 +196,7 @@ func (c *Client) GetCurrentRelease(ctx context.Context, appName string) (release
 	case http.StatusNotFound:
 		return nil, nil
 	default:
-		return nil, fmt.Errorf("failed to get current release (status %d): %s", res.StatusCode, string(body))
+		return nil, WithStatus(res.StatusCode, fmt.Errorf("failed to get current release (status %d): %s", res.StatusCode, string(body)))
 	}
 }
 
@@ -240,7 +240,7 @@ func (c *Client) CreateRelease(ctx context.Context, request CreateReleaseRequest
 
 		return &response.Release, nil
 	default:
-		err := fmt.Errorf("failed to create release (status %d): %s", res.StatusCode, string(body))
+		err := WithStatus(res.StatusCode, fmt.Errorf("failed to create release (status %d): %s", res.StatusCode, string(body)))
 		// An account state the API already explains to the user.
 		if res.StatusCode == http.StatusForbidden && strings.Contains(string(body), "overdue invoices") {
 			err = flyerr.Expected(err)

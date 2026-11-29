@@ -73,7 +73,7 @@ func (c *Client) ListOrganizations(ctx context.Context, admin bool) ([]Organizat
 
 		return response.Organizations, nil
 	default:
-		return []Organization{}, fmt.Errorf("failed to list organizations (status %d): %s", res.StatusCode, string(body))
+		return []Organization{}, WithStatus(res.StatusCode, fmt.Errorf("failed to list organizations (status %d): %s", res.StatusCode, string(body)))
 	}
 }
 
@@ -114,7 +114,7 @@ func (c *Client) GetOrganization(ctx context.Context, orgSlug string) (*Organiza
 
 		return &response.Organization, nil
 	default:
-		return nil, fmt.Errorf("failed to get organization %s (status %d): %s", orgSlug, res.StatusCode, string(body))
+		return nil, WithStatus(res.StatusCode, fmt.Errorf("failed to get organization %s (status %d): %s", orgSlug, res.StatusCode, string(body)))
 	}
 }
 

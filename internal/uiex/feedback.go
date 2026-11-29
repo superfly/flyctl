@@ -64,12 +64,12 @@ func (c *Client) SubmitFeedback(ctx context.Context, in FeedbackRequest) (*Feedb
 
 		return &out, nil
 	case http.StatusBadRequest:
-		return nil, fmt.Errorf("the feedback API doesn't accept legacy tokens; run `fly auth login` to get a new one (status %d): %s", res.StatusCode, string(body))
+		return nil, WithStatus(res.StatusCode, fmt.Errorf("the feedback API doesn't accept legacy tokens; run `fly auth login` to get a new one (status %d): %s", res.StatusCode, string(body)))
 	case http.StatusUnauthorized:
-		return nil, fmt.Errorf("not authorized to submit feedback; run `fly auth login` and try again (status %d): %s", res.StatusCode, string(body))
+		return nil, WithStatus(res.StatusCode, fmt.Errorf("not authorized to submit feedback; run `fly auth login` and try again (status %d): %s", res.StatusCode, string(body)))
 	case http.StatusTooManyRequests:
-		return nil, fmt.Errorf("too many feedback reports from your organization; wait a minute and try again (status %d): %s", res.StatusCode, string(body))
+		return nil, WithStatus(res.StatusCode, fmt.Errorf("too many feedback reports from your organization; wait a minute and try again (status %d): %s", res.StatusCode, string(body)))
 	default:
-		return nil, fmt.Errorf("failed to submit feedback (status %d): %s", res.StatusCode, string(body))
+		return nil, WithStatus(res.StatusCode, fmt.Errorf("failed to submit feedback (status %d): %s", res.StatusCode, string(body)))
 	}
 }

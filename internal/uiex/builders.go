@@ -110,7 +110,7 @@ func (c *Client) CreateBuild(ctx context.Context, in CreateBuildRequest) (*Build
 		return &response, nil
 
 	default:
-		return nil, fmt.Errorf("ensure depot builder failed, please try again (status %d): %s", res.StatusCode, string(body))
+		return nil, WithStatus(res.StatusCode, fmt.Errorf("ensure depot builder failed, please try again (status %d): %s", res.StatusCode, string(body)))
 	}
 }
 
@@ -152,7 +152,7 @@ func (c *Client) FinishBuild(ctx context.Context, in FinishBuildRequest) (*Build
 		return &response, nil
 
 	default:
-		return nil, fmt.Errorf("ensure depot builder failed, please try again (status %d): %s", res.StatusCode, string(body))
+		return nil, WithStatus(res.StatusCode, fmt.Errorf("ensure depot builder failed, please try again (status %d): %s", res.StatusCode, string(body)))
 	}
 }
 
@@ -208,7 +208,7 @@ func (c *Client) EnsureDepotBuilder(ctx context.Context, in EnsureDepotBuilderRe
 		return &response, nil
 
 	default:
-		return nil, fmt.Errorf("ensure depot builder failed, please try again (status %d): %s", res.StatusCode, string(body))
+		return nil, WithStatus(res.StatusCode, fmt.Errorf("ensure depot builder failed, please try again (status %d): %s", res.StatusCode, string(body)))
 	}
 }
 
@@ -271,6 +271,6 @@ func (c *Client) CreateFlyManagedBuilder(ctx context.Context, orgSlug string, re
 		return response, nil
 
 	default:
-		return response, fmt.Errorf("builder creation failed, please try again (status %d): %s", res.StatusCode, string(body))
+		return response, WithStatus(res.StatusCode, fmt.Errorf("builder creation failed, please try again (status %d): %s", res.StatusCode, string(body)))
 	}
 }

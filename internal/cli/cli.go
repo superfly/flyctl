@@ -104,6 +104,8 @@ func Run(ctx context.Context, io *iostreams.IOStreams, args ...string) int {
 	// shutdown background tasks, giving up to 5s for them to finish
 	task.FromContext(ctx).ShutdownWithTimeout(5 * time.Second)
 
+	err = withRejectedTokenHint(cmd, err)
+
 	var childExit *tracecmd.ExitError
 	switch {
 	case errors.As(err, &childExit):

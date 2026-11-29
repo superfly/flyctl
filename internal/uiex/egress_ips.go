@@ -36,6 +36,6 @@ func (c *Client) PromoteMachineEgressIP(ctx context.Context, appName string, egr
 	case http.StatusOK, http.StatusCreated, http.StatusNoContent:
 		return nil
 	default:
-		return fmt.Errorf("failed to promote egress IP (status %d): %s", res.StatusCode, string(body))
+		return WithStatus(res.StatusCode, fmt.Errorf("failed to promote egress IP (status %d): %s", res.StatusCode, string(body)))
 	}
 }
