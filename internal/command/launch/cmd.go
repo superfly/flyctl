@@ -73,7 +73,7 @@ otherwise, or under --yes, gets a generated suffix.
 --no-deploy writes fly.toml without deploying, but the app and any planned
 databases are still created; --no-db, --no-redis and --no-object-storage
 skip those.`
-		short = `Create and configure a new app from source code or a Docker image`
+		short = `Create and configure a new app from source or a Docker image`
 	)
 
 	cmd = command.New("launch", short, long, run, command.RequireSession, command.LoadAppConfigIfPresent)
