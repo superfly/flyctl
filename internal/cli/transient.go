@@ -82,6 +82,7 @@ func neverConnected(err error) bool {
 	}
 
 	var opErr *net.OpError
+
 	return errors.As(err, &opErr) && opErr.Op == "dial"
 }
 
