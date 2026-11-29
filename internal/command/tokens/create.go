@@ -258,12 +258,14 @@ is valid for 20 years unless you pass a shorter ` + "`--expiry`" + `.` + tokenFo
 			Description: "The duration that the token will be valid",
 			Default:     time.Hour * 24 * 365 * 20,
 		},
-		flag.StringSlice{
+		// StringArray, not StringSlice: a slice flag also splits each value
+		// on commas, so `--command "sh -c 'x,y'"` became two allowed commands.
+		flag.StringArray{
 			Name:        "command",
 			Shorthand:   "C",
 			Description: "An allowed command with arguments. This command must match exactly",
 		},
-		flag.StringSlice{
+		flag.StringArray{
 			Name:        "command-prefix",
 			Shorthand:   "p",
 			Description: "An allowed command with arguments. This command must match the prefix of a command",
@@ -708,7 +710,7 @@ func getCommandCaveat(ctx context.Context) (macaroon.Caveat, error) {
 		commands = append(commands, cav)
 	}
 
-	for _, cmd := range flag.GetStringSlice(ctx, "command") {
+	for _, cmd := range flag.GetStringArray(ctx, "command") {
 		args, err := shlex.Split(cmd)
 		if err != nil {
 			return nil, fmt.Errorf("cant parse `%s`: %w", cmd, err)
@@ -721,7 +723,7 @@ func getCommandCaveat(ctx context.Context) (macaroon.Caveat, error) {
 		commands = append(commands, cav)
 	}
 
-	for _, cmd := range flag.GetStringSlice(ctx, "command-prefix") {
+	for _, cmd := range flag.GetStringArray(ctx, "command-prefix") {
 		args, err := shlex.Split(cmd)
 		if err != nil {
 			return nil, fmt.Errorf("cant parse `%s`: %w", cmd, err)
