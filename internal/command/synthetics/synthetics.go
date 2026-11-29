@@ -10,7 +10,7 @@ import (
 
 func New() *cobra.Command {
 	const (
-		short = "Synthetic monitoring"
+		short = "Run the Fly.io synthetic monitoring agent"
 		long  = `Commands for Fly.io synthetic monitoring. ` + "`fly synthetics agent`" + ` runs the
 agent that performs probes.`
 	)

@@ -79,7 +79,17 @@ import (
 // New initializes and returns a reference to a new root command.
 func New() *cobra.Command {
 	const (
-		long  = `This is flyctl, the Fly.io command line interface.`
+		long = `flyctl (fly) is the command line interface for Fly.io: create, deploy and
+run apps, Machines, volumes, databases and the rest of your Fly.io resources.
+
+To get started, log in with ` + "`fly auth login`" + ` (or create an account with
+` + "`fly auth signup`" + `), then run ` + "`fly launch`" + ` in your project's directory to
+create an app and deploy it. Deploy later changes with ` + "`fly deploy`" + `.
+
+In CI and other places without a browser, set ` + "`FLY_API_TOKEN`" + ` to a token from
+` + "`fly tokens create deploy`" + `. Most commands that ask for confirmation take
+` + "`--yes`" + ` to skip it, many take ` + "`--json`" + ` for machine-readable output, and
+setting FLY_NO_PROMPT=1 makes any prompt fail instead of waiting for input.`
 		short = "The Fly.io command line interface"
 	)
 
@@ -100,7 +110,7 @@ func New() *cobra.Command {
 	}
 
 	fs := root.PersistentFlags()
-	_ = fs.StringP(flagnames.AccessToken, "t", "", "Fly API Access Token")
+	_ = fs.StringP(flagnames.AccessToken, "t", "", "Fly.io API token to use, overriding FLY_ACCESS_TOKEN, FLY_API_TOKEN and the saved login")
 	_ = fs.BoolP(flagnames.Verbose, "", false, "Verbose output")
 	_ = fs.BoolP(flagnames.Debug, "", false, "Print additional logs and traces")
 
@@ -186,7 +196,7 @@ func New() *cobra.Command {
 	})
 	root.AddGroup(&cobra.Group{
 		ID:    "upkeep",
-		Title: "Monitoring & managing things",
+		Title: "Monitoring & operating apps",
 	})
 	root.AddGroup(&cobra.Group{
 		ID:    "dbs_and_extensions",
