@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"github.com/superfly/flyctl/internal/tracing"
+	"slices"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/superfly/fly-go/flaps"
@@ -63,6 +65,18 @@ func runSet(ctx context.Context) (err error) {
 	secrets, err := cmdutil.ParseKVStringsToMap(flag.Args(ctx))
 	if err != nil {
 		return fmt.Errorf("could not parse secrets: %w", err)
+	}
+
+	var fromStdin []string
+	for k, v := range secrets {
+		if v == "-" {
+			fromStdin = append(fromStdin, k)
+		}
+	}
+	if len(fromStdin) > 1 {
+		slices.Sort(fromStdin)
+
+		return fmt.Errorf("only one secret can read its value from standard input, but %s all use -", strings.Join(fromStdin, ", "))
 	}
 
 	for k, v := range secrets {

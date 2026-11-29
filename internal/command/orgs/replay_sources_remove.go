@@ -24,10 +24,9 @@ slugs, you pick from the current list in a terminal.
 If you aren't a member of an organization you remove, you can't add it back
 yourself, so you're asked to confirm unless you pass ` + "`--yes`" + `.
 
-Choose the organization to change with ` + "`--org`" + ` (or ` + "`FLY_ORG`" + `); without
-it, the first argument is used as that organization, so always pass
-` + "`--org`" + ` when you list slugs. With neither, you pick from the
-organizations you administer in a terminal.`
+Choose the organization to change with ` + "`--org`" + ` (or ` + "`FLY_ORG`" + `); it's
+required when you list slugs. With neither slugs nor ` + "`--org`" + `, you pick
+from the organizations you administer in a terminal.`
 		short = "Remove allowed replay source organizations"
 		usage = "remove [<slug>...]"
 	)
@@ -50,7 +49,7 @@ func runReplaySourcesRemove(ctx context.Context) error {
 	client := flyutil.ClientFromContext(ctx)
 	io := iostreams.FromContext(ctx)
 
-	org, err := OrgFromFlagOrSelect(ctx, AdminOnly)
+	org, err := replayTargetOrg(ctx)
 	if err != nil {
 		return err
 	}

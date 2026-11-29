@@ -342,3 +342,23 @@ func FuzzParseSecrets(f *testing.F) {
 		}
 	})
 }
+
+func Test_parse_comment_handling(t *testing.T) {
+	for _, tc := range []struct {
+		name, input string
+		want        map[string]string
+	}{
+		{"quoted hash with trailing comment", `TOKEN="ab#cd" # prod token`, map[string]string{"TOKEN": "ab#cd"}},
+		{"quoted hash", `TOKEN="ab#cd"`, map[string]string{"TOKEN": "ab#cd"}},
+		{"unquoted comment", `TOKEN=abc # note`, map[string]string{"TOKEN": "abc"}},
+		{"single quotes don't protect", `TOKEN='a#b'`, map[string]string{"TOKEN": "'a"}},
+		{"indented comment line", "  # OLD=1\nNEW=2", map[string]string{"NEW": "2"}},
+		{"indented comment without equals", "\t# just a note\nNEW=2", map[string]string{"NEW": "2"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			secrets, err := parseSecrets(strings.NewReader(tc.input))
+			assert.NoError(t, err)
+			assert.Equal(t, tc.want, secrets)
+		})
+	}
+}

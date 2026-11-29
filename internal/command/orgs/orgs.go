@@ -2,6 +2,7 @@ package orgs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -150,4 +151,16 @@ func printOrg(w io.Writer, org *uiex.Organization, headers bool) {
 	}
 
 	fmt.Fprintf(w, "%s\t%s\t%s\n", org.Name, org.Slug, orgType)
+}
+
+// replayTargetOrg resolves the organization that replay-sources add and remove
+// change. Their arguments are source organizations, so the target must come
+// from --org or FLY_ORG when any are given. Otherwise the first source would
+// also be taken as the target.
+func replayTargetOrg(ctx context.Context) (*uiex.Organization, error) {
+	if len(flag.Args(ctx)) > 0 && flag.GetOrg(ctx) == "" {
+		return nil, errors.New("pass the organization to change with --org (or FLY_ORG); the arguments are the source organizations")
+	}
+
+	return OrgFromFlagOrSelect(ctx, AdminOnly)
 }

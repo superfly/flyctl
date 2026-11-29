@@ -21,10 +21,9 @@ func newReplaySourcesAdd() *cobra.Command {
 Pass the source organizations' slugs as arguments; with no slugs, you pick
 from your other organizations in a terminal.
 
-Choose the organization to change with ` + "`--org`" + ` (or ` + "`FLY_ORG`" + `); without
-it, the first argument is used as that organization, so always pass
-` + "`--org`" + ` when you list slugs. With neither, you pick from the
-organizations you administer in a terminal.`
+Choose the organization to change with ` + "`--org`" + ` (or ` + "`FLY_ORG`" + `); it's
+required when you list slugs. With neither slugs nor ` + "`--org`" + `, you pick
+from the organizations you administer in a terminal.`
 		short = "Add allowed replay source organizations"
 		usage = "add [<slug>...]"
 	)
@@ -46,7 +45,7 @@ func runReplaySourcesAdd(ctx context.Context) error {
 	client := flyutil.ClientFromContext(ctx)
 	io := iostreams.FromContext(ctx)
 
-	org, err := OrgFromFlagOrSelect(ctx, AdminOnly)
+	org, err := replayTargetOrg(ctx)
 	if err != nil {
 		return err
 	}

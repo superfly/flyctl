@@ -24,7 +24,7 @@ func parseSecrets(reader io.Reader) (map[string]string, error) {
 		switch parserState {
 		case parserStateSingleline:
 			// Skip comments and empty lines
-			if strings.HasPrefix(line, "#") || strings.TrimSpace(line) == "" {
+			if trimmed := strings.TrimSpace(line); trimmed == "" || strings.HasPrefix(trimmed, "#") {
 				continue
 			}
 
@@ -34,9 +34,8 @@ func parseSecrets(reader io.Reader) (map[string]string, error) {
 			}
 			key = strings.TrimSpace(key)
 			value = strings.TrimLeft(value, " ")
-			l, _, ok := strings.Cut(value, "#")
-			if ok && strings.Count(l, `"`)%2 == 0 {
-				value = strings.TrimRight(l, " ")
+			if i := commentStart(value); i >= 0 {
+				value = strings.TrimRight(value[:i], " ")
 			}
 
 			if strings.HasPrefix(value, `"""`) && strings.HasSuffix(value, `"""`) && len(value) >= 6 {
@@ -83,4 +82,22 @@ func parseSecrets(reader io.Reader) (map[string]string, error) {
 	}
 
 	return secrets, nil
+}
+
+// commentStart returns the index of the first # that is not inside double
+// quotes, or -1. Single quotes don't protect a #.
+func commentStart(value string) int {
+	quotes := 0
+	for i, r := range value {
+		switch r {
+		case '"':
+			quotes++
+		case '#':
+			if quotes%2 == 0 {
+				return i
+			}
+		}
+	}
+
+	return -1
 }

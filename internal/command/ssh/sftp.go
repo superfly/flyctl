@@ -92,7 +92,7 @@ never overwritten; the command fails instead. Downloading a directory needs
 
 	cmd := command.New(usage, short, long, runGet, command.RequireSession, command.RequireAppName)
 
-	cmd.Args = cobra.MaximumNArgs(2)
+	cmd.Args = cobra.RangeArgs(1, 2)
 
 	flag.Add(cmd,
 		flag.Bool{
@@ -171,7 +171,7 @@ func newSFTPConnection(ctx context.Context) (*sftp.Client, error) {
 		Ctx:            ctx,
 		Org:            org,
 		Dialer:         dialer,
-		Username:       DefaultSshUsername,
+		Username:       flag.GetString(ctx, "user"),
 		DisableSpinner: true,
 		Container:      container,
 		Machine:        flag.GetBool(ctx, "no-container"),
@@ -229,11 +229,6 @@ func runGet(ctx context.Context) error {
 	var remote, local string
 
 	switch len(args) {
-	case 0:
-		fmt.Printf("get <remote-path> [local-path]\n")
-
-		return nil
-
 	case 1:
 		remote = args[0]
 		local = filepath.Base(remote)
