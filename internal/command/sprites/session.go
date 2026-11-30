@@ -161,7 +161,20 @@ func newOrgCommand(usage, short, long string, fn runner) *cobra.Command {
 // requireSession requires a Fly.io login unless a Sprites token is supplied
 // through the environment.
 func requireSession(ctx context.Context) (context.Context, error) {
+	given := flag.GetString(ctx, flagnames.AccessToken)
+
 	if os.Getenv(tokenEnv) != "" {
+		// The Sprites token makes --access-token irrelevant, but -t having
+		// swallowed the next word still leaves the command short of it.
+		if given != "" {
+			if accessTokenSwallowed(ctx, given) {
+				return ctx, badAccessTokenError(ctx, given)
+			}
+
+			fmt.Fprintf(iostreams.FromContext(ctx).ErrOut,
+				"Warning: --access-token is ignored because %s is set.\n", tokenEnv)
+		}
+
 		return ctx, nil
 	}
 
@@ -169,11 +182,8 @@ func requireSession(ctx context.Context) (context.Context, error) {
 	// API, or the org lookup before it, would only answer with a 401 that
 	// says nothing about the flag. flyctl's own startup may already have
 	// used it, for example to check a fly.toml app's host issues.
-	if given := flag.GetString(ctx, flagnames.AccessToken); given != "" &&
-		len(tokens.Parse(given).GetMacaroonTokens()) == 0 {
-		hasTTY := flag.FromContext(ctx).Lookup("tty") != nil
-
-		return ctx, badAccessTokenError(given, hasTTY)
+	if given != "" && len(tokens.Parse(given).GetMacaroonTokens()) == 0 {
+		return ctx, badAccessTokenError(ctx, given)
 	}
 
 	return command.RequireSession(ctx)
@@ -336,9 +346,8 @@ func resolveOrg(ctx context.Context) (string, error) {
 			// is missing the sprite as much as the organization. Saying only
 			// the organization is missing sends people looking for an org
 			// when what they forgot is 'fly sprites use'.
-			if nothingNamesSprite(ctx) {
-				return "", flyerr.WithSuggestion(errNoSprite,
-					"Pass --sprite and --org, or run 'fly sprites use <sprite> --org <org>' to set both for this directory.")
+			if hint, missing := missingSpriteHint(ctx); missing {
+				return "", flyerr.WithSuggestion(errNoSprite, hint)
 			}
 
 			return "", flyerr.WithSuggestion(
@@ -433,6 +442,18 @@ func resolveToken(ctx context.Context, apiURL, org string) (token string, cached
 	}
 
 	if len(toks.GetMacaroonTokens()) == 0 {
+		// A token from the environment overrides the login, so logging in
+		// wouldn't help.
+		if name := envTokenName(); name != "" {
+			advice := "Set " + name + " to a macaroon token from 'fly tokens create', or unset it to use your 'fly auth login' login."
+			if isUserToken(os.Getenv(name)) {
+				advice = "It's a user token, and sprites commands need a macaroon token. " + advice
+			}
+
+			return "", false, flyerr.WithSuggestion(
+				fmt.Errorf("the token in %s can't be used by sprites commands", name), advice)
+		}
+
 		return "", false, flyerr.WithSuggestion(
 			errors.New("sprites commands need a Fly.io login token"),
 			"Run 'fly auth login', or set "+tokenEnv+" to a Sprites API token.",
@@ -523,33 +544,113 @@ func resolveToken(ctx context.Context, apiURL, org string) (token string, cached
 //
 // The value is echoed back only when it can't be a credential, since a real
 // token in an error would end up in logs: see couldBeCredential.
-func badAccessTokenError(given string, hasTTY bool) error {
-	err := errors.New("the token passed with --access-token (-t) can't be used by sprites commands")
+func badAccessTokenError(ctx context.Context, given string) error {
+	hasTTY := hasTTYFlag(ctx)
 
-	if strings.HasPrefix(given, "fo1_") {
-		return flyerr.WithSuggestion(err,
-			"It's a user token, and sprites commands need a macaroon token: pass one from 'fly tokens create', or leave out --access-token to use your 'fly auth login' login.")
-	}
-
-	// On a command with --tty, a value that can't be a credential is the
-	// docker-style mistake. Elsewhere only a swallowed flag is.
-	swallowed := !couldBeCredential(given) && (hasTTY || strings.HasPrefix(given, "-"))
-
-	switch {
-	case swallowed:
-		hint := fmt.Sprintf("-t is short for --access-token, so it took %q as the token.", given)
+	if accessTokenSwallowed(ctx, given) {
+		err := fmt.Errorf("-t is short for --access-token, so it took %q as a Fly.io token", given)
 		if hasTTY {
-			hint += " For a terminal, use --tty."
+			return flyerr.WithSuggestion(err, "For a terminal, use --tty.")
 		}
 
-		return flyerr.WithSuggestion(err, hint)
-	case hasTTY:
-		return flyerr.WithSuggestion(err,
-			"-t is short for --access-token. For a terminal, use --tty. Otherwise pass a token from 'fly tokens create', or leave out --access-token to use your login.")
-	default:
-		return flyerr.WithSuggestion(err,
-			"Pass a token from 'fly tokens create', or leave out --access-token to use your login.")
+		return flyerr.WithSuggestion(err, "Put a token after -t, or leave -t out.")
 	}
+
+	shorthand := usedAccessTokenShorthand()
+
+	name := "--access-token"
+	if shorthand {
+		name = "--access-token (-t)"
+	}
+
+	err := fmt.Errorf("the token passed with %s can't be used by sprites commands", name)
+	fallback := "leave out --access-token to " + loginFallback()
+
+	switch {
+	case isUserToken(given):
+		return flyerr.WithSuggestion(err,
+			"It's a user token, and sprites commands need a macaroon token: pass one from 'fly tokens create', or "+fallback+".")
+	case shorthand && hasTTY:
+		return flyerr.WithSuggestion(err,
+			"-t is short for --access-token. For a terminal, use --tty. Otherwise pass a token from 'fly tokens create', or "+fallback+".")
+	default:
+		return flyerr.WithSuggestion(err, "Pass a token from 'fly tokens create', or "+fallback+".")
+	}
+}
+
+// accessTokenSwallowed reports whether -t took the next word of the command
+// line rather than a token: the shorthand was typed and the value can't be a
+// credential. On a command with --tty that is the docker-style mistake.
+// Elsewhere only a value that is itself a flag is clearly one.
+func accessTokenSwallowed(ctx context.Context, given string) bool {
+	if !usedAccessTokenShorthand() || couldBeCredential(given) || isUserToken(given) {
+		return false
+	}
+
+	return hasTTYFlag(ctx) || strings.HasPrefix(given, "-")
+}
+
+func hasTTYFlag(ctx context.Context) bool {
+	fs := flag.FromContext(ctx)
+
+	return fs != nil && fs.Lookup("tty") != nil
+}
+
+// commandLineArgs returns flyctl's arguments. It is a variable so tests can
+// replace it.
+var commandLineArgs = func() []string { return os.Args[1:] }
+
+// usedAccessTokenShorthand reports whether --access-token was given as -t
+// (including clustered, as in -ti) rather than spelled out. Flag parsing
+// keeps no record of which form was used, so this reads the command line, up
+// to the "--" that ends flyctl's own flags.
+func usedAccessTokenShorthand() bool {
+	for _, arg := range commandLineArgs() {
+		if arg == "--" {
+			return false
+		}
+
+		if strings.HasPrefix(arg, "-t") {
+			return true
+		}
+	}
+
+	return false
+}
+
+// isUserToken reports whether value holds a Fly.io user token, in any form
+// Fly.io tokens are written: bare, after an authorization scheme ("Bearer",
+// "FlyV1"), or in a comma-separated list.
+func isUserToken(value string) bool {
+	for _, tok := range tokens.Parse(value).GetUserTokens() {
+		if strings.HasPrefix(tok, "fo1_") {
+			return true
+		}
+	}
+
+	return false
+}
+
+// envTokenName returns the environment variable that supplies the Fly.io
+// token, in the order flyctl reads them, or "" when neither is set.
+func envTokenName() string {
+	for _, key := range []string{config.AccessTokenEnvKey, config.APITokenEnvKey} {
+		if os.Getenv(key) != "" {
+			return key
+		}
+	}
+
+	return ""
+}
+
+// loginFallback says what flyctl uses when no --access-token is given: the
+// environment's token if there is one, or else the saved login.
+func loginFallback() string {
+	if name := envTokenName(); name != "" {
+		return "use the token in " + name
+	}
+
+	return "use your 'fly auth login' login"
 }
 
 // maxEchoedTokenLen is the longest --access-token value that error messages
@@ -677,33 +778,88 @@ func (t *sessionTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 // errNoSprite is returned when nothing names the sprite to act on.
 var errNoSprite = errors.New("no sprite specified")
 
-// nothingNamesSprite reports whether the command acts on a sprite but was
-// given nothing that names one: no --sprite, no argument and no .sprite file
-// naming a sprite. Commands that act on an organization, like list, take no
-// visible --sprite. Arguments aren't always sprite names
-// (exec's are the remote command), so any argument at all counts as possibly
-// naming one.
-func nothingNamesSprite(ctx context.Context) bool {
+// How a command's arguments can name its sprite, recorded as an annotation
+// on its --sprite flag with setSpriteArgs. A command without one never takes
+// a sprite name as an argument: exec's arguments are the remote command,
+// checkpoint info's a version ID, proxy's ports.
+const (
+	spriteArgsAnnotation = "sprites_sprite_args"
+
+	// spriteArgsName: the first argument, if given, is the sprite's name.
+	spriteArgsName = "name"
+	// spriteArgsNew: the first argument names the sprite to create.
+	spriteArgsNew = "new"
+	// spriteArgsPath: arguments may name it inline, as <sprite>:<path>.
+	spriteArgsPath = "path"
+	// spriteArgsOptional: the command works without a sprite.
+	spriteArgsOptional = "optional"
+)
+
+func setSpriteArgs(cmd *cobra.Command, mode string) {
+	if err := cmd.Flags().SetAnnotation(spriteFlagName, spriteArgsAnnotation, []string{mode}); err != nil {
+		panic(err)
+	}
+}
+
+// inlineSprite returns the sprite named by a <sprite>:<path> argument.
+func inlineSprite(arg string) (string, bool) {
+	name, _, ok := strings.Cut(arg, ":")
+	if !ok || name == "" || strings.Contains(name, "/") {
+		return "", false
+	}
+
+	return name, true
+}
+
+const missingSpriteAdvice = "Pass --sprite and --org, or run 'fly sprites use <sprite> --org <org>' to set both for this directory."
+
+// missingSpriteHint reports whether the command needs a sprite and was given
+// nothing that names one: no --sprite, no .sprite file naming one, and no
+// argument that does for this command (see setSpriteArgs). It returns the
+// advice to give. Commands that act on an organization, like list, take no
+// visible --sprite.
+func missingSpriteHint(ctx context.Context) (string, bool) {
 	fs := flag.FromContext(ctx)
 	if fs == nil {
-		return false
+		return "", false
 	}
 
-	if f := fs.Lookup(spriteFlagName); f == nil || f.Hidden {
-		return false
-	}
-
-	if flag.GetString(ctx, spriteFlagName) != "" || len(flag.Args(ctx)) > 0 {
-		return false
+	f := fs.Lookup(spriteFlagName)
+	if f == nil || f.Hidden || f.Value.String() != "" {
+		return "", false
 	}
 
 	// A .sprite file may name a sprite without an organization, which is
 	// what's missing then. A file that can't be read was reported earlier.
 	if sf, _, err := readSpriteFile(state.WorkingDirectory(ctx)); err == nil && sf != nil && sf.Sprite != "" {
-		return false
+		return "", false
 	}
 
-	return true
+	args := flag.Args(ctx)
+
+	var mode string
+	if v := f.Annotations[spriteArgsAnnotation]; len(v) > 0 {
+		mode = v[0]
+	}
+
+	switch mode {
+	case spriteArgsOptional:
+		return "", false
+	case spriteArgsName:
+		return missingSpriteAdvice, len(args) == 0
+	case spriteArgsNew:
+		return "Pass the new sprite's name and --org: 'fly sprites create <name> --org <org>'.", len(args) == 0
+	case spriteArgsPath:
+		for _, arg := range args {
+			if _, ok := inlineSprite(arg); ok {
+				return "", false
+			}
+		}
+
+		return missingSpriteAdvice + " Or name it in the path, as <sprite>:<path>.", true
+	default:
+		return missingSpriteAdvice, true
+	}
 }
 
 // argOrFlagSprite returns the sprite named by arg, a command's optional
