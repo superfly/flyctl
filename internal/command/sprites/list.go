@@ -127,10 +127,9 @@ func runList(ctx context.Context, s *session) error {
 		return watchList(ctx, s, prefix)
 	}
 
-	// The SDK's errors already say "failed to list sprites".
 	result, err := s.Client.ListAllSpritesResult(ctx, prefix, nil)
 	if err != nil {
-		return err
+		return listError(err)
 	}
 
 	switch {
@@ -143,9 +142,10 @@ func runList(ctx context.Context, s *session) error {
 		return writeJSON(io.Out, out)
 	case !io.IsStdoutTTY():
 		// Piped output is one name per line, so an empty listing writes
-		// nothing to stdout. Say so on stderr, or a person running this
-		// through a pager can't tell it from a hang or a failure.
-		if len(result.Sprites) == 0 {
+		// nothing to stdout. A person piping it into a pager can't tell that
+		// from a failure, so say so on their terminal. Not when stderr is
+		// redirected too, where a script would read the notice as names.
+		if len(result.Sprites) == 0 && io.IsStderrTTY() {
 			fmt.Fprintln(io.ErrOut, emptyListMessage(s, prefix))
 		}
 
@@ -189,6 +189,17 @@ func renderList(io *iostreams.IOStreams, s *session, result *sprites.ListResult,
 	}
 
 	return render.Table(io.Out, "", rows, "Name", "Status", "URL", "Created", "Last Running")
+}
+
+// listError adds what failed to an error from listing sprites. The SDK adds
+// "failed to list sprites" itself to transport errors, such as a rejected
+// token, but returns API errors (any status of 400 or more) bare.
+func listError(err error) error {
+	if strings.HasPrefix(err.Error(), "failed to list sprites") {
+		return err
+	}
+
+	return fmt.Errorf("failed to list sprites: %w", err)
 }
 
 func emptyListMessage(s *session, prefix string) string {
@@ -242,7 +253,7 @@ func watchList(ctx context.Context, s *session, prefix string) error {
 				return nil
 			}
 
-			return err
+			return listError(err)
 		}
 
 		// Redraw in place on a terminal. Anywhere else, such as a pipe to
