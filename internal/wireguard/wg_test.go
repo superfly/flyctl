@@ -122,6 +122,26 @@ func TestPruneInvalidPeers(t *testing.T) {
 		require.Contains(t, left, "org-a")
 	})
 
+	t.Run("keeps a peer registered during validation", func(t *testing.T) {
+		ctx := setup(t, wg.States{"old": peer("fdaa:0:1::100")})
+		client := &mock.Client{ValidateWireGuardPeersFunc: func(_ context.Context, ips []string) ([]string, error) {
+			require.Equal(t, []string{"fdaa:0:1::100"}, ips)
+			replacement := peer(ips[0])
+			replacement.LocalPublic = "replacement-key"
+			require.NoError(t, setWireGuardStateForOrg(ctx, "old", "", replacement))
+			return ips, nil
+		}}
+		require.NoError(t, PruneInvalidPeers(ctx, client))
+		viper.Reset()
+		viper.SetConfigFile(state.ConfigFile(ctx))
+		require.NoError(t, viper.ReadInConfig())
+		left, err := GetWireGuardState()
+		require.NoError(t, err)
+		require.Len(t, left, 1)
+		require.Contains(t, left, "old")
+		require.Equal(t, "replacement-key", left["old"].LocalPublic)
+	})
+
 	t.Run("retries a failed save in the same process", func(t *testing.T) {
 		const rejected = "fdaa:0:2::100"
 		states := wg.States{"good": peer("fdaa:0:1::100"), "bad": peer(rejected)}
