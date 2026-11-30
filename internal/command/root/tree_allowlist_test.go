@@ -225,3 +225,25 @@ var missingJSONAllowlist = []string{
 
 // Commands with a flag that isn't kebab-case.
 var nonKebabFlagAllowlist []string
+
+// Commands with a flag that breaks standardFlags: the wrong type or
+// shorthand for a standard flag, or a standard flag's shorthand used for
+// another flag.
+var nonStandardFlagAllowlist = []string{
+	"config save",
+	"launch",
+	"machine exec",
+	"machine place",
+	"machine stop",
+	"mcp inspect",
+	"mcp launch",
+	"mcp list",
+	"mcp logs",
+	"mcp proxy",
+	"mpg users create",
+	"mpg users set-role",
+	"postgres events list",
+	"postgres import",
+	"sprites file pull",
+	"sprites file push",
+}

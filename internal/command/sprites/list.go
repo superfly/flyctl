@@ -49,6 +49,11 @@ sprite name per line, for use in scripts. Use --json for full details.
 			Shorthand:   "w",
 			Description: "Refresh the list until interrupted",
 		},
+		flag.Bool{
+			Name:        "quiet",
+			Shorthand:   "q",
+			Description: "Only list sprite names, one per line, even in a terminal",
+		},
 	)
 
 	return cmd
@@ -117,10 +122,15 @@ func runList(ctx context.Context, s *session) error {
 		prefix  = flag.GetString(ctx, "prefix")
 		jsonOut = flag.GetBool(ctx, "json")
 		watch   = flag.GetBool(ctx, "watch")
+		quiet   = flag.GetBool(ctx, "quiet")
 	)
 
 	if jsonOut && watch {
 		return errors.New("--json cannot be combined with --watch")
+	}
+
+	if quiet && watch {
+		return errors.New("--quiet cannot be combined with --watch")
 	}
 
 	if watch {
@@ -140,7 +150,7 @@ func runList(ctx context.Context, s *session) error {
 		}
 
 		return writeJSON(io.Out, out)
-	case !io.IsStdoutTTY():
+	case quiet || !io.IsStdoutTTY():
 		// Piped output is one name per line, so an empty listing writes
 		// nothing to stdout. A person piping it into a pager can't tell that
 		// from a failure, so say so on their terminal. Not when stderr is
