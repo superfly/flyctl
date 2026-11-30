@@ -1047,6 +1047,10 @@ func workflowCommand(cmd *cobra.Command) string {
 		return ""
 	}
 	switch cmd.Parent().Name() + " " + cmd.Name() {
+	case "apps create":
+		return "cmd.apps.create"
+	case "apps destroy":
+		return "cmd.apps.destroy"
 	case "machine run":
 		shell, _ := cmd.Flags().GetBool("shell")
 		buildOnly, _ := cmd.Flags().GetBool("build-only")
