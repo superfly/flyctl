@@ -116,9 +116,6 @@ func TestPruneInvalidPeers(t *testing.T) {
 		require.NoError(t, PruneInvalidPeers(ctx, client))
 
 		require.ElementsMatch(t, []string{"fdaa:0:1::100", "fdaa:0:2::100"}, asked)
-		viper.Reset()
-		viper.SetConfigFile(state.ConfigFile(ctx))
-		require.NoError(t, viper.ReadInConfig())
 		left, err := GetWireGuardState()
 		require.NoError(t, err)
 		require.Len(t, left, 1)
