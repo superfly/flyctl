@@ -50,6 +50,45 @@ func TestRequireSessionExplainsDashTOnCommandsWithTTY(t *testing.T) {
 	}
 }
 
+func TestRequireSessionNeverEchoesAPossibleCredential(t *testing.T) {
+	// A legacy personal token isn't a macaroon. It must not be printed, on
+	// exec (which has --tty) or anywhere else.
+	const secret = "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0"
+
+	for _, tc := range []struct {
+		name string
+		cmd  *cobra.Command
+		args []string
+	}{
+		{"exec", newExec(), []string{"-t", secret, "--", "make", "test"}},
+		{"list", newList(), []string{"-t", secret}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newEnv(t, withAccessTokenFlag(tc.cmd), tc.args...)
+
+			_, err := requireSession(e.ctx)
+			require.ErrorContains(t, err, "can't be used by sprites commands")
+			assert.NotContains(t, err.Error(), secret)
+			assert.NotContains(t, flyerr.GetErrorSuggestion(err), secret)
+		})
+	}
+}
+
+func TestCouldBeCredential(t *testing.T) {
+	for given, want := range map[string]bool{
+		"bash":                    false,
+		"i":                       false,
+		"/bin/bash":               false,
+		"--":                      false,
+		"--json":                  false,
+		"--a-very-long-flag-name": false,
+		"0123456789abcdef":        false,
+		"0123456789abcdefg":       true,
+	} {
+		assert.Equal(t, want, couldBeCredential(given), given)
+	}
+}
+
 func TestRequireSessionDoesNotSuggestTTYWhereThereIsNone(t *testing.T) {
 	// 'fly sprites list -t --json' takes "--json" as the token, but list
 	// has no --tty to suggest.

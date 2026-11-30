@@ -165,8 +165,10 @@ func requireSession(ctx context.Context) (context.Context, error) {
 		return ctx, nil
 	}
 
-	// Check --access-token before anything sends it to an API, which would
-	// only answer with a 401 that says nothing about the flag.
+	// Check --access-token before any sprites API call sees it. The Sprites
+	// API, or the org lookup before it, would only answer with a 401 that
+	// says nothing about the flag. flyctl's own startup may already have
+	// used it, for example to check a fly.toml app's host issues.
 	if given := flag.GetString(ctx, flagnames.AccessToken); given != "" &&
 		len(tokens.Parse(given).GetMacaroonTokens()) == 0 {
 		hasTTY := flag.FromContext(ctx).Lookup("tty") != nil
@@ -517,8 +519,10 @@ func resolveToken(ctx context.Context, apiURL, org string) (token string, cached
 // More often it is a mistake: -t is --access-token's shorthand, so 'fly
 // sprites exec -t bash' or '-t -- bash', written by someone expecting
 // docker's -t, passes "bash" or "--" as the token. exec stops parsing flags
-// at its first argument, so the value can be anything. On a command with
-// --tty, or when the value is plainly a flag, say what -t took.
+// at its first argument, so the value can be anything.
+//
+// The value is echoed back only when it can't be a credential, since a real
+// token in an error would end up in logs: see couldBeCredential.
 func badAccessTokenError(given string, hasTTY bool) error {
 	err := errors.New("the token passed with --access-token (-t) can't be used by sprites commands")
 
@@ -527,17 +531,38 @@ func badAccessTokenError(given string, hasTTY bool) error {
 			"It's a user token, and sprites commands need a macaroon token: pass one from 'fly tokens create', or leave out --access-token to use your 'fly auth login' login.")
 	}
 
-	if hasTTY || strings.HasPrefix(given, "-") {
+	// On a command with --tty, a value that can't be a credential is the
+	// docker-style mistake. Elsewhere only a swallowed flag is.
+	swallowed := !couldBeCredential(given) && (hasTTY || strings.HasPrefix(given, "-"))
+
+	switch {
+	case swallowed:
 		hint := fmt.Sprintf("-t is short for --access-token, so it took %q as the token.", given)
 		if hasTTY {
 			hint += " For a terminal, use --tty."
 		}
 
 		return flyerr.WithSuggestion(err, hint)
+	case hasTTY:
+		return flyerr.WithSuggestion(err,
+			"-t is short for --access-token. For a terminal, use --tty. Otherwise pass a token from 'fly tokens create', or leave out --access-token to use your login.")
+	default:
+		return flyerr.WithSuggestion(err,
+			"Pass a token from 'fly tokens create', or leave out --access-token to use your login.")
 	}
+}
 
-	return flyerr.WithSuggestion(err,
-		"Pass a token from 'fly tokens create', or leave out --access-token to use your login.")
+// maxEchoedTokenLen is the longest --access-token value that error messages
+// repeat. Commands and words that -t swallows by mistake ("bash", "i",
+// "/bin/sh") are short. Fly.io tokens, including legacy personal ones, are
+// far longer.
+const maxEchoedTokenLen = 16
+
+// couldBeCredential reports whether an --access-token value might be a real
+// secret, and so must not be repeated in output. A value starting with "-"
+// is a flag -t swallowed.
+func couldBeCredential(given string) bool {
+	return !strings.HasPrefix(given, "-") && len(given) > maxEchoedTokenLen
 }
 
 // hasExternalFlyToken reports whether the Fly.io token for this run was
