@@ -187,6 +187,7 @@ func saveWireGuardStateLocked(ctx context.Context, s wg.States) error {
 	}
 
 	peerSavePending = false
+
 	return nil
 }
 
@@ -207,6 +208,7 @@ func setWireGuardStateForOrg(ctx context.Context, orgSlug, network string, s *wg
 
 	viper.Set(flyctl.ConfigWireGuardState, states)
 	peerSavePending = true
+
 	return saveWireGuardStateLocked(ctx, states)
 }
 
@@ -277,5 +279,6 @@ func PruneInvalidPeers(ctx context.Context, apiClient WebClient) error {
 		return err
 	}
 	viper.Set(flyctl.ConfigWireGuardState, peers)
+
 	return nil
 }

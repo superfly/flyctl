@@ -33,6 +33,7 @@ func TestCreatedPeerSurvivesRestartAfterSaveRetry(t *testing.T) {
 		require.NoError(t, err)
 		require.NotEmpty(t, got.LocalPrivate)
 		require.Equal(t, os.Getenv("FLYCTL_TEST_PEER_KEY_HASH"), fmt.Sprintf("%x", sha256.Sum256([]byte(got.LocalPrivate))))
+
 		return
 	}
 	dir := t.TempDir()

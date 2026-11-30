@@ -132,6 +132,7 @@ func TestPruneInvalidPeers(t *testing.T) {
 			require.NoError(t, setWireGuardStateForOrg(ctx, "old", "", replacement))
 			require.NoError(t, lock.RLock())
 			t.Cleanup(func() { require.NoError(t, lock.Unlock()) })
+
 			return ips, nil
 		}}
 		require.NoError(t, PruneInvalidPeers(ctx, client))
