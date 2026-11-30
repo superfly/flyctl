@@ -2,6 +2,7 @@ package wireguard
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"slices"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/state"
 	"github.com/superfly/flyctl/wg"
+	"golang.org/x/sync/errgroup"
 )
 
 func TestStateForOrgChecksSavedPeerOrganization(t *testing.T) {
@@ -120,6 +122,43 @@ func TestPruneInvalidPeers(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, left, 1)
 		require.Contains(t, left, "org-a")
+	})
+
+	t.Run("prunes while sessions register peers", func(t *testing.T) {
+		const rejected = "fdaa:0:bad::1"
+		const registrations = 16
+		ctx := setup(t, wg.States{"bad": peer(rejected)})
+		var group errgroup.Group
+		client := &mock.Client{ValidateWireGuardPeersFunc: func(_ context.Context, ips []string) ([]string, error) {
+			require.Equal(t, []string{rejected}, ips)
+			group.Go(func() error {
+				for i := range registrations {
+					org := fmt.Sprintf("org-%d", i)
+					if err := setWireGuardStateForOrg(ctx, org, "", peer(fmt.Sprintf("fdaa:0:%x::1", i+1))); err != nil {
+						return err
+					}
+				}
+
+				return nil
+			})
+
+			return []string{rejected}, nil
+		}}
+
+		pruneErr := PruneInvalidPeers(ctx, client)
+		require.NoError(t, group.Wait())
+		require.NoError(t, pruneErr)
+
+		live, err := GetWireGuardState()
+		require.NoError(t, err)
+		require.Len(t, live, registrations)
+		require.NotContains(t, live, "bad")
+		viper.Reset()
+		viper.SetConfigFile(state.ConfigFile(ctx))
+		require.NoError(t, viper.ReadInConfig())
+		saved, err := GetWireGuardState()
+		require.NoError(t, err)
+		require.Equal(t, live, saved)
 	})
 
 	t.Run("keeps a peer registered during validation", func(t *testing.T) {
