@@ -266,6 +266,43 @@ func TestAutoDestroyReadbackForbiddenBeforePin(t *testing.T) {
 	}
 }
 
+func TestVerifyUpdateAppliedRetriesSlowRead(t *testing.T) {
+	for _, version := range []string{"target", "replacement"} {
+		t.Run(version, func(t *testing.T) {
+			const firstReadTimeout = 50 * time.Millisecond
+			var reads atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				reads.Add(1)
+				select {
+				case <-r.Context().Done():
+					return
+				case <-time.After(3 * firstReadTimeout):
+				}
+				fmt.Fprintf(w, `{"id":"m1","version":%q,"state":"started"}`, version)
+			}))
+			defer server.Close()
+			t.Setenv("FLY_FLAPS_BASE_URL", server.URL)
+			client, err := flaps.NewWithOptions(t.Context(), flaps.NewClientOpts{Tokens: tokens.Parse("FlyV1 fake")})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			current, err := verifyUpdateApplied(ctx, client, "app", &fly.Machine{Version: "previous"}, &fly.Machine{ID: "m1", Version: "target"}, nil, firstReadTimeout)
+			if version == "target" {
+				if err != nil || current == nil || current.Version != version {
+					t.Fatalf("got machine %v, error %v", current, err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "expected version target, found replacement") {
+				t.Fatalf("expected superseded update, got %v", err)
+			}
+			if got := reads.Load(); got != 2 {
+				t.Fatalf("got %d reads, want 2", got)
+			}
+		})
+	}
+}
+
 func TestWaitForUpdateVerifiesCurrentVersion(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
