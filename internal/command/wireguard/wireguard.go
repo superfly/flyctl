@@ -328,7 +328,5 @@ func runWireguardRemove(ctx context.Context) error {
 
 	fmt.Fprintln(io.Out, "Removed peer.")
 
-	_, err = wireguard.PruneInvalidPeers(ctx, apiClient)
-
-	return err
+	return wireguard.PruneInvalidPeers(ctx, apiClient)
 }

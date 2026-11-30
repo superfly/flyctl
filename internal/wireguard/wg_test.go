@@ -78,10 +78,12 @@ func TestPruneInvalidPeers(t *testing.T) {
 				return nil, nil
 			}}
 
-			rejected, err := PruneInvalidPeers(ctx, client)
+			require.NoError(t, PruneInvalidPeers(ctx, client))
+			require.NoFileExists(t, state.ConfigFile(ctx), "nothing changed, so nothing to save")
+
+			rejected, err := InvalidPeers(ctx, client)
 			require.NoError(t, err)
 			require.Empty(t, rejected)
-			require.NoFileExists(t, state.ConfigFile(ctx), "nothing changed, so nothing to save")
 		})
 	}
 
@@ -94,14 +96,28 @@ func TestPruneInvalidPeers(t *testing.T) {
 			return []string{"fdaa:0:2::100"}, nil
 		}}
 
-		rejected, err := PruneInvalidPeers(ctx, client)
-		require.NoError(t, err)
+		require.NoError(t, PruneInvalidPeers(ctx, client))
 
-		require.Equal(t, []string{"fdaa:0:2::100"}, rejected)
 		require.ElementsMatch(t, []string{"fdaa:0:1::100", "fdaa:0:2::100"}, asked)
 		left, err := GetWireGuardState()
 		require.NoError(t, err)
 		require.Len(t, left, 1)
 		require.Contains(t, left, "org-a")
+	})
+
+	t.Run("InvalidPeers reports them and leaves the saved state alone", func(t *testing.T) {
+		ctx := setup(t, wg.States{"org-a": peer("fdaa:0:1::100"), "org-b": peer("fdaa:0:2::100")})
+		client := &mock.Client{ValidateWireGuardPeersFunc: func(context.Context, []string) ([]string, error) {
+			return []string{"fdaa:0:2::100"}, nil
+		}}
+
+		rejected, err := InvalidPeers(ctx, client)
+
+		require.NoError(t, err)
+		require.Equal(t, []string{"fdaa:0:2::100"}, rejected)
+		left, err := GetWireGuardState()
+		require.NoError(t, err)
+		require.Len(t, left, 2)
+		require.NoFileExists(t, state.ConfigFile(ctx))
 	})
 }

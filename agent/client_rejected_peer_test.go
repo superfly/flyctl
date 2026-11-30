@@ -26,9 +26,9 @@ import (
 	"github.com/superfly/flyctl/wg"
 )
 
-// rebuildingAgent answers establish with a peer on heldIP and reestablish
-// with one on freshIP, and records every request.
-func rebuildingAgent(t *testing.T, heldIP, freshIP string) (*Client, <-chan string) {
+// rebuildingAgent answers establish with the peer it holds for the org and
+// reestablish with one on freshIP, and records every request.
+func rebuildingAgent(t *testing.T, held map[string]string, freshIP string) (*Client, <-chan string) {
 	t.Helper()
 
 	dir, err := os.MkdirTemp("", "rp-")
@@ -64,13 +64,13 @@ func rebuildingAgent(t *testing.T, heldIP, freshIP string) (*Client, <-chan stri
 				requests <- string(packet)
 
 				var reply any
-				switch verb, _, _ := strings.Cut(string(packet), " "); verb {
+				switch args := strings.Split(string(packet), " "); args[0] {
 				case "ping":
 					reply = PingResponse{Version: buildinfo.Version().String()}
 				case "establish":
-					reply = EstablishResponse{WireGuardState: &wg.WireGuardState{Org: "acme", Peer: fly.CreatedWireGuardPeer{Peerip: heldIP}}}
+					reply = EstablishResponse{WireGuardState: &wg.WireGuardState{Org: args[1], Peer: fly.CreatedWireGuardPeer{Peerip: held[args[1]]}}}
 				case "reestablish":
-					reply = EstablishResponse{WireGuardState: &wg.WireGuardState{Org: "acme", Peer: fly.CreatedWireGuardPeer{Peerip: freshIP}}}
+					reply = EstablishResponse{WireGuardState: &wg.WireGuardState{Org: args[1], Peer: fly.CreatedWireGuardPeer{Peerip: freshIP}}}
 				}
 				body, err := json.Marshal(reply)
 				if err != nil {
@@ -88,37 +88,47 @@ func rebuildingAgent(t *testing.T, heldIP, freshIP string) (*Client, <-chan stri
 	return newClient("unix", listener.Addr().String()), requests
 }
 
+// web removed org-b's peer while the agent held tunnels for org-a and org-b.
 func TestCommandGetsAFreshTunnelWhenWebRemovedThePeer(t *testing.T) {
-	c, requests := rebuildingAgent(t, "fdaa::dead", "fdaa::f00d")
+	c, requests := rebuildingAgent(t, map[string]string{"org-a": "fdaa::a", "org-b": "fdaa::dead"}, "fdaa::f00d")
 	t.Setenv(SocketPathEnvKey, c.address)
 	t.Chdir(t.TempDir())
 	viper.Reset()
 	t.Cleanup(viper.Reset)
 	viper.Set(flyctl.ConfigWireGuardState, wg.States{
-		"acme": {Org: "acme", Peer: fly.CreatedWireGuardPeer{Peerip: "fdaa::dead"}},
+		"org-a": {Org: "org-a", Peer: fly.CreatedWireGuardPeer{Peerip: "fdaa::a"}},
+		"org-b": {Org: "org-b", Peer: fly.CreatedWireGuardPeer{Peerip: "fdaa::dead"}},
 	})
 	ctx := state.WithConfigDirectory(context.Background(), t.TempDir())
 	ctx = config.NewContext(ctx, &config.Config{Tokens: tokens.Parse("fo1_a")})
-	web := &mock.Client{ValidateWireGuardPeersFunc: func(_ context.Context, peerIPs []string) ([]string, error) {
-		return peerIPs, nil
+	web := &mock.Client{ValidateWireGuardPeersFunc: func(context.Context, []string) ([]string, error) {
+		return []string{"fdaa::dead"}, nil
 	}}
+	// each call is a new command
+	tunnelFor := func(org string) string {
+		t.Helper()
+		client, err := Establish(ctx, web)
+		require.NoError(t, err)
+		d, err := client.Dialer(ctx, org, "")
+		require.NoError(t, err)
 
-	client, err := Establish(ctx, web)
-	require.NoError(t, err)
-	d, err := client.Dialer(ctx, "acme", "")
-	require.NoError(t, err)
+		return d.State().Peer.Peerip
+	}
 
-	require.Equal(t, "fdaa::f00d", d.State().Peer.Peerip)
-	require.Equal(t, "ping", <-requests)
-	require.Equal(t, "establish acme ", <-requests)
-	require.Equal(t, "reestablish acme ", <-requests)
+	require.Equal(t, "fdaa::a", tunnelFor("org-a"))
+	require.NoFileExists(t, state.ConfigFile(ctx), "a command must not prune what a running agent holds")
+	require.Equal(t, "fdaa::f00d", tunnelFor("org-b"))
+
+	for _, want := range []string{"ping", "establish org-a ", "ping", "establish org-b ", "reestablish org-b "} {
+		require.Equal(t, want, <-requests)
+	}
 }
 
 func TestEstablishRebuildsATunnelOnARejectedPeer(t *testing.T) {
 	ctx := config.NewContext(context.Background(), &config.Config{Tokens: tokens.Parse("fo1_a")})
 
 	t.Run("web rejected the peer the agent holds", func(t *testing.T) {
-		c, requests := rebuildingAgent(t, "fdaa::dead", "fdaa::f00d")
+		c, requests := rebuildingAgent(t, map[string]string{"acme": "fdaa::dead"}, "fdaa::f00d")
 		c.rejectedPeerIPs = []string{"fdaa::dead"}
 
 		d, err := c.Dialer(ctx, "acme", "")
@@ -130,7 +140,7 @@ func TestEstablishRebuildsATunnelOnARejectedPeer(t *testing.T) {
 	})
 
 	t.Run("web rejected some other peer", func(t *testing.T) {
-		c, requests := rebuildingAgent(t, "fdaa::a", "fdaa::f00d")
+		c, requests := rebuildingAgent(t, map[string]string{"acme": "fdaa::a"}, "fdaa::f00d")
 		c.rejectedPeerIPs = []string{"fdaa::dead"}
 
 		d, err := c.Dialer(ctx, "acme", "")

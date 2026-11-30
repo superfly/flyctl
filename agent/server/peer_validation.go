@@ -99,7 +99,5 @@ func (s *server) validatePeers(ctx context.Context) error {
 		return s.pruneInvalidPeers(ctx)
 	}
 
-	_, err := wireguard.PruneInvalidPeers(ctx, s.GetClient(ctx))
-
-	return err
+	return wireguard.PruneInvalidPeers(ctx, s.GetClient(ctx))
 }

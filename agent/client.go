@@ -42,10 +42,8 @@ func Establish(ctx context.Context, apiClient wireguard.WebClient) (*Client, err
 	// Token-mode peers live at the gateway, not in the config file or the
 	// API: nothing to prune, no round-trip. A running agent's mode was fixed
 	// when it started, so ask it; one we're about to start gets ours.
-	prune := func() (err error) {
-		c.rejectedPeerIPs, err = wireguard.PruneInvalidPeers(ctx, apiClient)
-
-		return
+	prune := func() error {
+		return wireguard.PruneInvalidPeers(ctx, apiClient)
 	}
 
 	res, err := c.Ping(ctx)
@@ -59,8 +57,10 @@ func Establish(ctx context.Context, apiClient wireguard.WebClient) (*Client, err
 		return StartDaemon(ctx)
 	}
 
+	// A running agent keeps its own copy of the saved peers, so pruning the
+	// config file wouldn't reach it. Remember what web rejected instead.
 	if !res.TokenMode {
-		if err := prune(); err != nil {
+		if c.rejectedPeerIPs, err = wireguard.InvalidPeers(ctx, apiClient); err != nil {
 			return nil, err
 		}
 	}
@@ -113,7 +113,12 @@ func Establish(ctx context.Context, apiClient wireguard.WebClient) (*Client, err
 	// wait for the agent to exit
 	waitUntilDeleted(ctx, PathToSocket(), time.Second)
 
-	return StartDaemon(ctx)
+	started, err := StartDaemon(ctx)
+	if started != nil {
+		started.rejectedPeerIPs = c.rejectedPeerIPs
+	}
+
+	return started, err
 }
 
 // Use fsnotify to wait until a file is deleted, fallback to a timeout on any error.
