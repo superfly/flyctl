@@ -202,6 +202,10 @@ func PruneInvalidPeers(ctx context.Context, apiClient WebClient) error {
 	for _, peer := range state {
 		peerIPs = append(peerIPs, peer.Peer.Peerip)
 	}
+	// Nothing to validate and nothing to prune, so don't ask web.
+	if len(peerIPs) == 0 {
+		return nil
+	}
 
 	invalidPeerIPs, err := apiClient.ValidateWireGuardPeers(ctx, peerIPs)
 	if err != nil {

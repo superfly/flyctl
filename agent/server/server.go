@@ -14,7 +14,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/azazeal/pause"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/agent"
@@ -83,6 +82,8 @@ func Run(ctx context.Context, opt Options) (err error) {
 		tokens:                toks,
 		syncTokens:            syncTokens,
 		cancelTokenMonitoring: cancelMonitor,
+		peerValidation:        peerValidationSchedule{jitter: jitterTenPercent},
+		validatePeersNow:      make(chan struct{}, 1),
 	}).serve(ctx, l)
 
 	return
@@ -170,6 +171,15 @@ type server struct {
 	// user; nil selects evaluateTokenModeFlag. Tests inject a stub.
 	tokenModeFlag func(ctx context.Context, userID int) (bool, error)
 	flagClients   flagClients
+
+	// peerValidation schedules the calls to web that validate the agent's
+	// peers, and validatePeersNow wakes clean for one asked for ahead of
+	// schedule. See peer_validation.go.
+	peerValidation   peerValidationSchedule
+	validatePeersNow chan struct{}
+	// pruneInvalidPeers makes that call; nil selects
+	// wireguard.PruneInvalidPeers. Tests inject a stub.
+	pruneInvalidPeers func(ctx context.Context) error
 }
 
 type terminateError struct{ error }
@@ -544,6 +554,12 @@ func (s *server) probeTunnel(ctx context.Context, slug, network string) (err err
 	var results []net.IP
 	switch results, err = tunnel.LookupAAAA(ctx, "_api.internal"); {
 	case err != nil:
+		// The peer may be one that web removed. Token-gateway tunnels have no
+		// peer registered with web.
+		if !tunnel.Ephemeral() {
+			s.requestPeerValidation()
+		}
+
 		// anytime you change the error message here, you need to update https://github.com/superfly/flyctl/blob/df7529f6da985a662853ffc7003f57ee3c9d8e42/internal/build/imgsrc/docker.go#L370
 		if errors.Is(err, context.DeadlineExceeded) {
 			err = fmt.Errorf("timed out (%w)", err)
@@ -599,24 +615,35 @@ func (s *server) validateTunnelsUnlocked() error {
 	return nil
 }
 
+// clean closes the tunnels whose peer is gone from the agent's WireGuard
+// state, every tunnelCheckInterval. Less often, when peerValidation says so,
+// it first asks web which peers still exist.
 func (s *server) clean(ctx context.Context) {
+	ticker := time.NewTicker(tunnelCheckInterval)
+	defer ticker.Stop()
+
 	for {
-		if pause.For(ctx, 2*time.Minute); ctx.Err() != nil {
-			break
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		case <-s.validatePeersNow:
 		}
 
 		// token-mode peers aren't registered with the API; nothing to prune
-		if !s.TokenMode {
-			if err := wireguard.PruneInvalidPeers(ctx, s.GetClient(ctx)); err != nil {
+		if now := time.Now(); !s.TokenMode && s.peerValidation.due(now) {
+			err := s.validatePeers(ctx)
+			s.peerValidation.done(now, err)
+			if err != nil {
 				s.printf("failed pruning invalid peers: %v", err)
+			} else {
+				s.print("validated wireguard peers")
 			}
 		}
 
 		if err := s.validateTunnels(); err != nil {
 			s.printf("failed validating tunnels: %v", err)
 		}
-
-		s.print("validated wireguard peers")
 	}
 }
 
