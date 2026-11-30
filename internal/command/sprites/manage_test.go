@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flyerr"
 )
 
@@ -82,7 +83,7 @@ func TestRequireSessionSkipsLoginWithEnvToken(t *testing.T) {
 
 	// With a token in the environment there is no Fly.io session to check,
 	// so the context is returned untouched rather than examined.
-	ctx := context.Background()
+	ctx := flag.NewContext(context.Background(), newInfo().Flags())
 
 	got, err := requireSession(ctx)
 	require.NoError(t, err)
