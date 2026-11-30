@@ -28,10 +28,11 @@ const (
 // peerValidationSchedule decides when the agent next validates its peers. It
 // keeps wall-clock time: the monotonic clock stops while a laptop sleeps.
 type peerValidationSchedule struct {
-	mu      sync.Mutex
-	checked time.Time
-	next    time.Time
-	jitter  func(time.Duration) time.Duration
+	mu        sync.Mutex
+	checked   time.Time
+	next      time.Time
+	requested time.Time
+	jitter    func(time.Duration) time.Duration
 }
 
 func (s *peerValidationSchedule) due(now time.Time) bool {
@@ -57,14 +58,23 @@ func (s *peerValidationSchedule) done(now time.Time, err error) {
 	}
 	s.checked = now.Round(0)
 	s.next = s.checked.Add(delay)
+	// a request made while this validation ran still stands
+	if s.requested.After(s.checked) {
+		s.bringForward()
+	}
 }
 
 // expedite brings the next validation forward, to no sooner than
 // peerValidationMinGap after the last one.
-func (s *peerValidationSchedule) expedite() {
+func (s *peerValidationSchedule) expedite(now time.Time) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.requested = now.Round(0)
+	s.bringForward()
+}
+
+func (s *peerValidationSchedule) bringForward() {
 	if soonest := s.checked.Add(peerValidationMinGap); soonest.Before(s.next) {
 		s.next = soonest
 	}
@@ -76,7 +86,7 @@ func jitterTenPercent(d time.Duration) time.Duration {
 
 // requestPeerValidation asks for a validation ahead of schedule.
 func (s *server) requestPeerValidation() {
-	s.peerValidation.expedite()
+	s.peerValidation.expedite(time.Now())
 
 	select {
 	case s.validatePeersNow <- struct{}{}:
@@ -89,5 +99,7 @@ func (s *server) validatePeers(ctx context.Context) error {
 		return s.pruneInvalidPeers(ctx)
 	}
 
-	return wireguard.PruneInvalidPeers(ctx, s.GetClient(ctx))
+	_, err := wireguard.PruneInvalidPeers(ctx, s.GetClient(ctx))
+
+	return err
 }

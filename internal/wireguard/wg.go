@@ -192,10 +192,12 @@ func setWireGuardStateForOrg(ctx context.Context, orgSlug, network string, s *wg
 	return setWireGuardState(ctx, states)
 }
 
-func PruneInvalidPeers(ctx context.Context, apiClient WebClient) error {
+// PruneInvalidPeers drops the peers web no longer knows from the saved state
+// and returns their IPs.
+func PruneInvalidPeers(ctx context.Context, apiClient WebClient) ([]string, error) {
 	state, err := GetWireGuardState()
 	if err != nil {
-		return nil
+		return nil, nil
 	}
 
 	peerIPs := make([]string, 0, len(state))
@@ -203,12 +205,12 @@ func PruneInvalidPeers(ctx context.Context, apiClient WebClient) error {
 		peerIPs = append(peerIPs, peer.Peer.Peerip)
 	}
 	if len(peerIPs) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	invalidPeerIPs, err := apiClient.ValidateWireGuardPeers(ctx, peerIPs)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	for _, invalidPeerIP := range invalidPeerIPs {
@@ -220,5 +222,5 @@ func PruneInvalidPeers(ctx context.Context, apiClient WebClient) error {
 		}
 	}
 
-	return setWireGuardState(ctx, state)
+	return invalidPeerIPs, setWireGuardState(ctx, state)
 }

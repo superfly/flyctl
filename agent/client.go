@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -41,8 +42,10 @@ func Establish(ctx context.Context, apiClient wireguard.WebClient) (*Client, err
 	// Token-mode peers live at the gateway, not in the config file or the
 	// API: nothing to prune, no round-trip. A running agent's mode was fixed
 	// when it started, so ask it; one we're about to start gets ours.
-	prune := func() error {
-		return wireguard.PruneInvalidPeers(ctx, apiClient)
+	prune := func() (err error) {
+		c.rejectedPeerIPs, err = wireguard.PruneInvalidPeers(ctx, apiClient)
+
+		return
 	}
 
 	res, err := c.Ping(ctx)
@@ -182,6 +185,8 @@ type Client struct {
 	address            string
 	dialer             net.Dialer
 	agentRefusedTokens bool
+	// rejectedPeerIPs are the saved peers web no longer knows.
+	rejectedPeerIPs []string
 }
 
 var errDone = errors.New("done")
@@ -378,7 +383,13 @@ func (c *Client) doEstablish(ctx context.Context, slug string, reestablish bool,
 }
 
 func (c *Client) Establish(ctx context.Context, slug, network string) (res *EstablishResponse, err error) {
-	return c.doEstablish(ctx, slug, false, network)
+	res, err = c.doEstablish(ctx, slug, false, network)
+	// the agent still holds a peer web removed: have it build a new one
+	if err == nil && res != nil && res.WireGuardState != nil && slices.Contains(c.rejectedPeerIPs, res.WireGuardState.Peer.Peerip) {
+		return c.doEstablish(ctx, slug, true, network)
+	}
+
+	return
 }
 
 func (c *Client) Reestablish(ctx context.Context, slug, network string) (res *EstablishResponse, err error) {

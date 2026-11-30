@@ -544,6 +544,7 @@ func (s *server) probeTunnel(ctx context.Context, slug, network string) (err err
 
 	s.printf("probing %q ...", slug)
 
+	caller := ctx
 	ctx, cancel := context.WithTimeoutCause(ctx, 5*time.Second, fmt.Errorf("probing WireGuard tunnel: %w", context.DeadlineExceeded))
 	defer cancel()
 
@@ -551,7 +552,7 @@ func (s *server) probeTunnel(ctx context.Context, slug, network string) (err err
 	switch results, err = tunnel.LookupAAAA(ctx, "_api.internal"); {
 	case err != nil:
 		// the peer may have been removed on web
-		if !tunnel.Ephemeral() {
+		if !tunnel.Ephemeral() && caller.Err() == nil {
 			s.requestPeerValidation()
 		}
 

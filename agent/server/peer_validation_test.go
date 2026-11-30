@@ -74,10 +74,34 @@ func TestPeerValidationSchedule(t *testing.T) {
 	t.Run("expediting waits out the minimum gap, then is due", func(t *testing.T) {
 		var s peerValidationSchedule
 		s.done(start, nil)
-		s.expedite()
+		s.expedite(start.Add(time.Second))
 
 		require.False(t, s.due(start.Add(peerValidationMinGap-time.Second)))
 		require.True(t, s.due(start.Add(peerValidationMinGap)))
+	})
+
+	t.Run("a request made while a validation runs survives it", func(t *testing.T) {
+		var s peerValidationSchedule
+		s.done(start, nil)
+
+		running := start.Add(peerValidationInterval)
+		s.expedite(running.Add(time.Second))
+		s.done(running, nil)
+
+		require.False(t, s.due(running.Add(peerValidationMinGap-time.Second)))
+		require.True(t, s.due(running.Add(peerValidationMinGap)))
+	})
+
+	t.Run("a request served by a validation doesn't outlive it", func(t *testing.T) {
+		var s peerValidationSchedule
+		s.done(start, nil)
+
+		s.expedite(start.Add(minute))
+		served := start.Add(peerValidationMinGap)
+		s.done(served, nil)
+
+		require.False(t, s.due(served.Add(peerValidationInterval-time.Second)))
+		require.True(t, s.due(served.Add(peerValidationInterval)))
 	})
 
 	t.Run("expediting never pushes a validation back", func(t *testing.T) {
@@ -85,7 +109,7 @@ func TestPeerValidationSchedule(t *testing.T) {
 		s.done(start, failed)
 		s.done(start, failed)
 		s.next = start.Add(time.Second)
-		s.expedite()
+		s.expedite(start)
 
 		require.True(t, s.due(start.Add(time.Second)))
 	})
@@ -138,6 +162,19 @@ func TestFailedProbeAsksForPeerValidation(t *testing.T) {
 		require.NotErrorIs(t, err, agent.ErrTunnelUnavailable)
 		require.True(t, woken(s))
 		require.True(t, s.peerValidation.due(now.Add(peerValidationMinGap)))
+	})
+
+	t.Run("a probe its caller gave up on", func(t *testing.T) {
+		s := newServer()
+		now := time.Now()
+		s.peerValidation.done(now, nil)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+
+		require.Error(t, s.probeTunnel(ctx, "acme", ""))
+
+		require.False(t, woken(s))
+		require.False(t, s.peerValidation.due(now.Add(peerValidationMinGap)))
 	})
 
 	t.Run("no tunnel to probe", func(t *testing.T) {
@@ -229,6 +266,17 @@ func TestCleanValidatesPeers(t *testing.T) {
 			})
 
 			require.Empty(t, validations)
+		})
+	})
+
+	t.Run("again after one that a request arrived during", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			validations := runClean(t, false, 34*minute+halfTick, nil, func(s *server) {
+				time.Sleep(2*minute + 100*time.Millisecond)
+				s.requestPeerValidation()
+			})
+
+			require.Equal(t, []time.Duration{2 * minute, 4 * minute, 34 * minute}, validations)
 		})
 	})
 

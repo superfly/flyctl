@@ -78,7 +78,9 @@ func TestPruneInvalidPeers(t *testing.T) {
 				return nil, nil
 			}}
 
-			require.NoError(t, PruneInvalidPeers(ctx, client))
+			rejected, err := PruneInvalidPeers(ctx, client)
+			require.NoError(t, err)
+			require.Empty(t, rejected)
 			require.NoFileExists(t, state.ConfigFile(ctx), "nothing changed, so nothing to save")
 		})
 	}
@@ -92,8 +94,10 @@ func TestPruneInvalidPeers(t *testing.T) {
 			return []string{"fdaa:0:2::100"}, nil
 		}}
 
-		require.NoError(t, PruneInvalidPeers(ctx, client))
+		rejected, err := PruneInvalidPeers(ctx, client)
+		require.NoError(t, err)
 
+		require.Equal(t, []string{"fdaa:0:2::100"}, rejected)
 		require.ElementsMatch(t, []string{"fdaa:0:1::100", "fdaa:0:2::100"}, asked)
 		left, err := GetWireGuardState()
 		require.NoError(t, err)
