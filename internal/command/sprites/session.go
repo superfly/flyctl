@@ -117,10 +117,9 @@ type runner func(ctx context.Context, s *session) error
 // newCommand builds a sprites subcommand that takes the shared --org and
 // --sprite flags and runs with a session.
 func newCommand(usage, short, long string, fn runner) *cobra.Command {
-	cmd := command.New(usage, short, long, withSession(fn), requireSession)
+	cmd := newOrgCommand(usage, short, long, fn)
 
 	flag.Add(cmd,
-		flag.Org(),
 		flag.String{
 			Name:        spriteFlagName,
 			Shorthand:   "s",
@@ -131,11 +130,28 @@ func newCommand(usage, short, long string, fn runner) *cobra.Command {
 	return cmd
 }
 
+// newOrgCommand builds a sprites subcommand that acts on an organization
+// rather than one sprite, so it takes --org but not --sprite.
+func newOrgCommand(usage, short, long string, fn runner) *cobra.Command {
+	cmd := command.New(usage, short, long, withSession(fn), requireSession)
+
+	flag.Add(cmd, flag.Org())
+
+	return cmd
+}
+
 // requireSession requires a Fly.io login unless a Sprites token is supplied
 // through the environment.
 func requireSession(ctx context.Context) (context.Context, error) {
 	if os.Getenv(tokenEnv) != "" {
 		return ctx, nil
+	}
+
+	// Check --access-token before anything sends it to an API, which would
+	// only answer with a 401 that says nothing about the flag.
+	if given := flag.GetString(ctx, flagnames.AccessToken); given != "" &&
+		len(tokens.Parse(given).GetMacaroonTokens()) == 0 {
+		return ctx, badAccessTokenError(given)
 	}
 
 	return command.RequireSession(ctx)
@@ -294,6 +310,15 @@ func resolveOrg(ctx context.Context) (string, error) {
 	org, err := prompt.Org(ctx)
 	if err != nil {
 		if prompt.IsNonInteractive(err) {
+			// A command that acts on a sprite, run where nothing names one,
+			// is missing the sprite as much as the organization. Saying only
+			// the organization is missing sends people looking for an org
+			// when what they forgot is 'fly sprites use'.
+			if nothingNamesSprite(ctx) {
+				return "", flyerr.WithSuggestion(errNoSprite,
+					"Pass --sprite and --org, or run 'fly sprites use <sprite> --org <org>' to set both for this directory.")
+			}
+
 			return "", flyerr.WithSuggestion(
 				errors.New("no organization specified"),
 				"Pass --org, or run 'fly sprites use <sprite> --org <org>' to set one for this directory.",
@@ -427,7 +452,16 @@ func resolveToken(ctx context.Context, apiURL, org string) (token string, cached
 
 	token, err = createToken(ctx, toks.Flaps(), org, apiURL)
 	if err != nil {
-		return "", false, fmt.Errorf("failed to get a Sprites token for organization %s: %w", org, err)
+		err = fmt.Errorf("failed to get a Sprites token for organization %s: %w", org, err)
+
+		// The API answers 401 both for an organization the login isn't a
+		// member of, usually a mistyped slug, and for an expired login.
+		if isUnauthorized(err) {
+			err = flyerr.WithSuggestion(err, fmt.Sprintf(
+				"Check that %s is one of your organizations with 'fly orgs list'. If it is, run 'fly auth login' to refresh your login.", org))
+		}
+
+		return "", false, err
 	}
 
 	if !saved {
@@ -445,6 +479,22 @@ func resolveToken(ctx context.Context, apiURL, org string) (token string, cached
 	}
 
 	return token, false, nil
+}
+
+// badAccessTokenError explains an --access-token value that holds no Fly.io
+// token. -t is its shorthand, so 'fly sprites exec -t -- sh', written by
+// someone expecting docker's -t for a terminal, passes "--" as the token. A
+// value that looks like a flag is almost always that.
+func badAccessTokenError(given string) error {
+	err := errors.New("the token passed with --access-token (-t) is not a Fly.io token")
+
+	if strings.HasPrefix(given, "-") {
+		return flyerr.WithSuggestion(err, fmt.Sprintf(
+			"-t is short for --access-token, so it took %q as the token. For a terminal, use --tty.", given))
+	}
+
+	return flyerr.WithSuggestion(err,
+		"Pass a token from 'fly tokens create', or leave out --access-token to use your login.")
 }
 
 // hasExternalFlyToken reports whether the Fly.io token for this run was
@@ -558,6 +608,20 @@ func (t *sessionTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 
 // errNoSprite is returned when nothing names the sprite to act on.
 var errNoSprite = errors.New("no sprite specified")
+
+// nothingNamesSprite reports whether the command acts on a sprite (it takes
+// --sprite, which org-level commands like list don't) but was given neither
+// --sprite nor any argument that could be a sprite name. Arguments aren't
+// always sprite names (exec's are the remote command), so any argument at all
+// counts as possibly naming one.
+func nothingNamesSprite(ctx context.Context) bool {
+	fs := flag.FromContext(ctx)
+	if fs == nil || fs.Lookup(spriteFlagName) == nil {
+		return false
+	}
+
+	return flag.GetString(ctx, spriteFlagName) == "" && len(flag.Args(ctx)) == 0
+}
 
 // argOrFlagSprite returns the sprite named by arg, a command's optional
 // positional sprite name, or else by the --sprite flag. Naming two different
@@ -681,7 +745,7 @@ func (s *session) selectSprite(ctx context.Context) (string, error) {
 
 	result, err := s.Client.ListAllSpritesResult(ctx, "", nil)
 	if err != nil {
-		return "", fmt.Errorf("failed to list sprites: %w", err)
+		return "", err
 	}
 
 	if len(result.Sprites) == 0 {

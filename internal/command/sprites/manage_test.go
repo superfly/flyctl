@@ -34,6 +34,7 @@ func TestCommandTree(t *testing.T) {
 	assert.Contains(t, root.Aliases, "sprite")
 
 	// Every command says what it does, and every leaf takes the shared flags.
+	// list acts on an organization, so it alone doesn't take --sprite.
 	var walk func(cmd *cobra.Command)
 	walk = func(cmd *cobra.Command) {
 		assert.NotEmpty(t, cmd.Short, cmd.CommandPath())
@@ -41,7 +42,12 @@ func TestCommandTree(t *testing.T) {
 
 		if cmd.Runnable() {
 			assert.NotNil(t, cmd.Flags().Lookup("org"), cmd.CommandPath())
-			assert.NotNil(t, cmd.Flags().Lookup("sprite"), cmd.CommandPath())
+
+			if cmd.CommandPath() == "sprites list" {
+				assert.Nil(t, cmd.Flags().Lookup("sprite"), cmd.CommandPath())
+			} else {
+				assert.NotNil(t, cmd.Flags().Lookup("sprite"), cmd.CommandPath())
+			}
 		}
 
 		for _, child := range cmd.Commands() {

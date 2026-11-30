@@ -31,7 +31,7 @@ sprite name per line, for use in scripts. Use --json for full details.
 `
 	)
 
-	cmd := newCommand("list [flags]", short, long, runList)
+	cmd := newOrgCommand("list [flags]", short, long, runList)
 	cmd.Args = cobra.NoArgs
 	cmd.Aliases = []string{"ls"}
 	cmd.Example = `  fly sprites list
@@ -127,9 +127,10 @@ func runList(ctx context.Context, s *session) error {
 		return watchList(ctx, s, prefix)
 	}
 
+	// The SDK's errors already say "failed to list sprites".
 	result, err := s.Client.ListAllSpritesResult(ctx, prefix, nil)
 	if err != nil {
-		return fmt.Errorf("failed to list sprites: %w", err)
+		return err
 	}
 
 	switch {
@@ -141,6 +142,13 @@ func runList(ctx context.Context, s *session) error {
 
 		return writeJSON(io.Out, out)
 	case !io.IsStdoutTTY():
+		// Piped output is one name per line, so an empty listing writes
+		// nothing to stdout. Say so on stderr, or a person running this
+		// through a pager can't tell it from a hang or a failure.
+		if len(result.Sprites) == 0 {
+			fmt.Fprintln(io.ErrOut, emptyListMessage(s, prefix))
+		}
+
 		for _, sprite := range result.Sprites {
 			fmt.Fprintln(io.Out, sprite.Name())
 		}
@@ -153,11 +161,7 @@ func runList(ctx context.Context, s *session) error {
 
 func renderList(io *iostreams.IOStreams, s *session, result *sprites.ListResult, prefix string) error {
 	if len(result.Sprites) == 0 {
-		if prefix != "" {
-			fmt.Fprintf(io.Out, "No sprites found with prefix '%s' in organization %s\n", prefix, s.orgDisplay())
-		} else {
-			fmt.Fprintf(io.Out, "No sprites found in organization %s\n", s.orgDisplay())
-		}
+		fmt.Fprintln(io.Out, emptyListMessage(s, prefix))
 
 		return nil
 	}
@@ -185,6 +189,14 @@ func renderList(io *iostreams.IOStreams, s *session, result *sprites.ListResult,
 	}
 
 	return render.Table(io.Out, "", rows, "Name", "Status", "URL", "Created", "Last Running")
+}
+
+func emptyListMessage(s *session, prefix string) string {
+	if prefix != "" {
+		return fmt.Sprintf("No sprites found with prefix '%s' in organization %s", prefix, s.orgDisplay())
+	}
+
+	return "No sprites found in organization " + s.orgDisplay()
 }
 
 // listSummary reports how many sprites are in each state against the
@@ -230,7 +242,7 @@ func watchList(ctx context.Context, s *session, prefix string) error {
 				return nil
 			}
 
-			return fmt.Errorf("failed to list sprites: %w", err)
+			return err
 		}
 
 		// Redraw in place on a terminal. Anywhere else, such as a pipe to
