@@ -266,6 +266,42 @@ func TestInspectReadsCredentialsFromEntry(t *testing.T) {
 	require.NotContains(t, entry, "password")
 }
 
+// fly mcp proxy accepts -u/-p and --flag=value, so an entry written that way
+// (by hand, or by another tool) must give fly mcp inspect the same credentials.
+func TestInspectReadsCredentialsInAnyFlagForm(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("npx is faked with a shell script")
+	}
+
+	cases := map[string][]string{
+		"shorthand":         {"-u", "bob", "-p", "s3cret"},
+		"long with equals":  {"--user=bob", "--password=s3cret"},
+		"short with equals": {"-u=bob", "-p=s3cret"},
+		"short attached":    {"-ubob", "-ps3cret"},
+	}
+
+	for name, credentials := range cases {
+		t.Run(name, func(t *testing.T) {
+			bin := t.TempDir()
+			out := filepath.Join(bin, "args")
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "npx"), fmt.Appendf(nil, "#!/bin/sh\nprintf '%%s\\n' \"$@\" > '%s'\n", out), 0o755))
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			ctx := testCommand(t, NewInspect(), "--zed", "--server", "my-mcp")
+			writeServers(t, zedPath(t), "context_servers", map[string][]string{
+				"my-mcp": append([]string{"mcp", "proxy", "--url", "https://my-mcp.fly.dev"}, credentials...),
+			})
+
+			require.NoError(t, runInspect(ctx))
+			data, err := os.ReadFile(out)
+			require.NoError(t, err)
+			args := strings.Split(string(data), "\n")
+			require.Equal(t, "bob", argAfter(args, "--user"))
+			require.Equal(t, "s3cret", argAfter(args, "--password"))
+		})
+	}
+}
+
 func pushImage(t *testing.T, config v1.Config) string {
 	t.Helper()
 

@@ -175,18 +175,30 @@ func runProxy(ctx context.Context) error {
 
 // entryArg returns the value of a flag in the args of an MCP client
 // configuration entry. The user and password are read this way rather than in
-// configExtract, whose result `fly mcp list` prints.
-func entryArg(entry map[string]any, name string) string {
+// configExtract, whose result `fly mcp list` prints. It accepts every form
+// `fly mcp proxy` does: --name value, --name=value, -s value, -s=value and
+// -svalue. As with flag parsing, the last occurrence wins.
+func entryArg(entry map[string]any, name, shorthand string) string {
 	args, _ := entry["args"].([]any)
-	for i, arg := range args {
-		if arg == name && i+1 < len(args) {
-			value, _ := args[i+1].(string)
+	long, short := "--"+name, "-"+shorthand
 
-			return value
+	var value string
+	for i := 0; i < len(args); i++ {
+		arg, _ := args[i].(string)
+		switch {
+		case arg == long || arg == short:
+			if i+1 < len(args) {
+				i++
+				value, _ = args[i].(string)
+			}
+		case strings.HasPrefix(arg, long+"="):
+			value = strings.TrimPrefix(arg, long+"=")
+		case strings.HasPrefix(arg, short) && !strings.HasPrefix(arg, "--"):
+			value = strings.TrimPrefix(strings.TrimPrefix(arg, short), "=")
 		}
 	}
 
-	return ""
+	return value
 }
 
 func runInspect(ctx context.Context) error {
@@ -210,10 +222,10 @@ func runInspect(ctx context.Context) error {
 			proxyInfo.BearerToken, _ = mcpConfig["bearer-token"].(string)
 		}
 		if proxyInfo.User == "" {
-			proxyInfo.User = entryArg(mcpConfig, "--user")
+			proxyInfo.User = entryArg(mcpConfig, "user", "u")
 		}
 		if proxyInfo.Password == "" {
-			proxyInfo.Password = entryArg(mcpConfig, "--password")
+			proxyInfo.Password = entryArg(mcpConfig, "password", "p")
 		}
 	} else if len(configPaths) > 1 {
 		return fmt.Errorf("multiple MCP client configuration files specified. Please specify at most one")
