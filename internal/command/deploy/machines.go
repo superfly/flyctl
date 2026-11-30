@@ -541,7 +541,7 @@ func (md *machineDeployment) validateNoDetachedBluegreenMachines(activeMachines 
 }
 
 func (md *machineDeployment) setVolumes(ctx context.Context) error {
-	if len(md.appConfig.Mounts) == 0 {
+	if md.restartOnly || len(md.appConfig.Mounts) == 0 {
 		return nil
 	}
 
@@ -587,6 +587,11 @@ func consumeAvailableVolumeCount(counts map[string]map[string]int, name, region 
 }
 
 func (md *machineDeployment) validateVolumeConfig(ctx context.Context) error {
+	// Restarts reuse each Machine's existing mounts.
+	if md.restartOnly {
+		return nil
+	}
+
 	machineGroups := lo.GroupBy(
 		lo.Map(md.machineSet.GetMachines(), func(lm machine.LeasableMachine, _ int) *fly.Machine {
 			return lm.Machine()
