@@ -124,11 +124,14 @@ func TestPruneInvalidPeers(t *testing.T) {
 
 	t.Run("keeps a peer registered during validation", func(t *testing.T) {
 		ctx := setup(t, wg.States{"old": peer("fdaa:0:1::100")})
+		lock := flock.New(filepath.Join(flyctl.ConfigDir(), "flyctl.config.lock"))
 		client := &mock.Client{ValidateWireGuardPeersFunc: func(_ context.Context, ips []string) ([]string, error) {
 			require.Equal(t, []string{"fdaa:0:1::100"}, ips)
 			replacement := peer(ips[0])
 			replacement.LocalPublic = "replacement-key"
 			require.NoError(t, setWireGuardStateForOrg(ctx, "old", "", replacement))
+			require.NoError(t, lock.RLock())
+			t.Cleanup(func() { require.NoError(t, lock.Unlock()) })
 			return ips, nil
 		}}
 		require.NoError(t, PruneInvalidPeers(ctx, client))

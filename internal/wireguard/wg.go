@@ -254,6 +254,7 @@ func PruneInvalidPeers(ctx context.Context, apiClient WebClient) error {
 		return err
 	}
 
+	before := len(peers)
 	for _, invalidPeerIP := range invalidPeerIPs {
 		for orgSlug, peer := range validated {
 			if peer.Peer.Peerip != invalidPeerIP {
@@ -265,6 +266,10 @@ func PruneInvalidPeers(ctx context.Context, apiClient WebClient) error {
 				delete(peers, orgSlug)
 			}
 		}
+	}
+
+	if len(peers) == before && !peerSavePending {
+		return nil
 	}
 
 	// Keep rejected peers visible to the next validation if saving fails.
