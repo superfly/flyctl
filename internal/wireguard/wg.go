@@ -166,8 +166,7 @@ func getWireGuardStateForOrg(orgSlug string, network string) (*wg.WireGuardState
 	return states[sk], nil
 }
 
-func setWireGuardState(ctx context.Context, s wg.States) error {
-	viper.Set(flyctl.ConfigWireGuardState, s)
+func saveWireGuardState(ctx context.Context, s wg.States) error {
 	configPath := state.ConfigFile(ctx)
 	if err := config.SetWireGuardState(configPath, s); err != nil {
 		return errors.Wrap(err, "error saving config file")
@@ -189,7 +188,8 @@ func setWireGuardStateForOrg(ctx context.Context, orgSlug, network string, s *wg
 
 	states[sk] = s
 
-	return setWireGuardState(ctx, states)
+	viper.Set(flyctl.ConfigWireGuardState, states)
+	return saveWireGuardState(ctx, states)
 }
 
 // InvalidPeers returns the IPs of the saved peers web no longer knows. It
@@ -234,5 +234,10 @@ func PruneInvalidPeers(ctx context.Context, apiClient WebClient) error {
 		}
 	}
 
-	return setWireGuardState(ctx, state)
+	// Keep rejected peers visible to the next validation if saving fails.
+	if err := saveWireGuardState(ctx, state); err != nil {
+		return err
+	}
+	viper.Set(flyctl.ConfigWireGuardState, state)
+	return nil
 }

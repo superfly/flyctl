@@ -2,12 +2,16 @@ package wireguard
 
 import (
 	"context"
+	"path/filepath"
+	"slices"
 	"testing"
 
+	"github.com/gofrs/flock"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/flyctl"
+	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/state"
 	"github.com/superfly/flyctl/wg"
@@ -119,6 +123,34 @@ func TestPruneInvalidPeers(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, left, 1)
 		require.Contains(t, left, "org-a")
+	})
+
+	t.Run("retries a failed save in the same process", func(t *testing.T) {
+		const rejected = "fdaa:0:2::100"
+		states := wg.States{"good": peer("fdaa:0:1::100"), "bad": peer(rejected)}
+		ctx := setup(t, states)
+		require.NoError(t, config.SetWireGuardState(state.ConfigFile(ctx), states))
+		client := &mock.Client{ValidateWireGuardPeersFunc: func(_ context.Context, ips []string) ([]string, error) {
+			if slices.Contains(ips, rejected) {
+				return []string{rejected}, nil
+			}
+			return nil, nil
+		}}
+
+		lock := flock.New(filepath.Join(flyctl.ConfigDir(), "flyctl.config.lock"))
+		require.NoError(t, lock.RLock())
+		err := PruneInvalidPeers(ctx, client)
+		require.NoError(t, lock.Unlock())
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+
+		require.NoError(t, PruneInvalidPeers(ctx, client))
+		viper.Reset()
+		viper.SetConfigFile(state.ConfigFile(ctx))
+		require.NoError(t, viper.ReadInConfig())
+		left, err := GetWireGuardState()
+		require.NoError(t, err)
+		require.Len(t, left, 1)
+		require.Contains(t, left, "good")
 	})
 
 	t.Run("InvalidPeers reports them and leaves the saved state alone", func(t *testing.T) {
