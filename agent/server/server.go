@@ -172,13 +172,9 @@ type server struct {
 	tokenModeFlag func(ctx context.Context, userID int) (bool, error)
 	flagClients   flagClients
 
-	// peerValidation schedules the calls to web that validate the agent's
-	// peers, and validatePeersNow wakes clean for one asked for ahead of
-	// schedule. See peer_validation.go.
 	peerValidation   peerValidationSchedule
 	validatePeersNow chan struct{}
-	// pruneInvalidPeers makes that call; nil selects
-	// wireguard.PruneInvalidPeers. Tests inject a stub.
+	// pruneInvalidPeers is a test stub; nil selects wireguard.PruneInvalidPeers.
 	pruneInvalidPeers func(ctx context.Context) error
 }
 
@@ -554,8 +550,7 @@ func (s *server) probeTunnel(ctx context.Context, slug, network string) (err err
 	var results []net.IP
 	switch results, err = tunnel.LookupAAAA(ctx, "_api.internal"); {
 	case err != nil:
-		// The peer may be one that web removed. Token-gateway tunnels have no
-		// peer registered with web.
+		// the peer may have been removed on web
 		if !tunnel.Ephemeral() {
 			s.requestPeerValidation()
 		}
@@ -615,9 +610,6 @@ func (s *server) validateTunnelsUnlocked() error {
 	return nil
 }
 
-// clean closes the tunnels whose peer is gone from the agent's WireGuard
-// state, every tunnelCheckInterval. Less often, when peerValidation says so,
-// it first asks web which peers still exist.
 func (s *server) clean(ctx context.Context) {
 	ticker := time.NewTicker(tunnelCheckInterval)
 	defer ticker.Stop()

@@ -51,9 +51,6 @@ func TestPeerValidationSchedule(t *testing.T) {
 		require.True(t, s.due(start.Add(peerValidationInterval+minute)))
 	})
 
-	// time.Now carries a monotonic reading, and that clock stops while a
-	// laptop sleeps. Comparing with it would leave peers that expired over a
-	// long sleep in place for the rest of the interval after waking.
 	t.Run("keeps wall-clock time, so time asleep counts", func(t *testing.T) {
 		now := time.Now()
 		require.Contains(t, now.String(), " m=")
@@ -102,8 +99,6 @@ func TestPeerValidationJitter(t *testing.T) {
 	}
 }
 
-// A request for a validation must never block its caller, the session that
-// just failed a probe, even on a server nothing is listening on.
 func TestRequestPeerValidationDoesNotBlock(t *testing.T) {
 	s := &server{}
 	s.peerValidation.done(time.Now(), nil)
@@ -114,13 +109,11 @@ func TestRequestPeerValidationDoesNotBlock(t *testing.T) {
 	require.True(t, s.peerValidation.due(time.Now().Add(peerValidationMinGap)))
 }
 
-// The peer of a tunnel that doesn't answer may be one that web removed, and
-// only the agent's own validation finds that out.
 func TestFailedProbeAsksForPeerValidation(t *testing.T) {
 	newServer := func() *server {
 		return &server{
 			Options: Options{Logger: log.New(io.Discard, "", 0)},
-			// A tunnel with no device behind it fails every lookup.
+			// a tunnel with no device fails every lookup
 			tunnels:          map[tunnelKey]*wg.Tunnel{{orgSlug: "acme"}: heldTunnel("interactive-test", "fdaa::a")},
 			validatePeersNow: make(chan struct{}, 1),
 		}
@@ -159,10 +152,9 @@ func TestFailedProbeAsksForPeerValidation(t *testing.T) {
 	})
 }
 
-// runClean runs the agent's clean loop in the current synctest bubble for d
-// and returns when web was asked to validate peers, since the start. Each
-// validation gets the next error in errs, or nil once they run out. during
-// runs alongside the loop.
+// runClean runs the clean loop for d in the current synctest bubble and
+// returns when peers were validated, since the start. Each validation gets
+// the next error in errs.
 func runClean(t *testing.T, tokenMode bool, d time.Duration, errs []error, during func(s *server)) []time.Duration {
 	t.Helper()
 
@@ -176,8 +168,7 @@ func runClean(t *testing.T, tokenMode bool, d time.Duration, errs []error, durin
 		validatePeersNow: make(chan struct{}, 1),
 		pruneInvalidPeers: func(context.Context) error {
 			validations = append(validations, time.Since(start))
-			// A real validation is a round trip to web.
-			time.Sleep(300 * time.Millisecond)
+			time.Sleep(300 * time.Millisecond) // a round trip to web
 			if len(errs) == 0 {
 				return nil
 			}
@@ -206,12 +197,10 @@ func runClean(t *testing.T, tokenMode bool, d time.Duration, errs []error, durin
 
 func TestCleanValidatesPeers(t *testing.T) {
 	const (
-		minute = time.Minute
-		// halfTick lets a run end between two ticks.
+		minute   = time.Minute
 		halfTick = tunnelCheckInterval / 2
 	)
 
-	// clean reads the agent's WireGuard state, which lives in viper.
 	viper.Reset()
 	t.Cleanup(viper.Reset)
 
@@ -243,10 +232,6 @@ func TestCleanValidatesPeers(t *testing.T) {
 		})
 	})
 
-	// A tunnel that fails a probe asks for a validation, in case web removed
-	// its peer. The first request is served right away. The ones that follow
-	// wait until two minutes after that validation, so a tunnel that keeps
-	// failing costs web no more than every agent used to.
 	t.Run("right away when asked, at most once every two minutes", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			validations := runClean(t, false, 44*minute+halfTick, nil, func(s *server) {
@@ -260,11 +245,8 @@ func TestCleanValidatesPeers(t *testing.T) {
 
 			require.Equal(t, []time.Duration{
 				2 * minute,
-				// asked for at 10:30
-				10*minute + 30*time.Second,
-				// asked for at 10:50 and 11:00: the first tick two minutes after the last one
-				14 * minute,
-				// and the schedule carries on from there
+				10*minute + 30*time.Second, // asked for at 10:30
+				14 * minute,                // asked for at 10:50 and 11:00
 				44 * minute,
 			}, validations)
 		})

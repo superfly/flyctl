@@ -69,8 +69,6 @@ func TestPruneInvalidPeers(t *testing.T) {
 		return &wg.WireGuardState{Org: "org", Name: "interactive-test", Region: "iad", Peer: fly.CreatedWireGuardPeer{Peerip: ip}}
 	}
 
-	// An agent with no peers has nothing to validate, and used to ask web
-	// about an empty list on every pass.
 	for name, states := range map[string]wg.States{"no state": nil, "empty state": {}} {
 		t.Run("asks nothing with "+name, func(t *testing.T) {
 			ctx := setup(t, states)
