@@ -87,6 +87,19 @@ func TestPruneInvalidPeers(t *testing.T) {
 		})
 	}
 
+	t.Run("leaves config alone when all saved peers are valid", func(t *testing.T) {
+		ctx := setup(t, wg.States{"org-a": peer("fdaa:0:1::100")})
+		var asked []string
+		client := &mock.Client{ValidateWireGuardPeersFunc: func(_ context.Context, peerIPs []string) ([]string, error) {
+			asked = peerIPs
+			return nil, nil
+		}}
+
+		require.NoError(t, PruneInvalidPeers(ctx, client))
+		require.Equal(t, []string{"fdaa:0:1::100"}, asked)
+		require.NoFileExists(t, state.ConfigFile(ctx))
+	})
+
 	t.Run("drops the peers web no longer knows", func(t *testing.T) {
 		ctx := setup(t, wg.States{"org-a": peer("fdaa:0:1::100"), "org-b": peer("fdaa:0:2::100")})
 		var asked []string
@@ -99,6 +112,9 @@ func TestPruneInvalidPeers(t *testing.T) {
 		require.NoError(t, PruneInvalidPeers(ctx, client))
 
 		require.ElementsMatch(t, []string{"fdaa:0:1::100", "fdaa:0:2::100"}, asked)
+		viper.Reset()
+		viper.SetConfigFile(state.ConfigFile(ctx))
+		require.NoError(t, viper.ReadInConfig())
 		left, err := GetWireGuardState()
 		require.NoError(t, err)
 		require.Len(t, left, 1)

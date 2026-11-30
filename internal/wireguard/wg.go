@@ -221,7 +221,7 @@ func invalidPeers(ctx context.Context, apiClient WebClient) (wg.States, []string
 
 func PruneInvalidPeers(ctx context.Context, apiClient WebClient) error {
 	state, invalidPeerIPs, err := invalidPeers(ctx, apiClient)
-	if err != nil || state == nil {
+	if err != nil || len(invalidPeerIPs) == 0 {
 		return err
 	}
 
