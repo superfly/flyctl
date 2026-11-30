@@ -117,14 +117,41 @@ type runner func(ctx context.Context, s *session) error
 // newCommand builds a sprites subcommand that takes the shared --org and
 // --sprite flags and runs with a session.
 func newCommand(usage, short, long string, fn runner) *cobra.Command {
-	cmd := command.New(usage, short, long, withSession(fn), requireSession)
+	cmd := newBaseCommand(usage, short, long, fn)
 
 	flag.Add(cmd,
-		flag.Org(),
 		flag.String{
 			Name:        spriteFlagName,
 			Shorthand:   "s",
 			Description: "The target sprite. Defaults to the one set with 'fly sprites use'",
+		},
+	)
+
+	return cmd
+}
+
+// newBaseCommand builds a sprites subcommand that takes --org and runs with a
+// session. newCommand and newOrgCommand add how it takes --sprite.
+func newBaseCommand(usage, short, long string, fn runner) *cobra.Command {
+	cmd := command.New(usage, short, long, withSession(fn), requireSession)
+
+	flag.Add(cmd, flag.Org())
+
+	return cmd
+}
+
+// newOrgCommand builds a sprites subcommand that acts on an organization
+// rather than one sprite. It takes --org. --sprite is accepted, so scripts
+// that pass it to every sprites command keep working, but hidden and ignored.
+func newOrgCommand(usage, short, long string, fn runner) *cobra.Command {
+	cmd := newBaseCommand(usage, short, long, fn)
+
+	flag.Add(cmd,
+		flag.String{
+			Name:        spriteFlagName,
+			Shorthand:   "s",
+			Description: "Ignored: this command covers the whole organization",
+			Hidden:      true,
 		},
 	)
 
@@ -136,6 +163,17 @@ func newCommand(usage, short, long string, fn runner) *cobra.Command {
 func requireSession(ctx context.Context) (context.Context, error) {
 	if os.Getenv(tokenEnv) != "" {
 		return ctx, nil
+	}
+
+	// Check --access-token before any sprites API call sees it. The Sprites
+	// API, or the org lookup before it, would only answer with a 401 that
+	// says nothing about the flag. flyctl's own startup may already have
+	// used it, for example to check a fly.toml app's host issues.
+	if given := flag.GetString(ctx, flagnames.AccessToken); given != "" &&
+		len(tokens.Parse(given).GetMacaroonTokens()) == 0 {
+		hasTTY := flag.FromContext(ctx).Lookup("tty") != nil
+
+		return ctx, badAccessTokenError(given, hasTTY)
 	}
 
 	return command.RequireSession(ctx)
@@ -294,6 +332,15 @@ func resolveOrg(ctx context.Context) (string, error) {
 	org, err := prompt.Org(ctx)
 	if err != nil {
 		if prompt.IsNonInteractive(err) {
+			// A command that acts on a sprite, run where nothing names one,
+			// is missing the sprite as much as the organization. Saying only
+			// the organization is missing sends people looking for an org
+			// when what they forgot is 'fly sprites use'.
+			if nothingNamesSprite(ctx) {
+				return "", flyerr.WithSuggestion(errNoSprite,
+					"Pass --sprite and --org, or run 'fly sprites use <sprite> --org <org>' to set both for this directory.")
+			}
+
 			return "", flyerr.WithSuggestion(
 				errors.New("no organization specified"),
 				"Pass --org, or run 'fly sprites use <sprite> --org <org>' to set one for this directory.",
@@ -427,7 +474,24 @@ func resolveToken(ctx context.Context, apiURL, org string) (token string, cached
 
 	token, err = createToken(ctx, toks.Flaps(), org, apiURL)
 	if err != nil {
-		return "", false, fmt.Errorf("failed to get a Sprites token for organization %s: %w", org, err)
+		err = fmt.Errorf("failed to get a Sprites token for organization %s: %w", org, err)
+
+		// The API answers 401 both for an organization the token can't
+		// reach, usually a mistyped slug, and for an expired token. Logging
+		// in only helps when the saved login is the token in use.
+		if isUnauthorized(err) {
+			advice := fmt.Sprintf("Check that %s is one of your organizations with 'fly orgs list'.", org)
+			if saved {
+				advice += " If it is, run 'fly auth login' to refresh your login."
+			} else {
+				advice += " If it is, check that the token passed with --access-token, " +
+					config.APITokenEnvKey + " or " + config.AccessTokenEnvKey + " can reach it and hasn't expired."
+			}
+
+			err = flyerr.WithSuggestion(err, advice)
+		}
+
+		return "", false, err
 	}
 
 	if !saved {
@@ -445,6 +509,60 @@ func resolveToken(ctx context.Context, apiURL, org string) (token string, cached
 	}
 
 	return token, false, nil
+}
+
+// badAccessTokenError explains an --access-token value with no macaroon in
+// it, which sprites commands can't mint a Sprites token from.
+//
+// The value may be a real token that isn't a macaroon (a fo1_ user token or a
+// legacy personal token), so the error says only that sprites can't use it.
+// More often it is a mistake: -t is --access-token's shorthand, so 'fly
+// sprites exec -t bash' or '-t -- bash', written by someone expecting
+// docker's -t, passes "bash" or "--" as the token. exec stops parsing flags
+// at its first argument, so the value can be anything.
+//
+// The value is echoed back only when it can't be a credential, since a real
+// token in an error would end up in logs: see couldBeCredential.
+func badAccessTokenError(given string, hasTTY bool) error {
+	err := errors.New("the token passed with --access-token (-t) can't be used by sprites commands")
+
+	if strings.HasPrefix(given, "fo1_") {
+		return flyerr.WithSuggestion(err,
+			"It's a user token, and sprites commands need a macaroon token: pass one from 'fly tokens create', or leave out --access-token to use your 'fly auth login' login.")
+	}
+
+	// On a command with --tty, a value that can't be a credential is the
+	// docker-style mistake. Elsewhere only a swallowed flag is.
+	swallowed := !couldBeCredential(given) && (hasTTY || strings.HasPrefix(given, "-"))
+
+	switch {
+	case swallowed:
+		hint := fmt.Sprintf("-t is short for --access-token, so it took %q as the token.", given)
+		if hasTTY {
+			hint += " For a terminal, use --tty."
+		}
+
+		return flyerr.WithSuggestion(err, hint)
+	case hasTTY:
+		return flyerr.WithSuggestion(err,
+			"-t is short for --access-token. For a terminal, use --tty. Otherwise pass a token from 'fly tokens create', or leave out --access-token to use your login.")
+	default:
+		return flyerr.WithSuggestion(err,
+			"Pass a token from 'fly tokens create', or leave out --access-token to use your login.")
+	}
+}
+
+// maxEchoedTokenLen is the longest --access-token value that error messages
+// repeat. Commands and words that -t swallows by mistake ("bash", "i",
+// "/bin/sh") are short. Fly.io tokens, including legacy personal ones, are
+// far longer.
+const maxEchoedTokenLen = 16
+
+// couldBeCredential reports whether an --access-token value might be a real
+// secret, and so must not be repeated in output. A value starting with "-"
+// is a flag -t swallowed.
+func couldBeCredential(given string) bool {
+	return !strings.HasPrefix(given, "-") && len(given) > maxEchoedTokenLen
 }
 
 // hasExternalFlyToken reports whether the Fly.io token for this run was
@@ -558,6 +676,35 @@ func (t *sessionTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 
 // errNoSprite is returned when nothing names the sprite to act on.
 var errNoSprite = errors.New("no sprite specified")
+
+// nothingNamesSprite reports whether the command acts on a sprite but was
+// given nothing that names one: no --sprite, no argument and no .sprite file
+// naming a sprite. Commands that act on an organization, like list, take no
+// visible --sprite. Arguments aren't always sprite names
+// (exec's are the remote command), so any argument at all counts as possibly
+// naming one.
+func nothingNamesSprite(ctx context.Context) bool {
+	fs := flag.FromContext(ctx)
+	if fs == nil {
+		return false
+	}
+
+	if f := fs.Lookup(spriteFlagName); f == nil || f.Hidden {
+		return false
+	}
+
+	if flag.GetString(ctx, spriteFlagName) != "" || len(flag.Args(ctx)) > 0 {
+		return false
+	}
+
+	// A .sprite file may name a sprite without an organization, which is
+	// what's missing then. A file that can't be read was reported earlier.
+	if sf, _, err := readSpriteFile(state.WorkingDirectory(ctx)); err == nil && sf != nil && sf.Sprite != "" {
+		return false
+	}
+
+	return true
+}
 
 // argOrFlagSprite returns the sprite named by arg, a command's optional
 // positional sprite name, or else by the --sprite flag. Naming two different
@@ -681,7 +828,7 @@ func (s *session) selectSprite(ctx context.Context) (string, error) {
 
 	result, err := s.Client.ListAllSpritesResult(ctx, "", nil)
 	if err != nil {
-		return "", fmt.Errorf("failed to list sprites: %w", err)
+		return "", listError(err)
 	}
 
 	if len(result.Sprites) == 0 {
