@@ -145,12 +145,6 @@ skip those.`
 			Description: "Path to a manifest file for Launch ('-' reads from stdin)",
 			Hidden:      true,
 		},
-		// legacy launch flags (deprecated)
-		flag.Bool{
-			Name:        "legacy",
-			Description: "Use the legacy CLI interface (deprecated)",
-			Hidden:      true,
-		},
 		flag.Bool{
 			Name:        "reuse-app",
 			Description: "Continue even if app name clashes with an existent app",
@@ -724,8 +718,8 @@ func warnLegacyBehavior(ctx context.Context) error {
 	// that is different from the launch-into behavior of reuse-app, which basically just deployed.
 	if flag.IsSpecified(ctx, "reuse-app") {
 		return flyerr.GenericErr{
-			Err:     "the --reuse-app flag is no longer supported. you are likely looking for 'fly deploy'",
-			Suggest: "for now, you can use 'fly launch --legacy --reuse-app', but this will be removed in a future release",
+			Err:     "the --reuse-app flag is no longer supported",
+			Suggest: "To deploy an existing app, run 'fly deploy'.",
 		}
 	}
 

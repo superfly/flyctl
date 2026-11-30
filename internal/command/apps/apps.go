@@ -35,8 +35,6 @@ source code.`
 		newDestroy(),
 		newRestart(),
 		newMove(),
-		newResume(),
-		newSuspend(),
 		NewOpen(),
 		NewReleases(),
 		newErrors(),

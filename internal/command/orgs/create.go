@@ -33,14 +33,6 @@ organization.`
 	cmd := command.New(usage, short, long, runCreate,
 		command.RequireSession)
 
-	flag.Add(cmd,
-		flag.Bool{
-			Name:        "apps-v2-default-on",
-			Description: "Configure this org to use apps v2 by default for new apps (deprecated)",
-			Default:     false,
-			Hidden:      true,
-		},
-	)
 	cmd.Args = cobra.MaximumNArgs(1)
 
 	flag.Add(cmd, flag.JSONOutput())

@@ -22,7 +22,6 @@ import (
 	"github.com/superfly/flyctl/internal/command/config"
 	"github.com/superfly/flyctl/internal/command/console"
 	"github.com/superfly/flyctl/internal/command/consul"
-	"github.com/superfly/flyctl/internal/command/create"
 	"github.com/superfly/flyctl/internal/command/curl"
 	"github.com/superfly/flyctl/internal/command/dashboard"
 	"github.com/superfly/flyctl/internal/command/deploy"
@@ -32,10 +31,8 @@ import (
 	"github.com/superfly/flyctl/internal/command/doctor"
 	"github.com/superfly/flyctl/internal/command/extensions"
 	"github.com/superfly/flyctl/internal/command/feedback"
-	"github.com/superfly/flyctl/internal/command/history"
 	"github.com/superfly/flyctl/internal/command/image"
 	"github.com/superfly/flyctl/internal/command/incidents"
-	"github.com/superfly/flyctl/internal/command/info"
 	"github.com/superfly/flyctl/internal/command/ips"
 	"github.com/superfly/flyctl/internal/command/jobs"
 	"github.com/superfly/flyctl/internal/command/launch"
@@ -55,7 +52,6 @@ import (
 	"github.com/superfly/flyctl/internal/command/regions"
 	"github.com/superfly/flyctl/internal/command/registry"
 	"github.com/superfly/flyctl/internal/command/releases"
-	"github.com/superfly/flyctl/internal/command/resume"
 	"github.com/superfly/flyctl/internal/command/scale"
 	"github.com/superfly/flyctl/internal/command/secrets"
 	"github.com/superfly/flyctl/internal/command/services"
@@ -66,7 +62,6 @@ import (
 	"github.com/superfly/flyctl/internal/command/ssh"
 	"github.com/superfly/flyctl/internal/command/status"
 	"github.com/superfly/flyctl/internal/command/storage"
-	"github.com/superfly/flyctl/internal/command/suspend"
 	"github.com/superfly/flyctl/internal/command/synthetics"
 	"github.com/superfly/flyctl/internal/command/tokens"
 	tracecmd "github.com/superfly/flyctl/internal/command/trace"
@@ -133,7 +128,6 @@ matter.`
 		group(docs.New(), "more_help"),
 		group(releases.New(), "upkeep"),
 		group(deploy.New().Command, "deploy"),
-		group(history.New(), "upkeep"),
 		group(status.New(), "deploy"),
 		group(logs.New(), "upkeep"),
 		group(doctor.New(), "more_help"),
@@ -159,7 +153,6 @@ matter.`
 		group(registry.New(), "upkeep"),
 		group(checks.New(), "upkeep"),
 		group(launch.New(), "deploy"),
-		group(info.New(), "upkeep"),
 		jobs.New(),
 		group(services.New(), "upkeep"),
 		group(config.New(), "configuring"),
@@ -177,11 +170,8 @@ matter.`
 		synthetics.New(),
 		curl.New(),    // TODO: deprecate
 		open.New(),    // TODO: deprecate
-		create.New(),  // TODO: deprecate
 		destroy.New(), // TODO: deprecate
 		move.New(),    // TODO: deprecate
-		suspend.New(), // TODO: deprecate
-		resume.New(),  // TODO: deprecate
 
 		regions.New(), // TODO: deprecate
 	)

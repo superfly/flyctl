@@ -63,11 +63,6 @@ only the app name to the working directory, asking first if one exists
 			Name:        "network",
 			Description: "Name of the custom private network to create the app on. A network that doesn't exist yet is created.",
 		},
-		flag.Bool{
-			Name:        "machines",
-			Description: "Use the machines platform",
-			Hidden:      true,
-		},
 		flag.Yes(),
 		flag.Bool{
 			Name:        "save",

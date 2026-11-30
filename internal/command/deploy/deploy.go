@@ -88,12 +88,6 @@ var CommonFlags = flag.Set{
 		Default: DefaultLeaseTtl.String(),
 	},
 	flag.Bool{
-		Name:        "force-machines",
-		Description: "Use the Apps v2 platform built with Machines",
-		Default:     false,
-		Hidden:      true,
-	},
-	flag.Bool{
 		Name:        "ha",
 		Description: "Create spare machines that increases app availability",
 		Default:     true,
