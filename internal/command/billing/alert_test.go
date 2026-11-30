@@ -1,0 +1,213 @@
+package billing
+
+import (
+	"context"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+
+	"github.com/superfly/flyctl/internal/uiex"
+)
+
+func TestAlert(t *testing.T) {
+	h := harness{}
+	h.uiex.GetSpendAlertFunc = func(_ context.Context, slug string) (*uiex.SpendAlert, error) {
+		assert.Equal(t, "acme", slug)
+
+		return &uiex.SpendAlert{AmountCents: 5000, ApproachingCents: 4500, ApproachingReached: true}, nil
+	}
+
+	r := h.run(t, runAlert, "alert", "--org", "acme")
+	require.NoError(t, r.err)
+	assert.Equal(t, `Spend alert:  $50.00
+Emails:       at $45.00 (90%) and $50.00 of this month's invoice, after credits
+To:           acme's admins and billing email
+This month:   $45.00 reached, $50.00 not reached
+`, r.stdout)
+
+	r = h.run(t, runAlert, "alert", "--org", "acme", "--json")
+	require.NoError(t, r.err)
+	assert.JSONEq(t, `{"organization":"acme","spend_alert":{"amount_cents":5000,"approaching_cents":4500,"reached":false,"approaching_reached":true}}`, r.stdout)
+}
+
+func TestAlertNone(t *testing.T) {
+	h := harness{}
+
+	r := h.run(t, runAlert, "alert", "--org", "acme")
+	require.NoError(t, r.err)
+	assert.Equal(t, "acme has no spend alert. Set one: fly billing alert set <usd> -o acme\n", r.stdout)
+
+	r = h.run(t, runAlert, "alert", "--org", "acme", "--json")
+	require.NoError(t, r.err)
+	assert.JSONEq(t, `{"organization":"acme","spend_alert":null}`, r.stdout)
+}
+
+func TestAlertSet(t *testing.T) {
+	h := harness{}
+	h.uiex.SetSpendAlertFunc = func(_ context.Context, slug string, cents int) (*uiex.SpendAlert, error) {
+		assert.Equal(t, "acme", slug)
+		assert.Equal(t, 5000, cents)
+
+		return &uiex.SpendAlert{AmountCents: 5000, ApproachingCents: 4500}, nil
+	}
+
+	r := h.run(t, runAlertSet, "alert set", "50", "--org", "acme")
+	require.NoError(t, r.err)
+	assert.Contains(t, r.stdout, "Spend alert set to $50.00. We email acme's admins and billing email at $45.00 and at $50.00 of this month's invoice, after credits.\n")
+
+	r = h.run(t, runAlertSet, "alert set", "50", "--org", "acme", "--json")
+	require.NoError(t, r.err)
+	assert.Equal(t, 5000.0, decode(t, r.stdout)["spend_alert"].(map[string]any)["amount_cents"])
+}
+
+func TestAlertSetRefusesBadAmounts(t *testing.T) {
+	h := harness{}
+	h.uiex.SetSpendAlertFunc = func(context.Context, string, int) (*uiex.SpendAlert, error) {
+		t.Fatal("no request for a bad amount")
+
+		return nil, nil
+	}
+
+	for _, amount := range []string{"0", "1000001", "12.50", "fifty"} {
+		r := h.run(t, runAlertSet, "alert set", amount, "--org", "acme")
+		assert.EqualError(t, r.err, "the spend alert is a whole number of dollars from 1 to 1,000,000", amount)
+	}
+}
+
+func TestAlertSetShowsTheServersRefusal(t *testing.T) {
+	h := harness{}
+	h.uiex.SetSpendAlertFunc = func(context.Context, string, int) (*uiex.SpendAlert, error) {
+		return nil, &uiex.BillingError{StatusCode: 403, Message: "Only admins of acme can change its spend alert."}
+	}
+
+	r := h.run(t, runAlertSet, "alert set", "50", "--org", "acme")
+	assert.EqualError(t, r.err, "Only admins of acme can change its spend alert.")
+}
+
+func TestAlertClear(t *testing.T) {
+	cleared := false
+	h := harness{}
+	h.uiex.ClearSpendAlertFunc = func(_ context.Context, slug string) error {
+		assert.Equal(t, "acme", slug)
+		cleared = true
+
+		return nil
+	}
+
+	r := h.run(t, runAlertClear, "alert clear", "--org", "acme")
+	require.NoError(t, r.err)
+	assert.True(t, cleared)
+	assert.Equal(t, "Spend alert removed for acme.\n", r.stdout)
+
+	r = h.run(t, runAlertClear, "alert clear", "--org", "acme", "--json")
+	require.NoError(t, r.err)
+	assert.JSONEq(t, `{"organization":"acme","spend_alert":null}`, r.stdout)
+}
+
+func TestUsageByProduct(t *testing.T) {
+	h := harness{}
+	h.uiex.GetUpcomingInvoiceFunc = func(_ context.Context, slug string) (*uiex.UpcomingInvoice, error) {
+		assert.Equal(t, "acme", slug)
+
+		return &uiex.UpcomingInvoice{
+			Organization: "acme",
+			PeriodStart:  *at("2026-11-01T00:00:00Z"),
+			PeriodEnd:    *at("2026-12-01T00:00:00Z"),
+			LineItems: []uiex.InvoiceLineItem{
+				{Name: "Machines", Type: "usage", Quantity: ptr(1412.5), TotalCents: 283},
+				{Name: "Dedicated IPv4", Type: "usage", Quantity: ptr(1.0), TotalCents: 200},
+			},
+			UsageCents: 483, CreditUsedCents: 483, TotalCents: 0,
+		}, nil
+	}
+
+	r := h.run(t, runUsage, "usage", "--org", "acme")
+	require.NoError(t, r.err)
+	assert.Contains(t, r.stdout, "Period: Nov 1 to Dec 1, 2026 (so far)\n")
+	for _, want := range []string{"Machines", "1412.50", "$2.83", "Dedicated IPv4", "$2.00", "Usage", "$4.83", "Credit used", "-$4.83", "Invoice so far", "$0.00"} {
+		assert.Contains(t, r.stdout, want)
+	}
+
+	r = h.run(t, runUsage, "usage", "--org", "acme", "--json")
+	require.NoError(t, r.err)
+	got := decode(t, r.stdout)
+	assert.Equal(t, 483.0, got["credit_used_cents"])
+	assert.Len(t, got["line_items"], 2)
+}
+
+func TestUsageFlags(t *testing.T) {
+	h := harness{}
+
+	r := h.run(t, runUsage, "usage", "--org", "acme", "--from", "2026-11-01")
+	assert.EqualError(t, r.err, "--from and --to go with --by app; --by product shows this billing period")
+
+	r = h.run(t, runUsage, "usage", "--org", "acme", "--by", "region")
+	assert.EqualError(t, r.err, `--by is product or app, not "region"`)
+
+	r = h.run(t, runUsage, "usage", "--org", "acme", "--by", "app", "--from", "2026-10-01", "--to", "2026-11-30")
+	assert.EqualError(t, r.err, "--by app covers 35 days at most")
+
+	r = h.run(t, runUsage, "usage", "--org", "acme", "--by", "app", "--from", "2026-11-30", "--to", "2026-11-01")
+	assert.EqualError(t, r.err, "--to must not be before --from")
+
+	r = h.run(t, runUsage, "usage", "--org", "acme", "--by", "app", "--from", "Nov 1")
+	assert.EqualError(t, r.err, "--from must be a date like 2026-11-01")
+}
+
+func TestUsageByApp(t *testing.T) {
+	calls := 0
+	h := harness{}
+	h.uiex.GetBillingCostsFunc = func(_ context.Context, slug string, start, end time.Time) (*uiex.BillingCosts, time.Duration, error) {
+		calls++
+		assert.Equal(t, "acme", slug)
+		assert.Equal(t, "2026-11-01", start.Format(time.DateOnly))
+		assert.Equal(t, "2026-11-30", end.Format(time.DateOnly))
+
+		if calls == 1 {
+			return nil, time.Millisecond, nil
+		}
+
+		app := func(name string) *uiex.BillingCostApp { return &uiex.BillingCostApp{Name: name} }
+
+		return &uiex.BillingCosts{LineItems: []uiex.BillingCostItem{
+			{Name: "Machines", Total: 400.4, AppInfo: app("web")},
+			{Name: "Volumes", Total: 210, AppInfo: app("web")},
+			{Name: "Machines", Total: 288, AppInfo: app("worker")},
+			{Name: "IPv4", Total: 60},
+			{Name: "Nothing", Total: 0.2, AppInfo: app("idle")},
+		}}, 0, nil
+	}
+
+	r := h.run(t, runUsage, "usage", "--org", "acme", "--by", "app", "--from", "2026-11-01", "--to", "2026-11-30", "--json")
+	require.NoError(t, r.err)
+	assert.Equal(t, 2, calls)
+	assert.Contains(t, r.stderr, "Loading cost data…")
+	assert.JSONEq(t, `{
+		"organization": "acme", "from": "2026-11-01", "to": "2026-11-30",
+		"apps": [{"app":"web","total_cents":610},{"app":"worker","total_cents":288},{"app":"Other","total_cents":60}],
+		"total_cents": 959
+	}`, r.stdout)
+
+	calls = 0
+	r = h.run(t, runUsage, "usage", "--org", "acme", "--by", "app", "--from", "2026-11-01", "--to", "2026-11-30")
+	require.NoError(t, r.err)
+	assert.Contains(t, r.stdout, "Period: Nov 1 to Nov 30, 2026\n")
+	for _, want := range []string{"web", "$6.10", "worker", "$2.88", "Other", "$0.60", "Total", "$9.59"} {
+		assert.Contains(t, r.stdout, want)
+	}
+}
+
+func TestUsageByAppGivesUp(t *testing.T) {
+	defer func(d time.Duration) { costsWait = d }(costsWait)
+	costsWait = 0
+
+	h := harness{}
+	h.uiex.GetBillingCostsFunc = func(context.Context, string, time.Time, time.Time) (*uiex.BillingCosts, time.Duration, error) {
+		return nil, 5 * time.Second, nil
+	}
+
+	r := h.run(t, runUsage, "usage", "--org", "acme", "--by", "app")
+	assert.EqualError(t, r.err, "Fly.io is still gathering the cost data. Try again in a few minutes")
+}

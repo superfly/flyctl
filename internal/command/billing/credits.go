@@ -1,0 +1,290 @@
+package billing
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
+	"time"
+
+	"github.com/spf13/cobra"
+
+	"github.com/superfly/flyctl/gql"
+	"github.com/superfly/flyctl/internal/command"
+	"github.com/superfly/flyctl/internal/config"
+	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/prompt"
+	"github.com/superfly/flyctl/internal/render"
+	"github.com/superfly/flyctl/internal/uiex"
+	"github.com/superfly/flyctl/internal/uiexutil"
+	"github.com/superfly/flyctl/iostreams"
+)
+
+var linkAmounts = []int{5, 10, 25, 50, 100}
+
+const (
+	minCheckoutDollars = 5
+	maxCheckoutDollars = 1000
+)
+
+var creditWait = 60 * time.Second
+
+func newCredits() *cobra.Command {
+	const (
+		short = "Show the organization's credits"
+		long  = `Show each credit the organization can spend, with what is left and when it
+expires.`
+	)
+
+	cmd := command.New("credits", short, long, runCredits, command.RequireSession)
+	cmd.Args = cobra.NoArgs
+	flag.Add(cmd, flag.Org(), flag.JSONOutput())
+	cmd.AddCommand(newBuy())
+
+	return cmd
+}
+
+type creditsOutput struct {
+	Organization string               `json:"organization"`
+	TotalCents   int                  `json:"total_cents"`
+	Credits      []uiex.BillingCredit `json:"credits"`
+}
+
+func runCredits(ctx context.Context) error {
+	org, err := selectOrg(ctx)
+	if err != nil {
+		return err
+	}
+	if org.BilledByParent {
+		return errBilledByParent(org)
+	}
+
+	summary, err := uiexutil.ClientFromContext(ctx).GetBillingSummary(ctx, org.RawSlug)
+	if err != nil {
+		return err
+	}
+	if slices.Contains(summary.Unavailable, "credits") {
+		return fmt.Errorf("Fly.io couldn't get the credits for %s right now. Try again in a minute", org.RawSlug)
+	}
+
+	out := creditsOutput{Organization: org.RawSlug, TotalCents: summary.CreditsTotalCents, Credits: summary.Credits}
+	if out.Credits == nil {
+		out.Credits = []uiex.BillingCredit{}
+	}
+
+	io := iostreams.FromContext(ctx)
+	if config.FromContext(ctx).JSONOutput {
+		return render.JSON(io.Out, out)
+	}
+
+	if len(out.Credits) == 0 {
+		fmt.Fprintf(io.Out, "%s has no credit to spend. Buy some: fly billing credits buy <usd> -o %s\n", org.RawSlug, org.RawSlug)
+		return nil
+	}
+
+	rows := make([][]string, 0, len(out.Credits)+1)
+	for _, credit := range out.Credits {
+		expires := "-"
+		if credit.ExpiresAt != nil && credit.Kind != "purchased" {
+			expires = date(*credit.ExpiresAt)
+		}
+		rows = append(rows, []string{credit.Name, money(credit.RemainingCents), money(credit.GrantedCents), expires})
+	}
+	rows = append(rows, []string{"Total", money(out.TotalCents), "", ""})
+
+	return render.Table(io.Out, "", rows, "Credit", "Left", "Granted", "Expires")
+}
+
+func newBuy() *cobra.Command {
+	const (
+		short = "Buy credit for the organization"
+		long  = `Buy credit for the organization. A person approves each payment outside
+flyctl: in the Link app (--pay-with link) or on a Stripe page (--pay-with
+checkout). Link takes 5, 10, 25, 50 or 100 dollars; Checkout takes 5 to 1,000.
+Without --pay-with, flyctl uses Checkout in a terminal when the org can pay that
+way, else Link.`
+	)
+
+	cmd := command.New("buy <usd>", short, long, runBuy, command.RequireSession)
+	cmd.Args = cobra.ExactArgs(1)
+	flag.Add(cmd,
+		flag.Org(),
+		flag.JSONOutput(),
+		flag.Yes(),
+		flag.String{Name: "pay-with", Description: "How to pay: link or checkout"},
+		flag.String{Name: "spt", Description: "Pay with a Link shared payment token you already hold (implies --pay-with link)"},
+		flag.Bool{Name: "no-wait", Description: "Checkout only: print the payment page's URL and exit"},
+	)
+
+	return cmd
+}
+
+type buyOutput struct {
+	Organization         string             `json:"organization"`
+	Method               string             `json:"method"`
+	AmountCents          int                `json:"amount_cents"`
+	Credit               string             `json:"credit"`
+	PaymentIntentID      string             `json:"payment_intent_id,omitempty"`
+	CheckoutID           string             `json:"checkout_id,omitempty"`
+	CheckoutURL          string             `json:"checkout_url,omitempty"`
+	ExpiresAt            *time.Time         `json:"expires_at,omitempty"`
+	PurchasedCreditCents *int               `json:"purchased_credit_cents,omitempty"`
+	BillingStatus        *gql.BillingStatus `json:"billing_status,omitempty"`
+}
+
+func runBuy(ctx context.Context) error {
+	dollars, err := strconv.Atoi(flag.FirstArg(ctx))
+	if err != nil || dollars < 1 {
+		return fmt.Errorf("the amount is a whole number of dollars, like 25")
+	}
+
+	spt := flag.GetString(ctx, "spt")
+	method := flag.GetString(ctx, "pay-with")
+	switch {
+	case spt != "" && method == "checkout":
+		return errors.New("--spt pays with Link; leave out --pay-with checkout")
+	case spt != "":
+		method = "link"
+	case method != "" && method != "link" && method != "checkout":
+		return fmt.Errorf("--pay-with is link or checkout, not %q", method)
+	}
+	if method == "link" && flag.GetBool(ctx, "no-wait") {
+		return errors.New("--no-wait goes with --pay-with checkout")
+	}
+	if err := checkAmount(method, dollars); err != nil {
+		return err
+	}
+
+	org, err := selectOrg(ctx)
+	if err != nil {
+		return err
+	}
+	if org.BilledByParent {
+		return errBilledByParent(org)
+	}
+
+	io := iostreams.FromContext(ctx)
+	if method == "" {
+		method = "link"
+		if io.IsInteractive() {
+			summary, err := uiexutil.ClientFromContext(ctx).GetBillingSummary(ctx, org.RawSlug)
+			if err != nil {
+				return err
+			}
+			if summary.Purchase.Checkout {
+				method = "checkout"
+			}
+		}
+		if err := checkAmount(method, dollars); err != nil {
+			return err
+		}
+	}
+
+	if !flag.GetYes(ctx) {
+		where := "You pay on a Stripe page."
+		if method == "link" {
+			where = "You approve the payment in the Link app."
+		}
+		switch ok, err := prompt.Confirmf(ctx, "Buy %s of credit for %s? %s", money(dollars*100), org.RawSlug, where); {
+		case prompt.IsNonInteractive(err):
+			return prompt.NonInteractiveError("yes flag must be specified when not running interactively")
+		case err != nil:
+			return err
+		case !ok:
+			return nil
+		}
+	}
+
+	if method == "checkout" {
+		return buyWithCheckout(ctx, org, dollars)
+	}
+
+	return buyWithLink(ctx, org, dollars, spt)
+}
+
+func checkAmount(method string, dollars int) error {
+	switch method {
+	case "link":
+		if !slices.Contains(linkAmounts, dollars) {
+			return errors.New("Link takes 5, 10, 25, 50 or 100 dollars. For another amount, use --pay-with checkout")
+		}
+	case "checkout":
+		if dollars < minCheckoutDollars || dollars > maxCheckoutDollars {
+			return errors.New("Checkout takes 5 to 1,000 dollars")
+		}
+	default:
+		if dollars < minCheckoutDollars || dollars > maxCheckoutDollars {
+			return errors.New("the amount is 5 to 1,000 dollars")
+		}
+	}
+
+	return nil
+}
+
+func errBilledByParent(org *organization) error {
+	return fmt.Errorf("%s is billed through a parent organization. Manage billing on the parent", org.RawSlug)
+}
+
+func waitForCredit(ctx context.Context, before *organization, cents int) (*organization, bool) {
+	deadline := time.Now().Add(creditWait)
+	last := before
+
+	for {
+		org, err := getOrg(ctx, before.RawSlug)
+		if err == nil {
+			last = org
+			added := org.CreditBalance >= before.CreditBalance+cents
+			lifted := !outOfCredit(before.BillingStatus) || !outOfCredit(org.BillingStatus)
+			if added && lifted {
+				return org, true
+			}
+		}
+
+		if time.Now().After(deadline) {
+			return last, false
+		}
+		select {
+		case <-ctx.Done():
+			return last, false
+		case <-time.After(2 * time.Second):
+		}
+	}
+}
+
+func printCreditResult(ctx context.Context, out *buyOutput, before, after *organization, added bool) error {
+	out.PurchasedCreditCents = &after.CreditBalance
+	out.BillingStatus = &after.BillingStatus
+	if added {
+		out.Credit = "added"
+	} else {
+		out.Credit = "pending"
+	}
+
+	io := iostreams.FromContext(ctx)
+	if config.FromContext(ctx).JSONOutput {
+		return render.JSON(io.Out, out)
+	}
+
+	if !added {
+		fmt.Fprintf(io.Out, "Paid. Fly.io is still adding %s of credit to %s. Check fly billing credits -o %s in a few minutes.\n",
+			money(out.AmountCents), out.Organization, out.Organization)
+		return nil
+	}
+
+	fmt.Fprintf(io.Out, "Paid. Added %s of credit to %s.\n", money(out.AmountCents), out.Organization)
+	fmt.Fprintf(io.Out, "%-19s%s\n", "Purchased credit:", money(after.CreditBalance))
+	if before.BillingStatus != after.BillingStatus {
+		was := statusText(before.BillingStatus)
+		if outOfCredit(before.BillingStatus) {
+			was = "Out of credit"
+		}
+		status := fmt.Sprintf("%s (was: %s)", statusText(after.BillingStatus), was)
+		if outOfCredit(before.BillingStatus) && !outOfCredit(after.BillingStatus) {
+			status += ". Machines can start again."
+		}
+		fmt.Fprintf(io.Out, "%-19s%s\n", "Billing status:", status)
+	}
+
+	return nil
+}

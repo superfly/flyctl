@@ -17,6 +17,7 @@ import (
 	"github.com/superfly/flyctl/internal/command/agent"
 	"github.com/superfly/flyctl/internal/command/apps"
 	"github.com/superfly/flyctl/internal/command/auth"
+	"github.com/superfly/flyctl/internal/command/billing"
 	"github.com/superfly/flyctl/internal/command/certificates"
 	"github.com/superfly/flyctl/internal/command/checks"
 	"github.com/superfly/flyctl/internal/command/config"
@@ -128,6 +129,7 @@ matter.`
 		version.New(),
 		tracecmd.New(),
 		group(orgs.New(), "acl"),
+		group(billing.New(), "acl"),
 		group(auth.New(), "acl"),
 		group(platform.New(), "more_help"),
 		group(docs.New(), "more_help"),
