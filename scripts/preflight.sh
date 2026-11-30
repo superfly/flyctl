@@ -106,6 +106,9 @@ if [[ -n "$group" ]]; then
         wireguard)
             test_pattern="^TestFlyWireguard"
             ;;
+        sprites)
+            test_pattern="^TestSprites$"
+            ;;
         misc)
             test_pattern="^Test(ErrOutput|ImageLabel|NoPublicIP)"
             ;;
@@ -115,7 +118,7 @@ if [[ -n "$group" ]]; then
             ;;
         *)
             echo "Unknown test group: $group"
-            echo "Available groups: apps, deploy, deploy-detach, deploy-fixtures, bluegreen, deploy-machine-checks, launch, scale, volume, console, logs, machine, postgres, postgres-flex-failover, tokens, wireguard, misc, harness"
+            echo "Available groups: apps, deploy, deploy-detach, deploy-fixtures, bluegreen, deploy-machine-checks, launch, scale, volume, console, logs, machine, postgres, postgres-flex-failover, tokens, wireguard, sprites, misc, harness"
             exit 1
             ;;
     esac

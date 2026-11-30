@@ -35,6 +35,7 @@ jobs:
           - postgres-flex-failover
           - tokens
           - wireguard
+          - sprites
           - misc
           - harness
     steps:
