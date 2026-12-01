@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/appconfig"
+	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/mock"
@@ -37,6 +38,7 @@ func TestMachineStatusCacheDisk(t *testing.T) {
 			ctx = appconfig.WithName(ctx, "test")
 			ctx = flapsutil.NewContextWithClient(ctx, client)
 			ctx = flag.NewContext(ctx, cmd.Flags())
+			ctx = config.NewContext(ctx, &config.Config{})
 			require.NoError(t, runMachineStatus(ctx))
 			if tc.json {
 				var config map[string]json.RawMessage
@@ -80,6 +82,7 @@ func TestMachineStatusRootfsUsage(t *testing.T) {
 			ctx = appconfig.WithName(ctx, "test")
 			ctx = flapsutil.NewContextWithClient(ctx, client)
 			ctx = flag.NewContext(ctx, cmd.Flags())
+			ctx = config.NewContext(ctx, &config.Config{})
 			require.NoError(t, runMachineStatus(ctx))
 			require.Contains(t, out.String(), "RootFS Size")
 			require.Contains(t, out.String(), tc.want)
@@ -144,6 +147,7 @@ func TestMachineStatusWithoutConfig(t *testing.T) {
 			ctx = appconfig.WithName(ctx, "test")
 			ctx = flapsutil.NewContextWithClient(ctx, client)
 			ctx = flag.NewContext(ctx, cmd.Flags())
+			ctx = config.NewContext(ctx, &config.Config{})
 			require.NoError(t, runMachineStatus(ctx))
 			if tc.displayConfig {
 				require.Equal(t, "null\n", out.String())
@@ -163,4 +167,29 @@ func TestMachineStatusWithoutConfig(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestMachineStatusJSON(t *testing.T) {
+	m := &fly.Machine{
+		ID: "abc", State: "started", Region: "ord",
+		Config: &fly.MachineConfig{Image: "nginx"},
+		Checks: []*fly.MachineCheckStatus{{Name: "http", Status: "passing"}},
+	}
+	client := &mock.FlapsClient{GetFunc: func(context.Context, string, string) (*fly.Machine, error) { return m, nil }}
+	cmd := newStatus()
+	require.NoError(t, cmd.Flags().Parse([]string{m.ID, "--json"}))
+	ios, _, out, _ := iostreams.Test()
+	ctx := iostreams.NewContext(t.Context(), ios)
+	ctx = appconfig.WithName(ctx, "test")
+	ctx = flapsutil.NewContextWithClient(ctx, client)
+	ctx = flag.NewContext(ctx, cmd.Flags())
+	ctx = config.NewContext(ctx, &config.Config{JSONOutput: true})
+	require.NoError(t, runMachineStatus(ctx))
+
+	var got fly.Machine
+	require.NoError(t, json.Unmarshal(out.Bytes(), &got))
+	require.Equal(t, "abc", got.ID)
+	require.Equal(t, "started", got.State)
+	require.Equal(t, "nginx", got.Config.Image)
+	require.Len(t, got.Checks, 1)
 }

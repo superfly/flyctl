@@ -12,6 +12,7 @@ import (
 	"github.com/spf13/cobra"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/command"
+	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/format"
 	"github.com/superfly/flyctl/internal/render"
@@ -22,8 +23,9 @@ func newStatus() *cobra.Command {
 	const (
 		short = "Show the status and details of a Fly Machine"
 		long  = `Show a Fly Machine's state, image, region, size, health checks and recent
-events, in any state. With ` + "`--display-config`" + `, print only the machine's
-config as JSON.
+events, in any state. With ` + "`--json`" + `, print the whole machine, including its
+state, config, checks and events, as JSON. With ` + "`--display-config`" + `, print only
+the machine's config as JSON.
 
 Pass a machine ID; the app is looked up from it unless ` + "`--app`" + `, ` + "`FLY_APP`" + ` or
 ` + "`fly.toml`" + ` sets it. With no ID, you pick a machine of the app from a list in
@@ -47,10 +49,13 @@ machines, use ` + "`fly machine list`" + `.`
 		selectFlag,
 		flag.Bool{
 			Name:        "display-config",
-			Description: "Display the machine config as JSON",
+			Description: "Display only the machine config as JSON, even with FLY_JSON set",
 			Shorthand:   "d",
 		},
+		flag.JSONOutput(),
 	)
+
+	cmd.MarkFlagsMutuallyExclusive("display-config", "json")
 
 	return cmd
 }
@@ -157,6 +162,10 @@ func runMachineStatus(ctx context.Context) (err error) {
 		_, _ = fmt.Fprintln(io.Out, string(prettyConfig))
 
 		return nil
+	}
+
+	if config.FromContext(ctx).JSONOutput {
+		return render.JSON(io.Out, machine)
 	}
 
 	if mConfig == nil {

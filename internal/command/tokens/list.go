@@ -6,9 +6,11 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/command/orgs"
+	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyutil"
@@ -31,7 +33,8 @@ list in a terminal.
 ` + "`--app`" + `, ` + "`--config`" + ` and ` + "`--scope app`" + ` always list the app's tokens, even
 with ` + "`--org`" + `, which must then be the app's organization.
 
-Use the IDs with ` + "`fly tokens revoke`" + `.`
+Use the IDs with ` + "`fly tokens revoke`" + `. With ` + "`--json`" + `, it prints the same
+fields as a JSON array.`
 		usage = "list"
 	)
 
@@ -50,6 +53,7 @@ Use the IDs with ` + "`fly tokens revoke`" + `.`
 			Default:     "",
 		},
 		flag.Org(),
+		flag.JSONOutput(),
 	)
 
 	cmd.Aliases = []string{"ls"}
@@ -60,7 +64,10 @@ Use the IDs with ` + "`fly tokens revoke`" + `.`
 func runList(ctx context.Context) (err error) {
 	apiClient := flyutil.ClientFromContext(ctx)
 	out := iostreams.FromContext(ctx).Out
-	var rows [][]string
+	var (
+		title  string
+		tokens []fly.LimitedAccessToken
+	)
 
 	// Determine scope based on flags passed
 	scope := flag.GetString(ctx, "scope")
@@ -100,15 +107,12 @@ func runList(ctx context.Context) (err error) {
 				return fmt.Errorf("failed to retrieve tokens, selected application \"%s\" does not belong to selected organization \"%s\"", appName, org.Slug)
 			}
 		}
-		tokens, err := apiClient.GetAppLimitedAccessTokens(ctx, appName)
+		tokens, err = apiClient.GetAppLimitedAccessTokens(ctx, appName)
 		if err != nil {
 			return fmt.Errorf("failed retrieving tokens for app %s: %w", appName, err)
 		}
 
-		fmt.Fprintln(out, "Tokens for app \""+appName+"\":")
-		for _, token := range tokens {
-			rows = append(rows, []string{token.Id, token.Name, token.User.Email, token.ExpiresAt.String(), revokedAtToString(token.RevokedAt)})
-		}
+		title = "Tokens for app \"" + appName + "\":"
 
 	case "org":
 		org, err := orgs.OrgFromEnvVarOrFirstArgOrSelect(ctx)
@@ -116,20 +120,48 @@ func runList(ctx context.Context) (err error) {
 			return fmt.Errorf("failed retrieving org %w", err)
 		}
 
-		tokens, err := apiClient.GetOrgLimitedAccessTokens(ctx, org.Slug)
+		tokens, err = apiClient.GetOrgLimitedAccessTokens(ctx, org.Slug)
 		if err != nil {
 			return fmt.Errorf("failed retrieving tokens for org %s: %w", org.Slug, err)
 		}
 
-		fmt.Fprintln(out, "Tokens for organization \""+org.Slug+"\":")
-		for _, token := range tokens {
-			rows = append(rows, []string{token.Id, token.Name, token.User.Email, token.ExpiresAt.String(), revokedAtToString(token.RevokedAt)})
-		}
+		title = "Tokens for organization \"" + org.Slug + "\":"
 	}
 
+	if config.FromContext(ctx).JSONOutput {
+		listed := make([]listedToken, 0, len(tokens))
+		for _, token := range tokens {
+			listed = append(listed, listedToken{
+				ID:        token.Id,
+				Name:      token.Name,
+				CreatedBy: token.User.Email,
+				ExpiresAt: token.ExpiresAt,
+				RevokedAt: token.RevokedAt,
+			})
+		}
+
+		return render.JSON(out, listed)
+	}
+
+	rows := make([][]string, 0, len(tokens))
+	for _, token := range tokens {
+		rows = append(rows, []string{token.Id, token.Name, token.User.Email, token.ExpiresAt.String(), revokedAtToString(token.RevokedAt)})
+	}
+
+	fmt.Fprintln(out, title)
 	_ = render.Table(out, "", rows, "ID", "Name", "Created By", "Expires At", "Revoked At")
 
 	return nil
+}
+
+// listedToken is a token as fly tokens list --json prints it. It leaves out
+// the token itself.
+type listedToken struct {
+	ID        string     `json:"id"`
+	Name      string     `json:"name"`
+	CreatedBy string     `json:"created_by"`
+	ExpiresAt time.Time  `json:"expires_at"`
+	RevokedAt *time.Time `json:"revoked_at"`
 }
 
 func revokedAtToString(time *time.Time) string {
