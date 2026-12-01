@@ -217,8 +217,12 @@ func fetchAgentLogs(ctx context.Context, z *zip.Writer) error {
 			continue
 		}
 
-		cp(z, "agent/"+path.Base(logfile),
-			grepv(f, []string{"private", "password" /* who knows, whatever */}))
+		// Older agents logged set-token str with legacy user
+		// tokens in full, so logs still on disk may hold them.
+		filtered := grepv(f, []string{"private", "password" /* who knows, whatever */, "set-token str"})
+		f.Close()
+
+		cp(z, "agent/"+path.Base(logfile), filtered)
 	}
 
 	return nil
