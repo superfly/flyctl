@@ -237,6 +237,7 @@ func withHeader(name, value string) func(*http.Request) {
 }
 
 type billingResponse struct {
+	Method     string
 	StatusCode int
 	Header     http.Header
 	Body       []byte
@@ -269,7 +270,10 @@ func (c *Client) billingRequest(ctx context.Context, method, path string, in any
 		opt(req)
 	}
 
-	res, err := c.httpClient.Do(req)
+	client := *c.httpClient
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+
+	res, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
@@ -280,7 +284,7 @@ func (c *Client) billingRequest(ctx context.Context, method, path string, in any
 		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
 
-	return &billingResponse{StatusCode: res.StatusCode, Header: res.Header, Body: body}, nil
+	return &billingResponse{Method: method, StatusCode: res.StatusCode, Header: res.Header, Body: body}, nil
 }
 
 func billingError(res *billingResponse) error {
@@ -297,8 +301,10 @@ func billingError(res *billingResponse) error {
 	noAccess := res.StatusCode == http.StatusNotFound && out.Error == "" && out.Detail == ""
 	message := cmp.Or(out.Error, out.Detail)
 	switch {
+	case noAccess && res.Method == http.MethodGet:
+		message = "This token has no access to the organization's billing"
 	case noAccess:
-		message = "This token has no access to the organization's billing, or can't change it"
+		message = "Only the organization's admins can change its billing, and this token can't. Log in as an admin (fly auth login) and try again"
 	case message == "":
 		message = cmp.Or(out.Errors.Detail, fmt.Sprintf("Fly.io answered %d: %s", res.StatusCode, bytes.TrimSpace(res.Body)))
 	}
@@ -314,7 +320,7 @@ func billingError(res *billingResponse) error {
 
 func retryAfter(res *billingResponse, fallback time.Duration) time.Duration {
 	if seconds, err := strconv.Atoi(res.Header.Get("Retry-After")); err == nil && seconds > 0 {
-		return time.Duration(seconds) * time.Second
+		return time.Duration(min(seconds, 3600)) * time.Second
 	}
 	return fallback
 }

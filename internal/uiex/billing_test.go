@@ -82,7 +82,7 @@ func TestBillingErrors(t *testing.T) {
 		{"no JSON", http.StatusBadGateway, `upstream down`, "", "Fly.io answered 502: upstream down"},
 		{"retry after", http.StatusTooManyRequests, `{"error":"Too many requests"}`, "30", "Too many requests"},
 		{"errors detail", http.StatusUnprocessableEntity, `{"errors":{"detail":"Unprocessable Entity"}}`, "", "Unprocessable Entity"},
-		{"token check 404", http.StatusNotFound, `{"errors":{"detail":"not found"}}`, "", "This token has no access to the organization's billing, or can't change it"},
+		{"token check 404", http.StatusNotFound, `{"errors":{"detail":"not found"}}`, "", "Only the organization's admins can change its billing, and this token can't. Log in as an admin (fly auth login) and try again"},
 		{"route 404", http.StatusNotFound, `{"error":"Spend alerts aren't available for this organization."}`, "", "Spend alerts aren't available for this organization."},
 	}
 
@@ -107,6 +107,54 @@ func TestBillingErrors(t *testing.T) {
 			assert.Equal(t, tt.name == "token check 404", billingErr.NoAccess)
 		})
 	}
+}
+
+func TestBillingReadWithNoAccess(t *testing.T) {
+	ctx, client := newBillingTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		w.Write([]byte(`{"errors":{"detail":"not found"}}`))
+	})
+
+	_, err := client.GetBillingSummary(ctx, "acme")
+	var billingErr *BillingError
+	require.ErrorAs(t, err, &billingErr)
+	assert.True(t, billingErr.NoAccess)
+	assert.Equal(t, "This token has no access to the organization's billing", billingErr.Message)
+}
+
+func TestBillingRequestsDontFollowRedirects(t *testing.T) {
+	var followed []string
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		followed = append(followed, r.Header.Get("Payment-Authorization")+r.Header.Get("Authorization"))
+	}))
+	t.Cleanup(elsewhere.Close)
+
+	ctx, client := newBillingTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, elsewhere.URL+"/elsewhere", http.StatusFound)
+	})
+
+	_, err := client.PayMPP(ctx, "acme", 25, &MPPChallenge{Params: map[string]string{"id": "ch_1"}}, "spt_123")
+	var billingErr *BillingError
+	require.ErrorAs(t, err, &billingErr)
+	assert.Equal(t, http.StatusFound, billingErr.StatusCode)
+
+	_, err = client.GetBillingSummary(ctx, "acme")
+	require.ErrorAs(t, err, &billingErr)
+	assert.Equal(t, http.StatusFound, billingErr.StatusCode)
+
+	assert.Empty(t, followed)
+}
+
+func TestBillingCapsRetryAfter(t *testing.T) {
+	ctx, client := newBillingTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Retry-After", "99999999999999999")
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+
+	_, err := client.GetBillingSummary(ctx, "acme")
+	var billingErr *BillingError
+	require.ErrorAs(t, err, &billingErr)
+	assert.Equal(t, time.Hour, billingErr.RetryAfter)
 }
 
 func TestBillingWritesAreSentOnce(t *testing.T) {
