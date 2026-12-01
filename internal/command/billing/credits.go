@@ -73,7 +73,10 @@ func runCredits(ctx context.Context) error {
 		return fmt.Errorf("Fly.io couldn't get the credits for %s right now. Try again in a minute", org.RawSlug)
 	}
 
-	out := creditsOutput{Organization: org.RawSlug, TotalCents: summary.CreditsTotalCents, Credits: summary.Credits}
+	out := creditsOutput{Organization: org.RawSlug, Credits: summary.Credits}
+	if summary.CreditsTotalCents != nil {
+		out.TotalCents = *summary.CreditsTotalCents
+	}
 	if out.Credits == nil {
 		out.Credits = []uiex.BillingCredit{}
 	}

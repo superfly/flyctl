@@ -64,7 +64,7 @@ type BillingSummary struct {
 	BilledByParent      bool            `json:"billed_by_parent"`
 	Plan                *string         `json:"plan"`
 	Credits             []BillingCredit `json:"credits"`
-	CreditsTotalCents   int             `json:"credits_total_cents"`
+	CreditsTotalCents   *int            `json:"credits_total_cents"`
 	Period              *BillingPeriod  `json:"period"`
 	SpendAlertAvailable bool            `json:"spend_alert_available"`
 	SpendAlert          *SpendAlert     `json:"spend_alert"`

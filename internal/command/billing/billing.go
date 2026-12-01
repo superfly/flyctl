@@ -66,7 +66,7 @@ type overview struct {
 	CardOnFile           bool                  `json:"card_on_file"`
 	PurchasedCreditCents int                   `json:"purchased_credit_cents"`
 	Credits              []uiex.BillingCredit  `json:"credits"`
-	CreditsTotalCents    int                   `json:"credits_total_cents"`
+	CreditsTotalCents    *int                  `json:"credits_total_cents"`
 	Period               *uiex.BillingPeriod   `json:"period"`
 	SpendAlert           *uiex.SpendAlert      `json:"spend_alert"`
 	Purchase             *uiex.BillingPurchase `json:"purchase"`
@@ -87,7 +87,6 @@ func runOverview(ctx context.Context) error {
 		BillingStatus:        org.BillingStatus,
 		CardOnFile:           org.IsCreditCardSaved,
 		PurchasedCreditCents: max(org.CreditBalance, 0),
-		Credits:              []uiex.BillingCredit{},
 		Unavailable:          []string{},
 	}
 

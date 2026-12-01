@@ -131,7 +131,7 @@ func testSummary() *uiex.BillingSummary {
 			{Kind: "starter", Name: "Starter credit", RemainingCents: 62, GrantedCents: ptr(100), ExpiresAt: at("2026-12-04T18:00:00Z")},
 			{Kind: "other", Name: "Promotional credit", RemainingCents: 2500, GrantedCents: ptr(2500), ExpiresAt: at("2027-02-01T00:00:00Z")},
 		},
-		CreditsTotalCents: 3180,
+		CreditsTotalCents: ptr(3180),
 		Period: &uiex.BillingPeriod{
 			Start: *at("2026-11-01T00:00:00Z"), End: *at("2026-12-01T00:00:00Z"),
 			UsageCents: 1240, CreditUsedCents: 1000, TotalCents: 240,
@@ -265,13 +265,16 @@ func TestOverviewWithoutSummary(t *testing.T) {
 
 	r = h.run(t, runOverview, "", "--org", "acme", "--json")
 	require.NoError(t, r.err)
-	assert.Equal(t, []any{"summary"}, decode(t, r.stdout)["unavailable"])
+	got := decode(t, r.stdout)
+	assert.Equal(t, []any{"summary"}, got["unavailable"])
+	assert.Nil(t, got["credits"])
+	assert.Nil(t, got["credits_total_cents"])
 }
 
 func TestOverviewNamesWhatItCouldntGet(t *testing.T) {
 	h := harness{orgs: []orgState{{Status: "CURRENT"}}}
 	summary := testSummary()
-	summary.Credits, summary.Period, summary.SpendAlert = nil, nil, nil
+	summary.Credits, summary.CreditsTotalCents, summary.Period, summary.SpendAlert = nil, nil, nil, nil
 	summary.Unavailable = []string{"credits", "period", "spend_alert"}
 	h.uiex.GetBillingSummaryFunc = func(context.Context, string) (*uiex.BillingSummary, error) { return summary, nil }
 
@@ -280,6 +283,12 @@ func TestOverviewNamesWhatItCouldntGet(t *testing.T) {
 	assert.Contains(t, r.stdout, "Starter Credit:    Not available right now\n")
 	assert.Contains(t, r.stdout, "This month:        Not available right now\n")
 	assert.Contains(t, r.stdout, "Spend alert:       Not available right now\n")
+
+	r = h.run(t, runOverview, "", "--org", "acme", "--json")
+	require.NoError(t, r.err)
+	got := decode(t, r.stdout)
+	assert.Nil(t, got["credits"])
+	assert.Nil(t, got["credits_total_cents"])
 }
 
 func TestStatusText(t *testing.T) {
@@ -313,7 +322,7 @@ func TestCreditsWithoutAGrantedAmount(t *testing.T) {
 	h.uiex.GetBillingSummaryFunc = func(context.Context, string) (*uiex.BillingSummary, error) {
 		return &uiex.BillingSummary{
 			Credits:           []uiex.BillingCredit{{Kind: "purchased", Name: "Purchased credit", RemainingCents: 1500}},
-			CreditsTotalCents: 1500,
+			CreditsTotalCents: ptr(1500),
 		}, nil
 	}
 
