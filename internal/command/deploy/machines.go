@@ -67,6 +67,8 @@ type MachineDeploymentArgs struct {
 	LeaseTimeout          *time.Duration
 	ReleaseCmdTimeout     *time.Duration
 	Guest                 *fly.MachineGuest
+	OverrideCPUs          int
+	OverrideMemoryMB      int
 	IncreasedAvailability bool
 	AllocIP               string
 	Org                   string
@@ -104,6 +106,8 @@ func argsFromManifest(manifest *DeployManifest, app *flaps.App) MachineDeploymen
 		LeaseTimeout:          manifest.LeaseTimeout,
 		ReleaseCmdTimeout:     manifest.ReleaseCmdTimeout,
 		Guest:                 manifest.Guest,
+		OverrideCPUs:          manifest.OverrideCPUs,
+		OverrideMemoryMB:      manifest.OverrideMemoryMB,
 		IncreasedAvailability: manifest.IncreasedAvailability,
 		UpdateOnly:            manifest.UpdateOnly,
 		Files:                 manifest.Files,
@@ -155,6 +159,8 @@ type machineDeployment struct {
 	releaseCmdTimeout     time.Duration
 	isFirstDeploy         bool
 	machineGuest          *fly.MachineGuest
+	overrideCPUs          int
+	overrideMemoryMB      int
 	increasedAvailability bool
 	listenAddressChecked  sync.Map
 	updateOnly            bool
@@ -283,6 +289,8 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 		increasedAvailability: args.IncreasedAvailability,
 		updateOnly:            args.UpdateOnly,
 		machineGuest:          args.Guest,
+		overrideCPUs:          args.OverrideCPUs,
+		overrideMemoryMB:      args.OverrideMemoryMB,
 		excludeRegions:        args.ExcludeRegions,
 		onlyRegions:           args.OnlyRegions,
 		excludeMachines:       args.ExcludeMachines,
