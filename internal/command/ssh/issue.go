@@ -230,6 +230,8 @@ func runSSHIssue(ctx context.Context) (err error) {
 
 				continue
 			}
+		} else {
+			mode |= os.O_EXCL
 		}
 
 		pf, err = os.OpenFile(rootname, mode, 0o600)
