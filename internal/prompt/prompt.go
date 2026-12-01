@@ -237,7 +237,7 @@ func cantAsk(msg string) error {
 		return NonInteractiveError("can't prompt for input when not running interactively; check --help for a flag or argument that supplies it")
 	}
 
-	return NonInteractiveError(fmt.Sprintf("can't ask %q when not running interactively; check --help for a flag or argument that answers it", msg))
+	return NonInteractiveError("can't ask \"" + msg + "\" when not running interactively; check --help for a flag or argument that answers it")
 }
 
 func newSurveyIO(ctx context.Context, msg string) (survey.AskOpt, error) {
@@ -272,15 +272,16 @@ func newSurveyIO(ctx context.Context, msg string) (survey.AskOpt, error) {
 // to use. Not every command that calls Org registers --org, but config reads
 // FLY_ORG for all of them.
 func orgRequired(ctx context.Context) error {
-	if hasFlag(ctx, flagnames.Org) {
+	if HasFlag(ctx, flagnames.Org) {
 		return NonInteractiveError("an organization must be specified when not running interactively: pass --org <slug> or set FLY_ORG (fly orgs list shows slugs)")
 	}
 
 	return NonInteractiveError("an organization must be specified when not running interactively: set FLY_ORG to its slug (fly orgs list shows slugs)")
 }
 
-// hasFlag reports whether the running command registers the named flag.
-func hasFlag(ctx context.Context, name string) bool {
+// HasFlag reports whether the running command registers the named flag. It is
+// false, rather than a panic, when ctx carries no flags.
+func HasFlag(ctx context.Context, name string) bool {
 	flags, ok := flagctx.Lookup(ctx)
 
 	return ok && flags.Lookup(name) != nil
@@ -347,7 +348,7 @@ func SelectOrg(ctx context.Context, orgs []uiex.Organization) (org *uiex.Organiz
 // regionRequired is the error Region returns when it can't ask which region
 // to use.
 func regionRequired(ctx context.Context) error {
-	if hasFlag(ctx, "region") {
+	if HasFlag(ctx, "region") {
 		return NonInteractiveError("a region must be specified when not running interactively: pass --region <code> (fly platform regions shows codes)")
 	}
 
@@ -357,7 +358,7 @@ func regionRequired(ctx context.Context) error {
 // regionsRequired is the error MultiRegion returns when it can't ask which
 // regions to use.
 func regionsRequired(ctx context.Context, flagName string) error {
-	if flagName != "" && hasFlag(ctx, flagName) {
+	if flagName != "" && HasFlag(ctx, flagName) {
 		return NonInteractiveError(fmt.Sprintf("regions must be specified when not running interactively: pass --%s with a comma-separated list of region codes (fly platform regions shows codes)", flagName))
 	}
 
@@ -664,11 +665,11 @@ func SelectAppName(ctx context.Context) (name string, err error) {
 // name. It names only the flags the running command registers.
 func nameRequired(ctx context.Context) error {
 	var ways []string
-	if hasFlag(ctx, "name") {
+	if HasFlag(ctx, "name") {
 		ways = append(ways, "pass --name <name>")
 	}
-	if hasFlag(ctx, "generate-name") {
-		ways = append(ways, "--generate-name to have one made up")
+	if HasFlag(ctx, "generate-name") {
+		ways = append(ways, "pass --generate-name to have one made up")
 	}
 	if len(ways) == 0 {
 		return NonInteractiveError("a name must be specified when not running interactively")

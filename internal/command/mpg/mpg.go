@@ -67,7 +67,7 @@ organization, use ` + "`fly postgres`" + `.`
 // these commands have no --org, so asking for an org wouldn't get further.
 func clusterIDRequired(ctx context.Context) error {
 	where := "as the first argument"
-	if flag.FromContext(ctx).Lookup("cluster") != nil {
+	if prompt.HasFlag(ctx, "cluster") {
 		where = "with --cluster"
 	}
 

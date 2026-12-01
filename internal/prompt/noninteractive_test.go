@@ -76,7 +76,8 @@ func TestRequiredErrorsNameOnlyRegisteredFlags(t *testing.T) {
 		{"org without flags in context", orgRequired(t.Context()), "an organization must be specified when not running interactively: set FLY_ORG to its slug (fly orgs list shows slugs)"},
 		{"region with --region", regionRequired(withFlags("region")), "a region must be specified when not running interactively: pass --region <code> (fly platform regions shows codes)"},
 		{"regions with their flag", regionsRequired(withFlags("replica-regions"), "replica-regions"), "regions must be specified when not running interactively: pass --replica-regions with a comma-separated list of region codes (fly platform regions shows codes)"},
-		{"name with both flags", nameRequired(withFlags("name", "generate-name")), "a name must be specified when not running interactively: pass --name <name>, or --generate-name to have one made up"},
+		{"name with both flags", nameRequired(withFlags("name", "generate-name")), "a name must be specified when not running interactively: pass --name <name>, or pass --generate-name to have one made up"},
+		{"name with --generate-name only", nameRequired(withFlags("generate-name")), "a name must be specified when not running interactively: pass --generate-name to have one made up"},
 		{"name with --name", nameRequired(withFlags("name")), "a name must be specified when not running interactively: pass --name <name>"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -90,4 +91,14 @@ func TestPromptQuoteKeepsFirstLine(t *testing.T) {
 	_, err := Confirm(nonInteractiveContext(t), "Dedicated IPv4 addresses cost $2/mo.\nAre you ok with this?")
 
 	assert.EqualError(t, err, `can't ask "Dedicated IPv4 addresses cost $2/mo. ..." when not running interactively; check --help for a flag or argument that answers it`)
+}
+
+// The quoted question keeps its own quotes and backslashes as they are, so a
+// Windows path reads the way it was written.
+func TestPromptQuoteDoesNotEscape(t *testing.T) {
+	_, err := ConfirmOverwrite(nonInteractiveContext(t), `C:\app\fly.toml`)
+
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `can't ask "Overwrite "C:\app\fly.toml"?"`)
+	assert.True(t, IsNonInteractive(err))
 }

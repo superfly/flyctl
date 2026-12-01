@@ -58,7 +58,11 @@ func resolveOutputWriter(ctx context.Context, idx int, msg string) (w io.WriteCl
 	for {
 		switch filename, err = argOrPrompt(ctx, idx, msg); {
 		case prompt.IsNonInteractive(err):
-			return nil, false, prompt.NonInteractiveError(fmt.Sprintf("an output file must be specified when not running interactively: pass a path, or stdout, as argument %d", idx+1))
+			msg := fmt.Sprintf("an output file must be specified when not running interactively: pass a path, or stdout, as argument %d", idx+1)
+			if idx > 0 {
+				msg += "; the arguments before it must be given too, even with FLY_ORG set"
+			}
+			return nil, false, prompt.NonInteractiveError(msg)
 		case err != nil:
 			return nil, false, err
 		}
