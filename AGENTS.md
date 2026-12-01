@@ -26,6 +26,18 @@ Preflight tests in `test/preflight` (`make preflight-test`) create real apps and
 production and cost money. They need a test org and token in `.direnv/preflight` (copy
 `.direnv/preflight-example`). Don't run them unless asked; CI runs them on pull requests.
 
+## CLI rules
+
+Tests in `internal/command/root` hold every command, and flyctl's source, to rules that keep the
+CLI predictable for scripts and coding agents. `tree_test.go` checks the command tree: help text,
+an example, `--json`, `--yes` on commands that change or destroy things, and uniform flags.
+`source_rules_test.go` checks the code: prompts only through `internal/prompt`, output and color only
+through iostreams, no `os.Stdin` or `os.Exit` in commands, and typed non-interactive errors.
+
+When one fails, follow the rule. If it really doesn't fit (an interactive session has no JSON
+result), add an exception with the reason in `tree_exceptions_test.go` or the rule's `exceptions`.
+The allowlists are existing debt and only shrink: never add a new command or file to them.
+
 ## Generated code
 
 ```sh
