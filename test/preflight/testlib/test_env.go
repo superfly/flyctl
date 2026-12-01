@@ -215,6 +215,13 @@ type testingTWrapper interface {
 	TempDir() string
 }
 
+// WithTest shares the environment and command history with a subtest.
+func (f *FlyctlTestEnv) WithTest(t *testing.T) *FlyctlTestEnv {
+	view := *f
+	view.t = t
+	return &view
+}
+
 // Fly runs flyctl and returns the result.
 // It fails the test if the command exits with a non-zero status.
 func (f *FlyctlTestEnv) Fly(flyctlCmd string, vals ...interface{}) *FlyctlResult {

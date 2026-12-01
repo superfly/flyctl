@@ -284,10 +284,7 @@ func TestFlyLaunchSingleMount(t *testing.T) {
 `)
 
 	f.Fly("launch --now --copy-config -o %s --name %s --region %s", f.OrgSlug(), appName, f.PrimaryRegion())
-	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		ml := f.Collect(c).MachinesList(appName)
-		assert.Equal(c, 2, len(ml))
-	}, 15*time.Second, 1*time.Second, "want 2 machines, one for each process")
+	f.WaitForMachineCount(appName, 2)
 
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		vl := f.Collect(c).VolumeList(appName)
