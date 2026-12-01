@@ -699,6 +699,7 @@ func stopRemote(parent context.Context, io *iostreams.IOStreams, sprite *sprites
 			}
 
 			fmt.Fprintf(io.ErrOut, "Could not relay the interrupt to the remote command: %v\n", err)
+
 			return false, nil
 		}
 
