@@ -154,9 +154,13 @@ This cannot be undone.
 	flag.Add(cmd,
 		flag.Yes(),
 		flag.JSONOutput(),
+		// --force comes from the standalone sprite CLI, so it still works, but
+		// it's hidden: on fly machine destroy, --force kills a running
+		// Machine rather than skipping the prompt.
 		flag.Bool{
 			Name:        "force",
 			Description: "Skip the confirmation prompt (same as --yes)",
+			Hidden:      true,
 		},
 	)
 

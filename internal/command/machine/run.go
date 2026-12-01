@@ -197,6 +197,7 @@ var runOrCreateFlags = flag.Set{
 	},
 	flag.String{
 		Name:        "org",
+		Shorthand:   "o",
 		Description: `The organization that will own the app`,
 	},
 	flag.Bool{
