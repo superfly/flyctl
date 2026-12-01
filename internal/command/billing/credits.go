@@ -121,7 +121,7 @@ from stdin.`
 		flag.JSONOutput(),
 		flag.Yes(),
 		flag.String{Name: "pay-with", Description: "How to pay: link or checkout"},
-		flag.String{Name: "spt", Description: "Pay with a Link shared payment token you already hold, or - to read it from stdin (implies --pay-with link)"},
+		flag.String{Name: "spt", Description: "Pay with a Link shared payment token you already hold (implies --pay-with link). Prefer --spt - to read it from stdin, which keeps it out of the process list and shell history"},
 		flag.Bool{Name: "no-wait", Description: "Pay by Checkout: print the payment page's URL and exit"},
 	)
 
@@ -220,7 +220,11 @@ func runBuy(ctx context.Context) error {
 }
 
 func readSPT(streams *iostreams.IOStreams) (string, error) {
-	line, err := bufio.NewReader(streams.In).ReadString('\n')
+	if streams.IsStdinTTY() {
+		return "", errors.New("--spt - reads the payment token from stdin, and stdin is a terminal. Pipe the token in")
+	}
+
+	line, err := bufio.NewReader(io.LimitReader(streams.In, 4096)).ReadString('\n')
 	spt := strings.TrimSpace(line)
 	if spt == "" {
 		if err != nil && !errors.Is(err, io.EOF) {

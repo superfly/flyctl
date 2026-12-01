@@ -9,7 +9,9 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"os/exec"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -24,6 +26,9 @@ var (
 	linkApprovalWait = 30 * time.Minute
 	linkSPTAttempts  = 5
 	linkSPTDelay     = 2 * time.Second
+
+	// Values that go on link-cli's command line, where a Windows .cmd shim lets cmd.exe read & and |.
+	linkArg = regexp.MustCompile(`^[A-Za-z0-9_]{1,128}$`)
 )
 
 func buyWithLink(ctx context.Context, org *organization, dollars int, spt string) error {
@@ -77,6 +82,9 @@ func requestChallenge(ctx context.Context, org *organization, dollars int) (*uie
 	if challenge.AmountCents != dollars*100 || !strings.EqualFold(challenge.Currency, "usd") {
 		return nil, fmt.Errorf("Fly.io asked for %s %s, not the %s you confirmed. Nothing was charged",
 			money(challenge.AmountCents), strings.ToUpper(challenge.Currency), money(dollars*100))
+	}
+	if !linkArg.MatchString(challenge.NetworkID) {
+		return nil, errors.New("Fly.io sent a payment request with a network ID flyctl won't use. Nothing was charged")
 	}
 
 	return challenge, nil
@@ -164,9 +172,14 @@ func linkSPT(ctx context.Context, org *organization, challenge *uiex.MPPChalleng
 	if request.ID == "" {
 		return "", errors.New("link-cli gave no spend request. Nothing was charged")
 	}
-	if request.ApprovalURL != "" {
+	if !linkArg.MatchString(request.ID) {
+		return "", errors.New("link-cli gave a spend request ID flyctl won't use. Nothing was charged")
+	}
+	if host := httpsHost(request.ApprovalURL); host == "link.com" || strings.HasSuffix(host, ".link.com") {
 		fmt.Fprintf(errOut, "Approve it in the Link app: %s  (up to 30 minutes)\n", request.ApprovalURL)
 		fmt.Fprintln(errOut, "Agents: run this in the background and show the person the link.")
+	} else {
+		fmt.Fprintln(errOut, "Approve it in the Link app (up to 30 minutes).")
 	}
 
 	deadline := time.Now().Add(linkApprovalWait)
@@ -249,4 +262,13 @@ func runLink(ctx context.Context, path string, errOut io.Writer, args ...string)
 	}
 
 	return request, nil
+}
+
+func httpsHost(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "https" || u.User != nil || u.Port() != "" || strings.HasSuffix(u.Host, ":") {
+		return ""
+	}
+
+	return strings.ToLower(u.Hostname())
 }

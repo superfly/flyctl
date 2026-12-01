@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"strings"
 	"time"
 
 	"github.com/skratchdot/open-golang/open"
@@ -36,6 +35,10 @@ func buyWithCheckout(ctx context.Context, org *organization, dollars int) error 
 		}
 		return err
 	}
+	if httpsHost(checkout.URL) != "checkout.stripe.com" {
+		return fmt.Errorf("Fly.io gave a payment page that isn't on checkout.stripe.com, so flyctl won't show it. "+
+			"Nothing was charged. Buy at https://fly.io/dashboard/%s/billing", org.RawSlug)
+	}
 
 	out := &buyOutput{
 		Organization: org.RawSlug,
@@ -57,7 +60,7 @@ func buyWithCheckout(ctx context.Context, org *organization, dollars int) error 
 		return nil
 	}
 
-	if !strings.HasPrefix(checkout.URL, "https://") || openURL(checkout.URL) != nil {
+	if openURL(checkout.URL) != nil {
 		fmt.Fprintf(io.ErrOut, "Pay on this Stripe page: %s\n", checkout.URL)
 	} else {
 		fmt.Fprintf(io.ErrOut, "Opening %s\n", checkout.URL)

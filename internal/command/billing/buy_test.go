@@ -1,7 +1,9 @@
 package billing
 
 import (
+	"cmp"
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -26,6 +28,8 @@ type linkFake struct {
 	decisions   []string
 	tokenMisses int
 	createExit  int
+	id          string
+	approvalURL *string
 }
 
 // As link-cli 1.4.1: create exits at pending_approval, a waiting retrieve prints the
@@ -35,6 +39,14 @@ func fakeLinkCLI(t *testing.T, f linkFake) (calls func() []string) {
 	if runtime.GOOS == "windows" {
 		t.Skip("link-cli is faked with a shell script")
 	}
+
+	created, err := json.Marshal(map[string]string{
+		"id":           cmp.Or(f.id, "lsrq_1"),
+		"status":       "pending_approval",
+		"approval_url": *cmp.Or(f.approvalURL, ptr("https://app.link.com/approve/lsrq_1")),
+		"_next":        "retrieve lsrq_1 --interval 2 --max-attempts 300",
+	})
+	require.NoError(t, err)
 
 	dir := t.TempDir()
 	callsFile := filepath.Join(dir, "calls")
@@ -51,7 +63,7 @@ count() { n=$(cat "$1" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$1"; e
 case "$1 $2" in
 "spend-request create")
 	echo 'Creating spend request…' >&2
-	echo '{"id":"lsrq_1","status":"pending_approval","approval_url":"https://app.link.com/approve/lsrq_1","_next":"retrieve lsrq_1 --interval 2 --max-attempts 300"}'
+	printf '%s\n' '`+string(created)+`'
 	exit `+strconv.Itoa(f.createExit)+` ;;
 "spend-request retrieve")
 	case "$*" in
@@ -172,6 +184,44 @@ func TestBuyWithLinkWaitsThroughEachStep(t *testing.T) {
 	assert.Len(t, calls(), 4, "create, two waits, the token")
 }
 
+func TestBuyWithLinkRefusesAnUnsafeSpendRequestID(t *testing.T) {
+	h, paid := linkHarness(t)
+	for _, id := range []string{"lsrq_1&calc.exe", "lsrq_1|calc", "lsrq 1", strings.Repeat("a", 129)} {
+		calls := fakeLinkCLI(t, linkFake{id: id, decisions: []string{approved}})
+
+		r := h.run(t, runBuy, "credits buy", "25", "--org", "acme", "--pay-with", "link", "--yes")
+		assert.EqualError(t, r.err, "link-cli gave a spend request ID flyctl won't use. Nothing was charged", id)
+		assert.Len(t, calls(), 1, "no retrieve with that ID")
+	}
+	assert.Empty(t, *paid)
+}
+
+func TestBuyWithLinkShowsOnlyALinkApprovalURL(t *testing.T) {
+	for url, shown := range map[string]bool{
+		"https://app.link.com/approve/lsrq_1":                     true,
+		"https://LINK.com/approve/lsrq_1":                         true,
+		"":                                                        false,
+		"http://app.link.com/approve/lsrq_1":                      false,
+		"https://app.link.com.evil.example/approve":               false,
+		"https://app.link.com@evil.example/approve":               false,
+		"https://app.link.com:444/approve":                        false,
+		"https://notlink.com/approve":                             false,
+		"https://app.link.com/a\x1b]8;;https://evil.example\x07x": false,
+	} {
+		fakeLinkCLI(t, linkFake{approvalURL: &url, decisions: []string{approved}})
+		h, _ := linkHarness(t)
+
+		r := h.run(t, runBuy, "credits buy", "25", "--org", "acme", "--pay-with", "link", "--yes")
+		require.NoError(t, r.err, url)
+		if shown {
+			assert.Contains(t, r.stderr, "Approve it in the Link app: "+url+"  (up to 30 minutes)\n")
+		} else {
+			assert.Contains(t, r.stderr, "Approve it in the Link app (up to 30 minutes).\n", url)
+			assert.NotContains(t, r.stderr, "evil", url)
+		}
+	}
+}
+
 func TestBuyWithLinkJSON(t *testing.T) {
 	fakeLinkCLI(t, linkFake{decisions: []string{approved}})
 	h, _ := linkHarness(t)
@@ -202,6 +252,16 @@ func TestBuyWithSPT(t *testing.T) {
 	r = h.run(t, runBuy, "credits buy", "25", "--org", "acme", "--spt", "-", "--yes")
 	assert.EqualError(t, r.err, "--spt - reads the payment token from stdin, and stdin was empty")
 	assert.Len(t, *paid, 2)
+
+	h.stdin, h.interactive = "spt_typed\n", true
+	r = h.run(t, runBuy, "credits buy", "25", "--org", "acme", "--spt", "-", "--yes")
+	assert.EqualError(t, r.err, "--spt - reads the payment token from stdin, and stdin is a terminal. Pipe the token in")
+	assert.Len(t, *paid, 2)
+
+	h.stdin, h.interactive = strings.Repeat("a", 10_000), false
+	r = h.run(t, runBuy, "credits buy", "25", "--org", "acme", "--spt", "-", "--yes")
+	require.NoError(t, r.err)
+	assert.Len(t, (*paid)[2], 4096, "stdin is read up to 4 KiB")
 }
 
 func TestBuyWithLinkRenewsAChallengeThatRunsOut(t *testing.T) {
@@ -271,6 +331,15 @@ func TestBuyWithLinkPaymentErrors(t *testing.T) {
 	}
 }
 
+func withNetwork(id string) *uiex.MPPChallenge {
+	ch := challenge(2500, 10*time.Minute)
+	ch.NetworkID = id
+
+	return ch
+}
+
+const unsafeNetwork = "Fly.io sent a payment request with a network ID flyctl won't use. Nothing was charged"
+
 func TestBuyWithLinkChallengeErrors(t *testing.T) {
 	h, paid := linkHarness(t)
 	for _, c := range []struct {
@@ -290,6 +359,10 @@ func TestBuyWithLinkChallengeErrors(t *testing.T) {
 			want: "Fly.io asked for $50.00 USD, not the $25.00 you confirmed. Nothing was charged"},
 		{challenge: &uiex.MPPChallenge{AmountCents: 2500, Currency: "eur", Expires: time.Now().Add(time.Hour)},
 			want: "Fly.io asked for $25.00 EUR, not the $25.00 you confirmed. Nothing was charged"},
+		{challenge: withNetwork("profile_x&calc.exe"), want: unsafeNetwork},
+		{challenge: withNetwork("net fly"), want: unsafeNetwork},
+		{challenge: withNetwork(""), want: unsafeNetwork},
+		{challenge: withNetwork(strings.Repeat("a", 129)), want: unsafeNetwork},
 	} {
 		h.uiex.RequestMPPChallengeFunc = func(context.Context, string, int) (*uiex.MPPChallenge, error) {
 			return c.challenge, c.err
@@ -377,16 +450,41 @@ func TestBuyWithCheckoutPrintsTheURLWhenItCantOpenIt(t *testing.T) {
 	assert.Contains(t, r.stderr, "Pay on this Stripe page: https://checkout.stripe.com/c/pay/cs_test_1\n")
 }
 
-func TestBuyWithCheckoutOpensOnlyHTTPS(t *testing.T) {
-	h, opened := checkoutHarness(t, uiex.CreditCheckout{Status: "complete", Credit: "added"})
-	h.uiex.CreateCreditCheckoutFunc = func(context.Context, string, int) (*uiex.CreditCheckout, error) {
-		return &uiex.CreditCheckout{ID: "cs_test_1", URL: "file:///etc/passwd", AmountCents: 5000}, nil
+func TestBuyWithCheckoutOnlyOnStripe(t *testing.T) {
+	for _, url := range []string{
+		"file:///etc/passwd",
+		"http://checkout.stripe.com/c/pay/cs_test_1",
+		"https://checkout.stripe.com.evil.example/c/pay/cs_test_1",
+		"https://checkout.stripe.com@evil.example/c/pay/cs_test_1",
+		"https://checkout.stripe.com:8443/c/pay/cs_test_1",
+		"https://checkout.stripe.com/c/pay/cs_test_1\x1b]8;;https://evil.example\x07",
+	} {
+		for _, noWait := range []bool{false, true} {
+			h, opened := checkoutHarness(t)
+			h.uiex.CreateCreditCheckoutFunc = func(context.Context, string, int) (*uiex.CreditCheckout, error) {
+				return &uiex.CreditCheckout{ID: "cs_test_1", URL: url, AmountCents: 5000}, nil
+			}
+			args := []string{"50", "--org", "acme", "--pay-with", "checkout", "--yes"}
+			if noWait {
+				args = append(args, "--no-wait", "--json")
+			}
+
+			r := h.run(t, runBuy, "credits buy", args...)
+			assert.EqualError(t, r.err, "Fly.io gave a payment page that isn't on checkout.stripe.com, so flyctl won't show it. "+
+				"Nothing was charged. Buy at https://fly.io/dashboard/acme/billing", url)
+			assert.Empty(t, *opened)
+			assert.NotContains(t, r.stdout+r.stderr, "evil", url)
+			assert.NotContains(t, r.stdout+r.stderr, "passwd", url)
+		}
 	}
 
+	h, opened := checkoutHarness(t, uiex.CreditCheckout{Status: "complete", Credit: "added"})
+	h.uiex.CreateCreditCheckoutFunc = func(context.Context, string, int) (*uiex.CreditCheckout, error) {
+		return &uiex.CreditCheckout{ID: "cs_test_1", URL: "https://Checkout.Stripe.com/c/pay/cs_test_1", AmountCents: 5000}, nil
+	}
 	r := h.run(t, runBuy, "credits buy", "50", "--org", "acme", "--pay-with", "checkout", "--yes")
 	require.NoError(t, r.err)
-	assert.Empty(t, *opened)
-	assert.Contains(t, r.stderr, "Pay on this Stripe page: file:///etc/passwd\n")
+	assert.Equal(t, []string{"https://Checkout.Stripe.com/c/pay/cs_test_1"}, *opened, "the host in any case")
 }
 
 func TestBuyWithCheckoutPollsThroughErrors(t *testing.T) {
