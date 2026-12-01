@@ -41,6 +41,10 @@ deploy instead.`
 	return cmd
 }
 
+// unsetSecretsAndDeploy is secrets.UnsetSecretsAndDeploy, swapped in tests
+// to see the arguments runDetach passes.
+var unsetSecretsAndDeploy = secrets.UnsetSecretsAndDeploy
+
 func runDetach(ctx context.Context) error {
 	var (
 		appName    = appconfig.NameFromContext(ctx)
@@ -55,7 +59,7 @@ func runDetach(ctx context.Context) error {
 	}
 
 	secretsToUnset := []string{secretName}
-	err = secrets.UnsetSecretsAndDeploy(ctx, flapsClient, app, secretsToUnset, secrets.DeploymentArgs{
+	err = unsetSecretsAndDeploy(ctx, flapsClient, app, secretsToUnset, secrets.DeploymentArgs{
 		Stage:    false,
 		Detach:   false,
 		CheckDNS: true,

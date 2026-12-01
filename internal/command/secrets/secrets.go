@@ -73,6 +73,10 @@ type DeploymentArgs struct {
 	IgnoreYes bool
 }
 
+// newMachineDeployment is deploy.NewMachineDeployment, swapped in tests to
+// see the arguments DeploySecrets passes.
+var newMachineDeployment = deploy.NewMachineDeployment
+
 // DeploySecrets deploys machines with the new secret if this step is not to be skipped.
 func DeploySecrets(ctx context.Context, appName string, args DeploymentArgs) error {
 	out := iostreams.FromContext(ctx).Out
@@ -112,7 +116,7 @@ func DeploySecrets(ctx context.Context, appName string, args DeploymentArgs) err
 	}
 	ctx = appconfig.WithConfig(ctx, cfg)
 
-	md, err := deploy.NewMachineDeployment(ctx, deploy.MachineDeploymentArgs{
+	md, err := newMachineDeployment(ctx, deploy.MachineDeploymentArgs{
 		App:              app,
 		RestartOnly:      true,
 		SkipHealthChecks: args.Detach,
