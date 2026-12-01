@@ -87,57 +87,86 @@ func visibleCommands(t *testing.T) []visibleCommand {
 // rule is one check over the command tree. inScope picks the commands the
 // rule applies to (nil means every visible command); problem says what a
 // command in scope has to change to follow the rule, or returns "" if it
-// already does.
+// already does. exceptions are commands the rule deliberately doesn't hold
+// for, each with the reason, such as an interactive session that has no
+// result to print as JSON. Unlike the allowlists, they aren't expected to
+// shrink.
 type rule struct {
-	inScope func(c *cobra.Command) bool
-	problem func(c *cobra.Command) string
+	inScope    func(c *cobra.Command) bool
+	problem    func(c *cobra.Command) string
+	exceptions map[string]string
 }
 
-// checkRule compares the commands that break r with allowlist. A failing
-// command that isn't allowlisted fails the test, and so does an allowlisted
-// command that now passes, is out of the rule's scope, or no longer exists.
+// checkRule reports ruleFailures as test errors.
 func checkRule(t *testing.T, allowlist []string, r rule) {
 	t.Helper()
+
+	for _, failure := range ruleFailures(visibleCommands(t), allowlist, r) {
+		t.Error(failure)
+	}
+}
+
+// ruleFailures compares the commands that break r with its exceptions and
+// allowlist. A failing command in neither fails, and so does an entry for a
+// command that now passes, is out of the rule's scope, or no longer exists.
+func ruleFailures(cmds []visibleCommand, allowlist []string, r rule) []string {
+	var failures, newFailures []string
 
 	allowed := map[string]bool{}
 	for _, p := range allowlist {
 		if allowed[p] {
-			t.Errorf("allowlist lists %q twice", p)
+			failures = append(failures, fmt.Sprintf("allowlist lists %q twice", p))
 		}
 		allowed[p] = true
 	}
 
-	var newFailures []string
+	for p, reason := range r.exceptions {
+		if strings.TrimSpace(reason) == "" {
+			failures = append(failures, fmt.Sprintf("exception %q has no reason: say why the rule doesn't apply", p))
+		}
+		if allowed[p] {
+			failures = append(failures, fmt.Sprintf("%q is both an exception and allowlisted: keep one", p))
+		}
+	}
+
 	visible := map[string]bool{}
-	for _, vc := range visibleCommands(t) {
+	for _, vc := range cmds {
 		visible[vc.path] = true
+		_, excepted := r.exceptions[vc.path]
 
 		if r.inScope != nil && !r.inScope(vc.cmd) {
-			if allowed[vc.path] {
-				t.Errorf("%q is allowlisted but this rule no longer applies to it: check the change that moved it out of scope still meets the rule's intent, then delete the entry", vc.path)
+			if allowed[vc.path] || excepted {
+				failures = append(failures, fmt.Sprintf("%q is listed but this rule no longer applies to it: check the change that moved it out of scope still meets the rule's intent, then delete the entry", vc.path))
 			}
 			continue
 		}
 
 		problem := r.problem(vc.cmd)
 		switch {
-		case problem != "" && !allowed[vc.path]:
-			newFailures = append(newFailures, fmt.Sprintf("%q: %s", vc.path, problem))
+		case problem != "" && !allowed[vc.path] && !excepted:
+			newFailures = append(newFailures, fmt.Sprintf("%q: %s (or, if the rule really doesn't fit this command, add it to the rule's exceptions with the reason)", vc.path, problem))
 		case problem == "" && allowed[vc.path]:
-			t.Errorf("%q now passes this rule: delete it from the allowlist", vc.path)
+			failures = append(failures, fmt.Sprintf("%q now passes this rule: delete it from the allowlist", vc.path))
+		case problem == "" && excepted:
+			failures = append(failures, fmt.Sprintf("%q now passes this rule: delete its exception", vc.path))
 		}
 	}
 
 	for p := range allowed {
 		if !visible[p] {
-			t.Errorf("allowlist entry %q is not a visible command: delete it", p)
+			failures = append(failures, fmt.Sprintf("allowlist entry %q is not a visible command: delete it", p))
+		}
+	}
+	for p := range r.exceptions {
+		if !visible[p] {
+			failures = append(failures, fmt.Sprintf("exception %q is not a visible command: delete it", p))
 		}
 	}
 
+	sort.Strings(failures)
 	sort.Strings(newFailures)
-	for _, failure := range newFailures {
-		t.Error(failure)
-	}
+
+	return append(failures, newFailures...)
 }
 
 func TestCommandTree_HasShortDescription(t *testing.T) {
@@ -276,9 +305,107 @@ func TestCommandTree_DestructiveCommandsHaveYes(t *testing.T) {
 // as streaming has no result, only a live stream, so it is out of scope.
 func TestCommandTree_HasJSONOutput(t *testing.T) {
 	checkRule(t, missingJSONAllowlist, rule{
-		inScope: func(c *cobra.Command) bool { return c.Runnable() && !command.IsStreamingCommand(c) },
-		problem: func(c *cobra.Command) string { return missingFlag(c, flagnames.JSONOutput) },
+		inScope:    func(c *cobra.Command) bool { return c.Runnable() && !command.IsStreamingCommand(c) },
+		problem:    func(c *cobra.Command) string { return missingFlag(c, flagnames.JSONOutput) },
+		exceptions: noJSONResultExceptions,
 	})
+}
+
+// commandPath is c's path without the root's name, such as "machine list".
+func commandPath(c *cobra.Command) string {
+	return strings.TrimPrefix(c.CommandPath(), c.Root().Name()+" ")
+}
+
+// Every runnable command shows at least one example of itself in --help.
+// Agents and people both learn a command fastest from a working invocation,
+// such as the flags a script needs or the --json form.
+func TestCommandTree_HasExamples(t *testing.T) {
+	checkRule(t, missingExampleAllowlist, rule{
+		inScope: func(c *cobra.Command) bool { return c.Runnable() },
+		problem: func(c *cobra.Command) string {
+			if strings.TrimSpace(c.Example) == "" {
+				return "add an Example"
+			}
+
+			// Accept the command under its name or any alias.
+			path := commandPath(c)
+			parent := strings.TrimSuffix(path, c.Name())
+			for _, name := range append([]string{c.Name()}, c.Aliases...) {
+				if strings.Contains(c.Example, parent+name) {
+					return ""
+				}
+			}
+
+			return fmt.Sprintf("the Example doesn't run %q", path)
+		},
+	})
+}
+
+// mutatingVerbs are words that, as the name of a command or a hyphenated part
+// of it, mark it as creating or changing something.
+var mutatingVerbs = map[string]bool{
+	"create": true, "add": true, "allocate": true, "attach": true, "clone": true,
+	"deploy": true, "disable": true, "enable": true, "extend": true, "fork": true,
+	"import": true, "launch": true, "move": true, "promote": true, "restart": true,
+	"rotate": true, "run": true, "scale": true, "set": true, "start": true,
+	"stop": true, "suspend": true, "update": true, "upgrade": true,
+}
+
+// localGroups only change the local machine: settings, the WireGuard agent,
+// agent and MCP configuration, flyctl itself.
+var localGroups = map[string]bool{
+	"agent": true, "settings": true, "mcp": true, "skills": true, "version": true,
+}
+
+func isMutating(c *cobra.Command) bool {
+	for _, word := range strings.Split(c.Name(), "-") {
+		if mutatingVerbs[word] {
+			return true
+		}
+	}
+
+	return false
+}
+
+// A command that changes something on Fly.io offers --yes, as destructive
+// ones must. Where it asks before acting (a charge, a restart), --yes is how a
+// script or agent consents up front; where it doesn't ask yet, accepting --yes
+// means callers can pass it everywhere, and a confirmation added later won't
+// break them.
+func TestCommandTree_MutatingCommandsHaveYes(t *testing.T) {
+	checkRule(t, mutatingWithoutYesAllowlist, rule{
+		inScope: func(c *cobra.Command) bool {
+			return c.Runnable() && isMutating(c) && !isDestructive(c) &&
+				!localGroups[strings.Fields(commandPath(c))[0]]
+		},
+		problem:    func(c *cobra.Command) string { return missingFlag(c, flagnames.Yes) },
+		exceptions: mutatingWithoutYesExceptions,
+	})
+}
+
+// outputFormatWords in a flag's description mean it picks an output format.
+var outputFormatWords = regexp.MustCompile(`(?i)\b(json|yaml|toml|csv|table|output format)\b`)
+
+// Machine-readable output is always --json. A second flag that also picks a
+// format (--output json, --format yaml) splits the contract: agents learn one
+// and the other behaves differently.
+func TestCommandTree_OneOutputFormatFlag(t *testing.T) {
+	checkRule(t, nil, rule{problem: func(c *cobra.Command) string {
+		var bad []string
+		c.LocalFlags().VisitAll(func(f *pflag.Flag) {
+			switch f.Name {
+			case "format", "output-format", "output", "out":
+				if outputFormatWords.MatchString(f.Usage) {
+					bad = append(bad, "--"+f.Name)
+				}
+			}
+		})
+		if len(bad) > 0 {
+			return fmt.Sprintf("%s picks an output format: use --json (flag.JSONOutput) instead", strings.Join(bad, ", "))
+		}
+
+		return ""
+	}})
 }
 
 // standardFlag is how a flag shared across many commands must be declared
@@ -439,5 +566,66 @@ func TestImportantCommandsFit(t *testing.T) {
 		if width := 2 + importantCommandWidth + 1 + len(c.Short); width > 80 {
 			t.Errorf("%s: summary line is %d columns, want at most 80: %q", c.Name(), width, c.Short)
 		}
+	}
+}
+
+// The checker itself: allowlists only shrink, and exceptions need a reason
+// and must still be needed.
+func TestRuleFailures(t *testing.T) {
+	root := &cobra.Command{Use: "fly"}
+	cmds := []visibleCommand{}
+	for _, name := range []string{"good", "bad", "other-bad"} {
+		c := &cobra.Command{Use: name, Short: name, Run: func(*cobra.Command, []string) {}}
+		root.AddCommand(c)
+		cmds = append(cmds, visibleCommand{path: name, cmd: c})
+	}
+
+	base := rule{problem: func(c *cobra.Command) string {
+		if strings.Contains(c.Name(), "bad") {
+			return "fix it"
+		}
+
+		return ""
+	}}
+
+	cases := []struct {
+		name       string
+		allowlist  []string
+		exceptions map[string]string
+		inScope    func(*cobra.Command) bool
+		want       []string // substrings, one per expected failure
+	}{
+		{name: "all listed", allowlist: []string{"bad", "other-bad"}},
+		{name: "new failure", allowlist: []string{"bad"}, want: []string{`"other-bad": fix it`}},
+		{name: "fixed command still listed", allowlist: []string{"bad", "other-bad", "good"}, want: []string{`"good" now passes`}},
+		{name: "listed twice", allowlist: []string{"bad", "bad", "other-bad"}, want: []string{"twice"}},
+		{name: "gone command", allowlist: []string{"bad", "other-bad", "gone"}, want: []string{`"gone" is not a visible command`}},
+		{name: "exception", allowlist: []string{"bad"}, exceptions: map[string]string{"other-bad": "can't"}},
+		{name: "exception without reason", allowlist: []string{"bad"}, exceptions: map[string]string{"other-bad": ""}, want: []string{"has no reason"}},
+		{name: "exception that passes", allowlist: []string{"bad", "other-bad"}, exceptions: map[string]string{"good": "can't"}, want: []string{"delete its exception"}},
+		{name: "in both lists", allowlist: []string{"bad", "other-bad"}, exceptions: map[string]string{"bad": "can't"}, want: []string{"both an exception and allowlisted"}},
+		{
+			name: "listed but out of scope", allowlist: []string{"bad", "other-bad"},
+			inScope: func(c *cobra.Command) bool { return c.Name() != "bad" },
+			want:    []string{`"bad" is listed but this rule no longer applies`},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			r := base
+			r.exceptions = tc.exceptions
+			r.inScope = tc.inScope
+
+			got := ruleFailures(cmds, tc.allowlist, r)
+			if len(got) != len(tc.want) {
+				t.Fatalf("got %d failures, want %d: %q", len(got), len(tc.want), got)
+			}
+			for i, want := range tc.want {
+				if !strings.Contains(got[i], want) {
+					t.Errorf("failure %d = %q, want it to contain %q", i, got[i], want)
+				}
+			}
+		})
 	}
 }
