@@ -690,11 +690,10 @@ func printURL(ctx context.Context, s *session, name string, withAuth bool) error
 	return nil
 }
 
-// printPrivateURLHint says what a private URL means and how to change who can
-// open it. It goes to stderr so scripts reading the URL and Auth lines are
-// unaffected. The commands it suggests name the organization when the session
-// has one, since it may have come from --org or FLY_ORG and a pasted command
-// would otherwise resolve to the saved default.
+// printPrivateURLHint says who can open a private URL and how to make it
+// public. It goes to stderr so scripts reading stdout are unaffected. The
+// command names the org when the session has one, since it may have come from
+// --org or FLY_ORG and a pasted command would otherwise use the saved default.
 func printPrivateURLHint(io *iostreams.IOStreams, name, org, access string) {
 	target := name
 	if org != "" {
@@ -703,20 +702,14 @@ func printPrivateURLHint(io *iostreams.IOStreams, name, org, access string) {
 
 	switch access {
 	case "admins":
-		fmt.Fprintf(io.ErrOut, "\nThis URL is private: only signed-in admins of the sprite's organization can open it.\n")
+		fmt.Fprintf(io.ErrOut, "\nPrivate: only signed-in org admins can open it.\n")
 	case "org_users":
-		fmt.Fprintf(io.ErrOut, "\nThis URL is private: only signed-in members of the sprite's organization can open it.\n")
+		fmt.Fprintf(io.ErrOut, "\nPrivate: only signed-in org members can open it.\n")
 	default:
-		fmt.Fprintf(io.ErrOut, "\nThis URL is private (private-access: %s).\n", access)
+		fmt.Fprintf(io.ErrOut, "\nPrivate (private-access: %s).\n", access)
 	}
 
-	fmt.Fprintf(io.ErrOut, "Other requests, like a plain curl, are redirected to sign in.\n")
-
-	if access == "admins" {
-		fmt.Fprintf(io.ErrOut, "To let every member open it, run: fly sprites config update %s --private-access org_users\n", target)
-	}
-
-	fmt.Fprintf(io.ErrOut, "To make it public, with no authentication at all, run: fly sprites config update %s --url-auth public\n", target)
+	fmt.Fprintf(io.ErrOut, "Make it public: fly sprites config update %s --url-auth public\n", target)
 }
 
 func newURLUpdate() *cobra.Command {
