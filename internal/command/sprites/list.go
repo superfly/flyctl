@@ -26,16 +26,18 @@ func newList() *cobra.Command {
 
 		long = `List the sprites in the selected organization.
 
-In a terminal this prints a table. When the output is piped it prints one
-sprite name per line, for use in scripts. Use --json for full details.
+In a terminal this prints a table. When the output is piped, or with --quiet,
+it prints one sprite name per line, for use in scripts. Use --json for full
+details.
 `
 	)
 
-	cmd := newCommand("list [flags]", short, long, runList)
+	cmd := newOrgCommand("list [flags]", short, long, runList)
 	cmd.Args = cobra.NoArgs
 	cmd.Aliases = []string{"ls"}
 	cmd.Example = `  fly sprites list
   fly sprites list -o my-org --prefix dev
+  fly sprites list -q
   fly sprites list --json | jq '.sprites[].name'`
 
 	flag.Add(cmd,
@@ -48,6 +50,11 @@ sprite name per line, for use in scripts. Use --json for full details.
 			Name:        "watch",
 			Shorthand:   "w",
 			Description: "Refresh the list until interrupted",
+		},
+		flag.Bool{
+			Name:        "quiet",
+			Shorthand:   "q",
+			Description: "Only list sprite names, one per line, even in a terminal",
 		},
 	)
 
@@ -117,10 +124,19 @@ func runList(ctx context.Context, s *session) error {
 		prefix  = flag.GetString(ctx, "prefix")
 		jsonOut = flag.GetBool(ctx, "json")
 		watch   = flag.GetBool(ctx, "watch")
+		quiet   = flag.GetBool(ctx, "quiet")
 	)
 
 	if jsonOut && watch {
 		return errors.New("--json cannot be combined with --watch")
+	}
+
+	if quiet && watch {
+		return errors.New("--quiet cannot be combined with --watch")
+	}
+
+	if quiet && jsonOut {
+		return errors.New("--quiet cannot be combined with --json")
 	}
 
 	if watch {
@@ -129,7 +145,7 @@ func runList(ctx context.Context, s *session) error {
 
 	result, err := s.Client.ListAllSpritesResult(ctx, prefix, nil)
 	if err != nil {
-		return fmt.Errorf("failed to list sprites: %w", err)
+		return listError(err)
 	}
 
 	switch {
@@ -140,7 +156,15 @@ func runList(ctx context.Context, s *session) error {
 		}
 
 		return writeJSON(io.Out, out)
-	case !io.IsStdoutTTY():
+	case quiet || !io.IsStdoutTTY():
+		// Piped output is one name per line, so an empty listing writes
+		// nothing to stdout. A person piping it into a pager can't tell that
+		// from a failure, so say so on their terminal. Not when stderr is
+		// redirected too, where a script would read the notice as names.
+		if len(result.Sprites) == 0 && io.IsStderrTTY() {
+			fmt.Fprintln(io.ErrOut, emptyListMessage(s, prefix))
+		}
+
 		for _, sprite := range result.Sprites {
 			fmt.Fprintln(io.Out, sprite.Name())
 		}
@@ -153,11 +177,7 @@ func runList(ctx context.Context, s *session) error {
 
 func renderList(io *iostreams.IOStreams, s *session, result *sprites.ListResult, prefix string) error {
 	if len(result.Sprites) == 0 {
-		if prefix != "" {
-			fmt.Fprintf(io.Out, "No sprites found with prefix '%s' in organization %s\n", prefix, s.orgDisplay())
-		} else {
-			fmt.Fprintf(io.Out, "No sprites found in organization %s\n", s.orgDisplay())
-		}
+		fmt.Fprintln(io.Out, emptyListMessage(s, prefix))
 
 		return nil
 	}
@@ -185,6 +205,25 @@ func renderList(io *iostreams.IOStreams, s *session, result *sprites.ListResult,
 	}
 
 	return render.Table(io.Out, "", rows, "Name", "Status", "URL", "Created", "Last Running")
+}
+
+// listError adds what failed to an error from listing sprites. The SDK adds
+// "failed to list sprites" itself to transport errors, such as a rejected
+// token, but returns API errors (any status of 400 or more) bare.
+func listError(err error) error {
+	if strings.HasPrefix(err.Error(), "failed to list sprites") {
+		return err
+	}
+
+	return fmt.Errorf("failed to list sprites: %w", err)
+}
+
+func emptyListMessage(s *session, prefix string) string {
+	if prefix != "" {
+		return fmt.Sprintf("No sprites found with prefix '%s' in organization %s", prefix, s.orgDisplay())
+	}
+
+	return "No sprites found in organization " + s.orgDisplay()
 }
 
 // listSummary reports how many sprites are in each state against the
@@ -230,7 +269,7 @@ func watchList(ctx context.Context, s *session, prefix string) error {
 				return nil
 			}
 
-			return fmt.Errorf("failed to list sprites: %w", err)
+			return listError(err)
 		}
 
 		// Redraw in place on a terminal. Anywhere else, such as a pipe to

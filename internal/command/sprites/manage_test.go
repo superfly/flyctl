@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flyerr"
 )
 
@@ -34,6 +35,7 @@ func TestCommandTree(t *testing.T) {
 	assert.Contains(t, root.Aliases, "sprite")
 
 	// Every command says what it does, and every leaf takes the shared flags.
+	// list acts on an organization, so its --sprite is hidden and ignored.
 	var walk func(cmd *cobra.Command)
 	walk = func(cmd *cobra.Command) {
 		assert.NotEmpty(t, cmd.Short, cmd.CommandPath())
@@ -41,7 +43,10 @@ func TestCommandTree(t *testing.T) {
 
 		if cmd.Runnable() {
 			assert.NotNil(t, cmd.Flags().Lookup("org"), cmd.CommandPath())
-			assert.NotNil(t, cmd.Flags().Lookup("sprite"), cmd.CommandPath())
+
+			f := cmd.Flags().Lookup("sprite")
+			require.NotNil(t, f, cmd.CommandPath())
+			assert.Equal(t, cmd.CommandPath() == "sprites list", f.Hidden, cmd.CommandPath())
 		}
 
 		for _, child := range cmd.Commands() {
@@ -78,7 +83,7 @@ func TestRequireSessionSkipsLoginWithEnvToken(t *testing.T) {
 
 	// With a token in the environment there is no Fly.io session to check,
 	// so the context is returned untouched rather than examined.
-	ctx := context.Background()
+	ctx := flag.NewContext(context.Background(), newInfo().Flags())
 
 	got, err := requireSession(ctx)
 	require.NoError(t, err)

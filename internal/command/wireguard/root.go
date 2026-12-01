@@ -96,6 +96,7 @@ terminal, both are required. See peer names with ` + "`fly wireguard list`" + `.
 		command.RequireSession,
 	)
 	cmd.Args = cobra.MaximumNArgs(2)
+	flag.Add(cmd, flag.YesNoop())
 
 	return cmd
 }
@@ -114,6 +115,7 @@ you belong to. Starts the agent if it isn't running.`
 		command.RequireSession,
 	)
 	cmd.Args = cobra.MaximumNArgs(1)
+	flag.Add(cmd, flag.YesNoop())
 
 	return cmd
 }

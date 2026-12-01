@@ -68,8 +68,8 @@ func parseRemotePaths(ctx context.Context, s *session, args []string) ([]remoteP
 	var fallback *sprites.Sprite
 
 	for i, arg := range args {
-		if name, p, ok := strings.Cut(arg, ":"); ok && name != "" && !strings.Contains(name, "/") {
-			paths[i] = remotePath{sprite: s.Client.Sprite(name), path: p}
+		if name, ok := inlineSprite(arg); ok {
+			paths[i] = remotePath{sprite: s.Client.Sprite(name), path: strings.TrimPrefix(arg, name+":")}
 			continue
 		}
 
@@ -101,6 +101,7 @@ input is refused rather than emptying the file.
 	)
 
 	cmd := newCommand("edit [flags] [<sprite>:]<path>", short, long, runFileEdit)
+	setSpriteArgs(cmd, spriteArgsPath)
 	cmd.Args = cobra.ExactArgs(1)
 
 	return streaming(cmd)
@@ -301,6 +302,7 @@ directory that each source is copied into.
 	)
 
 	cmd := newCommand("push [flags] <source>... [<sprite>:]<path>", short, long, runFilePush)
+	setSpriteArgs(cmd, spriteArgsPath)
 	cmd.Args = cobra.MinimumNArgs(2)
 	cmd.Example = `  fly sprites file push -s my-sprite ./config.yml /etc/app/config.yml
   fly sprites file push ./config.yml my-sprite:/etc/app/config.yml
@@ -512,6 +514,7 @@ sprites.
 	)
 
 	cmd := newCommand("pull [flags] [<sprite>:]<path>... <target>", short, long, runFilePull)
+	setSpriteArgs(cmd, spriteArgsPath)
 	cmd.Args = cobra.MinimumNArgs(2)
 	cmd.Example = `  fly sprites file pull -s my-sprite /var/log/app.log .
   fly sprites file pull -s my-sprite /etc/app/config.yml ./config.yml

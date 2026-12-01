@@ -31,6 +31,7 @@ Everything after the path is passed to curl.
 	)
 
 	cmd := newCommand("api [flags] <path> [curl options]", short, long, runAPI)
+	setSpriteArgs(cmd, spriteArgsOptional)
 	cmd.Args = cobra.MinimumNArgs(1)
 	cmd.Example = `  fly sprites api /v1/sprites
   fly sprites api -s my-sprite /checkpoints

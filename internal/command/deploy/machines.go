@@ -51,17 +51,20 @@ type MachineDeployment interface {
 }
 
 type MachineDeploymentArgs struct {
-	App                   *flaps.App
-	DeploymentImage       string
-	Strategy              string
-	EnvFromFlags          []string
-	PrimaryRegionFlag     string
-	SkipSmokeChecks       bool
-	SkipHealthChecks      bool
-	SkipDNSChecks         bool
-	SkipReleaseCommand    bool
-	MaxUnavailable        *float64
-	RestartOnly           bool
+	App                *flaps.App
+	DeploymentImage    string
+	Strategy           string
+	EnvFromFlags       []string
+	PrimaryRegionFlag  string
+	SkipSmokeChecks    bool
+	SkipHealthChecks   bool
+	SkipDNSChecks      bool
+	SkipReleaseCommand bool
+	MaxUnavailable     *float64
+	RestartOnly        bool
+	// IgnoreYesFlag stops a --yes on the running command from answering the
+	// deployment's prompts, for commands that take --yes for other reasons.
+	IgnoreYesFlag         bool
 	WaitTimeout           *time.Duration
 	StopSignal            string
 	LeaseTimeout          *time.Duration
@@ -148,6 +151,7 @@ type machineDeployment struct {
 	skipReleaseCommand    bool
 	maxUnavailable        float64
 	restartOnly           bool
+	ignoreYesFlag         bool
 	waitTimeout           time.Duration
 	stopSignal            string
 	leaseTimeout          time.Duration
@@ -274,6 +278,7 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 		skipDNSChecks:         args.SkipDNSChecks,
 		skipReleaseCommand:    args.SkipReleaseCommand,
 		restartOnly:           args.RestartOnly,
+		ignoreYesFlag:         args.IgnoreYesFlag,
 		maxUnavailable:        maxUnavailable,
 		waitTimeout:           waitTimeout,
 		stopSignal:            args.StopSignal,
@@ -541,7 +546,7 @@ func (md *machineDeployment) validateNoDetachedBluegreenMachines(activeMachines 
 }
 
 func (md *machineDeployment) setVolumes(ctx context.Context) error {
-	if len(md.appConfig.Mounts) == 0 {
+	if md.restartOnly || len(md.appConfig.Mounts) == 0 {
 		return nil
 	}
 
@@ -587,6 +592,11 @@ func consumeAvailableVolumeCount(counts map[string]map[string]int, name, region 
 }
 
 func (md *machineDeployment) validateVolumeConfig(ctx context.Context) error {
+	// Restarts reuse each Machine's existing mounts.
+	if md.restartOnly {
+		return nil
+	}
+
 	machineGroups := lo.GroupBy(
 		lo.Map(md.machineSet.GetMachines(), func(lm machine.LeasableMachine, _ int) *fly.Machine {
 			return lm.Machine()
@@ -619,7 +629,7 @@ func (md *machineDeployment) validateVolumeConfig(ctx context.Context) error {
 					msg := fmt.Sprintf("Warning! machine %s [%s] has a volume mounted but app config does not specify a volume.\nThis usually indicates a misconfiguration.", m.ID, groupName)
 					fmt.Fprintln(md.io.ErrOut, md.colorize.Red(msg))
 
-					if !flag.GetYes(ctx) {
+					if md.ignoreYesFlag || !flag.GetYes(ctx) {
 						switch confirmed, err := prompt.Confirm(ctx, "Do you still want to continue and detach the volume? This will replace the machine."); {
 						case err == nil:
 							if !confirmed {

@@ -107,6 +107,10 @@ func RunCreate(ctx context.Context) (err error) {
 		name = haikunator.GeneratedAppName()
 	default:
 		if name, err = prompt.SelectAppName(ctx); err != nil {
+			if prompt.IsNonInteractive(err) {
+				err = prompt.NonInteractiveError("an app name must be specified when not running interactively: pass it as the first argument or with --name, or pass --generate-name to have one made up")
+			}
+
 			return
 		}
 		if name == "" {

@@ -197,6 +197,7 @@ var runOrCreateFlags = flag.Set{
 	},
 	flag.String{
 		Name:        "org",
+		Shorthand:   "o",
 		Description: `The organization that will own the app`,
 	},
 	flag.Bool{
@@ -695,7 +696,7 @@ func selectAppName(ctx context.Context) (name string, err error) {
 	const msg = "App Name:"
 
 	if err = prompt.String(ctx, &name, msg, "", false); prompt.IsNonInteractive(err) {
-		err = prompt.NonInteractiveError("name argument or flag must be specified when not running interactively")
+		err = prompt.NonInteractiveError("an app name must be specified when not running interactively: pass --app <name>")
 	}
 
 	return

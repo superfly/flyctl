@@ -50,6 +50,7 @@ After creating the sprite, this command opens a console in it unless
 	)
 
 	cmd := newCommand("create [flags] [sprite-name]", short, long, runCreate)
+	setSpriteArgs(cmd, spriteArgsNew)
 	cmd.Args = cobra.MaximumNArgs(1)
 	cmd.Example = `  fly sprites create my-sprite
   fly sprites create -o my-org dev-sprite --label env:dev
@@ -146,15 +147,20 @@ This cannot be undone.
 	)
 
 	cmd := newCommand("destroy [flags] [sprite-name]", short, long, runDestroy)
+	setSpriteArgs(cmd, spriteArgsName)
 	cmd.Args = cobra.MaximumNArgs(1)
 	cmd.Aliases = []string{"delete", "rm"}
 
 	flag.Add(cmd,
 		flag.Yes(),
 		flag.JSONOutput(),
+		// --force comes from the standalone sprite CLI, so it still works, but
+		// it's hidden: on fly machine destroy, --force kills a running
+		// Machine rather than skipping the prompt.
 		flag.Bool{
 			Name:        "force",
 			Description: "Skip the confirmation prompt (same as --yes)",
+			Hidden:      true,
 		},
 	)
 
@@ -254,6 +260,7 @@ The file is the same one the standalone sprite CLI reads and writes.
 	)
 
 	cmd := newCommand("use [flags] [sprite-name]", short, long, runUse)
+	setSpriteArgs(cmd, spriteArgsName)
 	cmd.Args = cobra.MaximumNArgs(1)
 
 	flag.Add(cmd,
@@ -369,6 +376,7 @@ creation and last running times, URL, who may reach the URL, and labels.
 	)
 
 	cmd := newCommand("info [flags] [sprite-name]", short, long, runInfo)
+	setSpriteArgs(cmd, spriteArgsName)
 	cmd.Args = cobra.MaximumNArgs(1)
 	cmd.Aliases = []string{"status"}
 
@@ -451,6 +459,7 @@ Use 'fly sprites config update' to change them.
 	)
 
 	cmd := newCommand("config [flags] [sprite-name]", short, long, runConfigShow)
+	setSpriteArgs(cmd, spriteArgsName)
 	cmd.Args = cobra.MaximumNArgs(1)
 
 	flag.Add(cmd, flag.JSONOutput())
@@ -528,6 +537,7 @@ only). --private-access applies to private URLs and is "admins" or "org_users".
 	)
 
 	cmd := newCommand("update [flags] [sprite-name]", short, long, runConfigUpdate)
+	setSpriteArgs(cmd, spriteArgsName)
 	cmd.Args = cobra.MaximumNArgs(1)
 	cmd.Example = `  fly sprites config update --url-auth public
   fly sprites config update my-sprite --label env:prod --label team:web
@@ -620,6 +630,7 @@ To change who may reach it, use 'fly sprites config update --url-auth'.
 	)
 
 	cmd := newCommand("url [flags] [sprite-name]", short, long, runURL)
+	setSpriteArgs(cmd, spriteArgsName)
 	cmd.Args = cobra.MaximumNArgs(1)
 
 	flag.Add(cmd, flag.JSONOutput())

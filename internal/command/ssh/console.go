@@ -6,6 +6,7 @@ import (
 	"os"
 	"runtime"
 	"slices"
+	"strings"
 	"time"
 
 	surveyterminal "github.com/AlecAivazis/survey/v2/terminal"
@@ -76,6 +77,7 @@ func stdArgsSSH(cmd *cobra.Command) {
 		flag.Bool{
 			Name:        "pty",
 			Description: "Allocate a pseudo-terminal (default: on when no command is provided)",
+			Aliases:     []string{"tty"},
 		},
 		flag.String{
 			Name:        "user",
@@ -400,6 +402,10 @@ func selectMachine(ctx context.Context, app *flaps.App) (machine *fly.Machine, e
 
 		if len(namesWithRegion) > 1 {
 			if err = prompt.Select(ctx, &selected, "Select VM:", "", namesWithRegion...); err != nil {
+				if prompt.IsNonInteractive(err) {
+					err = prompt.NonInteractiveError("--select needs a terminal to pick a machine: pass --machine <id> instead (fly machine list shows IDs)")
+				}
+
 				return nil, fmt.Errorf("selecting VM: %w", workflowPromptError(err, tracing.WorkflowErrorSSHMachinePrompt))
 			}
 		} else if len(machines) == 1 {
@@ -507,6 +513,10 @@ func selectContainer(ctx context.Context, machine *fly.Machine) (container strin
 			if len(availableContainers) > 1 {
 				if flag.GetBool(ctx, "select") {
 					if err = prompt.Select(ctx, &selected, "Select container:", "", availableContainers...); err != nil {
+						if prompt.IsNonInteractive(err) {
+							err = prompt.NonInteractiveError(fmt.Sprintf("--select needs a terminal to pick a container: pass --container <name> instead (machine %s has %s)", machine.ID, strings.Join(availableContainers, ", ")))
+						}
+
 						return "", fmt.Errorf("selecting container: %w", workflowPromptError(err, tracing.WorkflowErrorSSHContainerPrompt))
 					}
 				} else {

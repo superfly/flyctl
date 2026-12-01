@@ -167,6 +167,10 @@ func waitForUpdate(ctx context.Context, appName string, previous, target *fly.Ma
 // when the pinned version disappeared or entered a terminal state. The caller
 // supplies the same deadline used for the state wait.
 func VerifyUpdateApplied(ctx context.Context, client flapsutil.FlapsClient, appName string, previous, target *fly.Machine, waitErr error) (*fly.Machine, error) {
+	return verifyUpdateApplied(ctx, client, appName, previous, target, waitErr, 30*time.Second)
+}
+
+func verifyUpdateApplied(ctx context.Context, client flapsutil.FlapsClient, appName string, previous, target *fly.Machine, waitErr error, firstReadTimeout time.Duration) (*fly.Machine, error) {
 	version := updateVersion(target)
 	if waitErr != nil && !isTerminalVersionWaitError(waitErr) {
 		return nil, waitErr
@@ -183,7 +187,13 @@ func VerifyUpdateApplied(ctx context.Context, client flapsutil.FlapsClient, appN
 
 			return nil, err
 		}
-		current, err := client.Get(ctx, appName, target.ID)
+		readCtx, cancelRead := context.WithTimeout(ctx, firstReadTimeout)
+		current, err := client.Get(readCtx, appName, target.ID)
+		readTimedOut := errors.Is(readCtx.Err(), context.DeadlineExceeded)
+		cancelRead()
+		if err != nil && readTimedOut && ctx.Err() == nil {
+			current, err = client.Get(ctx, appName, target.ID)
+		}
 		if err != nil {
 			if waitErr != nil {
 				return nil, waitErr

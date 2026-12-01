@@ -38,6 +38,7 @@ terminal; without a terminal, the cluster ID is required.`
 	flag.Add(cmd,
 		flag.App(),
 		flag.AppConfig(),
+		flag.YesNoop(),
 	)
 
 	return cmd

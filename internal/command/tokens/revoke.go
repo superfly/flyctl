@@ -29,6 +29,7 @@ by ` + "`fly auth login`" + `, use ` + "`fly auth logout`" + `.`
 	cmd := command.New(usage, short, long, runRevoke,
 		command.RequireSession,
 	)
+	flag.Add(cmd, flag.YesNoop())
 	cmd.AddCommand(newRevokeSupplied())
 
 	return cmd
