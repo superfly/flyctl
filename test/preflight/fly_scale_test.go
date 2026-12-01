@@ -83,13 +83,11 @@ destination = "/data"
 	f.WriteFlyToml("%s", config)
 
 	f.Fly("deploy --buildkit --remote-only --ha=false")
-	assertMachineCount(t, f, appName, 1)
+	f.WaitForMachineCount(appName, 1)
 
 	t.Logf("scale up %s to %d machines", appName, n)
 	f.Fly("scale count -y %d", n)
-	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		assertMachineCount(c, f.Collect(c), appName, n)
-	}, 1*time.Minute, 1*time.Second)
+	f.WaitForMachineCount(appName, n)
 
 	// Ideally n, but right now we can't guarantee that.
 	// So at least, we should have 2 machines.
@@ -129,30 +127,18 @@ primary_region = "%s"
 	}, time.Minute, 2*time.Second, "volume %s never reached 4 GB", ml[0].Config.Mounts[0].Volume)
 
 	f.Fly("scale count -y 2")
-	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		ml = f.Collect(c).MachinesList(appName)
-		assert.Equal(c, 2, len(ml))
-	}, 10*time.Second, 2*time.Second)
+	f.WaitForMachineCount(appName, 2)
 
 	if f.SecondaryRegion() != "" {
 		f.Fly("scale count -y 1 --region %s", f.SecondaryRegion())
-		require.EventuallyWithT(t, func(c *assert.CollectT) {
-			ml = f.Collect(c).MachinesList(appName)
-			assert.Equal(c, 3, len(ml))
-		}, 10*time.Second, 2*time.Second)
+		f.WaitForMachineCount(appName, 3)
 	}
 
 	f.Fly("scale count -y 0")
-	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		ml = f.Collect(c).MachinesList(appName)
-		assert.Equal(c, 0, len(ml))
-	}, 10*time.Second, 1*time.Second)
+	f.WaitForMachineCount(appName, 0)
 
 	f.Fly("scale count -y 2")
-	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		ml = f.Collect(c).MachinesList(appName)
-		assert.Equal(c, 2, len(ml))
-	}, 10*time.Second, 1*time.Second)
+	f.WaitForMachineCount(appName, 2)
 
 	vl := f.VolumeList(appName)
 	for _, v := range vl {

@@ -586,20 +586,18 @@ func TestFlyDeploy_BlueGreen_StoppedMachines(t *testing.T) {
 		f.Fly("deploy --remote-only")
 
 		// Stop every machine to simulate what auto_stop_machines does between deploys.
-		machines := f.MachinesList(appName)
-		require.NotEmpty(t, machines, "expected at least one machine after initial deploy")
+		machines := f.WaitForMachines(appName, func(t assert.TestingT, machines []*fly.Machine) {
+			assert.NotEmpty(t, machines, "expected Machines after initial deploy")
+		})
 		for _, m := range machines {
 			f.Fly("machine stop -a %s %s", appName, m.ID)
 		}
-		require.EventuallyWithT(t, func(c *assert.CollectT) {
-			ml := f.Collect(c).MachinesList(appName)
-			if !assert.NotEmpty(c, ml, "machines list came back empty") {
-				return
+		f.WaitForMachines(appName, func(t assert.TestingT, machines []*fly.Machine) {
+			assert.NotEmpty(t, machines)
+			for _, m := range machines {
+				assert.Equal(t, fly.MachineStateStopped, m.State, "Machine %s", m.ID)
 			}
-			for _, m := range ml {
-				assert.Equal(c, fly.MachineStateStopped, m.State, "machine %s", m.ID)
-			}
-		}, 30*time.Second, 2*time.Second, "timed out waiting for all machines to reach stopped state")
+		})
 
 		return f, appName
 	}
@@ -633,11 +631,10 @@ func TestFlyDeploy_BlueGreen_StoppedMachines(t *testing.T) {
 		// Re-deploy the same healthy nginx image; no changes, no builder needed.
 		f.Fly("deploy --remote-only --strategy bluegreen")
 
-		// Every machine must be in "started" state — not stopped or created.
-		for _, m := range f.MachinesList(appName) {
-			require.Equal(t, fly.MachineStateStarted, m.State,
-				"machine %s should be 'started' after a successful bluegreen deploy, got '%s'",
-				m.ID, m.State)
+		machines := f.MachinesList(appName)
+		require.NotEmpty(t, machines, "expected Machines after bluegreen deploy")
+		for _, m := range machines {
+			require.Equal(t, fly.MachineStateStarted, m.State, "Machine %s", m.ID)
 		}
 	})
 }
