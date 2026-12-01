@@ -158,6 +158,7 @@ func TestPushBuiltManifest(t *testing.T) {
 					t.Fatal("pushed without a manifest descriptor")
 				}
 				f.checkRegistry(t, f.prior)
+
 				return
 			}
 			if err != nil || got.String() != f.built.String() {
