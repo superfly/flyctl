@@ -32,8 +32,9 @@ type pkceCode struct {
 	code     string
 	fromHTTP bool
 	// redirected is set for a code the server handed over by redirecting the
-	// browser here, which the listener then sent on to the connected page:
-	// that browser never showed the code.
+	// browser here: that browser never showed the code, so a user whose code
+	// fails needs telling how to get one to paste. The listener sends that
+	// browser on to the connected page only when the terminal took its code.
 	redirected bool
 }
 
@@ -43,6 +44,12 @@ type pkceLogin struct {
 	codes    chan pkceCode
 	server   *http.Server
 	port     int
+
+	// ctx lasts as long as the login and ends in close. Codes handed over
+	// in the background use it rather than a request's context, which ends
+	// when that browser goes away.
+	ctx    context.Context
+	cancel context.CancelFunc
 
 	// connectedURL is the page a browser that navigated to the callback is
 	// sent on to. The listener is already serving when the server names its
@@ -187,6 +194,7 @@ func newPKCELogin(args map[string]any) (*pkceLogin, error) {
 		state:    state,
 		codes:    make(chan pkceCode, 1),
 	}
+	p.ctx, p.cancel = context.WithCancel(context.Background())
 
 	// Binding the loopback listener is best-effort: without it the login is
 	// paste-only, and the caller refuses to start when there is no terminal
@@ -256,9 +264,19 @@ func (p *pkceLogin) serve(l net.Listener) {
 		select {
 		case p.codes <- code:
 		case <-r.Context().Done():
-			if next := p.release(); next != nil {
-				go p.deliver(r.Context(), *next)
-			}
+			// This browser went away before the terminal took its code. The
+			// code still counts: hand it over in the background and keep the
+			// slot held for it, as if the send had gone through.
+			go p.deliver(code)
+
+			return
+		case <-p.ctx.Done():
+		}
+		if p.ctx.Err() != nil {
+			// The login ended before or as the code was handed over, so
+			// nothing will redeem it: don't send the browser on to wait.
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			fmt.Fprint(w, "<html><body><p>This login has already finished. Return to your terminal to see how it went.</p></body></html>")
 
 			return
 		}
@@ -279,15 +297,19 @@ func (p *pkceLogin) serve(l net.Listener) {
 	go p.server.Serve(l) //nolint:errcheck // closed via Shutdown
 }
 
-// deliver hands a kept code to the waiting loop.
-func (p *pkceLogin) deliver(ctx context.Context, code pkceCode) {
+// deliver hands a code to the waiting loop in the background, giving up
+// only when the login ends.
+func (p *pkceLogin) deliver(code pkceCode) {
 	select {
 	case p.codes <- code:
-	case <-ctx.Done():
+	case <-p.ctx.Done():
 	}
 }
 
 func (p *pkceLogin) close() {
+	if p.cancel != nil {
+		p.cancel()
+	}
 	if p.server != nil {
 		ctx, cancel := context.WithTimeoutCause(context.Background(), time.Second, fmt.Errorf("shutting down login callback server: %w", context.DeadlineExceeded))
 		defer cancel()
@@ -387,7 +409,7 @@ func waitForPKCEToken(parent context.Context, io *iostreams.IOStreams, log *logg
 					// Try a code that arrived meanwhile, or let the next
 					// callback hand one over.
 					if next := p.release(); next != nil {
-						go p.deliver(ctx, *next)
+						go p.deliver(*next)
 					}
 				}
 				if attempt.redirected {

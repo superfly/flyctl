@@ -1,12 +1,15 @@
 package webauth
 
 import (
+	"context"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/superfly/flyctl/iostreams"
 )
@@ -250,10 +253,18 @@ func TestPKCECallbackKeepsACodeThatArrivesWhileOneIsHeld(t *testing.T) {
 	default:
 	}
 
-	// The first code failed: the kept one is next, and the slot stays held.
+	// A browser the server redirected meanwhile gets the same page, and its
+	// code replaces the kept one. It still counts as redirected: that
+	// browser never showed the code, so a failure says how to get one.
+	if status := get(callback("second-redirected", "&return=1")); status != http.StatusOK {
+		t.Fatalf("redirected callback while a code is held: expected 200, got %d", status)
+	}
+
+	// The first code failed: the latest kept one is next, and the slot
+	// stays held.
 	next := p.release()
-	if next == nil || next.code != "second" || next.redirected {
-		t.Fatalf("expected the kept code next, got %+v", next)
+	if next == nil || next.code != "second-redirected" || !next.redirected {
+		t.Fatalf("expected the latest kept code next, got %+v", next)
 	}
 
 	// That failed too, with nothing kept: the next callback is taken.
@@ -354,5 +365,61 @@ func TestSetServerURLAllowsPlainHTTPOnlyLocally(t *testing.T) {
 		if p.connectedURL.Load() == nil {
 			t.Fatalf("setServerURL(%q) stored nothing", authURL)
 		}
+	}
+}
+
+// A browser that goes away while its code waits for the terminal must not
+// lose that code or the one kept behind it.
+func TestPKCECallbackKeepsCodesWhenTheBrowserGoesAway(t *testing.T) {
+	p, err := newPKCELogin(map[string]any{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer p.close()
+	p.setServerURL("https://fly.example/app/auth/cli/sess1", "sess1")
+
+	// A pasted code fills the channel, so the callback's send blocks.
+	p.codes <- pkceCode{code: "pasted"}
+
+	// The callback holds the slot and blocks sending its code.
+	ctx, cancel := context.WithCancel(context.Background())
+	req := httptest.NewRequest(http.MethodGet, "/callback?code=first&return=1&state="+url.QueryEscape(p.state), nil).WithContext(ctx)
+	served := make(chan struct{})
+	go func() {
+		defer close(served)
+		p.server.Handler.ServeHTTP(httptest.NewRecorder(), req)
+	}()
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		p.mu.Lock()
+		held := p.held
+		p.mu.Unlock()
+		if held {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the callback never held the slot")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	// Another callback's code is kept, then the first browser goes away.
+	p.hold(pkceCode{code: "kept", fromHTTP: true})
+	cancel()
+	<-served
+
+	// The handler gave up on its request; both codes must still reach the
+	// terminal, in order, after the pasted one.
+	for _, want := range []string{"pasted", "first"} {
+		select {
+		case got := <-p.codes:
+			if got.code != want {
+				t.Fatalf("expected %q, got %+v", want, got)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatalf("waited for %q", want)
+		}
+	}
+	if next := p.release(); next == nil || next.code != "kept" {
+		t.Fatalf("the kept code was lost: %+v", next)
 	}
 }
