@@ -21,6 +21,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	sprites "github.com/superfly/sprites-go"
 
 	"github.com/superfly/flyctl/internal/flyerr"
 )
@@ -416,9 +417,55 @@ func TestExecInterruptReportsRemoteExitStatus(t *testing.T) {
 				t.Fatal("exec did not return after an interrupt")
 			}
 
-			assert.Contains(t, e.errOut.String(), "Sent INT to the remote command")
+			// When the command exits while the signal is being sent, sending
+			// can report a closed connection, so "Sent INT" isn't always
+			// printed. TestExecSignalRacingExitReportsExitStatus covers that.
+			assert.NotContains(t, e.errOut.String(), "Could not relay")
 		})
 	}
+}
+
+func TestExecSignalRacingExitReportsExitStatus(t *testing.T) {
+	api := newSpritesAPI(t)
+	api.addSprite("dev")
+
+	started := make(chan struct{})
+	signaled := make(chan struct{})
+
+	// The command exits as the signal reaches it, and sending the signal
+	// reports the connection closing under it.
+	original := signalRemote
+	signalRemote = func(*sprites.Cmd, *sprites.Sprite, *sessionInfo, string) error {
+		close(signaled)
+		return errors.New("adapter closed")
+	}
+	t.Cleanup(func() { signalRemote = original })
+
+	api.exec = func(c *execConn) {
+		close(started)
+		<-signaled
+		c.exit(2)
+	}
+
+	e := newEnv(t, newExec(), "--sprite", "dev", "--no-stdin", "server")
+
+	ctx, cancel := context.WithCancel(e.ctx)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() { done <- runExec(ctx, api.session()) }()
+
+	<-started
+	cancel()
+
+	select {
+	case err := <-done:
+		assert.Equal(t, 2, exitCode(t, err), "the remote command's exit status, not 130")
+	case <-time.After(10 * time.Second):
+		t.Fatal("exec did not return after an interrupt")
+	}
+
+	assert.NotContains(t, e.errOut.String(), "Could not relay")
 }
 
 func TestExecCtrlCStaysAttachedPastGrace(t *testing.T) {

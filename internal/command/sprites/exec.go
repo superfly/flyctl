@@ -691,6 +691,13 @@ func stopRemote(parent context.Context, io *iostreams.IOStreams, sprite *sprites
 
 	for sent := 1; ; sent++ {
 		if err := signalRemote(cmd, sprite, session, name); err != nil {
+			// The command can exit while the signal is being sent, and then
+			// sending reports that the connection closed even though the
+			// signal was delivered. Report its exit status, not the error.
+			if exited, exitErr := exitedAfter(waitDone); exited {
+				return true, exitErr
+			}
+
 			fmt.Fprintf(io.ErrOut, "Could not relay the interrupt to the remote command: %v\n", err)
 			return false, nil
 		}
@@ -719,9 +726,33 @@ func stopRemote(parent context.Context, io *iostreams.IOStreams, sprite *sprites
 	}
 }
 
-// signalRemote sends a signal to a running command, over its WebSocket or,
-// when that fails, through the API by session ID.
-func signalRemote(cmd *sprites.Cmd, sprite *sprites.Sprite, session *sessionInfo, name string) error {
+// exitAfterSignalErrorWait is how long stopRemote waits, after failing to
+// signal the remote command, to see whether it exited anyway.
+const exitAfterSignalErrorWait = 2 * time.Second
+
+// exitedAfter waits up to exitAfterSignalErrorWait for the remote command to
+// finish. It reports whether it exited, with nil or its *sprites.ExitError;
+// any other error, such as a dropped connection, doesn't count as exiting.
+func exitedAfter(waitDone <-chan error) (bool, error) {
+	select {
+	case err := <-waitDone:
+		var exitErr *sprites.ExitError
+		if err == nil || errors.As(err, &exitErr) {
+			return true, err
+		}
+
+		return false, nil
+	case <-time.After(exitAfterSignalErrorWait):
+		return false, nil
+	}
+}
+
+// signalRemote sends a signal to a running command. Tests replace it.
+var signalRemote = signalRemoteCommand
+
+// signalRemoteCommand sends a signal to a running command, over its WebSocket
+// or, when that fails, through the API by session ID.
+func signalRemoteCommand(cmd *sprites.Cmd, sprite *sprites.Sprite, session *sessionInfo, name string) error {
 	err := cmd.Signal(name)
 	if err == nil {
 		return nil
