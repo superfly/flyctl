@@ -286,6 +286,24 @@ func TestRefusedReplacementStart(t *testing.T) {
 	}
 }
 
+func TestStartRefusedWhileStopping(t *testing.T) {
+	const stopping = "unable to start machine from current state: 'stopping'"
+	for _, tc := range []struct {
+		status  int
+		message string
+		want    bool
+	}{
+		{412, "failed_precondition: " + stopping, true},
+		{412, stopping, true},
+		{409, stopping, false},
+		{412, "machine still stopping, refusing to start", false},
+		{412, "unable to start machine from current state: 'created'", false},
+	} {
+		err := fmt.Errorf("start: %w", &flaps.FlapsError{ResponseStatusCode: tc.status, OriginalError: errors.New(tc.message)})
+		require.Equal(t, tc.want, startRefusedWhileStopping(err), "%d %s", tc.status, tc.message)
+	}
+}
+
 func TestRunMachineStartStoppingReplay(t *testing.T) {
 	const refusal = "failed_precondition: unable to start machine from current state: 'stopping'"
 	for _, tc := range []struct {
@@ -295,7 +313,7 @@ func TestRunMachineStartStoppingReplay(t *testing.T) {
 		wantReads, wantWaits                      int
 	}{
 		{name: "default returns refusal", noWait: true, wantError: refusal},
-		{name: "same version started after batch release", state: "started", version: "v1", batch: true, wantReads: 1, wantWaits: 1},
+		{name: "same version started after batch release", state: "started", version: "v1", batch: true, wantReads: 2, wantWaits: 1},
 		{name: "successor started", state: "started", version: "v2", wantError: refusal, wantReads: 1, wantWaits: 1},
 		{name: "transient start", state: "stopped", version: "v1", wantError: refusal, wantReads: 1, wantWaits: 1},
 		{name: "ordinary stop times out", waitError: context.DeadlineExceeded, wantError: refusal, wantWaits: 1},
@@ -312,6 +330,7 @@ func TestRunMachineStartStoppingReplay(t *testing.T) {
 				starts := map[string]int{}
 				reads := 0
 				waits := 0
+				began := time.Now()
 				client, err := flaps.NewWithOptions(ctx, flaps.NewClientOpts{Transport: startTransport(func(r *http.Request) (*http.Response, error) {
 					mu.Lock()
 					defer mu.Unlock()
@@ -319,7 +338,7 @@ func TestRunMachineStartStoppingReplay(t *testing.T) {
 					id, action, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/v1/apps/test-app/machines/"), "/")
 					switch r.Method + " " + action {
 					case "GET ":
-						state, version := "stopping", "v1"
+						state, version, checks := "stopping", "v1", "[]"
 						if id == "other" {
 							state = "stopped"
 						}
@@ -331,8 +350,9 @@ func TestRunMachineStartStoppingReplay(t *testing.T) {
 								break
 							}
 							state, version = tc.state, tc.version
+							checks = `[{"name":"ready","status":"passing"}]`
 						}
-						body = fmt.Sprintf(`{"id":%q,"instance_id":%q,"version":%q,"state":%q,"host_status":"ok"}`, id, version, version, state)
+						body = fmt.Sprintf(`{"id":%q,"instance_id":%q,"version":%q,"state":%q,"host_status":"ok","checks":%s}`, id, version, version, state, checks)
 					case "GET wait":
 						if id == "other" {
 							break
@@ -342,7 +362,7 @@ func TestRunMachineStartStoppingReplay(t *testing.T) {
 						}
 						require.Empty(t, holds)
 						require.Equal(t, "v1", r.URL.Query().Get("version"))
-						require.Equal(t, "started", r.URL.Query().Get("state"))
+						require.Equal(t, []string{"started"}, r.URL.Query()["state"])
 						waits++
 						switch tc.waitError {
 						case context.Canceled:
@@ -398,6 +418,9 @@ func TestRunMachineStartStoppingReplay(t *testing.T) {
 				}
 				if tc.waitError == context.Canceled {
 					require.ErrorIs(t, err, context.Canceled)
+				}
+				if tc.waitError == context.DeadlineExceeded {
+					require.Equal(t, time.Minute, time.Since(began))
 				}
 				if tc.getError != "" {
 					require.ErrorContains(t, err, tc.getError)
