@@ -34,8 +34,18 @@ func runIssueForTest(t *testing.T, args ...string) error {
 
 func runIssueWithOrgEnv(t *testing.T, orgEnv string, args ...string) error {
 	t.Helper()
+	_, err := runIssueCapturingPrincipals(t, orgEnv, args...)
+
+	return err
+}
+
+// runIssueCapturingPrincipals is runIssueWithOrgEnv, and also returns the
+// principals sent to the API.
+func runIssueCapturingPrincipals(t *testing.T, orgEnv string, args ...string) ([]string, error) {
+	t.Helper()
 	t.Setenv("FLY_ORG", orgEnv)
 
+	var principals []string
 	io, _, _, _ := iostreams.Test()
 	ctx := iostreams.NewContext(t.Context(), io)
 	ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
@@ -46,7 +56,9 @@ func runIssueWithOrgEnv(t *testing.T, orgEnv string, args ...string) error {
 		},
 	})
 	ctx = flyutil.NewContextWithClient(ctx, &mock.Client{
-		IssueSSHCertificateFunc: func(context.Context, string, []string, []string, *int, ed25519.PublicKey) (*fly.IssuedCertificate, error) {
+		IssueSSHCertificateFunc: func(_ context.Context, _ string, p []string, _ []string, _ *int, _ ed25519.PublicKey) (*fly.IssuedCertificate, error) {
+			principals = p
+
 			return &fly.IssuedCertificate{Certificate: "new-cert"}, nil
 		},
 	})
@@ -54,7 +66,9 @@ func runIssueWithOrgEnv(t *testing.T, orgEnv string, args ...string) error {
 	cmd := newIssue()
 	require.NoError(t, cmd.Flags().Parse(args))
 
-	return runSSHIssue(flag.NewContext(ctx, cmd.Flags()))
+	err := runSSHIssue(flag.NewContext(ctx, cmd.Flags()))
+
+	return principals, err
 }
 
 func requireCredential(t *testing.T, path string) {
@@ -163,6 +177,14 @@ func TestIssueUsesLoneArgumentAsPathWithOrgFlag(t *testing.T) {
 func TestIssueUsesLoneArgumentAsPathWithOrgEnv(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "id_fly")
 	require.NoError(t, runIssueWithOrgEnv(t, "acme", path))
+	requireCredential(t, path)
+}
+
+func TestIssueUsesEmailAsPrincipalWithOrgFlag(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "id_fly")
+	principals, err := runIssueCapturingPrincipals(t, "", "--org", "acme", "me@example.com", path)
+	require.NoError(t, err)
+	require.Equal(t, "me", principals[len(principals)-1])
 	requireCredential(t, path)
 }
 
