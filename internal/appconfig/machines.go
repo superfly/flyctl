@@ -478,8 +478,17 @@ func (c *Config) computeToGuest(compute *Compute, existing *fly.MachineGuest) (*
 		err = guest.SetSize(compute.Size)
 	case compute.MachineGuest != nil && compute.GPUKind != "":
 		err = guest.SetSize(fly.DefaultGPUVMSize)
-	case existing != nil:
-		err = copier.CopyWithOption(&guest, existing, opts)
+	case existing != nil && compute.Memory == "" && (compute.MachineGuest == nil || (compute.CPUs == 0 && compute.MemoryMB == 0)):
+		// Keep the live size only when the VM section leaves sizing unspecified.
+		if existing.CPUKind != "" {
+			guest.CPUKind = existing.CPUKind
+		}
+		if existing.CPUs != 0 {
+			guest.CPUs = existing.CPUs
+		}
+		if existing.MemoryMB != 0 {
+			guest.MemoryMB = existing.MemoryMB
+		}
 	}
 	if err != nil {
 		return nil, err

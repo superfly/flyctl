@@ -711,10 +711,10 @@ func TestCanaryInheritsPartialVMSize(t *testing.T) {
 	require.Equal(t, existing.Config.Guest, canary.Config.Guest)
 	require.Equal(t, update.Config.Guest, canary.Config.Guest)
 
-	// Matching CPU and memory still leaves other guest fields to inherit.
+	// Unspecified non-sizing fields are cleared even when CPU and memory match.
 	md.machineGuest = &fly.MachineGuest{CPUKind: "shared", CPUs: 8, MemoryMB: 2048}
 	existing.Config.Guest.MaxMemoryMB = 4096
 	canary, err = md.launchInputForLaunch("app", md.inferCanaryGuest("app"))
 	require.NoError(t, err)
-	require.Equal(t, existing.Config.Guest, canary.Config.Guest)
+	require.Equal(t, md.machineGuest, canary.Config.Guest)
 }
