@@ -46,6 +46,7 @@ itself and its data are kept.`
 	flag.Add(cmd,
 		flag.App(),
 		flag.AppConfig(),
+		flag.YesNoop(),
 	)
 
 	return cmd

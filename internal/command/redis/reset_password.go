@@ -27,7 +27,7 @@ prompt. Update any app secrets or configuration that use the old URL.`
 
 	cmd = command.New(usage, short, long, runReset, command.RequireSession)
 
-	flag.Add(cmd)
+	flag.Add(cmd, flag.YesNoop())
 	cmd.Args = cobra.ExactArgs(1)
 
 	return cmd

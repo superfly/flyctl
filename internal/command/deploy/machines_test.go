@@ -462,11 +462,12 @@ func Test_resolveUpdatedMachineConfig_Mounts(t *testing.T) {
 // once the user confirms. Without a terminal the error asked for --yes, but
 // --yes was never consulted, so a headless deploy had no way through.
 func TestValidateVolumeConfigVolumeNotInConfig(t *testing.T) {
-	run := func(t *testing.T, args ...string) error {
+	run := func(t *testing.T, ignoreYes bool, args ...string) error {
 		t.Helper()
 
 		md, err := stabMachineDeployment(&appconfig.Config{})
 		require.NoError(t, err)
+		md.ignoreYesFlag = ignoreYes
 
 		ios, _, _, _ := iostreams.Test()
 		md.io = ios
@@ -489,13 +490,20 @@ func TestValidateVolumeConfigVolumeNotInConfig(t *testing.T) {
 	}
 
 	t.Run("headless without --yes says how to fix it", func(t *testing.T) {
-		err := run(t)
+		err := run(t, false)
 		require.ErrorIs(t, err, prompt.ErrNonInteractive)
 		require.ErrorContains(t, err, "[mounts]")
 	})
 
 	t.Run("--yes confirms", func(t *testing.T) {
-		require.NoError(t, run(t, "--yes"))
+		require.NoError(t, run(t, false, "--yes"))
+	})
+
+	// fly secrets unset and fly consul detach take --yes only for
+	// uniformity; it mustn't detach a volume for them.
+	t.Run("--yes is ignored when the caller says so", func(t *testing.T) {
+		err := run(t, true, "--yes")
+		require.ErrorIs(t, err, prompt.ErrNonInteractive)
 	})
 }
 
