@@ -21,3 +21,11 @@ func NewContext(ctx context.Context, fs *pflag.FlagSet) context.Context {
 func FromContext(ctx context.Context) *pflag.FlagSet {
 	return ctx.Value(contextKey{}).(*pflag.FlagSet)
 }
+
+// Lookup returns the FlagSet ctx carries and whether it carries one. Unlike
+// FromContext it doesn't panic when ctx has none.
+func Lookup(ctx context.Context) (*pflag.FlagSet, bool) {
+	fs, ok := ctx.Value(contextKey{}).(*pflag.FlagSet)
+
+	return fs, ok && fs != nil
+}

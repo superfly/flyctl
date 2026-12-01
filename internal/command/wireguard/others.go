@@ -35,6 +35,10 @@ func orgByArg(ctx context.Context) (*uiex.Organization, error) {
 	if len(args) == 0 {
 		org, err := prompt.Org(ctx)
 		if err != nil {
+			if prompt.IsNonInteractive(err) {
+				return nil, prompt.NonInteractiveError("an organization must be specified when not running interactively: pass its slug as the first argument or set FLY_ORG (fly orgs list shows slugs)")
+			}
+
 			return nil, err
 		}
 
@@ -54,7 +58,11 @@ func resolveOutputWriter(ctx context.Context, idx int, msg string) (w io.WriteCl
 	for {
 		switch filename, err = argOrPrompt(ctx, idx, msg); {
 		case prompt.IsNonInteractive(err):
-			return nil, false, prompt.NonInteractiveError("file argument must be specified when not running interactively")
+			msg := fmt.Sprintf("an output file must be specified when not running interactively: pass a path, or stdout, as argument %d", idx+1)
+			if idx > 0 {
+				msg += "; the arguments before it must be given too, even with FLY_ORG set"
+			}
+			return nil, false, prompt.NonInteractiveError(msg)
 		case err != nil:
 			return nil, false, err
 		}
@@ -147,7 +155,7 @@ func selectWireGuardPeer(ctx context.Context, client flyutil.Client, slug string
 	selectedPeer := 0
 	switch err := prompt.Select(ctx, &selectedPeer, "Select peer:", "", options...); {
 	case prompt.IsNonInteractive(err):
-		return "", prompt.NonInteractiveError("name argument must be specified when not running interactively")
+		return "", prompt.NonInteractiveError("a peer name must be specified when not running interactively: pass it as the second argument, after the org slug (fly wireguard list <org> shows peer names)")
 	case err != nil:
 		return "", err
 	}

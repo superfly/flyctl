@@ -50,7 +50,7 @@ func TestProxyRunsWithAppOrRemoteHost(t *testing.T) {
 	}{
 		{"app, default remote host", "my-app", []string{"5432"}, errGetApp.Error()},
 		{"app and remote host", "my-app", []string{"5432", "db.internal"}, errGetApp.Error()},
-		{"remote host without an app", "", []string{"5432", "db.internal"}, "org slug must be specified"},
+		{"remote host without an app", "", []string{"5432", "db.internal"}, "an organization must be specified when not running interactively: pass --org <slug> or set FLY_ORG"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("FLY_ORG", "")

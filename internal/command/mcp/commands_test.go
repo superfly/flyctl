@@ -306,3 +306,32 @@ func TestLaunchResolvesRelativePaths(t *testing.T) {
 	require.Equal(t, "/etc/a="+filepath.Join(wd, "local.txt"), argAfter((*calls)[2], "--file-local"))
 	require.Contains(t, (*calls)[2], "/etc/b=")
 }
+
+// Without a terminal, the error for an unpicked client names a flag that picks
+// one, and passing that flag gets past it.
+func TestSelectServerAndConfigNonInteractiveHintWorks(t *testing.T) {
+	for _, cmd := range []func() *cobra.Command{NewRemove, NewInspect} {
+		t.Run(cmd().Name(), func(t *testing.T) {
+			// testCommand gives each context a fresh HOME, so the files are
+			// written after it.
+			nonInteractive := func(args ...string) context.Context {
+				ctx := testCommand(t, cmd(), args...)
+				writeServers(t, windsurfPath(t), "mcpServers", map[string][]string{"wind-mcp": {"mcp", "proxy"}})
+				writeServers(t, zedPath(t), "context_servers", map[string][]string{"zed-mcp": {"mcp", "proxy"}})
+				ios, _, _, _ := iostreams.Test()
+
+				return iostreams.NewContext(ctx, ios)
+			}
+
+			_, _, err := SelectServerAndConfig(nonInteractive(), false)
+			require.True(t, prompt.IsNonInteractive(err), err)
+			require.ErrorContains(t, err, "pass one client flag, such as --claude or --cursor")
+
+			server, paths, err := SelectServerAndConfig(nonInteractive("--zed"), false)
+			require.NoError(t, err)
+			require.Equal(t, "zed-mcp", server)
+			require.Len(t, paths, 1)
+			require.Equal(t, zedPath(t), paths[0].Path)
+		})
+	}
+}

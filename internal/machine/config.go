@@ -50,7 +50,7 @@ func ConfirmConfigChanges(ctx context.Context, machine *fly.Machine, targetConfi
 			return false, nil
 		}
 	case prompt.IsNonInteractive(err):
-		return false, prompt.NonInteractiveError("yes flag must be specified when not running interactively")
+		return false, prompt.NonInteractiveError("--yes flag must be specified when not running interactively")
 	default:
 		return false, err
 	}
