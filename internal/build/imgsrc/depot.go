@@ -181,7 +181,7 @@ func depotBuildAttempt(ctx context.Context, streams *iostreams.IOStreams, opts I
 	}
 	defer func() {
 		buildkit.Release()
-		timer := time.AfterFunc(3*time.Second, cancelFinish)
+		timer := time.AfterFunc(10*time.Second, cancelFinish)
 		defer timer.Stop()
 		build.Finish(buildErr)
 	}()
