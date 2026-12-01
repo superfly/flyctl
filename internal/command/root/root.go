@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 
-	"github.com/kr/text"
 	"github.com/olekukonko/tablewriter/tw"
 	"github.com/spf13/cobra"
 
@@ -222,57 +221,75 @@ matter.`
 }
 
 // importantCommands are listed, with their summaries, when fly runs with no
-// arguments.
+// arguments. Logged-out users see loginCommands first.
 var importantCommands = [][]string{
 	{"launch"},
-	{"status"},
 	{"deploy"},
+	{"status"},
 	{"logs"},
 	{"apps"},
 	{"machines"},
+	{"sprites"},
+}
+
+// shortSummaries replace a command's Short on the start page when it's too
+// long to fit in 80 columns there.
+var shortSummaries = map[string]string{
+	"sprites": "Persistent Linux environments for development and agents",
+}
+
+// startPageSummary returns the summary bare fly lists for c.
+func startPageSummary(c *cobra.Command) string {
+	if s, ok := shortSummaries[c.Name()]; ok {
+		return s
+	}
+	return c.Short
+}
+
+// loginCommands lead the list when no one is logged in.
+var loginCommands = [][]string{
+	{"auth", "login"},
+	{"auth", "signup"},
 }
 
 // importantCommandWidth is the column the summaries of importantCommands
 // start at, after a two-space indent.
 const importantCommandWidth = 16
 
+// run handles fly with no arguments. It prints a short start page, not the
+// full help: `fly help` has the command list and the CI and agent notes.
+// It makes no API calls, so it works offline and returns at once.
 func run(ctx context.Context) error {
 	cmd := command.FromContext(ctx)
+	name := cmd.Name()
 
-	cmd.Println(cmd.Long)
-	cmd.Println()
-	cmd.Println("Usage:")
-	cmd.Printf("  %s\n", cmd.UseLine())
-	cmd.Printf("  %s\n", "flyctl [command]")
-	cmd.Println()
+	cmd.Printf("%s is the command line interface for Fly.io.\n\n", name)
 
-	if !flyutil.ClientFromContext(ctx).Authenticated() {
-		msg := `It doesn't look like you're logged in yet; see "To get started" above.`
-		cmd.Println(text.Wrap(msg, 80))
-		cmd.Println()
+	var paths [][]string
+	if flyutil.ClientFromContext(ctx).Authenticated() {
+		cmd.Println("Common commands:")
+		paths = importantCommands
+	} else {
+		cmd.Println("You're not logged in. Get started with:")
+		paths = append(append([][]string{}, loginCommands...), importantCommands...)
 	}
 
-	cmd.Println("Here's a few commands to get you started:")
-
-	for _, path := range importantCommands {
+	for _, path := range paths {
 		c, _, err := cmd.Traverse(path)
 		if err != nil {
 			panic(err)
 		}
-		cmd.Printf("  %s %s\n", tw.PadRight(c.CommandPath(), " ", importantCommandWidth), c.Short)
+		cmd.Printf("  %s %s\n", tw.PadRight(c.CommandPath(), " ", importantCommandWidth), startPageSummary(c))
 	}
 
 	cmd.Println()
-
-	cmd.Println("If you need help along the way:")
-	cmd.Println("  Use `fly docs` to open the Fly.io documentation, or visit https://docs.fly.io/")
-	cmd.Println("  Use `fly <command> --help` for more information about a command.")
-	cmd.Println("  Visit https://community.fly.io to get help from the Fly.io community.")
-
+	cmd.Printf("Run `%s help` for every command, plus notes on tokens, --yes, --json and\n", name)
+	cmd.Printf("FLY_NO_PROMPT for CI and coding agents. Run `%s <command> --help` for details.\n", name)
 	cmd.Println()
-	cmd.Println("For a full list of commands, run `fly help`.")
+	cmd.Println("Docs:      https://fly.io/docs")
+	cmd.Println("Community: https://community.fly.io")
 	cmd.Println()
-	cmd.Printf("Running %s v%s\n", buildinfo.Name(), buildinfo.Version())
+	cmd.Printf("%s v%s\n", buildinfo.Name(), buildinfo.Version())
 
 	return nil
 }

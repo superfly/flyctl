@@ -431,13 +431,14 @@ func TestIsDestructiveCoversSubcommands(t *testing.T) {
 // summary.
 func TestImportantCommandsFit(t *testing.T) {
 	rootCmd := New()
-	for _, path := range importantCommands {
+	for _, path := range append(append([][]string{}, loginCommands...), importantCommands...) {
 		c, _, err := rootCmd.Traverse(path)
 		if err != nil {
 			t.Fatalf("%v: %v", path, err)
 		}
-		if width := 2 + importantCommandWidth + 1 + len(c.Short); width > 80 {
-			t.Errorf("%s: summary line is %d columns, want at most 80: %q", c.Name(), width, c.Short)
+		summary := startPageSummary(c)
+		if width := 2 + importantCommandWidth + 1 + len(summary); width > 80 {
+			t.Errorf("%s: summary line is %d columns, want at most 80: %q", c.Name(), width, summary)
 		}
 	}
 }
