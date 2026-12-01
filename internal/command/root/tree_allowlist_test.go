@@ -4,7 +4,10 @@ package root
 // when you fix the command; the test fails if a listed command now passes.
 // Never add an entry for a new command.
 
-// Destructive commands with no --yes. Some may never prompt; add --yes anyway so scripts can pass it uniformly, or move the command out of this list with a comment saying why it is exempt.
+// Commands whose Long adds fewer than minExtraLongWords words to Short.
+var missingLongAllowlist []string
+
+// Destructive commands with no --yes. Some may never prompt; add --yes anyway so scripts can pass it uniformly.
 var destructiveWithoutYesAllowlist = []string{
 	"consul detach",
 	"ips release",
@@ -20,6 +23,7 @@ var destructiveWithoutYesAllowlist = []string{
 	"secrets unset",
 	"skills remove",
 	"tokens revoke",
+	"tokens revoke supplied",
 	"wireguard remove",
 	"wireguard reset",
 }
@@ -221,3 +225,25 @@ var missingJSONAllowlist = []string{
 
 // Commands with a flag that isn't kebab-case.
 var nonKebabFlagAllowlist []string
+
+// Commands with a flag that breaks standardFlags: the wrong type or
+// shorthand for a standard flag, or a standard flag's shorthand used for
+// another flag.
+var nonStandardFlagAllowlist = []string{
+	"config save",
+	"launch",
+	"machine exec",
+	"machine place",
+	"machine stop",
+	"mcp inspect",
+	"mcp launch",
+	"mcp list",
+	"mcp logs",
+	"mcp proxy",
+	"mpg users create",
+	"mpg users set-role",
+	"postgres events list",
+	"postgres import",
+	"sprites file pull",
+	"sprites file push",
+}

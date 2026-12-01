@@ -70,10 +70,15 @@ name, you're asked whether to continue, since ` + "`fly deploy`" + ` deploys to 
 existing app; without a terminal that stops the launch. A name that's taken
 otherwise, or under --yes, gets a generated suffix.
 
+An app with no volume or database runs on two Machines (--ha) that stop when
+idle (--auto-stop). If the app keeps data in memory or in a local SQLite
+file, pass --ha=false --auto-stop=off for one Machine that stays on, or add
+a volume with --volume to keep the data across restarts.
+
 --no-deploy writes fly.toml without deploying, but the app and any planned
 databases are still created; --no-db, --no-redis and --no-object-storage
 skip those.`
-		short = `Create and configure a new app from source code or a Docker image`
+		short = `Create and configure a new app from source or a Docker image`
 	)
 
 	cmd = command.New("launch", short, long, run, command.RequireSession, command.LoadAppConfigIfPresent)
@@ -313,10 +318,7 @@ func setupFromTemplate(ctx context.Context) (context.Context, *appconfig.Config,
 
 	fmt.Printf("Launching from git repo %s\n", from)
 
-	cmd := exec.Command("git", "clone", "--recurse-submodules", from, into)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	cmd := gitCloneCmd(iostreams.FromContext(ctx).CanPromptSubprocess(), from, into)
 	if err := cmd.Run(); err != nil {
 		return ctx, nil, err
 	}
@@ -870,4 +872,24 @@ func openBrowser(url string) error {
 	}
 
 	return cmd.Start()
+}
+
+// gitCloneCmd builds the `git clone` for `fly launch --from`. When flyctl
+// can't prompt, git is told not to either: it asks for credentials on
+// /dev/tty, not stdin, so an agent or CI job that has a terminal but no one
+// at it would otherwise hang on a private repo. A GIT_TERMINAL_PROMPT the
+// caller set themselves is left alone.
+func gitCloneCmd(interactive bool, from, into string) *exec.Cmd {
+	cmd := exec.Command("git", "clone", "--recurse-submodules", from, into)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+
+	if !interactive {
+		if _, set := os.LookupEnv("GIT_TERMINAL_PROMPT"); !set {
+			cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+		}
+	}
+
+	return cmd
 }

@@ -109,9 +109,15 @@ func WithTag(key, value string) CaptureOption {
 
 func WithTraceID(ctx context.Context) CaptureOption {
 	return func(scope *sentry.Scope) {
-		currentSpan := trace.SpanFromContext(ctx)
-		if currentSpan.SpanContext().HasTraceID() {
-			scope.SetTag("trace_id", currentSpan.SpanContext().TraceID().String())
+		span := trace.SpanContextFromContext(ctx)
+		if span.HasTraceID() {
+			scope.SetTag("trace_id", span.TraceID().String())
+		}
+		if span.IsValid() {
+			scope.SetPropagationContext(sentry.PropagationContext{
+				TraceID: sentry.TraceID(span.TraceID()),
+				SpanID:  sentry.SpanID(span.SpanID()),
+			})
 		}
 	}
 }
@@ -141,12 +147,14 @@ func capture(err error, opts ...CaptureOption) {
 		return
 	}
 
-	sentry.WithScope(func(s *sentry.Scope) {
+	// A shared hub's scope stack can mix options from concurrent captures.
+	hub := sentry.CurrentHub().Clone()
+	hub.WithScope(func(s *sentry.Scope) {
 		for _, opt := range opts {
 			opt(s)
 		}
 
-		_ = sentry.CaptureException(err)
+		_ = hub.CaptureException(err)
 	})
 }
 
@@ -155,12 +163,13 @@ func CaptureMessage(msg string, opts ...CaptureOption) {
 		return
 	}
 
-	sentry.WithScope(func(s *sentry.Scope) {
+	hub := sentry.CurrentHub().Clone()
+	hub.WithScope(func(s *sentry.Scope) {
 		for _, opt := range opts {
 			opt(s)
 		}
 
-		_ = sentry.CaptureMessage(msg)
+		_ = hub.CaptureMessage(msg)
 	})
 }
 
@@ -174,6 +183,7 @@ func CaptureExceptionWithAppInfo(ctx context.Context, err error, featureName str
 		capture(
 			err,
 			WithTag("feature", featureName),
+			WithTraceID(ctx),
 		)
 
 		return
@@ -230,6 +240,7 @@ func CaptureExceptionWithFlapsAppInfo(ctx context.Context, err error, featureNam
 		capture(
 			err,
 			WithTag("feature", featureName),
+			WithTraceID(ctx),
 		)
 
 		return

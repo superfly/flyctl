@@ -97,19 +97,28 @@ func Run(ctx context.Context, io *iostreams.IOStreams, args ...string) int {
 
 	cmd, err = root.ExecuteContextC(ctx, cmd)
 
+	// A command that relays another process's exit status worked, whatever
+	// that status was.
+	var exitCodeErr *flyerr.ExitCodeError
+	relayedExit := errors.As(err, &exitCodeErr)
+
 	if cmd != nil {
-		metrics.RecordCommandFinish(cmd, err != nil)
+		metrics.RecordCommandFinish(cmd, err != nil && !relayedExit)
 	}
 
 	// shutdown background tasks, giving up to 5s for them to finish
 	task.FromContext(ctx).ShutdownWithTimeout(5 * time.Second)
 
 	var childExit *tracecmd.ExitError
+
 	switch {
 	case errors.As(err, &childExit):
 		return childExit.Code
 	case err == nil:
 		return 0
+	case relayedExit:
+		// The command has already written its own output.
+		return exitCodeErr.Code
 	case errors.Is(err, context.Canceled), errors.Is(err, terminal.InterruptErr):
 		return 127
 	case errors.Is(err, context.DeadlineExceeded):
@@ -255,7 +264,7 @@ func wrapParagraphs(s string, width int) string {
 
 		lines := strings.Split(para, "\n")
 		if !isLineBased(lines) {
-			out = append(out, text.Wrap(para, width))
+			out = append(out, wrapKeepingCode(para, width))
 			continue
 		}
 
@@ -276,7 +285,7 @@ func wrapLine(line string, width int) string {
 
 	if marker := listItem.FindString(line); marker != "" {
 		hang := strings.Repeat(" ", len(marker))
-		body := text.Wrap(line[len(marker):], width-len(marker))
+		body := wrapKeepingCode(line[len(marker):], width-len(marker))
 
 		return marker + strings.ReplaceAll(body, "\n", "\n"+hang)
 	}
@@ -285,7 +294,40 @@ func wrapLine(line string, width int) string {
 		return line
 	}
 
-	return text.Wrap(line, width)
+	return wrapKeepingCode(line, width)
+}
+
+// codeSpace stands in for a space inside a `code span` while wrapping, so the
+// span is never split across lines and stays copyable. It is one byte, like a
+// space, because text.Wrap measures lines in bytes.
+const codeSpace = "\x1f"
+
+// wrapKeepingCode wraps s like text.Wrap, but keeps each `code span` on one
+// line.
+//
+// If s has an odd number of backticks, it is wrapped plainly instead, so a
+// missing closing backtick can't stop the rest of the paragraph wrapping.
+func wrapKeepingCode(s string, width int) string {
+	s = strings.ReplaceAll(s, "\n", " ")
+	if strings.Count(s, "`")%2 != 0 {
+		return text.Wrap(s, width)
+	}
+
+	var b strings.Builder
+	inCode := false
+	for _, r := range s {
+		switch {
+		case r == '`':
+			inCode = !inCode
+		case r == ' ' && inCode:
+			b.WriteString(codeSpace)
+
+			continue
+		}
+		b.WriteRune(r)
+	}
+
+	return strings.ReplaceAll(text.Wrap(b.String(), width), codeSpace, " ")
 }
 
 var (

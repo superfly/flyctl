@@ -146,7 +146,7 @@ func deployFromManifest(ctx context.Context, manifest *DeployManifest) error {
 	flapsClient := flapsutil.ClientFromContext(ctx)
 	app, err := flapsClient.GetApp(ctx, manifest.AppName)
 	if err != nil {
-		sentry.CaptureException(err)
+		sentry.CaptureException(err, sentry.WithTraceID(ctx))
 
 		return err
 	}

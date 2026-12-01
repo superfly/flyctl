@@ -16,16 +16,23 @@ import (
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flyutil"
+	"github.com/superfly/flyctl/internal/spritestate"
 	"github.com/superfly/flyctl/internal/state"
 	"github.com/superfly/flyctl/iostreams"
 )
 
 func newLogout() *cobra.Command {
 	const (
-		long = `Log the currently logged-in user out of the Fly platform.
-To continue interacting with Fly, the user will need to log in again.
-`
-		short = "Logs out the currently logged in user"
+		long = `Log out by revoking the access token saved by ` + "`fly auth login`" + ` and
+removing it from your fly config, along with saved WireGuard peer state and
+other per-login settings. It also stops the fly agent if it's running.
+
+If the token can't be revoked, the command fails and keeps the token so
+you can retry; ` + "`--force`" + ` removes it anyway, leaving it valid until you
+revoke it in the dashboard. Tokens supplied by ` + "`FLY_ACCESS_TOKEN`" + ` or
+` + "`FLY_API_TOKEN`" + ` are not revoked; use ` + "`fly tokens revoke supplied`" + ` for
+those. Run ` + "`fly auth login`" + ` to log in again.`
+		short = "Log out and revoke the saved access token"
 	)
 
 	cmd := command.New("logout", short, long, runLogout)
@@ -43,6 +50,21 @@ To continue interacting with Fly, the user will need to log in again.
 func runLogout(ctx context.Context) error {
 	io := iostreams.FromContext(ctx)
 	path := state.ConfigFile(ctx)
+
+	// Sprites API tokens were minted from this login and outlive it unless
+	// revoked, which only this login can do. So revoke them first. Someone
+	// who never used the sprites commands has none, and nothing here runs.
+	if dir := state.ConfigDirectory(ctx); spritestate.Used(dir) {
+		if unlock, err := spritestate.LockMintForLogin(ctx, dir); err != nil {
+			warn(io, fmt.Sprintf("Going ahead without waiting: %v", err))
+		} else {
+			defer unlock()
+		}
+
+		for _, msg := range spritestate.RevokeForLoginChange(ctx, dir, path, false) {
+			warn(io, msg)
+		}
+	}
 
 	// Log out the local access token that `fly auth login` manages, rather than an
 	// externally supplied token that happened to take precedence for this run.

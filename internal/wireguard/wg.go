@@ -8,6 +8,7 @@ import (
 	"os"
 	"regexp"
 	"strings"
+	"sync"
 
 	"github.com/oklog/ulid/v2"
 	"github.com/pkg/errors"
@@ -142,7 +143,20 @@ func C25519pair() (string, string) {
 		base64.StdEncoding.EncodeToString(private[:])
 }
 
+// flyctl loads one config per process. A newly registered peer's private key
+// lives only in memory until the first successful save.
+var (
+	peerStateMu     sync.Mutex
+	peerSavePending bool
+)
+
 func GetWireGuardState() (wg.States, error) {
+	peerStateMu.Lock()
+	defer peerStateMu.Unlock()
+	return getWireGuardStateLocked()
+}
+
+func getWireGuardStateLocked() (wg.States, error) {
 	states := wg.States{}
 
 	if err := viper.UnmarshalKey(flyctl.ConfigWireGuardState, &states); err != nil {
@@ -166,18 +180,21 @@ func getWireGuardStateForOrg(orgSlug string, network string) (*wg.WireGuardState
 	return states[sk], nil
 }
 
-func setWireGuardState(ctx context.Context, s wg.States) error {
-	viper.Set(flyctl.ConfigWireGuardState, s)
+func saveWireGuardStateLocked(ctx context.Context, s wg.States) error {
 	configPath := state.ConfigFile(ctx)
 	if err := config.SetWireGuardState(configPath, s); err != nil {
 		return errors.Wrap(err, "error saving config file")
 	}
 
+	peerSavePending = false
+
 	return nil
 }
 
 func setWireGuardStateForOrg(ctx context.Context, orgSlug, network string, s *wg.WireGuardState) error {
-	states, err := GetWireGuardState()
+	peerStateMu.Lock()
+	defer peerStateMu.Unlock()
+	states, err := getWireGuardStateLocked()
 	if err != nil {
 		return err
 	}
@@ -189,33 +206,79 @@ func setWireGuardStateForOrg(ctx context.Context, orgSlug, network string, s *wg
 
 	states[sk] = s
 
-	return setWireGuardState(ctx, states)
+	viper.Set(flyctl.ConfigWireGuardState, states)
+	peerSavePending = true
+
+	return saveWireGuardStateLocked(ctx, states)
 }
 
-func PruneInvalidPeers(ctx context.Context, apiClient WebClient) error {
+// InvalidPeers returns the IPs of the saved peers web no longer knows. It
+// leaves the saved state alone.
+func InvalidPeers(ctx context.Context, apiClient WebClient) ([]string, error) {
+	_, invalid, err := invalidPeers(ctx, apiClient)
+
+	return invalid, err
+}
+
+func invalidPeers(ctx context.Context, apiClient WebClient) (wg.States, []string, error) {
 	state, err := GetWireGuardState()
 	if err != nil {
-		return nil
+		return nil, nil, nil
 	}
 
 	peerIPs := make([]string, 0, len(state))
 	for _, peer := range state {
 		peerIPs = append(peerIPs, peer.Peer.Peerip)
 	}
+	if len(peerIPs) == 0 {
+		return nil, nil, nil
+	}
 
-	invalidPeerIPs, err := apiClient.ValidateWireGuardPeers(ctx, peerIPs)
+	invalid, err := apiClient.ValidateWireGuardPeers(ctx, peerIPs)
+
+	return state, invalid, err
+}
+
+func PruneInvalidPeers(ctx context.Context, apiClient WebClient) error {
+	validated, invalidPeerIPs, err := invalidPeers(ctx, apiClient)
+	if err != nil || validated == nil {
+		return err
+	}
+
+	peerStateMu.Lock()
+	defer peerStateMu.Unlock()
+	if len(invalidPeerIPs) == 0 && !peerSavePending {
+		return nil
+	}
+	// Registration can finish while the API is validating the previous snapshot.
+	peers, err := getWireGuardStateLocked()
 	if err != nil {
 		return err
 	}
 
+	before := len(peers)
 	for _, invalidPeerIP := range invalidPeerIPs {
-		for orgSlug, peer := range state {
-			if peer.Peer.Peerip == invalidPeerIP {
+		for orgSlug, peer := range validated {
+			if peer.Peer.Peerip != invalidPeerIP {
+				continue
+			}
+			current := peers[orgSlug]
+			if current != nil && current.Peer.Peerip == invalidPeerIP && current.LocalPublic == peer.LocalPublic {
 				terminal.Debugf("removing invalid peer %s for organization %s", invalidPeerIP, orgSlug)
-				delete(state, orgSlug)
+				delete(peers, orgSlug)
 			}
 		}
 	}
 
-	return setWireGuardState(ctx, state)
+	if len(peers) == before && !peerSavePending {
+		return nil
+	}
+
+	// Keep rejected peers visible to the next validation if saving fails.
+	if err := saveWireGuardStateLocked(ctx, peers); err != nil {
+		return err
+	}
+	viper.Set(flyctl.ConfigWireGuardState, peers)
+
+	return nil
 }

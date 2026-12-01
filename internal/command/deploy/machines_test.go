@@ -520,6 +520,17 @@ func TestValidateVolumeConfigNewGroupRequiresVolumeInPrimaryRegion(t *testing.T)
 	require.NoError(t, md.validateVolumeConfig(context.Background()))
 }
 
+func TestRestartOnlySkipsVolumeChecks(t *testing.T) {
+	md, err := stabMachineDeployment(&appconfig.Config{
+		Mounts: []appconfig.Mount{{Source: "data", Destination: "/data"}},
+	})
+	require.NoError(t, err)
+	md.restartOnly = true
+
+	require.NoError(t, md.setVolumes(context.Background()))
+	require.NoError(t, md.validateVolumeConfig(context.Background()))
+}
+
 func TestValidateVolumeConfigReservesSharedVolumesAcrossNewGroups(t *testing.T) {
 	md, err := stabMachineDeployment(&appconfig.Config{
 		PrimaryRegion: "qmx",

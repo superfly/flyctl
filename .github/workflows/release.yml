@@ -152,3 +152,20 @@ jobs:
           GORELEASER_KEY: ${{ secrets.GORELEASER_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GGOOS: ${{ matrix.GOOS }}
+      # Create the Sentry release before the first error report arrives, attach
+      # the commits since the previous release and record the deploy, so issues
+      # get suspect commits and "resolved in next release" works. The name must
+      # match the SDK's Release option in internal/sentry/sentry.go ("v" + version).
+      - name: Sentry release
+        if: github.ref == 'refs/heads/master'
+        # The GitHub release is already out by now; don't fail the job over Sentry.
+        continue-on-error: true
+        uses: getsentry/action-release@2e505a70ff06dac263413242aa3617fec90134e5 # v3.9.1
+        env:
+          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
+          SENTRY_ORG: flyio
+          SENTRY_PROJECT: flyctl
+        with:
+          release: v${{ needs.meta.outputs.version }}
+          environment: production
+          set_commits: auto

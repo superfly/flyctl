@@ -30,9 +30,20 @@ import (
 
 func newIssue() *cobra.Command {
 	const (
-		long = `Issue a new SSH credential. With -agent, populate credential
-into SSH agent. With -hour, set the number of hours (1-72) for credential
-validity.`
+		long = `Issue a short-lived SSH certificate for an organization, so you can reach
+its Machines with your own SSH client over WireGuard. The organization comes
+from ` + "`--org`" + `, ` + "`FLY_ORG`" + ` or the first argument, in that order; otherwise you
+pick one from a list in a terminal. The certificate is valid for 24 hours
+unless you set ` + "`--hours`" + ` (1-72).
+
+With ` + "`--agent`" + `, the key and certificate are added to your running SSH agent
+and nothing is written to disk. Otherwise they are written to a private key
+file and a matching -cert.pub file; pass the path as the second argument,
+after the organization (or as the only argument when ` + "`--org`" + ` or
+` + "`FLY_ORG`" + ` sets the organization), or you are prompted for it. An email
+address in that position is used as a principal instead of a path. Existing files are never
+replaced without ` + "`--overwrite`" + `, and even then only if the key file is one
+flyctl generated.`
 		short = `Issue a new SSH credential`
 		usage = "issue [org] [path]"
 	)
@@ -98,29 +109,27 @@ func runSSHIssue(ctx context.Context) (err error) {
 		emails   string
 		rootname string
 	)
-	switch args := flag.Args(ctx); len(args) {
+	args := flag.Args(ctx)
+	if flag.GetOrg(ctx) == "" && len(args) > 0 {
+		// The first argument named the organization, so drop it. What is
+		// left is [email|path] or [email, path].
+		args = args[1:]
+	}
+
+	switch len(args) {
 	case 0:
 		// neither
 	case 1:
-		// org only, unless --org or FLY_ORG already named it
-		if flag.GetOrg(ctx) != "" {
-			if _, err = mail.ParseAddress(args[0]); err == nil {
-				emails = args[0]
-			} else {
-				rootname = args[0]
-			}
+		// email or path
+		if _, err = mail.ParseAddress(args[0]); err == nil {
+			emails = args[0]
+		} else {
+			rootname = args[0]
 		}
 	case 2:
-		// org+email or org+path
-		if _, err = mail.ParseAddress(args[1]); err == nil {
-			emails = args[1]
-		} else {
-			rootname = args[1]
-		}
-	case 3:
-		// org+email+path
-		emails = args[1]
-		rootname = args[2]
+		// email+path
+		emails = args[0]
+		rootname = args[1]
 	default:
 		return errors.New("Too many positional arguments\n")
 	}
@@ -177,15 +186,22 @@ func runSSHIssue(ctx context.Context) (err error) {
 		pf      *os.File
 		cf      *os.File
 		existed bool
+		// rejected is why the last path couldn't be used. When flyctl can't
+		// prompt for another path, it is returned instead of the prompt
+		// error, since retrying the same path would never succeed.
+		rejected error
 	)
 
 	for pf == nil || cf == nil {
 		if rootname == "" {
 			message := "Path to store private key: "
 			if err := prompt.String(ctx, &rootname, message, "", true); err != nil {
+				if rejected != nil && prompt.IsNonInteractive(err) {
+					return &rejectedPathError{reason: rejected, promptErr: err}
+				}
+
 				return err
 			}
-
 		}
 
 		if flag.GetBool(ctx, "dotssh") {
@@ -202,11 +218,14 @@ func runSSHIssue(ctx context.Context) (err error) {
 			existed = true
 			if buf, err := os.ReadFile(rootname); err != nil {
 				fmt.Fprintf(out, "File exists, but we can't read it to make sure it's safe to overwrite: %s\n", err)
+				// The read error already names the path.
+				rejected = fmt.Errorf("file exists, but we can't read it to make sure it's safe to overwrite: %w", err)
 				rootname = ""
 
 				continue
 			} else if !isFlyPrivateKey(buf) {
 				fmt.Fprintf(out, "File exists, but isn't a fly.io ed25519 private key\n")
+				rejected = fmt.Errorf("%s exists, but isn't a fly.io ed25519 private key, so it won't be overwritten", rootname)
 				rootname = ""
 
 				continue
@@ -216,6 +235,7 @@ func runSSHIssue(ctx context.Context) (err error) {
 		pf, err = os.OpenFile(rootname, mode, 0o600)
 		if err != nil {
 			fmt.Fprintf(out, "Can't open private key file: %s\n", err)
+			rejected = fmt.Errorf("can't open private key file: %w", err)
 			rootname = ""
 
 			continue
@@ -229,6 +249,7 @@ func runSSHIssue(ctx context.Context) (err error) {
 				os.Remove(rootname)
 			}
 			fmt.Fprintf(out, "Can't open certificate file %s: %s\n", rootname+"-cert.pub", err)
+			rejected = fmt.Errorf("can't open certificate file: %w", err)
 			rootname = ""
 		}
 	}
@@ -252,6 +273,18 @@ func runSSHIssue(ctx context.Context) (err error) {
 
 	return nil
 }
+
+// rejectedPathError is returned when fly ssh issue rejected a path and can't
+// prompt for another. It reads as the reason the path was rejected, and still
+// matches prompt.IsNonInteractive through the prompt error it wraps.
+type rejectedPathError struct {
+	reason    error
+	promptErr error
+}
+
+func (e *rejectedPathError) Error() string { return e.reason.Error() }
+
+func (e *rejectedPathError) Unwrap() []error { return []error{e.reason, e.promptErr} }
 
 // flyKeyComment marks the private keys that fly ssh issue writes.
 const flyKeyComment = "fly.io"

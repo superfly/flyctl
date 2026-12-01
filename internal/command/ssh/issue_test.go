@@ -6,8 +6,10 @@ import (
 	"crypto/rand"
 	"encoding/pem"
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -32,8 +34,18 @@ func runIssueForTest(t *testing.T, args ...string) error {
 
 func runIssueWithOrgEnv(t *testing.T, orgEnv string, args ...string) error {
 	t.Helper()
+	_, err := runIssueCapturingPrincipals(t, orgEnv, args...)
+
+	return err
+}
+
+// runIssueCapturingPrincipals is runIssueWithOrgEnv, and also returns the
+// principals sent to the API.
+func runIssueCapturingPrincipals(t *testing.T, orgEnv string, args ...string) ([]string, error) {
+	t.Helper()
 	t.Setenv("FLY_ORG", orgEnv)
 
+	var principals []string
 	io, _, _, _ := iostreams.Test()
 	ctx := iostreams.NewContext(t.Context(), io)
 	ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
@@ -44,7 +56,9 @@ func runIssueWithOrgEnv(t *testing.T, orgEnv string, args ...string) error {
 		},
 	})
 	ctx = flyutil.NewContextWithClient(ctx, &mock.Client{
-		IssueSSHCertificateFunc: func(context.Context, string, []string, []string, *int, ed25519.PublicKey) (*fly.IssuedCertificate, error) {
+		IssueSSHCertificateFunc: func(_ context.Context, _ string, p []string, _ []string, _ *int, _ ed25519.PublicKey) (*fly.IssuedCertificate, error) {
+			principals = p
+
 			return &fly.IssuedCertificate{Certificate: "new-cert"}, nil
 		},
 	})
@@ -52,7 +66,9 @@ func runIssueWithOrgEnv(t *testing.T, orgEnv string, args ...string) error {
 	cmd := newIssue()
 	require.NoError(t, cmd.Flags().Parse(args))
 
-	return runSSHIssue(flag.NewContext(ctx, cmd.Flags()))
+	err := runSSHIssue(flag.NewContext(ctx, cmd.Flags()))
+
+	return principals, err
 }
 
 func requireCredential(t *testing.T, path string) {
@@ -66,6 +82,18 @@ func requireCredential(t *testing.T, path string) {
 	cert, err := os.ReadFile(path + "-cert.pub")
 	require.NoError(t, err)
 	require.Equal(t, "new-cert", string(cert))
+}
+
+// requireRejected checks that, with no one to ask for another path, fly ssh
+// issue says why the path was rejected rather than only that it can't prompt,
+// and that the error is still recognised as a non-interactive one.
+func requireRejected(t *testing.T, err error, want string) {
+	t.Helper()
+
+	require.Error(t, err)
+	require.True(t, prompt.IsNonInteractive(err), "lost the non-interactive error: %v", err)
+	require.NotContains(t, err.Error(), "non interactive", "got only the prompt error: %v", err)
+	require.Contains(t, err.Error(), want)
 }
 
 func TestIssueOverwritesFlyKey(t *testing.T) {
@@ -100,7 +128,7 @@ func TestIssueRefusesToOverwriteOtherFiles(t *testing.T) {
 			require.NoError(t, os.WriteFile(path, content, 0o600))
 
 			err := runIssueForTest(t, "acme", path, "--overwrite")
-			require.True(t, prompt.IsNonInteractive(err), "got %v", err)
+			requireRejected(t, err, path+" exists, but isn't a fly.io ed25519 private key")
 
 			after, err := os.ReadFile(path)
 			require.NoError(t, err)
@@ -115,7 +143,8 @@ func TestIssueExistingCertificateLeavesNoKey(t *testing.T) {
 	require.NoError(t, os.WriteFile(path+"-cert.pub", []byte("old-cert"), 0o600))
 
 	err := runIssueForTest(t, "acme", path)
-	require.True(t, prompt.IsNonInteractive(err), "got %v", err)
+	requireRejected(t, err, "can't open certificate file: open "+path+"-cert.pub")
+	require.ErrorIs(t, err, fs.ErrExist)
 	require.NoFileExists(t, path)
 
 	cert, err := os.ReadFile(path + "-cert.pub")
@@ -132,7 +161,7 @@ func TestIssueOverwriteKeepsKeyWhenCertificateFails(t *testing.T) {
 	require.NoError(t, os.Mkdir(path+"-cert.pub", 0o700)) // can't be opened for writing
 
 	err = runIssueForTest(t, "acme", path, "--overwrite")
-	require.True(t, prompt.IsNonInteractive(err), "got %v", err)
+	requireRejected(t, err, "can't open certificate file: open "+path+"-cert.pub")
 
 	after, err := os.ReadFile(path)
 	require.NoError(t, err)
@@ -148,6 +177,14 @@ func TestIssueUsesLoneArgumentAsPathWithOrgFlag(t *testing.T) {
 func TestIssueUsesLoneArgumentAsPathWithOrgEnv(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "id_fly")
 	require.NoError(t, runIssueWithOrgEnv(t, "acme", path))
+	requireCredential(t, path)
+}
+
+func TestIssueUsesEmailAsPrincipalWithOrgFlag(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "id_fly")
+	principals, err := runIssueCapturingPrincipals(t, "", "--org", "acme", "me@example.com", path)
+	require.NoError(t, err)
+	require.Equal(t, "me", principals[len(principals)-1])
 	requireCredential(t, path)
 }
 
@@ -205,4 +242,21 @@ func TestIssueFailedOverwriteKeepsOldCredential(t *testing.T) {
 			require.Len(t, entries, 2, "no temporary files left behind")
 		})
 	}
+}
+
+func TestIssueRejectsUnreadableFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("windows ignores unix permission bits, so the file stays readable")
+	}
+	if os.Getuid() == 0 {
+		t.Skip("root can read any file")
+	}
+
+	path := filepath.Join(t.TempDir(), "id_fly")
+	require.NoError(t, os.WriteFile(path, []byte("fly.io"), 0o200))
+
+	err := runIssueForTest(t, "acme", path, "--overwrite")
+	requireRejected(t, err, "file exists, but we can't read it to make sure it's safe to overwrite: open "+path+":")
+	require.Equal(t, 1, strings.Count(err.Error(), path), "the path should appear once: %v", err)
+	require.ErrorIs(t, err, fs.ErrPermission)
 }

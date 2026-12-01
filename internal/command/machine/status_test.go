@@ -89,3 +89,78 @@ func TestMachineStatusRootfsUsage(t *testing.T) {
 		})
 	}
 }
+
+// FLYCTL-12YB: a machine whose host isn't reporting ok has no config, and a
+// partial config can have no guest.
+func TestMachineStatusWithoutConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		machine       *fly.Machine
+		displayConfig bool
+		warning       string
+		want          []string
+	}{
+		{
+			name:    "no config",
+			machine: &fly.Machine{ID: "abc", HostStatus: "unreachable"},
+			warning: `Machine abc's config isn't available (host status "unreachable")`,
+		},
+		{
+			name:    "no guest",
+			machine: &fly.Machine{ID: "abc", Config: &fly.MachineConfig{}},
+		},
+		{
+			name:    "incomplete config",
+			machine: &fly.Machine{ID: "abc", HostStatus: "unknown", IncompleteConfig: &fly.MachineConfig{Guest: &fly.MachineGuest{CPUKind: "shared", CPUs: 2}}},
+			warning: `Only part of machine abc's config is available (host status "unknown")`,
+			want:    []string{"shared"},
+		},
+		{
+			name:          "display config with no config",
+			machine:       &fly.Machine{ID: "abc", HostStatus: "unreachable"},
+			displayConfig: true,
+			warning:       `Machine abc's config isn't available`,
+		},
+		{
+			name: "check without updated_at and nil event",
+			machine: &fly.Machine{
+				ID: "abc", Config: &fly.MachineConfig{},
+				Checks: []*fly.MachineCheckStatus{{Name: "http", Status: "warning"}},
+				Events: []*fly.MachineEvent{nil, {Type: "start", Status: "started"}},
+			},
+			want: []string{"http", "started"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &mock.FlapsClient{GetFunc: func(context.Context, string, string) (*fly.Machine, error) { return tc.machine, nil }}
+			cmd := newStatus()
+			args := []string{tc.machine.ID}
+			if tc.displayConfig {
+				args = append(args, "--display-config")
+			}
+			require.NoError(t, cmd.Flags().Parse(args))
+			ios, _, out, errOut := iostreams.Test()
+			ctx := iostreams.NewContext(t.Context(), ios)
+			ctx = appconfig.WithName(ctx, "test")
+			ctx = flapsutil.NewContextWithClient(ctx, client)
+			ctx = flag.NewContext(ctx, cmd.Flags())
+			require.NoError(t, runMachineStatus(ctx))
+			if tc.displayConfig {
+				require.Equal(t, "null\n", out.String())
+			} else {
+				require.Contains(t, out.String(), "Machine ID: abc")
+			}
+			if tc.warning != "" {
+				require.Contains(t, errOut.String(), tc.warning)
+			} else {
+				require.Empty(t, errOut.String())
+			}
+			for _, w := range tc.want {
+				require.Contains(t, out.String(), w)
+			}
+			if tc.name == "incomplete config" {
+				require.Regexp(t, `Memory\s+│\s*\n`, out.String())
+			}
+		})
+	}
+}
