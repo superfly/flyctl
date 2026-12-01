@@ -154,9 +154,11 @@ runs, unless --no-port-forward is passed.
 		flag.Bool{
 			Name:        "tty",
 			Description: "Allocate a pseudo-terminal",
+			Aliases:     []string{"pty"},
 		},
 		flag.StringArray{
 			Name:        "env",
+			Shorthand:   "e",
 			Description: "Environment variables as KEY=value. Repeat the flag, or give it once with comma-separated pairs",
 		},
 		flag.Bool{
