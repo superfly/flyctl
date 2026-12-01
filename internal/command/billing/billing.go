@@ -29,6 +29,8 @@ the spend alert and break down this month's usage.`
 
 	cmd := command.New("billing", short, long, runOverview, command.RequireSession)
 	cmd.Args = cobra.NoArgs
+	cmd.Example = `  fly billing -o my-org
+  fly billing -o my-org --json`
 	flag.Add(cmd, flag.Org(), flag.JSONOutput())
 
 	cmd.AddCommand(
@@ -50,6 +52,7 @@ spend alert. The same as fly billing.`
 
 	cmd := command.New("show", short, long, runOverview, command.RequireSession)
 	cmd.Args = cobra.NoArgs
+	cmd.Example = `  fly billing show -o my-org`
 	flag.Add(cmd, flag.Org(), flag.JSONOutput())
 
 	return cmd

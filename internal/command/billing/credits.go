@@ -42,6 +42,8 @@ expires.`
 
 	cmd := command.New("credits", short, long, runCredits, command.RequireSession)
 	cmd.Args = cobra.NoArgs
+	cmd.Example = `  fly billing credits -o my-org
+  fly billing credits -o my-org --json`
 	flag.Add(cmd, flag.Org(), flag.JSONOutput())
 	cmd.AddCommand(newBuy())
 
@@ -116,6 +118,9 @@ from stdin.`
 
 	cmd := command.New("buy <usd>", short, long, runBuy, command.RequireSession)
 	cmd.Args = cobra.ExactArgs(1)
+	cmd.Example = `  fly billing credits buy 25 -o my-org
+  fly billing credits buy 25 -o my-org --pay-with checkout --no-wait --yes
+  fly billing credits buy 25 -o my-org --pay-with link --yes --json`
 	flag.Add(cmd,
 		flag.Org(),
 		flag.JSONOutput(),

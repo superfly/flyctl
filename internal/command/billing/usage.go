@@ -31,6 +31,8 @@ and isn't in these totals.`
 
 	cmd := command.New("usage", short, long, runUsage, command.RequireSession)
 	cmd.Args = cobra.NoArgs
+	cmd.Example = `  fly billing usage -o my-org
+  fly billing usage -o my-org --by app --from 2026-11-01 --to 2026-11-30`
 	flag.Add(cmd,
 		flag.Org(),
 		flag.JSONOutput(),
