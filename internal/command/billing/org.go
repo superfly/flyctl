@@ -34,6 +34,7 @@ func getOrg(ctx context.Context, slug string) (*organization, error) {
 			billedByParent
 			isCreditCardSaved
 			creditBalance
+			viewerRole
 		}
 	}
 	`

@@ -79,15 +79,15 @@ func runUsageByProduct(ctx context.Context) error {
 
 	rows := make([][]string, 0, len(invoice.LineItems)+3)
 	for _, item := range invoice.LineItems {
-		rows = append(rows, []string{item.Name, quantity(item.Quantity), money(item.TotalCents)})
+		rows = append(rows, []string{item.Name, money(item.TotalCents)})
 	}
 	rows = append(rows,
-		[]string{"", "Usage", money(invoice.UsageCents)},
-		[]string{"", "Credit used", money(-invoice.CreditUsedCents)},
-		[]string{"", "Invoice so far", money(invoice.TotalCents)},
+		[]string{"Usage", money(invoice.UsageCents)},
+		[]string{"Credit used", money(-invoice.CreditUsedCents)},
+		[]string{"Invoice so far", money(invoice.TotalCents)},
 	)
 
-	return render.Table(io.Out, "", rows, "Product", "Quantity", "Amount")
+	return render.Table(io.Out, "", rows, "Product", "Amount")
 }
 
 type appCost struct {
@@ -203,15 +203,4 @@ func runUsageByApp(ctx context.Context) error {
 	rows = append(rows, []string{"Total", money(out.TotalCents)})
 
 	return render.Table(io.Out, "", rows, "App", "Amount")
-}
-
-func quantity(q *float64) string {
-	if q == nil {
-		return ""
-	}
-	if *q == math.Trunc(*q) {
-		return fmt.Sprintf("%.0f", *q)
-	}
-
-	return fmt.Sprintf("%.2f", *q)
 }

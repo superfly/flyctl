@@ -32,10 +32,25 @@ the spend alert and break down this month's usage.`
 	flag.Add(cmd, flag.Org(), flag.JSONOutput())
 
 	cmd.AddCommand(
+		newShow(),
 		newCredits(),
 		newAlert(),
 		newUsage(),
 	)
+
+	return cmd
+}
+
+func newShow() *cobra.Command {
+	const (
+		short = "Show the organization's billing"
+		long  = `Show the organization's billing status, plan, credit, this month's usage and
+spend alert. The same as fly billing.`
+	)
+
+	cmd := command.New("show", short, long, runOverview, command.RequireSession)
+	cmd.Args = cobra.NoArgs
+	flag.Add(cmd, flag.Org(), flag.JSONOutput())
 
 	return cmd
 }
@@ -117,7 +132,7 @@ func printOverview(w io.Writer, org *organization, summary *uiex.BillingSummary)
 	switch {
 	case org.IsCreditCardSaved:
 		line("Payment method", "Card on file")
-	case outOfCredit(org.BillingStatus):
+	case outOfPrepaidCredit(org.BillingStatus):
 		line("Payment method", "None (prepaid)")
 	default:
 		line("Payment method", "None")
@@ -157,11 +172,14 @@ func printOverview(w io.Writer, org *organization, summary *uiex.BillingSummary)
 		}
 	}
 
-	if outOfCredit(org.BillingStatus) {
+	switch {
+	case outOfPrepaidCredit(org.BillingStatus):
 		next := "fly billing credits buy 10 -o " + org.RawSlug
-		if summary == nil || !summary.Purchase.Checkout {
+		if summary == nil || !summary.Purchase.Checkout || org.ViewerRole != "admin" {
 			next += " --pay-with link"
 		}
 		fmt.Fprintln(w, "Buy credit to start again: "+next)
+	case org.BillingStatus == gql.BillingStatusCreditsExhausted:
+		fmt.Fprintf(w, "Upgrade to Pay As You Go at https://fly.io/dashboard/%s/billing, or wait until the 1st.\n", org.RawSlug)
 	}
 }

@@ -29,12 +29,14 @@ type orgState struct {
 	BilledByParent bool   `json:"billedByParent"`
 	Card           bool   `json:"isCreditCardSaved"`
 	Credit         int    `json:"creditBalance"`
+	Role           string `json:"viewerRole"`
 }
 
 type harness struct {
 	uiex        mock.UiexClient
 	orgs        []orgState
 	interactive bool
+	stdin       string
 	gqlSlugs    []string
 }
 
@@ -59,6 +61,9 @@ func (h *harness) graphql(t *testing.T) mock.GraphQLClient {
 				h.orgs = h.orgs[1:]
 			}
 		}
+		if state.Role == "" {
+			state.Role = "admin"
+		}
 
 		data, err := json.Marshal(map[string]any{"organization": map[string]any{
 			"name":              "Acme",
@@ -67,6 +72,7 @@ func (h *harness) graphql(t *testing.T) mock.GraphQLClient {
 			"billedByParent":    state.BilledByParent,
 			"isCreditCardSaved": state.Card,
 			"creditBalance":     state.Credit,
+			"viewerRole":        state.Role,
 		}})
 		require.NoError(t, err)
 
@@ -83,7 +89,8 @@ func (h *harness) run(t *testing.T, runner command.Runner, path string, args ...
 	cmd.Flags().AddFlagSet(cmd.InheritedFlags())
 	require.NoError(t, cmd.ParseFlags(args))
 
-	io, _, out, errOut := iostreams.Test()
+	io, in, out, errOut := iostreams.Test()
+	in.WriteString(h.stdin)
 	io.SetStdinTTY(h.interactive)
 	io.SetStdoutTTY(h.interactive)
 
@@ -120,9 +127,9 @@ func testSummary() *uiex.BillingSummary {
 		Organization: "acme",
 		Plan:         ptr("Pay As You Go Plan"),
 		Credits: []uiex.BillingCredit{
-			{Kind: "purchased", Name: "Purchased credit", RemainingCents: 618, GrantedCents: 1000},
-			{Kind: "starter", Name: "Starter credit", RemainingCents: 62, GrantedCents: 100, ExpiresAt: at("2026-12-04T18:00:00Z")},
-			{Kind: "other", Name: "Promotional credit", RemainingCents: 2500, GrantedCents: 2500, ExpiresAt: at("2027-02-01T00:00:00Z")},
+			{Kind: "purchased", Name: "Purchased credit", RemainingCents: 618, GrantedCents: ptr(1000)},
+			{Kind: "starter", Name: "Starter credit", RemainingCents: 62, GrantedCents: ptr(100), ExpiresAt: at("2026-12-04T18:00:00Z")},
+			{Kind: "other", Name: "Promotional credit", RemainingCents: 2500, GrantedCents: ptr(2500), ExpiresAt: at("2027-02-01T00:00:00Z")},
 		},
 		CreditsTotalCents: 3180,
 		Period: &uiex.BillingPeriod{
@@ -194,6 +201,41 @@ func TestOverviewOutOfCredit(t *testing.T) {
 	assert.Contains(t, r.stdout, "Billing status:    Out of credit. Machines are stopped.\n")
 	assert.Contains(t, r.stdout, "Payment method:    None (prepaid)\n")
 	assert.Contains(t, r.stdout, "Buy credit to start again: fly billing credits buy 10 -o acme --pay-with link\n")
+
+	summary.Purchase = uiex.BillingPurchase{Checkout: true, Link: ptr("card")}
+	h.orgs = []orgState{{Status: "PREPAID_CREDITS_EXHAUSTED"}}
+	r = h.run(t, runOverview, "", "--org", "acme")
+	require.NoError(t, r.err)
+	assert.Contains(t, r.stdout, "Buy credit to start again: fly billing credits buy 10 -o acme\n")
+
+	h.orgs = []orgState{{Status: "PREPAID_CREDITS_EXHAUSTED", Role: "member"}}
+	r = h.run(t, runOverview, "", "--org", "acme")
+	require.NoError(t, r.err)
+	assert.Contains(t, r.stdout, "Buy credit to start again: fly billing credits buy 10 -o acme --pay-with link\n", "Checkout is for admins")
+}
+
+func TestOverviewFreePlanCap(t *testing.T) {
+	h := harness{orgs: []orgState{{Status: "CREDITS_EXHAUSTED"}}}
+	h.uiex.GetBillingSummaryFunc = func(context.Context, string) (*uiex.BillingSummary, error) { return testSummary(), nil }
+
+	r := h.run(t, runOverview, "", "--org", "acme")
+	require.NoError(t, r.err)
+	assert.Contains(t, r.stdout, "Payment method:    None\n")
+	assert.Contains(t, r.stdout, "Upgrade to Pay As You Go at https://fly.io/dashboard/acme/billing, or wait until the 1st.\n")
+	assert.NotContains(t, r.stdout, "Buy credit", "credit doesn't lift a Free plan cap")
+}
+
+func TestShow(t *testing.T) {
+	h := harness{orgs: []orgState{{Status: "CURRENT", Card: true, Credit: 1000}}}
+	h.uiex.GetBillingSummaryFunc = func(context.Context, string) (*uiex.BillingSummary, error) { return testSummary(), nil }
+
+	r := h.run(t, runOverview, "show", "--org", "acme")
+	require.NoError(t, r.err)
+	assert.Contains(t, r.stdout, "Plan:              Pay As You Go Plan\n")
+
+	cmd, _, err := New().Find([]string{"show"})
+	require.NoError(t, err)
+	assert.Equal(t, "billing show", cmd.CommandPath())
 }
 
 func TestOverviewBilledByParent(t *testing.T) {
@@ -265,6 +307,24 @@ func TestCredits(t *testing.T) {
 	assert.Equal(t, "starter", got["credits"].([]any)[1].(map[string]any)["kind"])
 }
 
+func TestCreditsWithoutAGrantedAmount(t *testing.T) {
+	h := harness{}
+	h.uiex.GetBillingSummaryFunc = func(context.Context, string) (*uiex.BillingSummary, error) {
+		return &uiex.BillingSummary{
+			Credits:           []uiex.BillingCredit{{Kind: "purchased", Name: "Purchased credit", RemainingCents: 1500}},
+			CreditsTotalCents: 1500,
+		}, nil
+	}
+
+	r := h.run(t, runCredits, "credits", "--org", "acme")
+	require.NoError(t, r.err)
+	assert.Regexp(t, `Purchased credit\s+│\s+\$15\.00\s+│\s+-\s+│`, r.stdout)
+
+	r = h.run(t, runCredits, "credits", "--org", "acme", "--json")
+	require.NoError(t, r.err)
+	assert.Nil(t, decode(t, r.stdout)["credits"].([]any)[0].(map[string]any)["granted_cents"])
+}
+
 func TestCreditsRefusals(t *testing.T) {
 	h := harness{orgs: []orgState{{Status: "CURRENT", BilledByParent: true}}}
 	r := h.run(t, runCredits, "credits", "--org", "acme")
@@ -295,6 +355,7 @@ func TestCommandTree(t *testing.T) {
 	root := New()
 	for path, flags := range map[string][]string{
 		"":            {"org", "json"},
+		"show":        {"org", "json"},
 		"credits":     {"org", "json"},
 		"credits buy": {"org", "json", "yes", "pay-with", "spt", "no-wait"},
 		"alert":       {"org", "json"},

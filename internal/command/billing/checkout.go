@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/skratchdot/open-golang/open"
@@ -56,34 +57,40 @@ func buyWithCheckout(ctx context.Context, org *organization, dollars int) error 
 		return nil
 	}
 
-	if err := openURL(checkout.URL); err != nil {
+	if !strings.HasPrefix(checkout.URL, "https://") || openURL(checkout.URL) != nil {
 		fmt.Fprintf(io.ErrOut, "Pay on this Stripe page: %s\n", checkout.URL)
 	} else {
 		fmt.Fprintf(io.ErrOut, "Opening %s\n", checkout.URL)
 	}
-	fmt.Fprintf(io.ErrOut, "Waiting for the payment (up to %s, Ctrl-C to stop; the page stays valid).\n", checkoutWait)
+	fmt.Fprintf(io.ErrOut, "Waiting for the payment (up to %s, Ctrl-C to stop; the page stays valid).\n", inWords(checkoutWait))
 
+	stopped := fmt.Errorf("Stopped waiting for the payment. If you pay on the open page, Fly.io still adds the credit, "+
+		"so don't start another purchase. Check fly billing credits -o %s", org.RawSlug)
 	deadline := time.Now().Add(checkoutWait)
+	var paidAt time.Time
 	for {
 		select {
 		case <-ctx.Done():
-			return ctx.Err()
+			return stopped
 		case <-time.After(checkoutInterval):
 		}
 
 		status, err := client.GetCreditCheckout(ctx, org.RawSlug, checkout.ID)
-		if err != nil {
-			return err
+		switch {
+		case err != nil:
+		case status.Credit == "added":
+			return printCreditResult(ctx, out, org, true)
+		case status.Status == "expired":
+			return errors.New("The payment page expired. Nothing was charged")
+		case status.Status == "complete" && paidAt.IsZero():
+			paidAt = time.Now()
 		}
 
 		switch {
-		case status.Status == "expired":
-			return errors.New("The payment page expired. Nothing was charged")
-		case status.Credit == "added", status.Status == "complete":
-			after, added := waitForCredit(ctx, org, out.AmountCents)
-			return printCreditResult(ctx, out, org, after, added)
-		case time.Now().After(deadline):
-			return errors.New("No payment yet. If you pay later, the credit is still added")
+		case !paidAt.IsZero() && time.Since(paidAt) >= creditWait:
+			return printCreditResult(ctx, out, org, false)
+		case paidAt.IsZero() && time.Now().After(deadline):
+			return stopped
 		}
 	}
 }

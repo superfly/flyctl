@@ -10,6 +10,7 @@ import (
 	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/render"
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/internal/uiexutil"
@@ -116,6 +117,17 @@ func runAlertClear(ctx context.Context) error {
 	org, err := selectOrg(ctx)
 	if err != nil {
 		return err
+	}
+
+	if !flag.GetYes(ctx) {
+		switch ok, err := prompt.Confirmf(ctx, "Remove the spend alert for %s?", org.RawSlug); {
+		case prompt.IsNonInteractive(err):
+			return prompt.NonInteractiveError("yes flag must be specified when not running interactively")
+		case err != nil:
+			return err
+		case !ok:
+			return nil
+		}
 	}
 
 	if err := uiexutil.ClientFromContext(ctx).ClearSpendAlert(ctx, org.RawSlug); err != nil {

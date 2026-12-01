@@ -81,6 +81,9 @@ func TestBillingErrors(t *testing.T) {
 		{"problem detail", http.StatusPaymentRequired, `{"detail":"The card was declined."}`, "", "The card was declined."},
 		{"no JSON", http.StatusBadGateway, `upstream down`, "", "Fly.io answered 502: upstream down"},
 		{"retry after", http.StatusTooManyRequests, `{"error":"Too many requests"}`, "30", "Too many requests"},
+		{"errors detail", http.StatusUnprocessableEntity, `{"errors":{"detail":"Unprocessable Entity"}}`, "", "Unprocessable Entity"},
+		{"token check 404", http.StatusNotFound, `{"errors":{"detail":"not found"}}`, "", "This token has no access to the organization's billing, or can't change it"},
+		{"route 404", http.StatusNotFound, `{"error":"Spend alerts aren't available for this organization."}`, "", "Spend alerts aren't available for this organization."},
 	}
 
 	for _, tt := range tests {
@@ -101,8 +104,46 @@ func TestBillingErrors(t *testing.T) {
 			if tt.header != "" {
 				assert.Equal(t, 30*time.Second, billingErr.RetryAfter)
 			}
+			assert.Equal(t, tt.name == "token check 404", billingErr.NoAccess)
 		})
 	}
+}
+
+func TestBillingWritesAreSentOnce(t *testing.T) {
+	requests := map[string]int{}
+	ctx, client := newBillingTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		requests[r.Method+" "+r.URL.Path]++
+		w.WriteHeader(http.StatusServiceUnavailable)
+	})
+
+	_, err := client.SetSpendAlert(ctx, "acme", 5000)
+	require.Error(t, err)
+	require.Error(t, client.ClearSpendAlert(ctx, "acme"))
+	_, err = client.CreateCreditCheckout(ctx, "acme", 5000)
+	require.Error(t, err)
+	_, err = client.PayMPP(ctx, "acme", 25, &MPPChallenge{Params: map[string]string{"id": "ch_1"}}, "spt_123")
+	require.Error(t, err)
+	_, err = client.GetBillingSummary(ctx, "acme")
+	require.Error(t, err)
+
+	assert.Equal(t, map[string]int{
+		"PUT /api/v1/organizations/acme/billing/spend_alert":       1,
+		"DELETE /api/v1/organizations/acme/billing/spend_alert":    1,
+		"POST /api/v1/organizations/acme/billing/credit_checkouts": 1,
+		"POST /api/v1/mpp/credits":                                 1,
+		"GET /api/v1/organizations/acme/billing":                   4,
+	}, requests, "only reads are retried")
+}
+
+func TestBillingCreditWithoutAGrantedAmount(t *testing.T) {
+	ctx, client := newBillingTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte(`{"organization":"acme","credits":[{"kind":"purchased","name":"Purchased credit","remaining_cents":1500,"granted_cents":null,"expires_at":null}],"credits_total_cents":1500,"purchase":{"checkout":true,"link":null},"unavailable":[]}`))
+	})
+
+	summary, err := client.GetBillingSummary(ctx, "acme")
+	require.NoError(t, err)
+	assert.Nil(t, summary.Credits[0].GrantedCents)
+	assert.Equal(t, 1500, summary.Credits[0].RemainingCents)
 }
 
 func TestSpendAlertRequests(t *testing.T) {

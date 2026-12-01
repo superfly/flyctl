@@ -97,11 +97,15 @@ func TestAlertClear(t *testing.T) {
 	}
 
 	r := h.run(t, runAlertClear, "alert clear", "--org", "acme")
+	assert.EqualError(t, r.err, "yes flag must be specified when not running interactively")
+	assert.False(t, cleared)
+
+	r = h.run(t, runAlertClear, "alert clear", "--org", "acme", "--yes")
 	require.NoError(t, r.err)
 	assert.True(t, cleared)
 	assert.Equal(t, "Spend alert removed for acme.\n", r.stdout)
 
-	r = h.run(t, runAlertClear, "alert clear", "--org", "acme", "--json")
+	r = h.run(t, runAlertClear, "alert clear", "--org", "acme", "--yes", "--json")
 	require.NoError(t, r.err)
 	assert.JSONEq(t, `{"organization":"acme","spend_alert":null}`, r.stdout)
 }
@@ -126,15 +130,18 @@ func TestUsageByProduct(t *testing.T) {
 	r := h.run(t, runUsage, "usage", "--org", "acme")
 	require.NoError(t, r.err)
 	assert.Contains(t, r.stdout, "Period: Nov 1 to Dec 1, 2026 (so far)\n")
-	for _, want := range []string{"Machines", "1412.50", "$2.83", "Dedicated IPv4", "$2.00", "Usage", "$4.83", "Credit used", "-$4.83", "Invoice so far", "$0.00"} {
+	for _, want := range []string{"Machines", "$2.83", "Dedicated IPv4", "$2.00", "Usage", "$4.83", "Credit used", "-$4.83", "Invoice so far", "$0.00"} {
 		assert.Contains(t, r.stdout, want)
 	}
+	assert.NotContains(t, r.stdout, "1412", "raw quantities have no unit")
+	assert.NotContains(t, r.stdout, "Quantity")
 
 	r = h.run(t, runUsage, "usage", "--org", "acme", "--json")
 	require.NoError(t, r.err)
 	got := decode(t, r.stdout)
 	assert.Equal(t, 483.0, got["credit_used_cents"])
 	assert.Len(t, got["line_items"], 2)
+	assert.Equal(t, 1412.5, got["line_items"].([]any)[0].(map[string]any)["quantity"])
 }
 
 func TestUsageFlags(t *testing.T) {

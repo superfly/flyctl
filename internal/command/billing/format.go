@@ -42,6 +42,15 @@ func statusText(status gql.BillingStatus) string {
 	}
 }
 
-func outOfCredit(status gql.BillingStatus) bool {
-	return status == gql.BillingStatusCreditsExhausted || status == gql.BillingStatusPrepaidCreditsExhausted
+// Bought credit lifts only this cut-off; a Free org at its cap waits for an upgrade or the 1st.
+func outOfPrepaidCredit(status gql.BillingStatus) bool {
+	return status == gql.BillingStatusPrepaidCreditsExhausted
+}
+
+func inWords(d time.Duration) string {
+	if d >= 2*time.Minute && d%time.Minute == 0 {
+		return fmt.Sprintf("%d minutes", int(d/time.Minute))
+	}
+
+	return fmt.Sprintf("%d seconds", int(d.Round(time.Second)/time.Second))
 }

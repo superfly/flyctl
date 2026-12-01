@@ -2,6 +2,7 @@ package uiex
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -10,6 +11,8 @@ import (
 	"net/url"
 	"strconv"
 	"time"
+
+	fly "github.com/superfly/fly-go"
 
 	"github.com/superfly/flyctl/internal/config"
 )
@@ -20,6 +23,8 @@ type BillingError struct {
 	// Link says how Link (MPP) can pay when Stripe Checkout can't.
 	Link       *string
 	RetryAfter time.Duration
+	// NoAccess is a 404 from Fly.io's token check, not from the billing routes.
+	NoAccess bool
 }
 
 func (e *BillingError) Error() string {
@@ -30,7 +35,7 @@ type BillingCredit struct {
 	Kind           string     `json:"kind"`
 	Name           string     `json:"name"`
 	RemainingCents int        `json:"remaining_cents"`
-	GrantedCents   int        `json:"granted_cents"`
+	GrantedCents   *int       `json:"granted_cents"`
 	ExpiresAt      *time.Time `json:"expires_at"`
 }
 
@@ -247,6 +252,10 @@ func (c *Client) billingRequest(ctx context.Context, method, path string, in any
 		reqBody = &buf
 	}
 
+	if method != http.MethodGet {
+		ctx = fly.WithoutHTTPRetries(ctx)
+	}
+
 	req, err := http.NewRequestWithContext(ctx, method, c.billingBaseUrl.String()+path, reqBody)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create request: %w", err)
@@ -276,18 +285,22 @@ func (c *Client) billingRequest(ctx context.Context, method, path string, in any
 
 func billingError(res *billingResponse) error {
 	var out struct {
-		Error  string  `json:"error"`
-		Detail string  `json:"detail"`
-		Link   *string `json:"link"`
+		Error  string `json:"error"`
+		Detail string `json:"detail"`
+		Errors struct {
+			Detail string `json:"detail"`
+		} `json:"errors"`
+		Link *string `json:"link"`
 	}
 	_ = json.Unmarshal(res.Body, &out)
 
-	message := out.Error
-	if message == "" {
-		message = out.Detail
-	}
-	if message == "" {
-		message = fmt.Sprintf("Fly.io answered %d: %s", res.StatusCode, bytes.TrimSpace(res.Body))
+	noAccess := res.StatusCode == http.StatusNotFound && out.Error == "" && out.Detail == ""
+	message := cmp.Or(out.Error, out.Detail)
+	switch {
+	case noAccess:
+		message = "This token has no access to the organization's billing, or can't change it"
+	case message == "":
+		message = cmp.Or(out.Errors.Detail, fmt.Sprintf("Fly.io answered %d: %s", res.StatusCode, bytes.TrimSpace(res.Body)))
 	}
 
 	return &BillingError{
@@ -295,6 +308,7 @@ func billingError(res *billingResponse) error {
 		Message:    message,
 		Link:       out.Link,
 		RetryAfter: retryAfter(res, 0),
+		NoAccess:   noAccess,
 	}
 }
 

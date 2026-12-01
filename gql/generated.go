@@ -2358,6 +2358,8 @@ type GetBillingOrganizationOrganization struct {
 	IsCreditCardSaved bool `json:"isCreditCardSaved"`
 	// The purchased credit balance in cents
 	CreditBalance int `json:"creditBalance"`
+	// The current user's role in the org
+	ViewerRole string `json:"viewerRole"`
 }
 
 // GetName returns GetBillingOrganizationOrganization.Name, and is useful for accessing the field via an interface.
@@ -2377,6 +2379,9 @@ func (v *GetBillingOrganizationOrganization) GetIsCreditCardSaved() bool { retur
 
 // GetCreditBalance returns GetBillingOrganizationOrganization.CreditBalance, and is useful for accessing the field via an interface.
 func (v *GetBillingOrganizationOrganization) GetCreditBalance() int { return v.CreditBalance }
+
+// GetViewerRole returns GetBillingOrganizationOrganization.ViewerRole, and is useful for accessing the field via an interface.
+func (v *GetBillingOrganizationOrganization) GetViewerRole() string { return v.ViewerRole }
 
 // GetBillingOrganizationResponse is returned by GetBillingOrganization on success.
 type GetBillingOrganizationResponse struct {
@@ -4567,6 +4572,7 @@ query GetBillingOrganization ($slug: String!) {
 		billedByParent
 		isCreditCardSaved
 		creditBalance
+		viewerRole
 	}
 }
 `

@@ -1,11 +1,14 @@
 package billing
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -89,7 +92,11 @@ func runCredits(ctx context.Context) error {
 		if credit.ExpiresAt != nil && credit.Kind != "purchased" {
 			expires = date(*credit.ExpiresAt)
 		}
-		rows = append(rows, []string{credit.Name, money(credit.RemainingCents), money(credit.GrantedCents), expires})
+		granted := "-"
+		if credit.GrantedCents != nil {
+			granted = money(*credit.GrantedCents)
+		}
+		rows = append(rows, []string{credit.Name, money(credit.RemainingCents), granted, expires})
 	}
 	rows = append(rows, []string{"Total", money(out.TotalCents), "", ""})
 
@@ -102,8 +109,9 @@ func newBuy() *cobra.Command {
 		long  = `Buy credit for the organization. A person approves each payment outside
 flyctl: in the Link app (--pay-with link) or on a Stripe page (--pay-with
 checkout). Link takes 5, 10, 25, 50 or 100 dollars; Checkout takes 5 to 1,000.
-Without --pay-with, flyctl uses Checkout in a terminal when the org can pay that
-way, else Link.`
+Without --pay-with, flyctl uses Checkout for an admin in a terminal when the
+org can pay that way, or with --no-wait, else Link. --spt - reads the token
+from stdin.`
 	)
 
 	cmd := command.New("buy <usd>", short, long, runBuy, command.RequireSession)
@@ -113,8 +121,8 @@ way, else Link.`
 		flag.JSONOutput(),
 		flag.Yes(),
 		flag.String{Name: "pay-with", Description: "How to pay: link or checkout"},
-		flag.String{Name: "spt", Description: "Pay with a Link shared payment token you already hold (implies --pay-with link)"},
-		flag.Bool{Name: "no-wait", Description: "Checkout only: print the payment page's URL and exit"},
+		flag.String{Name: "spt", Description: "Pay with a Link shared payment token you already hold, or - to read it from stdin (implies --pay-with link)"},
+		flag.Bool{Name: "no-wait", Description: "Pay by Checkout: print the payment page's URL and exit"},
 	)
 
 	return cmd
@@ -141,6 +149,7 @@ func runBuy(ctx context.Context) error {
 
 	spt := flag.GetString(ctx, "spt")
 	method := flag.GetString(ctx, "pay-with")
+	noWait := flag.GetBool(ctx, "no-wait")
 	switch {
 	case spt != "" && method == "checkout":
 		return errors.New("--spt pays with Link; leave out --pay-with checkout")
@@ -148,8 +157,10 @@ func runBuy(ctx context.Context) error {
 		method = "link"
 	case method != "" && method != "link" && method != "checkout":
 		return fmt.Errorf("--pay-with is link or checkout, not %q", method)
+	case method == "" && noWait:
+		method = "checkout"
 	}
-	if method == "link" && flag.GetBool(ctx, "no-wait") {
+	if method == "link" && noWait {
 		return errors.New("--no-wait goes with --pay-with checkout")
 	}
 	if err := checkAmount(method, dollars); err != nil {
@@ -165,9 +176,14 @@ func runBuy(ctx context.Context) error {
 	}
 
 	io := iostreams.FromContext(ctx)
+	if spt == "-" {
+		if spt, err = readSPT(io); err != nil {
+			return err
+		}
+	}
 	if method == "" {
 		method = "link"
-		if io.IsInteractive() {
+		if io.IsInteractive() && org.ViewerRole == "admin" {
 			summary, err := uiexutil.ClientFromContext(ctx).GetBillingSummary(ctx, org.RawSlug)
 			if err != nil {
 				return err
@@ -203,6 +219,20 @@ func runBuy(ctx context.Context) error {
 	return buyWithLink(ctx, org, dollars, spt)
 }
 
+func readSPT(streams *iostreams.IOStreams) (string, error) {
+	line, err := bufio.NewReader(streams.In).ReadString('\n')
+	spt := strings.TrimSpace(line)
+	if spt == "" {
+		if err != nil && !errors.Is(err, io.EOF) {
+			return "", fmt.Errorf("couldn't read the payment token from stdin: %w", err)
+		}
+
+		return "", errors.New("--spt - reads the payment token from stdin, and stdin was empty")
+	}
+
+	return spt, nil
+}
+
 func checkAmount(method string, dollars int) error {
 	switch method {
 	case "link":
@@ -226,7 +256,7 @@ func errBilledByParent(org *organization) error {
 	return fmt.Errorf("%s is billed through a parent organization. Manage billing on the parent", org.RawSlug)
 }
 
-func waitForCredit(ctx context.Context, before *organization, cents int) (*organization, bool) {
+func orgAfterPurchase(ctx context.Context, before *organization) *organization {
 	deadline := time.Now().Add(creditWait)
 	last := before
 
@@ -234,31 +264,30 @@ func waitForCredit(ctx context.Context, before *organization, cents int) (*organ
 		org, err := getOrg(ctx, before.RawSlug)
 		if err == nil {
 			last = org
-			added := org.CreditBalance >= before.CreditBalance+cents
-			lifted := !outOfCredit(before.BillingStatus) || !outOfCredit(org.BillingStatus)
-			if added && lifted {
-				return org, true
+			if !outOfPrepaidCredit(before.BillingStatus) || !outOfPrepaidCredit(org.BillingStatus) {
+				return org
 			}
 		}
 
 		if time.Now().After(deadline) {
-			return last, false
+			return last
 		}
 		select {
 		case <-ctx.Done():
-			return last, false
+			return last
 		case <-time.After(2 * time.Second):
 		}
 	}
 }
 
-func printCreditResult(ctx context.Context, out *buyOutput, before, after *organization, added bool) error {
-	out.PurchasedCreditCents = &after.CreditBalance
-	out.BillingStatus = &after.BillingStatus
+func printCreditResult(ctx context.Context, out *buyOutput, before *organization, added bool) error {
+	after := before
+	out.Credit = "pending"
 	if added {
+		after = orgAfterPurchase(ctx, before)
 		out.Credit = "added"
-	} else {
-		out.Credit = "pending"
+		out.PurchasedCreditCents = &after.CreditBalance
+		out.BillingStatus = &after.BillingStatus
 	}
 
 	io := iostreams.FromContext(ctx)
@@ -276,11 +305,11 @@ func printCreditResult(ctx context.Context, out *buyOutput, before, after *organ
 	fmt.Fprintf(io.Out, "%-19s%s\n", "Purchased credit:", money(after.CreditBalance))
 	if before.BillingStatus != after.BillingStatus {
 		was := statusText(before.BillingStatus)
-		if outOfCredit(before.BillingStatus) {
+		if outOfPrepaidCredit(before.BillingStatus) {
 			was = "Out of credit"
 		}
 		status := fmt.Sprintf("%s (was: %s)", statusText(after.BillingStatus), was)
-		if outOfCredit(before.BillingStatus) && !outOfCredit(after.BillingStatus) {
+		if outOfPrepaidCredit(before.BillingStatus) && !outOfPrepaidCredit(after.BillingStatus) {
 			status += ". Machines can start again."
 		}
 		fmt.Fprintf(io.Out, "%-19s%s\n", "Billing status:", status)
