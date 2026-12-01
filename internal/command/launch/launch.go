@@ -244,6 +244,11 @@ func (state *launchState) confirmManagedPostgresCreation(ctx context.Context, cr
 
 	io := iostreams.FromContext(ctx)
 	if !io.IsInteractive() || flag.GetYes(ctx) {
+		// Nobody is asked, so at least say what this costs. Scripts and
+		// coding agents see this; --db=upg or --no-db avoid the charge.
+		fmt.Fprintf(io.ErrOut, "%s Creating it without asking; pass --no-db or --db=upg to launch without it.\n",
+			state.managedPostgresCreationNotice())
+
 		return nil
 	}
 
@@ -281,16 +286,22 @@ func (state *launchState) launchWithoutManagedPostgresCluster() {
 }
 
 func (state *launchState) managedPostgresCreationPrompt() string {
+	return state.managedPostgresCreationNotice() + " How would you like to proceed?"
+}
+
+// managedPostgresCreationNotice says which Managed Postgres cluster the launch
+// will create and what it costs.
+func (state *launchState) managedPostgresCreationNotice() string {
 	pgPlan := state.Plan.Postgres.ManagedPostgres
 	dbName := pgPlan.GetDbName(state.Plan)
 	region := pgPlan.GetRegion(state.Plan)
 
 	if planDetails, ok := mpg.MPGPlans[pgPlan.Plan]; ok {
-		return fmt.Sprintf("This launch will create a new Managed Postgres database, %q, on the %s plan ($%d/mo) in %s. This is an additional paid resource. How would you like to proceed?",
+		return fmt.Sprintf("This launch will create a new Managed Postgres database, %q, on the %s plan ($%d/mo) in %s. This is an additional paid resource.",
 			dbName, planDetails.Name, planDetails.PricePerMo, region)
 	}
 
-	return fmt.Sprintf("This launch will create a new Managed Postgres database, %q, on plan %s in %s. This is an additional paid resource. How would you like to proceed?",
+	return fmt.Sprintf("This launch will create a new Managed Postgres database, %q, on plan %s in %s. This is an additional paid resource.",
 		dbName, pgPlan.Plan, region)
 }
 

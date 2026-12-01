@@ -13,6 +13,7 @@ import (
 
 	genq "github.com/Khan/genqlient/graphql"
 
+	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -803,4 +804,34 @@ func TestTigrisExtensionParamsWithoutSourceInfo(t *testing.T) {
 	overrides := map[string]map[string]string{"tigris": {"BUCKET_NAME": "AWS_BUCKET"}}
 	state.sourceInfo = &scanner.SourceInfo{OverrideExtensionSecretKeyNames: overrides}
 	assert.Equal(t, overrides, state.tigrisExtensionParams(nil).OverrideExtensionSecretKeyNames)
+}
+
+// With nobody to ask, the launch creates the cluster anyway, as scripts rely
+// on, but it says what that costs and how to skip it.
+func TestConfirmManagedPostgresCreationWithoutPrompt(t *testing.T) {
+	for _, yes := range []bool{false, true} {
+		ios, _, _, errOut := iostreams.Test()
+		ctx := iostreams.NewContext(context.Background(), ios)
+
+		flagSet := pflag.NewFlagSet("test", pflag.ContinueOnError)
+		flagSet.Bool("yes", yes, "")
+		ctx = flagctx.NewContext(ctx, flagSet)
+
+		state := &launchState{
+			LaunchManifest: LaunchManifest{
+				Plan: &plan.LaunchPlan{
+					AppName:    "my-app",
+					RegionCode: "iad",
+					Postgres: plan.PostgresPlan{
+						ManagedPostgres: &plan.ManagedPostgresPlan{Plan: "basic"},
+					},
+				},
+			},
+		}
+
+		require.NoError(t, state.confirmManagedPostgresCreation(ctx, "my-app", ""))
+		assert.NotNil(t, state.Plan.Postgres.ManagedPostgres, "the cluster is still created")
+		assert.Contains(t, errOut.String(), "($38/mo)")
+		assert.Contains(t, errOut.String(), "--no-db")
+	}
 }
