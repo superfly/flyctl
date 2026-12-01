@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,9 +16,12 @@ import (
 	"time"
 
 	"github.com/gorilla/websocket"
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/superfly/flyctl/internal/flyerr"
+	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -204,4 +208,33 @@ func TestSpritesAliasAndHelp(t *testing.T) {
 	for _, name := range []string{"create", "exec", "console", "checkpoint", "proxy", "file"} {
 		assert.Contains(t, stdout, "\n  "+name+" ")
 	}
+}
+
+func TestUnknownRootCommandHintOnStderr(t *testing.T) {
+	executable, err := os.Executable()
+	require.NoError(t, err)
+	t.Setenv("FLY_CONFIG_DIR", t.TempDir())
+	ios, _, stdout, stderr := iostreams.Test()
+	code := Run(context.Background(), ios, "nosuchcommand")
+	assert.Equal(t, 1, code)
+	assert.Empty(t, stdout.String())
+	assert.Contains(t, stderr.String(), "Run '"+filepath.Base(executable)+" --help' for usage.\n")
+}
+
+func TestNonInteractiveSuggestion(t *testing.T) {
+	cmd := &cobra.Command{Use: "fly"}
+	cmd.AddCommand(&cobra.Command{Use: "destroy"})
+	sub, _, err := cmd.Find([]string{"destroy"})
+	require.NoError(t, err)
+
+	got := nonInteractiveSuggestion(sub, fmt.Errorf("wrapped: %w", prompt.ErrNonInteractive))
+	assert.Contains(t, got, "`fly destroy --help`")
+	assert.Contains(t, got, "--yes")
+	for line := range strings.SplitSeq(got, "\n") {
+		assert.LessOrEqual(t, len(line), 80)
+	}
+
+	assert.Empty(t, nonInteractiveSuggestion(sub, errors.New("other")))
+	assert.Empty(t, nonInteractiveSuggestion(sub, flyerr.WithSuggestion(prompt.ErrNonInteractive, "pass --org")))
+	assert.Empty(t, nonInteractiveSuggestion(sub, fmt.Errorf("wrapped: %w", prompt.NonInteractiveError("pass --name"))))
 }
