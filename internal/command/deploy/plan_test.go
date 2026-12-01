@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"errors"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -10,10 +11,12 @@ import (
 
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/statuslogger"
 	"github.com/superfly/flyctl/iostreams"
@@ -523,6 +526,64 @@ func TestUpdateMachinesRecoveryDoesNotRefreshVolumes(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Equal(t, int32(2), updateCalls.Load())
 	assert.Zero(t, getVolumesCalls.Load(), "deploy recovery must not refresh the obsolete client-side volume inventory")
+}
+
+// Ensure deploy recovery reports host capacity immediately when a volume pins the Machine to that host.
+func TestUpdateMachinesRecoveryVolumeHostCapacity(t *testing.T) {
+	t.Parallel()
+
+	ctx := withQuietIOStreams(context.Background())
+	mount := fly.MachineMount{Name: "data", Volume: "vol_data", Path: "/data"}
+	oldMachine := &fly.Machine{
+		ID:         t.Name(),
+		State:      fly.MachineStateStarted,
+		HostStatus: fly.HostStatusOk,
+		Config:     &fly.MachineConfig{Image: "old", Mounts: []fly.MachineMount{mount}},
+	}
+	t.Cleanup(func() { healthChecksPassed.Delete(oldMachine.ID) })
+	newMachine := *oldMachine
+	newMachine.Config = &fly.MachineConfig{Image: "new", Mounts: []fly.MachineMount{mount}}
+	oldState := &AppState{Machines: []*fly.Machine{oldMachine}}
+	newState := &AppState{Machines: []*fly.Machine{&newMachine}}
+
+	const capacityMessage = "aborted: could not reserve resource for machine: insufficient memory available to fulfill request on the current host"
+	capacityErr := &flaps.FlapsError{
+		OriginalError:      errors.New(capacityMessage),
+		ResponseStatusCode: http.StatusConflict,
+		ResponseBody:       []byte(`{"error":"` + capacityMessage + `"}`),
+	}
+	var updates, refreshes atomic.Int32
+	client := &mock.FlapsClient{
+		AcquireLeaseFunc: func(context.Context, string, string, *int) (*fly.MachineLease, error) {
+			return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: "nonce"}}, nil
+		},
+		ReleaseLeaseFunc: func(context.Context, string, string, string) error { return nil },
+		ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
+			refreshes.Add(1)
+			return oldState.Machines, nil
+		},
+		UpdateFunc: func(context.Context, string, fly.LaunchMachineInput, string) (*fly.Machine, error) {
+			updates.Add(1)
+			return nil, capacityErr
+		},
+	}
+	md := &machineDeployment{
+		flapsClient:       client,
+		io:                iostreams.FromContext(ctx),
+		app:               &flaps.App{Name: "test-app"},
+		appConfig:         &appconfig.Config{AppName: "test-app", Mounts: []appconfig.Mount{{Source: "data", Destination: "/data"}}},
+		maxUnavailable:    1,
+		leaseTimeout:      time.Minute,
+		leaseDelayBetween: time.Hour,
+	}
+	err := md.updateMachinesWRecovery(ctx, oldState, oldState, newState, nil, updateMachineSettings{pushForward: true})
+
+	var apiErr *flaps.FlapsError
+	require.ErrorAs(t, err, &apiErr)
+	require.Same(t, capacityErr, apiErr)
+	assert.Equal(t, int32(1), updates.Load())
+	assert.Zero(t, refreshes.Load())
+	assert.Contains(t, flyerr.GetErrorSuggestion(err), "attached volume")
 }
 
 // TestUpdateMachinesRecoveryAppStateError checks that when a machine update
