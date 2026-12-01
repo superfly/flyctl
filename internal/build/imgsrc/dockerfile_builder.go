@@ -293,28 +293,11 @@ func (*dockerfileBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 	cmdfmt.PrintDone(streams.ErrOut, "Building image done")
 
 	var pushedDigest digest.Digest
-	var recoveredCustom bool
+	di := DeploymentImage{Tag: opts.Tag}
 	if opts.Publish {
 		build.PushStart()
 		tb := render.NewTextBlock(ctx, "Pushing image to fly")
-		pushedDigest, err = pushToFlyWithDigest(ctx, docker, streams, opts.Tag)
-		if err != nil && ctx.Err() == nil && registryBlobRequest(err, opts.Tag) {
-			switch {
-			case opts.ImageLabel == "" && deploymentLabel(opts.Tag):
-				fmt.Fprintln(streams.ErrOut, "Registry returned 502 for a blob. Retrying image push once.")
-				pushedDigest, err = pushToFlyWithDigest(ctx, docker, streams, opts.Tag)
-			case opts.ImageLabel != "" && imageID != "":
-				fmt.Fprintln(streams.ErrOut, "Registry returned 502 for a blob. Retrying the image built by digest.")
-				var recoveryErr error
-				pushedDigest, recoveryErr = pushBuiltManifest(ctx, docker, streams, opts.Tag, imageID)
-				if recoveryErr != nil {
-					err = fmt.Errorf("%w (digest-pinned recovery failed: %v)", err, recoveryErr)
-				} else {
-					err = nil
-					recoveredCustom = true
-				}
-			}
-		}
+		di, pushedDigest, err = pushDeploymentImage(ctx, docker, streams, opts, imageID)
 		if err != nil {
 			build.PushFinish()
 
@@ -341,16 +324,8 @@ func (*dockerfileBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 		return nil, "", errors.Wrap(err, "count not find built image")
 	}
 
-	di := DeploymentImage{
-		ID:   img.ID,
-		Tag:  opts.Tag,
-		Size: img.Size,
-	}
-
-	if recoveredCustom {
-		di.Digest = pushedDigest.String()
-		di.Tag = opts.Tag + "@" + pushedDigest.String()
-	}
+	di.ID = img.ID
+	di.Size = img.Size
 	span.SetAttributes(di.ToSpanAttributes()...)
 
 	return &di, "", nil
@@ -606,6 +581,31 @@ func pushToFlyWithDigest(ctx context.Context, docker *dockerclient.Client, strea
 	}
 
 	return pushed, nil
+}
+
+func pushDeploymentImage(ctx context.Context, docker *dockerclient.Client, streams *iostreams.IOStreams, opts ImageOptions, imageID string) (DeploymentImage, digest.Digest, error) {
+	image := DeploymentImage{Tag: opts.Tag}
+	pushed, err := pushToFlyWithDigest(ctx, docker, streams, opts.Tag)
+	if err == nil || ctx.Err() != nil || !registryBlobRequest(err, opts.Tag) {
+		return image, pushed, err
+	}
+	switch {
+	case opts.ImageLabel == "" && deploymentLabel(opts.Tag):
+		fmt.Fprintln(streams.ErrOut, "Registry returned 502 for a blob. Retrying image push once.")
+		pushed, err = pushToFlyWithDigest(ctx, docker, streams, opts.Tag)
+	case opts.ImageLabel != "" && imageID != "":
+		fmt.Fprintln(streams.ErrOut, "Registry returned 502 for a blob. Retrying the image built by digest.")
+		verified, recoveryErr := pushBuiltManifest(ctx, docker, streams, opts.Tag, imageID)
+		if recoveryErr != nil {
+			return image, "", fmt.Errorf("%w (digest-pinned recovery failed: %v)", err, recoveryErr)
+		}
+		image.Digest = verified.String()
+		image.Tag += "@" + image.Digest
+
+		return image, verified, nil
+	}
+
+	return image, pushed, err
 }
 
 func deploymentLabel(tag string) bool {
