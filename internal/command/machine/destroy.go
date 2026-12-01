@@ -26,14 +26,14 @@ of the app from a list in a terminal; without a terminal, IDs are required.
 There's no confirmation prompt, except with ` + "`--image`" + `.
 
 A machine must be stopped or suspended first, unless you pass ` + "`--force`" + `,
-which kills a running machine. With ` + "`--image`" + `, every machine of the app
-running that image is destroyed after you confirm, stopped ones included,
-except release command and console machines; without a terminal, pass
-` + "`--yes`" + ` to confirm. Running
-machines still need ` + "`--force`" + `, and with ` + "`--image`" + ` every match is checked
-first, so nothing is destroyed if one needs it. Otherwise the command stops at
-the first machine it can't destroy, which leaves the remaining ones in place. Stop machines with
-` + "`fly machine stop`" + `.`
+which kills a running machine. Stop machines with ` + "`fly machine stop`" + `.
+
+With ` + "`--image`" + `, every machine of the app running that image is destroyed
+after you confirm, stopped ones included, except release command and console
+machines; without a terminal, pass ` + "`--yes`" + ` to confirm. Without ` + "`--force`" + `,
+it refuses up front if any match is running. Without ` + "`--image`" + `, or if a
+machine starts after that check, the command stops at the first machine it
+can't destroy, which leaves the remaining ones in place.`
 		usage = "destroy [flags] ID ID ..."
 	)
 
@@ -103,7 +103,9 @@ func runMachineDestroy(ctx context.Context) (err error) {
 
 		summary := fmt.Sprintf("%d Machines (%s) will be destroyed", len(machinesToBeDeleted), strings.Join(ids, ","))
 		if flag.GetYes(ctx) {
-			fmt.Fprintln(iostreams.FromContext(ctx).ErrOut, summary)
+			if len(machinesToBeDeleted) > 0 {
+				fmt.Fprintln(iostreams.FromContext(ctx).ErrOut, summary)
+			}
 		} else {
 			confirmed, err := prompt.Confirm(ctx, summary+", continue?")
 			if prompt.IsNonInteractive(err) {
