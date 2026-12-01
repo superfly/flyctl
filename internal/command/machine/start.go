@@ -300,8 +300,15 @@ func startRefusedWhileStopping(err error) bool {
 
 func startRefusedWhileCreated(err error) bool {
 	var apiErr *flaps.FlapsError
-	return errors.As(err, &apiErr) && apiErr.ResponseStatusCode == http.StatusPreconditionFailed &&
-		strings.TrimPrefix(apiErr.Error(), "failed_precondition: ") == "unable to start machine from current state: 'created'"
+	if !errors.As(err, &apiErr) || apiErr.ResponseStatusCode != http.StatusPreconditionFailed {
+		return false
+	}
+	switch strings.TrimPrefix(apiErr.Error(), "failed_precondition: ") {
+	case "unable to start machine from current state: 'created'", "machine build not ready, retry the start request":
+		return true
+	default:
+		return false
+	}
 }
 
 func Start(ctx context.Context, appName string, machine *fly.Machine) (err error) {
