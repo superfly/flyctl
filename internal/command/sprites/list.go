@@ -26,8 +26,9 @@ func newList() *cobra.Command {
 
 		long = `List the sprites in the selected organization.
 
-In a terminal this prints a table. When the output is piped it prints one
-sprite name per line, for use in scripts. Use --json for full details.
+In a terminal this prints a table. When the output is piped, or with --quiet,
+it prints one sprite name per line, for use in scripts. Use --json for full
+details.
 `
 	)
 
@@ -36,6 +37,7 @@ sprite name per line, for use in scripts. Use --json for full details.
 	cmd.Aliases = []string{"ls"}
 	cmd.Example = `  fly sprites list
   fly sprites list -o my-org --prefix dev
+  fly sprites list -q
   fly sprites list --json | jq '.sprites[].name'`
 
 	flag.Add(cmd,
@@ -131,6 +133,10 @@ func runList(ctx context.Context, s *session) error {
 
 	if quiet && watch {
 		return errors.New("--quiet cannot be combined with --watch")
+	}
+
+	if quiet && jsonOut {
+		return errors.New("--quiet cannot be combined with --json")
 	}
 
 	if watch {

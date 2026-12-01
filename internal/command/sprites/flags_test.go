@@ -57,3 +57,10 @@ func TestListQuietWithWatch(t *testing.T) {
 	e := newEnv(t, newList(), "--quiet", "--watch")
 	assert.EqualError(t, runList(e.ctx, api.session()), "--quiet cannot be combined with --watch")
 }
+
+func TestListQuietWithJSON(t *testing.T) {
+	api := newSpritesAPI(t)
+
+	e := newEnv(t, newList(), "-q", "--json")
+	assert.EqualError(t, runList(e.ctx, api.session()), "--quiet cannot be combined with --json")
+}
