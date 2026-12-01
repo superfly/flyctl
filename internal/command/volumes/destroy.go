@@ -133,7 +133,7 @@ func confirmVolumeDelete(ctx context.Context, appName string, volID string) (boo
 	case err == nil:
 		return confirmed, nil
 	case prompt.IsNonInteractive(err):
-		return false, prompt.NonInteractiveError("yes flag must be specified when not running interactively")
+		return false, prompt.NonInteractiveError("--yes flag must be specified when not running interactively")
 	default:
 		return false, err
 	}

@@ -185,7 +185,7 @@ func runMachineConfigUpdate(ctx context.Context, app *flaps.App, org *uiex.Organ
 					return nil
 				}
 			case prompt.IsNonInteractive(err):
-				return prompt.NonInteractiveError("yes flag must be specified when not running interactively")
+				return prompt.NonInteractiveError("--yes flag must be specified when not running interactively")
 			default:
 				return err
 			}
@@ -337,7 +337,7 @@ func resolveConfigChanges(ctx context.Context, app *flaps.App, manager string, l
 					return false, nil, fmt.Errorf("cancelled")
 				}
 			case prompt.IsNonInteractive(err):
-				return false, nil, prompt.NonInteractiveError("yes flag must be specified when not running interactively")
+				return false, nil, prompt.NonInteractiveError("--yes flag must be specified when not running interactively")
 			default:
 				return false, nil, err
 			}
