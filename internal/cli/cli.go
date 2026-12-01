@@ -144,15 +144,6 @@ func Run(ctx context.Context, io *iostreams.IOStreams, args ...string) int {
 	}
 }
 
-// setNeverPromptFromEnv turns prompts off when FLY_NO_PROMPT is truthy, for
-// callers such as coding agents that run flyctl under a pseudo-terminal that
-// nobody answers.
-func setNeverPromptFromEnv(io *iostreams.IOStreams) {
-	if env.IsTruthy("FLY_NO_PROMPT") {
-		io.SetNeverPrompt(true)
-	}
-}
-
 // isUnchangedError returns true if the error returned is an UNCHANGED GraphQL error.
 // Remove this once we're fully on Machines!
 func isUnchangedError(err error) bool {
@@ -209,6 +200,11 @@ func printError(io *iostreams.IOStreams, cs *iostreams.ColorScheme, cmd *cobra.C
 		fmt.Fprintln(io.ErrOut)
 	}
 
+	if note := agentPromptNote(); note != "" && isPromptError(err) {
+		fmt.Fprintln(io.ErrOut, wrapKeepingCode(note, 80))
+		fmt.Fprintln(io.ErrOut)
+	}
+
 	if docURL := flyerr.GetErrorDocUrl(err); docURL != "" {
 		fmt.Fprintln(io.ErrOut, "View more information at ", docURL)
 		fmt.Fprintln(io.ErrOut)
@@ -239,6 +235,13 @@ func nonInteractiveSuggestion(cmd *cobra.Command, err error) string {
 
 	return wrapKeepingCode(fmt.Sprintf("This command needed an answer to a prompt, but it isn't running in a terminal or FLY_NO_PROMPT is set. "+
 		"Pass the value as an argument or flag instead (see `%s`). Most confirmations can be skipped with `--yes`.", help), 80)
+}
+
+// isPromptError reports whether err came from a prompt that couldn't be shown,
+// including the many commands that check for a terminal themselves and fail
+// with "... when not running interactively".
+func isPromptError(err error) bool {
+	return prompt.IsNonInteractive(err) || strings.Contains(err.Error(), "not running interactively")
 }
 
 func printGHAErrorAnnotation(cmd *cobra.Command, err error) {

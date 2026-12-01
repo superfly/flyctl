@@ -26,6 +26,8 @@ import (
 )
 
 func TestFlyNoPrompt(t *testing.T) {
+	clearAgentMarkers(t)
+
 	for val, interactive := range map[string]bool{"": true, "1": false} {
 		t.Setenv("FLY_NO_PROMPT", val)
 
