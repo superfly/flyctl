@@ -13,7 +13,13 @@ func TestRedact(t *testing.T) {
 			want: "set-token str [redacted]",
 		},
 		"set-token with macaroons": {
-			in:   "set-token str FlyV1 fm2_lJPECAAAAAAAAMLk+/=,fm2_abc==",
+			in:   "set-token str fm2_lJPECAAAAAAAAMLk+/=,fm2_abc==",
+			want: "set-token str [redacted]",
+		},
+		// The token regex stops at the comma, so the legacy token after it
+		// used to be logged in full.
+		"set-token with a macaroon and a legacy token": {
+			in:   "set-token str fm2_abc==,0123456789abcdef0123456789abcdef0123456789a",
 			want: "set-token str [redacted]",
 		},
 		"set-token with a config file keeps the path": {
