@@ -49,11 +49,13 @@ machines, use ` + "`fly machine list`" + `.`
 		selectFlag,
 		flag.Bool{
 			Name:        "display-config",
-			Description: "Display the machine config as JSON",
+			Description: "Display only the machine config as JSON, even with FLY_JSON set",
 			Shorthand:   "d",
 		},
 		flag.JSONOutput(),
 	)
+
+	cmd.MarkFlagsMutuallyExclusive("display-config", "json")
 
 	return cmd
 }

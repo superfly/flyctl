@@ -236,4 +236,5 @@ func TestNonInteractiveSuggestion(t *testing.T) {
 
 	assert.Empty(t, nonInteractiveSuggestion(sub, errors.New("other")))
 	assert.Empty(t, nonInteractiveSuggestion(sub, flyerr.WithSuggestion(prompt.ErrNonInteractive, "pass --org")))
+	assert.Empty(t, nonInteractiveSuggestion(sub, fmt.Errorf("wrapped: %w", prompt.NonInteractiveError("pass --name"))))
 }

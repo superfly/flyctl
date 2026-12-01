@@ -106,7 +106,7 @@ func runList(ctx context.Context) error {
 func listServices(machines []*fly.Machine) []listedService {
 	type serviceKey struct {
 		protocol, port, handlers string
-		internalPort             int
+		internalPort, portNumber int
 		forceHTTPS               bool
 	}
 
@@ -124,8 +124,9 @@ func listServices(machines []*fly.Machine) []listedService {
 				key := serviceKey{
 					protocol:     service.Protocol,
 					port:         formatPort(port),
-					handlers:     strings.Join(handlers, ","),
+					handlers:     strings.ToLower(strings.Join(handlers, ",")),
 					internalPort: service.InternalPort,
+					portNumber:   portNumber(port),
 					forceHTTPS:   port.ForceHTTPS,
 				}
 
@@ -155,21 +156,38 @@ func listServices(machines []*fly.Machine) []listedService {
 		}
 	}
 
+	slices.SortStableFunc(keys, func(a, b serviceKey) int {
+		return cmp.Or(
+			cmp.Compare(a.internalPort, b.internalPort),
+			cmp.Compare(a.portNumber, b.portNumber),
+			cmp.Compare(a.port, b.port),
+			cmp.Compare(a.protocol, b.protocol),
+			cmp.Compare(a.handlers, b.handlers),
+			cmp.Compare(fmt.Sprint(a.forceHTTPS), fmt.Sprint(b.forceHTTPS)),
+		)
+	})
+
 	services := make([]listedService, 0, len(keys))
 	for _, k := range keys {
 		services = append(services, *byKey[k])
 	}
 
-	slices.SortStableFunc(services, func(a, b listedService) int {
-		return cmp.Or(
-			cmp.Compare(a.InternalPort, b.InternalPort),
-			cmp.Compare(a.Port, b.Port),
-			cmp.Compare(a.Protocol, b.Protocol),
-			cmp.Compare(strings.Join(a.Handlers, ","), strings.Join(b.Handlers, ",")),
-		)
-	})
-
 	return services
+}
+
+// portNumber returns the port to sort a service by: its public port or the
+// start of its range, or -1 when it has neither.
+func portNumber(port fly.MachinePort) int {
+	switch {
+	case port.Port != nil:
+		return *port.Port
+	case port.StartPort != nil:
+		return *port.StartPort
+	case port.EndPort != nil:
+		return *port.EndPort
+	default:
+		return -1
+	}
 }
 
 // formatPort returns a service's public port, or its range when it's set with

@@ -88,8 +88,8 @@ func TestListJSON(t *testing.T) {
 	var got []listedService
 	require.NoError(t, json.Unmarshal(out.Bytes(), &got))
 	require.Equal(t, []listedService{
-		{Protocol: "tcp", Port: "443", InternalPort: 8080, Handlers: []string{"tls", "http"}, ProcessGroups: []string{"app"}, Regions: []string{"ord", "ams"}, Machines: 2},
 		{Protocol: "tcp", Port: "80", InternalPort: 8080, Handlers: []string{"http"}, ForceHTTPS: true, ProcessGroups: []string{"app"}, Regions: []string{"ord", "ams"}, Machines: 2},
+		{Protocol: "tcp", Port: "443", InternalPort: 8080, Handlers: []string{"tls", "http"}, ProcessGroups: []string{"app"}, Regions: []string{"ord", "ams"}, Machines: 2},
 	}, got)
 }
 
@@ -103,4 +103,26 @@ func TestListJSONNoMachines(t *testing.T) {
 
 	require.NoError(t, runList(ctx))
 	require.JSONEq(t, "[]", out.String())
+}
+
+func TestListMergesHandlerCase(t *testing.T) {
+	withHandlers := func(id string, handlers ...string) *fly.Machine {
+		return &fly.Machine{ID: id, Region: "ord", State: "started", Config: &fly.MachineConfig{Services: []fly.MachineService{{
+			Protocol: "tcp", InternalPort: 8080,
+			Ports: []fly.MachinePort{{Port: new(80), Handlers: handlers}},
+		}}}}
+	}
+	client := &mock.FlapsClient{
+		ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
+			return []*fly.Machine{withHandlers("m1", "http"), withHandlers("m2", "HTTP")}, nil
+		},
+	}
+	ctx, out := listContext(t, client, true)
+
+	require.NoError(t, runList(ctx))
+
+	var got []listedService
+	require.NoError(t, json.Unmarshal(out.Bytes(), &got))
+	require.Len(t, got, 1)
+	require.Equal(t, 2, got[0].Machines)
 }

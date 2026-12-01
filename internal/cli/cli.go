@@ -226,7 +226,9 @@ func printError(io *iostreams.IOStreams, cs *iostreams.ColorScheme, cmd *cobra.C
 // error alone ("prompt: non interactive") doesn't tell a script or coding
 // agent which flag to pass instead.
 func nonInteractiveSuggestion(cmd *cobra.Command, err error) string {
-	if !prompt.IsNonInteractive(err) || flyerr.GetErrorSuggestion(err) != "" {
+	// A prompt.NonInteractiveError already says what to pass.
+	var explained prompt.NonInteractiveError
+	if !prompt.IsNonInteractive(err) || errors.As(err, &explained) || flyerr.GetErrorSuggestion(err) != "" {
 		return ""
 	}
 
