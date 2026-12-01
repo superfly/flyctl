@@ -30,6 +30,7 @@ deploy instead.`
 	flag.Add(cmd,
 		flag.App(),
 		flag.AppConfig(),
+		flag.YesNoop(),
 		flag.String{
 			Name:        "variable-name",
 			Default:     consulUrlDefaultVariableName,
@@ -58,6 +59,9 @@ func runDetach(ctx context.Context) error {
 		Stage:    false,
 		Detach:   false,
 		CheckDNS: true,
+		// --yes is there so scripts can pass it to every destructive
+		// command; it mustn't confirm detaching a volume here.
+		IgnoreYes: true,
 	})
 
 	return err

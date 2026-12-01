@@ -68,6 +68,9 @@ type DeploymentArgs struct {
 	Stage    bool
 	Detach   bool
 	CheckDNS bool
+	// IgnoreYes keeps the running command's --yes from answering the
+	// deployment's prompts, such as detaching a volume.
+	IgnoreYes bool
 }
 
 // DeploySecrets deploys machines with the new secret if this step is not to be skipped.
@@ -114,6 +117,7 @@ func DeploySecrets(ctx context.Context, appName string, args DeploymentArgs) err
 		RestartOnly:      true,
 		SkipHealthChecks: args.Detach,
 		SkipDNSChecks:    args.Detach || !args.CheckDNS,
+		IgnoreYesFlag:    args.IgnoreYes,
 	})
 	if err != nil {
 		sentry.CaptureExceptionWithFlapsAppInfo(ctx, err, "secrets", app)

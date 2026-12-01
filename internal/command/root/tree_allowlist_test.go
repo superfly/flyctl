@@ -8,25 +8,7 @@ package root
 var missingLongAllowlist []string
 
 // Destructive commands with no --yes. Some may never prompt; add --yes anyway so scripts can pass it uniformly.
-var destructiveWithoutYesAllowlist = []string{
-	"consul detach",
-	"ips release",
-	"ips release-egress",
-	"machine destroy",
-	"machine kill",
-	"machine leases clear",
-	"mcp remove",
-	"mpg detach",
-	"orgs remove",
-	"postgres detach",
-	"redis reset",
-	"secrets unset",
-	"skills remove",
-	"tokens revoke",
-	"tokens revoke supplied",
-	"wireguard remove",
-	"wireguard reset",
-}
+var destructiveWithoutYesAllowlist []string
 
 // Runnable commands with no --json. Add --json to mutating commands first (deploy, secrets, scale, machine lifecycle).
 var missingJSONAllowlist = []string{

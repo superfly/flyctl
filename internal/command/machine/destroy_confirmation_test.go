@@ -4,6 +4,7 @@ package machine
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -13,6 +14,7 @@ import (
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/mock"
+	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -49,6 +51,93 @@ func TestRunMachineDestroyImageSelection(t *testing.T) {
 				require.Zero(t, calls)
 			}
 			require.NotContains(t, out.String(), "unrelated has been destroyed")
+		})
+	}
+}
+
+// Without a terminal, --image needs --yes to destroy anything, and --yes
+// destroys the matching machines without asking.
+func TestRunMachineDestroyImageYesWithoutTerminal(t *testing.T) {
+	for _, yes := range []bool{false, true} {
+		t.Run(fmt.Sprintf("yes=%t", yes), func(t *testing.T) {
+			cmd := newDestroy()
+			args := []string{"--image", "app:target", "--force"}
+			if yes {
+				args = append(args, "--yes")
+			}
+			require.NoError(t, cmd.ParseFlags(args))
+			ios, _, _, _ := iostreams.Test()
+			ctx := iostreams.NewContext(flag.NewContext(t.Context(), cmd.Flags()), ios)
+			ctx = appconfig.WithName(ctx, "selected-app")
+			var destroyed []string
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+				ListActiveFunc: func(context.Context, string) ([]*fly.Machine, error) {
+					return []*fly.Machine{
+						{ID: "target", State: "started", ImageRef: fly.MachineImageRef{Registry: "registry.example", Repository: "app", Tag: "target"}},
+						{ID: "unrelated", State: "started", ImageRef: fly.MachineImageRef{Registry: "registry.example", Repository: "app", Tag: "other"}},
+					}, nil
+				},
+				GetAppFunc: func(_ context.Context, app string) (*flaps.App, error) { return &flaps.App{Name: app}, nil },
+				DestroyFunc: func(_ context.Context, _ string, input fly.RemoveMachineInput, _ string) error {
+					destroyed = append(destroyed, input.ID)
+					return nil
+				},
+			})
+
+			err := runMachineDestroy(ctx)
+
+			if yes {
+				require.NoError(t, err)
+				require.Equal(t, []string{"target"}, destroyed)
+			} else {
+				require.ErrorIs(t, err, prompt.ErrNonInteractive)
+				require.ErrorContains(t, err, "--yes")
+				require.Empty(t, destroyed)
+			}
+		})
+	}
+}
+
+// --image checks every match before destroying any. Without a terminal, a
+// run that matches nothing still needs --yes, as it did before --yes existed.
+func TestRunMachineDestroyImageEdgeCases(t *testing.T) {
+	stopped := &fly.Machine{ID: "stopped", State: "stopped", ImageRef: fly.MachineImageRef{Registry: "registry.example", Repository: "app", Tag: "target"}}
+	started := &fly.Machine{ID: "started", State: "started", ImageRef: fly.MachineImageRef{Registry: "registry.example", Repository: "app", Tag: "target"}}
+
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		machines []*fly.Machine
+		wantErr  string
+	}{
+		{"no match without yes", []string{"--image", "app:typo"}, []*fly.Machine{stopped}, "--yes must be passed"},
+		{"no match with yes", []string{"--image", "app:typo", "--yes"}, []*fly.Machine{stopped}, ""},
+		{"started without force", []string{"--image", "app:target", "--yes"}, []*fly.Machine{stopped, started}, "nothing was destroyed"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := newDestroy()
+			require.NoError(t, cmd.ParseFlags(tc.args))
+			ios, _, _, _ := iostreams.Test()
+			ctx := iostreams.NewContext(flag.NewContext(t.Context(), cmd.Flags()), ios)
+			ctx = appconfig.WithName(ctx, "selected-app")
+			var destroyed []string
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+				ListActiveFunc: func(context.Context, string) ([]*fly.Machine, error) { return tc.machines, nil },
+				GetAppFunc:     func(_ context.Context, app string) (*flaps.App, error) { return &flaps.App{Name: app}, nil },
+				DestroyFunc: func(_ context.Context, _ string, input fly.RemoveMachineInput, _ string) error {
+					destroyed = append(destroyed, input.ID)
+					return nil
+				},
+			})
+
+			err := runMachineDestroy(ctx)
+
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+			}
+			require.Empty(t, destroyed)
 		})
 	}
 }
