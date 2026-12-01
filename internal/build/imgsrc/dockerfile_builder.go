@@ -616,6 +616,7 @@ func deploymentLabel(tag string) bool {
 		return false
 	}
 	_, err := ulid.ParseStrict(id)
+
 	return err == nil
 }
 func registryBlobRequest(err error, tag string) bool {
@@ -653,5 +654,6 @@ func registryBlobRequest(err error, tag string) bool {
 		return err == nil
 	}
 	session, upload := strings.CutPrefix(blob, "uploads/")
+
 	return method == "PUT" && upload && session != "" && !strings.Contains(session, "/")
 }

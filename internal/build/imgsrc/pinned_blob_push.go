@@ -75,6 +75,7 @@ func pushBuiltManifest(ctx context.Context, docker *dockerclient.Client, streams
 	if err := promoteManifest(ctx, streams.ErrOut, ref, staging, manifest, opts...); err != nil {
 		return "", err
 	}
+
 	return expected, nil
 }
 
@@ -90,5 +91,6 @@ func promoteManifest(ctx context.Context, warnings io.Writer, ref, staging name.
 		// Bubblegum may return 404 when the token lacks delete access.
 		fmt.Fprintf(warnings, "Could not confirm removal of registry recovery tag %s: %v\n", staging, err)
 	}
+
 	return nil
 }
