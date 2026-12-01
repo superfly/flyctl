@@ -37,6 +37,7 @@ To stop a machine gracefully, use ` + "`fly machine stop`" + ` instead.`
 		flag.App(),
 		flag.AppConfig(),
 		selectFlag,
+		flag.YesNoop(),
 	)
 
 	return cmd
