@@ -152,6 +152,9 @@ func printOverview(w io.Writer, org *organization, summary *uiex.BillingSummary)
 			}
 			line("Starter Credit", value)
 		}
+		if strings.Contains(unavailable, "credits") {
+			line("Starter Credit", "Not available right now")
+		}
 
 		switch {
 		case summary.Period != nil:
