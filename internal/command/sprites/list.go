@@ -26,8 +26,9 @@ func newList() *cobra.Command {
 
 		long = `List the sprites in the selected organization.
 
-In a terminal this prints a table. When the output is piped it prints one
-sprite name per line, for use in scripts. Use --json for full details.
+In a terminal this prints a table. When the output is piped, or with --quiet,
+it prints one sprite name per line, for use in scripts. Use --json for full
+details.
 `
 	)
 
@@ -36,6 +37,7 @@ sprite name per line, for use in scripts. Use --json for full details.
 	cmd.Aliases = []string{"ls"}
 	cmd.Example = `  fly sprites list
   fly sprites list -o my-org --prefix dev
+  fly sprites list -q
   fly sprites list --json | jq '.sprites[].name'`
 
 	flag.Add(cmd,
@@ -48,6 +50,11 @@ sprite name per line, for use in scripts. Use --json for full details.
 			Name:        "watch",
 			Shorthand:   "w",
 			Description: "Refresh the list until interrupted",
+		},
+		flag.Bool{
+			Name:        "quiet",
+			Shorthand:   "q",
+			Description: "Only list sprite names, one per line, even in a terminal",
 		},
 	)
 
@@ -117,10 +124,19 @@ func runList(ctx context.Context, s *session) error {
 		prefix  = flag.GetString(ctx, "prefix")
 		jsonOut = flag.GetBool(ctx, "json")
 		watch   = flag.GetBool(ctx, "watch")
+		quiet   = flag.GetBool(ctx, "quiet")
 	)
 
 	if jsonOut && watch {
 		return errors.New("--json cannot be combined with --watch")
+	}
+
+	if quiet && watch {
+		return errors.New("--quiet cannot be combined with --watch")
+	}
+
+	if quiet && jsonOut {
+		return errors.New("--quiet cannot be combined with --json")
 	}
 
 	if watch {
@@ -140,7 +156,7 @@ func runList(ctx context.Context, s *session) error {
 		}
 
 		return writeJSON(io.Out, out)
-	case !io.IsStdoutTTY():
+	case quiet || !io.IsStdoutTTY():
 		// Piped output is one name per line, so an empty listing writes
 		// nothing to stdout. A person piping it into a pager can't tell that
 		// from a failure, so say so on their terminal. Not when stderr is
