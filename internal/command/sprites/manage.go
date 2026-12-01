@@ -449,6 +449,15 @@ func urlAuth(sprite *sprites.Sprite) string {
 	return "sprite"
 }
 
+// urlPrivateAccess is who may reach the sprite's URL while it is private.
+func urlPrivateAccess(sprite *sprites.Sprite) string {
+	if sprite.URLSettings != nil && sprite.URLSettings.PrivateAccess != "" {
+		return sprite.URLSettings.PrivateAccess
+	}
+
+	return "admins"
+}
+
 func newConfig() *cobra.Command {
 	const (
 		short = "Show or update a sprite's configuration"
@@ -494,10 +503,7 @@ type configJSON struct {
 func printConfig(ctx context.Context, sprite *sprites.Sprite) error {
 	io := iostreams.FromContext(ctx)
 
-	privateAccess := "admins"
-	if sprite.URLSettings != nil && sprite.URLSettings.PrivateAccess != "" {
-		privateAccess = sprite.URLSettings.PrivateAccess
-	}
+	privateAccess := urlPrivateAccess(sprite)
 
 	if flag.GetBool(ctx, "json") {
 		labels := sprite.Labels
@@ -673,10 +679,28 @@ func printURL(ctx context.Context, s *session, name string, withAuth bool) error
 	fmt.Fprintf(io.Out, "URL: %s\n", sprite.URL)
 
 	if withAuth {
-		fmt.Fprintf(io.Out, "Auth: %s\n", urlAuth(sprite))
+		auth := urlAuth(sprite)
+		fmt.Fprintf(io.Out, "Auth: %s\n", auth)
+
+		if auth == "sprite" {
+			printPrivateURLHint(io, name, urlPrivateAccess(sprite))
+		}
 	}
 
 	return nil
+}
+
+// printPrivateURLHint says what a private URL means and how to open it up. It
+// goes to stderr so scripts reading the URL and Auth lines are unaffected.
+func printPrivateURLHint(io *iostreams.IOStreams, name, access string) {
+	who := "admins"
+	if access == "org_users" {
+		who = "members"
+	}
+
+	fmt.Fprintf(io.ErrOut, "\nThis URL is private: only signed-in %s of the sprite's organization can open it.\n", who)
+	fmt.Fprintf(io.ErrOut, "Other requests, like a plain curl, are redirected to sign in.\n")
+	fmt.Fprintf(io.ErrOut, "To make it public, run: fly sprites config update %s --url-auth public\n", name)
 }
 
 func newURLUpdate() *cobra.Command {

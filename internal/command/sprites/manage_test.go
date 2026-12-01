@@ -356,6 +356,27 @@ func TestURL(t *testing.T) {
 	e := newEnv(t, newURL(), "dev")
 	require.NoError(t, runURL(e.ctx, api.session()))
 	assert.Equal(t, "URL: https://dev.sprites.app\nAuth: sprite\n", e.out.String())
+	assert.Contains(t, e.errOut.String(), "only signed-in admins of the sprite's organization")
+	assert.Contains(t, e.errOut.String(), "fly sprites config update dev --url-auth public")
+
+	api.sprites["dev"].info["url_settings"] = map[string]any{"auth": "sprite", "private_access": "org_users"}
+
+	e = newEnv(t, newURL(), "dev")
+	require.NoError(t, runURL(e.ctx, api.session()))
+	assert.Contains(t, e.errOut.String(), "only signed-in members of the sprite's organization")
+
+	api.sprites["dev"].info["url_settings"] = map[string]any{"auth": "public"}
+
+	e = newEnv(t, newURL(), "dev")
+	require.NoError(t, runURL(e.ctx, api.session()))
+	assert.Equal(t, "URL: https://dev.sprites.app\nAuth: public\n", e.out.String())
+	assert.Empty(t, e.errOut.String())
+
+	api.sprites["dev"].info["url_settings"] = map[string]any{"auth": "sprite"}
+
+	e = newEnv(t, newURL(), "--json", "dev")
+	require.NoError(t, runURL(e.ctx, api.session()))
+	assert.Empty(t, e.errOut.String())
 
 	delete(api.sprites["dev"].info, "url")
 
