@@ -1,9 +1,14 @@
 package diag
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/spf13/pflag"
@@ -50,4 +55,30 @@ func TestRunReportsRejectedUpload(t *testing.T) {
 	status = http.StatusOK
 	require.NoError(t, Run(ctx))
 	require.Equal(t, 2, uploads)
+}
+
+func TestFetchAgentLogsDropsTokens(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+
+	dir := filepath.Join(home, ".fly", "agent-logs")
+	require.NoError(t, os.MkdirAll(dir, 0o700))
+	log := "srv <- (   55) \"set-token str 0123456789abcdef0123456789abcdef0123456789a\"\n" +
+		"srv <- (   18) \"establish personal\"\n"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "1.log"), []byte(log), 0o600))
+
+	var buf bytes.Buffer
+	z := zip.NewWriter(&buf)
+	require.NoError(t, fetchAgentLogs(t.Context(), z))
+	require.NoError(t, z.Close())
+
+	r, err := zip.NewReader(bytes.NewReader(buf.Bytes()), int64(buf.Len()))
+	require.NoError(t, err)
+	require.Len(t, r.File, 1)
+	f, err := r.File[0].Open()
+	require.NoError(t, err)
+	got, err := io.ReadAll(f)
+	require.NoError(t, err)
+
+	require.Equal(t, "srv <- (   18) \"establish personal\"\n", string(got))
 }

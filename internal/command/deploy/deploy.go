@@ -760,6 +760,13 @@ func deployToMachines(
 		BuilderID:             img.BuilderID,
 	}
 
+	if flag.IsSpecified(ctx, "vm-cpus") {
+		args.OverrideCPUs = guest.CPUs
+	}
+	if flag.IsSpecified(ctx, "vm-memory") {
+		args.OverrideMemoryMB = guest.MemoryMB
+	}
+
 	var path = flag.GetString(ctx, "export-manifest")
 	switch {
 	case path == "-":
