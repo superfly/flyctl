@@ -78,7 +78,11 @@ func newRecoveryFixture(t *testing.T, label string) *recoveryFixture {
 				}
 				desc = &v1.Descriptor{Digest: f.built, MediaType: mt}
 			}
-			if err := json.NewEncoder(w).Encode(map[string]any{"Id": f.built.String(), "RepoTags": []string{ref.Name()}, "Descriptor": desc}); err != nil {
+			tags := []string{ref.Name()}
+			if staged != "" {
+				tags = append(tags, ref.Context().Tag(staged).Name())
+			}
+			if err := json.NewEncoder(w).Encode(map[string]any{"Id": f.built.String(), "RepoTags": tags, "Descriptor": desc}); err != nil {
 				t.Error(err)
 			}
 		case r.Method == "POST" && path == f.built.String()+"/tag":

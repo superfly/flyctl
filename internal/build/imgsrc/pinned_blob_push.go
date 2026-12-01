@@ -7,8 +7,6 @@ import (
 	"io"
 	"time"
 
-	"github.com/docker/docker/api/types/image"
-
 	dockerclient "github.com/docker/docker/client"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
@@ -50,17 +48,7 @@ func pushBuiltManifest(ctx context.Context, docker *dockerclient.Client, streams
 	if err := docker.ImageTag(ctx, imageID, staging.Name()); err != nil {
 		return "", err
 	}
-	defer func() {
-		cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
-		// Removing the daemon's last tag can also remove the built image.
-		local, err := docker.ImageInspect(cleanup, staging.Name())
-		if err == nil && len(local.RepoTags) > 1 && local.Descriptor != nil && local.Descriptor.Digest == expected {
-			if _, err = docker.ImageRemove(cleanup, staging.Name(), image.RemoveOptions{}); err != nil {
-				fmt.Fprintf(streams.ErrOut, "Could not remove local recovery tag %s: %v\n", staging, err)
-			}
-		}
-	}()
+	// Keep the daemon tag: Docker cannot atomically untag only if another tag remains.
 	if _, err := pushToFlyWithDigest(ctx, docker, streams, staging.Name()); err != nil {
 		return "", err
 	}
