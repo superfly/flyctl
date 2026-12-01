@@ -303,6 +303,31 @@ func TestBuildManifestDbFlag(t *testing.T) {
 		assert.NotNil(t, res.manifest.Plan.Postgres.FlyPostgres)
 		assert.Equal(t, "forced by --db flag", res.manifest.PlanSource.postgresSource)
 	})
+
+	// --db=false, --db=no and --db=0 mean "no database", like --no-db. Only a
+	// non-empty normalized value may force Postgres (#5556).
+	for _, value := range []string{"false", "no", "0"} {
+		t.Run("--db="+value+" doesn't force postgres", func(t *testing.T) {
+			res, err := newManifestEnv().buildManifestFrom(t, "my-app", goApp, "--db="+value)
+			require.NoError(t, err)
+
+			assert.Nil(t, res.manifest.Plan.Postgres.Provider())
+			assert.Equal(t, "not requested", res.manifest.PlanSource.postgresSource)
+		})
+	}
+
+	t.Run("--db=false doesn't opt out of a database the scanner asked for", func(t *testing.T) {
+		// --db only forces Postgres on; opting out is --no-db's job.
+		res, err := newManifestEnv().buildManifestFrom(t, "my-app", djangoApp, "--db=false")
+		require.NoError(t, err)
+
+		assert.NotNil(t, res.manifest.Plan.Postgres.Provider())
+	})
+
+	t.Run("an unrecognized --db value fails", func(t *testing.T) {
+		_, err := newManifestEnv().buildManifestFrom(t, "my-app", goApp, "--db=bogus")
+		assert.ErrorContains(t, err, "invalid value")
+	})
 }
 
 // The Managed Postgres flag only changes interactive launches; headless ones
