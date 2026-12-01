@@ -349,11 +349,12 @@ func (md *machineDeployment) inferCanaryGuest(processGroup string) *fly.MachineG
 			continue
 		case machineGuest == nil: // shouldn't be possible but just in case
 			continue
-		case machineGuest.CPUKind != canaryGuest.CPUKind,
+		case canaryGuest == nil, machineGuest.CPUKind != canaryGuest.CPUKind,
 			machineGuest.CPUs != canaryGuest.CPUs,
 			machineGuest.MemoryMB != canaryGuest.MemoryMB:
 			return machineGuest
 		}
+		canaryGuest = machineGuest
 	}
 
 	return canaryGuest
@@ -1240,10 +1241,7 @@ type metadata struct {
 }
 
 func (md *machineDeployment) spawnMachineInGroup(ctx context.Context, groupName string, opts ...spawnOptionsFn) (machine.LeasableMachine, error) {
-	options := spawnOptions{
-		meta:  []metadata{},
-		guest: md.machineGuest,
-	}
+	var options spawnOptions
 	for _, opt := range opts {
 		opt(&options)
 	}
