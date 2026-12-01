@@ -112,6 +112,7 @@ func runMachineStart(ctx context.Context) (err error) {
 			return err
 		}
 	}
+
 	return nil
 }
 
@@ -139,6 +140,7 @@ func observeStoppingStart(ctx context.Context, appName string, original *fly.Mac
 	if current.Version != original.Version || current.State != fly.MachineStateStarted {
 		return refusal
 	}
+
 	return startSelected(ctx, appName, current, true)
 }
 
