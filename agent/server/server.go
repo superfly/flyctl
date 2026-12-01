@@ -14,7 +14,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/azazeal/pause"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/agent"
@@ -83,6 +82,8 @@ func Run(ctx context.Context, opt Options) (err error) {
 		tokens:                toks,
 		syncTokens:            syncTokens,
 		cancelTokenMonitoring: cancelMonitor,
+		peerValidation:        peerValidationSchedule{jitter: jitterTenPercent},
+		validatePeersNow:      make(chan struct{}, 1),
 	}).serve(ctx, l)
 
 	return
@@ -170,6 +171,11 @@ type server struct {
 	// user; nil selects evaluateTokenModeFlag. Tests inject a stub.
 	tokenModeFlag func(ctx context.Context, userID int) (bool, error)
 	flagClients   flagClients
+
+	peerValidation   peerValidationSchedule
+	validatePeersNow chan struct{}
+	// pruneInvalidPeers is a test stub; nil selects wireguard.PruneInvalidPeers.
+	pruneInvalidPeers func(ctx context.Context) error
 }
 
 type terminateError struct{ error }
@@ -538,12 +544,18 @@ func (s *server) probeTunnel(ctx context.Context, slug, network string) (err err
 
 	s.printf("probing %q ...", slug)
 
+	caller := ctx
 	ctx, cancel := context.WithTimeoutCause(ctx, 5*time.Second, fmt.Errorf("probing WireGuard tunnel: %w", context.DeadlineExceeded))
 	defer cancel()
 
 	var results []net.IP
 	switch results, err = tunnel.LookupAAAA(ctx, "_api.internal"); {
 	case err != nil:
+		// the peer may have been removed on web
+		if !tunnel.Ephemeral() && caller.Err() == nil {
+			s.requestPeerValidation()
+		}
+
 		// anytime you change the error message here, you need to update https://github.com/superfly/flyctl/blob/df7529f6da985a662853ffc7003f57ee3c9d8e42/internal/build/imgsrc/docker.go#L370
 		if errors.Is(err, context.DeadlineExceeded) {
 			err = fmt.Errorf("timed out (%w)", err)
@@ -600,23 +612,31 @@ func (s *server) validateTunnelsUnlocked() error {
 }
 
 func (s *server) clean(ctx context.Context) {
+	ticker := time.NewTicker(tunnelCheckInterval)
+	defer ticker.Stop()
+
 	for {
-		if pause.For(ctx, 2*time.Minute); ctx.Err() != nil {
-			break
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		case <-s.validatePeersNow:
 		}
 
 		// token-mode peers aren't registered with the API; nothing to prune
-		if !s.TokenMode {
-			if err := wireguard.PruneInvalidPeers(ctx, s.GetClient(ctx)); err != nil {
+		if now := time.Now(); !s.TokenMode && s.peerValidation.due(now) {
+			err := s.validatePeers(ctx)
+			s.peerValidation.done(now, err)
+			if err != nil {
 				s.printf("failed pruning invalid peers: %v", err)
+			} else {
+				s.print("validated wireguard peers")
 			}
 		}
 
 		if err := s.validateTunnels(); err != nil {
 			s.printf("failed validating tunnels: %v", err)
 		}
-
-		s.print("validated wireguard peers")
 	}
 }
 

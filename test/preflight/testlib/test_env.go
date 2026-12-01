@@ -382,6 +382,23 @@ func (f *FlyctlTestEnv) CreateRandomAppName() string {
 	return appName
 }
 
+// CreateRandomSpriteName returns a name for a sprite in the test org, and
+// destroys any sprite of that name when the test ends. Names have the same
+// "preflight-" prefix as apps, which sprite names allow: lowercase letters,
+// digits and hyphens.
+func (f *FlyctlTestEnv) CreateRandomSpriteName() string {
+	prefix := os.Getenv("FLY_PREFLIGHT_TEST_APP_PREFIX")
+	if prefix == "" {
+		prefix = "preflight"
+	}
+
+	name := randomName(f, prefix)
+	f.Cleanup(func() {
+		f.FlyAllowExitFailure("sprites destroy --yes %s -o %s", name, f.orgSlug)
+	})
+	return name
+}
+
 func (f *FlyctlTestEnv) CreateRandomAppMachines() string {
 	appName := f.CreateRandomAppName()
 

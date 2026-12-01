@@ -18,6 +18,7 @@ import (
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/logger"
 	"github.com/superfly/flyctl/internal/metrics"
+	"github.com/superfly/flyctl/internal/spritestate"
 	"github.com/superfly/flyctl/internal/state"
 	"github.com/superfly/flyctl/iostreams"
 )
@@ -65,7 +66,6 @@ func SaveToken(ctx context.Context, token string) error {
 	if ac, err := agent.DefaultClient(ctx); err == nil {
 		_ = ac.Kill(ctx)
 	}
-	config.Clear(state.ConfigFile(ctx))
 
 	if err := persistAccessToken(ctx, token); err != nil {
 		return err
@@ -79,6 +79,22 @@ func SaveToken(ctx context.Context, token string) error {
 	user, err := flyutil.NewClientFromOptions(ctx, fly.ClientOptions{
 		AccessToken: token,
 	}).GetCurrentUser(ctx)
+
+	// The sprites default organization survives a login only as the user
+	// who chose it; an unknown user loses it.
+	var userID string
+	if err == nil {
+		userID = user.ID
+	}
+
+	// The lookup may have failed because ctx ended, and dropping the default
+	// must still happen then. It is a quick local file update.
+	if dir := state.ConfigDirectory(ctx); spritestate.Used(dir) {
+		if keepErr := spritestate.KeepDefaultOrgFor(context.WithoutCancel(ctx), dir, userID); keepErr != nil {
+			fmt.Fprintf(iostreams.FromContext(ctx).ErrOut, "Warning: failed to update the saved Sprites organization: %v\n", keepErr)
+		}
+	}
+
 	if err != nil {
 		return fmt.Errorf("failed retrieving current user: %w", err)
 	}
@@ -249,8 +265,35 @@ func waitForCLISession(parent context.Context, logger *logger.Logger, w io.Write
 	return
 }
 
+// persistAccessToken replaces the saved login with token, clearing what
+// belonged to the previous login.
 func persistAccessToken(ctx context.Context, token string) (err error) {
 	path := state.ConfigFile(ctx)
+
+	// Sprites state is secondary to the login itself: trouble with it is a
+	// warning, never a reason to throw away a login the user just approved.
+	warn := func(msg string) {
+		fmt.Fprintf(iostreams.FromContext(ctx).ErrOut, "Warning: %s\n", msg)
+	}
+
+	// Sprites API tokens saved by an earlier login belong to that login, which
+	// may have been a different user. That login, still saved, can revoke them.
+	// Someone who never used the sprites commands has none, and nothing here
+	// runs.
+	if dir := state.ConfigDirectory(ctx); spritestate.Used(dir) {
+		if unlock, lockErr := spritestate.LockMintForLogin(ctx, dir); lockErr != nil {
+			warn(fmt.Sprintf("Going ahead without waiting: %v", lockErr))
+		} else {
+			defer unlock()
+		}
+
+		for _, msg := range spritestate.RevokeForLoginChange(ctx, dir, path, true) {
+			warn(msg)
+		}
+	}
+
+	// Only now forget the previous login: revoking needed it.
+	config.Clear(path)
 
 	if err = config.SetAccessToken(path, token); err != nil {
 		err = fmt.Errorf("failed persisting %s in %s: %w\n",

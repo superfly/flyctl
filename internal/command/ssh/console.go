@@ -77,6 +77,7 @@ func stdArgsSSH(cmd *cobra.Command) {
 		flag.Bool{
 			Name:        "pty",
 			Description: "Allocate a pseudo-terminal (default: on when no command is provided)",
+			Aliases:     []string{"tty"},
 		},
 		flag.String{
 			Name:        "user",

@@ -11,6 +11,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 
+	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/flag/flagnames"
 )
 
@@ -271,35 +272,77 @@ func TestCommandTree_DestructiveCommandsHaveYes(t *testing.T) {
 }
 
 // Every command that does something itself, including a group that also runs
-// on its own, should be able to return its result as JSON.
+// on its own, should be able to return its result as JSON. A command tagged
+// as streaming has no result, only a live stream, so it is out of scope.
 func TestCommandTree_HasJSONOutput(t *testing.T) {
 	checkRule(t, missingJSONAllowlist, rule{
-		inScope: func(c *cobra.Command) bool { return c.Runnable() },
+		inScope: func(c *cobra.Command) bool { return c.Runnable() && !command.IsStreamingCommand(c) },
 		problem: func(c *cobra.Command) string { return missingFlag(c, flagnames.JSONOutput) },
 	})
 }
 
-// Where --json and --yes exist they mean the same thing everywhere: a boolean
-// switch with its standard shorthand or none.
-func TestCommandTree_StandardFlagsAreUniform(t *testing.T) {
-	standard := map[string]string{
-		flagnames.JSONOutput: "j",
-		flagnames.Yes:        "y",
+// standardFlag is how a flag shared across many commands must be declared
+// wherever it appears.
+type standardFlag struct {
+	typ, shorthand string
+}
+
+// standardFlags mean the same thing on every command that has them, so
+// what someone learns on one command works on the others: the same type,
+// and the same shorthand, which no other flag may use.
+var standardFlags = map[string]standardFlag{
+	flagnames.App:        {"string", "a"},
+	flagnames.Org:        {"string", "o"},
+	flagnames.Region:     {"string", "r"},
+	"env":                {"stringArray", "e"},
+	flagnames.JSONOutput: {"bool", "j"},
+	flagnames.Yes:        {"bool", "y"},
+	"quiet":              {"bool", "q"},
+	// A duration, so --timeout 30s works everywhere rather than only where
+	// the flag happens to take seconds.
+	"timeout": {"duration", ""},
+}
+
+// nonStandardFlags returns the problem of c's own flags that break
+// standardFlags, or "".
+func nonStandardFlags(c *cobra.Command) string {
+	shorthandOwner := map[string]string{}
+	for name, sf := range standardFlags {
+		if sf.shorthand != "" {
+			shorthandOwner[sf.shorthand] = name
+		}
 	}
 
-	for _, vc := range visibleCommands(t) {
-		for name, short := range standard {
-			f := vc.cmd.Flag(name)
-			if f == nil {
-				continue
-			}
-			if f.Value.Type() != "bool" {
-				t.Errorf("%q: --%s is a %s, want bool", vc.path, name, f.Value.Type())
-			}
-			if f.Shorthand != "" && f.Shorthand != short {
-				t.Errorf("%q: --%s has shorthand -%s, want -%s or none", vc.path, name, f.Shorthand, short)
-			}
+	var problems []string
+	c.LocalFlags().VisitAll(func(f *pflag.Flag) {
+		if f.Hidden || f.Deprecated != "" {
+			return
 		}
+		if sf, ok := standardFlags[f.Name]; ok {
+			if f.Value.Type() != sf.typ {
+				problems = append(problems, fmt.Sprintf("--%s is a %s, want %s", f.Name, f.Value.Type(), sf.typ))
+			}
+			if f.Shorthand != sf.shorthand {
+				problems = append(problems, fmt.Sprintf("--%s has shorthand %q, want %q", f.Name, f.Shorthand, sf.shorthand))
+			}
+
+			return
+		}
+		if owner, ok := shorthandOwner[f.Shorthand]; ok {
+			problems = append(problems, fmt.Sprintf("--%s uses -%s, which is reserved for --%s", f.Name, f.Shorthand, owner))
+		}
+	})
+	sort.Strings(problems)
+
+	return strings.Join(problems, "; ")
+}
+
+func TestCommandTree_StandardFlagsAreUniform(t *testing.T) {
+	checkRule(t, nonStandardFlagAllowlist, rule{problem: nonStandardFlags})
+
+	// The tree leaves out the root command, so check the global flags here.
+	if problem := nonStandardFlags(rootCmd); problem != "" {
+		t.Errorf("global flags: %s", problem)
 	}
 }
 
