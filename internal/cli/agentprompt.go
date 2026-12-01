@@ -4,7 +4,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/superfly/flyctl/internal/env"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -62,40 +61,69 @@ func detectedAgentMarker() string {
 }
 
 // promptsOffForAgent names the agent marker that turned prompts off for this
-// run, or is "" when prompts weren't turned off that way.
+// run, or is "" when it didn't: no marker, FLY_NO_PROMPT decided, or there was
+// no terminal, so prompts were off anyway.
 var promptsOffForAgent string
 
 // setNeverPromptFromEnv turns prompts off when FLY_NO_PROMPT is truthy, or
 // when it's unset and a coding agent ran flyctl. FLY_NO_PROMPT=0 (or false,
 // no, off) keeps prompts on for an agent run, for harnesses that do relay
 // prompts to a person.
+//
+// Like FLY_NO_PROMPT=1, this makes IOStreams.IsInteractive false, so output
+// also takes its non-terminal form: progress as plain lines instead of
+// spinners and redrawn lines, which reads better in an agent's transcript.
 func setNeverPromptFromEnv(io *iostreams.IOStreams) {
 	promptsOffForAgent = ""
 
-	if env.IsTruthy("FLY_NO_PROMPT") {
-		io.SetNeverPrompt(true)
-
-		return
-	}
-
 	switch strings.ToLower(os.Getenv("FLY_NO_PROMPT")) {
-	case "0", "f", "false", "no", "off":
+	case "1", "ok", "t", "true", "y", "yes", "on":
+		io.SetNeverPrompt(true)
+
+		return
+	case "0", "f", "false", "n", "no", "off":
 		return
 	}
 
-	if marker := detectedAgentMarker(); marker != "" {
-		io.SetNeverPrompt(true)
+	marker := detectedAgentMarker()
+	if marker == "" {
+		return
+	}
+
+	if io.IsInteractive() {
 		promptsOffForAgent = marker
 	}
+
+	io.SetNeverPrompt(true)
 }
 
-// agentPromptNote explains, after an error from a prompt that couldn't be
-// shown, that flyctl turned prompts off itself because an agent ran it.
+// promptsOffReason says why a prompt couldn't be shown.
+func promptsOffReason() string {
+	if promptsOffForAgent != "" {
+		return "prompts are off because " + promptsOffForAgent + " is set, which means a coding agent ran this command"
+	}
+
+	return "it isn't running in a terminal or FLY_NO_PROMPT is set"
+}
+
+// agentPromptOptOut is for the person, or the harness relaying prompts to
+// one, that flyctl mistook for an agent. It comes last: an agent that sets
+// FLY_NO_PROMPT=0 brings back the prompt nobody answers.
+func agentPromptOptOut() string {
+	if promptsOffForAgent == "" {
+		return ""
+	}
+
+	return "If a person is answering prompts in this session, set FLY_NO_PROMPT=0."
+}
+
+// agentPromptNote explains an error from a command that needed a terminal,
+// when it's the agent marker that took the terminal away.
 func agentPromptNote() string {
 	if promptsOffForAgent == "" {
 		return ""
 	}
 
-	return "Prompts are off because " + promptsOffForAgent + " is set, which means a coding agent ran this command. " +
-		"Set FLY_NO_PROMPT=0 to allow prompts anyway."
+	return "This command needed a terminal, but " + promptsOffReason() + ". " +
+		"Pass the value as a flag or argument instead, or --yes to confirm. " + agentPromptOptOut()
 }

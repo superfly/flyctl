@@ -245,9 +245,12 @@ func (state *launchState) confirmManagedPostgresCreation(ctx context.Context, cr
 	io := iostreams.FromContext(ctx)
 	if !io.IsInteractive() || flag.GetYes(ctx) {
 		// Nobody is asked, so at least say what this costs. Scripts and
-		// coding agents see this; --db=upg or --no-db avoid the charge.
-		fmt.Fprintf(io.ErrOut, "%s Creating it without asking; pass --no-db or --db=upg to launch without it.\n",
-			state.managedPostgresCreationNotice())
+		// coding agents see this.
+		notice := state.managedPostgresCreationNotice() + " Creating it without asking."
+		if planStep == "" && !explicitlyManagedPostgres(ctx) {
+			notice += " Pass --no-db to launch without a database, or --db=upg for Unmanaged Postgres instead."
+		}
+		fmt.Fprintln(io.ErrOut, notice)
 
 		return nil
 	}
@@ -279,6 +282,17 @@ func (state *launchState) confirmManagedPostgresCreation(ctx context.Context, cr
 	}
 
 	return errors.New("launch canceled")
+}
+
+// explicitlyManagedPostgres reports whether --db asked for Managed Postgres by
+// name, so there's no point suggesting how to avoid it.
+func explicitlyManagedPostgres(ctx context.Context) bool {
+	switch flag.GetString(ctx, "db") {
+	case "mpg", "managed":
+		return true
+	}
+
+	return false
 }
 
 func (state *launchState) launchWithoutManagedPostgresCluster() {

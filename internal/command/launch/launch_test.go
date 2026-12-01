@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	genq "github.com/Khan/genqlient/graphql"
@@ -809,12 +810,23 @@ func TestTigrisExtensionParamsWithoutSourceInfo(t *testing.T) {
 // With nobody to ask, the launch creates the cluster anyway, as scripts rely
 // on, but it says what that costs and how to skip it.
 func TestConfirmManagedPostgresCreationWithoutPrompt(t *testing.T) {
-	for _, yes := range []bool{false, true} {
+	for _, tc := range []struct {
+		yes  bool
+		db   string
+		hint bool
+	}{
+		{hint: true},
+		{yes: true, hint: true},
+		{db: "true", hint: true},
+		// Asked for by name: no point saying how to avoid it.
+		{db: "mpg"},
+	} {
 		ios, _, _, errOut := iostreams.Test()
 		ctx := iostreams.NewContext(context.Background(), ios)
 
 		flagSet := pflag.NewFlagSet("test", pflag.ContinueOnError)
-		flagSet.Bool("yes", yes, "")
+		flagSet.Bool("yes", tc.yes, "")
+		flagSet.String("db", tc.db, "")
 		ctx = flagctx.NewContext(ctx, flagSet)
 
 		state := &launchState{
@@ -832,6 +844,9 @@ func TestConfirmManagedPostgresCreationWithoutPrompt(t *testing.T) {
 		require.NoError(t, state.confirmManagedPostgresCreation(ctx, "my-app", ""))
 		assert.NotNil(t, state.Plan.Postgres.ManagedPostgres, "the cluster is still created")
 		assert.Contains(t, errOut.String(), "($38/mo)")
-		assert.Contains(t, errOut.String(), "--no-db")
+		assert.Equal(t, tc.hint, strings.Contains(errOut.String(), "--no-db"), "%+v: %s", tc, errOut.String())
+		if tc.hint {
+			assert.Contains(t, errOut.String(), "--db=upg for Unmanaged Postgres instead")
+		}
 	}
 }

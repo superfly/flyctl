@@ -49,6 +49,8 @@ func TestAgentTurnsPromptsOff(t *testing.T) {
 		{name: "agent, prompts kept on with false", env: map[string]string{"CURSOR_AGENT": "1", "FLY_NO_PROMPT": "false"}, interactive: true},
 		{name: "agent and FLY_NO_PROMPT=1", env: map[string]string{"CLAUDECODE": "1", "FLY_NO_PROMPT": "1"}},
 		{name: "unrecognized FLY_NO_PROMPT value", env: map[string]string{"CLAUDECODE": "1", "FLY_NO_PROMPT": "maybe"}, marker: "CLAUDECODE"},
+		{name: "FLY_NO_PROMPT=yes", env: map[string]string{"FLY_NO_PROMPT": "yes"}},
+		{name: "agent and FLY_NO_PROMPT=on", env: map[string]string{"CLAUDECODE": "1", "FLY_NO_PROMPT": "on"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			clearAgentMarkers(t)
@@ -114,7 +116,7 @@ func TestAgentPromptNote(t *testing.T) {
 		got := strings.Contains(errOut.String(), "FLY_NO_PROMPT=0")
 		assert.Equal(t, tc.note, got, "%v:\n%s", tc.err, errOut.String())
 		if tc.note {
-			assert.Contains(t, errOut.String(), "CLAUDECODE is set")
+			assert.Contains(t, strings.Join(strings.Fields(errOut.String()), " "), "CLAUDECODE is set")
 		}
 	}
 }
@@ -130,4 +132,50 @@ func TestNoAgentNoteWhenUserTurnedPromptsOff(t *testing.T) {
 	printError(ios, ios.ColorScheme(), nil, prompt.NonInteractiveError("can't ask \"x\" when not running interactively"))
 
 	assert.NotContains(t, errOut.String(), "FLY_NO_PROMPT=0")
+}
+
+// Without a terminal prompts are off anyway, so the agent marker isn't the
+// reason and the error mustn't suggest FLY_NO_PROMPT=0, which wouldn't help.
+func TestAgentWithoutTerminalIsNotBlamed(t *testing.T) {
+	clearAgentMarkers(t)
+	t.Setenv("FLY_NO_PROMPT", "")
+	t.Setenv("CLAUDECODE", "1")
+
+	ios, _, _, _ := iostreams.Test()
+	setNeverPromptFromEnv(ios)
+
+	assert.False(t, ios.IsInteractive())
+	assert.Empty(t, promptsOffForAgent)
+
+	errIOS, _, _, errOut := iostreams.Test()
+	printError(errIOS, errIOS.ColorScheme(), nil, fmt.Errorf("wrapped: %w", prompt.ErrNonInteractive))
+
+	assert.NotContains(t, errOut.String(), "FLY_NO_PROMPT=0")
+	assert.NotContains(t, errOut.String(), "coding agent")
+}
+
+// An agent reads the advice and acts on it, so the way forward for an agent
+// (a flag, --yes) comes before the opt-out meant for a person, and the generic
+// "isn't running in a terminal" reason isn't printed alongside the real one.
+func TestAgentAdviceOrder(t *testing.T) {
+	clearAgentMarkers(t)
+	t.Setenv("FLY_NO_PROMPT", "")
+	t.Setenv("CODEX_SANDBOX", "seatbelt")
+
+	setNeverPromptFromEnv(ttyStreams())
+
+	for _, err := range []error{
+		fmt.Errorf("wrapped: %w", prompt.ErrNonInteractive),
+		errors.New("a machine ID must be specified when not running interactively"),
+		errors.New("--watch redraws the screen, so it isn't supported for non-interactive sessions; run fly status without --watch instead"),
+	} {
+		ios, _, _, errOut := iostreams.Test()
+		printError(ios, ios.ColorScheme(), nil, err)
+		out := strings.Join(strings.Fields(errOut.String()), " ")
+
+		assert.Contains(t, out, "CODEX_SANDBOX is set", "%v", err)
+		assert.NotContains(t, out, "isn't running in a terminal", "%v", err)
+		assert.Less(t, strings.Index(out, "--yes"), strings.Index(out, "FLY_NO_PROMPT=0"), "%v:\n%s", err, out)
+		assert.Equal(t, 1, strings.Count(out, "FLY_NO_PROMPT=0"), "one explanation, not two: %s", out)
+	}
 }

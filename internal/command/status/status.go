@@ -108,7 +108,7 @@ func once(ctx context.Context, out io.Writer) (err error) {
 func runWatch(ctx context.Context) (err error) {
 	streams := iostreams.FromContext(ctx)
 	if !streams.IsInteractive() {
-		err = errors.New("--watch is not supported for non-interactive sessions")
+		err = errors.New("--watch redraws the screen, so it isn't supported for non-interactive sessions; run fly status without --watch instead")
 
 		return
 	}
