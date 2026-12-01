@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"embed"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
@@ -18,6 +19,7 @@ import (
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/internal/appconfig"
+	"github.com/superfly/flyctl/internal/build/imgsrc"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag/flagctx"
 	"github.com/superfly/flyctl/internal/flapsutil"
@@ -256,4 +258,65 @@ func chdir(tb testing.TB, dir string) {
 			tb.Fatalf("cannot revert working directory: %s", err)
 		}
 	})
+}
+
+func TestDeploySizeFlagsThroughManifest(t *testing.T) {
+	makeTerminalLoggerQuiet(t)
+	for _, tc := range []struct {
+		name         string
+		flags        []string
+		cpus, memory int
+	}{
+		{"explicit", []string{"--vm-cpus", "4", "--vm-memory", "1024"}, 4, 1024},
+		{"omitted", nil, 8, 2048},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const appName = "test-basic"
+			const image = "registry.fly.io/test-basic:v1"
+			server := inmem.NewServer()
+			server.CreateApp(&fly.App{Name: appName, Organization: fly.Organization{Slug: "my-org"}})
+			client := server.FlapsClient(appName)
+			ios, _, _, _ := iostreams.Test()
+			ctx := iostreams.NewContext(context.Background(), ios)
+			ctx = task.NewWithContext(ctx)
+			ctx = config.NewContext(ctx, &config.Config{Tokens: tokens.Parse("test-token")})
+			ctx = flyutil.NewContextWithClient(ctx, server.Client())
+			ctx = flapsutil.NewContextWithClient(ctx, client)
+			ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{})
+			app, err := client.GetApp(ctx, appName)
+			require.NoError(t, err)
+			cfg := &appconfig.Config{
+				AppName:       appName,
+				PrimaryRegion: "iad",
+				Compute: []*appconfig.Compute{{MachineGuest: &fly.MachineGuest{
+					CPUKind: "shared", CPUs: 8, MemoryMB: 2048,
+				}}},
+			}
+			path := filepath.Join(t.TempDir(), "deploy.json")
+			cmd := New()
+			args := []string{"--export-manifest", path, "--deploy-retries", "0", "--ha=false", "--no-public-ips", "--detach"}
+			require.NoError(t, cmd.ParseFlags(append(args, tc.flags...)))
+			exportCtx := flagctx.NewContext(ctx, cmd.Flags())
+			require.NoError(t, deployToMachines(exportCtx, cfg, app, &imgsrc.DeploymentImage{Tag: image}))
+			data, err := os.ReadFile(path)
+			require.NoError(t, err)
+			var fields map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(data, &fields))
+			if len(tc.flags) == 0 {
+				require.NotContains(t, fields, "override_cpus")
+				require.NotContains(t, fields, "override_memory_mb")
+			} else {
+				require.JSONEq(t, "4", string(fields["override_cpus"]))
+				require.JSONEq(t, "1024", string(fields["override_memory_mb"]))
+			}
+			manifest, err := manifestFromFile(path)
+			require.NoError(t, err)
+			require.NoError(t, deployFromManifest(flagctx.NewContext(ctx, New().Flags()), manifest))
+			machines, err := client.ListActive(ctx, appName)
+			require.NoError(t, err)
+			require.Len(t, machines, 1)
+			require.Equal(t, tc.cpus, machines[0].Config.Guest.CPUs)
+			require.Equal(t, tc.memory, machines[0].Config.Guest.MemoryMB)
+		})
+	}
 }
