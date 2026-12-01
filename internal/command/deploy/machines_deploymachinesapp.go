@@ -219,6 +219,7 @@ func (md *machineDeployment) updateMachine(ctx context.Context, e *machineUpdate
 					"Retry when the host has capacity, or migrate the workload and its data to another host."
 				return &unrecoverableError{err: flyerr.WithSuggestion(err, suggestion)}
 			}
+
 			return err
 		case strings.Contains(err.Error(), "could not reserve resource for machine"),
 			strings.Contains(err.Error(), "deploys to this host are temporarily disabled"):
