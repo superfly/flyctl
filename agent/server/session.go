@@ -747,7 +747,16 @@ var (
 	redactTokenRx      = regexp.MustCompile(`(fo1_|fm1[ar]_|fm2_)[a-zA-Z0-9/+_-]+=*`)
 )
 
+// setTokenStrPrefix starts the message a client sends with its tokens inline.
+// The whole argument is a credential, whatever its format: legacy user tokens
+// have no prefix for redactTokenRx to match.
+var setTokenStrPrefix = []byte("set-token str ")
+
 func redact(buf []byte) []byte {
+	if bytes.HasPrefix(buf, setTokenStrPrefix) {
+		return []byte("set-token str [redacted]")
+	}
+
 	buf = redactPrivateKeyRx.ReplaceAll(buf, []byte(`PrivateKey":"[redacted]"`))
 	buf = redactTokenRx.ReplaceAll(buf, []byte(`$1[redacted]`))
 
