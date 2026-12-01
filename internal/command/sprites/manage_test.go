@@ -357,13 +357,31 @@ func TestURL(t *testing.T) {
 	require.NoError(t, runURL(e.ctx, api.session()))
 	assert.Equal(t, "URL: https://dev.sprites.app\nAuth: sprite\n", e.out.String())
 	assert.Contains(t, e.errOut.String(), "only signed-in admins of the sprite's organization")
+	// The org may have come from --org or FLY_ORG, so the commands name it.
+	assert.Contains(t, e.errOut.String(), "fly sprites config update dev --org acme --private-access org_users")
+	assert.Contains(t, e.errOut.String(), "fly sprites config update dev --org acme --url-auth public")
+
+	// A token from the environment decides the org, so there is none to name.
+	e = newEnv(t, newURL(), "dev")
+	require.NoError(t, runURL(e.ctx, tokenSession(api)))
 	assert.Contains(t, e.errOut.String(), "fly sprites config update dev --url-auth public")
+	assert.NotContains(t, e.errOut.String(), "--org")
 
 	api.sprites["dev"].info["url_settings"] = map[string]any{"auth": "sprite", "private_access": "org_users"}
 
 	e = newEnv(t, newURL(), "dev")
 	require.NoError(t, runURL(e.ctx, api.session()))
 	assert.Contains(t, e.errOut.String(), "only signed-in members of the sprite's organization")
+	assert.NotContains(t, e.errOut.String(), "--private-access")
+	assert.Contains(t, e.errOut.String(), "--url-auth public")
+
+	// A setting this flyctl doesn't know is shown as is, not as admins.
+	api.sprites["dev"].info["url_settings"] = map[string]any{"auth": "sprite", "private_access": "something_new"}
+
+	e = newEnv(t, newURL(), "dev")
+	require.NoError(t, runURL(e.ctx, api.session()))
+	assert.Contains(t, e.errOut.String(), "This URL is private (private-access: something_new).")
+	assert.NotContains(t, e.errOut.String(), "admins")
 
 	api.sprites["dev"].info["url_settings"] = map[string]any{"auth": "public"}
 
