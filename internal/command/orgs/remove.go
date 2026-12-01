@@ -10,6 +10,7 @@ import (
 	"github.com/superfly/flyctl/iostreams"
 
 	"github.com/superfly/flyctl/internal/command"
+	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flyutil"
 )
 
@@ -33,6 +34,7 @@ organization's offboarding checklist.`
 		command.RequireSession)
 
 	cmd.Args = cobra.MaximumNArgs(2)
+	flag.Add(cmd, flag.YesNoop())
 
 	return cmd
 }

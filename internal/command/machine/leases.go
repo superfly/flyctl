@@ -98,6 +98,7 @@ Check leases first with ` + "`fly machine leases view`" + `.`
 		flag.App(),
 		flag.AppConfig(),
 		selectFlag,
+		flag.YesNoop(),
 	)
 
 	return cmd

@@ -135,6 +135,7 @@ when there is more than one choice.
 
 	flag.Add(cmd,
 		flag.App(),
+		flag.YesNoop(),
 		flag.StringArray{
 			Name:        "config",
 			Description: "Path to the MCP client configuration file (can be specified multiple times)",
