@@ -253,9 +253,7 @@ func (c *Client) billingRequest(ctx context.Context, method, path string, in any
 		reqBody = &buf
 	}
 
-	if method != http.MethodGet {
-		ctx = fly.WithoutHTTPRetries(ctx)
-	}
+	ctx = fly.WithoutHTTPRetries(ctx)
 
 	req, err := http.NewRequestWithContext(ctx, method, c.billingBaseUrl.String()+path, reqBody)
 	if err != nil {

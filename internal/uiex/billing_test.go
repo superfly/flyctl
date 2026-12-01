@@ -157,7 +157,7 @@ func TestBillingCapsRetryAfter(t *testing.T) {
 	assert.Equal(t, time.Hour, billingErr.RetryAfter)
 }
 
-func TestBillingWritesAreSentOnce(t *testing.T) {
+func TestBillingRequestsAreSentOnce(t *testing.T) {
 	requests := map[string]int{}
 	ctx, client := newBillingTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		requests[r.Method+" "+r.URL.Path]++
@@ -173,14 +173,20 @@ func TestBillingWritesAreSentOnce(t *testing.T) {
 	require.Error(t, err)
 	_, err = client.GetBillingSummary(ctx, "acme")
 	require.Error(t, err)
+	_, err = client.GetUpcomingInvoice(ctx, "acme")
+	require.Error(t, err)
+	_, err = client.GetSpendAlert(ctx, "acme")
+	require.Error(t, err)
 
 	assert.Equal(t, map[string]int{
 		"PUT /api/v1/organizations/acme/billing/spend_alert":       1,
 		"DELETE /api/v1/organizations/acme/billing/spend_alert":    1,
 		"POST /api/v1/organizations/acme/billing/credit_checkouts": 1,
 		"POST /api/v1/mpp/credits":                                 1,
-		"GET /api/v1/organizations/acme/billing":                   4,
-	}, requests, "only reads are retried")
+		"GET /api/v1/organizations/acme/billing":                   1,
+		"GET /api/v1/organizations/acme/billing/upcoming_invoice":  1,
+		"GET /api/v1/organizations/acme/billing/spend_alert":       1,
+	}, requests, "a 503 is sent once, not retried")
 }
 
 func TestBillingCreditWithoutAGrantedAmount(t *testing.T) {
