@@ -39,9 +39,9 @@ type Options struct {
 	// TokenMode makes the agent build tunnels by authenticating to
 	// TokenGateway with the session's macaroons instead of registering
 	// peers through the API. It's the local config's say: the
-	// wireguard-token-mode feature flag, evaluated for the user each time a
-	// tunnel is built, can turn token mode on for a user whose local config
-	// has it off (see server.tokenModeFor).
+	// wireguard-token-mode feature flag, evaluated for the organization each
+	// time a tunnel is built, can turn token mode on for an org whose local
+	// config has it off (see server.tokenModeFor).
 	TokenMode    bool
 	TokenGateway string
 }
@@ -167,9 +167,9 @@ type server struct {
 	cancelTokenMonitoring func()
 	syncTokens            func() error
 
-	// tokenModeFlag evaluates the wireguard-token-mode feature flag for a
-	// user; nil selects evaluateTokenModeFlag. Tests inject a stub.
-	tokenModeFlag func(ctx context.Context, userID int) (bool, error)
+	// tokenModeFlag evaluates the wireguard-token-mode feature flag for an
+	// organization; nil selects evaluateTokenModeFlag. Tests inject a stub.
+	tokenModeFlag func(ctx context.Context, orgID int) (bool, error)
 	flagClients   flagClients
 
 	peerValidation   peerValidationSchedule
@@ -291,7 +291,7 @@ func (s *server) buildTunnel(ctx context.Context, org *fly.Organization, reestab
 	websocketsOnly := env.IsCI() || os.Getenv("WSWG") != "" || s.ConfigWebsockets
 
 	var transport string
-	if s.tokenModeFor(ctx, client, sessionToks) {
+	if s.tokenModeFor(ctx, org, sessionToks) {
 		transport = "token"
 
 		if tunnel, err = s.buildTokenTunnel(ctx, org, network, sessionToks, !websocketsOnly); err != nil {
