@@ -74,7 +74,7 @@ func TestRolesRefusedOnV1(t *testing.T) {
 }
 
 func TestListsJSONRequireClusterBeforePicker(t *testing.T) {
-	for name, run := range map[string]func(context.Context) error{"roles list": runRolesList, "roles members": runRolesMembers, "users list": runUsersList} {
+	for name, run := range map[string]func(context.Context) error{"roles list": runRolesList, "roles members": runRolesMembers, "users list": runUsersList, "users set-databases": runUsersSetDatabases} {
 		t.Run(name, func(t *testing.T) {
 			io, _, stdout, _ := iostreams.Test()
 			io.SetStdinTTY(true)
@@ -84,6 +84,40 @@ func TestListsJSONRequireClusterBeforePicker(t *testing.T) {
 			ctx = flagctx.NewContext(ctx, pflag.NewFlagSet("test", pflag.ContinueOnError))
 			// No client context: a cluster lookup or picker would panic.
 			require.EqualError(t, run(ctx), "CLUSTER_ID must be specified when using --json")
+			require.Empty(t, stdout.String())
+		})
+	}
+}
+
+func TestRunUsersSetDatabasesJSONRequiresEveryInputBeforeLookup(t *testing.T) {
+	for name, tc := range map[string]struct {
+		args    []string
+		wantErr string
+	}{
+		"no username": {
+			args:    []string{"mpg-1", "--all-databases"},
+			wantErr: "username must be specified with --username flag when using --json",
+		},
+		"no databases": {
+			args:    []string{"mpg-1", "-u", "analyst", "--yes"},
+			wantErr: "--database or --all-databases must be specified when using --json",
+		},
+		"limiting without yes": {
+			args:    []string{"mpg-1", "-u", "analyst", "-d", "app1"},
+			wantErr: "--yes flag must be specified with --database when using --json",
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cmd := newUsersSetDatabases()
+			require.NoError(t, cmd.Flags().Parse(tc.args))
+			io, _, stdout, _ := iostreams.Test()
+			io.SetStdinTTY(true)
+			io.SetStdoutTTY(true)
+			ctx := iostreams.NewContext(context.Background(), io)
+			ctx = config.NewContext(ctx, &config.Config{JSONOutput: true})
+			ctx = flagctx.NewContext(ctx, cmd.Flags())
+			// No client context: a cluster lookup or picker would panic.
+			require.EqualError(t, runUsersSetDatabases(ctx), tc.wantErr)
 			require.Empty(t, stdout.String())
 		})
 	}

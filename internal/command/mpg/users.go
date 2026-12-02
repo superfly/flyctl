@@ -240,6 +240,12 @@ func newUsersSetDatabases() *cobra.Command {
 
 func runUsersSetDatabases(ctx context.Context) error {
 	clusterID := flag.FirstArg(ctx)
+	if config.FromContext(ctx).JSONOutput {
+		// Prompts write to stdout, so with --json nothing may be asked.
+		if err := setDatabasesJSONArgsError(ctx, clusterID); err != nil {
+			return err
+		}
+	}
 	cluster, _, err := ClusterFromArgOrSelect(ctx, clusterID, "")
 	if err != nil {
 		return err
@@ -250,6 +256,23 @@ func runUsersSetDatabases(ctx context.Context) error {
 	}
 
 	return cmdv2.RunUsersSetDatabases(ctx, cluster.Id)
+}
+
+// setDatabasesJSONArgsError refuses a --json run that would have to ask for
+// anything: the cluster, the user, the databases or the confirmation.
+func setDatabasesJSONArgsError(ctx context.Context, clusterID string) error {
+	switch {
+	case clusterID == "":
+		return prompt.NonInteractiveError("CLUSTER_ID must be specified when using --json")
+	case flag.GetString(ctx, "username") == "":
+		return prompt.NonInteractiveError("username must be specified with --username flag when using --json")
+	case len(flag.GetStringArray(ctx, "database")) == 0 && !flag.GetBool(ctx, "all-databases"):
+		return prompt.NonInteractiveError("--database or --all-databases must be specified when using --json")
+	case len(flag.GetStringArray(ctx, "database")) > 0 && !flag.GetYes(ctx):
+		return prompt.NonInteractiveError("--yes flag must be specified with --database when using --json")
+	}
+
+	return nil
 }
 
 func newUsersDelete() *cobra.Command {
