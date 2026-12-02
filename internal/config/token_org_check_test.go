@@ -7,6 +7,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -17,6 +19,9 @@ import (
 	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/logger"
+	"github.com/superfly/macaroon"
+	"github.com/superfly/macaroon/flyio"
+	"github.com/superfly/macaroon/tp"
 )
 
 func noJitter(d time.Duration) time.Duration { return d }
@@ -359,6 +364,130 @@ func TestRefreshTokensAtStartup(t *testing.T) {
 	require.True(t, orgCheck.due(time.Now(), []string{"fo1_user"}), "a dropped result is checked again")
 	require.True(t, orgCheck.dischargeFailing)
 }
+
+func TestRefreshTokensAtStartupReplacesDischargeBeforeFirstTick(t *testing.T) {
+	ctx := logger.NewContext(t.Context(), logger.New(io.Discard, logger.Debug, false))
+	var discharges int
+	thirdParty := fakeThirdParty(t, func(w http.ResponseWriter, r *http.Request, party *tp.TP) {
+		discharges++
+		validFor := 45 * time.Second
+		if discharges > 1 {
+			validFor = 10 * time.Minute
+		}
+		party.RespondDischarge(w, r, &macaroon.ValidityWindow{
+			NotBefore: time.Now().Add(-time.Second).Unix(),
+			NotAfter:  time.Now().Add(validFor).Unix(),
+		})
+	})
+	serverURL, err := url.Parse(thirdParty.Location)
+	require.NoError(t, err)
+	thirdParty.Location = flyio.LocationAuthentication
+
+	transport := http.DefaultTransport
+	http.DefaultTransport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		clone := req.Clone(req.Context())
+		clone.URL.Scheme = serverURL.Scheme
+		clone.URL.Host = serverURL.Host
+		clone.URL.Path = strings.TrimPrefix(clone.URL.Path, "/aaa/v1")
+
+		return transport.RoundTrip(clone)
+	})
+	t.Cleanup(func() { http.DefaultTransport = transport })
+
+	toks := fakeThirdPartyTokens(t, thirdParty, 1)
+	changed, err := refreshDischargeTokens(ctx, toks, nil, 0)
+	require.NoError(t, err)
+	require.True(t, changed)
+	require.Equal(t, 1, discharges)
+
+	_, err = refreshTokensAtStartup(ctx, &tokenMonitor{disk: toks.Copy()}, toks, nil, defaultTokenRefreshOps, noJitter)
+
+	require.NoError(t, err)
+	require.Equal(t, 2, discharges, "the startup pass left a discharge that expires before the first background refresh")
+	bundle, err := macaroon.Parse(toks.Docker())
+	require.NoError(t, err)
+	var authExpiry time.Time
+	for _, raw := range bundle {
+		token, err := macaroon.Decode(raw)
+		require.NoError(t, err)
+		if token.Location == flyio.LocationAuthentication {
+			authExpiry = token.Expiration()
+		}
+	}
+	require.Greater(t, time.Until(authExpiry), 5*time.Minute, "BuildKit would receive the expiring registry credential")
+}
+
+func TestRefreshDischargeTokensKeepsUsableCredentialOnRenewalFailure(t *testing.T) {
+	ctx := logger.NewContext(t.Context(), logger.New(io.Discard, logger.Debug, false))
+	failing := false
+	thirdParty := fakeThirdParty(t, func(w http.ResponseWriter, r *http.Request, party *tp.TP) {
+		if failing {
+			http.Error(w, "unavailable", http.StatusServiceUnavailable)
+
+			return
+		}
+		party.RespondDischarge(w, r, &macaroon.ValidityWindow{
+			NotBefore: time.Now().Add(-time.Second).Unix(),
+			NotAfter:  time.Now().Add(45 * time.Second).Unix(),
+		})
+	})
+	serverURL, err := url.Parse(thirdParty.Location)
+	require.NoError(t, err)
+	thirdParty.Location = flyio.LocationAuthentication
+
+	transport := http.DefaultTransport
+	http.DefaultTransport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		clone := req.Clone(req.Context())
+		clone.URL.Scheme = serverURL.Scheme
+		clone.URL.Host = serverURL.Host
+		clone.URL.Path = strings.TrimPrefix(clone.URL.Path, "/aaa/v1")
+
+		return transport.RoundTrip(clone)
+	})
+	t.Cleanup(func() { http.DefaultTransport = transport })
+
+	toks := fakeThirdPartyTokens(t, thirdParty, 1)
+	changed, err := refreshDischargeTokens(ctx, toks, nil, 0)
+	require.NoError(t, err)
+	require.True(t, changed)
+	original := toks.Docker()
+
+	failing = true
+	changed, err = refreshDischargeTokens(ctx, toks, nil, 2*time.Minute)
+	require.Error(t, err)
+	require.Equal(t, original, toks.Docker(), "failed speculative renewal discarded a usable registry credential")
+	require.False(t, changed)
+
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	changed, err = refreshDischargeTokens(canceled, toks, nil, 2*time.Minute)
+	require.ErrorIs(t, err, context.Canceled)
+	require.False(t, changed)
+	require.Equal(t, original, toks.Docker(), "cancellation discarded a usable registry credential")
+
+	var permission string
+	for _, encoded := range toks.GetMacaroonTokens() {
+		raw, parseErr := macaroon.Parse(encoded)
+		require.NoError(t, parseErr)
+		token, decodeErr := macaroon.Decode(raw[0])
+		require.NoError(t, decodeErr)
+		if token.Location == flyio.LocationPermission {
+			permission = encoded
+		}
+	}
+	require.NotEmpty(t, permission)
+	withoutDischarge := tokens.Parse(permission)
+	preserveUsableDischarges(toks, withoutDischarge, time.Now().Add(time.Minute))
+	require.Equal(t, permission, withoutDischarge.Docker(), "an expired discharge was restored")
+
+	malformed := tokens.Parse("fm2_invalid")
+	preserveUsableDischarges(toks, malformed, time.Now())
+	require.Equal(t, "fm2_invalid", malformed.Docker(), "invalid credentials gained a discharge")
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
 
 func TestEnsureOrgToken(t *testing.T) {
 	ctx := logger.NewContext(t.Context(), logger.New(io.Discard, logger.Debug, false))
