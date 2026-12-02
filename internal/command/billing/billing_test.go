@@ -205,7 +205,7 @@ func TestOverviewOutOfCredit(t *testing.T) {
 	h.orgs = []orgState{{Status: "PREPAID_CREDITS_EXHAUSTED"}}
 	r = h.run(t, runOverview, "", "--org", "acme")
 	require.NoError(t, r.err)
-	assert.Contains(t, r.stdout, "Buy credit to start again: fly billing credits buy 10 -o acme\n")
+	assert.Contains(t, r.stdout, "Buy credit to start again: fly billing credits buy 25 -o acme\n", "Checkout takes 25 or more")
 
 	h.orgs = []orgState{{Status: "PREPAID_CREDITS_EXHAUSTED", Role: "member"}}
 	r = h.run(t, runOverview, "", "--org", "acme")

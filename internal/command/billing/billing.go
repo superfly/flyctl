@@ -177,9 +177,9 @@ func printOverview(w io.Writer, org *organization, summary *uiex.BillingSummary)
 
 	switch {
 	case outOfPrepaidCredit(org.BillingStatus):
-		next := "fly billing credits buy 10 -o " + org.RawSlug
+		next := "fly billing credits buy 25 -o " + org.RawSlug
 		if summary == nil || !summary.Purchase.Checkout || org.ViewerRole != "admin" {
-			next += " --pay-with link"
+			next = "fly billing credits buy 10 -o " + org.RawSlug + " --pay-with link"
 		}
 		fmt.Fprintln(w, "Buy credit to start again: "+next)
 	case org.BillingStatus == gql.BillingStatusCreditsExhausted:
