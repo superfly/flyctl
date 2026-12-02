@@ -195,7 +195,7 @@ func TestUsageByApp(t *testing.T) {
 	assert.Contains(t, r.stderr, "Loading cost data…")
 	assert.JSONEq(t, `{
 		"organization": "acme", "from": "2026-11-01", "to": "2026-11-30",
-		"apps": [{"app":"web","total_cents":610},{"app":"worker","total_cents":288}],
+		"apps": [{"organization":"acme","app":"web","total_cents":610},{"organization":"acme","app":"worker","total_cents":288}],
 		"sprites_cents": 0,
 		"not_in_app_cents": 60,
 		"total_cents": 959
@@ -227,8 +227,8 @@ func TestUsageBySprite(t *testing.T) {
 	assert.JSONEq(t, `{
 		"organization": "acme", "from": "2026-11-01", "to": "2026-11-30",
 		"sprites": [
-			{"sprite":"ci","cpu_cents":210,"ram_cents":0,"storage_cents":0,"total_cents":210},
-			{"sprite":"dev","cpu_cents":120,"ram_cents":30,"storage_cents":0,"total_cents":150}
+			{"organization":"acme","sprite":"ci","cpu_cents":210,"ram_cents":0,"storage_cents":0,"total_cents":210},
+			{"organization":"acme","sprite":"dev","cpu_cents":120,"ram_cents":30,"storage_cents":0,"total_cents":150}
 		],
 		"shared_cents": 0,
 		"total_cents": 360

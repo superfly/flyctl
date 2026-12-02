@@ -115,7 +115,7 @@ type UsageLines[T any] struct {
 
 type BillingUsage struct {
 	UsageLines[BillingUsageLine]
-	TotalCents float64 `json:"total_cents"`
+	UsageCents float64 `json:"usage_cents"`
 }
 
 func (c *Client) GetBillingSummary(ctx context.Context, orgSlug string) (*BillingSummary, error) {

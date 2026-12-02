@@ -100,8 +100,8 @@ func TestUsageBySpriteColumnsJSON(t *testing.T) {
 	assert.JSONEq(t, `{
 		"organization": "acme", "from": "2026-12-02", "to": "2026-12-02",
 		"sprites": [
-			{"sprite": "dev", "cpu_cents": 120, "ram_cents": 30, "storage_cents": 4, "total_cents": 155},
-			{"sprite": "dt-sprite-cost", "cpu_cents": 5, "ram_cents": 1, "storage_cents": 0, "total_cents": 6}
+			{"organization": "acme", "sprite": "dev", "cpu_cents": 120, "ram_cents": 30, "storage_cents": 4, "total_cents": 155},
+			{"organization": "acme", "sprite": "dt-sprite-cost", "cpu_cents": 5, "ram_cents": 1, "storage_cents": 0, "total_cents": 6}
 		],
 		"shared_cents": 13,
 		"total_cents": 174
@@ -119,7 +119,7 @@ func TestUsageBySpriteJSONLines(t *testing.T) {
 	require.NoError(t, r.err)
 	assert.JSONEq(t, `{
 		"organization": "acme", "from": "2026-12-02", "to": "2026-12-02",
-		"sprites": [{"sprite": "dt-sprite-cost", "cpu_cents": 5, "ram_cents": 0, "storage_cents": 0, "total_cents": 5}],
+		"sprites": [{"organization": "acme", "sprite": "dt-sprite-cost", "cpu_cents": 5, "ram_cents": 0, "storage_cents": 0, "total_cents": 5}],
 		"shared_cents": 1,
 		"total_cents": 5,
 		"usage": [
@@ -186,7 +186,7 @@ func TestUsageByAppRowsJSON(t *testing.T) {
 	require.NoError(t, r.err)
 	assert.JSONEq(t, `{
 		"organization": "acme", "from": "2026-12-02", "to": "2026-12-02",
-		"apps": [{"app": "web", "total_cents": 109}, {"app": "api", "total_cents": 56}],
+		"apps": [{"organization": "acme", "app": "web", "total_cents": 109}, {"organization": "acme", "app": "api", "total_cents": 56}],
 		"sprites_cents": 9,
 		"not_in_app_cents": 200,
 		"total_cents": 374
@@ -204,7 +204,7 @@ func TestUsageByAppJSONLines(t *testing.T) {
 	require.NoError(t, r.err)
 	assert.JSONEq(t, `{
 		"organization": "acme", "from": "2026-12-02", "to": "2026-12-02",
-		"apps": [{"app": "web", "total_cents": 2}],
+		"apps": [{"organization": "acme", "app": "web", "total_cents": 2}],
 		"sprites_cents": 5,
 		"not_in_app_cents": 0,
 		"total_cents": 7,
@@ -228,4 +228,69 @@ func TestUsageByAppHidesZeroRows(t *testing.T) {
  Total │ $1.65
 
 `, trimLines(r.stdout))
+}
+
+func linkedLine(org string, line uiex.BillingUsageLine) uiex.BillingUsageLine {
+	line.Organization = &org
+	return line
+}
+
+func TestUsageByAppSplitsLinkedOrgApps(t *testing.T) {
+	h := usageHarness(t, "app",
+		appLine("web", "Machines", 300),
+		linkedLine("acme-child", appLine("web", "Machines", 120)),
+	)
+
+	r := h.run(t, runUsage, "usage", append(dec2, "--by", "app")...)
+	require.NoError(t, r.err)
+	assert.Equal(t, `Period: Dec 2 to Dec 2, 2026 (costs before credits)
+ APP              │ AMOUNT
+ web              │ $3.00
+ web (acme-child) │ $1.20
+ Total            │ $4.20
+
+`, trimLines(r.stdout))
+
+	r = h.run(t, runUsage, "usage", append(dec2, "--by", "app", "--json")...)
+	require.NoError(t, r.err)
+	assert.JSONEq(t, `[
+		{"organization": "acme", "app": "web", "total_cents": 300},
+		{"organization": "acme-child", "app": "web", "total_cents": 120}
+	]`, mustJSON(t, decode(t, r.stdout)["apps"]))
+}
+
+func TestUsageBySpriteSplitsLinkedOrgSprites(t *testing.T) {
+	h := usageHarness(t, "sprite",
+		spriteLine("dev", "Sprites: CPU", 300),
+		linkedLine("acme-child", spriteLine("dev", "Sprites: CPU", 120)),
+		linkedLine("acme-child", spriteLine("moonbase/dev", "Sprites: RAM", 50)),
+	)
+
+	r := h.run(t, runUsage, "usage", append(dec2, "--by", "sprite")...)
+	require.NoError(t, r.err)
+	assert.Equal(t, `Period: Dec 2 to Dec 2, 2026 (costs before credits)
+ SPRITE                    │ CPU   │ RAM   │ STORAGE │ TOTAL
+ dev                       │ $3.00 │ $0.00 │ $0.00   │ $3.00
+ dev (acme-child)          │ $1.20 │ $0.00 │ $0.00   │ $1.20
+ moonbase/dev (acme-child) │ $0.00 │ $0.50 │ $0.00   │ $0.50
+ Sprites total             │ $4.20 │ $0.50 │ $0.00   │ $4.70
+
+Other costs: fly billing usage --by app -o acme --from 2026-12-02 --to 2026-12-02
+`, trimLines(r.stdout))
+
+	r = h.run(t, runUsage, "usage", append(dec2, "--by", "sprite", "--json")...)
+	require.NoError(t, r.err)
+	assert.JSONEq(t, `[
+		{"organization": "acme", "sprite": "dev", "cpu_cents": 300, "ram_cents": 0, "storage_cents": 0, "total_cents": 300},
+		{"organization": "acme-child", "sprite": "dev", "cpu_cents": 120, "ram_cents": 0, "storage_cents": 0, "total_cents": 120},
+		{"organization": "acme-child", "sprite": "moonbase/dev", "cpu_cents": 0, "ram_cents": 50, "storage_cents": 0, "total_cents": 50}
+	]`, mustJSON(t, decode(t, r.stdout)["sprites"]))
+}
+
+func mustJSON(t *testing.T, v any) string {
+	t.Helper()
+	out, err := json.Marshal(v)
+	require.NoError(t, err)
+
+	return string(out)
 }

@@ -261,7 +261,7 @@ func TestGetBillingUsage(t *testing.T) {
 			w.Write([]byte(`{"status":"pending","days_ready":1,"days_total":30}`))
 			return
 		}
-		w.Write([]byte(`{"organization":"acme","group_by":"sprite","total_cents":12.9,"usage":[{"organization":"acme","sprite":"dev","product":"Sprites: CPU","quantity":3.2208,"unit":"CPU-hours","cost_cents":12.4},{"organization":"acme","sprite":null,"product":"Sprites Storage Egress","quantity":2,"unit":null,"cost_cents":0.5}]}`))
+		w.Write([]byte(`{"organization":"acme","group_by":"sprite","usage_cents":12.9,"usage":[{"organization":"acme","sprite":"dev","product":"Sprites: CPU","quantity":3.2208,"unit":"CPU-hours","cost_cents":12.4},{"organization":"acme","sprite":null,"product":"Sprites Storage Egress","quantity":2,"unit":null,"cost_cents":0.5}]}`))
 	})
 
 	start := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
@@ -275,7 +275,7 @@ func TestGetBillingUsage(t *testing.T) {
 	usage, wait, err = client.GetBillingUsage(ctx, "acme", start, end, "sprite")
 	require.NoError(t, err)
 	assert.Zero(t, wait)
-	assert.Equal(t, 12.9, usage.TotalCents)
+	assert.Equal(t, 12.9, usage.UsageCents)
 
 	str := func(s string) *string { return &s }
 	num := func(f float64) *float64 { return &f }

@@ -100,8 +100,9 @@ func runUsageByProduct(ctx context.Context) error {
 }
 
 type appCost struct {
-	App        string `json:"app"`
-	TotalCents int    `json:"total_cents"`
+	Organization string `json:"organization"`
+	App          string `json:"app"`
+	TotalCents   int    `json:"total_cents"`
 }
 
 type appUsageLine struct {
@@ -125,6 +126,7 @@ type usageByApp struct {
 }
 
 type spriteCost struct {
+	Organization string `json:"organization"`
 	Sprite       string `json:"sprite"`
 	CPUCents     int    `json:"cpu_cents"`
 	RAMCents     int    `json:"ram_cents"`
@@ -211,14 +213,32 @@ func runUsageByCost(ctx context.Context, by string) error {
 	return showAppCosts(ctx, org.RawSlug, from, to, usage.Lines)
 }
 
+type usageRow struct{ org, name string }
+
+func newUsageRow(org string, line uiex.BillingUsageLine, name string) usageRow {
+	if line.Organization != nil && *line.Organization != "" {
+		org = *line.Organization
+	}
+
+	return usageRow{org, name}
+}
+
+func rowLabel(org, rowOrg, name string) string {
+	if rowOrg == org {
+		return name
+	}
+
+	return fmt.Sprintf("%s (%s)", name, rowOrg)
+}
+
 func showAppCosts(ctx context.Context, org string, from, to time.Time, lines []uiex.BillingUsageLine) error {
-	byApp := map[string]float64{}
+	byApp := map[usageRow]float64{}
 	var sprites, notInApp, total float64
 	out := usageByApp{UsageLines: uiex.UsageLines[appUsageLine]{Lines: []appUsageLine{}}}
 	for _, line := range lines {
 		switch {
 		case line.App != nil && *line.App != "":
-			byApp[*line.App] += line.CostCents
+			byApp[newUsageRow(org, line, *line.App)] += line.CostCents
 		case strings.HasPrefix(line.Product, "Sprites:") || strings.HasPrefix(line.Product, "Sprites "):
 			sprites += line.CostCents
 		default:
@@ -235,9 +255,9 @@ func showAppCosts(ctx context.Context, org string, from, to time.Time, lines []u
 	out.SpritesCents = cents(sprites)
 	out.NotInAppCents = cents(notInApp)
 	out.TotalCents = cents(total)
-	for name, amount := range byApp {
+	for row, amount := range byApp {
 		if c := cents(amount); c != 0 {
-			out.Apps = append(out.Apps, appCost{App: name, TotalCents: c})
+			out.Apps = append(out.Apps, appCost{Organization: row.org, App: row.name, TotalCents: c})
 		}
 	}
 	sort.Slice(out.Apps, func(i, j int) bool {
@@ -245,8 +265,11 @@ func showAppCosts(ctx context.Context, org string, from, to time.Time, lines []u
 		if a.TotalCents != b.TotalCents {
 			return a.TotalCents > b.TotalCents
 		}
+		if a.App != b.App {
+			return a.App < b.App
+		}
 
-		return a.App < b.App
+		return a.Organization < b.Organization
 	})
 
 	io := iostreams.FromContext(ctx)
@@ -256,7 +279,7 @@ func showAppCosts(ctx context.Context, org string, from, to time.Time, lines []u
 
 	rows := make([][]string, 0, len(out.Apps)+3)
 	for _, app := range out.Apps {
-		rows = append(rows, []string{app.App, money(app.TotalCents)})
+		rows = append(rows, []string{rowLabel(org, app.Organization, app.App), money(app.TotalCents)})
 	}
 	if out.SpritesCents != 0 {
 		rows = append(rows, []string{"Sprites", money(out.SpritesCents)})
@@ -286,8 +309,9 @@ func (s *spriteSums) add(line uiex.BillingUsageLine) {
 	s.total += line.CostCents
 }
 
-func (s spriteSums) cost(sprite string) spriteCost {
+func (s spriteSums) cost(org, sprite string) spriteCost {
 	return spriteCost{
+		Organization: org,
 		Sprite:       sprite,
 		CPUCents:     cents(s.cpu),
 		RAMCents:     cents(s.ram),
@@ -296,12 +320,12 @@ func (s spriteSums) cost(sprite string) spriteCost {
 	}
 }
 
-func (c spriteCost) row() []string {
-	return []string{c.Sprite, money(c.CPUCents), money(c.RAMCents), money(c.StorageCents), money(c.TotalCents)}
+func (c spriteCost) row(name string) []string {
+	return []string{name, money(c.CPUCents), money(c.RAMCents), money(c.StorageCents), money(c.TotalCents)}
 }
 
 func showSpriteCosts(ctx context.Context, org string, from, to time.Time, lines []uiex.BillingUsageLine) error {
-	bySprite := map[string]*spriteSums{}
+	bySprite := map[usageRow]*spriteSums{}
 	var shared, all spriteSums
 	out := usageBySprite{UsageLines: uiex.UsageLines[spriteUsageLine]{Lines: []spriteUsageLine{}}}
 	for _, line := range lines {
@@ -309,10 +333,11 @@ func showSpriteCosts(ctx context.Context, org string, from, to time.Time, lines 
 		case sprite == nil:
 			shared.add(line)
 		case *sprite != "":
-			if bySprite[*sprite] == nil {
-				bySprite[*sprite] = &spriteSums{}
+			row := newUsageRow(org, line, *sprite)
+			if bySprite[row] == nil {
+				bySprite[row] = &spriteSums{}
 			}
-			bySprite[*sprite].add(line)
+			bySprite[row].add(line)
 		default:
 			continue
 		}
@@ -326,8 +351,8 @@ func showSpriteCosts(ctx context.Context, org string, from, to time.Time, lines 
 	out.Sprites = []spriteCost{}
 	out.SharedCents = cents(shared.total)
 	out.TotalCents = cents(all.total)
-	for name, sums := range bySprite {
-		if c := sums.cost(name); c.TotalCents != 0 {
+	for row, sums := range bySprite {
+		if c := sums.cost(row.org, row.name); c.TotalCents != 0 {
 			out.Sprites = append(out.Sprites, c)
 		}
 	}
@@ -336,8 +361,11 @@ func showSpriteCosts(ctx context.Context, org string, from, to time.Time, lines 
 		if a.TotalCents != b.TotalCents {
 			return a.TotalCents > b.TotalCents
 		}
+		if a.Sprite != b.Sprite {
+			return a.Sprite < b.Sprite
+		}
 
-		return a.Sprite < b.Sprite
+		return a.Organization < b.Organization
 	})
 
 	io := iostreams.FromContext(ctx)
@@ -347,12 +375,12 @@ func showSpriteCosts(ctx context.Context, org string, from, to time.Time, lines 
 
 	rows := make([][]string, 0, len(out.Sprites)+2)
 	for _, sprite := range out.Sprites {
-		rows = append(rows, sprite.row())
+		rows = append(rows, sprite.row(rowLabel(org, sprite.Organization, sprite.Sprite)))
 	}
 	if out.SharedCents != 0 {
-		rows = append(rows, shared.cost("Shared").row())
+		rows = append(rows, shared.cost(org, "Shared").row("Shared"))
 	}
-	rows = append(rows, all.cost("Sprites total").row())
+	rows = append(rows, all.cost(org, "Sprites total").row("Sprites total"))
 
 	fmt.Fprintf(io.Out, "Period: %s to %s (costs before credits)\n", from.Format("Jan 2"), date(to))
 	if err := render.Table(io.Out, "", rows, "Sprite", "CPU", "RAM", "Storage", "Total"); err != nil {
