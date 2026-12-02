@@ -6,6 +6,7 @@ import (
 	"os"
 	"runtime"
 	"slices"
+	"strings"
 	"time"
 
 	surveyterminal "github.com/AlecAivazis/survey/v2/terminal"
@@ -76,6 +77,7 @@ func stdArgsSSH(cmd *cobra.Command) {
 		flag.Bool{
 			Name:        "pty",
 			Description: "Allocate a pseudo-terminal (default: on when no command is provided)",
+			Aliases:     []string{"tty"},
 		},
 		flag.String{
 			Name:        "user",
@@ -91,7 +93,9 @@ func quiet(ctx context.Context) bool {
 	return flag.GetBool(ctx, "quiet")
 }
 
-func lookupAddressAndContainer(ctx context.Context, cli *agent.Client, dialer agent.Dialer, app *flaps.App, console bool) (addr string, container string, err error) {
+func lookupAddressAndContainer(ctx context.Context, cli interface {
+	WaitForDNS(context.Context, agent.Dialer, string, string, string) error
+}, dialer agent.Dialer, app *flaps.App, console bool) (addr string, container string, err error) {
 	selectedMachine, err := selectMachine(ctx, app)
 	if err != nil {
 		return "", "", err
@@ -116,7 +120,7 @@ func lookupAddressAndContainer(ctx context.Context, cli *agent.Client, dialer ag
 
 	// wait for the addr to be resolved in dns unless it's an ip address
 	if !ip.IsV6(addr) {
-		if err := cli.WaitForDNS(ctx, dialer, app.Organization.Slug, addr, ""); err != nil {
+		if err := cli.WaitForDNS(ctx, dialer, app.Organization.Slug, addr, flapsutil.NetworkName(app)); err != nil {
 			captureError(ctx, err, app)
 
 			return "", "", tracing.WithWorkflowErrorCode(errors.Wrapf(err, "host unavailable at %s", addr), tracing.WorkflowErrorSSHDNS)
@@ -128,8 +132,19 @@ func lookupAddressAndContainer(ctx context.Context, cli *agent.Client, dialer ag
 
 func newConsole() *cobra.Command {
 	const (
-		long  = `Connect to a running instance of the current app.`
-		short = long
+		short = `Open a shell or run a command on a Machine over SSH`
+		long  = `Open an interactive shell on one of the app's started Machines, or run a
+single command with ` + "`--command`" + `. A shell gets a pseudo-terminal, also when
+the command is just sh or bash; any other command does not unless you pass
+` + "`--pty`" + `. You connect as root unless you set ` + "`--user`" + `.
+
+By default the first started Machine is used (filtered by ` + "`--region`" + `
+or ` + "`--process-group`" + ` if set). Pick one with ` + "`--machine`" + `, or choose
+from a list with ` + "`--select`" + `. On a Machine with several containers,
+the first is used unless you pass ` + "`--container`" + ` or ` + "`--select`" + `.
+To connect to another address, pass it as the argument or with
+` + "`--address`" + `. A started Machine is still selected first, so the app
+needs one, and the container comes from that Machine.`
 		usage = "console"
 	)
 
@@ -387,6 +402,10 @@ func selectMachine(ctx context.Context, app *flaps.App) (machine *fly.Machine, e
 
 		if len(namesWithRegion) > 1 {
 			if err = prompt.Select(ctx, &selected, "Select VM:", "", namesWithRegion...); err != nil {
+				if prompt.IsNonInteractive(err) {
+					err = prompt.NonInteractiveError("--select needs a terminal to pick a machine: pass --machine <id> instead (fly machine list shows IDs)")
+				}
+
 				return nil, fmt.Errorf("selecting VM: %w", workflowPromptError(err, tracing.WorkflowErrorSSHMachinePrompt))
 			}
 		} else if len(machines) == 1 {
@@ -494,6 +513,10 @@ func selectContainer(ctx context.Context, machine *fly.Machine) (container strin
 			if len(availableContainers) > 1 {
 				if flag.GetBool(ctx, "select") {
 					if err = prompt.Select(ctx, &selected, "Select container:", "", availableContainers...); err != nil {
+						if prompt.IsNonInteractive(err) {
+							err = prompt.NonInteractiveError(fmt.Sprintf("--select needs a terminal to pick a container: pass --container <name> instead (machine %s has %s)", machine.ID, strings.Join(availableContainers, ", ")))
+						}
+
 						return "", fmt.Errorf("selecting container: %w", workflowPromptError(err, tracing.WorkflowErrorSSHContainerPrompt))
 					}
 				} else {

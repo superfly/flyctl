@@ -1,16 +1,17 @@
 package ssh
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"io"
 	"math/rand"
 	"net"
 	"net/mail"
 	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/ejcx/sshcert"
@@ -29,9 +30,20 @@ import (
 
 func newIssue() *cobra.Command {
 	const (
-		long = `Issue a new SSH credential. With -agent, populate credential
-into SSH agent. With -hour, set the number of hours (1-72) for credential
-validity.`
+		long = `Issue a short-lived SSH certificate for an organization, so you can reach
+its Machines with your own SSH client over WireGuard. The organization comes
+from ` + "`--org`" + `, ` + "`FLY_ORG`" + ` or the first argument, in that order; otherwise you
+pick one from a list in a terminal. The certificate is valid for 24 hours
+unless you set ` + "`--hours`" + ` (1-72).
+
+With ` + "`--agent`" + `, the key and certificate are added to your running SSH agent
+and nothing is written to disk. Otherwise they are written to a private key
+file and a matching -cert.pub file; pass the path as the second argument,
+after the organization (or as the only argument when ` + "`--org`" + ` or
+` + "`FLY_ORG`" + ` sets the organization), or you are prompted for it. An email
+address in that position is used as a principal instead of a path. Existing files are never
+replaced without ` + "`--overwrite`" + `, and even then only if the key file is one
+flyctl generated.`
 		short = `Issue a new SSH credential`
 		usage = "issue [org] [path]"
 	)
@@ -97,22 +109,27 @@ func runSSHIssue(ctx context.Context) (err error) {
 		emails   string
 		rootname string
 	)
-	switch args := flag.Args(ctx); len(args) {
+	args := flag.Args(ctx)
+	if flag.GetOrg(ctx) == "" && len(args) > 0 {
+		// The first argument named the organization, so drop it. What is
+		// left is [email|path] or [email, path].
+		args = args[1:]
+	}
+
+	switch len(args) {
 	case 0:
 		// neither
 	case 1:
-		// org only
-	case 2:
-		// org+email or org+path
-		if _, err = mail.ParseAddress(args[1]); err == nil {
-			emails = args[1]
+		// email or path
+		if _, err = mail.ParseAddress(args[0]); err == nil {
+			emails = args[0]
 		} else {
-			rootname = args[1]
+			rootname = args[0]
 		}
-	case 3:
-		// org+email+path
-		emails = args[1]
-		rootname = args[2]
+	case 2:
+		// email+path
+		emails = args[0]
+		rootname = args[1]
 	default:
 		return errors.New("Too many positional arguments\n")
 	}
@@ -152,12 +169,12 @@ func runSSHIssue(ctx context.Context) (err error) {
 			return err
 		}
 
-		fmt.Printf("Populated agent with cert:\n%s\n", icert.Certificate)
+		fmt.Fprintf(out, "Populated agent with cert:\n%s\n", icert.Certificate)
 
 		return nil
 	}
 
-	fmt.Printf(`
+	fmt.Fprintf(out, `
 !!!! WARNING: We're now prompting you to save an SSH private key and certificate       !!!!
 !!!! (the private key in "id_whatever" and the certificate in "id_whatever-cert.pub"). !!!!
 !!!! These SSH credentials are time-limited and handling them in files is clunky;      !!!!
@@ -166,41 +183,61 @@ func runSSHIssue(ctx context.Context) (err error) {
 `)
 
 	var (
-		pf *os.File
-		cf *os.File
+		pf      *os.File
+		cf      *os.File
+		existed bool
+		// rejected is why the last path couldn't be used. When flyctl can't
+		// prompt for another path, it is returned instead of the prompt
+		// error, since retrying the same path would never succeed.
+		rejected error
 	)
 
-	for pf == nil && cf == nil {
+	for pf == nil || cf == nil {
 		if rootname == "" {
 			message := "Path to store private key: "
 			if err := prompt.String(ctx, &rootname, message, "", true); err != nil {
+				if rejected != nil && prompt.IsNonInteractive(err) {
+					return &rejectedPathError{reason: rejected, promptErr: err}
+				}
+
 				return err
 			}
-
 		}
 
 		if flag.GetBool(ctx, "dotssh") {
 			rootname = fmt.Sprintf("%s/.ssh/%s", os.Getenv("HOME"), rootname)
 		}
 
-		mode := os.O_WRONLY | os.O_TRUNC | os.O_CREATE
+		// Existing files are only truncated once both are open, so a failure
+		// to open either leaves them as they were.
+		mode := os.O_WRONLY | os.O_CREATE
+		existed = false
 		if !flag.GetBool(ctx, "overwrite") {
 			mode |= os.O_EXCL
 		} else if _, err = os.Stat(rootname); err == nil {
+			existed = true
 			if buf, err := os.ReadFile(rootname); err != nil {
 				fmt.Fprintf(out, "File exists, but we can't read it to make sure it's safe to overwrite: %s\n", err)
+				// The read error already names the path.
+				rejected = fmt.Errorf("file exists, but we can't read it to make sure it's safe to overwrite: %w", err)
+				rootname = ""
 
 				continue
-			} else if !strings.Contains(string(buf), "fly.io" /* BUG(tqbf): do better */) {
+			} else if !isFlyPrivateKey(buf) {
 				fmt.Fprintf(out, "File exists, but isn't a fly.io ed25519 private key\n")
+				rejected = fmt.Errorf("%s exists, but isn't a fly.io ed25519 private key, so it won't be overwritten", rootname)
+				rootname = ""
 
 				continue
 			}
+		} else {
+			mode |= os.O_EXCL
 		}
 
 		pf, err = os.OpenFile(rootname, mode, 0o600)
 		if err != nil {
 			fmt.Fprintf(out, "Can't open private key file: %s\n", err)
+			rejected = fmt.Errorf("can't open private key file: %w", err)
 			rootname = ""
 
 			continue
@@ -209,20 +246,134 @@ func runSSHIssue(ctx context.Context) (err error) {
 		cf, err = os.OpenFile(rootname+"-cert.pub", mode, 0o600)
 		if err != nil {
 			pf.Close()
-			fmt.Fprintf(out, "Can't open certificate file %s: %s", rootname+"-cert.pub", err)
+			pf = nil
+			if !existed {
+				os.Remove(rootname)
+			}
+			fmt.Fprintf(out, "Can't open certificate file %s: %s\n", rootname+"-cert.pub", err)
+			rejected = fmt.Errorf("can't open certificate file: %w", err)
+			rootname = ""
 		}
 	}
 
-	io.WriteString(cf, icert.Certificate)
+	// The open files only reserve the paths. The contents are written to
+	// temporary files and renamed into place, so a failed write never leaves
+	// a truncated key behind.
+	pf.Close()
 	cf.Close()
 
-	buf := MarshalED25519PrivateKey(priv, "fly.io")
-	pf.Write(buf)
-	pf.Close()
+	if err := writeCredential(rootname, MarshalED25519PrivateKey(priv, flyKeyComment), []byte(icert.Certificate)); err != nil {
+		if !existed {
+			os.Remove(rootname)
+			os.Remove(rootname + "-cert.pub")
+		}
 
-	fmt.Printf("Wrote %d-hour SSH credential to %s, %s-cert.pub\n", hours, rootname, rootname)
+		return err
+	}
+
+	fmt.Fprintf(out, "Wrote %d-hour SSH credential to %s, %s-cert.pub\n", hours, rootname, rootname)
 
 	return nil
+}
+
+// rejectedPathError is returned when fly ssh issue rejected a path and can't
+// prompt for another. It reads as the reason the path was rejected, and still
+// matches prompt.IsNonInteractive through the prompt error it wraps.
+type rejectedPathError struct {
+	reason    error
+	promptErr error
+}
+
+func (e *rejectedPathError) Error() string { return e.reason.Error() }
+
+func (e *rejectedPathError) Unwrap() []error { return []error{e.reason, e.promptErr} }
+
+// flyKeyComment marks the private keys that fly ssh issue writes.
+const flyKeyComment = "fly.io"
+
+// isFlyPrivateKey reports whether buf is an unencrypted OpenSSH private key
+// with the comment that fly ssh issue gives the keys it writes.
+func isFlyPrivateKey(buf []byte) bool {
+	block, _ := pem.Decode(buf)
+	if block == nil || block.Type != "OPENSSH PRIVATE KEY" {
+		return false
+	}
+
+	data, ok := bytes.CutPrefix(block.Bytes, []byte("openssh-key-v1\x00"))
+	if !ok {
+		return false
+	}
+
+	var w struct {
+		CipherName   string
+		KdfName      string
+		KdfOpts      string
+		NumKeys      uint32
+		PubKey       []byte
+		PrivKeyBlock []byte
+	}
+	if err := ssh.Unmarshal(data, &w); err != nil || w.CipherName != "none" {
+		return false
+	}
+
+	var pk struct {
+		Check1  uint32
+		Check2  uint32
+		Keytype string
+		Pub     []byte
+		Priv    []byte
+		Comment string
+		Pad     []byte `ssh:"rest"`
+	}
+	if err := ssh.Unmarshal(w.PrivKeyBlock, &pk); err != nil {
+		return false
+	}
+
+	return pk.Keytype == ssh.KeyAlgoED25519 && pk.Comment == flyKeyComment
+}
+
+// writeCredential writes the private key to path and the certificate to
+// path-cert.pub. Both are written to temporary files first, so the existing
+// files stay intact unless both writes succeed.
+func writeCredential(path string, key, cert []byte) error {
+	keyTmp, err := writeTemp(path, key)
+	if err != nil {
+		return fmt.Errorf("can't write private key file: %w", err)
+	}
+	defer os.Remove(keyTmp)
+
+	certTmp, err := writeTemp(path+"-cert.pub", cert)
+	if err != nil {
+		return fmt.Errorf("can't write certificate file: %w", err)
+	}
+	defer os.Remove(certTmp)
+
+	if err := os.Rename(certTmp, path+"-cert.pub"); err != nil {
+		return fmt.Errorf("can't write certificate file: %w", err)
+	}
+
+	if err := os.Rename(keyTmp, path); err != nil {
+		return fmt.Errorf("can't write private key file: %w", err)
+	}
+
+	return nil
+}
+
+// writeTemp is a variable so tests can make writes fail.
+var writeTemp = func(path string, data []byte) (string, error) {
+	f, err := os.CreateTemp(filepath.Dir(path), "."+filepath.Base(path)+".tmp*")
+	if err != nil {
+		return "", err
+	}
+
+	_, err = f.Write(data)
+	if err = errors.Join(err, f.Close()); err != nil {
+		os.Remove(f.Name())
+
+		return "", err
+	}
+
+	return f.Name(), nil
 }
 
 // stolen from `mikesmitty`, thanks, you are a mikesmitty and a scholar

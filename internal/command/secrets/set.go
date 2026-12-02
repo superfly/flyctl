@@ -15,12 +15,27 @@ import (
 	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/requestauth"
 )
 
 func newSet() (cmd *cobra.Command) {
 	const (
-		long  = `Set one or more encrypted secrets for an application`
-		short = long
+		long = `Set one or more encrypted secrets for an app, passed as NAME=VALUE
+arguments. Use NAME=- to read that secret's value from standard input
+(piped input only, up to 64 KiB).
+
+After saving the secrets, the command updates the app's Machines that Fly
+Launch manages (not ones made with ` + "`fly machine run`" + `), each with its current
+configuration and image rather than your local fly.toml, so they pick up the
+new values. Running Machines are restarted and stopped ones stay stopped,
+unless the app's deployed configuration uses the bluegreen strategy, which
+replaces the Machines. With ` + "`--detach`" + `, it doesn't wait for health checks.
+If the app has never been deployed and has no Machines, the secrets are
+saved for the first deploy.
+
+With ` + "`--stage`" + `, the secrets are saved but no Machines are updated; run
+` + "`fly secrets deploy`" + ` or ` + "`fly deploy`" + ` to apply them.`
+		short = "Set one or more encrypted secrets for an app"
 		usage = "set [flags] NAME=VALUE NAME=VALUE ..."
 	)
 
@@ -75,6 +90,7 @@ func runSet(ctx context.Context) (err error) {
 }
 
 func SetSecretsAndDeploy(ctx context.Context, flapsClient flapsutil.FlapsClient, app *flaps.App, secrets map[string]string, args DeploymentArgs) error {
+	ctx = requestauth.WithOrganizations(ctx, uint64(app.Organization.InternalNumericID))
 	if err := tracing.WorkflowPhase(ctx, "update_secrets", func(ctx context.Context) error { return appsecrets.Update(ctx, flapsClient, app.Name, secrets, nil) }); err != nil {
 		return updateError(err)
 	}

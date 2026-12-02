@@ -11,6 +11,8 @@ import (
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/uiexutil"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/superfly/flyctl/iostreams"
 
@@ -22,9 +24,13 @@ import (
 
 func newDestroy() *cobra.Command {
 	const (
-		long = "Delete one or more applications from the Fly platform."
+		long = `Permanently destroy the apps named as arguments. This can't be undone. If an
+app has a Tigris bucket for statics, the bucket is deleted too.
 
-		short = "Permanently destroy one or more apps."
+You're asked to confirm each app, and declining stops the command. Pass
+--yes to skip the prompts; without a terminal, --yes is required.`
+
+		short = "Permanently destroy one or more apps"
 		usage = "destroy <app name(s)>"
 	)
 
@@ -65,10 +71,11 @@ func RunDestroy(ctx context.Context) error {
 			switch confirmed, err := prompt.Confirmf(ctx, "Destroy app %s?", appName); {
 			case err == nil:
 				if !confirmed {
+					trace.SpanFromContext(ctx).SetAttributes(attribute.String("fly.journey.outcome", "declined"))
 					return nil
 				}
 			case prompt.IsNonInteractive(err):
-				return prompt.NonInteractiveError("yes flag must be specified when not running interactively")
+				return prompt.NonInteractiveError("--yes flag must be specified when not running interactively")
 			default:
 				return err
 			}

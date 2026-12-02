@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/appconfig"
+	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/mock"
@@ -37,6 +38,7 @@ func TestMachineStatusCacheDisk(t *testing.T) {
 			ctx = appconfig.WithName(ctx, "test")
 			ctx = flapsutil.NewContextWithClient(ctx, client)
 			ctx = flag.NewContext(ctx, cmd.Flags())
+			ctx = config.NewContext(ctx, &config.Config{})
 			require.NoError(t, runMachineStatus(ctx))
 			if tc.json {
 				var config map[string]json.RawMessage
@@ -80,6 +82,7 @@ func TestMachineStatusRootfsUsage(t *testing.T) {
 			ctx = appconfig.WithName(ctx, "test")
 			ctx = flapsutil.NewContextWithClient(ctx, client)
 			ctx = flag.NewContext(ctx, cmd.Flags())
+			ctx = config.NewContext(ctx, &config.Config{})
 			require.NoError(t, runMachineStatus(ctx))
 			require.Contains(t, out.String(), "RootFS Size")
 			require.Contains(t, out.String(), tc.want)
@@ -88,4 +91,105 @@ func TestMachineStatusRootfsUsage(t *testing.T) {
 			}
 		})
 	}
+}
+
+// FLYCTL-12YB: a machine whose host isn't reporting ok has no config, and a
+// partial config can have no guest.
+func TestMachineStatusWithoutConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		machine       *fly.Machine
+		displayConfig bool
+		warning       string
+		want          []string
+	}{
+		{
+			name:    "no config",
+			machine: &fly.Machine{ID: "abc", HostStatus: "unreachable"},
+			warning: `Machine abc's config isn't available (host status "unreachable")`,
+		},
+		{
+			name:    "no guest",
+			machine: &fly.Machine{ID: "abc", Config: &fly.MachineConfig{}},
+		},
+		{
+			name:    "incomplete config",
+			machine: &fly.Machine{ID: "abc", HostStatus: "unknown", IncompleteConfig: &fly.MachineConfig{Guest: &fly.MachineGuest{CPUKind: "shared", CPUs: 2}}},
+			warning: `Only part of machine abc's config is available (host status "unknown")`,
+			want:    []string{"shared"},
+		},
+		{
+			name:          "display config with no config",
+			machine:       &fly.Machine{ID: "abc", HostStatus: "unreachable"},
+			displayConfig: true,
+			warning:       `Machine abc's config isn't available`,
+		},
+		{
+			name: "check without updated_at and nil event",
+			machine: &fly.Machine{
+				ID: "abc", Config: &fly.MachineConfig{},
+				Checks: []*fly.MachineCheckStatus{{Name: "http", Status: "warning"}},
+				Events: []*fly.MachineEvent{nil, {Type: "start", Status: "started"}},
+			},
+			want: []string{"http", "started"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &mock.FlapsClient{GetFunc: func(context.Context, string, string) (*fly.Machine, error) { return tc.machine, nil }}
+			cmd := newStatus()
+			args := []string{tc.machine.ID}
+			if tc.displayConfig {
+				args = append(args, "--display-config")
+			}
+			require.NoError(t, cmd.Flags().Parse(args))
+			ios, _, out, errOut := iostreams.Test()
+			ctx := iostreams.NewContext(t.Context(), ios)
+			ctx = appconfig.WithName(ctx, "test")
+			ctx = flapsutil.NewContextWithClient(ctx, client)
+			ctx = flag.NewContext(ctx, cmd.Flags())
+			ctx = config.NewContext(ctx, &config.Config{})
+			require.NoError(t, runMachineStatus(ctx))
+			if tc.displayConfig {
+				require.Equal(t, "null\n", out.String())
+			} else {
+				require.Contains(t, out.String(), "Machine ID: abc")
+			}
+			if tc.warning != "" {
+				require.Contains(t, errOut.String(), tc.warning)
+			} else {
+				require.Empty(t, errOut.String())
+			}
+			for _, w := range tc.want {
+				require.Contains(t, out.String(), w)
+			}
+			if tc.name == "incomplete config" {
+				require.Regexp(t, `Memory\s+│\s*\n`, out.String())
+			}
+		})
+	}
+}
+
+func TestMachineStatusJSON(t *testing.T) {
+	m := &fly.Machine{
+		ID: "abc", State: "started", Region: "ord",
+		Config: &fly.MachineConfig{Image: "nginx"},
+		Checks: []*fly.MachineCheckStatus{{Name: "http", Status: "passing"}},
+	}
+	client := &mock.FlapsClient{GetFunc: func(context.Context, string, string) (*fly.Machine, error) { return m, nil }}
+	cmd := newStatus()
+	require.NoError(t, cmd.Flags().Parse([]string{m.ID, "--json"}))
+	ios, _, out, _ := iostreams.Test()
+	ctx := iostreams.NewContext(t.Context(), ios)
+	ctx = appconfig.WithName(ctx, "test")
+	ctx = flapsutil.NewContextWithClient(ctx, client)
+	ctx = flag.NewContext(ctx, cmd.Flags())
+	ctx = config.NewContext(ctx, &config.Config{JSONOutput: true})
+	require.NoError(t, runMachineStatus(ctx))
+
+	var got fly.Machine
+	require.NoError(t, json.Unmarshal(out.Bytes(), &got))
+	require.Equal(t, "abc", got.ID)
+	require.Equal(t, "started", got.State)
+	require.Equal(t, "nginx", got.Config.Image)
+	require.Len(t, got.Checks, 1)
 }

@@ -2,6 +2,7 @@ package consul
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/spf13/cobra"
 	"github.com/superfly/flyctl/internal/appconfig"
@@ -19,7 +20,13 @@ const (
 func newAttach() *cobra.Command {
 	const (
 		short = "Attach Consul cluster to an app"
-		long  = "Attach Consul cluster to an app, and setting the " + consulUrlDefaultVariableName + " secret"
+		long  = `Enable a Fly.io-managed Consul cluster for the app and store its URL in
+the ` + consulUrlDefaultVariableName + ` secret, or in the secret named by ` + "`--variable-name`" + `.
+
+Setting the secret then updates the Machines that Fly Launch manages,
+restarting the running ones, so they pick it up. Other Machines in the app
+aren't updated. If the app has never been deployed and has no Machines, the
+secret is staged for the first deploy instead.`
 		usage = "attach"
 	)
 	cmd := command.New(usage, short, long, runAttach,
@@ -56,7 +63,7 @@ func runAttach(ctx context.Context) error {
 
 	consulPayload, err := apiClient.EnablePostgresConsul(ctx, appName)
 	if err != nil {
-		return nil
+		return fmt.Errorf("failed to enable consul for app %s: %w", appName, err)
 	}
 	secretsToSet := map[string]string{
 		secretName: consulPayload.ConsulURL,

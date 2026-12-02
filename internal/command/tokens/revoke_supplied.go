@@ -25,6 +25,7 @@ Use 'fly auth logout' to revoke the access token saved by 'fly auth login'.
 
 Does not clear local configuration or unset environment variables.`, runRevokeSupplied)
 	cmd.Args = cobra.NoArgs
+	flag.Add(cmd, flag.YesNoop())
 
 	return cmd
 }

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"runtime"
 	"time"
 
 	"github.com/azazeal/pause"
@@ -18,6 +19,7 @@ import (
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/logger"
 	"github.com/superfly/flyctl/internal/metrics"
+	"github.com/superfly/flyctl/internal/spritestate"
 	"github.com/superfly/flyctl/internal/state"
 	"github.com/superfly/flyctl/iostreams"
 )
@@ -65,7 +67,6 @@ func SaveToken(ctx context.Context, token string) error {
 	if ac, err := agent.DefaultClient(ctx); err == nil {
 		_ = ac.Kill(ctx)
 	}
-	config.Clear(state.ConfigFile(ctx))
 
 	if err := persistAccessToken(ctx, token); err != nil {
 		return err
@@ -79,6 +80,22 @@ func SaveToken(ctx context.Context, token string) error {
 	user, err := flyutil.NewClientFromOptions(ctx, fly.ClientOptions{
 		AccessToken: token,
 	}).GetCurrentUser(ctx)
+
+	// The sprites default organization survives a login only as the user
+	// who chose it; an unknown user loses it.
+	var userID string
+	if err == nil {
+		userID = user.ID
+	}
+
+	// The lookup may have failed because ctx ended, and dropping the default
+	// must still happen then. It is a quick local file update.
+	if dir := state.ConfigDirectory(ctx); spritestate.Used(dir) {
+		if keepErr := spritestate.KeepDefaultOrgFor(context.WithoutCancel(ctx), dir, userID); keepErr != nil {
+			fmt.Fprintf(iostreams.FromContext(ctx).ErrOut, "Warning: failed to update the saved Sprites organization: %v\n", keepErr)
+		}
+	}
+
 	if err != nil {
 		return fmt.Errorf("failed retrieving current user: %w", err)
 	}
@@ -88,6 +105,49 @@ func SaveToken(ctx context.Context, token string) error {
 	fmt.Fprintf(io.Out, "successfully logged in as %s\n", colorize.Bold(user.Email))
 
 	return nil
+}
+
+// openBrowser is a variable so tests can see which URL would be opened.
+var openBrowser = open.Run
+
+// remoteSession reports whether this terminal is probably on a different
+// machine from the browser that will open: over SSH, or inside a remote
+// development environment that forwards "open a URL" to the user's own
+// machine. The browser's loopback isn't ours there. It errs towards yes,
+// which only costs the redirect, and names what it saw for the debug log.
+func remoteSession() (bool, string) {
+	for _, key := range remoteSessionEnv {
+		if _, ok := os.LookupEnv(key); ok {
+			return true, key + " is set"
+		}
+	}
+	// Remote editors (VS Code tunnels, among others) open URLs on the user's
+	// machine through a helper named in $BROWSER.
+	if os.Getenv("BROWSER") != "" {
+		return true, "BROWSER is set"
+	}
+	// A Linux session with no display opens a browser, if at all, somewhere
+	// else: a container, or a forwarded remote session.
+	if goos == "linux" && os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
+		return true, "no DISPLAY or WAYLAND_DISPLAY"
+	}
+
+	return false, ""
+}
+
+// goos is a variable so tests can check the Linux rules anywhere.
+var goos = runtime.GOOS
+
+// remoteSessionEnv are variables set in sessions where the browser that
+// opens is probably not on this machine. SSH variables can outlive the SSH
+// session inside a reattached tmux or screen; that only costs the redirect.
+var remoteSessionEnv = []string{
+	"SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY",
+	"CODESPACES", "REMOTE_CONTAINERS",
+	// WSL opens the browser on Windows, whose 127.0.0.1 reaches this
+	// listener only while localhost forwarding is on.
+	"WSL_DISTRO_NAME", "WSL_INTEROP",
+	"GITPOD_WORKSPACE_ID", "CODER", "DEVPOD",
 }
 
 func RunWebLogin(ctx context.Context, signup bool) (string, error) {
@@ -173,8 +233,21 @@ func RunWebLogin(ctx context.Context, signup bool) (string, error) {
 		}
 	}
 
+	// The URL flyctl opens itself asks the server to hand the code over by
+	// redirecting the browser to the loopback callback. The URL it prints
+	// doesn't: a link someone copies may be opened on another machine, where
+	// that redirect would dead-end.
+	openURL := auth.URL
+	if auth.PKCE && pkce.port != 0 && !headless {
+		if remote, why := remoteSession(); remote {
+			logger.Debugf("not asking for the login redirect: %s", why)
+		} else if marked := pkce.redirectURL(auth.URL, auth.ID); marked != "" {
+			openURL = marked
+		}
+	}
+
 	colorize := io.ColorScheme()
-	openErr := open.Run(auth.URL)
+	openErr := openBrowser(openURL)
 	switch {
 	case headless:
 		// Whether or not a browser opened, the reader may have to pass the
@@ -249,8 +322,35 @@ func waitForCLISession(parent context.Context, logger *logger.Logger, w io.Write
 	return
 }
 
+// persistAccessToken replaces the saved login with token, clearing what
+// belonged to the previous login.
 func persistAccessToken(ctx context.Context, token string) (err error) {
 	path := state.ConfigFile(ctx)
+
+	// Sprites state is secondary to the login itself: trouble with it is a
+	// warning, never a reason to throw away a login the user just approved.
+	warn := func(msg string) {
+		fmt.Fprintf(iostreams.FromContext(ctx).ErrOut, "Warning: %s\n", msg)
+	}
+
+	// Sprites API tokens saved by an earlier login belong to that login, which
+	// may have been a different user. That login, still saved, can revoke them.
+	// Someone who never used the sprites commands has none, and nothing here
+	// runs.
+	if dir := state.ConfigDirectory(ctx); spritestate.Used(dir) {
+		if unlock, lockErr := spritestate.LockMintForLogin(ctx, dir); lockErr != nil {
+			warn(fmt.Sprintf("Going ahead without waiting: %v", lockErr))
+		} else {
+			defer unlock()
+		}
+
+		for _, msg := range spritestate.RevokeForLoginChange(ctx, dir, path, true) {
+			warn(msg)
+		}
+	}
+
+	// Only now forget the previous login: revoking needed it.
+	config.Clear(path)
 
 	if err = config.SetAccessToken(path, token); err != nil {
 		err = fmt.Errorf("failed persisting %s in %s: %w\n",

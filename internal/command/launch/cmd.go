@@ -39,8 +39,46 @@ import (
 
 func New() (cmd *cobra.Command) {
 	const (
-		long  = `Create and configure a new app from source code or a Docker image.  Options passed after double dashes ("--") will be passed to the language specific scanner/dockerfile generator.`
-		short = `Create and configure a new app from source code or a Docker image`
+		long = `Create a new Fly app from the source code in the working directory (or
+--path), or from a prebuilt image given with --image, write its fly.toml,
+and deploy it. flyctl scans the source to detect the framework and builds a
+plan: app name, organization, region, Machine size, and any databases or
+storage the app needs. Arguments after ` + "`--`" + ` go to the framework's scanner.
+
+By default the name comes from --name, an existing fly.toml or the directory
+name, the organization is --org, FLY_ORG or your personal one, and the
+region is --region, the primary_region of a fly.toml you launch with, or the
+fastest one for you. If the plan includes Managed Postgres in another
+region, the app launches there instead. In a terminal you see the plan and
+can adjust it in the Fly.io web UI before anything is created; --yes skips
+that question, and without a terminal the plan is used as is.
+
+If the plan includes a new Managed Postgres cluster, which is billed
+monthly, you're asked to confirm it after the app is created. --yes, or
+running without a terminal, creates it without asking; pass --no-db to leave
+it out.
+
+--path sets the directory to scan and to write fly.toml in. An existing
+fly.toml is looked for only in the working directory (or at --config), so
+one in a different --path directory is overwritten without asking, and the
+image is still built from the working directory.
+
+If a fly.toml already exists, you're asked whether to launch with it; with
+--yes or without a terminal, pass --copy-config to use it or
+--copy-config=false to replace it. If an app you can access already has the
+name, you're asked whether to continue, since ` + "`fly deploy`" + ` deploys to an
+existing app; without a terminal that stops the launch. A name that's taken
+otherwise, or under --yes, gets a generated suffix.
+
+An app with no volume or database runs on two Machines (--ha) that stop when
+idle (--auto-stop). If the app keeps data in memory or in a local SQLite
+file, pass --ha=false --auto-stop=off for one Machine that stays on, or add
+a volume with --volume to keep the data across restarts.
+
+--no-deploy writes fly.toml without deploying, but the app and any planned
+databases are still created; --no-db, --no-redis and --no-object-storage
+skip those.`
+		short = `Create and configure a new app from source or a Docker image`
 	)
 
 	cmd = command.New("launch", short, long, run, command.RequireSession, command.LoadAppConfigIfPresent)
@@ -280,10 +318,7 @@ func setupFromTemplate(ctx context.Context) (context.Context, *appconfig.Config,
 
 	fmt.Printf("Launching from git repo %s\n", from)
 
-	cmd := exec.Command("git", "clone", "--recurse-submodules", from, into)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	cmd := gitCloneCmd(iostreams.FromContext(ctx).CanPromptSubprocess(), from, into)
 	if err := cmd.Run(); err != nil {
 		return ctx, nil, err
 	}
@@ -837,4 +872,24 @@ func openBrowser(url string) error {
 	}
 
 	return cmd.Start()
+}
+
+// gitCloneCmd builds the `git clone` for `fly launch --from`. When flyctl
+// can't prompt, git is told not to either: it asks for credentials on
+// /dev/tty, not stdin, so an agent or CI job that has a terminal but no one
+// at it would otherwise hang on a private repo. A GIT_TERMINAL_PROMPT the
+// caller set themselves is left alone.
+func gitCloneCmd(interactive bool, from, into string) *exec.Cmd {
+	cmd := exec.Command("git", "clone", "--recurse-submodules", from, into)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+
+	if !interactive {
+		if _, set := os.LookupEnv("GIT_TERMINAL_PROMPT"); !set {
+			cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+		}
+	}
+
+	return cmd
 }

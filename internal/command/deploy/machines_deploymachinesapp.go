@@ -22,6 +22,7 @@ import (
 	"github.com/samber/lo"
 	"github.com/sourcegraph/conc/pool"
 	fly "github.com/superfly/fly-go"
+	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/helpers"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/buildinfo"
@@ -30,6 +31,7 @@ import (
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/machine"
+	"github.com/superfly/flyctl/internal/requestauth"
 	"github.com/superfly/flyctl/internal/statuslogger"
 	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
@@ -46,6 +48,7 @@ type ProcessGroupsDiff struct {
 }
 
 func (md *machineDeployment) DeployMachinesApp(ctx context.Context) error {
+	ctx = requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID))
 	ctx, span := tracing.GetTracer().Start(ctx, "deploy_machines")
 	defer span.End()
 
@@ -210,8 +213,13 @@ func (md *machineDeployment) updateMachine(ctx context.Context, e *machineUpdate
 	if err := md.updateMachineInPlace(ctx, e); err != nil {
 		switch {
 		case len(e.leasableMachine.Machine().Config.Mounts) > 0:
-			// Replacing a machine with a volume will cause the placement logic to pick wthe same host
-			// dismissing the value of replacing it in case of lack of host capacity
+			// The attached volume pins the update and any replacement to this host.
+			if flaps.CapacityScopeOf(err) == flaps.CapacityScopeHost {
+				const suggestion = "An attached volume pins this Machine to its current host. " +
+					"Retry when the host has capacity, or migrate the workload and its data to another host."
+				return &unrecoverableError{err: flyerr.WithSuggestion(err, suggestion)}
+			}
+
 			return err
 		case strings.Contains(err.Error(), "could not reserve resource for machine"),
 			strings.Contains(err.Error(), "deploys to this host are temporarily disabled"):
@@ -233,11 +241,11 @@ func (md *machineDeployment) updateMachine(ctx context.Context, e *machineUpdate
 
 func (md *machineDeployment) waitForMachine(ctx context.Context, e *machineUpdateEntry, launchBasisState string, sl statuslogger.StatusLine) (err error) {
 	lm := e.leasableMachine
-	// Don't wait for SkipLaunch machines, they are updated but not started
-	if e.launchInput.SkipLaunch {
-		return nil
+	target := lm.Machine()
+	previous := e.previousMachine
+	if previous != nil && (previous.ID != target.ID || previous.Version == target.Version) {
+		previous = nil
 	}
-
 	ctx, span := tracing.GetTracer().Start(ctx, "deployment_readiness", trace.WithAttributes(
 		attribute.String("machine.ID", lm.Machine().ID),
 		attribute.Bool("deployment.skip_health_checks", md.skipHealthChecks),
@@ -247,9 +255,32 @@ func (md *machineDeployment) waitForMachine(ctx context.Context, e *machineUpdat
 		tracing.RecordError(ctx, span, err, "machine readiness failed")
 		span.End()
 	}()
+	readinessCtx := ctx
+	waitTimeout := md.waitTimeout
+	if previous != nil {
+		var cancel context.CancelFunc
+		readinessCtx, cancel, waitTimeout = machine.ResolveWaitTimeoutContext(ctx, waitTimeout, false)
+		defer cancel()
+	}
+	if previous != nil && (e.launchInput.SkipLaunch || md.skipHealthChecks) {
+		waitErr := lm.WaitForState(readinessCtx, "settled", waitTimeout, machine.WithVersion(target.Version))
+		if _, err := machine.VerifyUpdateApplied(readinessCtx, md.flapsClient, md.app.Name, previous, target, waitErr); err != nil {
+			return suggestChangeWaitTimeout(err, "wait-timeout")
+		}
+	}
+	if e.launchInput.SkipLaunch {
+		return nil
+	}
 
 	if !md.skipHealthChecks {
-		preservedStopped, err := md.waitForStartedOrPreservedStoppedUpdate(ctx, lm, launchBasisState, md.waitTimeout)
+		var waitOpts []machine.WaitOption
+		if previous != nil {
+			waitOpts = append(waitOpts, machine.WithVersion(target.Version))
+		}
+		preservedStopped, err := md.waitForStartedOrPreservedStoppedUpdate(readinessCtx, lm, launchBasisState, waitTimeout, previous, waitOpts...)
+		if previous != nil && !preservedStopped {
+			_, err = machine.VerifyUpdateApplied(readinessCtx, md.flapsClient, md.app.Name, previous, target, err)
+		}
 		if err != nil {
 			err = suggestChangeWaitTimeout(err, "wait-timeout")
 
@@ -318,11 +349,12 @@ func (md *machineDeployment) inferCanaryGuest(processGroup string) *fly.MachineG
 			continue
 		case machineGuest == nil: // shouldn't be possible but just in case
 			continue
-		case machineGuest.CPUKind != canaryGuest.CPUKind,
+		case canaryGuest == nil, machineGuest.CPUKind != canaryGuest.CPUKind,
 			machineGuest.CPUs != canaryGuest.CPUs,
 			machineGuest.MemoryMB != canaryGuest.MemoryMB:
 			return machineGuest
 		}
+		canaryGuest = machineGuest
 	}
 
 	return canaryGuest
@@ -569,6 +601,7 @@ func (md *machineDeployment) deployMachinesApp(ctx context.Context) error {
 }
 
 type machineUpdateEntry struct {
+	previousMachine *fly.Machine
 	leasableMachine machine.LeasableMachine
 	launchInput     *fly.LaunchMachineInput
 }
@@ -1158,6 +1191,7 @@ const (
 
 func (md *machineDeployment) updateMachineInPlace(ctx context.Context, e *machineUpdateEntry) error {
 	lm := e.leasableMachine
+	e.previousMachine = lm.Machine()
 
 	return retry.Do(
 		func() error { return lm.Update(ctx, *e.launchInput) },
@@ -1207,10 +1241,7 @@ type metadata struct {
 }
 
 func (md *machineDeployment) spawnMachineInGroup(ctx context.Context, groupName string, opts ...spawnOptionsFn) (machine.LeasableMachine, error) {
-	options := spawnOptions{
-		meta:  []metadata{},
-		guest: md.machineGuest,
-	}
+	var options spawnOptions
 	for _, opt := range opts {
 		opt(&options)
 	}
@@ -1660,7 +1691,7 @@ func (md *machineDeployment) checkDNS(ctx context.Context) error {
 	defer cancel()
 
 	flapsClient := flapsutil.ClientFromContext(ctx)
-	ipRes, err := flapsClient.GetIPAssignments(ctx, md.appConfig.AppName)
+	ipRes, err := flapsClient.GetIPAssignments(requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID)), md.app.Name)
 	if err != nil {
 		tracing.RecordError(ctx, span, err, "failed to get ip addresses")
 
