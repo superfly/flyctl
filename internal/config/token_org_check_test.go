@@ -368,7 +368,7 @@ func TestRefreshTokensAtStartup(t *testing.T) {
 func TestRefreshTokensAtStartupReplacesDischargeBeforeFirstTick(t *testing.T) {
 	ctx := logger.NewContext(t.Context(), logger.New(io.Discard, logger.Debug, false))
 	var discharges int
-	thirdParty := fakeThirdParty(t, func(w http.ResponseWriter, r *http.Request, party *tp.TP) {
+	thirdParty := fakeAuthenticationThirdParty(t, func(w http.ResponseWriter, r *http.Request, party *tp.TP) {
 		discharges++
 		validFor := 45 * time.Second
 		if discharges > 1 {
@@ -379,21 +379,6 @@ func TestRefreshTokensAtStartupReplacesDischargeBeforeFirstTick(t *testing.T) {
 			NotAfter:  time.Now().Add(validFor).Unix(),
 		})
 	})
-	serverURL, err := url.Parse(thirdParty.Location)
-	require.NoError(t, err)
-	thirdParty.Location = flyio.LocationAuthentication
-
-	transport := http.DefaultTransport
-	http.DefaultTransport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		clone := req.Clone(req.Context())
-		clone.URL.Scheme = serverURL.Scheme
-		clone.URL.Host = serverURL.Host
-		clone.URL.Path = strings.TrimPrefix(clone.URL.Path, "/aaa/v1")
-
-		return transport.RoundTrip(clone)
-	})
-	t.Cleanup(func() { http.DefaultTransport = transport })
-
 	toks := fakeThirdPartyTokens(t, thirdParty, 1)
 	changed, err := refreshDischargeTokens(ctx, toks, nil, 0)
 	require.NoError(t, err)
@@ -420,7 +405,7 @@ func TestRefreshTokensAtStartupReplacesDischargeBeforeFirstTick(t *testing.T) {
 func TestRefreshDischargeTokensKeepsUsableCredentialOnRenewalFailure(t *testing.T) {
 	ctx := logger.NewContext(t.Context(), logger.New(io.Discard, logger.Debug, false))
 	failing := false
-	thirdParty := fakeThirdParty(t, func(w http.ResponseWriter, r *http.Request, party *tp.TP) {
+	thirdParty := fakeAuthenticationThirdParty(t, func(w http.ResponseWriter, r *http.Request, party *tp.TP) {
 		if failing {
 			http.Error(w, "unavailable", http.StatusServiceUnavailable)
 
@@ -431,21 +416,6 @@ func TestRefreshDischargeTokensKeepsUsableCredentialOnRenewalFailure(t *testing.
 			NotAfter:  time.Now().Add(45 * time.Second).Unix(),
 		})
 	})
-	serverURL, err := url.Parse(thirdParty.Location)
-	require.NoError(t, err)
-	thirdParty.Location = flyio.LocationAuthentication
-
-	transport := http.DefaultTransport
-	http.DefaultTransport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
-		clone := req.Clone(req.Context())
-		clone.URL.Scheme = serverURL.Scheme
-		clone.URL.Host = serverURL.Host
-		clone.URL.Path = strings.TrimPrefix(clone.URL.Path, "/aaa/v1")
-
-		return transport.RoundTrip(clone)
-	})
-	t.Cleanup(func() { http.DefaultTransport = transport })
-
 	toks := fakeThirdPartyTokens(t, thirdParty, 1)
 	changed, err := refreshDischargeTokens(ctx, toks, nil, 0)
 	require.NoError(t, err)
@@ -464,25 +434,77 @@ func TestRefreshDischargeTokensKeepsUsableCredentialOnRenewalFailure(t *testing.
 	require.ErrorIs(t, err, context.Canceled)
 	require.False(t, changed)
 	require.Equal(t, original, toks.Docker(), "cancellation discarded a usable registry credential")
+}
 
-	var permission string
-	for _, encoded := range toks.GetMacaroonTokens() {
-		raw, parseErr := macaroon.Parse(encoded)
-		require.NoError(t, parseErr)
-		token, decodeErr := macaroon.Decode(raw[0])
-		require.NoError(t, decodeErr)
-		if token.Location == flyio.LocationPermission {
-			permission = encoded
-		}
-	}
-	require.NotEmpty(t, permission)
-	withoutDischarge := tokens.Parse(permission)
-	preserveUsableDischarges(toks, withoutDischarge, time.Now().Add(time.Minute))
-	require.Equal(t, permission, withoutDischarge.Docker(), "an expired discharge was restored")
+func TestPreserveUsableDischarges(t *testing.T) {
+	now := time.Now()
+	permission := fakePermissionToken(t, &flyio.Organization{ID: 1})
+	discharge := fakeAuthToken(t, permission)
+	require.NoError(t, discharge.Add(&macaroon.ValidityWindow{
+		NotBefore: now.Add(-time.Minute).Unix(),
+		NotAfter:  now.Add(time.Minute).Unix(),
+	}))
+	permissionBytes, err := permission.Encode()
+	require.NoError(t, err)
+	dischargeBytes, err := discharge.Encode()
+	require.NoError(t, err)
+	before := tokens.Parse(macaroon.ToAuthorizationHeader(permissionBytes, dischargeBytes))
+	permissionOnly, err := permission.String()
+	require.NoError(t, err)
 
-	malformed := tokens.Parse("fm2_invalid")
-	preserveUsableDischarges(toks, malformed, time.Now())
-	require.Equal(t, "fm2_invalid", malformed.Docker(), "invalid credentials gained a discharge")
+	t.Run("expired discharge", func(t *testing.T) {
+		current := tokens.Parse(permissionOnly)
+
+		preserveUsableDischarges(before, current, now.Add(2*time.Minute))
+
+		require.Equal(t, permissionOnly, current.Docker())
+	})
+
+	t.Run("malformed credential", func(t *testing.T) {
+		current := tokens.Parse("fm2_invalid")
+
+		preserveUsableDischarges(before, current, now)
+
+		require.Equal(t, "fm2_invalid", current.Docker())
+	})
+
+	t.Run("bundled token entry", func(t *testing.T) {
+		bundled := tokens.Parse("")
+		bundled.ReplaceMacaroonTokens([]string{
+			strings.TrimPrefix(macaroon.ToAuthorizationHeader(permissionBytes, dischargeBytes), "FlyV1 "),
+		})
+		current := tokens.Parse(permissionOnly)
+
+		preserveUsableDischarges(bundled, current, now)
+
+		raw, err := macaroon.Parse(current.Docker())
+		require.NoError(t, err)
+		require.Len(t, raw, 2)
+		restored, err := macaroon.Decode(raw[1])
+		require.NoError(t, err)
+		require.Equal(t, flyio.LocationAuthentication, restored.Location)
+	})
+}
+
+func fakeAuthenticationThirdParty(t *testing.T, respond func(http.ResponseWriter, *http.Request, *tp.TP)) *tp.TP {
+	t.Helper()
+	thirdParty := fakeThirdParty(t, respond)
+	serverURL, err := url.Parse(thirdParty.Location)
+	require.NoError(t, err)
+	thirdParty.Location = flyio.LocationAuthentication
+
+	transport := http.DefaultTransport
+	http.DefaultTransport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		clone := req.Clone(req.Context())
+		clone.URL.Scheme = serverURL.Scheme
+		clone.URL.Host = serverURL.Host
+		clone.URL.Path = strings.TrimPrefix(clone.URL.Path, "/aaa/v1")
+
+		return transport.RoundTrip(clone)
+	})
+	t.Cleanup(func() { http.DefaultTransport = transport })
+
+	return thirdParty
 }
 
 type roundTripFunc func(*http.Request) (*http.Response, error)

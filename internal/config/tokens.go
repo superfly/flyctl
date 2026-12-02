@@ -575,11 +575,10 @@ func preserveUsableDischarges(before, current *tokens.Tokens, now time.Time) {
 			}
 			preserved := encoded
 			if len(raw) != 1 {
-				tokenBytes, err := token.Encode()
+				preserved, err = token.String()
 				if err != nil {
 					continue
 				}
-				preserved = string(tokenBytes)
 			}
 			currentMacaroons = append(currentMacaroons, preserved)
 			existingDischarges[ticket] = true
