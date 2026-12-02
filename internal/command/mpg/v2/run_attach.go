@@ -117,26 +117,14 @@ func RunAttach(ctx context.Context, clusterID string) error {
 	if limitedUser != nil && len(limitedUser.Databases) == 0 {
 		return noDatabasesError(limitedUser)
 	}
-	if db == "" && io.IsInteractive() && limitedUser != nil {
-		// Only the user's own databases; a new one would be out of its reach.
-		var dbIndex int
-		if err := prompt.Select(ctx, &dbIndex, "Select database:", "", limitedUser.Databases...); err != nil {
+	if db == "" && io.IsInteractive() {
+		dbOptions, canCreate, err := attachDatabaseChoices(ctx, flapsClient, legacyClient, clusterID, limitedUser)
+		if err != nil {
 			return err
 		}
-		db = limitedUser.Databases[dbIndex]
-	} else if db == "" && io.IsInteractive() {
-		// Prompt for database selection
-		databases, err := listDatabasesPublicFirst(ctx, flapsClient, legacyClient, clusterID)
-		if err != nil {
-			return fmt.Errorf("failed to list databases: %w", err)
+		if canCreate {
+			dbOptions = append(dbOptions, "Create new database...")
 		}
-
-		var dbOptions []string
-		for _, database := range databases {
-			dbOptions = append(dbOptions, database.Name)
-		}
-		// Add option to create new database
-		dbOptions = append(dbOptions, "Create new database...")
 
 		var dbIndex int
 		err = prompt.Select(ctx, &dbIndex, "Select database:", "", dbOptions...)
@@ -144,7 +132,7 @@ func RunAttach(ctx context.Context, clusterID string) error {
 			return err
 		}
 
-		if dbIndex == len(dbOptions)-1 {
+		if canCreate && dbIndex == len(dbOptions)-1 {
 			// Create new database option selected
 			var dbName string
 			err = prompt.String(ctx, &dbName, "Enter database name:", "", true)
@@ -164,8 +152,8 @@ func RunAttach(ctx context.Context, clusterID string) error {
 
 			fmt.Fprintf(io.Out, "Database created successfully!\n")
 			db = dbName
-		} else if len(databases) > 0 {
-			db = databases[dbIndex].Name
+		} else {
+			db = dbOptions[dbIndex]
 		}
 	}
 
@@ -277,6 +265,28 @@ func findLimitedUser(ctx context.Context, clusterID, name string) (*mpgv2.User, 
 	}
 
 	return nil, nil
+}
+
+// attachDatabaseChoices returns the databases attach offers for user, nil
+// for a new user, and whether it also offers to create one. A user limited to
+// some databases gets only those, since a new database would be out of its
+// reach. Any other user gets every database in the cluster, including one
+// whose access comes from SQL grants and so is unknown.
+func attachDatabaseChoices(ctx context.Context, flapsClient flapsutil.FlapsClient, legacyClient mpgv2.ClientV2, clusterID string, user *mpgv2.User) ([]string, bool, error) {
+	if user != nil && user.DatabasesLimited {
+		return slices.Clone(user.Databases), false, nil
+	}
+
+	databases, err := listDatabasesPublicFirst(ctx, flapsClient, legacyClient, clusterID)
+	if err != nil {
+		return nil, false, fmt.Errorf("failed to list databases: %w", err)
+	}
+	names := make([]string, 0, len(databases))
+	for _, database := range databases {
+		names = append(names, database.Name)
+	}
+
+	return names, true, nil
 }
 
 // noDatabasesError is the error for a user limited to no database at all.

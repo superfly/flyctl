@@ -703,6 +703,72 @@ func TestRunAttach_userLimitsCheck(t *testing.T) {
 		require.NoError(t, RunAttach(ctx, "mpg-123"))
 		require.Equal(t, wantSecretOutput("my-app", "DATABASE_URL", "postgres://alice:alice-pass@pooler.fly.dev:5432/default_db"), stdout.String())
 	})
+
+	// A user whose access comes from SQL grants isn't limited by the list,
+	// so attach can't tell whether the URL connects and goes ahead.
+	for name, user := range map[string]flaps.ManagedPostgresUser{
+		"no built-in role attaches":   {Username: "alice", Roles: []string{"analytics"}},
+		"custom not limited attaches": {Username: "alice", Role: flaps.ManagedPostgresUserRoleCustom, Roles: []string{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx, stdout, _, flags := attachTestContext(t)
+			addAttachFlags(flags)
+			require.NoError(t, flags.Set("username", "alice"))
+			require.NoError(t, flags.Set("database", "appdb"))
+			flapsClient := minimalAttachFlapsClient()
+			flapsClient.ListManagedPostgresUsersFunc = func(context.Context, string) ([]flaps.ManagedPostgresUser, error) {
+				return []flaps.ManagedPostgresUser{user}, nil
+			}
+			ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
+			ctx = mpgv2.NewContextWithClient(ctx, minimalAttachLegacyClient())
+
+			require.NoError(t, RunAttach(ctx, "mpg-123"))
+			require.Equal(t, wantSecretOutput("my-app", "DATABASE_URL", "postgres://alice:alice-pass@pooler.fly.dev:5432/appdb"), stdout.String())
+		})
+	}
+}
+
+// The attach database picker offers a limited user only its databases, and
+// any other user every database plus creating a new one.
+func TestAttachDatabaseChoices(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		user          *mpgv2.User
+		wantDatabases []string
+		wantCreate    bool
+	}{
+		{name: "new user", wantDatabases: []string{"app1", "app2"}, wantCreate: true},
+		{name: "limited", user: &mpgv2.User{Name: "alice", Role: "custom", DatabasesLimited: true, Databases: []string{"app2"}}, wantDatabases: []string{"app2"}},
+		{name: "unlimited", user: &mpgv2.User{Name: "alice", Role: "writer"}, wantDatabases: []string{"app1", "app2"}, wantCreate: true},
+		{name: "no built-in role", user: &mpgv2.User{Name: "alice", Roles: []string{"analytics"}}, wantDatabases: []string{"app1", "app2"}, wantCreate: true},
+		{name: "custom not limited", user: &mpgv2.User{Name: "alice", Role: "custom"}, wantDatabases: []string{"app1", "app2"}, wantCreate: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			listed := false
+			flapsClient := &mock.FlapsClient{ListManagedPostgresDatabasesFunc: func(_ context.Context, id string) ([]flaps.ManagedPostgresDatabase, error) {
+				listed = true
+				require.Equal(t, "mpg-123", id)
+
+				return []flaps.ManagedPostgresDatabase{{Name: "app1"}, {Name: "app2"}}, nil
+			}}
+
+			databases, canCreate, err := attachDatabaseChoices(context.Background(), flapsClient, &mock.MpgV2Client{}, "mpg-123", tt.user)
+			require.NoError(t, err)
+			require.Equal(t, tt.wantDatabases, databases)
+			require.Equal(t, tt.wantCreate, canCreate)
+			// A limited user's choices come from the user, not the cluster.
+			require.Equal(t, tt.wantCreate, listed)
+		})
+	}
+
+	t.Run("list failure", func(t *testing.T) {
+		flapsClient := &mock.FlapsClient{ListManagedPostgresDatabasesFunc: func(context.Context, string) ([]flaps.ManagedPostgresDatabase, error) {
+			return nil, &flaps.FlapsError{ResponseStatusCode: 503, OriginalError: errors.New("service unavailable")}
+		}}
+
+		_, _, err := attachDatabaseChoices(context.Background(), flapsClient, &mock.MpgV2Client{}, "mpg-123", nil)
+		require.EqualError(t, err, "failed to list databases: service unavailable")
+	})
 }
 
 // Without -u, attach uses the cluster's default credentials. That user can
