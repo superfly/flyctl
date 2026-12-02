@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/netip"
 	"strconv"
+	"strings"
 	"sync"
 
 	"github.com/miekg/dns"
@@ -470,6 +471,45 @@ func (t *Tunnel) Close() error {
 	t.doneOnce.Do(func() { close(t.done) })
 
 	return nil
+}
+
+// ReceivedBytes is how many bytes the WireGuard device has received from its
+// peer. ok is false when the tunnel is closed or the count can't be read.
+func (t *Tunnel) ReceivedBytes() (n uint64, ok bool) {
+	t.mu.RLock()
+	dev := t.dev
+	t.mu.RUnlock()
+
+	if dev == nil {
+		return 0, false
+	}
+
+	conf, err := dev.IpcGet()
+	if err != nil {
+		return 0, false
+	}
+
+	return parseReceivedBytes(conf)
+}
+
+// parseReceivedBytes sums the rx_bytes lines of a device's IPC config.
+func parseReceivedBytes(conf string) (n uint64, ok bool) {
+	for _, line := range strings.Split(conf, "\n") {
+		v, found := strings.CutPrefix(line, "rx_bytes=")
+		if !found {
+			continue
+		}
+
+		rx, err := strconv.ParseUint(v, 10, 64)
+		if err != nil {
+			return 0, false
+		}
+
+		n += rx
+		ok = true
+	}
+
+	return n, ok
 }
 
 func (t *Tunnel) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
