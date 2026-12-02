@@ -98,13 +98,11 @@ func Run(ctx context.Context, io *iostreams.IOStreams, args ...string) int {
 
 	cmd, err = root.ExecuteContextC(ctx, cmd)
 
-	// A command that relays another process's exit status worked, whatever
-	// that status was.
 	var exitCodeErr *flyerr.ExitCodeError
 	relayedExit := errors.As(err, &exitCodeErr)
 
 	if cmd != nil {
-		metrics.RecordCommandFinish(cmd, err != nil && !relayedExit)
+		metrics.RecordCommandFinish(cmd, commandOutcome(err))
 	}
 
 	// shutdown background tasks, giving up to 5s for them to finish
@@ -141,6 +139,24 @@ func Run(ctx context.Context, io *iostreams.IOStreams, args ...string) int {
 		}
 
 		return 1
+	}
+}
+
+// commandOutcome says how a command ended for its stats. A command that
+// relays another process's exit status worked, whatever that status was.
+func commandOutcome(err error) metrics.Outcome {
+	var exitCodeErr *flyerr.ExitCodeError
+	var childExit *tracecmd.ExitError
+
+	switch {
+	case err == nil:
+		return metrics.OutcomeOK
+	case errors.As(err, &exitCodeErr), errors.As(err, &childExit):
+		return metrics.OutcomeRelayedExit
+	case errors.Is(err, context.Canceled), errors.Is(err, terminal.InterruptErr):
+		return metrics.OutcomeInterrupted
+	default:
+		return metrics.OutcomeError
 	}
 }
 
