@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -107,7 +108,9 @@ func NewServer(ctx context.Context, p *ConnectParams) (*Server, error) {
 
 		listener, err = net.ListenTCP("tcp", addr)
 		if err != nil {
-			return nil, err
+			// CheckLocalPort can pass while a proxy started moments earlier
+			// is still opening its tunnel and has yet to bind.
+			return nil, portInUseError(addr.String(), "another local port", err)
 		}
 
 		if localPort == "0" {
@@ -161,14 +164,27 @@ func CheckLocalPort(bindAddr, port string) error {
 
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
-		if isAddrInUse(err) {
-			return fmt.Errorf("%s is already in use, probably by a proxy that is still running. Connect through that one, stop it, or choose another port with --local-port (0 picks a free one): %w", addr, err)
-		}
-
-		return err
+		return portInUseError(addr, "another port with --local-port", err)
 	}
 
 	return listener.Close()
+}
+
+// portInUseError explains a bind error for a taken port and says how to pick
+// another; other errors are returned unchanged.
+func portInUseError(addr, another string, err error) error {
+	if !isAddrInUse(err) {
+		return err
+	}
+
+	// The net.OpError repeats the address; keep only its cause.
+	cause := err
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		cause = opErr.Err
+	}
+
+	return fmt.Errorf("%s is already in use, often by a proxy that is still running. Connect through that one, stop it, or choose %s (0 picks a free one): %w", addr, another, cause)
 }
 
 // listenAddr joins a bind address and port so that IPv6 addresses work. A

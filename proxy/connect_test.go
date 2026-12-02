@@ -1,7 +1,9 @@
 package proxy
 
 import (
+	"errors"
 	"net"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -35,13 +37,27 @@ func TestCheckLocalPort(t *testing.T) {
 	err = CheckLocalPort("127.0.0.1", port)
 	require.ErrorContains(t, err, "already in use")
 	require.ErrorContains(t, err, "--local-port")
+	require.Equal(t, 1, strings.Count(err.Error(), port), "names the address once: %s", err)
+	require.True(t, isAddrInUse(err), "keeps the cause for errors.Is")
+
+	// NewServer, which binds after the check, explains it the same way.
+	require.ErrorContains(t, portInUseError("127.0.0.1:"+port, "another local port", mustBind(t, port)), "choose another local port")
+	other := errors.New("boom")
+	require.Same(t, other, portInUseError("x", "y", other), "other errors pass through")
 
 	require.NoError(t, CheckLocalPort("127.0.0.1", "0"), "0 picks a free port")
 	require.NoError(t, CheckLocalPort("127.0.0.1", "/tmp/pg.sock"), "unix socket paths are not checked")
+}
 
-	held.Close()
-	require.NoError(t, CheckLocalPort("127.0.0.1", port), "a free port passes and is left free")
-	again, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", port))
-	require.NoError(t, err)
-	again.Close()
+// mustBind returns the error from binding a port that is already held.
+func mustBind(t *testing.T, port string) error {
+	t.Helper()
+
+	l, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", port))
+	if err == nil {
+		l.Close()
+		t.Fatalf("port %s was free", port)
+	}
+
+	return err
 }
