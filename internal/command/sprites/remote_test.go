@@ -21,6 +21,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	sprites "github.com/superfly/sprites-go"
 
 	"github.com/superfly/flyctl/internal/flyerr"
 )
@@ -417,8 +418,93 @@ func TestExecInterruptReportsRemoteExitStatus(t *testing.T) {
 			}
 
 			assert.Contains(t, e.errOut.String(), "Sent INT to the remote command")
+			assert.NotContains(t, e.errOut.String(), "Could not relay")
 		})
 	}
+}
+
+func TestExecSignalRacingExitReportsExitStatus(t *testing.T) {
+	api := newSpritesAPI(t)
+	api.addSprite("dev")
+
+	started := make(chan struct{})
+	signaled := make(chan struct{})
+
+	// The command exits just as Ctrl+C is pressed, so sending the signal
+	// finds the connection closed.
+	original := signalRemote
+	signalRemote = func(*sprites.Cmd, *sprites.Sprite, *sessionInfo, string) error {
+		close(signaled)
+		return errors.New("adapter closed")
+	}
+	t.Cleanup(func() { signalRemote = original })
+
+	api.exec = func(c *execConn) {
+		close(started)
+		<-signaled
+		c.exit(2)
+	}
+
+	e := newEnv(t, newExec(), "--sprite", "dev", "--no-stdin", "server")
+
+	ctx, cancel := context.WithCancel(e.ctx)
+	defer cancel()
+
+	done := make(chan error, 1)
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		done <- runExec(ctx, api.session())
+	}()
+	// Restore signalRemote only once runExec has stopped using it.
+	t.Cleanup(func() { cancel(); <-finished })
+
+	<-started
+	cancel()
+
+	select {
+	case err := <-done:
+		assert.Equal(t, 2, exitCode(t, err), "the remote command's exit status, not 130")
+	case <-time.After(10 * time.Second):
+		t.Fatal("exec did not return after an interrupt")
+	}
+
+	assert.NotContains(t, e.errOut.String(), "Could not relay")
+}
+
+func TestExitedAfter(t *testing.T) {
+	exitErr := &sprites.ExitError{Code: 2}
+
+	waitDone := make(chan error, 1)
+	waitDone <- exitErr
+	exited, err := exitedAfter(waitDone, nil, nil)
+	assert.True(t, exited)
+	assert.Equal(t, exitErr, err)
+
+	waitDone <- nil
+	exited, err = exitedAfter(waitDone, nil, nil)
+	assert.True(t, exited)
+	assert.NoError(t, err)
+
+	dropped := errors.New("websocket: close 1006")
+	waitDone <- dropped
+	exited, err = exitedAfter(waitDone, nil, nil)
+	assert.False(t, exited, "a dropped connection isn't an exit")
+	assert.Equal(t, dropped, err)
+
+	// Another Ctrl+C, or the end of the grace period, stops the wait at once.
+	more := make(chan os.Signal, 1)
+	more <- os.Interrupt
+	start := time.Now()
+	exited, err = exitedAfter(make(chan error), nil, more)
+	assert.False(t, exited)
+	assert.NoError(t, err)
+	assert.Less(t, time.Since(start), exitAfterSignalErrorWait)
+
+	grace := make(chan time.Time, 1)
+	grace <- time.Now()
+	exited, _ = exitedAfter(make(chan error), grace, nil)
+	assert.False(t, exited)
 }
 
 func TestExecCtrlCStaysAttachedPastGrace(t *testing.T) {

@@ -5,7 +5,6 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
-	"github.com/superfly/flyctl/gql"
 	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flyutil"
@@ -41,12 +40,10 @@ func runStatus(ctx context.Context) (err error) {
 		client = flyutil.ClientFromContext(ctx).GenqClient()
 	)
 
-	response, err := gql.GetAddOn(ctx, client, name, redisProvider)
+	addOn, err := getRedis(ctx, client, name)
 	if err != nil {
 		return err
 	}
-
-	addOn := response.AddOn
 
 	var readRegions = "None"
 
