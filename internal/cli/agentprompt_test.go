@@ -167,7 +167,7 @@ func TestAgentAdviceOrder(t *testing.T) {
 	for _, err := range []error{
 		fmt.Errorf("wrapped: %w", prompt.ErrNonInteractive),
 		errors.New("a machine ID must be specified when not running interactively"),
-		errors.New("--watch redraws the screen, so it isn't supported for non-interactive sessions; run fly status without --watch instead"),
+		errors.New("--watch is not supported for non-interactive sessions"),
 	} {
 		ios, _, _, errOut := iostreams.Test()
 		printError(ios, ios.ColorScheme(), nil, err)
