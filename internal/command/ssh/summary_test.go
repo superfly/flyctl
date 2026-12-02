@@ -12,7 +12,9 @@ import (
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/mock"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -100,4 +102,26 @@ func TestSelectMachineAfterListRateLimit(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSummarySelectionPreservesConfirmedAppMismatch(t *testing.T) {
+	flags := pflag.NewFlagSet("ssh", pflag.ContinueOnError)
+	flags.String("machine", "target", "")
+	flags.Bool("select", false, "")
+	streams, _, _, _ := iostreams.Test()
+	ctx := flag.NewContext(iostreams.NewContext(t.Context(), streams), flags)
+	ctx = flyutil.NewContextWithClient(ctx, &mock.Client{GetMachineFunc: func(_ context.Context, id string) (*fly.GqlMachine, error) {
+		require.Equal(t, "target", id)
+		return &fly.GqlMachine{App: &fly.AppCompact{Name: "other-app"}}, nil
+	}})
+	client := &mock.FlapsClient{
+		ListActiveFunc: func(context.Context, string) ([]*fly.Machine, error) {
+			return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusTooManyRequests, OriginalError: errors.New("rate limited")}
+		},
+		ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) { return nil, nil },
+	}
+	got, err := selectMachine(flapsutil.NewContextWithClient(ctx, client), &flaps.App{Name: "demo"})
+	require.Nil(t, got)
+	require.ErrorContains(t, err, "belongs to app other-app")
+	require.Equal(t, tracing.WorkflowErrorSSHMachineAppMismatch, tracing.WorkflowErrorCodeFor(err))
 }

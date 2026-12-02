@@ -334,6 +334,11 @@ func selectMachine(ctx context.Context, app *flaps.App) (*fly.Machine, error) {
 	})
 	selectedMachine, err := selectListedMachine(ctx, app, machines)
 	if err != nil {
+		// The app mismatch comes from a separate API lookup.
+		if tracing.WorkflowErrorCodeFor(err) == tracing.WorkflowErrorSSHMachineAppMismatch {
+			return nil, err
+		}
+
 		// A missing or stopped summary row cannot establish the live Machine state.
 		return nil, tracing.WithWorkflowErrorCode(listErr, tracing.WorkflowErrorSSHMachineList)
 	}
