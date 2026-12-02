@@ -296,6 +296,26 @@ func TestGetBillingUsage(t *testing.T) {
 	}}, usage.Usage)
 }
 
+func TestGetBillingUsageSendsOnlyTheDatesSet(t *testing.T) {
+	var queries []url.Values
+	ctx, client := newBillingTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		queries = append(queries, r.URL.Query())
+		w.Write([]byte(`{"organization":"acme","start_date":"2026-12-01","end_date":"2026-12-02","group_by":"service","filter":{},"usage_cents":0,"usage":[]}`))
+	})
+
+	day := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
+	for _, q := range []BillingUsageQuery{{GroupBy: "service"}, {GroupBy: "service", From: day}, {GroupBy: "service", To: day}} {
+		_, _, err := client.GetBillingUsage(ctx, "acme", q)
+		require.NoError(t, err)
+	}
+
+	assert.Equal(t, []url.Values{
+		{"group_by": {"service"}},
+		{"group_by": {"service"}, "start_date": {"2026-11-20"}},
+		{"group_by": {"service"}, "end_date": {"2026-11-20"}},
+	}, queries)
+}
+
 func testChallengeHeader(t *testing.T) string {
 	t.Helper()
 

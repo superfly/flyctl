@@ -178,10 +178,11 @@ func (c *Client) GetCreditCheckout(ctx context.Context, orgSlug, id string) (*Cr
 
 // GetBillingUsage returns nil and how long to wait while Fly.io gathers the usage.
 func (c *Client) GetBillingUsage(ctx context.Context, orgSlug string, q BillingUsageQuery) (*BillingUsage, time.Duration, error) {
-	query := url.Values{
-		"start_date": {q.From.Format(time.DateOnly)},
-		"end_date":   {q.To.Format(time.DateOnly)},
-		"group_by":   {q.GroupBy},
+	query := url.Values{"group_by": {q.GroupBy}}
+	for key, day := range map[string]time.Time{"start_date": q.From, "end_date": q.To} {
+		if !day.IsZero() {
+			query.Set(key, day.Format(time.DateOnly))
+		}
 	}
 	for key, value := range map[string]string{"service": q.Service, "app": q.App, "sprite": q.Sprite} {
 		if value != "" {

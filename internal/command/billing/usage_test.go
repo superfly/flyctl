@@ -13,6 +13,10 @@ import (
 	"github.com/superfly/flyctl/internal/uiex"
 )
 
+func init() {
+	usageNow = func() time.Time { return time.Date(2026, 12, 2, 18, 0, 0, 0, time.UTC) }
+}
+
 func dec2Query(groupBy string) uiex.BillingUsageQuery {
 	day := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
 
@@ -46,7 +50,7 @@ const byService = `{
 	"usage_cents": 649.7001,
 	"usage": [
 		{"service": "apps", "organization": "acme", "usage_cents": 300.4001, "products": [
-			{"product": "Machines Shared CPU 1x (sjc)", "quantity": 2976000, "unit": null, "unit_price_cents": 0.000100929, "usage_cents": 300.4},
+			{"product": "Machines Shared CPU 1x (sjc)", "quantity": 826.667, "unit": "hours", "unit_price_cents": 0.363344, "usage_cents": 300.4},
 			{"product": "Bandwidth: Egress (sin)", "quantity": 17822, "unit": null, "unit_price_cents": null, "usage_cents": 0.0001}
 		]},
 		{"service": "sprites", "organization": "acme", "usage_cents": 174.3, "products": [
@@ -54,7 +58,7 @@ const byService = `{
 			{"product": "Sprites: RAM", "quantity": 11.1086, "unit": "GB-hours", "unit_price_cents": 2.1875, "usage_cents": 24.3}
 		]},
 		{"service": "apps", "organization": "acme-child", "usage_cents": 120, "products": [
-			{"product": "Machines Shared CPU 1x (sjc)", "quantity": 1188960, "unit": null, "unit_price_cents": 0.000100929, "usage_cents": 120}
+			{"product": "Machines Shared CPU 1x (sjc)", "quantity": 330.267, "unit": "hours", "unit_price_cents": 0.363344, "usage_cents": 120}
 		]},
 		{"service": "other", "organization": "acme", "usage_cents": 55, "products": [
 			{"product": "Managed Postgres Basic", "quantity": 1, "unit": null, "unit_price_cents": null, "usage_cents": 55}
@@ -69,12 +73,16 @@ func TestUsageByService(t *testing.T) {
 	require.NoError(t, r.err)
 	assert.Equal(t, `Period: Dec 2 to Dec 2, 2026 (usage before credits)
  SERVICE           │ PRODUCT                      │ AMOUNT
- Apps              │ Machines Shared CPU 1x (sjc) │ $3.00
+ Apps              │                              │ $3.00
+                   │ Machines Shared CPU 1x (sjc) │ $3.00
                    │ Bandwidth: Egress (sin)      │ <$0.01
- Sprites           │ Sprites: CPU                 │ $1.50
+ Sprites           │                              │ $1.74
+                   │ Sprites: CPU                 │ $1.50
                    │ Sprites: RAM                 │ $0.24
- Apps (acme-child) │ Machines Shared CPU 1x (sjc) │ $1.20
- Other             │ Managed Postgres Basic       │ $0.55
+ Apps (acme-child) │                              │ $1.20
+                   │ Machines Shared CPU 1x (sjc) │ $1.20
+ Other             │                              │ $0.55
+                   │ Managed Postgres Basic       │ $0.55
  Total             │                              │ $6.50
 
 `, trimLines(r.stdout))
@@ -87,7 +95,7 @@ func TestUsageJSONIsTheAPIResponse(t *testing.T) {
 	require.NoError(t, r.err)
 	assert.JSONEq(t, byService, r.stdout)
 	assert.Contains(t, r.stdout, "{\n    \"organization\": \"acme\",\n    \"start_date\": \"2026-12-02\",")
-	assert.Contains(t, r.stdout, `"unit_price_cents": 0.000100929,`)
+	assert.Contains(t, r.stdout, `"unit_price_cents": 0.363344,`)
 }
 
 const byApp = `{
@@ -123,7 +131,7 @@ func TestUsageByApp(t *testing.T) {
  idle             │ <$0.01
  Total            │ $2.85
 
-Apps only. All usage: fly billing usage -o acme --from 2026-12-02 --to 2026-12-02
+Only apps. All usage: fly billing usage -o acme --from 2026-12-02 --to 2026-12-02
 `, trimLines(r.stdout))
 
 	r = h.run(t, runUsage, "usage", append(dec2, "--by", "app", "--json")...)
@@ -171,7 +179,7 @@ func TestUsageBySprite(t *testing.T) {
  dt-sprite-cost              │ $0.05 │ $0.01 │ <$0.01  │ $0.06
  Total                       │ $1.25 │ $0.82 │ $0.16   │ $2.24
 
-Sprites only. All usage: fly billing usage -o acme --from 2026-12-02 --to 2026-12-02
+Only Sprites. All usage: fly billing usage -o acme --from 2026-12-02 --to 2026-12-02
 `, trimLines(r.stdout))
 
 	r = h.run(t, runUsage, "usage", append(dec2, "--by", "sprite", "--json")...)
@@ -192,15 +200,16 @@ func TestUsageFilters(t *testing.T) {
 			body: `{"organization": "acme", "start_date": "2026-12-02", "end_date": "2026-12-02", "group_by": "service",
 				"filter": {"service": "apps", "app": "web", "sprite": null}, "usage_cents": 109.4,
 				"usage": [{"service": "apps", "organization": "acme", "usage_cents": 109.4, "products": [
-					{"product": "Machines Shared CPU 1x (sjc)", "quantity": 1080000, "unit": null, "unit_price_cents": 0.000100929, "usage_cents": 109},
+					{"product": "Machines Shared CPU 1x (sjc)", "quantity": 300, "unit": "hours", "unit_price_cents": 0.363344, "usage_cents": 109},
 					{"product": "Volumes", "quantity": 0.8, "unit": null, "unit_price_cents": 0.5, "usage_cents": 0.4}
 				]}]}`,
 			table: ` APP   │ PRODUCT                      │ AMOUNT
- web   │ Machines Shared CPU 1x (sjc) │ $1.09
+ web   │                              │ $1.09
+       │ Machines Shared CPU 1x (sjc) │ $1.09
        │ Volumes                      │ <$0.01
  Total │                              │ $1.09
 
-App web only. All usage: fly billing usage -o acme --from 2026-12-02 --to 2026-12-02
+Only app web. All usage: fly billing usage -o acme --from 2026-12-02 --to 2026-12-02
 `,
 		},
 		{
@@ -213,7 +222,7 @@ App web only. All usage: fly billing usage -o acme --from 2026-12-02 --to 2026-1
  web   │ $1.09
  Total │ $1.09
 
-App web only. All usage: fly billing usage -o acme --from 2026-12-02 --to 2026-12-02
+Only app web. All usage: fly billing usage -o acme --from 2026-12-02 --to 2026-12-02
 `,
 		},
 		{
@@ -225,10 +234,11 @@ App web only. All usage: fly billing usage -o acme --from 2026-12-02 --to 2026-1
 					{"product": "Sprites: RAM", "quantity": 22.8571, "unit": "GB-hours", "unit_price_cents": 2.1875, "usage_cents": 50}
 				]}]}`,
 			table: ` SPRITE                    │ PRODUCT      │ AMOUNT
- moonbase/dev (acme-child) │ Sprites: RAM │ $0.50
+ moonbase/dev (acme-child) │              │ $0.50
+                           │ Sprites: RAM │ $0.50
  Total                     │              │ $0.50
 
-Sprite moonbase/dev only. All usage: fly billing usage -o acme --from 2026-12-02 --to 2026-12-02
+Only Sprite moonbase/dev. All usage: fly billing usage -o acme --from 2026-12-02 --to 2026-12-02
 `,
 		},
 		{
@@ -243,18 +253,42 @@ Sprite moonbase/dev only. All usage: fly billing usage -o acme --from 2026-12-02
  dev    │ $1.20 │ $0.00 │ $0.00   │ $1.20
  Total  │ $1.20 │ $0.00 │ $0.00   │ $1.20
 
-Sprite dev only. All usage: fly billing usage -o acme --from 2026-12-02 --to 2026-12-02
+Only Sprite dev. All usage: fly billing usage -o acme --from 2026-12-02 --to 2026-12-02
 `,
 		},
 		{
 			args:  []string{"--service", "other"},
 			query: uiex.BillingUsageQuery{GroupBy: "service", Service: "other"},
 			body: `{"organization": "acme", "start_date": "2026-12-02", "end_date": "2026-12-02", "group_by": "service",
-				"filter": {"service": "other", "app": null, "sprite": null}, "usage_cents": 0, "usage": []}`,
+				"filter": {"service": "other", "app": null, "sprite": null}, "usage_cents": 0.3,
+				"usage": [{"service": "other", "organization": "acme", "usage_cents": 0.3, "products": []}]}`,
+			table: ` SERVICE │ PRODUCT │ AMOUNT
+ Other   │         │ <$0.01
+ Total   │         │ <$0.01
+
+Only other usage. All usage: fly billing usage -o acme --from 2026-12-02 --to 2026-12-02
+`,
+		},
+		{
+			args:  []string{"--service", "sprites"},
+			query: uiex.BillingUsageQuery{GroupBy: "service", Service: "sprites"},
+			body: `{"organization": "acme", "start_date": "2026-12-02", "end_date": "2026-12-02", "group_by": "service",
+				"filter": {"service": "sprites", "app": null, "sprite": null}, "usage_cents": 0.0, "usage": []}`,
 			table: ` SERVICE │ PRODUCT │ AMOUNT
  Total   │         │ $0.00
 
-Other usage only. All usage: fly billing usage -o acme --from 2026-12-02 --to 2026-12-02
+Only Sprites. All usage: fly billing usage -o acme --from 2026-12-02 --to 2026-12-02
+`,
+		},
+		{
+			args:  []string{"--sprite", "nope"},
+			query: uiex.BillingUsageQuery{GroupBy: "service", Sprite: "nope"},
+			body: `{"organization": "acme", "start_date": "2026-12-02", "end_date": "2026-12-02", "group_by": "service",
+				"filter": {"service": "sprites", "app": null, "sprite": "nope"}, "usage_cents": 0.0, "usage": []}`,
+			table: ` SPRITE │ PRODUCT │ AMOUNT
+ Total  │         │ $0.00
+
+No usage for Sprite nope. Each Sprite's name: fly billing usage -o acme --by sprite --from 2026-12-02 --to 2026-12-02
 `,
 		},
 	} {
@@ -268,24 +302,25 @@ Other usage only. All usage: fly billing usage -o acme --from 2026-12-02 --to 20
 	}
 }
 
-func TestUsageDefaultsToThisMonthSoFar(t *testing.T) {
-	now := time.Now().UTC()
-	want := uiex.BillingUsageQuery{
-		From:    time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC),
-		To:      time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC),
-		GroupBy: "service",
+func TestUsageSendsOnlyTheDatesTheUserSets(t *testing.T) {
+	nov20 := time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
+	for _, tc := range []struct {
+		args []string
+		want uiex.BillingUsageQuery
+	}{
+		{nil, uiex.BillingUsageQuery{GroupBy: "service"}},
+		{[]string{"--to", "2026-11-20"}, uiex.BillingUsageQuery{GroupBy: "service", To: nov20}},
+		{[]string{"--from", "2026-11-20"}, uiex.BillingUsageQuery{GroupBy: "service", From: nov20}},
+		{[]string{"--from", "2026-09-01", "--to", "2026-10-06"}, uiex.BillingUsageQuery{
+			GroupBy: "service",
+			From:    time.Date(2026, 9, 1, 0, 0, 0, 0, time.UTC),
+			To:      time.Date(2026, 10, 6, 0, 0, 0, 0, time.UTC),
+		}},
+	} {
+		h := usageHarness(t, tc.want, byService)
+		r := h.run(t, runUsage, "usage", append([]string{"--org", "personal"}, tc.args...)...)
+		require.NoError(t, r.err, tc.args)
 	}
-	h := usageHarness(t, want, byService)
-
-	r := h.run(t, runUsage, "usage", "--org", "personal")
-	require.NoError(t, r.err)
-
-	want.From = time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
-	want.To = time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
-	h = usageHarness(t, want, byService)
-
-	r = h.run(t, runUsage, "usage", "--org", "personal", "--to", "2026-11-20")
-	require.NoError(t, r.err)
 }
 
 func TestUsageFlagErrors(t *testing.T) {
@@ -299,17 +334,25 @@ func TestUsageFlagErrors(t *testing.T) {
 		args []string
 		err  string
 	}{
-		{[]string{"--by", "product"}, `--by is service, app or sprite, not "product"`},
+		{[]string{"--by", "product"}, `--by is service, app or sprite, not "product". For this month's invoice, run fly billing`},
+		{[]string{"--by", "region"}, `--by is service, app or sprite, not "region"`},
 		{[]string{"--service", "machines"}, `--service is apps, sprites or other, not "machines"`},
 		{[]string{"--app", "web", "--sprite", "dev"}, "--app and --sprite can't be used together. Use one of them"},
 		{[]string{"--by", "sprite", "--app", "web"}, "--by sprite and --app can't be used together. To see one app, use --by app or --by service with --app"},
 		{[]string{"--by", "app", "--sprite", "dev"}, "--by app and --sprite can't be used together. To see one Sprite, use --by sprite or --by service with --sprite"},
 		{[]string{"--by", "app", "--service", "sprites"}, "--by app and --service sprites can't be used together. Use --by service --service sprites or --by sprite"},
 		{[]string{"--by", "sprite", "--service", "other"}, "--by sprite and --service other can't be used together. Use --by service --service other"},
-		{[]string{"--app", "web", "--service", "other"}, "--app and --service other can't be used together: --app is in --service apps. Leave out --service"},
-		{[]string{"--sprite", "dev", "--service", "apps"}, "--sprite and --service apps can't be used together: --sprite is in --service sprites. Leave out --service"},
+		{[]string{"--app", "web", "--service", "other"}, "--app and --service other can't be used together: an app's usage is under --service apps. Leave out --service"},
+		{[]string{"--sprite", "dev", "--service", "apps"}, "--sprite and --service apps can't be used together: a Sprite's usage is under --service sprites. Leave out --service"},
+		{[]string{"--by", "app", "--app", "web", "--sprite", "dev"}, "--app and --sprite can't be used together. Use one of them"},
+		{[]string{"--by", "app", "--app", "web", "--service", "sprites"}, "--app and --service sprites can't be used together: an app's usage is under --service apps. Leave out --service"},
 		{[]string{"--from", "2026-11-30", "--to", "2026-11-01"}, "--to must not be before --from"},
-		{[]string{"--from", "2026-10-01", "--to", "2026-11-30"}, "--from and --to cover 35 days at most"},
+		{[]string{"--from", "2026-10-01", "--to", "2026-11-30"}, "--to must be at most 35 days after --from"},
+		{[]string{"--from", "2026-10-15"}, "--from is more than 35 days before today. Add --to, at most 35 days after --from"},
+		{[]string{"--from", "2026-12-05"}, "--from must not be after today (2026-12-02, UTC)"},
+		{[]string{"--to", "2026-12-10"}, "--to must not be after today (2026-12-02, UTC)"},
+		{[]string{"--from", "2026-08-01", "--to", "2026-08-31"}, "--from must not be before 2026-09-01 (the 1st of the month 3 months ago, UTC)"},
+		{[]string{"--to", "2026-08-31"}, "--to must not be before 2026-09-01 (the 1st of the month 3 months ago, UTC)"},
 		{[]string{"--from", "Nov 1"}, "--from must be a date like 2026-11-01"},
 		{[]string{"--to", "Nov 30"}, "--to must be a date like 2026-11-30"},
 	} {
@@ -348,4 +391,18 @@ func TestUsageGivesUp(t *testing.T) {
 
 	r := h.run(t, runUsage, "usage", "--org", "acme")
 	assert.EqualError(t, r.err, "Fly.io is still gathering the usage data. Try again in a few minutes")
+}
+
+func TestUsageMoney(t *testing.T) {
+	for cents, want := range map[float64]string{
+		0:      "$0.00",
+		0.0001: "<$0.01",
+		0.5:    "<$0.01",
+		0.9999: "<$0.01",
+		1:      "$0.01",
+		1.5:    "$0.02",
+		649.7:  "$6.50",
+	} {
+		assert.Equal(t, want, usageMoney(cents), cents)
+	}
 }

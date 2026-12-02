@@ -24,7 +24,8 @@ func New() *cobra.Command {
 		short = "Show and manage an organization's billing"
 		long  = `Show an organization's billing: its status, plan, credit, this month's
 usage and, for org admins only, its spend alert. The subcommands show its
-credits, buy credit, manage the spend alert and break down this month's usage.`
+credits, buy credit, manage the spend alert and show usage by service, app or
+Sprite since the 1st of the month 3 months ago.`
 	)
 
 	cmd := command.New("billing", short, long, runOverview, command.RequireSession)

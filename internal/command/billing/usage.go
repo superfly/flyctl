@@ -22,7 +22,10 @@ import (
 	"github.com/superfly/flyctl/iostreams"
 )
 
-var usageWait = 2 * time.Minute
+var (
+	usageWait = 2 * time.Minute
+	usageNow  = time.Now
+)
 
 func newUsage() *cobra.Command {
 	const (
@@ -31,12 +34,14 @@ func newUsage() *cobra.Command {
 month so far. Today's usage is what Fly.io's billing system had up to a few hours
 ago. For this month's invoice after credits, run fly billing.
 
-By default, each product is listed under its service: Apps, Sprites or Other
-(such as a Managed Postgres cluster). --service, --app and --sprite show only part
-of the usage. --by app shows one row per app, and --by sprite each Sprite's CPU,
-RAM and storage. The total is always the total of the rows shown. Usage that no
-single Sprite owns, such as storage traffic, has its own row. An amount under one
-cent shows as <$0.01.
+By default, each service (Apps, Sprites or Other, such as a Managed Postgres
+cluster) has a row with its total, and its products are listed under it.
+--service, --app and --sprite show only part of the usage. --by app shows only
+apps, one row per app, and --by sprite only Sprites, with each Sprite's CPU, RAM
+and storage. Usage that no single Sprite owns, such as storage traffic, has its
+own row. Total is the usage the view shows. Each amount is rounded on its own, so
+the rows can add up to a little more or less than Total. An amount under one cent
+shows as <$0.01. The dates are UTC days.
 
 --json prints the API's response: one entry per service, app or Sprite, each with
 its products.`
@@ -44,7 +49,7 @@ its products.`
 
 	cmd := command.New("usage", short, long, runUsage, command.RequireSession)
 	cmd.Args = cobra.NoArgs
-	cmd.Example = `  # This month's usage, each product under its service
+	cmd.Example = `  # This month's usage, by service with each service's products
   fly billing usage -o my-org
 
   # Each app's usage in November
@@ -62,12 +67,12 @@ its products.`
 	flag.Add(cmd,
 		flag.Org(),
 		flag.JSONOutput(),
-		flag.String{Name: "by", Default: "service", Description: "Group by service (a row per product), app or sprite"},
+		flag.String{Name: "by", Default: "service", Description: "Group by service (each with its products), app or sprite"},
 		flag.String{Name: "service", Description: "Only one service: apps, sprites or other"},
 		flag.String{Name: "app", Shorthand: "a", Description: "Only this app"},
-		flag.String{Name: "sprite", Description: "Only this Sprite"},
-		flag.String{Name: "from", Description: "The first day, YYYY-MM-DD (default: the 1st of this month)"},
-		flag.String{Name: "to", Description: "The last day, YYYY-MM-DD (default: today; 35 days at most)"},
+		flag.String{Name: "sprite", Description: "Only this Sprite, by the name as --by sprite shows it"},
+		flag.String{Name: "from", Description: "The first day, YYYY-MM-DD in UTC, from the 1st of the month 3 months ago (default: the 1st of --to's month)"},
+		flag.String{Name: "to", Description: "The last day, YYYY-MM-DD in UTC, at most 35 days after --from (default: today)"},
 	)
 
 	return cmd
@@ -85,6 +90,10 @@ func usageQuery(ctx context.Context) (uiex.BillingUsageQuery, error) {
 		Sprite:  flag.GetString(ctx, "sprite"),
 	}
 	if !slices.Contains([]string{"service", "app", "sprite"}, q.GroupBy) {
+		if q.GroupBy == "product" {
+			return q, fmt.Errorf("--by is service, app or sprite, not %q. For this month's invoice, run fly billing", q.GroupBy)
+		}
+
 		return q, fmt.Errorf("--by is service, app or sprite, not %q", q.GroupBy)
 	}
 	if q.Service != "" && !slices.Contains([]string{"apps", "sprites", "other"}, q.Service) {
@@ -93,10 +102,10 @@ func usageQuery(ctx context.Context) (uiex.BillingUsageQuery, error) {
 
 	var sources []usageSource
 	for _, s := range []usageSource{
-		{"--by " + q.GroupBy, usageServiceOf[q.GroupBy]},
 		{"--app", impliedService(q.App, "apps")},
 		{"--sprite", impliedService(q.Sprite, "sprites")},
 		{"--service " + q.Service, q.Service},
+		{"--by " + q.GroupBy, usageServiceOf[q.GroupBy]},
 	} {
 		if s.service != "" && !slices.ContainsFunc(sources, func(o usageSource) bool { return o.service == s.service }) {
 			sources = append(sources, s)
@@ -118,49 +127,61 @@ func impliedService(name, service string) string {
 }
 
 func usageConflict(a, b usageSource) error {
-	both := fmt.Sprintf("%s and %s can't be used together", a.flag, b.flag)
 	switch {
-	case b.flag == "--sprite" && a.flag == "--app":
-		return fmt.Errorf("%s. Use one of them", both)
-	case strings.HasPrefix(b.flag, "--service"):
-		if !strings.HasPrefix(a.flag, "--by") {
-			return fmt.Errorf("%s: %s is in --service %s. Leave out --service", both, a.flag, a.service)
-		}
-		ways := []string{"--by service --service " + b.service}
+	case a.flag == "--app" && b.flag == "--sprite":
+		return fmt.Errorf("--app and --sprite can't be used together. Use one of them")
+	case !strings.HasPrefix(b.flag, "--by"):
+		whose := map[string]string{"--app": "an app's", "--sprite": "a Sprite's"}[a.flag]
+		return fmt.Errorf("%s and %s can't be used together: %s usage is under --service %s. Leave out --service", a.flag, b.flag, whose, a.service)
+	case strings.HasPrefix(a.flag, "--service"):
+		ways := []string{"--by service --service " + a.service}
 		for by, service := range usageServiceOf {
-			if service == b.service {
+			if service == a.service {
 				ways = append(ways, "--by "+by)
 			}
 		}
 
-		return fmt.Errorf("%s. Use %s", both, strings.Join(ways, " or "))
+		return fmt.Errorf("%s and %s can't be used together. Use %s", b.flag, a.flag, strings.Join(ways, " or "))
 	default:
-		name := strings.TrimPrefix(b.flag, "--")
-		return fmt.Errorf("%s. To see one %s, use --by %s or --by service with %s", both, map[string]string{"app": "app", "sprite": "Sprite"}[name], name, b.flag)
+		name := strings.TrimPrefix(a.flag, "--")
+		return fmt.Errorf("%s and %s can't be used together. To see one %s, use --by %s or --by service with %s", b.flag, a.flag, map[string]string{"app": "app", "sprite": "Sprite"}[name], name, a.flag)
 	}
 }
 
 func usageDates(ctx context.Context, q *uiex.BillingUsageQuery) error {
-	now := time.Now().UTC()
-	q.To = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	now := usageNow().UTC()
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	oldest := time.Date(now.Year(), now.Month()-3, 1, 0, 0, 0, 0, time.UTC)
 
-	var err error
-	if s := flag.GetString(ctx, "to"); s != "" {
-		if q.To, err = time.Parse(time.DateOnly, s); err != nil {
-			return fmt.Errorf("--to must be a date like 2026-11-30")
+	for _, d := range []struct {
+		name, example string
+		day           *time.Time
+	}{{"--from", "2026-11-01", &q.From}, {"--to", "2026-11-30", &q.To}} {
+		s := flag.GetString(ctx, strings.TrimPrefix(d.name, "--"))
+		if s == "" {
+			continue
 		}
-	}
-	q.From = time.Date(q.To.Year(), q.To.Month(), 1, 0, 0, 0, 0, time.UTC)
-	if s := flag.GetString(ctx, "from"); s != "" {
-		if q.From, err = time.Parse(time.DateOnly, s); err != nil {
-			return fmt.Errorf("--from must be a date like 2026-11-01")
+		day, err := time.Parse(time.DateOnly, s)
+		switch {
+		case err != nil:
+			return fmt.Errorf("%s must be a date like %s", d.name, d.example)
+		case day.After(today):
+			return fmt.Errorf("%s must not be after today (%s, UTC)", d.name, today.Format(time.DateOnly))
+		case day.Before(oldest):
+			return fmt.Errorf("%s must not be before %s (the 1st of the month 3 months ago, UTC)", d.name, oldest.Format(time.DateOnly))
 		}
+		*d.day = day
 	}
-	if q.To.Before(q.From) {
+
+	switch {
+	case q.From.IsZero() || q.To.IsZero():
+		if !q.From.IsZero() && today.Sub(q.From) > 35*24*time.Hour {
+			return fmt.Errorf("--from is more than 35 days before today. Add --to, at most 35 days after --from")
+		}
+	case q.To.Before(q.From):
 		return fmt.Errorf("--to must not be before --from")
-	}
-	if q.To.Sub(q.From) > 35*24*time.Hour {
-		return fmt.Errorf("--from and --to cover 35 days at most")
+	case q.To.Sub(q.From) > 35*24*time.Hour:
+		return fmt.Errorf("--to must be at most 35 days after --from")
 	}
 
 	return nil
@@ -245,8 +266,11 @@ func showUsage(io *iostreams.IOStreams, usage *uiex.BillingUsage) error {
 		return err
 	}
 
-	if part := usagePart(usage.Filter); part != "" {
-		fmt.Fprintf(io.Out, "%s only. All usage: fly billing usage -o %s --from %s --to %s\n", part, usage.Organization, usage.StartDate, usage.EndDate)
+	switch part := usagePart(usage.Filter); {
+	case usage.Filter.Sprite != nil && len(usage.Usage) == 0:
+		fmt.Fprintf(io.Out, "No usage for Sprite %s. Each Sprite's name: fly billing usage -o %s --by sprite --from %s --to %s\n", *usage.Filter.Sprite, usage.Organization, usage.StartDate, usage.EndDate)
+	case part != "":
+		fmt.Fprintf(io.Out, "Only %s. All usage: fly billing usage -o %s --from %s --to %s\n", part, usage.Organization, usage.StartDate, usage.EndDate)
 	}
 
 	return nil
@@ -292,14 +316,9 @@ func productRows(usage *uiex.BillingUsage) [][]string {
 		}
 		name = rowLabel(usage.Organization, entry.Organization, name)
 
-		if len(entry.Products) == 0 {
-			rows = append(rows, []string{name, "", usageMoney(entry.UsageCents)})
-		}
-		for i, p := range entry.Products {
-			if i > 0 {
-				name = ""
-			}
-			rows = append(rows, []string{name, p.Product, usageMoney(p.UsageCents)})
+		rows = append(rows, []string{name, "", usageMoney(entry.UsageCents)})
+		for _, p := range entry.Products {
+			rows = append(rows, []string{"", p.Product, usageMoney(p.UsageCents)})
 		}
 	}
 
@@ -309,13 +328,15 @@ func productRows(usage *uiex.BillingUsage) [][]string {
 func usagePart(filter uiex.BillingUsageFilter) string {
 	switch {
 	case filter.App != nil:
-		return "App " + *filter.App
+		return "app " + *filter.App
 	case filter.Sprite != nil:
 		return "Sprite " + *filter.Sprite
 	case filter.Service == nil:
 		return ""
 	case *filter.Service == "other":
-		return "Other usage"
+		return "other usage"
+	case *filter.Service == "apps":
+		return "apps"
 	default:
 		return serviceNames[*filter.Service]
 	}
