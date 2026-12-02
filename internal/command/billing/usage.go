@@ -31,18 +31,20 @@ func newUsage() *cobra.Command {
 month so far. Today's usage is what Fly.io's billing system had up to a few hours
 ago. For this month's invoice after credits, run fly billing.
 
---by sets the rows: service (the default: apps, Sprites and other usage, such as a
-Managed Postgres cluster), app or sprite. --service, --app and --sprite show only
-part of the usage. --by app shows only apps, and --by sprite only Sprites. The total
-is always the total of the rows shown. Usage that no single Sprite owns, such as
-storage traffic, has its own row.
+By default, each product is listed under its service: Apps, Sprites or Other
+(such as a Managed Postgres cluster). --service, --app and --sprite show only part
+of the usage. --by app shows one row per app, and --by sprite each Sprite's CPU,
+RAM and storage. The total is always the total of the rows shown. Usage that no
+single Sprite owns, such as storage traffic, has its own row. An amount under one
+cent shows as <$0.01.
 
---json prints the API's response: one entry per row, each with its products.`
+--json prints the API's response: one entry per service, app or Sprite, each with
+its products.`
 	)
 
 	cmd := command.New("usage", short, long, runUsage, command.RequireSession)
 	cmd.Args = cobra.NoArgs
-	cmd.Example = `  # All usage this month, by service
+	cmd.Example = `  # This month's usage, each product under its service
   fly billing usage -o my-org
 
   # Each app's usage in November
@@ -51,7 +53,7 @@ storage traffic, has its own row.
   # Each Sprite's CPU, RAM and storage
   fly billing usage -o my-org --by sprite
 
-  # One app, or one Sprite
+  # The products of one app, or of one Sprite
   fly billing usage -o my-org --app my-app
   fly billing usage -o my-org --sprite my-sprite
 
@@ -60,7 +62,7 @@ storage traffic, has its own row.
 	flag.Add(cmd,
 		flag.Org(),
 		flag.JSONOutput(),
-		flag.String{Name: "by", Default: "service", Description: "Rows by service, app or sprite"},
+		flag.String{Name: "by", Default: "service", Description: "Group by service (a row per product), app or sprite"},
 		flag.String{Name: "service", Description: "Only one service: apps, sprites or other"},
 		flag.String{Name: "app", Shorthand: "a", Description: "Only this app"},
 		flag.String{Name: "sprite", Description: "Only this Sprite"},
@@ -226,15 +228,18 @@ func showUsage(io *iostreams.IOStreams, usage *uiex.BillingUsage) error {
 
 	fmt.Fprintf(io.Out, "Period: %s to %s (usage before credits)\n", from.Format("Jan 2"), date(to))
 
-	if usage.GroupBy == "sprite" {
+	switch usage.GroupBy {
+	case "sprite":
 		err = render.Table(io.Out, "", spriteRows(usage), "Sprite", "CPU", "RAM", "Storage", "Total")
-	} else {
+	case "app":
 		rows := make([][]string, 0, len(usage.Usage)+1)
 		for _, entry := range usage.Usage {
-			rows = append(rows, []string{rowLabel(usage.Organization, entry.Organization, entryName(entry)), money(cents(entry.UsageCents))})
+			rows = append(rows, []string{rowLabel(usage.Organization, entry.Organization, entryName(entry)), usageMoney(entry.UsageCents)})
 		}
-		rows = append(rows, []string{"Total", money(cents(usage.UsageCents))})
-		err = render.Table(io.Out, "", rows, map[string]string{"service": "Service", "app": "App"}[usage.GroupBy], "Amount")
+		rows = append(rows, []string{"Total", usageMoney(usage.UsageCents)})
+		err = render.Table(io.Out, "", rows, "App", "Amount")
+	default:
+		err = render.Table(io.Out, "", productRows(usage), productColumn(usage.Filter), "Product", "Amount")
 	}
 	if err != nil {
 		return err
@@ -262,6 +267,43 @@ func entryName(entry uiex.BillingUsageEntry) string {
 	default:
 		return ""
 	}
+}
+
+func productColumn(filter uiex.BillingUsageFilter) string {
+	switch {
+	case filter.App != nil:
+		return "App"
+	case filter.Sprite != nil:
+		return "Sprite"
+	default:
+		return "Service"
+	}
+}
+
+func productRows(usage *uiex.BillingUsage) [][]string {
+	var rows [][]string
+	for _, entry := range usage.Usage {
+		name := entryName(entry)
+		switch {
+		case usage.Filter.App != nil:
+			name = *usage.Filter.App
+		case usage.Filter.Sprite != nil:
+			name = *usage.Filter.Sprite
+		}
+		name = rowLabel(usage.Organization, entry.Organization, name)
+
+		if len(entry.Products) == 0 {
+			rows = append(rows, []string{name, "", usageMoney(entry.UsageCents)})
+		}
+		for i, p := range entry.Products {
+			if i > 0 {
+				name = ""
+			}
+			rows = append(rows, []string{name, p.Product, usageMoney(p.UsageCents)})
+		}
+	}
+
+	return append(rows, []string{"Total", "", usageMoney(usage.UsageCents)})
 }
 
 func usagePart(filter uiex.BillingUsageFilter) string {
@@ -304,7 +346,7 @@ func (s *spriteSums) add(products []uiex.BillingUsageProduct) {
 }
 
 func (s spriteSums) row(name string, total float64) []string {
-	return []string{name, money(cents(s.cpu)), money(cents(s.ram)), money(cents(s.storage)), money(cents(total))}
+	return []string{name, usageMoney(s.cpu), usageMoney(s.ram), usageMoney(s.storage), usageMoney(total)}
 }
 
 func spriteRows(usage *uiex.BillingUsage) [][]string {
@@ -318,6 +360,14 @@ func spriteRows(usage *uiex.BillingUsage) [][]string {
 	}
 
 	return append(rows, all.row("Total", usage.UsageCents))
+}
+
+func usageMoney(amount float64) string {
+	if amount > 0 && amount < 1 {
+		return "<$0.01"
+	}
+
+	return money(cents(amount))
 }
 
 func cents(amount float64) int {

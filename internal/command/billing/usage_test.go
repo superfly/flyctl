@@ -43,13 +43,15 @@ var dec2 = []string{"--org", "personal", "--from", "2026-12-02", "--to", "2026-1
 const byService = `{
 	"organization": "acme", "start_date": "2026-12-02", "end_date": "2026-12-02", "group_by": "service",
 	"filter": {"service": null, "app": null, "sprite": null},
-	"usage_cents": 649.7,
+	"usage_cents": 649.7001,
 	"usage": [
-		{"service": "apps", "organization": "acme", "usage_cents": 300.4, "products": [
-			{"product": "Machines Shared CPU 1x (sjc)", "quantity": 2976000, "unit": null, "unit_price_cents": 0.000100929, "usage_cents": 300.4}
+		{"service": "apps", "organization": "acme", "usage_cents": 300.4001, "products": [
+			{"product": "Machines Shared CPU 1x (sjc)", "quantity": 2976000, "unit": null, "unit_price_cents": 0.000100929, "usage_cents": 300.4},
+			{"product": "Bandwidth: Egress (sin)", "quantity": 17822, "unit": null, "unit_price_cents": null, "usage_cents": 0.0001}
 		]},
 		{"service": "sprites", "organization": "acme", "usage_cents": 174.3, "products": [
-			{"product": "Sprites: CPU", "quantity": 45.2727, "unit": "CPU-hours", "unit_price_cents": 3.85, "usage_cents": 174.3}
+			{"product": "Sprites: CPU", "quantity": 38.961, "unit": "CPU-hours", "unit_price_cents": 3.85, "usage_cents": 150},
+			{"product": "Sprites: RAM", "quantity": 11.1086, "unit": "GB-hours", "unit_price_cents": 2.1875, "usage_cents": 24.3}
 		]},
 		{"service": "apps", "organization": "acme-child", "usage_cents": 120, "products": [
 			{"product": "Machines Shared CPU 1x (sjc)", "quantity": 1188960, "unit": null, "unit_price_cents": 0.000100929, "usage_cents": 120}
@@ -66,12 +68,14 @@ func TestUsageByService(t *testing.T) {
 	r := h.run(t, runUsage, "usage", dec2...)
 	require.NoError(t, r.err)
 	assert.Equal(t, `Period: Dec 2 to Dec 2, 2026 (usage before credits)
- SERVICE           │ AMOUNT
- Apps              │ $3.00
- Sprites           │ $1.74
- Apps (acme-child) │ $1.20
- Other             │ $0.55
- Total             │ $6.50
+ SERVICE           │ PRODUCT                      │ AMOUNT
+ Apps              │ Machines Shared CPU 1x (sjc) │ $3.00
+                   │ Bandwidth: Egress (sin)      │ <$0.01
+ Sprites           │ Sprites: CPU                 │ $1.50
+                   │ Sprites: RAM                 │ $0.24
+ Apps (acme-child) │ Machines Shared CPU 1x (sjc) │ $1.20
+ Other             │ Managed Postgres Basic       │ $0.55
+ Total             │                              │ $6.50
 
 `, trimLines(r.stdout))
 }
@@ -116,7 +120,7 @@ func TestUsageByApp(t *testing.T) {
  web (acme-child) │ $1.20
  web              │ $1.09
  api              │ $0.56
- idle             │ $0.00
+ idle             │ <$0.01
  Total            │ $2.85
 
 Apps only. All usage: fly billing usage -o acme --from 2026-12-02 --to 2026-12-02
@@ -164,7 +168,7 @@ func TestUsageBySprite(t *testing.T) {
  dev                         │ $1.20 │ $0.30 │ $0.04   │ $1.55
  moonbase/dev (acme-child)   │ $0.00 │ $0.50 │ $0.00   │ $0.50
  Shared by the org's Sprites │ $0.00 │ $0.00 │ $0.13   │ $0.13
- dt-sprite-cost              │ $0.05 │ $0.01 │ $0.00   │ $0.06
+ dt-sprite-cost              │ $0.05 │ $0.01 │ <$0.01  │ $0.06
  Total                       │ $1.25 │ $0.82 │ $0.16   │ $2.24
 
 Sprites only. All usage: fly billing usage -o acme --from 2026-12-02 --to 2026-12-02
@@ -186,13 +190,45 @@ func TestUsageFilters(t *testing.T) {
 			args:  []string{"--app", "web"},
 			query: uiex.BillingUsageQuery{GroupBy: "service", App: "web"},
 			body: `{"organization": "acme", "start_date": "2026-12-02", "end_date": "2026-12-02", "group_by": "service",
-				"filter": {"service": "apps", "app": "web", "sprite": null}, "usage_cents": 109,
-				"usage": [{"service": "apps", "organization": "acme", "usage_cents": 109, "products": []}]}`,
-			table: ` SERVICE │ AMOUNT
- Apps    │ $1.09
- Total   │ $1.09
+				"filter": {"service": "apps", "app": "web", "sprite": null}, "usage_cents": 109.4,
+				"usage": [{"service": "apps", "organization": "acme", "usage_cents": 109.4, "products": [
+					{"product": "Machines Shared CPU 1x (sjc)", "quantity": 1080000, "unit": null, "unit_price_cents": 0.000100929, "usage_cents": 109},
+					{"product": "Volumes", "quantity": 0.8, "unit": null, "unit_price_cents": 0.5, "usage_cents": 0.4}
+				]}]}`,
+			table: ` APP   │ PRODUCT                      │ AMOUNT
+ web   │ Machines Shared CPU 1x (sjc) │ $1.09
+       │ Volumes                      │ <$0.01
+ Total │                              │ $1.09
 
 App web only. All usage: fly billing usage -o acme --from 2026-12-02 --to 2026-12-02
+`,
+		},
+		{
+			args:  []string{"--by", "app", "--app", "web"},
+			query: uiex.BillingUsageQuery{GroupBy: "app", App: "web"},
+			body: `{"organization": "acme", "start_date": "2026-12-02", "end_date": "2026-12-02", "group_by": "app",
+				"filter": {"service": "apps", "app": "web", "sprite": null}, "usage_cents": 109.4,
+				"usage": [{"app": "web", "organization": "acme", "usage_cents": 109.4, "products": []}]}`,
+			table: ` APP   │ AMOUNT
+ web   │ $1.09
+ Total │ $1.09
+
+App web only. All usage: fly billing usage -o acme --from 2026-12-02 --to 2026-12-02
+`,
+		},
+		{
+			args:  []string{"--sprite", "moonbase/dev"},
+			query: uiex.BillingUsageQuery{GroupBy: "service", Sprite: "moonbase/dev"},
+			body: `{"organization": "acme", "start_date": "2026-12-02", "end_date": "2026-12-02", "group_by": "service",
+				"filter": {"service": "sprites", "app": null, "sprite": "moonbase/dev"}, "usage_cents": 50,
+				"usage": [{"service": "sprites", "organization": "acme-child", "usage_cents": 50, "products": [
+					{"product": "Sprites: RAM", "quantity": 22.8571, "unit": "GB-hours", "unit_price_cents": 2.1875, "usage_cents": 50}
+				]}]}`,
+			table: ` SPRITE                    │ PRODUCT      │ AMOUNT
+ moonbase/dev (acme-child) │ Sprites: RAM │ $0.50
+ Total                     │              │ $0.50
+
+Sprite moonbase/dev only. All usage: fly billing usage -o acme --from 2026-12-02 --to 2026-12-02
 `,
 		},
 		{
@@ -215,8 +251,8 @@ Sprite dev only. All usage: fly billing usage -o acme --from 2026-12-02 --to 202
 			query: uiex.BillingUsageQuery{GroupBy: "service", Service: "other"},
 			body: `{"organization": "acme", "start_date": "2026-12-02", "end_date": "2026-12-02", "group_by": "service",
 				"filter": {"service": "other", "app": null, "sprite": null}, "usage_cents": 0, "usage": []}`,
-			table: ` SERVICE │ AMOUNT
- Total   │ $0.00
+			table: ` SERVICE │ PRODUCT │ AMOUNT
+ Total   │         │ $0.00
 
 Other usage only. All usage: fly billing usage -o acme --from 2026-12-02 --to 2026-12-02
 `,
