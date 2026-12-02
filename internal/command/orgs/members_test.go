@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
 
+	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/mock"
@@ -85,4 +86,85 @@ func TestRemoveReturnsOrganizationDetailsError(t *testing.T) {
 	cmd := newRemove()
 	require.NoError(t, cmd.Flags().Parse([]string{"acme", "bob@example.com"}))
 	require.ErrorIs(t, runRemove(flag.NewContext(ctx, cmd.Flags())), errOrgLookup)
+}
+
+// The email is the second argument when the slug is positional and the first
+// when the organization comes from --org or FLY_ORG. A slug that disagrees
+// with --org or FLY_ORG is an error and must not touch any organization.
+func TestInviteAndRemoveOrgAndEmailSources(t *testing.T) {
+	const email = "bob@example.com"
+
+	for _, sub := range []string{"invite", "remove"} {
+		for _, tc := range []struct {
+			name      string
+			env       string
+			args      []string
+			wantOrg   string
+			wantErr   string
+			wantEmail string
+		}{
+			{name: "positional slug", args: []string{"acme", email}, wantOrg: "acme", wantEmail: email},
+			{name: "env org and email", env: "acme", args: []string{email}, wantOrg: "acme", wantEmail: email},
+			{name: "flag org and email", args: []string{"--org", "acme", email}, wantOrg: "acme", wantEmail: email},
+			{name: "env org with matching slug", env: "acme", args: []string{"acme", email}, wantOrg: "acme", wantEmail: email},
+			{name: "env org with other slug", env: "personal", args: []string{"acme", email}, wantErr: "conflicts"},
+			{name: "flag org with other slug", args: []string{"--org", "personal", "acme", email}, wantErr: "conflicts"},
+		} {
+			t.Run(sub+" "+tc.name, func(t *testing.T) {
+				t.Setenv("FLY_ORG", tc.env)
+
+				var gotOrg, gotEmail string
+
+				io, _, _, _ := iostreams.Test()
+				ctx := config.NewContext(iostreams.NewContext(t.Context(), io), &config.Config{})
+				ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
+					GetOrganizationFunc: func(_ context.Context, slug string) (*uiex.Organization, error) {
+						gotOrg = slug
+
+						return &uiex.Organization{ID: slug + "-id", Slug: slug}, nil
+					},
+				})
+				ctx = flyutil.NewContextWithClient(ctx, &mock.Client{
+					GetDetailedOrganizationBySlugFunc: func(_ context.Context, slug string) (*fly.OrganizationDetails, error) {
+						d := &fly.OrganizationDetails{ID: slug + "-id", Slug: slug}
+						d.Members.Edges = []fly.OrganizationMembershipEdge{{Node: fly.User{ID: "u1", Email: email}}}
+
+						return d, nil
+					},
+					DeleteOrganizationMembershipFunc: func(_ context.Context, orgID, _ string) (string, string, error) {
+						gotOrg, gotEmail = orgID, email
+
+						return "", "", nil
+					},
+					CreateOrganizationInviteFunc: func(_ context.Context, orgID, e string) (*fly.Invitation, error) {
+						gotOrg, gotEmail = orgID, e
+
+						return &fly.Invitation{Email: e, Organization: &fly.Organization{Slug: orgID}}, nil
+					},
+				})
+
+				var cmd *cobra.Command
+				var run func(context.Context) error
+				if sub == "invite" {
+					cmd, run = newInvite(), runInvite
+				} else {
+					cmd, run = newRemove(), runRemove
+				}
+				flag.Add(cmd, flag.Org())
+				require.NoError(t, cmd.Flags().Parse(tc.args))
+
+				err := run(flag.NewContext(ctx, cmd.Flags()))
+				if tc.wantErr != "" {
+					require.ErrorContains(t, err, tc.wantErr)
+					require.Empty(t, gotOrg, "no organization should be touched")
+
+					return
+				}
+
+				require.NoError(t, err)
+				require.Equal(t, tc.wantOrg+"-id", gotOrg)
+				require.Equal(t, tc.wantEmail, gotEmail)
+			})
+		}
+	}
 }

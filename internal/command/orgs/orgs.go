@@ -47,11 +47,17 @@ Start with ` + "`fly orgs list`" + ` to see your organizations' slugs, then
 	return orgs
 }
 
-func emailFromSecondArgOrPrompt(ctx context.Context) (email string, err error) {
-	if args := flag.Args(ctx); len(args) > 1 {
-		email = args[1]
+// emailFromArgsOrPrompt returns the email argument. The email is the second
+// argument when the organization slug was given positionally, and the first
+// when the organization came from --org or FLY_ORG.
+func emailFromArgsOrPrompt(ctx context.Context, slugIsPositional bool) (email string, err error) {
+	idx := 0
+	if slugIsPositional {
+		idx = 1
+	}
 
-		return
+	if args := flag.Args(ctx); len(args) > idx {
+		return args[idx], nil
 	}
 
 	const msg = "Enter User Email:"
@@ -61,6 +67,34 @@ func emailFromSecondArgOrPrompt(ctx context.Context) (email string, err error) {
 	}
 
 	return
+}
+
+// orgAndEmailFromArgs resolves the organization and the member email for
+// commands shaped like `[slug] [email]`. A slug argument that names a
+// different organization than --org or FLY_ORG is an error, rather than
+// silently acting on one of them.
+func orgAndEmailFromArgs(ctx context.Context, filters ...Filter) (*uiex.Organization, string, error) {
+	args := flag.Args(ctx)
+
+	slugIsPositional := flag.GetOrg(ctx) == ""
+	if !slugIsPositional && len(args) > 1 {
+		if args[0] != flag.GetOrg(ctx) {
+			return nil, "", fmt.Errorf("organization argument %q conflicts with --org or FLY_ORG %q; pass only one", args[0], flag.GetOrg(ctx))
+		}
+		slugIsPositional = true
+	}
+
+	org, err := OrgFromEnvVarOrFirstArgOrSelect(ctx, filters...)
+	if err != nil {
+		return nil, "", err
+	}
+
+	email, err := emailFromArgsOrPrompt(ctx, slugIsPositional)
+	if err != nil {
+		return nil, "", err
+	}
+
+	return org, email, nil
 }
 
 var errSlugArgMustBeSpecified = prompt.NonInteractiveError("slug argument must be specified when not running interactively")
