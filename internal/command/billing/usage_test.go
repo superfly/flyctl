@@ -44,7 +44,7 @@ var spriteCosts = []uiex.BillingCostItem{
 	spriteLine("dev", "Sprites Reserved RAM (GiB-hours)", 30.2),
 	spriteLine("dev", "Sprites Cold Storage (GiB-hours)", 2.6),
 	spriteLine("dev", "Sprites Storage Egress (GiB)", 1.0),
-	spriteLine("dev", "Sprites Compute (complimentary)", -10.0),
+	spriteLine("dev", "Sprites Network Egress (GiB)", 0.6),
 	spriteLine("idle", "Sprites: CPU", 0.3),
 	sharedLine("Sprites Storage Egress (GiB)", 12.5),
 	sharedLine("Sprites Storage Writes (per 1,000 requests)", 0.25),
@@ -64,12 +64,12 @@ func TestUsageBySpriteColumns(t *testing.T) {
 	require.NoError(t, r.err)
 	assert.Equal(t, `Period: Dec 2 to Dec 2, 2026 (costs before credits)
  SPRITE         │ CPU   │ RAM   │ STORAGE │ TOTAL
- dev            │ $1.20 │ $0.30 │ $0.04   │ $1.44
+ dev            │ $1.20 │ $0.30 │ $0.04   │ $1.55
  dt-sprite-cost │ $0.05 │ $0.01 │ $0.00   │ $0.06
  Shared         │ $0.00 │ $0.00 │ $0.13   │ $0.13
- Sprites total  │ $1.26 │ $0.32 │ $0.16   │ $1.63
+ Sprites total  │ $1.26 │ $0.32 │ $0.16   │ $1.74
 
-Other costs: fly billing usage --by app
+Other costs: fly billing usage --by app -o acme --from 2026-12-02 --to 2026-12-02
 `, trimLines(r.stdout))
 }
 
@@ -81,21 +81,36 @@ func TestUsageBySpriteColumnsJSON(t *testing.T) {
 	assert.JSONEq(t, `{
 		"organization": "acme", "from": "2026-12-02", "to": "2026-12-02",
 		"sprites": [
-			{"sprite": "dev", "cpu_cents": 120, "ram_cents": 30, "storage_cents": 4, "total_cents": 144},
+			{"sprite": "dev", "cpu_cents": 120, "ram_cents": 30, "storage_cents": 4, "total_cents": 155},
 			{"sprite": "dt-sprite-cost", "cpu_cents": 5, "ram_cents": 1, "storage_cents": 0, "total_cents": 6}
 		],
 		"shared_cents": 13,
-		"total_cents": 163
+		"total_cents": 174
 	}`, r.stdout)
 }
 
 func TestUsageBySpriteHidesSharedWhenZero(t *testing.T) {
-	h := costsHarness(t, "sprite", spriteCosts[:3]...)
+	items := append(spriteCosts[:3:3], sharedLine("Sprites Storage Writes (per 1,000 requests)", 0.4))
+	h := costsHarness(t, "sprite", items...)
 
 	r := h.run(t, runUsage, "usage", append(dec2, "--by", "sprite")...)
 	require.NoError(t, r.err)
 	assert.NotContains(t, r.stdout, "Shared")
-	assert.Contains(t, trimLines(r.stdout), " Sprites total  │ $0.05 │ $0.01 │ $0.00   │ $0.06\n")
+	assert.Contains(t, trimLines(r.stdout), " Sprites total  │ $0.05 │ $0.01 │ $0.00   │ $0.07\n")
+}
+
+func TestUsageBySpriteSkipsLinesWithNoSprite(t *testing.T) {
+	items := append(spriteCosts[:3:3],
+		uiex.BillingCostItem{Name: "Sprites: CPU", Total: 50.0, SpriteInfo: &uiex.BillingCostSprite{}},
+		uiex.BillingCostItem{Name: "Sprites: CPU", Total: 70.0},
+	)
+	h := costsHarness(t, "sprite", items...)
+
+	r := h.run(t, runUsage, "usage", append(dec2, "--by", "sprite", "--json")...)
+	require.NoError(t, r.err)
+	got := decode(t, r.stdout)
+	assert.Equal(t, 6.0, got["total_cents"])
+	assert.Len(t, got["sprites"], 1)
 }
 
 var appCosts = []uiex.BillingCostItem{
@@ -107,6 +122,7 @@ var appCosts = []uiex.BillingCostItem{
 	appLine("api", "Machines Shared CPU 1x (sjc)", 55.5),
 	appLine("idle", "Machines Shared CPU 1x (sjc)", 0.2),
 	{Name: "Dedicated IPv4", Total: 200.0},
+	{Name: "Sprites CPU (CPU-hours)", Total: 3.0},
 }
 
 func TestUsageByAppRows(t *testing.T) {
@@ -118,9 +134,9 @@ func TestUsageByAppRows(t *testing.T) {
  APP           │ AMOUNT
  web           │ $1.09
  api           │ $0.56
- Sprites       │ $0.06
+ Sprites       │ $0.09
  Not in an app │ $2.00
- Total         │ $3.71
+ Total         │ $3.74
 
 `, trimLines(r.stdout))
 }
@@ -133,9 +149,9 @@ func TestUsageByAppRowsJSON(t *testing.T) {
 	assert.JSONEq(t, `{
 		"organization": "acme", "from": "2026-12-02", "to": "2026-12-02",
 		"apps": [{"app": "web", "total_cents": 109}, {"app": "api", "total_cents": 56}],
-		"sprites_cents": 6,
+		"sprites_cents": 9,
 		"not_in_app_cents": 200,
-		"total_cents": 371
+		"total_cents": 374
 	}`, r.stdout)
 }
 

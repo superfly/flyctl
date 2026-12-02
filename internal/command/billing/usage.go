@@ -30,7 +30,8 @@ func newUsage() *cobra.Command {
 comes to after credits, as on the billing page. With --by app, show each app's
 cost from --from to --to, with Sprites and costs not in an app on rows of their
 own. With --by sprite, show each Sprite's CPU, RAM and storage cost and the
-Sprites total. --by app and --by sprite show costs before credits. A paid
+Sprites total. Usage that no single Sprite owns, such as storage traffic, is
+on a Shared row. --by app and --by sprite show costs before credits. A paid
 plan's fee has its own invoice and isn't in these totals.`
 	)
 
@@ -259,7 +260,7 @@ func (s *spriteSums) add(item uiex.BillingCostItem) {
 		s.storage += item.Total
 	case slices.Contains(words, "cpu"):
 		s.cpu += item.Total
-	case slices.Contains(words, "ram"), slices.Contains(words, "memory"):
+	case slices.Contains(words, "ram"):
 		s.ram += item.Total
 	}
 	s.total += item.Total
@@ -339,7 +340,7 @@ func showSpriteCosts(ctx context.Context, org string, from, to time.Time, items 
 	if err := render.Table(io.Out, "", rows, "Sprite", "CPU", "RAM", "Storage", "Total"); err != nil {
 		return err
 	}
-	fmt.Fprintln(io.Out, "Other costs: fly billing usage --by app")
+	fmt.Fprintf(io.Out, "Other costs: fly billing usage --by app -o %s --from %s --to %s\n", org, out.From, out.To)
 
 	return nil
 }
