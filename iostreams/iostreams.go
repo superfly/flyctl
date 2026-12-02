@@ -48,7 +48,7 @@ type IOStreams struct {
 	pagerProcess *os.Process
 
 	neverPrompt bool
-	agentMarker string
+	agentRun    string
 
 	TempFileOverride *os.File
 }
@@ -246,16 +246,18 @@ func (s *IOStreams) SetNeverPrompt(v bool) {
 	s.neverPrompt = v
 }
 
-// SetPromptsOffForAgent records the coding-agent environment variable that
-// turned prompts off although there was a terminal.
-func (s *IOStreams) SetPromptsOffForAgent(marker string) {
-	s.agentMarker = marker
+// SetAgentRun records the environment variable showing that a coding agent
+// ran flyctl, or "" for none.
+func (s *IOStreams) SetAgentRun(marker string) {
+	s.agentRun = marker
 }
 
-// PromptsOffForAgent names the coding-agent environment variable that turned
-// prompts off although there was a terminal, or is "" when none did.
-func (s *IOStreams) PromptsOffForAgent() string {
-	return s.agentMarker
+// AgentRun names the environment variable showing that a coding agent ran
+// flyctl, whether or not FLY_NO_PROMPT=1 is also set, or is "" when no agent
+// did or FLY_NO_PROMPT=0 says a person is answering. Commands that wait for a
+// person, such as fly status --watch, use it to refuse instead of waiting.
+func (s *IOStreams) AgentRun() string {
+	return s.agentRun
 }
 
 func (s *IOStreams) StartProgressIndicator() {

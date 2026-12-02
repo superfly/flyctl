@@ -8,13 +8,14 @@ import (
 	"github.com/stretchr/testify/assert"
 
 	"github.com/superfly/flyctl/internal/flag/flagctx"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/iostreams"
 )
 
 // --watch needs a person at a terminal, not prompts: FLY_NO_PROMPT=1 in a
 // terminal lets it run, but no terminal or a coding agent doesn't.
 func TestWatchNeedsPersonAtTerminal(t *testing.T) {
-	const refused = "--watch is not supported for non-interactive sessions; run fly status without --watch"
+	const refused = "--watch is not supported for non-interactive sessions"
 
 	for _, tc := range []struct {
 		name        string
@@ -28,6 +29,8 @@ func TestWatchNeedsPersonAtTerminal(t *testing.T) {
 		{name: "stdin redirected", stdoutTTY: true, wantErr: refused},
 		{name: "stdout piped", stdinTTY: true, wantErr: refused},
 		{name: "coding agent with a terminal", stdinTTY: true, stdoutTTY: true, neverPrompt: true, agent: "CURSOR_AGENT", wantErr: refused},
+		// Under FLY_NO_PROMPT=1 the agent check is all that stops the loop.
+		{name: "coding agent with a terminal and FLY_NO_PROMPT=1", stdinTTY: true, stdoutTTY: true, neverPrompt: true, agent: "CLAUDECODE", wantErr: refused},
 		{name: "terminal", stdinTTY: true, stdoutTTY: true, wantErr: "--rate must be"},
 		{name: "terminal, FLY_NO_PROMPT=1", stdinTTY: true, stdoutTTY: true, neverPrompt: true, wantErr: "--rate must be"},
 	} {
@@ -36,7 +39,7 @@ func TestWatchNeedsPersonAtTerminal(t *testing.T) {
 			ios.SetStdinTTY(tc.stdinTTY)
 			ios.SetStdoutTTY(tc.stdoutTTY)
 			ios.SetNeverPrompt(tc.neverPrompt)
-			ios.SetPromptsOffForAgent(tc.agent)
+			ios.SetAgentRun(tc.agent)
 			ctx := iostreams.NewContext(context.Background(), ios)
 
 			// An invalid --rate stops runWatch right after the terminal
@@ -48,4 +51,13 @@ func TestWatchNeedsPersonAtTerminal(t *testing.T) {
 			assert.ErrorContains(t, runWatch(ctx), tc.wantErr)
 		})
 	}
+}
+
+func TestWatchRefusalSuggestsPlainStatus(t *testing.T) {
+	ios, _, _, _ := iostreams.Test()
+	ctx := iostreams.NewContext(context.Background(), ios)
+
+	err := runWatch(ctx)
+	assert.EqualError(t, err, "--watch is not supported for non-interactive sessions")
+	assert.Equal(t, "Run fly status without --watch to see the status once.", flyerr.GetErrorSuggestion(err))
 }

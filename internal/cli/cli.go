@@ -216,8 +216,9 @@ func printError(io *iostreams.IOStreams, cs *iostreams.ColorScheme, cmd *cobra.C
 		fmt.Fprintln(io.ErrOut)
 	}
 
-	// nonInteractiveSuggestion already explains the agent case.
-	if note := agentPromptNote(); note != "" && isPromptError(err) && nonInteractiveSuggestion(cmd, err) == "" {
+	// nonInteractiveSuggestion already explains the agent case, and an error
+	// with its own suggestion already says what to do instead.
+	if note := agentPromptNote(); note != "" && isPromptError(err) && nonInteractiveSuggestion(cmd, err) == "" && flyerr.GetErrorSuggestion(err) == "" {
 		fmt.Fprintln(io.ErrOut, wrapKeepingCode(note, 80))
 		fmt.Fprintln(io.ErrOut)
 	}

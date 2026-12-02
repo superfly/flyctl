@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/iostreams"
 )
@@ -65,7 +66,6 @@ func TestAgentTurnsPromptsOff(t *testing.T) {
 
 			assert.Equal(t, tc.interactive, ios.IsInteractive())
 			assert.Equal(t, tc.marker, promptsOffForAgent)
-			assert.Equal(t, tc.marker, ios.PromptsOffForAgent())
 		})
 	}
 }
@@ -168,7 +168,7 @@ func TestAgentAdviceOrder(t *testing.T) {
 	for _, err := range []error{
 		fmt.Errorf("wrapped: %w", prompt.ErrNonInteractive),
 		errors.New("a machine ID must be specified when not running interactively"),
-		errors.New("--watch is not supported for non-interactive sessions; run fly status without --watch"),
+		errors.New("--watch is not supported for non-interactive sessions"),
 	} {
 		ios, _, _, errOut := iostreams.Test()
 		printError(ios, ios.ColorScheme(), nil, err)
@@ -179,4 +179,54 @@ func TestAgentAdviceOrder(t *testing.T) {
 		assert.Less(t, strings.Index(out, "--yes"), strings.Index(out, "FLY_NO_PROMPT=0"), "%v:\n%s", err, out)
 		assert.Equal(t, 1, strings.Count(out, "FLY_NO_PROMPT=0"), "one explanation, not two: %s", out)
 	}
+}
+
+// fly status --watch and others that wait for a person refuse when an agent
+// ran flyctl, even if it set FLY_NO_PROMPT=1 itself, but not when
+// FLY_NO_PROMPT=0 says a person is answering.
+func TestAgentRun(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		env  map[string]string
+		want string
+	}{
+		{name: "no agent"},
+		{name: "no agent, FLY_NO_PROMPT=1", env: map[string]string{"FLY_NO_PROMPT": "1"}},
+		{name: "agent", env: map[string]string{"CLAUDECODE": "1"}, want: "CLAUDECODE"},
+		{name: "agent, FLY_NO_PROMPT=1", env: map[string]string{"CLAUDECODE": "1", "FLY_NO_PROMPT": "1"}, want: "CLAUDECODE"},
+		{name: "agent, FLY_NO_PROMPT=0", env: map[string]string{"CURSOR_AGENT": "1", "FLY_NO_PROMPT": "0"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			clearAgentMarkers(t)
+			t.Setenv("FLY_NO_PROMPT", "")
+
+			for k, v := range tc.env {
+				t.Setenv(k, v)
+			}
+
+			ios := ttyStreams()
+			ios.SetAgentRun("STALE")
+			setNeverPromptFromEnv(ios)
+
+			assert.Equal(t, tc.want, ios.AgentRun())
+		})
+	}
+}
+
+// An error that says what to do instead doesn't also get the generic agent
+// advice to pass a flag or --yes.
+func TestAgentNoteSkippedForErrorWithSuggestion(t *testing.T) {
+	clearAgentMarkers(t)
+	t.Setenv("FLY_NO_PROMPT", "")
+	t.Setenv("CLAUDECODE", "1")
+
+	setNeverPromptFromEnv(ttyStreams())
+
+	ios, _, _, errOut := iostreams.Test()
+	printError(ios, ios.ColorScheme(), nil, flyerr.WithSuggestion(
+		errors.New("--watch is not supported for non-interactive sessions"),
+		"Run fly status without --watch to see the status once."))
+
+	assert.Contains(t, errOut.String(), "Run fly status without --watch")
+	assert.NotContains(t, errOut.String(), "--yes")
 }
