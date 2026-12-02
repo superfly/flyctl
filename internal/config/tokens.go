@@ -363,7 +363,8 @@ func refreshTokensAtStartup(
 	}
 	orgCheck.done(now, updated.GetUserTokens(), err)
 
-	updated2, dischargeErr := ops.refreshDischargeTokens(ctx, updated, uucb, 30*time.Second)
+	// Keep the credential valid past the first background refresh tick.
+	updated2, dischargeErr := ops.refreshDischargeTokens(ctx, updated, uucb, 2*time.Minute)
 	if dischargeErr != nil {
 		log.Debugf("failed to update discharge tokens: %s", dischargeErr)
 	}
@@ -494,25 +495,27 @@ func doRefreshDischargeTokens(
 	nonInteractiveTimeout time.Duration,
 	interactiveTimeout time.Duration,
 ) (bool, error) {
+	before := t.Copy()
+	finish := func(err error) (bool, error) {
+		if err != nil {
+			preserveUsableDischarges(before, t, time.Now())
+		}
+
+		return !t.Equal(before), err
+	}
+
 	updateOpts := []tokens.UpdateOption{
 		tokens.WithDebugger(logger.FromContext(ctx)),
 		tokens.WithAdvancePrune(advancePrune),
 		tokens.WithDischargeTimeout(nonInteractiveTimeout),
 	}
 
-	// tokens discharged by the first pass have to be reported even if the
-	// second one fails: our callers decide whether to persist the tokens from
-	// this return value, and dropping it means re-fetching those discharges on
-	// every command.
-	var updatedParallel bool
-
 	if uucb != nil {
 		// Update without UserURLCallback to fetch tokens in parallel.
-		updated, err := t.Update(ctx, updateOpts...)
+		_, err := t.Update(ctx, updateOpts...)
 		if err == nil || !errors.Is(err, tp.ErrMissingUserURLCallback) {
-			return updated, err
+			return finish(err)
 		}
-		updatedParallel = updated
 
 		// Retry with UserURLCallback if a third party wants to send the user to
 		// their browser. This is the pass with a person in it, and the only one
@@ -523,9 +526,66 @@ func doRefreshDischargeTokens(
 		)
 	}
 
-	updated, err := t.Update(ctx, updateOpts...)
+	_, err := t.Update(ctx, updateOpts...)
 
-	return updated || updatedParallel, err
+	return finish(err)
+}
+
+// preserveUsableDischarges restores authentication discharges that Update
+// pruned speculatively when their replacement could not be fetched. It only
+// restores a still-valid discharge for a ticket retained by a permission
+// macaroon and never competes with a replacement that was fetched successfully.
+func preserveUsableDischarges(before, current *tokens.Tokens, now time.Time) {
+	requiredTickets := make(map[string]bool)
+	existingDischarges := make(map[string]bool)
+	currentMacaroons := current.GetMacaroonTokens()
+	for _, encoded := range currentMacaroons {
+		raw, err := macaroon.Parse(encoded)
+		if err != nil {
+			continue
+		}
+		for _, tokenBytes := range raw {
+			token, err := macaroon.Decode(tokenBytes)
+			if err != nil {
+				continue
+			}
+			if token.Location == flyio.LocationPermission {
+				for _, caveat := range macaroon.GetCaveats[*macaroon.Caveat3P](&token.UnsafeCaveats) {
+					requiredTickets[string(caveat.Ticket)] = true
+				}
+			} else {
+				existingDischarges[string(token.Nonce.KID)] = true
+			}
+		}
+	}
+
+	for _, encoded := range before.GetMacaroonTokens() {
+		raw, err := macaroon.Parse(encoded)
+		if err != nil {
+			continue
+		}
+		for _, tokenBytes := range raw {
+			token, err := macaroon.Decode(tokenBytes)
+			if err != nil || (token.Location != flyio.LocationAuthentication && token.Location != flyio.LocationNewAuthentication) {
+				continue
+			}
+			ticket := string(token.Nonce.KID)
+			if !requiredTickets[ticket] || existingDischarges[ticket] || !now.Before(token.Expiration()) {
+				continue
+			}
+			preserved := encoded
+			if len(raw) != 1 {
+				preserved, err = token.String()
+				if err != nil {
+					continue
+				}
+			}
+			currentMacaroons = append(currentMacaroons, preserved)
+			existingDischarges[ticket] = true
+		}
+	}
+
+	current.ReplaceMacaroonTokens(currentMacaroons)
 }
 
 // fetchOrgTokens checks that we macaroons for all orgs the user is a member of.
