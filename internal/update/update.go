@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"os/exec"
@@ -368,6 +369,41 @@ func CanUpdateThisInstallation() bool {
 	}
 
 	return strings.HasPrefix(binaryPath, installDir+string(filepath.Separator))
+}
+
+// InstallWritable returns an error when this process can't write where an
+// upgrade would replace flyctl, as in the sandboxes coding agents often run
+// in. Upgrading there fails, so callers can say so, or skip it, up front.
+func InstallWritable() error {
+	exe, err := os.Executable()
+	if err != nil {
+		return nil // can't tell; let the upgrade try
+	}
+
+	if resolved, err := filepath.EvalSymlinks(exe); err == nil {
+		exe = resolved
+	}
+
+	return writableDir(filepath.Dir(exe))
+}
+
+func writableDir(dir string) error {
+	f, err := os.CreateTemp(dir, ".flyctl-write-check-*")
+	if err != nil {
+		// The path names our probe file; the directory is already said.
+		var pathErr *fs.PathError
+		if errors.As(err, &pathErr) {
+			err = pathErr.Err
+		}
+
+		return fmt.Errorf("this process can't write to %s, where upgrading replaces flyctl: %w", dir, err)
+	}
+
+	name := f.Name()
+	f.Close()
+	os.Remove(name)
+
+	return nil
 }
 
 // Relaunch only returns on error

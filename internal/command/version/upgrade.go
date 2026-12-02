@@ -77,10 +77,14 @@ func runUpgrade(ctx context.Context) error {
 		return errors.New("cannot update this installation.\nthe environment variable FLYCTL_INSTALL must be set to the installation directory")
 	}
 
+	if err := update.InstallWritable(); err != nil {
+		return fmt.Errorf("can't upgrade flyctl: %w\nIf you're a coding agent in a sandbox, ask the user to run `%s version upgrade` in their own terminal", err, buildinfo.Name())
+	}
+
 	homebrew := update.IsUnderHomebrew()
 
 	if err = update.UpgradeInPlace(ctx, io, release.Prerelease, false); err != nil {
-		return err
+		return fmt.Errorf("upgrading flyctl failed (see the output above): %w", err)
 	}
 
 	err = printVersionUpgrade(ctx, buildinfo.Version(), homebrew)

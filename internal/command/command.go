@@ -448,7 +448,10 @@ func promptAndAutoUpdate(ctx context.Context) (context.Context, error) {
 
 	// The env.IsCI check is technically redundant (it should be done in update.Check), but
 	// it's nice to be extra cautious.
-	if cfg.AutoUpdate && !env.IsCI() && update.CanUpdateThisInstallation() {
+	// Skip installs this process can't write to, such as a coding agent's
+	// sandbox: the upgrade would fail every time, and a severely outdated
+	// flyctl would refuse to run the command at all.
+	if cfg.AutoUpdate && !env.IsCI() && update.CanUpdateThisInstallation() && update.InstallWritable() == nil {
 		if versionInvalidMsg != "" || current.SignificantlyBehind(latest) {
 			if !silent {
 				fmt.Fprintln(io.ErrOut, colorize.Green(fmt.Sprintf("Automatically updating %s -> %s.", current, latestRel.Version)))
