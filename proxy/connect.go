@@ -2,12 +2,10 @@ package proxy
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
 	"strconv"
 	"strings"
-	"syscall"
 
 	"github.com/superfly/flyctl/agent"
 	"github.com/superfly/flyctl/internal/flyutil"
@@ -151,8 +149,6 @@ func selectInstance(ctx context.Context, org, app string, c *agent.Client) (inst
 	return instances.Addresses[selected], nil
 }
 
-// listenAddr joins a bind address and port so that IPv6 addresses work. A
-// bracketed address such as [::1] is accepted too, as it was before.
 // CheckLocalPort reports whether the local port a proxy will listen on is
 // free, so a command can fail in under a second, before it looks anything up
 // or opens a tunnel. Non-numeric ports (unix socket paths) are not checked.
@@ -165,7 +161,7 @@ func CheckLocalPort(bindAddr, port string) error {
 
 	listener, err := net.Listen("tcp", addr)
 	if err != nil {
-		if errors.Is(err, syscall.EADDRINUSE) {
+		if isAddrInUse(err) {
 			return fmt.Errorf("%s is already in use, probably by a proxy that is still running. Connect through that one, stop it, or choose another port with --local-port (0 picks a free one): %w", addr, err)
 		}
 
@@ -175,6 +171,8 @@ func CheckLocalPort(bindAddr, port string) error {
 	return listener.Close()
 }
 
+// listenAddr joins a bind address and port so that IPv6 addresses work. A
+// bracketed address such as [::1] is accepted too, as it was before.
 func listenAddr(bindAddr, port string) string {
 	return net.JoinHostPort(strings.TrimSuffix(strings.TrimPrefix(bindAddr, "["), "]"), port)
 }
