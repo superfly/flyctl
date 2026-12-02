@@ -62,7 +62,7 @@ func TestUsageBySpriteColumns(t *testing.T) {
 
 	r := h.run(t, runUsage, "usage", append(dec2, "--by", "sprite")...)
 	require.NoError(t, r.err)
-	assert.Equal(t, `Period: Dec 2 to Dec 2, 2026
+	assert.Equal(t, `Period: Dec 2 to Dec 2, 2026 (costs before credits)
  SPRITE         │ CPU   │ RAM   │ STORAGE │ TOTAL
  dev            │ $1.20 │ $0.30 │ $0.04   │ $1.44
  dt-sprite-cost │ $0.05 │ $0.01 │ $0.00   │ $0.06
@@ -114,7 +114,7 @@ func TestUsageByAppRows(t *testing.T) {
 
 	r := h.run(t, runUsage, "usage", append(dec2, "--by", "app")...)
 	require.NoError(t, r.err)
-	assert.Equal(t, `Period: Dec 2 to Dec 2, 2026
+	assert.Equal(t, `Period: Dec 2 to Dec 2, 2026 (costs before credits)
  APP           │ AMOUNT
  web           │ $1.09
  api           │ $0.56
@@ -145,7 +145,7 @@ func TestUsageByAppHidesZeroRows(t *testing.T) {
 
 	r := h.run(t, runUsage, "usage", append(dec2, "--by", "app")...)
 	require.NoError(t, r.err)
-	assert.Equal(t, `Period: Dec 2 to Dec 2, 2026
+	assert.Equal(t, `Period: Dec 2 to Dec 2, 2026 (costs before credits)
  APP   │ AMOUNT
  web   │ $1.09
  api   │ $0.56

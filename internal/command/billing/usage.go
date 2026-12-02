@@ -30,7 +30,8 @@ func newUsage() *cobra.Command {
 comes to after credits, as on the billing page. With --by app, show each app's
 cost from --from to --to, with Sprites and costs not in an app on rows of their
 own. With --by sprite, show each Sprite's CPU, RAM and storage cost and the
-Sprites total. A paid plan's fee has its own invoice and isn't in these totals.`
+Sprites total. --by app and --by sprite show costs before credits. A paid
+plan's fee has its own invoice and isn't in these totals.`
 	)
 
 	cmd := command.New("usage", short, long, runUsage, command.RequireSession)
@@ -244,7 +245,7 @@ func showAppCosts(ctx context.Context, org string, from, to time.Time, items []u
 	}
 	rows = append(rows, []string{"Total", money(out.TotalCents)})
 
-	fmt.Fprintf(io.Out, "Period: %s to %s\n", from.Format("Jan 2"), date(to))
+	fmt.Fprintf(io.Out, "Period: %s to %s (costs before credits)\n", from.Format("Jan 2"), date(to))
 
 	return render.Table(io.Out, "", rows, "App", "Amount")
 }
@@ -334,7 +335,7 @@ func showSpriteCosts(ctx context.Context, org string, from, to time.Time, items 
 	}
 	rows = append(rows, all.cost("Sprites total").row())
 
-	fmt.Fprintf(io.Out, "Period: %s to %s\n", from.Format("Jan 2"), date(to))
+	fmt.Fprintf(io.Out, "Period: %s to %s (costs before credits)\n", from.Format("Jan 2"), date(to))
 	if err := render.Table(io.Out, "", rows, "Sprite", "CPU", "RAM", "Storage", "Total"); err != nil {
 		return err
 	}

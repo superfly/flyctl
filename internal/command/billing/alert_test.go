@@ -206,7 +206,7 @@ func TestUsageByApp(t *testing.T) {
 	calls = 0
 	r = h.run(t, runUsage, "usage", "--org", "acme", "--by", "app", "--from", "2026-11-01", "--to", "2026-11-30")
 	require.NoError(t, r.err)
-	assert.Contains(t, r.stdout, "Period: Nov 1 to Nov 30, 2026\n")
+	assert.Contains(t, r.stdout, "Period: Nov 1 to Nov 30, 2026 (costs before credits)\n")
 	for _, want := range []string{"web", "$6.10", "worker", "$2.88", "Not in an app", "$0.60", "Total", "$9.59"} {
 		assert.Contains(t, r.stdout, want)
 	}
