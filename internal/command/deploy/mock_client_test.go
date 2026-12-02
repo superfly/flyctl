@@ -28,6 +28,7 @@ type mockFlapsClient struct {
 	// or introduced a Phoenix force_ssl redirect that traps the probe.
 	unhealthyGet bool
 	launchInputs []fly.LaunchMachineInput
+	initialBlue  *fly.Machine
 
 	// GetFunc, when set, overrides the default Get behaviour. Useful for tests
 	// that need fine-grained control over per-machine responses (e.g. to simulate
@@ -282,6 +283,10 @@ func (m *mockFlapsClient) Get(ctx context.Context, appName, machineID string) (*
 	}
 	if breakGet {
 		return nil, fmt.Errorf("failed to get %s", machineID)
+	}
+	if m.initialBlue != nil && machineID == m.initialBlue.ID {
+		blue := *m.initialBlue
+		return &blue, nil
 	}
 	status := fly.Passing
 	if m.unhealthyGet {

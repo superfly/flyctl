@@ -264,19 +264,29 @@ func newBlueGreenStrategyWithState(client flapsutil.FlapsClient, machineState st
 	ios, _, _, _ := iostreams.Test()
 
 	testImageRef := fly.MachineImageRef{Repository: "test-app", Tag: "test"}
+	eventType := "start"
+	if machineState == fly.MachineStateStopped {
+		eventType = "exit"
+	}
+	blue := &fly.Machine{
+		ID:                    "blue",
+		Version:               "v1",
+		State:                 machineState,
+		ImageRef:              testImageRef,
+		HostStatus:            fly.HostStatusOk,
+		SupportsEventTeardown: true,
+		Events:                []*fly.MachineEvent{{ID: "blue-state", Type: eventType, Status: machineState}},
+		Config: &fly.MachineConfig{
+			Metadata: map[string]string{},
+			Checks:   map[string]fly.MachineCheck{"check1": {}},
+		},
+	}
+	if mock, ok := client.(*mockFlapsClient); ok {
+		mock.initialBlue = blue
+	}
 	machines := []*machineUpdateEntry{
 		{
-			leasableMachine: machine.NewLeasableMachine(client, ios, "", &fly.Machine{
-				State:      machineState,
-				ImageRef:   testImageRef,
-				HostStatus: fly.HostStatusOk,
-				Config: &fly.MachineConfig{
-					Metadata: map[string]string{},
-					Checks: map[string]fly.MachineCheck{
-						"check1": {},
-					},
-				},
-			}, false),
+			leasableMachine: machine.NewLeasableMachine(client, ios, "", blue, false),
 			launchInput: &fly.LaunchMachineInput{
 				SkipLaunch: skipLaunch,
 				Config: &fly.MachineConfig{

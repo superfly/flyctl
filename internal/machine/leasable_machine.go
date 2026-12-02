@@ -64,7 +64,9 @@ type LeasableMachine interface {
 	Update(context.Context, fly.LaunchMachineInput) error
 	Start(context.Context) error
 	Stop(context.Context, string) error
+	StopAtEvent(context.Context, string, *fly.MachineEventPrecondition) error
 	Destroy(context.Context, bool) error
+	DestroyAtEvent(context.Context, bool, *fly.MachineEventPrecondition) error
 	Cordon(context.Context) error
 	WaitForState(context.Context, string, time.Duration, ...WaitOption) error
 	WaitForSmokeChecksToPass(context.Context) error
@@ -126,25 +128,35 @@ func (lm *leasableMachine) Update(ctx context.Context, input fly.LaunchMachineIn
 }
 
 func (lm *leasableMachine) Stop(ctx context.Context, signal string) error {
+	return lm.StopAtEvent(ctx, signal, nil)
+}
+
+func (lm *leasableMachine) StopAtEvent(ctx context.Context, signal string, at *fly.MachineEventPrecondition) error {
 	if lm.IsDestroyed() {
 		return fmt.Errorf("cannon stop machine %s that was already destroyed", lm.machine.ID)
 	}
 
 	input := fly.StopMachineInput{
-		ID:     lm.machine.ID,
-		Signal: signal,
+		AtEvent: at,
+		ID:      lm.machine.ID,
+		Signal:  signal,
 	}
 
 	return lm.flapsClient.Stop(ctx, lm.appName, input, lm.leaseNonce)
 }
 
 func (lm *leasableMachine) Destroy(ctx context.Context, kill bool) error {
+	return lm.DestroyAtEvent(ctx, kill, nil)
+}
+
+func (lm *leasableMachine) DestroyAtEvent(ctx context.Context, kill bool, at *fly.MachineEventPrecondition) error {
 	if lm.IsDestroyed() {
 		return nil
 	}
 	input := fly.RemoveMachineInput{
-		ID:   lm.machine.ID,
-		Kill: kill,
+		AtEvent: at,
+		ID:      lm.machine.ID,
+		Kill:    kill,
 	}
 	err := lm.flapsClient.Destroy(ctx, lm.appName, input, lm.leaseNonce)
 	if err != nil {

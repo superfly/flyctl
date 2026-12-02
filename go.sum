@@ -700,6 +700,8 @@ github.com/superfly/client-signals/go v0.5.0 h1:BHsCmQomDIliEehaWPqtJ9QHY41BO+yA
 github.com/superfly/client-signals/go v0.5.0/go.mod h1:FTpkC1/boj2Lez8w98k9Zs9ihtvz8a1VeGXDtaq7asY=
 github.com/superfly/fly-go v0.12.10 h1:woJmZ7wHvkOHFjTZeLvYLrmTJ4yxB3qAx3BTvD7JEbM=
 github.com/superfly/fly-go v0.12.10/go.mod h1:aRJ0exhfVoy+XsnzbDlIR3m0pOsBijtbBvYWG1DDk7w=
+github.com/superfly/fly-go v0.12.11-0.20261202175355-537d3cef57e7 h1:u2/M7T0PDGzsHitTTO26GYDIu8i2CtgQ+9IsNs8YMjA=
+github.com/superfly/fly-go v0.12.11-0.20261202175355-537d3cef57e7/go.mod h1:aRJ0exhfVoy+XsnzbDlIR3m0pOsBijtbBvYWG1DDk7w=
 github.com/superfly/graphql v0.2.6 h1:zppbodNerWecoXEdjkhrqaNaSjGqobhXNlViHFuZzb4=
 github.com/superfly/graphql v0.2.6/go.mod h1:CVfDl31srm8HnJ9udwLu6hFNUW/P6GUM2dKcG1YQ8jc=
 github.com/superfly/macaroon v0.3.3 h1:ff86W84kqhdA7pI0eVTd2AhKEg/LVsIcLVnFC5PpkP0=

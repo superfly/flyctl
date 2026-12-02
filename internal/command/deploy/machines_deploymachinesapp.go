@@ -601,9 +601,15 @@ func (md *machineDeployment) deployMachinesApp(ctx context.Context) error {
 }
 
 type machineUpdateEntry struct {
-	previousMachine *fly.Machine
-	leasableMachine machine.LeasableMachine
-	launchInput     *fly.LaunchMachineInput
+	stopAnchor         *fly.Machine
+	guardedTeardown    bool
+	teardownComplete   bool
+	teardownDestroying bool
+	teardownErr        error
+	destroyErr         error
+	previousMachine    *fly.Machine
+	leasableMachine    machine.LeasableMachine
+	launchInput        *fly.LaunchMachineInput
 }
 
 type machineUpdateEntries []*machineUpdateEntry

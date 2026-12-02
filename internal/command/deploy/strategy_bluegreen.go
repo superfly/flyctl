@@ -5,11 +5,11 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"errors"
@@ -724,6 +724,91 @@ func (bg *blueGreen) CordonBlueMachines(ctx context.Context) error {
 	return p.Wait()
 }
 
+var errBlueDestroyInProgress = errors.New("blue Machine destruction is still in progress")
+
+func retryBlueTeardown(err error, guarded bool) bool {
+	if flapsutil.IsTransientFlapsError(err) {
+		return true
+	}
+	if !guarded {
+		return false
+	}
+	var response *flaps.FlapsError
+	conflict := errors.As(err, &response) && (response.ResponseStatusCode == http.StatusConflict || response.ResponseStatusCode == http.StatusPreconditionFailed)
+	return flaps.IsPeerInternalReset(err) || conflict || errors.Is(err, errBlueDestroyInProgress)
+}
+
+// blueStopEvent accepts only the original run and its direct shutdown. The
+// worker checks the returned event again when it admits the mutation.
+func (bg *blueGreen) blueStopEvent(ctx context.Context, gm *machineUpdateEntry) (string, *fly.MachineEventPrecondition, error) {
+	original := gm.stopAnchor
+	changed := fmt.Errorf("cannot confirm original run of Machine %s", original.ID)
+	if original.Version == "" || (original.State != "started" && original.State != "stopping" && original.State != "stopped") || len(original.Events) == 0 || original.Events[0] == nil || original.Events[0].ID == "" {
+		return "", nil, changed
+	}
+	current, err := bg.flaps.Get(ctx, bg.app.Name, original.ID)
+	if err != nil {
+		var response *flaps.FlapsError
+		if errors.As(err, &response) && response.ResponseStatusCode == http.StatusNotFound {
+			return "destroyed", nil, nil
+		}
+		return "", nil, err
+	}
+	if current != nil && current.ID == original.ID && current.Version == original.Version && (current.State == "destroying" || current.State == "destroyed") {
+		return current.State, nil, nil
+	}
+	if current == nil || current.ID != original.ID || current.Version != original.Version || len(current.Events) == 0 {
+		return "", nil, changed
+	}
+	events := current.Events
+	if len(events) == 5 && !slices.ContainsFunc(events, func(e *fly.MachineEvent) bool { return e != nil && e.ID == original.Events[0].ID }) {
+		reader, ok := bg.flaps.(interface {
+			GetMachineEvents(context.Context, string, string, int, any) error
+		})
+		if !ok {
+			return "", nil, changed
+		}
+		var history []*fly.MachineEvent
+		if err := reader.GetMachineEvents(ctx, bg.app.Name, original.ID, 50, &history); err != nil {
+			return "", nil, err
+		}
+		if len(history) < len(events) {
+			return "", nil, changed
+		}
+		for i, e := range events {
+			if e == nil || history[i] == nil || e.ID == "" || e.ID != history[i].ID {
+				return "", nil, changed
+			}
+		}
+		events = history
+	}
+	phase := original.State
+	found := false
+	for i := len(events) - 1; i >= 0; i-- {
+		event := events[i]
+		if event == nil {
+			return "", nil, changed
+		}
+		if !found {
+			found = event.ID == original.Events[0].ID
+			continue
+		}
+		switch {
+		case event.Status == phase && (event.Type == "metadata_update" || event.Type == "cordon" || event.Type == "uncordon" || event.Type == "rootfs_usage"):
+		case phase == "started" && event.Type == "stop" && event.Status == "stopping":
+			phase = "stopping"
+		case phase == "stopping" && event.Type == "exit" && event.Status == "stopped":
+			phase = "stopped"
+		default:
+			return "", nil, changed
+		}
+	}
+	if !found || phase != current.State {
+		return "", nil, changed
+	}
+	return phase, &fly.MachineEventPrecondition{Version: current.Version, EventID: current.Events[0].ID}, nil
+}
+
 func (bg *blueGreen) StopBlueMachines(ctx context.Context) error {
 	ctx, span := tracing.GetTracer().Start(ctx, "stop_blue_machines")
 	defer span.End()
@@ -742,17 +827,62 @@ func (bg *blueGreen) StopBlueMachines(ctx context.Context) error {
 			if bg.isAborted() {
 				return ErrAborted
 			}
-			// Stop is idempotent: stopping an already-stopped machine returns
-			// success. Retrying transient failures gives the app another
-			// chance at a graceful SIGTERM before the destroy step force-kills.
+			// Keep the listed version as the replacement fence, but take the event
+			// anchor immediately before the first guarded stop. A normal restart
+			// while greens are starting must not be mistaken for an ambiguous stop.
+			original := gm.leasableMachine.Machine()
+			gm.guardedTeardown = original.SupportsEventTeardown
 			err := retry.Do(
-				func() error { return gm.leasableMachine.Stop(ctx, bg.stopSignal) },
+				func() error {
+					if !original.SupportsEventTeardown {
+						return gm.leasableMachine.Stop(ctx, bg.stopSignal)
+					}
+					if gm.stopAnchor == nil {
+						current, err := bg.flaps.Get(ctx, bg.app.Name, original.ID)
+						if err != nil {
+							var response *flaps.FlapsError
+							if errors.As(err, &response) && response.ResponseStatusCode == http.StatusNotFound {
+								gm.teardownComplete = true
+								return nil
+							}
+							return err
+						}
+						if current == nil || current.ID != original.ID || current.Version != original.Version {
+							return fmt.Errorf("Machine %s was replaced before stop", original.ID)
+						}
+						if current.State == "destroyed" {
+							gm.teardownComplete = true
+							return nil
+						}
+						if current.State == "destroying" {
+							gm.teardownDestroying = true
+							return nil
+						}
+						gm.stopAnchor = current
+					}
+					state, at, err := bg.blueStopEvent(ctx, gm)
+					if err != nil {
+						return err
+					}
+					if state == "destroyed" || state == "destroying" {
+						gm.teardownComplete = state == "destroyed"
+						gm.teardownDestroying = state == "destroying"
+						return nil
+					}
+					if state == "stopped" || state == "stopping" {
+						return nil
+					}
+					gm.stopAnchor = &fly.Machine{ID: original.ID, State: state, Version: at.Version, Events: []*fly.MachineEvent{{ID: at.EventID}}}
+					return gm.leasableMachine.StopAtEvent(ctx, bg.stopSignal, at)
+				},
 				retry.Context(ctx),
 				retry.Attempts(bg.teardownRetryAttempts),
 				retry.Delay(bg.teardownRetryDelay),
 				retry.MaxDelay(10*time.Second),
 				retry.DelayType(retry.BackOffDelay),
-				retry.RetryIf(flapsutil.IsTransientFlapsError),
+				retry.RetryIf(func(err error) bool {
+					return retryBlueTeardown(err, gm.guardedTeardown)
+				}),
 				retry.LastErrorOnly(true),
 				retry.OnRetry(func(n uint, err error) {
 					fmt.Fprintf(bg.io.ErrOut, "  Retrying stop for machine %s (attempt %d/%d): %v\n",
@@ -760,6 +890,10 @@ func (bg *blueGreen) StopBlueMachines(ctx context.Context) error {
 				}),
 			)
 			if err != nil {
+				if gm.guardedTeardown {
+					gm.teardownErr = fmt.Errorf("cannot confirm stop of Machine %s: %w", gm.leasableMachine.Machine().ID, err)
+					return nil
+				}
 				// Non-fatal: the destroy step below force-kills. Losing the
 				// graceful-shutdown window is a per-machine annoyance, not a
 				// deploy-blocker.
@@ -774,7 +908,84 @@ func (bg *blueGreen) StopBlueMachines(ctx context.Context) error {
 		})
 	}
 
-	return p.Wait()
+	if err := p.Wait(); err != nil {
+		return err
+	}
+	var errs []error
+	for _, gm := range bg.blueMachines {
+		if gm.teardownErr != nil {
+			errs = append(errs, gm.teardownErr)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (bg *blueGreen) waitForGuardedBlue(ctx context.Context, gm *machineUpdateEntry) error {
+	ctx, cancel := context.WithTimeout(ctx, bg.timeout)
+	defer cancel()
+	for {
+		if gm.teardownDestroying {
+			current, err := bg.flaps.Get(ctx, bg.app.Name, gm.leasableMachine.Machine().ID)
+			if err != nil {
+				var response *flaps.FlapsError
+				if errors.As(err, &response) && response.ResponseStatusCode == http.StatusNotFound {
+					gm.teardownComplete = true
+					return nil
+				}
+				if !flapsutil.IsTransientFlapsError(err) {
+					return err
+				}
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(time.Second):
+				}
+				continue
+			}
+			if current == nil || current.Version != gm.leasableMachine.Machine().Version {
+				return fmt.Errorf("Machine %s was replaced while destruction was in progress", gm.leasableMachine.Machine().ID)
+			}
+			if current.State == "destroyed" {
+				gm.teardownComplete = true
+				return nil
+			}
+			if current.State != "destroying" {
+				return fmt.Errorf("Machine %s left destroying state as %s", current.ID, current.State)
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Second):
+			}
+			continue
+		}
+		state, _, err := bg.blueStopEvent(ctx, gm)
+		if err != nil {
+			if !flapsutil.IsTransientFlapsError(err) {
+				return err
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(time.Second):
+			}
+			continue
+		}
+		switch state {
+		case "stopped", "destroying", "destroyed":
+			return nil
+		case "stopping":
+		case "started":
+			return fmt.Errorf("Machine %s restarted after its guarded stop", gm.stopAnchor.ID)
+		default:
+			return fmt.Errorf("Machine %s entered unexpected state %s after its guarded stop", gm.stopAnchor.ID, state)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(time.Second):
+		}
+	}
 }
 
 func (bg *blueGreen) WaitForBlueMachinesToBeStopped(ctx context.Context) error {
@@ -785,75 +996,85 @@ func (bg *blueGreen) WaitForBlueMachinesToBeStopped(ctx context.Context) error {
 	// burn the timeout; they get force-destroyed instead.
 	waitable := machineUpdateEntries{}
 	for _, gm := range bg.blueMachines {
-		if hostIsOk(gm.leasableMachine.Machine()) {
+		if !gm.teardownComplete && gm.teardownErr == nil && hostIsOk(gm.leasableMachine.Machine()) {
 			waitable = append(waitable, gm)
 		}
 	}
 
-	wait := time.NewTicker(bg.timeout)
 	machineIDToState := map[string]string{}
 	for _, gm := range waitable.machines() {
 		machineIDToState[gm.FormattedMachineId()] = gm.Machine().State
 	}
 
 	render := bg.renderMachineStates(machineIDToState)
-	errChan := make(chan error)
-
-	var done atomic.Uint32
+	type waitResult struct {
+		err     error
+		guarded bool
+	}
+	resultChan := make(chan waitResult, len(waitable))
 	for _, gm := range waitable {
 		id := gm.leasableMachine.FormattedMachineId()
 
-		go func(lm machine.LeasableMachine) {
-			err := machine.WaitForStartOrStop(ctx, bg.app.Name, lm.Machine(), "stop", bg.timeout)
+		go func(entry *machineUpdateEntry) {
+			lm := entry.leasableMachine
+			var err error
+			if entry.guardedTeardown {
+				err = bg.waitForGuardedBlue(ctx, entry)
+			} else {
+				err = machine.WaitForStartOrStop(ctx, bg.app.Name, lm.Machine(), "stop", bg.timeout)
+			}
 			if err != nil {
-				errChan <- fmt.Errorf("failed to stop machine %s: %v", lm.FormattedMachineId(), err)
+				resultChan <- waitResult{err: fmt.Errorf("failed to stop machine %s: %v", lm.FormattedMachineId(), err), guarded: entry.guardedTeardown}
 			} else {
 				bg.stateLock.Lock()
 				machineIDToState[id] = "stopped"
 				bg.stateLock.Unlock()
+				resultChan <- waitResult{guarded: entry.guardedTeardown}
 			}
-			done.Add(1)
-		}(gm.leasableMachine)
+		}(gm)
 	}
 
 	var merr *multierror.Error
-	for {
-		if done.Load() == uint32(len(waitable)) {
-			return merr.ErrorOrNil()
-		}
-
+	renderTicker := time.NewTicker(90 * time.Millisecond)
+	defer renderTicker.Stop()
+	completed := 0
+	for completed < len(waitable) {
 		if bg.isAborted() {
 			return ErrAborted
 		}
 
 		select {
-		case <-wait.C:
-			return ErrWaitTimeout
-		case err := <-errChan:
-			// Collect all the errors to report later. Treat them as not fatal as we are gonna
-			// destroy the machines later anyway
-			merr = multierror.Append(merr, err)
-		default:
-			time.Sleep(90 * time.Millisecond)
+		case result := <-resultChan:
+			completed++
+			if result.err == nil {
+				continue
+			}
+			if result.guarded {
+				merr = multierror.Append(merr, result.err)
+			} else {
+				fmt.Fprintf(bg.io.ErrOut, "  %v\n", result.err)
+			}
+		case <-renderTicker.C:
 			render()
 		}
 	}
+	return merr.ErrorOrNil()
 }
 
 func (bg *blueGreen) DestroyBlueMachines(ctx context.Context) error {
 	ctx, span := tracing.GetTracer().Start(ctx, "destroy_blue_machines")
 	defer span.End()
 
-	p := pool.New().
-		WithErrors().
-		WithFirstError().
-		WithMaxGoroutines(bg.maxConcurrent)
+	p := pool.New().WithErrors().WithMaxGoroutines(bg.maxConcurrent)
 
 	var mu sync.Mutex
 	for _, gm := range bg.blueMachines {
 		p.Go(func() error {
 			if bg.isAborted() {
 				return ErrAborted
+			}
+			if gm.teardownComplete || gm.teardownErr != nil {
+				return nil
 			}
 
 			// Destroy is idempotent from flyctl's perspective: destroying an
@@ -864,7 +1085,25 @@ func (bg *blueGreen) DestroyBlueMachines(ctx context.Context) error {
 			// machines" support tickets after otherwise-successful deploys.
 			destroyOp := func() error {
 				var err error
-				if hostIsOk(gm.leasableMachine.Machine()) {
+				if gm.guardedTeardown {
+					if gm.stopAnchor == nil {
+						return fmt.Errorf("guarded teardown has no event anchor for Machine %s", gm.leasableMachine.Machine().ID)
+					}
+					state, at, err := bg.blueStopEvent(ctx, gm)
+					if err != nil {
+						return err
+					}
+					if state == "destroying" {
+						return errBlueDestroyInProgress
+					}
+					if state == "destroyed" {
+						return nil
+					}
+					if state != "stopped" {
+						return fmt.Errorf("Machine %s is %s", gm.leasableMachine.Machine().ID, state)
+					}
+					return gm.leasableMachine.DestroyAtEvent(ctx, false, at)
+				} else if hostIsOk(gm.leasableMachine.Machine()) {
 					err = gm.leasableMachine.Destroy(ctx, true)
 				} else {
 					// No lease exists for a machine on a non-ok host (lease
@@ -895,7 +1134,7 @@ func (bg *blueGreen) DestroyBlueMachines(ctx context.Context) error {
 				retry.Delay(bg.teardownRetryDelay),
 				retry.MaxDelay(10*time.Second),
 				retry.DelayType(retry.BackOffDelay),
-				retry.RetryIf(flapsutil.IsTransientFlapsError),
+				retry.RetryIf(func(err error) bool { return retryBlueTeardown(err, gm.guardedTeardown) }),
 				retry.LastErrorOnly(true),
 				retry.OnRetry(func(n uint, err error) {
 					fmt.Fprintf(bg.io.ErrOut, "  Retrying destroy for machine %s (attempt %d/%d): %v\n",
@@ -908,6 +1147,14 @@ func (bg *blueGreen) DestroyBlueMachines(ctx context.Context) error {
 
 			if err != nil {
 				tracing.RecordError(ctx, span, err, "failed to destroy blue machine")
+				if gm.guardedTeardown {
+					id := gm.leasableMachine.Machine().ID
+					if gm.stopAnchor != nil {
+						id = gm.stopAnchor.ID
+					}
+					gm.destroyErr = fmt.Errorf("could not confirm guarded destruction of Machine %s: %w", id, err)
+					return nil
+				}
 				bg.hangingBlueMachines = append(bg.hangingBlueMachines, gm.launchInput.ID)
 
 				return nil
@@ -921,6 +1168,15 @@ func (bg *blueGreen) DestroyBlueMachines(ctx context.Context) error {
 
 	if err := p.Wait(); err != nil {
 		return err
+	}
+	var errs []error
+	for _, gm := range bg.blueMachines {
+		if gm.destroyErr != nil {
+			errs = append(errs, gm.destroyErr)
+		}
+	}
+	if len(errs) > 0 {
+		return errors.Join(errs...)
 	}
 
 	// Machines that could not be destroyed (typically because their host is
@@ -1062,31 +1318,43 @@ func (bg *blueGreen) Deploy(ctx context.Context) error {
 	// Stop blue machine first to let the app react to SIGTERM and gracefully
 	// terminate existing connections
 	fmt.Fprintf(bg.io.ErrOut, "\nStopping all blue machines\n")
-	if err := bg.StopBlueMachines(ctx); err != nil {
-		tracing.RecordError(ctx, span, err, "failed to stop blue machines")
-
-		return errors.Join(err, ErrStopBlueMachines)
+	stopErr := bg.StopBlueMachines(ctx)
+	if stopErr != nil {
+		tracing.RecordError(ctx, span, stopErr, "failed to stop some blue machines")
 	}
 
 	fmt.Fprintf(bg.io.ErrOut, "\nWaiting for all blue machines to stop\n")
-	if err := bg.WaitForBlueMachinesToBeStopped(ctx); err != nil {
-		tracing.RecordError(ctx, span, err, "failed to wait for stop")
+	waitErr := bg.WaitForBlueMachinesToBeStopped(ctx)
+	if waitErr != nil {
+		tracing.RecordError(ctx, span, waitErr, "failed to wait for stop")
 		var merr *multierror.Error
-		if errors.As(err, &merr) {
+		if errors.As(waitErr, &merr) {
 			fmt.Fprintf(bg.io.ErrOut, "\nFailed to stop some machines:\n")
-			for err := range merr.Errors {
+			for _, err := range merr.Errors {
 				fmt.Fprintf(bg.io.ErrOut, "  %v\n", err)
 			}
-		} else {
-			return errors.Join(err, ErrWaitForStoppedState)
+		} else if errors.Is(waitErr, ErrAborted) {
+			return waitErr
 		}
 	}
 
 	fmt.Fprintf(bg.io.ErrOut, "\nDestroying all blue machines\n")
-	if err := bg.DestroyBlueMachines(ctx); err != nil {
-		tracing.RecordError(ctx, span, err, "failed to destroy blue machines")
-
-		return errors.Join(err, ErrDestroyBlueMachines)
+	destroyErr := bg.DestroyBlueMachines(ctx)
+	if destroyErr != nil {
+		tracing.RecordError(ctx, span, destroyErr, "failed to destroy blue machines")
+	}
+	var deployErrs []error
+	if stopErr != nil {
+		deployErrs = append(deployErrs, errors.Join(stopErr, ErrStopBlueMachines))
+	}
+	if waitErr != nil {
+		deployErrs = append(deployErrs, errors.Join(waitErr, ErrWaitForStoppedState))
+	}
+	if destroyErr != nil {
+		deployErrs = append(deployErrs, errors.Join(destroyErr, ErrDestroyBlueMachines))
+	}
+	if len(deployErrs) > 0 {
+		return errors.Join(deployErrs...)
 	}
 
 	fmt.Fprintf(bg.io.ErrOut, "\nDeployment Complete\n")
@@ -1209,8 +1477,11 @@ func (bg *blueGreen) Rollback(ctx context.Context, err error) error {
 	}
 
 	if errors.Is(err, ErrDestroyBlueMachines) {
+		if len(bg.hangingBlueMachines) == 0 {
+			return nil
+		}
 		fmt.Fprintf(bg.io.ErrOut, "\nFailed to destroy blue machines (%s)\n", strings.Join(bg.hangingBlueMachines, ","))
-		fmt.Fprintf(bg.io.ErrOut, "\nYou can destroy them using `fly machines destroy --force <id>`")
+		fmt.Fprintf(bg.io.ErrOut, "\nYou can destroy them using:\n\n  %s\n", formatDestroyCommand(bg.appConfig.AppName, bg.hangingBlueMachines))
 
 		return nil
 	}
@@ -1286,7 +1557,6 @@ func formatDestroyCommand(appName string, machineIDs []string) string {
 
 func (bg *blueGreen) DetectMultipleImageVersions(ctx context.Context) error {
 	imageToMachineIDs := map[string][]string{}
-	safeToDelete := map[string]int{}
 	var unreachableIDs []string // machines whose image could not be determined
 
 	for _, mach := range bg.blueMachines {
@@ -1322,9 +1592,6 @@ func (bg *blueGreen) DetectMultipleImageVersions(ctx context.Context) error {
 
 		image := m.ImageRefWithVersion()
 		imageToMachineIDs[image] = append(imageToMachineIDs[image], m.ID)
-		if mach.launchInput.Config.Metadata[fly.MachineConfigMetadataKeyFlyctlBGTag] == safeToDestroyValue {
-			safeToDelete[image] = 1
-		}
 	}
 
 	// Unreachable machines never block the deploy: warn and proceed. This is
@@ -1346,13 +1613,6 @@ func (bg *blueGreen) DetectMultipleImageVersions(ctx context.Context) error {
 	fmt.Fprintf(bg.io.ErrOut, "\n  Found %d different images in your app (for bluegreen to work, all machines need to run a single image)\n", len(imageToMachineIDs))
 	for image, ids := range imageToMachineIDs {
 		fmt.Fprintf(bg.io.ErrOut, "    [x] %s - %v machine(s) (%s)\n", image, len(ids), strings.Join(ids, ","))
-	}
-
-	if len(safeToDelete) > 0 {
-		fmt.Fprintf(bg.io.ErrOut, "\n  These image(s) are from a previous failed deployment and can be safely destroyed:\n")
-		for image := range safeToDelete {
-			fmt.Fprintf(bg.io.ErrOut, "    [x] %s - %v machine(s) ('fly machines destroy --force --image=%s --app=%s')\n", image, len(imageToMachineIDs[image]), image, bg.appConfig.AppName)
-		}
 	}
 
 	fmt.Fprintf(bg.io.ErrOut, "\n  Here's how to fix your app so deployments can go through:\n")
@@ -1410,6 +1670,12 @@ func (bg *blueGreen) TagBlueMachinesAsSafeForDeletion(ctx context.Context) error
 	p := pool.New().WithMaxGoroutines(bg.maxConcurrent)
 	for _, mach := range bg.blueMachines {
 		p.Go(func() {
+			// A guarded conflict can mean this ID now names a different run or
+			// version. Do not leave legacy force-delete advice on that Machine;
+			// guarded teardown errors retain the exact ID for inspection instead.
+			if mach.leasableMachine.Machine().SupportsEventTeardown {
+				return
+			}
 			err := retry.Do(
 				func() error {
 					return mach.leasableMachine.SetMetadata(ctx, fly.MachineConfigMetadataKeyFlyctlBGTag, safeToDestroyValue)
