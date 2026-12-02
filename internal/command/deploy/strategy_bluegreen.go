@@ -1074,10 +1074,12 @@ func (bg *blueGreen) Deploy(ctx context.Context) error {
 		var merr *multierror.Error
 		if errors.As(err, &merr) {
 			fmt.Fprintf(bg.io.ErrOut, "\nFailed to stop some machines:\n")
-			for err := range merr.Errors {
-				fmt.Fprintf(bg.io.ErrOut, "  %v\n", err)
+			for _, waitErr := range merr.Errors {
+				fmt.Fprintf(bg.io.ErrOut, "  %v\n", waitErr)
 			}
 		} else {
+			bg.printBlueInspection()
+
 			return errors.Join(err, ErrWaitForStoppedState)
 		}
 	}
@@ -1092,6 +1094,14 @@ func (bg *blueGreen) Deploy(ctx context.Context) error {
 	fmt.Fprintf(bg.io.ErrOut, "\nDeployment Complete\n")
 
 	return nil
+}
+
+func (bg *blueGreen) printBlueInspection() {
+	fmt.Fprintln(bg.io.ErrOut, "\nBlue machines may still need cleanup. Inspect their current state and version before removing anything:")
+	for _, gm := range bg.blueMachines {
+		fmt.Fprintf(bg.io.ErrOut, "\n  fly machine status -a %s %s", bg.appConfig.AppName, gm.leasableMachine.Machine().ID)
+	}
+	fmt.Fprintln(bg.io.ErrOut)
 }
 
 func getZombies(ids map[string]bool) (map[string]bool, error) {
