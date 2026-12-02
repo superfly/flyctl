@@ -88,6 +88,9 @@ func runMachineStart(ctx context.Context) (err error) {
 		}
 		for _, machine := range leased {
 			err := startSelected(ctx, appName, machine, false)
+			if errors.Is(err, errStartRetryFailed) {
+				return err
+			}
 			if machine.Version != "" && (refusedReplacementStart(err) || (wait && startRefusedWhileStopping(err))) {
 				pending = append(pending, pendingStart{machine, err})
 				continue
@@ -144,11 +147,27 @@ func observeStoppingStart(ctx context.Context, appName string, original *fly.Mac
 	return startSelected(ctx, appName, current, true)
 }
 
+var errStartRetryFailed = errors.New("retrying rate-limited start")
+
 func startSelected(ctx context.Context, appName string, machine *fly.Machine, confirmedStart bool) error {
 	var err error
 	if !confirmedStart {
 		if err = tracing.WorkflowPhase(ctx, "request_start", func(ctx context.Context) error {
 			err := Start(ctx, appName, machine)
+			var refusal *flaps.FlapsError
+			if machine.Version != "" && machine.LeaseNonce != "" && errors.As(err, &refusal) &&
+				refusal.ResponseStatusCode == http.StatusTooManyRequests && refusal.Error() == "resource_exhausted: rate limit exceeded" {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(time.Second):
+				}
+				confirmedStart, err = startIfStillStopped(ctx, appName, machine)
+				if err != nil {
+					return fmt.Errorf("%w: %w", errStartRetryFailed, err)
+				}
+				return nil
+			}
 			created := startRefusedWhileCreated(err)
 			if machine.Version == "" || (!created && !startAlreadyInProgress(err)) {
 				return err
@@ -168,7 +187,7 @@ func startSelected(ctx context.Context, appName string, machine *fly.Machine, co
 			}
 
 			if created {
-				confirmedStart, err = startAfterCreation(waitCtx, appName, machine)
+				confirmedStart, err = startIfStillStopped(waitCtx, appName, machine)
 				return err
 			}
 			confirmedStart = true
@@ -252,14 +271,14 @@ func startReplacement(ctx context.Context, appName string, original *fly.Machine
 }
 
 // Wait does not return the matched state to flyctl.
-func startAfterCreation(ctx context.Context, appName string, machine *fly.Machine) (bool, error) {
+func startIfStillStopped(ctx context.Context, appName string, machine *fly.Machine) (bool, error) {
 	client := flapsutil.ClientFromContext(ctx)
 	current, err := client.Get(ctx, appName, machine.ID)
 	if err != nil {
 		return false, err
 	}
 	if current.Version != machine.Version {
-		return false, fmt.Errorf("machine %s changed version while waiting for creation", machine.ID)
+		return false, fmt.Errorf("machine %s changed version before retrying start", machine.ID)
 	}
 	switch current.State {
 	case fly.MachineStateStarted:
@@ -282,7 +301,7 @@ func startAfterCreation(ctx context.Context, appName string, machine *fly.Machin
 
 		return false, Start(startCtx, appName, machine)
 	default:
-		return false, fmt.Errorf("machine %s entered state %q after creation", machine.ID, current.State)
+		return false, fmt.Errorf("machine %s entered state %q before retrying start", machine.ID, current.State)
 	}
 }
 
