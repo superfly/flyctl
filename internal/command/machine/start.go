@@ -269,7 +269,7 @@ func startAfterRefusal(ctx context.Context, appName string, machine *fly.Machine
 		return false, err
 	}
 	if current.Version != machine.Version {
-		return false, fmt.Errorf("machine %s changed version while waiting for creation", machine.ID)
+		return false, fmt.Errorf("machine %s changed version after the start request was refused", machine.ID)
 	}
 	switch current.State {
 	case fly.MachineStateStarted:
@@ -292,7 +292,7 @@ func startAfterRefusal(ctx context.Context, appName string, machine *fly.Machine
 
 		return false, Start(startCtx, appName, machine)
 	default:
-		return false, fmt.Errorf("machine %s entered state %q after creation", machine.ID, current.State)
+		return false, fmt.Errorf("machine %s is in state %q after the start request was refused", machine.ID, current.State)
 	}
 }
 
