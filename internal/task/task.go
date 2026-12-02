@@ -63,6 +63,10 @@ type Manager interface {
 	ShutdownWithTimeout(time.Duration)
 }
 
+// finalizerGrace is how long finalizers wait, once the context is cancelled,
+// for the command to return and Shutdown to begin.
+var finalizerGrace = 2 * time.Second
+
 type manager struct {
 	queue chan Task
 	// stopping is closed by Shutdown, so finalizers wait for it rather than
@@ -112,8 +116,17 @@ func (m *manager) RunFinalizer(t Task) {
 	m.Run(func(ctx context.Context) {
 		// Wait for Shutdown, not just the context: Ctrl+C or SIGTERM cancels
 		// the context at once, before the command has returned and recorded
-		// what it did (such as its command/stats metric).
-		<-m.stopping
+		// what it did (such as its command/stats metric). A command that
+		// doesn't return soon after the signal may never do so, so don't
+		// wait on it past finalizerGrace.
+		select {
+		case <-m.stopping:
+		case <-ctx.Done():
+			select {
+			case <-m.stopping:
+			case <-time.After(finalizerGrace):
+			}
+		}
 		<-ctx.Done()
 
 		t(ctx)

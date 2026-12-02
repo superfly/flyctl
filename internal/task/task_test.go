@@ -53,6 +53,27 @@ func TestFinalizerWaitsForShutdownNotCancellation(t *testing.T) {
 	}
 }
 
+// A command that doesn't return after a signal still gets its finalizers run,
+// after finalizerGrace, as it did when they ran at the signal.
+func TestFinalizerRunsAfterGraceIfCommandNeverReturns(t *testing.T) {
+	defer func(g time.Duration) { finalizerGrace = g }(finalizerGrace)
+	finalizerGrace = 50 * time.Millisecond
+
+	ctx, signal := context.WithCancel(testContext())
+	m := New()
+	m.Start(ctx)
+
+	ran := make(chan struct{})
+	m.RunFinalizer(func(context.Context) { close(ran) })
+
+	signal()
+	select {
+	case <-ran:
+	case <-time.After(5 * time.Second):
+		t.Fatal("finalizer never ran though Shutdown never came")
+	}
+}
+
 // Without a signal, finalizers run during Shutdown as before.
 func TestFinalizerRunsOnShutdown(t *testing.T) {
 	m := New()
