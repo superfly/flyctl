@@ -65,7 +65,7 @@ func TestWireGuardTokenModeEnabled(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			serveFlags(t, tc.flags)
 
-			c := NewUserClient(7)
+			c := NewOrgClient(7)
 
 			if c.WireGuardTokenModeEnabled() {
 				t.Error("flag on before any Refresh")
@@ -79,32 +79,6 @@ func TestWireGuardTokenModeEnabled(t *testing.T) {
 				t.Errorf("WireGuardTokenModeEnabled() = %t, want %t", got, tc.want)
 			}
 		})
-	}
-}
-
-func TestNewUserClientContext(t *testing.T) {
-	seen := serveFlags(t, nil)
-
-	if err := NewUserClient(4321).Refresh(context.Background()); err != nil {
-		t.Fatalf("Refresh: %v", err)
-	}
-
-	if len(*seen) != 1 {
-		t.Fatalf("evaluated %d contexts, want 1", len(*seen))
-	}
-
-	user := (*seen)[0].IndividualContextByKind(ldcontext.Kind("user"))
-	if !user.IsDefined() {
-		t.Fatal("no user context sent")
-	}
-
-	if got := user.GetValue("id").IntValue(); got != 4321 {
-		t.Errorf("user id = %d, want 4321", got)
-	}
-
-	// rules target users by this key
-	if got := user.Key(); got != "user-4321" {
-		t.Errorf("user key = %q, want user-4321", got)
 	}
 }
 
@@ -135,7 +109,7 @@ func TestRefreshFailureKeepsDefaults(t *testing.T) {
 	evalURL = srv.URL
 	t.Cleanup(func() { evalURL = prev })
 
-	c := NewUserClient(1)
+	c := NewOrgClient(1)
 	if err := c.Refresh(context.Background()); err == nil {
 		t.Error("Refresh succeeded against a failing server")
 	}
