@@ -2,9 +2,11 @@ package redis
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 
+	genq "github.com/Khan/genqlient/graphql"
 	"github.com/spf13/cobra"
 	"github.com/superfly/flyctl/agent"
 	"github.com/superfly/flyctl/gql"
@@ -22,16 +24,19 @@ func newProxy() (cmd *cobra.Command) {
 		short = "Proxy a local port to an Upstash Redis database"
 		long  = `Forward local port 16379 to an Upstash Redis database over your
 organization's private network, and print the database password so you can
-connect with any Redis client. You pick the database from a list, so this
-needs a terminal; pass ` + "`--org`" + ` or set ` + "`FLY_ORG`" + ` to list only one
-organization's databases.
+connect with any Redis client.
+
+Give the database's name as the argument, or leave it out to pick from a
+list, which needs a terminal; pass ` + "`--org`" + ` or set ` + "`FLY_ORG`" + ` to list
+only one organization's databases.
 
 For a redis-cli session, use ` + "`fly redis connect`" + ` instead.`
 
-		usage = "proxy"
+		usage = "proxy [name]"
 	)
 
 	cmd = command.New(usage, short, long, runProxy, command.RequireSession)
+	cmd.Args = cobra.MaximumNArgs(1)
 
 	flag.Add(cmd,
 		flag.Org(),
@@ -64,47 +69,32 @@ func getRedisProxyParams(ctx context.Context, localProxyPort string) (*proxy.Con
 	client := flyutil.ClientFromContext(ctx)
 	orgSlug := flag.GetOrg(ctx)
 
-	var index int
-	var options []string
-	var databaseNames []string
+	// A name picks one database, so --org and FLY_ORG only matter for the list.
+	name := flag.FirstArg(ctx)
+	switch {
+	case len(flag.Args(ctx)) > 0 && name == "":
+		// Usually an unset variable in a script; listing would hide that.
+		return nil, "", errors.New("the database name is empty; pass a name, or leave the argument out to pick from a list")
+	case name == "":
+		if !iostreams.FromContext(ctx).IsInteractive() {
+			return nil, "", errNoName
+		}
+		if orgSlug != "" {
+			if _, err := uiexutil.ClientFromContext(ctx).GetOrganization(ctx, orgSlug); err != nil {
+				return nil, "", err
+			}
+		}
 
-	if orgSlug != "" {
-		if _, err := uiexutil.ClientFromContext(ctx).GetOrganization(ctx, orgSlug); err != nil {
+		var err error
+		if name, err = selectDatabase(ctx, client.GenqClient(), orgSlug); err != nil {
 			return nil, "", err
-		}
-
-		result, err := gql.ListOrganizationAddOns(ctx, client.GenqClient(), orgSlug, "upstash_redis")
-		if err != nil {
-			return nil, "", err
-		}
-
-		for _, database := range result.Organization.AddOns.Nodes {
-			databaseNames = append(databaseNames, database.Name)
-			options = append(options, fmt.Sprintf("%s (%s) %s", database.Name, database.PrimaryRegion, orgSlug))
-		}
-	} else {
-		result, err := gql.ListAddOns(ctx, client.GenqClient(), "upstash_redis")
-		if err != nil {
-			return nil, "", err
-		}
-
-		for _, database := range result.AddOns.Nodes {
-			databaseNames = append(databaseNames, database.Name)
-			options = append(options, fmt.Sprintf("%s (%s) %s", database.Name, database.PrimaryRegion, database.Organization.Slug))
 		}
 	}
 
-	err := prompt.Select(ctx, &index, "Select a database to connect to", "", options...)
+	database, err := getRedis(ctx, client.GenqClient(), name)
 	if err != nil {
 		return nil, "", err
 	}
-
-	response, err := gql.GetAddOn(ctx, client.GenqClient(), databaseNames[index], redisProvider)
-	if err != nil {
-		return nil, "", err
-	}
-
-	database := response.AddOn
 
 	agentclient, err := agent.Establish(ctx, client)
 	if err != nil {
@@ -122,4 +112,50 @@ func getRedisProxyParams(ctx context.Context, localProxyPort string) (*proxy.Con
 		Dialer:           dialer,
 		RemoteHost:       database.PrivateIp,
 	}, database.Password, nil
+}
+
+// errNoName is returned when there's no database name and no terminal to
+// pick one on.
+var errNoName = prompt.NonInteractiveError("can't choose a Redis database when not running interactively; pass its name as an argument (`fly redis list` shows them)")
+
+// selectDatabase asks which Redis database to use, listing only orgSlug's
+// databases when it's set, and returns its name.
+func selectDatabase(ctx context.Context, client genq.Client, orgSlug string) (string, error) {
+	var names, options []string
+
+	if orgSlug != "" {
+		result, err := gql.ListOrganizationAddOns(ctx, client, orgSlug, gql.AddOnTypeUpstashRedis)
+		if err != nil {
+			return "", err
+		}
+
+		for _, database := range result.Organization.AddOns.Nodes {
+			names = append(names, database.Name)
+			options = append(options, fmt.Sprintf("%s (%s) %s", database.Name, database.PrimaryRegion, orgSlug))
+		}
+	} else {
+		result, err := gql.ListAddOns(ctx, client, gql.AddOnTypeUpstashRedis)
+		if err != nil {
+			return "", err
+		}
+
+		for _, database := range result.AddOns.Nodes {
+			names = append(names, database.Name)
+			options = append(options, fmt.Sprintf("%s (%s) %s", database.Name, database.PrimaryRegion, database.Organization.Slug))
+		}
+	}
+
+	if len(names) == 0 {
+		return "", errors.New("no Upstash Redis databases found; create one with `fly redis create`")
+	}
+
+	var index int
+	switch err := prompt.Select(ctx, &index, "Select a database to connect to", "", options...); {
+	case prompt.IsNonInteractive(err):
+		return "", errNoName
+	case err != nil:
+		return "", err
+	}
+
+	return names[index], nil
 }

@@ -22,19 +22,21 @@ import (
 func newConnect() (cmd *cobra.Command) {
 	const (
 		short = "Connect to a Redis database using redis-cli"
-		long  = `Open a redis-cli session to an Upstash Redis database. You pick the database
-from a list, so this needs a terminal; pass ` + "`--org`" + ` or set ` + "`FLY_ORG`" + ` to list
-only one organization's databases.
+		long  = `Open a redis-cli session to an Upstash Redis database. Give the database's
+name as the argument, or leave it out to pick from a list, which needs a
+terminal; pass ` + "`--org`" + ` or set ` + "`FLY_ORG`" + ` to list only one organization's
+databases.
 
 The database is proxied to local port 16379 over your organization's
 private network, and redis-cli connects to it with the database password
 already set. redis-cli must be on your PATH. To use another client, run
 ` + "`fly redis proxy`" + ` instead.`
 
-		usage = "connect"
+		usage = "connect [name]"
 	)
 
 	cmd = command.New(usage, short, long, runConnect, command.RequireSession)
+	cmd.Args = cobra.MaximumNArgs(1)
 
 	flag.Add(cmd,
 		flag.Org(),
