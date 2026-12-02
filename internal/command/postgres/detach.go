@@ -46,6 +46,7 @@ itself and its data are kept.`
 	flag.Add(cmd,
 		flag.App(),
 		flag.AppConfig(),
+		flag.YesNoop(),
 	)
 
 	return cmd
@@ -135,6 +136,10 @@ func detachAppFromPostgres(ctx context.Context, leaderIP string, appFlapsClient 
 		options = append(options, str)
 	}
 	if err = prompt.Select(ctx, &selected, msg, "", options...); err != nil {
+		if prompt.IsNonInteractive(err) {
+			return prompt.NonInteractiveError("can't pick which attachment to detach when not running interactively: fly postgres detach has no flag for it, so run it in a terminal")
+		}
+
 		return err
 	}
 

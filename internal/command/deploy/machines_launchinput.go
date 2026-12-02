@@ -37,17 +37,34 @@ func (md *machineDeployment) launchInputForRestart(origMachineRaw *fly.Machine) 
 	}, nil
 }
 
-func (md *machineDeployment) launchInputForLaunch(processGroup string, guest *fly.MachineGuest) (*fly.LaunchMachineInput, error) {
-	mConfig, err := md.appConfig.ToMachineConfig(processGroup, nil)
+func (md *machineDeployment) applyGuestOverrides(config *fly.MachineConfig) {
+	if md.overrideCPUs == 0 && md.overrideMemoryMB == 0 {
+		return
+	}
+	guest := fly.MachineGuest{}
+	if config.Guest != nil {
+		guest = *config.Guest
+	}
+	if md.overrideCPUs != 0 {
+		guest.CPUs = md.overrideCPUs
+	}
+	if md.overrideMemoryMB != 0 {
+		guest.MemoryMB = md.overrideMemoryMB
+	}
+	config.Guest = &guest
+}
+
+func (md *machineDeployment) launchInputForLaunch(processGroup string, inferredGuest *fly.MachineGuest) (*fly.LaunchMachineInput, error) {
+	mConfig, err := md.appConfig.ToMachineConfig(processGroup, &fly.MachineConfig{Guest: inferredGuest})
 	if err != nil {
 		return nil, err
 	}
 
-	// Obey the Guest if already set from [[compute]] section
 	if mConfig.Guest == nil {
-		mConfig.Guest = guest
+		mConfig.Guest = md.machineGuest
 	}
 
+	md.applyGuestOverrides(mConfig)
 	mConfig.Image = md.img
 	md.setMachineReleaseData(mConfig)
 	region := md.appConfig.PrimaryRegion
@@ -94,6 +111,7 @@ func (md *machineDeployment) launchInputForUpdate(origMachineRaw *fly.Machine) (
 	if err != nil {
 		return nil, err
 	}
+	md.applyGuestOverrides(mConfig)
 	mConfig.Image = md.img
 	md.setMachineReleaseData(mConfig)
 

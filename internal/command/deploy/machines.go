@@ -51,22 +51,27 @@ type MachineDeployment interface {
 }
 
 type MachineDeploymentArgs struct {
-	App                   *flaps.App
-	DeploymentImage       string
-	Strategy              string
-	EnvFromFlags          []string
-	PrimaryRegionFlag     string
-	SkipSmokeChecks       bool
-	SkipHealthChecks      bool
-	SkipDNSChecks         bool
-	SkipReleaseCommand    bool
-	MaxUnavailable        *float64
-	RestartOnly           bool
+	App                *flaps.App
+	DeploymentImage    string
+	Strategy           string
+	EnvFromFlags       []string
+	PrimaryRegionFlag  string
+	SkipSmokeChecks    bool
+	SkipHealthChecks   bool
+	SkipDNSChecks      bool
+	SkipReleaseCommand bool
+	MaxUnavailable     *float64
+	RestartOnly        bool
+	// IgnoreYesFlag stops a --yes on the running command from answering the
+	// deployment's prompts, for commands that take --yes for other reasons.
+	IgnoreYesFlag         bool
 	WaitTimeout           *time.Duration
 	StopSignal            string
 	LeaseTimeout          *time.Duration
 	ReleaseCmdTimeout     *time.Duration
 	Guest                 *fly.MachineGuest
+	OverrideCPUs          int
+	OverrideMemoryMB      int
 	IncreasedAvailability bool
 	AllocIP               string
 	Org                   string
@@ -104,6 +109,8 @@ func argsFromManifest(manifest *DeployManifest, app *flaps.App) MachineDeploymen
 		LeaseTimeout:          manifest.LeaseTimeout,
 		ReleaseCmdTimeout:     manifest.ReleaseCmdTimeout,
 		Guest:                 manifest.Guest,
+		OverrideCPUs:          manifest.OverrideCPUs,
+		OverrideMemoryMB:      manifest.OverrideMemoryMB,
 		IncreasedAvailability: manifest.IncreasedAvailability,
 		UpdateOnly:            manifest.UpdateOnly,
 		Files:                 manifest.Files,
@@ -148,6 +155,7 @@ type machineDeployment struct {
 	skipReleaseCommand    bool
 	maxUnavailable        float64
 	restartOnly           bool
+	ignoreYesFlag         bool
 	waitTimeout           time.Duration
 	stopSignal            string
 	leaseTimeout          time.Duration
@@ -155,6 +163,8 @@ type machineDeployment struct {
 	releaseCmdTimeout     time.Duration
 	isFirstDeploy         bool
 	machineGuest          *fly.MachineGuest
+	overrideCPUs          int
+	overrideMemoryMB      int
 	increasedAvailability bool
 	listenAddressChecked  sync.Map
 	updateOnly            bool
@@ -274,6 +284,7 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 		skipDNSChecks:         args.SkipDNSChecks,
 		skipReleaseCommand:    args.SkipReleaseCommand,
 		restartOnly:           args.RestartOnly,
+		ignoreYesFlag:         args.IgnoreYesFlag,
 		maxUnavailable:        maxUnavailable,
 		waitTimeout:           waitTimeout,
 		stopSignal:            args.StopSignal,
@@ -283,6 +294,8 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 		increasedAvailability: args.IncreasedAvailability,
 		updateOnly:            args.UpdateOnly,
 		machineGuest:          args.Guest,
+		overrideCPUs:          args.OverrideCPUs,
+		overrideMemoryMB:      args.OverrideMemoryMB,
 		excludeRegions:        args.ExcludeRegions,
 		onlyRegions:           args.OnlyRegions,
 		excludeMachines:       args.ExcludeMachines,
@@ -624,7 +637,7 @@ func (md *machineDeployment) validateVolumeConfig(ctx context.Context) error {
 					msg := fmt.Sprintf("Warning! machine %s [%s] has a volume mounted but app config does not specify a volume.\nThis usually indicates a misconfiguration.", m.ID, groupName)
 					fmt.Fprintln(md.io.ErrOut, md.colorize.Red(msg))
 
-					if !flag.GetYes(ctx) {
+					if md.ignoreYesFlag || !flag.GetYes(ctx) {
 						switch confirmed, err := prompt.Confirm(ctx, "Do you still want to continue and detach the volume? This will replace the machine."); {
 						case err == nil:
 							if !confirmed {

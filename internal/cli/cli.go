@@ -24,6 +24,7 @@ import (
 	"github.com/superfly/flyctl/internal/flag/flagnames"
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/metrics"
+	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/task"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/term"
@@ -97,13 +98,11 @@ func Run(ctx context.Context, io *iostreams.IOStreams, args ...string) int {
 
 	cmd, err = root.ExecuteContextC(ctx, cmd)
 
-	// A command that relays another process's exit status worked, whatever
-	// that status was.
 	var exitCodeErr *flyerr.ExitCodeError
 	relayedExit := errors.As(err, &exitCodeErr)
 
 	if cmd != nil {
-		metrics.RecordCommandFinish(cmd, err != nil && !relayedExit)
+		metrics.RecordCommandFinish(cmd, commandOutcome(err))
 	}
 
 	// shutdown background tasks, giving up to 5s for them to finish
@@ -136,11 +135,28 @@ func Run(ctx context.Context, io *iostreams.IOStreams, args ...string) int {
 
 		_, _, e := cmd.Find(args)
 		if e != nil {
-			fmt.Printf("Run '%v --help' for usage.\n", cmd.CommandPath())
-			fmt.Println()
+			fmt.Fprintf(io.ErrOut, "Run '%v --help' for usage.\n\n", cmd.CommandPath())
 		}
 
 		return 1
+	}
+}
+
+// commandOutcome says how a command ended for its stats. A command that
+// relays another process's exit status worked, whatever that status was.
+func commandOutcome(err error) metrics.Outcome {
+	var exitCodeErr *flyerr.ExitCodeError
+	var childExit *tracecmd.ExitError
+
+	switch {
+	case err == nil:
+		return metrics.OutcomeOK
+	case errors.As(err, &exitCodeErr), errors.As(err, &childExit):
+		return metrics.OutcomeRelayedExit
+	case errors.Is(err, context.Canceled), errors.Is(err, terminal.InterruptErr):
+		return metrics.OutcomeInterrupted
+	default:
+		return metrics.OutcomeError
 	}
 }
 
@@ -204,6 +220,11 @@ func printError(io *iostreams.IOStreams, cs *iostreams.ColorScheme, cmd *cobra.C
 		fmt.Fprintln(io.ErrOut)
 	}
 
+	if suggestion := nonInteractiveSuggestion(cmd, err); suggestion != "" {
+		fmt.Fprintln(io.ErrOut, suggestion)
+		fmt.Fprintln(io.ErrOut)
+	}
+
 	if docURL := flyerr.GetErrorDocUrl(err); docURL != "" {
 		fmt.Fprintln(io.ErrOut, "View more information at ", docURL)
 		fmt.Fprintln(io.ErrOut)
@@ -214,6 +235,26 @@ func printError(io *iostreams.IOStreams, cs *iostreams.ColorScheme, cmd *cobra.C
 			fmt.Fprintf(io.ErrOut, "Stacktrace:\n%s\n", debug.Stack())
 		}
 	}
+}
+
+// nonInteractiveSuggestion says what to do when a command stopped at a prompt
+// it couldn't show, because there's no terminal or FLY_NO_PROMPT is set. The
+// error alone ("prompt: non interactive") doesn't tell a script or coding
+// agent which flag to pass instead.
+func nonInteractiveSuggestion(cmd *cobra.Command, err error) string {
+	// A prompt.NonInteractiveError already says what to pass.
+	var explained prompt.NonInteractiveError
+	if !prompt.IsNonInteractive(err) || errors.As(err, &explained) || flyerr.GetErrorSuggestion(err) != "" {
+		return ""
+	}
+
+	help := "--help"
+	if cmd != nil {
+		help = cmd.CommandPath() + " --help"
+	}
+
+	return wrapKeepingCode(fmt.Sprintf("This command needed an answer to a prompt, but it isn't running in a terminal or FLY_NO_PROMPT is set. "+
+		"Pass the value as an argument or flag instead (see `%s`). Most confirmations can be skipped with `--yes`.", help), 80)
 }
 
 func printGHAErrorAnnotation(cmd *cobra.Command, err error) {

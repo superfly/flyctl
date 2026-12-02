@@ -96,6 +96,7 @@ terminal, both are required. See peer names with ` + "`fly wireguard list`" + `.
 		command.RequireSession,
 	)
 	cmd.Args = cobra.MaximumNArgs(2)
+	flag.Add(cmd, flag.YesNoop())
 
 	return cmd
 }
@@ -114,6 +115,7 @@ you belong to. Starts the agent if it isn't running.`
 		command.RequireSession,
 	)
 	cmd.Args = cobra.MaximumNArgs(1)
+	flag.Add(cmd, flag.YesNoop())
 
 	return cmd
 }
@@ -127,7 +129,8 @@ In token mode the agent provisions WireGuard peers inline at the token
 gateway, authenticating with the session's tokens, instead of registering
 them through the API. This setting is the local default; the agent also
 consults the wireguard-token-mode feature flag each time it builds a tunnel,
-and the flag can turn token mode on for a user whose local setting is off.
+and the flag can turn token mode on for an organization whose local setting
+is off.
 
 The setting is saved in your flyctl config file, and the running agent is
 stopped so the next command that needs it starts one with the new setting.

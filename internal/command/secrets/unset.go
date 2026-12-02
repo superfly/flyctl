@@ -35,6 +35,7 @@ or ` + "`fly deploy`" + `.`
 
 	flag.Add(cmd,
 		sharedFlags,
+		flag.YesNoop(),
 	)
 
 	cmd.Args = cobra.MinimumNArgs(1)
@@ -56,6 +57,9 @@ func runUnset(ctx context.Context) (err error) {
 		Stage:    flag.GetBool(ctx, "stage"),
 		Detach:   flag.GetBool(ctx, "detach"),
 		CheckDNS: flag.GetBool(ctx, "dns-checks"),
+		// --yes is there so scripts can pass it to every destructive
+		// command; it mustn't confirm detaching a volume here.
+		IgnoreYes: true,
 	})
 }
 

@@ -356,6 +356,18 @@ func Yes() Bool {
 	}
 }
 
+// YesNoop returns --yes for a destructive command with no confirmation step.
+// Accepting it lets scripts and agents pass --yes to every destructive
+// command. It doesn't answer other prompts, such as picking an org, but like
+// any --yes it stops RequireSession offering to log in again when the session
+// has expired; the command fails with a login error instead.
+func YesNoop() Bool {
+	f := Yes()
+	f.Description = "Accepted for consistency; this command has no confirmation to skip"
+
+	return f
+}
+
 // App returns an app string flag.
 func App() String {
 	return String{

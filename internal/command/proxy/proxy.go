@@ -90,14 +90,22 @@ func run(ctx context.Context) (err error) {
 		return errors.New("--app required when --select flag provided")
 	}
 
-	if appName == "" && len(args) < 2 {
-		return errors.New("a remote host argument is required when no app is set with --app, FLY_APP or fly.toml")
-	}
-
+	// Check the organization first, so a mistyped -o is reported as an unknown
+	// organization rather than as a missing remote host.
 	if orgSlug != "" {
 		if _, err := uiexutil.ClientFromContext(ctx).GetOrganization(ctx, orgSlug); err != nil {
 			return err
 		}
+	}
+
+	if appName == "" && len(args) < 2 {
+		return errors.New("a remote host argument is required when no app is set with --app, FLY_APP or fly.toml")
+	}
+
+	// An empty remote host (for example from an unset shell variable) would
+	// otherwise be proxied to as-is and fail on every connection.
+	if len(args) > 1 && strings.TrimSpace(args[1]) == "" {
+		return errors.New("the remote host argument is empty")
 	}
 
 	if appName == "" && orgSlug == "" {

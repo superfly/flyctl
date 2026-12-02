@@ -154,9 +154,13 @@ This cannot be undone.
 	flag.Add(cmd,
 		flag.Yes(),
 		flag.JSONOutput(),
+		// --force comes from the standalone sprite CLI, so it still works, but
+		// it's hidden: on fly machine destroy, --force kills a running
+		// Machine rather than skipping the prompt.
 		flag.Bool{
 			Name:        "force",
 			Description: "Skip the confirmation prompt (same as --yes)",
+			Hidden:      true,
 		},
 	)
 
@@ -445,6 +449,15 @@ func urlAuth(sprite *sprites.Sprite) string {
 	return "sprite"
 }
 
+// urlPrivateAccess is who may reach the sprite's URL while it is private.
+func urlPrivateAccess(sprite *sprites.Sprite) string {
+	if sprite.URLSettings != nil && sprite.URLSettings.PrivateAccess != "" {
+		return sprite.URLSettings.PrivateAccess
+	}
+
+	return "admins"
+}
+
 func newConfig() *cobra.Command {
 	const (
 		short = "Show or update a sprite's configuration"
@@ -490,10 +503,7 @@ type configJSON struct {
 func printConfig(ctx context.Context, sprite *sprites.Sprite) error {
 	io := iostreams.FromContext(ctx)
 
-	privateAccess := "admins"
-	if sprite.URLSettings != nil && sprite.URLSettings.PrivateAccess != "" {
-		privateAccess = sprite.URLSettings.PrivateAccess
-	}
+	privateAccess := urlPrivateAccess(sprite)
 
 	if flag.GetBool(ctx, "json") {
 		labels := sprite.Labels
@@ -669,10 +679,37 @@ func printURL(ctx context.Context, s *session, name string, withAuth bool) error
 	fmt.Fprintf(io.Out, "URL: %s\n", sprite.URL)
 
 	if withAuth {
-		fmt.Fprintf(io.Out, "Auth: %s\n", urlAuth(sprite))
+		auth := urlAuth(sprite)
+		fmt.Fprintf(io.Out, "Auth: %s\n", auth)
+
+		if auth == "sprite" {
+			printPrivateURLHint(io, name, s.Org, urlPrivateAccess(sprite))
+		}
 	}
 
 	return nil
+}
+
+// printPrivateURLHint says who can open a private URL and how to make it
+// public. It goes to stderr so scripts reading stdout are unaffected. The
+// command names the org when the session has one, since it may have come from
+// --org or FLY_ORG and a pasted command would otherwise use the saved default.
+func printPrivateURLHint(io *iostreams.IOStreams, name, org, access string) {
+	target := name
+	if org != "" {
+		target += " --org " + org
+	}
+
+	switch access {
+	case "admins":
+		fmt.Fprintf(io.ErrOut, "\nPrivate: only signed-in org admins can open it.\n")
+	case "org_users":
+		fmt.Fprintf(io.ErrOut, "\nPrivate: only signed-in org members can open it.\n")
+	default:
+		fmt.Fprintf(io.ErrOut, "\nPrivate (private-access: %s).\n", access)
+	}
+
+	fmt.Fprintf(io.ErrOut, "Make it public: fly sprites config update %s --url-auth public\n", target)
 }
 
 func newURLUpdate() *cobra.Command {

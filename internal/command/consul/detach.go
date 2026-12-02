@@ -30,6 +30,7 @@ deploy instead.`
 	flag.Add(cmd,
 		flag.App(),
 		flag.AppConfig(),
+		flag.YesNoop(),
 		flag.String{
 			Name:        "variable-name",
 			Default:     consulUrlDefaultVariableName,
@@ -39,6 +40,10 @@ deploy instead.`
 
 	return cmd
 }
+
+// unsetSecretsAndDeploy is secrets.UnsetSecretsAndDeploy, swapped in tests
+// to see the arguments runDetach passes.
+var unsetSecretsAndDeploy = secrets.UnsetSecretsAndDeploy
 
 func runDetach(ctx context.Context) error {
 	var (
@@ -54,10 +59,13 @@ func runDetach(ctx context.Context) error {
 	}
 
 	secretsToUnset := []string{secretName}
-	err = secrets.UnsetSecretsAndDeploy(ctx, flapsClient, app, secretsToUnset, secrets.DeploymentArgs{
+	err = unsetSecretsAndDeploy(ctx, flapsClient, app, secretsToUnset, secrets.DeploymentArgs{
 		Stage:    false,
 		Detach:   false,
 		CheckDNS: true,
+		// --yes is there so scripts can pass it to every destructive
+		// command; it mustn't confirm detaching a volume here.
+		IgnoreYes: true,
 	})
 
 	return err

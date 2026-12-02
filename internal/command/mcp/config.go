@@ -135,6 +135,7 @@ when there is more than one choice.
 
 	flag.Add(cmd,
 		flag.App(),
+		flag.YesNoop(),
 		flag.StringArray{
 			Name:        "config",
 			Description: "Path to the MCP client configuration file (can be specified multiple times)",
@@ -482,7 +483,7 @@ func SelectServerAndConfig(ctx context.Context, configIsArray bool) (string, []C
 			switch index, err = selectConfigFile(ctx, choices); {
 			case err == nil:
 			case prompt.IsNonInteractive(err):
-				return "", nil, prompt.NonInteractiveError("MCP client or config file must be specified when not running interactively")
+				return "", nil, mcpChoiceRequired(ctx, "claude", "an MCP client must be specified when not running interactively", "pass one client flag, such as --claude or --cursor")
 			default:
 				return "", nil, fmt.Errorf("failed to select configuration file: %w", err)
 			}
@@ -523,7 +524,7 @@ func SelectServerAndConfig(ctx context.Context, configIsArray bool) (string, []C
 				server = choices[index]
 				log.Debugf("Selected MCP server: %s", server)
 			case prompt.IsNonInteractive(err):
-				return "", nil, prompt.NonInteractiveError("server must be specified when not running interactively")
+				return "", nil, mcpChoiceRequired(ctx, "server", "an MCP server must be specified when not running interactively", "pass --server <name>")
 			default:
 				return "", configPaths, fmt.Errorf("failed to select MCP server: %w", err)
 			}
@@ -781,4 +782,17 @@ func unmarshalJSONC(data []byte, v any) error {
 	}
 
 	return json.Unmarshal(standardized, v)
+}
+
+// mcpChoiceRequired is the error for a selection that can't be prompted for.
+// It adds the hint only when the running command registers flagName.
+//
+// The client hint leaves out --config: when no client flag is set every client
+// is selected, so a --config path adds one more choice instead of making one.
+func mcpChoiceRequired(ctx context.Context, flagName, msg, hint string) error {
+	if prompt.HasFlag(ctx, flagName) {
+		msg += ": " + hint
+	}
+
+	return prompt.NonInteractiveError(msg)
 }

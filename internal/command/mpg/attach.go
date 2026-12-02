@@ -88,6 +88,9 @@ func attachmentTarget(ctx context.Context, appName, clusterID string) (*mpg.Clus
 
 	cluster, _, err := ClusterFromArgOrSelect(ctx, clusterID, org.RawSlug)
 	if err != nil {
+		if clusterID == "" {
+			return nil, 0, err
+		}
 		return nil, 0, fmt.Errorf("failed retrieving cluster %s: %w", clusterID, err)
 	}
 	if !organizationSlugMatches(org, cluster.Organization.Slug) {

@@ -57,7 +57,7 @@ func runDelete(ctx context.Context) error {
 				return nil
 			}
 		case prompt.IsNonInteractive(err):
-			return prompt.NonInteractiveError("yes flag must be specified when not running interactively")
+			return prompt.NonInteractiveError("--yes flag must be specified when not running interactively")
 		default:
 			return err
 		}

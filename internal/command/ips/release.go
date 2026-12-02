@@ -28,6 +28,7 @@ arguments; find them with ` + "`fly ips list`" + `.`
 	flag.Add(cmd,
 		flag.App(),
 		flag.AppConfig(),
+		flag.YesNoop(),
 	)
 
 	cmd.Args = cobra.MinimumNArgs(1)
@@ -51,6 +52,7 @@ with ` + "`fly ips list`" + `.`
 	flag.Add(cmd,
 		flag.App(),
 		flag.AppConfig(),
+		flag.YesNoop(),
 	)
 
 	cmd.Args = cobra.MinimumNArgs(1)

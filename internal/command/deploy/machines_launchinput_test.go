@@ -11,6 +11,8 @@ import (
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/buildinfo"
 	"github.com/superfly/flyctl/internal/logger"
+	"github.com/superfly/flyctl/internal/machine"
+	"github.com/superfly/flyctl/iostreams"
 	"github.com/superfly/flyctl/terminal"
 )
 
@@ -648,4 +650,71 @@ func testUpdateContainerImageConfig(t *testing.T) {
 	assert.Equal(t, "registry.fly.io/myapp:deploy-5678", *mConfig.Containers[0].Files[0].ImageConfig)
 	assert.Equal(t, "redis:7", *mConfig.Containers[0].Files[1].ImageConfig)
 	assert.Equal(t, "registry.fly.io/myapp:deploy-5678", *mConfig.Containers[1].Files[0].ImageConfig)
+}
+
+func TestDeployPartialVMSize(t *testing.T) {
+	makeTerminalLoggerQuiet(t)
+	vm := &appconfig.Compute{MachineGuest: &fly.MachineGuest{CPUKind: "shared", CPUs: 2}, Memory: "512mb"}
+	md, err := stabMachineDeployment(&appconfig.Config{AppName: "test", Compute: []*appconfig.Compute{vm}})
+	require.NoError(t, err)
+	md.overrideCPUs, md.overrideMemoryMB = 8, 2048
+	launch, err := md.launchInputForLaunch("app", nil)
+	require.NoError(t, err)
+	require.Equal(t, &fly.MachineGuest{CPUKind: "shared", CPUs: 8, MemoryMB: 2048}, launch.Config.Guest)
+
+	vm.CPUs, vm.Memory = 0, ""
+	machine := &fly.Machine{HostStatus: fly.HostStatusOk, Config: launch.Config}
+	md.overrideCPUs, md.overrideMemoryMB = 0, 0
+	update, err := md.launchInputForUpdate(machine)
+	require.NoError(t, err)
+	require.Equal(t, launch.Config.Guest, update.Config.Guest)
+
+	md.overrideMemoryMB = 3072
+	update, err = md.launchInputForUpdate(machine)
+	require.NoError(t, err)
+	require.Equal(t, &fly.MachineGuest{CPUKind: "shared", CPUs: 8, MemoryMB: 3072}, update.Config.Guest)
+
+	// TOML can still manage memory independently of the CPU flag.
+	vm.Memory = "1gb"
+	md.overrideCPUs, md.overrideMemoryMB = 4, 0
+	update, err = md.launchInputForUpdate(machine)
+	require.NoError(t, err)
+	require.Equal(t, &fly.MachineGuest{CPUKind: "shared", CPUs: 4, MemoryMB: 1024}, update.Config.Guest)
+
+	vm.Memory, vm.Size = "", "shared-cpu-1x"
+	md.overrideCPUs = 0
+	update, err = md.launchInputForUpdate(machine)
+	require.NoError(t, err)
+	require.Equal(t, &fly.MachineGuest{CPUKind: "shared", CPUs: 1, MemoryMB: 256}, update.Config.Guest)
+	require.Equal(t, 8, machine.Config.Guest.CPUs)
+	require.Equal(t, 2048, machine.Config.Guest.MemoryMB)
+}
+
+func TestCanaryInheritsPartialVMSize(t *testing.T) {
+	vm := &appconfig.Compute{MachineGuest: &fly.MachineGuest{CPUKind: "shared"}}
+	md, err := stabMachineDeployment(&appconfig.Config{AppName: "test", Compute: []*appconfig.Compute{vm}})
+	require.NoError(t, err)
+	md.machineGuest = fly.MachinePresets[fly.DefaultVMSize]
+	existing := &fly.Machine{
+		ID: "machine", HostStatus: fly.HostStatusOk,
+		Config: &fly.MachineConfig{
+			Guest:    &fly.MachineGuest{CPUKind: "shared", CPUs: 8, MemoryMB: 2048},
+			Metadata: map[string]string{fly.MachineConfigMetadataKeyFlyProcessGroup: "app"},
+		},
+	}
+	ios, _, _, _ := iostreams.Test()
+	md.machineSet = machine.NewMachineSet(nil, ios, "test", []*fly.Machine{existing}, true)
+	canary, err := md.launchInputForLaunch("app", md.inferCanaryGuest("app"))
+	require.NoError(t, err)
+	update, err := md.launchInputForUpdate(existing)
+	require.NoError(t, err)
+	require.Equal(t, existing.Config.Guest, canary.Config.Guest)
+	require.Equal(t, update.Config.Guest, canary.Config.Guest)
+
+	// Unspecified non-sizing fields are cleared even when CPU and memory match.
+	md.machineGuest = &fly.MachineGuest{CPUKind: "shared", CPUs: 8, MemoryMB: 2048}
+	existing.Config.Guest.MaxMemoryMB = 4096
+	canary, err = md.launchInputForLaunch("app", md.inferCanaryGuest("app"))
+	require.NoError(t, err)
+	require.Equal(t, md.machineGuest, canary.Config.Guest)
 }

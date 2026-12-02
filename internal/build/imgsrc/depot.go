@@ -16,6 +16,7 @@ import (
 	depotmachine "github.com/depot/depot-go/machine"
 	"github.com/moby/buildkit/client"
 	"github.com/moby/buildkit/session/secrets/secretsprovider"
+	"github.com/moby/buildkit/util/grpcerrors"
 	"github.com/moby/buildkit/worker/label"
 	"github.com/pkg/errors"
 	"github.com/superfly/flyctl/helpers"
@@ -32,6 +33,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
+	"google.golang.org/grpc/codes"
 )
 
 var _ imageBuilder = (*DepotBuilder)(nil)
@@ -128,7 +130,19 @@ func (d *DepotBuilder) Run(ctx context.Context, _ *dockerClientFactory, streams 
 	return image, "", nil
 }
 
-func depotBuild(ctx context.Context, streams *iostreams.IOStreams, opts ImageOptions, dockerfilePath string, buildState *build, scope depotBuilderScope) (i *DeploymentImage, retErr error) {
+func depotBuild(ctx context.Context, streams *iostreams.IOStreams, opts ImageOptions, dockerfilePath string, buildState *build, scope depotBuilderScope) (*DeploymentImage, error) {
+	image, disconnected, err := depotBuildAttempt(ctx, streams, opts, dockerfilePath, buildState, scope)
+	if !disconnected || contextEnded(ctx) {
+		return image, err
+	}
+
+	fmt.Fprintln(streams.ErrOut, "Lost the connection to the Depot builder. Retrying the image build once...")
+	image, _, err = depotBuildAttempt(ctx, streams, opts, dockerfilePath, buildState, scope)
+
+	return image, err
+}
+
+func depotBuildAttempt(ctx context.Context, streams *iostreams.IOStreams, opts ImageOptions, dockerfilePath string, buildState *build, scope depotBuilderScope) (image *DeploymentImage, disconnected bool, retErr error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "depot_build", trace.WithAttributes(opts.ToSpanAttributes()...))
 	defer func() {
 		if retErr != nil {
@@ -140,6 +154,7 @@ func depotBuild(ctx context.Context, streams *iostreams.IOStreams, opts ImageOpt
 
 	buildState.BuilderInitStart()
 	buildState.SetBuilderMetaPart1(depotBuilderType, "", "")
+	buildState.BuilderMeta.DepotAcquisitionTarget = ""
 
 	{
 		msg := "Waiting for depot builder...\n"
@@ -155,13 +170,19 @@ func depotBuild(ctx context.Context, streams *iostreams.IOStreams, opts ImageOpt
 	provisionCtx, cancel := context.WithTimeoutCause(ctx, 5*time.Minute, fmt.Errorf("provisioning Depot builder: %w", context.DeadlineExceeded))
 	defer cancel()
 
-	buildkit, build, buildErr := initBuilder(provisionCtx, buildState, opts.AppName, streams, scope)
+	// The SDK captures the context for Finish when it opens the build record.
+	// Start its cleanup budget at the end of this attempt, after a potentially long solve.
+	finishCtx, cancelFinish := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancelFinish()
+	buildkit, build, buildErr := initBuilder(provisionCtx, finishCtx, buildState, opts.AppName, streams, scope)
 	if buildErr != nil {
 		tracing.RecordCancellation(provisionCtx, span)
-		return nil, buildErr
+		return nil, false, buildErr
 	}
 	defer func() {
 		buildkit.Release()
+		timer := time.AfterFunc(10*time.Second, cancelFinish)
+		defer timer.Stop()
 		build.Finish(buildErr)
 	}()
 
@@ -173,7 +194,7 @@ func depotBuild(ctx context.Context, streams *iostreams.IOStreams, opts ImageOpt
 	buildkitClient, hostname, buildErr = connectDepotSDK(provisionCtx, buildkit, buildState.BuilderMeta)
 	if buildErr != nil {
 		tracing.RecordCancellation(provisionCtx, span)
-		return nil, errors.Wrap(buildErr, "connecting to Depot builder")
+		return nil, false, errors.Wrap(buildErr, "connecting to Depot builder")
 	}
 
 	streams.StopProgressIndicator()
@@ -187,14 +208,21 @@ func depotBuild(ctx context.Context, streams *iostreams.IOStreams, opts ImageOpt
 	if buildErr != nil {
 		buildState.BuildAndPushFinish()
 
-		return nil, buildErr
+		// A retired worker closes the active BuildKit connection. Match the
+		// transport status so an EOF reported by a build step is left alone.
+		st, ok := grpcerrors.AsGRPCStatus(buildErr)
+		disconnected := ok && st.Code() == codes.Unavailable && st.Message() == "error reading from server: EOF"
+
+		return nil, disconnected, buildErr
 	}
 	buildState.BuildAndPushFinish()
 
 	link = streams.CreateLink("Build Summary: ", build.BuildURL)
 	tb.Done(link)
 
-	return newDeploymentImage(ctx, buildkitClient, res, opts.Tag, hostname)
+	image, err := newDeploymentImage(ctx, buildkitClient, res, opts.Tag, hostname)
+
+	return image, false, err
 }
 
 var depotMachineID = regexp.MustCompile(`^[0-9a-f]{14}$`)
@@ -210,7 +238,7 @@ func recordDepotAcquisition(meta *uiex.BuilderMeta, serverName string) {
 // initBuilder returns a Depot machine to build a container image.
 // Note that the caller is responsible for passing a context with a resonable timeout.
 // Otherwise, the function cloud block indefinitely.
-func initBuilder(ctx context.Context, buildState *build, appName string, streams *iostreams.IOStreams, builderScope depotBuilderScope) (m *depotmachine.Machine, b *depotbuild.Build, retErr error) {
+func initBuilder(ctx, finishCtx context.Context, buildState *build, appName string, streams *iostreams.IOStreams, builderScope depotBuilderScope) (m *depotmachine.Machine, b *depotbuild.Build, retErr error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "init_depot_build")
 	buildState.BuilderMeta.DepotConnectionStage = "ensure_builder"
 
@@ -240,7 +268,7 @@ func initBuilder(ctx context.Context, buildState *build, appName string, streams
 		return nil, nil, err
 	}
 
-	build, err := depotbuild.FromExistingBuild(ctx, *buildInfo.BuildId, *buildInfo.BuildToken)
+	build, err := depotbuild.FromExistingBuild(finishCtx, *buildInfo.BuildId, *buildInfo.BuildToken)
 	if err != nil {
 		return nil, nil, err
 	}

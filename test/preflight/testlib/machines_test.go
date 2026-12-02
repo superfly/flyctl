@@ -32,11 +32,11 @@ echo "$count" > calls
 	return newLocalEnv(t, bin)
 }
 
-func TestMachinePollingTransientReadAndStaleConfig(t *testing.T) {
+// Ensure successful reads are polled until they report the expected state.
+func TestMachinePollingStaleConfig(t *testing.T) {
 	f := machineListEnv(t, `case "$count" in
-1) echo 'regions unavailable' >&2; exit 1 ;;
-2) echo '[]' ;;
-3) echo '[{"id":"wanted","config":{"image":"old"}}]' ;;
+1) echo '[]' ;;
+2) echo '[{"id":"wanted","config":{"image":"old"}}]' ;;
 *) echo '[{"id":"wanted","config":{"image":"new"}}]' ;;
 esac
 `)
@@ -50,12 +50,30 @@ esac
 	}, time.Millisecond)
 	require.NoError(t, err)
 	require.Equal(t, "new", machines[0].Config.Image)
-	require.Len(t, f.history.snapshot(), 4, "retry reads until the full assertion passes")
+	require.Len(t, f.history.snapshot(), 3, "poll until the full assertion passes")
+}
+
+// Ensure a failed list command fails the wait even if the next call would succeed.
+func TestMachinePollingReportsCommandFailure(t *testing.T) {
+	f := machineListEnv(t, `case "$count" in
+1) echo 'regions unavailable' >&2; exit 1 ;;
+*) echo '[]' ;;
+esac
+`)
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+
+	machines, err := f.waitForMachines(ctx, "test-app", func(assert.TestingT, []*fly.Machine) {
+		t.Error("a failed list command must not reach assertions")
+	}, time.Millisecond)
+	require.ErrorContains(t, err, "exited 1")
+	require.ErrorContains(t, err, "regions unavailable")
+	require.Nil(t, machines)
+	require.Len(t, f.history.snapshot(), 1)
 }
 
 func TestMachinePollingNeverAcceptsPermanentFailure(t *testing.T) {
 	for _, tc := range []struct{ name, response, want string }{
-		{"read error", "echo 'regions unavailable' >&2; exit 1", "regions unavailable"},
 		{"wrong count", "echo '[]'", "should have 1 item"},
 		{"wrong config", `echo '[{"id":"wanted","config":{"image":"old"}}]'`, "new"},
 		{"malformed JSON", "echo 'broken'", "invalid machine list JSON"},

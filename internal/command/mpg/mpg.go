@@ -62,6 +62,18 @@ organization, use ` + "`fly postgres`" + `.`
 	return cmd
 }
 
+// clusterIDRequired is returned when there's no cluster ID and no one to pick
+// one. Without a terminal the ID is the only way to name a cluster: most of
+// these commands have no --org, so asking for an org wouldn't get further.
+func clusterIDRequired(ctx context.Context) error {
+	where := "as the first argument"
+	if prompt.HasFlag(ctx, "cluster") {
+		where = "with --cluster"
+	}
+
+	return prompt.NonInteractiveError("a cluster ID must be specified when not running interactively: pass it " + where + " (fly mpg list shows IDs)")
+}
+
 // ClusterFromArgOrSelect retrieves the cluster if the cluster ID is passed in
 // otherwise it prompts the user to select a cluster from the available ones for
 // the given organization.
@@ -118,6 +130,10 @@ func ClusterFromArgOrSelect(ctx context.Context, clusterID, orgSlug string) (*mp
 	if orgSlug == "" {
 		org, err := prompt.Org(ctx)
 		if err != nil {
+			if prompt.IsNonInteractive(err) {
+				return nil, "", clusterIDRequired(ctx)
+			}
+
 			return nil, "", err
 		}
 
@@ -141,6 +157,10 @@ func ClusterFromArgOrSelect(ctx context.Context, clusterID, orgSlug string) (*mp
 
 	var index int
 	if err := prompt.Select(ctx, &index, "Select a Postgres cluster", "", options...); err != nil {
+		if prompt.IsNonInteractive(err) {
+			return nil, orgSlug, clusterIDRequired(ctx)
+		}
+
 		return nil, orgSlug, err
 	}
 

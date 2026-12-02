@@ -5,6 +5,7 @@ package testlib
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -13,12 +14,12 @@ import (
 	fly "github.com/superfly/fly-go"
 )
 
-// WaitForMachines polls only the list command until all caller assertions pass.
-// Use assert (not require) in check, and guard indexing with assert.Len/NotEmpty.
-// The command deadline is inside the polling deadline: no tick survives the wait.
+// WaitForMachines polls successful list results until all caller assertions
+// pass. A list command failure ends the wait. Use assert in check and guard
+// indexing with assert.Len or assert.NotEmpty.
 func (f *FlyctlTestEnv) WaitForMachines(app string, check func(assert.TestingT, []*fly.Machine)) []*fly.Machine {
 	f.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	ctx, cancel := context.WithTimeout(f.t.Context(), 90*time.Second)
 	defer cancel()
 	machines, err := f.waitForMachines(ctx, app, check, time.Second)
 	if err != nil {
@@ -47,28 +48,25 @@ func (f *FlyctlTestEnv) waitForMachines(ctx context.Context, app string, check f
 	view.retrying = true
 	last := "no list response"
 	for ctx.Err() == nil {
-		attemptCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
-		res := view.FlyContextAndConfig(attemptCtx, FlyCmdConfig{NoAssertSuccessfulExit: true, NoAssertDeadline: true}, "machines list --app %s --json", app)
-		cancel()
-		if ctx.Err() != nil {
-			// A killed final read must not erase the last completed assertion.
-			break
+		res := view.FlyContextAndConfig(ctx, FlyCmdConfig{NoAssertSuccessfulExit: true, NoAssertDeadline: true}, "machines list --app %s --json", app)
+		if res.ExitCode() != 0 {
+			err := fmt.Errorf("%s exited %d [stdout]: %s [stderr]: %s", res.CmdString(), res.ExitCode(), res.StdOutString(), res.StdErrString())
+			if ctx.Err() != nil {
+				return nil, fmt.Errorf("%w\nlast completed list result: %s", errors.Join(err, ctx.Err()), last)
+			}
+			return nil, err
 		}
 		var machines []*fly.Machine
-		switch {
-		case res.ExitCode() != 0:
-			last = fmt.Sprintf("list exited %d: %s", res.ExitCode(), res.StdErrString())
-		default:
-			if err := json.Unmarshal(res.StdOut().Bytes(), &machines); err != nil {
-				return nil, fmt.Errorf("invalid machine list JSON: %w; output: %s", err, res.StdOutString())
-			}
-			a := new(machineAssertions)
-			check(a, machines)
-			if len(a.errors) == 0 && ctx.Err() == nil {
-				return machines, nil
-			}
-			last = strings.Join(a.errors, "\n")
+		if err := json.Unmarshal(res.StdOut().Bytes(), &machines); err != nil {
+			return nil, fmt.Errorf("invalid machine list JSON: %w; output: %s", err, res.StdOutString())
 		}
+		a := new(machineAssertions)
+		check(a, machines)
+		if len(a.errors) == 0 && ctx.Err() == nil {
+			return machines, nil
+		}
+		last = strings.Join(a.errors, "\n")
+
 		timer := time.NewTimer(interval)
 		select {
 		case <-ctx.Done():
