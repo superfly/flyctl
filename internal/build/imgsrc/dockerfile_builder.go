@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -23,6 +24,7 @@ import (
 	"github.com/moby/buildkit/client"
 	"github.com/moby/buildkit/exporter/containerimage/exptypes"
 	"github.com/moby/buildkit/session/secrets/secretsprovider"
+	"github.com/oklog/ulid/v2"
 	"github.com/opencontainers/go-digest"
 	"github.com/pkg/errors"
 	"github.com/superfly/flyctl/helpers"
@@ -291,10 +293,11 @@ func (*dockerfileBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 	cmdfmt.PrintDone(streams.ErrOut, "Building image done")
 
 	var pushedDigest digest.Digest
+	di := DeploymentImage{Tag: opts.Tag}
 	if opts.Publish {
 		build.PushStart()
 		tb := render.NewTextBlock(ctx, "Pushing image to fly")
-		pushedDigest, err = pushToFlyWithDigest(ctx, docker, streams, opts.Tag)
+		di, pushedDigest, err = pushDeploymentImage(ctx, docker, streams, opts, imageID)
 		if err != nil {
 			build.PushFinish()
 
@@ -321,12 +324,8 @@ func (*dockerfileBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 		return nil, "", errors.Wrap(err, "count not find built image")
 	}
 
-	di := DeploymentImage{
-		ID:   img.ID,
-		Tag:  opts.Tag,
-		Size: img.Size,
-	}
-
+	di.ID = img.ID
+	di.Size = img.Size
 	span.SetAttributes(di.ToSpanAttributes()...)
 
 	return &di, "", nil
@@ -582,4 +581,79 @@ func pushToFlyWithDigest(ctx context.Context, docker *dockerclient.Client, strea
 	}
 
 	return pushed, nil
+}
+
+func pushDeploymentImage(ctx context.Context, docker *dockerclient.Client, streams *iostreams.IOStreams, opts ImageOptions, imageID string) (DeploymentImage, digest.Digest, error) {
+	image := DeploymentImage{Tag: opts.Tag}
+	pushed, err := pushToFlyWithDigest(ctx, docker, streams, opts.Tag)
+	if err == nil || ctx.Err() != nil || !registryBlobRequest(err, opts.Tag) {
+		return image, pushed, err
+	}
+	switch {
+	case opts.ImageLabel == "" && deploymentLabel(opts.Tag):
+		fmt.Fprintln(streams.ErrOut, "Registry returned 502 for a blob. Retrying image push once.")
+		pushed, err = pushToFlyWithDigest(ctx, docker, streams, opts.Tag)
+	case opts.ImageLabel != "" && imageID != "":
+		fmt.Fprintln(streams.ErrOut, "Registry returned 502 for a blob. Retrying the image built by digest.")
+		verified, recoveryErr := pushBuiltManifest(ctx, docker, streams, opts.Tag, imageID)
+		if recoveryErr != nil {
+			return image, "", fmt.Errorf("%w (digest-pinned recovery failed: %v)", err, recoveryErr)
+		}
+		image.Digest = verified.String()
+		image.Tag += "@" + image.Digest
+
+		return image, verified, nil
+	}
+
+	return image, pushed, err
+}
+
+func deploymentLabel(tag string) bool {
+	_, imageTag, _ := strings.Cut(tag, "/")
+	_, label, _ := strings.Cut(imageTag, ":")
+	id, ok := strings.CutPrefix(label, "deployment-")
+	if !ok {
+		return false
+	}
+	_, err := ulid.ParseStrict(id)
+
+	return err == nil
+}
+func registryBlobRequest(err error, tag string) bool {
+	var msg *jsonmessage.JSONError
+	if !errors.As(err, &msg) {
+		return false
+	}
+	detail, ok := strings.CutSuffix(strings.TrimSuffix(msg.Message, " Bad Gateway"), ": 502")
+	if !ok {
+		return false
+	}
+	_, request, ok := strings.Cut(detail, "unexpected status from ")
+	if !ok {
+		return false
+	}
+	method, rawURL, ok := strings.Cut(request, " request to ")
+	if !ok {
+		return false
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") {
+		return false
+	}
+	host, imageTag, ok := strings.Cut(tag, "/")
+	repo, _, tagged := strings.Cut(imageTag, ":")
+	if !ok || !tagged || host != u.Host {
+		return false
+	}
+	blob, ok := strings.CutPrefix(u.Path, "/v2/"+repo+"/blobs/")
+	if !ok {
+		return false
+	}
+	if method == "HEAD" {
+		_, err := digest.Parse(blob)
+		return err == nil
+	}
+	session, upload := strings.CutPrefix(blob, "uploads/")
+
+	return method == "PUT" && upload && session != "" && !strings.Contains(session, "/")
 }

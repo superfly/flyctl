@@ -54,13 +54,17 @@ func TestSprites(t *testing.T) {
 	name := f.CreateRandomSpriteName()
 	target := "-s " + name + " -o " + org
 
-	t.Run("create", func(t *testing.T) {
+	if !t.Run("create", func(t *testing.T) {
+		f := f.WithTest(t)
 		var created map[string]any
 		f.Fly("sprites create %s -o %s --json", name, org).StdOutJSON(&created)
 		assert.Equal(t, name, created["name"])
-	})
+	}) {
+		return
+	}
 
 	t.Run("list and info", func(t *testing.T) {
+		f := f.WithTest(t)
 		var list struct {
 			Sprites []struct {
 				Name string `json:"name"`
@@ -80,6 +84,7 @@ func TestSprites(t *testing.T) {
 	})
 
 	t.Run("exec relays output and exit status", func(t *testing.T) {
+		f := f.WithTest(t)
 		res := f.Fly("sprites exec %s -- uname -s", target)
 		assert.Equal(t, "Linux", strings.TrimSpace(res.StdOutString()))
 
@@ -95,6 +100,7 @@ func TestSprites(t *testing.T) {
 	})
 
 	t.Run("file push and pull", func(t *testing.T) {
+		f := f.WithTest(t)
 		// Large enough to take more than one write, and random so nothing
 		// along the way can compress or dedupe it.
 		data := make([]byte, 3<<20)
@@ -121,6 +127,7 @@ func TestSprites(t *testing.T) {
 	})
 
 	t.Run("checkpoint and restore", func(t *testing.T) {
+		f := f.WithTest(t)
 		f.Fly(`sprites exec %s -- sh -c "echo before > /home/sprite/marker"`, target)
 
 		var checkpoint struct {
@@ -143,6 +150,7 @@ func TestSprites(t *testing.T) {
 	})
 
 	t.Run("destroy", func(t *testing.T) {
+		f := f.WithTest(t)
 		var destroyed struct {
 			Destroyed bool `json:"destroyed"`
 		}

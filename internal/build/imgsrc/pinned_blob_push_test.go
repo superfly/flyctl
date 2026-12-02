@@ -1,0 +1,217 @@
+package imgsrc
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+
+	dockerclient "github.com/docker/docker/client"
+	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/registry"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
+	"github.com/google/go-containerregistry/pkg/v1/random"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/oklog/ulid/v2"
+	"github.com/spf13/viper"
+	"github.com/superfly/fly-go/tokens"
+	"github.com/superfly/flyctl/flyctl"
+	"github.com/superfly/flyctl/internal/config"
+	"github.com/superfly/flyctl/iostreams"
+)
+
+type recoveryFixture struct {
+	ref                        name.Tag
+	docker                     *dockerclient.Client
+	built, prior               v1.Hash
+	pushes                     []string
+	failures                   int
+	wrongPush, oldStore, retag bool
+}
+
+func newRecoveryFixture(t *testing.T, label string) *recoveryFixture {
+	t.Helper()
+	reg := httptest.NewServer(registry.New())
+	t.Cleanup(reg.Close)
+	host := strings.TrimPrefix(reg.URL, "http://")
+	previous := viper.GetString(flyctl.ConfigRegistryHost)
+	viper.Set(flyctl.ConfigRegistryHost, host)
+	t.Cleanup(func() { viper.Set(flyctl.ConfigRegistryHost, previous) })
+	ref, err := name.NewTag(host + "/demo:" + label)
+	if err != nil {
+		t.Fatal(err)
+	}
+	built, err := random.Image(128, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	prior, err := random.Image(128, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &recoveryFixture{ref: ref}
+	f.built, err = built.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.prior, err = prior.Digest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := remote.Write(ref, prior); err != nil {
+		t.Fatal(err)
+	}
+	var staged string
+	daemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, path, _ := strings.Cut(r.URL.Path, "/images/")
+		switch {
+		case r.Method == "GET" && strings.HasSuffix(path, "/json"):
+			var desc *v1.Descriptor
+			if !f.oldStore {
+				mt, err := built.MediaType()
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				desc = &v1.Descriptor{Digest: f.built, MediaType: mt}
+			}
+			tags := []string{ref.Name()}
+			if staged != "" {
+				tags = append(tags, ref.Context().Tag(staged).Name())
+			}
+			if err := json.NewEncoder(w).Encode(map[string]any{"Id": f.built.String(), "RepoTags": tags, "Descriptor": desc}); err != nil {
+				t.Error(err)
+			}
+		case r.Method == "POST" && path == f.built.String()+"/tag":
+			staged = r.URL.Query().Get("tag")
+			w.WriteHeader(http.StatusCreated)
+		case r.Method == "POST" && path == ref.Context().Name()+"/push":
+			tag := r.URL.Query().Get("tag")
+			f.pushes = append(f.pushes, tag)
+			if len(f.pushes) <= f.failures {
+				message := fmt.Sprintf("unexpected status from HEAD request to https://%s/v2/demo/blobs/%s: 502 Bad Gateway", host, f.built)
+				fmt.Fprintf(w, `{"errorDetail":{"message":%q},"error":%q}`, message, message)
+				return
+			}
+			img := built
+			if tag != staged && tag != label {
+				http.NotFound(w, r)
+				return
+			}
+			if f.wrongPush || (f.retag && tag == label) {
+				img = prior
+			}
+			if err := remote.Write(ref.Context().Tag(tag), img); err != nil {
+				t.Error(err)
+				w.WriteHeader(500)
+				return
+			}
+			d, err := img.Digest()
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			fmt.Fprintf(w, `{"aux":{"Tag":%q,"Digest":%q,"Size":1}}`, tag, d.String())
+		default:
+			t.Errorf("unexpected Docker request %s %s", r.Method, r.URL)
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(daemon.Close)
+	f.docker, err = dockerclient.NewClientWithOpts(dockerclient.WithHost("tcp://"+daemon.Listener.Addr().String()), dockerclient.WithVersion("1.51"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = f.docker.Close() })
+
+	return f
+}
+
+func (f *recoveryFixture) checkRegistry(t *testing.T, want v1.Hash) {
+	t.Helper()
+	desc, err := remote.Head(f.ref)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if desc.Digest != want {
+		t.Errorf("custom tag points to %s, want %s", desc.Digest, want)
+	}
+}
+
+func TestPushBuiltManifest(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		retag, wrong, old bool
+	}{
+		{"normal", false, false, false}, {"local tag moved", true, false, false}, {"wrong manifest pushed", false, true, false}, {"older image store", false, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRecoveryFixture(t, "custom")
+			f.retag, f.wrongPush, f.oldStore = tc.retag, tc.wrong, tc.old
+			ios, _, _, _ := iostreams.Test()
+			ctx := config.NewContext(t.Context(), &config.Config{Tokens: tokens.Parse("")})
+			got, err := pushBuiltManifest(ctx, f.docker, ios, f.ref.Name(), f.built.String())
+			if tc.wrong || tc.old {
+				if err == nil || got != "" {
+					t.Fatalf("unexpected recovery: %s, %v", got, err)
+				}
+				if tc.old && len(f.pushes) != 0 {
+					t.Fatal("pushed without a manifest descriptor")
+				}
+				f.checkRegistry(t, f.prior)
+
+				return
+			}
+			if err != nil || got.String() != f.built.String() {
+				t.Fatalf("recovery returned %s, %v", got, err)
+			}
+			f.checkRegistry(t, f.built)
+		})
+	}
+}
+
+func TestPushDeploymentImage(t *testing.T) {
+	generated := "deployment-" + ulid.Make().String()
+	for _, tc := range []struct {
+		name, label, custom string
+		failures            int
+	}{
+		{"generated retries once", generated, "", 1}, {"persistent 502", generated, "", 2}, {"custom pins the release", "custom", "custom", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRecoveryFixture(t, tc.label)
+			f.failures = tc.failures
+			f.retag = tc.custom != ""
+			ios, _, _, _ := iostreams.Test()
+			ctx := config.NewContext(t.Context(), &config.Config{Tokens: tokens.Parse("")})
+			di, pushed, err := pushDeploymentImage(ctx, f.docker, ios, ImageOptions{Tag: f.ref.Name(), ImageLabel: tc.custom}, f.built.String())
+			if tc.custom == "" && !slices.Equal(f.pushes, []string{tc.label, tc.label}) {
+				t.Fatalf("pushes = %v", f.pushes)
+			}
+			if tc.failures == 2 {
+				if err == nil {
+					t.Fatal("persistent failure reported success")
+				}
+				return
+			}
+			if err != nil || pushed.String() != f.built.String() {
+				t.Fatalf("push returned %s, %v", pushed, err)
+			}
+			wantTag, wantDigest := f.ref.Name(), ""
+			if tc.custom != "" {
+				if len(f.pushes) != 2 || f.pushes[0] != tc.label || !deploymentLabel(f.ref.Context().Tag(f.pushes[1]).Name()) {
+					t.Fatalf("pushes = %v", f.pushes)
+				}
+				wantDigest = f.built.String()
+				wantTag += "@" + wantDigest
+			}
+			if di.Tag != wantTag || di.Digest != wantDigest {
+				t.Fatalf("release tag/digest = %q/%q, want %q/%q", di.Tag, di.Digest, wantTag, wantDigest)
+			}
+			f.checkRegistry(t, f.built)
+		})
+	}
+}

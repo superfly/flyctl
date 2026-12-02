@@ -284,27 +284,12 @@ func UpgradeInPlace(ctx context.Context, io *iostreams.IOStreams, prelease, sile
 		}
 	}
 
-	var shellToUse string
-	switchToUse := "-c"
-	ok := false
-
-	if runtime.GOOS != "windows" {
-		shellToUse, ok = os.LookupEnv("SHELL")
-	}
-
-	if !ok {
-		if runtime.GOOS == "windows" {
-			// pwsh.exe is the name of the PowerShell executable from 6.0+
-			// powershell.exe is locked to 5.1 forever
-			if commandInPath("pwsh.exe") {
-				shellToUse = "pwsh.exe"
-				switchToUse = "-Command"
-			} else {
-				shellToUse = "powershell.exe"
-				switchToUse = "-Command"
-			}
-		} else {
-			shellToUse = "/bin/bash"
+	shellToUse, switchToUse := "sh", "-c"
+	if runtime.GOOS == "windows" {
+		shellToUse, switchToUse = "powershell.exe", "-Command"
+		// Prefer PowerShell 6+ when available.
+		if commandInPath("pwsh.exe") {
+			shellToUse = "pwsh.exe"
 		}
 	}
 
