@@ -65,6 +65,7 @@ func TestAgentTurnsPromptsOff(t *testing.T) {
 
 			assert.Equal(t, tc.interactive, ios.IsInteractive())
 			assert.Equal(t, tc.marker, promptsOffForAgent)
+			assert.Equal(t, tc.marker, ios.PromptsOffForAgent())
 		})
 	}
 }
@@ -167,7 +168,7 @@ func TestAgentAdviceOrder(t *testing.T) {
 	for _, err := range []error{
 		fmt.Errorf("wrapped: %w", prompt.ErrNonInteractive),
 		errors.New("a machine ID must be specified when not running interactively"),
-		errors.New("--watch is not supported for non-interactive sessions"),
+		errors.New("--watch is not supported for non-interactive sessions; run fly status without --watch"),
 	} {
 		ios, _, _, errOut := iostreams.Test()
 		printError(ios, ios.ColorScheme(), nil, err)

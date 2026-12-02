@@ -48,6 +48,7 @@ type IOStreams struct {
 	pagerProcess *os.Process
 
 	neverPrompt bool
+	agentMarker string
 
 	TempFileOverride *os.File
 }
@@ -243,6 +244,18 @@ func (s *IOStreams) StopPager() {
 
 func (s *IOStreams) SetNeverPrompt(v bool) {
 	s.neverPrompt = v
+}
+
+// SetPromptsOffForAgent records the coding-agent environment variable that
+// turned prompts off although there was a terminal.
+func (s *IOStreams) SetPromptsOffForAgent(marker string) {
+	s.agentMarker = marker
+}
+
+// PromptsOffForAgent names the coding-agent environment variable that turned
+// prompts off although there was a terminal, or is "" when none did.
+func (s *IOStreams) PromptsOffForAgent() string {
+	return s.agentMarker
 }
 
 func (s *IOStreams) StartProgressIndicator() {

@@ -107,11 +107,11 @@ func once(ctx context.Context, out io.Writer) (err error) {
 
 func runWatch(ctx context.Context) (err error) {
 	streams := iostreams.FromContext(ctx)
-	// --watch never prompts, it only redraws, so it needs a terminal on stdout
-	// rather than IsInteractive: FLY_NO_PROMPT and coding agents turn prompts
-	// off but leave the terminal.
-	if !streams.IsStdoutTTY() {
-		err = errors.New("--watch is not supported for non-interactive sessions")
+	// --watch never prompts, so FLY_NO_PROMPT=1 in a terminal doesn't stop it.
+	// It runs until Ctrl-C, though, so it needs a person at a terminal: not a
+	// coding agent, which would wait until its tool timed out.
+	if !streams.IsStdinTTY() || !streams.IsStdoutTTY() || streams.PromptsOffForAgent() != "" {
+		err = errors.New("--watch is not supported for non-interactive sessions; run fly status without --watch")
 
 		return
 	}

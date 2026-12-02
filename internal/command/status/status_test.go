@@ -11,24 +11,32 @@ import (
 	"github.com/superfly/flyctl/iostreams"
 )
 
-// --watch needs a terminal to redraw, not prompts: with prompts off but a
-// terminal (FLY_NO_PROMPT=1, or a coding agent's pseudo-terminal) it runs.
-func TestWatchNeedsTerminalNotPrompts(t *testing.T) {
+// --watch needs a person at a terminal, not prompts: FLY_NO_PROMPT=1 in a
+// terminal lets it run, but no terminal or a coding agent doesn't.
+func TestWatchNeedsPersonAtTerminal(t *testing.T) {
+	const refused = "--watch is not supported for non-interactive sessions; run fly status without --watch"
+
 	for _, tc := range []struct {
 		name        string
-		tty         bool
+		stdinTTY    bool
+		stdoutTTY   bool
 		neverPrompt bool
+		agent       string
 		wantErr     string
 	}{
-		{name: "no terminal", wantErr: "--watch is not supported for non-interactive sessions"},
-		{name: "terminal", tty: true, wantErr: "--rate must be"},
-		{name: "terminal, prompts off", tty: true, neverPrompt: true, wantErr: "--rate must be"},
+		{name: "no terminal", wantErr: refused},
+		{name: "stdin redirected", stdoutTTY: true, wantErr: refused},
+		{name: "stdout piped", stdinTTY: true, wantErr: refused},
+		{name: "coding agent with a terminal", stdinTTY: true, stdoutTTY: true, neverPrompt: true, agent: "CURSOR_AGENT", wantErr: refused},
+		{name: "terminal", stdinTTY: true, stdoutTTY: true, wantErr: "--rate must be"},
+		{name: "terminal, FLY_NO_PROMPT=1", stdinTTY: true, stdoutTTY: true, neverPrompt: true, wantErr: "--rate must be"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ios, _, _, _ := iostreams.Test()
-			ios.SetStdoutTTY(tc.tty)
-			ios.SetStdinTTY(tc.tty)
+			ios.SetStdinTTY(tc.stdinTTY)
+			ios.SetStdoutTTY(tc.stdoutTTY)
 			ios.SetNeverPrompt(tc.neverPrompt)
+			ios.SetPromptsOffForAgent(tc.agent)
 			ctx := iostreams.NewContext(context.Background(), ios)
 
 			// An invalid --rate stops runWatch right after the terminal
@@ -37,8 +45,7 @@ func TestWatchNeedsTerminalNotPrompts(t *testing.T) {
 			flagSet.Int("rate", 0, "")
 			ctx = flagctx.NewContext(ctx, flagSet)
 
-			err := runWatch(ctx)
-			assert.ErrorContains(t, err, tc.wantErr)
+			assert.ErrorContains(t, runWatch(ctx), tc.wantErr)
 		})
 	}
 }

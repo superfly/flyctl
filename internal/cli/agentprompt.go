@@ -92,6 +92,7 @@ func setNeverPromptFromEnv(io *iostreams.IOStreams) {
 
 	if io.IsInteractive() {
 		promptsOffForAgent = marker
+		io.SetPromptsOffForAgent(marker)
 	}
 
 	io.SetNeverPrompt(true)
