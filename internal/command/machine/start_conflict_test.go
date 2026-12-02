@@ -88,15 +88,17 @@ func TestRunMachineStartDuringBuild(t *testing.T) {
 	const created = "unable to start machine from current state: 'created'"
 	const building = "machine build not ready, retry the start request"
 	for _, tc := range []struct {
-		initialState, refusal, settledState string
-		wantStarts                          int
+		name, initialState, refusal, settledState string
+		retryRefused                              bool
+		wantStarts                                int
 	}{
-		{"created", created, "started", 1},
-		{"stopped", building, "started", 1},
-		{"created", created, "stopped", 2},
-		{"stopped", building, "stopped", 2},
+		{"created then started", "created", created, "started", false, 1},
+		{"building then started", "stopped", building, "started", false, 1},
+		{"created then stopped", "created", created, "stopped", false, 2},
+		{"build finishes", "stopped", building, "stopped", false, 2},
+		{"build still pending", "stopped", building, "stopped", true, 2},
 	} {
-		t.Run(tc.initialState+"_to_"+tc.settledState, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			const path = "/v1/apps/test-app/machines/test-machine"
 			state := tc.initialState
 			starts, waits := 0, 0
@@ -110,7 +112,7 @@ func TestRunMachineStartDuringBuild(t *testing.T) {
 				case "POST " + path + "/start":
 					starts++
 					require.Equal(t, []string{"held"}, r.Header[flaps.NonceHeader])
-					if starts == 1 {
+					if starts == 1 || tc.retryRefused {
 						require.Equal(t, tc.initialState, state)
 						status = http.StatusPreconditionFailed
 						body = fmt.Sprintf(`{"error":%q}`, "failed_precondition: "+tc.refusal)
@@ -137,9 +139,15 @@ func TestRunMachineStartDuringBuild(t *testing.T) {
 			ios, _, out, _ := iostreams.Test()
 			ctx := iostreams.NewContext(flag.NewContext(t.Context(), cmd.Flags()), ios)
 			ctx = appconfig.WithName(ctx, "test-app")
-			require.NoError(t, runMachineStart(flapsutil.NewContextWithClient(ctx, client)))
+			err = runMachineStart(flapsutil.NewContextWithClient(ctx, client))
 			require.Equal(t, 1, waits)
 			require.Equal(t, tc.wantStarts, starts)
+			if tc.retryRefused {
+				require.ErrorContains(t, err, "failed_precondition: "+tc.refusal)
+				require.NotContains(t, out.String(), "test-machine has been started")
+				return
+			}
+			require.NoError(t, err)
 			require.Contains(t, out.String(), "test-machine has been started")
 		})
 	}
