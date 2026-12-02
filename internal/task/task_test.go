@@ -27,6 +27,9 @@ func TestClient(t *testing.T) {
 // Finalizers must wait for Shutdown, so they see what the command did after
 // the signal, such as recording its metrics.
 func TestFinalizerWaitsForShutdownNotCancellation(t *testing.T) {
+	defer func(g time.Duration) { finalizerGrace = g }(finalizerGrace)
+	finalizerGrace = time.Hour // only Shutdown may release the finalizer
+
 	ctx, signal := context.WithCancel(testContext())
 	m := New()
 	m.Start(ctx)
@@ -62,6 +65,7 @@ func TestFinalizerRunsAfterGraceIfCommandNeverReturns(t *testing.T) {
 	ctx, signal := context.WithCancel(testContext())
 	m := New()
 	m.Start(ctx)
+	t.Cleanup(m.Shutdown)
 
 	ran := make(chan struct{})
 	m.RunFinalizer(func(context.Context) { close(ran) })

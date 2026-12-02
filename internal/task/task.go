@@ -52,7 +52,9 @@ type Manager interface {
 	// Run enqueues the task to run in the background.
 	Run(Task)
 
-	// RunFinalizer enqueues the task to run in the background after Shutdown.
+	// RunFinalizer enqueues the task to run in the background once Shutdown
+	// begins, or finalizerGrace after the context is cancelled if Shutdown
+	// hasn't begun by then. Finalizers run only if Start was called.
 	RunFinalizer(Task)
 
 	// Shutdown instructs all the tasks to shutdown and waits until they've done
