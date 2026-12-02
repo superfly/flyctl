@@ -501,6 +501,56 @@ func TestRunUsersSetDatabases(t *testing.T) {
 	}
 }
 
+func TestRunUsersSetDatabasesJSON(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		databases []string
+		all       bool
+		want      string
+	}{
+		{name: "limited", databases: []string{"app1", "app2"}, want: `{"name":"analyst","databases_limited":true,"databases":["app1","app2"]}`},
+		{name: "every database", all: true, want: `{"name":"analyst","databases_limited":false,"databases":[]}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, stdout, stderr := usersTestContext(t, true)
+			require.NoError(t, flag.SetString(ctx, "username", "analyst"))
+			setDatabases(t, ctx, tt.databases...)
+			if tt.all {
+				require.NoError(t, flag.FromContext(ctx).Set("all-databases", "true"))
+			}
+			require.NoError(t, flag.FromContext(ctx).Set("yes", "true"))
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+				SetManagedPostgresUserDatabasesFunc: func(context.Context, string, string, flaps.SetManagedPostgresUserDatabasesRequest) error {
+					return nil
+				},
+			})
+			ctx = mpgv2.NewContextWithClient(ctx, nil)
+
+			require.NoError(t, RunUsersSetDatabases(ctx, "mpg-123"))
+			// stdout is the JSON document alone, with no progress lines.
+			require.JSONEq(t, tt.want, stdout.String())
+			require.Empty(t, stderr.String())
+
+			// users list --json prints the same fields the same way.
+			var got map[string]any
+			require.NoError(t, json.Unmarshal(stdout.Bytes(), &got))
+			listCtx, listOut, _ := usersTestContext(t, true)
+			listCtx = flapsutil.NewContextWithClient(listCtx, &mock.FlapsClient{
+				ListManagedPostgresUsersFunc: func(context.Context, string) ([]flaps.ManagedPostgresUser, error) {
+					return []flaps.ManagedPostgresUser{{Username: "analyst", Role: flaps.ManagedPostgresUserRoleCustom, DatabasesLimited: !tt.all, Databases: tt.databases}}, nil
+				},
+			})
+			require.NoError(t, RunUsersList(listCtx, "mpg-123"))
+			var listed []map[string]any
+			require.NoError(t, json.Unmarshal(listOut.Bytes(), &listed))
+			require.Len(t, listed, 1)
+			for key, value := range got {
+				require.Equal(t, listed[0][key], value, key)
+			}
+		})
+	}
+}
+
 func TestRunUsersDeleteRoutingAndYes(t *testing.T) {
 	for _, tt := range []struct {
 		name         string

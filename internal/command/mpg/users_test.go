@@ -69,7 +69,7 @@ func TestRolesRefusedOnV1(t *testing.T) {
 	ctx := v1ClusterContext(t, newRolesList(), "mpg-v1")
 	require.EqualError(t, runRolesList(ctx), "'fly mpg roles list' is not supported for v1 clusters; migrate the cluster to v2 first")
 
-	ctx = v1ClusterContext(t, newRolesMembers(), "mpg-v1", "-r", "analytics")
+	ctx = v1ClusterContext(t, newRolesMembers(), "mpg-v1", "--role", "analytics")
 	require.EqualError(t, runRolesMembers(ctx), "'fly mpg roles members' is not supported for v1 clusters; migrate the cluster to v2 first")
 }
 

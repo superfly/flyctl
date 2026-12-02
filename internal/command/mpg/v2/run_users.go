@@ -488,6 +488,14 @@ func setDatabasesMayHaveApplied(err error) bool {
 	return flapsErr.ResponseStatusCode >= 500 && flapsErr.ResponseStatusCode != http.StatusNotImplemented
 }
 
+// userDatabasesJSON is the access set-databases leaves in place, printed with
+// --json.
+type userDatabasesJSON struct {
+	Name             string   `json:"name"`
+	DatabasesLimited bool     `json:"databases_limited"`
+	Databases        []string `json:"databases"`
+}
+
 // RunUsersSetDatabases limits a custom user to some databases, or gives it
 // every database. It calls the Machines API only.
 func RunUsersSetDatabases(ctx context.Context, clusterID string) error {
@@ -552,7 +560,10 @@ func RunUsersSetDatabases(ctx context.Context, clusterID string) error {
 		}
 	}
 
-	fmt.Fprintf(out, "Updating databases for user %s in cluster %s...\n", username, clusterID)
+	jsonOutput := config.FromContext(ctx).JSONOutput
+	if !jsonOutput {
+		fmt.Fprintf(out, "Updating databases for user %s in cluster %s...\n", username, clusterID)
+	}
 
 	if err := flapsClient.SetManagedPostgresUserDatabases(ctx, clusterID, username, req); err != nil {
 		if setDatabasesMayHaveApplied(err) {
@@ -563,6 +574,21 @@ func RunUsersSetDatabases(ctx context.Context, clusterID string) error {
 		}
 
 		return fmt.Errorf("failed to update databases for user %s: %w", username, withClusterUpdateHint(err))
+	}
+
+	if jsonOutput {
+		// The same fields and shape users list --json uses for a user:
+		// databases is always a list, empty when the user isn't limited.
+		databases := req.Databases
+		if databases == nil {
+			databases = []string{}
+		}
+
+		return render.JSON(out, userDatabasesJSON{
+			Name:             username,
+			DatabasesLimited: req.DatabasesLimited,
+			Databases:        databases,
+		})
 	}
 
 	fmt.Fprintf(out, "User databases updated successfully!\n")

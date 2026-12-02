@@ -16,7 +16,9 @@ import (
 func newRoles() *cobra.Command {
 	const (
 		short = "Show roles made with SQL in a managed postgres cluster"
-		long  = short + "\n"
+		long  = `List the roles made with SQL in a Managed Postgres cluster, and the
+users and roles that are members of each. Built-in and system roles aren't
+listed.`
 	)
 
 	cmd := command.New("roles", short, long, nil)
@@ -32,9 +34,11 @@ func newRoles() *cobra.Command {
 
 func newRolesList() *cobra.Command {
 	const (
-		long  = `List the roles made with SQL in a Managed Postgres cluster and how many members each has. Built-in and system roles aren't listed.`
-		short = "List roles made with SQL in an MPG cluster."
-		usage = "list <CLUSTER_ID>"
+		long    = `List the roles made with SQL in a Managed Postgres cluster and how many members each has. Built-in and system roles aren't listed.`
+		short   = "List roles made with SQL in an MPG cluster."
+		usage   = "list <CLUSTER_ID>"
+		example = `  fly mpg roles list <CLUSTER_ID>
+  fly mpg roles list <CLUSTER_ID> --json`
 	)
 
 	cmd := command.New(usage, short, long, runRolesList,
@@ -44,6 +48,7 @@ func newRolesList() *cobra.Command {
 
 	cmd.Args = cobra.MaximumNArgs(1)
 	cmd.Aliases = []string{"ls"}
+	cmd.Example = example
 
 	flag.Add(cmd, flag.JSONOutput())
 
@@ -69,9 +74,11 @@ func runRolesList(ctx context.Context) error {
 
 func newRolesMembers() *cobra.Command {
 	const (
-		long  = `List the direct members of a role made with SQL: users, other roles, and built-in roles such as writer.`
-		short = "List the members of a role in an MPG cluster."
-		usage = "members <CLUSTER_ID>"
+		long    = `List the direct members of a role made with SQL: users, other roles, and built-in roles such as writer.`
+		short   = "List the members of a role in an MPG cluster."
+		usage   = "members <CLUSTER_ID>"
+		example = `  fly mpg roles members <CLUSTER_ID> --role analytics
+  fly mpg roles members <CLUSTER_ID> --role analytics --json`
 	)
 
 	cmd := command.New(usage, short, long, runRolesMembers,
@@ -80,11 +87,11 @@ func newRolesMembers() *cobra.Command {
 	)
 
 	cmd.Args = cobra.MaximumNArgs(1)
+	cmd.Example = example
 
 	flag.Add(cmd,
 		flag.String{
 			Name:        "role",
-			Shorthand:   "r",
 			Description: "The role made with SQL, named exactly as in Postgres",
 		},
 		flag.JSONOutput(),

@@ -200,9 +200,12 @@ func runUsersSetRole(ctx context.Context) error {
 
 func newUsersSetDatabases() *cobra.Command {
 	const (
-		short = "Choose which databases a custom user can connect to."
-		long  = short + ` --database limits the user to the databases named; repeat it for more. --all-databases gives it every database, including ones created later. Limiting a user ends its sessions in the databases it loses.`
-		usage = "set-databases <CLUSTER_ID>"
+		short   = "Choose which databases a custom user can connect to."
+		long    = short + ` --database limits the user to the databases named; repeat it for more. --all-databases gives it every database, including ones created later. Limiting a user ends its sessions in the databases it loses.`
+		usage   = "set-databases <CLUSTER_ID>"
+		example = `  fly mpg users set-databases <CLUSTER_ID> --username analyst --database app1 --database app2 --yes
+  fly mpg users set-databases <CLUSTER_ID> --username analyst --all-databases
+  fly mpg users set-databases <CLUSTER_ID> --username analyst --all-databases --json`
 	)
 
 	cmd := command.New(usage, short, long, runUsersSetDatabases,
@@ -211,6 +214,7 @@ func newUsersSetDatabases() *cobra.Command {
 	)
 
 	cmd.Args = cobra.MaximumNArgs(1)
+	cmd.Example = example
 
 	flag.Add(cmd,
 		flag.String{
@@ -228,6 +232,7 @@ func newUsersSetDatabases() *cobra.Command {
 			Description: "Let the user connect to every database, including ones created later",
 		},
 		flag.Yes(),
+		flag.JSONOutput(),
 	)
 
 	return cmd
