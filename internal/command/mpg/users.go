@@ -2,9 +2,11 @@ package mpg
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/spf13/cobra"
+	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/command"
 	cmdv1 "github.com/superfly/flyctl/internal/command/mpg/v1"
 	cmdv2 "github.com/superfly/flyctl/internal/command/mpg/v2"
@@ -130,6 +132,12 @@ To give an app a connection string for the new user, use
 }
 
 func runUsersCreate(ctx context.Context) error {
+	// Refused before any lookup or prompt: no answer can make it valid.
+	role := flag.GetString(ctx, "role")
+	if len(flag.GetStringArray(ctx, "database")) > 0 && role != "" && role != string(flaps.ManagedPostgresUserRoleCustom) {
+		return errors.New("--database needs --role custom: only custom users can be limited to databases")
+	}
+
 	clusterID := flag.FirstArg(ctx)
 	cluster, _, err := ClusterFromArgOrSelect(ctx, clusterID, "")
 	if err != nil {

@@ -122,3 +122,18 @@ func TestRunUsersSetDatabasesJSONRequiresEveryInputBeforeLookup(t *testing.T) {
 		})
 	}
 }
+
+func TestRunUsersCreateRefusesDatabaseWithBuiltInRoleBeforeAnyCall(t *testing.T) {
+	cmd := newUsersCreate()
+	require.NoError(t, cmd.Flags().Parse([]string{"-r", "writer", "-d", "app1"}))
+	io, _, stdout, _ := iostreams.Test()
+	io.SetStdinTTY(true)
+	io.SetStdoutTTY(true)
+	ctx := iostreams.NewContext(context.Background(), io)
+	ctx = config.NewContext(ctx, &config.Config{})
+	ctx = flagctx.NewContext(ctx, cmd.Flags())
+	// No cluster ID and no client context: a picker or any API call would
+	// panic.
+	require.EqualError(t, runUsersCreate(ctx), "--database needs --role custom: only custom users can be limited to databases")
+	require.Empty(t, stdout.String())
+}

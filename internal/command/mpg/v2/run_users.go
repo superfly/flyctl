@@ -304,9 +304,6 @@ func RunUsersCreate(ctx context.Context, clusterID string) error {
 	}
 
 	isCustom := role == string(flaps.ManagedPostgresUserRoleCustom)
-	if databases != nil && !isCustom {
-		return errors.New("--database needs --role custom: only custom users can be limited to databases")
-	}
 	if isCustom && databases == nil && iostreams.FromContext(ctx).IsInteractive() {
 		if databases, err = promptUserDatabases(ctx, clusterID, false, nil); err != nil {
 			return err
