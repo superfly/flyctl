@@ -18,8 +18,7 @@ import (
 )
 
 // The redis commands that look a database up by name all send this provider,
-// so the lookup can't land on another kind of add-on with the same name.
-// proxy and connect send it too, after a prompt these tests can't answer.
+// and getRedis checks the provider of the add-on that comes back.
 func TestRedisProviderIsUpstashRedis(t *testing.T) {
 	assert.Equal(t, "upstash_redis", redisProvider)
 }
@@ -119,7 +118,8 @@ func TestStatusSendsProvider(t *testing.T) {
 		"readRegions": ["iad", "lhr"],
 		"publicUrl": "redis://default:password@fly-cache.upstash.io:6379",
 		"options": {"eviction": true},
-		"addOnPlan": {"displayName": "Pay-as-you-go"}
+		"addOnPlan": {"displayName": "Pay-as-you-go"},
+		"addOnProvider": {"name": "upstash_redis"}
 	}}`}}
 
 	stdout, _, err := runCommand(t, newStatus(), runStatus, api, "cache")
@@ -155,4 +155,41 @@ func TestUpdateLooksUpWithProvider(t *testing.T) {
 	assert.Equal(t, "GetAddOn", api.requests[0].op)
 	assert.Equal(t, "cache", api.requests[0].variables["name"])
 	assert.Equal(t, "upstash_redis", api.requests[0].variables["provider"])
+}
+
+// tigrisCache is a non-Redis add-on that shares a name with a Redis database.
+const tigrisCache = `{"addOn": {
+	"id": "addon_2",
+	"name": "cache",
+	"privateIp": "fdaa::9",
+	"organization": {"slug": "personal"},
+	"addOnProvider": {"name": "tigris"}
+}}`
+
+// A name that finds another provider's add-on must not be treated as a Redis
+// database by any command that takes a name.
+func TestNamedCommandsRejectOtherProviders(t *testing.T) {
+	tests := []struct {
+		name string
+		cmd  *cobra.Command
+		run  func(context.Context) error
+	}{
+		{"status", newStatus(), runStatus},
+		{"update", newUpdate(), runUpdate},
+		// connect gets its database the same way as proxy.
+		{"proxy", newProxy(), proxyParams},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			api := &recordingAPI{replies: map[string]string{"GetAddOn": tigrisCache}}
+
+			_, _, err := runCommand(t, tt.cmd, tt.run, api, "cache")
+			require.ErrorContains(t, err, `"cache" is a tigris add-on, not an Upstash Redis database`)
+
+			// Only the lookup: no list, no prompt, no update.
+			require.Len(t, api.requests, 1)
+			assert.Equal(t, "GetAddOn", api.requests[0].op)
+		})
+	}
 }
