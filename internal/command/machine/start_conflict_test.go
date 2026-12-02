@@ -72,7 +72,7 @@ func TestStartAfterCreation(t *testing.T) {
 					return &fly.MachineStartResponse{}, nil
 				},
 			}
-			confirmed, err := startIfStillStopped(flapsutil.NewContextWithClient(t.Context(), client), "app", original)
+			confirmed, err := startIfStillIn(flapsutil.NewContextWithClient(t.Context(), client), "app", original, fly.MachineStateStopped)
 			if confirmed != tc.wantConfirmed || (err != nil) != tc.wantError || (starts == 1) != tc.wantRetry || starts > 1 {
 				t.Fatalf("confirmed=%v starts=%d err=%v", confirmed, starts, err)
 			}

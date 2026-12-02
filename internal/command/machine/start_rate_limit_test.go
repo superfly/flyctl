@@ -38,13 +38,17 @@ func TestRateLimitedStart(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
+				before := time.Now()
 				var calls []string
-				err := runRateLimitFixture(t, t.Context(), tc.wait, &calls, func(attempt int) (int, string) {
+				err := runRateLimitFixture(t, t.Context(), tc.wait, "stopped", "stopped", &calls, func(attempt int) (int, string) {
 					if attempt == 1 {
 						return tc.first, tc.firstMessage
 					}
 					return tc.second, tc.secondMessage
 				})
+				if tc.first == 429 && tc.firstMessage == startRateLimit {
+					require.Equal(t, time.Second, time.Since(before))
+				}
 				require.Equal(t, tc.want, calls)
 				if tc.wantError == "" {
 					require.NoError(t, err)
@@ -56,28 +60,63 @@ func TestRateLimitedStart(t *testing.T) {
 	}
 }
 
+func TestRateLimitedStartRechecksState(t *testing.T) {
+	for _, tc := range []struct {
+		initial, current string
+		starts           int
+		wantErr          bool
+	}{
+		{"suspended", "suspended", 2, false}, {"failed", "failed", 2, false}, {"archived", "archived", 2, false},
+		{"stopped", "started", 1, false}, {"suspended", "stopped", 1, true},
+	} {
+		t.Run(tc.initial+" to "+tc.current, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var calls []string
+				err := runRateLimitFixture(t, t.Context(), false, tc.initial, tc.current, &calls, func(attempt int) (int, string) {
+					if attempt == 1 {
+						return 429, startRateLimit
+					}
+					return 200, ""
+				})
+				require.Len(t, calls, tc.starts)
+				if tc.wantErr {
+					require.ErrorContains(t, err, "before retrying start")
+				} else {
+					require.NoError(t, err)
+				}
+			})
+		})
+	}
+}
+
 func TestCancelRateLimitedStart(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
+		before := time.Now()
 		var calls []string
-		err := runRateLimitFixture(t, ctx, false, &calls, func(int) (int, string) {
+		err := runRateLimitFixture(t, ctx, false, "stopped", "stopped", &calls, func(int) (int, string) {
 			time.AfterFunc(100*time.Millisecond, cancel)
 			return 429, startRateLimit
 		})
+		require.Equal(t, 100*time.Millisecond, time.Since(before))
 		require.ErrorIs(t, err, context.Canceled)
 		require.Equal(t, []string{"start"}, calls)
 	})
 }
 
-func runRateLimitFixture(t *testing.T, ctx context.Context, wait bool, calls *[]string, start func(int) (int, string)) error {
+func runRateLimitFixture(t *testing.T, ctx context.Context, wait bool, initialState, currentState string, calls *[]string, start func(int) (int, string)) error {
 	t.Helper()
 	const path = "/v1/apps/test-app/machines/test-machine"
 	client, err := flaps.NewWithOptions(ctx, flaps.NewClientOpts{Transport: startTransport(func(r *http.Request) (*http.Response, error) {
 		status, body := 200, "{}"
 		switch r.Method + " " + r.URL.Path {
 		case "GET " + path:
-			body = `{"id":"test-machine","instance_id":"v1","version":"v1","host_status":"ok","state":"stopped"}`
+			state := initialState
+			if len(*calls) > 0 {
+				state = currentState
+			}
+			body = fmt.Sprintf(`{"id":"test-machine","instance_id":"v1","version":"v1","host_status":"ok","state":%q}`, state)
 		case "POST " + path + "/lease", "GET " + path + "/lease":
 			body = fmt.Sprintf(`{"data":{"nonce":"held","version":"v1","expires_at":%d}}`, time.Now().Add(time.Minute).Unix())
 		case "POST " + path + "/start":

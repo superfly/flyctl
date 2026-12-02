@@ -31,7 +31,9 @@ in a terminal; without a terminal, IDs are required.
 
 The command returns once each start request is accepted, unless you pass
 ` + "`--wait`" + `, which waits up to five minutes for each machine to start and then
-for its health checks to pass. If a machine is still being created, is
+for its health checks to pass. If flyd rate-limits the first start, the command
+waits one second and retries once if the machine still has the selected state
+and version and the command still holds its lease. If a machine is still being created, is
 already starting or is being replaced by an update, the command waits up to
 a minute for that either way. If a start is refused because the machine is
 stopping, ` + "`--wait`" + ` waits up to a minute for the same version to start
@@ -162,7 +164,7 @@ func startSelected(ctx context.Context, appName string, machine *fly.Machine, co
 					return ctx.Err()
 				case <-time.After(time.Second):
 				}
-				confirmedStart, err = startIfStillStopped(ctx, appName, machine)
+				confirmedStart, err = startIfStillIn(ctx, appName, machine, machine.State)
 				if err != nil {
 					return fmt.Errorf("%w: %w", errStartRetryFailed, err)
 				}
@@ -188,7 +190,7 @@ func startSelected(ctx context.Context, appName string, machine *fly.Machine, co
 			}
 
 			if created {
-				confirmedStart, err = startIfStillStopped(waitCtx, appName, machine)
+				confirmedStart, err = startIfStillIn(waitCtx, appName, machine, fly.MachineStateStopped)
 				return err
 			}
 			confirmedStart = true
@@ -271,8 +273,9 @@ func startReplacement(ctx context.Context, appName string, original *fly.Machine
 	}
 }
 
-// Wait does not return the matched state to flyctl.
-func startIfStillStopped(ctx context.Context, appName string, machine *fly.Machine) (bool, error) {
+// startIfStillIn starts the Machine again only if it is still in state, at the
+// same version, under the original lease. Wait does not return the matched state.
+func startIfStillIn(ctx context.Context, appName string, machine *fly.Machine, state string) (bool, error) {
 	client := flapsutil.ClientFromContext(ctx)
 	current, err := client.Get(ctx, appName, machine.ID)
 	if err != nil {
@@ -284,7 +287,7 @@ func startIfStillStopped(ctx context.Context, appName string, machine *fly.Machi
 	switch current.State {
 	case fly.MachineStateStarted:
 		return true, nil
-	case fly.MachineStateStopped:
+	case state:
 		// The start endpoint takes a lease nonce but no version. The lease
 		// acquired before the first request may have expired while waiting.
 		lease, err := client.FindLease(ctx, appName, machine.ID)
@@ -302,7 +305,7 @@ func startIfStillStopped(ctx context.Context, appName string, machine *fly.Machi
 
 		return false, Start(startCtx, appName, machine)
 	default:
-		return false, fmt.Errorf("machine %s entered state %q before retrying start", machine.ID, current.State)
+		return false, fmt.Errorf("machine %s is in state %q before retrying start", machine.ID, current.State)
 	}
 }
 
