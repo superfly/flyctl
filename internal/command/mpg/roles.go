@@ -15,7 +15,7 @@ import (
 
 func newRoles() *cobra.Command {
 	const (
-		short = "Show roles made with SQL in a managed postgres cluster"
+		short = "Show roles made with SQL in a Managed Postgres cluster"
 		long  = `List the roles made with SQL in a Managed Postgres cluster, and the
 users and roles that are members of each. Built-in and system roles aren't
 listed.`
@@ -34,8 +34,13 @@ listed.`
 
 func newRolesList() *cobra.Command {
 	const (
-		long    = `List the roles made with SQL in a Managed Postgres cluster and how many members each has. Built-in and system roles aren't listed.`
-		short   = "List roles made with SQL in an MPG cluster."
+		long = `List the roles made with SQL in a Managed Postgres cluster and how many
+members each has. Built-in and system roles aren't listed.
+
+With no cluster ID, you pick an organization (unless FLY_ORG is set) and a
+cluster from lists in a terminal; without a terminal, or with --json, the
+cluster ID is required. Not available for v1 clusters.`
+		short   = "List roles made with SQL in a Managed Postgres cluster"
 		usage   = "list <CLUSTER_ID>"
 		example = `  fly mpg roles list <CLUSTER_ID>
   fly mpg roles list <CLUSTER_ID> --json`
@@ -74,8 +79,15 @@ func runRolesList(ctx context.Context) error {
 
 func newRolesMembers() *cobra.Command {
 	const (
-		long    = `List the direct members of a role made with SQL: users, other roles, and built-in roles such as writer.`
-		short   = "List the members of a role in an MPG cluster."
+		long = `List the direct members of a role made with SQL in a Managed Postgres
+cluster: users, other roles, and built-in roles such as writer. Pass
+--role, named exactly as in Postgres, or pick the role from a list in a
+terminal; without a terminal, or with --json, --role is required.
+
+With no cluster ID, you pick an organization (unless FLY_ORG is set) and a
+cluster from lists in a terminal; without a terminal, or with --json, the
+cluster ID is required. Not available for v1 clusters.`
+		short   = "List the members of a role in a Managed Postgres cluster"
 		usage   = "members <CLUSTER_ID>"
 		example = `  fly mpg roles members <CLUSTER_ID> --role analytics
   fly mpg roles members <CLUSTER_ID> --role analytics --json`

@@ -47,8 +47,8 @@ SQL grants, so DATABASES shows unknown, and in --json output
 databases_limited means nothing when role is empty.
 
 With no cluster ID, you pick an organization (unless FLY_ORG is set) and a
-cluster from lists in a terminal; without a terminal, the cluster ID is
-required.`
+cluster from lists in a terminal; without a terminal, or with --json, the
+cluster ID is required.`
 		short = "List users in a Managed Postgres cluster"
 		usage = "list <CLUSTER_ID>"
 	)
@@ -87,11 +87,13 @@ func newUsersCreate() *cobra.Command {
 	const (
 		long = `Create a database user in a Managed Postgres cluster with a role of
 schema_admin, writer, reader or custom. Pass --username and --role, or enter
-them when asked in a terminal; without a terminal, both are required.
+them when asked in a terminal; without a terminal, --username is required,
+and so is --role unless you pass --database.
 
 schema_admin, writer and reader reach every database. custom users get no
 access until an admin user grants it with SQL; only they can be limited to
-some databases with --database.
+some databases with --database, so --database without --role means
+--role custom.
 
 With no cluster ID, you pick an organization (unless FLY_ORG is set) and a
 cluster from lists in a terminal; without a terminal, the cluster ID is
@@ -208,8 +210,20 @@ func runUsersSetRole(ctx context.Context) error {
 
 func newUsersSetDatabases() *cobra.Command {
 	const (
-		short   = "Choose which databases a custom user can connect to."
-		long    = short + ` --database limits the user to the databases named; repeat it for more. --all-databases gives it every database, including ones created later. Limiting a user ends its sessions in the databases it loses.`
+		short = "Choose which databases a custom user can connect to"
+		long  = `Choose which databases a custom user in a Managed Postgres cluster can
+connect to. --database limits the user to the databases named; repeat it
+for more. --all-databases gives it every database, including ones created
+later. Limiting a user ends its sessions in the databases it loses, so
+you're asked to confirm unless you pass --yes.
+
+Pass --username, or pick the user from a list in a terminal. Without
+--database or --all-databases, you pick the databases in a terminal.
+Without a terminal, or with --json, the cluster ID, --username, one of
+--database or --all-databases, and --yes when limiting are all required.
+
+With no cluster ID, you pick an organization (unless FLY_ORG is set) and a
+cluster from lists in a terminal. Not available for v1 clusters.`
 		usage   = "set-databases <CLUSTER_ID>"
 		example = `  fly mpg users set-databases <CLUSTER_ID> --username analyst --database app1 --database app2 --yes
   fly mpg users set-databases <CLUSTER_ID> --username analyst --all-databases
