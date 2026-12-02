@@ -4,8 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -537,4 +539,55 @@ func TestWaitForStateBoundsEachRead(t *testing.T) {
 			assert.Equal(t, 2, calls)
 		})
 	}
+}
+
+func TestWaitForHealthchecksToPass_RecoversReadAddressLoss(t *testing.T) {
+	calls := atomic.Int32{}
+	client := &mock.FlapsClient{
+		GetFunc: func(ctx context.Context, appName, machineID string) (*fly.Machine, error) {
+			n := calls.Add(1)
+			if n == 1 {
+				return nil, &net.OpError{Op: "read", Net: "tcp", Err: syscall.EADDRNOTAVAIL}
+			}
+
+			return &fly.Machine{
+				ID: machineID,
+				Checks: []*fly.MachineCheckStatus{
+					{Name: "alive", Status: fly.Passing},
+				},
+			}, nil
+		},
+	}
+
+	lm := newTestLeasableMachine(client, &fly.Machine{
+		ID: "m1",
+		Config: &fly.MachineConfig{
+			Checks: map[string]fly.MachineCheck{"alive": {}},
+		},
+	})
+
+	err := lm.WaitForHealthchecksToPass(context.Background(), 10*time.Second)
+	assert.NoError(t, err, "transient Get errors during health polling must not abort the wait")
+	assert.Equal(t, int32(2), calls.Load())
+}
+
+func TestWaitForHealthchecksToPass_PersistentReadAddressLoss(t *testing.T) {
+	activeReads := 0
+	client := &mock.FlapsClient{GetFunc: func(ctx context.Context, app, id string) (*fly.Machine, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		activeReads++
+		return nil, &net.OpError{Op: "read", Net: "tcp", Err: syscall.EADDRNOTAVAIL}
+	}}
+	lm := newTestLeasableMachine(client, &fly.Machine{ID: "m1", Config: &fly.MachineConfig{
+		Checks: map[string]fly.MachineCheck{"alive": {}},
+	}})
+	start := time.Now()
+	err := lm.WaitForHealthchecksToPass(t.Context(), 1500*time.Millisecond)
+	elapsed := time.Since(start)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.GreaterOrEqual(t, activeReads, 2)
+	assert.Less(t, elapsed, 2*time.Second)
+	t.Logf("active GETs=%d elapsed=%v", activeReads, elapsed)
 }
