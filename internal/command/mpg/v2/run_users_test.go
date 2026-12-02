@@ -119,11 +119,15 @@ func TestRunUsersList(t *testing.T) {
 				{Username: "analyst", Role: flaps.ManagedPostgresUserRoleCustom, Roles: []string{"analytics"}, DatabasesLimited: true, Databases: []string{"app1"}},
 				{Username: "app_user", Role: flaps.ManagedPostgresUserRoleReader, Roles: []string{}},
 				{Username: "old", Role: flaps.ManagedPostgresUserRoleWriter},
+				{Username: "locked_out", Role: flaps.ManagedPostgresUserRoleCustom, Roles: []string{}, DatabasesLimited: true},
+				{Username: "sql_login", Roles: []string{"analytics"}},
 			},
 			wantJSON: `[
 				{"name":"analyst","role":"custom","roles":["analytics"],"databases_limited":true,"databases":["app1"]},
 				{"name":"app_user","role":"reader","roles":[],"databases_limited":false,"databases":[]},
-				{"name":"old","role":"writer","roles":null,"databases_limited":false,"databases":[]}
+				{"name":"old","role":"writer","roles":null,"databases_limited":false,"databases":[]},
+				{"name":"locked_out","role":"custom","roles":[],"databases_limited":true,"databases":[]},
+				{"name":"sql_login","role":"","roles":["analytics"],"databases_limited":false,"databases":[]}
 			]`,
 		},
 		{name: "public empty", wantContains: []string{"No users found for cluster mpg-123"}},
