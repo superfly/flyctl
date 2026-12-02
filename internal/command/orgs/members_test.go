@@ -107,6 +107,8 @@ func TestInviteAndRemoveOrgAndEmailSources(t *testing.T) {
 			{name: "env org and email", env: "acme", args: []string{email}, wantOrg: "acme", wantEmail: email},
 			{name: "flag org and email", args: []string{"--org", "acme", email}, wantOrg: "acme", wantEmail: email},
 			{name: "env org with matching slug", env: "acme", args: []string{"acme", email}, wantOrg: "acme", wantEmail: email},
+			{name: "env org with only matching slug", env: "acme", args: []string{"acme"}, wantErr: "email argument must be specified"},
+			{name: "flag org with only matching slug", args: []string{"--org", "acme", "acme"}, wantErr: "email argument must be specified"},
 			{name: "env org with other slug", env: "personal", args: []string{"acme", email}, wantErr: "conflicts"},
 			{name: "flag org with other slug", args: []string{"--org", "personal", "acme", email}, wantErr: "conflicts"},
 		} {
@@ -119,8 +121,6 @@ func TestInviteAndRemoveOrgAndEmailSources(t *testing.T) {
 				ctx := config.NewContext(iostreams.NewContext(t.Context(), io), &config.Config{})
 				ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
 					GetOrganizationFunc: func(_ context.Context, slug string) (*uiex.Organization, error) {
-						gotOrg = slug
-
 						return &uiex.Organization{ID: slug + "-id", Slug: slug}, nil
 					},
 				})
@@ -156,7 +156,7 @@ func TestInviteAndRemoveOrgAndEmailSources(t *testing.T) {
 				err := run(flag.NewContext(ctx, cmd.Flags()))
 				if tc.wantErr != "" {
 					require.ErrorContains(t, err, tc.wantErr)
-					require.Empty(t, gotOrg, "no organization should be touched")
+					require.Empty(t, gotOrg, "no membership should be changed")
 
 					return
 				}

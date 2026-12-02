@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -81,6 +82,10 @@ func orgAndEmailFromArgs(ctx context.Context, filters ...Filter) (*uiex.Organiza
 		if args[0] != flag.GetOrg(ctx) {
 			return nil, "", fmt.Errorf("organization argument %q conflicts with --org or FLY_ORG %q; pass only one", args[0], flag.GetOrg(ctx))
 		}
+		slugIsPositional = true
+	} else if !slugIsPositional && len(args) == 1 && args[0] == flag.GetOrg(ctx) && !strings.Contains(args[0], "@") {
+		// A lone argument naming the --org or FLY_ORG organization is the
+		// slug, not the email, so the email is still missing.
 		slugIsPositional = true
 	}
 
