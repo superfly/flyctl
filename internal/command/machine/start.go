@@ -31,7 +31,9 @@ in a terminal; without a terminal, IDs are required.
 
 The command returns once each start request is accepted, unless you pass
 ` + "`--wait`" + `, which waits up to five minutes for each machine to start and then
-for its health checks to pass. If a machine is still being created, is
+for its health checks to pass. If flyd rate-limits the first start, the command
+waits one second and retries once if the machine still has the selected state
+and version and the command still holds its lease. If a machine is still being created, is
 already starting or is being replaced by an update, the command waits up to
 a minute for that either way. If a start is refused because the machine is
 stopping, ` + "`--wait`" + ` waits up to a minute for the same version to start
@@ -88,6 +90,10 @@ func runMachineStart(ctx context.Context) (err error) {
 		}
 		for _, machine := range leased {
 			err := startSelected(ctx, appName, machine, false)
+			var retryErr *startRetryError
+			if errors.As(err, &retryErr) {
+				return retryErr.Unwrap()
+			}
 			if machine.Version != "" && (refusedReplacementStart(err) || (wait && startRefusedWhileStopping(err))) {
 				pending = append(pending, pendingStart{machine, err})
 				continue
@@ -144,6 +150,10 @@ func observeStoppingStart(ctx context.Context, appName string, original *fly.Mac
 	return startSelected(ctx, appName, current, true)
 }
 
+type startRetryError struct{ error }
+
+func (e *startRetryError) Unwrap() error { return e.error }
+
 func startSelected(ctx context.Context, appName string, machine *fly.Machine, confirmedStart bool) error {
 	var err error
 	if !confirmedStart {
@@ -152,12 +162,27 @@ func startSelected(ctx context.Context, appName string, machine *fly.Machine, co
 			if machine.Version == "" || err == nil {
 				return err
 			}
+			var rateLimit *flaps.FlapsError
+			if machine.LeaseNonce != "" && errors.As(err, &rateLimit) &&
+				rateLimit.ResponseStatusCode == http.StatusTooManyRequests && rateLimit.Error() == "resource_exhausted: rate limit exceeded" {
+				select {
+				case <-ctx.Done():
+					return ctx.Err()
+				case <-time.After(time.Second):
+				}
+				confirmedStart, err = startIfStillIn(ctx, appName, machine, machine.State)
+				if err != nil {
+					return &startRetryError{err}
+				}
+
+				return nil
+			}
 			refusal := startPreconditionMessage(err)
 			if refusal == buildNotReady {
 				// A build can already report stopped. Start waits on the build owner.
 				retryCtx, cancel := context.WithTimeout(ctx, time.Minute)
 				defer cancel()
-				confirmedStart, err = startAfterRefusal(retryCtx, appName, machine)
+				confirmedStart, err = startIfStillIn(retryCtx, appName, machine, fly.MachineStateStopped)
 				return err
 			}
 			created := refusal == refusedWhileCreated
@@ -179,7 +204,7 @@ func startSelected(ctx context.Context, appName string, machine *fly.Machine, co
 			}
 
 			if created {
-				confirmedStart, err = startAfterRefusal(waitCtx, appName, machine)
+				confirmedStart, err = startIfStillIn(waitCtx, appName, machine, fly.MachineStateStopped)
 				return err
 			}
 			confirmedStart = true
@@ -262,19 +287,21 @@ func startReplacement(ctx context.Context, appName string, original *fly.Machine
 	}
 }
 
-func startAfterRefusal(ctx context.Context, appName string, machine *fly.Machine) (bool, error) {
+// startIfStillIn starts the Machine again only if it is still in state, at the
+// same version, under the original lease. Wait does not return the matched state.
+func startIfStillIn(ctx context.Context, appName string, machine *fly.Machine, state string) (bool, error) {
 	client := flapsutil.ClientFromContext(ctx)
 	current, err := client.Get(ctx, appName, machine.ID)
 	if err != nil {
 		return false, err
 	}
 	if current.Version != machine.Version {
-		return false, fmt.Errorf("machine %s changed version after the start request was refused", machine.ID)
+		return false, fmt.Errorf("machine %s changed version before retrying start", machine.ID)
 	}
 	switch current.State {
 	case fly.MachineStateStarted:
 		return true, nil
-	case fly.MachineStateStopped:
+	case state:
 		// The start endpoint takes a lease nonce but no version. The lease
 		// acquired before the first request may have expired while waiting.
 		lease, err := client.FindLease(ctx, appName, machine.ID)
@@ -292,7 +319,7 @@ func startAfterRefusal(ctx context.Context, appName string, machine *fly.Machine
 
 		return false, Start(startCtx, appName, machine)
 	default:
-		return false, fmt.Errorf("machine %s is in state %q after the start request was refused", machine.ID, current.State)
+		return false, fmt.Errorf("machine %s is in state %q before retrying start", machine.ID, current.State)
 	}
 }
 
