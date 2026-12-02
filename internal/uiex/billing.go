@@ -110,7 +110,8 @@ type BillingCostApp struct {
 }
 
 type BillingCostSprite struct {
-	Name string `json:"name"`
+	Name   string `json:"name"`
+	Shared bool   `json:"shared"`
 }
 
 type BillingCosts struct {

@@ -4,8 +4,11 @@ import (
 	"context"
 	"fmt"
 	"math"
+	"slices"
 	"sort"
+	"strings"
 	"time"
+	"unicode"
 
 	"github.com/spf13/cobra"
 
@@ -24,9 +27,10 @@ func newUsage() *cobra.Command {
 	const (
 		short = "Show this month's usage"
 		long  = `Show this billing period's usage by product and what the usage invoice
-comes to after credits, as on the billing page. With --by app or --by sprite,
-show the cost of each app or Sprite from --from to --to instead. A paid plan's
-fee has its own invoice and isn't in these totals.`
+comes to after credits, as on the billing page. With --by app, show each app's
+cost from --from to --to, with Sprites and costs not in an app on rows of their
+own. With --by sprite, show each Sprite's CPU, RAM and storage cost and the
+Sprites total. A paid plan's fee has its own invoice and isn't in these totals.`
 	)
 
 	cmd := command.New("usage", short, long, runUsage, command.RequireSession)
@@ -99,16 +103,21 @@ type appCost struct {
 }
 
 type usageByApp struct {
-	Organization string    `json:"organization"`
-	From         string    `json:"from"`
-	To           string    `json:"to"`
-	Apps         []appCost `json:"apps"`
-	TotalCents   int       `json:"total_cents"`
+	Organization  string    `json:"organization"`
+	From          string    `json:"from"`
+	To            string    `json:"to"`
+	Apps          []appCost `json:"apps"`
+	SpritesCents  int       `json:"sprites_cents"`
+	NotInAppCents int       `json:"not_in_app_cents"`
+	TotalCents    int       `json:"total_cents"`
 }
 
 type spriteCost struct {
-	Sprite     string `json:"sprite"`
-	TotalCents int    `json:"total_cents"`
+	Sprite       string `json:"sprite"`
+	CPUCents     int    `json:"cpu_cents"`
+	RAMCents     int    `json:"ram_cents"`
+	StorageCents int    `json:"storage_cents"`
+	TotalCents   int    `json:"total_cents"`
 }
 
 type usageBySprite struct {
@@ -116,6 +125,7 @@ type usageBySprite struct {
 	From         string       `json:"from"`
 	To           string       `json:"to"`
 	Sprites      []spriteCost `json:"sprites"`
+	SharedCents  int          `json:"shared_cents"`
 	TotalCents   int          `json:"total_cents"`
 }
 
@@ -172,70 +182,167 @@ func runUsageByCost(ctx context.Context, by string) error {
 		}
 	}
 
-	out := usageByApp{
-		Organization: org.RawSlug,
-		From:         from.Format(time.DateOnly),
-		To:           to.Format(time.DateOnly),
-		Apps:         []appCost{},
+	if by == "sprite" {
+		return showSpriteCosts(ctx, org.RawSlug, from, to, costs.LineItems)
 	}
 
+	return showAppCosts(ctx, org.RawSlug, from, to, costs.LineItems)
+}
+
+func showAppCosts(ctx context.Context, org string, from, to time.Time, items []uiex.BillingCostItem) error {
 	byApp := map[string]float64{}
-	var total float64
-	for _, item := range costs.LineItems {
-		name := "Other"
+	var sprites, notInApp, total float64
+	for _, item := range items {
 		switch {
-		case by == "app" && item.AppInfo != nil && item.AppInfo.Name != "":
-			name = item.AppInfo.Name
-		case by == "sprite" && item.SpriteInfo != nil && item.SpriteInfo.Name != "":
-			name = item.SpriteInfo.Name
+		case item.AppInfo != nil && item.AppInfo.Name != "":
+			byApp[item.AppInfo.Name] += item.Total
+		case strings.HasPrefix(item.Name, "Sprites:") || strings.HasPrefix(item.Name, "Sprites "):
+			sprites += item.Total
+		default:
+			notInApp += item.Total
 		}
-		byApp[name] += item.Total
 		total += item.Total
 	}
-	for name, cents := range byApp {
-		if c := int(math.Round(cents)); c != 0 {
+
+	out := usageByApp{
+		Organization:  org,
+		From:          from.Format(time.DateOnly),
+		To:            to.Format(time.DateOnly),
+		Apps:          []appCost{},
+		SpritesCents:  cents(sprites),
+		NotInAppCents: cents(notInApp),
+		TotalCents:    cents(total),
+	}
+	for name, amount := range byApp {
+		if c := cents(amount); c != 0 {
 			out.Apps = append(out.Apps, appCost{App: name, TotalCents: c})
 		}
 	}
 	sort.Slice(out.Apps, func(i, j int) bool {
 		a, b := out.Apps[i], out.Apps[j]
-		if (a.App == "Other") != (b.App == "Other") {
-			return b.App == "Other"
-		}
 		if a.TotalCents != b.TotalCents {
 			return a.TotalCents > b.TotalCents
 		}
 
 		return a.App < b.App
 	})
-	out.TotalCents = int(math.Round(total))
 
+	io := iostreams.FromContext(ctx)
 	if config.FromContext(ctx).JSONOutput {
-		if by == "sprite" {
-			return render.JSON(io.Out, out.bySprite())
-		}
 		return render.JSON(io.Out, out)
 	}
 
-	fmt.Fprintf(io.Out, "Period: %s to %s\n", from.Format("Jan 2"), date(to))
-	rows := make([][]string, 0, len(out.Apps)+1)
+	rows := make([][]string, 0, len(out.Apps)+3)
 	for _, app := range out.Apps {
 		rows = append(rows, []string{app.App, money(app.TotalCents)})
 	}
+	if out.SpritesCents != 0 {
+		rows = append(rows, []string{"Sprites", money(out.SpritesCents)})
+	}
+	if out.NotInAppCents != 0 {
+		rows = append(rows, []string{"Not in an app", money(out.NotInAppCents)})
+	}
 	rows = append(rows, []string{"Total", money(out.TotalCents)})
 
-	header := "App"
-	if by == "sprite" {
-		header = "Sprite"
-	}
+	fmt.Fprintf(io.Out, "Period: %s to %s\n", from.Format("Jan 2"), date(to))
 
-	return render.Table(io.Out, "", rows, header, "Amount")
+	return render.Table(io.Out, "", rows, "App", "Amount")
 }
 
-func (u usageByApp) bySprite() usageBySprite {
-	out := usageBySprite{Organization: u.Organization, From: u.From, To: u.To, Sprites: []spriteCost{}, TotalCents: u.TotalCents}
-	for _, app := range u.Apps {
-		out.Sprites = append(out.Sprites, spriteCost{Sprite: app.App, TotalCents: app.TotalCents})
+type spriteSums struct{ cpu, ram, storage, total float64 }
+
+func (s *spriteSums) add(item uiex.BillingCostItem) {
+	words := strings.FieldsFunc(strings.ToLower(item.Name), func(r rune) bool { return !unicode.IsLetter(r) })
+	switch {
+	case slices.Contains(words, "storage"):
+		s.storage += item.Total
+	case slices.Contains(words, "cpu"):
+		s.cpu += item.Total
+	case slices.Contains(words, "ram"), slices.Contains(words, "memory"):
+		s.ram += item.Total
 	}
-	return out
+	s.total += item.Total
+}
+
+func (s spriteSums) cost(sprite string) spriteCost {
+	return spriteCost{
+		Sprite:       sprite,
+		CPUCents:     cents(s.cpu),
+		RAMCents:     cents(s.ram),
+		StorageCents: cents(s.storage),
+		TotalCents:   cents(s.total),
+	}
+}
+
+func (c spriteCost) row() []string {
+	return []string{c.Sprite, money(c.CPUCents), money(c.RAMCents), money(c.StorageCents), money(c.TotalCents)}
+}
+
+func showSpriteCosts(ctx context.Context, org string, from, to time.Time, items []uiex.BillingCostItem) error {
+	bySprite := map[string]*spriteSums{}
+	var shared, all spriteSums
+	for _, item := range items {
+		switch info := item.SpriteInfo; {
+		case info == nil:
+			continue
+		case info.Shared:
+			shared.add(item)
+		case info.Name != "":
+			if bySprite[info.Name] == nil {
+				bySprite[info.Name] = &spriteSums{}
+			}
+			bySprite[info.Name].add(item)
+		default:
+			continue
+		}
+		all.add(item)
+	}
+
+	out := usageBySprite{
+		Organization: org,
+		From:         from.Format(time.DateOnly),
+		To:           to.Format(time.DateOnly),
+		Sprites:      []spriteCost{},
+		SharedCents:  cents(shared.total),
+		TotalCents:   cents(all.total),
+	}
+	for name, sums := range bySprite {
+		if c := sums.cost(name); c.TotalCents != 0 {
+			out.Sprites = append(out.Sprites, c)
+		}
+	}
+	sort.Slice(out.Sprites, func(i, j int) bool {
+		a, b := out.Sprites[i], out.Sprites[j]
+		if a.TotalCents != b.TotalCents {
+			return a.TotalCents > b.TotalCents
+		}
+
+		return a.Sprite < b.Sprite
+	})
+
+	io := iostreams.FromContext(ctx)
+	if config.FromContext(ctx).JSONOutput {
+		return render.JSON(io.Out, out)
+	}
+
+	rows := make([][]string, 0, len(out.Sprites)+2)
+	for _, sprite := range out.Sprites {
+		rows = append(rows, sprite.row())
+	}
+	if out.SharedCents != 0 {
+		rows = append(rows, shared.cost("Shared").row())
+	}
+	rows = append(rows, all.cost("Sprites total").row())
+
+	fmt.Fprintf(io.Out, "Period: %s to %s\n", from.Format("Jan 2"), date(to))
+	if err := render.Table(io.Out, "", rows, "Sprite", "CPU", "RAM", "Storage", "Total"); err != nil {
+		return err
+	}
+	fmt.Fprintln(io.Out, "Other costs: fly billing usage --by app")
+
+	return nil
+}
+
+func cents(amount float64) int {
+	return int(math.Round(amount))
 }

@@ -261,7 +261,7 @@ func TestGetBillingCosts(t *testing.T) {
 			w.Write([]byte(`{"data":{"status":"pending"}}`))
 			return
 		}
-		w.Write([]byte(`{"data":{"summary":{"total_cost":12.4},"line_items":[{"name":"Sprites CPU","total":12.4,"app_info":null,"sprite_info":{"name":"dev"}}]}}`))
+		w.Write([]byte(`{"data":{"summary":{"total_cost":12.9},"line_items":[{"name":"Sprites CPU","total":12.4,"app_info":null,"sprite_info":{"name":"dev"}},{"name":"Sprites Storage Egress","total":0.5,"sprite_info":{"shared":true}}]}}`))
 	})
 
 	start := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
@@ -275,9 +275,10 @@ func TestGetBillingCosts(t *testing.T) {
 	costs, wait, err = client.GetBillingCosts(ctx, "acme", start, end, "sprite")
 	require.NoError(t, err)
 	assert.Zero(t, wait)
-	assert.Equal(t, 12.4, costs.TotalCost)
+	assert.Equal(t, 12.9, costs.TotalCost)
 	assert.Nil(t, costs.LineItems[0].AppInfo)
-	assert.Equal(t, "dev", costs.LineItems[0].SpriteInfo.Name)
+	assert.Equal(t, BillingCostSprite{Name: "dev"}, *costs.LineItems[0].SpriteInfo)
+	assert.Equal(t, BillingCostSprite{Shared: true}, *costs.LineItems[1].SpriteInfo)
 }
 
 func testChallengeHeader(t *testing.T) string {

@@ -197,7 +197,9 @@ func TestUsageByApp(t *testing.T) {
 	assert.Contains(t, r.stderr, "Loading cost data…")
 	assert.JSONEq(t, `{
 		"organization": "acme", "from": "2026-11-01", "to": "2026-11-30",
-		"apps": [{"app":"web","total_cents":610},{"app":"worker","total_cents":288},{"app":"Other","total_cents":60}],
+		"apps": [{"app":"web","total_cents":610},{"app":"worker","total_cents":288}],
+		"sprites_cents": 0,
+		"not_in_app_cents": 60,
 		"total_cents": 959
 	}`, r.stdout)
 
@@ -205,7 +207,7 @@ func TestUsageByApp(t *testing.T) {
 	r = h.run(t, runUsage, "usage", "--org", "acme", "--by", "app", "--from", "2026-11-01", "--to", "2026-11-30")
 	require.NoError(t, r.err)
 	assert.Contains(t, r.stdout, "Period: Nov 1 to Nov 30, 2026\n")
-	for _, want := range []string{"web", "$6.10", "worker", "$2.88", "Other", "$0.60", "Total", "$9.59"} {
+	for _, want := range []string{"web", "$6.10", "worker", "$2.88", "Not in an app", "$0.60", "Total", "$9.59"} {
 		assert.Contains(t, r.stdout, want)
 	}
 }
@@ -228,16 +230,21 @@ func TestUsageBySprite(t *testing.T) {
 	require.NoError(t, r.err)
 	assert.JSONEq(t, `{
 		"organization": "acme", "from": "2026-11-01", "to": "2026-11-30",
-		"sprites": [{"sprite":"ci","total_cents":210},{"sprite":"dev","total_cents":150},{"sprite":"Other","total_cents":500}],
-		"total_cents": 860
+		"sprites": [
+			{"sprite":"ci","cpu_cents":210,"ram_cents":0,"storage_cents":0,"total_cents":210},
+			{"sprite":"dev","cpu_cents":120,"ram_cents":30,"storage_cents":0,"total_cents":150}
+		],
+		"shared_cents": 0,
+		"total_cents": 360
 	}`, r.stdout)
 
 	r = h.run(t, runUsage, "usage", "--org", "acme", "--by", "sprite", "--from", "2026-11-01", "--to", "2026-11-30")
 	require.NoError(t, r.err)
-	assert.Regexp(t, `SPRITE\s+│\s+AMOUNT`, r.stdout)
-	for _, want := range []string{"ci", "$2.10", "dev", "$1.50", "Other", "$5.00", "Total", "$8.60"} {
+	assert.Regexp(t, `SPRITE\s+│\s+CPU\s+│\s+RAM\s+│\s+STORAGE\s+│\s+TOTAL`, r.stdout)
+	for _, want := range []string{"ci", "$2.10", "dev", "$1.50", "Sprites total", "$3.60"} {
 		assert.Contains(t, r.stdout, want)
 	}
+	assert.NotContains(t, r.stdout, "$5.00")
 }
 
 func TestUsageByAppGivesUp(t *testing.T) {
