@@ -334,15 +334,53 @@ func findRequestedMachine(ctx context.Context, appName, machineID string, machin
 	return nil, tracing.WithWorkflowErrorCode(fmt.Errorf("machine %s was not found in app %s", machineID, appName), code)
 }
 
-func selectMachine(ctx context.Context, app *flaps.App) (machine *fly.Machine, err error) {
-	out := iostreams.FromContext(ctx).Out
-	flapsClient := flapsutil.ClientFromContext(ctx)
-
-	machines, err := flapsClient.ListActive(ctx, app.Name)
+func selectMachine(ctx context.Context, app *flaps.App) (*fly.Machine, error) {
+	client := flapsutil.ClientFromContext(ctx)
+	machines, listErr := client.ListActive(ctx, app.Name)
+	if listErr == nil {
+		return selectListedMachine(ctx, app, machines)
+	}
+	// Flaps exposes different rate-limit messages for local and multi-region lists.
+	// The interactive picker needs role checks, which summary rows omit.
+	var apiErr *flaps.FlapsError
+	if flag.GetBool(ctx, "select") || !errors.As(listErr, &apiErr) || apiErr.ResponseStatusCode != 429 ||
+		(apiErr.Error() != "rate limited" && apiErr.Error() != "resource_exhausted: rate limit exceeded") {
+		return nil, tracing.WithWorkflowErrorCode(listErr, tracing.WorkflowErrorSSHMachineList)
+	}
+	machines, err := client.List(ctx, app.Name, "summary=true")
 	if err != nil {
 		return nil, tracing.WithWorkflowErrorCode(err, tracing.WorkflowErrorSSHMachineList)
 	}
+	machines = lo.Filter(machines, func(m *fly.Machine, _ int) bool {
+		return m != nil && m.GetConfig() != nil && m.IsActive() && !m.IsReleaseCommandMachine() && !m.IsFlyAppsConsole()
+	})
+	selectedMachine, err := selectListedMachine(ctx, app, machines)
+	if err != nil {
+		// The app mismatch comes from a separate API lookup.
+		if tracing.WorkflowErrorCodeFor(err) == tracing.WorkflowErrorSSHMachineAppMismatch {
+			return nil, err
+		}
 
+		// A missing or stopped summary row cannot establish the live Machine state.
+		return nil, tracing.WithWorkflowErrorCode(listErr, tracing.WorkflowErrorSSHMachineList)
+	}
+	current, err := client.Get(ctx, app.Name, selectedMachine.ID)
+	if err != nil {
+		return nil, tracing.WithWorkflowErrorCode(err, tracing.WorkflowErrorSSHMachineLookup)
+	}
+	if current == nil || current.ID != selectedMachine.ID || selectedMachine.InstanceID == "" || current.InstanceID != selectedMachine.InstanceID ||
+		current.State != "started" || current.Region != selectedMachine.Region || current.Config == nil ||
+		current.ProcessGroup() != selectedMachine.ProcessGroup() || current.IsReleaseCommandMachine() || current.IsFlyAppsConsole() {
+		return nil, tracing.WithWorkflowErrorCode(fmt.Errorf("could not confirm the current state of machine %s", selectedMachine.ID), tracing.WorkflowErrorSSHMachineLookup)
+	}
+
+	return current, nil
+}
+
+func selectListedMachine(ctx context.Context, app *flaps.App, machines []*fly.Machine) (*fly.Machine, error) {
+	out := iostreams.FromContext(ctx).Out
+	flapsClient := flapsutil.ClientFromContext(ctx)
+	var err error
 	machineID := flag.GetString(ctx, "machine")
 	var selectedMachine *fly.Machine
 
