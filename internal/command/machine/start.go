@@ -149,13 +149,24 @@ func startSelected(ctx context.Context, appName string, machine *fly.Machine, co
 	if !confirmedStart {
 		if err = tracing.WorkflowPhase(ctx, "request_start", func(ctx context.Context) error {
 			err := Start(ctx, appName, machine)
-			buildPending := startRefusedDuringBuild(err)
-			if machine.Version == "" || (!buildPending && !startAlreadyInProgress(err)) {
+			if machine.Version == "" || err == nil {
+				return err
+			}
+			refusal := startPreconditionMessage(err)
+			if refusal == buildNotReady {
+				// A build can already report stopped. Start waits on the build owner.
+				retryCtx, cancel := context.WithTimeout(ctx, time.Minute)
+				defer cancel()
+				confirmedStart, err = startAfterRefusal(retryCtx, appName, machine)
+				return err
+			}
+			created := refusal == refusedWhileCreated
+			if !created && !startAlreadyInProgress(err) {
 				return err
 			}
 
 			states := []string{fly.MachineStateStarted}
-			if buildPending {
+			if created {
 				states = append(states, fly.MachineStateStopped)
 			}
 			const timeout = time.Minute
@@ -167,8 +178,8 @@ func startSelected(ctx context.Context, appName string, machine *fly.Machine, co
 				return fmt.Errorf("waiting for machine %s to finish starting: %w", machine.ID, err)
 			}
 
-			if buildPending {
-				confirmedStart, err = startAfterCreation(waitCtx, appName, machine)
+			if created {
+				confirmedStart, err = startAfterRefusal(waitCtx, appName, machine)
 				return err
 			}
 			confirmedStart = true
@@ -251,8 +262,7 @@ func startReplacement(ctx context.Context, appName string, original *fly.Machine
 	}
 }
 
-// Wait does not return the matched state to flyctl.
-func startAfterCreation(ctx context.Context, appName string, machine *fly.Machine) (bool, error) {
+func startAfterRefusal(ctx context.Context, appName string, machine *fly.Machine) (bool, error) {
 	client := flapsutil.ClientFromContext(ctx)
 	current, err := client.Get(ctx, appName, machine.ID)
 	if err != nil {
@@ -298,17 +308,17 @@ func startRefusedWhileStopping(err error) bool {
 		strings.TrimPrefix(apiErr.Error(), "failed_precondition: ") == "unable to start machine from current state: 'stopping'"
 }
 
-func startRefusedDuringBuild(err error) bool {
+const (
+	refusedWhileCreated = "unable to start machine from current state: 'created'"
+	buildNotReady       = "machine build not ready, retry the start request"
+)
+
+func startPreconditionMessage(err error) string {
 	var apiErr *flaps.FlapsError
 	if !errors.As(err, &apiErr) || apiErr.ResponseStatusCode != http.StatusPreconditionFailed {
-		return false
+		return ""
 	}
-	switch strings.TrimPrefix(apiErr.Error(), "failed_precondition: ") {
-	case "unable to start machine from current state: 'created'", "machine build not ready, retry the start request":
-		return true
-	default:
-		return false
-	}
+	return strings.TrimPrefix(apiErr.Error(), "failed_precondition: ")
 }
 
 func Start(ctx context.Context, appName string, machine *fly.Machine) (err error) {

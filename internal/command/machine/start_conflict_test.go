@@ -38,13 +38,14 @@ func TestMayAlreadyBeStarting(t *testing.T) {
 		{http.StatusConflict, "machine still attempting to start", true},
 	} {
 		err := fmt.Errorf("start: %w", &flaps.FlapsError{ResponseStatusCode: tc.status, OriginalError: errors.New(tc.message)})
-		if got := startRefusedDuringBuild(err) || startAlreadyInProgress(err); got != tc.want {
+		message := startPreconditionMessage(err)
+		if got := message == refusedWhileCreated || message == buildNotReady || startAlreadyInProgress(err); got != tc.want {
 			t.Errorf("status %d, message %q: got %v, want %v", tc.status, tc.message, got, tc.want)
 		}
 	}
 }
 
-func TestStartAfterCreation(t *testing.T) {
+func TestStartAfterRefusal(t *testing.T) {
 	original := &fly.Machine{ID: "machine", Version: "v1", LeaseNonce: "original"}
 	for _, tc := range []struct {
 		name, state, version, nonce         string
@@ -72,7 +73,7 @@ func TestStartAfterCreation(t *testing.T) {
 					return &fly.MachineStartResponse{}, nil
 				},
 			}
-			confirmed, err := startAfterCreation(flapsutil.NewContextWithClient(t.Context(), client), "app", original)
+			confirmed, err := startAfterRefusal(flapsutil.NewContextWithClient(t.Context(), client), "app", original)
 			if confirmed != tc.wantConfirmed || (err != nil) != tc.wantError || (starts == 1) != tc.wantRetry || starts > 1 {
 				t.Fatalf("confirmed=%v starts=%d err=%v", confirmed, starts, err)
 			}
@@ -90,13 +91,13 @@ func TestRunMachineStartDuringBuild(t *testing.T) {
 	for _, tc := range []struct {
 		name, initialState, refusal, settledState string
 		retryRefused                              bool
-		wantStarts                                int
+		wantStarts, wantWaits                     int
 	}{
-		{"created then started", "created", created, "started", false, 1},
-		{"building then started", "stopped", building, "started", false, 1},
-		{"created then stopped", "created", created, "stopped", false, 2},
-		{"build finishes", "stopped", building, "stopped", false, 2},
-		{"build still pending", "stopped", building, "stopped", true, 2},
+		{"created then started", "created", created, "started", false, 1, 1},
+		{"building then started", "stopped", building, "started", false, 1, 0},
+		{"created then stopped", "created", created, "stopped", false, 2, 1},
+		{"build finishes", "stopped", building, "stopped", false, 2, 0},
+		{"build still pending", "stopped", building, "stopped", true, 2, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const path = "/v1/apps/test-app/machines/test-machine"
@@ -116,6 +117,9 @@ func TestRunMachineStartDuringBuild(t *testing.T) {
 						require.Equal(t, tc.initialState, state)
 						status = http.StatusPreconditionFailed
 						body = fmt.Sprintf(`{"error":%q}`, "failed_precondition: "+tc.refusal)
+						if tc.refusal == building {
+							state = tc.settledState
+						}
 					} else {
 						require.Equal(t, "stopped", state)
 						state = "started"
@@ -140,7 +144,7 @@ func TestRunMachineStartDuringBuild(t *testing.T) {
 			ctx := iostreams.NewContext(flag.NewContext(t.Context(), cmd.Flags()), ios)
 			ctx = appconfig.WithName(ctx, "test-app")
 			err = runMachineStart(flapsutil.NewContextWithClient(ctx, client))
-			require.Equal(t, 1, waits)
+			require.Equal(t, tc.wantWaits, waits)
 			require.Equal(t, tc.wantStarts, starts)
 			if tc.retryRefused {
 				require.ErrorContains(t, err, "failed_precondition: "+tc.refusal)
