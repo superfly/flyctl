@@ -104,6 +104,15 @@ type appCost struct {
 	TotalCents int    `json:"total_cents"`
 }
 
+type appUsageLine struct {
+	Organization *string  `json:"organization"`
+	App          *string  `json:"app"`
+	Product      string   `json:"product"`
+	Quantity     *float64 `json:"quantity"`
+	Unit         *string  `json:"unit"`
+	CostCents    float64  `json:"cost_cents"`
+}
+
 type usageByApp struct {
 	Organization  string    `json:"organization"`
 	From          string    `json:"from"`
@@ -112,6 +121,7 @@ type usageByApp struct {
 	SpritesCents  int       `json:"sprites_cents"`
 	NotInAppCents int       `json:"not_in_app_cents"`
 	TotalCents    int       `json:"total_cents"`
+	uiex.UsageLines[appUsageLine]
 }
 
 type spriteCost struct {
@@ -122,6 +132,15 @@ type spriteCost struct {
 	TotalCents   int    `json:"total_cents"`
 }
 
+type spriteUsageLine struct {
+	Organization *string  `json:"organization"`
+	Sprite       *string  `json:"sprite"`
+	Product      string   `json:"product"`
+	Quantity     *float64 `json:"quantity"`
+	Unit         *string  `json:"unit"`
+	CostCents    float64  `json:"cost_cents"`
+}
+
 type usageBySprite struct {
 	Organization string       `json:"organization"`
 	From         string       `json:"from"`
@@ -129,6 +148,7 @@ type usageBySprite struct {
 	Sprites      []spriteCost `json:"sprites"`
 	SharedCents  int          `json:"shared_cents"`
 	TotalCents   int          `json:"total_cents"`
+	uiex.UsageLines[spriteUsageLine]
 }
 
 func runUsageByCost(ctx context.Context, by string) error {
@@ -163,14 +183,14 @@ func runUsageByCost(ctx context.Context, by string) error {
 	client := uiexutil.ClientFromContext(ctx)
 	deadline := time.Now().Add(costsWait)
 
-	var costs *uiex.BillingCosts
+	var usage *uiex.BillingUsage
 	for {
 		var wait time.Duration
-		costs, wait, err = client.GetBillingCosts(ctx, org.RawSlug, from, to, by)
+		usage, wait, err = client.GetBillingUsage(ctx, org.RawSlug, from, to, by)
 		if err != nil {
 			return err
 		}
-		if costs != nil {
+		if usage != nil {
 			break
 		}
 		if time.Now().Add(wait).After(deadline) {
@@ -185,36 +205,36 @@ func runUsageByCost(ctx context.Context, by string) error {
 	}
 
 	if by == "sprite" {
-		return showSpriteCosts(ctx, org.RawSlug, from, to, costs.LineItems)
+		return showSpriteCosts(ctx, org.RawSlug, from, to, usage.Lines)
 	}
 
-	return showAppCosts(ctx, org.RawSlug, from, to, costs.LineItems)
+	return showAppCosts(ctx, org.RawSlug, from, to, usage.Lines)
 }
 
-func showAppCosts(ctx context.Context, org string, from, to time.Time, items []uiex.BillingCostItem) error {
+func showAppCosts(ctx context.Context, org string, from, to time.Time, lines []uiex.BillingUsageLine) error {
 	byApp := map[string]float64{}
 	var sprites, notInApp, total float64
-	for _, item := range items {
+	out := usageByApp{UsageLines: uiex.UsageLines[appUsageLine]{Lines: []appUsageLine{}}}
+	for _, line := range lines {
 		switch {
-		case item.AppInfo != nil && item.AppInfo.Name != "":
-			byApp[item.AppInfo.Name] += item.Total
-		case strings.HasPrefix(item.Name, "Sprites:") || strings.HasPrefix(item.Name, "Sprites "):
-			sprites += item.Total
+		case line.App != nil && *line.App != "":
+			byApp[*line.App] += line.CostCents
+		case strings.HasPrefix(line.Product, "Sprites:") || strings.HasPrefix(line.Product, "Sprites "):
+			sprites += line.CostCents
 		default:
-			notInApp += item.Total
+			notInApp += line.CostCents
 		}
-		total += item.Total
+		total += line.CostCents
+		out.Lines = append(out.Lines, appUsageLine{line.Organization, line.App, line.Product, line.Quantity, line.Unit, line.CostCents})
 	}
 
-	out := usageByApp{
-		Organization:  org,
-		From:          from.Format(time.DateOnly),
-		To:            to.Format(time.DateOnly),
-		Apps:          []appCost{},
-		SpritesCents:  cents(sprites),
-		NotInAppCents: cents(notInApp),
-		TotalCents:    cents(total),
-	}
+	out.Organization = org
+	out.From = from.Format(time.DateOnly)
+	out.To = to.Format(time.DateOnly)
+	out.Apps = []appCost{}
+	out.SpritesCents = cents(sprites)
+	out.NotInAppCents = cents(notInApp)
+	out.TotalCents = cents(total)
 	for name, amount := range byApp {
 		if c := cents(amount); c != 0 {
 			out.Apps = append(out.Apps, appCost{App: name, TotalCents: c})
@@ -253,17 +273,17 @@ func showAppCosts(ctx context.Context, org string, from, to time.Time, items []u
 
 type spriteSums struct{ cpu, ram, storage, total float64 }
 
-func (s *spriteSums) add(item uiex.BillingCostItem) {
-	words := strings.FieldsFunc(strings.ToLower(item.Name), func(r rune) bool { return !unicode.IsLetter(r) })
+func (s *spriteSums) add(line uiex.BillingUsageLine) {
+	words := strings.FieldsFunc(strings.ToLower(line.Product), func(r rune) bool { return !unicode.IsLetter(r) })
 	switch {
 	case slices.Contains(words, "storage"):
-		s.storage += item.Total
+		s.storage += line.CostCents
 	case slices.Contains(words, "cpu"):
-		s.cpu += item.Total
+		s.cpu += line.CostCents
 	case slices.Contains(words, "ram"):
-		s.ram += item.Total
+		s.ram += line.CostCents
 	}
-	s.total += item.Total
+	s.total += line.CostCents
 }
 
 func (s spriteSums) cost(sprite string) spriteCost {
@@ -280,34 +300,32 @@ func (c spriteCost) row() []string {
 	return []string{c.Sprite, money(c.CPUCents), money(c.RAMCents), money(c.StorageCents), money(c.TotalCents)}
 }
 
-func showSpriteCosts(ctx context.Context, org string, from, to time.Time, items []uiex.BillingCostItem) error {
+func showSpriteCosts(ctx context.Context, org string, from, to time.Time, lines []uiex.BillingUsageLine) error {
 	bySprite := map[string]*spriteSums{}
 	var shared, all spriteSums
-	for _, item := range items {
-		switch info := item.SpriteInfo; {
-		case info == nil:
-			continue
-		case info.Shared:
-			shared.add(item)
-		case info.Name != "":
-			if bySprite[info.Name] == nil {
-				bySprite[info.Name] = &spriteSums{}
+	out := usageBySprite{UsageLines: uiex.UsageLines[spriteUsageLine]{Lines: []spriteUsageLine{}}}
+	for _, line := range lines {
+		switch sprite := line.Sprite; {
+		case sprite == nil:
+			shared.add(line)
+		case *sprite != "":
+			if bySprite[*sprite] == nil {
+				bySprite[*sprite] = &spriteSums{}
 			}
-			bySprite[info.Name].add(item)
+			bySprite[*sprite].add(line)
 		default:
 			continue
 		}
-		all.add(item)
+		all.add(line)
+		out.Lines = append(out.Lines, spriteUsageLine{line.Organization, line.Sprite, line.Product, line.Quantity, line.Unit, line.CostCents})
 	}
 
-	out := usageBySprite{
-		Organization: org,
-		From:         from.Format(time.DateOnly),
-		To:           to.Format(time.DateOnly),
-		Sprites:      []spriteCost{},
-		SharedCents:  cents(shared.total),
-		TotalCents:   cents(all.total),
-	}
+	out.Organization = org
+	out.From = from.Format(time.DateOnly)
+	out.To = to.Format(time.DateOnly)
+	out.Sprites = []spriteCost{}
+	out.SharedCents = cents(shared.total)
+	out.TotalCents = cents(all.total)
 	for name, sums := range bySprite {
 		if c := sums.cost(name); c.TotalCents != 0 {
 			out.Sprites = append(out.Sprites, c)

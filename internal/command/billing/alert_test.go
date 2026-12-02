@@ -169,7 +169,7 @@ func TestUsageFlags(t *testing.T) {
 func TestUsageByApp(t *testing.T) {
 	calls := 0
 	h := harness{}
-	h.uiex.GetBillingCostsFunc = func(_ context.Context, slug string, start, end time.Time, groupBy string) (*uiex.BillingCosts, time.Duration, error) {
+	h.uiex.GetBillingUsageFunc = func(_ context.Context, slug string, start, end time.Time, groupBy string) (*uiex.BillingUsage, time.Duration, error) {
 		calls++
 		assert.Equal(t, "acme", slug)
 		assert.Equal(t, "app", groupBy)
@@ -180,15 +180,13 @@ func TestUsageByApp(t *testing.T) {
 			return nil, time.Millisecond, nil
 		}
 
-		app := func(name string) *uiex.BillingCostApp { return &uiex.BillingCostApp{Name: name} }
-
-		return &uiex.BillingCosts{LineItems: []uiex.BillingCostItem{
-			{Name: "Machines", Total: 400.4, AppInfo: app("web")},
-			{Name: "Volumes", Total: 210, AppInfo: app("web")},
-			{Name: "Machines", Total: 288, AppInfo: app("worker")},
-			{Name: "IPv4", Total: 60},
-			{Name: "Nothing", Total: 0.2, AppInfo: app("idle")},
-		}}, 0, nil
+		return &uiex.BillingUsage{UsageLines: uiex.UsageLines[uiex.BillingUsageLine]{Lines: []uiex.BillingUsageLine{
+			appLine("web", "Machines", 400.4),
+			appLine("web", "Volumes", 210),
+			appLine("worker", "Machines", 288),
+			usageLine("IPv4", 60),
+			appLine("idle", "Nothing", 0.2),
+		}}}, 0, nil
 	}
 
 	r := h.run(t, runUsage, "usage", "--org", "acme", "--by", "app", "--from", "2026-11-01", "--to", "2026-11-30", "--json")
@@ -201,7 +199,7 @@ func TestUsageByApp(t *testing.T) {
 		"sprites_cents": 0,
 		"not_in_app_cents": 60,
 		"total_cents": 959
-	}`, r.stdout)
+	}`, withoutLines(t, r.stdout))
 
 	calls = 0
 	r = h.run(t, runUsage, "usage", "--org", "acme", "--by", "app", "--from", "2026-11-01", "--to", "2026-11-30")
@@ -214,16 +212,14 @@ func TestUsageByApp(t *testing.T) {
 
 func TestUsageBySprite(t *testing.T) {
 	h := harness{}
-	h.uiex.GetBillingCostsFunc = func(_ context.Context, _ string, _, _ time.Time, groupBy string) (*uiex.BillingCosts, time.Duration, error) {
+	h.uiex.GetBillingUsageFunc = func(_ context.Context, _ string, _, _ time.Time, groupBy string) (*uiex.BillingUsage, time.Duration, error) {
 		assert.Equal(t, "sprite", groupBy)
-		sprite := func(name string) *uiex.BillingCostSprite { return &uiex.BillingCostSprite{Name: name} }
 
-		return &uiex.BillingCosts{LineItems: []uiex.BillingCostItem{
-			{Name: "Sprites CPU", Total: 120.4, SpriteInfo: sprite("dev")},
-			{Name: "Sprites Reserved RAM", Total: 30, SpriteInfo: sprite("dev")},
-			{Name: "Sprites CPU", Total: 210, SpriteInfo: sprite("ci")},
-			{Name: "Machines", Total: 500, AppInfo: &uiex.BillingCostApp{Name: "web"}},
-		}}, 0, nil
+		return &uiex.BillingUsage{UsageLines: uiex.UsageLines[uiex.BillingUsageLine]{Lines: []uiex.BillingUsageLine{
+			spriteLine("dev", "Sprites CPU", 120.4),
+			spriteLine("dev", "Sprites Reserved RAM", 30),
+			spriteLine("ci", "Sprites CPU", 210),
+		}}}, 0, nil
 	}
 
 	r := h.run(t, runUsage, "usage", "--org", "acme", "--by", "sprite", "--from", "2026-11-01", "--to", "2026-11-30", "--json")
@@ -236,7 +232,7 @@ func TestUsageBySprite(t *testing.T) {
 		],
 		"shared_cents": 0,
 		"total_cents": 360
-	}`, r.stdout)
+	}`, withoutLines(t, r.stdout))
 
 	r = h.run(t, runUsage, "usage", "--org", "acme", "--by", "sprite", "--from", "2026-11-01", "--to", "2026-11-30")
 	require.NoError(t, r.err)
@@ -244,7 +240,6 @@ func TestUsageBySprite(t *testing.T) {
 	for _, want := range []string{"ci", "$2.10", "dev", "$1.50", "Sprites total", "$3.60"} {
 		assert.Contains(t, r.stdout, want)
 	}
-	assert.NotContains(t, r.stdout, "$5.00")
 }
 
 func TestUsageByAppGivesUp(t *testing.T) {
@@ -252,7 +247,7 @@ func TestUsageByAppGivesUp(t *testing.T) {
 	costsWait = 0
 
 	h := harness{}
-	h.uiex.GetBillingCostsFunc = func(context.Context, string, time.Time, time.Time, string) (*uiex.BillingCosts, time.Duration, error) {
+	h.uiex.GetBillingUsageFunc = func(context.Context, string, time.Time, time.Time, string) (*uiex.BillingUsage, time.Duration, error) {
 		return nil, 5 * time.Second, nil
 	}
 

@@ -246,11 +246,11 @@ func TestCreditCheckoutForbiddenSaysHowLinkCanPay(t *testing.T) {
 	assert.Equal(t, "prepaid", *billingErr.Link)
 }
 
-func TestGetBillingCosts(t *testing.T) {
+func TestGetBillingUsage(t *testing.T) {
 	calls := 0
 	ctx, client := newBillingTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		calls++
-		assert.Equal(t, "/api/v1/organizations/acme/billing/costs", r.URL.Path)
+		assert.Equal(t, "/api/v1/organizations/acme/billing/usage", r.URL.Path)
 		assert.Equal(t, "2026-11-01", r.URL.Query().Get("start_date"))
 		assert.Equal(t, "2026-11-30", r.URL.Query().Get("end_date"))
 		assert.Equal(t, "sprite", r.URL.Query().Get("group_by"))
@@ -258,27 +258,31 @@ func TestGetBillingCosts(t *testing.T) {
 		if calls == 1 {
 			w.Header().Set("Retry-After", "3")
 			w.WriteHeader(http.StatusAccepted)
-			w.Write([]byte(`{"data":{"status":"pending"}}`))
+			w.Write([]byte(`{"status":"pending","days_ready":1,"days_total":30}`))
 			return
 		}
-		w.Write([]byte(`{"data":{"summary":{"total_cost":12.9},"line_items":[{"name":"Sprites CPU","total":12.4,"app_info":null,"sprite_info":{"name":"dev"}},{"name":"Sprites Storage Egress","total":0.5,"sprite_info":{"shared":true}}]}}`))
+		w.Write([]byte(`{"organization":"acme","group_by":"sprite","total_cents":12.9,"usage":[{"organization":"acme","sprite":"dev","product":"Sprites: CPU","quantity":3.2208,"unit":"CPU-hours","cost_cents":12.4},{"organization":"acme","sprite":null,"product":"Sprites Storage Egress","quantity":2,"unit":null,"cost_cents":0.5}]}`))
 	})
 
 	start := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
 	end := time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC)
 
-	costs, wait, err := client.GetBillingCosts(ctx, "acme", start, end, "sprite")
+	usage, wait, err := client.GetBillingUsage(ctx, "acme", start, end, "sprite")
 	require.NoError(t, err)
-	assert.Nil(t, costs)
+	assert.Nil(t, usage)
 	assert.Equal(t, 3*time.Second, wait)
 
-	costs, wait, err = client.GetBillingCosts(ctx, "acme", start, end, "sprite")
+	usage, wait, err = client.GetBillingUsage(ctx, "acme", start, end, "sprite")
 	require.NoError(t, err)
 	assert.Zero(t, wait)
-	assert.Equal(t, 12.9, costs.TotalCost)
-	assert.Nil(t, costs.LineItems[0].AppInfo)
-	assert.Equal(t, BillingCostSprite{Name: "dev"}, *costs.LineItems[0].SpriteInfo)
-	assert.Equal(t, BillingCostSprite{Shared: true}, *costs.LineItems[1].SpriteInfo)
+	assert.Equal(t, 12.9, usage.TotalCents)
+
+	str := func(s string) *string { return &s }
+	num := func(f float64) *float64 { return &f }
+	assert.Equal(t, []BillingUsageLine{
+		{Organization: str("acme"), Sprite: str("dev"), Product: "Sprites: CPU", Quantity: num(3.2208), Unit: str("CPU-hours"), CostCents: 12.4},
+		{Organization: str("acme"), Product: "Sprites Storage Egress", Quantity: num(2), CostCents: 0.5},
+	}, usage.Lines)
 }
 
 func testChallengeHeader(t *testing.T) string {

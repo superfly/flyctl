@@ -97,26 +97,25 @@ type CreditCheckout struct {
 	AmountCents int        `json:"amount_cents"`
 }
 
-type BillingCostItem struct {
-	Name       string             `json:"name"`
-	Quantity   *float64           `json:"quantity"`
-	Total      float64            `json:"total"`
-	AppInfo    *BillingCostApp    `json:"app_info"`
-	SpriteInfo *BillingCostSprite `json:"sprite_info"`
+// BillingUsageLine is one org, app or Sprite, and product over the whole period. A nil Sprite
+// is usage the org shares across its Sprites.
+type BillingUsageLine struct {
+	Organization *string  `json:"organization"`
+	App          *string  `json:"app"`
+	Sprite       *string  `json:"sprite"`
+	Product      string   `json:"product"`
+	Quantity     *float64 `json:"quantity"`
+	Unit         *string  `json:"unit"`
+	CostCents    float64  `json:"cost_cents"`
 }
 
-type BillingCostApp struct {
-	Name string `json:"name"`
+type UsageLines[T any] struct {
+	Lines []T `json:"usage"`
 }
 
-type BillingCostSprite struct {
-	Name   string `json:"name"`
-	Shared bool   `json:"shared"`
-}
-
-type BillingCosts struct {
-	TotalCost float64           `json:"total_cost"`
-	LineItems []BillingCostItem `json:"line_items"`
+type BillingUsage struct {
+	UsageLines[BillingUsageLine]
+	TotalCents float64 `json:"total_cents"`
 }
 
 func (c *Client) GetBillingSummary(ctx context.Context, orgSlug string) (*BillingSummary, error) {
@@ -182,33 +181,26 @@ func (c *Client) GetCreditCheckout(ctx context.Context, orgSlug, id string) (*Cr
 	return &out, nil
 }
 
-// GetBillingCosts returns nil and how long to wait while Fly.io gathers the costs.
-func (c *Client) GetBillingCosts(ctx context.Context, orgSlug string, start, end time.Time, groupBy string) (*BillingCosts, time.Duration, error) {
+// GetBillingUsage returns nil and how long to wait while Fly.io gathers the usage.
+func (c *Client) GetBillingUsage(ctx context.Context, orgSlug string, start, end time.Time, groupBy string) (*BillingUsage, time.Duration, error) {
 	query := url.Values{
 		"start_date": {start.Format(time.DateOnly)},
 		"end_date":   {end.Format(time.DateOnly)},
 		"group_by":   {groupBy},
 	}
-	res, err := c.billingRequest(ctx, http.MethodGet, orgBillingPath(orgSlug, "/costs")+"?"+query.Encode(), nil)
+	res, err := c.billingRequest(ctx, http.MethodGet, orgBillingPath(orgSlug, "/usage")+"?"+query.Encode(), nil)
 	if err != nil {
 		return nil, 0, err
 	}
 
 	switch res.StatusCode {
 	case http.StatusOK:
-		var out struct {
-			Data struct {
-				Summary struct {
-					TotalCost float64 `json:"total_cost"`
-				} `json:"summary"`
-				LineItems []BillingCostItem `json:"line_items"`
-			} `json:"data"`
-		}
+		var out BillingUsage
 		if err := json.Unmarshal(res.Body, &out); err != nil {
 			return nil, 0, fmt.Errorf("failed to decode response, please try again: %w", err)
 		}
 
-		return &BillingCosts{TotalCost: out.Data.Summary.TotalCost, LineItems: out.Data.LineItems}, 0, nil
+		return &out, 0, nil
 	case http.StatusAccepted:
 		return nil, retryAfter(res, 5*time.Second), nil
 	default:
