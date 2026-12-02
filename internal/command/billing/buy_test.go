@@ -612,6 +612,16 @@ func TestBuyChoosesHowToPay(t *testing.T) {
 	r = lh.run(t, runBuy, "credits buy", "25", "--org", "acme", "--yes")
 	assert.EqualError(t, r.err, installLink, "a member pays with Link")
 
+	lh, _ = linkHarness(t)
+	lh.interactive = true
+	lh.uiex.GetBillingSummaryFunc = summary(true)
+	lh.uiex.RequestMPPChallengeFunc = func(_ context.Context, _ string, dollars int) (*uiex.MPPChallenge, error) {
+		assert.Equal(t, 10, dollars)
+		return challenge(1000, 10*time.Minute), nil
+	}
+	r = lh.run(t, runBuy, "credits buy", "10", "--org", "acme", "--yes")
+	assert.EqualError(t, r.err, installLink, "an amount under Checkout's minimum pays with Link")
+
 	h, opened = checkoutHarness(t)
 	r = h.run(t, runBuy, "credits buy", "50", "--org", "acme", "--no-wait", "--yes", "--json")
 	require.NoError(t, r.err)
@@ -643,8 +653,10 @@ func TestBuyRefusals(t *testing.T) {
 		{[]string{"ten"}, "the amount is a whole number of dollars, like 25"},
 		{[]string{"0"}, "the amount is a whole number of dollars, like 25"},
 		{[]string{"30", "--pay-with", "link"}, "Link takes 5, 10, 25, 50 or 100 dollars. For another amount, use --pay-with checkout"},
-		{[]string{"2000", "--pay-with", "checkout"}, "Checkout takes 5 to 1,000 dollars"},
-		{[]string{"2"}, "the amount is 5 to 1,000 dollars"},
+		{[]string{"2000", "--pay-with", "checkout"}, "Checkout takes 25 to 1,000 dollars"},
+		{[]string{"10", "--pay-with", "checkout"}, "Checkout takes 25 to 1,000 dollars"},
+		{[]string{"2"}, "the amount is 5, 10 or 25 to 1,000 dollars"},
+		{[]string{"15"}, "the amount is 5, 10 or 25 to 1,000 dollars"},
 		{[]string{"25", "--pay-with", "card"}, `--pay-with is link or checkout, not "card"`},
 		{[]string{"25", "--spt", "spt_given", "--pay-with", "checkout"}, "--spt pays with Link; leave out --pay-with checkout"},
 		{[]string{"25", "--pay-with", "link", "--no-wait"}, "--no-wait goes with --pay-with checkout"},

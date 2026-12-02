@@ -133,9 +133,9 @@ func printOverview(w io.Writer, org *organization, summary *uiex.BillingSummary)
 	case org.IsCreditCardSaved:
 		line("Payment method", "Card on file")
 	case outOfPrepaidCredit(org.BillingStatus):
-		line("Payment method", "None (prepaid)")
+		line("Payment method", "No card on file (prepaid)")
 	default:
-		line("Payment method", "None")
+		line("Payment method", "No card on file")
 	}
 	line("Purchased credit", money(max(org.CreditBalance, 0)))
 
@@ -153,7 +153,7 @@ func printOverview(w io.Writer, org *organization, summary *uiex.BillingSummary)
 			line("Starter Credit", value)
 		}
 		if strings.Contains(unavailable, "credits") {
-			line("Starter Credit", "Not available right now")
+			line("Credits", "Not available right now")
 		}
 
 		switch {

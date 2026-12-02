@@ -27,7 +27,7 @@ import (
 var linkAmounts = []int{5, 10, 25, 50, 100}
 
 const (
-	minCheckoutDollars = 5
+	minCheckoutDollars = 25
 	maxCheckoutDollars = 1000
 )
 
@@ -108,7 +108,7 @@ func newBuy() *cobra.Command {
 		short = "Buy credit for the organization"
 		long  = `Buy credit for the organization. A person approves each payment outside
 flyctl: in the Link app (--pay-with link) or on a Stripe page (--pay-with
-checkout). Link takes 5, 10, 25, 50 or 100 dollars; Checkout takes 5 to 1,000.
+checkout). Link takes 5, 10, 25, 50 or 100 dollars; Checkout takes 25 to 1,000.
 Without --pay-with, flyctl uses Checkout for an admin in a terminal when the
 org can pay that way, or with --no-wait, else Link. --spt - reads the token
 from stdin.`
@@ -191,7 +191,7 @@ func runBuy(ctx context.Context) error {
 			if err != nil {
 				return err
 			}
-			if summary.Purchase.Checkout {
+			if summary.Purchase.Checkout && dollars >= minCheckoutDollars {
 				method = "checkout"
 			}
 		}
@@ -248,11 +248,11 @@ func checkAmount(method string, dollars int) error {
 		}
 	case "checkout":
 		if dollars < minCheckoutDollars || dollars > maxCheckoutDollars {
-			return errors.New("Checkout takes 5 to 1,000 dollars")
+			return errors.New("Checkout takes 25 to 1,000 dollars")
 		}
 	default:
-		if dollars < minCheckoutDollars || dollars > maxCheckoutDollars {
-			return errors.New("the amount is 5 to 1,000 dollars")
+		if !slices.Contains(linkAmounts, dollars) && (dollars < minCheckoutDollars || dollars > maxCheckoutDollars) {
+			return errors.New("the amount is 5, 10 or 25 to 1,000 dollars")
 		}
 	}
 
