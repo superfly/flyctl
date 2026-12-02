@@ -24,9 +24,9 @@ const clientSideID string = "6557a71bbffb5f134b84b15c"
 // it at a local server.
 var evalURL = "https://clientsdk.launchdarkly.com/sdk/evalx"
 
-// WireGuardTokenModeFlag is the boolean flag that, when on for a user, makes
-// the agent build that user's WireGuard tunnels through the token gateway
-// regardless of the local wire_guard_token_mode config.
+// WireGuardTokenModeFlag is the boolean flag that, when on for an
+// organization, makes the agent build that org's WireGuard tunnels through
+// the token gateway regardless of the local wire_guard_token_mode config.
 const WireGuardTokenModeFlag = "wireguard-token-mode"
 
 type Client struct {
@@ -106,14 +106,15 @@ func NewClient(ctx context.Context, userInfo UserInfo) (*Client, error) {
 	return ldClient, nil
 }
 
-// NewUserClient returns a client that evaluates flags for the user with the
-// given numeric id and no organization. Unlike NewClient it neither fetches
-// anything nor starts the background poller: callers Refresh it whenever
-// they want a current value, which suits long-lived processes like the agent
-// that re-evaluate at well-defined moments.
-func NewUserClient(userID int) *Client {
-	// a context with no organization id can't fail to build
-	ldContext, _ := newContext(UserInfo{UserID: userID})
+// NewOrgClient returns a client that evaluates flags for the organization
+// with the given numeric id, with the same context NewClient sends. Unlike
+// NewClient it neither fetches anything nor starts the background poller:
+// callers Refresh it whenever they want a current value, which suits
+// long-lived processes like the agent that re-evaluate at well-defined
+// moments.
+func NewOrgClient(orgID int) *Client {
+	// a context built from a formatted int can't fail to parse
+	ldContext, _ := newContext(UserInfo{OrganizationID: strconv.Itoa(orgID)})
 
 	return &Client{ldContext: ldContext}
 }
