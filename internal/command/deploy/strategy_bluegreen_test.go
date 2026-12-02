@@ -1,6 +1,7 @@
 package deploy
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net/http"
@@ -21,6 +22,20 @@ import (
 func TestNew(t *testing.T) {
 	strategy := BlueGreenStrategy(&machineDeployment{}, nil)
 	assert.False(t, strategy.isAborted())
+}
+
+func TestPrintBlueInspection(t *testing.T) {
+	strategy := newBlueGreenStrategy(&mockFlapsClient{}, 2)
+	strategy.appConfig.AppName = "test-app"
+	var out bytes.Buffer
+	strategy.io.ErrOut = &out
+
+	strategy.printBlueInspection()
+
+	assert.Contains(t, out.String(), "Blue machines may still need cleanup")
+	assert.Contains(t, out.String(), "fly machine status -a test-app 1")
+	assert.Contains(t, out.String(), "fly machine status -a test-app 2")
+	assert.NotContains(t, out.String(), "destroy")
 }
 
 func newBlueGreenStrategy(client flapsutil.FlapsClient, numberOfExistingMachines int) *blueGreen {
