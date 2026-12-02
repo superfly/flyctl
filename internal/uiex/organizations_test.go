@@ -40,6 +40,7 @@ func TestGetOrganizationRetryBoundary(t *testing.T) {
 				if tc.cancel {
 					cancel()
 				}
+
 				return nil, tc.err
 			})
 			_, err := client.GetOrganization(ctx, "demo")
