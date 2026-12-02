@@ -176,7 +176,24 @@ type server struct {
 	validatePeersNow chan struct{}
 	// pruneInvalidPeers is a test stub; nil selects wireguard.PruneInvalidPeers.
 	pruneInvalidPeers func(ctx context.Context) error
+
+	// lastReconnect is when each tunnel was last reconnected after a failed
+	// probe. Guarded by mu.
+	lastReconnect map[tunnelKey]time.Time
+	// probeLookup, connectTunnel and closeTunnel are test stubs; nil selects
+	// the real DNS lookup, connection and close.
+	probeLookup   func(ctx context.Context, tunnel *wg.Tunnel) error
+	connectTunnel func(ctx context.Context, state *wg.WireGuardState) (*wg.Tunnel, error)
+	closeTunnel   func(tunnel *wg.Tunnel) error
 }
+
+// tunnelReconnectGap is the least time between two reconnects of one tunnel,
+// so a command retried every few seconds doesn't churn it.
+const tunnelReconnectGap = 30 * time.Second
+
+// probeTimeout is how long one probe waits for an answer. A variable so
+// tests can shorten it.
+var probeTimeout = 5 * time.Second
 
 type terminateError struct{ error }
 
@@ -288,7 +305,7 @@ func (s *server) buildTunnel(ctx context.Context, org *fly.Organization, reestab
 		return
 	}
 
-	websocketsOnly := env.IsCI() || os.Getenv("WSWG") != "" || s.ConfigWebsockets
+	websocketsOnly := s.websocketsOnly()
 
 	var transport string
 	if s.tokenModeFor(ctx, client, sessionToks) {
@@ -544,30 +561,106 @@ func (s *server) probeTunnel(ctx context.Context, slug, network string) (err err
 
 	s.printf("probing %q ...", slug)
 
-	caller := ctx
-	ctx, cancel := context.WithTimeoutCause(ctx, 5*time.Second, fmt.Errorf("probing WireGuard tunnel: %w", context.DeadlineExceeded))
-	defer cancel()
-
-	var results []net.IP
-	switch results, err = tunnel.LookupAAAA(ctx, "_api.internal"); {
-	case err != nil:
+	err = s.probeOnce(ctx, tunnel)
+	if err != nil && !tunnel.Ephemeral() && ctx.Err() == nil {
 		// the peer may have been removed on web
-		if !tunnel.Ephemeral() && caller.Err() == nil {
-			s.requestPeerValidation()
-		}
+		s.requestPeerValidation()
 
+		// A tunnel can also stop answering while its peer is still valid.
+		// This agent outlives the commands that use it, so the dead tunnel
+		// would fail every one of them until the agent restarts. Reconnect
+		// with the same peer, which needs nothing from the API, and probe
+		// once more.
+		if fresh := s.reconnectTunnel(ctx, slug, network, tunnel); fresh != nil {
+			s.printf("reconnected the tunnel for %q, probing again ...", slug)
+			err = s.probeOnce(ctx, fresh)
+		}
+	}
+
+	if err != nil {
 		// anytime you change the error message here, you need to update https://github.com/superfly/flyctl/blob/df7529f6da985a662853ffc7003f57ee3c9d8e42/internal/build/imgsrc/docker.go#L370
 		if errors.Is(err, context.DeadlineExceeded) {
 			err = fmt.Errorf("timed out (%w)", err)
 		}
 		err = fmt.Errorf("Error contacting Fly.io API when probing %q: %w", slug, err)
-	case len(results) == 0:
-		s.printf("%q probed.", slug)
-	default:
-		s.printf("%q probed: %s", slug, results[0])
+
+		return
 	}
 
+	s.printf("%q probed.", slug)
+
 	return
+}
+
+// probeOnce looks up _api.internal through tunnel, giving up after
+// probeTimeout.
+func (s *server) probeOnce(ctx context.Context, tunnel *wg.Tunnel) error {
+	ctx, cancel := context.WithTimeoutCause(ctx, probeTimeout, fmt.Errorf("probing WireGuard tunnel: %w", context.DeadlineExceeded))
+	defer cancel()
+
+	if s.probeLookup != nil {
+		return s.probeLookup(ctx, tunnel)
+	}
+
+	_, err := tunnel.LookupAAAA(ctx, "_api.internal")
+
+	return err
+}
+
+// reconnectTunnel replaces stale, a tunnel that stopped answering, with a new
+// connection made from the same WireGuard state, and returns it. It returns
+// nil when it did not reconnect: the tunnel was already replaced or removed,
+// it was reconnected less than tunnelReconnectGap ago, or connecting failed.
+func (s *server) reconnectTunnel(ctx context.Context, slug, network string, stale *wg.Tunnel) *wg.Tunnel {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tk := tunnelKey{orgSlug: slug, networkName: network}
+	if s.tunnels[tk] != stale || stale.State == nil {
+		return nil
+	}
+
+	now := time.Now()
+	if last, ok := s.lastReconnect[tk]; ok && now.Sub(last) < tunnelReconnectGap {
+		return nil
+	}
+	if s.lastReconnect == nil {
+		s.lastReconnect = make(map[tunnelKey]time.Time)
+	}
+	s.lastReconnect[tk] = now
+
+	connect := s.connectTunnel
+	if connect == nil {
+		connect = wg.Connect
+		if s.websocketsOnly() {
+			connect = wg.ConnectWS
+		}
+	}
+
+	fresh, err := connect(ctx, stale.State)
+	if err != nil {
+		s.printf("failed reconnecting the tunnel for %s: %v", tk, err)
+
+		return nil
+	}
+
+	s.tunnels[tk] = fresh
+
+	closeTunnel := s.closeTunnel
+	if closeTunnel == nil {
+		closeTunnel = (*wg.Tunnel).Close
+	}
+	if err := closeTunnel(stale); err != nil {
+		s.printf("failed closing replaced tunnel: %v", err)
+	}
+
+	return fresh
+}
+
+// websocketsOnly reports whether tunnels carry WireGuard over websockets
+// rather than UDP.
+func (s *server) websocketsOnly() bool {
+	return env.IsCI() || os.Getenv("WSWG") != "" || s.ConfigWebsockets
 }
 
 func (s *server) validateTunnels() error {

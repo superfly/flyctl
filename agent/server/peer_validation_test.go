@@ -140,6 +140,10 @@ func TestFailedProbeAsksForPeerValidation(t *testing.T) {
 			// a tunnel with no device fails every lookup
 			tunnels:          map[tunnelKey]*wg.Tunnel{{orgSlug: "acme"}: heldTunnel("interactive-test", "fdaa::a")},
 			validatePeersNow: make(chan struct{}, 1),
+			// reconnecting doesn't help either
+			connectTunnel: func(context.Context, *wg.WireGuardState) (*wg.Tunnel, error) {
+				return nil, errors.New("gateway unreachable")
+			},
 		}
 	}
 	woken := func(s *server) bool {
