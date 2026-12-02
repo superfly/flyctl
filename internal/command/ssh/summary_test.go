@@ -18,15 +18,16 @@ import (
 
 func TestSelectMachineAfterListRateLimit(t *testing.T) {
 	for _, tc := range []struct {
-		name, message            string
-		selectFlag               bool
-		currentInstance          string
-		cached, staleNegative    bool
-		wantSummary, wantSuccess bool
+		name, message                 string
+		selectFlag                    bool
+		currentInstance, currentState string
+		cached, staleNegative         bool
+		wantSummary, wantSuccess      bool
 	}{
 		{name: "single-region response", message: "rate limited", currentInstance: "first", wantSummary: true, wantSuccess: true},
 		{name: "fanout response", message: "resource_exhausted: rate limit exceeded", currentInstance: "first", wantSummary: true, wantSuccess: true},
 		{name: "cached row is stopped", message: "rate limited", staleNegative: true, wantSummary: true},
+		{name: "stopped after summary", message: "rate limited", currentInstance: "first", currentState: "stopped", wantSummary: true},
 		{name: "replacement", message: "rate limited", currentInstance: "replacement", wantSummary: true},
 		{name: "unreachable host with cached config", message: "rate limited", currentInstance: "first", cached: true, wantSummary: true},
 		{name: "interactive picker", message: "rate limited", selectFlag: true},
@@ -52,6 +53,9 @@ func TestSelectMachineAfterListRateLimit(t *testing.T) {
 			other.Region = "ord"
 			current := row
 			current.InstanceID = tc.currentInstance
+			if tc.currentState != "" {
+				current.State = tc.currentState
+			}
 			if !tc.cached {
 				current.Config = &fly.MachineConfig{}
 				current.IncompleteConfig = nil
