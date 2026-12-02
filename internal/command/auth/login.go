@@ -11,9 +11,12 @@ import (
 	"github.com/superfly/flyctl/internal/command/auth/webauth"
 
 	fly "github.com/superfly/fly-go"
+	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/config"
+	"github.com/superfly/flyctl/internal/env"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flag/flagnames"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/state"
@@ -37,9 +40,9 @@ terminal. Browser login can't run in CI without a terminal; set
 ` + "`FLY_API_TOKEN`" + ` there instead. If ` + "`FLY_ACCESS_TOKEN`" + ` or ` + "`FLY_API_TOKEN`" + ` is
 set, fly keeps using it instead of the saved login, and warns you.
 
-Run by a coding agent, it checks the saved login first and stops if it
-still works, rather than waiting on a browser approval nobody asked for.
-Use ` + "`--force`" + ` to log in again anyway.`
+Run by a coding agent without a terminal, it checks the saved login first
+and, if it still works, says who is logged in and exits without logging in
+again. Use ` + "`--force`" + ` to log in again anyway.`
 		short = "Log in to Fly.io"
 	)
 
@@ -132,24 +135,35 @@ func runLogin(ctx context.Context) error {
 var detectOperator = func() string { return clientsignals.DetectOnce().Operator() }
 
 // stillLoggedInTimeout bounds the check, which must not hold up a login.
-const stillLoggedInTimeout = 10 * time.Second
+const stillLoggedInTimeout = 3 * time.Second
 
 // stillLoggedIn returns the user's email when a coding agent runs a browser
-// login while the saved login still works. Agents often log in again on
-// reflex, then wait out a browser approval nobody is there to give. It
-// returns "" whenever a login should go ahead: --force, a person running it,
-// a token in the environment (which the saved login can't override), or a
-// saved login that is missing, rejected or can't be checked.
+// login, without a terminal, while the saved login still works. Agents often
+// log in again on reflex, then wait out a browser approval nobody is there to
+// give. It returns "" whenever a login should go ahead, so nothing that
+// tells the user to run `fly auth login` can be answered with this:
+//   - --force, or a terminal (a person, perhaps in an IDE that looks like an agent)
+//   - a token from the environment or --access-token, which the saved login can't override
+//   - a saved login that is missing, a legacy (non-macaroon) token, or past the
+//     session age at which other commands ask for a new login
+//   - a token the API rejects, or a check that fails or times out
 func stillLoggedIn(ctx context.Context) string {
-	if flag.GetBool(ctx, "force") || detectOperator() != "agent" {
+	if flag.GetBool(ctx, "force") || iostreams.FromContext(ctx).IsStdinTTY() || detectOperator() != "agent" {
 		return ""
 	}
-	if os.Getenv(config.AccessTokenEnvKey) != "" || os.Getenv(config.APITokenEnvKey) != "" {
+	if env.First(config.AccessTokenEnvKey, config.APITokenEnvKey) != "" || flag.GetString(ctx, flagnames.AccessToken) != "" {
+		return ""
+	}
+
+	// The session age rule ensureLogin enforces, so an expired session can
+	// always be renewed here.
+	lastLogin := config.FromContext(ctx).LastLogin
+	if lastLogin.IsZero() || time.Since(lastLogin) > command.TokenTimeout {
 		return ""
 	}
 
 	token, err := config.ReadAccessToken(state.ConfigFile(ctx))
-	if err != nil || token == "" {
+	if err != nil || len(tokens.Parse(token).GetMacaroonTokens()) == 0 {
 		return ""
 	}
 

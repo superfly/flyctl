@@ -9,8 +9,10 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
@@ -18,6 +20,7 @@ import (
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/tokens"
 
+	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/logger"
@@ -94,20 +97,28 @@ func TestRunLoginWithCode(t *testing.T) {
 }
 
 func TestRunLoginByAgentWhileLoggedIn(t *testing.T) {
+	const works = "fm2_works" // a macaroon the fake API accepts
+
 	cases := []struct {
 		name      string
 		operator  string
-		saved     string // the saved login's token
+		saved     string        // the saved login's token
+		age       time.Duration // since the saved login; 0 means no timestamp
+		terminal  bool
 		force     bool
 		envToken  bool
 		wantLogin bool // a new browser login starts
 	}{
-		{name: "agent, saved login works", operator: "agent", saved: "good"},
-		{name: "agent, saved login rejected", operator: "agent", saved: "expired", wantLogin: true},
-		{name: "agent, no saved login", operator: "agent", wantLogin: true},
-		{name: "agent with --force", operator: "agent", saved: "good", force: true, wantLogin: true},
-		{name: "agent with a token in the environment", operator: "agent", saved: "good", envToken: true, wantLogin: true},
-		{name: "person", operator: "interactive", saved: "good", wantLogin: true},
+		{name: "agent, saved login works", operator: "agent", saved: works, age: time.Hour},
+		{name: "agent, saved login rejected", operator: "agent", saved: "fm2_rejected", age: time.Hour, wantLogin: true},
+		{name: "agent, no saved login", operator: "agent", age: time.Hour, wantLogin: true},
+		{name: "agent, legacy token", operator: "agent", saved: "works", age: time.Hour, wantLogin: true},
+		{name: "agent, session past its age", operator: "agent", saved: works, age: command.TokenTimeout + time.Hour, wantLogin: true},
+		{name: "agent, no login timestamp", operator: "agent", saved: works, wantLogin: true},
+		{name: "agent with --force", operator: "agent", saved: works, age: time.Hour, force: true, wantLogin: true},
+		{name: "agent with a token in the environment", operator: "agent", saved: works, age: time.Hour, envToken: true, wantLogin: true},
+		{name: "agent-like terminal (an IDE)", operator: "agent", saved: works, age: time.Hour, terminal: true, wantLogin: true},
+		{name: "person", operator: "interactive", saved: works, age: time.Hour, wantLogin: true},
 	}
 
 	for _, tc := range cases {
@@ -134,7 +145,7 @@ func TestRunLoginByAgentWhileLoggedIn(t *testing.T) {
 			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				switch r.URL.Path {
 				case "/graphql":
-					if r.Header.Get("Authorization") != "FlyV1 good" && r.Header.Get("Authorization") != "Bearer good" {
+					if !strings.HasSuffix(r.Header.Get("Authorization"), " "+works) {
 						w.WriteHeader(http.StatusUnauthorized)
 						fmt.Fprint(w, `{"errors":[{"message":"unauthorized"}]}`)
 						return
@@ -152,6 +163,10 @@ func TestRunLoginByAgentWhileLoggedIn(t *testing.T) {
 			fly.SetBaseURL(ts.URL)
 
 			ctx, stdout := loginTestContext(t, dir, ts.URL, "")
+			if tc.age != 0 {
+				config.FromContext(ctx).LastLogin = time.Now().Add(-tc.age)
+			}
+			iostreams.FromContext(ctx).SetStdinTTY(tc.terminal)
 			if tc.force {
 				require.NoError(t, flag.FromContext(ctx).Set("force", "true"))
 			}
