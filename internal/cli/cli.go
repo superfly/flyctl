@@ -160,15 +160,6 @@ func commandOutcome(err error) metrics.Outcome {
 	}
 }
 
-// setNeverPromptFromEnv turns prompts off when FLY_NO_PROMPT is truthy, for
-// callers such as coding agents that run flyctl under a pseudo-terminal that
-// nobody answers.
-func setNeverPromptFromEnv(io *iostreams.IOStreams) {
-	if env.IsTruthy("FLY_NO_PROMPT") {
-		io.SetNeverPrompt(true)
-	}
-}
-
 // isUnchangedError returns true if the error returned is an UNCHANGED GraphQL error.
 // Remove this once we're fully on Machines!
 func isUnchangedError(err error) bool {
@@ -225,6 +216,12 @@ func printError(io *iostreams.IOStreams, cs *iostreams.ColorScheme, cmd *cobra.C
 		fmt.Fprintln(io.ErrOut)
 	}
 
+	// nonInteractiveSuggestion already explains the agent case.
+	if note := agentPromptNote(); note != "" && isPromptError(err) && nonInteractiveSuggestion(cmd, err) == "" {
+		fmt.Fprintln(io.ErrOut, wrapKeepingCode(note, 80))
+		fmt.Fprintln(io.ErrOut)
+	}
+
 	if docURL := flyerr.GetErrorDocUrl(err); docURL != "" {
 		fmt.Fprintln(io.ErrOut, "View more information at ", docURL)
 		fmt.Fprintln(io.ErrOut)
@@ -253,8 +250,37 @@ func nonInteractiveSuggestion(cmd *cobra.Command, err error) string {
 		help = cmd.CommandPath() + " --help"
 	}
 
-	return wrapKeepingCode(fmt.Sprintf("This command needed an answer to a prompt, but it isn't running in a terminal or FLY_NO_PROMPT is set. "+
-		"Pass the value as an argument or flag instead (see `%s`). Most confirmations can be skipped with `--yes`.", help), 80)
+	msg := fmt.Sprintf("This command needed an answer to a prompt, but %s. "+
+		"Pass the value as an argument or flag instead (see `%s`). Most confirmations can be skipped with `--yes`.", promptsOffReason(), help)
+	if optOut := agentPromptOptOut(); optOut != "" {
+		msg += " " + optOut
+	}
+
+	return wrapKeepingCode(msg, 80)
+}
+
+// notInteractivePhrases are how commands that check for a terminal themselves,
+// rather than through internal/prompt, say they needed one.
+var notInteractivePhrases = []string{
+	"when not running interactively",
+	"for non-interactive sessions",
+}
+
+// isPromptError reports whether err came from a prompt that couldn't be shown,
+// or from a command that needed a terminal.
+func isPromptError(err error) bool {
+	if prompt.IsNonInteractive(err) {
+		return true
+	}
+
+	msg := err.Error()
+	for _, phrase := range notInteractivePhrases {
+		if strings.Contains(msg, phrase) {
+			return true
+		}
+	}
+
+	return false
 }
 
 func printGHAErrorAnnotation(cmd *cobra.Command, err error) {
