@@ -54,6 +54,7 @@ func TestRateLimitedStart(t *testing.T) {
 					require.NoError(t, err)
 				} else {
 					require.ErrorContains(t, err, tc.wantError)
+					require.NotContains(t, err.Error(), "retrying rate-limited start")
 				}
 			})
 		})

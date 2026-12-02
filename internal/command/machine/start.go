@@ -90,8 +90,9 @@ func runMachineStart(ctx context.Context) (err error) {
 		}
 		for _, machine := range leased {
 			err := startSelected(ctx, appName, machine, false)
-			if errors.Is(err, errStartRetryFailed) {
-				return err
+			var retryErr *startRetryError
+			if errors.As(err, &retryErr) {
+				return retryErr.Unwrap()
 			}
 			if machine.Version != "" && (refusedReplacementStart(err) || (wait && startRefusedWhileStopping(err))) {
 				pending = append(pending, pendingStart{machine, err})
@@ -149,7 +150,9 @@ func observeStoppingStart(ctx context.Context, appName string, original *fly.Mac
 	return startSelected(ctx, appName, current, true)
 }
 
-var errStartRetryFailed = errors.New("retrying rate-limited start")
+type startRetryError struct{ error }
+
+func (e *startRetryError) Unwrap() error { return e.error }
 
 func startSelected(ctx context.Context, appName string, machine *fly.Machine, confirmedStart bool) error {
 	var err error
@@ -169,7 +172,7 @@ func startSelected(ctx context.Context, appName string, machine *fly.Machine, co
 				}
 				confirmedStart, err = startIfStillIn(ctx, appName, machine, machine.State)
 				if err != nil {
-					return fmt.Errorf("%w: %w", errStartRetryFailed, err)
+					return &startRetryError{err}
 				}
 
 				return nil
