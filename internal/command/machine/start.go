@@ -149,13 +149,13 @@ func startSelected(ctx context.Context, appName string, machine *fly.Machine, co
 	if !confirmedStart {
 		if err = tracing.WorkflowPhase(ctx, "request_start", func(ctx context.Context) error {
 			err := Start(ctx, appName, machine)
-			created := startRefusedWhileCreated(err)
-			if machine.Version == "" || (!created && !startAlreadyInProgress(err)) {
+			buildPending := startRefusedDuringBuild(err)
+			if machine.Version == "" || (!buildPending && !startAlreadyInProgress(err)) {
 				return err
 			}
 
 			states := []string{fly.MachineStateStarted}
-			if created {
+			if buildPending {
 				states = append(states, fly.MachineStateStopped)
 			}
 			const timeout = time.Minute
@@ -167,7 +167,7 @@ func startSelected(ctx context.Context, appName string, machine *fly.Machine, co
 				return fmt.Errorf("waiting for machine %s to finish starting: %w", machine.ID, err)
 			}
 
-			if created {
+			if buildPending {
 				confirmedStart, err = startAfterCreation(waitCtx, appName, machine)
 				return err
 			}
@@ -298,7 +298,7 @@ func startRefusedWhileStopping(err error) bool {
 		strings.TrimPrefix(apiErr.Error(), "failed_precondition: ") == "unable to start machine from current state: 'stopping'"
 }
 
-func startRefusedWhileCreated(err error) bool {
+func startRefusedDuringBuild(err error) bool {
 	var apiErr *flaps.FlapsError
 	if !errors.As(err, &apiErr) || apiErr.ResponseStatusCode != http.StatusPreconditionFailed {
 		return false
