@@ -65,12 +65,12 @@ func runUpdate(ctx context.Context) (err error) {
 
 	id := flag.FirstArg(ctx)
 
-	response, err := gql.GetAddOn(ctx, client, id, redisProvider)
+	found, err := getRedis(ctx, client, id)
 	if err != nil {
 		return
 	}
 
-	addOn := response.AddOn
+	addOn := *found
 
 	// Check if current plan is a legacy plan
 	currentPlanIsLegacy := isLegacyPlan(addOn.AddOnPlan.DisplayName)
