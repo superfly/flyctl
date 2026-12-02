@@ -78,13 +78,18 @@ func runUpgrade(ctx context.Context) error {
 	}
 
 	if err := update.InstallWritable(); err != nil {
-		return fmt.Errorf("can't upgrade flyctl: %w\nIf you're a coding agent in a sandbox, ask the user to run `%s version upgrade` in their own terminal", err, buildinfo.Name())
+		return fmt.Errorf("can't upgrade flyctl: %w\nin a sandbox, such as a coding agent's, run `%s version upgrade` outside it (in your own terminal); otherwise make sure you own that directory, or reinstall flyctl", err, buildinfo.Name())
 	}
 
 	homebrew := update.IsUnderHomebrew()
 
 	if err = update.UpgradeInPlace(ctx, io, release.Prerelease, false); err != nil {
-		return fmt.Errorf("upgrading flyctl failed (see the output above): %w", err)
+		// Only the installer's own failure has printed anything.
+		if exitErr := (*exec.ExitError)(nil); errors.As(err, &exitErr) {
+			return fmt.Errorf("upgrading flyctl failed (see the output above): %w", err)
+		}
+
+		return err
 	}
 
 	err = printVersionUpgrade(ctx, buildinfo.Version(), homebrew)

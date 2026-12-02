@@ -448,11 +448,25 @@ func promptAndAutoUpdate(ctx context.Context) (context.Context, error) {
 
 	// The env.IsCI check is technically redundant (it should be done in update.Check), but
 	// it's nice to be extra cautious.
-	// Skip installs this process can't write to, such as a coding agent's
-	// sandbox: the upgrade would fail every time, and a severely outdated
-	// flyctl would refuse to run the command at all.
-	if cfg.AutoUpdate && !env.IsCI() && update.CanUpdateThisInstallation() && update.InstallWritable() == nil {
-		if versionInvalidMsg != "" || current.SignificantlyBehind(latest) {
+	if cfg.AutoUpdate && !env.IsCI() && update.CanUpdateThisInstallation() {
+		urgent := versionInvalidMsg != "" || current.SignificantlyBehind(latest)
+
+		// Skip installs this process can't write to, such as a coding
+		// agent's sandbox: the upgrade would fail every time, and failing an
+		// urgent one would stop the command from running at all. Only the
+		// branches below that upgrade need the check.
+		var writeErr error
+		if urgent || runtime.GOOS != "windows" {
+			writeErr = update.InstallWritable()
+		}
+
+		switch {
+		case writeErr != nil:
+			if urgent && !silent {
+				fmt.Fprintln(io.ErrOut, colorize.Yellow(fmt.Sprintf("Update available %s -> %s, but it can't be installed from here: %v", current, latestRel.Version, writeErr)))
+				fmt.Fprintln(io.ErrOut, colorize.Yellow(fmt.Sprintf("Run \"%s\" where flyctl's directory is writable. Proceeding with caution.", buildinfo.Name()+" version upgrade")))
+			}
+		case urgent:
 			if !silent {
 				fmt.Fprintln(io.ErrOut, colorize.Green(fmt.Sprintf("Automatically updating %s -> %s.", current, latestRel.Version)))
 			}
@@ -465,7 +479,7 @@ func promptAndAutoUpdate(ctx context.Context) (context.Context, error) {
 			err = update.Relaunch(ctx, silent)
 
 			return nil, fmt.Errorf("failed to relaunch after updating: %w", err)
-		} else if runtime.GOOS != "windows" {
+		case runtime.GOOS != "windows":
 			// Background auto-update has terrible UX on windows,
 			// with flickery powershell progress bars and UAC prompts.
 			// For Windows, we just prompt for updates, and only auto-update when severely outdated (the before-command update)

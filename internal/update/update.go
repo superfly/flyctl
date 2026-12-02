@@ -374,7 +374,14 @@ func CanUpdateThisInstallation() bool {
 // InstallWritable returns an error when this process can't write where an
 // upgrade would replace flyctl, as in the sandboxes coding agents often run
 // in. Upgrading there fails, so callers can say so, or skip it, up front.
+//
+// Homebrew installs are left to brew, which writes elsewhere (a new keg,
+// the prefix's links) and reports its own errors.
 func InstallWritable() error {
+	if IsUnderHomebrew() {
+		return nil
+	}
+
 	exe, err := os.Executable()
 	if err != nil {
 		return nil // can't tell; let the upgrade try
@@ -401,7 +408,12 @@ func writableDir(dir string) error {
 
 	name := f.Name()
 	f.Close()
-	os.Remove(name)
+
+	// Upgrading replaces files there too, so a probe that can't be removed
+	// means the upgrade would fail as well.
+	if err := os.Remove(name); err != nil {
+		return fmt.Errorf("this process can't remove files in %s, where upgrading replaces flyctl: %w", dir, err)
+	}
 
 	return nil
 }
