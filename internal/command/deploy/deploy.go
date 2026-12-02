@@ -28,6 +28,7 @@ import (
 	"github.com/superfly/flyctl/internal/machinelimit"
 	"github.com/superfly/flyctl/internal/metrics"
 	"github.com/superfly/flyctl/internal/render"
+	"github.com/superfly/flyctl/internal/requestauth"
 	"github.com/superfly/flyctl/internal/sentry"
 	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
@@ -203,11 +204,31 @@ type Command struct {
 
 func New() *Command {
 	const (
-		long = `Deploy Fly applications from source or an image using a local or remote builder.
+		long = `Build an image for an existing app, or use a prebuilt one, and roll it out
+to the app's Fly Machines. The app comes from --app, FLY_APP or the app
+field in fly.toml; pass a directory as the argument to deploy from there
+instead of the working directory. ` + "`fly deploy`" + ` doesn't create apps: use
+` + "`fly launch`" + ` for a new one. With no fly.toml, pass --app or set FLY_APP and
+the deploy uses the app's current deployed configuration.
 
-		To disable colorized output and show full Docker build output, set the environment variable NO_COLOR=1.
-	`
-		short = "Deploy Fly applications"
+The image comes from --image or the image setting in [build]; otherwise
+flyctl builds the source directory on a remote builder or with local Docker.
+--build-only stops after the build. If a release_command is configured, it
+runs first and a failure aborts the deploy. Machines are then updated with
+the [deploy] strategy, rolling by default.
+
+On an app's first deploy with services, flyctl allocates public IP
+addresses. If the services need a dedicated IPv4, which is billed, you're
+asked first; without a terminal none is allocated and the commands to add
+them are printed. You're also asked before replacing a Machine that has a
+volume when fly.toml has no [mounts] for its process group; pass --yes to
+skip that question, and without a terminal --yes is required. A [mounts]
+source that names a different volume than the Machine's stops the deploy,
+even with --yes.
+
+To disable colorized output and show full Docker build output, set the
+environment variable NO_COLOR=1.`
+		short = "Deploy an app"
 	)
 
 	cmd := &Command{}
@@ -222,6 +243,10 @@ func New() *Command {
 		CommonFlags,
 		flag.App(),
 		flag.AppConfig(),
+		flag.Bool{
+			Name:        "rollback",
+			Description: "Record a redeploy of a previous release image as a rollback (requires --image).",
+		},
 		// Not in CommonFlags because it's not relevant to a first deploy
 		flag.Bool{
 			Name:        "update-only",
@@ -272,7 +297,12 @@ func (cmd *Command) run(ctx context.Context) (err error) {
 	}()
 
 	ctx = tracing.WithDeployTrace(ctx)
-	ctx, span := tracing.CMDSpan(ctx, "cmd.deploy",
+	operation := "cmd.deploy"
+	rollback := flag.GetBool(ctx, "rollback")
+	if rollback {
+		operation = "cmd.deploy.rollback"
+	}
+	ctx, span := tracing.CMDSpan(ctx, operation,
 		trace.WithAttributes(attribute.Bool("deploy.build_only", flag.GetBuildOnly(ctx))),
 	)
 	defer span.End()
@@ -289,6 +319,11 @@ func (cmd *Command) run(ctx context.Context) (err error) {
 
 	if err := validation.ValidateCompressionLevelFlag(flag.GetInt(ctx, "compression-level")); err != nil {
 		return err
+	}
+
+	if rollback && (flag.GetString(ctx, "image") == "" || flag.GetBuildOnly(ctx) ||
+		flag.GetString(ctx, "from-manifest") != "" || flag.GetString(ctx, "export-manifest") != "") {
+		return fmt.Errorf("--rollback requires --image and a deployment")
 	}
 
 	var manifestPath = flag.GetString(ctx, "from-manifest")
@@ -346,6 +381,7 @@ func DeployWithConfig(ctx context.Context, appConfig *appconfig.Config, userID i
 		return err
 	}
 
+	ctx = requestauth.WithOrganizations(ctx, uint64(app.Organization.InternalNumericID))
 	recordDeployIdentity(ctx, app)
 
 	// Start the feature flag client, if we haven't already
@@ -360,9 +396,9 @@ func DeployWithConfig(ctx context.Context, appConfig *appconfig.Config, userID i
 		ctx = launchdarkly.NewContextWithClient(ctx, ffClient)
 	}
 
-	for env := range appConfig.Env {
-		if containsCommonSecretSubstring(env) {
-			warning := fmt.Sprintf("%s %s may be a potentially sensitive environment variable. Consider setting it as a secret, and removing it from the [env] section: https://fly.io/docs/apps/secrets/\n", aurora.Yellow("WARN"), env)
+	for env, value := range appConfig.Env {
+		if shouldWarnAboutEnv(env, value) {
+			warning := fmt.Sprintf("%s %s may be a potentially sensitive environment variable. Consider setting it as a secret, and removing it from the [env] section: https://docs.fly.io/apps/secrets\n", aurora.Yellow("WARN"), env)
 			fmt.Fprintln(io.ErrOut, warning)
 		}
 	}
@@ -374,15 +410,23 @@ func DeployWithConfig(ctx context.Context, appConfig *appconfig.Config, userID i
 	// Fetch an image ref or build from source to get the final image reference to deploy
 	dockerfileMaterializer := imgsrc.NewDockerfileMaterializer()
 	img, usedWireguard, err := determineImage(ctx, app, appConfig, usingWireguard, recreateBuilder, dockerfileMaterializer)
-	if err != nil {
+	if err != nil && ctx.Err() != nil {
+		// BuildKit's cancellation error may not wrap context.Canceled. Keep
+		// the CLI's cancellation exit behavior without attempting another build.
+		err = ctx.Err()
+	} else if err != nil {
 		noBuilder := strings.Contains(err.Error(), "Could not find App")
 		recreateBuilder = recreateBuilder || noBuilder
 		// Failing over to HTTPS only helps a build that went to its builder over
 		// WireGuard; any other build would just run again unchanged.
-		if noBuilder || (usedWireguard && httpFailover) {
+		if noBuilder || (usedWireguard && httpFailover && canFailOverToHTTPS(ctx, err)) {
 			span.SetAttributes(attribute.String("builder.failover_error", err.Error()))
 			span.AddEvent("using http failover")
+			wireguardErr := err
 			img, _, err = determineImage(ctx, app, appConfig, false, recreateBuilder, dockerfileMaterializer)
+			if !noBuilder {
+				err = httpsFailoverError(wireguardErr, err)
+			}
 		}
 	}
 	if cleanupErr := dockerfileMaterializer.Close(); cleanupErr != nil {
@@ -486,6 +530,24 @@ func DeployWithConfig(ctx context.Context, appConfig *appconfig.Config, userID i
 	machinelimit.Warn(ctx, app.Organization.Slug)
 
 	return err
+}
+
+// canFailOverToHTTPS reports whether building again over HTTPS could fix a
+// build that failed over WireGuard. It can't when the builder ran the build
+// and the build itself failed, or when the deploy was canceled.
+func canFailOverToHTTPS(ctx context.Context, err error) bool {
+	return ctx.Err() == nil && !imgsrc.IsBuildFailure(err)
+}
+
+// httpsFailoverError picks the error to report when a build failed over
+// WireGuard and again over HTTPS. Older org builders refuse BuildKit over
+// HTTPS, so on them the retry never started and says nothing about why the
+// build failed: report the WireGuard error first.
+func httpsFailoverError(wireguardErr, httpsErr error) error {
+	if !imgsrc.IsBuilderHTTPSUnsupported(httpsErr) {
+		return httpsErr
+	}
+	return fmt.Errorf("%w\nRetrying the build over HTTPS failed too: %v", wireguardErr, httpsErr)
 }
 
 func parseDurationFlag(ctx context.Context, flagName string) (*time.Duration, error) {
@@ -696,6 +758,13 @@ func deployToMachines(
 		DeployRetries:         deployRetries,
 		BuildID:               img.BuildID,
 		BuilderID:             img.BuilderID,
+	}
+
+	if flag.IsSpecified(ctx, "vm-cpus") {
+		args.OverrideCPUs = guest.CPUs
+	}
+	if flag.IsSpecified(ctx, "vm-memory") {
+		args.OverrideMemoryMB = guest.MemoryMB
 	}
 
 	var path = flag.GetString(ctx, "export-manifest")

@@ -62,12 +62,14 @@ import (
 	"github.com/superfly/flyctl/internal/command/settings"
 	"github.com/superfly/flyctl/internal/command/setup"
 	"github.com/superfly/flyctl/internal/command/skills"
+	"github.com/superfly/flyctl/internal/command/sprites"
 	"github.com/superfly/flyctl/internal/command/ssh"
 	"github.com/superfly/flyctl/internal/command/status"
 	"github.com/superfly/flyctl/internal/command/storage"
 	"github.com/superfly/flyctl/internal/command/suspend"
 	"github.com/superfly/flyctl/internal/command/synthetics"
 	"github.com/superfly/flyctl/internal/command/tokens"
+	tracecmd "github.com/superfly/flyctl/internal/command/trace"
 	"github.com/superfly/flyctl/internal/command/version"
 	"github.com/superfly/flyctl/internal/command/volumes"
 	"github.com/superfly/flyctl/internal/command/wireguard"
@@ -78,7 +80,22 @@ import (
 // New initializes and returns a reference to a new root command.
 func New() *cobra.Command {
 	const (
-		long  = `This is flyctl, the Fly.io command line interface.`
+		long = `flyctl (fly) is the command line interface for Fly.io: create, deploy and
+run apps, Machines, volumes, databases and the rest of your Fly.io resources.
+
+To get started, log in with ` + "`fly auth login`" + ` (or create an account with
+` + "`fly auth signup`" + `), then run ` + "`fly launch`" + ` in your project's directory to
+create an app and deploy it. Deploy later changes with ` + "`fly deploy`" + `.
+
+In CI and other places without a browser, set ` + "`FLY_API_TOKEN`" + ` to a token from
+` + "`fly tokens create deploy`" + `. An exported ` + "`FLY_ACCESS_TOKEN`" + ` takes
+precedence; if it's empty, ` + "`FLY_API_TOKEN`" + ` is ignored.
+
+Most commands that ask for confirmation take ` + "`--yes`" + ` to skip it, and many
+take ` + "`--json`" + ` for machine-readable output. Setting ` + "`FLY_NO_PROMPT=1`" + ` turns
+prompts off, even in a terminal: commands that need an answer fail, but some
+go ahead with their default instead, so pass the flags for choices that
+matter.`
 		short = "The Fly.io command line interface"
 	)
 
@@ -99,7 +116,7 @@ func New() *cobra.Command {
 	}
 
 	fs := root.PersistentFlags()
-	_ = fs.StringP(flagnames.AccessToken, "t", "", "Fly API Access Token")
+	_ = fs.StringP(flagnames.AccessToken, "t", "", "Fly.io API token to use, overriding FLY_ACCESS_TOKEN, FLY_API_TOKEN and the saved login")
 	_ = fs.BoolP(flagnames.Verbose, "", false, "Verbose output")
 	_ = fs.BoolP(flagnames.Debug, "", false, "Print additional logs and traces")
 
@@ -109,6 +126,7 @@ func New() *cobra.Command {
 		group(apps.New(), "deploy"),
 		group(machine.New(), "deploy"),
 		version.New(),
+		tracecmd.New(),
 		group(orgs.New(), "acl"),
 		group(auth.New(), "acl"),
 		group(platform.New(), "more_help"),
@@ -132,6 +150,7 @@ func New() *cobra.Command {
 		group(setup.New(), "more_help"),
 		group(skills.New(), "more_help"),
 		group(mpg.New(), "dbs_and_extensions"),
+		group(sprites.New(), "deploy"),
 		group(ips.New(), "configuring"),
 		group(secrets.New(), "configuring"),
 		group(ssh.New(), "upkeep"),
@@ -184,7 +203,7 @@ func New() *cobra.Command {
 	})
 	root.AddGroup(&cobra.Group{
 		ID:    "upkeep",
-		Title: "Monitoring & managing things",
+		Title: "Monitoring & operating apps",
 	})
 	root.AddGroup(&cobra.Group{
 		ID:    "dbs_and_extensions",
@@ -202,6 +221,21 @@ func New() *cobra.Command {
 	return root
 }
 
+// importantCommands are listed, with their summaries, when fly runs with no
+// arguments.
+var importantCommands = [][]string{
+	{"launch"},
+	{"status"},
+	{"deploy"},
+	{"logs"},
+	{"apps"},
+	{"machines"},
+}
+
+// importantCommandWidth is the column the summaries of importantCommands
+// start at, after a two-space indent.
+const importantCommandWidth = 16
+
 func run(ctx context.Context) error {
 	cmd := command.FromContext(ctx)
 
@@ -213,34 +247,25 @@ func run(ctx context.Context) error {
 	cmd.Println()
 
 	if !flyutil.ClientFromContext(ctx).Authenticated() {
-		msg := `It doesn't look like you're logged in. Try "fly auth signup" to create an account, or "fly auth login" to log in to an existing account.`
+		msg := `It doesn't look like you're logged in yet; see "To get started" above.`
 		cmd.Println(text.Wrap(msg, 80))
 		cmd.Println()
 	}
 
 	cmd.Println("Here's a few commands to get you started:")
 
-	importantCommands := [][]string{
-		{"launch"},
-		{"status"},
-		{"deploy"},
-		{"logs"},
-		{"apps"},
-		{"machines"},
-	}
-
 	for _, path := range importantCommands {
 		c, _, err := cmd.Traverse(path)
 		if err != nil {
 			panic(err)
 		}
-		cmd.Printf("  %s %s\n", tw.PadRight(c.CommandPath(), " ", 16), c.Short)
+		cmd.Printf("  %s %s\n", tw.PadRight(c.CommandPath(), " ", importantCommandWidth), c.Short)
 	}
 
 	cmd.Println()
 
 	cmd.Println("If you need help along the way:")
-	cmd.Println("  Use `fly docs` to open the Fly.io documentation, or visit https://fly.io/docs.")
+	cmd.Println("  Use `fly docs` to open the Fly.io documentation, or visit https://docs.fly.io/")
 	cmd.Println("  Use `fly <command> --help` for more information about a command.")
 	cmd.Println("  Visit https://community.fly.io to get help from the Fly.io community.")
 

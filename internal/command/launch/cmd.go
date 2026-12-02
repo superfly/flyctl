@@ -26,19 +26,59 @@ import (
 	"github.com/superfly/flyctl/internal/flag/validation"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyerr"
+	"github.com/superfly/flyctl/internal/logger"
 	"github.com/superfly/flyctl/internal/metrics"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/state"
 	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/iostreams"
+	"github.com/superfly/flyctl/terminal"
 	"go.opentelemetry.io/otel/attribute"
 )
 
 func New() (cmd *cobra.Command) {
 	const (
-		long  = `Create and configure a new app from source code or a Docker image.  Options passed after double dashes ("--") will be passed to the language specific scanner/dockerfile generator.`
-		short = `Create and configure a new app from source code or a Docker image`
+		long = `Create a new Fly app from the source code in the working directory (or
+--path), or from a prebuilt image given with --image, write its fly.toml,
+and deploy it. flyctl scans the source to detect the framework and builds a
+plan: app name, organization, region, Machine size, and any databases or
+storage the app needs. Arguments after ` + "`--`" + ` go to the framework's scanner.
+
+By default the name comes from --name, an existing fly.toml or the directory
+name, the organization is --org, FLY_ORG or your personal one, and the
+region is --region, the primary_region of a fly.toml you launch with, or the
+fastest one for you. If the plan includes Managed Postgres in another
+region, the app launches there instead. In a terminal you see the plan and
+can adjust it in the Fly.io web UI before anything is created; --yes skips
+that question, and without a terminal the plan is used as is.
+
+If the plan includes a new Managed Postgres cluster, which is billed
+monthly, you're asked to confirm it after the app is created. --yes, or
+running without a terminal, creates it without asking; pass --no-db to leave
+it out.
+
+--path sets the directory to scan and to write fly.toml in. An existing
+fly.toml is looked for only in the working directory (or at --config), so
+one in a different --path directory is overwritten without asking, and the
+image is still built from the working directory.
+
+If a fly.toml already exists, you're asked whether to launch with it; with
+--yes or without a terminal, pass --copy-config to use it or
+--copy-config=false to replace it. If an app you can access already has the
+name, you're asked whether to continue, since ` + "`fly deploy`" + ` deploys to an
+existing app; without a terminal that stops the launch. A name that's taken
+otherwise, or under --yes, gets a generated suffix.
+
+An app with no volume or database runs on two Machines (--ha) that stop when
+idle (--auto-stop). If the app keeps data in memory or in a local SQLite
+file, pass --ha=false --auto-stop=off for one Machine that stays on, or add
+a volume with --volume to keep the data across restarts.
+
+--no-deploy writes fly.toml without deploying, but the app and any planned
+databases are still created; --no-db, --no-redis and --no-object-storage
+skip those.`
+		short = `Create and configure a new app from source or a Docker image`
 	)
 
 	cmd = command.New("launch", short, long, run, command.RequireSession, command.LoadAppConfigIfPresent)
@@ -221,6 +261,30 @@ func getManifestArgument(ctx context.Context) (*LaunchManifest, error) {
 	return &manifest, nil
 }
 
+// launchUiAvailable reports whether a recoverable error can wait for the Launch
+// UI. --yes and plan steps never offer the UI, so deferring there would replace
+// the real error with "launch can not continue with errors present".
+func launchUiAvailable(ctx context.Context) bool {
+	return plan.GetPlanStep(ctx) == "" &&
+		!flag.GetYes(ctx) &&
+		!flag.GetBool(ctx, "manifest") &&
+		iostreams.FromContext(ctx).IsInteractive() &&
+		!env.IsCI()
+}
+
+func stdoutToStderr(ctx context.Context) (context.Context, func()) {
+	streams := *iostreams.FromContext(ctx)
+	streams.Out = streams.ErrOut
+
+	stdout, termLogger := os.Stdout, terminal.DefaultLogger
+	os.Stdout = os.Stderr
+	terminal.DefaultLogger = logger.New(os.Stderr, termLogger.Level(), true).AndLogToFile()
+
+	return iostreams.NewContext(ctx, &streams), func() {
+		os.Stdout, terminal.DefaultLogger = stdout, termLogger
+	}
+}
+
 func setupFromTemplate(ctx context.Context) (context.Context, *appconfig.Config, error) {
 	from := flag.GetString(ctx, "from")
 	if from == "" {
@@ -254,10 +318,7 @@ func setupFromTemplate(ctx context.Context) (context.Context, *appconfig.Config,
 
 	fmt.Printf("Launching from git repo %s\n", from)
 
-	cmd := exec.Command("git", "clone", "--recurse-submodules", from, into)
-	cmd.Stdin = os.Stdin
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
+	cmd := gitCloneCmd(iostreams.FromContext(ctx).CanPromptSubprocess(), from, into)
 	if err := cmd.Run(); err != nil {
 		return ctx, nil, err
 	}
@@ -308,16 +369,26 @@ func run(ctx context.Context) (err error) {
 	metrics.Started(ctx, "launch")
 
 	var state *launchState = nil
+	// Problems only the Launch UI can fix, while it hasn't fixed them. The
+	// user saw them listed; launch metrics record them with the error.
+	var unresolved *recoverableErrorBuilder
 
 	if !noCreateApp(ctx) {
 		defer func() {
 			if err != nil {
 				tracing.RecordError(ctx, span, err, "launch failed")
 				status.Error = err.Error()
+				if problems := unresolved.summary(); problems != "" {
+					status.Error += ": " + problems
+				}
 
 				if state != nil && state.sourceInfo != nil && state.sourceInfo.FailureCallback != nil {
 					err = state.sourceInfo.FailureCallback(err)
 				}
+			}
+
+			if renamed := state.reportTo(&status); renamed {
+				span.SetAttributes(attribute.String("app.name", status.AppName))
 			}
 
 			status.TraceID = span.SpanContext().TraceID().String()
@@ -386,11 +457,23 @@ func run(ctx context.Context) (err error) {
 			launchManifest.Plan.RegionCode = regionRequested
 		}
 
-		// Initialize PlanSource if nil (happens when loading from JSON because fields are unexported)
-		// This prevents nil pointer dereference in PlanSummary and other code that accesses PlanSource
-		if launchManifest.PlanSource == nil {
-			launchManifest.PlanSource = newDefaultPlanSource("from manifest")
+	}
+
+	if launchManifest != nil {
+		normalizeLoadedManifest(ctx, launchManifest)
+	}
+
+	if launchManifest != nil && launchManifest.Plan != nil {
+		if err := resolveManifestRegion(ctx, launchManifest.Plan); err != nil {
+			return err
 		}
+	}
+
+	if launchManifest == nil && flag.GetBool(ctx, "manifest") &&
+		flag.GetString(ctx, "manifest-path") == "" && !io.IsStdoutTTY() {
+		var restore func()
+		ctx, restore = stdoutToStderr(ctx)
+		defer restore()
 	}
 
 	// "--from" arg handling
@@ -400,8 +483,12 @@ func run(ctx context.Context) (err error) {
 		return err
 	}
 
+	if err := checkLaunchDir(ctx); err != nil {
+		return err
+	}
+
 	incompleteLaunchManifest := false
-	canEnterUi := !flag.GetBool(ctx, "manifest") && io.IsInteractive() && !env.IsCI()
+	canEnterUi := launchUiAvailable(ctx)
 
 	recoverableErrors := recoverableErrorBuilder{canEnterUi: canEnterUi}
 
@@ -553,6 +640,7 @@ func run(ctx context.Context) (err error) {
 
 		fmt.Fprintf(io.ErrOut, "\n%s\n%s\n", aurora.Reverse(aurora.Red("The following problems must be fixed in the Launch UI:")), errors)
 		incompleteLaunchManifest = true
+		unresolved = &recoverableErrors
 	}
 
 	editInUi := false
@@ -575,14 +663,15 @@ func run(ctx context.Context) (err error) {
 		if err != nil {
 			return err
 		}
+		// The plan may have reached the UI with a region placements rejected.
+		status.Region = state.Plan.RegionCode
+		unresolved = nil
 	} else if incompleteLaunchManifest {
 		// UI was required to reconcile launch issues, but user denied. Abort.
 		return errors.New("launch can not continue with errors present")
 	}
 
 	err = state.Launch(ctx)
-	status.AppID = state.appID
-	status.OrgID = state.orgID
 	if err != nil {
 		return err
 	}
@@ -680,19 +769,38 @@ func validatePostgresFlags(ctx context.Context) error {
 
 // checkBillingStatus stops a launch into an organization that needs a payment
 // method before it can run Machines, and displays appropriate messaging.
-// Without canPrompt it only returns an error naming the billing page.
+// Without canPrompt it returns payment errors without opening a browser.
+// Overdue billing is advisory here: the API owns enforcement and exemptions.
 func checkBillingStatus(ctx context.Context, org *uiex.Organization, canPrompt bool) error {
+	return checkBillingStatusWithConfirm(ctx, org, canPrompt, prompt.Confirm)
+}
+
+func checkBillingStatusWithConfirm(ctx context.Context, org *uiex.Organization, canPrompt bool, confirm func(context.Context, string) (bool, error)) error {
 	billingURL := fmt.Sprintf("https://fly.io/dashboard/%s/billing", org.Slug)
 	needsPaymentMethod := org.BillingStatus == uiex.BillingStatusSourceRequired || org.BillingStatus == uiex.BillingStatusTrialEnded
 
-	if !canPrompt {
-		if needsPaymentMethod {
-			return flyerr.GenericErr{
-				Err:     fmt.Sprintf("organization %s needs a payment method to launch apps", org.Slug),
-				Suggest: fmt.Sprintf("Add one at %s, then run 'fly launch' again.", billingURL),
-			}
-		}
+	paymentError := flyerr.GenericErr{
+		Err:     fmt.Sprintf("organization %s needs a payment method to launch apps", org.Slug),
+		Suggest: fmt.Sprintf("Add one at %s, then run 'fly launch' again.", billingURL),
+	}
+	if org.BillingStatus == uiex.BillingStatusTrialEnded {
+		paymentError.Err = fmt.Sprintf("the trial for organization %s has ended; a payment method is required to launch apps", org.Slug)
+	}
 
+	if !canPrompt && needsPaymentMethod {
+		return paymentError
+	}
+
+	// These statuses do not by themselves mean a launch must fail. Report the
+	// billing issue without overriding the API's decision to allow an operation.
+	if org.BillingStatus == uiex.BillingStatusPastDue || org.BillingStatus == uiex.BillingStatusDelinquent {
+		fmt.Fprintf(iostreams.FromContext(ctx).ErrOut,
+			"Warning: organization %s has overdue invoices. Review billing and pay any outstanding invoices at %s/invoices. Some billable operations may be blocked until billing is resolved.\n",
+			org.Slug, billingURL)
+		return nil
+	}
+
+	if !canPrompt {
 		return nil
 	}
 
@@ -705,11 +813,17 @@ func checkBillingStatus(ctx context.Context, org *uiex.Organization, canPrompt b
 		fmt.Fprintf(io.Out, "%s\n\n", colorize.Purple("✓ Your free trial has you covered - ship it! ✨"))
 
 	case uiex.BillingStatusSourceRequired, uiex.BillingStatusTrialEnded:
-		// User needs to add a payment method
-		fmt.Fprintf(io.Out, "%s\n", colorize.Yellow("! You'll need to add a payment method in order to proceed."))
+		// User needs to add a payment method. The returned error carries the
+		// full reason and the billing URL, so keep this line short rather than
+		// printing the same sentence twice.
+		promptReason := "! You'll need to add a payment method in order to proceed."
+		if org.BillingStatus == uiex.BillingStatusTrialEnded {
+			promptReason = "! Your free trial has ended. You'll need to add a payment method in order to proceed."
+		}
+		fmt.Fprintf(io.Out, "%s\n", colorize.Yellow(promptReason))
 		fmt.Fprintln(io.Out)
 
-		addPayment, err := prompt.Confirm(ctx, "Would you like to do this now?")
+		addPayment, err := confirm(ctx, "Would you like to do this now?")
 		if err != nil {
 			return err
 		}
@@ -718,8 +832,6 @@ func checkBillingStatus(ctx context.Context, org *uiex.Organization, canPrompt b
 			// Open billing dashboard URL
 			fmt.Fprintln(io.Out)
 			fmt.Fprintf(io.Out, "Opening billing dashboard: %s\n", colorize.Bold(billingURL))
-			fmt.Fprintln(io.Out)
-			fmt.Fprintf(io.Out, "After adding a payment method, please run %s again.\n", colorize.Purple("'fly launch'"))
 
 			// Try to open the URL in the browser
 			if err := openBrowser(billingURL); err != nil {
@@ -727,11 +839,10 @@ func checkBillingStatus(ctx context.Context, org *uiex.Organization, canPrompt b
 			}
 		}
 
-		return errors.New("payment method required to continue")
+		return paymentError
 
-	case uiex.BillingStatusCurrent, uiex.BillingStatusPastDue, uiex.BillingStatusDelinquent:
-		// User has a payment method configured - say nothing per requirements
-		// Just continue silently
+	case uiex.BillingStatusCurrent:
+		// Billing is current; continue silently.
 
 	default:
 		// Unknown billing status - log but don't block
@@ -761,4 +872,24 @@ func openBrowser(url string) error {
 	}
 
 	return cmd.Start()
+}
+
+// gitCloneCmd builds the `git clone` for `fly launch --from`. When flyctl
+// can't prompt, git is told not to either: it asks for credentials on
+// /dev/tty, not stdin, so an agent or CI job that has a terminal but no one
+// at it would otherwise hang on a private repo. A GIT_TERMINAL_PROMPT the
+// caller set themselves is left alone.
+func gitCloneCmd(interactive bool, from, into string) *exec.Cmd {
+	cmd := exec.Command("git", "clone", "--recurse-submodules", from, into)
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = os.Stdout
+	cmd.Stderr = os.Stderr
+
+	if !interactive {
+		if _, set := os.LookupEnv("GIT_TERMINAL_PROMPT"); !set {
+			cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
+		}
+	}
+
+	return cmd
 }

@@ -9,6 +9,14 @@ type PlanDetails struct {
 }
 
 var MPGPlans = map[string]PlanDetails{
+	// The API offers dev-256 only to organizations with its feature flag,
+	// and turns it down for the others.
+	"dev-256": {
+		Name:       "Developer",
+		CPU:        "Shared x 1",
+		Memory:     "256 MB",
+		PricePerMo: 4,
+	},
 	"basic": {
 		Name:       "Basic",
 		CPU:        "Shared x 2",
@@ -30,7 +38,7 @@ var MPGPlans = map[string]PlanDetails{
 	"scale": {
 		Name:       "Scale",
 		CPU:        "Performance x 4",
-		Memory:     "33 GB",
+		Memory:     "32 GB",
 		PricePerMo: 962,
 	},
 	"Performance": {

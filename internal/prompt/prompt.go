@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -16,8 +17,11 @@ import (
 	"github.com/samber/lo"
 
 	fly "github.com/superfly/fly-go"
+	"github.com/superfly/flyctl/internal/cmdutil"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flag/flagctx"
+	"github.com/superfly/flyctl/internal/flag/flagnames"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/future"
 	"github.com/superfly/flyctl/internal/sort"
@@ -32,7 +36,7 @@ type RegionParams struct {
 }
 
 func String(ctx context.Context, dst *string, msg, def string, required bool) error {
-	opt, err := newSurveyIO(ctx)
+	opt, err := newSurveyIO(ctx, msg)
 	if err != nil {
 		return err
 	}
@@ -51,7 +55,7 @@ func String(ctx context.Context, dst *string, msg, def string, required bool) er
 }
 
 func StringWithHelp(ctx context.Context, dst *string, msg, def, help string, required bool) error {
-	opt, err := newSurveyIO(ctx)
+	opt, err := newSurveyIO(ctx, msg)
 	if err != nil {
 		return err
 	}
@@ -71,7 +75,7 @@ func StringWithHelp(ctx context.Context, dst *string, msg, def, help string, req
 }
 
 func Int(ctx context.Context, dst *int, msg string, def int, required bool) error {
-	opt, err := newSurveyIO(ctx)
+	opt, err := newSurveyIO(ctx, msg)
 	if err != nil {
 		return err
 	}
@@ -99,7 +103,7 @@ func Int(ctx context.Context, dst *int, msg string, def int, required bool) erro
 }
 
 func Password(ctx context.Context, dst *string, msg string, required bool) error {
-	opt, err := newSurveyIO(ctx)
+	opt, err := newSurveyIO(ctx, msg)
 	if err != nil {
 		return err
 	}
@@ -117,7 +121,7 @@ func Password(ctx context.Context, dst *string, msg string, required bool) error
 }
 
 func MultiSelect(ctx context.Context, indices *[]int, msg string, def []int, options ...string) error {
-	opt, err := newSurveyIO(ctx)
+	opt, err := newSurveyIO(ctx, msg)
 	if err != nil {
 		return err
 	}
@@ -133,7 +137,7 @@ func MultiSelect(ctx context.Context, indices *[]int, msg string, def []int, opt
 }
 
 func Select(ctx context.Context, index *int, msg, def string, options ...string) error {
-	opt, err := newSurveyIO(ctx)
+	opt, err := newSurveyIO(ctx, msg)
 	if err != nil {
 		return err
 	}
@@ -157,7 +161,7 @@ func Confirmf(ctx context.Context, format string, a ...any) (bool, error) {
 
 func Confirm(ctx context.Context, message string) (confirm bool, err error) {
 	var opt survey.AskOpt
-	if opt, err = newSurveyIO(ctx); err != nil {
+	if opt, err = newSurveyIO(ctx, message); err != nil {
 		return
 	}
 
@@ -172,7 +176,7 @@ func Confirm(ctx context.Context, message string) (confirm bool, err error) {
 
 func ConfirmYes(ctx context.Context, message string) (confirm bool, err error) {
 	var opt survey.AskOpt
-	if opt, err = newSurveyIO(ctx); err != nil {
+	if opt, err = newSurveyIO(ctx, message); err != nil {
 		return
 	}
 
@@ -188,7 +192,7 @@ func ConfirmYes(ctx context.Context, message string) (confirm bool, err error) {
 
 func ConfirmOverwrite(ctx context.Context, filename string) (confirm bool, err error) {
 	var opt survey.AskOpt
-	if opt, err = newSurveyIO(ctx); err != nil {
+	if opt, err = newSurveyIO(ctx, fmt.Sprintf(`Overwrite "%s"?`, filename)); err != nil {
 		return
 	}
 
@@ -220,20 +224,36 @@ func isInteractive(ctx context.Context) bool {
 	return io.IsInteractive()
 }
 
-func newSurveyIO(ctx context.Context) (survey.AskOpt, error) {
+// cantAsk is the error a prompt returns when there's no one to answer it. It
+// quotes the question, so the caller can tell which flag or argument would
+// have answered it, and still matches ErrNonInteractive.
+func cantAsk(msg string) error {
+	msg = strings.TrimSpace(cmdutil.StripANSI(msg))
+	// Some prompts are a paragraph; the first line is enough to identify one.
+	if first, _, more := strings.Cut(msg, "\n"); more {
+		msg = strings.TrimSpace(first) + " ..."
+	}
+	if msg == "" {
+		return NonInteractiveError("can't prompt for input when not running interactively; check --help for a flag or argument that supplies it")
+	}
+
+	return NonInteractiveError("can't ask \"" + msg + "\" when not running interactively; check --help for a flag or argument that answers it")
+}
+
+func newSurveyIO(ctx context.Context, msg string) (survey.AskOpt, error) {
 	io := iostreams.FromContext(ctx)
 	if !io.IsInteractive() {
-		return nil, ErrNonInteractive
+		return nil, cantAsk(msg)
 	}
 
 	in, ok := io.In.(terminal.FileReader)
 	if !ok {
-		return nil, ErrNonInteractive
+		return nil, cantAsk(msg)
 	}
 
 	out, ok := io.Out.(terminal.FileWriter)
 	if !ok {
-		return nil, ErrNonInteractive
+		return nil, cantAsk(msg)
 	}
 
 	surveyCore.TemplateFuncsWithColor["color"] = func(style string) string {
@@ -248,7 +268,24 @@ func newSurveyIO(ctx context.Context) (survey.AskOpt, error) {
 	return survey.WithStdio(in, out, io.ErrOut), nil
 }
 
-var errOrgSlugRequired = NonInteractiveError("org slug must be specified when not running interactively")
+// orgRequired is the error Org returns when it can't ask which organization
+// to use. Not every command that calls Org registers --org, but config reads
+// FLY_ORG for all of them.
+func orgRequired(ctx context.Context) error {
+	if HasFlag(ctx, flagnames.Org) {
+		return NonInteractiveError("an organization must be specified when not running interactively: pass --org <slug> or set FLY_ORG (fly orgs list shows slugs)")
+	}
+
+	return NonInteractiveError("an organization must be specified when not running interactively: set FLY_ORG to its slug (fly orgs list shows slugs)")
+}
+
+// HasFlag reports whether the running command registers the named flag. It is
+// false, rather than a panic, when ctx carries no flags.
+func HasFlag(ctx context.Context, name string) bool {
+	flags, ok := flagctx.Lookup(ctx)
+
+	return ok && flags.Lookup(name) != nil
+}
 
 // Org returns the Organization the user has passed in via flag or prompts the
 // user for one.
@@ -283,7 +320,7 @@ func Org(ctx context.Context) (*uiex.Organization, error) {
 		case err == nil:
 			return org, nil
 		case IsNonInteractive(err):
-			return nil, errOrgSlugRequired
+			return nil, orgRequired(ctx)
 		default:
 			return nil, err
 		}
@@ -308,10 +345,25 @@ func SelectOrg(ctx context.Context, orgs []uiex.Organization) (org *uiex.Organiz
 	return
 }
 
-var (
-	errRegionCodeRequired  = NonInteractiveError("region code must be specified when not running interactively")
-	errRegionCodesRequired = NonInteractiveError("regions codes must be specified in a comma-separated when not running interactively")
-)
+// regionRequired is the error Region returns when it can't ask which region
+// to use.
+func regionRequired(ctx context.Context) error {
+	if HasFlag(ctx, "region") {
+		return NonInteractiveError("a region must be specified when not running interactively: pass --region <code> (fly platform regions shows codes)")
+	}
+
+	return NonInteractiveError("a region must be specified when not running interactively (fly platform regions shows codes)")
+}
+
+// regionsRequired is the error MultiRegion returns when it can't ask which
+// regions to use.
+func regionsRequired(ctx context.Context, flagName string) error {
+	if flagName != "" && HasFlag(ctx, flagName) {
+		return NonInteractiveError(fmt.Sprintf("regions must be specified when not running interactively: pass --%s with a comma-separated list of region codes (fly platform regions shows codes)", flagName))
+	}
+
+	return NonInteractiveError("regions must be specified as a comma-separated list of region codes when not running interactively (fly platform regions shows codes)")
+}
 
 type RegionInfo struct {
 	Regions       []fly.Region
@@ -409,11 +461,31 @@ func MultiRegion(ctx context.Context, msg string, splitPaid bool, currentRegions
 
 	switch {
 	case regionsList != "":
+		for i, code := range regionCodes {
+			regionCodes[i] = strings.ToLower(strings.TrimSpace(code))
+		}
+		regionCodes = lo.Compact(regionCodes)
 
-		regions = lo.Filter(regions, func(region fly.Region, _ int) bool {
-			return lo.ContainsBy(regionCodes, func(regionCode string) bool {
-				return regionCode == region.Code
-			})
+		regionInfo, err := PlatformRegions(ctx).Get()
+		if err != nil {
+			return nil, err
+		}
+		// Check against the same regions the result is filtered from, so no
+		// requested code is dropped silently. Callers such as fly redis update
+		// replace the current set with the result, so a dropped code can remove
+		// replicas.
+		selectable := append(slices.Clone(regions), paidOnly...)
+		for _, code := range regionCodes {
+			switch {
+			case !lo.ContainsBy(regionInfo.Regions, func(region fly.Region) bool { return region.Code == code }):
+				return nil, fmt.Errorf("region %s not found", code)
+			case !lo.ContainsBy(selectable, func(region fly.Region) bool { return region.Code == code }):
+				return nil, fmt.Errorf("region %s can't be used for --%s", code, flagName)
+			}
+		}
+
+		regions = lo.Filter(selectable, func(region fly.Region, _ int) bool {
+			return lo.Contains(regionCodes, region.Code)
 		})
 
 		return &regions, nil
@@ -423,7 +495,7 @@ func MultiRegion(ctx context.Context, msg string, splitPaid bool, currentRegions
 		case err == nil:
 			return &regions, nil
 		case IsNonInteractive(err):
-			return nil, errRegionCodesRequired
+			return nil, regionsRequired(ctx, flagName)
 		default:
 			return nil, err
 		}
@@ -483,7 +555,7 @@ func Region(ctx context.Context, splitPaid bool, params RegionParams) (*fly.Regi
 		case err == nil:
 			return region, nil
 		case IsNonInteractive(err):
-			return nil, errRegionCodeRequired
+			return nil, regionRequired(ctx)
 		default:
 			return nil, err
 		}
@@ -589,9 +661,26 @@ func SelectAppName(ctx context.Context) (name string, err error) {
 	return SelectAppNameWithMsg(ctx, msg)
 }
 
+// nameRequired is the error SelectAppName returns when it can't ask for a
+// name. It names only the flags the running command registers.
+func nameRequired(ctx context.Context) error {
+	var ways []string
+	if HasFlag(ctx, "name") {
+		ways = append(ways, "pass --name <name>")
+	}
+	if HasFlag(ctx, "generate-name") {
+		ways = append(ways, "pass --generate-name to have one made up")
+	}
+	if len(ways) == 0 {
+		return NonInteractiveError("a name must be specified when not running interactively")
+	}
+
+	return NonInteractiveError("a name must be specified when not running interactively: " + strings.Join(ways, ", or "))
+}
+
 func SelectAppNameWithMsg(ctx context.Context, msg string) (name string, err error) {
 	if err = String(ctx, &name, msg, "", false); IsNonInteractive(err) {
-		err = NonInteractiveError("name argument or flag must be specified when not running interactively")
+		err = nameRequired(ctx)
 	}
 
 	return

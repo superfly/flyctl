@@ -18,7 +18,10 @@ import (
 
 func newList() *cobra.Command {
 	const (
-		long  = `Lists the IP addresses allocated to the application`
+		long = `List the public, private (Flycast) and egress IP addresses allocated to the
+app from ` + "`--app`" + `, ` + "`FLY_APP`" + ` or fly.toml, with each address's type and
+region. For the private addresses of individual Machines, use
+` + "`fly ips private`" + `.`
 		short = `List allocated IP addresses`
 	)
 
@@ -58,7 +61,7 @@ func runIPAddressesList(ctx context.Context) error {
 
 	renderListTable(ctx, appName, ipAddresses)
 	SanityCheckAppScopedEgressIps(ctx, nil, egressIPAddressesByRegion(res.IPs), nil, "")
-	fmt.Println("Learn more about Fly.io public, private, shared and dedicated IP addresses in our docs: https://fly.io/docs/networking/services/")
+	fmt.Println("Learn more about Fly.io public, private, shared and dedicated IP addresses in our docs: https://docs.fly.io/networking/services")
 
 	return nil
 }

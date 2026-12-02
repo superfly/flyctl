@@ -14,6 +14,7 @@ import (
 	"github.com/superfly/flyctl/internal/appsecrets"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/haikunator"
+	"github.com/superfly/flyctl/internal/requestauth"
 	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/internal/uiexutil"
@@ -22,6 +23,7 @@ import (
 )
 
 type Provisioner struct {
+	orgID                 uint64
 	orgSlug               string
 	orgTrial              bool
 	orgPaidPlan           bool
@@ -33,6 +35,7 @@ type Provisioner struct {
 
 func NewProvisionerUiexOrg(org *uiex.Organization) *Provisioner {
 	return &Provisioner{
+		orgID:                 org.InternalNumericID,
 		orgSlug:               org.Slug,
 		orgTrial:              org.BillingStatus == uiex.BillingStatusTrialActive,
 		orgPaidPlan:           org.PaidPlan,
@@ -43,6 +46,7 @@ func NewProvisionerUiexOrg(org *uiex.Organization) *Provisioner {
 
 func NewBuildkitProvisioner(org *uiex.Organization, addr, image string) *Provisioner {
 	return &Provisioner{
+		orgID:                 org.InternalNumericID,
 		orgSlug:               org.Slug,
 		orgPaidPlan:           org.PaidPlan,
 		orgRemoteBuilderImage: org.RemoteBuilderImage,
@@ -75,7 +79,7 @@ func (p *Provisioner) image() string {
 func (p *Provisioner) GetRemoteBuilderApp(ctx context.Context) (*flaps.App, error) {
 	flapsClient := flapsutil.ClientFromContext(ctx)
 
-	apps, err := flapsClient.ListApps(ctx, flaps.ListAppsRequest{
+	apps, err := flapsClient.ListApps(requestauth.WithOrganizations(ctx, p.orgID), flaps.ListAppsRequest{
 		OrgSlug: p.orgSlug,
 		AppRole: appRoleRemoteBuilder,
 	})
@@ -91,6 +95,7 @@ func (p *Provisioner) GetRemoteBuilderApp(ctx context.Context) (*flaps.App, erro
 }
 
 func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, recreateBuilder bool) (*fly.Machine, *flaps.App, error) {
+	ctx = requestauth.WithOrganizations(ctx, p.orgID)
 	ctx, span := tracing.GetTracer().Start(ctx, "ensure_builder")
 	defer span.End()
 
@@ -361,6 +366,7 @@ func validateBuilderMachines(ctx context.Context, flapsClient flapsutil.FlapsCli
 }
 
 func (p *Provisioner) createBuilder(ctx context.Context, region, builderName string) (app *flaps.App, mach *fly.Machine, retErr error) {
+	ctx = requestauth.WithOrganizations(ctx, p.orgID)
 	buildkit := p.UseBuildkit()
 
 	ctx, span := tracing.GetTracer().Start(ctx, "create_builder")
@@ -455,12 +461,9 @@ func (p *Provisioner) createBuilder(ctx context.Context, region, builderName str
 					},
 					{
 						Port:     new(443),
-						Handlers: []string{"http", "tls"},
+						Handlers: []string{"tls"},
 						TLSOptions: &fly.TLSOptions{
-							ALPN: []string{"h2"},
-						},
-						HTTPOptions: &fly.HTTPOptions{
-							H2Backend: new(true),
+							ALPN: []string{"http/1.1"},
 						},
 					},
 				},
@@ -584,6 +587,11 @@ func startOrRestartBuilderMachine(ctx context.Context, appName string, builderMa
 
 	var err error
 	switch builderMachine.State {
+	case "starting":
+		// The builder is already booting. Join the readiness wait below.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Minute)
+		defer cancel()
 	case "stopping":
 		// Another caller may finish the stop and start the builder before we
 		// observe it. Start is idempotent for a started Machine.
@@ -606,9 +614,6 @@ func startOrRestartBuilderMachine(ctx context.Context, appName string, builderMa
 			var flapsErr *flaps.FlapsError
 			if errors.As(err, &flapsErr) {
 				message := err.Error()
-				if flapsErr.ResponseStatusCode == http.StatusConflict && strings.Contains(message, "machine still attempting to start") {
-					return nil, nil // Join the other caller's start in the readiness wait below.
-				}
 				if flapsErr.ResponseStatusCode == http.StatusPreconditionFailed &&
 					(strings.Contains(message, "machine still stopping, refusing to start") ||
 						strings.Contains(message, "machine still active, refusing to start") ||
@@ -626,6 +631,13 @@ func startOrRestartBuilderMachine(ctx context.Context, appName string, builderMa
 			ID: builderMachine.ID,
 		}, "")
 	}
+	if err != nil && (builderMachine.State == "stopped" || builderMachine.State == "stopping") {
+		var apiErr *flaps.FlapsError
+		if errors.As(err, &apiErr) && apiErr.ResponseStatusCode == http.StatusConflict &&
+			strings.TrimPrefix(apiErr.Error(), "aborted: ") == "machine still attempting to start" {
+			err = nil // A start is already in progress. Wait for readiness below.
+		}
+	}
 	if err != nil {
 		if strings.Contains(err.Error(), "could not reserve resource for machine") ||
 			strings.Contains(err.Error(), "deploys to this host are temporarily disabled") {
@@ -642,7 +654,7 @@ func startOrRestartBuilderMachine(ctx context.Context, appName string, builderMa
 	if err := flapsClient.Wait(ctx, appName, builderMachine.ID, flaps.WithWaitStates("started"), flaps.WithWaitTimeout(time.Second*180)); err != nil {
 		tracing.RecordError(ctx, span, err, "error waiting for builder machine to start")
 
-		return fmt.Errorf("waiting for builder machine %s to start after restart: %w", builderMachine.ID, err)
+		return fmt.Errorf("waiting for builder machine %s to start: %w", builderMachine.ID, err)
 	}
 
 	return nil

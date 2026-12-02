@@ -14,8 +14,8 @@ import (
 
 func New() (cmd *cobra.Command) {
 	const (
-		long = `View Fly documentation on the Fly.io website. This command will open a
-browser to view the content.
+		long = `Open the Fly.io documentation at https://docs.fly.io/ in your default
+web browser. Takes no arguments.
 `
 		short = "View Fly documentation"
 	)
@@ -28,7 +28,7 @@ browser to view the content.
 }
 
 func run(ctx context.Context) error {
-	const url = "https://fly.io/docs/"
+	const url = "https://docs.fly.io/"
 
 	out := iostreams.FromContext(ctx).ErrOut
 	fmt.Fprintf(out, "opening %s ...\n", url)

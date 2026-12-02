@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -33,7 +35,7 @@ func pendingLoginPath(ctx context.Context) string {
 
 // lockPendingLogin serializes changes to the pending login across flyctl
 // processes, so removing one login can't delete a newer one saved meanwhile.
-// Readers need no lock: the file is replaced atomically.
+// Readers take the shared lock because Windows cannot always replace an open file.
 func lockPendingLogin(path string) (filemu.UnlockFunc, error) {
 	return filemu.Lock(context.Background(), path+".lock")
 }
@@ -59,9 +61,26 @@ func savePendingLogin(path string, p pendingLogin) error {
 // loadPendingLogin reads the pending login at path. The error wraps
 // os.ErrNotExist when there is none.
 func loadPendingLogin(path string) (pendingLogin, error) {
+	unlock, err := filemu.RLock(context.Background(), path+".lock")
+	if err != nil {
+		return pendingLogin{}, err
+	}
+	defer func() { _ = unlock() }()
+
+	return readPendingLogin(path)
+}
+
+// readPendingLogin requires the caller to hold the pending-login lock.
+func readPendingLogin(path string) (pendingLogin, error) {
 	var p pendingLogin
 
-	data, err := os.ReadFile(path)
+	f, err := openPendingLogin(path)
+	if err != nil {
+		return p, err
+	}
+	defer f.Close()
+
+	data, err := io.ReadAll(f)
 	if err != nil {
 		return p, err
 	}
@@ -85,7 +104,7 @@ func removePendingLogin(path, id string) {
 	}
 	defer func() { _ = unlock() }()
 
-	p, err := loadPendingLogin(path)
+	p, err := readPendingLogin(path)
 	if errors.Is(err, os.ErrNotExist) || (err == nil && p.ID != id) {
 		return
 	}
@@ -153,17 +172,32 @@ type pendingWatch struct {
 	configFile string // config.yml, where a finished login's token lands
 	id         string // this login's session
 	token      string // the token config.yml held when this login started
+
+	unreadable int // checks in a row that found the file but couldn't read it
 }
+
+// maxUnreadableChecks is how many checks in a row may fail to read a pending
+// login file that exists before the login counts as no longer pending. On
+// Windows, reading the file while another process replaces it can fail
+// (access denied), so one failed read doesn't mean it's gone.
+const maxUnreadableChecks = 3
 
 // check reports whether the login was finished elsewhere (its token), was
 // replaced or dropped (an error), or is still waiting (done is false).
 func (w *pendingWatch) check() (token string, done bool, err error) {
 	p, err := loadPendingLogin(w.path)
+	if err == nil {
+		w.unreadable = 0
+	}
 	switch {
 	case err == nil && p.ID == w.id:
 		return "", false, nil
 	case err == nil:
 		return "", true, errLoginReplaced
+	case !errors.Is(err, fs.ErrNotExist) && w.unreadable < maxUnreadableChecks:
+		w.unreadable++
+
+		return "", false, nil
 	}
 
 	// `fly auth login --code` removes the file only after saving its token,

@@ -20,7 +20,19 @@ import (
 func newWait() *cobra.Command {
 	const (
 		short = "Wait for a machine to reach a state"
-		long  = short + "\n"
+		long  = `Block until a Fly Machine reaches the state given by ` + "`--state`" + `. With the
+default state, "settled", the command prints the state the machine ended up
+in.
+
+A single attempt waits at most 60 seconds, or ` + "`--wait-timeout`" + ` (five minutes
+by default) if that's shorter. Transient API and network errors are retried,
+for up to three attempts within ` + "`--wait-timeout`" + `. The command exits with an
+error if the machine hasn't reached the state by then, which can be well
+before ` + "`--wait-timeout`" + ` runs out; run it again to keep waiting.
+
+Pass a machine ID; the app is looked up from it unless ` + "`--app`" + `, ` + "`FLY_APP`" + ` or
+` + "`fly.toml`" + ` sets it. With no ID, you pick a machine of the app from a list in
+a terminal; without a terminal, the ID is required.`
 
 		usage = "wait [id]"
 	)
@@ -71,6 +83,10 @@ func runMachineWait(ctx context.Context) error {
 		return err
 	}
 
+	// Set even when the machine was picked from a list, and still usable when
+	// Get fails and returns a nil machine.
+	machineID = machine.ID
+
 	appName := appconfig.NameFromContext(ctx)
 	client := flapsutil.ClientFromContext(ctx)
 
@@ -99,9 +115,9 @@ func runMachineWait(ctx context.Context) error {
 
 		fmt.Fprintf(io.Out, "Retrying wait for machine %s due to transient error: %v\n", machine.ID, err)
 
-		machine, err = client.Get(ctx, appName, machine.ID)
+		machine, err = client.Get(ctx, appName, machineID)
 		if err != nil {
-			return fmt.Errorf("machine %s could not be refetched before retrying wait: %w", machine.ID, err)
+			return fmt.Errorf("machine %s could not be refetched before retrying wait: %w", machineID, err)
 		}
 
 		retryDelay := retryDelayForAttempt(attempt)
@@ -123,9 +139,9 @@ func runMachineWait(ctx context.Context) error {
 	}
 
 	if desiredState == "settled" {
-		machine, err = client.Get(ctx, appName, machine.ID)
+		machine, err = client.Get(ctx, appName, machineID)
 		if err != nil {
-			return fmt.Errorf("machine %s reached settled state but could not fetch final state: %w", machine.ID, err)
+			return fmt.Errorf("machine %s reached settled state but could not fetch final state: %w", machineID, err)
 		}
 		desiredState = machine.State
 	}

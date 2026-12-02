@@ -18,10 +18,12 @@ import (
 
 func newShow() *cobra.Command {
 	const (
-		long = `Shows information about an organization.
-Includes name, slug and type. Summarizes user permissions, DNS zones and
-associated member. Details full list of members and roles.
-`
+		long = `Show an organization's name, slug and type, your role in it, and its
+members with their roles.
+
+Pass the slug as an argument. If ` + "`FLY_ORG`" + ` is set, it's used instead and the
+argument is ignored. With neither, you pick an organization from a list in a
+terminal; without a terminal, one of them is required.`
 		short = "Show information about an organization"
 		usage = "show [slug]"
 	)
@@ -66,9 +68,14 @@ func runShow(ctx context.Context) (err error) {
 	fmt.Fprintln(&buf)
 
 	fmt.Fprintln(&buf, colorize.Bold("Summary"))
-	fmt.Fprintf(&buf, "You have %s permissions on this organizaton\n", org.ViewerRole)
+	fmt.Fprintf(&buf, "You have %s permissions on this organization\n", org.ViewerRole)
 	// fmt.Fprintf(&buf, "There are %d DNS zones associated with this organization\n", len(org.DNSZones.Nodes))
-	fmt.Fprintf(&buf, "There are %d members associated with this organization\n", len(org.Members.Edges))
+	memberCount := len(org.Members.Edges)
+	verb, noun := "are", "members"
+	if memberCount == 1 {
+		verb, noun = "is", "member"
+	}
+	fmt.Fprintf(&buf, "There %s %d %s associated with this organization\n", verb, memberCount, noun)
 	fmt.Fprintln(&buf)
 
 	fmt.Fprintln(&buf, colorize.Bold("Organization Members"))

@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
-	"strings"
 
 	"github.com/samber/lo"
 	fly "github.com/superfly/fly-go"
@@ -16,6 +15,11 @@ import (
 )
 
 func (md *machineDeployment) launchInputForRestart(origMachineRaw *fly.Machine) (*fly.LaunchMachineInput, error) {
+	// Config is nil when the machine's host isn't reachable.
+	if origMachineRaw.Config == nil {
+		return nil, fmt.Errorf("can't restart machine %s: its host status is %q; try again later or check `fly machine status %s -a %s`", origMachineRaw.ID, origMachineRaw.HostStatus, origMachineRaw.ID, md.app.Name)
+	}
+
 	minvers, err := appsecrets.GetMinvers(md.appConfig.AppName)
 	if err != nil {
 		return nil, err
@@ -33,17 +37,34 @@ func (md *machineDeployment) launchInputForRestart(origMachineRaw *fly.Machine) 
 	}, nil
 }
 
-func (md *machineDeployment) launchInputForLaunch(processGroup string, guest *fly.MachineGuest, standbyFor []string) (*fly.LaunchMachineInput, error) {
-	mConfig, err := md.appConfig.ToMachineConfig(processGroup, nil)
+func (md *machineDeployment) applyGuestOverrides(config *fly.MachineConfig) {
+	if md.overrideCPUs == 0 && md.overrideMemoryMB == 0 {
+		return
+	}
+	guest := fly.MachineGuest{}
+	if config.Guest != nil {
+		guest = *config.Guest
+	}
+	if md.overrideCPUs != 0 {
+		guest.CPUs = md.overrideCPUs
+	}
+	if md.overrideMemoryMB != 0 {
+		guest.MemoryMB = md.overrideMemoryMB
+	}
+	config.Guest = &guest
+}
+
+func (md *machineDeployment) launchInputForLaunch(processGroup string, inferredGuest *fly.MachineGuest) (*fly.LaunchMachineInput, error) {
+	mConfig, err := md.appConfig.ToMachineConfig(processGroup, &fly.MachineConfig{Guest: inferredGuest})
 	if err != nil {
 		return nil, err
 	}
 
-	// Obey the Guest if already set from [[compute]] section
 	if mConfig.Guest == nil {
-		mConfig.Guest = guest
+		mConfig.Guest = md.machineGuest
 	}
 
+	md.applyGuestOverrides(mConfig)
 	mConfig.Image = md.img
 	md.setMachineReleaseData(mConfig)
 	region := md.appConfig.PrimaryRegion
@@ -51,11 +72,6 @@ func (md *machineDeployment) launchInputForLaunch(processGroup string, guest *fl
 	if len(mConfig.Mounts) > 0 {
 		mount0 := &mConfig.Mounts[0]
 		mount0.Volume = mount0.Name
-	}
-
-	if len(standbyFor) > 0 {
-		mConfig.Standbys = standbyFor
-		mConfig.Env["FLY_STANDBY_FOR"] = strings.Join(standbyFor, ",")
 	}
 
 	if hdid := md.appConfig.HostDedicationID; hdid != "" {
@@ -95,6 +111,7 @@ func (md *machineDeployment) launchInputForUpdate(origMachineRaw *fly.Machine) (
 	if err != nil {
 		return nil, err
 	}
+	md.applyGuestOverrides(mConfig)
 	mConfig.Image = md.img
 	md.setMachineReleaseData(mConfig)
 

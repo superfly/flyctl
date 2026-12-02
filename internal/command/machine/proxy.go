@@ -7,6 +7,7 @@ import (
 	"github.com/superfly/flyctl/agent"
 	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flag/flagnames"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/uiexutil"
@@ -15,8 +16,13 @@ import (
 
 func newProxy() *cobra.Command {
 	const (
-		short = "Establish a proxy to the Machine API through a Wireguard tunnel for local connections"
-		long  = short + "\n"
+		short = "Proxy the Machines API to a local port over WireGuard"
+		long  = `Forward local port 4280 to the Machines API (_api.internal:4280) through a
+WireGuard tunnel into an organization's private network, so local tools
+can call the API. The proxy runs until you stop it.
+
+Without ` + "`--org`" + ` or ` + "`FLY_ORG`" + `, you pick an organization in a terminal; if you
+belong only to your personal organization, it's used automatically.`
 
 		usage = "api-proxy"
 	)
@@ -29,6 +35,12 @@ func newProxy() *cobra.Command {
 			Name:        "quiet",
 			Shorthand:   "q",
 			Description: "Don't print progress indicators for WireGuard",
+		},
+		flag.String{
+			Name:        flagnames.BindAddr,
+			Shorthand:   "b",
+			Default:     "127.0.0.1",
+			Description: "Local address to bind to. Use ::1 for IPv6, or 0.0.0.0 to accept connections from other hosts",
 		},
 	)
 
@@ -69,15 +81,15 @@ func runMachineProxy(ctx context.Context) error {
 		return err
 	}
 
-	// ports := strings.Split(args[0], ":")
+	return proxy.Connect(ctx, apiProxyParams(ctx, orgSlug, dialer))
+}
 
-	params := &proxy.ConnectParams{
+func apiProxyParams(ctx context.Context, orgSlug string, dialer agent.Dialer) *proxy.ConnectParams {
+	return &proxy.ConnectParams{
 		BindAddr:         flag.GetBindAddr(ctx),
 		Ports:            []string{"4280"},
 		OrganizationSlug: orgSlug,
 		Dialer:           dialer,
 		RemoteHost:       "_api.internal",
 	}
-
-	return proxy.Connect(ctx, params)
 }

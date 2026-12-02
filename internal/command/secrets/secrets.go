@@ -2,14 +2,18 @@ package secrets
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"github.com/superfly/flyctl/internal/tracing"
 
 	"github.com/spf13/cobra"
 	"github.com/superfly/flyctl/internal/appconfig"
+	"github.com/superfly/flyctl/internal/appsecrets"
 	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/command/deploy"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/requestauth"
 	"github.com/superfly/flyctl/internal/sentry"
 	"github.com/superfly/flyctl/iostreams"
 )
@@ -31,12 +35,18 @@ var sharedFlags = flag.Set{
 
 func New() *cobra.Command {
 	const (
-		long = `Secrets are provided to applications at runtime as ENV variables. Names are
-		case sensitive and stored as-is, so ensure names are appropriate for
-		the application and vm environment.
-		`
+		long = `Manage an app's secrets. Secrets are encrypted values that your app's
+Machines receive as environment variables at runtime. Names are case
+sensitive and stored as-is.
 
-		short = "Manage application secrets with the set and unset commands."
+Use ` + "`fly secrets set`" + ` and ` + "`fly secrets unset`" + ` to change secrets; by default
+each change updates the app's Machines that Fly Launch manages and restarts
+the running ones so they pick it up. Add ` + "`--stage`" + ` to change secrets without
+restarting, then apply staged changes later with ` + "`fly secrets deploy`" + ` or
+your next ` + "`fly deploy`" + `. Use ` + "`fly secrets list`" + ` to see names, digests and
+deployment status.`
+
+		short = "Manage app secrets"
 	)
 
 	secrets := command.New("secrets", short, long, nil)
@@ -58,7 +68,14 @@ type DeploymentArgs struct {
 	Stage    bool
 	Detach   bool
 	CheckDNS bool
+	// IgnoreYes keeps the running command's --yes from answering the
+	// deployment's prompts, such as detaching a volume.
+	IgnoreYes bool
 }
+
+// newMachineDeployment is deploy.NewMachineDeployment, swapped in tests to
+// see the arguments DeploySecrets passes.
+var newMachineDeployment = deploy.NewMachineDeployment
 
 // DeploySecrets deploys machines with the new secret if this step is not to be skipped.
 func DeploySecrets(ctx context.Context, appName string, args DeploymentArgs) error {
@@ -80,6 +97,7 @@ func DeploySecrets(ctx context.Context, appName string, args DeploymentArgs) err
 		return fmt.Errorf("error getting app: %w", err)
 	}
 
+	ctx = requestauth.WithOrganizations(ctx, uint64(app.Organization.InternalNumericID))
 	machines, _, err := flapsClient.ListFlyAppsMachines(ctx, app.Name)
 	if err != nil {
 		return err
@@ -98,11 +116,12 @@ func DeploySecrets(ctx context.Context, appName string, args DeploymentArgs) err
 	}
 	ctx = appconfig.WithConfig(ctx, cfg)
 
-	md, err := deploy.NewMachineDeployment(ctx, deploy.MachineDeploymentArgs{
+	md, err := newMachineDeployment(ctx, deploy.MachineDeploymentArgs{
 		App:              app,
 		RestartOnly:      true,
 		SkipHealthChecks: args.Detach,
 		SkipDNSChecks:    args.Detach || !args.CheckDNS,
+		IgnoreYesFlag:    args.IgnoreYes,
 	})
 	if err != nil {
 		sentry.CaptureExceptionWithFlapsAppInfo(ctx, err, "secrets", app)
@@ -110,10 +129,22 @@ func DeploySecrets(ctx context.Context, appName string, args DeploymentArgs) err
 		return err
 	}
 
-	err = md.DeployMachinesApp(ctx)
+	err = tracing.WorkflowPhase(ctx, "rollout_secrets", md.DeployMachinesApp)
 	if err != nil {
 		sentry.CaptureExceptionWithFlapsAppInfo(ctx, err, "secrets", app)
 	}
 
 	return err
+}
+
+// updateError describes a failed appsecrets.Update. When the secrets changed
+// remotely and only saving their version locally failed, it says so, and says
+// that no deployment followed, instead of reading as a failed update.
+func updateError(err error) error {
+	var saveErr *appsecrets.VersionSaveError
+	if errors.As(err, &saveErr) {
+		return fmt.Errorf("secrets were updated remotely, but saving their version locally failed, so no deployment was started: %w", err)
+	}
+
+	return fmt.Errorf("update secrets: %w", err)
 }

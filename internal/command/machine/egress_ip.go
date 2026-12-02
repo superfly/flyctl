@@ -148,7 +148,7 @@ Are you sure this is what you want?`
 				return nil
 			}
 		case prompt.IsNonInteractive(err):
-			return prompt.NonInteractiveError("yes flag must be specified when not running interactively")
+			return prompt.NonInteractiveError("--yes flag must be specified when not running interactively")
 		default:
 			return err
 		}
@@ -208,7 +208,7 @@ func runReleaseEgressIP(ctx context.Context) (err error) {
 				return nil
 			}
 		case prompt.IsNonInteractive(err):
-			return prompt.NonInteractiveError("yes flag must be specified when not running interactively")
+			return prompt.NonInteractiveError("--yes flag must be specified when not running interactively")
 		default:
 			return err
 		}
@@ -262,7 +262,7 @@ func runPromoteEgressIP(ctx context.Context) (err error) {
 				return nil
 			}
 		case prompt.IsNonInteractive(err):
-			return prompt.NonInteractiveError("yes flag must be specified when not running interactively")
+			return prompt.NonInteractiveError("--yes flag must be specified when not running interactively")
 		default:
 			return err
 		}

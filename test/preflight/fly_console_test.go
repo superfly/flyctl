@@ -7,10 +7,10 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/test/preflight/testlib"
 )
 
@@ -39,23 +39,24 @@ console_command = "/bin/echo '%s'"
 	f.Logf("Deploy stderr: %s", deployResult.StdErrString())
 
 	// Wait for machine to be started and ready
-	require.EventuallyWithT(f, func(c *assert.CollectT) {
-		ml := f.Collect(c).MachinesList(appName)
-		assert.Equal(c, 1, len(ml), "should have 1 machine")
-		if len(ml) > 0 {
-			assert.Equal(c, "started", ml[0].State, "machine should be started")
+	machines := f.WaitForMachines(appName, func(t assert.TestingT, machines []*fly.Machine) {
+		if assert.Len(t, machines, 1) {
+			assert.Equal(t, "started", machines[0].State)
 		}
-	}, 60*time.Second, 2*time.Second, "machine should be started before running console")
+	})
+	appMachineID := machines[0].ID
 
 	t.Run("console_command", func(t *testing.T) {
+		f := f.WithTest(t)
 		result := f.Fly("console")
 		f.Logf("Console output: %s", result.StdOutString())
 		f.Logf("Console stderr: %s", result.StdErrString())
 		output := result.StdOutString()
-		require.Contains(f, output, targetOutput)
+		require.Contains(t, output, targetOutput)
 	})
 
 	t.Run("dockerfile", func(t *testing.T) {
+		f := f.WithTest(t)
 		dockerfile := filepath.Join(t.TempDir(), "dockerfile")
 		err := os.WriteFile(dockerfile, []byte(`
 FROM alpine:latest
@@ -72,8 +73,9 @@ CMD ["/bin/sleep", "inf"]
 	})
 
 	// All the tests above make ephemeral machines. They should be gone eventually.
-	assert.EventuallyWithT(t, func(t *assert.CollectT) {
-		ml := f.Collect(t).MachinesList(appName)
-		assert.Equal(t, 1, len(ml))
-	}, 10*time.Second, 1*time.Second, "machines are ephemeral and eventually gone")
+	f.WaitForMachines(appName, func(t assert.TestingT, machines []*fly.Machine) {
+		if assert.Len(t, machines, 1, "ephemeral console Machines should be gone") {
+			assert.Equal(t, appMachineID, machines[0].ID)
+		}
+	})
 }

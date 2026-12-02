@@ -14,6 +14,7 @@ import (
 	"github.com/superfly/flyctl/iostreams"
 )
 
+// Ensure builder setup returns the API error without reporting an acquisition target.
 func TestInitBuilder(t *testing.T) {
 	ctx := context.Background()
 	ctx = flyutil.NewContextWithClient(ctx, flyutil.NewClientFromOptions(ctx, fly.ClientOptions{BaseURL: "invalid://localhost"}))
@@ -29,7 +30,7 @@ func TestInitBuilder(t *testing.T) {
 	build := newBuild(1, false)
 
 	// The invocation below doesn't test things much, but it may be better than nothing.
-	_, _, err := initBuilder(ctx, build, "app1", ios, DepotBuilderScopeOrganization)
+	_, _, err := initBuilder(ctx, ctx, build, "app1", ios, DepotBuilderScopeOrganization)
 	require.ErrorContains(t, err, `unsupported protocol scheme "invalid"`)
 	require.Empty(t, build.BuilderMeta.DepotAcquisitionTarget)
 }

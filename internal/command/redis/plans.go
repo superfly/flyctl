@@ -16,9 +16,12 @@ import (
 
 func newPlans() (cmd *cobra.Command) {
 	const (
-		long = `List available Redis plans`
+		short = "List available Upstash Redis plans"
+		long  = `List the Upstash Redis plans you can choose for a new database, with
+each plan's maximum data size, monthly price and description. Legacy
+plans are not shown. Choose a plan with ` + "`fly redis create --plan`" + ` or
+change it with ` + "`fly redis update`" + `.`
 
-		short = long
 		usage = "plans"
 	)
 
@@ -42,7 +45,7 @@ func runPlans(ctx context.Context) (err error) {
 
 	var rows [][]string
 
-	fmt.Fprintf(out, "\nRedis databases run on Fly.io, fully managed by Upstash.com.\nOther limits, besides memory, apply to most plans. Learn more at https://fly.io/docs/reference/redis\n\n")
+	fmt.Fprintf(out, "\nRedis databases run on Fly.io, fully managed by Upstash.com.\nOther limits, besides memory, apply to most plans. Learn more at https://docs.fly.io/upstash/redis\n\n")
 
 	for _, plan := range result.AddOnPlans.Nodes {
 		// Filter out legacy plans - only show plans available for new databases

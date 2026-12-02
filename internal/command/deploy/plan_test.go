@@ -2,6 +2,8 @@ package deploy
 
 import (
 	"context"
+	"errors"
+	"net/http"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -9,10 +11,12 @@ import (
 
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/statuslogger"
 	"github.com/superfly/flyctl/iostreams"
@@ -40,6 +44,10 @@ func TestCompareConfig(t *testing.T) {
 
 	// Test that fly_flyctl_version is ignored
 	config2.Metadata["fly_flyctl_version"] = "v2"
+	assert.True(t, compareConfigs(ctx, config1, config2))
+
+	// A fresh update ID alone does not warrant an update.
+	config2.Metadata[deployUpdateIDMetadataKey] = "new-id"
 	assert.True(t, compareConfigs(ctx, config1, config2))
 
 	// Test that different images are not equal
@@ -123,6 +131,19 @@ func TestUpdateMachineConfig(t *testing.T) {
 	// updating a config with the same config should result in a noop, and shouldn't even use flaps
 	assert.NoError(t, err)
 
+	// A matching update ID identifies the submitted update after Flaps resolves defaults.
+	newMachineConfig.Metadata[deployUpdateIDMetadataKey] = "applied-id"
+	oldMachine.Config.Metadata[deployUpdateIDMetadataKey] = "applied-id"
+	oldMachine.Config.Restart = &fly.MachineRestart{Policy: fly.MachineRestartPolicyOnFailure, MaxRetries: 10}
+	machine, err := md.updateMachineConfig(ctx, oldMachine, newMachineConfig, sl, false, false)
+	assert.NoError(t, err)
+	assert.Same(t, oldMachine, machine)
+
+	// An older ID cannot suppress a genuine config change.
+	newMachineConfig.Metadata[deployUpdateIDMetadataKey] = "new-id"
+	_, err = md.updateMachineConfig(ctx, oldMachine, newMachineConfig, sl, false, false)
+	assert.ErrorIs(t, err, assert.AnError)
+
 	destroyedMachine := false
 	// recreate machines when we specify that
 	flapsClient := &mock.FlapsClient{
@@ -155,7 +176,7 @@ func TestUpdateMachineConfig(t *testing.T) {
 	md.flapsClient = flapsClient
 
 	// ensure that we're actually creating a new machine when we replace it
-	machine, err := md.updateMachineConfig(ctx, oldMachine, newMachineConfig, sl, true, false)
+	machine, err = md.updateMachineConfig(ctx, oldMachine, newMachineConfig, sl, true, false)
 	assert.NoError(t, err)
 	assert.Equal(t, machine.Config, newMachineConfig)
 	assert.NotEqual(t, machine.ID, "machine2")
@@ -335,14 +356,34 @@ func TestUpdateMachines(t *testing.T) {
 		Machines: newMachines,
 	}
 	settings := updateMachineSettings{
-		pushForward:          true,
-		skipHealthChecks:     false,
-		skipSmokeChecks:      true,
-		skipLeaseAcquisition: false,
+		pushForward:      true,
+		skipHealthChecks: false,
+		skipSmokeChecks:  true,
 	}
 
-	acquiredLeases = sync.Map{}
+	// Another deploy temporarily holds machine2 while this one gets machine1.
+	acquiredLeases.Store("machine2", true)
+	md.deployRetries = 0
 	err := md.updateMachinesWRecovery(ctx, oldAppState, oldAppState, newAppState, nil, settings)
+	if !assert.Error(t, err) {
+		return
+	}
+	if _, held := acquiredLeases.Load("machine2"); !assert.True(t, held, "the other deploy must retain its lease") {
+		return
+	}
+	acquiredLeases.Delete("machine2")
+	// The following deploy has fresh Machine objects and no prior lease nonces.
+	for _, m := range oldMachines {
+		m.LeaseNonce = ""
+	}
+	err = md.updateMachinesWRecovery(ctx, oldAppState, oldAppState, newAppState, nil, settings)
+	if !assert.NoError(t, err, "the next deploy should update both Machines") {
+		return
+	}
+	md.deployRetries = 5
+
+	acquiredLeases = sync.Map{}
+	err = md.updateMachinesWRecovery(ctx, oldAppState, oldAppState, newAppState, nil, settings)
 	assert.NoError(t, err)
 
 	// let's make sure we retry deploys a few times
@@ -478,14 +519,138 @@ func TestUpdateMachinesRecoveryDoesNotRefreshVolumes(t *testing.T) {
 	newState := &AppState{Machines: []*fly.Machine{newMachine}}
 
 	err := md.updateMachinesWRecovery(ctx, oldState, oldState, newState, nil, updateMachineSettings{
-		pushForward:          true,
-		skipHealthChecks:     true,
-		skipSmokeChecks:      true,
-		skipLeaseAcquisition: false,
+		pushForward:      true,
+		skipHealthChecks: true,
+		skipSmokeChecks:  true,
 	})
 	assert.NoError(t, err)
 	assert.Equal(t, int32(2), updateCalls.Load())
 	assert.Zero(t, getVolumesCalls.Load(), "deploy recovery must not refresh the obsolete client-side volume inventory")
+}
+
+// Ensure deploy recovery reports host capacity immediately when a volume pins the Machine to that host.
+func TestUpdateMachinesRecoveryVolumeHostCapacity(t *testing.T) {
+	t.Parallel()
+
+	ctx := withQuietIOStreams(context.Background())
+	mount := fly.MachineMount{Name: "data", Volume: "vol_data", Path: "/data"}
+	oldMachine := &fly.Machine{
+		ID:         t.Name(),
+		State:      fly.MachineStateStarted,
+		HostStatus: fly.HostStatusOk,
+		Config:     &fly.MachineConfig{Image: "old", Mounts: []fly.MachineMount{mount}},
+	}
+	t.Cleanup(func() { healthChecksPassed.Delete(oldMachine.ID) })
+	newMachine := *oldMachine
+	newMachine.Config = &fly.MachineConfig{Image: "new", Mounts: []fly.MachineMount{mount}}
+	oldState := &AppState{Machines: []*fly.Machine{oldMachine}}
+	newState := &AppState{Machines: []*fly.Machine{&newMachine}}
+
+	const capacityMessage = "aborted: could not reserve resource for machine: insufficient memory available to fulfill request on the current host"
+	capacityErr := &flaps.FlapsError{
+		OriginalError:      errors.New(capacityMessage),
+		ResponseStatusCode: http.StatusConflict,
+		ResponseBody:       []byte(`{"error":"` + capacityMessage + `"}`),
+	}
+	var updates, refreshes atomic.Int32
+	client := &mock.FlapsClient{
+		AcquireLeaseFunc: func(context.Context, string, string, *int) (*fly.MachineLease, error) {
+			return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: "nonce"}}, nil
+		},
+		ReleaseLeaseFunc: func(context.Context, string, string, string) error { return nil },
+		ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
+			refreshes.Add(1)
+			return oldState.Machines, nil
+		},
+		UpdateFunc: func(context.Context, string, fly.LaunchMachineInput, string) (*fly.Machine, error) {
+			updates.Add(1)
+			return nil, capacityErr
+		},
+	}
+	md := &machineDeployment{
+		flapsClient:       client,
+		io:                iostreams.FromContext(ctx),
+		app:               &flaps.App{Name: "test-app"},
+		appConfig:         &appconfig.Config{AppName: "test-app", Mounts: []appconfig.Mount{{Source: "data", Destination: "/data"}}},
+		maxUnavailable:    1,
+		leaseTimeout:      time.Minute,
+		leaseDelayBetween: time.Hour,
+	}
+	err := md.updateMachinesWRecovery(ctx, oldState, oldState, newState, nil, updateMachineSettings{pushForward: true})
+
+	var apiErr *flaps.FlapsError
+	require.ErrorAs(t, err, &apiErr)
+	require.Same(t, capacityErr, apiErr)
+	assert.Equal(t, int32(1), updates.Load())
+	assert.Zero(t, refreshes.Load())
+	assert.Contains(t, flyerr.GetErrorSuggestion(err), "attached volume")
+}
+
+// TestUpdateMachinesRecoveryAppStateError checks that when a machine update
+// fails and re-reading the app state for the retry also fails, the deploy
+// returns the error instead of panicking on the nil state (FLYCTL-3SB).
+func TestUpdateMachinesRecoveryAppStateError(t *testing.T) {
+	t.Parallel()
+
+	ctx := withQuietIOStreams(context.Background())
+	oldMachine := &fly.Machine{
+		ID:         "machine1",
+		State:      "started",
+		HostStatus: fly.HostStatusOk,
+		Config:     &fly.MachineConfig{Image: "image1"},
+	}
+	newMachine := &fly.Machine{
+		ID:         "machine1",
+		State:      "started",
+		HostStatus: fly.HostStatusOk,
+		Config:     &fly.MachineConfig{Image: "image2"},
+	}
+
+	listErr := errors.New("list machines: stream error: INTERNAL_ERROR")
+	flapsClient := &mock.FlapsClient{
+		AcquireLeaseFunc: func(context.Context, string, string, *int) (*fly.MachineLease, error) {
+			return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: "nonce"}}, nil
+		},
+		ReleaseLeaseFunc: func(context.Context, string, string, string) error {
+			return nil
+		},
+		RefreshLeaseFunc: func(_ context.Context, _, _ string, _ *int, _ string) (*fly.MachineLease, error) {
+			return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: "nonce"}}, nil
+		},
+		UpdateFunc: func(context.Context, string, fly.LaunchMachineInput, string) (*fly.Machine, error) {
+			return nil, assert.AnError
+		},
+		ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
+			return nil, listErr
+		},
+		GetFunc: func(context.Context, string, string) (*fly.Machine, error) {
+			return newMachine, nil
+		},
+	}
+	ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
+	md := &machineDeployment{
+		flapsClient:     flapsClient,
+		io:              iostreams.FromContext(ctx),
+		app:             &flaps.App{Name: "myapp"},
+		appConfig:       &appconfig.Config{AppName: "myapp"},
+		waitTimeout:     10 * time.Second,
+		deployRetries:   1,
+		maxUnavailable:  1,
+		skipSmokeChecks: true,
+	}
+	oldState := &AppState{Machines: []*fly.Machine{oldMachine}}
+	newState := &AppState{Machines: []*fly.Machine{newMachine}}
+
+	var err error
+	assert.NotPanics(t, func() {
+		err = md.updateMachinesWRecovery(ctx, oldState, oldState, newState, nil, updateMachineSettings{
+			pushForward:      true,
+			skipHealthChecks: true,
+			skipSmokeChecks:  true,
+		})
+	})
+	assert.ErrorIs(t, err, listErr)
+	assert.ErrorContains(t, err, "failed to get current app state")
 }
 
 // TestUpdateMachinesWithNewMachine verifies that deploying with a new machine
@@ -629,10 +794,9 @@ func TestUpdateMachinesWithNewMachine(t *testing.T) {
 	// skipSmokeChecks=false ensures we enter the code path that previously
 	// dereferenced oldMachine.ID (which is nil for new machines).
 	settings := updateMachineSettings{
-		pushForward:          true,
-		skipHealthChecks:     false,
-		skipSmokeChecks:      false,
-		skipLeaseAcquisition: false,
+		pushForward:      true,
+		skipHealthChecks: false,
+		skipSmokeChecks:  false,
 	}
 
 	err := md.updateMachinesWRecovery(ctx, oldAppState, oldAppState, newAppState, nil, settings)
@@ -720,10 +884,9 @@ func TestUpdateProcessGroupScaleUpErrorDoesNotPanic(t *testing.T) {
 	// pushForward=false makes the error propagate immediately instead of
 	// retrying, so we can assert on it.
 	settings := updateMachineSettings{
-		pushForward:          false,
-		skipHealthChecks:     false,
-		skipSmokeChecks:      false,
-		skipLeaseAcquisition: false,
+		pushForward:      false,
+		skipHealthChecks: false,
+		skipSmokeChecks:  false,
 	}
 
 	err := md.updateMachinesWRecovery(ctx, oldAppState, oldAppState, newAppState, nil, settings)
@@ -850,4 +1013,71 @@ func TestUpdateOrCreateMachine(t *testing.T) {
 	assert.Nil(t, mach)
 	assert.Nil(t, lease)
 
+}
+
+func TestRetryBackoff(t *testing.T) {
+	t.Parallel()
+
+	// 1-based, exponential, capped at 15s (and no overflow for large attempts).
+	assert.Equal(t, 1*time.Second, retryBackoff(1))
+	assert.Equal(t, 2*time.Second, retryBackoff(2))
+	assert.Equal(t, 4*time.Second, retryBackoff(3))
+	assert.Equal(t, 8*time.Second, retryBackoff(4))
+	assert.Equal(t, 15*time.Second, retryBackoff(5))
+	assert.Equal(t, 15*time.Second, retryBackoff(6))
+	assert.Equal(t, 15*time.Second, retryBackoff(1000))
+
+	// Defensive clamp for non-positive attempts.
+	assert.Equal(t, 1*time.Second, retryBackoff(0))
+	assert.Equal(t, 1*time.Second, retryBackoff(-5))
+}
+
+// TestWaitForReplacingMachinesToSettle checks that on a recovery retry we wait for
+// machines that are mid-replace to settle before re-issuing updates, and that we
+// don't waste a wait on machines that are already in a stable state.
+func TestWaitForReplacingMachinesToSettle(t *testing.T) {
+	t.Parallel()
+
+	ctx := withQuietIOStreams(context.Background())
+
+	var mu sync.Mutex
+	waited := map[string]bool{}
+	flapsClient := &mock.FlapsClient{
+		WaitFunc: func(ctx context.Context, appName, machineID string, waitOpts ...flaps.WaitOption) error {
+			mu.Lock()
+			waited[machineID] = true
+			mu.Unlock()
+
+			return nil
+		},
+	}
+
+	md := &machineDeployment{
+		flapsClient: flapsClient,
+		io:          iostreams.FromContext(ctx),
+		app:         &flaps.App{Name: "myapp"},
+		waitTimeout: 30 * time.Second,
+	}
+
+	state := &AppState{Machines: []*fly.Machine{
+		{ID: "replacing1", State: "replacing"},
+		{ID: "started1", State: "started"},
+		{ID: "stopped1", State: "stopped"},
+	}}
+
+	slLogger := statuslogger.Create(ctx, len(state.Machines), false)
+	machineLogger := NewMachineLogger(map[string]statuslogger.StatusLine{}, slLogger)
+	machineLogger.initFromMachinePairs([]machinePairing{
+		{oldMachine: state.Machines[0]},
+		{oldMachine: state.Machines[1]},
+		{oldMachine: state.Machines[2]},
+	})
+
+	md.waitForReplacingMachinesToSettle(ctx, state, machineLogger)
+
+	mu.Lock()
+	defer mu.Unlock()
+	assert.True(t, waited["replacing1"], "should wait for a machine that is mid-replace to settle")
+	assert.False(t, waited["started1"], "should not wait on a machine that is already started")
+	assert.False(t, waited["stopped1"], "should not wait on a machine that is already stopped")
 }

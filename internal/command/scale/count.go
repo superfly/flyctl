@@ -3,6 +3,7 @@ package scale
 import (
 	"context"
 	"fmt"
+	"github.com/superfly/flyctl/internal/tracing"
 	"maps"
 	"slices"
 	"strconv"
@@ -20,17 +21,20 @@ import (
 func newScaleCount() *cobra.Command {
 	const (
 		short = "Change an app's VM count to the given value"
-		long  = `Change an app's VM count to the given value.
+		long  = `Create or destroy Machines so a process group has the given count in each
+selected region. For example, ` + "`fly scale count 4 --region ord,sjc`" + ` leaves
+four Machines in ord and four in sjc. Without ` + "`--region`" + `, the count applies
+to each region where the group has Machines; groups without Machines use
+the primary region. Relative counts adjust each selected region, as in
+` + "`fly scale count +1`" + ` or ` + "`fly scale count -- -1`" + `. Set several groups at
+once with ` + "`fly scale count web=2 worker=1`" + `. Targets above
+` + "`--max-per-region`" + ` are rejected.
 
-The count applies to each selected region. For example:
-  fly scale count 4 --region ord,sjc
-sets four machines in ord and four in sjc, creating or destroying machines as needed.
-Without --region, the count applies to each region where the group has machines.
-Groups without machines use the primary region.
-Relative counts adjust each selected region, for example: fly scale count +1 or fly scale count -- -1.
-Targets above --max-per-region are rejected.
+fly prints the plan, including any volumes it will create or reuse, and
+asks you to confirm. Pass ` + "`--yes`" + ` to skip the prompt; it's required without
+a terminal. Scaling down destroys Machines.
 
-For pricing, see https://fly.io/docs/about/pricing/`
+For pricing, see https://docs.fly.io/about/pricing`
 	)
 	cmd := command.New("count [count]", short, long, runScaleCount,
 		command.RequireSession,
@@ -56,14 +60,8 @@ For pricing, see https://fly.io/docs/about/pricing/`
 func runScaleCount(ctx context.Context) error {
 	appName := appconfig.NameFromContext(ctx)
 
-	appConfig, err := appconfig.FromRemoteApp(ctx, appName)
-	if err != nil {
-		return err
-	}
-
 	args := flag.Args(ctx)
 
-	processNames := appConfig.ProcessNames()
 	groupName := flag.GetProcessGroup(ctx)
 
 	if groupName == "" {
@@ -75,7 +73,13 @@ func runScaleCount(ctx context.Context) error {
 		return err
 	}
 
-	unknownNames := lo.Filter(slices.Collect(maps.Keys(groups)), func(x string, _ int) bool {
+	requested := slices.Sorted(maps.Keys(groups))
+	appConfig, err := appconfig.FromRemoteAppForGroups(ctx, appName, requested)
+	if err != nil {
+		return err
+	}
+	processNames := appConfig.ProcessNames()
+	unknownNames := lo.Filter(requested, func(x string, _ int) bool {
 		return !slices.Contains(processNames, x)
 	})
 	if len(unknownNames) > 0 {
@@ -90,7 +94,9 @@ func runScaleCount(ctx context.Context) error {
 
 	maxPerRegion := flag.GetInt(ctx, "max-per-region")
 
-	return runMachinesScaleCount(ctx, appName, appConfig, groups, maxPerRegion)
+	return tracing.WorkflowPhase(ctx, "apply_scale", func(ctx context.Context) error {
+		return runMachinesScaleCount(ctx, appName, appConfig, groups, maxPerRegion)
+	})
 }
 
 type groupCount struct{ absolute, relative int }

@@ -106,16 +106,19 @@ if [[ -n "$group" ]]; then
         wireguard)
             test_pattern="^TestFlyWireguard"
             ;;
+        sprites)
+            test_pattern="^TestSprites$"
+            ;;
         misc)
             test_pattern="^Test(ErrOutput|ImageLabel|NoPublicIP)"
             ;;
         harness)
             # Offline tests of the testlib harness itself against a fake binary.
-            test_pattern="^TestCollect"
+            test_pattern="^Test(Collect|MachinePolling)"
             ;;
         *)
             echo "Unknown test group: $group"
-            echo "Available groups: apps, deploy, deploy-detach, deploy-fixtures, bluegreen, deploy-machine-checks, launch, scale, volume, console, logs, machine, postgres, postgres-flex-failover, tokens, wireguard, misc, harness"
+            echo "Available groups: apps, deploy, deploy-detach, deploy-fixtures, bluegreen, deploy-machine-checks, launch, scale, volume, console, logs, machine, postgres, postgres-flex-failover, tokens, wireguard, sprites, misc, harness"
             exit 1
             ;;
     esac

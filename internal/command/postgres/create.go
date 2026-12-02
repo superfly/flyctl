@@ -9,6 +9,7 @@ import (
 
 	"github.com/spf13/cobra"
 	fly "github.com/superfly/fly-go"
+	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/flypg"
 	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/command/apps"
@@ -24,8 +25,27 @@ import (
 
 func newCreate() *cobra.Command {
 	const (
-		short = "Create a new Postgres cluster"
-		long  = short + "\n"
+		short = "Create a Fly Postgres cluster"
+		long  = `Create an unmanaged Fly Postgres cluster: a new app in your organization
+running Postgres on Fly Machines with volumes, which you operate
+yourself. For Postgres that Fly.io operates for you, use
+` + "`fly mpg create`" + ` instead.
+
+In a terminal, you're asked for anything you don't pass as a flag: the app
+name (--name or --generate-name), organization (--org or FLY_ORG), region
+(--region or FLY_REGION), and a preset configuration. Passing a sizing flag
+such as --vm-size, --initial-cluster-size or --volume-size skips the preset
+list; you're asked for the sizes you didn't pass. Choosing a single-node
+Flex preset on shared-cpu-1x also asks whether to scale it to zero after an
+hour, and no flag answers that.
+
+Clusters are managed by repmgr (Flex) unless you pass --stolon. Use
+--fork-from to start from a copy of another Fly Postgres app's volume. A
+fork has one machine, runs in that volume's region, and keeps that cluster's
+manager unless you pass --stolon.
+
+The command prints the postgres user's password once; save it. Then give
+an app a connection string with ` + "`fly postgres attach`" + `.`
 	)
 
 	cmd := command.New("create", short, long, run,
@@ -63,6 +83,10 @@ func newCreate() *cobra.Command {
 		flag.Int{
 			Name:        "volume-size",
 			Description: "The volume size in GB",
+		},
+		flag.String{
+			Name:        "network",
+			Description: "Name of the custom private network to create the cluster on. A network that doesn't exist yet is created.",
 		},
 		flag.String{
 			Name:        "consul-url",
@@ -135,6 +159,7 @@ func run(ctx context.Context) (err error) {
 		SnapshotID: flag.GetString(ctx, "snapshot-id"),
 		Detach:     flag.GetDetach(ctx),
 		Autostart:  flag.GetBool(ctx, "autostart"),
+		Network:    flapsutil.NormalizeNetworkName(flag.GetString(ctx, "network")),
 	}
 
 	pgConfig := &PostgresConfiguration{
@@ -180,6 +205,8 @@ func run(ctx context.Context) (err error) {
 		if !flapsutil.IsPostgresApp(forkApp) {
 			return fmt.Errorf("The fork-from app %q must be a postgres app", forkApp.Name)
 		}
+
+		params.Network = forkNetwork(params.Network, flag.IsSpecified(ctx, "network"), forkApp)
 
 		ctx, err := apps.BuildContextForApp(ctx, forkApp)
 		if err != nil {
@@ -263,18 +290,23 @@ func run(ctx context.Context) (err error) {
 		}
 	}
 
+	// Only check a network the user typed. One inherited from --fork-from
+	// already exists, and fly launch never sets one.
+	if params.Network != "" && flag.IsSpecified(ctx, "network") {
+		warnIfNewNetwork(ctx, org.Slug, params.Network)
+	}
+
 	return CreateCluster(ctx, org, region, params)
 }
 
-// CreateCluster creates a Postgres cluster with an optional name. The name will be prompted for if not supplied.
-func CreateCluster(ctx context.Context, org *uiex.Organization, region *fly.Region, params *ClusterParams) (err error) {
-	var (
-		client = flyutil.ClientFromContext(ctx)
-		io     = iostreams.FromContext(ctx)
-	)
-
-	input := &flypg.CreateClusterInput{
+// newClusterInput builds the launcher input for CreateCluster. The network
+// comes from params rather than the --network flag, so it is only what the
+// caller asked for.
+func newClusterInput(ctx context.Context, org *uiex.Organization, region *fly.Region, params *ClusterParams) *flypg.CreateClusterInput {
+	return &flypg.CreateClusterInput{
 		AppName:        params.Name,
+		Network:        params.Network,
+		ConsulURL:      flag.GetString(ctx, "consul-url"),
 		Organization:   org,
 		ImageRef:       params.ImageRef,
 		Region:         region.Code,
@@ -286,6 +318,50 @@ func CreateCluster(ctx context.Context, org *uiex.Organization, region *fly.Regi
 		// restore app target for now.
 		BarmanRemoteRestoreConfig: flag.GetString(ctx, "restore-target-app"),
 	}
+}
+
+// forkNetwork picks the network for a fork of forkApp. The fork stays on the
+// source cluster's network, so the apps that used the source can reach it,
+// unless the user passed --network. requested is already normalized, so an
+// explicit --network default arrives as "" with specified set.
+func forkNetwork(requested string, specified bool, forkApp *flaps.App) string {
+	if specified {
+		return requested
+	}
+
+	return flapsutil.NetworkName(forkApp)
+}
+
+// warnIfNewNetwork tells the user when no app in the organization is on
+// network yet. Naming a network that doesn't exist creates it, so this is
+// usually a typo and the cluster would be unreachable from the intended apps.
+// It only warns: a brand-new network is a legitimate choice, and a failed
+// lookup shouldn't block cluster creation.
+func warnIfNewNetwork(ctx context.Context, orgSlug, network string) {
+	existing, err := flapsutil.ClientFromContext(ctx).ListApps(ctx, flaps.ListAppsRequest{OrgSlug: orgSlug})
+	if err != nil {
+		return
+	}
+
+	for _, app := range existing {
+		if flapsutil.NetworkName(&app) == network {
+			return
+		}
+	}
+
+	io := iostreams.FromContext(ctx)
+	fmt.Fprintf(io.ErrOut, "%s No apps in %s are on network %q yet, so a new network will be created. If you meant an existing network, check the name.\n",
+		io.ColorScheme().WarningIcon(), orgSlug, network)
+}
+
+// CreateCluster creates a Postgres cluster with an optional name. The name will be prompted for if not supplied.
+func CreateCluster(ctx context.Context, org *uiex.Organization, region *fly.Region, params *ClusterParams) (err error) {
+	var (
+		client = flyutil.ClientFromContext(ctx)
+		io     = iostreams.FromContext(ctx)
+	)
+
+	input := newClusterInput(ctx, org, region, params)
 
 	isCustomMachine := false
 	for _, sizeFlag := range flag.VMSizeFlags {
@@ -310,7 +386,7 @@ func CreateCluster(ctx context.Context, org *uiex.Organization, region *fly.Regi
 	var config *PostgresConfiguration
 
 	if !customConfig && input.BarmanRemoteRestoreConfig == "" {
-		fmt.Fprintf(io.Out, "For pricing information visit: https://fly.io/docs/about/pricing/")
+		fmt.Fprintf(io.Out, "For pricing information visit: https://docs.fly.io/about/pricing\n")
 
 		msg := "Select configuration:"
 		configurations := postgresConfigurations(input.Manager)
@@ -456,6 +532,9 @@ type ClusterParams struct {
 	ForkFrom    string
 	Autostart   bool
 	ScaleToZero *bool
+	// Network is the custom private network to create the cluster on. Empty
+	// means the organization's default network.
+	Network string
 }
 
 func postgresConfigurations(manager string) []PostgresConfiguration {
