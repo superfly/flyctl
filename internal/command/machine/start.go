@@ -156,9 +156,12 @@ func startSelected(ctx context.Context, appName string, machine *fly.Machine, co
 	if !confirmedStart {
 		if err = tracing.WorkflowPhase(ctx, "request_start", func(ctx context.Context) error {
 			err := Start(ctx, appName, machine)
-			var refusal *flaps.FlapsError
-			if machine.Version != "" && machine.LeaseNonce != "" && errors.As(err, &refusal) &&
-				refusal.ResponseStatusCode == http.StatusTooManyRequests && refusal.Error() == "resource_exhausted: rate limit exceeded" {
+			if machine.Version == "" || err == nil {
+				return err
+			}
+			var rateLimit *flaps.FlapsError
+			if machine.LeaseNonce != "" && errors.As(err, &rateLimit) &&
+				rateLimit.ResponseStatusCode == http.StatusTooManyRequests && rateLimit.Error() == "resource_exhausted: rate limit exceeded" {
 				select {
 				case <-ctx.Done():
 					return ctx.Err()
@@ -171,8 +174,16 @@ func startSelected(ctx context.Context, appName string, machine *fly.Machine, co
 
 				return nil
 			}
-			created := startRefusedWhileCreated(err)
-			if machine.Version == "" || (!created && !startAlreadyInProgress(err)) {
+			refusal := startPreconditionMessage(err)
+			if refusal == buildNotReady {
+				// A build can already report stopped. Start waits on the build owner.
+				retryCtx, cancel := context.WithTimeout(ctx, time.Minute)
+				defer cancel()
+				confirmedStart, err = startIfStillIn(retryCtx, appName, machine, fly.MachineStateStopped)
+				return err
+			}
+			created := refusal == refusedWhileCreated
+			if !created && !startAlreadyInProgress(err) {
 				return err
 			}
 
@@ -321,10 +332,17 @@ func startRefusedWhileStopping(err error) bool {
 		strings.TrimPrefix(apiErr.Error(), "failed_precondition: ") == "unable to start machine from current state: 'stopping'"
 }
 
-func startRefusedWhileCreated(err error) bool {
+const (
+	refusedWhileCreated = "unable to start machine from current state: 'created'"
+	buildNotReady       = "machine build not ready, retry the start request"
+)
+
+func startPreconditionMessage(err error) string {
 	var apiErr *flaps.FlapsError
-	return errors.As(err, &apiErr) && apiErr.ResponseStatusCode == http.StatusPreconditionFailed &&
-		strings.TrimPrefix(apiErr.Error(), "failed_precondition: ") == "unable to start machine from current state: 'created'"
+	if !errors.As(err, &apiErr) || apiErr.ResponseStatusCode != http.StatusPreconditionFailed {
+		return ""
+	}
+	return strings.TrimPrefix(apiErr.Error(), "failed_precondition: ")
 }
 
 func Start(ctx context.Context, appName string, machine *fly.Machine) (err error) {

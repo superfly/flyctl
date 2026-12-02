@@ -38,13 +38,14 @@ func TestMayAlreadyBeStarting(t *testing.T) {
 		{http.StatusConflict, "machine still attempting to start", true},
 	} {
 		err := fmt.Errorf("start: %w", &flaps.FlapsError{ResponseStatusCode: tc.status, OriginalError: errors.New(tc.message)})
-		if got := startRefusedWhileCreated(err) || startAlreadyInProgress(err); got != tc.want {
+		message := startPreconditionMessage(err)
+		if got := message == refusedWhileCreated || message == buildNotReady || startAlreadyInProgress(err); got != tc.want {
 			t.Errorf("status %d, message %q: got %v, want %v", tc.status, tc.message, got, tc.want)
 		}
 	}
 }
 
-func TestStartAfterCreation(t *testing.T) {
+func TestStartAfterRefusal(t *testing.T) {
 	original := &fly.Machine{ID: "machine", Version: "v1", LeaseNonce: "original"}
 	for _, tc := range []struct {
 		name, state, version, nonce         string
@@ -84,17 +85,23 @@ type startTransport func(*http.Request) (*http.Response, error)
 
 func (f startTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func TestRunMachineStartDuringCreation(t *testing.T) {
+func TestRunMachineStartDuringBuild(t *testing.T) {
+	const created = "unable to start machine from current state: 'created'"
+	const building = "machine build not ready, retry the start request"
 	for _, tc := range []struct {
-		settledState string
-		wantStarts   int
+		name, initialState, refusal, settledState string
+		retryRefused                              bool
+		wantStarts, wantWaits                     int
 	}{
-		{"started", 1},
-		{"stopped", 2},
+		{"created then started", "created", created, "started", false, 1, 1},
+		{"building then started", "stopped", building, "started", false, 1, 0},
+		{"created then stopped", "created", created, "stopped", false, 2, 1},
+		{"build finishes", "stopped", building, "stopped", false, 2, 0},
+		{"build still pending", "stopped", building, "stopped", true, 2, 0},
 	} {
-		t.Run(tc.settledState, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			const path = "/v1/apps/test-app/machines/test-machine"
-			state := "created"
+			state := tc.initialState
 			starts, waits := 0, 0
 			client, err := flaps.NewWithOptions(t.Context(), flaps.NewClientOpts{Transport: startTransport(func(r *http.Request) (*http.Response, error) {
 				status, body := http.StatusOK, "{}"
@@ -106,10 +113,13 @@ func TestRunMachineStartDuringCreation(t *testing.T) {
 				case "POST " + path + "/start":
 					starts++
 					require.Equal(t, []string{"held"}, r.Header[flaps.NonceHeader])
-					if starts == 1 {
-						require.Equal(t, "created", state)
+					if starts == 1 || tc.retryRefused {
+						require.Equal(t, tc.initialState, state)
 						status = http.StatusPreconditionFailed
-						body = `{"error":"failed_precondition: unable to start machine from current state: 'created'"}`
+						body = fmt.Sprintf(`{"error":%q}`, "failed_precondition: "+tc.refusal)
+						if tc.refusal == building {
+							state = tc.settledState
+						}
 					} else {
 						require.Equal(t, "stopped", state)
 						state = "started"
@@ -133,9 +143,15 @@ func TestRunMachineStartDuringCreation(t *testing.T) {
 			ios, _, out, _ := iostreams.Test()
 			ctx := iostreams.NewContext(flag.NewContext(t.Context(), cmd.Flags()), ios)
 			ctx = appconfig.WithName(ctx, "test-app")
-			require.NoError(t, runMachineStart(flapsutil.NewContextWithClient(ctx, client)))
-			require.Equal(t, 1, waits)
+			err = runMachineStart(flapsutil.NewContextWithClient(ctx, client))
+			require.Equal(t, tc.wantWaits, waits)
 			require.Equal(t, tc.wantStarts, starts)
+			if tc.retryRefused {
+				require.ErrorContains(t, err, "failed_precondition: "+tc.refusal)
+				require.NotContains(t, out.String(), "test-machine has been started")
+				return
+			}
+			require.NoError(t, err)
 			require.Contains(t, out.String(), "test-machine has been started")
 		})
 	}
