@@ -4,15 +4,19 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/spf13/cobra"
+	clientsignals "github.com/superfly/client-signals/go"
 	"github.com/superfly/flyctl/internal/command/auth/webauth"
 
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/prompt"
+	"github.com/superfly/flyctl/internal/state"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -31,7 +35,11 @@ With ` + "`--interactive`" + ` or any of ` + "`--email`" + `, ` + "`--password`"
 in with email and password instead, prompting for missing values in a
 terminal. Browser login can't run in CI without a terminal; set
 ` + "`FLY_API_TOKEN`" + ` there instead. If ` + "`FLY_ACCESS_TOKEN`" + ` or ` + "`FLY_API_TOKEN`" + ` is
-set, fly keeps using it instead of the saved login, and warns you.`
+set, fly keeps using it instead of the saved login, and warns you.
+
+Run by a coding agent, it checks the saved login first and stops if it
+still works, rather than waiting on a browser approval nobody asked for.
+Use ` + "`--force`" + ` to log in again anyway.`
 		short = "Log in to Fly.io"
 	)
 
@@ -58,6 +66,10 @@ set, fly keeps using it instead of the saved login, and warns you.`
 		flag.String{
 			Name:        "code",
 			Description: "Finish a login that is waiting for approval, with the one-time code its approval page shows",
+		},
+		flag.Bool{
+			Name:        "force",
+			Description: "Log in again even if a coding agent runs this while the saved login still works",
 		},
 	)
 
@@ -92,6 +104,11 @@ func runLogin(ctx context.Context) error {
 	case interactive, email != "", password != "", otp != "":
 		token, err = runShellLogin(ctx, email, password, otp)
 	default:
+		if email := stillLoggedIn(ctx); email != "" {
+			fmt.Fprintf(iostreams.FromContext(ctx).Out, "Already logged in as %s. Run `fly auth login --force` to log in again.\n", email)
+
+			return nil
+		}
 		token, err = webauth.RunWebLogin(ctx, false)
 	}
 	if err != nil {
@@ -109,6 +126,42 @@ func runLogin(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// detectOperator is a variable so tests can play a coding agent.
+var detectOperator = func() string { return clientsignals.DetectOnce().Operator() }
+
+// stillLoggedInTimeout bounds the check, which must not hold up a login.
+const stillLoggedInTimeout = 10 * time.Second
+
+// stillLoggedIn returns the user's email when a coding agent runs a browser
+// login while the saved login still works. Agents often log in again on
+// reflex, then wait out a browser approval nobody is there to give. It
+// returns "" whenever a login should go ahead: --force, a person running it,
+// a token in the environment (which the saved login can't override), or a
+// saved login that is missing, rejected or can't be checked.
+func stillLoggedIn(ctx context.Context) string {
+	if flag.GetBool(ctx, "force") || detectOperator() != "agent" {
+		return ""
+	}
+	if os.Getenv(config.AccessTokenEnvKey) != "" || os.Getenv(config.APITokenEnvKey) != "" {
+		return ""
+	}
+
+	token, err := config.ReadAccessToken(state.ConfigFile(ctx))
+	if err != nil || token == "" {
+		return ""
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, stillLoggedInTimeout)
+	defer cancel()
+
+	user, err := flyutil.NewClientFromOptions(ctx, fly.ClientOptions{AccessToken: token}).GetCurrentUser(ctx)
+	if err != nil || user == nil {
+		return ""
+	}
+
+	return user.Email
 }
 
 func loginTokenOverrideWarning() string {

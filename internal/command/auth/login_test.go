@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 
 	"github.com/spf13/pflag"
@@ -30,6 +31,7 @@ func loginTestContext(t *testing.T, dir, apiBaseURL, code string) (context.Conte
 
 	fs := pflag.NewFlagSet("login", pflag.ContinueOnError)
 	fs.Bool("interactive", false, "")
+	fs.Bool("force", false, "")
 	for _, name := range []string{"email", "password", "otp", "code"} {
 		fs.String(name, "", "")
 	}
@@ -89,4 +91,84 @@ func TestRunLoginWithCode(t *testing.T) {
 	assert.Equal(t, "tok123", token)
 	assert.Contains(t, stdout.String(), "agent@example.com")
 	assert.NoFileExists(t, pendingPath)
+}
+
+func TestRunLoginByAgentWhileLoggedIn(t *testing.T) {
+	cases := []struct {
+		name      string
+		operator  string
+		saved     string // the saved login's token
+		force     bool
+		envToken  bool
+		wantLogin bool // a new browser login starts
+	}{
+		{name: "agent, saved login works", operator: "agent", saved: "good"},
+		{name: "agent, saved login rejected", operator: "agent", saved: "expired", wantLogin: true},
+		{name: "agent, no saved login", operator: "agent", wantLogin: true},
+		{name: "agent with --force", operator: "agent", saved: "good", force: true, wantLogin: true},
+		{name: "agent with a token in the environment", operator: "agent", saved: "good", envToken: true, wantLogin: true},
+		{name: "person", operator: "interactive", saved: "good", wantLogin: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := logoutTestDir(t)
+			for _, key := range []string{"CI", "GITHUB_ACTIONS", "CONTINUOUS_INTEGRATION", "BUILD_NUMBER", "RUN_ID", config.AccessTokenEnvKey, config.APITokenEnvKey} {
+				t.Setenv(key, "") // restores the original value after the test
+				os.Unsetenv(key)
+			}
+			if tc.envToken {
+				t.Setenv(config.APITokenEnvKey, "from-env")
+			}
+			t.Setenv("PATH", t.TempDir()) // no browser opens
+
+			old := detectOperator
+			detectOperator = func() string { return tc.operator }
+			t.Cleanup(func() { detectOperator = old })
+
+			if tc.saved != "" {
+				require.NoError(t, config.SetAccessToken(filepath.Join(dir, config.FileName), tc.saved))
+			}
+
+			var sessions atomic.Int32
+			ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/graphql":
+					if r.Header.Get("Authorization") != "FlyV1 good" && r.Header.Get("Authorization") != "Bearer good" {
+						w.WriteHeader(http.StatusUnauthorized)
+						fmt.Fprint(w, `{"errors":[{"message":"unauthorized"}]}`)
+						return
+					}
+					fmt.Fprint(w, `{"data":{"viewer":{"__typename":"User","id":"u1","email":"agent@example.com"}}}`)
+				case "/api/v1/cli_sessions":
+					// Seeing the login start is enough; fail it at once.
+					sessions.Add(1)
+					w.WriteHeader(http.StatusInternalServerError)
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer ts.Close()
+			fly.SetBaseURL(ts.URL)
+
+			ctx, stdout := loginTestContext(t, dir, ts.URL, "")
+			if tc.force {
+				require.NoError(t, flag.FromContext(ctx).Set("force", "true"))
+			}
+
+			err := runLogin(ctx)
+
+			if tc.wantLogin {
+				require.Error(t, err)
+				assert.Equal(t, int32(1), sessions.Load(), "no new login started")
+				assert.NotContains(t, stdout.String(), "Already logged in")
+
+				return
+			}
+			require.NoError(t, err)
+			assert.Zero(t, sessions.Load(), "started a login while the saved one works")
+			assert.Contains(t, stdout.String(), "Already logged in as agent@example.com")
+			assert.Contains(t, stdout.String(), "fly auth login --force")
+		})
+	}
 }
