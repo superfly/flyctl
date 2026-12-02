@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -107,7 +108,9 @@ func NewServer(ctx context.Context, p *ConnectParams) (*Server, error) {
 
 		listener, err = net.ListenTCP("tcp", addr)
 		if err != nil {
-			return nil, err
+			// CheckLocalPort can pass while a proxy started moments earlier
+			// is still opening its tunnel and has yet to bind.
+			return nil, portInUseError(addr.String(), "another local port", err)
 		}
 
 		if localPort == "0" {
@@ -147,6 +150,41 @@ func selectInstance(ctx context.Context, org, app string, c *agent.Client) (inst
 	}
 
 	return instances.Addresses[selected], nil
+}
+
+// CheckLocalPort reports whether the local port a proxy will listen on is
+// free, so a command can fail in under a second, before it looks anything up
+// or opens a tunnel. Non-numeric ports (unix socket paths) are not checked.
+func CheckLocalPort(bindAddr, port string) error {
+	if _, err := strconv.Atoi(port); err != nil || port == "0" {
+		return nil
+	}
+
+	addr := listenAddr(bindAddr, port)
+
+	listener, err := net.Listen("tcp", addr)
+	if err != nil {
+		return portInUseError(addr, "another port with --local-port", err)
+	}
+
+	return listener.Close()
+}
+
+// portInUseError explains a bind error for a taken port and says how to pick
+// another; other errors are returned unchanged.
+func portInUseError(addr, another string, err error) error {
+	if !isAddrInUse(err) {
+		return err
+	}
+
+	// The net.OpError repeats the address; keep only its cause.
+	cause := err
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		cause = opErr.Err
+	}
+
+	return fmt.Errorf("%s is already in use, often by a proxy that is still running. Connect through that one, stop it, or choose %s (0 picks a free one): %w", addr, another, cause)
 }
 
 // listenAddr joins a bind address and port so that IPv6 addresses work. A
