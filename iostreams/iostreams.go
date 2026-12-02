@@ -254,8 +254,8 @@ func (s *IOStreams) SetAgentRun(marker string) {
 
 // AgentRun names the environment variable showing that a coding agent ran
 // flyctl, whether or not FLY_NO_PROMPT=1 is also set, or is "" when no agent
-// did or FLY_NO_PROMPT=0 says a person is answering. Commands that wait for a
-// person, such as fly status --watch, use it to refuse instead of waiting.
+// did or FLY_NO_PROMPT=0 says a person is answering. fly status --watch uses
+// it to refuse rather than run until a Ctrl-C that never comes.
 func (s *IOStreams) AgentRun() string {
 	return s.agentRun
 }

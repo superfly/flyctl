@@ -29,8 +29,6 @@ func TestWatchNeedsPersonAtTerminal(t *testing.T) {
 		{name: "stdin redirected", stdoutTTY: true, wantErr: refused},
 		{name: "stdout piped", stdinTTY: true, wantErr: refused},
 		{name: "coding agent with a terminal", stdinTTY: true, stdoutTTY: true, neverPrompt: true, agent: "CURSOR_AGENT", wantErr: refused},
-		// Under FLY_NO_PROMPT=1 the agent check is all that stops the loop.
-		{name: "coding agent with a terminal and FLY_NO_PROMPT=1", stdinTTY: true, stdoutTTY: true, neverPrompt: true, agent: "CLAUDECODE", wantErr: refused},
 		{name: "terminal", stdinTTY: true, stdoutTTY: true, wantErr: "--rate must be"},
 		{name: "terminal, FLY_NO_PROMPT=1", stdinTTY: true, stdoutTTY: true, neverPrompt: true, wantErr: "--rate must be"},
 	} {
@@ -59,5 +57,26 @@ func TestWatchRefusalSuggestsPlainStatus(t *testing.T) {
 
 	err := runWatch(ctx)
 	assert.EqualError(t, err, "--watch is not supported for non-interactive sessions")
+	assert.Equal(t, "Run fly status without --watch to see the status once.", flyerr.GetErrorSuggestion(err))
+}
+
+// With a terminal, the refusal says which agent marker caused it and how a
+// person gets --watch back; without one, the missing terminal is reason enough.
+func TestWatchRefusalNamesAgentMarker(t *testing.T) {
+	ios, _, _, _ := iostreams.Test()
+	ios.SetStdinTTY(true)
+	ios.SetStdoutTTY(true)
+	ios.SetAgentRun("CLAUDECODE")
+
+	err := runWatch(iostreams.NewContext(context.Background(), ios))
+	assert.EqualError(t, err, "--watch is not supported for non-interactive sessions")
+
+	suggestion := flyerr.GetErrorSuggestion(err)
+	assert.Contains(t, suggestion, "CLAUDECODE is set")
+	assert.Contains(t, suggestion, "Run fly status without --watch")
+	assert.Contains(t, suggestion, "FLY_NO_PROMPT=0")
+
+	ios.SetStdoutTTY(false)
+	err = runWatch(iostreams.NewContext(context.Background(), ios))
 	assert.Equal(t, "Run fly status without --watch to see the status once.", flyerr.GetErrorSuggestion(err))
 }
