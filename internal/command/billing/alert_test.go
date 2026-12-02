@@ -148,13 +148,16 @@ func TestUsageFlags(t *testing.T) {
 	h := harness{}
 
 	r := h.run(t, runUsage, "usage", "--org", "acme", "--from", "2026-11-01")
-	assert.EqualError(t, r.err, "--from and --to go with --by app; --by product shows this billing period")
+	assert.EqualError(t, r.err, "--from and --to go with --by app or sprite; --by product shows this billing period")
 
 	r = h.run(t, runUsage, "usage", "--org", "acme", "--by", "region")
-	assert.EqualError(t, r.err, `--by is product or app, not "region"`)
+	assert.EqualError(t, r.err, `--by is product, app or sprite, not "region"`)
 
 	r = h.run(t, runUsage, "usage", "--org", "acme", "--by", "app", "--from", "2026-10-01", "--to", "2026-11-30")
 	assert.EqualError(t, r.err, "--by app covers 35 days at most")
+
+	r = h.run(t, runUsage, "usage", "--org", "acme", "--by", "sprite", "--from", "2026-10-01", "--to", "2026-11-30")
+	assert.EqualError(t, r.err, "--by sprite covers 35 days at most")
 
 	r = h.run(t, runUsage, "usage", "--org", "acme", "--by", "app", "--from", "2026-11-30", "--to", "2026-11-01")
 	assert.EqualError(t, r.err, "--to must not be before --from")
@@ -166,9 +169,10 @@ func TestUsageFlags(t *testing.T) {
 func TestUsageByApp(t *testing.T) {
 	calls := 0
 	h := harness{}
-	h.uiex.GetBillingCostsFunc = func(_ context.Context, slug string, start, end time.Time) (*uiex.BillingCosts, time.Duration, error) {
+	h.uiex.GetBillingCostsFunc = func(_ context.Context, slug string, start, end time.Time, groupBy string) (*uiex.BillingCosts, time.Duration, error) {
 		calls++
 		assert.Equal(t, "acme", slug)
+		assert.Equal(t, "app", groupBy)
 		assert.Equal(t, "2026-11-01", start.Format(time.DateOnly))
 		assert.Equal(t, "2026-11-30", end.Format(time.DateOnly))
 
@@ -206,12 +210,42 @@ func TestUsageByApp(t *testing.T) {
 	}
 }
 
+func TestUsageBySprite(t *testing.T) {
+	h := harness{}
+	h.uiex.GetBillingCostsFunc = func(_ context.Context, _ string, _, _ time.Time, groupBy string) (*uiex.BillingCosts, time.Duration, error) {
+		assert.Equal(t, "sprite", groupBy)
+		sprite := func(name string) *uiex.BillingCostSprite { return &uiex.BillingCostSprite{Name: name} }
+
+		return &uiex.BillingCosts{LineItems: []uiex.BillingCostItem{
+			{Name: "Sprites CPU", Total: 120.4, SpriteInfo: sprite("dev")},
+			{Name: "Sprites Reserved RAM", Total: 30, SpriteInfo: sprite("dev")},
+			{Name: "Sprites CPU", Total: 210, SpriteInfo: sprite("ci")},
+			{Name: "Machines", Total: 500, AppInfo: &uiex.BillingCostApp{Name: "web"}},
+		}}, 0, nil
+	}
+
+	r := h.run(t, runUsage, "usage", "--org", "acme", "--by", "sprite", "--from", "2026-11-01", "--to", "2026-11-30", "--json")
+	require.NoError(t, r.err)
+	assert.JSONEq(t, `{
+		"organization": "acme", "from": "2026-11-01", "to": "2026-11-30",
+		"sprites": [{"sprite":"ci","total_cents":210},{"sprite":"dev","total_cents":150},{"sprite":"Other","total_cents":500}],
+		"total_cents": 860
+	}`, r.stdout)
+
+	r = h.run(t, runUsage, "usage", "--org", "acme", "--by", "sprite", "--from", "2026-11-01", "--to", "2026-11-30")
+	require.NoError(t, r.err)
+	assert.Regexp(t, `SPRITE\s+│\s+AMOUNT`, r.stdout)
+	for _, want := range []string{"ci", "$2.10", "dev", "$1.50", "Other", "$5.00", "Total", "$8.60"} {
+		assert.Contains(t, r.stdout, want)
+	}
+}
+
 func TestUsageByAppGivesUp(t *testing.T) {
 	defer func(d time.Duration) { costsWait = d }(costsWait)
 	costsWait = 0
 
 	h := harness{}
-	h.uiex.GetBillingCostsFunc = func(context.Context, string, time.Time, time.Time) (*uiex.BillingCosts, time.Duration, error) {
+	h.uiex.GetBillingCostsFunc = func(context.Context, string, time.Time, time.Time, string) (*uiex.BillingCosts, time.Duration, error) {
 		return nil, 5 * time.Second, nil
 	}
 

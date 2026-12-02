@@ -75,7 +75,7 @@ func (m *mockUIEXClient) GetCreditCheckout(ctx context.Context, orgSlug, id stri
 	return nil, nil
 }
 
-func (m *mockUIEXClient) GetBillingCosts(ctx context.Context, orgSlug string, start, end time.Time) (*uiex.BillingCosts, time.Duration, error) {
+func (m *mockUIEXClient) GetBillingCosts(ctx context.Context, orgSlug string, start, end time.Time, groupBy string) (*uiex.BillingCosts, time.Duration, error) {
 	return nil, 0, nil
 }
 

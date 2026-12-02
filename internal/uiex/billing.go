@@ -98,13 +98,18 @@ type CreditCheckout struct {
 }
 
 type BillingCostItem struct {
-	Name     string          `json:"name"`
-	Quantity *float64        `json:"quantity"`
-	Total    float64         `json:"total"`
-	AppInfo  *BillingCostApp `json:"app_info"`
+	Name       string             `json:"name"`
+	Quantity   *float64           `json:"quantity"`
+	Total      float64            `json:"total"`
+	AppInfo    *BillingCostApp    `json:"app_info"`
+	SpriteInfo *BillingCostSprite `json:"sprite_info"`
 }
 
 type BillingCostApp struct {
+	Name string `json:"name"`
+}
+
+type BillingCostSprite struct {
 	Name string `json:"name"`
 }
 
@@ -177,10 +182,11 @@ func (c *Client) GetCreditCheckout(ctx context.Context, orgSlug, id string) (*Cr
 }
 
 // GetBillingCosts returns nil and how long to wait while Fly.io gathers the costs.
-func (c *Client) GetBillingCosts(ctx context.Context, orgSlug string, start, end time.Time) (*BillingCosts, time.Duration, error) {
+func (c *Client) GetBillingCosts(ctx context.Context, orgSlug string, start, end time.Time, groupBy string) (*BillingCosts, time.Duration, error) {
 	query := url.Values{
 		"start_date": {start.Format(time.DateOnly)},
 		"end_date":   {end.Format(time.DateOnly)},
+		"group_by":   {groupBy},
 	}
 	res, err := c.billingRequest(ctx, http.MethodGet, orgBillingPath(orgSlug, "/costs")+"?"+query.Encode(), nil)
 	if err != nil {

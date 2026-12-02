@@ -37,7 +37,7 @@ type UiexClient struct {
 	ClearSpendAlertFunc      func(ctx context.Context, orgSlug string) error
 	CreateCreditCheckoutFunc func(ctx context.Context, orgSlug string, amountCents int) (*uiex.CreditCheckout, error)
 	GetCreditCheckoutFunc    func(ctx context.Context, orgSlug, id string) (*uiex.CreditCheckout, error)
-	GetBillingCostsFunc      func(ctx context.Context, orgSlug string, start, end time.Time) (*uiex.BillingCosts, time.Duration, error)
+	GetBillingCostsFunc      func(ctx context.Context, orgSlug string, start, end time.Time, groupBy string) (*uiex.BillingCosts, time.Duration, error)
 	RequestMPPChallengeFunc  func(ctx context.Context, orgSlug string, dollars int) (*uiex.MPPChallenge, error)
 	PayMPPFunc               func(ctx context.Context, orgSlug string, dollars int, challenge *uiex.MPPChallenge, spt string) (*uiex.MPPPurchase, error)
 }
@@ -218,9 +218,9 @@ func (m *UiexClient) GetCreditCheckout(ctx context.Context, orgSlug, id string) 
 	return &uiex.CreditCheckout{ID: id}, nil
 }
 
-func (m *UiexClient) GetBillingCosts(ctx context.Context, orgSlug string, start, end time.Time) (*uiex.BillingCosts, time.Duration, error) {
+func (m *UiexClient) GetBillingCosts(ctx context.Context, orgSlug string, start, end time.Time, groupBy string) (*uiex.BillingCosts, time.Duration, error) {
 	if m.GetBillingCostsFunc != nil {
-		return m.GetBillingCostsFunc(ctx, orgSlug, start, end)
+		return m.GetBillingCostsFunc(ctx, orgSlug, start, end, groupBy)
 	}
 
 	return &uiex.BillingCosts{}, 0, nil

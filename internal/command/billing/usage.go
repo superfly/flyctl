@@ -24,21 +24,22 @@ func newUsage() *cobra.Command {
 	const (
 		short = "Show this month's usage"
 		long  = `Show this billing period's usage by product and what the usage invoice
-comes to after credits, as on the billing page. With --by app, show the cost
-of each app from --from to --to instead. A paid plan's fee has its own invoice
-and isn't in these totals.`
+comes to after credits, as on the billing page. With --by app or --by sprite,
+show the cost of each app or Sprite from --from to --to instead. A paid plan's
+fee has its own invoice and isn't in these totals.`
 	)
 
 	cmd := command.New("usage", short, long, runUsage, command.RequireSession)
 	cmd.Args = cobra.NoArgs
 	cmd.Example = `  fly billing usage -o my-org
-  fly billing usage -o my-org --by app --from 2026-11-01 --to 2026-11-30`
+  fly billing usage -o my-org --by app --from 2026-11-01 --to 2026-11-30
+  fly billing usage -o my-org --by sprite`
 	flag.Add(cmd,
 		flag.Org(),
 		flag.JSONOutput(),
-		flag.String{Name: "by", Default: "product", Description: "Break usage down by product or app"},
-		flag.String{Name: "from", Description: "With --by app: the first day, YYYY-MM-DD (default: the 1st of this month)"},
-		flag.String{Name: "to", Description: "With --by app: the last day, YYYY-MM-DD (default: today; 35 days at most)"},
+		flag.String{Name: "by", Default: "product", Description: "Break usage down by product, app or sprite"},
+		flag.String{Name: "from", Description: "With --by app or sprite: the first day, YYYY-MM-DD (default: the 1st of this month)"},
+		flag.String{Name: "to", Description: "With --by app or sprite: the last day, YYYY-MM-DD (default: today; 35 days at most)"},
 	)
 
 	return cmd
@@ -48,13 +49,13 @@ func runUsage(ctx context.Context) error {
 	switch by := flag.GetString(ctx, "by"); by {
 	case "product":
 		if flag.GetString(ctx, "from") != "" || flag.GetString(ctx, "to") != "" {
-			return fmt.Errorf("--from and --to go with --by app; --by product shows this billing period")
+			return fmt.Errorf("--from and --to go with --by app or sprite; --by product shows this billing period")
 		}
 		return runUsageByProduct(ctx)
-	case "app":
-		return runUsageByApp(ctx)
+	case "app", "sprite":
+		return runUsageByCost(ctx, by)
 	default:
-		return fmt.Errorf("--by is product or app, not %q", by)
+		return fmt.Errorf("--by is product, app or sprite, not %q", by)
 	}
 }
 
@@ -105,7 +106,20 @@ type usageByApp struct {
 	TotalCents   int       `json:"total_cents"`
 }
 
-func runUsageByApp(ctx context.Context) error {
+type spriteCost struct {
+	Sprite     string `json:"sprite"`
+	TotalCents int    `json:"total_cents"`
+}
+
+type usageBySprite struct {
+	Organization string       `json:"organization"`
+	From         string       `json:"from"`
+	To           string       `json:"to"`
+	Sprites      []spriteCost `json:"sprites"`
+	TotalCents   int          `json:"total_cents"`
+}
+
+func runUsageByCost(ctx context.Context, by string) error {
 	now := time.Now().UTC()
 	from := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
 	to := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
@@ -125,7 +139,7 @@ func runUsageByApp(ctx context.Context) error {
 		return fmt.Errorf("--to must not be before --from")
 	}
 	if to.Sub(from) > 35*24*time.Hour {
-		return fmt.Errorf("--by app covers 35 days at most")
+		return fmt.Errorf("--by %s covers 35 days at most", by)
 	}
 
 	org, err := selectOrg(ctx)
@@ -140,7 +154,7 @@ func runUsageByApp(ctx context.Context) error {
 	var costs *uiex.BillingCosts
 	for {
 		var wait time.Duration
-		costs, wait, err = client.GetBillingCosts(ctx, org.RawSlug, from, to)
+		costs, wait, err = client.GetBillingCosts(ctx, org.RawSlug, from, to, by)
 		if err != nil {
 			return err
 		}
@@ -169,8 +183,11 @@ func runUsageByApp(ctx context.Context) error {
 	var total float64
 	for _, item := range costs.LineItems {
 		name := "Other"
-		if item.AppInfo != nil && item.AppInfo.Name != "" {
+		switch {
+		case by == "app" && item.AppInfo != nil && item.AppInfo.Name != "":
 			name = item.AppInfo.Name
+		case by == "sprite" && item.SpriteInfo != nil && item.SpriteInfo.Name != "":
+			name = item.SpriteInfo.Name
 		}
 		byApp[name] += item.Total
 		total += item.Total
@@ -194,6 +211,9 @@ func runUsageByApp(ctx context.Context) error {
 	out.TotalCents = int(math.Round(total))
 
 	if config.FromContext(ctx).JSONOutput {
+		if by == "sprite" {
+			return render.JSON(io.Out, out.bySprite())
+		}
 		return render.JSON(io.Out, out)
 	}
 
@@ -204,5 +224,18 @@ func runUsageByApp(ctx context.Context) error {
 	}
 	rows = append(rows, []string{"Total", money(out.TotalCents)})
 
-	return render.Table(io.Out, "", rows, "App", "Amount")
+	header := "App"
+	if by == "sprite" {
+		header = "Sprite"
+	}
+
+	return render.Table(io.Out, "", rows, header, "Amount")
+}
+
+func (u usageByApp) bySprite() usageBySprite {
+	out := usageBySprite{Organization: u.Organization, From: u.From, To: u.To, Sprites: []spriteCost{}, TotalCents: u.TotalCents}
+	for _, app := range u.Apps {
+		out.Sprites = append(out.Sprites, spriteCost{Sprite: app.App, TotalCents: app.TotalCents})
+	}
+	return out
 }

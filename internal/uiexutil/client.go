@@ -39,7 +39,7 @@ type Client interface {
 	ClearSpendAlert(ctx context.Context, orgSlug string) error
 	CreateCreditCheckout(ctx context.Context, orgSlug string, amountCents int) (*uiex.CreditCheckout, error)
 	GetCreditCheckout(ctx context.Context, orgSlug, id string) (*uiex.CreditCheckout, error)
-	GetBillingCosts(ctx context.Context, orgSlug string, start, end time.Time) (*uiex.BillingCosts, time.Duration, error)
+	GetBillingCosts(ctx context.Context, orgSlug string, start, end time.Time, groupBy string) (*uiex.BillingCosts, time.Duration, error)
 	RequestMPPChallenge(ctx context.Context, orgSlug string, dollars int) (*uiex.MPPChallenge, error)
 	PayMPP(ctx context.Context, orgSlug string, dollars int, challenge *uiex.MPPChallenge, spt string) (*uiex.MPPPurchase, error)
 

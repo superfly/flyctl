@@ -253,6 +253,7 @@ func TestGetBillingCosts(t *testing.T) {
 		assert.Equal(t, "/api/v1/organizations/acme/billing/costs", r.URL.Path)
 		assert.Equal(t, "2026-11-01", r.URL.Query().Get("start_date"))
 		assert.Equal(t, "2026-11-30", r.URL.Query().Get("end_date"))
+		assert.Equal(t, "sprite", r.URL.Query().Get("group_by"))
 
 		if calls == 1 {
 			w.Header().Set("Retry-After", "3")
@@ -260,22 +261,23 @@ func TestGetBillingCosts(t *testing.T) {
 			w.Write([]byte(`{"data":{"status":"pending"}}`))
 			return
 		}
-		w.Write([]byte(`{"data":{"summary":{"total_cost":12.4},"line_items":[{"name":"Machines","total":12.4,"app_info":{"id":1234,"name":"web"}}]}}`))
+		w.Write([]byte(`{"data":{"summary":{"total_cost":12.4},"line_items":[{"name":"Sprites CPU","total":12.4,"app_info":null,"sprite_info":{"name":"dev"}}]}}`))
 	})
 
 	start := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
 	end := time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC)
 
-	costs, wait, err := client.GetBillingCosts(ctx, "acme", start, end)
+	costs, wait, err := client.GetBillingCosts(ctx, "acme", start, end, "sprite")
 	require.NoError(t, err)
 	assert.Nil(t, costs)
 	assert.Equal(t, 3*time.Second, wait)
 
-	costs, wait, err = client.GetBillingCosts(ctx, "acme", start, end)
+	costs, wait, err = client.GetBillingCosts(ctx, "acme", start, end, "sprite")
 	require.NoError(t, err)
 	assert.Zero(t, wait)
 	assert.Equal(t, 12.4, costs.TotalCost)
-	assert.Equal(t, "web", costs.LineItems[0].AppInfo.Name)
+	assert.Nil(t, costs.LineItems[0].AppInfo)
+	assert.Equal(t, "dev", costs.LineItems[0].SpriteInfo.Name)
 }
 
 func testChallengeHeader(t *testing.T) string {
