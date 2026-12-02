@@ -138,8 +138,8 @@ func newConsole() *cobra.Command {
 		long  = `Open an interactive shell on one of the app's started Machines, or run a
 single command with ` + "`--command`" + `. A shell gets a pseudo-terminal, also when
 the command is just sh or bash; any other command does not unless you pass
-` + "`--pty`" + `. You connect as root unless you set ` + "`--user`" + `. fly exits
-with the remote command's or shell's exit status.
+` + "`--pty`" + `. You connect as root unless you set ` + "`--user`" + `. With
+` + "`--command`" + `, fly exits with the command's exit status.
 
 By default the first started Machine is used (filtered by ` + "`--region`" + `
 or ` + "`--process-group`" + ` if set). Pick one with ` + "`--machine`" + `, or choose
