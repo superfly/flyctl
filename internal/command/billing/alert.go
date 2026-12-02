@@ -24,7 +24,7 @@ func newAlert() *cobra.Command {
 		short = "Show the organization's spend alert"
 		long  = `Show the organization's spend alert. Fly.io emails the org's admins and
 billing email when this month's usage invoice, after credits, reaches 90% and
-100% of the amount. The alert stops nothing.`
+100% of the amount. The alert stops nothing. Org admins only.`
 	)
 
 	cmd := command.New("alert", short, long, runAlert, command.RequireSession)

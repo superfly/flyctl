@@ -170,6 +170,25 @@ Spend alert:       $50.00 (not reached)
 `, r.stdout)
 }
 
+func TestOverviewForMember(t *testing.T) {
+	h := harness{orgs: []orgState{{Status: "CURRENT", Card: true, Credit: 1000, Role: "member"}}}
+	summary := testSummary()
+	summary.SpendAlertAvailable, summary.SpendAlert = false, nil
+	h.uiex.GetBillingSummaryFunc = func(context.Context, string) (*uiex.BillingSummary, error) { return summary, nil }
+
+	r := h.run(t, runOverview, "", "--org", "acme")
+	require.NoError(t, r.err)
+	assert.Contains(t, r.stdout, "This month:        Nov 1 to Dec 1, 2026: usage $12.40, credit used $10.00, due $2.40\n")
+	assert.NotContains(t, r.stdout, "Spend alert")
+
+	r = h.run(t, runOverview, "", "--org", "acme", "--json")
+	require.NoError(t, r.err)
+	got := decode(t, r.stdout)
+	assert.Contains(t, got, "spend_alert")
+	assert.Nil(t, got["spend_alert"])
+	assert.Equal(t, []any{}, got["unavailable"])
+}
+
 func TestOverviewJSON(t *testing.T) {
 	h := harness{orgs: []orgState{{Status: "PREPAID_CREDITS_EXHAUSTED", Credit: -5}}}
 	h.uiex.GetBillingSummaryFunc = func(context.Context, string) (*uiex.BillingSummary, error) { return testSummary(), nil }

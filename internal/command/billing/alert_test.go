@@ -76,6 +76,21 @@ func TestAlertSetRefusesBadAmounts(t *testing.T) {
 	}
 }
 
+func TestAlertShowsTheServersRefusal(t *testing.T) {
+	h := harness{}
+	h.uiex.GetSpendAlertFunc = func(context.Context, string) (*uiex.SpendAlert, error) {
+		return nil, &uiex.BillingError{StatusCode: 403, Message: "Only admins of acme can see its spend alert. Use an admin's login (fly auth login) or a token an admin made."}
+	}
+
+	r := h.run(t, runAlert, "alert", "--org", "acme")
+	assert.EqualError(t, r.err, "Only admins of acme can see its spend alert. Use an admin's login (fly auth login) or a token an admin made.")
+	assert.Empty(t, r.stdout)
+
+	cmd, _, err := New().Find([]string{"alert"})
+	require.NoError(t, err)
+	assert.Contains(t, cmd.Long, "Org admins only.")
+}
+
 func TestAlertSetShowsTheServersRefusal(t *testing.T) {
 	h := harness{}
 	h.uiex.SetSpendAlertFunc = func(context.Context, string, int) (*uiex.SpendAlert, error) {
