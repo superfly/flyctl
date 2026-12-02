@@ -417,9 +417,7 @@ func TestExecInterruptReportsRemoteExitStatus(t *testing.T) {
 				t.Fatal("exec did not return after an interrupt")
 			}
 
-			// When the command exits while the signal is being sent, sending
-			// can report a closed connection, so "Sent INT" isn't always
-			// printed. TestExecSignalRacingExitReportsExitStatus covers that.
+			assert.Contains(t, e.errOut.String(), "Sent INT to the remote command")
 			assert.NotContains(t, e.errOut.String(), "Could not relay")
 		})
 	}
@@ -432,8 +430,8 @@ func TestExecSignalRacingExitReportsExitStatus(t *testing.T) {
 	started := make(chan struct{})
 	signaled := make(chan struct{})
 
-	// The command exits as the signal reaches it, and sending the signal
-	// reports the connection closing under it.
+	// The command exits just as Ctrl+C is pressed, so sending the signal
+	// finds the connection closed.
 	original := signalRemote
 	signalRemote = func(*sprites.Cmd, *sprites.Sprite, *sessionInfo, string) error {
 		close(signaled)
@@ -453,7 +451,13 @@ func TestExecSignalRacingExitReportsExitStatus(t *testing.T) {
 	defer cancel()
 
 	done := make(chan error, 1)
-	go func() { done <- runExec(ctx, api.session()) }()
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		done <- runExec(ctx, api.session())
+	}()
+	// Restore signalRemote only once runExec has stopped using it.
+	t.Cleanup(func() { cancel(); <-finished })
 
 	<-started
 	cancel()
@@ -466,6 +470,41 @@ func TestExecSignalRacingExitReportsExitStatus(t *testing.T) {
 	}
 
 	assert.NotContains(t, e.errOut.String(), "Could not relay")
+}
+
+func TestExitedAfter(t *testing.T) {
+	exitErr := &sprites.ExitError{Code: 2}
+
+	waitDone := make(chan error, 1)
+	waitDone <- exitErr
+	exited, err := exitedAfter(waitDone, nil, nil)
+	assert.True(t, exited)
+	assert.Equal(t, exitErr, err)
+
+	waitDone <- nil
+	exited, err = exitedAfter(waitDone, nil, nil)
+	assert.True(t, exited)
+	assert.NoError(t, err)
+
+	dropped := errors.New("websocket: close 1006")
+	waitDone <- dropped
+	exited, err = exitedAfter(waitDone, nil, nil)
+	assert.False(t, exited, "a dropped connection isn't an exit")
+	assert.Equal(t, dropped, err)
+
+	// Another Ctrl+C, or the end of the grace period, stops the wait at once.
+	more := make(chan os.Signal, 1)
+	more <- os.Interrupt
+	start := time.Now()
+	exited, err = exitedAfter(make(chan error), nil, more)
+	assert.False(t, exited)
+	assert.NoError(t, err)
+	assert.Less(t, time.Since(start), exitAfterSignalErrorWait)
+
+	grace := make(chan time.Time, 1)
+	grace <- time.Now()
+	exited, _ = exitedAfter(make(chan error), grace, nil)
+	assert.False(t, exited)
 }
 
 func TestExecCtrlCStaysAttachedPastGrace(t *testing.T) {

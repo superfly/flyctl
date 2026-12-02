@@ -691,13 +691,16 @@ func stopRemote(parent context.Context, io *iostreams.IOStreams, sprite *sprites
 
 	for sent := 1; ; sent++ {
 		if err := signalRemote(cmd, sprite, session, name); err != nil {
-			// The command can exit while the signal is being sent, and then
-			// sending reports that the connection closed even though the
-			// signal was delivered. Report its exit status, not the error.
-			if exited, exitErr := exitedAfter(waitDone); exited {
-				return true, exitErr
+			// The command may have exited just before the signal could be
+			// sent, closing the connection. Then report its exit status.
+			exited, waitErr := exitedAfter(waitDone, grace, more)
+			if exited {
+				return true, waitErr
 			}
 
+			if waitErr != nil {
+				err = fmt.Errorf("%w (the connection ended: %v)", err, waitErr)
+			}
 			fmt.Fprintf(io.ErrOut, "Could not relay the interrupt to the remote command: %v\n", err)
 
 			return false, nil
@@ -732,9 +735,11 @@ func stopRemote(parent context.Context, io *iostreams.IOStreams, sprite *sprites
 const exitAfterSignalErrorWait = 2 * time.Second
 
 // exitedAfter waits up to exitAfterSignalErrorWait for the remote command to
-// finish. It reports whether it exited, with nil or its *sprites.ExitError;
-// any other error, such as a dropped connection, doesn't count as exiting.
-func exitedAfter(waitDone <-chan error) (bool, error) {
+// finish, stopping early when grace runs out or another interrupt arrives on
+// more. It reports whether the command exited, with nil or its
+// *sprites.ExitError. Any other error from waiting, such as a dropped
+// connection, isn't an exit and is returned with false.
+func exitedAfter(waitDone <-chan error, grace <-chan time.Time, more <-chan os.Signal) (bool, error) {
 	select {
 	case err := <-waitDone:
 		var exitErr *sprites.ExitError
@@ -742,10 +747,13 @@ func exitedAfter(waitDone <-chan error) (bool, error) {
 			return true, err
 		}
 
-		return false, nil
+		return false, err
 	case <-time.After(exitAfterSignalErrorWait):
-		return false, nil
+	case <-grace:
+	case <-more:
 	}
+
+	return false, nil
 }
 
 // signalRemote sends a signal to a running command. Tests replace it.
