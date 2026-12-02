@@ -244,6 +244,14 @@ func (state *launchState) confirmManagedPostgresCreation(ctx context.Context, cr
 
 	io := iostreams.FromContext(ctx)
 	if !io.IsInteractive() || flag.GetYes(ctx) {
+		// Nobody is asked, so at least say what this costs. Scripts and
+		// coding agents see this.
+		notice := state.managedPostgresCreationNotice() + " Creating it without asking."
+		if planStep == "" && !explicitlyManagedPostgres(ctx) {
+			notice += " Pass --no-db to launch without a database, or --db=upg for Unmanaged Postgres instead."
+		}
+		fmt.Fprintln(io.ErrOut, notice)
+
 		return nil
 	}
 
@@ -276,21 +284,38 @@ func (state *launchState) confirmManagedPostgresCreation(ctx context.Context, cr
 	return errors.New("launch canceled")
 }
 
+// explicitlyManagedPostgres reports whether --db asked for Managed Postgres by
+// name, so there's no point suggesting how to avoid it.
+func explicitlyManagedPostgres(ctx context.Context) bool {
+	switch flag.GetString(ctx, "db") {
+	case "mpg", "managed":
+		return true
+	}
+
+	return false
+}
+
 func (state *launchState) launchWithoutManagedPostgresCluster() {
 	state.Plan.Postgres.ManagedPostgres = nil
 }
 
 func (state *launchState) managedPostgresCreationPrompt() string {
+	return state.managedPostgresCreationNotice() + " How would you like to proceed?"
+}
+
+// managedPostgresCreationNotice says which Managed Postgres cluster the launch
+// will create and what it costs.
+func (state *launchState) managedPostgresCreationNotice() string {
 	pgPlan := state.Plan.Postgres.ManagedPostgres
 	dbName := pgPlan.GetDbName(state.Plan)
 	region := pgPlan.GetRegion(state.Plan)
 
 	if planDetails, ok := mpg.MPGPlans[pgPlan.Plan]; ok {
-		return fmt.Sprintf("This launch will create a new Managed Postgres database, %q, on the %s plan ($%d/mo) in %s. This is an additional paid resource. How would you like to proceed?",
+		return fmt.Sprintf("This launch will create a new Managed Postgres database, %q, on the %s plan ($%d/mo) in %s. This is an additional paid resource.",
 			dbName, planDetails.Name, planDetails.PricePerMo, region)
 	}
 
-	return fmt.Sprintf("This launch will create a new Managed Postgres database, %q, on plan %s in %s. This is an additional paid resource. How would you like to proceed?",
+	return fmt.Sprintf("This launch will create a new Managed Postgres database, %q, on plan %s in %s. This is an additional paid resource.",
 		dbName, pgPlan.Plan, region)
 }
 
