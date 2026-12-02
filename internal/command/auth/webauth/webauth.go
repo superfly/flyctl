@@ -43,20 +43,19 @@ func errHeadlessNoListener(command string) error {
 	return fmt.Errorf("fly auth %s needs either an interactive terminal or a free loopback port for the browser to call back on, and has neither. Set FLY_API_TOKEN to a token instead: %s", command, tokensHelpURL)
 }
 
-// codeOnlyNotice is for a run with no terminal and no loopback listener, as
-// in a sandbox that forbids listening: the approval page shows a code, and
-// only `fly auth login --code` can finish the login with it.
-func codeOnlyNotice(command, url string) string {
-	return fmt.Sprintf("Open this URL in a browser and approve the %s:\n\n    %s\n\n", command, url) +
+// codeOnlyNotice is for a login with no terminal and no loopback listener,
+// as in a sandbox that forbids listening: the approval page shows a code,
+// and only `fly auth login --code` can finish the login with it.
+func codeOnlyNotice(url string) string {
+	return fmt.Sprintf("Open this URL in a browser and approve the login:\n\n    %s\n\n", url) +
 		"This terminal is not interactive and can't listen for the browser, so this command can't wait for the approval.\n" +
-		fmt.Sprintf("After approving, within %d minutes, finish with: fly auth login --code <code shown after approving>\n\n", int(loginTimeout.Minutes()))
+		fmt.Sprintf("After approving, within %d minutes, finish with: fly auth login --code <code shown after approving>\n", int(loginTimeout.Minutes())) +
+		"Don't run `fly auth login` again before then: a new login replaces this one, and this one's code stops working.\n\n"
 }
 
 // errLoginNeedsCode ends a run that printed codeOnlyNotice: the login
 // is not finished yet, so the command must not look like it succeeded.
-func errLoginNeedsCode(command string) error {
-	return fmt.Errorf("the %s isn't finished: approve it at the URL above, then run `fly auth login --code <code>` with the code the page shows", command)
-}
+var errLoginNeedsCode = errors.New("the login isn't finished: approve it at the URL above, then run `fly auth login --code <code>` with the code the page shows")
 
 // errHeadlessLegacyServer describes a server that predates PKCE: the only
 // login flow it offers is unsafe to run without someone watching.
@@ -211,9 +210,15 @@ func RunWebLogin(ctx context.Context, signup bool) (string, error) {
 	}
 
 	// No terminal means no pasting. Without the loopback callback too, only
-	// `fly auth login --code` can bring the code back, so this run saves the
-	// login for it and stops.
-	codeOnly := headless && pkce.port == 0
+	// `fly auth login --code` can bring the code back, so a login saves
+	// itself for that and stops. Signup ends on pages of its own, so it
+	// still needs a terminal or the callback.
+	codeOnly := headless && pkce.port == 0 && !signup
+	if headless && pkce.port == 0 && signup {
+		pkce.close()
+
+		return "", errHeadlessNoListener(command)
+	}
 
 	auth, err := fly.StartCLISession(state.Hostname(ctx), args)
 	if err != nil {
@@ -241,7 +246,7 @@ func RunWebLogin(ctx context.Context, signup bool) (string, error) {
 			if codeOnly {
 				pkce.close()
 
-				return "", fmt.Errorf("%w (saving the login for --code failed: %v)", errHeadlessNoListener(command), err)
+				return "", fmt.Errorf("can't save this login for `fly auth login --code` (%v), and %w", err, errHeadlessNoListener(command))
 			}
 			fmt.Fprintf(io.ErrOut, "Could not save this login (%v), so `fly auth login --code` won't be able to finish it.\n", err)
 		} else {
@@ -264,14 +269,17 @@ func RunWebLogin(ctx context.Context, signup bool) (string, error) {
 		}
 	}
 
-	colorize := io.ColorScheme()
-	openErr := openBrowser(openURL)
 	if codeOnly {
 		pkce.close()
-		fmt.Fprint(io.ErrOut, codeOnlyNotice(command, auth.URL))
+		// The instructions come first, in case opening a browser blocks.
+		fmt.Fprint(io.ErrOut, codeOnlyNotice(auth.URL))
+		_ = openBrowser(openURL)
 
-		return "", errLoginNeedsCode(command)
+		return "", errLoginNeedsCode
 	}
+
+	colorize := io.ColorScheme()
+	openErr := openBrowser(openURL)
 	switch {
 	case headless:
 		// Whether or not a browser opened, the reader may have to pass the

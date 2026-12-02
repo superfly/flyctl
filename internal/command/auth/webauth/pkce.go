@@ -201,8 +201,8 @@ func newPKCELogin(args map[string]any) (*pkceLogin, error) {
 	p.ctx, p.cancel = context.WithCancel(context.Background())
 
 	// Binding the loopback listener is best-effort: without it the login is
-	// paste-only, and the caller refuses to start when there is no terminal
-	// to paste into either.
+	// paste-only, or, with no terminal to paste into either, finished by
+	// `fly auth login --code`.
 	if l, err := listenLoopback(); err == nil {
 		p.port = l.Addr().(*net.TCPAddr).Port
 		p.serve(l)
