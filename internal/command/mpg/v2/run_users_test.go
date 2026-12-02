@@ -337,6 +337,8 @@ func TestRunUsersSetRoleRouting(t *testing.T) {
 			ctx, stdout, _ := usersTestContext(t, false)
 			require.NoError(t, flag.SetString(ctx, "username", "app_user"))
 			require.NoError(t, flag.SetString(ctx, "role", role))
+			// Only routing here; the custom confirmation has its own test.
+			require.NoError(t, flag.FromContext(ctx).Set("yes", "true"))
 			publicCalls, legacyCalls := 0, 0
 			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{UpdateManagedPostgresUserRoleFunc: func(_ context.Context, id, username string, req flaps.UpdateManagedPostgresUserRoleRequest) error {
 				publicCalls++
@@ -367,6 +369,63 @@ func TestRunUsersSetRoleRouting(t *testing.T) {
 			}
 			require.Equal(t, 1, publicCalls)
 			require.Equal(t, tt.wantLegacy, legacyCalls == 1)
+		})
+	}
+}
+
+// A user with a built-in role that becomes custom loses all access, so
+// set-role asks first. A user without one has nothing to lose.
+func TestRunUsersSetRoleCustomConfirmation(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		role        string
+		currentRole string
+		yes         bool
+		listErr     error
+		wantErr     string
+		wantList    bool
+		wantUpdate  bool
+	}{
+		{name: "built-in to custom without a terminal", role: "custom", currentRole: "writer", wantList: true, wantErr: "--yes flag must be specified when not running interactively"},
+		{name: "built-in to custom with yes", role: "custom", currentRole: "writer", yes: true, wantUpdate: true},
+		{name: "already custom", role: "custom", currentRole: "custom", wantList: true, wantUpdate: true},
+		{name: "no built-in role", role: "custom", wantList: true, wantUpdate: true},
+		{name: "user not listed", role: "custom", currentRole: "-", wantList: true, wantUpdate: true},
+		{name: "to a built-in role", role: "reader", currentRole: "writer", wantUpdate: true},
+		{name: "list failure", role: "custom", listErr: errors.New("list boom"), wantList: true, wantErr: "failed to list users: list boom"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, stdout, _ := usersTestContext(t, false)
+			require.NoError(t, flag.SetString(ctx, "username", "app_user"))
+			require.NoError(t, flag.SetString(ctx, "role", tt.role))
+			require.NoError(t, flag.FromContext(ctx).Set("yes", fmt.Sprint(tt.yes)))
+			listed, updates := false, 0
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+				ListManagedPostgresUsersFunc: func(context.Context, string) ([]flaps.ManagedPostgresUser, error) {
+					listed = true
+					if tt.currentRole == "-" {
+						return []flaps.ManagedPostgresUser{{Username: "someone_else", Role: flaps.ManagedPostgresUserRoleWriter}}, tt.listErr
+					}
+
+					return []flaps.ManagedPostgresUser{{Username: "app_user", Role: flaps.ManagedPostgresUserRole(tt.currentRole), Roles: []string{}}}, tt.listErr
+				},
+				UpdateManagedPostgresUserRoleFunc: func(context.Context, string, string, flaps.UpdateManagedPostgresUserRoleRequest) error {
+					updates++
+
+					return nil
+				},
+			})
+
+			err := RunUsersSetRole(ctx, "mpg-123")
+			if tt.wantErr != "" {
+				require.EqualError(t, err, tt.wantErr)
+				require.Empty(t, stdout.String())
+			} else {
+				require.NoError(t, err)
+				require.Contains(t, stdout.String(), "User role updated successfully!")
+			}
+			require.Equal(t, tt.wantList, listed)
+			require.Equal(t, tt.wantUpdate, updates == 1)
 		})
 	}
 }

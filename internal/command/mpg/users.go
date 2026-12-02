@@ -163,6 +163,10 @@ func newUsersSetRole() *cobra.Command {
 schema_admin, writer, reader or custom. Pass --username and --role, or pick them
 from lists in a terminal; without a terminal, both are required.
 
+A user with a built-in role that becomes custom loses all access until an
+admin user grants it with SQL, so you're asked to confirm unless you pass
+--yes; without a terminal, --yes is then required.
+
 With no cluster ID, you pick an organization (unless FLY_ORG is set) and a
 cluster from lists in a terminal; without a terminal, the cluster ID is
 required.`
@@ -189,6 +193,7 @@ required.`
 			Shorthand:   "r",
 			Description: "The new role for the user (schema_admin, writer, reader, or custom)",
 		},
+		flag.Yes(),
 	)
 
 	return cmd

@@ -356,6 +356,9 @@ func RunUsersSetRole(ctx context.Context, clusterID string) error {
 	flapsClient := flapsutil.ClientFromContext(ctx)
 
 	username := flag.GetString(ctx, "username")
+	// user is the picked user, so its current role is known without
+	// another list.
+	var user *mpgv2.User
 	if username == "" {
 		io := iostreams.FromContext(ctx)
 		if !io.IsInteractive() {
@@ -385,11 +388,19 @@ func RunUsersSetRole(ctx context.Context, clusterID string) error {
 		}
 
 		username = users[userIndex].Name
+		user = &users[userIndex]
 	}
 
 	role, err := promptUserRole(ctx, flag.GetString(ctx, "role"))
 	if err != nil {
 		return err
+	}
+
+	if role == string(flaps.ManagedPostgresUserRoleCustom) && !flag.GetYes(ctx) {
+		confirmed, err := confirmSetRoleCustom(ctx, clusterID, username, user)
+		if err != nil || !confirmed {
+			return err
+		}
 	}
 
 	fmt.Fprintf(out, "Updating user %s role to %s in cluster %s...\n", username, role, clusterID)
@@ -411,6 +422,40 @@ func RunUsersSetRole(ctx context.Context, clusterID string) error {
 	fmt.Fprintf(out, "  Role: %s\n", role)
 
 	return nil
+}
+
+// builtInUserRoles are the roles that give access to every database on their
+// own, without SQL grants.
+var builtInUserRoles = []string{
+	string(flaps.ManagedPostgresUserRoleSchemaAdmin),
+	string(flaps.ManagedPostgresUserRoleWriter),
+	string(flaps.ManagedPostgresUserRoleReader),
+}
+
+// confirmSetRoleCustom asks before a user with a built-in role becomes
+// custom, which takes away all of its access. user is the picked user, or nil
+// to look it up by name. A user without a built-in role has no access to
+// lose, so it isn't asked about.
+func confirmSetRoleCustom(ctx context.Context, clusterID, username string, user *mpgv2.User) (bool, error) {
+	if user == nil {
+		users, err := listUsers(ctx, clusterID)
+		if err != nil {
+			return false, fmt.Errorf("failed to list users: %w", err)
+		}
+		if i := slices.IndexFunc(users, func(u mpgv2.User) bool { return u.Name == username }); i >= 0 {
+			user = &users[i]
+		}
+	}
+	if user == nil || !slices.Contains(builtInUserRoles, user.Role) {
+		return true, nil
+	}
+
+	confirmed, err := prompt.Confirmf(ctx, "Change %s from %s to custom in cluster %s? It loses all access until an admin user grants it with SQL.", username, user.Role, clusterID)
+	if prompt.IsNonInteractive(err) {
+		return false, prompt.NonInteractiveError("--yes flag must be specified when not running interactively")
+	}
+
+	return confirmed, err
 }
 
 // userDatabasesLabel describes a user's databases in a picker.

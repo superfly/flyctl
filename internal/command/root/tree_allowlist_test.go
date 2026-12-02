@@ -501,7 +501,6 @@ var mutatingWithoutYesAllowlist = []string{
 	"mpg fork",
 	"mpg maintenance-window set",
 	"mpg users create",
-	"mpg users set-role",
 	"orgs create",
 	"orgs replay-sources add",
 	"postgres backup config update",

@@ -23,11 +23,7 @@ import (
 // attachUserRoleOptions are the roles attach offers for a new user. custom
 // is left out: a new custom user can't read anything, so its DATABASE_URL
 // would be of no use.
-var attachUserRoleOptions = []string{
-	string(flaps.ManagedPostgresUserRoleSchemaAdmin),
-	string(flaps.ManagedPostgresUserRoleWriter),
-	string(flaps.ManagedPostgresUserRoleReader),
-}
+var attachUserRoleOptions = builtInUserRoles
 
 // RunAttach attaches a managed Postgres cluster to an app.
 func RunAttach(ctx context.Context, clusterID string) error {
