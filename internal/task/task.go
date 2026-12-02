@@ -34,7 +34,8 @@ func NewWithContext(ctx context.Context) context.Context {
 // of the given parent context.
 func New() Manager {
 	return &manager{
-		queue: make(chan Task, 10),
+		queue:    make(chan Task, 10),
+		stopping: make(chan struct{}),
 	}
 }
 
@@ -63,8 +64,11 @@ type Manager interface {
 }
 
 type manager struct {
-	queue   chan Task
-	started atomic.Bool
+	queue chan Task
+	// stopping is closed by Shutdown, so finalizers wait for it rather than
+	// for the context, which a signal cancels while the command still runs.
+	stopping chan struct{}
+	started  atomic.Bool
 	sync.WaitGroup
 }
 
@@ -106,7 +110,10 @@ func (m *manager) Run(t Task) {
 
 func (m *manager) RunFinalizer(t Task) {
 	m.Run(func(ctx context.Context) {
-		// wait until the context is done before running the task
+		// Wait for Shutdown, not just the context: Ctrl+C or SIGTERM cancels
+		// the context at once, before the command has returned and recorded
+		// what it did (such as its command/stats metric).
+		<-m.stopping
 		<-ctx.Done()
 
 		t(ctx)
@@ -114,6 +121,7 @@ func (m *manager) RunFinalizer(t Task) {
 }
 
 func (m *manager) Shutdown() {
+	close(m.stopping)
 	close(m.queue)
 	started := m.started.Swap(true)
 	if started {
