@@ -22,6 +22,7 @@ import (
 	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/sentry"
@@ -31,6 +32,7 @@ import (
 	"github.com/superfly/flyctl/ip"
 	"github.com/superfly/flyctl/ssh"
 	"github.com/superfly/flyctl/terminal"
+	gossh "golang.org/x/crypto/ssh"
 )
 
 func stdArgsSSH(cmd *cobra.Command) {
@@ -136,7 +138,8 @@ func newConsole() *cobra.Command {
 		long  = `Open an interactive shell on one of the app's started Machines, or run a
 single command with ` + "`--command`" + `. A shell gets a pseudo-terminal, also when
 the command is just sh or bash; any other command does not unless you pass
-` + "`--pty`" + `. You connect as root unless you set ` + "`--user`" + `.
+` + "`--pty`" + `. You connect as root unless you set ` + "`--user`" + `. fly exits
+with the remote command's or shell's exit status.
 
 By default the first started Machine is used (filtered by ` + "`--region`" + `
 or ` + "`--process-group`" + ` if set). Pick one with ` + "`--machine`" + `, or choose
@@ -242,10 +245,29 @@ func runConsole(ctx context.Context) error {
 	if err := Console(ctx, sshc, cmd, allocPTY, target); err != nil {
 		captureError(ctx, err, app)
 
-		return err
+		return relayRemoteExit(err)
 	}
 
 	return nil
+}
+
+// relayRemoteExit turns a remote command's non-zero exit status into flyctl's
+// own exit status, the way ssh does. The command has already written its own
+// output, so there is nothing to add, and scripts and coding agents get the
+// status the command exited with instead of a 1 and an "Error:" line.
+// Anything else, such as a dropped connection, stays an error.
+func relayRemoteExit(err error) error {
+	var exitErr *gossh.ExitError
+	if !errors.As(err, &exitErr) {
+		return err
+	}
+
+	code := exitErr.ExitStatus()
+	if code <= 0 || code > 255 {
+		code = 255
+	}
+
+	return &flyerr.ExitCodeError{Code: code}
 }
 
 func Console(ctx context.Context, sshClient *ssh.Client, cmd string, allocPTY bool, target SessionTarget) (err error) {
