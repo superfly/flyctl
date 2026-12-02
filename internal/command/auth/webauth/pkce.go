@@ -179,6 +179,10 @@ func withAutoRedirect(authURL string) (string, bool) {
 	return marked, true
 }
 
+// listenLoopback is a variable so tests can take the callback away, as a
+// sandbox that forbids listening does.
+var listenLoopback = func() (net.Listener, error) { return net.Listen("tcp", "127.0.0.1:0") }
+
 func newPKCELogin(args map[string]any) (*pkceLogin, error) {
 	verifier, err := randomToken(32)
 	if err != nil {
@@ -199,7 +203,7 @@ func newPKCELogin(args map[string]any) (*pkceLogin, error) {
 	// Binding the loopback listener is best-effort: without it the login is
 	// paste-only, and the caller refuses to start when there is no terminal
 	// to paste into either.
-	if l, err := net.Listen("tcp", "127.0.0.1:0"); err == nil {
+	if l, err := listenLoopback(); err == nil {
 		p.port = l.Addr().(*net.TCPAddr).Port
 		p.serve(l)
 	}
