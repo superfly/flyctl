@@ -67,8 +67,7 @@ func TestPersonalAccountsUseDistinctTunnels(t *testing.T) {
 				io.WriteString(w, `{"data":{"organization":null}}`)
 			}
 		} else {
-			// A token viewer makes feature-flag evaluation keep local legacy mode.
-			io.WriteString(w, `{"data":{"viewer":{"__typename":"Macaroon"}}}`)
+			t.Errorf("unexpected query: %s", request.Query)
 		}
 	}))
 	defer api.Close()
