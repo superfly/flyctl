@@ -56,7 +56,7 @@ func TestGetBillingSummary(t *testing.T) {
 		assert.Equal(t, http.MethodGet, r.Method)
 		assert.Equal(t, "/api/v1/organizations/acme/billing", r.URL.Path)
 		assert.Equal(t, "Bearer fo1_test", r.Header.Get("Authorization"))
-		w.Write([]byte(`{"organization":"acme","plan":"Pay As You Go Plan","credits":[{"kind":"starter","name":"Starter credit","remaining_cents":62,"granted_cents":100,"expires_at":"2026-12-04T18:00:00Z"}],"credits_total_cents":62,"period":{"start":"2026-11-01T00:00:00Z","end":"2026-12-01T00:00:00Z","usage_cents":1240,"credit_used_cents":1000,"total_cents":240},"spend_alert_available":true,"spend_alert":null,"purchase":{"checkout":false,"link":"card"},"unavailable":[]}`))
+		w.Write([]byte(`{"organization":"acme","plan":"Pay As You Go Plan","credits":[{"kind":"starter","name":"Starter credit","remaining_cents":62,"granted_cents":100,"expires_at":"2026-12-04T18:00:00Z"}],"period":{"start":"2026-11-01T00:00:00Z","end":"2026-12-01T00:00:00Z","usage_cents":1240,"credit_used_cents":1000,"total_cents":240},"spend_alert_available":true,"spend_alert":null,"purchase":{"checkout":false,"link":"card"},"unavailable":[]}`))
 	})
 
 	summary, err := client.GetBillingSummary(ctx, "acme")
@@ -191,7 +191,7 @@ func TestBillingRequestsAreSentOnce(t *testing.T) {
 
 func TestBillingCreditWithoutAGrantedAmount(t *testing.T) {
 	ctx, client := newBillingTestClient(t, func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(`{"organization":"acme","credits":[{"kind":"purchased","name":"Purchased credit","remaining_cents":1500,"granted_cents":null,"expires_at":null}],"credits_total_cents":1500,"purchase":{"checkout":true,"link":null},"unavailable":[]}`))
+		w.Write([]byte(`{"organization":"acme","credits":[{"kind":"purchased","name":"Purchased credit","remaining_cents":1500,"granted_cents":null,"expires_at":null}],"purchase":{"checkout":true,"link":null},"unavailable":[]}`))
 	})
 
 	summary, err := client.GetBillingSummary(ctx, "acme")

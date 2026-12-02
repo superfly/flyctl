@@ -52,7 +52,6 @@ expires.`
 
 type creditsOutput struct {
 	Organization string               `json:"organization"`
-	TotalCents   int                  `json:"total_cents"`
 	Credits      []uiex.BillingCredit `json:"credits"`
 }
 
@@ -74,9 +73,6 @@ func runCredits(ctx context.Context) error {
 	}
 
 	out := creditsOutput{Organization: org.RawSlug, Credits: summary.Credits}
-	if summary.CreditsTotalCents != nil {
-		out.TotalCents = *summary.CreditsTotalCents
-	}
 	if out.Credits == nil {
 		out.Credits = []uiex.BillingCredit{}
 	}
@@ -91,7 +87,7 @@ func runCredits(ctx context.Context) error {
 		return nil
 	}
 
-	rows := make([][]string, 0, len(out.Credits)+1)
+	rows := make([][]string, 0, len(out.Credits))
 	for _, credit := range out.Credits {
 		expires := "-"
 		if credit.ExpiresAt != nil && credit.Kind != "purchased" {
@@ -103,7 +99,6 @@ func runCredits(ctx context.Context) error {
 		}
 		rows = append(rows, []string{credit.Name, money(credit.RemainingCents), granted, expires})
 	}
-	rows = append(rows, []string{"Total", money(out.TotalCents), "", ""})
 
 	return render.Table(io.Out, "", rows, "Credit", "Left", "Granted", "Expires")
 }
