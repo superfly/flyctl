@@ -164,7 +164,26 @@ func TestWaitForHealthchecksToPass_TimesOutWhenChecksFail(t *testing.T) {
 	})
 
 	err := lm.WaitForHealthchecksToPass(context.Background(), 300*time.Millisecond)
-	assert.Error(t, err, "should return an error when checks never pass within the timeout")
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func TestWaitForHealthchecksToPass_CanceledDuringSuccessfulRead(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	client := &mock.FlapsClient{GetFunc: func(context.Context, string, string) (*fly.Machine, error) {
+		cancel()
+		return &fly.Machine{}, nil
+	}}
+	lm := newTestLeasableMachine(client, &fly.Machine{
+		ID: "m1",
+		Config: &fly.MachineConfig{
+			Checks: map[string]fly.MachineCheck{"alive": {}},
+		},
+	})
+
+	err := lm.WaitForHealthchecksToPass(ctx, time.Minute)
+	assert.ErrorIs(t, err, context.Canceled)
 }
 
 // TestWaitForHealthchecksToPass_ServiceChecksAreIncluded verifies that
