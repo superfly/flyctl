@@ -95,7 +95,8 @@ Most commands that ask for confirmation take ` + "`--yes`" + ` to skip it, and m
 take ` + "`--json`" + ` for machine-readable output. Setting ` + "`FLY_NO_PROMPT=1`" + ` turns
 prompts off, even in a terminal: commands that need an answer fail, but some
 go ahead with their default instead, so pass the flags for choices that
-matter.`
+matter. Prompts are also off when a coding agent such as Claude Code, Codex
+or Cursor runs flyctl; set ` + "`FLY_NO_PROMPT=0`" + ` to keep them on.`
 		short = "The Fly.io command line interface"
 	)
 

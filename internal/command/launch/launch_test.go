@@ -9,10 +9,12 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	genq "github.com/Khan/genqlient/graphql"
 
+	"github.com/spf13/pflag"
 	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -803,4 +805,48 @@ func TestTigrisExtensionParamsWithoutSourceInfo(t *testing.T) {
 	overrides := map[string]map[string]string{"tigris": {"BUCKET_NAME": "AWS_BUCKET"}}
 	state.sourceInfo = &scanner.SourceInfo{OverrideExtensionSecretKeyNames: overrides}
 	assert.Equal(t, overrides, state.tigrisExtensionParams(nil).OverrideExtensionSecretKeyNames)
+}
+
+// With nobody to ask, the launch creates the cluster anyway, as scripts rely
+// on, but it says what that costs and how to skip it.
+func TestConfirmManagedPostgresCreationWithoutPrompt(t *testing.T) {
+	for _, tc := range []struct {
+		yes  bool
+		db   string
+		hint bool
+	}{
+		{hint: true},
+		{yes: true, hint: true},
+		{db: "true", hint: true},
+		// Asked for by name: no point saying how to avoid it.
+		{db: "mpg"},
+	} {
+		ios, _, _, errOut := iostreams.Test()
+		ctx := iostreams.NewContext(context.Background(), ios)
+
+		flagSet := pflag.NewFlagSet("test", pflag.ContinueOnError)
+		flagSet.Bool("yes", tc.yes, "")
+		flagSet.String("db", tc.db, "")
+		ctx = flagctx.NewContext(ctx, flagSet)
+
+		state := &launchState{
+			LaunchManifest: LaunchManifest{
+				Plan: &plan.LaunchPlan{
+					AppName:    "my-app",
+					RegionCode: "iad",
+					Postgres: plan.PostgresPlan{
+						ManagedPostgres: &plan.ManagedPostgresPlan{Plan: "basic"},
+					},
+				},
+			},
+		}
+
+		require.NoError(t, state.confirmManagedPostgresCreation(ctx, "my-app", ""))
+		assert.NotNil(t, state.Plan.Postgres.ManagedPostgres, "the cluster is still created")
+		assert.Contains(t, errOut.String(), "($38/mo)")
+		assert.Equal(t, tc.hint, strings.Contains(errOut.String(), "--no-db"), "%+v: %s", tc, errOut.String())
+		if tc.hint {
+			assert.Contains(t, errOut.String(), "--db=upg for Unmanaged Postgres instead")
+		}
+	}
 }
