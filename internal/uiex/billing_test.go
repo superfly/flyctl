@@ -173,8 +173,6 @@ func TestBillingRequestsAreSentOnce(t *testing.T) {
 	require.Error(t, err)
 	_, err = client.GetBillingSummary(ctx, "acme")
 	require.Error(t, err)
-	_, err = client.GetUpcomingInvoice(ctx, "acme")
-	require.Error(t, err)
 	_, err = client.GetSpendAlert(ctx, "acme")
 	require.Error(t, err)
 
@@ -184,7 +182,6 @@ func TestBillingRequestsAreSentOnce(t *testing.T) {
 		"POST /api/v1/organizations/acme/billing/credit_checkouts": 1,
 		"POST /api/v1/mpp/credits":                                 1,
 		"GET /api/v1/organizations/acme/billing":                   1,
-		"GET /api/v1/organizations/acme/billing/upcoming_invoice":  1,
 		"GET /api/v1/organizations/acme/billing/spend_alert":       1,
 	}, requests, "a 503 is sent once, not retried")
 }
@@ -247,13 +244,17 @@ func TestCreditCheckoutForbiddenSaysHowLinkCanPay(t *testing.T) {
 }
 
 func TestGetBillingUsage(t *testing.T) {
+	const body = `{"organization":"acme","start_date":"2026-11-01","end_date":"2026-11-30","group_by":"sprite","filter":{"service":"sprites","app":null,"sprite":"dev"},"usage_cents":12.4,"usage":[{"sprite":"dev","organization":"acme","usage_cents":12.4,"products":[{"product":"Sprites: CPU","quantity":3.2208,"unit":"CPU-hours","unit_price_cents":3.85,"usage_cents":12.4}]}]}`
 	calls := 0
 	ctx, client := newBillingTestClient(t, func(w http.ResponseWriter, r *http.Request) {
 		calls++
 		assert.Equal(t, "/api/v1/organizations/acme/billing/usage", r.URL.Path)
-		assert.Equal(t, "2026-11-01", r.URL.Query().Get("start_date"))
-		assert.Equal(t, "2026-11-30", r.URL.Query().Get("end_date"))
-		assert.Equal(t, "sprite", r.URL.Query().Get("group_by"))
+		assert.Equal(t, url.Values{
+			"start_date": {"2026-11-01"},
+			"end_date":   {"2026-11-30"},
+			"group_by":   {"sprite"},
+			"sprite":     {"dev"},
+		}, r.URL.Query())
 
 		if calls == 1 {
 			w.Header().Set("Retry-After", "3")
@@ -261,28 +262,38 @@ func TestGetBillingUsage(t *testing.T) {
 			w.Write([]byte(`{"status":"pending","days_ready":1,"days_total":30}`))
 			return
 		}
-		w.Write([]byte(`{"organization":"acme","group_by":"sprite","usage_cents":12.9,"usage":[{"organization":"acme","sprite":"dev","product":"Sprites: CPU","quantity":3.2208,"unit":"CPU-hours","cost_cents":12.4},{"organization":"acme","sprite":null,"product":"Sprites Storage Egress","quantity":2,"unit":null,"cost_cents":0.5}]}`))
+		w.Write([]byte(body))
 	})
 
-	start := time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
-	end := time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC)
+	q := BillingUsageQuery{
+		From:    time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC),
+		To:      time.Date(2026, 11, 30, 0, 0, 0, 0, time.UTC),
+		GroupBy: "sprite",
+		Sprite:  "dev",
+	}
 
-	usage, wait, err := client.GetBillingUsage(ctx, "acme", start, end, "sprite")
+	usage, wait, err := client.GetBillingUsage(ctx, "acme", q)
 	require.NoError(t, err)
 	assert.Nil(t, usage)
 	assert.Equal(t, 3*time.Second, wait)
 
-	usage, wait, err = client.GetBillingUsage(ctx, "acme", start, end, "sprite")
+	usage, wait, err = client.GetBillingUsage(ctx, "acme", q)
 	require.NoError(t, err)
 	assert.Zero(t, wait)
-	assert.Equal(t, 12.9, usage.UsageCents)
+	assert.Equal(t, body, string(usage.Body))
 
 	str := func(s string) *string { return &s }
 	num := func(f float64) *float64 { return &f }
-	assert.Equal(t, []BillingUsageLine{
-		{Organization: str("acme"), Sprite: str("dev"), Product: "Sprites: CPU", Quantity: num(3.2208), Unit: str("CPU-hours"), CostCents: 12.4},
-		{Organization: str("acme"), Product: "Sprites Storage Egress", Quantity: num(2), CostCents: 0.5},
-	}, usage.Lines)
+	assert.Equal(t, BillingUsageFilter{Service: str("sprites"), Sprite: str("dev")}, usage.Filter)
+	assert.Equal(t, 12.4, usage.UsageCents)
+	assert.Equal(t, []BillingUsageEntry{{
+		Organization: "acme",
+		Sprite:       str("dev"),
+		UsageCents:   12.4,
+		Products: []BillingUsageProduct{
+			{Product: "Sprites: CPU", Quantity: num(3.2208), Unit: str("CPU-hours"), UnitPriceCents: num(3.85), UsageCents: 12.4},
+		},
+	}}, usage.Usage)
 }
 
 func testChallengeHeader(t *testing.T) string {

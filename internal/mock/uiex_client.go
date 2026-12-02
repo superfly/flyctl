@@ -31,13 +31,12 @@ type UiexClient struct {
 	UpdateReleaseFunc                      func(ctx context.Context, releaseID, status string, metadata any) (*uiex.Release, error)
 
 	GetBillingSummaryFunc    func(ctx context.Context, orgSlug string) (*uiex.BillingSummary, error)
-	GetUpcomingInvoiceFunc   func(ctx context.Context, orgSlug string) (*uiex.UpcomingInvoice, error)
 	GetSpendAlertFunc        func(ctx context.Context, orgSlug string) (*uiex.SpendAlert, error)
 	SetSpendAlertFunc        func(ctx context.Context, orgSlug string, amountCents int) (*uiex.SpendAlert, error)
 	ClearSpendAlertFunc      func(ctx context.Context, orgSlug string) error
 	CreateCreditCheckoutFunc func(ctx context.Context, orgSlug string, amountCents int) (*uiex.CreditCheckout, error)
 	GetCreditCheckoutFunc    func(ctx context.Context, orgSlug, id string) (*uiex.CreditCheckout, error)
-	GetBillingUsageFunc      func(ctx context.Context, orgSlug string, start, end time.Time, groupBy string) (*uiex.BillingUsage, time.Duration, error)
+	GetBillingUsageFunc      func(ctx context.Context, orgSlug string, q uiex.BillingUsageQuery) (*uiex.BillingUsage, time.Duration, error)
 	RequestMPPChallengeFunc  func(ctx context.Context, orgSlug string, dollars int) (*uiex.MPPChallenge, error)
 	PayMPPFunc               func(ctx context.Context, orgSlug string, dollars int, challenge *uiex.MPPChallenge, spt string) (*uiex.MPPPurchase, error)
 }
@@ -170,14 +169,6 @@ func (m *UiexClient) GetBillingSummary(ctx context.Context, orgSlug string) (*ui
 	return &uiex.BillingSummary{Organization: orgSlug}, nil
 }
 
-func (m *UiexClient) GetUpcomingInvoice(ctx context.Context, orgSlug string) (*uiex.UpcomingInvoice, error) {
-	if m.GetUpcomingInvoiceFunc != nil {
-		return m.GetUpcomingInvoiceFunc(ctx, orgSlug)
-	}
-
-	return &uiex.UpcomingInvoice{Organization: orgSlug}, nil
-}
-
 func (m *UiexClient) GetSpendAlert(ctx context.Context, orgSlug string) (*uiex.SpendAlert, error) {
 	if m.GetSpendAlertFunc != nil {
 		return m.GetSpendAlertFunc(ctx, orgSlug)
@@ -218,9 +209,9 @@ func (m *UiexClient) GetCreditCheckout(ctx context.Context, orgSlug, id string) 
 	return &uiex.CreditCheckout{ID: id}, nil
 }
 
-func (m *UiexClient) GetBillingUsage(ctx context.Context, orgSlug string, start, end time.Time, groupBy string) (*uiex.BillingUsage, time.Duration, error) {
+func (m *UiexClient) GetBillingUsage(ctx context.Context, orgSlug string, q uiex.BillingUsageQuery) (*uiex.BillingUsage, time.Duration, error) {
 	if m.GetBillingUsageFunc != nil {
-		return m.GetBillingUsageFunc(ctx, orgSlug, start, end, groupBy)
+		return m.GetBillingUsageFunc(ctx, orgSlug, q)
 	}
 
 	return &uiex.BillingUsage{}, 0, nil

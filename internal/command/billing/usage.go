@@ -1,11 +1,12 @@
 package billing
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"math"
 	"slices"
-	"sort"
 	"strings"
 	"time"
 	"unicode"
@@ -21,159 +22,152 @@ import (
 	"github.com/superfly/flyctl/iostreams"
 )
 
-var costsWait = 2 * time.Minute
+var usageWait = 2 * time.Minute
 
 func newUsage() *cobra.Command {
 	const (
-		short = "Show this month's usage"
-		long  = `Show this billing period's usage by product and what the usage invoice
-comes to after credits, as on the billing page. With --by app, show each app's
-cost from --from to --to, with Sprites and costs not in an app on rows of their
-own. With --by sprite, show each Sprite's CPU, RAM and storage cost and the
-Sprites total. Usage that no single Sprite owns, such as storage traffic, is
-on a Shared row. --by app and --by sprite show costs before credits. A paid
-plan's fee has its own invoice and isn't in these totals.`
+		short = "Show usage by service, app or Sprite"
+		long  = `Show the org's usage before credits from --from to --to, by default this
+month so far. Today's usage is what Fly.io's billing system had up to a few hours
+ago. For this month's invoice after credits, run fly billing.
+
+--by sets the rows: service (the default: apps, Sprites and other usage, such as a
+Managed Postgres cluster), app or sprite. --service, --app and --sprite show only
+part of the usage. --by app shows only apps, and --by sprite only Sprites. The total
+is always the total of the rows shown. Usage that no single Sprite owns, such as
+storage traffic, has its own row.
+
+--json prints the API's response: one entry per row, each with its products.`
 	)
 
 	cmd := command.New("usage", short, long, runUsage, command.RequireSession)
 	cmd.Args = cobra.NoArgs
-	cmd.Example = `  fly billing usage -o my-org
+	cmd.Example = `  # All usage this month, by service
+  fly billing usage -o my-org
+
+  # Each app's usage in November
   fly billing usage -o my-org --by app --from 2026-11-01 --to 2026-11-30
-  fly billing usage -o my-org --by sprite`
+
+  # Each Sprite's CPU, RAM and storage
+  fly billing usage -o my-org --by sprite
+
+  # One app, or one Sprite
+  fly billing usage -o my-org --app my-app
+  fly billing usage -o my-org --sprite my-sprite
+
+  # Usage outside apps and Sprites, as JSON
+  fly billing usage -o my-org --service other --json`
 	flag.Add(cmd,
 		flag.Org(),
 		flag.JSONOutput(),
-		flag.String{Name: "by", Default: "product", Description: "Break usage down by product, app or sprite"},
-		flag.String{Name: "from", Description: "With --by app or sprite: the first day, YYYY-MM-DD (default: the 1st of this month)"},
-		flag.String{Name: "to", Description: "With --by app or sprite: the last day, YYYY-MM-DD (default: today; 35 days at most)"},
+		flag.String{Name: "by", Default: "service", Description: "Rows by service, app or sprite"},
+		flag.String{Name: "service", Description: "Only one service: apps, sprites or other"},
+		flag.String{Name: "app", Shorthand: "a", Description: "Only this app"},
+		flag.String{Name: "sprite", Description: "Only this Sprite"},
+		flag.String{Name: "from", Description: "The first day, YYYY-MM-DD (default: the 1st of this month)"},
+		flag.String{Name: "to", Description: "The last day, YYYY-MM-DD (default: today; 35 days at most)"},
 	)
 
 	return cmd
 }
 
-func runUsage(ctx context.Context) error {
-	switch by := flag.GetString(ctx, "by"); by {
-	case "product":
-		if flag.GetString(ctx, "from") != "" || flag.GetString(ctx, "to") != "" {
-			return fmt.Errorf("--from and --to go with --by app or sprite; --by product shows this billing period")
+var usageServiceOf = map[string]string{"app": "apps", "sprite": "sprites"}
+
+type usageSource struct{ flag, service string }
+
+func usageQuery(ctx context.Context) (uiex.BillingUsageQuery, error) {
+	q := uiex.BillingUsageQuery{
+		GroupBy: flag.GetString(ctx, "by"),
+		Service: flag.GetString(ctx, "service"),
+		App:     flag.GetString(ctx, "app"),
+		Sprite:  flag.GetString(ctx, "sprite"),
+	}
+	if !slices.Contains([]string{"service", "app", "sprite"}, q.GroupBy) {
+		return q, fmt.Errorf("--by is service, app or sprite, not %q", q.GroupBy)
+	}
+	if q.Service != "" && !slices.Contains([]string{"apps", "sprites", "other"}, q.Service) {
+		return q, fmt.Errorf("--service is apps, sprites or other, not %q", q.Service)
+	}
+
+	var sources []usageSource
+	for _, s := range []usageSource{
+		{"--by " + q.GroupBy, usageServiceOf[q.GroupBy]},
+		{"--app", impliedService(q.App, "apps")},
+		{"--sprite", impliedService(q.Sprite, "sprites")},
+		{"--service " + q.Service, q.Service},
+	} {
+		if s.service != "" && !slices.ContainsFunc(sources, func(o usageSource) bool { return o.service == s.service }) {
+			sources = append(sources, s)
 		}
-		return runUsageByProduct(ctx)
-	case "app", "sprite":
-		return runUsageByCost(ctx, by)
+	}
+	if len(sources) > 1 {
+		return q, usageConflict(sources[0], sources[1])
+	}
+
+	return q, usageDates(ctx, &q)
+}
+
+func impliedService(name, service string) string {
+	if name == "" {
+		return ""
+	}
+
+	return service
+}
+
+func usageConflict(a, b usageSource) error {
+	both := fmt.Sprintf("%s and %s can't be used together", a.flag, b.flag)
+	switch {
+	case b.flag == "--sprite" && a.flag == "--app":
+		return fmt.Errorf("%s. Use one of them", both)
+	case strings.HasPrefix(b.flag, "--service"):
+		if !strings.HasPrefix(a.flag, "--by") {
+			return fmt.Errorf("%s: %s is in --service %s. Leave out --service", both, a.flag, a.service)
+		}
+		ways := []string{"--by service --service " + b.service}
+		for by, service := range usageServiceOf {
+			if service == b.service {
+				ways = append(ways, "--by "+by)
+			}
+		}
+
+		return fmt.Errorf("%s. Use %s", both, strings.Join(ways, " or "))
 	default:
-		return fmt.Errorf("--by is product, app or sprite, not %q", by)
+		name := strings.TrimPrefix(b.flag, "--")
+		return fmt.Errorf("%s. To see one %s, use --by %s or --by service with %s", both, map[string]string{"app": "app", "sprite": "Sprite"}[name], name, b.flag)
 	}
 }
 
-func runUsageByProduct(ctx context.Context) error {
-	org, err := selectOrg(ctx)
-	if err != nil {
-		return err
-	}
-
-	invoice, err := uiexutil.ClientFromContext(ctx).GetUpcomingInvoice(ctx, org.RawSlug)
-	if err != nil {
-		return err
-	}
-	if invoice.LineItems == nil {
-		invoice.LineItems = []uiex.InvoiceLineItem{}
-	}
-
-	io := iostreams.FromContext(ctx)
-	if config.FromContext(ctx).JSONOutput {
-		return render.JSON(io.Out, invoice)
-	}
-
-	fmt.Fprintf(io.Out, "Period: %s to %s (so far)\n", invoice.PeriodStart.Format("Jan 2"), date(invoice.PeriodEnd))
-
-	rows := make([][]string, 0, len(invoice.LineItems)+3)
-	for _, item := range invoice.LineItems {
-		rows = append(rows, []string{item.Name, money(item.TotalCents)})
-	}
-	rows = append(rows,
-		[]string{"Usage", money(invoice.UsageCents)},
-		[]string{"Credit used", money(-invoice.CreditUsedCents)},
-		[]string{"Invoice so far", money(invoice.TotalCents)},
-	)
-
-	return render.Table(io.Out, "", rows, "Product", "Amount")
-}
-
-type appCost struct {
-	Organization string `json:"organization"`
-	App          string `json:"app"`
-	TotalCents   int    `json:"total_cents"`
-}
-
-type appUsageLine struct {
-	Organization *string  `json:"organization"`
-	App          *string  `json:"app"`
-	Product      string   `json:"product"`
-	Quantity     *float64 `json:"quantity"`
-	Unit         *string  `json:"unit"`
-	CostCents    float64  `json:"cost_cents"`
-}
-
-type usageByApp struct {
-	Organization  string    `json:"organization"`
-	From          string    `json:"from"`
-	To            string    `json:"to"`
-	Apps          []appCost `json:"apps"`
-	SpritesCents  int       `json:"sprites_cents"`
-	NotInAppCents int       `json:"not_in_app_cents"`
-	TotalCents    int       `json:"total_cents"`
-	uiex.UsageLines[appUsageLine]
-}
-
-type spriteCost struct {
-	Organization string `json:"organization"`
-	Sprite       string `json:"sprite"`
-	CPUCents     int    `json:"cpu_cents"`
-	RAMCents     int    `json:"ram_cents"`
-	StorageCents int    `json:"storage_cents"`
-	TotalCents   int    `json:"total_cents"`
-}
-
-type spriteUsageLine struct {
-	Organization *string  `json:"organization"`
-	Sprite       *string  `json:"sprite"`
-	Product      string   `json:"product"`
-	Quantity     *float64 `json:"quantity"`
-	Unit         *string  `json:"unit"`
-	CostCents    float64  `json:"cost_cents"`
-}
-
-type usageBySprite struct {
-	Organization string       `json:"organization"`
-	From         string       `json:"from"`
-	To           string       `json:"to"`
-	Sprites      []spriteCost `json:"sprites"`
-	SharedCents  int          `json:"shared_cents"`
-	TotalCents   int          `json:"total_cents"`
-	uiex.UsageLines[spriteUsageLine]
-}
-
-func runUsageByCost(ctx context.Context, by string) error {
+func usageDates(ctx context.Context, q *uiex.BillingUsageQuery) error {
 	now := time.Now().UTC()
-	from := time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC)
-	to := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
+	q.To = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC)
 
 	var err error
-	if s := flag.GetString(ctx, "from"); s != "" {
-		if from, err = time.Parse(time.DateOnly, s); err != nil {
-			return fmt.Errorf("--from must be a date like 2026-11-01")
-		}
-	}
 	if s := flag.GetString(ctx, "to"); s != "" {
-		if to, err = time.Parse(time.DateOnly, s); err != nil {
+		if q.To, err = time.Parse(time.DateOnly, s); err != nil {
 			return fmt.Errorf("--to must be a date like 2026-11-30")
 		}
 	}
-	if to.Before(from) {
+	q.From = time.Date(q.To.Year(), q.To.Month(), 1, 0, 0, 0, 0, time.UTC)
+	if s := flag.GetString(ctx, "from"); s != "" {
+		if q.From, err = time.Parse(time.DateOnly, s); err != nil {
+			return fmt.Errorf("--from must be a date like 2026-11-01")
+		}
+	}
+	if q.To.Before(q.From) {
 		return fmt.Errorf("--to must not be before --from")
 	}
-	if to.Sub(from) > 35*24*time.Hour {
-		return fmt.Errorf("--by %s covers 35 days at most", by)
+	if q.To.Sub(q.From) > 35*24*time.Hour {
+		return fmt.Errorf("--from and --to cover 35 days at most")
+	}
+
+	return nil
+}
+
+func runUsage(ctx context.Context) error {
+	q, err := usageQuery(ctx)
+	if err != nil {
+		return err
 	}
 
 	org, err := selectOrg(ctx)
@@ -183,12 +177,12 @@ func runUsageByCost(ctx context.Context, by string) error {
 
 	io := iostreams.FromContext(ctx)
 	client := uiexutil.ClientFromContext(ctx)
-	deadline := time.Now().Add(costsWait)
+	deadline := time.Now().Add(usageWait)
 
 	var usage *uiex.BillingUsage
 	for {
 		var wait time.Duration
-		usage, wait, err = client.GetBillingUsage(ctx, org.RawSlug, from, to, by)
+		usage, wait, err = client.GetBillingUsage(ctx, org.RawSlug, q)
 		if err != nil {
 			return err
 		}
@@ -196,9 +190,9 @@ func runUsageByCost(ctx context.Context, by string) error {
 			break
 		}
 		if time.Now().Add(wait).After(deadline) {
-			return fmt.Errorf("Fly.io is still gathering the cost data. Try again in a few minutes")
+			return fmt.Errorf("Fly.io is still gathering the usage data. Try again in a few minutes")
 		}
-		fmt.Fprintln(io.ErrOut, "Loading cost data…")
+		fmt.Fprintln(io.ErrOut, "Loading usage data…")
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
@@ -206,189 +200,124 @@ func runUsageByCost(ctx context.Context, by string) error {
 		}
 	}
 
-	if by == "sprite" {
-		return showSpriteCosts(ctx, org.RawSlug, from, to, usage.Lines)
+	if config.FromContext(ctx).JSONOutput {
+		var out bytes.Buffer
+		if err := json.Indent(&out, usage.Body, "", "    "); err != nil {
+			return fmt.Errorf("failed to read the usage, please try again: %w", err)
+		}
+		out.WriteByte('\n')
+		_, err := io.Out.Write(out.Bytes())
+
+		return err
 	}
 
-	return showAppCosts(ctx, org.RawSlug, from, to, usage.Lines)
+	return showUsage(io, usage)
 }
 
-type usageRow struct{ org, name string }
-
-func newUsageRow(org string, line uiex.BillingUsageLine, name string) usageRow {
-	if line.Organization != nil && *line.Organization != "" {
-		org = *line.Organization
+func showUsage(io *iostreams.IOStreams, usage *uiex.BillingUsage) error {
+	from, err := time.Parse(time.DateOnly, usage.StartDate)
+	if err != nil {
+		return fmt.Errorf("failed to read the usage, please try again: %w", err)
+	}
+	to, err := time.Parse(time.DateOnly, usage.EndDate)
+	if err != nil {
+		return fmt.Errorf("failed to read the usage, please try again: %w", err)
 	}
 
-	return usageRow{org, name}
+	fmt.Fprintf(io.Out, "Period: %s to %s (usage before credits)\n", from.Format("Jan 2"), date(to))
+
+	if usage.GroupBy == "sprite" {
+		err = render.Table(io.Out, "", spriteRows(usage), "Sprite", "CPU", "RAM", "Storage", "Total")
+	} else {
+		rows := make([][]string, 0, len(usage.Usage)+1)
+		for _, entry := range usage.Usage {
+			rows = append(rows, []string{rowLabel(usage.Organization, entry.Organization, entryName(entry)), money(cents(entry.UsageCents))})
+		}
+		rows = append(rows, []string{"Total", money(cents(usage.UsageCents))})
+		err = render.Table(io.Out, "", rows, map[string]string{"service": "Service", "app": "App"}[usage.GroupBy], "Amount")
+	}
+	if err != nil {
+		return err
+	}
+
+	if part := usagePart(usage.Filter); part != "" {
+		fmt.Fprintf(io.Out, "%s only. All usage: fly billing usage -o %s --from %s --to %s\n", part, usage.Organization, usage.StartDate, usage.EndDate)
+	}
+
+	return nil
+}
+
+var serviceNames = map[string]string{"apps": "Apps", "sprites": "Sprites", "other": "Other"}
+
+func entryName(entry uiex.BillingUsageEntry) string {
+	switch {
+	case entry.Service != nil:
+		return serviceNames[*entry.Service]
+	case entry.App != nil:
+		return *entry.App
+	case entry.Sprite != nil:
+		return *entry.Sprite
+	case entry.Label != nil:
+		return *entry.Label
+	default:
+		return ""
+	}
+}
+
+func usagePart(filter uiex.BillingUsageFilter) string {
+	switch {
+	case filter.App != nil:
+		return "App " + *filter.App
+	case filter.Sprite != nil:
+		return "Sprite " + *filter.Sprite
+	case filter.Service == nil:
+		return ""
+	case *filter.Service == "other":
+		return "Other usage"
+	default:
+		return serviceNames[*filter.Service]
+	}
 }
 
 func rowLabel(org, rowOrg, name string) string {
-	if rowOrg == org {
+	if rowOrg == "" || rowOrg == org {
 		return name
 	}
 
 	return fmt.Sprintf("%s (%s)", name, rowOrg)
 }
 
-func showAppCosts(ctx context.Context, org string, from, to time.Time, lines []uiex.BillingUsageLine) error {
-	byApp := map[usageRow]float64{}
-	var sprites, notInApp, total float64
-	out := usageByApp{UsageLines: uiex.UsageLines[appUsageLine]{Lines: []appUsageLine{}}}
-	for _, line := range lines {
+type spriteSums struct{ cpu, ram, storage float64 }
+
+func (s *spriteSums) add(products []uiex.BillingUsageProduct) {
+	for _, p := range products {
+		words := strings.FieldsFunc(strings.ToLower(p.Product), func(r rune) bool { return !unicode.IsLetter(r) })
 		switch {
-		case line.App != nil && *line.App != "":
-			byApp[newUsageRow(org, line, *line.App)] += line.CostCents
-		case strings.HasPrefix(line.Product, "Sprites:") || strings.HasPrefix(line.Product, "Sprites "):
-			sprites += line.CostCents
-		default:
-			notInApp += line.CostCents
+		case slices.Contains(words, "storage"):
+			s.storage += p.UsageCents
+		case slices.Contains(words, "cpu"):
+			s.cpu += p.UsageCents
+		case slices.Contains(words, "ram"):
+			s.ram += p.UsageCents
 		}
-		total += line.CostCents
-		out.Lines = append(out.Lines, appUsageLine{line.Organization, line.App, line.Product, line.Quantity, line.Unit, line.CostCents})
-	}
-
-	out.Organization = org
-	out.From = from.Format(time.DateOnly)
-	out.To = to.Format(time.DateOnly)
-	out.Apps = []appCost{}
-	out.SpritesCents = cents(sprites)
-	out.NotInAppCents = cents(notInApp)
-	out.TotalCents = cents(total)
-	for row, amount := range byApp {
-		if c := cents(amount); c != 0 {
-			out.Apps = append(out.Apps, appCost{Organization: row.org, App: row.name, TotalCents: c})
-		}
-	}
-	sort.Slice(out.Apps, func(i, j int) bool {
-		a, b := out.Apps[i], out.Apps[j]
-		if a.TotalCents != b.TotalCents {
-			return a.TotalCents > b.TotalCents
-		}
-		if a.App != b.App {
-			return a.App < b.App
-		}
-
-		return a.Organization < b.Organization
-	})
-
-	io := iostreams.FromContext(ctx)
-	if config.FromContext(ctx).JSONOutput {
-		return render.JSON(io.Out, out)
-	}
-
-	rows := make([][]string, 0, len(out.Apps)+3)
-	for _, app := range out.Apps {
-		rows = append(rows, []string{rowLabel(org, app.Organization, app.App), money(app.TotalCents)})
-	}
-	if out.SpritesCents != 0 {
-		rows = append(rows, []string{"Sprites", money(out.SpritesCents)})
-	}
-	if out.NotInAppCents != 0 {
-		rows = append(rows, []string{"Not in an app", money(out.NotInAppCents)})
-	}
-	rows = append(rows, []string{"Total", money(out.TotalCents)})
-
-	fmt.Fprintf(io.Out, "Period: %s to %s (costs before credits)\n", from.Format("Jan 2"), date(to))
-
-	return render.Table(io.Out, "", rows, "App", "Amount")
-}
-
-type spriteSums struct{ cpu, ram, storage, total float64 }
-
-func (s *spriteSums) add(line uiex.BillingUsageLine) {
-	words := strings.FieldsFunc(strings.ToLower(line.Product), func(r rune) bool { return !unicode.IsLetter(r) })
-	switch {
-	case slices.Contains(words, "storage"):
-		s.storage += line.CostCents
-	case slices.Contains(words, "cpu"):
-		s.cpu += line.CostCents
-	case slices.Contains(words, "ram"):
-		s.ram += line.CostCents
-	}
-	s.total += line.CostCents
-}
-
-func (s spriteSums) cost(org, sprite string) spriteCost {
-	return spriteCost{
-		Organization: org,
-		Sprite:       sprite,
-		CPUCents:     cents(s.cpu),
-		RAMCents:     cents(s.ram),
-		StorageCents: cents(s.storage),
-		TotalCents:   cents(s.total),
 	}
 }
 
-func (c spriteCost) row(name string) []string {
-	return []string{name, money(c.CPUCents), money(c.RAMCents), money(c.StorageCents), money(c.TotalCents)}
+func (s spriteSums) row(name string, total float64) []string {
+	return []string{name, money(cents(s.cpu)), money(cents(s.ram)), money(cents(s.storage)), money(cents(total))}
 }
 
-func showSpriteCosts(ctx context.Context, org string, from, to time.Time, lines []uiex.BillingUsageLine) error {
-	bySprite := map[usageRow]*spriteSums{}
-	var shared, all spriteSums
-	out := usageBySprite{UsageLines: uiex.UsageLines[spriteUsageLine]{Lines: []spriteUsageLine{}}}
-	for _, line := range lines {
-		switch sprite := line.Sprite; {
-		case sprite == nil:
-			shared.add(line)
-		case *sprite != "":
-			row := newUsageRow(org, line, *sprite)
-			if bySprite[row] == nil {
-				bySprite[row] = &spriteSums{}
-			}
-			bySprite[row].add(line)
-		default:
-			continue
-		}
-		all.add(line)
-		out.Lines = append(out.Lines, spriteUsageLine{line.Organization, line.Sprite, line.Product, line.Quantity, line.Unit, line.CostCents})
+func spriteRows(usage *uiex.BillingUsage) [][]string {
+	var all spriteSums
+	rows := make([][]string, 0, len(usage.Usage)+1)
+	for _, entry := range usage.Usage {
+		var sums spriteSums
+		sums.add(entry.Products)
+		all.add(entry.Products)
+		rows = append(rows, sums.row(rowLabel(usage.Organization, entry.Organization, entryName(entry)), entry.UsageCents))
 	}
 
-	out.Organization = org
-	out.From = from.Format(time.DateOnly)
-	out.To = to.Format(time.DateOnly)
-	out.Sprites = []spriteCost{}
-	out.SharedCents = cents(shared.total)
-	out.TotalCents = cents(all.total)
-	for row, sums := range bySprite {
-		if c := sums.cost(row.org, row.name); c.TotalCents != 0 {
-			out.Sprites = append(out.Sprites, c)
-		}
-	}
-	sort.Slice(out.Sprites, func(i, j int) bool {
-		a, b := out.Sprites[i], out.Sprites[j]
-		if a.TotalCents != b.TotalCents {
-			return a.TotalCents > b.TotalCents
-		}
-		if a.Sprite != b.Sprite {
-			return a.Sprite < b.Sprite
-		}
-
-		return a.Organization < b.Organization
-	})
-
-	io := iostreams.FromContext(ctx)
-	if config.FromContext(ctx).JSONOutput {
-		return render.JSON(io.Out, out)
-	}
-
-	rows := make([][]string, 0, len(out.Sprites)+2)
-	for _, sprite := range out.Sprites {
-		rows = append(rows, sprite.row(rowLabel(org, sprite.Organization, sprite.Sprite)))
-	}
-	if out.SharedCents != 0 {
-		rows = append(rows, shared.cost(org, "Shared").row("Shared"))
-	}
-	rows = append(rows, all.cost(org, "Sprites total").row("Sprites total"))
-
-	fmt.Fprintf(io.Out, "Period: %s to %s (costs before credits)\n", from.Format("Jan 2"), date(to))
-	if err := render.Table(io.Out, "", rows, "Sprite", "CPU", "RAM", "Storage", "Total"); err != nil {
-		return err
-	}
-	fmt.Fprintf(io.Out, "Other costs: fly billing usage --by app -o %s --from %s --to %s\n", org, out.From, out.To)
-
-	return nil
+	return append(rows, all.row("Total", usage.UsageCents))
 }
 
 func cents(amount float64) int {

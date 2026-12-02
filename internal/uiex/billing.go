@@ -71,23 +71,6 @@ type BillingSummary struct {
 	Unavailable         []string        `json:"unavailable"`
 }
 
-type InvoiceLineItem struct {
-	Name       string   `json:"name"`
-	Type       string   `json:"type"`
-	Quantity   *float64 `json:"quantity"`
-	TotalCents int      `json:"total_cents"`
-}
-
-type UpcomingInvoice struct {
-	Organization    string            `json:"organization"`
-	PeriodStart     time.Time         `json:"period_start"`
-	PeriodEnd       time.Time         `json:"period_end"`
-	LineItems       []InvoiceLineItem `json:"line_items"`
-	UsageCents      int               `json:"usage_cents"`
-	CreditUsedCents int               `json:"credit_used_cents"`
-	TotalCents      int               `json:"total_cents"`
-}
-
 type CreditCheckout struct {
 	ID          string     `json:"id"`
 	URL         string     `json:"url,omitempty"`
@@ -97,38 +80,50 @@ type CreditCheckout struct {
 	AmountCents int        `json:"amount_cents"`
 }
 
-// BillingUsageLine is one org, app or Sprite, and product over the whole period. A nil Sprite
-// is usage the org shares across its Sprites.
-type BillingUsageLine struct {
-	Organization *string  `json:"organization"`
-	App          *string  `json:"app"`
-	Sprite       *string  `json:"sprite"`
-	Product      string   `json:"product"`
-	Quantity     *float64 `json:"quantity"`
-	Unit         *string  `json:"unit"`
-	CostCents    float64  `json:"cost_cents"`
+type BillingUsageProduct struct {
+	Product        string   `json:"product"`
+	Quantity       *float64 `json:"quantity"`
+	Unit           *string  `json:"unit"`
+	UnitPriceCents *float64 `json:"unit_price_cents"`
+	UsageCents     float64  `json:"usage_cents"`
 }
 
-type UsageLines[T any] struct {
-	Lines []T `json:"usage"`
+// BillingUsageEntry has only the key that GroupBy names; a nil Sprite is usage no single Sprite owns.
+type BillingUsageEntry struct {
+	Organization string                `json:"organization"`
+	Service      *string               `json:"service"`
+	App          *string               `json:"app"`
+	Sprite       *string               `json:"sprite"`
+	Label        *string               `json:"label"`
+	UsageCents   float64               `json:"usage_cents"`
+	Products     []BillingUsageProduct `json:"products"`
+}
+
+type BillingUsageFilter struct {
+	Service *string `json:"service"`
+	App     *string `json:"app"`
+	Sprite  *string `json:"sprite"`
 }
 
 type BillingUsage struct {
-	UsageLines[BillingUsageLine]
-	UsageCents float64 `json:"usage_cents"`
+	Organization string              `json:"organization"`
+	StartDate    string              `json:"start_date"`
+	EndDate      string              `json:"end_date"`
+	GroupBy      string              `json:"group_by"`
+	Filter       BillingUsageFilter  `json:"filter"`
+	UsageCents   float64             `json:"usage_cents"`
+	Usage        []BillingUsageEntry `json:"usage"`
+	Body         []byte              `json:"-"`
+}
+
+type BillingUsageQuery struct {
+	From, To                      time.Time
+	GroupBy, Service, App, Sprite string
 }
 
 func (c *Client) GetBillingSummary(ctx context.Context, orgSlug string) (*BillingSummary, error) {
 	var out BillingSummary
 	if err := c.billingDo(ctx, http.MethodGet, orgBillingPath(orgSlug, ""), nil, &out); err != nil {
-		return nil, err
-	}
-	return &out, nil
-}
-
-func (c *Client) GetUpcomingInvoice(ctx context.Context, orgSlug string) (*UpcomingInvoice, error) {
-	var out UpcomingInvoice
-	if err := c.billingDo(ctx, http.MethodGet, orgBillingPath(orgSlug, "/upcoming_invoice"), nil, &out); err != nil {
 		return nil, err
 	}
 	return &out, nil
@@ -182,11 +177,16 @@ func (c *Client) GetCreditCheckout(ctx context.Context, orgSlug, id string) (*Cr
 }
 
 // GetBillingUsage returns nil and how long to wait while Fly.io gathers the usage.
-func (c *Client) GetBillingUsage(ctx context.Context, orgSlug string, start, end time.Time, groupBy string) (*BillingUsage, time.Duration, error) {
+func (c *Client) GetBillingUsage(ctx context.Context, orgSlug string, q BillingUsageQuery) (*BillingUsage, time.Duration, error) {
 	query := url.Values{
-		"start_date": {start.Format(time.DateOnly)},
-		"end_date":   {end.Format(time.DateOnly)},
-		"group_by":   {groupBy},
+		"start_date": {q.From.Format(time.DateOnly)},
+		"end_date":   {q.To.Format(time.DateOnly)},
+		"group_by":   {q.GroupBy},
+	}
+	for key, value := range map[string]string{"service": q.Service, "app": q.App, "sprite": q.Sprite} {
+		if value != "" {
+			query.Set(key, value)
+		}
 	}
 	res, err := c.billingRequest(ctx, http.MethodGet, orgBillingPath(orgSlug, "/usage")+"?"+query.Encode(), nil)
 	if err != nil {
@@ -195,7 +195,7 @@ func (c *Client) GetBillingUsage(ctx context.Context, orgSlug string, start, end
 
 	switch res.StatusCode {
 	case http.StatusOK:
-		var out BillingUsage
+		out := BillingUsage{Body: res.Body}
 		if err := json.Unmarshal(res.Body, &out); err != nil {
 			return nil, 0, fmt.Errorf("failed to decode response, please try again: %w", err)
 		}

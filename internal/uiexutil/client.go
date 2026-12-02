@@ -33,13 +33,12 @@ type Client interface {
 
 	// Billing
 	GetBillingSummary(ctx context.Context, orgSlug string) (*uiex.BillingSummary, error)
-	GetUpcomingInvoice(ctx context.Context, orgSlug string) (*uiex.UpcomingInvoice, error)
 	GetSpendAlert(ctx context.Context, orgSlug string) (*uiex.SpendAlert, error)
 	SetSpendAlert(ctx context.Context, orgSlug string, amountCents int) (*uiex.SpendAlert, error)
 	ClearSpendAlert(ctx context.Context, orgSlug string) error
 	CreateCreditCheckout(ctx context.Context, orgSlug string, amountCents int) (*uiex.CreditCheckout, error)
 	GetCreditCheckout(ctx context.Context, orgSlug, id string) (*uiex.CreditCheckout, error)
-	GetBillingUsage(ctx context.Context, orgSlug string, start, end time.Time, groupBy string) (*uiex.BillingUsage, time.Duration, error)
+	GetBillingUsage(ctx context.Context, orgSlug string, q uiex.BillingUsageQuery) (*uiex.BillingUsage, time.Duration, error)
 	RequestMPPChallenge(ctx context.Context, orgSlug string, dollars int) (*uiex.MPPChallenge, error)
 	PayMPP(ctx context.Context, orgSlug string, dollars int, challenge *uiex.MPPChallenge, spt string) (*uiex.MPPPurchase, error)
 

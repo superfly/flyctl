@@ -13,60 +13,25 @@ import (
 	"github.com/superfly/flyctl/internal/uiex"
 )
 
-func usageHarness(t *testing.T, wantGroupBy string, lines ...uiex.BillingUsageLine) *harness {
-	h := &harness{}
-	h.uiex.GetBillingUsageFunc = func(_ context.Context, slug string, _, _ time.Time, groupBy string) (*uiex.BillingUsage, time.Duration, error) {
-		assert.Equal(t, "acme", slug)
-		assert.Equal(t, wantGroupBy, groupBy)
+func dec2Query(groupBy string) uiex.BillingUsageQuery {
+	day := time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC)
 
-		return &uiex.BillingUsage{UsageLines: uiex.UsageLines[uiex.BillingUsageLine]{Lines: lines}}, 0, nil
+	return uiex.BillingUsageQuery{From: day, To: day, GroupBy: groupBy}
+}
+
+func usageHarness(t *testing.T, want uiex.BillingUsageQuery, body string) *harness {
+	h := &harness{}
+	h.uiex.GetBillingUsageFunc = func(_ context.Context, slug string, q uiex.BillingUsageQuery) (*uiex.BillingUsage, time.Duration, error) {
+		assert.Equal(t, "acme", slug)
+		assert.Equal(t, want, q)
+
+		usage := uiex.BillingUsage{Body: []byte(body)}
+		require.NoError(t, json.Unmarshal([]byte(body), &usage))
+
+		return &usage, 0, nil
 	}
 
 	return h
-}
-
-func usageLine(product string, cents float64) uiex.BillingUsageLine {
-	return uiex.BillingUsageLine{Organization: ptr("acme"), Product: product, CostCents: cents}
-}
-
-func spriteLine(sprite, product string, cents float64) uiex.BillingUsageLine {
-	line := usageLine(product, cents)
-	line.Sprite = &sprite
-	return line
-}
-
-func sharedLine(product string, cents float64) uiex.BillingUsageLine {
-	return usageLine(product, cents)
-}
-
-func appLine(app, product string, cents float64) uiex.BillingUsageLine {
-	line := usageLine(product, cents)
-	line.App = &app
-	return line
-}
-
-func withoutLines(t *testing.T, stdout string) string {
-	t.Helper()
-	got := decode(t, stdout)
-	delete(got, "usage")
-	out, err := json.Marshal(got)
-	require.NoError(t, err)
-
-	return string(out)
-}
-
-var spriteCosts = []uiex.BillingUsageLine{
-	spriteLine("dt-sprite-cost", "Sprites: CPU", 4.805148416550453),
-	spriteLine("dt-sprite-cost", "Sprites: RAM", 1.3125003864549913),
-	spriteLine("dt-sprite-cost", "Sprites: Hot Storage", 0.02242223352970943),
-	spriteLine("dev", "Sprites CPU (CPU-hours)", 120.4),
-	spriteLine("dev", "Sprites Reserved RAM (GiB-hours)", 30.2),
-	spriteLine("dev", "Sprites Cold Storage (GiB-hours)", 2.6),
-	spriteLine("dev", "Sprites Storage Egress (GiB)", 1.0),
-	spriteLine("dev", "Sprites Network Egress (GiB)", 0.6),
-	spriteLine("idle", "Sprites: CPU", 0.3),
-	sharedLine("Sprites Storage Egress (GiB)", 12.5),
-	sharedLine("Sprites Storage Writes (per 1,000 requests)", 0.25),
 }
 
 var trailingSpaces = regexp.MustCompile(`(?m) +$`)
@@ -75,222 +40,276 @@ func trimLines(s string) string { return trailingSpaces.ReplaceAllString(s, "") 
 
 var dec2 = []string{"--org", "personal", "--from", "2026-12-02", "--to", "2026-12-02"}
 
-func TestUsageBySpriteColumns(t *testing.T) {
-	h := usageHarness(t, "sprite", spriteCosts...)
+const byService = `{
+	"organization": "acme", "start_date": "2026-12-02", "end_date": "2026-12-02", "group_by": "service",
+	"filter": {"service": null, "app": null, "sprite": null},
+	"usage_cents": 649.7,
+	"usage": [
+		{"service": "apps", "organization": "acme", "usage_cents": 300.4, "products": [
+			{"product": "Machines Shared CPU 1x (sjc)", "quantity": 2976000, "unit": null, "unit_price_cents": 0.000100929, "usage_cents": 300.4}
+		]},
+		{"service": "sprites", "organization": "acme", "usage_cents": 174.3, "products": [
+			{"product": "Sprites: CPU", "quantity": 45.2727, "unit": "CPU-hours", "unit_price_cents": 3.85, "usage_cents": 174.3}
+		]},
+		{"service": "apps", "organization": "acme-child", "usage_cents": 120, "products": [
+			{"product": "Machines Shared CPU 1x (sjc)", "quantity": 1188960, "unit": null, "unit_price_cents": 0.000100929, "usage_cents": 120}
+		]},
+		{"service": "other", "organization": "acme", "usage_cents": 55, "products": [
+			{"product": "Managed Postgres Basic", "quantity": 1, "unit": null, "unit_price_cents": null, "usage_cents": 55}
+		]}
+	]
+}`
 
-	r := h.run(t, runUsage, "usage", append(dec2, "--by", "sprite")...)
+func TestUsageByService(t *testing.T) {
+	h := usageHarness(t, dec2Query("service"), byService)
+
+	r := h.run(t, runUsage, "usage", dec2...)
 	require.NoError(t, r.err)
-	assert.Equal(t, `Period: Dec 2 to Dec 2, 2026 (costs before credits)
- SPRITE         │ CPU   │ RAM   │ STORAGE │ TOTAL
- dev            │ $1.20 │ $0.30 │ $0.04   │ $1.55
- dt-sprite-cost │ $0.05 │ $0.01 │ $0.00   │ $0.06
- Shared         │ $0.00 │ $0.00 │ $0.13   │ $0.13
- Sprites total  │ $1.26 │ $0.32 │ $0.16   │ $1.74
-
-Other costs: fly billing usage --by app -o acme --from 2026-12-02 --to 2026-12-02
-`, trimLines(r.stdout))
-}
-
-func TestUsageBySpriteColumnsJSON(t *testing.T) {
-	h := usageHarness(t, "sprite", spriteCosts...)
-
-	r := h.run(t, runUsage, "usage", append(dec2, "--by", "sprite", "--json")...)
-	require.NoError(t, r.err)
-	assert.Len(t, decode(t, r.stdout)["usage"], len(spriteCosts))
-	assert.JSONEq(t, `{
-		"organization": "acme", "from": "2026-12-02", "to": "2026-12-02",
-		"sprites": [
-			{"organization": "acme", "sprite": "dev", "cpu_cents": 120, "ram_cents": 30, "storage_cents": 4, "total_cents": 155},
-			{"organization": "acme", "sprite": "dt-sprite-cost", "cpu_cents": 5, "ram_cents": 1, "storage_cents": 0, "total_cents": 6}
-		],
-		"shared_cents": 13,
-		"total_cents": 174
-	}`, withoutLines(t, r.stdout))
-}
-
-func TestUsageBySpriteJSONLines(t *testing.T) {
-	cpu := spriteLine("dt-sprite-cost", "Sprites: CPU", 4.8051)
-	cpu.Quantity, cpu.Unit = ptr(1.2481), ptr("CPU-hours")
-	shared := sharedLine("Sprites Storage Egress", 0.5)
-	shared.Quantity = ptr(2.0)
-	h := usageHarness(t, "sprite", cpu, shared)
-
-	r := h.run(t, runUsage, "usage", append(dec2, "--by", "sprite", "--json")...)
-	require.NoError(t, r.err)
-	assert.JSONEq(t, `{
-		"organization": "acme", "from": "2026-12-02", "to": "2026-12-02",
-		"sprites": [{"organization": "acme", "sprite": "dt-sprite-cost", "cpu_cents": 5, "ram_cents": 0, "storage_cents": 0, "total_cents": 5}],
-		"shared_cents": 1,
-		"total_cents": 5,
-		"usage": [
-			{"organization": "acme", "sprite": "dt-sprite-cost", "product": "Sprites: CPU", "quantity": 1.2481, "unit": "CPU-hours", "cost_cents": 4.8051},
-			{"organization": "acme", "sprite": null, "product": "Sprites Storage Egress", "quantity": 2, "unit": null, "cost_cents": 0.5}
-		]
-	}`, r.stdout)
-}
-
-func TestUsageBySpriteHidesSharedWhenZero(t *testing.T) {
-	items := append(spriteCosts[:3:3], sharedLine("Sprites Storage Writes (per 1,000 requests)", 0.4))
-	h := usageHarness(t, "sprite", items...)
-
-	r := h.run(t, runUsage, "usage", append(dec2, "--by", "sprite")...)
-	require.NoError(t, r.err)
-	assert.NotContains(t, r.stdout, "Shared")
-	assert.Contains(t, trimLines(r.stdout), " Sprites total  │ $0.05 │ $0.01 │ $0.00   │ $0.07\n")
-}
-
-func TestUsageBySpriteSkipsLinesWithNoSpriteName(t *testing.T) {
-	items := append(spriteCosts[:3:3], spriteLine("", "Sprites: CPU", 50.0))
-	h := usageHarness(t, "sprite", items...)
-
-	r := h.run(t, runUsage, "usage", append(dec2, "--by", "sprite", "--json")...)
-	require.NoError(t, r.err)
-	got := decode(t, r.stdout)
-	assert.Equal(t, 6.0, got["total_cents"])
-	assert.Len(t, got["sprites"], 1)
-	assert.Len(t, got["usage"], 3)
-}
-
-var appCosts = []uiex.BillingUsageLine{
-	usageLine("Sprites: CPU", 4.821130633869897),
-	usageLine("Sprites: RAM", 1.3170577295661892),
-	usageLine("Sprites: Hot Storage", 0.02247140129392994),
-	appLine("web", "Machines Shared CPU 1x (sjc)", 109.00315),
-	appLine("web", "Bandwidth: Egress (ord)", 6.4e-08),
-	appLine("api", "Machines Shared CPU 1x (sjc)", 55.5),
-	appLine("idle", "Machines Shared CPU 1x (sjc)", 0.2),
-	usageLine("Dedicated IPv4", 200.0),
-	usageLine("Sprites CPU (CPU-hours)", 3.0),
-}
-
-func TestUsageByAppRows(t *testing.T) {
-	h := usageHarness(t, "app", appCosts...)
-
-	r := h.run(t, runUsage, "usage", append(dec2, "--by", "app")...)
-	require.NoError(t, r.err)
-	assert.Equal(t, `Period: Dec 2 to Dec 2, 2026 (costs before credits)
- APP           │ AMOUNT
- web           │ $1.09
- api           │ $0.56
- Sprites       │ $0.09
- Not in an app │ $2.00
- Total         │ $3.74
+	assert.Equal(t, `Period: Dec 2 to Dec 2, 2026 (usage before credits)
+ SERVICE           │ AMOUNT
+ Apps              │ $3.00
+ Sprites           │ $1.74
+ Apps (acme-child) │ $1.20
+ Other             │ $0.55
+ Total             │ $6.50
 
 `, trimLines(r.stdout))
 }
 
-func TestUsageByAppRowsJSON(t *testing.T) {
-	h := usageHarness(t, "app", appCosts...)
+func TestUsageJSONIsTheAPIResponse(t *testing.T) {
+	h := usageHarness(t, dec2Query("service"), byService)
 
-	r := h.run(t, runUsage, "usage", append(dec2, "--by", "app", "--json")...)
+	r := h.run(t, runUsage, "usage", append(dec2, "--json")...)
 	require.NoError(t, r.err)
-	assert.JSONEq(t, `{
-		"organization": "acme", "from": "2026-12-02", "to": "2026-12-02",
-		"apps": [{"organization": "acme", "app": "web", "total_cents": 109}, {"organization": "acme", "app": "api", "total_cents": 56}],
-		"sprites_cents": 9,
-		"not_in_app_cents": 200,
-		"total_cents": 374
-	}`, withoutLines(t, r.stdout))
+	assert.JSONEq(t, byService, r.stdout)
+	assert.Contains(t, r.stdout, "{\n    \"organization\": \"acme\",\n    \"start_date\": \"2026-12-02\",")
+	assert.Contains(t, r.stdout, `"unit_price_cents": 0.000100929,`)
 }
 
-func TestUsageByAppJSONLines(t *testing.T) {
-	machines := appLine("web", "Machines Shared CPU 1x (sjc)", 2.1801)
-	machines.Quantity = ptr(21600.0)
-	sprites := usageLine("Sprites: CPU", 4.8051)
-	sprites.Quantity, sprites.Unit = ptr(1.2481), ptr("CPU-hours")
-	h := usageHarness(t, "app", sprites, machines)
+const byApp = `{
+	"organization": "acme", "start_date": "2026-12-02", "end_date": "2026-12-02", "group_by": "app",
+	"filter": {"service": "apps", "app": null, "sprite": null},
+	"usage_cents": 284.7,
+	"usage": [
+		{"app": "web", "organization": "acme-child", "usage_cents": 120, "products": [
+			{"product": "Machines", "quantity": null, "unit": null, "unit_price_cents": null, "usage_cents": 120}
+		]},
+		{"app": "web", "organization": "acme", "usage_cents": 109, "products": [
+			{"product": "Machines", "quantity": null, "unit": null, "unit_price_cents": null, "usage_cents": 109}
+		]},
+		{"app": "api", "organization": "acme", "usage_cents": 55.5, "products": [
+			{"product": "Machines", "quantity": null, "unit": null, "unit_price_cents": null, "usage_cents": 55.5}
+		]},
+		{"app": "idle", "organization": "acme", "usage_cents": 0.2, "products": [
+			{"product": "Machines", "quantity": null, "unit": null, "unit_price_cents": null, "usage_cents": 0.2}
+		]}
+	]
+}`
 
-	r := h.run(t, runUsage, "usage", append(dec2, "--by", "app", "--json")...)
-	require.NoError(t, r.err)
-	assert.JSONEq(t, `{
-		"organization": "acme", "from": "2026-12-02", "to": "2026-12-02",
-		"apps": [{"organization": "acme", "app": "web", "total_cents": 2}],
-		"sprites_cents": 5,
-		"not_in_app_cents": 0,
-		"total_cents": 7,
-		"usage": [
-			{"organization": "acme", "app": null, "product": "Sprites: CPU", "quantity": 1.2481, "unit": "CPU-hours", "cost_cents": 4.8051},
-			{"organization": "acme", "app": "web", "product": "Machines Shared CPU 1x (sjc)", "quantity": 21600, "unit": null, "cost_cents": 2.1801}
-		]
-	}`, r.stdout)
-}
-
-func TestUsageByAppHidesZeroRows(t *testing.T) {
-	items := append(appCosts[3:6:6], usageLine("Sprites: CPU", 0.3), usageLine("IPv4", 0.2))
-	h := usageHarness(t, "app", items...)
+func TestUsageByApp(t *testing.T) {
+	h := usageHarness(t, dec2Query("app"), byApp)
 
 	r := h.run(t, runUsage, "usage", append(dec2, "--by", "app")...)
 	require.NoError(t, r.err)
-	assert.Equal(t, `Period: Dec 2 to Dec 2, 2026 (costs before credits)
- APP   │ AMOUNT
- web   │ $1.09
- api   │ $0.56
- Total │ $1.65
-
-`, trimLines(r.stdout))
-}
-
-func linkedLine(org string, line uiex.BillingUsageLine) uiex.BillingUsageLine {
-	line.Organization = &org
-	return line
-}
-
-func TestUsageByAppSplitsLinkedOrgApps(t *testing.T) {
-	h := usageHarness(t, "app",
-		appLine("web", "Machines", 300),
-		linkedLine("acme-child", appLine("web", "Machines", 120)),
-	)
-
-	r := h.run(t, runUsage, "usage", append(dec2, "--by", "app")...)
-	require.NoError(t, r.err)
-	assert.Equal(t, `Period: Dec 2 to Dec 2, 2026 (costs before credits)
+	assert.Equal(t, `Period: Dec 2 to Dec 2, 2026 (usage before credits)
  APP              │ AMOUNT
- web              │ $3.00
  web (acme-child) │ $1.20
- Total            │ $4.20
+ web              │ $1.09
+ api              │ $0.56
+ idle             │ $0.00
+ Total            │ $2.85
 
+Apps only. All usage: fly billing usage -o acme --from 2026-12-02 --to 2026-12-02
 `, trimLines(r.stdout))
 
 	r = h.run(t, runUsage, "usage", append(dec2, "--by", "app", "--json")...)
 	require.NoError(t, r.err)
-	assert.JSONEq(t, `[
-		{"organization": "acme", "app": "web", "total_cents": 300},
-		{"organization": "acme-child", "app": "web", "total_cents": 120}
-	]`, mustJSON(t, decode(t, r.stdout)["apps"]))
+	assert.JSONEq(t, byApp, r.stdout)
 }
 
-func TestUsageBySpriteSplitsLinkedOrgSprites(t *testing.T) {
-	h := usageHarness(t, "sprite",
-		spriteLine("dev", "Sprites: CPU", 300),
-		linkedLine("acme-child", spriteLine("dev", "Sprites: CPU", 120)),
-		linkedLine("acme-child", spriteLine("moonbase/dev", "Sprites: RAM", 50)),
-	)
+const bySprite = `{
+	"organization": "acme", "start_date": "2026-12-02", "end_date": "2026-12-02", "group_by": "sprite",
+	"filter": {"service": "sprites", "app": null, "sprite": null},
+	"usage_cents": 223.69,
+	"usage": [
+		{"sprite": "dev", "organization": "acme", "usage_cents": 154.8, "products": [
+			{"product": "Sprites CPU (CPU-hours)", "quantity": 60.2, "unit": "CPU-hours", "unit_price_cents": 2, "usage_cents": 120.4},
+			{"product": "Sprites Reserved RAM (GiB-hours)", "quantity": 30.2, "unit": "GiB-hours", "unit_price_cents": 1, "usage_cents": 30.2},
+			{"product": "Sprites Cold Storage (GiB-hours)", "quantity": 2.6, "unit": "GiB-hours", "unit_price_cents": 1, "usage_cents": 2.6},
+			{"product": "Sprites Storage Egress (GiB)", "quantity": 1, "unit": "GiB", "unit_price_cents": 1, "usage_cents": 1},
+			{"product": "Sprites Network Egress (GiB)", "quantity": 0.6, "unit": null, "unit_price_cents": 1, "usage_cents": 0.6}
+		]},
+		{"sprite": "moonbase/dev", "organization": "acme-child", "usage_cents": 50, "products": [
+			{"product": "Sprites: RAM", "quantity": 22.8571, "unit": "GB-hours", "unit_price_cents": 2.1875, "usage_cents": 50}
+		]},
+		{"sprite": null, "label": "Shared by the org's Sprites", "organization": "acme", "usage_cents": 12.75, "products": [
+			{"product": "Sprites Storage Egress (GiB)", "quantity": 50, "unit": "GiB", "unit_price_cents": 0.25, "usage_cents": 12.5},
+			{"product": "Sprites Storage Writes (per 1,000 requests)", "quantity": 10, "unit": "1,000 requests", "unit_price_cents": 0.025, "usage_cents": 0.25}
+		]},
+		{"sprite": "dt-sprite-cost", "organization": "acme", "usage_cents": 6.14, "products": [
+			{"product": "Sprites: CPU", "quantity": 1.24808, "unit": "CPU-hours", "unit_price_cents": 3.85, "usage_cents": 4.8051},
+			{"product": "Sprites: RAM", "quantity": 0.6, "unit": "GB-hours", "unit_price_cents": 2.1875, "usage_cents": 1.3125},
+			{"product": "Sprites: Hot Storage", "quantity": 0.000448, "unit": "GB-months", "unit_price_cents": 50, "usage_cents": 0.0224}
+		]}
+	]
+}`
+
+func TestUsageBySprite(t *testing.T) {
+	h := usageHarness(t, dec2Query("sprite"), bySprite)
 
 	r := h.run(t, runUsage, "usage", append(dec2, "--by", "sprite")...)
 	require.NoError(t, r.err)
-	assert.Equal(t, `Period: Dec 2 to Dec 2, 2026 (costs before credits)
- SPRITE                    │ CPU   │ RAM   │ STORAGE │ TOTAL
- dev                       │ $3.00 │ $0.00 │ $0.00   │ $3.00
- dev (acme-child)          │ $1.20 │ $0.00 │ $0.00   │ $1.20
- moonbase/dev (acme-child) │ $0.00 │ $0.50 │ $0.00   │ $0.50
- Sprites total             │ $4.20 │ $0.50 │ $0.00   │ $4.70
+	assert.Equal(t, `Period: Dec 2 to Dec 2, 2026 (usage before credits)
+ SPRITE                      │ CPU   │ RAM   │ STORAGE │ TOTAL
+ dev                         │ $1.20 │ $0.30 │ $0.04   │ $1.55
+ moonbase/dev (acme-child)   │ $0.00 │ $0.50 │ $0.00   │ $0.50
+ Shared by the org's Sprites │ $0.00 │ $0.00 │ $0.13   │ $0.13
+ dt-sprite-cost              │ $0.05 │ $0.01 │ $0.00   │ $0.06
+ Total                       │ $1.25 │ $0.82 │ $0.16   │ $2.24
 
-Other costs: fly billing usage --by app -o acme --from 2026-12-02 --to 2026-12-02
+Sprites only. All usage: fly billing usage -o acme --from 2026-12-02 --to 2026-12-02
 `, trimLines(r.stdout))
 
 	r = h.run(t, runUsage, "usage", append(dec2, "--by", "sprite", "--json")...)
 	require.NoError(t, r.err)
-	assert.JSONEq(t, `[
-		{"organization": "acme", "sprite": "dev", "cpu_cents": 300, "ram_cents": 0, "storage_cents": 0, "total_cents": 300},
-		{"organization": "acme-child", "sprite": "dev", "cpu_cents": 120, "ram_cents": 0, "storage_cents": 0, "total_cents": 120},
-		{"organization": "acme-child", "sprite": "moonbase/dev", "cpu_cents": 0, "ram_cents": 50, "storage_cents": 0, "total_cents": 50}
-	]`, mustJSON(t, decode(t, r.stdout)["sprites"]))
+	assert.JSONEq(t, bySprite, r.stdout)
 }
 
-func mustJSON(t *testing.T, v any) string {
-	t.Helper()
-	out, err := json.Marshal(v)
-	require.NoError(t, err)
+func TestUsageFilters(t *testing.T) {
+	for _, tc := range []struct {
+		args  []string
+		query uiex.BillingUsageQuery
+		body  string
+		table string
+	}{
+		{
+			args:  []string{"--app", "web"},
+			query: uiex.BillingUsageQuery{GroupBy: "service", App: "web"},
+			body: `{"organization": "acme", "start_date": "2026-12-02", "end_date": "2026-12-02", "group_by": "service",
+				"filter": {"service": "apps", "app": "web", "sprite": null}, "usage_cents": 109,
+				"usage": [{"service": "apps", "organization": "acme", "usage_cents": 109, "products": []}]}`,
+			table: ` SERVICE │ AMOUNT
+ Apps    │ $1.09
+ Total   │ $1.09
 
-	return string(out)
+App web only. All usage: fly billing usage -o acme --from 2026-12-02 --to 2026-12-02
+`,
+		},
+		{
+			args:  []string{"--by", "sprite", "--sprite", "dev"},
+			query: uiex.BillingUsageQuery{GroupBy: "sprite", Sprite: "dev"},
+			body: `{"organization": "acme", "start_date": "2026-12-02", "end_date": "2026-12-02", "group_by": "sprite",
+				"filter": {"service": "sprites", "app": null, "sprite": "dev"}, "usage_cents": 120.4,
+				"usage": [{"sprite": "dev", "organization": "acme", "usage_cents": 120.4, "products": [
+					{"product": "Sprites: CPU", "quantity": 31.2727, "unit": "CPU-hours", "unit_price_cents": 3.85, "usage_cents": 120.4}
+				]}]}`,
+			table: ` SPRITE │ CPU   │ RAM   │ STORAGE │ TOTAL
+ dev    │ $1.20 │ $0.00 │ $0.00   │ $1.20
+ Total  │ $1.20 │ $0.00 │ $0.00   │ $1.20
+
+Sprite dev only. All usage: fly billing usage -o acme --from 2026-12-02 --to 2026-12-02
+`,
+		},
+		{
+			args:  []string{"--service", "other"},
+			query: uiex.BillingUsageQuery{GroupBy: "service", Service: "other"},
+			body: `{"organization": "acme", "start_date": "2026-12-02", "end_date": "2026-12-02", "group_by": "service",
+				"filter": {"service": "other", "app": null, "sprite": null}, "usage_cents": 0, "usage": []}`,
+			table: ` SERVICE │ AMOUNT
+ Total   │ $0.00
+
+Other usage only. All usage: fly billing usage -o acme --from 2026-12-02 --to 2026-12-02
+`,
+		},
+	} {
+		want := dec2Query(tc.query.GroupBy)
+		want.Service, want.App, want.Sprite = tc.query.Service, tc.query.App, tc.query.Sprite
+		h := usageHarness(t, want, tc.body)
+
+		r := h.run(t, runUsage, "usage", append(dec2, tc.args...)...)
+		require.NoError(t, r.err)
+		assert.Equal(t, "Period: Dec 2 to Dec 2, 2026 (usage before credits)\n"+tc.table, trimLines(r.stdout), tc.args)
+	}
+}
+
+func TestUsageDefaultsToThisMonthSoFar(t *testing.T) {
+	now := time.Now().UTC()
+	want := uiex.BillingUsageQuery{
+		From:    time.Date(now.Year(), now.Month(), 1, 0, 0, 0, 0, time.UTC),
+		To:      time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, time.UTC),
+		GroupBy: "service",
+	}
+	h := usageHarness(t, want, byService)
+
+	r := h.run(t, runUsage, "usage", "--org", "personal")
+	require.NoError(t, r.err)
+
+	want.From = time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC)
+	want.To = time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC)
+	h = usageHarness(t, want, byService)
+
+	r = h.run(t, runUsage, "usage", "--org", "personal", "--to", "2026-11-20")
+	require.NoError(t, r.err)
+}
+
+func TestUsageFlagErrors(t *testing.T) {
+	h := harness{}
+	h.uiex.GetBillingUsageFunc = func(context.Context, string, uiex.BillingUsageQuery) (*uiex.BillingUsage, time.Duration, error) {
+		t.Fatal("a flag error must not reach Fly.io")
+		return nil, 0, nil
+	}
+
+	for _, tc := range []struct {
+		args []string
+		err  string
+	}{
+		{[]string{"--by", "product"}, `--by is service, app or sprite, not "product"`},
+		{[]string{"--service", "machines"}, `--service is apps, sprites or other, not "machines"`},
+		{[]string{"--app", "web", "--sprite", "dev"}, "--app and --sprite can't be used together. Use one of them"},
+		{[]string{"--by", "sprite", "--app", "web"}, "--by sprite and --app can't be used together. To see one app, use --by app or --by service with --app"},
+		{[]string{"--by", "app", "--sprite", "dev"}, "--by app and --sprite can't be used together. To see one Sprite, use --by sprite or --by service with --sprite"},
+		{[]string{"--by", "app", "--service", "sprites"}, "--by app and --service sprites can't be used together. Use --by service --service sprites or --by sprite"},
+		{[]string{"--by", "sprite", "--service", "other"}, "--by sprite and --service other can't be used together. Use --by service --service other"},
+		{[]string{"--app", "web", "--service", "other"}, "--app and --service other can't be used together: --app is in --service apps. Leave out --service"},
+		{[]string{"--sprite", "dev", "--service", "apps"}, "--sprite and --service apps can't be used together: --sprite is in --service sprites. Leave out --service"},
+		{[]string{"--from", "2026-11-30", "--to", "2026-11-01"}, "--to must not be before --from"},
+		{[]string{"--from", "2026-10-01", "--to", "2026-11-30"}, "--from and --to cover 35 days at most"},
+		{[]string{"--from", "Nov 1"}, "--from must be a date like 2026-11-01"},
+		{[]string{"--to", "Nov 30"}, "--to must be a date like 2026-11-30"},
+	} {
+		r := h.run(t, runUsage, "usage", append([]string{"--org", "acme"}, tc.args...)...)
+		assert.EqualError(t, r.err, tc.err, tc.args)
+	}
+}
+
+func TestUsageWaitsWhileFlyIOGathersIt(t *testing.T) {
+	calls := 0
+	h := usageHarness(t, dec2Query("app"), byApp)
+	answer := h.uiex.GetBillingUsageFunc
+	h.uiex.GetBillingUsageFunc = func(ctx context.Context, slug string, q uiex.BillingUsageQuery) (*uiex.BillingUsage, time.Duration, error) {
+		if calls++; calls == 1 {
+			return nil, time.Millisecond, nil
+		}
+
+		return answer(ctx, slug, q)
+	}
+
+	r := h.run(t, runUsage, "usage", append(dec2, "--by", "app", "--json")...)
+	require.NoError(t, r.err)
+	assert.Equal(t, 2, calls)
+	assert.Equal(t, "Loading usage data…\n", r.stderr)
+	assert.JSONEq(t, byApp, r.stdout)
+}
+
+func TestUsageGivesUp(t *testing.T) {
+	defer func(d time.Duration) { usageWait = d }(usageWait)
+	usageWait = 0
+
+	h := harness{}
+	h.uiex.GetBillingUsageFunc = func(context.Context, string, uiex.BillingUsageQuery) (*uiex.BillingUsage, time.Duration, error) {
+		return nil, 5 * time.Second, nil
+	}
+
+	r := h.run(t, runUsage, "usage", "--org", "acme")
+	assert.EqualError(t, r.err, "Fly.io is still gathering the usage data. Try again in a few minutes")
 }

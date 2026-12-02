@@ -51,10 +51,6 @@ func (m *mockUIEXClient) GetBillingSummary(ctx context.Context, orgSlug string) 
 	return nil, nil
 }
 
-func (m *mockUIEXClient) GetUpcomingInvoice(ctx context.Context, orgSlug string) (*uiex.UpcomingInvoice, error) {
-	return nil, nil
-}
-
 func (m *mockUIEXClient) GetSpendAlert(ctx context.Context, orgSlug string) (*uiex.SpendAlert, error) {
 	return nil, nil
 }
@@ -75,7 +71,7 @@ func (m *mockUIEXClient) GetCreditCheckout(ctx context.Context, orgSlug, id stri
 	return nil, nil
 }
 
-func (m *mockUIEXClient) GetBillingUsage(ctx context.Context, orgSlug string, start, end time.Time, groupBy string) (*uiex.BillingUsage, time.Duration, error) {
+func (m *mockUIEXClient) GetBillingUsage(ctx context.Context, orgSlug string, q uiex.BillingUsageQuery) (*uiex.BillingUsage, time.Duration, error) {
 	return nil, 0, nil
 }
 
