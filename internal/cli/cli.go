@@ -216,8 +216,11 @@ func printError(io *iostreams.IOStreams, cs *iostreams.ColorScheme, cmd *cobra.C
 		fmt.Fprintln(io.ErrOut)
 	}
 
-	// nonInteractiveSuggestion already explains the agent case.
-	if note := agentPromptNote(); note != "" && isPromptError(err) && nonInteractiveSuggestion(cmd, err) == "" {
+	// nonInteractiveSuggestion already explains the agent case, and an error
+	// with its own suggestion explains itself: its generic "pass a flag or
+	// --yes" advice wouldn't fit. fly status --watch names the agent marker
+	// and FLY_NO_PROMPT=0 in its suggestion.
+	if note := agentPromptNote(); note != "" && isPromptError(err) && nonInteractiveSuggestion(cmd, err) == "" && flyerr.GetErrorSuggestion(err) == "" {
 		fmt.Fprintln(io.ErrOut, wrapKeepingCode(note, 80))
 		fmt.Fprintln(io.ErrOut)
 	}

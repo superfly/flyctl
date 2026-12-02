@@ -75,17 +75,26 @@ var promptsOffForAgent string
 // spinners and redrawn lines, which reads better in an agent's transcript.
 func setNeverPromptFromEnv(io *iostreams.IOStreams) {
 	promptsOffForAgent = ""
+	io.SetAgentRun("")
 
-	switch strings.ToLower(os.Getenv("FLY_NO_PROMPT")) {
-	case "1", "ok", "t", "true", "y", "yes", "on":
-		io.SetNeverPrompt(true)
-
-		return
+	noPrompt := strings.ToLower(os.Getenv("FLY_NO_PROMPT"))
+	switch noPrompt {
 	case "0", "f", "false", "n", "no", "off":
 		return
 	}
 
+	// Recorded even when FLY_NO_PROMPT=1 decided prompts: an agent that sets
+	// it still can't wait for something only a person ends.
 	marker := detectedAgentMarker()
+	io.SetAgentRun(marker)
+
+	switch noPrompt {
+	case "1", "ok", "t", "true", "y", "yes", "on":
+		io.SetNeverPrompt(true)
+
+		return
+	}
+
 	if marker == "" {
 		return
 	}
