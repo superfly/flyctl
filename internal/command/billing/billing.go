@@ -23,8 +23,8 @@ func New() *cobra.Command {
 	const (
 		short = "Show and manage an organization's billing"
 		long  = `Show an organization's billing: its status, plan, credit, this month's
-usage and spend alert. The subcommands show its credits, buy credit, manage
-the spend alert and break down this month's usage.`
+usage and, for org admins only, its spend alert. The subcommands show its
+credits, buy credit, manage the spend alert and break down this month's usage.`
 	)
 
 	cmd := command.New("billing", short, long, runOverview, command.RequireSession)
@@ -46,8 +46,8 @@ the spend alert and break down this month's usage.`
 func newShow() *cobra.Command {
 	const (
 		short = "Show the organization's billing"
-		long  = `Show the organization's billing status, plan, credit, this month's usage and
-spend alert. The same as fly billing.`
+		long  = `Show the organization's billing status, plan, credit, this month's usage and,
+for org admins only, its spend alert. The same as fly billing.`
 	)
 
 	cmd := command.New("show", short, long, runOverview, command.RequireSession)
