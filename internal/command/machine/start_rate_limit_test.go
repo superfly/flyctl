@@ -94,6 +94,7 @@ func runRateLimitFixture(t *testing.T, ctx context.Context, wait bool, calls *[]
 		default:
 			return nil, fmt.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 		}
+
 		return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
 	})})
 	require.NoError(t, err)
@@ -105,5 +106,6 @@ func runRateLimitFixture(t *testing.T, ctx context.Context, wait bool, calls *[]
 	require.NoError(t, cmd.ParseFlags(args))
 	ios, _, _, _ := iostreams.Test()
 	ctx = iostreams.NewContext(flag.NewContext(ctx, cmd.Flags()), ios)
+
 	return runMachineStart(flapsutil.NewContextWithClient(appconfig.WithName(ctx, "test-app"), client))
 }

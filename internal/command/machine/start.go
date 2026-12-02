@@ -166,6 +166,7 @@ func startSelected(ctx context.Context, appName string, machine *fly.Machine, co
 				if err != nil {
 					return fmt.Errorf("%w: %w", errStartRetryFailed, err)
 				}
+
 				return nil
 			}
 			created := startRefusedWhileCreated(err)
