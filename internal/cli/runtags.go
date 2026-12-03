@@ -15,6 +15,9 @@ import (
 // an agent running in CI is "ci"; agent is set either way. prompts_off_by is
 // the marker from flyctl's own, stricter agent list (agentprompt.go) that
 // turned prompts off, which may differ from client-signals' agent.
+//
+// The background agent (fly agent run) replaces these with its own tags,
+// since it outlives the command that started it.
 func runTags(io *iostreams.IOStreams, s clientsignals.Signals) map[string]string {
 	prompts := "off"
 	if io.IsInteractive() {

@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"runtime/debug"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/getsentry/sentry-go"
@@ -50,19 +52,46 @@ func init() {
 	}
 
 	initError = sentry.Init(opts)
+
+	sentry.ConfigureScope(func(scope *sentry.Scope) {
+		scope.AddEventProcessor(applyRunTags)
+	})
 }
 
-// SetRunTags tags every event this process sends from now on, for facts
-// about the whole run, such as which coding agent ran flyctl. Captures clone
-// the current hub, so they inherit these tags. Empty values are skipped.
-func SetRunTags(tags map[string]string) {
-	sentry.ConfigureScope(func(scope *sentry.Scope) {
-		for k, v := range tags {
-			if v != "" {
-				scope.SetTag(k, v)
-			}
+// runTagsFn returns the tags for every event of this run; see SetRunTags.
+var runTagsFn atomic.Pointer[func() map[string]string]
+
+// SetRunTags sets the tags every event this process sends carries, for facts
+// about the whole run, such as which coding agent ran flyctl. fn runs at most
+// once, when the first event is sent, so runs that send nothing pay nothing
+// for it. Each call replaces the previous fn. A tag a capture sets itself
+// wins, and empty values are left out.
+func SetRunTags(fn func() map[string]string) {
+	once := sync.OnceValue(fn)
+	runTagsFn.Store(&once)
+}
+
+// applyRunTags is an event processor on the global scope. Captures clone the
+// current hub, and a clone keeps its scope's event processors.
+func applyRunTags(event *sentry.Event, _ *sentry.EventHint) *sentry.Event {
+	fn := runTagsFn.Load()
+	if fn == nil {
+		return event
+	}
+
+	for k, v := range (*fn)() {
+		if v == "" {
+			continue
 		}
-	})
+		if event.Tags == nil {
+			event.Tags = map[string]string{}
+		}
+		if _, ok := event.Tags[k]; !ok {
+			event.Tags[k] = v
+		}
+	}
+
+	return event
 }
 
 type CaptureOption func(scope *sentry.Scope)
