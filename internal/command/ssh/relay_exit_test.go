@@ -73,6 +73,17 @@ func sendExitSignal(signal string) func(gossh.Channel) {
 func runRemote(t *testing.T, exit func(gossh.Channel)) error {
 	t.Helper()
 
+	client := remoteTestClient(t, exit)
+
+	session, err := client.NewSession()
+	require.NoError(t, err)
+
+	return session.Run("false")
+}
+
+func remoteTestClient(t *testing.T, exit func(gossh.Channel)) *gossh.Client {
+	t.Helper()
+
 	_, key, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
 	signer, err := gossh.NewSignerFromKey(key)
@@ -130,8 +141,5 @@ func runRemote(t *testing.T, exit func(gossh.Channel)) error {
 	client := gossh.NewClient(conn, chans, reqs)
 	t.Cleanup(func() { client.Close() })
 
-	session, err := client.NewSession()
-	require.NoError(t, err)
-
-	return session.Run("false")
+	return client
 }
