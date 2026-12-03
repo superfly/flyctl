@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"reflect"
 	"sort"
 	"strings"
@@ -13,6 +14,7 @@ import (
 	"github.com/google/go-cmp/cmp"
 	"github.com/samber/lo"
 	fly "github.com/superfly/fly-go"
+	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/ctrlc"
 	mach "github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/statuslogger"
@@ -145,6 +147,28 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 	machineTuples := make([]machinePairing, 0, len(newAppState.Machines))
 	for _, planned := range newAppState.Machines {
 		target := planned
+		if planned.Config != nil {
+			tag := planned.Config.Metadata[deployUpdateIDMetadataKey]
+			if cause, pending := md.pendingLaunches.Load(tag); pending {
+				var found *fly.Machine
+				for _, live := range oldAppState.Machines {
+					if live.ID == planned.ID || live.State == "destroyed" || live.Config == nil || live.Config.Metadata[deployUpdateIDMetadataKey] != tag {
+						continue
+					}
+					if found != nil {
+						return fmt.Errorf("multiple Machines found for launch %s", tag)
+					}
+					found = live
+				}
+				if found == nil {
+					return cause.(error)
+				}
+				accepted := *found
+				accepted.LeaseNonce = ""
+				md.recoveryMachines.Store(planned.ID, &accepted)
+				md.pendingLaunches.Delete(tag)
+			}
+		}
 		if accepted, ok := md.recoveryMachines.Load(planned.ID); ok {
 			target = accepted.(*fly.Machine)
 			if oldMachines[target.ID] == nil {
@@ -356,10 +380,12 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 			})
 			if err == nil {
 				break
-			} else if errors.Is(err, context.Canceled) {
+			} else if ctx.Err() != nil {
+				// A stored launch error may come from a canceled sibling. Only
+				// cancellation of this deployment ends its recovery reads.
 				tracing.RecordErrorEvent(ctx, span, updateErr)
 
-				return err
+				return context.Cause(ctx)
 			} else {
 				if errors.As(err, &unrecoverableErr) {
 					tracing.RecordErrorEvent(ctx, span, updateErr)
@@ -999,7 +1025,7 @@ func (md *machineDeployment) updateMachineConfig(ctx context.Context, oldMachine
 }
 
 func (md *machineDeployment) createMachine(ctx context.Context, machConfig *fly.MachineConfig, region string, skipLaunch bool) (*fly.Machine, error) {
-	machine, err := md.flapsClient.Launch(ctx, md.app.Name, fly.LaunchMachineInput{
+	machine, err := md.launchPlannedMachine(ctx, fly.LaunchMachineInput{
 		Config:     machConfig,
 		Region:     region,
 		SkipLaunch: skipLaunch,
@@ -1009,4 +1035,31 @@ func (md *machineDeployment) createMachine(ctx context.Context, machConfig *fly.
 	}
 
 	return machine, nil
+}
+
+// A failed dial never sent the POST. A response timeout, read failure, or
+// cancellation can arrive after the server has committed the Machine.
+func launchFailedBeforeSend(err error) bool {
+	var op *net.OpError
+	return errors.As(err, &op) && op.Op == "dial"
+}
+
+func launchOutcomeUnknown(err error) bool {
+	var response *flaps.FlapsError
+	if errors.As(err, &response) && response.ResponseStatusCode >= 400 && response.ResponseStatusCode < 500 {
+		return response.ResponseStatusCode == 408
+	}
+	return err != nil && !launchFailedBeforeSend(err)
+}
+
+func (md *machineDeployment) launchPlannedMachine(ctx context.Context, input fly.LaunchMachineInput) (*fly.Machine, error) {
+	m, err := md.flapsClient.Launch(fly.WithoutHTTPRetries(ctx), md.app.Name, input)
+	if launchOutcomeUnknown(err) && input.Config != nil {
+		if tag := input.Config.Metadata[deployUpdateIDMetadataKey]; tag != "" {
+			err = fmt.Errorf("could not confirm Machine for launch %s: %w", tag, err)
+			md.pendingLaunches.Store(tag, err)
+		}
+	}
+
+	return m, err
 }

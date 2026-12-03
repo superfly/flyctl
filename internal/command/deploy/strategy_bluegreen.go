@@ -106,22 +106,10 @@ type blueGreen struct {
 	tagRetryAttempts uint
 	tagRetryDelay    time.Duration
 
-	// launchRetryAttempts / launchRetryDelay control the back-off used when
-	// CreateGreenMachines retries a Launch that failed with a transient error.
-	// Retries are safe because each launch input carries a unique per-machine
-	// idempotency tag (flyctlBGLaunchIDMetadataKey) that lets the retry loop
-	// detect a "silent success" (a Launch that hit an ambiguous 408/5xx but
-	// still committed the machine on the flyd side) by listing machines with
-	// that tag before creating a new one.
+	// Bound retries of rejected launches and lookups after ambiguous launches.
 	launchRetryAttempts uint
 	launchRetryDelay    time.Duration
-
-	// launchLookupDelay is the pause between a failed Launch attempt and the
-	// idempotency lookup that follows it. It gives flaps' backing store a
-	// moment to reflect a machine that a silent-success Launch just committed,
-	// which reduces (but does not eliminate) the race where a retry could
-	// otherwise create a duplicate.
-	launchLookupDelay time.Duration
+	launchLookupDelay   time.Duration
 
 	// imageRefRetryAttempts / imageRefRetryDelay control the back-off used when
 	// DetectMultipleImageVersions re-fetches a machine whose ImageRef came back
@@ -317,11 +305,7 @@ func (bg *blueGreen) CreateGreenMachines(ctx context.Context) error {
 				launchInput.SkipLaunch = false
 			}
 			launchInput.Config.Metadata[fly.MachineConfigMetadataKeyFlyctlBGTag] = bg.timestamp
-			// A per-machine ULID lets us safely retry Launch on ambiguous
-			// transient errors (e.g. 408 from flaps): the retry loop first
-			// looks up any machine flaps has already committed with this key
-			// before attempting another Launch, so a "silent success" doesn't
-			// turn into a duplicate green machine.
+			// Recover this specific green Machine if the launch response is lost.
 			launchID := ulid.Make().String()
 			launchInput.Config.Metadata[flyctlBGLaunchIDMetadataKey] = launchID
 
@@ -1469,88 +1453,54 @@ func (bg *blueGreen) TagBlueMachinesAsSafeForDeletion(ctx context.Context) error
 	return nil
 }
 
-// launchGreenMachineWithRetry launches a single green machine with client-side
-// pseudo-idempotency. flaps' create-machine endpoint doesn't accept an
-// Idempotency-Key header, so we simulate one by writing a unique ULID into
-// the machine's metadata under flyctlBGLaunchIDMetadataKey before every
-// attempt. If a Launch call fails with a transient error we don't know
-// whether the machine was actually committed on the flyd side, so before
-// retrying we list machines and look for one carrying our launch ID. If we
-// find one, we treat the failed Launch as a silent success and return that
-// machine — no duplicate is created.
-//
-// The race we can't fully close is when flaps commits the machine but the
-// list-lookup runs before that write propagates to the read side flaps'
-// list handler queries (Corrosion). launchLookupDelay gives it a brief
-// window to catch up; in the unlikely event a duplicate does slip through,
-// it will be tagged with the same bg.timestamp as the tracked one and get
-// swept by the normal blue→green cycle on the next deployment. That's a
-// strictly better outcome than aborting the deployment mid-flight.
+// Retry a rejected launch, or reconcile an ambiguous launch using reads only.
 func (bg *blueGreen) launchGreenMachineWithRetry(ctx context.Context, launchInput *fly.LaunchMachineInput, launchID string) (*fly.Machine, error) {
-	var lastErr error
-	attempts := bg.launchRetryAttempts
-	if attempts == 0 {
-		attempts = 1
-	}
-
+	var launchErr error
+	lookupOnly := false
+	attempts := max(bg.launchRetryAttempts, 1)
 	delay := bg.launchRetryDelay
-	for attempt := uint(0); attempt < attempts; attempt++ {
-		if err := ctx.Err(); err != nil {
-			return nil, err
+attemptsLoop:
+	for attempt := uint(0); attempt < attempts && ctx.Err() == nil; attempt++ {
+		if !lookupOnly {
+			var created *fly.Machine
+			created, launchErr = bg.flaps.Launch(fly.WithoutHTTPRetries(ctx), bg.app.Name, *launchInput)
+			if launchErr == nil {
+				return created, nil
+			}
+			lookupOnly = launchOutcomeUnknown(launchErr)
+			if !lookupOnly && !launchFailedBeforeSend(launchErr) && !flapsutil.IsTransientFlapsError(launchErr) {
+				return nil, launchErr
+			}
 		}
-
-		newMachineRaw, err := bg.flaps.Launch(ctx, bg.app.Name, *launchInput)
-		if err == nil {
-			return newMachineRaw, nil
-		}
-		lastErr = err
-
-		// A non-transient failure (400/404/etc.) isn't going to get better
-		// with another attempt.
-		if !flapsutil.IsTransientFlapsError(err) {
-			return nil, err
-		}
-
-		// This might have been a silent success. Give flaps' backing store a
-		// moment to reflect the commit, then look for a machine with our
-		// launch ID.
-		if bg.launchLookupDelay > 0 {
+		if lookupOnly {
 			select {
 			case <-time.After(bg.launchLookupDelay):
 			case <-ctx.Done():
-				return nil, ctx.Err()
+				break attemptsLoop
+			}
+			if existing, err := bg.findGreenMachineByLaunchID(ctx, launchID); err != nil {
+				fmt.Fprintf(bg.io.ErrOut, "  Failed to look up green Machine for launch %s: %v\n", launchID, err)
+			} else if existing != nil {
+				return existing, nil
 			}
 		}
-
-		if existing, lookupErr := bg.findGreenMachineByLaunchID(ctx, launchID); lookupErr != nil {
-			// A failed lookup shouldn't mask the original Launch error, but we
-			// still want the user to see it so they can debug if the retry
-			// also fails.
-			fmt.Fprintf(bg.io.ErrOut, "  Idempotency lookup after failed launch returned an error: %v\n", lookupErr)
-		} else if existing != nil {
-			fmt.Fprintf(bg.io.ErrOut,
-				"  Launch reported an error but machine %s was already created (idempotency tag matched); reusing it\n",
-				bg.colorize.Bold(existing.ID))
-
-			return existing, nil
-		}
-
-		// Not the last attempt: back off and try again.
 		if attempt+1 < attempts {
-			fmt.Fprintf(bg.io.ErrOut, "  Retrying green machine launch (attempt %d/%d): %v\n",
-				attempt+2, attempts, err)
 			select {
 			case <-time.After(delay):
 			case <-ctx.Done():
-				return nil, ctx.Err()
+				break attemptsLoop
 			}
-			if delay < 5*time.Second {
-				delay *= 2
-			}
+			delay = min(2*delay, 5*time.Second)
 		}
 	}
+	if err := ctx.Err(); err != nil {
+		launchErr = err
+	}
+	if lookupOnly {
+		return nil, fmt.Errorf("could not confirm green Machine for launch %s: %w", launchID, launchErr)
+	}
 
-	return nil, lastErr
+	return nil, launchErr
 }
 
 // findGreenMachineByLaunchID scans the app's machines and returns the one
