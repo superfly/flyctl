@@ -563,6 +563,8 @@ func _castDuration(v any, shift time.Duration) (ret *string) {
 		str := d.String()
 
 		return &str
+	case int: // yaml.v3 decodes integers as int
+		return _castDuration(int64(cast), shift)
 	case int64:
 		d := time.Duration(cast)
 		if shift > 0 {
