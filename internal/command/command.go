@@ -69,7 +69,6 @@ func New(usage, short, long string, fn Runner, p ...preparers.Preparer) *cobra.C
 // I don't like this, but it's shippable until someone else fixes it
 var commonPreparers = []preparers.Preparer{
 	preparers.ApplyAliases,
-	determineHostname,
 	determineWorkingDir,
 	preparers.DetermineConfigDir,
 	ensureConfigDirExists,
@@ -201,18 +200,6 @@ func finalize(ctx context.Context) {
 				Warnf("failed saving cache to %s: %v", path, err)
 		}
 	}
-}
-
-func determineHostname(ctx context.Context) (context.Context, error) {
-	h, err := os.Hostname()
-	if err != nil {
-		return nil, fmt.Errorf("failed determining hostname: %w", err)
-	}
-
-	logger.FromContext(ctx).
-		Debugf("determined hostname: %q", h)
-
-	return state.WithHostname(ctx, h), nil
 }
 
 func determineWorkingDir(ctx context.Context) (context.Context, error) {

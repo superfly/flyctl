@@ -51,7 +51,6 @@ func headlessContext(t *testing.T) (context.Context, *bytes.Buffer, *bytes.Buffe
 	ios, _, out, errOut := iostreams.Test()
 	ctx := iostreams.NewContext(context.Background(), ios)
 	ctx = logger.NewContext(ctx, logger.New(ios.ErrOut, logger.Info, false))
-	ctx = state.WithHostname(ctx, "test-host")
 	ctx = state.WithConfigDirectory(ctx, dir)
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	t.Cleanup(cancel)
