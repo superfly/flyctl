@@ -10,7 +10,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	sprites "github.com/superfly/sprites-go"
 
+	"github.com/superfly/flyctl/internal/buildinfo"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/render"
 	"github.com/superfly/flyctl/internal/state"
@@ -112,4 +114,32 @@ func TestUseUnsetFlyJSON(t *testing.T) {
 
 	assert.NoFileExists(t, filepath.Join(dir, ".sprite"))
 	assert.JSONEq(t, `{"removed":true}`, out.String())
+}
+
+// Every REST call names flyctl and its version, not Go's default client.
+func TestRESTCallsSendFlyctlUserAgent(t *testing.T) {
+	var agents []string
+
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		agents = append(agents, r.Header.Get("User-Agent"))
+		writeJSONResponse(w, map[string]any{"name": "dev", "status": "running"})
+	})
+
+	e := newEnv(t, newInfo())
+	s := testSession(api)
+	s.Client = sprites.New("test-token", sprites.WithBaseURL(api.URL), sprites.WithDisableControl(),
+		sprites.WithHTTPClient(sessionHTTPClient(e.ctx)))
+
+	_, err := s.Client.GetSprite(e.ctx, "dev")
+	require.NoError(t, err)
+
+	resp, err := s.request(e.ctx, http.MethodGet, "/v1/sprites/dev")
+	require.NoError(t, err)
+	resp.Body.Close() //nolint:errcheck
+
+	require.Len(t, agents, 2)
+	for _, agent := range agents {
+		assert.Equal(t, buildinfo.UserAgent(), agent)
+	}
+	assert.Regexp(t, `^flyctl/`, agents[0])
 }

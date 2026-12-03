@@ -757,7 +757,12 @@ type sessionTransport struct {
 func (t *sessionTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.Context().Done() == nil {
 		req = req.Clone(t.ctx)
+	} else {
+		req = req.Clone(req.Context())
 	}
+
+	// The SDK's REST calls send Go's default User-Agent; name flyctl instead.
+	req.Header.Set("User-Agent", userAgent())
 
 	resp, err := t.base.RoundTrip(req)
 	if err != nil {
@@ -1020,6 +1025,7 @@ func (s *session) request(ctx context.Context, method, path string) (*http.Respo
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+s.Token)
+	req.Header.Set("User-Agent", userAgent())
 
 	return http.DefaultClient.Do(req)
 }

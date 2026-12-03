@@ -4,11 +4,17 @@ import (
 	"context"
 	"io"
 
+	"github.com/superfly/flyctl/internal/buildinfo"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flag/flagnames"
 	"github.com/superfly/flyctl/iostreams"
 )
+
+// userAgent identifies flyctl, and its version, to the Sprites API.
+func userAgent() string {
+	return buildinfo.UserAgent()
+}
 
 // jsonOutput reports whether the command should print its result as JSON:
 // with --json, or with FLY_JSON set, as for other fly commands. Only commands

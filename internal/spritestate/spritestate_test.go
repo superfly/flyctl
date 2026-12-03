@@ -14,6 +14,8 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/superfly/flyctl/internal/buildinfo"
 )
 
 func TestLoadMissingFileIsEmpty(t *testing.T) {
@@ -107,6 +109,7 @@ func TestMintAndRevokeAll(t *testing.T) {
 		requests = append(requests, r.Method+" "+r.URL.Path+" "+string(body))
 
 		assert.Equal(t, "FlyV1 fm2_login", r.Header.Get("Authorization"))
+		assert.Equal(t, buildinfo.UserAgent(), r.Header.Get("User-Agent"))
 
 		switch {
 		case r.Method == http.MethodPost:
