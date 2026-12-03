@@ -68,14 +68,14 @@ func TestNetworkPolicySetSendsTheFile(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "policy.json")
 	require.NoError(t, os.WriteFile(path, []byte(policyReply), 0o644))
 
-	e := newEnv(t, newNetworkPolicySet(), "dev", "--file", path)
+	e := newEnv(t, newNetworkPolicySet(), "dev", "--file", path, "--yes")
 	require.NoError(t, runNetworkPolicySet(e.ctx, testSession(api)))
 
 	assert.Equal(t, []string{"POST /v1/sprites/dev/policy/network"}, api.requests)
 	assert.JSONEq(t, policyReply, api.bodies[0], "every field of every rule is sent as written")
 	assert.Contains(t, e.out.String(), "Set the network policy of sprite dev: 1 rule\n")
 
-	e = newEnv(t, newNetworkPolicySet(), "dev", "--file", path, "--json")
+	e = newEnv(t, newNetworkPolicySet(), "dev", "--file", path, "--yes", "--json")
 	require.NoError(t, runNetworkPolicySet(e.ctx, testSession(api)))
 	assert.JSONEq(t, `{"rules":[{"include":"defaults"}]}`, e.out.String())
 }
@@ -89,7 +89,7 @@ func TestNetworkPolicySetReportsTheRuleAtFault(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "policy.json")
 	require.NoError(t, os.WriteFile(path, []byte(policyReply), 0o644))
 
-	e := newEnv(t, newNetworkPolicySet(), "dev", "--file", path)
+	e := newEnv(t, newNetworkPolicySet(), "dev", "--file", path, "--yes")
 	require.EqualError(t, runNetworkPolicySet(e.ctx, testSession(api)),
 		`failed to set the network policy of sprite dev: unknown_policy_key (rules[2], key "ports")`)
 }
@@ -99,11 +99,73 @@ func TestNetworkPolicySetFromStdinWithNoContentReply(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	})
 
-	e := newEnv(t, newNetworkPolicySet(), "dev", "--file", "-", "--json")
+	e := newEnv(t, newNetworkPolicySet(), "dev", "--file", "-", "--yes", "--json")
 	e.in.WriteString(`{"rules":[{"include":"defaults"}]}`)
 
 	require.NoError(t, runNetworkPolicySet(e.ctx, testSession(api)))
 	assert.JSONEq(t, `{"rules":[{"include":"defaults"}]}`, e.out.String())
+}
+
+// policyAPI answers GET with current and POST with what was sent.
+func policyAPI(t *testing.T, current string) *fakeAPI {
+	return newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodGet {
+			_, _ = w.Write([]byte(current))
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})
+}
+
+func TestNetworkPolicySetConfirmsARestart(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "rules.json", `{"rules":[{"include":"defaults"}]}`)
+	writeFile(t, dir, "empty.json", `{"rules":[]}`)
+	rules, empty := filepath.Join(dir, "rules.json"), filepath.Join(dir, "empty.json")
+
+	for _, tc := range []struct {
+		name, current, file string
+	}{
+		{"first rules", `{"rules":[]}`, rules},
+		{"remove all", policyReply, empty},
+	} {
+		t.Run(tc.name, func(t *testing.T) { testPolicySetConfirms(t, tc.current, tc.file) })
+	}
+}
+
+func testPolicySetConfirms(t *testing.T, current, file string) {
+	api := policyAPI(t, current)
+
+	// Not interactive and no --yes: refuse before changing anything.
+	e := newEnv(t, newNetworkPolicySet(), "dev", "--file", file)
+	require.ErrorContains(t, runNetworkPolicySet(e.ctx, testSession(api)),
+		"setting a network policy that restarts the sprite needs confirmation")
+	assert.Equal(t, []string{"GET /v1/sprites/dev/policy/network"}, api.requests)
+
+	answer(t, false)
+	e = newEnv(t, newNetworkPolicySet(), "dev", "--file", file)
+	require.NoError(t, runNetworkPolicySet(e.ctx, testSession(api)))
+	assert.Contains(t, e.out.String(), "Cancelled.")
+	assert.NotContains(t, api.requests, "POST /v1/sprites/dev/policy/network")
+
+	answer(t, true)
+	e = newEnv(t, newNetworkPolicySet(), "dev", "--file", file)
+	require.NoError(t, runNetworkPolicySet(e.ctx, testSession(api)))
+	assert.Equal(t, "POST /v1/sprites/dev/policy/network", api.requests[len(api.requests)-1])
+}
+
+func TestNetworkPolicySetInPlaceDoesNotAsk(t *testing.T) {
+	dir := t.TempDir()
+	writeFile(t, dir, "rules.json", `{"rules":[{"include":"defaults"}]}`)
+	path := filepath.Join(dir, "rules.json")
+	api := policyAPI(t, policyReply)
+
+	// Replacing rules with rules applies in place: no prompt, so this
+	// non-interactive run goes ahead without --yes.
+	e := newEnv(t, newNetworkPolicySet(), "dev", "--file", path)
+	require.NoError(t, runNetworkPolicySet(e.ctx, testSession(api)))
+	assert.Equal(t, []string{"GET /v1/sprites/dev/policy/network", "POST /v1/sprites/dev/policy/network"}, api.requests)
 }
 
 func TestNetworkPolicySetValidation(t *testing.T) {

@@ -173,8 +173,9 @@ Use --file - to read it from standard input.
 
 Adding the first rules to a sprite restarts it from its files, ending its
 sessions, and so does setting {"rules": []}, which removes them all; changing
-one set of rules for another applies in place. 'fly sprites network-policy
-reset' also removes every rule, and asks first.
+one set of rules for another applies in place. When it would restart the
+sprite, it asks for confirmation unless --yes is set. 'fly sprites
+network-policy reset' also removes every rule, and asks first.
 `
 	)
 
@@ -223,9 +224,21 @@ func runNetworkPolicySet(ctx context.Context, s *session) error {
 		return fmt.Errorf(`%s must hold a JSON object with "rules", such as {"rules": []}`, path)
 	}
 
-	name, err := s.spriteName(ctx, flag.FirstArg(ctx))
+	// Setting a policy can restart the sprite, so, like reset, require it to
+	// be named or set for the directory rather than picked from a list.
+	name, err := s.namedSprite(ctx, flag.FirstArg(ctx))
 	if err != nil {
 		return err
+	}
+
+	if !flag.GetYes(ctx) {
+		switch proceed, err := confirmPolicyRestart(ctx, s, name, len(policy.Rules)); {
+		case err != nil:
+			return err
+		case !proceed:
+			printCancelled(ctx)
+			return nil
+		}
 	}
 
 	resp, err := s.apiCall(ctx, http.MethodPost, spritePath(name, "policy/network"), json.RawMessage(data))
@@ -257,6 +270,28 @@ func runNetworkPolicySet(ctx context.Context, s *session) error {
 	fmt.Fprintf(ios.Out, "%s Set the network policy of sprite %s: %d %s\n", colorize.SuccessIcon(), colorize.Bold(name), len(policy.Rules), rules)
 
 	return nil
+}
+
+// confirmPolicyRestart asks before a policy change that restarts the sprite:
+// adding the first rules, or removing them all. Changing one set of rules for
+// another applies in place, so it doesn't ask. It reports whether to go on.
+func confirmPolicyRestart(ctx context.Context, s *session, name string, newRules int) (bool, error) {
+	var current networkPolicy
+	if err := s.getJSON(ctx, spritePath(name, "policy/network"), &current); err != nil {
+		return false, fmt.Errorf("failed to get the network policy of sprite %s: %w", name, err)
+	}
+
+	var msg string
+	switch {
+	case len(current.Rules) == 0 && newRules > 0:
+		msg = fmt.Sprintf("Sprite %s has no network policy rules yet. Adding them restarts it from its files, ending its sessions and processes. Continue?", name)
+	case len(current.Rules) > 0 && newRules == 0:
+		msg = fmt.Sprintf("Remove every network policy rule from sprite %s? It can then reach the internet, and removing the rules restarts it, ending its sessions and processes.", name)
+	default:
+		return true, nil
+	}
+
+	return confirm(ctx, msg, "setting a network policy that restarts the sprite")
 }
 
 // readPolicyFile reads the policy file at path, or standard input for "-".
