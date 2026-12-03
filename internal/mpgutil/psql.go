@@ -163,6 +163,7 @@ func RunPsql(ctx context.Context, psqlPath, connectURL string, options PsqlOptio
 			}
 		}
 	}
+
 	return err
 }
 
