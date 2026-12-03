@@ -78,30 +78,7 @@ func tokenError(resp *http.Response) error {
 
 // MintToken exchanges a Fly.io macaroon for a Sprites API token in org.
 func MintToken(ctx context.Context, apiURL, org, flyMacaroon string) (string, error) {
-	resp, err := tokenRequest(ctx, http.MethodPost, apiURL, org, flyMacaroon,
-		map[string]string{"description": tokenDescription})
-	if err != nil {
-		return "", err
-	}
-	defer resp.Body.Close() //nolint:errcheck
-
-	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		return "", tokenError(resp)
-	}
-
-	var result struct {
-		Token string `json:"token"`
-	}
-
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
-		return "", fmt.Errorf("failed to read the token response: %w", err)
-	}
-
-	if result.Token == "" {
-		return "", errors.New("the API returned no token")
-	}
-
-	return result.Token, nil
+	return MintNamedToken(ctx, apiURL, org, flyMacaroon, tokenDescription)
 }
 
 // RevokeToken deletes a Sprites API token minted in org. A token that is

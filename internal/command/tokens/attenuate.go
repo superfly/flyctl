@@ -21,12 +21,21 @@ func newAttenuate() *cobra.Command {
 		short = "Restrict a Fly.io API token by adding caveats"
 		long  = `Restrict a Fly.io API token by appending caveats to it, and print the new
 token. The original token keeps working; the new one can do only what both
-the original and the caveats allow. This happens locally, with no API call.
+the original and the caveats allow. For a Fly.io token this happens locally,
+with no API call.
 
 The token to restrict is the one fly is using, normally passed with ` + "`-t`" + `
 or ` + "`FLY_API_TOKEN`" + `. Caveats are a JSON-encoded caveat set read from
 ` + "`--file`" + ` or standard input. See https://github.com/superfly/macaroon
-for the caveat format.` + tokenFormatNote
+for the caveat format.` + tokenFormatNote + `
+
+To narrow a Sprites API token instead, pass any of the Sprites narrowing
+flags. The token comes from ` + "`SPRITE_TOKEN`" + `, or else ` + "`--access-token`" + `
+(` + "`-t`" + `), and the Sprites API narrows it, since Sprite names resolve to
+ids there; like a Fly.io token's caveats, the narrower copy is revoked with
+the original. It is printed bare, as "fm2_...", with what it allows on
+stderr, or with ` + "`--json`" + ` as its token and caveats.
+` + spritesNarrowingHelp
 		usage = "attenuate"
 	)
 
@@ -45,12 +54,23 @@ for the caveat format.` + tokenFormatNote
 			Default:     flyio.LocationPermission,
 			Hidden:      true,
 		},
+		flag.JSONOutput(),
+		flag.Duration{
+			Name:        "expiry",
+			Shorthand:   "x",
+			Description: "Sprites tokens: the duration that the token will be valid, at most a year",
+		},
 	)
+	flag.Add(cmd, spritesNarrowingFlags()...)
 
 	return cmd
 }
 
 func runAttenuate(ctx context.Context) error {
+	if usesSpritesFlags(ctx) {
+		return runAttenuateSprites(ctx)
+	}
+
 	macs, _, _, disToks, err := getPermissionAndDischargeTokens(ctx)
 	if err != nil {
 		return err
