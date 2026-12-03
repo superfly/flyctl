@@ -22,8 +22,8 @@ func newServices() *cobra.Command {
 	const (
 		short = "Manage a sprite's services"
 
-		long = `List, inspect, start, stop and restart the services a sprite runs, and read
-their output. A service is a named process the sprite keeps running, an
+		long = `List, inspect, register, unregister, start, stop and restart the services a
+sprite runs, and read their output. A service is a named process the sprite keeps running, an
 endpoint it listens on, or both.
 `
 	)
@@ -34,6 +34,8 @@ endpoint it listens on, or both.
 	cmd.AddCommand(
 		newServicesList(),
 		newServicesStatus(),
+		newServicesRegister(),
+		newServicesUnregister(),
 		newServiceControl("start", "Start a service", "Started"),
 		newServiceControl("stop", "Stop a service", "Stopped"),
 		newServiceControl("restart", "Restart a service", "Restarted"),
