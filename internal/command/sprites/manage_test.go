@@ -24,6 +24,7 @@ func TestCommandTree(t *testing.T) {
 	want := []string{
 		"api", "attach", "checkpoint", "config", "console", "create", "destroy", "exec",
 		"file", "info", "list", "proxy", "restore", "sessions", "url", "use",
+		"logs", "services",
 	}
 
 	var got []string
