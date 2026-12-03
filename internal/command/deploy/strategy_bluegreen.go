@@ -1499,6 +1499,7 @@ attemptsLoop:
 	if lookupOnly {
 		return nil, fmt.Errorf("could not confirm green Machine for launch %s: %w", launchID, launchErr)
 	}
+
 	return nil, launchErr
 }
 

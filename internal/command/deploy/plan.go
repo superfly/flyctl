@@ -1060,5 +1060,6 @@ func (md *machineDeployment) launchPlannedMachine(ctx context.Context, input fly
 			md.pendingLaunches.Store(tag, err)
 		}
 	}
+
 	return m, err
 }

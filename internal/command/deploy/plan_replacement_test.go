@@ -240,6 +240,7 @@ func TestRecoveryRetainsSuccessfulReplacement(t *testing.T) {
 				}
 				require.Len(t, live, 1)
 				require.NotNil(t, live["accepted-1"])
+
 				return
 			}
 			if tc.missingAccepted {
@@ -289,6 +290,7 @@ func TestRollingSiblingCancellationDoesNotReplayLaunch(t *testing.T) {
 					close(committed)
 				}
 				<-ctx.Done()
+
 				return nil, ctx.Err()
 			}
 			select {
@@ -296,6 +298,7 @@ func TestRollingSiblingCancellationDoesNotReplayLaunch(t *testing.T) {
 			case <-ctx.Done():
 				return nil, ctx.Err()
 			}
+
 			return nil, &flaps.FlapsError{ResponseStatusCode: 429, OriginalError: fmt.Errorf("rate limited sibling")}
 		},
 		ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) { refreshes++; return nil, nil },
