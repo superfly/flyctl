@@ -63,12 +63,16 @@ func (s *session) getJSON(ctx context.Context, path string, v any) error {
 	return json.NewDecoder(resp.Body).Decode(v)
 }
 
-// apiError describes a failed response. Newer endpoints nest the code and
-// message under "error", which the SDK's parser does not read, so try that
-// shape first and fall back to responseError.
+// apiError describes a failed response. The SDK's parser keeps the status,
+// request ID and rate-limit headers, but misreads two shapes newer endpoints
+// use, so start from it and fix the code and message for those; anything
+// else goes to responseError.
 func apiError(resp *http.Response) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 
+	apiErr := sprites.ParseAPIError(resp, body)
+
+	// The code and message nested under "error".
 	var structured struct {
 		Error struct {
 			Code    string `json:"code"`
@@ -76,13 +80,10 @@ func apiError(resp *http.Response) error {
 		} `json:"error"`
 	}
 
-	if json.Unmarshal(body, &structured) == nil && (structured.Error.Code != "" || structured.Error.Message != "") {
-		return &sprites.APIError{
-			StatusCode: resp.StatusCode,
-			ErrorCode:  structured.Error.Code,
-			Message:    structured.Error.Message,
-			RequestID:  resp.Header.Get("Fly-Request-Id"),
-		}
+	if apiErr != nil && json.Unmarshal(body, &structured) == nil && (structured.Error.Code != "" || structured.Error.Message != "") {
+		apiErr.ErrorCode, apiErr.Message = structured.Error.Code, structured.Error.Message
+
+		return apiErr
 	}
 
 	// A refused network policy names the rule at fault, by its index in
@@ -93,7 +94,7 @@ func apiError(resp *http.Response) error {
 		Key   string `json:"key"`
 	}
 
-	if json.Unmarshal(body, &flat) == nil && flat.Error != "" && (flat.Rule != nil || flat.Key != "") {
+	if apiErr != nil && json.Unmarshal(body, &flat) == nil && flat.Error != "" && (flat.Rule != nil || flat.Key != "") {
 		var where []string
 		if flat.Rule != nil {
 			where = append(where, fmt.Sprintf("rules[%d]", *flat.Rule))
@@ -102,12 +103,9 @@ func apiError(resp *http.Response) error {
 			where = append(where, fmt.Sprintf("key %q", flat.Key))
 		}
 
-		return &sprites.APIError{
-			StatusCode: resp.StatusCode,
-			ErrorCode:  flat.Error,
-			Message:    flat.Error + " (" + strings.Join(where, ", ") + ")",
-			RequestID:  resp.Header.Get("Fly-Request-Id"),
-		}
+		apiErr.ErrorCode, apiErr.Message = flat.Error, flat.Error+" ("+strings.Join(where, ", ")+")"
+
+		return apiErr
 	}
 
 	resp.Body = io.NopCloser(bytes.NewReader(body))
