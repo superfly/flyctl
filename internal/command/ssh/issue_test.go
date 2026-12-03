@@ -279,3 +279,23 @@ func TestIssueRejectsUnreadableFile(t *testing.T) {
 	require.Equal(t, 1, strings.Count(err.Error(), path), "the path should appear once: %v", err)
 	require.ErrorIs(t, err, fs.ErrPermission)
 }
+
+func TestIssueDotSSHProfile(t *testing.T) {
+	profile := t.TempDir()
+	t.Setenv("HOME", profile)
+	if runtime.GOOS == "windows" {
+		t.Setenv("USERPROFILE", profile)
+		require.NoError(t, os.Unsetenv("HOME"))
+	}
+	dir := filepath.Join(profile, ".ssh")
+	require.NoError(t, os.Mkdir(dir, 0o700))
+	require.NoError(t, runIssueForTest(t, "acme", "id_test", "--dotssh"))
+	requireCredential(t, filepath.Join(dir, "id_test"))
+}
+
+func TestIssueDotSSHMissingHome(t *testing.T) {
+	t.Setenv("HOME", "")
+	t.Setenv("USERPROFILE", "")
+	err := runIssueForTest(t, "acme", "id_test", "--dotssh")
+	require.ErrorContains(t, err, "locate home directory")
+}
