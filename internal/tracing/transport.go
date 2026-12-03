@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 
+	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
@@ -54,4 +55,9 @@ func (b *cancellationBody) Read(p []byte) (int, error) {
 		RecordCancellation(b.ctx, trace.SpanFromContext(b.ctx))
 	}
 	return n, err
+}
+
+// NewAPITransport applies the standard tracing layers to a Fly API transport.
+func NewAPITransport(base http.RoundTripper) http.RoundTripper {
+	return otelhttp.NewTransport(NewTransport(base))
 }
