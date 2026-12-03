@@ -84,8 +84,11 @@ stop and it stays loaded, so the next start wakes it in about a second.
 --cold keeps only the sprite's files and discards anything kept in memory.
 --suspend saves the sprite's memory so its next start carries on where it left
 off; see 'fly sprites suspend'. --wake-after starts the sprite again after a
-delay. --force skips the graceful shutdown and asks for confirmation unless
---yes is set.
+delay.
+
+--shutdown-timeout sets how long the sprite's processes get to exit before
+they are killed, up to 5m. --force skips the graceful shutdown and asks for
+confirmation unless --yes is set.
 `
 	)
 
@@ -95,6 +98,7 @@ delay. --force skips the graceful shutdown and asks for confirmation unless
 	cmd.Example = `  fly sprites stop my-sprite
   fly sprites stop --cold
   fly sprites stop --suspend --wake-after 8h
+  fly sprites stop --shutdown-timeout 2m
   fly sprites stop my-sprite --force --yes`
 
 	flag.Add(cmd,
@@ -112,6 +116,7 @@ delay. --force skips the graceful shutdown and asks for confirmation unless
 			Name:        "wake-after",
 			Description: "Start the sprite again after this long, such as 30m or 8h",
 		},
+		shutdownTimeoutFlag(),
 		flag.Bool{
 			Name:        "force",
 			Description: "Skip the graceful shutdown",
@@ -135,9 +140,16 @@ func runStop(ctx context.Context, s *session) error {
 		// The API turns a forced suspend into a cold stop, losing the
 		// memory --suspend is meant to keep.
 		return errors.New("--suspend and --force cannot be combined: a forced stop discards memory; use --cold --force")
+	case force && flag.IsSpecified(ctx, "shutdown-timeout"):
+		return errors.New("--shutdown-timeout and --force cannot be combined: a forced stop has no graceful shutdown")
 	}
 
 	wakeAfter, err := wakeAfterMS(ctx)
+	if err != nil {
+		return err
+	}
+
+	shutdownTimeout, err := shutdownTimeoutMS(ctx)
 	if err != nil {
 		return err
 	}
@@ -180,6 +192,10 @@ func runStop(ctx context.Context, s *session) error {
 		body["wake_after_ms"] = wakeAfter
 	}
 
+	if shutdownTimeout > 0 {
+		body["shutdown_timeout_ms"] = shutdownTimeout
+	}
+
 	return runLifecycle(ctx, s, lifecycleOp{
 		name:      name,
 		path:      "stop",
@@ -200,7 +216,8 @@ left off, with the same processes and in-memory state, in a few seconds.
 
 A sprite that cannot be suspended, such as one with a network policy or an
 ephemeral disk, is stopped warm instead, and the result says why.
---wake-after starts the sprite again after a delay.
+--wake-after starts the sprite again after a delay. --shutdown-timeout sets
+how long the sprite's processes get to exit before they are killed, up to 5m.
 `
 	)
 
@@ -208,7 +225,8 @@ ephemeral disk, is stopped warm instead, and the result says why.
 	setSpriteArgs(cmd, spriteArgsName)
 	cmd.Args = cobra.MaximumNArgs(1)
 	cmd.Example = `  fly sprites suspend my-sprite
-  fly sprites suspend --wake-after 8h`
+  fly sprites suspend --wake-after 8h
+  fly sprites suspend --shutdown-timeout 30s`
 
 	flag.Add(cmd,
 		flag.Yes(),
@@ -217,6 +235,7 @@ ephemeral disk, is stopped warm instead, and the result says why.
 			Name:        "wake-after",
 			Description: "Start the sprite again after this long, such as 30m or 8h",
 		},
+		shutdownTimeoutFlag(),
 	)
 
 	return cmd
@@ -224,6 +243,11 @@ ephemeral disk, is stopped warm instead, and the result says why.
 
 func runSuspend(ctx context.Context, s *session) error {
 	wakeAfter, err := wakeAfterMS(ctx)
+	if err != nil {
+		return err
+	}
+
+	shutdownTimeout, err := shutdownTimeoutMS(ctx)
 	if err != nil {
 		return err
 	}
@@ -240,6 +264,10 @@ func runSuspend(ctx context.Context, s *session) error {
 	body := map[string]any{}
 	if wakeAfter > 0 {
 		body["wake_after_ms"] = wakeAfter
+	}
+
+	if shutdownTimeout > 0 {
+		body["shutdown_timeout_ms"] = shutdownTimeout
 	}
 
 	return runLifecycle(ctx, s, lifecycleOp{
@@ -265,6 +293,33 @@ func wakeAfterMS(ctx context.Context) (int64, error) {
 	}
 
 	return d.Milliseconds(), nil
+}
+
+// maxShutdownTimeout is the longest graceful shutdown the API accepts.
+const maxShutdownTimeout = 5 * time.Minute
+
+func shutdownTimeoutFlag() flag.Duration {
+	return flag.Duration{
+		Name:        "shutdown-timeout",
+		Description: "How long the sprite's processes get to exit before they are killed, such as 30s, up to 5m",
+	}
+}
+
+// shutdownTimeoutMS returns --shutdown-timeout in milliseconds, or 0 when it
+// is not set.
+func shutdownTimeoutMS(ctx context.Context) (int64, error) {
+	if !flag.IsSpecified(ctx, "shutdown-timeout") {
+		return 0, nil
+	}
+
+	switch d := flag.GetDuration(ctx, "shutdown-timeout"); {
+	case d < time.Millisecond:
+		return 0, fmt.Errorf("invalid --shutdown-timeout %s: must be positive", d)
+	case d > maxShutdownTimeout:
+		return 0, fmt.Errorf("invalid --shutdown-timeout %s: must be at most %s", d, maxShutdownTimeout)
+	default:
+		return d.Milliseconds(), nil
+	}
 }
 
 // lifecycleOp is a start, stop or suspend request.
