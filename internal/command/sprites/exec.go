@@ -123,6 +123,10 @@ allocated; press Ctrl+\ to detach and leave the command running, then use
 
 Ports the command opens are forwarded to the same port on localhost while it
 runs, unless --no-port-forward is passed.
+
+--timeout stops the command once it has run that long: it is sent TERM, then
+KILL if it is still running a few seconds later, and 'fly sprites exec' exits
+with status 124.
 `
 	)
 
@@ -133,6 +137,7 @@ runs, unless --no-port-forward is passed.
   fly sprites exec --dir /app --env KEY=value,FOO=bar -- env
   printf 'hello' | fly sprites exec --stdin -- cat
   fly sprites exec --tty -- /bin/bash
+  fly sprites exec --timeout 5m -- make test
   fly sprites exec -o my-org -s my-sprite -- npm start`
 
 	// Stop parsing flags at the command name so its own flags reach it. This
@@ -177,6 +182,10 @@ runs, unless --no-port-forward is passed.
 			Name:        "file",
 			Description: "Upload a local file before running, as source:dest (can be repeated)",
 		},
+		flag.Duration{
+			Name:        "timeout",
+			Description: "Stop the command after it has run this long, such as 30s or 10m",
+		},
 	)
 
 	return streaming(cmd)
@@ -209,6 +218,11 @@ func runExec(ctx context.Context, s *session) error {
 		return errors.New("--no-stdin is not supported with --tty")
 	}
 
+	timeout := flag.GetDuration(ctx, "timeout")
+	if flag.IsSpecified(ctx, "timeout") && timeout < time.Millisecond {
+		return fmt.Errorf("invalid --timeout %s: must be positive", timeout)
+	}
+
 	files, err := parseFileSpecs(flag.GetStringArray(ctx, "file"))
 	if err != nil {
 		return err
@@ -229,6 +243,7 @@ func runExec(ctx context.Context, s *session) error {
 		env:         parseEnv(flag.GetStringArray(ctx, "env")),
 		tty:         tty,
 		portForward: !flag.GetBool(ctx, "no-port-forward"),
+		timeout:     timeout,
 	}
 
 	// Forward stdin when asked to, or when something is piped in.
@@ -393,6 +408,9 @@ type remoteOptions struct {
 
 	// detachMessage is printed when the user detaches with Ctrl+\.
 	detachMessage string
+
+	// timeout, when set, stops the command once it has run this long.
+	timeout time.Duration
 }
 
 // runRemote runs a command in a sprite, wiring it to the local terminal, and
@@ -603,7 +621,20 @@ func runRemote(ctx context.Context, sprite *sprites.Sprite, opts remoteOptions) 
 	waitDone := make(chan error, 1)
 	go func() { waitDone <- cmd.Wait() }()
 
+	var timedOut <-chan time.Time
+	if opts.timeout > 0 {
+		timer := time.NewTimer(opts.timeout)
+		defer timer.Stop()
+		timedOut = timer.C
+	}
+
 	select {
+	case <-timedOut:
+		outcome := stopTimedOut(io, sprite, cmd, session, waitDone)
+		cancel()
+		restore()
+
+		return timeoutResult(io, opts.timeout, outcome)
 	case <-detached:
 		return detach()
 	case <-quit:
