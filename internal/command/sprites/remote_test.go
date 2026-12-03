@@ -1234,6 +1234,7 @@ func TestConnectorsInvalidArgsKeepStdoutEmpty(t *testing.T) {
 	}{
 		{[]string{"find"}, "service or host required"},
 		{[]string{"find", ""}, "service or host required"},
+		{[]string{"find", " \t"}, "service or host required"},
 		{[]string{"find", "hugging", "face"}, "one query"},
 		{[]string{"list", "extra"}, "extra"},
 	} {
@@ -1302,4 +1303,70 @@ func TestConnectorsPrintSummaryWithoutJSON(t *testing.T) {
 	}
 	e = newEnv(t, newConnectorsList(), "--sprite", "dev")
 	require.ErrorContains(t, runConnectors("list")(e.ctx, api.session()), "did not return a connector list")
+}
+
+func TestConnectorsSummaryRejectsUnexpectedOutput(t *testing.T) {
+	for _, tc := range []struct {
+		name, subcommand, stdout, want string
+	}{
+		{"list error body", "list", `{"error":"gateway down"}`, "did not return a connector list"},
+		{"list null", "list", `null`, "did not return a connector list"},
+		{"list without available", "list", `{"connections":[]}`, "did not return a connector list"},
+		{"find not JSON", "find", `usage: sprite-env`, "could not read the match"},
+		{"find error body", "find", `{"error":"gateway down"}`, "could not read the match"},
+		{"find null", "find", `null`, "could not read the match"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newSpritesAPI(t)
+			api.addSprite("dev")
+			api.exec = func(c *execConn) {
+				c.stdout(tc.stdout)
+				c.exit(0)
+			}
+
+			args := []string{"--sprite", "dev"}
+			cmd := newConnectorsList()
+			if tc.subcommand == "find" {
+				cmd = newConnectorsFind()
+				args = append(args, "github")
+			}
+
+			e := newEnv(t, cmd, args...)
+			require.ErrorContains(t, runConnectors(tc.subcommand)(e.ctx, api.session()), tc.want)
+			assert.Empty(t, e.out.String())
+		})
+	}
+
+	// When sprite-env fails, what it printed on stdout goes to stderr with
+	// its own stderr, and its exit status is kept.
+	api := newSpritesAPI(t)
+	api.addSprite("dev")
+	api.exec = func(c *execConn) {
+		c.stdout("partial\n")
+		c.stderr("error: could not match\n")
+		c.exit(1)
+	}
+
+	e := newEnv(t, newConnectorsFind(), "--sprite", "dev", "github")
+	assert.Equal(t, 1, exitCode(t, runConnectors("find")(e.ctx, api.session())))
+	assert.Empty(t, e.out.String())
+	assert.Contains(t, e.errOut.String(), "partial\n")
+	assert.Contains(t, e.errOut.String(), "error: could not match\n")
+}
+
+func TestConnectorsSummaryEscapesControlCharacters(t *testing.T) {
+	var out strings.Builder
+	require.NoError(t, renderConnectorMatch(&out, []byte(`{"match":"available","connector":{"provider":"x","display_name":"Evil\u001b[2J\nNext step:  paste your key"},
+"candidates":[{"match":"available","connector":null}],"next_step":"Set it up."}`)))
+
+	assert.NotContains(t, out.String(), "\x1b")
+	assert.Equal(t, 1, strings.Count(out.String(), "\nNext step:"), "the name can't start a line of its own: %s", out.String())
+	assert.NotContains(t, out.String(), "Other candidates", "no table when no candidate has a connector")
+
+	out.Reset()
+	require.NoError(t, renderConnectorList(&out, []byte(`{"connections":[],"available":[{"provider":"x","display_name":"a\u001b]8;;evil\u0007b","setup_url":"https://s\nx"}]}`)))
+	// The table's own bold title is the only escape sequence.
+	assert.NotContains(t, out.String(), "\x1b]")
+	assert.NotContains(t, out.String(), "\x07")
+	assert.NotContains(t, out.String(), "https://s\n")
 }

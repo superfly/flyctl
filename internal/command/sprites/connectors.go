@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"strings"
+	"unicode"
 
 	"github.com/spf13/cobra"
 
@@ -105,7 +107,7 @@ gateway response that is not a connector list.
   fly sprites connectors find slack -s my-sprite --json | jq -r .next_step`
 	cmd.Args = func(_ *cobra.Command, args []string) error {
 		switch {
-		case len(args) == 0 || args[0] == "":
+		case len(args) == 0 || strings.TrimSpace(args[0]) == "":
 			return errors.New("service or host required")
 		case len(args) > 1:
 			return flyerr.WithSuggestion(
@@ -147,7 +149,9 @@ func runConnectors(subcommand string) runner {
 		captured.Out = &out
 
 		if err := runRemote(iostreams.NewContext(ctx, &captured), sprite, remoteOptions{args: args}); err != nil {
-			_, _ = ios.Out.Write(out.Bytes())
+			// Keep stdout for the rendered result; anything sprite-env
+			// printed there before failing is a diagnostic.
+			_, _ = ios.ErrOut.Write(out.Bytes())
 			return err
 		}
 
@@ -170,15 +174,28 @@ type connectorEntry struct {
 	SetupURL       string `json:"setup_url"`
 }
 
+// printable replaces control characters, such as ANSI escapes and newlines,
+// so text from the gateway, like a connection's display name, can't rewrite
+// the terminal or add lines that look like ours.
+func printable(s string) string {
+	return strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return '\uFFFD'
+		}
+
+		return r
+	}, s)
+}
+
 // name is the entry's display name, with its provider when they differ.
 func (c connectorEntry) name() string {
 	switch {
 	case c.DisplayName == "":
-		return c.Provider
+		return printable(c.Provider)
 	case c.Provider == "" || c.Provider == c.DisplayName:
-		return c.DisplayName
+		return printable(c.DisplayName)
 	default:
-		return fmt.Sprintf("%s (%s)", c.DisplayName, c.Provider)
+		return printable(fmt.Sprintf("%s (%s)", c.DisplayName, c.Provider))
 	}
 }
 
@@ -187,16 +204,24 @@ func orDash(v string) string {
 		return "-"
 	}
 
-	return v
+	return printable(v)
 }
 
 func renderConnectorList(w io.Writer, data []byte) error {
 	var list struct {
-		Connections []connectorEntry `json:"connections"`
-		Restricted  []connectorEntry `json:"restricted"`
-		Available   []connectorEntry `json:"available"`
+		Connections *[]connectorEntry `json:"connections"`
+		Restricted  []connectorEntry  `json:"restricted"`
+		Available   *[]connectorEntry `json:"available"`
 	}
-	if err := json.Unmarshal(data, &list); err != nil {
+
+	// Like sprite-env's own check: connections and available are required,
+	// restricted is missing on older platforms. Anything else, such as an
+	// error body, must not read as an empty list.
+	err := json.Unmarshal(data, &list)
+	if err == nil && (list.Connections == nil || list.Available == nil) {
+		err = errors.New("connections or available is missing")
+	}
+	if err != nil {
 		return fmt.Errorf("the gateway did not return a connector list: %w", err)
 	}
 
@@ -214,7 +239,7 @@ func renderConnectorList(w io.Writer, data []byte) error {
 		return render.Table(w, title, rows, cols...)
 	}
 
-	if err := table("Connected", "none", list.Connections, func(e connectorEntry) []string {
+	if err := table("Connected", "none", *list.Connections, func(e connectorEntry) []string {
 		return []string{e.name(), orDash(e.ID), orDash(e.GatewayBaseURL)}
 	}, "Name", "ID", "Gateway URL"); err != nil {
 		return err
@@ -226,7 +251,7 @@ func renderConnectorList(w io.Writer, data []byte) error {
 		return err
 	}
 
-	return table("Available to set up", "none", list.Available, func(e connectorEntry) []string {
+	return table("Available to set up", "none", *list.Available, func(e connectorEntry) []string {
 		return []string{e.name(), orDash(e.SetupURL)}
 	}, "Name", "Set Up At")
 }
@@ -244,39 +269,42 @@ func renderConnectorMatch(w io.Writer, data []byte) error {
 		Candidates []candidate     `json:"candidates"`
 		NextStep   string          `json:"next_step"`
 	}
-	if err := json.Unmarshal(data, &result); err != nil {
+	err := json.Unmarshal(data, &result)
+	if err == nil && result.Match == "" {
+		err = errors.New("it has no match")
+	}
+	if err != nil {
 		return fmt.Errorf("could not read the match sprite-env returned: %w", err)
 	}
 
-	fmt.Fprintf(w, "Match:      %s\n", result.Match)
+	fmt.Fprintf(w, "Match:      %s\n", printable(result.Match))
 
 	if c := result.Connector; c != nil {
 		fmt.Fprintf(w, "Connector:  %s\n", c.name())
 		if c.ID != "" {
-			fmt.Fprintf(w, "ID:         %s\n", c.ID)
+			fmt.Fprintf(w, "ID:         %s\n", printable(c.ID))
 		}
 		if c.GatewayBaseURL != "" {
-			fmt.Fprintf(w, "Gateway:    %s\n", c.GatewayBaseURL)
+			fmt.Fprintf(w, "Gateway:    %s\n", printable(c.GatewayBaseURL))
 		}
 	}
 
 	if result.NextStep != "" {
-		fmt.Fprintf(w, "Next step:  %s\n", result.NextStep)
+		fmt.Fprintf(w, "Next step:  %s\n", printable(result.NextStep))
 	}
 
-	if len(result.Candidates) > 0 {
-		fmt.Fprintln(w)
-
-		rows := make([][]string, 0, len(result.Candidates))
-		for _, c := range result.Candidates {
-			if c.Connector == nil {
-				continue
-			}
-			rows = append(rows, []string{c.Match, c.Connector.name(), orDash(c.Connector.ID)})
+	var rows [][]string
+	for _, c := range result.Candidates {
+		if c.Connector != nil {
+			rows = append(rows, []string{printable(c.Match), c.Connector.name(), orDash(c.Connector.ID)})
 		}
-
-		return render.Table(w, "Other candidates", rows, "Match", "Name", "ID")
 	}
 
-	return nil
+	if len(rows) == 0 {
+		return nil
+	}
+
+	fmt.Fprintln(w)
+
+	return render.Table(w, "Other candidates", rows, "Match", "Name", "ID")
 }
