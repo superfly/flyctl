@@ -22,6 +22,8 @@ func TestConnectArguments(t *testing.T) {
 		{args: []string{"mpg", "connect"}},
 		{args: []string{"mpg", "connect", "id"}, cluster: "id"},
 		{args: []string{"mpg", "connect", "id", "--", "-c", "select 1"}, cluster: "id", want: mpgutil.PsqlOptions{ExtraArgs: []string{"-c", "select 1"}}},
+		// Ensure the cluster ID is trimmed while psql arguments keep their whitespace.
+		{args: []string{"mpg", "connect", " id\r", "--", "-c", " select 1 "}, cluster: "id", want: mpgutil.PsqlOptions{ExtraArgs: []string{"-c", " select 1 "}}},
 		{args: []string{"mpg", "connect", "id", "-c", ""}, cluster: "id", want: mpgutil.PsqlOptions{Commands: []string{""}}},
 		{args: []string{"mpg", "connect", "-c", "select 1"}, invalid: true},
 		{args: []string{"mpg", "connect", "-c", "select 1", "--", "--csv"}, invalid: true},

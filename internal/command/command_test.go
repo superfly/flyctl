@@ -19,6 +19,7 @@ import (
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/tokens"
+	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/cmdutil/preparers"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
@@ -26,11 +27,85 @@ import (
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/logger"
+	"github.com/superfly/flyctl/internal/state"
 	"github.com/superfly/flyctl/internal/task"
 	"github.com/superfly/flyctl/iostreams"
 	"github.com/superfly/macaroon"
 	"github.com/superfly/macaroon/flyio"
 )
+
+// Ensure commands that read --app directly receive the trimmed flag and retain
+// whether it was explicitly set.
+func TestNormalizeAppFlag(t *testing.T) {
+	fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	fs.String(flagnames.App, "", "")
+	ctx := flag.NewContext(context.Background(), fs)
+	result, err := normalizeSelectorFlags(ctx)
+	require.NoError(t, err)
+	require.False(t, flag.IsSpecified(result, flagnames.App))
+
+	require.NoError(t, fs.Set(flagnames.App, " my-app\r"))
+	result, err = normalizeSelectorFlags(ctx)
+	require.NoError(t, err)
+	require.True(t, flag.IsSpecified(result, flagnames.App))
+	require.Equal(t, "my-app", flag.GetApp(result))
+
+	require.NoError(t, fs.Set(flagnames.App, " \r"))
+	_, err = normalizeSelectorFlags(ctx)
+	require.ErrorContains(t, err, "app name cannot be only whitespace")
+}
+
+// Ensure app selection trims edge whitespace and rejects whitespace-only names
+// before an optional selector can fall back or let the command continue.
+func TestAppNameTrimming(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		flagName       string
+		envName        string
+		configName     string
+		prepare        func(context.Context) (context.Context, error)
+		wantName       string
+		wantBlankError bool
+	}{
+		{name: "flag takes precedence", flagName: " flag-app\r", envName: "env-app", configName: "config-app", prepare: RequireAppName, wantName: "flag-app"},
+		{name: "environment takes precedence", envName: "\tenv-app\r\n", configName: "config-app", prepare: RequireAppName, wantName: "env-app"},
+		{name: "config name", configName: " config-app\r", prepare: RequireAppName, wantName: "config-app"},
+		{name: "no-flag selector", flagName: "ignored", envName: " env-app\r", prepare: RequireAppNameNoFlag, wantName: "env-app"},
+		{name: "whitespace flag", flagName: " \r", envName: "env-app", configName: "config-app", prepare: LoadAppNameIfPresent, wantBlankError: true},
+		{name: "whitespace environment", envName: "\t\r", configName: "config-app", prepare: LoadAppNameIfPresentNoFlag, wantBlankError: true},
+		{name: "whitespace config", configName: " \t", prepare: LoadAppNameIfPresent, wantBlankError: true},
+		{name: "missing optional name", prepare: LoadAppNameIfPresent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("FLY_APP", tc.envName)
+			dir := t.TempDir()
+			if tc.configName != "" {
+				config := fmt.Sprintf("app = %q\n", tc.configName)
+				require.NoError(t, os.WriteFile(filepath.Join(dir, "fly.toml"), []byte(config), 0o600))
+			}
+
+			fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+			fs.String(flagnames.App, "", "")
+			if tc.flagName != "" {
+				require.NoError(t, fs.Set(flagnames.App, tc.flagName))
+			}
+			ctx := flag.NewContext(context.Background(), fs)
+			ctx = state.WithWorkingDirectory(ctx, dir)
+			ctx = logger.NewContext(ctx, logger.New(io.Discard, logger.Info, false))
+
+			result, err := tc.prepare(ctx)
+			if tc.wantBlankError {
+				require.ErrorContains(t, err, "app name cannot be only whitespace")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.wantName, appconfig.NameFromContext(result))
+			if tc.configName != "" {
+				require.Equal(t, strings.TrimSpace(tc.configName), appconfig.ConfigFromContext(result).AppName)
+			}
+		})
+	}
+}
 
 func TestFilesFromCommandUsesPOSIXGuestPath(t *testing.T) {
 	content := []byte("hello from windows")

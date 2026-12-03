@@ -11,6 +11,7 @@ import (
 	cmdv1 "github.com/superfly/flyctl/internal/command/mpg/v1"
 	cmdv2 "github.com/superfly/flyctl/internal/command/mpg/v2"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flag/validation"
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/uiex/mpg"
 )
@@ -83,7 +84,12 @@ user or database: the cluster's defaults are used unless you pass
 			args = args[:n]
 		}
 
-		return cobra.MaximumNArgs(1)(cmd, args)
+		if err := cobra.MaximumNArgs(1)(cmd, args); err != nil || len(args) == 0 {
+			return err
+		}
+		var err error
+		args[0], err = validation.TrimSelector("cluster ID", args[0])
+		return err
 	}
 
 	return cmd

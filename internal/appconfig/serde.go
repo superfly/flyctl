@@ -17,6 +17,7 @@ import (
 	"github.com/itchyny/json2yaml"
 	"github.com/pelletier/go-toml/v2"
 	"github.com/superfly/flyctl/helpers"
+	"github.com/superfly/flyctl/internal/flag/validation"
 	"github.com/superfly/flyctl/iostreams"
 	"gopkg.in/yaml.v3"
 )
@@ -49,6 +50,13 @@ func LoadConfig(path string) (cfg *Config, err error) {
 		return nil, err
 	}
 
+	// Keep whitespace-only values so app selection can distinguish them from a missing name.
+	if name := strings.TrimSpace(cfg.AppName); name != "" {
+		cfg.AppName = name
+	}
+	if cfg.PrimaryRegion, err = validation.TrimSelector("primary_region", cfg.PrimaryRegion); err != nil {
+		return nil, err
+	}
 	cfg.configFilePath = path
 	// cfg.WriteToFile("patched-fly.toml")
 	return cfg, nil

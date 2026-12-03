@@ -10,6 +10,7 @@ import (
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flag/validation"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/prompt"
@@ -25,6 +26,12 @@ var selectFlag = flag.Bool{
 }
 
 func selectOneMachine(ctx context.Context, appName string, machineID string, haveMachineID bool) (*fly.Machine, context.Context, error) {
+	if haveMachineID {
+		machineID = strings.TrimSpace(machineID)
+		if machineID == "" {
+			return nil, nil, errors.New("machine ID cannot be empty")
+		}
+	}
 	if err := checkSelectConditions(ctx, haveMachineID); err != nil {
 		return nil, nil, err
 	}
@@ -63,6 +70,9 @@ func selectOneMachine(ctx context.Context, appName string, machineID string, hav
 }
 
 func selectManyMachines(ctx context.Context, machineIDs []string) ([]*fly.Machine, context.Context, error) {
+	if err := validation.TrimSelectors("machine ID", machineIDs); err != nil {
+		return nil, nil, err
+	}
 	haveMachineIDs := len(machineIDs) > 0
 	if err := checkSelectConditions(ctx, haveMachineIDs); err != nil {
 		return nil, nil, err
@@ -100,6 +110,9 @@ func selectManyMachines(ctx context.Context, machineIDs []string) ([]*fly.Machin
 }
 
 func selectManyMachineIDs(ctx context.Context, machineIDs []string) ([]string, context.Context, error) {
+	if err := validation.TrimSelectors("machine ID", machineIDs); err != nil {
+		return nil, nil, err
+	}
 	haveMachineIDs := len(machineIDs) > 0
 	if err := checkSelectConditions(ctx, haveMachineIDs); err != nil {
 		return nil, nil, err

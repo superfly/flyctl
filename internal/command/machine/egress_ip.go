@@ -8,6 +8,7 @@ import (
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flag/validation"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/render"
@@ -55,7 +56,7 @@ func newAllocateEgressIp() *cobra.Command {
 		flag.Yes(),
 	)
 
-	cmd.Args = cobra.ExactArgs(1)
+	cmd.Args = validation.SelectorArgs("machine ID", cobra.ExactArgs(1))
 	cmd.Hidden = true
 
 	return cmd
@@ -101,7 +102,7 @@ func newReleaseEgressIP() *cobra.Command {
 		flag.Yes(),
 	)
 
-	cmd.Args = cobra.ExactArgs(1)
+	cmd.Args = validation.SelectorArgs("machine ID", cobra.ExactArgs(1))
 
 	return cmd
 }
@@ -124,7 +125,7 @@ func newPromoteEgressIP() *cobra.Command {
 		flag.Yes(),
 	)
 
-	cmd.Args = cobra.ExactArgs(1)
+	cmd.Args = validation.SelectorArgs("machine ID", cobra.ExactArgs(1))
 
 	return cmd
 }

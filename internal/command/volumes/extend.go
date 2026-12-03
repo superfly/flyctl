@@ -12,6 +12,7 @@ import (
 	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flag/validation"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/render"
 	"github.com/superfly/flyctl/internal/tracing"
@@ -41,7 +42,7 @@ fly says so; stop and start it with ` + "`fly machine stop`" + ` and
 		command.RequireAppName,
 	)
 
-	cmd.Args = cobra.MaximumNArgs(1)
+	cmd.Args = validation.SelectorArgs("volume ID", cobra.MaximumNArgs(1))
 
 	flag.Add(cmd,
 		flag.App(),
