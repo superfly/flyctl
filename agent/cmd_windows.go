@@ -32,6 +32,7 @@ var supportsUnixSockets = sync.OnceValue(func() bool {
 	if err == nil {
 		windows.Closesocket(sock)
 	}
+
 	return err != windows.WSAEAFNOSUPPORT && err != windows.WSAEINVAL
 })
 
