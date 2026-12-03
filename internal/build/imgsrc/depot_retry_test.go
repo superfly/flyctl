@@ -41,6 +41,8 @@ func TestDepotBuildRetry(t *testing.T) {
 		firstErr         error
 		secondErr        error
 		firstStatusErr   bool
+		firstBadCA       bool
+		secondBadCA      bool
 		cancelAfterFirst bool
 		wantAttempts     int
 		wantError        string
@@ -48,6 +50,8 @@ func TestDepotBuildRetry(t *testing.T) {
 		{name: "recovered from status EOF", firstErr: eof, firstStatusErr: true, wantAttempts: 2},
 		{name: "recovered from closing connection", firstErr: closing, wantAttempts: 2},
 		{name: "closing connection retry limit", firstErr: closing, secondErr: closing, wantAttempts: 2, wantError: "grpc: the client connection is closing"},
+		{name: "recovered from mismatched worker CA", firstBadCA: true, wantAttempts: 2},
+		{name: "mismatched worker CA retry limit", firstBadCA: true, secondBadCA: true, wantAttempts: 2, wantError: "x509: certificate signed by unknown authority"},
 		{name: "retry limit", firstErr: eof, secondErr: eof, wantAttempts: 2, wantError: "error reading from server: EOF"},
 		{name: "other unavailable", firstErr: status.Error(codes.Unavailable, "registry unavailable"), wantAttempts: 1, wantError: "registry unavailable"},
 		{name: "other canceled", firstErr: status.Error(codes.Canceled, "build canceled"), wantAttempts: 1, wantError: "build canceled"},
@@ -73,6 +77,14 @@ func TestDepotBuildRetry(t *testing.T) {
 			connections := map[string]*cliv1.GetBuildKitConnectionResponse{
 				first:  serveDepotRetryWorker(t, firstWorker),
 				second: serveDepotRetryWorker(t, &depotRetryWorker{solveErr: tc.secondErr, digest: digest}),
+			}
+			if tc.firstBadCA {
+				wrongCA, _ := depotTestCert(t)
+				connections[first].GetActive().CaCert.Cert = wrongCA
+			}
+			if tc.secondBadCA {
+				wrongCA, _ := depotTestCert(t)
+				connections[second].GetActive().CaCert.Cert = wrongCA
 			}
 			finished := make(chan *cliv1.FinishBuildRequest, 3)
 			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -138,16 +150,19 @@ func TestDepotBuildRetry(t *testing.T) {
 			require.Len(t, attempted, tc.wantAttempts)
 			require.Len(t, finished, tc.wantAttempts)
 			require.Equal(t, tc.wantAttempts-1, strings.Count(stderr.String(), "Retrying the image build once"))
+			if tc.firstBadCA {
+				require.Zero(t, firstWorker.solveCalls)
+			}
 			for _, id := range attempted {
 				result := <-finished
 				require.Equal(t, id, result.BuildId)
-				attemptErr := tc.firstErr
+				attemptErr, badCA := tc.firstErr, tc.firstBadCA
 				if id == second {
-					attemptErr = tc.secondErr
+					attemptErr, badCA = tc.secondErr, tc.secondBadCA
 				}
 				if status.Code(attemptErr) == codes.Canceled {
 					require.NotNil(t, result.GetCanceled())
-				} else if attemptErr != nil {
+				} else if attemptErr != nil || badCA {
 					require.NotNil(t, result.GetError())
 				} else {
 					require.NotNil(t, result.GetSuccess())
@@ -159,12 +174,14 @@ func TestDepotBuildRetry(t *testing.T) {
 
 type depotRetryWorker struct {
 	namedDepotWorker
-	solveErr  error
-	statusErr error
-	digest    string
+	solveErr   error
+	statusErr  error
+	digest     string
+	solveCalls int
 }
 
 func (w *depotRetryWorker) Solve(ctx context.Context, _ *control.SolveRequest) (*control.SolveResponse, error) {
+	w.solveCalls++
 	if w.statusErr != nil {
 		<-ctx.Done()
 		return nil, ctx.Err()

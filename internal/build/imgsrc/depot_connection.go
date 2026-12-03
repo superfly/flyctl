@@ -42,6 +42,10 @@ func connectDepotSDK(ctx context.Context, machine *depotmachine.Machine, meta *u
 		if err == nil {
 			return c, hostname, nil
 		}
+		if isDepotUnknownAuthorityHandshake(err) {
+			last = err
+			return nil, "", err
+		}
 		// A terminal context-only error must not erase an earlier observation.
 		if last == nil || !contextEnded(ctx) || depotConnectionStage(err) != "connecting" {
 			last = err
@@ -53,6 +57,16 @@ func connectDepotSDK(ctx context.Context, machine *depotmachine.Machine, meta *u
 		case <-timer.C:
 		}
 	}
+}
+
+func isDepotUnknownAuthorityHandshake(err error) bool {
+	if err == nil {
+		return false
+	}
+	text := err.Error()
+
+	return strings.Contains(text, "transport: authentication handshake failed:") &&
+		strings.Contains(text, "x509: certificate signed by unknown authority")
 }
 
 // contextEnded also treats a passed deadline as ended. gRPC labels an RPC that
