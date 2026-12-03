@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 
 	sprites "github.com/superfly/sprites-go"
 )
@@ -80,6 +81,31 @@ func apiError(resp *http.Response) error {
 			StatusCode: resp.StatusCode,
 			ErrorCode:  structured.Error.Code,
 			Message:    structured.Error.Message,
+			RequestID:  resp.Header.Get("Fly-Request-Id"),
+		}
+	}
+
+	// A refused network policy names the rule at fault, by its index in
+	// "rules", and the unknown field, next to a flat code.
+	var flat struct {
+		Error string `json:"error"`
+		Rule  *int   `json:"rule"`
+		Key   string `json:"key"`
+	}
+
+	if json.Unmarshal(body, &flat) == nil && flat.Error != "" && (flat.Rule != nil || flat.Key != "") {
+		var where []string
+		if flat.Rule != nil {
+			where = append(where, fmt.Sprintf("rules[%d]", *flat.Rule))
+		}
+		if flat.Key != "" {
+			where = append(where, fmt.Sprintf("key %q", flat.Key))
+		}
+
+		return &sprites.APIError{
+			StatusCode: resp.StatusCode,
+			ErrorCode:  flat.Error,
+			Message:    flat.Error + " (" + strings.Join(where, ", ") + ")",
 			RequestID:  resp.Header.Get("Fly-Request-Id"),
 		}
 	}
