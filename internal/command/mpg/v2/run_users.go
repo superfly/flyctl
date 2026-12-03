@@ -12,6 +12,7 @@ import (
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/render"
+	"github.com/superfly/flyctl/internal/tracing"
 	mpgv2 "github.com/superfly/flyctl/internal/uiex/mpg/v2"
 	"github.com/superfly/flyctl/iostreams"
 )
@@ -360,8 +361,10 @@ func RunUsersRotatePassword(ctx context.Context, clusterID string) error {
 		fmt.Fprintf(out, "Rotating password for user %s in cluster %s...\n", username, clusterID)
 	}
 
-	creds, err := flapsClient.RotateManagedPostgresUserPassword(ctx, clusterID, username, flaps.RotateManagedPostgresUserPasswordRequest{
-		KillSessions: killSessions,
+	creds, err := tracing.WorkflowStep(ctx, "rotate_password", func(ctx context.Context) (flaps.ManagedPostgresUserCredentials, error) {
+		return flapsClient.RotateManagedPostgresUserPassword(ctx, clusterID, username, flaps.RotateManagedPostgresUserPasswordRequest{
+			KillSessions: killSessions,
+		})
 	})
 	if err != nil {
 		var flapsErr *flaps.FlapsError
