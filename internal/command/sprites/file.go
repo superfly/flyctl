@@ -155,7 +155,7 @@ func runFileEdit(ctx context.Context, s *session) error {
 	}
 
 	if bytes.Equal(edited, data) {
-		fmt.Fprintln(ios.ErrOut, "No changes made.")
+		fmt.Fprintln(ios.Out, "No changes made.")
 		return nil
 	}
 
@@ -163,7 +163,7 @@ func runFileEdit(ctx context.Context, s *session) error {
 		return fmt.Errorf("failed to upload %s: %w", target.path, err)
 	}
 
-	fmt.Fprintf(ios.ErrOut, "Updated %s\n", target.path)
+	fmt.Fprintf(ios.Out, "Updated %s\n", target.path)
 
 	return nil
 }
@@ -259,7 +259,7 @@ type skippedEntry struct {
 func newTransferLog(ctx context.Context) *transferLog {
 	return &transferLog{
 		out:     iostreams.FromContext(ctx).Out,
-		json:    flag.GetBool(ctx, "json"),
+		json:    jsonOutput(ctx),
 		Copied:  []string{},
 		Skipped: []skippedEntry{},
 	}

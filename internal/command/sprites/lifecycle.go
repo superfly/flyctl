@@ -302,11 +302,8 @@ func runLifecycle(ctx context.Context, s *session, op lifecycleOp) error {
 	ios := iostreams.FromContext(ctx)
 	colorize := ios.ColorScheme()
 
-	jsonOut := flag.GetBool(ctx, "json")
-	progress := ios.Out
-	if jsonOut {
-		progress = ios.ErrOut
-	}
+	jsonOut := jsonOutput(ctx)
+	progress := progressOut(ctx)
 
 	fmt.Fprintf(progress, "%s sprite %s...\n", op.progress, colorize.Bold(op.name))
 
@@ -483,7 +480,7 @@ func runKeepAwake(ctx context.Context, s *session) error {
 		return fmt.Errorf("failed to read the keep-awake hold on sprite %s: %w", name, err)
 	}
 
-	if flag.GetBool(ctx, "json") {
+	if jsonOutput(ctx) {
 		return writeJSON(ios.Out, struct {
 			Sprite string `json:"sprite"`
 			keepAwakeLease

@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/cobra"
 	sprites "github.com/superfly/sprites-go"
 
+	"github.com/superfly/flyctl/internal/env"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/prompt"
@@ -109,12 +110,8 @@ func runCreate(ctx context.Context, s *session) error {
 
 	labels := flag.GetStringArray(ctx, "label")
 
-	// With --json, progress goes to stderr and the result to stdout.
-	jsonOut := flag.GetBool(ctx, "json")
-	progress := io.Out
-	if jsonOut {
-		progress = io.ErrOut
-	}
+	jsonOut := jsonOutput(ctx)
+	progress := progressOut(ctx)
 
 	fmt.Fprintf(progress, "Creating sprite %s in organization %s...\n", colorize.Bold(name), s.orgDisplay())
 
@@ -225,7 +222,7 @@ func runDestroy(ctx context.Context, s *session) error {
 		}
 	}
 
-	if flag.GetBool(ctx, "json") {
+	if jsonOutput(ctx) {
 		return writeJSON(io.Out, struct {
 			Sprite    string `json:"sprite"`
 			Destroyed bool   `json:"destroyed"`
@@ -243,7 +240,7 @@ func printCancelled(ctx context.Context) {
 	ios := iostreams.FromContext(ctx)
 
 	out := ios.Out
-	if flag.GetBool(ctx, "json") {
+	if jsonOutput(ctx) {
 		out = ios.ErrOut
 	}
 
@@ -313,7 +310,8 @@ func runUnset(cmd *cobra.Command) error {
 		return fmt.Errorf("failed to remove the .sprite file: %w", err)
 	}
 
-	if jsonOut, _ := cmd.Flags().GetBool("json"); jsonOut {
+	// This runs without a session or flyctl's config, so read FLY_JSON here.
+	if jsonOut, _ := cmd.Flags().GetBool("json"); jsonOut || env.IsTruthy("FLY_JSON") {
 		return writeJSON(cmd.OutOrStdout(), struct {
 			Removed bool `json:"removed"`
 		}{true})
@@ -366,7 +364,7 @@ func runUse(ctx context.Context, s *session) error {
 		return fmt.Errorf("failed to write the .sprite file: %w", err)
 	}
 
-	if flag.GetBool(ctx, "json") {
+	if jsonOutput(ctx) {
 		return writeJSON(io.Out, struct {
 			Sprite       string `json:"sprite"`
 			Organization string `json:"organization"`
@@ -418,7 +416,7 @@ func runInfo(ctx context.Context, s *session) error {
 		return fmt.Errorf("failed to get sprite info: %w", err)
 	}
 
-	if flag.GetBool(ctx, "json") {
+	if jsonOutput(ctx) {
 		return writeJSON(io.Out, spriteToJSON(sprite))
 	}
 
@@ -528,7 +526,7 @@ func printConfig(ctx context.Context, sprite *sprites.Sprite, resources json.Raw
 
 	privateAccess := urlPrivateAccess(sprite)
 
-	if flag.GetBool(ctx, "json") {
+	if jsonOutput(ctx) {
 		labels := sprite.Labels
 		if labels == nil {
 			labels = []string{}
@@ -668,7 +666,7 @@ func runConfigUpdate(ctx context.Context, s *session) error {
 		}
 	}
 
-	if flag.GetBool(ctx, "json") {
+	if jsonOutput(ctx) {
 		sprite, err := s.Client.GetSprite(ctx, name)
 		if err != nil {
 			return fmt.Errorf("updated sprite %s, but failed to read back its config: %w", name, err)
@@ -724,7 +722,7 @@ func printURL(ctx context.Context, s *session, name string, withAuth bool) error
 		return fmt.Errorf("failed to get sprite info: %w", err)
 	}
 
-	if withAuth && flag.GetBool(ctx, "json") {
+	if withAuth && jsonOutput(ctx) {
 		return writeJSON(io.Out, struct {
 			Sprite string `json:"sprite"`
 			URL    string `json:"url"`

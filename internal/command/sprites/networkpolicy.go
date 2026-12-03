@@ -102,7 +102,7 @@ func runNetworkPolicyShow(ctx context.Context, s *session) error {
 		policy.Rules = []json.RawMessage{}
 	}
 
-	if flag.GetBool(ctx, "json") {
+	if jsonOutput(ctx) {
 		return writeJSON(ios.Out, policy)
 	}
 
@@ -245,7 +245,7 @@ func runNetworkPolicySet(ctx context.Context, s *session) error {
 		policy.Rules = []json.RawMessage{}
 	}
 
-	if flag.GetBool(ctx, "json") {
+	if jsonOutput(ctx) {
 		return writeJSON(ios.Out, policy)
 	}
 
@@ -333,7 +333,7 @@ func runNetworkPolicyReset(ctx context.Context, s *session) error {
 	}
 	defer resp.Body.Close() //nolint:errcheck
 
-	if flag.GetBool(ctx, "json") {
+	if jsonOutput(ctx) {
 		return writeJSON(ios.Out, struct {
 			Sprite string `json:"sprite"`
 			Reset  bool   `json:"reset"`

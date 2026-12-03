@@ -399,7 +399,7 @@ func TestFileEditFromStdin(t *testing.T) {
 
 	assert.Equal(t, "new contents", string(sp.files["/etc/app.conf"].data))
 	assert.Equal(t, "600", sp.files["/etc/app.conf"].mode, "the file keeps its permissions")
-	assert.Contains(t, e.errOut.String(), "Updated /etc/app.conf")
+	assert.Contains(t, e.out.String(), "Updated /etc/app.conf")
 }
 
 func TestFileEditUnchanged(t *testing.T) {
@@ -410,7 +410,7 @@ func TestFileEditUnchanged(t *testing.T) {
 	e.in.WriteString("same")
 
 	require.NoError(t, runFileEdit(e.ctx, api.session()))
-	assert.Contains(t, e.errOut.String(), "No changes made")
+	assert.Contains(t, e.out.String(), "No changes made")
 
 	for _, req := range api.requested() {
 		assert.NotContains(t, req, "PUT", "an unchanged file is not uploaded")

@@ -2,7 +2,6 @@ package sprites
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -110,11 +109,9 @@ func spriteToJSON(sprite *sprites.Sprite) spriteJSON {
 	}
 }
 
+// writeJSON prints a command's --json result the way other fly commands do.
 func writeJSON(w io.Writer, v any) error {
-	enc := json.NewEncoder(w)
-	enc.SetIndent("", "  ")
-
-	return enc.Encode(v)
+	return render.JSON(w, v)
 }
 
 func runList(ctx context.Context, s *session) error {
@@ -122,7 +119,7 @@ func runList(ctx context.Context, s *session) error {
 
 	var (
 		prefix  = flag.GetString(ctx, "prefix")
-		jsonOut = flag.GetBool(ctx, "json")
+		jsonOut = jsonOutput(ctx)
 		watch   = flag.GetBool(ctx, "watch")
 		quiet   = flag.GetBool(ctx, "quiet")
 	)
