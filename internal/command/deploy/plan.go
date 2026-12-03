@@ -1053,7 +1053,7 @@ func launchOutcomeUnknown(err error) bool {
 }
 
 func (md *machineDeployment) launchPlannedMachine(ctx context.Context, input fly.LaunchMachineInput) (*fly.Machine, error) {
-	m, err := md.flapsClient.Launch(ctx, md.app.Name, input)
+	m, err := md.flapsClient.Launch(fly.WithoutHTTPRetries(ctx), md.app.Name, input)
 	if launchOutcomeUnknown(err) && input.Config != nil {
 		if tag := input.Config.Metadata[deployUpdateIDMetadataKey]; tag != "" {
 			err = fmt.Errorf("could not confirm Machine for launch %s: %w", tag, err)

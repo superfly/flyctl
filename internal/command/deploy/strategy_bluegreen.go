@@ -1463,7 +1463,7 @@ attemptsLoop:
 	for attempt := uint(0); attempt < attempts && ctx.Err() == nil; attempt++ {
 		if !lookupOnly {
 			var created *fly.Machine
-			created, launchErr = bg.flaps.Launch(ctx, bg.app.Name, *launchInput)
+			created, launchErr = bg.flaps.Launch(fly.WithoutHTTPRetries(ctx), bg.app.Name, *launchInput)
 			if launchErr == nil {
 				return created, nil
 			}

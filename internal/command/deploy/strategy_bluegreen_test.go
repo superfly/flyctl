@@ -19,6 +19,39 @@ import (
 	"github.com/superfly/flyctl/iostreams"
 )
 
+func TestDeployLaunchDoesNotReplayServiceUnavailable(t *testing.T) {
+	for _, strategy := range []string{"planned", "blue-green"} {
+		t.Run(strategy, func(t *testing.T) {
+			posts := 0
+			client, err := flaps.NewWithOptions(t.Context(), flaps.NewClientOpts{
+				Transport: updateOutcomeRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+					if req.Method == http.MethodGet {
+						return machineResponse(req, "[]"), nil
+					}
+					require.Equal(t, http.MethodPost, req.Method)
+					posts++
+					resp := machineResponse(req, `{"error":"unavailable"}`)
+					resp.StatusCode = http.StatusServiceUnavailable
+
+					return resp, nil
+				}),
+			})
+			require.NoError(t, err)
+			app := &flaps.App{Name: "test-app"}
+			input := fly.LaunchMachineInput{Config: &fly.MachineConfig{}}
+			if strategy == "planned" {
+				md := &machineDeployment{app: app, flapsClient: client}
+				_, err = md.launchPlannedMachine(t.Context(), input)
+			} else {
+				bg := &blueGreen{app: app, flaps: client}
+				_, err = bg.launchGreenMachineWithRetry(t.Context(), &input, "test-launch")
+			}
+			require.Error(t, err)
+			require.Equal(t, 1, posts)
+		})
+	}
+}
+
 func TestNew(t *testing.T) {
 	strategy := BlueGreenStrategy(&machineDeployment{}, nil)
 	assert.False(t, strategy.isAborted())
