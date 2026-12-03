@@ -62,6 +62,7 @@ func TestDepotBuildAttemptUsesCompressionFallback(t *testing.T) {
 			if ok {
 				calls = append(calls, ident.Name)
 			}
+
 			return true
 		})
 	}
