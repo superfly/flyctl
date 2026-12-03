@@ -408,6 +408,12 @@ func newInfo() *cobra.Command {
 
 		long = `Show a sprite's details: its organization, ID, status, runtime version,
 creation and last running times, URL, who may reach the URL, and labels.
+
+For a Sprites 2 sprite it also shows what the sprite may call and be called
+by: its services other sprites can reach, the service grants that let it call
+other sprites' services and that let others call it, and the organization's
+connectors with whether their access policies let the sprite use them.
+None of this wakes the sprite.
 `
 	)
 
@@ -434,8 +440,22 @@ func runInfo(ctx context.Context, s *session) error {
 		return fmt.Errorf("failed to get sprite info: %w", err)
 	}
 
+	reach, warnings := readReach(ctx, s, sprite)
+	for _, w := range warnings {
+		fmt.Fprintf(io.ErrOut, "Warning: %v\n", w)
+	}
+
 	if jsonOutput(ctx) {
-		return writeJSON(io.Out, spriteToJSON(sprite))
+		out := infoJSON{spriteJSON: spriteToJSON(sprite)}
+		if reach != nil {
+			out.Discovery, out.ServiceGrants = reach.discovery, reach.grants
+
+			if reach.connectors != nil {
+				out.Connectors = &reach.connectors
+			}
+		}
+
+		return writeJSON(io.Out, out)
 	}
 
 	field := func(label, value string) {
@@ -471,6 +491,10 @@ func runInfo(ctx context.Context, s *session) error {
 	}
 
 	field("Labels", strings.Join(sprite.Labels, ", "))
+
+	if reach != nil {
+		printReach(io.Out, reach)
+	}
 
 	return nil
 }

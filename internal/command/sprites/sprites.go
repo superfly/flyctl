@@ -56,6 +56,9 @@ to use a Sprites API token instead.
 		newAutomations(),
 		newGrants(),
 		newAPI(),
+		newUsage(),
+		newLabels(),
+		newSSHKeys(),
 	)
 
 	return cmd
