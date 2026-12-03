@@ -289,7 +289,7 @@ func runAutomationsList(ctx context.Context, s *session) error {
 		reply.Data = []json.RawMessage{}
 	}
 
-	if flag.GetBool(ctx, "json") {
+	if jsonOutput(ctx) {
 		return writeJSON(ios.Out, struct {
 			Sprite      string            `json:"sprite"`
 			Automations []json.RawMessage `json:"automations"`
@@ -358,7 +358,7 @@ func printAutomation(ctx context.Context, sprite string, raw json.RawMessage, do
 	ios := iostreams.FromContext(ctx)
 	colorize := ios.ColorScheme()
 
-	if flag.GetBool(ctx, "json") {
+	if jsonOutput(ctx) {
 		return writeJSON(ios.Out, struct {
 			Sprite     string          `json:"sprite"`
 			Automation json.RawMessage `json:"automation"`
@@ -723,7 +723,7 @@ func runAutomationsRun(ctx context.Context, s *session) error {
 		return fmt.Errorf("failed to read the automation: %w", err)
 	}
 
-	if flag.GetBool(ctx, "json") {
+	if jsonOutput(ctx) {
 		if reply.Data == nil {
 			reply.Data = json.RawMessage("null")
 		}
@@ -788,7 +788,7 @@ func runAutomationsDelete(ctx context.Context, s *session) error {
 	}
 	defer resp.Body.Close() //nolint:errcheck
 
-	if flag.GetBool(ctx, "json") {
+	if jsonOutput(ctx) {
 		return writeJSON(ios.Out, struct {
 			Sprite  string `json:"sprite"`
 			Name    string `json:"name"`

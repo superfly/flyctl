@@ -106,7 +106,7 @@ func runFork(ctx context.Context, s *session) error {
 		return fmt.Errorf("sprite %s has an ephemeral disk, which is rebuilt at every cold start and can't be checkpointed or forked", name)
 	}
 
-	jsonOut := flag.GetBool(ctx, "json")
+	jsonOut := jsonOutput(ctx)
 	progress := io.Out
 	if jsonOut {
 		progress = io.ErrOut

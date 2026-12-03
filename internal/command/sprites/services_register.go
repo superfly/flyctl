@@ -191,7 +191,7 @@ func runServicesRegister(ctx context.Context, s *session) error {
 		return fmt.Errorf("failed to register service %s: %w", service, err)
 	}
 
-	if flag.GetBool(ctx, "json") {
+	if jsonOutput(ctx) {
 		return writeJSON(ios.Out, struct {
 			Sprite  string          `json:"sprite"`
 			Service string          `json:"service"`
@@ -450,7 +450,7 @@ func runServicesUnregister(ctx context.Context, s *session) error {
 		return fmt.Errorf("failed to unregister service %s: %w", service, err)
 	}
 
-	if flag.GetBool(ctx, "json") {
+	if jsonOutput(ctx) {
 		return writeJSON(ios.Out, struct {
 			Sprite       string `json:"sprite"`
 			Service      string `json:"service"`

@@ -139,7 +139,7 @@ func runServicesList(ctx context.Context, s *session) error {
 		return fmt.Errorf("failed to list services: %w", err)
 	}
 
-	if flag.GetBool(ctx, "json") {
+	if jsonOutput(ctx) {
 		services := reply.Data
 		if services == nil {
 			services = map[string]json.RawMessage{}
@@ -218,7 +218,7 @@ func runServicesStatus(ctx context.Context, s *session) error {
 		return fmt.Errorf("failed to get service %s: %w", service, err)
 	}
 
-	if flag.GetBool(ctx, "json") {
+	if jsonOutput(ctx) {
 		return writeJSON(ios.Out, struct {
 			Sprite  string          `json:"sprite"`
 			Service string          `json:"service"`
@@ -345,7 +345,7 @@ func runServiceControl(ctx context.Context, s *session, action, done string) err
 		return fmt.Errorf("failed to %s service %s: the Sprites API ended the stream without a result", action, service)
 	}
 
-	if flag.GetBool(ctx, "json") {
+	if jsonOutput(ctx) {
 		return writeJSON(ios.Out, struct {
 			Sprite  string          `json:"sprite"`
 			Service string          `json:"service"`

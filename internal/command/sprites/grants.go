@@ -245,7 +245,7 @@ func runGrantsList(ctx context.Context, s *session) error {
 		return fmt.Errorf("failed to list service grants: %w", err)
 	}
 
-	if flag.GetBool(ctx, "json") {
+	if jsonOutput(ctx) {
 		return writeJSON(ios.Out, struct {
 			Grants []json.RawMessage `json:"grants"`
 		}{grants})
@@ -357,7 +357,7 @@ func printGrant(ctx context.Context, raw json.RawMessage, done string) error {
 	ios := iostreams.FromContext(ctx)
 	colorize := ios.ColorScheme()
 
-	if flag.GetBool(ctx, "json") {
+	if jsonOutput(ctx) {
 		return writeJSON(ios.Out, raw)
 	}
 

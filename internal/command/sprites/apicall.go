@@ -34,6 +34,7 @@ func (s *session) apiCall(ctx context.Context, method, path string, body any) (*
 	}
 
 	req.Header.Set("Authorization", "Bearer "+s.Token)
+	req.Header.Set("User-Agent", userAgent())
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

@@ -296,8 +296,10 @@ func newSession(ctx context.Context) (*session, error) {
 }
 
 // resolveOrg picks the organization: the --org flag or FLY_ORG, then the
-// .sprite file, then the saved default, then a prompt. None of that applies
-// with a token from the environment.
+// .sprite file, then the saved default, then a prompt. As with fly.toml, a
+// .sprite file that supplies the sprite also supplies its organization ahead
+// of FLY_ORG, which is often exported for other fly commands; see
+// spriteFileOrg. None of that applies with a token from the environment.
 func resolveOrg(ctx context.Context) (string, error) {
 	// A token from the environment works in its own organization whatever
 	// else names one, so no other organization is reported or recorded.
@@ -312,13 +314,20 @@ func resolveOrg(ctx context.Context) (string, error) {
 		return "", nil
 	}
 
+	sf, _, err := readSpriteFile(state.WorkingDirectory(ctx))
+	if err != nil {
+		return "", err
+	}
+
+	if org := spriteFileOrg(ctx, sf); org != "" {
+		return org, nil
+	}
+
 	if slug := flag.GetOrg(ctx); slug != "" {
 		return canonicalOrg(ctx, slug)
 	}
 
-	if sf, _, err := readSpriteFile(state.WorkingDirectory(ctx)); err != nil {
-		return "", err
-	} else if sf != nil && sf.Organization != "" {
+	if sf != nil && sf.Organization != "" {
 		return sf.Organization, nil
 	}
 
@@ -757,7 +766,12 @@ type sessionTransport struct {
 func (t *sessionTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	if req.Context().Done() == nil {
 		req = req.Clone(t.ctx)
+	} else {
+		req = req.Clone(req.Context())
 	}
+
+	// The SDK's REST calls send Go's default User-Agent; name flyctl instead.
+	req.Header.Set("User-Agent", userAgent())
 
 	resp, err := t.base.RoundTrip(req)
 	if err != nil {
@@ -897,7 +911,12 @@ func (s *session) namedSprite(ctx context.Context, arg string) (string, error) {
 	}
 
 	// A .sprite file names a sprite in one organization. It does not apply
-	// when the command targets a different one.
+	// when the command targets a different one, which only --org can make
+	// it do; say so rather than that no sprite was named.
+	if err := spriteFileOrgConflict(ctx, sf, s.Org); err != nil {
+		return "", err
+	}
+
 	if sf != nil && sf.Sprite != "" && (sf.Organization == "" || s.Org == "" || sf.Organization == s.Org) {
 		if s.Org == "" && sf.Organization != "" {
 			if err := s.checkTokenOrg(ctx, sf); err != nil {
@@ -1020,6 +1039,7 @@ func (s *session) request(ctx context.Context, method, path string) (*http.Respo
 		return nil, err
 	}
 	req.Header.Set("Authorization", "Bearer "+s.Token)
+	req.Header.Set("User-Agent", userAgent())
 
 	return http.DefaultClient.Do(req)
 }

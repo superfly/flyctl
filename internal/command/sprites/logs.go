@@ -98,7 +98,7 @@ func streamLogs(ctx context.Context, s *session, path string, query url.Values) 
 
 	var (
 		follow  = !flag.GetBool(ctx, "no-tail")
-		jsonOut = flag.GetBool(ctx, "json")
+		jsonOut = jsonOutput(ctx)
 
 		// last is the time of the newest line printed. A reconnected
 		// stream starts with recent lines again; those up to last were

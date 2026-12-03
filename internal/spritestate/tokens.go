@@ -18,6 +18,7 @@ import (
 	"github.com/hashicorp/go-cleanhttp"
 	"github.com/superfly/fly-go/tokens"
 
+	"github.com/superfly/flyctl/internal/buildinfo"
 	"github.com/superfly/flyctl/internal/config"
 )
 
@@ -52,6 +53,7 @@ func tokenRequest(ctx context.Context, method, apiURL, org, flyMacaroon string, 
 
 	req.Header.Set("Authorization", "FlyV1 "+flyMacaroon)
 	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", buildinfo.UserAgent())
 
 	return tokenClient().Do(req)
 }
