@@ -49,6 +49,10 @@ func LoadConfig(path string) (cfg *Config, err error) {
 		return nil, err
 	}
 
+	// Keep whitespace-only values so app selection can distinguish them from a missing name.
+	if name := strings.TrimSpace(cfg.AppName); name != "" {
+		cfg.AppName = name
+	}
 	cfg.configFilePath = path
 	// cfg.WriteToFile("patched-fly.toml")
 	return cfg, nil
