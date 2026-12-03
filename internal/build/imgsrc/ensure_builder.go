@@ -222,22 +222,20 @@ const (
 // validateBuilder returns a machine if it is available for building images.
 func (p *Provisioner) validateBuilder(ctx context.Context, app *flaps.App) (*fly.Machine, error) {
 	machine, err := p.validateBuilderMachine(ctx, app)
-	if err != nil {
+	if err != nil && !errors.Is(err, BuilderMachineNotStarted) {
 		// validateBuilderMachine returns a machine even if there is an error.
 		return machine, err
 	}
 
-	// Don't run extra checks for non-Buildkit cases.
-	if !p.UseBuildkit() {
-		return machine, nil
+	if isBuildkitMachine(machine) != p.UseBuildkit() {
+		return nil, ShouldReplaceBuilderMachine
 	}
 
-	// If not, make sure the machine is configured for Buildkit.
-	if len(machine.Config.Services) == 1 && machine.Config.Services[0].InternalPort == buildkitGRPCPort {
-		return machine, nil
-	}
+	return machine, err
+}
 
-	return nil, ShouldReplaceBuilderMachine
+func isBuildkitMachine(machine *fly.Machine) bool {
+	return machine.Config != nil && len(machine.Config.Services) == 1 && machine.Config.Services[0].InternalPort == buildkitGRPCPort
 }
 
 func (p *Provisioner) validateBuilderMachine(ctx context.Context, app *flaps.App) (*fly.Machine, error) {
