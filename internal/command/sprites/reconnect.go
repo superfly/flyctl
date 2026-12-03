@@ -270,7 +270,6 @@ func (r *reattacher) run(cause error) (*connection, reattachOutcome, error) {
 		delay      = reconnectInitialDelay
 		useOffset  = r.offsetKnown
 		notified   bool
-		lastErr    = cause
 		skippedGap bool
 	)
 
@@ -329,7 +328,6 @@ func (r *reattacher) run(cause error) (*connection, reattachOutcome, error) {
 		}
 
 		conn.release()
-		lastErr = err
 
 		// The sprite keeps a bounded amount of output. If what was missed no
 		// longer fits, carry on from what it still has.
@@ -345,7 +343,7 @@ func (r *reattacher) run(cause error) (*connection, reattachOutcome, error) {
 		}
 
 		if time.Now().Add(delay).After(deadline) {
-			return nil, reattachFailed, fmt.Errorf("could not reconnect to session %s within %s: %w", r.id, reconnectWindow, lastErr)
+			return nil, reattachFailed, fmt.Errorf("could not reconnect to session %s within %s: %w", r.id, reconnectWindow, err)
 		}
 
 		if !notified {

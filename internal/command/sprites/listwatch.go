@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"slices"
 	"strconv"
@@ -71,6 +72,20 @@ func watchList(ctx context.Context, s *session, prefix string) error {
 	}
 }
 
+// forwardEvents reads the change feed from body into events until it ends or
+// ctx is done, then sends why it stopped to readErr and closes events.
+func forwardEvents(ctx context.Context, body io.Reader, events chan<- *apiEvent, readErr chan<- error) {
+	readErr <- readEvents(body, func(ev *apiEvent) error {
+		select {
+		case events <- ev:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	})
+	close(events)
+}
+
 // followList opens the change feed, lists the sprites, and redraws the list
 // as changes arrive, until the feed ends. It returns nil when the feed ends
 // normally or breaks, to be opened again.
@@ -91,17 +106,7 @@ func followList(ctx context.Context, s *session, prefix string) error {
 	events := make(chan *apiEvent, 64)
 	readErr := make(chan error, 1)
 
-	go func() {
-		readErr <- readEvents(resp.Body, func(ev *apiEvent) error {
-			select {
-			case events <- ev:
-				return nil
-			case <-ctx.Done():
-				return ctx.Err()
-			}
-		})
-		close(events)
-	}()
+	go forwardEvents(ctx, resp.Body, events, readErr)
 
 	// List only once the feed is following, so no change falls between the
 	// listing and the feed. Changes that arrive meanwhile wait in events.

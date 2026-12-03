@@ -69,7 +69,7 @@ func (f *fakeSpritesTokens) serve(w http.ResponseWriter, r *http.Request) {
 	case "POST /v1/organizations/my-org/tokens":
 		require.True(f.t, strings.HasPrefix(auth, "FlyV1 fm2_"), auth)
 		w.WriteHeader(http.StatusCreated)
-		json.NewEncoder(w).Encode(map[string]string{"token": f.mintToken}) //nolint:errcheck
+		require.NoError(f.t, json.NewEncoder(w).Encode(map[string]string{"token": f.mintToken}))
 	case "DELETE /v1/organizations/my-org/tokens":
 		require.True(f.t, strings.HasPrefix(auth, "FlyV1 fm2_"), auth)
 		w.WriteHeader(http.StatusNoContent)
@@ -77,10 +77,10 @@ func (f *fakeSpritesTokens) serve(w http.ResponseWriter, r *http.Request) {
 		require.True(f.t, strings.HasPrefix(auth, "Bearer fm2_"), auth)
 		if f.attenuateStatus != 0 {
 			w.WriteHeader(f.attenuateStatus)
-			json.NewEncoder(w).Encode(map[string]string{"error": `unknown sprite "nope"`}) //nolint:errcheck
+			require.NoError(f.t, json.NewEncoder(w).Encode(map[string]string{"error": `unknown sprite "nope"`}))
 			return
 		}
-		json.NewEncoder(w).Encode(map[string]string{"token": narrowedSpritesToken}) //nolint:errcheck
+		require.NoError(f.t, json.NewEncoder(w).Encode(map[string]string{"token": narrowedSpritesToken}))
 	case "GET /v1/tokens/self":
 		require.Equal(f.t, "Bearer "+narrowedSpritesToken, auth)
 		w.Write([]byte(`{"id":"abc","format":"macaroon","expires_at":"2030-01-02T03:04:05Z",` + //nolint:errcheck

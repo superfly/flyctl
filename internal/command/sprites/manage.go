@@ -792,10 +792,10 @@ func serviceURLAuth(public, private []string) (map[string]any, error) {
 		for _, name := range set.names {
 			name = strings.TrimSpace(name)
 
-			switch {
-			case name == "":
+			switch name {
+			case "":
 				return nil, errors.New("invalid --public-service or --private-service: the service name is empty")
-			case name == "http":
+			case "http":
 				return nil, errors.New(`the "http" service's URL is the sprite's: set it with --url-auth`)
 			}
 

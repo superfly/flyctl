@@ -37,10 +37,13 @@ func TestAPICallTimesOutWaitingForAReplyButStreamsDoNot(t *testing.T) {
 		writeJSONResponse(w, map[string]any{"ok": true})
 	})
 
-	_, err := testSession(api).apiCall(context.Background(), http.MethodGet, "/v1/sprites/dev", nil)
+	resp, err := testSession(api).apiCall(context.Background(), http.MethodGet, "/v1/sprites/dev", nil)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
 	require.ErrorContains(t, err, "timeout awaiting response headers")
 
-	resp, err := testSession(api).apiStream(context.Background(), http.MethodGet, "/v1/sprites/dev/logs", nil)
+	resp, err = testSession(api).apiStream(context.Background(), http.MethodGet, "/v1/sprites/dev/logs", nil)
 	require.NoError(t, err)
 	require.NoError(t, resp.Body.Close())
 }
