@@ -14,6 +14,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -123,6 +124,14 @@ allocated; press Ctrl+\ to detach and leave the command running, then use
 
 Ports the command opens are forwarded to the same port on localhost while it
 runs, unless --no-port-forward is passed.
+
+If the connection drops after the command starts, it is reattached for up to
+a minute and its output resumes where it left off. That is not done while
+stdin is forwarded from a pipe or file, since input sent around the drop may
+have been lost; 'fly sprites sessions attach' reconnects to watch its output.
+
+In a TTY session, a program in the sprite can open an http or https URL in
+your local browser, as the sprite's xdg-open does.
 `
 	)
 
@@ -397,6 +406,10 @@ type remoteOptions struct {
 
 // runRemote runs a command in a sprite, wiring it to the local terminal, and
 // returns an ExitCodeError carrying its exit status when that is not zero.
+//
+// If the connection drops once the session has started, it reattaches to the
+// session and carries on from the last output received, unless input was
+// being forwarded from a pipe or file, which could be lost or repeated.
 func runRemote(ctx context.Context, sprite *sprites.Sprite, opts remoteOptions) error {
 	io := iostreams.FromContext(ctx)
 
@@ -436,6 +449,18 @@ func runRemote(ctx context.Context, sprite *sprites.Sprite, opts remoteOptions) 
 	// restore puts the local terminal back once it has been made raw.
 	restore := func() {}
 
+	// raw is set while the terminal is raw, when lines need a carriage
+	// return too.
+	var raw atomic.Bool
+
+	notify := func(msg string) {
+		if raw.Load() {
+			fmt.Fprint(io.ErrOut, "\r\n"+msg+"\r\n")
+		} else {
+			fmt.Fprintln(io.ErrOut, msg)
+		}
+	}
+
 	detach := func() error {
 		// Dropping the connection leaves the session running on the sprite.
 		cancel()
@@ -451,7 +476,7 @@ func runRemote(ctx context.Context, sprite *sprites.Sprite, opts remoteOptions) 
 	}
 
 	// What the server says about the session, for signaling it without the
-	// WebSocket.
+	// WebSocket and for reattaching to it.
 	session := &sessionInfo{id: opts.sessionID}
 
 	env := opts.env
@@ -459,14 +484,60 @@ func runRemote(ctx context.Context, sprite *sprites.Sprite, opts remoteOptions) 
 		env = withTerminalEnv(env)
 	}
 
-	// build makes a fresh command, since one that failed to start cannot be
-	// started again.
-	build := func() (*sprites.Cmd, func()) {
+	// Output is counted, so that a reattach can ask for what follows it. A
+	// new command's output is counted from its start, and so is a replayed
+	// session's. A TTY session attached to without an offset is shown its
+	// recent screen, from an offset that is not known.
+	cursor := &outputCursor{}
+	stdout, stderr := cursor.writer(io.Out), cursor.writer(io.ErrOut)
+	offsetKnown := opts.sessionID == "" || opts.replay
+
+	var browser *browserMonitor
+	if opts.tty {
+		browser = newBrowserMonitor(notify)
+		stdout = teeWriter(browser, stdout)
+	}
+
+	// Input is what the user types, or what is piped in.
+	var input interface{ Read([]byte) (int, error) }
+
+	// Input from a pipe or a file can't be resumed: what was sent around a
+	// drop may or may not have arrived.
+	resumable := true
+
+	switch {
+	case interactive:
+		// Ctrl+\ only means "detach" when it is typed. Piped input may hold
+		// that byte as data.
+		input = &detachReader{r: tty.Input(), detached: detached}
+	case opts.tty:
+		input = os.Stdin
+		resumable = false
+	case opts.stdin != nil:
+		input = opts.stdin
+		resumable = io.IsStdinTTY()
+	}
+
+	var shared *remoteInput
+	if input != nil && resumable {
+		shared = newRemoteInput(input)
+	}
+
+	handlePorts, stopForwarding := forwardPorts(ctx, sprite, opts.portForward)
+	defer stopForwarding()
+
+	// connect makes a fresh connection, since one that failed to start
+	// cannot be started again. With id it attaches to that session, from
+	// offset when that is given, and shows notice once attached. reattach
+	// says it replaces a connection that dropped.
+	connect := func(id string, offset *int64, notice string, reattach bool) *connection {
+		connCtx, connCancel := context.WithCancel(ctx)
+
 		var cmd *sprites.Cmd
-		if opts.sessionID != "" {
-			cmd = sprite.AttachSessionContext(ctx, opts.sessionID)
+		if id != "" {
+			cmd = sprite.AttachSessionContext(connCtx, id)
 		} else {
-			cmd = sprite.CommandContext(ctx, opts.args[0], opts.args[1:]...)
+			cmd = sprite.CommandContext(connCtx, opts.args[0], opts.args[1:]...)
 			cmd.Dir = opts.dir
 		}
 
@@ -474,62 +545,96 @@ func runRemote(ctx context.Context, sprite *sprites.Sprite, opts remoteOptions) 
 			cmd.Env = env
 		}
 
-		cmd.Stdout = io.Out
-		cmd.Stderr = io.ErrOut
+		cmd.Stdout = stdout
+		cmd.Stderr = stderr
 
-		switch {
-		case opts.tty:
+		if opts.tty {
 			cmd.SetTTY(true)
 
-			// Ctrl+\ only means "detach" when it is typed. Piped input may
-			// hold that byte as data.
 			if interactive {
 				if rows, cols, ok := tty.Size(); ok {
 					_ = cmd.SetTTYSize(rows, cols)
 				}
-
-				cmd.Stdin = &detachReader{r: tty.Input(), detached: detached}
-			} else {
-				cmd.Stdin = os.Stdin
 			}
-		case opts.sessionID != "":
-			if opts.replay {
-				cmd.SetOutputOffset(0)
-			}
-
-			cmd.Stdin = opts.stdin
-		default:
-			cmd.Stdin = opts.stdin
 		}
 
-		handlePorts, stopForwarding := forwardPorts(ctx, sprite, opts.portForward)
+		if offset != nil {
+			cmd.SetOutputOffset(*offset)
+		}
+
+		endInput := func() {}
+
+		switch {
+		case shared != nil:
+			cmd.Stdin, endInput = shared.conn()
+		case input != nil:
+			cmd.Stdin = input
+		}
+
+		// A reattach without an offset is sent the session's recent screen,
+		// so start it on a clean one rather than below what is there.
+		redraw := reattach && opts.tty && offset == nil
+
+		attached := make(chan struct{})
+		var once sync.Once
+
 		cmd.TextMessageHandler = func(data []byte) {
 			session.observe(data)
+
+			if isSessionInfo(data) {
+				// This runs in the connection's read loop, so what is
+				// written here comes before the session's output.
+				once.Do(func() {
+					if redraw && raw.Load() {
+						fmt.Fprint(io.Out, "\033[2J\033[H")
+					}
+
+					if notice != "" {
+						notify(notice)
+					}
+
+					if browser != nil && offset == nil && id != "" {
+						browser.quiet(time.Second)
+					}
+
+					close(attached)
+				})
+			}
+
 			handlePorts(data)
 		}
 
-		return cmd, stopForwarding
+		return &connection{
+			cmd:      cmd,
+			attached: attached,
+			release: func() {
+				endInput()
+				connCancel()
+			},
+		}
+	}
+
+	var initialOffset *int64
+	if opts.replay {
+		initialOffset = new(int64)
 	}
 
 	// Connecting can fail briefly, for instance while a paused sprite wakes.
 	// Only failures where the command cannot have started are retried.
-	var (
-		cmd            *sprites.Cmd
-		stopForwarding func()
-	)
+	var conn *connection
 
 	for attempt, delay := 1, startRetryDelay; ; attempt, delay = attempt+1, min(delay*2, startRetryMaxDelay) {
-		cmd, stopForwarding = build()
+		conn = connect(opts.sessionID, initialOffset, "", false)
 
 		startDone := make(chan error, 1)
-		go func() { startDone <- cmd.Start() }()
+		go func() { startDone <- conn.cmd.Start() }()
 
 		var err error
 
 		select {
 		case err = <-startDone:
 		case <-quit:
-			stopForwarding()
+			conn.release()
 			return detach()
 		case <-parent.Done():
 			// Interrupted while connecting. The request may already have
@@ -543,7 +648,7 @@ func runRemote(ctx context.Context, sprite *sprites.Sprite, opts remoteOptions) 
 			}
 
 			if err != nil {
-				stopForwarding()
+				conn.release()
 				return &flyerr.ExitCodeError{Code: interruptedExitCode}
 			}
 		}
@@ -552,7 +657,7 @@ func runRemote(ctx context.Context, sprite *sprites.Sprite, opts remoteOptions) 
 			break
 		}
 
-		stopForwarding()
+		conn.release()
 
 		if attempt >= startAttempts() || !isTransient(err) {
 			return fmt.Errorf("failed to start command: %w", err)
@@ -566,17 +671,25 @@ func runRemote(ctx context.Context, sprite *sprites.Sprite, opts remoteOptions) 
 		case <-time.After(delay):
 		}
 	}
-	defer stopForwarding()
+
+	// The connection in use, which changes when the session is reattached.
+	var current atomic.Pointer[sprites.Cmd]
+	current.Store(conn.cmd)
 
 	if interactive {
 		restoreMode, err := tty.MakeRaw()
 		if err != nil {
+			conn.release()
 			return fmt.Errorf("failed to set the terminal to raw mode: %w", err)
 		}
+
+		raw.Store(true)
 
 		var once sync.Once
 		restore = func() {
 			once.Do(func() {
+				raw.Store(false)
+
 				// Only a terminal understands these; a redirected stdout
 				// would get them as stray bytes.
 				if io.IsStdoutTTY() {
@@ -591,46 +704,128 @@ func runRemote(ctx context.Context, sprite *sprites.Sprite, opts remoteOptions) 
 		// The size given before the start is not applied to the new terminal,
 		// so send it again now that the command is running.
 		if rows, cols, ok := tty.Size(); ok {
-			_ = cmd.SetTTYSize(rows, cols)
+			_ = conn.cmd.SetTTYSize(rows, cols)
 		}
 
 		stopResize := tty.WatchResize(func(rows, cols uint16) {
-			_ = cmd.SetTTYSize(rows, cols)
+			_ = current.Load().SetTTYSize(rows, cols)
 		})
 		defer stopResize()
 	}
 
-	waitDone := make(chan error, 1)
-	go func() { waitDone <- cmd.Wait() }()
+	conn.wait()
 
-	select {
-	case <-detached:
-		return detach()
-	case <-quit:
-		return detach()
-	case <-parent.Done():
-		// Interrupted locally. For a command this run started, dropping the
-		// connection would leave it running, so ask it to stop and wait for
-		// it to. A session this run only attached to is someone else's to
-		// stop: Ctrl+C there just stops watching.
-		if opts.sessionID == "" {
-			if exited, err := stopRemote(parent, io, sprite, cmd, session, waitDone); exited {
+	for {
+		select {
+		case <-detached:
+			conn.release()
+			return detach()
+		case <-quit:
+			conn.release()
+			return detach()
+		case <-parent.Done():
+			// Interrupted locally. For a command this run started, dropping the
+			// connection would leave it running, so ask it to stop and wait for
+			// it to. A session this run only attached to is someone else's to
+			// stop: Ctrl+C there just stops watching.
+			if opts.sessionID == "" {
+				if exited, err := stopRemote(parent, io, sprite, conn.cmd, session, conn.waitDone); exited {
+					conn.release()
+					cancel()
+					restore()
+
+					return remoteResult(err)
+				}
+			}
+
+			conn.release()
+			cancel()
+			restore()
+
+			return &flyerr.ExitCodeError{Code: interruptedExitCode}
+		case err := <-conn.waitDone:
+			conn.release()
+
+			id := session.get()
+			if id == "" || !isConnectionDrop(err) || ctx.Err() != nil {
+				restore()
+				return remoteResult(err)
+			}
+
+			if !resumable {
+				restore()
+				return stdinForwardedError(sprite, id, err)
+			}
+
+			r := &reattacher{
+				id: id,
+				connect: func(offset *int64, notice string) *connection {
+					return connect(id, offset, notice, true)
+				},
+				offset:      cursor.offset,
+				offsetKnown: offsetKnown,
+				notify:      notify,
+				detached:    detached,
+				quit:        quit,
+				interrupt:   parent.Done(),
+			}
+
+			next, outcome, rerr := r.run(err)
+
+			switch outcome {
+			case reattached:
+				conn = next
+				current.Store(conn.cmd)
+
+				// The sprite does not apply the size given when attaching.
+				if interactive {
+					if rows, cols, ok := tty.Size(); ok {
+						_ = conn.cmd.SetTTYSize(rows, cols)
+					}
+				}
+			case reattachDetached:
+				return detach()
+			case reattachInterrupted:
 				cancel()
 				restore()
 
-				return remoteResult(err)
+				// A command this run started is not left running unattended.
+				if opts.sessionID == "" {
+					interruptSession(parent, io, sprite, id)
+				}
+
+				return &flyerr.ExitCodeError{Code: interruptedExitCode}
+			default:
+				restore()
+				return flyerr.WithSuggestion(rerr, reattachSuggestion(sprite, id))
 			}
 		}
-
-		cancel()
-		restore()
-
-		return &flyerr.ExitCodeError{Code: interruptedExitCode}
-	case err := <-waitDone:
-		restore()
-
-		return remoteResult(err)
 	}
+}
+
+// interruptSession relays a local interrupt to a session by ID, for when
+// there is no connection to send it on.
+func interruptSession(parent context.Context, io *iostreams.IOStreams, sprite *sprites.Sprite, id string) {
+	name := remoteSignalName(context.Cause(parent))
+
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	if err := sprite.SignalSession(ctx, id, name); err != nil {
+		fmt.Fprintf(io.ErrOut, "Could not relay the interrupt to session %s: %v\n", id, err)
+		return
+	}
+
+	fmt.Fprintf(io.ErrOut, "Sent %s to session %s.\n", name, id)
+}
+
+// isSessionInfo reports whether a text message is the server's session_info.
+func isSessionInfo(data []byte) bool {
+	var msg struct {
+		Type string `json:"type"`
+	}
+
+	return json.Unmarshal(data, &msg) == nil && msg.Type == "session_info"
 }
 
 // remoteResult turns what waiting for a remote command returned into this
