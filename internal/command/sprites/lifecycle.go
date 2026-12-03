@@ -128,8 +128,13 @@ func runStop(ctx context.Context, s *session) error {
 		force   = flag.GetBool(ctx, "force")
 	)
 
-	if cold && suspend {
+	switch {
+	case cold && suspend:
 		return errors.New("--cold and --suspend cannot be combined")
+	case suspend && force:
+		// The API turns a forced suspend into a cold stop, losing the
+		// memory --suspend is meant to keep.
+		return errors.New("--suspend and --force cannot be combined: a forced stop discards memory; use --cold --force")
 	}
 
 	wakeAfter, err := wakeAfterMS(ctx)
@@ -379,9 +384,9 @@ func readLifecycle(out io.Writer, body io.Reader, done []string) (*lifecycleEven
 func lifecycleSummary(op lifecycleOp, result *lifecycleEvent) string {
 	switch {
 	case op.path == "start" && result.From != "" && result.Reason != "":
-		return fmt.Sprintf("Sprite %s is running (booted from %s: its memory could not be restored, %s)", op.name, result.From, result.Reason)
+		return fmt.Sprintf("Sprite %s is running (booted from %s: its memory could not be restored, %s)", op.name, strings.ReplaceAll(result.From, "_", " "), result.Reason)
 	case op.path == "start" && result.From != "":
-		return fmt.Sprintf("Sprite %s is running (from %s)", op.name, result.From)
+		return fmt.Sprintf("Sprite %s is running (from %s)", op.name, strings.ReplaceAll(result.From, "_", " "))
 	case op.path == "start":
 		return fmt.Sprintf("Sprite %s is running", op.name)
 	case result.Reason != "" && result.Status != "":
@@ -412,6 +417,7 @@ as usual. Stopping the sprite also ends it.
   fly sprites keep-awake --release`
 
 	flag.Add(cmd,
+		flag.Yes(),
 		flag.JSONOutput(),
 		flag.Duration{
 			Name:        "for",

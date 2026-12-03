@@ -85,6 +85,7 @@ func TestStopValidation(t *testing.T) {
 		want string
 	}{
 		{[]string{"--cold", "--suspend"}, "cannot be combined"},
+		{[]string{"--suspend", "--force", "--yes"}, "use --cold --force"},
 		{[]string{"--wake-after=-1m"}, "must be positive"},
 	} {
 		e := newEnv(t, newStop(), append([]string{"dev"}, tc.args...)...)
@@ -127,7 +128,7 @@ func TestLifecycleStreamErrors(t *testing.T) {
 		want  string
 	}{
 		{[]string{`{"type":"error","error":{"code":"already_running","message":"the sprite is already running"}}`}, "failed to start sprite dev: the sprite is already running (already_running)"},
-		{[]string{`{"type":"sprite_status","status":"booting"}`}, "ended the stream without a result"},
+		{[]string{`{"type":"sprite_status","status":"booting"}`}, "failed to start sprite dev: the Sprites API ended the stream without a result"},
 	} {
 		api := newFakeAPI(t, withBackend("sprites_2", func(w http.ResponseWriter, r *http.Request) {
 			ndjsonReply(w, tc.lines...)

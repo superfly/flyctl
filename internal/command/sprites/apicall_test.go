@@ -33,7 +33,10 @@ func TestAPICallReadsNestedErrors(t *testing.T) {
 		writeJSONResponse(w, map[string]any{"error": map[string]any{"code": "invalid_keep_awake_duration", "message": "at most an hour"}})
 	})
 
-	_, err := testSession(api).apiCall(context.Background(), http.MethodPost, "/v1/sprites/dev/keep-awake", map[string]any{"duration_ms": 1})
+	resp, err := testSession(api).apiCall(context.Background(), http.MethodPost, "/v1/sprites/dev/keep-awake", map[string]any{"duration_ms": 1})
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
 
 	var apiErr *sprites.APIError
 	require.True(t, errors.As(err, &apiErr), "got %v", err)
@@ -50,7 +53,10 @@ func TestAPICallReadsFlatErrors(t *testing.T) {
 		writeJSONResponse(w, map[string]any{"error": "sprite not found"})
 	})
 
-	_, err := testSession(api).apiCall(context.Background(), http.MethodGet, "/v1/sprites/gone", nil)
+	resp, err := testSession(api).apiCall(context.Background(), http.MethodGet, "/v1/sprites/gone", nil)
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
 	require.ErrorContains(t, err, "sprite not found")
 	assert.Equal(t, []string{""}, api.bodies, "a request without a body sends none")
 }

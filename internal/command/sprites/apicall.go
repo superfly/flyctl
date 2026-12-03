@@ -51,6 +51,17 @@ func (s *session) apiCall(ctx context.Context, method, path string, body any) (*
 	return resp, nil
 }
 
+// getJSON reads the JSON reply to a GET request for path into v.
+func (s *session) getJSON(ctx context.Context, path string, v any) error {
+	resp, err := s.apiCall(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close() //nolint:errcheck
+
+	return json.NewDecoder(resp.Body).Decode(v)
+}
+
 // apiError describes a failed response. Newer endpoints nest the code and
 // message under "error", which the SDK's parser does not read, so try that
 // shape first and fall back to responseError.
@@ -94,16 +105,10 @@ func spritePath(name, path string) string {
 // a request for an operation a Sprites 1 sprite lacks would wake it before
 // failing. A sprite the API does not say a backend for is let through.
 func (s *session) requireSprites2(ctx context.Context, name, what string) error {
-	resp, err := s.apiCall(ctx, http.MethodGet, spritePath(name, ""), nil)
-	if err != nil {
-		return fmt.Errorf("failed to look up sprite %s: %w", name, err)
-	}
-	defer resp.Body.Close() //nolint:errcheck
-
 	var info struct {
 		Backend string `json:"backend"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&info); err != nil {
+	if err := s.getJSON(ctx, spritePath(name, ""), &info); err != nil {
 		return fmt.Errorf("failed to look up sprite %s: %w", name, err)
 	}
 
