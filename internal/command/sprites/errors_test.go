@@ -396,6 +396,9 @@ func TestResolveOrgMissingSpriteByCommand(t *testing.T) {
 		{"destroy", newDestroy(), []string{"dev"}, false, ""},
 		{"file pull inline", newFilePull(), []string{"dev:/etc/hosts", "."}, false, ""},
 		{"file pull", newFilePull(), []string{"/etc/hosts", "."}, true, "<sprite>:<path>"},
+		// A lone service name isn't a sprite; a sprite before it is.
+		{"services status", newServicesStatus(), []string{"web"}, true, "fly sprites use"},
+		{"services status named", newServicesStatus(), []string{"dev", "web"}, false, ""},
 		// create needs a name, and can't 'use' a sprite that doesn't exist.
 		{"create", newCreate(), nil, true, "fly sprites create <name> --org <org>"},
 		{"create named", newCreate(), []string{"dev"}, false, ""},

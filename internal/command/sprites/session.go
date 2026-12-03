@@ -793,6 +793,9 @@ const (
 	spriteArgsPath = "path"
 	// spriteArgsOptional: the command works without a sprite.
 	spriteArgsOptional = "optional"
+	// spriteArgsBeforeLast: with two arguments, the first is the sprite's
+	// name; a lone argument names something in it, such as a service.
+	spriteArgsBeforeLast = "before-last"
 )
 
 func setSpriteArgs(cmd *cobra.Command, mode string) {
@@ -847,6 +850,8 @@ func missingSpriteHint(ctx context.Context) (string, bool) {
 		return "", false
 	case spriteArgsName:
 		return missingSpriteAdvice, len(args) == 0
+	case spriteArgsBeforeLast:
+		return missingSpriteAdvice, len(args) < 2
 	case spriteArgsNew:
 		return "Pass the new sprite's name and --org: 'fly sprites create <name> --org <org>'.", len(args) == 0
 	case spriteArgsPath:
