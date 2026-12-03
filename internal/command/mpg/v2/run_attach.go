@@ -6,16 +6,24 @@ import (
 	"fmt"
 	"github.com/superfly/flyctl/internal/tracing"
 	"net/url"
+	"slices"
+	"strings"
 
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/appsecrets"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/prompt"
 	mpgv2 "github.com/superfly/flyctl/internal/uiex/mpg/v2"
 	"github.com/superfly/flyctl/iostreams"
 )
+
+// attachUserRoleOptions are the roles attach offers for a new user. custom
+// is left out: a new custom user can't read anything, so its DATABASE_URL
+// would be of no use.
+var attachUserRoleOptions = builtInUserRoles
 
 // RunAttach attaches a managed Postgres cluster to an app.
 func RunAttach(ctx context.Context, clusterID string) error {
@@ -29,7 +37,19 @@ func RunAttach(ctx context.Context, clusterID string) error {
 
 	// Username selection: flag > prompt (if interactive) > empty (use default credentials)
 	username := flag.GetString(ctx, "username")
-	if username == "" && io.IsInteractive() {
+	// limitedUser is set when the chosen user is limited to some databases.
+	// Only a users list that reports databases_limited true marks a user as
+	// limited. A list from an API without database limits, such as the
+	// postgresv2 fallback on older deployments, leaves the field out, so it
+	// decodes to false and no user is checked.
+	var limitedUser *mpgv2.User
+	if username != "" {
+		found, err := findLimitedUser(ctx, clusterID, username)
+		if err != nil {
+			return err
+		}
+		limitedUser = found
+	} else if io.IsInteractive() {
 		// Prompt for user selection
 		users, err := listUsers(ctx, clusterID)
 		if err != nil {
@@ -38,7 +58,7 @@ func RunAttach(ctx context.Context, clusterID string) error {
 
 		var userOptions []string
 		for _, user := range users {
-			userOptions = append(userOptions, fmt.Sprintf("%s [%s]", user.Name, user.Role))
+			userOptions = append(userOptions, fmt.Sprintf("%s [%s]", user.Name, userRoleLabel(user.Role)))
 		}
 		// Add option to create new user
 		userOptions = append(userOptions, "Create new user...")
@@ -62,7 +82,7 @@ func RunAttach(ctx context.Context, clusterID string) error {
 
 			// Prompt for role selection
 			var roleIndex int
-			roleOptions := managedPostgresUserRoleOptions
+			roleOptions := attachUserRoleOptions
 			err = prompt.Select(ctx, &roleIndex, "Select user role:", "", roleOptions...)
 			if err != nil {
 				return err
@@ -80,6 +100,9 @@ func RunAttach(ctx context.Context, clusterID string) error {
 			username = user.Name
 		} else if len(users) > 0 {
 			username = users[userIndex].Name
+			if users[userIndex].DatabasesLimited {
+				limitedUser = &users[userIndex]
+			}
 		}
 		// If no users found and create wasn't selected, username remains empty
 		// and will use default credentials.
@@ -87,19 +110,17 @@ func RunAttach(ctx context.Context, clusterID string) error {
 
 	// Database selection priority: flag > prompt result (if interactive) > empty (use default credentials from cluster).
 	db := flag.GetString(ctx, "database")
+	if limitedUser != nil && len(limitedUser.Databases) == 0 {
+		return noDatabasesError(limitedUser)
+	}
 	if db == "" && io.IsInteractive() {
-		// Prompt for database selection
-		databases, err := listDatabasesPublicFirst(ctx, flapsClient, legacyClient, clusterID)
+		dbOptions, canCreate, err := attachDatabaseChoices(ctx, flapsClient, legacyClient, clusterID, limitedUser)
 		if err != nil {
-			return fmt.Errorf("failed to list databases: %w", err)
+			return err
 		}
-
-		var dbOptions []string
-		for _, database := range databases {
-			dbOptions = append(dbOptions, database.Name)
+		if canCreate {
+			dbOptions = append(dbOptions, "Create new database...")
 		}
-		// Add option to create new database
-		dbOptions = append(dbOptions, "Create new database...")
 
 		var dbIndex int
 		err = prompt.Select(ctx, &dbIndex, "Select database:", "", dbOptions...)
@@ -107,7 +128,7 @@ func RunAttach(ctx context.Context, clusterID string) error {
 			return err
 		}
 
-		if dbIndex == len(dbOptions)-1 {
+		if canCreate && dbIndex == len(dbOptions)-1 {
 			// Create new database option selected
 			var dbName string
 			err = prompt.String(ctx, &dbName, "Enter database name:", "", true)
@@ -127,8 +148,8 @@ func RunAttach(ctx context.Context, clusterID string) error {
 
 			fmt.Fprintf(io.Out, "Database created successfully!\n")
 			db = dbName
-		} else if len(databases) > 0 {
-			db = databases[dbIndex].Name
+		} else {
+			db = dbOptions[dbIndex]
 		}
 	}
 
@@ -158,10 +179,24 @@ func RunAttach(ctx context.Context, clusterID string) error {
 	} else {
 		user = clusterResp.Credentials.User
 		password = clusterResp.Credentials.Password
+		// The default user can be made custom and limited to some
+		// databases too, so it gets the same checks as -u.
+		if limitedUser, err = findLimitedUser(ctx, clusterID, user); err != nil {
+			return err
+		}
+		if limitedUser != nil && len(limitedUser.Databases) == 0 {
+			return noDatabasesError(limitedUser)
+		}
 	}
 
 	if db == "" {
 		db = clusterResp.Credentials.DBName
+	}
+	if limitedUser != nil && !slices.Contains(limitedUser.Databases, db) {
+		return flyerr.WithSuggestion(
+			fmt.Errorf("user %s can't connect to database %s; it is limited to %s", limitedUser.Name, db, strings.Join(limitedUser.Databases, ", ")),
+			"Pick one of those with --database, or change its databases with fly mpg users set-databases.",
+		)
 	}
 	connectionUri, err = buildConnectionUri(baseUri, user, password, db)
 	if err != nil {
@@ -209,6 +244,50 @@ func RunAttach(ctx context.Context, clusterID string) error {
 	fmt.Fprintf(io.Out, "The following secret was added to %s:\n  %s=%s\n", appName, variableName, connectionUri)
 
 	return nil
+}
+
+// findLimitedUser returns the user called name when the users list limits
+// it to some databases, and nil when the list doesn't limit it or doesn't
+// have it.
+func findLimitedUser(ctx context.Context, clusterID, name string) (*mpgv2.User, error) {
+	// Fail closed: without the list, attach can't tell whether the URL
+	// would connect.
+	users, err := listUsers(ctx, clusterID)
+	if err != nil {
+		return nil, fmt.Errorf("couldn't check %s's database limits: %w", name, err)
+	}
+	if i := slices.IndexFunc(users, func(user mpgv2.User) bool { return user.Name == name }); i >= 0 && users[i].DatabasesLimited {
+		return &users[i], nil
+	}
+
+	return nil, nil
+}
+
+// attachDatabaseChoices returns the databases attach offers for user, nil
+// for a new user, and whether it also offers to create one. A user limited to
+// some databases gets only those, since a new database would be out of its
+// reach. Any other user gets every database in the cluster, including one
+// whose access comes from SQL grants and so is unknown.
+func attachDatabaseChoices(ctx context.Context, flapsClient flapsutil.FlapsClient, legacyClient mpgv2.ClientV2, clusterID string, user *mpgv2.User) ([]string, bool, error) {
+	if user != nil && user.DatabasesLimited {
+		return slices.Clone(user.Databases), false, nil
+	}
+
+	databases, err := listDatabasesPublicFirst(ctx, flapsClient, legacyClient, clusterID)
+	if err != nil {
+		return nil, false, fmt.Errorf("failed to list databases: %w", err)
+	}
+	names := make([]string, 0, len(databases))
+	for _, database := range databases {
+		names = append(names, database.Name)
+	}
+
+	return names, true, nil
+}
+
+// noDatabasesError is the error for a user limited to no database at all.
+func noDatabasesError(user *mpgv2.User) error {
+	return fmt.Errorf("user %s can't connect to any database; give it some with fly mpg users set-databases", user.Name)
 }
 
 // createUserPublicFirst tries the public Machines API for user creation and

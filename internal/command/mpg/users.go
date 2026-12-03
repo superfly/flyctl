@@ -2,9 +2,11 @@ package mpg
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	"github.com/spf13/cobra"
+	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/command"
 	cmdv1 "github.com/superfly/flyctl/internal/command/mpg/v1"
 	cmdv2 "github.com/superfly/flyctl/internal/command/mpg/v2"
@@ -18,8 +20,8 @@ func newUsers() *cobra.Command {
 	const (
 		short = "Manage users in a Managed Postgres cluster"
 		long  = `List, create and delete database users in a Managed Postgres cluster,
-change their roles, and rotate their passwords. Each user has one role:
-schema_admin, writer or reader.`
+change their roles, limit custom users to some databases, and rotate their
+passwords. Each user has one role: schema_admin, writer, reader or custom.`
 	)
 
 	cmd := command.New("users", short, long, nil)
@@ -29,6 +31,7 @@ schema_admin, writer or reader.`
 		newUsersList(),
 		newUsersCreate(),
 		newUsersSetRole(),
+		newUsersSetDatabases(),
 		newUsersDelete(),
 		newUsersRotatePassword(),
 	)
@@ -39,11 +42,13 @@ schema_admin, writer or reader.`
 func newUsersList() *cobra.Command {
 	const (
 		long = `List the database users in a Managed Postgres cluster with each user's
-role.
+role. ROLE is - for users without a built-in role. Their access comes from
+SQL grants, so DATABASES shows unknown, and in --json output
+databases_limited means nothing when role is empty.
 
 With no cluster ID, you pick an organization (unless FLY_ORG is set) and a
-cluster from lists in a terminal; without a terminal, the cluster ID is
-required.`
+cluster from lists in a terminal; without a terminal, or with --json, the
+cluster ID is required.`
 		short = "List users in a Managed Postgres cluster"
 		usage = "list <CLUSTER_ID>"
 	)
@@ -63,6 +68,9 @@ required.`
 
 func runUsersList(ctx context.Context) error {
 	clusterID := flag.FirstArg(ctx)
+	if config.FromContext(ctx).JSONOutput && clusterID == "" {
+		return prompt.NonInteractiveError("CLUSTER_ID must be specified when using --json")
+	}
 	cluster, _, err := ClusterFromArgOrSelect(ctx, clusterID, "")
 	if err != nil {
 		return err
@@ -78,8 +86,14 @@ func runUsersList(ctx context.Context) error {
 func newUsersCreate() *cobra.Command {
 	const (
 		long = `Create a database user in a Managed Postgres cluster with a role of
-schema_admin, writer or reader. Pass --username and --role, or enter them
-when asked in a terminal; without a terminal, both are required.
+schema_admin, writer, reader or custom. Pass --username and --role, or enter
+them when asked in a terminal; without a terminal, --username is required,
+and so is --role unless you pass --database.
+
+schema_admin, writer and reader reach every database. custom users get no
+access until an admin user grants it with SQL; only they can be limited to
+some databases with --database, so --database without --role means
+--role custom.
 
 With no cluster ID, you pick an organization (unless FLY_ORG is set) and a
 cluster from lists in a terminal; without a terminal, the cluster ID is
@@ -107,7 +121,12 @@ To give an app a connection string for the new user, use
 		flag.String{
 			Name:        "role",
 			Shorthand:   "r",
-			Description: "The role of the user (schema_admin, writer, or reader)",
+			Description: "The role of the user (schema_admin, writer, reader, or custom)",
+		},
+		flag.StringArray{
+			Name:        "database",
+			Shorthand:   "d",
+			Description: "Limit a custom user to this database; repeat for more (default: every database, including new ones)",
 		},
 	)
 
@@ -115,6 +134,12 @@ To give an app a connection string for the new user, use
 }
 
 func runUsersCreate(ctx context.Context) error {
+	// Refused before any lookup or prompt: no answer can make it valid.
+	role := flag.GetString(ctx, "role")
+	if len(flag.GetStringArray(ctx, "database")) > 0 && role != "" && role != string(flaps.ManagedPostgresUserRoleCustom) {
+		return errors.New("--database needs --role custom: only custom users can be limited to databases")
+	}
+
 	clusterID := flag.FirstArg(ctx)
 	cluster, _, err := ClusterFromArgOrSelect(ctx, clusterID, "")
 	if err != nil {
@@ -122,8 +147,11 @@ func runUsersCreate(ctx context.Context) error {
 	}
 
 	if cluster.Version == mpg.VersionV1 {
-		return cmdv1.RunUsersCreate(ctx, cluster.Id)
+		if len(flag.GetStringArray(ctx, "database")) > 0 {
+			return fmt.Errorf("--database is not supported for v1 clusters; migrate the cluster to v2 first")
+		}
 
+		return cmdv1.RunUsersCreate(ctx, cluster.Id)
 	}
 
 	return cmdv2.RunUsersCreate(ctx, cluster.Id)
@@ -132,8 +160,12 @@ func runUsersCreate(ctx context.Context) error {
 func newUsersSetRole() *cobra.Command {
 	const (
 		long = `Change a database user's role in a Managed Postgres cluster to
-schema_admin, writer or reader. Pass --username and --role, or pick them
+schema_admin, writer, reader or custom. Pass --username and --role, or pick them
 from lists in a terminal; without a terminal, both are required.
+
+A user with a built-in role that becomes custom loses all access until an
+admin user grants it with SQL, so you're asked to confirm unless you pass
+--yes; without a terminal, --yes is then required.
 
 With no cluster ID, you pick an organization (unless FLY_ORG is set) and a
 cluster from lists in a terminal; without a terminal, the cluster ID is
@@ -159,8 +191,9 @@ required.`
 		flag.String{
 			Name:        "role",
 			Shorthand:   "r",
-			Description: "The new role for the user (schema_admin, writer, or reader)",
+			Description: "The new role for the user (schema_admin, writer, reader, or custom)",
 		},
+		flag.Yes(),
 	)
 
 	return cmd
@@ -178,6 +211,95 @@ func runUsersSetRole(ctx context.Context) error {
 	}
 
 	return cmdv2.RunUsersSetRole(ctx, cluster.Id)
+}
+
+func newUsersSetDatabases() *cobra.Command {
+	const (
+		short = "Choose which databases a custom user can connect to"
+		long  = `Choose which databases a custom user in a Managed Postgres cluster can
+connect to. --database limits the user to the databases named; repeat it
+for more. --all-databases gives it every database, including ones created
+later. Limiting a user ends its sessions in the databases it loses, so
+you're asked to confirm unless you pass --yes.
+
+Pass --username, or pick the user from a list in a terminal. Without
+--database or --all-databases, you pick the databases in a terminal.
+Without a terminal, or with --json, the cluster ID, --username, one of
+--database or --all-databases, and --yes when limiting are all required.
+
+With no cluster ID, you pick an organization (unless FLY_ORG is set) and a
+cluster from lists in a terminal. Not available for v1 clusters.`
+		usage   = "set-databases <CLUSTER_ID>"
+		example = `  fly mpg users set-databases <CLUSTER_ID> --username analyst --database app1 --database app2 --yes
+  fly mpg users set-databases <CLUSTER_ID> --username analyst --all-databases
+  fly mpg users set-databases <CLUSTER_ID> --username analyst --all-databases --json`
+	)
+
+	cmd := command.New(usage, short, long, runUsersSetDatabases,
+		command.RequireSession,
+		requireMacaroonToken,
+	)
+
+	cmd.Args = cobra.MaximumNArgs(1)
+	cmd.Example = example
+
+	flag.Add(cmd,
+		flag.String{
+			Name:        "username",
+			Shorthand:   "u",
+			Description: "The custom user to update",
+		},
+		flag.StringArray{
+			Name:        "database",
+			Shorthand:   "d",
+			Description: "A database the user can connect to; repeat for more",
+		},
+		flag.Bool{
+			Name:        "all-databases",
+			Description: "Let the user connect to every database, including ones created later",
+		},
+		flag.Yes(),
+		flag.JSONOutput(),
+	)
+
+	return cmd
+}
+
+func runUsersSetDatabases(ctx context.Context) error {
+	clusterID := flag.FirstArg(ctx)
+	if config.FromContext(ctx).JSONOutput {
+		// Prompts write to stdout, so with --json nothing may be asked.
+		if err := setDatabasesJSONArgsError(ctx, clusterID); err != nil {
+			return err
+		}
+	}
+	cluster, _, err := ClusterFromArgOrSelect(ctx, clusterID, "")
+	if err != nil {
+		return err
+	}
+
+	if cluster.Version == mpg.VersionV1 {
+		return fmt.Errorf("'fly mpg users set-databases' is not supported for v1 clusters; migrate the cluster to v2 first")
+	}
+
+	return cmdv2.RunUsersSetDatabases(ctx, cluster.Id)
+}
+
+// setDatabasesJSONArgsError refuses a --json run that would have to ask for
+// anything: the cluster, the user, the databases or the confirmation.
+func setDatabasesJSONArgsError(ctx context.Context, clusterID string) error {
+	switch {
+	case clusterID == "":
+		return prompt.NonInteractiveError("CLUSTER_ID must be specified when using --json")
+	case flag.GetString(ctx, "username") == "":
+		return prompt.NonInteractiveError("username must be specified with --username flag when using --json")
+	case len(flag.GetStringArray(ctx, "database")) == 0 && !flag.GetBool(ctx, "all-databases"):
+		return prompt.NonInteractiveError("--database or --all-databases must be specified when using --json")
+	case len(flag.GetStringArray(ctx, "database")) > 0 && !flag.GetYes(ctx):
+		return prompt.NonInteractiveError("--yes flag must be specified with --database when using --json")
+	}
+
+	return nil
 }
 
 func newUsersDelete() *cobra.Command {
