@@ -3,8 +3,10 @@ package deploy
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"sync"
+	"syscall"
 	"time"
 
 	fly "github.com/superfly/fly-go"
@@ -12,16 +14,17 @@ import (
 )
 
 type mockFlapsClient struct {
-	checkRequest     func(context.Context)
-	LaunchFunc       func(context.Context, string, fly.LaunchMachineInput) (*fly.Machine, error)
-	breakLaunch      bool
-	breakWait        bool
-	breakUncordon    bool
-	breakSetMetadata bool
-	breakList        bool
-	breakDestroy     bool
-	breakLease       bool
-	breakGet         bool
+	checkRequest       func(context.Context)
+	LaunchFunc         func(context.Context, string, fly.LaunchMachineInput) (*fly.Machine, error)
+	breakLaunch        bool
+	breakWait          bool
+	breakUncordon      bool
+	breakSetMetadata   bool
+	breakList          bool
+	omitListedMachines bool
+	breakDestroy       bool
+	breakLease         bool
+	breakGet           bool
 	// unhealthyGet, when true, makes Get return a Machine whose health check
 	// status is Critical. Used to simulate an app that starts but whose
 	// checks fail — e.g. because the new config changed the internal_port
@@ -50,7 +53,7 @@ type mockFlapsClient struct {
 
 	// launchPreRequestTransientFailures causes Launch to fail this many times
 	// with a pre-request network error before succeeding, simulating a
-	// connection reset before the request reaches flaps.
+	// refused TCP connection.
 	launchPreRequestTransientFailures int
 
 	// launchSilentSuccessFailures makes Launch return a 408 while still
@@ -61,8 +64,7 @@ type mockFlapsClient struct {
 	launchSilentSuccessFailures int
 
 	// launchTransient408Failures makes Launch return a 408 without
-	// committing anything on the mock side, exercising the retry path where
-	// the lookup finds no matching machine and we must launch again.
+	// committing a Machine. Subsequent lookups see an empty list.
 	launchTransient408Failures int
 
 	// cordonTransientFailures / stopTransientFailures / destroyTransientFailures
@@ -387,7 +389,7 @@ func (m *mockFlapsClient) Launch(ctx context.Context, appName string, builder fl
 	if m.launchPreRequestTransientFailures > 0 {
 		m.launchPreRequestTransientFailures--
 
-		return nil, fmt.Errorf("dial tcp: connection refused")
+		return nil, &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}
 	}
 
 	if m.launchTransient408Failures > 0 {
@@ -401,7 +403,7 @@ func (m *mockFlapsClient) Launch(ctx context.Context, appName string, builder fl
 	}
 
 	if m.breakLaunch {
-		return nil, fmt.Errorf("failed to launch %s", builder.ID)
+		return nil, &flaps.FlapsError{ResponseStatusCode: 400, OriginalError: fmt.Errorf("failed to launch %s", builder.ID)}
 	}
 	m.nextMachineID += 1
 	m.launchInputs = append(m.launchInputs, builder)
@@ -458,6 +460,10 @@ func (m *mockFlapsClient) List(ctx context.Context, appName, state string) ([]*f
 
 	if m.breakList {
 		return nil, fmt.Errorf("failed to list machines")
+	}
+
+	if m.omitListedMachines {
+		return nil, nil
 	}
 
 	// Defensive copy so callers holding the slice can't race with future

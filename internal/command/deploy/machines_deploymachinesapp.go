@@ -1164,7 +1164,7 @@ func (md *machineDeployment) updateMachineByReplace(ctx context.Context, e *mach
 	// while we wait for its state and/or health checks
 	e.launchInput.LeaseTTL = int(md.waitTimeout.Seconds())
 
-	newMachineRaw, err := md.flapsClient.Launch(ctx, md.app.Name, *e.launchInput)
+	newMachineRaw, err := md.launchPlannedMachine(ctx, *e.launchInput)
 	if err != nil {
 		return err
 	}

@@ -20,7 +20,13 @@ func TestRecoveryRetainsSuccessfulReplacement(t *testing.T) {
 	for _, tc := range []struct {
 		name, originalState                                     string
 		canary, readinessFailure, leaseFailure, missingAccepted bool
+		ambiguous, createOnly, hidden, leaseHeld                bool
 	}{
+		{name: "still-leased-timeout-replace", originalState: "started", ambiguous: true, leaseHeld: true},
+		{name: "accepted-timeout-replace", originalState: "started", ambiguous: true},
+		{name: "accepted-timeout-create", originalState: "started", ambiguous: true, createOnly: true},
+		{name: "hidden-after-timeout-replace", originalState: "started", ambiguous: true, hidden: true},
+		{name: "hidden-after-timeout-create", originalState: "started", ambiguous: true, hidden: true, createOnly: true},
 		{name: "partial-success", originalState: "started"},
 		{name: "create-lease-failure", originalState: "started", leaseFailure: true},
 		{name: "stopped", originalState: "stopped"},
@@ -32,11 +38,15 @@ func TestRecoveryRetainsSuccessfulReplacement(t *testing.T) {
 			ctx := withQuietIOStreams(context.Background())
 			oldState := &AppState{}
 			desired := &AppState{}
-			for _, suffix := range []string{"-a", "-b"} {
+			suffixes := []string{"-a", "-b"}
+			if tc.ambiguous {
+				suffixes = suffixes[:1]
+			}
+			for _, suffix := range suffixes {
 				id := t.Name() + suffix
 				t.Cleanup(func() { healthChecksPassed.Delete(id) })
 				oldState.Machines = append(oldState.Machines, &fly.Machine{ID: id, State: tc.originalState, HostStatus: fly.HostStatusOk, Config: &fly.MachineConfig{Image: "old"}})
-				desired.Machines = append(desired.Machines, &fly.Machine{ID: id, State: "replacing", HostStatus: fly.HostStatusOk, Config: &fly.MachineConfig{Image: "new", Mounts: []fly.MachineMount{{Name: "data", Path: "/data"}}}})
+				desired.Machines = append(desired.Machines, &fly.Machine{ID: id, State: "replacing", HostStatus: fly.HostStatusOk, Config: &fly.MachineConfig{Image: "new", Metadata: map[string]string{deployUpdateIDMetadataKey: id}, Mounts: []fly.MachineMount{{Name: "data", Path: "/data"}}}})
 			}
 			var mu sync.Mutex
 			live := map[string]*fly.Machine{}
@@ -63,6 +73,10 @@ func TestRecoveryRetainsSuccessfulReplacement(t *testing.T) {
 						return nil, fmt.Errorf("lease temporarily unavailable")
 					}
 					if leases[id] != "" {
+						if tc.leaseHeld {
+							mu.Unlock()
+							return nil, fmt.Errorf("lease currently held by launch")
+						}
 						t.Errorf("acquiring already held lease for %s", id)
 					}
 					leases[id] = "lease-" + id
@@ -109,7 +123,7 @@ func TestRecoveryRetainsSuccessfulReplacement(t *testing.T) {
 					defer mu.Unlock()
 					launches++
 					if launches == 2 && !tc.readinessFailure {
-						return nil, fmt.Errorf("launch returned 408")
+						return nil, &flaps.FlapsError{ResponseStatusCode: 429, OriginalError: fmt.Errorf("rate limited")}
 					}
 					if launches > 3 {
 						return nil, fmt.Errorf("unexpected duplicate launch")
@@ -128,6 +142,13 @@ func TestRecoveryRetainsSuccessfulReplacement(t *testing.T) {
 						leases[m.ID] = m.LeaseNonce
 					}
 					live[m.ID] = m
+					if tc.ambiguous && launches == 1 {
+						// The lease nonce is lost with the response. Model expiry before recovery.
+						if !tc.leaseHeld {
+							delete(leases, m.ID)
+						}
+						return nil, &flaps.FlapsError{ResponseStatusCode: 408, OriginalError: fmt.Errorf("upstream timeout after commit")}
+					}
 
 					return m, nil
 				},
@@ -141,6 +162,9 @@ func TestRecoveryRetainsSuccessfulReplacement(t *testing.T) {
 					}
 					var result []*fly.Machine
 					for _, m := range live {
+						if tc.hidden && m.ID == "accepted-1" {
+							continue
+						}
 						if tc.canary && canaryOmissions < 2 && m.ID == "accepted-1" {
 							canaryOmissions++
 							continue
@@ -193,6 +217,10 @@ func TestRecoveryRetainsSuccessfulReplacement(t *testing.T) {
 			md := &machineDeployment{flapsClient: client, io: iostreams.FromContext(ctx), app: &flaps.App{Name: "test"}, appConfig: &appconfig.Config{AppName: "test", Mounts: []appconfig.Mount{{Source: "data", Destination: "/data"}}}, img: "new", maxUnavailable: 1, deployRetries: 1, waitTimeout: time.Second, leaseTimeout: time.Minute, leaseDelayBetween: time.Hour}
 			settings := updateMachineSettings{pushForward: true, skipHealthChecks: !tc.readinessFailure, skipSmokeChecks: true}
 			current := oldState
+			if tc.createOnly {
+				current = &AppState{}
+				delete(live, oldState.Machines[0].ID)
+			}
 			if tc.canary {
 				require.NoError(t, md.updateMachinesWRecovery(ctx, &AppState{Machines: oldState.Machines[:1]}, oldState, &AppState{Machines: desired.Machines[:1]}, nil, settings))
 				var err error
@@ -200,6 +228,21 @@ func TestRecoveryRetainsSuccessfulReplacement(t *testing.T) {
 				require.NoError(t, err)
 			}
 			err := md.updateMachinesWRecovery(ctx, oldState, current, desired, nil, settings)
+			if tc.ambiguous {
+				require.Equal(t, 1, launches)
+				if tc.leaseHeld {
+					require.Error(t, err)
+					require.Equal(t, "launch-accepted-1", leases["accepted-1"])
+				} else if tc.hidden {
+					require.ErrorContains(t, err, "could not confirm Machine")
+				} else {
+					require.NoError(t, err)
+				}
+				require.Len(t, live, 1)
+				require.NotNil(t, live["accepted-1"])
+
+				return
+			}
 			if tc.missingAccepted {
 				require.ErrorContains(t, err, "missing accepted canary")
 				require.Equal(t, 1, launches)
@@ -232,4 +275,45 @@ func TestRecoveryRetainsSuccessfulReplacement(t *testing.T) {
 			require.Equal(t, tc.originalState, oldState.Machines[0].State)
 		})
 	}
+}
+
+func TestRollingSiblingCancellationDoesNotReplayLaunch(t *testing.T) {
+	ctx, cancel := context.WithTimeout(withQuietIOStreams(context.Background()), 5*time.Second)
+	defer cancel()
+	committed := make(chan struct{})
+	var acceptedCalls, refreshes int
+	client := &mock.FlapsClient{
+		LaunchFunc: func(ctx context.Context, _ string, in fly.LaunchMachineInput) (*fly.Machine, error) {
+			if in.Config.Metadata[deployUpdateIDMetadataKey] == "accepted" {
+				acceptedCalls++
+				if acceptedCalls == 1 {
+					close(committed)
+				}
+				<-ctx.Done()
+
+				return nil, ctx.Err()
+			}
+			select {
+			case <-committed:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+
+			return nil, &flaps.FlapsError{ResponseStatusCode: 429, OriginalError: fmt.Errorf("rate limited sibling")}
+		},
+		ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) { refreshes++; return nil, nil },
+	}
+	ctx = flapsutil.NewContextWithClient(ctx, client)
+	md := &machineDeployment{flapsClient: client, app: &flaps.App{Name: "test"}, io: iostreams.FromContext(ctx), maxUnavailable: 2, deployRetries: 1}
+	desired := &AppState{}
+	for _, tag := range []string{"accepted", "rejected"} {
+		id := t.Name() + tag
+		t.Cleanup(func() { healthChecksPassed.Delete(id) })
+		desired.Machines = append(desired.Machines, &fly.Machine{ID: id, State: "started", Config: &fly.MachineConfig{Metadata: map[string]string{deployUpdateIDMetadataKey: tag}}})
+	}
+	err := md.updateMachinesWRecovery(ctx, desired, &AppState{}, desired, nil, updateMachineSettings{outerMachines: map[string]*fly.Machine{}, pushForward: true, skipHealthChecks: true, skipSmokeChecks: true})
+	require.Error(t, err)
+	require.NoError(t, ctx.Err())
+	require.Equal(t, 1, acceptedCalls)
+	require.GreaterOrEqual(t, refreshes, 2)
 }
