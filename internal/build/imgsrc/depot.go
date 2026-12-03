@@ -131,18 +131,18 @@ func (d *DepotBuilder) Run(ctx context.Context, _ *dockerClientFactory, streams 
 }
 
 func depotBuild(ctx context.Context, streams *iostreams.IOStreams, opts ImageOptions, dockerfilePath string, buildState *build, scope depotBuilderScope) (*DeploymentImage, error) {
-	image, disconnected, err := depotBuildAttempt(ctx, streams, opts, dockerfilePath, buildState, scope)
-	if !disconnected || contextEnded(ctx) {
+	image, retryable, err := depotBuildAttempt(ctx, streams, opts, dockerfilePath, buildState, scope)
+	if !retryable || contextEnded(ctx) {
 		return image, err
 	}
 
-	fmt.Fprintln(streams.ErrOut, "Lost the connection to the Depot builder. Retrying the image build once...")
+	fmt.Fprintln(streams.ErrOut, "The Depot builder connection failed. Retrying the image build once...")
 	image, _, err = depotBuildAttempt(ctx, streams, opts, dockerfilePath, buildState, scope)
 
 	return image, err
 }
 
-func depotBuildAttempt(ctx context.Context, streams *iostreams.IOStreams, opts ImageOptions, dockerfilePath string, buildState *build, scope depotBuilderScope) (image *DeploymentImage, disconnected bool, retErr error) {
+func depotBuildAttempt(ctx context.Context, streams *iostreams.IOStreams, opts ImageOptions, dockerfilePath string, buildState *build, scope depotBuilderScope) (image *DeploymentImage, retryable bool, retErr error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "depot_build", trace.WithAttributes(opts.ToSpanAttributes()...))
 	defer func() {
 		if retErr != nil {
@@ -194,7 +194,7 @@ func depotBuildAttempt(ctx context.Context, streams *iostreams.IOStreams, opts I
 	buildkitClient, hostname, buildErr = connectDepotSDK(provisionCtx, buildkit, buildState.BuilderMeta)
 	if buildErr != nil {
 		tracing.RecordCancellation(provisionCtx, span)
-		return nil, false, errors.Wrap(buildErr, "connecting to Depot builder")
+		return nil, isDepotTrustFailure(buildErr), errors.Wrap(buildErr, "connecting to Depot builder")
 	}
 
 	streams.StopProgressIndicator()
