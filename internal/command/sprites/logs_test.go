@@ -11,6 +11,11 @@ import (
 
 func TestLogsNoTail(t *testing.T) {
 	api := newFakeAPI(t, withBackend("sprites_2", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/sprites/dev/services" {
+			writeJSONResponse(w, map[string]any{"data": map[string]any{"web": map[string]any{}}})
+			return
+		}
+
 		ndjsonReply(w,
 			`{"type":"log","at_ms":1767225600000,"data":"booted\n","stream":"stdout"}`,
 			`{"type":"log","at_ms":1767225601000,"data":"listening","service":"web","stream":"stdout"}`,
@@ -21,8 +26,20 @@ func TestLogsNoTail(t *testing.T) {
 	e := newEnv(t, newLogs(), "dev", "--no-tail", "--service", "web")
 	require.NoError(t, runLogs(e.ctx, testSession(api)))
 
-	assert.Equal(t, []string{"GET /v1/sprites/dev", "GET /v1/sprites/dev/logs?service=web"}, api.requests)
+	assert.Equal(t, []string{"GET /v1/sprites/dev", "GET /v1/sprites/dev/services", "GET /v1/sprites/dev/logs?service=web"}, api.requests)
 	assert.Equal(t, "2026-01-01T00:00:00Z booted\n2026-01-01T00:00:01Z [web] listening\n", e.out.String())
+}
+
+func TestLogsUnknownService(t *testing.T) {
+	api := newFakeAPI(t, withBackend("sprites_2", func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/sprites/dev/services" {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL)
+		}
+		writeJSONResponse(w, map[string]any{"data": map[string]any{"web": map[string]any{}}})
+	}))
+
+	e := newEnv(t, newLogs(), "dev", "--no-tail", "--service", "nosuch")
+	require.EqualError(t, runLogs(e.ctx, testSession(api)), "sprite dev has no service named nosuch")
 }
 
 func TestLogsJSONPrintsEachLine(t *testing.T) {

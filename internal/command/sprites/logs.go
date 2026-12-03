@@ -2,6 +2,7 @@ package sprites
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -77,10 +79,35 @@ func runLogs(ctx context.Context, s *session) error {
 
 	query := url.Values{}
 	if service := flag.GetString(ctx, "service"); service != "" {
+		// The API answers a service it doesn't know with no lines, which
+		// would look like a quiet service.
+		if err := requireService(ctx, s, name, service); err != nil {
+			return err
+		}
+
 		query.Set("service", service)
 	}
 
 	return streamLogs(ctx, s, spritePath(name, "logs"), query)
+}
+
+// requireService returns an error unless sprite name has the service.
+func requireService(ctx context.Context, s *session, name, service string) error {
+	var reply struct {
+		Data map[string]json.RawMessage `json:"data"`
+	}
+	if err := s.getJSON(ctx, spritePath(name, "services"), &reply); err != nil {
+		return fmt.Errorf("failed to list services: %w", err)
+	}
+
+	if _, ok := reply.Data[service]; !ok {
+		return flyerr.WithSuggestion(
+			fmt.Errorf("sprite %s has no service named %s", name, service),
+			fmt.Sprintf("List its services with 'fly sprites services list %s'.", name),
+		)
+	}
+
+	return nil
 }
 
 // logLine is one line of output in a log stream.
