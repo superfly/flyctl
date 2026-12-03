@@ -135,6 +135,9 @@ caveats as the API describes them.`
 	cmd := command.New(usage, short, long, runCreateSprites,
 		command.RequireSession,
 	)
+	cmd.Example = `  fly tokens create sprites --org my-org
+  fly tokens create sprites --org my-org --name ci --expiry 720h --label env:ci
+  fly tokens create sprites --org my-org --sprite web=read,exec --json`
 
 	flag.Add(cmd,
 		flag.JSONOutput(),

@@ -57,7 +57,7 @@ and exits non-zero when any failed.
 		cmd.Aliases = []string{"rm"}
 	}
 
-	flag.Add(cmd, flag.JSONOutput())
+	flag.Add(cmd, flag.YesNoop(), flag.JSONOutput())
 
 	return cmd
 }

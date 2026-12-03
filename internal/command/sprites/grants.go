@@ -436,6 +436,7 @@ as the Sprites API takes them.
 	}
 
 	flag.Add(cmd,
+		flag.YesNoop(),
 		flag.JSONOutput(),
 		serviceFlag(serviceDescription),
 		flag.String{Name: "target", Description: "The one target sprite and its service, as SPRITE/SERVICE"},

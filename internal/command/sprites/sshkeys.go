@@ -51,6 +51,8 @@ when each was added and last used.
 	cmd := newOrgCommand("list [flags]", short, long, runSSHKeysList)
 	cmd.Args = cobra.NoArgs
 	cmd.Aliases = []string{"ls"}
+	cmd.Example = `  fly sprites ssh-keys list
+  fly sprites ssh-keys list --json`
 
 	flag.Add(cmd, flag.JSONOutput())
 

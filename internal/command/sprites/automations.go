@@ -443,6 +443,7 @@ API takes them.
 	cmd.Example = example
 
 	flag.Add(cmd,
+		flag.YesNoop(),
 		flag.JSONOutput(),
 		flag.String{Name: "cron", Description: "Five-field cron schedule, such as '*/15 * * * *'"},
 		flag.String{Name: "timezone", Description: "IANA time zone the schedule follows, such as America/New_York (default UTC); needs --cron"},
@@ -635,7 +636,8 @@ started is not cancelled.
 `
 	if action == "resume" {
 		short = "Resume a paused automation's schedule"
-		long = `Resume a paused automation, so it runs on its schedule again.
+		long = `Resume a paused automation, so it runs on its schedule again. Its
+definition and history stay as they are.
 `
 	}
 
@@ -696,7 +698,7 @@ exit code and error with 'fly sprites automations get'.
 	cmd.Example = `  fly sprites automations run nightly
   fly sprites automations run my-sprite nightly --json`
 
-	flag.Add(cmd, flag.JSONOutput())
+	flag.Add(cmd, flag.YesNoop(), flag.JSONOutput())
 
 	return cmd
 }

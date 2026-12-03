@@ -160,7 +160,6 @@ var missingJSONAllowlist = []string{
 	"tokens 3p add-discharge",
 	"tokens 3p discharge",
 	"tokens 3p ticket",
-	"tokens attenuate",
 	"tokens debug",
 	"tokens revoke",
 	"tokens revoke supplied",

@@ -39,6 +39,7 @@ every cold start. A sprite that itself has an ephemeral disk cannot be forked.
   fly sprites fork --name scratch --ephemeral-disk --use`
 
 	flag.Add(cmd,
+		flag.YesNoop(),
 		flag.JSONOutput(),
 		flag.String{
 			Name:        "checkpoint",
