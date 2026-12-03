@@ -95,7 +95,19 @@ func TestConfigUpdateResources(t *testing.T) {
 	assert.Equal(t, []string{"GET /v1/sprites/dev", "PUT /v1/sprites/dev"}, api.requests)
 	assert.JSONEq(t, `{"config":{"max_ram_gb":16,"auto_idle":true}}`, api.bodies[1])
 	assert.Contains(t, e.out.String(), "Updated dev\n")
-	assert.Contains(t, e.out.String(), "next cold start")
+	assert.Contains(t, e.out.String(), "CPU, memory and disk changes take effect at the sprite's next cold start.")
+}
+
+func TestConfigUpdateIdleOnlyAppliesAtOnce(t *testing.T) {
+	api := newFakeAPI(t, withBackend("sprites_2", func(w http.ResponseWriter, r *http.Request) {
+		ndjsonReply(w, `{"type":"sprite","name":"dev","config":{"idle_timeout_ms":1800000}}`)
+	}))
+
+	e := newEnv(t, newConfigUpdate(), "dev", "--idle-timeout", "30m")
+	require.NoError(t, runConfigUpdate(e.ctx, testSession(api)))
+
+	assert.JSONEq(t, `{"config":{"idle_timeout_ms":1800000}}`, api.bodies[1])
+	assert.Equal(t, "Updated dev\n", e.out.String())
 }
 
 func TestConfigUpdateResourcesWithLabelsSendsBoth(t *testing.T) {

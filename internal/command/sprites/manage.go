@@ -730,8 +730,9 @@ URL; the "http" service's URL is the sprite's, set with --url-auth.
 
 --required-label replaces the labels a token must allow to reach the sprite.
 
-CPU, memory and a larger disk take effect at the sprite's next cold start, as
-do --idle-timeout and --auto-idle/--no-auto-idle. The disk cannot shrink.
+--idle-timeout and --auto-idle/--no-auto-idle apply at once, to a running
+sprite too. CPU, memory and a larger disk take effect at the sprite's next
+cold start. The disk cannot shrink.
 `
 	)
 
@@ -933,11 +934,23 @@ func runConfigUpdate(ctx context.Context, s *session) error {
 
 	fmt.Fprintf(io.Out, "Updated %s\n", name)
 
-	if config != nil {
-		fmt.Fprintln(io.Out, "Resource and idle changes take effect at the sprite's next cold start.")
+	if hasColdStartResources(config) {
+		fmt.Fprintln(io.Out, "CPU, memory and disk changes take effect at the sprite's next cold start.")
 	}
 
 	return nil
+}
+
+// hasColdStartResources reports whether config changes a resource that only
+// takes effect at the next cold start. Idle settings apply at once.
+func hasColdStartResources(config map[string]any) bool {
+	for _, key := range []string{"max_cpus", "max_ram_gb", "max_disk_gb"} {
+		if _, ok := config[key]; ok {
+			return true
+		}
+	}
+
+	return false
 }
 
 func newURL() *cobra.Command {
