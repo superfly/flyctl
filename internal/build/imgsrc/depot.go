@@ -322,21 +322,7 @@ func buildImageOnce(ctx context.Context, buildkitClient *client.Client, opts Ima
 		res *client.SolveResponse
 		err error
 	)
-	exportEntry := client.ExportEntry{
-		Type: "image",
-		Attrs: map[string]string{
-			"name":           opts.Tag,
-			"oci-mediatypes": "true",
-		},
-	}
-
-	if publish {
-		exportEntry.Attrs["push"] = "true"
-	}
-
-	exportEntry.Attrs["compression"] = compression
-	exportEntry.Attrs["compression-level"] = strconv.Itoa(opts.CompressionLevel)
-	exportEntry.Attrs["force-compression"] = "true"
+	exportEntry := imageExportEntry(opts, compression, publish)
 
 	dockerfileDir, err := fsutil.NewFS(filepath.Dir(dockerfilePath))
 	if err != nil {
@@ -400,8 +386,30 @@ func buildImageOnce(ctx context.Context, buildkitClient *client.Client, opts Ima
 	return res, nil
 }
 
+func imageExportEntry(opts ImageOptions, compression string, publish bool) client.ExportEntry {
+	exportEntry := client.ExportEntry{
+		Type: "image",
+		Attrs: map[string]string{
+			"name":           opts.Tag,
+			"oci-mediatypes": "true",
+		},
+	}
+
+	if publish {
+		exportEntry.Attrs["push"] = "true"
+	}
+
+	exportEntry.Attrs["compression"] = compression
+	exportEntry.Attrs["compression-level"] = strconv.Itoa(opts.CompressionLevel)
+	exportEntry.Attrs["force-compression"] = "true"
+
+	return exportEntry
+}
+
 func solveImageWithCompressionFallback(ctx context.Context, opts ImageOptions, solve func(string, bool) (*client.SolveResponse, error)) (*client.SolveResponse, bool, error) {
 	res, err := solve(opts.Compression, opts.Publish)
+	// Recovery requires three solves. Replaying uncached build steps could change
+	// their output or repeat external side effects, so preserve --no-cache semantics.
 	if err == nil || opts.NoCache || opts.Compression != "zstd" || !isMissingCompressionBlob(err, opts.Compression) || ctx.Err() != nil {
 		return res, false, err
 	}

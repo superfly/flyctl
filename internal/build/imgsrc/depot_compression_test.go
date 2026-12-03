@@ -3,6 +3,9 @@ package imgsrc
 import (
 	"context"
 	"fmt"
+	"go/ast"
+	"go/parser"
+	"go/token"
 	"testing"
 
 	"github.com/moby/buildkit/client"
@@ -10,6 +13,62 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+func TestImageExportEntry(t *testing.T) {
+	opts := ImageOptions{Tag: "registry.example/image:tag", CompressionLevel: 7}
+
+	for _, tc := range []struct {
+		name        string
+		compression string
+		publish     bool
+		wantPush    bool
+	}{
+		{name: "zstd push", compression: "zstd", publish: true, wantPush: true},
+		{name: "uncompressed decode", compression: "uncompressed", publish: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			export := imageExportEntry(opts, tc.compression, tc.publish)
+
+			require.Equal(t, "image", export.Type)
+			require.Equal(t, opts.Tag, export.Attrs["name"])
+			require.Equal(t, tc.compression, export.Attrs["compression"])
+			require.Equal(t, "7", export.Attrs["compression-level"])
+			require.Equal(t, "true", export.Attrs["force-compression"])
+			if tc.wantPush {
+				require.Equal(t, "true", export.Attrs["push"])
+			} else {
+				require.NotContains(t, export.Attrs, "push")
+			}
+		})
+	}
+}
+
+func TestDepotBuildAttemptUsesCompressionFallback(t *testing.T) {
+	file, err := parser.ParseFile(token.NewFileSet(), "depot.go", nil, 0)
+	require.NoError(t, err)
+
+	var calls []string
+	for _, decl := range file.Decls {
+		fn, ok := decl.(*ast.FuncDecl)
+		if !ok || fn.Name.Name != "depotBuildAttempt" {
+			continue
+		}
+		ast.Inspect(fn.Body, func(node ast.Node) bool {
+			call, ok := node.(*ast.CallExpr)
+			if !ok {
+				return true
+			}
+			ident, ok := call.Fun.(*ast.Ident)
+			if ok {
+				calls = append(calls, ident.Name)
+			}
+			return true
+		})
+	}
+
+	require.Contains(t, calls, "buildDepotImage")
+	require.NotContains(t, calls, "buildImage")
+}
 
 func TestSolveImageWithCompressionFallback(t *testing.T) {
 	missingZstd := fmt.Errorf("failed to solve: %w", status.Error(codes.Unknown, `failed to get compression blob "zstd": not found`))
