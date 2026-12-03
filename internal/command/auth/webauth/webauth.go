@@ -193,6 +193,11 @@ func RunWebLogin(ctx context.Context, signup bool) (string, error) {
 		return "", errCI(command)
 	}
 
+	ctx, err := state.WithLocalHostname(ctx)
+	if err != nil {
+		return "", err
+	}
+
 	pkce, err := newPKCELogin(args)
 	if err != nil {
 		return "", err
