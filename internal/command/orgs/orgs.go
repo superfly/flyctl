@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"slices"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -14,6 +15,7 @@ import (
 
 	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flag/flagnames"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/sort"
 )
@@ -63,7 +65,34 @@ func emailFromSecondArgOrPrompt(ctx context.Context) (email string, err error) {
 	return
 }
 
-var errSlugArgMustBeSpecified = prompt.NonInteractiveError("slug argument must be specified when not running interactively")
+// maxOrgsInHint caps how many organization slugs orgRequiredError lists.
+const maxOrgsInHint = 10
+
+// orgRequiredError says how to name the organization without a terminal, and
+// lists the user's organizations, so a caller such as a coding agent can retry
+// with the right one instead of guessing what "slug" means.
+func orgRequiredError(ctx context.Context, orgs []uiex.Organization) error {
+	how := "pass its slug as an argument"
+	if flag.FromContext(ctx).Lookup(flagnames.Org) != nil {
+		how = "pass its slug with --org or set FLY_ORG"
+	}
+
+	var yours string
+	if len(orgs) > 0 {
+		slugs := make([]string, 0, min(len(orgs), maxOrgsInHint))
+		for _, org := range orgs[:min(len(orgs), maxOrgsInHint)] {
+			slugs = append(slugs, org.Slug)
+		}
+
+		yours = " (yours: " + strings.Join(slugs, ", ")
+		if len(orgs) > maxOrgsInHint {
+			yours += fmt.Sprintf(", and %d more; see `fly orgs list`", len(orgs)-maxOrgsInHint)
+		}
+		yours += ")"
+	}
+
+	return prompt.NonInteractiveError("an organization is required when not running interactively: " + how + yours)
+}
 
 // Filter narrows the organizations offered when prompting for one.
 type Filter int
@@ -82,24 +111,22 @@ func slugFromArgOrSelect(ctx context.Context, orgSlug string, filters ...Filter)
 		return args[0], nil
 	}
 
-	io := iostreams.FromContext(ctx)
-	if !io.IsInteractive() {
-		err = errSlugArgMustBeSpecified
-
-		return
-	}
-
 	adminOnly := slices.Contains(filters, AdminOnly)
 
 	var orgs []uiex.Organization
 	if orgs, err = uiexutil.ClientFromContext(ctx).ListOrganizations(ctx, adminOnly); err != nil {
+		if !iostreams.FromContext(ctx).IsInteractive() {
+			// The list only makes the error more helpful.
+			err = orgRequiredError(ctx, nil)
+		}
+
 		return
 	}
 	sort.OrganizationsByTypeAndName(orgs)
 
 	var org *uiex.Organization
 	if org, err = prompt.SelectOrg(ctx, orgs); prompt.IsNonInteractive(err) {
-		err = errSlugArgMustBeSpecified
+		err = orgRequiredError(ctx, orgs)
 	} else if err == nil {
 		slug = org.Slug
 	}
