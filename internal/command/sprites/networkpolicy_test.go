@@ -60,9 +60,9 @@ func TestNetworkPolicyShowEmpty(t *testing.T) {
 }
 
 func TestNetworkPolicySetSendsTheFile(t *testing.T) {
+	// The API answers with the policy as stored, which is what's reported.
 	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(policyReply))
+		writeJSONResponse(w, map[string]any{"rules": []any{map[string]any{"include": "defaults"}}})
 	})
 
 	path := filepath.Join(t.TempDir(), "policy.json")
@@ -73,7 +73,25 @@ func TestNetworkPolicySetSendsTheFile(t *testing.T) {
 
 	assert.Equal(t, []string{"POST /v1/sprites/dev/policy/network"}, api.requests)
 	assert.JSONEq(t, policyReply, api.bodies[0], "every field of every rule is sent as written")
-	assert.Contains(t, e.out.String(), "Set the network policy of sprite dev: 3 rules")
+	assert.Contains(t, e.out.String(), "Set the network policy of sprite dev: 1 rule\n")
+
+	e = newEnv(t, newNetworkPolicySet(), "dev", "--file", path, "--json")
+	require.NoError(t, runNetworkPolicySet(e.ctx, testSession(api)))
+	assert.JSONEq(t, `{"rules":[{"include":"defaults"}]}`, e.out.String())
+}
+
+func TestNetworkPolicySetReportsTheRuleAtFault(t *testing.T) {
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		writeJSONResponse(w, map[string]any{"error": "unknown_policy_key", "rule": 2, "key": "ports"})
+	})
+
+	path := filepath.Join(t.TempDir(), "policy.json")
+	require.NoError(t, os.WriteFile(path, []byte(policyReply), 0o644))
+
+	e := newEnv(t, newNetworkPolicySet(), "dev", "--file", path)
+	require.EqualError(t, runNetworkPolicySet(e.ctx, testSession(api)),
+		`failed to set the network policy of sprite dev: unknown_policy_key (rules[2], key "ports")`)
 }
 
 func TestNetworkPolicySetFromStdinWithNoContentReply(t *testing.T) {

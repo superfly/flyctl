@@ -50,8 +50,9 @@ func newNetworkPolicyShow() *cobra.Command {
 	const (
 		short = "Show a sprite's network policy"
 
-		long = `Show the rules in a sprite's network policy, without waking it. --json
-prints the policy as 'fly sprites network-policy set --file' reads it.
+		long = `Show the rules in a sprite's network policy as a table. --json prints the
+policy as 'fly sprites network-policy set --file' reads it, so it can be
+edited and set again.
 `
 	)
 
@@ -171,7 +172,9 @@ func newNetworkPolicySet() *cobra.Command {
 Use --file - to read it from standard input.
 
 Adding the first rules to a sprite restarts it from its files, ending its
-sessions; changing one set of rules for another applies in place.
+sessions, and so does setting {"rules": []}, which removes them all; changing
+one set of rules for another applies in place. 'fly sprites network-policy
+reset' also removes every rule, and asks first.
 `
 	)
 
@@ -246,7 +249,12 @@ func runNetworkPolicySet(ctx context.Context, s *session) error {
 		return writeJSON(ios.Out, policy)
 	}
 
-	fmt.Fprintf(ios.Out, "%s Set the network policy of sprite %s: %d rules\n", colorize.SuccessIcon(), colorize.Bold(name), len(policy.Rules))
+	rules := "rules"
+	if len(policy.Rules) == 1 {
+		rules = "rule"
+	}
+
+	fmt.Fprintf(ios.Out, "%s Set the network policy of sprite %s: %d %s\n", colorize.SuccessIcon(), colorize.Bold(name), len(policy.Rules), rules)
 
 	return nil
 }
