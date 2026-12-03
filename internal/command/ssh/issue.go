@@ -205,7 +205,11 @@ func runSSHIssue(ctx context.Context) (err error) {
 		}
 
 		if flag.GetBool(ctx, "dotssh") {
-			rootname = fmt.Sprintf("%s/.ssh/%s", os.Getenv("HOME"), rootname)
+			home, err := os.UserHomeDir()
+			if err != nil {
+				return fmt.Errorf("locate home directory for --dotssh: %w", err)
+			}
+			rootname = fmt.Sprintf("%s/.ssh/%s", home, rootname)
 		}
 
 		// Existing files are only truncated once both are open, so a failure
