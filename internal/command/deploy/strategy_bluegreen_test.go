@@ -891,8 +891,7 @@ func TestDeployContinuesWhenCheckpointFails(t *testing.T) {
 //   - an ambiguous 408 that was actually a silent success on the flaps side
 //     is deduplicated via the launch-id metadata lookup so we never end up
 //     with a duplicate green machine;
-//   - an ambiguous 408 that truly failed (no machine committed) is retried
-//     until Launch succeeds;
+//   - a failed or stale lookup after a 408 cannot trigger a second launch;
 //   - a non-transient error (e.g. a 4xx validation error) still fails fast.
 func TestCreateGreenMachinesRetriesLaunchTransients(t *testing.T) {
 	ctx := context.Background()
@@ -936,23 +935,23 @@ func TestCreateGreenMachinesRetriesLaunchTransients(t *testing.T) {
 		assert.Len(t, bg.greenMachines, 1, "the tracked green machine set must not contain duplicates")
 	})
 
-	t.Run("retries transient 408 that truly failed", func(t *testing.T) {
-		// The mock returns 408 without committing anything. The idempotency
-		// lookup finds nothing, so Launch must be retried until it succeeds.
-		client := &mockFlapsClient{launchTransient408Failures: 2}
-		ctx := flapsutil.NewContextWithClient(ctx, client)
+	t.Run("a timeout with no visible commit stops safely", func(t *testing.T) {
+		client := &mockFlapsClient{launchTransient408Failures: 1}
 		bg := newBlueGreenStrategy(client, 1)
-		bg.launchRetryAttempts = 4
+		err := bg.CreateGreenMachines(flapsutil.NewContextWithClient(ctx, client))
+		assert.ErrorContains(t, err, "could not confirm green Machine")
+		assert.Empty(t, client.machines)
+	})
 
-		err := bg.CreateGreenMachines(ctx)
-		assert.NoError(t, err)
-
-		client.mu.Lock()
-		remaining := client.launchTransient408Failures
-		committedMachines := len(client.machines)
-		client.mu.Unlock()
-		assert.Equal(t, 0, remaining, "all 408s should have been consumed by retries")
-		assert.Equal(t, 1, committedMachines, "only the eventually-successful Launch commits a machine")
+	t.Run("unconfirmed timeout never replays the create", func(t *testing.T) {
+		for _, lookupFails := range []bool{true, false} {
+			client := &mockFlapsClient{launchSilentSuccessFailures: 1, breakList: lookupFails, omitListedMachines: !lookupFails}
+			bg := newBlueGreenStrategy(client, 1)
+			err := bg.CreateGreenMachines(flapsutil.NewContextWithClient(ctx, client))
+			assert.ErrorContains(t, err, "could not confirm green Machine")
+			assert.Len(t, client.launchInputs, 1)
+			assert.Len(t, client.machines, 1)
+		}
 	})
 
 	t.Run("does not retry non-transient errors", func(t *testing.T) {
