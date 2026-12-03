@@ -59,3 +59,35 @@ func TestCaptureUsesOpenTelemetryTrace(t *testing.T) {
 		require.Equal(t, traceID.String(), event.Tags["trace_id"], "event %d", i)
 	}
 }
+
+// Run tags set once at startup reach every capture, which clones the hub.
+func TestSetRunTags(t *testing.T) {
+	var events []*getsentry.Event
+	client, err := getsentry.NewClient(getsentry.ClientOptions{
+		BeforeSend: func(event *getsentry.Event, _ *getsentry.EventHint) *getsentry.Event {
+			events = append(events, event)
+			return nil
+		},
+	})
+	require.NoError(t, err)
+	hub := getsentry.CurrentHub()
+	previous := hub.Client()
+	hub.BindClient(client)
+	hub.PushScope()
+	t.Cleanup(func() {
+		hub.PopScope()
+		hub.BindClient(previous)
+	})
+
+	SetRunTags(map[string]string{"agent": "claude-code", "prompts": "off", "prompts_off_by": ""})
+	CaptureException(errors.New("fixture failure"), WithTag("feature", "deploy"))
+	CaptureMessage("fixture message")
+
+	require.Len(t, events, 2)
+	for _, event := range events {
+		require.Equal(t, "claude-code", event.Tags["agent"])
+		require.Equal(t, "off", event.Tags["prompts"])
+		require.NotContains(t, event.Tags, "prompts_off_by")
+	}
+	require.Equal(t, "deploy", events[0].Tags["feature"])
+}

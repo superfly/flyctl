@@ -52,6 +52,19 @@ func init() {
 	initError = sentry.Init(opts)
 }
 
+// SetRunTags tags every event this process sends from now on, for facts
+// about the whole run, such as which coding agent ran flyctl. Captures clone
+// the current hub, so they inherit these tags. Empty values are skipped.
+func SetRunTags(tags map[string]string) {
+	sentry.ConfigureScope(func(scope *sentry.Scope) {
+		for k, v := range tags {
+			if v != "" {
+				scope.SetTag(k, v)
+			}
+		}
+	})
+}
+
 type CaptureOption func(scope *sentry.Scope)
 
 func WithExtra(key string, val any) CaptureOption {

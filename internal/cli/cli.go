@@ -18,6 +18,7 @@ import (
 	"github.com/kr/text"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
+	clientsignals "github.com/superfly/client-signals/go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/env"
 	"github.com/superfly/flyctl/internal/flag"
@@ -25,6 +26,7 @@ import (
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/metrics"
 	"github.com/superfly/flyctl/internal/prompt"
+	"github.com/superfly/flyctl/internal/sentry"
 	"github.com/superfly/flyctl/internal/task"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/term"
@@ -45,6 +47,7 @@ import (
 // exit code the application should exit with.
 func Run(ctx context.Context, io *iostreams.IOStreams, args ...string) int {
 	setNeverPromptFromEnv(io)
+	sentry.SetRunTags(runTags(io, clientsignals.DetectOnce()))
 	ctx = iostreams.NewContext(ctx, io)
 
 	err := logger.InitLogFile()
