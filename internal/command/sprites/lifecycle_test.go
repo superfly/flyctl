@@ -191,7 +191,9 @@ func TestKeepAwakeValidation(t *testing.T) {
 	}{
 		{nil, "one of --for or --release is required"},
 		{[]string{"--for", "5m", "--release"}, "cannot be combined"},
-		{[]string{"--for=-5m"}, "must be positive"},
+		{[]string{"--for=-5m"}, "invalid --for -5m0s: must be from 1s to 1h"},
+		{[]string{"--for", "500ms"}, "invalid --for 500ms: must be from 1s to 1h"},
+		{[]string{"--for", "2h"}, "invalid --for 2h0m0s: must be from 1s to 1h"},
 	} {
 		e := newEnv(t, newKeepAwake(), append([]string{"dev"}, tc.args...)...)
 		require.ErrorContains(t, runKeepAwake(e.ctx, &session{}), tc.want)

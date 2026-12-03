@@ -489,6 +489,9 @@ type keepAwakeLease struct {
 	MaxKeepAwakeMS   int64  `json:"max_keep_awake_ms"`
 }
 
+// maxKeepAwake is the longest hold the API grants (max_keep_awake_ms).
+const maxKeepAwake = time.Hour
+
 func runKeepAwake(ctx context.Context, s *session) error {
 	ios := iostreams.FromContext(ctx)
 	colorize := ios.ColorScheme()
@@ -503,8 +506,8 @@ func runKeepAwake(ctx context.Context, s *session) error {
 		return errors.New("--for and --release cannot be combined")
 	case duration == 0 && !release:
 		return errors.New("one of --for or --release is required")
-	case duration < 0:
-		return fmt.Errorf("invalid --for %s: must be positive", duration)
+	case !release && (duration < time.Second || duration > maxKeepAwake):
+		return fmt.Errorf("invalid --for %s: must be from 1s to 1h, the longest hold the API grants", duration)
 	}
 
 	name, err := s.spriteName(ctx, flag.FirstArg(ctx))
