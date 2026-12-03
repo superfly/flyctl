@@ -18,6 +18,7 @@ func setupConsole(allocPTY bool) (func(), error) {
 		handles, modes = handles[1:], modes[1:]
 		reportOptionalError = func(err error) { terminal.Debugf("Unable to configure console output: %v\n", err) }
 	}
+
 	return consoleModes(handles, modes, winterm.GetConsoleMode, winterm.SetConsoleMode, redirectedHandle, reportOptionalError)
 }
 

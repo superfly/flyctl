@@ -27,6 +27,7 @@ func consoleModes(handles []uintptr, modes []uint32, get func(uintptr) (uint32, 
 				continue
 			}
 			cleanup()
+
 			return nil, err
 		}
 		restore = append(restore, func() { _ = set(handle, mode) })
