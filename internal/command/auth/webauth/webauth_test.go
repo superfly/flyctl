@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -208,6 +209,78 @@ func TestRunWebLoginHeadless(t *testing.T) {
 	if _, err := os.Stat(pendingPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("pending login left behind after a successful login: %v", err)
 	}
+}
+
+// noLoopback takes the loopback callback away, as a sandbox that forbids
+// listening does.
+func noLoopback(t *testing.T) {
+	t.Helper()
+
+	old := listenLoopback
+	listenLoopback = func() (net.Listener, error) { return nil, errors.New("listening is not allowed here") }
+	t.Cleanup(func() { listenLoopback = old })
+}
+
+func TestRunWebLoginHeadlessWithoutLoopback(t *testing.T) {
+	ctx, out, errOut := headlessContext(t)
+	noLoopback(t)
+	pendingPath := filepath.Join(state.ConfigDirectory(ctx), "pending-login.json")
+	s := newLoginServer(t)
+
+	// Nothing can deliver the code to this run, so it stops at once instead
+	// of waiting out the timeout, and says the login isn't finished.
+	token, err := RunWebLogin(ctx, false)
+	require.ErrorContains(t, err, "the login isn't finished")
+	require.ErrorContains(t, err, "fly auth login --code")
+	require.Empty(t, token)
+
+	s.mu.Lock()
+	_, asked := s.args["redirect_port"]
+	s.mu.Unlock()
+	require.False(t, asked, "asked the browser to call back on a port nobody listens on")
+
+	require.Contains(t, strings.Split(errOut.String(), "\n"), "    https://fly.example/app/auth/cli/sess1")
+	require.Contains(t, errOut.String(), "fly auth login --code <code shown after approving>")
+	require.Contains(t, errOut.String(), "Don't run `fly auth login` again")
+	require.NotContains(t, out.String(), "paste code here")
+
+	// The saved login is what `fly auth login --code` finishes.
+	pending, err := loadPendingLogin(pendingPath)
+	require.NoError(t, err)
+	require.Equal(t, "sess1", pending.ID)
+
+	token, finish, err := RedeemPendingLogin(ctx, "the-code")
+	require.NoError(t, err)
+	require.Equal(t, "tok123", token)
+	finish()
+	_, err = os.Stat(pendingPath)
+	require.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestRunWebSignupHeadlessWithoutLoopback(t *testing.T) {
+	ctx, _, errOut := headlessContext(t)
+	noLoopback(t)
+	pendingPath := filepath.Join(state.ConfigDirectory(ctx), "pending-login.json")
+	newLoginServer(t)
+
+	// Signup keeps failing at once, before starting anything.
+	_, err := RunWebLogin(ctx, true)
+	require.ErrorContains(t, err, "fly auth signup needs either an interactive terminal or a free loopback port")
+	require.NotContains(t, errOut.String(), "https://fly.example/")
+	require.NoFileExists(t, pendingPath)
+}
+
+func TestRunWebLoginHeadlessWithoutLoopbackOrPendingLogin(t *testing.T) {
+	ctx, _, errOut := headlessContext(t)
+	noLoopback(t)
+	ctx = state.WithConfigDirectory(ctx, filepath.Join(t.TempDir(), "missing"))
+	newLoginServer(t)
+
+	// With nothing saved, --code can't finish it either: no URL to approve.
+	_, err := RunWebLogin(ctx, false)
+	require.ErrorContains(t, err, "can't save this login for `fly auth login --code`")
+	require.ErrorContains(t, err, "needs either an interactive terminal or a free loopback port")
+	require.NotContains(t, errOut.String(), "https://fly.example/")
 }
 
 func TestRunWebLoginCannotSavePendingLogin(t *testing.T) {

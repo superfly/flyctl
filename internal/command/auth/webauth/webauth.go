@@ -36,12 +36,26 @@ func errCI(command string) error {
 	return fmt.Errorf("fly auth %s cannot run on CI. Set FLY_API_TOKEN to a token instead: %s", command, tokensHelpURL)
 }
 
-// errHeadlessNoListener describes a run where neither delivery path for the
-// completion code is available: no terminal to paste it into and no
-// loopback listener for the browser to post it to.
+// errHeadlessNoListener describes a run where no path for the completion
+// code is available: no terminal to paste it into, no loopback listener for
+// the browser to post it to, and no saved login for --code to finish.
 func errHeadlessNoListener(command string) error {
 	return fmt.Errorf("fly auth %s needs either an interactive terminal or a free loopback port for the browser to call back on, and has neither. Set FLY_API_TOKEN to a token instead: %s", command, tokensHelpURL)
 }
+
+// codeOnlyNotice is for a login with no terminal and no loopback listener,
+// as in a sandbox that forbids listening: the approval page shows a code,
+// and only `fly auth login --code` can finish the login with it.
+func codeOnlyNotice(url string) string {
+	return fmt.Sprintf("Open this URL in a browser and approve the login:\n\n    %s\n\n", url) +
+		"This terminal is not interactive and can't listen for the browser, so this command can't wait for the approval.\n" +
+		fmt.Sprintf("After approving, within %d minutes, finish with: fly auth login --code <code shown after approving>\n", int(loginTimeout.Minutes())) +
+		"Don't run `fly auth login` again before then: a new login replaces this one, and this one's code stops working.\n\n"
+}
+
+// errLoginNeedsCode ends a run that printed codeOnlyNotice: the login
+// is not finished yet, so the command must not look like it succeeded.
+var errLoginNeedsCode = errors.New("the login isn't finished: approve it at the URL above, then run `fly auth login --code <code>` with the code the page shows")
 
 // errHeadlessLegacyServer describes a server that predates PKCE: the only
 // login flow it offers is unsafe to run without someone watching.
@@ -195,8 +209,12 @@ func RunWebLogin(ctx context.Context, signup bool) (string, error) {
 		return "", err
 	}
 
-	// No terminal means no pasting, so the loopback callback must be available.
-	if headless && pkce.port == 0 {
+	// No terminal means no pasting. Without the loopback callback too, only
+	// `fly auth login --code` can bring the code back, so a login saves
+	// itself for that and stops. Signup ends on pages of its own, so it
+	// still needs a terminal or the callback.
+	codeOnly := headless && pkce.port == 0 && !signup
+	if headless && pkce.port == 0 && signup {
 		pkce.close()
 
 		return "", errHeadlessNoListener(command)
@@ -225,6 +243,11 @@ func RunWebLogin(ctx context.Context, signup bool) (string, error) {
 	if auth.PKCE {
 		pending := pendingLogin{ID: auth.ID, Verifier: pkce.verifier, ExpiresAt: expiresAt}
 		if err := savePendingLogin(pendingPath, pending); err != nil {
+			if codeOnly {
+				pkce.close()
+
+				return "", fmt.Errorf("can't save this login for `fly auth login --code` (%v), and %w", err, errHeadlessNoListener(command))
+			}
 			fmt.Fprintf(io.ErrOut, "Could not save this login (%v), so `fly auth login --code` won't be able to finish it.\n", err)
 		} else {
 			configFile := state.ConfigFile(ctx)
@@ -244,6 +267,15 @@ func RunWebLogin(ctx context.Context, signup bool) (string, error) {
 		} else if marked := pkce.redirectURL(auth.URL, auth.ID); marked != "" {
 			openURL = marked
 		}
+	}
+
+	if codeOnly {
+		pkce.close()
+		// The instructions come first, in case opening a browser blocks.
+		fmt.Fprint(io.ErrOut, codeOnlyNotice(auth.URL))
+		_ = openBrowser(openURL)
+
+		return "", errLoginNeedsCode
 	}
 
 	colorize := io.ColorScheme()

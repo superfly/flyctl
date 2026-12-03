@@ -25,7 +25,10 @@ can't) and waits up to 15 minutes for you to approve.
 
 Use ` + "`--code`" + ` to finish a browser login that is waiting for approval, with
 the one-time code the approval page shows: for example when the browser
-is on another machine, or the waiting command was stopped.
+is on another machine, or the waiting command was stopped. Without a
+terminal, a login that can't listen for the browser's callback (as in a
+sandbox) prints the URL and exits non-zero without waiting: finish it
+with ` + "`--code`" + `.
 
 With ` + "`--interactive`" + ` or any of ` + "`--email`" + `, ` + "`--password`" + ` and ` + "`--otp`" + `, it logs
 in with email and password instead, prompting for missing values in a
