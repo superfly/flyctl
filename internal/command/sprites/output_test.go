@@ -137,7 +137,10 @@ func TestRESTCallsSendFlyctlUserAgent(t *testing.T) {
 	require.NoError(t, err)
 	resp.Body.Close() //nolint:errcheck
 
-	require.Len(t, agents, 2)
+	var info map[string]any
+	require.NoError(t, s.getJSON(e.ctx, "/v1/sprites/dev", &info))
+
+	require.Len(t, agents, 3)
 	for _, agent := range agents {
 		assert.Equal(t, buildinfo.UserAgent(), agent)
 	}
