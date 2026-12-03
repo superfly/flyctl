@@ -22,6 +22,7 @@ func TestCommandTree(t *testing.T) {
 	root := New()
 
 	want := []string{
+		"network-policy",
 		"api", "attach", "checkpoint", "config", "console", "create", "destroy", "exec",
 		"file", "info", "list", "proxy", "restore", "sessions", "url", "use",
 	}

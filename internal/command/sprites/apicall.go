@@ -1,0 +1,120 @@
+package sprites
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+
+	sprites "github.com/superfly/sprites-go"
+)
+
+// apiCall sends an authenticated request to the Sprites API for an endpoint
+// the SDK does not wrap. A non-nil body is sent as JSON. A response with an
+// error status is closed and returned as an error, an *sprites.APIError when
+// the API described it; otherwise the caller closes the body.
+func (s *session) apiCall(ctx context.Context, method, path string, body any) (*http.Response, error) {
+	var reader io.Reader
+	if body != nil {
+		data, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+
+		reader = bytes.NewReader(data)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, method, s.APIURL+path, reader)
+	if err != nil {
+		return nil, err
+	}
+
+	req.Header.Set("Authorization", "Bearer "+s.Token)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+
+	if resp.StatusCode >= 400 {
+		defer resp.Body.Close() //nolint:errcheck
+
+		return nil, apiError(resp)
+	}
+
+	return resp, nil
+}
+
+// getJSON reads the JSON reply to a GET request for path into v.
+func (s *session) getJSON(ctx context.Context, path string, v any) error {
+	resp, err := s.apiCall(ctx, http.MethodGet, path, nil)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close() //nolint:errcheck
+
+	return json.NewDecoder(resp.Body).Decode(v)
+}
+
+// apiError describes a failed response. Newer endpoints nest the code and
+// message under "error", which the SDK's parser does not read, so try that
+// shape first and fall back to responseError.
+func apiError(resp *http.Response) error {
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+
+	var structured struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+
+	if json.Unmarshal(body, &structured) == nil && (structured.Error.Code != "" || structured.Error.Message != "") {
+		return &sprites.APIError{
+			StatusCode: resp.StatusCode,
+			ErrorCode:  structured.Error.Code,
+			Message:    structured.Error.Message,
+			RequestID:  resp.Header.Get("Fly-Request-Id"),
+		}
+	}
+
+	resp.Body = io.NopCloser(bytes.NewReader(body))
+
+	return responseError(resp)
+}
+
+// spritePath is the API path of a sprite, or of path below it when path is
+// not empty.
+func spritePath(name, path string) string {
+	p := "/v1/sprites/" + url.PathEscape(name)
+	if path != "" {
+		p += "/" + path
+	}
+
+	return p
+}
+
+// requireSprites2 fails when the API says the sprite runs on Sprites 1,
+// which lacks the operation what names, such as "stop". Asking first matters:
+// a request for an operation a Sprites 1 sprite lacks would wake it before
+// failing. A sprite the API does not say a backend for is let through.
+func (s *session) requireSprites2(ctx context.Context, name, what string) error {
+	var info struct {
+		Backend string `json:"backend"`
+	}
+	if err := s.getJSON(ctx, spritePath(name, ""), &info); err != nil {
+		return fmt.Errorf("failed to look up sprite %s: %w", name, err)
+	}
+
+	if info.Backend == "sprites_1" {
+		return fmt.Errorf("%s is not available for sprite %s, which runs on Sprites 1", what, name)
+	}
+
+	return nil
+}
