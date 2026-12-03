@@ -3,6 +3,8 @@ package state
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"path/filepath"
 
 	"github.com/superfly/flyctl/internal/config"
@@ -16,6 +18,15 @@ const (
 	workDirKey
 	configDirKey
 )
+
+// WithLocalHostname prepares the host name used to label browser sessions.
+func WithLocalHostname(ctx context.Context) (context.Context, error) {
+	hostname, err := os.Hostname()
+	if err != nil {
+		return nil, fmt.Errorf("failed determining hostname: %w", err)
+	}
+	return WithHostname(ctx, hostname), nil
+}
 
 // WithHostname returns a copy of ctx that carries hostname.
 func WithHostname(ctx context.Context, hostname string) context.Context {
