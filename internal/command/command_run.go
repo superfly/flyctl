@@ -24,6 +24,7 @@ import (
 	"github.com/superfly/flyctl/internal/cmdutil"
 	"github.com/superfly/flyctl/internal/env"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flag/validation"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/launchdarkly"
@@ -382,6 +383,9 @@ func DetermineMounts(ctx context.Context, appName string, mounts []fly.MachineMo
 		splittedIDDestOpts := strings.Split(v, ":")
 		if len(splittedIDDestOpts) < 2 {
 			return nil, fmt.Errorf("Can't infer volume and mount path from '%s'", v)
+		}
+		if err := validation.TrimSelectors("volume ID or name", splittedIDDestOpts[:1]); err != nil {
+			return nil, err
 		}
 		volID := splittedIDDestOpts[0]
 		mountPath := splittedIDDestOpts[1]

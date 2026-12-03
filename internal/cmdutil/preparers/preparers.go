@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/spf13/pflag"
@@ -173,7 +174,14 @@ func ApplyAliases(ctx context.Context) (context.Context, error) {
 				invalidTypes = append(invalidTypes, fmt.Sprintf("%s (%s) and %s (%s)", name, origFlag.Value.Type(), alias, aliasFlag.Value.Type()))
 			}
 			if !gotValue && aliasFlag.Changed {
-				err := origFlag.Value.Set(aliasFlag.Value.String())
+				var err error
+				originalList, originalIsList := origFlag.Value.(pflag.SliceValue)
+				aliasList, aliasIsList := aliasFlag.Value.(pflag.SliceValue)
+				if originalIsList && aliasIsList {
+					err = originalList.Replace(slices.Clone(aliasList.GetSlice()))
+				} else {
+					err = origFlag.Value.Set(aliasFlag.Value.String())
+				}
 				if err != nil {
 					panic(err)
 				}

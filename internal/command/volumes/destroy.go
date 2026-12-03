@@ -9,6 +9,7 @@ import (
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flag/validation"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/prompt"
@@ -35,7 +36,7 @@ required without a terminal. To keep a copy of the data, run
 		command.RequireSession,
 		command.LoadAppNameIfPresent,
 	)
-	cmd.Args = cobra.ArbitraryArgs
+	cmd.Args = validation.SelectorArgs("volume ID", cobra.ArbitraryArgs)
 	cmd.Aliases = []string{"delete", "rm"}
 
 	flag.Add(cmd,

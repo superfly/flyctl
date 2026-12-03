@@ -19,6 +19,20 @@ func TestLoadTOMLAppConfigWithAppName(t *testing.T) {
 	assert.Equal(t, p.AppName, "test-app")
 }
 
+// Ensure primary_region is trimmed without normalizing adjacent config values.
+func TestLoadTOMLPrimaryRegionWhitespace(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fly.toml")
+	require.NoError(t, os.WriteFile(path, []byte("primary_region = \" iad\\r\"\n[env]\nVALUE = \" preserve \"\n"), 0o600))
+	cfg, err := LoadConfig(path)
+	require.NoError(t, err)
+	require.Equal(t, "iad", cfg.PrimaryRegion)
+	require.Equal(t, " preserve ", cfg.Env["VALUE"])
+
+	require.NoError(t, os.WriteFile(path, []byte("primary_region = \" \\t\"\n"), 0o600))
+	_, err = LoadConfig(path)
+	require.ErrorContains(t, err, "primary_region cannot be only whitespace")
+}
+
 func TestLoadTOMLAppConfigWithBuilderName(t *testing.T) {
 	const path = "./testdata/build.toml"
 

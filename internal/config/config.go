@@ -13,6 +13,7 @@ import (
 	"github.com/superfly/flyctl/internal/env"
 	"github.com/superfly/flyctl/internal/flag/flagctx"
 	"github.com/superfly/flyctl/internal/flag/flagnames"
+	"github.com/superfly/flyctl/internal/flag/validation"
 )
 
 const (
@@ -137,6 +138,13 @@ func Load(ctx context.Context, path string) (*Config, error) {
 	// Finally, apply command line options, overriding any previous setting
 	cfg.applyFlags(flagctx.FromContext(ctx))
 
+	var err error
+	if cfg.Organization, err = validation.TrimSelector("organization slug", cfg.Organization); err != nil {
+		return nil, err
+	}
+	if cfg.Region, err = validation.TrimSelector("region code", cfg.Region); err != nil {
+		return nil, err
+	}
 	return cfg, nil
 }
 

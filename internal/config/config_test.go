@@ -10,7 +10,31 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/flyctl/internal/flag/flagctx"
+	"github.com/superfly/flyctl/internal/flag/flagnames"
 )
+
+// Ensure config trims chosen environment selectors and gives the organization flag precedence.
+func TestLoadTrimsOrganizationAndRegion(t *testing.T) {
+	t.Setenv(orgEnvKey, " env-org\r")
+	t.Setenv(regionEnvKey, "\t iad ")
+	path := filepath.Join(t.TempDir(), FileName)
+	flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	flags.String(flagnames.Org, "", "")
+	ctx := flagctx.NewContext(t.Context(), flags)
+	cfg, err := Load(ctx, path)
+	require.NoError(t, err)
+	require.Equal(t, "env-org", cfg.Organization)
+	require.Equal(t, "iad", cfg.Region)
+
+	t.Setenv(orgEnvKey, " \r")
+	_, err = Load(ctx, path)
+	require.ErrorContains(t, err, "organization slug cannot be only whitespace")
+
+	require.NoError(t, flags.Set(flagnames.Org, " flag-org\r"))
+	cfg, err = Load(ctx, path)
+	require.NoError(t, err)
+	require.Equal(t, "flag-org", cfg.Organization)
+}
 
 // TestSendMetricsPrecedence tests that the env var overrides the config file if present
 func TestSendMetricsPrecedence(t *testing.T) {

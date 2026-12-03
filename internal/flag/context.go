@@ -141,6 +141,9 @@ func GetOrg(ctx context.Context) string {
 	if org == "" {
 		org = env.First("FLY_ORG")
 	}
+	if slug := strings.TrimSpace(org); slug != "" {
+		return slug
+	}
 
 	return org
 }

@@ -15,6 +15,7 @@ import (
 	"github.com/superfly/flyctl/internal/appsecrets"
 	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flag/validation"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	mach "github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/watch"
@@ -120,9 +121,14 @@ func runMachineClone(ctx context.Context) (err error) {
 	flapsClient := flapsutil.ClientFromContext(ctx)
 
 	var vol *fly.Volume
-	if volumeInfo := flag.GetString(ctx, "attach-volume"); volumeInfo != "" {
-		splitVolumeInfo := strings.Split(volumeInfo, ":")
-		volID := splitVolumeInfo[0]
+	var volID string
+	volumeInfo := flag.GetString(ctx, "attach-volume")
+	splitVolumeInfo := strings.Split(volumeInfo, ":")
+	if volumeInfo != "" {
+		if err := validation.TrimSelectors("volume ID", splitVolumeInfo[:1]); err != nil {
+			return err
+		}
+		volID = splitVolumeInfo[0]
 
 		vol, err = flapsClient.GetVolume(ctx, appName, volID)
 		if err != nil {
@@ -168,11 +174,7 @@ func runMachineClone(ctx context.Context) (err error) {
 		fmt.Fprintf(io.Out, "Auto destroy enabled and will destroy Machine on exit. Use --clear-auto-destroy to remove this setting.\n")
 	}
 
-	var volID string
-	if volumeInfo := flag.GetString(ctx, "attach-volume"); volumeInfo != "" {
-		splitVolumeInfo := strings.Split(volumeInfo, ":")
-		volID = splitVolumeInfo[0]
-
+	if volumeInfo != "" {
 		if len(source.Config.Mounts) > 1 {
 			return fmt.Errorf("Can't use --attach-volume for Machines with more than 1 volume.")
 		} else if len(source.Config.Mounts) == 0 && len(splitVolumeInfo) != 2 {

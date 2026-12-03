@@ -149,8 +149,9 @@ func TestClusterFromFlagOrSelect_WithFlagContext(t *testing.T) {
 		assert.Contains(t, err.Error(), "managed postgres cluster \"wrong-cluster-id\" not found")
 	})
 
-	t.Run("cluster found by ID", func(t *testing.T) {
-		cluster, _, err := ClusterFromArgOrSelect(ctx, "test-cluster-123", "test-org")
+	// Ensure a padded cluster ID resolves the same cluster as the canonical ID.
+	t.Run("cluster found by padded ID", func(t *testing.T) {
+		cluster, _, err := ClusterFromArgOrSelect(ctx, " test-cluster-123\r", "test-org")
 		require.NoError(t, err)
 		assert.Equal(t, expectedCluster.Id, cluster.Id)
 		assert.Equal(t, expectedCluster.Name, cluster.Name)

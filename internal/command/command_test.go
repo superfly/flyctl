@@ -40,18 +40,18 @@ func TestNormalizeAppFlag(t *testing.T) {
 	fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
 	fs.String(flagnames.App, "", "")
 	ctx := flag.NewContext(context.Background(), fs)
-	result, err := normalizeAppFlag(ctx)
+	result, err := normalizeSelectorFlags(ctx)
 	require.NoError(t, err)
 	require.False(t, flag.IsSpecified(result, flagnames.App))
 
 	require.NoError(t, fs.Set(flagnames.App, " my-app\r"))
-	result, err = normalizeAppFlag(ctx)
+	result, err = normalizeSelectorFlags(ctx)
 	require.NoError(t, err)
 	require.True(t, flag.IsSpecified(result, flagnames.App))
 	require.Equal(t, "my-app", flag.GetApp(result))
 
 	require.NoError(t, fs.Set(flagnames.App, " \r"))
-	_, err = normalizeAppFlag(ctx)
+	_, err = normalizeSelectorFlags(ctx)
 	require.ErrorContains(t, err, "app name cannot be only whitespace")
 }
 

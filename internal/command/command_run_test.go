@@ -22,6 +22,18 @@ import (
 	"github.com/superfly/flyctl/iostreams"
 )
 
+// Ensure a pasted volume ID is trimmed independently of its mount path.
+func TestDetermineMountsTrimsVolumeID(t *testing.T) {
+	fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	fs.StringSlice("volume", []string{" vol_123\r:/data with spaces "}, "")
+	ctx := flag.NewContext(t.Context(), fs)
+	mounts, err := DetermineMounts(ctx, "test-app", nil, "iad")
+	require.NoError(t, err)
+	require.Len(t, mounts, 1)
+	require.Equal(t, "vol_123", mounts[0].Volume)
+	require.Equal(t, "/data with spaces ", mounts[0].Path)
+}
+
 func TestParsePortFlag(t *testing.T) {
 	t.Run("single port", func(t *testing.T) {
 		internalPort, proto, port, start, end, handlers, err := parsePortFlag("443:8080/tcp:tls:http")

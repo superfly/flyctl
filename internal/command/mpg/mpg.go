@@ -12,6 +12,7 @@ import (
 	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flag/validation"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/prompt"
@@ -79,6 +80,10 @@ func clusterIDRequired(ctx context.Context) error {
 // the given organization.
 // It prompts for the org if the org slug is not provided.
 func ClusterFromArgOrSelect(ctx context.Context, clusterID, orgSlug string) (*mpg.Cluster, string, error) {
+	clusterID, err := validation.TrimSelector("cluster ID", clusterID)
+	if err != nil {
+		return nil, orgSlug, err
+	}
 	mpgv1Client := mpgv1.ClientFromContext(ctx)
 	mpgClient := flapsutil.ClientFromContext(ctx)
 

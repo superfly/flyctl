@@ -35,6 +35,7 @@ import (
 	"github.com/superfly/flyctl/internal/env"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flag/flagnames"
+	"github.com/superfly/flyctl/internal/flag/validation"
 	"github.com/superfly/flyctl/internal/incidents"
 	"github.com/superfly/flyctl/internal/logger"
 	"github.com/superfly/flyctl/internal/metrics"
@@ -69,7 +70,7 @@ func New(usage, short, long string, fn Runner, p ...preparers.Preparer) *cobra.C
 // I don't like this, but it's shippable until someone else fixes it
 var commonPreparers = []preparers.Preparer{
 	preparers.ApplyAliases,
-	normalizeAppFlag,
+	normalizeSelectorFlags,
 	determineHostname,
 	determineWorkingDir,
 	preparers.DetermineConfigDir,
@@ -952,26 +953,6 @@ func RequireAppNameNoFlag(ctx context.Context) (context.Context, error) {
 	return requireAppName(ctx, false)
 }
 
-func normalizeAppFlag(ctx context.Context) (context.Context, error) {
-	raw := flag.GetApp(ctx)
-	name, err := trimAppName(raw)
-	if err != nil {
-		return nil, err
-	}
-	if name != raw {
-		return ctx, flag.FromContext(ctx).Set(flagnames.App, name)
-	}
-	return ctx, nil
-}
-
-func trimAppName(raw string) (string, error) {
-	name := strings.TrimSpace(raw)
-	if raw != "" && name == "" {
-		return "", errors.New("app name cannot be only whitespace")
-	}
-	return name, nil
-}
-
 func requireAppName(ctx context.Context, useFlag bool) (context.Context, error) {
 	ctx, err := LoadAppConfigIfPresent(ctx)
 	if err != nil {
@@ -994,7 +975,7 @@ func requireAppName(ctx context.Context, useFlag bool) (context.Context, error) 
 	if name == "" {
 		return nil, ErrRequireAppName
 	}
-	name, err = trimAppName(name)
+	name, err = validation.TrimSelector("app name", name)
 	if err != nil {
 		return nil, err
 	}
