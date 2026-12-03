@@ -48,7 +48,10 @@ func TestServicesStatus(t *testing.T) {
 			"desired_state": "running",
 			"restart":       "always",
 			"process":       map[string]any{"argv": []string{"bin/server"}},
-			"runtime":       map[string]any{"running": false, "error": "vm_not_running"},
+			"runtime": map[string]any{
+				"running": false, "error": "vm_not_running", "desired_state": "running", "restart": "always",
+				"circuit_open": nil, "last_exit_status": nil, "restart_backoff_ms": 1000,
+			},
 		}})
 	}))
 
@@ -57,9 +60,13 @@ func TestServicesStatus(t *testing.T) {
 	require.NoError(t, runServicesStatus(e.ctx, testSession(api)))
 
 	assert.Equal(t, "GET /v1/sprites/dev/services/web", api.requests[1])
-	assert.Contains(t, e.out.String(), "Running:         no\n")
-	assert.Contains(t, e.out.String(), "Error:           vm_not_running\n")
-	assert.Contains(t, e.out.String(), "Command:         bin/server\n")
+	out := e.out.String()
+	assert.Contains(t, out, "Running:             no\n")
+	assert.Contains(t, out, "Error:               vm_not_running\n")
+	assert.Contains(t, out, "Command:             bin/server\n")
+	assert.Contains(t, out, "Restart backoff ms:  1000\n")
+	assert.NotContains(t, out, "<nil>", "empty runtime values are left out")
+	assert.Equal(t, 1, strings.Count(out, "Restart:"), "the definition's restart policy is shown once")
 }
 
 func TestServicesStatusJSON(t *testing.T) {
@@ -121,4 +128,13 @@ func TestServicesRefuseSprites1(t *testing.T) {
 
 	e := newEnv(t, newServicesList(), "dev")
 	require.ErrorContains(t, runServicesList(e.ctx, testSession(api)), "which runs on Sprites 1")
+
+	e = newEnv(t, newServicesStatus(), "dev", "web")
+	require.ErrorContains(t, runServicesStatus(e.ctx, testSession(api)), "which runs on Sprites 1")
+
+	e = newEnv(t, newServiceControl("stop", "Stop a service", "Stopped"), "dev", "web")
+	require.ErrorContains(t, runServiceControl(e.ctx, testSession(api), "stop", "Stopped"), "which runs on Sprites 1")
+
+	e = newEnv(t, newServicesLogs(), "dev", "web")
+	require.ErrorContains(t, runServicesLogs(e.ctx, testSession(api)), "which runs on Sprites 1")
 }

@@ -90,7 +90,7 @@ func TestLogsStreamErrors(t *testing.T) {
 		want  string
 	}{
 		{[]string{`{"type":"error","error":{"code":"rate_limited","message":"too many log streams"}}`}, "failed to read logs: too many log streams (rate_limited)"},
-		{[]string{`{"type":"log","at_ms":1,"data":"a"}`}, "ended the log stream early"},
+		{[]string{`{"type":"log","at_ms":1,"data":"a"}`}, "the Sprites API ended the log stream early"},
 	} {
 		api := newFakeAPI(t, withBackend("sprites_2", func(w http.ResponseWriter, r *http.Request) {
 			ndjsonReply(w, tc.lines...)

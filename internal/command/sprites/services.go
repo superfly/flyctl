@@ -186,7 +186,7 @@ without being woken.
 	)
 
 	cmd := newCommand("status [flags] [sprite-name] <service>", short, long, runServicesStatus)
-	setSpriteArgs(cmd, spriteArgsName)
+	setSpriteArgs(cmd, spriteArgsBeforeLast)
 	cmd.Args = cobra.RangeArgs(1, 2)
 	cmd.Aliases = []string{"show"}
 	cmd.Example = `  fly sprites services status web
@@ -231,7 +231,7 @@ func runServicesStatus(ctx context.Context, s *session) error {
 
 	field := func(label, value string) {
 		if value != "" {
-			fmt.Fprintf(ios.Out, "%-16s %s\n", label+":", value)
+			fmt.Fprintf(ios.Out, "%-20s %s\n", label+":", value)
 		}
 	}
 
@@ -252,10 +252,16 @@ func runServicesStatus(ctx context.Context, s *session) error {
 	field("Running", running)
 
 	// The runtime state comes from inside the sprite, so print whatever
-	// else it reports, such as the process ID or the last error.
+	// else it reports, such as the process ID or the last error, leaving out
+	// empty values and what the definition already showed.
 	keys := make([]string, 0, len(svc.Runtime))
-	for k := range svc.Runtime {
-		if k != "" && k != "running" {
+	for k, v := range svc.Runtime {
+		switch k {
+		case "", "running", "desired_state", "restart":
+			continue
+		}
+
+		if v != nil {
 			keys = append(keys, k)
 		}
 	}
@@ -278,7 +284,7 @@ result.
 	cmd := newCommand(action+" [flags] [sprite-name] <service>", short, long, func(ctx context.Context, s *session) error {
 		return runServiceControl(ctx, s, action, done)
 	})
-	setSpriteArgs(cmd, spriteArgsName)
+	setSpriteArgs(cmd, spriteArgsBeforeLast)
 	cmd.Args = cobra.RangeArgs(1, 2)
 	cmd.Example = fmt.Sprintf(`  fly sprites services %s web
   fly sprites services %s my-sprite web --json`, action, action)
@@ -362,7 +368,7 @@ the recent lines and exits. --json prints each line as a JSON object.
 	)
 
 	cmd := newCommand("logs [flags] [sprite-name] <service>", short, long, runServicesLogs)
-	setSpriteArgs(cmd, spriteArgsName)
+	setSpriteArgs(cmd, spriteArgsBeforeLast)
 	cmd.Args = cobra.RangeArgs(1, 2)
 	cmd.Example = `  fly sprites services logs web
   fly sprites services logs my-sprite web --no-tail`

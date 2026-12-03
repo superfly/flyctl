@@ -74,6 +74,7 @@ func TestCommandTree(t *testing.T) {
 
 	assert.ElementsMatch(t, []string{"create", "list", "info", "delete", "restore"}, subcommands("checkpoint"))
 	assert.ElementsMatch(t, []string{"list", "attach", "kill"}, subcommands("sessions"))
+	assert.ElementsMatch(t, []string{"list", "status", "start", "stop", "restart", "logs"}, subcommands("services"))
 	assert.ElementsMatch(t, []string{"edit", "push", "pull"}, subcommands("file"))
 	assert.ElementsMatch(t, []string{"update"}, subcommands("config"))
 	assert.ElementsMatch(t, []string{"update"}, subcommands("url"))
