@@ -177,6 +177,7 @@ func consoleArgs(cmd *cobra.Command, args []string) error {
 			return nil
 		}
 	}
+
 	return errors.New("unexpected positional argument with --command: the shell may have split the remote command; pass the entire -C value as one quoted argument")
 }
 
