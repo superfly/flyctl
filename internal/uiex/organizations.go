@@ -3,6 +3,7 @@ package uiex
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -96,6 +97,10 @@ func (c *Client) GetOrganization(ctx context.Context, orgSlug string) (*Organiza
 	req.Header.Add("Content-Type", "application/json")
 
 	res, err := c.httpClient.Do(req)
+	if ctx.Err() == nil && (errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)) {
+		res, err = c.httpClient.Do(req.Clone(ctx))
+	}
+
 	if err != nil {
 		return nil, err
 	}

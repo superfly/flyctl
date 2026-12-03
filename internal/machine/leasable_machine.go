@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/jpillora/backoff"
@@ -451,14 +452,14 @@ func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeou
 		updateMachine, err := lm.flapsClient.Get(waitCtx, lm.appName, lm.Machine().ID)
 		switch {
 		case errors.Is(waitCtx.Err(), context.Canceled):
-			tracing.RecordErrorEvent(waitCtx, span, err)
+			tracing.RecordErrorEvent(waitCtx, span, waitCtx.Err())
 
-			return err
+			return waitCtx.Err()
 		case errors.Is(waitCtx.Err(), context.DeadlineExceeded):
-			tracing.RecordErrorEvent(waitCtx, span, err)
+			tracing.RecordErrorEvent(waitCtx, span, waitCtx.Err())
 
-			return fmt.Errorf("timeout reached waiting for health checks to pass for machine %s: %w", lm.Machine().ID, err)
-		case err != nil && flapsutil.IsTransientFlapsError(err):
+			return fmt.Errorf("timeout reached waiting for health checks to pass for machine %s: %w", lm.Machine().ID, waitCtx.Err())
+		case err != nil && (errors.Is(err, syscall.EADDRNOTAVAIL) || flapsutil.IsTransientFlapsError(err)):
 			// A transient Get during health polling is common (flaps' 408 when
 			// its call to flyd times out, brief 5xx blips). Sleep and try
 			// again — the outer waitCtx will cap total time.

@@ -1,0 +1,151 @@
+package machine
+
+import (
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/flyctl/internal/appconfig"
+	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/iostreams"
+)
+
+const startRateLimit = "resource_exhausted: rate limit exceeded"
+
+func TestRateLimitedStart(t *testing.T) {
+	for _, tc := range []struct {
+		name                        string
+		first, second               int
+		firstMessage, secondMessage string
+		wait                        bool
+		want                        []string
+		wantError                   string
+	}{
+		{"retry and wait", 429, 200, startRateLimit, "", true, []string{"start", "start", "wait"}, ""},
+		{"still limited", 429, 429, startRateLimit, startRateLimit, false, []string{"start", "start"}, startRateLimit},
+		{"replacement after retry", 429, 412, startRateLimit, "failed_precondition: machine getting replaced, refusing to start", false, []string{"start", "start"}, "machine getting replaced"},
+		{"creation after retry", 429, 412, startRateLimit, "failed_precondition: unable to start machine from current state: 'created'", false, []string{"start", "start"}, "unable to start"},
+		{"other throttle", 429, 200, "another throttle", "", false, []string{"start"}, "another throttle"},
+		{"other status", 403, 200, startRateLimit, "", false, []string{"start"}, startRateLimit},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				before := time.Now()
+				var calls []string
+				err := runRateLimitFixture(t, t.Context(), tc.wait, "stopped", "stopped", &calls, func(attempt int) (int, string) {
+					if attempt == 1 {
+						return tc.first, tc.firstMessage
+					}
+					return tc.second, tc.secondMessage
+				})
+				if tc.first == 429 && tc.firstMessage == startRateLimit {
+					require.Equal(t, time.Second, time.Since(before))
+				}
+				require.Equal(t, tc.want, calls)
+				if tc.wantError == "" {
+					require.NoError(t, err)
+				} else {
+					require.ErrorContains(t, err, tc.wantError)
+					require.NotContains(t, err.Error(), "retrying rate-limited start")
+				}
+			})
+		})
+	}
+}
+
+func TestRateLimitedStartRechecksState(t *testing.T) {
+	for _, tc := range []struct {
+		initial, current string
+		starts           int
+		wantErr          bool
+	}{
+		{"suspended", "suspended", 2, false}, {"failed", "failed", 2, false}, {"archived", "archived", 2, false},
+		{"stopped", "started", 1, false}, {"suspended", "stopped", 1, true},
+	} {
+		t.Run(tc.initial+" to "+tc.current, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var calls []string
+				err := runRateLimitFixture(t, t.Context(), false, tc.initial, tc.current, &calls, func(attempt int) (int, string) {
+					if attempt == 1 {
+						return 429, startRateLimit
+					}
+					return 200, ""
+				})
+				require.Len(t, calls, tc.starts)
+				if tc.wantErr {
+					require.ErrorContains(t, err, "before retrying start")
+				} else {
+					require.NoError(t, err)
+				}
+			})
+		})
+	}
+}
+
+func TestCancelRateLimitedStart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		before := time.Now()
+		var calls []string
+		err := runRateLimitFixture(t, ctx, false, "stopped", "stopped", &calls, func(int) (int, string) {
+			time.AfterFunc(100*time.Millisecond, cancel)
+			return 429, startRateLimit
+		})
+		require.Equal(t, 100*time.Millisecond, time.Since(before))
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, []string{"start"}, calls)
+	})
+}
+
+func runRateLimitFixture(t *testing.T, ctx context.Context, wait bool, initialState, currentState string, calls *[]string, start func(int) (int, string)) error {
+	t.Helper()
+	const path = "/v1/apps/test-app/machines/test-machine"
+	client, err := flaps.NewWithOptions(ctx, flaps.NewClientOpts{Transport: startTransport(func(r *http.Request) (*http.Response, error) {
+		status, body := 200, "{}"
+		switch r.Method + " " + r.URL.Path {
+		case "GET " + path:
+			state := initialState
+			if len(*calls) > 0 {
+				state = currentState
+			}
+			body = fmt.Sprintf(`{"id":"test-machine","instance_id":"v1","version":"v1","host_status":"ok","state":%q}`, state)
+		case "POST " + path + "/lease", "GET " + path + "/lease":
+			body = fmt.Sprintf(`{"data":{"nonce":"held","version":"v1","expires_at":%d}}`, time.Now().Add(time.Minute).Unix())
+		case "POST " + path + "/start":
+			*calls = append(*calls, "start")
+			var message string
+			status, message = start(len(*calls))
+			if status != 200 {
+				body = fmt.Sprintf(`{"error":%q}`, message)
+			}
+		case "GET " + path + "/wait":
+			*calls = append(*calls, "wait")
+			require.Equal(t, "started", r.URL.Query().Get("state"))
+		case "DELETE " + path + "/lease":
+		default:
+			return nil, fmt.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+
+		return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})})
+	require.NoError(t, err)
+	cmd := newStart()
+	args := []string{"test-machine"}
+	if wait {
+		args = append(args, "--wait")
+	}
+	require.NoError(t, cmd.ParseFlags(args))
+	ios, _, _, _ := iostreams.Test()
+	ctx = iostreams.NewContext(flag.NewContext(ctx, cmd.Flags()), ios)
+
+	return runMachineStart(flapsutil.NewContextWithClient(appconfig.WithName(ctx, "test-app"), client))
+}

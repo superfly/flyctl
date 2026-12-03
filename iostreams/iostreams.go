@@ -48,6 +48,7 @@ type IOStreams struct {
 	pagerProcess *os.Process
 
 	neverPrompt bool
+	agentRun    string
 
 	TempFileOverride *os.File
 }
@@ -243,6 +244,20 @@ func (s *IOStreams) StopPager() {
 
 func (s *IOStreams) SetNeverPrompt(v bool) {
 	s.neverPrompt = v
+}
+
+// SetAgentRun records the environment variable showing that a coding agent
+// ran flyctl, or "" for none.
+func (s *IOStreams) SetAgentRun(marker string) {
+	s.agentRun = marker
+}
+
+// AgentRun names the environment variable showing that a coding agent ran
+// flyctl, whether or not FLY_NO_PROMPT=1 is also set, or is "" when no agent
+// did or FLY_NO_PROMPT=0 says a person is answering. fly status --watch uses
+// it to refuse rather than run until a Ctrl-C that never comes.
+func (s *IOStreams) AgentRun() string {
+	return s.agentRun
 }
 
 func (s *IOStreams) StartProgressIndicator() {

@@ -11,6 +11,7 @@ import (
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flag/flagnames"
 	"github.com/superfly/flyctl/internal/uiex/mpg"
+	"github.com/superfly/flyctl/proxy"
 )
 
 func newProxy() (cmd *cobra.Command) {
@@ -51,13 +52,19 @@ required. To open psql directly, use ` + "`fly mpg connect`" + `.`
 }
 
 func runProxy(ctx context.Context) (err error) {
+	localProxyPort := flag.GetString(ctx, flagnames.LocalPort)
+
+	// Fail before the cluster lookup and tunnel setup, which take several
+	// seconds, so a caller that restarts the proxy learns the port is taken.
+	if err := proxy.CheckLocalPort(flag.GetBindAddr(ctx), localProxyPort); err != nil {
+		return err
+	}
+
 	clusterID := flag.FirstArg(ctx)
 	cluster, orgSlug, err := ClusterFromArgOrSelect(ctx, clusterID, "")
 	if err != nil {
 		return err
 	}
-
-	localProxyPort := flag.GetString(ctx, flagnames.LocalPort)
 
 	// Resolve org slug alias for wireguard tunnel
 	resolvedOrgSlug, err := AliasedOrganizationSlug(ctx, orgSlug)

@@ -20,6 +20,7 @@ import (
 	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/flyutil"
 )
 
@@ -107,8 +108,19 @@ func once(ctx context.Context, out io.Writer) (err error) {
 
 func runWatch(ctx context.Context) (err error) {
 	streams := iostreams.FromContext(ctx)
-	if !streams.IsInteractive() {
-		err = errors.New("--watch is not supported for non-interactive sessions")
+	// --watch never prompts, so FLY_NO_PROMPT=1 in a terminal doesn't stop it.
+	// It runs until Ctrl-C, though, so it needs a person at a terminal: not a
+	// coding agent, which would wait until its tool timed out.
+	terminal := streams.IsStdinTTY() && streams.IsStdoutTTY()
+	if marker := streams.AgentRun(); !terminal || marker != "" {
+		suggestion := "Run fly status without --watch to see the status once."
+		if terminal {
+			// There is a terminal, so say why it doesn't count, and how a
+			// person whose shell inherited the marker gets --watch back.
+			suggestion = marker + " is set, so flyctl assumes a coding agent ran it, and --watch runs until Ctrl-C. " +
+				suggestion + " If a person is at this terminal, set FLY_NO_PROMPT=0."
+		}
+		err = flyerr.WithSuggestion(errors.New("--watch is not supported for non-interactive sessions"), suggestion)
 
 		return
 	}

@@ -98,13 +98,11 @@ func Run(ctx context.Context, io *iostreams.IOStreams, args ...string) int {
 
 	cmd, err = root.ExecuteContextC(ctx, cmd)
 
-	// A command that relays another process's exit status worked, whatever
-	// that status was.
 	var exitCodeErr *flyerr.ExitCodeError
 	relayedExit := errors.As(err, &exitCodeErr)
 
 	if cmd != nil {
-		metrics.RecordCommandFinish(cmd, err != nil && !relayedExit)
+		metrics.RecordCommandFinish(cmd, commandOutcome(err))
 	}
 
 	// shutdown background tasks, giving up to 5s for them to finish
@@ -144,12 +142,21 @@ func Run(ctx context.Context, io *iostreams.IOStreams, args ...string) int {
 	}
 }
 
-// setNeverPromptFromEnv turns prompts off when FLY_NO_PROMPT is truthy, for
-// callers such as coding agents that run flyctl under a pseudo-terminal that
-// nobody answers.
-func setNeverPromptFromEnv(io *iostreams.IOStreams) {
-	if env.IsTruthy("FLY_NO_PROMPT") {
-		io.SetNeverPrompt(true)
+// commandOutcome says how a command ended for its stats. A command that
+// relays another process's exit status worked, whatever that status was.
+func commandOutcome(err error) metrics.Outcome {
+	var exitCodeErr *flyerr.ExitCodeError
+	var childExit *tracecmd.ExitError
+
+	switch {
+	case err == nil:
+		return metrics.OutcomeOK
+	case errors.As(err, &exitCodeErr), errors.As(err, &childExit):
+		return metrics.OutcomeRelayedExit
+	case errors.Is(err, context.Canceled), errors.Is(err, terminal.InterruptErr):
+		return metrics.OutcomeInterrupted
+	default:
+		return metrics.OutcomeError
 	}
 }
 
@@ -209,6 +216,15 @@ func printError(io *iostreams.IOStreams, cs *iostreams.ColorScheme, cmd *cobra.C
 		fmt.Fprintln(io.ErrOut)
 	}
 
+	// nonInteractiveSuggestion already explains the agent case, and an error
+	// with its own suggestion explains itself: its generic "pass a flag or
+	// --yes" advice wouldn't fit. fly status --watch names the agent marker
+	// and FLY_NO_PROMPT=0 in its suggestion.
+	if note := agentPromptNote(); note != "" && isPromptError(err) && nonInteractiveSuggestion(cmd, err) == "" && flyerr.GetErrorSuggestion(err) == "" {
+		fmt.Fprintln(io.ErrOut, wrapKeepingCode(note, 80))
+		fmt.Fprintln(io.ErrOut)
+	}
+
 	if docURL := flyerr.GetErrorDocUrl(err); docURL != "" {
 		fmt.Fprintln(io.ErrOut, "View more information at ", docURL)
 		fmt.Fprintln(io.ErrOut)
@@ -237,8 +253,37 @@ func nonInteractiveSuggestion(cmd *cobra.Command, err error) string {
 		help = cmd.CommandPath() + " --help"
 	}
 
-	return wrapKeepingCode(fmt.Sprintf("This command needed an answer to a prompt, but it isn't running in a terminal or FLY_NO_PROMPT is set. "+
-		"Pass the value as an argument or flag instead (see `%s`). Most confirmations can be skipped with `--yes`.", help), 80)
+	msg := fmt.Sprintf("This command needed an answer to a prompt, but %s. "+
+		"Pass the value as an argument or flag instead (see `%s`). Most confirmations can be skipped with `--yes`.", promptsOffReason(), help)
+	if optOut := agentPromptOptOut(); optOut != "" {
+		msg += " " + optOut
+	}
+
+	return wrapKeepingCode(msg, 80)
+}
+
+// notInteractivePhrases are how commands that check for a terminal themselves,
+// rather than through internal/prompt, say they needed one.
+var notInteractivePhrases = []string{
+	"when not running interactively",
+	"for non-interactive sessions",
+}
+
+// isPromptError reports whether err came from a prompt that couldn't be shown,
+// or from a command that needed a terminal.
+func isPromptError(err error) bool {
+	if prompt.IsNonInteractive(err) {
+		return true
+	}
+
+	msg := err.Error()
+	for _, phrase := range notInteractivePhrases {
+		if strings.Contains(msg, phrase) {
+			return true
+		}
+	}
+
+	return false
 }
 
 func printGHAErrorAnnotation(cmd *cobra.Command, err error) {
