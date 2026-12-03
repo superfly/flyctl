@@ -43,6 +43,8 @@ to use a Sprites API token instead.
 		newConsole(),
 		newAttach(),
 		newSessions(),
+		newLogs(),
+		newServices(),
 		newFile(),
 		newProxy(),
 		newAPI(),

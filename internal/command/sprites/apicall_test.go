@@ -1,0 +1,80 @@
+package sprites
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	sprites "github.com/superfly/sprites-go"
+)
+
+// withBackend answers a request for a sprite's details as the API does for a
+// sprite on backend, and passes every other request to next.
+func withBackend(backend string, next http.HandlerFunc) func(http.ResponseWriter, *http.Request) {
+	return func(w http.ResponseWriter, r *http.Request) {
+		rest, ok := strings.CutPrefix(r.URL.Path, "/v1/sprites/")
+		if r.Method == http.MethodGet && ok && rest != "" && !strings.Contains(rest, "/") {
+			writeJSONResponse(w, map[string]any{"name": rest, "backend": backend})
+			return
+		}
+
+		next(w, r)
+	}
+}
+
+func TestAPICallReadsNestedErrors(t *testing.T) {
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Fly-Request-Id", "req-1")
+		w.WriteHeader(http.StatusBadRequest)
+		writeJSONResponse(w, map[string]any{"error": map[string]any{"code": "invalid_keep_awake_duration", "message": "at most an hour"}})
+	})
+
+	_, err := testSession(api).apiCall(context.Background(), http.MethodPost, "/v1/sprites/dev/keep-awake", map[string]any{"duration_ms": 1})
+
+	var apiErr *sprites.APIError
+	require.True(t, errors.As(err, &apiErr), "got %v", err)
+	assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+	assert.Equal(t, "invalid_keep_awake_duration", apiErr.ErrorCode)
+	assert.Equal(t, "at most an hour", apiErr.Message)
+	assert.Equal(t, "req-1", apiErr.RequestID)
+	assert.JSONEq(t, `{"duration_ms":1}`, api.bodies[0])
+}
+
+func TestAPICallReadsFlatErrors(t *testing.T) {
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		writeJSONResponse(w, map[string]any{"error": "sprite not found"})
+	})
+
+	_, err := testSession(api).apiCall(context.Background(), http.MethodGet, "/v1/sprites/gone", nil)
+	require.ErrorContains(t, err, "sprite not found")
+	assert.Equal(t, []string{""}, api.bodies, "a request without a body sends none")
+}
+
+func TestRequireSprites2(t *testing.T) {
+	for _, tc := range []struct {
+		backend string
+		wantErr string
+	}{
+		{"sprites_2", ""},
+		{"", ""},
+		{"sprites_1", "stop is not available for sprite dev, which runs on Sprites 1"},
+	} {
+		api := newFakeAPI(t, withBackend(tc.backend, func(w http.ResponseWriter, r *http.Request) {
+			t.Errorf("unexpected request %s %s", r.Method, r.URL)
+		}))
+
+		err := testSession(api).requireSprites2(context.Background(), "dev", "stop")
+		if tc.wantErr == "" {
+			require.NoError(t, err, tc.backend)
+		} else {
+			require.EqualError(t, err, tc.wantErr)
+		}
+
+		assert.Equal(t, []string{"GET /v1/sprites/dev"}, api.requests)
+	}
+}
