@@ -61,6 +61,23 @@ func TestAPICallReadsFlatErrors(t *testing.T) {
 	assert.Equal(t, []string{""}, api.bodies, "a request without a body sends none")
 }
 
+func TestAPICallNamesTheRuleAtFault(t *testing.T) {
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		writeJSONResponse(w, map[string]any{"error": "unknown_policy_key", "rule": 0, "key": "ports"})
+	})
+
+	resp, err := testSession(api).apiCall(context.Background(), http.MethodPost, "/v1/sprites/dev/policy/network", map[string]any{"rules": []any{}})
+	if resp != nil {
+		_ = resp.Body.Close()
+	}
+
+	var apiErr *sprites.APIError
+	require.True(t, errors.As(err, &apiErr), "got %v", err)
+	assert.Equal(t, "unknown_policy_key", apiErr.ErrorCode)
+	assert.EqualError(t, err, `unknown_policy_key (rules[0], key "ports")`)
+}
+
 func TestRequireSprites2(t *testing.T) {
 	for _, tc := range []struct {
 		backend string
