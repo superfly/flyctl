@@ -51,5 +51,5 @@ func bindSocket(socket string) (net.Listener, error) {
 		err = fmt.Errorf("failed binding: %w", err)
 	}
 
-	return l, nil
+	return l, err
 }
