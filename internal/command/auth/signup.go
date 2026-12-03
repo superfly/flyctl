@@ -4,6 +4,7 @@ import (
 	"context"
 
 	"github.com/spf13/cobra"
+	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/command/auth/webauth"
 
 	"github.com/superfly/flyctl/internal/command"
@@ -26,6 +27,9 @@ instead. If you already have an account, use ` + "`fly auth login`" + `.`
 }
 
 func runSignup(ctx context.Context) error {
+	ctx, closeSession := fly.WithCLISessionClient(ctx)
+	defer closeSession()
+
 	token, err := webauth.RunWebLogin(ctx, true)
 	if err != nil {
 		return err

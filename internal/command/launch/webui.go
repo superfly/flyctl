@@ -25,10 +25,13 @@ import (
 
 // EditInWebUi launches a web-based editor for the app plan
 func (state *launchState) EditInWebUi(ctx context.Context) error {
+	ctx, closeSession := fly.WithCLISessionClient(ctx)
+	defer closeSession()
+
 	ctx, span := tracing.GetTracer().Start(ctx, "state.edit_in_web_ui")
 	defer span.End()
 
-	session, err := fly.StartCLISession(fmt.Sprintf("%s: %s", state2.Hostname(ctx), state.Plan.AppName), map[string]any{
+	session, err := fly.StartCLISessionContext(ctx, fmt.Sprintf("%s: %s", state2.Hostname(ctx), state.Plan.AppName), map[string]any{
 		"target":   "launch",
 		"metadata": state.Plan,
 	})
