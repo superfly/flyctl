@@ -130,7 +130,7 @@ runs, unless --no-port-forward is passed.
 	cmd.Aliases = []string{"x"}
 	cmd.Args = cobra.ArbitraryArgs
 	cmd.Example = `  fly sprites exec -- ls -la
-  fly sprites exec --dir /app --env KEY=value,FOO=bar -- env
+  fly sprites exec --dir /app -e KEY=value -e FOO=bar -- env
   printf 'hello' | fly sprites exec --stdin -- cat
   fly sprites exec --tty -- /bin/bash
   fly sprites exec -o my-org -s my-sprite -- npm start`
@@ -159,7 +159,7 @@ runs, unless --no-port-forward is passed.
 		flag.StringArray{
 			Name:        "env",
 			Shorthand:   "e",
-			Description: "Environment variables as KEY=value. Repeat the flag, or give it once with comma-separated pairs",
+			Description: "Environment variable as KEY=value (can be repeated)",
 		},
 		flag.Bool{
 			Name:        "stdin",
@@ -223,10 +223,27 @@ func runExec(ctx context.Context, s *session) error {
 		return err
 	}
 
+	envValues := flag.GetStringArray(ctx, "env")
+	env := parseEnv(envValues)
+
+	// Comma-separated pairs still work, as the sprite CLI took them, but a
+	// value with ",NAME=" in it can't be told apart from two pairs.
+	// The warning names the variables, not their values, which may be secret.
+	if len(envValues) == 1 && len(env) > 1 {
+		names := make([]string, len(env))
+		for i, pair := range env {
+			name, _, _ := strings.Cut(pair, "=")
+			names[i] = "-e " + name + "=..."
+		}
+
+		fmt.Fprintf(io.ErrOut, "Warning: one --env with comma-separated pairs is deprecated; use -e once per variable: %s\n",
+			strings.Join(names, " "))
+	}
+
 	opts := remoteOptions{
 		args:        args,
 		dir:         dir,
-		env:         parseEnv(flag.GetStringArray(ctx, "env")),
+		env:         env,
 		tty:         tty,
 		portForward: !flag.GetBool(ctx, "no-port-forward"),
 	}
