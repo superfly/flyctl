@@ -222,16 +222,16 @@ const (
 // validateBuilder returns a machine if it is available for building images.
 func (p *Provisioner) validateBuilder(ctx context.Context, app *flaps.App) (*fly.Machine, error) {
 	machine, err := p.validateBuilderMachine(ctx, app)
-	if err != nil {
+	if err != nil && !errors.Is(err, BuilderMachineNotStarted) {
 		// validateBuilderMachine returns a machine even if there is an error.
 		return machine, err
 	}
 
-	if isBuildkitMachine(machine) == p.UseBuildkit() {
-		return machine, nil
+	if isBuildkitMachine(machine) != p.UseBuildkit() {
+		return nil, ShouldReplaceBuilderMachine
 	}
 
-	return nil, ShouldReplaceBuilderMachine
+	return machine, err
 }
 
 func isBuildkitMachine(machine *fly.Machine) bool {

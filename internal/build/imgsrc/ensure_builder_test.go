@@ -191,6 +191,12 @@ func TestValidateBuilderKind(t *testing.T) {
 		Services: []fly.MachineService{{InternalPort: 8080}},
 	}}
 
+	stopped := func(m *fly.Machine) *fly.Machine {
+		c := *m
+		c.State = "stopped"
+		return &c
+	}
+
 	tests := []struct {
 		name        string
 		provisioner *Provisioner
@@ -201,6 +207,8 @@ func TestValidateBuilderKind(t *testing.T) {
 		{"classic build replaces buildkit builder", NewProvisionerUiexOrg(&uiex.Organization{}), buildkitMachine, true},
 		{"buildkit build reuses buildkit builder", NewBuildkitProvisioner(&uiex.Organization{}, "", DefaultBuildkitImage), buildkitMachine, false},
 		{"buildkit build replaces classic builder", NewBuildkitProvisioner(&uiex.Organization{}, "", DefaultBuildkitImage), classicMachine, true},
+		{"classic build replaces stopped buildkit builder", NewProvisionerUiexOrg(&uiex.Organization{}), stopped(buildkitMachine), true},
+		{"buildkit build replaces stopped classic builder", NewBuildkitProvisioner(&uiex.Organization{}, "", DefaultBuildkitImage), stopped(classicMachine), true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
