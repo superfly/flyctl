@@ -9,6 +9,7 @@ import (
 	"net/http"
 
 	"github.com/superfly/flyctl/internal/config"
+	"github.com/superfly/flyctl/internal/uiex/mpg"
 )
 
 func (c *Client) ListManagedClusters(ctx context.Context, orgSlug string, deleted bool) (ListManagedClustersResponse, error) {
@@ -149,13 +150,13 @@ func (c *Client) CreateUser(ctx context.Context, id string, input CreateUserInpu
 
 	body, err := io.ReadAll(res.Body)
 	if err != nil {
-		return response, fmt.Errorf("failed to read response body: %w", err)
+		return response, fmt.Errorf("failed to read create user response for cluster %s (status %d): %w", id, res.StatusCode, err)
 	}
 
 	switch res.StatusCode {
 	case http.StatusCreated:
 		if err = json.Unmarshal(body, &response); err != nil {
-			return response, fmt.Errorf("failed to decode response, please try again: %w", err)
+			return response, fmt.Errorf("failed to decode create user response for cluster %s (status %d): %w", id, res.StatusCode, err)
 		}
 
 		if !response.Ok {
@@ -169,15 +170,18 @@ func (c *Client) CreateUser(ctx context.Context, id string, input CreateUserInpu
 		return response, nil
 
 	default:
+		// A body that isn't JSON (a proxy's HTML error page, say) is shown,
+		// shortened. A JSON body without a detail is not echoed, since it
+		// may carry credentials; the status text stands in for it.
 		if err = json.Unmarshal(body, &response); err != nil {
-			return response, fmt.Errorf("failed to create user for cluster %s (status %d): %s", id, res.StatusCode, string(body))
+			return response, mpg.CreateUserError(id, res.StatusCode, body)
 		}
 
 		if response.Errors.Detail != "" {
 			return response, fmt.Errorf("Failed to create user with error: %s", response.Errors.Detail)
 		}
 
-		return response, fmt.Errorf("failed to create user for cluster %s (status %d): %s", id, res.StatusCode, string(body))
+		return response, mpg.CreateUserError(id, res.StatusCode, nil)
 	}
 }
 
@@ -207,13 +211,13 @@ func (c *Client) CreateUserWithRole(ctx context.Context, id string, input Create
 
 	body, err := io.ReadAll(res.Body)
 	if err != nil {
-		return response, fmt.Errorf("failed to read response body: %w", err)
+		return response, fmt.Errorf("failed to read create user response for cluster %s (status %d): %w", id, res.StatusCode, err)
 	}
 
 	switch res.StatusCode {
 	case http.StatusOK, http.StatusCreated:
 		if err = json.Unmarshal(body, &response); err != nil {
-			return response, fmt.Errorf("failed to decode response: %w", err)
+			return response, fmt.Errorf("failed to decode create user response for cluster %s (status %d): %w", id, res.StatusCode, err)
 		}
 
 		return response, nil
@@ -222,7 +226,7 @@ func (c *Client) CreateUserWithRole(ctx context.Context, id string, input Create
 	case http.StatusForbidden:
 		return response, fmt.Errorf("access denied: you don't have permission to create users for cluster %s", id)
 	default:
-		return response, fmt.Errorf("failed to create user (status %d): %s", res.StatusCode, string(body))
+		return response, mpg.CreateUserError(id, res.StatusCode, body)
 	}
 }
 

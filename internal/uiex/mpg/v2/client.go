@@ -491,13 +491,13 @@ func (c *Client) CreateUserWithRole(ctx context.Context, id string, input Create
 
 	body, err := io.ReadAll(res.Body)
 	if err != nil {
-		return response, fmt.Errorf("failed to read response body: %w", err)
+		return response, fmt.Errorf("failed to read create user response for cluster %s (status %d): %w", id, res.StatusCode, err)
 	}
 
 	switch res.StatusCode {
 	case http.StatusOK, http.StatusCreated:
 		if err = json.Unmarshal(body, &response); err != nil {
-			return response, fmt.Errorf("failed to decode response: %w", err)
+			return response, fmt.Errorf("failed to decode create user response for cluster %s (status %d): %w", id, res.StatusCode, err)
 		}
 
 		return response, nil
@@ -506,7 +506,7 @@ func (c *Client) CreateUserWithRole(ctx context.Context, id string, input Create
 	case http.StatusForbidden:
 		return response, fmt.Errorf("access denied: you don't have permission to create users for cluster %s", id)
 	default:
-		return response, fmt.Errorf("failed to create user (status %d): %s", res.StatusCode, string(body))
+		return response, mpg.CreateUserError(id, res.StatusCode, body)
 	}
 }
 

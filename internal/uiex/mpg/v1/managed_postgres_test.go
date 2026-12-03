@@ -385,7 +385,8 @@ func TestCreateUser_NonJSONErrorPreservesStatusAndClusterID(t *testing.T) {
 		t.Fatal("expected error for 502 response, got nil")
 	}
 
-	expectedError := "failed to create user for cluster cluster-xyz-123 (status 502): " + proxyHTML
+	expectedError := "failed to create user for cluster cluster-xyz-123 (status 502): " + proxyHTML +
+		"; the user may have been created anyway, so run `fly mpg users list cluster-xyz-123` before retrying"
 	if err.Error() != expectedError {
 		t.Errorf("expected error %q, got %q", expectedError, err.Error())
 	}
@@ -415,5 +416,65 @@ func TestCreateUser_JSONErrorDetail(t *testing.T) {
 	expectedError := "Failed to create user with error: user already exists"
 	if err.Error() != expectedError {
 		t.Errorf("expected error %q, got %q", expectedError, err.Error())
+	}
+}
+
+// fly mpg users create and fly mpg attach call CreateUserWithRole, so its
+// errors are the ones users see.
+func TestCreateUserWithRole_UnexpectedResponses(t *testing.T) {
+	cases := []struct {
+		name   string
+		status int
+		body   string
+		want   string
+	}{
+		{
+			name:   "proxy HTML page",
+			status: http.StatusBadGateway,
+			body:   "<html>\n<body>502 Bad Gateway</body>\n</html>\n",
+			want: "failed to create user for cluster c-1 (status 502): <html> <body>502 Bad Gateway</body> </html>" +
+				"; the user may have been created anyway, so run `fly mpg users list c-1` before retrying",
+		},
+		{
+			name:   "empty server error",
+			status: http.StatusServiceUnavailable,
+			want: "failed to create user for cluster c-1 (status 503): Service Unavailable" +
+				"; the user may have been created anyway, so run `fly mpg users list c-1` before retrying",
+		},
+		{
+			name:   "client error with JSON body",
+			status: http.StatusUnprocessableEntity,
+			body:   `{"errors":{"detail":"username is invalid"}}`,
+			want:   `failed to create user for cluster c-1 (status 422): {"errors":{"detail":"username is invalid"}}`,
+		},
+		{
+			name:   "success that isn't JSON",
+			status: http.StatusOK,
+			body:   "<html>oops</html>",
+			want:   "failed to decode create user response for cluster c-1 (status 200): invalid character '<' looking for beginning of value",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+
+			client, ctx, err := setupTestClient(server)
+			if err != nil {
+				t.Fatalf("failed to setup test client: %v", err)
+			}
+
+			_, err = client.CreateUserWithRole(ctx, "c-1", CreateUserWithRoleInput{UserName: "alice", Role: "writer"})
+			if err == nil {
+				t.Fatal("expected an error")
+			}
+			if err.Error() != tc.want {
+				t.Errorf("error:\n got %q\nwant %q", err.Error(), tc.want)
+			}
+		})
 	}
 }
