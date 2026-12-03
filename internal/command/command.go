@@ -712,12 +712,13 @@ func handleReLogin(ctx context.Context, reason string) (context.Context, error) 
 			return nil, reloginError(reason)
 		}
 
-		// Attempt to log the user in
-		token, err := webauth.RunWebLogin(ctx, false)
-		if err != nil {
-			return nil, err
+		loginCtx, closeSession := fly.WithCLISessionClient(ctx)
+		token, err := webauth.RunWebLogin(loginCtx, false)
+		if err == nil {
+			err = webauth.SaveToken(loginCtx, token)
 		}
-		if err := webauth.SaveToken(ctx, token); err != nil {
+		closeSession()
+		if err != nil {
 			return nil, err
 		}
 

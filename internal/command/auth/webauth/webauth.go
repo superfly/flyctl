@@ -21,6 +21,7 @@ import (
 	"github.com/superfly/flyctl/internal/metrics"
 	"github.com/superfly/flyctl/internal/spritestate"
 	"github.com/superfly/flyctl/internal/state"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -77,9 +78,11 @@ func SaveToken(ctx context.Context, token string) error {
 		return fmt.Errorf("failed persisting login timestamp: %w", err)
 	}
 
-	user, err := flyutil.NewClientFromOptions(ctx, fly.ClientOptions{
-		AccessToken: token,
-	}).GetCurrentUser(ctx)
+	opts := fly.ClientOptions{AccessToken: token}
+	if client := fly.CLISessionClient(ctx); client != nil {
+		opts.Transport = &fly.Transport{UnderlyingTransport: tracing.NewAPITransport(client.Transport)}
+	}
+	user, err := flyutil.NewClientFromOptions(ctx, opts).GetCurrentUser(ctx)
 
 	// The sprites default organization survives a login only as the user
 	// who chose it; an unknown user loses it.
@@ -202,7 +205,7 @@ func RunWebLogin(ctx context.Context, signup bool) (string, error) {
 		return "", errHeadlessNoListener(command)
 	}
 
-	auth, err := fly.StartCLISession(state.Hostname(ctx), args)
+	auth, err := fly.StartCLISessionContext(ctx, state.Hostname(ctx), args)
 	if err != nil {
 		pkce.close()
 
