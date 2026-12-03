@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	depotbuild "github.com/depot/depot-go/build"
@@ -208,12 +209,7 @@ func depotBuildAttempt(ctx context.Context, streams *iostreams.IOStreams, opts I
 	if buildErr != nil {
 		buildState.BuildAndPushFinish()
 
-		// A retired worker closes the active BuildKit connection. Match the
-		// transport status so an EOF reported by a build step is left alone.
-		st, ok := grpcerrors.AsGRPCStatus(buildErr)
-		disconnected := ok && st.Code() == codes.Unavailable && st.Message() == "error reading from server: EOF"
-
-		return nil, disconnected, buildErr
+		return nil, isDepotConnectionLoss(buildErr), buildErr
 	}
 	buildState.BuildAndPushFinish()
 
@@ -223,6 +219,16 @@ func depotBuildAttempt(ctx context.Context, streams *iostreams.IOStreams, opts I
 	image, err := newDeploymentImage(ctx, buildkitClient, res, opts.Tag, hostname)
 
 	return image, false, err
+}
+
+func isDepotConnectionLoss(err error) bool {
+	st, ok := grpcerrors.AsGRPCStatus(err)
+	if !ok {
+		return false
+	}
+
+	return st.Code() == codes.Unavailable && st.Message() == "error reading from server: EOF" ||
+		st.Code() == codes.Canceled && strings.HasSuffix(st.Message(), ": Canceled: grpc: the client connection is closing")
 }
 
 var depotMachineID = regexp.MustCompile(`^[0-9a-f]{14}$`)
