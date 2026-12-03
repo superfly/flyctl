@@ -47,6 +47,18 @@ func (c *execConn) drop(code int) {
 			websocket.FormatCloseMessage(code, "sprite_restarting"), time.Now().Add(time.Second))
 	}
 
+	// End only the sending side, and close once the client has closed its
+	// end, so the client reads everything sent before the drop. Closing
+	// outright while the client's messages are still unread makes Windows
+	// reset the connection, and a reset discards output the client has not
+	// read yet. The deadline only bounds a client that never closes.
+	if hc, ok := c.conn.NetConn().(interface{ CloseWrite() error }); ok {
+		_ = hc.CloseWrite()
+	}
+	_ = c.conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+	for range c.messages { //nolint:revive
+	}
+
 	_ = c.conn.Close()
 }
 
