@@ -9,7 +9,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -1197,68 +1196,55 @@ func TestOpenTerminalWithoutTerminal(t *testing.T) {
 	}
 }
 
-// runInSprite runs the command an exec connection asked for on this machine,
-// with dir as its PATH, and relays its output and exit status.
-func runInSprite(t *testing.T, c *execConn, dir string) {
-	t.Helper()
-
-	args := c.query["cmd"]
-	cmd := exec.Command(args[0], args[1:]...)
-	cmd.Env = []string{"PATH=" + dir}
-
-	var stdout, stderr strings.Builder
-	cmd.Stdout, cmd.Stderr = &stdout, &stderr
-
-	code := 0
-	if err := cmd.Run(); err != nil {
-		var exitErr *exec.ExitError
-		require.ErrorAs(t, err, &exitErr)
-		code = exitErr.ExitCode()
-	}
-
-	c.stdout(stdout.String())
-	c.stderr(stderr.String())
-	c.exit(code)
-}
-
 func TestConnectorsRunSpriteEnvInTheSprite(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("runs the remote command with sh")
-	}
-
-	// A stand-in for the sprite's sprite-env: it prints its arguments, one
-	// per line, and fails the way sprite-env does when the gateway is down.
-	dir := t.TempDir()
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "sprite-env"), []byte(`#!/bin/sh
-printf '%s\n' "$@"
-if [ "$2" = list ]; then echo '{"error":"gateway down"}' >&2; exit 1; fi
-`), 0o755))
-
 	api := newSpritesAPI(t)
 	api.addSprite("dev")
-	api.exec = func(c *execConn) { runInSprite(t, c, dir) }
+	const result = "{\"match\": \"available\"}\n"
+	api.exec = func(c *execConn) {
+		c.stdout(result)
+		c.exit(0)
+	}
 
 	// The query reaches sprite-env as one argument, even with spaces and
 	// shell syntax in it.
 	query := `hugging face $(id)`
 	e := newEnv(t, newConnectorsFind(), "--sprite", "dev", "--json", query)
 	require.NoError(t, runConnectors("find")(e.ctx, api.session()))
-	assert.Equal(t, "connectors\nfind\n"+query+"\n", e.out.String())
+	assert.Equal(t, []string{"/.sprite/bin/sprite-env", "connectors", "find", query}, api.lastExecQuery()["cmd"])
 	assert.Equal(t, "false", api.lastExecQuery().Get("stdin"))
+	assert.Equal(t, result, e.out.String())
 
 	// sprite-env's errors and exit status are passed through.
+	api.exec = func(c *execConn) {
+		c.stderr("{\"error\":\"gateway down\"}\n")
+		c.exit(1)
+	}
 	e = newEnv(t, newConnectorsList(), "--sprite", "dev")
 	err := runConnectors("list")(e.ctx, api.session())
 	assert.Equal(t, 1, exitCode(t, err))
-	assert.Equal(t, "connectors\nlist\n", e.out.String())
+	assert.Equal(t, []string{"/.sprite/bin/sprite-env", "connectors", "list"}, api.lastExecQuery()["cmd"])
+	assert.Empty(t, e.out.String())
 	assert.Equal(t, "{\"error\":\"gateway down\"}\n", e.errOut.String())
 }
 
-func TestConnectorsFindTakesOneQuery(t *testing.T) {
-	cmd := newConnectorsFind()
-
-	require.ErrorContains(t, cmd.Args(cmd, nil), "service or host required")
-	require.ErrorContains(t, cmd.Args(cmd, []string{""}), "service or host required")
-	require.ErrorContains(t, cmd.Args(cmd, []string{"hugging", "face"}), "one query")
-	require.NoError(t, cmd.Args(cmd, []string{"hugging face"}))
+func TestConnectorsInvalidArgsKeepStdoutEmpty(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"find"}, "service or host required"},
+		{[]string{"find", ""}, "service or host required"},
+		{[]string{"find", "hugging", "face"}, "one query"},
+		{[]string{"list", "extra"}, "extra"},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			cmd := newConnectors()
+			var out strings.Builder
+			cmd.SetOut(&out)
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs(tc.args)
+			require.ErrorContains(t, cmd.Execute(), tc.want)
+			assert.Empty(t, out.String())
+		})
+	}
 }

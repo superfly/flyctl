@@ -23,7 +23,7 @@ the sprite never sees them. The connector gateway answers for the sprite
 that calls it, so these commands run sprite-env in the target sprite and print
 what it prints. The list has three buckets:
 
-  connections   connectors the sprite may call at their gateway_base_url
+  connections   connectors the sprite may use (gateway_base_url for HTTP)
   restricted    connectors the sprite's access policy denies (manage_url,
                 access_reason)
   available     providers that can be set up from the dashboard, including
@@ -58,6 +58,7 @@ command exits 1.
 
 	cmd := newCommand("list [flags]", short, long, runConnectors("list"))
 	cmd.Args = cobra.NoArgs
+	cmd.SilenceUsage = true
 	cmd.Aliases = []string{"ls"}
 	cmd.Example = `  fly sprites connectors list
   fly sprites connectors list -s my-sprite | jq '.connections[].provider'`
@@ -76,7 +77,7 @@ can see, and print the best match as JSON, with or without --json.
 
 The result has a "match" of connected, restricted, available, unsupported or
 none, the matching "connector", up to 5 runner-up "candidates", and a
-"next_step" to act on or relay. A connected connector is called at its
+"next_step" to act on or relay. A connected HTTP connector is called at its
 gateway_base_url without an Authorization header: the gateway attaches the
 credential. For its request paths, see its usage_snippet or the provider's
 examples at GET <gateway>/v1/gateway/list?provider=<provider>.
@@ -87,6 +88,7 @@ gateway response that is not a connector list.
 	)
 
 	cmd := newCommand("find [flags] <service or host>", short, long, runConnectors("find"))
+	cmd.SilenceUsage = true
 	cmd.Aliases = []string{"search"}
 	cmd.Example = `  fly sprites connectors find grafana
   fly sprites connectors find "hugging face"
@@ -111,11 +113,6 @@ gateway response that is not a connector list.
 	return cmd
 }
 
-// connectorsScript runs the sprite's own `sprite-env connectors`, taking the
-// subcommand and its arguments as "$@". sprite-env is found on the sprite's
-// PATH, or in /.sprite/bin where sprites keep it.
-const connectorsScript = `PATH="$PATH:/.sprite/bin" exec sprite-env connectors "$@"`
-
 // runConnectors runs `sprite-env connectors <subcommand>` in the target
 // sprite. The gateway identifies the sprite by where the request comes from,
 // so only the sprite can ask for its connectors. Its output and exit status,
@@ -127,7 +124,7 @@ func runConnectors(subcommand string) runner {
 			return err
 		}
 
-		args := append([]string{"sh", "-c", connectorsScript, "sprite-env", subcommand}, flag.Args(ctx)...)
+		args := append([]string{"/.sprite/bin/sprite-env", "connectors", subcommand}, flag.Args(ctx)...)
 
 		return runRemote(ctx, sprite, remoteOptions{args: args})
 	}
