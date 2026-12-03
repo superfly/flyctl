@@ -294,7 +294,7 @@ func relayRemoteExit(err error) error {
 func Console(ctx context.Context, sshClient *ssh.Client, cmd string, allocPTY bool, target SessionTarget) (err error) {
 	ctx, finishSession := tracing.StartWorkflowPhase(ctx, "open_session")
 	defer func() { finishSession(err) }()
-	cleanup, setupErr := setupConsole()
+	cleanup, setupErr := setupConsole(allocPTY)
 	if cleanup != nil {
 		defer cleanup()
 	}
