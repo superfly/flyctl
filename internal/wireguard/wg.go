@@ -37,7 +37,7 @@ func generatePeerName(ctx context.Context, apiClient flyutil.Client) (string, er
 
 	host, err := os.Hostname()
 	if err != nil {
-		return "", err
+		host = "unknown-host"
 	}
 	hostSlug := cleanDNSPattern.ReplaceAllString(strings.Split(host, ".")[0], "-")
 
