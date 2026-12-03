@@ -1043,6 +1043,11 @@ func ChangeWorkingDirectory(ctx context.Context, wd string) (context.Context, er
 
 // Match canonical Cobra names so aliases emit the same trace root.
 func workflowCommand(cmd *cobra.Command) string {
+	if cmd.Parent() != nil && cmd.Parent().Parent() != nil &&
+		cmd.Parent().Parent().Parent() == cmd.Root() &&
+		cmd.Parent().Parent().Name() == "mpg" && cmd.Parent().Name() == "users" && cmd.Name() == "rotate-password" {
+		return "cmd.mpg.users.rotate-password"
+	}
 	if cmd.Parent() == nil || cmd.Parent().Parent() == nil || cmd.Parent().Parent().Parent() != nil {
 		return ""
 	}
@@ -1092,6 +1097,8 @@ func workflowCommand(cmd *cobra.Command) string {
 		return "cmd.mpg.create"
 	case "mpg attach":
 		return "cmd.mpg.attach"
+	case "mpg connect":
+		return "cmd.mpg.connect"
 	case "secrets set":
 		return "cmd.secrets.set"
 	}

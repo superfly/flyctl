@@ -9,6 +9,7 @@ import (
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/mpgutil"
 	"github.com/superfly/flyctl/internal/prompt"
+	"github.com/superfly/flyctl/internal/tracing"
 	mpgv1 "github.com/superfly/flyctl/internal/uiex/mpg/v1"
 	"github.com/superfly/flyctl/iostreams"
 	"github.com/superfly/flyctl/proxy"
@@ -75,7 +76,9 @@ func RunConnect(ctx context.Context, clusterID string, resolvedOrgSlug string, p
 		}
 	}
 
-	cluster, params, credentials, err := GetMpgConnectParams(ctx, localProxyPort, username, clusterID, resolvedOrgSlug)
+	lookupCtx, finishLookup := tracing.StartWorkflowPhase(ctx, "lookup_credentials")
+	cluster, params, credentials, err := GetMpgConnectParams(lookupCtx, localProxyPort, username, clusterID, resolvedOrgSlug)
+	finishLookup(err)
 	if err != nil {
 		return err
 	}
@@ -87,7 +90,9 @@ func RunConnect(ctx context.Context, clusterID string, resolvedOrgSlug string, p
 	proxyCtx, proxyCancel := context.WithCancelCause(context.WithoutCancel(mpgutil.PsqlProxyContext(ctx, options)))
 	defer proxyCancel(fmt.Errorf("Postgres proxy stopped: %w", context.Canceled))
 
-	err = proxy.Start(proxyCtx, params)
+	err = tracing.WorkflowPhase(proxyCtx, "start_proxy", func(ctx context.Context) error {
+		return proxy.Start(ctx, params)
+	})
 	if err != nil {
 		return err
 	}
