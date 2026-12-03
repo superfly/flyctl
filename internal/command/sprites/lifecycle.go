@@ -38,7 +38,6 @@ running.
   fly sprites start --cold`
 
 	flag.Add(cmd,
-		flag.Yes(),
 		flag.JSONOutput(),
 		flag.Bool{
 			Name:        "cold",
@@ -229,7 +228,6 @@ how long the sprite's processes get to exit before they are killed, up to 5m.
   fly sprites suspend --shutdown-timeout 30s`
 
 	flag.Add(cmd,
-		flag.Yes(),
 		flag.JSONOutput(),
 		flag.Duration{
 			Name:        "wake-after",
@@ -469,7 +467,6 @@ as usual. Stopping the sprite also ends it.
   fly sprites keep-awake --release`
 
 	flag.Add(cmd,
-		flag.Yes(),
 		flag.JSONOutput(),
 		flag.Duration{
 			Name:        "for",
