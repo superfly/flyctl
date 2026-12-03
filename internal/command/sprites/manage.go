@@ -2,6 +2,7 @@ package sprites
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -54,7 +55,8 @@ After creating the sprite, this command opens a console in it unless
 	cmd.Args = cobra.MaximumNArgs(1)
 	cmd.Example = `  fly sprites create my-sprite
   fly sprites create -o my-org dev-sprite --label env:dev
-  fly sprites create my-sprite --skip-console`
+  fly sprites create my-sprite --skip-console
+  fly sprites create my-sprite --max-cpus 4 --max-ram-gb 8 --idle-timeout 10m`
 
 	flag.Add(cmd,
 		flag.JSONOutput(),
@@ -67,6 +69,7 @@ After creating the sprite, this command opens a console in it unless
 			Description: "Label to apply to the sprite (can be repeated)",
 		},
 	)
+	flag.Add(cmd, resourceFlags(true)...)
 
 	return cmd
 }
@@ -94,6 +97,18 @@ func runCreate(ctx context.Context, s *session) error {
 		return err
 	}
 
+	config, err := resourceConfig(ctx)
+	if err != nil {
+		return err
+	}
+
+	secrets, err := parseSecrets(flag.GetStringArray(ctx, "secret"))
+	if err != nil {
+		return err
+	}
+
+	labels := flag.GetStringArray(ctx, "label")
+
 	// With --json, progress goes to stderr and the result to stdout.
 	jsonOut := flag.GetBool(ctx, "json")
 	progress := io.Out
@@ -105,7 +120,12 @@ func runCreate(ctx context.Context, s *session) error {
 
 	start := time.Now()
 
-	sprite, err := s.Client.CreateSpriteWithOrg(ctx, name, nil, nil, flag.GetStringArray(ctx, "label"))
+	var sprite *sprites.Sprite
+	if body := createRequest(name, labels, config, secrets); body != nil {
+		sprite, err = createSprite(ctx, s, body)
+	} else {
+		sprite, err = s.Client.CreateSpriteWithOrg(ctx, name, nil, nil, labels)
+	}
 	if err != nil {
 		return fmt.Errorf("failed to create sprite: %w", err)
 	}
@@ -489,18 +509,21 @@ func runConfigShow(ctx context.Context, s *session) error {
 		return fmt.Errorf("failed to get sprite config: %w", err)
 	}
 
-	return printConfig(ctx, sprite)
+	return printConfig(ctx, sprite, nil)
 }
 
-// configJSON is a sprite's configuration as printed by --json.
+// configJSON is a sprite's configuration as printed by --json. Resources
+// holds the resource and idle settings after a 'config update' that changed
+// them.
 type configJSON struct {
-	Sprite        string   `json:"sprite"`
-	URLAuth       string   `json:"url_auth"`
-	PrivateAccess string   `json:"private_access"`
-	Labels        []string `json:"labels"`
+	Sprite        string          `json:"sprite"`
+	URLAuth       string          `json:"url_auth"`
+	PrivateAccess string          `json:"private_access"`
+	Labels        []string        `json:"labels"`
+	Resources     json.RawMessage `json:"resources,omitempty"`
 }
 
-func printConfig(ctx context.Context, sprite *sprites.Sprite) error {
+func printConfig(ctx context.Context, sprite *sprites.Sprite, resources json.RawMessage) error {
 	io := iostreams.FromContext(ctx)
 
 	privateAccess := urlPrivateAccess(sprite)
@@ -516,6 +539,7 @@ func printConfig(ctx context.Context, sprite *sprites.Sprite) error {
 			URLAuth:       urlAuth(sprite),
 			PrivateAccess: privateAccess,
 			Labels:        labels,
+			Resources:     resources,
 		})
 	}
 
@@ -535,10 +559,14 @@ func newConfigUpdate() *cobra.Command {
 	const (
 		short = "Update a sprite's configuration"
 
-		long = `Update a sprite's URL authentication, private access setting or labels.
+		long = `Update a sprite's URL authentication, private access setting, labels,
+resources or idle policy.
 
 --url-auth is "public" (no authentication) or "sprite" (organization members
 only). --private-access applies to private URLs and is "admins" or "org_users".
+
+CPU, memory and a larger disk take effect at the sprite's next cold start, as
+do --idle-timeout and --auto-idle/--no-auto-idle. The disk cannot shrink.
 `
 	)
 
@@ -547,7 +575,8 @@ only). --private-access applies to private URLs and is "admins" or "org_users".
 	cmd.Args = cobra.MaximumNArgs(1)
 	cmd.Example = `  fly sprites config update --url-auth public
   fly sprites config update my-sprite --label env:prod --label team:web
-  fly sprites config update --clear-labels`
+  fly sprites config update --clear-labels
+  fly sprites config update my-sprite --max-ram-gb 16 --idle-timeout 30m`
 
 	flag.Add(cmd,
 		flag.JSONOutput(),
@@ -568,6 +597,7 @@ only). --private-access applies to private URLs and is "admins" or "org_users".
 			Description: "Clear all existing labels before applying --label",
 		},
 	)
+	flag.Add(cmd, resourceFlags(false)...)
 
 	return cmd
 }
@@ -582,9 +612,16 @@ func runConfigUpdate(ctx context.Context, s *session) error {
 		clearLabels   = flag.GetBool(ctx, "clear-labels")
 	)
 
+	config, err := resourceConfig(ctx)
+	if err != nil {
+		return err
+	}
+
+	settings := auth != "" || privateAccess != "" || len(labels) > 0 || clearLabels
+
 	switch {
-	case auth == "" && privateAccess == "" && len(labels) == 0 && !clearLabels:
-		return errors.New("at least one of --url-auth, --private-access, --label, or --clear-labels is required")
+	case !settings && config == nil:
+		return errors.New("at least one of --url-auth, --private-access, --label, --clear-labels, or a resource or idle flag is required")
 	case auth != "" && auth != "public" && auth != "sprite":
 		return fmt.Errorf(`invalid --url-auth %q: must be "public" or "sprite"`, auth)
 	case privateAccess != "" && privateAccess != "admins" && privateAccess != "org_users":
@@ -598,17 +635,39 @@ func runConfigUpdate(ctx context.Context, s *session) error {
 		return err
 	}
 
-	req := &sprites.UpdateSpriteRequest{
-		Labels:      labels,
-		ClearLabels: clearLabels,
+	// Check before changing anything, so a refusal leaves the sprite as it was.
+	if config != nil {
+		if err := s.requireSprites2(ctx, name, "changing resources or idle settings"); err != nil {
+			return err
+		}
 	}
 
-	if auth != "" || privateAccess != "" {
-		req.URLSettings = &sprites.URLSettings{Auth: auth, PrivateAccess: privateAccess}
+	if settings {
+		req := &sprites.UpdateSpriteRequest{
+			Labels:      labels,
+			ClearLabels: clearLabels,
+		}
+
+		if auth != "" || privateAccess != "" {
+			req.URLSettings = &sprites.URLSettings{Auth: auth, PrivateAccess: privateAccess}
+		}
+
+		if err := s.Client.UpdateSprite(ctx, name, req); err != nil {
+			return fmt.Errorf("failed to update sprite: %w", err)
+		}
 	}
 
-	if err := s.Client.UpdateSprite(ctx, name, req); err != nil {
-		return fmt.Errorf("failed to update sprite: %w", err)
+	// Resources go in a request of their own: the API answers them with a
+	// stream rather than the sprite.
+	var resources json.RawMessage
+	if config != nil {
+		if resources, err = updateResources(ctx, s, name, config); err != nil {
+			if settings {
+				return fmt.Errorf("updated sprite %s's settings, but failed to update its resources: %w", name, err)
+			}
+
+			return fmt.Errorf("failed to update sprite: %w", err)
+		}
 	}
 
 	if flag.GetBool(ctx, "json") {
@@ -617,10 +676,14 @@ func runConfigUpdate(ctx context.Context, s *session) error {
 			return fmt.Errorf("updated sprite %s, but failed to read back its config: %w", name, err)
 		}
 
-		return printConfig(ctx, sprite)
+		return printConfig(ctx, sprite, resources)
 	}
 
 	fmt.Fprintf(io.Out, "Updated %s\n", name)
+
+	if config != nil {
+		fmt.Fprintln(io.Out, "Resource and idle changes take effect at the sprite's next cold start.")
+	}
 
 	return nil
 }
