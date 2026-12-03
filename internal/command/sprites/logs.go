@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -100,10 +101,13 @@ func streamLogs(ctx context.Context, s *session, path string, query url.Values) 
 		follow  = !flag.GetBool(ctx, "no-tail")
 		jsonOut = jsonOutput(ctx)
 
-		// last is the time of the newest line printed. A reconnected
-		// stream starts with recent lines again; those up to last were
-		// printed already.
-		last int64
+		// last is the time of the newest line printed, and atLast counts
+		// the lines printed at that time. A reconnected stream starts with
+		// recent lines again: those before last were printed already, and
+		// so were those at last that atLast holds, but another line can
+		// share that millisecond.
+		last   int64
+		atLast = map[logLine]int{}
 	)
 
 	if follow {
@@ -116,14 +120,23 @@ func streamLogs(ctx context.Context, s *session, path string, query url.Values) 
 	}
 
 	for {
-		skipThrough := last
+		skipBefore, skip := last, maps.Clone(atLast)
 
 		status, err := readLogStream(ctx, s, path, func(line *logLine, raw []byte) {
-			if skipThrough > 0 && line.AtMS <= skipThrough {
+			switch {
+			case line.AtMS < skipBefore:
 				return
+			case line.AtMS == skipBefore && skip[*line] > 0:
+				skip[*line]--
+				return
+			case line.AtMS > last:
+				last = line.AtMS
+				clear(atLast)
 			}
 
-			last = max(last, line.AtMS)
+			if line.AtMS == last {
+				atLast[*line]++
+			}
 
 			if jsonOut {
 				fmt.Fprintf(ios.Out, "%s\n", raw)

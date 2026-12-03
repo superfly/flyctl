@@ -84,6 +84,50 @@ func TestLogsFollowReconnectsWithoutRepeating(t *testing.T) {
 		e.out.String())
 }
 
+func TestLogsFollowReconnectKeepsLinesSharingTheLastMillisecond(t *testing.T) {
+	var (
+		mu    sync.Mutex
+		calls int
+	)
+
+	api := newFakeAPI(t, withBackend("sprites_2", func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		calls++
+		n := calls
+		mu.Unlock()
+
+		if n == 1 {
+			ndjsonReply(w,
+				`{"type":"log","at_ms":2000,"data":"a"}`,
+				`{"type":"log","at_ms":2000,"data":"same"}`,
+				`{"type":"logs_status","status":"timeout"}`,
+			)
+
+			return
+		}
+
+		// "b" and the second "same" were written in the same millisecond
+		// as the last lines printed, but after the first stream ended.
+		ndjsonReply(w,
+			`{"type":"log","at_ms":1000,"data":"old"}`,
+			`{"type":"log","at_ms":2000,"data":"a"}`,
+			`{"type":"log","at_ms":2000,"data":"same"}`,
+			`{"type":"log","at_ms":2000,"data":"b"}`,
+			`{"type":"log","at_ms":2000,"data":"same"}`,
+			`{"type":"log","at_ms":3000,"data":"c"}`,
+			`{"type":"logs_status","status":"complete"}`,
+		)
+	}))
+
+	e := newEnv(t, newLogs(), "dev")
+	require.NoError(t, runLogs(e.ctx, testSession(api)))
+
+	assert.Equal(t,
+		"1970-01-01T00:00:02Z a\n1970-01-01T00:00:02Z same\n"+
+			"1970-01-01T00:00:02Z b\n1970-01-01T00:00:02Z same\n1970-01-01T00:00:03Z c\n",
+		e.out.String())
+}
+
 func TestLogsStreamErrors(t *testing.T) {
 	for _, tc := range []struct {
 		lines []string
