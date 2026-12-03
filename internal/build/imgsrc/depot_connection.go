@@ -42,7 +42,7 @@ func connectDepotSDK(ctx context.Context, machine *depotmachine.Machine, meta *u
 		if err == nil {
 			return c, hostname, nil
 		}
-		if isDepotTrustFailure(err) {
+		if isDepotUnknownAuthorityHandshake(err) {
 			last = err
 			return nil, "", err
 		}
@@ -59,7 +59,7 @@ func connectDepotSDK(ctx context.Context, machine *depotmachine.Machine, meta *u
 	}
 }
 
-func isDepotTrustFailure(err error) bool {
+func isDepotUnknownAuthorityHandshake(err error) bool {
 	if err == nil {
 		return false
 	}

@@ -194,7 +194,7 @@ func depotBuildAttempt(ctx context.Context, streams *iostreams.IOStreams, opts I
 	buildkitClient, hostname, buildErr = connectDepotSDK(provisionCtx, buildkit, buildState.BuilderMeta)
 	if buildErr != nil {
 		tracing.RecordCancellation(provisionCtx, span)
-		return nil, isDepotTrustFailure(buildErr), errors.Wrap(buildErr, "connecting to Depot builder")
+		return nil, isDepotUnknownAuthorityHandshake(buildErr), errors.Wrap(buildErr, "connecting to Depot builder")
 	}
 
 	streams.StopProgressIndicator()

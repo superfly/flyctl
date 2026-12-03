@@ -331,7 +331,7 @@ func TestDepotSDKReadinessRetry(t *testing.T) {
 	}
 }
 
-func TestDepotTrustFailure(t *testing.T) {
+func TestDepotUnknownAuthorityHandshake(t *testing.T) {
 	for _, tc := range []struct {
 		name string
 		err  error
@@ -343,7 +343,7 @@ func TestDepotTrustFailure(t *testing.T) {
 		{name: "nil", err: nil, want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, isDepotTrustFailure(tc.err))
+			require.Equal(t, tc.want, isDepotUnknownAuthorityHandshake(tc.err))
 		})
 	}
 }
