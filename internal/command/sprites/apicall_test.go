@@ -29,6 +29,7 @@ func withBackend(backend string, next http.HandlerFunc) func(http.ResponseWriter
 func TestAPICallReadsNestedErrors(t *testing.T) {
 	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Fly-Request-Id", "req-1")
+		w.Header().Set("Retry-After", "7")
 		w.WriteHeader(http.StatusBadRequest)
 		writeJSONResponse(w, map[string]any{"error": map[string]any{"code": "invalid_keep_awake_duration", "message": "at most an hour"}})
 	})
@@ -44,6 +45,7 @@ func TestAPICallReadsNestedErrors(t *testing.T) {
 	assert.Equal(t, "invalid_keep_awake_duration", apiErr.ErrorCode)
 	assert.Equal(t, "at most an hour", apiErr.Message)
 	assert.Equal(t, "req-1", apiErr.RequestID)
+	assert.Equal(t, 7, apiErr.RetryAfterHeader, "the rate-limit headers survive for explainLimit")
 	assert.JSONEq(t, `{"duration_ms":1}`, api.bodies[0])
 }
 
