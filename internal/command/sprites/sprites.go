@@ -51,6 +51,7 @@ to use a Sprites API token instead.
 		newServices(),
 		newFile(),
 		newProxy(),
+		newNetworkPolicy(),
 		newAPI(),
 	)
 
