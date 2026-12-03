@@ -824,13 +824,14 @@ func TestUpdateMachinesRecoversWhenLeaseTargetWasDeleted(t *testing.T) {
 		AcquireLeaseFunc: func(_ context.Context, _ string, machineID string, _ *int) (*fly.MachineLease, error) {
 			calls, _ := leaseCalls.LoadOrStore(machineID, new(atomic.Int32))
 			calls.(*atomic.Int32).Add(1)
-			if machineID == "machine1" {
+			switch machineID {
+			case "machine1":
 				select {
 				case <-firstLeaseAcquired:
 				default:
 					close(firstLeaseAcquired)
 				}
-			} else if machineID == "machine2" {
+			case "machine2":
 				<-firstLeaseAcquired
 
 				return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusNotFound, OriginalError: errors.New("failed to get lease on VM machine2: machine not found")}
