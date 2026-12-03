@@ -4,7 +4,9 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"net"
 	"net/http"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -928,6 +930,21 @@ func TestDeployContinuesWhenCheckpointFails(t *testing.T) {
 //   - a non-transient error (e.g. a 4xx validation error) still fails fast.
 func TestCreateGreenMachinesRetriesLaunchTransients(t *testing.T) {
 	ctx := context.Background()
+
+	t.Run("dial timeout exhausts the bounded launch budget", func(t *testing.T) {
+		calls := 0
+		client := &mockFlapsClient{LaunchFunc: func(context.Context, string, fly.LaunchMachineInput) (*fly.Machine, error) {
+			calls++
+
+			return nil, fmt.Errorf("launch: %w", &net.OpError{Op: "dial", Net: "tcp", Err: os.ErrDeadlineExceeded})
+		}}
+		bg := newBlueGreenStrategy(client, 1)
+		bg.launchRetryAttempts = 3
+		bg.launchRetryDelay = 0
+		_, err := bg.launchGreenMachineWithRetry(ctx, &fly.LaunchMachineInput{}, "launch-id")
+		require.ErrorIs(t, err, os.ErrDeadlineExceeded)
+		require.Equal(t, 3, calls)
+	})
 
 	t.Run("succeeds after transient pre-request failures", func(t *testing.T) {
 		client := &mockFlapsClient{launchPreRequestTransientFailures: 2}
