@@ -31,10 +31,11 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// Ensure a build-phase Depot EOF gets at most one fresh attempt, and the failed
-// Depot build is finished before the next acquisition.
+// Ensure a build-phase Depot connection loss gets at most one fresh attempt,
+// and the failed Depot build is finished before the next acquisition.
 func TestDepotBuildRetry(t *testing.T) {
 	eof := status.Error(codes.Unavailable, "error reading from server: EOF")
+	closing := status.Error(codes.Canceled, "failed to push registry.example/app:deploy: Canceled: grpc: the client connection is closing")
 	for _, tc := range []struct {
 		name             string
 		firstErr         error
@@ -45,8 +46,13 @@ func TestDepotBuildRetry(t *testing.T) {
 		wantError        string
 	}{
 		{name: "recovered from status EOF", firstErr: eof, firstStatusErr: true, wantAttempts: 2},
+		{name: "recovered from closing connection", firstErr: closing, wantAttempts: 2},
+		{name: "closing connection retry limit", firstErr: closing, secondErr: closing, wantAttempts: 2, wantError: "grpc: the client connection is closing"},
 		{name: "retry limit", firstErr: eof, secondErr: eof, wantAttempts: 2, wantError: "error reading from server: EOF"},
 		{name: "other unavailable", firstErr: status.Error(codes.Unavailable, "registry unavailable"), wantAttempts: 1, wantError: "registry unavailable"},
+		{name: "other canceled", firstErr: status.Error(codes.Canceled, "build canceled"), wantAttempts: 1, wantError: "build canceled"},
+		{name: "closing message with trailing text", firstErr: status.Error(codes.Canceled, "failed to push: Canceled: grpc: the client connection is closing (build canceled)"), wantAttempts: 1, wantError: "(build canceled)"},
+		{name: "other code with closing suffix", firstErr: status.Error(codes.Unknown, "build failed: Canceled: grpc: the client connection is closing"), wantAttempts: 1, wantError: "grpc: the client connection is closing"},
 		{name: "build failure", firstErr: status.Error(codes.Unknown, "error reading from server: EOF"), wantAttempts: 1, wantError: "error reading from server: EOF"},
 		{name: "canceled", firstErr: eof, cancelAfterFirst: true, wantAttempts: 1, wantError: "error reading from server: EOF"},
 	} {
@@ -135,7 +141,13 @@ func TestDepotBuildRetry(t *testing.T) {
 			for _, id := range attempted {
 				result := <-finished
 				require.Equal(t, id, result.BuildId)
-				if id == first || tc.secondErr != nil {
+				attemptErr := tc.firstErr
+				if id == second {
+					attemptErr = tc.secondErr
+				}
+				if status.Code(attemptErr) == codes.Canceled {
+					require.NotNil(t, result.GetCanceled())
+				} else if attemptErr != nil {
 					require.NotNil(t, result.GetError())
 				} else {
 					require.NotNil(t, result.GetSuccess())
