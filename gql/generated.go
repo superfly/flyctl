@@ -600,19 +600,25 @@ func (v *AppDataSecretsSecret) GetName() string { return v.Name }
 type BillingStatus string
 
 const (
-	BillingStatusCurrent        BillingStatus = "CURRENT"
-	BillingStatusDelinquent     BillingStatus = "DELINQUENT"
-	BillingStatusPastDue        BillingStatus = "PAST_DUE"
-	BillingStatusSourceRequired BillingStatus = "SOURCE_REQUIRED"
-	BillingStatusSuspended      BillingStatus = "SUSPENDED"
-	BillingStatusTrialActive    BillingStatus = "TRIAL_ACTIVE"
-	BillingStatusTrialEnded     BillingStatus = "TRIAL_ENDED"
+	BillingStatusBillingSuspended        BillingStatus = "BILLING_SUSPENDED"
+	BillingStatusCreditsExhausted        BillingStatus = "CREDITS_EXHAUSTED"
+	BillingStatusCurrent                 BillingStatus = "CURRENT"
+	BillingStatusDelinquent              BillingStatus = "DELINQUENT"
+	BillingStatusPastDue                 BillingStatus = "PAST_DUE"
+	BillingStatusPrepaidCreditsExhausted BillingStatus = "PREPAID_CREDITS_EXHAUSTED"
+	BillingStatusSourceRequired          BillingStatus = "SOURCE_REQUIRED"
+	BillingStatusSuspended               BillingStatus = "SUSPENDED"
+	BillingStatusTrialActive             BillingStatus = "TRIAL_ACTIVE"
+	BillingStatusTrialEnded              BillingStatus = "TRIAL_ENDED"
 )
 
 var AllBillingStatus = []BillingStatus{
+	BillingStatusBillingSuspended,
+	BillingStatusCreditsExhausted,
 	BillingStatusCurrent,
 	BillingStatusDelinquent,
 	BillingStatusPastDue,
+	BillingStatusPrepaidCreditsExhausted,
 	BillingStatusSourceRequired,
 	BillingStatusSuspended,
 	BillingStatusTrialActive,
@@ -2340,6 +2346,54 @@ type GetAppsByRoleResponse struct {
 // GetApps returns GetAppsByRoleResponse.Apps, and is useful for accessing the field via an interface.
 func (v *GetAppsByRoleResponse) GetApps() GetAppsByRoleAppsAppConnection { return v.Apps }
 
+// GetBillingOrganizationOrganization includes the requested fields of the GraphQL type Organization.
+type GetBillingOrganizationOrganization struct {
+	// Organization name
+	Name string `json:"name"`
+	// Unmodified unique org slug
+	RawSlug       string        `json:"rawSlug"`
+	BillingStatus BillingStatus `json:"billingStatus"`
+	// True when a parent organization pays for this organization
+	BilledByParent    bool `json:"billedByParent"`
+	IsCreditCardSaved bool `json:"isCreditCardSaved"`
+	// The purchased credit balance in cents
+	CreditBalance int `json:"creditBalance"`
+	// The current user's role in the org
+	ViewerRole string `json:"viewerRole"`
+}
+
+// GetName returns GetBillingOrganizationOrganization.Name, and is useful for accessing the field via an interface.
+func (v *GetBillingOrganizationOrganization) GetName() string { return v.Name }
+
+// GetRawSlug returns GetBillingOrganizationOrganization.RawSlug, and is useful for accessing the field via an interface.
+func (v *GetBillingOrganizationOrganization) GetRawSlug() string { return v.RawSlug }
+
+// GetBillingStatus returns GetBillingOrganizationOrganization.BillingStatus, and is useful for accessing the field via an interface.
+func (v *GetBillingOrganizationOrganization) GetBillingStatus() BillingStatus { return v.BillingStatus }
+
+// GetBilledByParent returns GetBillingOrganizationOrganization.BilledByParent, and is useful for accessing the field via an interface.
+func (v *GetBillingOrganizationOrganization) GetBilledByParent() bool { return v.BilledByParent }
+
+// GetIsCreditCardSaved returns GetBillingOrganizationOrganization.IsCreditCardSaved, and is useful for accessing the field via an interface.
+func (v *GetBillingOrganizationOrganization) GetIsCreditCardSaved() bool { return v.IsCreditCardSaved }
+
+// GetCreditBalance returns GetBillingOrganizationOrganization.CreditBalance, and is useful for accessing the field via an interface.
+func (v *GetBillingOrganizationOrganization) GetCreditBalance() int { return v.CreditBalance }
+
+// GetViewerRole returns GetBillingOrganizationOrganization.ViewerRole, and is useful for accessing the field via an interface.
+func (v *GetBillingOrganizationOrganization) GetViewerRole() string { return v.ViewerRole }
+
+// GetBillingOrganizationResponse is returned by GetBillingOrganization on success.
+type GetBillingOrganizationResponse struct {
+	// Find an organization by ID
+	Organization GetBillingOrganizationOrganization `json:"organization"`
+}
+
+// GetOrganization returns GetBillingOrganizationResponse.Organization, and is useful for accessing the field via an interface.
+func (v *GetBillingOrganizationResponse) GetOrganization() GetBillingOrganizationOrganization {
+	return v.Organization
+}
+
 // GetExtensionSsoLinkOrganization includes the requested fields of the GraphQL type Organization.
 type GetExtensionSsoLinkOrganization struct {
 	// Single sign-on link for the given extension type
@@ -3410,6 +3464,14 @@ func (v *__GetAppsByRoleInput) GetRole() string { return v.Role }
 // GetOrganizationId returns __GetAppsByRoleInput.OrganizationId, and is useful for accessing the field via an interface.
 func (v *__GetAppsByRoleInput) GetOrganizationId() string { return v.OrganizationId }
 
+// __GetBillingOrganizationInput is used internally by genqlient
+type __GetBillingOrganizationInput struct {
+	Slug string `json:"slug"`
+}
+
+// GetSlug returns __GetBillingOrganizationInput.Slug, and is useful for accessing the field via an interface.
+func (v *__GetBillingOrganizationInput) GetSlug() string { return v.Slug }
+
 // __GetExtensionSsoLinkInput is used internally by genqlient
 type __GetExtensionSsoLinkInput struct {
 	OrgSlug  string `json:"orgSlug"`
@@ -4323,6 +4385,46 @@ func GetAppsByRole(
 	}
 
 	data_ = &GetAppsByRoleResponse{}
+	resp_ := &graphql.Response{Data: data_}
+
+	err_ = client_.MakeRequest(
+		ctx_,
+		req_,
+		resp_,
+	)
+
+	return data_, err_
+}
+
+// The query executed by GetBillingOrganization.
+const GetBillingOrganization_Operation = `
+query GetBillingOrganization ($slug: String!) {
+	organization(slug: $slug) {
+		name
+		rawSlug
+		billingStatus
+		billedByParent
+		isCreditCardSaved
+		creditBalance
+		viewerRole
+	}
+}
+`
+
+func GetBillingOrganization(
+	ctx_ context.Context,
+	client_ graphql.Client,
+	slug string,
+) (data_ *GetBillingOrganizationResponse, err_ error) {
+	req_ := &graphql.Request{
+		OpName: "GetBillingOrganization",
+		Query:  GetBillingOrganization_Operation,
+		Variables: &__GetBillingOrganizationInput{
+			Slug: slug,
+		},
+	}
+
+	data_ = &GetBillingOrganizationResponse{}
 	resp_ := &graphql.Response{Data: data_}
 
 	err_ = client_.MakeRequest(

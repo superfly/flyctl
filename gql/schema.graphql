@@ -1650,9 +1650,12 @@ exceed the size of a 32-bit integer, it's encoded as a string.
 scalar BigInt
 
 enum BillingStatus {
+  BILLING_SUSPENDED
+  CREDITS_EXHAUSTED
   CURRENT
   DELINQUENT
   PAST_DUE
+  PREPAID_CREDITS_EXHAUSTED
   SOURCE_REQUIRED
   SUSPENDED
   TRIAL_ACTIVE
@@ -7023,10 +7026,15 @@ type Organization implements Node {
     last: Int
   ): AppConnection!
   billable: Boolean!
+
+  """
+  True when a parent organization pays for this organization
+  """
+  billedByParent: Boolean!
   billingStatus: BillingStatus!
 
   """
-  The account credits in cents
+  The purchased credit balance in cents
   """
   creditBalance: Int!
 
