@@ -53,6 +53,8 @@ to use a Sprites API token instead.
 		newFile(),
 		newProxy(),
 		newNetworkPolicy(),
+		newAutomations(),
+		newGrants(),
 		newAPI(),
 	)
 

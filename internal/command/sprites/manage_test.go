@@ -28,6 +28,7 @@ func TestCommandTree(t *testing.T) {
 		"file", "info", "list", "proxy", "restore", "sessions", "url", "use",
 		"logs", "services",
 		"fork",
+		"automations", "grants",
 	}
 
 	var got []string
@@ -50,7 +51,8 @@ func TestCommandTree(t *testing.T) {
 
 			f := cmd.Flags().Lookup("sprite")
 			require.NotNil(t, f, cmd.CommandPath())
-			assert.Equal(t, cmd.CommandPath() == "sprites list", f.Hidden, cmd.CommandPath())
+			orgWide := cmd.CommandPath() == "sprites list" || strings.HasPrefix(cmd.CommandPath(), "sprites grants ")
+			assert.Equal(t, orgWide, f.Hidden, cmd.CommandPath())
 		}
 
 		for _, child := range cmd.Commands() {
@@ -81,6 +83,8 @@ func TestCommandTree(t *testing.T) {
 	assert.ElementsMatch(t, []string{"edit", "push", "pull"}, subcommands("file"))
 	assert.ElementsMatch(t, []string{"update"}, subcommands("config"))
 	assert.ElementsMatch(t, []string{"update"}, subcommands("url"))
+	assert.ElementsMatch(t, []string{"list", "get", "create", "update", "pause", "resume", "run", "delete"}, subcommands("automations"))
+	assert.ElementsMatch(t, []string{"list", "get", "create", "update", "delete"}, subcommands("grants"))
 }
 
 func TestRequireSessionSkipsLoginWithEnvToken(t *testing.T) {
