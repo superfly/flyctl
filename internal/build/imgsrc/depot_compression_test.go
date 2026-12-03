@@ -16,18 +16,24 @@ func TestSolveImageWithCompressionFallback(t *testing.T) {
 	success := &client.SolveResponse{}
 
 	for _, tc := range []struct {
-		name        string
-		compression string
-		firstErr    error
-		secondErr   error
-		cancel      bool
-		noCache     bool
-		wantCalls   int
-		wantRetry   bool
-		wantErr     string
+		name              string
+		compression       string
+		firstErr          error
+		decodeErr         error
+		retryErr          error
+		cancel            bool
+		cancelAfterDecode bool
+		noCache           bool
+		noPublish         bool
+		wantCalls         int
+		wantRetry         bool
+		wantErr           string
 	}{
-		{name: "missing zstd blob", compression: "zstd", firstErr: missingZstd, wantCalls: 2, wantRetry: true},
-		{name: "fallback failure", compression: "zstd", firstErr: missingZstd, secondErr: status.Error(codes.Unavailable, "registry unavailable"), wantCalls: 2, wantRetry: true, wantErr: "registry unavailable"},
+		{name: "missing zstd blob", compression: "zstd", firstErr: missingZstd, wantCalls: 3, wantRetry: true},
+		{name: "decode failure", compression: "zstd", firstErr: missingZstd, decodeErr: status.Error(codes.Unavailable, "decode unavailable"), wantCalls: 2, wantRetry: true, wantErr: "decode unavailable"},
+		{name: "retry failure", compression: "zstd", firstErr: missingZstd, retryErr: status.Error(codes.Unavailable, "registry unavailable"), wantCalls: 3, wantRetry: true, wantErr: "registry unavailable"},
+		{name: "canceled after decode", compression: "zstd", firstErr: missingZstd, cancelAfterDecode: true, wantCalls: 2, wantRetry: true, wantErr: "context canceled"},
+		{name: "not published", compression: "zstd", firstErr: missingZstd, noPublish: true, wantCalls: 3, wantRetry: true},
 		{name: "wrong status", compression: "zstd", firstErr: status.Error(codes.Unavailable, `failed to get compression blob "zstd": not found`), wantCalls: 1, wantErr: "compression blob"},
 		{name: "wrong message", compression: "zstd", firstErr: status.Error(codes.Unknown, `failed to get compression blob "zstd": unavailable`), wantCalls: 1, wantErr: "unavailable"},
 		{name: "wrong compression", compression: "gzip", firstErr: missingZstd, wantCalls: 1, wantErr: "compression blob"},
@@ -37,9 +43,13 @@ func TestSolveImageWithCompressionFallback(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			var attempts []string
-			solve := func(compression string) (*client.SolveResponse, error) {
-				attempts = append(attempts, compression)
+			type attempt struct {
+				compression string
+				publish     bool
+			}
+			var attempts []attempt
+			solve := func(compression string, publish bool) (*client.SolveResponse, error) {
+				attempts = append(attempts, attempt{compression: compression, publish: publish})
 				if len(attempts) == 1 {
 					if tc.cancel {
 						cancel()
@@ -47,14 +57,21 @@ func TestSolveImageWithCompressionFallback(t *testing.T) {
 					return nil, tc.firstErr
 				}
 
-				if tc.secondErr != nil {
-					return nil, tc.secondErr
+				if len(attempts) == 2 && tc.decodeErr != nil {
+					return nil, tc.decodeErr
+				}
+				if len(attempts) == 2 && tc.cancelAfterDecode {
+					cancel()
+				}
+				if len(attempts) == 3 && tc.retryErr != nil {
+					return nil, tc.retryErr
 				}
 
 				return success, nil
 			}
 
-			res, retried, err := solveImageWithCompressionFallback(ctx, ImageOptions{Compression: tc.compression, NoCache: tc.noCache}, solve)
+			publish := !tc.noPublish
+			res, retried, err := solveImageWithCompressionFallback(ctx, ImageOptions{Compression: tc.compression, NoCache: tc.noCache, Publish: publish}, solve)
 			require.Len(t, attempts, tc.wantCalls)
 			require.Equal(t, tc.wantRetry, retried)
 			if tc.wantErr == "" {
@@ -64,9 +81,12 @@ func TestSolveImageWithCompressionFallback(t *testing.T) {
 				require.ErrorContains(t, err, tc.wantErr)
 				require.Nil(t, res)
 			}
-			require.Equal(t, tc.compression, attempts[0])
+			require.Equal(t, attempt{compression: tc.compression, publish: publish}, attempts[0])
 			if tc.wantRetry {
-				require.Equal(t, "uncompressed", attempts[1])
+				require.Equal(t, attempt{compression: "uncompressed", publish: false}, attempts[1])
+				if tc.decodeErr == nil && !tc.cancelAfterDecode {
+					require.Equal(t, attempt{compression: tc.compression, publish: publish}, attempts[2])
+				}
 			}
 		})
 	}

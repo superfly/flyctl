@@ -205,7 +205,7 @@ func depotBuildAttempt(ctx context.Context, streams *iostreams.IOStreams, opts I
 	tb.Done(link)
 
 	buildState.BuildAndPushStart()
-	res, buildErr := buildImage(ctx, buildkitClient, opts, dockerfilePath)
+	res, buildErr := buildDepotImage(ctx, buildkitClient, opts, dockerfilePath)
 	if buildErr != nil {
 		buildState.BuildAndPushFinish()
 
@@ -293,11 +293,22 @@ func initBuilder(ctx, finishCtx context.Context, buildState *build, appName stri
 func buildImage(ctx context.Context, buildkitClient *client.Client, opts ImageOptions, dockerfilePath string) (*client.SolveResponse, error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "depot_build_image", trace.WithAttributes(opts.ToSpanAttributes()...))
 	defer span.End()
-	res, retried, err := solveImageWithCompressionFallback(ctx, opts, func(compression string) (*client.SolveResponse, error) {
-		return buildImageOnce(ctx, buildkitClient, opts, dockerfilePath, compression)
+	res, err := buildImageOnce(ctx, buildkitClient, opts, dockerfilePath, opts.Compression, opts.Publish)
+	if err != nil {
+		tracing.RecordErrorEvent(ctx, span, err)
+	}
+
+	return res, err
+}
+
+func buildDepotImage(ctx context.Context, buildkitClient *client.Client, opts ImageOptions, dockerfilePath string) (*client.SolveResponse, error) {
+	ctx, span := tracing.GetTracer().Start(ctx, "depot_build_image", trace.WithAttributes(opts.ToSpanAttributes()...))
+	defer span.End()
+	res, retried, err := solveImageWithCompressionFallback(ctx, opts, func(compression string, publish bool) (*client.SolveResponse, error) {
+		return buildImageOnce(ctx, buildkitClient, opts, dockerfilePath, compression, publish)
 	})
 	if retried {
-		span.AddEvent("retried with uncompressed layers")
+		span.AddEvent("retried after decoding compression blobs")
 	}
 	if err != nil {
 		tracing.RecordErrorEvent(ctx, span, err)
@@ -306,7 +317,7 @@ func buildImage(ctx context.Context, buildkitClient *client.Client, opts ImageOp
 	return res, err
 }
 
-func buildImageOnce(ctx context.Context, buildkitClient *client.Client, opts ImageOptions, dockerfilePath string, compression string) (*client.SolveResponse, error) {
+func buildImageOnce(ctx context.Context, buildkitClient *client.Client, opts ImageOptions, dockerfilePath, compression string, publish bool) (*client.SolveResponse, error) {
 	var (
 		res *client.SolveResponse
 		err error
@@ -319,7 +330,7 @@ func buildImageOnce(ctx context.Context, buildkitClient *client.Client, opts Ima
 		},
 	}
 
-	if opts.Publish {
+	if publish {
 		exportEntry.Attrs["push"] = "true"
 	}
 
@@ -389,14 +400,20 @@ func buildImageOnce(ctx context.Context, buildkitClient *client.Client, opts Ima
 	return res, nil
 }
 
-func solveImageWithCompressionFallback(ctx context.Context, opts ImageOptions, solve func(string) (*client.SolveResponse, error)) (*client.SolveResponse, bool, error) {
-	res, err := solve(opts.Compression)
+func solveImageWithCompressionFallback(ctx context.Context, opts ImageOptions, solve func(string, bool) (*client.SolveResponse, error)) (*client.SolveResponse, bool, error) {
+	res, err := solve(opts.Compression, opts.Publish)
 	if err == nil || opts.NoCache || opts.Compression != "zstd" || !isMissingCompressionBlob(err, opts.Compression) || ctx.Err() != nil {
 		return res, false, err
 	}
 
-	// Force decoding so a reused zstd layer cannot retain its incorrect gzip descriptor.
-	res, err = solve("uncompressed")
+	// Decode the layers without pushing, then retry the requested zstd export.
+	if _, err := solve("uncompressed", false); err != nil {
+		return nil, true, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, true, err
+	}
+	res, err = solve(opts.Compression, opts.Publish)
 
 	return res, true, err
 }
