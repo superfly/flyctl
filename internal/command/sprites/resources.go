@@ -187,9 +187,16 @@ func createSprite(ctx context.Context, s *session, body map[string]any) (*sprite
 	}
 
 	if created.Backend == "sprites_1" {
+		// Name the organization, so the command can't reach a same-named
+		// sprite elsewhere, and leave destroy's confirmation in place.
+		destroy := "fly sprites destroy " + name
+		if s.Org != "" {
+			destroy += " --org " + s.Org
+		}
+
 		return nil, flyerr.WithSuggestion(
 			fmt.Errorf("created sprite %s, but it runs on Sprites 1, which ignores resource, idle and secret settings", name),
-			fmt.Sprintf("Destroy it with 'fly sprites destroy %s --yes' if it needs them.", name),
+			fmt.Sprintf("If it needs them, destroy it with '%s'.", destroy),
 		)
 	}
 

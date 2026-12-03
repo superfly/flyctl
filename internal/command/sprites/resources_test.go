@@ -60,7 +60,8 @@ func TestCreateWithResourcesOnSprites1Fails(t *testing.T) {
 	e := newEnv(t, newCreate(), "dev", "--secret", "TOKEN=abc")
 	err := runCreate(e.ctx, testSession(api))
 	require.EqualError(t, err, "created sprite dev, but it runs on Sprites 1, which ignores resource, idle and secret settings")
-	assert.Contains(t, flyerr.GetErrorSuggestion(err), "fly sprites destroy dev")
+	assert.Contains(t, flyerr.GetErrorSuggestion(err), "'fly sprites destroy dev --org acme'")
+	assert.NotContains(t, flyerr.GetErrorSuggestion(err), "--yes", "destroy still asks")
 }
 
 func TestResourceFlagValidation(t *testing.T) {
