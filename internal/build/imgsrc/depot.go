@@ -293,12 +293,24 @@ func initBuilder(ctx, finishCtx context.Context, buildState *build, appName stri
 func buildImage(ctx context.Context, buildkitClient *client.Client, opts ImageOptions, dockerfilePath string) (*client.SolveResponse, error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "depot_build_image", trace.WithAttributes(opts.ToSpanAttributes()...))
 	defer span.End()
+	res, retried, err := solveImageWithCompressionFallback(ctx, opts.Compression, func(forceCompression bool) (*client.SolveResponse, error) {
+		return buildImageOnce(ctx, buildkitClient, opts, dockerfilePath, forceCompression)
+	})
+	if retried {
+		span.AddEvent("retried without forced compression")
+	}
+	if err != nil {
+		tracing.RecordErrorEvent(ctx, span, err)
+	}
 
+	return res, err
+}
+
+func buildImageOnce(ctx context.Context, buildkitClient *client.Client, opts ImageOptions, dockerfilePath string, forceCompression bool) (*client.SolveResponse, error) {
 	var (
 		res *client.SolveResponse
 		err error
 	)
-
 	exportEntry := client.ExportEntry{
 		Type: "image",
 		Attrs: map[string]string{
@@ -313,7 +325,7 @@ func buildImage(ctx context.Context, buildkitClient *client.Client, opts ImageOp
 
 	exportEntry.Attrs["compression"] = opts.Compression
 	exportEntry.Attrs["compression-level"] = strconv.Itoa(opts.CompressionLevel)
-	exportEntry.Attrs["force-compression"] = "true"
+	exportEntry.Attrs["force-compression"] = strconv.FormatBool(forceCompression)
 
 	dockerfileDir, err := fsutil.NewFS(filepath.Dir(dockerfilePath))
 	if err != nil {
@@ -371,12 +383,27 @@ func buildImage(ctx context.Context, buildkitClient *client.Client, opts ImageOp
 	eg.Go(newDisplay(ch))
 
 	if err := eg.Wait(); err != nil {
-		tracing.RecordErrorEvent(ctx, span, err)
-
 		return nil, err
 	}
 
 	return res, nil
+}
+
+func solveImageWithCompressionFallback(ctx context.Context, compression string, solve func(bool) (*client.SolveResponse, error)) (*client.SolveResponse, bool, error) {
+	res, err := solve(true)
+	if err == nil || compression != "zstd" || !isMissingCompressionBlob(err, compression) || ctx.Err() != nil {
+		return res, false, err
+	}
+
+	res, err = solve(false)
+
+	return res, true, err
+}
+
+func isMissingCompressionBlob(err error, compression string) bool {
+	st, ok := grpcerrors.AsGRPCStatus(err)
+
+	return ok && st.Code() == codes.Unknown && st.Message() == fmt.Sprintf("failed to get compression blob %q: not found", compression)
 }
 
 func newDeploymentImage(ctx context.Context, c *client.Client, res *client.SolveResponse, tag, builderHostname string) (*DeploymentImage, error) {
