@@ -180,7 +180,7 @@ func runServicesRegister(ctx context.Context, s *session) error {
 
 	path := spritePath(name, "services/"+url.PathEscape(service))
 
-	resp, err := s.apiCall(ctx, http.MethodPut, path, body)
+	resp, err := s.apiStream(ctx, http.MethodPut, path, body)
 	if err != nil {
 		return fmt.Errorf("failed to register service %s: %w", service, err)
 	}

@@ -167,7 +167,7 @@ func changeLabel(ctx context.Context, s *session, name, action, label string) ([
 
 	path := "/v1/clusters/" + url.PathEscape(info.ClusterID) + "/sprites/" + url.PathEscape(name)
 
-	resp, err := s.apiCall(ctx, http.MethodPut, path, map[string]any{key: []string{label}})
+	resp, err := s.apiStream(ctx, http.MethodPut, path, map[string]any{key: []string{label}})
 	if err != nil {
 		return nil, err
 	}

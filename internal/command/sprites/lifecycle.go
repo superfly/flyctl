@@ -360,7 +360,7 @@ func runLifecycle(ctx context.Context, s *session, op lifecycleOp) error {
 
 	fmt.Fprintf(progress, "%s sprite %s...\n", op.progress, colorize.Bold(op.name))
 
-	resp, err := s.apiCall(ctx, http.MethodPost, spritePath(op.name, op.path), op.body)
+	resp, err := s.apiStream(ctx, http.MethodPost, spritePath(op.name, op.path), op.body)
 	if err != nil {
 		return fmt.Errorf("failed to %s sprite %s: %w", op.verb, op.name, err)
 	}

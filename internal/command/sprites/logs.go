@@ -192,7 +192,7 @@ func streamLogs(ctx context.Context, s *session, path string, query url.Values) 
 // the status the stream ended with: "complete", or "timeout" when a follow
 // ran out of time.
 func readLogStream(ctx context.Context, s *session, path string, fn func(*logLine, []byte)) (string, error) {
-	resp, err := s.apiCall(ctx, http.MethodGet, path, nil)
+	resp, err := s.apiStream(ctx, http.MethodGet, path, nil)
 	if err != nil {
 		return "", fmt.Errorf("failed to read logs: %w", err)
 	}

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -24,6 +25,24 @@ func withBackend(backend string, next http.HandlerFunc) func(http.ResponseWriter
 
 		next(w, r)
 	}
+}
+
+func TestAPICallTimesOutWaitingForAReplyButStreamsDoNot(t *testing.T) {
+	original := apiClient
+	apiClient = &http.Client{Transport: apiTransport(50 * time.Millisecond)}
+	t.Cleanup(func() { apiClient = original })
+
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		time.Sleep(300 * time.Millisecond)
+		writeJSONResponse(w, map[string]any{"ok": true})
+	})
+
+	_, err := testSession(api).apiCall(context.Background(), http.MethodGet, "/v1/sprites/dev", nil)
+	require.ErrorContains(t, err, "timeout awaiting response headers")
+
+	resp, err := testSession(api).apiStream(context.Background(), http.MethodGet, "/v1/sprites/dev/logs", nil)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
 }
 
 func TestAPICallReadsNestedErrors(t *testing.T) {

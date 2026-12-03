@@ -241,7 +241,9 @@ func runNetworkPolicySet(ctx context.Context, s *session) error {
 		}
 	}
 
-	resp, err := s.apiCall(ctx, http.MethodPost, spritePath(name, "policy/network"), json.RawMessage(data))
+	// The API replies once the policy applies, after a restart if it takes
+	// one, so this can outlast apiCall's wait.
+	resp, err := s.apiStream(ctx, http.MethodPost, spritePath(name, "policy/network"), json.RawMessage(data))
 	if err != nil {
 		return fmt.Errorf("failed to set the network policy of sprite %s: %w", name, err)
 	}
@@ -362,7 +364,7 @@ func runNetworkPolicyReset(ctx context.Context, s *session) error {
 		}
 	}
 
-	resp, err := s.apiCall(ctx, http.MethodDelete, spritePath(name, "policy/network"), nil)
+	resp, err := s.apiStream(ctx, http.MethodDelete, spritePath(name, "policy/network"), nil)
 	if err != nil {
 		return fmt.Errorf("failed to reset the network policy of sprite %s: %w", name, err)
 	}

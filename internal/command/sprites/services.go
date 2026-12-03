@@ -319,7 +319,7 @@ func runServiceControl(ctx context.Context, s *session, action, done string) err
 		return err
 	}
 
-	resp, err := s.apiCall(ctx, http.MethodPost, spritePath(name, "services/"+url.PathEscape(service)+"/"+action), nil)
+	resp, err := s.apiStream(ctx, http.MethodPost, spritePath(name, "services/"+url.PathEscape(service)+"/"+action), nil)
 	if err != nil {
 		return fmt.Errorf("failed to %s service %s: %w", action, service, err)
 	}

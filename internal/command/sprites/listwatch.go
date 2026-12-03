@@ -82,7 +82,7 @@ func followList(ctx context.Context, s *session, prefix string) error {
 
 	path := "/v1/changefeed?timeout_ms=" + strconv.FormatInt(changefeedTimeout.Milliseconds(), 10)
 
-	resp, err := s.apiCall(ctx, http.MethodGet, path, nil)
+	resp, err := s.apiStream(ctx, http.MethodGet, path, nil)
 	if err != nil {
 		return &feedUnavailable{err}
 	}

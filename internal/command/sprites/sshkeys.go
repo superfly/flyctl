@@ -181,7 +181,7 @@ func runSSHKeysRevoke(ctx context.Context, s *session) error {
 		}
 	}
 
-	resp, err := s.apiCall(ctx, http.MethodPost, "/v1/ssh-keys/revoke", map[string]string{"fingerprint": fingerprint})
+	resp, err := s.apiStream(ctx, http.MethodPost, "/v1/ssh-keys/revoke", map[string]string{"fingerprint": fingerprint})
 	if err != nil {
 		return fmt.Errorf("failed to revoke SSH key: %w", err)
 	}

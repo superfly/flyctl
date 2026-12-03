@@ -212,7 +212,7 @@ func createSprite(ctx context.Context, s *session, body map[string]any) (*sprite
 // and idle settings afterwards. The API answers such an update with a stream
 // that ends in the updated sprite or an error.
 func updateResources(ctx context.Context, s *session, name string, body map[string]any) (json.RawMessage, error) {
-	resp, err := s.apiCall(ctx, http.MethodPut, spritePath(name, ""), body)
+	resp, err := s.apiStream(ctx, http.MethodPut, spritePath(name, ""), body)
 	if err != nil {
 		return nil, err
 	}

@@ -9,15 +9,50 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	sprites "github.com/superfly/sprites-go"
 )
 
+// apiHeaderTimeout bounds how long apiCall waits for the API to start its
+// reply, so a request the API never answers fails rather than hangs.
+var apiHeaderTimeout = 60 * time.Second
+
+var (
+	// apiClient is for requests the API answers promptly.
+	apiClient = &http.Client{Transport: apiTransport(apiHeaderTimeout)}
+
+	// apiStreamClient is for streams and slow operations, which only the
+	// context bounds once connected.
+	apiStreamClient = &http.Client{Transport: apiTransport(0)}
+)
+
+// apiTransport is http.DefaultTransport, which keeps its proxy settings and
+// dial timeout, with a response header timeout.
+func apiTransport(headerTimeout time.Duration) http.RoundTripper {
+	t := http.DefaultTransport.(*http.Transport).Clone()
+	t.ResponseHeaderTimeout = headerTimeout
+
+	return t
+}
+
 // apiCall sends an authenticated request to the Sprites API for an endpoint
-// the SDK does not wrap. A non-nil body is sent as JSON. A response with an
-// error status is closed and returned as an error, an *sprites.APIError when
-// the API described it; otherwise the caller closes the body.
+// the SDK does not wrap, failing if the reply doesn't start within
+// apiHeaderTimeout. A non-nil body is sent as JSON. A response with an error
+// status is closed and returned as an error, an *sprites.APIError when the
+// API described it; otherwise the caller closes the body.
 func (s *session) apiCall(ctx context.Context, method, path string, body any) (*http.Response, error) {
+	return s.send(ctx, apiClient, method, path, body)
+}
+
+// apiStream is apiCall for an NDJSON stream, or an operation the API replies
+// to only once it's done, such as one that restarts the sprite. Only ctx
+// bounds it.
+func (s *session) apiStream(ctx context.Context, method, path string, body any) (*http.Response, error) {
+	return s.send(ctx, apiStreamClient, method, path, body)
+}
+
+func (s *session) send(ctx context.Context, client *http.Client, method, path string, body any) (*http.Response, error) {
 	var reader io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
@@ -39,7 +74,7 @@ func (s *session) apiCall(ctx context.Context, method, path string, body any) (*
 		req.Header.Set("Content-Type", "application/json")
 	}
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}

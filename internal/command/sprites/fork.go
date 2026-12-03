@@ -170,7 +170,7 @@ func runFork(ctx context.Context, s *session) error {
 // forkSprite sends a fork request. The API answers with a stream that ends
 // in a "fork" event naming the new sprite, or an error.
 func forkSprite(ctx context.Context, s *session, name string, body map[string]any) (*forkJSON, error) {
-	resp, err := s.apiCall(ctx, http.MethodPost, spritePath(name, "fork"), body)
+	resp, err := s.apiStream(ctx, http.MethodPost, spritePath(name, "fork"), body)
 	if err != nil {
 		return nil, err
 	}

@@ -610,7 +610,7 @@ func refuseManagedGrant(id, action string) error {
 // grantStream sends a grant change and returns the grant the API's NDJSON
 // reply reports in an event of type want.
 func (s *session) grantStream(ctx context.Context, method, path string, body any, want string) (json.RawMessage, error) {
-	resp, err := s.apiCall(ctx, method, path, body)
+	resp, err := s.apiStream(ctx, method, path, body)
 	if err != nil {
 		return nil, err
 	}
