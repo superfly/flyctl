@@ -227,17 +227,15 @@ func (p *Provisioner) validateBuilder(ctx context.Context, app *flaps.App) (*fly
 		return machine, err
 	}
 
-	// Don't run extra checks for non-Buildkit cases.
-	if !p.UseBuildkit() {
-		return machine, nil
-	}
-
-	// If not, make sure the machine is configured for Buildkit.
-	if len(machine.Config.Services) == 1 && machine.Config.Services[0].InternalPort == buildkitGRPCPort {
+	if isBuildkitMachine(machine) == p.UseBuildkit() {
 		return machine, nil
 	}
 
 	return nil, ShouldReplaceBuilderMachine
+}
+
+func isBuildkitMachine(machine *fly.Machine) bool {
+	return machine.Config != nil && len(machine.Config.Services) == 1 && machine.Config.Services[0].InternalPort == buildkitGRPCPort
 }
 
 func (p *Provisioner) validateBuilderMachine(ctx context.Context, app *flaps.App) (*fly.Machine, error) {
