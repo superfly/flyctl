@@ -53,6 +53,9 @@ to use a Sprites API token instead.
 		newProxy(),
 		newNetworkPolicy(),
 		newAPI(),
+		newUsage(),
+		newLabels(),
+		newSSHKeys(),
 	)
 
 	return cmd

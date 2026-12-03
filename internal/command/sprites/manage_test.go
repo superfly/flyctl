@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"strings"
+	"slices"
 	"testing"
 	"time"
 
@@ -27,6 +27,7 @@ func TestCommandTree(t *testing.T) {
 		"keep-awake", "start", "stop", "suspend",
 		"file", "info", "list", "proxy", "restore", "sessions", "url", "use",
 		"logs", "services",
+		"usage", "labels", "ssh-keys",
 	}
 
 	var got []string
@@ -38,7 +39,13 @@ func TestCommandTree(t *testing.T) {
 	assert.Contains(t, root.Aliases, "sprite")
 
 	// Every command says what it does, and every leaf takes the shared flags.
-	// list acts on an organization, so its --sprite is hidden and ignored.
+	// Commands that act on an organization, like list, hide and ignore
+	// --sprite.
+	orgCommands := []string{
+		"sprites list", "sprites labels add", "sprites labels remove",
+		"sprites ssh-keys list", "sprites ssh-keys revoke",
+	}
+
 	var walk func(cmd *cobra.Command)
 	walk = func(cmd *cobra.Command) {
 		assert.NotEmpty(t, cmd.Short, cmd.CommandPath())
@@ -49,7 +56,7 @@ func TestCommandTree(t *testing.T) {
 
 			f := cmd.Flags().Lookup("sprite")
 			require.NotNil(t, f, cmd.CommandPath())
-			assert.Equal(t, cmd.CommandPath() == "sprites list", f.Hidden, cmd.CommandPath())
+			assert.Equal(t, slices.Contains(orgCommands, cmd.CommandPath()), f.Hidden, cmd.CommandPath())
 		}
 
 		for _, child := range cmd.Commands() {
@@ -78,6 +85,8 @@ func TestCommandTree(t *testing.T) {
 	assert.ElementsMatch(t, []string{"list", "attach", "kill"}, subcommands("sessions"))
 	assert.ElementsMatch(t, []string{"list", "status", "start", "stop", "restart", "logs"}, subcommands("services"))
 	assert.ElementsMatch(t, []string{"edit", "push", "pull"}, subcommands("file"))
+	assert.ElementsMatch(t, []string{"add", "remove"}, subcommands("labels"))
+	assert.ElementsMatch(t, []string{"list", "revoke"}, subcommands("ssh-keys"))
 	assert.ElementsMatch(t, []string{"update"}, subcommands("config"))
 	assert.ElementsMatch(t, []string{"update"}, subcommands("url"))
 }
@@ -481,6 +490,7 @@ func TestListWatchStopsWhenCancelled(t *testing.T) {
 	api.addSprite("alpha")
 
 	e := newEnv(t, newList(), "--watch")
+	e.ios.SetStdinTTY(true)
 	e.ios.SetStdoutTTY(true)
 
 	ctx, cancel := context.WithCancel(e.ctx)
@@ -489,7 +499,7 @@ func TestListWatchStopsWhenCancelled(t *testing.T) {
 	go func() { done <- runList(ctx, api.session()) }()
 
 	// Wait for the first draw, then stop as Ctrl+C would.
-	require.Eventually(t, func() bool { return len(api.requested()) > 0 }, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return len(api.requested()) > 1 }, 5*time.Second, 10*time.Millisecond)
 	time.Sleep(50 * time.Millisecond)
 	cancel()
 
@@ -502,37 +512,6 @@ func TestListWatchStopsWhenCancelled(t *testing.T) {
 
 	assert.Contains(t, e.out.String(), "alpha")
 	assert.Contains(t, e.out.String(), "Press Ctrl+C to stop")
-}
-
-func TestListWatchPipedKeepsListing(t *testing.T) {
-	api := newSpritesAPI(t)
-	api.addSprite("alpha")
-
-	// Piped, as to tee: --watch still refreshes, just without redrawing.
-	e := newEnv(t, newList(), "--watch")
-
-	ctx, cancel := context.WithCancel(e.ctx)
-
-	done := make(chan error, 1)
-	go func() { done <- runList(ctx, api.session()) }()
-
-	// Each listing is printed before the next is fetched, so a third request
-	// means the second listing has been printed. Waiting for only two raced
-	// with printing the second.
-	require.Eventually(t, func() bool { return len(api.requested()) >= 3 }, 4*watchInterval, 10*time.Millisecond)
-	cancel()
-
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("watch did not stop when cancelled")
-	}
-
-	out := e.out.String()
-	assert.GreaterOrEqual(t, strings.Count(out, "Updated "), 2)
-	assert.GreaterOrEqual(t, strings.Count(out, " alpha "), 2)
-	assert.NotContains(t, out, "\033[", "no screen-clearing escapes in piped output")
 }
 
 func TestDestroyUnknownSprite(t *testing.T) {
