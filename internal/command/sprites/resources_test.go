@@ -59,7 +59,7 @@ func TestCreateWithResourcesOnSprites1Fails(t *testing.T) {
 
 	e := newEnv(t, newCreate(), "dev", "--secret", "TOKEN=abc")
 	err := runCreate(e.ctx, testSession(api))
-	require.EqualError(t, err, "created sprite dev, but it runs on Sprites 1, which ignores resource, idle and secret settings")
+	require.EqualError(t, err, "created sprite dev, but it runs on Sprites 1, which ignores resource, idle, image, service, access and secret settings")
 	assert.Contains(t, flyerr.GetErrorSuggestion(err), "'fly sprites destroy dev --org acme'")
 	assert.NotContains(t, flyerr.GetErrorSuggestion(err), "--yes", "destroy still asks")
 }
@@ -129,7 +129,7 @@ func TestConfigUpdateResourcesThenSettingsFailing(t *testing.T) {
 
 	e := newEnv(t, newConfigUpdate(), "dev", "--label", "env:prod", "--max-cpus", "2")
 	require.EqualError(t, runConfigUpdate(e.ctx, testSession(api)),
-		"updated sprite dev's resources, but failed to update its other settings: labels are restricted")
+		"updated sprite dev's resources or access policy, but failed to update its other settings: labels are restricted")
 }
 
 func TestConfigUpdateResourcesJSON(t *testing.T) {
@@ -142,7 +142,7 @@ func TestConfigUpdateResourcesJSON(t *testing.T) {
 
 	assert.JSONEq(t, `{"config":{"idle_timeout_ms":60000}}`, api.bodies[1])
 	assert.JSONEq(t, `{
-		"sprite": "dev", "url_auth": "sprite", "private_access": "admins", "labels": [],
+		"sprite": "dev", "url_auth": "sprite", "private_access": "admins", "labels": [], "required_labels": [],
 		"resources": {"max_cpus": 2, "idle_timeout_ms": 60000}
 	}`, e.out.String())
 }

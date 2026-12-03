@@ -140,15 +140,19 @@ func parseSecrets(values []string) (map[string]string, error) {
 	return secrets, nil
 }
 
-// createRequest is the body of a create request that sets resources or
-// secrets, which the SDK's create request predates. It returns nil when
-// neither is set, so the SDK's request will do.
-func createRequest(name string, labels []string, config map[string]any, secrets map[string]string) map[string]any {
-	if config == nil && secrets == nil {
+// createRequest is the body of a create request that sets resources,
+// secrets or the other fields in extra (see createOptions), which the SDK's
+// create request predates. It returns nil when none is set, so the SDK's
+// request will do.
+func createRequest(name string, labels []string, config map[string]any, secrets map[string]string, extra map[string]any) map[string]any {
+	if config == nil && secrets == nil && extra == nil {
 		return nil
 	}
 
 	body := map[string]any{"name": name}
+	for k, v := range extra {
+		body[k] = v
+	}
 	if len(labels) > 0 {
 		body["labels"] = labels
 	}
@@ -195,7 +199,7 @@ func createSprite(ctx context.Context, s *session, body map[string]any) (*sprite
 		}
 
 		return nil, flyerr.WithSuggestion(
-			fmt.Errorf("created sprite %s, but it runs on Sprites 1, which ignores resource, idle and secret settings", name),
+			fmt.Errorf("created sprite %s, but it runs on Sprites 1, which ignores resource, idle, image, service, access and secret settings", name),
 			fmt.Sprintf("If it needs them, destroy it with '%s'.", destroy),
 		)
 	}
@@ -203,11 +207,12 @@ func createSprite(ctx context.Context, s *session, body map[string]any) (*sprite
 	return s.Client.Sprite(name), nil
 }
 
-// updateResources applies config to a sprite and returns the sprite's
-// resource and idle settings afterwards. The API answers a config change
-// with a stream that ends in the updated sprite or an error.
-func updateResources(ctx context.Context, s *session, name string, config map[string]any) (json.RawMessage, error) {
-	resp, err := s.apiCall(ctx, http.MethodPut, spritePath(name, ""), map[string]any{"config": config})
+// updateResources sends a sprite update with fields only Sprites 2 takes,
+// such as "config" and "access_policy", and returns the sprite's resource
+// and idle settings afterwards. The API answers such an update with a stream
+// that ends in the updated sprite or an error.
+func updateResources(ctx context.Context, s *session, name string, body map[string]any) (json.RawMessage, error) {
+	resp, err := s.apiCall(ctx, http.MethodPut, spritePath(name, ""), body)
 	if err != nil {
 		return nil, err
 	}

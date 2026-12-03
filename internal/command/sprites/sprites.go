@@ -43,6 +43,7 @@ to use a Sprites API token instead.
 		newURL(),
 		newCheckpoint(),
 		newRestore(),
+		newFork(),
 		newExec(),
 		newConsole(),
 		newAttach(),

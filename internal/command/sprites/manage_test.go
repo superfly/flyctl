@@ -27,6 +27,7 @@ func TestCommandTree(t *testing.T) {
 		"keep-awake", "start", "stop", "suspend",
 		"file", "info", "list", "proxy", "restore", "sessions", "url", "use",
 		"logs", "services",
+		"fork",
 	}
 
 	var got []string
@@ -343,14 +344,14 @@ func TestConfigShow(t *testing.T) {
 	// Defaults when the API reports no settings.
 	e := newEnv(t, newConfig(), "dev")
 	require.NoError(t, runConfigShow(e.ctx, api.session()))
-	assert.Equal(t, "url-auth:       sprite\nprivate-access: admins\nlabels:         (none)\n", e.out.String())
+	assert.Equal(t, "url-auth:          sprite\nprivate-access:    admins\nlabels:            (none)\nrequired-labels:   (none)\n", e.out.String())
 
 	api.sprites["dev"].info["url_settings"] = map[string]any{"auth": "sprite", "private_access": "org_users"}
 	api.sprites["dev"].info["labels"] = []string{"a", "b"}
 
 	e = newEnv(t, newConfig(), "dev")
 	require.NoError(t, runConfigShow(e.ctx, api.session()))
-	assert.Equal(t, "url-auth:       sprite\nprivate-access: org_users\nlabels:         a, b\n", e.out.String())
+	assert.Equal(t, "url-auth:          sprite\nprivate-access:    org_users\nlabels:            a, b\nrequired-labels:   (none)\n", e.out.String())
 }
 
 func TestURL(t *testing.T) {
