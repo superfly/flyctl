@@ -245,12 +245,18 @@ func (a *spritesAPI) serveSprite(w http.ResponseWriter, r *http.Request, name st
 
 		w.WriteHeader(http.StatusNoContent)
 	case route == "" && r.Method == http.MethodPut:
+		// As the v1 API does: labels replace the sprite's, and a request
+		// needs url_settings or labels.
 		var req struct {
 			URLSettings map[string]any `json:"url_settings"`
-			Labels      []string       `json:"labels"`
-			ClearLabels bool           `json:"clear_labels"`
+			Labels      *[]string      `json:"labels"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&req)
+
+		if req.URLSettings == nil && req.Labels == nil {
+			jsonReply(w, http.StatusBadRequest, map[string]any{"error": "request must include url_settings or labels"})
+			return
+		}
 
 		a.mu.Lock()
 		defer a.mu.Unlock()
@@ -259,12 +265,8 @@ func (a *spritesAPI) serveSprite(w http.ResponseWriter, r *http.Request, name st
 			sp.info["url_settings"] = req.URLSettings
 		}
 
-		if req.ClearLabels {
-			delete(sp.info, "labels")
-		}
-
-		if len(req.Labels) > 0 {
-			sp.info["labels"] = req.Labels
+		if req.Labels != nil {
+			sp.info["labels"] = *req.Labels
 		}
 
 		jsonReply(w, http.StatusOK, sp.info)

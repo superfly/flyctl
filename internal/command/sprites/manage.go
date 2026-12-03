@@ -8,6 +8,7 @@ import (
 	"io/fs"
 	"net/http"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -74,7 +75,7 @@ After creating the sprite, this command opens a console in it unless
 		},
 		flag.StringArray{
 			Name:        "label",
-			Description: "Label to apply to the sprite (can be repeated)",
+			Description: "Label to add to the sprite (can be repeated)",
 		},
 	)
 	flag.Add(cmd, resourceFlags(true)...)
@@ -758,11 +759,11 @@ cold start. The disk cannot shrink.
 		},
 		flag.StringArray{
 			Name:        "label",
-			Description: "Label to apply to the sprite (can be repeated)",
+			Description: "Label to add to the sprite (can be repeated)",
 		},
 		flag.Bool{
 			Name:        "clear-labels",
-			Description: "Clear all existing labels before applying --label",
+			Description: "Remove the sprite's labels, keeping only those --label adds",
 		},
 		flag.StringArray{
 			Name:        "public-service",
@@ -856,6 +857,25 @@ func runConfigUpdate(ctx context.Context, s *session) error {
 		return err
 	}
 
+	// The API replaces a sprite's labels with the list sent, so --label
+	// without --clear-labels sends them with the sprite's current ones.
+	if len(labels) > 0 && !clearLabels {
+		var current struct {
+			Labels []string `json:"labels"`
+		}
+		if err := s.getJSON(ctx, spritePath(name, ""), &current); err != nil {
+			return fmt.Errorf("failed to read the labels of sprite %s: %w", name, err)
+		}
+
+		for _, l := range labels {
+			if !slices.Contains(current.Labels, l) {
+				current.Labels = append(current.Labels, l)
+			}
+		}
+
+		labels = current.Labels
+	}
+
 	// Resources and the access policy go first, in a request of their own:
 	// the API answers them with a stream rather than the sprite, and is
 	// likelier to refuse them, which then leaves the sprite unchanged. So is
@@ -881,11 +901,11 @@ func runConfigUpdate(ctx context.Context, s *session) error {
 
 	if settings {
 		body := map[string]any{}
-		if len(labels) > 0 {
+		switch {
+		case clearLabels && len(labels) == 0:
+			body["labels"] = []string{}
+		case len(labels) > 0:
 			body["labels"] = labels
-		}
-		if clearLabels {
-			body["clear_labels"] = true
 		}
 
 		if auth != "" || privateAccess != "" || serviceAuth != nil {

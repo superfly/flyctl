@@ -118,10 +118,11 @@ func TestConfigUpdateResourcesWithLabelsSendsBoth(t *testing.T) {
 	e := newEnv(t, newConfigUpdate(), "dev", "--label", "env:prod", "--max-cpus", "2")
 	require.NoError(t, runConfigUpdate(e.ctx, testSession(api)))
 
-	// Resources first: a refusal there leaves the labels as they were.
-	assert.Equal(t, []string{"GET /v1/sprites/dev", "PUT /v1/sprites/dev", "PUT /v1/sprites/dev"}, api.requests)
-	assert.JSONEq(t, `{"config":{"max_cpus":2}}`, api.bodies[1])
-	assert.JSONEq(t, `{"labels":["env:prod"]}`, api.bodies[2])
+	// The current labels, then resources first: a refusal there leaves
+	// the labels as they were.
+	assert.Equal(t, []string{"GET /v1/sprites/dev", "GET /v1/sprites/dev", "PUT /v1/sprites/dev", "PUT /v1/sprites/dev"}, api.requests)
+	assert.JSONEq(t, `{"config":{"max_cpus":2}}`, api.bodies[2])
+	assert.JSONEq(t, `{"labels":["env:prod"]}`, api.bodies[3])
 }
 
 func TestConfigUpdateResourcesThenSettingsFailing(t *testing.T) {
