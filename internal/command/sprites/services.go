@@ -108,6 +108,16 @@ func (svc *serviceInfo) endpoint() string {
 	return strconv.Itoa(svc.Endpoint.Port) + "/" + svc.Endpoint.Protocol
 }
 
+// desiredState is the state the service is meant to be in. The runtime's,
+// set by 'services start' and 'stop', wins over the stored definition's.
+func (svc *serviceInfo) desiredState() string {
+	if v, ok := svc.Runtime["desired_state"].(string); ok && v != "" {
+		return v
+	}
+
+	return svc.DesiredState
+}
+
 // command describes what the service runs.
 func (svc *serviceInfo) command() string {
 	switch {
@@ -170,7 +180,7 @@ func runServicesList(ctx context.Context, s *session) error {
 			return fmt.Errorf("failed to read service %s: %w", n, err)
 		}
 
-		rows = append(rows, []string{n, svc.endpoint(), svc.command(), svc.DesiredState, svc.Restart})
+		rows = append(rows, []string{n, svc.endpoint(), svc.command(), svc.desiredState(), svc.Restart})
 	}
 
 	return render.Table(ios.Out, "", rows, "Name", "Endpoint", "Command", "Desired", "Restart")
@@ -243,7 +253,7 @@ func runServicesStatus(ctx context.Context, s *session) error {
 	}
 	field("Endpoint", svc.endpoint())
 	field("Command", svc.command())
-	field("Desired state", svc.DesiredState)
+	field("Desired state", svc.desiredState())
 	field("Restart", svc.Restart)
 	field("Public URL", svc.PublicURL)
 
@@ -255,7 +265,7 @@ func runServicesStatus(ctx context.Context, s *session) error {
 
 	// The runtime state comes from inside the sprite, so print whatever
 	// else it reports, such as the process ID or the last error, leaving out
-	// empty values and what the definition already showed.
+	// empty values and what was already shown.
 	keys := make([]string, 0, len(svc.Runtime))
 	for k, v := range svc.Runtime {
 		switch k {

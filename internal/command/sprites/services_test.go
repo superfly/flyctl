@@ -69,6 +69,24 @@ func TestServicesStatus(t *testing.T) {
 	assert.Equal(t, 1, strings.Count(out, "Restart:"), "the definition's restart policy is shown once")
 }
 
+func TestServicesStatusShowsRuntimeDesiredState(t *testing.T) {
+	api := newFakeAPI(t, withBackend("sprites_2", func(w http.ResponseWriter, r *http.Request) {
+		writeJSONResponse(w, map[string]any{"data": map[string]any{
+			"desired_state": "running",
+			"runtime":       map[string]any{"running": false, "desired_state": "stopped"},
+		}})
+	}))
+
+	// After 'services stop' the definition still says running; the runtime
+	// is what the service is meant to be doing now.
+	e := newEnv(t, newServicesStatus(), "dev", "web")
+	require.NoError(t, runServicesStatus(e.ctx, testSession(api)))
+
+	out := e.out.String()
+	assert.Contains(t, out, "Desired state:       stopped\n")
+	assert.Equal(t, 1, strings.Count(out, "Desired state:"))
+}
+
 func TestServicesStatusJSON(t *testing.T) {
 	api := newFakeAPI(t, withBackend("sprites_2", func(w http.ResponseWriter, r *http.Request) {
 		writeJSONResponse(w, map[string]any{"data": map[string]any{"runtime": map[string]any{"running": true}}})
