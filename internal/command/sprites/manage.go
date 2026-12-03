@@ -122,11 +122,11 @@ func runCreate(ctx context.Context, s *session) error {
 
 	var sprite *sprites.Sprite
 	if body := createRequest(name, labels, config, secrets); body != nil {
-		sprite, err = createSprite(ctx, s, body)
-	} else {
-		sprite, err = s.Client.CreateSpriteWithOrg(ctx, name, nil, nil, labels)
-	}
-	if err != nil {
+		// createSprite says itself what failed: the sprite may exist.
+		if sprite, err = createSprite(ctx, s, body); err != nil {
+			return err
+		}
+	} else if sprite, err = s.Client.CreateSpriteWithOrg(ctx, name, nil, nil, labels); err != nil {
 		return fmt.Errorf("failed to create sprite: %w", err)
 	}
 
@@ -635,10 +635,17 @@ func runConfigUpdate(ctx context.Context, s *session) error {
 		return err
 	}
 
-	// Check before changing anything, so a refusal leaves the sprite as it was.
+	// Resources go first, in a request of their own: the API answers them
+	// with a stream rather than the sprite, and is likelier to refuse them,
+	// which then leaves the sprite unchanged. So is a Sprites 1 sprite.
+	var resources json.RawMessage
 	if config != nil {
 		if err := s.requireSprites2(ctx, name, "changing resources or idle settings"); err != nil {
 			return err
+		}
+
+		if resources, err = updateResources(ctx, s, name, config); err != nil {
+			return fmt.Errorf("failed to update sprite: %w", err)
 		}
 	}
 
@@ -653,17 +660,8 @@ func runConfigUpdate(ctx context.Context, s *session) error {
 		}
 
 		if err := s.Client.UpdateSprite(ctx, name, req); err != nil {
-			return fmt.Errorf("failed to update sprite: %w", err)
-		}
-	}
-
-	// Resources go in a request of their own: the API answers them with a
-	// stream rather than the sprite.
-	var resources json.RawMessage
-	if config != nil {
-		if resources, err = updateResources(ctx, s, name, config); err != nil {
-			if settings {
-				return fmt.Errorf("updated sprite %s's settings, but failed to update its resources: %w", name, err)
+			if config != nil {
+				return fmt.Errorf("updated sprite %s's resources, but failed to update its other settings: %w", name, err)
 			}
 
 			return fmt.Errorf("failed to update sprite: %w", err)

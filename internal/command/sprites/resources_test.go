@@ -2,10 +2,13 @@ package sprites
 
 import (
 	"net/http"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/superfly/flyctl/internal/flyerr"
 )
 
 func TestCreateWithResources(t *testing.T) {
@@ -45,7 +48,19 @@ func TestCreateWithoutResourcesUsesTheSDK(t *testing.T) {
 
 	e := newEnv(t, newCreate(), "dev")
 	require.NoError(t, runCreate(e.ctx, testSession(api)))
-	assert.NotContains(t, api.bodies[0], "config")
+	assert.JSONEq(t, `{"name":"dev"}`, api.bodies[0])
+}
+
+func TestCreateWithResourcesOnSprites1Fails(t *testing.T) {
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		writeJSONResponse(w, map[string]any{"name": "dev", "backend": "sprites_1"})
+	})
+
+	e := newEnv(t, newCreate(), "dev", "--secret", "TOKEN=abc")
+	err := runCreate(e.ctx, testSession(api))
+	require.EqualError(t, err, "created sprite dev, but it runs on Sprites 1, which ignores resource, idle and secret settings")
+	assert.Contains(t, flyerr.GetErrorSuggestion(err), "fly sprites destroy dev")
 }
 
 func TestResourceFlagValidation(t *testing.T) {
@@ -55,6 +70,7 @@ func TestResourceFlagValidation(t *testing.T) {
 	}{
 		{[]string{"--max-cpus", "0"}, "invalid --max-cpus 0"},
 		{[]string{"--max-ram-gb=-1"}, "invalid --max-ram-gb -1"},
+		{[]string{"--max-disk-gb", "NaN"}, "invalid --max-disk-gb NaN"},
 		{[]string{"--idle-timeout", "0s"}, "invalid --idle-timeout"},
 		{[]string{"--secret", "NOEQUALS"}, "must be NAME=VALUE"},
 		{[]string{"--secret", "=value"}, "must be NAME=VALUE"},
@@ -89,9 +105,55 @@ func TestConfigUpdateResourcesWithLabelsSendsBoth(t *testing.T) {
 	e := newEnv(t, newConfigUpdate(), "dev", "--label", "env:prod", "--max-cpus", "2")
 	require.NoError(t, runConfigUpdate(e.ctx, testSession(api)))
 
+	// Resources first: a refusal there leaves the labels as they were.
 	assert.Equal(t, []string{"GET /v1/sprites/dev", "PUT /v1/sprites/dev", "PUT /v1/sprites/dev"}, api.requests)
-	assert.JSONEq(t, `{"labels":["env:prod"]}`, api.bodies[1])
-	assert.JSONEq(t, `{"config":{"max_cpus":2}}`, api.bodies[2])
+	assert.JSONEq(t, `{"config":{"max_cpus":2}}`, api.bodies[1])
+	assert.JSONEq(t, `{"labels":["env:prod"]}`, api.bodies[2])
+}
+
+func TestConfigUpdateResourcesThenSettingsFailing(t *testing.T) {
+	var puts atomic.Int32
+
+	// The second PUT, with the labels, is refused.
+	api := newFakeAPI(t, withBackend("sprites_2", func(w http.ResponseWriter, r *http.Request) {
+		if puts.Add(1) == 2 {
+			w.WriteHeader(http.StatusForbidden)
+			writeJSONResponse(w, map[string]any{"error": "labels are restricted"})
+
+			return
+		}
+
+		ndjsonReply(w, `{"type":"sprite","name":"dev","config":{"max_cpus":2}}`)
+	}))
+
+	e := newEnv(t, newConfigUpdate(), "dev", "--label", "env:prod", "--max-cpus", "2")
+	require.EqualError(t, runConfigUpdate(e.ctx, testSession(api)),
+		"updated sprite dev's resources, but failed to update its other settings: labels are restricted")
+}
+
+func TestConfigUpdateResourcesJSON(t *testing.T) {
+	api := newFakeAPI(t, withBackend("sprites_2", func(w http.ResponseWriter, r *http.Request) {
+		ndjsonReply(w, `{"type":"sprite","name":"dev","config":{"max_cpus":2,"idle_timeout_ms":60000}}`)
+	}))
+
+	e := newEnv(t, newConfigUpdate(), "dev", "--idle-timeout", "1m", "--json")
+	require.NoError(t, runConfigUpdate(e.ctx, testSession(api)))
+
+	assert.JSONEq(t, `{"config":{"idle_timeout_ms":60000}}`, api.bodies[1])
+	assert.JSONEq(t, `{
+		"sprite": "dev", "url_auth": "sprite", "private_access": "admins", "labels": [],
+		"resources": {"max_cpus": 2, "idle_timeout_ms": 60000}
+	}`, e.out.String())
+}
+
+func TestConfigUpdateResourcesNeedsTheUpdatedSprite(t *testing.T) {
+	api := newFakeAPI(t, withBackend("sprites_2", func(w http.ResponseWriter, r *http.Request) {
+		ndjsonReply(w)
+	}))
+
+	e := newEnv(t, newConfigUpdate(), "dev", "--max-cpus", "2")
+	require.EqualError(t, runConfigUpdate(e.ctx, testSession(api)),
+		"failed to update sprite: the Sprites API ended the stream without the updated sprite")
 }
 
 func TestConfigUpdateResourcesStreamError(t *testing.T) {

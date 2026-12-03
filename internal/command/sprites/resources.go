@@ -5,12 +5,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strings"
 
 	sprites "github.com/superfly/sprites-go"
 
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flyerr"
 )
 
 // resourceFlags are the flags that set a sprite's resources and idle policy.
@@ -32,7 +34,7 @@ func resourceFlags(create bool) []flag.Flag {
 		},
 		flag.Duration{
 			Name:        "idle-timeout",
-			Description: "How long the sprite stays running once idle, such as 30s or 10m",
+			Description: "How long the sprite stays running once idle, from 10s to 24h",
 		},
 		flag.Bool{
 			Name:        "no-auto-idle",
@@ -79,7 +81,7 @@ func resourceConfig(ctx context.Context) (map[string]any, error) {
 		}
 
 		gb := flag.GetFloat64(ctx, name)
-		if gb <= 0 {
+		if gb <= 0 || math.IsNaN(gb) || math.IsInf(gb, 0) {
 			return nil, fmt.Errorf("invalid --%s %g: must be positive", name, gb)
 		}
 
@@ -160,26 +162,38 @@ func createRequest(name string, labels []string, config map[string]any, secrets 
 	return body
 }
 
-// createSprite sends a create request built by createRequest.
+// createSprite sends a create request built by createRequest. A Sprites 1
+// sprite is created without the settings and secrets, so that fails, naming
+// the sprite that now exists.
 func createSprite(ctx context.Context, s *session, body map[string]any) (*sprites.Sprite, error) {
+	name, _ := body["name"].(string)
+
 	resp, err := s.apiCall(ctx, http.MethodPost, "/v1/sprites", body)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("failed to create sprite: %w", err)
 	}
 	defer resp.Body.Close() //nolint:errcheck
 
 	var created struct {
-		Name string `json:"name"`
+		Name    string `json:"name"`
+		Backend string `json:"backend"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
-		return nil, fmt.Errorf("failed to read the created sprite: %w", err)
+		return nil, fmt.Errorf("created sprite %s, but failed to read the reply: %w", name, err)
 	}
 
-	if created.Name == "" {
-		created.Name, _ = body["name"].(string)
+	if created.Name != "" {
+		name = created.Name
 	}
 
-	return s.Client.Sprite(created.Name), nil
+	if created.Backend == "sprites_1" {
+		return nil, flyerr.WithSuggestion(
+			fmt.Errorf("created sprite %s, but it runs on Sprites 1, which ignores resource, idle and secret settings", name),
+			fmt.Sprintf("Destroy it with 'fly sprites destroy %s --yes' if it needs them.", name),
+		)
+	}
+
+	return s.Client.Sprite(name), nil
 }
 
 // updateResources applies config to a sprite and returns the sprite's
