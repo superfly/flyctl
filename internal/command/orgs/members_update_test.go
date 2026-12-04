@@ -159,6 +159,8 @@ func TestMembersUpdate(t *testing.T) {
 		// wantNonInteractive means the command needed --yes.
 		wantNonInteractive bool
 		wantOut            string
+		// viewer is the caller's email; nil means alice.
+		viewer *string
 	}{
 		{
 			name:     "promote with --yes keeps alerts",
@@ -196,6 +198,31 @@ func TestMembersUpdate(t *testing.T) {
 			members:  []testMember{alice, carol},
 			args:     []string{"acme", "alice@example.com", "--role", "member", "--yes"},
 			wantVars: map[string]any{"organizationId": "org-id", "userId": "u-alice", "role": "MEMBER", "alertsEnabled": "ENABLED"},
+		},
+		{
+			name:               "a token with no email confirms any demotion",
+			members:            []testMember{alice, carol},
+			args:               []string{"acme", "carol@example.com", "--role", "member"},
+			viewer:             new(string),
+			wantNonInteractive: true,
+		},
+		{
+			name:     "an exact email wins over one differing in case",
+			members:  []testMember{alice, bob, {"u-bob2", "Bob@example.com", "MEMBER", "ENABLED"}},
+			args:     []string{"acme", "bob@example.com", "--alerts", "off"},
+			wantVars: map[string]any{"organizationId": "org-id", "userId": "u-bob", "role": "MEMBER", "alertsEnabled": "NOT_ENABLED"},
+		},
+		{
+			name:    "several case-insensitive matches are an error",
+			members: []testMember{alice, bob, {"u-bob2", "Bob@example.com", "MEMBER", "ENABLED"}},
+			args:    []string{"acme", "BOB@example.com", "--alerts", "off"},
+			wantErr: "more than one member of acme matches",
+		},
+		{
+			name:    "no Unicode case folding",
+			members: []testMember{alice, {"u-kate", "kate@example.com", "MEMBER", "ENABLED"}},
+			args:    []string{"acme", "\u212Aate@example.com", "--role", "admin", "--yes"},
+			wantErr: "isn't a member",
 		},
 		{
 			name:    "never demote the last admin",
@@ -241,7 +268,11 @@ func TestMembersUpdate(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			api := membersAPI("alice@example.com", tc.members...)
+			viewer := "alice@example.com"
+			if tc.viewer != nil {
+				viewer = *tc.viewer
+			}
+			api := membersAPI(viewer, tc.members...)
 			out, err := runOrgsCommand(t, newMembersUpdate(), runMembersUpdate, api, false, tc.args...)
 
 			switch {

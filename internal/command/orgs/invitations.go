@@ -3,7 +3,7 @@ package orgs
 import (
 	"context"
 	"fmt"
-	"strings"
+	"sort"
 	"time"
 
 	genq "github.com/Khan/genqlient/graphql"
@@ -106,7 +106,11 @@ func runInvitationsList(ctx context.Context) error {
 	}
 
 	if len(invs) == 0 {
-		fmt.Fprintf(io.Out, "No pending invitations to %s\n", selectedOrg.Slug)
+		if flag.GetBool(ctx, "all") {
+			fmt.Fprintf(io.Out, "No invitations to %s\n", selectedOrg.Slug)
+		} else {
+			fmt.Fprintf(io.Out, "No pending invitations to %s\n", selectedOrg.Slug)
+		}
 
 		return nil
 	}
@@ -163,12 +167,26 @@ func runInvitationsRevoke(ctx context.Context) error {
 		return err
 	}
 
+	// Like `fly orgs remove`, prefer the exact email, and fall back to one
+	// that differs only in ASCII case.
+	matches := func(exact bool) []invitation {
+		var found []invitation
+		for _, inv := range invs {
+			if inv.Email == email || (!exact && equalFoldASCII(inv.Email, email)) {
+				found = append(found, inv)
+			}
+		}
+
+		return found
+	}
+	candidates := matches(true)
+	if len(candidates) == 0 {
+		candidates = matches(false)
+	}
+
 	var revoked []invitation
 	accepted := false
-	for _, inv := range invs {
-		if !strings.EqualFold(inv.Email, email) {
-			continue
-		}
+	for _, inv := range candidates {
 		if inv.Accepted {
 			accepted = true
 
@@ -261,6 +279,11 @@ func listInvitations(ctx context.Context, client genq.Client, slug string) (stri
 
 		page := resp.Organization.Invitations
 		for _, n := range page.Nodes {
+			// The connection's nodes are nullable; skip any the API couldn't
+			// resolve rather than print an empty row.
+			if n.Id == "" {
+				continue
+			}
 			inv := invitation{
 				ID:           n.Id,
 				Email:        n.Email,
@@ -281,6 +304,9 @@ func listInvitations(ctx context.Context, client genq.Client, slug string) (stri
 		}
 		after = page.PageInfo.EndCursor
 	}
+
+	// The API doesn't promise an order, so sort as the help text says.
+	sort.SliceStable(out, func(i, j int) bool { return out[i].CreatedAt.Before(out[j].CreatedAt) })
 
 	return orgSlug, out, nil
 }

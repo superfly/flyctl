@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"testing"
+	"time"
 
 	genq "github.com/Khan/genqlient/graphql"
 
@@ -31,12 +32,13 @@ func invitationsAPI(invs ...testInvitation) *fakeAPI {
 			}
 			end := min(start+2, len(invs))
 
+			// The API returns the newest first, so the command must sort.
 			nodes := []map[string]any{}
-			for _, inv := range invs[start:end] {
+			for i, inv := range invs[start:end] {
 				n := map[string]any{
 					"id":         inv.id,
 					"email":      inv.email,
-					"createdAt":  "2026-12-01T10:00:00Z",
+					"createdAt":  time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC).Add(-time.Duration(start+i) * time.Hour),
 					"redeemed":   inv.redeemed,
 					"redeemedAt": nil,
 					"inviter":    map[string]any{"email": "alice@example.com"},
@@ -80,8 +82,8 @@ func TestInvitationsList(t *testing.T) {
 		args []string
 		want []string
 	}{
-		{"pending only", []string{"acme"}, []string{"i1", "i3", "i4", "i5"}},
-		{"all", []string{"acme", "--all"}, []string{"i1", "i2", "i3", "i4", "i5"}},
+		{"pending only, oldest first", []string{"acme"}, []string{"i5", "i4", "i3", "i1"}},
+		{"all", []string{"acme", "--all"}, []string{"i5", "i4", "i3", "i2", "i1"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			api := invitationsAPI(testInvitations...)
@@ -121,7 +123,9 @@ func TestInvitationsRevoke(t *testing.T) {
 		wantDeleted []string
 		wantErr     string
 	}{
-		{"every pending invitation for the email, in any case", "bob@example.com", []string{"i1", "i4"}, ""},
+		{"exact email only", "bob@example.com", []string{"i1"}, ""},
+		{"every pending invitation differing only in case", "BOB@example.com", []string{"i4", "i1"}, ""},
+		{"no Unicode case folding", "\u212Aate@example.com", nil, "no pending invitation"},
 		{"one invitation", "dave@example.com", []string{"i3"}, ""},
 		{"accepted", "carol@example.com", nil, "already accepted"},
 		{"unknown", "zed@example.com", nil, "no pending invitation"},
@@ -161,8 +165,31 @@ func TestInvitationsRevokeReportsPartialRevoke(t *testing.T) {
 		}
 
 		return inner(ctx, req, resp)
-	}, "acme", "bob@example.com")
+	}, "acme", "BOB@example.com")
 
 	require.ErrorContains(t, err, "boom")
-	require.ErrorContains(t, err, "1 other invitation(s) for bob@example.com were already revoked")
+	require.ErrorContains(t, err, "1 other invitation(s) for BOB@example.com were already revoked")
+}
+
+func TestInvitationsListEmptyWithAll(t *testing.T) {
+	out, err := runOrgsCommand(t, newInvitationsList(), runInvitationsList, invitationsAPI(), false, "acme", "--all")
+	require.NoError(t, err)
+	require.Contains(t, out, "No invitations to acme")
+}
+
+// Nodes in the connection are nullable; a null one isn't an invitation.
+func TestInvitationsListSkipsNullNodes(t *testing.T) {
+	api := &fakeAPI{responses: map[string]func(map[string]any) string{
+		"GetOrganizationInvitations": func(map[string]any) string {
+			return `{"organization":{"slug":"acme","invitations":{"pageInfo":{"hasNextPage":false,"endCursor":""},"nodes":[null,{"id":"i1","email":"bob@example.com","createdAt":"2026-12-01T10:00:00Z","redeemed":false,"redeemedAt":null,"inviter":{"email":"alice@example.com"}}]}}}`
+		},
+	}}
+
+	out, err := runOrgsCommand(t, newInvitationsList(), runInvitationsList, api, true, "acme")
+	require.NoError(t, err)
+
+	var got []invitation
+	require.NoError(t, json.Unmarshal([]byte(out), &got))
+	require.Len(t, got, 1)
+	require.Equal(t, "i1", got[0].ID)
 }

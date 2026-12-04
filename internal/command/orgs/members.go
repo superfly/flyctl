@@ -114,18 +114,15 @@ func runMembersUpdate(ctx context.Context) error {
 		return fmt.Errorf("failed looking up the members of %s: %w", selectedOrg.Slug, err)
 	}
 
-	var target *orgMember
 	admins := 0
-	for i, m := range members {
+	for _, m := range members {
 		if m.Role == gql.OrganizationMemberRoleAdmin {
 			admins++
 		}
-		if m.Email != "" && strings.EqualFold(m.Email, email) {
-			target = &members[i]
-		}
 	}
-	if target == nil {
-		return fmt.Errorf("%s isn't a member of %s; see the members with `fly orgs show %s`", email, orgSlug, orgSlug)
+	target, err := findMember(members, email, orgSlug)
+	if err != nil {
+		return fmt.Errorf("%w; see the members with `fly orgs show %s`", err, orgSlug)
 	}
 
 	role := target.Role
@@ -153,8 +150,10 @@ func runMembersUpdate(ctx context.Context) error {
 
 		var question string
 		switch {
-		case demoting && strings.EqualFold(target.Email, viewer):
-			question = fmt.Sprintf("Remove your own admin role in %s? You can't undo this yourself.", orgSlug)
+		case demoting && (viewer == "" || equalFoldASCII(target.Email, viewer)):
+			// A token that isn't a user's has no email to compare, so it
+			// might be the caller's own: ask, as for demoting yourself.
+			question = fmt.Sprintf("Remove admin from %s in %s? If this is you, you can't undo it yourself.", target.Email, orgSlug)
 		case target.Role == gql.OrganizationMemberRoleMember && role == gql.OrganizationMemberRoleAdmin:
 			question = fmt.Sprintf("Make %s an admin of %s? Admins can manage members, billing and the organization.", target.Email, orgSlug)
 		}
@@ -252,6 +251,33 @@ func organizationMembers(ctx context.Context, client genq.Client, slug string) (
 			return orgID, orgSlug, members, viewer, nil
 		}
 		after = page.PageInfo.EndCursor
+	}
+}
+
+// findMember picks the member with email, as `fly orgs remove` does: an exact
+// match first, then one that differs only in ASCII case. More than one
+// case-insensitive match is an error rather than a guess.
+func findMember(members []orgMember, email, orgSlug string) (*orgMember, error) {
+	var folded []*orgMember
+	for i, m := range members {
+		if m.Email == "" {
+			continue
+		}
+		if m.Email == email {
+			return &members[i], nil
+		}
+		if equalFoldASCII(m.Email, email) {
+			folded = append(folded, &members[i])
+		}
+	}
+
+	switch len(folded) {
+	case 0:
+		return nil, fmt.Errorf("%s isn't a member of %s", email, orgSlug)
+	case 1:
+		return folded[0], nil
+	default:
+		return nil, fmt.Errorf("more than one member of %s matches %s when ignoring case; pass the email exactly as listed", orgSlug, email)
 	}
 }
 
