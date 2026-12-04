@@ -90,6 +90,9 @@ func TestImageRegistry(t *testing.T) {
 		"ghcr.io/acme/app:1":      "ghcr.io",
 		"Registry.Example:5000/a": "registry.example:5000",
 		"localhost/app:1":         "localhost",
+		"docker.io/acme/app:1":    "registry-1.docker.io",
+		"index.docker.io/a/b:1":   "registry-1.docker.io",
+		"Docker.IO/library/u:1":   "registry-1.docker.io",
 	} {
 		assert.Equal(t, want, imageRegistry(ref), ref)
 	}
@@ -127,6 +130,11 @@ func TestDockerImageAuth(t *testing.T) {
 	// Docker Hub's entry is under its v1 URL.
 	write(`{"auths":{"https://index.docker.io/v1/":{"username":"u","password":"p"}}}`)
 	auth, err = dockerImageAuth("acme/app:1")
+	require.NoError(t, err)
+	assert.Equal(t, b64("u:p"), auth)
+
+	// The same entry serves an image that names docker.io outright.
+	auth, err = dockerImageAuth("docker.io/acme/app:1")
 	require.NoError(t, err)
 	assert.Equal(t, b64("u:p"), auth)
 

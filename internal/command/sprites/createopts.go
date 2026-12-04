@@ -277,7 +277,13 @@ func imageRegistry(ref string) string {
 
 	first, _, ok := strings.Cut(name, "/")
 	if ok && (strings.ContainsAny(first, ".:") || first == "localhost") {
-		return strings.ToLower(first)
+		host := strings.ToLower(first)
+		// Docker Hub goes by several names; docker login stores one key for them all.
+		if host == "docker.io" || host == "index.docker.io" || host == "registry-1.docker.io" {
+			return "registry-1.docker.io"
+		}
+
+		return host
 	}
 
 	return "registry-1.docker.io"
