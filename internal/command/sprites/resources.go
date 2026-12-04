@@ -172,7 +172,10 @@ func createRequest(name string, labels []string, config map[string]any, secrets 
 func createSprite(ctx context.Context, s *session, body map[string]any) (*sprites.Sprite, error) {
 	name, _ := body["name"].(string)
 
-	resp, err := s.apiCall(ctx, http.MethodPost, "/v1/sprites", body)
+	// The API may pull an image or start the sprite before it replies, which
+	// can outlast apiCall's header timeout. Failing then would report an
+	// error for a sprite that exists, so only ctx bounds the wait.
+	resp, err := s.apiStream(ctx, http.MethodPost, "/v1/sprites", body)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create sprite: %w", err)
 	}
