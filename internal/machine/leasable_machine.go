@@ -86,11 +86,21 @@ type leasableMachine struct {
 	leaseRefreshCancelFunc context.CancelFunc
 	destroyed              bool
 	showLogs               bool
+	retryDelay             func(time.Duration) time.Duration
 
 	// mu protects leaseNonce. A leasableMachine shouldn't be shared between
 	// goroutines, but StartBackgroundLeaseRefresh breaks the rule.
 	mu         sync.Mutex
 	leaseNonce string
+}
+
+func (lm *leasableMachine) nextRetryDelay(b *backoff.Backoff) time.Duration {
+	delay := b.Duration()
+	if lm.retryDelay != nil {
+		return lm.retryDelay(delay)
+	}
+
+	return delay
 }
 
 // NewLeasableMachine creates a wrapper for the given machine.
@@ -281,7 +291,7 @@ func (lm *leasableMachine) WaitForState(ctx context.Context, desiredState string
 		case notFoundResponse && options.justCreated:
 			// Machine not found but we just created it - retry with backoff (it may not be visible yet)
 			select {
-			case <-time.After(b.Duration()):
+			case <-time.After(lm.nextRetryDelay(b)):
 			case <-waitCtx.Done():
 			}
 
@@ -292,7 +302,7 @@ func (lm *leasableMachine) WaitForState(ctx context.Context, desiredState string
 		case err != nil:
 			// Otherwise retry with backoff
 			select {
-			case <-time.After(b.Duration()):
+			case <-time.After(lm.nextRetryDelay(b)):
 			case <-waitCtx.Done():
 			}
 
@@ -372,7 +382,7 @@ func (lm *leasableMachine) WaitForSmokeChecksToPass(ctx context.Context) error {
 			// checking across regions.
 			notFoundErr = err
 			select {
-			case <-time.After(b.Duration()):
+			case <-time.After(lm.nextRetryDelay(b)):
 			case <-waitCtx.Done():
 			}
 
@@ -383,7 +393,7 @@ func (lm *leasableMachine) WaitForSmokeChecksToPass(ctx context.Context) error {
 			// polling by design. Sleep and try again until the wait context
 			// expires.
 			select {
-			case <-time.After(b.Duration()):
+			case <-time.After(lm.nextRetryDelay(b)):
 			case <-waitCtx.Done():
 			}
 
@@ -409,7 +419,7 @@ func (lm *leasableMachine) WaitForSmokeChecksToPass(ctx context.Context) error {
 			return err
 		default:
 			select {
-			case <-time.After(b.Duration()):
+			case <-time.After(lm.nextRetryDelay(b)):
 			case <-waitCtx.Done():
 			}
 		}
@@ -464,7 +474,7 @@ func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeou
 			// its call to flyd times out, brief 5xx blips). Sleep and try
 			// again — the outer waitCtx will cap total time.
 			select {
-			case <-time.After(b.Duration()):
+			case <-time.After(lm.nextRetryDelay(b)):
 			case <-waitCtx.Done():
 			}
 
@@ -484,7 +494,7 @@ func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeou
 				printedFirst = true
 			}
 			select {
-			case <-time.After(b.Duration()):
+			case <-time.After(lm.nextRetryDelay(b)):
 			case <-waitCtx.Done():
 			}
 
@@ -522,7 +532,7 @@ func (lm *leasableMachine) WaitForEventType(ctx context.Context, eventType strin
 			// Poll loop — transient Get errors are expected and should never
 			// abort the wait. Sleep and try again.
 			select {
-			case <-time.After(b.Duration()):
+			case <-time.After(lm.nextRetryDelay(b)):
 			case <-waitCtx.Done():
 			}
 
@@ -536,7 +546,7 @@ func (lm *leasableMachine) WaitForEventType(ctx context.Context, eventType strin
 			return exitEvent, nil
 		} else {
 			select {
-			case <-time.After(b.Duration()):
+			case <-time.After(lm.nextRetryDelay(b)):
 			case <-waitCtx.Done():
 			}
 		}
@@ -567,7 +577,7 @@ func (lm *leasableMachine) WaitForEventTypeAfterType(ctx context.Context, eventT
 			return nil, fmt.Errorf("timeout waiting for %s event after %s for machine %s: %w", eventType1, eventType2, lm.Machine().ID, waitCtx.Err())
 		case err != nil && (readTimedOut || flapsutil.IsTransientFlapsError(err)):
 			select {
-			case <-time.After(b.Duration()):
+			case <-time.After(lm.nextRetryDelay(b)):
 			case <-waitCtx.Done():
 			}
 
@@ -580,7 +590,7 @@ func (lm *leasableMachine) WaitForEventTypeAfterType(ctx context.Context, eventT
 			return exitEvent, nil
 		} else {
 			select {
-			case <-time.After(b.Duration()):
+			case <-time.After(lm.nextRetryDelay(b)):
 			case <-waitCtx.Done():
 			}
 		}
@@ -657,7 +667,7 @@ func (lm *leasableMachine) refreshLeaseUntilCanceled(ctx context.Context, durati
 	}
 
 	for {
-		time.Sleep(b.Duration())
+		time.Sleep(lm.nextRetryDelay(b))
 		if lm.IsDestroyed() {
 			return
 		}
