@@ -742,23 +742,14 @@ func validatePostgresFlags(ctx context.Context) error {
 	noDb := flag.GetBool(ctx, "no-db")
 
 	// Normalize db flag values
-	switch dbFlag {
-	case "true", "1", "yes":
-		dbFlag = "true"
-	case "mpg", "managed":
-		dbFlag = "mpg"
-	case "upg", "unmanaged", "legacy":
-		dbFlag = "upg"
-	case "false", "0", "no", "":
-		dbFlag = ""
-	default:
-		if dbFlag != "" {
-			return flyerr.GenericErr{
-				Err:     fmt.Sprintf("Invalid value '%s' for --db flag", dbFlag),
-				Suggest: "Valid options: mpg (managed postgres), upg/legacy (unmanaged postgres), or true (default type)",
-			}
+	normalizedDB, dbFlagOK := plan.NormalizeDBFlag(dbFlag)
+	if !dbFlagOK {
+		return flyerr.GenericErr{
+			Err:     fmt.Sprintf("Invalid value '%s' for --db flag", dbFlag),
+			Suggest: "Valid options: mpg (managed postgres), upg/legacy (unmanaged postgres), or true (default type)",
 		}
 	}
+	dbFlag = normalizedDB
 
 	// Check if db flag conflicts with --no-db
 	if dbFlag != "" && noDb {
