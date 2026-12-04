@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
 	"strings"
 	"testing"
 
@@ -12,7 +13,9 @@ import (
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/logger"
 	"github.com/superfly/flyctl/internal/mock"
+	"github.com/superfly/flyctl/internal/task"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -86,4 +89,26 @@ func TestRunRegionsJSON(t *testing.T) {
 
 	require.Equal(t, true, byCode["iad"]["mpg_available"])
 	require.Equal(t, false, byCode["arn"]["mpg_available"])
+}
+
+// fly platform regions runs before sign-up, so the whole command, preparers
+// included, has to work with no token saved and none in the environment.
+func TestRegionsCommandRunsWithoutLogin(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("FLY_CONFIG_DIR", t.TempDir())
+	t.Setenv("FLY_API_TOKEN", "")
+	t.Setenv("FLY_ACCESS_TOKEN", "")
+
+	ctx, out := regionsTestContext(true)
+	ctx = config.NewContext(ctx, &config.Config{})
+	ctx = logger.NewContext(ctx, logger.New(io.Discard, logger.Info, false))
+	ctx = task.NewWithContext(ctx)
+
+	cmd := newRegions()
+	cmd.SetArgs([]string{"--json"})
+	require.NoError(t, cmd.ExecuteContext(ctx))
+
+	var regions []fly.Region
+	require.NoError(t, json.Unmarshal(out.Bytes(), &regions))
+	require.Len(t, regions, 2)
 }

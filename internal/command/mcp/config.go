@@ -42,8 +42,22 @@ type ConfigPath struct {
 
 func NewAdd() *cobra.Command {
 	const (
-		short = "[experimental] Add MCP proxy client to a MCP client configuration"
-		long  = short + "\n"
+		short = "[experimental] Add an app's MCP server to MCP client configs"
+		long  = `Add an entry for an MCP server running on a Fly app to the config file of
+each MCP client you name with a client flag (such as ` + "`--claude`" + ` or
+` + "`--cursor`" + `) or ` + "`--config`" + `. The entry runs ` + "`fly mcp proxy`" + ` and is named
+after the app unless you pass ` + "`--server`" + `. An existing entry with the same
+name is replaced. The command fails unless you pass a client flag or
+` + "`--config`" + `.
+
+The server URL is the app's public URL, the app's .flycast address with
+` + "`--flycast`" + `, or ` + "`--url`" + `. By default a random bearer token is
+generated, stored in the app's FLY_MCP_BEARER_TOKEN secret and written into
+the client entry. With ` + "`--user`" + `, FLY_MCP_USER and FLY_MCP_PASSWORD are
+set instead, and you are prompted for the password if ` + "`--password`" + ` is
+not given. Secrets are set with ` + "`fly secrets set`" + `, which restarts the
+app's Machines if it has been deployed.
+`
 		usage = "add"
 	)
 
@@ -102,8 +116,18 @@ func NewAdd() *cobra.Command {
 
 func NewRemove() *cobra.Command {
 	const (
-		short = "[experimental] Remove MCP proxy client from a MCP client configuration"
-		long  = short + "\n"
+		short = "[experimental] Remove an MCP server from an MCP client config"
+		long  = `Remove a named MCP server entry from one MCP client config file. Nothing is
+changed on Fly.io; to also destroy the app, use ` + "`fly mcp destroy`" + `.
+
+Say which file to change with one client flag (such as ` + "`--claude`" + `), and
+name the entry with ` + "`--server`" + `. Without a client flag, even if you pass
+` + "`--config`" + `, the config files of all known clients are considered, and you
+choose one if more than one has servers. Without ` + "`--server`" + `, the server is
+picked for you if there is only one, or you choose from a list; ` + "`--app`" + `
+doesn't select it. Without a terminal, pass the client flag and ` + "`--server`" + `
+when there is more than one choice.
+`
 		usage = "remove"
 	)
 	cmd := command.New(usage, short, long, runRemove, command.LoadAppNameIfPresent)
@@ -111,6 +135,7 @@ func NewRemove() *cobra.Command {
 
 	flag.Add(cmd,
 		flag.App(),
+		flag.YesNoop(),
 		flag.StringArray{
 			Name:        "config",
 			Description: "Path to the MCP client configuration file (can be specified multiple times)",
@@ -138,9 +163,28 @@ func NewRemove() *cobra.Command {
 	return cmd
 }
 
+// selectConfigFile asks which configuration file to use. It's a variable so
+// tests can answer it.
+var selectConfigFile = func(ctx context.Context, choices []string) (int, error) {
+	var index int
+	err := prompt.Select(ctx, &index, "Select a configuration file", "", choices...)
+
+	return index, err
+}
+
 func runAdd(ctx context.Context) error {
+	// Check this first, so a command that can't write an entry doesn't replace
+	// the app's secrets.
+	configPaths, err := ListConfigPaths(ctx, true)
+	if err != nil {
+		return err
+	} else if len(configPaths) == 0 {
+		return errors.New("no configuration paths found")
+	}
+
 	appConfig := appconfig.ConfigFromContext(ctx)
-	if appConfig == nil {
+	// An app named with --app wins over the one in fly.toml.
+	if app := flag.GetApp(ctx); appConfig == nil || (app != "" && app != appConfig.AppName) {
 		appName := appconfig.NameFromContext(ctx)
 		if appName == "" {
 			return errors.New("app name is required")
@@ -174,12 +218,15 @@ func runAdd(ctx context.Context) error {
 
 		password := flag.GetString(ctx, "password")
 		if password == "" {
-			err := prompt.Password(ctx, &password, "Password:", true)
-			if err != nil && !prompt.IsNonInteractive(err) {
+			switch err := prompt.Password(ctx, &password, "Password:", true); {
+			case prompt.IsNonInteractive(err):
+				// Don't protect the server with an empty password.
+				return prompt.NonInteractiveError("--password must be specified with --user when not running interactively")
+			case err != nil:
 				return fmt.Errorf("failed to get password: %w", err)
 			}
-			args = append(args, "--password", password)
 		}
+		args = append(args, "--password", password)
 
 		if err := flyctl("secrets", "set", "FLY_MCP_USER="+user, "FLY_MCP_PASSWORD="+password, "--app", appConfig.AppName); err != nil {
 			return fmt.Errorf("failed to set user/password secrets': %w", err)
@@ -198,13 +245,6 @@ func runAdd(ctx context.Context) error {
 		if err := flyctl("secrets", "set", "FLY_MCP_BEARER_TOKEN="+bearerTokenStr, "--app", appConfig.AppName); err != nil {
 			return fmt.Errorf("failed to set bearer token secret': %w", err)
 		}
-	}
-
-	configPaths, err := ListConfigPaths(ctx, true)
-	if err != nil {
-		return err
-	} else if len(configPaths) == 0 {
-		return errors.New("no configuration paths found")
 	}
 
 	server := flag.GetString(ctx, "server")
@@ -422,8 +462,8 @@ func SelectServerAndConfig(ctx context.Context, configIsArray bool) (string, []C
 		return "", nil, errors.New("no configuration paths found")
 	} else if len(configPaths) > 1 && !configIsArray {
 		choices := make([]string, 0)
-		choiceMap := make(map[int]int)
-		for i, configPath := range configPaths {
+		choicePaths := make([]ConfigPath, 0)
+		for _, configPath := range configPaths {
 			if config, ok := serverMap[configPath.Path].(map[string]any); ok {
 				if servers, ok := config["mcpServers"].(map[string]any); ok && len(servers) > 0 {
 					if toolName, ok := config["toolName"].(string); ok {
@@ -431,7 +471,7 @@ func SelectServerAndConfig(ctx context.Context, configIsArray bool) (string, []C
 					} else {
 						choices = append(choices, configPath.Path)
 					}
-					choiceMap[i] = len(choices) - 1
+					choicePaths = append(choicePaths, configPath)
 				}
 			}
 		}
@@ -440,20 +480,20 @@ func SelectServerAndConfig(ctx context.Context, configIsArray bool) (string, []C
 		if len(choices) == 0 {
 			return "", nil, errors.New("no MCP servers found in the selected configuration files")
 		} else if len(choices) > 1 {
-			switch err = prompt.Select(ctx, &index, "Select a configuration file", "", choices...); {
+			switch index, err = selectConfigFile(ctx, choices); {
 			case err == nil:
-				if choiceIndex, ok := choiceMap[index]; ok {
-					index = choiceIndex
-				}
 			case prompt.IsNonInteractive(err):
-				return "", nil, prompt.NonInteractiveError("MCP client or config file must be specified when not running interactively")
+				return "", nil, mcpChoiceRequired(ctx, "claude", "an MCP client must be specified when not running interactively", "pass one client flag, such as --claude or --cursor")
 			default:
 				return "", nil, fmt.Errorf("failed to select configuration file: %w", err)
 			}
 
 		}
 
-		configPaths = []ConfigPath{configPaths[index]}
+		// Only offer the servers of the chosen configuration file.
+		selected := choicePaths[index]
+		configPaths = []ConfigPath{selected}
+		serverMap = map[string]any{selected.Path: serverMap[selected.Path]}
 	}
 
 	if server == "" {
@@ -484,7 +524,7 @@ func SelectServerAndConfig(ctx context.Context, configIsArray bool) (string, []C
 				server = choices[index]
 				log.Debugf("Selected MCP server: %s", server)
 			case prompt.IsNonInteractive(err):
-				return "", nil, prompt.NonInteractiveError("server must be specified when not running interactively")
+				return "", nil, mcpChoiceRequired(ctx, "server", "an MCP server must be specified when not running interactively", "pass --server <name>")
 			default:
 				return "", configPaths, fmt.Errorf("failed to select MCP server: %w", err)
 			}
@@ -742,4 +782,17 @@ func unmarshalJSONC(data []byte, v any) error {
 	}
 
 	return json.Unmarshal(standardized, v)
+}
+
+// mcpChoiceRequired is the error for a selection that can't be prompted for.
+// It adds the hint only when the running command registers flagName.
+//
+// The client hint leaves out --config: when no client flag is set every client
+// is selected, so a --config path adds one more choice instead of making one.
+func mcpChoiceRequired(ctx context.Context, flagName, msg, hint string) error {
+	if prompt.HasFlag(ctx, flagName) {
+		msg += ": " + hint
+	}
+
+	return prompt.NonInteractiveError(msg)
 }

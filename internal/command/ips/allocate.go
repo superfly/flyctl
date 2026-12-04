@@ -13,6 +13,7 @@ import (
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/prompt"
+	"github.com/superfly/flyctl/internal/tracing"
 )
 
 func confirmAlloc(ctx context.Context, msg string) error {
@@ -29,7 +30,7 @@ func confirmAlloc(ctx context.Context, msg string) error {
 
 		return nil
 	case prompt.IsNonInteractive(err):
-		return prompt.NonInteractiveError("yes flag must be specified when not running interactively")
+		return prompt.NonInteractiveError("--yes flag must be specified when not running interactively")
 	default:
 		return err
 	}
@@ -37,7 +38,11 @@ func confirmAlloc(ctx context.Context, msg string) error {
 
 func newAllocatev4() *cobra.Command {
 	const (
-		long  = `Allocates an IPv4 address to the application`
+		long = `Allocate a public IPv4 address to the app. By default this is a
+dedicated IPv4, which is a paid feature: fly asks you to confirm, and
+without a terminal you need ` + "`--yes`" + `. Pass ` + "`--shared`" + ` to allocate a free
+shared IPv4 instead, with no prompt. See the result with
+` + "`fly ips list`" + `.`
 		short = `Allocate an IPv4 address`
 	)
 
@@ -63,7 +68,11 @@ func newAllocatev4() *cobra.Command {
 
 func newAllocatev6() *cobra.Command {
 	const (
-		long  = `Allocates an IPv6 address to the application`
+		long = `Allocate a dedicated public IPv6 address to the app, without a prompt.
+
+With ` + "`--private`" + `, allocate a private Flycast IPv6 address instead, for
+traffic from inside Fly's private network; ` + "`--org`" + ` (or ` + "`FLY_ORG`" + `) and
+` + "`--network`" + ` apply only to these. See the result with ` + "`fly ips list`" + `.`
 		short = `Allocate an IPv6 address`
 	)
 
@@ -92,7 +101,15 @@ func newAllocatev6() *cobra.Command {
 
 func newAllocateEgress() *cobra.Command {
 	const (
-		long  = `Allocates a pair of egress IP addresses for an app`
+		long = `Allocate a pair of static egress addresses (one IPv4, one IPv6) for the
+app in the region given by ` + "`--region`" + `, which is required. Machines in that
+region use them for outgoing connections; they can't be used to reach the
+app. Newly allocated egress IPs can take 5 to 10 minutes to apply to
+existing Machines.
+
+fly asks you to confirm, and asks again if the app has no Machines in that
+region. Pass ` + "`--yes`" + ` to skip the prompts; it's required without a terminal.
+Release them with ` + "`fly ips release-egress`" + `.`
 		short = `Allocate app-scoped egress IPs`
 	)
 
@@ -138,11 +155,13 @@ func runAllocateIPAddress(ctx context.Context, addrType flaps.IPAssignmentType, 
 	flapsClient := flapsutil.ClientFromContext(ctx)
 	appName := appconfig.NameFromContext(ctx)
 
-	res, err := flapsClient.AssignIP(ctx, appName, flaps.AssignIPRequest{
-		Type:         addrType,
-		Region:       regionForIPType(ctx, addrType),
-		Organization: orgSlug,
-		Network:      network,
+	res, err := tracing.WorkflowStep(ctx, "allocate_ip", func(ctx context.Context) (*flaps.AssignIPResponse, error) {
+		return flapsClient.AssignIP(ctx, appName, flaps.AssignIPRequest{
+			Type:         addrType,
+			Region:       regionForIPType(ctx, addrType),
+			Organization: orgSlug,
+			Network:      network,
+		})
 	})
 	if err != nil {
 		return err

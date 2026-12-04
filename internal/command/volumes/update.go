@@ -18,17 +18,19 @@ import (
 
 func newUpdate() *cobra.Command {
 	const (
-		short = "Update a volume for an app."
+		short = "Update a volume for an app"
 
-		long = short + ` Volumes are persistent storage for
-		Fly Machines.`
+		long = `Change a Fly Volume's snapshot settings: how many days snapshots are kept,
+and whether scheduled snapshots are taken. Settings you don't pass are left
+as they are. Unless ` + "`--app`" + `, ` + "`FLY_APP`" + ` or fly.toml sets the app, it's
+looked up from the volume ID. To change the size, use ` + "`fly volumes extend`" + `.`
 
 		usage = "update <volume id>"
 	)
 
 	cmd := command.New(usage, short, long, runUpdate,
 		command.RequireSession,
-		command.RequireAppName,
+		command.LoadAppNameIfPresent,
 	)
 
 	cmd.Args = cobra.ExactArgs(1)

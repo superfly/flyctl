@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -129,6 +130,164 @@ func TestConfigureLaravelPhpVersionFromComposerLock(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, tc.expected, srcInfo.Runtime.Version)
 			assert.Equal(t, tc.expected, srcInfo.BuildArgs["PHP_VERSION"])
+		})
+	}
+}
+
+func TestExtractConnectionsRedis(t *testing.T) {
+	// The REDIS_* lines from Laravel 11's default .env.
+	const redisDefaults = "REDIS_CLIENT=phpredis\nREDIS_HOST=127.0.0.1\nREDIS_PASSWORD=null\nREDIS_PORT=6379\n"
+
+	cases := []struct {
+		name       string
+		env        string
+		wantRedis  bool
+		wantDB     DatabaseKind
+		wantSkipDb bool
+	}{
+		{
+			name:   "default Laravel 11 env, database drivers",
+			env:    "DB_CONNECTION=sqlite\nSESSION_DRIVER=database\nQUEUE_CONNECTION=database\nCACHE_STORE=database\n" + redisDefaults,
+			wantDB: DatabaseKindSqlite,
+		},
+		{
+			name:       "default redis lines only",
+			env:        redisDefaults,
+			wantSkipDb: true,
+		},
+		{
+			name:       "quoted default client with a comment",
+			env:        "export REDIS_CLIENT=\"phpredis\" # default\n",
+			wantSkipDb: true,
+		},
+		{
+			name:      "cache on redis",
+			env:       "DB_CONNECTION=pgsql\nCACHE_STORE=redis\n" + redisDefaults,
+			wantRedis: true,
+			wantDB:    DatabaseKindPostgres,
+		},
+		{
+			name:      "quoted queue driver with a comment",
+			env:       "QUEUE_CONNECTION=\"redis\" # workers\n",
+			wantRedis: true,
+		},
+		{
+			name:      "older env, session on redis",
+			env:       "DB_CONNECTION=mysql\nSESSION_DRIVER=redis\n",
+			wantRedis: true,
+			wantDB:    DatabaseKindMySQL,
+		},
+		{
+			name:      "legacy queue driver",
+			env:       "QUEUE_DRIVER=redis\n",
+			wantRedis: true,
+		},
+		{
+			name:      "pulse ingest on redis",
+			env:       "PULSE_INGEST_DRIVER=redis\n",
+			wantRedis: true,
+		},
+		{
+			name:      "custom store name",
+			env:       "CACHE_STORE=redis_cache\n",
+			wantRedis: true,
+		},
+		{
+			name:      "export prefix",
+			env:       "export CACHE_STORE=redis\n",
+			wantRedis: true,
+		},
+		{
+			name:      "redis host from Sail, database drivers",
+			env:       "CACHE_STORE=database\nREDIS_CLIENT=phpredis\nREDIS_HOST=redis\n",
+			wantRedis: true,
+		},
+		{
+			name:      "redis url, database drivers",
+			env:       "CACHE_STORE=database\nREDIS_URL=redis://localhost:6379\n",
+			wantRedis: true,
+		},
+		{
+			name:      "predis client",
+			env:       "REDIS_CLIENT=predis\n",
+			wantRedis: true,
+		},
+		{
+			name:       "commented out driver",
+			env:        "# CACHE_STORE=redis\nCACHE_STORE=file\n",
+			wantSkipDb: true,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), ".env")
+			require.NoError(t, os.WriteFile(path, []byte(tc.env), 0o644))
+
+			db, redis, skipDb := extractConnections(path)
+
+			assert.Equal(t, tc.wantRedis, redis)
+			assert.Equal(t, tc.wantDB, db)
+			assert.Equal(t, tc.wantSkipDb, skipDb)
+		})
+	}
+}
+
+// The dockerfile-laravel Dockerfile builds assets in node:${NODE_VERSION}. The
+// current Laravel skeleton's Vite needs Node 20.19+ and crashes on Node 18.
+func TestConfigureLaravelBuildsAssetsOnNode22(t *testing.T) {
+	dir := writeLaravelApp(t, "^8.3")
+	t.Chdir(dir)
+
+	srcInfo, err := configureLaravel(dir, &ScannerConfig{})
+
+	require.NoError(t, err)
+	assert.Equal(t, "22", srcInfo.BuildArgs["NODE_VERSION"])
+}
+
+// writeFakeLaravelGenerator installs a vendor/bin/dockerfile-laravel that
+// records its args and the first line of its stdin, writes a Dockerfile, and
+// returns the file it records to.
+func writeFakeLaravelGenerator(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("fake generator is a shell script")
+	}
+
+	composer := `{"require": {"php": "^8.2"}, "require-dev": {"fly-apps/dockerfile-laravel": "*"}}`
+	require.NoError(t, os.WriteFile("composer.json", []byte(composer), 0o644))
+	require.NoError(t, os.MkdirAll(filepath.Join("vendor", "bin"), 0o755))
+
+	recordFile := filepath.Join(t.TempDir(), "record")
+	script := "#!/bin/sh\nread answer\necho \"args=$* stdin=$answer\" > \"$RECORD_FILE\"\necho 'FROM php:8.2' > Dockerfile\n"
+	require.NoError(t, os.WriteFile(filepath.Join("vendor", "bin", "dockerfile-laravel"), []byte(script), 0o755))
+
+	t.Setenv("RECORD_FILE", recordFile)
+
+	return recordFile
+}
+
+// When no one can answer, the generator gets an empty stdin and so takes its
+// default answers, as under `fly launch < /dev/null`. Its args don't change.
+func TestLaravelCallbackGeneratorStdin(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		nonInteractive bool
+		want           string
+	}{
+		{"non-interactive", true, "args=generate stdin="},
+		{"interactive", false, "args=generate stdin=y"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(writeLaravelApp(t, "^8.2"))
+			recordFile := writeFakeLaravelGenerator(t)
+			redirectStdin(t, "y\n")
+
+			err := LaravelCallback("my-app", &SourceInfo{Family: "Laravel", NonInteractive: tc.nonInteractive}, nil, nil)
+			require.NoError(t, err)
+
+			got, err := os.ReadFile(recordFile)
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, strings.TrimSpace(string(got)))
 		})
 	}
 }

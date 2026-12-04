@@ -5,6 +5,7 @@ package testlib
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -214,6 +215,13 @@ type testingTWrapper interface {
 	TempDir() string
 }
 
+// WithTest shares the environment and command history with a subtest.
+func (f *FlyctlTestEnv) WithTest(t *testing.T) *FlyctlTestEnv {
+	view := *f
+	view.t = t
+	return &view
+}
+
 // Fly runs flyctl and returns the result.
 // It fails the test if the command exits with a non-zero status.
 func (f *FlyctlTestEnv) Fly(flyctlCmd string, vals ...interface{}) *FlyctlResult {
@@ -288,10 +296,11 @@ func (f *FlyctlTestEnv) FlyContextAndConfig(ctx context.Context, cfg FlyCmdConfi
 	cmd.Stderr = testIostreams.ErrOut
 	start := time.Now()
 	err = cmd.Start()
-	if err != nil {
+	if err == nil {
+		err = cmd.Wait()
+	} else if !errors.Is(err, ctx.Err()) {
 		f.Fatalf("failed to start command: %s [error]: %s", res.cmdStr, err)
 	}
-	err = cmd.Wait()
 	res.duration = time.Since(start)
 	if err != nil && ctx.Err() != nil {
 		if !cfg.NoAssertDeadline {
@@ -378,6 +387,23 @@ func (f *FlyctlTestEnv) CreateRandomAppName() string {
 		f.FlyAllowExitFailure("apps destroy --yes %s", appName)
 	})
 	return appName
+}
+
+// CreateRandomSpriteName returns a name for a sprite in the test org, and
+// destroys any sprite of that name when the test ends. Names have the same
+// "preflight-" prefix as apps, which sprite names allow: lowercase letters,
+// digits and hyphens.
+func (f *FlyctlTestEnv) CreateRandomSpriteName() string {
+	prefix := os.Getenv("FLY_PREFLIGHT_TEST_APP_PREFIX")
+	if prefix == "" {
+		prefix = "preflight"
+	}
+
+	name := randomName(f, prefix)
+	f.Cleanup(func() {
+		f.FlyAllowExitFailure("sprites destroy --yes %s -o %s", name, f.orgSlug)
+	})
+	return name
 }
 
 func (f *FlyctlTestEnv) CreateRandomAppMachines() string {

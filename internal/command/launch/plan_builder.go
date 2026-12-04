@@ -27,6 +27,7 @@ import (
 	"github.com/superfly/flyctl/internal/haikunator"
 	"github.com/superfly/flyctl/internal/launchdarkly"
 	"github.com/superfly/flyctl/internal/prompt"
+	"github.com/superfly/flyctl/internal/requestauth"
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
@@ -222,7 +223,7 @@ func buildManifest(ctx context.Context, parentConfig *appconfig.Config, recovera
 	guest := fakeDefaultMachine.Guest
 
 	flapsClient := flapsutil.ClientFromContext(ctx)
-	regionCode, regionExplanation, err := determineRegion(ctx, appConfig, org.Slug, guest, flapsClient)
+	regionCode, regionExplanation, err := determineRegion(ctx, appConfig, org, guest, flapsClient)
 	if err != nil {
 		if err := recoverableErrors.tryRecover(err); err != nil {
 			// Return a partial manifest so that metrics events
@@ -748,7 +749,7 @@ func determineOrg(ctx context.Context, config *appconfig.Config) (*uiex.Organiza
 
 	if flag.GetBool(ctx, "attach") && config != nil && config.AppName != "" {
 		if app, err := flapsutil.ClientFromContext(ctx).GetApp(ctx, config.AppName); err == nil {
-			if org, err := uiexClient.GetOrganization(ctx, app.Organization.Slug); err == nil {
+			if org, err := uiexutil.AppOrganization(ctx, app); err == nil {
 				return org, fmt.Sprintf("from %s app", config.AppName), nil
 			}
 		}
@@ -908,7 +909,7 @@ func followManagedPostgresRegion(lp *plan.LaunchPlan, planSource *launchPlanSour
 //  1. the region specified on the command line, if specified
 //  2. the primary_region field of the config, if one exists
 //  3. the best available region (by passing "any" to placements)
-func determineRegion(ctx context.Context, config *appconfig.Config, orgSlug string, guest *fly.MachineGuest, flapsClient flapsutil.FlapsClient) (string, string, error) {
+func determineRegion(ctx context.Context, config *appconfig.Config, org *uiex.Organization, guest *fly.MachineGuest, flapsClient flapsutil.FlapsClient) (string, string, error) {
 	regionCode := flag.GetRegion(ctx)
 	explanation := "specified on the command line"
 
@@ -948,11 +949,12 @@ func determineRegion(ctx context.Context, config *appconfig.Config, orgSlug stri
 		count = 2
 	}
 
+	ctx = requestauth.WithOrganizations(ctx, org.InternalNumericID)
 	placements, err := flapsClient.GetPlacements(ctx, &flaps.GetPlacementsRequest{
 		ComputeRequirements: guest,
 		Region:              regionCode,
 		Count:               count,
-		Org:                 orgSlug,
+		Org:                 org.Slug,
 	})
 	if err != nil {
 		return regionCode, recoverableSpecifyInUi, recoverableInUiError{
@@ -1060,14 +1062,7 @@ func applyGuestToCompute(c *appconfig.Compute, g *fly.MachineGuest) {
 	clonedGuest := helpers.Clone(g)
 	c.MachineGuest = clonedGuest
 
-	// Canonicalize to human-readable memory strings when possible
-	var memStr string
-	if g.MemoryMB%1024 == 0 {
-		memStr = fmt.Sprintf("%dgb", g.MemoryMB/1024)
-	} else {
-		memStr = fmt.Sprintf("%dmb", g.MemoryMB)
-	}
-	c.Memory = memStr
+	c.Memory = memoryString(g.MemoryMB)
 	c.MemoryMB = 0
 
 	// Restore original values for fields the Web UI does not return
@@ -1076,6 +1071,15 @@ func applyGuestToCompute(c *appconfig.Compute, g *fly.MachineGuest) {
 		c.GPUs = originalGuest.GPUs
 		c.HostDedicationID = originalGuest.HostDedicationID
 	}
+}
+
+// memoryString canonicalizes megabytes to a human-readable memory string
+// ("1gb", "512mb") for fly.toml's `memory` key.
+func memoryString(mb int) string {
+	if mb%1024 == 0 {
+		return fmt.Sprintf("%dgb", mb/1024)
+	}
+	return fmt.Sprintf("%dmb", mb)
 }
 
 func guestToCompute(g *fly.MachineGuest) *appconfig.Compute {
@@ -1119,10 +1123,15 @@ func (c *planBuildCache) validateHighAvailability(ctx context.Context, p *plan.L
 	return valid
 }
 
+// noPaymentMethodHANotice is printed when launch turns off high availability
+// for an org with no payment method. It names `fly scale count` without a
+// count or group: the right arguments depend on the app's process groups.
+const noPaymentMethodHANotice = "This organization has no payment method, so high availability is turned off. To run more Machines later, see `fly scale count`."
+
 func planValidateHighAvailability(ctx context.Context, p *plan.LaunchPlan, billable, print bool) bool {
 	if !billable && p.HighAvailability {
 		if print {
-			fmt.Fprintln(iostreams.FromContext(ctx).ErrOut, "Warning: This organization has no payment method, turning off high availability")
+			fmt.Fprintln(iostreams.FromContext(ctx).ErrOut, noPaymentMethodHANotice)
 		}
 
 		return false

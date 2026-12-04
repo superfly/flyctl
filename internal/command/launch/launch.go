@@ -23,6 +23,7 @@ import (
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/haikunator"
 	"github.com/superfly/flyctl/internal/prompt"
+	"github.com/superfly/flyctl/internal/requestauth"
 	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
 )
@@ -243,6 +244,14 @@ func (state *launchState) confirmManagedPostgresCreation(ctx context.Context, cr
 
 	io := iostreams.FromContext(ctx)
 	if !io.IsInteractive() || flag.GetYes(ctx) {
+		// Nobody is asked, so at least say what this costs. Scripts and
+		// coding agents see this.
+		notice := state.managedPostgresCreationNotice() + " Creating it without asking."
+		if planStep == "" && !explicitlyManagedPostgres(ctx) {
+			notice += " Pass --no-db to launch without a database, or --db=upg for Unmanaged Postgres instead."
+		}
+		fmt.Fprintln(io.ErrOut, notice)
+
 		return nil
 	}
 
@@ -275,21 +284,38 @@ func (state *launchState) confirmManagedPostgresCreation(ctx context.Context, cr
 	return errors.New("launch canceled")
 }
 
+// explicitlyManagedPostgres reports whether --db asked for Managed Postgres by
+// name, so there's no point suggesting how to avoid it.
+func explicitlyManagedPostgres(ctx context.Context) bool {
+	switch flag.GetString(ctx, "db") {
+	case "mpg", "managed":
+		return true
+	}
+
+	return false
+}
+
 func (state *launchState) launchWithoutManagedPostgresCluster() {
 	state.Plan.Postgres.ManagedPostgres = nil
 }
 
 func (state *launchState) managedPostgresCreationPrompt() string {
+	return state.managedPostgresCreationNotice() + " How would you like to proceed?"
+}
+
+// managedPostgresCreationNotice says which Managed Postgres cluster the launch
+// will create and what it costs.
+func (state *launchState) managedPostgresCreationNotice() string {
 	pgPlan := state.Plan.Postgres.ManagedPostgres
 	dbName := pgPlan.GetDbName(state.Plan)
 	region := pgPlan.GetRegion(state.Plan)
 
 	if planDetails, ok := mpg.MPGPlans[pgPlan.Plan]; ok {
-		return fmt.Sprintf("This launch will create a new Managed Postgres database, %q, on the %s plan ($%d/mo) in %s. This is an additional paid resource. How would you like to proceed?",
+		return fmt.Sprintf("This launch will create a new Managed Postgres database, %q, on the %s plan ($%d/mo) in %s. This is an additional paid resource.",
 			dbName, planDetails.Name, planDetails.PricePerMo, region)
 	}
 
-	return fmt.Sprintf("This launch will create a new Managed Postgres database, %q, on plan %s in %s. This is an additional paid resource. How would you like to proceed?",
+	return fmt.Sprintf("This launch will create a new Managed Postgres database, %q, on plan %s in %s. This is an additional paid resource.",
 		dbName, pgPlan.Plan, region)
 }
 
@@ -376,6 +402,12 @@ func isComputeValid(c *appconfig.Compute) bool {
 	return c != nil && c.MachineGuest != nil
 }
 
+// memoryEquals reports whether a fly.toml `memory` value is mb megabytes.
+func memoryEquals(memory string, mb int) bool {
+	parsed, err := helpers.ParseSize(memory, units.RAMInBytes, units.MiB)
+	return err == nil && parsed == mb
+}
+
 // updateConfig populates the appConfig with the plan's values
 func (state *launchState) updateConfig(ctx context.Context) {
 	appConfig := state.appConfig
@@ -458,9 +490,20 @@ func (state *launchState) updateConfig(ctx context.Context) {
 	}
 
 	if plan.MemoryMB != 0 {
-		for i := range appConfig.Compute {
-			if isComputeValid(appConfig.Compute[i]) && appConfig.Compute[i].MemoryMB == 0 {
-				appConfig.Compute[i].MemoryMB = plan.MemoryMB
+		// The plan's memory describes the default process group, so it is
+		// the final word for that group's compute: a vm_memory edited in a
+		// manifest replaces the `memory` the compute came with. Other
+		// computes only take it when they have no memory of their own.
+		//
+		// It is written as `memory` alone. A memory_mb next to it would win
+		// over `memory`, so a later edit of `memory` would do nothing.
+		defaultCompute := appConfig.ComputeForGroup(appConfig.DefaultProcessName())
+		for _, compute := range appConfig.Compute {
+			if !isComputeValid(compute) || compute.MemoryMB != 0 {
+				continue
+			}
+			if compute.Memory == "" || (compute == defaultCompute && !memoryEquals(compute.Memory, plan.MemoryMB)) {
+				compute.Memory = memoryString(plan.MemoryMB)
 			}
 		}
 	}
@@ -497,7 +540,7 @@ func (state *launchState) createApp(ctx context.Context) (*fly.App, error) {
 	}
 
 	flapsClient := flapsutil.ClientFromContext(ctx)
-	app, err := flapsClient.CreateApp(ctx, flaps.CreateAppRequest{
+	app, err := flapsClient.CreateApp(requestauth.WithOrganizations(ctx, org.InternalNumericID), flaps.CreateAppRequest{
 		Name: state.Plan.AppName,
 		Org:  org.Slug,
 	})
@@ -518,14 +561,14 @@ func (state *launchState) createApp(ctx context.Context) (*fly.App, error) {
 			state.appConfig.AppName = name
 			state.PlanSource.appNameSource = "generated"
 
-			app, err = flapsClient.CreateApp(ctx, flaps.CreateAppRequest{Name: name, Org: org.Slug})
+			app, err = flapsClient.CreateApp(requestauth.WithOrganizations(ctx, org.InternalNumericID), flaps.CreateAppRequest{Name: name, Org: org.Slug})
 		}
 	}
 	if err != nil {
 		return nil, err
 	}
 
-	if err := flapsClient.WaitForApp(ctx, app.Name); err != nil {
+	if err := flapsClient.WaitForApp(requestauth.WithOrganizations(ctx, org.InternalNumericID), app.Name); err != nil {
 		return nil, err
 	}
 

@@ -600,19 +600,25 @@ func (v *AppDataSecretsSecret) GetName() string { return v.Name }
 type BillingStatus string
 
 const (
-	BillingStatusCurrent        BillingStatus = "CURRENT"
-	BillingStatusDelinquent     BillingStatus = "DELINQUENT"
-	BillingStatusPastDue        BillingStatus = "PAST_DUE"
-	BillingStatusSourceRequired BillingStatus = "SOURCE_REQUIRED"
-	BillingStatusSuspended      BillingStatus = "SUSPENDED"
-	BillingStatusTrialActive    BillingStatus = "TRIAL_ACTIVE"
-	BillingStatusTrialEnded     BillingStatus = "TRIAL_ENDED"
+	BillingStatusBillingSuspended        BillingStatus = "BILLING_SUSPENDED"
+	BillingStatusCreditsExhausted        BillingStatus = "CREDITS_EXHAUSTED"
+	BillingStatusCurrent                 BillingStatus = "CURRENT"
+	BillingStatusDelinquent              BillingStatus = "DELINQUENT"
+	BillingStatusPastDue                 BillingStatus = "PAST_DUE"
+	BillingStatusPrepaidCreditsExhausted BillingStatus = "PREPAID_CREDITS_EXHAUSTED"
+	BillingStatusSourceRequired          BillingStatus = "SOURCE_REQUIRED"
+	BillingStatusSuspended               BillingStatus = "SUSPENDED"
+	BillingStatusTrialActive             BillingStatus = "TRIAL_ACTIVE"
+	BillingStatusTrialEnded              BillingStatus = "TRIAL_ENDED"
 )
 
 var AllBillingStatus = []BillingStatus{
+	BillingStatusBillingSuspended,
+	BillingStatusCreditsExhausted,
 	BillingStatusCurrent,
 	BillingStatusDelinquent,
 	BillingStatusPastDue,
+	BillingStatusPrepaidCreditsExhausted,
 	BillingStatusSourceRequired,
 	BillingStatusSuspended,
 	BillingStatusTrialActive,
@@ -2340,171 +2346,53 @@ type GetAppsByRoleResponse struct {
 // GetApps returns GetAppsByRoleResponse.Apps, and is useful for accessing the field via an interface.
 func (v *GetAppsByRoleResponse) GetApps() GetAppsByRoleAppsAppConnection { return v.Apps }
 
-// GetCurrentUserNumericIDResponse is returned by GetCurrentUserNumericID on success.
-type GetCurrentUserNumericIDResponse struct {
-	Viewer GetCurrentUserNumericIDViewerPrincipal `json:"-"`
+// GetBillingOrganizationOrganization includes the requested fields of the GraphQL type Organization.
+type GetBillingOrganizationOrganization struct {
+	// Organization name
+	Name string `json:"name"`
+	// Unmodified unique org slug
+	RawSlug       string        `json:"rawSlug"`
+	BillingStatus BillingStatus `json:"billingStatus"`
+	// True when a parent organization pays for this organization
+	BilledByParent    bool `json:"billedByParent"`
+	IsCreditCardSaved bool `json:"isCreditCardSaved"`
+	// The purchased credit balance in cents
+	CreditBalance int `json:"creditBalance"`
+	// The current user's role in the org
+	ViewerRole string `json:"viewerRole"`
 }
 
-// GetViewer returns GetCurrentUserNumericIDResponse.Viewer, and is useful for accessing the field via an interface.
-func (v *GetCurrentUserNumericIDResponse) GetViewer() GetCurrentUserNumericIDViewerPrincipal {
-	return v.Viewer
+// GetName returns GetBillingOrganizationOrganization.Name, and is useful for accessing the field via an interface.
+func (v *GetBillingOrganizationOrganization) GetName() string { return v.Name }
+
+// GetRawSlug returns GetBillingOrganizationOrganization.RawSlug, and is useful for accessing the field via an interface.
+func (v *GetBillingOrganizationOrganization) GetRawSlug() string { return v.RawSlug }
+
+// GetBillingStatus returns GetBillingOrganizationOrganization.BillingStatus, and is useful for accessing the field via an interface.
+func (v *GetBillingOrganizationOrganization) GetBillingStatus() BillingStatus { return v.BillingStatus }
+
+// GetBilledByParent returns GetBillingOrganizationOrganization.BilledByParent, and is useful for accessing the field via an interface.
+func (v *GetBillingOrganizationOrganization) GetBilledByParent() bool { return v.BilledByParent }
+
+// GetIsCreditCardSaved returns GetBillingOrganizationOrganization.IsCreditCardSaved, and is useful for accessing the field via an interface.
+func (v *GetBillingOrganizationOrganization) GetIsCreditCardSaved() bool { return v.IsCreditCardSaved }
+
+// GetCreditBalance returns GetBillingOrganizationOrganization.CreditBalance, and is useful for accessing the field via an interface.
+func (v *GetBillingOrganizationOrganization) GetCreditBalance() int { return v.CreditBalance }
+
+// GetViewerRole returns GetBillingOrganizationOrganization.ViewerRole, and is useful for accessing the field via an interface.
+func (v *GetBillingOrganizationOrganization) GetViewerRole() string { return v.ViewerRole }
+
+// GetBillingOrganizationResponse is returned by GetBillingOrganization on success.
+type GetBillingOrganizationResponse struct {
+	// Find an organization by ID
+	Organization GetBillingOrganizationOrganization `json:"organization"`
 }
 
-func (v *GetCurrentUserNumericIDResponse) UnmarshalJSON(b []byte) error {
-
-	if string(b) == "null" {
-		return nil
-	}
-
-	var firstPass struct {
-		*GetCurrentUserNumericIDResponse
-		Viewer json.RawMessage `json:"viewer"`
-		graphql.NoUnmarshalJSON
-	}
-	firstPass.GetCurrentUserNumericIDResponse = v
-
-	err := json.Unmarshal(b, &firstPass)
-	if err != nil {
-		return err
-	}
-
-	{
-		dst := &v.Viewer
-		src := firstPass.Viewer
-		if len(src) != 0 && string(src) != "null" {
-			err = __unmarshalGetCurrentUserNumericIDViewerPrincipal(
-				src, dst)
-			if err != nil {
-				return fmt.Errorf(
-					"unable to unmarshal GetCurrentUserNumericIDResponse.Viewer: %w", err)
-			}
-		}
-	}
-	return nil
+// GetOrganization returns GetBillingOrganizationResponse.Organization, and is useful for accessing the field via an interface.
+func (v *GetBillingOrganizationResponse) GetOrganization() GetBillingOrganizationOrganization {
+	return v.Organization
 }
-
-type __premarshalGetCurrentUserNumericIDResponse struct {
-	Viewer json.RawMessage `json:"viewer"`
-}
-
-func (v *GetCurrentUserNumericIDResponse) MarshalJSON() ([]byte, error) {
-	premarshaled, err := v.__premarshalJSON()
-	if err != nil {
-		return nil, err
-	}
-	return json.Marshal(premarshaled)
-}
-
-func (v *GetCurrentUserNumericIDResponse) __premarshalJSON() (*__premarshalGetCurrentUserNumericIDResponse, error) {
-	var retval __premarshalGetCurrentUserNumericIDResponse
-
-	{
-
-		dst := &retval.Viewer
-		src := v.Viewer
-		var err error
-		*dst, err = __marshalGetCurrentUserNumericIDViewerPrincipal(
-			&src)
-		if err != nil {
-			return nil, fmt.Errorf(
-				"unable to marshal GetCurrentUserNumericIDResponse.Viewer: %w", err)
-		}
-	}
-	return &retval, nil
-}
-
-// GetCurrentUserNumericIDViewerMacaroon includes the requested fields of the GraphQL type Macaroon.
-type GetCurrentUserNumericIDViewerMacaroon struct {
-	Typename string `json:"__typename"`
-}
-
-// GetTypename returns GetCurrentUserNumericIDViewerMacaroon.Typename, and is useful for accessing the field via an interface.
-func (v *GetCurrentUserNumericIDViewerMacaroon) GetTypename() string { return v.Typename }
-
-// GetCurrentUserNumericIDViewerPrincipal includes the requested fields of the GraphQL interface Principal.
-//
-// GetCurrentUserNumericIDViewerPrincipal is implemented by the following types:
-// GetCurrentUserNumericIDViewerMacaroon
-// GetCurrentUserNumericIDViewerUser
-type GetCurrentUserNumericIDViewerPrincipal interface {
-	implementsGraphQLInterfaceGetCurrentUserNumericIDViewerPrincipal()
-	// GetTypename returns the receiver's concrete GraphQL type-name (see interface doc for possible values).
-	GetTypename() string
-}
-
-func (v *GetCurrentUserNumericIDViewerMacaroon) implementsGraphQLInterfaceGetCurrentUserNumericIDViewerPrincipal() {
-}
-func (v *GetCurrentUserNumericIDViewerUser) implementsGraphQLInterfaceGetCurrentUserNumericIDViewerPrincipal() {
-}
-
-func __unmarshalGetCurrentUserNumericIDViewerPrincipal(b []byte, v *GetCurrentUserNumericIDViewerPrincipal) error {
-	if string(b) == "null" {
-		return nil
-	}
-
-	var tn struct {
-		TypeName string `json:"__typename"`
-	}
-	err := json.Unmarshal(b, &tn)
-	if err != nil {
-		return err
-	}
-
-	switch tn.TypeName {
-	case "Macaroon":
-		*v = new(GetCurrentUserNumericIDViewerMacaroon)
-		return json.Unmarshal(b, *v)
-	case "User":
-		*v = new(GetCurrentUserNumericIDViewerUser)
-		return json.Unmarshal(b, *v)
-	case "":
-		return fmt.Errorf(
-			"response was missing Principal.__typename")
-	default:
-		return fmt.Errorf(
-			`unexpected concrete type for GetCurrentUserNumericIDViewerPrincipal: "%v"`, tn.TypeName)
-	}
-}
-
-func __marshalGetCurrentUserNumericIDViewerPrincipal(v *GetCurrentUserNumericIDViewerPrincipal) ([]byte, error) {
-
-	var typename string
-	switch v := (*v).(type) {
-	case *GetCurrentUserNumericIDViewerMacaroon:
-		typename = "Macaroon"
-
-		result := struct {
-			TypeName string `json:"__typename"`
-			*GetCurrentUserNumericIDViewerMacaroon
-		}{typename, v}
-		return json.Marshal(result)
-	case *GetCurrentUserNumericIDViewerUser:
-		typename = "User"
-
-		result := struct {
-			TypeName string `json:"__typename"`
-			*GetCurrentUserNumericIDViewerUser
-		}{typename, v}
-		return json.Marshal(result)
-	case nil:
-		return []byte("null"), nil
-	default:
-		return nil, fmt.Errorf(
-			`unexpected concrete type for GetCurrentUserNumericIDViewerPrincipal: "%T"`, v)
-	}
-}
-
-// GetCurrentUserNumericIDViewerUser includes the requested fields of the GraphQL type User.
-type GetCurrentUserNumericIDViewerUser struct {
-	Typename          string `json:"__typename"`
-	InternalNumericId int    `json:"internalNumericId"`
-}
-
-// GetTypename returns GetCurrentUserNumericIDViewerUser.Typename, and is useful for accessing the field via an interface.
-func (v *GetCurrentUserNumericIDViewerUser) GetTypename() string { return v.Typename }
-
-// GetInternalNumericId returns GetCurrentUserNumericIDViewerUser.InternalNumericId, and is useful for accessing the field via an interface.
-func (v *GetCurrentUserNumericIDViewerUser) GetInternalNumericId() int { return v.InternalNumericId }
 
 // GetExtensionSsoLinkOrganization includes the requested fields of the GraphQL type Organization.
 type GetExtensionSsoLinkOrganization struct {
@@ -2966,6 +2854,86 @@ type LogOutResponse struct {
 
 // GetLogOut returns LogOutResponse.LogOut, and is useful for accessing the field via an interface.
 func (v *LogOutResponse) GetLogOut() LogOutLogOutLogOutPayload { return v.LogOut }
+
+// OrgTokenCheckPeriodicOrganizationsOrganizationConnection includes the requested fields of the GraphQL type OrganizationConnection.
+// The GraphQL type's documentation follows.
+//
+// The connection type for Organization.
+type OrgTokenCheckPeriodicOrganizationsOrganizationConnection struct {
+	// A list of nodes.
+	Nodes []OrgTokenCheckPeriodicOrganizationsOrganizationConnectionNodesOrganization `json:"nodes"`
+}
+
+// GetNodes returns OrgTokenCheckPeriodicOrganizationsOrganizationConnection.Nodes, and is useful for accessing the field via an interface.
+func (v *OrgTokenCheckPeriodicOrganizationsOrganizationConnection) GetNodes() []OrgTokenCheckPeriodicOrganizationsOrganizationConnectionNodesOrganization {
+	return v.Nodes
+}
+
+// OrgTokenCheckPeriodicOrganizationsOrganizationConnectionNodesOrganization includes the requested fields of the GraphQL type Organization.
+type OrgTokenCheckPeriodicOrganizationsOrganizationConnectionNodesOrganization struct {
+	Id                string `json:"id"`
+	InternalNumericId string `json:"internalNumericId"`
+}
+
+// GetId returns OrgTokenCheckPeriodicOrganizationsOrganizationConnectionNodesOrganization.Id, and is useful for accessing the field via an interface.
+func (v *OrgTokenCheckPeriodicOrganizationsOrganizationConnectionNodesOrganization) GetId() string {
+	return v.Id
+}
+
+// GetInternalNumericId returns OrgTokenCheckPeriodicOrganizationsOrganizationConnectionNodesOrganization.InternalNumericId, and is useful for accessing the field via an interface.
+func (v *OrgTokenCheckPeriodicOrganizationsOrganizationConnectionNodesOrganization) GetInternalNumericId() string {
+	return v.InternalNumericId
+}
+
+// OrgTokenCheckPeriodicResponse is returned by OrgTokenCheckPeriodic on success.
+type OrgTokenCheckPeriodicResponse struct {
+	Organizations OrgTokenCheckPeriodicOrganizationsOrganizationConnection `json:"organizations"`
+}
+
+// GetOrganizations returns OrgTokenCheckPeriodicResponse.Organizations, and is useful for accessing the field via an interface.
+func (v *OrgTokenCheckPeriodicResponse) GetOrganizations() OrgTokenCheckPeriodicOrganizationsOrganizationConnection {
+	return v.Organizations
+}
+
+// OrgTokenCheckStartupOrganizationsOrganizationConnection includes the requested fields of the GraphQL type OrganizationConnection.
+// The GraphQL type's documentation follows.
+//
+// The connection type for Organization.
+type OrgTokenCheckStartupOrganizationsOrganizationConnection struct {
+	// A list of nodes.
+	Nodes []OrgTokenCheckStartupOrganizationsOrganizationConnectionNodesOrganization `json:"nodes"`
+}
+
+// GetNodes returns OrgTokenCheckStartupOrganizationsOrganizationConnection.Nodes, and is useful for accessing the field via an interface.
+func (v *OrgTokenCheckStartupOrganizationsOrganizationConnection) GetNodes() []OrgTokenCheckStartupOrganizationsOrganizationConnectionNodesOrganization {
+	return v.Nodes
+}
+
+// OrgTokenCheckStartupOrganizationsOrganizationConnectionNodesOrganization includes the requested fields of the GraphQL type Organization.
+type OrgTokenCheckStartupOrganizationsOrganizationConnectionNodesOrganization struct {
+	Id                string `json:"id"`
+	InternalNumericId string `json:"internalNumericId"`
+}
+
+// GetId returns OrgTokenCheckStartupOrganizationsOrganizationConnectionNodesOrganization.Id, and is useful for accessing the field via an interface.
+func (v *OrgTokenCheckStartupOrganizationsOrganizationConnectionNodesOrganization) GetId() string {
+	return v.Id
+}
+
+// GetInternalNumericId returns OrgTokenCheckStartupOrganizationsOrganizationConnectionNodesOrganization.InternalNumericId, and is useful for accessing the field via an interface.
+func (v *OrgTokenCheckStartupOrganizationsOrganizationConnectionNodesOrganization) GetInternalNumericId() string {
+	return v.InternalNumericId
+}
+
+// OrgTokenCheckStartupResponse is returned by OrgTokenCheckStartup on success.
+type OrgTokenCheckStartupResponse struct {
+	Organizations OrgTokenCheckStartupOrganizationsOrganizationConnection `json:"organizations"`
+}
+
+// GetOrganizations returns OrgTokenCheckStartupResponse.Organizations, and is useful for accessing the field via an interface.
+func (v *OrgTokenCheckStartupResponse) GetOrganizations() OrgTokenCheckStartupOrganizationsOrganizationConnection {
+	return v.Organizations
+}
 
 // OrganizationData includes the GraphQL fields of Organization requested by the fragment OrganizationData.
 type OrganizationData struct {
@@ -3496,6 +3464,14 @@ func (v *__GetAppsByRoleInput) GetRole() string { return v.Role }
 // GetOrganizationId returns __GetAppsByRoleInput.OrganizationId, and is useful for accessing the field via an interface.
 func (v *__GetAppsByRoleInput) GetOrganizationId() string { return v.OrganizationId }
 
+// __GetBillingOrganizationInput is used internally by genqlient
+type __GetBillingOrganizationInput struct {
+	Slug string `json:"slug"`
+}
+
+// GetSlug returns __GetBillingOrganizationInput.Slug, and is useful for accessing the field via an interface.
+func (v *__GetBillingOrganizationInput) GetSlug() string { return v.Slug }
+
 // __GetExtensionSsoLinkInput is used internally by genqlient
 type __GetExtensionSsoLinkInput struct {
 	OrgSlug  string `json:"orgSlug"`
@@ -3546,11 +3522,15 @@ func (v *__ListOrganizationAddOnsInput) GetAddOnType() AddOnType { return v.AddO
 
 // __ResetAddOnPasswordInput is used internally by genqlient
 type __ResetAddOnPasswordInput struct {
-	Name string `json:"name"`
+	Name     string `json:"name"`
+	Provider string `json:"provider"`
 }
 
 // GetName returns __ResetAddOnPasswordInput.Name, and is useful for accessing the field via an interface.
 func (v *__ResetAddOnPasswordInput) GetName() string { return v.Name }
+
+// GetProvider returns __ResetAddOnPasswordInput.Provider, and is useful for accessing the field via an interface.
+func (v *__ResetAddOnPasswordInput) GetProvider() string { return v.Provider }
 
 // __SetNomadVMCountInput is used internally by genqlient
 type __SetNomadVMCountInput struct {
@@ -4416,28 +4396,35 @@ func GetAppsByRole(
 	return data_, err_
 }
 
-// The query executed by GetCurrentUserNumericID.
-const GetCurrentUserNumericID_Operation = `
-query GetCurrentUserNumericID {
-	viewer {
-		__typename
-		... on User {
-			internalNumericId
-		}
+// The query executed by GetBillingOrganization.
+const GetBillingOrganization_Operation = `
+query GetBillingOrganization ($slug: String!) {
+	organization(slug: $slug) {
+		name
+		rawSlug
+		billingStatus
+		billedByParent
+		isCreditCardSaved
+		creditBalance
+		viewerRole
 	}
 }
 `
 
-func GetCurrentUserNumericID(
+func GetBillingOrganization(
 	ctx_ context.Context,
 	client_ graphql.Client,
-) (data_ *GetCurrentUserNumericIDResponse, err_ error) {
+	slug string,
+) (data_ *GetBillingOrganizationResponse, err_ error) {
 	req_ := &graphql.Request{
-		OpName: "GetCurrentUserNumericID",
-		Query:  GetCurrentUserNumericID_Operation,
+		OpName: "GetBillingOrganization",
+		Query:  GetBillingOrganization_Operation,
+		Variables: &__GetBillingOrganizationInput{
+			Slug: slug,
+		},
 	}
 
-	data_ = &GetCurrentUserNumericIDResponse{}
+	data_ = &GetBillingOrganizationResponse{}
 	resp_ := &graphql.Response{Data: data_}
 
 	err_ = client_.MakeRequest(
@@ -4733,10 +4720,82 @@ func LogOut(
 	return data_, err_
 }
 
+// The query executed by OrgTokenCheckPeriodic.
+const OrgTokenCheckPeriodic_Operation = `
+query OrgTokenCheckPeriodic {
+	organizations {
+		nodes {
+			id
+			internalNumericId
+		}
+	}
+}
+`
+
+func OrgTokenCheckPeriodic(
+	ctx_ context.Context,
+	client_ graphql.Client,
+) (data_ *OrgTokenCheckPeriodicResponse, err_ error) {
+	req_ := &graphql.Request{
+		OpName: "OrgTokenCheckPeriodic",
+		Query:  OrgTokenCheckPeriodic_Operation,
+	}
+
+	data_ = &OrgTokenCheckPeriodicResponse{}
+	resp_ := &graphql.Response{Data: data_}
+
+	err_ = client_.MakeRequest(
+		ctx_,
+		req_,
+		resp_,
+	)
+
+	return data_, err_
+}
+
+// The query executed by OrgTokenCheckStartup.
+const OrgTokenCheckStartup_Operation = `
+query OrgTokenCheckStartup {
+	organizations {
+		nodes {
+			id
+			internalNumericId
+		}
+	}
+}
+`
+
+// The org-token check (internal/config/tokens.go) reads two fields of each organization. It asks for nothing else
+// because web runs extra queries per organization for fields like viewerRole and billable. The two operations are
+// the same query under different names, so web's logs can tell a command starting from the background timer.
+//
+// internalNumericId is a BigInt, which web sends as a JSON string, so it's bound to string here and not to the
+// int64 that genqlient.yaml maps BigInt to.
+func OrgTokenCheckStartup(
+	ctx_ context.Context,
+	client_ graphql.Client,
+) (data_ *OrgTokenCheckStartupResponse, err_ error) {
+	req_ := &graphql.Request{
+		OpName: "OrgTokenCheckStartup",
+		Query:  OrgTokenCheckStartup_Operation,
+	}
+
+	data_ = &OrgTokenCheckStartupResponse{}
+	resp_ := &graphql.Response{Data: data_}
+
+	err_ = client_.MakeRequest(
+		ctx_,
+		req_,
+		resp_,
+	)
+
+	return data_, err_
+}
+
 // The mutation executed by ResetAddOnPassword.
 const ResetAddOnPassword_Operation = `
-mutation ResetAddOnPassword ($name: String!) {
-	resetAddOnPassword(input: {name:$name}) {
+mutation ResetAddOnPassword ($name: String!, $provider: String) {
+	resetAddOnPassword(input: {name:$name,provider:$provider}) {
 		addOn {
 			publicUrl
 		}
@@ -4748,12 +4807,14 @@ func ResetAddOnPassword(
 	ctx_ context.Context,
 	client_ graphql.Client,
 	name string,
+	provider string,
 ) (data_ *ResetAddOnPasswordResponse, err_ error) {
 	req_ := &graphql.Request{
 		OpName: "ResetAddOnPassword",
 		Query:  ResetAddOnPassword_Operation,
 		Variables: &__ResetAddOnPasswordInput{
-			Name: name,
+			Name:     name,
+			Provider: provider,
 		},
 	}
 

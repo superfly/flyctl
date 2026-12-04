@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -20,8 +23,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go"
+	"github.com/superfly/fly-go/tokens"
+	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/logger"
+	"github.com/superfly/flyctl/internal/spritestate"
 	"github.com/superfly/flyctl/internal/state"
 	"github.com/superfly/flyctl/iostreams"
 )
@@ -44,7 +51,6 @@ func headlessContext(t *testing.T) (context.Context, *bytes.Buffer, *bytes.Buffe
 	ios, _, out, errOut := iostreams.Test()
 	ctx := iostreams.NewContext(context.Background(), ios)
 	ctx = logger.NewContext(ctx, logger.New(ios.ErrOut, logger.Info, false))
-	ctx = state.WithHostname(ctx, "test-host")
 	ctx = state.WithConfigDirectory(ctx, dir)
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	t.Cleanup(cancel)
@@ -206,6 +212,86 @@ func TestRunWebLoginHeadless(t *testing.T) {
 	}
 }
 
+func TestWebLoginUsesSessionTransportThroughSaveToken(t *testing.T) {
+	ctx, out, _ := headlessContext(t)
+	ctx = config.NewContext(ctx, &config.Config{Tokens: new(tokens.Tokens)})
+	t.Setenv("FLY_CONFIG_DIR", state.ConfigDirectory(ctx))
+	t.Setenv("FLY_AGENT_SOCKET_PATH", "")
+	s := newLoginServer(t)
+	// Close each connection so creation, redemption, and the viewer lookup each need fallback.
+	api := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Connection", "close")
+		if r.URL.Path == "/graphql" {
+			if r.Header.Get("Authorization") != "Bearer tok123" {
+				t.Error("viewer lookup did not use the redeemed token")
+			}
+			fmt.Fprint(w, `{"data":{"viewer":{"id":"u1","email":"agent@example.com"}}}`)
+			return
+		}
+		s.Config.Handler.ServeHTTP(w, r)
+	}))
+	defer api.Close()
+	v6, err := net.Listen("tcp6", "[::1]:0")
+	require.NoError(t, err)
+	defer v6.Close()
+	var fallbacks atomic.Int32
+	go func() {
+		for {
+			conn, err := v6.Accept()
+			if err != nil {
+				return
+			}
+			// Read the ClientHello, then close before sending any TLS response.
+			server := tls.Server(conn, &tls.Config{GetConfigForClient: func(*tls.ClientHelloInfo) (*tls.Config, error) {
+				conn.Close()
+
+				return nil, io.EOF
+			}})
+			_ = server.HandshakeContext(ctx)
+			conn.Close()
+		}
+	}()
+	transport := api.Client().Transport.(*http.Transport).Clone()
+	transport.TLSClientConfig.ServerName = "example.com" // name on httptest's certificate
+	transport.DialContext = func(ctx context.Context, network, _ string) (net.Conn, error) {
+		addr := v6.Addr().String()
+		if network == "tcp4" {
+			fallbacks.Add(1)
+			addr = api.Listener.Addr().String()
+		}
+
+		return (&net.Dialer{}).DialContext(ctx, network, addr)
+	}
+	old := http.DefaultClient
+	http.DefaultClient = &http.Client{Transport: transport}
+	loginCtx, closeSession := fly.WithCLISessionClient(ctx)
+	http.DefaultClient = old
+	defer closeSession()
+	// Only the opted-in transport maps this loopback origin to the IPv4 API.
+	_, port, err := net.SplitHostPort(v6.Addr().String())
+	require.NoError(t, err)
+	fly.SetBaseURL("https://localhost:" + port)
+	defer fly.SetBaseURL(s.URL)
+	done := make(chan waitResult, 1)
+	go func() {
+		token, err := RunWebLogin(loginCtx, false)
+		done <- waitResult{token, err}
+	}()
+	select {
+	case r := <-done:
+		t.Fatalf("login ended before approval: %v", r.err)
+	case <-s.created:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	s.approve(t, ctx)
+	result := awaitLogin(t, ctx, done)
+	require.NoError(t, result.err)
+	require.NoError(t, SaveToken(loginCtx, result.token))
+	require.Contains(t, out.String(), "agent@example.com")
+	require.EqualValues(t, 3, fallbacks.Load())
+}
+
 func TestRunWebLoginCannotSavePendingLogin(t *testing.T) {
 	ctx, _, errOut := headlessContext(t)
 	ctx = state.WithConfigDirectory(ctx, filepath.Join(t.TempDir(), "missing"))
@@ -305,4 +391,154 @@ func TestRunWebLoginKeepsPendingLoginWhenStopped(t *testing.T) {
 	if _, err := loadPendingLogin(pendingPath); err != nil {
 		t.Fatalf("a login stopped early lost its pending login, so --code can't finish it: %v", err)
 	}
+}
+
+// spritesTokenAPI is a fake Sprites token endpoint that records revocations.
+func spritesTokenAPI(t *testing.T) (*httptest.Server, *[]string) {
+	t.Helper()
+
+	var (
+		mu      sync.Mutex
+		revoked []string
+	)
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+
+		mu.Lock()
+		revoked = append(revoked, r.Method+" "+r.URL.Path+" "+r.Header.Get("Authorization")+" "+string(body))
+		mu.Unlock()
+
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	t.Cleanup(srv.Close)
+
+	return srv, &revoked
+}
+
+func TestPersistAccessTokenRevokesSavedSpritesTokens(t *testing.T) {
+	ctx, _, errOut := headlessContext(t)
+	dir := state.ConfigDirectory(ctx)
+	t.Setenv("FLY_CONFIG_DIR", dir)
+	api, revoked := spritesTokenAPI(t)
+
+	// Tokens minted by whoever was logged in before, who is still saved.
+	require.NoError(t, config.SetAccessToken(state.ConfigFile(ctx), "fm2_old-login"))
+	require.NoError(t, config.SetMetricsToken(state.ConfigFile(ctx), "old-metrics"))
+	require.NoError(t, spritestate.Save(dir, &spritestate.State{
+		DefaultOrg: "their-org",
+		Tokens:     map[string]string{spritestate.TokenKey(api.URL, "their-org"): "theirs"},
+	}))
+
+	require.NoError(t, persistAccessToken(ctx, "new-login-token"))
+
+	// The old login revokes them; the new login, maybe someone else, must
+	// not inherit them.
+	require.Equal(t, []string{`DELETE /v1/organizations/their-org/tokens FlyV1 fm2_old-login {"token":"theirs"}`}, *revoked)
+	require.NoFileExists(t, spritestate.Path(dir))
+	require.Empty(t, errOut.String())
+
+	saved, err := config.ReadAccessToken(state.ConfigFile(ctx))
+	require.NoError(t, err)
+	require.Equal(t, "new-login-token", saved)
+
+	// The rest of the previous login is cleared, after it was used to revoke.
+	file, err := os.ReadFile(state.ConfigFile(ctx))
+	require.NoError(t, err)
+	require.NotContains(t, string(file), "old-metrics")
+}
+
+func TestPersistAccessTokenKeepsDefaultOrgForTheNextCheck(t *testing.T) {
+	ctx, _, _ := headlessContext(t)
+	dir := state.ConfigDirectory(ctx)
+	t.Setenv("FLY_CONFIG_DIR", dir)
+	api, _ := spritesTokenAPI(t)
+	require.NoError(t, config.SetAccessToken(state.ConfigFile(ctx), "fm2_old-login"))
+	require.NoError(t, spritestate.Save(dir, &spritestate.State{
+		DefaultOrg:     "acme",
+		DefaultOrgUser: "user-1",
+		Tokens:         map[string]string{spritestate.TokenKey(api.URL, "acme"): "old"},
+	}))
+
+	require.NoError(t, persistAccessToken(ctx, "new-login-token"))
+
+	// The tokens go; the default waits for SaveToken to learn who logged in.
+	st, err := spritestate.Load(dir)
+	require.NoError(t, err)
+	require.Equal(t, &spritestate.State{DefaultOrg: "acme", DefaultOrgUser: "user-1"}, st)
+}
+
+func TestPersistAccessTokenWithoutPreviousLoginForgetsSpritesTokens(t *testing.T) {
+	ctx, _, errOut := headlessContext(t)
+	dir := state.ConfigDirectory(ctx)
+	t.Setenv("FLY_CONFIG_DIR", dir)
+
+	require.NoError(t, spritestate.Save(dir, &spritestate.State{
+		Tokens: map[string]string{spritestate.TokenKey("https://sprites.invalid", "their-org"): "theirs"},
+	}))
+
+	require.NoError(t, persistAccessToken(ctx, "new-login-token"))
+
+	require.NoFileExists(t, spritestate.Path(dir))
+	require.Contains(t, errOut.String(), "Sprites API tokens for their-org could not be revoked")
+}
+
+func TestPersistAccessTokenSurvivesSpritesStateErrors(t *testing.T) {
+	ctx, _, errOut := headlessContext(t)
+	dir := state.ConfigDirectory(ctx)
+	t.Setenv("FLY_CONFIG_DIR", dir)
+
+	// Neither the mint lock nor the state file can be used: the lock is a
+	// link to somewhere that cannot be created, and a directory sits where
+	// the state file goes.
+	if err := os.Symlink(filepath.Join(dir, "missing", "lock"), spritestate.Path(dir)+".mint.lock"); err != nil {
+		t.Skipf("cannot create a symlink here: %v", err)
+	}
+	require.NoError(t, os.MkdirAll(filepath.Join(spritestate.Path(dir), "x"), 0o755))
+
+	require.NoError(t, persistAccessToken(ctx, "new-login-token"))
+
+	saved, err := config.ReadAccessToken(state.ConfigFile(ctx))
+	require.NoError(t, err)
+	require.Equal(t, "new-login-token", saved)
+	require.Contains(t, errOut.String(), "Going ahead without waiting")
+	require.Contains(t, errOut.String(), "saved Sprites tokens")
+}
+
+func TestPersistAccessTokenWaitsForSpritesMint(t *testing.T) {
+	ctx, _, _ := headlessContext(t)
+	dir := state.ConfigDirectory(ctx)
+	t.Setenv("FLY_CONFIG_DIR", dir)
+	api, revoked := spritesTokenAPI(t)
+	require.NoError(t, config.SetAccessToken(state.ConfigFile(ctx), "fm2_old-login"))
+
+	// An old command is still waiting for its minted token. Login must wait
+	// until that token has been saved before clearing the previous state.
+	unlock, err := spritestate.LockMint(ctx, dir)
+	require.NoError(t, err)
+	defer unlock()
+	done := make(chan error, 1)
+	go func() { done <- persistAccessToken(ctx, "new-login") }()
+	select {
+	case err := <-done:
+		t.Fatalf("login did not wait for the in-flight mint: %v", err)
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	require.NoError(t, spritestate.Save(dir, &spritestate.State{
+		Tokens: map[string]string{spritestate.TokenKey(api.URL, "acme"): "old-login-sprite-token"},
+	}))
+	unlock()
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("login did not finish after the mint released its lock")
+	}
+
+	require.Len(t, *revoked, 1)
+	require.NoFileExists(t, spritestate.Path(dir))
+	saved, err := config.ReadAccessToken(state.ConfigFile(ctx))
+	require.NoError(t, err)
+	require.Equal(t, "new-login", saved)
 }

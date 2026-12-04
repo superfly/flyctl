@@ -2,9 +2,12 @@ package machine
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -12,6 +15,7 @@ import (
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/mock"
+	"github.com/superfly/flyctl/internal/statuslogger"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -160,7 +164,26 @@ func TestWaitForHealthchecksToPass_TimesOutWhenChecksFail(t *testing.T) {
 	})
 
 	err := lm.WaitForHealthchecksToPass(context.Background(), 300*time.Millisecond)
-	assert.Error(t, err, "should return an error when checks never pass within the timeout")
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+}
+
+func TestWaitForHealthchecksToPass_CanceledDuringSuccessfulRead(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+
+	client := &mock.FlapsClient{GetFunc: func(context.Context, string, string) (*fly.Machine, error) {
+		cancel()
+		return &fly.Machine{}, nil
+	}}
+	lm := newTestLeasableMachine(client, &fly.Machine{
+		ID: "m1",
+		Config: &fly.MachineConfig{
+			Checks: map[string]fly.MachineCheck{"alive": {}},
+		},
+	})
+
+	err := lm.WaitForHealthchecksToPass(ctx, time.Minute)
+	assert.ErrorIs(t, err, context.Canceled)
 }
 
 // TestWaitForHealthchecksToPass_ServiceChecksAreIncluded verifies that
@@ -460,4 +483,130 @@ func TestReleaseLease_CanceledContext(t *testing.T) {
 
 	assert.NoError(t, lm.ReleaseLease(ctx))
 	assert.True(t, releasedWithLiveCtx.Load(), "lease should be released with a context that isn't canceled")
+}
+
+func TestReleaseExitEventAfterStalledRead(t *testing.T) {
+	defer func(d time.Duration) { exitEventReadTimeout = d }(exitEventReadTimeout)
+	exitEventReadTimeout = 50 * time.Millisecond
+
+	calls := 0
+	exit := &fly.MachineEvent{Type: "exit"}
+	client := &mock.FlapsClient{GetFunc: func(ctx context.Context, _, _ string) (*fly.Machine, error) {
+		calls++
+		if calls == 1 {
+			select {
+			case <-ctx.Done():
+			case <-time.After(5 * time.Second):
+				t.Error("exit-event read was not bounded")
+			}
+
+			// The real flaps client reports a timed-out read as a canceled
+			// request that does not wrap context.DeadlineExceeded.
+			return nil, fmt.Errorf("failed to get VM m1: %w", errors.New("net/http: request canceled"))
+		}
+
+		return &fly.Machine{Events: []*fly.MachineEvent{exit, {Type: "start"}}}, nil
+	}}
+	lm := newTestLeasableMachine(client, &fly.Machine{ID: "m1"})
+	ctx, done := statuslogger.SingleLine(iostreams.NewContext(t.Context(), lm.io), false)
+	defer done(false)
+	event, err := lm.WaitForEventTypeAfterType(ctx, "exit", "start", 5*time.Minute, true)
+	assert.NoError(t, err)
+	assert.Same(t, exit, event)
+	assert.Equal(t, 2, calls)
+}
+
+func TestWaitForStateBoundsEachRead(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+		want    time.Duration
+	}{
+		{"long wait", 5 * time.Minute, 70 * time.Second},
+		{"short wait", 5 * time.Second, 5 * time.Second},
+		{"unlimited wait", 0, 70 * time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			earliest := time.Now().Add(tc.want)
+			var firstDeadline time.Time
+			calls := 0
+			client := &mock.FlapsClient{WaitFunc: func(ctx context.Context, app, id string, opts ...flaps.WaitOption) error {
+				calls++
+				deadline, ok := ctx.Deadline()
+				if !ok {
+					t.Fatal("state read has no deadline")
+				}
+				if deadline.Before(earliest) || deadline.After(time.Now().Add(tc.want)) {
+					t.Fatalf("deadline %v outside expected bounds for %v", deadline, tc.want)
+				}
+				if calls == 1 {
+					firstDeadline = deadline
+					if tc.timeout != tc.want {
+						earliest = time.Now().Add(tc.want)
+					}
+
+					return context.DeadlineExceeded
+				}
+				if tc.timeout == tc.want && !deadline.Equal(firstDeadline) {
+					t.Fatalf("retry extended caller deadline from %v to %v", firstDeadline, deadline)
+				}
+
+				return nil
+			}}
+			lm := newTestLeasableMachine(client, &fly.Machine{ID: "m1"})
+			assert.NoError(t, lm.WaitForState(t.Context(), "stopped", tc.timeout, WithAllowInfinite(true)))
+			assert.Equal(t, 2, calls)
+		})
+	}
+}
+
+func TestWaitForHealthchecksToPass_RecoversReadAddressLoss(t *testing.T) {
+	calls := atomic.Int32{}
+	client := &mock.FlapsClient{
+		GetFunc: func(ctx context.Context, appName, machineID string) (*fly.Machine, error) {
+			n := calls.Add(1)
+			if n == 1 {
+				return nil, &net.OpError{Op: "read", Net: "tcp", Err: syscall.EADDRNOTAVAIL}
+			}
+
+			return &fly.Machine{
+				ID: machineID,
+				Checks: []*fly.MachineCheckStatus{
+					{Name: "alive", Status: fly.Passing},
+				},
+			}, nil
+		},
+	}
+
+	lm := newTestLeasableMachine(client, &fly.Machine{
+		ID: "m1",
+		Config: &fly.MachineConfig{
+			Checks: map[string]fly.MachineCheck{"alive": {}},
+		},
+	})
+
+	err := lm.WaitForHealthchecksToPass(context.Background(), 10*time.Second)
+	assert.NoError(t, err, "transient Get errors during health polling must not abort the wait")
+	assert.Equal(t, int32(2), calls.Load())
+}
+
+func TestWaitForHealthchecksToPass_PersistentReadAddressLoss(t *testing.T) {
+	activeReads := 0
+	client := &mock.FlapsClient{GetFunc: func(ctx context.Context, app, id string) (*fly.Machine, error) {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		activeReads++
+		return nil, &net.OpError{Op: "read", Net: "tcp", Err: syscall.EADDRNOTAVAIL}
+	}}
+	lm := newTestLeasableMachine(client, &fly.Machine{ID: "m1", Config: &fly.MachineConfig{
+		Checks: map[string]fly.MachineCheck{"alive": {}},
+	}})
+	start := time.Now()
+	err := lm.WaitForHealthchecksToPass(t.Context(), 1500*time.Millisecond)
+	elapsed := time.Since(start)
+	assert.ErrorIs(t, err, context.DeadlineExceeded)
+	assert.GreaterOrEqual(t, activeReads, 2)
+	assert.Less(t, elapsed, 2*time.Second)
+	t.Logf("active GETs=%d elapsed=%v", activeReads, elapsed)
 }

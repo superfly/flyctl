@@ -44,7 +44,7 @@ type session struct {
 	tokens *tokens.Tokens
 }
 
-var errUnsupportedCommand = errors.New("unsupported command")
+var errUnsupportedCommand = agent.ErrUnsupportedCommand
 
 func runSession(ctx context.Context, srv *server, conn net.Conn, id id) {
 	var wg sync.WaitGroup
@@ -126,6 +126,8 @@ func (s *session) runCommand(ctx context.Context) {
 		handler = (*session).ping6
 	case "set-token":
 		handler = (*session).setToken
+	case "tunnels":
+		handler = (*session).tunnels
 	default:
 		s.error(errUnsupportedCommand)
 
@@ -258,6 +260,18 @@ func (s *session) tunnelFor(ctx context.Context, slug, network string) (*wg.Tunn
 	}
 
 	return tunnel, nil
+}
+
+var errMalformedTunnels = errors.New("malformed tunnels command")
+
+// tunnels describes the tunnels the agent holds for an org. It never builds
+// one.
+func (s *session) tunnels(_ context.Context, args ...string) {
+	if !s.exactArgs(1, args, errMalformedTunnels) {
+		return
+	}
+
+	_ = s.marshal(s.srv.tunnelStatuses(args[0]))
 }
 
 var errMalformedProbe = errors.New("malformed probe command")
@@ -733,7 +747,16 @@ var (
 	redactTokenRx      = regexp.MustCompile(`(fo1_|fm1[ar]_|fm2_)[a-zA-Z0-9/+_-]+=*`)
 )
 
+// setTokenStrPrefix starts the message a client sends with its tokens inline.
+// The whole argument is a credential, whatever its format: legacy user tokens
+// have no prefix for redactTokenRx to match.
+var setTokenStrPrefix = []byte("set-token str ")
+
 func redact(buf []byte) []byte {
+	if bytes.HasPrefix(buf, setTokenStrPrefix) {
+		return []byte("set-token str [redacted]")
+	}
+
 	buf = redactPrivateKeyRx.ReplaceAll(buf, []byte(`PrivateKey":"[redacted]"`))
 	buf = redactTokenRx.ReplaceAll(buf, []byte(`$1[redacted]`))
 

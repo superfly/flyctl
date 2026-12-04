@@ -24,10 +24,16 @@ import (
 
 func newUpgrade() *cobra.Command {
 	const (
-		short = "Checks for available updates and automatically upgrades"
+		short = "Upgrade flyctl to the latest version"
 
-		long = `Checks for an update and if one is available, runs the appropriate
-command to upgrade the application.`
+		long = `Check for a newer flyctl release and, if there is one, install it. Nothing
+changes when you already have the latest version.
+
+Whether there's a newer release is decided by your update channel. Homebrew
+installs then run ` + "`brew upgrade flyctl`" + ` and get the version Homebrew has.
+Other installs get the channel's latest release from the Fly.io install
+script; flyctl must be in the
+install directory (FLYCTL_INSTALL, or ~/.fly by default).`
 	)
 
 	cmd := command.New("upgrade", short, long, runUpgrade)

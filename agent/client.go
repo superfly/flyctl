@@ -10,6 +10,7 @@ import (
 	"io"
 	"net"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"syscall"
@@ -56,8 +57,10 @@ func Establish(ctx context.Context, apiClient wireguard.WebClient) (*Client, err
 		return StartDaemon(ctx)
 	}
 
+	// A running agent keeps its own copy of the saved peers, so pruning the
+	// config file wouldn't reach it. Remember what web rejected instead.
 	if !res.TokenMode {
-		if err := prune(); err != nil {
+		if c.rejectedPeerIPs, err = wireguard.InvalidPeers(ctx, apiClient); err != nil {
 			return nil, err
 		}
 	}
@@ -110,7 +113,12 @@ func Establish(ctx context.Context, apiClient wireguard.WebClient) (*Client, err
 	// wait for the agent to exit
 	waitUntilDeleted(ctx, PathToSocket(), time.Second)
 
-	return StartDaemon(ctx)
+	started, err := StartDaemon(ctx)
+	if started != nil {
+		started.rejectedPeerIPs = c.rejectedPeerIPs
+	}
+
+	return started, err
 }
 
 // Use fsnotify to wait until a file is deleted, fallback to a timeout on any error.
@@ -182,6 +190,8 @@ type Client struct {
 	address            string
 	dialer             net.Dialer
 	agentRefusedTokens bool
+	// rejectedPeerIPs are the saved peers web no longer knows.
+	rejectedPeerIPs []string
 }
 
 var errDone = errors.New("done")
@@ -378,7 +388,13 @@ func (c *Client) doEstablish(ctx context.Context, slug string, reestablish bool,
 }
 
 func (c *Client) Establish(ctx context.Context, slug, network string) (res *EstablishResponse, err error) {
-	return c.doEstablish(ctx, slug, false, network)
+	res, err = c.doEstablish(ctx, slug, false, network)
+	// the agent still holds a peer web removed: have it build a new one
+	if err == nil && res != nil && res.WireGuardState != nil && slices.Contains(c.rejectedPeerIPs, res.WireGuardState.Peer.Peerip) {
+		return c.doEstablish(ctx, slug, true, network)
+	}
+
+	return
 }
 
 func (c *Client) Reestablish(ctx context.Context, slug, network string) (res *EstablishResponse, err error) {
@@ -407,6 +423,39 @@ func (c *Client) Probe(ctx context.Context, slug, network string) error {
 
 		return
 	})
+}
+
+// ErrUnsupportedCommand is what an agent replies to a command it predates.
+var ErrUnsupportedCommand = errors.New("unsupported command")
+
+// Tunnels describes the tunnels the agent holds for the org. It doesn't
+// build any.
+func (c *Client) Tunnels(ctx context.Context, slug string) (tunnels []wg.TunnelStatus, err error) {
+	err = c.do(ctx, func(conn net.Conn) (err error) {
+		if err = proto.Write(conn, "tunnels", slug); err != nil {
+			return
+		}
+
+		var data []byte
+		if data, err = proto.Read(conn); err != nil {
+			return
+		}
+
+		switch {
+		default:
+			err = errInvalidResponse(data)
+		case isOK(data):
+			err = unmarshal(&tunnels, data)
+		case isError(data):
+			if err = extractError(data); err.Error() == ErrUnsupportedCommand.Error() {
+				err = ErrUnsupportedCommand
+			}
+		}
+
+		return
+	})
+
+	return
 }
 
 func (c *Client) Resolve(ctx context.Context, slug, host, network string) (addr string, err error) {

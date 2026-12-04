@@ -35,6 +35,8 @@ type DeployManifest struct {
 	LeaseTimeout          *time.Duration            `json:"lease_timeout,omitempty"`
 	ReleaseCmdTimeout     *time.Duration            `json:"release_cmd_timeout,omitempty"`
 	Guest                 *fly.MachineGuest         `json:"guest,omitempty"`
+	OverrideCPUs          int                       `json:"override_cpus,omitempty"`
+	OverrideMemoryMB      int                       `json:"override_memory_mb,omitempty"`
 	IncreasedAvailability bool                      `json:"increased_availability,omitempty"`
 	AllocPublicIP         bool                      `json:"alloc_public_ip,omitempty"`
 	UpdateOnly            bool                      `json:"update_only,omitempty"`
@@ -70,6 +72,8 @@ func NewManifest(AppName string, config *appconfig.Config, args MachineDeploymen
 		LeaseTimeout:          args.LeaseTimeout,
 		ReleaseCmdTimeout:     args.ReleaseCmdTimeout,
 		Guest:                 args.Guest,
+		OverrideCPUs:          args.OverrideCPUs,
+		OverrideMemoryMB:      args.OverrideMemoryMB,
 		IncreasedAvailability: args.IncreasedAvailability,
 		UpdateOnly:            args.UpdateOnly,
 		Files:                 args.Files,
@@ -146,7 +150,7 @@ func deployFromManifest(ctx context.Context, manifest *DeployManifest) error {
 	flapsClient := flapsutil.ClientFromContext(ctx)
 	app, err := flapsClient.GetApp(ctx, manifest.AppName)
 	if err != nil {
-		sentry.CaptureException(err)
+		sentry.CaptureException(err, sentry.WithTraceID(ctx))
 
 		return err
 	}

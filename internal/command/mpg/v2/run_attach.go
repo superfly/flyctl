@@ -4,14 +4,17 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/superfly/flyctl/internal/tracing"
 	"net/url"
 
+	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/appsecrets"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/prompt"
+	uiexmpg "github.com/superfly/flyctl/internal/uiex/mpg"
 	mpgv2 "github.com/superfly/flyctl/internal/uiex/mpg/v2"
 	"github.com/superfly/flyctl/iostreams"
 )
@@ -139,7 +142,7 @@ func RunAttach(ctx context.Context, clusterID string) error {
 		return fmt.Errorf("failed retrieving cluster %s: %w", clusterID, err)
 	}
 
-	baseUri := clusterResp.Credentials.ConnectionUri
+	baseUri := clusterResp.Credentials.AppURI()
 	if baseUri == "" {
 		return fmt.Errorf("connection URI is empty; cannot attach without valid credentials")
 	}
@@ -188,7 +191,7 @@ func RunAttach(ctx context.Context, clusterID string) error {
 	s := map[string]string{}
 	s[variableName] = connectionUri
 
-	if err := appsecrets.Update(ctx, flapsClient, appName, s, nil); err != nil {
+	if err := tracing.WorkflowPhase(ctx, "set_connection_secret", func(ctx context.Context) error { return appsecrets.Update(ctx, flapsClient, appName, s, nil) }); err != nil {
 		return err
 	}
 
@@ -196,7 +199,9 @@ func RunAttach(ctx context.Context, clusterID string) error {
 	attachInput := mpgv2.CreateAttachmentInput{
 		AppName: appName,
 	}
-	err = createAttachmentPublicFirst(ctx, flapsClient, legacyClient, clusterID, attachInput)
+	err = tracing.WorkflowPhase(ctx, "record_attachment", func(ctx context.Context) error {
+		return createAttachmentPublicFirst(ctx, flapsClient, legacyClient, clusterID, attachInput)
+	})
 	if err != nil {
 		// Attachment is warning-only; the secret was set successfully.
 		fmt.Fprintf(io.ErrOut, "Warning: failed to create attachment record: %v\n", err)
@@ -216,6 +221,9 @@ func createUserPublicFirst(ctx context.Context, flapsClient flapsutil.FlapsClien
 		Role:     role,
 	}
 
+	// Creating a user isn't idempotent: if a retry follows a 502 or 503 that
+	// came after the user was created, it fails with "already exists".
+	ctx = fly.WithoutHTTPRetries(ctx)
 	created, err := flapsClient.CreateManagedPostgresUser(ctx, clusterID, req)
 	if errors.Is(err, flaps.ErrFlapsNotFound) {
 		input := mpgv2.CreateUserWithRoleInput{
@@ -230,7 +238,15 @@ func createUserPublicFirst(ctx context.Context, flapsClient flapsutil.FlapsClien
 		return mpgv2.User{Name: response.Data.Name, Role: response.Data.Role}, nil
 	}
 	if err != nil {
-		return mpgv2.User{}, err
+		return mpgv2.User{}, uiexmpg.PublicCreateUserError(clusterID, err)
+	}
+	// The public API (ui-ex Flaps.ManagedPostgresController.create_user)
+	// always sends {"data": {"username", "role"}} on success, so an empty
+	// username is an error body sent with a 2xx, which flaps decodes into an
+	// empty user. Don't report that as success: attach would fall back to the
+	// cluster's default credentials.
+	if created.Username == "" {
+		return mpgv2.User{}, uiexmpg.NoUserError(clusterID, 0, nil)
 	}
 
 	return mpgv2.User{Name: created.Username, Role: string(created.Role)}, nil

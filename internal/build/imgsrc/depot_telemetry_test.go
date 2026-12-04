@@ -313,7 +313,7 @@ func TestDepotSDKReadinessRetry(t *testing.T) {
 			require.NoError(t, err)
 			defer func() { require.NoError(t, machine.Release()) }()
 			meta := &uiex.BuilderMeta{}
-			c, err := connectDepotSDK(ctx, machine, meta)
+			c, _, err := connectDepotSDK(ctx, machine, meta)
 			require.Equal(t, int32(2), service.calls.Load())
 			if tc.stall {
 				require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -327,6 +327,23 @@ func TestDepotSDKReadinessRetry(t *testing.T) {
 				require.Equal(t, "ready", meta.DepotConnectionStage)
 				require.Equal(t, "success", meta.DepotConnectionOutcome)
 			}
+		})
+	}
+}
+
+func TestDepotUnknownAuthorityHandshake(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "worker CA mismatch", err: errors.New(`transport: authentication handshake failed: tls: failed to verify certificate: x509: certificate signed by unknown authority`), want: true},
+		{name: "expired certificate", err: errors.New(`transport: authentication handshake failed: tls: failed to verify certificate: x509: certificate has expired`), want: false},
+		{name: "unrelated unknown authority", err: errors.New(`registry request failed: x509: certificate signed by unknown authority`), want: false},
+		{name: "nil", err: nil, want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, isDepotUnknownAuthorityHandshake(tc.err))
 		})
 	}
 }

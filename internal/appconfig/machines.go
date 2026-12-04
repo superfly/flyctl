@@ -2,6 +2,8 @@ package appconfig
 
 import (
 	"fmt"
+	"strconv"
+	"strings"
 
 	"github.com/docker/go-units"
 	"github.com/google/shlex"
@@ -67,7 +69,7 @@ func (c *Config) ToReleaseMachineConfig() (*fly.MachineConfig, error) {
 
 	// Guest
 	if v := c.Deploy.ReleaseCommandCompute; v != nil {
-		guest, err := c.computeToGuest(v)
+		guest, err := c.computeToGuest(v, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -370,6 +372,30 @@ func (c *Config) updateMachineConfig(src *fly.MachineConfig) (*fly.MachineConfig
 		})
 	}
 
+	// Cache disks are declarative: omission removes a previously configured disk.
+	if len(c.CacheDisks) > 1 {
+		return nil, fmt.Errorf("process group %q has more than one [[cache_disk]] entry; only one cache disk is allowed per Machine", processGroup)
+	}
+	mConfig.CacheDrive = nil
+	if len(c.CacheDisks) == 1 {
+		disk := c.CacheDisks[0]
+		if _, err := strconv.ParseFloat(strings.TrimSpace(disk.Size), 64); err == nil {
+			return nil, fmt.Errorf("cache_disk.size requires an explicit unit (e.g. 512mb or 1gb)")
+		}
+		sizeBytes, err := units.RAMInBytes(disk.Size)
+		sizeMB := sizeBytes / units.MiB
+		if err != nil {
+			return nil, fmt.Errorf("invalid cache_disk.size: %w", err)
+		}
+		if sizeMB <= 0 {
+			return nil, fmt.Errorf("cache_disk.size must be greater than zero")
+		}
+		if disk.Path == "" {
+			return nil, fmt.Errorf("cache_disk.path is required")
+		}
+		mConfig.CacheDrive = &fly.MachineCacheDrive{SizeMB: uint64(sizeMB), Path: disk.Path}
+	}
+
 	// StopConfig
 	c.tomachineSetStopConfig(mConfig)
 
@@ -378,7 +404,7 @@ func (c *Config) updateMachineConfig(src *fly.MachineConfig) (*fly.MachineConfig
 	fly.MergeFiles(mConfig, c.MergedFiles)
 
 	// Guest
-	if guest, err := c.toMachineGuest(); err != nil {
+	if guest, err := c.toMachineGuest(mConfig.Guest); err != nil {
 		return nil, err
 	} else if guest != nil {
 		// Only override machine's Guest if app config knows what to set
@@ -429,7 +455,7 @@ func (c *Config) tomachineSetStopConfig(mConfig *fly.MachineConfig) error {
 	return nil
 }
 
-func (c *Config) toMachineGuest() (*fly.MachineGuest, error) {
+func (c *Config) toMachineGuest(existing *fly.MachineGuest) (*fly.MachineGuest, error) {
 	// XXX: Don't be extra smart here, keep it backwards compatible with apps that don't have a [[compute]] section.
 	// Think about apps that counts on `fly deploy` to respect whatever was set by `fly scale` or the --vm-* family flags.
 	// It is important to return a `nil` guest when fly.toml doesn't contain a [[compute]] section for the process group.
@@ -440,20 +466,31 @@ func (c *Config) toMachineGuest() (*fly.MachineGuest, error) {
 	}
 
 	// At most one compute after group flattening
-	return c.computeToGuest(c.Compute[0])
+	return c.computeToGuest(c.Compute[0], existing)
 }
 
-func (c *Config) computeToGuest(compute *Compute) (*fly.MachineGuest, error) {
-	size := fly.DefaultVMSize
+func (c *Config) computeToGuest(compute *Compute, existing *fly.MachineGuest) (*fly.MachineGuest, error) {
+	guest := *fly.MachinePresets[fly.DefaultVMSize]
+	opts := copier.Option{IgnoreEmpty: true, DeepCopy: true}
+	var err error
 	switch {
 	case compute.Size != "":
-		size = compute.Size
+		err = guest.SetSize(compute.Size)
 	case compute.MachineGuest != nil && compute.GPUKind != "":
-		size = fly.DefaultGPUVMSize
+		err = guest.SetSize(fly.DefaultGPUVMSize)
+	case existing != nil && compute.Memory == "" && (compute.MachineGuest == nil || (compute.CPUs == 0 && compute.MemoryMB == 0)):
+		// Keep the live size only when the VM section leaves sizing unspecified.
+		if existing.CPUKind != "" {
+			guest.CPUKind = existing.CPUKind
+		}
+		if existing.CPUs != 0 {
+			guest.CPUs = existing.CPUs
+		}
+		if existing.MemoryMB != 0 {
+			guest.MemoryMB = existing.MemoryMB
+		}
 	}
-
-	guest := &fly.MachineGuest{}
-	if err := guest.SetSize(size); err != nil {
+	if err != nil {
 		return nil, err
 	}
 
@@ -474,12 +511,11 @@ func (c *Config) computeToGuest(compute *Compute) (*fly.MachineGuest, error) {
 	}
 
 	if compute.MachineGuest != nil {
-		opts := copier.Option{IgnoreEmpty: true, DeepCopy: true}
-		err := copier.CopyWithOption(guest, compute.MachineGuest, opts)
+		err := copier.CopyWithOption(&guest, compute.MachineGuest, opts)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	return guest, nil
+	return &guest, nil
 }

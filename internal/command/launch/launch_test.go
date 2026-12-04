@@ -9,21 +9,28 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	genq "github.com/Khan/genqlient/graphql"
 
+	"github.com/spf13/pflag"
+	"github.com/spf13/viper"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/flyctl/flyctl"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/command/launch/plan"
 	"github.com/superfly/flyctl/internal/flag/flagctx"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/mock"
+	"github.com/superfly/flyctl/internal/state"
 	"github.com/superfly/flyctl/internal/uiex"
+	mpgv1 "github.com/superfly/flyctl/internal/uiex/mpg/v1"
+	mpgv2 "github.com/superfly/flyctl/internal/uiex/mpg/v2"
 	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
 	"github.com/superfly/flyctl/scanner"
@@ -282,6 +289,169 @@ func TestIsComputeValid(t *testing.T) {
 	}
 }
 
+// The plan's memory is written as `memory` only: a memory_mb beside it takes
+// precedence, so editing `memory` in fly.toml later would have no effect.
+func TestUpdateConfigWritesPlanMemoryOnce(t *testing.T) {
+	newState := func(compute *appconfig.Compute, memoryMB int) *launchState {
+		return &launchState{
+			LaunchManifest: LaunchManifest{Plan: &plan.LaunchPlan{
+				AppName:  "my-app",
+				MemoryMB: memoryMB,
+				Compute:  []*appconfig.Compute{compute},
+			}},
+			planBuildCache: planBuildCache{appConfig: appconfig.NewConfig()},
+		}
+	}
+
+	t.Run("memory set from a guest", func(t *testing.T) {
+		compute := guestToCompute(&fly.MachineGuest{CPUKind: "shared", CPUs: 1, MemoryMB: 1024, KernelArgs: []string{"x"}})
+		state := newState(compute, 1024)
+
+		state.updateConfig(context.Background())
+
+		got := state.appConfig.Compute[0]
+		assert.Equal(t, "1gb", got.Memory)
+		assert.Zero(t, got.MemoryMB)
+	})
+
+	t.Run("plan memory without a memory key", func(t *testing.T) {
+		compute := &appconfig.Compute{MachineGuest: &fly.MachineGuest{CPUKind: "shared", CPUs: 1}}
+		state := newState(compute, 512)
+
+		state.updateConfig(context.Background())
+
+		got := state.appConfig.Compute[0]
+		assert.Equal(t, "512mb", got.Memory)
+		assert.Zero(t, got.MemoryMB)
+	})
+
+	t.Run("an explicit memory_mb is kept", func(t *testing.T) {
+		compute := &appconfig.Compute{MachineGuest: &fly.MachineGuest{CPUKind: "shared", CPUs: 1, MemoryMB: 2048}}
+		state := newState(compute, 1024)
+
+		state.updateConfig(context.Background())
+
+		got := state.appConfig.Compute[0]
+		assert.Equal(t, 2048, got.MemoryMB)
+		assert.Empty(t, got.Memory)
+	})
+}
+
+// The plan's memory comes from the default process group, so it must not
+// replace a `memory` another group already has.
+func TestUpdateConfigKeepsExistingMemory(t *testing.T) {
+	app := guestToCompute(&fly.MachineGuest{CPUKind: "shared", CPUs: 1, MemoryMB: 1024, KernelArgs: []string{"x"}})
+	worker := &appconfig.Compute{
+		Memory:       "4gb",
+		MachineGuest: &fly.MachineGuest{CPUKind: "shared", CPUs: 2},
+		Processes:    []string{"worker"},
+	}
+	verbatim := &appconfig.Compute{
+		Memory:       "1024mb",
+		MachineGuest: &fly.MachineGuest{CPUKind: "shared", CPUs: 1},
+		Processes:    []string{"cron"},
+	}
+	state := &launchState{
+		LaunchManifest: LaunchManifest{Plan: &plan.LaunchPlan{
+			AppName:  "my-app",
+			MemoryMB: 1024,
+			Compute:  []*appconfig.Compute{app, worker, verbatim},
+		}},
+		planBuildCache: planBuildCache{appConfig: appconfig.NewConfig()},
+	}
+
+	state.updateConfig(context.Background())
+
+	got := state.appConfig.Compute
+	assert.Equal(t, "1gb", got[0].Memory)
+	assert.Equal(t, "4gb", got[1].Memory)
+	assert.Equal(t, "1024mb", got[2].Memory)
+	for _, c := range got {
+		assert.Zero(t, c.MemoryMB)
+	}
+}
+
+// A vm_memory edited in a manifest (the Launch UI does this, leaving the
+// plan's compute as it was) replaces the default group's memory and nothing
+// else.
+func TestUpdateConfigPlanMemoryOverridesDefaultCompute(t *testing.T) {
+	app := guestToCompute(&fly.MachineGuest{CPUKind: "shared", CPUs: 1, MemoryMB: 1024, KernelArgs: []string{"x"}})
+	worker := &appconfig.Compute{
+		Memory:       "4gb",
+		MachineGuest: &fly.MachineGuest{CPUKind: "shared", CPUs: 2},
+		Processes:    []string{"worker"},
+	}
+	state := &launchState{
+		LaunchManifest: LaunchManifest{Plan: &plan.LaunchPlan{
+			AppName:  "my-app",
+			MemoryMB: 2048,
+			Compute:  []*appconfig.Compute{app, worker},
+		}},
+		planBuildCache: planBuildCache{appConfig: appconfig.NewConfig()},
+	}
+
+	state.updateConfig(context.Background())
+
+	got := state.appConfig.Compute
+	assert.Equal(t, "2gb", got[0].Memory)
+	assert.Zero(t, got[0].MemoryMB)
+	assert.Equal(t, "4gb", got[1].Memory)
+}
+
+// With named process groups, the default group is the first by name, and its
+// compute is the one the plan's memory belongs to.
+func TestUpdateConfigPlanMemoryWithNamedGroups(t *testing.T) {
+	cfg := appconfig.NewConfig()
+	cfg.Processes = map[string]string{"web": "serve", "worker": "work"}
+	web := &appconfig.Compute{
+		Memory:       "1gb",
+		MachineGuest: &fly.MachineGuest{CPUKind: "shared", CPUs: 1},
+		Processes:    []string{"web"},
+	}
+	worker := &appconfig.Compute{
+		Memory:       "4gb",
+		MachineGuest: &fly.MachineGuest{CPUKind: "shared", CPUs: 2},
+		Processes:    []string{"worker"},
+	}
+	state := &launchState{
+		LaunchManifest: LaunchManifest{Plan: &plan.LaunchPlan{
+			AppName:  "my-app",
+			MemoryMB: 2048,
+			Compute:  []*appconfig.Compute{worker, web},
+		}},
+		planBuildCache: planBuildCache{appConfig: cfg},
+	}
+
+	state.updateConfig(context.Background())
+
+	assert.Equal(t, "2gb", web.Memory)
+	assert.Equal(t, "4gb", worker.Memory)
+}
+
+// A nil entry in the plan's compute is skipped, not dereferenced, and
+// doesn't stop an edited vm_memory reaching the default group.
+func TestUpdateConfigSkipsNilCompute(t *testing.T) {
+	app := guestToCompute(&fly.MachineGuest{CPUKind: "shared", CPUs: 1, MemoryMB: 1024, KernelArgs: []string{"x"}})
+	state := &launchState{
+		LaunchManifest: LaunchManifest{Plan: &plan.LaunchPlan{
+			AppName:  "my-app",
+			MemoryMB: 2048,
+			Compute:  []*appconfig.Compute{nil, app},
+		}},
+		planBuildCache: planBuildCache{appConfig: appconfig.NewConfig()},
+	}
+
+	assert.NotPanics(t, func() { state.updateConfig(context.Background()) })
+	assert.Equal(t, "2gb", app.Memory)
+}
+
+func TestMemoryString(t *testing.T) {
+	assert.Equal(t, "1gb", memoryString(1024))
+	assert.Equal(t, "4gb", memoryString(4096))
+	assert.Equal(t, "256mb", memoryString(256))
+	assert.Equal(t, "1536mb", memoryString(1536))
+}
+
 func TestDeployHintKeepsPathsOutOfTheCommand(t *testing.T) {
 	// PowerShell expands $app inside double quotes and cmd.exe %app%, so a
 	// path can't be pasted into a command safely for every shell.
@@ -305,6 +475,139 @@ func TestPostgresAttachRetry(t *testing.T) {
 	err := attachFailed(errors.New("secrets unavailable"), retry)
 	assert.ErrorIs(t, err, errPostgresAttach)
 	assert.ErrorContains(t, err, retry)
+}
+
+// Launching onto an existing Managed Postgres cluster sets the URL `fly mpg
+// attach` sets, on the plan's database. The v1 API has no credentials for a
+// v2 cluster, so reading them there set DATABASE_URL to just "/my-app-db".
+func TestAttachExistingManagedPostgres(t *testing.T) {
+	attach := func(t *testing.T, flapsClient *mock.FlapsClient, v1 *mock.MpgV1Client, v2 *mock.MpgV2Client) (map[string]*string, error) {
+		t.Helper()
+		var secrets map[string]*string
+		flapsClient.GetAppFunc = func(context.Context, string) (*flaps.App, error) {
+			return &flaps.App{Name: "my-app", Organization: flaps.AppOrganizationInfo{Slug: "my-org"}}, nil
+		}
+		flapsClient.UpdateAppSecretsFunc = func(_ context.Context, _ string, values map[string]*string) (*fly.UpdateAppSecretsResp, error) {
+			secrets = values
+
+			return &fly.UpdateAppSecretsResp{Version: 1}, nil
+		}
+
+		// Setting secrets saves their version to the config file, whose lock
+		// lands in the working directory when no config dir is set.
+		dir := t.TempDir()
+		t.Chdir(dir)
+		previous := viper.Get(flyctl.ConfigAppSecretsMinvers)
+		t.Cleanup(func() { viper.Set(flyctl.ConfigAppSecretsMinvers, previous) })
+
+		ios, _, _, _ := iostreams.Test()
+		ctx := iostreams.NewContext(context.Background(), ios)
+		ctx = state.WithConfigDirectory(ctx, dir)
+		ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
+		ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
+			GetOrganizationFunc: func(context.Context, string) (*uiex.Organization, error) {
+				return &uiex.Organization{RawSlug: "my-org"}, nil
+			},
+		})
+		ctx = mpgv1.NewContextWithClient(ctx, v1)
+		ctx = mpgv2.NewContextWithClient(ctx, v2)
+
+		launch := &launchState{LaunchManifest: LaunchManifest{Plan: &plan.LaunchPlan{
+			AppName:  "my-app",
+			Postgres: plan.PostgresPlan{ManagedPostgres: &plan.ManagedPostgresPlan{DbName: "my-app-db", ClusterID: "cluster-id"}},
+		}}}
+		err := launch.createManagedPostgres(ctx)
+
+		return secrets, err
+	}
+
+	// v2Cluster stubs a v2 cluster whose credentials carry databaseURL and
+	// the pooled pgbouncerURI. The v1 API finds the cluster but, as for any
+	// v2 cluster, has no credentials.
+	v2Cluster := func(databaseURL, pgbouncerURI string) (*mock.FlapsClient, *mock.MpgV1Client, *mock.MpgV2Client) {
+		flapsClient := &mock.FlapsClient{
+			GetManagedPostgresClusterFunc: func(_ context.Context, id string) (flaps.ManagedPostgresCluster, error) {
+				return flaps.ManagedPostgresCluster{ID: id, Organization: flaps.ManagedPostgresOrganization{Slug: "my-org"}}, nil
+			},
+		}
+		v1 := &mock.MpgV1Client{
+			GetManagedClusterByIdFunc: func(_ context.Context, id string) (mpgv1.GetManagedClusterResponse, error) {
+				return mpgv1.GetManagedClusterResponse{Data: mpgv1.ManagedCluster{Id: id, Version: 2, Organization: fly.Organization{Slug: "my-org"}}}, nil
+			},
+		}
+		v2 := &mock.MpgV2Client{
+			GetClusterByIdFunc: func(_ context.Context, id string) (mpgv2.GetClusterResponse, error) {
+				return mpgv2.GetClusterResponse{
+					Data: mpgv2.ManagedCluster{Id: id, Organization: fly.Organization{Slug: "my-org"}},
+					Credentials: mpgv2.GetClusterCredentialsResponse{
+						User:          "fly-user",
+						Password:      "secret",
+						DBName:        "fly-db",
+						ConnectionUri: pgbouncerURI,
+						DatabaseURL:   databaseURL,
+					},
+				}, nil
+			},
+		}
+
+		return flapsClient, v1, v2
+	}
+
+	t.Run("v2 cluster", func(t *testing.T) {
+		flapsClient, v1, v2 := v2Cluster(
+			"postgresql://fly-user:secret@direct.cluster-id.flympg.net/fly-db",
+			"postgresql://fly-user:secret@pgbouncer.cluster-id.flympg.net/fly-db",
+		)
+		secrets, err := attach(t, flapsClient, v1, v2)
+
+		require.NoError(t, err)
+		require.Contains(t, secrets, "DATABASE_URL")
+		assert.Equal(t, "postgresql://fly-user:secret@direct.cluster-id.flympg.net/my-app-db", *secrets["DATABASE_URL"])
+	})
+
+	// A ui-ex without database_url sends only the pooled URI.
+	t.Run("v2 cluster without database_url", func(t *testing.T) {
+		flapsClient, v1, v2 := v2Cluster("", "postgresql://fly-user:secret@pgbouncer.cluster-id.flympg.net/fly-db")
+		secrets, err := attach(t, flapsClient, v1, v2)
+
+		require.NoError(t, err)
+		require.Contains(t, secrets, "DATABASE_URL")
+		assert.Equal(t, "postgresql://fly-user:secret@pgbouncer.cluster-id.flympg.net/my-app-db", *secrets["DATABASE_URL"])
+	})
+
+	t.Run("v2 cluster without credentials yet", func(t *testing.T) {
+		flapsClient, v1, v2 := v2Cluster("", "")
+		secrets, err := attach(t, flapsClient, v1, v2)
+
+		assert.ErrorContains(t, err, "connection URI is empty")
+		assert.Nil(t, secrets)
+	})
+
+	t.Run("v1 cluster", func(t *testing.T) {
+		flapsClient := &mock.FlapsClient{
+			GetManagedPostgresClusterFunc: func(context.Context, string) (flaps.ManagedPostgresCluster, error) {
+				return flaps.ManagedPostgresCluster{}, flaps.ErrFlapsNotFound
+			},
+		}
+		v1 := &mock.MpgV1Client{
+			GetManagedClusterByIdFunc: func(_ context.Context, id string) (mpgv1.GetManagedClusterResponse, error) {
+				return mpgv1.GetManagedClusterResponse{
+					Data:        mpgv1.ManagedCluster{Id: id, Version: 1, Organization: fly.Organization{Slug: "my-org"}},
+					Credentials: mpgv1.GetManagedClusterCredentialsResponse{ConnectionUri: "postgresql://fly-user:secret@pgbouncer.v1.flympg.net/fly-db"},
+				}, nil
+			},
+		}
+		v2 := &mock.MpgV2Client{
+			GetClusterByIdFunc: func(context.Context, string) (mpgv2.GetClusterResponse, error) {
+				return mpgv2.GetClusterResponse{}, errors.New("v2 API asked about a v1 cluster")
+			},
+		}
+		secrets, err := attach(t, flapsClient, v1, v2)
+
+		require.NoError(t, err)
+		require.Contains(t, secrets, "DATABASE_URL")
+		assert.Equal(t, "postgresql://fly-user:secret@pgbouncer.v1.flympg.net/my-app-db", *secrets["DATABASE_URL"])
+	})
 }
 
 // Phoenix and others generate secrets, set on the app before fly.toml is
@@ -334,17 +637,14 @@ func TestScannerCreateSecretsWithoutApp(t *testing.T) {
 }
 
 // fakeGenqClient answers every GraphQL request with data, or fails with err.
-type fakeGenqClient struct {
-	data string
-	err  error
-}
+func fakeGenqClient(data string, err error) genq.Client {
+	return mock.GraphQLClient(func(_ context.Context, _ *genq.Request, resp *genq.Response) error {
+		if err != nil {
+			return err
+		}
 
-func (c fakeGenqClient) MakeRequest(_ context.Context, _ *genq.Request, resp *genq.Response) error {
-	if c.err != nil {
-		return c.err
-	}
-
-	return json.Unmarshal([]byte(c.data), resp.Data)
+		return json.Unmarshal([]byte(data), resp.Data)
+	})
 }
 
 // The deploy token for GitHub Actions is made after the app exists. A token
@@ -438,13 +738,10 @@ func TestSetupGitHubActionsToken(t *testing.T) {
 					if tc.cancel {
 						cancel()
 
-						return fakeGenqClient{err: context.Canceled}
+						return fakeGenqClient("", context.Canceled)
 					}
 
-					return fakeGenqClient{
-						data: `{"createLimitedAccessToken":{"limitedAccessToken":{"tokenHeader":"` + token + `"}}}`,
-						err:  tc.genqErr,
-					}
+					return fakeGenqClient(`{"createLimitedAccessToken":{"limitedAccessToken":{"tokenHeader":"`+token+`"}}}`, tc.genqErr)
 				},
 			})
 
@@ -508,4 +805,48 @@ func TestTigrisExtensionParamsWithoutSourceInfo(t *testing.T) {
 	overrides := map[string]map[string]string{"tigris": {"BUCKET_NAME": "AWS_BUCKET"}}
 	state.sourceInfo = &scanner.SourceInfo{OverrideExtensionSecretKeyNames: overrides}
 	assert.Equal(t, overrides, state.tigrisExtensionParams(nil).OverrideExtensionSecretKeyNames)
+}
+
+// With nobody to ask, the launch creates the cluster anyway, as scripts rely
+// on, but it says what that costs and how to skip it.
+func TestConfirmManagedPostgresCreationWithoutPrompt(t *testing.T) {
+	for _, tc := range []struct {
+		yes  bool
+		db   string
+		hint bool
+	}{
+		{hint: true},
+		{yes: true, hint: true},
+		{db: "true", hint: true},
+		// Asked for by name: no point saying how to avoid it.
+		{db: "mpg"},
+	} {
+		ios, _, _, errOut := iostreams.Test()
+		ctx := iostreams.NewContext(context.Background(), ios)
+
+		flagSet := pflag.NewFlagSet("test", pflag.ContinueOnError)
+		flagSet.Bool("yes", tc.yes, "")
+		flagSet.String("db", tc.db, "")
+		ctx = flagctx.NewContext(ctx, flagSet)
+
+		state := &launchState{
+			LaunchManifest: LaunchManifest{
+				Plan: &plan.LaunchPlan{
+					AppName:    "my-app",
+					RegionCode: "iad",
+					Postgres: plan.PostgresPlan{
+						ManagedPostgres: &plan.ManagedPostgresPlan{Plan: "basic"},
+					},
+				},
+			},
+		}
+
+		require.NoError(t, state.confirmManagedPostgresCreation(ctx, "my-app", ""))
+		assert.NotNil(t, state.Plan.Postgres.ManagedPostgres, "the cluster is still created")
+		assert.Contains(t, errOut.String(), "($38/mo)")
+		assert.Equal(t, tc.hint, strings.Contains(errOut.String(), "--no-db"), "%+v: %s", tc, errOut.String())
+		if tc.hint {
+			assert.Contains(t, errOut.String(), "--db=upg for Unmanaged Postgres instead")
+		}
+	}
 }

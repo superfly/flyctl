@@ -47,12 +47,45 @@ func (m *mockUIEXClient) PromoteMachineEgressIP(ctx context.Context, appName str
 	return nil
 }
 
-// mockGenqClient implements the genq.Client interface for testing
-type mockGenqClient struct{}
+func (m *mockUIEXClient) GetBillingSummary(ctx context.Context, orgSlug string) (*uiex.BillingSummary, error) {
+	return nil, nil
+}
 
-func (m *mockGenqClient) MakeRequest(ctx context.Context, req *genq.Request, resp *genq.Response) error {
-	// Mock the GetOrganization response - just return the same slug
-	// This simulates the ResolveOrganizationSlug behavior
+func (m *mockUIEXClient) GetSpendAlert(ctx context.Context, orgSlug string) (*uiex.SpendAlert, error) {
+	return nil, nil
+}
+
+func (m *mockUIEXClient) SetSpendAlert(ctx context.Context, orgSlug string, amountCents int) (*uiex.SpendAlert, error) {
+	return nil, nil
+}
+
+func (m *mockUIEXClient) ClearSpendAlert(ctx context.Context, orgSlug string) error {
+	return nil
+}
+
+func (m *mockUIEXClient) CreateCreditCheckout(ctx context.Context, orgSlug string, amountCents int) (*uiex.CreditCheckout, error) {
+	return nil, nil
+}
+
+func (m *mockUIEXClient) GetCreditCheckout(ctx context.Context, orgSlug, id string) (*uiex.CreditCheckout, error) {
+	return nil, nil
+}
+
+func (m *mockUIEXClient) GetBillingUsage(ctx context.Context, orgSlug string, q uiex.BillingUsageQuery) (*uiex.BillingUsage, time.Duration, error) {
+	return nil, 0, nil
+}
+
+func (m *mockUIEXClient) RequestMPPChallenge(ctx context.Context, orgSlug string, dollars int) (*uiex.MPPChallenge, error) {
+	return nil, nil
+}
+
+func (m *mockUIEXClient) PayMPP(ctx context.Context, orgSlug string, dollars int, challenge *uiex.MPPChallenge, spt string) (*uiex.MPPPurchase, error) {
+	return nil, nil
+}
+
+// mockGenqClient answers every GraphQL request with the organization lookup
+// that ResolveOrganizationSlug expects.
+var mockGenqClient = mock.GraphQLClient(func(_ context.Context, _ *genq.Request, resp *genq.Response) error {
 	resp.Data = map[string]any{
 		"organization": map[string]any{
 			"rawSlug": "test-org", // Return a fixed value for testing
@@ -60,7 +93,7 @@ func (m *mockGenqClient) MakeRequest(ctx context.Context, req *genq.Request, res
 	}
 
 	return nil
-}
+})
 
 func (m *mockUIEXClient) CreateBuild(ctx context.Context, in uiex.CreateBuildRequest) (*uiex.BuildResponse, error) {
 	return &uiex.BuildResponse{}, nil
@@ -206,7 +239,7 @@ func TestDefaultPostgres_ForceTypes(t *testing.T) {
 
 			mockClient := &mock.Client{
 				GenqClientFunc: func() genq.Client {
-					return &mockGenqClient{}
+					return mockGenqClient
 				},
 			}
 			ctx = flyutil.NewContextWithClient(ctx, mockClient)
@@ -283,7 +316,7 @@ func TestDefaultPostgres_RegionSwitching(t *testing.T) {
 
 		mockClient := &mock.Client{
 			GenqClientFunc: func() genq.Client {
-				return &mockGenqClient{}
+				return mockGenqClient
 			},
 		}
 		ctx = flyutil.NewContextWithClient(ctx, mockClient)

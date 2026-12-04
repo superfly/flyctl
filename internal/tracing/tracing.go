@@ -7,9 +7,11 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"time"
 
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/baggage"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracehttp"
 	"go.opentelemetry.io/otel/exporters/stdout/stdouttrace"
@@ -35,13 +37,26 @@ const (
 	HeaderFlySpanId  = "fly-span-id"
 )
 
-func getCollectorUrl() string {
-	url := os.Getenv("FLY_TRACE_COLLECTOR_URL")
-	if url != "" {
-		return url
+func traceExporterOptions(ctx context.Context) []otlptracehttp.Option {
+	const collector = "fly-otel-collector-prod.fly.dev"
+	host := os.Getenv("FLY_TRACE_COLLECTOR_URL")
+	if host != "" && host != collector {
+		return []otlptracehttp.Option{
+			otlptracehttp.WithEndpoint(host + ":4318"),
+			otlptracehttp.WithInsecure(),
+		}
 	}
 
-	return "fly-otel-collector-prod.fly.dev"
+	return []otlptracehttp.Option{
+		otlptracehttp.WithEndpointURL("https://" + collector + "/v1/traces"),
+		otlptracehttp.WithHeaders(map[string]string{"authorization": getToken(ctx)}),
+		otlptracehttp.WithHTTPClient(&http.Client{
+			Timeout: 10 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}),
+	}
 }
 
 func GetTracer() trace.Tracer {
@@ -106,7 +121,12 @@ func InitTraceProvider(ctx context.Context, appName string) (*sdktrace.TracerPro
 	var exporter sdktrace.SpanExporter
 	switch {
 	case os.Getenv("LOG_LEVEL") == "trace":
-		stdoutExp, err := stdouttrace.New(stdouttrace.WithPrettyPrint())
+		opts := []stdouttrace.Option{stdouttrace.WithPrettyPrint()}
+		if baggage.FromContext(ctx).Member(deployTraceKey).Value() == "true" {
+			// A traced deployer invocation reserves stdout for command output and artifacts.
+			opts = append(opts, stdouttrace.WithWriter(iostreams.FromContext(ctx).ErrOut))
+		}
+		stdoutExp, err := stdouttrace.New(opts...)
 		if err != nil {
 			return nil, err
 		}
@@ -114,14 +134,7 @@ func InitTraceProvider(ctx context.Context, appName string) (*sdktrace.TracerPro
 
 	default:
 
-		opts := []otlptracehttp.Option{
-			otlptracehttp.WithEndpoint(getCollectorUrl() + ":4318"),
-			otlptracehttp.WithInsecure(),
-			otlptracehttp.WithHeaders(map[string]string{
-				"authorization": getToken(ctx),
-			}),
-		}
-		httpExporter, err := otlptracehttp.New(ctx, opts...)
+		httpExporter, err := otlptracehttp.New(ctx, traceExporterOptions(ctx)...)
 		if err != nil {
 			return nil, fmt.Errorf("failed to connect to telemetry collector")
 		}

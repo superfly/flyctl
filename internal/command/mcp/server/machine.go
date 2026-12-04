@@ -3,6 +3,8 @@ package mcpServer
 import (
 	"fmt"
 	"strconv"
+
+	"github.com/google/shlex"
 )
 
 var MachineCommands = []FlyCommand{
@@ -59,11 +61,6 @@ var MachineCommands = []FlyCommand{
 				Description: "Region to create the new machine in",
 				Required:    false,
 				Type:        "string",
-			},
-			"standby-for": {
-				Description: "Standby for a machine in the same region",
-				Required:    false,
-				Type:        "array",
 			},
 			"vm-cpu-kind": {
 				Description: "The CPU kind to use for the new machine",
@@ -149,10 +146,6 @@ var MachineCommands = []FlyCommand{
 				cmdArgs = append(cmdArgs, "--region", region)
 			}
 
-			if standbyFor, ok := args["standby-for"]; ok {
-				cmdArgs = append(cmdArgs, "--standby-for", standbyFor)
-			}
-
 			if vmCpuKind, ok := args["vm-cpu-kind"]; ok {
 				cmdArgs = append(cmdArgs, "--vm-cpu-kind", vmCpuKind)
 			}
@@ -221,6 +214,8 @@ var MachineCommands = []FlyCommand{
 		ToolName:        "fly-machine-create",
 		ToolDescription: "Create, but don’t start, a machine",
 		ToolArgs: map[string]FlyArg{
+			"cache-disk-size": {Description: "Cache disk size in MiB or a human-readable size (e.g. 512mb, 10gb). Set to 0 to disable. Changing the size discards the disk's contents.", Type: "string"},
+			"cache-disk-path": {Description: "Absolute path in the Machine at which to mount the cache disk.", Type: "string"},
 			// missing: build-depot, build-nixpacks, dockerfile, file-literal, file-local, file-secret,
 			// kernel-arg, machine-config, org
 			"app": {
@@ -249,7 +244,7 @@ var MachineCommands = []FlyCommand{
 			"env": {
 				Description: "Set of environment variables in the form of NAME=VALUE pairs.",
 				Required:    false,
-				Type:        "array",
+				Type:        "hash",
 			},
 			"host-dedication-id": {
 				Description: "The dedication id of the reserved hosts for your organization (if any)",
@@ -269,7 +264,7 @@ var MachineCommands = []FlyCommand{
 			"metadata": {
 				Description: "Set of metadata in the form of NAME=VALUE pairs.",
 				Required:    false,
-				Type:        "array",
+				Type:        "hash",
 			},
 			"name": {
 				Description: "Name of the new machine. Will be generated if omitted.",
@@ -307,11 +302,6 @@ var MachineCommands = []FlyCommand{
 				Description: "Skip DNS registration for the new machine",
 				Required:    false,
 				Type:        "boolean",
-			},
-			"standby-for": {
-				Description: "For Machines without services, a comma separated list of Machine IDs to act as standby for.",
-				Required:    false,
-				Type:        "array",
 			},
 			"use-zstd": {
 				Description: "Use zstd compression for the image",
@@ -379,7 +369,13 @@ var MachineCommands = []FlyCommand{
 			}
 
 			if env, ok := args["env"]; ok {
-				cmdArgs = append(cmdArgs, "--env", env)
+				items, err := shlex.Split(env)
+				if err != nil {
+					return nil, fmt.Errorf("failed to parse env: %w", err)
+				}
+				for _, item := range items {
+					cmdArgs = append(cmdArgs, "--env", item)
+				}
 			}
 
 			if hostDedicationID, ok := args["host-dedication-id"]; ok {
@@ -391,7 +387,13 @@ var MachineCommands = []FlyCommand{
 			}
 
 			if metadata, ok := args["metadata"]; ok {
-				cmdArgs = append(cmdArgs, "--metadata", metadata)
+				items, err := shlex.Split(metadata)
+				if err != nil {
+					return nil, fmt.Errorf("failed to parse metadata: %w", err)
+				}
+				for _, item := range items {
+					cmdArgs = append(cmdArgs, "--metadata", item)
+				}
 			}
 
 			if name, ok := args["name"]; ok {
@@ -432,10 +434,6 @@ var MachineCommands = []FlyCommand{
 				}
 			}
 
-			if standbyFor, ok := args["standby-for"]; ok {
-				cmdArgs = append(cmdArgs, "--standby-for", standbyFor)
-			}
-
 			if useZstd, ok := args["use-zstd"]; ok {
 				value, err := strconv.ParseBool(useZstd)
 				if err != nil {
@@ -463,6 +461,12 @@ var MachineCommands = []FlyCommand{
 
 			if volume, ok := args["volume"]; ok {
 				cmdArgs = append(cmdArgs, "--volume", volume)
+			}
+
+			for _, name := range []string{"cache-disk-size", "cache-disk-path"} {
+				if value, ok := args[name]; ok {
+					cmdArgs = append(cmdArgs, "--"+name+"="+value)
+				}
 			}
 
 			return cmdArgs, nil
@@ -874,6 +878,8 @@ var MachineCommands = []FlyCommand{
 		ToolName:        "fly-machine-run",
 		ToolDescription: "Run a machine",
 		ToolArgs: map[string]FlyArg{
+			"cache-disk-size": {Description: "Cache disk size in MiB or a human-readable size (e.g. 512mb, 10gb). Set to 0 to disable. Changing the size discards the disk's contents.", Type: "string"},
+			"cache-disk-path": {Description: "Absolute path in the Machine at which to mount the cache disk.", Type: "string"},
 			// missing: build-depot, build-nixpacks, dockerfile, file-literal, file-local, file-secret,
 			// kernel-arg, machine-config, org, wg
 			"app": {
@@ -907,7 +913,7 @@ var MachineCommands = []FlyCommand{
 			"env": {
 				Description: "Set of environment variables in the form of NAME=VALUE pairs.",
 				Required:    false,
-				Type:        "array",
+				Type:        "hash",
 			},
 			"host-dedication-id": {
 				Description: "The dedication id of the reserved hosts for your organization (if any)",
@@ -927,7 +933,7 @@ var MachineCommands = []FlyCommand{
 			"metadata": {
 				Description: "Set of metadata in the form of NAME=VALUE pairs.",
 				Required:    false,
-				Type:        "array",
+				Type:        "hash",
 			},
 			"name": {
 				Description: "Name of the new machine. Will be generated if omitted.",
@@ -965,11 +971,6 @@ var MachineCommands = []FlyCommand{
 				Description: "Skip DNS registration for the new machine",
 				Required:    false,
 				Type:        "boolean",
-			},
-			"standby-for": {
-				Description: "For Machines without services, a comma separated list of Machine IDs to act as standby for.",
-				Required:    false,
-				Type:        "array",
 			},
 			"use-zstd": {
 				Description: "Use zstd compression for the image",
@@ -1048,7 +1049,13 @@ var MachineCommands = []FlyCommand{
 			}
 
 			if env, ok := args["env"]; ok {
-				cmdArgs = append(cmdArgs, "--env", env)
+				items, err := shlex.Split(env)
+				if err != nil {
+					return nil, fmt.Errorf("failed to parse env: %w", err)
+				}
+				for _, item := range items {
+					cmdArgs = append(cmdArgs, "--env", item)
+				}
 			}
 
 			if hostDedicationID, ok := args["host-dedication-id"]; ok {
@@ -1060,7 +1067,13 @@ var MachineCommands = []FlyCommand{
 			}
 
 			if metadata, ok := args["metadata"]; ok {
-				cmdArgs = append(cmdArgs, "--metadata", metadata)
+				items, err := shlex.Split(metadata)
+				if err != nil {
+					return nil, fmt.Errorf("failed to parse metadata: %w", err)
+				}
+				for _, item := range items {
+					cmdArgs = append(cmdArgs, "--metadata", item)
+				}
 			}
 
 			if name, ok := args["name"]; ok {
@@ -1101,10 +1114,6 @@ var MachineCommands = []FlyCommand{
 				}
 			}
 
-			if standbyFor, ok := args["standby-for"]; ok {
-				cmdArgs = append(cmdArgs, "--standby-for", standbyFor)
-			}
-
 			if useZstd, ok := args["use-zstd"]; ok {
 				value, err := strconv.ParseBool(useZstd)
 				if err != nil {
@@ -1136,6 +1145,12 @@ var MachineCommands = []FlyCommand{
 
 			if volume, ok := args["volume"]; ok {
 				cmdArgs = append(cmdArgs, "--volume", volume)
+			}
+
+			for _, name := range []string{"cache-disk-size", "cache-disk-path"} {
+				if value, ok := args[name]; ok {
+					cmdArgs = append(cmdArgs, "--"+name+"="+value)
+				}
 			}
 
 			return cmdArgs, nil
@@ -1361,6 +1376,8 @@ var MachineCommands = []FlyCommand{
 		ToolName:        "fly-machine-update",
 		ToolDescription: "Update a machine",
 		ToolArgs: map[string]FlyArg{
+			"cache-disk-size": {Description: "Cache disk size in MiB or a human-readable size (e.g. 512mb, 10gb). Set to 0 to disable. Changing the size discards the disk's contents.", Type: "string"},
+			"cache-disk-path": {Description: "Absolute path in the Machine at which to mount the cache disk.", Type: "string"},
 			// missing: build-depot, build-nixpacks, container, dockerfile, file-literal, file-local, file-secret,
 			// kernel-arg, machine-config
 			"app": {
@@ -1377,14 +1394,12 @@ var MachineCommands = []FlyCommand{
 				Description: "Automatically start a stopped Machine when a network request is received",
 				Required:    false,
 				Type:        "boolean",
-				Default:     "true",
 			},
 			"autostop": {
 				Description: "Automatically stop a Machine when there are no network requests for it",
 				Required:    false,
 				Type:        "enum",
 				Enum:        []string{"off", "stop", "suspend"},
-				Default:     "off",
 			},
 			"command": {
 				Description: "Command to run on the machine",
@@ -1399,7 +1414,7 @@ var MachineCommands = []FlyCommand{
 			"env": {
 				Description: "Set of environment variables in the form of NAME=VALUE pairs.",
 				Required:    false,
-				Type:        "array",
+				Type:        "hash",
 			},
 			"host-dedication-id": {
 				Description: "The dedication id of the reserved hosts for your organization (if any)",
@@ -1414,7 +1429,7 @@ var MachineCommands = []FlyCommand{
 			"metadata": {
 				Description: "Set of metadata in the form of NAME=VALUE pairs.",
 				Required:    false,
-				Type:        "array",
+				Type:        "hash",
 			},
 			"port": {
 				Description: "The external ports and handlers for services, in the format: port[:machinePort][/protocol[:handler[:handler...]]])",
@@ -1435,16 +1450,6 @@ var MachineCommands = []FlyCommand{
 			},
 			"skip-dns-registration": {
 				Description: "Skip DNS registration for the new machine",
-				Required:    false,
-				Type:        "boolean",
-			},
-			"standby-for": {
-				Description: "For Machines without services, a comma separated list of Machine IDs to act as standby for.",
-				Required:    false,
-				Type:        "array",
-			},
-			"use-zstd": {
-				Description: "Use zstd compression for the image",
 				Required:    false,
 				Type:        "boolean",
 			},
@@ -1477,7 +1482,7 @@ var MachineCommands = []FlyCommand{
 		},
 
 		Builder: func(args map[string]string) ([]string, error) {
-			cmdArgs := []string{"machine", "create"}
+			cmdArgs := []string{"machine", "update"}
 
 			if id, ok := args["id"]; ok {
 				cmdArgs = append(cmdArgs, id)
@@ -1499,13 +1504,16 @@ var MachineCommands = []FlyCommand{
 				value, err := strconv.ParseBool(autostart)
 				if err != nil {
 					return nil, fmt.Errorf("invalid value for autostart: %v", err)
-				} else if value {
-					cmdArgs = append(cmdArgs, "--autostart")
 				}
+				cmdArgs = append(cmdArgs, "--autostart="+strconv.FormatBool(value))
 			}
 
 			if autostop, ok := args["autostop"]; ok {
-				cmdArgs = append(cmdArgs, "--autostop", autostop)
+				cmdArgs = append(cmdArgs, "--autostop="+autostop)
+			}
+
+			if command, ok := args["command"]; ok {
+				cmdArgs = append(cmdArgs, "--command", command)
 			}
 
 			if entrypoint, ok := args["entrypoint"]; ok {
@@ -1513,7 +1521,13 @@ var MachineCommands = []FlyCommand{
 			}
 
 			if env, ok := args["env"]; ok {
-				cmdArgs = append(cmdArgs, "--env", env)
+				items, err := shlex.Split(env)
+				if err != nil {
+					return nil, fmt.Errorf("failed to parse env: %w", err)
+				}
+				for _, item := range items {
+					cmdArgs = append(cmdArgs, "--env", item)
+				}
 			}
 
 			if hostDedicationID, ok := args["host-dedication-id"]; ok {
@@ -1521,7 +1535,13 @@ var MachineCommands = []FlyCommand{
 			}
 
 			if metadata, ok := args["metadata"]; ok {
-				cmdArgs = append(cmdArgs, "--metadata", metadata)
+				items, err := shlex.Split(metadata)
+				if err != nil {
+					return nil, fmt.Errorf("failed to parse metadata: %w", err)
+				}
+				for _, item := range items {
+					cmdArgs = append(cmdArgs, "--metadata", item)
+				}
 			}
 
 			if port, ok := args["port"]; ok {
@@ -1530,15 +1550,6 @@ var MachineCommands = []FlyCommand{
 
 			if restart, ok := args["restart"]; ok {
 				cmdArgs = append(cmdArgs, "--restart", restart)
-			}
-
-			if rm, ok := args["rm"]; ok {
-				value, err := strconv.ParseBool(rm)
-				if err != nil {
-					return nil, fmt.Errorf("invalid value for rm: %v", err)
-				} else if value {
-					cmdArgs = append(cmdArgs, "--rm")
-				}
 			}
 
 			if schedule, ok := args["schedule"]; ok {
@@ -1551,19 +1562,6 @@ var MachineCommands = []FlyCommand{
 					return nil, fmt.Errorf("invalid value for skip-dns-registration: %v", err)
 				} else if value {
 					cmdArgs = append(cmdArgs, "--skip-dns-registration")
-				}
-			}
-
-			if standbyFor, ok := args["standby-for"]; ok {
-				cmdArgs = append(cmdArgs, "--standby-for", standbyFor)
-			}
-
-			if useZstd, ok := args["use-zstd"]; ok {
-				value, err := strconv.ParseBool(useZstd)
-				if err != nil {
-					return nil, fmt.Errorf("invalid value for use-zstd: %v", err)
-				} else if value {
-					cmdArgs = append(cmdArgs, "--use-zstd")
 				}
 			}
 
@@ -1586,6 +1584,14 @@ var MachineCommands = []FlyCommand{
 			if waitTimeout, ok := args["wait-timeout"]; ok {
 				cmdArgs = append(cmdArgs, "--wait-timeout", waitTimeout)
 			}
+
+			for _, name := range []string{"cache-disk-size", "cache-disk-path"} {
+				if value, ok := args[name]; ok {
+					cmdArgs = append(cmdArgs, "--"+name+"="+value)
+				}
+			}
+
+			cmdArgs = append(cmdArgs, "--yes")
 
 			return cmdArgs, nil
 		},
