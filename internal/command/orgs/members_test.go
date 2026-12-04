@@ -41,7 +41,7 @@ func TestInviteAndRemoveReturnErrors(t *testing.T) {
 		}{
 			{"unknown org", []string{"typo", "bob@example.com"}, func(t *testing.T, err error) { require.ErrorIs(t, err, errOrgLookup) }},
 			{"no org", nil, func(t *testing.T, err error) { require.True(t, prompt.IsNonInteractive(err), "got %v", err) }},
-			{"lone email", []string{"bob@example.com"}, func(t *testing.T, err error) { require.True(t, prompt.IsNonInteractive(err), "got %v", err) }},
+			{"lone email with no admin orgs listed", []string{"bob@example.com"}, func(t *testing.T, err error) { require.True(t, prompt.IsNonInteractive(err), "got %v", err) }},
 			{"no email", []string{"acme"}, func(t *testing.T, err error) { require.True(t, prompt.IsNonInteractive(err), "got %v", err) }},
 		} {
 			t.Run(sub.name+" "+tc.name, func(t *testing.T) {
@@ -388,11 +388,11 @@ func TestSelectOrgSlugNoAdminOrgs(t *testing.T) {
 	})
 
 	_, err := selectOrgSlug(ctx, slugBeforeEmailHint, AdminOnly)
-	require.ErrorContains(t, err, "you don't administer any organizations")
+	require.EqualError(t, err, "found no organizations you administer to pick from: pass its slug before the email, or set FLY_ORG")
 }
 
-// Without a terminal, the error stays typed as non-interactive and says why
-// there's no slug to pass.
+// Without a terminal, the error stays typed as non-interactive and keeps the
+// hint, since an empty list doesn't prove a slug wouldn't work.
 func TestSelectOrgSlugNoAdminOrgsNonInteractive(t *testing.T) {
 	io, _, _, _ := iostreams.Test()
 	ctx := iostreams.NewContext(t.Context(), io)
@@ -404,5 +404,5 @@ func TestSelectOrgSlugNoAdminOrgsNonInteractive(t *testing.T) {
 
 	_, err := selectOrgSlug(ctx, slugBeforeEmailHint, AdminOnly)
 	require.True(t, prompt.IsNonInteractive(err))
-	require.EqualError(t, err, "an organization is required when not running interactively: you don't administer any organizations; ask an admin of the organization to run this command")
+	require.EqualError(t, err, "an organization is required when not running interactively: pass its slug before the email, or set FLY_ORG")
 }

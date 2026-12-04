@@ -176,6 +176,19 @@ func sameOrg(ctx context.Context, slug, envOrg string) (*uiex.Organization, bool
 // maxOrgsInHint caps how many organization slugs orgRequiredError lists.
 const maxOrgsInHint = 10
 
+// orgHint returns how, or the default hint for naming an organization when how
+// is empty.
+func orgHint(ctx context.Context, how string) string {
+	if how != "" {
+		return how
+	}
+	if flag.FromContext(ctx).Lookup(flagnames.Org) != nil {
+		return "pass its slug with --org or set FLY_ORG"
+	}
+
+	return "pass its slug as an argument"
+}
+
 // slugBeforeEmailHint tells non-interactive callers of `[slug] [email]`
 // commands where the slug goes.
 const slugBeforeEmailHint = "pass its slug before the email, or set FLY_ORG"
@@ -185,12 +198,7 @@ const slugBeforeEmailHint = "pass its slug before the email, or set FLY_ORG"
 // with the right one instead of guessing what "slug" means. how overrides the
 // default hint; pass "" to keep it.
 func orgRequiredError(ctx context.Context, orgs []uiex.Organization, how string) error {
-	if how == "" {
-		how = "pass its slug as an argument"
-		if flag.FromContext(ctx).Lookup(flagnames.Org) != nil {
-			how = "pass its slug with --org or set FLY_ORG"
-		}
-	}
+	how = orgHint(ctx, how)
 
 	var yours string
 	if len(orgs) > 0 {
@@ -232,15 +240,11 @@ func selectOrgSlug(ctx context.Context, how string, filters ...Filter) (slug str
 
 		return
 	}
-	if len(orgs) == 0 && adminOnly {
-		// An empty picker fails with a confusing prompt error, and a hint
-		// to pass a slug doesn't help when there's none to pass.
-		const noAdminOrgs = "you don't administer any organizations; ask an admin of the organization to run this command"
-		if iostreams.FromContext(ctx).IsInteractive() {
-			err = errors.New(noAdminOrgs)
-		} else {
-			err = orgRequiredError(ctx, nil, noAdminOrgs)
-		}
+	if len(orgs) == 0 && adminOnly && iostreams.FromContext(ctx).IsInteractive() {
+		// An empty picker fails with a confusing prompt error. The list can
+		// be empty for some tokens even when a slug would work, so keep the
+		// hint. Without a terminal, orgRequiredError below already gives it.
+		err = errors.New("found no organizations you administer to pick from: " + orgHint(ctx, how))
 
 		return
 	}
