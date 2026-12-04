@@ -20,6 +20,14 @@ import (
 // - sourceInfo remote dockerfile vs local
 // END
 
+// runIsolatedLaunchTestInParallel is only for tests whose apps and resources
+// are test-local. Builder-backed tests stay serial; scripts/preflight.sh also
+// caps this shard's live Machine and volume fanout.
+func runIsolatedLaunchTestInParallel(t *testing.T) {
+	t.Helper()
+	t.Parallel()
+}
+
 // Launch a new app using `fly launch`
 //
 // - Create a V2 app
@@ -28,6 +36,8 @@ import (
 // - Internal port is set in first call and not replaced unless --internal-port is passed again
 // - Primary region found in imported fly.toml must be reused if set and no --region is passed
 func TestFlyLaunchV2(t *testing.T) {
+	runIsolatedLaunchTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	// No need to run this on alternate sizes as it only tests the generated config.
 	if f.VMSize != "" {
@@ -61,6 +71,8 @@ func TestFlyLaunchV2(t *testing.T) {
 
 // Launch a new app without passing --region, exercising default region selection.
 func TestFlyLaunchDefaultRegion(t *testing.T) {
+	runIsolatedLaunchTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	if f.VMSize != "" {
 		t.Skip()
@@ -79,6 +91,8 @@ func TestFlyLaunchDefaultRegion(t *testing.T) {
 
 // Run fly launch from a template Fly App directory (fly.toml without app name)
 func TestFlyLaunchWithTOML(t *testing.T) {
+	runIsolatedLaunchTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	// Should be safe to skip for additional sizes since it doesn't test deployment.
 	if f.VMSize != "" {
@@ -116,6 +130,8 @@ func TestFlyLaunchWithTOML(t *testing.T) {
 
 // Trying to import an invalid fly.toml should fail before creating the app
 func TestFlyLaunchWithInvalidTOML(t *testing.T) {
+	runIsolatedLaunchTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	appName := f.CreateRandomAppName()
 
@@ -133,6 +149,8 @@ app = "foo"
 
 // test --generate-name, --name and reuse imported name
 func TestFlyLaunchReuseName(t *testing.T) {
+	runIsolatedLaunchTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 
 	// V2 app forced as V1
@@ -164,6 +182,8 @@ primary_region = "%s"
 
 // test volumes are created on first launch
 func TestFlyLaunchWithVolumes(t *testing.T) {
+	runIsolatedLaunchTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	appName := f.CreateRandomAppName()
 
@@ -192,6 +212,8 @@ func TestFlyLaunchWithVolumes(t *testing.T) {
 
 // test --vm-size sets the machine guest on first deploy
 func TestFlyLaunchWithSize(t *testing.T) {
+	runIsolatedLaunchTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	if f.VMSize != "" {
 		t.Skip()
@@ -209,6 +231,8 @@ func TestFlyLaunchWithSize(t *testing.T) {
 
 // test default HA setup
 func TestFlyLaunchHA(t *testing.T) {
+	runIsolatedLaunchTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	appName := f.CreateRandomAppName()
 
@@ -261,6 +285,8 @@ func TestFlyLaunchHA(t *testing.T) {
 
 // test first deploy with single mount for multiple processes
 func TestFlyLaunchSingleMount(t *testing.T) {
+	runIsolatedLaunchTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	appName := f.CreateRandomAppName()
 

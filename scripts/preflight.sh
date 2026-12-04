@@ -83,6 +83,9 @@ if [[ -n "$group" ]]; then
             ;;
         launch)
             test_pattern="^Test(FlyLaunch|Launch)"
+            # App-isolated launch tests run after the two serial builder tests.
+            # Bound the live Machine and volume fanout within this shard.
+            test_parallel=3
             ;;
         scale)
             test_pattern="^TestFlyScale"
