@@ -11,6 +11,7 @@ import (
 	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flag/flagnames"
 	"github.com/superfly/flyctl/internal/render"
 	"github.com/superfly/flyctl/iostreams"
 	"github.com/superfly/macaroon"
@@ -36,7 +37,7 @@ flags. The token comes from ` + "`SPRITE_TOKEN`" + `, or else ` + "`--access-tok
 ids there; like a Fly.io token's caveats, the narrower copy is revoked with
 the original. It is printed bare, as "fm2_...", with what it allows on
 stderr, or with ` + "`--json`" + ` as its token and caveats. With ` + "`--json`" + `, a
-Fly.io token is printed as {"token": "..."}.
+Fly.io token is printed as {"token": "..."}; FLY_JSON alone leaves it bare.
 ` + spritesNarrowingHelp
 		usage = "attenuate"
 	)
@@ -89,16 +90,20 @@ func runAttenuate(ctx context.Context) error {
 		}
 	}
 
-	if !config.FromContext(ctx).JSONOutput {
-		return encodeAndPrintToken(macs, nil, nil, disToks)
-	}
-
 	token, err := encodeToken(macs, nil, nil, disToks)
 	if err != nil {
 		return err
 	}
 
-	return render.JSON(iostreams.FromContext(ctx).Out, struct {
+	// Only an explicit --json: FLY_JSON set for other commands has always
+	// left a Fly.io token printed bare, and scripts read it that way.
+	out := iostreams.FromContext(ctx).Out
+	if !flag.IsSpecified(ctx, flagnames.JSONOutput) {
+		fmt.Fprintln(out, token)
+		return nil
+	}
+
+	return render.JSON(out, struct {
 		Token string `json:"token"`
 	}{token})
 }
@@ -160,20 +165,9 @@ func getCaveats(ctx context.Context) (*macaroon.CaveatSet, error) {
 	return cavs, nil
 }
 
-// don't pass duplicates in macs/macToks and diss/disToks
-func encodeAndPrintToken(macs []*macaroon.Macaroon, macToks [][]byte, diss []*macaroon.Macaroon, disToks [][]byte) error {
-	token, err := encodeToken(macs, macToks, diss, disToks)
-	if err != nil {
-		return err
-	}
-
-	fmt.Println(token)
-
-	return nil
-}
-
 // encodeToken encodes the macaroons and discharges as one token, in the
-// Authorization header form.
+// Authorization header form. Don't pass duplicates in macs/macToks and
+// diss/disToks.
 func encodeToken(macs []*macaroon.Macaroon, macToks [][]byte, diss []*macaroon.Macaroon, disToks [][]byte) (string, error) {
 	for _, m := range macs {
 		mt, err := m.Encode()

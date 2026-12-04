@@ -28,7 +28,7 @@ func writeCaveats(t *testing.T) string {
 // With --json, a Fly.io token comes out as {"token": ...}, like a Sprites
 // token does, so scripts can read either the same way.
 func TestAttenuateFlyTokenJSON(t *testing.T) {
-	res := runTokenCommand(t, newAttenuate(), runAttenuate, true, permissionToken(t), "--file", writeCaveats(t))
+	res := runTokenCommand(t, newAttenuate(), runAttenuate, true, permissionToken(t), "--json", "--file", writeCaveats(t))
 	require.NoError(t, res.err)
 
 	var got struct {
@@ -40,4 +40,12 @@ func TestAttenuateFlyTokenJSON(t *testing.T) {
 	perms := decodePermission(t, got.Token)
 	require.Len(t, perms, 1)
 	require.Len(t, perms[0].UnsafeCaveats.Caveats, 2)
+}
+
+// FLY_JSON without --json leaves a Fly.io token bare, as it always has, so
+// scripts that export FLY_JSON for other commands keep working.
+func TestAttenuateFlyTokenBareWithFlyJSON(t *testing.T) {
+	res := runTokenCommand(t, newAttenuate(), runAttenuate, true, permissionToken(t), "--file", writeCaveats(t))
+	require.NoError(t, res.err)
+	require.True(t, strings.HasPrefix(res.out, "FlyV1 fm2_"), res.out)
 }
