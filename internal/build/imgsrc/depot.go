@@ -10,10 +10,10 @@ import (
 	"path/filepath"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	depotbuild "github.com/depot/depot-go/build"
-	depotmachine "github.com/depot/depot-go/machine"
 	"github.com/moby/buildkit/client"
 	"github.com/moby/buildkit/session/secrets/secretsprovider"
 	"github.com/moby/buildkit/util/grpcerrors"
@@ -37,6 +37,8 @@ import (
 )
 
 var _ imageBuilder = (*DepotBuilder)(nil)
+
+const depotProvisionTimeout = 5 * time.Minute
 
 type depotBuilderScope int
 
@@ -111,7 +113,7 @@ func (d *DepotBuilder) Run(ctx context.Context, _ *dockerClientFactory, streams 
 
 	build.ImageBuildStart()
 
-	image, err := depotBuild(ctx, streams, opts, dockerfile, build, d.Scope)
+	image, err := depotBuild(ctx, streams, opts, dockerfile, build, d.Scope, depotProvisionTimeout)
 	if err != nil {
 		metrics.SendNoData(ctx, "remote_builder_failure")
 		build.ImageBuildFinish()
@@ -130,19 +132,19 @@ func (d *DepotBuilder) Run(ctx context.Context, _ *dockerClientFactory, streams 
 	return image, "", nil
 }
 
-func depotBuild(ctx context.Context, streams *iostreams.IOStreams, opts ImageOptions, dockerfilePath string, buildState *build, scope depotBuilderScope) (*DeploymentImage, error) {
-	image, disconnected, err := depotBuildAttempt(ctx, streams, opts, dockerfilePath, buildState, scope)
-	if !disconnected || contextEnded(ctx) {
+func depotBuild(ctx context.Context, streams *iostreams.IOStreams, opts ImageOptions, dockerfilePath string, buildState *build, scope depotBuilderScope, provisionTimeout time.Duration) (*DeploymentImage, error) {
+	image, retryable, err := depotBuildAttempt(ctx, streams, opts, dockerfilePath, buildState, scope, provisionTimeout)
+	if !retryable || contextEnded(ctx) {
 		return image, err
 	}
 
-	fmt.Fprintln(streams.ErrOut, "Lost the connection to the Depot builder. Retrying the image build once...")
-	image, _, err = depotBuildAttempt(ctx, streams, opts, dockerfilePath, buildState, scope)
+	fmt.Fprintln(streams.ErrOut, "Retrying the image build once with a fresh Depot build...")
+	image, _, err = depotBuildAttempt(ctx, streams, opts, dockerfilePath, buildState, scope, provisionTimeout)
 
 	return image, err
 }
 
-func depotBuildAttempt(ctx context.Context, streams *iostreams.IOStreams, opts ImageOptions, dockerfilePath string, buildState *build, scope depotBuilderScope) (image *DeploymentImage, disconnected bool, retErr error) {
+func depotBuildAttempt(ctx context.Context, streams *iostreams.IOStreams, opts ImageOptions, dockerfilePath string, buildState *build, scope depotBuilderScope, provisionTimeout time.Duration) (image *DeploymentImage, retryable bool, retErr error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "depot_build", trace.WithAttributes(opts.ToSpanAttributes()...))
 	defer func() {
 		if retErr != nil {
@@ -165,9 +167,8 @@ func depotBuildAttempt(ctx context.Context, streams *iostreams.IOStreams, opts I
 		}
 	}
 
-	// Building a container image may take multiple minutes.
-	// So we can only have the provisoning part in this context.
-	provisionCtx, cancel := context.WithTimeoutCause(ctx, 5*time.Minute, fmt.Errorf("provisioning Depot builder: %w", context.DeadlineExceeded))
+	// The provisioning deadline covers setup. The image build uses the parent context.
+	provisionCtx, cancel := context.WithTimeoutCause(ctx, provisionTimeout, fmt.Errorf("provisioning Depot builder: %w", context.DeadlineExceeded))
 	defer cancel()
 
 	// The SDK captures the context for Finish when it opens the build record.
@@ -175,26 +176,28 @@ func depotBuildAttempt(ctx context.Context, streams *iostreams.IOStreams, opts I
 	finishCtx, cancelFinish := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancelFinish()
 	buildkit, build, buildErr := initBuilder(provisionCtx, finishCtx, buildState, opts.AppName, streams, scope)
+	if build != nil {
+		defer func() {
+			timer := time.AfterFunc(10*time.Second, cancelFinish)
+			defer timer.Stop()
+			build.Finish(buildErr)
+		}()
+	}
 	if buildErr != nil {
 		tracing.RecordCancellation(provisionCtx, span)
-		return nil, false, buildErr
+		return nil, true, buildErr
 	}
-	defer func() {
-		buildkit.Release()
-		timer := time.AfterFunc(10*time.Second, cancelFinish)
-		defer timer.Stop()
-		build.Finish(buildErr)
-	}()
+	defer buildkit.release()
 
-	recordDepotAcquisition(buildState.BuilderMeta, buildkit.ServerName)
+	recordDepotAcquisition(buildState.BuilderMeta, buildkit.machine.ServerName)
 
 	span.AddEvent("connecting to buildkit")
 	var buildkitClient *client.Client
 	var hostname string
-	buildkitClient, hostname, buildErr = connectDepotSDK(provisionCtx, buildkit, buildState.BuilderMeta)
+	buildkitClient, hostname, buildErr = connectDepotSDK(provisionCtx, buildkit.buildkitClient, buildState.BuilderMeta)
 	if buildErr != nil {
 		tracing.RecordCancellation(provisionCtx, span)
-		return nil, false, errors.Wrap(buildErr, "connecting to Depot builder")
+		return nil, true, errors.Wrap(buildErr, "connecting to Depot builder")
 	}
 
 	streams.StopProgressIndicator()
@@ -204,16 +207,11 @@ func depotBuildAttempt(ctx context.Context, streams *iostreams.IOStreams, opts I
 	tb.Done(link)
 
 	buildState.BuildAndPushStart()
-	res, buildErr := buildImage(ctx, buildkitClient, opts, dockerfilePath)
+	res, buildErr := buildDepotImage(ctx, buildkitClient, opts, dockerfilePath)
 	if buildErr != nil {
 		buildState.BuildAndPushFinish()
 
-		// A retired worker closes the active BuildKit connection. Match the
-		// transport status so an EOF reported by a build step is left alone.
-		st, ok := grpcerrors.AsGRPCStatus(buildErr)
-		disconnected := ok && st.Code() == codes.Unavailable && st.Message() == "error reading from server: EOF"
-
-		return nil, disconnected, buildErr
+		return nil, isDepotConnectionLoss(buildErr), buildErr
 	}
 	buildState.BuildAndPushFinish()
 
@@ -223,6 +221,16 @@ func depotBuildAttempt(ctx context.Context, streams *iostreams.IOStreams, opts I
 	image, err := newDeploymentImage(ctx, buildkitClient, res, opts.Tag, hostname)
 
 	return image, false, err
+}
+
+func isDepotConnectionLoss(err error) bool {
+	st, ok := grpcerrors.AsGRPCStatus(err)
+	if !ok {
+		return false
+	}
+
+	return st.Code() == codes.Unavailable && st.Message() == "error reading from server: EOF" ||
+		st.Code() == codes.Canceled && strings.HasSuffix(st.Message(), ": Canceled: grpc: the client connection is closing")
 }
 
 var depotMachineID = regexp.MustCompile(`^[0-9a-f]{14}$`)
@@ -235,10 +243,9 @@ func recordDepotAcquisition(meta *uiex.BuilderMeta, serverName string) {
 	}
 }
 
-// initBuilder returns a Depot machine to build a container image.
-// Note that the caller is responsible for passing a context with a resonable timeout.
-// Otherwise, the function cloud block indefinitely.
-func initBuilder(ctx, finishCtx context.Context, buildState *build, appName string, streams *iostreams.IOStreams, builderScope depotBuilderScope) (m *depotmachine.Machine, b *depotbuild.Build, retErr error) {
+// initBuilder acquires a Depot machine using a new build record.
+// The caller must finish the build record even if acquiring the machine fails.
+func initBuilder(ctx, finishCtx context.Context, buildState *build, appName string, streams *iostreams.IOStreams, builderScope depotBuilderScope) (m *depotWorker, b *depotbuild.Build, retErr error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "init_depot_build")
 	buildState.BuilderMeta.DepotConnectionStage = "ensure_builder"
 
@@ -276,38 +283,44 @@ func initBuilder(ctx, finishCtx context.Context, buildState *build, appName stri
 	span.AddEvent("Acquiring Depot machine")
 	buildState.BuilderMeta.DepotConnectionStage = "acquire"
 
-	machine, err := depotmachine.Acquire(ctx, build.ID, build.Token, "amd64")
-	if err != nil {
-		return nil, nil, err
-	}
+	machine, err := acquireDepotWorker(ctx, build.ID, build.Token)
 
-	return machine, &build, nil
+	return machine, &build, err
 }
 
 func buildImage(ctx context.Context, buildkitClient *client.Client, opts ImageOptions, dockerfilePath string) (*client.SolveResponse, error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "depot_build_image", trace.WithAttributes(opts.ToSpanAttributes()...))
 	defer span.End()
+	res, err := buildImageOnce(ctx, buildkitClient, opts, dockerfilePath, opts.Compression, opts.Publish)
+	if err != nil {
+		tracing.RecordErrorEvent(ctx, span, err)
+	}
 
+	return res, err
+}
+
+func buildDepotImage(ctx context.Context, buildkitClient *client.Client, opts ImageOptions, dockerfilePath string) (*client.SolveResponse, error) {
+	ctx, span := tracing.GetTracer().Start(ctx, "depot_build_image", trace.WithAttributes(opts.ToSpanAttributes()...))
+	defer span.End()
+	res, retried, err := solveImageWithCompressionFallback(ctx, opts, func(compression string, publish bool) (*client.SolveResponse, error) {
+		return buildImageOnce(ctx, buildkitClient, opts, dockerfilePath, compression, publish)
+	})
+	if retried {
+		span.AddEvent("retried after decoding compression blobs")
+	}
+	if err != nil {
+		tracing.RecordErrorEvent(ctx, span, err)
+	}
+
+	return res, err
+}
+
+func buildImageOnce(ctx context.Context, buildkitClient *client.Client, opts ImageOptions, dockerfilePath, compression string, publish bool) (*client.SolveResponse, error) {
 	var (
 		res *client.SolveResponse
 		err error
 	)
-
-	exportEntry := client.ExportEntry{
-		Type: "image",
-		Attrs: map[string]string{
-			"name":           opts.Tag,
-			"oci-mediatypes": "true",
-		},
-	}
-
-	if opts.Publish {
-		exportEntry.Attrs["push"] = "true"
-	}
-
-	exportEntry.Attrs["compression"] = opts.Compression
-	exportEntry.Attrs["compression-level"] = strconv.Itoa(opts.CompressionLevel)
-	exportEntry.Attrs["force-compression"] = "true"
+	exportEntry := imageExportEntry(opts, compression, publish)
 
 	dockerfileDir, err := fsutil.NewFS(filepath.Dir(dockerfilePath))
 	if err != nil {
@@ -365,12 +378,56 @@ func buildImage(ctx context.Context, buildkitClient *client.Client, opts ImageOp
 	eg.Go(newDisplay(ch))
 
 	if err := eg.Wait(); err != nil {
-		tracing.RecordErrorEvent(ctx, span, err)
-
 		return nil, err
 	}
 
 	return res, nil
+}
+
+func imageExportEntry(opts ImageOptions, compression string, publish bool) client.ExportEntry {
+	exportEntry := client.ExportEntry{
+		Type: "image",
+		Attrs: map[string]string{
+			"name":           opts.Tag,
+			"oci-mediatypes": "true",
+		},
+	}
+
+	if publish {
+		exportEntry.Attrs["push"] = "true"
+	}
+
+	exportEntry.Attrs["compression"] = compression
+	exportEntry.Attrs["compression-level"] = strconv.Itoa(opts.CompressionLevel)
+	exportEntry.Attrs["force-compression"] = "true"
+
+	return exportEntry
+}
+
+func solveImageWithCompressionFallback(ctx context.Context, opts ImageOptions, solve func(string, bool) (*client.SolveResponse, error)) (*client.SolveResponse, bool, error) {
+	res, err := solve(opts.Compression, opts.Publish)
+	// Recovery requires three solves. Replaying uncached build steps could change
+	// their output or repeat external side effects, so preserve --no-cache semantics.
+	if err == nil || opts.NoCache || opts.Compression != "zstd" || !isMissingCompressionBlob(err, opts.Compression) || ctx.Err() != nil {
+		return res, false, err
+	}
+
+	// Decode the layers without pushing, then retry the requested zstd export.
+	if _, err := solve("uncompressed", false); err != nil {
+		return nil, true, err
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, true, err
+	}
+	res, err = solve(opts.Compression, opts.Publish)
+
+	return res, true, err
+}
+
+func isMissingCompressionBlob(err error, compression string) bool {
+	st, ok := grpcerrors.AsGRPCStatus(err)
+
+	return ok && st.Code() == codes.Unknown && st.Message() == fmt.Sprintf("failed to get compression blob %q: not found", compression)
 }
 
 func newDeploymentImage(ctx context.Context, c *client.Client, res *client.SolveResponse, tag, builderHostname string) (*DeploymentImage, error) {

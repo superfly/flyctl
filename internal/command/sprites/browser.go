@@ -146,7 +146,7 @@ func isPortList(s string) bool {
 // a file path or a custom scheme, could run a local program or open a local
 // file, so it is refused.
 func (m *browserMonitor) request(raw string) {
-	shown := printable(raw)
+	shown := printableURL(raw)
 
 	u, err := url.Parse(raw)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || shown != raw {
@@ -163,9 +163,9 @@ func (m *browserMonitor) request(raw string) {
 	}()
 }
 
-// printable drops control characters, so a URL can be shown without
+// printableURL drops control characters, so a URL can be shown without
 // affecting the terminal.
-func printable(s string) string {
+func printableURL(s string) string {
 	return strings.Map(func(r rune) rune {
 		if r < 0x20 || r == 0x7f || (r >= 0x80 && r < 0xa0) {
 			return -1

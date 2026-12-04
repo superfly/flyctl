@@ -169,7 +169,6 @@ func runCodeLogin(t *testing.T, dir, apiURL string, timeout time.Duration) (err 
 	defer cancel()
 	ctx = config.NewContext(ctx, &config.Config{APIBaseURL: apiURL, Tokens: new(tokens.Tokens)})
 	ctx = state.WithConfigDirectory(ctx, dir)
-	ctx = state.WithHostname(ctx, "test-host")
 	ctx = iostreams.NewContext(ctx, streams)
 	ctx = logger.NewContext(ctx, logger.New(errOut, logger.Info, false))
 

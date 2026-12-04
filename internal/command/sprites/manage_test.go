@@ -22,7 +22,7 @@ func TestCommandTree(t *testing.T) {
 	root := New()
 
 	want := []string{
-		"network-policy",
+		"network-policy", "connectors",
 		"api", "attach", "checkpoint", "config", "console", "create", "destroy", "exec",
 		"keep-awake", "start", "stop", "suspend",
 		"file", "info", "list", "proxy", "restore", "sessions", "url", "use",
@@ -95,6 +95,7 @@ func TestCommandTree(t *testing.T) {
 	assert.ElementsMatch(t, []string{"update"}, subcommands("url"))
 	assert.ElementsMatch(t, []string{"list", "get", "create", "update", "pause", "resume", "run", "delete"}, subcommands("automations"))
 	assert.ElementsMatch(t, []string{"list", "get", "create", "update", "delete"}, subcommands("grants"))
+	assert.ElementsMatch(t, []string{"list", "find"}, subcommands("connectors"))
 }
 
 func TestRequireSessionSkipsLoginWithEnvToken(t *testing.T) {

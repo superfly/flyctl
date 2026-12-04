@@ -20,6 +20,7 @@ import (
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/filemu"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/sentry"
 	"github.com/superfly/flyctl/internal/state"
 	"github.com/superfly/flyctl/wg"
 )
@@ -49,6 +50,11 @@ path as the argument; you don't normally pass one yourself.
 }
 
 func run(ctx context.Context) error {
+	// The background agent outlives the command that started it and serves
+	// later commands from anyone, so the agent, CI and prompt state of the
+	// command that started it would mislabel its errors.
+	sentry.SetRunTags(daemonRunTags)
+
 	logPath := flag.FirstArg(ctx)
 	logger, closeLogger, err := setupLogger(logPath)
 	if err != nil {
@@ -179,4 +185,9 @@ func lock(ctx context.Context, logger *log.Logger) (unlock filemu.UnlockFunc, er
 	}
 
 	return
+}
+
+// daemonRunTags are the Sentry run tags for the agent; see run.
+func daemonRunTags() map[string]string {
+	return map[string]string{"operator": "daemon"}
 }

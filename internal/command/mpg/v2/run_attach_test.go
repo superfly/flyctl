@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/spf13/pflag"
@@ -491,6 +493,10 @@ func TestCreateUserPublicFirst(t *testing.T) {
 			wantUser:   mpgv2.User{Name: "newuser", Role: "reader"},
 		},
 		{
+			name:    "success without a name is an error",
+			wantErr: "the API reported success for cluster mpg-123 but returned no user; the user may have been created anyway",
+		},
+		{
 			name:      "propagates non-404 public error without fallback",
 			publicErr: errors.New("conflict: user already exists"),
 			wantErr:   "conflict: user already exists",
@@ -608,4 +614,31 @@ func TestCreateDatabasePublicFirst(t *testing.T) {
 			require.Equal(t, tt.wantLegacy, legacyCalls == 1)
 		})
 	}
+}
+
+// See TestRunUsersCreateIsNotRetried: attach creates users the same way.
+func TestCreateUserPublicFirstIsNotRetried(t *testing.T) {
+	hits := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer server.Close()
+	httpClient, err := fly.NewHTTPClient(nil, http.DefaultTransport)
+	require.NoError(t, err)
+
+	flapsClient := &mock.FlapsClient{CreateManagedPostgresUserFunc: func(ctx context.Context, _ string, _ flaps.CreateManagedPostgresUserRequest) (flaps.ManagedPostgresUser, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL, nil)
+		require.NoError(t, err)
+		res, err := httpClient.Do(req)
+		require.NoError(t, err)
+		res.Body.Close()
+
+		return flaps.ManagedPostgresUser{}, &flaps.FlapsError{OriginalError: errors.New("bad gateway"), ResponseStatusCode: res.StatusCode}
+	}}
+
+	_, err = createUserPublicFirst(context.Background(), flapsClient, &mock.MpgV2Client{}, "mpg-123", "newuser", "writer")
+	require.ErrorContains(t, err, "the API returned status 502 for cluster mpg-123")
+	require.ErrorContains(t, err, "fly mpg users list mpg-123")
+	require.Equal(t, 1, hits)
 }
