@@ -385,7 +385,7 @@ func selectMachine(ctx context.Context, app *flaps.App) (*fly.Machine, error) {
 		// A missing or stopped summary row cannot establish the live Machine state.
 		return nil, tracing.WithWorkflowErrorCode(listErr, tracing.WorkflowErrorSSHMachineList)
 	}
-	current, err := client.Get(ctx, app.Name, selectedMachine.ID)
+	current, err := getMachineAfterRateLimit(ctx, client, app.Name, selectedMachine.ID)
 	if err != nil {
 		return nil, tracing.WithWorkflowErrorCode(err, tracing.WorkflowErrorSSHMachineLookup)
 	}
@@ -396,6 +396,29 @@ func selectMachine(ctx context.Context, app *flaps.App) (*fly.Machine, error) {
 	}
 
 	return current, nil
+}
+
+func getMachineAfterRateLimit(ctx context.Context, client flapsutil.FlapsClient, appName, machineID string) (*fly.Machine, error) {
+	var current *fly.Machine
+	var err error
+	for attempt := range 3 {
+		current, err = client.Get(ctx, appName, machineID)
+		var apiErr *flaps.FlapsError
+		if err == nil || attempt == 2 || !errors.As(err, &apiErr) || apiErr.ResponseStatusCode != 429 {
+			return current, err
+		}
+
+		delay := time.Duration(1<<attempt) * 500 * time.Millisecond
+		timer := time.NewTimer(delay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, ctx.Err()
+		case <-timer.C:
+		}
+	}
+
+	return current, err
 }
 
 func selectListedMachine(ctx context.Context, app *flaps.App, machines []*fly.Machine) (*fly.Machine, error) {
