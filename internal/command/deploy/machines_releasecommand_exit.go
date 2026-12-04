@@ -25,7 +25,8 @@ func (md *machineDeployment) checkReleaseCommandStart(ctx context.Context, expec
 
 func (md *machineDeployment) finishReleaseCommandStart(ctx context.Context, expected *fly.Machine, startErr error) (bool, error) {
 	var refusal *flaps.FlapsError
-	if !errors.As(startErr, &refusal) || refusal.ResponseStatusCode != http.StatusConflict || refusal.Error() != "aborted: machine exited abruptly" {
+	if !errors.As(startErr, &refusal) || refusal.ResponseStatusCode != http.StatusConflict ||
+		(refusal.Error() != "aborted: machine exited abruptly" && refusal.Error() != "aborted: machine failed to start, currently stopped") {
 		return false, startErr
 	}
 	if err := md.verifyFastReleaseExit(ctx, expected); err != nil {
