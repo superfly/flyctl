@@ -164,6 +164,10 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 			return err
 		}
 	} else {
+		startTimedOut := errors.Is(err, errReleaseCommandStartTimedOut)
+		if startTimedOut {
+			err = nil
+		}
 		if err != nil {
 			fmt.Fprintf(md.io.ErrOut, "error starting %s_command machine: %v\n", commandType, err)
 
@@ -181,7 +185,11 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 		if err != nil {
 			return fmt.Errorf("error finding the %s_command machine %s exit event: %w", commandType, releaseCmdMachine.Machine().ID, err)
 		}
-		exitCode, err = lastExitEvent.Request.GetExitCode()
+		if startTimedOut {
+			exitCode, err = md.explicitReleaseExitCode(ctx, releaseCmdMachine.Machine(), lastExitEvent.ID)
+		} else {
+			exitCode, err = lastExitEvent.Request.GetExitCode()
+		}
 		if err != nil {
 			return fmt.Errorf("error get %s_command machine %s exit code: %w", commandType, releaseCmdMachine.Machine().ID, err)
 		}
