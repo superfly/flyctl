@@ -498,6 +498,13 @@ func (c *Config) computeToGuest(compute *Compute, existing *fly.MachineGuest) (*
 		guest.HostDedicationID = c.HostDedicationID
 	}
 
+	if compute.MachineGuest != nil {
+		err := copier.CopyWithOption(&guest, compute.MachineGuest, opts)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	if compute.Memory != "" {
 		mb, err := helpers.ParseSize(compute.Memory, units.RAMInBytes, units.MiB)
 		switch {
@@ -507,13 +514,6 @@ func (c *Config) computeToGuest(compute *Compute, existing *fly.MachineGuest) (*
 			return nil, fmt.Errorf("memory cannot be zero")
 		default:
 			guest.MemoryMB = mb
-		}
-	}
-
-	if compute.MachineGuest != nil {
-		err := copier.CopyWithOption(&guest, compute.MachineGuest, opts)
-		if err != nil {
-			return nil, err
 		}
 	}
 
