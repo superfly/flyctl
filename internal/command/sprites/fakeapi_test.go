@@ -39,6 +39,12 @@ type spritesAPI struct {
 	failExec       int
 	failExecStatus int
 
+	// failFSWrite makes that many filesystem writes fail with this status first.
+	failFSWrite       int
+	failFSWriteStatus int
+	failFSWriteBody   string
+	fsWriteAttempts   int
+
 	// tcp handles a proxied TCP connection to a port in the sprite. The
 	// default echoes.
 	tcp func(port int, conn io.ReadWriter)
@@ -439,6 +445,14 @@ func (a *spritesAPI) serveFS(w http.ResponseWriter, r *http.Request, sp *fakeSpr
 			_, _ = w.Write(file.data)
 		}
 	case "write":
+		a.fsWriteAttempts++
+		if a.failFSWrite > 0 {
+			a.failFSWrite--
+			w.WriteHeader(a.failFSWriteStatus)
+			_, _ = w.Write([]byte(a.failFSWriteBody))
+			return
+		}
+
 		data, _ := io.ReadAll(r.Body)
 		mode, _ := strconv.ParseUint(query.Get("mode"), 8, 32)
 		sp.putFile(abs, string(data), fmt.Sprintf("%o", mode))
