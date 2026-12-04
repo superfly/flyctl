@@ -111,11 +111,15 @@ func stopTimedOut(io *iostreams.IOStreams, sprite *sprites.Sprite, cmd *sprites.
 	return timeoutOutcome{lost: lost, sent: sent}
 }
 
+// sessionGoneWait bounds asking the sprite whether the session is gone,
+// so a sprite that can't be reached delays stopping the command little.
+const sessionGoneWait = 3 * time.Second
+
 // sessionGone reports whether the sprite no longer lists the session.
 func sessionGone(sprite *sprites.Sprite, session *sessionInfo) bool {
 	id := session.get()
 
-	return id != "" && sessionEnded(sprite, id)
+	return id != "" && sessionEndedWithin(sprite, id, sessionGoneWait)
 }
 
 // timeoutResult is the result of a command stopped by --timeout. A command
@@ -125,9 +129,16 @@ func timeoutResult(io *iostreams.IOStreams, timeout time.Duration, outcome timeo
 		return remoteResult(outcome.err)
 	}
 
+	if outcome.gone {
+		// It may have finished, even successfully, before the timeout: not
+		// a timeout's exit status.
+		return flyerr.WithSuggestion(
+			fmt.Errorf("the command's session ended while the connection was down, by the %s timeout, so its exit status is not known", timeout),
+			"Check the command's output or its own logs for whether it succeeded.",
+		)
+	}
+
 	switch {
-	case outcome.gone:
-		fmt.Fprintf(io.ErrOut, "Error: the command reached the %s timeout while the connection was down, and its session had already ended, so its exit status is not known\n", timeout)
 	case outcome.exited:
 		fmt.Fprintf(io.ErrOut, "Error: the command timed out after %s and was stopped\n", timeout)
 	case outcome.lost && len(outcome.sent) == 0:

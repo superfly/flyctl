@@ -1,6 +1,7 @@
 package sprites
 
 import (
+	"errors"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -10,6 +11,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	sprites "github.com/superfly/sprites-go"
+
+	"github.com/superfly/flyctl/internal/flyerr"
 )
 
 func TestExecTimeoutStopsCommand(t *testing.T) {
@@ -202,8 +205,9 @@ func TestExecTimeoutWithoutConnectionSessionAlreadyEnded(t *testing.T) {
 	e := newEnv(t, newExec(), "--sprite", "dev", "--no-stdin", "--timeout", "200ms", "job")
 	err := runExec(e.ctx, api.session())
 
-	assert.Equal(t, timeoutExitCode, exitCode(t, err))
-	assert.Contains(t, e.errOut.String(), "its session had already ended, so its exit status is not known")
+	require.ErrorContains(t, err, "session ended while the connection was down, by the 200ms timeout, so its exit status is not known")
+	var exitErr *flyerr.ExitCodeError
+	assert.False(t, errors.As(err, &exitErr), "not the timeout's exit status")
 
 	api.mu.Lock()
 	defer api.mu.Unlock()

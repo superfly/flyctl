@@ -410,7 +410,12 @@ func mayHaveEnded(err error) bool {
 // does once the session's command has exited. It is false when that can't be
 // told.
 func sessionEnded(sprite *sprites.Sprite, id string) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	return sessionEndedWithin(sprite, id, 10*time.Second)
+}
+
+// sessionEndedWithin is sessionEnded, giving up on the sprite after wait.
+func sessionEndedWithin(sprite *sprites.Sprite, id string, wait time.Duration) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), wait)
 	defer cancel()
 
 	list, err := sprite.ListSessions(ctx)
