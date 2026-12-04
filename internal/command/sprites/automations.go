@@ -439,6 +439,7 @@ API takes them.
 		return runAutomationsPut(ctx, s, action)
 	})
 	setSpriteArgs(cmd, spriteArgsBeforeLast)
+	setCommandAfterDash(cmd)
 	cmd.Args = automationArgs(true)
 	cmd.Example = example
 

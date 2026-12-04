@@ -818,6 +818,17 @@ func setSpriteArgs(cmd *cobra.Command, mode string) {
 	}
 }
 
+// commandAfterDashAnnotation marks a command whose arguments after "--" are
+// a command to run in the sprite, so they never name the sprite.
+const commandAfterDashAnnotation = "sprites_command_after_dash"
+
+// setCommandAfterDash marks cmd as taking a command to run after "--".
+func setCommandAfterDash(cmd *cobra.Command) {
+	if err := cmd.Flags().SetAnnotation(spriteFlagName, commandAfterDashAnnotation, []string{"true"}); err != nil {
+		panic(err)
+	}
+}
+
 // inlineSprite returns the sprite named by a <sprite>:<path> argument.
 func inlineSprite(arg string) (string, bool) {
 	name, _, ok := strings.Cut(arg, ":")

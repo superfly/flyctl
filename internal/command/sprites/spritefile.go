@@ -153,10 +153,18 @@ func spriteArgsMode(ctx context.Context) string {
 	return ""
 }
 
-// namingArgs returns the arguments that can name a sprite: those before
-// "--", since the ones after it are a command to run.
+// namingArgs returns the arguments that can name a sprite. For a command
+// that takes a command to run after "--", those are the ones before it.
+// Elsewhere "--" only lets an argument start with "-", and every argument
+// counts.
 func namingArgs(fs *pflag.FlagSet) []string {
 	args := fs.Args()
+
+	f := fs.Lookup(spriteFlagName)
+	if f == nil || len(f.Annotations[commandAfterDashAnnotation]) == 0 {
+		return args
+	}
+
 	if n := fs.ArgsLenAtDash(); n >= 0 && n <= len(args) {
 		return args[:n]
 	}

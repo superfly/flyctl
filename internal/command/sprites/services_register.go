@@ -52,6 +52,7 @@ from stdin with "-". It cannot be combined with the other service flags.
 
 	cmd := newCommand("register [flags] [sprite-name] <service> [-- <command> [args...]]", short, long, runServicesRegister)
 	setSpriteArgs(cmd, spriteArgsBeforeLast)
+	setCommandAfterDash(cmd)
 	cmd.Args = func(cmd *cobra.Command, args []string) error {
 		n := cmd.ArgsLenAtDash()
 		if n < 0 {
