@@ -26,6 +26,7 @@ func ResponseSnippet(status int, body []byte) string {
 		if !unicode.IsPrint(r) {
 			return -1
 		}
+
 		return r
 	}, strings.ToValidUTF8(string(body), ""))
 	s = strings.Join(strings.Fields(s), " ")
