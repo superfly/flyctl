@@ -12,6 +12,7 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/google/shlex"
 	"github.com/spf13/cobra"
@@ -25,6 +26,11 @@ import (
 
 // remoteHome is the directory relative remote paths are resolved against.
 const remoteHome = "/home/sprite"
+
+const fileWriteAttempts = 3
+
+// fileWriteRetryDelay is a variable so tests need not wait between attempts.
+var fileWriteRetryDelay = 500 * time.Millisecond
 
 func newFile() *cobra.Command {
 	const (
@@ -492,13 +498,37 @@ func pushFile(ctx context.Context, log *transferLog, fsys sprites.FS, local, rem
 		return err
 	}
 
-	if err := fsys.WriteFileContext(ctx, remote, data, info.Mode().Perm()); err != nil {
+	if err := writeFileWithRetry(ctx, fsys, remote, data, info.Mode().Perm()); err != nil {
 		return fmt.Errorf("failed to upload %s to %s: %w", local, remote, err)
 	}
 
 	log.copied(remote)
 
 	return nil
+}
+
+func writeFileWithRetry(ctx context.Context, fsys sprites.FS, remote string, data []byte, perm fs.FileMode) error {
+	var err error
+
+	for attempt := 1; attempt <= fileWriteAttempts; attempt++ {
+		if err = fsys.WriteFileContext(ctx, remote, data, perm); err == nil {
+			return nil
+		}
+
+		// A file PUT is idempotent, so retry failures that mean the service was
+		// unavailable even if the first response was ambiguous.
+		if attempt == fileWriteAttempts || !isTransient(err) {
+			return err
+		}
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(fileWriteRetryDelay):
+		}
+	}
+
+	return err
 }
 
 func newFilePull() *cobra.Command {
