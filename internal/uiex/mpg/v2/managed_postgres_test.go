@@ -99,8 +99,6 @@ func TestRestoreClusterBackup_NamePayload(t *testing.T) {
 	}
 }
 
-// fly mpg users create and fly mpg attach call CreateUserWithRole, so its
-// errors are the ones users see.
 // A 2xx that names no user and has no error message still counts as
 // success, as it did before, in case the API sends another shape.
 func TestCreateUserWithRole_SuccessWithoutName(t *testing.T) {
@@ -120,6 +118,8 @@ func TestCreateUserWithRole_SuccessWithoutName(t *testing.T) {
 	}
 }
 
+// fly mpg users create and fly mpg attach fall back to CreateUserWithRole
+// when the public Machines API returns 404.
 func TestCreateUserWithRole_UnexpectedResponses(t *testing.T) {
 	cases := []struct {
 		name   string
@@ -189,5 +189,28 @@ func TestCreateUserWithRole_UnexpectedResponses(t *testing.T) {
 				t.Errorf("error:\n got %q\nwant %q", err.Error(), tc.want)
 			}
 		})
+	}
+}
+
+// Creating a user isn't idempotent, so a 502 or 503 must not be retried: if
+// the first try created the user, the retry fails with "already exists".
+func TestCreateUserWithRole_NotRetried(t *testing.T) {
+	hits := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer server.Close()
+
+	client, ctx, err := setupTestClient(server)
+	if err != nil {
+		t.Fatalf("failed to setup test client: %v", err)
+	}
+
+	if _, err := client.CreateUserWithRole(ctx, "c-1", CreateUserWithRoleInput{Username: "alice", Role: "writer"}); err == nil {
+		t.Fatal("expected an error")
+	}
+	if hits != 1 {
+		t.Errorf("server got %d requests, want 1", hits)
 	}
 }

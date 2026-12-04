@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 
+	"github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/uiex/mpg"
 )
@@ -142,9 +143,9 @@ func (c *Client) CreateUser(ctx context.Context, id string, input CreateUserInpu
 	req.Header.Add("Authorization", "Bearer "+cfg.Tokens.GraphQL())
 	req.Header.Add("Content-Type", "application/json")
 
-	res, err := c.HTTPClient().Do(req)
+	res, err := c.HTTPClient().Do(req.WithContext(fly.WithoutHTTPRetries(ctx)))
 	if err != nil {
-		return response, err
+		return response, mpg.TransportCreateUserError(id, err)
 	}
 	defer res.Body.Close()
 
@@ -192,9 +193,9 @@ func (c *Client) CreateUserWithRole(ctx context.Context, id string, input Create
 	req.Header.Add("Authorization", "Bearer "+cfg.Tokens.GraphQL())
 	req.Header.Add("Content-Type", "application/json")
 
-	res, err := c.HTTPClient().Do(req)
+	res, err := c.HTTPClient().Do(req.WithContext(fly.WithoutHTTPRetries(ctx)))
 	if err != nil {
-		return response, err
+		return response, mpg.TransportCreateUserError(id, err)
 	}
 	defer res.Body.Close()
 

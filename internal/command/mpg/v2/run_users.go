@@ -151,9 +151,10 @@ func RunUsersCreate(ctx context.Context, clusterID string) error {
 		return fmt.Errorf("failed to create user: %w", uiexmpg.PublicCreateUserError(clusterID, err))
 	}
 
+	user := createdUser(username, role, response.Username, string(response.Role))
 	fmt.Fprintf(out, "User created successfully!\n")
-	fmt.Fprintf(out, "  Name: %s\n", response.Username)
-	fmt.Fprintf(out, "  Role: %s\n", string(response.Role))
+	fmt.Fprintf(out, "  Name: %s\n", user.Name)
+	fmt.Fprintf(out, "  Role: %s\n", user.Role)
 
 	return nil
 }

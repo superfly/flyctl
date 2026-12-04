@@ -493,6 +493,16 @@ func TestCreateUserPublicFirst(t *testing.T) {
 			wantUser:   mpgv2.User{Name: "newuser", Role: "reader"},
 		},
 		{
+			name:     "success without a name is the requested user",
+			wantUser: mpgv2.User{Name: "newuser", Role: "writer"},
+		},
+		{
+			name:       "legacy success without a name is the requested user",
+			publicErr:  flaps.ErrFlapsNotFound,
+			wantLegacy: true,
+			wantUser:   mpgv2.User{Name: "newuser", Role: "writer"},
+		},
+		{
 			name:      "propagates non-404 public error without fallback",
 			publicErr: errors.New("conflict: user already exists"),
 			wantErr:   "conflict: user already exists",

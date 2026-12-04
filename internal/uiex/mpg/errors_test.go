@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"strings"
 	"testing"
@@ -76,6 +77,8 @@ func TestCreateUserError(t *testing.T) {
 			`the API returned status 500 for cluster c-1: {"db_password":"REDACTED","uri":"postgres:\/\/:REDACTED@h"}` + hint},
 		{"URI without a password keeps its host", 500, `postgres://db.internal:5432/app?options=x@y`,
 			`the API returned status 500 for cluster c-1: postgres://db.internal:5432/app?options=x@y` + hint},
+		{"message is preferred over an error code", 422, `{"error":"unprocessable_entity","message":"username must be lowercase"}`,
+			"the API returned status 422 for cluster c-1: username must be lowercase"},
 		{"HTML is shown", 502, "<h1>Bad Gateway</h1>", "the API returned status 502 for cluster c-1: <h1>Bad Gateway</h1>" + hint},
 	}
 	for _, tc := range cases {
@@ -141,5 +144,33 @@ func TestPublicCreateUserError(t *testing.T) {
 	}
 	if PublicCreateUserError("c-1", nil) != nil {
 		t.Error("nil error should stay nil")
+	}
+}
+
+func TestTransportCreateUserError(t *testing.T) {
+	hint := UserMayExistHint("c-1")
+	cases := []struct {
+		name     string
+		err      error
+		wantHint bool
+	}{
+		{"timeout may have created the user", context.DeadlineExceeded, true},
+		{"reset may have created the user", &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset by peer")}, true},
+		{"connection refused never reached the API", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}, false},
+		{"DNS failure never reached the API", fmt.Errorf("Post: %w", &net.DNSError{Err: "no such host", Name: "api"}), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := TransportCreateUserError("c-1", tc.err)
+			if got := strings.HasSuffix(err.Error(), hint); got != tc.wantHint {
+				t.Errorf("hint = %v, want %v: %q", got, tc.wantHint, err.Error())
+			}
+			if !strings.HasPrefix(err.Error(), "could not create the user in cluster c-1: ") {
+				t.Errorf("unexpected text %q", err.Error())
+			}
+			if !errors.Is(err, tc.err) {
+				t.Error("result does not wrap the original error")
+			}
+		})
 	}
 }

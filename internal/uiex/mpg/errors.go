@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"regexp"
 	"strings"
@@ -144,7 +145,8 @@ func apiErrorMessage(body []byte) string {
 		return detail.Detail
 	}
 
-	for _, raw := range []json.RawMessage{payload.Error, payload.Message} {
+	// message before error, as fly-go does: error is often a bare code.
+	for _, raw := range []json.RawMessage{payload.Message, payload.Error} {
 		var msg string
 		if json.Unmarshal(raw, &msg) == nil && strings.TrimSpace(msg) != "" {
 			return msg
@@ -184,8 +186,23 @@ func PublicCreateUserError(clusterID string, err error) error {
 		}
 	}
 
+	return TransportCreateUserError(clusterID, err)
+}
+
+// TransportCreateUserError describes a create user request that got no
+// response, such as a timeout or a reset connection. The request may have
+// reached the API, so the error says to check before retrying, unless it
+// failed to connect at all.
+func TransportCreateUserError(clusterID string, err error) error {
+	hint := UserMayExistHint(clusterID)
+	var dnsErr *net.DNSError
+	var opErr *net.OpError
+	if errors.As(err, &dnsErr) || (errors.As(err, &opErr) && opErr.Op == "dial") {
+		hint = ""
+	}
+
 	return &createUserErr{
-		msg: fmt.Sprintf("could not create the user in cluster %s: %v%s", clusterID, err, UserMayExistHint(clusterID)),
+		msg: fmt.Sprintf("could not create the user in cluster %s: %v%s", clusterID, err, hint),
 		err: err,
 	}
 }
