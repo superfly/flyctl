@@ -493,14 +493,8 @@ func TestCreateUserPublicFirst(t *testing.T) {
 			wantUser:   mpgv2.User{Name: "newuser", Role: "reader"},
 		},
 		{
-			name:     "success without a name is the requested user",
-			wantUser: mpgv2.User{Name: "newuser", Role: "writer"},
-		},
-		{
-			name:       "legacy success without a name is the requested user",
-			publicErr:  flaps.ErrFlapsNotFound,
-			wantLegacy: true,
-			wantUser:   mpgv2.User{Name: "newuser", Role: "writer"},
+			name:    "success without a name is an error",
+			wantErr: "the API reported success for cluster mpg-123 but returned no user; the user may have been created anyway",
 		},
 		{
 			name:      "propagates non-404 public error without fallback",

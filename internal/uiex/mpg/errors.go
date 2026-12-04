@@ -1,11 +1,14 @@
 package mpg
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"unicode"
@@ -113,17 +116,22 @@ func CreateUserError(clusterID string, status int, body []byte) error {
 // response is a few hundred bytes; anything larger is an error page.
 const MaxResponseBody = 1 << 20
 
-// NoUserError reports a 2xx create user response that names no user but
-// carries an API error message, such as an error body sent with a success
-// status. The user may exist anyway. It returns nil when the body has no
-// error message, so a success response of another shape still succeeds.
+// NoUserError reports a 2xx create user response that names no user, such
+// as an error body sent with a success status. It shows the API's message if
+// the body has one. Pass status 0 when the caller can't see the response. The request may have created the user, so it says how to
+// check: reporting success would let attach fall back to the cluster's
+// default credentials, or print a user that doesn't exist.
 func NoUserError(clusterID string, status int, body []byte) error {
-	msg := apiErrorMessage(body)
-	if msg == "" {
-		return nil
+	reason := "the response named no user"
+	if msg := apiErrorMessage(body); msg != "" {
+		reason = ResponseSnippet(status, []byte(msg))
 	}
 
-	return fmt.Errorf("the API returned status %d for cluster %s but no user: %s%s", status, clusterID, ResponseSnippet(status, []byte(msg)), UserMayExistHint(clusterID))
+	if status == 0 {
+		return fmt.Errorf("the API reported success for cluster %s but returned no user%s", clusterID, UserMayExistHint(clusterID))
+	}
+
+	return fmt.Errorf("the API returned status %d for cluster %s but no user: %s%s", status, clusterID, reason, UserMayExistHint(clusterID))
 }
 
 // apiErrorMessage returns the message in a JSON error body, in any of the
@@ -194,11 +202,9 @@ func PublicCreateUserError(clusterID string, err error) error {
 // reached the API, so the error says to check before retrying, unless it
 // failed to connect at all.
 func TransportCreateUserError(clusterID string, err error) error {
-	hint := UserMayExistHint(clusterID)
-	var dnsErr *net.DNSError
-	var opErr *net.OpError
-	if errors.As(err, &dnsErr) || (errors.As(err, &opErr) && opErr.Op == "dial") {
-		hint = ""
+	hint := ""
+	if mayHaveReachedAPI(err) {
+		hint = UserMayExistHint(clusterID)
 	}
 
 	return &createUserErr{
@@ -215,3 +221,22 @@ type createUserErr struct {
 func (e *createUserErr) Error() string { return e.msg }
 
 func (e *createUserErr) Unwrap() error { return e.err }
+
+// mayHaveReachedAPI reports whether a create user request that failed with
+// err may have been processed: it failed after connecting (a timeout, a reset
+// connection) or its 2xx response couldn't be decoded. A failure to resolve
+// or connect, or one before the request was sent, can't have created a user.
+func mayHaveReachedAPI(err error) bool {
+	var dnsErr *net.DNSError
+	var opErr *net.OpError
+	if errors.As(err, &dnsErr) || (errors.As(err, &opErr) && opErr.Op == "dial") {
+		return false
+	}
+
+	var urlErr *url.Error
+	var syntaxErr *json.SyntaxError
+	var typeErr *json.UnmarshalTypeError
+
+	return errors.As(err, &urlErr) || errors.As(err, &syntaxErr) || errors.As(err, &typeErr) ||
+		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)
+}

@@ -500,9 +500,7 @@ func (c *Client) CreateUserWithRole(ctx context.Context, id string, input Create
 			return response, fmt.Errorf("could not decode the API response for cluster %s (status %d): %w%s", id, res.StatusCode, err, mpg.UserMayExistHint(id))
 		}
 		if response.Data.Name == "" {
-			if err := mpg.NoUserError(id, res.StatusCode, body); err != nil {
-				return response, err
-			}
+			return response, mpg.NoUserError(id, res.StatusCode, body)
 		}
 
 		return response, nil

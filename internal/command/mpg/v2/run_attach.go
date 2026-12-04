@@ -235,27 +235,19 @@ func createUserPublicFirst(ctx context.Context, flapsClient flapsutil.FlapsClien
 			return mpgv2.User{}, legacyErr
 		}
 
-		return createdUser(username, role, response.Data.Name, response.Data.Role), nil
+		return mpgv2.User{Name: response.Data.Name, Role: response.Data.Role}, nil
 	}
 	if err != nil {
 		return mpgv2.User{}, uiexmpg.PublicCreateUserError(clusterID, err)
 	}
-
-	return createdUser(username, role, created.Username, string(created.Role)), nil
-}
-
-// createdUser is the user a successful create made. A success response
-// without the name or role still created the requested user, and an empty
-// name would make attach fall back to the cluster's default credentials.
-func createdUser(username, role, gotName, gotRole string) mpgv2.User {
-	if gotName == "" {
-		gotName = username
-	}
-	if gotRole == "" {
-		gotRole = role
+	// flaps decodes an error body sent with a 2xx into an empty user. Don't
+	// report that as success: attach would fall back to the cluster's default
+	// credentials.
+	if created.Username == "" {
+		return mpgv2.User{}, uiexmpg.NoUserError(clusterID, 0, nil)
 	}
 
-	return mpgv2.User{Name: gotName, Role: gotRole}
+	return mpgv2.User{Name: created.Username, Role: string(created.Role)}, nil
 }
 
 // userCredentials is the internal shape used to carry user credentials through

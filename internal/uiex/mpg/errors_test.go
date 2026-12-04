@@ -2,10 +2,12 @@ package mpg
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -124,7 +126,7 @@ func TestPublicCreateUserError(t *testing.T) {
 			"the API returned status 409 for cluster c-1: user already exists"},
 		{"credentials are redacted", apiErr(500, `{"uri":"postgres://u:secret@h/db"}`),
 			`the API returned status 500 for cluster c-1: {"uri":"postgres://u:REDACTED@h/db"}` + hint},
-		{"transport failure is hinted", errors.New("Post \"https://api/postgres/c-1/users\": context deadline exceeded"),
+		{"transport failure is hinted", &url.Error{Op: "Post", URL: "https://api/postgres/c-1/users", Err: context.DeadlineExceeded},
 			"could not create the user in cluster c-1: Post \"https://api/postgres/c-1/users\": context deadline exceeded" + hint},
 	}
 	for _, tc := range cases {
@@ -155,7 +157,9 @@ func TestTransportCreateUserError(t *testing.T) {
 		wantHint bool
 	}{
 		{"timeout may have created the user", context.DeadlineExceeded, true},
-		{"reset may have created the user", &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset by peer")}, true},
+		{"reset may have created the user", &url.Error{Op: "Post", URL: "u", Err: &net.OpError{Op: "read", Net: "tcp", Err: errors.New("connection reset by peer")}}, true},
+		{"undecodable 2xx may have created the user", fmt.Errorf("failed decoding response: %w", &json.SyntaxError{}), true},
+		{"failure before sending can't have", errors.New("failed to create request"), false},
 		{"connection refused never reached the API", &net.OpError{Op: "dial", Net: "tcp", Err: errors.New("connection refused")}, false},
 		{"DNS failure never reached the API", fmt.Errorf("Post: %w", &net.DNSError{Err: "no such host", Name: "api"}), false},
 	}

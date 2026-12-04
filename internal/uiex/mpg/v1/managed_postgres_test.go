@@ -462,9 +462,10 @@ func TestCreateUser_SuccessStatusBodies(t *testing.T) {
 	}
 }
 
-// A 2xx that names no user and has no error message still counts as
-// success, as it did before, in case the API sends another shape.
-func TestCreateUserWithRole_SuccessWithoutName(t *testing.T) {
+// A 2xx that names no user isn't reported as success: attach would fall back
+// to the cluster's default credentials. The user may exist, so say how to
+// check.
+func TestCreateUserWithRole_NoNameIsAnError(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusCreated)
 		w.Write([]byte(`{"ok":true,"connection_uri":"postgres://u:p@h/db"}`))
@@ -476,8 +477,11 @@ func TestCreateUserWithRole_SuccessWithoutName(t *testing.T) {
 		t.Fatalf("failed to setup test client: %v", err)
 	}
 
-	if _, err := client.CreateUserWithRole(ctx, "c-1", CreateUserWithRoleInput{}); err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	_, err = client.CreateUserWithRole(ctx, "c-1", CreateUserWithRoleInput{})
+	want := "the API returned status 201 for cluster c-1 but no user: the response named no user" +
+		"; the user may have been created anyway, so run `fly mpg users list c-1` before retrying"
+	if err == nil || err.Error() != want {
+		t.Errorf("expected error %q, got %v", want, err)
 	}
 }
 

@@ -151,10 +151,14 @@ func RunUsersCreate(ctx context.Context, clusterID string) error {
 		return fmt.Errorf("failed to create user: %w", uiexmpg.PublicCreateUserError(clusterID, err))
 	}
 
-	user := createdUser(username, role, response.Username, string(response.Role))
+	// flaps decodes an error body sent with a 2xx into an empty user.
+	if response.Username == "" {
+		return fmt.Errorf("failed to create user: %w", uiexmpg.NoUserError(clusterID, 0, nil))
+	}
+
 	fmt.Fprintf(out, "User created successfully!\n")
-	fmt.Fprintf(out, "  Name: %s\n", user.Name)
-	fmt.Fprintf(out, "  Role: %s\n", user.Role)
+	fmt.Fprintf(out, "  Name: %s\n", response.Username)
+	fmt.Fprintf(out, "  Role: %s\n", string(response.Role))
 
 	return nil
 }
