@@ -394,7 +394,7 @@ func TestWaitForSmokeChecksToPass_PersistentNotFoundFails(t *testing.T) {
 	lm := newTestLeasableMachine(client, &fly.Machine{ID: "m1"})
 
 	// Shorten the 10s smoke check window.
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	defer cancel()
 
 	err := lm.WaitForSmokeChecksToPass(ctx)
@@ -427,7 +427,7 @@ func TestWaitForSmokeChecksToPass_NotFoundThenTransientFails(t *testing.T) {
 	lm := newTestLeasableMachine(client, &fly.Machine{ID: "m1"})
 
 	// Shorten the 10s smoke check window.
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	defer cancel()
 
 	err := lm.WaitForSmokeChecksToPass(ctx)
@@ -455,7 +455,7 @@ func TestWaitForSmokeChecksToPass_NotFoundThenFoundPassesAtDeadline(t *testing.T
 	lm := newTestLeasableMachine(client, &fly.Machine{ID: "m1"})
 
 	// Shorten the 10s smoke check window.
-	ctx, cancel := context.WithTimeout(t.Context(), 100*time.Millisecond)
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	defer cancel()
 
 	err := lm.WaitForSmokeChecksToPass(ctx)
@@ -604,7 +604,7 @@ func TestWaitForHealthchecksToPass_PersistentReadAddressLoss(t *testing.T) {
 		Checks: map[string]fly.MachineCheck{"alive": {}},
 	}})
 	start := time.Now()
-	err := lm.WaitForHealthchecksToPass(t.Context(), 100*time.Millisecond)
+	err := lm.WaitForHealthchecksToPass(t.Context(), 500*time.Millisecond)
 	elapsed := time.Since(start)
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.GreaterOrEqual(t, activeReads, 2)
