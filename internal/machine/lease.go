@@ -28,8 +28,12 @@ func AcquireAllLeases(ctx context.Context, appName string) ([]*fly.Machine, rele
 
 // AcquireLeases works to acquire/attach a lease for each machine specified.
 func AcquireLeases(ctx context.Context, appName string, machines []*fly.Machine) ([]*fly.Machine, releaseLeaseFunc, error) {
+	// WithCollectErrored keeps every task's result. Without it the pool drops
+	// results after a failed task, and those Machines' leases would never be
+	// released. A failed task still returns its Machine when it holds a lease.
 	acquirePool := pool.NewWithResults[*fly.Machine]().
 		WithErrors().
+		WithCollectErrored().
 		WithMaxGoroutines(maxConcurrentLeases)
 
 	for _, m := range machines {
@@ -45,7 +49,13 @@ func AcquireLeases(ctx context.Context, appName string, machines []*fly.Machine)
 		})
 	}
 
-	leaseHoldingMachines, err := acquirePool.Wait()
+	results, err := acquirePool.Wait()
+	leaseHoldingMachines := make([]*fly.Machine, 0, len(results))
+	for _, m := range results {
+		if m != nil {
+			leaseHoldingMachines = append(leaseHoldingMachines, m)
+		}
+	}
 
 	releaseFunc := func() {
 		p := pool.New()

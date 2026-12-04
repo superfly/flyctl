@@ -155,13 +155,12 @@ func TestAcquireLeases(t *testing.T) {
 			},
 		}
 		ctx, _ := leaseTestContext(t, client)
-		// The failing machine is last: a failure in the middle of the list
-		// currently drops the leased machines after it from the result, so
-		// their leases are never released (see the conc result aggregator).
+		// The failing machine is in the middle: the leases taken on the
+		// machines after it must be released too.
 		machines := []*fly.Machine{
 			{ID: "a", HostStatus: fly.HostStatusOk},
-			{ID: "c", HostStatus: fly.HostStatusOk},
 			{ID: "bad", HostStatus: fly.HostStatusOk},
+			{ID: "c", HostStatus: fly.HostStatusOk},
 		}
 		_, release, err := AcquireLeases(ctx, "app", machines)
 		require.ErrorContains(t, err, "failed to obtain lease: held")
@@ -170,6 +169,33 @@ func TestAcquireLeases(t *testing.T) {
 		client.ReleaseLeaseFunc = rec.release
 		release()
 		assert.Equal(t, map[string]string{"a": "nonce-a", "c": "nonce-c"}, rec.released)
+	})
+
+	t.Run("a failed re-read after leasing still releases that lease", func(t *testing.T) {
+		client := &mock.FlapsClient{
+			AcquireLeaseFunc: func(_ context.Context, _ string, id string, _ *int) (*fly.MachineLease, error) {
+				return successLease("nonce-"+id, "v2"), nil
+			},
+			GetFunc: func(_ context.Context, _, id string) (*fly.Machine, error) {
+				if id == "stale" {
+					return nil, errors.New("get failed")
+				}
+				return &fly.Machine{ID: id, Version: "v2"}, nil
+			},
+		}
+		ctx, _ := leaseTestContext(t, client)
+		machines := []*fly.Machine{
+			{ID: "a", Version: "v1", HostStatus: fly.HostStatusOk},
+			{ID: "stale", Version: "v1", HostStatus: fly.HostStatusOk},
+			{ID: "c", Version: "v1", HostStatus: fly.HostStatusOk},
+		}
+		_, release, err := AcquireLeases(ctx, "app", machines)
+		require.ErrorContains(t, err, "get failed")
+
+		rec := &releaseRecorder{}
+		client.ReleaseLeaseFunc = rec.release
+		release()
+		assert.Equal(t, map[string]string{"a": "nonce-a", "stale": "nonce-stale", "c": "nonce-c"}, rec.released)
 	})
 }
 
