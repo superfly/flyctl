@@ -26,6 +26,9 @@ func TestSpriteFileOrgBeatsFlyOrg(t *testing.T) {
 		{"sprite named as an argument", newInfo, []string{"other"}, "from-env"},
 		{"sprite named with --sprite", newInfo, []string{"--sprite", "other"}, "from-env"},
 		{"sprite named inline in a path", newFilePush, []string{"a.txt", "other:/tmp/a.txt"}, "from-env"},
+		{"automation command after --", func() *cobra.Command { return newAutomationsPut("create") }, []string{"nightly", "--cron", "0 3 * * *", "--exec", "--", "make", "backup"}, "from-file"},
+		{"automation with its sprite before --", func() *cobra.Command { return newAutomationsPut("create") }, []string{"other", "nightly", "--exec", "--", "make"}, "from-env"},
+		{"service command after --", newServicesRegister, []string{"web", "--", "python3", "-m", "http.server"}, "from-file"},
 		{"list covers the organization", newList, nil, "from-env"},
 		{"create names a new sprite", newCreate, []string{"new-sprite"}, "from-env"},
 	}

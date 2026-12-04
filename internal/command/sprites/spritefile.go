@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/spf13/pflag"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flag/flagnames"
 	"github.com/superfly/flyctl/internal/flyerr"
@@ -152,6 +153,17 @@ func spriteArgsMode(ctx context.Context) string {
 	return ""
 }
 
+// namingArgs returns the arguments that can name a sprite: those before
+// "--", since the ones after it are a command to run.
+func namingArgs(fs *pflag.FlagSet) []string {
+	args := fs.Args()
+	if n := fs.ArgsLenAtDash(); n >= 0 && n <= len(args) {
+		return args[:n]
+	}
+
+	return args
+}
+
 // spriteFromFile reports whether a command acts on one sprite and would take
 // it from the .sprite file: neither --sprite nor its arguments name one.
 func spriteFromFile(ctx context.Context) bool {
@@ -166,7 +178,7 @@ func spriteFromFile(ctx context.Context) bool {
 		return false
 	}
 
-	args := flag.Args(ctx)
+	args := namingArgs(fs)
 
 	switch spriteArgsMode(ctx) {
 	case spriteArgsNew:

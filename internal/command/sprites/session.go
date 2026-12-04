@@ -852,7 +852,7 @@ func missingSpriteHint(ctx context.Context) (string, bool) {
 		return "", false
 	}
 
-	args := flag.Args(ctx)
+	args := namingArgs(fs)
 
 	var mode string
 	if v := f.Annotations[spriteArgsAnnotation]; len(v) > 0 {
