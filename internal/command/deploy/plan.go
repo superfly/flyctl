@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"reflect"
 	"sort"
 	"strings"
@@ -230,13 +231,14 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 	})
 
 	poolSize := md.getPoolSize(len(machineTuples))
+	var updateErr error
 
 	leaseTuples := machineTuples
 	if settings.outerMachines != nil {
-		// Original Machines retain their outer attempt's leases. Accepted
-		// replacements have different IDs and need leases of their own.
+		// Machines with leases from the outer attempt retain them. Replacements
+		// and refreshed Machines whose lease acquisition failed need leases here.
 		leaseTuples = lo.Filter(machineTuples, func(pair machinePairing, _ int) bool {
-			return pair.oldMachine != nil && pair.oldMachine.ID != pair.plannedID && pair.oldMachine.LeaseNonce == ""
+			return pair.oldMachine != nil && pair.oldMachine.LeaseNonce == ""
 		})
 	}
 	if len(leaseTuples) > 0 {
@@ -260,6 +262,12 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 				break
 			}
 			attempts += 1
+			var missingTargetErr *missingLeaseTargetError
+			if settings.pushForward && errors.As(err, &missingTargetErr) && ctx.Err() == nil {
+				updateErr = fmt.Errorf("failed to acquire leases: %w", err)
+
+				break
+			}
 
 			var unrecoverableErr *unrecoverableError
 			if attempts > md.deployRetries || errors.As(err, &unrecoverableErr) || errors.Is(err, context.Canceled) {
@@ -270,71 +278,16 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 		}
 	}
 
-	pgroup := errgroup.Group{}
-	pgroup.SetLimit(rollingStrategyMaxConcurrentGroups)
-
-	// We want to update by process group
-	for _, machineTuples := range machPairByProcessGroup {
-		pgroup.Go(func() error {
-			eg, ctx := errgroup.WithContext(ctx)
-
-			isWarm := func(e machinePairing, i int) bool {
-				if e.plannedState == "started" || e.plannedState == "replacing" {
-					return true
-				}
-				if e.oldMachine != nil && (e.oldMachine.State == "started" || e.oldMachine.State == "replacing") {
-					return true
-				}
-				if e.newMachine != nil && (e.newMachine.State == "started" || e.newMachine.State == "replacing") {
-					return true
-				}
-
-				return false
-			}
-			warmMachines := lo.Filter(machineTuples, isWarm)
-			coldMachines := lo.Reject(machineTuples, isWarm)
-
-			eg.Go(func() (err error) {
-				poolSize := min(len(coldMachines), STOPPED_MACHINES_POOL_SIZE)
-
-				if len(coldMachines) > 0 {
-					// for cold machines, we can update all of them at once.
-					// there's no need for protection against downtime since the machines are already stopped
-					return md.updateProcessGroup(ctx, coldMachines, machineLogger, poolSize)
-				}
-
-				return nil
-			})
-
-			eg.Go(func() (err error) {
-				// for warm machines, we update them in chunks of size, md.maxUnavailable.
-				// this is to prevent downtime/low-latency during deployments
-				poolSize := md.getPoolSize(len(warmMachines))
-				if len(warmMachines) > 0 {
-					return md.updateProcessGroup(ctx, warmMachines, machineLogger, poolSize)
-				}
-
-				return nil
-			})
-
-			err := eg.Wait()
-			if err != nil {
-				tracing.RecordErrorEvent(ctx, span, err)
-				if strings.Contains(err.Error(), "lease currently held by") {
-					err = &unrecoverableError{err: err}
-				}
-
-				return err
-			}
-
-			return nil
-		})
+	if updateErr == nil {
+		updateErr = md.updateMachineGroups(ctx, machPairByProcessGroup, machineLogger)
 	}
 
 	attempts := 0
-	if updateErr := pgroup.Wait(); updateErr != nil {
+	if updateErr != nil {
 		var unrecoverableErr *unrecoverableError
-		if !settings.pushForward || errors.As(updateErr, &unrecoverableErr) || errors.Is(updateErr, context.Canceled) {
+		var missingTargetErr *missingLeaseTargetError
+		if !settings.pushForward || errors.Is(updateErr, context.Canceled) ||
+			(errors.As(updateErr, &unrecoverableErr) && !errors.As(updateErr, &missingTargetErr)) {
 			tracing.RecordErrorEvent(ctx, span, updateErr)
 
 			return updateErr
@@ -406,6 +359,69 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 	}
 
 	return nil
+}
+
+func (md *machineDeployment) updateMachineGroups(ctx context.Context, machPairByProcessGroup map[string][]machinePairing, machineLogger *MachineLogger) error {
+	pgroup := errgroup.Group{}
+	pgroup.SetLimit(rollingStrategyMaxConcurrentGroups)
+
+	for _, machineTuples := range machPairByProcessGroup {
+		pgroup.Go(func() error {
+			eg, ctx := errgroup.WithContext(ctx)
+			isWarm := func(e machinePairing, _ int) bool {
+				return e.plannedState == "started" || e.plannedState == "replacing" ||
+					e.oldMachine != nil && (e.oldMachine.State == "started" || e.oldMachine.State == "replacing") ||
+					e.newMachine != nil && (e.newMachine.State == "started" || e.newMachine.State == "replacing")
+			}
+			warmMachines := lo.Filter(machineTuples, isWarm)
+			coldMachines := lo.Reject(machineTuples, isWarm)
+
+			eg.Go(func() error {
+				if len(coldMachines) == 0 {
+					return nil
+				}
+
+				return md.updateProcessGroup(ctx, coldMachines, machineLogger, min(len(coldMachines), STOPPED_MACHINES_POOL_SIZE))
+			})
+			eg.Go(func() error {
+				if len(warmMachines) == 0 {
+					return nil
+				}
+
+				return md.updateProcessGroup(ctx, warmMachines, machineLogger, md.getPoolSize(len(warmMachines)))
+			})
+
+			err := eg.Wait()
+			if err != nil {
+				tracing.RecordErrorEvent(ctx, trace.SpanFromContext(ctx), err)
+			}
+			if err != nil && strings.Contains(err.Error(), "lease currently held by") {
+				return &unrecoverableError{err: err}
+			}
+
+			return err
+		})
+	}
+
+	return pgroup.Wait()
+}
+
+func isMissingLeaseTarget(err error) bool {
+	var apiErr *flaps.FlapsError
+
+	return errors.As(err, &apiErr) && apiErr.ResponseStatusCode == http.StatusNotFound
+}
+
+type missingLeaseTargetError struct {
+	err error
+}
+
+func (e *missingLeaseTargetError) Error() string {
+	return e.err.Error()
+}
+
+func (e *missingLeaseTargetError) Unwrap() error {
+	return e.err
 }
 
 func (md *machineDeployment) updateProcessGroup(ctx context.Context, machineTuples []machinePairing, machineLogger *MachineLogger, poolSize int) error {
@@ -488,6 +504,9 @@ func (md *machineDeployment) acquireLeases(ctx context.Context, machineTuples []
 	defer span.End()
 
 	leaseGroup := errgroup.Group{}
+	var leaseErrorsMu sync.Mutex
+	var missingTargetErr error
+	var otherErr error
 	if poolSize <= 0 {
 		panic("pool size must be > 0")
 	}
@@ -523,8 +542,15 @@ func (md *machineDeployment) acquireLeases(ctx context.Context, machineTuples []
 			lease, err := md.acquireMachineLease(ctx, machine.ID)
 			if err != nil {
 				sl.LogStatus(statuslogger.StatusFailure, fmt.Sprintf("Failed to acquire lease for %s: %v", machine.ID, err))
+				leaseErrorsMu.Lock()
+				if isMissingLeaseTarget(err) {
+					missingTargetErr = errors.Join(missingTargetErr, err)
+				} else {
+					otherErr = errors.Join(otherErr, err)
+				}
+				leaseErrorsMu.Unlock()
 
-				return err
+				return nil
 			}
 
 			machine.LeaseNonce = lease.Data.Nonce
@@ -537,7 +563,16 @@ func (md *machineDeployment) acquireLeases(ctx context.Context, machineTuples []
 	}
 
 	if err := leaseGroup.Wait(); err != nil {
-		tracing.RecordError(ctx, span, err, "failed to acquire leases")
+		return err
+	}
+	if otherErr != nil {
+		tracing.RecordError(ctx, span, otherErr, "failed to acquire leases")
+
+		return otherErr
+	}
+	if missingTargetErr != nil {
+		err := &missingLeaseTargetError{err: missingTargetErr}
+		tracing.RecordError(ctx, span, err, "lease targets disappeared")
 
 		return err
 	}

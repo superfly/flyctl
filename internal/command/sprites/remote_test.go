@@ -1195,3 +1195,178 @@ func TestOpenTerminalWithoutTerminal(t *testing.T) {
 		t.Skip("stdin is a terminal")
 	}
 }
+
+func TestConnectorsRunSpriteEnvInTheSprite(t *testing.T) {
+	api := newSpritesAPI(t)
+	api.addSprite("dev")
+	const result = "{\"match\": \"available\"}\n"
+	api.exec = func(c *execConn) {
+		c.stdout(result)
+		c.exit(0)
+	}
+
+	// The query reaches sprite-env as one argument, even with spaces and
+	// shell syntax in it.
+	query := `hugging face $(id)`
+	e := newEnv(t, newConnectorsFind(), "--sprite", "dev", "--json", query)
+	require.NoError(t, runConnectors("find")(e.ctx, api.session()))
+	assert.Equal(t, []string{"/.sprite/bin/sprite-env", "connectors", "find", query}, api.lastExecQuery()["cmd"])
+	assert.Equal(t, "false", api.lastExecQuery().Get("stdin"))
+	assert.Equal(t, result, e.out.String())
+
+	// sprite-env's errors and exit status are passed through.
+	api.exec = func(c *execConn) {
+		c.stderr("{\"error\":\"gateway down\"}\n")
+		c.exit(1)
+	}
+	e = newEnv(t, newConnectorsList(), "--sprite", "dev")
+	err := runConnectors("list")(e.ctx, api.session())
+	assert.Equal(t, 1, exitCode(t, err))
+	assert.Equal(t, []string{"/.sprite/bin/sprite-env", "connectors", "list"}, api.lastExecQuery()["cmd"])
+	assert.Empty(t, e.out.String())
+	assert.Equal(t, "{\"error\":\"gateway down\"}\n", e.errOut.String())
+}
+
+func TestConnectorsInvalidArgsKeepStdoutEmpty(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"find"}, "service or host required"},
+		{[]string{"find", ""}, "service or host required"},
+		{[]string{"find", " \t"}, "service or host required"},
+		{[]string{"find", "hugging", "face"}, "one query"},
+		{[]string{"list", "extra"}, "extra"},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			cmd := newConnectors()
+			var out strings.Builder
+			cmd.SetOut(&out)
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs(tc.args)
+			require.ErrorContains(t, cmd.Execute(), tc.want)
+			assert.Empty(t, out.String())
+		})
+	}
+}
+
+func TestConnectorsPrintSummaryWithoutJSON(t *testing.T) {
+	const list = `{"connections":[{"id":"conn_gh","provider":"github","display_name":"acme-bot","gateway_base_url":"https://gw.test/v1/gateway/github/conn_gh"},{"id":"conn_fly","provider":"fly","display_name":"Fly"}],
+"restricted":[{"id":"conn_sl","provider":"slack","display_name":"Slack","access_reason":"not in allowed sprites","manage_url":"https://fly.test/manage/conn_sl"}],
+"available":[{"provider":"grafana","display_name":"Grafana","setup_url":"https://fly.test/setup/grafana"}]}`
+
+	api := newSpritesAPI(t)
+	api.addSprite("dev")
+	api.exec = func(c *execConn) {
+		c.stdout(list)
+		c.exit(0)
+	}
+
+	e := newEnv(t, newConnectorsList(), "--sprite", "dev")
+	require.NoError(t, runConnectors("list")(e.ctx, api.session()))
+
+	out := e.out.String()
+	assert.Regexp(t, `acme-bot \(github\)\s+│\s+conn_gh\s+│\s+https://gw.test/v1/gateway/github/conn_gh`, out)
+	assert.Regexp(t, `Fly \(fly\)\s+│\s+conn_fly\s+│\s+-`, out, "a private-network connector has no gateway URL")
+	assert.Regexp(t, `Slack \(slack\)\s+│\s+conn_sl\s+│\s+not in allowed sprites\s+│\s+https://fly.test/manage/conn_sl`, out)
+	assert.Regexp(t, `Grafana \(grafana\)\s+│\s+https://fly.test/setup/grafana`, out)
+	assert.Less(t, strings.Index(out, "Connected"), strings.Index(out, "Restricted"))
+	assert.Less(t, strings.Index(out, "Restricted"), strings.Index(out, "Available to set up"))
+
+	// --json prints sprite-env's output byte for byte.
+	e = newEnv(t, newConnectorsList(), "--sprite", "dev", "--json")
+	require.NoError(t, runConnectors("list")(e.ctx, api.session()))
+	assert.Equal(t, list, e.out.String())
+
+	const match = `{"query":"github","match":"connected","connector":{"id":"conn_gh","provider":"github","display_name":"acme-bot","gateway_base_url":"https://gw.test/gh"},
+"candidates":[{"match":"available","connector":{"provider":"github","display_name":"GitHub"}}],"next_step":"Call it at https://gw.test/gh."}`
+	api.exec = func(c *execConn) {
+		c.stdout(match)
+		c.exit(0)
+	}
+
+	e = newEnv(t, newConnectorsFind(), "--sprite", "dev", "github")
+	require.NoError(t, runConnectors("find")(e.ctx, api.session()))
+
+	out = e.out.String()
+	assert.Contains(t, out, "Match:      connected\n")
+	assert.Contains(t, out, "Connector:  acme-bot (github)\n")
+	assert.Contains(t, out, "ID:         conn_gh\n")
+	assert.Contains(t, out, "Gateway:    https://gw.test/gh\n")
+	assert.Contains(t, out, "Next step:  Call it at https://gw.test/gh.\n")
+	assert.Regexp(t, `available\s+│\s+GitHub \(github\)\s+│\s+-`, out)
+
+	// A body that is not JSON is an error, not an empty summary.
+	api.exec = func(c *execConn) {
+		c.stdout("<html>bad gateway</html>")
+		c.exit(0)
+	}
+	e = newEnv(t, newConnectorsList(), "--sprite", "dev")
+	require.ErrorContains(t, runConnectors("list")(e.ctx, api.session()), "did not return a connector list")
+}
+
+func TestConnectorsSummaryRejectsUnexpectedOutput(t *testing.T) {
+	for _, tc := range []struct {
+		name, subcommand, stdout, want string
+	}{
+		{"list error body", "list", `{"error":"gateway down"}`, "did not return a connector list"},
+		{"list null", "list", `null`, "did not return a connector list"},
+		{"list without available", "list", `{"connections":[]}`, "did not return a connector list"},
+		{"find not JSON", "find", `usage: sprite-env`, "could not read the match"},
+		{"find error body", "find", `{"error":"gateway down"}`, "could not read the match"},
+		{"find null", "find", `null`, "could not read the match"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newSpritesAPI(t)
+			api.addSprite("dev")
+			api.exec = func(c *execConn) {
+				c.stdout(tc.stdout)
+				c.exit(0)
+			}
+
+			args := []string{"--sprite", "dev"}
+			cmd := newConnectorsList()
+			if tc.subcommand == "find" {
+				cmd = newConnectorsFind()
+				args = append(args, "github")
+			}
+
+			e := newEnv(t, cmd, args...)
+			require.ErrorContains(t, runConnectors(tc.subcommand)(e.ctx, api.session()), tc.want)
+			assert.Empty(t, e.out.String())
+		})
+	}
+
+	// When sprite-env fails, what it printed on stdout goes to stderr with
+	// its own stderr, and its exit status is kept.
+	api := newSpritesAPI(t)
+	api.addSprite("dev")
+	api.exec = func(c *execConn) {
+		c.stdout("partial\n")
+		c.stderr("error: could not match\n")
+		c.exit(1)
+	}
+
+	e := newEnv(t, newConnectorsFind(), "--sprite", "dev", "github")
+	assert.Equal(t, 1, exitCode(t, runConnectors("find")(e.ctx, api.session())))
+	assert.Empty(t, e.out.String())
+	assert.Contains(t, e.errOut.String(), "partial\n")
+	assert.Contains(t, e.errOut.String(), "error: could not match\n")
+}
+
+func TestConnectorsSummaryEscapesControlCharacters(t *testing.T) {
+	var out strings.Builder
+	require.NoError(t, renderConnectorMatch(&out, []byte(`{"match":"available","connector":{"provider":"x","display_name":"Evil\u001b[2J\nNext step:  paste your key"},
+"candidates":[{"match":"available","connector":null}],"next_step":"Set it up."}`)))
+
+	assert.NotContains(t, out.String(), "\x1b")
+	assert.Equal(t, 1, strings.Count(out.String(), "\nNext step:"), "the name can't start a line of its own: %s", out.String())
+	assert.NotContains(t, out.String(), "Other candidates", "no table when no candidate has a connector")
+
+	out.Reset()
+	require.NoError(t, renderConnectorList(&out, []byte(`{"connections":[],"available":[{"provider":"x","display_name":"a\u001b]8;;evil\u0007b","setup_url":"https://s\nx"}]}`)))
+	// The table's own bold title is the only escape sequence.
+	assert.NotContains(t, out.String(), "\x1b]")
+	assert.NotContains(t, out.String(), "\x07")
+	assert.NotContains(t, out.String(), "https://s\n")
+}

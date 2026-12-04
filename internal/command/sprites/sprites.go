@@ -45,6 +45,7 @@ to use a Sprites API token instead.
 		newSessions(),
 		newFile(),
 		newProxy(),
+		newConnectors(),
 		newAPI(),
 	)
 

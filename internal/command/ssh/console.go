@@ -3,11 +3,13 @@ package ssh
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"os"
 	"runtime"
 	"slices"
 	"strings"
 	"time"
+	"unicode"
 
 	surveyterminal "github.com/AlecAivazis/survey/v2/terminal"
 	"github.com/docker/docker/pkg/ioutils"
@@ -153,11 +155,30 @@ needs one, and the container comes from that Machine.`
 
 	cmd := command.New(usage, short, long, runConsole, command.RequireFlapsSession, command.RequireAppName)
 
-	cmd.Args = cobra.MaximumNArgs(1)
+	cmd.Args = consoleArgs
 
 	stdArgsSSH(cmd)
 
 	return cmd
+}
+
+func consoleArgs(cmd *cobra.Command, args []string) error {
+	if len(args) == 0 || !cmd.Flags().Changed("command") {
+		return cobra.MaximumNArgs(1)(cmd, args)
+	}
+
+	if len(args) == 1 {
+		address := args[0]
+		// A bare word can be the positional hostname, even after -C.
+		if !strings.ContainsAny(address, "\"'();:") && strings.IndexFunc(address, unicode.IsSpace) < 0 {
+			return nil
+		}
+		if _, err := netip.ParseAddr(address); err == nil {
+			return nil
+		}
+	}
+
+	return errors.New("unexpected positional argument with --command: the shell may have split the remote command; pass the entire -C value as one quoted argument")
 }
 
 // SessionTarget selects where a session runs on the remote machine.
@@ -273,7 +294,7 @@ func relayRemoteExit(err error) error {
 func Console(ctx context.Context, sshClient *ssh.Client, cmd string, allocPTY bool, target SessionTarget) (err error) {
 	ctx, finishSession := tracing.StartWorkflowPhase(ctx, "open_session")
 	defer func() { finishSession(err) }()
-	cleanup, setupErr := setupConsole()
+	cleanup, setupErr := setupConsole(allocPTY)
 	if cleanup != nil {
 		defer cleanup()
 	}

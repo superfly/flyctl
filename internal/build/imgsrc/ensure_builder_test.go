@@ -183,6 +183,56 @@ func TestValidateBuilderNotStarted(t *testing.T) {
 	assert.NotNil(t, machine, "Go functions usually return either a value or an error, but this is not")
 }
 
+func TestValidateBuilderKind(t *testing.T) {
+	buildkitMachine := &fly.Machine{ID: "buildkit", State: "started", Config: &fly.MachineConfig{
+		Services: []fly.MachineService{{InternalPort: buildkitGRPCPort}},
+	}}
+	classicMachine := &fly.Machine{ID: "classic", State: "started", Config: &fly.MachineConfig{
+		Services: []fly.MachineService{{InternalPort: 8080}},
+	}}
+
+	stopped := func(m *fly.Machine) *fly.Machine {
+		c := *m
+		c.State = "stopped"
+		return &c
+	}
+
+	tests := []struct {
+		name        string
+		provisioner *Provisioner
+		machine     *fly.Machine
+		wantReplace bool
+	}{
+		{"classic build reuses classic builder", NewProvisionerUiexOrg(&uiex.Organization{}), classicMachine, false},
+		{"classic build replaces buildkit builder", NewProvisionerUiexOrg(&uiex.Organization{}), buildkitMachine, true},
+		{"buildkit build reuses buildkit builder", NewBuildkitProvisioner(&uiex.Organization{}, "", DefaultBuildkitImage), buildkitMachine, false},
+		{"buildkit build replaces classic builder", NewBuildkitProvisioner(&uiex.Organization{}, "", DefaultBuildkitImage), classicMachine, true},
+		{"classic build replaces stopped buildkit builder", NewProvisionerUiexOrg(&uiex.Organization{}), stopped(buildkitMachine), true},
+		{"buildkit build replaces stopped classic builder", NewBuildkitProvisioner(&uiex.Organization{}, "", DefaultBuildkitImage), stopped(classicMachine), true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := testingContext(t)
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+				GetVolumesFunc: func(ctx context.Context, appName string) ([]fly.Volume, error) {
+					return []fly.Volume{{ID: "vol"}}, nil
+				},
+				ListFunc: func(ctx context.Context, appName, state string) ([]*fly.Machine, error) {
+					return []*fly.Machine{tt.machine}, nil
+				},
+			})
+
+			machine, err := tt.provisioner.validateBuilder(ctx, &flaps.App{})
+			if tt.wantReplace {
+				assert.ErrorIs(t, err, ShouldReplaceBuilderMachine)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, tt.machine.ID, machine.ID)
+			}
+		})
+	}
+}
+
 func TestCreateBuilder(t *testing.T) {
 	ctx := testingContext(t)
 	assertOrg := authtest.Organization(t, 7)

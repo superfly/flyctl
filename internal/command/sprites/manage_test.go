@@ -22,8 +22,8 @@ func TestCommandTree(t *testing.T) {
 	root := New()
 
 	want := []string{
-		"api", "attach", "checkpoint", "config", "console", "create", "destroy", "exec",
-		"file", "info", "list", "proxy", "restore", "sessions", "url", "use",
+		"api", "attach", "checkpoint", "config", "connectors", "console", "create", "destroy",
+		"exec", "file", "info", "list", "proxy", "restore", "sessions", "url", "use",
 	}
 
 	var got []string
@@ -76,6 +76,7 @@ func TestCommandTree(t *testing.T) {
 	assert.ElementsMatch(t, []string{"edit", "push", "pull"}, subcommands("file"))
 	assert.ElementsMatch(t, []string{"update"}, subcommands("config"))
 	assert.ElementsMatch(t, []string{"update"}, subcommands("url"))
+	assert.ElementsMatch(t, []string{"list", "find"}, subcommands("connectors"))
 }
 
 func TestRequireSessionSkipsLoginWithEnvToken(t *testing.T) {

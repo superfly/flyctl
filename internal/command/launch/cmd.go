@@ -29,7 +29,7 @@ import (
 	"github.com/superfly/flyctl/internal/logger"
 	"github.com/superfly/flyctl/internal/metrics"
 	"github.com/superfly/flyctl/internal/prompt"
-	"github.com/superfly/flyctl/internal/state"
+	cmdstate "github.com/superfly/flyctl/internal/state"
 	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/iostreams"
@@ -334,7 +334,7 @@ func setupFromTemplate(ctx context.Context) (context.Context, *appconfig.Config,
 			return ctx, nil, fmt.Errorf("failed determining working directory: %w", err)
 		}
 
-		ctx = state.WithWorkingDirectory(ctx, wd)
+		ctx = cmdstate.WithWorkingDirectory(ctx, wd)
 		parentConfig = appconfig.ConfigFromContext(ctx)
 	}
 
@@ -659,7 +659,11 @@ func run(ctx context.Context) (err error) {
 	}
 
 	if editInUi {
-		err = state.EditInWebUi(ctx)
+		uiCtx, err := cmdstate.WithLocalHostname(ctx)
+		if err != nil {
+			return err
+		}
+		err = state.EditInWebUi(uiCtx)
 		if err != nil {
 			return err
 		}

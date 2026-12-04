@@ -6,11 +6,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
+	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
@@ -674,4 +677,55 @@ func TestRunUsersRotatePasswordRecoveryOutputFailure(t *testing.T) {
 		require.Equal(t, 1, reads)
 		require.NotContains(t, err.Error()+stderr.String(), "sensitive-current-password")
 	}
+}
+
+// A create user error from the public API names the cluster, shortens the
+// body, keeps the Request ID and, when the user may exist, says to check.
+func TestRunUsersCreatePublicAPIError(t *testing.T) {
+	ctx, _, _ := usersTestContext(t, false)
+	require.NoError(t, flag.SetString(ctx, "username", "new_user"))
+	require.NoError(t, flag.SetString(ctx, "role", "writer"))
+	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{CreateManagedPostgresUserFunc: func(context.Context, string, flaps.CreateManagedPostgresUserRequest) (flaps.ManagedPostgresUser, error) {
+		return flaps.ManagedPostgresUser{}, fmt.Errorf("failed to create Managed Postgres user: %w", &flaps.FlapsError{
+			OriginalError:      errors.New("request returned non-2xx status: 502: <html>bad gateway</html>"),
+			ResponseStatusCode: http.StatusBadGateway,
+			ResponseBody:       []byte("<html>bad gateway</html>"),
+			FlyRequestId:       "req-1",
+		})
+	}})
+
+	err := RunUsersCreate(ctx, "mpg-123")
+	require.EqualError(t, err, "failed to create user: the API returned status 502 for cluster mpg-123: <html>bad gateway</html>"+
+		"; the user may have been created anyway, so run `fly mpg users list mpg-123` before retrying")
+	require.Equal(t, "req-1", flaps.GetErrorRequestID(err))
+}
+
+// Creating a user isn't idempotent, so the request must not be retried on a
+// 502 or 503: the retry would fail with "already exists" if the first try
+// created the user.
+func TestRunUsersCreateIsNotRetried(t *testing.T) {
+	hits := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	httpClient, err := fly.NewHTTPClient(nil, http.DefaultTransport)
+	require.NoError(t, err)
+
+	ctx, _, _ := usersTestContext(t, false)
+	require.NoError(t, flag.SetString(ctx, "username", "new_user"))
+	require.NoError(t, flag.SetString(ctx, "role", "writer"))
+	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{CreateManagedPostgresUserFunc: func(ctx context.Context, _ string, _ flaps.CreateManagedPostgresUserRequest) (flaps.ManagedPostgresUser, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL, nil)
+		require.NoError(t, err)
+		res, err := httpClient.Do(req)
+		require.NoError(t, err)
+		res.Body.Close()
+
+		return flaps.ManagedPostgresUser{}, &flaps.FlapsError{OriginalError: errors.New("unavailable"), ResponseStatusCode: res.StatusCode}
+	}})
+
+	require.Error(t, RunUsersCreate(ctx, "mpg-123"))
+	require.Equal(t, 1, hits)
 }
