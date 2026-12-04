@@ -483,22 +483,40 @@ func (c *Client) CreateUserWithRole(ctx context.Context, id string, input Create
 	req.Header.Add("Authorization", "Bearer "+cfg.Tokens.GraphQL())
 	req.Header.Add("Content-Type", "application/json")
 
-	res, err := c.HTTPClient().Do(req)
+	res, err := c.HTTPClient().Do(req.WithContext(fly.WithoutHTTPRetries(ctx)))
 	if err != nil {
-		return response, err
+		return response, mpg.TransportCreateUserError(id, err)
 	}
 	defer res.Body.Close()
 
-	body, err := io.ReadAll(res.Body)
+	body, err := io.ReadAll(io.LimitReader(res.Body, mpg.MaxResponseBody))
 	if err != nil {
-		return response, fmt.Errorf("failed to read response body: %w", err)
+		return response, mpg.ReadCreateUserError(id, res.StatusCode, err)
 	}
 
 	switch res.StatusCode {
 	case http.StatusOK, http.StatusCreated:
-		if err = json.Unmarshal(body, &response); err != nil {
-			return response, fmt.Errorf("failed to decode response: %w", err)
+		// The API (ui-ex PostgresV2Controller.create_user) answers 2xx only
+		// when the user was created. Its data is pg-admin's user, {"username",
+		// "password", "role"}, or {} when pg-admin sent no body; it has no
+		// "name". Its role is pg-admin's encoded one (MANAGED_ROLE_WRITER), so
+		// the requested role, which --role accepts, is shown instead. So the created user is the
+		// requested one unless the response says otherwise.
+		var created struct {
+			Data struct {
+				Name     string `json:"name"`
+				Username string `json:"username"`
+				Role     string `json:"role"`
+			} `json:"data"`
 		}
+		if err = json.Unmarshal(body, &created); err != nil {
+			return response, fmt.Errorf("could not decode the API response for cluster %s (status %d): %w%s", id, res.StatusCode, err, mpg.UserMayExistHint(id))
+		}
+		// The API doesn't send an error with a 2xx, but a proxy might.
+		if created.Data.Name == "" && created.Data.Username == "" && mpg.HasAPIErrorMessage(body) {
+			return response, mpg.NoUserError(id, res.StatusCode, body)
+		}
+		response.Data = User{Name: firstNonEmpty(created.Data.Name, created.Data.Username, input.Username), Role: firstNonEmpty(input.Role, created.Data.Role)}
 
 		return response, nil
 	case http.StatusNotFound:
@@ -506,7 +524,7 @@ func (c *Client) CreateUserWithRole(ctx context.Context, id string, input Create
 	case http.StatusForbidden:
 		return response, fmt.Errorf("access denied: you don't have permission to create users for cluster %s", id)
 	default:
-		return response, fmt.Errorf("failed to create user (status %d): %s", res.StatusCode, string(body))
+		return response, mpg.CreateUserError(id, res.StatusCode, body)
 	}
 }
 
@@ -1108,4 +1126,14 @@ func (c *Client) DeleteAttachment(ctx context.Context, clusterId string, appName
 	default:
 		return response, fmt.Errorf("failed to delete attachment (status %d): %s", res.StatusCode, string(body))
 	}
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+
+	return ""
 }
