@@ -55,6 +55,9 @@ if [[ -n "$group" ]]; then
     case "$group" in
         apps)
             test_pattern="^TestAppsV2"
+            # Each test owns a random app and workdir. Cap this shard lower
+            # because its longest cases exercise multiple Machine lifecycles.
+            test_parallel=2
             ;;
         deploy)
             test_pattern="^Test(FlyDeploy|Deploy)"
