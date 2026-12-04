@@ -12,14 +12,24 @@ import (
 
 // DNSRecord represents an individual DNS record that should be created.
 type DNSRecord struct {
-	Type    string `json:"type"`
-	Name    string `json:"name"`
-	Value   string `json:"value"`
-	Purpose string `json:"purpose,omitempty"`
+	Type  string `json:"type"`
+	Name  string `json:"name"`
+	Value string `json:"value"`
 }
 
+// Stable identifiers for routing options and additional records, for scripts
+// to match on instead of the human-readable names.
+const (
+	RoutingKindAddresses        = "a_aaaa"
+	RoutingKindCNAME            = "cname"
+	AdditionalKindACMEChallenge = "acme_challenge"
+	AdditionalKindOwnership     = "ownership"
+)
+
 // RoutingOption represents a routing configuration choice (e.g. A/AAAA or CNAME).
+// Create the records of one option, not all of them.
 type RoutingOption struct {
+	Kind        string      `json:"kind"`
 	Name        string      `json:"name"`
 	Recommended bool        `json:"recommended,omitempty"`
 	Records     []DNSRecord `json:"records"`
@@ -27,6 +37,7 @@ type RoutingOption struct {
 
 // AdditionalRecord represents supplemental DNS records such as ACME challenge or ownership verification.
 type AdditionalRecord struct {
+	Kind    string `json:"kind"`
 	Type    string `json:"type"`
 	Name    string `json:"name"`
 	Value   string `json:"value"`
@@ -101,6 +112,7 @@ func computeDNSOptions(hostname string, resp *fly.CertificateDetailResponse) DNS
 			}
 
 			opts.RoutingOptions = append(opts.RoutingOptions, RoutingOption{
+				Kind:        RoutingKindAddresses,
 				Name:        "A and AAAA Records",
 				Recommended: showCNAME,
 				Records:     records,
@@ -109,6 +121,7 @@ func computeDNSOptions(hostname string, resp *fly.CertificateDetailResponse) DNS
 
 		if showCNAME {
 			opts.RoutingOptions = append(opts.RoutingOptions, RoutingOption{
+				Kind:        RoutingKindCNAME,
 				Name:        "CNAME Record",
 				Recommended: false,
 				Records: []DNSRecord{
@@ -126,7 +139,9 @@ func computeDNSOptions(hostname string, resp *fly.CertificateDetailResponse) DNS
 	showACME := hasACME && acme.Name != "" && acme.Target != ""
 
 	ownership := resp.DNSRequirements.Ownership
-	showOwnership := ownership.Name != "" && (!hasACME || hasCustom || !isWildcard)
+	// Without a value there is no record to create, so leave it out rather
+	// than hand scripts a TXT record with an empty value.
+	showOwnership := ownership.Name != "" && ownership.AppValue != "" && (!hasACME || hasCustom || !isWildcard)
 
 	if showACME {
 		purpose := "Only needed if you want to generate the certificate before directing traffic to your application."
@@ -134,6 +149,7 @@ func computeDNSOptions(hostname string, resp *fly.CertificateDetailResponse) DNS
 			purpose = "Required to issue fly-managed wildcard certificates."
 		}
 		opts.AdditionalRecords = append(opts.AdditionalRecords, AdditionalRecord{
+			Kind:    AdditionalKindACMEChallenge,
 			Type:    "CNAME",
 			Name:    acme.Name,
 			Value:   acme.Target,
@@ -148,6 +164,7 @@ func computeDNSOptions(hostname string, resp *fly.CertificateDetailResponse) DNS
 			purpose = "Required to verify ownership for custom wildcard certificates."
 		}
 		opts.AdditionalRecords = append(opts.AdditionalRecords, AdditionalRecord{
+			Kind:    AdditionalKindOwnership,
 			Type:    "TXT",
 			Name:    ownership.Name,
 			Value:   ownership.AppValue,

@@ -123,6 +123,7 @@ func TestCertificatesSetupJSONIncludesDNSOptions(t *testing.T) {
 	assert.False(t, got.DNSOptions.IsApex)
 
 	require.Len(t, got.DNSOptions.RoutingOptions, 2)
+	assert.Equal(t, RoutingKindAddresses, got.DNSOptions.RoutingOptions[0].Kind)
 	assert.Equal(t, "A and AAAA Records", got.DNSOptions.RoutingOptions[0].Name)
 	assert.True(t, got.DNSOptions.RoutingOptions[0].Recommended)
 	require.Len(t, got.DNSOptions.RoutingOptions[0].Records, 2)
@@ -131,6 +132,7 @@ func TestCertificatesSetupJSONIncludesDNSOptions(t *testing.T) {
 	assert.Equal(t, "AAAA", got.DNSOptions.RoutingOptions[0].Records[1].Type)
 	assert.Equal(t, "2a09:8280:1::1", got.DNSOptions.RoutingOptions[0].Records[1].Value)
 
+	assert.Equal(t, RoutingKindCNAME, got.DNSOptions.RoutingOptions[1].Kind)
 	assert.Equal(t, "CNAME Record", got.DNSOptions.RoutingOptions[1].Name)
 	assert.False(t, got.DNSOptions.RoutingOptions[1].Recommended)
 	require.Len(t, got.DNSOptions.RoutingOptions[1].Records, 1)
@@ -173,6 +175,7 @@ func TestCertificatesSetupJSON_WildcardACME(t *testing.T) {
 
 	require.Len(t, got.DNSOptions.AdditionalRecords, 1)
 	acmeRec := got.DNSOptions.AdditionalRecords[0]
+	assert.Equal(t, AdditionalKindACMEChallenge, acmeRec.Kind)
 	assert.Equal(t, "CNAME", acmeRec.Type)
 	assert.Equal(t, "_acme-challenge.example.com", acmeRec.Name)
 	assert.Equal(t, "example.com.fw3d.flydns.net", acmeRec.Value)
@@ -203,9 +206,57 @@ func TestCertificatesSetupJSON_CustomWildcardOwnership(t *testing.T) {
 
 	require.Len(t, got.DNSOptions.AdditionalRecords, 1)
 	ownerRec := got.DNSOptions.AdditionalRecords[0]
+	assert.Equal(t, AdditionalKindOwnership, ownerRec.Kind)
 	assert.Equal(t, "TXT", ownerRec.Type)
 	assert.Equal(t, "_fly-ownership.example.com", ownerRec.Name)
 	assert.Equal(t, "fly-verify-token-12345", ownerRec.Value)
 	assert.Equal(t, "Ownership TXT Record", ownerRec.Title)
 	assert.Contains(t, ownerRec.Purpose, "Required to verify ownership for custom wildcard certificates.")
+}
+
+// An ownership requirement without a value has no record to create, so it
+// must not show up as a TXT record with an empty value.
+func TestCertificatesSetupJSON_OwnershipWithoutValueOmitted(t *testing.T) {
+	resp := setupResponse()
+	resp.DNSRequirements.Ownership.Name = "_fly-ownership.www.example.com"
+
+	ctx, stdout, _ := setupContext(t, []string{"--json", "www.example.com"}, func(context.Context, string, string) (*fly.CertificateDetailResponse, error) {
+		return resp, nil
+	})
+
+	require.NoError(t, runCertificatesSetup(ctx))
+
+	var got CertificatesSetupResponse
+	require.NoError(t, json.Unmarshal([]byte(stdout()), &got))
+	for _, rec := range got.DNSOptions.AdditionalRecords {
+		assert.NotEqual(t, AdditionalKindOwnership, rec.Kind)
+	}
+}
+
+// Adding dns_options must not change anything that was already in the
+// output: every existing top-level key keeps its exact value.
+func TestCertificatesSetupJSONBackwardCompatible(t *testing.T) {
+	resp := setupResponse()
+	resp.DNSRequirements.ACMEChallenge.Name = "_acme-challenge.www.example.com"
+	resp.DNSRequirements.ACMEChallenge.Target = "www.example.com.fw3d.flydns.net"
+
+	old, err := json.Marshal(resp)
+	require.NoError(t, err)
+	var want map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(old, &want))
+
+	ctx, stdout, _ := setupContext(t, []string{"--json", "www.example.com"}, func(context.Context, string, string) (*fly.CertificateDetailResponse, error) {
+		return resp, nil
+	})
+	require.NoError(t, runCertificatesSetup(ctx))
+
+	var got map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal([]byte(stdout()), &got))
+
+	require.Contains(t, got, "dns_options")
+	delete(got, "dns_options")
+	require.Len(t, got, len(want))
+	for k, v := range want {
+		assert.JSONEq(t, string(v), string(got[k]), "key %q changed", k)
+	}
 }
