@@ -134,7 +134,7 @@ func TestDepotFailureReporting(t *testing.T) {
 			}})
 			ios, _, _, _ := iostreams.Test()
 			b := newBuild(42, false)
-			_, buildErr := depotBuild(ctx, ios, ImageOptions{AppName: "test"}, "", b, DepotBuilderScopeOrganization)
+			_, buildErr := depotBuild(ctx, ios, ImageOptions{AppName: "test"}, "", b, DepotBuilderScopeOrganization, depotProvisionTimeout)
 			require.Error(t, buildErr)
 			if tc.wantIs != nil {
 				require.ErrorIs(t, buildErr, tc.wantIs)
