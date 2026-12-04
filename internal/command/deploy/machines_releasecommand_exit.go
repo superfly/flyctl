@@ -13,14 +13,73 @@ import (
 )
 
 // Carries an already-verified exit through the existing Start retry loop.
-var errVerifiedReleaseExit = errors.New("release command already completed successfully")
+var (
+	errReleaseCommandStartTimedOut = errors.New("release command Start timed out while the Machine was starting")
+	errVerifiedReleaseExit         = errors.New("release command already completed successfully")
+)
 
 func (md *machineDeployment) checkReleaseCommandStart(ctx context.Context, expected *fly.Machine, startErr error) error {
+	if releaseCommandStartTimedOut(startErr) {
+		return errReleaseCommandStartTimedOut
+	}
 	verified, err := md.finishReleaseCommandStart(ctx, expected, startErr)
 	if verified {
 		return errVerifiedReleaseExit
 	}
+
 	return err
+}
+
+func (md *machineDeployment) explicitReleaseExitCode(ctx context.Context, expected *fly.Machine, eventID string) (int, error) {
+	if expected == nil || expected.ID == "" || expected.InstanceID == "" || eventID == "" {
+		return -1, errors.New("missing Machine, version, or exit event identity")
+	}
+	reader, ok := md.flapsClient.(releaseHistoryReader)
+	if !ok {
+		return -1, errors.New("client does not support release history reads")
+	}
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	var receipt struct {
+		ID         string
+		InstanceID string `json:"instance_id"`
+		Version    string
+		Events     []releaseHistoryEvent
+	}
+	if err := reader.GetMachineVersion(ctx, md.app.Name, expected.ID, expected.InstanceID, &receipt); err != nil {
+		return -1, err
+	}
+	if receipt.ID != expected.ID || receipt.InstanceID != expected.InstanceID || (receipt.Version != "" && receipt.Version != expected.InstanceID) {
+		return -1, errors.New("Machine identity or version changed")
+	}
+	for _, event := range receipt.Events {
+		if event.ID != eventID {
+			continue
+		}
+		if event.Type != "exit" || event.Status != "stopped" {
+			return -1, errors.New("event identity does not refer to an exit")
+		}
+		exit := event.Request.Exit
+		if event.Request.Monitor != nil {
+			if exit != nil {
+				return -1, errors.New("exit event has conflicting payloads")
+			}
+			exit = event.Request.Monitor.Exit
+		}
+		if exit == nil || exit.ExitCode == nil {
+			return -1, errors.New("release command exit event has no explicit exit code")
+		}
+
+		return *exit.ExitCode, nil
+	}
+
+	return -1, errors.New("release command exit event changed during verification")
+}
+
+func releaseCommandStartTimedOut(err error) bool {
+	var flapsErr *flaps.FlapsError
+	return errors.As(err, &flapsErr) && flapsErr.ResponseStatusCode == http.StatusRequestTimeout &&
+		flapsErr.Error() == "deadline_exceeded: failed to wait for machine to be started"
 }
 
 func (md *machineDeployment) finishReleaseCommandStart(ctx context.Context, expected *fly.Machine, startErr error) (bool, error) {
