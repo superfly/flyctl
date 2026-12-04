@@ -127,7 +127,8 @@ func TestFetchReleaseTimestamps(t *testing.T) {
 			gotLimit = limit
 			return []uiex.Release{{Version: 3, CreatedAt: releaseV1}, {Version: 4, CreatedAt: releaseV1.Add(time.Hour)}}, nil
 		}}
-		got := fetchReleaseTimestamps(t.Context(), ui, "app", []string{"3", "3", ""})
+		got, err := fetchReleaseTimestamps(t.Context(), ui, "app", []string{"3", "3", ""})
+		require.NoError(t, err)
 		assert.Equal(t, 20, gotLimit, "minimum page size")
 		assert.Equal(t, map[string]time.Time{"3": releaseV1}, got)
 	})
@@ -141,7 +142,8 @@ func TestFetchReleaseTimestamps(t *testing.T) {
 			assert.Equal(t, 200, limit)
 			return nil, nil
 		}}
-		fetchReleaseTimestamps(t.Context(), ui, "app", versions)
+		_, err := fetchReleaseTimestamps(t.Context(), ui, "app", versions)
+		require.NoError(t, err)
 	})
 
 	t.Run("no call without versions or client", func(t *testing.T) {
@@ -149,9 +151,63 @@ func TestFetchReleaseTimestamps(t *testing.T) {
 			t.Fatal("unexpected call")
 			return nil, nil
 		}}
-		assert.Empty(t, fetchReleaseTimestamps(t.Context(), ui, "app", nil))
-		assert.Empty(t, fetchReleaseTimestamps(t.Context(), ui, "app", []string{""}))
-		assert.Empty(t, fetchReleaseTimestamps(t.Context(), nil, "app", []string{"1"}))
+		for _, versions := range [][]string{nil, {""}} {
+			got, err := fetchReleaseTimestamps(t.Context(), ui, "app", versions)
+			require.NoError(t, err)
+			assert.Empty(t, got)
+		}
+	})
+
+	t.Run("errors when releases cannot be looked up", func(t *testing.T) {
+		_, err := fetchReleaseTimestamps(t.Context(), nil, "app", []string{"1"})
+		assert.Error(t, err)
+
+		boom := errors.New("boom")
+		ui := &mock.UiexClient{ListReleasesFunc: func(context.Context, string, int) ([]uiex.Release, error) {
+			return nil, boom
+		}}
+		_, err = fetchReleaseTimestamps(t.Context(), ui, "app", []string{"1"})
+		assert.ErrorIs(t, err, boom)
+	})
+}
+
+// A secret set before the running release is deployed. If flyctl can't list
+// the Machines or their releases it must not tell the user to redeploy.
+func TestBuildSecretRowsOmitsStatusWhenLookupsFail(t *testing.T) {
+	secrets := []fly.AppSecret{secretUpdatedAt("A", releaseV1.Add(-time.Hour))}
+	machines := []*fly.Machine{machineOnRelease("m1", "started", "1")}
+	releases := []uiex.Release{{Version: 1, CreatedAt: releaseV1}}
+
+	t.Run("machines", func(t *testing.T) {
+		flaps, ui := listClients(secrets, machines, releases)
+		flaps.ListFlyAppsMachinesFunc = func(context.Context, string) ([]*fly.Machine, *fly.Machine, error) {
+			return nil, nil, errors.New("machines unavailable")
+		}
+		rows, _, staged, partial, statusAvailable, err := buildSecretRows(t.Context(), flaps, ui, "app")
+		require.NoError(t, err)
+		assert.False(t, statusAvailable)
+		assert.Zero(t, staged+partial)
+		assert.Equal(t, [][]string{{"A", "d-A"}}, rows)
+	})
+
+	t.Run("releases", func(t *testing.T) {
+		flaps, ui := listClients(secrets, machines, releases)
+		ui.ListReleasesFunc = func(context.Context, string, int) ([]uiex.Release, error) {
+			return nil, errors.New("releases unavailable")
+		}
+		rows, _, staged, partial, statusAvailable, err := buildSecretRows(t.Context(), flaps, ui, "app")
+		require.NoError(t, err)
+		assert.False(t, statusAvailable)
+		assert.Zero(t, staged+partial)
+		assert.Equal(t, [][]string{{"A", "d-A"}}, rows)
+	})
+
+	t.Run("lookups succeed", func(t *testing.T) {
+		flaps, ui := listClients(secrets, machines, releases)
+		rows, _, _, _, statusAvailable, err := buildSecretRows(t.Context(), flaps, ui, "app")
+		require.NoError(t, err)
+		assert.True(t, statusAvailable)
+		assert.Equal(t, [][]string{{"A", "d-A", "Deployed"}}, rows)
 	})
 }
 

@@ -2,6 +2,7 @@ package secrets
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -139,8 +140,10 @@ func buildSecretRows(ctx context.Context, flapsClient flapsutil.FlapsClient, uie
 	// Get machines to compute deployment status
 	machines, _, err := flapsClient.ListFlyAppsMachines(ctx, appName)
 	if err != nil {
-		// If we can't get machines, show secrets without status
-		machines = nil
+		// Without the machines there is no way to tell what is deployed, so
+		// show secrets without status rather than marking them all staged.
+		rows, secretsWithoutStatus := buildRowsWithoutStatus(secrets)
+		return rows, secretsWithoutStatus, 0, 0, false, nil
 	}
 
 	// Filter out destroyed/destroying machines
@@ -153,7 +156,12 @@ func buildSecretRows(ctx context.Context, flapsClient flapsutil.FlapsClient, uie
 	}
 
 	// Fetch release timestamps
-	releaseTimestamps := fetchReleaseTimestamps(ctx, uiexClient, appName, collectReleaseVersions(relevantMachines))
+	releaseTimestamps, err := fetchReleaseTimestamps(ctx, uiexClient, appName, collectReleaseVersions(relevantMachines))
+	if err != nil {
+		// Without release times every secret would look staged.
+		rows, secretsWithoutStatus := buildRowsWithoutStatus(secrets)
+		return rows, secretsWithoutStatus, 0, 0, false, nil
+	}
 
 	// Pre-compute version counts
 	versionCounts := buildVersionCounts(relevantMachines, releaseTimestamps)
@@ -376,11 +384,14 @@ func fetchReleaseTimestamps(
 	uiexClient uiexutil.Client,
 	appName string,
 	releaseVersions []string,
-) map[string]time.Time {
+) (map[string]time.Time, error) {
 	timestamps := make(map[string]time.Time)
 
-	if uiexClient == nil || len(releaseVersions) == 0 {
-		return timestamps
+	if len(releaseVersions) == 0 {
+		return timestamps, nil
+	}
+	if uiexClient == nil {
+		return nil, errors.New("no client to look up releases")
 	}
 
 	uniqueVersions := make(map[string]struct{}, len(releaseVersions))
@@ -392,7 +403,7 @@ func fetchReleaseTimestamps(
 	}
 
 	if len(uniqueVersions) == 0 {
-		return timestamps
+		return timestamps, nil
 	}
 
 	limit := max(len(uniqueVersions)*2, 20)
@@ -402,7 +413,7 @@ func fetchReleaseTimestamps(
 
 	releases, err := uiexClient.ListReleases(ctx, appName, limit)
 	if err != nil {
-		return timestamps
+		return nil, err
 	}
 
 	for _, release := range releases {
@@ -412,7 +423,7 @@ func fetchReleaseTimestamps(
 		}
 	}
 
-	return timestamps
+	return timestamps, nil
 }
 
 // parseTimestamp attempts to parse a timestamp string into a time.Time.
