@@ -3,6 +3,7 @@ package cmdv2
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"net/url"
 	"strings"
@@ -529,6 +530,57 @@ func TestRunCreate_Credentials(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestRunCreate_JSON checks that --json prints only the result on stdout,
+// with the private connection string and a localhost string for fly mpg
+// proxy, and sends the progress text to stderr.
+func TestRunCreate_JSON(t *testing.T) {
+	io, _, stdout, stderr := iostreams.Test()
+	ctx := iostreams.NewContext(context.Background(), io)
+	flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	flags.String("region", "", "")
+	require.NoError(t, flags.Set("region", "iad"))
+	ctx = flagctx.NewContext(ctx, flags)
+
+	params := sampleParams()
+	params.OrgID = 7
+	params.JSONOutput = true
+	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+		GetRegionsFunc: func(context.Context) (*flaps.RegionData, error) {
+			return &flaps.RegionData{Regions: sampleRegions()}, nil
+		},
+		CreateManagedPostgresClusterFunc: func(context.Context, flaps.CreateManagedPostgresClusterRequest) (flaps.ManagedPostgresCluster, error) {
+			return flaps.ManagedPostgresCluster{ID: "mpg-123", Region: "iad", DiskSizeGB: 10, PostGISEnabled: true}, nil
+		},
+		GetManagedPostgresClusterFunc: func(context.Context, string) (flaps.ManagedPostgresCluster, error) {
+			return flaps.ManagedPostgresCluster{ID: "mpg-123", Status: flaps.ManagedPostgresStatusReady, Plan: "basic", Endpoints: clusterEndpoints()}, nil
+		},
+		GetManagedPostgresUserCredentialsFunc: func(context.Context, string, string) (flaps.ManagedPostgresUserCredentials, error) {
+			return flaps.ManagedPostgresUserCredentials{Username: "fly-user", Password: "p@ss"}, nil
+		},
+	})
+	ctx = mpgv2.NewContextWithClient(ctx, &mock.MpgV2Client{})
+
+	require.NoError(t, RunCreate(ctx, "my-org", params, samplePlan()))
+
+	var got map[string]any
+	require.NoError(t, json.Unmarshal(stdout.Bytes(), &got), "stdout must be only JSON\nstdout: %s", stdout.String())
+	require.Equal(t, map[string]any{
+		"id":                      "mpg-123",
+		"name":                    "my-cluster",
+		"organization":            "my-org",
+		"region":                  "iad",
+		"plan":                    "basic",
+		"volume_size_gb":          float64(10),
+		"postgis":                 true,
+		"connection_string":       "postgres://fly-user:p%40ss@pooler.example.test:6432/fly-db",
+		"proxy_command":           "fly mpg proxy mpg-123",
+		"proxy_connection_string": "postgres://fly-user:p%40ss@127.0.0.1:16380/fly-db",
+		"dashboard_url":           "https://fly.io/dashboard/my-org/managed_postgres/mpg-123",
+	}, got)
+	require.Contains(t, stderr.String(), "Waiting for cluster my-cluster (mpg-123) to be ready")
+	require.NotContains(t, stderr.String(), "Connection string")
 }
 
 // TestBuildConnectionURI is a focused unit test for the URL-construction

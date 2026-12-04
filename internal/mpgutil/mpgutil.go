@@ -16,6 +16,10 @@ const (
 	DefaultDatabase       = "fly-db"
 	DefaultPort           = 5432
 	DefaultPGMajorVersion = 17
+
+	// DefaultLocalProxyPort is the local port fly mpg proxy and
+	// fly mpg connect listen on unless told otherwise.
+	DefaultLocalProxyPort = "16380"
 )
 
 // supportedPGMajorVersions lists the Postgres major versions a new cluster can

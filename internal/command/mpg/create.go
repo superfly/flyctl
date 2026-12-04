@@ -14,6 +14,7 @@ import (
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/command"
 	cmdv2 "github.com/superfly/flyctl/internal/command/mpg/v2"
+	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/mpgutil"
 	"github.com/superfly/flyctl/internal/prompt"
@@ -37,6 +38,15 @@ defaults to Basic if the organization can use it, otherwise to the cheapest
 plan the organization can use (for example, Developer for Free organizations).
 If flyctl can't fetch the organization's plans, it defaults to Basic.
 
+The connection string reaches the cluster only over your organization's
+private network, from its apps. To connect from this machine, run
+` + "`fly mpg proxy`" + ` and use the cluster through localhost.
+
+With --json, progress goes to stderr and stdout gets one JSON object once
+the cluster is ready: its id, name, organization, region, plan, volume size,
+connection_string (private network only), and proxy_command with the
+proxy_connection_string to use while that command runs.
+
 You can stop waiting with Ctrl+C; the cluster keeps provisioning. Then use
 ` + "`fly mpg status`" + ` to check on it and ` + "`fly mpg attach`" + ` to connect an app.`
 	)
@@ -48,6 +58,7 @@ You can stop waiting with Ctrl+C; the cluster keeps provisioning. Then use
 
 	flag.Add(
 		cmd,
+		flag.JSONOutput(),
 		flag.Region(),
 		flag.Org(),
 		flag.String{
@@ -170,6 +181,7 @@ func runCreate(ctx context.Context) error {
 		Plan:           plan,
 		PGMajorVersion: pgMajorVersion,
 		PostGISEnabled: flag.GetBool(ctx, "enable-postgis-support"),
+		JSONOutput:     config.FromContext(ctx).JSONOutput,
 	}
 
 	// Without --volume-size no size is sent, so the API gives the cluster
