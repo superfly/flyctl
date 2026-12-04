@@ -447,6 +447,7 @@ func (md *machineDeployment) startRecoveredReleaseCommandMachine(ctx context.Con
 			if errors.As(err, &verifiedExit) {
 				releaseLease = true
 			}
+
 			return err
 		}
 		if resp == nil || resp.PreviousState != fly.MachineStateStopped {
