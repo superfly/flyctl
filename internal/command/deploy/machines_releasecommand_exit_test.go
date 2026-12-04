@@ -20,6 +20,7 @@ import (
 func TestFinishReleaseCommandStart(t *testing.T) {
 	const (
 		abrupt       = "aborted: machine exited abruptly"
+		stopped      = "aborted: machine failed to start, currently stopped"
 		machinesPath = "/v1/apps/test-app/machines"
 		machineID    = "release-fixture"
 	)
@@ -43,6 +44,9 @@ func TestFinishReleaseCommandStart(t *testing.T) {
 		{name: "successful start follows normal wait", status: 200},
 		{name: "missing pre-start observation", status: 409, message: abrupt, missingAnchor: true},
 		{name: "fast successful direct exit", status: 409, message: abrupt, wantRead: true, wantFastExit: true},
+		{name: "fast successful exit already stopped", status: 409, message: stopped, wantRead: true, wantFastExit: true},
+		{name: "already stopped with nonzero exit", status: 409, message: stopped, mutate: func(m *fly.Machine) { m.Events[0].Request.ExitEvent.ExitCode = 17 }, wantRead: true},
+		{name: "similar stopped conflict text", status: 409, message: stopped + " (old machine)"},
 		{name: "fast successful monitor exit", status: 409, message: abrupt, wantRead: true, monitorEvent: true, wantFastExit: true},
 		{name: "fast exit before started event", status: 409, message: abrupt, wantRead: true, wantFastExit: true, mutate: func(m *fly.Machine) { m.Events[1].Status = "starting" }},
 		{name: "start progressed from starting to started", status: 409, message: abrupt, wantRead: true, wantFastExit: true, mutate: func(m *fly.Machine) {
