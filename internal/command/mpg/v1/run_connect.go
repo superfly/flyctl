@@ -19,7 +19,7 @@ func RunConnect(ctx context.Context, clusterID string, resolvedOrgSlug string, p
 	io := iostreams.FromContext(ctx)
 	options := mpgutil.PsqlOptionsFromContext(ctx)
 
-	localProxyPort := "16380"
+	localProxyPort := mpgutil.DefaultLocalProxyPort
 
 	// Username selection: flag > prompt (if interactive) > empty (use default credentials)
 	username := flag.GetString(ctx, "username")
