@@ -278,7 +278,7 @@ func runCreateSprites(ctx context.Context) error {
 		token = narrowed
 	}
 
-	return printSpritesToken(ctx, apiURL, token, fmt.Sprintf("Created Sprites token %q in organization %s", name, org), narrowing)
+	return printSpritesToken(ctx, apiURL, token, fmt.Sprintf("Created Sprites token %q in organization %s", name, org), narrowing, nil)
 }
 
 // isSpritesMacaroon reports whether token is a macaroon, which can be
@@ -311,8 +311,9 @@ func narrowRoot(ctx context.Context, apiURL, org, token string, n spritestate.Na
 }
 
 // printSpritesToken prints token alone on stdout and what it allows on
-// stderr, or with --json both on stdout.
-func printSpritesToken(ctx context.Context, apiURL, token, headline string, n spritestate.Narrowing) error {
+// stderr, or with --json both on stdout. expiresAt, if known, is when the
+// token expires; otherwise the expiry n sets is shown.
+func printSpritesToken(ctx context.Context, apiURL, token, headline string, n spritestate.Narrowing, expiresAt *time.Time) error {
 	io := iostreams.FromContext(ctx)
 
 	if config.FromContext(ctx).JSONOutput {
@@ -335,16 +336,17 @@ func printSpritesToken(ctx context.Context, apiURL, token, headline string, n sp
 	fmt.Fprintln(io.Out, token)
 
 	fmt.Fprintln(io.ErrOut, headline)
-	for _, line := range describeNarrowing(n) {
+	for _, line := range describeNarrowing(n, expiresAt) {
 		fmt.Fprintln(io.ErrOut, "  "+line)
 	}
 
 	return nil
 }
 
-// describeNarrowing says in words what n allows.
-func describeNarrowing(n spritestate.Narrowing) []string {
-	if n.Empty() {
+// describeNarrowing says in words what n allows. expiresAt, if known, is
+// when the token expires.
+func describeNarrowing(n spritestate.Narrowing, expiresAt *time.Time) []string {
+	if n.Empty() && expiresAt == nil {
 		return []string{"Access: everything in the organization, until revoked"}
 	}
 
@@ -386,10 +388,13 @@ func describeNarrowing(n spritestate.Narrowing) []string {
 		}
 	}
 
-	if n.TTL > 0 {
+	switch {
+	case expiresAt != nil:
+		lines = append(lines, "Expires: "+expiresAt.UTC().Truncate(time.Second).Format(time.RFC3339))
+	case n.TTL > 0:
 		expires := time.Now().Add(time.Duration(n.TTL) * time.Second).UTC().Truncate(time.Second)
 		lines = append(lines, "Expires: "+expires.Format(time.RFC3339))
-	} else {
+	default:
 		lines = append(lines, "Expires: when revoked")
 	}
 
@@ -437,5 +442,14 @@ func runAttenuateSprites(ctx context.Context) error {
 		return fmt.Errorf("failed narrowing the Sprites token: %w", err)
 	}
 
-	return printSpritesToken(ctx, apiURL, narrowed, "Narrowed the Sprites token", narrowing)
+	// The narrowed token keeps the expiry of the token it narrows, which only
+	// the API knows. Not knowing it, the expiry the flags set is shown.
+	var expiresAt *time.Time
+	if !config.FromContext(ctx).JSONOutput {
+		if desc, err := spritestate.DescribeToken(ctx, apiURL, narrowed); err == nil {
+			expiresAt = desc.ExpiresAt
+		}
+	}
+
+	return printSpritesToken(ctx, apiURL, narrowed, "Narrowed the Sprites token", narrowing, expiresAt)
 }

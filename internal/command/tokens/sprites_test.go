@@ -254,7 +254,9 @@ func TestAttenuateSpritesToken(t *testing.T) {
 	require.Equal(t, narrowedSpritesToken+"\n", res.out)
 	require.Contains(t, res.errOut, "Narrowed the Sprites token")
 	require.Contains(t, res.errOut, "Sprite: web (read)")
-	require.Equal(t, []string{"POST /v1/tokens/attenuate"}, api.seen())
+	// The expiry is the narrowed token's own, as the API reports it.
+	require.Contains(t, res.errOut, "Expires: 2030-01-02T03:04:05Z")
+	require.Equal(t, []string{"POST /v1/tokens/attenuate", "GET /v1/tokens/self"}, api.seen())
 	require.Equal(t, map[string]any{"ttl": float64(2), "sprites": map[string]any{"web": []any{"read"}}},
 		api.body("POST /v1/tokens/attenuate"))
 }
