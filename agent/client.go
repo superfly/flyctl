@@ -70,10 +70,7 @@ func Establish(ctx context.Context, apiClient wireguard.WebClient) (*Client, err
 		return nil, err
 	}
 
-	// Seems like the flyctl agent version is set when the agent is started,
-	// so, in development, it can't ever be equal to the flyctl version,
-	// which seems to be set at build time.
-	if buildinfo.Version().Equal(resVer) || (buildinfo.Version().Channel == "dev" && buildinfo.Version().Newer(resVer)) {
+	if !replaceAgent(buildinfo.Version(), resVer) {
 		return c, nil
 	}
 
@@ -119,6 +116,23 @@ func Establish(ctx context.Context, apiClient wireguard.WebClient) (*Client, err
 	}
 
 	return started, err
+}
+
+// replaceAgent reports whether flyctl at version cli should shut down a
+// running agent at version running and start its own.
+//
+// Only an older agent is replaced. Shutting down a newer one gains nothing
+// and breaks the commands still using it: with two flyctl versions on one
+// machine (two installs, or a dev build next to a release), each would
+// otherwise restart the agent the other just started, killing the other's
+// tunnels mid-command. Agents must therefore keep serving clients older
+// than themselves.
+//
+// A bare `go run` build (channel "dev") doesn't replace an older agent
+// either: its version comes from the time it was built, so it is newer than
+// nearly any agent it meets.
+func replaceAgent(cli, running version.Version) bool {
+	return cli.Newer(running) && cli.Channel != "dev"
 }
 
 // Use fsnotify to wait until a file is deleted, fallback to a timeout on any error.
