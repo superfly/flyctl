@@ -148,7 +148,7 @@ func (c *Client) CreateUser(ctx context.Context, id string, input CreateUserInpu
 	}
 	defer res.Body.Close()
 
-	body, err := io.ReadAll(res.Body)
+	body, err := io.ReadAll(io.LimitReader(res.Body, mpg.MaxResponseBody))
 	if err != nil {
 		return response, mpg.ReadCreateUserError(id, res.StatusCode, err)
 	}
@@ -156,7 +156,7 @@ func (c *Client) CreateUser(ctx context.Context, id string, input CreateUserInpu
 	switch res.StatusCode {
 	case http.StatusOK, http.StatusCreated:
 		if err = json.Unmarshal(body, &response); err != nil {
-			return response, fmt.Errorf("could not decode the response from cluster %s (status %d): %w%s", id, res.StatusCode, err, mpg.UserMayExistHint(id))
+			return response, fmt.Errorf("could not decode the API response for cluster %s (status %d): %w%s", id, res.StatusCode, err, mpg.UserMayExistHint(id))
 		}
 
 		if !response.Ok {
@@ -198,7 +198,7 @@ func (c *Client) CreateUserWithRole(ctx context.Context, id string, input Create
 	}
 	defer res.Body.Close()
 
-	body, err := io.ReadAll(res.Body)
+	body, err := io.ReadAll(io.LimitReader(res.Body, mpg.MaxResponseBody))
 	if err != nil {
 		return response, mpg.ReadCreateUserError(id, res.StatusCode, err)
 	}
@@ -206,7 +206,10 @@ func (c *Client) CreateUserWithRole(ctx context.Context, id string, input Create
 	switch res.StatusCode {
 	case http.StatusOK, http.StatusCreated:
 		if err = json.Unmarshal(body, &response); err != nil {
-			return response, fmt.Errorf("could not decode the response from cluster %s (status %d): %w%s", id, res.StatusCode, err, mpg.UserMayExistHint(id))
+			return response, fmt.Errorf("could not decode the API response for cluster %s (status %d): %w%s", id, res.StatusCode, err, mpg.UserMayExistHint(id))
+		}
+		if response.Data.Name == "" {
+			return response, mpg.NoUserError(id, res.StatusCode, body)
 		}
 
 		return response, nil

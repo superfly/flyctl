@@ -31,7 +31,11 @@ func ResponseSnippet(status int, body []byte) string {
 	}, strings.ToValidUTF8(string(body), ""))
 	s = redactCredentials(strings.Join(strings.Fields(s), " "))
 	if s == "" {
-		return http.StatusText(status)
+		if text := http.StatusText(status); text != "" {
+			return text
+		}
+
+		return "empty response"
 	}
 
 	if len(s) > maxErrorBodyLen {
@@ -46,10 +50,12 @@ func ResponseSnippet(status int, body []byte) string {
 }
 
 var (
-	// postgres://user:secret@host → postgres://user:REDACTED@host
-	uriPassword = regexp.MustCompile(`(?i)(postgres(?:ql)?://[^:/@\s"]+:)[^@\s"]+@`)
-	// "password": "secret" → "password": "REDACTED"
-	jsonPassword = regexp.MustCompile(`(?i)("password"\s*:\s*")[^"]*"`)
+	// postgres://user:secret@host → postgres://user:REDACTED@host, also with
+	// JSON-escaped slashes (postgres:\/\/) and an empty user name.
+	uriPassword = regexp.MustCompile(`(?i)(postgres(?:ql)?:\\?/\\?/[^:/@\s"]*:)[^@\s"]+@`)
+	// "password": "secret" → "password": "REDACTED", for any key containing
+	// "pass" (db_password, pass, passwd), with escaped quotes in the value.
+	jsonPassword = regexp.MustCompile(`(?i)("[^"]*pass[^"]*"\s*:\s*")(?:[^"\\]|\\.)*"`)
 )
 
 // redactCredentials masks passwords in connection URIs and JSON password
@@ -62,10 +68,11 @@ func redactCredentials(s string) string {
 
 // userMayExist reports whether a create user request that got this status
 // may have created the user anyway: any status that doesn't show the request
-// was rejected, such as a server error or a proxy timeout.
+// was rejected, such as a server error or a proxy timeout (408, or 499 when
+// the proxy closed the connection). A 429 means the request was refused.
 func userMayExist(status int) bool {
 	switch status {
-	case http.StatusRequestTimeout, http.StatusTooManyRequests, 499:
+	case http.StatusRequestTimeout, 499:
 		return true
 	}
 
@@ -95,7 +102,22 @@ func CreateUserError(clusterID string, status int, body []byte) error {
 		hint = UserMayExistHint(clusterID)
 	}
 
-	return fmt.Errorf("cluster %s returned status %d: %s%s", clusterID, status, reason, hint)
+	return fmt.Errorf("the API returned status %d for cluster %s: %s%s", status, clusterID, reason, hint)
+}
+
+// MaxResponseBody caps how much of a create user response is read. A user
+// response is a few hundred bytes; anything larger is an error page.
+const MaxResponseBody = 1 << 20
+
+// NoUserError reports a 2xx create user response that names no user, such as
+// an error body sent with a success status. The user may exist anyway.
+func NoUserError(clusterID string, status int, body []byte) error {
+	reason := ResponseSnippet(status, body)
+	if msg := apiErrorMessage(body); msg != "" {
+		reason = ResponseSnippet(status, []byte(msg))
+	}
+
+	return fmt.Errorf("the API returned status %d for cluster %s but no user: %s%s", status, clusterID, reason, UserMayExistHint(clusterID))
 }
 
 // apiErrorMessage returns the message in a JSON error body, in any of the
@@ -135,5 +157,5 @@ func ReadCreateUserError(clusterID string, status int, err error) error {
 		hint = UserMayExistHint(clusterID)
 	}
 
-	return fmt.Errorf("could not read the response from cluster %s (status %d): %w%s", clusterID, status, err, hint)
+	return fmt.Errorf("could not read the API response for cluster %s (status %d): %w%s", clusterID, status, err, hint)
 }

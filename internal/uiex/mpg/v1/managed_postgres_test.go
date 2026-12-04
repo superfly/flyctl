@@ -385,7 +385,7 @@ func TestCreateUser_NonJSONErrorPreservesStatusAndClusterID(t *testing.T) {
 		t.Fatal("expected error for 502 response, got nil")
 	}
 
-	expectedError := "cluster cluster-xyz-123 returned status 502: " + proxyHTML +
+	expectedError := "the API returned status 502 for cluster cluster-xyz-123: " + proxyHTML +
 		"; the user may have been created anyway, so run `fly mpg users list cluster-xyz-123` before retrying"
 	if err.Error() != expectedError {
 		t.Errorf("expected error %q, got %q", expectedError, err.Error())
@@ -413,7 +413,7 @@ func TestCreateUser_JSONErrorDetail(t *testing.T) {
 		t.Fatal("expected error for 400 response, got nil")
 	}
 
-	expectedError := "cluster cluster-xyz-123 returned status 400: user already exists"
+	expectedError := "the API returned status 400 for cluster cluster-xyz-123: user already exists"
 	if err.Error() != expectedError {
 		t.Errorf("expected error %q, got %q", expectedError, err.Error())
 	}
@@ -475,32 +475,39 @@ func TestCreateUserWithRole_UnexpectedResponses(t *testing.T) {
 			name:   "proxy HTML page",
 			status: http.StatusBadGateway,
 			body:   "<html>\n<body>502 Bad Gateway</body>\n</html>\n",
-			want: "cluster c-1 returned status 502: <html> <body>502 Bad Gateway</body> </html>" +
+			want: "the API returned status 502 for cluster c-1: <html> <body>502 Bad Gateway</body> </html>" +
 				"; the user may have been created anyway, so run `fly mpg users list c-1` before retrying",
 		},
 		{
 			name:   "empty server error",
 			status: http.StatusServiceUnavailable,
-			want: "cluster c-1 returned status 503: Service Unavailable" +
+			want: "the API returned status 503 for cluster c-1: Service Unavailable" +
 				"; the user may have been created anyway, so run `fly mpg users list c-1` before retrying",
 		},
 		{
 			name:   "client error with JSON body",
 			status: http.StatusUnprocessableEntity,
 			body:   `{"errors":{"detail":"username is invalid"}}`,
-			want:   "cluster c-1 returned status 422: username is invalid",
+			want:   "the API returned status 422 for cluster c-1: username is invalid",
 		},
 		{
 			name:   "credentials in a JSON body are redacted",
 			status: http.StatusConflict,
 			body:   `{"connection_uri":"postgres://u:secret@host/db"}`,
-			want:   `cluster c-1 returned status 409: {"connection_uri":"postgres://u:REDACTED@host/db"}`,
+			want:   `the API returned status 409 for cluster c-1: {"connection_uri":"postgres://u:REDACTED@host/db"}`,
+		},
+		{
+			name:   "success with an error body and no user",
+			status: http.StatusCreated,
+			body:   `{"errors":{"detail":"role does not exist"}}`,
+			want: "the API returned status 201 for cluster c-1 but no user: role does not exist" +
+				"; the user may have been created anyway, so run `fly mpg users list c-1` before retrying",
 		},
 		{
 			name:   "success that isn't JSON",
 			status: http.StatusOK,
 			body:   "<html>oops</html>",
-			want: "could not decode the response from cluster c-1 (status 200): invalid character '<' looking for beginning of value" +
+			want: "could not decode the API response for cluster c-1 (status 200): invalid character '<' looking for beginning of value" +
 				"; the user may have been created anyway, so run `fly mpg users list c-1` before retrying",
 		},
 	}
