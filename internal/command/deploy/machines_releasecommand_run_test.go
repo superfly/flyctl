@@ -1,0 +1,137 @@
+package deploy
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/spf13/pflag"
+	"github.com/stretchr/testify/require"
+	fly "github.com/superfly/fly-go"
+	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/flyctl/internal/appconfig"
+	"github.com/superfly/flyctl/internal/config"
+	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/machine"
+	"github.com/superfly/flyctl/internal/mock"
+	"github.com/superfly/flyctl/iostreams"
+)
+
+func TestRunReleaseCommandStartTimeout(t *testing.T) {
+	const (
+		machineID = "release-fixture"
+		version   = "release-version"
+		machines  = "/v1/apps/test-app/machines"
+		timedOut  = "deadline_exceeded: failed to wait for machine to be started"
+	)
+	for _, tc := range []struct {
+		name         string
+		recovered    bool
+		startError   string
+		exit         string
+		wantErr      string
+		wantExitRead int
+	}{
+		{name: "ordinary start", exit: `{"exit_code":0}`},
+		{name: "timeout then exit 0", startError: timedOut, exit: `{"exit_code":0}`, wantExitRead: 1},
+		{name: "timeout then exit 7", startError: timedOut, exit: `{"exit_code":7}`, wantErr: "non-zero status of 7", wantExitRead: 1},
+		{name: "timeout then exit without a code", startError: timedOut, exit: `{}`, wantErr: "no explicit exit code", wantExitRead: 1},
+		{name: "other timeout still aborts", startError: "deadline_exceeded: machine still starting", exit: `{"exit_code":0}`, wantErr: "machine still starting"},
+		{name: "recovered create, timeout then exit 0", recovered: true, startError: timedOut, exit: `{"exit_code":0}`, wantExitRead: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				mu               sync.Mutex
+				created          fly.Machine
+				starts, exitRead int
+				started          bool
+			)
+			transport := releaseStartTransport(func(r *http.Request) (*http.Response, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				status, body := http.StatusOK, ""
+				switch r.Method + " " + r.URL.Path {
+				case "POST " + machines:
+					var input fly.LaunchMachineInput
+					if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+						return nil, err
+					}
+					created = fly.Machine{ID: machineID, InstanceID: version, State: fly.MachineStateStopped, Config: input.Config, Events: []*fly.MachineEvent{
+						{ID: "built", Type: "update", Status: "stopped"}, {ID: "created", Type: "launch", Status: "created"}, {ID: "pending", Type: "launch", Status: "pending"},
+					}}
+					if tc.recovered {
+						status = http.StatusRequestTimeout
+					}
+				case "GET " + machines:
+					out, err := json.Marshal([]fly.Machine{created})
+					require.NoError(t, err)
+					body = string(out)
+				case "POST " + machines + "/" + machineID + "/lease":
+					body = fmt.Sprintf(`{"status":"success","data":{"nonce":"lease","version":%q,"expires_at":%d}}`, version, time.Now().Add(2*time.Minute).Unix())
+				case "POST " + machines + "/" + machineID + "/start":
+					starts++
+					started = true
+					body = `{"status":"success","previous_state":"stopped"}`
+					if tc.startError != "" {
+						status, body = http.StatusRequestTimeout, fmt.Sprintf(`{"error":%q}`, tc.startError)
+					}
+				case "GET " + machines + "/" + machineID + "/wait":
+				case "GET " + machines + "/" + machineID:
+					if r.URL.Query().Get("version") != "" {
+						exitRead++
+					}
+					if started {
+						body = fmt.Sprintf(`{"id":%q,"instance_id":%q,"state":"destroyed","events":[`+
+							`{"id":"exit","type":"exit","status":"stopped","request":{"exit_event":%s}},`+
+							`{"id":"start","type":"start","status":"started"}]}`, machineID, version, tc.exit)
+					}
+				default:
+					return nil, fmt.Errorf("unexpected request %s %s", r.Method, r.URL)
+				}
+				if body == "" && status == http.StatusOK {
+					out, err := json.Marshal(created)
+					require.NoError(t, err)
+					body = string(out)
+				}
+
+				return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+			})
+			client, err := flaps.NewWithOptions(t.Context(), flaps.NewClientOpts{Transport: transport})
+			require.NoError(t, err)
+			ios, _, _, _ := iostreams.Test()
+			flags := pflag.NewFlagSet("deploy", pflag.ContinueOnError)
+			flags.Bool("verbose", false, "")
+			ctx := flag.NewContext(config.NewContext(iostreams.NewContext(t.Context(), ios), &config.Config{}), flags)
+			ctx = appconfig.WithName(ctx, "test-app")
+			md := machineDeployment{
+				app:       &flaps.App{Name: "test-app"},
+				appConfig: &appconfig.Config{AppName: "test-app", Deploy: &appconfig.Deploy{ReleaseCommand: "true"}},
+				apiClient: &mock.Client{GetAppLogsFunc: func(context.Context, string, string, string, string) ([]fly.LogEntry, string, error) {
+					// Ends the log stream so a failed release does not wait 20 seconds for logs.
+					return []fly.LogEntry{{Timestamp: time.Now().Format(time.RFC3339Nano), Message: "Main child exited normally with code: 0"}}, "", nil
+				}},
+				flapsClient: client, io: ios, colorize: ios.ColorScheme(), img: "registry.example.invalid/test-app:fixture",
+				machineSet:            machine.NewMachineSet(client, ios, "test-app", nil, false),
+				releaseCommandMachine: machine.NewMachineSet(client, ios, "test-app", nil, false),
+				releaseId:             "fixture-release", waitTimeout: 2 * time.Second, releaseCmdTimeout: 2 * time.Second,
+			}
+
+			err = md.runReleaseCommand(ctx, "release")
+			mu.Lock()
+			defer mu.Unlock()
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+			}
+			require.Equal(t, 1, starts)
+			require.Equal(t, tc.wantExitRead, exitRead)
+		})
+	}
+}
