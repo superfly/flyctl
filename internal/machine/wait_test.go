@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	fly "github.com/superfly/fly-go"
@@ -20,6 +21,10 @@ import (
 )
 
 func TestWaitForStartWithoutConfig(t *testing.T) {
+	synctest.Test(t, testWaitForStartWithoutConfig)
+}
+
+func testWaitForStartWithoutConfig(t *testing.T) {
 	attempts := 0
 	client := &mock.FlapsClient{WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error {
 		attempts++
@@ -49,24 +54,26 @@ func TestWaitForFirstStartWithoutRestart(t *testing.T) {
 		{"created", 400, false},
 	} {
 		t.Run(fmt.Sprintf("%s/%d", tc.state, tc.status), func(t *testing.T) {
-			calls := 0
-			client := &mock.FlapsClient{WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error {
-				calls++
-				if calls == 1 {
-					return &flaps.FlapsError{ResponseStatusCode: tc.status, OriginalError: fmt.Errorf("deadline_exceeded: machine failed to reach desired state, started, currently %s", tc.state)}
-				}
-				return nil
-			}}
-			ctx := flapsutil.NewContextWithClient(t.Context(), client)
-			m := &fly.Machine{ID: "m1", Version: "01KB1234567890123456789ABC", Config: &fly.MachineConfig{Restart: &fly.MachineRestart{Policy: fly.MachineRestartPolicyNo}}}
-			err := WaitForStartOrStop(ctx, "app", m, "start", time.Minute)
-			if tc.wantRetry {
-				if err != nil || calls != 2 {
+			synctest.Test(t, func(t *testing.T) {
+				calls := 0
+				client := &mock.FlapsClient{WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error {
+					calls++
+					if calls == 1 {
+						return &flaps.FlapsError{ResponseStatusCode: tc.status, OriginalError: fmt.Errorf("deadline_exceeded: machine failed to reach desired state, started, currently %s", tc.state)}
+					}
+					return nil
+				}}
+				ctx := flapsutil.NewContextWithClient(t.Context(), client)
+				m := &fly.Machine{ID: "m1", Version: "01KB1234567890123456789ABC", Config: &fly.MachineConfig{Restart: &fly.MachineRestart{Policy: fly.MachineRestartPolicyNo}}}
+				err := WaitForStartOrStop(ctx, "app", m, "start", time.Minute)
+				if tc.wantRetry {
+					if err != nil || calls != 2 {
+						t.Fatalf("waits=%d, err=%v", calls, err)
+					}
+				} else if err == nil || calls != 1 {
 					t.Fatalf("waits=%d, err=%v", calls, err)
 				}
-			} else if err == nil || calls != 1 {
-				t.Fatalf("waits=%d, err=%v", calls, err)
-			}
+			})
 		})
 	}
 }
@@ -163,40 +170,42 @@ func TestWaitForAutoDestroyedLaunch(t *testing.T) {
 		{"still creating", &fly.Machine{ID: "m", Version: "v", State: "created"}, "started", 2, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			waits, gets := 0, 0
-			client := &mock.FlapsClient{
-				WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error {
-					waits++
-					if waits == 1 {
-						return missing
-					}
-					return nil
-				},
-				GetFunc: func(_ context.Context, app, id string) (*fly.Machine, error) {
-					gets++
-					if app != "app" || id != "m" {
-						t.Fatalf("unexpected lookup %s/%s", app, id)
-					}
-					if tc.current == nil {
-						return nil, missing
-					}
+			synctest.Test(t, func(t *testing.T) {
+				waits, gets := 0, 0
+				client := &mock.FlapsClient{
+					WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error {
+						waits++
+						if waits == 1 {
+							return missing
+						}
+						return nil
+					},
+					GetFunc: func(_ context.Context, app, id string) (*fly.Machine, error) {
+						gets++
+						if app != "app" || id != "m" {
+							t.Fatalf("unexpected lookup %s/%s", app, id)
+						}
+						if tc.current == nil {
+							return nil, missing
+						}
 
-					return tc.current, nil
-				},
-			}
-			ctx := flapsutil.NewContextWithClient(t.Context(), client)
-			m := &fly.Machine{ID: "m", Version: "v", Config: &fly.MachineConfig{AutoDestroy: true}, Events: []*fly.MachineEvent{{ID: cursor, Type: "launch", Status: "created"}}}
-			state, err := WaitForLaunch(ctx, "app", m, 5*time.Second)
-			if tc.wantErr != "" {
-				if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
-					t.Fatalf("error = %v, want %q", err, tc.wantErr)
+						return tc.current, nil
+					},
 				}
-			} else if err != nil {
-				t.Fatal(err)
-			}
-			if waits != tc.wantWaits || gets != 1 || state != tc.wantState {
-				t.Fatalf("state=%q err=%v waits=%d gets=%d", state, err, waits, gets)
-			}
+				ctx := flapsutil.NewContextWithClient(t.Context(), client)
+				m := &fly.Machine{ID: "m", Version: "v", Config: &fly.MachineConfig{AutoDestroy: true}, Events: []*fly.MachineEvent{{ID: cursor, Type: "launch", Status: "created"}}}
+				state, err := WaitForLaunch(ctx, "app", m, 5*time.Second)
+				if tc.wantErr != "" {
+					if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+						t.Fatalf("error = %v, want %q", err, tc.wantErr)
+					}
+				} else if err != nil {
+					t.Fatal(err)
+				}
+				if waits != tc.wantWaits || gets != 1 || state != tc.wantState {
+					t.Fatalf("state=%q err=%v waits=%d gets=%d", state, err, waits, gets)
+				}
+			})
 		})
 	}
 }
@@ -218,37 +227,39 @@ func TestPinnedAutoDestroyReadback(t *testing.T) {
 		{"forbidden", &flaps.FlapsError{ResponseStatusCode: http.StatusForbidden}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			waits, gets := 0, 0
-			client := &mock.FlapsClient{
-				WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error {
-					waits++
-					if waits == 1 {
-						return &flaps.FlapsError{ResponseStatusCode: http.StatusRequestTimeout, OriginalError: errors.New("deadline_exceeded: machine failed to reach desired state, started, currently created")}
-					}
-					return missing
-				},
-				GetFunc: func(context.Context, string, string) (*fly.Machine, error) {
-					gets++
-					if gets == 1 && tc.readErr == nil {
-						return &fly.Machine{ID: "m", Version: "v", State: fly.MachineStateDestroying}, nil
-					}
-					if gets == 1 {
-						return nil, tc.readErr
-					}
+			synctest.Test(t, func(t *testing.T) {
+				waits, gets := 0, 0
+				client := &mock.FlapsClient{
+					WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error {
+						waits++
+						if waits == 1 {
+							return &flaps.FlapsError{ResponseStatusCode: http.StatusRequestTimeout, OriginalError: errors.New("deadline_exceeded: machine failed to reach desired state, started, currently created")}
+						}
+						return missing
+					},
+					GetFunc: func(context.Context, string, string) (*fly.Machine, error) {
+						gets++
+						if gets == 1 && tc.readErr == nil {
+							return &fly.Machine{ID: "m", Version: "v", State: fly.MachineStateDestroying}, nil
+						}
+						if gets == 1 {
+							return nil, tc.readErr
+						}
 
-					return &fly.Machine{ID: "m", Version: "v", State: "destroyed", Events: []*fly.MachineEvent{{ID: "01M88HFHQ2JRD6X01GVKNZWZBM", Type: "start", Status: "started"}}}, nil
-				},
-			}
-			ctx := flapsutil.NewContextWithClient(t.Context(), client)
-			m := &fly.Machine{ID: "m", Version: "v", Config: &fly.MachineConfig{AutoDestroy: true, Restart: &fly.MachineRestart{Policy: fly.MachineRestartPolicyNo}}, Events: []*fly.MachineEvent{{ID: cursor, Type: "launch", Status: "created"}}}
-			state, err := WaitForLaunch(ctx, "app", m, 5*time.Second)
-			if tc.wantRetry {
-				if err != nil || state != "destroyed" || gets != 2 {
-					t.Fatalf("state=%q gets=%d err=%v", state, gets, err)
+						return &fly.Machine{ID: "m", Version: "v", State: "destroyed", Events: []*fly.MachineEvent{{ID: "01M88HFHQ2JRD6X01GVKNZWZBM", Type: "start", Status: "started"}}}, nil
+					},
 				}
-			} else if !errors.Is(err, tc.readErr) || gets != 1 {
-				t.Fatalf("gets=%d err=%v", gets, err)
-			}
+				ctx := flapsutil.NewContextWithClient(t.Context(), client)
+				m := &fly.Machine{ID: "m", Version: "v", Config: &fly.MachineConfig{AutoDestroy: true, Restart: &fly.MachineRestart{Policy: fly.MachineRestartPolicyNo}}, Events: []*fly.MachineEvent{{ID: cursor, Type: "launch", Status: "created"}}}
+				state, err := WaitForLaunch(ctx, "app", m, 5*time.Second)
+				if tc.wantRetry {
+					if err != nil || state != "destroyed" || gets != 2 {
+						t.Fatalf("state=%q gets=%d err=%v", state, gets, err)
+					}
+				} else if !errors.Is(err, tc.readErr) || gets != 1 {
+					t.Fatalf("gets=%d err=%v", gets, err)
+				}
+			})
 		})
 	}
 }

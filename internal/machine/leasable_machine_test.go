@@ -30,6 +30,7 @@ func newTestLeasableMachine(client *mock.FlapsClient, m *fly.Machine) *leasableM
 		colorize:    ios.ColorScheme(),
 		appName:     "test-app",
 		machine:     m,
+		retryDelay:  func(time.Duration) time.Duration { return time.Millisecond },
 	}
 }
 
@@ -163,7 +164,7 @@ func TestWaitForHealthchecksToPass_TimesOutWhenChecksFail(t *testing.T) {
 		},
 	})
 
-	err := lm.WaitForHealthchecksToPass(context.Background(), 300*time.Millisecond)
+	err := lm.WaitForHealthchecksToPass(context.Background(), 50*time.Millisecond)
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 }
 
@@ -393,7 +394,7 @@ func TestWaitForSmokeChecksToPass_PersistentNotFoundFails(t *testing.T) {
 	lm := newTestLeasableMachine(client, &fly.Machine{ID: "m1"})
 
 	// Shorten the 10s smoke check window.
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	defer cancel()
 
 	err := lm.WaitForSmokeChecksToPass(ctx)
@@ -426,7 +427,7 @@ func TestWaitForSmokeChecksToPass_NotFoundThenTransientFails(t *testing.T) {
 	lm := newTestLeasableMachine(client, &fly.Machine{ID: "m1"})
 
 	// Shorten the 10s smoke check window.
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	defer cancel()
 
 	err := lm.WaitForSmokeChecksToPass(ctx)
@@ -454,7 +455,7 @@ func TestWaitForSmokeChecksToPass_NotFoundThenFoundPassesAtDeadline(t *testing.T
 	lm := newTestLeasableMachine(client, &fly.Machine{ID: "m1"})
 
 	// Shorten the 10s smoke check window.
-	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 500*time.Millisecond)
 	defer cancel()
 
 	err := lm.WaitForSmokeChecksToPass(ctx)
@@ -603,10 +604,10 @@ func TestWaitForHealthchecksToPass_PersistentReadAddressLoss(t *testing.T) {
 		Checks: map[string]fly.MachineCheck{"alive": {}},
 	}})
 	start := time.Now()
-	err := lm.WaitForHealthchecksToPass(t.Context(), 1500*time.Millisecond)
+	err := lm.WaitForHealthchecksToPass(t.Context(), 500*time.Millisecond)
 	elapsed := time.Since(start)
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 	assert.GreaterOrEqual(t, activeReads, 2)
-	assert.Less(t, elapsed, 2*time.Second)
+	assert.Less(t, elapsed, time.Second)
 	t.Logf("active GETs=%d elapsed=%v", activeReads, elapsed)
 }

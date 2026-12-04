@@ -36,13 +36,48 @@ func TestMayAlreadyBeStarting(t *testing.T) {
 		{http.StatusPreconditionFailed, "machine getting replaced, refusing to start", false},
 		{http.StatusConflict, "aborted: machine still attempting to start", true},
 		{http.StatusConflict, "machine still attempting to start", true},
+		{http.StatusRequestTimeout, "deadline_exceeded: machine still starting", true},
+		{http.StatusRequestTimeout, "machine still starting", false},
+		{http.StatusConflict, "deadline_exceeded: machine still starting", false},
 	} {
 		err := fmt.Errorf("start: %w", &flaps.FlapsError{ResponseStatusCode: tc.status, OriginalError: errors.New(tc.message)})
 		message := startPreconditionMessage(err)
-		if got := message == refusedWhileCreated || message == buildNotReady || startAlreadyInProgress(err); got != tc.want {
+		if got := message == refusedWhileCreated || message == buildNotReady || startAlreadyInProgress(err) || startTimedOutWhileStarting(err); got != tc.want {
 			t.Errorf("status %d, message %q: got %v, want %v", tc.status, tc.message, got, tc.want)
 		}
 	}
+}
+
+func TestStartSelectedAfterRequestTimeout(t *testing.T) {
+	const path = "/v1/apps/test-app/machines/test-machine"
+	starts, waits := 0, 0
+	client, err := flaps.NewWithOptions(t.Context(), flaps.NewClientOpts{Transport: startTransport(func(r *http.Request) (*http.Response, error) {
+		status, body := http.StatusOK, "{}"
+		switch r.Method + " " + r.URL.Path {
+		case "POST " + path + "/start":
+			starts++
+			status = http.StatusRequestTimeout
+			body = `{"error":"deadline_exceeded: machine still starting"}`
+		case "GET " + path + "/wait":
+			waits++
+			require.Equal(t, "v1", r.URL.Query().Get("version"))
+			require.Equal(t, []string{"started"}, r.URL.Query()["state"])
+		default:
+			return nil, fmt.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+
+		return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})})
+	require.NoError(t, err)
+	cmd := newStart()
+	require.NoError(t, cmd.ParseFlags([]string{"test-machine"}))
+	ios, _, out, _ := iostreams.Test()
+	ctx := iostreams.NewContext(flag.NewContext(t.Context(), cmd.Flags()), ios)
+	err = startSelected(flapsutil.NewContextWithClient(ctx, client), "test-app", &fly.Machine{ID: "test-machine", Version: "v1", LeaseNonce: "held"}, false)
+	require.NoError(t, err)
+	require.Equal(t, 1, starts)
+	require.Equal(t, 1, waits)
+	require.Contains(t, out.String(), "test-machine has been started")
 }
 
 func TestStartAfterRefusal(t *testing.T) {

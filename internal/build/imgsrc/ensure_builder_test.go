@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/pkg/errors"
@@ -74,6 +75,10 @@ func TestValidateBuilder(t *testing.T) {
 }
 
 func TestValidateBuilderAPIErrors(t *testing.T) {
+	synctest.Test(t, testValidateBuilderAPIErrors)
+}
+
+func testValidateBuilderAPIErrors(t *testing.T) {
 	ctx := testingContext(t)
 	p := NewProvisionerUiexOrg(&uiex.Organization{})
 
@@ -234,6 +239,10 @@ func TestValidateBuilderKind(t *testing.T) {
 }
 
 func TestCreateBuilder(t *testing.T) {
+	synctest.Test(t, testCreateBuilder)
+}
+
+func testCreateBuilder(t *testing.T) {
 	ctx := testingContext(t)
 	assertOrg := authtest.Organization(t, 7)
 	org := &uiex.Organization{

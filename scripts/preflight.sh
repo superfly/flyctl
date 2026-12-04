@@ -51,12 +51,20 @@ set +e
 # Define test groups based on logical groupings
 if [[ -n "$group" ]]; then
     test_skip_pattern=
+    test_parallel=
     case "$group" in
         apps)
             test_pattern="^TestAppsV2"
+            # Each test owns a random app and workdir. Cap this shard lower
+            # because its longest cases exercise multiple Machine lifecycles.
+            test_parallel=2
             ;;
         deploy)
             test_pattern="^Test(FlyDeploy|Deploy)"
+            # The isolated deploy behavior tests run in parallel after the
+            # serial builder and organization-wide tests finish. Keep the
+            # fanout bounded so the test org does not trade time for flakes.
+            test_parallel=3
             # Slow deploy tests have independent matrix jobs so they do not
             # consume the shared deploy package timeout.
             test_skip_pattern="^Test(Deploy$|DeployDetach$|FlyDeploy_BlueGreen|FlyDeploy_(DeployMachinesCheck|NoServiceDeployMachinesCheck)$)"
@@ -72,9 +80,15 @@ if [[ -n "$group" ]]; then
             ;;
         bluegreen)
             test_pattern="^TestFlyDeploy_BlueGreen"
+            # These tests use separate apps and no shared builder. Keep the
+            # fanout bounded while they exercise live Machine lifecycle paths.
+            test_parallel=3
             ;;
         launch)
             test_pattern="^Test(FlyLaunch|Launch)"
+            # App-isolated launch tests run after the two serial builder tests.
+            # Bound the live Machine and volume fanout within this shard.
+            test_parallel=3
             ;;
         scale)
             test_pattern="^TestFlyScale"
@@ -114,7 +128,7 @@ if [[ -n "$group" ]]; then
             ;;
         harness)
             # Offline tests of the testlib harness itself against a fake binary.
-            test_pattern="^Test(Collect|MachinePolling)"
+            test_pattern="^Test(Collect|MachinePolling|RegionCodesAtOffset)"
             ;;
         *)
             echo "Unknown test group: $group"
@@ -137,6 +151,9 @@ if [[ -n "$group" ]]; then
     fi
     if [[ -n "$test_skip_pattern" ]]; then
         go_test_args+=(-skip "$test_skip_pattern")
+    fi
+    if [[ -n "$test_parallel" ]]; then
+        go_test_args+=(-parallel "$test_parallel")
     fi
     go_test_args+=(-run "$test_pattern" github.com/superfly/flyctl/test/preflight/...)
 
