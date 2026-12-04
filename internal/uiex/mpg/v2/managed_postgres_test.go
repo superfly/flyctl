@@ -108,7 +108,7 @@ func TestCreateUserWithRole_ServerSuccessShapes(t *testing.T) {
 		body string
 		want User
 	}{
-		{"pg-admin user", `{"data":{"username":"alice","password":"pw","role":"ROLE_WRITER"}}`, User{Name: "alice", Role: "ROLE_WRITER"}},
+		{"pg-admin user", `{"data":{"username":"alice","password":"pw","role":"MANAGED_ROLE_WRITER"}}`, User{Name: "alice", Role: "writer"}},
 		{"empty data", `{"data":{}}`, User{Name: "alice", Role: "writer"}},
 	}
 	for _, tc := range cases {

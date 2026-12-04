@@ -63,14 +63,28 @@ var (
 	// "password": "secret" → "password": "REDACTED", for any key containing
 	// "pass" (db_password, pass, passwd), with escaped quotes in the value.
 	jsonPassword = regexp.MustCompile(`(?i)("[^"]*pass[^"]*"\s*:\s*")(?:[^"\\]|\\.)*"`)
+	// SQL in a psql error: WITH PASSWORD 'secret' → WITH PASSWORD 'REDACTED'.
+	sqlPassword = regexp.MustCompile(`(?i)(\bpassword\s+')(?:[^']|'')*'`)
+	// Elixir inspect output: password: "secret" or "password" => "secret".
+	inspectPassword = regexp.MustCompile(`(?i)(\bpassword(?:"\s*=>|:)\s*\\?")(?:[^"\\]|\\[^"])*\\?"`)
 )
 
-// redactCredentials masks passwords in connection URIs and JSON password
-// fields, since an error body can carry the credentials of a created user.
+// redactCredentials masks passwords in connection URIs, JSON password
+// fields, SQL PASSWORD clauses and Elixir inspect output, since an error body can carry the credentials of a created user.
 func redactCredentials(s string) string {
 	s = uriPassword.ReplaceAllString(s, "${1}REDACTED@")
+	s = jsonPassword.ReplaceAllString(s, `${1}REDACTED"`)
+	s = sqlPassword.ReplaceAllString(s, `${1}REDACTED'`)
 
-	return jsonPassword.ReplaceAllString(s, `${1}REDACTED"`)
+	return inspectPassword.ReplaceAllStringFunc(s, func(m string) string {
+		sub := inspectPassword.FindStringSubmatch(m)
+		closing := `"`
+		if strings.HasSuffix(m, `\"`) {
+			closing = `\"`
+		}
+
+		return sub[1] + "REDACTED" + closing
+	})
 }
 
 // userMayExist reports whether a create user request that got this status

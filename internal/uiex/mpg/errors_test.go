@@ -82,6 +82,12 @@ func TestCreateUserError(t *testing.T) {
 			`the API returned status 500 for cluster c-1: postgres://db.internal:5432/app?options=x@y` + hint},
 		{"message is preferred over an error code", 422, `{"error":"unprocessable_entity","message":"username must be lowercase"}`,
 			"the API returned status 422 for cluster c-1: username must be lowercase"},
+		{"SQL password is redacted", 400, `{"error":"Failed to create user: ERROR: syntax error LINE 1: CREATE USER \"bob\" WITH PASSWORD 'hun''ter2' VALID"}`,
+			`the API returned status 400 for cluster c-1: Failed to create user: ERROR: syntax error LINE 1: CREATE USER "bob" WITH PASSWORD 'REDACTED' VALID`},
+		{"Elixir inspect password is redacted", 500, `{"error":"Failed to create user: %{password: \"s3cr\", user: \"bob\"}"}`,
+			`the API returned status 500 for cluster c-1: Failed to create user: %{password: "REDACTED", user: "bob"}` + hint},
+		{"Elixir map password is redacted", 500, `boom %{"password" => "s3cr"}`,
+			`the API returned status 500 for cluster c-1: boom %{"password" => "REDACTED"}` + hint},
 		{"HTML is shown", 502, "<h1>Bad Gateway</h1>", "the API returned status 502 for cluster c-1: <h1>Bad Gateway</h1>" + hint},
 	}
 	for _, tc := range cases {

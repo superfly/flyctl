@@ -499,7 +499,8 @@ func (c *Client) CreateUserWithRole(ctx context.Context, id string, input Create
 		// The API (ui-ex PostgresV2Controller.create_user) answers 2xx only
 		// when the user was created. Its data is pg-admin's user, {"username",
 		// "password", "role"}, or {} when pg-admin sent no body; it has no
-		// "name". So the created user is the
+		// "name". Its role is pg-admin's encoded one (MANAGED_ROLE_WRITER), so
+		// the requested role, which --role accepts, is shown instead. So the created user is the
 		// requested one unless the response says otherwise.
 		var created struct {
 			Data struct {
@@ -515,7 +516,7 @@ func (c *Client) CreateUserWithRole(ctx context.Context, id string, input Create
 		if created.Data.Name == "" && created.Data.Username == "" && mpg.HasAPIErrorMessage(body) {
 			return response, mpg.NoUserError(id, res.StatusCode, body)
 		}
-		response.Data = User{Name: firstNonEmpty(created.Data.Name, created.Data.Username, input.Username), Role: firstNonEmpty(created.Data.Role, input.Role)}
+		response.Data = User{Name: firstNonEmpty(created.Data.Name, created.Data.Username, input.Username), Role: firstNonEmpty(input.Role, created.Data.Role)}
 
 		return response, nil
 	case http.StatusNotFound:
