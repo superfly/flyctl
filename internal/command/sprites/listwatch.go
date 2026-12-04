@@ -7,6 +7,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -74,15 +75,26 @@ func isRetryable(err error) bool {
 		return false
 	}
 
-	// A dial or header timeout also matches context.DeadlineExceeded, so
-	// look for it first.
+	if errors.Is(err, context.Canceled) {
+		return false
+	}
+
+	// A context's own deadline is not retried, bare or as a request's
+	// error. A dial or header timeout also matches context.DeadlineExceeded,
+	// but wraps it, so it is told apart by being the error itself.
+	inner := err
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		inner = urlErr.Err
+	}
+
+	if inner == context.DeadlineExceeded { //nolint:errorlint // only the bare value, not a timeout that matches it
+		return false
+	}
+
 	var netErr net.Error
 	if errors.As(err, &netErr) && netErr.Timeout() {
 		return true
-	}
-
-	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return false
 	}
 
 	gateway := func(status int) bool {
@@ -102,16 +114,34 @@ func isRetryable(err error) bool {
 
 	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) ||
 		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) ||
-		errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.EPIPE) {
+		errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.EPIPE) ||
+		errors.Is(err, syscall.ENETUNREACH) || errors.Is(err, syscall.EHOSTUNREACH) ||
+		errors.Is(err, syscall.ENETDOWN) || errors.Is(err, syscall.ETIMEDOUT) ||
+		isWinsockRetryable(err) {
 		return true
 	}
 
+	// A lookup can fail while the network is down; only a host that doesn't
+	// exist won't pass.
 	var dnsErr *net.DNSError
 	if errors.As(err, &dnsErr) {
-		return !dnsErr.IsNotFound && (dnsErr.IsTimeout || dnsErr.IsTemporary)
+		return !dnsErr.IsNotFound
 	}
 
 	return false
+}
+
+// retryWait is how long to wait before retrying after err: wait, or longer
+// when the API said to wait longer, as for a 429.
+func retryWait(err error, wait time.Duration) time.Duration {
+	var apiErr *sprites.APIError
+	if errors.As(err, &apiErr) {
+		if after := time.Duration(apiErr.GetRetryAfterSeconds()) * time.Second; after > wait {
+			return after
+		}
+	}
+
+	return wait
 }
 
 // watchList keeps the list on screen up to date until the context is
@@ -190,6 +220,10 @@ func watchList(ctx context.Context, s *session, prefix string) error {
 				wait = 0
 			}
 
+			if after := retryWait(err, wait); after > wait {
+				wait, delay = after, after
+			}
+
 			fmt.Fprintf(ios.ErrOut, "The change feed was lost (%v); reconnecting in %s...\n", err, wait)
 		}
 
@@ -236,6 +270,8 @@ func followList(ctx context.Context, s *session, prefix string, following *time.
 	resp, err := s.apiStream(ctx, http.MethodGet, path, nil)
 	switch {
 	case err == nil:
+	case ctx.Err() != nil:
+		return nil
 	case isRetryable(err):
 		// A network failure says nothing about whether the feed is
 		// available; only a refusal does.
@@ -258,6 +294,10 @@ func followList(ctx context.Context, s *session, prefix string, following *time.
 
 	result, err := s.Client.ListAllSpritesResult(ctx, prefix, nil)
 	if err != nil {
+		if ctx.Err() != nil {
+			return nil
+		}
+
 		if isRetryable(err) {
 			return &feedBroken{err}
 		}
@@ -558,20 +598,20 @@ func pollList(ctx context.Context, s *session, prefix string, why error) error {
 		case ctx.Err() != nil:
 			return nil
 		case isRetryable(err):
-			// Keep the last list on screen and try again at the next tick.
-			fmt.Fprintf(ios.ErrOut, "Listing the sprites failed (%v); trying again in %s...\n", err, watchInterval)
-		default:
-			return listError(err)
-		}
+			// Keep the last list on screen and try again, at the next tick
+			// or when the API said to.
+			wait := retryWait(err, watchInterval)
+			fmt.Fprintf(ios.ErrOut, "Listing the sprites failed (%v); trying again in %s...\n", err, wait)
 
-		if err != nil {
 			select {
 			case <-ctx.Done():
 				return nil
-			case <-ticker.C:
+			case <-time.After(wait):
 			}
 
 			continue
+		default:
+			return listError(err)
 		}
 
 		fmt.Fprint(ios.Out, "\033[H\033[2J")

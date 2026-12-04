@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -451,6 +452,8 @@ func TestIsRetryable(t *testing.T) {
 		&url.Error{Op: "Get", URL: "https://api.example", Err: &net.DNSError{Err: "i/o timeout", Name: "api.example", IsTimeout: true}},
 		&url.Error{Op: "Get", URL: "https://api.example", Err: &net.OpError{Op: "dial", Err: timeoutErr{}}},
 		&sprites.APIError{StatusCode: 429},
+		&url.Error{Op: "Get", URL: "https://api.example", Err: &net.DNSError{Err: "server misbehaving", Name: "api.example"}},
+		&url.Error{Op: "Get", URL: "https://api.example", Err: &net.OpError{Op: "dial", Err: os.NewSyscallError("connect", syscall.ENETUNREACH)}},
 		&url.Error{Op: "Get", URL: "https://api.example", Err: &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}},
 	}
 	for _, err := range retryable {
@@ -460,6 +463,8 @@ func TestIsRetryable(t *testing.T) {
 	permanent := []error{
 		nil,
 		context.Canceled,
+		context.DeadlineExceeded,
+		&url.Error{Op: "Get", URL: "https://api.example", Err: context.DeadlineExceeded},
 		&sprites.APIError{StatusCode: 500},
 		&sprites.APIError{StatusCode: 501},
 		&sprites.APIError{StatusCode: 404},
@@ -490,3 +495,10 @@ func (timeoutErr) Timeout() bool   { return true }
 func (timeoutErr) Temporary() bool { return true }
 
 func (timeoutErr) Is(target error) bool { return target == context.DeadlineExceeded }
+
+// A 429 waits as long as the API asks, when that is longer than usual.
+func TestRetryWait(t *testing.T) {
+	assert.Equal(t, 7*time.Second, retryWait(&sprites.APIError{StatusCode: 429, RetryAfterSeconds: 7}, 2*time.Second))
+	assert.Equal(t, 2*time.Second, retryWait(&sprites.APIError{StatusCode: 429, RetryAfterSeconds: 1}, 2*time.Second))
+	assert.Equal(t, 2*time.Second, retryWait(io.ErrUnexpectedEOF, 2*time.Second))
+}
