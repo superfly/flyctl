@@ -52,7 +52,7 @@ Start with ` + "`fly orgs list`" + ` to see your organizations' slugs, then
 
 // emailFromArgsOrPrompt returns the email argument. The email is the second
 // argument when the organization slug was given positionally, and the first
-// when the organization came from FLY_ORG.
+// otherwise (when the organization came from FLY_ORG or was selected).
 func emailFromArgsOrPrompt(ctx context.Context, slugIsPositional bool) (email string, err error) {
 	idx := 0
 	if slugIsPositional {
@@ -76,18 +76,24 @@ func emailFromArgsOrPrompt(ctx context.Context, slugIsPositional bool) (email st
 // commands shaped like `[slug] [email]`. With FLY_ORG set, the email may come
 // first; a slug argument that names a different organization than FLY_ORG is
 // an error, rather than silently acting on one of them or being taken as the
-// email.
+// email. Without FLY_ORG, a lone email argument leaves the organization to be
+// selected rather than treating the email as a slug.
 func orgAndEmailFromArgs(ctx context.Context, filters ...Filter) (*uiex.Organization, string, error) {
 	args := flag.Args(ctx)
 	envOrg := flag.GetOrg(ctx)
 
-	// Without FLY_ORG the slug is always the first argument. With it, the
-	// first argument is still a slug when there are two, or when a lone
-	// argument isn't an email. Check this before looking FLY_ORG up, so a
-	// conflict is reported as one even when FLY_ORG doesn't resolve.
+	// Without FLY_ORG, a lone email leaves the organization unspecified;
+	// otherwise the first argument is the slug. With FLY_ORG, the first
+	// argument is still a slug when there are two, or when a lone argument
+	// isn't an email. Check this before looking FLY_ORG up, so a conflict
+	// is reported as one even when FLY_ORG doesn't resolve.
 	var org *uiex.Organization
 	slugIsPositional := envOrg == ""
-	if !slugIsPositional && (len(args) > 1 || (len(args) == 1 && !strings.Contains(args[0], "@"))) {
+	if slugIsPositional {
+		if len(args) == 1 && strings.Contains(args[0], "@") {
+			slugIsPositional = false
+		}
+	} else if len(args) > 1 || (len(args) == 1 && !strings.Contains(args[0], "@")) {
 		if strings.Contains(args[0], "@") {
 			return nil, "", fmt.Errorf("FLY_ORG is set to %q, so pass only the email, or unset FLY_ORG and pass the organization slug before the email", envOrg)
 		}
@@ -109,8 +115,21 @@ func orgAndEmailFromArgs(ctx context.Context, filters ...Filter) (*uiex.Organiza
 	}
 
 	if org == nil {
+		var slug string
 		var err error
-		if org, err = OrgFromEnvVarOrFirstArgOrSelect(ctx, filters...); err != nil {
+		switch {
+		case envOrg != "":
+			slug = envOrg
+		case slugIsPositional && len(args) > 0:
+			slug = args[0]
+		default:
+			slug, err = selectOrgSlug(ctx, filters...)
+		}
+		if err != nil {
+			return nil, "", err
+		}
+
+		if org, err = OrgFromSlug(ctx, slug); err != nil {
 			return nil, "", err
 		}
 	}
@@ -188,15 +207,10 @@ const (
 	AdminOnly Filter = iota
 )
 
-func slugFromArgOrSelect(ctx context.Context, orgSlug string, filters ...Filter) (slug string, err error) {
-	if orgSlug != "" {
-		return orgSlug, nil
-	}
+// selectOrgPrompt asks the user to pick an organization. Tests replace it to answer.
+var selectOrgPrompt = prompt.SelectOrg
 
-	if args := flag.Args(ctx); len(args) > 0 {
-		return args[0], nil
-	}
-
+func selectOrgSlug(ctx context.Context, filters ...Filter) (slug string, err error) {
 	adminOnly := slices.Contains(filters, AdminOnly)
 
 	var orgs []uiex.Organization
@@ -211,13 +225,25 @@ func slugFromArgOrSelect(ctx context.Context, orgSlug string, filters ...Filter)
 	sort.OrganizationsByTypeAndName(orgs)
 
 	var org *uiex.Organization
-	if org, err = prompt.SelectOrg(ctx, orgs); prompt.IsNonInteractive(err) {
+	if org, err = selectOrgPrompt(ctx, orgs); prompt.IsNonInteractive(err) {
 		err = orgRequiredError(ctx, orgs)
 	} else if err == nil {
 		slug = org.Slug
 	}
 
 	return
+}
+
+func slugFromArgOrSelect(ctx context.Context, orgSlug string, filters ...Filter) (slug string, err error) {
+	if orgSlug != "" {
+		return orgSlug, nil
+	}
+
+	if args := flag.Args(ctx); len(args) > 0 {
+		return args[0], nil
+	}
+
+	return selectOrgSlug(ctx, filters...)
 }
 
 func OrgFromEnvVarOrFirstArgOrSelect(ctx context.Context, filters ...Filter) (*uiex.Organization, error) {

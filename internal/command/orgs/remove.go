@@ -3,6 +3,7 @@ package orgs
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/pkg/errors"
 	"github.com/spf13/cobra"
@@ -53,7 +54,7 @@ func runRemove(ctx context.Context) error {
 
 	var id string
 	for _, m := range org.Members.Edges {
-		if m.Node.Email == email {
+		if strings.EqualFold(m.Node.Email, email) {
 			id = m.Node.ID
 
 			break
