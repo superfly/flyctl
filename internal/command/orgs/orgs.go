@@ -51,7 +51,7 @@ Start with ` + "`fly orgs list`" + ` to see your organizations' slugs, then
 
 // emailFromArgsOrPrompt returns the email argument. The email is the second
 // argument when the organization slug was given positionally, and the first
-// when the organization came from --org or FLY_ORG.
+// when the organization came from FLY_ORG.
 func emailFromArgsOrPrompt(ctx context.Context, slugIsPositional bool) (email string, err error) {
 	idx := 0
 	if slugIsPositional {
@@ -72,27 +72,33 @@ func emailFromArgsOrPrompt(ctx context.Context, slugIsPositional bool) (email st
 }
 
 // orgAndEmailFromArgs resolves the organization and the member email for
-// commands shaped like `[slug] [email]`. A slug argument that names a
-// different organization than --org or FLY_ORG is an error, rather than
-// silently acting on one of them.
+// commands shaped like `[slug] [email]`. With FLY_ORG set, the email may come
+// first; a slug argument that names a different organization than FLY_ORG is
+// an error, rather than silently acting on one of them or being taken as the
+// email.
 func orgAndEmailFromArgs(ctx context.Context, filters ...Filter) (*uiex.Organization, string, error) {
-	args := flag.Args(ctx)
-
-	slugIsPositional := flag.GetOrg(ctx) == ""
-	if !slugIsPositional && len(args) > 1 {
-		if args[0] != flag.GetOrg(ctx) {
-			return nil, "", fmt.Errorf("organization argument %q conflicts with --org or FLY_ORG %q; pass only one", args[0], flag.GetOrg(ctx))
-		}
-		slugIsPositional = true
-	} else if !slugIsPositional && len(args) == 1 && args[0] == flag.GetOrg(ctx) && !strings.Contains(args[0], "@") {
-		// A lone argument naming the --org or FLY_ORG organization is the
-		// slug, not the email, so the email is still missing.
-		slugIsPositional = true
-	}
-
 	org, err := OrgFromEnvVarOrFirstArgOrSelect(ctx, filters...)
 	if err != nil {
 		return nil, "", err
+	}
+
+	args := flag.Args(ctx)
+	envOrg := flag.GetOrg(ctx)
+
+	// Without FLY_ORG the slug is always the first argument. With it, the
+	// first argument is still a slug when there are two, or when a lone
+	// argument isn't an email.
+	slugIsPositional := envOrg == ""
+	if !slugIsPositional && (len(args) > 1 || (len(args) == 1 && !strings.Contains(args[0], "@"))) {
+		if !strings.EqualFold(args[0], envOrg) && !strings.EqualFold(args[0], org.Slug) {
+			if len(args) == 1 {
+				return nil, "", fmt.Errorf("argument %q is neither an email nor the FLY_ORG organization %q; pass the email, or unset FLY_ORG to name another organization", args[0], envOrg)
+			}
+
+			return nil, "", fmt.Errorf("organization argument %q conflicts with FLY_ORG %q; pass only the email, or unset FLY_ORG", args[0], envOrg)
+		}
+
+		slugIsPositional = true
 	}
 
 	email, err := emailFromArgsOrPrompt(ctx, slugIsPositional)

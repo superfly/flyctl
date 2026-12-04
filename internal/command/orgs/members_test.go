@@ -89,8 +89,10 @@ func TestRemoveReturnsOrganizationDetailsError(t *testing.T) {
 }
 
 // The email is the second argument when the slug is positional and the first
-// when the organization comes from --org or FLY_ORG. A slug that disagrees
-// with --org or FLY_ORG is an error and must not touch any organization.
+// when the organization comes from FLY_ORG. A slug that names a different
+// organization than FLY_ORG is an error, never the email, and must not touch
+// any organization. invite and remove have no --org flag, so only FLY_ORG is
+// tested.
 func TestInviteAndRemoveOrgAndEmailSources(t *testing.T) {
 	const email = "bob@example.com"
 
@@ -105,12 +107,12 @@ func TestInviteAndRemoveOrgAndEmailSources(t *testing.T) {
 		}{
 			{name: "positional slug", args: []string{"acme", email}, wantOrg: "acme", wantEmail: email},
 			{name: "env org and email", env: "acme", args: []string{email}, wantOrg: "acme", wantEmail: email},
-			{name: "flag org and email", args: []string{"--org", "acme", email}, wantOrg: "acme", wantEmail: email},
 			{name: "env org with matching slug", env: "acme", args: []string{"acme", email}, wantOrg: "acme", wantEmail: email},
+			{name: "env org with slug in other case", env: "Acme", args: []string{"acme", email}, wantOrg: "acme", wantEmail: email},
+			{name: "personal alias with real slug", env: "personal", args: []string{"alex-personal", email}, wantOrg: "alex-personal", wantEmail: email},
 			{name: "env org with only matching slug", env: "acme", args: []string{"acme"}, wantErr: "email argument must be specified"},
-			{name: "flag org with only matching slug", args: []string{"--org", "acme", "acme"}, wantErr: "email argument must be specified"},
-			{name: "env org with other slug", env: "personal", args: []string{"acme", email}, wantErr: "conflicts"},
-			{name: "flag org with other slug", args: []string{"--org", "personal", "acme", email}, wantErr: "conflicts"},
+			{name: "env org with other slug", env: "personal", args: []string{"acme", email}, wantErr: "conflicts with FLY_ORG"},
+			{name: "env org with only other slug", env: "personal", args: []string{"acme"}, wantErr: "neither an email nor the FLY_ORG organization"},
 		} {
 			t.Run(sub+" "+tc.name, func(t *testing.T) {
 				t.Setenv("FLY_ORG", tc.env)
@@ -121,6 +123,14 @@ func TestInviteAndRemoveOrgAndEmailSources(t *testing.T) {
 				ctx := config.NewContext(iostreams.NewContext(t.Context(), io), &config.Config{})
 				ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
 					GetOrganizationFunc: func(_ context.Context, slug string) (*uiex.Organization, error) {
+						// The API resolves the personal alias and ignores case.
+						switch slug {
+						case "personal":
+							slug = "alex-personal"
+						case "Acme":
+							slug = "acme"
+						}
+
 						return &uiex.Organization{ID: slug + "-id", Slug: slug}, nil
 					},
 				})
@@ -150,7 +160,6 @@ func TestInviteAndRemoveOrgAndEmailSources(t *testing.T) {
 				} else {
 					cmd, run = newRemove(), runRemove
 				}
-				flag.Add(cmd, flag.Org())
 				require.NoError(t, cmd.Flags().Parse(tc.args))
 
 				err := run(flag.NewContext(ctx, cmd.Flags()))
