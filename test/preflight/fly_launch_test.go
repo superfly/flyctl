@@ -235,12 +235,7 @@ func TestFlyLaunchHA(t *testing.T) {
 
 	f.Fly("launch --now --copy-config -o %s --name %s --region %s", f.OrgSlug(), appName, f.PrimaryRegion())
 
-	var ml []*fly.Machine
-
-	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		ml = f.Collect(c).MachinesList(appName)
-		assert.Equal(c, 4, len(ml), "want 4 machines: two for app, one each for task and disk")
-	}, 10*time.Second, 1*time.Second)
+	ml := f.WaitForMachineCount(appName, 4)
 
 	groups := lo.GroupBy(ml, func(m *fly.Machine) string {
 		return m.ProcessGroup()
