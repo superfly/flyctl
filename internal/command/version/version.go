@@ -19,10 +19,11 @@ import (
 // New initializes and returns a new version Command.
 func New() *cobra.Command {
 	const (
-		short = "Show version information for the flyctl command"
+		short = "Show the flyctl version"
 
-		long = `Shows version information for the flyctl command itself, including version
-number and build date.`
+		long = `Print flyctl's version, operating system and architecture, commit and build
+date. --json prints the same information as JSON. To upgrade, run
+` + "`fly version upgrade`" + `.`
 	)
 
 	version := command.New("version", short, long, run)

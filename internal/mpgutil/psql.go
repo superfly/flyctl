@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/pflag"
 	"github.com/superfly/flyctl/internal/ctrlc"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -90,7 +91,14 @@ func PsqlProxyContext(ctx context.Context, o PsqlOptions) context.Context {
 // RunPsql runs psql against connectURL and waits for it. Interrupts are
 // forwarded to psql so Ctrl+C cancels the running query; a second one within
 // two seconds ends the session.
-func RunPsql(ctx context.Context, psqlPath, connectURL string, options PsqlOptions) error {
+func RunPsql(ctx context.Context, psqlPath, connectURL string, options PsqlOptions) (err error) {
+	phase := "psql_session"
+	if options.Scripted() {
+		phase = "execute_sql"
+	}
+	ctx, finish := tracing.StartWorkflowPhase(ctx, phase)
+	defer func() { finish(err) }()
+
 	io := iostreams.FromContext(ctx)
 	// Allow Ctrl+C signals to hit psql
 	psqlCtx, psqlCancel := context.WithCancelCause(context.WithoutCancel(ctx))
@@ -105,7 +113,7 @@ func RunPsql(ctx context.Context, psqlPath, connectURL string, options PsqlOptio
 	signal.Notify(sigChan, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(sigChan)
 
-	err := cmd.Start()
+	err = cmd.Start()
 	if err != nil {
 		return err
 	}
@@ -143,7 +151,20 @@ func RunPsql(ctx context.Context, psqlPath, connectURL string, options PsqlOptio
 	// are disabled (FLY_NO_PROMPT), so this checks the terminal itself.
 	onTerminal := io.IsStdinTTY() && io.IsStdoutTTY()
 
-	return waitPsql(cmd, done, onTerminal, options.Scripted())
+	err = waitPsql(cmd, done, onTerminal, options.Scripted())
+	var exitError *exec.ExitError
+	if errors.As(err, &exitError) {
+		switch exitError.ExitCode() {
+		case 2:
+			err = tracing.WithWorkflowErrorCode(err, tracing.WorkflowErrorMPGConnection)
+		case 3:
+			if options.Scripted() {
+				err = tracing.WithWorkflowErrorCode(err, tracing.WorkflowErrorMPGSQLScript)
+			}
+		}
+	}
+
+	return err
 }
 
 // waitPsql classifies psql's result from its reaped process state.

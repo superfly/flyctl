@@ -10,14 +10,22 @@ import (
 	"github.com/superfly/flyctl/iostreams"
 
 	"github.com/superfly/flyctl/internal/command"
+	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flyutil"
 )
 
 func newRemove() *cobra.Command {
 	const (
-		long = `Remove a user from an organization. User must have accepted a previous
-invitation to join (if not, see orgs revoke).
-`
+		long = `Remove a member from an organization, identified by email. The user must
+already be a member; if no member has that email, the command fails.
+
+Pass the organization slug and the email address as arguments. If ` + "`FLY_ORG`" + `
+is set, pass only the email; a slug that names a different organization is
+an error. With neither, you pick from the organizations you
+administer in a terminal, and with no email you're prompted for one; without
+a terminal, both the organization and the email are required. There's no
+confirmation step. Afterwards, the command prints a link to the
+organization's offboarding checklist.`
 		short = "Remove a user from an organization"
 		usage = "remove [slug] [email]"
 	)
@@ -26,25 +34,21 @@ invitation to join (if not, see orgs revoke).
 		command.RequireSession)
 
 	cmd.Args = cobra.MaximumNArgs(2)
+	flag.Add(cmd, flag.YesNoop())
 
 	return cmd
 }
 
 func runRemove(ctx context.Context) error {
 	client := flyutil.ClientFromContext(ctx)
-	selectedOrg, err := OrgFromEnvVarOrFirstArgOrSelect(ctx, AdminOnly)
+	selectedOrg, email, err := orgAndEmailFromArgs(ctx, AdminOnly)
 	if err != nil {
-		return nil
+		return err
 	}
 
 	org, err := client.GetDetailedOrganizationBySlug(ctx, selectedOrg.Slug)
 	if err != nil {
-		return nil
-	}
-
-	email, err := emailFromSecondArgOrPrompt(ctx)
-	if err != nil {
-		return nil
+		return err
 	}
 
 	var id string

@@ -24,7 +24,19 @@ import (
 func newClone() *cobra.Command {
 	const (
 		short = "Clone a Fly Machine"
-		long  = "Clone a Fly Machine. The new Machine will be a copy of the specified Machine. If the original Machine has a volume, then a new empty volume will be created and attached to the new Machine."
+		long  = `Create a new Fly Machine in the same app with the same config and image as
+an existing one. It goes in the region given by ` + "`--region`" + `, or else the
+source machine's region. With ` + "`--attach-volume`" + `, it goes in the volume's
+region, and a different ` + "`--region`" + ` is an error. With no machine ID, you
+pick a machine of the app from a list in a terminal; without a terminal, the
+ID is required.
+
+If the source machine has a volume, a new empty volume is created for the
+clone, or one restored from a snapshot with ` + "`--from-snapshot`" + `; use
+` + "`--attach-volume`" + ` to attach an existing unattached volume instead.
+
+The command waits for the new machine to start and pass its health checks,
+unless you pass ` + "`--detach`" + `.`
 
 		usage = "clone [machine_id]"
 	)
@@ -69,7 +81,8 @@ func newClone() *cobra.Command {
 		},
 		flag.StringSlice{
 			Name:        "standby-for",
-			Description: "Comma separated list of Machine IDs to watch for. You can use '--standby-for=source' to create a standby for the cloned Machine.",
+			Description: "Deprecated.",
+			Hidden:      true,
 		},
 		flag.Bool{
 			Name:        "volume-requires-unique-zone",
@@ -79,6 +92,8 @@ func newClone() *cobra.Command {
 		flag.Detach(),
 		flag.VMSizeFlags,
 	)
+
+	_ = cmd.Flags().MarkDeprecated("standby-for", "it is ignored")
 
 	return cmd
 }
@@ -244,19 +259,9 @@ func runMachineClone(ctx context.Context) (err error) {
 		}
 	}
 
-	// Standby machine
-	if flag.IsSpecified(ctx, "standby-for") {
-		standbys := flag.GetStringSlice(ctx, "standby-for")
-		for idx := range standbys {
-			if standbys[idx] == "source" {
-				standbys[idx] = source.ID
-			}
-		}
-		targetConfig.Standbys = lo.Ternary(len(standbys) > 0, standbys, nil)
-		targetConfig.Env = lo.Assign(targetConfig.Env,
-			map[string]string{"FLY_STANDBY_FOR": strings.Join(standbys, ",")},
-		)
-	}
+	// A clone is always a regular Machine, also when its source is a standby.
+	targetConfig.Standbys = nil
+	delete(targetConfig.Env, "FLY_STANDBY_FOR")
 
 	minvers, err := appsecrets.GetMinvers(appName)
 	if err != nil {
@@ -267,7 +272,6 @@ func runMachineClone(ctx context.Context) (err error) {
 		Name:              flag.GetString(ctx, "name"),
 		Region:            region,
 		Config:            targetConfig,
-		SkipLaunch:        len(targetConfig.Standbys) > 0,
 		MinSecretsVersion: minvers,
 	}
 

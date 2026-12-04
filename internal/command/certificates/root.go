@@ -16,6 +16,7 @@ import (
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/render"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
 
 	"github.com/spf13/cobra"
@@ -25,10 +26,13 @@ import (
 func New() *cobra.Command {
 	const (
 		short = "Manage certificates"
-		long  = `Manages the certificates associated with a deployed application.
-Certificates are created by associating a hostname/domain with the application.
-When Fly is then able to validate that hostname/domain, the platform gets
-certificates issued for the hostname/domain by Let's Encrypt.`
+		long  = `Manage TLS certificates for the custom hostnames an app serves. Add a
+hostname with ` + "`fly certs add`" + `, point its DNS at the app, and the platform
+issues a certificate for it once it can validate the hostname.
+You can also upload your own certificate with ` + "`fly certs import`" + `.
+
+Check progress and DNS problems with ` + "`fly certs check`" + `, and see DNS
+record options with ` + "`fly certs setup`" + `.`
 	)
 	cmd := command.New("certs", short, long, nil)
 	cmd.AddCommand(
@@ -43,10 +47,15 @@ certificates issued for the hostname/domain by Let's Encrypt.`
 	return cmd
 }
 
+// certificatesPageSize is how many certificates `fly certs list` asks for per request.
+const certificatesPageSize = 50
+
 func newCertificatesList() *cobra.Command {
 	const (
 		short = "List certificates for an app"
-		long  = `List the certificates associated with a deployed application.`
+		long  = `List the certificates of the app from ` + "`--app`" + `, ` + "`FLY_APP`" + ` or fly.toml, with
+each hostname, its source (Fly-managed or custom) and its status. See one
+hostname in detail with ` + "`fly certs check`" + `.`
 	)
 	cmd := command.New("list", short, long, runCertificatesList,
 		command.RequireSession,
@@ -65,8 +74,15 @@ func newCertificatesList() *cobra.Command {
 func newCertificatesAdd() *cobra.Command {
 	const (
 		short = "Add a certificate for an app"
-		long  = `Add a certificate for an application. Takes a hostname
-as a parameter for the certificate.`
+		long  = `Request a Fly-managed TLS certificate for a hostname, such as
+` + "`www.example.com`" + ` or ` + "`'*.example.com'`" + ` (quoted, so your shell doesn't expand
+the asterisk). fly prints the DNS records to create: A and AAAA records
+pointing at the app's IPs, plus a CNAME for the ACME DNS challenge for
+wildcard hostnames. If fly reports that the app has no public IPs, run
+` + "`fly ips allocate`" + `, then ` + "`fly certs setup`" + ` for the records to create.
+
+After creating the records, follow validation with ` + "`fly certs check`" + `,
+and see other DNS setups with ` + "`fly certs setup`" + `.`
 	)
 	cmd := command.New("add <hostname>", short, long, runCertificatesAdd,
 		command.RequireSession,
@@ -86,10 +102,12 @@ as a parameter for the certificate.`
 func newCertificatesImport() *cobra.Command {
 	const (
 		short = "Import a custom certificate"
-		long  = `Import a custom TLS certificate for a hostname.
+		long  = `Upload your own TLS certificate for a hostname. Pass the certificate chain and private key as PEM files
+with ` + "`--fullchain`" + ` and ` + "`--private-key`" + `.
 
-Upload your own certificate and private key in PEM format. Requires domain
-ownership verification via DNS before the certificate becomes active.`
+If fly still needs proof that you own the domain, it prints the DNS record
+to add; add it, then run ` + "`fly certs check`" + `. Remove only the
+custom certificate later with ` + "`fly certs remove --custom`" + `.`
 	)
 	cmd := command.New("import <hostname>", short, long, runCertificatesImport,
 		command.RequireSession,
@@ -192,12 +210,14 @@ func runCertificatesImport(ctx context.Context) error {
 
 func newCertificatesRemove() *cobra.Command {
 	const (
-		short = "Removes a certificate from an app"
-		long  = `Removes a certificate from an application. Takes hostname
-as a parameter to locate the certificate.
+		short = "Remove a certificate from an app"
+		long  = `Remove the certificates for a hostname from the app. Pass
+` + "`--custom`" + ` to remove only an imported certificate and keep the
+Fly-managed (ACME) one, or ` + "`--acme`" + ` to stop ACME issuance and keep the
+custom one.
 
-Use --custom to remove only the custom certificate while keeping ACME certificates.
-Use --acme to stop ACME certificate issuance while keeping custom certificates.`
+fly asks you to confirm. Pass ` + "`--yes`" + ` to skip the prompt; it's required
+without a terminal.`
 	)
 	cmd := command.New("remove <hostname>", short, long, runCertificatesRemove,
 		command.RequireSession,
@@ -227,8 +247,11 @@ Use --acme to stop ACME certificate issuance while keeping custom certificates.`
 func newCertificatesCheck() *cobra.Command {
 	const (
 		short = "Show certificate and DNS status"
-		long  = `Shows detailed certificate information and checks the DNS configuration
-for the specified hostname.`
+		long  = `Ask the platform to check a hostname's certificates and DNS, then show
+each certificate's status and any validation problems with suggested
+fixes. If no certificate is active yet, fly prints the TXT record to add
+when ownership still needs verifying, or points you to
+` + "`fly certs setup`" + ` for DNS instructions. Run it again after changing DNS.`
 	)
 	cmd := command.New("check <hostname>", short, long, runCertificatesCheck,
 		command.RequireSession,
@@ -247,9 +270,12 @@ for the specified hostname.`
 
 func newCertificatesSetup() *cobra.Command {
 	const (
-		short = "Shows certificate setup instructions"
-		long  = `Shows setup instructions for configuring DNS records for a certificate.
-Takes hostname as a parameter to show the setup instructions for that certificate.`
+		short = "Show certificate setup instructions"
+		long  = `Show the DNS records you can create to point a hostname at the app and
+get its certificate validated: A and AAAA records, a CNAME alternative, the
+ACME DNS challenge record and the ownership TXT record, with notes on when
+each is needed. Run it after adding the hostname with ` + "`fly certs add`" + `
+or ` + "`fly certs import`" + `.`
 	)
 	cmd := command.New("setup <hostname>", short, long, runCertificatesSetup,
 		command.RequireSession,
@@ -269,22 +295,32 @@ func runCertificatesList(ctx context.Context) error {
 	appName := appconfig.NameFromContext(ctx)
 	flapsClient := flapsutil.ClientFromContext(ctx)
 
-	resp, err := flapsClient.ListCertificates(ctx, appName, &flaps.ListCertificatesOpts{Limit: 50})
-	if err != nil {
-		return err
+	// Follow the cursor so the list, and --json in particular, has every certificate.
+	certs := []fly.CertificateSummary{} // non-nil, so --json prints [] for an app with none
+	cursor := ""
+	for {
+		resp, err := flapsClient.ListCertificates(ctx, appName, &flaps.ListCertificatesOpts{
+			Limit:  certificatesPageSize,
+			Cursor: cursor,
+		})
+		if err != nil {
+			return err
+		}
+		if resp == nil {
+			break
+		}
+		certs = append(certs, resp.Certificates...)
+		if resp.NextCursor == "" {
+			break
+		}
+		// Stop rather than loop forever if the API stops making progress.
+		if resp.NextCursor == cursor || len(resp.Certificates) == 0 {
+			return fmt.Errorf("listing certificates for %s: the API stopped making progress at cursor %q", appName, resp.NextCursor)
+		}
+		cursor = resp.NextCursor
 	}
 
-	if err := printCertificates(ctx, resp.Certificates); err != nil {
-		return err
-	}
-
-	if resp.NextCursor != "" {
-		io := iostreams.FromContext(ctx)
-		fmt.Fprintf(io.Out, "\nShowing %d of %d certificates. Use the Machines API to paginate through all results.\n",
-			len(resp.Certificates), resp.TotalCount)
-	}
-
-	return nil
+	return printCertificates(ctx, certs)
 }
 
 func runCertificatesCheck(ctx context.Context) error {
@@ -360,8 +396,8 @@ func runCertificatesAdd(ctx context.Context) error {
 	appName := appconfig.NameFromContext(ctx)
 	hostname := flag.FirstArg(ctx)
 
-	resp, err := flapsClient.CreateACMECertificate(ctx, appName, fly.CreateCertificateRequest{
-		Hostname: hostname,
+	resp, err := tracing.WorkflowStep(ctx, "request_certificate", func(ctx context.Context) (*fly.CertificateDetailResponse, error) {
+		return flapsClient.CreateACMECertificate(ctx, appName, fly.CreateCertificateRequest{Hostname: hostname})
 	})
 	if err != nil {
 		return err

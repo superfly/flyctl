@@ -14,6 +14,7 @@ import (
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/mock"
+	"github.com/superfly/flyctl/internal/requestauth/authtest"
 	"github.com/superfly/flyctl/internal/state"
 	"github.com/superfly/flyctl/internal/uiex"
 	"go.uber.org/mock/gomock"
@@ -182,10 +183,61 @@ func TestValidateBuilderNotStarted(t *testing.T) {
 	assert.NotNil(t, machine, "Go functions usually return either a value or an error, but this is not")
 }
 
+func TestValidateBuilderKind(t *testing.T) {
+	buildkitMachine := &fly.Machine{ID: "buildkit", State: "started", Config: &fly.MachineConfig{
+		Services: []fly.MachineService{{InternalPort: buildkitGRPCPort}},
+	}}
+	classicMachine := &fly.Machine{ID: "classic", State: "started", Config: &fly.MachineConfig{
+		Services: []fly.MachineService{{InternalPort: 8080}},
+	}}
+
+	stopped := func(m *fly.Machine) *fly.Machine {
+		c := *m
+		c.State = "stopped"
+		return &c
+	}
+
+	tests := []struct {
+		name        string
+		provisioner *Provisioner
+		machine     *fly.Machine
+		wantReplace bool
+	}{
+		{"classic build reuses classic builder", NewProvisionerUiexOrg(&uiex.Organization{}), classicMachine, false},
+		{"classic build replaces buildkit builder", NewProvisionerUiexOrg(&uiex.Organization{}), buildkitMachine, true},
+		{"buildkit build reuses buildkit builder", NewBuildkitProvisioner(&uiex.Organization{}, "", DefaultBuildkitImage), buildkitMachine, false},
+		{"buildkit build replaces classic builder", NewBuildkitProvisioner(&uiex.Organization{}, "", DefaultBuildkitImage), classicMachine, true},
+		{"classic build replaces stopped buildkit builder", NewProvisionerUiexOrg(&uiex.Organization{}), stopped(buildkitMachine), true},
+		{"buildkit build replaces stopped classic builder", NewBuildkitProvisioner(&uiex.Organization{}, "", DefaultBuildkitImage), stopped(classicMachine), true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := testingContext(t)
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+				GetVolumesFunc: func(ctx context.Context, appName string) ([]fly.Volume, error) {
+					return []fly.Volume{{ID: "vol"}}, nil
+				},
+				ListFunc: func(ctx context.Context, appName, state string) ([]*fly.Machine, error) {
+					return []*fly.Machine{tt.machine}, nil
+				},
+			})
+
+			machine, err := tt.provisioner.validateBuilder(ctx, &flaps.App{})
+			if tt.wantReplace {
+				assert.ErrorIs(t, err, ShouldReplaceBuilderMachine)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, tt.machine.ID, machine.ID)
+			}
+		})
+	}
+}
+
 func TestCreateBuilder(t *testing.T) {
 	ctx := testingContext(t)
+	assertOrg := authtest.Organization(t, 7)
 	org := &uiex.Organization{
-		Slug: "bigorg",
+		Slug: "bigorg", InternalNumericID: 7,
 	}
 	p := NewProvisionerUiexOrg(org)
 
@@ -203,6 +255,7 @@ func TestCreateBuilder(t *testing.T) {
 
 	flapsClient := mock.FlapsClient{
 		CreateAppFunc: func(ctx context.Context, req flaps.CreateAppRequest) (*flaps.App, error) {
+			assertOrg(ctx)
 			if createAppShouldFail {
 				return nil, errors.New("create app failed")
 			}
@@ -212,6 +265,7 @@ func TestCreateBuilder(t *testing.T) {
 			}, nil
 		},
 		AssignIPFunc: func(ctx context.Context, appName string, req flaps.AssignIPRequest) (*flaps.AssignIPResponse, error) {
+			assertOrg(ctx)
 			if allocateIPAddressShouldFail {
 				return nil, errors.New("allocate ip address failed")
 			}
@@ -226,6 +280,7 @@ func TestCreateBuilder(t *testing.T) {
 			return nil
 		},
 		CreateVolumeFunc: func(ctx context.Context, appName string, req fly.CreateVolumeRequest) (*fly.Volume, error) {
+			assertOrg(ctx)
 			if createVolumeShouldFail {
 				createVolumeAttempts += 1
 
@@ -245,6 +300,7 @@ func TestCreateBuilder(t *testing.T) {
 			return nil, nil
 		},
 		LaunchFunc: func(ctx context.Context, appName string, input fly.LaunchMachineInput) (*fly.Machine, error) {
+			assertOrg(ctx)
 			launched = input.Config
 			if launchShouldFail {
 				return nil, errors.New("launch machine failed")

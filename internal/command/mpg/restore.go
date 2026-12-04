@@ -10,6 +10,7 @@ import (
 	cmdv1 "github.com/superfly/flyctl/internal/command/mpg/v1"
 	cmdv2 "github.com/superfly/flyctl/internal/command/mpg/v2"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/internal/uiex/mpg"
 )
 
@@ -19,8 +20,15 @@ func newRestore() *cobra.Command {
 new cluster, leaving the source cluster unchanged. The restored cluster is
 provisioned asynchronously in the same organization and billed separately.
 
-Find backup IDs with 'fly mpg backup list'.`
-		short = "Restore MPG cluster from a backup or a point in time into a new cluster."
+Pass exactly one of --backup-id or --pitr-time. Point-in-time restore is
+not available for v1 clusters. Find backup IDs with
+` + "`fly mpg backup list`" + `, adding --all for backups older than 24 hours. The command returns once the restore starts
+and prints the new cluster's ID; check on it with ` + "`fly mpg status`" + `.
+
+With no cluster ID, you pick an organization (unless FLY_ORG is set) and a
+cluster from lists in a terminal; without a terminal, the cluster ID is
+required.`
+		short = "Restore a Managed Postgres cluster into a new cluster"
 		usage = "restore <CLUSTER_ID>"
 	)
 
@@ -75,10 +83,11 @@ func runRestore(ctx context.Context) error {
 		return fmt.Errorf("point-in-time restore is not supported for this cluster")
 	}
 
-	if cluster.Version == mpg.VersionV1 {
-		return cmdv1.RunRestore(ctx, cluster.Id, backupID, name)
+	return tracing.WorkflowPhase(ctx, "request_restore", func(ctx context.Context) error {
+		if cluster.Version == mpg.VersionV1 {
+			return cmdv1.RunRestore(ctx, cluster.Id, backupID, name)
+		}
 
-	}
-
-	return cmdv2.RunRestore(ctx, cluster.Id, backupID, name, pitrTime)
+		return cmdv2.RunRestore(ctx, cluster.Id, backupID, name, pitrTime)
+	})
 }

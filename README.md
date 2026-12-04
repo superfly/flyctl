@@ -2,103 +2,170 @@
   <img src="doc/images/fly-cli.png" alt="The Fly CLI" />
 </p>
 
-# flyctl
+<h1 align="center">flyctl</h1>
 
-flyctl is a command-line interface for [fly.io](https://fly.io/).
+<p align="center">
+  Ship any app or agent to Fly.io in minutes.
+</p>
 
-Note: Most installations of `flyctl` also alias `flyctl` to `fly` as a command name, and this will become the default name in the future. During the transition, note that where you see `flyctl` as a command, it can be replaced with `fly`.
+<p align="center">
+  <a href="https://github.com/superfly/flyctl/releases/latest"><img alt="Release" src="https://img.shields.io/github/v/release/superfly/flyctl?style=flat-square"></a>
+  <a href="https://github.com/superfly/flyctl/actions/workflows/ci.yml"><img alt="CI" src="https://img.shields.io/github/actions/workflow/status/superfly/flyctl/ci.yml?branch=master&label=tests&style=flat-square"></a>
+  <a href="https://community.fly.io"><img alt="Community" src="https://img.shields.io/badge/community-fly.io-7c3aed?style=flat-square"></a>
+</p>
+
+---
+
+flyctl is the Fly.io CLI. Use the `fly` command to create and deploy apps, manage Machines and volumes, configure networking, and more.
 
 ## Installation
 
-### Using a Package Manager
-
-#### [Homebrew](https://brew.sh) (macOS, Linux, WSL)
-
-```bash
-brew install flyctl
-```
-
-To upgrade to the latest version:
-
-```bash
-brew upgrade flyctl
-```
-
-### Install Script
-
-Download `flyctl` and install it into a local bin directory.
-
-#### macOS, Linux, WSL
-
-Installing the latest version:
-
-```bash
+```sh
+# macOS, Linux, WSL (installs flyctl and a fly alias)
 curl -L https://fly.io/install.sh | sh
-```
+curl -L https://fly.io/install.sh | sh -s pre        # latest pre-release
+curl -L https://fly.io/install.sh | sh -s <version>  # specific version
 
-Installing the latest pre-release version:
+# Homebrew
+brew install flyctl
 
-```bash
-curl -L https://fly.io/install.sh | sh -s pre
-```
-
-Installing a specific version:
-
-```bash
-curl -L https://fly.io/install.sh | sh -s 0.0.200
-```
-
-#### Windows
-
-Run the PowerShell install script:
-
-```powershell
+# Windows (PowerShell)
 iwr https://fly.io/install.ps1 -useb | iex
 ```
 
-### Downloading from GitHub
+Binaries for every platform are on the [Releases](https://github.com/superfly/flyctl/releases) page. They ship as `flyctl`, so use that name or alias it to `fly`. Upgrade a script install with `fly version upgrade`, or a Homebrew install with `brew upgrade flyctl`.
 
-Download the appropriate version from the [Releases](https://github.com/superfly/flyctl/releases) page of the `flyctl` GitHub repository.
+## Launch an app
 
-## Getting Started
+Sign up or log in, then run `fly launch` in your project's directory. It detects your framework, writes a `fly.toml`, and deploys:
 
-1. Sign into your Fly account:
-
-    ```bash
-    fly auth login
-    ```
-
-2. List your apps:
-
-    ```bash
-    fly apps list
-    ```
-
-3. View app status:
-
-    ```bash
-    fly status -a {app-name}
-    ```
-
-## App Settings
-
-`flyctl` will attempt to use the app name from a `fly.toml` file in the current directory. For example, if the current directory contains this file:
-
-```bash
-$ cat fly.toml
-app: banana
+```sh
+fly auth signup    # or: fly auth login
+fly launch
 ```
 
-`flyctl` will operate against the `banana` app unless overridden by the `-a` flag or another app name setting in the command line.
+Already have a Docker image? Point a `fly.toml` at it, create the app, and run `fly deploy`:
 
-## Releases
+```toml
+app = "my-app"
 
-`flyctl` is automatically released at 3 PM Eastern Standard Time, Monday - Thursday. If needed, you can bump a release by running `./scripts/bump_version.sh`.
+[build]
+  image = "ghcr.io/your-org/your-app:latest"
 
-## Building on Windows
+[http_service]
+  internal_port = 8080  # the port your image listens on
+```
 
-There is a simple PowerShell script, `winbuild.ps1`, which will run the code generation for the help files, format them, and run a full build, leaving a new binary in the bin directory.
+```sh
+fly apps create my-app
+fly deploy
+```
 
-## Contributing Guide
+Run `fly deploy` again to ship changes. Without an image in `[build]`, it builds your app as `[build]` configures, by default from your Dockerfile:
 
-See [CONTRIBUTING.md](./CONTRIBUTING.md)
+```sh
+fly deploy
+fly status
+fly open
+```
+
+Commands use the app named in `fly.toml` in the current directory. Pass `-a <app-name>` to act on a different app.
+
+## Scale
+
+Add Machines, add regions, or resize them:
+
+```sh
+fly scale count 3
+fly scale count 2 --region ams,syd
+fly scale vm shared-cpu-2x
+fly platform regions
+```
+
+## Secrets and storage
+
+Secrets are set as environment variables on your Machines. Volumes give a Machine persistent disk once you mount them with a `[mounts]` section in `fly.toml`. Each volume belongs to one Machine in one region, so create one per Machine:
+
+```sh
+fly secrets set API_KEY=...
+fly volumes create data --size 10
+```
+
+## Databases
+
+Create a Managed Postgres cluster and attach it to your app, which sets `DATABASE_URL`:
+
+```sh
+fly mpg create
+fly mpg attach <cluster-id>
+```
+
+Create a Redis database, then set the URL it prints as a secret on your app:
+
+```sh
+fly redis create
+fly secrets set REDIS_URL=redis://...
+fly redis connect    # needs redis-cli
+```
+
+## Debug
+
+```sh
+fly logs
+fly ssh console
+fly doctor
+```
+
+## Run Machines directly
+
+Start a Machine in an app from any image, outside of `fly deploy`:
+
+```sh
+fly machine run nginx -a my-app
+fly machine list -a my-app
+```
+
+## Use with coding agents
+
+Set up your local coding agents with Fly's skills and the hosted MCP server:
+
+```sh
+fly setup agent
+```
+
+## Reference
+
+Every command has `--help` with flags and examples:
+
+```sh
+fly launch --help
+fly scale count --help
+```
+
+- [flyctl reference](https://docs.fly.io/flyctl)
+- [Launch guide](https://docs.fly.io/getting-started/launch)
+- [Fly.io docs](https://docs.fly.io)
+- [Community forum](https://community.fly.io)
+
+## Developing
+
+flyctl is written in Go. Build a binary into `bin/` and run the unit tests:
+
+```sh
+make build
+./bin/flyctl version
+make test
+```
+
+| Path               | Purpose                                              |
+| ------------------ | ---------------------------------------------------- |
+| `internal/command` | One package per command (`launch`, `deploy`, ...)    |
+| `scanner`          | Framework detection for `fly launch`                 |
+| `gql`              | GraphQL client for the Fly API                       |
+| `test/preflight`   | Integration tests that run against production infra  |
+
+See [CONTRIBUTING.md](./CONTRIBUTING.md) for preflight tests, the Windows build, and the release schedule.
+
+## License
+
+flyctl is released under the [Apache 2.0 license](./LICENSE).

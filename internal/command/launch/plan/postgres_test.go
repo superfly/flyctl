@@ -47,6 +47,42 @@ func (m *mockUIEXClient) PromoteMachineEgressIP(ctx context.Context, appName str
 	return nil
 }
 
+func (m *mockUIEXClient) GetBillingSummary(ctx context.Context, orgSlug string) (*uiex.BillingSummary, error) {
+	return nil, nil
+}
+
+func (m *mockUIEXClient) GetSpendAlert(ctx context.Context, orgSlug string) (*uiex.SpendAlert, error) {
+	return nil, nil
+}
+
+func (m *mockUIEXClient) SetSpendAlert(ctx context.Context, orgSlug string, amountCents int) (*uiex.SpendAlert, error) {
+	return nil, nil
+}
+
+func (m *mockUIEXClient) ClearSpendAlert(ctx context.Context, orgSlug string) error {
+	return nil
+}
+
+func (m *mockUIEXClient) CreateCreditCheckout(ctx context.Context, orgSlug string, amountCents int) (*uiex.CreditCheckout, error) {
+	return nil, nil
+}
+
+func (m *mockUIEXClient) GetCreditCheckout(ctx context.Context, orgSlug, id string) (*uiex.CreditCheckout, error) {
+	return nil, nil
+}
+
+func (m *mockUIEXClient) GetBillingUsage(ctx context.Context, orgSlug string, q uiex.BillingUsageQuery) (*uiex.BillingUsage, time.Duration, error) {
+	return nil, 0, nil
+}
+
+func (m *mockUIEXClient) RequestMPPChallenge(ctx context.Context, orgSlug string, dollars int) (*uiex.MPPChallenge, error) {
+	return nil, nil
+}
+
+func (m *mockUIEXClient) PayMPP(ctx context.Context, orgSlug string, dollars int, challenge *uiex.MPPChallenge, spt string) (*uiex.MPPPurchase, error) {
+	return nil, nil
+}
+
 // mockGenqClient answers every GraphQL request with the organization lookup
 // that ResolveOrganizationSlug expects.
 var mockGenqClient = mock.GraphQLClient(func(_ context.Context, _ *genq.Request, resp *genq.Response) error {

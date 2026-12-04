@@ -16,6 +16,7 @@ import (
 	"github.com/superfly/flyctl/internal/future"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/render"
+	"github.com/superfly/flyctl/internal/requestauth"
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
@@ -23,8 +24,20 @@ import (
 
 func newCreate() *cobra.Command {
 	const (
-		short = "Create a new volume for an app."
-		long  = "Create a new volume for an app. Volumes are persistent storage for Fly Machines. Learn how to add a volume to your app: https://docs.fly.io/launch/volume-storage"
+		short = "Create a new volume for an app"
+		long  = `Create a Fly Volume for the app from ` + "`--app`" + `, ` + "`FLY_APP`" + ` or fly.toml. The
+volume name is required. The region comes from ` + "`--region`" + ` or ` + "`FLY_REGION`" + `;
+with neither, you pick one in a terminal, and without a terminal a region is
+required. By default the volume is 1GB, encrypted, and keeps snapshots for 5
+days.
+
+If the app has no other volume with this name, fly warns that each volume
+lives on a single host and asks you to confirm. Pass ` + "`--yes`" + ` to skip
+the prompt; it's required without a terminal. ` + "`--count`" + ` creates
+several volumes with the same name, without the prompt.
+
+Learn how to add a volume to your app:
+https://docs.fly.io/launch/volume-storage`
 		usage = "create <volume name>"
 	)
 
@@ -115,7 +128,7 @@ func runCreate(ctx context.Context) error {
 			return nil, err
 		}
 
-		return uiexutil.ClientFromContext(ctx).GetOrganization(ctx, app.Organization.Slug)
+		return uiexutil.AppOrganization(ctx, app)
 	})
 
 	if confirm, err := confirmVolumeCreate(ctx, appName); err != nil {
@@ -172,9 +185,14 @@ func runCreate(ctx context.Context) error {
 		input.AutoBackupEnabled = new(flag.GetBool(ctx, "scheduled-snapshots"))
 	}
 
+	ctx = requestauth.WithOrganizations(ctx, org.InternalNumericID)
+	stage := "create_volume"
+	if snapshotID != nil {
+		stage = "create_volume_from_snapshot"
+	}
 	out := iostreams.FromContext(ctx).Out
 	for range count {
-		volume, err := tracing.WorkflowStep(ctx, "create_volume", func(ctx context.Context) (*fly.Volume, error) { return flapsClient.CreateVolume(ctx, appName, input) })
+		volume, err := tracing.WorkflowStep(ctx, stage, func(ctx context.Context) (*fly.Volume, error) { return flapsClient.CreateVolume(ctx, appName, input) })
 		if err != nil {
 			return err
 		}
@@ -222,7 +240,7 @@ func confirmVolumeCreate(ctx context.Context, appName string) (bool, error) {
 	case err == nil:
 		return confirmed, nil
 	case prompt.IsNonInteractive(err):
-		return false, prompt.NonInteractiveError("yes flag must be specified when not running interactively")
+		return false, prompt.NonInteractiveError("--yes flag must be specified when not running interactively")
 	default:
 		return false, err
 	}

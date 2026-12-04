@@ -4,15 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"net"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
-	"github.com/azazeal/pause"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/agent"
@@ -38,9 +39,9 @@ type Options struct {
 	// TokenMode makes the agent build tunnels by authenticating to
 	// TokenGateway with the session's macaroons instead of registering
 	// peers through the API. It's the local config's say: the
-	// wireguard-token-mode feature flag, evaluated for the user each time a
-	// tunnel is built, can turn token mode on for a user whose local config
-	// has it off (see server.tokenModeFor).
+	// wireguard-token-mode feature flag, evaluated for the organization each
+	// time a tunnel is built, can turn token mode on for an org whose local
+	// config has it off (see server.tokenModeFor).
 	TokenMode    bool
 	TokenGateway string
 }
@@ -68,7 +69,7 @@ func Run(ctx context.Context, opt Options) (err error) {
 	monitorCtx, cancelMonitorCause := context.WithCancelCause(ctx)
 
 	cancelMonitor := func() { cancelMonitorCause(fmt.Errorf("agent token monitoring stopped: %w", context.Canceled)) }
-	syncTokens := config.MonitorTokens(monitorCtx, toks, nil)
+	syncTokens, _ := config.MonitorTokens(monitorCtx, toks, nil)
 
 	synthetics.StartSyntheticsMonitoringAgent(ctx)
 
@@ -81,6 +82,8 @@ func Run(ctx context.Context, opt Options) (err error) {
 		tokens:                toks,
 		syncTokens:            syncTokens,
 		cancelTokenMonitoring: cancelMonitor,
+		peerValidation:        peerValidationSchedule{jitter: jitterTenPercent},
+		validatePeersNow:      make(chan struct{}, 1),
 	}).serve(ctx, l)
 
 	return
@@ -119,16 +122,19 @@ func bind(socket string) (l net.Listener, err error) {
 	return bindSocket(socket)
 }
 
+// latestChange returns the config file's modification time, or the zero
+// time if it doesn't exist yet: token-mode agents never write one, so a
+// fresh machine authenticated only by FLY_API_TOKEN has none.
 func latestChange(path string) (at time.Time, err error) {
-	var info os.FileInfo
-	switch info, err = os.Stat(path); err {
+	info, err := os.Stat(path)
+	switch {
+	case err == nil:
+		return info.ModTime(), nil
+	case errors.Is(err, fs.ErrNotExist):
+		return time.Time{}, nil
 	default:
-		err = fmt.Errorf("can't stat config file: %w", err)
-	case nil:
-		at = info.ModTime()
+		return time.Time{}, fmt.Errorf("can't stat config file: %w", err)
 	}
-
-	return
 }
 
 type tunnelKey struct {
@@ -161,10 +167,15 @@ type server struct {
 	cancelTokenMonitoring func()
 	syncTokens            func() error
 
-	// tokenModeFlag evaluates the wireguard-token-mode feature flag for a
-	// user; nil selects evaluateTokenModeFlag. Tests inject a stub.
-	tokenModeFlag func(ctx context.Context, userID int) (bool, error)
+	// tokenModeFlag evaluates the wireguard-token-mode feature flag for an
+	// organization; nil selects evaluateTokenModeFlag. Tests inject a stub.
+	tokenModeFlag func(ctx context.Context, orgID int) (bool, error)
 	flagClients   flagClients
+
+	peerValidation   peerValidationSchedule
+	validatePeersNow chan struct{}
+	// pruneInvalidPeers is a test stub; nil selects wireguard.PruneInvalidPeers.
+	pruneInvalidPeers func(ctx context.Context) error
 }
 
 type terminateError struct{ error }
@@ -277,11 +288,13 @@ func (s *server) buildTunnel(ctx context.Context, org *fly.Organization, reestab
 		return
 	}
 
+	websocketsOnly := env.IsCI() || os.Getenv("WSWG") != "" || s.ConfigWebsockets
+
 	var transport string
-	if s.tokenModeFor(ctx, client) {
+	if s.tokenModeFor(ctx, org, sessionToks) {
 		transport = "token"
 
-		if tunnel, err = s.buildTokenTunnel(ctx, org, network, sessionToks); err != nil {
+		if tunnel, err = s.buildTokenTunnel(ctx, org, network, sessionToks, !websocketsOnly); err != nil {
 			s.reportTokenFailure(tk, err, nil)
 
 			return
@@ -293,7 +306,7 @@ func (s *server) buildTunnel(ctx context.Context, org *fly.Organization, reestab
 		}
 
 		transport = "udp"
-		if env.IsCI() || os.Getenv("WSWG") != "" || s.ConfigWebsockets {
+		if websocketsOnly {
 			transport = "websocket"
 
 			if tunnel, err = wg.ConnectWS(ctx, state); err != nil {
@@ -330,8 +343,9 @@ func (s *server) buildTunnel(ctx context.Context, org *fly.Organization, reestab
 // buildTokenTunnel connects to the token gateway with a fresh keypair. The
 // gateway allocates the peer inline and keeps it only as long as the token
 // verifies, so nothing is registered with the API or written to the config
-// file. Callers must hold s.mu.
-func (s *server) buildTokenTunnel(ctx context.Context, org *fly.Organization, network string, sessionToks *tokens.Tokens) (*wg.Tunnel, error) {
+// file. With udp, WireGuard goes to the gateway's direct IP over UDP when it
+// has one, rather than over the websocket. Callers must hold s.mu.
+func (s *server) buildTokenTunnel(ctx context.Context, org *fly.Organization, network string, sessionToks *tokens.Tokens, udp bool) (*wg.Tunnel, error) {
 	if s.tokensFor(sessionToks).MacaroonsOnly().Empty() {
 		return nil, errors.New("access token is too old, please reauthenticate")
 	}
@@ -359,7 +373,7 @@ func (s *server) buildTokenTunnel(ctx context.Context, org *fly.Organization, ne
 		Token:       func() string { return s.tokensFor(sessionToks).MacaroonsOnly().FlapsHeader() },
 		OrgSlug:     slug,
 		NetworkName: network,
-	})
+	}, udp)
 	if err != nil {
 		return nil, fmt.Errorf("token-mode WireGuard via %s: %w", s.TokenGateway, err)
 	}
@@ -484,6 +498,42 @@ func (s *server) tunnelFor(slug, network string) *wg.Tunnel {
 	return s.tunnels[tk]
 }
 
+// tunnelStatuses describes every tunnel the agent holds for the org with
+// the real slug (never "personal"; see fetchOrg), ordered by network.
+func (s *server) tunnelStatuses(slug string) []wg.TunnelStatus {
+	type held struct {
+		key    tunnelKey
+		tunnel *wg.Tunnel
+	}
+
+	s.mu.Lock()
+
+	var tunnels []held
+	for tk, tunnel := range s.tunnels {
+		if tk.orgSlug == slug {
+			tunnels = append(tunnels, held{tk, tunnel})
+		}
+	}
+	s.mu.Unlock()
+
+	// outside s.mu: a tunnel's status waits on its own lock, which a
+	// rebuild holds
+	statuses := make([]wg.TunnelStatus, 0, len(tunnels))
+	for _, h := range tunnels {
+		st := h.tunnel.Status()
+		st.Org = h.key.orgSlug
+		st.Network = h.key.networkName
+
+		statuses = append(statuses, st)
+	}
+
+	slices.SortFunc(statuses, func(a, b wg.TunnelStatus) int {
+		return strings.Compare(a.Network, b.Network)
+	})
+
+	return statuses
+}
+
 func (s *server) probeTunnel(ctx context.Context, slug, network string) (err error) {
 	tunnel := s.tunnelFor(slug, network)
 	if tunnel == nil {
@@ -494,12 +544,18 @@ func (s *server) probeTunnel(ctx context.Context, slug, network string) (err err
 
 	s.printf("probing %q ...", slug)
 
+	caller := ctx
 	ctx, cancel := context.WithTimeoutCause(ctx, 5*time.Second, fmt.Errorf("probing WireGuard tunnel: %w", context.DeadlineExceeded))
 	defer cancel()
 
 	var results []net.IP
 	switch results, err = tunnel.LookupAAAA(ctx, "_api.internal"); {
 	case err != nil:
+		// the peer may have been removed on web
+		if !tunnel.Ephemeral() && caller.Err() == nil {
+			s.requestPeerValidation()
+		}
+
 		// anytime you change the error message here, you need to update https://github.com/superfly/flyctl/blob/df7529f6da985a662853ffc7003f57ee3c9d8e42/internal/build/imgsrc/docker.go#L370
 		if errors.Is(err, context.DeadlineExceeded) {
 			err = fmt.Errorf("timed out (%w)", err)
@@ -556,23 +612,31 @@ func (s *server) validateTunnelsUnlocked() error {
 }
 
 func (s *server) clean(ctx context.Context) {
+	ticker := time.NewTicker(tunnelCheckInterval)
+	defer ticker.Stop()
+
 	for {
-		if pause.For(ctx, 2*time.Minute); ctx.Err() != nil {
-			break
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		case <-s.validatePeersNow:
 		}
 
 		// token-mode peers aren't registered with the API; nothing to prune
-		if !s.TokenMode {
-			if err := wireguard.PruneInvalidPeers(ctx, s.GetClient(ctx)); err != nil {
+		if now := time.Now(); !s.TokenMode && s.peerValidation.due(now) {
+			err := s.validatePeers(ctx)
+			s.peerValidation.done(now, err)
+			if err != nil {
 				s.printf("failed pruning invalid peers: %v", err)
+			} else {
+				s.print("validated wireguard peers")
 			}
 		}
 
 		if err := s.validateTunnels(); err != nil {
 			s.printf("failed validating tunnels: %v", err)
 		}
-
-		s.print("validated wireguard peers")
 	}
 }
 
@@ -651,7 +715,7 @@ func (s *server) UpdateTokensFromClient(t *tokens.Tokens) {
 	monitorCtx, cancelMonitorCause := context.WithCancelCause(s.runCtx)
 
 	cancelMonitor := func() { cancelMonitorCause(fmt.Errorf("agent token monitoring replaced: %w", context.Canceled)) }
-	syncTokens := config.MonitorTokens(monitorCtx, t, nil)
+	syncTokens, _ := config.MonitorTokens(monitorCtx, t, nil)
 
 	s.tokens = t
 	s.syncTokens = syncTokens

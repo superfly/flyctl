@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/spf13/pflag"
@@ -173,6 +175,64 @@ func TestRunAttach_noUsernameDefaultCredentials(t *testing.T) {
 	wantUri := "postgres://default_user:default-pass@pooler.fly.dev:5432/default_db"
 	require.Equal(t, wantSecretOutput("my-app", "DATABASE_URL", wantUri), stdout.String())
 	require.Empty(t, stderr.String())
+}
+
+// TestRunAttach_databaseURL verifies that attach hands out the credentials'
+// database_url (the direct URL on fly-proxy routing), and the pooled
+// pgbouncer_uri when an older ui-ex doesn't send database_url.
+func TestRunAttach_databaseURL(t *testing.T) {
+	tests := []struct {
+		name        string
+		databaseURL string
+		wantUri     string
+	}{
+		{
+			name:        "database_url is used",
+			databaseURL: "postgres://default_user:default-pass@direct.fly.dev:5432/default_db",
+			wantUri:     "postgres://alice:alice-pass@direct.fly.dev:5432/appdb",
+		},
+		{
+			name:    "pgbouncer_uri without database_url",
+			wantUri: "postgres://alice:alice-pass@pooler.fly.dev:5432/appdb",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, stdout, stderr, flags := attachTestContext(t)
+			addAttachFlags(flags)
+			require.NoError(t, flags.Set("username", "alice"))
+			require.NoError(t, flags.Set("database", "appdb"))
+
+			var secrets map[string]*string
+			flapsClient := minimalAttachFlapsClient()
+			flapsClient.UpdateAppSecretsFunc = func(_ context.Context, appName string, values map[string]*string) (*fly.UpdateAppSecretsResp, error) {
+				secrets = values
+
+				return &fly.UpdateAppSecretsResp{Version: 1}, nil
+			}
+			legacyClient := minimalAttachLegacyClient()
+			legacyClient.GetClusterByIdFunc = func(context.Context, string) (mpgv2.GetClusterResponse, error) {
+				return mpgv2.GetClusterResponse{
+					Credentials: mpgv2.GetClusterCredentialsResponse{
+						User:          "default_user",
+						Password:      "default-pass",
+						DBName:        "default_db",
+						ConnectionUri: "postgres://default_user:default-pass@pooler.fly.dev:5432/default_db",
+						DatabaseURL:   tt.databaseURL,
+					},
+				}, nil
+			}
+			ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
+			ctx = mpgv2.NewContextWithClient(ctx, legacyClient)
+
+			require.NoError(t, RunAttach(ctx, "mpg-123"))
+			require.Contains(t, secrets, "DATABASE_URL")
+			require.Equal(t, tt.wantUri, *secrets["DATABASE_URL"])
+			require.Equal(t, wantSecretOutput("my-app", "DATABASE_URL", tt.wantUri), stdout.String())
+			require.Empty(t, stderr.String())
+		})
+	}
 }
 
 // TestRunAttach_customVariableName verifies that a custom secret variable name is respected
@@ -433,6 +493,10 @@ func TestCreateUserPublicFirst(t *testing.T) {
 			wantUser:   mpgv2.User{Name: "newuser", Role: "reader"},
 		},
 		{
+			name:    "success without a name is an error",
+			wantErr: "the API reported success for cluster mpg-123 but returned no user; the user may have been created anyway",
+		},
+		{
 			name:      "propagates non-404 public error without fallback",
 			publicErr: errors.New("conflict: user already exists"),
 			wantErr:   "conflict: user already exists",
@@ -550,4 +614,31 @@ func TestCreateDatabasePublicFirst(t *testing.T) {
 			require.Equal(t, tt.wantLegacy, legacyCalls == 1)
 		})
 	}
+}
+
+// See TestRunUsersCreateIsNotRetried: attach creates users the same way.
+func TestCreateUserPublicFirstIsNotRetried(t *testing.T) {
+	hits := 0
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits++
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer server.Close()
+	httpClient, err := fly.NewHTTPClient(nil, http.DefaultTransport)
+	require.NoError(t, err)
+
+	flapsClient := &mock.FlapsClient{CreateManagedPostgresUserFunc: func(ctx context.Context, _ string, _ flaps.CreateManagedPostgresUserRequest) (flaps.ManagedPostgresUser, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, server.URL, nil)
+		require.NoError(t, err)
+		res, err := httpClient.Do(req)
+		require.NoError(t, err)
+		res.Body.Close()
+
+		return flaps.ManagedPostgresUser{}, &flaps.FlapsError{OriginalError: errors.New("bad gateway"), ResponseStatusCode: res.StatusCode}
+	}}
+
+	_, err = createUserPublicFirst(context.Background(), flapsClient, &mock.MpgV2Client{}, "mpg-123", "newuser", "writer")
+	require.ErrorContains(t, err, "the API returned status 502 for cluster mpg-123")
+	require.ErrorContains(t, err, "fly mpg users list mpg-123")
+	require.Equal(t, 1, hits)
 }
