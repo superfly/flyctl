@@ -106,6 +106,7 @@ func TestInviteAndRemoveOrgAndEmailSources(t *testing.T) {
 			wantEmail string
 		}{
 			{name: "positional slug", args: []string{"acme", email}, wantOrg: "acme", wantEmail: email},
+			{name: "positional slug other member", args: []string{"acme", "carol@example.com"}, wantOrg: "acme", wantEmail: "carol@example.com"},
 			{name: "env org and email", env: "acme", args: []string{email}, wantOrg: "acme", wantEmail: email},
 			{name: "env org with matching slug", env: "acme", args: []string{"acme", email}, wantOrg: "acme", wantEmail: email},
 			{name: "env org with slug in other case", env: "Acme", args: []string{"acme", email}, wantOrg: "acme", wantEmail: email},
@@ -113,6 +114,9 @@ func TestInviteAndRemoveOrgAndEmailSources(t *testing.T) {
 			{name: "env org with only matching slug", env: "acme", args: []string{"acme"}, wantErr: "email argument must be specified"},
 			{name: "env org with other slug", env: "personal", args: []string{"acme", email}, wantErr: "conflicts with FLY_ORG"},
 			{name: "env org with only other slug", env: "personal", args: []string{"acme"}, wantErr: "neither an email nor the FLY_ORG organization"},
+			{name: "real personal slug with personal alias", env: "alex-personal", args: []string{"personal", email}, wantOrg: "alex-personal", wantEmail: email},
+			{name: "env org with email first", env: "acme", args: []string{email, "acme"}, wantErr: "FLY_ORG is set to"},
+			{name: "unknown env org with other slug", env: "typo-org", args: []string{"acme", email}, wantErr: "conflicts with FLY_ORG"},
 		} {
 			t.Run(sub+" "+tc.name, func(t *testing.T) {
 				t.Setenv("FLY_ORG", tc.env)
@@ -129,6 +133,8 @@ func TestInviteAndRemoveOrgAndEmailSources(t *testing.T) {
 							slug = "alex-personal"
 						case "Acme":
 							slug = "acme"
+						case "typo-org":
+							return nil, errOrgLookup
 						}
 
 						return &uiex.Organization{ID: slug + "-id", Slug: slug}, nil
@@ -137,12 +143,17 @@ func TestInviteAndRemoveOrgAndEmailSources(t *testing.T) {
 				ctx = flyutil.NewContextWithClient(ctx, &mock.Client{
 					GetDetailedOrganizationBySlugFunc: func(_ context.Context, slug string) (*fly.OrganizationDetails, error) {
 						d := &fly.OrganizationDetails{ID: slug + "-id", Slug: slug}
-						d.Members.Edges = []fly.OrganizationMembershipEdge{{Node: fly.User{ID: "u1", Email: email}}}
+						d.Members.Edges = []fly.OrganizationMembershipEdge{
+							{Node: fly.User{ID: "u1", Email: email}},
+							{Node: fly.User{ID: "u2", Email: "carol@example.com"}},
+						}
 
 						return d, nil
 					},
-					DeleteOrganizationMembershipFunc: func(_ context.Context, orgID, _ string) (string, string, error) {
-						gotOrg, gotEmail = orgID, email
+					DeleteOrganizationMembershipFunc: func(_ context.Context, orgID, userID string) (string, string, error) {
+						// Map the removed member back to its email, so the
+						// assertion checks which member the command picked.
+						gotOrg, gotEmail = orgID, map[string]string{"u1": email, "u2": "carol@example.com"}[userID]
 
 						return "", "", nil
 					},

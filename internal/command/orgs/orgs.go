@@ -77,28 +77,30 @@ func emailFromArgsOrPrompt(ctx context.Context, slugIsPositional bool) (email st
 // an error, rather than silently acting on one of them or being taken as the
 // email.
 func orgAndEmailFromArgs(ctx context.Context, filters ...Filter) (*uiex.Organization, string, error) {
-	org, err := OrgFromEnvVarOrFirstArgOrSelect(ctx, filters...)
-	if err != nil {
-		return nil, "", err
-	}
-
 	args := flag.Args(ctx)
 	envOrg := flag.GetOrg(ctx)
 
 	// Without FLY_ORG the slug is always the first argument. With it, the
 	// first argument is still a slug when there are two, or when a lone
-	// argument isn't an email.
+	// argument isn't an email. Check this before looking FLY_ORG up, so a
+	// conflict is reported as one even when FLY_ORG doesn't resolve.
 	slugIsPositional := envOrg == ""
 	if !slugIsPositional && (len(args) > 1 || (len(args) == 1 && !strings.Contains(args[0], "@"))) {
-		if !strings.EqualFold(args[0], envOrg) && !strings.EqualFold(args[0], org.Slug) {
-			if len(args) == 1 {
-				return nil, "", fmt.Errorf("argument %q is neither an email nor the FLY_ORG organization %q; pass the email, or unset FLY_ORG to name another organization", args[0], envOrg)
-			}
-
+		switch {
+		case strings.Contains(args[0], "@"):
+			return nil, "", fmt.Errorf("FLY_ORG is set to %q, so pass only the email, or unset FLY_ORG and pass the organization slug before the email", envOrg)
+		case sameOrg(ctx, args[0], envOrg):
+			slugIsPositional = true
+		case len(args) == 1:
+			return nil, "", fmt.Errorf("argument %q is neither an email nor the FLY_ORG organization %q; pass the email, or unset FLY_ORG to name another organization", args[0], envOrg)
+		default:
 			return nil, "", fmt.Errorf("organization argument %q conflicts with FLY_ORG %q; pass only the email, or unset FLY_ORG", args[0], envOrg)
 		}
+	}
 
-		slugIsPositional = true
+	org, err := OrgFromEnvVarOrFirstArgOrSelect(ctx, filters...)
+	if err != nil {
+		return nil, "", err
 	}
 
 	email, err := emailFromArgsOrPrompt(ctx, slugIsPositional)
@@ -107,6 +109,28 @@ func orgAndEmailFromArgs(ctx context.Context, filters ...Filter) (*uiex.Organiza
 	}
 
 	return org, email, nil
+}
+
+// sameOrg reports whether slug and envOrg name the same organization. Slugs
+// that differ only in case match without an API call; otherwise both are
+// looked up, so the personal alias matches the personal organization's slug
+// either way round.
+func sameOrg(ctx context.Context, slug, envOrg string) bool {
+	if strings.EqualFold(slug, envOrg) {
+		return true
+	}
+
+	a, err := OrgFromSlug(ctx, slug)
+	if err != nil {
+		return false
+	}
+
+	b, err := OrgFromSlug(ctx, envOrg)
+	if err != nil {
+		return false
+	}
+
+	return a.ID == b.ID
 }
 
 // maxOrgsInHint caps how many organization slugs orgRequiredError lists.
