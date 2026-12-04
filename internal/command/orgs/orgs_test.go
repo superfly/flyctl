@@ -2,6 +2,7 @@ package orgs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -9,8 +10,11 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/uiex"
+	"github.com/superfly/flyctl/internal/uiexutil"
+	"github.com/superfly/flyctl/iostreams"
 )
 
 func flagContext(withOrgFlag bool) context.Context {
@@ -43,4 +47,116 @@ func TestOrgRequiredError(t *testing.T) {
 	err = orgRequiredError(flagContext(true), many, "")
 	require.Contains(t, err.Error(), "org-9, and 3 more; see `fly orgs list`)")
 	require.NotContains(t, err.Error(), "org-10")
+}
+
+// A slug from --org or FLY_ORG, or else the first argument, is used as is,
+// without listing organizations.
+func TestSlugFromArgOrSelectGivenSlug(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		orgSlug string
+		args    []string
+		want    string
+	}{
+		{name: "org slug", orgSlug: "acme", want: "acme"},
+		{name: "org slug wins over argument", orgSlug: "acme", args: []string{"other"}, want: "acme"},
+		{name: "first argument", args: []string{"acme", "other"}, want: "acme"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := uiexutil.NewContextWithClient(t.Context(), &mock.UiexClient{
+				ListOrganizationsFunc: func(context.Context, bool) ([]uiex.Organization, error) {
+					t.Fatal("organizations should not be listed")
+
+					return nil, nil
+				},
+			})
+
+			fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+			require.NoError(t, fs.Parse(tc.args))
+
+			slug, err := slugFromArgOrSelect(flag.NewContext(ctx, fs), tc.orgSlug)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, slug)
+		})
+	}
+}
+
+// selectContext is a context with no arguments whose API lists two
+// organizations. It records the adminOnly value of each listing in listed.
+func selectContext(t *testing.T, interactive, withOrgFlag bool, listed *[]bool) context.Context {
+	io, _, _, _ := iostreams.Test()
+	io.SetStdinTTY(interactive)
+	io.SetStdoutTTY(interactive)
+
+	ctx := iostreams.NewContext(t.Context(), io)
+	ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
+		ListOrganizationsFunc: func(_ context.Context, adminOnly bool) ([]uiex.Organization, error) {
+			*listed = append(*listed, adminOnly)
+
+			return []uiex.Organization{
+				{Name: "Personal", Slug: "personal", Personal: true},
+				{Name: "Acme", Slug: "acme"},
+			}, nil
+		},
+	})
+
+	fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	if withOrgFlag {
+		fs.String("org", "", "")
+	}
+
+	return flag.NewContext(ctx, fs)
+}
+
+func TestSlugFromArgOrSelectPicksOrg(t *testing.T) {
+	origSelectOrg := selectOrgPrompt
+	t.Cleanup(func() { selectOrgPrompt = origSelectOrg })
+	selectOrgPrompt = func(_ context.Context, orgs []uiex.Organization) (*uiex.Organization, error) {
+		for i := range orgs {
+			if orgs[i].Slug == "acme" {
+				return &orgs[i], nil
+			}
+		}
+
+		return nil, errors.New("acme not offered")
+	}
+
+	for _, tc := range []struct {
+		name      string
+		filters   []Filter
+		adminOnly bool
+	}{
+		{name: "all organizations"},
+		{name: "admin only", filters: []Filter{AdminOnly}, adminOnly: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var listed []bool
+
+			slug, err := slugFromArgOrSelect(selectContext(t, true, false, &listed), "", tc.filters...)
+			require.NoError(t, err)
+			require.Equal(t, "acme", slug)
+			require.Equal(t, []bool{tc.adminOnly}, listed)
+		})
+	}
+}
+
+func TestSlugFromArgOrSelectNonInteractive(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		withOrgFlag bool
+		hint        string
+	}{
+		{name: "without --org flag", hint: "pass its slug as an argument"},
+		{name: "with --org flag", withOrgFlag: true, hint: "pass its slug with --org or set FLY_ORG"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var listed []bool
+
+			slug, err := slugFromArgOrSelect(selectContext(t, false, tc.withOrgFlag, &listed), "")
+			require.True(t, prompt.IsNonInteractive(err), "got %v", err)
+			require.EqualError(t, err, "an organization is required when not running interactively: "+tc.hint+" (yours: personal, acme)")
+			require.Empty(t, slug)
+			require.Equal(t, []bool{false}, listed)
+		})
+	}
 }
