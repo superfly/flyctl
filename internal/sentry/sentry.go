@@ -75,6 +75,7 @@ func SetRunTags(fn func() map[string]string) {
 				tags = nil
 			}
 		}()
+
 		return fn()
 	})
 	runTagsFn.Store(&once)
