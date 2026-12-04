@@ -16,7 +16,7 @@ func TestRunTags(t *testing.T) {
 		ios := ttyStreams()
 		setNeverPromptFromEnv(ios)
 
-		tags := runTags(ios, clientsignals.Signals{Agent: "claude-code", Interactive: true})
+		tags := runTagsFor(ios)(clientsignals.Signals{Agent: "claude-code", Interactive: true})
 		require.Equal(t, map[string]string{
 			"operator":       "agent",
 			"agent":          "claude-code",
@@ -33,7 +33,7 @@ func TestRunTags(t *testing.T) {
 		ios := ttyStreams()
 		setNeverPromptFromEnv(ios)
 
-		tags := runTags(ios, clientsignals.Signals{Interactive: true})
+		tags := runTagsFor(ios)(clientsignals.Signals{Interactive: true})
 		require.Equal(t, "interactive", tags["operator"])
 		require.Equal(t, "on", tags["prompts"])
 		require.Equal(t, "true", tags["terminal"])
@@ -48,7 +48,7 @@ func TestRunTags(t *testing.T) {
 		ios, _, _, _ := iostreams.Test()
 		setNeverPromptFromEnv(ios)
 
-		tags := runTags(ios, clientsignals.Signals{Agent: "claude-code", CI: true})
+		tags := runTagsFor(ios)(clientsignals.Signals{Agent: "claude-code", CI: true})
 		require.Equal(t, "ci", tags["operator"])
 		require.Equal(t, "claude-code", tags["agent"])
 		require.Equal(t, "true", tags["ci"])
@@ -57,4 +57,21 @@ func TestRunTags(t *testing.T) {
 		// Prompts were off for want of a terminal, not because of the agent.
 		require.Empty(t, tags["prompts_off_by"])
 	})
+}
+
+// The terminal and prompt tags describe the streams at the start of the run,
+// even if a command changes them before the first event is sent.
+func TestRunTagsReadStreamsAtStart(t *testing.T) {
+	clearAgentMarkers(t)
+	t.Setenv("FLY_NO_PROMPT", "")
+	ios, _, _, _ := iostreams.Test()
+	setNeverPromptFromEnv(ios)
+
+	tagsFor := runTagsFor(ios)
+	ios.SetStdinTTY(true)
+	ios.SetStdoutTTY(true)
+
+	tags := tagsFor(clientsignals.Signals{})
+	require.Equal(t, "false", tags["terminal"])
+	require.Equal(t, "off", tags["prompts"])
 }

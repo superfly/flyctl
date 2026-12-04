@@ -47,8 +47,9 @@ import (
 // exit code the application should exit with.
 func Run(ctx context.Context, io *iostreams.IOStreams, args ...string) int {
 	setNeverPromptFromEnv(io)
+	tagsFor := runTagsFor(io)
 	sentry.SetRunTags(func() map[string]string {
-		return runTags(io, clientsignals.DetectOnce())
+		return tagsFor(clientsignals.DetectOnce())
 	})
 	ctx = iostreams.NewContext(ctx, io)
 

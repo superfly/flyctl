@@ -18,18 +18,28 @@ import (
 //
 // The background agent (fly agent run) replaces these with its own tags,
 // since it outlives the command that started it.
-func runTags(io *iostreams.IOStreams, s clientsignals.Signals) map[string]string {
+//
+// runTagsFor reads the terminal and prompt state now, at the start of the
+// run, because commands change the streams later (fly setup agent points Out
+// at ErrOut while it logs in), and reading them from a capture on another
+// goroutine would race with that. Only the client-signals detection, which
+// looks up the parent process, is left for the returned function.
+func runTagsFor(io *iostreams.IOStreams) func(clientsignals.Signals) map[string]string {
 	prompts := "off"
 	if io.IsInteractive() {
 		prompts = "on"
 	}
+	terminal := strconv.FormatBool(io.IsStdinTTY() && io.IsStdoutTTY())
+	promptsOffBy := promptsOffForAgent
 
-	return map[string]string{
-		"operator":       s.Operator(),
-		"agent":          s.Agent,
-		"ci":             strconv.FormatBool(s.CI),
-		"terminal":       strconv.FormatBool(io.IsStdinTTY() && io.IsStdoutTTY()),
-		"prompts":        prompts,
-		"prompts_off_by": promptsOffForAgent,
+	return func(s clientsignals.Signals) map[string]string {
+		return map[string]string{
+			"operator":       s.Operator(),
+			"agent":          s.Agent,
+			"ci":             strconv.FormatBool(s.CI),
+			"terminal":       terminal,
+			"prompts":        prompts,
+			"prompts_off_by": promptsOffBy,
+		}
 	}
 }

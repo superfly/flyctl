@@ -108,3 +108,32 @@ func TestSetRunTags(t *testing.T) {
 	require.NotContains(t, events[2].Tags, "agent")
 	require.NotContains(t, events[2].Tags, "prompts")
 }
+
+// A panic in the tag function leaves events untagged instead of making every
+// capture panic.
+func TestSetRunTagsPanic(t *testing.T) {
+	var events []*getsentry.Event
+	client, err := getsentry.NewClient(getsentry.ClientOptions{
+		BeforeSend: func(event *getsentry.Event, _ *getsentry.EventHint) *getsentry.Event {
+			events = append(events, event)
+			return nil
+		},
+	})
+	require.NoError(t, err)
+	hub := getsentry.CurrentHub()
+	previous := hub.Client()
+	hub.BindClient(client)
+	t.Cleanup(func() {
+		hub.BindClient(previous)
+		runTagsFn.Store(nil)
+	})
+
+	SetRunTags(func() map[string]string { panic("fixture panic") })
+
+	require.NotPanics(t, func() {
+		CaptureMessage("fixture message")
+		CaptureMessage("fixture message")
+	})
+	require.Len(t, events, 2)
+	require.NotContains(t, events[1].Tags, "operator")
+}

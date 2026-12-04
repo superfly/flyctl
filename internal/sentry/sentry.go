@@ -63,11 +63,20 @@ var runTagsFn atomic.Pointer[func() map[string]string]
 
 // SetRunTags sets the tags every event this process sends carries, for facts
 // about the whole run, such as which coding agent ran flyctl. fn runs at most
-// once, when the first event is sent, so runs that send nothing pay nothing
-// for it. Each call replaces the previous fn. A tag a capture sets itself
-// wins, and empty values are left out.
+// once, when the first event is captured (even one BeforeSend then drops), so
+// runs that capture nothing pay nothing for it. Each call replaces the
+// previous fn. A tag a capture sets itself wins, and empty values are left
+// out. If fn panics, events carry no run tags: a panic here would otherwise
+// repeat on every capture, including the one reporting a crash.
 func SetRunTags(fn func() map[string]string) {
-	once := sync.OnceValue(fn)
+	once := sync.OnceValue(func() (tags map[string]string) {
+		defer func() {
+			if recover() != nil {
+				tags = nil
+			}
+		}()
+		return fn()
+	})
 	runTagsFn.Store(&once)
 }
 
