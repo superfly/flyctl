@@ -9,6 +9,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -57,6 +58,9 @@ type fakeSprite struct {
 	checkpoints []map[string]any
 	sessions    []map[string]any
 	killed      []string
+	// keepSessions keeps a session listed after it is signalled, as for a
+	// command that ignores the signal.
+	keepSessions bool
 
 	// unreadable paths list as files but fail to read, as symlinks to
 	// directories and dangling symlinks do.
@@ -472,6 +476,10 @@ func (a *spritesAPI) serveExec(w http.ResponseWriter, r *http.Request, sp *fakeS
 	if len(parts) == 2 && parts[1] == "kill" && r.Method == http.MethodPost {
 		a.mu.Lock()
 		sp.killed = append(sp.killed, parts[0]+" "+r.URL.RawQuery)
+		// A signalled session ends, unless a test keeps it with keepSessions.
+		if !sp.keepSessions {
+			sp.sessions = slices.DeleteFunc(sp.sessions, func(s map[string]any) bool { return s["id"] == parts[0] })
+		}
 		a.mu.Unlock()
 
 		ndjson(w,

@@ -94,6 +94,7 @@ func TestExecTimeoutConnectionDropsWhileStopping(t *testing.T) {
 	sp := api.addSprite("dev")
 	// The sprite still lists the session: TERM did not stop it.
 	sp.sessions = []map[string]any{{"id": "12", "command": "sleep 600"}}
+	sp.keepSessions = true
 
 	api.exec = func(c *execConn) {
 		c.sessionInfo("12")
@@ -125,6 +126,7 @@ func TestExecTimeoutWhileReattaching(t *testing.T) {
 	api := newSpritesAPI(t)
 	sp := api.addSprite("dev")
 	sp.sessions = []map[string]any{{"id": "12", "command": "sleep 600"}}
+	sp.keepSessions = true
 
 	api.exec = func(c *execConn) {
 		c.sessionInfo("12")
@@ -158,6 +160,8 @@ func TestExecTimeoutWithoutConnectionSeesSessionEnd(t *testing.T) {
 
 	api := newSpritesAPI(t)
 	sp := api.addSprite("dev")
+	// Listed until TERM ends it.
+	sp.sessions = []map[string]any{{"id": "12", "command": "sleep 600"}}
 
 	api.exec = func(c *execConn) {
 		c.sessionInfo("12")
@@ -176,4 +180,32 @@ func TestExecTimeoutWithoutConnectionSeesSessionEnd(t *testing.T) {
 	defer api.mu.Unlock()
 	require.Len(t, sp.killed, 1)
 	assert.Contains(t, sp.killed[0], "signal=TERM")
+}
+
+// A session that ended on its own while the connection was down is not
+// signalled, and its result is reported as unknown.
+func TestExecTimeoutWithoutConnectionSessionAlreadyEnded(t *testing.T) {
+	original := timeoutKillGrace
+	timeoutKillGrace = 20 * time.Millisecond
+	t.Cleanup(func() { timeoutKillGrace = original })
+	fastReconnects(t, 30*time.Second)
+
+	api := newSpritesAPI(t)
+	sp := api.addSprite("dev")
+
+	api.exec = func(c *execConn) {
+		c.sessionInfo("12")
+		setFailExec(api, 1_000_000, 503)
+		c.drop(websocket.CloseServiceRestart)
+	}
+
+	e := newEnv(t, newExec(), "--sprite", "dev", "--no-stdin", "--timeout", "200ms", "job")
+	err := runExec(e.ctx, api.session())
+
+	assert.Equal(t, timeoutExitCode, exitCode(t, err))
+	assert.Contains(t, e.errOut.String(), "its session had already ended, so its exit status is not known")
+
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	assert.Empty(t, sp.killed)
 }

@@ -31,6 +31,9 @@ type timeoutOutcome struct {
 	lost bool
 	// sent is the signals that were sent.
 	sent []string
+	// gone is set when, with no connection, the session was found to have
+	// ended before any signal reached it: its result is not known.
+	gone bool
 	// err is what waiting for the command returned.
 	err error
 }
@@ -58,11 +61,24 @@ func stopTimedOut(io *iostreams.IOStreams, sprite *sprites.Sprite, cmd *sprites.
 
 	var sent []string
 
+	// With no connection to see it exit on, the sprite no longer listing the
+	// session is how to tell it ended: stopped by a signal sent, or on its
+	// own before any was.
+	ended := func() (timeoutOutcome, bool) {
+		if !lost || !sessionGone(sprite, session) {
+			return timeoutOutcome{}, false
+		}
+
+		if len(sent) == 0 {
+			return timeoutOutcome{gone: true}, true
+		}
+
+		return timeoutOutcome{exited: true, sent: sent}, true
+	}
+
 	for _, name := range []string{"TERM", "KILL"} {
-		// With no connection to see it exit on, the sprite listing the
-		// session no longer is how to tell an earlier signal stopped it.
-		if lost && len(sent) > 0 && sessionGone(sprite, session) {
-			return timeoutOutcome{exited: true, sent: sent}
+		if outcome, ok := ended(); ok {
+			return outcome
 		}
 
 		if err := signalRemote(cmd, sprite, session, name); err != nil {
@@ -88,8 +104,8 @@ func stopTimedOut(io *iostreams.IOStreams, sprite *sprites.Sprite, cmd *sprites.
 		}
 	}
 
-	if lost && len(sent) > 0 && sessionGone(sprite, session) {
-		return timeoutOutcome{exited: true, sent: sent}
+	if outcome, ok := ended(); ok {
+		return outcome
 	}
 
 	return timeoutOutcome{lost: lost, sent: sent}
@@ -110,6 +126,8 @@ func timeoutResult(io *iostreams.IOStreams, timeout time.Duration, outcome timeo
 	}
 
 	switch {
+	case outcome.gone:
+		fmt.Fprintf(io.ErrOut, "Error: the command reached the %s timeout while the connection was down, and its session had already ended, so its exit status is not known\n", timeout)
 	case outcome.exited:
 		fmt.Fprintf(io.ErrOut, "Error: the command timed out after %s and was stopped\n", timeout)
 	case outcome.lost && len(outcome.sent) == 0:
