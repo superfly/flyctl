@@ -159,7 +159,9 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 		err = recoveredStart(ctx)
 	}
 	exitCode := 0
-	if errors.Is(err, errVerifiedReleaseExit) {
+	var verifiedExit *verifiedReleaseExitError
+	if errors.As(err, &verifiedExit) {
+		exitCode = verifiedExit.exitCode
 		if err = md.waitForReleaseCommandDestroyed(ctx, releaseCmdMachine); err != nil {
 			return err
 		}
@@ -441,9 +443,11 @@ func (md *machineDeployment) startRecoveredReleaseCommandMachine(ctx context.Con
 		releaseLease = err == nil || isReleaseCommandBuildNotReady(err)
 		if err != nil {
 			err = md.checkReleaseCommandStart(ctx, candidate, err)
-			if errors.Is(err, errVerifiedReleaseExit) {
+			var verifiedExit *verifiedReleaseExitError
+			if errors.As(err, &verifiedExit) {
 				releaseLease = true
 			}
+
 			return err
 		}
 		if resp == nil || resp.PreviousState != fly.MachineStateStopped {

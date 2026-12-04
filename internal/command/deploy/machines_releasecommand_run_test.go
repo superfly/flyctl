@@ -33,6 +33,7 @@ func TestRunReleaseCommandStartTimeout(t *testing.T) {
 	for _, tc := range []struct {
 		name         string
 		recovered    bool
+		startStatus  int
 		startError   string
 		exit         string
 		wantErr      string
@@ -41,6 +42,7 @@ func TestRunReleaseCommandStartTimeout(t *testing.T) {
 		{name: "ordinary start", exit: `{"exit_code":0}`},
 		{name: "timeout then exit 0", startError: timedOut, exit: `{"exit_code":0}`, wantExitRead: 1},
 		{name: "timeout then exit 7", startError: timedOut, exit: `{"exit_code":7}`, wantErr: "non-zero status of 7", wantExitRead: 1},
+		{name: "stopped before Start returns with exit 7", startStatus: http.StatusConflict, startError: "aborted: machine failed to start, currently stopped", exit: `{"exit_code":7}`, wantErr: "non-zero status of 7", wantExitRead: 1},
 		{name: "timeout then exit without a code", startError: timedOut, exit: `{}`, wantErr: "no explicit exit code", wantExitRead: 1},
 		{name: "other timeout still aborts", startError: "deadline_exceeded: machine still starting", exit: `{"exit_code":0}`, wantErr: "machine still starting"},
 		{name: "recovered create, timeout then exit 0", recovered: true, startError: timedOut, exit: `{"exit_code":0}`, wantExitRead: 1},
@@ -79,7 +81,11 @@ func TestRunReleaseCommandStartTimeout(t *testing.T) {
 					started = true
 					body = `{"status":"success","previous_state":"stopped"}`
 					if tc.startError != "" {
-						status, body = http.StatusRequestTimeout, fmt.Sprintf(`{"error":%q}`, tc.startError)
+						status = tc.startStatus
+						if status == 0 {
+							status = http.StatusRequestTimeout
+						}
+						body = fmt.Sprintf(`{"error":%q}`, tc.startError)
 					}
 				case "GET " + machines + "/" + machineID + "/wait":
 				case "GET " + machines + "/" + machineID:
@@ -89,7 +95,10 @@ func TestRunReleaseCommandStartTimeout(t *testing.T) {
 					if started {
 						body = fmt.Sprintf(`{"id":%q,"instance_id":%q,"state":"destroyed","events":[`+
 							`{"id":"exit","type":"exit","status":"stopped","request":{"exit_event":%s}},`+
-							`{"id":"start","type":"start","status":"started"}]}`, machineID, version, tc.exit)
+							`{"id":"start","type":"start","status":"started"},`+
+							`{"id":"built","type":"update","status":"stopped"},`+
+							`{"id":"created","type":"launch","status":"created"},`+
+							`{"id":"pending","type":"launch","status":"pending"}]}`, machineID, version, tc.exit)
 					}
 				default:
 					return nil, fmt.Errorf("unexpected request %s %s", r.Method, r.URL)
