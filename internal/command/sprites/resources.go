@@ -185,10 +185,17 @@ func createSprite(ctx context.Context, s *session, body map[string]any) (*sprite
 
 	resp, err := s.apiStream(createCtx, http.MethodPost, "/v1/sprites", body)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+		// Only the bound running out, not a dial timeout, means the request
+		// may have been acted on without a reply.
+		if errors.Is(createCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+			check := "fly sprites list --prefix " + name
+			if s.Org != "" {
+				check += " --org " + s.Org
+			}
+
 			return nil, flyerr.WithSuggestion(
 				fmt.Errorf("failed to create sprite: the Sprites API did not reply within %s", createTimeout),
-				fmt.Sprintf("The sprite may have been created anyway. Check with 'fly sprites list --prefix %s' before trying again.", name),
+				fmt.Sprintf("The sprite may have been created anyway. Check with '%s' before trying again.", check),
 			)
 		}
 

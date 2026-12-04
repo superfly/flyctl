@@ -295,5 +295,5 @@ func TestCreateTimesOut(t *testing.T) {
 	err := runCreate(e.ctx, testSession(api))
 
 	require.ErrorContains(t, err, "the Sprites API did not reply within 50ms")
-	assert.Contains(t, flyerr.GetErrorSuggestion(err), "fly sprites list --prefix dev")
+	assert.Contains(t, flyerr.GetErrorSuggestion(err), "fly sprites list --prefix dev --org acme")
 }
