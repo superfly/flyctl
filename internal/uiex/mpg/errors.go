@@ -265,6 +265,12 @@ func isDecodeError(err error) bool {
 	if errors.As(err, &urlErr) {
 		return false
 	}
+	// flaps reads a 2xx body after the request returned, so a failure there
+	// (a stream reset, a cancelled context) is not a url.Error. It wraps every
+	// such failure with this text.
+	if strings.Contains(err.Error(), "failed decoding response") {
+		return true
+	}
 	var syntaxErr *json.SyntaxError
 	var typeErr *json.UnmarshalTypeError
 

@@ -193,3 +193,16 @@ func TestTransportCreateUserErrorDecode(t *testing.T) {
 		t.Errorf("got  %q\nwant %q", err.Error(), want)
 	}
 }
+
+func TestTransportCreateUserErrorBodyReadFailure(t *testing.T) {
+	for _, cause := range []error{context.Canceled, errors.New("stream error: stream ID 1; INTERNAL_ERROR")} {
+		inner := fmt.Errorf("failed decoding response: %w", cause)
+		err := TransportCreateUserError("c-1", fmt.Errorf("failed to create Managed Postgres user: %w", inner))
+		if !strings.HasPrefix(err.Error(), "could not decode the API response for cluster c-1") || !strings.HasSuffix(err.Error(), UserMayExistHint("c-1")) {
+			t.Errorf("%v: got %q", cause, err.Error())
+		}
+		if !errors.Is(err, cause) {
+			t.Errorf("%v: cause not wrapped", cause)
+		}
+	}
+}
