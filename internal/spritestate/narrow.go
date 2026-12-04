@@ -10,6 +10,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/superfly/flyctl/internal/buildinfo"
 )
 
 // DefaultAPIURL is the Sprites API flyctl talks to unless SPRITES_API_URL or
@@ -151,6 +153,7 @@ func spritesTokenRequest(ctx context.Context, method, endpoint, token string, bo
 	}
 
 	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("User-Agent", buildinfo.UserAgent())
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}

@@ -425,8 +425,15 @@ func runAttenuateSprites(ctx context.Context) error {
 	}
 
 	token := strings.TrimSpace(os.Getenv(spriteTokenEnv))
-	if token == "" {
-		token = strings.TrimSpace(flag.GetString(ctx, flagnames.AccessToken))
+	given := strings.TrimSpace(flag.GetString(ctx, flagnames.AccessToken))
+	switch {
+	case token == "":
+		token = given
+	case given != "" && given != token:
+		// As in fly sprites, the Sprites token wins; say so, since the
+		// narrowed copy is of a different token than -t names.
+		fmt.Fprintf(iostreams.FromContext(ctx).ErrOut,
+			"Warning: --access-token is ignored because %s is set; narrowing that token instead.\n", spriteTokenEnv)
 	}
 	if token == "" {
 		return flyerr.WithSuggestion(

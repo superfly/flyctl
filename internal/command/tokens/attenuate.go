@@ -11,6 +11,7 @@ import (
 	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/render"
 	"github.com/superfly/flyctl/iostreams"
 	"github.com/superfly/macaroon"
 	"github.com/superfly/macaroon/flyio"
@@ -34,7 +35,8 @@ flags. The token comes from ` + "`SPRITE_TOKEN`" + `, or else ` + "`--access-tok
 (` + "`-t`" + `), and the Sprites API narrows it, since Sprite names resolve to
 ids there; like a Fly.io token's caveats, the narrower copy is revoked with
 the original. It is printed bare, as "fm2_...", with what it allows on
-stderr, or with ` + "`--json`" + ` as its token and caveats.
+stderr, or with ` + "`--json`" + ` as its token and caveats. With ` + "`--json`" + `, a
+Fly.io token is printed as {"token": "..."}.
 ` + spritesNarrowingHelp
 		usage = "attenuate"
 	)
@@ -87,7 +89,18 @@ func runAttenuate(ctx context.Context) error {
 		}
 	}
 
-	return encodeAndPrintToken(macs, nil, nil, disToks)
+	if !config.FromContext(ctx).JSONOutput {
+		return encodeAndPrintToken(macs, nil, nil, disToks)
+	}
+
+	token, err := encodeToken(macs, nil, nil, disToks)
+	if err != nil {
+		return err
+	}
+
+	return render.JSON(iostreams.FromContext(ctx).Out, struct {
+		Token string `json:"token"`
+	}{token})
 }
 
 func getPermissionAndDischargeTokens(ctx context.Context) ([]*macaroon.Macaroon, [][]byte, []*macaroon.Macaroon, [][]byte, error) {
@@ -149,22 +162,33 @@ func getCaveats(ctx context.Context) (*macaroon.CaveatSet, error) {
 
 // don't pass duplicates in macs/macToks and diss/disToks
 func encodeAndPrintToken(macs []*macaroon.Macaroon, macToks [][]byte, diss []*macaroon.Macaroon, disToks [][]byte) error {
+	token, err := encodeToken(macs, macToks, diss, disToks)
+	if err != nil {
+		return err
+	}
+
+	fmt.Println(token)
+
+	return nil
+}
+
+// encodeToken encodes the macaroons and discharges as one token, in the
+// Authorization header form.
+func encodeToken(macs []*macaroon.Macaroon, macToks [][]byte, diss []*macaroon.Macaroon, disToks [][]byte) (string, error) {
 	for _, m := range macs {
 		mt, err := m.Encode()
 		if err != nil {
-			return fmt.Errorf("unable to encode macaroon: %w", err)
+			return "", fmt.Errorf("unable to encode macaroon: %w", err)
 		}
 		macToks = append(macToks, mt)
 	}
 	for _, d := range diss {
 		dt, err := d.Encode()
 		if err != nil {
-			return fmt.Errorf("unable to encode macaroon: %w", err)
+			return "", fmt.Errorf("unable to encode macaroon: %w", err)
 		}
 		disToks = append(disToks, dt)
 	}
 
-	fmt.Println(macaroon.ToAuthorizationHeader(append(macToks, disToks...)...))
-
-	return nil
+	return macaroon.ToAuthorizationHeader(append(macToks, disToks...)...), nil
 }

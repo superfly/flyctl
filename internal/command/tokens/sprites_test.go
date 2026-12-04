@@ -14,6 +14,7 @@ import (
 	"github.com/stretchr/testify/require"
 	flytokens "github.com/superfly/fly-go/tokens"
 
+	"github.com/superfly/flyctl/internal/buildinfo"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/iostreams"
@@ -64,6 +65,7 @@ func (f *fakeSpritesTokens) serve(w http.ResponseWriter, r *http.Request) {
 	f.mu.Unlock()
 
 	auth := r.Header.Get("Authorization")
+	require.Equal(f.t, buildinfo.UserAgent(), r.Header.Get("User-Agent"), key)
 
 	switch key {
 	case "POST /v1/organizations/my-org/tokens":
@@ -276,6 +278,29 @@ func TestAttenuateSpritesTokenFromAccessTokenFlag(t *testing.T) {
 	require.Equal(t, narrowedSpritesToken, got["token"])
 	require.Len(t, got["caveats"], 2)
 	require.Equal(t, map[string]any{"privileges": []any{}}, api.body("POST /v1/tokens/attenuate"))
+}
+
+// SPRITE_TOKEN wins over -t, as in fly sprites, but not silently: the token
+// narrowed is not the one -t names.
+func TestAttenuateSpritesTokenWarnsAccessTokenIgnored(t *testing.T) {
+	api := newFakeSpritesTokens(t)
+	t.Setenv("SPRITE_TOKEN", rootSpritesToken)
+
+	cmd := newAttenuate()
+	cmd.Flags().String("access-token", "", "")
+
+	res := runTokenCommand(t, cmd, runAttenuate, false, "", "--access-token", "fm2_other", "--read-only")
+	require.NoError(t, res.err)
+	require.Equal(t, narrowedSpritesToken+"\n", res.out)
+	require.Contains(t, res.errOut, "--access-token is ignored because SPRITE_TOKEN is set")
+	require.Equal(t, []string{"POST /v1/tokens/attenuate", "GET /v1/tokens/self"}, api.seen())
+
+	// The same token both ways is no conflict.
+	cmd = newAttenuate()
+	cmd.Flags().String("access-token", "", "")
+	res = runTokenCommand(t, cmd, runAttenuate, false, "", "--access-token", rootSpritesToken, "--read-only")
+	require.NoError(t, res.err)
+	require.NotContains(t, res.errOut, "ignored")
 }
 
 func TestAttenuateSpritesTokenErrors(t *testing.T) {
