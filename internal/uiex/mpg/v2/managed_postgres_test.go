@@ -128,10 +128,10 @@ func TestCreateUserWithRole_UnexpectedResponses(t *testing.T) {
 			want:   "cluster c-1 returned status 422: username is invalid",
 		},
 		{
-			name:   "JSON body without a detail is not echoed",
+			name:   "credentials in a JSON body are redacted",
 			status: http.StatusConflict,
 			body:   `{"connection_uri":"postgres://u:secret@host/db"}`,
-			want:   "cluster c-1 returned status 409: Conflict",
+			want:   `cluster c-1 returned status 409: {"connection_uri":"postgres://u:REDACTED@host/db"}`,
 		},
 		{
 			name:   "success that isn't JSON",
