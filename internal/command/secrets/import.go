@@ -19,9 +19,9 @@ func newImport() (cmd *cobra.Command) {
 NAME=VALUE pair per line, for example ` + "`cat .env | fly secrets import`" + `. Blank
 lines and lines starting with # are skipped. Values can be wrapped in single
 or double quotes, and triple double quotes (""") allow multi-line values.
-A # starts a comment that runs to the end of the line, even in the middle of
-a value or inside single quotes. To keep a # in a value, wrap the value in
-double quotes and don't put a comment after it on the same line.
+In an unquoted value, a # starts a comment that runs to the end of the line.
+A # inside single or double quotes is part of the value, and a # comment can
+follow the closing quote.
 
 Like ` + "`fly secrets set`" + `, it then updates the app's Machines that Fly Launch
 manages, each with its current configuration and image, and restarts the
