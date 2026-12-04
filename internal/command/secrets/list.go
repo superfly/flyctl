@@ -48,6 +48,9 @@ func newList() (cmd *cobra.Command) {
 name, a digest of its value and the deployment status across machines. The
 actual value of the secret is only available to the application.
 
+With --json, each secret also includes created_at and updated_at when the
+API returns them. Apps with more than 100 machines get no status.
+
 Secrets that need deployment are prefixed with an indicator:
   *  Staged secret (not deployed to any machines)
   !  Partial deployment (deployed to some but not all machines)
@@ -96,14 +99,21 @@ func runList(ctx context.Context) (err error) {
 		if statusAvailable {
 			return render.JSON(out, secretsWithStatus)
 		}
-		// When status is not available, build JSON from secrets
+		// When status is not available, leave the status key out
 		type secretBasic struct {
-			Name   string `json:"name"`
-			Digest string `json:"digest"`
+			Name      string  `json:"name"`
+			Digest    string  `json:"digest"`
+			CreatedAt *string `json:"created_at,omitempty"`
+			UpdatedAt *string `json:"updated_at,omitempty"`
 		}
-		basicSecrets := make([]secretBasic, len(rows))
-		for i, row := range rows {
-			basicSecrets[i] = secretBasic{Name: row[0], Digest: row[1]}
+		basicSecrets := make([]secretBasic, len(secretsWithStatus))
+		for i, secret := range secretsWithStatus {
+			basicSecrets[i] = secretBasic{
+				Name:      secret.Name,
+				Digest:    secret.Digest,
+				CreatedAt: secret.CreatedAt,
+				UpdatedAt: secret.UpdatedAt,
+			}
 		}
 
 		return render.JSON(out, basicSecrets)
@@ -138,7 +148,8 @@ func buildSecretRows(ctx context.Context, flapsClient flapsutil.FlapsClient, uie
 
 	// Skip status computation if too many machines - just show name and digest
 	if len(relevantMachines) > maxMachinesToCheck {
-		return buildRowsWithoutStatus(secrets), nil, 0, 0, false, nil
+		rows, secretsWithoutStatus := buildRowsWithoutStatus(secrets)
+		return rows, secretsWithoutStatus, 0, 0, false, nil
 	}
 
 	// Fetch release timestamps
@@ -188,16 +199,24 @@ func buildSecretRows(ctx context.Context, flapsClient flapsutil.FlapsClient, uie
 	return rows, secretsWithStatus, stagedCount, partialCount, true, nil
 }
 
-func buildRowsWithoutStatus(secrets []fly.AppSecret) [][]string {
+// buildRowsWithoutStatus returns table rows and secrets with an empty Status.
+func buildRowsWithoutStatus(secrets []fly.AppSecret) ([][]string, []SecretWithStatus) {
 	rows := make([][]string, 0, len(secrets))
+	secretsWithoutStatus := make([]SecretWithStatus, 0, len(secrets))
 	for _, secret := range secrets {
 		rows = append(rows, []string{
 			secret.Name,
 			secret.Digest,
 		})
+		secretsWithoutStatus = append(secretsWithoutStatus, SecretWithStatus{
+			Name:      secret.Name,
+			Digest:    secret.Digest,
+			CreatedAt: secret.CreatedAt,
+			UpdatedAt: secret.UpdatedAt,
+		})
 	}
 
-	return rows
+	return rows, secretsWithoutStatus
 }
 
 func printDeploymentSummary(out io.Writer, stagedCount, partialCount int) {
