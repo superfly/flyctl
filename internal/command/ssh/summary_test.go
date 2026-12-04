@@ -88,6 +88,7 @@ func TestSelectMachineAfterListRateLimit(t *testing.T) {
 					if tc.getStatus != 0 {
 						return nil, &flaps.FlapsError{ResponseStatusCode: tc.getStatus, OriginalError: errors.New("server error")}
 					}
+
 					return &current, nil
 				},
 			}
