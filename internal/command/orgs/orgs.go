@@ -2,6 +2,7 @@ package orgs
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -84,12 +85,21 @@ func orgAndEmailFromArgs(ctx context.Context, filters ...Filter) (*uiex.Organiza
 	// first argument is still a slug when there are two, or when a lone
 	// argument isn't an email. Check this before looking FLY_ORG up, so a
 	// conflict is reported as one even when FLY_ORG doesn't resolve.
+	var org *uiex.Organization
 	slugIsPositional := envOrg == ""
 	if !slugIsPositional && (len(args) > 1 || (len(args) == 1 && !strings.Contains(args[0], "@"))) {
-		switch {
-		case strings.Contains(args[0], "@"):
+		if strings.Contains(args[0], "@") {
 			return nil, "", fmt.Errorf("FLY_ORG is set to %q, so pass only the email, or unset FLY_ORG and pass the organization slug before the email", envOrg)
-		case sameOrg(ctx, args[0], envOrg):
+		}
+
+		var same bool
+		var err error
+		if org, same, err = sameOrg(ctx, args[0], envOrg); err != nil {
+			return nil, "", err
+		}
+
+		switch {
+		case same:
 			slugIsPositional = true
 		case len(args) == 1:
 			return nil, "", fmt.Errorf("argument %q is neither an email nor the FLY_ORG organization %q; pass the email, or unset FLY_ORG to name another organization", args[0], envOrg)
@@ -98,9 +108,11 @@ func orgAndEmailFromArgs(ctx context.Context, filters ...Filter) (*uiex.Organiza
 		}
 	}
 
-	org, err := OrgFromEnvVarOrFirstArgOrSelect(ctx, filters...)
-	if err != nil {
-		return nil, "", err
+	if org == nil {
+		var err error
+		if org, err = OrgFromEnvVarOrFirstArgOrSelect(ctx, filters...); err != nil {
+			return nil, "", err
+		}
 	}
 
 	email, err := emailFromArgsOrPrompt(ctx, slugIsPositional)
@@ -111,26 +123,32 @@ func orgAndEmailFromArgs(ctx context.Context, filters ...Filter) (*uiex.Organiza
 	return org, email, nil
 }
 
-// sameOrg reports whether slug and envOrg name the same organization. Slugs
-// that differ only in case match without an API call; otherwise both are
-// looked up, so the personal alias matches the personal organization's slug
-// either way round.
-func sameOrg(ctx context.Context, slug, envOrg string) bool {
+// sameOrg reports whether slug and envOrg name the same organization, and
+// returns the FLY_ORG organization when it had to look it up. Slugs that
+// differ only in case match without an API call; otherwise both are looked
+// up, so the personal alias matches the personal organization's slug either
+// way round. An organization the API doesn't find counts as a different one,
+// so the caller reports the conflict; any other lookup failure is returned.
+func sameOrg(ctx context.Context, slug, envOrg string) (*uiex.Organization, bool, error) {
 	if strings.EqualFold(slug, envOrg) {
-		return true
+		return nil, true, nil
 	}
 
-	a, err := OrgFromSlug(ctx, slug)
-	if err != nil {
-		return false
+	envOrgObj, err := OrgFromSlug(ctx, envOrg)
+	if errors.Is(err, uiex.ErrOrganizationNotFound) {
+		return nil, false, nil
+	} else if err != nil {
+		return nil, false, err
 	}
 
-	b, err := OrgFromSlug(ctx, envOrg)
-	if err != nil {
-		return false
+	slugOrg, err := OrgFromSlug(ctx, slug)
+	if errors.Is(err, uiex.ErrOrganizationNotFound) {
+		return nil, false, nil
+	} else if err != nil {
+		return nil, false, err
 	}
 
-	return a.ID == b.ID
+	return envOrgObj, slugOrg.ID == envOrgObj.ID, nil
 }
 
 // maxOrgsInHint caps how many organization slugs orgRequiredError lists.

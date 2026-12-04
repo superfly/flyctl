@@ -3,6 +3,7 @@ package orgs
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 
 	"github.com/spf13/cobra"
@@ -117,23 +118,29 @@ func TestInviteAndRemoveOrgAndEmailSources(t *testing.T) {
 			{name: "real personal slug with personal alias", env: "alex-personal", args: []string{"personal", email}, wantOrg: "alex-personal", wantEmail: email},
 			{name: "env org with email first", env: "acme", args: []string{email, "acme"}, wantErr: "FLY_ORG is set to"},
 			{name: "unknown env org with other slug", env: "typo-org", args: []string{"acme", email}, wantErr: "conflicts with FLY_ORG"},
+			{name: "env org with unknown slug", env: "acme", args: []string{"nope", email}, wantErr: "conflicts with FLY_ORG"},
+			{name: "env org lookup fails", env: "down-org", args: []string{"acme", email}, wantErr: errOrgLookup.Error()},
 		} {
 			t.Run(sub+" "+tc.name, func(t *testing.T) {
 				t.Setenv("FLY_ORG", tc.env)
 
 				var gotOrg, gotEmail string
+				var lookups int
 
 				io, _, _, _ := iostreams.Test()
 				ctx := config.NewContext(iostreams.NewContext(t.Context(), io), &config.Config{})
 				ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
 					GetOrganizationFunc: func(_ context.Context, slug string) (*uiex.Organization, error) {
+						lookups++
 						// The API resolves the personal alias and ignores case.
 						switch slug {
 						case "personal":
 							slug = "alex-personal"
 						case "Acme":
 							slug = "acme"
-						case "typo-org":
+						case "typo-org", "nope":
+							return nil, fmt.Errorf("lookup %s: %w", slug, uiex.ErrOrganizationNotFound)
+						case "down-org":
 							return nil, errOrgLookup
 						}
 
@@ -182,6 +189,7 @@ func TestInviteAndRemoveOrgAndEmailSources(t *testing.T) {
 				}
 
 				require.NoError(t, err)
+				require.LessOrEqual(t, lookups, 2, "each organization is looked up at most once")
 				require.Equal(t, tc.wantOrg+"-id", gotOrg)
 				require.Equal(t, tc.wantEmail, gotEmail)
 			})
