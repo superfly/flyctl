@@ -464,6 +464,25 @@ func TestCreateUser_SuccessStatusBodies(t *testing.T) {
 
 // fly mpg users create and fly mpg attach call CreateUserWithRole, so its
 // errors are the ones users see.
+// A 2xx that names no user and has no error message still counts as
+// success, as it did before, in case the API sends another shape.
+func TestCreateUserWithRole_SuccessWithoutName(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		w.Write([]byte(`{"ok":true,"connection_uri":"postgres://u:p@h/db"}`))
+	}))
+	defer server.Close()
+
+	client, ctx, err := setupTestClient(server)
+	if err != nil {
+		t.Fatalf("failed to setup test client: %v", err)
+	}
+
+	if _, err := client.CreateUserWithRole(ctx, "c-1", CreateUserWithRoleInput{}); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
 func TestCreateUserWithRole_UnexpectedResponses(t *testing.T) {
 	cases := []struct {
 		name   string

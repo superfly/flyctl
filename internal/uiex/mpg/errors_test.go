@@ -71,6 +71,8 @@ func TestCreateUserError(t *testing.T) {
 		{"499 with no body", 499, "", "the API returned status 499 for cluster c-1: empty response" + hint},
 		{"other password keys and escapes are redacted", 500, `{"db_password":"s3\"cr","uri":"postgres:\/\/:s3@h"}`,
 			`the API returned status 500 for cluster c-1: {"db_password":"REDACTED","uri":"postgres:\/\/:REDACTED@h"}` + hint},
+		{"URI without a password keeps its host", 500, `postgres://db.internal:5432/app?options=x@y`,
+			`the API returned status 500 for cluster c-1: postgres://db.internal:5432/app?options=x@y` + hint},
 		{"HTML is shown", 502, "<h1>Bad Gateway</h1>", "the API returned status 502 for cluster c-1: <h1>Bad Gateway</h1>" + hint},
 	}
 	for _, tc := range cases {

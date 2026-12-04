@@ -52,7 +52,7 @@ func ResponseSnippet(status int, body []byte) string {
 var (
 	// postgres://user:secret@host → postgres://user:REDACTED@host, also with
 	// JSON-escaped slashes (postgres:\/\/) and an empty user name.
-	uriPassword = regexp.MustCompile(`(?i)(postgres(?:ql)?:\\?/\\?/[^:/@\s"]*:)[^@\s"]+@`)
+	uriPassword = regexp.MustCompile(`(?i)(postgres(?:ql)?:\\?/\\?/[^:/@\s"]*:)[^@\s"/?]+@`)
 	// "password": "secret" → "password": "REDACTED", for any key containing
 	// "pass" (db_password, pass, passwd), with escaped quotes in the value.
 	jsonPassword = regexp.MustCompile(`(?i)("[^"]*pass[^"]*"\s*:\s*")(?:[^"\\]|\\.)*"`)
@@ -109,15 +109,17 @@ func CreateUserError(clusterID string, status int, body []byte) error {
 // response is a few hundred bytes; anything larger is an error page.
 const MaxResponseBody = 1 << 20
 
-// NoUserError reports a 2xx create user response that names no user, such as
-// an error body sent with a success status. The user may exist anyway.
+// NoUserError reports a 2xx create user response that names no user but
+// carries an API error message, such as an error body sent with a success
+// status. The user may exist anyway. It returns nil when the body has no
+// error message, so a success response of another shape still succeeds.
 func NoUserError(clusterID string, status int, body []byte) error {
-	reason := ResponseSnippet(status, body)
-	if msg := apiErrorMessage(body); msg != "" {
-		reason = ResponseSnippet(status, []byte(msg))
+	msg := apiErrorMessage(body)
+	if msg == "" {
+		return nil
 	}
 
-	return fmt.Errorf("the API returned status %d for cluster %s but no user: %s%s", status, clusterID, reason, UserMayExistHint(clusterID))
+	return fmt.Errorf("the API returned status %d for cluster %s but no user: %s%s", status, clusterID, ResponseSnippet(status, []byte(msg)), UserMayExistHint(clusterID))
 }
 
 // apiErrorMessage returns the message in a JSON error body, in any of the
