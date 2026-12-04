@@ -239,6 +239,11 @@ func TestParseSecretsValidEdgeCases(t *testing.T) {
 		{name: "single quoted hash", input: "FOO='a#b'", want: map[string]string{"FOO": "a#b"}},
 		{name: "single quoted hash with comment", input: "FOO='a#b' # comment", want: map[string]string{"FOO": "a#b"}},
 		{name: "double quoted hash with comment", input: "FOO=\"a#b\" # comment", want: map[string]string{"FOO": "a#b"}},
+		{name: "single quoted hash with tab before comment", input: "FOO='a#b'\t# comment", want: map[string]string{"FOO": "a#b"}},
+		{name: "double quoted hash with tab before comment", input: "FOO=\"a#b\"\t# comment", want: map[string]string{"FOO": "a#b"}},
+		{name: "single quoted hash with trailing tab", input: "FOO='a#b'\t", want: map[string]string{"FOO": "a#b"}},
+		{name: "tab before quoted hash", input: "FOO=\t'a#b'", want: map[string]string{"FOO": "a#b"}},
+		{name: "unquoted value with tab before comment", input: "FOO=bar\t# comment", want: map[string]string{"FOO": "bar"}},
 		{name: "multiline closes at EOF", input: "FOO=\"\"\"a\nb\"\"\"", want: map[string]string{"FOO": "a\nb"}},
 		{name: "multiline CRLF", input: "FOO=\"\"\"a\r\nb\"\"\"\r\nBAR=value", want: map[string]string{"FOO": "a\nb", "BAR": "value"}},
 	} {
