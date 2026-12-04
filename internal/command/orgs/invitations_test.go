@@ -1,0 +1,168 @@
+package orgs
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"testing"
+
+	genq "github.com/Khan/genqlient/graphql"
+
+	"github.com/stretchr/testify/require"
+)
+
+type testInvitation struct {
+	id, email string
+	redeemed  bool
+}
+
+// invitationsAPI serves the invitations in pages of two, so every test also
+// covers paging.
+func invitationsAPI(invs ...testInvitation) *fakeAPI {
+	return &fakeAPI{responses: map[string]func(map[string]any) string{
+		"GetOrganizationInvitations": func(vars map[string]any) string {
+			start := 0
+			if after, _ := vars["after"].(string); after != "" {
+				for i, inv := range invs {
+					if inv.id == after {
+						start = i + 1
+					}
+				}
+			}
+			end := min(start+2, len(invs))
+
+			nodes := []map[string]any{}
+			for _, inv := range invs[start:end] {
+				n := map[string]any{
+					"id":         inv.id,
+					"email":      inv.email,
+					"createdAt":  "2026-12-01T10:00:00Z",
+					"redeemed":   inv.redeemed,
+					"redeemedAt": nil,
+					"inviter":    map[string]any{"email": "alice@example.com"},
+				}
+				if inv.redeemed {
+					n["redeemedAt"] = "2026-12-02T10:00:00Z"
+				}
+				nodes = append(nodes, n)
+			}
+			cursor := ""
+			if end > 0 {
+				cursor = invs[end-1].id
+			}
+			b, _ := json.Marshal(map[string]any{"organization": map[string]any{
+				"slug": "acme",
+				"invitations": map[string]any{
+					"pageInfo": map[string]any{"hasNextPage": end < len(invs), "endCursor": cursor},
+					"nodes":    nodes,
+				},
+			}})
+
+			return string(b)
+		},
+		"DeleteOrganizationInvitation": func(map[string]any) string {
+			return `{"deleteOrganizationInvitation":{"organization":{"id":"org-id"}}}`
+		},
+	}}
+}
+
+var testInvitations = []testInvitation{
+	{"i1", "bob@example.com", false},
+	{"i2", "carol@example.com", true},
+	{"i3", "dave@example.com", false},
+	{"i4", "Bob@Example.com", false},
+	{"i5", "erin@example.com", false},
+}
+
+func TestInvitationsList(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{"pending only", []string{"acme"}, []string{"i1", "i3", "i4", "i5"}},
+		{"all", []string{"acme", "--all"}, []string{"i1", "i2", "i3", "i4", "i5"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := invitationsAPI(testInvitations...)
+			out, err := runOrgsCommand(t, newInvitationsList(), runInvitationsList, api, true, tc.args...)
+			require.NoError(t, err)
+
+			var got []invitation
+			require.NoError(t, json.Unmarshal([]byte(out), &got))
+			ids := []string{}
+			for _, inv := range got {
+				ids = append(ids, inv.ID)
+				require.Equal(t, "alice@example.com", inv.InvitedBy)
+				require.Equal(t, inv.Accepted, inv.AcceptedAt != nil)
+			}
+			require.Equal(t, tc.want, ids)
+			require.Len(t, api.calls, 3, "five invitations take three pages")
+		})
+	}
+}
+
+func TestInvitationsListEmpty(t *testing.T) {
+	api := invitationsAPI(testInvitation{"i2", "carol@example.com", true})
+
+	out, err := runOrgsCommand(t, newInvitationsList(), runInvitationsList, api, false, "acme")
+	require.NoError(t, err)
+	require.Contains(t, out, "No pending invitations to acme")
+
+	out, err = runOrgsCommand(t, newInvitationsList(), runInvitationsList, invitationsAPI(), true, "acme")
+	require.NoError(t, err)
+	require.JSONEq(t, "[]", out, "--json prints an empty list, not null")
+}
+
+func TestInvitationsRevoke(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		email       string
+		wantDeleted []string
+		wantErr     string
+	}{
+		{"every pending invitation for the email, in any case", "bob@example.com", []string{"i1", "i4"}, ""},
+		{"one invitation", "dave@example.com", []string{"i3"}, ""},
+		{"accepted", "carol@example.com", nil, "already accepted"},
+		{"unknown", "zed@example.com", nil, "no pending invitation"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			api := invitationsAPI(testInvitations...)
+			_, err := runOrgsCommand(t, newInvitationsRevoke(), runInvitationsRevoke, api, false, "acme", tc.email)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+
+			var deleted []string
+			for i, c := range api.calls {
+				if c == "DeleteOrganizationInvitation" {
+					deleted = append(deleted, api.vars[i]["invitationId"].(string))
+				}
+			}
+			require.Equal(t, tc.wantDeleted, deleted)
+		})
+	}
+}
+
+// When one of several revocations fails, the error says how many were
+// already revoked, so the caller knows the command stopped partway.
+func TestInvitationsRevokeReportsPartialRevoke(t *testing.T) {
+	api := invitationsAPI(testInvitations...)
+	inner := api.client()
+	deletes := 0
+	_, err := runOrgsCommandWith(t, newInvitationsRevoke(), runInvitationsRevoke, func(ctx context.Context, req *genq.Request, resp *genq.Response) error {
+		if req.OpName == "DeleteOrganizationInvitation" {
+			deletes++
+			if deletes == 2 {
+				return errors.New("boom")
+			}
+		}
+
+		return inner(ctx, req, resp)
+	}, "acme", "bob@example.com")
+
+	require.ErrorContains(t, err, "boom")
+	require.ErrorContains(t, err, "1 other invitation(s) for bob@example.com were already revoked")
+}
