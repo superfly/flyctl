@@ -252,10 +252,10 @@ func TestListWatchRetriesBrokenChangefeed(t *testing.T) {
 func fastFeedRetries(t *testing.T) {
 	t.Helper()
 
-	initial, maxDelay, giveUp, interval := feedRetryInitial, feedRetryMax, feedGiveUp, watchInterval
-	feedRetryInitial, feedRetryMax, feedGiveUp, watchInterval = 5*time.Millisecond, 20*time.Millisecond, time.Minute, 20*time.Millisecond
+	initial, maxDelay, giveUp, firstGiveUp, interval := feedRetryInitial, feedRetryMax, feedGiveUp, feedFirstGiveUp, watchInterval
+	feedRetryInitial, feedRetryMax, feedGiveUp, feedFirstGiveUp, watchInterval = 5*time.Millisecond, 20*time.Millisecond, time.Minute, time.Minute, 20*time.Millisecond
 	t.Cleanup(func() {
-		feedRetryInitial, feedRetryMax, feedGiveUp, watchInterval = initial, maxDelay, giveUp, interval
+		feedRetryInitial, feedRetryMax, feedGiveUp, feedFirstGiveUp, watchInterval = initial, maxDelay, giveUp, firstGiveUp, interval
 	})
 }
 
@@ -351,11 +351,11 @@ func TestListWatchErrorEventReopensFeed(t *testing.T) {
 	assert.Contains(t, e.errOut.String(), "The change feed was lost")
 }
 
-// A feed that never gets to following is given up on for polling, rather
-// than retried forever with the list never drawn.
+// A feed that never gets to following is given up on for polling, soon,
+// since there is no list on screen yet, rather than retried forever.
 func TestListWatchGivesUpOnFailingFeed(t *testing.T) {
 	fastFeedRetries(t)
-	feedGiveUp = 50 * time.Millisecond
+	feedFirstGiveUp = 50 * time.Millisecond
 
 	var lists atomic.Int32
 
@@ -373,6 +373,44 @@ func TestListWatchGivesUpOnFailingFeed(t *testing.T) {
 	})
 
 	assert.Contains(t, e.out.String(), "alpha")
+	assert.Contains(t, e.out.String(), "the change feed is not available")
+}
+
+// A feed that opens but whose listing keeps failing counts as failing, and
+// is given up on for polling too.
+func TestListWatchGivesUpWhenListingKeepsFailing(t *testing.T) {
+	fastFeedRetries(t)
+	feedFirstGiveUp = 50 * time.Millisecond
+
+	var feeds, ok atomic.Int32
+
+	start := time.Now()
+
+	e := watchUntil(t, func(cancel context.CancelFunc, w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/changefeed":
+			feeds.Add(1)
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			_, _ = w.Write([]byte(`{"type":"changefeed_status","status":"following"}` + "\n"))
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		case "/v1/sprites":
+			// Fails until watch has had time to give up on the feed.
+			if time.Since(start) < 150*time.Millisecond {
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
+
+			// Stop after the first polled list is drawn.
+			if ok.Add(1) == 2 {
+				cancel()
+			}
+
+			writeSprites(w)
+		}
+	})
+
+	assert.Greater(t, feeds.Load(), int32(1))
 	assert.Contains(t, e.out.String(), "the change feed is not available")
 }
 
@@ -410,7 +448,9 @@ func TestIsRetryable(t *testing.T) {
 		&sprites.APIError{StatusCode: 504},
 		syscall.ECONNRESET,
 		io.ErrUnexpectedEOF,
-		&url.Error{Op: "Get", URL: "https://api.example", Err: &net.DNSError{Err: "no such host", Name: "api.example"}},
+		&url.Error{Op: "Get", URL: "https://api.example", Err: &net.DNSError{Err: "i/o timeout", Name: "api.example", IsTimeout: true}},
+		&url.Error{Op: "Get", URL: "https://api.example", Err: &net.OpError{Op: "dial", Err: timeoutErr{}}},
+		&sprites.APIError{StatusCode: 429},
 		&url.Error{Op: "Get", URL: "https://api.example", Err: &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}},
 	}
 	for _, err := range retryable {
@@ -423,6 +463,7 @@ func TestIsRetryable(t *testing.T) {
 		&sprites.APIError{StatusCode: 500},
 		&sprites.APIError{StatusCode: 501},
 		&sprites.APIError{StatusCode: 404},
+		&url.Error{Op: "Get", URL: "https://api.sprties.dev", Err: &net.DNSError{Err: "no such host", Name: "api.sprties.dev", IsNotFound: true}},
 		&url.Error{Op: "Get", URL: "https://api.example", Err: x509.UnknownAuthorityError{}},
 		errors.New("tls: failed to verify certificate"),
 	}
@@ -439,3 +480,13 @@ func TestListStatus(t *testing.T) {
 		assert.Equal(t, want, listStatus(in), in)
 	}
 }
+
+// timeoutErr is a dial timeout, which, like Go's, also matches
+// context.DeadlineExceeded.
+type timeoutErr struct{}
+
+func (timeoutErr) Error() string   { return "i/o timeout" }
+func (timeoutErr) Timeout() bool   { return true }
+func (timeoutErr) Temporary() bool { return true }
+
+func (timeoutErr) Is(target error) bool { return target == context.DeadlineExceeded }
