@@ -19,13 +19,15 @@ import (
 func newRemove() *cobra.Command {
 	const (
 		long = `Remove a member from an organization, identified by email. The user must
-already be a member; if no member has that email, the command fails.
+already be a member; if no member has that email, the command fails. Emails
+match without regard to case, but an exact match wins.
 
 Pass the organization slug and the email address as arguments. If ` + "`FLY_ORG`" + `
 is set, pass only the email; a slug that names a different organization is
-an error. With neither, you pick from the organizations you
-administer in a terminal, and with no email you're prompted for one; without
-a terminal, both the organization and the email are required. There's no
+an error. With neither, including when you pass only an email, you pick from
+the organizations you administer in a terminal, and with no email you're
+prompted for one; without a terminal, both the organization and the email
+are required. There's no
 confirmation step. Afterwards, the command prints a link to the
 organization's offboarding checklist.`
 		short = "Remove a user from an organization"
@@ -53,7 +55,7 @@ func runRemove(ctx context.Context) error {
 		return err
 	}
 
-	id, err := memberIDByEmail(org, email)
+	id, email, err := memberByEmail(org, email)
 	if err != nil {
 		return err
 	}
@@ -69,26 +71,26 @@ func runRemove(ctx context.Context) error {
 	return nil
 }
 
-// memberIDByEmail finds the member with the given email. An exact match wins;
-// otherwise the email is matched without regard to case, and more than one
-// such match is an error rather than a guess.
-func memberIDByEmail(org *fly.OrganizationDetails, email string) (string, error) {
-	var folded []string
+// memberByEmail finds the member with the given email and returns its ID and
+// stored email. An exact match wins; otherwise the email is matched without
+// regard to case, and more than one such match is an error rather than a guess.
+func memberByEmail(org *fly.OrganizationDetails, email string) (id, storedEmail string, err error) {
+	var folded []fly.OrganizationMembershipEdge
 	for _, m := range org.Members.Edges {
 		if m.Node.Email == email {
-			return m.Node.ID, nil
+			return m.Node.ID, m.Node.Email, nil
 		}
 		if strings.EqualFold(m.Node.Email, email) {
-			folded = append(folded, m.Node.ID)
+			folded = append(folded, m)
 		}
 	}
 
 	switch len(folded) {
 	case 0:
-		return "", errors.New("user not found")
+		return "", "", errors.New("user not found")
 	case 1:
-		return folded[0], nil
+		return folded[0].Node.ID, folded[0].Node.Email, nil
 	default:
-		return "", fmt.Errorf("more than one member matches %s when ignoring case; pass the email exactly as `fly orgs show` lists it", email)
+		return "", "", fmt.Errorf("more than one member matches %s when ignoring case; pass the email exactly as `fly orgs show` lists it", email)
 	}
 }

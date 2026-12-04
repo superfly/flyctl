@@ -333,7 +333,7 @@ func TestInviteAndRemoveLoneEmailSelectsOrg(t *testing.T) {
 	}
 }
 
-func TestMemberIDByEmail(t *testing.T) {
+func TestMemberByEmail(t *testing.T) {
 	org := func(emails ...string) *fly.OrganizationDetails {
 		var o fly.OrganizationDetails
 		for i, e := range emails {
@@ -345,18 +345,44 @@ func TestMemberIDByEmail(t *testing.T) {
 		return &o
 	}
 
-	id, err := memberIDByEmail(org("alice@example.com", "bob@example.com"), "Bob@Example.com")
+	id, stored, err := memberByEmail(org("alice@example.com", "bob@example.com"), "Bob@Example.com")
 	require.NoError(t, err)
 	require.Equal(t, "u2", id)
+	require.Equal(t, "bob@example.com", stored)
 
 	// An exact match wins over an earlier match that differs only in case.
-	id, err = memberIDByEmail(org("Bob@example.com", "bob@example.com"), "bob@example.com")
+	id, _, err = memberByEmail(org("Bob@example.com", "bob@example.com"), "bob@example.com")
 	require.NoError(t, err)
 	require.Equal(t, "u2", id)
 
-	_, err = memberIDByEmail(org("Bob@example.com", "bob@Example.com"), "BOB@EXAMPLE.COM")
+	_, _, err = memberByEmail(org("Bob@example.com", "bob@Example.com"), "BOB@EXAMPLE.COM")
 	require.ErrorContains(t, err, "more than one member matches")
 
-	_, err = memberIDByEmail(org("alice@example.com"), "bob@example.com")
+	_, _, err = memberByEmail(org("alice@example.com"), "bob@example.com")
 	require.EqualError(t, err, "user not found")
+}
+
+// In a terminal, an admin-only picker with nothing to offer says why instead of
+// opening an empty prompt.
+func TestSelectOrgSlugNoAdminOrgs(t *testing.T) {
+	origSelectOrg := selectOrgPrompt
+	t.Cleanup(func() { selectOrgPrompt = origSelectOrg })
+	selectOrgPrompt = func(context.Context, []uiex.Organization) (*uiex.Organization, error) {
+		t.Fatal("the picker should not open with no organizations")
+
+		return nil, nil
+	}
+
+	io, _, _, _ := iostreams.Test()
+	io.SetStdinTTY(true)
+	io.SetStdoutTTY(true)
+	ctx := iostreams.NewContext(t.Context(), io)
+	ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
+		ListOrganizationsFunc: func(context.Context, bool) ([]uiex.Organization, error) {
+			return nil, nil
+		},
+	})
+
+	_, err := selectOrgSlug(ctx, slugBeforeEmailHint, AdminOnly)
+	require.ErrorContains(t, err, "you don't administer any organizations")
 }

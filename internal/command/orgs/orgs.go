@@ -232,6 +232,13 @@ func selectOrgSlug(ctx context.Context, how string, filters ...Filter) (slug str
 
 		return
 	}
+	if len(orgs) == 0 && adminOnly && iostreams.FromContext(ctx).IsInteractive() {
+		// An empty picker fails with a confusing prompt error. Without a
+		// terminal, orgRequiredError below already explains what to pass.
+		err = errors.New("you don't administer any organizations; ask an admin of the organization to run this command")
+
+		return
+	}
 	sort.OrganizationsByTypeAndName(orgs)
 
 	var org *uiex.Organization
