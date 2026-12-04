@@ -148,12 +148,13 @@ func TestFinishReleaseCommandStart(t *testing.T) {
 		monitorEvent   bool
 		wantRead       bool
 		wantFastExit   bool
+		wantExitCode   int
 	}{
 		{name: "successful start follows normal wait", status: 200},
 		{name: "missing pre-start observation", status: 409, message: abrupt, missingAnchor: true},
 		{name: "fast successful direct exit", status: 409, message: abrupt, wantRead: true, wantFastExit: true},
 		{name: "fast successful exit already stopped", status: 409, message: stopped, wantRead: true, wantFastExit: true},
-		{name: "already stopped with nonzero exit", status: 409, message: stopped, mutate: func(m *fly.Machine) { m.Events[0].Request.ExitEvent.ExitCode = 17 }, wantRead: true},
+		{name: "already stopped with nonzero exit", status: 409, message: stopped, mutate: func(m *fly.Machine) { m.Events[0].Request.ExitEvent.ExitCode = 17 }, wantRead: true, wantFastExit: true, wantExitCode: 17},
 		{name: "similar stopped conflict text", status: 409, message: stopped + " (old machine)"},
 		{name: "fast successful monitor exit", status: 409, message: abrupt, wantRead: true, monitorEvent: true, wantFastExit: true},
 		{name: "fast exit before started event", status: 409, message: abrupt, wantRead: true, wantFastExit: true, mutate: func(m *fly.Machine) { m.Events[1].Status = "starting" }},
@@ -200,7 +201,7 @@ func TestFinishReleaseCommandStart(t *testing.T) {
 			m.Events[2] = &fly.MachineEvent{ID: "unexpected-before-start", Type: "launch", Status: "created", Timestamp: 100}
 		}, wantRead: true},
 		{name: "empty exit payload", status: 409, message: abrupt, mutate: func(m *fly.Machine) { *m.Events[0].Request.ExitEvent = fly.MachineExitEvent{} }, wantRead: true},
-		{name: "nonzero exit", status: 409, message: abrupt, mutate: func(m *fly.Machine) { m.Events[0].Request.ExitEvent.ExitCode = 17 }, wantRead: true},
+		{name: "nonzero exit", status: 409, message: abrupt, mutate: func(m *fly.Machine) { m.Events[0].Request.ExitEvent.ExitCode = 17 }, wantRead: true, wantFastExit: true, wantExitCode: 17},
 		{name: "signaled exit with zero code", status: 409, message: abrupt, mutate: func(m *fly.Machine) { m.Events[0].Request.ExitEvent.GuestSignal = 9 }, wantRead: true},
 		{name: "oom exit with zero code", status: 409, message: abrupt, mutate: func(m *fly.Machine) { m.Events[0].Request.ExitEvent.OOMKilled = true }, wantRead: true},
 	} {
@@ -326,7 +327,8 @@ func TestFinishReleaseCommandStart(t *testing.T) {
 			defer cancel()
 
 			_, startErr := client.Start(fly.WithoutHTTPRetries(ctx), md.app.Name, machineID, "fixture-lease")
-			fastExit, err := md.finishReleaseCommandStart(ctx, &expected, startErr)
+			exitCode, fastExit, err := md.finishReleaseCommandStart(ctx, &expected, startErr)
+			require.Equal(t, tc.wantExitCode, exitCode)
 			require.Equal(t, tc.wantFastExit, fastExit)
 			if tc.wantFastExit || tc.status == http.StatusOK {
 				require.NoError(t, err)
