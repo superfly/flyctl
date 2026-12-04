@@ -179,8 +179,10 @@ type machineDeployment struct {
 	volumeInitialSize     int
 	tigrisStatics         *statics.DeployerState
 	deployRetries         int
-	buildID               int64
-	builderID             string
+	// deployRetryBackoff overrides recovery retry timing in tests.
+	deployRetryBackoff func(int) time.Duration
+	buildID            int64
+	builderID          string
 
 	// secondMachineGroups are the process groups this deploy tried to give a
 	// second machine for high availability.
