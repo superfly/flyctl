@@ -581,6 +581,8 @@ func TestDeploy(t *testing.T) {
 // The fix forces SkipLaunch=false for all green machines and guards health-check
 // polling against vacuously-true AllPassing() on an empty result set.
 func TestFlyDeploy_BlueGreen_StoppedMachines(t *testing.T) {
+	t.Parallel()
+
 	// setupBlueMachinesStopped launches a fresh single-machine app with an
 	// http service health check, does an initial deploy so machines reach
 	// "started", then manually stops every machine to reproduce the

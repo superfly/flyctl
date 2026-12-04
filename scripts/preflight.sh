@@ -77,6 +77,9 @@ if [[ -n "$group" ]]; then
             ;;
         bluegreen)
             test_pattern="^TestFlyDeploy_BlueGreen"
+            # These tests use separate apps and no shared builder. Keep the
+            # fanout bounded while they exercise live Machine lifecycle paths.
+            test_parallel=3
             ;;
         launch)
             test_pattern="^Test(FlyLaunch|Launch)"

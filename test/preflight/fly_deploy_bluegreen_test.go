@@ -19,6 +19,8 @@ import (
 const flyctlBGLaunchIDMetadataKey = "fly_flyctl_bluegreen_launch_id"
 
 func TestFlyDeploy_BlueGreen_ImplicitAppProcessGroup(t *testing.T) {
+	t.Parallel()
+
 	f := testlib.NewTestEnvFromEnv(t)
 	appName := f.CreateRandomAppMachines()
 
@@ -89,6 +91,8 @@ func splitFlyLaunchMachines(machines []*fly.Machine) (managedMachines, detachedM
 // fault injection, so this test asserts the observable invariants that hold
 // on any successful deploy.
 func TestFlyDeploy_BlueGreen_LaunchIdempotencyMetadata(t *testing.T) {
+	t.Parallel()
+
 	f := testlib.NewTestEnvFromEnv(t)
 	appName := f.CreateRandomAppName()
 
