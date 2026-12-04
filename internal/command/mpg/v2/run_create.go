@@ -239,7 +239,7 @@ func RunCreate(ctx context.Context, orgRawSlug string, params *CreateClusterPara
 			VolumeSizeGB:          cluster.DiskSizeGB,
 			PostGIS:               cluster.PostGISEnabled,
 			ConnectionString:      connectionURI,
-			ProxyCommand:          "fly mpg proxy " + clusterID,
+			ProxyCommand:          "fly mpg proxy " + clusterID + " --local-port " + mpgutil.DefaultLocalProxyPort,
 			ProxyConnectionString: proxyURI,
 			DashboardURL:          dashboardURL,
 		})

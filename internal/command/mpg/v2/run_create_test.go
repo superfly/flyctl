@@ -575,7 +575,7 @@ func TestRunCreate_JSON(t *testing.T) {
 		"volume_size_gb":          float64(10),
 		"postgis":                 true,
 		"connection_string":       "postgres://fly-user:p%40ss@pooler.example.test:6432/fly-db",
-		"proxy_command":           "fly mpg proxy mpg-123",
+		"proxy_command":           "fly mpg proxy mpg-123 --local-port 16380",
 		"proxy_connection_string": "postgres://fly-user:p%40ss@127.0.0.1:16380/fly-db",
 		"dashboard_url":           "https://fly.io/dashboard/my-org/managed_postgres/mpg-123",
 	}, got)

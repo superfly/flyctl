@@ -43,9 +43,11 @@ private network, from its apps. To connect from this machine, run
 ` + "`fly mpg proxy`" + ` and use the cluster through localhost.
 
 With --json, progress goes to stderr and stdout gets one JSON object once
-the cluster is ready: its id, name, organization, region, plan, volume size,
-connection_string (private network only), and proxy_command with the
-proxy_connection_string to use while that command runs.
+the cluster is ready, with the keys id, name, organization, region, plan,
+volume_size_gb, postgis, connection_string (private network only),
+proxy_command, proxy_connection_string and dashboard_url. The
+proxy_connection_string works while proxy_command runs; both use local port
+16380, so change the port in both if it's taken.
 
 You can stop waiting with Ctrl+C; the cluster keeps provisioning. Then use
 ` + "`fly mpg status`" + ` to check on it and ` + "`fly mpg attach`" + ` to connect an app.`
