@@ -26,6 +26,7 @@ func (md *machineDeployment) checkReleaseCommandStart(ctx context.Context, expec
 	if verified {
 		return errVerifiedReleaseExit
 	}
+
 	return err
 }
 
@@ -68,6 +69,7 @@ func (md *machineDeployment) explicitReleaseExitCode(ctx context.Context, expect
 		if exit == nil || exit.ExitCode == nil {
 			return -1, errors.New("release command exit event has no explicit exit code")
 		}
+
 		return *exit.ExitCode, nil
 	}
 
