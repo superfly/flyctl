@@ -824,6 +824,28 @@ func TestLoadYAMLAppConfigWithQuotedKeys(t *testing.T) {
 	assert.Equal(t, map[string]string{"1": "one", "true": "yes"}, raw["env"])
 }
 
+func TestLoadYAMLAppConfigWithIntegerDurations(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "fly.yaml")
+	require.NoError(t, os.WriteFile(path, []byte(`app: foo
+kill_timeout: 120
+checks:
+  status:
+    type: tcp
+    port: 8080
+    interval: 15000
+    timeout: 2000
+    grace_period: 5000
+`), 0o600))
+
+	cfg, err := LoadConfig(path)
+	require.NoError(t, err)
+	assert.Equal(t, fly.MustParseDuration("120s"), cfg.KillTimeout)
+	require.Contains(t, cfg.Checks, "status")
+	assert.Equal(t, fly.MustParseDuration("15s"), cfg.Checks["status"].Interval)
+	assert.Equal(t, fly.MustParseDuration("2s"), cfg.Checks["status"].Timeout)
+	assert.Equal(t, fly.MustParseDuration("5s"), cfg.Checks["status"].GracePeriod)
+}
+
 func TestNormalizeNestedYAMLMaps(t *testing.T) {
 	input := map[any]any{
 		"items": []any{map[any]any{"name": "worker", "enabled": true}},
