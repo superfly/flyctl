@@ -806,11 +806,12 @@ func TestUpdateMachinesWithNewMachine(t *testing.T) {
 
 func TestUpdateMachinesRecoversWhenLeaseTargetWasDeleted(t *testing.T) {
 	t.Parallel()
+	t.Cleanup(func() { healthChecksPassed.Delete("lease-target-1"); healthChecksPassed.Delete("lease-target-2") })
 
 	ctx := withQuietIOStreams(context.Background())
 	oldMachines := []*fly.Machine{
-		{ID: "machine1", State: "started", Region: "iad", HostStatus: fly.HostStatusOk, Config: &fly.MachineConfig{Image: "image1"}},
-		{ID: "machine2", State: "started", Region: "iad", HostStatus: fly.HostStatusOk, Config: &fly.MachineConfig{Image: "image1"}},
+		{ID: "lease-target-1", State: "started", Region: "iad", HostStatus: fly.HostStatusOk, Config: &fly.MachineConfig{Image: "image1"}},
+		{ID: "lease-target-2", State: "started", Region: "iad", HostStatus: fly.HostStatusOk, Config: &fly.MachineConfig{Image: "image1"}},
 	}
 	desiredMachines := lo.Map(oldMachines, func(m *fly.Machine, _ int) *fly.Machine {
 		return &fly.Machine{ID: m.ID, State: m.State, Region: m.Region, HostStatus: m.HostStatus, Config: &fly.MachineConfig{Image: "image2"}}
@@ -825,16 +826,16 @@ func TestUpdateMachinesRecoversWhenLeaseTargetWasDeleted(t *testing.T) {
 			calls, _ := leaseCalls.LoadOrStore(machineID, new(atomic.Int32))
 			calls.(*atomic.Int32).Add(1)
 			switch machineID {
-			case "machine1":
+			case "lease-target-1":
 				select {
 				case <-firstLeaseAcquired:
 				default:
 					close(firstLeaseAcquired)
 				}
-			case "machine2":
+			case "lease-target-2":
 				<-firstLeaseAcquired
 
-				return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusNotFound, OriginalError: errors.New("failed to get lease on VM machine2: machine not found")}
+				return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusNotFound, OriginalError: errors.New("failed to get lease on VM lease-target-2: machine not found")}
 			}
 
 			return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: machineID + "nonce"}}, nil
@@ -878,10 +879,10 @@ func TestUpdateMachinesRecoversWhenLeaseTargetWasDeleted(t *testing.T) {
 	)
 	require.NoError(t, err)
 	require.EqualValues(t, 1, launchCalls.Load())
-	machine1Calls, ok := leaseCalls.Load("machine1")
+	machine1Calls, ok := leaseCalls.Load("lease-target-1")
 	require.True(t, ok)
 	require.EqualValues(t, 1, machine1Calls.(*atomic.Int32).Load(), "recovery should retain the surviving Machine's lease")
-	machine2Calls, ok := leaseCalls.Load("machine2")
+	machine2Calls, ok := leaseCalls.Load("lease-target-2")
 	require.True(t, ok)
 	require.EqualValues(t, 1, machine2Calls.(*atomic.Int32).Load(), "a missing Machine should trigger a replan instead of repeated lease requests")
 	replacementCalls, ok := leaseCalls.Load("replacement2")
@@ -891,9 +892,10 @@ func TestUpdateMachinesRecoversWhenLeaseTargetWasDeleted(t *testing.T) {
 
 func TestUpdateMachinesReacquiresLeaseWhenNotFoundTargetStillExists(t *testing.T) {
 	t.Parallel()
+	t.Cleanup(func() { healthChecksPassed.Delete("lease-retry-1") })
 
 	ctx := withQuietIOStreams(context.Background())
-	oldMachine := &fly.Machine{ID: "machine1", State: "started", Region: "iad", HostStatus: fly.HostStatusOk, Config: &fly.MachineConfig{Image: "image1"}}
+	oldMachine := &fly.Machine{ID: "lease-retry-1", State: "started", Region: "iad", HostStatus: fly.HostStatusOk, Config: &fly.MachineConfig{Image: "image1"}}
 	desiredMachine := &fly.Machine{ID: oldMachine.ID, State: oldMachine.State, Region: oldMachine.Region, HostStatus: oldMachine.HostStatus, Config: &fly.MachineConfig{Image: "image2"}}
 	var leaseCalls atomic.Int32
 	var updateCalls atomic.Int32
@@ -901,7 +903,7 @@ func TestUpdateMachinesReacquiresLeaseWhenNotFoundTargetStillExists(t *testing.T
 	flapsClient := &mock.FlapsClient{
 		AcquireLeaseFunc: func(_ context.Context, _ string, machineID string, _ *int) (*fly.MachineLease, error) {
 			if leaseCalls.Add(1) == 1 {
-				return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusNotFound, OriginalError: errors.New("failed to get lease on VM machine1: machine not found")}
+				return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusNotFound, OriginalError: errors.New("failed to get lease on VM lease-retry-1: machine not found")}
 			}
 
 			return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: machineID + "nonce"}}, nil
