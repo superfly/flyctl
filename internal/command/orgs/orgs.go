@@ -90,8 +90,11 @@ func orgAndEmailFromArgs(ctx context.Context, filters ...Filter) (*uiex.Organiza
 	var org *uiex.Organization
 	slugIsPositional := envOrg == ""
 	if slugIsPositional {
-		if len(args) == 1 && strings.Contains(args[0], "@") {
+		switch {
+		case len(args) == 1 && strings.Contains(args[0], "@"):
 			slugIsPositional = false
+		case len(args) > 1 && strings.Contains(args[0], "@"):
+			return nil, "", fmt.Errorf("%q looks like an email; pass the organization slug before the email, or set FLY_ORG and pass only the email", args[0])
 		}
 	} else if len(args) > 1 || (len(args) == 1 && !strings.Contains(args[0], "@")) {
 		if strings.Contains(args[0], "@") {
@@ -123,7 +126,7 @@ func orgAndEmailFromArgs(ctx context.Context, filters ...Filter) (*uiex.Organiza
 		case slugIsPositional && len(args) > 0:
 			slug = args[0]
 		default:
-			slug, err = selectOrgSlug(ctx, filters...)
+			slug, err = selectOrgSlug(ctx, slugBeforeEmailHint, filters...)
 		}
 		if err != nil {
 			return nil, "", err
@@ -173,13 +176,20 @@ func sameOrg(ctx context.Context, slug, envOrg string) (*uiex.Organization, bool
 // maxOrgsInHint caps how many organization slugs orgRequiredError lists.
 const maxOrgsInHint = 10
 
+// slugBeforeEmailHint tells non-interactive callers of `[slug] [email]`
+// commands where the slug goes.
+const slugBeforeEmailHint = "pass its slug before the email, or set FLY_ORG"
+
 // orgRequiredError says how to name the organization without a terminal, and
 // lists the user's organizations, so a caller such as a coding agent can retry
-// with the right one instead of guessing what "slug" means.
-func orgRequiredError(ctx context.Context, orgs []uiex.Organization) error {
-	how := "pass its slug as an argument"
-	if flag.FromContext(ctx).Lookup(flagnames.Org) != nil {
-		how = "pass its slug with --org or set FLY_ORG"
+// with the right one instead of guessing what "slug" means. how overrides the
+// default hint; pass "" to keep it.
+func orgRequiredError(ctx context.Context, orgs []uiex.Organization, how string) error {
+	if how == "" {
+		how = "pass its slug as an argument"
+		if flag.FromContext(ctx).Lookup(flagnames.Org) != nil {
+			how = "pass its slug with --org or set FLY_ORG"
+		}
 	}
 
 	var yours string
@@ -210,14 +220,14 @@ const (
 // selectOrgPrompt asks the user to pick an organization. Tests replace it to answer.
 var selectOrgPrompt = prompt.SelectOrg
 
-func selectOrgSlug(ctx context.Context, filters ...Filter) (slug string, err error) {
+func selectOrgSlug(ctx context.Context, how string, filters ...Filter) (slug string, err error) {
 	adminOnly := slices.Contains(filters, AdminOnly)
 
 	var orgs []uiex.Organization
 	if orgs, err = uiexutil.ClientFromContext(ctx).ListOrganizations(ctx, adminOnly); err != nil {
 		if !iostreams.FromContext(ctx).IsInteractive() {
 			// The list only makes the error more helpful.
-			err = orgRequiredError(ctx, nil)
+			err = orgRequiredError(ctx, nil, how)
 		}
 
 		return
@@ -226,7 +236,7 @@ func selectOrgSlug(ctx context.Context, filters ...Filter) (slug string, err err
 
 	var org *uiex.Organization
 	if org, err = selectOrgPrompt(ctx, orgs); prompt.IsNonInteractive(err) {
-		err = orgRequiredError(ctx, orgs)
+		err = orgRequiredError(ctx, orgs, how)
 	} else if err == nil {
 		slug = org.Slug
 	}
@@ -243,7 +253,7 @@ func slugFromArgOrSelect(ctx context.Context, orgSlug string, filters ...Filter)
 		return args[0], nil
 	}
 
-	return selectOrgSlug(ctx, filters...)
+	return selectOrgSlug(ctx, "", filters...)
 }
 
 func OrgFromEnvVarOrFirstArgOrSelect(ctx context.Context, filters ...Filter) (*uiex.Organization, error) {

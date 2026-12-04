@@ -109,7 +109,8 @@ func TestInviteAndRemoveOrgAndEmailSources(t *testing.T) {
 		}{
 			{name: "positional slug", args: []string{"acme", email}, wantOrg: "acme", wantEmail: email},
 			{name: "positional slug other member", args: []string{"acme", "carol@example.com"}, wantOrg: "acme", wantEmail: "carol@example.com"},
-			{name: "lone email without env org", args: []string{email}, wantErr: "an organization is required when not running interactively: pass its slug as an argument (yours: alex-personal, acme)"},
+			{name: "lone email without env org", args: []string{email}, wantErr: "an organization is required when not running interactively: pass its slug before the email, or set FLY_ORG (yours: alex-personal, acme)"},
+			{name: "email before slug without env org", args: []string{email, "acme"}, wantErr: `"bob@example.com" looks like an email; pass the organization slug before the email`},
 			{name: "env org and email", env: "acme", args: []string{email}, wantOrg: "acme", wantEmail: email},
 			{name: "env org with matching slug", env: "acme", args: []string{"acme", email}, wantOrg: "acme", wantEmail: email},
 			{name: "env org with slug in other case", env: "Acme", args: []string{"acme", email}, wantOrg: "acme", wantEmail: email},
@@ -330,4 +331,32 @@ func TestInviteAndRemoveLoneEmailSelectsOrg(t *testing.T) {
 			require.Equal(t, "bob@example.com", gotEmail)
 		})
 	}
+}
+
+func TestMemberIDByEmail(t *testing.T) {
+	org := func(emails ...string) *fly.OrganizationDetails {
+		var o fly.OrganizationDetails
+		for i, e := range emails {
+			var edge fly.OrganizationMembershipEdge
+			edge.Node.ID = fmt.Sprintf("u%d", i+1)
+			edge.Node.Email = e
+			o.Members.Edges = append(o.Members.Edges, edge)
+		}
+		return &o
+	}
+
+	id, err := memberIDByEmail(org("alice@example.com", "bob@example.com"), "Bob@Example.com")
+	require.NoError(t, err)
+	require.Equal(t, "u2", id)
+
+	// An exact match wins over an earlier match that differs only in case.
+	id, err = memberIDByEmail(org("Bob@example.com", "bob@example.com"), "bob@example.com")
+	require.NoError(t, err)
+	require.Equal(t, "u2", id)
+
+	_, err = memberIDByEmail(org("Bob@example.com", "bob@Example.com"), "BOB@EXAMPLE.COM")
+	require.ErrorContains(t, err, "more than one member matches")
+
+	_, err = memberIDByEmail(org("alice@example.com"), "bob@example.com")
+	require.EqualError(t, err, "user not found")
 }

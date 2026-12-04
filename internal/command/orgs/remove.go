@@ -7,6 +7,7 @@ import (
 
 	"github.com/pkg/errors"
 	"github.com/spf13/cobra"
+	fly "github.com/superfly/fly-go"
 
 	"github.com/superfly/flyctl/iostreams"
 
@@ -52,16 +53,9 @@ func runRemove(ctx context.Context) error {
 		return err
 	}
 
-	var id string
-	for _, m := range org.Members.Edges {
-		if strings.EqualFold(m.Node.Email, email) {
-			id = m.Node.ID
-
-			break
-		}
-	}
-	if id == "" {
-		return errors.New("user not found")
+	id, err := memberIDByEmail(org, email)
+	if err != nil {
+		return err
 	}
 
 	if _, _, err := client.DeleteOrganizationMembership(ctx, org.ID, id); err != nil {
@@ -73,4 +67,28 @@ func runRemove(ctx context.Context) error {
 	fmt.Fprintf(io.Out, "Offboarding Checklist: https://fly.io/dashboard/%s/offboarding", org.Slug)
 
 	return nil
+}
+
+// memberIDByEmail finds the member with the given email. An exact match wins;
+// otherwise the email is matched without regard to case, and more than one
+// such match is an error rather than a guess.
+func memberIDByEmail(org *fly.OrganizationDetails, email string) (string, error) {
+	var folded []string
+	for _, m := range org.Members.Edges {
+		if m.Node.Email == email {
+			return m.Node.ID, nil
+		}
+		if strings.EqualFold(m.Node.Email, email) {
+			folded = append(folded, m.Node.ID)
+		}
+	}
+
+	switch len(folded) {
+	case 0:
+		return "", errors.New("user not found")
+	case 1:
+		return folded[0], nil
+	default:
+		return "", fmt.Errorf("more than one member matches %s when ignoring case; pass the email exactly as `fly orgs show` lists it", email)
+	}
 }
