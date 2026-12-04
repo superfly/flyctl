@@ -445,6 +445,7 @@ func TestReattachAfterSkippedGapDropsOffset(t *testing.T) {
 	require.NoError(t, runExec(e.ctx, api.session()))
 
 	assert.Equal(t, "a\ny\nz\n", e.out.String())
+	assert.Contains(t, e.errOut.String(), "may be missing or repeated", "a reattach without an offset says so")
 
 	queries := api.execQueryList()
 	require.Len(t, queries, 4)

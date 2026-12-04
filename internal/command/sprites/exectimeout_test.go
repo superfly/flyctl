@@ -92,6 +92,8 @@ func TestExecTimeoutConnectionDropsWhileStopping(t *testing.T) {
 
 	api := newSpritesAPI(t)
 	sp := api.addSprite("dev")
+	// The sprite still lists the session: TERM did not stop it.
+	sp.sessions = []map[string]any{{"id": "12", "command": "sleep 600"}}
 
 	api.exec = func(c *execConn) {
 		c.sessionInfo("12")
@@ -104,7 +106,7 @@ func TestExecTimeoutConnectionDropsWhileStopping(t *testing.T) {
 	err := runExec(e.ctx, api.session())
 
 	assert.Equal(t, timeoutExitCode, exitCode(t, err))
-	assert.Contains(t, e.errOut.String(), "whether it stopped is not known")
+	assert.Contains(t, e.errOut.String(), "was sent TERM and KILL, but the connection was down, so whether it stopped is not known")
 	assert.NotContains(t, e.errOut.String(), "and was stopped")
 
 	api.mu.Lock()
@@ -122,6 +124,7 @@ func TestExecTimeoutWhileReattaching(t *testing.T) {
 
 	api := newSpritesAPI(t)
 	sp := api.addSprite("dev")
+	sp.sessions = []map[string]any{{"id": "12", "command": "sleep 600"}}
 
 	api.exec = func(c *execConn) {
 		c.sessionInfo("12")
@@ -143,4 +146,34 @@ func TestExecTimeoutWhileReattaching(t *testing.T) {
 	require.Len(t, sp.killed, 2)
 	assert.Contains(t, sp.killed[0], "signal=TERM")
 	assert.Contains(t, sp.killed[1], "signal=KILL")
+}
+
+// With the connection down, a command that TERM stopped is reported as
+// stopped, once the sprite no longer lists its session, and gets no KILL.
+func TestExecTimeoutWithoutConnectionSeesSessionEnd(t *testing.T) {
+	original := timeoutKillGrace
+	timeoutKillGrace = 20 * time.Millisecond
+	t.Cleanup(func() { timeoutKillGrace = original })
+	fastReconnects(t, 30*time.Second)
+
+	api := newSpritesAPI(t)
+	sp := api.addSprite("dev")
+
+	api.exec = func(c *execConn) {
+		c.sessionInfo("12")
+		setFailExec(api, 1_000_000, 503)
+		c.drop(websocket.CloseServiceRestart)
+	}
+
+	e := newEnv(t, newExec(), "--sprite", "dev", "--no-stdin", "--timeout", "200ms", "sleep", "600")
+	err := runExec(e.ctx, api.session())
+
+	assert.Equal(t, timeoutExitCode, exitCode(t, err))
+	assert.Contains(t, e.errOut.String(), "the command timed out after 200ms and was stopped")
+	assert.NotContains(t, e.errOut.String(), "Could not send")
+
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	require.Len(t, sp.killed, 1)
+	assert.Contains(t, sp.killed[0], "signal=TERM")
 }

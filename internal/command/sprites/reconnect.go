@@ -269,6 +269,10 @@ type reattacher struct {
 	// sprite refused the one asked for. The output count no longer matches
 	// the sprite's from then on, so later reattaches can't use it.
 	gapSkipped bool
+
+	// afterGap is set when an earlier reattach skipped a gap, so this one
+	// goes without an offset and output may be missed or repeated.
+	afterGap bool
 }
 
 // run tries to reattach until it succeeds, the session is gone, the window
@@ -289,7 +293,7 @@ func (r *reattacher) run(cause error) (*connection, reattachOutcome, error) {
 			offset = &o
 		}
 
-		conn := r.connect(offset, reattachNotice(r.id, notified, skippedGap))
+		conn := r.connect(offset, reattachNotice(r.id, notified, skippedGap, r.afterGap))
 
 		startDone := make(chan error, 1)
 		go func() { startDone <- conn.cmd.Start() }()
@@ -433,10 +437,12 @@ func sessionEndedError(id string, cause error) error {
 }
 
 // reattachNotice is what to say once a reattach succeeds.
-func reattachNotice(id string, notified, skippedGap bool) string {
+func reattachNotice(id string, notified, skippedGap, afterGap bool) string {
 	switch {
 	case skippedGap:
 		return fmt.Sprintf("Reconnected to session %s. Output from while the connection was down that the sprite no longer kept is missing.", id)
+	case afterGap:
+		return fmt.Sprintf("Reconnected to session %s. Output from while the connection was down may be missing or repeated.", id)
 	case notified:
 		return fmt.Sprintf("Reconnected to session %s.", id)
 	default:

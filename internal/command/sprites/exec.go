@@ -527,6 +527,10 @@ func runRemote(ctx context.Context, sprite *sprites.Sprite, opts remoteOptions) 
 	stdout, stderr := cursor.writer(io.Out), cursor.writer(io.ErrOut)
 	offsetKnown := opts.sessionID == "" || opts.replay
 
+	// afterGap is set once a reattach has skipped output the sprite no longer
+	// kept, after which reattaches go without an offset.
+	var afterGap bool
+
 	var browser *browserMonitor
 	if opts.tty {
 		browser = newBrowserMonitor(notify)
@@ -819,6 +823,7 @@ func runRemote(ctx context.Context, sprite *sprites.Sprite, opts remoteOptions) 
 				quit:        quit,
 				interrupt:   parent.Done(),
 				timedOut:    timedOut,
+				afterGap:    afterGap,
 			}
 
 			next, outcome, rerr := r.run(err)
@@ -831,7 +836,7 @@ func runRemote(ctx context.Context, sprite *sprites.Sprite, opts remoteOptions) 
 				// Past a skipped gap the output count no longer matches the
 				// sprite's, so a later reattach can't ask for an offset.
 				if r.gapSkipped {
-					offsetKnown = false
+					offsetKnown, afterGap = false, true
 				}
 
 				// The sprite does not apply the size given when attaching.
@@ -854,9 +859,10 @@ func runRemote(ctx context.Context, sprite *sprites.Sprite, opts remoteOptions) 
 				return &flyerr.ExitCodeError{Code: interruptedExitCode}
 			case reattachTimedOut:
 				// No connection to stop the command on: signal it by ID.
+				// Nothing more will be shown, so give the terminal back first.
+				restore()
 				outcome := stopTimedOut(io, sprite, conn.cmd, session, nil)
 				cancel()
-				restore()
 
 				return timeoutResult(io, opts.timeout, outcome)
 			default:

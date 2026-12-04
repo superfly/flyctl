@@ -2,6 +2,7 @@ package sprites
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	sprites "github.com/superfly/sprites-go"
@@ -28,6 +29,8 @@ type timeoutOutcome struct {
 	// lost is set when the connection dropped before the command was seen
 	// to exit, so whether it did is not known.
 	lost bool
+	// sent is the signals that were sent.
+	sent []string
 	// err is what waiting for the command returned.
 	err error
 }
@@ -53,9 +56,19 @@ func stopTimedOut(io *iostreams.IOStreams, sprite *sprites.Sprite, cmd *sprites.
 	default:
 	}
 
+	var sent []string
+
 	for _, name := range []string{"TERM", "KILL"} {
+		// With no connection to see it exit on, the sprite listing the
+		// session no longer is how to tell an earlier signal stopped it.
+		if lost && len(sent) > 0 && sessionGone(sprite, session) {
+			return timeoutOutcome{exited: true, sent: sent}
+		}
+
 		if err := signalRemote(cmd, sprite, session, name); err != nil {
 			fmt.Fprintf(io.ErrOut, "Could not send %s to the timed-out command: %v\n", name, err)
+		} else {
+			sent = append(sent, name)
 		}
 
 		grace := time.NewTimer(timeoutKillGrace)
@@ -64,7 +77,7 @@ func stopTimedOut(io *iostreams.IOStreams, sprite *sprites.Sprite, cmd *sprites.
 		case err := <-waitDone:
 			if !isConnectionDrop(err) {
 				grace.Stop()
-				return timeoutOutcome{exited: true, err: err}
+				return timeoutOutcome{exited: true, err: err, sent: sent}
 			}
 
 			// A drop is not the command exiting: give it the rest of its
@@ -75,7 +88,18 @@ func stopTimedOut(io *iostreams.IOStreams, sprite *sprites.Sprite, cmd *sprites.
 		}
 	}
 
-	return timeoutOutcome{lost: lost}
+	if lost && len(sent) > 0 && sessionGone(sprite, session) {
+		return timeoutOutcome{exited: true, sent: sent}
+	}
+
+	return timeoutOutcome{lost: lost, sent: sent}
+}
+
+// sessionGone reports whether the sprite no longer lists the session.
+func sessionGone(sprite *sprites.Sprite, session *sessionInfo) bool {
+	id := session.get()
+
+	return id != "" && sessionEnded(sprite, id)
 }
 
 // timeoutResult is the result of a command stopped by --timeout. A command
@@ -88,8 +112,11 @@ func timeoutResult(io *iostreams.IOStreams, timeout time.Duration, outcome timeo
 	switch {
 	case outcome.exited:
 		fmt.Fprintf(io.ErrOut, "Error: the command timed out after %s and was stopped\n", timeout)
+	case outcome.lost && len(outcome.sent) == 0:
+		fmt.Fprintf(io.ErrOut, "Error: the command timed out after %s and could not be stopped while the connection was down; it may still be running\n", timeout)
 	case outcome.lost:
-		fmt.Fprintf(io.ErrOut, "Error: the command timed out after %s and was sent TERM and KILL, but the connection was down, so whether it stopped is not known\n", timeout)
+		fmt.Fprintf(io.ErrOut, "Error: the command timed out after %s and was sent %s, but the connection was down, so whether it stopped is not known\n",
+			timeout, strings.Join(outcome.sent, " and "))
 	default:
 		fmt.Fprintf(io.ErrOut, "Error: the command timed out after %s; it did not exit when stopped and may still be running\n", timeout)
 	}
