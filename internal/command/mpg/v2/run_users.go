@@ -6,6 +6,7 @@ import (
 	"fmt"
 	stdio "io"
 
+	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
@@ -13,6 +14,7 @@ import (
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/render"
 	"github.com/superfly/flyctl/internal/tracing"
+	uiexmpg "github.com/superfly/flyctl/internal/uiex/mpg"
 	mpgv2 "github.com/superfly/flyctl/internal/uiex/mpg/v2"
 	"github.com/superfly/flyctl/iostreams"
 )
@@ -132,6 +134,9 @@ func RunUsersCreate(ctx context.Context, clusterID string) error {
 		Role:     role,
 	}
 
+	// Creating a user isn't idempotent: if a retry follows a 502 or 503 that
+	// came after the user was created, it fails with "already exists".
+	ctx = fly.WithoutHTTPRetries(ctx)
 	response, err := flapsClient.CreateManagedPostgresUser(ctx, clusterID, input)
 	if errors.Is(err, flaps.ErrFlapsNotFound) {
 		legacyResponse, legacyErr := mpgv2.ClientFromContext(ctx).CreateUserWithRole(ctx, clusterID, mpgv2.CreateUserWithRoleInput(input))
@@ -143,7 +148,7 @@ func RunUsersCreate(ctx context.Context, clusterID string) error {
 			Role:     flaps.ManagedPostgresUserRole(legacyResponse.Data.Role),
 		}
 	} else if err != nil {
-		return fmt.Errorf("failed to create user: %w", err)
+		return fmt.Errorf("failed to create user: %w", uiexmpg.PublicCreateUserError(clusterID, err))
 	}
 
 	fmt.Fprintf(out, "User created successfully!\n")

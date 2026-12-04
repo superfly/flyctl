@@ -2,12 +2,15 @@ package mpg
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"regexp"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/superfly/fly-go/flaps"
 )
 
 // maxErrorBodyLen caps how much of an unexpected response body goes into an
@@ -161,3 +164,37 @@ func ReadCreateUserError(clusterID string, status int, err error) error {
 
 	return fmt.Errorf("could not read the API response for cluster %s (status %d): %w%s", clusterID, status, err, hint)
 }
+
+// PublicCreateUserError describes a failed create user request to the public
+// Machines API, which v2 clusters try first. An API error gets the same text
+// as CreateUserError: the API's message or a redacted snippet, not the whole
+// body. Any other failure, such as a timeout or a response that couldn't be
+// decoded, may have created the user, so it gets the hint. The result still
+// unwraps to err, so the Request ID is printed and errors.Is works.
+func PublicCreateUserError(clusterID string, err error) error {
+	if err == nil {
+		return nil
+	}
+
+	var flapsErr *flaps.FlapsError
+	if errors.As(err, &flapsErr) && flapsErr.ResponseStatusCode != 0 {
+		return &createUserErr{
+			msg: CreateUserError(clusterID, flapsErr.ResponseStatusCode, flapsErr.ResponseBody).Error(),
+			err: err,
+		}
+	}
+
+	return &createUserErr{
+		msg: fmt.Sprintf("could not create the user in cluster %s: %v%s", clusterID, err, UserMayExistHint(clusterID)),
+		err: err,
+	}
+}
+
+type createUserErr struct {
+	msg string
+	err error
+}
+
+func (e *createUserErr) Error() string { return e.msg }
+
+func (e *createUserErr) Unwrap() error { return e.err }

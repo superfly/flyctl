@@ -7,12 +7,14 @@ import (
 	"github.com/superfly/flyctl/internal/tracing"
 	"net/url"
 
+	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/appsecrets"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/prompt"
+	uiexmpg "github.com/superfly/flyctl/internal/uiex/mpg"
 	mpgv2 "github.com/superfly/flyctl/internal/uiex/mpg/v2"
 	"github.com/superfly/flyctl/iostreams"
 )
@@ -219,6 +221,9 @@ func createUserPublicFirst(ctx context.Context, flapsClient flapsutil.FlapsClien
 		Role:     role,
 	}
 
+	// Creating a user isn't idempotent: if a retry follows a 502 or 503 that
+	// came after the user was created, it fails with "already exists".
+	ctx = fly.WithoutHTTPRetries(ctx)
 	created, err := flapsClient.CreateManagedPostgresUser(ctx, clusterID, req)
 	if errors.Is(err, flaps.ErrFlapsNotFound) {
 		input := mpgv2.CreateUserWithRoleInput{
@@ -233,7 +238,7 @@ func createUserPublicFirst(ctx context.Context, flapsClient flapsutil.FlapsClien
 		return mpgv2.User{Name: response.Data.Name, Role: response.Data.Role}, nil
 	}
 	if err != nil {
-		return mpgv2.User{}, err
+		return mpgv2.User{}, uiexmpg.PublicCreateUserError(clusterID, err)
 	}
 
 	return mpgv2.User{Name: created.Username, Role: string(created.Role)}, nil

@@ -3,10 +3,13 @@ package mpg
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
 	"unicode/utf8"
+
+	"github.com/superfly/fly-go/flaps"
 )
 
 func TestResponseSnippet(t *testing.T) {
@@ -94,5 +97,49 @@ func TestReadCreateUserError(t *testing.T) {
 	}
 	if strings.Contains(ReadCreateUserError("c-1", http.StatusBadRequest, context.Canceled).Error(), "users list") {
 		t.Fatal("4xx read error should not suggest the user exists")
+	}
+}
+
+func TestPublicCreateUserError(t *testing.T) {
+	hint := UserMayExistHint("c-1")
+	apiErr := func(status int, body string) error {
+		return fmt.Errorf("failed to create Managed Postgres user: %w", &flaps.FlapsError{
+			OriginalError:      fmt.Errorf("request returned non-2xx status: %d: %s", status, body),
+			ResponseStatusCode: status,
+			ResponseBody:       []byte(body),
+			FlyRequestId:       "req-1",
+		})
+	}
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"proxy page is shortened and hinted", apiErr(502, "<html>\n<h1>Bad Gateway</h1>\n</html>"),
+			"the API returned status 502 for cluster c-1: <html> <h1>Bad Gateway</h1> </html>" + hint},
+		{"API message without hint", apiErr(409, `{"error":"user already exists","status":"conflict"}`),
+			"the API returned status 409 for cluster c-1: user already exists"},
+		{"credentials are redacted", apiErr(500, `{"uri":"postgres://u:secret@h/db"}`),
+			`the API returned status 500 for cluster c-1: {"uri":"postgres://u:REDACTED@h/db"}` + hint},
+		{"transport failure is hinted", errors.New("Post \"https://api/postgres/c-1/users\": context deadline exceeded"),
+			"could not create the user in cluster c-1: Post \"https://api/postgres/c-1/users\": context deadline exceeded" + hint},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := PublicCreateUserError("c-1", tc.err)
+			if got := err.Error(); got != tc.want {
+				t.Errorf("got  %q\nwant %q", got, tc.want)
+			}
+			if !errors.Is(err, tc.err) {
+				t.Error("result does not wrap the original error")
+			}
+		})
+	}
+
+	if got := flaps.GetErrorRequestID(PublicCreateUserError("c-1", apiErr(502, ""))); got != "req-1" {
+		t.Errorf("request ID = %q, want req-1", got)
+	}
+	if PublicCreateUserError("c-1", nil) != nil {
+		t.Error("nil error should stay nil")
 	}
 }
