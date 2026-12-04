@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"sync"
 	"sync/atomic"
@@ -801,6 +802,210 @@ func TestUpdateMachinesWithNewMachine(t *testing.T) {
 
 	err := md.updateMachinesWRecovery(ctx, oldAppState, oldAppState, newAppState, nil, settings)
 	assert.NoError(t, err)
+}
+
+func TestUpdateMachinesRecoversWhenLeaseTargetWasDeleted(t *testing.T) {
+	t.Parallel()
+	t.Cleanup(func() { healthChecksPassed.Delete("lease-target-1"); healthChecksPassed.Delete("lease-target-2") })
+
+	ctx := withQuietIOStreams(context.Background())
+	oldMachines := []*fly.Machine{
+		{ID: "lease-target-1", State: "started", Region: "iad", HostStatus: fly.HostStatusOk, Config: &fly.MachineConfig{Image: "image1"}},
+		{ID: "lease-target-2", State: "started", Region: "iad", HostStatus: fly.HostStatusOk, Config: &fly.MachineConfig{Image: "image1"}},
+	}
+	desiredMachines := lo.Map(oldMachines, func(m *fly.Machine, _ int) *fly.Machine {
+		return &fly.Machine{ID: m.ID, State: m.State, Region: m.Region, HostStatus: m.HostStatus, Config: &fly.MachineConfig{Image: "image2"}}
+	})
+	liveMachines := []*fly.Machine{oldMachines[0]}
+	firstLeaseAcquired := make(chan struct{})
+	var launchCalls atomic.Int32
+	var leaseCalls sync.Map
+
+	flapsClient := &mock.FlapsClient{
+		AcquireLeaseFunc: func(_ context.Context, _ string, machineID string, _ *int) (*fly.MachineLease, error) {
+			calls, _ := leaseCalls.LoadOrStore(machineID, new(atomic.Int32))
+			calls.(*atomic.Int32).Add(1)
+			switch machineID {
+			case "lease-target-1":
+				select {
+				case <-firstLeaseAcquired:
+				default:
+					close(firstLeaseAcquired)
+				}
+			case "lease-target-2":
+				<-firstLeaseAcquired
+
+				return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusNotFound, OriginalError: errors.New("failed to get lease on VM lease-target-2: machine not found")}
+			}
+
+			return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: machineID + "nonce"}}, nil
+		},
+		ReleaseLeaseFunc: func(context.Context, string, string, string) error { return nil },
+		ListFunc:         func(context.Context, string, string) ([]*fly.Machine, error) { return liveMachines, nil },
+		UpdateFunc: func(_ context.Context, _ string, input fly.LaunchMachineInput, _ string) (*fly.Machine, error) {
+			return &fly.Machine{ID: input.ID, State: "started", Region: "iad", HostStatus: fly.HostStatusOk, Config: input.Config}, nil
+		},
+		LaunchFunc: func(_ context.Context, _ string, input fly.LaunchMachineInput) (*fly.Machine, error) {
+			launchCalls.Add(1)
+
+			return &fly.Machine{ID: "replacement2", State: "started", Region: "iad", HostStatus: fly.HostStatusOk, Config: input.Config}, nil
+		},
+		WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error { return nil },
+		GetProcessesFunc: func(context.Context, string, string) (fly.MachinePsResponse, error) {
+			return fly.MachinePsResponse{}, nil
+		},
+		RefreshLeaseFunc: func(_ context.Context, _ string, _ string, _ *int, nonce string) (*fly.MachineLease, error) {
+			return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: nonce}}, nil
+		},
+	}
+	ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
+	md := &machineDeployment{
+		flapsClient:       flapsClient,
+		io:                iostreams.FromContext(ctx),
+		app:               &flaps.App{Name: "myapp"},
+		appConfig:         &appconfig.Config{AppName: "myapp"},
+		waitTimeout:       time.Second,
+		leaseTimeout:      time.Minute,
+		leaseDelayBetween: time.Hour,
+		maxUnavailable:    2,
+	}
+
+	err := md.updateMachinesWRecovery(ctx,
+		&AppState{Machines: oldMachines},
+		&AppState{Machines: oldMachines},
+		&AppState{Machines: desiredMachines},
+		nil,
+		updateMachineSettings{pushForward: true, skipHealthChecks: true, skipSmokeChecks: true},
+	)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, launchCalls.Load())
+	machine1Calls, ok := leaseCalls.Load("lease-target-1")
+	require.True(t, ok)
+	require.EqualValues(t, 1, machine1Calls.(*atomic.Int32).Load(), "recovery should retain the surviving Machine's lease")
+	machine2Calls, ok := leaseCalls.Load("lease-target-2")
+	require.True(t, ok)
+	require.EqualValues(t, 1, machine2Calls.(*atomic.Int32).Load(), "a missing Machine should trigger a replan instead of repeated lease requests")
+	replacementCalls, ok := leaseCalls.Load("replacement2")
+	require.True(t, ok)
+	require.EqualValues(t, 1, replacementCalls.(*atomic.Int32).Load())
+}
+
+func TestUpdateMachinesReacquiresLeaseWhenNotFoundTargetStillExists(t *testing.T) {
+	t.Parallel()
+	t.Cleanup(func() { healthChecksPassed.Delete("lease-retry-1") })
+
+	ctx := withQuietIOStreams(context.Background())
+	oldMachine := &fly.Machine{ID: "lease-retry-1", State: "started", Region: "iad", HostStatus: fly.HostStatusOk, Config: &fly.MachineConfig{Image: "image1"}}
+	desiredMachine := &fly.Machine{ID: oldMachine.ID, State: oldMachine.State, Region: oldMachine.Region, HostStatus: oldMachine.HostStatus, Config: &fly.MachineConfig{Image: "image2"}}
+	var leaseCalls atomic.Int32
+	var updateCalls atomic.Int32
+
+	flapsClient := &mock.FlapsClient{
+		AcquireLeaseFunc: func(_ context.Context, _ string, machineID string, _ *int) (*fly.MachineLease, error) {
+			if leaseCalls.Add(1) == 1 {
+				return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusNotFound, OriginalError: errors.New("failed to get lease on VM lease-retry-1: machine not found")}
+			}
+
+			return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: machineID + "nonce"}}, nil
+		},
+		ReleaseLeaseFunc: func(context.Context, string, string, string) error { return nil },
+		ListFunc:         func(context.Context, string, string) ([]*fly.Machine, error) { return []*fly.Machine{oldMachine}, nil },
+		UpdateFunc: func(_ context.Context, _ string, input fly.LaunchMachineInput, nonce string) (*fly.Machine, error) {
+			if nonce == "" {
+				return nil, errors.New("update attempted without a lease")
+			}
+			updateCalls.Add(1)
+
+			return &fly.Machine{ID: input.ID, State: "started", Region: "iad", HostStatus: fly.HostStatusOk, Config: input.Config}, nil
+		},
+		WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error { return nil },
+		GetProcessesFunc: func(context.Context, string, string) (fly.MachinePsResponse, error) {
+			return fly.MachinePsResponse{}, nil
+		},
+		RefreshLeaseFunc: func(_ context.Context, _ string, _ string, _ *int, nonce string) (*fly.MachineLease, error) {
+			return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: nonce}}, nil
+		},
+	}
+	ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
+	md := &machineDeployment{
+		flapsClient:       flapsClient,
+		io:                iostreams.FromContext(ctx),
+		app:               &flaps.App{Name: "myapp"},
+		appConfig:         &appconfig.Config{AppName: "myapp"},
+		waitTimeout:       time.Second,
+		leaseTimeout:      time.Minute,
+		leaseDelayBetween: time.Hour,
+		maxUnavailable:    1,
+	}
+
+	err := md.updateMachinesWRecovery(ctx,
+		&AppState{Machines: []*fly.Machine{oldMachine}},
+		&AppState{Machines: []*fly.Machine{oldMachine}},
+		&AppState{Machines: []*fly.Machine{desiredMachine}},
+		nil,
+		updateMachineSettings{pushForward: true, skipHealthChecks: true, skipSmokeChecks: true},
+	)
+	require.NoError(t, err)
+	require.EqualValues(t, 2, leaseCalls.Load())
+	require.EqualValues(t, 1, updateCalls.Load())
+}
+
+func TestAcquireLeasesDoesNotRecoverPastAnotherLeaseFailure(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name     string
+		otherErr error
+		contains string
+	}{
+		{name: "conflict", otherErr: &flaps.FlapsError{ResponseStatusCode: http.StatusConflict, OriginalError: errors.New("lease currently held by another deploy")}, contains: "lease currently held"},
+		{name: "cancellation", otherErr: context.Canceled, contains: context.Canceled.Error()},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := withQuietIOStreams(context.Background())
+			machines := []*fly.Machine{
+				{ID: "missing", HostStatus: fly.HostStatusOk},
+				{ID: "other", HostStatus: fly.HostStatusOk},
+			}
+			flapsClient := &mock.FlapsClient{
+				AcquireLeaseFunc: func(_ context.Context, _ string, machineID string, _ *int) (*fly.MachineLease, error) {
+					if machineID == "missing" {
+						return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusNotFound, OriginalError: errors.New("machine not found")}
+					}
+
+					return nil, tt.otherErr
+				},
+			}
+			md := &machineDeployment{
+				flapsClient:  flapsClient,
+				io:           iostreams.FromContext(ctx),
+				app:          &flaps.App{Name: "myapp"},
+				leaseTimeout: time.Minute,
+			}
+			pairs := []machinePairing{{oldMachine: machines[0]}, {oldMachine: machines[1]}}
+			status := statuslogger.Create(ctx, len(pairs), false)
+			logger := NewMachineLogger(map[string]statuslogger.StatusLine{}, status)
+			logger.initFromMachinePairs(pairs)
+
+			err := md.acquireLeases(ctx, pairs, len(pairs), logger)
+			require.ErrorContains(t, err, tt.contains)
+			var missingErr *missingLeaseTargetError
+			require.False(t, errors.As(err, &missingErr))
+		})
+	}
+}
+
+func TestIsMissingLeaseTarget(t *testing.T) {
+	t.Parallel()
+
+	notFound := &flaps.FlapsError{ResponseStatusCode: http.StatusNotFound, OriginalError: errors.New("machine not found")}
+	require.True(t, isMissingLeaseTarget(notFound))
+	require.True(t, isMissingLeaseTarget(fmt.Errorf("acquire lease: %w", notFound)))
+	require.False(t, isMissingLeaseTarget(&flaps.FlapsError{ResponseStatusCode: http.StatusConflict, OriginalError: errors.New("machine not found")}))
+	require.False(t, isMissingLeaseTarget(errors.New("404 machine not found")))
 }
 
 // TestUpdateProcessGroupScaleUpErrorDoesNotPanic verifies that when
