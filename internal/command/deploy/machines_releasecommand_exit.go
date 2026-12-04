@@ -12,19 +12,24 @@ import (
 	"github.com/superfly/fly-go/flaps"
 )
 
+var errReleaseCommandStartTimedOut = errors.New("release command Start timed out while the Machine was starting")
+
 // Carries an already-verified exit through the existing Start retry loop.
-var (
-	errReleaseCommandStartTimedOut = errors.New("release command Start timed out while the Machine was starting")
-	errVerifiedReleaseExit         = errors.New("release command already completed successfully")
-)
+type verifiedReleaseExitError struct {
+	exitCode int
+}
+
+func (e *verifiedReleaseExitError) Error() string {
+	return fmt.Sprintf("release command already exited with status %d", e.exitCode)
+}
 
 func (md *machineDeployment) checkReleaseCommandStart(ctx context.Context, expected *fly.Machine, startErr error) error {
 	if releaseCommandStartTimedOut(startErr) {
 		return errReleaseCommandStartTimedOut
 	}
-	verified, err := md.finishReleaseCommandStart(ctx, expected, startErr)
+	exitCode, verified, err := md.finishReleaseCommandStart(ctx, expected, startErr)
 	if verified {
-		return errVerifiedReleaseExit
+		return &verifiedReleaseExitError{exitCode: exitCode}
 	}
 
 	return err
@@ -82,17 +87,18 @@ func releaseCommandStartTimedOut(err error) bool {
 		flapsErr.Error() == "deadline_exceeded: failed to wait for machine to be started"
 }
 
-func (md *machineDeployment) finishReleaseCommandStart(ctx context.Context, expected *fly.Machine, startErr error) (bool, error) {
+func (md *machineDeployment) finishReleaseCommandStart(ctx context.Context, expected *fly.Machine, startErr error) (int, bool, error) {
 	var refusal *flaps.FlapsError
 	if !errors.As(startErr, &refusal) || refusal.ResponseStatusCode != http.StatusConflict ||
 		(refusal.Error() != "aborted: machine exited abruptly" && refusal.Error() != "aborted: machine failed to start, currently stopped") {
-		return false, startErr
+		return 0, false, startErr
 	}
-	if err := md.verifyFastReleaseExit(ctx, expected); err != nil {
-		return false, fmt.Errorf("%w (could not verify release command exit: %v)", startErr, err)
+	exitCode, err := md.verifyFastReleaseExit(ctx, expected)
+	if err != nil {
+		return 0, false, fmt.Errorf("%w (could not verify release command exit: %v)", startErr, err)
 	}
 
-	return true, nil
+	return exitCode, true, nil
 }
 
 // The SDK decodes a missing exit_code into an int with value zero. Read this
@@ -141,16 +147,16 @@ type releaseHistoryReader interface {
 
 var _ releaseHistoryReader = (*flaps.Client)(nil)
 
-func (md *machineDeployment) verifyFastReleaseExit(ctx context.Context, expected *fly.Machine) error {
+func (md *machineDeployment) verifyFastReleaseExit(ctx context.Context, expected *fly.Machine) (int, error) {
 	if expected == nil || expected.ID == "" || expected.InstanceID == "" {
-		return errors.New("missing Machine or version")
+		return 0, errors.New("missing Machine or version")
 	}
 	if len(expected.Events) == 0 || expected.Events[0] == nil || expected.Events[0].ID == "" {
-		return errors.New("missing pre-start event identity")
+		return 0, errors.New("missing pre-start event identity")
 	}
 	reader, ok := md.flapsClient.(releaseHistoryReader)
 	if !ok {
-		return errors.New("client does not support release history reads")
+		return 0, errors.New("client does not support release history reads")
 	}
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -161,26 +167,40 @@ func (md *machineDeployment) verifyFastReleaseExit(ctx context.Context, expected
 		Events         []releaseHistoryEvent
 	}
 	if err := reader.GetMachineVersion(ctx, md.app.Name, expected.ID, expected.InstanceID, &receipt); err != nil {
-		return err
+		return 0, err
 	}
 	if receipt.ID != expected.ID || receipt.InstanceID != expected.InstanceID || (receipt.Version != "" && receipt.Version != expected.InstanceID) {
-		return errors.New("Machine identity or version changed")
+		return 0, errors.New("Machine identity or version changed")
 	}
 	switch receipt.State {
 	case "stopped", "destroying", "destroyed":
 	default:
-		return errors.New("Machine has no terminal result")
+		return 0, errors.New("Machine has no terminal result")
 	}
 	events := receipt.Events
 	for len(events) > 0 && events[0].Type == "destroy" {
 		events = events[1:]
 	}
-	if len(events) < 2 || events[0].ID == "" || events[0].Type != "exit" || events[0].Status != "stopped" || !events[0].successfulExit() {
-		return errors.New("no verified successful exit")
+	if len(events) < 2 || events[0].ID == "" || events[0].Type != "exit" || events[0].Status != "stopped" {
+		return 0, errors.New("no verified exit")
 	}
+	exit := events[0].Request.Exit
+	if events[0].Request.Monitor != nil {
+		if exit != nil {
+			return 0, errors.New("exit event has conflicting payloads")
+		}
+		exit = events[0].Request.Monitor.Exit
+	}
+	if exit == nil || exit.ExitCode == nil {
+		return 0, errors.New("release command exit event has no explicit exit code")
+	}
+	if *exit.ExitCode == 0 && !events[0].successfulExit() {
+		return 0, errors.New("no verified successful exit")
+	}
+	exitCode := *exit.ExitCode
 	start := events[1]
 	if start.ID == "" || start.ID == events[0].ID || start.Type != "start" || (start.Status != "starting" && start.Status != "started") {
-		return errors.New("exit does not follow Start")
+		return 0, errors.New("exit does not follow Start")
 	}
 	anchor := expected.Events[0]
 	// Destroy can push the pre-start event out of the five events returned by
@@ -192,7 +212,7 @@ func (md *machineDeployment) verifyFastReleaseExit(ctx context.Context, expected
 	if len(recent) == 5 && !slices.ContainsFunc(recent, matchesAnchor) {
 		var full []releaseHistoryEvent
 		if err := reader.GetMachineEvents(ctx, md.app.Name, expected.ID, 20, &full); err != nil {
-			return err
+			return 0, err
 		}
 		// Auto-destroy may have prepended these transitions since the versioned
 		// read. Keep the entire original snapshot for the comparison below.
@@ -203,11 +223,11 @@ func (md *machineDeployment) verifyFastReleaseExit(ctx context.Context, expected
 			}
 		}
 		if len(full) < len(recent) {
-			return errors.New("incomplete Machine history")
+			return 0, errors.New("incomplete Machine history")
 		}
 		for i, e := range recent {
 			if e.ID == "" || full[i].ID != e.ID || full[i].Status != e.Status || full[i].Type != e.Type {
-				return errors.New("Machine history changed during verification")
+				return 0, errors.New("Machine history changed during verification")
 			}
 		}
 		events = append(events[:len(events):len(events)], full[len(recent):]...)
@@ -227,8 +247,8 @@ func (md *machineDeployment) verifyFastReleaseExit(ctx context.Context, expected
 		}
 	}
 	if len(older) > 0 && matchesAnchor(older[0]) {
-		return ctx.Err()
+		return exitCode, ctx.Err()
 	}
 
-	return errors.New("Machine history does not match the pre-start observation")
+	return 0, errors.New("Machine history does not match the pre-start observation")
 }

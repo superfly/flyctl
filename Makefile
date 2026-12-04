@@ -16,7 +16,7 @@ test: FORCE
 
 raw-preflight-test:
 	if [ -r .direnv/preflight ]; then . .direnv/preflight; fi; \
-	go test ./test/preflight --tags=integration -v -timeout 10m --run="$(T)"
+	go test ./test/preflight --tags=integration -v -timeout 10m -parallel 2 --run="$(T)"
 
 # to run one test, use: make preflight-test T=TestAppsV2ConfigSave
 preflight-test: build
