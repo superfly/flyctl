@@ -37,7 +37,8 @@ subcommand creates a token with a different scope and prints it to stdout.
 Tokens are valid for 20 years unless you pass a shorter ` + "`--expiry`" + `.
 
 Use ` + "`deploy`" + ` for an app's CI token, ` + "`org`" + ` for an organization-wide
-token, and ` + "`readonly`" + ` for read-only access to an organization.` + tokenFormatNote
+token, ` + "`readonly`" + ` for read-only access to an organization, and ` + "`sprites`" + `
+for a Sprites API token.` + tokenFormatNote
 		usage = "create"
 	)
 
@@ -49,6 +50,7 @@ token, and ` + "`readonly`" + ` for read-only access to an organization.` + toke
 		newOrg(),
 		newOrgRead(),
 		newSSH(),
+		newSprites(),
 		newWireGuard(),
 	)
 
