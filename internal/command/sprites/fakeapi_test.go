@@ -42,6 +42,7 @@ type spritesAPI struct {
 	// failFSWrite makes that many filesystem writes fail with this status first.
 	failFSWrite       int
 	failFSWriteStatus int
+	failFSWriteBody   string
 	fsWriteAttempts   int
 
 	// tcp handles a proxied TCP connection to a port in the sprite. The
@@ -448,6 +449,7 @@ func (a *spritesAPI) serveFS(w http.ResponseWriter, r *http.Request, sp *fakeSpr
 		if a.failFSWrite > 0 {
 			a.failFSWrite--
 			w.WriteHeader(a.failFSWriteStatus)
+			_, _ = w.Write([]byte(a.failFSWriteBody))
 			return
 		}
 
