@@ -8,6 +8,7 @@ import (
 	"math"
 	"net/http"
 	"strings"
+	"time"
 
 	sprites "github.com/superfly/sprites-go"
 
@@ -166,6 +167,10 @@ func createRequest(name string, labels []string, config map[string]any, secrets 
 	return body
 }
 
+// createTimeout bounds how long a create waits for the API to reply. It is
+// a variable so tests need not wait for it.
+var createTimeout = 10 * time.Minute
+
 // createSprite sends a create request built by createRequest. A Sprites 1
 // sprite is created without the settings and secrets, so that fails, naming
 // the sprite that now exists.
@@ -173,10 +178,20 @@ func createSprite(ctx context.Context, s *session, body map[string]any) (*sprite
 	name, _ := body["name"].(string)
 
 	// The API may pull an image or start the sprite before it replies, which
-	// can outlast apiCall's header timeout. Failing then would report an
-	// error for a sprite that exists, so only ctx bounds the wait.
-	resp, err := s.apiStream(ctx, http.MethodPost, "/v1/sprites", body)
+	// can outlast apiCall's header timeout, so allow it far longer. Still
+	// bound it, so a request the API never answers doesn't hang the command.
+	createCtx, cancel := context.WithTimeout(ctx, createTimeout)
+	defer cancel()
+
+	resp, err := s.apiStream(createCtx, http.MethodPost, "/v1/sprites", body)
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() == nil {
+			return nil, flyerr.WithSuggestion(
+				fmt.Errorf("failed to create sprite: the Sprites API did not reply within %s", createTimeout),
+				fmt.Sprintf("The sprite may have been created anyway. Check with 'fly sprites list --prefix %s' before trying again.", name),
+			)
+		}
+
 		return nil, fmt.Errorf("failed to create sprite: %w", err)
 	}
 	defer resp.Body.Close() //nolint:errcheck

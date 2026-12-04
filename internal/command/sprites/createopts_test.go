@@ -7,9 +7,12 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+
+	"github.com/superfly/flyctl/internal/flyerr"
 )
 
 func TestCreateWithImageServicesAndAccess(t *testing.T) {
@@ -272,4 +275,25 @@ image:             ubuntu:24.04
 		"resources": {"max_cpus": 4, "max_ram_gb": 8, "max_disk_gb": 50.5, "ephemeral_disk": false,
 			"idle_timeout_ms": 90000, "init": "systemd", "image_url": "ubuntu:24.04"}
 	}`, e.out.String())
+}
+
+// A create the API never answers fails after createTimeout, saying the
+// sprite may exist, rather than hanging.
+func TestCreateTimesOut(t *testing.T) {
+	original := createTimeout
+	createTimeout = 50 * time.Millisecond
+	t.Cleanup(func() { createTimeout = original })
+
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-r.Context().Done():
+		case <-time.After(5 * time.Second):
+		}
+	})
+
+	e := newEnv(t, newCreate(), "dev", "--no-start")
+	err := runCreate(e.ctx, testSession(api))
+
+	require.ErrorContains(t, err, "the Sprites API did not reply within 50ms")
+	assert.Contains(t, flyerr.GetErrorSuggestion(err), "fly sprites list --prefix dev")
 }
