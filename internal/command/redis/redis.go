@@ -64,6 +64,7 @@ session and ` + "`fly redis plans`" + ` to compare plans.`
 		newDashboard(),
 		newReset(),
 		newProxy(),
+		newAttach(),
 	)
 
 	return cmd
