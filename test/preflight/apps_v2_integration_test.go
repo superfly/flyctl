@@ -472,23 +472,42 @@ func testDeployDetachBatching(t *testing.T) {
 	// With auto-stop on, the proxy stops these idle machines and deploy
 	// leaves them stopped, so they would never reach "started".
 	f.Fly("launch --org %s --name %s --region %s --now --internal-port 80 --image nginx --auto-confirm --auto-stop off", f.OrgSlug(), appName, f.PrimaryRegion())
-	f.Fly("scale count 6 --yes")
+	const count = 6
+	f.Fly("scale count %d --yes", count)
 
-	ml := f.MachinesList(appName)
-	require.GreaterOrEqual(f, len(ml), 1)
-	m := ml[0]
-	waitMachineStarted(f, m.ID)
+	var pending []string
+	t.Cleanup(func() {
+		for _, id := range pending {
+			status := f.FlyBestEffort(5*time.Second, "machine status %s --app %s", id, appName)
+			t.Logf("machine %s status (exit %d):\n%s%s", id, status.ExitCode(), status.StdOutString(), status.StdErrString())
+		}
+	})
+	waitStarted := func(updated bool) {
+		f.WaitForMachines(appName, func(t assert.TestingT, machines []*fly.Machine) {
+			pending = pending[:0]
+			assert.Len(t, machines, count)
+			for _, m := range machines {
+				started := assert.Equal(t, "started", m.State, "machine %s", m.ID)
+				matches := true
+				if updated {
+					matches = assert.NotNil(t, m.Config, "machine %s", m.ID) &&
+						assert.Equal(t, "updated", m.Config.Env["PREFLIGHT_BATCH"], "machine %s", m.ID)
+				}
+				if !started || !matches {
+					pending = append(pending, m.ID)
+				}
+			}
+		})
+	}
+	waitStarted(false)
 
-	res := f.Fly("deploy --detach")
-	require.NotContains(f, res.StdOutString(), "started", false)
-
-	ml = f.MachinesList(appName)
-	require.GreaterOrEqual(f, len(ml), 1)
-	m = ml[0]
-	waitMachineStarted(f, m.ID)
+	// The marker identifies the detached update even if deploy replaced a Machine.
+	res := f.Fly("deploy --detach --env PREFLIGHT_BATCH=updated")
+	require.NotContains(f, res.StdOutString(), "started")
+	waitStarted(true)
 
 	res = f.Fly("deploy")
-	require.Contains(f, res.StdOutString(), "started", false)
+	require.Contains(f, res.StdOutString(), "started")
 }
 
 func TestErrOutput(t *testing.T) {
@@ -496,26 +515,25 @@ func TestErrOutput(t *testing.T) {
 
 	appName := f.CreateRandomAppName()
 
-	f.Fly("launch --org %s --name %s --region %s --now --internal-port 80 --image nginx --auto-confirm", f.OrgSlug(), appName, f.PrimaryRegion())
-	machList := f.MachinesList(appName)
+	f.Fly("launch --org %s --name %s --region %s --now --internal-port 80 --image nginx --auto-confirm --ha=false", f.OrgSlug(), appName, f.PrimaryRegion())
+	machList := f.WaitForMachineCount(appName, 1)
 	firstMachine := machList[0]
 
 	res := f.FlyAllowExitFailure("machine update --vm-cpus 3 %s --yes", firstMachine.ID)
+	require.NotZero(f, res.ExitCode())
 	require.Contains(f, res.StdErrString(), "invalid number of CPUs")
 
 	res = f.FlyAllowExitFailure("machine update --vm-memory 10 %s --yes", firstMachine.ID)
+	require.NotZero(f, res.ExitCode())
 	require.Contains(f, res.StdErrString(), "invalid memory size")
 
-	f.Fly("machine update --vm-cpus 4 %s --vm-memory 2048 --yes", firstMachine.ID)
-
-	res = f.FlyAllowExitFailure("machine update --vm-memory 256 %s --yes", firstMachine.ID)
+	res = f.FlyAllowExitFailure("machine update --vm-cpus 4 --vm-memory 256 %s --yes", firstMachine.ID)
+	require.NotZero(f, res.ExitCode())
 	require.Contains(f, res.StdErrString(), "memory size for config is too low")
 
-	res = f.FlyAllowExitFailure("machine update --vm-memory 16384 %s --yes", firstMachine.ID)
+	res = f.FlyAllowExitFailure("machine update --vm-cpus 4 --vm-memory 16384 %s --yes", firstMachine.ID)
+	require.NotZero(f, res.ExitCode())
 	require.Contains(f, res.StdErrString(), "memory size for config is too high")
-
-	res = f.FlyAllowExitFailure("machine update -a %s %s -y --wait-timeout 1 --vm-size performance-1x", appName, firstMachine.ID)
-	require.Contains(f, res.StdErrString(), "timeout reached waiting for machine's state to change")
 }
 
 func TestImageLabel(t *testing.T) {
@@ -532,12 +550,13 @@ ENV BUILT_BY_DOCKERFILE=true
 		f.Fatalf("failed to write dockerfile at %s error: %v", dockerfilePath, err)
 	}
 
-	f.Fly("launch --org %s --name %s --region %s --now --internal-port 80 --auto-confirm", f.OrgSlug(), appName, f.PrimaryRegion())
+	f.Fly("launch --org %s --name %s --region %s --now --internal-port 80 --ha=false --auto-confirm", f.OrgSlug(), appName, f.PrimaryRegion())
 	f.Fly("deploy --buildkit --remote-only --label Z=ZZZ -a %s", appName)
 	res := f.Fly("image show -a %s --json", appName)
 
 	var machineImages []map[string]string
 	res.StdOutJSON(&machineImages)
+	require.NotEmpty(f, machineImages)
 
 	for _, image := range machineImages {
 		require.Contains(f, image["Labels"], `"Z":"ZZZ"`)

@@ -23,11 +23,16 @@ const RegionsCommandDesc = `View a list of regions where Fly has datacenters.`
 func newRegions() (cmd *cobra.Command) {
 	const (
 		short = "List regions"
+		long  = `List the regions where you can run Fly Machines, grouped by area, with each
+region's name and code and whether Managed Postgres is available there.
+Deprecated regions are left out. Use a region code with flags such as
+--region. --json prints the regions as JSON. No login is needed, so you can
+pick a region before signing up.`
 	)
 
-	cmd = command.New("regions", short, RegionsCommandDesc, runRegions,
-		command.RequireSession,
-	)
+	// The regions list is public, so this runs before sign-up: an agent can
+	// pick a region for a new user before they have an account.
+	cmd = command.New("regions", short, long, runRegions)
 
 	cmd.Args = cobra.NoArgs
 	flag.Add(cmd, flag.JSONOutput())

@@ -17,15 +17,17 @@ import (
 
 func newReset() (cmd *cobra.Command) {
 	const (
-		long = `Reset the password for an Upstash Redis database`
+		short = "Reset the password for an Upstash Redis database"
+		long  = `Reset the password for the Upstash Redis database given by name as the
+argument, and print the new connection URL. There's no confirmation
+prompt. Update any app secrets or configuration that use the old URL.`
 
-		short = long
 		usage = "reset <name>"
 	)
 
 	cmd = command.New(usage, short, long, runReset, command.RequireSession)
 
-	flag.Add(cmd)
+	flag.Add(cmd, flag.YesNoop())
 	cmd.Args = cobra.ExactArgs(1)
 
 	return cmd

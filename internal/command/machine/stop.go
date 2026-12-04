@@ -19,8 +19,18 @@ import (
 
 func newStop() *cobra.Command {
 	const (
-		short = "Stop one or more Fly machines"
-		long  = short + "\n"
+		short = "Stop one or more Fly Machines"
+		long  = `Stop one or more Fly Machines. Pass machine IDs as arguments; the app is
+looked up from the first ID unless ` + "`--app`" + `, ` + "`FLY_APP`" + ` or ` + "`fly.toml`" + ` sets it.
+With no IDs, you pick machines of the app from a list in a terminal; without
+a terminal, IDs are required.
+
+Each machine gets ` + "`--signal`" + ` and is killed if it hasn't exited after
+` + "`--timeout`" + ` seconds. Without them, the machine's configured stop signal and
+kill timeout apply (` + "`kill_signal`" + ` and ` + "`kill_timeout`" + ` in ` + "`fly.toml`" + `), and
+the signal is SIGINT if none is set. The command doesn't wait for machines to
+reach the stopped state unless you set ` + "`--wait-timeout`" + `, which waits at most
+60 seconds for each machine. Start them again with ` + "`fly machine start`" + `.`
 
 		usage = "stop [<id>...]"
 	)
@@ -114,9 +124,10 @@ func Stop(ctx context.Context, appName string, machine *fly.Machine, signal stri
 	}
 
 	if waitTimeout != 0 {
-		machine, err := client.Get(ctx, appName, machine.ID)
+		machineID := machine.ID // machine is nil if Get fails
+		machine, err := client.Get(ctx, appName, machineID)
 		if err != nil {
-			return fmt.Errorf("could not get machine %s to wait for stop: %w", machine.ID, err)
+			return fmt.Errorf("could not get machine %s to wait for stop: %w", machineID, err)
 		}
 		err = client.Wait(ctx, appName, machine.ID, flaps.WithWaitStates("stopped"), flaps.WithWaitTimeout(waitTimeout))
 		if err != nil {

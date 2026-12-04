@@ -14,7 +14,12 @@ import (
 func newDetach() *cobra.Command {
 	const (
 		short = "Detach Consul cluster from an app"
-		long  = "Detach Consul cluster from an app, and unsetting the " + consulUrlDefaultVariableName + " secret"
+		long  = `Remove the ` + consulUrlDefaultVariableName + ` secret (or the one named by
+` + "`--variable-name`" + `) from the app, then update the Machines that Fly Launch
+manages, restarting the running ones, so they drop it. Only the secret is
+removed; this command does not delete the Consul cluster. If the app has
+never been deployed and has no Machines, the change is staged for the first
+deploy instead.`
 		usage = "detach"
 	)
 	cmd := command.New(usage, short, long, runDetach,
@@ -25,6 +30,7 @@ func newDetach() *cobra.Command {
 	flag.Add(cmd,
 		flag.App(),
 		flag.AppConfig(),
+		flag.YesNoop(),
 		flag.String{
 			Name:        "variable-name",
 			Default:     consulUrlDefaultVariableName,
@@ -34,6 +40,10 @@ func newDetach() *cobra.Command {
 
 	return cmd
 }
+
+// unsetSecretsAndDeploy is secrets.UnsetSecretsAndDeploy, swapped in tests
+// to see the arguments runDetach passes.
+var unsetSecretsAndDeploy = secrets.UnsetSecretsAndDeploy
 
 func runDetach(ctx context.Context) error {
 	var (
@@ -49,10 +59,13 @@ func runDetach(ctx context.Context) error {
 	}
 
 	secretsToUnset := []string{secretName}
-	err = secrets.UnsetSecretsAndDeploy(ctx, flapsClient, app, secretsToUnset, secrets.DeploymentArgs{
+	err = unsetSecretsAndDeploy(ctx, flapsClient, app, secretsToUnset, secrets.DeploymentArgs{
 		Stage:    false,
 		Detach:   false,
 		CheckDNS: true,
+		// --yes is there so scripts can pass it to every destructive
+		// command; it mustn't confirm detaching a volume here.
+		IgnoreYes: true,
 	})
 
 	return err

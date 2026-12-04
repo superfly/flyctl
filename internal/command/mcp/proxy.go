@@ -70,7 +70,19 @@ var sharedProxyFlags = flag.Set{
 func NewProxy() *cobra.Command {
 	const (
 		short = "[experimental] Start an MCP proxy client"
-		long  = short + "\n"
+		long  = `Connect a local stdio MCP client to a remote MCP server over HTTP. MCP
+clients run this command from the entries ` + "`fly mcp add`" + ` writes; you
+rarely run it by hand.
+
+The server URL comes from ` + "`--url`" + `, or else from the public URL of the
+app in fly.toml. For a .internal or .flycast URL, or when ` + "`--app`" + ` is
+set, the connection goes through ` + "`fly proxy`" + ` over WireGuard, which
+supports only http:// URLs. Requests are passed through as is unless you
+choose ` + "`--sse`" + ` or ` + "`--stream`" + `.
+
+With ` + "`--inspector`" + `, it opens the MCP Inspector through ` + "`npx`" + `
+instead, which needs Node.js installed.
+`
 		usage = "proxy"
 	)
 
@@ -92,8 +104,18 @@ func NewProxy() *cobra.Command {
 
 func NewInspect() *cobra.Command {
 	const (
-		short = "[experimental] Inspect a MCP stdio server"
-		long  = short + "\n"
+		short = "[experimental] Inspect an MCP server with the MCP Inspector"
+		long  = `Open the MCP Inspector, a tool for testing and debugging MCP servers,
+connected to a remote MCP server through ` + "`fly mcp proxy`" + `. The Inspector
+runs through ` + "`npx`" + `, which needs Node.js installed.
+
+The URL and bearer token are read from an entry in an MCP client config
+file, chosen with ` + "`--server`" + ` and one client flag (such as ` + "`--claude`" + `).
+Leave either out and it is picked as described in ` + "`fly mcp remove --help`" + `.
+Flags such as ` + "`--url`" + ` and ` + "`--bearer-token`" + ` override the values in the
+entry. For a server that uses HTTP basic auth, pass ` + "`--user`" + ` and
+` + "`--password`" + `.
+`
 		usage = "inspect"
 	)
 
@@ -151,6 +173,22 @@ func runProxy(ctx context.Context) error {
 	return runProxyOrInspect(ctx, proxyInfo, flag.GetBool(ctx, "inspector"))
 }
 
+// entryArg returns the value of a flag in the args of an MCP client
+// configuration entry. The user and password are read this way rather than in
+// configExtract, whose result `fly mcp list` prints.
+func entryArg(entry map[string]any, name string) string {
+	args, _ := entry["args"].([]any)
+	for i, arg := range args {
+		if arg == name && i+1 < len(args) {
+			value, _ := args[i+1].(string)
+
+			return value
+		}
+	}
+
+	return ""
+}
+
 func runInspect(ctx context.Context) error {
 	proxyInfo := getInfo(ctx)
 
@@ -172,10 +210,10 @@ func runInspect(ctx context.Context) error {
 			proxyInfo.BearerToken, _ = mcpConfig["bearer-token"].(string)
 		}
 		if proxyInfo.User == "" {
-			proxyInfo.User, _ = mcpConfig["user"].(string)
+			proxyInfo.User = entryArg(mcpConfig, "--user")
 		}
 		if proxyInfo.Password == "" {
-			proxyInfo.Password, _ = mcpConfig["password"].(string)
+			proxyInfo.Password = entryArg(mcpConfig, "--password")
 		}
 	} else if len(configPaths) > 1 {
 		return fmt.Errorf("multiple MCP client configuration files specified. Please specify at most one")

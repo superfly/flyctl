@@ -8,7 +8,9 @@ import (
 	"io"
 	"net/http"
 
+	"github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/config"
+	"github.com/superfly/flyctl/internal/uiex/mpg"
 )
 
 func (c *Client) ListManagedClusters(ctx context.Context, orgSlug string, deleted bool) (ListManagedClustersResponse, error) {
@@ -141,38 +143,35 @@ func (c *Client) CreateUser(ctx context.Context, id string, input CreateUserInpu
 	req.Header.Add("Authorization", "Bearer "+cfg.Tokens.GraphQL())
 	req.Header.Add("Content-Type", "application/json")
 
-	res, err := c.HTTPClient().Do(req)
+	res, err := c.HTTPClient().Do(req.WithContext(fly.WithoutHTTPRetries(ctx)))
 	if err != nil {
-		return response, err
+		return response, mpg.TransportCreateUserError(id, err)
 	}
 	defer res.Body.Close()
 
+	body, err := io.ReadAll(io.LimitReader(res.Body, mpg.MaxResponseBody))
+	if err != nil {
+		return response, mpg.ReadCreateUserError(id, res.StatusCode, err)
+	}
+
 	switch res.StatusCode {
-	case http.StatusCreated:
-		if err = json.NewDecoder(res.Body).Decode(&response); err != nil {
-			return response, fmt.Errorf("failed to decode response, please try again: %w", err)
+	case http.StatusOK, http.StatusCreated:
+		if err = json.Unmarshal(body, &response); err != nil {
+			return response, fmt.Errorf("could not decode the API response for cluster %s (status %d): %w%s", id, res.StatusCode, err, mpg.UserMayExistHint(id))
 		}
 
 		if !response.Ok {
 			if response.Errors.Detail != "" {
-				return response, fmt.Errorf("Failed to create user with error: %s", response.Errors.Detail)
-			} else {
-				return response, fmt.Errorf("Something went wrong creating user. Please try again")
+				return response, fmt.Errorf("cluster %s did not create the user: %s", id, response.Errors.Detail)
 			}
+
+			return response, fmt.Errorf("cluster %s did not create the user and gave no reason", id)
 		}
 
 		return response, nil
 
 	default:
-		if err = json.NewDecoder(res.Body).Decode(&response); err != nil {
-			return response, fmt.Errorf("failed to decode response, please try again: %w", err)
-		}
-
-		if response.Errors.Detail != "" {
-			return response, fmt.Errorf("Failed to create user with error: %s", response.Errors.Detail)
-		}
-
-		return response, fmt.Errorf("Failed to create user with error: %s", response.Errors.Detail)
+		return response, mpg.CreateUserError(id, res.StatusCode, body)
 	}
 }
 
@@ -194,21 +193,27 @@ func (c *Client) CreateUserWithRole(ctx context.Context, id string, input Create
 	req.Header.Add("Authorization", "Bearer "+cfg.Tokens.GraphQL())
 	req.Header.Add("Content-Type", "application/json")
 
-	res, err := c.HTTPClient().Do(req)
+	res, err := c.HTTPClient().Do(req.WithContext(fly.WithoutHTTPRetries(ctx)))
 	if err != nil {
-		return response, err
+		return response, mpg.TransportCreateUserError(id, err)
 	}
 	defer res.Body.Close()
 
-	body, err := io.ReadAll(res.Body)
+	body, err := io.ReadAll(io.LimitReader(res.Body, mpg.MaxResponseBody))
 	if err != nil {
-		return response, fmt.Errorf("failed to read response body: %w", err)
+		return response, mpg.ReadCreateUserError(id, res.StatusCode, err)
 	}
 
 	switch res.StatusCode {
 	case http.StatusOK, http.StatusCreated:
 		if err = json.Unmarshal(body, &response); err != nil {
-			return response, fmt.Errorf("failed to decode response: %w", err)
+			return response, fmt.Errorf("could not decode the API response for cluster %s (status %d): %w%s", id, res.StatusCode, err, mpg.UserMayExistHint(id))
+		}
+		// The API (ui-ex PostgresController.create_user) always sends
+		// {"data": {"name", "role"}} on success, so a 2xx without a name is an
+		// error body from somewhere else, such as a proxy.
+		if response.Data.Name == "" {
+			return response, mpg.NoUserError(id, res.StatusCode, body)
 		}
 
 		return response, nil
@@ -217,7 +222,7 @@ func (c *Client) CreateUserWithRole(ctx context.Context, id string, input Create
 	case http.StatusForbidden:
 		return response, fmt.Errorf("access denied: you don't have permission to create users for cluster %s", id)
 	default:
-		return response, fmt.Errorf("failed to create user (status %d): %s", res.StatusCode, string(body))
+		return response, mpg.CreateUserError(id, res.StatusCode, body)
 	}
 }
 

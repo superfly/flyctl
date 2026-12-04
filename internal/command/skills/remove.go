@@ -26,6 +26,7 @@ skills were installed into are touched unless --agent is given.`
 	cmd.Aliases = []string{"rm", "uninstall"}
 
 	flag.Add(cmd,
+		flag.YesNoop(),
 		flag.StringSlice{
 			Name:        "agent",
 			Description: AgentFlagDescription(),

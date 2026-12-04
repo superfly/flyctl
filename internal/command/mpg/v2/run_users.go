@@ -6,12 +6,15 @@ import (
 	"fmt"
 	stdio "io"
 
+	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/render"
+	"github.com/superfly/flyctl/internal/tracing"
+	uiexmpg "github.com/superfly/flyctl/internal/uiex/mpg"
 	mpgv2 "github.com/superfly/flyctl/internal/uiex/mpg/v2"
 	"github.com/superfly/flyctl/iostreams"
 )
@@ -131,6 +134,9 @@ func RunUsersCreate(ctx context.Context, clusterID string) error {
 		Role:     role,
 	}
 
+	// Creating a user isn't idempotent: if a retry follows a 502 or 503 that
+	// came after the user was created, it fails with "already exists".
+	ctx = fly.WithoutHTTPRetries(ctx)
 	response, err := flapsClient.CreateManagedPostgresUser(ctx, clusterID, input)
 	if errors.Is(err, flaps.ErrFlapsNotFound) {
 		legacyResponse, legacyErr := mpgv2.ClientFromContext(ctx).CreateUserWithRole(ctx, clusterID, mpgv2.CreateUserWithRoleInput(input))
@@ -142,7 +148,14 @@ func RunUsersCreate(ctx context.Context, clusterID string) error {
 			Role:     flaps.ManagedPostgresUserRole(legacyResponse.Data.Role),
 		}
 	} else if err != nil {
-		return fmt.Errorf("failed to create user: %w", err)
+		return fmt.Errorf("failed to create user: %w", uiexmpg.PublicCreateUserError(clusterID, err))
+	}
+
+	// The public API always names the user on success (see
+	// createUserPublicFirst), so an empty username is an error body sent
+	// with a 2xx, which flaps decodes into an empty user.
+	if response.Username == "" {
+		return fmt.Errorf("failed to create user: %w", uiexmpg.NoUserError(clusterID, 0, nil))
 	}
 
 	fmt.Fprintf(out, "User created successfully!\n")
@@ -360,8 +373,10 @@ func RunUsersRotatePassword(ctx context.Context, clusterID string) error {
 		fmt.Fprintf(out, "Rotating password for user %s in cluster %s...\n", username, clusterID)
 	}
 
-	creds, err := flapsClient.RotateManagedPostgresUserPassword(ctx, clusterID, username, flaps.RotateManagedPostgresUserPasswordRequest{
-		KillSessions: killSessions,
+	creds, err := tracing.WorkflowStep(ctx, "rotate_password", func(ctx context.Context) (flaps.ManagedPostgresUserCredentials, error) {
+		return flapsClient.RotateManagedPostgresUserPassword(ctx, clusterID, username, flaps.RotateManagedPostgresUserPasswordRequest{
+			KillSessions: killSessions,
+		})
 	})
 	if err != nil {
 		var flapsErr *flaps.FlapsError

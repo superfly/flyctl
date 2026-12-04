@@ -85,3 +85,22 @@ func TestCollectKeepsNonFailureMethodsOnParent(t *testing.T) {
 	require.Equal(t, t.Name(), view.t.Name())
 	require.NotEmpty(t, view.t.TempDir())
 }
+
+func TestCollectFlyBestEffortReportsTimeout(t *testing.T) {
+	f := newLocalEnv(t, "sleep")
+
+	res := f.FlyBestEffort(10*time.Millisecond, "30")
+
+	require.Equal(t, -1, res.ExitCode())
+	require.Contains(t, res.StdErrString(), "command exceeded its deadline")
+	require.False(t, t.Failed(), "a bounded timeout must be returned to the retry loop")
+}
+
+func TestCollectFlyBestEffortPreservesCommandFailure(t *testing.T) {
+	f := newLocalEnv(t, "false")
+
+	res := f.FlyBestEffort(time.Second, "anything")
+
+	require.NotZero(t, res.ExitCode(), "a real command failure must remain visible to the caller")
+	require.NotContains(t, res.StdErrString(), "command exceeded its deadline")
+}

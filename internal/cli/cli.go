@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"html/template"
 	"os"
+	"regexp"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -17,12 +18,15 @@ import (
 	"github.com/kr/text"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
+	clientsignals "github.com/superfly/client-signals/go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/env"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flag/flagnames"
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/metrics"
+	"github.com/superfly/flyctl/internal/prompt"
+	"github.com/superfly/flyctl/internal/sentry"
 	"github.com/superfly/flyctl/internal/task"
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/term"
@@ -43,6 +47,10 @@ import (
 // exit code the application should exit with.
 func Run(ctx context.Context, io *iostreams.IOStreams, args ...string) int {
 	setNeverPromptFromEnv(io)
+	tagsFor := runTagsFor(io)
+	sentry.SetRunTags(func() map[string]string {
+		return tagsFor(clientsignals.DetectOnce())
+	})
 	ctx = iostreams.NewContext(ctx, io)
 
 	err := logger.InitLogFile()
@@ -96,19 +104,26 @@ func Run(ctx context.Context, io *iostreams.IOStreams, args ...string) int {
 
 	cmd, err = root.ExecuteContextC(ctx, cmd)
 
+	var exitCodeErr *flyerr.ExitCodeError
+	relayedExit := errors.As(err, &exitCodeErr)
+
 	if cmd != nil {
-		metrics.RecordCommandFinish(cmd, err != nil)
+		metrics.RecordCommandFinish(cmd, commandOutcome(err))
 	}
 
 	// shutdown background tasks, giving up to 5s for them to finish
 	task.FromContext(ctx).ShutdownWithTimeout(5 * time.Second)
 
 	var childExit *tracecmd.ExitError
+
 	switch {
 	case errors.As(err, &childExit):
 		return childExit.Code
 	case err == nil:
 		return 0
+	case relayedExit:
+		// The command has already written its own output.
+		return exitCodeErr.Code
 	case errors.Is(err, context.Canceled), errors.Is(err, terminal.InterruptErr):
 		return 127
 	case errors.Is(err, context.DeadlineExceeded):
@@ -126,20 +141,28 @@ func Run(ctx context.Context, io *iostreams.IOStreams, args ...string) int {
 
 		_, _, e := cmd.Find(args)
 		if e != nil {
-			fmt.Printf("Run '%v --help' for usage.\n", cmd.CommandPath())
-			fmt.Println()
+			fmt.Fprintf(io.ErrOut, "Run '%v --help' for usage.\n\n", cmd.CommandPath())
 		}
 
 		return 1
 	}
 }
 
-// setNeverPromptFromEnv turns prompts off when FLY_NO_PROMPT is truthy, for
-// callers such as coding agents that run flyctl under a pseudo-terminal that
-// nobody answers.
-func setNeverPromptFromEnv(io *iostreams.IOStreams) {
-	if env.IsTruthy("FLY_NO_PROMPT") {
-		io.SetNeverPrompt(true)
+// commandOutcome says how a command ended for its stats. A command that
+// relays another process's exit status worked, whatever that status was.
+func commandOutcome(err error) metrics.Outcome {
+	var exitCodeErr *flyerr.ExitCodeError
+	var childExit *tracecmd.ExitError
+
+	switch {
+	case err == nil:
+		return metrics.OutcomeOK
+	case errors.As(err, &exitCodeErr), errors.As(err, &childExit):
+		return metrics.OutcomeRelayedExit
+	case errors.Is(err, context.Canceled), errors.Is(err, terminal.InterruptErr):
+		return metrics.OutcomeInterrupted
+	default:
+		return metrics.OutcomeError
 	}
 }
 
@@ -194,6 +217,20 @@ func printError(io *iostreams.IOStreams, cs *iostreams.ColorScheme, cmd *cobra.C
 		fmt.Fprintln(io.ErrOut)
 	}
 
+	if suggestion := nonInteractiveSuggestion(cmd, err); suggestion != "" {
+		fmt.Fprintln(io.ErrOut, suggestion)
+		fmt.Fprintln(io.ErrOut)
+	}
+
+	// nonInteractiveSuggestion already explains the agent case, and an error
+	// with its own suggestion explains itself: its generic "pass a flag or
+	// --yes" advice wouldn't fit. fly status --watch names the agent marker
+	// and FLY_NO_PROMPT=0 in its suggestion.
+	if note := agentPromptNote(); note != "" && isPromptError(err) && nonInteractiveSuggestion(cmd, err) == "" && flyerr.GetErrorSuggestion(err) == "" {
+		fmt.Fprintln(io.ErrOut, wrapKeepingCode(note, 80))
+		fmt.Fprintln(io.ErrOut)
+	}
+
 	if docURL := flyerr.GetErrorDocUrl(err); docURL != "" {
 		fmt.Fprintln(io.ErrOut, "View more information at ", docURL)
 		fmt.Fprintln(io.ErrOut)
@@ -204,6 +241,55 @@ func printError(io *iostreams.IOStreams, cs *iostreams.ColorScheme, cmd *cobra.C
 			fmt.Fprintf(io.ErrOut, "Stacktrace:\n%s\n", debug.Stack())
 		}
 	}
+}
+
+// nonInteractiveSuggestion says what to do when a command stopped at a prompt
+// it couldn't show, because there's no terminal or FLY_NO_PROMPT is set. The
+// error alone ("prompt: non interactive") doesn't tell a script or coding
+// agent which flag to pass instead.
+func nonInteractiveSuggestion(cmd *cobra.Command, err error) string {
+	// A prompt.NonInteractiveError already says what to pass.
+	var explained prompt.NonInteractiveError
+	if !prompt.IsNonInteractive(err) || errors.As(err, &explained) || flyerr.GetErrorSuggestion(err) != "" {
+		return ""
+	}
+
+	help := "--help"
+	if cmd != nil {
+		help = cmd.CommandPath() + " --help"
+	}
+
+	msg := fmt.Sprintf("This command needed an answer to a prompt, but %s. "+
+		"Pass the value as an argument or flag instead (see `%s`). Most confirmations can be skipped with `--yes`.", promptsOffReason(), help)
+	if optOut := agentPromptOptOut(); optOut != "" {
+		msg += " " + optOut
+	}
+
+	return wrapKeepingCode(msg, 80)
+}
+
+// notInteractivePhrases are how commands that check for a terminal themselves,
+// rather than through internal/prompt, say they needed one.
+var notInteractivePhrases = []string{
+	"when not running interactively",
+	"for non-interactive sessions",
+}
+
+// isPromptError reports whether err came from a prompt that couldn't be shown,
+// or from a command that needed a terminal.
+func isPromptError(err error) bool {
+	if prompt.IsNonInteractive(err) {
+		return true
+	}
+
+	msg := err.Error()
+	for _, phrase := range notInteractivePhrases {
+		if strings.Contains(msg, phrase) {
+			return true
+		}
+	}
+
+	return false
 }
 
 func printGHAErrorAnnotation(cmd *cobra.Command, err error) {
@@ -235,9 +321,108 @@ func wrapFlagUsages(cmd *pflag.FlagSet) string {
 }
 
 func wrapText(s string) string {
-	width := helpWidth()
+	return wrapParagraphs(heredoc.Doc(s), helpWidth()-1)
+}
 
-	return strings.TrimSpace(text.Wrap(heredoc.Doc(s), width-1))
+// wrapParagraphs reflows each blank-line-separated paragraph of s to width,
+// keeping the blank lines between them. A paragraph with a line that is
+// indented or starts like a list item is laid out line by line instead:
+// list items longer than width wrap with a hanging indent under the item
+// text, other indented lines (code, commands, tables) are never wrapped so
+// they stay copyable, and other lines wrap normally.
+func wrapParagraphs(s string, width int) string {
+	var out []string
+	for _, para := range paragraphBreak.Split(strings.TrimSpace(s), -1) {
+		para = strings.Trim(para, "\n")
+		if para == "" {
+			continue
+		}
+
+		lines := strings.Split(para, "\n")
+		if !isLineBased(lines) {
+			out = append(out, wrapKeepingCode(para, width))
+			continue
+		}
+
+		for i, line := range lines {
+			lines[i] = wrapLine(line, width)
+		}
+		out = append(out, strings.Join(lines, "\n"))
+	}
+
+	return strings.Join(out, "\n\n")
+}
+
+// wrapLine lays out one line of a line-based paragraph.
+func wrapLine(line string, width int) string {
+	if len(line) <= width {
+		return line
+	}
+
+	if marker := listItem.FindString(line); marker != "" {
+		hang := strings.Repeat(" ", len(marker))
+		body := wrapKeepingCode(line[len(marker):], width-len(marker))
+
+		return marker + strings.ReplaceAll(body, "\n", "\n"+hang)
+	}
+
+	if isIndented(line) {
+		return line
+	}
+
+	return wrapKeepingCode(line, width)
+}
+
+// codeSpace stands in for a space inside a `code span` while wrapping, so the
+// span is never split across lines and stays copyable. It is one byte, like a
+// space, because text.Wrap measures lines in bytes.
+const codeSpace = "\x1f"
+
+// wrapKeepingCode wraps s like text.Wrap, but keeps each `code span` on one
+// line.
+//
+// If s has an odd number of backticks, it is wrapped plainly instead, so a
+// missing closing backtick can't stop the rest of the paragraph wrapping.
+func wrapKeepingCode(s string, width int) string {
+	s = strings.ReplaceAll(s, "\n", " ")
+	if strings.Count(s, "`")%2 != 0 {
+		return text.Wrap(s, width)
+	}
+
+	var b strings.Builder
+	inCode := false
+	for _, r := range s {
+		switch {
+		case r == '`':
+			inCode = !inCode
+		case r == ' ' && inCode:
+			b.WriteString(codeSpace)
+
+			continue
+		}
+		b.WriteRune(r)
+	}
+
+	return strings.ReplaceAll(text.Wrap(b.String(), width), codeSpace, " ")
+}
+
+var (
+	paragraphBreak = regexp.MustCompile(`\n[ \t]*\n`)
+	listItem       = regexp.MustCompile(`^[ \t]*(?:[-*•]|\d+[.)])[ \t]+`)
+)
+
+func isIndented(line string) bool {
+	return strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t")
+}
+
+func isLineBased(lines []string) bool {
+	for _, line := range lines {
+		if isIndented(line) || listItem.MatchString(line) {
+			return true
+		}
+	}
+
+	return false
 }
 
 func helpWidth() int {

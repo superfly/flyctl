@@ -7,20 +7,34 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os/user"
+	"sync"
 
 	"golang.org/x/sys/windows"
 )
 
-// Use UNIX sockets since 10.0.17063
-// https://devblogs.microsoft.com/commandline/af_unix-comes-to-windows/
+// UseUnixSockets reports whether the installed Winsock provider supports AF_UNIX.
 func UseUnixSockets() bool {
-	maj, _, patch := windows.RtlGetNtVersionNumbers()
-	if maj > 10 || maj == 10 && patch >= 17063 {
-		return true
+	return supportsUnixSockets()
+}
+
+var supportsUnixSockets = sync.OnceValue(func() bool {
+	major, _, build := windows.RtlGetNtVersionNumbers()
+	if major < 10 || major == 10 && build < 17063 {
+		return false
 	}
 
-	return false
-}
+	var data windows.WSAData
+	if err := windows.WSAStartup(0x202, &data); err != nil {
+		return true // Let the normal socket operation report initialization errors.
+	}
+	defer windows.WSACleanup()
+	sock, err := windows.WSASocket(windows.AF_UNIX, windows.SOCK_STREAM, 0, nil, 0, windows.WSA_FLAG_NO_HANDLE_INHERIT)
+	if err == nil {
+		windows.Closesocket(sock)
+	}
+
+	return err != windows.WSAEAFNOSUPPORT && err != windows.WSAEINVAL
+})
 
 func PipeName() (string, error) {
 	user, err := user.Current()

@@ -20,6 +20,7 @@ import (
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/filemu"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/sentry"
 	"github.com/superfly/flyctl/internal/state"
 	"github.com/superfly/flyctl/wg"
 )
@@ -27,7 +28,14 @@ import (
 func newRun() (cmd *cobra.Command) {
 	const (
 		short = "Run the Fly agent in the foreground"
-		long  = short + "\n"
+		long  = `Run the Fly agent in the current process instead of in the background,
+logging to stdout until you stop it. Use it to watch the agent's log while
+debugging WireGuard connections. Fails if another agent is already running;
+stop it first with ` + "`fly agent stop`" + `. Requires you to be logged in.
+
+flyctl starts the background agent by running this command with a log file
+path as the argument; you don't normally pass one yourself.
+`
 	)
 
 	// Don't use RequireSession preparer. It does its own token monitoring and
@@ -42,6 +50,11 @@ func newRun() (cmd *cobra.Command) {
 }
 
 func run(ctx context.Context) error {
+	// The background agent outlives the command that started it and serves
+	// later commands from anyone, so the agent, CI and prompt state of the
+	// command that started it would mislabel its errors.
+	sentry.SetRunTags(daemonRunTags)
+
 	logPath := flag.FirstArg(ctx)
 	logger, closeLogger, err := setupLogger(logPath)
 	if err != nil {
@@ -172,4 +185,9 @@ func lock(ctx context.Context, logger *log.Logger) (unlock filemu.UnlockFunc, er
 	}
 
 	return
+}
+
+// daemonRunTags are the Sentry run tags for the agent; see run.
+func daemonRunTags() map[string]string {
+	return map[string]string{"operator": "daemon"}
 }

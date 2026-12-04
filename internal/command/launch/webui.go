@@ -25,10 +25,13 @@ import (
 
 // EditInWebUi launches a web-based editor for the app plan
 func (state *launchState) EditInWebUi(ctx context.Context) error {
+	ctx, closeSession := fly.WithCLISessionClient(ctx)
+	defer closeSession()
+
 	ctx, span := tracing.GetTracer().Start(ctx, "state.edit_in_web_ui")
 	defer span.End()
 
-	session, err := fly.StartCLISession(fmt.Sprintf("%s: %s", state2.Hostname(ctx), state.Plan.AppName), map[string]any{
+	session, err := fly.StartCLISessionContext(ctx, fmt.Sprintf("%s: %s", state2.Hostname(ctx), state.Plan.AppName), map[string]any{
 		"target":   "launch",
 		"metadata": state.Plan,
 	})
@@ -87,6 +90,9 @@ func (state *launchState) EditInWebUi(ctx context.Context) error {
 	state.Plan.ScannerFamily = oldPlan.ScannerFamily
 	if state.PlanSource != nil && state.Plan.AppName != oldPlan.AppName {
 		state.PlanSource.appNameSource = "specified in the web UI"
+	}
+	if state.Plan.OrgSlug != oldPlan.OrgSlug {
+		state.ensureOrgToken(ctx)
 	}
 
 	// Handle database plan from form data

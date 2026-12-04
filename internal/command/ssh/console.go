@@ -3,10 +3,13 @@ package ssh
 import (
 	"context"
 	"fmt"
+	"net/netip"
 	"os"
 	"runtime"
 	"slices"
+	"strings"
 	"time"
+	"unicode"
 
 	surveyterminal "github.com/AlecAivazis/survey/v2/terminal"
 	"github.com/docker/docker/pkg/ioutils"
@@ -21,6 +24,7 @@ import (
 	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/sentry"
@@ -30,6 +34,7 @@ import (
 	"github.com/superfly/flyctl/ip"
 	"github.com/superfly/flyctl/ssh"
 	"github.com/superfly/flyctl/terminal"
+	gossh "golang.org/x/crypto/ssh"
 )
 
 func stdArgsSSH(cmd *cobra.Command) {
@@ -76,6 +81,7 @@ func stdArgsSSH(cmd *cobra.Command) {
 		flag.Bool{
 			Name:        "pty",
 			Description: "Allocate a pseudo-terminal (default: on when no command is provided)",
+			Aliases:     []string{"tty"},
 		},
 		flag.String{
 			Name:        "user",
@@ -91,7 +97,9 @@ func quiet(ctx context.Context) bool {
 	return flag.GetBool(ctx, "quiet")
 }
 
-func lookupAddressAndContainer(ctx context.Context, cli *agent.Client, dialer agent.Dialer, app *flaps.App, console bool) (addr string, container string, err error) {
+func lookupAddressAndContainer(ctx context.Context, cli interface {
+	WaitForDNS(context.Context, agent.Dialer, string, string, string) error
+}, dialer agent.Dialer, app *flaps.App, console bool) (addr string, container string, err error) {
 	selectedMachine, err := selectMachine(ctx, app)
 	if err != nil {
 		return "", "", err
@@ -116,7 +124,7 @@ func lookupAddressAndContainer(ctx context.Context, cli *agent.Client, dialer ag
 
 	// wait for the addr to be resolved in dns unless it's an ip address
 	if !ip.IsV6(addr) {
-		if err := cli.WaitForDNS(ctx, dialer, app.Organization.Slug, addr, ""); err != nil {
+		if err := cli.WaitForDNS(ctx, dialer, app.Organization.Slug, addr, flapsutil.NetworkName(app)); err != nil {
 			captureError(ctx, err, app)
 
 			return "", "", tracing.WithWorkflowErrorCode(errors.Wrapf(err, "host unavailable at %s", addr), tracing.WorkflowErrorSSHDNS)
@@ -128,18 +136,49 @@ func lookupAddressAndContainer(ctx context.Context, cli *agent.Client, dialer ag
 
 func newConsole() *cobra.Command {
 	const (
-		long  = `Connect to a running instance of the current app.`
-		short = long
+		short = `Open a shell or run a command on a Machine over SSH`
+		long  = `Open an interactive shell on one of the app's started Machines, or run a
+single command with ` + "`--command`" + `. A shell gets a pseudo-terminal, also when
+the command is just sh or bash; any other command does not unless you pass
+` + "`--pty`" + `. You connect as root unless you set ` + "`--user`" + `. With
+` + "`--command`" + `, fly exits with the command's exit status.
+
+By default the first started Machine is used (filtered by ` + "`--region`" + `
+or ` + "`--process-group`" + ` if set). Pick one with ` + "`--machine`" + `, or choose
+from a list with ` + "`--select`" + `. On a Machine with several containers,
+the first is used unless you pass ` + "`--container`" + ` or ` + "`--select`" + `.
+To connect to another address, pass it as the argument or with
+` + "`--address`" + `. A started Machine is still selected first, so the app
+needs one, and the container comes from that Machine.`
 		usage = "console"
 	)
 
-	cmd := command.New(usage, short, long, runConsole, command.RequireSession, command.RequireAppName)
+	cmd := command.New(usage, short, long, runConsole, command.RequireFlapsSession, command.RequireAppName)
 
-	cmd.Args = cobra.MaximumNArgs(1)
+	cmd.Args = consoleArgs
 
 	stdArgsSSH(cmd)
 
 	return cmd
+}
+
+func consoleArgs(cmd *cobra.Command, args []string) error {
+	if len(args) == 0 || !cmd.Flags().Changed("command") {
+		return cobra.MaximumNArgs(1)(cmd, args)
+	}
+
+	if len(args) == 1 {
+		address := args[0]
+		// A bare word can be the positional hostname, even after -C.
+		if !strings.ContainsAny(address, "\"'();:") && strings.IndexFunc(address, unicode.IsSpace) < 0 {
+			return nil
+		}
+		if _, err := netip.ParseAddr(address); err == nil {
+			return nil
+		}
+	}
+
+	return errors.New("unexpected positional argument with --command: the shell may have split the remote command; pass the entire -C value as one quoted argument")
 }
 
 // SessionTarget selects where a session runs on the remote machine.
@@ -227,16 +266,35 @@ func runConsole(ctx context.Context) error {
 	if err := Console(ctx, sshc, cmd, allocPTY, target); err != nil {
 		captureError(ctx, err, app)
 
-		return err
+		return relayRemoteExit(err)
 	}
 
 	return nil
 }
 
+// relayRemoteExit turns a remote command's non-zero exit status into flyctl's
+// own exit status, the way ssh does. The command has already written its own
+// output, so there is nothing to add, and scripts and coding agents get the
+// status the command exited with instead of a 1 and an "Error:" line.
+// Anything else, such as a dropped connection, stays an error.
+func relayRemoteExit(err error) error {
+	var exitErr *gossh.ExitError
+	if !errors.As(err, &exitErr) {
+		return err
+	}
+
+	code := exitErr.ExitStatus()
+	if code <= 0 || code > 255 {
+		code = 255
+	}
+
+	return &flyerr.ExitCodeError{Code: code}
+}
+
 func Console(ctx context.Context, sshClient *ssh.Client, cmd string, allocPTY bool, target SessionTarget) (err error) {
 	ctx, finishSession := tracing.StartWorkflowPhase(ctx, "open_session")
 	defer func() { finishSession(err) }()
-	cleanup, setupErr := setupConsole()
+	cleanup, setupErr := setupConsole(allocPTY)
 	if cleanup != nil {
 		defer cleanup()
 	}
@@ -297,15 +355,53 @@ func findRequestedMachine(ctx context.Context, appName, machineID string, machin
 	return nil, tracing.WithWorkflowErrorCode(fmt.Errorf("machine %s was not found in app %s", machineID, appName), code)
 }
 
-func selectMachine(ctx context.Context, app *flaps.App) (machine *fly.Machine, err error) {
-	out := iostreams.FromContext(ctx).Out
-	flapsClient := flapsutil.ClientFromContext(ctx)
-
-	machines, err := flapsClient.ListActive(ctx, app.Name)
+func selectMachine(ctx context.Context, app *flaps.App) (*fly.Machine, error) {
+	client := flapsutil.ClientFromContext(ctx)
+	machines, listErr := client.ListActive(ctx, app.Name)
+	if listErr == nil {
+		return selectListedMachine(ctx, app, machines)
+	}
+	// Flaps exposes different rate-limit messages for local and multi-region lists.
+	// The interactive picker needs role checks, which summary rows omit.
+	var apiErr *flaps.FlapsError
+	if flag.GetBool(ctx, "select") || !errors.As(listErr, &apiErr) || apiErr.ResponseStatusCode != 429 ||
+		(apiErr.Error() != "rate limited" && apiErr.Error() != "resource_exhausted: rate limit exceeded") {
+		return nil, tracing.WithWorkflowErrorCode(listErr, tracing.WorkflowErrorSSHMachineList)
+	}
+	machines, err := client.List(ctx, app.Name, "summary=true")
 	if err != nil {
 		return nil, tracing.WithWorkflowErrorCode(err, tracing.WorkflowErrorSSHMachineList)
 	}
+	machines = lo.Filter(machines, func(m *fly.Machine, _ int) bool {
+		return m != nil && m.GetConfig() != nil && m.IsActive() && !m.IsReleaseCommandMachine() && !m.IsFlyAppsConsole()
+	})
+	selectedMachine, err := selectListedMachine(ctx, app, machines)
+	if err != nil {
+		// The app mismatch comes from a separate API lookup.
+		if tracing.WorkflowErrorCodeFor(err) == tracing.WorkflowErrorSSHMachineAppMismatch {
+			return nil, err
+		}
 
+		// A missing or stopped summary row cannot establish the live Machine state.
+		return nil, tracing.WithWorkflowErrorCode(listErr, tracing.WorkflowErrorSSHMachineList)
+	}
+	current, err := client.Get(ctx, app.Name, selectedMachine.ID)
+	if err != nil {
+		return nil, tracing.WithWorkflowErrorCode(err, tracing.WorkflowErrorSSHMachineLookup)
+	}
+	if current == nil || current.ID != selectedMachine.ID || selectedMachine.InstanceID == "" || current.InstanceID != selectedMachine.InstanceID ||
+		current.State != "started" || current.Region != selectedMachine.Region || current.Config == nil ||
+		current.ProcessGroup() != selectedMachine.ProcessGroup() || current.IsReleaseCommandMachine() || current.IsFlyAppsConsole() {
+		return nil, tracing.WithWorkflowErrorCode(fmt.Errorf("could not confirm the current state of machine %s", selectedMachine.ID), tracing.WorkflowErrorSSHMachineLookup)
+	}
+
+	return current, nil
+}
+
+func selectListedMachine(ctx context.Context, app *flaps.App, machines []*fly.Machine) (*fly.Machine, error) {
+	out := iostreams.FromContext(ctx).Out
+	flapsClient := flapsutil.ClientFromContext(ctx)
+	var err error
 	machineID := flag.GetString(ctx, "machine")
 	var selectedMachine *fly.Machine
 
@@ -387,6 +483,10 @@ func selectMachine(ctx context.Context, app *flaps.App) (machine *fly.Machine, e
 
 		if len(namesWithRegion) > 1 {
 			if err = prompt.Select(ctx, &selected, "Select VM:", "", namesWithRegion...); err != nil {
+				if prompt.IsNonInteractive(err) {
+					err = prompt.NonInteractiveError("--select needs a terminal to pick a machine: pass --machine <id> instead (fly machine list shows IDs)")
+				}
+
 				return nil, fmt.Errorf("selecting VM: %w", workflowPromptError(err, tracing.WorkflowErrorSSHMachinePrompt))
 			}
 		} else if len(machines) == 1 {
@@ -494,6 +594,10 @@ func selectContainer(ctx context.Context, machine *fly.Machine) (container strin
 			if len(availableContainers) > 1 {
 				if flag.GetBool(ctx, "select") {
 					if err = prompt.Select(ctx, &selected, "Select container:", "", availableContainers...); err != nil {
+						if prompt.IsNonInteractive(err) {
+							err = prompt.NonInteractiveError(fmt.Sprintf("--select needs a terminal to pick a container: pass --container <name> instead (machine %s has %s)", machine.ID, strings.Join(availableContainers, ", ")))
+						}
+
 						return "", fmt.Errorf("selecting container: %w", workflowPromptError(err, tracing.WorkflowErrorSSHContainerPrompt))
 					}
 				} else {

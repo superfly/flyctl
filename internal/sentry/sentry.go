@@ -8,6 +8,8 @@ import (
 	"fmt"
 	"os"
 	"runtime/debug"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/getsentry/sentry-go"
@@ -50,6 +52,56 @@ func init() {
 	}
 
 	initError = sentry.Init(opts)
+
+	sentry.ConfigureScope(func(scope *sentry.Scope) {
+		scope.AddEventProcessor(applyRunTags)
+	})
+}
+
+// runTagsFn returns the tags for every event of this run; see SetRunTags.
+var runTagsFn atomic.Pointer[func() map[string]string]
+
+// SetRunTags sets the tags every event this process sends carries, for facts
+// about the whole run, such as which coding agent ran flyctl. fn runs at most
+// once, when the first event is captured (even one BeforeSend then drops), so
+// runs that capture nothing pay nothing for it. Each call replaces the
+// previous fn. A tag a capture sets itself wins, and empty values are left
+// out. If fn panics, events carry no run tags: a panic here would otherwise
+// repeat on every capture, including the one reporting a crash.
+func SetRunTags(fn func() map[string]string) {
+	once := sync.OnceValue(func() (tags map[string]string) {
+		defer func() {
+			if recover() != nil {
+				tags = nil
+			}
+		}()
+
+		return fn()
+	})
+	runTagsFn.Store(&once)
+}
+
+// applyRunTags is an event processor on the global scope. Captures clone the
+// current hub, and a clone keeps its scope's event processors.
+func applyRunTags(event *sentry.Event, _ *sentry.EventHint) *sentry.Event {
+	fn := runTagsFn.Load()
+	if fn == nil {
+		return event
+	}
+
+	for k, v := range (*fn)() {
+		if v == "" {
+			continue
+		}
+		if event.Tags == nil {
+			event.Tags = map[string]string{}
+		}
+		if _, ok := event.Tags[k]; !ok {
+			event.Tags[k] = v
+		}
+	}
+
+	return event
 }
 
 type CaptureOption func(scope *sentry.Scope)
@@ -109,9 +161,15 @@ func WithTag(key, value string) CaptureOption {
 
 func WithTraceID(ctx context.Context) CaptureOption {
 	return func(scope *sentry.Scope) {
-		currentSpan := trace.SpanFromContext(ctx)
-		if currentSpan.SpanContext().HasTraceID() {
-			scope.SetTag("trace_id", currentSpan.SpanContext().TraceID().String())
+		span := trace.SpanContextFromContext(ctx)
+		if span.HasTraceID() {
+			scope.SetTag("trace_id", span.TraceID().String())
+		}
+		if span.IsValid() {
+			scope.SetPropagationContext(sentry.PropagationContext{
+				TraceID: sentry.TraceID(span.TraceID()),
+				SpanID:  sentry.SpanID(span.SpanID()),
+			})
 		}
 	}
 }
@@ -141,12 +199,14 @@ func capture(err error, opts ...CaptureOption) {
 		return
 	}
 
-	sentry.WithScope(func(s *sentry.Scope) {
+	// A shared hub's scope stack can mix options from concurrent captures.
+	hub := sentry.CurrentHub().Clone()
+	hub.WithScope(func(s *sentry.Scope) {
 		for _, opt := range opts {
 			opt(s)
 		}
 
-		_ = sentry.CaptureException(err)
+		_ = hub.CaptureException(err)
 	})
 }
 
@@ -155,12 +215,13 @@ func CaptureMessage(msg string, opts ...CaptureOption) {
 		return
 	}
 
-	sentry.WithScope(func(s *sentry.Scope) {
+	hub := sentry.CurrentHub().Clone()
+	hub.WithScope(func(s *sentry.Scope) {
 		for _, opt := range opts {
 			opt(s)
 		}
 
-		_ = sentry.CaptureMessage(msg)
+		_ = hub.CaptureMessage(msg)
 	})
 }
 
@@ -174,6 +235,7 @@ func CaptureExceptionWithAppInfo(ctx context.Context, err error, featureName str
 		capture(
 			err,
 			WithTag("feature", featureName),
+			WithTraceID(ctx),
 		)
 
 		return
@@ -230,6 +292,7 @@ func CaptureExceptionWithFlapsAppInfo(ctx context.Context, err error, featureNam
 		capture(
 			err,
 			WithTag("feature", featureName),
+			WithTraceID(ctx),
 		)
 
 		return
