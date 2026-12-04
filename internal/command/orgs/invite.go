@@ -23,8 +23,8 @@ func newInvite() *cobra.Command {
 by email, and the user stays pending until they accept it.
 
 Pass the organization slug and the email address as arguments. If ` + "`FLY_ORG`" + `
-is set, it's used instead of the slug, but the email must still be the
-second argument. With neither, you pick from the organizations you
+is set, pass only the email; a slug that names a different organization is
+an error. With neither, you pick from the organizations you
 administer in a terminal, and with no email you're prompted for one; without
 a terminal, both the organization and the email are required.`
 		short = "Invite a user to an organization by email"
@@ -44,12 +44,7 @@ a terminal, both the organization and the email are required.`
 func runInvite(ctx context.Context) error {
 	client := flyutil.ClientFromContext(ctx)
 
-	org, err := OrgFromEnvVarOrFirstArgOrSelect(ctx, AdminOnly)
-	if err != nil {
-		return err
-	}
-
-	email, err := emailFromSecondArgOrPrompt(ctx)
+	org, email, err := orgAndEmailFromArgs(ctx, AdminOnly)
 	if err != nil {
 		return err
 	}
