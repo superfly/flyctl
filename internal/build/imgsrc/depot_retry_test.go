@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -155,10 +156,12 @@ func TestDepotBuildRetry(t *testing.T) {
 					if tc.cancelAfterFirst {
 						cancel()
 					}
+
 					return nil, ensureErr
 				}
 
 				created = append(created, id)
+
 				return &uiex.EnsureDepotBuilderResponse{BuildId: &id, BuildToken: new("test-token")}, nil
 			}})
 
@@ -205,6 +208,116 @@ func TestDepotBuildRetry(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Ensure a pending Depot acquisition stops reporting health before flyctl
+// finishes that build and requests a fresh one.
+func TestDepotPendingAcquisitionStopsHealthBeforeRetry(t *testing.T) {
+	const first, second = "pending-depot-build", "retry-depot-build"
+	const provisionTimeout = 2 * time.Second
+	digest := "sha256:" + strings.Repeat("a", 64)
+
+	pending, err := proto.Marshal(&cliv1.GetBuildKitConnectionResponse{
+		Connection: &cliv1.GetBuildKitConnectionResponse_Pending{
+			Pending: &cliv1.GetBuildKitConnectionResponse_PendingConnection{WaitMs: 30_000},
+		},
+	})
+	require.NoError(t, err)
+	active, err := proto.Marshal(serveDepotRetryWorker(t, &depotRetryWorker{digest: digest}))
+	require.NoError(t, err)
+
+	firstHealthStarted := make(chan struct{})
+	firstHealthStopped := make(chan struct{})
+	firstFinished := make(chan struct{})
+	var firstHealthCalls atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/proto")
+		body, err := io.ReadAll(r.Body)
+		if !assert.NoError(t, err) {
+			return
+		}
+
+		switch filepath.Base(r.URL.Path) {
+		case "GetBuildKitConnection":
+			req := &cliv1.GetBuildKitConnectionRequest{}
+			if !assert.NoError(t, proto.Unmarshal(body, req)) {
+				return
+			}
+			if req.GetBuildId() == first {
+				select {
+				case <-firstHealthStarted:
+					w.Write(pending)
+				case <-r.Context().Done():
+				}
+			} else if assert.Equal(t, second, req.GetBuildId()) {
+				w.Write(active)
+			}
+		case "ReportBuildHealth":
+			req := &cliv1.ReportBuildHealthRequest{}
+			if !assert.NoError(t, proto.Unmarshal(body, req)) {
+				return
+			}
+			if req.GetBuildId() == first && assert.EqualValues(t, 1, firstHealthCalls.Add(1)) {
+				close(firstHealthStarted)
+				select {
+				case <-r.Context().Done():
+					close(firstHealthStopped)
+				case <-t.Context().Done():
+				}
+			}
+		case "FinishBuild":
+			req := &cliv1.FinishBuildRequest{}
+			if !assert.NoError(t, proto.Unmarshal(body, req)) {
+				return
+			}
+			if req.GetBuildId() == first {
+				assert.Contains(t, req.GetError().GetError(), context.DeadlineExceeded.Error())
+				select {
+				case <-firstHealthStopped:
+					close(firstFinished)
+				case <-time.After(time.Second):
+					t.Error("first build was finished with a health report still running")
+				}
+			}
+		default:
+			t.Errorf("unexpected SDK path %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(api.Close)
+	t.Setenv("DEPOT_API_URL", api.URL)
+	t.Setenv("TMPDIR", t.TempDir())
+
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	streams, _, _, _ := iostreams.Test()
+	ctx = iostreams.NewContext(ctx, streams)
+	ctx = config.NewContext(ctx, &config.Config{Tokens: &tokens.Tokens{}})
+	attempts := 0
+	ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{EnsureDepotBuilderFunc: func(context.Context, uiex.EnsureDepotBuilderRequest) (*uiex.EnsureDepotBuilderResponse, error) {
+		attempts++
+		id := first
+		if attempts > 1 {
+			require.Equal(t, 2, attempts)
+			select {
+			case <-firstFinished:
+			default:
+				t.Fatal("retried before the first build's health reporting stopped and the build finished")
+			}
+			id = second
+		}
+
+		return &uiex.EnsureDepotBuilderResponse{BuildId: &id, BuildToken: new("test-token")}, nil
+	}})
+
+	dir := t.TempDir()
+	dockerfile := filepath.Join(dir, "Dockerfile")
+	require.NoError(t, os.WriteFile(dockerfile, []byte("FROM scratch\n"), 0o600))
+	image, err := depotBuild(ctx, streams, ImageOptions{WorkingDir: dir, DockerfilePath: dockerfile, Tag: "registry.example/app:deploy"}, dockerfile, newBuild(42, false), DepotBuilderScopeOrganization, provisionTimeout)
+	require.NoError(t, err)
+	require.Equal(t, digest, image.ID)
+	require.Equal(t, 2, attempts)
+	require.EqualValues(t, 1, firstHealthCalls.Load())
 }
 
 type depotRetryWorker struct {

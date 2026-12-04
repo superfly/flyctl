@@ -14,7 +14,6 @@ import (
 	"time"
 
 	depotbuild "github.com/depot/depot-go/build"
-	depotmachine "github.com/depot/depot-go/machine"
 	"github.com/moby/buildkit/client"
 	"github.com/moby/buildkit/session/secrets/secretsprovider"
 	"github.com/moby/buildkit/util/grpcerrors"
@@ -188,14 +187,14 @@ func depotBuildAttempt(ctx context.Context, streams *iostreams.IOStreams, opts I
 		tracing.RecordCancellation(provisionCtx, span)
 		return nil, true, buildErr
 	}
-	defer buildkit.Release()
+	defer buildkit.release()
 
-	recordDepotAcquisition(buildState.BuilderMeta, buildkit.ServerName)
+	recordDepotAcquisition(buildState.BuilderMeta, buildkit.machine.ServerName)
 
 	span.AddEvent("connecting to buildkit")
 	var buildkitClient *client.Client
 	var hostname string
-	buildkitClient, hostname, buildErr = connectDepotSDK(provisionCtx, buildkit, buildState.BuilderMeta)
+	buildkitClient, hostname, buildErr = connectDepotSDK(provisionCtx, buildkit.buildkitClient, buildState.BuilderMeta)
 	if buildErr != nil {
 		tracing.RecordCancellation(provisionCtx, span)
 		return nil, true, errors.Wrap(buildErr, "connecting to Depot builder")
@@ -246,7 +245,7 @@ func recordDepotAcquisition(meta *uiex.BuilderMeta, serverName string) {
 
 // initBuilder acquires a Depot machine using a new build record.
 // The caller must finish the build record even if acquiring the machine fails.
-func initBuilder(ctx, finishCtx context.Context, buildState *build, appName string, streams *iostreams.IOStreams, builderScope depotBuilderScope) (m *depotmachine.Machine, b *depotbuild.Build, retErr error) {
+func initBuilder(ctx, finishCtx context.Context, buildState *build, appName string, streams *iostreams.IOStreams, builderScope depotBuilderScope) (m *depotWorker, b *depotbuild.Build, retErr error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "init_depot_build")
 	buildState.BuilderMeta.DepotConnectionStage = "ensure_builder"
 
@@ -284,7 +283,7 @@ func initBuilder(ctx, finishCtx context.Context, buildState *build, appName stri
 	span.AddEvent("Acquiring Depot machine")
 	buildState.BuilderMeta.DepotConnectionStage = "acquire"
 
-	machine, err := depotmachine.Acquire(ctx, build.ID, build.Token, "amd64")
+	machine, err := acquireDepotWorker(ctx, build.ID, build.Token)
 
 	return machine, &build, err
 }
