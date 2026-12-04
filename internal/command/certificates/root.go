@@ -47,13 +47,15 @@ record options with ` + "`fly certs setup`" + `.`
 	return cmd
 }
 
+// certificatesPageSize is how many certificates `fly certs list` asks for per request.
+const certificatesPageSize = 50
+
 func newCertificatesList() *cobra.Command {
 	const (
 		short = "List certificates for an app"
 		long  = `List the certificates of the app from ` + "`--app`" + `, ` + "`FLY_APP`" + ` or fly.toml, with
-each hostname, its source (Fly-managed or custom) and its status. Only the
-first 50 certificates are shown. See one hostname in detail with
-` + "`fly certs check`" + `.`
+each hostname, its source (Fly-managed or custom) and its status. See one
+hostname in detail with ` + "`fly certs check`" + `.`
 	)
 	cmd := command.New("list", short, long, runCertificatesList,
 		command.RequireSession,
@@ -293,26 +295,32 @@ func runCertificatesList(ctx context.Context) error {
 	appName := appconfig.NameFromContext(ctx)
 	flapsClient := flapsutil.ClientFromContext(ctx)
 
-	resp, err := flapsClient.ListCertificates(ctx, appName, &flaps.ListCertificatesOpts{Limit: 50})
-	if err != nil {
-		return err
-	}
-
-	if err := printCertificates(ctx, resp.Certificates); err != nil {
-		return err
-	}
-
-	if resp.NextCursor != "" {
-		io := iostreams.FromContext(ctx)
-		out := io.Out
-		if config.FromContext(ctx).JSONOutput {
-			out = io.ErrOut // keep stdout valid JSON
+	// Follow the cursor so the list, and --json in particular, has every certificate.
+	certs := []fly.CertificateSummary{} // non-nil, so --json prints [] for an app with none
+	cursor := ""
+	for {
+		resp, err := flapsClient.ListCertificates(ctx, appName, &flaps.ListCertificatesOpts{
+			Limit:  certificatesPageSize,
+			Cursor: cursor,
+		})
+		if err != nil {
+			return err
 		}
-		fmt.Fprintf(out, "\nShowing %d of %d certificates. Use the Machines API to paginate through all results.\n",
-			len(resp.Certificates), resp.TotalCount)
+		if resp == nil {
+			break
+		}
+		certs = append(certs, resp.Certificates...)
+		if resp.NextCursor == "" {
+			break
+		}
+		// Stop rather than loop forever if the API stops making progress.
+		if resp.NextCursor == cursor || len(resp.Certificates) == 0 {
+			return fmt.Errorf("listing certificates for %s: the API stopped making progress at cursor %q", appName, resp.NextCursor)
+		}
+		cursor = resp.NextCursor
 	}
 
-	return nil
+	return printCertificates(ctx, certs)
 }
 
 func runCertificatesCheck(ctx context.Context) error {
