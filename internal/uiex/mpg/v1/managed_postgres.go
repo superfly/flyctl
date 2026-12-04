@@ -150,13 +150,13 @@ func (c *Client) CreateUser(ctx context.Context, id string, input CreateUserInpu
 
 	body, err := io.ReadAll(res.Body)
 	if err != nil {
-		return response, fmt.Errorf("failed to read create user response for cluster %s (status %d): %w", id, res.StatusCode, err)
+		return response, mpg.ReadCreateUserError(id, res.StatusCode, err)
 	}
 
 	switch res.StatusCode {
 	case http.StatusCreated:
 		if err = json.Unmarshal(body, &response); err != nil {
-			return response, fmt.Errorf("failed to decode create user response for cluster %s (status %d): %w", id, res.StatusCode, err)
+			return response, fmt.Errorf("could not decode the response from cluster %s (status %d): %w%s", id, res.StatusCode, err, mpg.UserMayExistHint(id))
 		}
 
 		if !response.Ok {
@@ -170,18 +170,7 @@ func (c *Client) CreateUser(ctx context.Context, id string, input CreateUserInpu
 		return response, nil
 
 	default:
-		// A body that isn't JSON (a proxy's HTML error page, say) is shown,
-		// shortened. A JSON body without a detail is not echoed, since it
-		// may carry credentials; the status text stands in for it.
-		if err = json.Unmarshal(body, &response); err != nil {
-			return response, mpg.CreateUserError(id, res.StatusCode, body)
-		}
-
-		if response.Errors.Detail != "" {
-			return response, fmt.Errorf("Failed to create user with error: %s", response.Errors.Detail)
-		}
-
-		return response, mpg.CreateUserError(id, res.StatusCode, nil)
+		return response, mpg.CreateUserError(id, res.StatusCode, body)
 	}
 }
 
@@ -211,13 +200,13 @@ func (c *Client) CreateUserWithRole(ctx context.Context, id string, input Create
 
 	body, err := io.ReadAll(res.Body)
 	if err != nil {
-		return response, fmt.Errorf("failed to read create user response for cluster %s (status %d): %w", id, res.StatusCode, err)
+		return response, mpg.ReadCreateUserError(id, res.StatusCode, err)
 	}
 
 	switch res.StatusCode {
 	case http.StatusOK, http.StatusCreated:
 		if err = json.Unmarshal(body, &response); err != nil {
-			return response, fmt.Errorf("failed to decode create user response for cluster %s (status %d): %w", id, res.StatusCode, err)
+			return response, fmt.Errorf("could not decode the response from cluster %s (status %d): %w%s", id, res.StatusCode, err, mpg.UserMayExistHint(id))
 		}
 
 		return response, nil

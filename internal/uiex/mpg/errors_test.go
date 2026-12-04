@@ -1,6 +1,8 @@
 package mpg
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"strings"
 	"testing"
@@ -31,4 +33,53 @@ func TestResponseSnippet(t *testing.T) {
 			t.Fatalf("snippet not truncated: len=%d", len(got))
 		}
 	})
+
+	t.Run("control characters and invalid UTF-8 are dropped", func(t *testing.T) {
+		got := ResponseSnippet(http.StatusBadGateway, []byte("\x1b[2Jbad\xff\xfegateway\x07"))
+		if got != "[2Jbadgateway" {
+			t.Fatalf("got %q", got)
+		}
+	})
+
+	t.Run("binary body still gives a snippet", func(t *testing.T) {
+		body := []byte(strings.Repeat("\x80", 1000) + "tail")
+		if got := ResponseSnippet(http.StatusBadGateway, body); got != "tail" {
+			t.Fatalf("got %q", got)
+		}
+	})
+}
+
+func TestCreateUserError(t *testing.T) {
+	hint := "; the user may have been created anyway, so run `fly mpg users list c-1` before retrying"
+	cases := []struct {
+		name   string
+		status int
+		body   string
+		want   string
+	}{
+		{"detail is shown", 422, `{"errors":{"detail":"bad name"}}`, "cluster c-1 returned status 422: bad name"},
+		{"JSON of another shape is not echoed", 500, `{"errors":["boom"],"connection_uri":"postgres://u:secret@h/db"}`, "cluster c-1 returned status 500: Internal Server Error" + hint},
+		{"5xx detail keeps the hint", 503, `{"errors":{"detail":"db timeout"}}`, "cluster c-1 returned status 503: db timeout" + hint},
+		{"HTML is shown", 502, "<h1>Bad Gateway</h1>", "cluster c-1 returned status 502: <h1>Bad Gateway</h1>" + hint},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := CreateUserError("c-1", tc.status, []byte(tc.body)).Error(); got != tc.want {
+				t.Errorf("got  %q\nwant %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestReadCreateUserError(t *testing.T) {
+	err := ReadCreateUserError("c-1", http.StatusCreated, context.Canceled)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("cause not wrapped: %v", err)
+	}
+	if !strings.Contains(err.Error(), "fly mpg users list c-1") {
+		t.Fatalf("2xx read error lacks the hint: %v", err)
+	}
+	if strings.Contains(ReadCreateUserError("c-1", http.StatusBadRequest, context.Canceled).Error(), "users list") {
+		t.Fatal("4xx read error should not suggest the user exists")
+	}
 }
