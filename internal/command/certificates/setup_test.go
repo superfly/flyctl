@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"os"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -259,4 +260,89 @@ func TestCertificatesSetupJSONBackwardCompatible(t *testing.T) {
 	for k, v := range want {
 		assert.JSONEq(t, string(v), string(got[k]), "key %q changed", k)
 	}
+}
+
+// The human output of `certs setup` for these cases is pinned to what it was
+// before dns_options existed (testdata/setup_human_output.json), so changes to
+// computeDNSOptions, which drives it, can't change user-visible text unnoticed.
+func goldenCases() map[string]struct {
+	host string
+	resp func() *fly.CertificateDetailResponse
+} {
+	return map[string]struct {
+		host string
+		resp func() *fly.CertificateDetailResponse
+	}{
+		"subdomain": {"www.example.com", setupResponse},
+		"apex":      {"example.com", setupResponse},
+		"cname_only": {"www.example.com", func() *fly.CertificateDetailResponse {
+			r := setupResponse()
+			r.DNSRequirements.A, r.DNSRequirements.AAAA = nil, nil
+			return r
+		}},
+		"wildcard_acme": {"*.example.com", func() *fly.CertificateDetailResponse {
+			r := setupResponse()
+			r.DNSRequirements.ACMEChallenge.Name = "_acme-challenge.example.com"
+			r.DNSRequirements.ACMEChallenge.Target = "example.com.fw3d.flydns.net"
+			r.DNSRequirements.Ownership.Name = "_fly-ownership.example.com"
+			r.DNSRequirements.Ownership.AppValue = "app-token"
+			return r
+		}},
+		"custom_wildcard_ownership": {"*.example.com", func() *fly.CertificateDetailResponse {
+			r := setupResponse()
+			r.Certificates = []fly.CertificateDetail{{Source: "custom", Status: "pending_ownership"}}
+			r.DNSRequirements.Ownership.Name = "_fly-ownership.example.com"
+			r.DNSRequirements.Ownership.AppValue = "app-token"
+			return r
+		}},
+		"ownership_without_value": {"www.example.com", func() *fly.CertificateDetailResponse {
+			r := setupResponse()
+			r.DNSRequirements.Ownership.Name = "_fly-ownership.www.example.com"
+			return r
+		}},
+		"subdomain_acme_and_ownership": {"www.example.com", func() *fly.CertificateDetailResponse {
+			r := setupResponse()
+			r.DNSRequirements.ACMEChallenge.Name = "_acme-challenge.www.example.com"
+			r.DNSRequirements.ACMEChallenge.Target = "www.example.com.fw3d.flydns.net"
+			r.DNSRequirements.Ownership.Name = "_fly-ownership.www.example.com"
+			r.DNSRequirements.Ownership.AppValue = "app-token"
+			return r
+		}},
+	}
+}
+
+func TestCertificatesSetupHumanOutputGolden(t *testing.T) {
+	raw, err := os.ReadFile("testdata/setup_human_output.json")
+	require.NoError(t, err)
+	var golden map[string]string
+	require.NoError(t, json.Unmarshal(raw, &golden))
+
+	cases := goldenCases()
+	require.Len(t, golden, len(cases))
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			resp := c.resp()
+			ctx, stdout, _ := setupContext(t, []string{c.host}, func(context.Context, string, string) (*fly.CertificateDetailResponse, error) {
+				return resp, nil
+			})
+			require.NoError(t, runCertificatesSetup(ctx))
+			assert.Equal(t, golden[name], stdout())
+		})
+	}
+}
+
+// Scripts iterate these lists, so they are arrays even when nothing applies.
+func TestCertificatesSetupJSONListsAlwaysPresent(t *testing.T) {
+	resp := &fly.CertificateDetailResponse{Hostname: "www.example.com"}
+	ctx, stdout, _ := setupContext(t, []string{"--json", "www.example.com"}, func(context.Context, string, string) (*fly.CertificateDetailResponse, error) {
+		return resp, nil
+	})
+	require.NoError(t, runCertificatesSetup(ctx))
+
+	var got struct {
+		DNSOptions map[string]json.RawMessage `json:"dns_options"`
+	}
+	require.NoError(t, json.Unmarshal([]byte(stdout()), &got))
+	assert.JSONEq(t, "[]", string(got.DNSOptions["routing_options"]))
+	assert.JSONEq(t, "[]", string(got.DNSOptions["additional_records"]))
 }

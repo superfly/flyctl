@@ -49,8 +49,22 @@ type AdditionalRecord struct {
 type DNSOptions struct {
 	Hostname          string             `json:"hostname"`
 	IsApex            bool               `json:"is_apex"`
-	RoutingOptions    []RoutingOption    `json:"routing_options,omitempty"`
-	AdditionalRecords []AdditionalRecord `json:"additional_records,omitempty"`
+	RoutingOptions    []RoutingOption    `json:"routing_options"`
+	AdditionalRecords []AdditionalRecord `json:"additional_records"`
+}
+
+// forJSON returns the options with every additional record that has no value
+// left out: the human output still explains such a requirement, but a script
+// must not be handed a record it can't create.
+func (o DNSOptions) forJSON() DNSOptions {
+	records := make([]AdditionalRecord, 0, len(o.AdditionalRecords))
+	for _, rec := range o.AdditionalRecords {
+		if rec.Value != "" {
+			records = append(records, rec)
+		}
+	}
+	o.AdditionalRecords = records
+	return o
 }
 
 // CertificatesSetupResponse wraps the API response and computed DNS options for JSON output.
@@ -60,6 +74,9 @@ type CertificatesSetupResponse struct {
 }
 
 func computeDNSOptions(hostname string, resp *fly.CertificateDetailResponse) DNSOptions {
+	if resp == nil {
+		resp = &fly.CertificateDetailResponse{}
+	}
 	var ipV4, ipV6 string
 	if len(resp.DNSRequirements.A) > 0 {
 		ipV4 = resp.DNSRequirements.A[0]
@@ -88,8 +105,10 @@ func computeDNSOptions(hostname string, resp *fly.CertificateDetailResponse) DNS
 	showCNAME := cnameTarget != "" && !isApex
 
 	opts := DNSOptions{
-		Hostname: hostname,
-		IsApex:   isApex,
+		Hostname:          hostname,
+		IsApex:            isApex,
+		RoutingOptions:    []RoutingOption{},
+		AdditionalRecords: []AdditionalRecord{},
 	}
 
 	hasRoutingOptions := (ipV4 != "" || ipV6 != "") || showCNAME
@@ -139,9 +158,7 @@ func computeDNSOptions(hostname string, resp *fly.CertificateDetailResponse) DNS
 	showACME := hasACME && acme.Name != "" && acme.Target != ""
 
 	ownership := resp.DNSRequirements.Ownership
-	// Without a value there is no record to create, so leave it out rather
-	// than hand scripts a TXT record with an empty value.
-	showOwnership := ownership.Name != "" && ownership.AppValue != "" && (!hasACME || hasCustom || !isWildcard)
+	showOwnership := ownership.Name != "" && (!hasACME || hasCustom || !isWildcard)
 
 	if showACME {
 		purpose := "Only needed if you want to generate the certificate before directing traffic to your application."
@@ -182,9 +199,16 @@ func printDNSOptions(ctx context.Context, opts DNSOptions) {
 
 	fmt.Fprintf(io.Out, "%s\n", colorize.Bold(fmt.Sprintf("DNS Setup Options for %s", opts.Hostname)))
 
+	hasCNAME := false
+	for _, opt := range opts.RoutingOptions {
+		if opt.Kind == RoutingKindCNAME {
+			hasCNAME = true
+		}
+	}
+
 	if len(opts.RoutingOptions) > 0 {
 		fmt.Fprintln(io.Out)
-		if len(opts.RoutingOptions) > 1 {
+		if hasCNAME {
 			fmt.Fprintf(io.Out, "%s\n", colorize.Bold("Route traffic to your app with one of:"))
 		} else {
 			fmt.Fprintf(io.Out, "%s\n", colorize.Bold("Route traffic to your app:"))
@@ -196,7 +220,7 @@ func printDNSOptions(ctx context.Context, opts DNSOptions) {
 		num := i + 1
 		if opt.Recommended {
 			fmt.Fprintf(io.Out, "  %s\n", colorize.Green(fmt.Sprintf("%d. %s (recommended)", num, opt.Name)))
-		} else if len(opts.RoutingOptions) > 1 {
+		} else if opt.Kind == RoutingKindCNAME {
 			fmt.Fprintf(io.Out, "  %s\n", fmt.Sprintf("%d. %s", num, opt.Name))
 		} else {
 			fmt.Fprintf(io.Out, "  %s\n", colorize.Green(opt.Name))

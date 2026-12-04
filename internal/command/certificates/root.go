@@ -563,7 +563,7 @@ func runCertificatesSetup(ctx context.Context) error {
 	if config.FromContext(ctx).JSONOutput {
 		return render.JSON(iostreams.FromContext(ctx).Out, CertificatesSetupResponse{
 			CertificateDetailResponse: resp,
-			DNSOptions:                opts,
+			DNSOptions:                opts.forJSON(),
 		})
 	}
 
