@@ -550,7 +550,8 @@ func runRemote(ctx context.Context, sprite *sprites.Sprite, opts remoteOptions) 
 		resumable = false
 	case opts.stdin != nil:
 		input = opts.stdin
-		resumable = io.IsStdinTTY()
+		// /dev/null, as cron, CI and nohup give, holds nothing a drop can lose.
+		resumable = io.IsStdinTTY() || isDevNull(opts.stdin)
 	}
 
 	var shared *remoteInput
@@ -1255,4 +1256,24 @@ func forwardPorts(ctx context.Context, sprite *sprites.Sprite, enabled bool) (ha
 	}
 
 	return handle, stop
+}
+
+// isDevNull reports whether r is the null device.
+func isDevNull(r any) bool {
+	f, ok := r.(*os.File)
+	if !ok {
+		return false
+	}
+
+	info, err := f.Stat()
+	if err != nil {
+		return false
+	}
+
+	null, err := os.Stat(os.DevNull)
+	if err != nil {
+		return false
+	}
+
+	return os.SameFile(info, null)
 }

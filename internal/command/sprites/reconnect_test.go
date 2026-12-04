@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -294,6 +295,40 @@ func TestExecDoesNotReattachWithForwardedStdin(t *testing.T) {
 	var exitErr *flyerr.ExitCodeError
 	assert.False(t, errors.As(err, &exitErr), "a lost connection is not an exit status")
 	assert.EqualValues(t, 1, conns.Load(), "no reattach is tried")
+}
+
+func TestExecReattachesWithStdinFromDevNull(t *testing.T) {
+	fastReconnects(t, 5*time.Second)
+
+	api := newSpritesAPI(t)
+	api.addSprite("dev")
+
+	var conns atomic.Int32
+	api.exec = func(c *execConn) {
+		c.sessionInfo("12")
+
+		if conns.Add(1) == 1 {
+			c.stdout("t1\n")
+			c.drop(websocket.CloseServiceRestart)
+
+			return
+		}
+
+		c.replay(t, []outputRecord{{data: "t1\n"}, {data: "t2\n"}})
+		c.exit(0)
+	}
+
+	null, err := os.Open(os.DevNull)
+	require.NoError(t, err)
+	t.Cleanup(func() { null.Close() })
+
+	// As cron, CI and nohup run it: stdin is not a terminal, but holds nothing.
+	e := newEnv(t, newExec(), "--sprite", "dev", "server")
+	e.ios.In = null
+
+	require.NoError(t, runExec(e.ctx, api.session()))
+	assert.Equal(t, "t1\nt2\n", e.out.String())
+	assert.EqualValues(t, 2, conns.Load())
 }
 
 func TestExecGivesUpReattaching(t *testing.T) {
