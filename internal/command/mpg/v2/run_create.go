@@ -221,8 +221,10 @@ func RunCreate(ctx context.Context, orgRawSlug string, params *CreateClusterPara
 	}
 
 	if params.JSONOutput {
-		// fly mpg proxy listens on 127.0.0.1 and forwards to the
-		// cluster, so the same credentials work through it.
+		// fly mpg proxy listens on 127.0.0.1 and forwards to the cluster's
+		// direct endpoint, not the pooler connection_string may use. fly-user
+		// and fly-db are the same on both, so the same password works
+		// through it.
 		proxyURI := (&url.URL{
 			Scheme: "postgres",
 			User:   url.UserPassword(flyUser, password),
