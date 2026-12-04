@@ -15,6 +15,10 @@ import (
 // Keep SDK client/TLS/Release ownership and the one-second readiness retry.
 // Unlike Connect, retain the last completed error when cancellation wins.
 func connectDepotSDK(ctx context.Context, machine *depotmachine.Machine, meta *uiex.BuilderMeta) (c *client.Client, hostname string, err error) {
+	return connectDepotSDKWithRetry(ctx, machine, meta, time.Second)
+}
+
+func connectDepotSDKWithRetry(ctx context.Context, machine *depotmachine.Machine, meta *uiex.BuilderMeta, retryDelay time.Duration) (c *client.Client, hostname string, err error) {
 	var last error
 	defer func() {
 		meta.DepotConnectionStage = depotConnectionStage(last)
@@ -50,7 +54,7 @@ func connectDepotSDK(ctx context.Context, machine *depotmachine.Machine, meta *u
 		if last == nil || !contextEnded(ctx) || depotConnectionStage(err) != "connecting" {
 			last = err
 		}
-		timer := time.NewTimer(time.Second)
+		timer := time.NewTimer(retryDelay)
 		select {
 		case <-ctx.Done():
 			timer.Stop()

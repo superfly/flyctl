@@ -349,8 +349,12 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 			}
 			attempts++
 			if attempts <= md.deployRetries {
+				backoff := retryBackoff(attempts)
+				if md.deployRetryBackoff != nil {
+					backoff = md.deployRetryBackoff(attempts)
+				}
 				select {
-				case <-time.After(retryBackoff(attempts)):
+				case <-time.After(backoff):
 				case <-ctx.Done():
 					return context.Cause(ctx)
 				}
