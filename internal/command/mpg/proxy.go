@@ -10,6 +10,7 @@ import (
 	cmdv2 "github.com/superfly/flyctl/internal/command/mpg/v2"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flag/flagnames"
+	"github.com/superfly/flyctl/internal/mpgutil"
 	"github.com/superfly/flyctl/internal/uiex/mpg"
 	"github.com/superfly/flyctl/proxy"
 )
@@ -41,7 +42,7 @@ required. To open psql directly, use ` + "`fly mpg connect`" + `.`
 		flag.String{
 			Name:        flagnames.LocalPort,
 			Shorthand:   "p",
-			Default:     "16380",
+			Default:     mpgutil.DefaultLocalProxyPort,
 			Description: "Local port to proxy on",
 		},
 	)

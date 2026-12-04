@@ -12,11 +12,12 @@ import (
 	cmdv2 "github.com/superfly/flyctl/internal/command/mpg/v2"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flyerr"
+	"github.com/superfly/flyctl/internal/mpgutil"
 	"github.com/superfly/flyctl/internal/uiex/mpg"
 )
 
 const (
-	localProxyPort = "16380"
+	localProxyPort = mpgutil.DefaultLocalProxyPort
 )
 
 func newConnect() (cmd *cobra.Command) {
