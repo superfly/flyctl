@@ -395,6 +395,9 @@ func newServicesUnregister() *cobra.Command {
 
 		long = `Remove a service's definition from a sprite, stopping its command. The
 sprite's other services are kept. Asks for confirmation unless --yes is set.
+
+The "http" service routes the sprite's URL and cannot be removed; change it
+with 'fly sprites services register <sprite> http ...' instead.
 `
 	)
 
@@ -419,17 +422,16 @@ func runServicesUnregister(ctx context.Context, s *session) error {
 		return err
 	}
 
+	if strings.EqualFold(service, urlServiceName) {
+		return fmt.Errorf("the %q service routes the URL of sprite %s and cannot be unregistered; change it with 'fly sprites services register %s %s ...'", urlServiceName, name, name, urlServiceName)
+	}
+
 	if err := s.requireSprites2(ctx, name, "services"); err != nil {
 		return err
 	}
 
-	routesURL := strings.EqualFold(service, urlServiceName)
-
 	if !flag.GetYes(ctx) {
 		msg := fmt.Sprintf("Unregister service %s from sprite %s?", service, name)
-		if routesURL {
-			msg += " The sprite's URL routes to this service and will stop working."
-		}
 
 		switch confirmed, err := confirm(ctx, msg, "unregistering a service"); {
 		case err != nil:
@@ -459,10 +461,6 @@ func runServicesUnregister(ctx context.Context, s *session) error {
 	}
 
 	fmt.Fprintf(ios.Out, "%s Unregistered service %s from sprite %s\n", colorize.SuccessIcon(), colorize.Bold(service), colorize.Bold(name))
-
-	if routesURL {
-		fmt.Fprintf(ios.ErrOut, "Warning: the URL of sprite %s routed to this service and no longer reaches anything. Register an %q service to serve it again.\n", name, urlServiceName)
-	}
 
 	return nil
 }

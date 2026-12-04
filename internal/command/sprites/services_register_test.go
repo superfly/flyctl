@@ -169,13 +169,14 @@ func TestServicesUnregister(t *testing.T) {
 	assert.Empty(t, e.errOut.String())
 }
 
-func TestServicesUnregisterHTTPWarnsAboutURL(t *testing.T) {
+func TestServicesUnregisterHTTPRefused(t *testing.T) {
 	api := newFakeAPI(t, withBackend("sprites_2", registeredReply))
 
 	e := newEnv(t, newServicesUnregister(), "dev", "http", "--yes")
-	require.NoError(t, runServicesUnregister(e.ctx, testSession(api)))
-
-	assert.Contains(t, e.errOut.String(), "the URL of sprite dev routed to this service")
+	err := runServicesUnregister(e.ctx, testSession(api))
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "routes the URL of sprite dev and cannot be unregistered")
+	assert.Empty(t, api.requests)
 }
 
 func TestServicesUnregisterNeedsConfirmation(t *testing.T) {
