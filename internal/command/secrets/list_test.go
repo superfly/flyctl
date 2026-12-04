@@ -1,6 +1,7 @@
 package secrets
 
 import (
+	"encoding/json"
 	"testing"
 	"time"
 
@@ -150,6 +151,36 @@ func TestComputeSecretStatus_UnknownScenarios(t *testing.T) {
 	assert.Equal(t, StatusUnknown, computeSecretStatus(fly.AppSecret{Name: "X", Digest: "d"}, vcWithRelease))
 }
 
+func TestSecretWithStatusJSON_Timestamps(t *testing.T) {
+	createdAt := "2024-01-01T10:00:00Z"
+	updatedAt := "2024-01-02T11:30:00Z"
+
+	withDates, err := json.Marshal(SecretWithStatus{
+		Name:      "MY_SECRET",
+		Digest:    "digest",
+		Status:    StatusDeployed,
+		CreatedAt: &createdAt,
+		UpdatedAt: &updatedAt,
+	})
+	assert.NoError(t, err)
+	assert.JSONEq(t, `{
+		"name": "MY_SECRET",
+		"digest": "digest",
+		"status": "Deployed",
+		"created_at": "2024-01-01T10:00:00Z",
+		"updated_at": "2024-01-02T11:30:00Z"
+	}`, string(withDates))
+
+	// Missing timestamps are omitted rather than emitted as null.
+	withoutDates, err := json.Marshal(SecretWithStatus{
+		Name:   "MY_SECRET",
+		Digest: "digest",
+		Status: StatusUnknown,
+	})
+	assert.NoError(t, err)
+	assert.JSONEq(t, `{"name": "MY_SECRET", "digest": "digest", "status": "Unknown"}`, string(withoutDates))
+}
+
 func TestFilterRelevantMachines(t *testing.T) {
 	machines := []*fly.Machine{
 		{ID: "m1", State: "started"},
@@ -232,4 +263,23 @@ func TestGetMachineReleaseVersion(t *testing.T) {
 			assert.Equal(t, tt.expected, result)
 		})
 	}
+}
+
+func TestBuildRowsWithoutStatus_KeepsTimestamps(t *testing.T) {
+	createdAt := "2024-01-01T10:00:00Z"
+	updatedAt := "2024-01-02T11:30:00Z"
+
+	rows, secrets := buildRowsWithoutStatus([]fly.AppSecret{
+		{Name: "WITH_DATES", Digest: "d1", CreatedAt: &createdAt, UpdatedAt: &updatedAt},
+		{Name: "NO_DATES", Digest: "d2"},
+	})
+
+	assert.Equal(t, [][]string{{"WITH_DATES", "d1"}, {"NO_DATES", "d2"}}, rows)
+	assert.Len(t, secrets, 2)
+	assert.Equal(t, "WITH_DATES", secrets[0].Name)
+	assert.Equal(t, &createdAt, secrets[0].CreatedAt)
+	assert.Equal(t, &updatedAt, secrets[0].UpdatedAt)
+	assert.Empty(t, secrets[0].Status)
+	assert.Nil(t, secrets[1].CreatedAt)
+	assert.Nil(t, secrets[1].UpdatedAt)
 }
