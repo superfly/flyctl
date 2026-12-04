@@ -24,8 +24,9 @@ import (
 // TODO: deprecate & remove
 func New() *cobra.Command {
 	const (
-		long = `Manage Fly.io organizations: list, show, create and delete them, and
-invite or remove members. Every app belongs to an organization.
+		long = `Manage Fly.io organizations: list, show, create and delete them, invite
+or remove members, change members' roles, and manage pending invitations.
+Every app belongs to an organization.
 
 Start with ` + "`fly orgs list`" + ` to see your organizations' slugs, then
 ` + "`fly orgs show`" + ` for details and members.`
@@ -41,6 +42,8 @@ Start with ` + "`fly orgs list`" + ` to see your organizations' slugs, then
 		newShow(),
 		newInvite(),
 		newRemove(),
+		newMembers(),
+		newInvitations(),
 		newCreate(),
 		newDelete(),
 		newReplaySources(),

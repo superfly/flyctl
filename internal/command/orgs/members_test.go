@@ -342,6 +342,7 @@ func TestMemberByEmail(t *testing.T) {
 			edge.Node.Email = e
 			o.Members.Edges = append(o.Members.Edges, edge)
 		}
+
 		return &o
 	}
 
