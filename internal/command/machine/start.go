@@ -186,7 +186,7 @@ func startSelected(ctx context.Context, appName string, machine *fly.Machine, co
 				return err
 			}
 			created := refusal == refusedWhileCreated
-			if !created && !startAlreadyInProgress(err) {
+			if !created && !startAlreadyInProgress(err) && !startTimedOutWhileStarting(err) {
 				return err
 			}
 
@@ -327,6 +327,12 @@ func startAlreadyInProgress(err error) bool {
 	var apiErr *flaps.FlapsError
 	return errors.As(err, &apiErr) && apiErr.ResponseStatusCode == http.StatusConflict &&
 		strings.TrimPrefix(apiErr.Error(), "aborted: ") == "machine still attempting to start"
+}
+
+func startTimedOutWhileStarting(err error) bool {
+	var apiErr *flaps.FlapsError
+	return errors.As(err, &apiErr) && apiErr.ResponseStatusCode == http.StatusRequestTimeout &&
+		apiErr.Error() == "deadline_exceeded: machine still starting"
 }
 
 func startRefusedWhileStopping(err error) bool {
