@@ -56,7 +56,8 @@ func TestSendProbesUntilStopped(t *testing.T) {
 }
 
 // With a count of N, the Nth reply can arrive after the last probe is sent.
-// sendProbes must not return before it has been handled, or the reply is lost.
+// sendProbes waits replyWait after the last probe so a reply that arrives
+// within that window is still handled rather than lost.
 func TestSendProbesWaitsForLastReply(t *testing.T) {
 	const (
 		count     = 3
