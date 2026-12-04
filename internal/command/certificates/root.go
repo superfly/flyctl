@@ -306,9 +306,16 @@ func runCertificatesList(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
+		if resp == nil {
+			break
+		}
 		certs = append(certs, resp.Certificates...)
 		if resp.NextCursor == "" {
 			break
+		}
+		// Stop rather than loop forever if the API stops making progress.
+		if resp.NextCursor == cursor || len(resp.Certificates) == 0 {
+			return fmt.Errorf("listing certificates for %s: the API stopped making progress at cursor %q", appName, resp.NextCursor)
 		}
 		cursor = resp.NextCursor
 	}

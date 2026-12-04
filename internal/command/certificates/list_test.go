@@ -105,3 +105,32 @@ func TestCertificatesListPageError(t *testing.T) {
 	require.ErrorContains(t, runCertificatesList(ctx), `page "p2" failed`)
 	require.Empty(t, out.String())
 }
+
+func TestCertificatesListStalledCursor(t *testing.T) {
+	for name, page := range map[string]func(cursor string) *fly.ListCertificatesResponse{
+		"same cursor": func(string) *fly.ListCertificatesResponse {
+			return &fly.ListCertificatesResponse{Certificates: []fly.CertificateSummary{{Hostname: "a.example.com"}}, NextCursor: "p2"}
+		},
+		"empty page": func(cursor string) *fly.ListCertificatesResponse {
+			return &fly.ListCertificatesResponse{NextCursor: cursor + "x"}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			calls := 0
+			io, _, out, _ := iostreams.Test()
+			ctx := iostreams.NewContext(t.Context(), io)
+			ctx = config.NewContext(ctx, &config.Config{JSONOutput: true})
+			ctx = appconfig.WithName(ctx, "test-app")
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+				ListCertificatesFunc: func(_ context.Context, _ string, opts *flaps.ListCertificatesOpts) (*fly.ListCertificatesResponse, error) {
+					calls++
+					require.Less(t, calls, 10, "pagination did not stop")
+					return page(opts.Cursor), nil
+				},
+			})
+
+			require.ErrorContains(t, runCertificatesList(ctx), "stopped making progress")
+			require.Empty(t, out.String())
+		})
+	}
+}
