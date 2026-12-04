@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -55,6 +56,39 @@ func TestFilePushSingleFile(t *testing.T) {
 
 	assert.Equal(t, map[string]string{"/tmp/app.conf": "port=1"}, remoteFiles(sp))
 	assert.Equal(t, "/tmp/app.conf\n", e.out.String())
+}
+
+func TestFilePushRetriesBadGateway(t *testing.T) {
+	oldDelay := fileWriteRetryDelay
+	fileWriteRetryDelay = 0
+	t.Cleanup(func() { fileWriteRetryDelay = oldDelay })
+
+	api := newSpritesAPI(t)
+	sp := api.addSprite("dev")
+	api.failFSWrite = 1
+	api.failFSWriteStatus = http.StatusBadGateway
+	src := localTree(t, map[string]string{"app.conf": "port=1"})
+
+	e := newEnv(t, newFilePush(), "--sprite", "dev", filepath.Join(src, "app.conf"), "/tmp/app.conf")
+	require.NoError(t, runFilePush(e.ctx, api.session()))
+
+	assert.Equal(t, 2, api.fsWriteAttempts)
+	assert.Equal(t, map[string]string{"/tmp/app.conf": "port=1"}, remoteFiles(sp))
+}
+
+func TestFilePushDoesNotRetryPermanentWriteFailure(t *testing.T) {
+	api := newSpritesAPI(t)
+	sp := api.addSprite("dev")
+	api.failFSWrite = 1
+	api.failFSWriteStatus = http.StatusBadRequest
+	src := localTree(t, map[string]string{"app.conf": "port=1"})
+
+	e := newEnv(t, newFilePush(), "--sprite", "dev", filepath.Join(src, "app.conf"), "/tmp/app.conf")
+	err := runFilePush(e.ctx, api.session())
+
+	require.ErrorContains(t, err, "HTTP 400")
+	assert.Equal(t, 1, api.fsWriteAttempts)
+	assert.Empty(t, sp.files)
 }
 
 func TestFilePushIntoDirectory(t *testing.T) {
