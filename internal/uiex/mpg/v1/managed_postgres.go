@@ -209,6 +209,9 @@ func (c *Client) CreateUserWithRole(ctx context.Context, id string, input Create
 		if err = json.Unmarshal(body, &response); err != nil {
 			return response, fmt.Errorf("could not decode the API response for cluster %s (status %d): %w%s", id, res.StatusCode, err, mpg.UserMayExistHint(id))
 		}
+		// The API (ui-ex PostgresController.create_user) always sends
+		// {"data": {"name", "role"}} on success, so a 2xx without a name is an
+		// error body from somewhere else, such as a proxy.
 		if response.Data.Name == "" {
 			return response, mpg.NoUserError(id, res.StatusCode, body)
 		}

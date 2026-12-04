@@ -208,8 +208,13 @@ func TransportCreateUserError(clusterID string, err error) error {
 		hint = UserMayExistHint(clusterID)
 	}
 
+	what := "no response from the API"
+	if isDecodeError(err) {
+		what = "could not decode the API response"
+	}
+
 	return &createUserErr{
-		msg: fmt.Sprintf("no response from the API for cluster %s: %v%s", clusterID, err, hint),
+		msg: fmt.Sprintf("%s for cluster %s: %v%s", what, clusterID, err, hint),
 		err: err,
 	}
 }
@@ -235,9 +240,26 @@ func mayHaveReachedAPI(err error) bool {
 	}
 
 	var urlErr *url.Error
+
+	return errors.As(err, &urlErr) || isDecodeError(err) || errors.Is(err, context.DeadlineExceeded)
+}
+
+// isDecodeError reports whether err is a failure to decode a response that
+// arrived, such as flaps' "failed decoding response" after a 2xx.
+func isDecodeError(err error) bool {
+	var urlErr *url.Error
+	if errors.As(err, &urlErr) {
+		return false
+	}
 	var syntaxErr *json.SyntaxError
 	var typeErr *json.UnmarshalTypeError
 
-	return errors.As(err, &urlErr) || errors.As(err, &syntaxErr) || errors.As(err, &typeErr) ||
-		errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)
+	return errors.As(err, &syntaxErr) || errors.As(err, &typeErr) ||
+		errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, io.EOF)
+}
+
+// HasAPIErrorMessage reports whether body is a JSON error in one of the
+// shapes the MPG APIs use.
+func HasAPIErrorMessage(body []byte) bool {
+	return apiErrorMessage(body) != ""
 }

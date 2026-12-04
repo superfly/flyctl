@@ -169,6 +169,13 @@ func TestCreateUserWithRole_UnexpectedResponses(t *testing.T) {
 			want:   `the API returned status 409 for cluster c-1: {"connection_uri":"postgres://u:REDACTED@host/db"}`,
 		},
 		{
+			name:   "success with an error body from a proxy",
+			status: http.StatusCreated,
+			body:   `{"errors":{"detail":"role does not exist"}}`,
+			want: "the API returned status 201 for cluster c-1 but no user: role does not exist" +
+				"; the user may have been created anyway, so run `fly mpg users list c-1` before retrying",
+		},
+		{
 			name:   "success that isn't JSON",
 			status: http.StatusOK,
 			body:   "<html>oops</html>",

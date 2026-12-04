@@ -151,7 +151,9 @@ func RunUsersCreate(ctx context.Context, clusterID string) error {
 		return fmt.Errorf("failed to create user: %w", uiexmpg.PublicCreateUserError(clusterID, err))
 	}
 
-	// flaps decodes an error body sent with a 2xx into an empty user.
+	// The public API always names the user on success (see
+	// createUserPublicFirst), so an empty username is an error body sent
+	// with a 2xx, which flaps decodes into an empty user.
 	if response.Username == "" {
 		return fmt.Errorf("failed to create user: %w", uiexmpg.NoUserError(clusterID, 0, nil))
 	}

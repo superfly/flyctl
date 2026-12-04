@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
@@ -169,12 +170,20 @@ func TestTransportCreateUserError(t *testing.T) {
 			if got := strings.HasSuffix(err.Error(), hint); got != tc.wantHint {
 				t.Errorf("hint = %v, want %v: %q", got, tc.wantHint, err.Error())
 			}
-			if !strings.HasPrefix(err.Error(), "no response from the API for cluster c-1: ") {
+			if !strings.HasPrefix(err.Error(), "no response from the API for cluster c-1: ") && !strings.HasPrefix(err.Error(), "could not decode the API response for cluster c-1: ") {
 				t.Errorf("unexpected text %q", err.Error())
 			}
 			if !errors.Is(err, tc.err) {
 				t.Error("result does not wrap the original error")
 			}
 		})
+	}
+}
+
+func TestTransportCreateUserErrorDecode(t *testing.T) {
+	err := TransportCreateUserError("c-1", fmt.Errorf("failed decoding response: %w", io.EOF))
+	want := "could not decode the API response for cluster c-1: failed decoding response: EOF" + UserMayExistHint("c-1")
+	if err.Error() != want {
+		t.Errorf("got  %q\nwant %q", err.Error(), want)
 	}
 }

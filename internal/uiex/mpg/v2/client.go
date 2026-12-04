@@ -496,9 +496,10 @@ func (c *Client) CreateUserWithRole(ctx context.Context, id string, input Create
 
 	switch res.StatusCode {
 	case http.StatusOK, http.StatusCreated:
-		// The API answers 2xx only when the user was created. Its data is
-		// pg-admin's user, {"username", "password", "role"}, or {} when
-		// pg-admin sent no body; it has no "name". So the created user is the
+		// The API (ui-ex PostgresV2Controller.create_user) answers 2xx only
+		// when the user was created. Its data is pg-admin's user, {"username",
+		// "password", "role"}, or {} when pg-admin sent no body; it has no
+		// "name". So the created user is the
 		// requested one unless the response says otherwise.
 		var created struct {
 			Data struct {
@@ -509,6 +510,10 @@ func (c *Client) CreateUserWithRole(ctx context.Context, id string, input Create
 		}
 		if err = json.Unmarshal(body, &created); err != nil {
 			return response, fmt.Errorf("could not decode the API response for cluster %s (status %d): %w%s", id, res.StatusCode, err, mpg.UserMayExistHint(id))
+		}
+		// The API doesn't send an error with a 2xx, but a proxy might.
+		if created.Data.Name == "" && created.Data.Username == "" && mpg.HasAPIErrorMessage(body) {
+			return response, mpg.NoUserError(id, res.StatusCode, body)
 		}
 		response.Data = User{Name: firstNonEmpty(created.Data.Name, created.Data.Username, input.Username), Role: firstNonEmpty(created.Data.Role, input.Role)}
 

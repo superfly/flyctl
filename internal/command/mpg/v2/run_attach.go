@@ -240,9 +240,11 @@ func createUserPublicFirst(ctx context.Context, flapsClient flapsutil.FlapsClien
 	if err != nil {
 		return mpgv2.User{}, uiexmpg.PublicCreateUserError(clusterID, err)
 	}
-	// flaps decodes an error body sent with a 2xx into an empty user. Don't
-	// report that as success: attach would fall back to the cluster's default
-	// credentials.
+	// The public API (ui-ex Flaps.ManagedPostgresController.create_user)
+	// always sends {"data": {"username", "role"}} on success, so an empty
+	// username is an error body sent with a 2xx, which flaps decodes into an
+	// empty user. Don't report that as success: attach would fall back to the
+	// cluster's default credentials.
 	if created.Username == "" {
 		return mpgv2.User{}, uiexmpg.NoUserError(clusterID, 0, nil)
 	}
