@@ -343,9 +343,12 @@ func TestUpdateMachines(t *testing.T) {
 		app: &flaps.App{
 			Name: "myapp",
 		},
-		appConfig:       &appconfig.Config{AppName: "myapp"},
-		waitTimeout:     10 * time.Second,
-		deployRetries:   5,
+		appConfig:     &appconfig.Config{AppName: "myapp"},
+		waitTimeout:   10 * time.Second,
+		deployRetries: 5,
+		deployRetryBackoff: func(int) time.Duration {
+			return 0
+		},
 		maxUnavailable:  3,
 		skipSmokeChecks: true,
 	}
