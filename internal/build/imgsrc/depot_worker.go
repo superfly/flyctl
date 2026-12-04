@@ -1,0 +1,119 @@
+package imgsrc
+
+import (
+	"context"
+	"errors"
+	"log"
+	"time"
+
+	"connectrpc.com/connect"
+	depotapi "github.com/depot/depot-go/api"
+	depotmachine "github.com/depot/depot-go/machine"
+	cliv1 "github.com/depot/depot-go/proto/depot/cli/v1"
+	"github.com/depot/depot-go/proto/depot/cli/v1/cliv1connect"
+	"github.com/moby/buildkit/client"
+)
+
+const depotBuilderPlatform = cliv1.BuilderPlatform_BUILDER_PLATFORM_AMD64
+
+type depotWorker struct {
+	machine    depotmachine.Machine
+	client     *client.Client
+	stopHealth context.CancelFunc
+	healthDone chan struct{}
+}
+
+func (w *depotWorker) buildkitClient(ctx context.Context) (*client.Client, error) {
+	c, err := w.machine.Client(ctx)
+	if err == nil {
+		w.client = c
+	}
+
+	return c, err
+}
+
+func (w *depotWorker) release() error {
+	w.stopHealth()
+	<-w.healthDone
+	if w.client != nil {
+		return w.client.Close()
+	}
+
+	return nil
+}
+
+// The SDK's Acquire can return from a canceled pending wait without stopping
+// its health reporter. Own that lifecycle while reusing the SDK's RPC and
+// BuildKit clients.
+func acquireDepotWorker(ctx context.Context, buildID, token string) (*depotWorker, error) {
+	rpc := depotapi.NewBuildClient()
+	// A successful worker can outlive its provisioning deadline.
+	healthCtx, stopHealth := context.WithCancel(context.WithoutCancel(ctx))
+	worker := &depotWorker{stopHealth: stopHealth, healthDone: make(chan struct{})}
+	go func() {
+		defer close(worker.healthDone)
+		reportDepotWorkerHealth(healthCtx, rpc, buildID, token)
+	}()
+
+	active, err := waitForDepotWorker(ctx, rpc, buildID, token)
+	if err != nil {
+		_ = worker.release()
+		return nil, err
+	}
+	worker.machine = depotmachine.Machine{
+		Addr:       active.GetEndpoint(),
+		ServerName: active.GetServerName(),
+		CACert:     active.GetCaCert().GetCert(),
+		Cert:       active.GetCert().GetCert(),
+		Key:        active.GetCert().GetKey(),
+	}
+
+	return worker, nil
+}
+
+func waitForDepotWorker(ctx context.Context, rpc cliv1connect.BuildServiceClient, buildID, token string) (*cliv1.GetBuildKitConnectionResponse_ActiveConnection, error) {
+	req := &cliv1.GetBuildKitConnectionRequest{
+		BuildId:  buildID,
+		Platform: depotBuilderPlatform,
+		RequiredEngine: &cliv1.GetBuildKitConnectionRequest_RequiredEngine{
+			Engine: &cliv1.GetBuildKitConnectionRequest_RequiredEngine_Buildkit{
+				Buildkit: &cliv1.GetBuildKitConnectionRequest_RequiredEngine_BuildKitEngine{},
+			},
+		},
+	}
+	for {
+		resp, err := rpc.GetBuildKitConnection(ctx, depotapi.WithAuthentication(connect.NewRequest(req), token))
+		if err != nil {
+			return nil, err
+		}
+		if active := resp.Msg.GetActive(); active != nil {
+			return active, nil
+		}
+		pending := resp.Msg.GetPending()
+		if pending == nil {
+			return nil, errors.New("Depot returned no worker connection")
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(time.Duration(pending.GetWaitMs()) * time.Millisecond):
+		}
+	}
+}
+
+func reportDepotWorkerHealth(ctx context.Context, rpc cliv1connect.BuildServiceClient, buildID, token string) {
+	req := &cliv1.ReportBuildHealthRequest{BuildId: buildID, Platform: depotBuilderPlatform}
+	for ctx.Err() == nil {
+		reportCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+		_, err := rpc.ReportBuildHealth(reportCtx, depotapi.WithAuthentication(connect.NewRequest(req), token))
+		cancel()
+		if err != nil && ctx.Err() == nil {
+			log.Printf("error reporting Depot build health: %v", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
+		}
+	}
+}
