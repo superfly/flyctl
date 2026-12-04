@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"testing/synctest"
@@ -51,6 +52,72 @@ func TestSendProbesUntilStopped(t *testing.T) {
 			return nil
 		}))
 		require.Equal(t, 5, sent)
+	})
+}
+
+// With a count of N, the Nth reply can arrive after the last probe is sent.
+// sendProbes waits replyWait after the last probe so a reply that arrives
+// within that window is still handled rather than lost.
+func TestSendProbesWaitsForLastReply(t *testing.T) {
+	const (
+		count     = 3
+		replyWait = 2 * time.Second
+	)
+
+	synctest.Test(t, func(t *testing.T) {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+
+		// done lets the goroutines below end if the test fails early.
+		done := make(chan struct{})
+		defer close(done)
+		replies := make(chan int)
+		var handled atomic.Int32
+		go func() {
+			for {
+				select {
+				case <-replies:
+					handled.Add(1)
+				case <-done:
+					return
+				}
+			}
+		}()
+
+		// Every reply arrives just inside the wait time after its probe.
+		err := sendProbes(count, ticker.C, nil, replyWait, func(seq int) error {
+			time.AfterFunc(replyWait-time.Millisecond, func() {
+				select {
+				case replies <- seq:
+				case <-done:
+				}
+			})
+
+			return nil
+		})
+		require.NoError(t, err)
+
+		// Let everything that is due run. Time does not move in here.
+		synctest.Wait()
+		require.EqualValues(t, count, handled.Load(), "the last reply was lost")
+	})
+}
+
+// Ctrl-C while waiting for the last reply ends the wait early.
+func TestSendProbesStopsDuringReplyWait(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ticker := time.NewTicker(time.Second)
+		defer ticker.Stop()
+
+		stop := make(chan os.Signal, 1)
+		start := time.Now()
+		err := sendProbes(1, ticker.C, stop, time.Hour, func(int) error {
+			time.AfterFunc(time.Second, func() { stop <- syscall.SIGINT })
+
+			return nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, 2*time.Second, time.Since(start))
 	})
 }
 
