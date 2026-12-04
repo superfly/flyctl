@@ -193,3 +193,30 @@ func TestInvitationsListSkipsNullNodes(t *testing.T) {
 	require.Len(t, got, 1)
 	require.Equal(t, "i1", got[0].ID)
 }
+
+func TestInvitationsListTable(t *testing.T) {
+	out, err := runOrgsCommand(t, newInvitationsList(), runInvitationsList, invitationsAPI(testInvitations...), false, "acme")
+	require.NoError(t, err)
+
+	for _, want := range []string{"bob@example.com", "dave@example.com", "erin@example.com", "alice@example.com", "INVITED BY"} {
+		require.Contains(t, out, want)
+	}
+	require.NotContains(t, out, "carol@example.com", "accepted invitations are left out without --all")
+}
+
+func TestInvitationsAPIErrors(t *testing.T) {
+	t.Run("list", func(t *testing.T) {
+		api := &fakeAPI{responses: map[string]func(map[string]any) string{}}
+		_, err := runOrgsCommand(t, newInvitationsList(), runInvitationsList, api, false, "acme")
+		require.ErrorContains(t, err, "failed listing the invitations to acme")
+	})
+
+	t.Run("revoke", func(t *testing.T) {
+		api := invitationsAPI(testInvitations...)
+		delete(api.responses, "DeleteOrganizationInvitation")
+		out, err := runOrgsCommand(t, newInvitationsRevoke(), runInvitationsRevoke, api, false, "acme", "dave@example.com")
+		require.ErrorContains(t, err, "failed revoking the invitation for dave@example.com to acme")
+		require.NotContains(t, err.Error(), "already revoked", "nothing was revoked before the failure")
+		require.Empty(t, out)
+	})
+}

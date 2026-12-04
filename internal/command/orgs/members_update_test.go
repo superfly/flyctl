@@ -3,6 +3,7 @@ package orgs
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"testing"
 
@@ -302,4 +303,79 @@ func TestMembersUpdateJSON(t *testing.T) {
 	out, err := runOrgsCommand(t, newMembersUpdate(), runMembersUpdate, api, true, "acme", "bob@example.com", "--alerts", "off")
 	require.NoError(t, err)
 	require.JSONEq(t, `{"organization":"acme","email":"bob@example.com","role":"member","alerts":"off","changed":true}`, out)
+}
+
+// In a terminal, the answer decides: yes sends the change, no sends nothing.
+// Changes that don't need confirmation never ask.
+func TestMembersUpdateConfirmation(t *testing.T) {
+	alice := testMember{"u-alice", "alice@example.com", "ADMIN", "ENABLED"}
+	bob := testMember{"u-bob", "bob@example.com", "MEMBER", "ENABLED"}
+	carol := testMember{"u-carol", "carol@example.com", "ADMIN", "ENABLED"}
+
+	for _, tc := range []struct {
+		name       string
+		members    []testMember
+		args       []string
+		answer     bool
+		answerErr  error
+		wantAsked  string // part of the question; "" means no question
+		wantUpdate bool
+		wantErr    string
+	}{
+		{"promote, yes", []testMember{alice, bob}, []string{"acme", "bob@example.com", "--role", "admin"}, true, nil, "Make bob@example.com an admin of acme?", true, ""},
+		{"promote, no", []testMember{alice, bob}, []string{"acme", "bob@example.com", "--role", "admin"}, false, nil, "Make bob@example.com an admin", false, "cancelled; nothing changed"},
+		{"promote, prompt fails", []testMember{alice, bob}, []string{"acme", "bob@example.com", "--role", "admin"}, false, errors.New("interrupted"), "Make bob@example.com an admin", false, "interrupted"},
+		{"demote yourself, no", []testMember{alice, carol}, []string{"acme", "alice@example.com", "--role", "member"}, false, nil, "Remove admin from alice@example.com in acme?", false, "cancelled"},
+		{"promote with --yes doesn't ask", []testMember{alice, bob}, []string{"acme", "bob@example.com", "--role", "admin", "--yes"}, false, nil, "", true, ""},
+		{"alerts don't ask", []testMember{alice, bob}, []string{"acme", "bob@example.com", "--alerts", "off"}, false, nil, "", true, ""},
+		{"demoting someone else doesn't ask", []testMember{alice, carol}, []string{"acme", "carol@example.com", "--role", "member"}, false, nil, "", true, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var asked string
+			orig := memberConfirmPrompt
+			t.Cleanup(func() { memberConfirmPrompt = orig })
+			memberConfirmPrompt = func(_ context.Context, q string) (bool, error) {
+				asked = q
+
+				return tc.answer, tc.answerErr
+			}
+
+			api := membersAPI("alice@example.com", tc.members...)
+			_, err := runOrgsCommand(t, newMembersUpdate(), runMembersUpdate, api, false, tc.args...)
+
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			if tc.wantAsked == "" {
+				require.Empty(t, asked, "no question expected")
+			} else {
+				require.Contains(t, asked, tc.wantAsked)
+			}
+			require.Equal(t, tc.wantUpdate, api.varsOf("UpdateOrganizationMembership") != nil)
+		})
+	}
+}
+
+// API failures are returned with what was being done, never reported as
+// success.
+func TestMembersUpdateAPIErrors(t *testing.T) {
+	alice := testMember{"u-alice", "alice@example.com", "ADMIN", "ENABLED"}
+	bob := testMember{"u-bob", "bob@example.com", "MEMBER", "ENABLED"}
+
+	t.Run("lookup", func(t *testing.T) {
+		api := &fakeAPI{responses: map[string]func(map[string]any) string{}}
+		out, err := runOrgsCommand(t, newMembersUpdate(), runMembersUpdate, api, false, "acme", "bob@example.com", "--alerts", "off")
+		require.ErrorContains(t, err, "failed looking up the members of acme")
+		require.Empty(t, out)
+	})
+
+	t.Run("update", func(t *testing.T) {
+		api := membersAPI("alice@example.com", alice, bob)
+		delete(api.responses, "UpdateOrganizationMembership")
+		out, err := runOrgsCommand(t, newMembersUpdate(), runMembersUpdate, api, false, "acme", "bob@example.com", "--alerts", "off")
+		require.ErrorContains(t, err, "failed updating bob@example.com in acme")
+		require.Empty(t, out)
+	})
 }

@@ -281,12 +281,15 @@ func findMember(members []orgMember, email, orgSlug string) (*orgMember, error) 
 	}
 }
 
+// memberConfirmPrompt asks the confirmation question; tests replace it.
+var memberConfirmPrompt = prompt.Confirm
+
 func confirmMemberUpdate(ctx context.Context, question string) error {
 	if flag.GetYes(ctx) {
 		return nil
 	}
 
-	switch ok, err := prompt.Confirm(ctx, question); {
+	switch ok, err := memberConfirmPrompt(ctx, question); {
 	case prompt.IsNonInteractive(err):
 		return prompt.NonInteractiveError("--yes flag must be specified when not running interactively")
 	case err != nil:
