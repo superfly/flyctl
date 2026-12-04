@@ -362,7 +362,6 @@ func TestExecStopsReattachingWhenSessionIsGone(t *testing.T) {
 	fastReconnects(t, 5*time.Second)
 
 	api := newSpritesAPI(t)
-	api.addSprite("dev")
 
 	api.exec = func(c *execConn) {
 		c.sessionInfo("12")
@@ -370,12 +369,88 @@ func TestExecStopsReattachingWhenSessionIsGone(t *testing.T) {
 		c.drop(0)
 	}
 
+	sp := api.addSprite("dev")
+	// The sprite still lists the session, so it may be running.
+	sp.sessions = []map[string]any{{"id": "12", "command": "server", "is_active": true}}
+
 	e := newEnv(t, newExec(), "--sprite", "dev", "--no-stdin", "server")
 	err := runExec(e.ctx, api.session())
 
 	require.ErrorContains(t, err, "could not reattach to session 12")
+	assert.Contains(t, flyerr.GetErrorSuggestion(err), "may still be running")
 	// The SDK itself tries the legacy attach endpoint once on a 404.
 	assert.Len(t, api.execQueryList(), 3, "a session that is gone is not retried")
+}
+
+// A command that ends while the connection is down takes its session with
+// it. That is no reason to say it may still be running.
+func TestExecSessionEndedWhileDisconnected(t *testing.T) {
+	fastReconnects(t, 5*time.Second)
+
+	api := newSpritesAPI(t)
+	api.addSprite("dev")
+
+	var conns atomic.Int32
+	api.exec = func(c *execConn) {
+		if conns.Add(1) == 1 {
+			c.sessionInfo("12")
+			c.stdout("done\n")
+			c.drop(websocket.CloseServiceRestart)
+
+			return
+		}
+
+		// The session is gone: every reattach is refused.
+		c.drop(websocket.CloseInternalServerErr)
+	}
+
+	e := newEnv(t, newExec(), "--sprite", "dev", "--no-stdin", "job")
+	err := runExec(e.ctx, api.session())
+
+	require.ErrorContains(t, err, "the session ended before it could be reattached, so its exit status is not known")
+	assert.NotContains(t, flyerr.GetErrorSuggestion(err), "may still be running")
+	assert.Equal(t, "done\n", e.out.String())
+}
+
+// Once a reattach has skipped output the sprite no longer kept, the output
+// count no longer matches the sprite's, so a later drop reattaches without
+// an offset rather than asking for the wrong one.
+func TestReattachAfterSkippedGapDropsOffset(t *testing.T) {
+	fastReconnects(t, 5*time.Second)
+
+	api := newSpritesAPI(t)
+	api.addSprite("dev")
+
+	var conns atomic.Int32
+	api.exec = func(c *execConn) {
+		switch conns.Add(1) {
+		case 1:
+			c.sessionInfo("12")
+			c.stdout("a\n")
+			c.drop(websocket.CloseServiceRestart)
+		case 2:
+			c.drop(websocket.CloseInternalServerErr)
+		case 3:
+			c.sessionInfo("12")
+			c.stdout("y\n")
+			c.drop(websocket.CloseServiceRestart)
+		default:
+			c.sessionInfo("12")
+			c.stdout("z\n")
+			c.exit(0)
+		}
+	}
+
+	e := newEnv(t, newExec(), "--sprite", "dev", "--no-stdin", "server")
+	require.NoError(t, runExec(e.ctx, api.session()))
+
+	assert.Equal(t, "a\ny\nz\n", e.out.String())
+
+	queries := api.execQueryList()
+	require.Len(t, queries, 4)
+	assert.Equal(t, "2", queries[1]["output_offset"])
+	assert.Empty(t, queries[2]["output_offset"])
+	assert.Empty(t, queries[3]["output_offset"], "no offset after a skipped gap")
 }
 
 func TestExecReattachSkipsOutputNoLongerKept(t *testing.T) {

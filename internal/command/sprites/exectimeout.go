@@ -25,6 +25,9 @@ type timeoutOutcome struct {
 	finished bool
 	// exited is set when the command exited, on its own or when stopped.
 	exited bool
+	// lost is set when the connection dropped before the command was seen
+	// to exit, so whether it did is not known.
+	lost bool
 	// err is what waiting for the command returned.
 	err error
 }
@@ -32,11 +35,21 @@ type timeoutOutcome struct {
 // stopTimedOut stops a command that ran past --timeout: TERM, then KILL when
 // it is still running timeoutKillGrace later. The exec WebSocket does not
 // enforce a timeout itself, so the CLI does.
+//
+// A nil waitDone means there is no connection to see the command exit on:
+// the signals are sent by session ID and the outcome is not known. A
+// connection that drops while the command is being stopped is the same.
 func stopTimedOut(io *iostreams.IOStreams, sprite *sprites.Sprite, cmd *sprites.Cmd, session *sessionInfo, waitDone <-chan error) timeoutOutcome {
+	lost := waitDone == nil
+
 	// The command may have finished just as the time ran out.
 	select {
 	case err := <-waitDone:
-		return timeoutOutcome{finished: true, exited: true, err: err}
+		if !isConnectionDrop(err) {
+			return timeoutOutcome{finished: true, exited: true, err: err}
+		}
+
+		lost, waitDone = true, nil
 	default:
 	}
 
@@ -45,14 +58,24 @@ func stopTimedOut(io *iostreams.IOStreams, sprite *sprites.Sprite, cmd *sprites.
 			fmt.Fprintf(io.ErrOut, "Could not send %s to the timed-out command: %v\n", name, err)
 		}
 
+		grace := time.NewTimer(timeoutKillGrace)
+
 		select {
 		case err := <-waitDone:
-			return timeoutOutcome{exited: true, err: err}
-		case <-time.After(timeoutKillGrace):
+			if !isConnectionDrop(err) {
+				grace.Stop()
+				return timeoutOutcome{exited: true, err: err}
+			}
+
+			// A drop is not the command exiting: give it the rest of its
+			// grace, and send KILL by session ID.
+			lost, waitDone = true, nil
+			<-grace.C
+		case <-grace.C:
 		}
 	}
 
-	return timeoutOutcome{}
+	return timeoutOutcome{lost: lost}
 }
 
 // timeoutResult is the result of a command stopped by --timeout. A command
@@ -62,9 +85,12 @@ func timeoutResult(io *iostreams.IOStreams, timeout time.Duration, outcome timeo
 		return remoteResult(outcome.err)
 	}
 
-	if outcome.exited {
+	switch {
+	case outcome.exited:
 		fmt.Fprintf(io.ErrOut, "Error: the command timed out after %s and was stopped\n", timeout)
-	} else {
+	case outcome.lost:
+		fmt.Fprintf(io.ErrOut, "Error: the command timed out after %s and was sent TERM and KILL, but the connection was down, so whether it stopped is not known\n", timeout)
+	default:
 		fmt.Fprintf(io.ErrOut, "Error: the command timed out after %s; it did not exit when stopped and may still be running\n", timeout)
 	}
 

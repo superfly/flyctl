@@ -237,6 +237,8 @@ const (
 	reattachDetached
 	reattachInterrupted
 	reattachFailed
+	// reattachTimedOut is --timeout running out while reattaching.
+	reattachTimedOut
 )
 
 // reattacher reattaches to a session whose connection dropped.
@@ -260,6 +262,13 @@ type reattacher struct {
 	detached  <-chan struct{}
 	quit      <-chan os.Signal
 	interrupt <-chan struct{}
+	// timedOut fires when --timeout runs out; nil without one.
+	timedOut <-chan time.Time
+
+	// gapSkipped is set when run reattached without an offset, after the
+	// sprite refused the one asked for. The output count no longer matches
+	// the sprite's from then on, so later reattaches can't use it.
+	gapSkipped bool
 }
 
 // run tries to reattach until it succeeds, the session is gone, the window
@@ -298,6 +307,9 @@ func (r *reattacher) run(cause error) (*connection, reattachOutcome, error) {
 		case <-r.interrupt:
 			conn.release()
 			return nil, reattachInterrupted, nil
+		case <-r.timedOut:
+			conn.release()
+			return nil, reattachTimedOut, nil
 		}
 
 		if err == nil {
@@ -305,6 +317,7 @@ func (r *reattacher) run(cause error) (*connection, reattachOutcome, error) {
 
 			select {
 			case <-conn.attached:
+				r.gapSkipped = skippedGap
 				return conn, reattached, nil
 			case err = <-conn.waitDone:
 				// The sprite may have confirmed the session and then sent
@@ -312,6 +325,7 @@ func (r *reattacher) run(cause error) (*connection, reattachOutcome, error) {
 				select {
 				case <-conn.attached:
 					conn.waitDone <- err
+					r.gapSkipped = skippedGap
 					return conn, reattached, nil
 				default:
 				}
@@ -324,6 +338,9 @@ func (r *reattacher) run(cause error) (*connection, reattachOutcome, error) {
 			case <-r.interrupt:
 				conn.release()
 				return nil, reattachInterrupted, nil
+			case <-r.timedOut:
+				conn.release()
+				return nil, reattachTimedOut, nil
 			}
 		}
 
@@ -359,10 +376,60 @@ func (r *reattacher) run(cause error) (*connection, reattachOutcome, error) {
 			return nil, reattachDetached, nil
 		case <-r.interrupt:
 			return nil, reattachInterrupted, nil
+		case <-r.timedOut:
+			return nil, reattachTimedOut, nil
 		}
 
 		delay = min(delay*2, reconnectMaxDelay)
 	}
+}
+
+// mayHaveEnded reports whether a failed reattach could mean the session
+// ended while the connection was down: the sprite refused it, or no longer
+// knows it.
+func mayHaveEnded(err error) bool {
+	if isAttachRefused(err) {
+		return true
+	}
+
+	var apiErr *sprites.APIError
+	if errors.As(err, &apiErr) && apiErr.StatusCode != 0 {
+		return apiErr.StatusCode == 404
+	}
+
+	m := httpStatusRegex.FindStringSubmatch(err.Error())
+
+	return m != nil && m[1] == "404"
+}
+
+// sessionEnded reports whether the sprite no longer lists session id, as it
+// does once the session's command has exited. It is false when that can't be
+// told.
+func sessionEnded(sprite *sprites.Sprite, id string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+
+	list, err := sprite.ListSessions(ctx)
+	if err != nil {
+		return false
+	}
+
+	for _, s := range list {
+		if s.ID == id {
+			return false
+		}
+	}
+
+	return true
+}
+
+// sessionEndedError explains a session that ended while the connection to it
+// was down, so that its exit status was never received.
+func sessionEndedError(id string, cause error) error {
+	return flyerr.WithSuggestion(
+		fmt.Errorf("connection to session %s lost (%w), and the session ended before it could be reattached, so its exit status is not known", id, cause),
+		"Check the command's output or its own logs for whether it succeeded.",
+	)
 }
 
 // reattachNotice is what to say once a reattach succeeds.

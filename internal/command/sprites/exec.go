@@ -818,6 +818,7 @@ func runRemote(ctx context.Context, sprite *sprites.Sprite, opts remoteOptions) 
 				detached:    detached,
 				quit:        quit,
 				interrupt:   parent.Done(),
+				timedOut:    timedOut,
 			}
 
 			next, outcome, rerr := r.run(err)
@@ -826,6 +827,12 @@ func runRemote(ctx context.Context, sprite *sprites.Sprite, opts remoteOptions) 
 			case reattached:
 				conn = next
 				current.Store(conn.cmd)
+
+				// Past a skipped gap the output count no longer matches the
+				// sprite's, so a later reattach can't ask for an offset.
+				if r.gapSkipped {
+					offsetKnown = false
+				}
 
 				// The sprite does not apply the size given when attaching.
 				if interactive {
@@ -845,8 +852,22 @@ func runRemote(ctx context.Context, sprite *sprites.Sprite, opts remoteOptions) 
 				}
 
 				return &flyerr.ExitCodeError{Code: interruptedExitCode}
+			case reattachTimedOut:
+				// No connection to stop the command on: signal it by ID.
+				outcome := stopTimedOut(io, sprite, conn.cmd, session, nil)
+				cancel()
+				restore()
+
+				return timeoutResult(io, opts.timeout, outcome)
 			default:
 				restore()
+
+				// The command may have ended while the connection was down,
+				// taking its session, and its exit status, with it.
+				if mayHaveEnded(rerr) && sessionEnded(sprite, id) {
+					return sessionEndedError(id, err)
+				}
+
 				return flyerr.WithSuggestion(rerr, reattachSuggestion(sprite, id))
 			}
 		}

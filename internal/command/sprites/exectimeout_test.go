@@ -6,6 +6,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	sprites "github.com/superfly/sprites-go"
@@ -78,4 +79,68 @@ func TestTimeoutResult(t *testing.T) {
 	err = timeoutResult(e.ios, time.Second, timeoutOutcome{})
 	assert.Equal(t, timeoutExitCode, exitCode(t, err))
 	assert.Contains(t, e.errOut.String(), "may still be running")
+}
+
+// A connection that drops while the timed-out command is being stopped is
+// not the command exiting: KILL still follows, by session ID, and the result
+// says its fate is unknown.
+func TestExecTimeoutConnectionDropsWhileStopping(t *testing.T) {
+	original := timeoutKillGrace
+	timeoutKillGrace = 50 * time.Millisecond
+	t.Cleanup(func() { timeoutKillGrace = original })
+	fastReconnects(t, 5*time.Second)
+
+	api := newSpritesAPI(t)
+	sp := api.addSprite("dev")
+
+	api.exec = func(c *execConn) {
+		c.sessionInfo("12")
+		c.stdout("started\n")
+		c.waitControl("signal")
+		c.drop(websocket.CloseServiceRestart)
+	}
+
+	e := newEnv(t, newExec(), "--sprite", "dev", "--no-stdin", "--timeout", "100ms", "sleep", "600")
+	err := runExec(e.ctx, api.session())
+
+	assert.Equal(t, timeoutExitCode, exitCode(t, err))
+	assert.Contains(t, e.errOut.String(), "whether it stopped is not known")
+	assert.NotContains(t, e.errOut.String(), "and was stopped")
+
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	require.Len(t, sp.killed, 1)
+	assert.Contains(t, sp.killed[0], "signal=KILL")
+}
+
+// --timeout still applies while a dropped connection is being reattached.
+func TestExecTimeoutWhileReattaching(t *testing.T) {
+	original := timeoutKillGrace
+	timeoutKillGrace = 20 * time.Millisecond
+	t.Cleanup(func() { timeoutKillGrace = original })
+	fastReconnects(t, 30*time.Second)
+
+	api := newSpritesAPI(t)
+	sp := api.addSprite("dev")
+
+	api.exec = func(c *execConn) {
+		c.sessionInfo("12")
+		setFailExec(api, 1_000_000, 503)
+		c.drop(websocket.CloseServiceRestart)
+	}
+
+	e := newEnv(t, newExec(), "--sprite", "dev", "--no-stdin", "--timeout", "200ms", "sleep", "600")
+
+	start := time.Now()
+	err := runExec(e.ctx, api.session())
+
+	assert.Equal(t, timeoutExitCode, exitCode(t, err))
+	assert.Less(t, time.Since(start), 5*time.Second, "the timeout is not held up by reattaching")
+	assert.Contains(t, e.errOut.String(), "whether it stopped is not known")
+
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	require.Len(t, sp.killed, 2)
+	assert.Contains(t, sp.killed[0], "signal=TERM")
+	assert.Contains(t, sp.killed[1], "signal=KILL")
 }
