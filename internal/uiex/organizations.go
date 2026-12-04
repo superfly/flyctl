@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	neturl "net/url"
 
 	"github.com/superfly/flyctl/internal/config"
 )
@@ -86,7 +87,7 @@ func (c *Client) GetOrganization(ctx context.Context, orgSlug string) (*Organiza
 	}
 
 	cfg := config.FromContext(ctx)
-	url := fmt.Sprintf("%s/api/v1/organizations/%s", c.baseUrl, orgSlug)
+	url := fmt.Sprintf("%s/api/v1/organizations/%s", c.baseUrl, neturl.PathEscape(orgSlug))
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
@@ -119,8 +120,26 @@ func (c *Client) GetOrganization(ctx context.Context, orgSlug string) (*Organiza
 
 		return &response.Organization, nil
 	default:
-		return nil, fmt.Errorf("failed to get organization %s (status %d): %s", orgSlug, res.StatusCode, string(body))
+		return nil, &organizationStatusError{
+			msg:    fmt.Sprintf("failed to get organization %s (status %d): %s", orgSlug, res.StatusCode, string(body)),
+			status: res.StatusCode,
+		}
 	}
+}
+
+// ErrOrganizationNotFound matches, with errors.Is, a GetOrganization error for
+// an organization the API doesn't know or won't show this user (HTTP 404).
+var ErrOrganizationNotFound = errors.New("organization not found")
+
+type organizationStatusError struct {
+	msg    string
+	status int
+}
+
+func (e *organizationStatusError) Error() string { return e.msg }
+
+func (e *organizationStatusError) Is(target error) bool {
+	return target == ErrOrganizationNotFound && e.status == http.StatusNotFound
 }
 
 // GetID returns the organization's GraphQL global ID. Together with GetSlug it
