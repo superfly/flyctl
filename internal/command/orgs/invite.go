@@ -24,9 +24,10 @@ by email, and the user stays pending until they accept it.
 
 Pass the organization slug and the email address as arguments. If ` + "`FLY_ORG`" + `
 is set, pass only the email; a slug that names a different organization is
-an error. With neither, you pick from the organizations you
-administer in a terminal, and with no email you're prompted for one; without
-a terminal, both the organization and the email are required.`
+an error. With neither, including when you pass only an email, you pick from
+the organizations you administer in a terminal, and with no email you're
+prompted for one; without a terminal, both the organization and the email
+are required.`
 		short = "Invite a user to an organization by email"
 		usage = "invite [slug] [email]"
 	)

@@ -7,18 +7,17 @@ import (
 	"strings"
 	"time"
 
-	depotmachine "github.com/depot/depot-go/machine"
 	"github.com/moby/buildkit/client"
 	"github.com/superfly/flyctl/internal/uiex"
 )
 
-// Keep SDK client/TLS/Release ownership and the one-second readiness retry.
-// Unlike Connect, retain the last completed error when cancellation wins.
-func connectDepotSDK(ctx context.Context, machine *depotmachine.Machine, meta *uiex.BuilderMeta) (c *client.Client, hostname string, err error) {
-	return connectDepotSDKWithRetry(ctx, machine, meta, time.Second)
+// Keep the one-second readiness retry and retain the last completed error when
+// cancellation wins.
+func connectDepotSDK(ctx context.Context, getClient func(context.Context) (*client.Client, error), meta *uiex.BuilderMeta) (c *client.Client, hostname string, err error) {
+	return connectDepotSDKWithRetry(ctx, getClient, meta, time.Second)
 }
 
-func connectDepotSDKWithRetry(ctx context.Context, machine *depotmachine.Machine, meta *uiex.BuilderMeta, retryDelay time.Duration) (c *client.Client, hostname string, err error) {
+func connectDepotSDKWithRetry(ctx context.Context, getClient func(context.Context) (*client.Client, error), meta *uiex.BuilderMeta, retryDelay time.Duration) (c *client.Client, hostname string, err error) {
 	var last error
 	defer func() {
 		meta.DepotConnectionStage = depotConnectionStage(last)
@@ -39,7 +38,7 @@ func connectDepotSDKWithRetry(ctx context.Context, machine *depotmachine.Machine
 			return nil, "", fmt.Errorf("%w: %w", ctx.Err(), last)
 		}
 		// Keep the hostname from the readiness probe to avoid another ListWorkers after Solve.
-		c, err = machine.Client(ctx)
+		c, err = getClient(ctx)
 		if err == nil {
 			hostname, err = workerHostname(ctx, c)
 		}

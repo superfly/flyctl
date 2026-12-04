@@ -24,7 +24,6 @@ import (
 	"testing/synctest"
 	"time"
 
-	depotmachine "github.com/depot/depot-go/machine"
 	cliv1 "github.com/depot/depot-go/proto/depot/cli/v1"
 	control "github.com/moby/buildkit/api/services/control"
 	"github.com/stretchr/testify/assert"
@@ -138,7 +137,7 @@ func TestDepotFailureReporting(t *testing.T) {
 			}})
 			ios, _, _, _ := iostreams.Test()
 			b := newBuild(42, false)
-			_, buildErr := depotBuild(ctx, ios, ImageOptions{AppName: "test"}, "", b, DepotBuilderScopeOrganization)
+			_, buildErr := depotBuild(ctx, ios, ImageOptions{AppName: "test"}, "", b, DepotBuilderScopeOrganization, depotProvisionTimeout)
 			require.Error(t, buildErr)
 			require.False(t, cancellationWatchdogFired.Load(), "cancellation did not reach the Depot connection")
 			if tc.wantIs != nil {
@@ -311,16 +310,14 @@ func TestDepotSDKReadinessRetry(t *testing.T) {
 			control.RegisterControlServer(server, service)
 			go server.Serve(listener)
 			defer server.Stop()
-			// Machine.Release also owns the acquisition health reporter, so obtain the
-			// machine through the SDK Acquire path rather than constructing it directly.
 			fakeDepotAPI(t, activeConnection("tcp://"+listener.Addr().String(), "builder.test", certPEM, keyPEM))
 			ctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 			defer cancel()
-			machine, err := depotmachine.Acquire(ctx, "local-build", "local-token", "amd64")
+			machine, err := acquireDepotWorker(ctx, "local-build", "local-token")
 			require.NoError(t, err)
-			defer func() { require.NoError(t, machine.Release()) }()
+			defer func() { require.NoError(t, machine.release()) }()
 			meta := &uiex.BuilderMeta{}
-			c, _, err := connectDepotSDKWithRetry(ctx, machine, meta, 10*time.Millisecond)
+			c, _, err := connectDepotSDKWithRetry(ctx, machine.buildkitClient, meta, 10*time.Millisecond)
 			require.Equal(t, int32(2), service.calls.Load())
 			if tc.stall {
 				require.ErrorIs(t, err, context.DeadlineExceeded)
