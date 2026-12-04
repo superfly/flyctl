@@ -123,7 +123,12 @@ if [[ -n "$group" ]]; then
             ;;
     esac
 
-    go_test_args=(-tags=integration -v -timeout=15m)
+    test_timeout=15m
+    if [[ "$group" == "postgres-flex-failover" ]]; then
+        # Three create attempts and their cleanup can exceed the default package timeout.
+        test_timeout=45m
+    fi
+    go_test_args=(-tags=integration -v -timeout="$test_timeout")
     if [[ "$group" == "harness" ]]; then
         go_test_args+=(-race)
     fi
