@@ -419,6 +419,49 @@ func TestCreateUser_JSONErrorDetail(t *testing.T) {
 	}
 }
 
+func TestCreateUser_SuccessStatusBodies(t *testing.T) {
+	cases := []struct {
+		name    string
+		status  int
+		body    string
+		wantErr string
+	}{
+		{"200 ok", http.StatusOK, `{"ok":true,"connection_uri":"postgres://a@h/db"}`, ""},
+		{"201 not ok with detail", http.StatusCreated, `{"ok":false,"errors":{"detail":"role does not exist"}}`,
+			"cluster cluster-xyz-123 did not create the user: role does not exist"},
+		{"201 not ok without detail", http.StatusCreated, `{"ok":false}`,
+			"cluster cluster-xyz-123 did not create the user and gave no reason"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.status)
+				w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+
+			client, ctx, err := setupTestClient(server)
+			if err != nil {
+				t.Fatalf("failed to setup test client: %v", err)
+			}
+
+			_, err = client.CreateUser(ctx, "cluster-xyz-123", CreateUserInput{UserName: "alice", DbName: "db1"})
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+
+				return
+			}
+			if err == nil || err.Error() != tc.wantErr {
+				t.Errorf("expected error %q, got %v", tc.wantErr, err)
+			}
+		})
+	}
+}
+
 // fly mpg users create and fly mpg attach call CreateUserWithRole, so its
 // errors are the ones users see.
 func TestCreateUserWithRole_UnexpectedResponses(t *testing.T) {

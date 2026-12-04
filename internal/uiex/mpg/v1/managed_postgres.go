@@ -154,17 +154,17 @@ func (c *Client) CreateUser(ctx context.Context, id string, input CreateUserInpu
 	}
 
 	switch res.StatusCode {
-	case http.StatusCreated:
+	case http.StatusOK, http.StatusCreated:
 		if err = json.Unmarshal(body, &response); err != nil {
 			return response, fmt.Errorf("could not decode the response from cluster %s (status %d): %w%s", id, res.StatusCode, err, mpg.UserMayExistHint(id))
 		}
 
 		if !response.Ok {
 			if response.Errors.Detail != "" {
-				return response, fmt.Errorf("Failed to create user with error: %s", response.Errors.Detail)
-			} else {
-				return response, fmt.Errorf("Something went wrong creating user. Please try again")
+				return response, fmt.Errorf("cluster %s did not create the user: %s", id, response.Errors.Detail)
 			}
+
+			return response, fmt.Errorf("cluster %s did not create the user and gave no reason", id)
 		}
 
 		return response, nil
