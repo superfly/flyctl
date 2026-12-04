@@ -186,7 +186,9 @@ func TestPostgres_FlexFailover(t *testing.T) {
 	// Retry pg create up to 3 times due to transient volume provisioning and health check timeout issues
 	var pgCreateErr error
 	for attempt := 1; attempt <= 3; attempt++ {
-		result := f.FlyAllowExitFailure(
+		// Return command deadlines to this loop instead of failing the test on
+		// the first timeout, so the cleanup and retry policy below can run.
+		result := f.FlyBestEffort(5*time.Minute,
 			"pg create --flex --org %s --name %s --region %s --initial-cluster-size 3 --vm-size shared-cpu-1x --volume-size 1",
 			f.OrgSlug(), appName, f.PrimaryRegion(),
 		)
