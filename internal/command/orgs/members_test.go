@@ -358,6 +358,10 @@ func TestMemberByEmail(t *testing.T) {
 	_, _, err = memberByEmail(org("Bob@example.com", "bob@Example.com"), "BOB@EXAMPLE.COM")
 	require.ErrorContains(t, err, "more than one member matches")
 
+	// Only ASCII letters fold: the Kelvin sign doesn't match "k".
+	_, _, err = memberByEmail(org("kim@example.com"), "\u212aim@example.com")
+	require.EqualError(t, err, "user not found")
+
 	_, _, err = memberByEmail(org("alice@example.com"), "bob@example.com")
 	require.EqualError(t, err, "user not found")
 }
@@ -385,4 +389,20 @@ func TestSelectOrgSlugNoAdminOrgs(t *testing.T) {
 
 	_, err := selectOrgSlug(ctx, slugBeforeEmailHint, AdminOnly)
 	require.ErrorContains(t, err, "you don't administer any organizations")
+}
+
+// Without a terminal, the error stays typed as non-interactive and says why
+// there's no slug to pass.
+func TestSelectOrgSlugNoAdminOrgsNonInteractive(t *testing.T) {
+	io, _, _, _ := iostreams.Test()
+	ctx := iostreams.NewContext(t.Context(), io)
+	ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
+		ListOrganizationsFunc: func(context.Context, bool) ([]uiex.Organization, error) {
+			return nil, nil
+		},
+	})
+
+	_, err := selectOrgSlug(ctx, slugBeforeEmailHint, AdminOnly)
+	require.True(t, prompt.IsNonInteractive(err))
+	require.EqualError(t, err, "an organization is required when not running interactively: you don't administer any organizations; ask an admin of the organization to run this command")
 }

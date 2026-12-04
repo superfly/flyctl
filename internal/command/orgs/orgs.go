@@ -232,10 +232,15 @@ func selectOrgSlug(ctx context.Context, how string, filters ...Filter) (slug str
 
 		return
 	}
-	if len(orgs) == 0 && adminOnly && iostreams.FromContext(ctx).IsInteractive() {
-		// An empty picker fails with a confusing prompt error. Without a
-		// terminal, orgRequiredError below already explains what to pass.
-		err = errors.New("you don't administer any organizations; ask an admin of the organization to run this command")
+	if len(orgs) == 0 && adminOnly {
+		// An empty picker fails with a confusing prompt error, and a hint
+		// to pass a slug doesn't help when there's none to pass.
+		const noAdminOrgs = "you don't administer any organizations; ask an admin of the organization to run this command"
+		if iostreams.FromContext(ctx).IsInteractive() {
+			err = errors.New(noAdminOrgs)
+		} else {
+			err = orgRequiredError(ctx, nil, noAdminOrgs)
+		}
 
 		return
 	}
