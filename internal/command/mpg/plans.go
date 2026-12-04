@@ -24,7 +24,9 @@ func availablePlans(ctx context.Context, orgSlug string) ([]flaps.ManagedPostgre
 	}
 	known := make([]flaps.ManagedPostgresPlan, 0, len(plans))
 	for _, p := range plans {
-		if _, ok := MPGPlans[p.Plan]; ok {
+		// The API's plan names don't all match the MPGPlans keys' case (#4612).
+		if key, ok := planKey(p.Plan); ok {
+			p.Plan = key
 			known = append(known, p)
 		}
 	}

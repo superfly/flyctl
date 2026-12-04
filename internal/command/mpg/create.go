@@ -3,6 +3,7 @@ package mpg
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"slices"
@@ -34,6 +35,7 @@ Without a terminal, --name and --region are required, so is --org unless
 FLY_ORG is set or you only have a personal organization, and the plan
 defaults to Basic if the organization can use it, otherwise to the cheapest
 plan the organization can use (for example, Developer for Free organizations).
+If flyctl can't fetch the organization's plans, it defaults to Basic.
 
 You can stop waiting with Ctrl+C; the cluster keeps provisioning. Then use
 ` + "`fly mpg status`" + ` to check on it and ` + "`fly mpg attach`" + ` to connect an app.`
@@ -141,10 +143,12 @@ func runCreate(ctx context.Context) error {
 
 		plans, err := availablePlans(requestauth.WithOrganizations(ctx, org.InternalNumericID), slug)
 		if err != nil {
-			if len(plans) == 0 {
+			if len(plans) == 0 || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return err
 			}
-			if !io.IsInteractive() {
+			if io.IsInteractive() {
+				fmt.Fprintf(io.ErrOut, "Warning: %v. Listing every plan; your organization may not be able to use all of them.\n", err)
+			} else {
 				fmt.Fprintf(io.ErrOut, "Warning: %v. Defaulting to Basic; pass --plan to choose.\n", err)
 			}
 		}

@@ -226,6 +226,8 @@ func TestRunCreateDefaultPlan(t *testing.T) {
 		{name: "empty plan list is an error", plans: []flaps.ManagedPostgresPlan{}, wantErr: "no Managed Postgres plans available for organization someone"},
 		{name: "unsupported plans suggest upgrading flyctl", plans: []flaps.ManagedPostgresPlan{{Plan: "future"}}, wantErr: "Managed Postgres plans for organization someone are not supported by this flyctl version; upgrade flyctl"},
 		{name: "failed lookup warns and uses Basic", plansErr: errors.New("lookup failed"), want: "basic", warns: true},
+		{name: "API plan names match in any case", plans: []flaps.ManagedPostgresPlan{{Plan: "DEV-256"}}, want: "dev-256"},
+		{name: "cancelled lookup stops", plansErr: context.Canceled, wantErr: context.Canceled.Error()},
 		{name: "--plan skips the lookup", plansErr: errors.New("lookup failed"), args: []string{"--plan", "developer"}, want: "dev-256"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -250,7 +252,7 @@ func TestRunCreateInteractivePlanLookupFailure(t *testing.T) {
 	// returns ErrNonInteractive even though IsInteractive is true.
 	require.ErrorIs(t, err, prompt.ErrNonInteractive)
 	assert.Empty(t, req)
-	assert.NotContains(t, stderr, "Warning:")
+	assert.Contains(t, stderr, "Warning: lookup failed. Listing every plan")
 	assert.NotContains(t, stderr, "Defaulting to Basic")
 }
 
