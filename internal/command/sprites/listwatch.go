@@ -27,6 +27,20 @@ const (
 
 	// redrawDelay gathers a burst of changes into one redraw.
 	redrawDelay = 200 * time.Millisecond
+
+	// feedHealthy is how long a change feed must have lasted for it to be
+	// opened again at once when it ends. One that ends sooner is reopened
+	// after a delay that doubles each time, so a feed that keeps breaking
+	// doesn't have the list reloaded as fast as the API answers.
+	feedHealthy = 30 * time.Second
+)
+
+// feedRetryInitial and feedRetryMax bound the delay before reopening a
+// change feed that ended or failed to open soon after the last one opened.
+// They are variables so tests need not wait for them.
+var (
+	feedRetryInitial = time.Second
+	feedRetryMax     = 30 * time.Second
 )
 
 // feedUnavailable is why the change feed could not be opened, such as a
@@ -34,6 +48,21 @@ const (
 type feedUnavailable struct{ err error }
 
 func (e *feedUnavailable) Error() string { return e.err.Error() }
+
+// feedBroken is a change feed that stopped without ending, or a listing or
+// reopening that failed in a way that may pass. The feed is opened again.
+type feedBroken struct{ err error }
+
+func (e *feedBroken) Error() string { return e.err.Error() }
+
+func (e *feedBroken) Unwrap() error { return e.err }
+
+// isRetryable reports whether err, from opening the change feed or listing
+// the sprites, may pass: the connection failed, or the API was unavailable.
+// Anything else, such as a 4xx, will not change on a retry.
+func isRetryable(err error) bool {
+	return isConnectionDrop(err) || isTransient(err)
+}
 
 // watchList keeps the list on screen up to date until the context is
 // cancelled: from the organization's change feed, or by listing again every
@@ -54,21 +83,45 @@ func watchList(ctx context.Context, s *session, prefix string) error {
 		return flyerr.WithSuggestion(errors.New("--watch is not supported for non-interactive sessions"), suggestion)
 	}
 
+	delay := feedRetryInitial
+
 	for {
+		opened := time.Now()
 		err := followList(ctx, s, prefix)
 
-		var unavailable *feedUnavailable
+		var (
+			unavailable *feedUnavailable
+			broken      *feedBroken
+		)
 
 		switch {
 		case ctx.Err() != nil:
 			return nil
 		case errors.As(err, &unavailable):
 			return pollList(ctx, s, prefix, unavailable.err)
-		case err != nil:
+		case err != nil && !errors.As(err, &broken):
 			return err
 		}
-		// The feed ended, as it does after an hour: open it again and list
-		// again, so no change falls between the two.
+
+		// The feed ended, as it does after an hour, or broke: open it again
+		// and list again, so no change falls between the two. A feed that
+		// lasted is reopened at once; one that didn't waits, longer each time.
+		if time.Since(opened) >= feedHealthy {
+			delay = feedRetryInitial
+			continue
+		}
+
+		if err != nil {
+			fmt.Fprintf(ios.ErrOut, "The change feed was lost (%v); reconnecting in %s...\n", err, delay)
+		}
+
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(delay):
+		}
+
+		delay = min(delay*2, feedRetryMax)
 	}
 }
 
@@ -98,7 +151,13 @@ func followList(ctx context.Context, s *session, prefix string) error {
 	path := "/v1/changefeed?timeout_ms=" + strconv.FormatInt(changefeedTimeout.Milliseconds(), 10)
 
 	resp, err := s.apiStream(ctx, http.MethodGet, path, nil)
-	if err != nil {
+	switch {
+	case err == nil:
+	case isRetryable(err):
+		// A network failure says nothing about whether the feed is
+		// available; only a refusal does.
+		return &feedBroken{err}
+	default:
 		return &feedUnavailable{err}
 	}
 	defer resp.Body.Close() //nolint:errcheck
@@ -116,6 +175,10 @@ func followList(ctx context.Context, s *session, prefix string) error {
 
 	result, err := s.Client.ListAllSpritesResult(ctx, prefix, nil)
 	if err != nil {
+		if isRetryable(err) {
+			return &feedBroken{err}
+		}
+
 		return listError(err)
 	}
 
@@ -138,8 +201,12 @@ func followList(ctx context.Context, s *session, prefix string) error {
 		case ev, ok := <-events:
 			if !ok {
 				// The feed broke; open it again.
-				<-readErr
-				return nil
+				err := <-readErr
+				if err == nil {
+					err = errors.New("the change feed closed")
+				}
+
+				return &feedBroken{err}
 			}
 
 			done, err := view.apply(ev)

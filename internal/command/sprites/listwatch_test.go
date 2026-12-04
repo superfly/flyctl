@@ -182,6 +182,65 @@ func TestListWatchPollsWithoutChangefeed(t *testing.T) {
 	assert.Contains(t, e.out.String(), "the change feed is not available: a full-access token is required")
 }
 
+// A feed that fails to open with a 503, or breaks right after opening, is
+// opened again after a growing delay rather than at once, and is not given
+// up for polling.
+func TestListWatchRetriesBrokenChangefeed(t *testing.T) {
+	initial, maxDelay := feedRetryInitial, feedRetryMax
+	feedRetryInitial, feedRetryMax = 50*time.Millisecond, 200*time.Millisecond
+	t.Cleanup(func() { feedRetryInitial, feedRetryMax = initial, maxDelay })
+
+	var (
+		mu     sync.Mutex
+		opens  []time.Time
+		cancel context.CancelFunc
+	)
+
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/changefeed":
+			mu.Lock()
+			opens = append(opens, time.Now())
+			n := len(opens)
+			mu.Unlock()
+
+			switch {
+			case n == 1:
+				w.WriteHeader(http.StatusServiceUnavailable)
+			case n < 4:
+				// Following, then cut off without a word.
+				w.Header().Set("Content-Type", "application/x-ndjson")
+				_, _ = w.Write([]byte(`{"type":"changefeed_status","status":"following"}` + "\n"))
+			default:
+				cancel()
+			}
+		case "/v1/sprites":
+			writeJSONResponse(w, map[string]any{"sprites": []any{map[string]any{"name": "alpha", "status": "running"}}})
+		}
+	})
+
+	e := newEnv(t, newList(), "--watch")
+	e.ios.SetStdinTTY(true)
+	e.ios.SetStdoutTTY(true)
+
+	var ctx context.Context
+	ctx, cancel = context.WithCancel(e.ctx)
+	defer cancel()
+
+	require.NoError(t, runList(ctx, testSession(api)))
+
+	mu.Lock()
+	defer mu.Unlock()
+
+	require.Len(t, opens, 4)
+	for i, want := range []time.Duration{50 * time.Millisecond, 100 * time.Millisecond, 200 * time.Millisecond} {
+		assert.GreaterOrEqual(t, opens[i+1].Sub(opens[i]), want, "reopen %d waits", i+1)
+	}
+
+	assert.NotContains(t, e.out.String(), "the change feed is not available", "a 503 is not a reason to poll")
+	assert.Contains(t, e.errOut.String(), "The change feed was lost")
+}
+
 func TestListStatus(t *testing.T) {
 	for in, want := range map[string]string{
 		"running": "running", "resuming": "running", "warm_stopped": "warm", "suspending": "warm",
