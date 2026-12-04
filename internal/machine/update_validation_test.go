@@ -26,6 +26,7 @@ func TestUpdateRejectsInvalidGuestBeforeCallingAPI(t *testing.T) {
 			guest:       fly.MachineGuest{CPUKind: "turbo", CPUs: 1, MemoryMB: 256},
 			reason:      invalidCpuKind,
 			description: "The CPU kind given: turbo, is not valid",
+			suggestion:  "Valid values are [performance shared]",
 		},
 		{
 			name:        "CPU count not offered",
