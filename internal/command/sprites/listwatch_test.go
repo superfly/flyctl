@@ -2,14 +2,22 @@ package sprites
 
 import (
 	"context"
+	"crypto/x509"
+	"errors"
+	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	sprites "github.com/superfly/sprites-go"
 
 	"github.com/superfly/flyctl/internal/flyerr"
 )
@@ -239,6 +247,188 @@ func TestListWatchRetriesBrokenChangefeed(t *testing.T) {
 
 	assert.NotContains(t, e.out.String(), "the change feed is not available", "a 503 is not a reason to poll")
 	assert.Contains(t, e.errOut.String(), "The change feed was lost")
+}
+
+func fastFeedRetries(t *testing.T) {
+	t.Helper()
+
+	initial, maxDelay, giveUp, interval := feedRetryInitial, feedRetryMax, feedGiveUp, watchInterval
+	feedRetryInitial, feedRetryMax, feedGiveUp, watchInterval = 5*time.Millisecond, 20*time.Millisecond, time.Minute, 20*time.Millisecond
+	t.Cleanup(func() {
+		feedRetryInitial, feedRetryMax, feedGiveUp, watchInterval = initial, maxDelay, giveUp, interval
+	})
+}
+
+// watchUntil runs list --watch against handler, which is given a cancel
+// function to stop the watch with, as Ctrl+C would.
+func watchUntil(t *testing.T, handler func(cancel context.CancelFunc, w http.ResponseWriter, r *http.Request)) *testEnv {
+	t.Helper()
+
+	var cancel context.CancelFunc
+
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) { handler(cancel, w, r) })
+
+	e := newEnv(t, newList(), "--watch")
+	e.ios.SetStdinTTY(true)
+	e.ios.SetStdoutTTY(true)
+
+	var ctx context.Context
+	ctx, cancel = context.WithCancel(e.ctx)
+	defer cancel()
+
+	done := make(chan error, 1)
+	go func() { done <- runList(ctx, testSession(api)) }()
+
+	select {
+	case err := <-done:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		t.Fatal("watch did not stop")
+	}
+
+	return e
+}
+
+func writeSprites(w http.ResponseWriter) {
+	writeJSONResponse(w, map[string]any{"sprites": []any{map[string]any{"name": "alpha", "status": "running"}}})
+}
+
+// A connection cut before the feed says it is following is a blip, not a
+// reason to poll for the rest of the run.
+func TestListWatchFeedCutBeforeFollowingIsRetried(t *testing.T) {
+	fastFeedRetries(t)
+
+	var feeds atomic.Int32
+
+	e := watchUntil(t, func(cancel context.CancelFunc, w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/changefeed":
+			if feeds.Add(1) == 1 {
+				// Promise a body, then cut the connection.
+				conn, buf, err := w.(http.Hijacker).Hijack()
+				require.NoError(t, err)
+				_, _ = buf.WriteString("HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: 1000\r\n\r\n{\"type\":")
+				_ = buf.Flush()
+				_ = conn.Close()
+
+				return
+			}
+
+			cancel()
+		case "/v1/sprites":
+			writeSprites(w)
+		}
+	})
+
+	assert.NotContains(t, e.out.String(), "the change feed is not available")
+	assert.Contains(t, e.errOut.String(), "The change feed was lost")
+	assert.EqualValues(t, 2, feeds.Load())
+}
+
+// An error event on a live feed reopens it rather than ending the watch.
+func TestListWatchErrorEventReopensFeed(t *testing.T) {
+	fastFeedRetries(t)
+
+	var feeds atomic.Int32
+
+	e := watchUntil(t, func(cancel context.CancelFunc, w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/changefeed":
+			if feeds.Add(1) > 1 {
+				cancel()
+				return
+			}
+
+			w.Header().Set("Content-Type", "application/x-ndjson")
+			_, _ = w.Write([]byte(`{"type":"changefeed_status","status":"following"}` + "\n" +
+				`{"type":"error","error":"backend_restarting","message":"the API is restarting"}` + "\n"))
+		case "/v1/sprites":
+			writeSprites(w)
+		}
+	})
+
+	assert.EqualValues(t, 2, feeds.Load())
+	assert.Contains(t, e.errOut.String(), "The change feed was lost")
+}
+
+// A feed that never gets to following is given up on for polling, rather
+// than retried forever with the list never drawn.
+func TestListWatchGivesUpOnFailingFeed(t *testing.T) {
+	fastFeedRetries(t)
+	feedGiveUp = 50 * time.Millisecond
+
+	var lists atomic.Int32
+
+	e := watchUntil(t, func(cancel context.CancelFunc, w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/changefeed":
+			w.WriteHeader(http.StatusServiceUnavailable)
+		case "/v1/sprites":
+			if lists.Add(1) == 2 {
+				cancel()
+			}
+
+			writeSprites(w)
+		}
+	})
+
+	assert.Contains(t, e.out.String(), "alpha")
+	assert.Contains(t, e.out.String(), "the change feed is not available")
+}
+
+// While polling, one failed listing keeps the last list and tries again.
+func TestListWatchPollingSurvivesTransientListFailure(t *testing.T) {
+	fastFeedRetries(t)
+
+	var lists atomic.Int32
+
+	e := watchUntil(t, func(cancel context.CancelFunc, w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/changefeed":
+			w.WriteHeader(http.StatusForbidden)
+			writeJSONResponse(w, map[string]any{"error": "forbidden", "message": "a full-access token is required"})
+		case "/v1/sprites":
+			switch lists.Add(1) {
+			case 2:
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			case 3:
+				cancel()
+			}
+
+			writeSprites(w)
+		}
+	})
+
+	assert.Contains(t, e.errOut.String(), "Listing the sprites failed")
+	assert.GreaterOrEqual(t, lists.Load(), int32(3))
+}
+
+func TestIsRetryable(t *testing.T) {
+	retryable := []error{
+		&sprites.APIError{StatusCode: 503},
+		&sprites.APIError{StatusCode: 504},
+		syscall.ECONNRESET,
+		io.ErrUnexpectedEOF,
+		&url.Error{Op: "Get", URL: "https://api.example", Err: &net.DNSError{Err: "no such host", Name: "api.example"}},
+		&url.Error{Op: "Get", URL: "https://api.example", Err: &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}},
+	}
+	for _, err := range retryable {
+		assert.True(t, isRetryable(err), "%v", err)
+	}
+
+	permanent := []error{
+		nil,
+		context.Canceled,
+		&sprites.APIError{StatusCode: 500},
+		&sprites.APIError{StatusCode: 501},
+		&sprites.APIError{StatusCode: 404},
+		&url.Error{Op: "Get", URL: "https://api.example", Err: x509.UnknownAuthorityError{}},
+		errors.New("tls: failed to verify certificate"),
+	}
+	for _, err := range permanent {
+		assert.False(t, isRetryable(err), "%v", err)
+	}
 }
 
 func TestListStatus(t *testing.T) {

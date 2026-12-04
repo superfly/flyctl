@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	sprites "github.com/superfly/sprites-go"
@@ -17,11 +19,11 @@ import (
 	"github.com/superfly/flyctl/iostreams"
 )
 
-const (
-	// watchInterval is how often `list --watch` lists the sprites again
-	// where the change feed is not available.
-	watchInterval = 2 * time.Second
+// watchInterval is how often `list --watch` lists the sprites again where
+// the change feed is not available. It is a variable so tests need not wait.
+var watchInterval = 2 * time.Second
 
+const (
 	// changefeedTimeout is the longest the API holds a change feed open.
 	changefeedTimeout = time.Hour
 
@@ -36,11 +38,13 @@ const (
 )
 
 // feedRetryInitial and feedRetryMax bound the delay before reopening a
-// change feed that ended or failed to open soon after the last one opened.
+// change feed that ended or failed soon after it was following. feedGiveUp is
+// how long the feed may keep failing to follow before watch polls instead.
 // They are variables so tests need not wait for them.
 var (
 	feedRetryInitial = time.Second
 	feedRetryMax     = 30 * time.Second
+	feedGiveUp       = 5 * time.Minute
 )
 
 // feedUnavailable is why the change feed could not be opened, such as a
@@ -57,11 +61,44 @@ func (e *feedBroken) Error() string { return e.err.Error() }
 
 func (e *feedBroken) Unwrap() error { return e.err }
 
-// isRetryable reports whether err, from opening the change feed or listing
-// the sprites, may pass: the connection failed, or the API was unavailable.
-// Anything else, such as a 4xx, will not change on a retry.
+// isRetryable reports whether err, from opening or reading the change feed
+// or listing the sprites, may pass: the connection was refused, reset, cut
+// off or timed out, the name didn't resolve, or the API answered 502, 503 or
+// 504. Anything else, such as a certificate error or another status, will
+// not change on a retry.
 func isRetryable(err error) bool {
-	return isConnectionDrop(err) || isTransient(err)
+	if err == nil || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
+	}
+
+	gateway := func(status int) bool {
+		return status == http.StatusBadGateway || status == http.StatusServiceUnavailable || status == http.StatusGatewayTimeout
+	}
+
+	var apiErr *sprites.APIError
+	if errors.As(err, &apiErr) && apiErr.StatusCode != 0 {
+		return gateway(apiErr.StatusCode)
+	}
+
+	if m := httpStatusRegex.FindStringSubmatch(err.Error()); m != nil {
+		status, _ := strconv.Atoi(m[1])
+		return gateway(status)
+	}
+
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.Is(err, net.ErrClosed) ||
+		errors.Is(err, syscall.ECONNRESET) || errors.Is(err, syscall.ECONNREFUSED) ||
+		errors.Is(err, syscall.ECONNABORTED) || errors.Is(err, syscall.EPIPE) {
+		return true
+	}
+
+	var dnsErr *net.DNSError
+	if errors.As(err, &dnsErr) {
+		return true
+	}
+
+	var netErr net.Error
+
+	return errors.As(err, &netErr) && netErr.Timeout()
 }
 
 // watchList keeps the list on screen up to date until the context is
@@ -83,11 +120,16 @@ func watchList(ctx context.Context, s *session, prefix string) error {
 		return flyerr.WithSuggestion(errors.New("--watch is not supported for non-interactive sessions"), suggestion)
 	}
 
-	delay := feedRetryInitial
+	var (
+		delay = feedRetryInitial
+		// failingSince is when the feed last stopped following, if it has
+		// failed to follow since.
+		failingSince time.Time
+	)
 
 	for {
-		opened := time.Now()
-		err := followList(ctx, s, prefix)
+		var following time.Time
+		err := followList(ctx, s, prefix, &following)
 
 		var (
 			unavailable *feedUnavailable
@@ -103,16 +145,35 @@ func watchList(ctx context.Context, s *session, prefix string) error {
 			return err
 		}
 
+		if !following.IsZero() {
+			failingSince = time.Time{}
+		} else if failingSince.IsZero() {
+			failingSince = time.Now()
+		} else if time.Since(failingSince) >= feedGiveUp {
+			// Failing for this long is not a blip.
+			return pollList(ctx, s, prefix, err)
+		}
+
 		// The feed ended, as it does after an hour, or broke: open it again
 		// and list again, so no change falls between the two. A feed that
-		// lasted is reopened at once; one that didn't waits, longer each time.
-		if time.Since(opened) >= feedHealthy {
+		// followed for a while is reopened at once; otherwise each reopen
+		// waits longer than the last.
+		healthy := !following.IsZero() && time.Since(following) >= feedHealthy
+		if healthy {
 			delay = feedRetryInitial
-			continue
 		}
 
 		if err != nil {
-			fmt.Fprintf(ios.ErrOut, "The change feed was lost (%v); reconnecting in %s...\n", err, delay)
+			wait := delay
+			if healthy {
+				wait = 0
+			}
+
+			fmt.Fprintf(ios.ErrOut, "The change feed was lost (%v); reconnecting in %s...\n", err, wait)
+		}
+
+		if healthy {
+			continue
 		}
 
 		select {
@@ -141,8 +202,9 @@ func forwardEvents(ctx context.Context, body io.Reader, events chan<- *apiEvent,
 
 // followList opens the change feed, lists the sprites, and redraws the list
 // as changes arrive, until the feed ends. It returns nil when the feed ends
-// normally or breaks, to be opened again.
-func followList(ctx context.Context, s *session, prefix string) error {
+// normally and a *feedBroken when it breaks, to be opened again. following is
+// set to when the feed started following, if it did.
+func followList(ctx context.Context, s *session, prefix string, following *time.Time) error {
 	ios := iostreams.FromContext(ctx)
 
 	ctx, cancel := context.WithCancel(ctx)
@@ -172,6 +234,8 @@ func followList(ctx context.Context, s *session, prefix string) error {
 	if err := awaitFollowing(ctx, events, readErr); err != nil {
 		return err
 	}
+
+	*following = time.Now()
 
 	result, err := s.Client.ListAllSpritesResult(ctx, prefix, nil)
 	if err != nil {
@@ -210,8 +274,13 @@ func followList(ctx context.Context, s *session, prefix string) error {
 			}
 
 			done, err := view.apply(ev)
-			if err != nil || done {
-				return err
+			if err != nil {
+				// An error event or an unreadable line: open the feed again.
+				return &feedBroken{err}
+			}
+
+			if done {
+				return nil
 			}
 
 			redraw.Reset(redrawDelay)
@@ -227,12 +296,15 @@ func awaitFollowing(ctx context.Context, events <-chan *apiEvent, readErr <-chan
 			return nil
 		case ev, ok := <-events:
 			if !ok {
+				// Cut off before it started, mid-line or not. Only the API
+				// saying so makes the feed unavailable; a feed that keeps
+				// failing like this is given up on after feedGiveUp.
 				err := <-readErr
 				if err == nil {
 					err = errors.New("the change feed ended before it started")
 				}
 
-				return &feedUnavailable{err}
+				return &feedBroken{err}
 			}
 
 			switch ev.Type {
@@ -459,12 +531,26 @@ func pollList(ctx context.Context, s *session, prefix string, why error) error {
 
 	for {
 		result, err := s.Client.ListAllSpritesResult(ctx, prefix, nil)
+
+		switch {
+		case err == nil:
+		case ctx.Err() != nil:
+			return nil
+		case isRetryable(err):
+			// Keep the last list on screen and try again at the next tick.
+			fmt.Fprintf(ios.ErrOut, "Listing the sprites failed (%v); trying again in %s...\n", err, watchInterval)
+		default:
+			return listError(err)
+		}
+
 		if err != nil {
-			if ctx.Err() != nil {
+			select {
+			case <-ctx.Done():
 				return nil
+			case <-ticker.C:
 			}
 
-			return listError(err)
+			continue
 		}
 
 		fmt.Fprint(ios.Out, "\033[H\033[2J")
