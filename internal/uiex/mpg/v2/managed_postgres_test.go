@@ -99,26 +99,38 @@ func TestRestoreClusterBackup_NamePayload(t *testing.T) {
 	}
 }
 
-// A 2xx that names no user isn't reported as success: attach would fall back
-// to the cluster's default credentials. The user may exist, so say how to
-// check.
-func TestCreateUserWithRole_NoNameIsAnError(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusCreated)
-		w.Write([]byte(`{"ok":true,"connection_uri":"postgres://u:p@h/db"}`))
-	}))
-	defer server.Close()
-
-	client, ctx, err := setupTestClient(server)
-	if err != nil {
-		t.Fatalf("failed to setup test client: %v", err)
+// The API answers 2xx only on success, with pg-admin's user as data
+// ({"username", "password", "role"}) or {} when pg-admin sent no body. Neither
+// has "name", so the user comes from "username" or the request.
+func TestCreateUserWithRole_ServerSuccessShapes(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want User
+	}{
+		{"pg-admin user", `{"data":{"username":"alice","password":"pw","role":"ROLE_WRITER"}}`, User{Name: "alice", Role: "ROLE_WRITER"}},
+		{"empty data", `{"data":{}}`, User{Name: "alice", Role: "writer"}},
 	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
 
-	_, err = client.CreateUserWithRole(ctx, "c-1", CreateUserWithRoleInput{})
-	want := "the API returned status 201 for cluster c-1 but no user: the response named no user" +
-		"; the user may have been created anyway, so run `fly mpg users list c-1` before retrying"
-	if err == nil || err.Error() != want {
-		t.Errorf("expected error %q, got %v", want, err)
+			client, ctx, err := setupTestClient(server)
+			if err != nil {
+				t.Fatalf("failed to setup test client: %v", err)
+			}
+
+			res, err := client.CreateUserWithRole(ctx, "c-1", CreateUserWithRoleInput{Username: "alice", Role: "writer"})
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if res.Data != tc.want {
+				t.Errorf("got %+v, want %+v", res.Data, tc.want)
+			}
+		})
 	}
 }
 
@@ -155,13 +167,6 @@ func TestCreateUserWithRole_UnexpectedResponses(t *testing.T) {
 			status: http.StatusConflict,
 			body:   `{"connection_uri":"postgres://u:secret@host/db"}`,
 			want:   `the API returned status 409 for cluster c-1: {"connection_uri":"postgres://u:REDACTED@host/db"}`,
-		},
-		{
-			name:   "success with an error body and no user",
-			status: http.StatusCreated,
-			body:   `{"errors":{"detail":"role does not exist"}}`,
-			want: "the API returned status 201 for cluster c-1 but no user: role does not exist" +
-				"; the user may have been created anyway, so run `fly mpg users list c-1` before retrying",
 		},
 		{
 			name:   "success that isn't JSON",

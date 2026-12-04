@@ -127,7 +127,7 @@ func TestPublicCreateUserError(t *testing.T) {
 		{"credentials are redacted", apiErr(500, `{"uri":"postgres://u:secret@h/db"}`),
 			`the API returned status 500 for cluster c-1: {"uri":"postgres://u:REDACTED@h/db"}` + hint},
 		{"transport failure is hinted", &url.Error{Op: "Post", URL: "https://api/postgres/c-1/users", Err: context.DeadlineExceeded},
-			"could not create the user in cluster c-1: Post \"https://api/postgres/c-1/users\": context deadline exceeded" + hint},
+			"no response from the API for cluster c-1: Post \"https://api/postgres/c-1/users\": context deadline exceeded" + hint},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -169,7 +169,7 @@ func TestTransportCreateUserError(t *testing.T) {
 			if got := strings.HasSuffix(err.Error(), hint); got != tc.wantHint {
 				t.Errorf("hint = %v, want %v: %q", got, tc.wantHint, err.Error())
 			}
-			if !strings.HasPrefix(err.Error(), "could not create the user in cluster c-1: ") {
+			if !strings.HasPrefix(err.Error(), "no response from the API for cluster c-1: ") {
 				t.Errorf("unexpected text %q", err.Error())
 			}
 			if !errors.Is(err, tc.err) {

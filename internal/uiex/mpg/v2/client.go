@@ -496,12 +496,21 @@ func (c *Client) CreateUserWithRole(ctx context.Context, id string, input Create
 
 	switch res.StatusCode {
 	case http.StatusOK, http.StatusCreated:
-		if err = json.Unmarshal(body, &response); err != nil {
+		// The API answers 2xx only when the user was created. Its data is
+		// pg-admin's user, {"username", "password", "role"}, or {} when
+		// pg-admin sent no body; it has no "name". So the created user is the
+		// requested one unless the response says otherwise.
+		var created struct {
+			Data struct {
+				Name     string `json:"name"`
+				Username string `json:"username"`
+				Role     string `json:"role"`
+			} `json:"data"`
+		}
+		if err = json.Unmarshal(body, &created); err != nil {
 			return response, fmt.Errorf("could not decode the API response for cluster %s (status %d): %w%s", id, res.StatusCode, err, mpg.UserMayExistHint(id))
 		}
-		if response.Data.Name == "" {
-			return response, mpg.NoUserError(id, res.StatusCode, body)
-		}
+		response.Data = User{Name: firstNonEmpty(created.Data.Name, created.Data.Username, input.Username), Role: firstNonEmpty(created.Data.Role, input.Role)}
 
 		return response, nil
 	case http.StatusNotFound:
@@ -1111,4 +1120,14 @@ func (c *Client) DeleteAttachment(ctx context.Context, clusterId string, appName
 	default:
 		return response, fmt.Errorf("failed to delete attachment (status %d): %s", res.StatusCode, string(body))
 	}
+}
+
+func firstNonEmpty(values ...string) string {
+	for _, v := range values {
+		if v != "" {
+			return v
+		}
+	}
+
+	return ""
 }

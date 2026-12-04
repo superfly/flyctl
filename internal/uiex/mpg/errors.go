@@ -117,8 +117,9 @@ func CreateUserError(clusterID string, status int, body []byte) error {
 const MaxResponseBody = 1 << 20
 
 // NoUserError reports a 2xx create user response that names no user, such
-// as an error body sent with a success status. It shows the API's message if
-// the body has one. Pass status 0 when the caller can't see the response. The request may have created the user, so it says how to
+// as an error body sent with a success status. Given the body, it shows the
+// API's message if there is one. Pass status 0 and no body when the caller
+// can't see the response. The request may have created the user, so it says how to
 // check: reporting success would let attach fall back to the cluster's
 // default credentials, or print a user that doesn't exist.
 func NoUserError(clusterID string, status int, body []byte) error {
@@ -208,7 +209,7 @@ func TransportCreateUserError(clusterID string, err error) error {
 	}
 
 	return &createUserErr{
-		msg: fmt.Sprintf("could not create the user in cluster %s: %v%s", clusterID, err, hint),
+		msg: fmt.Sprintf("no response from the API for cluster %s: %v%s", clusterID, err, hint),
 		err: err,
 	}
 }
