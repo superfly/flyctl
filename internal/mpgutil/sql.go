@@ -84,8 +84,12 @@ func (r row) MarshalJSON() ([]byte, error) {
 // client instead of psql. It's used for --json, and when psql isn't
 // installed. Each command or file is sent as one simple query, as psql -c
 // does: a file's statements run in one implicit transaction unless the file
-// manages transactions itself. psql meta-commands (\copy, \i, \set...) and
-// COPY ... FROM STDIN or TO STDOUT are rejected before connecting.
+// manages transactions itself. Rows after COPY ... FROM STDIN, up to a line
+// holding only \. as in pg_dump output, are loaded too: a file with them is
+// sent as several queries inside BEGIN and COMMIT, so it still succeeds or
+// fails as a whole unless it commits itself. Other psql meta-commands (\copy, \i,
+// \set...), except pg_dump's \restrict and \unrestrict, and COPY whose
+// data isn't inline are rejected before connecting.
 //
 // A command or file's results are kept until all of its statements have
 // run: if one fails, the earlier ones roll back with it, so their results
@@ -133,13 +137,13 @@ func RunBuiltin(ctx context.Context, connectURL string, options PsqlOptions) err
 		results []statementResult
 		runErr  error
 	)
-	for _, script := range scripts {
+	for _, s := range scripts {
 		if err := ctx.Err(); err != nil {
 			runErr = err
 			break
 		}
 		var scriptResults []statementResult
-		err := execScript(queryCtx, conn, script, func(res statementResult) {
+		err := execScript(queryCtx, ctx, conn, s, func(res statementResult) {
 			scriptResults = append(scriptResults, res)
 		})
 		if err != nil {
@@ -192,10 +196,38 @@ func cancelQuery(conn *pgconn.PgConn) {
 
 var copyStdio = regexp.MustCompile(`(?is)\bcopy\b[^;]*\b(from\s+stdin|to\s+stdout)\b`)
 
+// copyFromStdinStatement matches a whole COPY ... FROM STDIN statement, as
+// pg_dump writes before each table's rows.
+var copyFromStdinStatement = regexp.MustCompile(`(?is)^\s*copy\b[^;]*\bfrom\s+stdin\b[^;]*;$`)
+
+// script is one --command or --file, split into the SQL to send as simple
+// queries and the COPY ... FROM STDIN statements whose rows follow them
+// inline, as in pg_dump output.
+type script []scriptPart
+
+// scriptPart is SQL to run as one simple query or, when copy is set, one
+// COPY ... FROM STDIN statement and its rows, in COPY's text or CSV format.
+type scriptPart struct {
+	sql  string
+	copy bool
+	data string
+}
+
+// hasCopy reports whether the script loads rows with COPY.
+func (s script) hasCopy() bool {
+	for _, part := range s {
+		if part.copy {
+			return true
+		}
+	}
+
+	return false
+}
+
 // scripts returns the SQL to run: each --command, or each --file's contents
 // ("-" reads stdin), rejecting psql meta-commands the builtin client can't run.
-func (o PsqlOptions) scripts(stdin io.Reader) ([]string, error) {
-	scripts := append([]string(nil), o.Commands...)
+func (o PsqlOptions) scripts(stdin io.Reader) ([]script, error) {
+	texts := append([]string(nil), o.Commands...)
 	for _, file := range o.Files {
 		var (
 			data []byte
@@ -209,30 +241,176 @@ func (o PsqlOptions) scripts(stdin io.Reader) ([]string, error) {
 		if err != nil {
 			return nil, fmt.Errorf("failed to read SQL file: %w", err)
 		}
-		scripts = append(scripts, string(data))
+		texts = append(texts, string(data))
 	}
 
-	for _, script := range scripts {
-		// Check SQL code only: a line inside a string, a dollar-quoted
-		// function body or a comment can start with a backslash too.
-		// sqlCode keeps every byte's position, so the meta-command is at the
-		// same line and column in script.
-		code := sqlCode(script)
-		lines := strings.Split(script, "\n")
-		for n, line := range strings.Split(code, "\n") {
-			if trimmed := strings.TrimLeftFunc(line, unicode.IsSpace); strings.HasPrefix(trimmed, `\`) {
-				meta := strings.TrimSpace(lines[n][len(line)-len(trimmed):])
-				return nil, fmt.Errorf("line %d: `%s` is a psql meta-command, which needs psql installed; flyctl's built-in client runs only SQL", n+1, meta)
-			}
+	scripts := make([]script, 0, len(texts))
+	for _, text := range texts {
+		s, err := parseScript(text)
+		if err != nil {
+			return nil, err
 		}
-		// The built-in client neither sends COPY data (the server would wait
-		// forever) nor prints it.
-		if copyStdio.MatchString(code) {
-			return nil, errors.New("COPY ... FROM STDIN and COPY ... TO STDOUT need psql installed; with flyctl's built-in client, use INSERT and SELECT instead")
-		}
+		scripts = append(scripts, s)
 	}
 
 	return scripts, nil
+}
+
+// parseScript splits text at each COPY ... FROM STDIN statement that is
+// followed by its rows and a line holding only \. (as in pg_dump output),
+// and checks the SQL around them with checkSQL. The rows aren't checked:
+// they may start with \N (NULL) or hold quotes and semicolons. A script
+// without such rows is one part, the whole text.
+func parseScript(text string) (script, error) {
+	var parts script
+	pos, line := 0, 1 // start of the text not yet in parts, and its line
+	for {
+		rest := text[pos:]
+		copyStart, copyEnd, dataStart := nextCopy(rest)
+		if copyStart < 0 {
+			break
+		}
+
+		dataEnd, after, ok := copyDataEnd(rest, dataStart)
+		if !ok {
+			return nil, fmt.Errorf("line %d: the COPY ... FROM STDIN rows starting here have no closing line holding only \\.", line+strings.Count(rest[:dataStart], "\n"))
+		}
+		sql, err := checkSQL(rest[:copyStart], line)
+		if err != nil {
+			return nil, err
+		}
+		if strings.TrimSpace(sqlCode(sql)) != "" {
+			parts = append(parts, scriptPart{sql: sql})
+		}
+		parts = append(parts, scriptPart{sql: strings.TrimSpace(rest[copyStart:copyEnd]), copy: true, data: rest[dataStart:dataEnd]})
+		pos += after
+		line += strings.Count(rest[:after], "\n")
+	}
+
+	sql, err := checkSQL(text[pos:], line)
+	if err != nil {
+		return nil, err
+	}
+	if len(parts) == 0 || strings.TrimSpace(sqlCode(sql)) != "" {
+		parts = append(parts, scriptPart{sql: sql})
+	}
+
+	return parts, nil
+}
+
+// nextCopy finds the first COPY ... FROM STDIN statement in text whose rows
+// start on the next line. It returns where the statement starts and ends
+// and where its rows start, or copyStart -1 if there is none. It reads text
+// only up to that statement: the rows after it aren't SQL.
+func nextCopy(text string) (copyStart, copyEnd, dataStart int) {
+	copyStart = -1
+	stmtStart := 0
+	scanSQL(text, func(code string, i int) bool {
+		start := skipRestrictLines(code, stmtStart)
+		stmtStart = i + 1
+		if !copyFromStdinStatement.MatchString(code[start : i+1]) {
+			return false
+		}
+		// The rows start on the next line. Without them, this COPY
+		// expects its data from stdin, which checkSQL rejects.
+		lineEnd := strings.IndexByte(text[i+1:], '\n')
+		if lineEnd < 0 || strings.TrimSpace(text[i+1:i+1+lineEnd]) != "" {
+			return false
+		}
+		copyStart, copyEnd, dataStart = start, i+1, i+1+lineEnd+1
+
+		return true
+	})
+
+	return copyStart, copyEnd, dataStart
+}
+
+// skipRestrictLines returns where the statement starting at code[start]
+// really starts, past blank space and pg_dump's \restrict and \unrestrict
+// lines, which aren't part of it.
+func skipRestrictLines(code string, start int) int {
+	for {
+		trimmed := strings.TrimLeftFunc(code[start:], unicode.IsSpace)
+		start = len(code) - len(trimmed)
+		if !isRestrictLine(trimmed) {
+			return start
+		}
+		n := strings.IndexByte(trimmed, '\n')
+		if n < 0 {
+			return len(code)
+		}
+		start += n + 1
+	}
+}
+
+// isRestrictLine reports whether line starts with pg_dump's \restrict or
+// \unrestrict meta-command.
+func isRestrictLine(line string) bool {
+	command, _, _ := strings.Cut(strings.TrimSpace(firstLine(line)), " ")
+
+	return command == `\restrict` || command == `\unrestrict`
+}
+
+func firstLine(s string) string {
+	line, _, _ := strings.Cut(s, "\n")
+	return line
+}
+
+// copyDataEnd finds the line holding only \. that ends COPY rows starting
+// at text[start]. It returns where the rows end and where the text after
+// that line starts.
+func copyDataEnd(text string, start int) (dataEnd, after int, ok bool) {
+	for lineStart := start; lineStart < len(text); {
+		lineEnd, next := len(text), len(text)
+		if n := strings.IndexByte(text[lineStart:], '\n'); n >= 0 {
+			lineEnd, next = lineStart+n, lineStart+n+1
+		}
+		if strings.TrimRight(text[lineStart:lineEnd], "\r") == `\.` {
+			return lineStart, next, true
+		}
+		lineStart = next
+	}
+
+	return 0, 0, false
+}
+
+// checkSQL rejects psql meta-commands in sql, which starts on line
+// firstLine of its script, and COPY that would need psql to send or print
+// its data. pg_dump's \restrict and \unrestrict lines are allowed: they only
+// guard psql's own meta-commands, which the built-in client never runs. It
+// returns sql with them blanked out.
+func checkSQL(sql string, firstLine int) (string, error) {
+	// Check SQL code only: a line inside a string, a dollar-quoted function
+	// body or a comment can start with a backslash too. sqlCode keeps every
+	// byte's position, so the meta-command is at the same line and column in
+	// sql.
+	code := sqlCode(sql)
+	lines := strings.Split(sql, "\n")
+	codeLines := strings.Split(code, "\n")
+	for n, line := range codeLines {
+		trimmed := strings.TrimLeftFunc(line, unicode.IsSpace)
+		if !strings.HasPrefix(trimmed, `\`) {
+			continue
+		}
+		col := len(line) - len(trimmed)
+		meta := strings.TrimSpace(lines[n][col:])
+		if isRestrictLine(meta) {
+			// Keep what's before the backslash: it can close a string or
+			// comment from the line before.
+			lines[n] = lines[n][:col] + strings.Repeat(" ", len(lines[n])-col)
+			codeLines[n] = line[:col] + strings.Repeat(" ", len(line)-col)
+			continue
+		}
+
+		return "", fmt.Errorf("line %d: `%s` is a psql meta-command, which needs psql installed; flyctl's built-in client runs only SQL", firstLine+n, meta)
+	}
+	// The built-in client neither sends COPY data it wasn't given inline
+	// (the server would wait forever) nor prints it.
+	if copyStdio.MatchString(strings.Join(codeLines, "\n")) {
+		return "", errors.New("COPY ... FROM STDIN and COPY ... TO STDOUT need psql installed; with flyctl's built-in client, use INSERT and SELECT, or put the rows on the lines after COPY ... FROM STDIN; and end them with a line holding only \\. as pg_dump does")
+	}
+
+	return strings.Join(lines, "\n"), nil
 }
 
 // sqlCode blanks out the string literals, quoted identifiers, dollar-quoted
@@ -241,6 +419,13 @@ func (o PsqlOptions) scripts(stdin io.Reader) ([]string, error) {
 // blanked byte becomes a space, except newlines, which stay, so each byte of
 // the result is at the same offset, line and column as in sql.
 func sqlCode(sql string) string {
+	return scanSQL(sql, nil)
+}
+
+// scanSQL is sqlCode, calling onSemicolon (if set) with the code so far at
+// each ';' in SQL code, at sql[i]. It stops there when onSemicolon returns
+// true, so the text after it isn't read.
+func scanSQL(sql string, onSemicolon func(code string, i int) bool) string {
 	var b strings.Builder
 	blank := func(start, end int) {
 		// A trailing escape in an unterminated E'...' string can step end
@@ -313,6 +498,9 @@ func sqlCode(sql string) string {
 			blank(start, i)
 		default:
 			b.WriteByte(c)
+			if c == ';' && onSemicolon != nil && onSemicolon(b.String(), i) {
+				return b.String()
+			}
 			i++
 		}
 	}
@@ -341,8 +529,53 @@ func isIdentByte(c byte) bool {
 }
 
 // execScript runs one script and calls emit for each statement's result.
-func execScript(ctx context.Context, conn *pgconn.PgConn, script string, emit func(statementResult)) error {
-	mrr := conn.Exec(ctx, script)
+// A script without COPY rows goes to the server as one simple query. One
+// with them is sent in pieces, so it runs in a transaction to keep its
+// statements succeeding or failing together, as in one query. ctx runs the
+// statements; once stop is done (Ctrl+C), no further piece is sent and the
+// transaction rolls back instead of committing.
+func execScript(ctx, stop context.Context, conn *pgconn.PgConn, s script, emit func(statementResult)) error {
+	if !s.hasCopy() {
+		return execSQL(ctx, conn, s[0].sql, emit)
+	}
+
+	if err := conn.Exec(ctx, "BEGIN").Close(); err != nil {
+		return err
+	}
+	rollback := func(err error) error {
+		_ = conn.Exec(ctx, "ROLLBACK").Close()
+		return err
+	}
+	for _, part := range s {
+		// A cancel request that arrives between two pieces finds nothing
+		// running, so the server ignores it: check here as well.
+		if err := stop.Err(); err != nil {
+			return rollback(err)
+		}
+		var err error
+		if part.copy {
+			var tag pgconn.CommandTag
+			if tag, err = conn.CopyFrom(ctx, strings.NewReader(part.data), part.sql); err == nil {
+				emit(statementResult{Command: tag.String(), RowsAffected: tag.RowsAffected()})
+			}
+		} else {
+			err = execSQL(ctx, conn, part.sql, emit)
+		}
+		if err != nil {
+			return rollback(err)
+		}
+	}
+	if err := stop.Err(); err != nil {
+		return rollback(err)
+	}
+
+	return conn.Exec(ctx, "COMMIT").Close()
+}
+
+// execSQL sends sql as one simple query and calls emit for each statement's
+// result.
+func execSQL(ctx context.Context, conn *pgconn.PgConn, sql string, emit func(statementResult)) error {
+	mrr := conn.Exec(ctx, sql)
 	for mrr.NextResult() {
 		rr := mrr.ResultReader()
 
@@ -484,7 +717,7 @@ func scriptError(err error, done int) error {
 	// 25001 is active_sql_transaction: CREATE INDEX CONCURRENTLY, VACUUM,
 	// CREATE DATABASE and the like can't share a query with other statements.
 	if pgErr.Code == "25001" {
-		msg += "\nflyctl's built-in client sends each command or file as one query, which Postgres runs as one transaction. Run this statement on its own with --command, or install psql and leave out --json to run a file statement by statement."
+		msg += "\nflyctl's built-in client runs each command or file in one transaction. Run this statement on its own with --command, or install psql and leave out --json to run a file statement by statement."
 	}
 	if done > 0 {
 		msg += fmt.Sprintf("\nThe %d earlier statement(s) in the same command or file were rolled back, unless it committed them itself.", done)

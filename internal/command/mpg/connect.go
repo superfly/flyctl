@@ -44,14 +44,20 @@ user or database: the cluster's defaults are used unless you pass
 
 An interactive session needs psql installed and on your PATH. --command and
 --file don't: without psql, flyctl runs the SQL with its own Postgres client,
-which takes SQL only (no psql meta-commands such as \copy, and no COPY
-from STDIN or to STDOUT) and sends each command or file as one query, so a file's
-statements succeed or fail together. --json always uses that client and
+which takes SQL only (no psql meta-commands such as \copy, and no COPY to
+STDOUT) and sends each command or file as one query, so a file's statements
+succeed or fail together. It also loads pg_dump output: a file with rows
+after COPY ... FROM STDIN, up to a line holding only \., is sent as several
+queries in one transaction, so it still succeeds or fails as a whole, unless
+the file runs its own COMMIT.
+--file - reads the SQL from stdin. --json always uses that client and
 prints one JSON object per statement, with its command tag, rows affected,
 columns and rows; numbers stay numbers and NULL is null.`
 
 		example = `  fly mpg connect <CLUSTER_ID> -c 'select count(*) from orders'
   fly mpg connect <CLUSTER_ID> -f migrations.sql
+  # Load pg_dump output, with or without psql installed:
+  fly mpg connect <CLUSTER_ID> -f dump.sql
   fly mpg connect <CLUSTER_ID> -c 'select * from orders' -- --csv -t
   # Piped SQL keeps psql defaults; enable ON_ERROR_STOP explicitly:
   cat queries.sql | fly mpg connect <CLUSTER_ID> -- -v ON_ERROR_STOP=1
@@ -180,7 +186,7 @@ func psqlPathFor(ctx context.Context, options mpgutil.PsqlOptions, lookPath func
 	case !options.Scripted():
 		return "", flyerr.WithSuggestion(
 			fmt.Errorf("an interactive session needs psql, which isn't installed: %w", err),
-			install+"\nTo run SQL without psql, pass it with --command or --file, e.g. fly mpg connect <CLUSTER_ID> -c 'select 1'",
+			install+"\nTo run SQL without psql, pass it with --command or --file (--file - reads it from stdin), e.g. fly mpg connect <CLUSTER_ID> -c 'select 1' or fly mpg connect <CLUSTER_ID> -f dump.sql",
 		)
 	case len(options.ExtraArgs) > 0:
 		return "", flyerr.WithSuggestion(
