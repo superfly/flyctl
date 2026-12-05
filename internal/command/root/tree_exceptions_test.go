@@ -23,7 +23,6 @@ var noJSONResultExceptions = map[string]string{
 	"mcp proxy":                    "a long-running MCP stdio proxy; its stdout is the MCP protocol",
 	"mcp server":                   "a long-running MCP server; its stdout is the MCP protocol",
 	"mcp wrap":                     "a long-running MCP wrapper; its stdout is the MCP protocol",
-	"mpg connect":                  "an interactive psql session",
 	"mpg proxy":                    "a long-running proxy that forwards traffic until stopped",
 	"postgres connect":             "an interactive psql session",
 	"proxy":                        "a long-running proxy that forwards traffic until stopped",
