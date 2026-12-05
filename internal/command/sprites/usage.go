@@ -378,12 +378,13 @@ func usageInterval(value string) (string, error) {
 // terminal, with the figures most people read. bySprite adds the sprite
 // column for --group-by sprite. --json carries every figure.
 func printUsage(w io.Writer, what string, reply *usageReply, bySprite bool) error {
-	header := fmt.Sprintf("Usage of %s from %s to %s UTC", what, usageHeaderTime(reply.Start), usageHeaderTime(reply.End))
+	// Two lines, so a long name doesn't push the period past 80 columns.
+	period := fmt.Sprintf("%s to %s UTC", usageHeaderTime(reply.Start), usageHeaderTime(reply.End))
 	if reply.Interval != nil && *reply.Interval != "" {
-		header += ", every " + *reply.Interval
+		period += ", every " + *reply.Interval
 	}
 
-	fmt.Fprintln(w, header)
+	fmt.Fprintf(w, "Usage of %s\n%s\n", what, period)
 
 	if reply.Partial {
 		fmt.Fprintln(w, "Partial: part of this period is still being recorded or has gaps in its records.")
@@ -401,9 +402,23 @@ func printUsage(w io.Writer, what string, reply *usageReply, bySprite bool) erro
 		return nil
 	}
 
+	// When every row starts together, as --group-by sprite over one period
+	// does, the header already says when, and the sprite name needs the room.
+	sameStart := true
+	for _, b := range reply.Usage {
+		sameStart = sameStart && b.Start == reply.Usage[0].Start
+	}
+
+	dropStart := bySprite && sameStart
+
 	rows := make([][]string, 0, len(reply.Usage)+1)
 	for _, b := range reply.Usage {
-		rows = append(rows, usageRow(b, bySprite, false))
+		row := usageRow(b, bySprite, false)
+		if dropStart {
+			row = row[1:]
+		}
+
+		rows = append(rows, row)
 	}
 
 	if len(reply.Usage) > 1 {
@@ -416,11 +431,20 @@ func printUsage(w io.Writer, what string, reply *usageReply, bySprite bool) erro
 		}
 
 		row := usageRow(total, bySprite, false)
+		if dropStart {
+			row = row[1:]
+		}
+
 		row[0] = "Total"
 		rows = append(rows, row)
 	}
 
-	return render.Table(w, "", rows, usageColumns(bySprite)...)
+	cols := usageColumns(bySprite)
+	if dropStart {
+		cols = cols[1:]
+	}
+
+	return render.Table(w, "", rows, cols...)
 }
 
 // printUsageFigures prints every figure of one bucket, one per line.
@@ -535,8 +559,21 @@ func formatCPU(sec float64) string {
 	return strconv.FormatFloat(sec, 'f', 1, 64) + " cpu-s"
 }
 
+// formatGiBHours shows byte-seconds as GiB-hours: three decimals below 100,
+// one below 1000 and none from there, where the rest is noise that costs
+// width.
 func formatGiBHours(byteSec float64) string {
-	return strconv.FormatFloat(byteSec/(1<<30)/3600, 'f', 3, 64) + " GiB-h"
+	h := byteSec / (1 << 30) / 3600
+
+	decimals := 3
+	switch {
+	case h >= 1000:
+		decimals = 0
+	case h >= 100:
+		decimals = 1
+	}
+
+	return strconv.FormatFloat(h, 'f', decimals, 64) + " GiB-h"
 }
 
 func formatCount(n float64) string {

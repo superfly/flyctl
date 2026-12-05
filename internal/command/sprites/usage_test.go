@@ -39,7 +39,7 @@ func TestUsageForSprite(t *testing.T) {
 
 	out := e.out.String()
 	for _, want := range []string{
-		"Usage of sprite dev from 2026-12-02 00:00 to 2026-12-03 00:00 UTC, every 12h",
+		"Usage of sprite dev\n2026-12-02 00:00 to 2026-12-03 00:00 UTC, every 12h\n",
 		"Partial:",
 		"Dec 02 00:00",
 		"Dec 02 12:00",
@@ -78,12 +78,12 @@ func TestUsageOneBucketPrintsEveryFigure(t *testing.T) {
 
 	out := e.out.String()
 	for _, want := range []string{
-		"Usage of organization acme from 2026-12-03 18:33 to 2026-12-04 18:33 UTC\n",
+		"Usage of organization acme\n2026-12-03 18:33 to 2026-12-04 18:33 UTC\n",
 		"Partial:",
 		"  CPU          116.6 cpu-h\n",
-		"  Memory       214.489 GiB-h\n",
-		"  Hot storage  209.540 GiB-h\n",
-		"  Storage      26852.844 GiB-h\n",
+		"  Memory       214.5 GiB-h\n",
+		"  Hot storage  209.5 GiB-h\n",
+		"  Storage      26853 GiB-h\n",
 		"  Reads        13,774,496\n",
 		"  Writes       8,135,730\n",
 		"  Deletes      184,962\n",
@@ -98,36 +98,56 @@ func TestUsageOneBucketPrintsEveryFigure(t *testing.T) {
 }
 
 func TestUsageTableFitsATerminal(t *testing.T) {
-	// The figures from a busy organization, over several hours.
-	bucket := func(start, end string) map[string]any {
+	// The figures from a busy organization.
+	bucket := func(start, end, sprite string) map[string]any {
 		return map[string]any{
-			"start": start, "end": end, "sprite_ref": "default/a-sprite-with-a-long-name",
+			"start": start, "end": end, "sprite_ref": "default/" + sprite,
 			"cpu_time_sec": 419741.0, "reserved_memory_byte_sec": 829100916316569.6,
 			"storage_byte_sec": 103798878106130850.0, "storage_egress_bytes": 7256776743321.6,
 		}
 	}
 
-	for _, args := range [][]string{{"--interval", "1h"}, {"--group-by", "sprite"}} {
+	t.Run("several periods", func(t *testing.T) {
 		api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
 			writeJSONResponse(w, map[string]any{
 				"start": "2026-12-03T18:00:00Z", "end": "2026-12-03T20:00:00.5Z", "interval": "1h", "partial": false,
 				"usage": []any{
-					bucket("2026-12-03T18:00:00Z", "2026-12-03T19:00:00Z"),
-					bucket("2026-12-03T19:00:00Z", "2026-12-03T20:00:00.5Z"),
+					bucket("2026-12-03T18:00:00Z", "2026-12-03T19:00:00Z", ""),
+					bucket("2026-12-03T19:00:00Z", "2026-12-03T20:00:00.5Z", ""),
 				},
 			})
 		})
 
-		e := newEnv(t, newUsage(), args...)
+		e := newEnv(t, newUsage(), "--interval", "1h")
 		require.NoError(t, runUsage(e.ctx, testSession(api)))
-		assert.Contains(t, e.out.String(), "Dec 03 19:00", args)
+		assert.Contains(t, e.out.String(), "Dec 03 19:00")
+		assert.Contains(t, e.out.String(), "Total")
 		assertFitsTerminal(t, e.out.String())
+	})
 
-		if args[0] == "--group-by" {
-			assert.Contains(t, e.out.String(), "a-sprite-with-a-long-name")
-			assert.NotContains(t, e.out.String(), "default/")
-		}
-	}
+	t.Run("by sprite over one period", func(t *testing.T) {
+		// Every row starts together, so the start column goes and a
+		// 25-character sprite name still fits.
+		api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+			writeJSONResponse(w, map[string]any{
+				"start": "2026-12-03T18:33:46.064Z", "end": "2026-12-04T18:33:46.134Z", "interval": nil, "partial": false,
+				"usage": []any{
+					bucket("2026-12-03T18:33:46.064Z", "2026-12-04T18:33:46.134Z", "a-sprite-with-a-long-name"),
+					bucket("2026-12-03T18:33:46.064Z", "2026-12-04T18:33:46.134Z", "web"),
+				},
+			})
+		})
+
+		e := newEnv(t, newUsage(), "--group-by", "sprite")
+		require.NoError(t, runUsage(e.ctx, testSession(api)))
+
+		out := e.out.String()
+		assert.Contains(t, out, "a-sprite-with-a-long-name")
+		assert.Contains(t, out, "Total")
+		assert.NotContains(t, out, "default/")
+		assert.NotContains(t, out, "START")
+		assertFitsTerminal(t, out)
+	})
 }
 
 // assertFitsTerminal fails when a line of out is wider than 80 columns.
@@ -151,6 +171,15 @@ func TestUsageStart(t *testing.T) {
 	} {
 		assert.Equal(t, tc.want, usageStart(tc.start, tc.end), tc.start)
 	}
+}
+
+func TestFormatGiBHours(t *testing.T) {
+	const gibHour = 3600 * (1 << 30)
+
+	assert.Equal(t, "2.000 GiB-h", formatGiBHours(2*gibHour))
+	assert.Equal(t, "99.500 GiB-h", formatGiBHours(99.5*gibHour))
+	assert.Equal(t, "214.5 GiB-h", formatGiBHours(214.489*gibHour))
+	assert.Equal(t, "26853 GiB-h", formatGiBHours(26852.844*gibHour))
 }
 
 func TestFormatCPU(t *testing.T) {
