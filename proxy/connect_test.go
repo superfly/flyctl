@@ -61,3 +61,17 @@ func mustBind(t *testing.T, port string) error {
 
 	return err
 }
+
+func TestDisplayAddr(t *testing.T) {
+	for addr, want := range map[string]string{
+		"127.0.0.1:16380": "127.0.0.1:16380",
+		"[::1]:16380":     "[::1]:16380",
+		"0.0.0.0:16380":   "localhost:16380",
+		"[::]:16380":      "localhost:16380",
+		"10.0.0.5:16380":  "10.0.0.5:16380",
+	} {
+		tcp, err := net.ResolveTCPAddr("tcp", addr)
+		require.NoError(t, err)
+		require.Equal(t, want, displayAddr(tcp), "addr %s", addr)
+	}
+}

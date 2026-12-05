@@ -16,6 +16,6 @@ func TestBuildConnectURLEscapesCredentials(t *testing.T) {
 	require.Equal(t, "fly-user", config.User)
 	require.Equal(t, "p#a/s?s%w@rd:x", config.Password)
 	require.Equal(t, "my db", config.Database)
-	require.Equal(t, "localhost", config.Host)
+	require.Equal(t, "127.0.0.1", config.Host)
 	require.Equal(t, uint16(16380), config.Port)
 }

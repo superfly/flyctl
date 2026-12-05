@@ -110,13 +110,17 @@ func buildConnectURL(credentials *mpgv1.GetManagedClusterCredentialsResponse, db
 		db = credentials.DBName
 	}
 
+	// The proxy listens on 127.0.0.1 only. "localhost" can resolve to ::1
+	// first, where another process could hold the same port and receive
+	// these credentials.
+	//
 	// Escape the user, password and database name: psql and the built-in
 	// client both decode them, and a '#', '/', '?' or '%' would otherwise
 	// change how the URL parses.
 	u := url.URL{
 		Scheme: "postgresql",
 		User:   url.UserPassword(credentials.User, credentials.Password),
-		Host:   net.JoinHostPort("localhost", localProxyPort),
+		Host:   net.JoinHostPort("127.0.0.1", localProxyPort),
 		Path:   "/" + db,
 	}
 

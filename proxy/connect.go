@@ -97,7 +97,10 @@ func NewServer(ctx context.Context, p *ConnectParams) (*Server, error) {
 		remoteAddr = fmt.Sprintf("[%s]:%s", p.RemoteHost, remotePort)
 	}
 
-	var listener net.Listener
+	var (
+		listener  net.Listener
+		shownAddr string
+	)
 
 	if _, err := strconv.Atoi(localPort); err == nil {
 		// just numbers
@@ -113,9 +116,7 @@ func NewServer(ctx context.Context, p *ConnectParams) (*Server, error) {
 			return nil, portInUseError(addr.String(), "another local port", err)
 		}
 
-		if localPort == "0" {
-			localPort = strconv.Itoa(listener.Addr().(*net.TCPAddr).Port)
-		}
+		shownAddr = displayAddr(listener.Addr().(*net.TCPAddr))
 	} else {
 		// probably a unix path
 		addr, err := net.ResolveUnixAddr("unix", localPort)
@@ -127,9 +128,11 @@ func NewServer(ctx context.Context, p *ConnectParams) (*Server, error) {
 		if err != nil {
 			return nil, err
 		}
+
+		shownAddr = localPort
 	}
 
-	fmt.Fprintf(io.Out, "Proxying localhost:%s to remote %s\n", localPort, remoteAddr)
+	fmt.Fprintf(io.Out, "Proxying %s to remote %s\n", shownAddr, remoteAddr)
 
 	return &Server{
 		Addr:     remoteAddr,
@@ -185,6 +188,18 @@ func portInUseError(addr, another string, err error) error {
 	}
 
 	return fmt.Errorf("%s is already in use, often by a proxy that is still running. Connect through that one, stop it, or choose %s (0 picks a free one): %w", addr, another, cause)
+}
+
+// displayAddr is the address to connect to a proxy listening on addr: the
+// address itself, since a loopback proxy listens on 127.0.0.1 only and
+// "localhost" can resolve to ::1 first; or localhost for a wildcard address.
+func displayAddr(addr *net.TCPAddr) string {
+	port := strconv.Itoa(addr.Port)
+	if addr.IP == nil || addr.IP.IsUnspecified() {
+		return net.JoinHostPort("localhost", port)
+	}
+
+	return net.JoinHostPort(addr.IP.String(), port)
 }
 
 // defaultBindAddr is where a proxy listens when its caller gives no bind
