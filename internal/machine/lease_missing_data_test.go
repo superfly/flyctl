@@ -18,7 +18,8 @@ import (
 func TestAcquireLeasesRejectsLeaseWithoutData(t *testing.T) {
 	for name, lease := range map[string]*fly.MachineLease{
 		"nil response": nil,
-		"no data":      {Status: "failure", Message: "held by someone else"},
+		"no data":      {Status: "failure", Code: "held", Message: "held by someone else"},
+		"no nonce":     {Status: "success", Data: &fly.MachineLeaseData{}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			var released []string
@@ -48,6 +49,9 @@ func TestAcquireLeasesRejectsLeaseWithoutData(t *testing.T) {
 			m, _, err := AcquireLease(ctx, "app", &fly.Machine{ID: "bad"})
 			require.Error(t, err)
 			assert.Nil(t, m)
+			if lease != nil && lease.Message != "" {
+				assert.ErrorContains(t, err, "(status failure, code held): held by someone else")
+			}
 		})
 	}
 }

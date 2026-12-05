@@ -57,6 +57,10 @@ func TestLeaseCommandsSkipLeasesWithoutData(t *testing.T) {
 		out := run(t, runLeaseView, cmd.Flags())
 		assert.Contains(t, out, "n-held")
 		assert.NotContains(t, out, "empty")
+
+		cmd = newLeaseView()
+		require.NoError(t, cmd.ParseFlags([]string{"empty"}))
+		assert.Equal(t, "No leases found\n", run(t, runLeaseView, cmd.Flags()))
 	})
 
 	t.Run("clear", func(t *testing.T) {
