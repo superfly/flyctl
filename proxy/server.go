@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"os"
@@ -20,6 +21,8 @@ type Server struct {
 
 func (srv *Server) ProxyServer(ctx context.Context) error {
 	defer srv.Listener.Close() //skipcq: GO-S2307
+
+	var retryDelay time.Duration
 
 	for {
 		select {
@@ -44,9 +47,25 @@ func (srv *Server) ProxyServer(ctx context.Context) error {
 				}
 				terminal.Debug("Error accepting connection: ", err)
 
-				// source is nil here; using it would panic.
-				return err
+				// source is nil here; using it would panic. A closed
+				// listener won't accept again, so stop.
+				if errors.Is(err, net.ErrClosed) {
+					return err
+				}
+
+				// Anything else, such as running out of file descriptors,
+				// may pass: back off and keep accepting, as net/http does,
+				// rather than end the proxy for good.
+				retryDelay = nextAcceptRetryDelay(retryDelay)
+				select {
+				case <-ctx.Done():
+					return nil
+				case <-time.After(retryDelay):
+				}
+
+				continue
 			}
+			retryDelay = 0
 			terminal.Debug("accepted new connection from: ", source.RemoteAddr())
 
 			go func() {
@@ -83,6 +102,16 @@ func (srv *Server) ProxyServer(ctx context.Context) error {
 			}()
 		}
 	}
+}
+
+// nextAcceptRetryDelay doubles the wait between failed accepts, from 5ms up
+// to a second.
+func nextAcceptRetryDelay(delay time.Duration) time.Duration {
+	if delay == 0 {
+		return 5 * time.Millisecond
+	}
+
+	return min(2*delay, time.Second)
 }
 
 type ClosableWrite interface {
