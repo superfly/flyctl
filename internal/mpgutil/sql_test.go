@@ -31,6 +31,20 @@ func TestScripts(t *testing.T) {
 
 	_, err = PsqlOptions{Commands: []string{"select 1;\n  \\copy notes to 'x.csv'"}}.scripts(nil)
 	require.ErrorContains(t, err, "line 2: `\\copy notes to 'x.csv'` is a psql meta-command")
+	_, err = PsqlOptions{Commands: []string{"select 'a\nb';\n/* x\ny */\n\\d notes"}}.scripts(nil)
+	require.ErrorContains(t, err, "line 5: `\\d notes` is a psql meta-command")
+
+	// A line that starts with a backslash inside a string, a dollar-quoted
+	// body or a comment isn't a meta-command.
+	for _, sql := range []string{
+		"create function f() returns text as $$\n\\d+ $$ language sql;",
+		"select E'a\n\\\\server\\\\share';",
+		"select 'a\n\\b';",
+		"/*\n\\d\n*/ select 1;",
+	} {
+		_, err = PsqlOptions{Commands: []string{sql}}.scripts(nil)
+		require.NoError(t, err, sql)
+	}
 
 	for _, sql := range []string{"COPY notes FROM STDIN;", "copy notes (id)\n  from stdin with csv", "copy (select 1) to stdout"} {
 		_, err = PsqlOptions{Commands: []string{sql}}.scripts(nil)
@@ -73,6 +87,7 @@ func TestSQLCode(t *testing.T) {
 		"select 'unterminated ;":                 "select  ",
 		"select \"x\"\"y\"":                      "select  ",
 		"do $body$ begin perform 1; end $body$;": "do  ;",
+		"select 'a\nb', $$\n\n$$ /* \n */ 1":     "select  \n,  \n\n  \n 1",
 	} {
 		require.Equal(t, want, sqlCode(sql), sql)
 	}
