@@ -22,9 +22,3 @@ func TestListenPort(t *testing.T) {
 	_, err = ListenPort(&net.UnixAddr{Name: "/tmp/proxy.sock", Net: "unix"})
 	require.ErrorContains(t, err, "has no port")
 }
-
-func TestLocalBindAddr(t *testing.T) {
-	require.Equal(t, "127.0.0.1", LocalBindAddr(""))
-	require.Equal(t, "0.0.0.0", LocalBindAddr("0.0.0.0"))
-	require.Equal(t, "::1", LocalBindAddr("::1"))
-}

@@ -28,17 +28,6 @@ const (
 	ConnectLocalProxyPort = "0"
 )
 
-// LocalBindAddr returns the address a local proxy binds to: bindAddr, or
-// loopback when it's empty. fly mpg connect has no --bind-addr flag, and an
-// empty address would make its proxy listen on every interface.
-func LocalBindAddr(bindAddr string) string {
-	if bindAddr == "" {
-		return "127.0.0.1"
-	}
-
-	return bindAddr
-}
-
 // ListenPort returns the port of a proxy's local listen address, as
 // proxy.StartListener returns it.
 func ListenPort(addr net.Addr) (string, error) {

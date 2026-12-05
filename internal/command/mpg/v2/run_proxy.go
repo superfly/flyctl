@@ -228,7 +228,7 @@ func buildProxyParams(
 	localProxyPort string,
 	resolvedOrgSlug string,
 ) (*mpgv2.ManagedCluster, *proxy.ConnectParams, error) {
-	cluster, params, err := proxyParams(response, port, localProxyPort, resolvedOrgSlug, mpgutil.LocalBindAddr(flag.GetBindAddr(ctx)), nil)
+	cluster, params, err := proxyParams(response, port, localProxyPort, resolvedOrgSlug, flag.GetBindAddr(ctx), nil)
 	if err != nil {
 		return nil, nil, err
 	}
