@@ -119,6 +119,7 @@ func buildConnectURL(credentials *mpgv2.GetClusterCredentialsResponse, db string
 		Host:   net.JoinHostPort("localhost", localProxyPort),
 		Path:   "/" + db,
 	}
+
 	return u.String()
 }
 

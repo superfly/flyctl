@@ -163,6 +163,7 @@ func psqlPathFor(ctx context.Context, options mpgutil.PsqlOptions, lookPath func
 		if len(options.ExtraArgs) > 0 {
 			return "", fmt.Errorf("psql arguments after -- can't be used with --json, which doesn't run psql: %s", strings.Join(options.ExtraArgs, " "))
 		}
+
 		return "", nil
 	}
 
@@ -186,5 +187,6 @@ func psqlPathFor(ctx context.Context, options mpgutil.PsqlOptions, lookPath func
 	}
 
 	fmt.Fprintln(iostreams.FromContext(ctx).ErrOut, "psql isn't installed, so flyctl is running the SQL with its built-in Postgres client.")
+
 	return "", nil
 }

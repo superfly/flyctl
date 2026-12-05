@@ -44,6 +44,7 @@ func (r statementResult) MarshalJSON() ([]byte, error) {
 		}
 		out.Columns, out.Rows = &r.Columns, &rows
 	}
+
 	return json.Marshal(out)
 }
 
@@ -74,6 +75,7 @@ func (r row) MarshalJSON() ([]byte, error) {
 		buf.Write(value)
 	}
 	buf.WriteByte('}')
+
 	return buf.Bytes(), nil
 }
 
@@ -165,6 +167,7 @@ func RunBuiltin(ctx context.Context, connectURL string, options PsqlOptions) err
 	if _, err := fmt.Fprintf(ios.Out, "%s\n", out); err != nil {
 		return errors.Join(runErr, err)
 	}
+
 	return runErr
 }
 
@@ -271,6 +274,7 @@ func sqlCode(sql string) string {
 						continue
 					}
 					i++
+
 					break
 				}
 			}
@@ -289,6 +293,7 @@ func sqlCode(sql string) string {
 			i++
 		}
 	}
+
 	return b.String()
 }
 
@@ -302,6 +307,7 @@ func dollarTag(s string) string {
 	if j >= len(s) || s[j] != '$' || (j > 1 && s[1] >= '0' && s[1] <= '9') {
 		return ""
 	}
+
 	return s[:j+1]
 }
 
@@ -342,6 +348,7 @@ func execScript(ctx context.Context, conn *pgconn.PgConn, script string, emit fu
 		res.RowsAffected = tag.RowsAffected()
 		emit(res)
 	}
+
 	return mrr.Close()
 }
 
@@ -366,6 +373,7 @@ func jsonValue(oid uint32, raw []byte) any {
 			return json.RawMessage(text)
 		}
 	}
+
 	return text
 }
 
@@ -458,5 +466,6 @@ func scriptError(err error, done int) error {
 	if done > 0 {
 		msg += fmt.Sprintf("\nThe %d earlier statement(s) in the same command or file were rolled back, unless it committed them itself.", done)
 	}
+
 	return errors.New(msg)
 }
