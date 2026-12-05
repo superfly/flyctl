@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -137,8 +138,8 @@ func runCreate(ctx context.Context, s *session) error {
 	if !io.IsInteractive() {
 		// Say why, so a skipped console doesn't read as a broken command.
 		// stderr keeps stdout as it was for scripts.
-		fmt.Fprintf(io.ErrOut, "Not opening a console because %s. Open one with: fly sprites console %s\n",
-			consoleSkipReason(io), sprite.Name())
+		fmt.Fprintf(io.ErrOut, "Not opening a console because %s. Open one with: %s\n",
+			consoleSkipReason(io), openConsoleHint(s, sprite.Name()))
 
 		return nil
 	}
@@ -148,13 +149,29 @@ func runCreate(ctx context.Context, s *session) error {
 	return openConsole(ctx, sprite, true)
 }
 
-// consoleSkipReason says why create didn't open a console.
+// consoleSkipReason says why create didn't open a console. It blames a
+// coding agent only when the agent is what turned prompts off: with a
+// terminal and FLY_NO_PROMPT unset, as internal/cli's promptsOffReason does.
+// AgentRun alone is set even when no terminal or FLY_NO_PROMPT=1 decided.
 func consoleSkipReason(io *iostreams.IOStreams) string {
-	if marker := io.AgentRun(); marker != "" {
+	marker := io.AgentRun()
+	if marker != "" && io.IsStdinTTY() && io.IsStdoutTTY() && os.Getenv("FLY_NO_PROMPT") == "" {
 		return marker + " is set, which means a coding agent ran this command"
 	}
 
 	return "flyctl isn't running in a terminal or FLY_NO_PROMPT is set"
+}
+
+// openConsoleHint is the command that opens a console in the new sprite.
+// fly sprites console takes the sprite only from --sprite, and the org is
+// named so it works where the sprite's org isn't the default.
+func openConsoleHint(s *session, name string) string {
+	cmd := "fly sprites console --sprite " + name
+	if s.Org != "" {
+		cmd += " --org " + s.Org
+	}
+
+	return cmd
 }
 
 func newDestroy() *cobra.Command {

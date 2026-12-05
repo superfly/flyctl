@@ -157,7 +157,7 @@ func TestCreate(t *testing.T) {
 	assert.NotContains(t, out, "Not opening a console", "stdout keeps its old form")
 	assert.Nil(t, api.lastExecQuery())
 	assert.Contains(t, e.errOut.String(), "Not opening a console because flyctl isn't running in a terminal")
-	assert.Contains(t, e.errOut.String(), "fly sprites console my-sprite")
+	assert.Contains(t, e.errOut.String(), "Open one with: fly sprites console --sprite my-sprite --org acme\n")
 
 	assert.Equal(t, []string{"env:dev", "team:web"}, api.sprites["my-sprite"].info["labels"])
 }
@@ -166,11 +166,27 @@ func TestCreateSaysWhenAnAgentSkipsTheConsole(t *testing.T) {
 	api := newSpritesAPI(t)
 
 	e := newEnv(t, newCreate(), "my-sprite")
+	t.Setenv("FLY_NO_PROMPT", "")
+	e.ios.SetStdinTTY(true)
+	e.ios.SetStdoutTTY(true)
+	e.ios.SetNeverPrompt(true)
 	e.ios.SetAgentRun("CLAUDECODE")
 	require.NoError(t, runCreate(e.ctx, api.session()))
 
 	assert.Contains(t, e.errOut.String(), "CLAUDECODE is set, which means a coding agent ran this command")
 	assert.Nil(t, api.lastExecQuery())
+}
+
+func TestCreateDoesNotBlameAnAgentForAMissingTerminal(t *testing.T) {
+	api := newSpritesAPI(t)
+
+	// An agent marker with no terminal: the terminal decided, not the agent.
+	e := newEnv(t, newCreate(), "my-sprite")
+	e.ios.SetAgentRun("CLAUDECODE")
+	require.NoError(t, runCreate(e.ctx, api.session()))
+
+	assert.NotContains(t, e.errOut.String(), "CLAUDECODE")
+	assert.Contains(t, e.errOut.String(), "isn't running in a terminal")
 }
 
 func TestCreateSkipConsoleIsQuiet(t *testing.T) {
