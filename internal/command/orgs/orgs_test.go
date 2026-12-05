@@ -49,8 +49,8 @@ func TestOrgRequiredError(t *testing.T) {
 	require.NotContains(t, err.Error(), "org-10")
 }
 
-// A slug from --org or FLY_ORG, or else the first argument, is used as is,
-// without listing organizations.
+// An orgSlug passed in (callers pass --org or FLY_ORG), or else the first
+// argument, is used as is, without listing organizations.
 func TestSlugFromArgOrSelectGivenSlug(t *testing.T) {
 	for _, tc := range []struct {
 		name    string
@@ -82,23 +82,26 @@ func TestSlugFromArgOrSelectGivenSlug(t *testing.T) {
 }
 
 // selectContext is a context with no arguments whose API lists two
-// organizations. It records the adminOnly value of each listing in listed.
+// organizations, the personal one last so tests see whether they get sorted.
+// It records the adminOnly value of each listing in listed.
 func selectContext(t *testing.T, interactive, withOrgFlag bool, listed *[]bool) context.Context {
+	return selectContextWithList(t, interactive, withOrgFlag, func(_ context.Context, adminOnly bool) ([]uiex.Organization, error) {
+		*listed = append(*listed, adminOnly)
+
+		return []uiex.Organization{
+			{Name: "Acme", Slug: "acme"},
+			{Name: "Personal", Slug: "personal", Personal: true},
+		}, nil
+	})
+}
+
+func selectContextWithList(t *testing.T, interactive, withOrgFlag bool, list func(context.Context, bool) ([]uiex.Organization, error)) context.Context {
 	io, _, _, _ := iostreams.Test()
 	io.SetStdinTTY(interactive)
 	io.SetStdoutTTY(interactive)
 
 	ctx := iostreams.NewContext(t.Context(), io)
-	ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
-		ListOrganizationsFunc: func(_ context.Context, adminOnly bool) ([]uiex.Organization, error) {
-			*listed = append(*listed, adminOnly)
-
-			return []uiex.Organization{
-				{Name: "Personal", Slug: "personal", Personal: true},
-				{Name: "Acme", Slug: "acme"},
-			}, nil
-		},
-	})
+	ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{ListOrganizationsFunc: list})
 
 	fs := pflag.NewFlagSet("test", pflag.ContinueOnError)
 	if withOrgFlag {
@@ -111,7 +114,12 @@ func selectContext(t *testing.T, interactive, withOrgFlag bool, listed *[]bool) 
 func TestSlugFromArgOrSelectPicksOrg(t *testing.T) {
 	origSelectOrg := selectOrgPrompt
 	t.Cleanup(func() { selectOrgPrompt = origSelectOrg })
+	var offered []string
 	selectOrgPrompt = func(_ context.Context, orgs []uiex.Organization) (*uiex.Organization, error) {
+		offered = nil
+		for _, org := range orgs {
+			offered = append(offered, org.Slug)
+		}
 		for i := range orgs {
 			if orgs[i].Slug == "acme" {
 				return &orgs[i], nil
@@ -136,6 +144,7 @@ func TestSlugFromArgOrSelectPicksOrg(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, "acme", slug)
 			require.Equal(t, []bool{tc.adminOnly}, listed)
+			require.Equal(t, []string{"personal", "acme"}, offered, "personal organization first")
 		})
 	}
 }
@@ -159,4 +168,21 @@ func TestSlugFromArgOrSelectNonInteractive(t *testing.T) {
 			require.Equal(t, []bool{false}, listed)
 		})
 	}
+}
+
+// Without a terminal, a failed listing still gives the typed error with the
+// hint, just without the list of organizations. With one, the error is
+// returned as is.
+func TestSlugFromArgOrSelectListFails(t *testing.T) {
+	listErr := errors.New("boom")
+	list := func(context.Context, bool) ([]uiex.Organization, error) { return nil, listErr }
+
+	slug, err := slugFromArgOrSelect(selectContextWithList(t, false, true, list), "")
+	require.True(t, prompt.IsNonInteractive(err), "got %v", err)
+	require.EqualError(t, err, "an organization is required when not running interactively: pass its slug with --org or set FLY_ORG")
+	require.Empty(t, slug)
+
+	slug, err = slugFromArgOrSelect(selectContextWithList(t, true, true, list), "")
+	require.ErrorIs(t, err, listErr)
+	require.Empty(t, slug)
 }
