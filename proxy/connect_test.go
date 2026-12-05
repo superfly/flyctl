@@ -61,3 +61,30 @@ func mustBind(t *testing.T, port string) error {
 
 	return err
 }
+
+func TestPortOrFree(t *testing.T) {
+	freePort := func() string {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		_, port, _ := net.SplitHostPort(l.Addr().String())
+		l.Close()
+
+		return port
+	}
+
+	port := freePort()
+	require.Equal(t, port, PortOrFree(port), "a free port is kept")
+
+	// fly mpg proxy's default: 127.0.0.1 only.
+	held, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", port))
+	require.NoError(t, err)
+	require.Equal(t, "0", PortOrFree(port), "taken on 127.0.0.1")
+	held.Close()
+
+	// A proxy on every interface, such as fly mpg connect's own.
+	port = freePort()
+	wildcard, err := net.Listen("tcp", ":"+port)
+	require.NoError(t, err)
+	t.Cleanup(func() { wildcard.Close() })
+	require.Equal(t, "0", PortOrFree(port), "taken on every interface")
+}

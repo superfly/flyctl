@@ -42,16 +42,25 @@ func Connect(ctx context.Context, p *ConnectParams) (err error) {
 // address over Wireguard. Proxy runs until context is cancelled.
 // Blocks only until local listener is bound and ready to accept connections.
 func Start(ctx context.Context, p *ConnectParams) error {
+	_, err := StartListener(ctx, p)
+
+	return err
+}
+
+// StartListener is Start that also returns the local address the proxy
+// listens on, so a caller that asked for port "0" learns which free port it
+// got.
+func StartListener(ctx context.Context, p *ConnectParams) (net.Addr, error) {
 	server, err := NewServer(ctx, p)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	// currently ignores any error returned by ProxyServer
 	// TODO return a channel to caller for async error notification
 	go server.ProxyServer(ctx)
 
-	return nil
+	return server.Listener.Addr(), nil
 }
 
 func NewServer(ctx context.Context, p *ConnectParams) (*Server, error) {
@@ -150,6 +159,20 @@ func selectInstance(ctx context.Context, org, app string, c *agent.Client) (inst
 	}
 
 	return instances.Addresses[selected], nil
+}
+
+// PortOrFree returns port when nothing listens on it, and otherwise "0",
+// which picks a free port. It checks 127.0.0.1 as well as every interface:
+// macOS and Windows let 127.0.0.1:N and *:N be bound at once, and a client
+// connecting to localhost:N could then reach the other listener. A process
+// can still take the port between this check and the bind; the bind then
+// fails with the usual "already in use" error.
+func PortOrFree(port string) string {
+	if CheckLocalPort("127.0.0.1", port) == nil && CheckLocalPort("", port) == nil {
+		return port
+	}
+
+	return "0"
 }
 
 // CheckLocalPort reports whether the local port a proxy will listen on is
