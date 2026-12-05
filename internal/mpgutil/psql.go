@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/pflag"
 	"github.com/superfly/flyctl/internal/ctrlc"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flag/flagnames"
 	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
 )
@@ -22,6 +23,9 @@ type PsqlOptions struct {
 	Commands  []string
 	Files     []string
 	ExtraArgs []string
+	// JSON runs the SQL with flyctl's built-in client and prints the
+	// results as JSON instead of running psql.
+	JSON bool
 }
 
 // PsqlOptionsFromContext reads the SQL flags and arguments passed through to psql.
@@ -50,6 +54,7 @@ func PsqlOptionsFromContext(ctx context.Context) PsqlOptions {
 		Commands:  readSlice("command"),
 		Files:     readSlice("file"),
 		ExtraArgs: extra,
+		JSON:      fs.Lookup(flagnames.JSONOutput) != nil && flag.GetBool(ctx, flagnames.JSONOutput),
 	}
 }
 
@@ -90,7 +95,8 @@ func PsqlProxyContext(ctx context.Context, o PsqlOptions) context.Context {
 
 // RunPsql runs psql against connectURL and waits for it. Interrupts are
 // forwarded to psql so Ctrl+C cancels the running query; a second one within
-// two seconds ends the session.
+// two seconds ends the session. With --json, or with no psqlPath (psql isn't
+// installed), the SQL runs with flyctl's built-in client instead.
 func RunPsql(ctx context.Context, psqlPath, connectURL string, options PsqlOptions) (err error) {
 	phase := "psql_session"
 	if options.Scripted() {
@@ -98,6 +104,10 @@ func RunPsql(ctx context.Context, psqlPath, connectURL string, options PsqlOptio
 	}
 	ctx, finish := tracing.StartWorkflowPhase(ctx, phase)
 	defer func() { finish(err) }()
+
+	if options.JSON || psqlPath == "" {
+		return RunBuiltin(ctx, connectURL, options)
+	}
 
 	io := iostreams.FromContext(ctx)
 	// Allow Ctrl+C signals to hit psql

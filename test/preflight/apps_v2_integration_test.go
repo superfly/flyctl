@@ -21,7 +21,17 @@ import (
 	"github.com/superfly/flyctl/test/preflight/testlib"
 )
 
+// runIsolatedAppsTestInParallel is only for TestAppsV2 cases whose app,
+// configuration, and workdir are test-local. scripts/preflight.sh bounds the
+// shard to two concurrent live app lifecycles.
+func runIsolatedAppsTestInParallel(t *testing.T) {
+	t.Helper()
+	t.Parallel()
+}
+
 func TestAppsV2Example(t *testing.T) {
+	runIsolatedAppsTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	appName := f.CreateRandomAppName()
 	appUrl := fmt.Sprintf("https://%s.fly.dev", appName)
@@ -36,7 +46,11 @@ func TestAppsV2Example(t *testing.T) {
 
 	require.Eventually(t, func() bool {
 		resp, err := http.Get(appUrl)
-		return err == nil && resp.StatusCode == http.StatusOK
+		if err != nil {
+			return false
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode == http.StatusOK
 	}, 20*time.Second, 1*time.Second, "GET %s never returned 200 OK response 20 seconds", appUrl)
 
 	machList := f.MachinesList(appName)
@@ -93,6 +107,8 @@ ENV BUILT_BY_DOCKERFILE=true
 }
 
 func TestAppsV2ConfigChanges(t *testing.T) {
+	runIsolatedAppsTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	appName := f.CreateRandomAppName()
 	configFilePath := filepath.Join(f.WorkDir(), appconfig.DefaultConfigFileName)
@@ -124,6 +140,8 @@ func TestAppsV2ConfigChanges(t *testing.T) {
 }
 
 func TestAppsV2ConfigSave_ProcessGroups(t *testing.T) {
+	runIsolatedAppsTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	appName := f.CreateRandomAppMachines()
 	configFilePath := filepath.Join(f.WorkDir(), appconfig.DefaultConfigFileName)
@@ -147,6 +165,8 @@ func TestAppsV2ConfigSave_ProcessGroups(t *testing.T) {
 }
 
 func TestAppsV2ConfigSave_OneMachineNoAppConfig(t *testing.T) {
+	runIsolatedAppsTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	appName := f.CreateRandomAppMachines()
 	configFilePath := filepath.Join(f.WorkDir(), appconfig.DefaultConfigFileName)
@@ -168,6 +188,8 @@ func TestAppsV2ConfigSave_OneMachineNoAppConfig(t *testing.T) {
 }
 
 func TestAppsV2Config_ParseExperimental(t *testing.T) {
+	runIsolatedAppsTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	appName := f.CreateRandomAppName()
 	configFilePath := filepath.Join(f.WorkDir(), appconfig.DefaultConfigFileName)
@@ -186,6 +208,8 @@ func TestAppsV2Config_ParseExperimental(t *testing.T) {
 }
 
 func TestAppsV2Config_ProcessGroups(t *testing.T) {
+	runIsolatedAppsTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	appName := f.CreateRandomAppMachines()
 	configFilePath := filepath.Join(f.WorkDir(), appconfig.DefaultConfigFileName)
@@ -391,6 +415,8 @@ func TestNoPublicIPDeployMachines(t *testing.T) {
 }
 
 func TestLaunchCpusMem(t *testing.T) {
+	runIsolatedLaunchTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	appName := f.CreateRandomAppName()
 
@@ -423,6 +449,8 @@ func TestLaunchCpusMem(t *testing.T) {
 }
 
 func TestLaunchDetach(t *testing.T) {
+	runIsolatedLaunchTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	appName := f.CreateRandomAppName()
 

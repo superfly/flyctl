@@ -30,7 +30,7 @@ jobs:
           BUILD_ENV: "development"
         with:
           version: "~> v2"
-          args: build --clean --snapshot --verbose
+          args: build --clean --snapshot --verbose --single-target
       - name: Upload flyctl for preflight
         uses: actions/upload-artifact@v7
         with:

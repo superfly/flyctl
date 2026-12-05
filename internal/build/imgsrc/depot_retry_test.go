@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -31,13 +32,17 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// Ensure a build-phase Depot connection loss gets at most one fresh attempt,
-// and the failed Depot build is finished before the next acquisition.
+// Ensure Depot setup failures and build connection losses get one fresh attempt
+// while the deploy is active, and each created build is finished before retrying.
 func TestDepotBuildRetry(t *testing.T) {
 	eof := status.Error(codes.Unavailable, "error reading from server: EOF")
 	closing := status.Error(codes.Canceled, "failed to push registry.example/app:deploy: Canceled: grpc: the client connection is closing")
 	for _, tc := range []struct {
 		name             string
+		firstEnsureErr   error
+		secondEnsureErr  error
+		firstAcquireErr  bool
+		firstNotReady    bool
 		firstErr         error
 		secondErr        error
 		firstStatusErr   bool
@@ -47,6 +52,11 @@ func TestDepotBuildRetry(t *testing.T) {
 		wantAttempts     int
 		wantError        string
 	}{
+		{name: "recovered from provisioning error", firstEnsureErr: io.ErrUnexpectedEOF, wantAttempts: 2},
+		{name: "provisioning retry limit", firstEnsureErr: io.ErrUnexpectedEOF, secondEnsureErr: io.ErrClosedPipe, wantAttempts: 2, wantError: "closed pipe"},
+		{name: "recovered from acquisition error", firstAcquireErr: true, wantAttempts: 2},
+		{name: "recovered from worker readiness timeout", firstNotReady: true, wantAttempts: 2},
+		{name: "canceled during provisioning", firstEnsureErr: io.ErrUnexpectedEOF, cancelAfterFirst: true, wantAttempts: 1, wantError: "unexpected EOF"},
 		{name: "recovered from status EOF", firstErr: eof, firstStatusErr: true, wantAttempts: 2},
 		{name: "recovered from closing connection", firstErr: closing, wantAttempts: 2},
 		{name: "closing connection retry limit", firstErr: closing, secondErr: closing, wantAttempts: 2, wantError: "grpc: the client connection is closing"},
@@ -74,6 +84,9 @@ func TestDepotBuildRetry(t *testing.T) {
 			if tc.firstStatusErr {
 				firstWorker.statusErr = tc.firstErr
 			}
+			if tc.firstNotReady {
+				firstWorker.readyErr = status.Error(codes.Unavailable, "worker not ready")
+			}
 			connections := map[string]*cliv1.GetBuildKitConnectionResponse{
 				first:  serveDepotRetryWorker(t, firstWorker),
 				second: serveDepotRetryWorker(t, &depotRetryWorker{solveErr: tc.secondErr, digest: digest}),
@@ -99,6 +112,12 @@ func TestDepotBuildRetry(t *testing.T) {
 					if !assert.NoError(t, proto.Unmarshal(body, req)) || !assert.Contains(t, connections, req.BuildId) {
 						return
 					}
+					if req.BuildId == first && tc.firstAcquireErr {
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusUnauthorized)
+						w.Write([]byte(`{"code":"unauthenticated","message":"Invalid token"}`))
+						return
+					}
 					response, err := proto.Marshal(connections[req.BuildId])
 					if assert.NoError(t, err) {
 						w.Write(response)
@@ -122,15 +141,26 @@ func TestDepotBuildRetry(t *testing.T) {
 			t.Cleanup(api.Close)
 			t.Setenv("DEPOT_API_URL", api.URL)
 
-			var attempted []string
+			var attempts int
+			var created []string
 			ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{EnsureDepotBuilderFunc: func(context.Context, uiex.EnsureDepotBuilderRequest) (*uiex.EnsureDepotBuilderResponse, error) {
-				id := first
-				if len(attempted) > 0 {
-					require.Len(t, attempted, 1)
-					require.Len(t, finished, 1)
-					id = second
+				attempts++
+				require.LessOrEqual(t, attempts, 2)
+				require.Len(t, finished, len(created))
+
+				id, ensureErr := first, tc.firstEnsureErr
+				if attempts == 2 {
+					id, ensureErr = second, tc.secondEnsureErr
 				}
-				attempted = append(attempted, id)
+				if ensureErr != nil {
+					if tc.cancelAfterFirst {
+						cancel()
+					}
+
+					return nil, ensureErr
+				}
+
+				created = append(created, id)
 
 				return &uiex.EnsureDepotBuilderResponse{BuildId: &id, BuildToken: new("test-token")}, nil
 			}})
@@ -138,8 +168,11 @@ func TestDepotBuildRetry(t *testing.T) {
 			dir := t.TempDir()
 			dockerfile := filepath.Join(dir, "Dockerfile")
 			require.NoError(t, os.WriteFile(dockerfile, []byte("FROM scratch\n"), 0o600))
-			builder := &DepotBuilder{Scope: DepotBuilderScopeOrganization}
-			image, _, err := builder.Run(ctx, nil, streams, ImageOptions{WorkingDir: dir, DockerfilePath: dockerfile, Tag: "registry.example/app:deploy"}, newBuild(42, false))
+			provisionTimeout := depotProvisionTimeout
+			if tc.firstNotReady {
+				provisionTimeout = time.Second
+			}
+			image, err := depotBuild(ctx, streams, ImageOptions{WorkingDir: dir, DockerfilePath: dockerfile, Tag: "registry.example/app:deploy"}, dockerfile, newBuild(42, false), DepotBuilderScopeOrganization, provisionTimeout)
 			if tc.wantError == "" {
 				require.NoError(t, err)
 				require.Equal(t, digest, image.ID)
@@ -147,24 +180,29 @@ func TestDepotBuildRetry(t *testing.T) {
 				require.ErrorContains(t, err, tc.wantError)
 				require.Nil(t, image)
 			}
-			require.Len(t, attempted, tc.wantAttempts)
-			require.Len(t, finished, tc.wantAttempts)
+			require.Equal(t, tc.wantAttempts, attempts)
+			require.Len(t, finished, len(created))
 			require.Equal(t, tc.wantAttempts-1, strings.Count(stderr.String(), "Retrying the image build once"))
-			if tc.firstBadCA {
+			if tc.firstBadCA || tc.firstNotReady || tc.firstAcquireErr {
 				require.Zero(t, firstWorker.solveCalls)
 			}
-			for _, id := range attempted {
+			for _, id := range created {
 				result := <-finished
 				require.Equal(t, id, result.BuildId)
 				attemptErr, badCA := tc.firstErr, tc.firstBadCA
 				if id == second {
 					attemptErr, badCA = tc.secondErr, tc.secondBadCA
 				}
-				if status.Code(attemptErr) == codes.Canceled {
+				switch {
+				case id == first && tc.firstAcquireErr:
+					require.Contains(t, result.GetError().GetError(), "Invalid token")
+				case id == first && tc.firstNotReady:
+					require.Contains(t, result.GetError().GetError(), "context deadline exceeded")
+				case status.Code(attemptErr) == codes.Canceled:
 					require.NotNil(t, result.GetCanceled())
-				} else if attemptErr != nil || badCA {
+				case attemptErr != nil || badCA:
 					require.NotNil(t, result.GetError())
-				} else {
+				default:
 					require.NotNil(t, result.GetSuccess())
 				}
 			}
@@ -172,12 +210,130 @@ func TestDepotBuildRetry(t *testing.T) {
 	}
 }
 
+// Ensure a pending Depot acquisition stops reporting health before flyctl
+// finishes that build and requests a fresh one.
+func TestDepotPendingAcquisitionStopsHealthBeforeRetry(t *testing.T) {
+	const first, second = "pending-depot-build", "retry-depot-build"
+	const provisionTimeout = 2 * time.Second
+	digest := "sha256:" + strings.Repeat("a", 64)
+
+	pending, err := proto.Marshal(&cliv1.GetBuildKitConnectionResponse{
+		Connection: &cliv1.GetBuildKitConnectionResponse_Pending{
+			Pending: &cliv1.GetBuildKitConnectionResponse_PendingConnection{WaitMs: 30_000},
+		},
+	})
+	require.NoError(t, err)
+	active, err := proto.Marshal(serveDepotRetryWorker(t, &depotRetryWorker{digest: digest}))
+	require.NoError(t, err)
+
+	firstHealthStarted := make(chan struct{})
+	firstHealthStopped := make(chan struct{})
+	firstFinished := make(chan struct{})
+	var firstHealthCalls atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/proto")
+		body, err := io.ReadAll(r.Body)
+		if !assert.NoError(t, err) {
+			return
+		}
+
+		switch filepath.Base(r.URL.Path) {
+		case "GetBuildKitConnection":
+			req := &cliv1.GetBuildKitConnectionRequest{}
+			if !assert.NoError(t, proto.Unmarshal(body, req)) {
+				return
+			}
+			if req.GetBuildId() == first {
+				select {
+				case <-firstHealthStarted:
+					w.Write(pending)
+				case <-r.Context().Done():
+				}
+			} else if assert.Equal(t, second, req.GetBuildId()) {
+				w.Write(active)
+			}
+		case "ReportBuildHealth":
+			req := &cliv1.ReportBuildHealthRequest{}
+			if !assert.NoError(t, proto.Unmarshal(body, req)) {
+				return
+			}
+			if req.GetBuildId() == first && assert.EqualValues(t, 1, firstHealthCalls.Add(1)) {
+				close(firstHealthStarted)
+				select {
+				case <-r.Context().Done():
+					close(firstHealthStopped)
+				case <-t.Context().Done():
+				}
+			}
+		case "FinishBuild":
+			req := &cliv1.FinishBuildRequest{}
+			if !assert.NoError(t, proto.Unmarshal(body, req)) {
+				return
+			}
+			if req.GetBuildId() == first {
+				assert.Contains(t, req.GetError().GetError(), context.DeadlineExceeded.Error())
+				select {
+				case <-firstHealthStopped:
+					close(firstFinished)
+				case <-time.After(time.Second):
+					t.Error("first build was finished with a health report still running")
+				}
+			}
+		default:
+			t.Errorf("unexpected SDK path %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	t.Cleanup(api.Close)
+	t.Setenv("DEPOT_API_URL", api.URL)
+	t.Setenv("TMPDIR", t.TempDir())
+
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	streams, _, _, _ := iostreams.Test()
+	ctx = iostreams.NewContext(ctx, streams)
+	ctx = config.NewContext(ctx, &config.Config{Tokens: &tokens.Tokens{}})
+	attempts := 0
+	ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{EnsureDepotBuilderFunc: func(context.Context, uiex.EnsureDepotBuilderRequest) (*uiex.EnsureDepotBuilderResponse, error) {
+		attempts++
+		id := first
+		if attempts > 1 {
+			require.Equal(t, 2, attempts)
+			select {
+			case <-firstFinished:
+			default:
+				t.Fatal("retried before the first build's health reporting stopped and the build finished")
+			}
+			id = second
+		}
+
+		return &uiex.EnsureDepotBuilderResponse{BuildId: &id, BuildToken: new("test-token")}, nil
+	}})
+
+	dir := t.TempDir()
+	dockerfile := filepath.Join(dir, "Dockerfile")
+	require.NoError(t, os.WriteFile(dockerfile, []byte("FROM scratch\n"), 0o600))
+	image, err := depotBuild(ctx, streams, ImageOptions{WorkingDir: dir, DockerfilePath: dockerfile, Tag: "registry.example/app:deploy"}, dockerfile, newBuild(42, false), DepotBuilderScopeOrganization, provisionTimeout)
+	require.NoError(t, err)
+	require.Equal(t, digest, image.ID)
+	require.Equal(t, 2, attempts)
+	require.EqualValues(t, 1, firstHealthCalls.Load())
+}
+
 type depotRetryWorker struct {
 	namedDepotWorker
+	readyErr   error
 	solveErr   error
 	statusErr  error
 	digest     string
 	solveCalls int
+}
+
+func (w *depotRetryWorker) ListWorkers(ctx context.Context, req *control.ListWorkersRequest) (*control.ListWorkersResponse, error) {
+	if w.readyErr != nil {
+		return nil, w.readyErr
+	}
+	return w.namedDepotWorker.ListWorkers(ctx, req)
 }
 
 func (w *depotRetryWorker) Solve(ctx context.Context, _ *control.SolveRequest) (*control.SolveResponse, error) {

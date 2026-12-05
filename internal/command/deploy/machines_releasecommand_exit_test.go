@@ -3,6 +3,8 @@ package deploy
 import (
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -17,9 +19,116 @@ import (
 	"github.com/superfly/flyctl/iostreams"
 )
 
+func TestReleaseCommandStartTimeoutContinuesToSuccessfulExit(t *testing.T) {
+	const (
+		machineID = "release-fixture"
+		version   = "release-version"
+		path      = "/v1/apps/test-app/machines/" + machineID
+	)
+	starts, waits, reads := 0, 0, 0
+	transport := releaseStartTransport(func(r *http.Request) (*http.Response, error) {
+		status, body := http.StatusOK, ""
+		switch r.Method + " " + r.URL.Path {
+		case "POST " + path + "/start":
+			starts++
+			status = http.StatusRequestTimeout
+			body = `{"error":"deadline_exceeded: failed to wait for machine to be started"}`
+		case "GET " + path + "/wait":
+			waits++
+			require.Len(t, r.URL.Query()["state"], 1)
+		case "GET " + path:
+			reads++
+			body = `{"id":"release-fixture","instance_id":"release-version","state":"destroyed","events":[` +
+				`{"id":"exit","type":"exit","status":"stopped","request":{"exit_event":{"exit_code":0,"guest_exit_code":0,"signal":-1,"guest_signal":-1,"exited_at":"2026-12-03T19:40:54.289Z"}}},` +
+				`{"id":"start","type":"start","status":"started"}]}`
+		default:
+			return nil, fmt.Errorf("unexpected request %s %s", r.Method, r.URL)
+		}
+
+		return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})
+	client, err := flaps.NewWithOptions(t.Context(), flaps.NewClientOpts{Transport: transport})
+	require.NoError(t, err)
+	ios, _, _, _ := iostreams.Test()
+	m := &fly.Machine{ID: machineID, InstanceID: version, State: fly.MachineStateStopped}
+	set := machine.NewMachineSet(client, ios, "test-app", []*fly.Machine{m}, false)
+	lm := set.GetMachines()[0]
+	md := machineDeployment{
+		app: &flaps.App{Name: "test-app"}, flapsClient: client, io: ios,
+		releaseCommandMachine: set, waitTimeout: time.Second, releaseCmdTimeout: time.Second,
+	}
+	ctx, cleanup := statuslogger.SingleLine(iostreams.NewContext(t.Context(), ios), false)
+	defer cleanup(false)
+
+	err = startReleaseCommandMachine(ctx, func(ctx context.Context) error {
+		return md.checkReleaseCommandStart(ctx, m, lm.Start(fly.WithoutHTTPRetries(ctx)))
+	}, time.Second)
+	require.ErrorIs(t, err, errReleaseCommandStartTimedOut)
+	require.NoError(t, md.waitForReleaseCommandToFinish(ctx, lm))
+	event, err := lm.WaitForEventTypeAfterType(ctx, "exit", "start", time.Second, true)
+	require.NoError(t, err)
+	exitCode, err := md.explicitReleaseExitCode(ctx, m, event.ID)
+	require.NoError(t, err)
+	require.Zero(t, exitCode)
+	require.Equal(t, 1, starts)
+	require.Equal(t, 2, waits)
+	require.Equal(t, 2, reads)
+}
+
+func TestReleaseCommandStartTimedOut(t *testing.T) {
+	const message = "deadline_exceeded: failed to wait for machine to be started"
+	for _, tc := range []struct {
+		status  int
+		message string
+		want    bool
+	}{
+		{http.StatusRequestTimeout, message, true},
+		{http.StatusConflict, message, false},
+		{http.StatusRequestTimeout, "failed to wait for machine to be started", false},
+		{http.StatusRequestTimeout, "deadline_exceeded: machine still starting", false},
+	} {
+		err := fmt.Errorf("start release command: %w", &flaps.FlapsError{
+			ResponseStatusCode: tc.status,
+			OriginalError:      errors.New(tc.message),
+		})
+		require.Equal(t, tc.want, releaseCommandStartTimedOut(err))
+	}
+}
+
+func TestExplicitReleaseExitCode(t *testing.T) {
+	for _, tc := range []struct {
+		name, payload string
+		wantCode      int
+		wantError     bool
+	}{
+		{"zero", `{"exit_code":0}`, 0, false},
+		{"nonzero", `{"exit_code":7}`, 7, false},
+		{"missing", `{}`, -1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			transport := releaseStartTransport(func(r *http.Request) (*http.Response, error) {
+				require.Equal(t, "release-version", r.URL.Query().Get("version"))
+				body := fmt.Sprintf(`{"id":"release-fixture","instance_id":"release-version","events":[{"id":"exit","type":"exit","status":"stopped","request":{"exit_event":%s}}]}`, tc.payload)
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+			})
+			client, err := flaps.NewWithOptions(t.Context(), flaps.NewClientOpts{Transport: transport})
+			require.NoError(t, err)
+			md := machineDeployment{app: &flaps.App{Name: "test-app"}, flapsClient: client}
+			code, err := md.explicitReleaseExitCode(t.Context(), &fly.Machine{ID: "release-fixture", InstanceID: "release-version"}, "exit")
+			if tc.wantError {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.wantCode, code)
+		})
+	}
+}
+
 func TestFinishReleaseCommandStart(t *testing.T) {
 	const (
 		abrupt       = "aborted: machine exited abruptly"
+		stopped      = "aborted: machine failed to start, currently stopped"
 		machinesPath = "/v1/apps/test-app/machines"
 		machineID    = "release-fixture"
 	)
@@ -39,10 +148,14 @@ func TestFinishReleaseCommandStart(t *testing.T) {
 		monitorEvent   bool
 		wantRead       bool
 		wantFastExit   bool
+		wantExitCode   int
 	}{
 		{name: "successful start follows normal wait", status: 200},
 		{name: "missing pre-start observation", status: 409, message: abrupt, missingAnchor: true},
 		{name: "fast successful direct exit", status: 409, message: abrupt, wantRead: true, wantFastExit: true},
+		{name: "fast successful exit already stopped", status: 409, message: stopped, wantRead: true, wantFastExit: true},
+		{name: "already stopped with nonzero exit", status: 409, message: stopped, mutate: func(m *fly.Machine) { m.Events[0].Request.ExitEvent.ExitCode = 17 }, wantRead: true, wantFastExit: true, wantExitCode: 17},
+		{name: "similar stopped conflict text", status: 409, message: stopped + " (old machine)"},
 		{name: "fast successful monitor exit", status: 409, message: abrupt, wantRead: true, monitorEvent: true, wantFastExit: true},
 		{name: "fast exit before started event", status: 409, message: abrupt, wantRead: true, wantFastExit: true, mutate: func(m *fly.Machine) { m.Events[1].Status = "starting" }},
 		{name: "start progressed from starting to started", status: 409, message: abrupt, wantRead: true, wantFastExit: true, mutate: func(m *fly.Machine) {
@@ -88,7 +201,7 @@ func TestFinishReleaseCommandStart(t *testing.T) {
 			m.Events[2] = &fly.MachineEvent{ID: "unexpected-before-start", Type: "launch", Status: "created", Timestamp: 100}
 		}, wantRead: true},
 		{name: "empty exit payload", status: 409, message: abrupt, mutate: func(m *fly.Machine) { *m.Events[0].Request.ExitEvent = fly.MachineExitEvent{} }, wantRead: true},
-		{name: "nonzero exit", status: 409, message: abrupt, mutate: func(m *fly.Machine) { m.Events[0].Request.ExitEvent.ExitCode = 17 }, wantRead: true},
+		{name: "nonzero exit", status: 409, message: abrupt, mutate: func(m *fly.Machine) { m.Events[0].Request.ExitEvent.ExitCode = 17 }, wantRead: true, wantFastExit: true, wantExitCode: 17},
 		{name: "signaled exit with zero code", status: 409, message: abrupt, mutate: func(m *fly.Machine) { m.Events[0].Request.ExitEvent.GuestSignal = 9 }, wantRead: true},
 		{name: "oom exit with zero code", status: 409, message: abrupt, mutate: func(m *fly.Machine) { m.Events[0].Request.ExitEvent.OOMKilled = true }, wantRead: true},
 	} {
@@ -214,7 +327,8 @@ func TestFinishReleaseCommandStart(t *testing.T) {
 			defer cancel()
 
 			_, startErr := client.Start(fly.WithoutHTTPRetries(ctx), md.app.Name, machineID, "fixture-lease")
-			fastExit, err := md.finishReleaseCommandStart(ctx, &expected, startErr)
+			exitCode, fastExit, err := md.finishReleaseCommandStart(ctx, &expected, startErr)
+			require.Equal(t, tc.wantExitCode, exitCode)
 			require.Equal(t, tc.wantFastExit, fastExit)
 			if tc.wantFastExit || tc.status == http.StatusOK {
 				require.NoError(t, err)

@@ -32,7 +32,10 @@ func scanFilesErr(t *testing.T, files map[string]string) (*SourceInfo, error) {
 		require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
 		require.NoError(t, os.WriteFile(path, []byte(contents), 0o644))
 	}
+	previousDir, err := os.Getwd()
+	require.NoError(t, err)
 	t.Chdir(dir)
+	defer func() { require.NoError(t, os.Chdir(previousDir)) }()
 
 	return Scan(dir, &ScannerConfig{Mode: "launch", SkipHealthcheck: true})
 }
