@@ -36,6 +36,44 @@ func TestScripts(t *testing.T) {
 	}
 	_, err = PsqlOptions{Commands: []string{"copy notes from '/tmp/notes.csv'; select 'stdin'"}}.scripts(nil)
 	require.NoError(t, err)
+
+	// A ';' inside a string or comment doesn't end the COPY statement.
+	for _, sql := range []string{
+		"COPY (select string_agg(x, ';') from t) TO STDOUT",
+		"copy (select $$;$$) to stdout",
+		"copy (select 1 /* ; */) to stdout",
+		"copy (select E'\\';') to stdout",
+	} {
+		_, err = PsqlOptions{Commands: []string{sql}}.scripts(nil)
+		require.ErrorContains(t, err, "need psql installed", sql)
+	}
+	// Nor do "from stdin" and "to stdout" inside strings, identifiers or comments.
+	for _, sql := range []string{
+		"copy notes from '/tmp/x; from stdin'",
+		`copy notes ("to stdout") from '/tmp/x.csv'`,
+		"copy notes from '/tmp/x.csv' -- to stdout",
+		"copy notes from $q$ to stdout $q$",
+	} {
+		_, err = PsqlOptions{Commands: []string{sql}}.scripts(nil)
+		require.NoError(t, err, sql)
+	}
+}
+
+func TestSQLCode(t *testing.T) {
+	for sql, want := range map[string]string{
+		"select 'a;b', \"c;d\" from t;":          "select  ,   from t;",
+		"select 'it''s'; select 2":               "select  ; select 2",
+		"select e'\\'' ; select 3":               "select e  ; select 3",
+		"select 1 -- ; x\nselect 2":              "select 1  \nselect 2",
+		"select /* a /* b */ ; */ 1":             "select   1",
+		"select $f$ ; $$ ; $f$, $1, a$b$c":       "select  , $1, a$b$c",
+		"select $$ unterminated ;":               "select  ",
+		"select 'unterminated ;":                 "select  ",
+		"select \"x\"\"y\"":                      "select  ",
+		"do $body$ begin perform 1; end $body$;": "do  ;",
+	} {
+		require.Equal(t, want, sqlCode(sql), sql)
+	}
 }
 
 func TestJSONValue(t *testing.T) {

@@ -11,6 +11,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -84,8 +85,14 @@ func (r row) MarshalJSON() ([]byte, error) {
 // COPY ... FROM STDIN or TO STDOUT are rejected before connecting.
 //
 // Without --json, results print as aligned tables and command tags, like
-// psql. With --json, nothing prints until every statement succeeds; then a
-// JSON array with one object per statement is written.
+// psql. With --json, a JSON array with one object per statement is written
+// once every command and file has run. If one fails, the array still lists
+// the statements of the commands and files that finished before it (they
+// are committed), then the error is returned; the failing command or file's
+// own statements roll back together, so they're left out.
+//
+// Ctrl+C sends Postgres a cancel request and waits for the running statement
+// to stop, so it doesn't go on to commit after flyctl exits.
 func RunBuiltin(ctx context.Context, connectURL string, options PsqlOptions) error {
 	ios := iostreams.FromContext(ctx)
 
@@ -100,32 +107,79 @@ func RunBuiltin(ctx context.Context, connectURL string, options PsqlOptions) err
 	}
 	defer conn.Close(context.WithoutCancel(ctx))
 
-	var results []statementResult
+	// pgconn's own reaction to a canceled context only drops the connection,
+	// which leaves the statement running on the server. Run statements
+	// without ctx's cancellation and send a cancel request instead, waiting
+	// for it to finish before returning: the proxy it goes through stops as
+	// soon as this function returns.
+	queryCtx := context.WithoutCancel(ctx)
+	cancelDone := make(chan struct{})
+	stopCancel := context.AfterFunc(ctx, func() {
+		defer close(cancelDone)
+		cancelQuery(conn)
+	})
+	defer func() {
+		if !stopCancel() {
+			<-cancelDone
+		}
+	}()
+
+	var (
+		results []statementResult
+		runErr  error
+	)
 	for _, script := range scripts {
-		err := execScript(ctx, conn, script, func(res statementResult) {
+		if err := ctx.Err(); err != nil {
+			runErr = err
+			break
+		}
+		var scriptResults []statementResult
+		err := execScript(queryCtx, conn, script, func(res statementResult) {
 			if options.JSON {
-				results = append(results, res)
+				scriptResults = append(scriptResults, res)
 			} else {
 				printResult(ios.Out, res)
 			}
 		})
 		if err != nil {
-			return sqlError(err)
+			runErr = sqlError(err)
+			break
 		}
+		results = append(results, scriptResults...)
 	}
 
 	if !options.JSON {
-		return nil
+		return runErr
 	}
 	if results == nil {
 		results = []statementResult{}
 	}
 	out, err := json.MarshalIndent(results, "", "  ")
 	if err != nil {
-		return err
+		return errors.Join(runErr, err)
 	}
-	_, err = fmt.Fprintf(ios.Out, "%s\n", out)
-	return err
+	if _, err := fmt.Fprintf(ios.Out, "%s\n", out); err != nil {
+		return errors.Join(runErr, err)
+	}
+	return runErr
+}
+
+// cancelTimeout bounds how long Ctrl+C waits for the server to stop a
+// statement before flyctl gives up on the connection.
+const cancelTimeout = 10 * time.Second
+
+// cancelQuery asks the server to stop conn's running statement. The
+// statement then fails with "canceling statement due to user request". If
+// the request can't be sent, or the server doesn't answer in time, reads on
+// conn time out so the caller isn't stuck waiting.
+func cancelQuery(conn *pgconn.PgConn) {
+	ctx, cancel := context.WithTimeout(context.Background(), cancelTimeout)
+	defer cancel()
+	if err := conn.CancelRequest(ctx); err != nil {
+		_ = conn.Conn().SetDeadline(time.Now())
+		return
+	}
+	_ = conn.Conn().SetDeadline(time.Now().Add(cancelTimeout))
 }
 
 var copyStdio = regexp.MustCompile(`(?is)\bcopy\b[^;]*\b(from\s+stdin|to\s+stdout)\b`)
@@ -158,12 +212,99 @@ func (o PsqlOptions) scripts(stdin io.Reader) ([]string, error) {
 		}
 		// The built-in client neither sends COPY data (the server would wait
 		// forever) nor prints it.
-		if copyStdio.MatchString(script) {
+		if copyStdio.MatchString(sqlCode(script)) {
 			return nil, errors.New("COPY ... FROM STDIN and COPY ... TO STDOUT need psql installed; with flyctl's built-in client, use INSERT and SELECT instead")
 		}
 	}
 
 	return scripts, nil
+}
+
+// sqlCode blanks out the string literals, quoted identifiers, dollar-quoted
+// strings and comments in sql, so a check for keywords and semicolons sees
+// only SQL code: a ';' or "stdin" inside a string doesn't count.
+func sqlCode(sql string) string {
+	var b strings.Builder
+	for i := 0; i < len(sql); {
+		c := sql[i]
+		switch {
+		case strings.HasPrefix(sql[i:], "--"):
+			end := strings.IndexByte(sql[i:], '\n')
+			if end < 0 {
+				end = len(sql) - i
+			}
+			i += end
+			b.WriteByte(' ')
+		case strings.HasPrefix(sql[i:], "/*"):
+			// Block comments nest in Postgres.
+			for depth := 0; i < len(sql); {
+				if strings.HasPrefix(sql[i:], "/*") {
+					depth++
+					i += 2
+				} else if strings.HasPrefix(sql[i:], "*/") {
+					depth--
+					i += 2
+					if depth == 0 {
+						break
+					}
+				} else {
+					i++
+				}
+			}
+			b.WriteByte(' ')
+		case c == '\'' || c == '"':
+			// E'...' strings allow backslash escapes, such as \'.
+			escapes := c == '\'' && i > 0 && (sql[i-1] == 'e' || sql[i-1] == 'E') && (i == 1 || !isIdentByte(sql[i-2]))
+			for i++; i < len(sql); i++ {
+				if escapes && sql[i] == '\\' {
+					i++
+					continue
+				}
+				if sql[i] == c {
+					// A doubled quote is an escaped quote.
+					if i+1 < len(sql) && sql[i+1] == c {
+						i++
+						continue
+					}
+					i++
+					break
+				}
+			}
+			b.WriteByte(' ')
+		case c == '$' && (i == 0 || !isIdentByte(sql[i-1])) && dollarTag(sql[i:]) != "":
+			tag := dollarTag(sql[i:])
+			end := strings.Index(sql[i+len(tag):], tag)
+			if end < 0 {
+				i = len(sql)
+			} else {
+				i += len(tag) + end + len(tag)
+			}
+			b.WriteByte(' ')
+		default:
+			b.WriteByte(c)
+			i++
+		}
+	}
+	return b.String()
+}
+
+// dollarTag returns the opening $tag$ (or $$) of a dollar-quoted string at
+// the start of s, or "" if there isn't one.
+func dollarTag(s string) string {
+	j := 1
+	for j < len(s) && s[j] != '$' && isIdentByte(s[j]) {
+		j++
+	}
+	if j >= len(s) || s[j] != '$' || (j > 1 && s[1] >= '0' && s[1] <= '9') {
+		return ""
+	}
+	return s[:j+1]
+}
+
+// isIdentByte reports whether c can be part of an unquoted identifier.
+func isIdentByte(c byte) bool {
+	return c == '_' || c == '$' || c >= 0x80 ||
+		(c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
 }
 
 // execScript runs one script and calls emit for each statement's result.
