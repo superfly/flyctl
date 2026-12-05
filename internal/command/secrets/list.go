@@ -2,6 +2,7 @@ package secrets
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -49,7 +50,8 @@ name, a digest of its value and the deployment status across machines. The
 actual value of the secret is only available to the application.
 
 With --json, each secret also includes created_at and updated_at when the
-API returns them. Apps with more than 100 machines get no status.
+API returns them. Status is left out when the app has more than 100
+machines or when its machines or releases can't be fetched.
 
 Secrets that need deployment are prefixed with an indicator:
   *  Staged secret (not deployed to any machines)
@@ -59,7 +61,7 @@ Deployment status:
   Deployed     - Secret is deployed to all machines (secret updated_at <= machine release created_at)
   Staged       - Secret is staged but not deployed to any machines
   Partial      - Secret is deployed to some but not all machines (rolling deployment in progress)
-  Unknown      - Status cannot be determined (missing timestamps, too many machines, or API error)`
+  Unknown      - Status cannot be determined (the secret has no updated_at timestamp)`
 		short = `List application secret names, digests and deployment status`
 		usage = "list [flags]"
 	)
@@ -139,8 +141,10 @@ func buildSecretRows(ctx context.Context, flapsClient flapsutil.FlapsClient, uie
 	// Get machines to compute deployment status
 	machines, _, err := flapsClient.ListFlyAppsMachines(ctx, appName)
 	if err != nil {
-		// If we can't get machines, show secrets without status
-		machines = nil
+		// Without the machines there is no way to tell what is deployed, so
+		// show secrets without status rather than marking them all staged.
+		rows, secretsWithoutStatus := buildRowsWithoutStatus(secrets)
+		return rows, secretsWithoutStatus, 0, 0, false, nil
 	}
 
 	// Filter out destroyed/destroying machines
@@ -153,7 +157,12 @@ func buildSecretRows(ctx context.Context, flapsClient flapsutil.FlapsClient, uie
 	}
 
 	// Fetch release timestamps
-	releaseTimestamps := fetchReleaseTimestamps(ctx, uiexClient, appName, collectReleaseVersions(relevantMachines))
+	releaseTimestamps, err := fetchReleaseTimestamps(ctx, uiexClient, appName, collectReleaseVersions(relevantMachines))
+	if err != nil {
+		// Without release times every secret would look staged.
+		rows, secretsWithoutStatus := buildRowsWithoutStatus(secrets)
+		return rows, secretsWithoutStatus, 0, 0, false, nil
+	}
 
 	// Pre-compute version counts
 	versionCounts := buildVersionCounts(relevantMachines, releaseTimestamps)
@@ -376,11 +385,14 @@ func fetchReleaseTimestamps(
 	uiexClient uiexutil.Client,
 	appName string,
 	releaseVersions []string,
-) map[string]time.Time {
+) (map[string]time.Time, error) {
 	timestamps := make(map[string]time.Time)
 
-	if uiexClient == nil || len(releaseVersions) == 0 {
-		return timestamps
+	if len(releaseVersions) == 0 {
+		return timestamps, nil
+	}
+	if uiexClient == nil {
+		return nil, errors.New("no client to look up releases")
 	}
 
 	uniqueVersions := make(map[string]struct{}, len(releaseVersions))
@@ -392,7 +404,7 @@ func fetchReleaseTimestamps(
 	}
 
 	if len(uniqueVersions) == 0 {
-		return timestamps
+		return timestamps, nil
 	}
 
 	limit := max(len(uniqueVersions)*2, 20)
@@ -402,7 +414,7 @@ func fetchReleaseTimestamps(
 
 	releases, err := uiexClient.ListReleases(ctx, appName, limit)
 	if err != nil {
-		return timestamps
+		return nil, err
 	}
 
 	for _, release := range releases {
@@ -412,7 +424,7 @@ func fetchReleaseTimestamps(
 		}
 	}
 
-	return timestamps
+	return timestamps, nil
 }
 
 // parseTimestamp attempts to parse a timestamp string into a time.Time.
