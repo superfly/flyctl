@@ -144,27 +144,50 @@ func runMoveAppOnMachines(ctx context.Context, app *flaps.App, targetOrg *uiex.O
 		return fmt.Errorf("failed moving app: %w", err)
 	}
 
+	// The app has moved at this point. A failure in any later step must not
+	// skip the Machine updates: record it and keep going, so the Machines
+	// are not stranded in the old org.
+	var stepErr error
 	if oldStaticsBucket != nil {
 		releaseVersion := 0
 		if release, err := uiexutil.LatestRelease(ctx, uiexutil.ClientFromContext(ctx), app.Name); err != nil {
-			return movedButErr(app, targetOrg, fmt.Errorf("failed to find app's current release: %w", err))
-		} else if release != nil {
-			releaseVersion = release.Version
-		}
-
-		err := statics.MoveBucket(ctx, oldStaticsBucket, oldOrg, app, targetOrg, releaseVersion, machines)
-		if err != nil {
-			return movedButErr(app, targetOrg, fmt.Errorf("failed to move statics bucket: %w", err))
+			stepErr = fmt.Errorf("failed to find app's current release: %w", err)
+		} else {
+			if release != nil {
+				releaseVersion = release.Version
+			}
+			if err := statics.MoveBucket(ctx, oldStaticsBucket, oldOrg, app, targetOrg, releaseVersion, machines); err != nil {
+				stepErr = fmt.Errorf("failed to move statics bucket: %w", err)
+			}
 		}
 	}
 
-	minvers, err := appsecrets.GetMinvers(app.Name)
-	if err != nil {
-		return movedButErr(app, targetOrg, fmt.Errorf("failed to read the app's secrets version: %w", err))
+	var minvers *uint64
+	if v, err := appsecrets.GetMinvers(app.Name); err != nil {
+		if stepErr == nil {
+			stepErr = fmt.Errorf("failed to read the app's secrets version: %w", err)
+		}
+	} else {
+		minvers = v
 	}
 
+	return finishMove(ctx, io, app, targetOrg, machines, skipHealthChecks, minvers, stepErr)
+}
+
+// finishMove updates every Machine, then reports any failure from the earlier
+// post-move steps together with the update result. The app has already moved,
+// so the Machines are updated even when a step failed — otherwise they are
+// stranded in the old org and re-running the move can't reach them, because
+// the app is already in the target org.
+func finishMove(ctx context.Context, io *iostreams.IOStreams, app *flaps.App, targetOrg *uiex.Organization, machines []*fly.Machine, skipHealthChecks bool, minvers *uint64, stepErr error) error {
 	if err := updateMovedMachines(ctx, app.Name, machines, skipHealthChecks, minvers); err != nil {
+		if stepErr != nil {
+			return movedButErr(app, targetOrg, errors.Join(stepErr, err))
+		}
 		return movedButErr(app, targetOrg, err)
+	}
+	if stepErr != nil {
+		return movedButErr(app, targetOrg, stepErr)
 	}
 	fmt.Fprintf(io.Out, "successfully moved %s to %s\n", app.Name, targetOrg.Name)
 
