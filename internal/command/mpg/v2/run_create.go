@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"github.com/superfly/flyctl/internal/tracing"
+	stdio "io"
 	"net/url"
 	"strconv"
 	"time"
@@ -256,8 +257,31 @@ func RunCreate(ctx context.Context, orgRawSlug string, params *CreateClusterPara
 	fmt.Fprintf(io.Out, "  Volume Size: %dGB\n", cluster.DiskSizeGB)
 	fmt.Fprintf(io.Out, "  PostGIS: %t\n", cluster.PostGISEnabled)
 	fmt.Fprintf(io.Out, "  Connection string: %s\n", connectionURI)
+	printConnectHelp(io.Out, clusterID, password)
 
 	return nil
+}
+
+// printConnectHelp explains that the connection string only resolves inside
+// the organization's private network, and how to reach the cluster from
+// anywhere else. Without it, psql run on a laptop fails with "could not
+// translate host name" and nothing points at fly mpg connect or proxy.
+func printConnectHelp(w stdio.Writer, clusterID, password string) {
+	// fly mpg proxy listens on 127.0.0.1 by default.
+	localURI := (&url.URL{
+		Scheme: "postgres",
+		User:   url.UserPassword(flyUser, password),
+		Host:   "127.0.0.1:" + mpgutil.DefaultLocalProxyPort,
+		Path:   "/" + flyDB,
+	}).String()
+
+	fmt.Fprintf(w, "\nThe connection string works only from your organization's private network,\n")
+	fmt.Fprintf(w, "such as your Fly apps (use `fly mpg attach` to give one to an app).\n")
+	fmt.Fprintf(w, "From this machine:\n")
+	fmt.Fprintf(w, "  fly mpg connect %s                # open psql\n", clusterID)
+	fmt.Fprintf(w, "  fly mpg connect %s -f schema.sql  # run a SQL file\n", clusterID)
+	fmt.Fprintf(w, "  fly mpg proxy %s                  # then connect any client to:\n", clusterID)
+	fmt.Fprintf(w, "    %s\n", localURI)
 }
 
 // buildConnectionURI composes a connection URI for the given endpoint +
