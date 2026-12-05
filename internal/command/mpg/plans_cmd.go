@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/superfly/flyctl/internal/command"
@@ -22,7 +23,9 @@ func newPlans() *cobra.Command {
 		long  = `List the Managed Postgres plans an organization can use, cheapest first,
 with each plan's CPU, memory and monthly price. Pass a value from the Plan
 column (plan in --json) to ` + "`fly mpg create --plan`" + `. The default plan is the one ` + "`fly mpg create`" + `
-uses without --plan.
+uses without --plan. Plan IDs are listed in lowercase, and --plan takes them
+in any case. Other mpg commands show a cluster's plan as the API returns it,
+which may be capitalized (Performance).
 
 The organization comes from --org (or FLY_ORG), or you're asked for it in a
 terminal. If your only organization is your personal one, it's used without
@@ -89,7 +92,10 @@ func runPlans(ctx context.Context) error {
 	for _, p := range plans {
 		details := MPGPlans[p.Plan]
 		out = append(out, planOutput{
-			Plan:             p.Plan,
+			// The API knows Performance capitalized (#4612), but --plan takes
+			// any case and sends the API's key, so every plan is listed in
+			// lowercase.
+			Plan:             strings.ToLower(p.Plan),
 			Name:             details.Name,
 			CPU:              details.CPU,
 			Memory:           details.Memory,
