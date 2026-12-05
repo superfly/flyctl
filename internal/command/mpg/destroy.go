@@ -27,6 +27,8 @@ disappear. Find cluster IDs with ` + "`fly mpg list`" + `.`
 		command.RequireSession,
 		requireMacaroonToken,
 	)
+	cmd.Example = `  fly mpg destroy <CLUSTER_ID>
+  fly mpg destroy <CLUSTER_ID> --yes`
 	cmd.Args = cobra.ExactArgs(1)
 	cmd.Aliases = []string{"delete", "remove", "rm"}
 

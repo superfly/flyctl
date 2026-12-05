@@ -126,7 +126,7 @@ func TestRunCreate_RegionDiscovery(t *testing.T) {
 			name:       "explicit invalid region returns error with available codes from the same call",
 			regionFlag: "sfo",
 			regions:    sampleRegions(),
-			wantErr:    "region sfo is not available for Managed Postgres. Available regions: [iad lax]",
+			wantErr:    "region sfo is not available for Managed Postgres. Available regions: [iad lax] (fly platform regions shows them in its MPG column)",
 		},
 		{
 			name:    "empty region list returns legacy error unchanged",
@@ -417,11 +417,17 @@ func TestRunCreate_Credentials(t *testing.T) {
 		wantCredsCalls int
 	}{
 		{
-			name:           "happy path prints pooler-based URI",
-			plan:           "basic",
-			password:       "secret",
-			credsUsername:  "fly-user",
-			wantInOutput:   []string{"postgres://fly-user:secret@pooler.example.test:6432/fly-db", "Connection string: "},
+			name:          "happy path prints pooler-based URI",
+			plan:          "basic",
+			password:      "secret",
+			credsUsername: "fly-user",
+			wantInOutput: []string{
+				"postgres://fly-user:secret@pooler.example.test:6432/fly-db",
+				"Connection string: ",
+				"works only from your organization's private network",
+				"fly mpg proxy ",
+				"postgres://fly-user:secret@127.0.0.1:16380/fly-db",
+			},
 			wantNotInOut:   []string{"direct.example.test"},
 			wantCredsCalls: 1,
 		},
@@ -634,6 +640,14 @@ Managed Postgres cluster created successfully!
   Volume Size: 10GB
   PostGIS: true
   Connection string: postgres://fly-user:secret@pooler.example.test:6432/fly-db
+
+The connection string works only from your organization's private network,
+such as your Fly apps (use `+"`fly mpg attach`"+` to give one to an app).
+From this machine:
+  fly mpg connect mpg-123                # open psql
+  fly mpg connect mpg-123 -f schema.sql  # run a SQL file
+  fly mpg proxy mpg-123                  # then connect any client to:
+    postgres://fly-user:secret@127.0.0.1:16380/fly-db
 `, stdout.String())
 	require.Empty(t, stderr.String())
 }

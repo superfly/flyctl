@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
+	"net/url"
 
 	"github.com/logrusorgru/aurora"
 	"github.com/superfly/flyctl/internal/flag"
@@ -90,14 +92,23 @@ func RunConnect(ctx context.Context, clusterID string, resolvedOrgSlug string, p
 	proxyCtx, proxyCancel := context.WithCancelCause(context.WithoutCancel(mpgutil.PsqlProxyContext(ctx, options)))
 	defer proxyCancel(fmt.Errorf("Postgres proxy stopped: %w", context.Canceled))
 
-	err = tracing.WorkflowPhase(proxyCtx, "start_proxy", func(ctx context.Context) error {
-		return proxy.Start(ctx, params)
+	var listenAddr net.Addr
+	err = tracing.WorkflowPhase(proxyCtx, "start_proxy", func(ctx context.Context) (err error) {
+		listenAddr, err = proxy.StartListenerOrFree(ctx, params)
+
+		return err
 	})
 	if err != nil {
 		return err
 	}
 
-	connectUrl := buildConnectURL(credentials, db, localProxyPort)
+	// The proxy may have picked a free port; connect to the one it got.
+	listenPort, err := mpgutil.ListenPort(listenAddr)
+	if err != nil {
+		return err
+	}
+
+	connectUrl := buildConnectURL(credentials, db, listenPort)
 
 	return mpgutil.RunPsql(ctx, psqlPath, connectUrl, options)
 }
@@ -108,7 +119,17 @@ func buildConnectURL(credentials *mpgv2.GetClusterCredentialsResponse, db string
 		db = credentials.DBName
 	}
 
-	return fmt.Sprintf("postgresql://%s:%s@localhost:%s/%s", credentials.User, credentials.Password, localProxyPort, db)
+	// Escape the user, password and database name: psql and the built-in
+	// client both decode them, and a '#', '/', '?' or '%' would otherwise
+	// change how the URL parses.
+	u := url.URL{
+		Scheme: "postgresql",
+		User:   url.UserPassword(credentials.User, credentials.Password),
+		Host:   net.JoinHostPort("localhost", localProxyPort),
+		Path:   "/" + db,
+	}
+
+	return u.String()
 }
 
 // maybeWarnNotReady warns when a cluster is not in ready state.

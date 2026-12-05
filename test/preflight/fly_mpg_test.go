@@ -41,7 +41,7 @@ func TestMPG_AttachCreatesAttachmentRecord(t *testing.T) {
 	})
 
 	f.Fly(
-		"mpg create --org %s --name %s --region %s --plan development --volume-size 10",
+		"mpg create --org %s --name %s --region %s --plan dev-256 --volume-size 10",
 		f.OrgSlug(), clusterName, f.PrimaryRegion(),
 	)
 
@@ -97,7 +97,7 @@ func TestMPG_AttachWithCustomVariableName(t *testing.T) {
 	})
 
 	f.Fly(
-		"mpg create --org %s --name %s --region %s --plan development --volume-size 10",
+		"mpg create --org %s --name %s --region %s --plan dev-256 --volume-size 10",
 		f.OrgSlug(), clusterName, f.PrimaryRegion(),
 	)
 
@@ -171,7 +171,7 @@ func TestMPG_AttachFailsWhenSecretExists(t *testing.T) {
 	})
 
 	f.Fly(
-		"mpg create --org %s --name %s --region %s --plan development --volume-size 10",
+		"mpg create --org %s --name %s --region %s --plan dev-256 --volume-size 10",
 		f.OrgSlug(), clusterName, f.PrimaryRegion(),
 	)
 

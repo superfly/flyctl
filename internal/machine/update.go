@@ -279,7 +279,7 @@ func (e InvalidConfigErr) Description() string {
 func (e InvalidConfigErr) Suggestion() string {
 	switch e.Reason {
 	case invalidCpuKind:
-		return fmt.Sprintf("Valid values are %v", maps.Keys(cpusPerKind))
+		return fmt.Sprintf("Valid values are %v", slices.Sorted(maps.Keys(cpusPerKind)))
 	case invalidNumCPUs:
 		validNumCpus := cpusPerKind[e.guest.CPUKind]
 

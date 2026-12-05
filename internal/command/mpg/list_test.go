@@ -72,3 +72,42 @@ func TestRunListUsesMergedMachinesAndLegacyResults(t *testing.T) {
 	require.Equal(t, "mpg-v1", clusters[1].Id)
 	require.Equal(t, 1, clusters[1].Version)
 }
+
+func TestRunListEmpty(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		json bool
+		want string
+	}{
+		{name: "json", json: true, want: "[]\n"},
+		{name: "text", json: false, want: "No managed postgres clusters found in organization personal\n"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			io, _, stdout, _ := iostreams.Test()
+			ctx := iostreams.NewContext(context.Background(), io)
+			ctx = config.NewContext(ctx, &config.Config{JSONOutput: tt.json})
+			flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
+			flags.String("org", "personal", "")
+			flags.Bool("deleted", false, "")
+			ctx = flagctx.NewContext(ctx, flags)
+			ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
+				GetOrganizationFunc: func(_ context.Context, slug string) (*uiex.Organization, error) {
+					return &uiex.Organization{Slug: slug, RawSlug: slug, InternalNumericID: 7}, nil
+				},
+			})
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+				ListManagedPostgresClustersFunc: func(context.Context, flaps.ListManagedPostgresClustersRequest) ([]flaps.ManagedPostgresClusterSummary, error) {
+					return nil, nil
+				},
+			})
+			ctx = mpgv1.NewContextWithClient(ctx, &mock.MpgV1Client{
+				ListManagedClustersFunc: func(context.Context, string, bool) (mpgv1.ListManagedClustersResponse, error) {
+					return mpgv1.ListManagedClustersResponse{}, nil
+				},
+			})
+
+			require.NoError(t, runList(ctx))
+			require.Equal(t, tt.want, stdout.String())
+		})
+	}
+}

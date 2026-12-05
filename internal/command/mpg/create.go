@@ -37,6 +37,8 @@ FLY_ORG is set or you only have a personal organization, and the plan
 defaults to Basic if the organization can use it, otherwise to the cheapest
 plan the organization can use (for example, Developer for Free organizations).
 If flyctl can't fetch the organization's plans, it defaults to Basic.
+` + "`fly mpg plans`" + ` lists the plans; ` + "`fly platform regions`" + ` marks the regions
+where Managed Postgres is available (mpg_available in --json).
 
 The connection string reaches the cluster only over your organization's
 private network, from its apps. To connect from this machine, run
@@ -57,6 +59,9 @@ You can stop waiting with Ctrl+C; the cluster keeps provisioning. Then use
 		command.RequireSession,
 		requireMacaroonToken,
 	)
+	cmd.Example = `  fly mpg create --name my-db --org my-org --region iad
+  fly mpg create --name my-db --org my-org --region iad --plan Launch --volume-size 50
+  fly mpg create --name my-db --org my-org --region iad --json`
 
 	flag.Add(
 		cmd,
@@ -76,7 +81,7 @@ You can stop waiting with Ctrl+C; the cluster keeps provisioning. Then use
 		},
 		flag.String{
 			Name:        "plan",
-			Description: "The plan to use for the Postgres cluster: " + planNames(),
+			Description: "The plan to use for the Postgres cluster: " + planNames() + " (fly mpg plans lists them)",
 		},
 		flag.Int{
 			Name:        "volume-size",
@@ -151,7 +156,7 @@ func runCreate(ctx context.Context) error {
 	plan, ok := planKey(flag.GetString(ctx, "plan"))
 	if !ok {
 		if !io.IsInteractive() && flag.IsSpecified(ctx, "plan") {
-			return fmt.Errorf("unknown plan %q; valid plans are %s", flag.GetString(ctx, "plan"), planNames())
+			return fmt.Errorf("unknown plan %q; valid plans are %s (fly mpg plans lists the ones your organization can use)", flag.GetString(ctx, "plan"), planNames())
 		}
 
 		plans, err := availablePlans(requestauth.WithOrganizations(ctx, org.InternalNumericID), slug)

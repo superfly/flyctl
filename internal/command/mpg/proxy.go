@@ -31,6 +31,8 @@ required. To open psql directly, use ` + "`fly mpg connect`" + `.`
 	)
 
 	cmd = command.New(usage, short, long, runProxy, command.RequireSession, requireMacaroonToken)
+	cmd.Example = `  fly mpg proxy <CLUSTER_ID>
+  fly mpg proxy <CLUSTER_ID> --local-port 15432`
 
 	flag.Add(cmd,
 		flag.String{

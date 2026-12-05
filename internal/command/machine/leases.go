@@ -142,15 +142,12 @@ func runLeaseView(ctx context.Context) (err error) {
 		return render.JSON(io.Out, leases)
 	}
 
-	if len(leases) == 0 {
-		fmt.Fprintln(io.Out, "No leases found")
-
-		return nil
-	}
-
 	rows := [][]string{}
 
 	for machine, lease := range leases {
+		if lease.Data == nil {
+			continue
+		}
 		expires := time.Unix(lease.Data.ExpiresAt, 0).Format(time.RFC3339)
 
 		rows = append(rows, []string{
@@ -160,6 +157,12 @@ func runLeaseView(ctx context.Context) (err error) {
 			lease.Data.Owner,
 			expires,
 		})
+	}
+
+	if len(rows) == 0 {
+		fmt.Fprintln(io.Out, "No leases found")
+
+		return nil
 	}
 
 	_ = render.Table(io.Out, "", rows, "Machine", "Nonce", "Status", "Owner", "Expires")
@@ -190,6 +193,9 @@ func runLeaseClear(ctx context.Context) (err error) {
 			}
 
 			return err
+		}
+		if lease == nil || lease.Data == nil || lease.Data.Nonce == "" {
+			continue
 		}
 		fmt.Fprintf(io.Out, "clearing lease for machine %s\n", machineID)
 
