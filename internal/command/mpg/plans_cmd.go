@@ -23,7 +23,9 @@ func newPlans() *cobra.Command {
 		long  = `List the Managed Postgres plans an organization can use, cheapest first,
 with each plan's CPU, memory and monthly price. Pass a value from the Plan
 column (plan in --json) to ` + "`fly mpg create --plan`" + `. The default plan is the one ` + "`fly mpg create`" + `
-uses without --plan.
+uses without --plan. Plan IDs are listed in lowercase, and --plan takes them
+in any case: ` + "`fly mpg status`" + ` may show the same plan capitalized, as the API
+returns it.
 
 The organization comes from --org (or FLY_ORG), or you're asked for it in a
 terminal. If your only organization is your personal one, it's used without

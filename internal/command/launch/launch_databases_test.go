@@ -1,11 +1,13 @@
 package launch
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/command/launch/plan"
+	"github.com/superfly/flyctl/internal/command/mpg"
 )
 
 // fly launch has no flag for the Postgres version, so the request it sends
@@ -41,5 +43,19 @@ func TestManagedPostgresClusterRequestPlanCase(t *testing.T) {
 	} {
 		got := managedPostgresClusterRequest("my-org", &plan.ManagedPostgresPlan{Plan: tc.plan})
 		assert.Equal(t, tc.want, got.Plan, tc.plan)
+	}
+}
+
+// The paid-resource notice names the plan and its price however the launch
+// plan spells it, including the lowercase IDs fly mpg plans prints.
+func TestManagedPostgresCreationNoticePlanCase(t *testing.T) {
+	for _, p := range []string{"performance", "Performance", "PERFORMANCE"} {
+		state := &launchState{Plan: &plan.LaunchPlan{
+			AppName:    "app",
+			RegionCode: "iad",
+			Postgres:   plan.PostgresPlan{ManagedPostgres: &plan.ManagedPostgresPlan{Plan: p}},
+		}}
+		want := fmt.Sprintf("on the Performance plan ($%d/mo) in iad", mpg.MPGPlans["Performance"].PricePerMo)
+		assert.Contains(t, state.managedPostgresCreationNotice(), want, p)
 	}
 }

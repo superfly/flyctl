@@ -310,7 +310,8 @@ func (state *launchState) managedPostgresCreationNotice() string {
 	dbName := pgPlan.GetDbName(state.Plan)
 	region := pgPlan.GetRegion(state.Plan)
 
-	if planDetails, ok := mpg.MPGPlans[pgPlan.Plan]; ok {
+	if key, ok := mpg.PlanKey(pgPlan.Plan); ok {
+		planDetails := mpg.MPGPlans[key]
 		return fmt.Sprintf("This launch will create a new Managed Postgres database, %q, on the %s plan ($%d/mo) in %s. This is an additional paid resource.",
 			dbName, planDetails.Name, planDetails.PricePerMo, region)
 	}
