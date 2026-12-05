@@ -40,7 +40,7 @@ If flyctl can't fetch the organization's plans, it defaults to Basic.
 
 The connection string reaches the cluster only over your organization's
 private network, from its apps. To connect from this machine, run
-` + "`fly mpg proxy`" + ` and use the cluster through localhost.
+` + "`fly mpg proxy`" + ` and use the cluster through 127.0.0.1.
 
 With --json, progress goes to stderr and stdout gets one JSON object once
 the cluster is ready, with the keys id, name, organization, region, plan,

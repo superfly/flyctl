@@ -181,7 +181,7 @@ func GetBindAddr(ctx context.Context) string {
 }
 
 // CheckBindAddr rejects an explicitly empty --bind-addr. A proxy given no
-// address listens on 127.0.0.1, so --bind-addr ” would quietly mean
+// address listens on 127.0.0.1, so an empty --bind-addr would quietly mean
 // loopback to a user who expected every interface.
 func CheckBindAddr(ctx context.Context) error {
 	if IsSpecified(ctx, flagnames.BindAddr) && GetBindAddr(ctx) == "" {
