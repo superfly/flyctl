@@ -2,8 +2,10 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 	fly "github.com/superfly/fly-go"
@@ -363,6 +365,7 @@ func runAttachCluster(ctx context.Context, leaderIP string, params AttachParams,
 	}
 
 	// Create database if it doesn't already exist
+	createdDB := false
 	if !dbExists {
 		fmt.Fprintln(io.Out, "Creating database")
 
@@ -374,6 +377,7 @@ func runAttachCluster(ctx context.Context, leaderIP string, params AttachParams,
 
 			return fmt.Errorf("error running database-create: %w", err)
 		}
+		createdDB = true
 	}
 
 	// Create user
@@ -386,7 +390,7 @@ func runAttachCluster(ctx context.Context, leaderIP string, params AttachParams,
 
 	err = pgclient.CreateUser(ctx, *input.DatabaseUser, pwd, superuser)
 	if err != nil {
-		return fmt.Errorf("failed executing create-user: %w", err)
+		return withDatabaseLeftNote(fmt.Errorf("failed executing create-user: %w", err), createdDB, dbName)
 	}
 
 	connectionString := fmt.Sprintf(
@@ -402,9 +406,14 @@ func runAttachCluster(ctx context.Context, leaderIP string, params AttachParams,
 	s := map[string]string{}
 	s[*input.VariableName] = connectionString
 
+	// A VersionSaveError means the secret was set and only saving its version
+	// locally failed, so the attachment is still registered below.
 	err = appsecrets.Update(ctx, flapsClient, appName, s, nil)
-	if err != nil {
-		return err
+	var saveErr *appsecrets.VersionSaveError
+	if err != nil && !errors.As(err, &saveErr) {
+		return rollbackAttach(ctx, pgclient, flapsClient, err, attachRollback{
+			appName: appName, varName: varName, dbUser: dbUser, dbName: dbName, createdDB: createdDB,
+		})
 	}
 
 	// Register the attachment last, once the database, user and secret all
@@ -414,13 +423,64 @@ func runAttachCluster(ctx context.Context, leaderIP string, params AttachParams,
 	fmt.Fprintln(io.Out, "Registering attachment")
 
 	// Create attachment
-	_, err = client.AttachPostgresCluster(ctx, input)
-	if err != nil {
-		return err
+	if _, err := client.AttachPostgresCluster(ctx, input); err != nil {
+		return rollbackAttach(ctx, pgclient, flapsClient, fmt.Errorf("failed registering attachment: %w", err), attachRollback{
+			appName: appName, varName: varName, dbUser: dbUser, dbName: dbName, createdDB: createdDB, unsetSecret: true,
+		})
+	}
+
+	if saveErr != nil {
+		fmt.Fprintf(io.ErrOut, "Warning: the secret was set, but saving its version locally failed: %v\n", saveErr)
 	}
 
 	fmt.Fprintf(io.Out, "\nPostgres cluster %s is now attached to %s\n", input.PostgresClusterAppID, input.AppID)
 	fmt.Fprintf(io.Out, "The following secret was added to %s:\n  %s=%s\n", input.AppID, *input.VariableName, connectionString)
 
 	return nil
+}
+
+// attachRollback names what a failed attach created before it failed.
+type attachRollback struct {
+	appName, varName, dbUser, dbName string
+	createdDB, unsetSecret           bool
+}
+
+// rollbackAttach undoes a failed attach after its user was created, so a retry
+// starts clean: without a registered attachment, `fly postgres detach` can't
+// find the user or secret to remove them. It returns cause, with the commands
+// to finish by hand anything it couldn't undo. The database is left in place,
+// because dropping it could lose data if it was in use.
+func rollbackAttach(ctx context.Context, pgclient *flypg.Client, flapsClient flapsutil.FlapsClient, cause error, r attachRollback) error {
+	// Clean up even after Ctrl+C cancelled the attach.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+
+	var leftovers []string
+	if r.unsetSecret {
+		if err := appsecrets.Update(ctx, flapsClient, r.appName, nil, []string{r.varName}); err != nil {
+			var saveErr *appsecrets.VersionSaveError
+			if !errors.As(err, &saveErr) {
+				leftovers = append(leftovers, fmt.Sprintf("secret %s on app %s (remove it with `fly secrets unset %s -a %s`)", r.varName, r.appName, r.varName, r.appName))
+			}
+		}
+	}
+	if err := pgclient.DeleteUser(ctx, r.dbUser); err != nil {
+		leftovers = append(leftovers, fmt.Sprintf("database user %q (drop it with `DROP ROLE %s;` in `fly postgres connect`)", r.dbUser, r.dbUser))
+	}
+
+	if len(leftovers) > 0 {
+		cause = fmt.Errorf("%w; cleanup failed, so these were left behind: %s", cause, strings.Join(leftovers, ", "))
+	}
+
+	return withDatabaseLeftNote(cause, r.createdDB, r.dbName)
+}
+
+// withDatabaseLeftNote says that a database this attach created was kept, and
+// how to reuse it when retrying.
+func withDatabaseLeftNote(err error, createdDB bool, dbName string) error {
+	if !createdDB {
+		return err
+	}
+
+	return fmt.Errorf("%w; database %q was created and kept, so pass --yes when retrying to attach to it", err, dbName)
 }
