@@ -46,8 +46,10 @@ An interactive session needs psql installed and on your PATH. --command and
 --file don't: without psql, flyctl runs the SQL with its own Postgres client,
 which takes SQL only (no psql meta-commands such as \copy, and no COPY to
 STDOUT) and sends each command or file as one query, so a file's statements
-succeed or fail together. It also loads pg_dump output: rows after COPY ...
-FROM STDIN, up to a line holding only \., go in the same transaction.
+succeed or fail together. It also loads pg_dump output: a file with rows
+after COPY ... FROM STDIN, up to a line holding only \., is sent as several
+queries in one transaction, so it still succeeds or fails as a whole, unless
+the file runs its own COMMIT.
 --file - reads the SQL from stdin. --json always uses that client and
 prints one JSON object per statement, with its command tag, rows affected,
 columns and rows; numbers stay numbers and NULL is null.`

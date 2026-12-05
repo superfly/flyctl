@@ -1,7 +1,6 @@
 package mpgutil
 
 import (
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -49,9 +48,9 @@ func TestParseScriptPgDump(t *testing.T) {
 	require.NotContains(t, got[0].sql, `\restrict`)
 	require.NotContains(t, got[0].sql, "COPY")
 
-	// The comments before COPY go to the server with it.
+	// The comments before COPY stay with the SQL before it.
 	require.True(t, got[1].copy)
-	require.True(t, strings.HasSuffix(got[1].sql, "\n\nCOPY public.notes (id, body) FROM stdin;"), got[1].sql)
+	require.Equal(t, "COPY public.notes (id, body) FROM stdin;", got[1].sql)
 	require.Equal(t, "1\tit's; -- not SQL\n2\t\\N\n", got[1].data)
 
 	require.False(t, got[2].copy)
@@ -91,6 +90,20 @@ func TestParseScriptCopy(t *testing.T) {
 	got, err = parseScript("copy a from '/tmp/from stdin;';\nselect 1;\n")
 	require.NoError(t, err)
 	require.False(t, got.hasCopy())
+
+	// \restrict right before COPY, as in a data-only dump, is dropped too.
+	got, err = parseScript("\\restrict k\nCOPY t FROM stdin;\n1\n\\.\n\\unrestrict k\n")
+	require.NoError(t, err)
+	require.Equal(t, script{{sql: "COPY t FROM stdin;", copy: true, data: "1\n"}}, got)
+
+	// Blanking \restrict keeps the end of a string from the line before.
+	got, err = parseScript("select 'a\n' \\restrict k\nselect 1;\n")
+	require.NoError(t, err)
+	require.Equal(t, script{{sql: "select 'a\n'            \nselect 1;\n"}}, got)
+
+	// Line numbers count from the start of the file, past earlier rows.
+	_, err = parseScript("copy a from stdin;\n1\n2\n\\.\nselect 1;\n\\d x\n")
+	require.ErrorContains(t, err, "line 6: `\\d x` is a psql meta-command")
 
 	// \restrict alone is dropped; the script stays one query.
 	got, err = parseScript("\\restrict abc\nselect 1;\n")

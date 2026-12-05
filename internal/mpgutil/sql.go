@@ -85,8 +85,9 @@ func (r row) MarshalJSON() ([]byte, error) {
 // installed. Each command or file is sent as one simple query, as psql -c
 // does: a file's statements run in one implicit transaction unless the file
 // manages transactions itself. Rows after COPY ... FROM STDIN, up to a line
-// holding only \. as in pg_dump output, are loaded too; a file with them
-// runs in an explicit transaction. Other psql meta-commands (\copy, \i,
+// holding only \. as in pg_dump output, are loaded too: a file with them is
+// sent as several queries inside BEGIN and COMMIT, so it still succeeds or
+// fails as a whole unless it commits itself. Other psql meta-commands (\copy, \i,
 // \set...), except pg_dump's \restrict and \unrestrict, and COPY whose
 // data isn't inline are rejected before connecting.
 //
@@ -142,7 +143,7 @@ func RunBuiltin(ctx context.Context, connectURL string, options PsqlOptions) err
 			break
 		}
 		var scriptResults []statementResult
-		err := execScript(queryCtx, conn, s, func(res statementResult) {
+		err := execScript(queryCtx, ctx, conn, s, func(res statementResult) {
 			scriptResults = append(scriptResults, res)
 		})
 		if err != nil {
@@ -262,42 +263,19 @@ func (o PsqlOptions) scripts(stdin io.Reader) ([]script, error) {
 // without such rows is one part, the whole text.
 func parseScript(text string) (script, error) {
 	var parts script
-	pos := 0 // start of the text not yet in parts
+	pos, line := 0, 1 // start of the text not yet in parts, and its line
 	for {
 		rest := text[pos:]
-		// The rows aren't SQL, so sqlCode is only right up to the first
-		// COPY's rows: look for that COPY, then start again after its rows.
-		code := sqlCode(rest)
-		copyStart, copyEnd, dataStart := -1, 0, 0
-		for i, stmtStart := 0, 0; i < len(code); i++ {
-			if code[i] != ';' {
-				continue
-			}
-			stmt := code[stmtStart : i+1]
-			start := stmtStart
-			stmtStart = i + 1
-			if !copyFromStdinStatement.MatchString(stmt) {
-				continue
-			}
-			// The rows start on the next line. Without them, this COPY
-			// expects its data from stdin, which checkSQL rejects.
-			lineEnd := strings.IndexByte(rest[i+1:], '\n')
-			if lineEnd < 0 || strings.TrimSpace(rest[i+1:i+1+lineEnd]) != "" {
-				continue
-			}
-			copyStart, copyEnd, dataStart = start, i+1, i+1+lineEnd+1
-
-			break
-		}
+		copyStart, copyEnd, dataStart := nextCopy(rest)
 		if copyStart < 0 {
 			break
 		}
 
 		dataEnd, after, ok := copyDataEnd(rest, dataStart)
 		if !ok {
-			return nil, fmt.Errorf("line %d: the COPY ... FROM STDIN rows starting here have no closing line holding only \\.", lineNumber(text, pos+dataStart))
+			return nil, fmt.Errorf("line %d: the COPY ... FROM STDIN rows starting here have no closing line holding only \\.", line+strings.Count(rest[:dataStart], "\n"))
 		}
-		sql, err := checkSQL(rest[:copyStart], lineNumber(text, pos))
+		sql, err := checkSQL(rest[:copyStart], line)
 		if err != nil {
 			return nil, err
 		}
@@ -306,9 +284,10 @@ func parseScript(text string) (script, error) {
 		}
 		parts = append(parts, scriptPart{sql: strings.TrimSpace(rest[copyStart:copyEnd]), copy: true, data: rest[dataStart:dataEnd]})
 		pos += after
+		line += strings.Count(rest[:after], "\n")
 	}
 
-	sql, err := checkSQL(text[pos:], lineNumber(text, pos))
+	sql, err := checkSQL(text[pos:], line)
 	if err != nil {
 		return nil, err
 	}
@@ -317,6 +296,64 @@ func parseScript(text string) (script, error) {
 	}
 
 	return parts, nil
+}
+
+// nextCopy finds the first COPY ... FROM STDIN statement in text whose rows
+// start on the next line. It returns where the statement starts and ends
+// and where its rows start, or copyStart -1 if there is none. It reads text
+// only up to that statement: the rows after it aren't SQL.
+func nextCopy(text string) (copyStart, copyEnd, dataStart int) {
+	copyStart = -1
+	stmtStart := 0
+	scanSQL(text, func(code string, i int) bool {
+		start := skipRestrictLines(code, stmtStart)
+		stmtStart = i + 1
+		if !copyFromStdinStatement.MatchString(code[start : i+1]) {
+			return false
+		}
+		// The rows start on the next line. Without them, this COPY
+		// expects its data from stdin, which checkSQL rejects.
+		lineEnd := strings.IndexByte(text[i+1:], '\n')
+		if lineEnd < 0 || strings.TrimSpace(text[i+1:i+1+lineEnd]) != "" {
+			return false
+		}
+		copyStart, copyEnd, dataStart = start, i+1, i+1+lineEnd+1
+
+		return true
+	})
+
+	return copyStart, copyEnd, dataStart
+}
+
+// skipRestrictLines returns where the statement starting at code[start]
+// really starts, past blank space and pg_dump's \restrict and \unrestrict
+// lines, which aren't part of it.
+func skipRestrictLines(code string, start int) int {
+	for {
+		trimmed := strings.TrimLeftFunc(code[start:], unicode.IsSpace)
+		start = len(code) - len(trimmed)
+		if !isRestrictLine(trimmed) {
+			return start
+		}
+		n := strings.IndexByte(trimmed, '\n')
+		if n < 0 {
+			return len(code)
+		}
+		start += n + 1
+	}
+}
+
+// isRestrictLine reports whether line starts with pg_dump's \restrict or
+// \unrestrict meta-command.
+func isRestrictLine(line string) bool {
+	command, _, _ := strings.Cut(strings.TrimSpace(firstLine(line)), " ")
+
+	return command == `\restrict` || command == `\unrestrict`
+}
+
+func firstLine(s string) string {
+	line, _, _ := strings.Cut(s, "\n")
+	return line
 }
 
 // copyDataEnd finds the line holding only \. that ends COPY rows starting
@@ -337,11 +374,6 @@ func copyDataEnd(text string, start int) (dataEnd, after int, ok bool) {
 	return 0, 0, false
 }
 
-// lineNumber returns the 1-based line of text that offset falls on.
-func lineNumber(text string, offset int) int {
-	return strings.Count(text[:offset], "\n") + 1
-}
-
 // checkSQL rejects psql meta-commands in sql, which starts on line
 // firstLine of its script, and COPY that would need psql to send or print
 // its data. pg_dump's \restrict and \unrestrict lines are allowed: they only
@@ -360,10 +392,13 @@ func checkSQL(sql string, firstLine int) (string, error) {
 		if !strings.HasPrefix(trimmed, `\`) {
 			continue
 		}
-		meta := strings.TrimSpace(lines[n][len(line)-len(trimmed):])
-		if command, _, _ := strings.Cut(meta, " "); command == `\restrict` || command == `\unrestrict` {
-			lines[n] = strings.Repeat(" ", len(lines[n]))
-			codeLines[n] = lines[n]
+		col := len(line) - len(trimmed)
+		meta := strings.TrimSpace(lines[n][col:])
+		if isRestrictLine(meta) {
+			// Keep what's before the backslash: it can close a string or
+			// comment from the line before.
+			lines[n] = lines[n][:col] + strings.Repeat(" ", len(lines[n])-col)
+			codeLines[n] = line[:col] + strings.Repeat(" ", len(line)-col)
 			continue
 		}
 
@@ -384,6 +419,13 @@ func checkSQL(sql string, firstLine int) (string, error) {
 // blanked byte becomes a space, except newlines, which stay, so each byte of
 // the result is at the same offset, line and column as in sql.
 func sqlCode(sql string) string {
+	return scanSQL(sql, nil)
+}
+
+// scanSQL is sqlCode, calling onSemicolon (if set) with the code so far at
+// each ';' in SQL code, at sql[i]. It stops there when onSemicolon returns
+// true, so the text after it isn't read.
+func scanSQL(sql string, onSemicolon func(code string, i int) bool) string {
 	var b strings.Builder
 	blank := func(start, end int) {
 		// A trailing escape in an unterminated E'...' string can step end
@@ -456,6 +498,9 @@ func sqlCode(sql string) string {
 			blank(start, i)
 		default:
 			b.WriteByte(c)
+			if c == ';' && onSemicolon != nil && onSemicolon(b.String(), i) {
+				return b.String()
+			}
 			i++
 		}
 	}
@@ -486,8 +531,10 @@ func isIdentByte(c byte) bool {
 // execScript runs one script and calls emit for each statement's result.
 // A script without COPY rows goes to the server as one simple query. One
 // with them is sent in pieces, so it runs in a transaction to keep its
-// statements succeeding or failing together, as in one query.
-func execScript(ctx context.Context, conn *pgconn.PgConn, s script, emit func(statementResult)) error {
+// statements succeeding or failing together, as in one query. ctx runs the
+// statements; once stop is done (Ctrl+C), no further piece is sent and the
+// transaction rolls back instead of committing.
+func execScript(ctx, stop context.Context, conn *pgconn.PgConn, s script, emit func(statementResult)) error {
 	if !s.hasCopy() {
 		return execSQL(ctx, conn, s[0].sql, emit)
 	}
@@ -495,7 +542,16 @@ func execScript(ctx context.Context, conn *pgconn.PgConn, s script, emit func(st
 	if err := conn.Exec(ctx, "BEGIN").Close(); err != nil {
 		return err
 	}
+	rollback := func(err error) error {
+		_ = conn.Exec(ctx, "ROLLBACK").Close()
+		return err
+	}
 	for _, part := range s {
+		// A cancel request that arrives between two pieces finds nothing
+		// running, so the server ignores it: check here as well.
+		if err := stop.Err(); err != nil {
+			return rollback(err)
+		}
 		var err error
 		if part.copy {
 			var tag pgconn.CommandTag
@@ -506,9 +562,11 @@ func execScript(ctx context.Context, conn *pgconn.PgConn, s script, emit func(st
 			err = execSQL(ctx, conn, part.sql, emit)
 		}
 		if err != nil {
-			_ = conn.Exec(ctx, "ROLLBACK").Close()
-			return err
+			return rollback(err)
 		}
+	}
+	if err := stop.Err(); err != nil {
+		return rollback(err)
 	}
 
 	return conn.Exec(ctx, "COMMIT").Close()
@@ -659,7 +717,7 @@ func scriptError(err error, done int) error {
 	// 25001 is active_sql_transaction: CREATE INDEX CONCURRENTLY, VACUUM,
 	// CREATE DATABASE and the like can't share a query with other statements.
 	if pgErr.Code == "25001" {
-		msg += "\nflyctl's built-in client sends each command or file as one query, which Postgres runs as one transaction. Run this statement on its own with --command, or install psql and leave out --json to run a file statement by statement."
+		msg += "\nflyctl's built-in client runs each command or file in one transaction. Run this statement on its own with --command, or install psql and leave out --json to run a file statement by statement."
 	}
 	if done > 0 {
 		msg += fmt.Sprintf("\nThe %d earlier statement(s) in the same command or file were rolled back, unless it committed them itself.", done)
