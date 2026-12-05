@@ -2,6 +2,7 @@ package mpgutil
 
 import (
 	"fmt"
+	"net"
 	"net/url"
 	"slices"
 	"strconv"
@@ -17,10 +18,25 @@ const (
 	DefaultPort           = 5432
 	DefaultPGMajorVersion = 17
 
-	// DefaultLocalProxyPort is the local port fly mpg proxy and
-	// fly mpg connect listen on unless told otherwise.
+	// DefaultLocalProxyPort is the local port fly mpg proxy listens on
+	// unless told otherwise, and fly mpg connect when it's free.
 	DefaultLocalProxyPort = "16380"
 )
+
+// ListenPort returns the port of a proxy's local listen address, as
+// proxy.StartListener returns it.
+func ListenPort(addr net.Addr) (string, error) {
+	if tcp, ok := addr.(*net.TCPAddr); ok {
+		return strconv.Itoa(tcp.Port), nil
+	}
+
+	_, port, err := net.SplitHostPort(addr.String())
+	if err != nil {
+		return "", fmt.Errorf("local proxy address %s has no port: %w", addr, err)
+	}
+
+	return port, nil
+}
 
 // supportedPGMajorVersions lists the Postgres major versions a new cluster can
 // run, oldest first.

@@ -13,6 +13,7 @@ import (
 	"github.com/superfly/flyctl/internal/render"
 	"github.com/superfly/flyctl/internal/requestauth"
 	"github.com/superfly/flyctl/internal/uiex/mpg"
+	mpgv1 "github.com/superfly/flyctl/internal/uiex/mpg/v1"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -63,6 +64,16 @@ func runList(ctx context.Context) error {
 		return fmt.Errorf("failed to list postgres clusters for organization %s: %w", orgSlug, err)
 	}
 
+	if cfg.JSONOutput {
+		// An empty list is [] (not null or a sentence), so scripts can
+		// parse the output whether or not there are clusters.
+		if clusters == nil {
+			clusters = []mpgv1.ManagedCluster{}
+		}
+
+		return render.JSON(out, clusters)
+	}
+
 	if len(clusters) == 0 {
 		if deleted {
 			fmt.Fprintf(out, "No deleted managed postgres clusters found in organization %s\n", orgSlug)
@@ -71,10 +82,6 @@ func runList(ctx context.Context) error {
 		}
 
 		return nil
-	}
-
-	if cfg.JSONOutput {
-		return render.JSON(out, clusters)
 	}
 
 	rows := make([][]string, 0, len(clusters))
