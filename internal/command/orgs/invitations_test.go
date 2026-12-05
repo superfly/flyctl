@@ -100,6 +100,19 @@ func TestInvitationsList(t *testing.T) {
 			}
 			require.Equal(t, tc.want, ids)
 			require.Len(t, api.calls, 3, "five invitations take three pages")
+
+			// Keys are snake_case, like the rest of flyctl's --json output.
+			var raw []map[string]any
+			require.NoError(t, json.Unmarshal([]byte(out), &raw))
+			for _, inv := range raw {
+				require.Contains(t, inv, "invited_by")
+				require.Contains(t, inv, "created_at")
+				require.NotContains(t, inv, "invitedBy")
+				require.NotContains(t, inv, "createdAt")
+				if inv["accepted"] == true {
+					require.Contains(t, inv, "accepted_at")
+				}
+			}
 		})
 	}
 }
