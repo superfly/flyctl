@@ -60,7 +60,7 @@ You can stop waiting with Ctrl+C; the cluster keeps provisioning. Then use
 		requireMacaroonToken,
 	)
 	cmd.Example = `  fly mpg create --name my-db --org my-org --region iad
-  fly mpg create --name my-db --org my-org --region iad --plan Launch --volume-size 50
+  fly mpg create --name my-db --org my-org --region iad --plan launch --volume-size 50
   fly mpg create --name my-db --org my-org --region iad --json`
 
 	flag.Add(
@@ -153,7 +153,7 @@ func runCreate(ctx context.Context) error {
 	}
 
 	// Plan selection and validation
-	plan, ok := planKey(flag.GetString(ctx, "plan"))
+	plan, ok := PlanKey(flag.GetString(ctx, "plan"))
 	if !ok {
 		if !io.IsInteractive() && flag.IsSpecified(ctx, "plan") {
 			return fmt.Errorf("unknown plan %q; valid plans are %s (fly mpg plans lists the ones your organization can use)", flag.GetString(ctx, "plan"), planNames())
@@ -225,10 +225,10 @@ func planPromptOptions(plans []flaps.ManagedPostgresPlan, defaultPlan string) (o
 	return
 }
 
-// planKey returns the MPGPlans key for a plan given by its key or its name
+// PlanKey returns the MPGPlans key for a plan given by its key or its name
 // (Developer for dev-256), in any case. The keys are what the API expects, so
 // "performance" has to find "Performance" (#4612) rather than be lowercased.
-func planKey(name string) (string, bool) {
+func PlanKey(name string) (string, bool) {
 	name = strings.TrimSpace(name)
 	for key, details := range MPGPlans {
 		if strings.EqualFold(key, name) || strings.EqualFold(details.Name, name) {
@@ -239,7 +239,8 @@ func planKey(name string) (string, bool) {
 	return "", false
 }
 
-// planNames lists the plans, cheapest first, by the names --plan takes.
+// planNames lists the plans, cheapest first, by the lowercase IDs that
+// fly mpg plans prints and --plan takes.
 func planNames() string {
 	keys := slices.SortedFunc(maps.Keys(MPGPlans), func(a, b string) int {
 		return cmp.Compare(MPGPlans[a].PricePerMo, MPGPlans[b].PricePerMo)
@@ -247,13 +248,7 @@ func planNames() string {
 
 	names := make([]string, 0, len(keys))
 	for _, key := range keys {
-		// A plan whose name isn't its key, like Developer (dev-256), is
-		// listed by its key, capitalized like the others: Dev-256.
-		name := MPGPlans[key].Name
-		if !strings.EqualFold(name, key) {
-			name = strings.ToUpper(key[:1]) + key[1:]
-		}
-		names = append(names, name)
+		names = append(names, strings.ToLower(key))
 	}
 
 	return strings.Join(names, ", ")

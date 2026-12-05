@@ -57,14 +57,24 @@ func runPlansJSON(t *testing.T, plans []flaps.ManagedPostgresPlan, plansErr erro
 
 func TestRunPlans(t *testing.T) {
 	t.Run("lists the org's plans cheapest first and marks create's default", func(t *testing.T) {
-		out, stderr, err := runPlansJSON(t, []flaps.ManagedPostgresPlan{{Plan: "launch"}, {Plan: "basic"}, {Plan: "performance"}, {Plan: "unknown-new-plan"}}, nil)
+		out, stderr, err := runPlansJSON(t, []flaps.ManagedPostgresPlan{{Plan: "launch"}, {Plan: "basic"}, {Plan: "Performance"}, {Plan: "unknown-new-plan"}}, nil)
 		require.NoError(t, err)
 		assert.NotContains(t, stderr, "Warning")
 		require.Len(t, out, 3)
 		assert.Equal(t, planOutput{Plan: "basic", Name: "Basic", CPU: "Shared x 2", Memory: "1 GB", PricePerMonthUSD: 38, Default: true}, out[0])
 		assert.Equal(t, "launch", out[1].Plan)
-		assert.Equal(t, "Performance", out[2].Plan, "plan is the key --plan and the API take")
+		assert.Equal(t, "performance", out[2].Plan, "plans are listed in lowercase, like the others")
 		assert.False(t, out[1].Default)
+	})
+
+	t.Run("a plan is found and listed in lowercase in any case the API returns", func(t *testing.T) {
+		for _, apiPlan := range []string{"performance", "Performance"} {
+			out, _, err := runPlansJSON(t, []flaps.ManagedPostgresPlan{{Plan: apiPlan}}, nil)
+			require.NoError(t, err)
+			require.Len(t, out, 1, apiPlan)
+			want := MPGPlans["Performance"]
+			assert.Equal(t, planOutput{Plan: "performance", Name: want.Name, CPU: want.CPU, Memory: want.Memory, PricePerMonthUSD: want.PricePerMo, Default: true}, out[0], apiPlan)
+		}
 	})
 
 	t.Run("without Basic the cheapest plan is the default", func(t *testing.T) {
