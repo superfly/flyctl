@@ -49,6 +49,8 @@ is required.`
 		command.RequireSession,
 		requireMacaroonToken,
 	)
+	cmd.Example = `  fly mpg databases extensions list <CLUSTER_ID>
+  fly mpg databases extensions list <CLUSTER_ID> --database app --json`
 
 	cmd.Args = cobra.MaximumNArgs(1)
 	cmd.Aliases = []string{"ls"}
@@ -103,6 +105,8 @@ See available extensions with ` + "`fly mpg databases extensions list`" + `.`
 		command.RequireSession,
 		requireMacaroonToken,
 	)
+	cmd.Example = `  fly mpg databases extensions enable pg_trgm --cluster <CLUSTER_ID> --database app
+  fly mpg databases extensions enable pg_stat_statements --cluster <CLUSTER_ID> --schema extensions --create-schema`
 
 	cmd.Args = cobra.ExactArgs(1)
 
@@ -169,6 +173,9 @@ required.`
 		command.RequireSession,
 		requireMacaroonToken,
 	)
+	cmd.Example = `  fly mpg databases extensions disable pg_trgm --cluster <CLUSTER_ID> --database app
+  # --force also drops every object that depends on the extension (CASCADE):
+  fly mpg databases extensions disable pg_trgm --cluster <CLUSTER_ID> --database app --force`
 
 	cmd.Args = cobra.ExactArgs(1)
 

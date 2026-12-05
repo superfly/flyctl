@@ -29,6 +29,8 @@ required.`
 		command.RequireSession,
 		requireMacaroonToken,
 	)
+	cmd.Example = `  fly mpg status <CLUSTER_ID>
+  fly mpg status <CLUSTER_ID> --json`
 
 	cmd.Args = cobra.MaximumNArgs(1)
 
