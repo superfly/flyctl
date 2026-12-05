@@ -125,12 +125,9 @@ func RunCreate(ctx context.Context) (err error) {
 
 	flapsClient := flapsutil.ClientFromContext(ctx)
 	createReq := flaps.CreateAppRequest{
-		Name: name,
-		Org:  org.Slug,
-	}
-
-	if v := flag.GetString(ctx, "network"); v != "" {
-		createReq.Network = v
+		Name:    name,
+		Org:     org.Slug,
+		Network: flapsutil.NormalizeNetworkName(flag.GetString(ctx, "network")),
 	}
 
 	app, err := flapsClient.CreateApp(requestauth.WithOrganizations(ctx, org.InternalNumericID), createReq)
