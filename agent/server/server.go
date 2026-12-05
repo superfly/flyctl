@@ -297,25 +297,22 @@ func (s *server) buildTunnel(ctx context.Context, org *fly.Organization, reestab
 		if tunnel, err = s.buildTokenTunnel(ctx, org, network, sessionToks, !websocketsOnly); err != nil {
 			s.reportTokenFailure(tk, err, nil)
 
-			return
-		}
-	} else {
-		var state *wg.WireGuardState
-		if state, err = wireguard.StateForOrg(ctx, client, org.ID, org.Slug, os.Getenv("FLY_AGENT_WG_REGION"), "", reestablish, network); err != nil {
-			return
-		}
-
-		transport = "udp"
-		if websocketsOnly {
-			transport = "websocket"
-
-			if tunnel, err = wg.ConnectWS(ctx, state); err != nil {
+			if !isGatewayUnauthorized(err) {
 				return
 			}
-		} else {
-			if tunnel, err = wg.Connect(ctx, state); err != nil {
-				return
-			}
+
+			// The gateway doesn't accept this token for WireGuard (e.g. an
+			// app-scoped SSH token, which is documented as able to add
+			// ordinary WireGuard peers). Token sessions used ordinary peers
+			// before token mode, so fall back to them instead of failing.
+			s.printf("token gateway rejected the token; falling back to ordinary WireGuard peers")
+			tunnel = nil
+		}
+	}
+
+	if tunnel == nil {
+		if tunnel, transport, err = s.buildOrdinaryTunnel(ctx, org, network, client, reestablish, websocketsOnly); err != nil {
+			return
 		}
 	}
 
@@ -383,6 +380,26 @@ func (s *server) buildTokenTunnel(ctx context.Context, org *fly.Organization, ne
 	}
 
 	return tunnel, nil
+}
+
+// buildOrdinaryTunnel registers a WireGuard peer through the API and
+// connects to it, the pre-token-mode path. Callers must hold s.mu.
+func (s *server) buildOrdinaryTunnel(ctx context.Context, org *fly.Organization, network string, client flyutil.Client, reestablish, websocketsOnly bool) (tunnel *wg.Tunnel, transport string, err error) {
+	var state *wg.WireGuardState
+	if state, err = wireguard.StateForOrg(ctx, client, org.ID, org.Slug, os.Getenv("FLY_AGENT_WG_REGION"), "", reestablish, network); err != nil {
+		return nil, "", err
+	}
+
+	transport = "udp"
+	if websocketsOnly {
+		transport = "websocket"
+
+		tunnel, err = wg.ConnectWS(ctx, state)
+	} else {
+		tunnel, err = wg.Connect(ctx, state)
+	}
+
+	return tunnel, transport, err
 }
 
 // reportTokenFailure records a token-mode establish failure or tunnel death
