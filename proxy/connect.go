@@ -63,6 +63,26 @@ func StartListener(ctx context.Context, p *ConnectParams) (net.Addr, error) {
 	return server.Listener.Addr(), nil
 }
 
+// StartListenerOrFree is StartListener, except that when the local port is
+// taken by the time it binds, it binds a free port instead. PortOrFree only
+// checks the port: two commands that check it at once both see it free, and
+// the second would otherwise fail seconds later, after its tunnel is up.
+func StartListenerOrFree(ctx context.Context, p *ConnectParams) (net.Addr, error) {
+	return startOrFree(ctx, p, StartListener)
+}
+
+func startOrFree(ctx context.Context, p *ConnectParams, start func(context.Context, *ConnectParams) (net.Addr, error)) (net.Addr, error) {
+	addr, err := start(ctx, p)
+	if err == nil || !isAddrInUse(err) || len(p.Ports) == 0 || p.Ports[0] == "0" {
+		return addr, err
+	}
+
+	free := *p
+	free.Ports = append([]string{"0"}, p.Ports[1:]...)
+
+	return start(ctx, &free)
+}
+
 func NewServer(ctx context.Context, p *ConnectParams) (*Server, error) {
 	var (
 		io            = iostreams.FromContext(ctx)
@@ -165,8 +185,8 @@ func selectInstance(ctx context.Context, org, app string, c *agent.Client) (inst
 // which picks a free port. It checks 127.0.0.1 as well as every interface:
 // macOS and Windows let 127.0.0.1:N and *:N be bound at once, and a client
 // connecting to localhost:N could then reach the other listener. A process
-// can still take the port between this check and the bind; the bind then
-// fails with the usual "already in use" error.
+// can still take the port between this check and the bind:
+// StartListenerOrFree then binds a free port instead.
 func PortOrFree(port string) string {
 	if CheckLocalPort("127.0.0.1", port) == nil && CheckLocalPort("", port) == nil {
 		return port

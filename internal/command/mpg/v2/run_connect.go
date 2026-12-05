@@ -94,7 +94,7 @@ func RunConnect(ctx context.Context, clusterID string, resolvedOrgSlug string, p
 
 	var listenAddr net.Addr
 	err = tracing.WorkflowPhase(proxyCtx, "start_proxy", func(ctx context.Context) (err error) {
-		listenAddr, err = proxy.StartListener(ctx, params)
+		listenAddr, err = proxy.StartListenerOrFree(ctx, params)
 
 		return err
 	})
