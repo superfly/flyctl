@@ -72,10 +72,10 @@ terminal, one of them is required.`
 type invitation struct {
 	ID           string     `json:"id"`
 	Email        string     `json:"email"`
-	InvitedBy    string     `json:"invitedBy"`
-	CreatedAt    time.Time  `json:"createdAt"`
+	InvitedBy    string     `json:"invited_by"`
+	CreatedAt    time.Time  `json:"created_at"`
 	Accepted     bool       `json:"accepted"`
-	AcceptedAt   *time.Time `json:"acceptedAt,omitempty"`
+	AcceptedAt   *time.Time `json:"accepted_at,omitempty"`
 	Organization string     `json:"organization"`
 }
 
