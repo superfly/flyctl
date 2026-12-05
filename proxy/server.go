@@ -3,6 +3,7 @@ package proxy
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"os"
@@ -17,6 +18,9 @@ type Server struct {
 	Addr      string
 	Listener  net.Listener
 	Dial      func(ctx context.Context, network, addr string) (net.Conn, error)
+	// ErrOut, if set, is told when accepting connections starts failing, so
+	// a proxy that keeps retrying isn't silent.
+	ErrOut io.Writer
 }
 
 func (srv *Server) ProxyServer(ctx context.Context) error {
@@ -56,6 +60,9 @@ func (srv *Server) ProxyServer(ctx context.Context) error {
 				// Anything else, such as running out of file descriptors,
 				// may pass: back off and keep accepting, as net/http does,
 				// rather than end the proxy for good.
+				if retryDelay == 0 && srv.ErrOut != nil {
+					fmt.Fprintf(srv.ErrOut, "Proxy can't accept connections, retrying: %v\n", err)
+				}
 				retryDelay = nextAcceptRetryDelay(retryDelay)
 				select {
 				case <-ctx.Done():

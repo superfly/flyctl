@@ -1,9 +1,11 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -36,9 +38,12 @@ func TestProxyServerRetriesFailedAccept(t *testing.T) {
 	// A passing error such as EMFILE doesn't end the proxy or panic on the
 	// nil connection: it keeps accepting until the listener is closed.
 	l := &failingListener{failures: 3, failErr: syscall.EMFILE}
-	err := (&Server{Listener: l}).ProxyServer(context.Background())
+	var errOut bytes.Buffer
+	err := (&Server{Listener: l, ErrOut: &errOut}).ProxyServer(context.Background())
 	require.ErrorIs(t, err, net.ErrClosed)
 	require.EqualValues(t, 4, l.calls.Load())
+	// Said once per run of failures, not on every retry.
+	require.Equal(t, 1, strings.Count(errOut.String(), "can't accept connections"), errOut.String())
 }
 
 func TestProxyServerStopsRetryingOnCancel(t *testing.T) {

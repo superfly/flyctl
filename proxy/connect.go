@@ -144,6 +144,7 @@ func NewServer(ctx context.Context, p *ConnectParams) (*Server, error) {
 		Addr:     remoteAddr,
 		Listener: listener,
 		Dial:     p.Dialer.DialContext,
+		ErrOut:   io.ErrOut,
 	}, nil
 }
 
