@@ -123,31 +123,12 @@ func runCheckpointCreate(ctx context.Context, s *session) error {
 		return err
 	}
 
-	stream, err := s.Client.CreateCheckpointWithComment(ctx, name, flag.GetString(ctx, "comment"))
-	if err != nil {
-		return fmt.Errorf("failed to create checkpoint: %w", err)
-	}
-
-	fmt.Fprintln(io.ErrOut, "Creating checkpoint...")
-
-	var id string
-
-	err = consumeProgress(stream, "checkpoint", func(msg *sprites.StreamMessage) {
-		switch msg.Type {
-		case "info":
-			// The server reports the new checkpoint's ID in an info line.
-			if rest, ok := strings.CutPrefix(msg.Data, "  ID: "); ok {
-				id = strings.TrimSpace(rest)
-			}
-		case "stderr":
-			fmt.Fprintln(io.ErrOut, msg.Data)
-		}
-	})
+	id, err := createCheckpoint(ctx, s, name, flag.GetString(ctx, "comment"))
 	if err != nil {
 		return err
 	}
 
-	if flag.GetBool(ctx, "json") {
+	if jsonOutput(ctx) {
 		return writeJSON(io.Out, checkpointResultJSON{Sprite: name, Checkpoint: id})
 	}
 
@@ -160,6 +141,34 @@ func runCheckpointCreate(ctx context.Context, s *session) error {
 	fmt.Fprintf(io.Out, "Restore with: fly sprites restore %s\n", id)
 
 	return nil
+}
+
+// createCheckpoint checkpoints the sprite and returns the new checkpoint's
+// ID, or "" when the server did not report one. Progress goes to stderr.
+func createCheckpoint(ctx context.Context, s *session, name, comment string) (string, error) {
+	stream, err := s.Client.CreateCheckpointWithComment(ctx, name, comment)
+	if err != nil {
+		return "", fmt.Errorf("failed to create checkpoint: %w", err)
+	}
+
+	progress := progressOut(ctx)
+	fmt.Fprintln(progress, "Creating checkpoint...")
+
+	var id string
+
+	err = consumeProgress(stream, "checkpoint", func(msg *sprites.StreamMessage) {
+		switch msg.Type {
+		case "info":
+			// The server reports the new checkpoint's ID in an info line.
+			if rest, ok := strings.CutPrefix(msg.Data, "  ID: "); ok {
+				id = strings.TrimSpace(rest)
+			}
+		case "stderr":
+			fmt.Fprintln(progress, msg.Data)
+		}
+	})
+
+	return id, err
 }
 
 func newCheckpointList() *cobra.Command {
@@ -206,7 +215,7 @@ func runCheckpointList(ctx context.Context, s *session) error {
 		return fmt.Errorf("failed to list checkpoints: %w", err)
 	}
 
-	if flag.GetBool(ctx, "json") {
+	if jsonOutput(ctx) {
 		if checkpoints == nil {
 			checkpoints = []*sprites.Checkpoint{}
 		}
@@ -267,7 +276,7 @@ func runCheckpointInfo(ctx context.Context, s *session) error {
 		return fmt.Errorf("failed to get checkpoint info: %w", err)
 	}
 
-	if flag.GetBool(ctx, "json") {
+	if jsonOutput(ctx) {
 		return writeJSON(io.Out, cp)
 	}
 
@@ -343,7 +352,7 @@ func runCheckpointDelete(ctx context.Context, s *session) error {
 
 	switch resp.StatusCode {
 	case http.StatusOK, http.StatusNoContent:
-		if flag.GetBool(ctx, "json") {
+		if jsonOutput(ctx) {
 			return writeJSON(io.Out, checkpointResultJSON{Sprite: name, Checkpoint: id})
 		}
 
@@ -433,12 +442,13 @@ func runRestore(ctx context.Context, s *session) error {
 		return fmt.Errorf("failed to restore checkpoint: %w", err)
 	}
 
-	fmt.Fprintf(io.ErrOut, "Restoring checkpoint %s...\n", id)
+	progress := progressOut(ctx)
+	fmt.Fprintf(progress, "Restoring checkpoint %s...\n", id)
 
 	err = consumeProgress(stream, "restore", func(msg *sprites.StreamMessage) {
 		switch msg.Type {
 		case "stderr":
-			fmt.Fprintln(io.ErrOut, msg.Data)
+			fmt.Fprintln(progress, msg.Data)
 		case "warning":
 			fmt.Fprintf(io.ErrOut, "Warning: %s\n", msg.Data)
 		}
@@ -447,7 +457,7 @@ func runRestore(ctx context.Context, s *session) error {
 		return err
 	}
 
-	if flag.GetBool(ctx, "json") {
+	if jsonOutput(ctx) {
 		return writeJSON(io.Out, checkpointResultJSON{Sprite: name, Checkpoint: id})
 	}
 

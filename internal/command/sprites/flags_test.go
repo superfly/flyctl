@@ -23,6 +23,25 @@ func TestExecEnvShorthand(t *testing.T) {
 	assert.Equal(t, []string{"A=1", "B=2"}, api.lastExecQuery()["env"])
 }
 
+// Comma-separated pairs keep working, with a warning to repeat the flag.
+func TestExecCommaEnvWarns(t *testing.T) {
+	api := newSpritesAPI(t)
+	api.addSprite("dev")
+
+	e := newEnv(t, newExec(), "--sprite", "dev", "-e", "A=1,B=2", "--no-stdin", "--", "env")
+	require.NoError(t, runExec(e.ctx, api.session()))
+
+	assert.Equal(t, []string{"A=1", "B=2"}, api.lastExecQuery()["env"])
+	assert.Equal(t, "Warning: one --env with comma-separated pairs is deprecated; use -e once per variable: -e A=... -e B=...\n", e.errOut.String())
+
+	// One pair, or the flag repeated, says nothing.
+	for _, args := range [][]string{{"-e", "A=1"}, {"-e", "A=1", "-e", "B=2,C=3"}, {"-e", "JAVA_OPTS=-Xmx1g,-Xms1g"}} {
+		e := newEnv(t, newExec(), append(append([]string{"--sprite", "dev"}, args...), "--no-stdin", "--", "env")...)
+		require.NoError(t, runExec(e.ctx, api.session()))
+		assert.Empty(t, e.errOut.String(), "%v", args)
+	}
+}
+
 // --pty is fly ssh console's name for --tty. It is an alias, which flyctl
 // resolves before a command runs.
 func TestExecPtyIsAnAliasForTTY(t *testing.T) {

@@ -1,10 +1,16 @@
 package sprites
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+
+	"github.com/spf13/pflag"
+	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flag/flagnames"
+	"github.com/superfly/flyctl/internal/flyerr"
 )
 
 // spriteFileName is the per-directory file that records the active sprite. The
@@ -88,4 +94,116 @@ func writeSpriteFile(dir, org, sprite string) error {
 
 func removeSpriteFile(dir string) error {
 	return os.Remove(spriteFileWritePath(dir))
+}
+
+// spriteFileOrg returns the .sprite file's organization when the file will
+// supply the sprite of a command that acts on one, and --org was not passed.
+// Like an app's fly.toml, the file then decides the organization ahead of
+// FLY_ORG. Commands that act on the whole organization, such as list and
+// create, and commands that name their sprite, keep FLY_ORG.
+func spriteFileOrg(ctx context.Context, sf *spriteFile) string {
+	if sf == nil || sf.Organization == "" || sf.Sprite == "" || flag.GetString(ctx, flagnames.Org) != "" {
+		return ""
+	}
+
+	if !spriteFromFile(ctx) {
+		return ""
+	}
+
+	return sf.Organization
+}
+
+// spriteFileOrgConflict fails when --org names another organization than the
+// .sprite file that would supply the command's sprite. A command whose sprite
+// is optional, like api, just goes without the file's.
+func spriteFileOrgConflict(ctx context.Context, sf *spriteFile, org string) error {
+	explicit := flag.GetString(ctx, flagnames.Org)
+	if sf == nil || sf.Organization == "" || sf.Sprite == "" || explicit == "" || org == "" || sf.Organization == org {
+		return nil
+	}
+
+	if !spriteFromFile(ctx) || spriteArgsMode(ctx) == spriteArgsOptional {
+		return nil
+	}
+
+	return flyerr.WithSuggestion(
+		fmt.Errorf("the .sprite file names sprite %s in organization %s, but --org %s was passed",
+			sf.Sprite, sf.Organization, explicit),
+		"Drop --org to use the file's sprite, or pass --sprite to name a sprite in "+org+".",
+	)
+}
+
+// spriteArgsMode is how the command's arguments name its sprite (see
+// setSpriteArgs), or "" for a command without --sprite or the annotation.
+func spriteArgsMode(ctx context.Context) string {
+	fs := flag.FromContext(ctx)
+	if fs == nil {
+		return ""
+	}
+
+	f := fs.Lookup(spriteFlagName)
+	if f == nil {
+		return ""
+	}
+
+	if v := f.Annotations[spriteArgsAnnotation]; len(v) > 0 {
+		return v[0]
+	}
+
+	return ""
+}
+
+// namingArgs returns the arguments that can name a sprite. For a command
+// that takes a command to run after "--", those are the ones before it.
+// Elsewhere "--" only lets an argument start with "-", and every argument
+// counts.
+func namingArgs(fs *pflag.FlagSet) []string {
+	args := fs.Args()
+
+	f := fs.Lookup(spriteFlagName)
+	if f == nil || len(f.Annotations[commandAfterDashAnnotation]) == 0 {
+		return args
+	}
+
+	if n := fs.ArgsLenAtDash(); n >= 0 && n <= len(args) {
+		return args[:n]
+	}
+
+	return args
+}
+
+// spriteFromFile reports whether a command acts on one sprite and would take
+// it from the .sprite file: neither --sprite nor its arguments name one.
+func spriteFromFile(ctx context.Context) bool {
+	fs := flag.FromContext(ctx)
+	if fs == nil {
+		return false
+	}
+
+	// Commands that cover the whole organization hide --sprite.
+	f := fs.Lookup(spriteFlagName)
+	if f == nil || f.Hidden || f.Value.String() != "" {
+		return false
+	}
+
+	args := namingArgs(fs)
+
+	switch spriteArgsMode(ctx) {
+	case spriteArgsNew:
+		return false
+	case spriteArgsName:
+		return len(args) == 0
+	case spriteArgsBeforeLast:
+		return len(args) < 2
+	case spriteArgsPath:
+		for _, arg := range args {
+			if _, ok := inlineSprite(arg); ok {
+				return false
+			}
+		}
+
+		return true
+	default:
+		return true
+	}
 }
