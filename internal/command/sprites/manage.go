@@ -163,7 +163,8 @@ func runCreate(ctx context.Context, s *session) error {
 	}
 
 	if flag.GetBool(ctx, "no-start") {
-		fmt.Fprintf(io.Out, "The sprite is not started. Start it with: fly sprites start %s\n", sprite.Name())
+		// A hint, like the skipped-console one below, so it goes to stderr.
+		fmt.Fprintf(io.ErrOut, "The sprite is not started. Start it with: fly sprites start %s\n", sprite.Name())
 		return nil
 	}
 

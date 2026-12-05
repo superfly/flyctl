@@ -178,3 +178,27 @@ func (s *session) requireSprites2(ctx context.Context, name, what string) error 
 
 	return nil
 }
+
+// requireSprites2Org fails when the organization has never had Sprites 2,
+// which what, such as "usage", only covers. The settings' macaroon_tokens
+// flag turns on with Sprites 2 and stays on, so an organization whose new
+// sprites went back to Sprites 1 still reaches its Sprites 2 sprites. When
+// the settings can't be read, as with a token that may read usage but not
+// settings, or don't say, the command is let through.
+func (s *session) requireSprites2Org(ctx context.Context, what string) error {
+	var reply struct {
+		Settings struct {
+			MacaroonTokens *bool `json:"macaroon_tokens"`
+		} `json:"settings"`
+	}
+
+	if err := s.getJSON(ctx, "/v1/organization/settings", &reply); err != nil {
+		return nil
+	}
+
+	if m := reply.Settings.MacaroonTokens; m != nil && !*m {
+		return fmt.Errorf("%s is not available for organization %s, which runs on Sprites 1", what, s.orgDisplay())
+	}
+
+	return nil
+}
