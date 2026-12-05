@@ -27,3 +27,19 @@ func TestManagedPostgresClusterRequest(t *testing.T) {
 		PGMajorVersion: "17",
 	}, got)
 }
+
+// fly mpg plans lists performance in lowercase, but the API knows it as
+// Performance (#4612), so a launch plan that copies the listed ID must still
+// send the API's key.
+func TestManagedPostgresClusterRequestPlanCase(t *testing.T) {
+	for _, tc := range []struct{ plan, want string }{
+		{"performance", "Performance"},
+		{"Performance", "Performance"},
+		{"developer", "dev-256"},
+		{"basic", "basic"},
+		{"some-future-plan", "some-future-plan"},
+	} {
+		got := managedPostgresClusterRequest("my-org", &plan.ManagedPostgresPlan{Plan: tc.plan})
+		assert.Equal(t, tc.want, got.Plan, tc.plan)
+	}
+}

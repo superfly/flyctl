@@ -57,7 +57,7 @@ func runPlansJSON(t *testing.T, plans []flaps.ManagedPostgresPlan, plansErr erro
 
 func TestRunPlans(t *testing.T) {
 	t.Run("lists the org's plans cheapest first and marks create's default", func(t *testing.T) {
-		out, stderr, err := runPlansJSON(t, []flaps.ManagedPostgresPlan{{Plan: "launch"}, {Plan: "basic"}, {Plan: "performance"}, {Plan: "unknown-new-plan"}}, nil)
+		out, stderr, err := runPlansJSON(t, []flaps.ManagedPostgresPlan{{Plan: "launch"}, {Plan: "basic"}, {Plan: "Performance"}, {Plan: "unknown-new-plan"}}, nil)
 		require.NoError(t, err)
 		assert.NotContains(t, stderr, "Warning")
 		require.Len(t, out, 3)

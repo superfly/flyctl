@@ -62,7 +62,7 @@ func runFork(ctx context.Context) error {
 	// dev-256. Any other --plan is passed through as typed. Leaving it
 	// empty keeps the source cluster's plan.
 	plan := strings.TrimSpace(flag.GetString(ctx, "plan"))
-	if key, ok := planKey(plan); ok {
+	if key, ok := PlanKey(plan); ok {
 		plan = key
 	}
 
