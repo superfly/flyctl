@@ -69,3 +69,14 @@ func TestNextAcceptRetryDelay(t *testing.T) {
 	require.Equal(t, 10*time.Millisecond, nextAcceptRetryDelay(5*time.Millisecond))
 	require.Equal(t, time.Second, nextAcceptRetryDelay(800*time.Millisecond))
 }
+
+func TestProxyServerGivesUpOnLastingFailure(t *testing.T) {
+	orig := acceptGiveUpAfter
+	t.Cleanup(func() { acceptGiveUpAfter = orig })
+	acceptGiveUpAfter = 50 * time.Millisecond
+
+	l := &failingListener{failures: 1 << 30, failErr: syscall.EINVAL}
+	err := (&Server{Listener: l}).ProxyServer(context.Background())
+	require.ErrorIs(t, err, syscall.EINVAL)
+	require.ErrorContains(t, err, "proxy stopped")
+}

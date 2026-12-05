@@ -61,3 +61,30 @@ func mustBind(t *testing.T, port string) error {
 
 	return err
 }
+
+func TestPortOrFree(t *testing.T) {
+	freePort := func() string {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		require.NoError(t, err)
+		_, port, _ := net.SplitHostPort(l.Addr().String())
+		l.Close()
+
+		return port
+	}
+
+	port := freePort()
+	require.Equal(t, port, PortOrFree(LoopbackAddr, port), "a free port is kept")
+
+	held, err := net.Listen("tcp", net.JoinHostPort(LoopbackAddr, port))
+	require.NoError(t, err)
+	require.Equal(t, "0", PortOrFree(LoopbackAddr, port), "taken on loopback")
+	held.Close()
+
+	// A listener on every interface, such as fly redis proxy's: binding
+	// 127.0.0.1 on the same port would succeed on macOS and take its traffic.
+	port = freePort()
+	wildcard, err := net.Listen("tcp", ":"+port)
+	require.NoError(t, err)
+	t.Cleanup(func() { wildcard.Close() })
+	require.Equal(t, "0", PortOrFree(LoopbackAddr, port), "taken on every interface")
+}

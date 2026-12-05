@@ -17,17 +17,16 @@ import (
 	"github.com/superfly/flyctl/internal/mpgutil"
 	"github.com/superfly/flyctl/internal/uiex/mpg"
 	"github.com/superfly/flyctl/iostreams"
-)
-
-const (
-	localProxyPort = mpgutil.ConnectLocalProxyPort
+	"github.com/superfly/flyctl/proxy"
 )
 
 func newConnect() (cmd *cobra.Command) {
 	const (
 		long = `Open a psql session to a Managed Postgres database. This starts a proxy
-to the cluster over your organization's WireGuard network on a free local
-port and runs psql against it, so several connects can run at once.
+to the cluster over your organization's WireGuard network on local port
+16380, or on a free port if 16380 is taken, so several connects can run at
+once, and runs psql against it. The proxy accepts connections from this
+machine only.
 
 With no cluster ID, you pick an organization (unless FLY_ORG is set) and a
 cluster from lists in a terminal; without a terminal, the cluster ID is
@@ -133,6 +132,11 @@ func runConnect(ctx context.Context) (err error) {
 	if err != nil {
 		return fmt.Errorf("failed to resolve organization slug: %w", err)
 	}
+
+	// 16380 as before when it's free, so a client pointed at an open connect
+	// session keeps working; otherwise a free port, so connects can run in
+	// parallel and next to fly mpg proxy.
+	localProxyPort := proxy.PortOrFree(proxy.LoopbackAddr, mpgutil.DefaultLocalProxyPort)
 
 	if cluster.Version == mpg.VersionV1 {
 		return cmdv1.RunConnect(ctx, cluster.Id, resolvedOrgSlug, localProxyPort, psqlPath)

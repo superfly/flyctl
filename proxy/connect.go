@@ -167,6 +167,21 @@ func selectInstance(ctx context.Context, org, app string, c *agent.Client) (inst
 	return instances.Addresses[selected], nil
 }
 
+// PortOrFree returns port when a proxy can listen on it at bindAddr without
+// sharing it with another listener, and otherwise "0", which picks a free
+// port. It checks every interface as well as bindAddr: macOS and Windows let
+// 127.0.0.1:N and *:N be bound at once, and connections to 127.0.0.1:N would
+// then reach the newer listener rather than the proxy that was already
+// there. A process can still take the port between this check and the
+// bind; the bind then fails with the usual "already in use" error.
+func PortOrFree(bindAddr, port string) string {
+	if CheckLocalPort(bindAddr, port) == nil && CheckLocalPort("", port) == nil {
+		return port
+	}
+
+	return "0"
+}
+
 // CheckLocalPort reports whether the local port a proxy will listen on is
 // free, so a command can fail in under a second, before it looks anything up
 // or opens a tunnel. Non-numeric ports (unix socket paths) are not checked.

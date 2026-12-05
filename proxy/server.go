@@ -26,7 +26,10 @@ type Server struct {
 func (srv *Server) ProxyServer(ctx context.Context) error {
 	defer srv.Listener.Close() //skipcq: GO-S2307
 
-	var retryDelay time.Duration
+	var (
+		retryDelay   time.Duration
+		failingSince time.Time
+	)
 
 	for {
 		select {
@@ -60,8 +63,16 @@ func (srv *Server) ProxyServer(ctx context.Context) error {
 				// Anything else, such as running out of file descriptors,
 				// may pass: back off and keep accepting, as net/http does,
 				// rather than end the proxy for good.
-				if retryDelay == 0 && srv.ErrOut != nil {
-					fmt.Fprintf(srv.ErrOut, "Proxy can't accept connections, retrying: %v\n", err)
+				if retryDelay == 0 {
+					failingSince = time.Now()
+					if srv.ErrOut != nil {
+						fmt.Fprintf(srv.ErrOut, "Proxy can't accept connections, retrying: %v\n", err)
+					}
+				} else if time.Since(failingSince) > acceptGiveUpAfter {
+					// Still failing: stop, so the command exits with an
+					// error and a process manager can restart it, as it
+					// did when this used to crash.
+					return fmt.Errorf("proxy stopped: can't accept connections for %s: %w", acceptGiveUpAfter, err)
 				}
 				retryDelay = nextAcceptRetryDelay(retryDelay)
 				select {
@@ -110,6 +121,10 @@ func (srv *Server) ProxyServer(ctx context.Context) error {
 		}
 	}
 }
+
+// acceptGiveUpAfter is how long accepts can fail in a row before the proxy
+// stops.
+var acceptGiveUpAfter = time.Minute
 
 // nextAcceptRetryDelay doubles the wait between failed accepts, from 5ms up
 // to a second.

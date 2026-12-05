@@ -10,7 +10,7 @@ import (
 
 func TestListenPort(t *testing.T) {
 	// Port "0" picks a free port; ListenPort reports the one picked.
-	listener, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", ConnectLocalProxyPort))
+	listener, err := net.Listen("tcp", net.JoinHostPort("127.0.0.1", "0"))
 	require.NoError(t, err)
 	defer listener.Close()
 

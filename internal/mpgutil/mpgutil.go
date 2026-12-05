@@ -19,13 +19,8 @@ const (
 	DefaultPGMajorVersion = 17
 
 	// DefaultLocalProxyPort is the local port fly mpg proxy listens on
-	// unless told otherwise.
+	// unless told otherwise, and fly mpg connect when it's free.
 	DefaultLocalProxyPort = "16380"
-
-	// ConnectLocalProxyPort is the local port fly mpg connect asks for: "0"
-	// picks a free one, so several connects can run at once and none of them
-	// collides with a running fly mpg proxy.
-	ConnectLocalProxyPort = "0"
 )
 
 // ListenPort returns the port of a proxy's local listen address, as
