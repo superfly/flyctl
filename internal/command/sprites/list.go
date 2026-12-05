@@ -2,7 +2,6 @@ package sprites
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -17,9 +16,6 @@ import (
 	"github.com/superfly/flyctl/iostreams"
 )
 
-// watchInterval is how often `list --watch` refreshes.
-const watchInterval = 2 * time.Second
-
 func newList() *cobra.Command {
 	const (
 		short = "List sprites"
@@ -29,6 +25,10 @@ func newList() *cobra.Command {
 In a terminal this prints a table. When the output is piped, or with --quiet,
 it prints one sprite name per line, for use in scripts. Use --json for full
 details.
+
+--watch redraws the table as sprites change, until you interrupt it (Ctrl-C).
+It follows the organization's change feed, or lists the sprites again every
+2 seconds where the feed is not available. It runs only in a terminal.
 `
 	)
 
@@ -49,7 +49,7 @@ details.
 		flag.Bool{
 			Name:        "watch",
 			Shorthand:   "w",
-			Description: "Refresh the list until interrupted",
+			Description: "Keep the list up to date as sprites change, until interrupted. Needs a terminal",
 		},
 		flag.Bool{
 			Name:        "quiet",
@@ -110,11 +110,9 @@ func spriteToJSON(sprite *sprites.Sprite) spriteJSON {
 	}
 }
 
+// writeJSON prints a command's --json result the way other fly commands do.
 func writeJSON(w io.Writer, v any) error {
-	enc := json.NewEncoder(w)
-	enc.SetIndent("", "  ")
-
-	return enc.Encode(v)
+	return render.JSON(w, v)
 }
 
 func runList(ctx context.Context, s *session) error {
@@ -122,7 +120,7 @@ func runList(ctx context.Context, s *session) error {
 
 	var (
 		prefix  = flag.GetString(ctx, "prefix")
-		jsonOut = flag.GetBool(ctx, "json")
+		jsonOut = jsonOutput(ctx)
 		watch   = flag.GetBool(ctx, "watch")
 		quiet   = flag.GetBool(ctx, "quiet")
 	)
@@ -252,44 +250,6 @@ func listSummary(s *session, result *sprites.ListResult) string {
 
 	return fmt.Sprintf("%s: %d / %d running, %d / %d warm (%d total)",
 		name, org.Running, org.RunningLimit, org.Warm, org.WarmLimit, org.Running+org.Warm+org.Cold)
-}
-
-// watchList lists the sprites again every watchInterval until the context is
-// cancelled.
-func watchList(ctx context.Context, s *session, prefix string) error {
-	io := iostreams.FromContext(ctx)
-
-	ticker := time.NewTicker(watchInterval)
-	defer ticker.Stop()
-
-	for {
-		result, err := s.Client.ListAllSpritesResult(ctx, prefix, nil)
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-
-			return listError(err)
-		}
-
-		// Redraw in place on a terminal. Anywhere else, such as a pipe to
-		// tee, each listing follows the last.
-		if io.IsStdoutTTY() {
-			fmt.Fprint(io.Out, "\033[H\033[2J")
-		}
-
-		if err := renderList(io, s, result, prefix); err != nil {
-			return err
-		}
-
-		fmt.Fprintf(io.Out, "\nUpdated %s. Press Ctrl+C to stop.\n", time.Now().Format("15:04:05"))
-
-		select {
-		case <-ctx.Done():
-			return nil
-		case <-ticker.C:
-		}
-	}
 }
 
 // formatAge renders a duration at the precision a list needs.
