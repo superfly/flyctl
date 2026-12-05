@@ -135,7 +135,7 @@ func runConnect(ctx context.Context) (err error) {
 	}
 
 	if cluster.Version == mpg.VersionV1 {
-		return cmdv1.RunConnect(ctx, cluster.Id, resolvedOrgSlug, psqlPath)
+		return cmdv1.RunConnect(ctx, cluster.Id, resolvedOrgSlug, localProxyPort, psqlPath)
 	}
 
 	return cmdv2.RunConnect(ctx, cluster.Id, resolvedOrgSlug, localProxyPort, psqlPath)

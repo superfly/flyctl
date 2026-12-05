@@ -17,11 +17,11 @@ import (
 	"github.com/superfly/flyctl/proxy"
 )
 
-func RunConnect(ctx context.Context, clusterID string, resolvedOrgSlug string, psqlPath string) (err error) {
+func RunConnect(ctx context.Context, clusterID string, resolvedOrgSlug string, proxyPort string, psqlPath string) (err error) {
 	io := iostreams.FromContext(ctx)
 	options := mpgutil.PsqlOptionsFromContext(ctx)
 
-	localProxyPort := mpgutil.ConnectLocalProxyPort
+	localProxyPort := proxyPort
 
 	// Username selection: flag > prompt (if interactive) > empty (use default credentials)
 	username := flag.GetString(ctx, "username")
