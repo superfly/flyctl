@@ -59,6 +59,9 @@ You can stop waiting with Ctrl+C; the cluster keeps provisioning. Then use
 		command.RequireSession,
 		requireMacaroonToken,
 	)
+	cmd.Example = `  fly mpg create --name my-db --org my-org --region iad
+  fly mpg create --name my-db --org my-org --region iad --plan Launch --volume-size 50
+  fly mpg create --name my-db --org my-org --region iad --json`
 
 	flag.Add(
 		cmd,

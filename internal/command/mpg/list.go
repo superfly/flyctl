@@ -33,6 +33,9 @@ Use --deleted to list deleted clusters instead of active ones.`
 		command.RequireSession,
 		requireMacaroonToken,
 	)
+	cmd.Example = `  fly mpg list --org my-org
+  fly mpg list --org my-org --json
+  fly mpg list --org my-org --deleted`
 
 	cmd.Aliases = []string{"ls"}
 

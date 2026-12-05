@@ -48,6 +48,8 @@ Restore a backup into a new cluster with ` + "`fly mpg restore --backup-id`" + `
 		command.RequireSession,
 		requireMacaroonToken,
 	)
+	cmd.Example = `  fly mpg backup list <CLUSTER_ID>
+  fly mpg backup list <CLUSTER_ID> --all --json`
 
 	cmd.Args = cobra.MaximumNArgs(1)
 	cmd.Aliases = []string{"ls"}
@@ -96,6 +98,8 @@ required.`
 		command.RequireSession,
 		requireMacaroonToken,
 	)
+	cmd.Example = `  fly mpg backup create <CLUSTER_ID>
+  fly mpg backup create <CLUSTER_ID> --type incr`
 
 	cmd.Args = cobra.MaximumNArgs(1)
 

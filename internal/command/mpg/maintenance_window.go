@@ -55,6 +55,8 @@ available for v1 clusters.`
 		command.RequireSession,
 		requireMacaroonToken,
 	)
+	cmd.Example = `  fly mpg maintenance-window show <CLUSTER_ID>
+  fly mpg maintenance-window show <CLUSTER_ID> --json`
 
 	cmd.Args = cobra.MaximumNArgs(1)
 
@@ -90,6 +92,8 @@ required. Not available for v1 clusters.`
 		command.RequireSession,
 		requireMacaroonToken,
 	)
+	cmd.Example = `  fly mpg maintenance-window set <CLUSTER_ID> --day sunday --start-hour 3 --duration 4
+  fly mpg maintenance-window set <CLUSTER_ID> --start-hour 22 --json`
 
 	cmd.Args = cobra.MaximumNArgs(1)
 

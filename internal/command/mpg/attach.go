@@ -42,6 +42,9 @@ Remove the link with ` + "`fly mpg detach`" + `.`
 		command.RequireAppName,
 		requireMacaroonToken,
 	)
+	cmd.Example = `  fly mpg attach <CLUSTER_ID> --app my-app
+  fly mpg attach <CLUSTER_ID> --app my-app --database app --username reporting
+  fly mpg attach <CLUSTER_ID> --app my-app --username reporting --variable-name REPORTING_DATABASE_URL`
 	// cmd.Args = cobra.ExactArgs(1)
 	cmd.Args = cobra.MaximumNArgs(1)
 

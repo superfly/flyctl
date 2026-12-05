@@ -45,6 +45,8 @@ required.`
 		command.RequireSession,
 		requireMacaroonToken,
 	)
+	cmd.Example = `  fly mpg databases list <CLUSTER_ID>
+  fly mpg databases list <CLUSTER_ID> --json`
 
 	cmd.Args = cobra.MaximumNArgs(1)
 	cmd.Aliases = []string{"ls"}
@@ -88,6 +90,7 @@ To give an app a connection string for the new database, use
 		command.RequireSession,
 		requireMacaroonToken,
 	)
+	cmd.Example = `  fly mpg databases create <CLUSTER_ID> --name app`
 
 	cmd.Args = cobra.MaximumNArgs(1)
 
