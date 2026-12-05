@@ -100,21 +100,35 @@ func TestInvitationsList(t *testing.T) {
 			}
 			require.Equal(t, tc.want, ids)
 			require.Len(t, api.calls, 3, "five invitations take three pages")
-
-			// Keys are snake_case, like the rest of flyctl's --json output.
-			var raw []map[string]any
-			require.NoError(t, json.Unmarshal([]byte(out), &raw))
-			for _, inv := range raw {
-				require.Contains(t, inv, "invited_by")
-				require.Contains(t, inv, "created_at")
-				require.NotContains(t, inv, "invitedBy")
-				require.NotContains(t, inv, "createdAt")
-				if inv["accepted"] == true {
-					require.Contains(t, inv, "accepted_at")
-				}
-			}
+			requireSnakeCaseKeys(t, out)
 		})
 	}
+}
+
+// requireSnakeCaseKeys checks that invitations printed by --json use
+// snake_case keys, like the rest of flyctl's --json output.
+func requireSnakeCaseKeys(t *testing.T, out string) {
+	t.Helper()
+
+	var raw []map[string]any
+	require.NoError(t, json.Unmarshal([]byte(out), &raw))
+	require.NotEmpty(t, raw)
+	for _, inv := range raw {
+		require.Contains(t, inv, "invited_by")
+		require.Contains(t, inv, "created_at")
+		require.NotContains(t, inv, "invitedBy")
+		require.NotContains(t, inv, "createdAt")
+		require.NotContains(t, inv, "acceptedAt")
+		if inv["accepted"] == true {
+			require.Contains(t, inv, "accepted_at")
+		}
+	}
+}
+
+func TestInvitationsRevokeJSON(t *testing.T) {
+	out, err := runOrgsCommand(t, newInvitationsRevoke(), runInvitationsRevoke, invitationsAPI(testInvitations...), true, "acme", "BOB@example.com")
+	require.NoError(t, err)
+	requireSnakeCaseKeys(t, out)
 }
 
 func TestInvitationsListEmpty(t *testing.T) {
