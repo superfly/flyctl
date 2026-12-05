@@ -43,6 +43,9 @@ func (srv *Server) ProxyServer(ctx context.Context) error {
 					continue
 				}
 				terminal.Debug("Error accepting connection: ", err)
+
+				// source is nil here; using it would panic.
+				return err
 			}
 			terminal.Debug("accepted new connection from: ", source.RemoteAddr())
 
