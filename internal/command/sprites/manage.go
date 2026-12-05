@@ -45,7 +45,9 @@ A sprite runs a base Ubuntu image with a writable overlay that holds your
 changes. It pauses when idle and resumes on demand.
 
 After creating the sprite, this command opens a console in it unless
---skip-console or --json is passed or the command is not running in a terminal.
+--skip-console or --json is passed or flyctl isn't running interactively: no
+terminal, FLY_NO_PROMPT=1, or a coding agent ran it. When it skips the console
+for one of those reasons, it says so and prints the command that opens one.
 `
 	)
 
@@ -128,13 +130,31 @@ func runCreate(ctx context.Context, s *session) error {
 		fmt.Fprintf(io.Out, "  URL: %s\n", created.URL)
 	}
 
-	if flag.GetBool(ctx, "skip-console") || !io.IsInteractive() {
+	if flag.GetBool(ctx, "skip-console") {
+		return nil
+	}
+
+	if !io.IsInteractive() {
+		// Say why, so a skipped console doesn't read as a broken command.
+		// stderr keeps stdout as it was for scripts.
+		fmt.Fprintf(io.ErrOut, "Not opening a console because %s. Open one with: fly sprites console %s\n",
+			consoleSkipReason(io), sprite.Name())
+
 		return nil
 	}
 
 	fmt.Fprintln(io.Out, "Connecting to console...")
 
 	return openConsole(ctx, sprite, true)
+}
+
+// consoleSkipReason says why create didn't open a console.
+func consoleSkipReason(io *iostreams.IOStreams) string {
+	if marker := io.AgentRun(); marker != "" {
+		return marker + " is set, which means a coding agent ran this command"
+	}
+
+	return "flyctl isn't running in a terminal or FLY_NO_PROMPT is set"
 }
 
 func newDestroy() *cobra.Command {
