@@ -6,7 +6,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
-	"strings"
+	"slices"
 	"testing"
 	"time"
 
@@ -22,8 +22,14 @@ func TestCommandTree(t *testing.T) {
 	root := New()
 
 	want := []string{
-		"api", "attach", "checkpoint", "config", "connectors", "console", "create", "destroy",
-		"exec", "file", "info", "list", "proxy", "restore", "sessions", "url", "use",
+		"network-policy", "connectors",
+		"api", "attach", "checkpoint", "config", "console", "create", "destroy", "exec",
+		"keep-awake", "start", "stop", "suspend",
+		"file", "info", "list", "proxy", "restore", "sessions", "url", "use",
+		"logs", "services",
+		"fork",
+		"automations", "grants",
+		"usage", "labels", "ssh-keys",
 	}
 
 	var got []string
@@ -35,7 +41,15 @@ func TestCommandTree(t *testing.T) {
 	assert.Contains(t, root.Aliases, "sprite")
 
 	// Every command says what it does, and every leaf takes the shared flags.
-	// list acts on an organization, so its --sprite is hidden and ignored.
+	// Commands that act on an organization, like list, hide and ignore
+	// --sprite.
+	orgCommands := []string{
+		"sprites list", "sprites labels add", "sprites labels remove",
+		"sprites ssh-keys list", "sprites ssh-keys revoke",
+		"sprites grants list", "sprites grants get", "sprites grants create",
+		"sprites grants update", "sprites grants delete",
+	}
+
 	var walk func(cmd *cobra.Command)
 	walk = func(cmd *cobra.Command) {
 		assert.NotEmpty(t, cmd.Short, cmd.CommandPath())
@@ -46,7 +60,7 @@ func TestCommandTree(t *testing.T) {
 
 			f := cmd.Flags().Lookup("sprite")
 			require.NotNil(t, f, cmd.CommandPath())
-			assert.Equal(t, cmd.CommandPath() == "sprites list", f.Hidden, cmd.CommandPath())
+			assert.Equal(t, slices.Contains(orgCommands, cmd.CommandPath()), f.Hidden, cmd.CommandPath())
 		}
 
 		for _, child := range cmd.Commands() {
@@ -73,9 +87,14 @@ func TestCommandTree(t *testing.T) {
 
 	assert.ElementsMatch(t, []string{"create", "list", "info", "delete", "restore"}, subcommands("checkpoint"))
 	assert.ElementsMatch(t, []string{"list", "attach", "kill"}, subcommands("sessions"))
+	assert.ElementsMatch(t, []string{"list", "status", "register", "unregister", "start", "stop", "restart", "logs"}, subcommands("services"))
 	assert.ElementsMatch(t, []string{"edit", "push", "pull"}, subcommands("file"))
+	assert.ElementsMatch(t, []string{"add", "remove"}, subcommands("labels"))
+	assert.ElementsMatch(t, []string{"list", "revoke"}, subcommands("ssh-keys"))
 	assert.ElementsMatch(t, []string{"update"}, subcommands("config"))
 	assert.ElementsMatch(t, []string{"update"}, subcommands("url"))
+	assert.ElementsMatch(t, []string{"list", "get", "create", "update", "pause", "resume", "run", "delete"}, subcommands("automations"))
+	assert.ElementsMatch(t, []string{"list", "get", "create", "update", "delete"}, subcommands("grants"))
 	assert.ElementsMatch(t, []string{"list", "find"}, subcommands("connectors"))
 }
 
@@ -152,11 +171,50 @@ func TestCreate(t *testing.T) {
 	assert.Contains(t, out, "Created sprite my-sprite")
 	assert.Contains(t, out, "URL: https://my-sprite.sprites.app")
 
-	// Not a terminal, so no console is opened.
+	// Not a terminal, so no console is opened, and stderr says why.
 	assert.NotContains(t, out, "Connecting to console")
+	assert.NotContains(t, out, "Not opening a console", "stdout keeps its old form")
 	assert.Nil(t, api.lastExecQuery())
+	assert.Contains(t, e.errOut.String(), "Not opening a console because flyctl isn't running in a terminal")
+	assert.Contains(t, e.errOut.String(), "Open one with: fly sprites console --sprite my-sprite --org acme\n")
 
 	assert.Equal(t, []string{"env:dev", "team:web"}, api.sprites["my-sprite"].info["labels"])
+}
+
+func TestCreateSaysWhenAnAgentSkipsTheConsole(t *testing.T) {
+	api := newSpritesAPI(t)
+
+	e := newEnv(t, newCreate(), "my-sprite")
+	t.Setenv("FLY_NO_PROMPT", "")
+	e.ios.SetStdinTTY(true)
+	e.ios.SetStdoutTTY(true)
+	e.ios.SetNeverPrompt(true)
+	e.ios.SetAgentRun("CLAUDECODE")
+	require.NoError(t, runCreate(e.ctx, api.session()))
+
+	assert.Contains(t, e.errOut.String(), "CLAUDECODE is set, which means a coding agent ran this command")
+	assert.Nil(t, api.lastExecQuery())
+}
+
+func TestCreateDoesNotBlameAnAgentForAMissingTerminal(t *testing.T) {
+	api := newSpritesAPI(t)
+
+	// An agent marker with no terminal: the terminal decided, not the agent.
+	e := newEnv(t, newCreate(), "my-sprite")
+	e.ios.SetAgentRun("CLAUDECODE")
+	require.NoError(t, runCreate(e.ctx, api.session()))
+
+	assert.NotContains(t, e.errOut.String(), "CLAUDECODE")
+	assert.Contains(t, e.errOut.String(), "isn't running in a terminal")
+}
+
+func TestCreateSkipConsoleIsQuiet(t *testing.T) {
+	api := newSpritesAPI(t)
+
+	e := newEnv(t, newCreate(), "--skip-console", "my-sprite")
+	require.NoError(t, runCreate(e.ctx, api.session()))
+
+	assert.NotContains(t, e.errOut.String(), "Not opening a console", "the person asked for no console")
 }
 
 func TestCreateTakesNameFromSpriteFlag(t *testing.T) {
@@ -340,14 +398,14 @@ func TestConfigShow(t *testing.T) {
 	// Defaults when the API reports no settings.
 	e := newEnv(t, newConfig(), "dev")
 	require.NoError(t, runConfigShow(e.ctx, api.session()))
-	assert.Equal(t, "url-auth:       sprite\nprivate-access: admins\nlabels:         (none)\n", e.out.String())
+	assert.Equal(t, "url-auth:          sprite\nprivate-access:    admins\nlabels:            (none)\nrequired-labels:   (none)\n", e.out.String())
 
 	api.sprites["dev"].info["url_settings"] = map[string]any{"auth": "sprite", "private_access": "org_users"}
 	api.sprites["dev"].info["labels"] = []string{"a", "b"}
 
 	e = newEnv(t, newConfig(), "dev")
 	require.NoError(t, runConfigShow(e.ctx, api.session()))
-	assert.Equal(t, "url-auth:       sprite\nprivate-access: org_users\nlabels:         a, b\n", e.out.String())
+	assert.Equal(t, "url-auth:          sprite\nprivate-access:    org_users\nlabels:            a, b\nrequired-labels:   (none)\n", e.out.String())
 }
 
 func TestURL(t *testing.T) {
@@ -478,6 +536,7 @@ func TestListWatchStopsWhenCancelled(t *testing.T) {
 	api.addSprite("alpha")
 
 	e := newEnv(t, newList(), "--watch")
+	e.ios.SetStdinTTY(true)
 	e.ios.SetStdoutTTY(true)
 
 	ctx, cancel := context.WithCancel(e.ctx)
@@ -486,7 +545,7 @@ func TestListWatchStopsWhenCancelled(t *testing.T) {
 	go func() { done <- runList(ctx, api.session()) }()
 
 	// Wait for the first draw, then stop as Ctrl+C would.
-	require.Eventually(t, func() bool { return len(api.requested()) > 0 }, 5*time.Second, 10*time.Millisecond)
+	require.Eventually(t, func() bool { return len(api.requested()) > 1 }, 5*time.Second, 10*time.Millisecond)
 	time.Sleep(50 * time.Millisecond)
 	cancel()
 
@@ -499,37 +558,6 @@ func TestListWatchStopsWhenCancelled(t *testing.T) {
 
 	assert.Contains(t, e.out.String(), "alpha")
 	assert.Contains(t, e.out.String(), "Press Ctrl+C to stop")
-}
-
-func TestListWatchPipedKeepsListing(t *testing.T) {
-	api := newSpritesAPI(t)
-	api.addSprite("alpha")
-
-	// Piped, as to tee: --watch still refreshes, just without redrawing.
-	e := newEnv(t, newList(), "--watch")
-
-	ctx, cancel := context.WithCancel(e.ctx)
-
-	done := make(chan error, 1)
-	go func() { done <- runList(ctx, api.session()) }()
-
-	// Each listing is printed before the next is fetched, so a third request
-	// means the second listing has been printed. Waiting for only two raced
-	// with printing the second.
-	require.Eventually(t, func() bool { return len(api.requested()) >= 3 }, 4*watchInterval, 10*time.Millisecond)
-	cancel()
-
-	select {
-	case err := <-done:
-		require.NoError(t, err)
-	case <-time.After(5 * time.Second):
-		t.Fatal("watch did not stop when cancelled")
-	}
-
-	out := e.out.String()
-	assert.GreaterOrEqual(t, strings.Count(out, "Updated "), 2)
-	assert.GreaterOrEqual(t, strings.Count(out, " alpha "), 2)
-	assert.NotContains(t, out, "\033[", "no screen-clearing escapes in piped output")
 }
 
 func TestDestroyUnknownSprite(t *testing.T) {

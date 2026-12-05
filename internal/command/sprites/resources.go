@@ -1,0 +1,277 @@
+package sprites
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
+	"net/http"
+	"strings"
+	"time"
+
+	sprites "github.com/superfly/sprites-go"
+
+	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flyerr"
+)
+
+// resourceFlags are the flags that set a sprite's resources and idle policy.
+// create adds the settings fixed at creation; update adds --auto-idle, which
+// only matters when an earlier --no-auto-idle needs undoing.
+func resourceFlags(create bool) []flag.Flag {
+	flags := []flag.Flag{
+		flag.Int{
+			Name:        "max-cpus",
+			Description: "Number of vCPUs the sprite can use",
+		},
+		flag.Float64{
+			Name:        "max-ram-gb",
+			Description: "Memory the sprite can use, in GiB",
+		},
+		flag.Float64{
+			Name:        "max-disk-gb",
+			Description: "Size of the sprite's root filesystem, in GiB. It can grow but not shrink",
+		},
+		flag.Duration{
+			Name:        "idle-timeout",
+			Description: "How long the sprite stays running once idle, from 10s to 24h",
+		},
+		flag.Bool{
+			Name:        "no-auto-idle",
+			Description: "Keep the sprite running when idle, until it is stopped",
+		},
+	}
+
+	if create {
+		return append(flags,
+			flag.Bool{
+				Name:        "ephemeral-disk",
+				Description: "Rebuild the sprite's disk from its image at every cold start. A sprite with one has no checkpoints",
+			},
+			flag.StringArray{
+				Name:        "secret",
+				Description: "Secret environment variable for every process in the sprite, as NAME=VALUE (can be repeated)",
+			},
+		)
+	}
+
+	return append(flags, flag.Bool{
+		Name:        "auto-idle",
+		Description: "Stop the sprite when it has been idle for --idle-timeout (the default)",
+	})
+}
+
+// resourceConfig returns the sprite config the resource and idle flags set,
+// or nil when none is set. A flag the command doesn't have reads as unset.
+func resourceConfig(ctx context.Context) (map[string]any, error) {
+	config := map[string]any{}
+
+	if flag.IsSpecified(ctx, "max-cpus") {
+		n := flag.GetInt(ctx, "max-cpus")
+		if n < 1 {
+			return nil, fmt.Errorf("invalid --max-cpus %d: must be at least 1", n)
+		}
+
+		config["max_cpus"] = n
+	}
+
+	for _, name := range []string{"max-ram-gb", "max-disk-gb"} {
+		if !flag.IsSpecified(ctx, name) {
+			continue
+		}
+
+		gb := flag.GetFloat64(ctx, name)
+		if gb <= 0 || math.IsNaN(gb) || math.IsInf(gb, 0) {
+			return nil, fmt.Errorf("invalid --%s %g: must be positive", name, gb)
+		}
+
+		config[strings.ReplaceAll(name, "-", "_")] = gb
+	}
+
+	if flag.IsSpecified(ctx, "idle-timeout") {
+		d := flag.GetDuration(ctx, "idle-timeout")
+		if d.Milliseconds() < 1 {
+			return nil, fmt.Errorf("invalid --idle-timeout %s: must be positive", d)
+		}
+
+		config["idle_timeout_ms"] = d.Milliseconds()
+	}
+
+	autoIdle, noAutoIdle := flag.GetBool(ctx, "auto-idle"), flag.GetBool(ctx, "no-auto-idle")
+
+	switch {
+	case autoIdle && noAutoIdle:
+		return nil, errors.New("--auto-idle and --no-auto-idle cannot be combined")
+	case autoIdle:
+		config["auto_idle"] = true
+	case noAutoIdle:
+		config["auto_idle"] = false
+	}
+
+	if flag.GetBool(ctx, "ephemeral-disk") {
+		config["ephemeral_disk"] = true
+	}
+
+	if len(config) == 0 {
+		return nil, nil
+	}
+
+	return config, nil
+}
+
+// parseSecrets reads --secret NAME=VALUE pairs. It returns nil when there
+// are none.
+func parseSecrets(values []string) (map[string]string, error) {
+	if len(values) == 0 {
+		return nil, nil
+	}
+
+	secrets := make(map[string]string, len(values))
+
+	for _, v := range values {
+		name, value, ok := strings.Cut(v, "=")
+		if !ok || name == "" {
+			return nil, errors.New("invalid --secret: must be NAME=VALUE")
+		}
+
+		secrets[name] = value
+	}
+
+	return secrets, nil
+}
+
+// createRequest is the body of a create request that sets resources,
+// secrets or the other fields in extra (see createOptions), which the SDK's
+// create request predates. It returns nil when none is set, so the SDK's
+// request will do.
+func createRequest(name string, labels []string, config map[string]any, secrets map[string]string, extra map[string]any) map[string]any {
+	if config == nil && secrets == nil && extra == nil {
+		return nil
+	}
+
+	body := map[string]any{"name": name}
+	for k, v := range extra {
+		body[k] = v
+	}
+	if len(labels) > 0 {
+		body["labels"] = labels
+	}
+	if config != nil {
+		body["config"] = config
+	}
+	if secrets != nil {
+		body["secrets"] = secrets
+	}
+
+	return body
+}
+
+// createTimeout bounds how long a create waits for the API to reply. It is
+// a variable so tests need not wait for it.
+var createTimeout = 10 * time.Minute
+
+// createSprite sends a create request built by createRequest. A Sprites 1
+// sprite is created without the settings and secrets, so that fails, naming
+// the sprite that now exists.
+func createSprite(ctx context.Context, s *session, body map[string]any) (*sprites.Sprite, error) {
+	name, _ := body["name"].(string)
+
+	// The API may pull an image or start the sprite before it replies, which
+	// can outlast apiCall's header timeout, so allow it far longer. Still
+	// bound it, so a request the API never answers doesn't hang the command.
+	createCtx, cancel := context.WithTimeout(ctx, createTimeout)
+	defer cancel()
+
+	resp, err := s.apiStream(createCtx, http.MethodPost, "/v1/sprites", body)
+	if err != nil {
+		// Only the bound running out, not a dial timeout, means the request
+		// may have been acted on without a reply.
+		if errors.Is(createCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil {
+			check := "fly sprites list --prefix " + name
+			if s.Org != "" {
+				check += " --org " + s.Org
+			}
+
+			return nil, flyerr.WithSuggestion(
+				fmt.Errorf("failed to create sprite: the Sprites API did not reply within %s", createTimeout),
+				fmt.Sprintf("The sprite may have been created anyway. Check with '%s' before trying again.", check),
+			)
+		}
+
+		return nil, fmt.Errorf("failed to create sprite: %w", err)
+	}
+	defer resp.Body.Close() //nolint:errcheck
+
+	var created struct {
+		Name    string `json:"name"`
+		Backend string `json:"backend"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
+		return nil, fmt.Errorf("created sprite %s, but failed to read the reply: %w", name, err)
+	}
+
+	if created.Name != "" {
+		name = created.Name
+	}
+
+	if created.Backend == "sprites_1" {
+		// Name the organization, so the command can't reach a same-named
+		// sprite elsewhere, and leave destroy's confirmation in place.
+		destroy := "fly sprites destroy " + name
+		if s.Org != "" {
+			destroy += " --org " + s.Org
+		}
+
+		return nil, flyerr.WithSuggestion(
+			fmt.Errorf("created sprite %s, but it runs on Sprites 1, which ignores resource, idle, image, service, access and secret settings", name),
+			fmt.Sprintf("If it needs them, destroy it with '%s'.", destroy),
+		)
+	}
+
+	return s.Client.Sprite(name), nil
+}
+
+// updateResources sends a sprite update with fields only Sprites 2 takes,
+// such as "config" and "access_policy", and returns the sprite's resource
+// and idle settings afterwards. The API answers such an update with a stream
+// that ends in the updated sprite or an error.
+func updateResources(ctx context.Context, s *session, name string, body map[string]any) (json.RawMessage, error) {
+	resp, err := s.apiStream(ctx, http.MethodPut, spritePath(name, ""), body)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close() //nolint:errcheck
+
+	var updated json.RawMessage
+
+	err = readEvents(resp.Body, func(ev *apiEvent) error {
+		switch ev.Type {
+		case "error":
+			return ev.err()
+		case "sprite":
+			var fields struct {
+				Config json.RawMessage `json:"config"`
+			}
+			if err := ev.decode(&fields); err != nil {
+				return err
+			}
+
+			updated = fields.Config
+			if updated == nil {
+				updated = json.RawMessage("{}")
+			}
+		}
+
+		return nil
+	})
+
+	switch {
+	case err != nil:
+		return nil, err
+	case updated == nil:
+		return nil, errors.New("the Sprites API ended the stream without the updated sprite")
+	}
+
+	return updated, nil
+}
