@@ -518,8 +518,12 @@ func (c *Client) WaitForTunnel(parent context.Context, slug, network string) (er
 	ctx, cancel := context.WithTimeoutCause(parent, 4*time.Minute, fmt.Errorf("waiting for WireGuard tunnel: %w", context.DeadlineExceeded))
 	defer cancel()
 
+	retryTimedOutProbe := true
 	for {
-		if err = c.Probe(ctx, slug, network); !errors.Is(err, ErrTunnelUnavailable) {
+		err = c.Probe(ctx, slug, network)
+		if isTimedOutTunnelProbe(err) && retryTimedOutProbe {
+			retryTimedOutProbe = false
+		} else if !errors.Is(err, ErrTunnelUnavailable) {
 			break
 		}
 
@@ -531,6 +535,26 @@ func (c *Client) WaitForTunnel(parent context.Context, slug, network string) (er
 	}
 
 	return
+}
+
+func isTimedOutTunnelProbe(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	const prefix = `Error contacting Fly.io API when probing "`
+	msg, ok := strings.CutPrefix(err.Error(), prefix)
+	if !ok {
+		return false
+	}
+
+	_, detail, ok := strings.Cut(msg, `": `)
+	if !ok {
+		return false
+	}
+
+	return detail == "timed out (context deadline exceeded)" ||
+		(strings.HasPrefix(detail, "read tcp ") && strings.HasSuffix(detail, ":53: i/o timeout"))
 }
 
 // WaitForDNS waits for a Fly host internal DNS entry to register
