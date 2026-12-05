@@ -24,8 +24,8 @@ func newPlans() *cobra.Command {
 with each plan's CPU, memory and monthly price. Pass a value from the Plan
 column (plan in --json) to ` + "`fly mpg create --plan`" + `. The default plan is the one ` + "`fly mpg create`" + `
 uses without --plan. Plan IDs are listed in lowercase, and --plan takes them
-in any case: ` + "`fly mpg status`" + ` may show the same plan capitalized, as the API
-returns it.
+in any case. Other mpg commands show a cluster's plan as the API returns it,
+which may be capitalized (Performance).
 
 The organization comes from --org (or FLY_ORG), or you're asked for it in a
 terminal. If your only organization is your personal one, it's used without

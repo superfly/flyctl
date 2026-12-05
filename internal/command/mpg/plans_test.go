@@ -67,6 +67,16 @@ func TestRunPlans(t *testing.T) {
 		assert.False(t, out[1].Default)
 	})
 
+	t.Run("a plan is found and listed in lowercase in any case the API returns", func(t *testing.T) {
+		for _, apiPlan := range []string{"performance", "Performance"} {
+			out, _, err := runPlansJSON(t, []flaps.ManagedPostgresPlan{{Plan: apiPlan}}, nil)
+			require.NoError(t, err)
+			require.Len(t, out, 1, apiPlan)
+			want := MPGPlans["Performance"]
+			assert.Equal(t, planOutput{Plan: "performance", Name: want.Name, CPU: want.CPU, Memory: want.Memory, PricePerMonthUSD: want.PricePerMo, Default: true}, out[0], apiPlan)
+		}
+	})
+
 	t.Run("without Basic the cheapest plan is the default", func(t *testing.T) {
 		out, _, err := runPlansJSON(t, []flaps.ManagedPostgresPlan{{Plan: "starter"}, {Plan: "dev-256"}}, nil)
 		require.NoError(t, err)
