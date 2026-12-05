@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/superfly/flyctl/internal/command"
@@ -89,7 +90,10 @@ func runPlans(ctx context.Context) error {
 	for _, p := range plans {
 		details := MPGPlans[p.Plan]
 		out = append(out, planOutput{
-			Plan:             p.Plan,
+			// The API knows Performance capitalized (#4612), but --plan takes
+			// any case and sends the API's key, so every plan is listed in
+			// lowercase.
+			Plan:             strings.ToLower(p.Plan),
 			Name:             details.Name,
 			CPU:              details.CPU,
 			Memory:           details.Memory,

@@ -63,7 +63,7 @@ func TestRunPlans(t *testing.T) {
 		require.Len(t, out, 3)
 		assert.Equal(t, planOutput{Plan: "basic", Name: "Basic", CPU: "Shared x 2", Memory: "1 GB", PricePerMonthUSD: 38, Default: true}, out[0])
 		assert.Equal(t, "launch", out[1].Plan)
-		assert.Equal(t, "Performance", out[2].Plan, "plan is the key --plan and the API take")
+		assert.Equal(t, "performance", out[2].Plan, "plans are listed in lowercase, like the others")
 		assert.False(t, out[1].Default)
 	})
 
