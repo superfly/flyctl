@@ -84,12 +84,14 @@ func (r row) MarshalJSON() ([]byte, error) {
 // manages transactions itself. psql meta-commands (\copy, \i, \set...) and
 // COPY ... FROM STDIN or TO STDOUT are rejected before connecting.
 //
-// Without --json, results print as aligned tables and command tags, like
-// psql. With --json, a JSON array with one object per statement is written
-// once every command and file has run. If one fails, the array still lists
-// the statements of the commands and files that finished before it (they
-// are committed), then the error is returned; the failing command or file's
-// own statements roll back together, so they're left out.
+// A command or file's results are kept until all of its statements have
+// run: if one fails, the earlier ones roll back with it, so their results
+// are left out rather than shown as if they took effect. Without --json,
+// results print as aligned tables and command tags, like psql, after each
+// command or file. With --json, a JSON array with one object per statement
+// is written at the end, and also when a command or file fails, listing the
+// ones that finished before it (they are committed); then the error is
+// returned.
 //
 // Ctrl+C sends Postgres a cancel request and waits for the running statement
 // to stop, so it doesn't go on to commit after flyctl exits.
@@ -135,17 +137,19 @@ func RunBuiltin(ctx context.Context, connectURL string, options PsqlOptions) err
 		}
 		var scriptResults []statementResult
 		err := execScript(queryCtx, conn, script, func(res statementResult) {
-			if options.JSON {
-				scriptResults = append(scriptResults, res)
-			} else {
-				printResult(ios.Out, res)
-			}
+			scriptResults = append(scriptResults, res)
 		})
 		if err != nil {
-			runErr = sqlError(err)
+			runErr = scriptError(err, len(scriptResults))
 			break
 		}
-		results = append(results, scriptResults...)
+		if options.JSON {
+			results = append(results, scriptResults...)
+			continue
+		}
+		for _, res := range scriptResults {
+			printResult(ios.Out, res)
+		}
 	}
 
 	if !options.JSON {
@@ -430,8 +434,10 @@ func displayValue(v any) string {
 	}
 }
 
-// sqlError adds the server's detail and hint to a Postgres error.
-func sqlError(err error) error {
+// scriptError adds the server's detail and hint to a Postgres error, and
+// says what happened to the statements of the same command or file that ran
+// before the failing one (done of them).
+func scriptError(err error, done int) error {
 	var pgErr *pgconn.PgError
 	if !errors.As(err, &pgErr) {
 		return err
@@ -443,6 +449,14 @@ func sqlError(err error) error {
 	}
 	if pgErr.Hint != "" {
 		msg += "\nHINT: " + pgErr.Hint
+	}
+	// 25001 is active_sql_transaction: CREATE INDEX CONCURRENTLY, VACUUM,
+	// CREATE DATABASE and the like can't share a query with other statements.
+	if pgErr.Code == "25001" {
+		msg += "\nflyctl's built-in client sends each command or file as one query, which Postgres runs as one transaction. Run this statement on its own with --command, or install psql and leave out --json to run a file statement by statement."
+	}
+	if done > 0 {
+		msg += fmt.Sprintf("\nThe %d earlier statement(s) in the same command or file were rolled back, unless it committed them itself.", done)
 	}
 	return errors.New(msg)
 }

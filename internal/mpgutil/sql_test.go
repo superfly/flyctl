@@ -3,11 +3,13 @@ package mpgutil
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/stretchr/testify/require"
 )
@@ -154,4 +156,16 @@ func TestPrintResult(t *testing.T) {
 (1 row)
 
 `, out.String())
+}
+
+func TestScriptError(t *testing.T) {
+	err := scriptError(&pgconn.PgError{Severity: "ERROR", Code: "42P01", Message: `relation "missing" does not exist`}, 2)
+	require.EqualError(t, err, "ERROR: relation \"missing\" does not exist\nThe 2 earlier statement(s) in the same command or file were rolled back, unless it committed them itself.")
+
+	err = scriptError(&pgconn.PgError{Severity: "ERROR", Code: "25001", Message: "VACUUM cannot run inside a transaction block"}, 0)
+	require.ErrorContains(t, err, "Run this statement on its own with --command, or install psql")
+	require.NotContains(t, err.Error(), "rolled back")
+
+	plain := errors.New("connection reset")
+	require.Equal(t, plain, scriptError(plain, 3))
 }

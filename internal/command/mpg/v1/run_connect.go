@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
+	"net/url"
 
 	"github.com/logrusorgru/aurora"
 	"github.com/superfly/flyctl/internal/flag"
@@ -108,7 +110,16 @@ func buildConnectURL(credentials *mpgv1.GetManagedClusterCredentialsResponse, db
 		db = credentials.DBName
 	}
 
-	return fmt.Sprintf("postgresql://%s:%s@localhost:%s/%s", credentials.User, credentials.Password, localProxyPort, db)
+	// Escape the user, password and database name: psql and the built-in
+	// client both decode them, and a '#', '/', '?' or '%' would otherwise
+	// change how the URL parses.
+	u := url.URL{
+		Scheme: "postgresql",
+		User:   url.UserPassword(credentials.User, credentials.Password),
+		Host:   net.JoinHostPort("localhost", localProxyPort),
+		Path:   "/" + db,
+	}
+	return u.String()
 }
 
 // maybeWarnNotReady warns when a cluster is not in ready state.
