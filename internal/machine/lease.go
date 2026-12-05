@@ -107,6 +107,9 @@ func AcquireLease(ctx context.Context, appName string, machine *fly.Machine) (*f
 	if err != nil {
 		return nil, func() {}, fmt.Errorf("failed to obtain lease: %w", err)
 	}
+	if lease == nil || lease.Data == nil {
+		return nil, func() {}, fmt.Errorf("failed to obtain lease on machine %s: the response had no lease data", machine.ID)
+	}
 	releaseFunc := func() { releaseLease(ctx, appName, machine) }
 
 	// Set lease nonce before we re-fetch the Machines latest configuration.

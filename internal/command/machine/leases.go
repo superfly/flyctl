@@ -131,7 +131,7 @@ func runLeaseView(ctx context.Context) (err error) {
 
 			return err
 		}
-		if lease == nil {
+		if lease == nil || lease.Data == nil {
 			continue
 		}
 
@@ -190,6 +190,9 @@ func runLeaseClear(ctx context.Context) (err error) {
 			}
 
 			return err
+		}
+		if lease == nil || lease.Data == nil || lease.Data.Nonce == "" {
+			continue
 		}
 		fmt.Fprintf(io.Out, "clearing lease for machine %s\n", machineID)
 
