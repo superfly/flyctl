@@ -15,6 +15,11 @@ import (
 	"github.com/superfly/flyctl/ip"
 )
 
+// LoopbackAddr is the bind address for a proxy that only its own client
+// uses, such as the one fly mpg connect runs psql through: it can't be
+// reached from other hosts.
+const LoopbackAddr = "127.0.0.1"
+
 type ConnectParams struct {
 	AppName          string
 	OrganizationSlug string

@@ -490,8 +490,8 @@ func TestResolveConnectCredentialsPublic(t *testing.T) {
 		require.Equal(t, 1, credCalls)
 		require.Equal(t, "alice", credentials.User)
 		require.Equal(t, "a", credentials.Password)
-		require.Equal(t, "postgresql://alice:a@localhost:16380/pgdb-abc", buildConnectURL(credentials, "", "16380"))
-		require.Equal(t, "postgresql://alice:a@localhost:16380/app-db", buildConnectURL(credentials, "app-db", "16380"))
+		require.Equal(t, "postgresql://alice:a@127.0.0.1:16380/pgdb-abc", buildConnectURL(credentials, "", "16380"))
+		require.Equal(t, "postgresql://alice:a@127.0.0.1:16380/app-db", buildConnectURL(credentials, "app-db", "16380"))
 	})
 
 	t.Run("default user falls back to fly-user and fly-db", func(t *testing.T) {

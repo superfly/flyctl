@@ -12,6 +12,7 @@ import (
 	"github.com/superfly/flyctl/gql"
 	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flag/flagnames"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/uiexutil"
@@ -30,7 +31,9 @@ Give the database's name as the argument, or leave it out to pick from a
 list, which needs a terminal; pass ` + "`--org`" + ` or set ` + "`FLY_ORG`" + ` to list
 only one organization's databases.
 
-For a redis-cli session, use ` + "`fly redis connect`" + ` instead.`
+It listens on every interface, so containers and other hosts can connect
+too; pass ` + "`--bind-addr 127.0.0.1`" + ` to accept connections from this machine
+only. For a redis-cli session, use ` + "`fly redis connect`" + ` instead.`
 
 		usage = "proxy [name]"
 	)
@@ -41,6 +44,11 @@ For a redis-cli session, use ` + "`fly redis connect`" + ` instead.`
 	flag.Add(cmd,
 		flag.Org(),
 		flag.Region(),
+		flag.String{
+			Name:        flagnames.BindAddr,
+			Shorthand:   "b",
+			Description: "Local address to bind to, such as 127.0.0.1 to accept connections from this machine only (default: every interface)",
+		},
 	)
 
 	return cmd
@@ -108,6 +116,7 @@ func getRedisProxyParams(ctx context.Context, localProxyPort string) (*proxy.Con
 
 	return &proxy.ConnectParams{
 		Ports:            []string{localProxyPort, "6379"},
+		BindAddr:         flag.GetBindAddr(ctx),
 		OrganizationSlug: database.Organization.Slug,
 		Dialer:           dialer,
 		RemoteHost:       database.PrivateIp,

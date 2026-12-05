@@ -467,8 +467,8 @@ func TestResolveConnectCredentialsPublic(t *testing.T) {
 		require.Equal(t, "alice", credentials.User)
 		require.Equal(t, "a", credentials.Password)
 		require.Equal(t, "fly-db", credentials.DBName)
-		require.Equal(t, "postgresql://alice:a@localhost:16380/fly-db", buildConnectURL(credentials, "", "16380"))
-		require.Equal(t, "postgresql://alice:a@localhost:16380/app-db", buildConnectURL(credentials, "app-db", "16380"))
+		require.Equal(t, "postgresql://alice:a@127.0.0.1:16380/fly-db", buildConnectURL(credentials, "", "16380"))
+		require.Equal(t, "postgresql://alice:a@127.0.0.1:16380/app-db", buildConnectURL(credentials, "app-db", "16380"))
 	})
 
 	t.Run("default user empty password mirrors legacy error", func(t *testing.T) {

@@ -61,6 +61,11 @@ func runConnect(ctx context.Context) (err error) {
 		return err
 	}
 
+	// Only this command's redis-cli, which connects to 127.0.0.1, uses the
+	// proxy, so keep it off other hosts. connect has no --bind-addr flag,
+	// and an empty address would listen on every interface.
+	params.BindAddr = proxy.LoopbackAddr
+
 	err = proxy.Start(ctx, params)
 	if err != nil {
 		return err
