@@ -53,6 +53,10 @@ required. To open psql directly, use ` + "`fly mpg connect`" + `.`
 }
 
 func runProxy(ctx context.Context) (err error) {
+	if err := flag.CheckBindAddr(ctx); err != nil {
+		return err
+	}
+
 	localProxyPort := flag.GetString(ctx, flagnames.LocalPort)
 
 	// Fail before the cluster lookup and tunnel setup, which take several

@@ -48,6 +48,10 @@ belong only to your personal organization, it's used automatically.`
 }
 
 func runMachineProxy(ctx context.Context) error {
+	if err := flag.CheckBindAddr(ctx); err != nil {
+		return err
+	}
+
 	apiClient := flyutil.ClientFromContext(ctx)
 	orgSlug := flag.GetOrg(ctx)
 

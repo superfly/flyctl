@@ -78,6 +78,10 @@ The local listener binds to 127.0.0.1 unless you change it with
 }
 
 func run(ctx context.Context) (err error) {
+	if err := flag.CheckBindAddr(ctx); err != nil {
+		return err
+	}
+
 	client := flyutil.ClientFromContext(ctx)
 	appName := appconfig.NameFromContext(ctx)
 

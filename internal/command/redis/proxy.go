@@ -56,6 +56,10 @@ redis-cli session, use ` + "`fly redis connect`" + ` instead.`
 }
 
 func runProxy(ctx context.Context) (err error) {
+	if err := flag.CheckBindAddr(ctx); err != nil {
+		return err
+	}
+
 	localProxyPort := "16379"
 	params, password, err := getRedisProxyParams(ctx, localProxyPort)
 	if err != nil {
