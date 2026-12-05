@@ -126,7 +126,7 @@ func TestRunCreate_RegionDiscovery(t *testing.T) {
 			name:       "explicit invalid region returns error with available codes from the same call",
 			regionFlag: "sfo",
 			regions:    sampleRegions(),
-			wantErr:    "region sfo is not available for Managed Postgres. Available regions: [iad lax]",
+			wantErr:    "region sfo is not available for Managed Postgres. Available regions: [iad lax] (fly platform regions shows them in its MPG column)",
 		},
 		{
 			name:    "empty region list returns legacy error unchanged",

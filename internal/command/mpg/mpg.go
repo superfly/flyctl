@@ -50,6 +50,7 @@ organization, use ` + "`fly postgres`" + `.`
 		newStatus(),
 		newList(),
 		newCreate(),
+		newPlans(),
 		newDestroy(),
 		newBackup(),
 		newRestore(),
