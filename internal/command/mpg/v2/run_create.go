@@ -115,7 +115,7 @@ func RunCreate(ctx context.Context, orgRawSlug string, params *CreateClusterPara
 			}
 		}
 		if !matched {
-			return fmt.Errorf("region %s is not available for Managed Postgres. Available regions: %v", regionCode, availableCodes)
+			return fmt.Errorf("region %s is not available for Managed Postgres. Available regions: %v (fly platform regions shows them in its MPG column)", regionCode, availableCodes)
 		}
 	} else {
 		// Create region options for prompt
@@ -127,7 +127,7 @@ func RunCreate(ctx context.Context, orgRawSlug string, params *CreateClusterPara
 		var selectedIndex int
 		if err := prompt.Select(ctx, &selectedIndex, "Select a region for your Managed Postgres cluster", "", regionOptions...); err != nil {
 			if prompt.IsNonInteractive(err) {
-				return prompt.NonInteractiveError(fmt.Sprintf("region must be specified with --region when not running interactively. Available regions: %v", availableCodes))
+				return prompt.NonInteractiveError(fmt.Sprintf("region must be specified with --region when not running interactively. Available regions: %v (fly platform regions shows them in its MPG column)", availableCodes))
 			}
 
 			return err
