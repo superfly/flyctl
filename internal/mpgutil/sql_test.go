@@ -33,6 +33,15 @@ func TestScripts(t *testing.T) {
 	require.ErrorContains(t, err, "line 2: `\\copy notes to 'x.csv'` is a psql meta-command")
 	_, err = PsqlOptions{Commands: []string{"select 'a\nb';\n/* x\ny */\n\\d notes"}}.scripts(nil)
 	require.ErrorContains(t, err, "line 5: `\\d notes` is a psql meta-command")
+	// The message names the meta-command, not the end of a string or
+	// comment that closes on its line.
+	for _, sql := range []string{"select 'a\n' \\d notes", "/* c\n*/ \\d notes", "select $$é\n$$\t\\d notes"} {
+		_, err = PsqlOptions{Commands: []string{sql}}.scripts(nil)
+		require.ErrorContains(t, err, "line 2: `\\d notes` is a psql meta-command", sql)
+	}
+	// A trailing escape in an unterminated E'' string doesn't panic.
+	_, err = PsqlOptions{Commands: []string{"select E'abc\\"}}.scripts(nil)
+	require.NoError(t, err)
 
 	// A line that starts with a backslash inside a string, a dollar-quoted
 	// body or a comment isn't a meta-command.
@@ -77,19 +86,21 @@ func TestScripts(t *testing.T) {
 
 func TestSQLCode(t *testing.T) {
 	for sql, want := range map[string]string{
-		"select 'a;b', \"c;d\" from t;":          "select  ,   from t;",
-		"select 'it''s'; select 2":               "select  ; select 2",
-		"select e'\\'' ; select 3":               "select e  ; select 3",
-		"select 1 -- ; x\nselect 2":              "select 1  \nselect 2",
-		"select /* a /* b */ ; */ 1":             "select   1",
-		"select $f$ ; $$ ; $f$, $1, a$b$c":       "select  , $1, a$b$c",
-		"select $$ unterminated ;":               "select  ",
-		"select 'unterminated ;":                 "select  ",
-		"select \"x\"\"y\"":                      "select  ",
-		"do $body$ begin perform 1; end $body$;": "do  ;",
-		"select 'a\nb', $$\n\n$$ /* \n */ 1":     "select  \n,  \n\n  \n 1",
+		"select 'a;b', \"c;d\" from t;":          "select      ,       from t;",
+		"select 'it''s'; select 2":               "select        ; select 2",
+		"select e'\\'' ; select 3":               "select e     ; select 3",
+		"select 1 -- ; x\nselect 2":              "select 1       \nselect 2",
+		"select /* a /* b */ ; */ 1":             "select                   1",
+		"select $f$ ; $$ ; $f$, $1, a$b$c":       "select               , $1, a$b$c",
+		"select $$ unterminated ;":               "select                  ",
+		"select 'unterminated ;":                 "select                ",
+		"select \"x\"\"y\"":                      "select       ",
+		"do $body$ begin perform 1; end $body$;": "do                                   ;",
+		"select 'a\nb', $$\n\n$$ /* \n */ 1":     "select   \n  ,   \n\n      \n    1",
+		"select E'abc\\":                         "select E     ",
 	} {
 		require.Equal(t, want, sqlCode(sql), sql)
+		require.Len(t, sqlCode(sql), len(sql), "every byte keeps its offset")
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgconn"
@@ -214,12 +215,14 @@ func (o PsqlOptions) scripts(stdin io.Reader) ([]string, error) {
 	for _, script := range scripts {
 		// Check SQL code only: a line inside a string, a dollar-quoted
 		// function body or a comment can start with a backslash too.
-		// sqlCode keeps the newlines, so line n of code is line n of script.
+		// sqlCode keeps every byte's position, so the meta-command is at the
+		// same line and column in script.
 		code := sqlCode(script)
 		lines := strings.Split(script, "\n")
 		for n, line := range strings.Split(code, "\n") {
-			if strings.HasPrefix(strings.TrimSpace(line), `\`) {
-				return nil, fmt.Errorf("line %d: `%s` is a psql meta-command, which needs psql installed; flyctl's built-in client runs only SQL", n+1, strings.TrimSpace(lines[n]))
+			if trimmed := strings.TrimLeftFunc(line, unicode.IsSpace); strings.HasPrefix(trimmed, `\`) {
+				meta := strings.TrimSpace(lines[n][len(line)-len(trimmed):])
+				return nil, fmt.Errorf("line %d: `%s` is a psql meta-command, which needs psql installed; flyctl's built-in client runs only SQL", n+1, meta)
 			}
 		}
 		// The built-in client neither sends COPY data (the server would wait
@@ -234,14 +237,22 @@ func (o PsqlOptions) scripts(stdin io.Reader) ([]string, error) {
 
 // sqlCode blanks out the string literals, quoted identifiers, dollar-quoted
 // strings and comments in sql, so a check for keywords and semicolons sees
-// only SQL code: a ';' or "stdin" inside a string doesn't count. Each
-// blanked part becomes a space plus the newlines it held, so the result has
-// the same lines as sql.
+// only SQL code: a ';' or "stdin" inside a string doesn't count. Every
+// blanked byte becomes a space, except newlines, which stay, so each byte of
+// the result is at the same offset, line and column as in sql.
 func sqlCode(sql string) string {
 	var b strings.Builder
-	blank := func(part string) {
-		b.WriteByte(' ')
-		b.WriteString(strings.Repeat("\n", strings.Count(part, "\n")))
+	blank := func(start, end int) {
+		// A trailing escape in an unterminated E'...' string can step end
+		// past the last byte.
+		end = min(end, len(sql))
+		for _, c := range []byte(sql[start:end]) {
+			if c == '\n' {
+				b.WriteByte('\n')
+			} else {
+				b.WriteByte(' ')
+			}
+		}
 	}
 	for i := 0; i < len(sql); {
 		c := sql[i]
@@ -253,7 +264,7 @@ func sqlCode(sql string) string {
 				end = len(sql) - i
 			}
 			i += end
-			blank(sql[start:i])
+			blank(start, i)
 		case strings.HasPrefix(sql[i:], "/*"):
 			// Block comments nest in Postgres.
 			for depth := 0; i < len(sql); {
@@ -270,7 +281,7 @@ func sqlCode(sql string) string {
 					i++
 				}
 			}
-			blank(sql[start:i])
+			blank(start, i)
 		case c == '\'' || c == '"':
 			// E'...' strings allow backslash escapes, such as \'.
 			escapes := c == '\'' && i > 0 && (sql[i-1] == 'e' || sql[i-1] == 'E') && (i == 1 || !isIdentByte(sql[i-2]))
@@ -290,7 +301,7 @@ func sqlCode(sql string) string {
 					break
 				}
 			}
-			blank(sql[start:i])
+			blank(start, i)
 		case c == '$' && (i == 0 || !isIdentByte(sql[i-1])) && dollarTag(sql[i:]) != "":
 			tag := dollarTag(sql[i:])
 			end := strings.Index(sql[i+len(tag):], tag)
@@ -299,7 +310,7 @@ func sqlCode(sql string) string {
 			} else {
 				i += len(tag) + end + len(tag)
 			}
-			blank(sql[start:i])
+			blank(start, i)
 		default:
 			b.WriteByte(c)
 			i++
