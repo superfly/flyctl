@@ -33,6 +33,7 @@ terminal; without a terminal, the cluster ID is required.`
 		command.RequireAppName,
 		requireMacaroonToken,
 	)
+	cmd.Example = `  fly mpg detach <CLUSTER_ID> --app my-app`
 	cmd.Args = cobra.MaximumNArgs(1)
 
 	flag.Add(cmd,

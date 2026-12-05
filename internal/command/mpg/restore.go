@@ -36,6 +36,8 @@ required.`
 		command.RequireSession,
 		requireMacaroonToken,
 	)
+	cmd.Example = `  fly mpg restore <CLUSTER_ID> --backup-id <BACKUP_ID>
+  fly mpg restore <CLUSTER_ID> --pitr-time <RFC3339_TIME> --name my-db-restored`
 
 	cmd.Args = cobra.MaximumNArgs(1)
 
