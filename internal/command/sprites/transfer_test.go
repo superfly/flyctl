@@ -201,7 +201,59 @@ func TestFilePushDirectory(t *testing.T) {
 	assert.Equal(t, []string{"mkdir", "-p", "--", "/tmp/tree/empty/nested"}, query["cmd"])
 }
 
-func TestFilePushSkipsSpecialFiles(t *testing.T) {
+func TestFilePushFollowsSymlinksToFiles(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks need privileges on Windows")
+	}
+
+	api := newSpritesAPI(t)
+	sp := api.addSprite("dev")
+
+	src := localTree(t, map[string]string{"real.txt": "R", "sub/inner.txt": "I"})
+	outside := filepath.Join(t.TempDir(), "outside.txt")
+	require.NoError(t, os.WriteFile(outside, []byte("O"), 0o600))
+
+	require.NoError(t, os.Symlink("real.txt", filepath.Join(src, "link.txt")))
+	require.NoError(t, os.Symlink(outside, filepath.Join(src, "sub", "outside.txt")))
+	require.NoError(t, os.Symlink("missing.txt", filepath.Join(src, "dangling")))
+	require.NoError(t, os.Symlink("sub", filepath.Join(src, "dirlink")))
+	require.NoError(t, os.Symlink("..", filepath.Join(src, "sub", "up")))
+
+	e := newEnv(t, newFilePush(), "--sprite", "dev", "-r", src, "/tmp/tree")
+
+	// Leaving out what can't be copied is not a failure.
+	require.NoError(t, runFilePush(e.ctx, api.session()))
+
+	assert.Equal(t, map[string]string{
+		"/tmp/tree/real.txt":        "R",
+		"/tmp/tree/link.txt":        "R",
+		"/tmp/tree/sub/inner.txt":   "I",
+		"/tmp/tree/sub/outside.txt": "O",
+	}, remoteFiles(sp))
+	assert.Equal(t, "600", sp.files["/tmp/tree/sub/outside.txt"].mode, "the target's permissions are kept")
+
+	assert.Equal(t, strings.Join([]string{
+		"Warning: skipping " + filepath.Join(src, "dangling") + ": dangling symlink",
+		"Warning: skipping " + filepath.Join(src, "dirlink") + ": symlink to a directory",
+		"Warning: skipping " + filepath.Join(src, "sub", "up") + ": symlink to a directory",
+	}, "\n")+"\n", e.errOut.String())
+	assert.NotContains(t, e.out.String(), "skipping")
+
+	// --json lists them under "skipped".
+	e = newEnv(t, newFilePush(), "--sprite", "dev", "-r", "--json", src, "/tmp/tree2")
+	require.NoError(t, runFilePush(e.ctx, api.session()))
+
+	got := decodeJSON(t, e.out.String())
+	assert.Len(t, got["copied"], 4)
+	assert.Equal(t, []any{
+		map[string]any{"path": filepath.Join(src, "dangling"), "reason": "dangling symlink"},
+		map[string]any{"path": filepath.Join(src, "dirlink"), "reason": "symlink to a directory"},
+		map[string]any{"path": filepath.Join(src, "sub", "up"), "reason": "symlink to a directory"},
+	}, got["skipped"])
+}
+
+// A symlink named as a source is followed too.
+func TestFilePushFollowsSymlinkedSourceFile(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("symlinks need privileges on Windows")
 	}
@@ -210,15 +262,12 @@ func TestFilePushSkipsSpecialFiles(t *testing.T) {
 	sp := api.addSprite("dev")
 
 	src := localTree(t, map[string]string{"real.txt": "R"})
-	require.NoError(t, os.Symlink("real.txt", filepath.Join(src, "link.txt")))
+	link := filepath.Join(src, "link.txt")
+	require.NoError(t, os.Symlink("real.txt", link))
 
-	e := newEnv(t, newFilePush(), "--sprite", "dev", "-r", src, "/tmp/tree")
-
-	// What can be copied is, but leaving something out is not a success.
-	require.ErrorContains(t, runFilePush(e.ctx, api.session()), "1 entries could not be copied")
-
-	assert.Equal(t, map[string]string{"/tmp/tree/real.txt": "R"}, remoteFiles(sp))
-	assert.Contains(t, e.out.String(), "skipping "+filepath.Join(src, "link.txt")+": not a regular file")
+	e := newEnv(t, newFilePush(), "--sprite", "dev", link, "/tmp/")
+	require.NoError(t, runFilePush(e.ctx, api.session()))
+	assert.Equal(t, map[string]string{"/tmp/link.txt": "R"}, remoteFiles(sp))
 }
 
 func TestFilePushFollowsSymlinkedSourceDirectory(t *testing.T) {
@@ -448,7 +497,7 @@ func TestFileEditFromStdin(t *testing.T) {
 
 	assert.Equal(t, "new contents", string(sp.files["/etc/app.conf"].data))
 	assert.Equal(t, "600", sp.files["/etc/app.conf"].mode, "the file keeps its permissions")
-	assert.Contains(t, e.errOut.String(), "Updated /etc/app.conf")
+	assert.Contains(t, e.out.String(), "Updated /etc/app.conf")
 }
 
 func TestFileEditUnchanged(t *testing.T) {
@@ -459,7 +508,7 @@ func TestFileEditUnchanged(t *testing.T) {
 	e.in.WriteString("same")
 
 	require.NoError(t, runFileEdit(e.ctx, api.session()))
-	assert.Contains(t, e.errOut.String(), "No changes made")
+	assert.Contains(t, e.out.String(), "No changes made")
 
 	for _, req := range api.requested() {
 		assert.NotContains(t, req, "PUT", "an unchanged file is not uploaded")

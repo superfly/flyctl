@@ -72,7 +72,6 @@ var directStdoutAllowlist = map[string]int{
 	"internal/command/ssh/console_windows.go":        1,
 	"internal/command/ssh/console.go":                2,
 	"internal/command/ssh/sftp.go":                   16,
-	"internal/command/tokens/attenuate.go":           1,
 	"internal/command/tokens/debug.go":               1,
 	"internal/command/volumes/snapshots/create.go":   1,
 	"internal/command/wireguard/others.go":           1,

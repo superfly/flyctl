@@ -161,7 +161,7 @@ func runFileEdit(ctx context.Context, s *session) error {
 	}
 
 	if bytes.Equal(edited, data) {
-		fmt.Fprintln(ios.ErrOut, "No changes made.")
+		fmt.Fprintln(ios.Out, "No changes made.")
 		return nil
 	}
 
@@ -169,7 +169,7 @@ func runFileEdit(ctx context.Context, s *session) error {
 		return fmt.Errorf("failed to upload %s: %w", target.path, err)
 	}
 
-	fmt.Fprintf(ios.ErrOut, "Updated %s\n", target.path)
+	fmt.Fprintf(ios.Out, "Updated %s\n", target.path)
 
 	return nil
 }
@@ -250,8 +250,9 @@ func transferFlags(parentsWhere string) []flag.Flag {
 // transferLog reports the files a push or pull copies and skips: as it goes,
 // one path per line, or with --json as one object at the end.
 type transferLog struct {
-	out  io.Writer
-	json bool
+	out    io.Writer
+	errOut io.Writer
+	json   bool
 
 	Copied  []string       `json:"copied"`
 	Skipped []skippedEntry `json:"skipped"`
@@ -265,7 +266,8 @@ type skippedEntry struct {
 func newTransferLog(ctx context.Context) *transferLog {
 	return &transferLog{
 		out:     iostreams.FromContext(ctx).Out,
-		json:    flag.GetBool(ctx, "json"),
+		errOut:  iostreams.FromContext(ctx).ErrOut,
+		json:    jsonOutput(ctx),
 		Copied:  []string{},
 		Skipped: []skippedEntry{},
 	}
@@ -287,6 +289,14 @@ func (l *transferLog) skipped(path, reason string) {
 	}
 }
 
+// passedOver records an entry a push leaves out on purpose, such as a socket,
+// with a warning on stderr. Unlike skipped, it does not fail the copy.
+func (l *transferLog) passedOver(path, reason string) {
+	l.Skipped = append(l.Skipped, skippedEntry{Path: path, Reason: reason})
+
+	fmt.Fprintf(l.errOut, "Warning: skipping %s: %s\n", path, reason)
+}
+
 // finish writes the JSON report, if --json asked for one.
 func (l *transferLog) finish() error {
 	if !l.json {
@@ -304,6 +314,11 @@ func newFilePush() *cobra.Command {
 
 The last argument is the remote destination. With several sources it is a
 directory that each source is copied into.
+
+Symlinks to files are followed: the sprite gets a copy of the file they point
+to. Dangling symlinks, symlinks to directories inside a copied directory, and
+special files such as sockets and devices are skipped with a warning; they
+are listed under "skipped" with --json and do not fail the copy.
 `
 	)
 
@@ -379,6 +394,12 @@ func runFilePush(ctx context.Context, s *session) error {
 			return err
 		}
 
+		// Reading a FIFO would wait for a writer, and a device may never end.
+		if !info.IsDir() && !info.Mode().IsRegular() {
+			log.passedOver(source, "not a regular file")
+			continue
+		}
+
 		dest := target.path
 		if intoDir && (!info.IsDir() || len(sources) > 1) {
 			base := filepath.Base(filepath.Clean(source))
@@ -405,29 +426,17 @@ func runFilePush(ctx context.Context, s *session) error {
 		}
 	}
 
-	if err := log.finish(); err != nil {
-		return err
-	}
-
-	// As with pull, a copy that left things out is not a success.
-	if skipped := len(log.Skipped); skipped > 0 {
-		where := "above"
-		if log.json {
-			where = `in "skipped"`
-		}
-
-		return fmt.Errorf("%d entries could not be copied; they are listed %s, and are usually symlinks", skipped, where)
-	}
-
-	return nil
+	// What a push leaves out it leaves out on purpose, with a warning, so it
+	// is no reason to fail.
+	return log.finish()
 }
 
 func pushDir(ctx context.Context, log *transferLog, target remotePath, localDir, remoteDir string) error {
 	fsys := target.fs()
 
 	// The source may be a symlink to a directory. WalkDir doesn't follow a
-	// symlinked root, so walk what it resolves to; links inside it are still
-	// skipped. Messages keep the path as given.
+	// symlinked root, so walk what it resolves to. Links inside it are
+	// followed to files only (see pushLink). Messages keep the path as given.
 	root, err := filepath.EvalSymlinks(localDir)
 	if err != nil {
 		return err
@@ -455,10 +464,18 @@ func pushDir(ctx context.Context, log *transferLog, target remotePath, localDir,
 			delete(empty, path.Dir(remote))
 
 			return nil
+		case d.Type()&fs.ModeSymlink != 0:
+			if pushLink(log, local, filepath.Join(localDir, rel)) {
+				delete(empty, path.Dir(remote))
+
+				return pushFile(ctx, log, fsys, local, remote)
+			}
+
+			return nil
 		case !d.Type().IsRegular():
-			// Symlinks, devices and sockets have no portable representation
+			// Devices, sockets and FIFOs have no portable representation
 			// over the file API.
-			log.skipped(filepath.Join(localDir, rel), "not a regular file")
+			log.passedOver(filepath.Join(localDir, rel), "not a regular file")
 			return nil
 		default:
 			delete(empty, path.Dir(remote))
@@ -485,6 +502,30 @@ func pushDir(ctx context.Context, log *transferLog, target remotePath, localDir,
 	}
 
 	return nil
+}
+
+// pushLink reports whether a symlink found in a pushed directory leads to a
+// regular file, whose contents are then copied under the link's name. Other
+// links are passed over with a warning naming display: dangling ones, links
+// to special files, and links to directories, which are not followed so that
+// a link back up the tree can't make the walk endless.
+func pushLink(log *transferLog, local, display string) bool {
+	info, err := os.Stat(local)
+
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		log.passedOver(display, "dangling symlink")
+	case err != nil:
+		log.passedOver(display, "cannot follow symlink: "+err.Error())
+	case info.IsDir():
+		log.passedOver(display, "symlink to a directory")
+	case !info.Mode().IsRegular():
+		log.passedOver(display, "symlink to a special file")
+	default:
+		return true
+	}
+
+	return false
 }
 
 func pushFile(ctx context.Context, log *transferLog, fsys sprites.FS, local, remote string) error {

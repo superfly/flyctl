@@ -591,8 +591,34 @@ func TestConfigUpdateSendsRequest(t *testing.T) {
 
 	require.Len(t, api.requests, 1)
 	assert.Equal(t, "PUT /v1/sprites/dev", api.requests[0])
-	assert.JSONEq(t, `{"url_settings":{"auth":"public"},"labels":["env:prod"],"clear_labels":true}`, api.bodies[0])
+	assert.JSONEq(t, `{"url_settings":{"auth":"public"},"labels":["env:prod"]}`, api.bodies[0])
 	assert.Equal(t, "Updated dev\n", e.out.String())
+}
+
+func TestConfigUpdateLabels(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		// --clear-labels alone sends an empty list: the API needs labels or
+		// url_settings, and replaces the labels with the list sent.
+		{[]string{"--clear-labels"}, `[]`},
+		{[]string{"--clear-labels", "--label", "c"}, `["c"]`},
+		// --label alone adds to the sprite's labels.
+		{[]string{"--label", "c", "--label", "a"}, `["a","b","c"]`},
+	} {
+		api := newSpritesAPI(t)
+		api.addSprite("dev").info["labels"] = []string{"a", "b"}
+
+		e := newEnv(t, newConfigUpdate(), append([]string{"dev"}, tc.args...)...)
+		require.NoError(t, runConfigUpdate(e.ctx, api.session()), tc.args)
+
+		var info struct {
+			Labels json.RawMessage `json:"labels"`
+		}
+		require.NoError(t, api.session().getJSON(e.ctx, spritePath("dev", ""), &info))
+		assert.JSONEq(t, tc.want, string(info.Labels), tc.args)
+	}
 }
 
 func TestDestroyNeedsConfirmationWhenNotInteractive(t *testing.T) {

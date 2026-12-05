@@ -62,7 +62,7 @@ func TestConfigShowJSON(t *testing.T) {
 
 	e := newEnv(t, newConfig(), "--json", "dev")
 	require.NoError(t, runConfigShow(e.ctx, api.session()))
-	assert.JSONEq(t, `{"sprite":"dev","url_auth":"sprite","private_access":"admins","labels":[]}`, e.out.String())
+	assert.JSONEq(t, `{"sprite":"dev","url_auth":"sprite","private_access":"admins","labels":[],"required_labels":[]}`, e.out.String())
 }
 
 func TestConfigUpdateJSON(t *testing.T) {
@@ -77,8 +77,8 @@ func TestConfigUpdateJSON(t *testing.T) {
 	e := newEnv(t, newConfigUpdate(), "--sprite", "dev", "--url-auth", "public", "--label", "env:prod", "--json")
 	require.NoError(t, runConfigUpdate(e.ctx, testSession(api)))
 
-	assert.Equal(t, []string{"PUT /v1/sprites/dev", "GET /v1/sprites/dev"}, api.requests)
-	assert.JSONEq(t, `{"sprite":"dev","url_auth":"public","private_access":"admins","labels":["env:prod"]}`, e.out.String())
+	assert.Equal(t, []string{"GET /v1/sprites/dev", "PUT /v1/sprites/dev", "GET /v1/sprites/dev"}, api.requests)
+	assert.JSONEq(t, `{"sprite":"dev","url_auth":"public","private_access":"admins","labels":["env:prod"],"required_labels":[]}`, e.out.String())
 }
 
 func TestURLJSON(t *testing.T) {

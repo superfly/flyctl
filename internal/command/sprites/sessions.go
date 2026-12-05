@@ -141,7 +141,7 @@ func runSessionsList(ctx context.Context, s *session) error {
 		return fmt.Errorf("failed to list sessions: %w", err)
 	}
 
-	if flag.GetBool(ctx, "json") {
+	if jsonOutput(ctx) {
 		if sessions == nil {
 			sessions = []*sprites.Session{}
 		}
@@ -265,7 +265,7 @@ It does not ask for confirmation; --yes is accepted so scripts can pass it.
 	cmd.Args = cobra.ExactArgs(1)
 
 	flag.Add(cmd,
-		flag.Yes(),
+		flag.YesNoop(),
 		flag.JSONOutput(),
 		flag.String{
 			Name:        "signal",
@@ -284,13 +284,8 @@ It does not ask for confirmation; --yes is accepted so scripts can pass it.
 
 func runSessionsKill(ctx context.Context, s *session) error {
 	ios := iostreams.FromContext(ctx)
-	jsonOut := flag.GetBool(ctx, "json")
-
-	// With --json, progress goes to stderr and the result to stdout.
-	progress := ios.Out
-	if jsonOut {
-		progress = ios.ErrOut
-	}
+	jsonOut := jsonOutput(ctx)
+	progress := progressOut(ctx)
 
 	name, err := s.spriteName(ctx, "")
 	if err != nil {

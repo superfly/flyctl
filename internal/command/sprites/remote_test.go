@@ -199,7 +199,7 @@ func TestExecRelaysOutputAndExitStatus(t *testing.T) {
 		c.exit(7)
 	}
 
-	e := newEnv(t, newExec(), "--sprite", "dev", "--dir", "/app", "--env", "A=1,B=2", "--no-stdin", "--", "sh", "-c", "exit 7")
+	e := newEnv(t, newExec(), "--sprite", "dev", "--dir", "/app", "--env", "A=1", "--env", "B=2", "--no-stdin", "--", "sh", "-c", "exit 7")
 	err := runExec(e.ctx, api.session())
 
 	assert.Equal(t, 7, exitCode(t, err))
