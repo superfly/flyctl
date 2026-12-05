@@ -15,6 +15,11 @@ import (
 	"github.com/superfly/flyctl/ip"
 )
 
+// LoopbackAddr is the bind address for a proxy that only its own client
+// uses, such as the one fly mpg connect runs psql through: it can't be
+// reached from other hosts.
+const LoopbackAddr = "127.0.0.1"
+
 type ConnectParams struct {
 	AppName          string
 	OrganizationSlug string
@@ -129,7 +134,6 @@ func NewServer(ctx context.Context, p *ConnectParams) (*Server, error) {
 		}
 	}
 
-	// Scripts read the port from this line, so its wording stays the same.
 	fmt.Fprintf(io.Out, "Proxying localhost:%s to remote %s\n", localPort, remoteAddr)
 
 	return &Server{
@@ -188,19 +192,8 @@ func portInUseError(addr, another string, err error) error {
 	return fmt.Errorf("%s is already in use, often by a proxy that is still running. Connect through that one, stop it, or choose %s (0 picks a free one): %w", addr, another, cause)
 }
 
-// defaultBindAddr is where a proxy listens when its caller gives no bind
-// address: loopback, so the proxy can't be reached from other hosts.
-const defaultBindAddr = "127.0.0.1"
-
 // listenAddr joins a bind address and port so that IPv6 addresses work. A
-// bracketed address such as [::1] is accepted too, as it was before. An
-// empty bind address means loopback, not every interface: callers without a
-// --bind-addr flag (fly mpg connect and fly redis connect) pass an empty
-// one, and their proxies forward to databases.
+// bracketed address such as [::1] is accepted too, as it was before.
 func listenAddr(bindAddr, port string) string {
-	if bindAddr == "" {
-		bindAddr = defaultBindAddr
-	}
-
 	return net.JoinHostPort(strings.TrimSuffix(strings.TrimPrefix(bindAddr, "["), "]"), port)
 }

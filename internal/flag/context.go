@@ -2,7 +2,6 @@ package flag
 
 import (
 	"context"
-	"errors"
 	"slices"
 	"strings"
 	"time"
@@ -178,17 +177,6 @@ func GetAppConfigFilePath(ctx context.Context) string {
 // GetBindAddr is shorthand for GetString(ctx, BindAddr).
 func GetBindAddr(ctx context.Context) string {
 	return GetString(ctx, flagnames.BindAddr)
-}
-
-// CheckBindAddr rejects an explicitly empty --bind-addr. A proxy given no
-// address listens on 127.0.0.1, so an empty --bind-addr would quietly mean
-// loopback to a user who expected every interface.
-func CheckBindAddr(ctx context.Context) error {
-	if IsSpecified(ctx, flagnames.BindAddr) && GetBindAddr(ctx) == "" {
-		return errors.New("--bind-addr can't be empty: pass 0.0.0.0 to listen on every interface, or leave it out for 127.0.0.1")
-	}
-
-	return nil
 }
 
 // GetFlagsName returns the name of flags that have been set except unwanted flags.

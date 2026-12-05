@@ -11,7 +11,7 @@ import (
 
 func TestListenAddr(t *testing.T) {
 	for bind, want := range map[string]string{
-		"":          "127.0.0.1:4280", // loopback, not every interface
+		"":          ":4280",
 		"127.0.0.1": "127.0.0.1:4280",
 		"0.0.0.0":   "0.0.0.0:4280",
 		"::1":       "[::1]:4280",

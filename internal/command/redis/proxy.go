@@ -31,9 +31,9 @@ Give the database's name as the argument, or leave it out to pick from a
 list, which needs a terminal; pass ` + "`--org`" + ` or set ` + "`FLY_ORG`" + ` to list
 only one organization's databases.
 
-It listens on 127.0.0.1 unless you change it with ` + "`--bind-addr`" + `, for example
-0.0.0.0 to accept connections from containers or other hosts. For a
-redis-cli session, use ` + "`fly redis connect`" + ` instead.`
+It listens on every interface, so containers and other hosts can connect
+too; pass ` + "`--bind-addr 127.0.0.1`" + ` to accept connections from this machine
+only. For a redis-cli session, use ` + "`fly redis connect`" + ` instead.`
 
 		usage = "proxy [name]"
 	)
@@ -47,8 +47,7 @@ redis-cli session, use ` + "`fly redis connect`" + ` instead.`
 		flag.String{
 			Name:        flagnames.BindAddr,
 			Shorthand:   "b",
-			Default:     "127.0.0.1",
-			Description: "Local address to bind to",
+			Description: "Local address to bind to, such as 127.0.0.1 to accept connections from this machine only (default: every interface)",
 		},
 	)
 
@@ -56,10 +55,6 @@ redis-cli session, use ` + "`fly redis connect`" + ` instead.`
 }
 
 func runProxy(ctx context.Context) (err error) {
-	if err := flag.CheckBindAddr(ctx); err != nil {
-		return err
-	}
-
 	localProxyPort := "16379"
 	params, password, err := getRedisProxyParams(ctx, localProxyPort)
 	if err != nil {

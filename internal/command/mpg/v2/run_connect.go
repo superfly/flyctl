@@ -85,6 +85,11 @@ func RunConnect(ctx context.Context, clusterID string, resolvedOrgSlug string, p
 		return err
 	}
 
+	// Only this command's psql or built-in client uses the proxy, so keep
+	// it off other hosts. connect has no --bind-addr flag, and an empty
+	// address would listen on every interface.
+	params.BindAddr = proxy.LoopbackAddr
+
 	maybeWarnNotReady(io.ErrOut, cluster)
 
 	// We want to handle cancels ourselves, since they can pass through
@@ -110,9 +115,9 @@ func buildConnectURL(credentials *mpgv2.GetClusterCredentialsResponse, db string
 		db = credentials.DBName
 	}
 
-	// The proxy listens on 127.0.0.1 only. "localhost" can resolve to ::1
-	// first, where another process could hold the same port and receive
-	// these credentials.
+	// The proxy listens on proxy.LoopbackAddr (127.0.0.1) only. "localhost"
+	// can resolve to ::1 first, where another process could hold the same
+	// port and receive these credentials.
 	//
 	// Escape the user, password and database name: psql and the built-in
 	// client both decode them, and a '#', '/', '?' or '%' would otherwise
@@ -120,7 +125,7 @@ func buildConnectURL(credentials *mpgv2.GetClusterCredentialsResponse, db string
 	u := url.URL{
 		Scheme: "postgresql",
 		User:   url.UserPassword(credentials.User, credentials.Password),
-		Host:   net.JoinHostPort("127.0.0.1", localProxyPort),
+		Host:   net.JoinHostPort(proxy.LoopbackAddr, localProxyPort),
 		Path:   "/" + db,
 	}
 
