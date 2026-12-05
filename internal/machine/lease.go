@@ -117,6 +117,9 @@ func AcquireLease(ctx context.Context, appName string, machine *fly.Machine) (*f
 	if err != nil {
 		return nil, func() {}, fmt.Errorf("failed to obtain lease: %w", err)
 	}
+	if lease == nil || lease.Data == nil || lease.Data.Nonce == "" {
+		return nil, func() {}, fmt.Errorf("failed to obtain lease on machine %s: %s", machine.ID, describeMissingLease(lease))
+	}
 	releaseFunc := func() { releaseLease(ctx, appName, machine) }
 
 	// Set lease nonce before we re-fetch the Machines latest configuration.
@@ -138,4 +141,25 @@ func AcquireLease(ctx context.Context, appName string, machine *fly.Machine) (*f
 	releaseFunc = func() { releaseLease(ctx, appName, updatedMachine) }
 
 	return updatedMachine, releaseFunc, nil
+}
+
+// describeMissingLease says why a lease response holds no usable lease,
+// including the status, code and message the API sent with it.
+func describeMissingLease(lease *fly.MachineLease) string {
+	if lease == nil {
+		return "the response was empty"
+	}
+	msg := "the response had no lease"
+	if lease.Status != "" {
+		msg += " (status " + lease.Status
+		if lease.Code != "" {
+			msg += ", code " + lease.Code
+		}
+		msg += ")"
+	}
+	if lease.Message != "" {
+		msg += ": " + lease.Message
+	}
+
+	return msg
 }
