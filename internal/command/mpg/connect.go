@@ -20,14 +20,14 @@ import (
 )
 
 const (
-	localProxyPort = mpgutil.DefaultLocalProxyPort
+	localProxyPort = mpgutil.ConnectLocalProxyPort
 )
 
 func newConnect() (cmd *cobra.Command) {
 	const (
 		long = `Open a psql session to a Managed Postgres database. This starts a proxy
-to the cluster over your organization's WireGuard network on local port
-16380 and runs psql against it.
+to the cluster over your organization's WireGuard network on a free local
+port and runs psql against it, so several connects can run at once.
 
 With no cluster ID, you pick an organization (unless FLY_ORG is set) and a
 cluster from lists in a terminal; without a terminal, the cluster ID is

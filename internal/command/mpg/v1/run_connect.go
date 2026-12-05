@@ -21,7 +21,7 @@ func RunConnect(ctx context.Context, clusterID string, resolvedOrgSlug string, p
 	io := iostreams.FromContext(ctx)
 	options := mpgutil.PsqlOptionsFromContext(ctx)
 
-	localProxyPort := mpgutil.DefaultLocalProxyPort
+	localProxyPort := mpgutil.ConnectLocalProxyPort
 
 	// Username selection: flag > prompt (if interactive) > empty (use default credentials)
 	username := flag.GetString(ctx, "username")
@@ -92,14 +92,23 @@ func RunConnect(ctx context.Context, clusterID string, resolvedOrgSlug string, p
 	proxyCtx, proxyCancel := context.WithCancelCause(context.WithoutCancel(mpgutil.PsqlProxyContext(ctx, options)))
 	defer proxyCancel(fmt.Errorf("Postgres proxy stopped: %w", context.Canceled))
 
-	err = tracing.WorkflowPhase(proxyCtx, "start_proxy", func(ctx context.Context) error {
-		return proxy.Start(ctx, params)
+	var listenAddr net.Addr
+	err = tracing.WorkflowPhase(proxyCtx, "start_proxy", func(ctx context.Context) (err error) {
+		listenAddr, err = proxy.StartListener(ctx, params)
+
+		return err
 	})
 	if err != nil {
 		return err
 	}
 
-	connectUrl := buildConnectURL(credentials, db, localProxyPort)
+	// The proxy may have picked a free port; connect to the one it got.
+	listenPort, err := mpgutil.ListenPort(listenAddr)
+	if err != nil {
+		return err
+	}
+
+	connectUrl := buildConnectURL(credentials, db, listenPort)
 
 	return mpgutil.RunPsql(ctx, psqlPath, connectUrl, options)
 }

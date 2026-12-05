@@ -42,16 +42,25 @@ func Connect(ctx context.Context, p *ConnectParams) (err error) {
 // address over Wireguard. Proxy runs until context is cancelled.
 // Blocks only until local listener is bound and ready to accept connections.
 func Start(ctx context.Context, p *ConnectParams) error {
+	_, err := StartListener(ctx, p)
+
+	return err
+}
+
+// StartListener is Start that also returns the local address the proxy
+// listens on, so a caller that asked for port "0" learns which free port it
+// got.
+func StartListener(ctx context.Context, p *ConnectParams) (net.Addr, error) {
 	server, err := NewServer(ctx, p)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	// currently ignores any error returned by ProxyServer
 	// TODO return a channel to caller for async error notification
 	go server.ProxyServer(ctx)
 
-	return nil
+	return server.Listener.Addr(), nil
 }
 
 func NewServer(ctx context.Context, p *ConnectParams) (*Server, error) {
