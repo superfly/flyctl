@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"time"
 
@@ -390,7 +391,11 @@ func runAttachCluster(ctx context.Context, leaderIP string, params AttachParams,
 
 	err = pgclient.CreateUser(ctx, *input.DatabaseUser, pwd, superuser)
 	if err != nil {
-		return withDatabaseLeftNote(fmt.Errorf("failed executing create-user: %w", err), createdDB, dbName)
+		// The user can exist despite the error, after a retried request or
+		// Ctrl+C, so remove it if it does.
+		return rollbackAttach(ctx, pgclient, flapsClient, fmt.Errorf("failed executing create-user: %w", err), attachRollback{
+			appName: appName, varName: varName, dbUser: dbUser, dbName: dbName, createdDB: createdDB,
+		})
 	}
 
 	connectionString := fmt.Sprintf(
@@ -411,8 +416,10 @@ func runAttachCluster(ctx context.Context, leaderIP string, params AttachParams,
 	err = appsecrets.Update(ctx, flapsClient, appName, s, nil)
 	var saveErr *appsecrets.VersionSaveError
 	if err != nil && !errors.As(err, &saveErr) {
+		// The secret can be set despite the error, after a timeout or Ctrl+C.
+		// It didn't exist before, so unsetting it is safe either way.
 		return rollbackAttach(ctx, pgclient, flapsClient, err, attachRollback{
-			appName: appName, varName: varName, dbUser: dbUser, dbName: dbName, createdDB: createdDB,
+			appName: appName, varName: varName, dbUser: dbUser, dbName: dbName, createdDB: createdDB, unsetSecret: true,
 		})
 	}
 
@@ -424,13 +431,18 @@ func runAttachCluster(ctx context.Context, leaderIP string, params AttachParams,
 
 	// Create attachment
 	if _, err := client.AttachPostgresCluster(ctx, input); err != nil {
-		return rollbackAttach(ctx, pgclient, flapsClient, fmt.Errorf("failed registering attachment: %w", err), attachRollback{
-			appName: appName, varName: varName, dbUser: dbUser, dbName: dbName, createdDB: createdDB, unsetSecret: true,
-		})
+		// After a timeout or Ctrl+C the attachment can be registered despite
+		// the error. Rolling back would then leave the broken attachment
+		// #5606 is about, so keep everything if it was registered.
+		if !attachmentRegistered(ctx, client, appName, pgAppName, dbUser) {
+			return rollbackAttach(ctx, pgclient, flapsClient, fmt.Errorf("failed registering attachment: %w", err), attachRollback{
+				appName: appName, varName: varName, dbUser: dbUser, dbName: dbName, createdDB: createdDB, unsetSecret: true,
+			})
+		}
 	}
 
 	if saveErr != nil {
-		fmt.Fprintf(io.ErrOut, "Warning: the secret was set, but saving its version locally failed: %v\n", saveErr)
+		fmt.Fprintf(io.ErrOut, "Warning: the secret was set, but saving its version locally failed, so the next deploy may not see it; run `fly secrets sync -a %s` to fix that: %v\n", appName, saveErr)
 	}
 
 	fmt.Fprintf(io.Out, "\nPostgres cluster %s is now attached to %s\n", input.PostgresClusterAppID, input.AppID)
@@ -445,7 +457,7 @@ type attachRollback struct {
 	createdDB, unsetSecret           bool
 }
 
-// rollbackAttach undoes a failed attach after its user was created, so a retry
+// rollbackAttach undoes a failed attach from the user's creation on, so a retry
 // starts clean: without a registered attachment, `fly postgres detach` can't
 // find the user or secret to remove them. It returns cause, with the commands
 // to finish by hand anything it couldn't undo. The database is left in place,
@@ -464,8 +476,13 @@ func rollbackAttach(ctx context.Context, pgclient *flypg.Client, flapsClient fla
 			}
 		}
 	}
-	if err := pgclient.DeleteUser(ctx, r.dbUser); err != nil {
-		leftovers = append(leftovers, fmt.Sprintf("database user %q (drop it with `DROP ROLE %s;` in `fly postgres connect`)", r.dbUser, r.dbUser))
+	// Check first, since the user may never have been created. If the check
+	// fails, try deleting anyway.
+	if exists, err := pgclient.UserExists(ctx, r.dbUser); err != nil || exists {
+		if err := pgclient.DeleteUser(ctx, r.dbUser); err != nil {
+			role := `"` + strings.ReplaceAll(r.dbUser, `"`, `""`) + `"`
+			leftovers = append(leftovers, fmt.Sprintf("database user %q (drop it with `DROP ROLE %s;` in `fly postgres connect`)", r.dbUser, role))
+		}
 	}
 
 	if len(leftovers) > 0 {
@@ -473,6 +490,24 @@ func rollbackAttach(ctx context.Context, pgclient *flypg.Client, flapsClient fla
 	}
 
 	return withDatabaseLeftNote(cause, r.createdDB, r.dbName)
+}
+
+// attachmentRegistered reports whether appName has an attachment to pgAppName
+// for dbUser. (Not matched on varName: the API stores it uppercased.) It runs even after Ctrl+C, and reports false when it
+// can't tell: a broken attachment can still be detached, but a user and secret
+// left without one can't.
+func attachmentRegistered(ctx context.Context, client flyutil.Client, appName, pgAppName, dbUser string) bool {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer cancel()
+
+	attachments, err := client.ListPostgresClusterAttachments(ctx, appName, pgAppName)
+	if err != nil {
+		return false
+	}
+
+	return slices.ContainsFunc(attachments, func(a *fly.PostgresClusterAttachment) bool {
+		return a.DatabaseUser == dbUser
+	})
 }
 
 // withDatabaseLeftNote says that a database this attach created was kept, and
