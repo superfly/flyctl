@@ -220,6 +220,7 @@ func TestRunMachineKill(t *testing.T) {
 			if id == "fails" {
 				return errors.New("host unreachable")
 			}
+
 			return nil
 		},
 	}
@@ -257,6 +258,7 @@ func TestRunMachineCordonAndUncordon(t *testing.T) {
 				if id == "bad" {
 					return errors.New("cordon failed")
 				}
+
 				return nil
 			}
 			f.CordonFunc = record
@@ -286,6 +288,7 @@ func TestRunLeaseView(t *testing.T) {
 			case "broken":
 				return nil, errors.New("connection refused")
 			}
+
 			return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: "n-" + id, Owner: "me@example.com", ExpiresAt: 0}}, nil
 		},
 	}
@@ -410,6 +413,7 @@ func TestRunEgressIPs(t *testing.T) {
 		ctx = appconfig.WithName(ctx, testApp)
 		ctx = flyutil.NewContextWithClient(ctx, apiClient)
 		err := run(ctx)
+
 		return out.String(), err
 	}
 

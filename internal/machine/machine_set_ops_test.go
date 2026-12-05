@@ -26,6 +26,7 @@ func newTestMachineSet(client *mock.FlapsClient, ids ...string) *machineSet {
 	for _, m := range ms.machines {
 		m.(*leasableMachine).retryDelay = func(time.Duration) time.Duration { return time.Millisecond }
 	}
+
 	return ms
 }
 

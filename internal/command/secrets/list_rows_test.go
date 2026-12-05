@@ -46,6 +46,7 @@ func listClients(secrets []fly.AppSecret, machines []*fly.Machine, releases []ui
 			return releases, nil
 		},
 	}
+
 	return flaps, ui
 }
 

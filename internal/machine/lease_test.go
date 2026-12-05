@@ -39,6 +39,7 @@ func (r *releaseRecorder) release(_ context.Context, _ string, id, nonce string)
 		r.released = map[string]string{}
 	}
 	r.released[id] = nonce
+
 	return nil
 }
 

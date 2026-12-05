@@ -133,6 +133,7 @@ func TestLeasableMachineStart(t *testing.T) {
 				if calls == 1 {
 					return &fly.MachineStartResponse{}, nil
 				}
+
 				return nil, boom
 			},
 		}

@@ -50,7 +50,8 @@ name, a digest of its value and the deployment status across machines. The
 actual value of the secret is only available to the application.
 
 With --json, each secret also includes created_at and updated_at when the
-API returns them. Apps with more than 100 machines get no status.
+API returns them. Status is left out when the app has more than 100
+machines or when its machines or releases can't be fetched.
 
 Secrets that need deployment are prefixed with an indicator:
   *  Staged secret (not deployed to any machines)
@@ -60,7 +61,7 @@ Deployment status:
   Deployed     - Secret is deployed to all machines (secret updated_at <= machine release created_at)
   Staged       - Secret is staged but not deployed to any machines
   Partial      - Secret is deployed to some but not all machines (rolling deployment in progress)
-  Unknown      - Status cannot be determined (missing timestamps, too many machines, or API error)`
+  Unknown      - Status cannot be determined (the secret has no updated_at timestamp)`
 		short = `List application secret names, digests and deployment status`
 		usage = "list [flags]"
 	)
