@@ -213,14 +213,11 @@ func TestMobyHijackUsesCurrentTokenAndConfiguredDialer(t *testing.T) {
 			return (&tls.Dialer{Config: &tls.Config{InsecureSkipVerify: true}}).DialContext(ctx, network, serverURL.Host) //nolint:gosec // local test server
 		},
 	}}
-	moby, err := mobyclient.New(
-		mobyclient.WithHost("tcp://builder.example:2375"),
-		mobyclient.WithHTTPHeaders(map[string]string{
-			"Authorization": "Basic " + basicAuth(appName, current.Docker()),
-		}),
-		mobyclient.WithHTTPClient(httpClient),
-		mobyclient.WithHTTPRequestHook(refreshingBasicAuthHook("builder.example", appName, current.Docker)),
-	)
+	ctx := config.NewContext(t.Context(), &config.Config{Tokens: current})
+	opts, err := buildWireguardlessMobyOpts(ctx, "tcp://builder.example:2375", appName)
+	require.NoError(t, err)
+	opts = append(opts, mobyclient.WithHTTPClient(httpClient))
+	moby, err := mobyclient.New(opts...)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = moby.Close() })
 
