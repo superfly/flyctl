@@ -156,7 +156,7 @@ func TestLongBuildUsesCurrentTokenForPostBuildImageInspect(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = docker.Close() })
 
-	build, err := docker.DialHijack(t.Context(), "/grpc", "h2c", nil)
+	build, err := dialDockerBuildkit(t.Context(), docker, appName, current.Docker)
 	require.NoError(t, err)
 	t.Cleanup(func() { build.Close() })
 	serverBuildConn := <-buildConn
@@ -164,6 +164,11 @@ func TestLongBuildUsesCurrentTokenForPostBuildImageInspect(t *testing.T) {
 
 	current.Replace(tokens.Parse("new-token"))
 	expected = "new-token"
+	reconnectedBuild, err := dialDockerBuildkit(t.Context(), docker, appName, current.Docker)
+	require.NoError(t, err)
+	t.Cleanup(func() { reconnectedBuild.Close() })
+	reconnectedServerBuild := <-buildConn
+	t.Cleanup(func() { reconnectedServerBuild.Close() })
 	_, _, err = docker.ImageInspectWithRaw(t.Context(), "sha256:built-image")
 	require.NoError(t, err)
 }
