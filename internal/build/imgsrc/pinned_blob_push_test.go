@@ -1,8 +1,11 @@
 package imgsrc
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -24,12 +27,13 @@ import (
 )
 
 type recoveryFixture struct {
-	ref                        name.Tag
-	docker                     *dockerclient.Client
-	built, prior               v1.Hash
-	pushes                     []string
-	failures                   int
-	wrongPush, oldStore, retag bool
+	ref                         name.Tag
+	docker                      *dockerclient.Client
+	built, prior                v1.Hash
+	pushes                      []string
+	failures, streamEOFFailures int
+	cancel                      context.CancelFunc
+	wrongPush, oldStore, retag  bool
 }
 
 func newRecoveryFixture(t *testing.T, label string) *recoveryFixture {
@@ -91,6 +95,25 @@ func newRecoveryFixture(t *testing.T, label string) *recoveryFixture {
 		case r.Method == "POST" && path == ref.Context().Name()+"/push":
 			tag := r.URL.Query().Get("tag")
 			f.pushes = append(f.pushes, tag)
+			if len(f.pushes) <= f.streamEOFFailures {
+				if err := remote.Write(ref.Context().Tag(tag), built); err != nil {
+					t.Error(err)
+					return
+				}
+				if f.retag {
+					if err := remote.Write(ref.Context().Tag(tag), prior); err != nil {
+						t.Error(err)
+						return
+					}
+				}
+				if f.cancel != nil {
+					f.cancel()
+				}
+				w.Header().Set("Content-Length", "100")
+				fmt.Fprint(w, `{"status":"Pushed"}`)
+
+				return
+			}
 			if len(f.pushes) <= f.failures {
 				message := fmt.Sprintf("unexpected status from HEAD request to https://%s/v2/demo/blobs/%s: 502 Bad Gateway", host, f.built)
 				fmt.Fprintf(w, `{"errorDetail":{"message":%q},"error":%q}`, message, message)
@@ -213,5 +236,74 @@ func TestPushDeploymentImage(t *testing.T) {
 			}
 			f.checkRegistry(t, f.built)
 		})
+	}
+}
+
+func TestPushDeploymentImageRetriesTruncatedResponse(t *testing.T) {
+	generated := "deployment-" + ulid.Make().String()
+	for _, tc := range []struct {
+		name, label, custom string
+		failures            int
+		retag, wantErr      bool
+		wantPushes          int
+	}{
+		{"generated tag", generated, "", 1, false, false, 2},
+		{"persistent EOF", generated, "", 2, false, true, 2},
+		{"mutable tag", "latest", "", 1, false, true, 1},
+		{"custom label", "custom", "custom", 1, true, false, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRecoveryFixture(t, tc.label)
+			f.streamEOFFailures, f.retag = tc.failures, tc.retag
+			ios, _, _, _ := iostreams.Test()
+			ctx := config.NewContext(t.Context(), &config.Config{Tokens: tokens.Parse("")})
+
+			di, pushed, err := pushDeploymentImage(ctx, f.docker, ios, ImageOptions{Tag: f.ref.Name(), ImageLabel: tc.custom}, f.built.String())
+			if tc.wantErr {
+				if err == nil || !strings.Contains(err.Error(), "unexpected EOF") {
+					t.Fatalf("error = %v", err)
+				}
+			} else {
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantTag := f.ref.Name()
+				if tc.custom != "" {
+					wantTag += "@" + f.built.String()
+				}
+				if pushed.String() != f.built.String() || di.Tag != wantTag {
+					t.Fatalf("release image = %#v, pushed = %s", di, pushed)
+				}
+				f.checkRegistry(t, f.built)
+			}
+			if len(f.pushes) != tc.wantPushes {
+				t.Fatalf("pushes = %v", f.pushes)
+			}
+		})
+	}
+}
+
+func TestRegistryPushResponseClosed(t *testing.T) {
+	if !registryPushResponseClosed(io.EOF) || !registryPushResponseClosed(io.ErrUnexpectedEOF) {
+		t.Fatal("typed response closure was not retryable")
+	}
+	if registryPushResponseClosed(errors.New("unexpected EOF")) {
+		t.Fatal("matched response closure by error text")
+	}
+}
+
+func TestPushDeploymentImageDoesNotRetryAfterCancellation(t *testing.T) {
+	f := newRecoveryFixture(t, "deployment-"+ulid.Make().String())
+	f.streamEOFFailures = 1
+	ios, _, _, _ := iostreams.Test()
+	ctx, cancel := context.WithCancel(config.NewContext(t.Context(), &config.Config{Tokens: tokens.Parse("")}))
+	f.cancel = cancel
+
+	_, _, err := pushDeploymentImage(ctx, f.docker, ios, ImageOptions{Tag: f.ref.Name()}, f.built.String())
+	if err == nil {
+		t.Fatal("canceled push reported success")
+	}
+	if len(f.pushes) != 1 {
+		t.Fatalf("pushes = %v", f.pushes)
 	}
 }
