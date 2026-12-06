@@ -263,7 +263,7 @@ func (*dockerfileBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 
 	build.SetBuilderMetaPart2(buildkitEnabled, serverInfo.ServerVersion, fmt.Sprintf("%s/%s/%s", serverInfo.OSType, serverInfo.Architecture, serverInfo.OSVersion))
 	if buildkitEnabled {
-		imageID, err = runBuildKitBuild(ctx, docker, opts, dockerfile, buildArgs)
+		imageID, err = runBuildKitBuild(ctx, docker, opts, dockerfile, buildArgs, dockerFactory.IsRemote() && !dockerFactory.usedWireguard)
 		if err != nil {
 			if dockerFactory.IsRemote() {
 				metrics.SendNoData(ctx, "remote_builder_failure")
@@ -474,7 +474,7 @@ func solveOptFromImageOptions(opts ImageOptions, dockerfilePath string, buildArg
 	}, nil
 }
 
-func runBuildKitBuild(ctx context.Context, docker *dockerclient.Client, opts ImageOptions, dockerfilePath string, buildArgs map[string]*string) (string, error) {
+func runBuildKitBuild(ctx context.Context, docker *dockerclient.Client, opts ImageOptions, dockerfilePath string, buildArgs map[string]*string, refreshBuilderAuth bool) (string, error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "build_image",
 		trace.WithAttributes(opts.ToSpanAttributes()...),
 		trace.WithAttributes(attribute.String("type", "buildkit")),
@@ -482,8 +482,12 @@ func runBuildKitBuild(ctx context.Context, docker *dockerclient.Client, opts Ima
 	defer span.End()
 
 	// Connect to Docker Engine's embedded Buildkit.
+	var builderPassword func() string
+	if refreshBuilderAuth {
+		builderPassword = config.Tokens(ctx).Docker
+	}
 	dialer := func(ctx context.Context, _ string) (net.Conn, error) {
-		return dialDockerBuildkit(ctx, docker)
+		return dialDockerBuildkit(ctx, docker, opts.AppName, builderPassword)
 	}
 	bc, err := client.New(ctx, "", client.WithContextDialer(dialer))
 	if err != nil {

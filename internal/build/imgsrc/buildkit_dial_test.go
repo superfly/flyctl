@@ -48,6 +48,7 @@ func TestDialDockerBuildkit(t *testing.T) {
 					}
 					assert.Equal(t, "/grpc", req.URL.Path)
 					assert.Equal(t, "h2c", req.Header.Get("Upgrade"))
+					assert.Empty(t, req.Header.Get("Authorization"))
 					fmt.Fprintf(server, "HTTP/1.1 %d %s\r\nConnection: Upgrade\r\nUpgrade: h2c\r\nContent-Length: 5\r\n\r\nproof", tc.status, http.StatusText(tc.status))
 				}()
 
@@ -55,7 +56,7 @@ func TestDialDockerBuildkit(t *testing.T) {
 			}))
 			require.NoError(t, err)
 			defer docker.Close()
-			conn, err := dialDockerBuildkit(ctx, docker)
+			conn, err := dialDockerBuildkit(ctx, docker, "", nil)
 			switch tc.status {
 			case 0:
 				require.Nil(t, conn)
