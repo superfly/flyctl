@@ -154,7 +154,7 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 	if recoveredStart == nil {
 		err = startReleaseCommandMachine(ctx, func(ctx context.Context) error {
 			return md.checkReleaseCommandStart(ctx, releaseCmdMachine.Machine(), releaseCmdMachine.Start(fly.WithoutHTTPRetries(ctx)))
-		}, md.waitTimeout)
+		}, md.waitTimeout, true)
 	} else {
 		err = recoveredStart(ctx)
 	}
@@ -455,7 +455,7 @@ func (md *machineDeployment) startRecoveredReleaseCommandMachine(ctx context.Con
 		}
 
 		return nil
-	}, md.waitTimeout)
+	}, md.waitTimeout, false)
 }
 
 func (md *machineDeployment) isUnstartedReleaseCommandMachine(candidate, fresh *fly.Machine, attempt string) bool {
@@ -535,9 +535,9 @@ func (md *machineDeployment) inferReleaseCommandGuest() *fly.MachineGuest {
 	return helpers.Clone(desiredGuest)
 }
 
-// A skip-launch build can report stopped before its final writes finish. flyd
-// waits briefly, then explicitly refuses Start so the caller can retry safely.
-func startReleaseCommandMachine(ctx context.Context, start func(context.Context) error, timeout time.Duration) error {
+// Retry only Start responses that prove the request did not launch the guest.
+// flyd uses these while a build finishes or after a failed migration attempt.
+func startReleaseCommandMachine(ctx context.Context, start func(context.Context) error, timeout time.Duration, retryMigrationFailure bool) error {
 	// Match Machine.WaitForState: zero uses a bounded two-minute fallback.
 	if timeout == 0 {
 		timeout = 2 * time.Minute
@@ -545,13 +545,16 @@ func startReleaseCommandMachine(ctx context.Context, start func(context.Context)
 	retryCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	var lastRefusal error
+	var (
+		lastRefusal             error
+		retriedMigrationFailure bool
+	)
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if lastRefusal != nil && retryCtx.Err() != nil {
-			return fmt.Errorf("machine build still not ready after %s (--wait-timeout): %w", timeout, lastRefusal)
+			return fmt.Errorf("machine still unavailable after %s (--wait-timeout): %w", timeout, lastRefusal)
 		}
 		// Bound further attempts, not an accepted Start. The caller still owns cancellation.
 		err := start(ctx)
@@ -561,7 +564,11 @@ func startReleaseCommandMachine(ctx context.Context, start func(context.Context)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if !isReleaseCommandBuildNotReady(err) {
+		switch {
+		case isReleaseCommandBuildNotReady(err):
+		case retryMigrationFailure && isReleaseCommandStartMigrationFailed(err) && !retriedMigrationFailure:
+			retriedMigrationFailure = true
+		default:
 			return err
 		}
 		lastRefusal = err
@@ -577,8 +584,16 @@ func startReleaseCommandMachine(ctx context.Context, start func(context.Context)
 
 func isReleaseCommandBuildNotReady(err error) bool {
 	var flapsErr *flaps.FlapsError
-	return errors.As(err, &flapsErr) && flapsErr.ResponseStatusCode == http.StatusPreconditionFailed &&
+	return errors.As(err, &flapsErr) &&
+		flapsErr.ResponseStatusCode == http.StatusPreconditionFailed &&
 		flapsErr.Error() == "failed_precondition: machine build not ready, retry the start request"
+}
+
+func isReleaseCommandStartMigrationFailed(err error) bool {
+	var flapsErr *flaps.FlapsError
+	return errors.As(err, &flapsErr) &&
+		flapsErr.ResponseStatusCode == http.StatusConflict &&
+		flapsErr.Error() == "aborted: machine can't start at the moment"
 }
 
 func (md *machineDeployment) waitForReleaseCommandToFinish(ctx context.Context, releaseCmdMachine machine.LeasableMachine) error {

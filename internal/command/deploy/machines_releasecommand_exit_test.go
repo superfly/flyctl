@@ -62,7 +62,7 @@ func TestReleaseCommandStartTimeoutContinuesToSuccessfulExit(t *testing.T) {
 
 	err = startReleaseCommandMachine(ctx, func(ctx context.Context) error {
 		return md.checkReleaseCommandStart(ctx, m, lm.Start(fly.WithoutHTTPRetries(ctx)))
-	}, time.Second)
+	}, time.Second, true)
 	require.ErrorIs(t, err, errReleaseCommandStartTimedOut)
 	require.NoError(t, md.waitForReleaseCommandToFinish(ctx, lm))
 	event, err := lm.WaitForEventTypeAfterType(ctx, "exit", "start", time.Second, true)
