@@ -31,15 +31,18 @@ func TestRunReleaseCommandStartTimeout(t *testing.T) {
 		timedOut  = "deadline_exceeded: failed to wait for machine to be started"
 	)
 	for _, tc := range []struct {
-		name         string
-		recovered    bool
-		startStatus  int
-		startError   string
-		exit         string
-		wantErr      string
-		wantExitRead int
+		name          string
+		recovered     bool
+		startStatus   int
+		startError    string
+		startRefusals int
+		exit          string
+		wantErr       string
+		wantExitRead  int
+		wantStarts    int
 	}{
 		{name: "ordinary start", exit: `{"exit_code":0}`},
+		{name: "migration failure then start", startStatus: http.StatusConflict, startError: "aborted: machine can't start at the moment", startRefusals: 1, exit: `{"exit_code":0}`, wantStarts: 2},
 		{name: "timeout then exit 0", startError: timedOut, exit: `{"exit_code":0}`, wantExitRead: 1},
 		{name: "timeout then exit 7", startError: timedOut, exit: `{"exit_code":7}`, wantErr: "non-zero status of 7", wantExitRead: 1},
 		{name: "stopped before Start returns with exit 7", startStatus: http.StatusConflict, startError: "aborted: machine failed to start, currently stopped", exit: `{"exit_code":7}`, wantErr: "non-zero status of 7", wantExitRead: 1},
@@ -49,10 +52,10 @@ func TestRunReleaseCommandStartTimeout(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var (
-				mu               sync.Mutex
-				created          fly.Machine
-				starts, exitRead int
-				started          bool
+				mu                            sync.Mutex
+				created                       fly.Machine
+				starts, guestStarts, exitRead int
+				started                       bool
 			)
 			transport := releaseStartTransport(func(r *http.Request) (*http.Response, error) {
 				mu.Lock()
@@ -78,14 +81,21 @@ func TestRunReleaseCommandStartTimeout(t *testing.T) {
 					body = fmt.Sprintf(`{"status":"success","data":{"nonce":"lease","version":%q,"expires_at":%d}}`, version, time.Now().Add(2*time.Minute).Unix())
 				case "POST " + machines + "/" + machineID + "/start":
 					starts++
-					started = true
 					body = `{"status":"success","previous_state":"stopped"}`
-					if tc.startError != "" {
+					if tc.startError != "" && (tc.startRefusals == 0 || starts <= tc.startRefusals) {
+						// A timeout can hide an accepted Start. Explicit refusals do not.
+						started = tc.startRefusals == 0
+						if started {
+							guestStarts++
+						}
 						status = tc.startStatus
 						if status == 0 {
 							status = http.StatusRequestTimeout
 						}
 						body = fmt.Sprintf(`{"error":%q}`, tc.startError)
+					} else {
+						started = true
+						guestStarts++
 					}
 				case "GET " + machines + "/" + machineID + "/wait":
 				case "GET " + machines + "/" + machineID:
@@ -139,7 +149,12 @@ func TestRunReleaseCommandStartTimeout(t *testing.T) {
 			} else {
 				require.ErrorContains(t, err, tc.wantErr)
 			}
-			require.Equal(t, 1, starts)
+			wantStarts := tc.wantStarts
+			if wantStarts == 0 {
+				wantStarts = 1
+			}
+			require.Equal(t, wantStarts, starts)
+			require.Equal(t, 1, guestStarts)
 			require.Equal(t, tc.wantExitRead, exitRead)
 		})
 	}

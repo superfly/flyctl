@@ -34,6 +34,8 @@ func TestStartReleaseCommandMachine(t *testing.T) {
 	}{
 		{name: "already ready", status: 412, message: notReady, wantCalls: 1},
 		{name: "delayed build", status: 412, message: notReady, refusals: 3, wantCalls: 4},
+		{name: "failed migration then success", status: 409, message: "aborted: machine can't start at the moment", refusals: 1, wantCalls: 2},
+		{name: "repeated failed migration", status: 409, message: "aborted: machine can't start at the moment", refusals: 2, wantCalls: 2, wantError: true},
 		{name: "unrelated precondition", status: 412, message: "failed_precondition: machine still active, refusing to start", refusals: 1, wantCalls: 1, wantError: true},
 		{name: "lease conflict", status: 409, message: "lease currently held", refusals: 1, wantCalls: 1, wantError: true},
 		{name: "destroyed", status: 404, message: "machine not found", refusals: 1, wantCalls: 1, wantError: true},
@@ -93,7 +95,7 @@ func TestStartReleaseCommandMachineContext(t *testing.T) {
 						require.Equal(t, 1, calls)
 					}
 				} else {
-					require.ErrorContains(t, err, "machine build still not ready after 2.5s (--wait-timeout)")
+					require.ErrorContains(t, err, "machine still unavailable after 2.5s (--wait-timeout)")
 					require.False(t, errors.Is(err, context.DeadlineExceeded))
 					require.Equal(t, 3, calls)
 				}
@@ -137,7 +139,7 @@ func TestStartReleaseCommandMachineZeroTimeout(t *testing.T) {
 					require.NoError(t, err)
 					require.Equal(t, readyAfter+1, calls)
 				} else {
-					require.ErrorContains(t, err, "machine build still not ready after 2m0s (--wait-timeout)")
+					require.ErrorContains(t, err, "machine still unavailable after 2m0s (--wait-timeout)")
 					require.Equal(t, 2*time.Minute, time.Since(began))
 					require.Greater(t, calls, 1, "zero timeout must allow retries before the fallback expires")
 				}

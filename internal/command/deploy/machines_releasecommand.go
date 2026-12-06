@@ -440,7 +440,7 @@ func (md *machineDeployment) startRecoveredReleaseCommandMachine(ctx context.Con
 			return err
 		}
 		resp, err := md.flapsClient.Start(fly.WithoutHTTPRetries(ctx), appName, candidate.ID, nonce)
-		releaseLease = err == nil || isReleaseCommandBuildNotReady(err)
+		releaseLease = err == nil || isReleaseCommandBuildNotReady(err) || isReleaseCommandStartMigrationFailed(err)
 		if err != nil {
 			err = md.checkReleaseCommandStart(ctx, candidate, err)
 			var verifiedExit *verifiedReleaseExitError
@@ -535,8 +535,8 @@ func (md *machineDeployment) inferReleaseCommandGuest() *fly.MachineGuest {
 	return helpers.Clone(desiredGuest)
 }
 
-// A skip-launch build can report stopped before its final writes finish. flyd
-// waits briefly, then explicitly refuses Start so the caller can retry safely.
+// Retry only Start responses that prove the request did not launch the guest.
+// flyd uses these while a build finishes or after a failed migration attempt.
 func startReleaseCommandMachine(ctx context.Context, start func(context.Context) error, timeout time.Duration) error {
 	// Match Machine.WaitForState: zero uses a bounded two-minute fallback.
 	if timeout == 0 {
@@ -545,13 +545,16 @@ func startReleaseCommandMachine(ctx context.Context, start func(context.Context)
 	retryCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	var lastRefusal error
+	var (
+		lastRefusal             error
+		retriedMigrationFailure bool
+	)
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		if lastRefusal != nil && retryCtx.Err() != nil {
-			return fmt.Errorf("machine build still not ready after %s (--wait-timeout): %w", timeout, lastRefusal)
+			return fmt.Errorf("machine still unavailable after %s (--wait-timeout): %w", timeout, lastRefusal)
 		}
 		// Bound further attempts, not an accepted Start. The caller still owns cancellation.
 		err := start(ctx)
@@ -561,7 +564,11 @@ func startReleaseCommandMachine(ctx context.Context, start func(context.Context)
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		if !isReleaseCommandBuildNotReady(err) {
+		switch {
+		case isReleaseCommandBuildNotReady(err):
+		case isReleaseCommandStartMigrationFailed(err) && !retriedMigrationFailure:
+			retriedMigrationFailure = true
+		default:
 			return err
 		}
 		lastRefusal = err
@@ -577,8 +584,16 @@ func startReleaseCommandMachine(ctx context.Context, start func(context.Context)
 
 func isReleaseCommandBuildNotReady(err error) bool {
 	var flapsErr *flaps.FlapsError
-	return errors.As(err, &flapsErr) && flapsErr.ResponseStatusCode == http.StatusPreconditionFailed &&
+	return errors.As(err, &flapsErr) &&
+		flapsErr.ResponseStatusCode == http.StatusPreconditionFailed &&
 		flapsErr.Error() == "failed_precondition: machine build not ready, retry the start request"
+}
+
+func isReleaseCommandStartMigrationFailed(err error) bool {
+	var flapsErr *flaps.FlapsError
+	return errors.As(err, &flapsErr) &&
+		flapsErr.ResponseStatusCode == http.StatusConflict &&
+		flapsErr.Error() == "aborted: machine can't start at the moment"
 }
 
 func (md *machineDeployment) waitForReleaseCommandToFinish(ctx context.Context, releaseCmdMachine machine.LeasableMachine) error {
