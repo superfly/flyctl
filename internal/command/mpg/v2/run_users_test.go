@@ -10,6 +10,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
@@ -728,4 +730,73 @@ func TestRunUsersCreateIsNotRetried(t *testing.T) {
 
 	require.Error(t, RunUsersCreate(ctx, "mpg-123"))
 	require.Equal(t, 1, hits)
+}
+
+func TestRunUsersCreateWakingCluster(t *testing.T) {
+	const waking = `{"error":"The cluster is waking up. Please retry shortly."}`
+	const unavailable = `{"error":"upstream unavailable"}`
+	const listHint = "fly mpg users list mpg-123"
+	for _, tc := range []struct {
+		name     string
+		status   int
+		bodies   []string
+		timeout  time.Duration
+		wantAt   []time.Duration
+		wantErr  string
+		wantHint bool
+	}{
+		{name: "recovers", status: 503, bodies: []string{waking}, wantAt: []time.Duration{0, 2 * time.Second}},
+		{name: "attempt limit", status: 503, bodies: []string{waking, waking, waking}, wantAt: []time.Duration{0, 2 * time.Second, 4 * time.Second}, wantErr: "The cluster is waking up."},
+		{name: "ambiguous 503", status: 503, bodies: []string{unavailable}, wantAt: []time.Duration{0}, wantErr: "upstream unavailable", wantHint: true},
+		{name: "waking text outside error field", status: 503, bodies: []string{`{"message":"The cluster is waking up. Please retry shortly."}`}, wantAt: []time.Duration{0}, wantErr: "The cluster is waking up.", wantHint: true},
+		{name: "ambiguous 502", status: 502, bodies: []string{waking}, wantAt: []time.Duration{0}, wantErr: "status 502", wantHint: true},
+		{name: "ambiguous after waking", status: 503, bodies: []string{waking, unavailable}, wantAt: []time.Duration{0, 2 * time.Second}, wantErr: "upstream unavailable", wantHint: true},
+		{name: "deadline during wait", status: 503, bodies: []string{waking}, timeout: time.Second, wantAt: []time.Duration{0}, wantErr: "context deadline exceeded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, stdout, _ := usersTestContext(t, false)
+				if tc.timeout != 0 {
+					var cancel context.CancelFunc
+					ctx, cancel = context.WithTimeout(ctx, tc.timeout)
+					defer cancel()
+				}
+				require.NoError(t, flag.SetString(ctx, "username", "new_user"))
+				require.NoError(t, flag.SetString(ctx, "role", "writer"))
+
+				var calls []time.Duration
+				start := time.Now()
+				ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{CreateManagedPostgresUserFunc: func(_ context.Context, id string, req flaps.CreateManagedPostgresUserRequest) (flaps.ManagedPostgresUser, error) {
+					require.Equal(t, "mpg-123", id)
+					require.Equal(t, flaps.CreateManagedPostgresUserRequest{Username: "new_user", Role: "writer"}, req)
+					call := len(calls)
+					calls = append(calls, time.Since(start))
+					if call >= len(tc.bodies) {
+						return flaps.ManagedPostgresUser{Username: req.Username, Role: flaps.ManagedPostgresUserRole(req.Role)}, nil
+					}
+
+					return flaps.ManagedPostgresUser{}, fmt.Errorf("create user: %w", &flaps.FlapsError{
+						ResponseStatusCode: tc.status,
+						ResponseBody:       []byte(tc.bodies[call]),
+						FlyRequestId:       fmt.Sprintf("req-%d", call+1),
+					})
+				}})
+
+				err := RunUsersCreate(ctx, "mpg-123")
+				if tc.wantErr == "" {
+					require.NoError(t, err)
+					require.Contains(t, stdout.String(), "User created successfully!")
+				} else {
+					require.ErrorContains(t, err, tc.wantErr)
+					require.Equal(t, tc.wantHint, strings.Contains(err.Error(), listHint))
+					if tc.timeout == 0 {
+						require.Equal(t, fmt.Sprintf("req-%d", len(tc.wantAt)), flaps.GetErrorRequestID(err))
+					} else {
+						require.ErrorIs(t, err, context.DeadlineExceeded)
+					}
+				}
+				require.Equal(t, tc.wantAt, calls)
+			})
+		})
+	}
 }

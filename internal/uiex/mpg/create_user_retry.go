@@ -1,0 +1,90 @@
+package mpg
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"strconv"
+	"time"
+
+	fly "github.com/superfly/fly-go"
+)
+
+const (
+	clusterWakingMessage     = "The cluster is waking up. Please retry shortly."
+	defaultCreateUserDelay   = 2 * time.Second
+	maxCreateUserAttempts    = 3
+	maxCreateUserRetryWindow = 30 * time.Second
+)
+
+type clusterWakingError struct {
+	*createUserErr
+	retryAfter string
+}
+
+// V2CreateUserError classifies a response from the v2 fallback endpoint.
+func V2CreateUserError(clusterID string, status int, body []byte, retryAfter string) error {
+	return v2CreateUserError(clusterID, status, body, retryAfter, nil)
+}
+
+func v2CreateUserError(clusterID string, status int, body []byte, retryAfter string, cause error) error {
+	// The v2 API uses this response when the cluster is waking up or pg-admin
+	// is unreachable. In either case pg-admin never received the request.
+	var payload struct {
+		Error string `json:"error"`
+	}
+	waking := status == http.StatusServiceUnavailable &&
+		json.Unmarshal(body, &payload) == nil && payload.Error == clusterWakingMessage
+	err := &createUserErr{
+		msg: createUserErrorMessage(clusterID, status, body, userMayExist(status) && !waking),
+		err: cause,
+	}
+	if waking {
+		return &clusterWakingError{createUserErr: err, retryAfter: retryAfter}
+	}
+
+	return err
+}
+
+// RetryCreateV2User retries only the API's explicit waking-up response.
+// Each attempt disables the shared HTTP client's automatic retries because
+// an ambiguous response may mean that the user has already been created.
+func RetryCreateV2User[T any](ctx context.Context, create func(context.Context) (T, error)) (T, error) {
+	ctx = fly.WithoutHTTPRetries(ctx)
+	retryUntil := time.Now().Add(maxCreateUserRetryWindow)
+	for attempt := 1; ; attempt++ {
+		result, err := create(ctx)
+		var waking *clusterWakingError
+		if attempt == maxCreateUserAttempts || !errors.As(err, &waking) {
+			return result, err
+		}
+
+		delay := defaultCreateUserDelay
+		if waking.retryAfter != "" {
+			// The endpoint sends delta-seconds. If they exceed the retry
+			// budget, return the API error instead of retrying early.
+			seconds, parseErr := strconv.ParseUint(waking.retryAfter, 10, 64)
+			if parseErr != nil || seconds > uint64(maxCreateUserRetryWindow/time.Second) {
+				return result, err
+			}
+			delay = time.Duration(seconds) * time.Second
+		}
+		if delay > time.Until(retryUntil) {
+			return result, err
+		}
+
+		timer := time.NewTimer(delay)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			timer.Stop()
+		}
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return result, ctxErr
+		}
+		if time.Now().After(retryUntil) {
+			return result, err
+		}
+	}
+}

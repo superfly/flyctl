@@ -6,8 +6,13 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/uiex"
@@ -228,5 +233,106 @@ func TestCreateUserWithRole_NotRetried(t *testing.T) {
 	}
 	if hits != 1 {
 		t.Errorf("server got %d requests, want 1", hits)
+	}
+}
+
+func TestCreateUserWithRole_WakingCluster(t *testing.T) {
+	const waking = `{"error":"The cluster is waking up. Please retry shortly."}`
+	const listHint = "fly mpg users list c-1"
+	for _, tc := range []struct {
+		name       string
+		status     int
+		body       string
+		retryAfter string
+		recovers   bool
+		wantHits   int32
+		wantHint   bool
+	}{
+		{name: "recovers", status: 503, body: waking, retryAfter: "0", recovers: true, wantHits: 2},
+		{name: "attempt limit", status: 503, body: waking, retryAfter: "0", wantHits: 3},
+		{name: "retry after exceeds budget", status: 503, body: waking, retryAfter: "31", wantHits: 1},
+		{name: "ambiguous 503 with retry after", status: 503, body: `{"error":"upstream unavailable"}`, retryAfter: "0", wantHits: 1, wantHint: true},
+		{name: "ambiguous 502 with waking body", status: 502, body: waking, retryAfter: "0", wantHits: 1, wantHint: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var hits atomic.Int32
+			input := CreateUserWithRoleInput{Username: "alice", Role: "writer"}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, http.MethodPost, r.Method)
+				assert.Equal(t, "/api/v1/postgresv2/c-1/users", r.URL.Path)
+				var requested CreateUserWithRoleInput
+				assert.NoError(t, json.NewDecoder(r.Body).Decode(&requested))
+				assert.Equal(t, input, requested)
+
+				if hits.Add(1) > 1 && tc.recovers {
+					w.WriteHeader(http.StatusCreated)
+					w.Write([]byte(`{"data":{"username":"alice"}}`))
+
+					return
+				}
+
+				w.Header().Set("Retry-After", tc.retryAfter)
+				w.WriteHeader(tc.status)
+				w.Write([]byte(tc.body))
+			}))
+			defer server.Close()
+
+			client, ctx, err := setupTestClient(server)
+			require.NoError(t, err)
+			res, err := client.CreateUserWithRole(ctx, "c-1", input)
+			if tc.recovers {
+				require.NoError(t, err)
+				require.Equal(t, User{Name: "alice", Role: "writer"}, res.Data)
+			} else if tc.wantHint {
+				require.ErrorContains(t, err, listHint)
+			} else {
+				require.ErrorContains(t, err, "The cluster is waking up.")
+				require.NotContains(t, err.Error(), listHint)
+			}
+			require.Equal(t, tc.wantHits, hits.Load())
+		})
+	}
+}
+
+type createUserTransport func(*http.Request) (*http.Response, error)
+
+func (f createUserTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestCreateUserWithRole_RetryAfter(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		retryAfter string
+		wantAt     []time.Duration
+	}{
+		{name: "waits for the server delay", retryAfter: "7", wantAt: []time.Duration{0, 7 * time.Second, 14 * time.Second}},
+		{name: "cumulative wait is bounded", retryAfter: "20", wantAt: []time.Duration{0, 20 * time.Second}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := config.NewContext(t.Context(), &config.Config{Tokens: &tokens.Tokens{}})
+				client, err := NewClientWithOptions(ctx, uiex.NewClientOpts{BaseURL: &url.URL{Scheme: "http", Host: "mpg.test"}})
+				require.NoError(t, err)
+
+				var calls []time.Duration
+				start := time.Now()
+				client.HTTPClient().Transport = createUserTransport(func(r *http.Request) (*http.Response, error) {
+					defer r.Body.Close()
+					calls = append(calls, time.Since(start))
+					w := httptest.NewRecorder()
+					w.Header().Set("Retry-After", tc.retryAfter)
+					w.WriteHeader(http.StatusServiceUnavailable)
+					w.WriteString(`{"error":"The cluster is waking up. Please retry shortly."}`)
+
+					return w.Result(), nil
+				})
+
+				_, err = client.CreateUserWithRole(ctx, "c-1", CreateUserWithRoleInput{Username: "alice", Role: "writer"})
+				require.ErrorContains(t, err, "The cluster is waking up.")
+				require.Equal(t, tc.wantAt, calls)
+				require.NotContains(t, err.Error(), "fly mpg users list")
+			})
+		})
 	}
 }
