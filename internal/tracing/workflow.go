@@ -20,6 +20,11 @@ func RunWorkflow(ctx context.Context, name, app string, run func(context.Context
 		return run(ctx)
 	}
 	ctx, span := CMDSpan(ctx, name)
+	if name == "cmd.apps.create" || name == "cmd.apps.destroy" {
+		// Give the archive the workflow marker before a lengthy API wait ends.
+		_, started := CMDSpan(ctx, "workflow.started", trace.WithAttributes(attribute.String("fly.workflow", name)))
+		started.End()
+	}
 	var once sync.Once
 	finish := func(err error) {
 		once.Do(func() {

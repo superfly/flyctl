@@ -75,7 +75,7 @@ func configureLaravel(sourceDir string, config *ScannerConfig) (*SourceInfo, err
 
 	s.BuildArgs = map[string]string{
 		"PHP_VERSION":  phpVersion,
-		"NODE_VERSION": "18",
+		"NODE_VERSION": "22",
 	}
 
 	// The Dockerfile comes from the dockerfile-laravel generator
@@ -166,7 +166,7 @@ func LaravelCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchPlan,
 		fmt.Printf("installing: %s\n", strings.Join(args, " "))
 		cmd := exec.Command(args[0], args[1:]...)
 
-		if err := runGenerator(cmd); err != nil {
+		if err := runGenerator(cmd, !srcInfo.NonInteractive); err != nil {
 			switch {
 			case dockerfileExists:
 				// The existing Dockerfile will do; the generator only adds to it.
@@ -195,7 +195,7 @@ func LaravelCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchPlan,
 		fmt.Printf("Running: %s\n", strings.Join(args, " "))
 		cmd := exec.Command(args[0], args[1:]...)
 
-		if err := runGenerator(cmd); err != nil {
+		if err := runGenerator(cmd, !srcInfo.NonInteractive); err != nil {
 			return fmt.Errorf("failed to generate Dockerfile: %w", err)
 		}
 	} else if !dockerfileExists {

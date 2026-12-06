@@ -2,8 +2,11 @@ package imgsrc
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -127,6 +130,71 @@ func TestStartHeartbeat(t *testing.T) {
 
 	_, err = resolver.StartHeartbeat(ctx)
 	assert.NoError(t, err)
+}
+
+func TestStartHeartbeatOverWireGuardlessTransport(t *testing.T) {
+	ctx := config.NewContext(t.Context(), &config.Config{Tokens: &tokens.Tokens{}})
+	type receivedRequest struct {
+		host     string
+		path     string
+		username string
+		password string
+		overTLS  bool
+	}
+	requests := make(chan receivedRequest, 1)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Host != "fly-builder-example.fly.dev" {
+			http.Error(w, "Host header port does not match the connection destination port", http.StatusForbidden)
+			return
+		}
+		username, password, _ := req.BasicAuth()
+		requests <- receivedRequest{
+			host:     req.Host,
+			path:     req.URL.Path,
+			username: username,
+			password: password,
+			overTLS:  req.TLS != nil,
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	t.Cleanup(server.Close)
+
+	tlsConfig := &tls.Config{
+		RootCAs:    server.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs,
+		ServerName: "example.com",
+		MinVersion: tls.VersionTLS12,
+	}
+	httpClient := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&tls.Dialer{Config: tlsConfig}).DialContext(ctx, network, server.Listener.Addr().String())
+			},
+		},
+		CheckRedirect: client.CheckRedirect,
+	}
+	dc, err := newWireguardlessDockerClientWithHTTPClient(ctx, "https://fly-builder-example.fly.dev", "myapp", httpClient)
+	require.NoError(t, err)
+
+	resolver := Resolver{
+		dockerFactory: &dockerClientFactory{
+			remote:  true,
+			buildFn: func(context.Context, *build) (*client.Client, error) { return dc, nil },
+			appName: "myapp",
+		},
+		heartbeatFn: heartbeat,
+		provisioner: &Provisioner{},
+	}
+
+	stop, err := resolver.StartHeartbeat(ctx)
+	require.NoError(t, err)
+	stop.Stop()
+	require.Equal(t, receivedRequest{
+		host:     "fly-builder-example.fly.dev",
+		path:     "/flyio/v1/extendDeadline",
+		username: "myapp",
+		overTLS:  true,
+	}, <-requests)
+	require.Empty(t, requests)
 }
 
 func TestStartHeartbeatFirstRetry(t *testing.T) {

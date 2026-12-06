@@ -12,15 +12,18 @@ import (
 	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/internal/httptracing"
 	"github.com/superfly/flyctl/internal/logger"
+	"github.com/superfly/flyctl/internal/requestauth"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel/propagation"
 )
 
 type Client struct {
-	baseUrl    *url.URL
-	tokens     *tokens.Tokens
-	httpClient *http.Client
-	userAgent  string
+	baseUrl *url.URL
+	// api.fly.io sends the billing and MPP routes to web, not ui-ex.
+	billingBaseUrl *url.URL
+	tokens         *tokens.Tokens
+	httpClient     *http.Client
+	userAgent      string
 }
 
 type NewClientOpts struct {
@@ -61,8 +64,13 @@ func NewWithOptions(ctx context.Context, opts NewClientOpts) (*Client, error) {
 		baseUrl = uiexUrl
 	}
 
+	billingBaseUrl := baseUrl
+	if opts.BaseURL == nil && os.Getenv("FLY_UIEX_BASE_URL") == "" {
+		billingBaseUrl = &url.URL{Scheme: "https", Host: "fly.io"}
+	}
+
 	// Clients are constructed before deploy initializes the global propagator.
-	var transport = httptracing.NewTransport(otelhttp.NewTransport(http.DefaultTransport,
+	var transport = httptracing.NewTransport(otelhttp.NewTransport(requestauth.Transport(http.DefaultTransport),
 		otelhttp.WithPropagators(propagation.NewCompositeTextMapPropagator(
 			propagation.TraceContext{},
 			propagation.Baggage{},
@@ -83,10 +91,11 @@ func NewWithOptions(ctx context.Context, opts NewClientOpts) (*Client, error) {
 	}
 
 	return &Client{
-		baseUrl:    baseUrl,
-		tokens:     opts.Tokens,
-		httpClient: httpClient,
-		userAgent:  userAgent,
+		baseUrl:        baseUrl,
+		billingBaseUrl: billingBaseUrl,
+		tokens:         opts.Tokens,
+		httpClient:     httpClient,
+		userAgent:      userAgent,
 	}, nil
 }
 

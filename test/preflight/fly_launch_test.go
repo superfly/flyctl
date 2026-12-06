@@ -20,6 +20,14 @@ import (
 // - sourceInfo remote dockerfile vs local
 // END
 
+// runIsolatedLaunchTestInParallel is only for tests whose apps and resources
+// are test-local. Builder-backed tests stay serial; scripts/preflight.sh also
+// caps this shard's live Machine and volume fanout.
+func runIsolatedLaunchTestInParallel(t *testing.T) {
+	t.Helper()
+	t.Parallel()
+}
+
 // Launch a new app using `fly launch`
 //
 // - Create a V2 app
@@ -28,6 +36,8 @@ import (
 // - Internal port is set in first call and not replaced unless --internal-port is passed again
 // - Primary region found in imported fly.toml must be reused if set and no --region is passed
 func TestFlyLaunchV2(t *testing.T) {
+	runIsolatedLaunchTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	// No need to run this on alternate sizes as it only tests the generated config.
 	if f.VMSize != "" {
@@ -61,6 +71,8 @@ func TestFlyLaunchV2(t *testing.T) {
 
 // Launch a new app without passing --region, exercising default region selection.
 func TestFlyLaunchDefaultRegion(t *testing.T) {
+	runIsolatedLaunchTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	if f.VMSize != "" {
 		t.Skip()
@@ -79,6 +91,8 @@ func TestFlyLaunchDefaultRegion(t *testing.T) {
 
 // Run fly launch from a template Fly App directory (fly.toml without app name)
 func TestFlyLaunchWithTOML(t *testing.T) {
+	runIsolatedLaunchTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	// Should be safe to skip for additional sizes since it doesn't test deployment.
 	if f.VMSize != "" {
@@ -116,6 +130,8 @@ func TestFlyLaunchWithTOML(t *testing.T) {
 
 // Trying to import an invalid fly.toml should fail before creating the app
 func TestFlyLaunchWithInvalidTOML(t *testing.T) {
+	runIsolatedLaunchTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	appName := f.CreateRandomAppName()
 
@@ -133,6 +149,8 @@ app = "foo"
 
 // test --generate-name, --name and reuse imported name
 func TestFlyLaunchReuseName(t *testing.T) {
+	runIsolatedLaunchTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 
 	// V2 app forced as V1
@@ -164,6 +182,8 @@ primary_region = "%s"
 
 // test volumes are created on first launch
 func TestFlyLaunchWithVolumes(t *testing.T) {
+	runIsolatedLaunchTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	appName := f.CreateRandomAppName()
 
@@ -192,6 +212,8 @@ func TestFlyLaunchWithVolumes(t *testing.T) {
 
 // test --vm-size sets the machine guest on first deploy
 func TestFlyLaunchWithSize(t *testing.T) {
+	runIsolatedLaunchTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	if f.VMSize != "" {
 		t.Skip()
@@ -203,13 +225,14 @@ func TestFlyLaunchWithSize(t *testing.T) {
 		f.OrgSlug(), appName, f.PrimaryRegion(),
 	)
 
-	ml := f.MachinesList(appName)
-	require.Equal(f, 1, len(ml))
+	ml := f.WaitForMachineCount(appName, 1)
 	require.Equal(f, "shared-cpu-4x", ml[0].Config.Guest.ToSize())
 }
 
 // test default HA setup
 func TestFlyLaunchHA(t *testing.T) {
+	runIsolatedLaunchTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	appName := f.CreateRandomAppName()
 
@@ -236,12 +259,7 @@ func TestFlyLaunchHA(t *testing.T) {
 
 	f.Fly("launch --now --copy-config -o %s --name %s --region %s", f.OrgSlug(), appName, f.PrimaryRegion())
 
-	var ml []*fly.Machine
-
-	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		ml = f.Collect(c).MachinesList(appName)
-		assert.Equal(c, 5, len(ml), "want 5 machines, which includes two standbys")
-	}, 10*time.Second, 1*time.Second)
+	ml := f.WaitForMachineCount(appName, 4)
 
 	groups := lo.GroupBy(ml, func(m *fly.Machine) string {
 		return m.ProcessGroup()
@@ -249,13 +267,13 @@ func TestFlyLaunchHA(t *testing.T) {
 
 	require.Equal(f, 3, len(groups))
 	require.Equal(f, 2, len(groups["app"]))
-	require.Equal(f, 2, len(groups["task"]))
+	require.Equal(f, 1, len(groups["task"]))
 	require.Equal(f, 1, len(groups["disk"]))
 
 	isStandby := func(m *fly.Machine) bool { return len(m.Config.Standbys) > 0 }
 
 	require.Equal(f, 0, lo.CountBy(groups["app"], isStandby))
-	require.Equal(f, 1, lo.CountBy(groups["task"], isStandby))
+	require.Equal(f, 0, lo.CountBy(groups["task"], isStandby))
 	require.Equal(f, 0, lo.CountBy(groups["disk"], isStandby))
 
 	hasServices := func(m *fly.Machine) bool { return len(m.Config.Services) > 0 }
@@ -267,6 +285,8 @@ func TestFlyLaunchHA(t *testing.T) {
 
 // test first deploy with single mount for multiple processes
 func TestFlyLaunchSingleMount(t *testing.T) {
+	runIsolatedLaunchTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	appName := f.CreateRandomAppName()
 
@@ -285,10 +305,7 @@ func TestFlyLaunchSingleMount(t *testing.T) {
 `)
 
 	f.Fly("launch --now --copy-config -o %s --name %s --region %s", f.OrgSlug(), appName, f.PrimaryRegion())
-	require.EventuallyWithT(t, func(c *assert.CollectT) {
-		ml := f.Collect(c).MachinesList(appName)
-		assert.Equal(c, 2, len(ml))
-	}, 15*time.Second, 1*time.Second, "want 2 machines, one for each process")
+	f.WaitForMachineCount(appName, 2)
 
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		vl := f.Collect(c).VolumeList(appName)

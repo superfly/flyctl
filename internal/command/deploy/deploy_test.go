@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"embed"
+	"encoding/json"
 	"errors"
 	"io/fs"
 	"os"
@@ -15,8 +16,10 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go"
+	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/internal/appconfig"
+	"github.com/superfly/flyctl/internal/build/imgsrc"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag/flagctx"
 	"github.com/superfly/flyctl/internal/flapsutil"
@@ -24,6 +27,7 @@ import (
 	"github.com/superfly/flyctl/internal/inmem"
 	"github.com/superfly/flyctl/internal/logger"
 	"github.com/superfly/flyctl/internal/mock"
+	"github.com/superfly/flyctl/internal/requestauth/authtest"
 	"github.com/superfly/flyctl/internal/state"
 	"github.com/superfly/flyctl/internal/task"
 	"github.com/superfly/flyctl/internal/tracing"
@@ -52,16 +56,16 @@ func TestCommand_Execute(t *testing.T) {
 	}
 	chdir(t, dir)
 
-	var buf bytes.Buffer
+	var stdout, stderr bytes.Buffer
 	cmd := New()
-	cmd.SetOut(&buf)
-	cmd.SetErr(&buf)
-	cmd.SetArgs([]string{"--image", "test-registry.fly.io/my-image:deployment-00000000000000000000000000"})
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+	cmd.SetArgs([]string{"--image", "test-registry.fly.io/my-image:deployment-00000000000000000000000000", "--smoke-checks=false"})
 
 	ctx := context.Background()
-	ctx = iostreams.NewContext(ctx, &iostreams.IOStreams{Out: &buf, ErrOut: &buf})
+	ctx = iostreams.NewContext(ctx, &iostreams.IOStreams{Out: &stdout, ErrOut: &stderr})
 	ctx = task.NewWithContext(ctx)
-	ctx = logger.NewContext(ctx, logger.New(&buf, logger.Info, true))
+	ctx = logger.NewContext(ctx, logger.New(&stderr, logger.Info, true))
 
 	// Set up config with LastLogin timestamp to satisfy session timeout check
 	cfg := &config.Config{
@@ -95,6 +99,13 @@ func TestCommand_Execute(t *testing.T) {
 	if err := cmd.ExecuteContext(ctx); err != nil {
 		t.Fatal(err)
 	}
+	const warning = " may be a potentially sensitive environment variable"
+	assert.Contains(t, stderr.String(), "SECRET_KEY"+warning)
+	output := stdout.String() + stderr.String()
+	assert.Equal(t, 1, strings.Count(output, warning))
+	assert.NotContains(t, output, "file:/data/sqlite.db")
+	assert.NotContains(t, output, "test-secret-canary")
+
 	spans := map[string][]sdktrace.ReadOnlySpan{}
 	for _, span := range recorder.Ended() {
 		spans[span.Name()] = append(spans[span.Name()], span)
@@ -138,9 +149,13 @@ func TestDeployWithConfig_FailedBuildWithoutWireguardRunsOnce(t *testing.T) {
 
 	builds := 0
 	ctx = flyutil.NewContextWithClient(ctx, server.Client())
-	ctx = flapsutil.NewContextWithClient(ctx, server.FlapsClient("test-basic"))
+	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{GetAppFunc: func(context.Context, string) (*flaps.App, error) {
+		return &flaps.App{Name: "test-basic", Organization: flaps.AppOrganizationInfo{Slug: "my-org", InternalNumericID: 7}}, nil
+	}})
+	checkOrg := authtest.Organization(t, 7)
 	ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
-		CreateBuildFunc: func(context.Context, uiex.CreateBuildRequest) (*uiex.BuildResponse, error) {
+		CreateBuildFunc: func(ctx context.Context, _ uiex.CreateBuildRequest) (*uiex.BuildResponse, error) {
+			checkOrg(ctx)
 			builds++
 			return &uiex.BuildResponse{}, nil
 		},
@@ -243,4 +258,65 @@ func chdir(tb testing.TB, dir string) {
 			tb.Fatalf("cannot revert working directory: %s", err)
 		}
 	})
+}
+
+func TestDeploySizeFlagsThroughManifest(t *testing.T) {
+	makeTerminalLoggerQuiet(t)
+	for _, tc := range []struct {
+		name         string
+		flags        []string
+		cpus, memory int
+	}{
+		{"explicit", []string{"--vm-cpus", "4", "--vm-memory", "1024"}, 4, 1024},
+		{"omitted", nil, 8, 2048},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const appName = "test-basic"
+			const image = "registry.fly.io/test-basic:v1"
+			server := inmem.NewServer()
+			server.CreateApp(&fly.App{Name: appName, Organization: fly.Organization{Slug: "my-org"}})
+			client := server.FlapsClient(appName)
+			ios, _, _, _ := iostreams.Test()
+			ctx := iostreams.NewContext(context.Background(), ios)
+			ctx = task.NewWithContext(ctx)
+			ctx = config.NewContext(ctx, &config.Config{Tokens: tokens.Parse("test-token")})
+			ctx = flyutil.NewContextWithClient(ctx, server.Client())
+			ctx = flapsutil.NewContextWithClient(ctx, client)
+			ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{})
+			app, err := client.GetApp(ctx, appName)
+			require.NoError(t, err)
+			cfg := &appconfig.Config{
+				AppName:       appName,
+				PrimaryRegion: "iad",
+				Compute: []*appconfig.Compute{{MachineGuest: &fly.MachineGuest{
+					CPUKind: "shared", CPUs: 8, MemoryMB: 2048,
+				}}},
+			}
+			path := filepath.Join(t.TempDir(), "deploy.json")
+			cmd := New()
+			args := []string{"--export-manifest", path, "--deploy-retries", "0", "--ha=false", "--no-public-ips", "--detach"}
+			require.NoError(t, cmd.ParseFlags(append(args, tc.flags...)))
+			exportCtx := flagctx.NewContext(ctx, cmd.Flags())
+			require.NoError(t, deployToMachines(exportCtx, cfg, app, &imgsrc.DeploymentImage{Tag: image}))
+			data, err := os.ReadFile(path)
+			require.NoError(t, err)
+			var fields map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal(data, &fields))
+			if len(tc.flags) == 0 {
+				require.NotContains(t, fields, "override_cpus")
+				require.NotContains(t, fields, "override_memory_mb")
+			} else {
+				require.JSONEq(t, "4", string(fields["override_cpus"]))
+				require.JSONEq(t, "1024", string(fields["override_memory_mb"]))
+			}
+			manifest, err := manifestFromFile(path)
+			require.NoError(t, err)
+			require.NoError(t, deployFromManifest(flagctx.NewContext(ctx, New().Flags()), manifest))
+			machines, err := client.ListActive(ctx, appName)
+			require.NoError(t, err)
+			require.Len(t, machines, 1)
+			require.Equal(t, tc.cpus, machines[0].Config.Guest.CPUs)
+			require.Equal(t, tc.memory, machines[0].Config.Guest.MemoryMB)
+		})
+	}
 }

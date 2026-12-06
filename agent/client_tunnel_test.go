@@ -1,0 +1,112 @@
+package agent
+
+import (
+	"context"
+	"errors"
+	"net"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+
+	"github.com/superfly/flyctl/agent/internal/proto"
+)
+
+const timedOutProbe = `Error contacting Fly.io API when probing "acme": timed out (context deadline exceeded)`
+const timedOutDNSProbe = `Error contacting Fly.io API when probing "acme": read tcp [fdaa::1]:23099->[fdaa::3]:53: i/o timeout`
+
+func probeClient(t *testing.T, replies ...string) (*Client, *atomic.Int32) {
+	t.Helper()
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, listener.Close()) })
+
+	attempts := new(atomic.Int32)
+	go func() {
+		for _, reply := range replies {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			_, err = proto.Read(conn)
+			if err == nil {
+				attempts.Add(1)
+				if reply == "" {
+					err = proto.Write(conn, "ok")
+				} else {
+					err = proto.Write(conn, "err", reply)
+				}
+			}
+			_ = conn.Close()
+			if err != nil {
+				return
+			}
+		}
+	}()
+
+	client := newClient("tcp", listener.Addr().String())
+	client.agentRefusedTokens = true
+
+	return client, attempts
+}
+
+func TestWaitForTunnelRetriesTimedOutProbe(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		probeError string
+	}{
+		{name: "deadline", probeError: timedOutProbe},
+		{name: "DNS read", probeError: timedOutDNSProbe},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			client, attempts := probeClient(t, tt.probeError, "")
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+
+			require.NoError(t, client.WaitForTunnel(ctx, "acme", ""))
+			require.EqualValues(t, 2, attempts.Load())
+		})
+	}
+}
+
+func TestWaitForTunnelRetriesTimedOutProbeOnce(t *testing.T) {
+	client, attempts := probeClient(t, timedOutProbe, timedOutProbe)
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+
+	err := client.WaitForTunnel(ctx, "acme", "")
+	require.ErrorContains(t, err, "timed out")
+	require.EqualValues(t, 2, attempts.Load())
+}
+
+func TestWaitForTunnelDoesNotRetryPermanentProbeError(t *testing.T) {
+	client, attempts := probeClient(t, `Error contacting Fly.io API when probing "acme": network is unreachable`)
+
+	err := client.WaitForTunnel(t.Context(), "acme", "")
+	require.ErrorContains(t, err, "network is unreachable")
+	require.EqualValues(t, 1, attempts.Load())
+}
+
+func TestTimedOutTunnelProbe(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "deadline", err: errors.New(timedOutProbe), want: true},
+		{name: "DNS read", err: errors.New(timedOutDNSProbe), want: true},
+		{name: "caller deadline", err: context.DeadlineExceeded},
+		{name: "canceled", err: context.Canceled},
+		{name: "other probe error", err: errors.New(`Error contacting Fly.io API when probing "acme": network is unreachable`)},
+		{name: "unrelated I/O timeout", err: errors.New(`read tcp [fdaa::1]:23099->[fdaa::3]:53: i/o timeout`)},
+		{name: "nil"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, isTimedOutTunnelProbe(tt.err))
+		})
+	}
+}

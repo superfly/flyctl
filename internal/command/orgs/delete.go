@@ -15,10 +15,15 @@ import (
 
 func newDelete() *cobra.Command {
 	const (
-		long = `Delete an existing organization.
-`
+		long = `Delete an organization. This is not reversible.
+
+Pass the organization's slug as an argument. If ` + "`FLY_ORG`" + ` is set, it's used
+instead and the argument is ignored, so check which organization the prompt
+names before you confirm. With neither, you pick from the organizations you
+administer in a terminal. You're asked to confirm unless you pass ` + "`--yes`" + `;
+without a terminal, both an organization and ` + "`--yes`" + ` are required.`
 		short = "Delete an organization"
-		usage = "delete [-yes] [slug]"
+		usage = "delete [slug]"
 	)
 
 	cmd := command.New(usage, short, long, runDelete,
@@ -52,7 +57,7 @@ func runDelete(ctx context.Context) error {
 				return nil
 			}
 		case prompt.IsNonInteractive(err):
-			return prompt.NonInteractiveError("yes flag must be specified when not running interactively")
+			return prompt.NonInteractiveError("--yes flag must be specified when not running interactively")
 		default:
 			return err
 		}

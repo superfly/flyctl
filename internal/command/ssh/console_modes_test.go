@@ -35,7 +35,7 @@ func TestConsoleModes(t *testing.T) {
 				current[h] = m
 
 				return nil
-			}, func(uintptr, error) bool { return tc.redirect })
+			}, func(uintptr, error) bool { return tc.redirect }, nil)
 			if (tc.getErr != nil && !tc.redirect) || tc.setErr != nil {
 				require.Error(t, err)
 				require.Nil(t, cleanup)
@@ -51,5 +51,29 @@ func TestConsoleModes(t *testing.T) {
 			}
 			require.Equal(t, [3]uint32{0, 2, 4}, current, "original modes including zero restored")
 		})
+	}
+}
+
+func TestOptionalOutputModeFailure(t *testing.T) {
+	for _, failed := range []uintptr{0, 1} {
+		modes := [2]uint32{2, 4}
+		original := modes
+		broken := errors.New("unavailable output")
+		var reported error
+		cleanup, err := consoleModes([]uintptr{0, 1}, []uint32{8, 8},
+			func(h uintptr) (uint32, error) { return modes[h], nil },
+			func(h uintptr, mode uint32) error {
+				if h == failed {
+					return broken
+				}
+				modes[h] = mode
+				return nil
+			}, func(uintptr, error) bool { return false }, func(err error) { reported = err })
+		require.NoError(t, err)
+		require.ErrorIs(t, reported, broken)
+		healthy := 1 - failed
+		require.Equal(t, original[healthy]|8, modes[healthy])
+		cleanup()
+		require.Equal(t, original, modes)
 	}
 }

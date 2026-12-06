@@ -27,6 +27,7 @@ import (
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/prompt"
+	"github.com/superfly/flyctl/internal/requestauth"
 	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/internal/uiexutil"
@@ -50,22 +51,27 @@ type MachineDeployment interface {
 }
 
 type MachineDeploymentArgs struct {
-	App                   *flaps.App
-	DeploymentImage       string
-	Strategy              string
-	EnvFromFlags          []string
-	PrimaryRegionFlag     string
-	SkipSmokeChecks       bool
-	SkipHealthChecks      bool
-	SkipDNSChecks         bool
-	SkipReleaseCommand    bool
-	MaxUnavailable        *float64
-	RestartOnly           bool
+	App                *flaps.App
+	DeploymentImage    string
+	Strategy           string
+	EnvFromFlags       []string
+	PrimaryRegionFlag  string
+	SkipSmokeChecks    bool
+	SkipHealthChecks   bool
+	SkipDNSChecks      bool
+	SkipReleaseCommand bool
+	MaxUnavailable     *float64
+	RestartOnly        bool
+	// IgnoreYesFlag stops a --yes on the running command from answering the
+	// deployment's prompts, for commands that take --yes for other reasons.
+	IgnoreYesFlag         bool
 	WaitTimeout           *time.Duration
 	StopSignal            string
 	LeaseTimeout          *time.Duration
 	ReleaseCmdTimeout     *time.Duration
 	Guest                 *fly.MachineGuest
+	OverrideCPUs          int
+	OverrideMemoryMB      int
 	IncreasedAvailability bool
 	AllocIP               string
 	Org                   string
@@ -103,6 +109,8 @@ func argsFromManifest(manifest *DeployManifest, app *flaps.App) MachineDeploymen
 		LeaseTimeout:          manifest.LeaseTimeout,
 		ReleaseCmdTimeout:     manifest.ReleaseCmdTimeout,
 		Guest:                 manifest.Guest,
+		OverrideCPUs:          manifest.OverrideCPUs,
+		OverrideMemoryMB:      manifest.OverrideMemoryMB,
 		IncreasedAvailability: manifest.IncreasedAvailability,
 		UpdateOnly:            manifest.UpdateOnly,
 		Files:                 manifest.Files,
@@ -120,6 +128,11 @@ func argsFromManifest(manifest *DeployManifest, app *flaps.App) MachineDeploymen
 }
 
 type machineDeployment struct {
+	// recoveryMachines maps planned IDs to accepted replacements across retries and canary phases.
+	recoveryMachines sync.Map
+	// pendingLaunches retains the original error until the tagged Machine is visible.
+	pendingLaunches sync.Map
+
 	// apiClient is a client to use web GraphQL.
 	apiClient webClient
 	// flapsClient is a client to use flaps.
@@ -144,6 +157,7 @@ type machineDeployment struct {
 	skipReleaseCommand    bool
 	maxUnavailable        float64
 	restartOnly           bool
+	ignoreYesFlag         bool
 	waitTimeout           time.Duration
 	stopSignal            string
 	leaseTimeout          time.Duration
@@ -151,6 +165,8 @@ type machineDeployment struct {
 	releaseCmdTimeout     time.Duration
 	isFirstDeploy         bool
 	machineGuest          *fly.MachineGuest
+	overrideCPUs          int
+	overrideMemoryMB      int
 	increasedAvailability bool
 	listenAddressChecked  sync.Map
 	updateOnly            bool
@@ -163,8 +179,10 @@ type machineDeployment struct {
 	volumeInitialSize     int
 	tigrisStatics         *statics.DeployerState
 	deployRetries         int
-	buildID               int64
-	builderID             string
+	// deployRetryBackoff overrides recovery retry timing in tests.
+	deployRetryBackoff func(int) time.Duration
+	buildID            int64
+	builderID          string
 
 	// secondMachineGroups are the process groups this deploy tried to give a
 	// second machine for high availability.
@@ -183,7 +201,7 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 	if args.RestartOnly && args.DeploymentImage != "" {
 		return nil, fmt.Errorf("BUG: restartOnly machines deployment created and specified an image")
 	}
-	appConfig, err := determineAppConfigForMachines(ctx, args.EnvFromFlags, args.PrimaryRegionFlag, args.Strategy, args.MaxUnavailable, args.Files)
+	appConfig, err := determineAppConfigForMachines(ctx, args)
 	if err != nil {
 		tracing.RecordError(ctx, span, err, "failed to determine app config for machines")
 
@@ -270,6 +288,7 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 		skipDNSChecks:         args.SkipDNSChecks,
 		skipReleaseCommand:    args.SkipReleaseCommand,
 		restartOnly:           args.RestartOnly,
+		ignoreYesFlag:         args.IgnoreYesFlag,
 		maxUnavailable:        maxUnavailable,
 		waitTimeout:           waitTimeout,
 		stopSignal:            args.StopSignal,
@@ -279,6 +298,8 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 		increasedAvailability: args.IncreasedAvailability,
 		updateOnly:            args.UpdateOnly,
 		machineGuest:          args.Guest,
+		overrideCPUs:          args.OverrideCPUs,
+		overrideMemoryMB:      args.OverrideMemoryMB,
 		excludeRegions:        args.ExcludeRegions,
 		onlyRegions:           args.OnlyRegions,
 		excludeMachines:       args.ExcludeMachines,
@@ -355,7 +376,7 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 	ctx, span := tracing.GetTracer().Start(ctx, "set_machines_for_deployment")
 	defer span.End()
 
-	machines, releaseCmdMachine, err := md.flapsClient.ListFlyAppsMachines(ctx, md.app.Name)
+	machines, releaseCmdMachine, err := md.flapsClient.ListFlyAppsMachines(requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID)), md.app.Name)
 	if err != nil {
 		tracing.RecordError(ctx, span, err, "failed to list machines")
 
@@ -370,7 +391,7 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 		}
 
 		var err error
-		activeMachines, err = md.flapsClient.ListActive(ctx, md.app.Name)
+		activeMachines, err = md.flapsClient.ListActive(requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID)), md.app.Name)
 		if err != nil {
 			tracing.RecordError(ctx, span, err, "failed to list machines")
 
@@ -537,11 +558,11 @@ func (md *machineDeployment) validateNoDetachedBluegreenMachines(activeMachines 
 }
 
 func (md *machineDeployment) setVolumes(ctx context.Context) error {
-	if len(md.appConfig.Mounts) == 0 {
+	if md.restartOnly || len(md.appConfig.Mounts) == 0 {
 		return nil
 	}
 
-	volumes, err := md.flapsClient.GetVolumes(ctx, md.app.Name)
+	volumes, err := md.flapsClient.GetVolumes(requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID)), md.app.Name)
 	if err != nil {
 		return fmt.Errorf("Error fetching application volumes: %w", err)
 	}
@@ -583,6 +604,11 @@ func consumeAvailableVolumeCount(counts map[string]map[string]int, name, region 
 }
 
 func (md *machineDeployment) validateVolumeConfig(ctx context.Context) error {
+	// Restarts reuse each Machine's existing mounts.
+	if md.restartOnly {
+		return nil
+	}
+
 	machineGroups := lo.GroupBy(
 		lo.Map(md.machineSet.GetMachines(), func(lm machine.LeasableMachine, _ int) *fly.Machine {
 			return lm.Machine()
@@ -615,7 +641,7 @@ func (md *machineDeployment) validateVolumeConfig(ctx context.Context) error {
 					msg := fmt.Sprintf("Warning! machine %s [%s] has a volume mounted but app config does not specify a volume.\nThis usually indicates a misconfiguration.", m.ID, groupName)
 					fmt.Fprintln(md.io.ErrOut, md.colorize.Red(msg))
 
-					if !flag.GetYes(ctx) {
+					if md.ignoreYesFlag || !flag.GetYes(ctx) {
 						switch confirmed, err := prompt.Confirm(ctx, "Do you still want to continue and detach the volume? This will replace the machine."); {
 						case err == nil:
 							if !confirmed {
@@ -699,7 +725,7 @@ func (md *machineDeployment) setImg(ctx context.Context) error {
 	if md.img != "" {
 		return nil
 	}
-	release, err := uiexutil.LatestRelease(ctx, md.uiexClient, md.app.Name)
+	release, err := uiexutil.LatestRelease(requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID)), md.uiexClient, md.app.Name)
 	if err == nil && release != nil && release.ImageRef != "" {
 		md.img = release.ImageRef
 
@@ -730,7 +756,7 @@ func (md *machineDeployment) createReleaseInBackend(ctx context.Context) error {
 	ctx, span := tracing.GetTracer().Start(ctx, "create_backend_release")
 	defer span.End()
 
-	resp, err := md.uiexClient.CreateRelease(ctx, uiex.CreateReleaseRequest{
+	resp, err := md.uiexClient.CreateRelease(requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID)), uiex.CreateReleaseRequest{
 		AppName:    md.app.Name,
 		Strategy:   uiex.DeploymentStrategy(strings.ToUpper(md.strategy)),
 		Definition: md.appConfig,
@@ -772,7 +798,7 @@ func (md *machineDeployment) updateReleaseInBackend(ctx context.Context, status 
 	err := retry.Do(
 		func() error {
 			attempts++
-			_, err := md.uiexClient.UpdateRelease(ctx, md.releaseId, status, metadata)
+			_, err := md.uiexClient.UpdateRelease(requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID)), md.releaseId, status, metadata)
 
 			return err
 		},
@@ -839,37 +865,37 @@ func (md *machineDeployment) logClearLinesAbove(count int) {
 	}
 }
 
-func determineAppConfigForMachines(ctx context.Context, envFromFlags []string, primaryRegion, strategy string, maxUnavailable *float64, files []*fly.File) (*appconfig.Config, error) {
+func determineAppConfigForMachines(ctx context.Context, args MachineDeploymentArgs) (*appconfig.Config, error) {
 	appConfig := appconfig.ConfigFromContext(ctx)
 	if appConfig == nil {
 		return nil, fmt.Errorf("BUG: application configuration must come in the context, be sure to pass it before calling NewMachineDeployment")
 	}
 
-	if len(envFromFlags) > 0 {
+	if len(args.EnvFromFlags) > 0 {
 		var parsedEnv map[string]string
-		parsedEnv, err := cmdutil.ParseKVStringsToMap(envFromFlags)
+		parsedEnv, err := cmdutil.ParseKVStringsToMap(args.EnvFromFlags)
 		if err != nil {
 			return nil, fmt.Errorf("failed parsing environment: %w", err)
 		}
 		appConfig.SetEnvVariables(parsedEnv)
 	}
 
-	if strategy != "" {
+	if args.Strategy != "" {
 		if appConfig.Deploy == nil {
 			appConfig.Deploy = &appconfig.Deploy{}
 		}
-		appConfig.Deploy.Strategy = strategy
+		appConfig.Deploy.Strategy = args.Strategy
 	}
-	if maxUnavailable != nil {
+	if args.MaxUnavailable != nil {
 		if appConfig.Deploy == nil {
 			appConfig.Deploy = &appconfig.Deploy{}
 		}
-		appConfig.Deploy.MaxUnavailable = maxUnavailable
+		appConfig.Deploy.MaxUnavailable = args.MaxUnavailable
 	}
 
 	// deleting this block will result in machines not being deployed in the user selected region
-	if primaryRegion != "" {
-		appConfig.PrimaryRegion = primaryRegion
+	if args.PrimaryRegionFlag != "" {
+		appConfig.PrimaryRegion = args.PrimaryRegionFlag
 	}
 
 	// Always prefer the app name passed via --app
@@ -878,9 +904,11 @@ func determineAppConfigForMachines(ctx context.Context, envFromFlags []string, p
 		appConfig.AppName = appName
 	}
 
-	// Merge in any files passed via --file flags.
-	if err := appConfig.MergeFiles(files); err != nil {
-		return nil, err
+	// Restarts reuse the files in each Machine's deployed config.
+	if !args.RestartOnly {
+		if err := appConfig.MergeFiles(args.Files); err != nil {
+			return nil, err
+		}
 	}
 
 	return appConfig, nil

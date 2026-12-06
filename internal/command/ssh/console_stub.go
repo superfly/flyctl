@@ -2,6 +2,6 @@
 
 package ssh
 
-func setupConsole() (func(), error) {
+func setupConsole(bool) (func(), error) {
 	return func() {}, nil
 }

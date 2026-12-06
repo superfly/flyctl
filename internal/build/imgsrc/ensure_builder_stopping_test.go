@@ -16,13 +16,15 @@ import (
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/mock"
+	"github.com/superfly/flyctl/internal/requestauth/authtest"
+	"github.com/superfly/flyctl/internal/uiex"
 )
 
 type builderTransport func(*http.Request) (*http.Response, error)
 
 func (f builderTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func TestEnsureStoppingBuilder(t *testing.T) {
+func TestEnsureTransitioningBuilder(t *testing.T) {
 	t.Setenv("FLY_FLAPS_BASE_URL", "http://builder.invalid")
 	type step struct {
 		method, path, body string
@@ -41,14 +43,21 @@ func TestEnsureStoppingBuilder(t *testing.T) {
 	ready := response("GET", "/proof/wait?state=started&timeout=60", `{}`)
 	stopping := failure("POST", "/proof/start", 412, "machine still stopping, refusing to start")
 	type testCase struct {
-		name    string
-		steps   []step
-		want    string
-		elapsed time.Duration
-		replace bool
-		direct  bool
+		name         string
+		initialState string
+		steps        []step
+		want         string
+		elapsed      time.Duration
+		replace      bool
+		direct       bool
 	}
 	tests := []testCase{
+		{name: "stopped builder now starting", initialState: "stopped", steps: []step{failure("POST", start.path, 409, "aborted: machine still attempting to start"), ready}},
+		{name: "concurrent start never reaches ready", initialState: "stopped", steps: []step{failure("POST", start.path, 409, "aborted: machine still attempting to start"), failure("GET", ready.path, 408, "timed out")}, want: "timed out"},
+		{name: "different conflict mentions an in-progress start", initialState: "stopped", steps: []step{failure("POST", start.path, 409, "aborted: machine still attempting to start its replacement")}, want: "its replacement"},
+		{name: "stopped builder lease conflict", initialState: "stopped", steps: []step{failure("POST", start.path, 409, "machine lease held")}, want: "machine lease"},
+		{name: "already starting", initialState: "starting", steps: []step{ready}},
+		{name: "start never completes", initialState: "starting", steps: []step{failure("GET", ready.path, 408, "timed out")}, want: "timed out"},
 		{name: "stop completes", steps: []step{wait, start, ready}},
 		{name: "other caller already started", steps: []step{wait, response("POST", "/proof/start", `{"previous_state":"started"}`), ready}},
 		{name: "other caller starts after wait", steps: []step{wait, failure("POST", "/proof/start", 409, "machine still attempting to start"), ready}},
@@ -74,6 +83,7 @@ func TestEnsureStoppingBuilder(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
+				checkOrg := authtest.Organization(t, 7)
 				next := 0
 				ctx := testingContext(t)
 				fc, err := flaps.NewWithOptions(ctx, flaps.NewClientOpts{Transport: builderTransport(func(r *http.Request) (*http.Response, error) {
@@ -82,8 +92,17 @@ func TestEnsureStoppingBuilder(t *testing.T) {
 					switch {
 					case !tt.direct && r.Method == "GET" && path == "/v1/apps":
 						s = response("GET", path, `{"apps":[{"name":"builder"}]}`)
+					case !tt.direct && r.Method == "GET" && path == "/v1/apps/builder/volumes":
+						s = response("GET", path, `[{"id":"volume"}]`)
 					case !tt.direct && r.Method == "GET" && path == "/v1/apps/builder/machines":
-						s = response("GET", path, `[{"id":"proof","state":"stopping"}]`)
+						checkOrg(r.Context())
+						state := tt.initialState
+						if state == "" {
+							state = "stopping"
+						}
+						s = response("GET", path, fmt.Sprintf(`[{"id":"proof","state":%q}]`, state))
+					case tt.initialState == "starting" && r.Method == "POST" && strings.HasSuffix(path, "/restart"):
+						s = failure("POST", path, 412, "failed_precondition: unable to restart machine, not currently started or stopped")
 					default:
 						if next == len(tt.steps) {
 							return nil, fmt.Errorf("unexpected operation %s %s", r.Method, r.URL.RequestURI())
@@ -107,7 +126,7 @@ func TestEnsureStoppingBuilder(t *testing.T) {
 				if tt.direct {
 					err = startOrRestartBuilderMachine(ctx, "builder", &fly.Machine{ID: "proof", State: "stopping"})
 				} else {
-					_, _, err = (&Provisioner{orgSlug: "org"}).EnsureBuilder(ctx, "iad", false)
+					_, _, err = NewProvisionerUiexOrg(&uiex.Organization{Slug: "org", InternalNumericID: 7}).EnsureBuilder(ctx, "iad", false)
 				}
 				if tt.replace {
 					if !errors.Is(err, ShouldReplaceBuilderMachine) {

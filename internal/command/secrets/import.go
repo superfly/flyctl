@@ -15,7 +15,19 @@ import (
 
 func newImport() (cmd *cobra.Command) {
 	const (
-		long  = `Set one or more encrypted secrets for an application. Values are read from stdin as NAME=VALUE pairs`
+		long = `Set one or more encrypted secrets for an app from standard input, one
+NAME=VALUE pair per line, for example ` + "`cat .env | fly secrets import`" + `. Blank
+lines and lines starting with # are skipped. Values can be wrapped in single
+or double quotes, and triple double quotes (""") allow multi-line values.
+In an unquoted value, a # starts a comment that runs to the end of the line.
+A # inside single or double quotes is part of the value, and a # comment can
+follow the closing quote.
+
+Like ` + "`fly secrets set`" + `, it then updates the app's Machines that Fly Launch
+manages, each with its current configuration and image, and restarts the
+running ones (or replaces them, with the bluegreen strategy). With
+` + "`--stage`" + `, the secrets are saved but no Machines are updated; run
+` + "`fly secrets deploy`" + ` or ` + "`fly deploy`" + ` to apply them.`
 		short = `Set secrets as NAME=VALUE pairs from stdin`
 		usage = "import [flags]"
 	)

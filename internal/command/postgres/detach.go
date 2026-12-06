@@ -23,8 +23,16 @@ import (
 
 func newDetach() *cobra.Command {
 	const (
-		short = "Detach a postgres cluster from an app"
-		long  = short + "\n"
+		short = "Detach a Fly Postgres cluster from an app"
+		long  = `Detach a Fly Postgres cluster from an app. Pass the Postgres app's name as
+the argument; the consuming app comes from --app, FLY_APP or fly.toml.
+
+You pick which attachment to remove from a list, so this needs a terminal.
+The attachment's database user is deleted from the cluster and its
+connection string secret is removed from the app. The app isn't redeployed,
+so its running Machines keep a connection string for the deleted user; run
+` + "`fly secrets deploy`" + ` or ` + "`fly deploy`" + ` to remove it from them. The database
+itself and its data are kept.`
 		usage = "detach <POSTGRES APP>"
 	)
 
@@ -38,6 +46,7 @@ func newDetach() *cobra.Command {
 	flag.Add(cmd,
 		flag.App(),
 		flag.AppConfig(),
+		flag.YesNoop(),
 	)
 
 	return cmd
@@ -127,6 +136,10 @@ func detachAppFromPostgres(ctx context.Context, leaderIP string, appFlapsClient 
 		options = append(options, str)
 	}
 	if err = prompt.Select(ctx, &selected, msg, "", options...); err != nil {
+		if prompt.IsNonInteractive(err) {
+			return prompt.NonInteractiveError("can't pick which attachment to detach when not running interactively: fly postgres detach has no flag for it, so run it in a terminal")
+		}
+
 		return err
 	}
 

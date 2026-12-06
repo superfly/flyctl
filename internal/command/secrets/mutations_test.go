@@ -18,6 +18,7 @@ import (
 	"github.com/superfly/flyctl/flyctl"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/appsecrets"
+	"github.com/superfly/flyctl/internal/command/deploy"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
@@ -257,4 +258,40 @@ func TestSecretMutationReportsRemoteSuccessWhenVersionCannotBeSaved(t *testing.T
 	require.Equal(t, 1, updates)
 	require.Zero(t, deployments)
 	require.NotContains(t, err.Error()+out.String()+errOut.String(), "private-value")
+}
+
+// fly secrets unset takes --yes only so scripts can pass it to every
+// destructive command. It must reach the redeploy as IgnoreYesFlag, or --yes
+// would confirm detaching a volume the deployed config doesn't declare.
+func TestRunUnsetYesDoesNotAnswerDeploymentPrompts(t *testing.T) {
+	ctx, _, _ := mutationContext(t, newUnset(), "--yes", "PASSWORD")
+	ctx = flyutil.NewContextWithClient(ctx, &mock.Client{GenqClientFunc: func() graphql.Client {
+		return mock.GraphQLClient(func(_ context.Context, _ *graphql.Request, resp *graphql.Response) error {
+			return json.Unmarshal([]byte(`{"app":{"currentReleaseUnprocessed":{"configDefinition":{"processes":{"app":"server"}}}}}`), resp.Data)
+		})
+	}})
+	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+		GetAppFunc: func(_ context.Context, name string) (*flaps.App, error) {
+			return &flaps.App{Name: name, Status: "deployed"}, nil
+		},
+		UpdateAppSecretsFunc: func(context.Context, string, map[string]*string) (*fly.UpdateAppSecretsResp, error) {
+			return &fly.UpdateAppSecretsResp{Version: 42}, nil
+		},
+		ListFlyAppsMachinesFunc: func(context.Context, string) ([]*fly.Machine, *fly.Machine, error) {
+			return []*fly.Machine{{ID: "one"}}, nil, nil
+		},
+	})
+
+	stop := errors.New("stop before deploying")
+	var got *deploy.MachineDeploymentArgs
+	previous := newMachineDeployment
+	t.Cleanup(func() { newMachineDeployment = previous })
+	newMachineDeployment = func(_ context.Context, args deploy.MachineDeploymentArgs) (deploy.MachineDeployment, error) {
+		got = &args
+		return nil, stop
+	}
+
+	require.ErrorIs(t, runUnset(ctx), stop)
+	require.NotNil(t, got, "runUnset must reach the deployment")
+	require.True(t, got.IgnoreYesFlag)
 }

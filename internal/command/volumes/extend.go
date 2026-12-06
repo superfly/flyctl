@@ -20,9 +20,18 @@ import (
 
 func newExtend() *cobra.Command {
 	const (
-		short = "Extend a volume to the specified size."
+		short = "Extend a volume to the specified size"
 
-		long = short + ` Most Machines don't require a restart after extending a volume. Some older Machines get a message to manually restart the Machine to increase the size of the file system.`
+		long = `Grow a Fly Volume to the size given by ` + "`--size`" + `, which is required. Give a
+size in gigabytes (such as 20) or with units (such as 20gb), or prefix it
+with + to add to the current size (such as +10). With no volume ID, you pick
+a volume of the app from a list in a terminal; without a terminal, the ID is
+required. The app comes from ` + "`--app`" + `, ` + "`FLY_APP`" + ` or
+fly.toml, even when you pass a volume ID.
+
+Most machines see the new size without a restart. If a machine needs one,
+fly says so; stop and start it with ` + "`fly machine stop`" + ` and
+` + "`fly machine start`" + `.`
 
 		usage = "extend <volume id>"
 	)
@@ -75,20 +84,20 @@ func runExtend(ctx context.Context) error {
 		return fmt.Errorf("Volume size must be specified")
 	}
 
-	if sizeFlag[0] == '+' {
-		volume, err := flapsClient.GetVolume(ctx, appName, volID)
-		if err != nil {
-			return err
-		}
-		sizeGB += volume.SizeGb
-	}
-
 	if volID == "" {
 		volume, err := selectVolume(ctx, flapsClient, appName)
 		if err != nil {
 			return err
 		}
 		volID = volume.ID
+	}
+
+	if sizeFlag[0] == '+' {
+		volume, err := flapsClient.GetVolume(ctx, appName, volID)
+		if err != nil {
+			return err
+		}
+		sizeGB += volume.SizeGb
 	}
 
 	var needsRestart bool
