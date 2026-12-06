@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"net/url"
 	"os"
 	"strconv"
@@ -124,8 +125,13 @@ func IsBuildFailure(err error) bool {
 
 // Keep recovery advice at the failed upgrade: classic Docker and buildpacks
 // can still use an older builder's HTTP service without BuildKit RPCs.
-func dialDockerBuildkit(ctx context.Context, docker *dockerclient.Client) (net.Conn, error) {
-	conn, err := docker.DialHijack(ctx, "/grpc", "h2c", nil)
+func dialDockerBuildkit(ctx context.Context, docker *dockerclient.Client, appName string, password func() string) (net.Conn, error) {
+	var headers http.Header
+	if password != nil {
+		headers = make(http.Header)
+		headers.Set("Authorization", "Basic "+basicAuth(appName, password()))
+	}
+	conn, err := docker.DialHijack(ctx, "/grpc", "h2c", headers)
 	if err != nil && err.Error() == h2cUpgradeFailure {
 		host, parseErr := url.Parse(docker.DaemonHost())
 		if parseErr == nil && host.Scheme == "https" && strings.HasSuffix(host.Hostname(), ".fly.dev") {
