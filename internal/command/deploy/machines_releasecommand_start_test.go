@@ -59,7 +59,7 @@ func TestStartReleaseCommandMachine(t *testing.T) {
 				require.NoError(t, err)
 				ios, _, _, _ := iostreams.Test()
 				lm := machine.NewLeasableMachine(client, ios, "test-app", &fly.Machine{ID: "release-fixture", State: "stopped"}, false)
-				err = startReleaseCommandMachine(t.Context(), lm.Start, 10*time.Second)
+				err = startReleaseCommandMachine(t.Context(), lm.Start, 10*time.Second, true)
 				if tc.wantError {
 					require.ErrorContains(t, err, tc.message)
 				} else {
@@ -86,7 +86,7 @@ func TestStartReleaseCommandMachineContext(t *testing.T) {
 				err := startReleaseCommandMachine(ctx, func(context.Context) error {
 					calls++
 					return &flaps.FlapsError{ResponseStatusCode: 412, OriginalError: errors.New("failed_precondition: machine build not ready, retry the start request")}
-				}, 2500*time.Millisecond)
+				}, 2500*time.Millisecond, true)
 				if cancelAfter < time.Second {
 					require.ErrorIs(t, err, context.Canceled)
 					if cancelAfter == 0 {
@@ -113,7 +113,7 @@ func TestStartReleaseCommandMachineInFlightBudget(t *testing.T) {
 				time.Sleep(2 * time.Second)
 				require.NoError(t, ctx.Err(), "retry budget must not cancel an in-flight Start")
 				return finalErr
-			}, time.Second)
+			}, time.Second, true)
 			require.ErrorIs(t, err, finalErr)
 			require.Equal(t, 1, calls)
 		})
@@ -134,7 +134,7 @@ func TestStartReleaseCommandMachineZeroTimeout(t *testing.T) {
 					}
 
 					return &flaps.FlapsError{ResponseStatusCode: http.StatusPreconditionFailed, OriginalError: errors.New("failed_precondition: machine build not ready, retry the start request")}
-				}, 0)
+				}, 0, true)
 				if readyAfter >= 0 {
 					require.NoError(t, err)
 					require.Equal(t, readyAfter+1, calls)
@@ -152,7 +152,7 @@ func TestStartReleaseCommandMachinePreservesRefusal(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		refusal := &flaps.FlapsError{ResponseStatusCode: 412, OriginalError: errors.New("failed_precondition: machine build not ready, retry the start request"), FlyRequestId: "request-fixture", TraceID: "0123456789abcdef0123456789abcdef"}
 		original := fmt.Errorf("failed to start VM fixture: %w", refusal)
-		err := startReleaseCommandMachine(t.Context(), func(context.Context) error { return original }, 500*time.Millisecond)
+		err := startReleaseCommandMachine(t.Context(), func(context.Context) error { return original }, 500*time.Millisecond, true)
 		require.ErrorIs(t, err, original)
 		require.Equal(t, refusal.FlyRequestId, flaps.GetErrorRequestID(err))
 		require.Equal(t, refusal.TraceID, flaps.GetErrorTraceID(err))
@@ -167,7 +167,7 @@ func TestStartReleaseCommandMachineCallerCancelsInFlight(t *testing.T) {
 		defer cancel()
 		go func() { time.Sleep(100 * time.Millisecond); cancel() }()
 		calls := 0
-		err := startReleaseCommandMachine(ctx, func(ctx context.Context) error { calls++; <-ctx.Done(); return ctx.Err() }, time.Minute)
+		err := startReleaseCommandMachine(ctx, func(ctx context.Context) error { calls++; <-ctx.Done(); return ctx.Err() }, time.Minute, true)
 		require.ErrorIs(t, err, context.Canceled)
 		require.Equal(t, 1, calls)
 	})

@@ -154,7 +154,7 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 	if recoveredStart == nil {
 		err = startReleaseCommandMachine(ctx, func(ctx context.Context) error {
 			return md.checkReleaseCommandStart(ctx, releaseCmdMachine.Machine(), releaseCmdMachine.Start(fly.WithoutHTTPRetries(ctx)))
-		}, md.waitTimeout)
+		}, md.waitTimeout, true)
 	} else {
 		err = recoveredStart(ctx)
 	}
@@ -440,7 +440,7 @@ func (md *machineDeployment) startRecoveredReleaseCommandMachine(ctx context.Con
 			return err
 		}
 		resp, err := md.flapsClient.Start(fly.WithoutHTTPRetries(ctx), appName, candidate.ID, nonce)
-		releaseLease = err == nil || isReleaseCommandBuildNotReady(err) || isReleaseCommandStartMigrationFailed(err)
+		releaseLease = err == nil || isReleaseCommandBuildNotReady(err)
 		if err != nil {
 			err = md.checkReleaseCommandStart(ctx, candidate, err)
 			var verifiedExit *verifiedReleaseExitError
@@ -455,7 +455,7 @@ func (md *machineDeployment) startRecoveredReleaseCommandMachine(ctx context.Con
 		}
 
 		return nil
-	}, md.waitTimeout)
+	}, md.waitTimeout, false)
 }
 
 func (md *machineDeployment) isUnstartedReleaseCommandMachine(candidate, fresh *fly.Machine, attempt string) bool {
@@ -537,7 +537,7 @@ func (md *machineDeployment) inferReleaseCommandGuest() *fly.MachineGuest {
 
 // Retry only Start responses that prove the request did not launch the guest.
 // flyd uses these while a build finishes or after a failed migration attempt.
-func startReleaseCommandMachine(ctx context.Context, start func(context.Context) error, timeout time.Duration) error {
+func startReleaseCommandMachine(ctx context.Context, start func(context.Context) error, timeout time.Duration, retryMigrationFailure bool) error {
 	// Match Machine.WaitForState: zero uses a bounded two-minute fallback.
 	if timeout == 0 {
 		timeout = 2 * time.Minute
@@ -566,7 +566,7 @@ func startReleaseCommandMachine(ctx context.Context, start func(context.Context)
 		}
 		switch {
 		case isReleaseCommandBuildNotReady(err):
-		case isReleaseCommandStartMigrationFailed(err) && !retriedMigrationFailure:
+		case retryMigrationFailure && isReleaseCommandStartMigrationFailed(err) && !retriedMigrationFailure:
 			retriedMigrationFailure = true
 		default:
 			return err

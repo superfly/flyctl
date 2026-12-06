@@ -40,6 +40,7 @@ func TestRunReleaseCommandStartTimeout(t *testing.T) {
 		wantErr       string
 		wantExitRead  int
 		wantStarts    int
+		wantNoGuest   bool
 	}{
 		{name: "ordinary start", exit: `{"exit_code":0}`},
 		{name: "migration failure then start", startStatus: http.StatusConflict, startError: "aborted: machine can't start at the moment", startRefusals: 1, exit: `{"exit_code":0}`, wantStarts: 2},
@@ -49,6 +50,7 @@ func TestRunReleaseCommandStartTimeout(t *testing.T) {
 		{name: "timeout then exit without a code", startError: timedOut, exit: `{}`, wantErr: "no explicit exit code", wantExitRead: 1},
 		{name: "other timeout still aborts", startError: "deadline_exceeded: machine still starting", exit: `{"exit_code":0}`, wantErr: "machine still starting"},
 		{name: "recovered create, timeout then exit 0", recovered: true, startError: timedOut, exit: `{"exit_code":0}`, wantExitRead: 1},
+		{name: "recovered create, migration failure", recovered: true, startStatus: http.StatusConflict, startError: "aborted: machine can't start at the moment", startRefusals: 1, wantErr: "aborted: machine can't start at the moment", wantStarts: 1, wantNoGuest: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var (
@@ -87,6 +89,12 @@ func TestRunReleaseCommandStartTimeout(t *testing.T) {
 						started = tc.startRefusals == 0
 						if started {
 							guestStarts++
+						} else if tc.wantNoGuest {
+							created.State = "failed"
+							created.Events = append([]*fly.MachineEvent{
+								{ID: "failed", Type: "launch", Status: "failed"},
+								{ID: "start", Type: "start", Status: "starting"},
+							}, created.Events...)
 						}
 						status = tc.startStatus
 						if status == 0 {
@@ -154,7 +162,11 @@ func TestRunReleaseCommandStartTimeout(t *testing.T) {
 				wantStarts = 1
 			}
 			require.Equal(t, wantStarts, starts)
-			require.Equal(t, 1, guestStarts)
+			wantGuestStarts := 1
+			if tc.wantNoGuest {
+				wantGuestStarts = 0
+			}
+			require.Equal(t, wantGuestStarts, guestStarts)
 			require.Equal(t, tc.wantExitRead, exitRead)
 		})
 	}
