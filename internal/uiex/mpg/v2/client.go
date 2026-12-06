@@ -465,6 +465,12 @@ func (c *Client) CreateDatabase(ctx context.Context, id string, input CreateData
 }
 
 func (c *Client) CreateUserWithRole(ctx context.Context, id string, input CreateUserWithRoleInput) (CreateUserWithRoleResponse, error) {
+	return mpg.RetryCreateV2User(ctx, func(ctx context.Context) (CreateUserWithRoleResponse, error) {
+		return c.createUserWithRole(ctx, id, input)
+	})
+}
+
+func (c *Client) createUserWithRole(ctx context.Context, id string, input CreateUserWithRoleInput) (CreateUserWithRoleResponse, error) {
 	var response CreateUserWithRoleResponse
 
 	cfg := config.FromContext(ctx)
@@ -483,7 +489,7 @@ func (c *Client) CreateUserWithRole(ctx context.Context, id string, input Create
 	req.Header.Add("Authorization", "Bearer "+cfg.Tokens.GraphQL())
 	req.Header.Add("Content-Type", "application/json")
 
-	res, err := c.HTTPClient().Do(req.WithContext(fly.WithoutHTTPRetries(ctx)))
+	res, err := c.HTTPClient().Do(req)
 	if err != nil {
 		return response, mpg.TransportCreateUserError(id, err)
 	}
@@ -524,7 +530,7 @@ func (c *Client) CreateUserWithRole(ctx context.Context, id string, input Create
 	case http.StatusForbidden:
 		return response, fmt.Errorf("access denied: you don't have permission to create users for cluster %s", id)
 	default:
-		return response, mpg.CreateUserError(id, res.StatusCode, body)
+		return response, mpg.V2CreateUserError(id, res.StatusCode, body, res.Header.Get("Retry-After"))
 	}
 }
 
