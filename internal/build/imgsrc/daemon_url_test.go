@@ -26,6 +26,18 @@ func TestBuilderAPIURL(t *testing.T) {
 			path:       "/flyio/v1/extendDeadline",
 			want:       "http://[fdaa:49:2bd7::2]:8080/flyio/v1/extendDeadline",
 		},
+		{
+			name:       "wireguardless",
+			daemonHost: "https://fly-builder-example.fly.dev",
+			path:       "/flyio/v1/extendDeadline",
+			want:       "http://fly-builder-example.fly.dev/flyio/v1/extendDeadline",
+		},
+		{
+			name:       "wireguardless custom port",
+			daemonHost: "https://fly-builder-example.fly.dev:8443",
+			path:       "/flyio/v1/extendDeadline",
+			want:       "http://fly-builder-example.fly.dev/flyio/v1/extendDeadline",
+		},
 	}
 
 	for _, tc := range tests {
