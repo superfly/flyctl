@@ -99,7 +99,9 @@ Make sure to update the Dockerfile to use an image that is compatible with the P
 
 	if checksPass(sourceDir, fileExists("Pipfile")) {
 		vars["pipenv"] = true
-	} else if checksPass(sourceDir, fileExists("pyproject.toml")) {
+	} else if checksPass(sourceDir, fileExists("pyproject.toml")) && checksPass(sourceDir, fileExists("poetry.lock")) {
+		// A pyproject.toml alone may only hold tool config (ruff, pytest); the
+		// Poetry Dockerfile needs poetry.lock.
 		vars["poetry"] = true
 	}
 

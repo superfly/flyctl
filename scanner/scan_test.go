@@ -209,6 +209,23 @@ func TestScanDjango(t *testing.T) {
 
 		assert.Equal(t, "Django", si.Family)
 	})
+
+	t.Run("requirements.txt with a tool-only pyproject.toml", func(t *testing.T) {
+		si := scanFiles(t, map[string]string{
+			"requirements.txt": "Django==5.0\n",
+			"pyproject.toml":   "[tool.ruff]\nline-length = 100\n",
+		})
+		require.NotNil(t, si)
+
+		var dockerfile string
+		for _, f := range si.Files {
+			if f.Path == "Dockerfile" {
+				dockerfile = string(f.Contents)
+			}
+		}
+		assert.Contains(t, dockerfile, "pip install -r /tmp/requirements.txt")
+		assert.NotContains(t, dockerfile, "poetry.lock")
+	})
 }
 
 func TestScanDotnet(t *testing.T) {
