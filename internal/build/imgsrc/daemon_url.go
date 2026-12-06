@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"strings"
 )
 
 func builderAPIURL(daemonHost, path string) (string, error) {
@@ -22,6 +23,9 @@ func builderAPIURL(daemonHost, path string) (string, error) {
 		// Keep the request URL as HTTP so the transport does not start a
 		// second TLS handshake, but omit :8080 from the Host header.
 		parsed.Host = hostname
+		if strings.Contains(hostname, ":") {
+			parsed.Host = "[" + hostname + "]"
+		}
 		parsed.Scheme = "http"
 	} else {
 		parsed.Host = net.JoinHostPort(hostname, "8080")
