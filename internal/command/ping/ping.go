@@ -5,9 +5,11 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"maps"
 	"net"
 	"os"
 	"os/signal"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -28,17 +30,19 @@ import (
 func New() *cobra.Command {
 	var (
 		long = strings.Trim(`
-Test connectivity with ICMP ping messages.
+Send ICMP ping messages over WireGuard to a host in an organization's
+private network, and print each reply with its round-trip time.
 
-This runs over WireGuard; tell us which WireGuard tunnel to use by
-running from within an app directory (with a 'fly.toml'), passing the
-'-a' flag with an app name, or the '-o' flag with an org name.
+The target can be a .internal DNS name (such as my-app.internal), a 6PN
+address starting with fdaa:, or "gateway". A name is pinged at every
+address it resolves to. With no target, it pings the WireGuard gateway, the
+first hop into the network, which checks that your WireGuard connection
+works.
 
-With no arguments, test connectivity to your gateway, the first hop
-in our network, to see if your WireGuard connection is working.
-
-The target argument can be either a ".internal" DNS name in our network
-(the name of your application) or "gateway".
+The organization is the one set with `+"`-o`"+` or `+"`FLY_ORG`"+`, or else the
+organization of the app from `+"`-a`"+`, `+"`FLY_APP`"+` or fly.toml; without any of
+these, the command fails. Pings run until you press Ctrl+C unless you set
+`+"`--count`"+`.
 `, "\n")
 		short = `Test connectivity with ICMP ping messages`
 	)
@@ -272,20 +276,47 @@ func run(ctx context.Context) error {
 	stp := make(chan os.Signal, 1)
 	signal.Notify(stp, syscall.SIGINT, syscall.SIGTERM)
 
-	for i := 0; count == 0 || i <= count; i++ {
-		select {
-		case <-stp:
-			return nil
-		case <-ticker.C:
-		}
-
-		for target := range targets {
+	return sendProbes(count, ticker.C, stp, max(interval, time.Second), func(seq int) error {
+		// The region lookups above add targets while probes are sent.
+		for _, target := range targetAddrs(&mu, targets) {
 			// BUG(tqbf): stop re-parsing these stupid addresses
-			_, err = pinger.WriteTo(EchoRequest(0, i, time.Now(), pad), &net.IPAddr{IP: net.ParseIP(target)})
+			_, err := pinger.WriteTo(EchoRequest(0, seq, time.Now(), pad), &net.IPAddr{IP: net.ParseIP(target)})
 			if err != nil {
 				return err
 			}
 		}
+
+		return nil
+	})
+}
+
+// targetAddrs copies the addresses in targets under mu, so they can be probed
+// without holding the lock.
+func targetAddrs(mu *sync.RWMutex, targets map[string]string) []string {
+	mu.RLock()
+	defer mu.RUnlock()
+
+	return slices.Collect(maps.Keys(targets))
+}
+
+// sendProbes calls send on every tick, count times or until stopped if count
+// is 0. After the last probe it waits for its replies to arrive.
+func sendProbes(count int, ticks <-chan time.Time, stop <-chan os.Signal, replyWait time.Duration, send func(seq int) error) error {
+	for i := 0; count == 0 || i < count; i++ {
+		select {
+		case <-stop:
+			return nil
+		case <-ticks:
+		}
+
+		if err := send(i); err != nil {
+			return err
+		}
+	}
+
+	select {
+	case <-stop:
+	case <-time.After(replyWait):
 	}
 
 	return nil

@@ -14,6 +14,7 @@ import (
 	"github.com/superfly/flyctl/internal/appsecrets"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/haikunator"
+	"github.com/superfly/flyctl/internal/requestauth"
 	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/internal/uiexutil"
@@ -22,6 +23,7 @@ import (
 )
 
 type Provisioner struct {
+	orgID                 uint64
 	orgSlug               string
 	orgTrial              bool
 	orgPaidPlan           bool
@@ -33,6 +35,7 @@ type Provisioner struct {
 
 func NewProvisionerUiexOrg(org *uiex.Organization) *Provisioner {
 	return &Provisioner{
+		orgID:                 org.InternalNumericID,
 		orgSlug:               org.Slug,
 		orgTrial:              org.BillingStatus == uiex.BillingStatusTrialActive,
 		orgPaidPlan:           org.PaidPlan,
@@ -43,6 +46,7 @@ func NewProvisionerUiexOrg(org *uiex.Organization) *Provisioner {
 
 func NewBuildkitProvisioner(org *uiex.Organization, addr, image string) *Provisioner {
 	return &Provisioner{
+		orgID:                 org.InternalNumericID,
 		orgSlug:               org.Slug,
 		orgPaidPlan:           org.PaidPlan,
 		orgRemoteBuilderImage: org.RemoteBuilderImage,
@@ -75,7 +79,7 @@ func (p *Provisioner) image() string {
 func (p *Provisioner) GetRemoteBuilderApp(ctx context.Context) (*flaps.App, error) {
 	flapsClient := flapsutil.ClientFromContext(ctx)
 
-	apps, err := flapsClient.ListApps(ctx, flaps.ListAppsRequest{
+	apps, err := flapsClient.ListApps(requestauth.WithOrganizations(ctx, p.orgID), flaps.ListAppsRequest{
 		OrgSlug: p.orgSlug,
 		AppRole: appRoleRemoteBuilder,
 	})
@@ -91,6 +95,7 @@ func (p *Provisioner) GetRemoteBuilderApp(ctx context.Context) (*flaps.App, erro
 }
 
 func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, recreateBuilder bool) (*fly.Machine, *flaps.App, error) {
+	ctx = requestauth.WithOrganizations(ctx, p.orgID)
 	ctx, span := tracing.GetTracer().Start(ctx, "ensure_builder")
 	defer span.End()
 
@@ -217,22 +222,20 @@ const (
 // validateBuilder returns a machine if it is available for building images.
 func (p *Provisioner) validateBuilder(ctx context.Context, app *flaps.App) (*fly.Machine, error) {
 	machine, err := p.validateBuilderMachine(ctx, app)
-	if err != nil {
+	if err != nil && !errors.Is(err, BuilderMachineNotStarted) {
 		// validateBuilderMachine returns a machine even if there is an error.
 		return machine, err
 	}
 
-	// Don't run extra checks for non-Buildkit cases.
-	if !p.UseBuildkit() {
-		return machine, nil
+	if isBuildkitMachine(machine) != p.UseBuildkit() {
+		return nil, ShouldReplaceBuilderMachine
 	}
 
-	// If not, make sure the machine is configured for Buildkit.
-	if len(machine.Config.Services) == 1 && machine.Config.Services[0].InternalPort == buildkitGRPCPort {
-		return machine, nil
-	}
+	return machine, err
+}
 
-	return nil, ShouldReplaceBuilderMachine
+func isBuildkitMachine(machine *fly.Machine) bool {
+	return machine.Config != nil && len(machine.Config.Services) == 1 && machine.Config.Services[0].InternalPort == buildkitGRPCPort
 }
 
 func (p *Provisioner) validateBuilderMachine(ctx context.Context, app *flaps.App) (*fly.Machine, error) {
@@ -361,6 +364,7 @@ func validateBuilderMachines(ctx context.Context, flapsClient flapsutil.FlapsCli
 }
 
 func (p *Provisioner) createBuilder(ctx context.Context, region, builderName string) (app *flaps.App, mach *fly.Machine, retErr error) {
+	ctx = requestauth.WithOrganizations(ctx, p.orgID)
 	buildkit := p.UseBuildkit()
 
 	ctx, span := tracing.GetTracer().Start(ctx, "create_builder")
@@ -608,9 +612,6 @@ func startOrRestartBuilderMachine(ctx context.Context, appName string, builderMa
 			var flapsErr *flaps.FlapsError
 			if errors.As(err, &flapsErr) {
 				message := err.Error()
-				if flapsErr.ResponseStatusCode == http.StatusConflict && strings.Contains(message, "machine still attempting to start") {
-					return nil, nil // Join the other caller's start in the readiness wait below.
-				}
 				if flapsErr.ResponseStatusCode == http.StatusPreconditionFailed &&
 					(strings.Contains(message, "machine still stopping, refusing to start") ||
 						strings.Contains(message, "machine still active, refusing to start") ||
@@ -627,6 +628,13 @@ func startOrRestartBuilderMachine(ctx context.Context, appName string, builderMa
 		err = flapsClient.Restart(ctx, appName, fly.RestartMachineInput{
 			ID: builderMachine.ID,
 		}, "")
+	}
+	if err != nil && (builderMachine.State == "stopped" || builderMachine.State == "stopping") {
+		var apiErr *flaps.FlapsError
+		if errors.As(err, &apiErr) && apiErr.ResponseStatusCode == http.StatusConflict &&
+			strings.TrimPrefix(apiErr.Error(), "aborted: ") == "machine still attempting to start" {
+			err = nil // A start is already in progress. Wait for readiness below.
+		}
 	}
 	if err != nil {
 		if strings.Contains(err.Error(), "could not reserve resource for machine") ||

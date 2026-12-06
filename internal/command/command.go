@@ -69,7 +69,6 @@ func New(usage, short, long string, fn Runner, p ...preparers.Preparer) *cobra.C
 // I don't like this, but it's shippable until someone else fixes it
 var commonPreparers = []preparers.Preparer{
 	preparers.ApplyAliases,
-	determineHostname,
 	determineWorkingDir,
 	preparers.DetermineConfigDir,
 	ensureConfigDirExists,
@@ -201,18 +200,6 @@ func finalize(ctx context.Context) {
 				Warnf("failed saving cache to %s: %v", path, err)
 		}
 	}
-}
-
-func determineHostname(ctx context.Context) (context.Context, error) {
-	h, err := os.Hostname()
-	if err != nil {
-		return nil, fmt.Errorf("failed determining hostname: %w", err)
-	}
-
-	logger.FromContext(ctx).
-		Debugf("determined hostname: %q", h)
-
-	return state.WithHostname(ctx, h), nil
 }
 
 func determineWorkingDir(ctx context.Context) (context.Context, error) {
@@ -712,12 +699,13 @@ func handleReLogin(ctx context.Context, reason string) (context.Context, error) 
 			return nil, reloginError(reason)
 		}
 
-		// Attempt to log the user in
-		token, err := webauth.RunWebLogin(ctx, false)
-		if err != nil {
-			return nil, err
+		loginCtx, closeSession := fly.WithCLISessionClient(ctx)
+		token, err := webauth.RunWebLogin(loginCtx, false)
+		if err == nil {
+			err = webauth.SaveToken(loginCtx, token)
 		}
-		if err := webauth.SaveToken(ctx, token); err != nil {
+		closeSession()
+		if err != nil {
 			return nil, err
 		}
 
@@ -1043,10 +1031,19 @@ func ChangeWorkingDirectory(ctx context.Context, wd string) (context.Context, er
 
 // Match canonical Cobra names so aliases emit the same trace root.
 func workflowCommand(cmd *cobra.Command) string {
+	if cmd.Parent() != nil && cmd.Parent().Parent() != nil &&
+		cmd.Parent().Parent().Parent() == cmd.Root() &&
+		cmd.Parent().Parent().Name() == "mpg" && cmd.Parent().Name() == "users" && cmd.Name() == "rotate-password" {
+		return "cmd.mpg.users.rotate-password"
+	}
 	if cmd.Parent() == nil || cmd.Parent().Parent() == nil || cmd.Parent().Parent().Parent() != nil {
 		return ""
 	}
 	switch cmd.Parent().Name() + " " + cmd.Name() {
+	case "apps create":
+		return "cmd.apps.create"
+	case "apps destroy":
+		return "cmd.apps.destroy"
 	case "machine run":
 		shell, _ := cmd.Flags().GetBool("shell")
 		buildOnly, _ := cmd.Flags().GetBool("build-only")
@@ -1088,6 +1085,8 @@ func workflowCommand(cmd *cobra.Command) string {
 		return "cmd.mpg.create"
 	case "mpg attach":
 		return "cmd.mpg.attach"
+	case "mpg connect":
+		return "cmd.mpg.connect"
 	case "secrets set":
 		return "cmd.secrets.set"
 	}

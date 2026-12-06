@@ -1,0 +1,181 @@
+package machine
+
+import (
+	"maps"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	fly "github.com/superfly/fly-go"
+)
+
+// httpPort exposes a service; services without ports are dropped.
+var httpPort = []fly.MachinePort{{Port: fly.Pointer(80), Handlers: []string{"http"}}}
+
+func TestDetermineMachineConfigForRun(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		args     []string
+		initial  fly.MachineConfig
+		interact bool
+		check    func(t *testing.T, c *fly.MachineConfig)
+	}{
+		{
+			name: "command from arguments, env and metadata merge",
+			args: []string{"--env", "A=1", "--metadata", "team=growth", "--entrypoint", "/bin/sh -c", "nginx", "echo", "hi there"},
+			initial: fly.MachineConfig{
+				Env:      map[string]string{"KEEP": "yes", "A": "0"},
+				Metadata: map[string]string{"owner": "me"},
+			},
+			check: func(t *testing.T, c *fly.MachineConfig) {
+				require.Equal(t, []string{"echo", "hi there"}, c.Init.Cmd)
+				require.Equal(t, []string{"/bin/sh", "-c"}, c.Init.Entrypoint)
+				require.Equal(t, map[string]string{"KEEP": "yes", "A": "1"}, c.Env)
+				require.Equal(t, map[string]string{"owner": "me", "team": "growth"}, c.Metadata)
+				require.Nil(t, c.Restart, "a new machine without a schedule keeps the platform default restart policy")
+			},
+		},
+		{
+			name:     "interactive shell sleeps instead of running the image's command",
+			args:     []string{"nginx"},
+			interact: true,
+			check: func(t *testing.T, c *fly.MachineConfig) {
+				require.Equal(t, []string{"/bin/sleep", "inf"}, c.Init.Exec)
+				require.Nil(t, c.Init.Cmd)
+			},
+		},
+		{
+			name: "scheduled machine restarts on failure",
+			args: []string{"--schedule", "daily"},
+			check: func(t *testing.T, c *fly.MachineConfig) {
+				require.Equal(t, "daily", c.Schedule)
+				require.Equal(t, &fly.MachineRestart{Policy: fly.MachineRestartPolicyOnFailure}, c.Restart)
+			},
+		},
+		{
+			name:    "auto-destroy needs restart policy no",
+			initial: fly.MachineConfig{AutoDestroy: true},
+			check: func(t *testing.T, c *fly.MachineConfig) {
+				require.Equal(t, &fly.MachineRestart{Policy: fly.MachineRestartPolicyNo}, c.Restart)
+			},
+		},
+		{
+			name: "deprecated on-fail means on-failure",
+			args: []string{"--restart", "on-fail"},
+			check: func(t *testing.T, c *fly.MachineConfig) {
+				require.Equal(t, &fly.MachineRestart{Policy: fly.MachineRestartPolicyOnFailure}, c.Restart)
+			},
+		},
+		{
+			name: "rootfs and swap",
+			args: []string{"--rootfs-persist", "restart", "--rootfs-size", "2gb", "--swap-size", "512"},
+			check: func(t *testing.T, c *fly.MachineConfig) {
+				require.Equal(t, &fly.MachineRootfs{Persist: fly.MachinePersistRootfsRestart, SizeGB: 2}, c.Rootfs)
+				require.Equal(t, 512, *c.Init.SwapSizeMB)
+			},
+		},
+		{
+			name: "dns registration and kernel args",
+			args: []string{"--skip-dns-registration", "--kernel-arg", "quiet"},
+			check: func(t *testing.T, c *fly.MachineConfig) {
+				require.True(t, c.DNS.SkipRegistration)
+				require.Equal(t, []string{"quiet"}, c.Guest.KernelArgs)
+			},
+		},
+		{
+			name: "autostop and autostart apply to every service and port the deprecated field",
+			args: []string{"--autostop=suspend", "--autostart=false"},
+			initial: fly.MachineConfig{
+				DisableMachineAutostart: fly.Pointer(true),
+				Services:                []fly.MachineService{{InternalPort: 8080, Ports: httpPort}, {InternalPort: 9090, Ports: httpPort}},
+			},
+			check: func(t *testing.T, c *fly.MachineConfig) {
+				require.Nil(t, c.DisableMachineAutostart)
+				for _, s := range c.Services {
+					require.Equal(t, fly.MachineAutostopSuspend, *s.Autostop)
+					require.False(t, *s.Autostart)
+				}
+			},
+		},
+		{
+			name: "boolean autostop is still accepted",
+			args: []string{"--autostop=false"},
+			initial: fly.MachineConfig{
+				Services: []fly.MachineService{{InternalPort: 8080, Ports: httpPort}},
+			},
+			check: func(t *testing.T, c *fly.MachineConfig) {
+				require.Equal(t, fly.MachineAutostopOff, *c.Services[0].Autostop)
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := flagContext(t, newRun(), tc.args...)
+			initialEnv := maps.Clone(tc.initial.Env)
+			c, err := determineMachineConfig(ctx, &determineMachineConfigInput{
+				initialMachineConf: tc.initial,
+				appName:            testApp,
+				interact:           tc.interact,
+			})
+			require.NoError(t, err)
+			tc.check(t, c)
+			require.Equal(t, initialEnv, tc.initial.Env, "the initial config must not be modified")
+		})
+	}
+}
+
+func TestDetermineMachineConfigForUpdateCommand(t *testing.T) {
+	initial := fly.MachineConfig{
+		Init:    fly.MachineInit{Cmd: []string{"old"}},
+		Restart: &fly.MachineRestart{Policy: fly.MachineRestartPolicyAlways},
+	}
+	for _, tc := range []struct {
+		args []string
+		want []string
+	}{
+		{nil, []string{"old"}},
+		{[]string{"--command", "bin/rails server -b '0.0.0.0'"}, []string{"bin/rails", "server", "-b", "0.0.0.0"}},
+		{[]string{"--command", "  "}, nil},
+	} {
+		ctx := flagContext(t, newUpdate(), append(tc.args, "m1")...)
+		c, err := determineMachineConfig(ctx, &determineMachineConfigInput{initialMachineConf: initial, appName: testApp, updating: true})
+		require.NoError(t, err)
+		require.Equal(t, tc.want, c.Init.Cmd, "args %q", tc.args)
+		require.Equal(t, initial.Restart, c.Restart, "an update keeps the existing restart policy")
+	}
+
+	ctx := flagContext(t, newUpdate(), "--command", `"unterminated`, "m1")
+	_, err := determineMachineConfig(ctx, &determineMachineConfigInput{initialMachineConf: initial, appName: testApp, updating: true})
+	require.ErrorContains(t, err, "invalid command")
+}
+
+func TestDetermineMachineConfigContainers(t *testing.T) {
+	initial := fly.MachineConfig{Containers: []*fly.ContainerConfig{{Name: "sidecar"}, {Name: "app"}}}
+
+	ctx := flagContext(t, newRun(), "--container", "nope")
+	_, err := determineMachineConfig(ctx, &determineMachineConfigInput{initialMachineConf: initial, appName: testApp})
+	require.EqualError(t, err, `container "nope" not found`)
+}
+
+func TestDetermineMachineConfigRejectsBadFlags(t *testing.T) {
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"--restart", "sometimes"}, "invalid restart provided"},
+		{[]string{"--rootfs-persist", "forever"}, "invalid rootfs-persist value"},
+		{[]string{"--rootfs-size", "lots"}, "invalid rootfs size"},
+		{[]string{"--swap-size", "0"}, "--swap-size must be greater than zero"},
+		{[]string{"--swap-size", "huge"}, "invalid swap size"},
+		{[]string{"--env", "NOEQUALS"}, "invalid key/value pairs specified for flag env"},
+		{[]string{"--metadata", "NOEQUALS"}, "invalid key/value pairs specified for flag metadata"},
+		{[]string{"--entrypoint", `"unterminated`}, "invalid entrypoint"},
+		{[]string{"--autostop=sometimes"}, `invalid autostop value "sometimes"`},
+	} {
+		ctx := flagContext(t, newRun(), tc.args...)
+		_, err := determineMachineConfig(ctx, &determineMachineConfigInput{
+			initialMachineConf: fly.MachineConfig{Services: []fly.MachineService{{InternalPort: 80, Ports: httpPort}}},
+			appName:            testApp,
+		})
+		require.Error(t, err, "args %q", tc.args)
+		require.ErrorContains(t, err, tc.want, "args %q", tc.args)
+	}
+}

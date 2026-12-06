@@ -19,8 +19,13 @@ data, leaving the source cluster unchanged. The fork is provisioned
 asynchronously in the same organization and billed separately.
 
 The fork uses the source cluster's plan unless --plan picks a different one,
-including a smaller one.`
-		short = "Fork MPG cluster into a new cluster from its current data."
+including a smaller one. The command returns once the fork starts and
+prints the new cluster's ID; check on it with ` + "`fly mpg status`" + `.
+
+With no cluster ID, you pick an organization (unless FLY_ORG is set) and a
+cluster from lists in a terminal; without a terminal, the cluster ID is
+required. Not available for v1 clusters.`
+		short = "Fork a Managed Postgres cluster into a new cluster"
 		usage = "fork [CLUSTER_ID]"
 	)
 
@@ -28,6 +33,8 @@ including a smaller one.`
 		command.RequireSession,
 		requireMacaroonToken,
 	)
+	cmd.Example = `  fly mpg fork <CLUSTER_ID>
+  fly mpg fork <CLUSTER_ID> --name my-db-staging --plan Basic`
 
 	cmd.Args = cobra.MaximumNArgs(1)
 

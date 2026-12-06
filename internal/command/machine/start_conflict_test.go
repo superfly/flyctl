@@ -7,7 +7,9 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -34,15 +36,51 @@ func TestMayAlreadyBeStarting(t *testing.T) {
 		{http.StatusPreconditionFailed, "machine getting replaced, refusing to start", false},
 		{http.StatusConflict, "aborted: machine still attempting to start", true},
 		{http.StatusConflict, "machine still attempting to start", true},
+		{http.StatusRequestTimeout, "deadline_exceeded: machine still starting", true},
+		{http.StatusRequestTimeout, "machine still starting", false},
+		{http.StatusConflict, "deadline_exceeded: machine still starting", false},
 	} {
 		err := fmt.Errorf("start: %w", &flaps.FlapsError{ResponseStatusCode: tc.status, OriginalError: errors.New(tc.message)})
-		if got := startRefusedWhileCreated(err) || startAlreadyInProgress(err); got != tc.want {
+		message := startPreconditionMessage(err)
+		if got := message == refusedWhileCreated || message == buildNotReady || startAlreadyInProgress(err) || startTimedOutWhileStarting(err); got != tc.want {
 			t.Errorf("status %d, message %q: got %v, want %v", tc.status, tc.message, got, tc.want)
 		}
 	}
 }
 
-func TestStartAfterCreation(t *testing.T) {
+func TestStartSelectedAfterRequestTimeout(t *testing.T) {
+	const path = "/v1/apps/test-app/machines/test-machine"
+	starts, waits := 0, 0
+	client, err := flaps.NewWithOptions(t.Context(), flaps.NewClientOpts{Transport: startTransport(func(r *http.Request) (*http.Response, error) {
+		status, body := http.StatusOK, "{}"
+		switch r.Method + " " + r.URL.Path {
+		case "POST " + path + "/start":
+			starts++
+			status = http.StatusRequestTimeout
+			body = `{"error":"deadline_exceeded: machine still starting"}`
+		case "GET " + path + "/wait":
+			waits++
+			require.Equal(t, "v1", r.URL.Query().Get("version"))
+			require.Equal(t, []string{"started"}, r.URL.Query()["state"])
+		default:
+			return nil, fmt.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+
+		return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})})
+	require.NoError(t, err)
+	cmd := newStart()
+	require.NoError(t, cmd.ParseFlags([]string{"test-machine"}))
+	ios, _, out, _ := iostreams.Test()
+	ctx := iostreams.NewContext(flag.NewContext(t.Context(), cmd.Flags()), ios)
+	err = startSelected(flapsutil.NewContextWithClient(ctx, client), "test-app", &fly.Machine{ID: "test-machine", Version: "v1", LeaseNonce: "held"}, false)
+	require.NoError(t, err)
+	require.Equal(t, 1, starts)
+	require.Equal(t, 1, waits)
+	require.Contains(t, out.String(), "test-machine has been started")
+}
+
+func TestStartAfterRefusal(t *testing.T) {
 	original := &fly.Machine{ID: "machine", Version: "v1", LeaseNonce: "original"}
 	for _, tc := range []struct {
 		name, state, version, nonce         string
@@ -70,7 +108,7 @@ func TestStartAfterCreation(t *testing.T) {
 					return &fly.MachineStartResponse{}, nil
 				},
 			}
-			confirmed, err := startAfterCreation(flapsutil.NewContextWithClient(t.Context(), client), "app", original)
+			confirmed, err := startIfStillIn(flapsutil.NewContextWithClient(t.Context(), client), "app", original, fly.MachineStateStopped)
 			if confirmed != tc.wantConfirmed || (err != nil) != tc.wantError || (starts == 1) != tc.wantRetry || starts > 1 {
 				t.Fatalf("confirmed=%v starts=%d err=%v", confirmed, starts, err)
 			}
@@ -82,17 +120,23 @@ type startTransport func(*http.Request) (*http.Response, error)
 
 func (f startTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
-func TestRunMachineStartDuringCreation(t *testing.T) {
+func TestRunMachineStartDuringBuild(t *testing.T) {
+	const created = "unable to start machine from current state: 'created'"
+	const building = "machine build not ready, retry the start request"
 	for _, tc := range []struct {
-		settledState string
-		wantStarts   int
+		name, initialState, refusal, settledState string
+		retryRefused                              bool
+		wantStarts, wantWaits                     int
 	}{
-		{"started", 1},
-		{"stopped", 2},
+		{"created then started", "created", created, "started", false, 1, 1},
+		{"building then started", "stopped", building, "started", false, 1, 0},
+		{"created then stopped", "created", created, "stopped", false, 2, 1},
+		{"build finishes", "stopped", building, "stopped", false, 2, 0},
+		{"build still pending", "stopped", building, "stopped", true, 2, 0},
 	} {
-		t.Run(tc.settledState, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			const path = "/v1/apps/test-app/machines/test-machine"
-			state := "created"
+			state := tc.initialState
 			starts, waits := 0, 0
 			client, err := flaps.NewWithOptions(t.Context(), flaps.NewClientOpts{Transport: startTransport(func(r *http.Request) (*http.Response, error) {
 				status, body := http.StatusOK, "{}"
@@ -104,10 +148,13 @@ func TestRunMachineStartDuringCreation(t *testing.T) {
 				case "POST " + path + "/start":
 					starts++
 					require.Equal(t, []string{"held"}, r.Header[flaps.NonceHeader])
-					if starts == 1 {
-						require.Equal(t, "created", state)
+					if starts == 1 || tc.retryRefused {
+						require.Equal(t, tc.initialState, state)
 						status = http.StatusPreconditionFailed
-						body = `{"error":"failed_precondition: unable to start machine from current state: 'created'"}`
+						body = fmt.Sprintf(`{"error":%q}`, "failed_precondition: "+tc.refusal)
+						if tc.refusal == building {
+							state = tc.settledState
+						}
 					} else {
 						require.Equal(t, "stopped", state)
 						state = "started"
@@ -131,10 +178,305 @@ func TestRunMachineStartDuringCreation(t *testing.T) {
 			ios, _, out, _ := iostreams.Test()
 			ctx := iostreams.NewContext(flag.NewContext(t.Context(), cmd.Flags()), ios)
 			ctx = appconfig.WithName(ctx, "test-app")
-			require.NoError(t, runMachineStart(flapsutil.NewContextWithClient(ctx, client)))
-			require.Equal(t, 1, waits)
+			err = runMachineStart(flapsutil.NewContextWithClient(ctx, client))
+			require.Equal(t, tc.wantWaits, waits)
 			require.Equal(t, tc.wantStarts, starts)
+			if tc.retryRefused {
+				require.ErrorContains(t, err, "failed_precondition: "+tc.refusal)
+				require.NotContains(t, out.String(), "test-machine has been started")
+				return
+			}
+			require.NoError(t, err)
 			require.Contains(t, out.String(), "test-machine has been started")
+		})
+	}
+}
+
+func TestRunMachineStartDuringReplacement(t *testing.T) {
+	for _, tc := range []struct {
+		name, successor                   string
+		cancel, leaseChanged, refuseAgain bool
+	}{
+		{name: "GET before marker", successor: "stopped"},
+		{name: "already started", successor: "started"},
+		{name: "canceled", cancel: true},
+		{name: "timeout"},
+		{name: "lease changed", successor: "stopped", leaseChanged: true},
+		{name: "second replacement", successor: "stopped", refuseAgain: true},
+	} {
+		test := func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			const prefix = "/v1/apps/test-app/machines/"
+			const refusal = `{"error":"failed_precondition: machine getting replaced, refusing to start. Retry the start request after the replacement finishes"}`
+			var mu sync.Mutex
+			holds := map[string]string{}
+			starts := map[string]int{}
+			waits := map[string]int{}
+			healthReads := 0
+			began := time.Now()
+			version := "v1"
+			client, err := flaps.NewWithOptions(ctx, flaps.NewClientOpts{Transport: startTransport(func(r *http.Request) (*http.Response, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				id, action, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, prefix), "/")
+				status, body := 200, "{}"
+				switch r.Method + " " + action {
+				case "GET ":
+					state, checks := "stopped", "[]"
+					if id == "target" && starts[id] > 0 {
+						if version == "v1" {
+							require.Empty(t, holds, "all original leases must be released before recovery")
+							require.Equal(t, 1, starts["other"])
+							if tc.cancel {
+								cancel()
+								state = "replacing"
+							} else if tc.name != "timeout" && time.Since(began) >= 30*time.Second {
+								version = "v2"
+								state = tc.successor
+							}
+						} else {
+							state = "started"
+							if !tc.leaseChanged {
+								healthReads++
+							}
+						}
+						checks = `[{"name":"ready","status":"passing"}]`
+					}
+					body = fmt.Sprintf(`{"id":%q,"instance_id":%q,"version":%q,"state":%q,"host_status":"ok","checks":%s}`, id, version, version, state, checks)
+				case "POST lease":
+					require.Empty(t, holds[id])
+					holds[id] = id + "-" + version
+					v := version
+					if tc.leaseChanged && version == "v2" {
+						v = "v3"
+					}
+					body = fmt.Sprintf(`{"data":{"nonce":%q,"version":%q}}`, holds[id], v)
+				case "DELETE lease":
+					require.NotEmpty(t, holds[id])
+					require.Equal(t, []string{holds[id]}, r.Header[flaps.NonceHeader])
+					delete(holds, id)
+				case "POST start":
+					require.Equal(t, id+"-"+version, holds[id])
+					require.Equal(t, []string{holds[id]}, r.Header[flaps.NonceHeader])
+					starts[id]++
+					if id == "target" && (starts[id] == 1 || tc.refuseAgain) {
+						status = 412
+						body = refusal
+					}
+				case "GET wait":
+					require.Equal(t, []string{"started"}, r.URL.Query()["state"])
+					waits[id]++
+					if id == "target" {
+						time.Sleep(35 * time.Second)
+						require.NoError(t, r.Context().Err())
+					}
+				default:
+					return nil, fmt.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+				}
+
+				return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+			})})
+			require.NoError(t, err)
+			cmd := newStart()
+			require.NoError(t, cmd.ParseFlags([]string{"--wait", "target", "other"}))
+			ios, _, out, _ := iostreams.Test()
+			ctx = iostreams.NewContext(flag.NewContext(ctx, cmd.Flags()), ios)
+			ctx = appconfig.WithName(ctx, "test-app")
+			err = runMachineStart(flapsutil.NewContextWithClient(ctx, client))
+			require.Empty(t, holds)
+			require.NotContains(t, out.String(), "Releasing lease")
+			require.Equal(t, 1, starts["other"])
+			require.Equal(t, 1, waits["other"])
+			switch {
+			case tc.name == "timeout":
+				require.Equal(t, time.Minute, time.Since(began))
+				require.True(t, refusedReplacementStart(err))
+				require.NotErrorIs(t, err, context.DeadlineExceeded)
+				require.ErrorContains(t, err, "Retry the start request")
+			case tc.cancel:
+				require.ErrorIs(t, err, context.Canceled)
+			case tc.leaseChanged:
+				require.ErrorContains(t, err, "changed while acquiring")
+			case tc.refuseAgain:
+				require.True(t, refusedReplacementStart(err))
+			default:
+				require.NoError(t, err)
+				require.Equal(t, 1, healthReads)
+				require.Contains(t, out.String(), "target has been started")
+			}
+			if tc.successor == "stopped" && !tc.leaseChanged {
+				require.Equal(t, 2, starts["target"])
+				if !tc.refuseAgain {
+					require.Equal(t, 1, waits["target"])
+				}
+			} else {
+				require.Equal(t, 1, starts["target"])
+				require.Zero(t, waits["target"])
+			}
+		}
+		t.Run(tc.name, func(t *testing.T) { synctest.Test(t, test) })
+	}
+}
+
+func TestRefusedReplacementStart(t *testing.T) {
+	const refusal = "machine getting replaced, refusing to start"
+	for _, tc := range []struct {
+		status  int
+		message string
+		want    bool
+	}{
+		{412, refusal, true},
+		{412, "failed_precondition: " + refusal + ". Retry the start request after the replacement finishes", true},
+		{409, refusal, false},
+		{412, "machine changed while waiting for build; retry the start request", false},
+		{412, refusal + " for another reason", false},
+	} {
+		err := &flaps.FlapsError{ResponseStatusCode: tc.status, OriginalError: errors.New(tc.message)}
+		require.Equal(t, tc.want, refusedReplacementStart(err), "%d %s", tc.status, tc.message)
+	}
+}
+
+func TestStartRefusedWhileStopping(t *testing.T) {
+	const stopping = "unable to start machine from current state: 'stopping'"
+	for _, tc := range []struct {
+		status  int
+		message string
+		want    bool
+	}{
+		{412, "failed_precondition: " + stopping, true},
+		{412, stopping, true},
+		{409, stopping, false},
+		{412, "machine still stopping, refusing to start", false},
+		{412, "unable to start machine from current state: 'created'", false},
+	} {
+		err := fmt.Errorf("start: %w", &flaps.FlapsError{ResponseStatusCode: tc.status, OriginalError: errors.New(tc.message)})
+		require.Equal(t, tc.want, startRefusedWhileStopping(err), "%d %s", tc.status, tc.message)
+	}
+}
+
+func TestRunMachineStartStoppingReplay(t *testing.T) {
+	const refusal = "failed_precondition: unable to start machine from current state: 'stopping'"
+	for _, tc := range []struct {
+		name, state, version, getError, wantError string
+		waitError                                 error
+		batch, noWait                             bool
+		wantReads, wantWaits                      int
+	}{
+		{name: "default returns refusal", noWait: true, wantError: refusal},
+		{name: "same version started after batch release", state: "started", version: "v1", batch: true, wantReads: 2, wantWaits: 1},
+		{name: "successor started", state: "started", version: "v2", wantError: refusal, wantReads: 1, wantWaits: 1},
+		{name: "transient start", state: "stopped", version: "v1", wantError: refusal, wantReads: 1, wantWaits: 1},
+		{name: "ordinary stop times out", waitError: context.DeadlineExceeded, wantError: refusal, wantWaits: 1},
+		{name: "cancel during wait", waitError: context.Canceled, wantError: context.Canceled.Error(), wantWaits: 1},
+		{name: "confirm fails", getError: "machine not found", wantError: refusal, wantReads: 1, wantWaits: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var mu sync.Mutex
+				holds := map[string]bool{}
+				starts := map[string]int{}
+				reads := 0
+				waits := 0
+				began := time.Now()
+				client, err := flaps.NewWithOptions(ctx, flaps.NewClientOpts{Transport: startTransport(func(r *http.Request) (*http.Response, error) {
+					mu.Lock()
+					defer mu.Unlock()
+					status, body := 200, "{}"
+					id, action, _ := strings.Cut(strings.TrimPrefix(r.URL.Path, "/v1/apps/test-app/machines/"), "/")
+					switch r.Method + " " + action {
+					case "GET ":
+						state, version, checks := "stopping", "v1", "[]"
+						if id == "other" {
+							state = "stopped"
+						}
+						if id == "target" && starts[id] > 0 {
+							require.Empty(t, holds)
+							reads++
+							if tc.getError != "" {
+								status, body = 404, fmt.Sprintf(`{"error":%q}`, tc.getError)
+								break
+							}
+							state, version = tc.state, tc.version
+							checks = `[{"name":"ready","status":"passing"}]`
+						}
+						body = fmt.Sprintf(`{"id":%q,"instance_id":%q,"version":%q,"state":%q,"host_status":"ok","checks":%s}`, id, version, version, state, checks)
+					case "GET wait":
+						if id == "other" {
+							break
+						}
+						if tc.batch {
+							require.Equal(t, 1, starts["other"])
+						}
+						require.Empty(t, holds)
+						require.Equal(t, "v1", r.URL.Query().Get("version"))
+						require.Equal(t, []string{"started"}, r.URL.Query()["state"])
+						waits++
+						switch tc.waitError {
+						case context.Canceled:
+							cancel()
+							return nil, r.Context().Err()
+						case context.DeadlineExceeded:
+							<-r.Context().Done()
+							return nil, r.Context().Err()
+						}
+					case "POST lease":
+						holds[id] = true
+						body = `{"data":{"nonce":"nonce","version":"v1"}}`
+					case "DELETE lease":
+						delete(holds, id)
+					case "POST start":
+						require.True(t, holds[id])
+						starts[id]++
+						if id == "other" {
+							break
+						}
+						status = 412
+						body = fmt.Sprintf(`{"error":%q}`, refusal)
+					default:
+						return nil, fmt.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+					}
+
+					return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+				})})
+				require.NoError(t, err)
+				cmd := newStart()
+				args := []string{"target"}
+				if !tc.noWait {
+					args = append([]string{"--wait"}, args...)
+				}
+				if tc.batch {
+					args = append(args, "other")
+				}
+				require.NoError(t, cmd.ParseFlags(args))
+				ios, _, out, _ := iostreams.Test()
+				ctx = iostreams.NewContext(flag.NewContext(ctx, cmd.Flags()), ios)
+				ctx = appconfig.WithName(ctx, "test-app")
+				err = runMachineStart(flapsutil.NewContextWithClient(ctx, client))
+				require.Empty(t, holds)
+				require.Equal(t, 1, starts["target"])
+				require.Equal(t, tc.wantReads, reads)
+				require.Equal(t, tc.wantWaits, waits)
+				if tc.wantError == "" {
+					require.NoError(t, err)
+					require.Contains(t, out.String(), "target has been started")
+				} else {
+					require.ErrorContains(t, err, tc.wantError)
+					require.NotContains(t, out.String(), "target has been started")
+				}
+				if tc.waitError == context.Canceled {
+					require.ErrorIs(t, err, context.Canceled)
+				}
+				if tc.waitError == context.DeadlineExceeded {
+					require.Equal(t, time.Minute, time.Since(began))
+				}
+				if tc.getError != "" {
+					require.ErrorContains(t, err, tc.getError)
+				}
+			})
 		})
 	}
 }

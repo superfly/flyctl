@@ -208,3 +208,18 @@ func TestReadonlyFromExistingAddsExpiryWithoutIssuingToken(t *testing.T) {
 	require.LessOrEqual(t, windows[0].NotAfter, time.Now().Add(time.Hour).Unix())
 	require.InDelta(t, int64(time.Hour/time.Second), windows[0].NotAfter-windows[0].NotBefore, 1)
 }
+
+func TestReadonlyFromExistingWithoutPermissionToken(t *testing.T) {
+	m, err := macaroon.New([]byte("test-token"), "https://not-permission.example", macaroon.NewSigningKey())
+	require.NoError(t, err)
+	tok, err := m.Encode()
+	require.NoError(t, err)
+
+	cmd := newOrgRead()
+	require.NoError(t, cmd.ParseFlags([]string{"--from-existing"}))
+	ios, _, _, _ := iostreams.Test()
+	ctx := iostreams.NewContext(flag.NewContext(t.Context(), cmd.Flags()), ios)
+	ctx = config.NewContext(ctx, &config.Config{Tokens: flytokens.Parse(macaroon.ToAuthorizationHeader(tok))})
+
+	require.ErrorContains(t, runOrgRead(ctx), "no permission token")
+}

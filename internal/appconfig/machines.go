@@ -69,7 +69,7 @@ func (c *Config) ToReleaseMachineConfig() (*fly.MachineConfig, error) {
 
 	// Guest
 	if v := c.Deploy.ReleaseCommandCompute; v != nil {
-		guest, err := c.computeToGuest(v)
+		guest, err := c.computeToGuest(v, nil)
 		if err != nil {
 			return nil, err
 		}
@@ -404,7 +404,7 @@ func (c *Config) updateMachineConfig(src *fly.MachineConfig) (*fly.MachineConfig
 	fly.MergeFiles(mConfig, c.MergedFiles)
 
 	// Guest
-	if guest, err := c.toMachineGuest(); err != nil {
+	if guest, err := c.toMachineGuest(mConfig.Guest); err != nil {
 		return nil, err
 	} else if guest != nil {
 		// Only override machine's Guest if app config knows what to set
@@ -455,7 +455,7 @@ func (c *Config) tomachineSetStopConfig(mConfig *fly.MachineConfig) error {
 	return nil
 }
 
-func (c *Config) toMachineGuest() (*fly.MachineGuest, error) {
+func (c *Config) toMachineGuest(existing *fly.MachineGuest) (*fly.MachineGuest, error) {
 	// XXX: Don't be extra smart here, keep it backwards compatible with apps that don't have a [[compute]] section.
 	// Think about apps that counts on `fly deploy` to respect whatever was set by `fly scale` or the --vm-* family flags.
 	// It is important to return a `nil` guest when fly.toml doesn't contain a [[compute]] section for the process group.
@@ -466,20 +466,31 @@ func (c *Config) toMachineGuest() (*fly.MachineGuest, error) {
 	}
 
 	// At most one compute after group flattening
-	return c.computeToGuest(c.Compute[0])
+	return c.computeToGuest(c.Compute[0], existing)
 }
 
-func (c *Config) computeToGuest(compute *Compute) (*fly.MachineGuest, error) {
-	size := fly.DefaultVMSize
+func (c *Config) computeToGuest(compute *Compute, existing *fly.MachineGuest) (*fly.MachineGuest, error) {
+	guest := *fly.MachinePresets[fly.DefaultVMSize]
+	opts := copier.Option{IgnoreEmpty: true, DeepCopy: true}
+	var err error
 	switch {
 	case compute.Size != "":
-		size = compute.Size
+		err = guest.SetSize(compute.Size)
 	case compute.MachineGuest != nil && compute.GPUKind != "":
-		size = fly.DefaultGPUVMSize
+		err = guest.SetSize(fly.DefaultGPUVMSize)
+	case existing != nil && compute.Memory == "" && (compute.MachineGuest == nil || (compute.CPUs == 0 && compute.MemoryMB == 0)):
+		// Keep the live size only when the VM section leaves sizing unspecified.
+		if existing.CPUKind != "" {
+			guest.CPUKind = existing.CPUKind
+		}
+		if existing.CPUs != 0 {
+			guest.CPUs = existing.CPUs
+		}
+		if existing.MemoryMB != 0 {
+			guest.MemoryMB = existing.MemoryMB
+		}
 	}
-
-	guest := &fly.MachineGuest{}
-	if err := guest.SetSize(size); err != nil {
+	if err != nil {
 		return nil, err
 	}
 
@@ -500,12 +511,11 @@ func (c *Config) computeToGuest(compute *Compute) (*fly.MachineGuest, error) {
 	}
 
 	if compute.MachineGuest != nil {
-		opts := copier.Option{IgnoreEmpty: true, DeepCopy: true}
-		err := copier.CopyWithOption(guest, compute.MachineGuest, opts)
+		err := copier.CopyWithOption(&guest, compute.MachineGuest, opts)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	return guest, nil
+	return &guest, nil
 }

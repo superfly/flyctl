@@ -33,6 +33,7 @@ type commandStats struct {
 	FlapsDuration   float64 `json:"fd"`
 	UsingGPU        bool    `json:"gpu"`
 	Failed          bool    `json:"f"`
+	Outcome         Outcome `json:"o,omitempty"`
 	Operator        string  `json:"op,omitempty"`
 	AgentName       string  `json:"ag,omitempty"`
 	AppName         string  `json:"app,omitempty"`
@@ -43,7 +44,8 @@ type commandStats struct {
 
 // Ways a browser login can reach the CLI, reported by SetLoginMethod.
 const (
-	LoginMethodCallback     = "callback"      // the browser reached the local callback
+	LoginMethodCallback     = "callback"      // the approval page sent the code to the local callback
+	LoginMethodRedirect     = "redirect"      // the server redirected the browser to the local callback
 	LoginMethodPaste        = "paste"         // the user pasted the code into the terminal
 	LoginMethodOtherProcess = "other_process" // another flyctl process (e.g. --code) finished it
 	LoginMethodPoll         = "poll"          // a server without PKCE; the CLI polled for the token
@@ -101,7 +103,29 @@ func RecordCommandContext(ctx context.Context) {
 	commandContext = ctx
 }
 
-func RecordCommandFinish(cmd *cobra.Command, failed bool) {
+// Outcome says how a command ended, in more detail than whether it failed.
+type Outcome string
+
+const (
+	// OutcomeOK is a command that succeeded.
+	OutcomeOK Outcome = "ok"
+	// OutcomeError is a command that failed.
+	OutcomeError Outcome = "error"
+	// OutcomeRelayedExit is a command that worked and passed on another
+	// process's non-zero exit status, such as a command run with
+	// `fly ssh console -C`. It is not a failure of flyctl.
+	OutcomeRelayedExit Outcome = "relayed_exit"
+	// OutcomeInterrupted is a command stopped by Ctrl+C or a signal before it
+	// finished. It still counts as failed: a stuck command that someone
+	// killed looks the same.
+	OutcomeInterrupted Outcome = "interrupted"
+)
+
+func (o Outcome) failed() bool {
+	return o == OutcomeError || o == OutcomeInterrupted
+}
+
+func RecordCommandFinish(cmd *cobra.Command, outcome Outcome) {
 	mu.Lock()
 	defer mu.Unlock()
 
@@ -121,7 +145,8 @@ func RecordCommandFinish(cmd *cobra.Command, failed bool) {
 			FlapsCalls:      flaps.Calls,
 			FlapsDuration:   flaps.Duration,
 			UsingGPU:        IsUsingGPU,
-			Failed:          failed,
+			Failed:          outcome.failed(),
+			Outcome:         outcome,
 			Operator:        operator,
 			AgentName:       agentName,
 			AppName:         appName,

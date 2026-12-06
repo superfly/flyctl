@@ -17,9 +17,18 @@ import (
 
 func newDestroy() *cobra.Command {
 	const (
-		short = "Destroy one or more volumes."
+		short = "Destroy one or more volumes"
 
-		long = short + " When you destroy a volume, you permanently delete all its data."
+		long = `Destroy one or more Fly Volumes by ID, permanently deleting all their data.
+This can't be undone. With no IDs, you pick a volume of the app from a list
+in a terminal; without a terminal, IDs are required. Unless ` + "`--app`" + `,
+` + "`FLY_APP`" + ` or fly.toml sets the app, it's looked up from the first volume
+ID.
+
+fly asks you to confirm each volume, and declining one stops the command
+without destroying the rest. Pass ` + "`--yes`" + ` to skip the prompts; it's
+required without a terminal. To keep a copy of the data, run
+` + "`fly volumes fork`" + ` first.`
 	)
 
 	cmd := command.New("destroy <volume id> ... [flags]", short, long, runDestroy,
@@ -124,7 +133,7 @@ func confirmVolumeDelete(ctx context.Context, appName string, volID string) (boo
 	case err == nil:
 		return confirmed, nil
 	case prompt.IsNonInteractive(err):
-		return false, prompt.NonInteractiveError("yes flag must be specified when not running interactively")
+		return false, prompt.NonInteractiveError("--yes flag must be specified when not running interactively")
 	default:
 		return false, err
 	}

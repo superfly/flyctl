@@ -33,6 +33,8 @@ const (
 	WorkflowErrorSSHDNS
 	WorkflowErrorSSHMachineStart
 	WorkflowErrorSSHMachineStartWait
+	WorkflowErrorMPGConnection
+	WorkflowErrorMPGSQLScript
 )
 
 func (code WorkflowErrorCode) String() string {
@@ -45,6 +47,7 @@ func (code WorkflowErrorCode) String() string {
 		"ssh_selection_flags_conflict", "ssh_machine_prompt_failed",
 		"ssh_container_flags_conflict", "ssh_container_not_found", "ssh_container_prompt_failed",
 		"ssh_dns_lookup_failed", "ssh_machine_start_failed", "ssh_machine_start_wait_failed",
+		"mpg_connection_failed", "mpg_sql_script_failed",
 	}
 	if code < 0 || int(code) >= len(names) {
 		return names[WorkflowErrorUnknown]

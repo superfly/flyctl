@@ -22,6 +22,14 @@ import (
 	"github.com/superfly/flyctl/test/preflight/testlib"
 )
 
+// runIsolatedDeployTestInParallel is only for tests whose app, credentials,
+// and configuration are test-local. Builder-heavy and organization-wide
+// tests stay serial; scripts/preflight.sh also caps this shard's fanout.
+func runIsolatedDeployTestInParallel(t *testing.T) {
+	t.Helper()
+	t.Parallel()
+}
+
 // useShortLivedDeployToken creates an app-scoped token for a deploy test and
 // makes that token the test environment's active credential. Cleanup revokes
 // the token before restoring the shared preflight credential, so failed tests
@@ -53,6 +61,8 @@ func useShortLivedDeployToken(t *testing.T, f *testlib.FlyctlTestEnv) {
 }
 
 func TestFlyDeployHA(t *testing.T) {
+	runIsolatedDeployTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	if f.SecondaryRegion() == "" {
 		t.Skip()
@@ -91,6 +101,8 @@ func TestFlyDeployHA(t *testing.T) {
 // This test overlaps partially in functionality with TestFlyDeployHA, but runs
 // when the test environment uses just a single region
 func TestFlyDeploy_AddNewMount(t *testing.T) {
+	runIsolatedDeployTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	if f.SecondaryRegion() != "" {
 		t.Skip()
@@ -122,6 +134,8 @@ func TestFlyDeploy_AddNewMount(t *testing.T) {
 }
 
 func TestFlyDeployHAPlacement(t *testing.T) {
+	runIsolatedDeployTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	appName := f.CreateRandomAppName()
 
@@ -134,6 +148,8 @@ func TestFlyDeployHAPlacement(t *testing.T) {
 }
 
 func TestFlyDeploy_DeployToken_Simple(t *testing.T) {
+	runIsolatedDeployTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	appName := f.CreateRandomAppName()
 	f.Fly("launch --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false", f.OrgSlug(), appName, f.PrimaryRegion())
@@ -143,6 +159,8 @@ func TestFlyDeploy_DeployToken_Simple(t *testing.T) {
 }
 
 func TestFlyDeploy_DeployToken_FailingSmokeCheck(t *testing.T) {
+	runIsolatedDeployTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 
 	appName := f.CreateRandomAppName()
@@ -162,6 +180,8 @@ func TestFlyDeploy_DeployToken_FailingSmokeCheck(t *testing.T) {
 }
 
 func TestFlyDeploy_DeployToken_FailingReleaseCommand(t *testing.T) {
+	runIsolatedDeployTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 
 	appName := f.CreateRandomAppName()
@@ -251,6 +271,8 @@ primary_region = %q
 
 // If this test passes at all, that means that a slow metrics server isn't affecting flyctl
 func TestFlyDeploySlowMetrics(t *testing.T) {
+	runIsolatedDeployTestInParallel(t)
+
 	env := make(map[string]string)
 	env["FLY_METRICS_BASE_URL"] = "https://flyctl-metrics-slow.fly.dev"
 	env["FLY_SEND_METRICS"] = "1"
@@ -469,6 +491,7 @@ func TestDeployManifest(t *testing.T) {
 	if testing.Short() {
 		t.Skip("Skipping in short mode: test suite approaches 15m timeout with this test included")
 	}
+	runIsolatedDeployTestInParallel(t)
 
 	f := testlib.NewTestEnvFromEnv(t)
 
@@ -558,6 +581,8 @@ func TestDeploy(t *testing.T) {
 // The fix forces SkipLaunch=false for all green machines and guards health-check
 // polling against vacuously-true AllPassing() on an empty result set.
 func TestFlyDeploy_BlueGreen_StoppedMachines(t *testing.T) {
+	t.Parallel()
+
 	// setupBlueMachinesStopped launches a fresh single-machine app with an
 	// http service health check, does an initial deploy so machines reach
 	// "started", then manually stops every machine to reproduce the
@@ -586,20 +611,18 @@ func TestFlyDeploy_BlueGreen_StoppedMachines(t *testing.T) {
 		f.Fly("deploy --remote-only")
 
 		// Stop every machine to simulate what auto_stop_machines does between deploys.
-		machines := f.MachinesList(appName)
-		require.NotEmpty(t, machines, "expected at least one machine after initial deploy")
+		machines := f.WaitForMachines(appName, func(t assert.TestingT, machines []*fly.Machine) {
+			assert.NotEmpty(t, machines, "expected Machines after initial deploy")
+		})
 		for _, m := range machines {
 			f.Fly("machine stop -a %s %s", appName, m.ID)
 		}
-		require.EventuallyWithT(t, func(c *assert.CollectT) {
-			ml := f.Collect(c).MachinesList(appName)
-			if !assert.NotEmpty(c, ml, "machines list came back empty") {
-				return
+		f.WaitForMachines(appName, func(t assert.TestingT, machines []*fly.Machine) {
+			assert.NotEmpty(t, machines)
+			for _, m := range machines {
+				assert.Equal(t, fly.MachineStateStopped, m.State, "Machine %s", m.ID)
 			}
-			for _, m := range ml {
-				assert.Equal(c, fly.MachineStateStopped, m.State, "machine %s", m.ID)
-			}
-		}, 30*time.Second, 2*time.Second, "timed out waiting for all machines to reach stopped state")
+		})
 
 		return f, appName
 	}
@@ -633,11 +656,10 @@ func TestFlyDeploy_BlueGreen_StoppedMachines(t *testing.T) {
 		// Re-deploy the same healthy nginx image; no changes, no builder needed.
 		f.Fly("deploy --remote-only --strategy bluegreen")
 
-		// Every machine must be in "started" state — not stopped or created.
-		for _, m := range f.MachinesList(appName) {
-			require.Equal(t, fly.MachineStateStarted, m.State,
-				"machine %s should be 'started' after a successful bluegreen deploy, got '%s'",
-				m.ID, m.State)
+		machines := f.MachinesList(appName)
+		require.NotEmpty(t, machines, "expected Machines after bluegreen deploy")
+		for _, m := range machines {
+			require.Equal(t, fly.MachineStateStarted, m.State, "Machine %s", m.ID)
 		}
 	})
 }
