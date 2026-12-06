@@ -618,7 +618,15 @@ func pushDeploymentImage(ctx context.Context, docker *dockerclient.Client, strea
 }
 
 func registryPushResponseClosed(err error) bool {
-	return errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var msg *jsonmessage.JSONError
+	if !errors.As(err, &msg) {
+		return false
+	}
+
+	return msg.Message == "EOF" || msg.Message == "unexpected EOF"
 }
 
 func deploymentLabel(tag string) bool {

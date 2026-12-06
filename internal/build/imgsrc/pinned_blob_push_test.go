@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	dockerclient "github.com/docker/docker/client"
+	"github.com/docker/docker/pkg/jsonmessage"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
@@ -32,6 +33,8 @@ type recoveryFixture struct {
 	built, prior                v1.Hash
 	pushes                      []string
 	failures, streamEOFFailures int
+	reportedEOFFailures         int
+	reportedEOFMessage          string
 	cancel                      context.CancelFunc
 	wrongPush, oldStore, retag  bool
 }
@@ -95,6 +98,10 @@ func newRecoveryFixture(t *testing.T, label string) *recoveryFixture {
 		case r.Method == "POST" && path == ref.Context().Name()+"/push":
 			tag := r.URL.Query().Get("tag")
 			f.pushes = append(f.pushes, tag)
+			if len(f.pushes) <= f.reportedEOFFailures {
+				fmt.Fprintf(w, `{"errorDetail":{"message":%q},"error":%q}`, f.reportedEOFMessage, f.reportedEOFMessage)
+				return
+			}
 			if len(f.pushes) <= f.streamEOFFailures {
 				if err := remote.Write(ref.Context().Tag(tag), built); err != nil {
 					t.Error(err)
@@ -284,11 +291,63 @@ func TestPushDeploymentImageRetriesTruncatedResponse(t *testing.T) {
 }
 
 func TestRegistryPushResponseClosed(t *testing.T) {
-	if !registryPushResponseClosed(io.EOF) || !registryPushResponseClosed(io.ErrUnexpectedEOF) {
-		t.Fatal("typed response closure was not retryable")
+	if registryPushResponseClosed(io.EOF) || !registryPushResponseClosed(io.ErrUnexpectedEOF) {
+		t.Fatal("typed response closure classification was incorrect")
 	}
 	if registryPushResponseClosed(errors.New("unexpected EOF")) {
 		t.Fatal("matched response closure by error text")
+	}
+	for _, message := range []string{"EOF", "unexpected EOF"} {
+		if !registryPushResponseClosed(&jsonmessage.JSONError{Message: message}) {
+			t.Fatalf("Docker-reported %q was not retryable", message)
+		}
+	}
+	if registryPushResponseClosed(&jsonmessage.JSONError{Message: "request failed: EOF"}) {
+		t.Fatal("matched a non-exact Docker error message")
+	}
+}
+
+func TestPushDeploymentImageRetriesDockerReportedEOF(t *testing.T) {
+	generated := "deployment-" + ulid.Make().String()
+	for _, tc := range []struct {
+		name, message, label, custom string
+		failures, wantPushes         int
+		retag, wantErr               bool
+	}{
+		{"EOF", "EOF", generated, "", 1, 2, false, false},
+		{"unexpected EOF", "unexpected EOF", generated, "", 1, 2, false, false},
+		{"persistent", "EOF", generated, "", 2, 2, false, true},
+		{"mutable tag", "unexpected EOF", "latest", "", 1, 1, false, true},
+		{"custom label", "EOF", "custom", "custom", 1, 2, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRecoveryFixture(t, tc.label)
+			f.reportedEOFFailures, f.reportedEOFMessage, f.retag = tc.failures, tc.message, tc.retag
+			ios, _, _, _ := iostreams.Test()
+			ctx := config.NewContext(t.Context(), &config.Config{Tokens: tokens.Parse("")})
+
+			di, pushed, err := pushDeploymentImage(ctx, f.docker, ios, ImageOptions{Tag: f.ref.Name(), ImageLabel: tc.custom}, f.built.String())
+			if tc.wantErr && err == nil {
+				t.Fatal("persistent or mutable push reported success")
+			}
+			if !tc.wantErr && err != nil {
+				t.Fatal(err)
+			}
+			if len(f.pushes) != tc.wantPushes {
+				t.Fatalf("pushes = %v, pushed = %s", f.pushes, pushed)
+			}
+			if tc.wantErr {
+				return
+			}
+			wantTag := f.ref.Name()
+			if tc.custom != "" {
+				wantTag += "@" + f.built.String()
+			}
+			if pushed.String() != f.built.String() || di.Tag != wantTag {
+				t.Fatalf("release image = %#v, pushed = %s", di, pushed)
+			}
+			f.checkRegistry(t, f.built)
+		})
 	}
 }
 
