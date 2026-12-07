@@ -47,6 +47,7 @@ var (
 	ErrStopBlueMachines      = flyerr.StepLabel(errors.New("failed to stop blue machines"))
 	ErrWaitForStoppedState   = flyerr.StepLabel(errors.New("could not get all blue machines into stopped state"))
 	ErrDestroyBlueMachines   = flyerr.StepLabel(errors.New("failed to destroy previous deployment"))
+	ErrResumeCleanup         = flyerr.StepLabel(errors.New("failed to resume previous deployment cleanup"))
 	ErrValidationError       = errors.New("app not in valid state for bluegreen deployments")
 	ErrMultipleImageVersions = errors.New("found multiple image versions")
 
@@ -1101,14 +1102,22 @@ func (bg *blueGreen) printBlueInspection() {
 	fmt.Fprintln(bg.io.ErrOut)
 }
 
-// Resume only a fully marked old image with a distinct surviving image.
-// Missing host data or a partially marked image leaves the normal preflight in charge.
+// Resume only a fully marked old image with a distinct surviving image. The
+// list response is only a hint; confirm current ownership while leases are held.
+// Missing or changed data leaves the normal preflight in charge.
 func (bg *blueGreen) resumePreviousCleanup(ctx context.Context) error {
 	var old, survivors []*machineUpdateEntry
 	var oldImage, survivingImage string
+	oldGroups := map[string]string{}
 	survivingGroups := map[string]bool{}
 	for _, entry := range bg.blueMachines {
-		m := entry.leasableMachine.Machine()
+		if !entry.leasableMachine.HasLease() {
+			return nil
+		}
+		m, err := bg.flaps.Get(ctx, bg.app.Name, entry.leasableMachine.Machine().ID)
+		if err != nil || m.ID != entry.leasableMachine.Machine().ID {
+			return nil
+		}
 		if !hostIsOk(m) || imageRefIsEmpty(m) || m.Config == nil {
 			return nil
 		}
@@ -1119,6 +1128,7 @@ func (bg *blueGreen) resumePreviousCleanup(ctx context.Context) error {
 			}
 			oldImage = image
 			old = append(old, entry)
+			oldGroups[m.ID] = m.ProcessGroup()
 		} else {
 			if survivingImage != "" && survivingImage != image {
 				return nil
@@ -1134,7 +1144,7 @@ func (bg *blueGreen) resumePreviousCleanup(ctx context.Context) error {
 		return nil
 	}
 	for _, entry := range old {
-		if !survivingGroups[entry.leasableMachine.Machine().ProcessGroup()] {
+		if !survivingGroups[oldGroups[entry.leasableMachine.Machine().ID]] {
 			return nil
 		}
 	}
@@ -1145,12 +1155,13 @@ func (bg *blueGreen) resumePreviousCleanup(ctx context.Context) error {
 		return err
 	}
 	if len(bg.hangingBlueMachines) > 0 {
-		return ErrDestroyBlueMachines
+		return ErrResumeCleanup
 	}
 	bg.blueMachines = survivors
 	if bg.isAborted() {
 		return ErrAborted
 	}
+
 	return ctx.Err()
 }
 
