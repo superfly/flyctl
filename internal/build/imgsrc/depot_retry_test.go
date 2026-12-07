@@ -25,6 +25,9 @@ import (
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -33,8 +36,18 @@ import (
 )
 
 // Ensure Depot setup failures and build connection losses get one fresh attempt
-// while the deploy is active, and each created build is finished before retrying.
+// while the deploy is active. Each attempt records its own IDs and finishes its
+// build before retrying.
 func TestDepotBuildRetry(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	previousProvider := otel.GetTracerProvider()
+	otel.SetTracerProvider(provider)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previousProvider)
+		assert.NoError(t, provider.Shutdown(context.Background()))
+	})
+
 	eof := status.Error(codes.Unavailable, "error reading from server: EOF")
 	closing := status.Error(codes.Canceled, "failed to push registry.example/app:deploy: Canceled: grpc: the client connection is closing")
 	for _, tc := range []struct {
@@ -48,6 +61,7 @@ func TestDepotBuildRetry(t *testing.T) {
 		firstStatusErr   bool
 		firstBadCA       bool
 		secondBadCA      bool
+		sameWorker       bool
 		cancelAfterFirst bool
 		wantAttempts     int
 		wantError        string
@@ -58,6 +72,7 @@ func TestDepotBuildRetry(t *testing.T) {
 		{name: "recovered from worker readiness timeout", firstNotReady: true, wantAttempts: 2},
 		{name: "canceled during provisioning", firstEnsureErr: io.ErrUnexpectedEOF, cancelAfterFirst: true, wantAttempts: 1, wantError: "unexpected EOF"},
 		{name: "recovered from status EOF", firstErr: eof, firstStatusErr: true, wantAttempts: 2},
+		{name: "recovered on the same worker", firstErr: eof, sameWorker: true, wantAttempts: 2},
 		{name: "recovered from closing connection", firstErr: closing, wantAttempts: 2},
 		{name: "closing connection retry limit", firstErr: closing, secondErr: closing, wantAttempts: 2, wantError: "grpc: the client connection is closing"},
 		{name: "recovered from mismatched worker CA", firstBadCA: true, wantAttempts: 2},
@@ -71,6 +86,7 @@ func TestDepotBuildRetry(t *testing.T) {
 		{name: "canceled", firstErr: eof, cancelAfterFirst: true, wantAttempts: 1, wantError: "error reading from server: EOF"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			recorder.Reset()
 			t.Setenv("TMPDIR", t.TempDir())
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
@@ -79,6 +95,11 @@ func TestDepotBuildRetry(t *testing.T) {
 			ctx = config.NewContext(ctx, &config.Config{Tokens: &tokens.Tokens{}})
 
 			const first, second = "first-depot-build", "second-depot-build"
+			const firstWorkerID = "82d1104c0034d8"
+			secondWorkerID := "a2d1104c0034d9"
+			if tc.sameWorker {
+				secondWorkerID = firstWorkerID
+			}
 			digest := "sha256:" + strings.Repeat("a", 64)
 			firstWorker := &depotRetryWorker{solveErr: tc.firstErr}
 			if tc.firstStatusErr {
@@ -88,8 +109,8 @@ func TestDepotBuildRetry(t *testing.T) {
 				firstWorker.readyErr = status.Error(codes.Unavailable, "worker not ready")
 			}
 			connections := map[string]*cliv1.GetBuildKitConnectionResponse{
-				first:  serveDepotRetryWorker(t, firstWorker),
-				second: serveDepotRetryWorker(t, &depotRetryWorker{solveErr: tc.secondErr, digest: digest}),
+				first:  serveDepotRetryWorker(t, firstWorker, firstWorkerID),
+				second: serveDepotRetryWorker(t, &depotRetryWorker{solveErr: tc.secondErr, digest: digest}, secondWorkerID),
 			}
 			if tc.firstBadCA {
 				wrongCA, _ := depotTestCert(t)
@@ -143,6 +164,7 @@ func TestDepotBuildRetry(t *testing.T) {
 
 			var attempts int
 			var created []string
+			var wantAttemptAttributes []map[string]string
 			ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{EnsureDepotBuilderFunc: func(context.Context, uiex.EnsureDepotBuilderRequest) (*uiex.EnsureDepotBuilderResponse, error) {
 				attempts++
 				require.LessOrEqual(t, attempts, 2)
@@ -152,6 +174,8 @@ func TestDepotBuildRetry(t *testing.T) {
 				if attempts == 2 {
 					id, ensureErr = second, tc.secondEnsureErr
 				}
+				attrs := make(map[string]string)
+				wantAttemptAttributes = append(wantAttemptAttributes, attrs)
 				if ensureErr != nil {
 					if tc.cancelAfterFirst {
 						cancel()
@@ -160,6 +184,10 @@ func TestDepotBuildRetry(t *testing.T) {
 					return nil, ensureErr
 				}
 
+				attrs["depot.build.id"] = id
+				if id != first || !tc.firstAcquireErr {
+					attrs["depot.worker.id"] = connections[id].GetActive().GetServerName()
+				}
 				created = append(created, id)
 
 				return &uiex.EnsureDepotBuilderResponse{BuildId: &id, BuildToken: new("test-token")}, nil
@@ -186,6 +214,20 @@ func TestDepotBuildRetry(t *testing.T) {
 			if tc.firstBadCA || tc.firstNotReady || tc.firstAcquireErr {
 				require.Zero(t, firstWorker.solveCalls)
 			}
+			var attemptAttributes []map[string]string
+			for _, span := range recorder.Ended() {
+				if span.Name() != "depot_build" {
+					continue
+				}
+				attrs := make(map[string]string)
+				for _, attr := range span.Attributes() {
+					if strings.HasPrefix(string(attr.Key), "depot.") {
+						attrs[string(attr.Key)] = attr.Value.AsString()
+					}
+				}
+				attemptAttributes = append(attemptAttributes, attrs)
+			}
+			require.Equal(t, wantAttemptAttributes, attemptAttributes)
 			for _, id := range created {
 				result := <-finished
 				require.Equal(t, id, result.BuildId)
@@ -223,7 +265,7 @@ func TestDepotPendingAcquisitionStopsHealthBeforeRetry(t *testing.T) {
 		},
 	})
 	require.NoError(t, err)
-	active, err := proto.Marshal(serveDepotRetryWorker(t, &depotRetryWorker{digest: digest}))
+	active, err := proto.Marshal(serveDepotRetryWorker(t, &depotRetryWorker{digest: digest}, "builder.test"))
 	require.NoError(t, err)
 
 	firstHealthStarted := make(chan struct{})
@@ -361,9 +403,9 @@ func (*depotRetryWorker) Session(control.Control_SessionServer) error {
 	return nil
 }
 
-func serveDepotRetryWorker(t *testing.T, worker *depotRetryWorker) *cliv1.GetBuildKitConnectionResponse {
+func serveDepotRetryWorker(t *testing.T, worker *depotRetryWorker, serverName string) *cliv1.GetBuildKitConnectionResponse {
 	t.Helper()
-	certPEM, keyPEM := depotTestCert(t)
+	certPEM, keyPEM := depotTestCert(t, serverName)
 	cert, err := tls.X509KeyPair([]byte(certPEM), []byte(keyPEM))
 	require.NoError(t, err)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -373,5 +415,5 @@ func serveDepotRetryWorker(t *testing.T, worker *depotRetryWorker) *cliv1.GetBui
 	go server.Serve(listener)
 	t.Cleanup(server.Stop)
 
-	return activeConnection("tcp://"+listener.Addr().String(), "builder.test", certPEM, keyPEM)
+	return activeConnection("tcp://"+listener.Addr().String(), serverName, certPEM, keyPEM)
 }
