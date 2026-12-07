@@ -89,6 +89,8 @@ func TestDepotBuildRetry(t *testing.T) {
 		{name: "mismatched worker CA retry limit", firstBadCA: true, secondBadCA: true, wantAttempts: 2, wantError: "x509: certificate signed by unknown authority"},
 		{name: "retry limit", firstErr: eof, secondErr: eof, wantAttempts: 2, wantError: "error reading from server: EOF"},
 		{name: "other unavailable", firstErr: status.Error(codes.Unavailable, "registry unavailable"), wantAttempts: 1, wantError: "registry unavailable"},
+		{name: "unexpected EOF", firstErr: status.Error(codes.Unavailable, "error reading from server: unexpected EOF"), firstStatusErr: true, wantAttempts: 1, wantError: "unexpected EOF"},
+		{name: "non-TCP read timeout", firstErr: status.Error(codes.Unavailable, "error reading from server: read unix /tmp/socket: read: operation timed out"), firstStatusErr: true, wantAttempts: 1, wantError: "operation timed out"},
 		{name: "TLS record error", firstErr: status.Error(codes.Unavailable, "error reading from server: local error: tls: bad record MAC"), wantAttempts: 1, wantError: "bad record MAC"},
 		{name: "local address exhaustion", firstErr: status.Error(codes.Unavailable, "error reading from server: dial tcp 10.0.0.2:443: connect: cannot assign requested address"), wantAttempts: 1, wantError: "cannot assign requested address"},
 		{name: "other canceled", firstErr: status.Error(codes.Canceled, "build canceled"), wantAttempts: 1, wantError: "build canceled"},

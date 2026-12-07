@@ -240,17 +240,19 @@ func isDepotConnectionLoss(err error) bool {
 }
 
 func isDepotStatusConnectionLoss(message string) bool {
-	if !strings.HasPrefix(message, "error reading from server: ") {
+	if message == "error reading from server: EOF" {
+		return true
+	}
+	if !strings.HasPrefix(message, "error reading from server: read tcp ") {
 		return false
 	}
 
 	for _, suffix := range []string{
-		"EOF",
-		"read: operation timed out",
-		"read: connection timed out",
-		"read: connection reset by peer",
-		"wsarecv: An existing connection was forcibly closed by the remote host.",
-		"wsarecv: A connection attempt failed because the connected party did not properly respond after a period of time, or established connection failed because connected host has failed to respond.",
+		": read: operation timed out",
+		": read: connection timed out",
+		": read: connection reset by peer",
+		": wsarecv: An existing connection was forcibly closed by the remote host.",
+		": wsarecv: A connection attempt failed because the connected party did not properly respond after a period of time, or established connection failed because connected host has failed to respond.",
 	} {
 		if strings.HasSuffix(message, suffix) {
 			return true
