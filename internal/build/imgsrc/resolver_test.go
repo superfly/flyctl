@@ -159,17 +159,20 @@ func TestStartHeartbeatOverWireGuardlessTransport(t *testing.T) {
 	}))
 	t.Cleanup(server.Close)
 
-	opts, err := buildWireguardlessClientOpts(ctx, "https://fly-builder-example.fly.dev", "myapp")
-	require.NoError(t, err)
 	tlsConfig := &tls.Config{
 		RootCAs:    server.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs,
 		ServerName: "example.com",
 		MinVersion: tls.VersionTLS12,
 	}
-	opts = append(opts, client.WithDialContext(func(context.Context, string, string) (net.Conn, error) {
-		return tls.Dial("tcp", server.Listener.Addr().String(), tlsConfig)
-	}))
-	dc, err := client.NewClientWithOpts(opts...)
+	httpClient := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&tls.Dialer{Config: tlsConfig}).DialContext(ctx, network, server.Listener.Addr().String())
+			},
+		},
+		CheckRedirect: client.CheckRedirect,
+	}
+	dc, err := newWireguardlessDockerClientWithHTTPClient(ctx, "https://fly-builder-example.fly.dev", "myapp", httpClient)
 	require.NoError(t, err)
 
 	resolver := Resolver{
