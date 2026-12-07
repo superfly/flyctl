@@ -196,6 +196,47 @@ func TestDeploy(t *testing.T) {
 	})
 }
 
+func TestDeployResumesPreviousCleanup(t *testing.T) {
+	const tag = fly.MachineConfigMetadataKeyFlyctlBGTag
+	for _, tc := range []struct {
+		name                    string
+		images, tags            []string
+		failDestroy, failLaunch bool
+		cordonedSurvivor        bool
+		wantErr                 error
+		destroys                []string
+		launches                int
+	}{
+		{name: "marked old image", images: []string{"old", "new"}, tags: []string{safeToDestroyValue, "123"}, destroys: []string{"1", "2"}, launches: 1},
+		{name: "untagged mixed images", images: []string{"old", "new"}, tags: []string{"", ""}, wantErr: ErrMultipleImageVersions},
+		{name: "numeric tags", images: []string{"old", "new"}, tags: []string{"122", "123"}, wantErr: ErrMultipleImageVersions},
+		{name: "partially marked old image", images: []string{"old", "old", "new"}, tags: []string{safeToDestroyValue, "", "123"}, wantErr: ErrMultipleImageVersions},
+		{name: "sole marked cohort", images: []string{"old"}, tags: []string{safeToDestroyValue}, failLaunch: true, wantErr: ErrCreateGreenMachine},
+		{name: "only survivor cordoned", images: []string{"old", "new"}, tags: []string{safeToDestroyValue, "123"}, cordonedSurvivor: true, wantErr: ErrMultipleImageVersions},
+		{name: "cleanup fails", images: []string{"old", "new"}, tags: []string{safeToDestroyValue, "123"}, failDestroy: true, wantErr: ErrDestroyBlueMachines, destroys: []string{"1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &mockFlapsClient{breakDestroy: tc.failDestroy, breakLaunch: tc.failLaunch}
+			bg := newBlueGreenStrategy(client, len(tc.images))
+			for i, entry := range bg.blueMachines {
+				m := entry.leasableMachine.Machine()
+				m.ImageRef.Tag = tc.images[i]
+				m.Cordoned = tc.cordonedSurvivor && i == 1
+				m.Config = &fly.MachineConfig{Metadata: map[string]string{tag: tc.tags[i]}}
+				entry.launchInput.ID = m.ID
+			}
+			err := bg.Deploy(flapsutil.NewContextWithClient(context.Background(), client))
+			require.ErrorIs(t, err, tc.wantErr)
+			var destroyed []string
+			for _, call := range client.destroyCalls {
+				destroyed = append(destroyed, call.input.ID)
+			}
+			require.Equal(t, tc.destroys, destroyed)
+			require.Len(t, client.launchInputs, tc.launches)
+		})
+	}
+}
+
 func TestMarkGreenMachinesAsReadyForTrafficRetries(t *testing.T) {
 	ios, _, _, _ := iostreams.Test()
 
