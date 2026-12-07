@@ -202,7 +202,7 @@ var runOrCreateFlags = flag.Set{
 	},
 	flag.Bool{
 		Name:        "rm",
-		Description: "Automatically remove the Machine when it exits. Sets the restart-policy to 'never' if not otherwise specified.",
+		Description: "Automatically remove the Machine when it exits. Sets the restart policy to 'no' unless --restart is given.",
 	},
 	flag.StringSlice{
 		Name:        "volume",
@@ -300,7 +300,7 @@ starting it, use ` + "`fly machine create`" + `.`
 		},
 		flag.Bool{
 			Name:        "shell",
-			Description: "Open a shell on the Machine once created (implies --it --rm). If no app is specified, an app for interactive shells is created or reused. The Machine is destroyed when the shell exits; the app is retained for future shells. See also --command and --user.",
+			Description: "Open a shell on the Machine once created (implies --rm). If no app is specified, an app for interactive shells is created or reused. The Machine is destroyed when the shell exits; the app is retained for future shells. See also --command and --user.",
 			Hidden:      false,
 		},
 		flag.String{
