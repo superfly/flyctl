@@ -54,6 +54,9 @@ replica regions with ` + "`fly redis status`" + `.`
 	)
 	cmd.Args = cobra.ExactArgs(1)
 
+	_ = cmd.Flags().MarkDeprecated("org", "it is ignored; the database is found by its name")
+	_ = cmd.Flags().MarkDeprecated("region", "it is ignored; use --replica-regions to change replicas")
+
 	return cmd
 }
 

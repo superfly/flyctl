@@ -72,6 +72,9 @@ prints the app and the same set of Machines as JSON. For logs, run
 		},
 	)
 
+	_ = cmd.Flags().MarkDeprecated("all", "it is ignored")
+	_ = cmd.Flags().MarkDeprecated("deployment", "it is ignored")
+
 	return
 }
 
