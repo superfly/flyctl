@@ -123,11 +123,18 @@ func TestDepotBuildRetry(t *testing.T) {
 			finished := make(chan *cliv1.FinishBuildRequest, 3)
 			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/proto")
+				method := filepath.Base(r.URL.Path)
+				// A retry can cancel a health report while it is being sent.
+				if method == "ReportBuildHealth" {
+					w.WriteHeader(http.StatusOK)
+
+					return
+				}
 				body, err := io.ReadAll(r.Body)
 				if !assert.NoError(t, err) {
 					return
 				}
-				switch filepath.Base(r.URL.Path) {
+				switch method {
 				case "GetBuildKitConnection":
 					req := &cliv1.GetBuildKitConnectionRequest{}
 					if !assert.NoError(t, proto.Unmarshal(body, req)) || !assert.Contains(t, connections, req.BuildId) {
@@ -152,8 +159,6 @@ func TestDepotBuildRetry(t *testing.T) {
 					if tc.cancelAfterFirst {
 						cancel()
 					}
-				case "ReportBuildHealth":
-					w.WriteHeader(http.StatusOK)
 				default:
 					t.Errorf("unexpected SDK path %s", r.URL.Path)
 					w.WriteHeader(http.StatusNotFound)
