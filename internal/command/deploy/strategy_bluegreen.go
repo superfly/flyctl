@@ -6,7 +6,6 @@ import (
 	"math"
 	"net/http"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,6 +47,7 @@ var (
 	ErrStopBlueMachines      = flyerr.StepLabel(errors.New("failed to stop blue machines"))
 	ErrWaitForStoppedState   = flyerr.StepLabel(errors.New("could not get all blue machines into stopped state"))
 	ErrDestroyBlueMachines   = flyerr.StepLabel(errors.New("failed to destroy previous deployment"))
+	ErrResumeCleanup         = flyerr.StepLabel(errors.New("failed to resume previous deployment cleanup"))
 	ErrValidationError       = errors.New("app not in valid state for bluegreen deployments")
 	ErrMultipleImageVersions = errors.New("found multiple image versions")
 
@@ -930,6 +930,10 @@ func (bg *blueGreen) Deploy(ctx context.Context) error {
 
 	fmt.Fprintf(bg.io.ErrOut, "\nVerifying if app can be safely deployed \n")
 
+	if err := bg.resumePreviousCleanup(ctx); err != nil {
+		return err
+	}
+
 	err := bg.DetectMultipleImageVersions(ctx)
 	if err != nil {
 		tracing.RecordError(ctx, span, ErrMultipleImageVersions, "failed to deploy, multiple_versions")
@@ -1020,6 +1024,18 @@ func (bg *blueGreen) Deploy(ctx context.Context) error {
 		return ErrAborted
 	}
 
+	if err := bg.tearDownBlueMachines(ctx); err != nil {
+		return err
+	}
+
+	fmt.Fprintf(bg.io.ErrOut, "\nDeployment Complete\n")
+
+	return nil
+}
+
+func (bg *blueGreen) tearDownBlueMachines(ctx context.Context) error {
+	span := trace.SpanFromContext(ctx)
+
 	// Wait a bit to let fly-proxy see the new machines
 	fmt.Fprintf(bg.io.ErrOut, "\nWaiting before cordoning all blue machines\n")
 	if bg.sleepAbortable(bg.waitBeforeCordon) {
@@ -1075,8 +1091,6 @@ func (bg *blueGreen) Deploy(ctx context.Context) error {
 		return errors.Join(err, ErrDestroyBlueMachines)
 	}
 
-	fmt.Fprintf(bg.io.ErrOut, "\nDeployment Complete\n")
-
 	return nil
 }
 
@@ -1088,84 +1102,93 @@ func (bg *blueGreen) printBlueInspection() {
 	fmt.Fprintln(bg.io.ErrOut)
 }
 
-func getZombies(ids map[string]bool) (map[string]bool, error) {
-	numbers := []int{}
-	for str := range ids {
-		num, err := strconv.Atoi(str)
-		if err != nil {
-			return ids, err
+// Resume only a fully marked old image with a distinct surviving image. The
+// list response is only a hint; confirm current ownership while leases are held.
+// Missing or changed data leaves the normal preflight in charge.
+func (bg *blueGreen) resumePreviousCleanup(ctx context.Context) error {
+	var listedOldImage, listedSurvivingImage string
+	var listedOld, listedSurvivors int
+	for _, entry := range bg.blueMachines {
+		m := entry.leasableMachine.Machine()
+		if !hostIsOk(m) || imageRefIsEmpty(m) || m.Config == nil {
+			return nil
 		}
-		numbers = append(numbers, num)
-	}
-
-	sort.Ints(numbers)
-
-	delete(ids, fmt.Sprint(numbers[len(numbers)-1]))
-
-	return ids, nil
-}
-
-// detects zombie machines, deletes them, and update the list of machines to be updated
-func (bg *blueGreen) DeleteZombiesFromPreviousDeployment(ctx context.Context) error {
-	tags := map[string]bool{}
-
-	for _, mach := range bg.blueMachines {
-		if mach.launchInput.Config.Metadata[fly.MachineConfigMetadataKeyFlyctlBGTag] == "" {
-			mach.launchInput.Config.Metadata[fly.MachineConfigMetadataKeyFlyctlBGTag] = "-1"
+		image := m.ImageRefWithVersion()
+		if m.Config.Metadata[fly.MachineConfigMetadataKeyFlyctlBGTag] == safeToDestroyValue {
+			if listedOldImage != "" && listedOldImage != image {
+				return nil
+			}
+			listedOldImage = image
+			listedOld++
+		} else {
+			if listedSurvivingImage != "" && listedSurvivingImage != image {
+				return nil
+			}
+			listedSurvivingImage = image
+			listedSurvivors++
 		}
-		tags[mach.launchInput.Config.Metadata[fly.MachineConfigMetadataKeyFlyctlBGTag]] = true
 	}
-
-	if len(tags) == 1 {
-		fmt.Fprintf(bg.io.ErrOut, "  No hanging machines from a failed previous deployment\n")
-
+	if listedOld == 0 || listedSurvivors == 0 || listedOldImage == listedSurvivingImage {
 		return nil
 	}
 
-	zombies, err := getZombies(tags)
-	if err != nil {
+	var old, survivors []*machineUpdateEntry
+	var oldImage, survivingImage string
+	oldGroups := map[string]string{}
+	survivingGroups := map[string]bool{}
+	for _, entry := range bg.blueMachines {
+		if !entry.leasableMachine.HasLease() {
+			return nil
+		}
+		m, err := bg.flaps.Get(ctx, bg.app.Name, entry.leasableMachine.Machine().ID)
+		if err != nil || m.ID != entry.leasableMachine.Machine().ID {
+			return nil
+		}
+		if !hostIsOk(m) || imageRefIsEmpty(m) || m.Config == nil {
+			return nil
+		}
+		image := m.ImageRefWithVersion()
+		if m.Config.Metadata[fly.MachineConfigMetadataKeyFlyctlBGTag] == safeToDestroyValue {
+			if oldImage != "" && oldImage != image {
+				return nil
+			}
+			oldImage = image
+			old = append(old, entry)
+			oldGroups[m.ID] = m.ProcessGroup()
+		} else {
+			if survivingImage != "" && survivingImage != image {
+				return nil
+			}
+			survivingImage = image
+			if !m.Cordoned {
+				survivingGroups[m.ProcessGroup()] = true
+			}
+			survivors = append(survivors, entry)
+		}
+	}
+	if len(old) == 0 || len(survivors) == 0 || oldImage == survivingImage {
+		return nil
+	}
+	for _, entry := range old {
+		if !survivingGroups[oldGroups[entry.leasableMachine.Machine().ID]] {
+			return nil
+		}
+	}
+
+	bg.blueMachines = old
+	fmt.Fprintln(bg.io.ErrOut, "  Cleaning up Machines marked safe to destroy by the previous deployment")
+	if err := bg.tearDownBlueMachines(ctx); err != nil {
 		return err
 	}
-
-	for _, mach := range bg.blueMachines {
-		if bg.isAborted() {
-			return ErrAborted
-		}
-
-		tag := mach.launchInput.Config.Metadata[fly.MachineConfigMetadataKeyFlyctlBGTag]
-		if ok := zombies[tag]; !ok {
-			continue
-		}
-
-		deleteFunc := func() error {
-			return mach.leasableMachine.Destroy(ctx, true)
-		}
-
-		err := retry.Do(deleteFunc,
-			retry.Context(ctx),
-			retry.Attempts(3),
-			retry.Delay(2*time.Second),
-			retry.DelayType(retry.FixedDelay),
-		)
-		if err != nil {
-			return err
-		}
-
-		fmt.Fprintf(bg.io.ErrOut, "  Zombie Machine %s destroyed [%s]\n", bg.colorize.Bold(mach.leasableMachine.FormattedMachineId()), mach.launchInput.Config.Metadata[fly.MachineConfigMetadataKeyFlyctlBGTag])
+	if len(bg.hangingBlueMachines) > 0 {
+		return ErrResumeCleanup
+	}
+	bg.blueMachines = survivors
+	if bg.isAborted() {
+		return ErrAborted
 	}
 
-	nonZombies := []*machineUpdateEntry{}
-	for _, mach := range bg.blueMachines {
-		tag := mach.launchInput.Config.Metadata[fly.MachineConfigMetadataKeyFlyctlBGTag]
-		if zombies[tag] {
-			continue
-		}
-		nonZombies = append(nonZombies, mach)
-	}
-
-	bg.blueMachines = nonZombies
-
-	return nil
+	return ctx.Err()
 }
 
 func (bg *blueGreen) CanDestroyGreenMachines(err error) bool {
@@ -1280,7 +1303,6 @@ func formatDestroyCommand(appName string, machineIDs []string) string {
 
 func (bg *blueGreen) DetectMultipleImageVersions(ctx context.Context) error {
 	imageToMachineIDs := map[string][]string{}
-	safeToDelete := map[string]int{}
 	var unreachableIDs []string // machines whose image could not be determined
 
 	for _, mach := range bg.blueMachines {
@@ -1316,9 +1338,6 @@ func (bg *blueGreen) DetectMultipleImageVersions(ctx context.Context) error {
 
 		image := m.ImageRefWithVersion()
 		imageToMachineIDs[image] = append(imageToMachineIDs[image], m.ID)
-		if mach.launchInput.Config.Metadata[fly.MachineConfigMetadataKeyFlyctlBGTag] == safeToDestroyValue {
-			safeToDelete[image] = 1
-		}
 	}
 
 	// Unreachable machines never block the deploy: warn and proceed. This is
@@ -1340,13 +1359,6 @@ func (bg *blueGreen) DetectMultipleImageVersions(ctx context.Context) error {
 	fmt.Fprintf(bg.io.ErrOut, "\n  Found %d different images in your app (for bluegreen to work, all machines need to run a single image)\n", len(imageToMachineIDs))
 	for image, ids := range imageToMachineIDs {
 		fmt.Fprintf(bg.io.ErrOut, "    [x] %s - %v machine(s) (%s)\n", image, len(ids), strings.Join(ids, ","))
-	}
-
-	if len(safeToDelete) > 0 {
-		fmt.Fprintf(bg.io.ErrOut, "\n  These image(s) are from a previous failed deployment and can be safely destroyed:\n")
-		for image := range safeToDelete {
-			fmt.Fprintf(bg.io.ErrOut, "    [x] %s - %v machine(s) ('fly machines destroy --force --image=%s --app=%s')\n", image, len(imageToMachineIDs[image]), image, bg.appConfig.AppName)
-		}
 	}
 
 	fmt.Fprintf(bg.io.ErrOut, "\n  Here's how to fix your app so deployments can go through:\n")
@@ -1379,7 +1391,7 @@ func (bg *blueGreen) warnUnreachableMachines(unreachableIDs []string) {
 // This method tags blue-machines with a safe to destroy value.
 // This way, a user can easily remove blue machines that are hanging around from deployment.
 //
-// The tag is purely informational: it lets operators identify hanging blue
+// The tag lets later deployments and operators identify hanging blue
 // machines from a failed previous deployment. The subsequent cordon/stop/
 // destroy stages of the deployment do NOT depend on the tag being set, so a
 // failure here must not abort the deployment. If we returned an error we'd
