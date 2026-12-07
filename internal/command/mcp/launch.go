@@ -85,7 +85,7 @@ and no token is generated.
 		},
 		flag.String{
 			Name:        "auto-stop",
-			Description: "Automatically suspend the app after a period of inactivity. Valid values are 'off', 'stop', and 'suspend'",
+			Description: "What to do with the app's Machines after a period of inactivity: 'off', 'stop', or 'suspend'",
 			Default:     "suspend",
 		},
 		flag.StringArray{
@@ -107,7 +107,7 @@ and no token is generated.
 		flag.String{
 			Name:        "region",
 			Shorthand:   "r",
-			Description: "The target region. By default, the new volume will be created in the source volume's region.",
+			Description: "The region to deploy the MCP server to (see 'fly platform regions')",
 		},
 		flag.String{
 			Name:        "org",
