@@ -35,6 +35,31 @@ const (
 	WorkflowErrorSSHMachineStartWait
 	WorkflowErrorMPGConnection
 	WorkflowErrorMPGSQLScript
+	WorkflowErrorDeployerAppNameMissing
+	WorkflowErrorDeployerOrgSlugMissing
+	WorkflowErrorDeployerRepositoryUrlInvalid
+	WorkflowErrorDeployerConfigMissing
+	WorkflowErrorDeployerSourceDirectoryUnavailable
+	WorkflowErrorDeployerSourceSetupFailed
+	WorkflowErrorDeployerGitFetchFailed
+	WorkflowErrorDeployerGitCheckoutFailed
+	WorkflowErrorDeployerPlanFailed
+	WorkflowErrorDeployerPlanManifestInvalid
+	WorkflowErrorDeployerCustomizationFailed
+	WorkflowErrorDeployerRuntimeUnsupported
+	WorkflowErrorDeployerRuntimeVersionInvalid
+	WorkflowErrorDeployerRuntimeInstallFailed
+	WorkflowErrorDeployerGenerationFailed
+	WorkflowErrorDeployerConfigReadFailed
+	WorkflowErrorDeployerConfigOutputInvalid
+	WorkflowErrorDeployerBranchPreparationFailed
+	WorkflowErrorDeployerBuildFailed
+	WorkflowErrorDeployerPostgresProvisioningFailed
+	WorkflowErrorDeployerPostgresAttachFailed
+	WorkflowErrorDeployerRolloutFailed
+	WorkflowErrorDeployerCustomCommandFailed
+	WorkflowErrorDeployerChildStartFailed
+	WorkflowErrorDeployerOrchestrationFailed
 )
 
 func (code WorkflowErrorCode) String() string {
@@ -48,12 +73,49 @@ func (code WorkflowErrorCode) String() string {
 		"ssh_container_flags_conflict", "ssh_container_not_found", "ssh_container_prompt_failed",
 		"ssh_dns_lookup_failed", "ssh_machine_start_failed", "ssh_machine_start_wait_failed",
 		"mpg_connection_failed", "mpg_sql_script_failed",
+		"deployer_app_name_missing",
+		"deployer_org_slug_missing",
+		"deployer_repository_url_invalid",
+		"deployer_config_missing",
+		"deployer_source_directory_unavailable",
+		"deployer_source_setup_failed",
+		"deployer_git_fetch_failed",
+		"deployer_git_checkout_failed",
+		"deployer_plan_failed",
+		"deployer_plan_manifest_invalid",
+		"deployer_customization_failed",
+		"deployer_runtime_unsupported",
+		"deployer_runtime_version_invalid",
+		"deployer_runtime_install_failed",
+		"deployer_generation_failed",
+		"deployer_config_read_failed",
+		"deployer_config_output_invalid",
+		"deployer_branch_preparation_failed",
+		"deployer_build_failed",
+		"deployer_postgres_provisioning_failed",
+		"deployer_postgres_attach_failed",
+		"deployer_rollout_failed",
+		"deployer_custom_command_failed",
+		"deployer_child_start_failed",
+		"deployer_orchestration_failed",
 	}
 	if code < 0 || int(code) >= len(names) {
 		return names[WorkflowErrorUnknown]
 	}
 
 	return names[code]
+}
+
+// DeployerWorkflowErrorCode accepts only the fixed deployer vocabulary.
+// A child process cannot place arbitrary text in a workflow span.
+func DeployerWorkflowErrorCode(value string) WorkflowErrorCode {
+	for code := WorkflowErrorDeployerAppNameMissing; code <= WorkflowErrorDeployerOrchestrationFailed; code++ {
+		if value == code.String() {
+			return code
+		}
+	}
+
+	return WorkflowErrorUnknown
 }
 
 type workflowError struct {
