@@ -303,6 +303,11 @@ var MachineCommands = []FlyCommand{
 				Required:    false,
 				Type:        "boolean",
 			},
+			"use-zstd": {
+				Description: "Has no effect",
+				Type:        "boolean",
+				Deprecated:  true,
+			},
 			"vm-cpu-kind": {
 				Description: "The CPU kind to use for the new machine",
 				Required:    false,
@@ -957,6 +962,11 @@ var MachineCommands = []FlyCommand{
 				Description: "Skip DNS registration for the new machine",
 				Required:    false,
 				Type:        "boolean",
+			},
+			"use-zstd": {
+				Description: "Has no effect",
+				Type:        "boolean",
+				Deprecated:  true,
 			},
 			"user": {
 				Description: "User to run the command as",
