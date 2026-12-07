@@ -235,8 +235,29 @@ func isDepotConnectionLoss(err error) bool {
 		return false
 	}
 
-	return st.Code() == codes.Unavailable && st.Message() == "error reading from server: EOF" ||
+	return st.Code() == codes.Unavailable && isDepotStatusConnectionLoss(st.Message()) ||
 		st.Code() == codes.Canceled && strings.HasSuffix(st.Message(), ": Canceled: grpc: the client connection is closing")
+}
+
+func isDepotStatusConnectionLoss(message string) bool {
+	if !strings.HasPrefix(message, "error reading from server: ") {
+		return false
+	}
+
+	for _, suffix := range []string{
+		"EOF",
+		"read: operation timed out",
+		"read: connection timed out",
+		"read: connection reset by peer",
+		"wsarecv: An existing connection was forcibly closed by the remote host.",
+		"wsarecv: A connection attempt failed because the connected party did not properly respond after a period of time, or established connection failed because connected host has failed to respond.",
+	} {
+		if strings.HasSuffix(message, suffix) {
+			return true
+		}
+	}
+
+	return false
 }
 
 var depotMachineID = regexp.MustCompile(`^[0-9a-f]{14}$`)

@@ -49,6 +49,11 @@ func TestDepotBuildRetry(t *testing.T) {
 	})
 
 	eof := status.Error(codes.Unavailable, "error reading from server: EOF")
+	timedOut := status.Error(codes.Unavailable, "error reading from server: read tcp 192.168.1.5:64108->149.248.212.172:443: read: operation timed out")
+	connectionTimedOut := status.Error(codes.Unavailable, "error reading from server: read tcp 10.0.0.2:54123->147.75.40.42:443: read: connection timed out")
+	reset := status.Error(codes.Unavailable, "error reading from server: read tcp 10.0.0.2:54123->147.75.40.42:443: read: connection reset by peer")
+	windowsReset := status.Error(codes.Unavailable, "error reading from server: read tcp 192.168.1.5:64108->149.248.212.172:443: wsarecv: An existing connection was forcibly closed by the remote host.")
+	windowsTimeout := status.Error(codes.Unavailable, "error reading from server: read tcp 192.168.1.5:64108->149.248.212.172:443: wsarecv: A connection attempt failed because the connected party did not properly respond after a period of time, or established connection failed because connected host has failed to respond.")
 	closing := status.Error(codes.Canceled, "failed to push registry.example/app:deploy: Canceled: grpc: the client connection is closing")
 	for _, tc := range []struct {
 		name             string
@@ -72,6 +77,11 @@ func TestDepotBuildRetry(t *testing.T) {
 		{name: "recovered from worker readiness timeout", firstNotReady: true, wantAttempts: 2},
 		{name: "canceled during provisioning", firstEnsureErr: io.ErrUnexpectedEOF, cancelAfterFirst: true, wantAttempts: 1, wantError: "unexpected EOF"},
 		{name: "recovered from status EOF", firstErr: eof, firstStatusErr: true, wantAttempts: 2},
+		{name: "recovered from status timeout", firstErr: timedOut, firstStatusErr: true, wantAttempts: 2},
+		{name: "recovered from connection timeout", firstErr: connectionTimedOut, firstStatusErr: true, wantAttempts: 2},
+		{name: "recovered from status reset", firstErr: reset, firstStatusErr: true, wantAttempts: 2},
+		{name: "recovered from Windows status reset", firstErr: windowsReset, firstStatusErr: true, wantAttempts: 2},
+		{name: "recovered from Windows status timeout", firstErr: windowsTimeout, firstStatusErr: true, wantAttempts: 2},
 		{name: "recovered on the same worker", firstErr: eof, sameWorker: true, wantAttempts: 2},
 		{name: "recovered from closing connection", firstErr: closing, wantAttempts: 2},
 		{name: "closing connection retry limit", firstErr: closing, secondErr: closing, wantAttempts: 2, wantError: "grpc: the client connection is closing"},
@@ -79,6 +89,8 @@ func TestDepotBuildRetry(t *testing.T) {
 		{name: "mismatched worker CA retry limit", firstBadCA: true, secondBadCA: true, wantAttempts: 2, wantError: "x509: certificate signed by unknown authority"},
 		{name: "retry limit", firstErr: eof, secondErr: eof, wantAttempts: 2, wantError: "error reading from server: EOF"},
 		{name: "other unavailable", firstErr: status.Error(codes.Unavailable, "registry unavailable"), wantAttempts: 1, wantError: "registry unavailable"},
+		{name: "TLS record error", firstErr: status.Error(codes.Unavailable, "error reading from server: local error: tls: bad record MAC"), wantAttempts: 1, wantError: "bad record MAC"},
+		{name: "local address exhaustion", firstErr: status.Error(codes.Unavailable, "error reading from server: dial tcp 10.0.0.2:443: connect: cannot assign requested address"), wantAttempts: 1, wantError: "cannot assign requested address"},
 		{name: "other canceled", firstErr: status.Error(codes.Canceled, "build canceled"), wantAttempts: 1, wantError: "build canceled"},
 		{name: "closing message with trailing text", firstErr: status.Error(codes.Canceled, "failed to push: Canceled: grpc: the client connection is closing (build canceled)"), wantAttempts: 1, wantError: "(build canceled)"},
 		{name: "other code with closing suffix", firstErr: status.Error(codes.Unknown, "build failed: Canceled: grpc: the client connection is closing"), wantAttempts: 1, wantError: "grpc: the client connection is closing"},
