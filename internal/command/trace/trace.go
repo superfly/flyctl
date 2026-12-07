@@ -83,6 +83,7 @@ func runChild(ctx context.Context, args []string) error {
 						}
 					}
 				}
+
 				return childErr
 			}
 			if err == nil && canceled {
@@ -111,5 +112,6 @@ func deployerFailureFile(child *exec.Cmd) *os.File {
 	}
 	child.ExtraFiles = []*os.File{report}
 	child.Env = append(child.Env, "FLY_DEPLOYER_FAILURE_FD=3")
+
 	return report
 }
