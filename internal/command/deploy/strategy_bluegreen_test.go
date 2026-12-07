@@ -204,6 +204,7 @@ func TestDeployResumesPreviousCleanup(t *testing.T) {
 		images, tags            []string
 		failDestroy, failLaunch bool
 		cordonedSurvivor        bool
+		unreachableSurvivor     bool
 		skipLeases              bool
 		wantErr                 error
 		destroys                []string
@@ -213,8 +214,10 @@ func TestDeployResumesPreviousCleanup(t *testing.T) {
 		{name: "untagged mixed images", images: []string{"old", "new"}, tags: []string{"", ""}, wantErr: ErrMultipleImageVersions},
 		{name: "numeric tags", images: []string{"old", "new"}, tags: []string{"122", "123"}, wantErr: ErrMultipleImageVersions},
 		{name: "partially marked old image", images: []string{"old", "old", "new"}, tags: []string{safeToDestroyValue, "", "123"}, wantErr: ErrMultipleImageVersions},
+		{name: "two marked images", images: []string{"old-a", "old-b", "new"}, tags: []string{safeToDestroyValue, safeToDestroyValue, "123"}, wantErr: ErrMultipleImageVersions},
 		{name: "sole marked cohort", images: []string{"old"}, tags: []string{safeToDestroyValue}, failLaunch: true, wantErr: ErrCreateGreenMachine},
 		{name: "only survivor cordoned", images: []string{"old", "new"}, tags: []string{safeToDestroyValue, "123"}, cordonedSurvivor: true, wantErr: ErrMultipleImageVersions},
+		{name: "survivor unreachable", images: []string{"old", "new"}, tags: []string{safeToDestroyValue, "123"}, unreachableSurvivor: true, failLaunch: true, wantErr: ErrCreateGreenMachine},
 		{name: "without leases", images: []string{"old", "new"}, tags: []string{safeToDestroyValue, "123"}, skipLeases: true, wantErr: ErrMultipleImageVersions},
 		{name: "cleanup fails", images: []string{"old", "new"}, tags: []string{safeToDestroyValue, "123"}, failDestroy: true, wantErr: ErrResumeCleanup, destroys: []string{"1"}},
 	} {
@@ -226,6 +229,9 @@ func TestDeployResumesPreviousCleanup(t *testing.T) {
 				m := entry.leasableMachine.Machine()
 				m.ImageRef.Tag = tc.images[i]
 				m.Cordoned = tc.cordonedSurvivor && i == 1
+				if tc.unreachableSurvivor && i == 1 {
+					m.HostStatus = fly.HostStatusUnreachable
+				}
 				m.Config = &fly.MachineConfig{Metadata: map[string]string{tag: tc.tags[i]}}
 				entry.launchInput.ID = m.ID
 				if !tc.skipLeases {
@@ -254,6 +260,20 @@ func TestDeployResumesPreviousCleanup(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestResumePreviousCleanupSkipsGetsWithoutListedCandidate(t *testing.T) {
+	client := &mockFlapsClient{}
+	bg := newBlueGreenStrategy(client, 20)
+	gets := 0
+	client.GetFunc = func(context.Context, string, string) (*fly.Machine, error) {
+		gets++
+
+		return nil, errors.New("unexpected Get")
+	}
+
+	require.NoError(t, bg.resumePreviousCleanup(context.Background()))
+	require.Zero(t, gets)
 }
 
 func TestDeployDoesNotResumeCleanupFromStaleMetadata(t *testing.T) {

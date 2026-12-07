@@ -1106,6 +1106,32 @@ func (bg *blueGreen) printBlueInspection() {
 // list response is only a hint; confirm current ownership while leases are held.
 // Missing or changed data leaves the normal preflight in charge.
 func (bg *blueGreen) resumePreviousCleanup(ctx context.Context) error {
+	var listedOldImage, listedSurvivingImage string
+	var listedOld, listedSurvivors int
+	for _, entry := range bg.blueMachines {
+		m := entry.leasableMachine.Machine()
+		if !hostIsOk(m) || imageRefIsEmpty(m) || m.Config == nil {
+			return nil
+		}
+		image := m.ImageRefWithVersion()
+		if m.Config.Metadata[fly.MachineConfigMetadataKeyFlyctlBGTag] == safeToDestroyValue {
+			if listedOldImage != "" && listedOldImage != image {
+				return nil
+			}
+			listedOldImage = image
+			listedOld++
+		} else {
+			if listedSurvivingImage != "" && listedSurvivingImage != image {
+				return nil
+			}
+			listedSurvivingImage = image
+			listedSurvivors++
+		}
+	}
+	if listedOld == 0 || listedSurvivors == 0 || listedOldImage == listedSurvivingImage {
+		return nil
+	}
+
 	var old, survivors []*machineUpdateEntry
 	var oldImage, survivingImage string
 	oldGroups := map[string]string{}
