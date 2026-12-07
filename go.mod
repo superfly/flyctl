@@ -3,7 +3,7 @@ module github.com/superfly/flyctl
 go 1.27.3
 
 require (
-	connectrpc.com/connect v1.16.1
+	connectrpc.com/connect v1.21.1
 	github.com/AlecAivazis/survey/v2 v2.3.7
 	github.com/Azure/go-ansiterm v0.0.0-20261013165250-51075c6ea6bc
 	github.com/Khan/genqlient v0.8.1
