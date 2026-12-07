@@ -177,6 +177,9 @@ func depotBuildAttempt(ctx context.Context, streams *iostreams.IOStreams, opts I
 	defer cancelFinish()
 	buildkit, build, buildErr := initBuilder(provisionCtx, finishCtx, buildState, opts.AppName, streams, scope)
 	if build != nil {
+		if build.ID != "" {
+			span.SetAttributes(attribute.String("depot.build.id", build.ID))
+		}
 		defer func() {
 			timer := time.AfterFunc(10*time.Second, cancelFinish)
 			defer timer.Stop()
@@ -190,6 +193,9 @@ func depotBuildAttempt(ctx context.Context, streams *iostreams.IOStreams, opts I
 	defer buildkit.release()
 
 	recordDepotAcquisition(buildState.BuilderMeta, buildkit.machine.ServerName)
+	if workerID := buildState.BuilderMeta.DepotAcquisitionTarget; workerID != "" {
+		span.SetAttributes(attribute.String("depot.worker.id", workerID))
+	}
 
 	span.AddEvent("connecting to buildkit")
 	var buildkitClient *client.Client
