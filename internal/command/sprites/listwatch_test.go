@@ -23,33 +23,71 @@ import (
 	"github.com/superfly/flyctl/internal/flyerr"
 )
 
-func TestListWatchNeedsPersonAtTerminal(t *testing.T) {
+// A coding agent would wait on --watch until its tool timed out, so it is
+// refused.
+func TestListWatchRefusesCodingAgent(t *testing.T) {
 	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
 		t.Errorf("unexpected request %s", r.URL)
 	})
 
 	for _, tc := range []struct {
-		name      string
-		stdinTTY  bool
-		stdoutTTY bool
-		agent     string
-		hint      string
+		name     string
+		terminal bool
+		hint     string
 	}{
-		{name: "piped", stdinTTY: true, hint: "Run fly sprites list without --watch"},
-		{name: "no terminal", hint: "Run fly sprites list without --watch"},
-		{name: "coding agent", stdinTTY: true, stdoutTTY: true, agent: "CLAUDECODE", hint: "CLAUDECODE is set"},
+		{name: "terminal", terminal: true, hint: "CLAUDECODE is set"},
+		{name: "piped", hint: "Run fly sprites list without --watch"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			e := newEnv(t, newList(), "--watch")
-			e.ios.SetStdinTTY(tc.stdinTTY)
-			e.ios.SetStdoutTTY(tc.stdoutTTY)
-			e.ios.SetAgentRun(tc.agent)
+			e.ios.SetStdinTTY(tc.terminal)
+			e.ios.SetStdoutTTY(tc.terminal)
+			e.ios.SetAgentRun("CLAUDECODE")
 
 			err := runList(e.ctx, testSession(api))
 			require.EqualError(t, err, "--watch is not supported for non-interactive sessions")
 			assert.Contains(t, flyerr.GetErrorSuggestion(err), tc.hint)
 		})
 	}
+}
+
+// Piped, as to tee, --watch prints each listing after the last, without
+// clearing the screen, as it did before the change feed.
+func TestListWatchPiped(t *testing.T) {
+	var (
+		mu     sync.Mutex
+		lists  int
+		cancel context.CancelFunc
+	)
+
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/changefeed":
+			w.WriteHeader(http.StatusForbidden)
+			writeJSONResponse(w, map[string]any{"error": "forbidden", "message": "a full-access token is required"})
+		case "/v1/sprites":
+			mu.Lock()
+			lists++
+			if lists == 3 {
+				cancel()
+			}
+			mu.Unlock()
+
+			writeJSONResponse(w, map[string]any{"sprites": []any{map[string]any{"name": "alpha", "status": "running"}}})
+		}
+	})
+
+	e := newEnv(t, newList(), "--watch")
+
+	var ctx context.Context
+	ctx, cancel = context.WithCancel(e.ctx)
+	defer cancel()
+
+	require.NoError(t, runList(ctx, testSession(api)))
+
+	out := e.out.String()
+	assert.NotContains(t, out, "\033[")
+	assert.Equal(t, 2, strings.Count(out, "alpha"), out)
 }
 
 // TestListWatchFollowsChangefeed opens the feed, lists once it is following,

@@ -150,12 +150,12 @@ func retryWait(err error, wait time.Duration) time.Duration {
 func watchList(ctx context.Context, s *session, prefix string) error {
 	ios := iostreams.FromContext(ctx)
 
-	// --watch runs until Ctrl-C, so it needs a person at a terminal: not a
-	// script or a coding agent, which would wait until its tool timed out.
-	terminal := ios.IsStdinTTY() && ios.IsStdoutTTY()
-	if marker := ios.AgentRun(); !terminal || marker != "" {
+	// --watch runs until Ctrl-C, so a coding agent would wait until its tool
+	// timed out. A script or a pipe, such as | tee, gets each listing after
+	// the last.
+	if marker := ios.AgentRun(); marker != "" {
 		suggestion := "Run fly sprites list without --watch to list the sprites once."
-		if terminal {
+		if ios.IsStdinTTY() && ios.IsStdoutTTY() {
 			suggestion = marker + " is set, so flyctl assumes a coding agent ran it, and --watch runs until Ctrl-C. " +
 				suggestion + " If a person is at this terminal, set FLY_NO_PROMPT=0."
 		}
@@ -571,7 +571,7 @@ func (v *listView) result() *sprites.ListResult {
 }
 
 func (v *listView) draw(ios *iostreams.IOStreams) error {
-	fmt.Fprint(ios.Out, "\033[H\033[2J")
+	clearScreen(ios)
 
 	if err := renderList(ios, v.s, v.result(), v.prefix); err != nil {
 		return err
@@ -614,7 +614,7 @@ func pollList(ctx context.Context, s *session, prefix string, why error) error {
 			return listError(err)
 		}
 
-		fmt.Fprint(ios.Out, "\033[H\033[2J")
+		clearScreen(ios)
 
 		if err := renderList(ios, s, result, prefix); err != nil {
 			return err
@@ -628,5 +628,13 @@ func pollList(ctx context.Context, s *session, prefix string, why error) error {
 			return nil
 		case <-ticker.C:
 		}
+	}
+}
+
+// clearScreen clears a terminal before a redraw. Anywhere else, such as a pipe
+// to tee, each listing follows the last.
+func clearScreen(ios *iostreams.IOStreams) {
+	if ios.IsStdoutTTY() {
+		fmt.Fprint(ios.Out, "\033[H\033[2J")
 	}
 }

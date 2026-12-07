@@ -28,7 +28,8 @@ details.
 
 --watch redraws the table as sprites change, until you interrupt it (Ctrl-C).
 It follows the organization's change feed, or lists the sprites again every
-2 seconds where the feed is not available. It runs only in a terminal.
+2 seconds where the feed is not available. When the output is piped, each
+listing is printed after the last. It is refused when a coding agent runs it.
 `
 	)
 
