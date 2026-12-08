@@ -313,7 +313,7 @@ func (bg *blueGreen) CreateGreenMachines(ctx context.Context) error {
 			if err != nil {
 				tracing.RecordError(ctx, span, err, "failed to launch machine")
 
-				return err
+				return withMachineLimitAdvice(err, bluegreenLimitHint)
 			}
 
 			greenMachine := machine.NewLeasableMachine(bg.flaps, bg.io, bg.app.Name, newMachineRaw, true)
