@@ -104,3 +104,20 @@ func TestCollectFlyBestEffortPreservesCommandFailure(t *testing.T) {
 	require.NotZero(t, res.ExitCode(), "a real command failure must remain visible to the caller")
 	require.NotContains(t, res.StdErrString(), "command exceeded its deadline")
 }
+
+type failedStateProbe struct {
+	testing.TB
+	queried bool
+}
+
+func (p *failedStateProbe) Failed() bool {
+	p.queried = true
+	return false
+}
+
+func TestCollectFailureDoesNotQueryParentState(t *testing.T) {
+	parent := &failedStateProbe{TB: t}
+	f := &FlyctlTestEnv{t: parent}
+	f.Collect(new(assert.CollectT)).Errorf("retry failed")
+	require.False(t, parent.queried)
+}
