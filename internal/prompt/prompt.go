@@ -313,6 +313,11 @@ func Org(ctx context.Context) (*uiex.Organization, error) {
 				return &org, nil
 			}
 		}
+		for _, org := range orgs {
+			if slug == org.RawSlug {
+				return &org, nil
+			}
+		}
 
 		return nil, fmt.Errorf("organization %s not found", slug)
 	default:
