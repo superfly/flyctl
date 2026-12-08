@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/superfly/flyctl/internal/tracing"
 )
 
 func TestListenAddr(t *testing.T) {
@@ -90,6 +91,7 @@ func TestPortOrFree(t *testing.T) {
 	require.Equal(t, "0", PortOrFree(port), "taken on every interface")
 }
 
+// Ensure a typed listener error preserves address-in-use detection and retry behavior.
 func TestStartOrFree(t *testing.T) {
 	inUse := func() error {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -99,7 +101,7 @@ func TestStartOrFree(t *testing.T) {
 		_, err = net.Listen("tcp", l.Addr().String())
 		require.Error(t, err)
 
-		return portInUseError(l.Addr().String(), "another local port", err)
+		return tracing.WithWorkflowErrorFallback(portInUseError(l.Addr().String(), "another local port", err), tracing.WorkflowErrorProxyListenerSetup)
 	}()
 	freeAddr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 54321}
 

@@ -11,6 +11,7 @@ import (
 	"github.com/superfly/flyctl/agent"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/prompt"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
 	"github.com/superfly/flyctl/ip"
 )
@@ -100,7 +101,7 @@ func NewServer(ctx context.Context, p *ConnectParams) (*Server, error) {
 
 	agentclient, err := agent.Establish(ctx, client)
 	if err != nil {
-		return nil, err
+		return nil, tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorWireGuardAgent)
 	}
 
 	// Prompt for a specific instance and set it as the remote target
@@ -119,7 +120,9 @@ func NewServer(ctx context.Context, p *ConnectParams) (*Server, error) {
 		// entry to resolve
 		if !ip.IsV6(p.RemoteHost) {
 			if err := agentclient.WaitForDNS(ctx, p.Dialer, orgSlug, p.RemoteHost, p.Network); err != nil {
-				return nil, fmt.Errorf("%s: %w", p.RemoteHost, err)
+				err = fmt.Errorf("%s: %w", p.RemoteHost, err)
+
+				return nil, tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorProxyTargetDNS)
 			}
 		}
 
@@ -132,14 +135,16 @@ func NewServer(ctx context.Context, p *ConnectParams) (*Server, error) {
 		// just numbers
 		addr, err := net.ResolveTCPAddr("tcp", listenAddr(localBindAddr, localPort))
 		if err != nil {
-			return nil, err
+			return nil, tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorProxyListenerSetup)
 		}
 
 		listener, err = net.ListenTCP("tcp", addr)
 		if err != nil {
 			// CheckLocalPort can pass while a proxy started moments earlier
 			// is still opening its tunnel and has yet to bind.
-			return nil, portInUseError(addr.String(), "another local port", err)
+			err = portInUseError(addr.String(), "another local port", err)
+
+			return nil, tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorProxyListenerSetup)
 		}
 
 		if localPort == "0" {
@@ -149,12 +154,12 @@ func NewServer(ctx context.Context, p *ConnectParams) (*Server, error) {
 		// probably a unix path
 		addr, err := net.ResolveUnixAddr("unix", localPort)
 		if err != nil {
-			return nil, err
+			return nil, tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorProxyListenerSetup)
 		}
 
 		listener, err = net.ListenUnix("unix", addr)
 		if err != nil {
-			return nil, err
+			return nil, tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorProxyListenerSetup)
 		}
 	}
 
