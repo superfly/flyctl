@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -38,14 +39,12 @@ func TestUsageForSprite(t *testing.T) {
 
 	out := e.out.String()
 	for _, want := range []string{
-		"Usage of sprite dev from 2026-12-02T00:00:00Z to 2026-12-03T00:00:00Z, every 12h",
+		"Usage of sprite dev\n2026-12-02 00:00 to 2026-12-03 00:00 UTC, every 12h\n",
 		"Partial:",
-		"2026-12-02 00:00:00 - 12:00:00",
+		"Dec 02 00:00",
+		"Dec 02 12:00",
 		"90.5 cpu-s",
 		"2.000 GiB-h", // 7730941132800 byte-seconds is 2 GiB for an hour
-		"1.000 GiB-h",
-		"1,200",
-		"1.0 MiB",
 		"Total",
 		"100.0 cpu-s",
 		"2.0 KiB",
@@ -53,8 +52,141 @@ func TestUsageForSprite(t *testing.T) {
 		assert.Contains(t, out, want)
 	}
 
-	assert.Contains(t, out, "dev", "the sprite column drops the default cluster")
-	assert.NotContains(t, out, "default/dev")
+	// The table keeps to CPU, memory, storage and egress; a named sprite
+	// needs no sprite column.
+	for _, gone := range []string{"Hot storage", "Reads", "1,200", "1.0 MiB", "Sprite", "default/dev"} {
+		assert.NotContains(t, out, gone)
+	}
+}
+
+func TestUsageOneBucketPrintsEveryFigure(t *testing.T) {
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		writeJSONResponse(w, map[string]any{
+			"start": "2026-12-03T18:33:46.064Z", "end": "2026-12-04T18:33:46.134Z", "interval": nil, "partial": true,
+			"usage": []any{map[string]any{
+				"start": "2026-12-03T18:33:46.064Z", "end": "2026-12-04T18:33:46.134Z", "sprite_ref": "",
+				"cpu_time_sec": 419741.0, "reserved_memory_byte_sec": 829100916316569.6,
+				"hot_storage_byte_sec": 809970702483456.0, "storage_byte_sec": 103798878106130850.0,
+				"storage_read_requests": 13774496, "storage_write_requests": 8135730, "storage_delete_requests": 184962,
+				"storage_ingress_bytes": 29686813949952.0, "storage_egress_bytes": 7256776743321.6,
+			}},
+		})
+	})
+
+	e := newEnv(t, newUsage())
+	require.NoError(t, runUsage(e.ctx, testSession(api)))
+
+	out := e.out.String()
+	for _, want := range []string{
+		"Usage of organization acme\n2026-12-03 18:33 to 2026-12-04 18:33 UTC\n",
+		"Partial:",
+		"  CPU          116.6 cpu-h\n",
+		"  Memory       214.5 GiB-h\n",
+		"  Hot storage  209.5 GiB-h\n",
+		"  Storage      26853 GiB-h\n",
+		"  Reads        13,774,496\n",
+		"  Writes       8,135,730\n",
+		"  Deletes      184,962\n",
+		"  Ingress      27 TiB\n",
+		"  Egress       6.6 TiB\n",
+	} {
+		assert.Contains(t, out, want)
+	}
+
+	assert.NotContains(t, out, "Total")
+	assertFitsTerminal(t, out)
+}
+
+func TestUsageTableFitsATerminal(t *testing.T) {
+	// The figures from a busy organization.
+	bucket := func(start, end, sprite string) map[string]any {
+		return map[string]any{
+			"start": start, "end": end, "sprite_ref": "default/" + sprite,
+			"cpu_time_sec": 419741.0, "reserved_memory_byte_sec": 829100916316569.6,
+			"storage_byte_sec": 103798878106130850.0, "storage_egress_bytes": 7256776743321.6,
+		}
+	}
+
+	t.Run("several periods", func(t *testing.T) {
+		api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+			writeJSONResponse(w, map[string]any{
+				"start": "2026-12-03T18:00:00Z", "end": "2026-12-03T20:00:00.5Z", "interval": "1h", "partial": false,
+				"usage": []any{
+					bucket("2026-12-03T18:00:00Z", "2026-12-03T19:00:00Z", ""),
+					bucket("2026-12-03T19:00:00Z", "2026-12-03T20:00:00.5Z", ""),
+				},
+			})
+		})
+
+		e := newEnv(t, newUsage(), "--interval", "1h")
+		require.NoError(t, runUsage(e.ctx, testSession(api)))
+		assert.Contains(t, e.out.String(), "Dec 03 19:00")
+		assert.Contains(t, e.out.String(), "Total")
+		assertFitsTerminal(t, e.out.String())
+	})
+
+	t.Run("by sprite over one period", func(t *testing.T) {
+		// Every row starts together, so the start column goes and a
+		// 25-character sprite name still fits.
+		api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+			writeJSONResponse(w, map[string]any{
+				"start": "2026-12-03T18:33:46.064Z", "end": "2026-12-04T18:33:46.134Z", "interval": nil, "partial": false,
+				"usage": []any{
+					bucket("2026-12-03T18:33:46.064Z", "2026-12-04T18:33:46.134Z", "a-sprite-with-a-long-name"),
+					bucket("2026-12-03T18:33:46.064Z", "2026-12-04T18:33:46.134Z", "web"),
+				},
+			})
+		})
+
+		e := newEnv(t, newUsage(), "--group-by", "sprite")
+		require.NoError(t, runUsage(e.ctx, testSession(api)))
+
+		out := e.out.String()
+		assert.Contains(t, out, "a-sprite-with-a-long-name")
+		assert.Contains(t, out, "Total")
+		assert.NotContains(t, out, "default/")
+		assert.NotContains(t, out, "START")
+		assertFitsTerminal(t, out)
+	})
+}
+
+// assertFitsTerminal fails when a line of out is wider than 80 columns.
+func assertFitsTerminal(t *testing.T, out string) {
+	t.Helper()
+
+	for _, line := range strings.Split(out, "\n") {
+		assert.LessOrEqual(t, utf8.RuneCountInString(line), 80, line)
+	}
+}
+
+func TestUsageStart(t *testing.T) {
+	for _, tc := range []struct{ start, end, want string }{
+		{"2026-12-02T00:00:00Z", "2026-12-03T00:00:00Z", "Dec 02"},
+		{"2026-12-02T00:00:00Z", "2026-12-09T00:00:00Z", "Dec 02"},
+		{"2026-12-02T00:00:00Z", "2026-12-02T12:00:00Z", "Dec 02 00:00"},
+		{"2026-12-02T18:30:00Z", "2026-12-02T18:31:00Z", "Dec 02 18:30"},
+		{"2026-12-02T18:30:15.5Z", "2026-12-02T18:30:45Z", "Dec 02 18:30:15"},
+		{"2026-12-02T19:30:00+01:00", "2026-12-02T20:30:00+01:00", "Dec 02 18:30"},
+		{"soon", "later", "soon"},
+	} {
+		assert.Equal(t, tc.want, usageStart(tc.start, tc.end), tc.start)
+	}
+}
+
+func TestFormatGiBHours(t *testing.T) {
+	const gibHour = 3600 * (1 << 30)
+
+	assert.Equal(t, "2.000 GiB-h", formatGiBHours(2*gibHour))
+	assert.Equal(t, "99.500 GiB-h", formatGiBHours(99.5*gibHour))
+	assert.Equal(t, "214.5 GiB-h", formatGiBHours(214.489*gibHour))
+	assert.Equal(t, "26853 GiB-h", formatGiBHours(26852.844*gibHour))
+}
+
+func TestFormatCPU(t *testing.T) {
+	assert.Equal(t, "90.5 cpu-s", formatCPU(90.5))
+	assert.Equal(t, "3599.0 cpu-s", formatCPU(3599))
+	assert.Equal(t, "1.0 cpu-h", formatCPU(3600))
+	assert.Equal(t, "116.6 cpu-h", formatCPU(419741))
 }
 
 func TestUsageForOrganizationDefaultsToLastDay(t *testing.T) {
