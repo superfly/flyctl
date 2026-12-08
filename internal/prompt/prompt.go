@@ -309,7 +309,7 @@ func Org(ctx context.Context) (*uiex.Organization, error) {
 		return &orgs[0], nil
 	case slug != "":
 		for _, org := range orgs {
-			if slug == org.Slug {
+			if slug == org.Slug || slug == org.RawSlug {
 				return &org, nil
 			}
 		}

@@ -53,7 +53,7 @@ func loadFlyToml(t *testing.T, dir string) *appconfig.Config {
 
 func TestLaunchGoApp(t *testing.T) {
 	env := newManifestEnv()
-	res, out, err := env.launchFrom(t, goApp)
+	res, out, err := env.launchFrom(t, goApp, "--org", "personal")
 	require.NoError(t, err)
 
 	require.Len(t, env.created, 1)
