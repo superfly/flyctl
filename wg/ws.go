@@ -163,7 +163,7 @@ func dialGatewayWebsocket(dialCtx, lifetimeCtx context.Context, endpoint, server
 		return nil, fmt.Errorf("websocket: %w", err)
 	}
 
-	if ws.Subprotocol() != wsBinarySubprotocol {
+	if authorization == "" {
 		return websocket.NetConn(lifetimeCtx, ws, websocket.MessageText), nil
 	}
 

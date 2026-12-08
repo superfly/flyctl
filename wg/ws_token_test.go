@@ -929,6 +929,49 @@ func TestDialWebsocketNegotiatesTokenFraming(t *testing.T) {
 	}
 }
 
+func TestTokenDialWithoutResponseSubprotocol(t *testing.T) {
+	hello := []byte{0, 0, 0, 1, '{'}
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, wsBinarySubprotocol, r.Header.Get("Sec-WebSocket-Protocol"))
+		ws, err := websocket.Accept(w, r, nil)
+		if !assert.NoError(t, err) {
+			return
+		}
+		defer ws.CloseNow()
+		assert.NoError(t, ws.Write(r.Context(), websocket.MessageBinary, hello))
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	conn, err := dialGatewayWebsocket(ctx, ctx, server.Listener.Addr().String(), "", false, "token")
+	require.NoError(t, err)
+	defer conn.Close()
+	buf := make([]byte, len(hello))
+	_, err = io.ReadFull(conn, buf)
+	require.NoError(t, err)
+	require.Equal(t, hello, buf)
+}
+
+func TestTokenDialSilentGateway(t *testing.T) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{wsBinarySubprotocol}})
+		if !assert.NoError(t, err) {
+			return
+		}
+		defer ws.CloseNow()
+		_, _, _ = ws.Read(r.Context())
+	}))
+	defer server.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), tokenHelloTimeout+3*time.Second)
+	defer cancel()
+	conn, err := dialGatewayWebsocket(ctx, ctx, server.Listener.Addr().String(), "", false, "token")
+	if conn != nil {
+		defer conn.Close()
+	}
+	require.ErrorIs(t, err, ErrNoHello)
+	require.NoError(t, ctx.Err())
+}
+
 func TestTokenConnectCanceledAwaitingResult(t *testing.T) {
 	dialCtx, cancel := context.WithCancel(t.Context())
 	defer cancel()

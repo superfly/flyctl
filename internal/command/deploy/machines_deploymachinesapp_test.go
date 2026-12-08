@@ -290,6 +290,7 @@ func TestPostDeployDNSProxy(t *testing.T) {
 	}{
 		{name: "direct"}, {name: "proxied", proxy: "http://proxy.invalid"},
 		{name: "mismatch retries", proxy: "http://proxy.invalid", mismatch: true},
+		{name: "direct unreachable resolver", drop: true},
 		{name: "unreachable resolver", proxy: "http://proxy.invalid", bypass: ".fly.dev", drop: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -325,6 +326,16 @@ func TestPostDeployDNSProxy(t *testing.T) {
 			ctx := flapsutil.NewContextWithClient(iostreams.NewContext(t.Context(), ios), &mock.FlapsClient{GetIPAssignmentsFunc: func(context.Context, string) (*flaps.ListIPAssignmentsResponse, error) {
 				return &flaps.ListIPAssignmentsResponse{IPs: []flaps.IPAssignment{{IP: "192.0.2.1", Shared: true}}}, nil
 			}})
+			if tc.drop && tc.proxy == "" {
+				ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+				defer cancel()
+				err := md.checkDNS(ctx, sock.LocalAddr().String())
+				require.Error(t, err)
+				require.NotZero(t, a.Load())
+				require.NotContains(t, stderr.String(), "Skipping DNS verification")
+
+				return
+			}
 			require.NoError(t, md.checkDNS(ctx, sock.LocalAddr().String()))
 			if tc.drop {
 				require.EqualValues(t, 1, a.Load())
