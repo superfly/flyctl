@@ -53,6 +53,21 @@ func determineSourceInfo(ctx context.Context, appConfig *appconfig.Config, copyC
 			dockerfile = resp.Filename
 		}
 		fmt.Fprintln(io.Out, "Using dockerfile", dockerfile)
+		// Keep build options that do not select a competing build strategy.
+		if existing := appConfig.Build; existing != nil {
+			*build = *existing
+			build.Builder = ""
+			build.Buildpacks = nil
+			build.Image = ""
+			build.Settings = nil
+			build.Builtin = ""
+		}
+		if flag.IsSpecified(ctx, "ignorefile") {
+			build.Ignorefile = ""
+		}
+		if flag.IsSpecified(ctx, "build-target") {
+			build.DockerBuildTarget = ""
+		}
 		build.Dockerfile = dockerfile
 
 		srcInfo, err = scanner.ScanDockerfile(dockerfile, scannerConfig)

@@ -66,6 +66,7 @@ You can stop waiting with Ctrl+C; the cluster keeps provisioning. Then use
 	flag.Add(
 		cmd,
 		flag.JSONOutput(),
+		flag.YesNoop(),
 		flag.Region(),
 		flag.Org(),
 		flag.String{

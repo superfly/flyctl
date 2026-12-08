@@ -507,6 +507,25 @@ func TestValidateVolumeConfigVolumeNotInConfig(t *testing.T) {
 	})
 }
 
+func TestValidateVolumeConfigChangedMountSource(t *testing.T) {
+	md, err := stabMachineDeployment(&appconfig.Config{
+		Mounts: []appconfig.Mount{{Source: "small", Destination: "/data"}},
+	})
+	require.NoError(t, err)
+	ios, _, _, _ := iostreams.Test()
+	md.machineSet = machine.NewMachineSet(nil, ios, "", []*fly.Machine{{
+		ID: "machine-with-volume",
+		Config: &fly.MachineConfig{
+			Metadata: map[string]string{fly.MachineConfigMetadataKeyFlyProcessGroup: "app"},
+			Mounts:   []fly.MachineMount{{Volume: "vol_old", Name: "original", Path: "/data"}},
+		},
+	}}, true)
+
+	err = md.validateVolumeConfig(context.Background())
+	require.ErrorContains(t, err, `volume vol_old named "original" attached, but fly.toml specifies mount source "small"`)
+	require.ErrorContains(t, err, `set the mount source to "original"`)
+}
+
 func TestValidateVolumeConfigNewGroupRequiresVolumeInPrimaryRegion(t *testing.T) {
 	md, err := stabMachineDeployment(&appconfig.Config{
 		PrimaryRegion: "qmx",

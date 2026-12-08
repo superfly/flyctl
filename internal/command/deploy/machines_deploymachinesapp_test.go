@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/miekg/dns"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go"
@@ -279,4 +281,73 @@ func TestSingleMachineHint(t *testing.T) {
 	assert.Equal(t,
 		"A second machine may have been created for high availability. To run a single machine instead, run this after a successful deploy:\n  <fly scale count 1 --yes -a my-app>",
 		singleMachineHint("my-app", []string{"app"}, true, mark))
+}
+
+func TestPostDeployDNSProxy(t *testing.T) {
+	for _, tc := range []struct {
+		name, proxy, bypass string
+		drop, mismatch      bool
+	}{
+		{name: "direct"}, {name: "proxied", proxy: "http://proxy.invalid"},
+		{name: "mismatch retries", proxy: "http://proxy.invalid", mismatch: true},
+		{name: "direct unreachable resolver", drop: true},
+		{name: "unreachable resolver", proxy: "http://proxy.invalid", bypass: ".fly.dev", drop: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, key := range []string{"HTTP_PROXY", "http_proxy", "https_proxy", "no_proxy"} {
+				t.Setenv(key, "")
+			}
+			t.Setenv("HTTPS_PROXY", tc.proxy)
+			t.Setenv("NO_PROXY", tc.bypass)
+			sock, err := net.ListenPacket("udp4", "127.0.0.1:0")
+			require.NoError(t, err)
+			var a, aaaa atomic.Int32
+			ready := make(chan struct{})
+			server := dns.Server{PacketConn: sock, NotifyStartedFunc: func() { close(ready) }, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, q *dns.Msg) {
+				reply := new(dns.Msg).SetReply(q)
+				if q.Question[0].Qtype == dns.TypeA {
+					n := a.Add(1)
+					if tc.drop {
+						return
+					}
+					if !tc.mismatch || n > 1 {
+						reply.Answer = []dns.RR{&dns.A{Hdr: dns.RR_Header{Name: q.Question[0].Name, Rrtype: dns.TypeA, Class: dns.ClassINET}, A: net.IPv4(192, 0, 2, 1)}}
+					}
+				} else {
+					aaaa.Add(1)
+				}
+				assert.NoError(t, w.WriteMsg(reply))
+			})}
+			go func() { assert.NoError(t, server.ActivateAndServe()) }()
+			<-ready
+			defer server.Shutdown()
+			ios, _, _, stderr := iostreams.Test()
+			md := machineDeployment{app: &flaps.App{}, appConfig: &appconfig.Config{AppName: "dns-test", HTTPService: &appconfig.HTTPService{InternalPort: 8080}}, colorize: ios.ColorScheme()}
+			ctx := flapsutil.NewContextWithClient(iostreams.NewContext(t.Context(), ios), &mock.FlapsClient{GetIPAssignmentsFunc: func(context.Context, string) (*flaps.ListIPAssignmentsResponse, error) {
+				return &flaps.ListIPAssignmentsResponse{IPs: []flaps.IPAssignment{{IP: "192.0.2.1", Shared: true}}}, nil
+			}})
+			if tc.drop && tc.proxy == "" {
+				ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+				defer cancel()
+				err := md.checkDNS(ctx, sock.LocalAddr().String())
+				require.Error(t, err)
+				require.NotZero(t, a.Load())
+				require.NotContains(t, stderr.String(), "Skipping DNS verification")
+
+				return
+			}
+			require.NoError(t, md.checkDNS(ctx, sock.LocalAddr().String()))
+			if tc.drop {
+				require.EqualValues(t, 1, a.Load())
+				require.Zero(t, aaaa.Load())
+				require.Contains(t, stderr.String(), "Skipping DNS verification")
+			} else {
+				require.EqualValues(t, 1, aaaa.Load())
+				if tc.mismatch {
+					require.EqualValues(t, 2, a.Load())
+				}
+				require.Contains(t, stderr.String(), "DNS configuration verified")
+			}
+		})
+	}
 }

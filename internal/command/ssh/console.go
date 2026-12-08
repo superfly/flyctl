@@ -43,12 +43,6 @@ func stdArgsSSH(cmd *cobra.Command) {
 		flag.App(),
 		flag.AppConfig(),
 		flag.String{
-			Name:        "command",
-			Shorthand:   "C",
-			Default:     "",
-			Description: "command to run on SSH session",
-		},
-		flag.String{
 			Name:        "machine",
 			Default:     "",
 			Description: "Run the console in the existing machine with the specified ID",
@@ -158,6 +152,12 @@ needs one, and the container comes from that Machine.`
 	cmd.Args = consoleArgs
 
 	stdArgsSSH(cmd)
+	flag.Add(cmd, flag.String{
+		Name:        "command",
+		Shorthand:   "C",
+		Default:     "",
+		Description: `Run a command directly on the Machine. For shell syntax, use -C "sh -c 'id; ls'".`,
+	})
 
 	return cmd
 }

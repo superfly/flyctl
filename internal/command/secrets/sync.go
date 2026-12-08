@@ -31,6 +31,12 @@ pick them up. It doesn't change any secrets and doesn't restart Machines.`
 		sharedFlags,
 	)
 
+	// sync doesn't deploy or restart Machines, so these shared flags do
+	// nothing here.
+	for _, name := range []string{"detach", "stage", "dns-checks"} {
+		_ = cmd.Flags().MarkDeprecated(name, "it is ignored; sync doesn't restart Machines")
+	}
+
 	return cmd
 }
 

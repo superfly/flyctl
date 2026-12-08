@@ -380,14 +380,39 @@ func (state *launchState) attachToManagedPostgres(ctx context.Context, clusterID
 	// Get cluster details to verify it exists and get credentials
 	fmt.Fprintf(io.Out, "Attaching to existing Managed Postgres cluster %s...\n", clusterID)
 
+	app, err := flapsutil.ClientFromContext(ctx).GetApp(ctx, state.Plan.AppName)
+	if err != nil {
+		return fmt.Errorf("failed retrieving app %s: %w", state.Plan.AppName, err)
+	}
+
+	appOrg, err := uiexutil.AppOrganization(ctx, app)
+	if err != nil {
+		return err
+	}
+
+	appOrgSlug := appOrg.RawSlug
+	orgMismatch := func(clusterOrgSlug string) error {
+		return fmt.Errorf("app %s is in organization %s, but cluster %s is in organization %s. They must be in the same organization to attach",
+			state.Plan.AppName, appOrgSlug, clusterID, clusterOrgSlug)
+	}
+
 	// Like `fly mpg attach`, read a v2 cluster's credentials from the v2 API:
 	// the v1 API returns none for it.
 	var clusterOrgSlug, baseUri string
-	err := retry.Do(
+	var earlyMismatch error
+	err = retry.Do(
 		func() error {
 			found, _, err := mpg.ClusterFromArgOrSelect(ctx, clusterID, "")
 			if err != nil {
 				return err
+			}
+
+			// A cluster of another organization can't be attached: say so
+			// before waiting for it to wake.
+			if slug := found.Organization.Slug; slug != "" && slug != appOrgSlug {
+				earlyMismatch = orgMismatch(slug)
+
+				return retry.Unrecoverable(earlyMismatch)
 			}
 
 			if found.Version == uiexmpg.VersionV1 {
@@ -400,7 +425,12 @@ func (state *launchState) attachToManagedPostgres(ctx context.Context, clusterID
 				return nil
 			}
 
-			cluster, err := mpgv2.ClientFromContext(ctx).GetClusterById(ctx, clusterID)
+			// A cluster paused for being idle wakes on this lookup, so wait
+			// for it. The wait is its own retry: don't repeat it.
+			cluster, err := mpgv2.GetAwakeClusterById(ctx, mpgv2.ClientFromContext(ctx), clusterID, io.Out)
+			if errors.Is(err, mpgv2.ErrClusterWaking) || errors.Is(err, mpgv2.ErrClusterPaused) {
+				return retry.Unrecoverable(err)
+			}
 			if err != nil {
 				return err
 			}
@@ -416,30 +446,21 @@ func (state *launchState) attachToManagedPostgres(ctx context.Context, clusterID
 		retry.Attempts(3),
 		retry.Delay(1*time.Second),
 		retry.DelayType(retry.BackOffDelay),
+		retry.LastErrorOnly(true),
 		retry.OnRetry(func(n uint, err error) {
 			fmt.Fprintf(io.Out, "Retrying cluster lookup (attempt %d) due to: %v\n", n+1, err)
 		}),
 	)
+	if earlyMismatch != nil {
+		return earlyMismatch
+	}
 	if err != nil {
 		return fmt.Errorf("failed retrieving cluster %s: %w", clusterID, err)
 	}
 
 	// Verify the cluster and app are in the same organization
-	app, err := flapsutil.ClientFromContext(ctx).GetApp(ctx, state.Plan.AppName)
-	if err != nil {
-		return fmt.Errorf("failed retrieving app %s: %w", state.Plan.AppName, err)
-	}
-
-	appOrg, err := uiexutil.AppOrganization(ctx, app)
-	if err != nil {
-		return err
-	}
-
-	appOrgSlug := appOrg.RawSlug
-
 	if appOrgSlug != clusterOrgSlug {
-		return fmt.Errorf("app %s is in organization %s, but cluster %s is in organization %s. They must be in the same organization to attach",
-			state.Plan.AppName, appOrgSlug, clusterID, clusterOrgSlug)
+		return orgMismatch(clusterOrgSlug)
 	}
 
 	ctx = requestauth.WithOrganizations(ctx, uint64(app.Organization.InternalNumericID))

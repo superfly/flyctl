@@ -314,6 +314,7 @@ starting it, use ` + "`fly machine create`" + `.`
 
 	_ = cmd.Flags().MarkDeprecated("cachedrive-size", "use --cache-disk-size instead")
 	_ = cmd.Flags().MarkDeprecated("standby-for", standbyForDeprecation)
+	_ = cmd.Flags().MarkDeprecated("use-zstd", "it is ignored")
 
 	return cmd
 }
@@ -350,6 +351,7 @@ needs a terminal. Start the machine later with ` + "`fly machine start`" + `.`
 
 	_ = cmd.Flags().MarkDeprecated("cachedrive-size", "use --cache-disk-size instead")
 	_ = cmd.Flags().MarkDeprecated("standby-for", standbyForDeprecation)
+	_ = cmd.Flags().MarkDeprecated("use-zstd", "it is ignored")
 
 	return cmd
 }

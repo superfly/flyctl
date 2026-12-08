@@ -60,7 +60,7 @@ func newSFTPShell() *cobra.Command {
 
 	cmd := command.New(usage, short, long, runShell, command.RequireSession, command.RequireAppName)
 
-	stdArgsSSH(cmd)
+	sftpArgs(cmd)
 
 	return cmd
 }
@@ -75,7 +75,7 @@ app's Machines, recursively. With no path, it starts at /.`
 
 	cmd := command.New(usage, short, long, runLs, command.RequireSession, command.RequireAppName)
 
-	stdArgsSSH(cmd)
+	sftpArgs(cmd)
 
 	return cmd
 }
@@ -103,7 +103,7 @@ never overwritten; the command fails instead. Downloading a directory needs
 		},
 	)
 
-	stdArgsSSH(cmd)
+	sftpArgs(cmd)
 
 	return cmd
 }
@@ -138,9 +138,22 @@ must not exist yet.`
 		},
 	)
 
-	stdArgsSSH(cmd)
+	sftpArgs(cmd)
 
 	return cmd
+}
+
+// sftpArgs adds the shared SSH flags to an SFTP command and hides the ones
+// SFTP ignores. They are still accepted, with a warning, so scripts that
+// pass them keep working.
+func sftpArgs(cmd *cobra.Command) {
+	stdArgsSSH(cmd)
+
+	_ = cmd.Flags().MarkDeprecated("user", "it is ignored; SFTP always connects as root")
+	_ = cmd.Flags().MarkDeprecated("command", "it is ignored by SFTP")
+	_ = cmd.Flags().MarkDeprecated("pty", "it is ignored by SFTP")
+	_ = cmd.Flags().MarkDeprecated("tty", "it is ignored by SFTP")
+	_ = cmd.Flags().MarkDeprecated("org", "it is ignored; the app's organization is used")
 }
 
 func newSFTPConnection(ctx context.Context) (*sftp.Client, error) {

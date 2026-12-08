@@ -38,6 +38,7 @@ import (
 	"github.com/superfly/flyctl/terminal"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/net/http/httpproxy"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -137,7 +138,7 @@ func (md *machineDeployment) DeployMachinesApp(ctx context.Context) error {
 
 	// no need to run dns checks if the deployment failed
 	if !md.skipDNSChecks && err == nil {
-		if err := md.checkDNS(finalizationCtx); err != nil {
+		if err := md.checkDNS(finalizationCtx, "8.8.8.8:53"); err != nil {
 			tracing.RecordError(finalizationCtx, finalizationSpan, err, "DNS checks failed")
 			terminal.Warnf("DNS checks failed: %v\n", err)
 		}
@@ -390,6 +391,7 @@ func (md *machineDeployment) deployCanaryMachines(ctx context.Context) (err erro
 				withMeta(metadata{key: "fly_canary", value: "true"}),
 				withGuest(md.inferCanaryGuest(name)),
 				withDns(&fly.DNSConfig{SkipRegistration: true}),
+				withLimitAdvice(canaryLimitHint),
 			)
 			if err != nil {
 				tracing.RecordError(ctx, span, err, "failed to provision canary machine")
@@ -494,7 +496,7 @@ func (md *machineDeployment) deployCreateMachinesForGroups(ctx context.Context, 
 		// Recorded before the attempt: a failed spawn can still leave
 		// the machine behind (it's created before the health checks).
 		md.secondMachineGroups = append(md.secondMachineGroups, name)
-		if _, err := md.spawnMachineInGroup(ctx, name); err != nil {
+		if _, err := md.spawnMachineInGroup(ctx, name, withLimitAdvice(haLimitHint)); err != nil {
 			statuslogger.Failed(ctx, err)
 
 			return err
@@ -1213,6 +1215,8 @@ type spawnOptions struct {
 	meta  []metadata
 	guest *fly.MachineGuest
 	dns   *fly.DNSConfig
+	// limitAdvice is added to a Machine limit error; see machineLimitHint.
+	limitAdvice string
 }
 
 type spawnOptionsFn func(*spawnOptions)
@@ -1232,6 +1236,12 @@ func withGuest(guest *fly.MachineGuest) spawnOptionsFn {
 func withDns(dns *fly.DNSConfig) spawnOptionsFn {
 	return func(o *spawnOptions) {
 		o.dns = dns
+	}
+}
+
+func withLimitAdvice(advice string) spawnOptionsFn {
+	return func(o *spawnOptions) {
+		o.limitAdvice = advice
 	}
 }
 
@@ -1265,12 +1275,10 @@ func (md *machineDeployment) spawnMachineInGroup(ctx context.Context, groupName 
 
 	newMachineRaw, err := md.flapsClient.Launch(ctx, md.app.Name, *launchInput)
 	if err != nil {
-		relCmdWarning := ""
-		if strings.Contains(err.Error(), "please add a payment method") && !md.releaseCommandMachine.IsEmpty() {
-			relCmdWarning = "\nPlease note that release commands run in their own ephemeral machine, and therefore count towards the machine limit."
-		}
-
-		return nil, fmt.Errorf("error creating a new machine: %w%s", err, relCmdWarning)
+		// Only a release command Machine that still exists counts towards
+		// the limit: one that finished was destroyed and is no longer tracked.
+		releaseMachineExists := md.releaseCommandMachine != nil && !md.releaseCommandMachine.IsEmpty()
+		return nil, fmt.Errorf("error creating a new machine: %w%s", err, machineLimitHint(err, options.limitAdvice, releaseMachineExists))
 	}
 
 	lm := machine.NewLeasableMachine(md.flapsClient, md.io, md.app.Name, newMachineRaw, false)
@@ -1538,6 +1546,8 @@ func (md *machineDeployment) waitForExpectedListenAddresses(
 	b.Reset()
 
 	deadline := time.Now().Add(timeout)
+	readCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
 
 	var (
 		processes      fly.MachinePsResponse
@@ -1546,12 +1556,21 @@ func (md *machineDeployment) waitForExpectedListenAddresses(
 	)
 
 	for {
-		var err error
-		processes, err = md.flapsClient.GetProcesses(ctx, md.app.Name, lm.Machine().ID)
-		// Let's not fail the whole deployment because of this, as listen address check is just a warning
-		if err != nil {
+		if ctx.Err() != nil {
 			return nil, nil, 0, false
 		}
+		if !time.Now().Before(deadline) {
+			return processes, uncoveredPorts, foundSockets, uncoveredPorts != nil
+		}
+		snapshot, err := md.flapsClient.GetProcesses(readCtx, md.app.Name, lm.Machine().ID)
+		// Let's not fail the whole deployment because of this, as listen address check is just a warning
+		if err != nil {
+			if ctx.Err() == nil && readCtx.Err() == context.DeadlineExceeded {
+				return processes, uncoveredPorts, foundSockets, uncoveredPorts != nil
+			}
+			return nil, nil, 0, false
+		}
+		processes = snapshot
 
 		uncoveredPorts = make(map[int]struct{}, len(expectedTCPPorts))
 		for port := range expectedTCPPorts {
@@ -1684,12 +1703,19 @@ func (md *machineDeployment) doSmokeChecks(ctx context.Context, lm machine.Leasa
 	return smokeErr
 }
 
-func (md *machineDeployment) checkDNS(ctx context.Context) error {
+func (md *machineDeployment) checkDNS(ctx context.Context, resolver string) error {
 	ctx, span := tracing.GetTracer().Start(ctx, "check_dns")
 	defer span.End()
 	ctx, cancel := context.WithTimeoutCause(ctx, time.Second*70, fmt.Errorf("checking deployment DNS: %w", context.DeadlineExceeded))
 	defer cancel()
 
+	appURL := md.appConfig.URL()
+	if appURL == nil {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	flapsClient := flapsutil.ClientFromContext(ctx)
 	ipRes, err := flapsClient.GetIPAssignments(requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID)), md.app.Name)
 	if err != nil {
@@ -1699,7 +1725,7 @@ func (md *machineDeployment) checkDNS(ctx context.Context) error {
 	}
 	ipAddrs := ipRes.IPs
 
-	if appURL := md.appConfig.URL(); appURL != nil && len(ipAddrs) > 0 {
+	if len(ipAddrs) > 0 {
 		iostreams := iostreams.FromContext(ctx)
 		fmt.Fprintf(iostreams.ErrOut, "Checking DNS configuration for %s\n", md.colorize.Bold(appURL.Hostname()))
 
@@ -1716,6 +1742,11 @@ func (md *machineDeployment) checkDNS(ctx context.Context) error {
 		b.InitialInterval = 1 * time.Second
 		b.MaxInterval = 5 * time.Second
 
+		// NO_PROXY describes HTTP destinations. It says nothing about whether
+		// this host can send UDP to the public resolver.
+		proxies := httpproxy.FromEnvironment()
+		probe := proxies.HTTPProxy != "" || proxies.HTTPSProxy != ""
+		skipped := false
 		_, err = backoff.Retry(ctx, func() (any, error) {
 			m := new(dns.Msg)
 
@@ -1738,7 +1769,21 @@ func (md *machineDeployment) checkDNS(ctx context.Context) error {
 
 			m.SetQuestion(fqdn, dns.TypeA)
 			span.SetAttributes(attribute.String("v4_question", m.String()))
-			answerv4, _, err := c.Exchange(m, "8.8.8.8:53")
+			queryCtx := ctx
+			if probe {
+				var cancelProbe context.CancelFunc
+				queryCtx, cancelProbe = context.WithTimeout(ctx, 2*time.Second)
+				defer cancelProbe()
+			}
+			answerv4, _, err := c.ExchangeContext(queryCtx, m, resolver)
+			if probe && err != nil && ctx.Err() == nil {
+				var networkError *net.OpError
+				if errors.As(err, &networkError) || errors.Is(err, context.DeadlineExceeded) {
+					skipped = true
+					return nil, nil
+				}
+			}
+			probe = false
 			if err != nil {
 				tracing.RecordError(ctx, span, err, "failed to exchange v4")
 
@@ -1752,7 +1797,7 @@ func (md *machineDeployment) checkDNS(ctx context.Context) error {
 
 			m.SetQuestion(fqdn, dns.TypeAAAA)
 			span.SetAttributes(attribute.String("v6_question", m.String()))
-			answerv6, _, err := c.Exchange(m, "8.8.8.8:53")
+			answerv6, _, err := c.ExchangeContext(ctx, m, resolver)
 			if err != nil {
 				tracing.RecordError(ctx, span, err, "failed to exchange v4")
 
@@ -1767,7 +1812,9 @@ func (md *machineDeployment) checkDNS(ctx context.Context) error {
 			return nil, nil
 		}, backoff.WithBackOff(b), backoff.WithMaxElapsedTime(60*time.Second))
 
-		if err != nil {
+		if skipped {
+			fmt.Fprintln(iostreams.ErrOut, "Skipping DNS verification because the public resolver could not be reached directly.")
+		} else if err != nil {
 			fmt.Fprintf(iostreams.ErrOut, "%s DNS verification failed: %v\n", md.colorize.Yellow("WARNING:"), err)
 			fmt.Fprintf(iostreams.ErrOut, "Your app is deployed but DNS may take a few minutes to propagate globally\n")
 		} else {

@@ -469,7 +469,6 @@ var mutatingWithoutYesAllowlist = []string{
 	"machine suspend",
 	"mpg attach",
 	"mpg backup create",
-	"mpg create",
 	"mpg databases create",
 	"mpg databases extensions disable",
 	"mpg databases extensions enable",
