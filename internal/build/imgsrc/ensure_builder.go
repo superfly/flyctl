@@ -60,6 +60,11 @@ const defaultImage = "docker-hub-mirror.fly.io/flyio/rchab:sha-9346699"
 const DefaultBuildkitImage = "docker-hub-mirror.fly.io/flyio/buildkit@sha256:0fe49e6f506f0961cb2fc45d56171df0e852229facf352f834090345658b7e1c"
 const appRoleRemoteBuilder = "remote-docker-builder"
 
+const (
+	replacementNameCandidates = 5
+	replacementCreateRetries  = 2
+)
+
 func (p *Provisioner) image() string {
 	if p.buildkitImage != "" {
 		return p.buildkitImage
@@ -110,23 +115,44 @@ func (p *Provisioner) findRemoteBuilder(ctx context.Context) (*flaps.App, string
 		return app, "", nil
 	}
 	if missing != nil {
-		digest := sha256.Sum256([]byte(missing.Name))
-		replacementName := fmt.Sprintf("fly-builder-%x", digest[:12])
-		replacement, err := flapsClient.GetApp(ctx, replacementName)
-		if err == nil {
-			return replacement, "", nil
-		}
-		if !errors.Is(err, flaps.ErrFlapsNotFound) {
-			return nil, "", err
+		for i := range replacementNameCandidates {
+			replacementName := replacementBuilderName(missing.Name, i)
+			replacement, err := flapsClient.GetApp(ctx, replacementName)
+			if err == nil {
+				if replacement.AppRole == appRoleRemoteBuilder {
+					return replacement, "", nil
+				}
+
+				continue
+			}
+			if !errors.Is(err, flaps.ErrFlapsNotFound) {
+				return nil, "", err
+			}
+
+			return nil, replacementName, nil
 		}
 
-		return nil, replacementName, nil
+		return nil, "", fmt.Errorf("could not find an available replacement name for builder %s", missing.Name)
 	}
 
 	return nil, "", nil
 }
 
+func replacementBuilderName(staleName string, candidate int) string {
+	seed := staleName
+	if candidate > 0 {
+		seed = fmt.Sprintf("%s:%d", staleName, candidate)
+	}
+	digest := sha256.Sum256([]byte(seed))
+
+	return fmt.Sprintf("fly-builder-%x", digest[:12])
+}
+
 func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, recreateBuilder bool) (*fly.Machine, *flaps.App, error) {
+	return p.ensureBuilder(ctx, region, recreateBuilder, replacementCreateRetries)
+}
+
+func (p *Provisioner) ensureBuilder(ctx context.Context, region string, recreateBuilder bool, createRetries int) (*fly.Machine, *flaps.App, error) {
 	ctx = requestauth.WithOrganizations(ctx, p.orgID)
 	ctx, span := tracing.GetTracer().Start(ctx, "ensure_builder")
 	defer span.End()
@@ -206,13 +232,22 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, recreate
 		}
 	}
 
-	if builderName == "" {
+	isReplacement := builderName != ""
+	if !isReplacement {
 		builderName = "fly-builder-" + haikunator.Haikunator().Build()
 	}
 	span.SetAttributes(attribute.String("builder_name", builderName))
 	// we want to lauch the machine to the builder
 	app, machine, err := p.createBuilder(ctx, region, builderName)
 	if err != nil {
+		if isReplacement && createRetries > 0 && flaps.IsNameTakenError(err) {
+			flapsClient := flapsutil.ClientFromContext(ctx)
+			if waitErr := flapsClient.WaitForApp(ctx, builderName); waitErr != nil {
+				return nil, nil, fmt.Errorf("waiting for replacement builder %s: %w", builderName, waitErr)
+			}
+
+			return p.ensureBuilder(ctx, region, false, createRetries-1)
+		}
 		tracing.RecordError(ctx, span, err, "error creating builder")
 
 		return nil, nil, err
