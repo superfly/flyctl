@@ -98,3 +98,17 @@ var MPGPlans = map[string]PlanDetails{
 		PricePerMo: 1922,
 	},
 }
+
+// DefaultPlanForOrg returns the plan fly mpg create would default to for the
+// organization: Basic if it can use it, otherwise the cheapest plan it can use
+// (Developer for Free organizations). ctx must carry the organization's
+// request auth (requestauth.WithOrganizations). If the lookup fails, it
+// returns Basic and the error, so callers can warn and carry on as before.
+func DefaultPlanForOrg(ctx context.Context, orgSlug string) (string, error) {
+	plans, err := availablePlans(ctx, orgSlug)
+	if len(plans) == 0 {
+		return "basic", err
+	}
+
+	return defaultPlan(plans), err
+}

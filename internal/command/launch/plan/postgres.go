@@ -2,6 +2,7 @@ package plan
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	fly "github.com/superfly/fly-go"
@@ -63,17 +64,17 @@ func DefaultPostgres(ctx context.Context, plan *LaunchPlan, mpgEnabled bool) (Po
 	}
 
 	// Normal flow: prefer managed if enabled and available
-	if _, err := mpg.ResolveOrganizationSlug(ctx, plan.OrgSlug); err == nil && mpgEnabled {
+	if orgSlug, err := mpg.ResolveOrganizationSlug(ctx, plan.OrgSlug); err == nil && mpgEnabled {
 		// 2025-08-06: only default to MPG in interactive for now, we should update this down the road
 		validRegion, err := mpgutil.IsValidRegion(ctx, plan.RegionCode)
 		if isInteractive {
 			if err == nil && validRegion {
 				// Managed postgres is available in this region, use it
-				return createManagedPostgresPlan(ctx, plan, "basic"), nil
+				return createManagedPostgresPlan(ctx, plan, defaultManagedPostgresPlan(ctx, orgSlug)), nil
 			}
 
 			// Offer to switch to a nearby region that supports managed postgres
-			return handleInteractiveRegionSwitch(ctx, plan)
+			return handleInteractiveRegionSwitch(ctx, plan, orgSlug)
 		} else {
 			// Non-interactive: log warning and fall back to FlyPostgres
 			if io != nil && err == nil {
@@ -140,7 +141,8 @@ func createManagedPostgresPlan(ctx context.Context, plan *LaunchPlan, planType s
 func handleForcedManagedPostgres(ctx context.Context, plan *LaunchPlan) (PostgresPlan, error) {
 	io := iostreams.FromContext(ctx)
 
-	if _, err := mpg.ResolveOrganizationSlug(ctx, plan.OrgSlug); err != nil {
+	orgSlug, err := mpg.ResolveOrganizationSlug(ctx, plan.OrgSlug)
+	if err != nil {
 		return createFlyPostgresPlan(plan), nil
 	}
 
@@ -148,14 +150,14 @@ func handleForcedManagedPostgres(ctx context.Context, plan *LaunchPlan) (Postgre
 
 	if err == nil && validRegion {
 		// Region supports managed postgres
-		return createManagedPostgresPlan(ctx, plan, "basic"), nil
+		return createManagedPostgresPlan(ctx, plan, defaultManagedPostgresPlan(ctx, orgSlug)), nil
 	}
 
 	// Region doesn't support managed postgres
 	isInteractive := io != nil && io.IsInteractive()
 	if isInteractive {
 		// Interactive: suggest switching to a supported region
-		return handleInteractiveRegionSwitch(ctx, plan)
+		return handleInteractiveRegionSwitch(ctx, plan, orgSlug)
 	} else {
 		// Non-interactive: fail with error
 		availableCodes, _ := mpgutil.AvailableRegionCodes(ctx)
@@ -165,7 +167,7 @@ func handleForcedManagedPostgres(ctx context.Context, plan *LaunchPlan) (Postgre
 }
 
 // handleInteractiveRegionSwitch prompts user to switch to a region that supports managed postgres
-func handleInteractiveRegionSwitch(ctx context.Context, plan *LaunchPlan) (PostgresPlan, error) {
+func handleInteractiveRegionSwitch(ctx context.Context, plan *LaunchPlan, orgSlug string) (PostgresPlan, error) {
 	io := iostreams.FromContext(ctx)
 
 	// Get available MPG regions
@@ -220,7 +222,22 @@ func handleInteractiveRegionSwitch(ctx context.Context, plan *LaunchPlan) (Postg
 		fmt.Fprintf(io.Out, "Switched to region %s (%s) for Managed Postgres support.\nYour app will now launch in this region.\n", selectedRegion.Name, selectedRegion.Code)
 	}
 
-	return createManagedPostgresPlan(ctx, plan, "basic"), nil
+	return createManagedPostgresPlan(ctx, plan, defaultManagedPostgresPlan(ctx, orgSlug)), nil
+}
+
+// defaultManagedPostgresPlan picks the plan fly mpg create would: Basic if the
+// organization can use it, otherwise the cheapest one it can (Developer for
+// Free organizations, which can't use Basic). If the lookup fails, it warns and
+// uses Basic, as launch did before.
+func defaultManagedPostgresPlan(ctx context.Context, orgSlug string) string {
+	planType, err := mpg.DefaultPlanForOrg(ctx, orgSlug)
+	if err != nil && !errors.Is(err, context.Canceled) {
+		if io := iostreams.FromContext(ctx); io != nil {
+			fmt.Fprintf(io.ErrOut, "Warning: %v. Defaulting to the %s Managed Postgres plan.\n", err, mpg.MPGPlans[planType].Name)
+		}
+	}
+
+	return planType
 }
 
 type FlyPostgresPlan struct {

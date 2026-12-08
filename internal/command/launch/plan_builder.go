@@ -289,13 +289,15 @@ func buildManifest(ctx context.Context, parentConfig *appconfig.Config, recovera
 		if err != nil {
 			return nil, nil, err
 		}
+		// The Managed Postgres plan lookup needs the organization's request auth.
+		pgCtx := requestauth.WithOrganizations(ctx, org.InternalNumericID)
 
 		lp.ScannerFamily = srcInfo.Family
 		const scannerSource = "determined from app source"
 		if !flag.GetBool(ctx, "no-db") {
 			switch srcInfo.DatabaseDesired {
 			case scanner.DatabaseKindPostgres:
-				lp.Postgres, err = plan.DefaultPostgres(ctx, lp, mpgEnabled)
+				lp.Postgres, err = plan.DefaultPostgres(pgCtx, lp, mpgEnabled)
 				if err != nil {
 					return nil, nil, err
 				}
@@ -311,7 +313,7 @@ func buildManifest(ctx context.Context, parentConfig *appconfig.Config, recovera
 		// Force Postgres provisioning if --db flag is set
 		dbFlag := flag.GetString(ctx, "db")
 		if dbFlag != "" {
-			lp.Postgres, err = plan.DefaultPostgres(ctx, lp, mpgEnabled)
+			lp.Postgres, err = plan.DefaultPostgres(pgCtx, lp, mpgEnabled)
 			if err != nil {
 				return nil, nil, err
 			}
