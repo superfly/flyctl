@@ -11,9 +11,12 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/miekg/dns"
 	control "github.com/moby/buildkit/api/services/control"
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/flyctl/internal/uiex"
@@ -48,10 +51,14 @@ func TestDepotProxyConnect(t *testing.T) {
 }
 
 func TestDepotWorkerThroughProxy(t *testing.T) {
-	const target = "worker.invalid:443"
+	const hostname = "worker.invalid"
 	if os.Getenv("FLYCTL_TEST_PROXY_CHILD") == "1" {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
+		// Only this subprocess uses the test DNS server.
+		net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return (&net.Dialer{}).DialContext(ctx, network, os.Getenv("FLYCTL_TEST_DNS"))
+		}}
 		worker, err := acquireDepotWorker(ctx, "local-build", "local-token")
 		require.NoError(t, err)
 		defer worker.release()
@@ -67,11 +74,30 @@ func TestDepotWorkerThroughProxy(t *testing.T) {
 	require.True(t, roots.AppendCertsFromPEM([]byte(certPEM)))
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
+	target := net.JoinHostPort(hostname, strconv.Itoa(listener.Addr().(*net.TCPAddr).Port))
+	packet, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	ready := make(chan struct{})
+	resolver := &dns.Server{PacketConn: packet, NotifyStartedFunc: func() { close(ready) }, Handler: dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+		reply := new(dns.Msg)
+		reply.SetReply(r)
+		for _, q := range r.Question {
+			if q.Name == hostname+"." && q.Qtype == dns.TypeA {
+				reply.Answer = append(reply.Answer, &dns.A{Hdr: dns.RR_Header{Name: q.Name, Rrtype: dns.TypeA, Class: dns.ClassINET}, A: net.IPv4(127, 0, 0, 1)})
+			}
+		}
+		_ = w.WriteMsg(reply)
+	})}
+	go resolver.ActivateAndServe()
+	<-ready
+	defer resolver.Shutdown()
 	server := grpc.NewServer(grpc.Creds(credentials.NewTLS(&tls.Config{Certificates: []tls.Certificate{cert}, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: roots})))
 	control.RegisterControlServer(server, &depotRetryControl{})
 	go server.Serve(listener)
 	defer server.Stop()
+	var proxyRequests atomic.Int32
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyRequests.Add(1)
 		if r.Method != http.MethodConnect || r.Host != target {
 			http.Error(w, "unexpected target", 400)
 			return
@@ -95,10 +121,25 @@ func TestDepotWorkerThroughProxy(t *testing.T) {
 	defer proxy.Close()
 	fakeDepotAPI(t, activeConnection("tcp://"+target, "builder.test", certPEM, keyPEM))
 	// net/http caches proxy environment settings on first use.
-	cmd := exec.Command(os.Args[0], "-test.run=^TestDepotWorkerThroughProxy$")
-	cmd.Env = append(os.Environ(), "FLYCTL_TEST_PROXY_CHILD=1", "HTTPS_PROXY="+proxy.URL, "NO_PROXY=")
-	output, err := cmd.CombinedOutput()
-	require.NoError(t, err, string(output))
+	for _, tc := range []struct {
+		name, noProxy string
+		bypass        bool
+	}{
+		{"proxied", "", false}, {"bypassed", hostname, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := proxyRequests.Load()
+			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestDepotWorkerThroughProxy$")
+			cmd.Env = append(os.Environ(), "FLYCTL_TEST_PROXY_CHILD=1", "FLYCTL_TEST_DNS="+packet.LocalAddr().String(), "HTTPS_PROXY="+proxy.URL, "NO_PROXY="+tc.noProxy, "no_proxy=")
+			output, err := cmd.CombinedOutput()
+			require.NoError(t, err, string(output))
+			if tc.bypass {
+				require.Equal(t, before, proxyRequests.Load())
+			} else {
+				require.Greater(t, proxyRequests.Load(), before)
+			}
+		})
+	}
 }
 
 func TestDepotProxyStalledConnect(t *testing.T) {
