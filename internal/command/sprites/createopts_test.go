@@ -44,7 +44,8 @@ func TestCreateWithImageServicesAndAccess(t *testing.T) {
 		"access_policy": {"required_labels": ["team:web"]},
 		"external_group_id": "grp-1"
 	}`, api.bodies[0])
-	assert.Contains(t, e.out.String(), "not started. Start it with: fly sprites start dev")
+	assert.Contains(t, e.errOut.String(), "not started. Start it with: fly sprites start dev")
+	assert.NotContains(t, e.out.String(), "not started", "the hint goes to stderr, like the skipped-console one")
 }
 
 func TestCreateWithImageAndResources(t *testing.T) {

@@ -46,6 +46,10 @@ organization's usage down by sprite.
 a row for each, until interrupted. Each row ends 30 seconds before it is read,
 since usage is recorded with a delay.
 
+A single period prints every figure. Several periods, or --group-by sprite,
+print a table of CPU, memory, storage and egress; --json carries every
+figure, including hot storage and storage requests and ingress.
+
 Usage still being recorded, or with gaps in the records, is marked partial.
 `
 	)
@@ -115,6 +119,10 @@ type usageBucket struct {
 }
 
 func runUsage(ctx context.Context, s *session) error {
+	if err := s.requireSprites2Org(ctx, "usage"); err != nil {
+		return err
+	}
+
 	// Without a sprite, usage covers the organization, so the directory's
 	// .sprite file does not apply.
 	name, err := argOrFlagSprite(ctx, flag.FirstArg(ctx))
@@ -203,7 +211,7 @@ func runUsage(ctx context.Context, s *session) error {
 		what = "sprite " + name
 	}
 
-	return printUsage(ios.Out, what, reply, name != "" || groupBy != "")
+	return printUsage(ios.Out, what, reply, groupBy != "")
 }
 
 // followUsage prints a sprite's usage over each period of --interval until
@@ -365,13 +373,18 @@ func usageInterval(value string) (string, error) {
 	return strconv.FormatInt(int64(d/time.Second), 10) + "s", nil
 }
 
+// printUsage prints a usage reply for people: one line per figure when there
+// is a single bucket, otherwise a table narrow enough for an 80-column
+// terminal, with the figures most people read. bySprite adds the sprite
+// column for --group-by sprite. --json carries every figure.
 func printUsage(w io.Writer, what string, reply *usageReply, bySprite bool) error {
-	interval := "one bucket"
+	// Two lines, so a long name doesn't push the period past 80 columns.
+	period := fmt.Sprintf("%s to %s UTC", usageHeaderTime(reply.Start), usageHeaderTime(reply.End))
 	if reply.Interval != nil && *reply.Interval != "" {
-		interval = "every " + *reply.Interval
+		period += ", every " + *reply.Interval
 	}
 
-	fmt.Fprintf(w, "Usage of %s from %s to %s, %s\n", what, reply.Start, reply.End, interval)
+	fmt.Fprintf(w, "Usage of %s\n%s\n", what, period)
 
 	if reply.Partial {
 		fmt.Fprintln(w, "Partial: part of this period is still being recorded or has gaps in its records.")
@@ -383,9 +396,29 @@ func printUsage(w io.Writer, what string, reply *usageReply, bySprite bool) erro
 		return nil
 	}
 
+	if len(reply.Usage) == 1 && !bySprite {
+		printUsageFigures(w, reply.Usage[0])
+
+		return nil
+	}
+
+	// When every row starts together, as --group-by sprite over one period
+	// does, the header already says when, and the sprite name needs the room.
+	sameStart := true
+	for _, b := range reply.Usage {
+		sameStart = sameStart && b.Start == reply.Usage[0].Start
+	}
+
+	dropStart := bySprite && sameStart
+
 	rows := make([][]string, 0, len(reply.Usage)+1)
 	for _, b := range reply.Usage {
-		rows = append(rows, usageRow(b, bySprite, false))
+		row := usageRow(b, bySprite, false)
+		if dropStart {
+			row = row[1:]
+		}
+
+		rows = append(rows, row)
 	}
 
 	if len(reply.Usage) > 1 {
@@ -393,40 +426,59 @@ func printUsage(w io.Writer, what string, reply *usageReply, bySprite bool) erro
 		for _, b := range reply.Usage {
 			total.CPUTimeSec += b.CPUTimeSec
 			total.ReservedMemoryByteSec += b.ReservedMemoryByteSec
-			total.HotStorageByteSec += b.HotStorageByteSec
 			total.StorageByteSec += b.StorageByteSec
-			total.StorageReadRequests += b.StorageReadRequests
-			total.StorageWriteRequests += b.StorageWriteRequests
-			total.StorageDeleteRequests += b.StorageDeleteRequests
-			total.StorageIngressBytes += b.StorageIngressBytes
 			total.StorageEgressBytes += b.StorageEgressBytes
 		}
 
 		row := usageRow(total, bySprite, false)
+		if dropStart {
+			row = row[1:]
+		}
+
 		row[0] = "Total"
 		rows = append(rows, row)
 	}
 
-	return renderUsageRows(w, rows, bySprite)
+	cols := usageColumns(bySprite)
+	if dropStart {
+		cols = cols[1:]
+	}
+
+	return render.Table(w, "", rows, cols...)
 }
 
-func renderUsageRows(w io.Writer, rows [][]string, bySprite bool) error {
-	return render.Table(w, "", rows, usageColumns(bySprite)...)
+// printUsageFigures prints every figure of one bucket, one per line.
+func printUsageFigures(w io.Writer, b usageBucket) {
+	for _, f := range [][2]string{
+		{"CPU", formatCPU(b.CPUTimeSec)},
+		{"Memory", formatGiBHours(b.ReservedMemoryByteSec)},
+		{"Hot storage", formatGiBHours(b.HotStorageByteSec)},
+		{"Storage", formatGiBHours(b.StorageByteSec)},
+		{"Reads", formatCount(b.StorageReadRequests)},
+		{"Writes", formatCount(b.StorageWriteRequests)},
+		{"Deletes", formatCount(b.StorageDeleteRequests)},
+		{"Ingress", formatBytes(b.StorageIngressBytes)},
+		{"Egress", formatBytes(b.StorageEgressBytes)},
+	} {
+		fmt.Fprintf(w, "  %-12s %s\n", f[0], f[1])
+	}
 }
 
+// usageColumns names the columns of a usage table, with the sprite column
+// when bySprite.
 func usageColumns(bySprite bool) []string {
-	cols := []string{"Period"}
+	cols := []string{"Start"}
 	if bySprite {
 		cols = append(cols, "Sprite")
 	}
 
-	return append(cols, "CPU", "Memory", "Hot storage", "Storage", "Reads", "Writes", "Deletes", "Ingress", "Egress")
+	return append(cols, "CPU", "Memory", "Storage", "Egress")
 }
 
 // printFollowRow prints one row of --follow output in fixed-width columns, so
 // rows printed one at a time line up.
 func printFollowRow(w io.Writer, row []string) {
-	widths := []int{-42, 14, 14, 14, 14, 8, 8, 8, 10, 10}
+	widths := []int{-26, 12, 14, 16, 10}
 
 	var b strings.Builder
 	for i, cell := range row {
@@ -440,16 +492,16 @@ func printFollowRow(w io.Writer, row []string) {
 	fmt.Fprintln(w, strings.TrimRight(b.String(), " "))
 }
 
-// usageRow formats a bucket: CPU in seconds, memory and storage in GiB-hours,
-// requests as counts and traffic in bytes. partial marks a row still being
-// recorded.
+// usageRow formats a bucket as a row of a usage table: when it starts, the
+// sprite when bySprite, CPU, memory, storage and egress. partial marks a row
+// still being recorded.
 func usageRow(b usageBucket, bySprite, partial bool) []string {
-	period := usagePeriod(b.Start, b.End)
+	start := usageStart(b.Start, b.End)
 	if partial {
-		period += " (partial)"
+		start += " (partial)"
 	}
 
-	row := []string{period}
+	row := []string{start}
 	if bySprite {
 		row = append(row, strings.TrimPrefix(b.SpriteRef, "default/"))
 	}
@@ -457,45 +509,80 @@ func usageRow(b usageBucket, bySprite, partial bool) []string {
 	return append(row,
 		formatCPU(b.CPUTimeSec),
 		formatGiBHours(b.ReservedMemoryByteSec),
-		formatGiBHours(b.HotStorageByteSec),
 		formatGiBHours(b.StorageByteSec),
-		formatCount(b.StorageReadRequests),
-		formatCount(b.StorageWriteRequests),
-		formatCount(b.StorageDeleteRequests),
-		humanize.IBytes(uint64(max(b.StorageIngressBytes, 0))),
-		humanize.IBytes(uint64(max(b.StorageEgressBytes, 0))),
+		formatBytes(b.StorageEgressBytes),
 	)
 }
 
-// usagePeriod shows a bucket's start and end, the end without the date when
-// it is the same day.
-func usagePeriod(start, end string) string {
+// usageHeaderTime shows a time from a usage reply to the minute, in UTC; the
+// table rows and --json carry the exact times.
+func usageHeaderTime(value string) string {
+	t, err := time.Parse(time.RFC3339Nano, value)
+	if err != nil {
+		return value
+	}
+
+	return t.UTC().Format("2006-01-02 15:04")
+}
+
+// usageStart shows when a bucket starts, in UTC: the date alone for whole
+// days, otherwise the day and time, with seconds only when they aren't zero.
+// The header gives the year and the bucket size.
+func usageStart(start, end string) string {
 	s, err1 := time.Parse(time.RFC3339Nano, start)
 	e, err2 := time.Parse(time.RFC3339Nano, end)
 
 	if err1 != nil || err2 != nil {
-		return start + " - " + end
+		return start
 	}
 
 	s, e = s.UTC(), e.UTC()
 
-	if s.Format(time.DateOnly) == e.Format(time.DateOnly) {
-		return s.Format("2006-01-02 15:04:05") + " - " + e.Format("15:04:05")
-	}
+	const day = 24 * time.Hour
 
-	return s.Format("2006-01-02 15:04:05") + " - " + e.Format("2006-01-02 15:04:05")
+	switch {
+	case s.Equal(s.Truncate(day)) && e.Sub(s) > 0 && e.Sub(s)%day == 0:
+		return s.Format("Jan 02")
+	case s.Equal(s.Truncate(time.Minute)):
+		return s.Format("Jan 02 15:04")
+	default:
+		return s.Format("Jan 02 15:04:05")
+	}
 }
 
+// formatCPU shows CPU time in cpu-seconds, or cpu-hours from an hour up.
 func formatCPU(sec float64) string {
+	if sec >= 3600 {
+		return strconv.FormatFloat(sec/3600, 'f', 1, 64) + " cpu-h"
+	}
+
 	return strconv.FormatFloat(sec, 'f', 1, 64) + " cpu-s"
 }
 
+// formatGiBHours shows byte-seconds as GiB-hours: three decimals below 100,
+// one below 1000 and none from there, where the rest is noise that costs
+// width.
 func formatGiBHours(byteSec float64) string {
-	return strconv.FormatFloat(byteSec/(1<<30)/3600, 'f', 3, 64) + " GiB-h"
+	h := byteSec / (1 << 30) / 3600
+
+	decimals := 3
+	switch {
+	case h >= 1000:
+		decimals = 0
+	case h >= 100:
+		decimals = 1
+	}
+
+	return strconv.FormatFloat(h, 'f', decimals, 64) + " GiB-h"
 }
 
 func formatCount(n float64) string {
 	return humanize.Comma(int64(n))
+}
+
+// formatBytes shows a byte count in binary units; a negative count is 0 B.
+func formatBytes(n float64) string {
+	return humanize.IBytes(uint64(max(n, 0)))
 }
 
 // compactJSON drops the whitespace from a JSON reply, so it fits on one line
