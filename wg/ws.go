@@ -120,12 +120,16 @@ var (
 	tokenRefreshRetry = 15 * time.Second
 )
 
+const wsBinarySubprotocol = "wswg-binary"
+
 // dialWebsocket dials the gateway's wswg endpoint and wraps it as a
 // net.Conn bound to lifetimeCtx. A non-empty authorization goes out as the
 // upgrade request's Authorization header. A non-empty serverName is the name
 // TLS verifies the gateway's certificate against, for when endpoint is an IP.
 // A variable so tests can point it at a plain-text local server.
-var dialWebsocket = func(dialCtx, lifetimeCtx context.Context, endpoint, serverName string, verifyTLS bool, authorization string) (net.Conn, error) {
+var dialWebsocket = dialGatewayWebsocket
+
+func dialGatewayWebsocket(dialCtx, lifetimeCtx context.Context, endpoint, serverName string, verifyTLS bool, authorization string) (net.Conn, error) {
 	rurl := websocketURL(endpoint)
 
 	log.Printf("(re-)connecting to %s", rurl)
@@ -133,8 +137,10 @@ var dialWebsocket = func(dialCtx, lifetimeCtx context.Context, endpoint, serverN
 	header := http.Header{
 		"Origin": []string{rurl},
 	}
+	var subprotocols []string
 	if authorization != "" {
 		header.Set("Authorization", authorization)
+		subprotocols = []string{wsBinarySubprotocol}
 	}
 
 	ws, _, err := websocket.Dial(dialCtx, rurl, &websocket.DialOptions{ // nolint: bodyclose
@@ -150,13 +156,54 @@ var dialWebsocket = func(dialCtx, lifetimeCtx context.Context, endpoint, serverN
 				},
 			},
 		},
-		HTTPHeader: header,
+		HTTPHeader:   header,
+		Subprotocols: subprotocols,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("websocket: %w", err)
 	}
 
-	return websocket.NetConn(lifetimeCtx, ws, websocket.MessageText), nil
+	if ws.Subprotocol() != wsBinarySubprotocol {
+		return websocket.NetConn(lifetimeCtx, ws, websocket.MessageText), nil
+	}
+
+	// Older x/net/websocket gateways echo the offered subprotocol but send
+	// text. The token gateway speaks first, so use its actual hello opcode.
+	ws.SetReadLimit(maxControlFrame + 4)
+	helloCtx, cancel := context.WithTimeoutCause(dialCtx, tokenHelloTimeout, ErrNoHello)
+	stop := context.AfterFunc(lifetimeCtx, cancel)
+	defer stop()
+	defer cancel()
+	typ, first, err := ws.Read(helloCtx)
+	if err != nil {
+		_ = ws.CloseNow()
+		if cause := context.Cause(helloCtx); cause != nil {
+			return nil, cause
+		}
+		return nil, fmt.Errorf("read gateway hello: %w", err)
+	}
+
+	conn := websocket.NetConn(lifetimeCtx, ws, typ)
+	return &gatewayHelloConn{Conn: conn, first: first}, nil
+}
+
+// gatewayHelloConn carries the bytes consumed when choosing the framing.
+// Only tokenExchange consumes them, before the connection is shared.
+type gatewayHelloConn struct {
+	net.Conn
+	first []byte
+}
+
+func (c *gatewayHelloConn) Read(p []byte) (int, error) {
+	if len(c.first) != 0 {
+		n := copy(p, c.first)
+		c.first = c.first[n:]
+		if len(c.first) == 0 {
+			c.first = nil
+		}
+		return n, nil
+	}
+	return c.Conn.Read(p)
 }
 
 // websocketURL builds the gateway's wswg URL; endpoint is a hostname, or
