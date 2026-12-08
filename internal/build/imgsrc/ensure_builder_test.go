@@ -257,6 +257,7 @@ func testCreateBuilder(t *testing.T) {
 	waitForAppShouldFail := false
 	launchShouldFail := false
 	var launched *fly.MachineConfig
+	var volumeGuest *fly.MachineGuest
 
 	createVolumeShouldFail := false
 	maxCreateVolumeAttempts := 3
@@ -290,6 +291,7 @@ func testCreateBuilder(t *testing.T) {
 		},
 		CreateVolumeFunc: func(ctx context.Context, appName string, req fly.CreateVolumeRequest) (*fly.Volume, error) {
 			assertOrg(ctx)
+			volumeGuest = req.ComputeRequirements
 			if createVolumeShouldFail {
 				createVolumeAttempts += 1
 
@@ -345,6 +347,33 @@ func testCreateBuilder(t *testing.T) {
 	require.NotNil(t, service.Ports[1].TLSOptions)
 	assert.Equal(t, []string{"http/1.1"}, service.Ports[1].TLSOptions.ALPN)
 	assert.Nil(t, service.Ports[1].HTTPOptions)
+
+	for _, tc := range []struct {
+		name                  string
+		trial, paid, buildkit bool
+		cpus, memory          int
+	}{
+		{"trial classic", true, true, false, 4, 4096},
+		{"trial buildkit", true, false, true, 2, 4096},
+		{"trial buildkit on paid plan", true, true, true, 2, 4096},
+		{"paid buildkit", false, true, true, 8, 8192},
+		{"unpaid buildkit", false, false, true, 4, 4096},
+	} {
+		builderOrg := *org
+		builderOrg.PaidPlan = tc.paid
+		if tc.trial {
+			builderOrg.BillingStatus = uiex.BillingStatusTrialActive
+		}
+		provisioner := NewProvisionerUiexOrg(&builderOrg)
+		if tc.buildkit {
+			provisioner = NewBuildkitProvisioner(&builderOrg, "", DefaultBuildkitImage)
+		}
+		_, _, err := provisioner.createBuilder(ctx, "ord", "builder")
+		require.NoError(t, err)
+		want := &fly.MachineGuest{CPUKind: "shared", CPUs: tc.cpus, MemoryMB: tc.memory}
+		assert.Equal(t, want, volumeGuest, tc.name)
+		assert.Equal(t, want, launched.Guest, tc.name)
+	}
 
 	p.buildkitImage = DefaultBuildkitImage
 	_, _, err = p.createBuilder(ctx, "ord", "builder")
