@@ -29,6 +29,34 @@ func RunAttach(ctx context.Context, clusterID string) error {
 	flapsClient := flapsutil.ClientFromContext(ctx)
 	legacyClient := mpgv2.ClientFromContext(ctx)
 
+	variableName := flag.GetString(ctx, "variable-name")
+	if variableName == "" {
+		variableName = "DATABASE_URL"
+	}
+
+	// Check if the app already has the secret variable set, before any wait
+	// or prompt.
+	secrets, err := appsecrets.List(ctx, flapsClient, appName)
+	if err != nil {
+		return fmt.Errorf("failed retrieving secrets for app %s: %w", appName, err)
+	}
+
+	for _, secret := range secrets {
+		if secret.Name == variableName {
+			return fmt.Errorf("app %s already has %s set. Use 'fly secrets unset %s' to remove it first", appName, variableName, variableName)
+		}
+	}
+
+	// Get cluster details and credentials. The public Machines API cluster show does
+	// not expose credentials, so we always use the legacy client for the connection
+	// URI and default DB name. This preserves the existing behavior.
+	// A cluster paused for being idle wakes on this lookup, so wait for it
+	// here: the user and database lookups below need it running too.
+	clusterResp, err := mpgv2.GetAwakeClusterById(ctx, legacyClient, clusterID, io.Out)
+	if err != nil {
+		return fmt.Errorf("failed retrieving cluster %s: %w", clusterID, err)
+	}
+
 	// Username selection: flag > prompt (if interactive) > empty (use default credentials)
 	username := flag.GetString(ctx, "username")
 	if username == "" && io.IsInteractive() {
@@ -134,14 +162,6 @@ func RunAttach(ctx context.Context, clusterID string) error {
 		}
 	}
 
-	// Get cluster details and credentials. The public Machines API cluster show does
-	// not expose credentials, so we always use the legacy client for the connection
-	// URI and default DB name. This preserves the existing behavior.
-	clusterResp, err := legacyClient.GetClusterById(ctx, clusterID)
-	if err != nil {
-		return fmt.Errorf("failed retrieving cluster %s: %w", clusterID, err)
-	}
-
 	baseUri := clusterResp.Credentials.AppURI()
 	if baseUri == "" {
 		return fmt.Errorf("connection URI is empty; cannot attach without valid credentials")
@@ -168,23 +188,6 @@ func RunAttach(ctx context.Context, clusterID string) error {
 	connectionUri, err = buildConnectionUri(baseUri, user, password, db)
 	if err != nil {
 		return fmt.Errorf("failed to build connection URI: %w", err)
-	}
-
-	variableName := flag.GetString(ctx, "variable-name")
-	if variableName == "" {
-		variableName = "DATABASE_URL"
-	}
-
-	// Check if the app already has the secret variable set
-	secrets, err := appsecrets.List(ctx, flapsClient, appName)
-	if err != nil {
-		return fmt.Errorf("failed retrieving secrets for app %s: %w", appName, err)
-	}
-
-	for _, secret := range secrets {
-		if secret.Name == variableName {
-			return fmt.Errorf("app %s already has %s set. Use 'fly secrets unset %s' to remove it first", appName, variableName, variableName)
-		}
 	}
 
 	// Write the secret.

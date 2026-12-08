@@ -16,6 +16,7 @@ import (
 	"github.com/superfly/flyctl/internal/mpgutil"
 	"github.com/superfly/flyctl/internal/uiex/mpg"
 	mpgv2 "github.com/superfly/flyctl/internal/uiex/mpg/v2"
+	"github.com/superfly/flyctl/iostreams"
 	"github.com/superfly/flyctl/proxy"
 )
 
@@ -129,6 +130,18 @@ func resolveConnectCredentials(
 ) (*mpgv2.GetClusterCredentialsResponse, error) {
 	var credentials mpgv2.GetClusterCredentialsResponse
 
+	// A paused cluster has no credentials to read. The legacy show said so;
+	// wait for the cluster to wake and read them again. The public path
+	// waits in publicConnectDefaults.
+	if status := response.Credentials.Status; useLegacy &&
+		(status == mpgv2.CredentialsStatusWaking || status == mpgv2.CredentialsStatusPaused) {
+		awake, err := mpgv2.GetAwakeClusterById(ctx, mpgv2.ClientFromContext(ctx), response.Data.Id, wakeNotice{ctx})
+		if err != nil {
+			return nil, fmt.Errorf("failed retrieving cluster %s: %w", response.Data.Id, err)
+		}
+		response.Credentials = awake.Credentials
+	}
+
 	switch {
 	case username != "" && useLegacy:
 		mpgClient := mpgv2.ClientFromContext(ctx)
@@ -208,9 +221,19 @@ func resolveConnectCredentials(
 	return &credentials, nil
 }
 
+// wakeNotice writes the notice of a wait for a waking cluster to the
+// context's output. It looks the output up when the notice is written, as
+// the lookups here needed no IOStreams before they could wait.
+type wakeNotice struct{ ctx context.Context }
+
+func (w wakeNotice) Write(p []byte) (int, error) {
+	return iostreams.FromContext(w.ctx).Out.Write(p)
+}
+
 // publicConnectDefaults asks the v2 show, since some clusters migrated from v1 keep a pgdb-<hashid> main user.
+// A paused cluster's show names no user, so it waits for one that is waking.
 func publicConnectDefaults(ctx context.Context, clusterID string) (string, string, error) {
-	response, err := mpgv2.ClientFromContext(ctx).GetClusterById(ctx, clusterID)
+	response, err := mpgv2.GetAwakeClusterById(ctx, mpgv2.ClientFromContext(ctx), clusterID, wakeNotice{ctx})
 	if err != nil {
 		return "", "", fmt.Errorf("failed retrieving default user for cluster %s: %w", clusterID, err)
 	}
