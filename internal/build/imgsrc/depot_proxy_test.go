@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"sync/atomic"
 	"testing"
@@ -63,7 +64,11 @@ func TestDepotWorkerThroughProxy(t *testing.T) {
 		require.NoError(t, err)
 		defer worker.release()
 		_, _, err = connectDepotSDKWithRetry(ctx, worker.buildkitClient, &uiex.BuilderMeta{}, 10*time.Millisecond)
-		require.NoError(t, err)
+		if want := os.Getenv("FLYCTL_TEST_TLS_ERROR"); want != "" {
+			require.ErrorContains(t, err, want)
+		} else {
+			require.NoError(t, err)
+		}
 
 		return
 	}
@@ -119,21 +124,28 @@ func TestDepotWorkerThroughProxy(t *testing.T) {
 		io.Copy(downstream, upstream)
 	}))
 	defer proxy.Close()
-	fakeDepotAPI(t, activeConnection("tcp://"+target, "builder.test", certPEM, keyPEM))
-	// net/http caches proxy environment settings on first use.
+	otherCA, _ := depotTestCert(t)
+	bundle := filepath.Join(t.TempDir(), "proxy-ca.pem")
+	require.NoError(t, os.WriteFile(bundle, []byte(certPEM), 0600))
 	for _, tc := range []struct {
-		name, noProxy string
-		bypass        bool
+		name, noProxy, workerCA, bundle, serverName, wantError string
 	}{
-		{"proxied", "", false}, {"bypassed", hostname, true},
+		{"proxied", "", certPEM, "", "builder.test", ""},
+		{"bypassed", hostname, certPEM, "", "builder.test", ""},
+		{"custom bundle", "", otherCA, bundle, "builder.test", ""},
+		{"untrusted issuer", "", otherCA, "", "builder.test", "unknown authority"},
+		{"wrong name", "", otherCA, bundle, "wrong.test", "wrong.test"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			connection := activeConnection("tcp://"+target, tc.serverName, certPEM, keyPEM)
+			connection.GetActive().CaCert.Cert = tc.workerCA
+			fakeDepotAPI(t, connection)
 			before := proxyRequests.Load()
 			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestDepotWorkerThroughProxy$")
-			cmd.Env = append(os.Environ(), "FLYCTL_TEST_PROXY_CHILD=1", "FLYCTL_TEST_DNS="+packet.LocalAddr().String(), "HTTPS_PROXY="+proxy.URL, "NO_PROXY="+tc.noProxy, "no_proxy="+tc.noProxy)
+			cmd.Env = append(os.Environ(), "SSL_CERT_FILE="+tc.bundle, "FLYCTL_TEST_TLS_ERROR="+tc.wantError, "FLYCTL_TEST_PROXY_CHILD=1", "FLYCTL_TEST_DNS="+packet.LocalAddr().String(), "HTTPS_PROXY="+proxy.URL, "NO_PROXY="+tc.noProxy, "no_proxy="+tc.noProxy)
 			output, err := cmd.CombinedOutput()
 			require.NoError(t, err, string(output))
-			if tc.bypass {
+			if tc.noProxy != "" {
 				require.Equal(t, before, proxyRequests.Load())
 			} else {
 				require.Greater(t, proxyRequests.Load(), before)

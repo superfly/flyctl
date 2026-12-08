@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -57,6 +58,15 @@ func (w *depotWorker) buildkitClient(ctx context.Context) (*client.Client, error
 			roots := x509.NewCertPool()
 			if !roots.AppendCertsFromPEM([]byte(w.machine.CACert)) {
 				return nil, errors.New("failed to append ca certs for Depot worker")
+			}
+			if path := os.Getenv("SSL_CERT_FILE"); path != "" {
+				bundle, err := os.ReadFile(path)
+				if err != nil {
+					return nil, fmt.Errorf("reading SSL_CERT_FILE for Depot worker: %w", err)
+				}
+				if !roots.AppendCertsFromPEM(bundle) {
+					return nil, errors.New("SSL_CERT_FILE contains no certificates for Depot worker")
+				}
 			}
 			cfg := &tls.Config{ServerName: w.machine.ServerName, RootCAs: roots, Certificates: []tls.Certificate{cert}}
 			opts = append(opts, client.WithGRPCDialOption(grpc.WithTransportCredentials(credentials.NewTLS(cfg))))
