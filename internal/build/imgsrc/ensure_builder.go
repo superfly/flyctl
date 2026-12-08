@@ -104,13 +104,25 @@ func (p *Provisioner) findRemoteBuilder(ctx context.Context) (*flaps.App, string
 			if err != nil {
 				return nil, "", err
 			}
+
 		}
+
 		return app, "", nil
 	}
 	if missing != nil {
 		digest := sha256.Sum256([]byte(missing.Name))
-		return nil, fmt.Sprintf("fly-builder-%x", digest[:12]), nil
+		replacementName := fmt.Sprintf("fly-builder-%x", digest[:12])
+		replacement, err := flapsClient.GetApp(ctx, replacementName)
+		if err == nil {
+			return replacement, "", nil
+		}
+		if !errors.Is(err, flaps.ErrFlapsNotFound) {
+			return nil, "", err
+		}
+
+		return nil, replacementName, nil
 	}
+
 	return nil, "", nil
 }
 
@@ -141,7 +153,7 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, recreate
 			return nil, nil, err
 		}
 
-		if builderApp != nil && builderApp.Status == "pending" &&
+		if builderApp != nil && builderApp.Status == "pending" && builderApp.MachineCount == 0 && builderApp.VolumeCount == 0 &&
 			(validateBuilderErr == NoBuilderVolume || validateBuilderErr == InvalidMachineCount) {
 			return nil, nil, fmt.Errorf("builder app %s is pending: %w", builderApp.Name, err)
 		}
