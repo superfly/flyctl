@@ -32,6 +32,13 @@ func TestExplicitOrgSlug(t *testing.T) {
 		})
 	}
 
+	t.Run("listed slug takes precedence over raw slug", func(t *testing.T) {
+		personal.RawSlug = team.Slug
+		org, err := prompt.Org(config.NewContext(ctx, &config.Config{Organization: team.Slug}))
+		require.NoError(t, err)
+		require.Equal(t, team, *org)
+	})
+
 	_, err := prompt.Org(config.NewContext(ctx, &config.Config{Organization: "unknown"}))
 	require.EqualError(t, err, "organization unknown not found")
 }
