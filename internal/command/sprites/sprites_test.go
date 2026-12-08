@@ -78,7 +78,7 @@ func newEnv(t *testing.T, cmd *cobra.Command, args ...string) *testEnv {
 	t.Helper()
 
 	// Keep the developer's own environment out of the tests.
-	for _, name := range []string{tokenEnv, "SPRITES_API_URL", "SPRITE_URL", "FLY_ORG", config.AccessTokenEnvKey, config.APITokenEnvKey} {
+	for _, name := range []string{tokenEnv, "SPRITES_API_URL", "SPRITE_URL", "FLY_ORG", orgEnv, config.AccessTokenEnvKey, config.APITokenEnvKey} {
 		t.Setenv(name, "")
 	}
 

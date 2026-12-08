@@ -36,6 +36,10 @@ const (
 	// login. The standalone sprite CLI reads the same variable.
 	tokenEnv = "SPRITE_TOKEN"
 
+	// orgEnv names the organization, as the sprite CLI reads it. It is a
+	// fallback for FLY_ORG, which wins when both are set.
+	orgEnv = "SPRITE_ORG"
+
 	spriteFlagName = "sprite"
 )
 
@@ -295,10 +299,11 @@ func newSession(ctx context.Context) (*session, error) {
 	return s, nil
 }
 
-// resolveOrg picks the organization: the --org flag or FLY_ORG, then the
-// .sprite file, then the saved default, then a prompt. As with fly.toml, a
-// .sprite file that supplies the sprite also supplies its organization ahead
-// of FLY_ORG, which is often exported for other fly commands; see
+// resolveOrg picks the organization: the --org flag, FLY_ORG or SPRITE_ORG,
+// then the .sprite file, then the saved default, then a prompt. As with
+// fly.toml, a .sprite file that supplies the sprite also supplies its
+// organization ahead of FLY_ORG (and SPRITE_ORG), which is often exported for
+// other fly commands; see
 // spriteFileOrg. None of that applies with a token from the environment.
 func resolveOrg(ctx context.Context) (string, error) {
 	// A token from the environment works in its own organization whatever
@@ -323,7 +328,7 @@ func resolveOrg(ctx context.Context) (string, error) {
 		return org, nil
 	}
 
-	if slug := flag.GetOrg(ctx); slug != "" {
+	if slug := namedOrg(ctx); slug != "" {
 		return canonicalOrg(ctx, slug)
 	}
 
@@ -399,6 +404,16 @@ func resolveOrg(ctx context.Context) (string, error) {
 	}
 
 	return slug, nil
+}
+
+// namedOrg returns the organization named by the --org flag, FLY_ORG or
+// SPRITE_ORG, in that order, or "" when none of them is set.
+func namedOrg(ctx context.Context) string {
+	if slug := flag.GetOrg(ctx); slug != "" {
+		return slug
+	}
+
+	return os.Getenv(orgEnv)
 }
 
 // currentUserID returns the logged-in Fly.io user's ID, or "" if it can't be
