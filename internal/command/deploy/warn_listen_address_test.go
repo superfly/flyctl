@@ -400,6 +400,7 @@ func TestWarnAboutIncorrectListenAddress_StalledReadAfterSnapshot(t *testing.T) 
 			return processesWithoutListener(), nil
 		}
 		<-ctx.Done()
+
 		return nil, ctx.Err()
 	}}
 	md, ios, stderr := newListenAddressDeployment(t, client)
