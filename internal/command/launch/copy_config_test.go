@@ -1,12 +1,14 @@
 package launch
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/flyctl/internal/appconfig"
+	"github.com/superfly/flyctl/internal/command/launch/plan"
 )
 
 const copyConfigBase = `app = 'copied-app'
@@ -249,6 +251,46 @@ func TestLaunchCopyConfigManifestWithoutCache(t *testing.T) {
 			assert.Equal(t, original.Processes, cfg.Processes)
 		})
 	}
+}
+
+func TestLaunchCopyConfigManifestRescanUsesLegacyServicePort(t *testing.T) {
+	flyToml := `app = 'example-app'
+primary_region = 'iad'
+
+[[services]]
+  internal_port = 9000
+  protocol = "tcp"
+  [[services.ports]]
+    handlers = ["http"]
+    port = 80
+`
+	res, err := newManifestEnv().buildManifestWithFlyToml(t, djangoApp, flyToml, "--copy-config", "--no-deploy")
+	require.NoError(t, err)
+	assert.Zero(t, res.manifest.Plan.HttpServicePort)
+
+	data, err := json.Marshal(res.manifest)
+	require.NoError(t, err)
+	var loaded LaunchManifest
+	require.NoError(t, json.Unmarshal(data, &loaded))
+
+	res.ctx = appconfig.WithConfig(res.ctx, loadFlyToml(t, res.dir))
+	res.ctx = context.WithValue(res.ctx, plan.PlanStepKey, "generate")
+	state, err := stateFromManifest(res.ctx, loaded, nil, &recoverableErrorBuilder{})
+	require.NoError(t, err)
+	require.NotNil(t, state.sourceInfo)
+	assert.Equal(t, 9000, state.sourceInfo.Port)
+	assert.Equal(t, "9000", state.sourceInfo.Env["PORT"])
+
+	var dockerfile string
+	for _, file := range state.sourceInfo.Files {
+		if file.Path == "Dockerfile" {
+			dockerfile = string(file.Contents)
+			break
+		}
+	}
+	require.NotEmpty(t, dockerfile)
+	assert.Contains(t, dockerfile, "EXPOSE 9000")
+	assert.Contains(t, dockerfile, "0.0.0.0:9000")
 }
 
 func TestLaunchCopyConfigFalseCreatesHTTPService(t *testing.T) {
