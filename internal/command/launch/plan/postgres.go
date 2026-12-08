@@ -2,6 +2,7 @@ package plan
 
 import (
 	"context"
+	"errors"
 	"fmt"
 
 	fly "github.com/superfly/fly-go"
@@ -67,17 +68,23 @@ func DefaultPostgres(ctx context.Context, plan *LaunchPlan, mpgEnabled bool) (Po
 		// 2025-08-06: only default to MPG in interactive for now, we should update this down the road
 		validRegion, err := mpgutil.IsValidRegion(ctx, plan.RegionCode)
 		if isInteractive {
-			if err == nil && validRegion {
-				// Managed postgres is available in this region, use it
-				planType, err := defaultManagedPostgresPlan(ctx, orgSlug)
-				if err != nil {
-					return PostgresPlan{}, err
+			planType, planErr := defaultManagedPostgresPlan(ctx, orgSlug)
+			switch {
+			case errors.Is(planErr, context.Canceled):
+				return PostgresPlan{}, planErr
+			case planErr != nil:
+				// The organization can't use Managed Postgres (no plans), so
+				// fall back to Unmanaged Postgres, as launch does elsewhere.
+				if io != nil {
+					fmt.Fprintf(io.ErrOut, "Warning: Using Unmanaged Postgres because %v\n", planErr)
 				}
+			case err == nil && validRegion:
+				// Managed postgres is available in this region, use it
 				return createManagedPostgresPlan(ctx, plan, planType), nil
+			default:
+				// Offer to switch to a nearby region that supports managed postgres
+				return handleInteractiveRegionSwitch(ctx, plan, planType)
 			}
-
-			// Offer to switch to a nearby region that supports managed postgres
-			return handleInteractiveRegionSwitch(ctx, plan, orgSlug)
 		} else {
 			// Non-interactive: log warning and fall back to FlyPostgres
 			if io != nil && err == nil {
@@ -135,7 +142,7 @@ func createManagedPostgresPlan(ctx context.Context, plan *LaunchPlan, planType s
 			DbName:   plan.AppName + "-db",
 			Region:   plan.RegionCode,
 			Plan:     planType,
-			DiskSize: 10, // Default managed postgres disk size
+			DiskSize: mpg.DefaultDiskGB(planType),
 		},
 	}
 }
@@ -157,6 +164,7 @@ func handleForcedManagedPostgres(ctx context.Context, plan *LaunchPlan) (Postgre
 		if err != nil {
 			return PostgresPlan{}, err
 		}
+
 		return createManagedPostgresPlan(ctx, plan, planType), nil
 	}
 
@@ -164,7 +172,12 @@ func handleForcedManagedPostgres(ctx context.Context, plan *LaunchPlan) (Postgre
 	isInteractive := io != nil && io.IsInteractive()
 	if isInteractive {
 		// Interactive: suggest switching to a supported region
-		return handleInteractiveRegionSwitch(ctx, plan, orgSlug)
+		planType, err := defaultManagedPostgresPlan(ctx, orgSlug)
+		if err != nil {
+			return PostgresPlan{}, err
+		}
+
+		return handleInteractiveRegionSwitch(ctx, plan, planType)
 	} else {
 		// Non-interactive: fail with error
 		availableCodes, _ := mpgutil.AvailableRegionCodes(ctx)
@@ -174,7 +187,7 @@ func handleForcedManagedPostgres(ctx context.Context, plan *LaunchPlan) (Postgre
 }
 
 // handleInteractiveRegionSwitch prompts user to switch to a region that supports managed postgres
-func handleInteractiveRegionSwitch(ctx context.Context, plan *LaunchPlan, orgSlug string) (PostgresPlan, error) {
+func handleInteractiveRegionSwitch(ctx context.Context, plan *LaunchPlan, planType string) (PostgresPlan, error) {
 	io := iostreams.FromContext(ctx)
 
 	// Get available MPG regions
@@ -229,19 +242,14 @@ func handleInteractiveRegionSwitch(ctx context.Context, plan *LaunchPlan, orgSlu
 		fmt.Fprintf(io.Out, "Switched to region %s (%s) for Managed Postgres support.\nYour app will now launch in this region.\n", selectedRegion.Name, selectedRegion.Code)
 	}
 
-	planType, err := defaultManagedPostgresPlan(ctx, orgSlug)
-	if err != nil {
-		return PostgresPlan{}, err
-	}
-
 	return createManagedPostgresPlan(ctx, plan, planType), nil
 }
 
 // defaultManagedPostgresPlan picks the plan fly mpg create would: Basic if the
 // organization can use it, otherwise the cheapest one it can (Developer for
 // Free organizations, which can't use Basic). Like fly mpg create, it fails if
-// the organization has no plans or the lookup was canceled or timed out; if the
-// lookup fails otherwise, it warns and uses Basic.
+// the organization has no plans or the lookup was canceled; if the lookup
+// fails otherwise, it warns and uses Basic.
 func defaultManagedPostgresPlan(ctx context.Context, orgSlug string) (string, error) {
 	planType, err := mpg.DefaultPlanForOrg(ctx, orgSlug)
 	if planType == "" {
