@@ -60,6 +60,25 @@ const (
 	WorkflowErrorDeployerCustomCommandFailed
 	WorkflowErrorDeployerChildStartFailed
 	WorkflowErrorDeployerOrchestrationFailed
+	WorkflowErrorSSHAppLookup
+	WorkflowErrorOrganizationLookup
+	WorkflowErrorWireGuardPeerValidation
+	WorkflowErrorWireGuardAgent
+	WorkflowErrorWireGuardTunnelSetup
+	WorkflowErrorWireGuardTunnelProbe
+	WorkflowErrorWireGuardTunnelUnavailable
+	WorkflowErrorSSHCertificateIssue
+	WorkflowErrorSSHCredentials
+	WorkflowErrorSSHDial
+	WorkflowErrorSSHHandshake
+	WorkflowErrorSSHSessionOpen
+	WorkflowErrorSSHSessionTarget
+	WorkflowErrorSSHLocalTerminal
+	WorkflowErrorSSHPTYRequest
+	WorkflowErrorSSHSessionIO
+	WorkflowErrorSSHShellStart
+	WorkflowErrorSSHExecStart
+	WorkflowErrorSSHAppNotFound
 )
 
 func (code WorkflowErrorCode) String() string {
@@ -98,6 +117,25 @@ func (code WorkflowErrorCode) String() string {
 		"deployer_custom_command_failed",
 		"deployer_child_start_failed",
 		"deployer_orchestration_failed",
+		"ssh_app_lookup_failed",
+		"organization_lookup_failed",
+		"wireguard_peer_validation_failed",
+		"wireguard_agent_failed",
+		"wireguard_tunnel_setup_failed",
+		"wireguard_tunnel_probe_failed",
+		"wireguard_tunnel_unavailable",
+		"ssh_certificate_issue_failed",
+		"ssh_credentials_invalid",
+		"ssh_dial_failed",
+		"ssh_handshake_failed",
+		"ssh_session_open_failed",
+		"ssh_session_target_failed",
+		"ssh_local_terminal_failed",
+		"ssh_pty_request_failed",
+		"ssh_session_io_failed",
+		"ssh_shell_start_failed",
+		"ssh_exec_start_failed",
+		"ssh_app_not_found",
 	}
 	if code < 0 || int(code) >= len(names) {
 		return names[WorkflowErrorUnknown]
@@ -134,6 +172,15 @@ func WithWorkflowErrorCode(err error, code WorkflowErrorCode) error {
 		return nil
 	}
 	return &workflowError{err: err, code: code}
+}
+
+// WithWorkflowErrorFallback describes the failed operation when the returned
+// error does not already identify a more specific cause or cancellation.
+func WithWorkflowErrorFallback(err error, code WorkflowErrorCode) error {
+	if err == nil || WorkflowErrorCodeFor(err) != WorkflowErrorUnknown {
+		return err
+	}
+	return WithWorkflowErrorCode(err, code)
 }
 
 // WorkflowErrorCodeFor recovers a source-assigned code through error wrappers.
