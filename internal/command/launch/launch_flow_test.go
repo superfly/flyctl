@@ -262,16 +262,25 @@ func TestDjangoLaunchArtifacts(t *testing.T) {
 		args               []string
 		extra              map[string]string
 		install, port      string
+		omitPyproject      bool
 		explicitDockerfile bool
 	}{
 		{name: "reported project", args: []string{"--yes", "--internal-port", "8080"}, extra: map[string]string{"uv.lock": "", "requirements.txt": "django"}, install: "pip install -r", port: "8080"},
 		{name: "locked Poetry 2", args: []string{"--yes"}, extra: map[string]string{"poetry.lock": ""}, install: "poetry install", port: "8000"},
-		{name: "plain project metadata", args: []string{"--yes"}, install: "pip install .", port: "8000"},
-		{name: "PEP 621 with uv lock", args: []string{"--yes"}, extra: map[string]string{"uv.lock": ""}, install: "pip install .", port: "8000"},
+		{name: "plain project metadata", args: []string{"--yes"}, install: "uv pip install --system --no-cache -r pyproject.toml", port: "8000"},
+		{name: "PEP 621 with uv lock", args: []string{"--yes"}, extra: map[string]string{"uv.lock": ""}, install: "uv sync --frozen --no-install-project --no-dev", port: "8000"},
+		{name: "unlocked Pipfile does not mask project metadata", args: []string{"--yes"}, extra: map[string]string{"Pipfile": "[packages]\nrequests = '*'\n"}, install: "uv pip install --system --no-cache -r pyproject.toml", port: "8000"},
+		{name: "locked Pipfile does not mask project metadata", args: []string{"--yes"}, extra: map[string]string{"Pipfile": "[packages]\nrequests = '*'\n", "Pipfile.lock": "{}"}, install: "uv pip install --system --no-cache -r pyproject.toml", port: "8000"},
+		{name: "unrelated requirements do not mask project metadata", args: []string{"--yes"}, extra: map[string]string{"requirements.txt": "requests\n"}, install: "uv pip install --system --no-cache -r pyproject.toml", port: "8000"},
+		{name: "unlocked Pipfile", args: []string{"--yes"}, extra: map[string]string{"Pipfile": "[packages]\ndjango = '*'\n"}, install: "pipenv install --system --skip-lock", port: "8000", omitPyproject: true},
+		{name: "locked Pipfile", args: []string{"--yes"}, extra: map[string]string{"Pipfile": "[packages]\ndjango = '*'\n", "Pipfile.lock": "{}"}, install: "pipenv install --deploy --system", port: "8000", omitPyproject: true},
 		{name: "explicit Dockerfile", args: []string{"--yes", "--dockerfile", "Dockerfile"}, explicitDockerfile: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			files := map[string]string{"Dockerfile": "FROM custom\nEXPOSE 9000\n", ".dockerignore": "private/\n", "pyproject.toml": "[project]\nname = 'demo'\ndependencies = ['django']\n"}
+			files := map[string]string{"Dockerfile": "FROM custom\nEXPOSE 9000\n", ".dockerignore": "private/\n"}
+			if !tc.omitPyproject {
+				files["pyproject.toml"] = "[project]\nname = 'demo'\ndependencies = ['django']\n"
+			}
 			for name, content := range tc.extra {
 				files[name] = content
 			}
@@ -295,6 +304,11 @@ func TestDjangoLaunchArtifacts(t *testing.T) {
 			if tc.install != "poetry install" {
 				assert.NotContains(t, string(dockerfile), "poetry.lock")
 			}
+			if tc.name == "PEP 621 with uv lock" {
+				assert.Contains(t, string(dockerfile), "COPY pyproject.toml uv.lock /code/")
+				assert.Contains(t, string(dockerfile), `ENV PATH="/code/.venv/bin:$PATH"`)
+			}
+			assert.NotContains(t, string(dockerfile), "pip install .")
 			assert.Equal(t, tc.port, strconv.Itoa(cfg.HTTPService.InternalPort))
 			assert.Equal(t, tc.port, cfg.Env["PORT"])
 			assert.Contains(t, string(dockerfile), "EXPOSE "+tc.port)

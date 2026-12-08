@@ -18,7 +18,10 @@ import (
 
 // setup django with a postgres database
 func configureDjango(sourceDir string, config *ScannerConfig) (*SourceInfo, error) {
-	if !checksPass(sourceDir, dirContains("requirements.txt", "(?i)Django")) && !checksPass(sourceDir, dirContains("Pipfile", "(?i)Django")) && !checksPass(sourceDir, dirContains("pyproject.toml", "(?i)Django")) {
+	requirementsHasDjango := checksPass(sourceDir, dirContains("requirements.txt", "(?i)Django"))
+	pipfileHasDjango := checksPass(sourceDir, dirContains("Pipfile", "(?i)Django"))
+	pyprojectHasDjango := checksPass(sourceDir, dirContains("pyproject.toml", "(?i)Django"))
+	if !requirementsHasDjango && !pipfileHasDjango && !pyprojectHasDjango {
 		return nil, nil
 	}
 
@@ -104,15 +107,19 @@ Make sure to update the Dockerfile to use an image that is compatible with the P
 	vars["pythonVersion"] = pythonVersion
 	vars["pinnedPythonVersion"] = pinned
 
-	if checksPass(sourceDir, fileExists("Pipfile")) {
+	switch {
+	case pipfileHasDjango && checksPass(sourceDir, fileExists("Pipfile.lock")):
 		vars["pipenv"] = true
-	} else if checksPass(sourceDir, fileExists("pyproject.toml")) {
-		switch {
-		case checksPass(sourceDir, fileExists("poetry.lock")):
-			vars["poetry"] = true
-		case !checksPass(sourceDir, fileExists("requirements.txt")):
-			vars["project"] = true
-		}
+	case pyprojectHasDjango && checksPass(sourceDir, fileExists("poetry.lock")):
+		vars["poetry"] = true
+	case requirementsHasDjango:
+		// The default template path installs requirements.txt.
+	case pipfileHasDjango:
+		vars["pipenvUnlocked"] = true
+	case checksPass(sourceDir, fileExists("uv.lock")):
+		vars["uvLock"] = true
+	default:
+		vars["pyproject"] = true
 	}
 
 	wsgiFiles, err := zglob.Glob(`./**/wsgi.py`)
