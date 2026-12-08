@@ -1523,7 +1523,6 @@ func TestExtensionsListClusterSelection(t *testing.T) {
 			require.NoError(t, cmd.ValidateArgs(cmd.Flags().Args()))
 			ctx := flagctx.NewContext(setupTestContext(), cmd.Flags())
 			ctx = config.NewContext(ctx, &config.Config{})
-			ctx = mpgv1.NewContextWithClient(ctx, &mock.MpgV1Client{})
 			listed := false
 			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
 				GetManagedPostgresClusterFunc: func(_ context.Context, id string) (flaps.ManagedPostgresCluster, error) {
