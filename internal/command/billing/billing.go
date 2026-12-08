@@ -69,6 +69,7 @@ type overview struct {
 	Credits              []uiex.BillingCredit  `json:"credits"`
 	Period               *uiex.BillingPeriod   `json:"period"`
 	SpendAlert           *uiex.SpendAlert      `json:"spend_alert"`
+	SpendLimit           *uiex.SpendLimit      `json:"spend_limit"`
 	Purchase             *uiex.BillingPurchase `json:"purchase"`
 	Unavailable          []string              `json:"unavailable"`
 }
@@ -103,6 +104,7 @@ func runOverview(ctx context.Context) error {
 			out.Credits = summary.Credits
 			out.Period = summary.Period
 			out.SpendAlert = summary.SpendAlert
+			out.SpendLimit = summary.SpendLimit
 			out.Purchase = &summary.Purchase
 			out.Unavailable = append(out.Unavailable, summary.Unavailable...)
 		}
@@ -173,6 +175,9 @@ func printOverview(w io.Writer, org *organization, summary *uiex.BillingSummary)
 			line("Spend alert", "Not available right now")
 		case summary.SpendAlertAvailable:
 			line("Spend alert", "None. Set one: fly billing alert set <usd> -o "+org.RawSlug)
+		}
+		if summary.SpendLimit != nil {
+			line("Spend limit", money(summary.SpendLimit.AmountCents))
 		}
 	}
 

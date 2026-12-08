@@ -607,6 +607,7 @@ const (
 	BillingStatusPastDue                 BillingStatus = "PAST_DUE"
 	BillingStatusPrepaidCreditsExhausted BillingStatus = "PREPAID_CREDITS_EXHAUSTED"
 	BillingStatusSourceRequired          BillingStatus = "SOURCE_REQUIRED"
+	BillingStatusSpendLimitReached       BillingStatus = "SPEND_LIMIT_REACHED"
 	BillingStatusSuspended               BillingStatus = "SUSPENDED"
 	BillingStatusTrialActive             BillingStatus = "TRIAL_ACTIVE"
 	BillingStatusTrialEnded              BillingStatus = "TRIAL_ENDED"
@@ -620,6 +621,7 @@ var AllBillingStatus = []BillingStatus{
 	BillingStatusPastDue,
 	BillingStatusPrepaidCreditsExhausted,
 	BillingStatusSourceRequired,
+	BillingStatusSpendLimitReached,
 	BillingStatusSuspended,
 	BillingStatusTrialActive,
 	BillingStatusTrialEnded,
