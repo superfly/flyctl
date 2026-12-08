@@ -27,7 +27,8 @@ var _ imageBuilder = (*BuildkitBuilder)(nil)
 type BuildkitBuilder struct {
 	// addr is the address of the Buildkit daemon.
 	// The client may need a WireGuard connection to reach the address.
-	addr string
+	addr                 string
+	connectOverWireguard bool
 
 	// provisioner is used to provision a builder machine if needed.
 	provisioner *Provisioner
@@ -35,12 +36,12 @@ type BuildkitBuilder struct {
 
 // NewBuildkitBuilder creates a builder that directly uses Buildkit instead of Docker Engine.
 // addr is the address of the deamon (e.g. "foobar.flycast:1234" which is optional).
-func NewBuildkitBuilder(addr string, provisioner *Provisioner) *BuildkitBuilder {
+func NewBuildkitBuilder(addr string, provisioner *Provisioner, connectOverWireguard bool) *BuildkitBuilder {
 	if !provisioner.UseBuildkit() {
 		panic("provisioner must be configured to use Buildkit")
 	}
 
-	return &BuildkitBuilder{addr: addr, provisioner: provisioner}
+	return &BuildkitBuilder{addr: addr, provisioner: provisioner, connectOverWireguard: connectOverWireguard}
 }
 
 func (r *BuildkitBuilder) Name() string { return "Buildkit" }
@@ -95,12 +96,17 @@ func (r *BuildkitBuilder) buildWithBuildkit(ctx context.Context, streams *iostre
 		span.End()
 	}()
 
-	app, err := r.provisioner.GetRemoteBuilderApp(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if r.addr == "" && app != nil {
-		r.addr = fmt.Sprintf("%s.flycast:%d", app.Name, buildkitGRPCPort)
+	var app *flaps.App
+	if r.connectOverWireguard {
+		app, err = r.provisioner.GetRemoteBuilderApp(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if r.addr == "" && app != nil {
+			r.addr = fmt.Sprintf("%s.flycast:%d", app.Name, buildkitGRPCPort)
+		}
+	} else if r.addr == "" || flag.GetRecreateBuilder(ctx) {
+		return nil, fmt.Errorf("the private BuildKit builder requires WireGuard; omit --buildkit to use the HTTPS remote builder with --wg=false")
 	}
 
 	buildState.BuilderInitStart()
@@ -153,8 +159,8 @@ func (r *BuildkitBuilder) connectClient(ctx context.Context, app *flaps.App, app
 		ensureBuilder = true
 	}
 	var opts []client.ClientOpt
-	apiClient := flyutil.ClientFromContext(ctx)
 	if app != nil {
+		apiClient := flyutil.ClientFromContext(ctx)
 		_, dialer, err := agent.BringUpAgentOrgSlug(ctx, apiClient, app.Organization.Slug, app.Network, true)
 		if err != nil {
 			return nil, fmt.Errorf("failed wireguard connection: %w", err)
@@ -171,6 +177,10 @@ func (r *BuildkitBuilder) connectClient(ctx context.Context, app *flaps.App, app
 	}
 	_, err = buildkitClient.Info(ctx)
 	if err != nil {
+		_ = buildkitClient.Close()
+		if !r.connectOverWireguard {
+			return nil, fmt.Errorf("failed to connect to buildkit at %s: %w", r.addr, err)
+		}
 		if app == nil { // Retry with Wireguard connection
 			flapsClient := flapsutil.ClientFromContext(ctx)
 			app, err = flapsClient.GetApp(ctx, appName)
