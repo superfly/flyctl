@@ -19,13 +19,17 @@ import (
 )
 
 func determineSourceInfo(ctx context.Context, appConfig *appconfig.Config, copyConfig bool, workingDir string) (*scanner.SourceInfo, *appconfig.Build, error) {
+	return determineSourceInfoWithPort(ctx, appConfig, copyConfig, workingDir, appConfig.InternalPort())
+}
+
+func determineSourceInfoWithPort(ctx context.Context, appConfig *appconfig.Config, copyConfig bool, workingDir string, existingPort int) (*scanner.SourceInfo, *appconfig.Build, error) {
 	io := iostreams.FromContext(ctx)
 	build := &appconfig.Build{}
 	srcInfo := &scanner.SourceInfo{}
 	var err error
 
 	scannerConfig := &scanner.ScannerConfig{
-		ExistingPort: appConfig.InternalPort(),
+		ExistingPort: existingPort,
 		Mode:         "launch",
 		Colorize:     io.ColorScheme(),
 	}
