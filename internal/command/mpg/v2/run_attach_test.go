@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"time"
 
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
@@ -301,6 +302,117 @@ func TestRunAttach_invalidConnectionUriError(t *testing.T) {
 	err := RunAttach(ctx, "mpg-123")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "connection URI is empty")
+}
+
+// TestRunAttach_waitsForWakingCluster verifies that attach waits for a cluster
+// that was paused for being idle instead of failing on its missing credentials
+func TestRunAttach_waitsForWakingCluster(t *testing.T) {
+	ctx, stdout, _, flags := attachTestContext(t)
+	ctx = mpgv2.WithWakeWait(ctx, mpgv2.WakeWait{Timeout: time.Minute, Interval: time.Millisecond})
+	addAttachFlags(flags)
+
+	awake := minimalAttachLegacyClient()
+	legacyClient := minimalAttachLegacyClient()
+	calls := 0
+	legacyClient.GetClusterByIdFunc = func(ctx context.Context, id string) (mpgv2.GetClusterResponse, error) {
+		calls++
+		if calls == 1 {
+			return mpgv2.GetClusterResponse{
+				Credentials: mpgv2.GetClusterCredentialsResponse{Status: mpgv2.CredentialsStatusWaking},
+			}, nil
+		}
+
+		return awake.GetClusterByIdFunc(ctx, id)
+	}
+	ctx = flapsutil.NewContextWithClient(ctx, minimalAttachFlapsClient())
+	ctx = mpgv2.NewContextWithClient(ctx, legacyClient)
+
+	err := RunAttach(ctx, "mpg-123")
+	require.NoError(t, err)
+	require.Equal(t, 2, calls)
+	require.Contains(t, stdout.String(), "Cluster mpg-123 is paused and waking up, waiting for it...")
+	require.Contains(t, stdout.String(), "DATABASE_URL")
+}
+
+// TestRunAttach_stillWakingClusterError verifies that attach names the cause
+// when the cluster is still waking after the wait
+func TestRunAttach_stillWakingClusterError(t *testing.T) {
+	ctx, _, _, flags := attachTestContext(t)
+	ctx = mpgv2.WithWakeWait(ctx, mpgv2.WakeWait{})
+	addAttachFlags(flags)
+
+	legacyClient := minimalAttachLegacyClient()
+	legacyClient.GetClusterByIdFunc = func(context.Context, string) (mpgv2.GetClusterResponse, error) {
+		return mpgv2.GetClusterResponse{
+			Credentials: mpgv2.GetClusterCredentialsResponse{Status: mpgv2.CredentialsStatusWaking},
+		}, nil
+	}
+	ctx = flapsutil.NewContextWithClient(ctx, minimalAttachFlapsClient())
+	ctx = mpgv2.NewContextWithClient(ctx, legacyClient)
+
+	err := RunAttach(ctx, "mpg-123")
+	require.ErrorIs(t, err, mpgv2.ErrClusterWaking)
+}
+
+// TestRunAttach_checksSecretBeforeWaiting verifies that an app that already
+// has the secret is refused before the cluster is looked up, and so woken
+func TestRunAttach_checksSecretBeforeWaiting(t *testing.T) {
+	ctx, _, _, flags := attachTestContext(t)
+	addAttachFlags(flags)
+
+	flapsClient := minimalAttachFlapsClient()
+	flapsClient.ListAppSecretsFunc = func(context.Context, string, *uint64, bool) ([]fly.AppSecret, error) {
+		return []fly.AppSecret{{Name: "DATABASE_URL"}}, nil
+	}
+	legacyClient := minimalAttachLegacyClient()
+	legacyClient.GetClusterByIdFunc = func(context.Context, string) (mpgv2.GetClusterResponse, error) {
+		t.Fatal("the cluster was looked up")
+
+		return mpgv2.GetClusterResponse{}, nil
+	}
+	ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
+	ctx = mpgv2.NewContextWithClient(ctx, legacyClient)
+
+	err := RunAttach(ctx, "mpg-123")
+	require.ErrorContains(t, err, "already has DATABASE_URL set")
+}
+
+// TestRunAttach_interactiveWaitsBeforeListingUsers verifies that an interactive
+// attach waits for a waking cluster before the lookups its prompts need
+func TestRunAttach_interactiveWaitsBeforeListingUsers(t *testing.T) {
+	ctx, _, _, flags := attachTestContext(t)
+	ctx = mpgv2.WithWakeWait(ctx, mpgv2.WakeWait{Timeout: time.Minute, Interval: time.Millisecond})
+	addAttachFlags(flags)
+	ios := iostreams.FromContext(ctx)
+	ios.SetStdinTTY(true)
+	ios.SetStdoutTTY(true)
+	require.True(t, ios.IsInteractive())
+
+	awake := minimalAttachLegacyClient()
+	legacyClient := minimalAttachLegacyClient()
+	calls := 0
+	legacyClient.GetClusterByIdFunc = func(ctx context.Context, id string) (mpgv2.GetClusterResponse, error) {
+		calls++
+		if calls == 1 {
+			return mpgv2.GetClusterResponse{
+				Credentials: mpgv2.GetClusterCredentialsResponse{Status: mpgv2.CredentialsStatusWaking},
+			}, nil
+		}
+
+		return awake.GetClusterByIdFunc(ctx, id)
+	}
+	stop := errors.New("users listed")
+	flapsClient := minimalAttachFlapsClient()
+	flapsClient.ListManagedPostgresUsersFunc = func(context.Context, string) ([]flaps.ManagedPostgresUser, error) {
+		require.Equal(t, 2, calls, "users were listed before the cluster was awake")
+
+		return nil, stop
+	}
+	ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
+	ctx = mpgv2.NewContextWithClient(ctx, legacyClient)
+
+	err := RunAttach(ctx, "mpg-123")
+	require.ErrorIs(t, err, stop)
 }
 
 // TestRunAttach_attachmentWarningOnly verifies that a failed attachment creation produces
