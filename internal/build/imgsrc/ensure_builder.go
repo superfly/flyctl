@@ -45,15 +45,10 @@ func NewProvisionerUiexOrg(org *uiex.Organization) *Provisioner {
 }
 
 func NewBuildkitProvisioner(org *uiex.Organization, addr, image string) *Provisioner {
-	return &Provisioner{
-		orgID:                 org.InternalNumericID,
-		orgSlug:               org.Slug,
-		orgPaidPlan:           org.PaidPlan,
-		orgRemoteBuilderImage: org.RemoteBuilderImage,
-		useVolume:             true,
-		buildkitAddr:          addr,
-		buildkitImage:         image,
-	}
+	p := NewProvisionerUiexOrg(org)
+	p.buildkitAddr = addr
+	p.buildkitImage = image
+	return p
 }
 
 func (p *Provisioner) UseBuildkit() bool {
@@ -407,7 +402,10 @@ func (p *Provisioner) createBuilder(ctx context.Context, region, builderName str
 		CPUs:     4,
 		MemoryMB: 4096,
 	}
-	if p.orgPaidPlan && !p.orgTrial {
+	if p.orgTrial && buildkit {
+		// Flaps grants the four-core trial exception to the classic builder image.
+		guest.CPUs = 2
+	} else if p.orgPaidPlan && !p.orgTrial {
 		guest = fly.MachineGuest{
 			CPUKind:  "shared",
 			CPUs:     8,
