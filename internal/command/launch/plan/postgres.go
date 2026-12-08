@@ -233,6 +233,7 @@ func handleInteractiveRegionSwitch(ctx context.Context, plan *LaunchPlan, orgSlu
 	if err != nil {
 		return PostgresPlan{}, err
 	}
+
 	return createManagedPostgresPlan(ctx, plan, planType), nil
 }
 
