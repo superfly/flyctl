@@ -203,17 +203,27 @@ func runConsole(ctx context.Context) error {
 		terminal.Debugf("Retrieving app info for %s\n", appName)
 	}
 
-	app, err := flapsutil.ClientFromContext(ctx).GetApp(ctx, appName)
+	setupCtx, finishSetup := tracing.StartWorkflowPhase(ctx, "prepare_connection")
+	app, err := flapsutil.ClientFromContext(setupCtx).GetApp(setupCtx, appName)
 	if err != nil {
-		return fmt.Errorf("get app: %w", err)
-	}
-
-	org, err := uiexutil.AppOrganization(ctx, app)
-	if err != nil {
+		code := tracing.WorkflowErrorSSHAppLookup
+		if errors.Is(err, flaps.ErrFlapsNotFound) {
+			code = tracing.WorkflowErrorSSHAppNotFound
+		}
+		err = tracing.WithWorkflowErrorFallback(fmt.Errorf("get app: %w", err), code)
+		finishSetup(err)
 		return err
 	}
 
-	agentclient, dialer, err := agent.BringUpAgentOrgSlug(ctx, client, app.Organization.Slug, flapsutil.NetworkName(app), quiet(ctx))
+	org, err := uiexutil.AppOrganization(setupCtx, app)
+	if err != nil {
+		err = tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorOrganizationLookup)
+		finishSetup(err)
+		return err
+	}
+
+	agentclient, dialer, err := agent.BringUpAgentOrgSlug(setupCtx, client, app.Organization.Slug, flapsutil.NetworkName(app), quiet(ctx))
+	finishSetup(err)
 	if err != nil {
 		return err
 	}
@@ -295,6 +305,7 @@ func Console(ctx context.Context, sshClient *ssh.Client, cmd string, allocPTY bo
 	ctx, finishSession := tracing.StartWorkflowPhase(ctx, "open_session")
 	defer func() { finishSession(err) }()
 	cleanup, setupErr := setupConsole(allocPTY)
+	setupErr = tracing.WithWorkflowErrorFallback(setupErr, tracing.WorkflowErrorSSHLocalTerminal)
 	if cleanup != nil {
 		defer cleanup()
 	}

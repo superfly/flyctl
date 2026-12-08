@@ -11,12 +11,15 @@ import (
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/tracing"
+	"github.com/superfly/flyctl/internal/uiex"
+	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -104,5 +107,45 @@ func TestWorkflowPromptCodes(t *testing.T) {
 		require.Equal(t, tt.err.Error(), err.Error())
 		require.ErrorIs(t, err, tt.err)
 		require.Equal(t, tt.code, tracing.WorkflowErrorCodeFor(err))
+	}
+}
+
+type failedSSHOrganizationLookup struct {
+	uiexutil.Client
+	err error
+}
+
+func (client failedSSHOrganizationLookup) GetOrganization(context.Context, string) (*uiex.Organization, error) {
+	return nil, client.err
+}
+
+// Ensure the command returns the original setup cause with a distinct code
+// before machine selection. A canceled lookup retains its cancellation code.
+func TestSSHConsolePreflightWorkflowCodes(t *testing.T) {
+	private := errors.New("private response detail")
+	for _, tc := range []struct {
+		name           string
+		appErr, orgErr error
+		code           tracing.WorkflowErrorCode
+		want           error
+	}{
+		{"app lookup", private, nil, tracing.WorkflowErrorSSHAppLookup, private},
+		{"app not found", flaps.ErrFlapsNotFound, nil, tracing.WorkflowErrorSSHAppNotFound, flaps.ErrFlapsNotFound},
+		{"organization lookup", nil, private, tracing.WorkflowErrorOrganizationLookup, private},
+		{"canceled lookup", context.Canceled, nil, tracing.WorkflowErrorCanceled, context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			flags := pflag.NewFlagSet("ssh", pflag.ContinueOnError)
+			flags.Bool("quiet", true, "")
+			ctx := flag.NewContext(appconfig.WithName(context.Background(), "private-app"), flags)
+			ctx = flyutil.NewContextWithClient(ctx, &mock.Client{})
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{GetAppFunc: func(context.Context, string) (*flaps.App, error) {
+				return &flaps.App{Name: "private-app", Organization: flaps.AppOrganizationInfo{Slug: "private-org"}}, tc.appErr
+			}})
+			ctx = uiexutil.NewContextWithClient(ctx, failedSSHOrganizationLookup{err: tc.orgErr})
+			err := runConsole(ctx)
+			require.ErrorIs(t, err, tc.want)
+			require.Equal(t, tc.code, tracing.WorkflowErrorCodeFor(err))
+		})
 	}
 }

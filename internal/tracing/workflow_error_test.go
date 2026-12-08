@@ -24,6 +24,9 @@ func TestWorkflowErrorTelemetry(t *testing.T) {
 		code string
 	}{
 		{"source code", tagged, "ssh_no_started_machines"},
+		{"SSH setup fallback", WithWorkflowErrorFallback(private, WorkflowErrorWireGuardTunnelSetup), "wireguard_tunnel_setup_failed"},
+		{"SSH fallback preserves a source code", WithWorkflowErrorFallback(tagged, WorkflowErrorSSHDial), "ssh_no_started_machines"},
+		{"SSH fallback preserves cancellation", WithWorkflowErrorFallback(fmt.Errorf("private target: %w", context.Canceled), WorkflowErrorSSHDial), "canceled"},
 		{"wrapped source code", fmt.Errorf("private-machine-id: %w", tagged), "ssh_no_started_machines"},
 		{"unrecognized error", private, "unknown"},
 		{"canceled", fmt.Errorf("private-host: %w", context.Canceled), "canceled"},
