@@ -342,7 +342,7 @@ func (f *FlyctlTestEnv) ResetAuthAccessToken() {
 
 func (f *FlyctlTestEnv) DebugPrintHistory() {
 	f.t.Helper()
-	if f.Failed() || f.noHistoryOnFail {
+	if f.noHistoryOnFail || f.Failed() {
 		return
 	}
 	for i, r := range f.history.snapshot() {

@@ -54,13 +54,21 @@ func TestScanDetectsFamily(t *testing.T) {
 		return "[package]\nname = \"hello\"\nversion = \"0.1.0\"\n\n[dependencies]\n" + dep + " = \"1\"\n"
 	}
 
+	t.Run("nothing", func(t *testing.T) {
+		t.Chdir(filepath.Join("testdata", "readme-only"))
+		dir, err := os.Getwd()
+		require.NoError(t, err)
+		si, err := Scan(dir, &ScannerConfig{Mode: "launch", SkipHealthcheck: true})
+		require.NoError(t, err)
+		assert.Nil(t, si)
+	})
+
 	for _, tc := range []struct {
 		name       string
 		files      map[string]string
 		wantFamily string
 		wantPort   int
 	}{
-		{name: "nothing", files: map[string]string{"README.md": "hi\n"}},
 		{name: "Dockerfile", files: map[string]string{"Dockerfile": dockerfile}, wantFamily: "Dockerfile", wantPort: 3000},
 		{name: "Containerfile", files: map[string]string{"Containerfile": dockerfile}, wantFamily: "Dockerfile", wantPort: 3000},
 		{name: "Go", files: map[string]string{"go.mod": goMod, "go.sum": ""}, wantFamily: "Go", wantPort: 8080},
@@ -102,10 +110,6 @@ func TestScanDetectsFamily(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			si := scanFiles(t, tc.files)
 
-			if tc.wantFamily == "" {
-				assert.Nil(t, si)
-				return
-			}
 			require.NotNil(t, si)
 			assert.Equal(t, tc.wantFamily, si.Family)
 			if tc.wantPort != 0 {
