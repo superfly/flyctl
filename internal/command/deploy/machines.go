@@ -673,8 +673,9 @@ func (md *machineDeployment) validateVolumeConfig(ctx context.Context) error {
 					// TODO: Changed the attached volume to an existing machine is not possible, but it could replace the machine
 					// by another running on the same zone than the new volume.
 					return fmt.Errorf(
-						"machine %s [%s] can't update the attached volume %s with name '%s' by '%s'",
-						m.ID, groupName, mntSrc, mms[0].Volume, mms[0].Name,
+						"machine %s [%s] has volume %s named %q attached, but fly.toml specifies mount source %q; "+
+							"deploy cannot switch volumes on an existing Machine. To keep using this volume, set the mount source to %q",
+						m.ID, groupName, mms[0].Volume, mms[0].Name, mntSrc, mms[0].Name,
 					)
 				}
 			}
