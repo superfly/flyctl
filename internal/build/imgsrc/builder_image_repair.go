@@ -36,6 +36,7 @@ func (k builderImageKeychain) Resolve(resource authn.Resource) (authn.Authentica
 			return authn.FromConfig(authn.AuthConfig{Username: user, Password: password}), nil
 		}
 	}
+
 	return authn.DefaultKeychain.Resolve(resource)
 }
 
@@ -63,6 +64,7 @@ func imageRefFromVertex(vertexName string) (string, bool) {
 	if len(fields) == 0 || fields[0] == "scratch" {
 		return "", false
 	}
+
 	return fields[0], true
 }
 
@@ -101,6 +103,7 @@ func repairBuilderImages(ctx context.Context, docker *dockerclient.Client, docke
 	if repaired == 0 {
 		return fmt.Errorf("no damaged source image found in the builder's Docker image store")
 	}
+
 	return nil
 }
 
@@ -152,5 +155,6 @@ func loadBuilderImage(ctx context.Context, docker *dockerclient.Client, sourceRe
 	if err := <-written; err != nil {
 		return err
 	}
+
 	return nil
 }

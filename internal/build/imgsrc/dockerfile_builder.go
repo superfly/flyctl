@@ -530,6 +530,7 @@ func runBuildKitBuild(ctx context.Context, docker *dockerclient.Client, opts Ima
 				}
 				displayCh <- update
 			}
+
 			return nil
 		})
 		eg.Go(newDisplay(displayCh))
