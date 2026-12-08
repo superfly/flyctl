@@ -30,6 +30,65 @@ func testingContext(t *testing.T) context.Context {
 	return ctx
 }
 
+func TestEnsureBuilderSkipsMissingPendingApp(t *testing.T) {
+	p := NewProvisionerUiexOrg(&uiex.Organization{Slug: "bigorg", InternalNumericID: 7})
+	ctx := testingContext(t)
+	client := NewMockFlapsClient(gomock.NewController(t))
+	ctx = flapsutil.NewContextWithClient(ctx, client)
+	stale := flaps.App{Name: "fly-builder-stale", Status: "pending", AppRole: appRoleRemoteBuilder}
+	listing := []flaps.App{stale}
+	req := flaps.ListAppsRequest{OrgSlug: "bigorg", AppRole: appRoleRemoteBuilder}
+	client.EXPECT().ListApps(gomock.Any(), req).DoAndReturn(func(context.Context, flaps.ListAppsRequest) ([]flaps.App, error) {
+		return listing, nil
+	}).AnyTimes()
+	missing := &flaps.FlapsError{ResponseStatusCode: 404, OriginalError: errors.New("Could not find App")}
+	client.EXPECT().GetApp(gomock.Any(), stale.Name).Return(nil, missing).Times(3)
+	var replacement string
+	conflict := &flaps.FlapsError{ResponseStatusCode: 422, OriginalError: errors.New("Name has already been taken")}
+	client.EXPECT().CreateApp(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req flaps.CreateAppRequest) (*flaps.App, error) {
+		if replacement == "" {
+			replacement = req.Name
+		}
+		require.Equal(t, replacement, req.Name)
+		require.NotEqual(t, stale.Name, replacement)
+		require.Equal(t, appRoleRemoteBuilder, req.AppRoleID)
+		return nil, conflict
+	}).Times(2)
+	for range 2 {
+		_, _, err := p.EnsureBuilder(ctx, "ord", false)
+		require.ErrorIs(t, err, conflict)
+	}
+	listing = append(listing, flaps.App{Name: replacement, Status: "deployed", MachineCount: 1, VolumeCount: 1})
+	client.EXPECT().GetVolumes(gomock.Any(), replacement).Return([]fly.Volume{{ID: "vol"}}, nil)
+	client.EXPECT().List(gomock.Any(), replacement, "").Return([]*fly.Machine{{ID: "machine", State: "started"}}, nil)
+	machine, app, err := p.EnsureBuilder(ctx, "ord", false)
+	require.NoError(t, err)
+	require.Equal(t, replacement, app.Name)
+	require.Equal(t, "machine", machine.ID)
+}
+
+func TestEnsureBuilderPreservesPendingApp(t *testing.T) {
+	for _, status := range []int{0, 403, 503} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			client := NewMockFlapsClient(gomock.NewController(t))
+			ctx := flapsutil.NewContextWithClient(testingContext(t), client)
+			app := flaps.App{Name: "fly-builder-pending", Status: "pending"}
+			client.EXPECT().ListApps(gomock.Any(), gomock.Any()).Return([]flaps.App{app}, nil)
+			var want error
+			if status == 0 {
+				client.EXPECT().GetApp(gomock.Any(), app.Name).Return(&app, nil)
+				client.EXPECT().GetVolumes(gomock.Any(), app.Name).Return(nil, nil)
+				want = NoBuilderVolume
+			} else {
+				want = &flaps.FlapsError{ResponseStatusCode: status, OriginalError: errors.New("Could not find App")}
+				client.EXPECT().GetApp(gomock.Any(), app.Name).Return(nil, want)
+			}
+			_, _, err := (&Provisioner{useVolume: true}).EnsureBuilder(ctx, "ord", false)
+			require.ErrorIs(t, err, want)
+		})
+	}
+}
+
 func TestValidateBuilder(t *testing.T) {
 	ctx := testingContext(t)
 	p := NewProvisionerUiexOrg(&uiex.Organization{})
@@ -331,10 +390,22 @@ func testCreateBuilder(t *testing.T) {
 	ctx = flyutil.NewContextWithClient(ctx, &apiClient)
 	ctx = flapsutil.NewContextWithClient(ctx, &flapsClient)
 
-	app, machine, err := p.createBuilder(ctx, "ord", "builder")
-	assert.NoError(t, err)
+	stale := flaps.App{Name: "fly-builder-stale", Status: "pending", AppRole: appRoleRemoteBuilder}
+	flapsClient.GetVolumesFunc = func(_ context.Context, name string) ([]fly.Volume, error) {
+		require.Equal(t, stale.Name, name)
+		return nil, &flaps.FlapsError{ResponseStatusCode: 404, OriginalError: errors.New("Could not find App")}
+	}
+	flapsClient.ListAppsFunc = func(context.Context, flaps.ListAppsRequest) ([]flaps.App, error) {
+		return []flaps.App{stale}, nil
+	}
+	flapsClient.GetAppFunc = func(_ context.Context, name string) (*flaps.App, error) {
+		require.Equal(t, stale.Name, name)
+		return nil, flaps.ErrFlapsNotFound
+	}
+	machine, app, err := p.EnsureBuilder(ctx, "ord", false)
+	require.NoError(t, err)
 	assert.Equal(t, "bigmachine", machine.ID)
-	assert.Equal(t, app.Name, "builder")
+	assert.NotEqual(t, stale.Name, app.Name)
 	require.Len(t, launched.Services, 1)
 	service := launched.Services[0]
 	require.Equal(t, 8080, service.InternalPort)

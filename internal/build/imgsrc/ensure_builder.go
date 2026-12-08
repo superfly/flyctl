@@ -2,6 +2,7 @@ package imgsrc
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/http"
@@ -72,21 +73,45 @@ func (p *Provisioner) image() string {
 
 // GetRemoteBuilderApp returns the org's first app with appRoleRemoteBuilder, or nil if it none exist
 func (p *Provisioner) GetRemoteBuilderApp(ctx context.Context) (*flaps.App, error) {
+	app, _, err := p.findRemoteBuilder(ctx)
+	return app, err
+}
+
+// findRemoteBuilder also returns a replacement name when only missing builders
+// were listed. Concurrent callers use the same name so only one owns creation.
+func (p *Provisioner) findRemoteBuilder(ctx context.Context) (*flaps.App, string, error) {
+	ctx = requestauth.WithOrganizations(ctx, p.orgID)
 	flapsClient := flapsutil.ClientFromContext(ctx)
 
-	apps, err := flapsClient.ListApps(requestauth.WithOrganizations(ctx, p.orgID), flaps.ListAppsRequest{
+	apps, err := flapsClient.ListApps(ctx, flaps.ListAppsRequest{
 		OrgSlug: p.orgSlug,
 		AppRole: appRoleRemoteBuilder,
 	})
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-
-	if len(apps) == 0 {
-		return nil, nil
+	var missing *flaps.App
+	for i := range apps {
+		app := &apps[i]
+		if app.Status == "pending" && app.MachineCount == 0 && app.VolumeCount == 0 {
+			_, err := flapsClient.GetApp(ctx, app.Name)
+			if errors.Is(err, flaps.ErrFlapsNotFound) {
+				if missing == nil || app.InternalNumericID > missing.InternalNumericID {
+					missing = app
+				}
+				continue
+			}
+			if err != nil {
+				return nil, "", err
+			}
+		}
+		return app, "", nil
 	}
-
-	return &apps[0], nil
+	if missing != nil {
+		digest := sha256.Sum256([]byte(missing.Name))
+		return nil, fmt.Sprintf("fly-builder-%x", digest[:12]), nil
+	}
+	return nil, "", nil
 }
 
 func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, recreateBuilder bool) (*fly.Machine, *flaps.App, error) {
@@ -94,7 +119,7 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, recreate
 	ctx, span := tracing.GetTracer().Start(ctx, "ensure_builder")
 	defer span.End()
 
-	builderApp, err := p.GetRemoteBuilderApp(ctx)
+	builderApp, builderName, err := p.findRemoteBuilder(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -114,6 +139,11 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, recreate
 		var validateBuilderErr ValidateBuilderError
 		if !errors.As(err, &validateBuilderErr) {
 			return nil, nil, err
+		}
+
+		if builderApp != nil && builderApp.Status == "pending" &&
+			(validateBuilderErr == NoBuilderVolume || validateBuilderErr == InvalidMachineCount) {
+			return nil, nil, fmt.Errorf("builder app %s is pending: %w", builderApp.Name, err)
 		}
 
 		if validateBuilderErr == BuilderMachineNotStarted {
@@ -158,7 +188,9 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, recreate
 		}
 	}
 
-	builderName := "fly-builder-" + haikunator.Haikunator().Build()
+	if builderName == "" {
+		builderName = "fly-builder-" + haikunator.Haikunator().Build()
+	}
 	span.SetAttributes(attribute.String("builder_name", builderName))
 	// we want to lauch the machine to the builder
 	app, machine, err := p.createBuilder(ctx, region, builderName)
