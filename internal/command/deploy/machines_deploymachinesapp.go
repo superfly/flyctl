@@ -1538,6 +1538,8 @@ func (md *machineDeployment) waitForExpectedListenAddresses(
 	b.Reset()
 
 	deadline := time.Now().Add(timeout)
+	readCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
 
 	var (
 		processes      fly.MachinePsResponse
@@ -1546,12 +1548,21 @@ func (md *machineDeployment) waitForExpectedListenAddresses(
 	)
 
 	for {
-		var err error
-		processes, err = md.flapsClient.GetProcesses(ctx, md.app.Name, lm.Machine().ID)
-		// Let's not fail the whole deployment because of this, as listen address check is just a warning
-		if err != nil {
+		if ctx.Err() != nil {
 			return nil, nil, 0, false
 		}
+		if !time.Now().Before(deadline) {
+			return processes, uncoveredPorts, foundSockets, uncoveredPorts != nil
+		}
+		snapshot, err := md.flapsClient.GetProcesses(readCtx, md.app.Name, lm.Machine().ID)
+		// Let's not fail the whole deployment because of this, as listen address check is just a warning
+		if err != nil {
+			if ctx.Err() == nil && readCtx.Err() == context.DeadlineExceeded {
+				return processes, uncoveredPorts, foundSockets, uncoveredPorts != nil
+			}
+			return nil, nil, 0, false
+		}
+		processes = snapshot
 
 		uncoveredPorts = make(map[int]struct{}, len(expectedTCPPorts))
 		for port := range expectedTCPPorts {
