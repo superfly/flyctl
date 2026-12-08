@@ -130,7 +130,7 @@ func TestDepotWorkerThroughProxy(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			before := proxyRequests.Load()
 			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestDepotWorkerThroughProxy$")
-			cmd.Env = append(os.Environ(), "FLYCTL_TEST_PROXY_CHILD=1", "FLYCTL_TEST_DNS="+packet.LocalAddr().String(), "HTTPS_PROXY="+proxy.URL, "NO_PROXY="+tc.noProxy, "no_proxy=")
+			cmd.Env = append(os.Environ(), "FLYCTL_TEST_PROXY_CHILD=1", "FLYCTL_TEST_DNS="+packet.LocalAddr().String(), "HTTPS_PROXY="+proxy.URL, "NO_PROXY="+tc.noProxy, "no_proxy="+tc.noProxy)
 			output, err := cmd.CombinedOutput()
 			require.NoError(t, err, string(output))
 			if tc.bypass {
