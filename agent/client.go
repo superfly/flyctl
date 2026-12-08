@@ -28,6 +28,7 @@ import (
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/logger"
 	"github.com/superfly/flyctl/internal/sentry"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/internal/version"
 	"github.com/superfly/flyctl/internal/wireguard"
 	"github.com/superfly/flyctl/iostreams"
@@ -50,7 +51,7 @@ func Establish(ctx context.Context, apiClient wireguard.WebClient) (*Client, err
 	if err != nil {
 		if !TokenModeEnabled() {
 			if err := prune(); err != nil {
-				return nil, err
+				return nil, tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorWireGuardPeerValidation)
 			}
 		}
 
@@ -61,7 +62,7 @@ func Establish(ctx context.Context, apiClient wireguard.WebClient) (*Client, err
 	// config file wouldn't reach it. Remember what web rejected instead.
 	if !res.TokenMode {
 		if c.rejectedPeerIPs, err = wireguard.InvalidPeers(ctx, apiClient); err != nil {
-			return nil, err
+			return nil, tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorWireGuardPeerValidation)
 		}
 	}
 

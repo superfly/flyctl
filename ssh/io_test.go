@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/superfly/flyctl/internal/flyerr"
+	"github.com/superfly/flyctl/internal/tracing"
 	gossh "golang.org/x/crypto/ssh"
 )
 
@@ -95,6 +96,7 @@ func TestSessionIOAttachPipesHidesRejectedCommand(t *testing.T) {
 	}
 }
 
+// Ensure forced close still warns that the process may run and records cancellation in the workflow.
 func TestSessionIOForcedCloseIsNotASilentCancel(t *testing.T) {
 	ctx, cancel := context.WithCancelCause(context.Background())
 	cause := fmt.Errorf("interrupt signal received: %w", context.Canceled) // like signal.NotifyContext
@@ -113,6 +115,9 @@ func TestSessionIOForcedCloseIsNotASilentCancel(t *testing.T) {
 		t.Fatalf("err = %v, want the cancel cause in the message", err)
 	}
 	// It is marked for Sentry instead, which goes by the mark, not the text.
+	if tracing.WorkflowErrorCodeFor(err) != tracing.WorkflowErrorCanceled {
+		t.Fatal("forced close did not retain the cancellation code")
+	}
 	if !flyerr.IsExpected(err) {
 		t.Fatalf("err = %v, want it marked expected", err)
 	}
@@ -131,9 +136,8 @@ func TestSessionIOForcedCloseByDeadlineIsReported(t *testing.T) {
 	}
 }
 
-// The rejection is recognised by the wording x/crypto/ssh uses, so run it
-// against a real server: if that wording changes, this fails instead of the
-// user's command line quietly going back into error reports.
+// Ensure refused exec, shell, and PTY requests retain their distinct operation
+// codes. A refused exec request still omits the user's command.
 func TestSessionIOHidesCommandRejectedByServer(t *testing.T) {
 	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -172,7 +176,7 @@ func TestSessionIOHidesCommandRejectedByServer(t *testing.T) {
 			}
 			go func() {
 				for req := range channelRequests {
-					_ = req.Reply(false, nil) // refuse exec
+					_ = req.Reply(false, nil)
 				}
 			}()
 		}
@@ -188,17 +192,30 @@ func TestSessionIOHidesCommandRejectedByServer(t *testing.T) {
 	}
 	t.Cleanup(func() { client.Close() })
 
-	sess, err := client.NewSession()
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-
-	cmd := `sqlite3 /data/app.db "SELECT * FROM users WHERE email = 'someone@example.com'"`
-	err = (&SessionIO{}).attach(ctx, sess, cmd)
-	if !errors.Is(err, ErrExecRejected) || strings.Contains(err.Error(), "sqlite3") {
-		t.Fatalf("err = %v, want ErrExecRejected without the command", err)
+	for _, tc := range []struct {
+		name, command string
+		pty           bool
+		code          tracing.WorkflowErrorCode
+	}{
+		{"exec", "private-command secret-argument", false, tracing.WorkflowErrorSSHExecStart},
+		{"shell", "", false, tracing.WorkflowErrorSSHShellStart},
+		{"PTY", "", true, tracing.WorkflowErrorSSHPTYRequest},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sess, err := client.NewSession()
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = sess.Close() })
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			defer cancel()
+			err = (&SessionIO{AllocPTY: tc.pty}).attach(ctx, sess, tc.command)
+			if tracing.WorkflowErrorCodeFor(err) != tc.code {
+				t.Fatalf("wrong workflow code for refused %s: %v", tc.name, err)
+			}
+			if tc.name == "exec" && (!errors.Is(err, ErrExecRejected) || strings.Contains(err.Error(), tc.command)) {
+				t.Fatalf("err = %v, want ErrExecRejected without the command", err)
+			}
+		})
 	}
 }

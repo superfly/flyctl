@@ -14,6 +14,7 @@ import (
 	"github.com/superfly/flyctl/agent"
 	"github.com/superfly/flyctl/helpers"
 	"github.com/superfly/flyctl/internal/flyutil"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/ssh"
 	"github.com/superfly/flyctl/terminal"
 )
@@ -43,7 +44,8 @@ func Connect(p *ConnectParams, addr string) (*ssh.Client, error) {
 
 	cert, pk, err := singleUseSSHCertificate(p.Ctx, p.Org, p.AppNames, p.Username)
 	if err != nil {
-		return nil, fmt.Errorf("create ssh certificate: %w (if you haven't created a key for your org yet, try `flyctl ssh issue`)", err)
+		err = fmt.Errorf("create ssh certificate: %w (if you haven't created a key for your org yet, try `flyctl ssh issue`)", err)
+		return nil, tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHCertificateIssue)
 	}
 
 	pemkey := ssh.MarshalED25519PrivateKey(pk, "single-use certificate")
