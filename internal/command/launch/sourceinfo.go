@@ -19,15 +19,24 @@ import (
 )
 
 func determineSourceInfo(ctx context.Context, appConfig *appconfig.Config, copyConfig bool, workingDir string) (*scanner.SourceInfo, *appconfig.Build, error) {
+	return determineSourceInfoWithPort(ctx, appConfig, copyConfig, workingDir, appConfig.InternalPort())
+}
+
+func determineSourceInfoWithPort(ctx context.Context, appConfig *appconfig.Config, copyConfig bool, workingDir string, existingPort int) (*scanner.SourceInfo, *appconfig.Build, error) {
 	io := iostreams.FromContext(ctx)
 	build := &appconfig.Build{}
 	srcInfo := &scanner.SourceInfo{}
 	var err error
 
 	scannerConfig := &scanner.ScannerConfig{
-		ExistingPort: appConfig.InternalPort(),
+		ExistingPort: existingPort,
 		Mode:         "launch",
 		Colorize:     io.ColorScheme(),
+	}
+	if flag.IsSpecified(ctx, "internal-port") {
+		if port := flag.GetInt(ctx, "internal-port"); port > 0 {
+			scannerConfig.ExistingPort = port
+		}
 	}
 	// Detect if --copy-config and --now flags are set. If so, limited set of
 	// fly.toml file updates. Helpful for deploying PRs when the project is

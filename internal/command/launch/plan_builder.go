@@ -481,7 +481,11 @@ func stateFromManifest(ctx context.Context, m LaunchManifest, optionalCache *pla
 	if optionalCache != nil {
 		srcInfo = optionalCache.sourceInfo
 	} else {
-		srcInfo, appConfig.Build, err = determineSourceInfo(ctx, appConfig, copiedConfig, workingDir)
+		existingPort := m.Plan.HttpServicePort
+		if existingPort == 0 {
+			existingPort = appConfig.InternalPort()
+		}
+		srcInfo, appConfig.Build, err = determineSourceInfoWithPort(ctx, appConfig, copiedConfig, workingDir, existingPort)
 		if err != nil {
 			return nil, err
 		}
