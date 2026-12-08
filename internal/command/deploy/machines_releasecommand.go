@@ -318,7 +318,7 @@ func (md *machineDeployment) createReleaseCommandMachine(ctx context.Context) (f
 		}
 		if err != nil {
 			tracing.RecordError(ctx, span, err, "failed to create release command machine")
-			return nil, fmt.Errorf("error creating a release_command machine: %w", err)
+			return nil, fmt.Errorf("error creating a release_command machine: %w%s", err, releaseCommandMachineLimitHint(err))
 		}
 	}
 

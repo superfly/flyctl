@@ -1266,12 +1266,8 @@ func (md *machineDeployment) spawnMachineInGroup(ctx context.Context, groupName 
 
 	newMachineRaw, err := md.flapsClient.Launch(ctx, md.app.Name, *launchInput)
 	if err != nil {
-		relCmdWarning := ""
-		if strings.Contains(err.Error(), "please add a payment method") && !md.releaseCommandMachine.IsEmpty() {
-			relCmdWarning = "\nPlease note that release commands run in their own ephemeral machine, and therefore count towards the machine limit."
-		}
-
-		return nil, fmt.Errorf("error creating a new machine: %w%s", err, relCmdWarning)
+		hasReleaseCommand := md.appConfig != nil && md.appConfig.Deploy != nil && md.appConfig.Deploy.ReleaseCommand != ""
+		return nil, fmt.Errorf("error creating a new machine: %w%s", err, machineLimitHint(err, hasReleaseCommand))
 	}
 
 	lm := machine.NewLeasableMachine(md.flapsClient, md.io, md.app.Name, newMachineRaw, false)
