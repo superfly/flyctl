@@ -24,6 +24,18 @@ func configureDjango(sourceDir string, config *ScannerConfig) (*SourceInfo, erro
 	if !requirementsHasDjango && !pipfileHasDjango && !pyprojectHasDjango {
 		return nil, nil
 	}
+	var hasPEP621, hasPoetryMetadata bool
+	if pyprojectHasDjango {
+		pyproject, err := readTomlFile(filepath.Join(sourceDir, "pyproject.toml"))
+		if err != nil {
+			return nil, err
+		}
+		_, hasPEP621 = pyproject["project"]
+		if tool, ok := pyproject["tool"].(map[string]any); ok {
+			_, hasPoetryMetadata = tool["poetry"]
+		}
+	}
+	legacyPoetry := !hasPEP621 && hasPoetryMetadata
 
 	port := config.ExistingPort
 	if port <= 0 {
@@ -112,6 +124,8 @@ Make sure to update the Dockerfile to use an image that is compatible with the P
 		vars["pipenv"] = true
 	case pyprojectHasDjango && checksPass(sourceDir, fileExists("poetry.lock")):
 		vars["poetry"] = true
+	case pyprojectHasDjango && legacyPoetry:
+		vars["poetryUnlocked"] = true
 	case requirementsHasDjango:
 		// The default template path installs requirements.txt.
 	case pipfileHasDjango:

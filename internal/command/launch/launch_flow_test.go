@@ -262,13 +262,16 @@ func TestDjangoLaunchArtifacts(t *testing.T) {
 		args               []string
 		extra              map[string]string
 		install, port      string
+		pyproject          string
 		omitPyproject      bool
 		explicitDockerfile bool
 	}{
 		{name: "reported project", args: []string{"--yes", "--internal-port", "8080"}, extra: map[string]string{"uv.lock": "", "requirements.txt": "django"}, install: "pip install -r", port: "8080"},
 		{name: "locked Poetry 2", args: []string{"--yes"}, extra: map[string]string{"poetry.lock": ""}, install: "poetry install", port: "8000"},
+		{name: "legacy Poetry without lock", args: []string{"--yes"}, pyproject: "[tool.poetry]\nname = 'demo'\nversion = '0.1.0'\n[tool.poetry.dependencies]\npython = '^3.12'\ndjango = '^5.1'\n", install: "poetry install --only main --no-root --no-interaction", port: "8000"},
 		{name: "plain project metadata", args: []string{"--yes"}, install: "uv pip install --system --no-cache -r pyproject.toml", port: "8000"},
 		{name: "PEP 621 with uv lock", args: []string{"--yes"}, extra: map[string]string{"uv.lock": ""}, install: "uv sync --frozen --no-install-project --no-dev", port: "8000"},
+		{name: "PEP 621 with Poetry settings and uv lock", args: []string{"--yes"}, pyproject: "[project] # package metadata\nname = 'demo'\ndependencies = ['django']\n[tool.poetry]\npackage-mode = false\n", extra: map[string]string{"uv.lock": ""}, install: "uv sync --frozen --no-install-project --no-dev", port: "8000"},
 		{name: "unlocked Pipfile does not mask project metadata", args: []string{"--yes"}, extra: map[string]string{"Pipfile": "[packages]\nrequests = '*'\n"}, install: "uv pip install --system --no-cache -r pyproject.toml", port: "8000"},
 		{name: "locked Pipfile does not mask project metadata", args: []string{"--yes"}, extra: map[string]string{"Pipfile": "[packages]\nrequests = '*'\n", "Pipfile.lock": "{}"}, install: "uv pip install --system --no-cache -r pyproject.toml", port: "8000"},
 		{name: "unrelated requirements do not mask project metadata", args: []string{"--yes"}, extra: map[string]string{"requirements.txt": "requests\n"}, install: "uv pip install --system --no-cache -r pyproject.toml", port: "8000"},
@@ -279,7 +282,10 @@ func TestDjangoLaunchArtifacts(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			files := map[string]string{"Dockerfile": "FROM custom\nEXPOSE 9000\n", ".dockerignore": "private/\n"}
 			if !tc.omitPyproject {
-				files["pyproject.toml"] = "[project]\nname = 'demo'\ndependencies = ['django']\n"
+				files["pyproject.toml"] = tc.pyproject
+				if tc.pyproject == "" {
+					files["pyproject.toml"] = "[project]\nname = 'demo'\ndependencies = ['django']\n"
+				}
 			}
 			for name, content := range tc.extra {
 				files[name] = content

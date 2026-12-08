@@ -34,6 +34,11 @@ RUN pip install poetry
 COPY pyproject.toml poetry.lock /code/
 RUN poetry config virtualenvs.create false
 RUN poetry install --only main --no-root --no-interaction
+{{ else if .poetryUnlocked -}}
+RUN pip install poetry
+COPY pyproject.toml /code/
+RUN poetry config virtualenvs.create false
+RUN poetry install --only main --no-root --no-interaction
 {{ else if .uvLock -}}
 RUN pip install uv
 COPY pyproject.toml uv.lock /code/
