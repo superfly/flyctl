@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/blang/semver"
@@ -21,11 +22,16 @@ func configureDjango(sourceDir string, config *ScannerConfig) (*SourceInfo, erro
 		return nil, nil
 	}
 
+	port := config.ExistingPort
+	if port <= 0 {
+		port = 8000
+	}
+	portString := strconv.Itoa(port)
 	s := &SourceInfo{
 		Family: "Django",
-		Port:   8000,
+		Port:   port,
 		Env: map[string]string{
-			"PORT": "8000",
+			"PORT": portString,
 		},
 		Secrets: []Secret{
 			{
@@ -94,13 +100,19 @@ Make sure to update the Dockerfile to use an image that is compatible with the P
 `, aurora.Yellow("[WARNING]"), pythonVersion, aurora.Yellow("[WARNING]"), pythonLatestSupported)
 	}
 
+	vars["port"] = port
 	vars["pythonVersion"] = pythonVersion
 	vars["pinnedPythonVersion"] = pinned
 
 	if checksPass(sourceDir, fileExists("Pipfile")) {
 		vars["pipenv"] = true
 	} else if checksPass(sourceDir, fileExists("pyproject.toml")) {
-		vars["poetry"] = true
+		switch {
+		case checksPass(sourceDir, fileExists("poetry.lock")):
+			vars["poetry"] = true
+		case !checksPass(sourceDir, fileExists("requirements.txt")):
+			vars["project"] = true
+		}
 	}
 
 	wsgiFiles, err := zglob.Glob(`./**/wsgi.py`)
@@ -294,17 +306,17 @@ For detailed documentation, see https://fly.dev/docs/django/
 	var cmd []string
 
 	if vars["asgiFound"] == true && vars["hasUvicorn"] == true {
-		cmd = []string{"gunicorn", "--bind", ":8000", "--workers", "2", "--worker-class", "uvicorn.workers.UvicornWorker", vars["asgiName"].(string) + ".asgi"}
+		cmd = []string{"gunicorn", "--bind", ":" + portString, "--workers", "2", "--worker-class", "uvicorn.workers.UvicornWorker", vars["asgiName"].(string) + ".asgi"}
 	} else if vars["asgiFound"] == true && vars["hasDaphne"] == true {
-		cmd = []string{"daphne", "-b", "0.0.0.0", "-p", "8000", vars["asgiName"].(string) + ".asgi"}
+		cmd = []string{"daphne", "-b", "0.0.0.0", "-p", portString, vars["asgiName"].(string) + ".asgi"}
 	} else if vars["wsgiFound"] == true && vars["hasGunicorn"] == true {
-		cmd = []string{"gunicorn", "--bind", ":8000", "--workers", "2", vars["wsgiName"].(string) + ".wsgi"}
+		cmd = []string{"gunicorn", "--bind", ":" + portString, "--workers", "2", vars["wsgiName"].(string) + ".wsgi"}
 	} else {
 		// Warn if WSGI is found but gunicorn is not available
 		if vars["wsgiFound"] == true && vars["hasGunicorn"] != true {
 			fmt.Printf("%s\n", aurora.Yellow("WARNING: WSGI entrypoint detected but Gunicorn is not installed. Falling back to the Django development server, which is not suitable for production. Please add Gunicorn to your dependencies for production deployments."))
 		}
-		cmd = []string{"python", "manage.py", "runserver", "0.0.0.0:8000"}
+		cmd = []string{"python", "manage.py", "runserver", "0.0.0.0:" + portString}
 	}
 
 	// Serialize the array to JSON

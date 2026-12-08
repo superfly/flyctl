@@ -30,7 +30,7 @@ RUN pip install poetry
 COPY pyproject.toml poetry.lock /code/
 RUN poetry config virtualenvs.create false
 RUN poetry install --only main --no-root --no-interaction
-{{ else -}}
+{{ else if not .project -}}
 COPY requirements.txt /tmp/requirements.txt
 RUN set -ex && \
     pip install --upgrade pip && \
@@ -39,12 +39,15 @@ RUN set -ex && \
 {{ end -}}
 
 COPY . /code
+{{ if .project -}}
+RUN pip install .
+{{ end -}}
 {{ if .collectStatic }}
 {{ if not .hasRandomSecretKey -}}
 ENV SECRET_KEY "{{ .randomSecretKey }}"
 {{ end -}}
 RUN python manage.py collectstatic --noinput
 {{ end }}
-EXPOSE 8000
+EXPOSE {{ .port }}
 
 CMD {{ .cmd }}

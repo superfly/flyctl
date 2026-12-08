@@ -3,6 +3,7 @@ package launch
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -253,4 +254,51 @@ func TestLaunchDockerignoreForGeneratedDockerfile(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "fly.toml\n.git\n", string(dockerignore))
 	})
+}
+
+func TestDjangoLaunchArtifacts(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		args               []string
+		extra              map[string]string
+		install, port      string
+		explicitDockerfile bool
+	}{
+		{name: "reported project", args: []string{"--yes", "--internal-port", "8080"}, extra: map[string]string{"uv.lock": "", "requirements.txt": "django"}, install: "pip install -r", port: "8080"},
+		{name: "locked Poetry 2", args: []string{"--yes"}, extra: map[string]string{"poetry.lock": ""}, install: "poetry install", port: "8000"},
+		{name: "plain project metadata", args: []string{"--yes"}, install: "pip install .", port: "8000"},
+		{name: "PEP 621 with uv lock", args: []string{"--yes"}, extra: map[string]string{"uv.lock": ""}, install: "pip install .", port: "8000"},
+		{name: "explicit Dockerfile", args: []string{"--yes", "--dockerfile", "Dockerfile"}, explicitDockerfile: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{"Dockerfile": "FROM custom\nEXPOSE 9000\n", ".dockerignore": "private/\n", "pyproject.toml": "[project]\nname = 'demo'\ndependencies = ['django']\n"}
+			for name, content := range tc.extra {
+				files[name] = content
+			}
+			res, _, err := newManifestEnv().launchFrom(t, files, append(tc.args, "--no-create-app")...)
+			require.NoError(t, err)
+			cfg := loadFlyToml(t, res.dir)
+			require.NotNil(t, cfg.HTTPService)
+			dockerfile, err := os.ReadFile("Dockerfile")
+			require.NoError(t, err)
+			ignore, err := os.ReadFile(".dockerignore")
+			require.NoError(t, err)
+			if tc.explicitDockerfile {
+				assert.Equal(t, "Dockerfile", res.cache.sourceInfo.Family)
+				assert.Equal(t, files["Dockerfile"], string(dockerfile))
+				assert.Equal(t, files[".dockerignore"], string(ignore))
+				return
+			}
+			assert.Equal(t, "Django", res.cache.sourceInfo.Family)
+			assert.Contains(t, string(ignore), "*.sqlite3")
+			assert.Contains(t, string(dockerfile), tc.install)
+			if tc.install != "poetry install" {
+				assert.NotContains(t, string(dockerfile), "poetry.lock")
+			}
+			assert.Equal(t, tc.port, strconv.Itoa(cfg.HTTPService.InternalPort))
+			assert.Equal(t, tc.port, cfg.Env["PORT"])
+			assert.Contains(t, string(dockerfile), "EXPOSE "+tc.port)
+			assert.Contains(t, string(dockerfile), "0.0.0.0:"+tc.port)
+		})
+	}
 }

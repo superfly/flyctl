@@ -29,6 +29,11 @@ func determineSourceInfo(ctx context.Context, appConfig *appconfig.Config, copyC
 		Mode:         "launch",
 		Colorize:     io.ColorScheme(),
 	}
+	if flag.IsSpecified(ctx, "internal-port") {
+		if port := flag.GetInt(ctx, "internal-port"); port > 0 {
+			scannerConfig.ExistingPort = port
+		}
+	}
 	// Detect if --copy-config and --now flags are set. If so, limited set of
 	// fly.toml file updates. Helpful for deploying PRs when the project is
 	// already setup and we only need fly.toml config changes.
