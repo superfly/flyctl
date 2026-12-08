@@ -43,6 +43,8 @@ already set. redis-cli must be on your PATH. To use another client, run
 		flag.Region(),
 	)
 
+	_ = cmd.Flags().MarkDeprecated("region", "it is ignored")
+
 	return cmd
 }
 
