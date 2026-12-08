@@ -19,6 +19,7 @@ import (
 	cliv1 "github.com/depot/depot-go/proto/depot/cli/v1"
 	"github.com/depot/depot-go/proto/depot/cli/v1/cliv1connect"
 	"github.com/moby/buildkit/client"
+	"github.com/superfly/flyctl/internal/uiex"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 )
@@ -30,6 +31,17 @@ type depotWorker struct {
 	client     *client.Client
 	stopHealth context.CancelFunc
 	healthDone chan struct{}
+	proxy      *url.URL
+}
+
+func (w *depotWorker) connect(ctx context.Context, meta *uiex.BuilderMeta) (*client.Client, string, error) {
+	c, hostname, err := connectDepotSDK(ctx, w.buildkitClient, meta)
+	if err != nil && w.proxy != nil && isDepotUnknownAuthorityHandshake(err) {
+		workerHost := (&url.URL{Host: strings.TrimPrefix(w.machine.Addr, "tcp://")}).Hostname()
+		err = fmt.Errorf("the HTTPS proxy may be inspecting TLS to the Depot worker; add %q to NO_PROXY or use --depot=false: %w", workerHost, err)
+	}
+
+	return c, hostname, err
 }
 
 func (w *depotWorker) buildkitClient(ctx context.Context) (*client.Client, error) {
@@ -41,6 +53,7 @@ func (w *depotWorker) buildkitClient(ctx context.Context) (*client.Client, error
 	if err != nil {
 		return nil, err
 	}
+	w.proxy = proxy
 	ctx = buildkitTracingContext(ctx)
 	var c *client.Client
 	if proxy == nil {
