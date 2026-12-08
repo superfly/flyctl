@@ -69,12 +69,15 @@ func limitCommand(t *testing.T, path ...string) *cobra.Command {
 }
 
 func TestLimitShow(t *testing.T) {
+	noLimit := testLimit(nil, 0, false)
+	noLimit["month_spend_cents"] = nil
+
 	for _, tc := range []struct {
 		limit map[string]any
 		want  string
 	}{
 		{testLimit(5000, 1234, false), "Spend limit:  $50.00\nThis month:   $12.34 estimated, not reached\n"},
-		{testLimit(nil, 1234, false), "Spend limit:  none. Set one: fly sprites limit set dev <usd>\nThis month:   $12.34 estimated\n"},
+		{noLimit, "Spend limit:  none. Set one: fly sprites limit set dev <usd>\n"},
 		{testLimit(5000, 5120, true), `Spend limit:  $50.00
 This month:   $51.20 estimated, reached, sprite stopped
 To start it now, raise the limit above this month's spend (fly sprites limit set dev <usd>) or remove it (fly sprites limit remove dev).
@@ -115,7 +118,7 @@ func TestLimitSet(t *testing.T) {
 
 	assert.Equal(t, []string{"PUT /v1/sprites/dev"}, api.requests)
 	assert.JSONEq(t, `{"spend_limit":{"amount_cents":5000}}`, api.bodies[0])
-	assert.Equal(t, "Spend limit set to $50.00 for sprite dev. The sprite stops while this month's spend, before credits, is $50.00 or more.\n", e.out.String())
+	assert.Equal(t, "Spend limit set to $50.00 for sprite dev. The sprite is stopped while this month's spend, before credits, is $50.00 or more.\n", e.out.String())
 
 	e = newEnv(t, limitCommand(t, "set"), "dev", "10", "--json")
 	require.NoError(t, runLimitSet(e.ctx, testSession(api)))
@@ -123,11 +126,15 @@ func TestLimitSet(t *testing.T) {
 	assert.JSONEq(t, `{"sprite":"dev","spend_limit":{"amount_cents":1000,"month_spend_cents":1234,
 		"spend_estimated_at":"2026-12-08T20:00:00Z","reached":true,"reached_at":null}}`, e.out.String())
 
+	e = newEnv(t, limitCommand(t, "set"), "dev", "12")
+	require.NoError(t, runLimitSet(e.ctx, testSession(api)))
+	assert.Equal(t, "Spend limit set to $12.00 for sprite dev. The sprite is stopped while this month's spend, before credits, is $12.00 or more. This month's spend is already at or above it, so the sprite stays stopped.\n", e.out.String())
+
 	for _, amount := range []string{"0", "1000001", "12.50", "fifty"} {
 		e = newEnv(t, limitCommand(t, "set"), "dev", amount)
 		assert.EqualError(t, runLimitSet(e.ctx, testSession(api)), "the spend limit is a whole number of dollars from 1 to 1,000,000", amount)
 	}
-	assert.Len(t, api.requests, 2)
+	assert.Len(t, api.requests, 3)
 }
 
 func TestLimitRemove(t *testing.T) {
@@ -138,7 +145,7 @@ func TestLimitRemove(t *testing.T) {
 
 	assert.Equal(t, []string{"PUT /v1/sprites/dev"}, api.requests)
 	assert.JSONEq(t, `{"spend_limit":null}`, api.bodies[0])
-	assert.Equal(t, "Spend limit removed for sprite dev. If the limit stopped it, it can start again.\n", e.out.String())
+	assert.Equal(t, "Spend limit removed for sprite dev. If the limit stopped it, it can start again (fly sprites start dev).\n", e.out.String())
 }
 
 func TestLimitShowsTheAPIRefusal(t *testing.T) {
