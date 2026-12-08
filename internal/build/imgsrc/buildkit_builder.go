@@ -105,8 +105,13 @@ func (r *BuildkitBuilder) buildWithBuildkit(ctx context.Context, streams *iostre
 		if r.addr == "" && app != nil {
 			r.addr = fmt.Sprintf("%s.flycast:%d", app.Name, buildkitGRPCPort)
 		}
-	} else if r.addr == "" || flag.GetRecreateBuilder(ctx) {
+	} else if r.addr == "" {
+		if flag.GetBuildkitImage(ctx) != "" {
+			return nil, fmt.Errorf("the private BuildKit builder requires WireGuard; omit --buildkit and --buildkit-image and unset BUILDKIT_IMAGE to use the HTTPS remote builder with --wg=false")
+		}
 		return nil, fmt.Errorf("the private BuildKit builder requires WireGuard; omit --buildkit to use the HTTPS remote builder with --wg=false")
+	} else if flag.GetRecreateBuilder(ctx) {
+		return nil, fmt.Errorf("--recreate-builder requires WireGuard for the private BuildKit builder; omit --recreate-builder to connect directly to the configured BuildKit endpoint")
 	}
 
 	buildState.BuilderInitStart()

@@ -254,14 +254,19 @@ func TestDeployBuildkitWireguard(t *testing.T) {
 		wantLookup bool
 		direct     bool
 		infoErr    error
+		imageEnv   string
+		wantAdvice string
 	}{
-		{name: "disabled", flags: []string{"--wg=false"}},
-		{name: "direct endpoint with recreate", flags: []string{"--wg=false", "--buildkit-addr=tcp://localhost:1234", "--recreate-builder"}},
-		{name: "enabled by default", wantLookup: true},
-		{name: "direct connection", flags: []string{"--wg=false"}, direct: true},
-		{name: "failed direct connection", flags: []string{"--wg=false"}, direct: true, infoErr: errors.New("direct endpoint unavailable")},
+		{name: "disabled", flags: []string{"--buildkit", "--wg=false"}, wantAdvice: "omit --buildkit to use the HTTPS remote builder with --wg=false"},
+		{name: "direct endpoint with recreate", flags: []string{"--wg=false", "--buildkit-addr=tcp://localhost:1234", "--recreate-builder"}, wantAdvice: "omit --recreate-builder to connect directly to the configured BuildKit endpoint"},
+		{name: "image environment without buildkit flag", flags: []string{"--wg=false"}, imageEnv: "custom/buildkit", wantAdvice: "omit --buildkit and --buildkit-image and unset BUILDKIT_IMAGE to use the HTTPS remote builder with --wg=false"},
+		{name: "image flag", flags: []string{"--wg=false", "--buildkit-image=custom/buildkit"}, wantAdvice: "omit --buildkit and --buildkit-image and unset BUILDKIT_IMAGE to use the HTTPS remote builder with --wg=false"},
+		{name: "enabled by default", flags: []string{"--buildkit"}, wantLookup: true},
+		{name: "direct connection", flags: []string{"--buildkit", "--wg=false"}, direct: true},
+		{name: "failed direct connection", flags: []string{"--buildkit", "--wg=false"}, direct: true, infoErr: errors.New("direct endpoint unavailable")},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("BUILDKIT_IMAGE", tc.imageEnv)
 			if tc.direct {
 				lis, err := net.Listen("tcp", "127.0.0.1:0")
 				require.NoError(t, err)
@@ -279,7 +284,7 @@ func TestDeployBuildkitWireguard(t *testing.T) {
 			appConfig, err := appconfig.LoadConfig(filepath.Join(dir, "fly.toml"))
 			require.NoError(t, err)
 			cmd := New()
-			require.NoError(t, cmd.ParseFlags(append([]string{"--depot=false", "--remote-only", "--buildkit"}, tc.flags...)))
+			require.NoError(t, cmd.ParseFlags(append([]string{"--depot=false", "--remote-only"}, tc.flags...)))
 			var buf bytes.Buffer
 			ctx := iostreams.NewContext(t.Context(), &iostreams.IOStreams{Out: &buf, ErrOut: &buf})
 			ctx = config.NewContext(ctx, &config.Config{Tokens: tokens.Parse("test-token")})
@@ -320,7 +325,8 @@ func TestDeployBuildkitWireguard(t *testing.T) {
 			case tc.wantLookup:
 				require.ErrorContains(t, err, "failed wireguard connection: "+sentinel.Error())
 			default:
-				require.ErrorContains(t, err, "omit --buildkit to use the HTTPS remote builder with --wg=false")
+				require.NotEmpty(t, tc.wantAdvice)
+				require.ErrorContains(t, err, tc.wantAdvice)
 			}
 		})
 	}
