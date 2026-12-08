@@ -46,7 +46,7 @@ func stdArgsSSH(cmd *cobra.Command) {
 			Name:        "command",
 			Shorthand:   "C",
 			Default:     "",
-			Description: "command to run on SSH session",
+			Description: `Run a command directly on the Machine. For shell syntax, use -C "sh -c 'id; ls'".`,
 		},
 		flag.String{
 			Name:        "machine",
