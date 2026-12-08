@@ -57,6 +57,7 @@ func TestDepotWorkerThroughProxy(t *testing.T) {
 		defer worker.release()
 		_, _, err = connectDepotSDKWithRetry(ctx, worker.buildkitClient, &uiex.BuilderMeta{}, 10*time.Millisecond)
 		require.NoError(t, err)
+
 		return
 	}
 	certPEM, keyPEM := depotTestCert(t)
@@ -77,7 +78,7 @@ func TestDepotWorkerThroughProxy(t *testing.T) {
 		}
 		upstream, err := net.Dial("tcp", listener.Addr().String())
 		if err != nil {
-			http.Error(w, "unavailable", 502)
+			http.Error(w, "unavailable", http.StatusBadGateway)
 			return
 		}
 		defer upstream.Close()
