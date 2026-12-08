@@ -168,7 +168,6 @@ type spendLimitResponse struct {
 	SpendLimit *SpendLimit `json:"spend_limit"`
 }
 
-// GetSpendLimit returns the org's spend limit, or nil when it has none.
 func (c *Client) GetSpendLimit(ctx context.Context, orgSlug string) (*SpendLimit, error) {
 	var out spendLimitResponse
 	if err := c.billingDo(ctx, http.MethodGet, orgBillingPath(orgSlug, "/spend_limit"), nil, &out); err != nil {
