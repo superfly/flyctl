@@ -176,7 +176,7 @@ func (r *BuildkitBuilder) connectClient(ctx context.Context, app *flaps.App, app
 	}
 
 	updateProgress(ctx, "Connecting to buildkit daemon at %s...", r.addr)
-	buildkitClient, err := client.New(ctx, r.addr, opts...)
+	buildkitClient, err := client.New(buildkitTracingContext(ctx), r.addr, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create buildkit client: %w", err)
 	}

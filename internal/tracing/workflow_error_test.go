@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/superfly/flyctl/internal/ctrlc"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/codes"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
@@ -79,6 +80,56 @@ func boolInt(value bool) int {
 		return 1
 	}
 	return 0
+}
+
+// Ensure a canceled SSH connection exports a recognized reason on both spans
+// and leaves private causes and unrelated command errors out of telemetry.
+func TestSSHWorkflowCancellationCause(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		cause error
+		err   error
+		want  string
+	}{
+		{"interrupt", ctrlc.AbortedByUser, context.Canceled, "aborted by user"},
+		{"deadline", fmt.Errorf("private connection target: %w", context.DeadlineExceeded), context.DeadlineExceeded, "context deadline exceeded"},
+		{"private cause", fmt.Errorf("private connection target: %w", context.Canceled), context.Canceled, ""},
+		{"independent error", ctrlc.AbortedByUser, errors.New("private connection error"), ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			recorder := tracetest.NewSpanRecorder()
+			provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+			previousProvider, previousTP := otel.GetTracerProvider(), tp
+			otel.SetTracerProvider(provider)
+			tp = provider
+			t.Cleanup(func() {
+				otel.SetTracerProvider(previousProvider)
+				tp = previousTP
+			})
+
+			ctx, cancel := context.WithCancelCause(context.Background())
+			defer cancel(nil)
+			err := RunWorkflow(ctx, "cmd.ssh.console", "private-app", func(ctx context.Context) error {
+				return WorkflowPhase(ctx, "connect_ssh", func(context.Context) error {
+					cancel(tt.cause)
+					return tt.err
+				})
+			})
+			if err != tt.err {
+				t.Fatalf("returned error: %v", err)
+			}
+			spans := recorder.Ended()
+			if len(spans) != 2 {
+				t.Fatalf("ended spans: %d", len(spans))
+			}
+			for _, span := range spans {
+				if got := attrValue(span.Attributes(), "context.cause"); got != tt.want ||
+					len(span.Events()) != 0 || len(span.Attributes()) != 1+2*boolInt(tt.want != "") {
+					t.Fatalf("%s attributes=%v events=%v", span.Name(), span.Attributes(), span.Events())
+				}
+			}
+		})
+	}
 }
 
 // Ensure tagging preserves error text, errors.Is, and errors.As for existing
