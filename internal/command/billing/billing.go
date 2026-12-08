@@ -192,6 +192,6 @@ func printOverview(w io.Writer, org *organization, summary *uiex.BillingSummary)
 	case org.BillingStatus == gql.BillingStatusCreditsExhausted:
 		fmt.Fprintf(w, "Upgrade to Pay As You Go at https://fly.io/dashboard/%s/billing, or wait until the 1st.\n", org.RawSlug)
 	case org.BillingStatus == gql.BillingStatusSpendLimitReached:
-		fmt.Fprintln(w, "Raise or remove the limit to start Sprites again: fly billing limit -o "+org.RawSlug)
+		fmt.Fprintf(w, "To start Sprites now, raise the limit above this month's bill (fly billing limit set <usd> -o %s) or remove it (fly billing limit remove -o %s).\n", org.RawSlug, org.RawSlug)
 	}
 }

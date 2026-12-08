@@ -21,7 +21,7 @@ import (
 )
 
 // mockUIEXClient implements uiexutil.Client for testing
-type mockUIEXClient struct{}
+type mockUIEXClient struct{ mock.UiexClient }
 
 func (m *mockUIEXClient) BaseURL() *url.URL {
 	return nil
@@ -60,18 +60,6 @@ func (m *mockUIEXClient) SetSpendAlert(ctx context.Context, orgSlug string, amou
 }
 
 func (m *mockUIEXClient) ClearSpendAlert(ctx context.Context, orgSlug string) error {
-	return nil
-}
-
-func (m *mockUIEXClient) GetSpendLimit(ctx context.Context, orgSlug string) (*uiex.SpendLimit, error) {
-	return nil, nil
-}
-
-func (m *mockUIEXClient) SetSpendLimit(ctx context.Context, orgSlug string, amountCents int, stop []string) (*uiex.SpendLimit, error) {
-	return nil, nil
-}
-
-func (m *mockUIEXClient) RemoveSpendLimit(ctx context.Context, orgSlug string) error {
 	return nil
 }
 

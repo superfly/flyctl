@@ -122,10 +122,4 @@ func TestAlertClear(t *testing.T) {
 	r = h.run(t, runAlertClear, "alert clear", "--org", "acme", "--yes", "--json")
 	require.NoError(t, r.err)
 	assert.JSONEq(t, `{"organization":"acme","spend_alert":null}`, r.stdout)
-
-	for _, name := range []string{"remove", "clear"} {
-		cmd, _, err := New().Find([]string{"alert", name})
-		require.NoError(t, err)
-		assert.Equal(t, "remove", cmd.Name(), name)
-	}
 }

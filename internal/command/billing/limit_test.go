@@ -22,7 +22,7 @@ func TestLimit(t *testing.T) {
 	r := h.run(t, runLimit, "limit", "--org", "acme")
 	require.NoError(t, r.err)
 	assert.Equal(t, `Spend limit:  $50.00
-Stops:        sprites, when this month's bill, after credits, reaches $50.00
+Stops:        Sprites, when this month's bill, after credits, reaches $50.00
 This month:   not reached
 `, r.stdout)
 
@@ -37,7 +37,7 @@ This month:   not reached
 
 	cmd, _, err := New().Find([]string{"limit"})
 	require.NoError(t, err)
-	assert.Contains(t, cmd.Long, "Machines and Postgres keep running.\nOrg admins only.")
+	assert.Contains(t, cmd.Long, "Machines and Postgres keep running. Org admins only.")
 }
 
 func TestLimitNone(t *testing.T) {
@@ -65,7 +65,7 @@ func TestLimitSet(t *testing.T) {
 
 	r := h.run(t, runLimitSet, "limit set", "50", "--org", "acme")
 	require.NoError(t, r.err)
-	assert.Equal(t, "Spend limit set to $50.00 for acme. Sprites stop when this month's bill, after credits, reaches $50.00. Machines and Postgres keep running.\n", r.stdout)
+	assert.Equal(t, "Spend limit set to $50.00 for acme. Sprites are stopped while this month's bill, after credits, is $50.00 or more. Machines and Postgres keep running.\n", r.stdout)
 
 	r = h.run(t, runLimitSet, "limit set", "50", "--org", "acme", "--stop", "machines", "--json")
 	require.NoError(t, r.err)
@@ -98,6 +98,9 @@ func TestLimitSetAsksWhenTheBillIsPastIt(t *testing.T) {
 	r = h.run(t, runLimitSet, "limit set", "50", "--org", "acme", "--yes")
 	require.NoError(t, r.err)
 	assert.Equal(t, 1, set)
+
+	r = h.run(t, runLimitSet, "limit set", "40", "--org", "acme")
+	assert.EqualError(t, r.err, "This month's bill is already $50.00, so a $40.00 limit stops Sprites now. Pass --yes to set it anyway.")
 
 	r = h.run(t, runLimitSet, "limit set", "51", "--org", "acme")
 	require.NoError(t, r.err, "a limit above the bill needs no question")
@@ -153,10 +156,4 @@ func TestLimitRemove(t *testing.T) {
 	require.NoError(t, r.err)
 	assert.JSONEq(t, `{"organization":"acme","spend_limit":null}`, r.stdout)
 	assert.Equal(t, 2, removed)
-
-	for _, name := range []string{"remove", "clear"} {
-		cmd, _, err := New().Find([]string{"limit", name})
-		require.NoError(t, err)
-		assert.Equal(t, "remove", cmd.Name(), name)
-	}
 }

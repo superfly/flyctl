@@ -253,7 +253,7 @@ func TestOverviewSpendLimit(t *testing.T) {
 	require.NoError(t, r.err)
 	assert.Contains(t, r.stdout, "Billing status:    Spend limit reached. Sprites are stopped.\n")
 	assert.Contains(t, r.stdout, "Spend alert:       $50.00 (not reached)\nSpend limit:       $100.00\n")
-	assert.Contains(t, r.stdout, "\nRaise or remove the limit to start Sprites again: fly billing limit -o acme\n")
+	assert.Contains(t, r.stdout, "\nTo start Sprites now, raise the limit above this month's bill (fly billing limit set <usd> -o acme) or remove it (fly billing limit remove -o acme).\n")
 
 	r = h.run(t, runOverview, "", "--org", "acme", "--json")
 	require.NoError(t, r.err)
