@@ -25,11 +25,29 @@ WORKDIR /code
 RUN pip install pipenv
 COPY Pipfile Pipfile.lock /code/
 RUN pipenv install --deploy --system
+{{ else if .pipenvUnlocked -}}
+RUN pip install pipenv
+COPY Pipfile /code/
+RUN pipenv install --system --skip-lock
 {{ else if .poetry -}}
 RUN pip install poetry
 COPY pyproject.toml poetry.lock /code/
 RUN poetry config virtualenvs.create false
 RUN poetry install --only main --no-root --no-interaction
+{{ else if .poetryUnlocked -}}
+RUN pip install poetry
+COPY pyproject.toml /code/
+RUN poetry config virtualenvs.create false
+RUN poetry install --only main --no-root --no-interaction
+{{ else if .uvLock -}}
+RUN pip install uv
+COPY pyproject.toml uv.lock /code/
+RUN uv sync --frozen --no-install-project --no-dev
+ENV PATH="/code/.venv/bin:$PATH"
+{{ else if .pyproject -}}
+RUN pip install uv
+COPY pyproject.toml /code/
+RUN uv pip install --system --no-cache -r pyproject.toml
 {{ else -}}
 COPY requirements.txt /tmp/requirements.txt
 RUN set -ex && \
@@ -45,6 +63,6 @@ ENV SECRET_KEY "{{ .randomSecretKey }}"
 {{ end -}}
 RUN python manage.py collectstatic --noinput
 {{ end }}
-EXPOSE 8000
+EXPOSE {{ .port }}
 
 CMD {{ .cmd }}
