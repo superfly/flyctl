@@ -7,12 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	control "github.com/moby/buildkit/api/services/control"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go"
@@ -36,6 +38,7 @@ import (
 	"github.com/superfly/flyctl/iostreams"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"google.golang.org/grpc"
 )
 
 //go:embed testdata
@@ -218,6 +221,115 @@ func TestDeployWithConfig_CanceledWireguardBuildDoesNotRetry(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled) // cli.Run maps this to silent exit 127.
 	assert.Equal(t, 2, orgLookups)
 	assert.Equal(t, 1, strings.Count(buf.String(), "Building image"))
+}
+
+type testBuildkitControl struct {
+	control.UnimplementedControlServer
+	infoErr error
+}
+
+func (s testBuildkitControl) Info(context.Context, *control.InfoRequest) (*control.InfoResponse, error) {
+	return &control.InfoResponse{}, s.infoErr
+}
+
+func (testBuildkitControl) Solve(context.Context, *control.SolveRequest) (*control.SolveResponse, error) {
+	return nil, errors.New("reached direct BuildKit solve")
+}
+
+func (testBuildkitControl) Status(*control.StatusRequest, control.Control_StatusServer) error {
+	return nil
+}
+
+func (testBuildkitControl) Session(stream control.Control_SessionServer) error {
+	<-stream.Context().Done()
+	return stream.Context().Err()
+}
+
+func TestDeployBuildkitWireguard(t *testing.T) {
+	makeTerminalLoggerQuiet(t)
+	t.Setenv("BUILDKIT_ADDR", "")
+	for _, tc := range []struct {
+		name       string
+		flags      []string
+		wantLookup bool
+		direct     bool
+		infoErr    error
+		imageEnv   string
+		wantAdvice string
+	}{
+		{name: "disabled", flags: []string{"--buildkit", "--wg=false"}, wantAdvice: "omit --buildkit to use the HTTPS remote builder with --wg=false"},
+		{name: "direct endpoint with recreate", flags: []string{"--wg=false", "--buildkit-addr=tcp://localhost:1234", "--recreate-builder"}, wantAdvice: "omit --recreate-builder to connect directly to the configured BuildKit endpoint"},
+		{name: "image environment without buildkit flag", flags: []string{"--wg=false"}, imageEnv: "custom/buildkit", wantAdvice: "omit --buildkit and --buildkit-image and unset BUILDKIT_IMAGE to use the HTTPS remote builder with --wg=false"},
+		{name: "image flag", flags: []string{"--wg=false", "--buildkit-image=custom/buildkit"}, wantAdvice: "omit --buildkit and --buildkit-image and unset BUILDKIT_IMAGE to use the HTTPS remote builder with --wg=false"},
+		{name: "enabled by default", flags: []string{"--buildkit"}, wantLookup: true},
+		{name: "direct connection", flags: []string{"--buildkit", "--wg=false"}, direct: true},
+		{name: "failed direct connection", flags: []string{"--buildkit", "--wg=false"}, direct: true, infoErr: errors.New("direct endpoint unavailable")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("BUILDKIT_IMAGE", tc.imageEnv)
+			if tc.direct {
+				lis, err := net.Listen("tcp", "127.0.0.1:0")
+				require.NoError(t, err)
+				srv := grpc.NewServer()
+				control.RegisterControlServer(srv, testBuildkitControl{infoErr: tc.infoErr})
+				go srv.Serve(lis)
+				t.Cleanup(srv.Stop)
+				t.Setenv("BUILDKIT_ADDR", "tcp://"+lis.Addr().String())
+			}
+			dir := t.TempDir()
+			fsys, err := fs.Sub(testdata, "testdata/basic")
+			require.NoError(t, err)
+			require.NoError(t, copyFS(fsys, dir))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte("FROM scratch\n"), 0600))
+			appConfig, err := appconfig.LoadConfig(filepath.Join(dir, "fly.toml"))
+			require.NoError(t, err)
+			cmd := New()
+			require.NoError(t, cmd.ParseFlags(append([]string{"--depot=false", "--remote-only"}, tc.flags...)))
+			var buf bytes.Buffer
+			ctx := iostreams.NewContext(t.Context(), &iostreams.IOStreams{Out: &buf, ErrOut: &buf})
+			ctx = config.NewContext(ctx, &config.Config{Tokens: tokens.Parse("test-token")})
+			ctx = flagctx.NewContext(ctx, cmd.Flags())
+			ctx = appconfig.WithName(ctx, "test-basic")
+			ctx = state.WithWorkingDirectory(ctx, dir)
+			server := inmem.NewServer()
+			server.CreateApp(&fly.App{Name: "test-basic", Organization: fly.Organization{Slug: "my-org"}})
+			ctx = flyutil.NewContextWithClient(ctx, server.Client())
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+				GetAppFunc: func(context.Context, string) (*flaps.App, error) {
+					return &flaps.App{Name: "test-basic", Organization: flaps.AppOrganizationInfo{Slug: "my-org", InternalNumericID: 7}}, nil
+				},
+				ListAppsFunc: func(_ context.Context, req flaps.ListAppsRequest) ([]flaps.App, error) {
+					require.True(t, tc.wantLookup, "unexpected private builder lookup")
+					require.Equal(t, "remote-docker-builder", req.AppRole)
+					return []flaps.App{{Name: "fly-builder-test", Organization: flaps.AppOrganizationInfo{Slug: "builder-org"}}}, nil
+				},
+			})
+			sentinel := errors.New("stopped at WireGuard agent organization lookup")
+			ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
+				GetOrganizationFunc: func(_ context.Context, slug string) (*uiex.Organization, error) {
+					if slug == "builder-org" {
+						return nil, sentinel
+					}
+					return &uiex.Organization{Slug: slug}, nil
+				},
+				CreateBuildFunc: func(context.Context, uiex.CreateBuildRequest) (*uiex.BuildResponse, error) {
+					return &uiex.BuildResponse{}, nil
+				},
+			})
+			err = DeployWithConfig(ctx, appConfig, 0, false)
+			switch {
+			case tc.infoErr != nil:
+				require.ErrorContains(t, err, tc.infoErr.Error())
+			case tc.direct:
+				require.ErrorContains(t, err, "reached direct BuildKit solve")
+			case tc.wantLookup:
+				require.ErrorContains(t, err, "failed wireguard connection: "+sentinel.Error())
+			default:
+				require.NotEmpty(t, tc.wantAdvice)
+				require.ErrorContains(t, err, tc.wantAdvice)
+			}
+		})
+	}
 }
 
 // copyFS writes the contents of a file system to a destination path on disk.

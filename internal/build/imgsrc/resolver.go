@@ -162,10 +162,11 @@ func (di *DeploymentImage) ToSpanAttributes() []attribute.KeyValue {
 
 type Resolver struct {
 	// appName is the name of the app that the resolver is going to build.
-	appName         string
-	apiClient       flyutil.Client
-	heartbeatFn     func(ctx context.Context, client *dockerclient.Client, req *http.Request) error
-	recreateBuilder bool
+	appName              string
+	apiClient            flyutil.Client
+	heartbeatFn          func(ctx context.Context, client *dockerclient.Client, req *http.Request) error
+	recreateBuilder      bool
+	connectOverWireguard bool
 	// provisioner is responsible for provisioning a builder machine remotely.
 	provisioner *Provisioner
 	// dockerFactory is a factory for creating docker clients.
@@ -288,7 +289,7 @@ func (r *Resolver) BuildImage(ctx context.Context, streams *iostreams.IOStreams,
 	}
 
 	if r.provisioner.UseBuildkit() {
-		strategies = append(strategies, NewBuildkitBuilder(flag.GetBuildkitAddr(ctx), r.provisioner))
+		strategies = append(strategies, NewBuildkitBuilder(flag.GetBuildkitAddr(ctx), r.provisioner, r.connectOverWireguard))
 	} else if r.dockerFactory.mode.UseNixpacks() {
 		flapsClient := flapsutil.ClientFromContext(ctx)
 		app, err := flapsClient.GetApp(ctx, opts.AppName)
@@ -897,10 +898,11 @@ func NewResolver(
 	opts ...func(resolver *Resolver),
 ) *Resolver {
 	resolver := &Resolver{
-		appName:         appName,
-		apiClient:       apiClient,
-		heartbeatFn:     heartbeat,
-		recreateBuilder: recreateBuilder,
+		appName:              appName,
+		apiClient:            apiClient,
+		heartbeatFn:          heartbeat,
+		recreateBuilder:      recreateBuilder,
+		connectOverWireguard: connectOverWireguard,
 	}
 
 	for _, opt := range opts {
