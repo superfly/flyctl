@@ -17,16 +17,16 @@ func New() (cmd *cobra.Command) {
 	const (
 		short = "Provision and manage extensions for Fly apps"
 		long  = `Provision and manage services from Fly.io extension partners, such as
-Tigris object storage, Sentry, Upstash Vector, Arcjet and Wafris, as well as
-Fly Kubernetes clusters. Many extensions can be attached to an app, which
-then gets the extension's credentials as secrets.
+Tigris object storage, Upstash Vector, Arcjet and Wafris, as well as Fly
+Kubernetes clusters. Many extensions can be attached to an app, which then
+gets the extension's credentials as secrets.
 
 Each extension has its own subcommand, such as ` + "`fly ext storage`" + ` or
-` + "`fly ext sentry`" + `. Most start with a create command.`
+` + "`fly ext vector`" + `. Most start with a create command.`
 	)
 
 	cmd = command.New("extensions", short, long, nil)
-	cmd.Aliases = []string{"extensions", "ext"}
+	cmd.Aliases = []string{"ext"}
 
 	cmd.Args = cobra.NoArgs
 

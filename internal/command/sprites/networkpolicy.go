@@ -30,8 +30,9 @@ they allow resolves and connects.
 A policy is a JSON object, {"rules": [...]}. Each rule is a domain rule
 ({"domain": "api.example.com", "action": "allow"}, optionally with "methods"
 and "paths"), a preset ({"include": "package-registries"}), or an address
-rule ({"address": "203.0.113.0/24", "protocol": "tcp", "port": 443,
-"action": "allow"}).
+rule ({"address": "db.example.com", "protocol": "tcp", "port": 5432,
+"action": "allow"}; public IPv4/CIDR ranges are also accepted, while private
+and reserved IPv4 ranges are rejected).
 `
 	)
 

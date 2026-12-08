@@ -72,7 +72,7 @@ func determineImage(ctx context.Context, app *flaps.App, appConfig *appconfig.Co
 		depotBool = false
 	case "auto":
 	default:
-		return nil, false, fmt.Errorf("invalid value for the 'depot' flag. must be 'true', 'false', or ''")
+		return nil, false, fmt.Errorf("invalid value for the 'depot' flag. must be 'auto', 'true', or 'false'")
 	}
 
 	switch flag.GetString(ctx, "builder-pool") {
@@ -84,7 +84,7 @@ func determineImage(ctx context.Context, app *flaps.App, appConfig *appconfig.Co
 	case "auto":
 		// nothing
 	default:
-		return nil, false, fmt.Errorf("invalid value for the 'builder-pool' flag. must be 'true', 'false', or ''")
+		return nil, false, fmt.Errorf("invalid value for the 'builder-pool' flag. must be 'auto', 'true', or 'false'")
 	}
 
 	tb := render.NewTextBlock(ctx, "Building image")
