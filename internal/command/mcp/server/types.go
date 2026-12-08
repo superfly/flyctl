@@ -31,4 +31,7 @@ type FlyArg struct {
 	Type        string // "string", "enum", "array", "number", "boolean"
 	Default     string
 	Enum        []string
+	// Deprecated arguments are accepted, so existing calls keep working, but
+	// they are left out of the tool's schema and not passed to the Builder.
+	Deprecated bool
 }

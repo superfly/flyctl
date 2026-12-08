@@ -238,6 +238,12 @@ func runServer(ctx context.Context) error {
 					return nil, fmt.Errorf("unknown argument %s", argName)
 				}
 
+				// Accept and drop deprecated arguments, so calls written
+				// before an argument was removed keep working.
+				if description.Deprecated {
+					continue
+				}
+
 				if description.Required && argValue == nil {
 					return nil, fmt.Errorf("argument %s is required", argName)
 				}
@@ -366,6 +372,10 @@ func runServer(ctx context.Context) error {
 		}
 
 		for argName, arg := range cmd.ToolArgs {
+			if arg.Deprecated {
+				continue
+			}
+
 			options := []mcpGo.PropertyOption{
 				mcpGo.Description(arg.Description),
 			}
