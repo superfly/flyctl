@@ -164,6 +164,16 @@ func TestLaunchCopyConfigKeepsSettings(t *testing.T) {
 primary_region = 'syd'
 kill_signal = 'SIGTERM'
 
+[build]
+  dockerfile = 'Dockerfile.old'
+  ignorefile = '.customignore'
+  build-target = 'runtime'
+  compression = 'gzip'
+  compression_level = 3
+
+  [build.args]
+    MODE = 'production'
+
 [env]
   LOG_LEVEL = 'debug'
 
@@ -175,8 +185,8 @@ kill_signal = 'SIGTERM'
   memory = '2gb'
 `
 	env := newManifestEnv()
-	files := map[string]string{"Dockerfile": "FROM nginx\n"}
-	res, err := env.buildManifestWithFlyToml(t, files, flyToml, "--copy-config", "--no-deploy")
+	files := map[string]string{"Dockerfile.new": "FROM nginx\n"}
+	res, err := env.buildManifestWithFlyToml(t, files, flyToml, "--copy-config", "--no-deploy", "--dockerfile", "Dockerfile.new")
 	require.NoError(t, err)
 
 	_, err = launchPlan(t, res)
@@ -189,6 +199,14 @@ kill_signal = 'SIGTERM'
 	assert.Equal(t, "from-toml", cfg.AppName)
 	assert.Equal(t, "syd", cfg.PrimaryRegion)
 	assert.Equal(t, "SIGTERM", *cfg.KillSignal)
+	require.NotNil(t, cfg.Build)
+	assert.Equal(t, "Dockerfile.new", cfg.Build.Dockerfile)
+	assert.Equal(t, ".customignore", cfg.Build.Ignorefile)
+	assert.Equal(t, "runtime", cfg.Build.DockerBuildTarget)
+	assert.Equal(t, "gzip", cfg.Build.Compression)
+	require.NotNil(t, cfg.Build.CompressionLevel)
+	assert.Equal(t, 3, *cfg.Build.CompressionLevel)
+	assert.Equal(t, map[string]string{"MODE": "production"}, cfg.Build.Args)
 	assert.Equal(t, "debug", cfg.Env["LOG_LEVEL"])
 	require.NotNil(t, cfg.HTTPService)
 	assert.Equal(t, 4000, cfg.HTTPService.InternalPort)
