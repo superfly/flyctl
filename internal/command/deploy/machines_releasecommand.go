@@ -318,7 +318,7 @@ func (md *machineDeployment) createReleaseCommandMachine(ctx context.Context) (f
 		}
 		if err != nil {
 			tracing.RecordError(ctx, span, err, "failed to create release command machine")
-			return nil, fmt.Errorf("error creating a release_command machine: %w", err)
+			return nil, fmt.Errorf("error creating a release_command machine: %w%s", err, releaseCommandMachineLimitHint(err, md.app.Name, md.groupsWithSpareMachines()))
 		}
 	}
 
@@ -334,6 +334,29 @@ func (md *machineDeployment) createReleaseCommandMachine(ctx context.Context) (f
 	}
 
 	return nil, nil
+}
+
+// groupsWithSpareMachines lists, sorted, the process groups that run more
+// than one Machine.
+func (md *machineDeployment) groupsWithSpareMachines() []string {
+	if md.machineSet == nil {
+		return nil
+	}
+
+	counts := map[string]int{}
+	for _, lm := range md.machineSet.GetMachines() {
+		counts[lm.Machine().ProcessGroup()]++
+	}
+
+	var groups []string
+	for group, count := range counts {
+		if count > 1 {
+			groups = append(groups, group)
+		}
+	}
+	slices.Sort(groups)
+
+	return groups
 }
 
 func (md *machineDeployment) findReleaseCommandMachine(ctx context.Context, attempt string) *fly.Machine {
