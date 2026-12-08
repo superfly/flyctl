@@ -387,3 +387,28 @@ func TestListenAddressDeadlineCancelsStalledRead(t *testing.T) {
 	require.Empty(t, stderr())
 	require.False(t, ok)
 }
+
+func TestWarnAboutIncorrectListenAddress_StalledReadAfterSnapshot(t *testing.T) {
+	previousTimeout := defaultListenAddressCheckTimeout
+	defaultListenAddressCheckTimeout = time.Second
+	t.Cleanup(func() { defaultListenAddressCheckTimeout = previousTimeout })
+
+	calls := 0
+	client := &mockFlapsClient{GetProcessesFunc: func(ctx context.Context, _, _ string) (fly.MachinePsResponse, error) {
+		calls++
+		if calls == 1 {
+			return processesWithoutListener(), nil
+		}
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}}
+	md, ios, stderr := newListenAddressDeployment(t, client)
+	lm := machine.NewLeasableMachine(client, ios, "test-app", &fly.Machine{ID: "m1"}, false)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	md.warnAboutIncorrectListenAddress(ctx, lm)
+
+	require.Equal(t, 2, calls)
+	require.Contains(t, stderr(), "not listening on the expected address")
+}
