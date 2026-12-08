@@ -10,6 +10,7 @@ import (
 
 	"github.com/docker/docker/api/types/system"
 	dockerclient "github.com/docker/docker/client"
+	"github.com/docker/docker/errdefs"
 	"github.com/docker/docker/pkg/jsonmessage"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
@@ -45,7 +46,20 @@ func isUnlazyApplier(err error) bool {
 		return false
 	}
 	status, ok := grpcerrors.AsGRPCStatus(err)
-	return ok && status.Message() == "unlazy requires an applier"
+	if !ok {
+		return false
+	}
+
+	switch status.Message() {
+	case "unlazy requires an applier", "failed to compute cache key: unlazy requires an applier":
+		return true
+	default:
+		return false
+	}
+}
+
+func builderImageNeedsReload(err error) bool {
+	return errdefs.IsNotFound(err) || strings.Contains(err.Error(), "layer does not exist")
 }
 
 func imageRefFromVertex(vertexName string) (string, bool) {
@@ -91,7 +105,7 @@ func repairBuilderImages(ctx context.Context, docker *dockerclient.Client, docke
 		seen[sourceRef] = true
 		if sourceRef != syntax || !hasSyntax {
 			_, inspectErr := docker.ImageInspect(ctx, sourceRef)
-			if inspectErr == nil || !strings.Contains(inspectErr.Error(), "layer does not exist") {
+			if inspectErr == nil || !builderImageNeedsReload(inspectErr) {
 				continue
 			}
 		}
