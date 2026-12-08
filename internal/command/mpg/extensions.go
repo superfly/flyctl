@@ -2,6 +2,7 @@ package mpg
 
 import (
 	"context"
+	"errors"
 
 	"github.com/spf13/cobra"
 	"github.com/superfly/flyctl/internal/command"
@@ -36,13 +37,14 @@ func newExtensionsList() *cobra.Command {
 		long = `List the Postgres extensions available in a Managed Postgres database,
 showing which are installed and, for those, their version and schema.
 
+Pass the cluster ID as an argument or with --cluster.
 With no cluster ID, you pick an organization (unless FLY_ORG is set) and a
 cluster from lists in a terminal; without a terminal, the cluster ID is
 required. With no --database, the cluster's only database is used; if there
 are several, you pick one in a terminal, and without a terminal --database
 is required.`
 		short = "List Postgres extensions in a Managed Postgres database"
-		usage = "list <CLUSTER_ID>"
+		usage = "list [CLUSTER_ID]"
 	)
 
 	cmd := command.New(usage, short, long, runExtensionsList,
@@ -50,12 +52,13 @@ is required.`
 		requireMacaroonToken,
 	)
 	cmd.Example = `  fly mpg databases extensions list <CLUSTER_ID>
-  fly mpg databases extensions list <CLUSTER_ID> --database app --json`
+  fly mpg databases extensions list --cluster <CLUSTER_ID> --database app --json`
 
 	cmd.Args = cobra.MaximumNArgs(1)
 	cmd.Aliases = []string{"ls"}
 
 	flag.Add(cmd,
+		flag.String{Name: "cluster", Shorthand: "c", Description: "Target cluster ID"},
 		flag.String{
 			Name:        "database",
 			Shorthand:   "d",
@@ -69,6 +72,12 @@ is required.`
 
 func runExtensionsList(ctx context.Context) error {
 	clusterID := flag.FirstArg(ctx)
+	if id := flag.GetString(ctx, "cluster"); id != "" {
+		if clusterID != "" && clusterID != id {
+			return errors.New("positional cluster ID and --cluster must match")
+		}
+		clusterID = id
+	}
 	cluster, _, err := ClusterFromArgOrSelect(ctx, clusterID, "")
 	if err != nil {
 		return err
