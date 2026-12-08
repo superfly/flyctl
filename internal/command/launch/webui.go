@@ -16,10 +16,13 @@ import (
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/helpers"
 	"github.com/superfly/flyctl/internal/command/launch/plan"
+	"github.com/superfly/flyctl/internal/command/mpg"
 	"github.com/superfly/flyctl/internal/logger"
 	"github.com/superfly/flyctl/internal/mpgutil"
+	"github.com/superfly/flyctl/internal/requestauth"
 	state2 "github.com/superfly/flyctl/internal/state"
 	"github.com/superfly/flyctl/internal/tracing"
+	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -106,7 +109,8 @@ func (state *launchState) EditInWebUi(ctx context.Context) error {
 				region = r
 			}
 
-			if _, err := state.orgCompact(ctx); err != nil {
+			org, err := state.orgCompact(ctx)
+			if err != nil {
 				return fmt.Errorf("failed to get organization: %w", err)
 			}
 
@@ -122,12 +126,18 @@ func (state *launchState) EditInWebUi(ctx context.Context) error {
 				return fmt.Errorf("region %s is not available for Managed Postgres. Available regions: %v", region, availableCodes)
 			}
 
+			formPlan, _ := mpgData["plan"].(string)
+			planType, err := webUIManagedPostgresPlan(ctx, org, oldPlan, state.Plan.OrgSlug, formPlan)
+			if err != nil {
+				return err
+			}
+
 			state.Plan.Postgres = plan.PostgresPlan{
 				ManagedPostgres: &plan.ManagedPostgresPlan{
 					DbName:   state.Plan.AppName + "-db",
 					Region:   region,
-					Plan:     "basic", // Default plan
-					DiskSize: 10,      // Default disk size
+					Plan:     planType,
+					DiskSize: 10, // Default disk size
 				},
 			}
 
@@ -137,9 +147,6 @@ func (state *launchState) EditInWebUi(ctx context.Context) error {
 				state.Plan.Postgres.ManagedPostgres.DbName = dbName
 			} else if dbName, ok := mpgData["name"].(string); ok && dbName != "" {
 				state.Plan.Postgres.ManagedPostgres.DbName = dbName
-			}
-			if plan, ok := mpgData["plan"].(string); ok && plan != "" {
-				state.Plan.Postgres.ManagedPostgres.Plan = plan
 			}
 			if disk, ok := mpgData["disk"].(float64); ok {
 				state.Plan.Postgres.ManagedPostgres.DiskSize = int(disk)
@@ -151,6 +158,32 @@ func (state *launchState) EditInWebUi(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// webUIManagedPostgresPlan picks the Managed Postgres plan for a launch edited
+// in the web UI. It uses the plan from the form if there is one. Otherwise it
+// keeps the plan launch already picked, if the organization didn't change, or
+// picks the default for the organization, as fly mpg create does: Free
+// organizations can't use Basic.
+func webUIManagedPostgresPlan(ctx context.Context, org *uiex.Organization, oldPlan *plan.LaunchPlan, orgSlug, formPlan string) (string, error) {
+	if formPlan != "" {
+		return formPlan, nil
+	}
+	if oldPlan != nil && oldPlan.OrgSlug == orgSlug && oldPlan.Postgres.ManagedPostgres != nil && oldPlan.Postgres.ManagedPostgres.Plan != "" {
+		return oldPlan.Postgres.ManagedPostgres.Plan, nil
+	}
+
+	planType, err := mpg.DefaultPlanForOrg(requestauth.WithOrganizations(ctx, org.InternalNumericID), org.RawSlug)
+	if planType == "" {
+		return "", fmt.Errorf("failed to choose a Managed Postgres plan: %w", err)
+	}
+	if err != nil {
+		if io := iostreams.FromContext(ctx); io != nil {
+			fmt.Fprintf(io.ErrOut, "Warning: %v. Defaulting to the %s Managed Postgres plan.\n", err, mpg.MPGPlans[planType].Name)
+		}
+	}
+
+	return planType, nil
 }
 
 // TODO: I'd like to just fix the round-trip issue here, instead of this bandage.
