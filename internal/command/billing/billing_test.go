@@ -317,7 +317,7 @@ func TestOverviewNamesWhatItCouldntGet(t *testing.T) {
 	h := harness{orgs: []orgState{{Status: "CURRENT"}}}
 	summary := testSummary()
 	summary.Credits, summary.Period, summary.SpendAlert = nil, nil, nil
-	summary.Unavailable = []string{"credits", "period", "spend_alert"}
+	summary.Unavailable = []string{"credits", "period", "spend_alert", "spend_limit"}
 	h.uiex.GetBillingSummaryFunc = func(context.Context, string) (*uiex.BillingSummary, error) { return summary, nil }
 
 	r := h.run(t, runOverview, "", "--org", "acme")
@@ -326,6 +326,7 @@ func TestOverviewNamesWhatItCouldntGet(t *testing.T) {
 	assert.NotContains(t, r.stdout, "Starter Credit")
 	assert.Contains(t, r.stdout, "This month:        Not available right now\n")
 	assert.Contains(t, r.stdout, "Spend alert:       Not available right now\n")
+	assert.Contains(t, r.stdout, "Spend limit:       Not available right now\n")
 
 	r = h.run(t, runOverview, "", "--org", "acme", "--json")
 	require.NoError(t, r.err)

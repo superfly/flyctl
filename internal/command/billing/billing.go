@@ -178,6 +178,8 @@ func printOverview(w io.Writer, org *organization, summary *uiex.BillingSummary)
 		}
 		if summary.SpendLimit != nil {
 			line("Spend limit", money(summary.SpendLimit.AmountCents))
+		} else if strings.Contains(unavailable, "spend_limit") {
+			line("Spend limit", "Not available right now")
 		}
 	}
 
