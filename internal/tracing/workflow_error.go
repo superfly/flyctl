@@ -79,6 +79,8 @@ const (
 	WorkflowErrorSSHShellStart
 	WorkflowErrorSSHExecStart
 	WorkflowErrorSSHAppNotFound
+	WorkflowErrorProxyTargetDNS
+	WorkflowErrorProxyListenerSetup
 )
 
 func (code WorkflowErrorCode) String() string {
@@ -136,6 +138,8 @@ func (code WorkflowErrorCode) String() string {
 		"ssh_shell_start_failed",
 		"ssh_exec_start_failed",
 		"ssh_app_not_found",
+		"proxy_target_dns_lookup_failed",
+		"proxy_listener_setup_failed",
 	}
 	if code < 0 || int(code) >= len(names) {
 		return names[WorkflowErrorUnknown]
