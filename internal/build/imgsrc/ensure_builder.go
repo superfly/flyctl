@@ -155,7 +155,13 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, recreate
 
 		if builderApp != nil && builderApp.Status == "pending" && builderApp.MachineCount == 0 && builderApp.VolumeCount == 0 &&
 			(validateBuilderErr == NoBuilderVolume || validateBuilderErr == InvalidMachineCount) {
-			return nil, nil, fmt.Errorf("builder app %s is pending: %w", builderApp.Name, err)
+			builderMachine, err = p.waitForPendingBuilder(ctx, builderApp, err)
+			if err == nil {
+				return builderMachine, builderApp, nil
+			}
+			if !errors.As(err, &validateBuilderErr) {
+				return nil, nil, err
+			}
 		}
 
 		if validateBuilderErr == BuilderMachineNotStarted {
@@ -257,6 +263,31 @@ const (
 
 	buildkitGRPCPort = 1234
 )
+
+const pendingBuilderWait = 10 * time.Second
+
+func (p *Provisioner) waitForPendingBuilder(ctx context.Context, app *flaps.App, initialErr error) (*fly.Machine, error) {
+	ticker := time.NewTicker(time.Second)
+	timeout := time.NewTimer(pendingBuilderWait)
+	defer ticker.Stop()
+	defer timeout.Stop()
+
+	lastErr := initialErr
+	for {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-timeout.C:
+			return nil, lastErr
+		case <-ticker.C:
+			machine, err := p.validateBuilder(ctx, app)
+			if !errors.Is(err, NoBuilderVolume) && !errors.Is(err, InvalidMachineCount) {
+				return machine, err
+			}
+			lastErr = err
+		}
+	}
+}
 
 // validateBuilder returns a machine if it is available for building images.
 func (p *Provisioner) validateBuilder(ctx context.Context, app *flaps.App) (*fly.Machine, error) {

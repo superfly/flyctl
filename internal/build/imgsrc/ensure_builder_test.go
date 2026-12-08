@@ -88,25 +88,75 @@ func TestEnsureBuilderReplacesAbandonedPendingApp(t *testing.T) {
 }
 
 func TestEnsureBuilderPreservesPendingApp(t *testing.T) {
-	for _, status := range []int{0, 403, 503} {
+	for _, status := range []int{403, 503} {
 		t.Run(fmt.Sprint(status), func(t *testing.T) {
 			client := NewMockFlapsClient(gomock.NewController(t))
 			ctx := flapsutil.NewContextWithClient(testingContext(t), client)
 			app := flaps.App{Name: "fly-builder-pending", Status: "pending"}
 			client.EXPECT().ListApps(gomock.Any(), gomock.Any()).Return([]flaps.App{app}, nil)
-			var want error
-			if status == 0 {
-				client.EXPECT().GetApp(gomock.Any(), app.Name).Return(&app, nil)
-				client.EXPECT().GetVolumes(gomock.Any(), app.Name).Return(nil, nil)
-				want = NoBuilderVolume
-			} else {
-				want = &flaps.FlapsError{ResponseStatusCode: status, OriginalError: errors.New("Could not find App")}
-				client.EXPECT().GetApp(gomock.Any(), app.Name).Return(nil, want)
-			}
+			want := &flaps.FlapsError{ResponseStatusCode: status, OriginalError: errors.New("Could not find App")}
+			client.EXPECT().GetApp(gomock.Any(), app.Name).Return(nil, want)
 			_, _, err := (&Provisioner{useVolume: true}).EnsureBuilder(ctx, "ord", false)
 			require.ErrorIs(t, err, want)
 		})
 	}
+}
+
+func TestEnsureBuilderWaitsForPendingApp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := NewMockFlapsClient(gomock.NewController(t))
+		ctx := flapsutil.NewContextWithClient(testingContext(t), client)
+		app := flaps.App{Name: "fly-builder-pending", Status: "pending"}
+		client.EXPECT().ListApps(gomock.Any(), gomock.Any()).Return([]flaps.App{app}, nil)
+		client.EXPECT().GetApp(gomock.Any(), app.Name).Return(&app, nil)
+		volumeChecks := 0
+		client.EXPECT().GetVolumes(gomock.Any(), app.Name).DoAndReturn(func(context.Context, string) ([]fly.Volume, error) {
+			volumeChecks++
+			if volumeChecks < 3 {
+				return nil, nil
+			}
+
+			return []fly.Volume{{ID: "vol"}}, nil
+		}).AnyTimes()
+		client.EXPECT().List(gomock.Any(), app.Name, "").Return([]*fly.Machine{{ID: "machine", State: "started"}}, nil)
+
+		machine, builderApp, err := (&Provisioner{useVolume: true}).EnsureBuilder(ctx, "ord", false)
+		require.NoError(t, err)
+		require.Equal(t, "machine", machine.ID)
+		require.Equal(t, app.Name, builderApp.Name)
+	})
+}
+
+func TestEnsureBuilderReplacesEmptyAbandonedApp(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := NewMockFlapsClient(gomock.NewController(t))
+		ctx := flapsutil.NewContextWithClient(testingContext(t), client)
+		app := flaps.App{Name: "fly-builder-abandoned", Status: "pending"}
+		client.EXPECT().ListApps(gomock.Any(), gomock.Any()).Return([]flaps.App{app}, nil)
+		client.EXPECT().GetApp(gomock.Any(), app.Name).Return(&app, nil)
+		client.EXPECT().GetVolumes(gomock.Any(), app.Name).Return(nil, nil).AnyTimes()
+		deleted := errors.New("reached DeleteApp")
+		client.EXPECT().DeleteApp(gomock.Any(), app.Name).Return(deleted)
+
+		_, _, err := (&Provisioner{useVolume: true}).EnsureBuilder(ctx, "ord", false)
+		require.ErrorIs(t, err, deleted)
+	})
+}
+
+func TestEnsureBuilderPendingWaitHonorsCancellation(t *testing.T) {
+	client := NewMockFlapsClient(gomock.NewController(t))
+	ctx, cancel := context.WithCancel(flapsutil.NewContextWithClient(testingContext(t), client))
+	app := flaps.App{Name: "fly-builder-pending", Status: "pending"}
+	client.EXPECT().ListApps(gomock.Any(), gomock.Any()).Return([]flaps.App{app}, nil)
+	client.EXPECT().GetApp(gomock.Any(), app.Name).Return(&app, nil)
+	client.EXPECT().GetVolumes(gomock.Any(), app.Name).DoAndReturn(func(context.Context, string) ([]fly.Volume, error) {
+		cancel()
+
+		return nil, nil
+	})
+
+	_, _, err := (&Provisioner{useVolume: true}).EnsureBuilder(ctx, "ord", false)
+	require.ErrorIs(t, err, context.Canceled)
 }
 
 func TestValidateBuilder(t *testing.T) {
