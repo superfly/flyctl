@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	genq "github.com/Khan/genqlient/graphql"
 
@@ -502,6 +503,7 @@ func TestAttachExistingManagedPostgres(t *testing.T) {
 
 		ios, _, _, _ := iostreams.Test()
 		ctx := iostreams.NewContext(context.Background(), ios)
+		ctx = mpgv2.WithWakeWait(ctx, mpgv2.WakeWait{Timeout: 20 * time.Millisecond, Interval: time.Millisecond})
 		ctx = state.WithConfigDirectory(ctx, dir)
 		ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
 		ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
@@ -580,6 +582,82 @@ func TestAttachExistingManagedPostgres(t *testing.T) {
 		secrets, err := attach(t, flapsClient, v1, v2)
 
 		assert.ErrorContains(t, err, "connection URI is empty")
+		assert.Nil(t, secrets)
+	})
+
+	t.Run("v2 cluster waking from a pause", func(t *testing.T) {
+		flapsClient, v1, v2 := v2Cluster("postgresql://fly-user:secret@direct.cluster-id.flympg.net/fly-db", "")
+		awake := v2.GetClusterByIdFunc
+		calls := 0
+		v2.GetClusterByIdFunc = func(ctx context.Context, id string) (mpgv2.GetClusterResponse, error) {
+			calls++
+			if calls == 1 {
+				return mpgv2.GetClusterResponse{
+					Credentials: mpgv2.GetClusterCredentialsResponse{Status: mpgv2.CredentialsStatusWaking},
+				}, nil
+			}
+
+			return awake(ctx, id)
+		}
+		secrets, err := attach(t, flapsClient, v1, v2)
+
+		require.NoError(t, err)
+		require.Contains(t, secrets, "DATABASE_URL")
+		assert.Equal(t, 2, calls)
+	})
+
+	// The wait for a waking cluster is its own retry, so the lookup isn't repeated.
+	t.Run("v2 cluster that stays paused", func(t *testing.T) {
+		flapsClient, v1, v2 := v2Cluster("", "")
+		calls := 0
+		v2.GetClusterByIdFunc = func(context.Context, string) (mpgv2.GetClusterResponse, error) {
+			calls++
+
+			return mpgv2.GetClusterResponse{
+				Credentials: mpgv2.GetClusterCredentialsResponse{Status: mpgv2.CredentialsStatusPaused},
+			}, nil
+		}
+		secrets, err := attach(t, flapsClient, v1, v2)
+
+		assert.ErrorIs(t, err, mpgv2.ErrClusterPaused)
+		assert.NotContains(t, err.Error(), "All attempts fail")
+		assert.Equal(t, 1, calls)
+		assert.Nil(t, secrets)
+	})
+
+	t.Run("v2 cluster still waking after the wait", func(t *testing.T) {
+		flapsClient, v1, v2 := v2Cluster("", "")
+		v2.GetClusterByIdFunc = func(context.Context, string) (mpgv2.GetClusterResponse, error) {
+			return mpgv2.GetClusterResponse{
+				Credentials: mpgv2.GetClusterCredentialsResponse{Status: mpgv2.CredentialsStatusWaking},
+			}, nil
+		}
+		secrets, err := attach(t, flapsClient, v1, v2)
+
+		assert.ErrorIs(t, err, mpgv2.ErrClusterWaking)
+		assert.NotContains(t, err.Error(), "All attempts fail")
+		assert.Nil(t, secrets)
+	})
+
+	// The lookup that finds the cluster names its organization, so a cluster
+	// of another one is refused before its credentials are read.
+	t.Run("v2 cluster of another organization", func(t *testing.T) {
+		flapsClient, v1, v2 := v2Cluster("postgresql://fly-user:secret@direct.cluster-id.flympg.net/fly-db", "")
+		flapsClient.GetManagedPostgresClusterFunc = func(_ context.Context, id string) (flaps.ManagedPostgresCluster, error) {
+			return flaps.ManagedPostgresCluster{ID: id, Organization: flaps.ManagedPostgresOrganization{Slug: "other-org"}}, nil
+		}
+		calls := 0
+		awake := v2.GetClusterByIdFunc
+		v2.GetClusterByIdFunc = func(ctx context.Context, id string) (mpgv2.GetClusterResponse, error) {
+			calls++
+
+			return awake(ctx, id)
+		}
+		secrets, err := attach(t, flapsClient, v1, v2)
+
+		assert.ErrorContains(t, err, "They must be in the same organization")
+		assert.NotContains(t, err.Error(), "failed retrieving cluster")
+		assert.Equal(t, 0, calls)
 		assert.Nil(t, secrets)
 	})
 
