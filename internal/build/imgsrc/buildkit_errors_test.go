@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	gatewaypb "github.com/moby/buildkit/frontend/gateway/pb"
@@ -56,4 +57,28 @@ func TestIsBuilderHTTPSUnsupported(t *testing.T) {
 	assert.True(t, IsBuilderHTTPSUnsupported(fmt.Errorf("error building: %w", refused)))
 	assert.False(t, IsBuilderHTTPSUnsupported(errors.New("error reading from server: EOF")))
 	assert.False(t, IsBuilderHTTPSUnsupported(nil))
+}
+
+func TestWithBuilderCacheRecoveryAdvice(t *testing.T) {
+	const advice = "The remote builder cache is damaged. Recreating the shared builder discards its cache and can interrupt other builds. Wait for other builds to finish, then rerun: fly deploy --recreate-builder"
+
+	for _, tc := range []struct {
+		name          string
+		err           error
+		remoteBuilder bool
+		wantAdvice    bool
+	}{
+		{"bare BuildKit status", fromBuilder(errors.New("unlazy requires an applier")), true, true},
+		{"cache-key BuildKit status", fromBuilder(errors.New("failed to compute cache key: unlazy requires an applier")), true, true},
+		{"local builder", status.Error(codes.Unknown, "unlazy requires an applier"), false, false},
+		{"quoted Dockerfile text", status.Error(codes.InvalidArgument, `invalid instruction "unlazy requires an applier"`), true, false},
+		{"plain error", errors.New("unlazy requires an applier"), true, false},
+		{"RUN step exits non-zero", &gatewaypb.ExitError{ExitCode: 1}, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := withBuilderCacheRecoveryAdvice(tc.err, tc.remoteBuilder)
+			assert.Equal(t, tc.wantAdvice, strings.Contains(got.Error(), advice))
+			assert.ErrorIs(t, got, tc.err)
+		})
+	}
 }

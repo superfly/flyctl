@@ -17,6 +17,7 @@ import (
 	gatewaypb "github.com/moby/buildkit/frontend/gateway/pb"
 	"github.com/moby/buildkit/session"
 	"github.com/moby/buildkit/session/auth"
+	"github.com/moby/buildkit/util/grpcerrors"
 	"github.com/moby/buildkit/util/progress/progressui"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -121,6 +122,24 @@ func IsBuilderHTTPSUnsupported(err error) bool {
 func IsBuildFailure(err error) bool {
 	var exitErr *gatewaypb.ExitError
 	return errors.As(err, &exitErr) && exitErr.ExitCode != gatewaypb.UnknownExitStatus
+}
+
+func withBuilderCacheRecoveryAdvice(err error, remoteBuilder bool) error {
+	if err == nil || !remoteBuilder || IsBuildFailure(err) {
+		return err
+	}
+
+	st, ok := grpcerrors.AsGRPCStatus(err)
+	if !ok {
+		return err
+	}
+
+	switch st.Message() {
+	case "unlazy requires an applier", "failed to compute cache key: unlazy requires an applier":
+		return fmt.Errorf("%w\nThe remote builder cache is damaged. Recreating the shared builder discards its cache and can interrupt other builds. Wait for other builds to finish, then rerun: fly deploy --recreate-builder", err)
+	default:
+		return err
+	}
 }
 
 // Keep recovery advice at the failed upgrade: classic Docker and buildpacks
