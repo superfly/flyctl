@@ -57,7 +57,7 @@ can't destroy, which leaves the remaining ones in place.`
 		flag.String{
 			Name:        "image",
 			Shorthand:   "i",
-			Description: "remove all machines with the specified image hash",
+			Description: "Remove all machines matching this image reference exactly as shown in 'fly machine list' (including any '(vN)' version suffix)",
 		},
 		flag.Yes(),
 	)
