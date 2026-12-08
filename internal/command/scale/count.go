@@ -48,8 +48,8 @@ For pricing, see https://docs.fly.io/about/pricing`
 		flag.ProcessGroup("The process group to scale"),
 		flag.Int{Name: "max-per-region", Description: "Max number of VMs per region", Default: -1},
 		flag.String{Name: "region", Shorthand: "r", Description: "Comma separated list of regions to act on. Defaults to all regions where the group has machines", CompletionFn: completion.CompleteRegions},
-		flag.Bool{Name: "with-new-volumes", Description: "New machines each get a new volumes even if there are unattached volumes available"},
-		flag.String{Name: "from-snapshot", Description: "New volumes are restored from snapshot, use 'last' for most recent snapshot. The default is an empty volume"},
+		flag.Bool{Name: "with-new-volumes", Description: "New machines each get a new volume even if there are unattached volumes available"},
+		flag.String{Name: "from-snapshot", Description: "Restore new volumes from a snapshot ID (e.g. vs_..., see 'fly volumes snapshots list'). The default is an empty volume"},
 		flag.VMSizeFlags,
 		flag.Env(),
 	)

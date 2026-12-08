@@ -132,7 +132,7 @@ See available extensions with ` + "`fly mpg databases extensions list`" + `.`
 		},
 		flag.String{
 			Name:        "schema",
-			Description: "Schema in which to create the extension (default: public)",
+			Description: "Schema in which to create the extension (defaults to the extension's default schema on v2, or public on v1)",
 		},
 		flag.Bool{
 			Name:        "create-schema",
