@@ -38,6 +38,7 @@ import (
 	"github.com/superfly/flyctl/terminal"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/net/http/httpproxy"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -137,7 +138,7 @@ func (md *machineDeployment) DeployMachinesApp(ctx context.Context) error {
 
 	// no need to run dns checks if the deployment failed
 	if !md.skipDNSChecks && err == nil {
-		if err := md.checkDNS(finalizationCtx); err != nil {
+		if err := md.checkDNS(finalizationCtx, "8.8.8.8:53"); err != nil {
 			tracing.RecordError(finalizationCtx, finalizationSpan, err, "DNS checks failed")
 			terminal.Warnf("DNS checks failed: %v\n", err)
 		}
@@ -1695,12 +1696,19 @@ func (md *machineDeployment) doSmokeChecks(ctx context.Context, lm machine.Leasa
 	return smokeErr
 }
 
-func (md *machineDeployment) checkDNS(ctx context.Context) error {
+func (md *machineDeployment) checkDNS(ctx context.Context, resolver string) error {
 	ctx, span := tracing.GetTracer().Start(ctx, "check_dns")
 	defer span.End()
 	ctx, cancel := context.WithTimeoutCause(ctx, time.Second*70, fmt.Errorf("checking deployment DNS: %w", context.DeadlineExceeded))
 	defer cancel()
 
+	appURL := md.appConfig.URL()
+	if appURL == nil {
+		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	flapsClient := flapsutil.ClientFromContext(ctx)
 	ipRes, err := flapsClient.GetIPAssignments(requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID)), md.app.Name)
 	if err != nil {
@@ -1710,7 +1718,7 @@ func (md *machineDeployment) checkDNS(ctx context.Context) error {
 	}
 	ipAddrs := ipRes.IPs
 
-	if appURL := md.appConfig.URL(); appURL != nil && len(ipAddrs) > 0 {
+	if len(ipAddrs) > 0 {
 		iostreams := iostreams.FromContext(ctx)
 		fmt.Fprintf(iostreams.ErrOut, "Checking DNS configuration for %s\n", md.colorize.Bold(appURL.Hostname()))
 
@@ -1727,6 +1735,11 @@ func (md *machineDeployment) checkDNS(ctx context.Context) error {
 		b.InitialInterval = 1 * time.Second
 		b.MaxInterval = 5 * time.Second
 
+		// NO_PROXY describes HTTP destinations. It says nothing about whether
+		// this host can send UDP to the public resolver.
+		proxies := httpproxy.FromEnvironment()
+		probe := proxies.HTTPProxy != "" || proxies.HTTPSProxy != ""
+		skipped := false
 		_, err = backoff.Retry(ctx, func() (any, error) {
 			m := new(dns.Msg)
 
@@ -1749,7 +1762,21 @@ func (md *machineDeployment) checkDNS(ctx context.Context) error {
 
 			m.SetQuestion(fqdn, dns.TypeA)
 			span.SetAttributes(attribute.String("v4_question", m.String()))
-			answerv4, _, err := c.Exchange(m, "8.8.8.8:53")
+			queryCtx := ctx
+			if probe {
+				var cancelProbe context.CancelFunc
+				queryCtx, cancelProbe = context.WithTimeout(ctx, 2*time.Second)
+				defer cancelProbe()
+			}
+			answerv4, _, err := c.ExchangeContext(queryCtx, m, resolver)
+			if probe && err != nil && ctx.Err() == nil {
+				var networkError *net.OpError
+				if errors.As(err, &networkError) || errors.Is(err, context.DeadlineExceeded) {
+					skipped = true
+					return nil, nil
+				}
+			}
+			probe = false
 			if err != nil {
 				tracing.RecordError(ctx, span, err, "failed to exchange v4")
 
@@ -1763,7 +1790,7 @@ func (md *machineDeployment) checkDNS(ctx context.Context) error {
 
 			m.SetQuestion(fqdn, dns.TypeAAAA)
 			span.SetAttributes(attribute.String("v6_question", m.String()))
-			answerv6, _, err := c.Exchange(m, "8.8.8.8:53")
+			answerv6, _, err := c.ExchangeContext(ctx, m, resolver)
 			if err != nil {
 				tracing.RecordError(ctx, span, err, "failed to exchange v4")
 
@@ -1778,7 +1805,9 @@ func (md *machineDeployment) checkDNS(ctx context.Context) error {
 			return nil, nil
 		}, backoff.WithBackOff(b), backoff.WithMaxElapsedTime(60*time.Second))
 
-		if err != nil {
+		if skipped {
+			fmt.Fprintln(iostreams.ErrOut, "Skipping DNS verification because the public resolver could not be reached directly.")
+		} else if err != nil {
 			fmt.Fprintf(iostreams.ErrOut, "%s DNS verification failed: %v\n", md.colorize.Yellow("WARNING:"), err)
 			fmt.Fprintf(iostreams.ErrOut, "Your app is deployed but DNS may take a few minutes to propagate globally\n")
 		} else {
