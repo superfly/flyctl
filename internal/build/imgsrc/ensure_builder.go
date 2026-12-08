@@ -124,6 +124,7 @@ func (p *Provisioner) findRemoteBuilder(ctx context.Context) (*flaps.App, string
 	if missing != nil {
 		var replacement *flaps.App
 		var readyReplacement *flaps.App
+		var availableName string
 		for i := range replacementNameCandidates {
 			replacementName := replacementBuilderName(missing.Name, i)
 			candidate, err := flapsClient.GetApp(ctx, replacementName)
@@ -137,24 +138,29 @@ func (p *Provisioner) findRemoteBuilder(ctx context.Context) (*flaps.App, string
 
 				continue
 			}
-			if !errors.Is(err, flaps.ErrFlapsNotFound) {
+			if errors.Is(err, flaps.ErrFlapsNotFound) {
+				if availableName == "" {
+					availableName = replacementName
+				}
+
+				continue
+			}
+			var flapsErr *flaps.FlapsError
+			if errors.As(err, &flapsErr) && flapsErr.ResponseStatusCode == http.StatusForbidden {
+				continue
+			}
+			if err != nil {
 				return nil, "", false, err
 			}
-
-			if readyReplacement != nil {
-				return readyReplacement, replacementName, true, nil
-			}
-			if replacement != nil {
-				return replacement, replacementName, true, nil
-			}
-
-			return nil, replacementName, true, nil
 		}
 		if readyReplacement != nil {
-			return readyReplacement, "", true, nil
+			return readyReplacement, availableName, true, nil
 		}
 		if replacement != nil {
-			return replacement, "", true, nil
+			return replacement, availableName, true, nil
+		}
+		if availableName != "" {
+			return nil, availableName, true, nil
 		}
 
 		return nil, "", false, fmt.Errorf("could not find an available replacement name for builder %s", missing.Name)
@@ -215,8 +221,7 @@ func (p *Provisioner) ensureDiscoveredBuilder(
 			return nil, nil, err
 		}
 
-		waitForProvisioning := builderApp != nil && (isReplacement ||
-			(builderApp.Status == "pending" && builderApp.MachineCount == 0 && builderApp.VolumeCount == 0))
+		waitForProvisioning := builderApp != nil && (isReplacement || builderApp.Status == "pending")
 		if waitForProvisioning &&
 			(validateBuilderErr == NoBuilderVolume || validateBuilderErr == InvalidMachineCount) {
 			builderMachine, err = p.waitForPendingBuilder(ctx, builderApp, err)
@@ -226,6 +231,11 @@ func (p *Provisioner) ensureDiscoveredBuilder(
 			if !errors.As(err, &validateBuilderErr) {
 				return nil, nil, err
 			}
+
+			return nil, nil, fmt.Errorf(
+				"builder app %s is still provisioning: %w; retry, or use --recreate-builder if creation was abandoned",
+				builderApp.Name, validateBuilderErr,
+			)
 		}
 
 		if validateBuilderErr == BuilderMachineNotStarted {
@@ -243,14 +253,7 @@ func (p *Provisioner) ensureDiscoveredBuilder(
 			}
 		}
 
-		preserveReplacement := isReplacement &&
-			(validateBuilderErr == NoBuilderVolume || validateBuilderErr == InvalidMachineCount)
-		if preserveReplacement {
-			if builderName == "" {
-				return nil, nil, fmt.Errorf("replacement builder %s is still provisioning: %w", builderApp.Name, validateBuilderErr)
-			}
-			span.AddEvent(fmt.Sprintf("leaving incomplete replacement %s and trying %s", builderApp.Name, builderName))
-		} else if validateBuilderErr != NoBuilderApp {
+		if validateBuilderErr != NoBuilderApp {
 			span.AddEvent(fmt.Sprintf("deleting existing invalid builder due to %s", validateBuilderErr))
 			flapsClient := flapsutil.ClientFromContext(ctx)
 			err := flapsClient.DeleteApp(ctx, builderApp.Name)
@@ -543,8 +546,10 @@ func (p *Provisioner) createBuilder(ctx context.Context, region, builderName str
 	defer func() {
 		if retErr != nil {
 			span.AddEvent("cleaning up new builder app due to error")
-			flapsClient.DeleteApp(ctx, builderName)
-			_ = appsecrets.DeleteMinvers(ctx, builderName)
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+			defer cancel()
+			_ = flapsClient.DeleteApp(cleanupCtx, builderName)
+			_ = appsecrets.DeleteMinvers(cleanupCtx, builderName)
 		}
 	}()
 
@@ -668,7 +673,9 @@ func (p *Provisioner) createBuilder(ctx context.Context, region, builderName str
 		defer func() {
 			if retErr != nil {
 				span.AddEvent("cleaning up new volume due to error")
-				flapsClient.DeleteVolume(ctx, builderName, volume.ID)
+				cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+				defer cancel()
+				_, _ = flapsClient.DeleteVolume(cleanupCtx, builderName, volume.ID)
 			}
 		}()
 
