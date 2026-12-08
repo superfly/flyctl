@@ -1,0 +1,181 @@
+package sprites
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strconv"
+	"strings"
+
+	"github.com/dustin/go-humanize"
+	"github.com/spf13/cobra"
+	sprites "github.com/superfly/sprites-go"
+
+	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/iostreams"
+)
+
+func newLimit() *cobra.Command {
+	const (
+		short = "Show a sprite's monthly spend limit"
+
+		long = `Show a sprite's monthly spend limit and this month's estimated spend. When the
+spend reaches the limit, the sprite stops, and start, wake, exec and fork are
+refused until an org admin raises the limit above the spend or removes it, or
+the UTC month ends. Amounts are at the public list price, before credits.
+Sprites 2 only. Only org admins can set or remove a limit.
+`
+	)
+
+	cmd := newCommand("limit [flags] [sprite-name]", short, long, runLimit)
+	setSpriteArgs(cmd, spriteArgsName)
+	cmd.Args = cobra.MaximumNArgs(1)
+	cmd.Example = `  fly sprites limit my-sprite
+  fly sprites limit set my-sprite 50
+  fly sprites limit remove my-sprite`
+	flag.Add(cmd, flag.JSONOutput())
+
+	set := newCommand("set [flags] [sprite-name] <usd>", "Set a sprite's monthly spend limit",
+		"Set the spend limit to a whole number of dollars, from 1 to 1,000,000. The sprite\nstops while this month's spend, before credits, is at or above it. Org admins only.\n",
+		runLimitSet)
+	setSpriteArgs(set, spriteArgsBeforeLast)
+	set.Args = cobra.RangeArgs(1, 2)
+	flag.Add(set, flag.JSONOutput())
+
+	remove := newCommand("remove [flags] [sprite-name]", "Remove a sprite's spend limit",
+		"Remove the spend limit. If the limit stopped the sprite, it can start again. Org admins only.\n",
+		runLimitRemove)
+	setSpriteArgs(remove, spriteArgsName)
+	remove.Aliases = []string{"clear"}
+	remove.Args = cobra.MaximumNArgs(1)
+	flag.Add(remove, flag.YesNoop(), flag.JSONOutput())
+
+	cmd.AddCommand(set, remove)
+
+	return cmd
+}
+
+// spendLimit is in US cents, for the current UTC month.
+type spendLimit struct {
+	AmountCents      *int    `json:"amount_cents"`
+	MonthSpendCents  *int    `json:"month_spend_cents"`
+	SpendEstimatedAt *string `json:"spend_estimated_at"`
+	Reached          bool    `json:"reached"`
+	ReachedAt        *string `json:"reached_at"`
+}
+
+type limitOutput struct {
+	Sprite     string      `json:"sprite"`
+	SpendLimit *spendLimit `json:"spend_limit"`
+}
+
+func runLimit(ctx context.Context, s *session) error {
+	name, err := s.spriteName(ctx, flag.FirstArg(ctx))
+	if err != nil {
+		return err
+	}
+
+	var reply limitOutput
+	if err := s.getJSON(ctx, spritePath(name, ""), &reply); err != nil {
+		return err
+	}
+
+	if reply.SpendLimit == nil {
+		return fmt.Errorf("spend limits are not available for sprite %s", name)
+	}
+
+	io := iostreams.FromContext(ctx)
+	if jsonOutput(ctx) {
+		return writeJSON(io.Out, limitOutput{name, reply.SpendLimit})
+	}
+
+	limit, month := reply.SpendLimit.describe(name)
+	fmt.Fprintf(io.Out, "Spend limit:  %s\nThis month:   %s\n", limit, month)
+
+	if reply.SpendLimit.Reached {
+		fmt.Fprintf(io.Out, "To start it now, raise the limit above this month's spend (fly sprites limit set %s <usd>) or remove it (fly sprites limit remove %s).\n", name, name)
+	}
+
+	return nil
+}
+
+func runLimitSet(ctx context.Context, s *session) error {
+	args := flag.Args(ctx)
+
+	dollars, err := strconv.Atoi(args[len(args)-1])
+	if err != nil || dollars < 1 || dollars > 1_000_000 {
+		return errors.New("the spend limit is a whole number of dollars from 1 to 1,000,000")
+	}
+
+	var spriteArg string
+	if len(args) == 2 {
+		spriteArg = args[0]
+	}
+
+	amount := usd(dollars * 100)
+
+	return changeLimit(ctx, s, spriteArg, map[string]int{"amount_cents": dollars * 100},
+		"Spend limit set to "+amount+" for sprite %s. The sprite stops while this month's spend, before credits, is "+amount+" or more.")
+}
+
+func runLimitRemove(ctx context.Context, s *session) error {
+	return changeLimit(ctx, s, flag.FirstArg(ctx), nil,
+		"Spend limit removed for sprite %s. If the limit stopped it, it can start again.")
+}
+
+func changeLimit(ctx context.Context, s *session, spriteArg string, limit map[string]int, done string) error {
+	name, err := s.spriteName(ctx, spriteArg)
+	if err != nil {
+		return err
+	}
+
+	resp, err := s.apiCall(ctx, http.MethodPut, spritePath(name, ""), map[string]any{"spend_limit": limit})
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close() //nolint:errcheck
+
+	var reply limitOutput
+	if err := json.NewDecoder(resp.Body).Decode(&reply); err != nil {
+		return err
+	}
+
+	io := iostreams.FromContext(ctx)
+	if jsonOutput(ctx) {
+		return writeJSON(io.Out, limitOutput{name, reply.SpendLimit})
+	}
+
+	fmt.Fprintf(io.Out, done+"\n", name)
+
+	return nil
+}
+
+func (l *spendLimit) describe(name string) (limit, month string) {
+	month = "not estimated yet"
+	if l.MonthSpendCents != nil {
+		month = usd(*l.MonthSpendCents) + " estimated"
+	}
+
+	switch {
+	case l.AmountCents == nil:
+		return "none. Set one: fly sprites limit set " + name + " <usd>", month
+	case l.Reached:
+		return usd(*l.AmountCents), month + ", reached, sprite stopped"
+	default:
+		return usd(*l.AmountCents), month + ", not reached"
+	}
+}
+
+func statusText(status string, stop *sprites.StopReason) string {
+	if stop == nil {
+		return status
+	}
+
+	return "stopped (" + strings.ReplaceAll(stop.Reason, "_", " ") + ")"
+}
+
+func usd(cents int) string {
+	return fmt.Sprintf("$%s.%02d", humanize.Comma(int64(cents/100)), cents%100)
+}

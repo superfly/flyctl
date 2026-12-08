@@ -487,6 +487,7 @@ func runInfo(ctx context.Context, s *session) error {
 		out := infoJSON{spriteJSON: spriteToJSON(sprite)}
 		if reach != nil {
 			out.Discovery, out.ServiceGrants = reach.discovery, reach.grants
+			out.SpendLimit = reach.spendLimit
 
 			if reach.connectors != nil {
 				out.Connectors = &reach.connectors
@@ -510,7 +511,7 @@ func runInfo(ctx context.Context, s *session) error {
 	field("Name", sprite.Name())
 	field("Organization", org)
 	field("ID", sprite.ID)
-	field("Status", sprite.Status)
+	field("Status", statusText(sprite.Status, sprite.StopReason))
 	field("Runtime version", s.Client.SpriteVersion())
 
 	if !sprite.CreatedAt.IsZero() {
@@ -529,6 +530,12 @@ func runInfo(ctx context.Context, s *session) error {
 	}
 
 	field("Labels", strings.Join(sprite.Labels, ", "))
+
+	if reach != nil && reach.spendLimit != nil {
+		limit, month := reach.spendLimit.describe(sprite.Name())
+		field("Spend limit", limit)
+		field("This month", month)
+	}
 
 	if reach != nil {
 		printReach(io.Out, reach)

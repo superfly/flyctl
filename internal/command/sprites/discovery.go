@@ -20,15 +20,17 @@ type infoJSON struct {
 	Discovery     json.RawMessage    `json:"discovery,omitempty"`
 	ServiceGrants json.RawMessage    `json:"service_grants,omitempty"`
 	Connectors    *[]spriteConnector `json:"connectors,omitempty"`
+	SpendLimit    *spendLimit        `json:"spend_limit,omitempty"`
 }
 
 // spriteReach is what 'info' adds about a Sprites 2 sprite: its discovery
-// view, the service grants naming it, and the organization's connectors as
-// the sprite sees them. A part the API would not give is nil.
+// view, the service grants naming it, the organization's connectors as the
+// sprite sees them, and its spend limit. A part the API would not give is nil.
 type spriteReach struct {
 	discovery  json.RawMessage
 	grants     json.RawMessage
 	connectors []spriteConnector
+	spendLimit *spendLimit
 }
 
 // spriteConnector is one of the organization's connectors and whether its
@@ -46,20 +48,21 @@ type spriteConnector struct {
 // the sprite. A part the API does not have, or the token may not read, is
 // left out; other failures are returned as warnings.
 func readReach(ctx context.Context, s *session, sprite *sprites.Sprite) (*spriteReach, []error) {
-	var backend struct {
-		Backend string `json:"backend"`
+	var current struct {
+		Backend    string      `json:"backend"`
+		SpendLimit *spendLimit `json:"spend_limit"`
 	}
-	if err := s.getJSON(ctx, spritePath(sprite.Name(), ""), &backend); err != nil {
+	if err := s.getJSON(ctx, spritePath(sprite.Name(), ""), &current); err != nil {
 		return nil, []error{err}
 	}
 
 	// On Sprites 1 these paths would reach into the sprite, waking it.
-	if backend.Backend == "sprites_1" {
+	if current.Backend == "sprites_1" {
 		return nil, nil
 	}
 
 	var (
-		reach    spriteReach
+		reach    = spriteReach{spendLimit: current.SpendLimit}
 		warnings []error
 	)
 

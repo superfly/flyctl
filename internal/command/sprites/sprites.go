@@ -59,6 +59,7 @@ to use a Sprites API token instead.
 		newAPI(),
 		newUsage(),
 		newLabels(),
+		newLimit(),
 		newSSHKeys(),
 	)
 
