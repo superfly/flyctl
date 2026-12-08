@@ -36,6 +36,9 @@ type Client interface {
 	GetSpendAlert(ctx context.Context, orgSlug string) (*uiex.SpendAlert, error)
 	SetSpendAlert(ctx context.Context, orgSlug string, amountCents int) (*uiex.SpendAlert, error)
 	ClearSpendAlert(ctx context.Context, orgSlug string) error
+	GetSpendLimit(ctx context.Context, orgSlug string) (*uiex.SpendLimit, error)
+	SetSpendLimit(ctx context.Context, orgSlug string, amountCents int, stop []string) (*uiex.SpendLimit, error)
+	RemoveSpendLimit(ctx context.Context, orgSlug string) error
 	CreateCreditCheckout(ctx context.Context, orgSlug string, amountCents int) (*uiex.CreditCheckout, error)
 	GetCreditCheckout(ctx context.Context, orgSlug, id string) (*uiex.CreditCheckout, error)
 	GetBillingUsage(ctx context.Context, orgSlug string, q uiex.BillingUsageQuery) (*uiex.BillingUsage, time.Duration, error)

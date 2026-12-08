@@ -63,6 +63,18 @@ func (m *mockUIEXClient) ClearSpendAlert(ctx context.Context, orgSlug string) er
 	return nil
 }
 
+func (m *mockUIEXClient) GetSpendLimit(ctx context.Context, orgSlug string) (*uiex.SpendLimit, error) {
+	return nil, nil
+}
+
+func (m *mockUIEXClient) SetSpendLimit(ctx context.Context, orgSlug string, amountCents int, stop []string) (*uiex.SpendLimit, error) {
+	return nil, nil
+}
+
+func (m *mockUIEXClient) RemoveSpendLimit(ctx context.Context, orgSlug string) error {
+	return nil
+}
+
 func (m *mockUIEXClient) CreateCreditCheckout(ctx context.Context, orgSlug string, amountCents int) (*uiex.CreditCheckout, error) {
 	return nil, nil
 }

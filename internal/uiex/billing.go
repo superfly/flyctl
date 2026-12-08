@@ -55,8 +55,10 @@ type SpendAlert struct {
 }
 
 type SpendLimit struct {
-	AmountCents int  `json:"amount_cents"`
-	Reached     bool `json:"reached"`
+	AmountCents    int      `json:"amount_cents"`
+	Stop           []string `json:"stop"`
+	Reached        bool     `json:"reached"`
+	SpritesStopped bool     `json:"sprites_stopped"`
 }
 
 type BillingPurchase struct {
@@ -160,6 +162,32 @@ func (c *Client) SetSpendAlert(ctx context.Context, orgSlug string, amountCents 
 
 func (c *Client) ClearSpendAlert(ctx context.Context, orgSlug string) error {
 	return c.billingDo(ctx, http.MethodDelete, orgBillingPath(orgSlug, "/spend_alert"), nil, nil)
+}
+
+type spendLimitResponse struct {
+	SpendLimit *SpendLimit `json:"spend_limit"`
+}
+
+// GetSpendLimit returns the org's spend limit, or nil when it has none.
+func (c *Client) GetSpendLimit(ctx context.Context, orgSlug string) (*SpendLimit, error) {
+	var out spendLimitResponse
+	if err := c.billingDo(ctx, http.MethodGet, orgBillingPath(orgSlug, "/spend_limit"), nil, &out); err != nil {
+		return nil, err
+	}
+	return out.SpendLimit, nil
+}
+
+func (c *Client) SetSpendLimit(ctx context.Context, orgSlug string, amountCents int, stop []string) (*SpendLimit, error) {
+	var out spendLimitResponse
+	in := map[string]any{"amount_cents": amountCents, "stop": stop}
+	if err := c.billingDo(ctx, http.MethodPut, orgBillingPath(orgSlug, "/spend_limit"), in, &out); err != nil {
+		return nil, err
+	}
+	return out.SpendLimit, nil
+}
+
+func (c *Client) RemoveSpendLimit(ctx context.Context, orgSlug string) error {
+	return c.billingDo(ctx, http.MethodDelete, orgBillingPath(orgSlug, "/spend_limit"), nil, nil)
 }
 
 func (c *Client) CreateCreditCheckout(ctx context.Context, orgSlug string, amountCents int) (*CreditCheckout, error) {

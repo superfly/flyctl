@@ -24,7 +24,7 @@ func New() *cobra.Command {
 		short = "Show and manage an organization's billing"
 		long  = `Show an organization's billing: its status, plan, credit, this month's
 usage and, for org admins only, its spend alert. The subcommands show its
-credits, buy credit, manage the spend alert and show usage by service, app or
+credits, buy credit, manage the spend alert and spend limit and show usage by service, app or
 Sprite since the 1st of the month 3 months ago.`
 	)
 
@@ -38,6 +38,7 @@ Sprite since the 1st of the month 3 months ago.`
 		newShow(),
 		newCredits(),
 		newAlert(),
+		newLimit(),
 		newUsage(),
 	)
 

@@ -34,6 +34,9 @@ type UiexClient struct {
 	GetSpendAlertFunc        func(ctx context.Context, orgSlug string) (*uiex.SpendAlert, error)
 	SetSpendAlertFunc        func(ctx context.Context, orgSlug string, amountCents int) (*uiex.SpendAlert, error)
 	ClearSpendAlertFunc      func(ctx context.Context, orgSlug string) error
+	GetSpendLimitFunc        func(ctx context.Context, orgSlug string) (*uiex.SpendLimit, error)
+	SetSpendLimitFunc        func(ctx context.Context, orgSlug string, amountCents int, stop []string) (*uiex.SpendLimit, error)
+	RemoveSpendLimitFunc     func(ctx context.Context, orgSlug string) error
 	CreateCreditCheckoutFunc func(ctx context.Context, orgSlug string, amountCents int) (*uiex.CreditCheckout, error)
 	GetCreditCheckoutFunc    func(ctx context.Context, orgSlug, id string) (*uiex.CreditCheckout, error)
 	GetBillingUsageFunc      func(ctx context.Context, orgSlug string, q uiex.BillingUsageQuery) (*uiex.BillingUsage, time.Duration, error)
@@ -188,6 +191,30 @@ func (m *UiexClient) SetSpendAlert(ctx context.Context, orgSlug string, amountCe
 func (m *UiexClient) ClearSpendAlert(ctx context.Context, orgSlug string) error {
 	if m.ClearSpendAlertFunc != nil {
 		return m.ClearSpendAlertFunc(ctx, orgSlug)
+	}
+
+	return nil
+}
+
+func (m *UiexClient) GetSpendLimit(ctx context.Context, orgSlug string) (*uiex.SpendLimit, error) {
+	if m.GetSpendLimitFunc != nil {
+		return m.GetSpendLimitFunc(ctx, orgSlug)
+	}
+
+	return nil, nil
+}
+
+func (m *UiexClient) SetSpendLimit(ctx context.Context, orgSlug string, amountCents int, stop []string) (*uiex.SpendLimit, error) {
+	if m.SetSpendLimitFunc != nil {
+		return m.SetSpendLimitFunc(ctx, orgSlug, amountCents, stop)
+	}
+
+	return &uiex.SpendLimit{AmountCents: amountCents, Stop: stop}, nil
+}
+
+func (m *UiexClient) RemoveSpendLimit(ctx context.Context, orgSlug string) error {
+	if m.RemoveSpendLimitFunc != nil {
+		return m.RemoveSpendLimitFunc(ctx, orgSlug)
 	}
 
 	return nil
