@@ -2,8 +2,14 @@ package imgsrc
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"log"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"connectrpc.com/connect"
@@ -12,6 +18,8 @@ import (
 	cliv1 "github.com/depot/depot-go/proto/depot/cli/v1"
 	"github.com/depot/depot-go/proto/depot/cli/v1/cliv1connect"
 	"github.com/moby/buildkit/client"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 )
 
 const depotBuilderPlatform = cliv1.BuilderPlatform_BUILDER_PLATFORM_AMD64
@@ -24,7 +32,38 @@ type depotWorker struct {
 }
 
 func (w *depotWorker) buildkitClient(ctx context.Context) (*client.Client, error) {
-	c, err := w.machine.Client(ctx)
+	if w.client != nil {
+		return w.client, nil
+	}
+	target := strings.TrimPrefix(w.machine.Addr, "tcp://")
+	proxy, err := http.ProxyFromEnvironment(&http.Request{URL: &url.URL{Scheme: "https", Host: target}})
+	if err != nil {
+		return nil, err
+	}
+	var c *client.Client
+	if proxy == nil {
+		c, err = w.machine.Client(ctx)
+	} else {
+		opts := []client.ClientOpt{client.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
+			return dialDepotProxy(ctx, strings.TrimPrefix(addr, "tcp://"), proxy)
+		})}
+		if w.machine.Cert != "" {
+			cert, err := tls.X509KeyPair([]byte(w.machine.Cert), []byte(w.machine.Key))
+			if err != nil {
+				return nil, err
+			}
+			roots := x509.NewCertPool()
+			if !roots.AppendCertsFromPEM([]byte(w.machine.CACert)) {
+				return nil, errors.New("invalid Depot worker CA")
+			}
+			cfg := &tls.Config{ServerName: w.machine.ServerName, RootCAs: roots, Certificates: []tls.Certificate{cert}}
+			opts = append(opts, client.WithGRPCDialOption(grpc.WithTransportCredentials(credentials.NewTLS(cfg))))
+			if w.machine.ServerName != "" {
+				opts = append(opts, client.WithGRPCDialOption(grpc.WithAuthority(w.machine.ServerName)))
+			}
+		}
+		c, err = client.New(ctx, w.machine.Addr, opts...)
+	}
 	if err == nil {
 		w.client = c
 	}
