@@ -136,11 +136,6 @@ have been lost; 'fly sprites sessions attach' reconnects to watch its output.
 
 In a TTY session, a program in the sprite can open an http or https URL in
 your local browser, as the sprite's xdg-open does.
-
---http-post runs the command with a single HTTP POST request instead of a
-WebSocket, for networks that block WebSockets. It cannot be combined with
---tty or --timeout. The command is not reattached if the connection drops,
-and the ports it opens are not forwarded.
 `
 	)
 
@@ -200,10 +195,6 @@ and the ports it opens are not forwarded.
 			Name:        "timeout",
 			Description: "Stop the command after it has run this long, such as 30s or 10m",
 		},
-		flag.Bool{
-			Name:        "http-post",
-			Description: "Use an HTTP POST request instead of a WebSocket (without --tty)",
-		},
 	)
 
 	return streaming(cmd)
@@ -225,7 +216,6 @@ func runExec(ctx context.Context, s *session) error {
 		stdin   = flag.GetBool(ctx, "stdin")
 		noStdin = flag.GetBool(ctx, "no-stdin")
 		dir     = flag.GetString(ctx, "dir")
-		post    = flag.GetBool(ctx, "http-post")
 	)
 
 	switch {
@@ -235,10 +225,6 @@ func runExec(ctx context.Context, s *session) error {
 		return errors.New("--stdin is not supported with --tty")
 	case noStdin && tty:
 		return errors.New("--no-stdin is not supported with --tty")
-	case post && tty:
-		return errors.New("--http-post is not supported with --tty")
-	case post && flag.IsSpecified(ctx, "timeout"):
-		return errors.New("--http-post is not supported with --timeout")
 	}
 
 	timeout := flag.GetDuration(ctx, "timeout")
@@ -289,10 +275,6 @@ func runExec(ctx context.Context, s *session) error {
 	// Forward stdin when asked to, or when something is piped in.
 	if !tty && !noStdin && (stdin || !io.IsStdinTTY()) {
 		opts.stdin = io.In
-	}
-
-	if post {
-		return runExecHTTP(ctx, s, sprite.Name(), opts)
 	}
 
 	return runRemote(ctx, sprite, opts)
