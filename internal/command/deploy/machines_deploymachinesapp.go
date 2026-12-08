@@ -391,6 +391,7 @@ func (md *machineDeployment) deployCanaryMachines(ctx context.Context) (err erro
 				withMeta(metadata{key: "fly_canary", value: "true"}),
 				withGuest(md.inferCanaryGuest(name)),
 				withDns(&fly.DNSConfig{SkipRegistration: true}),
+				withLimitAdvice(canaryLimitHint),
 			)
 			if err != nil {
 				tracing.RecordError(ctx, span, err, "failed to provision canary machine")
@@ -495,7 +496,7 @@ func (md *machineDeployment) deployCreateMachinesForGroups(ctx context.Context, 
 		// Recorded before the attempt: a failed spawn can still leave
 		// the machine behind (it's created before the health checks).
 		md.secondMachineGroups = append(md.secondMachineGroups, name)
-		if _, err := md.spawnMachineInGroup(ctx, name); err != nil {
+		if _, err := md.spawnMachineInGroup(ctx, name, withLimitAdvice(haLimitHint)); err != nil {
 			statuslogger.Failed(ctx, err)
 
 			return err
@@ -1214,6 +1215,8 @@ type spawnOptions struct {
 	meta  []metadata
 	guest *fly.MachineGuest
 	dns   *fly.DNSConfig
+	// limitAdvice is added to a Machine limit error; see machineLimitHint.
+	limitAdvice string
 }
 
 type spawnOptionsFn func(*spawnOptions)
@@ -1233,6 +1236,12 @@ func withGuest(guest *fly.MachineGuest) spawnOptionsFn {
 func withDns(dns *fly.DNSConfig) spawnOptionsFn {
 	return func(o *spawnOptions) {
 		o.dns = dns
+	}
+}
+
+func withLimitAdvice(advice string) spawnOptionsFn {
+	return func(o *spawnOptions) {
+		o.limitAdvice = advice
 	}
 }
 
@@ -1266,8 +1275,10 @@ func (md *machineDeployment) spawnMachineInGroup(ctx context.Context, groupName 
 
 	newMachineRaw, err := md.flapsClient.Launch(ctx, md.app.Name, *launchInput)
 	if err != nil {
-		hasReleaseCommand := md.appConfig != nil && md.appConfig.Deploy != nil && md.appConfig.Deploy.ReleaseCommand != ""
-		return nil, fmt.Errorf("error creating a new machine: %w%s", err, machineLimitHint(err, hasReleaseCommand))
+		// Only a release command Machine that still exists counts towards
+		// the limit: one that finished was destroyed and is no longer tracked.
+		releaseMachineExists := md.releaseCommandMachine != nil && !md.releaseCommandMachine.IsEmpty()
+		return nil, fmt.Errorf("error creating a new machine: %w%s", err, machineLimitHint(err, options.limitAdvice, releaseMachineExists))
 	}
 
 	lm := machine.NewLeasableMachine(md.flapsClient, md.io, md.app.Name, newMachineRaw, false)
