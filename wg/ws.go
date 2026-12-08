@@ -170,7 +170,8 @@ func dialGatewayWebsocket(dialCtx, lifetimeCtx context.Context, endpoint, server
 	// Older x/net/websocket gateways echo the offered subprotocol but send
 	// text. The token gateway speaks first, so use its actual hello opcode.
 	ws.SetReadLimit(maxControlFrame + 4)
-	helloCtx, cancel := context.WithTimeoutCause(dialCtx, tokenHelloTimeout, ErrNoHello)
+	start := time.Now()
+	helloCtx, cancel := context.WithDeadlineCause(dialCtx, start.Add(tokenHelloTimeout), ErrNoHello)
 	stop := context.AfterFunc(lifetimeCtx, cancel)
 	defer stop()
 	defer cancel()
@@ -184,14 +185,16 @@ func dialGatewayWebsocket(dialCtx, lifetimeCtx context.Context, endpoint, server
 	}
 
 	conn := websocket.NetConn(lifetimeCtx, ws, typ)
-	return &gatewayHelloConn{Conn: conn, first: first}, nil
+
+	return &gatewayHelloConn{Conn: conn, first: first, exchangeStart: start}, nil
 }
 
 // gatewayHelloConn carries the bytes consumed when choosing the framing.
 // Only tokenExchange consumes them, before the connection is shared.
 type gatewayHelloConn struct {
 	net.Conn
-	first []byte
+	first         []byte
+	exchangeStart time.Time
 }
 
 func (c *gatewayHelloConn) Read(p []byte) (int, error) {
@@ -201,8 +204,10 @@ func (c *gatewayHelloConn) Read(p []byte) (int, error) {
 		if len(c.first) == 0 {
 			c.first = nil
 		}
+
 		return n, nil
 	}
+
 	return c.Conn.Read(p)
 }
 
@@ -370,7 +375,13 @@ func (wswg *WsWgProxy) connect(dialCtx, lifetimeCtx context.Context, endpoint, s
 	var reprovisioned *TokenProvision
 
 	if wswg.auth != nil {
+		// The established tunnel belongs to lifetimeCtx. During authentication
+		// a canceled dial must also interrupt a blocked read or write.
+		stop := context.AfterFunc(dialCtx, func() { _ = wsConn.Close() })
 		prov, err := tokenExchange(wsConn, wswg.auth, token)
+		if !stop() || dialCtx.Err() != nil {
+			err = context.Cause(dialCtx)
+		}
 		if err != nil {
 			_ = wsConn.Close()
 

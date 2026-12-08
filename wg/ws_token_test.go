@@ -928,3 +928,32 @@ func TestDialWebsocketNegotiatesTokenFraming(t *testing.T) {
 		})
 	}
 }
+
+func TestTokenConnectCanceledAwaitingResult(t *testing.T) {
+	dialCtx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ws, err := websocket.Accept(w, r, nil)
+		if !assert.NoError(t, err) {
+			return
+		}
+		defer ws.CloseNow()
+		conn := websocket.NetConn(r.Context(), ws, websocket.MessageText)
+		if !assert.NoError(t, writeJSONFrame(conn, &tokenHello{Type: "hello", Version: tokenProtoVersion, Pubkey: testGatewayPubkey})) {
+			return
+		}
+		var auth tokenAuthPacket
+		if !assert.NoError(t, readJSONFrame(conn, &auth)) {
+			return
+		}
+		cancel()
+		_, _, _ = ws.Read(r.Context())
+	}))
+	defer server.Close()
+	lifetime, cancelLifetime := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancelLifetime()
+	proxy, err := websocketConnectAuth(dialCtx, lifetime, server.Listener.Addr().String(), &TokenAuth{Token: func() string { return "test-token" }})
+	require.ErrorIs(t, err, context.Canceled)
+	require.Nil(t, proxy)
+	require.NoError(t, lifetime.Err())
+}
