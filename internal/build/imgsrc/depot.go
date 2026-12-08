@@ -200,7 +200,7 @@ func depotBuildAttempt(ctx context.Context, streams *iostreams.IOStreams, opts I
 	span.AddEvent("connecting to buildkit")
 	var buildkitClient *client.Client
 	var hostname string
-	buildkitClient, hostname, buildErr = connectDepotSDK(provisionCtx, buildkit.buildkitClient, buildState.BuilderMeta)
+	buildkitClient, hostname, buildErr = buildkit.connect(provisionCtx, buildState.BuilderMeta)
 	if buildErr != nil {
 		tracing.RecordCancellation(provisionCtx, span)
 		return nil, true, errors.Wrap(buildErr, "connecting to Depot builder")
