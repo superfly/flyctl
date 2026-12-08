@@ -145,7 +145,7 @@ func (e *manifestEnv) launchContext(t *testing.T, dir string, args ...string) (c
 		CreateAppFunc: func(_ context.Context, req flaps.CreateAppRequest) (*flaps.App, error) {
 			e.created = append(e.created, req)
 
-			return &flaps.App{Name: req.Name, Organization: flaps.AppOrganizationInfo{Slug: req.Org}}, nil
+			return &flaps.App{Name: req.Name, Organization: flaps.AppOrganizationInfo{Slug: e.org.RawSlug}}, nil
 		},
 		WaitForAppFunc: func(context.Context, string) error { return nil },
 		GetRegionsFunc: func(context.Context) (*flaps.RegionData, error) {
