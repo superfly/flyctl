@@ -263,7 +263,7 @@ func (*dockerfileBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 
 	build.SetBuilderMetaPart2(buildkitEnabled, serverInfo.ServerVersion, fmt.Sprintf("%s/%s/%s", serverInfo.OSType, serverInfo.Architecture, serverInfo.OSVersion))
 	if buildkitEnabled {
-		imageID, err = runBuildKitBuild(ctx, docker, opts, dockerfile, buildArgs, dockerFactory.IsRemote() && !dockerFactory.usedWireguard)
+		imageID, err = runBuildKitBuild(ctx, docker, opts, dockerfile, buildArgs, dockerFactory.IsRemote(), dockerFactory.IsRemote() && !dockerFactory.usedWireguard, serverInfo)
 		if err != nil {
 			if dockerFactory.IsRemote() {
 				metrics.SendNoData(ctx, "remote_builder_failure")
@@ -474,7 +474,7 @@ func solveOptFromImageOptions(opts ImageOptions, dockerfilePath string, buildArg
 	}, nil
 }
 
-func runBuildKitBuild(ctx context.Context, docker *dockerclient.Client, opts ImageOptions, dockerfilePath string, buildArgs map[string]*string, refreshBuilderAuth bool) (string, error) {
+func runBuildKitBuild(ctx context.Context, docker *dockerclient.Client, opts ImageOptions, dockerfilePath string, buildArgs map[string]*string, remoteBuilder, refreshBuilderAuth bool, serverInfo system.Info) (string, error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "build_image",
 		trace.WithAttributes(opts.ToSpanAttributes()...),
 		trace.WithAttributes(attribute.String("type", "buildkit")),
@@ -493,16 +493,12 @@ func runBuildKitBuild(ctx context.Context, docker *dockerclient.Client, opts Ima
 	if err != nil {
 		return "", err
 	}
+	defer bc.Close()
 
-	// Build the image.
-	statusCh := make(chan *client.SolveStatus)
-	eg, ctx := errgroup.WithContext(ctx)
-	eg.Go(newDisplay(statusCh))
-	var res *client.SolveResponse
-	eg.Go(func() error {
+	for attempt := 0; attempt < 2; attempt++ {
 		options, err := solveOptFromImageOptions(opts, dockerfilePath, buildArgs)
 		if err != nil {
-			return err
+			return "", err
 		}
 		secrets := make(map[string][]byte)
 		for k, v := range opts.BuildSecrets {
@@ -518,20 +514,45 @@ func runBuildKitBuild(ctx context.Context, docker *dockerclient.Client, opts Ima
 			secretsprovider.FromMap(secrets),
 		)
 
-		res, err = bc.Solve(ctx, nil, options, statusCh)
-		if err != nil {
-			return err
+		statusCh := make(chan *client.SolveStatus)
+		displayCh := make(chan *client.SolveStatus)
+		var imageRefs []string
+		seenRefs := make(map[string]bool)
+		eg, solveCtx := errgroup.WithContext(ctx)
+		eg.Go(func() error {
+			defer close(displayCh)
+			for update := range statusCh {
+				for _, vertex := range update.Vertexes {
+					if ref, ok := imageRefFromVertex(vertex.Name); ok && !seenRefs[ref] {
+						seenRefs[ref] = true
+						imageRefs = append(imageRefs, ref)
+					}
+				}
+				displayCh <- update
+			}
+			return nil
+		})
+		eg.Go(newDisplay(displayCh))
+		var res *client.SolveResponse
+		eg.Go(func() error {
+			var solveErr error
+			res, solveErr = bc.Solve(solveCtx, nil, options, statusCh)
+			return solveErr
+		})
+		err = eg.Wait()
+		if err == nil {
+			return res.ExporterResponse[exptypes.ExporterImageDigestKey], nil
 		}
-
-		return nil
-	})
-	err = eg.Wait()
-
-	if err != nil {
-		return "", err
+		if attempt != 0 || !remoteBuilder || ctx.Err() != nil || !isUnlazyApplier(err) {
+			return "", err
+		}
+		if repairErr := repairBuilderImages(ctx, docker, dockerfilePath, serverInfo, imageRefs); repairErr != nil {
+			return "", fmt.Errorf("%w (builder cache repair failed: %v)", err, repairErr)
+		}
+		fmt.Fprintln(os.Stderr, "Reloaded the remote builder's damaged image cache; retrying the build once.")
 	}
 
-	return res.ExporterResponse[exptypes.ExporterImageDigestKey], nil
+	return "", err
 }
 
 func pushToFly(ctx context.Context, docker *dockerclient.Client, streams *iostreams.IOStreams, tag string) error {
