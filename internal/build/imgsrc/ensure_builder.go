@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"strings"
 	"time"
 
@@ -78,7 +79,13 @@ func (p *Provisioner) image() string {
 
 // GetRemoteBuilderApp returns the org's first app with appRoleRemoteBuilder, or nil if it none exist
 func (p *Provisioner) GetRemoteBuilderApp(ctx context.Context) (*flaps.App, error) {
-	app, _, err := p.findRemoteBuilder(ctx)
+	app, replacementName, err := p.findRemoteBuilder(ctx)
+	if err != nil || app != nil || replacementName == "" {
+		return app, err
+	}
+
+	_, app, err = p.EnsureBuilder(ctx, os.Getenv("FLY_REMOTE_BUILDER_REGION"), false)
+
 	return app, err
 }
 

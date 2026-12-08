@@ -30,7 +30,7 @@ func testingContext(t *testing.T) context.Context {
 	return ctx
 }
 
-func TestEnsureBuilderSkipsMissingPendingApp(t *testing.T) {
+func TestGetRemoteBuilderAppReplacesMissingPendingApp(t *testing.T) {
 	p := NewProvisionerUiexOrg(&uiex.Organization{Slug: "bigorg", InternalNumericID: 7})
 	ctx := testingContext(t)
 	client := NewMockFlapsClient(gomock.NewController(t))
@@ -78,10 +78,9 @@ func TestEnsureBuilderSkipsMissingPendingApp(t *testing.T) {
 
 		return []*fly.Machine{{ID: "machine", State: "started"}}, nil
 	})
-	machine, app, err := p.EnsureBuilder(ctx, "ord", false)
+	app, err := p.GetRemoteBuilderApp(ctx)
 	require.NoError(t, err)
 	require.Equal(t, replacement, app.Name)
-	require.Equal(t, "machine", machine.ID)
 }
 
 func TestFindRemoteBuilderSkipsReplacementNameOwnedByAnotherRole(t *testing.T) {
