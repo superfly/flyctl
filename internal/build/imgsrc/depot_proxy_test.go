@@ -62,8 +62,12 @@ func TestDepotWorkerThroughProxy(t *testing.T) {
 		worker, err := acquireDepotWorker(ctx, "local-build", "local-token")
 		require.NoError(t, err)
 		defer worker.release()
-		_, _, err = connectDepotSDKWithRetry(ctx, worker.buildkitClient, &uiex.BuilderMeta{}, 10*time.Millisecond)
-		require.NoError(t, err)
+		_, _, err = worker.connect(ctx, &uiex.BuilderMeta{})
+		if want := os.Getenv("FLYCTL_TEST_TLS_ERROR"); want != "" {
+			require.ErrorContains(t, err, want)
+		} else {
+			require.NoError(t, err)
+		}
 
 		return
 	}
@@ -95,6 +99,10 @@ func TestDepotWorkerThroughProxy(t *testing.T) {
 	control.RegisterControlServer(server, &depotRetryControl{})
 	go server.Serve(listener)
 	defer server.Stop()
+	proxyCertPEM, proxyKeyPEM := depotTestCert(t)
+	proxyCert, err := tls.X509KeyPair([]byte(proxyCertPEM), []byte(proxyKeyPEM))
+	require.NoError(t, err)
+	var intercept atomic.Bool
 	var proxyRequests atomic.Int32
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		proxyRequests.Add(1)
@@ -115,25 +123,31 @@ func TestDepotWorkerThroughProxy(t *testing.T) {
 		defer downstream.Close()
 		rw.WriteString("HTTP/1.1 200 OK\r\n\r\n")
 		rw.Flush()
+		if intercept.Load() {
+			_ = tls.Server(downstream, &tls.Config{Certificates: []tls.Certificate{proxyCert}}).Handshake()
+			return
+		}
 		go io.Copy(upstream, downstream)
 		io.Copy(downstream, upstream)
 	}))
 	defer proxy.Close()
-	fakeDepotAPI(t, activeConnection("tcp://"+target, "builder.test", certPEM, keyPEM))
-	// net/http caches proxy environment settings on first use.
 	for _, tc := range []struct {
-		name, noProxy string
-		bypass        bool
+		name, noProxy, wantError string
+		intercept                bool
 	}{
-		{"proxied", "", false}, {"bypassed", hostname, true},
+		{name: "proxied"},
+		{name: "bypassed", noProxy: hostname},
+		{name: "TLS inspection", intercept: true, wantError: `add "worker.invalid" to NO_PROXY`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			intercept.Store(tc.intercept)
+			fakeDepotAPI(t, activeConnection("tcp://"+target, "builder.test", certPEM, keyPEM))
 			before := proxyRequests.Load()
 			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestDepotWorkerThroughProxy$")
-			cmd.Env = append(os.Environ(), "FLYCTL_TEST_PROXY_CHILD=1", "FLYCTL_TEST_DNS="+packet.LocalAddr().String(), "HTTPS_PROXY="+proxy.URL, "NO_PROXY="+tc.noProxy, "no_proxy="+tc.noProxy)
+			cmd.Env = append(os.Environ(), "SSL_CERT_FILE=/does/not/exist", "FLYCTL_TEST_TLS_ERROR="+tc.wantError, "FLYCTL_TEST_PROXY_CHILD=1", "FLYCTL_TEST_DNS="+packet.LocalAddr().String(), "HTTPS_PROXY="+proxy.URL, "NO_PROXY="+tc.noProxy, "no_proxy="+tc.noProxy)
 			output, err := cmd.CombinedOutput()
 			require.NoError(t, err, string(output))
-			if tc.bypass {
+			if tc.noProxy != "" {
 				require.Equal(t, before, proxyRequests.Load())
 			} else {
 				require.Greater(t, proxyRequests.Load(), before)
