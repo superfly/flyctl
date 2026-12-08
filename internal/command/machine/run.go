@@ -140,7 +140,7 @@ var sharedFlags = flag.Set{
 	flag.String{
 		Name: "restart",
 		Description: `Set the restart policy for a Machine. Options include 'no', 'always', and 'on-failure'.
-	Default is 'on-failure' (up to 10 retries, or 3 when --restart on-failure or --schedule is set), or 'no' when --rm or --shell is passed.`,
+	For new Machines, defaults to 'on-failure' (up to 10 retries, or 3 when --restart on-failure or --schedule is set), or 'no' when --rm or --shell is passed. On 'fly machine update', omitting this flag keeps the current policy.`,
 	},
 	flag.StringSlice{
 		Name:        "standby-for",

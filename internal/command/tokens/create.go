@@ -38,8 +38,13 @@ Fly.io tokens are valid for 20 years unless you pass a shorter ` + "`--expiry`" 
 
 Use ` + "`deploy`" + ` for an app's CI token, ` + "`org`" + ` for an organization-wide
 token, ` + "`readonly`" + ` for read-only access to an organization, and ` + "`sprites`" + `
-for a Sprites API token (which defaults to until revoked, up to 1 year, and
-is printed bare without the "FlyV1 " prefix).` + tokenFormatNote
+for a Sprites API token (valid until revoked unless ` + "`--expiry`" + ` (at most
+1 year) is set, and printed bare without the "FlyV1 " prefix).
+
+Except for Sprites tokens, the token is printed with its authorization scheme,
+as in "FlyV1 fm2_...". The "FlyV1 " prefix and the space after it are part of
+the token: copy the whole string, and quote it when you set it in a shell or
+a secret.`
 		usage = "create"
 	)
 
