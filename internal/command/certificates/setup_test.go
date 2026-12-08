@@ -50,7 +50,7 @@ func setupContext(t *testing.T, args []string, check func(ctx context.Context, a
 	ctx = config.NewContext(ctx, &config.Config{JSONOutput: jsonOutput})
 	ctx = flag.NewContext(ctx, cmd.Flags())
 	ctx = appconfig.WithName(ctx, "my-app")
-	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{CheckCertificateFunc: check})
+	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{GetCertificateFunc: check})
 
 	return ctx, out.String, errOut.String
 }

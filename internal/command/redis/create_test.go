@@ -93,3 +93,10 @@ func TestCreateWithoutTTYRequiresRegion(t *testing.T) {
 		assert.NotEqual(t, "CreateAddOn", req.op)
 	}
 }
+
+func TestCreatePlanLookupIsCaseInsensitive(t *testing.T) {
+	api := createAPI()
+
+	_, err := runCreateWithoutTTY(t, api, "--region", "iad", "--plan", "fixed 250mb")
+	require.NoError(t, err)
+}

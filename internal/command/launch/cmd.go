@@ -345,6 +345,10 @@ func setupFromTemplate(ctx context.Context) (context.Context, *appconfig.Config,
 }
 
 func run(ctx context.Context) (err error) {
+	if autostop := flag.GetString(ctx, "auto-stop"); autostop != "" && autostop != "off" && autostop != "stop" && autostop != "suspend" {
+		return fmt.Errorf("invalid value %q for --auto-stop: must be 'off', 'stop', or 'suspend'", autostop)
+	}
+
 	io := iostreams.FromContext(ctx)
 
 	tp, err := tracing.InitTraceProviderWithoutApp(ctx)

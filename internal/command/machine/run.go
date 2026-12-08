@@ -140,7 +140,7 @@ var sharedFlags = flag.Set{
 	flag.String{
 		Name: "restart",
 		Description: `Set the restart policy for a Machine. Options include 'no', 'always', and 'on-failure'.
-	Default is 'on-failure' for Machines created by 'fly deploy' and Machines with a schedule. Default is 'always' for Machines created by 'fly m run'.`,
+	Default is 'on-failure' (up to 10 retries, or 3 when --restart on-failure or --schedule is set), or 'no' when --rm or --shell is passed.`,
 	},
 	flag.StringSlice{
 		Name:        "standby-for",
@@ -153,7 +153,7 @@ var sharedFlags = flag.Set{
 	},
 	flag.StringArray{
 		Name:        "file-literal",
-		Description: "Set of literals to write to the Machine, in the form of /path/inside/machine=VALUE pairs, where VALUE is the base64-encoded raw content. Can be specified multiple times.",
+		Description: "Set of literals to write to the Machine, in the form of /path/inside/machine=VALUE pairs, where VALUE is the literal content to write (automatically base64-encoded by flyctl). Can be specified multiple times.",
 	},
 	flag.StringArray{
 		Name:        "file-secret",
@@ -207,7 +207,7 @@ var runOrCreateFlags = flag.Set{
 	flag.StringSlice{
 		Name:        "volume",
 		Shorthand:   "v",
-		Description: "Volume to mount, in the form of <volume_id_or_name>:/path/inside/machine[:<options>]",
+		Description: "Volume to mount, in the form of <volume_id_or_name>:/path/inside/machine",
 	},
 	flag.Bool{
 		Name:        "use-zstd",

@@ -428,14 +428,13 @@ func (state *launchState) updateConfig(ctx context.Context) {
 
 	if plan.HttpServicePort != 0 {
 		autostop := fly.MachineAutostopStop
-		autostopFlag := flag.GetString(ctx, "auto-stop")
-
-		if autostopFlag == "off" {
+		switch flag.GetString(ctx, "auto-stop") {
+		case "off":
 			autostop = fly.MachineAutostopOff
-		} else if autostopFlag == "suspend" {
+		case "suspend":
 			autostop = fly.MachineAutostopSuspend
 
-			// if any compute has a GPU or more than 2GB of memory, set autostop to stop
+			// Machines with GPUs or more than 16 GiB of memory cannot be suspended; fall back to stop.
 			for _, compute := range appConfig.Compute {
 				if !isComputeValid(compute) {
 					continue
@@ -448,7 +447,7 @@ func (state *launchState) updateConfig(ctx context.Context) {
 
 				if compute.Memory != "" {
 					mb, err := helpers.ParseSize(compute.Memory, units.RAMInBytes, units.MiB)
-					if err != nil || mb >= 2048 {
+					if err != nil || mb > 16*1024 {
 						autostop = fly.MachineAutostopStop
 
 						break
@@ -465,6 +464,8 @@ func (state *launchState) updateConfig(ctx context.Context) {
 				MinMachinesRunning: new(0),
 				Processes:          []string{"app"},
 			}
+		} else if flag.IsSpecified(ctx, "auto-stop") {
+			appConfig.HTTPService.AutoStopMachines = new(autostop)
 		}
 		appConfig.HTTPService.InternalPort = plan.HttpServicePort
 	} else {

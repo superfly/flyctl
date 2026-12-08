@@ -554,7 +554,7 @@ func runCertificatesSetup(ctx context.Context) error {
 	appName := appconfig.NameFromContext(ctx)
 	hostname := flag.FirstArg(ctx)
 
-	resp, err := flapsClient.CheckCertificate(ctx, appName, hostname)
+	resp, err := flapsClient.GetCertificate(ctx, appName, hostname)
 	if err != nil {
 		return err
 	}

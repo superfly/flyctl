@@ -254,8 +254,9 @@ func newSessionsKill() *cobra.Command {
 	const (
 		short = "Kill a running session"
 
-		long = `Kill a running session. The session is sent --signal, then SIGKILL if it is
-still running after --timeout.
+		long = `Kill a running session by sending --signal (HUP, INT, QUIT, KILL, or TERM;
+default TERM). On Sprites 1, SIGKILL is sent if the session is still running
+after --timeout; on Sprites 2, --timeout is ignored and only --signal is sent.
 
 It does not ask for confirmation; --yes is accepted so scripts can pass it.
 `
@@ -269,12 +270,12 @@ It does not ask for confirmation; --yes is accepted so scripts can pass it.
 		flag.JSONOutput(),
 		flag.String{
 			Name:        "signal",
-			Description: "Signal to send",
+			Description: "Signal to send (HUP, INT, QUIT, KILL, or TERM)",
 			Default:     "TERM",
 		},
 		flag.Duration{
 			Name:        "timeout",
-			Description: "How long to wait before sending SIGKILL",
+			Description: "How long to wait before sending SIGKILL (Sprites 1 only)",
 			Default:     10 * time.Second,
 		},
 	)
@@ -334,6 +335,7 @@ func printKillProgress(out io.Writer, body io.Reader) (exitCode *int, err error)
 		var event struct {
 			Type     string `json:"type"`
 			Message  string `json:"message"`
+			Signal   string `json:"signal"`
 			ExitCode *int   `json:"exit_code"`
 		}
 
@@ -353,6 +355,8 @@ func printKillProgress(out io.Writer, body io.Reader) (exitCode *int, err error)
 			fmt.Fprintln(out, event.Message)
 		case event.ExitCode != nil:
 			fmt.Fprintf(out, "Session ended with exit status %d\n", *event.ExitCode)
+		case event.Type == "complete" && event.Signal != "":
+			fmt.Fprintf(out, "Sent signal %s to session\n", event.Signal)
 		}
 	}
 

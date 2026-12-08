@@ -34,11 +34,12 @@ func newCreate() *cobra.Command {
 		short = "Create Fly.io API tokens"
 		long  = `Create a Fly.io API token limited to one app or one organization. Each
 subcommand creates a token with a different scope and prints it to stdout.
-Tokens are valid for 20 years unless you pass a shorter ` + "`--expiry`" + `.
+Fly.io tokens are valid for 20 years unless you pass a shorter ` + "`--expiry`" + `.
 
 Use ` + "`deploy`" + ` for an app's CI token, ` + "`org`" + ` for an organization-wide
 token, ` + "`readonly`" + ` for read-only access to an organization, and ` + "`sprites`" + `
-for a Sprites API token.` + tokenFormatNote
+for a Sprites API token (which defaults to until revoked, up to 1 year, and
+is printed bare without the "FlyV1 " prefix).` + tokenFormatNote
 		usage = "create"
 	)
 
