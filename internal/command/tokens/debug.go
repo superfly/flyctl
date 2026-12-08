@@ -35,6 +35,8 @@ on Fly.io macaroon tokens.`
 		},
 	)
 
+	_ = cmd.Flags().MarkDeprecated("file", "it is ignored")
+
 	return cmd
 }
 

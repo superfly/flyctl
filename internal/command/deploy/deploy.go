@@ -270,6 +270,10 @@ environment variable NO_COLOR=1.`
 		},
 	)
 
+	// --now comes with CommonFlags for fly launch, where it deploys right
+	// away. Deploy doesn't read it.
+	_ = cmd.Flags().MarkDeprecated("now", "it is ignored by fly deploy; use --yes to skip confirmations")
+
 	return cmd
 }
 

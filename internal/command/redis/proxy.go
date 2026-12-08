@@ -43,6 +43,8 @@ For a redis-cli session, use ` + "`fly redis connect`" + ` instead.`
 		flag.Region(),
 	)
 
+	_ = cmd.Flags().MarkDeprecated("region", "it is ignored")
+
 	return cmd
 }
 
