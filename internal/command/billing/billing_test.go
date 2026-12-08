@@ -415,7 +415,7 @@ func TestCommandTree(t *testing.T) {
 		"credits buy":  {"org", "json", "yes", "pay-with", "spt", "no-wait"},
 		"alert":        {"org", "json"},
 		"alert set":    {"org", "json"},
-		"alert clear":  {"org", "json", "yes"},
+		"alert remove": {"org", "json", "yes"},
 		"limit":        {"org", "json"},
 		"limit set":    {"org", "json", "yes", "stop"},
 		"limit remove": {"org", "json", "yes"},

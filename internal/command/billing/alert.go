@@ -40,14 +40,15 @@ billing email when this month's usage invoice, after credits, reaches 90% and
 	set.Example = `  fly billing alert set 100 -o my-org`
 	flag.Add(set, flag.Org(), flag.JSONOutput(), flag.Yes())
 
-	clear := command.New("clear", "Remove the organization's spend alert",
+	remove := command.New("remove", "Remove the organization's spend alert",
 		"Remove the spend alert, so Fly.io sends no more spend emails for this organization. Org admins only.",
 		runAlertClear, command.RequireSession)
-	clear.Args = cobra.NoArgs
-	clear.Example = `  fly billing alert clear -o my-org --yes`
-	flag.Add(clear, flag.Org(), flag.JSONOutput(), flag.Yes())
+	remove.Aliases = []string{"clear"}
+	remove.Args = cobra.NoArgs
+	remove.Example = `  fly billing alert remove -o my-org --yes`
+	flag.Add(remove, flag.Org(), flag.JSONOutput(), flag.Yes())
 
-	cmd.AddCommand(set, clear)
+	cmd.AddCommand(set, remove)
 
 	return cmd
 }
