@@ -42,7 +42,8 @@ Sprites 2 only. Only org admins can set or remove a limit.
 		runLimitSet)
 	setSpriteArgs(set, spriteArgsBeforeLast)
 	set.Args = cobra.RangeArgs(1, 2)
-	flag.Add(set, flag.JSONOutput())
+	set.Example = `  fly sprites limit set my-sprite 50`
+	flag.Add(set, flag.YesNoop(), flag.JSONOutput())
 
 	remove := newCommand("remove [flags] [sprite-name]", "Remove a sprite's spend limit",
 		"Remove the spend limit. If the limit stopped the sprite, it can start again. Org admins only.\n",
@@ -50,6 +51,7 @@ Sprites 2 only. Only org admins can set or remove a limit.
 	setSpriteArgs(remove, spriteArgsName)
 	remove.Aliases = []string{"clear"}
 	remove.Args = cobra.MaximumNArgs(1)
+	remove.Example = `  fly sprites limit remove my-sprite`
 	flag.Add(remove, flag.YesNoop(), flag.JSONOutput())
 
 	cmd.AddCommand(set, remove)

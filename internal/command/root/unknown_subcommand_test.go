@@ -23,7 +23,7 @@ func TestUnknownSubcommands(t *testing.T) {
 		"fly settings autoupdate": true, "fly settings synthetics": true,
 		"fly skills": true, "fly tokens revoke": true, "fly version": true,
 		// These show a sprite's settings, as they do in the sprite CLI.
-		"fly sprites config": true, "fly sprites url": true,
+		"fly sprites config": true, "fly sprites url": true, "fly sprites limit": true,
 	}
 	root := New()
 	root.Use = "fly"
