@@ -674,8 +674,10 @@ func dialBuilderTLS(ctx context.Context, hostname string, proxyFor func(*http.Re
 	}
 	if err = req.Write(conn); err == nil {
 		var resp *http.Response
-		resp, err = http.ReadResponse(bufio.NewReader(conn), req)
+		resp, err = http.ReadResponse(bufio.NewReader(conn), req) //nolint:bodyclose // A successful CONNECT switches to the tunnel. Draining its body would consume tunnel bytes.
 		if err == nil && resp.StatusCode != http.StatusOK {
+			conn.Close()
+			resp.Body.Close()
 			err = fmt.Errorf("builder proxy CONNECT returned HTTP %d", resp.StatusCode)
 		}
 	}
@@ -691,8 +693,10 @@ func dialBuilderTLS(ctx context.Context, hostname string, proxyFor func(*http.Re
 	secured := tls.Client(conn, tlsConfig)
 	if err := secured.HandshakeContext(setupCtx); err != nil {
 		conn.Close()
+
 		return nil, err
 	}
+
 	return secured, nil
 }
 

@@ -75,8 +75,12 @@ func TestWireguardlessBuilderUsesHTTPSProxy(t *testing.T) {
 	if os.Getenv("FLYCTL_TEST_BUILDER_PROXY") == "1" {
 		c, err := wireguardlessHTTPClient("https://builder.invalid")
 		require.NoError(t, err)
-		_, err = c.Get("http://builder.invalid/_ping")
+		resp, err := c.Get("http://builder.invalid/_ping")
+		if resp != nil {
+			resp.Body.Close()
+		}
 		require.ErrorContains(t, err, "proxy CONNECT returned HTTP 407")
+
 		return
 	}
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
