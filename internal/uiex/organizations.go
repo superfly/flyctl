@@ -29,13 +29,17 @@ type Organization struct {
 type BillingStatus string
 
 const (
-	BillingStatusCurrent        BillingStatus = "CURRENT"
-	BillingStatusDelinquent     BillingStatus = "DELINQUENT"
-	BillingStatusPastDue        BillingStatus = "PAST_DUE"
-	BillingStatusSourceRequired BillingStatus = "SOURCE_REQUIRED"
-	BillingStatusSuspended      BillingStatus = "SUSPENDED"
-	BillingStatusTrialActive    BillingStatus = "TRIAL_ACTIVE"
-	BillingStatusTrialEnded     BillingStatus = "TRIAL_ENDED"
+	BillingStatusBillingSuspended        BillingStatus = "BILLING_SUSPENDED"
+	BillingStatusCreditsExhausted        BillingStatus = "CREDITS_EXHAUSTED"
+	BillingStatusCurrent                 BillingStatus = "CURRENT"
+	BillingStatusDelinquent              BillingStatus = "DELINQUENT"
+	BillingStatusPastDue                 BillingStatus = "PAST_DUE"
+	BillingStatusPrepaidCreditsExhausted BillingStatus = "PREPAID_CREDITS_EXHAUSTED"
+	BillingStatusSourceRequired          BillingStatus = "SOURCE_REQUIRED"
+	BillingStatusSpendLimitReached       BillingStatus = "SPEND_LIMIT_REACHED"
+	BillingStatusSuspended               BillingStatus = "SUSPENDED"
+	BillingStatusTrialActive             BillingStatus = "TRIAL_ACTIVE"
+	BillingStatusTrialEnded              BillingStatus = "TRIAL_ENDED"
 )
 
 func (c *Client) ListOrganizations(ctx context.Context, admin bool) ([]Organization, error) {

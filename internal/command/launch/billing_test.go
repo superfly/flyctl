@@ -112,3 +112,22 @@ func TestHeadlessLaunchOtherBillingStatusesUnchanged(t *testing.T) {
 		})
 	}
 }
+
+func TestInteractiveLaunchKnownBillingStatusesDoNotWarn(t *testing.T) {
+	for _, status := range []uiex.BillingStatus{"CREDITS_EXHAUSTED", "PREPAID_CREDITS_EXHAUSTED", "SUSPENDED", "BILLING_SUSPENDED", "SPEND_LIMIT_REACHED"} {
+		t.Run(string(status), func(t *testing.T) {
+			ios, _, stdout, stderr := iostreams.Test()
+			ctx := iostreams.NewContext(context.Background(), ios)
+			require.NoError(t, checkBillingStatus(ctx, &uiex.Organization{Slug: "example-org", BillingStatus: status}, true))
+			require.Empty(t, stdout.String())
+			require.Empty(t, stderr.String())
+		})
+	}
+}
+
+func TestInteractiveLaunchUnknownBillingStatusWarns(t *testing.T) {
+	ios, _, _, stderr := iostreams.Test()
+	ctx := iostreams.NewContext(context.Background(), ios)
+	require.NoError(t, checkBillingStatus(ctx, &uiex.Organization{Slug: "example-org", BillingStatus: "FUTURE_STATUS"}, true))
+	require.Equal(t, "Warning: Unknown billing status: FUTURE_STATUS\n", stderr.String())
+}

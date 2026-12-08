@@ -845,8 +845,8 @@ func checkBillingStatusWithConfirm(ctx context.Context, org *uiex.Organization, 
 
 		return paymentError
 
-	case uiex.BillingStatusCurrent:
-		// Billing is current; continue silently.
+	case uiex.BillingStatusCurrent, uiex.BillingStatusCreditsExhausted, uiex.BillingStatusPrepaidCreditsExhausted,
+		uiex.BillingStatusSuspended, uiex.BillingStatusBillingSuspended, uiex.BillingStatusSpendLimitReached:
 
 	default:
 		// Unknown billing status - log but don't block
