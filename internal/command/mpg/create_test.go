@@ -111,6 +111,11 @@ func TestRunCreatePGMajorVersion(t *testing.T) {
 	}
 }
 
+func TestRunCreateDeveloperPlanWithYes(t *testing.T) {
+	plan, _ := createdPlan(t, "--plan", "developer", "--yes")
+	require.Equal(t, "dev-256", plan)
+}
+
 // --plan names are documented capitalized and matched in any case, but the
 // request has to carry the plan's own key: the backend knows Performance as
 // "Performance" (#4612), which lowercasing the flag could never match.
