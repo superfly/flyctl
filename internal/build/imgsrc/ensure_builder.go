@@ -61,10 +61,7 @@ const defaultImage = "docker-hub-mirror.fly.io/flyio/rchab:sha-9346699"
 const DefaultBuildkitImage = "docker-hub-mirror.fly.io/flyio/buildkit@sha256:0fe49e6f506f0961cb2fc45d56171df0e852229facf352f834090345658b7e1c"
 const appRoleRemoteBuilder = "remote-docker-builder"
 
-const (
-	replacementNameCandidates = 5
-	replacementCreateRetries  = 2
-)
+const replacementNameCandidates = 5
 
 func (p *Provisioner) image() string {
 	if p.buildkitImage != "" {
@@ -79,19 +76,22 @@ func (p *Provisioner) image() string {
 
 // GetRemoteBuilderApp returns the org's first app with appRoleRemoteBuilder, or nil if it none exist
 func (p *Provisioner) GetRemoteBuilderApp(ctx context.Context) (*flaps.App, error) {
-	app, replacementName, err := p.findRemoteBuilder(ctx)
-	if err != nil || app != nil || replacementName == "" {
+	app, replacementName, isReplacement, err := p.findRemoteBuilder(ctx)
+	if err != nil || !isReplacement {
 		return app, err
 	}
 
-	_, app, err = p.EnsureBuilder(ctx, os.Getenv("FLY_REMOTE_BUILDER_REGION"), false)
+	_, app, err = p.ensureDiscoveredBuilder(
+		ctx, os.Getenv("FLY_REMOTE_BUILDER_REGION"), false,
+		app, replacementName, isReplacement,
+	)
 
 	return app, err
 }
 
 // findRemoteBuilder also returns a replacement name when only missing builders
 // were listed. Concurrent callers use the same name so only one owns creation.
-func (p *Provisioner) findRemoteBuilder(ctx context.Context) (*flaps.App, string, error) {
+func (p *Provisioner) findRemoteBuilder(ctx context.Context) (*flaps.App, string, bool, error) {
 	ctx = requestauth.WithOrganizations(ctx, p.orgID)
 	flapsClient := flapsutil.ClientFromContext(ctx)
 
@@ -100,7 +100,7 @@ func (p *Provisioner) findRemoteBuilder(ctx context.Context) (*flaps.App, string
 		AppRole: appRoleRemoteBuilder,
 	})
 	if err != nil {
-		return nil, "", err
+		return nil, "", false, err
 	}
 	var missing *flaps.App
 	for i := range apps {
@@ -114,35 +114,53 @@ func (p *Provisioner) findRemoteBuilder(ctx context.Context) (*flaps.App, string
 				continue
 			}
 			if err != nil {
-				return nil, "", err
+				return nil, "", false, err
 			}
 
 		}
 
-		return app, "", nil
+		return app, "", false, nil
 	}
 	if missing != nil {
+		var replacement *flaps.App
+		var readyReplacement *flaps.App
 		for i := range replacementNameCandidates {
 			replacementName := replacementBuilderName(missing.Name, i)
-			replacement, err := flapsClient.GetApp(ctx, replacementName)
+			candidate, err := flapsClient.GetApp(ctx, replacementName)
 			if err == nil {
-				if replacement.AppRole == appRoleRemoteBuilder {
-					return replacement, "", nil
+				if candidate.AppRole == appRoleRemoteBuilder {
+					replacement = candidate
+					if candidate.MachineCount == 1 && candidate.VolumeCount == 1 {
+						readyReplacement = candidate
+					}
 				}
 
 				continue
 			}
 			if !errors.Is(err, flaps.ErrFlapsNotFound) {
-				return nil, "", err
+				return nil, "", false, err
 			}
 
-			return nil, replacementName, nil
+			if readyReplacement != nil {
+				return readyReplacement, replacementName, true, nil
+			}
+			if replacement != nil {
+				return replacement, replacementName, true, nil
+			}
+
+			return nil, replacementName, true, nil
+		}
+		if readyReplacement != nil {
+			return readyReplacement, "", true, nil
+		}
+		if replacement != nil {
+			return replacement, "", true, nil
 		}
 
-		return nil, "", fmt.Errorf("could not find an available replacement name for builder %s", missing.Name)
+		return nil, "", false, fmt.Errorf("could not find an available replacement name for builder %s", missing.Name)
 	}
 
-	return nil, "", nil
+	return nil, "", false, nil
 }
 
 func replacementBuilderName(staleName string, candidate int) string {
@@ -156,18 +174,29 @@ func replacementBuilderName(staleName string, candidate int) string {
 }
 
 func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, recreateBuilder bool) (*fly.Machine, *flaps.App, error) {
-	return p.ensureBuilder(ctx, region, recreateBuilder, replacementCreateRetries)
+	return p.ensureBuilder(ctx, region, recreateBuilder)
 }
 
-func (p *Provisioner) ensureBuilder(ctx context.Context, region string, recreateBuilder bool, createRetries int) (*fly.Machine, *flaps.App, error) {
-	ctx = requestauth.WithOrganizations(ctx, p.orgID)
-	ctx, span := tracing.GetTracer().Start(ctx, "ensure_builder")
-	defer span.End()
-
-	builderApp, builderName, err := p.findRemoteBuilder(ctx)
+func (p *Provisioner) ensureBuilder(ctx context.Context, region string, recreateBuilder bool) (*fly.Machine, *flaps.App, error) {
+	builderApp, builderName, isReplacement, err := p.findRemoteBuilder(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
+
+	return p.ensureDiscoveredBuilder(ctx, region, recreateBuilder, builderApp, builderName, isReplacement)
+}
+
+func (p *Provisioner) ensureDiscoveredBuilder(
+	ctx context.Context,
+	region string,
+	recreateBuilder bool,
+	builderApp *flaps.App,
+	builderName string,
+	isReplacement bool,
+) (*fly.Machine, *flaps.App, error) {
+	ctx = requestauth.WithOrganizations(ctx, p.orgID)
+	ctx, span := tracing.GetTracer().Start(ctx, "ensure_builder")
+	defer span.End()
 
 	if !recreateBuilder {
 		if builderApp != nil {
@@ -186,7 +215,9 @@ func (p *Provisioner) ensureBuilder(ctx context.Context, region string, recreate
 			return nil, nil, err
 		}
 
-		if builderApp != nil && builderApp.Status == "pending" && builderApp.MachineCount == 0 && builderApp.VolumeCount == 0 &&
+		waitForProvisioning := builderApp != nil && (isReplacement ||
+			(builderApp.Status == "pending" && builderApp.MachineCount == 0 && builderApp.VolumeCount == 0))
+		if waitForProvisioning &&
 			(validateBuilderErr == NoBuilderVolume || validateBuilderErr == InvalidMachineCount) {
 			builderMachine, err = p.waitForPendingBuilder(ctx, builderApp, err)
 			if err == nil {
@@ -212,7 +243,14 @@ func (p *Provisioner) ensureBuilder(ctx context.Context, region string, recreate
 			}
 		}
 
-		if validateBuilderErr != NoBuilderApp {
+		preserveReplacement := isReplacement &&
+			(validateBuilderErr == NoBuilderVolume || validateBuilderErr == InvalidMachineCount)
+		if preserveReplacement {
+			if builderName == "" {
+				return nil, nil, fmt.Errorf("replacement builder %s is still provisioning: %w", builderApp.Name, validateBuilderErr)
+			}
+			span.AddEvent(fmt.Sprintf("leaving incomplete replacement %s and trying %s", builderApp.Name, builderName))
+		} else if validateBuilderErr != NoBuilderApp {
 			span.AddEvent(fmt.Sprintf("deleting existing invalid builder due to %s", validateBuilderErr))
 			flapsClient := flapsutil.ClientFromContext(ctx)
 			err := flapsClient.DeleteApp(ctx, builderApp.Name)
@@ -239,21 +277,28 @@ func (p *Provisioner) ensureBuilder(ctx context.Context, region string, recreate
 		}
 	}
 
-	isReplacement := builderName != ""
-	if !isReplacement {
+	creatingReplacement := builderName != ""
+	if !creatingReplacement {
 		builderName = "fly-builder-" + haikunator.Haikunator().Build()
 	}
 	span.SetAttributes(attribute.String("builder_name", builderName))
 	// we want to lauch the machine to the builder
 	app, machine, err := p.createBuilder(ctx, region, builderName)
 	if err != nil {
-		if isReplacement && createRetries > 0 && flaps.IsNameTakenError(err) {
+		if creatingReplacement && flaps.IsNameTakenError(err) {
 			flapsClient := flapsutil.ClientFromContext(ctx)
 			if waitErr := flapsClient.WaitForApp(ctx, builderName); waitErr != nil {
 				return nil, nil, fmt.Errorf("waiting for replacement builder %s: %w", builderName, waitErr)
 			}
+			winner, getErr := flapsClient.GetApp(ctx, builderName)
+			if getErr != nil {
+				return nil, nil, fmt.Errorf("getting replacement builder %s: %w", builderName, getErr)
+			}
+			if winner.AppRole != appRoleRemoteBuilder {
+				return nil, nil, fmt.Errorf("replacement builder name %s is owned by an app with role %q", builderName, winner.AppRole)
+			}
 
-			return p.ensureBuilder(ctx, region, false, createRetries-1)
+			return p.ensureDiscoveredBuilder(ctx, region, false, winner, "", true)
 		}
 		tracing.RecordError(ctx, span, err, "error creating builder")
 

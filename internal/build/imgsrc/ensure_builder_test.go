@@ -45,13 +45,11 @@ func TestGetRemoteBuilderAppReplacesMissingPendingApp(t *testing.T) {
 	var replacement string
 	var replacementApp *flaps.App
 	client.EXPECT().GetApp(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, name string) (*flaps.App, error) {
-		if name == stale.Name || replacementApp == nil {
-			return nil, missing
+		if replacementApp != nil && name == replacement {
+			return replacementApp, nil
 		}
 
-		require.Equal(t, replacement, name)
-
-		return replacementApp, nil
+		return nil, missing
 	}).AnyTimes()
 	conflict := &flaps.FlapsError{ResponseStatusCode: 422, OriginalError: errors.New("Name has already been taken")}
 	client.EXPECT().CreateApp(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req flaps.CreateAppRequest) (*flaps.App, error) {
@@ -83,6 +81,28 @@ func TestGetRemoteBuilderAppReplacesMissingPendingApp(t *testing.T) {
 	require.Equal(t, replacement, app.Name)
 }
 
+func TestGetRemoteBuilderAppPreservesReplacementName(t *testing.T) {
+	p := NewProvisionerUiexOrg(&uiex.Organization{Slug: "bigorg", InternalNumericID: 7})
+	client := NewMockFlapsClient(gomock.NewController(t))
+	ctx := flapsutil.NewContextWithClient(testingContext(t), client)
+	stale := flaps.App{Name: "fly-builder-stale", Status: "pending", AppRole: appRoleRemoteBuilder}
+	req := flaps.ListAppsRequest{OrgSlug: "bigorg", AppRole: appRoleRemoteBuilder}
+	client.EXPECT().ListApps(gomock.Any(), req).Return([]flaps.App{stale}, nil)
+	missing := &flaps.FlapsError{ResponseStatusCode: 404, OriginalError: errors.New("Could not find App")}
+	replacement := replacementBuilderName(stale.Name, 0)
+	client.EXPECT().GetApp(gomock.Any(), stale.Name).Return(nil, missing)
+	client.EXPECT().GetApp(gomock.Any(), replacement).Return(nil, missing)
+	reachedCreate := errors.New("reached deterministic CreateApp")
+	client.EXPECT().CreateApp(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req flaps.CreateAppRequest) (*flaps.App, error) {
+		require.Equal(t, replacement, req.Name)
+
+		return nil, reachedCreate
+	})
+
+	_, err := p.GetRemoteBuilderApp(ctx)
+	require.ErrorIs(t, err, reachedCreate)
+}
+
 func TestFindRemoteBuilderSkipsReplacementNameOwnedByAnotherRole(t *testing.T) {
 	p := NewProvisionerUiexOrg(&uiex.Organization{Slug: "bigorg", InternalNumericID: 7})
 	client := NewMockFlapsClient(gomock.NewController(t))
@@ -102,10 +122,11 @@ func TestFindRemoteBuilderSkipsReplacementNameOwnedByAnotherRole(t *testing.T) {
 	}, nil)
 	client.EXPECT().GetApp(gomock.Any(), secondCandidate).Return(nil, missing)
 
-	app, replacement, err := p.findRemoteBuilder(ctx)
+	app, replacement, isReplacement, err := p.findRemoteBuilder(ctx)
 	require.NoError(t, err)
 	require.Nil(t, app)
 	require.Equal(t, secondCandidate, replacement)
+	require.True(t, isReplacement)
 }
 
 func TestEnsureBuilderReplacesAbandonedPendingApp(t *testing.T) {
@@ -159,6 +180,90 @@ func TestEnsureBuilderWaitsForPendingApp(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "machine", machine.ID)
 		require.Equal(t, app.Name, builderApp.Name)
+	})
+}
+
+func TestEnsureBuilderWaitsForDeployedReplacement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := NewProvisionerUiexOrg(&uiex.Organization{Slug: "bigorg", InternalNumericID: 7})
+		client := NewMockFlapsClient(gomock.NewController(t))
+		ctx := flapsutil.NewContextWithClient(testingContext(t), client)
+		stale := flaps.App{Name: "fly-builder-stale", Status: "pending", AppRole: appRoleRemoteBuilder}
+		replacement := flaps.App{
+			Name:    replacementBuilderName(stale.Name, 0),
+			Status:  "deployed",
+			AppRole: appRoleRemoteBuilder,
+		}
+		client.EXPECT().ListApps(gomock.Any(), gomock.Any()).Return([]flaps.App{stale}, nil)
+		missing := &flaps.FlapsError{ResponseStatusCode: 404, OriginalError: errors.New("Could not find App")}
+		client.EXPECT().GetApp(gomock.Any(), stale.Name).Return(nil, missing)
+		client.EXPECT().GetApp(gomock.Any(), replacement.Name).Return(&replacement, nil)
+		client.EXPECT().GetApp(gomock.Any(), replacementBuilderName(stale.Name, 1)).Return(nil, missing)
+		volumeChecks := 0
+		client.EXPECT().GetVolumes(gomock.Any(), replacement.Name).DoAndReturn(func(context.Context, string) ([]fly.Volume, error) {
+			volumeChecks++
+			if volumeChecks < 3 {
+				return nil, nil
+			}
+
+			return []fly.Volume{{ID: "vol"}}, nil
+		}).AnyTimes()
+		client.EXPECT().List(gomock.Any(), replacement.Name, "").Return([]*fly.Machine{{ID: "machine", State: "started"}}, nil)
+
+		machine, builderApp, err := p.EnsureBuilder(ctx, "ord", false)
+		require.NoError(t, err)
+		require.Equal(t, "machine", machine.ID)
+		require.Equal(t, replacement.Name, builderApp.Name)
+	})
+}
+
+func TestEnsureBuilderDoesNotDeleteIncompleteReplacement(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := NewProvisionerUiexOrg(&uiex.Organization{Slug: "bigorg", InternalNumericID: 7})
+		client := NewMockFlapsClient(gomock.NewController(t))
+		ctx := flapsutil.NewContextWithClient(testingContext(t), client)
+		stale := flaps.App{Name: "fly-builder-stale", Status: "pending", AppRole: appRoleRemoteBuilder}
+		firstName := replacementBuilderName(stale.Name, 0)
+		secondName := replacementBuilderName(stale.Name, 1)
+		replacement := flaps.App{Name: firstName, Status: "deployed", AppRole: appRoleRemoteBuilder}
+		client.EXPECT().ListApps(gomock.Any(), gomock.Any()).Return([]flaps.App{stale}, nil)
+		missing := &flaps.FlapsError{ResponseStatusCode: 404, OriginalError: errors.New("Could not find App")}
+		client.EXPECT().GetApp(gomock.Any(), stale.Name).Return(nil, missing)
+		client.EXPECT().GetApp(gomock.Any(), firstName).Return(&replacement, nil)
+		client.EXPECT().GetApp(gomock.Any(), secondName).Return(nil, missing)
+		client.EXPECT().GetVolumes(gomock.Any(), firstName).Return(nil, nil).AnyTimes()
+		reachedCreate := errors.New("reached next deterministic CreateApp")
+		client.EXPECT().CreateApp(gomock.Any(), gomock.Any()).DoAndReturn(func(_ context.Context, req flaps.CreateAppRequest) (*flaps.App, error) {
+			require.Equal(t, secondName, req.Name)
+
+			return nil, reachedCreate
+		})
+
+		_, _, err := p.EnsureBuilder(ctx, "ord", false)
+		require.ErrorIs(t, err, reachedCreate)
+	})
+}
+
+func TestEnsureBuilderDoesNotDeleteIncompleteCreateWinner(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		p := NewProvisionerUiexOrg(&uiex.Organization{Slug: "bigorg", InternalNumericID: 7})
+		client := NewMockFlapsClient(gomock.NewController(t))
+		ctx := flapsutil.NewContextWithClient(testingContext(t), client)
+		stale := flaps.App{Name: "fly-builder-stale", Status: "pending", AppRole: appRoleRemoteBuilder}
+		replacementName := replacementBuilderName(stale.Name, 0)
+		client.EXPECT().ListApps(gomock.Any(), gomock.Any()).Return([]flaps.App{stale}, nil)
+		missing := &flaps.FlapsError{ResponseStatusCode: 404, OriginalError: errors.New("Could not find App")}
+		client.EXPECT().GetApp(gomock.Any(), stale.Name).Return(nil, missing)
+		client.EXPECT().GetApp(gomock.Any(), replacementName).Return(nil, missing)
+		conflict := &flaps.FlapsError{ResponseStatusCode: 422, OriginalError: errors.New("Name has already been taken")}
+		client.EXPECT().CreateApp(gomock.Any(), gomock.Any()).Return(nil, conflict)
+		client.EXPECT().WaitForApp(gomock.Any(), replacementName).Return(nil)
+		winner := flaps.App{Name: replacementName, Status: "deployed", AppRole: appRoleRemoteBuilder}
+		client.EXPECT().GetApp(gomock.Any(), replacementName).Return(&winner, nil)
+		client.EXPECT().GetVolumes(gomock.Any(), replacementName).Return(nil, nil).AnyTimes()
+
+		_, _, err := p.EnsureBuilder(ctx, "ord", false)
+		require.ErrorContains(t, err, "is still provisioning")
 	})
 }
 
