@@ -226,9 +226,106 @@ func runServer(ctx context.Context) error {
 	for _, cmd := range COMMANDS {
 		// Create a tool function for each command
 		tool := func(ctx context.Context, request mcpGo.CallToolRequest) (*mcpGo.CallToolResult, error) {
-			args, err := toolArgs(cmd, request.Params.Arguments)
-			if err != nil {
-				return nil, err
+			// Extract arguments from the request
+			args := make(map[string]string)
+			argMap, ok := request.Params.Arguments.(map[string]any)
+			if !ok {
+				return nil, fmt.Errorf("invalid arguments: expected map[string]any")
+			}
+			for argName, argValue := range argMap {
+				description, ok := cmd.ToolArgs[argName]
+				if !ok {
+					return nil, fmt.Errorf("unknown argument %s", argName)
+				}
+
+				// Accept and drop deprecated arguments, so calls written
+				// before an argument was removed keep working.
+				if description.Deprecated {
+					continue
+				}
+
+				if description.Required && argValue == nil {
+					return nil, fmt.Errorf("argument %s is required", argName)
+				}
+
+				switch description.Type {
+				case "string":
+					if strValue, ok := argValue.(string); ok {
+						args[argName] = strValue
+					} else {
+						return nil, fmt.Errorf("argument %s must be a string", argName)
+					}
+				case "enum":
+					if strValue, ok := argValue.(string); ok {
+						if !slices.Contains(description.Enum, strValue) {
+							return nil, fmt.Errorf("argument %s must be one of %v", argName, description.Enum)
+						}
+						args[argName] = strValue
+					} else {
+						return nil, fmt.Errorf("argument %s must be a string", argName)
+					}
+				case "array":
+					if arrValue, ok := argValue.([]any); ok {
+						if len(arrValue) > 0 {
+							strArr := make([]string, len(arrValue))
+							for i, v := range arrValue {
+								if str, ok := v.(string); ok {
+									strArr[i] = str
+								} else {
+									return nil, fmt.Errorf("argument %s must be an array of strings", argName)
+								}
+							}
+							args[argName] = strings.Join(strArr, ",")
+						}
+					} else {
+						return nil, fmt.Errorf("argument %s must be an array of strings", argName)
+					}
+				case "hash":
+					if arrValue, ok := argValue.([]any); ok {
+						if len(arrValue) > 0 {
+							strArr := make([]string, len(arrValue))
+							for i, v := range arrValue {
+								if str, ok := v.(string); ok {
+									// Simple shell escaping: wrap value in single quotes and escape any single quotes inside
+									str = "'" + strings.ReplaceAll(str, "'", "'\\''") + "'"
+									strArr[i] = str
+								} else {
+									return nil, fmt.Errorf("argument %s must be an array of strings", argName)
+								}
+							}
+							args[argName] = strings.Join(strArr, " ")
+						}
+					} else {
+						return nil, fmt.Errorf("argument %s must be an array of strings", argName)
+					}
+				case "number":
+					if numValue, ok := argValue.(float64); ok {
+						args[argName] = strconv.FormatFloat(numValue, 'f', -1, 64)
+					} else {
+						return nil, fmt.Errorf("argument %s must be a number", argName)
+					}
+				case "boolean":
+					if boolValue, ok := argValue.(bool); ok {
+						args[argName] = strconv.FormatBool(boolValue)
+					} else {
+						return nil, fmt.Errorf("argument %s must be a boolean", argName)
+					}
+				default:
+					return nil, fmt.Errorf("unsupported argument type %s for argument %s", description.Type, argName)
+				}
+			}
+
+			// Check for required arguments and fill in defaults
+			for argName, description := range cmd.ToolArgs {
+				if description.Required {
+					if _, ok := args[argName]; !ok {
+						return nil, fmt.Errorf("missing required argument %s", argName)
+					}
+				} else if description.Default != "" {
+					if _, ok := args[argName]; !ok {
+						args[argName] = description.Default
+					}
+				}
 			}
 
 			// Call the builder function to get the command arguments
@@ -426,111 +523,4 @@ func getAccessToken(ctx context.Context) string {
 	}
 
 	return token
-}
-
-// toolArgs checks the arguments of a tool call against cmd's ToolArgs and
-// returns them as strings for cmd's Builder, with defaults filled in.
-// Deprecated arguments are accepted but dropped, so calls written before an
-// argument was removed keep working.
-func toolArgs(cmd mcpServer.FlyCommand, arguments any) (map[string]string, error) {
-	args := make(map[string]string)
-	argMap, ok := arguments.(map[string]any)
-	if !ok {
-		return nil, fmt.Errorf("invalid arguments: expected map[string]any")
-	}
-	for argName, argValue := range argMap {
-		description, ok := cmd.ToolArgs[argName]
-		if !ok {
-			return nil, fmt.Errorf("unknown argument %s", argName)
-		}
-
-		if description.Deprecated {
-			continue
-		}
-
-		if description.Required && argValue == nil {
-			return nil, fmt.Errorf("argument %s is required", argName)
-		}
-
-		switch description.Type {
-		case "string":
-			if strValue, ok := argValue.(string); ok {
-				args[argName] = strValue
-			} else {
-				return nil, fmt.Errorf("argument %s must be a string", argName)
-			}
-		case "enum":
-			if strValue, ok := argValue.(string); ok {
-				if !slices.Contains(description.Enum, strValue) {
-					return nil, fmt.Errorf("argument %s must be one of %v", argName, description.Enum)
-				}
-				args[argName] = strValue
-			} else {
-				return nil, fmt.Errorf("argument %s must be a string", argName)
-			}
-		case "array":
-			if arrValue, ok := argValue.([]any); ok {
-				if len(arrValue) > 0 {
-					strArr := make([]string, len(arrValue))
-					for i, v := range arrValue {
-						if str, ok := v.(string); ok {
-							strArr[i] = str
-						} else {
-							return nil, fmt.Errorf("argument %s must be an array of strings", argName)
-						}
-					}
-					args[argName] = strings.Join(strArr, ",")
-				}
-			} else {
-				return nil, fmt.Errorf("argument %s must be an array of strings", argName)
-			}
-		case "hash":
-			if arrValue, ok := argValue.([]any); ok {
-				if len(arrValue) > 0 {
-					strArr := make([]string, len(arrValue))
-					for i, v := range arrValue {
-						if str, ok := v.(string); ok {
-							// Simple shell escaping: wrap value in single quotes and escape any single quotes inside
-							str = "'" + strings.ReplaceAll(str, "'", "'\\''") + "'"
-							strArr[i] = str
-						} else {
-							return nil, fmt.Errorf("argument %s must be an array of strings", argName)
-						}
-					}
-					args[argName] = strings.Join(strArr, " ")
-				}
-			} else {
-				return nil, fmt.Errorf("argument %s must be an array of strings", argName)
-			}
-		case "number":
-			if numValue, ok := argValue.(float64); ok {
-				args[argName] = strconv.FormatFloat(numValue, 'f', -1, 64)
-			} else {
-				return nil, fmt.Errorf("argument %s must be a number", argName)
-			}
-		case "boolean":
-			if boolValue, ok := argValue.(bool); ok {
-				args[argName] = strconv.FormatBool(boolValue)
-			} else {
-				return nil, fmt.Errorf("argument %s must be a boolean", argName)
-			}
-		default:
-			return nil, fmt.Errorf("unsupported argument type %s for argument %s", description.Type, argName)
-		}
-	}
-
-	// Check for required arguments and fill in defaults
-	for argName, description := range cmd.ToolArgs {
-		if description.Required {
-			if _, ok := args[argName]; !ok {
-				return nil, fmt.Errorf("missing required argument %s", argName)
-			}
-		} else if description.Default != "" {
-			if _, ok := args[argName]; !ok {
-				args[argName] = description.Default
-			}
-		}
-	}
-
-	return args, nil
 }
