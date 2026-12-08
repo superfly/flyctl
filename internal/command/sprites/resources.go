@@ -49,9 +49,12 @@ func resourceFlags(create bool) []flag.Flag {
 				Name:        "ephemeral-disk",
 				Description: "Rebuild the sprite's disk from its image at every cold start. A sprite with one has no checkpoints",
 			},
+			// Hidden until Sprite secrets have had a security audit; it still
+			// works for anyone already using it.
 			flag.StringArray{
 				Name:        "secret",
 				Description: "Secret environment variable for every process in the sprite, as NAME=VALUE (can be repeated)",
+				Hidden:      true,
 			},
 		)
 	}
