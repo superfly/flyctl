@@ -5,6 +5,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"errors"
+	"fmt"
 	"log"
 	"net"
 	"net/http"
@@ -50,11 +51,11 @@ func (w *depotWorker) buildkitClient(ctx context.Context) (*client.Client, error
 		if w.machine.Cert != "" {
 			cert, err := tls.X509KeyPair([]byte(w.machine.Cert), []byte(w.machine.Key))
 			if err != nil {
-				return nil, err
+				return nil, fmt.Errorf("could not read certificate/key: %w", err)
 			}
 			roots := x509.NewCertPool()
 			if !roots.AppendCertsFromPEM([]byte(w.machine.CACert)) {
-				return nil, errors.New("invalid Depot worker CA")
+				return nil, errors.New("failed to append ca certs for Depot worker")
 			}
 			cfg := &tls.Config{ServerName: w.machine.ServerName, RootCAs: roots, Certificates: []tls.Certificate{cert}}
 			opts = append(opts, client.WithGRPCDialOption(grpc.WithTransportCredentials(credentials.NewTLS(cfg))))

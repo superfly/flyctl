@@ -8,15 +8,25 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+
+	xproxy "golang.org/x/net/proxy"
 )
 
-// dialDepotProxy opens a CONNECT tunnel for the worker's gRPC connection.
+// dialDepotProxy opens a proxy tunnel for the worker's gRPC connection.
 func dialDepotProxy(ctx context.Context, target string, proxy *url.URL) (net.Conn, error) {
 	dialer := &net.Dialer{}
 	var err error
 	var conn net.Conn
 	port := proxy.Port()
 	switch proxy.Scheme {
+	case "socks5", "socks5h":
+		socks, err := xproxy.FromURL(proxy, dialer)
+		if err != nil {
+			return nil, err
+		}
+
+		// Both built-in SOCKS5 schemes implement ContextDialer.
+		return socks.(xproxy.ContextDialer).DialContext(ctx, "tcp", target)
 	case "http":
 		if port == "" {
 			port = "80"

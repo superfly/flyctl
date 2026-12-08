@@ -129,3 +129,44 @@ func TestDepotProxyStalledConnect(t *testing.T) {
 		t.Fatal("canceled CONNECT is still waiting")
 	}
 }
+
+func TestDepotSOCKSProxyResolvesWorkerName(t *testing.T) {
+	for _, scheme := range []string{"socks5", "socks5h"} {
+		t.Run(scheme, func(t *testing.T) {
+			listener, err := net.Listen("tcp", "127.0.0.1:0")
+			require.NoError(t, err)
+			defer listener.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+			defer cancel()
+			result := make(chan error, 1)
+			go func() {
+				conn, err := dialDepotProxy(ctx, "worker.invalid:443", &url.URL{Scheme: scheme, Host: listener.Addr().String()})
+				if conn != nil {
+					conn.Close()
+				}
+				result <- err
+			}()
+			deadline, _ := ctx.Deadline()
+			require.NoError(t, listener.(*net.TCPListener).SetDeadline(deadline))
+			peer, err := listener.Accept()
+			require.NoError(t, err)
+			defer peer.Close()
+			require.NoError(t, peer.SetDeadline(deadline))
+			read := func(n int) []byte {
+				buf := make([]byte, n)
+				_, err := io.ReadFull(peer, buf)
+				require.NoError(t, err)
+				return buf
+			}
+			require.Equal(t, []byte{5, 1, 0}, read(3))
+			_, err = peer.Write([]byte{5, 0})
+			require.NoError(t, err)
+			require.Equal(t, []byte{5, 1, 0, 3, 14}, read(5))
+			require.Equal(t, "worker.invalid", string(read(14)))
+			require.Equal(t, []byte{1, 187}, read(2))
+			_, err = peer.Write([]byte{5, 0, 0, 1, 127, 0, 0, 1, 0, 0})
+			require.NoError(t, err)
+			require.NoError(t, <-result)
+		})
+	}
+}
