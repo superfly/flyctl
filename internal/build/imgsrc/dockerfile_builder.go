@@ -489,7 +489,7 @@ func runBuildKitBuild(ctx context.Context, docker *dockerclient.Client, opts Ima
 	dialer := func(ctx context.Context, _ string) (net.Conn, error) {
 		return dialDockerBuildkit(ctx, docker, opts.AppName, builderPassword)
 	}
-	bc, err := client.New(ctx, "", client.WithContextDialer(dialer))
+	bc, err := client.New(buildkitTracingContext(ctx), "", client.WithContextDialer(dialer))
 	if err != nil {
 		return "", err
 	}

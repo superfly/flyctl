@@ -41,6 +41,7 @@ func (w *depotWorker) buildkitClient(ctx context.Context) (*client.Client, error
 	if err != nil {
 		return nil, err
 	}
+	ctx = buildkitTracingContext(ctx)
 	var c *client.Client
 	if proxy == nil {
 		c, err = w.machine.Client(ctx)
