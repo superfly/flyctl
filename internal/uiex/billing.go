@@ -182,6 +182,7 @@ func (c *Client) SetSpendLimit(ctx context.Context, orgSlug string, amountCents 
 	if err := c.billingDo(ctx, http.MethodPut, orgBillingPath(orgSlug, "/spend_limit"), in, &out); err != nil {
 		return nil, err
 	}
+
 	return out.SpendLimit, nil
 }
 
