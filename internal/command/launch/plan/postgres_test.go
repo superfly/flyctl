@@ -445,10 +445,14 @@ func TestDefaultPostgres_ManagedPlanFollowsOrganization(t *testing.T) {
 		plans    []flaps.ManagedPostgresPlan
 		plansErr error
 		want     string
+		wantErr  bool
 	}{
 		{name: "Free organization gets Developer", plans: []flaps.ManagedPostgresPlan{{Plan: "dev-256"}}, want: "dev-256"},
 		{name: "paid organization gets Basic", plans: []flaps.ManagedPostgresPlan{{Plan: "dev-256"}, {Plan: "basic"}, {Plan: "starter"}}, want: "basic"},
 		{name: "failed lookup falls back to Basic", plansErr: errors.New("lookup failed"), want: "basic"},
+		{name: "no plans fails, as fly mpg create does", plans: []flaps.ManagedPostgresPlan{}, wantErr: true},
+		{name: "canceled lookup fails", plansErr: context.Canceled, wantErr: true},
+		{name: "timed-out lookup fails", plansErr: context.DeadlineExceeded, wantErr: true},
 	}
 
 	for _, tt := range tests {
@@ -471,6 +475,12 @@ func TestDefaultPostgres_ManagedPlanFollowsOrganization(t *testing.T) {
 			})
 
 			result, err := DefaultPostgres(ctx, &LaunchPlan{AppName: "test-app", OrgSlug: "test-org", RegionCode: "iad"}, true)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("expected an error, got plan %+v", result)
+				}
+				return
+			}
 			if err != nil {
 				t.Fatalf("unexpected error: %v", err)
 			}

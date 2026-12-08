@@ -2,6 +2,7 @@ package mpg
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 
@@ -102,12 +103,14 @@ var MPGPlans = map[string]PlanDetails{
 // DefaultPlanForOrg returns the plan fly mpg create would default to for the
 // organization: Basic if it can use it, otherwise the cheapest plan it can use
 // (Developer for Free organizations). ctx must carry the organization's
-// request auth (requestauth.WithOrganizations). If the lookup fails, it
-// returns Basic and the error, so callers can warn and carry on as before.
+// request auth (requestauth.WithOrganizations). Like fly mpg create, it fails
+// if the organization has no plans or the lookup was canceled or timed out.
+// If the lookup fails otherwise, it returns Basic and the error, so callers
+// can warn and carry on.
 func DefaultPlanForOrg(ctx context.Context, orgSlug string) (string, error) {
 	plans, err := availablePlans(ctx, orgSlug)
-	if len(plans) == 0 {
-		return "basic", err
+	if err != nil && (len(plans) == 0 || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)) {
+		return "", err
 	}
 
 	return defaultPlan(plans), err

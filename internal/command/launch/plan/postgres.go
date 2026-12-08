@@ -2,7 +2,6 @@ package plan
 
 import (
 	"context"
-	"errors"
 	"fmt"
 
 	fly "github.com/superfly/fly-go"
@@ -70,7 +69,11 @@ func DefaultPostgres(ctx context.Context, plan *LaunchPlan, mpgEnabled bool) (Po
 		if isInteractive {
 			if err == nil && validRegion {
 				// Managed postgres is available in this region, use it
-				return createManagedPostgresPlan(ctx, plan, defaultManagedPostgresPlan(ctx, orgSlug)), nil
+				planType, err := defaultManagedPostgresPlan(ctx, orgSlug)
+				if err != nil {
+					return PostgresPlan{}, err
+				}
+				return createManagedPostgresPlan(ctx, plan, planType), nil
 			}
 
 			// Offer to switch to a nearby region that supports managed postgres
@@ -150,7 +153,11 @@ func handleForcedManagedPostgres(ctx context.Context, plan *LaunchPlan) (Postgre
 
 	if err == nil && validRegion {
 		// Region supports managed postgres
-		return createManagedPostgresPlan(ctx, plan, defaultManagedPostgresPlan(ctx, orgSlug)), nil
+		planType, err := defaultManagedPostgresPlan(ctx, orgSlug)
+		if err != nil {
+			return PostgresPlan{}, err
+		}
+		return createManagedPostgresPlan(ctx, plan, planType), nil
 	}
 
 	// Region doesn't support managed postgres
@@ -222,22 +229,30 @@ func handleInteractiveRegionSwitch(ctx context.Context, plan *LaunchPlan, orgSlu
 		fmt.Fprintf(io.Out, "Switched to region %s (%s) for Managed Postgres support.\nYour app will now launch in this region.\n", selectedRegion.Name, selectedRegion.Code)
 	}
 
-	return createManagedPostgresPlan(ctx, plan, defaultManagedPostgresPlan(ctx, orgSlug)), nil
+	planType, err := defaultManagedPostgresPlan(ctx, orgSlug)
+	if err != nil {
+		return PostgresPlan{}, err
+	}
+	return createManagedPostgresPlan(ctx, plan, planType), nil
 }
 
 // defaultManagedPostgresPlan picks the plan fly mpg create would: Basic if the
 // organization can use it, otherwise the cheapest one it can (Developer for
-// Free organizations, which can't use Basic). If the lookup fails, it warns and
-// uses Basic, as launch did before.
-func defaultManagedPostgresPlan(ctx context.Context, orgSlug string) string {
+// Free organizations, which can't use Basic). Like fly mpg create, it fails if
+// the organization has no plans or the lookup was canceled or timed out; if the
+// lookup fails otherwise, it warns and uses Basic.
+func defaultManagedPostgresPlan(ctx context.Context, orgSlug string) (string, error) {
 	planType, err := mpg.DefaultPlanForOrg(ctx, orgSlug)
-	if err != nil && !errors.Is(err, context.Canceled) {
+	if planType == "" {
+		return "", err
+	}
+	if err != nil {
 		if io := iostreams.FromContext(ctx); io != nil {
 			fmt.Fprintf(io.ErrOut, "Warning: %v. Defaulting to the %s Managed Postgres plan.\n", err, mpg.MPGPlans[planType].Name)
 		}
 	}
 
-	return planType
+	return planType, nil
 }
 
 type FlyPostgresPlan struct {
