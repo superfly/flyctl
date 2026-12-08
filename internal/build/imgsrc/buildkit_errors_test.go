@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"strings"
 	"testing"
 
 	gatewaypb "github.com/moby/buildkit/frontend/gateway/pb"
@@ -12,6 +11,7 @@ import (
 	"github.com/moby/buildkit/util/grpcerrors"
 	pkgerrors "github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -60,13 +60,13 @@ func TestIsBuilderHTTPSUnsupported(t *testing.T) {
 }
 
 func TestWithBuilderCacheRecoveryAdvice(t *testing.T) {
-	const advice = "The remote builder cache is damaged. Recreating the shared builder discards its cache and can interrupt other builds. Wait for other builds to finish, then rerun: fly deploy --recreate-builder"
+	const advice = "The remote builder cache is damaged. Recreating the shared builder discards its cache and can interrupt other builds. Wait for other builds to finish, then add --recreate-builder to the same fly deploy command."
 
 	for _, tc := range []struct {
-		name          string
-		err           error
-		remoteBuilder bool
-		wantAdvice    bool
+		name        string
+		err         error
+		recreatable bool
+		wantAdvice  bool
 	}{
 		{"bare BuildKit status", fromBuilder(errors.New("unlazy requires an applier")), true, true},
 		{"cache-key BuildKit status", fromBuilder(errors.New("failed to compute cache key: unlazy requires an applier")), true, true},
@@ -76,8 +76,9 @@ func TestWithBuilderCacheRecoveryAdvice(t *testing.T) {
 		{"RUN step exits non-zero", &gatewaypb.ExitError{ExitCode: 1}, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := withBuilderCacheRecoveryAdvice(tc.err, tc.remoteBuilder)
-			assert.Equal(t, tc.wantAdvice, strings.Contains(got.Error(), advice))
+			got := withBuilderCacheRecoveryAdvice(tc.err, tc.recreatable)
+			assert.Equal(t, tc.wantAdvice, flyerr.GetErrorSuggestion(got) == advice)
+			assert.Equal(t, tc.err.Error(), got.Error())
 			assert.ErrorIs(t, got, tc.err)
 		})
 	}

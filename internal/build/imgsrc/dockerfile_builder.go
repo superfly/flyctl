@@ -265,7 +265,7 @@ func (*dockerfileBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 	if buildkitEnabled {
 		imageID, err = runBuildKitBuild(ctx, docker, opts, dockerfile, buildArgs, dockerFactory.IsRemote() && !dockerFactory.usedWireguard)
 		if err != nil {
-			err = withBuilderCacheRecoveryAdvice(err, dockerFactory.IsRemote())
+			err = withBuilderCacheRecoveryAdvice(err, dockerFactory.usesRecreatableBuilder())
 			if dockerFactory.IsRemote() {
 				metrics.SendNoData(ctx, "remote_builder_failure")
 			}

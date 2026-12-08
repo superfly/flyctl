@@ -65,6 +65,9 @@ type dockerClientFactory struct {
 	// usedWireguard is set once buildFn picks an org builder it reaches over
 	// WireGuard. Managed builders never use WireGuard.
 	usedWireguard bool
+	// usedManagedBuilder records the builder path actually selected after
+	// applying the per-user managed-builder override.
+	usedManagedBuilder bool
 	// mobyBuildFn creates a moby client matching the connection config of the
 	// docker client produced by buildFn (same host, dialer, and auth headers).
 	// Callers that need a moby-typed client (e.g. the buildpacks/pack library)
@@ -102,6 +105,7 @@ func newDockerClientFactory(daemonType DockerDaemonType, apiClient flyutil.Clien
 			if cfg.DisableManagedBuilders {
 				managed = false
 			}
+			f.usedManagedBuilder = managed
 			if managed {
 				connectOverWireguard = false
 				orgCtx := requestauth.WithOrganizations(ctx, uint64(app.Organization.InternalNumericID))
@@ -1083,4 +1087,8 @@ func (d *dockerClientFactory) IsRemote() bool {
 
 func (d *dockerClientFactory) IsLocal() bool {
 	return !d.remote
+}
+
+func (d *dockerClientFactory) usesRecreatableBuilder() bool {
+	return d.remote && !d.usedManagedBuilder
 }

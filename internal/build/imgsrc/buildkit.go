@@ -19,6 +19,7 @@ import (
 	"github.com/moby/buildkit/session/auth"
 	"github.com/moby/buildkit/util/grpcerrors"
 	"github.com/moby/buildkit/util/progress/progressui"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -124,8 +125,8 @@ func IsBuildFailure(err error) bool {
 	return errors.As(err, &exitErr) && exitErr.ExitCode != gatewaypb.UnknownExitStatus
 }
 
-func withBuilderCacheRecoveryAdvice(err error, remoteBuilder bool) error {
-	if err == nil || !remoteBuilder || IsBuildFailure(err) {
+func withBuilderCacheRecoveryAdvice(err error, recreatableBuilder bool) error {
+	if err == nil || !recreatableBuilder || IsBuildFailure(err) {
 		return err
 	}
 
@@ -136,7 +137,7 @@ func withBuilderCacheRecoveryAdvice(err error, remoteBuilder bool) error {
 
 	switch st.Message() {
 	case "unlazy requires an applier", "failed to compute cache key: unlazy requires an applier":
-		return fmt.Errorf("%w\nThe remote builder cache is damaged. Recreating the shared builder discards its cache and can interrupt other builds. Wait for other builds to finish, then rerun: fly deploy --recreate-builder", err)
+		return flyerr.WithSuggestion(err, "The remote builder cache is damaged. Recreating the shared builder discards its cache and can interrupt other builds. Wait for other builds to finish, then add --recreate-builder to the same fly deploy command.")
 	default:
 		return err
 	}
