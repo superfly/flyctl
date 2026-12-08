@@ -212,6 +212,7 @@ func runConsole(ctx context.Context) error {
 		}
 		err = tracing.WithWorkflowErrorFallback(fmt.Errorf("get app: %w", err), code)
 		finishSetup(err)
+
 		return err
 	}
 
@@ -219,6 +220,7 @@ func runConsole(ctx context.Context) error {
 	if err != nil {
 		err = tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorOrganizationLookup)
 		finishSetup(err)
+
 		return err
 	}
 

@@ -46,6 +46,7 @@ func BringUpAgent(ctx context.Context, client wireguard.WebClient, app *fly.AppC
 		if errors.Is(err, ErrTunnelUnavailable) {
 			code = tracing.WorkflowErrorWireGuardTunnelUnavailable
 		}
+
 		return nil, nil, tracing.WithWorkflowErrorFallback(errors.Wrapf(err, "tunnel unavailable"), code)
 	}
 	if !quiet {

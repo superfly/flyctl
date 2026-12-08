@@ -100,6 +100,7 @@ func (s *SessionIO) attach(ctx context.Context, sess *ssh.Session, cmd string) e
 			if err == io.EOF {
 				return err
 			}
+
 			return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHShellStart)
 		}
 
