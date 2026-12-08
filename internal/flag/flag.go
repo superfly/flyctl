@@ -427,7 +427,7 @@ const remoteOnlyName = "remote-only"
 func RemoteOnly(defaultValue bool) Bool {
 	return Bool{
 		Name:        remoteOnlyName,
-		Description: "Perform builds on a remote builder instance instead of using the local docker daemon. This is the default. Use --local-only to build locally.",
+		Description: "Perform builds on a remote builder instance instead of using the local docker daemon. Use --local-only to build locally.",
 		Default:     defaultValue,
 	}
 }
@@ -590,7 +590,7 @@ func Depot() String {
 		Name:        "depot",
 		Default:     "auto",
 		NoOptDefVal: "true",
-		Description: "Deploy using depot to build the image",
+		Description: "Deploy using Depot to build the image ('auto', 'true', or 'false')",
 	}
 }
 
