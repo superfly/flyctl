@@ -5,12 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"log"
 	"net"
 	"strings"
 	"sync"
 
 	"github.com/pkg/sftp"
+	"github.com/superfly/flyctl/internal/tracing"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -47,27 +47,27 @@ type connResp struct {
 func (c *Client) Connect(ctx context.Context) error {
 	pubKey, _, _, _, err := ssh.ParseAuthorizedKey([]byte(c.Certificate))
 	if err != nil {
-		return err
+		return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHCredentials)
 	}
 
 	cert, ok := pubKey.(*ssh.Certificate)
 	if !ok {
-		return errors.New("SSH public key must be a certificate")
+		return tracing.WithWorkflowErrorCode(errors.New("SSH public key must be a certificate"), tracing.WorkflowErrorSSHCredentials)
 	}
 
 	keySigner, err := ssh.ParsePrivateKey([]byte(c.PrivateKey))
 	if err != nil {
-		return err
+		return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHCredentials)
 	}
 
 	signer, err := ssh.NewCertSigner(cert, keySigner)
 	if err != nil {
-		log.Fatal(err)
+		return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHCredentials)
 	}
 
 	tcpConn, err := c.Dial(ctx, "tcp", c.Addr)
 	if err != nil {
-		return fmt.Errorf("dial: %w", err)
+		return tracing.WithWorkflowErrorFallback(fmt.Errorf("dial: %w", err), tracing.WorkflowErrorSSHDial)
 	}
 
 	conf := &ssh.ClientConfig{
@@ -101,7 +101,7 @@ func (c *Client) Connect(ctx context.Context) error {
 			return ctx.Err()
 		case resp := <-respCh:
 			if resp.err != nil {
-				return resp.err
+				return tracing.WithWorkflowErrorFallback(resp.err, tracing.WorkflowErrorSSHHandshake)
 			}
 			c.conn = resp.conn
 			c.Client = resp.client
@@ -142,15 +142,14 @@ func (c *Client) Shell(ctx context.Context, sessIO *SessionIO, cmd string, targe
 	}
 
 	sess, err := c.Client.NewSession()
-
 	if err != nil {
-		return err
+		return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHSessionOpen)
 	}
 
 	defer sess.Close()
 
 	if err := setTarget(sess, target); err != nil {
-		return err
+		return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHSessionTarget)
 	}
 
 	return sessIO.attach(ctx, sess, cmd)

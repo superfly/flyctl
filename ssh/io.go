@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/superfly/flyctl/internal/flyerr"
+	"github.com/superfly/flyctl/internal/tracing"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/term"
 )
@@ -59,7 +60,7 @@ func (s *SessionIO) attach(ctx context.Context, sess *ssh.Session, cmd string) e
 		if fd, ok := getFd(s.Stdin); ok {
 			state, err := term.MakeRaw(fd)
 			if err != nil {
-				return err
+				return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHLocalTerminal)
 			}
 			defer term.Restore(fd, state)
 		}
@@ -69,23 +70,23 @@ func (s *SessionIO) attach(ctx context.Context, sess *ssh.Session, cmd string) e
 		}
 
 		if err := sess.RequestPty(s.TermEnv, height, width, modes); err != nil {
-			return err
+			return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHPTYRequest)
 		}
 	}
 
 	stdin, err := sess.StdinPipe()
 	if err != nil {
-		return err
+		return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHSessionIO)
 	}
 
 	stdout, err := sess.StdoutPipe()
 	if err != nil {
-		return err
+		return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHSessionIO)
 	}
 
 	stderr, err := sess.StderrPipe()
 	if err != nil {
-		return err
+		return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHSessionIO)
 	}
 
 	return s.attachPipes(ctx, stdin, stdout, stderr, func() error {
@@ -95,11 +96,19 @@ func (s *SessionIO) attach(ctx context.Context, sess *ssh.Session, cmd string) e
 				s.OnStarted()
 			}
 
-			return err
+			// attachPipes treats a bare EOF as a normal disconnect.
+			if err == io.EOF {
+				return err
+			}
+
+			return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHShellStart)
 		}
 
 		if err := sess.Start(cmd); err != nil {
-			return err
+			if err == io.EOF {
+				return err
+			}
+			return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHExecStart)
 		}
 		if s.OnStarted != nil {
 			s.OnStarted()
@@ -150,7 +159,7 @@ func (s *SessionIO) attachPipes(ctx context.Context, stdin io.WriteCloser, stdou
 		// x/crypto/ssh reports a refused exec request as "ssh: command <cmd>
 		// failed", which would carry the user's command line into Sentry.
 		if err != nil && strings.HasPrefix(err.Error(), "ssh: command ") && strings.HasSuffix(err.Error(), " failed") {
-			err = ErrExecRejected
+			err = tracing.WithWorkflowErrorCode(ErrExecRejected, tracing.WorkflowErrorSSHExecStart)
 		}
 		cmdC <- err
 	}()
@@ -174,6 +183,6 @@ func (s *SessionIO) attachPipes(ctx context.Context, stdin io.WriteCloser, stdou
 			err = flyerr.Expected(err)
 		}
 
-		return err
+		return tracing.WithWorkflowErrorCode(err, tracing.WorkflowErrorCodeFor(ctx.Err()))
 	}
 }
