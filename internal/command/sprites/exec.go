@@ -138,8 +138,8 @@ In a TTY session, a program in the sprite can open an http or https URL in
 your local browser, as the sprite's xdg-open does.
 
 --http-post runs the command with a single HTTP POST request instead of a
-WebSocket, for networks that block WebSockets. It cannot be combined with
---tty or --timeout. The command is not reattached if the connection drops,
+WebSocket, for networks that block WebSockets. It works only with Sprites 2
+sprites, and cannot be combined with --tty or --timeout. The command is not reattached if the connection drops,
 and the ports it opens are not forwarded.
 `
 	)

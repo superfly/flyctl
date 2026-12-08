@@ -2,6 +2,7 @@ package sprites
 
 import (
 	"bytes"
+	"encoding/binary"
 	"io"
 	"net"
 	"net/http"
@@ -38,26 +39,42 @@ type readerFunc func([]byte) (int, error)
 
 func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 
-// The decoder matches the sprite CLI's, including what it cannot tell apart.
+// frame encodes one length-framed POST /exec frame.
+func frame(id byte, payload string) string {
+	var n [4]byte
+	binary.BigEndian.PutUint32(n[:], uint32(len(payload)))
+
+	return string(id) + string(n[:]) + payload
+}
+
+// framed writes a length-framed POST /exec response, as a server that
+// honored frames=length does.
+func framed(w http.ResponseWriter, frames ...string) {
+	w.Header().Set(execFramesHeader, "length")
+	_, _ = w.Write([]byte(strings.Join(frames, "")))
+}
+
+// Length framing splits frames however the reads cut them, including stream
+// bytes inside the output.
 func TestDemuxExecHTTP(t *testing.T) {
 	big := strings.Repeat("a", 100_000)
+	all := frame(1, "foo\x01\x03\n") + frame(2, "err\n") + frame(1, big) + frame(3, "\x07")
 
 	tests := []struct {
 		name           string
 		reads          []string
 		stdout, stderr string
 		code           int
-		wantErr        bool
+		wantErr        string
 	}{
-		{name: "stdout and exit in one read", reads: []string{"\x01traced\n\x03\x00"}, stdout: "traced\n"},
-		// No length prefix, so the second chunk's id byte can't be told apart from output.
-		{name: "two stdout chunks in one read", reads: []string{"\x01foo\n\x01bar\n\x03\x00"}, stdout: "foo\n\x01bar\n"},
-		{name: "error then exit in one read", reads: []string{"\x02sprite stopped\n\x03\x01"}, stderr: "sprite stopped\n", code: 1},
-		{name: "exit in its own read", reads: []string{"\x01out\n", "\x02err\n", "\x03\x07"}, stdout: "out\n", stderr: "err\n", code: 7},
-		{name: "exit with no payload", reads: []string{"\x01out\n", "\x03"}, stdout: "out\n", code: 255},
-		{name: "chunk larger than the read buffer", reads: []string{"\x01" + big, "\x03\x00"}, stdout: big},
-		{name: "0x03 in output before the next frame", reads: []string{"\x01a\x03", "\x02b\x03\x00"}, stdout: "a\x03", stderr: "b"},
-		{name: "no exit frame", reads: []string{"\x01partial\x03"}, stdout: "partial\x03", wantErr: true},
+		{name: "all in one read", reads: []string{all}, stdout: "foo\x01\x03\n" + big, stderr: "err\n", code: 7},
+		{name: "one byte per read", reads: strings.Split(all, ""), stdout: "foo\x01\x03\n" + big, stderr: "err\n", code: 7},
+		{name: "exit zero", reads: []string{frame(1, "ok") + frame(3, "\x00")}, stdout: "ok"},
+		{name: "empty frame", reads: []string{frame(1, "") + frame(3, "\x00")}},
+		{name: "no exit frame", reads: []string{frame(1, "partial")}, stdout: "partial", wantErr: "no exit frame received"},
+		{name: "cut inside a frame", reads: []string{frame(1, "partial")[:7]}, stdout: "pa", wantErr: "ended inside a frame"},
+		{name: "malformed exit", reads: []string{frame(3, "\x00\x00")}, wantErr: "malformed exit frame"},
+		{name: "unknown stream", reads: []string{frame(9, "x")}, wantErr: "unknown exec stream 9"},
 	}
 
 	for _, tt := range tests {
@@ -70,8 +87,8 @@ func TestDemuxExecHTTP(t *testing.T) {
 			var stdout, stderr bytes.Buffer
 
 			code, err := demuxExecHTTP(&r, &stdout, &stderr)
-			if tt.wantErr {
-				require.Error(t, err)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
 			} else {
 				require.NoError(t, err)
 				assert.Equal(t, tt.code, code)
@@ -86,12 +103,12 @@ func TestDemuxExecHTTP(t *testing.T) {
 // A prompt must show before the command waits on stdin, not when the next
 // frame arrives.
 func TestDemuxExecHTTPWritesOutputBeforeNextRead(t *testing.T) {
-	r := chunkReader{[]byte("\x01Continue? [y/N] "), []byte("\x03\x00")}
+	r := chunkReader{[]byte(frame(1, "Continue? [y/N] ")), []byte(frame(3, "\x00"))}
 
 	var stdout, shown bytes.Buffer
 
 	body := readerFunc(func(p []byte) (int, error) {
-		if len(r) == 1 {
+		if len(r) == 1 && shown.Len() == 0 {
 			shown.Write(stdout.Bytes())
 		}
 
@@ -113,10 +130,7 @@ func TestExecHTTPPost(t *testing.T) {
 
 	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
 		query, userAgent, ctype = r.URL.Query(), r.Header.Get("User-Agent"), r.Header.Get("Content-Type")
-		// Frames written separately can reach the client merged, which the
-		// decoder can't split (see TestDemuxExecHTTP), so stdout and the exit
-		// frame, which is always found, are all this sends.
-		_, _ = w.Write([]byte("\x01hello\n\x03\x02"))
+		framed(w, frame(1, "hello\n"), frame(2, "warn\n"), frame(3, "\x02"))
 	})
 
 	e := newEnv(t, newExec(), "--sprite", "dev", "--http-post", "--dir", "/app", "-e", "A=1", "-e", "B=2", "--", "cat", "-n")
@@ -125,24 +139,24 @@ func TestExecHTTPPost(t *testing.T) {
 	err := runExec(e.ctx, testSession(api))
 	assert.Equal(t, 2, exitCode(t, err))
 
-	assert.Equal(t, []string{"POST /v1/sprites/dev/exec?cmd=cat&cmd=-n&dir=%2Fapp&env=A%3D1&env=B%3D2&path=cat&stdin=true"}, api.requests)
+	assert.Equal(t, []string{"POST /v1/sprites/dev/exec?cmd=cat&cmd=-n&dir=%2Fapp&env=A%3D1&env=B%3D2&frames=length&path=cat&stdin=true"}, api.requests)
 	assert.Equal(t, []string{"piped input"}, api.bodies)
 	assert.Equal(t, []string{"cat", "-n"}, query["cmd"])
 	assert.Equal(t, "application/octet-stream", ctype)
 	assert.True(t, strings.HasPrefix(userAgent, "flyctl/"), userAgent)
 	assert.Equal(t, "hello\n", e.out.String())
-	assert.Empty(t, e.errOut.String())
+	assert.Equal(t, "warn\n", e.errOut.String())
 }
 
 func TestExecHTTPPostWithoutStdin(t *testing.T) {
 	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
-		_, _ = w.Write([]byte("\x01ok\x03\x00"))
+		framed(w, frame(1, "ok"), frame(3, "\x00"))
 	})
 
 	e := newEnv(t, newExec(), "--sprite", "dev", "--http-post", "--no-stdin", "true")
 	require.NoError(t, runExec(e.ctx, testSession(api)))
 
-	assert.Equal(t, []string{"POST /v1/sprites/dev/exec?cmd=true&path=true"}, api.requests)
+	assert.Equal(t, []string{"POST /v1/sprites/dev/exec?cmd=true&frames=length&path=true"}, api.requests)
 	assert.Equal(t, []string{""}, api.bodies)
 	assert.Equal(t, "ok", e.out.String())
 }
@@ -268,4 +282,32 @@ func TestExecHTTPPostUnexpectedStatus(t *testing.T) {
 	e := newEnv(t, newExec(), "--sprite", "dev", "--http-post", "--no-stdin", "true")
 	err := runExec(e.ctx, testSession(api))
 	require.ErrorContains(t, err, "http exec failed: status 204")
+}
+
+// A server that predates frames=length ignores it and answers unframed. That
+// output can't be split reliably, so none of it is shown.
+func TestExecHTTPPostRefusesUnframedResponse(t *testing.T) {
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("\x01hello\n\x03\x00"))
+	})
+
+	e := newEnv(t, newExec(), "--sprite", "dev", "--http-post", "--no-stdin", "echo", "hello")
+	err := runExec(e.ctx, testSession(api))
+	require.ErrorContains(t, err, "does not support length-framed output")
+	require.ErrorContains(t, err, "may have run")
+	assert.Empty(t, e.out.String())
+}
+
+// A Sprites 1 sprite can't frame, and the API refuses before the command
+// runs.
+func TestExecHTTPPostExplainsFramedExecUnsupported(t *testing.T) {
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"code":"framed_exec_unsupported","message":"Use WebSocket exec for this Sprite."}}`))
+	})
+
+	e := newEnv(t, newExec(), "--sprite", "dev", "--http-post", "--no-stdin", "true")
+	err := runExec(e.ctx, testSession(api))
+	require.ErrorContains(t, err, "--http-post works only with Sprites 2 sprites")
 }

@@ -2,6 +2,7 @@ package sprites
 
 import (
 	"context"
+	"encoding/binary"
 	"errors"
 	"fmt"
 	"io"
@@ -10,6 +11,8 @@ import (
 	"strings"
 	"time"
 
+	sprites "github.com/superfly/sprites-go"
+
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/iostreams"
 )
@@ -17,17 +20,24 @@ import (
 // Stream IDs that frame the body of a POST /exec response.
 const (
 	execHTTPStdout = 0x01
+	execHTTPStderr = 0x02
 	execHTTPExit   = 0x03
 )
+
+// execFramesHeader is set to "length" by a server that honored frames=length.
+// One that predates it ignores the parameter and frames output without
+// lengths, which can't be split reliably.
+const execFramesHeader = "Sprites-Exec-Frames"
 
 // runExecHTTP runs a command with POST /exec instead of the exec WebSocket,
 // as the sprite CLI's --http-post does: the command and its options go in
 // the query, stdin is the request body, and the response body carries the
-// output and exit status. It returns an ExitCodeError for a non-zero status.
+// output and exit status, length-framed. It returns an ExitCodeError for a
+// non-zero status, and an error without output when the server can't frame.
 func runExecHTTP(ctx context.Context, s *session, name string, opts remoteOptions) error {
 	io := iostreams.FromContext(ctx)
 
-	q := url.Values{}
+	q := url.Values{"frames": {"length"}}
 	for i, arg := range opts.args {
 		q.Add("cmd", arg)
 		if i == 0 {
@@ -67,6 +77,12 @@ func runExecHTTP(ctx context.Context, s *session, name string, opts remoteOption
 			return &flyerr.ExitCodeError{Code: interruptedExitCode}
 		}
 
+		// Refused before the command ran.
+		var apiErr *sprites.APIError
+		if errors.As(err, &apiErr) && apiErr.ErrorCode == "framed_exec_unsupported" {
+			return errors.New("--http-post works only with Sprites 2 sprites; run the command without it")
+		}
+
 		// withSession reruns a command whose saved token was rejected, but
 		// stdin may already have gone out with the rejected request, and a
 		// rerun would get what is left of it. Forget the token instead.
@@ -92,6 +108,12 @@ func runExecHTTP(ctx context.Context, s *session, name string, opts remoteOption
 		}
 	}
 	defer resp.Body.Close()
+
+	// The old unframed output misroutes anything but small output, so it is
+	// discarded rather than decoded.
+	if resp.Header.Get(execFramesHeader) != "length" {
+		return errors.New("the Sprites API does not support length-framed output for --http-post yet, so the output was discarded; the command may have run anyway. Run it without --http-post")
+	}
 
 	code, err := demuxExecHTTP(resp.Body, io.Out, io.ErrOut)
 	switch {
@@ -145,90 +167,53 @@ func postExec(ctx context.Context, client *http.Client, token, endpoint string, 
 	return resp, nil
 }
 
-// demuxExecHTTP writes the POST /exec body's stdout and stderr frames and
-// returns its exit code. Frames are <stream id><payload> with no length
-// prefix, so frames merged within one Read can't be split; only the exit
-// frame, always the body's last 2 bytes, is found reliably. This is the
-// sprite CLI's decoder, kept byte for byte compatible with it.
+// demuxExecHTTP writes the stdout and stderr frames of a length-framed
+// POST /exec body (frames=length) and returns its exit code. Each frame is
+// <stream id><4-byte big-endian length><payload>, and the exit frame's
+// payload is one byte of status.
 func demuxExecHTTP(body io.Reader, stdout, stderr io.Writer) (int, error) {
-	buf := make([]byte, 32*1024)
-	exitCode := -1
-	out := stderr
-
-	var held []byte // a tail that may yet be <<3, code>>
-
-	flush := func() {
-		if len(held) > 0 {
-			_, _ = out.Write(held)
-			held = held[:0]
-		}
-	}
-
-	frameStart := true
+	var hdr [5]byte
 
 	for {
-		n, rerr := body.Read(buf)
-		data := buf[:n]
+		if _, err := io.ReadFull(body, hdr[:]); err != nil {
+			return 1, frameReadError(err, "no exit frame received")
+		}
 
-		if n > 0 && frameStart {
-			flush()
+		id, n := hdr[0], int64(binary.BigEndian.Uint32(hdr[1:]))
 
-			id := data[0]
-			data = data[1:]
-
-			switch id {
-			case execHTTPStdout:
-				out = stdout
-			case execHTTPExit:
-				exitCode = 255
-				if len(data) > 0 {
-					exitCode = int(data[0])
-				}
-				data = nil
-			default:
-				out = stderr
+		var out io.Writer
+		switch id {
+		case execHTTPStdout:
+			out = stdout
+		case execHTTPStderr:
+			out = stderr
+		case execHTTPExit:
+			if n != 1 {
+				return 1, fmt.Errorf("malformed exit frame (length %d)", n)
 			}
+
+			var code [1]byte
+			if _, err := io.ReadFull(body, code[:]); err != nil {
+				return 1, frameReadError(err, "exec response ended inside the exit frame")
+			}
+
+			return int(code[0]), nil
+		default:
+			return 1, fmt.Errorf("unknown exec stream %d", id)
 		}
 
-		if n > 0 {
-			// A full Read most likely cut a frame; one that exactly fills
-			// buf can't be told apart without a length prefix.
-			frameStart = n < len(buf)
+		if _, err := io.CopyN(out, body, n); err != nil {
+			return 1, frameReadError(err, "exec response ended inside a frame")
 		}
-
-		held = append(held, data...)
-
-		k := len(held)
-		switch {
-		case k >= 2 && held[k-2] == execHTTPExit:
-			k -= 2
-		case k >= 1 && held[k-1] == execHTTPExit:
-			k--
-		}
-
-		if k > 0 {
-			_, _ = out.Write(held[:k])
-			held = append(held[:0], held[k:]...)
-		}
-
-		if rerr == nil {
-			continue
-		}
-
-		if rerr == io.EOF && len(held) == 2 && held[0] == execHTTPExit {
-			return int(held[1]), nil
-		}
-
-		flush()
-
-		if !errors.Is(rerr, io.EOF) {
-			return 1, rerr
-		}
-
-		if exitCode < 0 {
-			return 1, errors.New("no exit frame received")
-		}
-
-		return exitCode, nil
 	}
+}
+
+// frameReadError turns an early end of the POST /exec body into msg and
+// passes any other read error through.
+func frameReadError(err error, msg string) error {
+	if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return errors.New(msg)
+	}
+
+	return err
 }
