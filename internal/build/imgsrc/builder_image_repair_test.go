@@ -56,6 +56,7 @@ func TestImageRefFromVertex(t *testing.T) {
 		{"docker-image://docker.io/docker/dockerfile:1", "docker.io/docker/dockerfile:1"},
 		{"[1/1] FROM docker.io/library/alpine:3.19", "docker.io/library/alpine:3.19"},
 		{"[1/1] FROM scratch", ""},
+		{`[1/1] RUN psql -c "SELECT 1 FROM users"`, ""},
 		{"[2/2] RUN echo docker-image://example.com/foo", ""},
 	} {
 		got, ok := imageRefFromVertex(tc.vertex)

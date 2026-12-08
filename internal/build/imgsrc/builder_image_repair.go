@@ -67,8 +67,12 @@ func imageRefFromVertex(vertexName string) (string, bool) {
 	switch {
 	case strings.HasPrefix(vertexName, "docker-image://"):
 		ref = strings.TrimPrefix(vertexName, "docker-image://")
-	case strings.HasPrefix(vertexName, "[") && strings.Contains(vertexName, " FROM "):
-		_, ref, _ = strings.Cut(vertexName, " FROM ")
+	case strings.HasPrefix(vertexName, "["):
+		_, instruction, ok := strings.Cut(vertexName, "] ")
+		if !ok || !strings.HasPrefix(instruction, "FROM ") {
+			return "", false
+		}
+		ref = strings.TrimPrefix(instruction, "FROM ")
 	case strings.HasPrefix(vertexName, "FROM "):
 		ref = strings.TrimPrefix(vertexName, "FROM ")
 	default:
