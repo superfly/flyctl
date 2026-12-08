@@ -137,7 +137,7 @@ func TestDepotWorkerThroughProxy(t *testing.T) {
 	}{
 		{name: "proxied"},
 		{name: "bypassed", noProxy: hostname},
-		{name: "TLS inspection", intercept: true, wantError: "HTTPS proxy may be inspecting TLS"},
+		{name: "TLS inspection", intercept: true, wantError: `add "worker.invalid" to NO_PROXY`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			intercept.Store(tc.intercept)

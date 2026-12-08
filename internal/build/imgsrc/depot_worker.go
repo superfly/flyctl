@@ -37,7 +37,8 @@ type depotWorker struct {
 func (w *depotWorker) connect(ctx context.Context, meta *uiex.BuilderMeta) (*client.Client, string, error) {
 	c, hostname, err := connectDepotSDK(ctx, w.buildkitClient, meta)
 	if err != nil && w.proxy != nil && isDepotUnknownAuthorityHandshake(err) {
-		err = fmt.Errorf("the HTTPS proxy may be inspecting TLS to the Depot worker; add the worker to NO_PROXY or use --depot=false: %w", err)
+		workerHost := (&url.URL{Host: strings.TrimPrefix(w.machine.Addr, "tcp://")}).Hostname()
+		err = fmt.Errorf("the HTTPS proxy may be inspecting TLS to the Depot worker; add %q to NO_PROXY or use --depot=false: %w", workerHost, err)
 	}
 
 	return c, hostname, err
