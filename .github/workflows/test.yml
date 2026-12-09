@@ -83,6 +83,9 @@ jobs:
       - name: Run unit tests
         if: runner.os == 'Linux'
         run: make test
+      - name: Place wintun.dll
+        if: runner.os == 'Windows'
+        run: cp deps/wintun/bin/amd64/wintun.dll ./
       - name: Run macOS package shard
         if: runner.os == 'macOS'
         run: python scripts/ci/macos-test-shard.py ${{ matrix.shard }} 4
