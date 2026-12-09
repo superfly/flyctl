@@ -31,18 +31,21 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $repo = $env:GITHUB_REPOSITORY
-          $result = gh api "repos/$repo/actions/artifacts?per_page=100" | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0) { throw 'Cannot look up dependency disk seed' }
-          foreach ($artifact in $result.artifacts) {
-            if ($artifact.expired -or $artifact.name -notmatch '^windows-go-disk-v2-x64-') { continue }
-            $run = gh api "repos/$repo/actions/runs/$($artifact.workflow_run.id)" | ConvertFrom-Json
-            if ($LASTEXITCODE -ne 0) { throw 'Cannot verify dependency disk seed' }
+          $result = gh api "repos/$repo/actions/workflows/windows-go-image.yml/runs?branch=master&status=success&per_page=20" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot look up dependency disk producers' }
+          foreach ($run in $result.workflow_runs) {
             if ($run.path -eq '.github/workflows/windows-go-image.yml' -and
                 $run.event -in @('push', 'schedule') -and $run.conclusion -eq 'success' -and
                 $run.head_repository.full_name -eq $repo -and $run.head_branch -eq 'master') {
-              "run_id=$($run.id)" >> $env:GITHUB_OUTPUT
-              "name=$($artifact.name)" >> $env:GITHUB_OUTPUT
-              break
+              $artifacts = gh api "repos/$repo/actions/runs/$($run.id)/artifacts?per_page=100" | ConvertFrom-Json
+              if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect dependency disk producer' }
+              foreach ($artifact in $artifacts.artifacts) {
+                if (!$artifact.expired -and $artifact.name -match '^windows-go-disk-v2-x64-') {
+                  "run_id=$($run.id)" >> $env:GITHUB_OUTPUT
+                  "name=$($artifact.name)" >> $env:GITHUB_OUTPUT
+                  exit 0
+                }
+              }
             }
           }
       - uses: actions/download-artifact@v8
