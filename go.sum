@@ -704,12 +704,12 @@ github.com/subosito/gotenv v1.6.0 h1:9NlTDc1FTs4qu0DDq7AEtTPNw6SVm7uBMsUCUjABIf8
 github.com/subosito/gotenv v1.6.0/go.mod h1:Dk4QP5c2W3ibzajGcXpNraDfq2IrhjMIvMSWPKKo0FU=
 github.com/superfly/client-signals/go v0.5.0 h1:BHsCmQomDIliEehaWPqtJ9QHY41BO+yAMPs5g+ydqkY=
 github.com/superfly/client-signals/go v0.5.0/go.mod h1:FTpkC1/boj2Lez8w98k9Zs9ihtvz8a1VeGXDtaq7asY=
-github.com/superfly/fly-go v0.12.16 h1:9RD52szBW4cNxny9ZulWm6Cj+TowGCukl7J99lUHGO4=
-github.com/superfly/fly-go v0.12.16/go.mod h1:aRJ0exhfVoy+XsnzbDlIR3m0pOsBijtbBvYWG1DDk7w=
+github.com/superfly/fly-go v0.12.17 h1:maBxumTBiif/wqhAgWK7XyYm/JWfvE96x1554Bw+wpE=
+github.com/superfly/fly-go v0.12.17/go.mod h1:Ap7Nvr0CdGVRmw5O79cDH7J/9q7Za6EofqQbvabikIM=
 github.com/superfly/graphql v0.2.6 h1:zppbodNerWecoXEdjkhrqaNaSjGqobhXNlViHFuZzb4=
 github.com/superfly/graphql v0.2.6/go.mod h1:CVfDl31srm8HnJ9udwLu6hFNUW/P6GUM2dKcG1YQ8jc=
-github.com/superfly/macaroon v0.3.3 h1:ff86W84kqhdA7pI0eVTd2AhKEg/LVsIcLVnFC5PpkP0=
-github.com/superfly/macaroon v0.3.3/go.mod h1:lvaNFk0vyLvlZkxcfAwXgYhvSd0CTMtdFBbzfajmM9Q=
+github.com/superfly/macaroon v0.3.4 h1:gcKXMZwP4e68GKt7RLS8PnpbzHevw6nxGz0H6yPot60=
+github.com/superfly/macaroon v0.3.4/go.mod h1:lvaNFk0vyLvlZkxcfAwXgYhvSd0CTMtdFBbzfajmM9Q=
 github.com/superfly/sprites-go v0.2.4 h1:Ukb/9VM75G4O062+7JX3viWlRCDZpI70bwgMJ2nMMzU=
 github.com/superfly/sprites-go v0.2.4/go.mod h1:M/MmMiErUKAtkaT71xT8TeXk099ZSiewerNLVxA41FQ=
 github.com/superfly/tokenizer v0.0.3-0.20240826174224-a17a2e0a9dc0 h1:0GZOxvuQ2u3XUY7Hr8N02zn4ZN9Iz2xgi3aNNaUpRO4=
