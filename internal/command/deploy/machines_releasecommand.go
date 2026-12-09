@@ -567,7 +567,7 @@ func (md *machineDeployment) startRecoveredReleaseCommandMachine(ctx, ownerCtx c
 
 func (md *machineDeployment) releaseCommandLeaseRefreshDelay() time.Duration {
 	delay := md.leaseDelayBetween
-	if delay <= 0 || md.leaseTimeout < 2*time.Second {
+	if delay <= 0 {
 		delay = (md.releaseCommandLeaseDuration() - time.Second) / 3
 	}
 
@@ -576,8 +576,7 @@ func (md *machineDeployment) releaseCommandLeaseRefreshDelay() time.Duration {
 
 func (md *machineDeployment) releaseCommandLeaseDuration() time.Duration {
 	if md.leaseTimeout > 0 {
-		// The API takes whole seconds. Leave one second for renewal before expiry.
-		return max(md.leaseTimeout, 2*time.Second)
+		return md.leaseTimeout
 	}
 
 	return DefaultLeaseTtl
