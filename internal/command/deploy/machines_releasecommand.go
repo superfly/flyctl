@@ -69,11 +69,10 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 
 		return nil
 	}
-	defer func() {
-		if releaseErr := md.releaseCommandMachine.ReleaseLeases(fly.WithoutHTTPRetries(ctx)); releaseErr != nil {
-			tracing.RecordError(ctx, span, releaseErr, "failed to release release command machine lease")
-		}
-	}()
+	// Stop renewal on return. After Start, an error can leave the guest running,
+	// so let its last lease expire unless destruction was confirmed.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 
 	fmt.Fprintf(md.io.ErrOut, "Running %s %s_command: %s\n",
 		md.colorize.Bold(md.app.Name),
@@ -121,6 +120,11 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 		return nil
 	})
 	if err = eg.Wait(); err != nil {
+		// Setup failed before this deploy could send Start.
+		if releaseErr := md.releaseCommandMachine.ReleaseLeases(fly.WithoutHTTPRetries(ctx)); releaseErr != nil {
+			tracing.RecordError(ctx, span, releaseErr, "failed to release release command machine lease")
+		}
+
 		return err
 	}
 	releaseCmdMachine := md.releaseCommandMachine.GetMachines()[0]
@@ -523,7 +527,7 @@ func (md *machineDeployment) startRecoveredReleaseCommandMachine(ctx, ownerCtx c
 			return err
 		}
 		resp, err := md.flapsClient.Start(fly.WithoutHTTPRetries(ctx), appName, candidate.ID, nonce)
-		releaseLease = err == nil || isReleaseCommandBuildNotReady(err)
+		releaseLease = isReleaseCommandBuildNotReady(err)
 		if err != nil {
 			err = md.checkReleaseCommandStart(ctx, candidate, err)
 			var verifiedExit *verifiedReleaseExitError

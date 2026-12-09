@@ -671,7 +671,11 @@ func (lm *leasableMachine) refreshLeaseUntilCanceled(ctx context.Context, durati
 	}
 
 	for {
-		time.Sleep(lm.nextRetryDelay(b))
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(lm.nextRetryDelay(b)):
+		}
 		if lm.IsDestroyed() {
 			return
 		}

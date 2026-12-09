@@ -76,9 +76,9 @@ func TestCreateReleaseCommandMachine(t *testing.T) {
 		{name: "uncertain start result", launchStatus: 408, startStatus: 408, wantCreated: true, startError: true, wantCalls: []string{"create", "list", "get", "lease", "get", "start"}},
 		{name: "ambiguous lease 503", launchStatus: 408, leaseStatus: 503, wantCreated: true, startError: true, wantCalls: []string{"create", "list", "get", "lease"}},
 		{name: "ambiguous lease 408", launchStatus: 408, leaseStatus: 408, wantCreated: true, startError: true, wantCalls: []string{"create", "list", "get", "lease"}},
-		{name: "previously started success response", launchStatus: 408, startResponse: &fly.MachineStartResponse{Status: "success", PreviousState: fly.MachineStateStarted}, wantCreated: true, startError: true, wantCalls: []string{"create", "list", "get", "lease", "get", "start", "release"}},
-		{name: "missing previous state", launchStatus: 408, startResponse: &fly.MachineStartResponse{Status: "success"}, wantCreated: true, startError: true, wantCalls: []string{"create", "list", "get", "lease", "get", "start", "release"}},
-		{name: "null start response", launchStatus: 408, startResponse: json.RawMessage("null"), wantCreated: true, startError: true, wantCalls: []string{"create", "list", "get", "lease", "get", "start", "release"}},
+		{name: "previously started success response", launchStatus: 408, startResponse: &fly.MachineStartResponse{Status: "success", PreviousState: fly.MachineStateStarted}, wantCreated: true, startError: true, wantCalls: []string{"create", "list", "get", "lease", "get", "start"}},
+		{name: "missing previous state", launchStatus: 408, startResponse: &fly.MachineStartResponse{Status: "success"}, wantCreated: true, startError: true, wantCalls: []string{"create", "list", "get", "lease", "get", "start"}},
+		{name: "null start response", launchStatus: 408, startResponse: json.RawMessage("null"), wantCreated: true, startError: true, wantCalls: []string{"create", "list", "get", "lease", "get", "start"}},
 		{name: "creation events changed under lease", launchStatus: 408, afterLease: true, change: func(m *fly.Machine) {
 			replacement := *m.Events[1]
 			replacement.ID = "different-creation-event"
