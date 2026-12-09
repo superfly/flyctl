@@ -589,8 +589,8 @@ func startOrRestartBuilderMachine(ctx context.Context, appName string, builderMa
 
 	var err error
 	switch builderMachine.State {
-	case "starting":
-		// The builder is already booting. Join the readiness wait below.
+	case fly.MachineStateCreated, "starting":
+		// Another caller can see the builder before Launch finishes booting it.
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, time.Minute)
 		defer cancel()
@@ -626,14 +626,14 @@ func startOrRestartBuilderMachine(ctx context.Context, appName string, builderMa
 
 			return nil, backoff.Permanent(err)
 		}, backoff.WithBackOff(backoff.NewConstantBackOff(time.Second)))
-	case "stopped":
+	case fly.MachineStateStopped, fly.MachineStateSuspended:
 		_, err = flapsClient.Start(ctx, appName, builderMachine.ID, "")
 	default:
 		err = flapsClient.Restart(ctx, appName, fly.RestartMachineInput{
 			ID: builderMachine.ID,
 		}, "")
 	}
-	if err != nil && (builderMachine.State == "stopped" || builderMachine.State == "stopping") {
+	if err != nil && (builderMachine.State == fly.MachineStateStopped || builderMachine.State == fly.MachineStateSuspended || builderMachine.State == "stopping") {
 		var apiErr *flaps.FlapsError
 		if errors.As(err, &apiErr) && apiErr.ResponseStatusCode == http.StatusConflict &&
 			strings.TrimPrefix(apiErr.Error(), "aborted: ") == "machine still attempting to start" {
