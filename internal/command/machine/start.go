@@ -34,10 +34,9 @@ The command returns once each start request is accepted, unless you pass
 for its health checks to pass. If flyd rate-limits the first start, the command
 waits one second and retries once if the machine still has the selected state
 and version and the command still holds its lease. If a machine is still being created, is
-already starting or is being replaced by an update, the command waits up to
-a minute for that either way. If a start is refused because the machine is
-stopping, ` + "`--wait`" + ` waits up to a minute for the same version to start
-without retrying the start request. Use ` + "`fly machine wait`" + ` or
+already starting, is stopping or is being replaced by an update, the command waits up to
+a minute for that either way. After a stop finishes, it starts the same Machine version.
+Use ` + "`fly machine wait`" + ` or
 ` + "`fly machine status`" + ` to follow the machine's state.`
 
 		usage = "start [<id>...]"
@@ -81,7 +80,6 @@ func runMachineStart(ctx context.Context) (err error) {
 		refusal error
 	}
 	var pending []pendingStart
-	wait := flag.GetBool(ctx, "wait")
 	err = func() error {
 		leased, release, err := mach.AcquireLeases(ctx, appName, machines)
 		defer release()
@@ -94,7 +92,7 @@ func runMachineStart(ctx context.Context) (err error) {
 			if errors.As(err, &retryErr) {
 				return retryErr.Unwrap()
 			}
-			if machine.Version != "" && (refusedReplacementStart(err) || (wait && startRefusedWhileStopping(err))) {
+			if machine.Version != "" && (refusedReplacementStart(err) || startRefusedWhileStopping(err)) {
 				pending = append(pending, pendingStart{machine, err})
 				continue
 			}
@@ -110,7 +108,7 @@ func runMachineStart(ctx context.Context) (err error) {
 	}
 	for _, start := range pending {
 		if startRefusedWhileStopping(start.refusal) {
-			err = observeStoppingStart(ctx, appName, start.machine, start.refusal)
+			err = startAfterStopping(ctx, appName, start.machine, start.refusal)
 		} else {
 			err = startReplacement(ctx, appName, start.machine, start.refusal)
 		}
@@ -122,13 +120,13 @@ func runMachineStart(ctx context.Context) (err error) {
 	return nil
 }
 
-func observeStoppingStart(ctx context.Context, appName string, original *fly.Machine, refusal error) error {
+func startAfterStopping(ctx context.Context, appName string, original *fly.Machine, refusal error) error {
 	const timeout = time.Minute
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	client := flapsutil.ClientFromContext(ctx)
 	err := client.Wait(waitCtx, appName, original.ID, flaps.WithWaitVersion(original.Version),
-		flaps.WithWaitStates(fly.MachineStateStarted), flaps.WithWaitTimeout(timeout))
+		flaps.WithWaitStates(fly.MachineStateStarted, fly.MachineStateStopped), flaps.WithWaitTimeout(timeout))
 	if err != nil {
 		if ctx.Err() != nil {
 			return context.Cause(ctx)
@@ -143,11 +141,47 @@ func observeStoppingStart(ctx context.Context, appName string, original *fly.Mac
 		}
 		return fmt.Errorf("%w (confirming start: %w)", refusal, err)
 	}
-	if current.Version != original.Version || current.State != fly.MachineStateStarted {
+	if current.Version != original.Version {
 		return refusal
 	}
+	switch current.State {
+	case fly.MachineStateStarted:
+		return startSelected(ctx, appName, current, true)
+	case fly.MachineStateStopped:
+		leased, release, err := mach.AcquireLease(waitCtx, appName, current)
+		defer release()
+		if err != nil {
+			return err
+		}
+		if leased != current {
+			return fmt.Errorf("machine %s changed while acquiring its lease", current.ID)
+		}
 
-	return startSelected(ctx, appName, current, true)
+		var confirmed bool
+		err = tracing.WorkflowPhase(waitCtx, "request_start", func(ctx context.Context) error {
+			ticker := time.NewTicker(time.Second)
+			defer ticker.Stop()
+			for {
+				var err error
+				confirmed, err = startIfStillIn(ctx, appName, leased, fly.MachineStateStopped)
+				if err == nil || !startRefusedWhileStopping(err) {
+					return err
+				}
+				select {
+				case <-waitCtx.Done():
+					return context.Cause(waitCtx)
+				case <-ticker.C:
+				}
+			}
+		})
+		if err != nil {
+			return err
+		}
+
+		return finishSelectedStart(ctx, appName, leased, confirmed)
+	default:
+		return refusal
+	}
 }
 
 type startRetryError struct{ error }
@@ -214,6 +248,12 @@ func startSelected(ctx context.Context, appName string, machine *fly.Machine, co
 			return err
 		}
 	}
+
+	return finishSelectedStart(ctx, appName, machine, confirmedStart)
+}
+
+func finishSelectedStart(ctx context.Context, appName string, machine *fly.Machine, confirmedStart bool) error {
+	var err error
 	if flag.GetBool(ctx, "wait") {
 		if !confirmedStart {
 			if err = tracing.WorkflowPhase(ctx, "wait_for_start", func(ctx context.Context) error {
@@ -337,8 +377,13 @@ func startTimedOutWhileStarting(err error) bool {
 
 func startRefusedWhileStopping(err error) bool {
 	var apiErr *flaps.FlapsError
-	return errors.As(err, &apiErr) && apiErr.ResponseStatusCode == http.StatusPreconditionFailed &&
-		strings.TrimPrefix(apiErr.Error(), "failed_precondition: ") == "unable to start machine from current state: 'stopping'"
+	if !errors.As(err, &apiErr) || apiErr.ResponseStatusCode != http.StatusPreconditionFailed {
+		return false
+	}
+	message := strings.TrimPrefix(apiErr.Error(), "failed_precondition: ")
+
+	return message == "unable to start machine from current state: 'stopping'" ||
+		message == "machine still stopping, refusing to start"
 }
 
 const (
