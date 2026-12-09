@@ -308,11 +308,7 @@ func (e *activeReleaseCommandError) Error() string { return e.err.Error() }
 func (e *activeReleaseCommandError) Unwrap() error { return e.err }
 
 func (md *machineDeployment) destroyOldReleaseCommandMachine(ctx context.Context, m machine.LeasableMachine) error {
-	timeout := md.releaseCmdTimeout
-	if timeout <= 0 {
-		timeout = DefaultReleaseCommandTimeout
-	}
-	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	waitCtx, cancel, _ := machine.ResolveWaitTimeoutContext(ctx, md.releaseCmdTimeout, true)
 	defer cancel()
 	delay := releaseCommandLeaseRetryDelay
 	held := false
@@ -571,7 +567,7 @@ func (md *machineDeployment) startRecoveredReleaseCommandMachine(ctx, ownerCtx c
 
 func (md *machineDeployment) releaseCommandLeaseRefreshDelay() time.Duration {
 	delay := md.leaseDelayBetween
-	if delay <= 0 {
+	if delay <= 0 || md.leaseTimeout < 2*time.Second {
 		delay = (md.releaseCommandLeaseDuration() - time.Second) / 3
 	}
 
@@ -580,7 +576,8 @@ func (md *machineDeployment) releaseCommandLeaseRefreshDelay() time.Duration {
 
 func (md *machineDeployment) releaseCommandLeaseDuration() time.Duration {
 	if md.leaseTimeout > 0 {
-		return md.leaseTimeout
+		// The API takes whole seconds. Leave one second for renewal before expiry.
+		return max(md.leaseTimeout, 2*time.Second)
 	}
 
 	return DefaultLeaseTtl

@@ -221,3 +221,35 @@ func TestConcurrentReleaseCommandsRunSerially(t *testing.T) {
 	require.False(t, secondEarly, "second release command launched while the first was running")
 	require.Equal(t, map[string]int{"release-1": 1, "release-2": 1}, starts)
 }
+
+func TestReleaseCommandShortLease(t *testing.T) {
+	for _, ttl := range []time.Duration{time.Millisecond, time.Second, time.Second + time.Nanosecond, 1500 * time.Millisecond} {
+		md := machineDeployment{leaseTimeout: ttl, leaseDelayBetween: (ttl - time.Second) / 3}
+		require.Equal(t, 2*time.Second, md.releaseCommandLeaseDuration())
+		require.Equal(t, time.Second/3, md.releaseCommandLeaseRefreshDelay())
+	}
+}
+
+type releaseCommandCleanupProbe struct {
+	machine.LeasableMachine
+	destroy func(context.Context) error
+}
+
+func (p releaseCommandCleanupProbe) Destroy(ctx context.Context, _ bool) error {
+	return p.destroy(ctx)
+}
+
+func TestReleaseCommandCleanupWaitBudget(t *testing.T) {
+	for _, timeout := range []time.Duration{0, time.Minute} {
+		ctx, cancel := context.WithCancel(t.Context())
+		md := machineDeployment{releaseCmdTimeout: timeout}
+		probe := releaseCommandCleanupProbe{destroy: func(waitCtx context.Context) error {
+			_, bounded := waitCtx.Deadline()
+			require.Equal(t, timeout > 0, bounded)
+			cancel()
+			return waitCtx.Err()
+		}}
+		require.ErrorIs(t, md.destroyOldReleaseCommandMachine(ctx, probe), context.Canceled)
+		cancel()
+	}
+}
