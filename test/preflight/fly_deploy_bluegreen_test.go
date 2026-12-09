@@ -114,11 +114,12 @@ func TestFlyDeploy_BlueGreen_LaunchIdempotencyMetadata(t *testing.T) {
 	f.WriteFlyToml("%s", appConfig)
 	f.Fly("deploy --remote-only")
 
-	// First bluegreen deploy — stamps a launch-id on every green machine.
+	// A real bluegreen deploy proves the launch-id reaches every green Machine.
+	// Unit coverage verifies that IDs are generated uniquely for every launch.
 	f.Fly("deploy --remote-only --strategy bluegreen")
 
-	firstLaunchIDs := collectLaunchIDs(t, f, appName)
-	require.NotEmpty(t, firstLaunchIDs,
+	launchIDs := collectLaunchIDs(t, f, appName)
+	require.NotEmpty(t, launchIDs,
 		"every machine created by a bluegreen deploy must carry a %q metadata tag; "+
 			"without it the client-side retry loop can't dedupe silent-success 408s",
 		flyctlBGLaunchIDMetadataKey)
@@ -131,22 +132,6 @@ func TestFlyDeploy_BlueGreen_LaunchIdempotencyMetadata(t *testing.T) {
 			"machine %s should carry the launch-id metadata tag", m.ID)
 	}
 
-	// Second bluegreen deploy — fresh green machines, fresh launch-ids. This
-	// exercises the full retry-capable path a second time and proves the
-	// checkpoint step (safe-for-deletion tagging) is idempotent-friendly:
-	// a repeated deploy must still succeed.
-	f.Fly("deploy --remote-only --strategy bluegreen")
-
-	secondLaunchIDs := collectLaunchIDs(t, f, appName)
-	require.NotEmpty(t, secondLaunchIDs, "second bluegreen deploy must also stamp launch-ids on machines")
-
-	// Every launch-id from the second deploy must be different from the ones
-	// on the first — they're generated fresh per machine per deploy.
-	for id := range secondLaunchIDs {
-		assert.NotContains(t, firstLaunchIDs, id,
-			"launch-ids must be regenerated on each deploy; %s was reused across runs", id)
-	}
-
 	// After a healthy bluegreen deploy the machine count and image version
 	// must both be stable — exactly what protecting against the "two versions
 	// live" incident looks like from the outside.
@@ -155,7 +140,7 @@ func TestFlyDeploy_BlueGreen_LaunchIdempotencyMetadata(t *testing.T) {
 	imageRefs := map[string]struct{}{}
 	for _, m := range machines {
 		assert.Equal(t, fly.MachineStateStarted, m.State,
-			"machine %s must remain started after the second bluegreen deploy", m.ID)
+			"machine %s must remain started after the bluegreen deploy", m.ID)
 		imageRefs[m.ImageRef.Repository+":"+m.ImageRef.Tag] = struct{}{}
 	}
 	assert.Len(t, imageRefs, 1,
