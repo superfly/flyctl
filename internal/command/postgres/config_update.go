@@ -100,6 +100,8 @@ cluster isn't restarted, so changes that need a restart wait for
 		flag.Yes(),
 	)
 
+	_ = cmd.Flags().MarkDeprecated("detach", "it is ignored by fly postgres config update")
+
 	return
 }
 

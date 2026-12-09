@@ -50,7 +50,7 @@ reach the stopped state unless you set ` + "`--wait-timeout`" + `, which waits a
 		flag.String{
 			Name:        "signal",
 			Shorthand:   "s",
-			Description: "Signal to stop the machine with (default: SIGINT)",
+			Description: "Override the Machine's configured stop signal (SIGINT if none is configured)",
 		},
 		flag.Int{
 			Name:        "timeout",
