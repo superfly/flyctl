@@ -39,7 +39,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           BENCHMARK_PACKED_DISK: ${{ github.event_name == 'pull_request' && github.event.pull_request.number == 5897 && github.event.pull_request.head.repo.full_name == github.repository }}
-          DISK_NAME: windows-go-disk-v1-x64-${{ hashFiles('go.mod', 'go.sum', 'scripts/ci/windows-go-image.ps1') }}
+          DISK_NAME: windows-go-disk-v2-x64-${{ hashFiles('go.mod', 'go.sum', 'scripts/ci/windows-go-image.ps1') }}
         run: |
           if ($env:BENCHMARK_PACKED_DISK -eq 'true') {
             "run_id=48406558489" >> $env:GITHUB_OUTPUT
