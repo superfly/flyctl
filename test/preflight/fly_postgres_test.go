@@ -120,14 +120,19 @@ func TestPostgres_FlexFailover(t *testing.T) {
 
 	require.NoError(f, pgCreateErr, "pg create failed after 3 attempts")
 
-	machList := f.MachinesList(appName)
+	machList := f.WaitForMachines(appName, func(t assert.TestingT, machines []*fly.Machine) {
+		assert.Len(t, machines, 3)
+		assert.NotEmpty(t, findLeaderID(machines))
+	})
 	leaderMachineID := findLeaderID(machList)
-	if leaderMachineID == "" {
-		f.Fatalf("Failed to find PG cluster leader")
-	}
 
 	f.Fly("pg failover -a %s", appName)
-	machList = f.MachinesList(appName)
+	machList = f.WaitForMachines(appName, func(t assert.TestingT, machines []*fly.Machine) {
+		assert.Len(t, machines, 3)
+		newLeaderID := findLeaderID(machines)
+		assert.NotEmpty(t, newLeaderID)
+		assert.NotEqual(t, leaderMachineID, newLeaderID)
+	})
 	newLeaderMachineID := findLeaderID(machList)
 	require.NotEqual(t, newLeaderMachineID, leaderMachineID, "Failover failed! PG Leader didn't change!")
 }
