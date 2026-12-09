@@ -267,19 +267,15 @@ func flexFailover(ctx context.Context, machines []*fly.Machine, app *flaps.App, 
 	}
 
 	fmt.Println("Waiting 30 seconds for the old leader to stop...")
-	err = flapsClient.Wait(ctx, app.Name, oldLeader.ID, flaps.WithWaitStates("stopped"), flaps.WithWaitTimeout(time.Second*30))
+	err = flapsClient.Wait(ctx, app.Name, oldLeader.ID, flaps.WithWaitVersion(oldLeader.Version), flaps.WithWaitStates("stopped"), flaps.WithWaitTimeout(time.Second*30))
 	if err != nil {
 		return err
 	}
 
 	// Restart the old leader
 	fmt.Fprintf(io.Out, "Restarting old leader... %s\n", oldLeader.ID)
-	mach, err := startFlexMachine(ctx, app.Name, oldLeader.ID, oldLeader.LeaseNonce)
-	if err != nil {
+	if err := startFlexMachine(ctx, app.Name, oldLeader); err != nil {
 		return fmt.Errorf("failed to start machine %s: %s", oldLeader.ID, err)
-	}
-	if mach != nil && mach.Status == "error" {
-		return fmt.Errorf("old leader %s could not be started: %s", oldLeader.ID, mach.Message)
 	}
 
 	fmt.Printf("Waiting for leadership to swap to %s...\n", newLeader.ID)
@@ -334,6 +330,9 @@ func handleFlexFailoverFail(ctx context.Context, app *flaps.App, machines []*fly
 			//  it's possible that the leader hasn't even been stopped yet before failure
 			// (due to pickNewLeader failing). If that happens, there's no reason to try and
 			// stop that machine again, just to start it.
+			if err := checkFlexMachineVersion(leader, current); err != nil {
+				return retry.Unrecoverable(err)
+			}
 			state = current.State
 			switch state {
 			case "stopped", "started":
@@ -353,12 +352,8 @@ func handleFlexFailoverFail(ctx context.Context, app *flaps.App, machines []*fly
 	}
 
 	fmt.Println("Trying to start old leader")
-	mach, err := startFlexMachine(ctx, app.Name, leader.ID, leader.LeaseNonce)
-	if err != nil {
+	if err := startFlexMachine(ctx, app.Name, leader); err != nil {
 		return err
-	}
-	if mach != nil && mach.Status == "error" {
-		return fmt.Errorf("old leader %s could not be started: %s", leader.ID, mach.Message)
 	}
 
 	fmt.Println("Old leader started successfully")
@@ -366,16 +361,38 @@ func handleFlexFailoverFail(ctx context.Context, app *flaps.App, machines []*fly
 	return nil
 }
 
-func startFlexMachine(ctx context.Context, appName, machineID, leaseNonce string) (*fly.MachineStartResponse, error) {
-	flapsClient := flapsutil.ClientFromContext(ctx)
-	var response *fly.MachineStartResponse
+func checkFlexMachineVersion(original, current *fly.Machine) error {
+	if original.Version == "" || current.Version != original.Version {
+		return fmt.Errorf("machine %s: expected version %q, observed %q", original.ID, original.Version, current.Version)
+	}
 
-	err := retry.Do(
+	return nil
+}
+
+func startFlexMachine(ctx context.Context, appName string, original *fly.Machine) error {
+	if original.Version == "" {
+		return fmt.Errorf("machine %s has no version to confirm", original.ID)
+	}
+
+	flapsClient := flapsutil.ClientFromContext(ctx)
+	waitStarted := func() error {
+		if err := flapsClient.Wait(ctx, appName, original.ID,
+			flaps.WithWaitVersion(original.Version), flaps.WithWaitStates("started"), flaps.WithWaitTimeout(30*time.Second)); err != nil {
+			return retry.Unrecoverable(err)
+		}
+
+		return nil
+	}
+
+	return retry.Do(
 		func() error {
-			var err error
-			response, err = flapsClient.Start(ctx, appName, machineID, leaseNonce)
+			response, err := flapsClient.Start(ctx, appName, original.ID, original.LeaseNonce)
 			if err == nil {
-				return nil
+				if response != nil && response.Status == "error" {
+					return retry.Unrecoverable(fmt.Errorf("old leader %s could not be started: %s", original.ID, response.Message))
+				}
+
+				return waitStarted()
 			}
 
 			var flapsErr *flaps.FlapsError
@@ -383,16 +400,10 @@ func startFlexMachine(ctx context.Context, appName, machineID, leaseNonce string
 				return retry.Unrecoverable(err)
 			}
 
-			message := err.Error()
+			message := flapsErr.Error()
 			if flapsErr.ResponseStatusCode == http.StatusConflict &&
 				strings.TrimPrefix(message, "aborted: ") == "machine still attempting to start" {
-				if err := flapsClient.Wait(ctx, appName, machineID,
-					flaps.WithWaitStates("started"), flaps.WithWaitTimeout(30*time.Second)); err != nil {
-					return retry.Unrecoverable(err)
-				}
-				response = &fly.MachineStartResponse{}
-
-				return nil
+				return waitStarted()
 			}
 			message = strings.TrimPrefix(message, "failed_precondition: ")
 			if flapsErr.ResponseStatusCode != http.StatusPreconditionFailed ||
@@ -402,9 +413,14 @@ func startFlexMachine(ctx context.Context, appName, machineID, leaseNonce string
 				return retry.Unrecoverable(err)
 			}
 
-			machine, getErr := flapsClient.Get(ctx, appName, machineID)
-			if getErr == nil && machine.State == "started" {
-				response = &fly.MachineStartResponse{}
+			machine, getErr := flapsClient.Get(ctx, appName, original.ID)
+			if getErr != nil {
+				return retry.Unrecoverable(getErr)
+			}
+			if err := checkFlexMachineVersion(original, machine); err != nil {
+				return retry.Unrecoverable(err)
+			}
+			if machine.State == "started" {
 				return nil
 			}
 
@@ -412,8 +428,6 @@ func startFlexMachine(ctx context.Context, appName, machineID, leaseNonce string
 		},
 		retry.Context(ctx), retry.Attempts(31), retry.Delay(time.Second), retry.DelayType(retry.FixedDelay), retry.LastErrorOnly(true),
 	)
-
-	return response, err
 }
 
 func pickNewLeader(ctx context.Context, app *flaps.App, org *uiex.Organization, primaryCandidates []*fly.Machine, secondaryCandidates []*fly.Machine, allowSecondaryRegion bool) (*fly.Machine, error) {
