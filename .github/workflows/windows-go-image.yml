@@ -22,19 +22,12 @@ jobs:
           github-token: ${{ github.token }}
           run-id: 48404280923
           path: ${{ runner.temp }}/original
-      - name: Compress dependency disk
-        run: zstd --long=27 -T4 -15 "$env:RUNNER_TEMP/original/flyctl-go.vhdx" -o "$env:RUNNER_TEMP/flyctl-go.vhdx.zst"
-      - uses: actions/upload-artifact@v7
-        with:
-          name: packed-windows-disk
-          path: ${{ runner.temp }}/flyctl-go.vhdx.zst
-          compression-level: 0
-          retention-days: 1
-          if-no-files-found: error
       - name: Download packed dependency disk
         uses: actions/download-artifact@v8
         with:
           name: packed-windows-disk
+          github-token: ${{ github.token }}
+          run-id: 48406558489
           path: ${{ runner.temp }}/packed
       - name: Decompress dependency disk
         run: zstd -d --long=27 "$env:RUNNER_TEMP/packed/flyctl-go.vhdx.zst" -o "$env:RUNNER_TEMP/packed/flyctl-go.vhdx"
