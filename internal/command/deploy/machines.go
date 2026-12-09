@@ -189,6 +189,15 @@ type machineDeployment struct {
 	secondMachineGroups []string
 }
 
+func deploymentLeaseDuration(requested *time.Duration) time.Duration {
+	if requested == nil || *requested <= 0 {
+		return DefaultLeaseTtl
+	}
+
+	// Lease TTLs are whole seconds. Reserve one second for renewal before expiry.
+	return max(*requested, 2*time.Second)
+}
+
 func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ MachineDeployment, err error) {
 	var io = iostreams.FromContext(ctx)
 
@@ -251,13 +260,7 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 		releaseCmdTimeout = DefaultReleaseCommandTimeout
 	}
 
-	var leaseTimeout time.Duration
-	switch {
-	case args.LeaseTimeout != nil:
-		leaseTimeout = *args.LeaseTimeout
-	default:
-		leaseTimeout = DefaultLeaseTtl
-	}
+	leaseTimeout := deploymentLeaseDuration(args.LeaseTimeout)
 
 	leaseDelayBetween := (leaseTimeout - 1*time.Second) / 3
 	if waitTimeout != DefaultWaitTimeout || leaseTimeout != DefaultLeaseTtl {
