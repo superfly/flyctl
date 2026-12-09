@@ -36,8 +36,14 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          BENCHMARK_PACKED_DISK: ${{ github.event_name == 'pull_request' && github.event.pull_request.number == 5897 && github.event.pull_request.head.repo.full_name == github.repository }}
           DISK_NAME: windows-go-disk-v1-x64-${{ hashFiles('go.mod', 'go.sum', 'scripts/ci/windows-go-image.ps1') }}
         run: |
+          if ($env:BENCHMARK_PACKED_DISK -eq 'true') {
+            "run_id=48406558489" >> $env:GITHUB_OUTPUT
+            "name=packed-windows-disk" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
           $repo = $env:GITHUB_REPOSITORY
           $result = gh api "repos/$repo/actions/artifacts?name=$env:DISK_NAME&per_page=50" | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw 'Cannot look up dependency disk' }
@@ -49,6 +55,7 @@ jobs:
                 $run.event -in @('push', 'schedule') -and $run.conclusion -eq 'success' -and
                 $run.head_repository.full_name -eq $repo -and $run.head_branch -eq 'master') {
               "run_id=$($run.id)" >> $env:GITHUB_OUTPUT
+              "name=$env:DISK_NAME" >> $env:GITHUB_OUTPUT
               break
             }
           }
@@ -57,7 +64,7 @@ jobs:
         if: steps.image.outputs.run_id != ''
         continue-on-error: true
         with:
-          name: windows-go-disk-v1-x64-${{ hashFiles('go.mod', 'go.sum', 'scripts/ci/windows-go-image.ps1') }}
+          name: ${{ steps.image.outputs.name }}
           path: ${{ runner.temp }}/dependency-image
           github-token: ${{ github.token }}
           run-id: ${{ steps.image.outputs.run_id }}
@@ -66,7 +73,13 @@ jobs:
         if: steps.download.outcome == 'success'
         continue-on-error: true
         shell: pwsh
-        run: ./scripts/ci/windows-go-image.ps1 -Mode Attach -Image "$env:RUNNER_TEMP/dependency-image/flyctl-go.vhdx"
+        run: |
+          $image = "$env:RUNNER_TEMP/dependency-image/flyctl-go.vhdx"
+          if (Test-Path "$image.zst") {
+            zstd -d --long=27 "$image.zst" -o $image
+            if ($LASTEXITCODE -ne 0) { throw 'Could not decompress the dependency disk' }
+          }
+          ./scripts/ci/windows-go-image.ps1 -Mode Attach -Image $image
       - uses: ./.github/actions/setup-go-ci
         if: steps.mount.outcome != 'success'
         with:
