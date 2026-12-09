@@ -294,46 +294,32 @@ func (md *machineDeployment) createOrUpdateReleaseCmdMachine(ctx context.Context
 		}
 		if err := mPool.Wait(); err != nil {
 			tracing.RecordError(ctx, span, err, "failed to destroy old release_command machine")
-			var activeErr *activeReleaseCommandError
-			if errors.As(err, &activeErr) {
-				return nil, activeErr
-			}
+
+			return nil, err
 		}
 	}
 
 	return md.createReleaseCommandMachine(ctx)
 }
 
-type activeReleaseCommandError struct {
-	err error
-}
-
-func (e *activeReleaseCommandError) Error() string { return e.err.Error() }
-func (e *activeReleaseCommandError) Unwrap() error { return e.err }
-
 func (md *machineDeployment) destroyOldReleaseCommandMachine(ctx context.Context, m machine.LeasableMachine) error {
 	waitCtx, cancel, _ := machine.ResolveWaitTimeoutContext(ctx, md.releaseCmdTimeout, true)
 	defer cancel()
 	delay := releaseCommandLeaseRetryDelay
-	held := false
 	for {
 		err := m.Destroy(fly.WithoutHTTPRetries(waitCtx), true)
 		if err == nil || isReleaseCommandNotFound(err) {
 			return nil
 		}
 		if !isReleaseCommandLeaseConflict(err) {
-			if held || waitCtx.Err() != nil {
-				return &activeReleaseCommandError{err: err}
-			}
 			return err
 		}
-		held = true
 		timer := time.NewTimer(delay)
 		delay = min(2*delay, 2*time.Second)
 		select {
 		case <-waitCtx.Done():
 			timer.Stop()
-			return &activeReleaseCommandError{err: fmt.Errorf("wait for active release_command machine %s: %w", m.Machine().ID, context.Cause(waitCtx))}
+			return fmt.Errorf("wait for active release_command machine %s: %w", m.Machine().ID, context.Cause(waitCtx))
 		case <-timer.C:
 		}
 	}

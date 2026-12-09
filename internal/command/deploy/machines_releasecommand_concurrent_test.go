@@ -24,6 +24,15 @@ import (
 )
 
 func TestConcurrentReleaseCommandsRunSerially(t *testing.T) {
+	testConcurrentReleaseCommands(t, http.StatusConflict)
+}
+
+func TestConcurrentReleaseCommandCleanup503(t *testing.T) {
+	testConcurrentReleaseCommands(t, http.StatusServiceUnavailable)
+}
+
+func testConcurrentReleaseCommands(t *testing.T, cleanupStatus int) {
+	t.Helper()
 	const machinesPath = "/v1/apps/test-app/machines"
 
 	var (
@@ -103,8 +112,11 @@ func TestConcurrentReleaseCommandsRunSerially(t *testing.T) {
 			m := machines[id]
 			leased := m != nil && m.LeaseNonce != "" && len(r.Header[flaps.NonceHeader]) == 0
 			if leased {
-				status = http.StatusConflict
-				body = map[string]string{"error": "aborted: lease currently held by another deploy"}
+				status = cleanupStatus
+				body = map[string]string{"error": http.StatusText(status)}
+				if status == http.StatusConflict {
+					body = map[string]string{"error": "aborted: lease currently held by another deploy"}
+				}
 			} else if m != nil {
 				m.State = fly.MachineStateDestroyed
 			}
@@ -210,6 +222,18 @@ func TestConcurrentReleaseCommandsRunSerially(t *testing.T) {
 	case <-renewed:
 	case <-time.After(time.Second):
 		t.Fatal("running command lease was not renewed after Start")
+	}
+	if cleanupStatus == http.StatusServiceUnavailable {
+		secondErr := <-secondResult
+		close(finishFirst)
+		require.NoError(t, <-firstResult)
+		var apiErr *flaps.FlapsError
+		require.ErrorAs(t, secondErr, &apiErr)
+		require.Equal(t, http.StatusServiceUnavailable, apiErr.ResponseStatusCode)
+		require.Equal(t, 1, launches)
+		require.Equal(t, map[string]int{"release-1": 1}, starts)
+
+		return
 	}
 	close(finishFirst)
 	require.NoError(t, <-firstResult)
