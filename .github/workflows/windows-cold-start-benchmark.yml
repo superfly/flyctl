@@ -1,0 +1,33 @@
+name: Windows cold-start benchmark
+on:
+  push:
+    branches: [tomr/windows-cold-start-benchmark]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        baseline: [cold, precompiled]
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          ref: ${{ matrix.baseline == 'precompiled' && '167f98458a55e7c803c59dd936833e31ce75a852' || '71f61fac852656f9fa9aa658618a211d9da1f144' }}
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Compile packages from the earlier revision
+        if: matrix.baseline == 'precompiled'
+        run: go list -deps -test -export ./... > $null
+      - name: Select the revision under test
+        run: git checkout --detach 71f61fac852656f9fa9aa658618a211d9da1f144
+      - name: Run the full Windows unit suite
+        run: make test
