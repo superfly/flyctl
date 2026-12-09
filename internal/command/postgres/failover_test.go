@@ -125,3 +125,42 @@ func TestHandleFlexFailoverFailureLeavesStartedLeaderAlone(t *testing.T) {
 	err := handleFlexFailoverFail(ctx, &flaps.App{Name: "pg-app"}, []*fly.Machine{leader})
 	require.NoError(t, err)
 }
+
+func TestHandleFlexFailoverFailurePreservesReplacementLease(t *testing.T) {
+	leader := &fly.Machine{
+		ID: "leader", LeaseNonce: "original",
+		Checks: []*fly.MachineCheckStatus{{Name: "role", Status: fly.Passing, Output: "primary"}},
+	}
+	currentNonce := "replacement"
+	leaseConflict := &flaps.FlapsError{ResponseStatusCode: 409, OriginalError: errors.New("lease mismatch")}
+	client := &mock.FlapsClient{
+		GetFunc: func(context.Context, string, string) (*fly.Machine, error) {
+			return &fly.Machine{ID: leader.ID, State: "stopped"}, nil
+		},
+		FindLeaseFunc: func(context.Context, string, string) (*fly.MachineLease, error) {
+			return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: currentNonce}}, nil
+		},
+		ReleaseLeaseFunc: func(_ context.Context, _, _, nonce string) error {
+			if nonce != currentNonce {
+				return leaseConflict
+			}
+			currentNonce = ""
+
+			return nil
+		},
+		StartFunc: func(_ context.Context, _, _, nonce string) (*fly.MachineStartResponse, error) {
+			assert.Equal(t, "original", nonce)
+			if nonce != currentNonce {
+				return nil, leaseConflict
+			}
+
+			return &fly.MachineStartResponse{}, nil
+		},
+	}
+	io, _, _, _ := iostreams.Test()
+	ctx := flapsutil.NewContextWithClient(iostreams.NewContext(t.Context(), io), client)
+
+	err := handleFlexFailoverFail(ctx, &flaps.App{Name: "pg-app"}, []*fly.Machine{leader})
+	assert.ErrorIs(t, err, leaseConflict)
+	assert.Equal(t, "replacement", currentNonce)
+}

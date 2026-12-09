@@ -322,9 +322,10 @@ func handleFlexFailoverFail(ctx context.Context, app *flaps.App, machines []*fly
 
 	fmt.Fprintln(io.ErrOut, "Error promoting new leader, restarting existing leader")
 	fmt.Println("Waiting for old leader to finish stopping")
+	var state string
 	if err := retry.Do(
 		func() error {
-			leader, err = flapsClient.Get(ctx, app.Name, leader.ID)
+			current, err := flapsClient.Get(ctx, app.Name, leader.ID)
 			if err != nil {
 				return err
 			}
@@ -333,44 +334,25 @@ func handleFlexFailoverFail(ctx context.Context, app *flaps.App, machines []*fly
 			//  it's possible that the leader hasn't even been stopped yet before failure
 			// (due to pickNewLeader failing). If that happens, there's no reason to try and
 			// stop that machine again, just to start it.
-			switch leader.State {
+			state = current.State
+			switch state {
 			case "stopped", "started":
 				return nil
 			case "stopping":
 				return fmt.Errorf("Old leader hasn't finished stopping")
 			default:
-				return fmt.Errorf("Old leader is in an unexpected state: %s", leader.State)
+				return fmt.Errorf("Old leader is in an unexpected state: %s", state)
 			}
 		},
 		retry.Context(ctx), retry.Attempts(60), retry.Delay(time.Second), retry.DelayType(retry.FixedDelay),
 	); err != nil {
 		return err
 	}
-	if leader.State == "started" {
+	if state == "started" {
 		return nil
 	}
 
-	fmt.Println("Clearing existing machine lease...")
-
-	// Clear the existing lease on this machine
-	lease, err := flapsClient.FindLease(ctx, app.Name, leader.ID)
-	if err != nil {
-		if !strings.Contains(err.Error(), " lease not found") {
-			return err
-		}
-	} else if lease.Data != nil {
-		if err := flapsClient.ReleaseLease(ctx, app.Name, leader.ID, lease.Data.Nonce); err != nil {
-			return err
-		}
-	}
-
 	fmt.Println("Trying to start old leader")
-	// Start the machine again
-	leader, err = flapsClient.Get(ctx, app.Name, leader.ID)
-	if err != nil {
-		return err
-	}
-
 	mach, err := startFlexMachine(ctx, app.Name, leader.ID, leader.LeaseNonce)
 	if err != nil {
 		return err
