@@ -102,7 +102,7 @@ and no token is generated.
 		},
 		flag.StringArray{
 			Name:        "file-secret",
-			Description: "Set of secrets in the form of /path/inside/machine=SECRET pairs where SECRET is the name of the secret. Can be specified multiple times.",
+			Description: "Set of secrets in the form of /path/inside/machine=SECRET pairs where SECRET is the name of an app secret containing base64-encoded file contents. Can be specified multiple times.",
 		},
 		flag.String{
 			Name:        "region",

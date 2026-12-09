@@ -69,12 +69,12 @@ health checks to pass (skip this with ` + "`--skip-health-checks`" + `).
 		},
 		flag.Int{
 			Name:        "wait-timeout",
-			Description: "Seconds to wait for individual machines to transition states and become healthy. (default 300)",
+			Description: "Seconds to wait for the Machine to settle after updating. Health checks have a separate 300-second timeout; use --skip-health-checks to skip them.",
 			Default:     300,
 		},
 		flag.String{
 			Name:        "container",
-			Description: "Container to update with the new image, files, etc; defaults to \"app\" or the first container in the config.",
+			Description: "Container whose image to update; defaults to \"app\" or the first container in the config. File flags apply to the Machine's top-level config, not this container.",
 			Hidden:      false,
 		},
 		flag.BuildkitAddr(),
@@ -86,6 +86,7 @@ health checks to pass (skip this with ` + "`--skip-health-checks`" + `).
 
 	_ = cmd.Flags().MarkDeprecated("cachedrive-size", "use --cache-disk-size instead")
 	_ = cmd.Flags().MarkDeprecated("standby-for", standbyForDeprecation)
+	_ = cmd.Flags().MarkDeprecated("detach", "it is ignored by fly machine update; use --skip-health-checks to skip waiting for health checks")
 
 	return cmd
 }

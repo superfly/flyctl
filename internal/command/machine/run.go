@@ -305,7 +305,7 @@ starting it, use ` + "`fly machine create`" + `.`
 		},
 		flag.String{
 			Name:        "container",
-			Description: "Container to update with the new image, files, etc; defaults to \"app\" or the first container in the config.",
+			Description: "Container whose image to set; defaults to \"app\" or the first container in the config. File flags apply to the Machine's top-level config, not this container.",
 			Hidden:      false,
 		},
 	)
@@ -352,6 +352,7 @@ needs a terminal. Start the machine later with ` + "`fly machine start`" + `.`
 	_ = cmd.Flags().MarkDeprecated("cachedrive-size", "use --cache-disk-size instead")
 	_ = cmd.Flags().MarkDeprecated("standby-for", standbyForDeprecation)
 	_ = cmd.Flags().MarkDeprecated("use-zstd", "it is ignored")
+	_ = cmd.Flags().MarkDeprecated("detach", "it is ignored by fly machine create, which does not start the Machine or wait for health checks")
 
 	return cmd
 }
