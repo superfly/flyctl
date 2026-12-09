@@ -29,8 +29,10 @@ def partition(packages, count):
 
 if __name__ == "__main__":
     index, count = map(int, sys.argv[1:])
+    if not 1 <= index <= count:
+        sys.exit("invalid Windows shard")
     packages = subprocess.check_output(["go", "list", "./..."], text=True).splitlines()
     selected = partition(packages, count)[index - 1]
-    if not 1 <= index <= count or not selected:
-        sys.exit("invalid or empty Windows shard")
+    if not selected:
+        sys.exit("empty Windows shard")
     sys.exit(subprocess.call(["go", "test", "-run=", *selected]))
