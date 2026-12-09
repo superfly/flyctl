@@ -104,10 +104,8 @@ func lookupAddressAndContainer(ctx context.Context, cli interface {
 		return "", "", err
 	}
 
-	if addr = flag.GetString(ctx, "address"); addr != "" {
-		return addr, container, nil
-	}
-
+	explicitAddress := flag.GetString(ctx, "address")
+	addr = explicitAddress
 	if addr == "" {
 		if console && len(flag.Args(ctx)) != 0 {
 			addr = flag.Args(ctx)[0]
@@ -115,13 +113,14 @@ func lookupAddressAndContainer(ctx context.Context, cli interface {
 			addr = selectedMachine.PrivateIP
 		}
 	}
-
-	// wait for the addr to be resolved in dns unless it's an ip address
-	if !ip.IsV6(addr) {
+	if strings.Contains(addr, "://") {
+		return "", "", tracing.WithWorkflowErrorCode(errors.New("invalid SSH address: expected a hostname or IP address"), tracing.WorkflowErrorSSHAddressInvalid)
+	}
+	if explicitAddress == "" && !ip.IsV6(addr) {
 		if err := cli.WaitForDNS(ctx, dialer, app.Organization.Slug, addr, flapsutil.NetworkName(app)); err != nil {
 			captureError(ctx, err, app)
 
-			return "", "", tracing.WithWorkflowErrorCode(errors.Wrapf(err, "host unavailable at %s", addr), tracing.WorkflowErrorSSHDNS)
+			return "", "", tracing.WithWorkflowErrorFallback(errors.Wrapf(err, "host unavailable at %s", addr), tracing.WorkflowErrorSSHDNS)
 		}
 	}
 

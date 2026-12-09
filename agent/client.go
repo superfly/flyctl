@@ -183,7 +183,9 @@ func DefaultClient(ctx context.Context) (*Client, error) {
 }
 
 const (
-	cycle = time.Second / 20
+	cycle        = time.Second / 20
+	dnsPollCycle = time.Second
+	dnsWait      = 4 * time.Minute
 )
 
 type Client struct {
@@ -479,6 +481,9 @@ func (c *Client) Resolve(ctx context.Context, slug, host, network string) (addr 
 			addr = string(extractOK(data))
 		case isError(data):
 			err = extractError(data)
+			if err.Error() == ErrNoSuchHost.Error() {
+				err = ErrNoSuchHost
+			}
 		}
 
 		return
@@ -560,6 +565,10 @@ func isTimedOutTunnelProbe(err error) bool {
 
 // WaitForDNS waits for a Fly host internal DNS entry to register
 func (c *Client) WaitForDNS(parent context.Context, dialer Dialer, slug, host, network string) (err error) {
+	return c.waitForDNS(parent, dialer, slug, host, network, dnsWait, dnsPollCycle)
+}
+
+func (c *Client) waitForDNS(parent context.Context, dialer Dialer, slug, host, network string, timeout, pollInterval time.Duration) (err error) {
 	// Poll the established account, without resolving "personal" each time.
 	slug = tunnelOrg(dialer.State(), slug)
 	io := iostreams.FromContext(parent)
@@ -567,25 +576,33 @@ func (c *Client) WaitForDNS(parent context.Context, dialer Dialer, slug, host, n
 	if !flag.GetBool(parent, "quiet") {
 		io.StartProgressIndicatorMsg(fmt.Sprintf("Waiting for host %s", host))
 	}
-	ctx, cancel := context.WithTimeoutCause(parent, 4*time.Minute, fmt.Errorf("waiting for agent DNS: %w", context.DeadlineExceeded))
+	ctx, cancel := context.WithTimeoutCause(parent, timeout, fmt.Errorf("waiting for agent DNS: %w", context.DeadlineExceeded))
 	defer cancel()
 	if !flag.GetBool(parent, "quiet") {
 		io.StopProgressIndicator()
 	}
 
 	for {
-		if _, err = c.Resolve(ctx, slug, host, network); !errors.Is(err, ErrNoSuchHost) {
-			break
+		if _, err = c.Resolve(ctx, slug, host, network); err == nil {
+			return nil
 		}
-
-		pause.For(ctx, cycle)
+		if parent.Err() != nil {
+			return parent.Err()
+		}
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+		if !errors.Is(err, ErrNoSuchHost) {
+			return err
+		}
+		pause.For(ctx, pollInterval)
+		if ctx.Err() != nil {
+			if parent.Err() != nil {
+				return parent.Err()
+			}
+			return ErrNoSuchHost
+		}
 	}
-
-	if parent.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
-		err = ErrNoSuchHost
-	}
-
-	return
 }
 
 func (c *Client) Instances(ctx context.Context, org, app string) (instances Instances, err error) {
