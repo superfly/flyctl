@@ -3,6 +3,7 @@ package imgsrc
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -234,6 +235,69 @@ func TestValidateBuilderKind(t *testing.T) {
 				require.NoError(t, err)
 				assert.Equal(t, tt.machine.ID, machine.ID)
 			}
+		})
+	}
+}
+
+func TestEnsureBuilderContinuesWhenInvalidBuilderWasAlreadyDeleted(t *testing.T) {
+	for _, tc := range []struct {
+		name, deleteError string
+		recreate          bool
+		status            int
+		wantError         bool
+	}{
+		{name: "invalid builder already deleted", status: http.StatusNotFound, deleteError: "Could not find App"},
+		{name: "forced replacement already deleted", recreate: true, status: http.StatusNotFound, deleteError: "Could not find App"},
+		{name: "delete server error", status: http.StatusInternalServerError, deleteError: "delete failed", wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := testingContext(t)
+			org := &uiex.Organization{Slug: "test-org", InternalNumericID: 7}
+			deleted := false
+			created := false
+			flapsClient := mock.FlapsClient{
+				ListAppsFunc: func(context.Context, flaps.ListAppsRequest) ([]flaps.App, error) {
+					return []flaps.App{{Name: "old-builder"}}, nil
+				},
+				GetVolumesFunc: func(context.Context, string) ([]fly.Volume, error) { return nil, nil },
+				DeleteAppFunc: func(_ context.Context, name string) error {
+					require.Equal(t, "old-builder", name)
+					deleted = true
+
+					return &flaps.FlapsError{ResponseStatusCode: tc.status, OriginalError: errors.New(tc.deleteError)}
+				},
+				CreateAppFunc: func(_ context.Context, req flaps.CreateAppRequest) (*flaps.App, error) {
+					created = true
+
+					return &flaps.App{Name: req.Name}, nil
+				},
+				AssignIPFunc: func(context.Context, string, flaps.AssignIPRequest) (*flaps.AssignIPResponse, error) {
+					return &flaps.AssignIPResponse{}, nil
+				},
+				WaitForAppFunc: func(context.Context, string) error { return nil },
+				CreateVolumeFunc: func(_ context.Context, _ string, req fly.CreateVolumeRequest) (*fly.Volume, error) {
+					return &fly.Volume{ID: "new-volume", Region: req.Region}, nil
+				},
+				LaunchFunc: func(context.Context, string, fly.LaunchMachineInput) (*fly.Machine, error) {
+					return &fly.Machine{ID: "new-machine", State: "started"}, nil
+				},
+				WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error { return nil },
+			}
+			ctx = flapsutil.NewContextWithClient(ctx, &flapsClient)
+			ctx = flyutil.NewContextWithClient(ctx, &mock.Client{})
+
+			machine, app, err := NewProvisionerUiexOrg(org).EnsureBuilder(ctx, "iad", tc.recreate)
+			require.True(t, deleted)
+			if tc.wantError {
+				require.ErrorContains(t, err, tc.deleteError)
+				require.False(t, created)
+
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, created)
+			require.Equal(t, "new-machine", machine.ID)
+			require.NotEqual(t, "old-builder", app.Name)
 		})
 	}
 }
