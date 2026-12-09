@@ -31,18 +31,23 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
+          BENCHMARK_PR: ${{ github.event_name == 'pull_request' && github.event.pull_request.number == 5895 && github.event.pull_request.head.repo.full_name == github.repository }}
           DISK_NAME: windows-go-disk-v1-x64-${{ hashFiles('go.mod', 'go.sum', 'scripts/ci/windows-go-image.ps1') }}
         run: |
           $repo = $env:GITHUB_REPOSITORY
           $result = gh api "repos/$repo/actions/artifacts?name=$env:DISK_NAME&per_page=50" | ConvertFrom-Json
           if ($LASTEXITCODE -ne 0) { throw 'Cannot look up dependency disk' }
           foreach ($artifact in $result.artifacts) {
-            if ($artifact.expired -or $artifact.workflow_run.head_branch -ne 'master') { continue }
+            if ($artifact.expired) { continue }
             $run = gh api "repos/$repo/actions/runs/$($artifact.workflow_run.id)" | ConvertFrom-Json
             if ($LASTEXITCODE -ne 0) { throw 'Cannot verify image producer' }
+            $trusted = $run.head_branch -eq 'master' -or (
+              $env:BENCHMARK_PR -eq 'true' -and $run.event -eq 'push' -and
+              $run.head_branch -eq 'tomr/windows-go-image-seed' -and
+              $run.head_sha -eq '36944e7c1e85a074c5bd55a15faa66988a2ecec3')
             if ($run.path -eq '.github/workflows/windows-go-image.yml' -and
                 $run.event -in @('push', 'schedule') -and $run.conclusion -eq 'success' -and
-                $run.head_repository.full_name -eq $repo -and $run.head_branch -eq 'master') {
+                $run.head_repository.full_name -eq $repo -and $trusted) {
               "run_id=$($run.id)" >> $env:GITHUB_OUTPUT
               break
             }
