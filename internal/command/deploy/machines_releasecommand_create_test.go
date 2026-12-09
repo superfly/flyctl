@@ -8,10 +8,12 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
@@ -52,9 +54,9 @@ func TestCreateReleaseCommandMachine(t *testing.T) {
 		startError    bool
 		launchError   error
 	}{
-		{name: "ordinary create", launchStatus: 200, wantCalls: []string{"create", "wait"}, wantCreated: true},
-		{name: "empty 408 after create", launchStatus: 408, wantCalls: []string{"create", "list", "get", "lease", "get", "start", "release"}, wantCreated: true},
-		{name: "late visibility", launchStatus: 408, listMode: "late", wantCalls: []string{"create", "list", "list", "get", "lease", "get", "start", "release"}, wantCreated: true},
+		{name: "ordinary create", launchStatus: 200, wantCalls: []string{"create", "lease", "wait"}, wantCreated: true},
+		{name: "empty 408 after create", launchStatus: 408, wantCalls: []string{"create", "list", "get", "lease", "get", "start", "lease", "release"}, wantCreated: true},
+		{name: "late visibility", launchStatus: 408, listMode: "late", wantCalls: []string{"create", "list", "list", "get", "lease", "get", "start", "lease", "release"}, wantCreated: true},
 		{name: "duplicate matches", launchStatus: 408, listMode: "duplicate", wantCalls: []string{"create", "list"}},
 		{name: "list returned another attempt", launchStatus: 408, listMode: "wrong-attempt", wantCalls: []string{"create", "list"}},
 		{name: "list already shows an exit", launchStatus: 408, listMode: "already-ran", wantCalls: []string{"create", "list"}},
@@ -70,20 +72,20 @@ func TestCreateReleaseCommandMachine(t *testing.T) {
 		{name: "start conflict", launchStatus: 408, startStatus: 409, wantCreated: true, startError: true, wantCalls: []string{"create", "list", "get", "lease", "get", "start"}},
 		{name: "unavailable lease", launchStatus: 408, leaseStatus: 409, wantCreated: true, startError: true, wantCalls: []string{"create", "list", "get", "lease"}},
 		{name: "ambiguous start 503", launchStatus: 408, startStatus: 503, wantCreated: true, startError: true, wantCalls: []string{"create", "list", "get", "lease", "get", "start"}},
-		{name: "ambiguous release 503 after successful start", launchStatus: 408, releaseStatus: 503, wantCreated: true, wantCalls: []string{"create", "list", "get", "lease", "get", "start", "release"}},
+		{name: "ambiguous release 503 after successful start", launchStatus: 408, releaseStatus: 503, wantCreated: true, wantCalls: []string{"create", "list", "get", "lease", "get", "start", "lease", "release"}},
 		{name: "uncertain start result", launchStatus: 408, startStatus: 408, wantCreated: true, startError: true, wantCalls: []string{"create", "list", "get", "lease", "get", "start"}},
 		{name: "ambiguous lease 503", launchStatus: 408, leaseStatus: 503, wantCreated: true, startError: true, wantCalls: []string{"create", "list", "get", "lease"}},
 		{name: "ambiguous lease 408", launchStatus: 408, leaseStatus: 408, wantCreated: true, startError: true, wantCalls: []string{"create", "list", "get", "lease"}},
-		{name: "previously started success response", launchStatus: 408, startResponse: &fly.MachineStartResponse{Status: "success", PreviousState: fly.MachineStateStarted}, wantCreated: true, startError: true, wantCalls: []string{"create", "list", "get", "lease", "get", "start", "release"}},
-		{name: "missing previous state", launchStatus: 408, startResponse: &fly.MachineStartResponse{Status: "success"}, wantCreated: true, startError: true, wantCalls: []string{"create", "list", "get", "lease", "get", "start", "release"}},
-		{name: "null start response", launchStatus: 408, startResponse: json.RawMessage("null"), wantCreated: true, startError: true, wantCalls: []string{"create", "list", "get", "lease", "get", "start", "release"}},
+		{name: "previously started success response", launchStatus: 408, startResponse: &fly.MachineStartResponse{Status: "success", PreviousState: fly.MachineStateStarted}, wantCreated: true, startError: true, wantCalls: []string{"create", "list", "get", "lease", "get", "start"}},
+		{name: "missing previous state", launchStatus: 408, startResponse: &fly.MachineStartResponse{Status: "success"}, wantCreated: true, startError: true, wantCalls: []string{"create", "list", "get", "lease", "get", "start"}},
+		{name: "null start response", launchStatus: 408, startResponse: json.RawMessage("null"), wantCreated: true, startError: true, wantCalls: []string{"create", "list", "get", "lease", "get", "start"}},
 		{name: "creation events changed under lease", launchStatus: 408, afterLease: true, change: func(m *fly.Machine) {
 			replacement := *m.Events[1]
 			replacement.ID = "different-creation-event"
 			m.Events = append([]*fly.MachineEvent(nil), m.Events...)
 			m.Events[1] = &replacement
 		}, wantCreated: true, startError: true, wantCalls: []string{"create", "list", "get", "lease", "get", "release"}},
-		{name: "explicit build-not-ready refusal", launchStatus: 408, buildRefusal: true, wantCreated: true, wantCalls: []string{"create", "list", "get", "lease", "get", "start", "get", "start", "release"}},
+		{name: "explicit build-not-ready refusal", launchStatus: 408, buildRefusal: true, wantCreated: true, wantCalls: []string{"create", "list", "get", "lease", "get", "start", "get", "start", "lease", "release"}},
 		{name: "changed instance between lists", launchStatus: 408, listMode: "change-version", wantCalls: []string{"create", "list", "list"}},
 		{name: "changed machine between lists", launchStatus: 408, listMode: "change-machine", wantCalls: []string{"create", "list", "list"}},
 		{name: "transport error", launchError: errors.New("test connection reset"), wantCalls: []string{"create"}},
@@ -92,7 +94,7 @@ func TestCreateReleaseCommandMachine(t *testing.T) {
 		{name: "ambiguous create 503", launchStatus: 503, wantCalls: []string{"create"}},
 		{name: "ambiguous create 502", launchStatus: 502, wantCalls: []string{"create"}},
 		{name: "ambiguous start 502", launchStatus: 408, startStatus: 502, wantCreated: true, startError: true, wantCalls: []string{"create", "list", "get", "lease", "get", "start"}},
-		{name: "ambiguous release 502 after successful start", launchStatus: 408, releaseStatus: 502, wantCreated: true, wantCalls: []string{"create", "list", "get", "lease", "get", "start", "release"}},
+		{name: "ambiguous release 502 after successful start", launchStatus: 408, releaseStatus: 502, wantCreated: true, wantCalls: []string{"create", "list", "get", "lease", "get", "start", "lease", "release"}},
 		{name: "temporary transport failure", launchError: &net.DNSError{Err: "temporary failure", Name: "fixture.invalid", IsTemporary: true}, wantCalls: []string{"create"}},
 		{name: "other HTTP failure", launchStatus: 500, wantCalls: []string{"create"}},
 		{name: "recovery deadline", launchStatus: 408, listMode: "blocked", waitTimeout: 100 * time.Millisecond, wantCalls: []string{"create", "list"}},
@@ -134,8 +136,10 @@ func TestCreateReleaseCommandMachine(t *testing.T) {
 							{ID: "pending", Type: "launch", Status: "pending"},
 						},
 					}
+					require.Equal(t, int(DefaultLeaseTtl.Seconds()), input.LeaseTTL)
 					status = tc.launchStatus
 					if status == http.StatusOK {
+						candidate.LeaseNonce = nonce
 						body = candidate
 					}
 				case "GET " + machinesPath:
@@ -192,8 +196,12 @@ func TestCreateReleaseCommandMachine(t *testing.T) {
 					body = fresh
 				case "POST " + machinesPath + "/" + machineID + "/lease":
 					calls = append(calls, "lease")
-					require.Equal(t, "120", r.URL.Query().Get("ttl"))
-					require.Equal(t, []string{""}, r.Header[flaps.NonceHeader])
+					if values := r.Header[flaps.NonceHeader]; len(values) == 1 && values[0] == nonce {
+						require.Equal(t, strconv.Itoa(int(DefaultLeaseTtl.Seconds())), r.URL.Query().Get("ttl"))
+					} else {
+						require.Equal(t, "120", r.URL.Query().Get("ttl"))
+						require.Equal(t, []string{""}, r.Header[flaps.NonceHeader])
+					}
 					if tc.leaseStatus != 0 {
 						status = tc.leaseStatus
 					} else {
@@ -290,6 +298,8 @@ func TestCreateReleaseCommandMachine(t *testing.T) {
 						require.Error(t, err)
 					} else {
 						require.NoError(t, err)
+						assert.NotContains(t, calls, "release")
+						_ = md.releaseCommandMachine.ReleaseLeases(fly.WithoutHTTPRetries(ctx))
 					}
 				} else {
 					require.Nil(t, startRecovered)
@@ -308,4 +318,33 @@ func TestCreateReleaseCommandMachine(t *testing.T) {
 			require.Equal(t, tc.wantCalls, calls)
 		})
 	}
+}
+
+func TestAcquireRecoveredReleaseCommandLeaseWaitsForLaunchLease(t *testing.T) {
+	const machinesPath = "/v1/apps/test-app/machines/release-fixture/lease"
+	oldDelay := releaseCommandLeaseRetryDelay
+	releaseCommandLeaseRetryDelay = time.Millisecond
+	t.Cleanup(func() { releaseCommandLeaseRetryDelay = oldDelay })
+
+	attempts := 0
+	client, err := flaps.NewWithOptions(t.Context(), flaps.NewClientOpts{Transport: releaseStartTransport(func(r *http.Request) (*http.Response, error) {
+		require.Equal(t, http.MethodPost, r.Method)
+		require.Equal(t, machinesPath, r.URL.Path)
+		attempts++
+		status := http.StatusConflict
+		body := `{"error":"aborted: lease currently held by launch"}`
+		if attempts == 3 {
+			status = http.StatusOK
+			body = `{"status":"success","data":{"nonce":"recovered","version":"v1","expires_at":9999999999}}`
+		}
+
+		return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+	})})
+	require.NoError(t, err)
+
+	md := machineDeployment{app: &flaps.App{Name: "test-app"}, flapsClient: client}
+	lease, err := md.acquireRecoveredReleaseCommandLease(t.Context(), "release-fixture", 120)
+	require.NoError(t, err)
+	require.Equal(t, "recovered", lease.Data.Nonce)
+	require.Equal(t, 3, attempts)
 }
