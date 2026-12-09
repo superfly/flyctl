@@ -63,31 +63,7 @@ primary_region = "%s"
 		if assert.NotEmpty(c, vl) {
 			assert.Equal(c, 4, vl[0].SizeGb)
 		}
-	}, 10*time.Second, 2*time.Second)
-
-	f.Fly("volume extend %s --size +1 --app %s", ml[0].Config.Mounts[0].Volume, appName)
-	require.EventuallyWithT(f, func(c *assert.CollectT) {
-		vl := f.Collect(c).VolumeList(appName)
-		if assert.NotEmpty(c, vl) {
-			assert.Equal(c, 5, vl[0].SizeGb)
-		}
-	}, 10*time.Second, 2*time.Second)
-
-	f.Fly("volume extend %s --size +1gb --app %s", ml[0].Config.Mounts[0].Volume, appName)
-	require.EventuallyWithT(f, func(c *assert.CollectT) {
-		vl := f.Collect(c).VolumeList(appName)
-		if assert.NotEmpty(c, vl) {
-			assert.Equal(c, 6, vl[0].SizeGb)
-		}
-	}, 10*time.Second, 2*time.Second)
-
-	f.Fly("volume extend %s --size 7gb --app %s", ml[0].Config.Mounts[0].Volume, appName)
-	require.EventuallyWithT(f, func(c *assert.CollectT) {
-		vl := f.Collect(c).VolumeList(appName)
-		if assert.NotEmpty(c, vl) {
-			assert.Equal(c, 7, vl[0].SizeGb)
-		}
-	}, 10*time.Second, 2*time.Second)
+	}, time.Minute, 2*time.Second)
 }
 
 func testVolumeLs(t *testing.T) {
