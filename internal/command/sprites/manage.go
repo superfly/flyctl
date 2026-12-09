@@ -22,6 +22,7 @@ import (
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/state"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -183,6 +184,7 @@ func runCreate(ctx context.Context, s *session) error {
 
 	fmt.Fprintln(io.Out, "Connecting to console...")
 
+	tracing.FinishWorkflow(ctx)
 	return openConsole(ctx, sprite, true)
 }
 

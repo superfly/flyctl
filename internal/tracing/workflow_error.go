@@ -82,6 +82,8 @@ const (
 	WorkflowErrorProxyTargetDNS
 	WorkflowErrorProxyListenerSetup
 	WorkflowErrorSSHAddressInvalid
+	WorkflowErrorSpritesAuthentication
+	WorkflowErrorSpritesTokenSetup
 )
 
 func (code WorkflowErrorCode) String() string {
@@ -142,6 +144,8 @@ func (code WorkflowErrorCode) String() string {
 		"proxy_target_dns_lookup_failed",
 		"proxy_listener_setup_failed",
 		"ssh_address_invalid",
+		"sprites_authentication_failed",
+		"sprites_token_setup_failed",
 	}
 	if code < 0 || int(code) >= len(names) {
 		return names[WorkflowErrorUnknown]
