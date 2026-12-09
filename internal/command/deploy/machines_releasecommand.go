@@ -779,6 +779,13 @@ func (md *machineDeployment) waitForReleaseCommandDestroyed(ctx context.Context,
 
 func hasOnlyCreationEvents(events []*fly.MachineEvent) bool {
 	expected := [][2]string{{"update", "stopped"}, {"launch", "created"}, {"launch", "pending"}}
+	if len(events) == 4 {
+		// flyd can promote the pending launch before reporting it created.
+		expected = [][2]string{{"update", "stopped"}, {"launch", "created"}, {"promote", "pending"}, {"launch", "pending"}}
+		if events[2] == nil || events[2].Source != "flyd" {
+			return false
+		}
+	}
 	if len(events) < 2 || len(events) > len(expected) {
 		return false
 	}

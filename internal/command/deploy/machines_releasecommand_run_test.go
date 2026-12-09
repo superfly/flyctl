@@ -81,7 +81,7 @@ func TestRunReleaseCommandStartTimeout(t *testing.T) {
 						return nil, err
 					}
 					created = fly.Machine{ID: machineID, InstanceID: version, State: fly.MachineStateStopped, Config: input.Config, Events: []*fly.MachineEvent{
-						{ID: "built", Type: "update", Status: "stopped"}, {ID: "created", Type: "launch", Status: "created"}, {ID: "pending", Type: "launch", Status: "pending"},
+						{ID: "built", Type: "update", Status: "stopped"}, {ID: "created", Type: "launch", Status: "created"}, {ID: "promoted", Type: "promote", Status: "pending", Source: "flyd"}, {ID: "pending", Type: "launch", Status: "pending"},
 					}}
 					if tc.recovered {
 						status = http.StatusRequestTimeout
