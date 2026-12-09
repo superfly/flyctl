@@ -131,7 +131,7 @@ var CommonFlags = flag.Set{
 	},
 	flag.StringArray{
 		Name:        "file-secret",
-		Description: "Set of secrets in the form of /path/inside/machine=SECRET pairs where SECRET is the name of the secret. Can be specified multiple times.",
+		Description: "Set of secrets in the form of /path/inside/machine=SECRET pairs where SECRET is the name of an app secret containing base64-encoded file contents. Can be specified multiple times.",
 	},
 	flag.String{
 		Name:        "primary-region",
@@ -180,7 +180,7 @@ var CommonFlags = flag.Set{
 	flag.String{
 		Name:        "signal",
 		Shorthand:   "s",
-		Description: "Signal to stop the machine with for bluegreen strategy (default: SIGINT)",
+		Description: "Override each Machine's configured stop signal for the bluegreen strategy (SIGINT if none is configured)",
 	},
 	flag.String{
 		Name:        "deploy-retries",

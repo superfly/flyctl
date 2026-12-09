@@ -17,7 +17,7 @@ import (
 )
 
 // RunMaintenanceWindowShow prints the weekly maintenance window of clusterID,
-// or that its maintenance can run at any time when it has none.
+// or that no configurable window is available when the plan sets it.
 func RunMaintenanceWindowShow(ctx context.Context, clusterID string) error {
 	window, err := flapsutil.ClientFromContext(ctx).GetManagedPostgresMaintenanceWindow(ctx, clusterID)
 	if err != nil {
@@ -43,9 +43,8 @@ func RunMaintenanceWindowSet(ctx context.Context, clusterID string, req flaps.Up
 	return renderMaintenanceWindow(ctx, clusterID, window)
 }
 
-// renderMaintenanceWindow prints window. A nil window means the cluster has
-// none and its maintenance can run at any time; --json prints it as null, as
-// the API sends it.
+// renderMaintenanceWindow prints window. A nil window means the plan sets the
+// window and the API does not expose it; --json preserves the API's null.
 func renderMaintenanceWindow(ctx context.Context, clusterID string, window *flaps.ManagedPostgresMaintenanceWindow) error {
 	out := iostreams.FromContext(ctx).Out
 
@@ -54,7 +53,7 @@ func renderMaintenanceWindow(ctx context.Context, clusterID string, window *flap
 	}
 
 	if window == nil {
-		fmt.Fprintf(out, "Maintenance can run at any time on cluster %s.\n", clusterID)
+		fmt.Fprintf(out, "Cluster %s has no configurable maintenance window; its plan controls when maintenance runs.\n", clusterID)
 
 		return nil
 	}
