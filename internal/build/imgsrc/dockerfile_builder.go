@@ -535,12 +535,6 @@ func runBuildKitBuild(ctx context.Context, docker *dockerclient.Client, opts Ima
 	return res.ExporterResponse[exptypes.ExporterImageDigestKey], nil
 }
 
-func pushToFly(ctx context.Context, docker *dockerclient.Client, streams *iostreams.IOStreams, tag string) error {
-	_, err := pushToFlyWithDigest(ctx, docker, streams, tag)
-
-	return err
-}
-
 func pushToFlyWithDigest(ctx context.Context, docker *dockerclient.Client, streams *iostreams.IOStreams, tag string) (pushed digest.Digest, err error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "push_image_to_registry", trace.WithAttributes(attribute.String("tag", tag)))
 	defer span.End()

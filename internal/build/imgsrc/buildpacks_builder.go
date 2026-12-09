@@ -188,11 +188,23 @@ func (*buildpacksBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 	cmdfmt.PrintDone(streams.ErrOut, "Building image done")
 
 	var pushed digest.Digest
+	pushedImage := DeploymentImage{Tag: opts.Tag}
 	if opts.Publish {
+		var imageID string
+		if opts.ImageLabel != "" {
+			built, err := docker.ImageInspect(ctx, opts.Tag)
+			if err != nil {
+				return nil, "", errors.Wrap(err, "could not inspect built image")
+			}
+			imageID = built.ID
+		}
+
 		build.PushStart()
 		cmdfmt.PrintBegin(streams.ErrOut, "Pushing image to fly")
 
-		pushed, err = pushToFlyWithDigest(ctx, docker, streams, opts.Tag)
+		var pushedDigest digest.Digest
+		pushedImage, pushedDigest, err = pushDeploymentImage(ctx, docker, streams, opts, imageID)
+		pushed = pushedDigest
 		if err != nil {
 			build.PushFinish()
 
@@ -207,6 +219,10 @@ func (*buildpacksBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 	if err != nil {
 		tracing.RecordError(ctx, span, err, "failed to find build image")
 		return nil, "", err
+	}
+	if pushedImage.Digest != "" {
+		di.Tag = pushedImage.Tag
+		di.Digest = pushedImage.Digest
 	}
 	span.SetAttributes(di.ToSpanAttributes()...)
 
