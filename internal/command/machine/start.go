@@ -148,20 +148,31 @@ func startAfterStopping(ctx context.Context, appName string, original *fly.Machi
 	case fly.MachineStateStarted:
 		return startSelected(ctx, appName, current, true)
 	case fly.MachineStateStopped:
-		leased, release, err := mach.AcquireLease(ctx, appName, current)
+		leased, release, err := mach.AcquireLease(waitCtx, appName, current)
 		defer release()
 		if err != nil {
 			return err
 		}
 		if leased != current {
-			return refusal
+			return fmt.Errorf("machine %s changed while acquiring its lease", current.ID)
 		}
 
 		var confirmed bool
-		err = tracing.WorkflowPhase(ctx, "request_start", func(ctx context.Context) error {
-			var err error
-			confirmed, err = startIfStillIn(ctx, appName, leased, fly.MachineStateStopped)
-			return err
+		err = tracing.WorkflowPhase(waitCtx, "request_start", func(ctx context.Context) error {
+			ticker := time.NewTicker(time.Second)
+			defer ticker.Stop()
+			for {
+				var err error
+				confirmed, err = startIfStillIn(ctx, appName, leased, fly.MachineStateStopped)
+				if err == nil || !startRefusedWhileStopping(err) {
+					return err
+				}
+				select {
+				case <-waitCtx.Done():
+					return context.Cause(waitCtx)
+				case <-ticker.C:
+				}
+			}
 		})
 		if err != nil {
 			return err
