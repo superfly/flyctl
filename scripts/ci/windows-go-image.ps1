@@ -4,7 +4,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $Image = [IO.Path]::GetFullPath($Image)
-if (Test-Path 'W:\') { throw 'Benchmark drive W is already occupied' }
+if (Test-Path 'W:\') { throw 'Dependency image drive W is already occupied' }
 
 if ($Mode -eq 'Build') {
     if (Test-Path $Image) { throw "Image already exists: $Image" }
@@ -34,22 +34,21 @@ if ($Mode -eq 'Build') {
 
 $env:GOROOT = 'W:\toolchain'
 $env:Path = "$env:GOROOT\bin;$env:Path"
-"GOROOT=$env:GOROOT" >> $env:GITHUB_ENV
-"$env:GOROOT\bin" >> $env:GITHUB_PATH
-foreach ($item in @('GOMODCACHE', 'GOCACHE')) {
-    $path = go env $item
-    if ($LASTEXITCODE -ne 0) { throw "Cannot locate $item" }
-    $target = "W:\$item"
-    if ($Mode -eq 'Build') { New-Item $target -ItemType Directory | Out-Null }
-    if (!(Test-Path $target -PathType Container)) { throw "Missing image directory $target" }
-    if (Test-Path $path) { Move-Item $path "$path.before-flyctl-benchmark" }
-    New-Item -ItemType Directory -Force -Path (Split-Path $path) | Out-Null
-    New-Item -ItemType Junction -Path $path -Target $target | Out-Null
+$env:GOMODCACHE = 'W:\GOMODCACHE'
+$env:GOCACHE = 'W:\GOCACHE'
+foreach ($path in @($env:GOMODCACHE, $env:GOCACHE)) {
+    if ($Mode -eq 'Build') { New-Item $path -ItemType Directory | Out-Null }
+    if (!(Test-Path $path -PathType Container)) { throw "Missing image directory $path" }
 }
-go version
+& "$env:GOROOT\bin\go.exe" version
 if ($LASTEXITCODE -ne 0) { throw 'Image toolchain failed' }
 if ($Mode -eq 'Build') {
     go list -deps -test -export ./... > $null
     if ($LASTEXITCODE -ne 0) { throw 'Baseline compilation failed' }
     Dismount-DiskImage -ImagePath $Image
+} else {
+    "GOROOT=$env:GOROOT" >> $env:GITHUB_ENV
+    "GOCACHE=$env:GOCACHE" >> $env:GITHUB_ENV
+    "GOMODCACHE=$env:GOMODCACHE" >> $env:GITHUB_ENV
+    "$env:GOROOT\bin" >> $env:GITHUB_PATH
 }
