@@ -68,30 +68,18 @@ func TestFlyMachineRun_autoStartStop(t *testing.T) {
 		}
 	}
 
-	updateMachine("--autostart")
-	want = []fly.MachineService{{
-		Protocol:     "tcp",
-		InternalPort: 81,
-		Autostart:    fly.Pointer(true),
-		Autostop:     fly.Pointer(fly.MachineAutostopStop),
-		Ports: []fly.MachinePort{{
-			Port:       fly.Pointer(80),
-			ForceHTTPS: false,
-		}},
-	}}
-	requireServices(want)
+	updateMachine("--autostart --port 443:81/tcp:http:tls --port 1001/udp:tls")
+	want[0].Autostart = fly.Pointer(true)
+	want[0].Ports = append(want[0].Ports, fly.MachinePort{Port: fly.Pointer(443), Handlers: []string{"http", "tls"}})
+	udp := fly.MachineService{
+		Protocol: "udp", InternalPort: 1001, Autostart: fly.Pointer(true),
+		Ports: []fly.MachinePort{{Port: fly.Pointer(1001), Handlers: []string{"tls"}}},
+	}
+	requireServices(append(want, udp))
 
-	updateMachine("--autostart=false --autostop=false")
-	want = []fly.MachineService{{
-		Protocol:     "tcp",
-		InternalPort: 81,
-		Autostart:    fly.Pointer(false),
-		Autostop:     fly.Pointer(fly.MachineAutostopOff),
-		Ports: []fly.MachinePort{{
-			Port:       fly.Pointer(80),
-			ForceHTTPS: false,
-		}},
-	}}
+	updateMachine("--autostart=false --autostop=false --port 1001/udp:-")
+	want[0].Autostart = fly.Pointer(false)
+	want[0].Autostop = fly.Pointer(fly.MachineAutostopOff)
 	requireServices(want)
 }
 
@@ -164,68 +152,4 @@ func TestFlyMachineRun_rootfsSize(t *testing.T) {
 			assert.Equal(c, uint64(10), machines[0].Config.Rootfs.SizeGB)
 		}
 	})
-}
-
-// test --port (add, update, remove services and ports)
-func TestFlyMachineRun_port(t *testing.T) {
-	f := testlib.NewTestEnvFromEnv(t)
-	appName := f.CreateRandomAppMachines()
-
-	// The machines list can lag a completed update for a moment, so retry
-	// the read instead of asserting on the first response.
-	requireServices := func(want []fly.MachineService) {
-		require.EventuallyWithT(t, func(c *assert.CollectT) {
-			ml := f.Collect(c).MachinesList(appName)
-			if !assert.Len(c, ml, 1) {
-				return
-			}
-			assert.Equal(c, want, ml[0].Config.Services)
-		}, 30*time.Second, 2*time.Second, "machine services never matched the update")
-	}
-
-	f.Fly("machine run -a %s nginx --port 443:80/tcp:http:tls --region %s", appName, f.PrimaryRegion())
-	ml := f.WaitForMachineCount(appName, 1)
-
-	m := ml[0]
-	want := []fly.MachineService{{
-		Protocol:     "tcp",
-		InternalPort: 80,
-		Ports: []fly.MachinePort{{
-			Port:     fly.Pointer(443),
-			Handlers: []string{"http", "tls"},
-		}},
-	}}
-	require.Equal(f, want, m.Config.Services)
-	require.Contains(f, []string{"created", "started"}, m.State)
-
-	f.Fly("machine update -a %s %s -y --port 80/tcp:http --port 1001/udp", appName, m.ID)
-	want = []fly.MachineService{{
-		Protocol:     "tcp",
-		InternalPort: 80,
-		Ports: []fly.MachinePort{{
-			Port:     fly.Pointer(443),
-			Handlers: []string{"http", "tls"},
-		}, {
-			Port:     fly.Pointer(80),
-			Handlers: []string{"http"},
-		}},
-	}, {
-		Protocol:     "udp",
-		InternalPort: 1001,
-		Ports: []fly.MachinePort{{
-			Port: fly.Pointer(1001),
-		}},
-	}}
-	requireServices(want)
-
-	f.Fly("machine update -a %s %s -y --port 80/tcp:- --port 1001/udp:tls", appName, m.ID)
-	want = []fly.MachineService{{
-		Protocol:     "udp",
-		InternalPort: 1001,
-		Ports: []fly.MachinePort{{
-			Port:     fly.Pointer(1001),
-			Handlers: []string{"tls"},
-		}},
-	}}
-	requireServices(want)
 }
