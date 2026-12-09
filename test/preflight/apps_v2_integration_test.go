@@ -111,31 +111,6 @@ func TestAppsV2ConfigSave_ProcessGroups(t *testing.T) {
 	appName := f.CreateRandomAppMachines()
 	configFilePath := filepath.Join(f.WorkDir(), appconfig.DefaultConfigFileName)
 
-	f.Fly("m run -a %s -r %s --env ENV=preflight --  nginx nginx -g 'daemon off;'", appName, f.PrimaryRegion())
-	f.Fly("m run -a %s -r %s --env ENV=preflight --  nginx nginx -g 'daemon off;'", appName, f.PrimaryRegion())
-	f.Fly("m run -a %s -r %s --env ENV=preflight --  nginx tail -F /dev/null", appName, f.PrimaryRegion())
-	f.Fly("m list -a %s", appName)
-	result := f.Fly("config save -a %s", appName)
-	configFileBytes, err := os.ReadFile(configFilePath)
-	if err != nil {
-		f.Fatalf("error trying to read %s after running fly config save: %v", configFilePath, err)
-	}
-	configFileContent := string(configFileBytes)
-	require.Contains(f, configFileContent, "[env]")
-	require.Contains(f, configFileContent, `ENV = 'preflight'`)
-	require.Contains(f, configFileContent, `[processes]`)
-	require.Contains(f, configFileContent, `app = "nginx -g 'daemon off;'"`)
-	require.Contains(f, result.StdErr().String(), "Found these additional commands on some machines")
-	require.Contains(f, result.StdErr().String(), "tail -F /dev/null")
-}
-
-func TestAppsV2ConfigSave_OneMachineNoAppConfig(t *testing.T) {
-	runIsolatedAppsTestInParallel(t)
-
-	f := testlib.NewTestEnvFromEnv(t)
-	appName := f.CreateRandomAppMachines()
-	configFilePath := filepath.Join(f.WorkDir(), appconfig.DefaultConfigFileName)
-
 	f.Fly("m run -a %s -r %s --env ENV=preflight --  nginx tail -F /dev/null", appName, f.PrimaryRegion())
 	if _, err := os.Stat(configFilePath); !errors.Is(err, os.ErrNotExist) {
 		f.Fatalf("config file exists at %s :-(", configFilePath)
@@ -150,6 +125,25 @@ func TestAppsV2ConfigSave_OneMachineNoAppConfig(t *testing.T) {
 	require.Contains(f, configFileContent, `ENV = 'preflight'`)
 	require.Contains(f, configFileContent, `[processes]`)
 	require.Contains(f, configFileContent, `app = 'tail -F /dev/null'`)
+
+	// Repeat config reconstruction without a local file after the app gains a
+	// majority command. Keep the original Machine as the minority command.
+	require.NoError(t, os.Remove(configFilePath))
+	f.Fly("m run -a %s -r %s --env ENV=preflight --  nginx nginx -g 'daemon off;'", appName, f.PrimaryRegion())
+	f.Fly("m run -a %s -r %s --env ENV=preflight --  nginx nginx -g 'daemon off;'", appName, f.PrimaryRegion())
+	f.Fly("m list -a %s", appName)
+	result := f.Fly("config save -a %s", appName)
+	configFileBytes, err = os.ReadFile(configFilePath)
+	if err != nil {
+		f.Fatalf("error trying to read %s after running fly config save: %v", configFilePath, err)
+	}
+	configFileContent = string(configFileBytes)
+	require.Contains(f, configFileContent, "[env]")
+	require.Contains(f, configFileContent, `ENV = 'preflight'`)
+	require.Contains(f, configFileContent, `[processes]`)
+	require.Contains(f, configFileContent, `app = "nginx -g 'daemon off;'"`)
+	require.Contains(f, result.StdErr().String(), "Found these additional commands on some machines")
+	require.Contains(f, result.StdErr().String(), "tail -F /dev/null")
 }
 
 func TestAppsV2Config_ProcessGroups(t *testing.T) {
