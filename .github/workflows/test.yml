@@ -8,10 +8,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, macos-latest, windows-latest ]
-        test:
-          - workdir: "."
-            target: "test"
+        include:
+          - os: ubuntu-latest
+          - os: macos-latest
+          - os: windows-latest
+            shard: 1
+          - os: windows-latest
+            shard: 2
+          - os: windows-latest
+            shard: 3
+          - os: windows-latest
+            shard: 4
     runs-on: ${{ matrix.os }}
     env:
       WINDOWS_DISK_BENCHMARK: ${{ matrix.os == 'windows-latest' && github.head_ref == 'tomr/ci-cache-fallback' && github.event.pull_request.head.repo.full_name == github.repository }}
@@ -47,5 +54,9 @@ jobs:
         if: env.WINDOWS_DISK_BENCHMARK != 'true'
         with:
           suite: unit
-      - name: Run Tests (${{ matrix.test.target }})
-        run: make ${{ matrix.test.target }}
+      - name: Run unit tests
+        if: runner.os != 'Windows'
+        run: make test
+      - name: Run Windows package shard
+        if: runner.os == 'Windows'
+        run: python scripts/ci/windows-test-shard.py ${{ matrix.shard }} 4
