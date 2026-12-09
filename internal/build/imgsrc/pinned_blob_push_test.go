@@ -21,6 +21,7 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/random"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/oklog/ulid/v2"
+	"github.com/opencontainers/go-digest"
 	"github.com/spf13/viper"
 	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/flyctl"
@@ -32,6 +33,7 @@ type recoveryFixture struct {
 	ref                         name.Tag
 	docker                      *dockerclient.Client
 	built, prior                v1.Hash
+	imageID                     digest.Digest
 	pushes, registryCredentials []string
 	failures, streamEOFFailures int
 	reportedEOFFailures         int
@@ -71,6 +73,7 @@ func newRecoveryFixture(t *testing.T, label string) *recoveryFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
+	f.imageID = digest.FromString("local image config")
 	if err := remote.Write(ref, prior); err != nil {
 		t.Fatal(err)
 	}
@@ -92,10 +95,10 @@ func newRecoveryFixture(t *testing.T, label string) *recoveryFixture {
 			if staged != "" {
 				tags = append(tags, ref.Context().Tag(staged).Name())
 			}
-			if err := json.NewEncoder(w).Encode(map[string]any{"Id": f.built.String(), "RepoTags": tags, "Descriptor": desc}); err != nil {
+			if err := json.NewEncoder(w).Encode(map[string]any{"Id": f.imageID.String(), "RepoTags": tags, "Descriptor": desc}); err != nil {
 				t.Error(err)
 			}
-		case r.Method == "POST" && path == f.built.String()+"/tag":
+		case r.Method == "POST" && path == f.imageID.String()+"/tag":
 			staged = r.URL.Query().Get("tag")
 			w.WriteHeader(http.StatusCreated)
 		case r.Method == "POST" && path == ref.Context().Name()+"/push":
@@ -206,7 +209,7 @@ func TestPushBuiltManifest(t *testing.T) {
 			f.retag, f.wrongPush, f.oldStore = tc.retag, tc.wrong, tc.old
 			ios, _, _, _ := iostreams.Test()
 			ctx := config.NewContext(t.Context(), &config.Config{Tokens: tokens.Parse("")})
-			got, err := pushBuiltManifest(ctx, f.docker, ios, f.ref.Name(), f.built.String())
+			got, err := pushBuiltManifest(ctx, f.docker, ios, f.ref.Name(), f.imageID.String())
 			if tc.wrong || tc.old {
 				if err == nil || got != "" {
 					t.Fatalf("unexpected recovery: %s, %v", got, err)
@@ -240,7 +243,7 @@ func TestPushDeploymentImage(t *testing.T) {
 			f.retag = tc.custom != ""
 			ios, _, _, _ := iostreams.Test()
 			ctx := config.NewContext(t.Context(), &config.Config{Tokens: tokens.Parse("")})
-			di, pushed, err := pushDeploymentImage(ctx, f.docker, ios, ImageOptions{Tag: f.ref.Name(), ImageLabel: tc.custom}, f.built.String())
+			di, pushed, err := pushDeploymentImage(ctx, f.docker, ios, ImageOptions{Tag: f.ref.Name(), ImageLabel: tc.custom}, f.imageID.String())
 			if tc.custom == "" && !slices.Equal(f.pushes, []string{tc.label, tc.label}) {
 				t.Fatalf("pushes = %v", f.pushes)
 			}
@@ -288,7 +291,7 @@ func TestPushDeploymentImageRetriesTruncatedResponse(t *testing.T) {
 			ios, _, _, _ := iostreams.Test()
 			ctx := config.NewContext(t.Context(), &config.Config{Tokens: tokens.Parse("")})
 
-			di, pushed, err := pushDeploymentImage(ctx, f.docker, ios, ImageOptions{Tag: f.ref.Name(), ImageLabel: tc.custom}, f.built.String())
+			di, pushed, err := pushDeploymentImage(ctx, f.docker, ios, ImageOptions{Tag: f.ref.Name(), ImageLabel: tc.custom}, f.imageID.String())
 			if tc.wantErr {
 				if err == nil || !strings.Contains(err.Error(), "unexpected EOF") {
 					t.Fatalf("error = %v", err)
@@ -355,7 +358,7 @@ func TestPushDeploymentImageRetriesExpiredRegistryCredential(t *testing.T) {
 				}
 			}
 
-			di, pushed, err := pushDeploymentImage(ctx, f.docker, ios, ImageOptions{Tag: f.ref.Name(), ImageLabel: tc.custom}, f.built.String())
+			di, pushed, err := pushDeploymentImage(ctx, f.docker, ios, ImageOptions{Tag: f.ref.Name(), ImageLabel: tc.custom}, f.imageID.String())
 			if tc.wantErr && err == nil {
 				t.Fatal("persistent or mutable push reported success")
 			}
@@ -421,7 +424,7 @@ func TestPushDeploymentImageRetriesDockerReportedEOF(t *testing.T) {
 			ios, _, _, _ := iostreams.Test()
 			ctx := config.NewContext(t.Context(), &config.Config{Tokens: tokens.Parse("")})
 
-			di, pushed, err := pushDeploymentImage(ctx, f.docker, ios, ImageOptions{Tag: f.ref.Name(), ImageLabel: tc.custom}, f.built.String())
+			di, pushed, err := pushDeploymentImage(ctx, f.docker, ios, ImageOptions{Tag: f.ref.Name(), ImageLabel: tc.custom}, f.imageID.String())
 			if tc.wantErr && err == nil {
 				t.Fatal("persistent or mutable push reported success")
 			}
@@ -453,7 +456,7 @@ func TestPushDeploymentImageDoesNotRetryAfterCancellation(t *testing.T) {
 	ctx, cancel := context.WithCancel(config.NewContext(t.Context(), &config.Config{Tokens: tokens.Parse("")}))
 	f.cancel = cancel
 
-	_, _, err := pushDeploymentImage(ctx, f.docker, ios, ImageOptions{Tag: f.ref.Name()}, f.built.String())
+	_, _, err := pushDeploymentImage(ctx, f.docker, ios, ImageOptions{Tag: f.ref.Name()}, f.imageID.String())
 	if err == nil {
 		t.Fatal("canceled push reported success")
 	}
