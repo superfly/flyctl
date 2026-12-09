@@ -139,7 +139,7 @@ func TestLimitSet(t *testing.T) {
 }
 
 func TestLimitSetAcceptsCents(t *testing.T) {
-	for amount, cents := range map[string]int{"0.05": 5, "0.5": 50, "12.50": 1250, "1000000": 100_000_000} {
+	for amount, cents := range map[string]int{"0.05": 5, "0.29": 29, "0.5": 50, "12.50": 1250, "1000000": 100_000_000} {
 		api := limitAPI(t, testLimit(nil, 0, false))
 		e := newEnv(t, limitCommand(t, "set"), "dev", amount)
 		require.NoError(t, runLimitSet(e.ctx, testSession(api)), amount)
