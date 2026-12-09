@@ -187,6 +187,12 @@ func withVolumePlacementCapacitySuggestion(err error) error {
 	return err
 }
 
+// isHostDeploysDisabled reports whether flyd refused the update because
+// deploys to the Machine's host are disabled.
+func isHostDeploysDisabled(err error) bool {
+	return strings.Contains(err.Error(), "deploys to this host are temporarily disabled")
+}
+
 func (md *machineDeployment) updateMachine(ctx context.Context, e *machineUpdateEntry, sl statuslogger.StatusLine) error {
 	ctx, span := tracing.GetTracer().Start(ctx, "update_machine", trace.WithAttributes(
 		attribute.String("id", e.launchInput.ID),
@@ -220,10 +226,15 @@ func (md *machineDeployment) updateMachine(ctx context.Context, e *machineUpdate
 					"Retry when the host has capacity, or migrate the workload and its data to another host."
 				return &unrecoverableError{err: flyerr.WithSuggestion(err, suggestion)}
 			}
+			if isHostDeploysDisabled(err) {
+				// Deploys stay disabled for hours, so retrying the deploy
+				// can't help; flyd's message explains how to move the Machine.
+				return &unrecoverableError{err: err}
+			}
 
 			return err
 		case strings.Contains(err.Error(), "could not reserve resource for machine"),
-			strings.Contains(err.Error(), "deploys to this host are temporarily disabled"):
+			isHostDeploysDisabled(err):
 			err := replaceMachine()
 			if err != nil {
 				tracing.RecordErrorEvent(ctx, span, err)
