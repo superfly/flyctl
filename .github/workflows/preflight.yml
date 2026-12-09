@@ -21,6 +21,8 @@ jobs:
         group:
           - apps
           - deploy
+          - deploy-builds
+          - deploy-tokens
           - deploy-wireguard-mode
           - deploy-detach
           - deploy-fixtures
@@ -43,11 +45,13 @@ jobs:
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-go@v7
+        if: matrix.group == 'harness' || github.event_name == 'workflow_dispatch'
         with:
           go-version-file: 'go.mod'
           check-latest: true
       - name: Get go version
         id: go-version
+        if: matrix.group == 'harness' || github.event_name == 'workflow_dispatch'
         run: echo "name=version::$(go env GOVERSION)" >> $GITHUB_OUTPUT
       - name: Set FLY_PREFLIGHT_TEST_APP_PREFIX
         run: |
@@ -58,13 +62,13 @@ jobs:
         with:
           name: preflight-binaries
           path: master-build
-        continue-on-error: true
+        continue-on-error: ${{ github.event_name == 'workflow_dispatch' }}
       # workflow_dispatch has no producer job, so build its binaries here.
       - run: |
           mkdir -p master-build
           go build -o master-build/flyctl .
           go test -c -tags=integration -o master-build/preflight.test ./test/preflight
-        if: steps.download-preflight-binaries.outcome == 'failure'
+        if: github.event_name == 'workflow_dispatch' && steps.download-preflight-binaries.outcome == 'failure'
       - name: Run preflight tests
         id: preflight
         # Fork pull requests cannot access the credentials needed by live tests.

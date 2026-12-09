@@ -67,7 +67,15 @@ if [[ -n "$group" ]]; then
             test_parallel=3
             # Slow deploy tests have independent matrix jobs so they do not
             # consume the shared deploy package timeout.
-            test_skip_pattern="^Test(Deploy$|DeployDetach$|FlyDeployBasicNodeWithWGEnabled$|FlyDeploy_BlueGreen|FlyDeploy_(DeployMachinesCheck|NoServiceDeployMachinesCheck)$)"
+            test_skip_pattern="^Test(Deploy$|DeployDetach$|DeployNodeApp$|FlyDeployBasicNodeWithWGEnabled$|FlyDeploy_Dockerfile$|FlyDeploy_DeployToken_.*|FlyDeploy_BlueGreen|FlyDeploy_(DeployMachinesCheck|NoServiceDeployMachinesCheck)$)"
+            ;;
+        deploy-builds)
+            test_pattern="^Test(DeployNodeApp|FlyDeploy_Dockerfile)$"
+            test_parallel=3
+            ;;
+        deploy-tokens)
+            test_pattern="^TestFlyDeploy_DeployToken_"
+            test_parallel=3
             ;;
         deploy-wireguard-mode)
             test_pattern="^TestFlyDeployBasicNodeWithWGEnabled$"
@@ -139,7 +147,7 @@ if [[ -n "$group" ]]; then
             ;;
         *)
             echo "Unknown test group: $group"
-            echo "Available groups: apps, deploy, deploy-wireguard-mode, deploy-detach, deploy-fixtures, bluegreen, deploy-machine-checks, launch, launch-builds, scale, volume, console, logs, machine, postgres, postgres-flex-failover, tokens, wireguard, sprites, misc, harness"
+            echo "Available groups: apps, deploy, deploy-builds, deploy-tokens, deploy-wireguard-mode, deploy-detach, deploy-fixtures, bluegreen, deploy-machine-checks, launch, launch-builds, scale, volume, console, logs, machine, postgres, postgres-flex-failover, tokens, wireguard, sprites, misc, harness"
             exit 1
             ;;
     esac

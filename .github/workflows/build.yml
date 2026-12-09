@@ -39,7 +39,7 @@ jobs:
           overwrite: true
 
   preflight_build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-latest-m
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-go@v7

@@ -201,6 +201,8 @@ func TestFlyDeploy_DeployToken_FailingReleaseCommand(t *testing.T) {
 }
 
 func TestFlyDeploy_Dockerfile(t *testing.T) {
+	runIsolatedDeployTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	appName := f.CreateRandomAppName()
 	f.WriteFile("Dockerfile", `FROM nginx
@@ -249,6 +251,8 @@ func copyFixtureIntoWorkDir(workDir, name string) error {
 }
 
 func TestDeployNodeApp(t *testing.T) {
+	t.Parallel()
+
 	t.Run("With Wireguard", WithParallel(testDeployNodeAppWithRemoteBuilder))
 	// "Without Wireguard" test removed - BuildKit (our standard remote builder) requires
 	// WireGuard to connect to the remote builder app. Testing the legacy remote builder
