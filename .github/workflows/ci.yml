@@ -18,13 +18,10 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7.0.1
-      - uses: actions/setup-go@v7
+      - uses: ./.github/actions/setup-go-ci
         with:
-          go-version-file: "go.mod"
+          suite: unit
           check-latest: true
-          cache-dependency-path: |
-            go.sum
-            Makefile
       - name: Get go version
         id: go-version
         run: echo "name=version::$(go env GOVERSION)" >> $GITHUB_OUTPUT

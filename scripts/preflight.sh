@@ -55,9 +55,13 @@ if [[ -n "$group" ]]; then
     case "$group" in
         apps)
             test_pattern="^TestAppsV2"
+            test_skip_pattern="^TestAppsV2Config_ProcessGroups$"
             # Each test owns a random app and workdir. Cap this shard lower
             # because its longest cases exercise multiple Machine lifecycles.
             test_parallel=2
+            ;;
+        apps-process-groups)
+            test_pattern="^TestAppsV2Config_ProcessGroups$"
             ;;
         deploy)
             test_pattern="^Test(FlyDeploy|Deploy)"
@@ -147,7 +151,7 @@ if [[ -n "$group" ]]; then
             ;;
         *)
             echo "Unknown test group: $group"
-            echo "Available groups: apps, deploy, deploy-builds, deploy-tokens, deploy-wireguard-mode, deploy-detach, deploy-fixtures, bluegreen, deploy-machine-checks, launch, launch-builds, scale, volume, console, logs, machine, postgres, postgres-flex-failover, tokens, wireguard, sprites, misc, harness"
+            echo "Available groups: apps, apps-process-groups, deploy, deploy-builds, deploy-tokens, deploy-wireguard-mode, deploy-detach, deploy-fixtures, bluegreen, deploy-machine-checks, launch, launch-builds, scale, volume, console, logs, machine, postgres, postgres-flex-failover, tokens, wireguard, sprites, misc, harness"
             exit 1
             ;;
     esac
