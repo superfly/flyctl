@@ -137,7 +137,10 @@ if [[ -n "$group" ]]; then
             ;;
     esac
 
-    test_timeout=15m
+    # A healthy shard should finish in roughly three minutes including setup.
+    # Keep a short ceiling so new serial waits and live-resource hangs fail fast
+    # instead of turning one bad preflight into a 15-minute CI tail.
+    test_timeout=5m
     if [[ "$group" == "postgres-flex-failover" ]]; then
         # Three create attempts and their cleanup can exceed the default package timeout.
         test_timeout=45m

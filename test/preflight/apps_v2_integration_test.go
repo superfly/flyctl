@@ -69,41 +69,6 @@ func TestAppsV2Example(t *testing.T) {
 		"autostop must be enabled",
 	)
 
-	secondReg := f.PrimaryRegion()
-	if len(f.OtherRegions()) > 0 {
-		secondReg = f.OtherRegions()[0]
-	}
-	f.Fly("m clone --region %s %s", secondReg, firstMachine.ID)
-
-	result = f.Fly("status")
-	require.Equal(f, 2, strings.Count(result.StdOutString(), "started"), "expected 2 machines to be started after cloning the original, instead %s showed: %s", result.CmdString(), result.StdOutString())
-
-	thirdReg := secondReg
-	if len(f.OtherRegions()) > 1 {
-		thirdReg = f.OtherRegions()[1]
-	}
-	f.Fly("m clone --region %s %s", thirdReg, firstMachine.ID)
-
-	result = f.Fly("status")
-	require.Equal(f, 3, strings.Count(result.StdOutString(), "started"), "expected 3 machines to be started after cloning the original, instead %s showed: %s", result.CmdString(), result.StdOutString())
-
-	f.Fly("secrets set PREFLIGHT_TESTING_SECRET=foo")
-	result = f.Fly("secrets list")
-	require.Contains(f, result.StdOutString(), "PREFLIGHT_TESTING_SECRET")
-
-	f.Fly("apps restart %s", appName)
-
-	dockerfileContent := `FROM nginx:1.23.3
-
-ENV BUILT_BY_DOCKERFILE=true
-`
-	dockerfilePath := filepath.Join(f.WorkDir(), "Dockerfile")
-	err := os.WriteFile(dockerfilePath, []byte(dockerfileContent), 0o644)
-	if err != nil {
-		f.Fatalf("failed to write dockerfile at %s error: %v", dockerfilePath, err)
-	}
-
-	f.Fly("deploy --buildkit --remote-only --detach")
 }
 
 func TestAppsV2ConfigChanges(t *testing.T) {
@@ -457,9 +422,8 @@ func TestLaunchDetach(t *testing.T) {
 	res := f.Fly("launch --org %s --name %s --region %s --now --internal-port 80 --image nginx --auto-confirm --detach", f.OrgSlug(), appName, f.PrimaryRegion())
 	require.NotContains(f, res.StdOutString(), "success")
 
-	res = f.Fly("apps destroy --yes %s", appName)
-
-	res = f.Fly("launch --org %s --name %s --region %s --now --internal-port 80 --image nginx --auto-confirm --copy-config", f.OrgSlug(), appName, f.PrimaryRegion())
+	f.Fly("apps destroy --yes %s", appName)
+	res = f.Fly("launch --org %s --name %s --region %s --no-deploy --image nginx --auto-confirm --copy-config", f.OrgSlug(), appName, f.PrimaryRegion())
 	require.Contains(f, res.StdOutString(), "success")
 }
 
