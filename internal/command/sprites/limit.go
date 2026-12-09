@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -38,11 +39,12 @@ before credits. Sprites 2 only.
 	flag.Add(cmd, flag.JSONOutput())
 
 	set := newCommand("set [flags] [sprite-name] <usd>", "Set a sprite's monthly spend limit",
-		"Set the spend limit to a whole number of dollars, from 1 to 1,000,000. The sprite\nis stopped while this month's spend, before credits, is at or above it.\n",
+		"Set the spend limit in dollars, from 0.01 to 1000000, with up to 2 decimals for\ncents. The sprite is stopped while this month's spend, before credits, is at\nor above it.\n",
 		runLimitSet)
 	setSpriteArgs(set, spriteArgsBeforeLast)
 	set.Args = cobra.RangeArgs(1, 2)
-	set.Example = `  fly sprites limit set my-sprite 50`
+	set.Example = `  fly sprites limit set my-sprite 50
+  fly sprites limit set my-sprite 0.50`
 	flag.Add(set, flag.YesNoop(), flag.JSONOutput())
 
 	remove := newCommand("remove [flags] [sprite-name]", "Remove a sprite's spend limit",
@@ -107,12 +109,19 @@ func runLimit(ctx context.Context, s *session) error {
 	return nil
 }
 
+var usdAmount = regexp.MustCompile(`^(\d{1,7})(?:\.(\d{1,2}))?$`)
+
 func runLimitSet(ctx context.Context, s *session) error {
 	args := flag.Args(ctx)
 
-	dollars, err := strconv.Atoi(args[len(args)-1])
-	if err != nil || dollars < 1 || dollars > 1_000_000 {
-		return errors.New("the spend limit is a whole number of dollars from 1 to 1,000,000")
+	var cents int
+	if m := usdAmount.FindStringSubmatch(args[len(args)-1]); m != nil {
+		dollars, _ := strconv.Atoi(m[1])
+		frac, _ := strconv.Atoi((m[2] + "00")[:2])
+		cents = dollars*100 + frac
+	}
+	if cents < 1 || cents > 100_000_000 {
+		return errors.New("the spend limit is an amount in dollars from 0.01 to 1000000, with up to 2 decimals, such as 50 or 0.05")
 	}
 
 	var spriteArg string
@@ -120,9 +129,9 @@ func runLimitSet(ctx context.Context, s *session) error {
 		spriteArg = args[0]
 	}
 
-	amount := usd(dollars * 100)
+	amount := usd(cents)
 
-	return changeLimit(ctx, s, spriteArg, map[string]int{"amount_cents": dollars * 100},
+	return changeLimit(ctx, s, spriteArg, map[string]int{"amount_cents": cents},
 		"Spend limit set to "+amount+" for sprite %s. The sprite is stopped while this month's spend, before credits, is "+amount+" or more.")
 }
 
