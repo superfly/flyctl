@@ -67,7 +67,18 @@ if [[ -n "$group" ]]; then
             test_parallel=3
             # Slow deploy tests have independent matrix jobs so they do not
             # consume the shared deploy package timeout.
-            test_skip_pattern="^Test(Deploy$|DeployDetach$|FlyDeploy_BlueGreen|FlyDeploy_(DeployMachinesCheck|NoServiceDeployMachinesCheck)$)"
+            test_skip_pattern="^Test(Deploy$|DeployDetach$|DeployNodeApp$|FlyDeployBasicNodeWithWGEnabled$|FlyDeploy_Dockerfile$|FlyDeploy_DeployToken_.*|FlyDeploy_BlueGreen|FlyDeploy_(DeployMachinesCheck|NoServiceDeployMachinesCheck)$)"
+            ;;
+        deploy-builds)
+            test_pattern="^Test(DeployNodeApp|FlyDeploy_Dockerfile)$"
+            test_parallel=3
+            ;;
+        deploy-tokens)
+            test_pattern="^TestFlyDeploy_DeployToken_"
+            test_parallel=3
+            ;;
+        deploy-wireguard-mode)
+            test_pattern="^TestFlyDeployBasicNodeWithWGEnabled$"
             ;;
         deploy-detach)
             test_pattern="^TestDeployDetach$"
@@ -89,6 +100,10 @@ if [[ -n "$group" ]]; then
             # App-isolated launch tests run after the two serial builder tests.
             # Bound the live Machine and volume fanout within this shard.
             test_parallel=3
+            test_skip_pattern="^TestFlyLaunch(WithBuildSecrets|BasicNodeApp)$"
+            ;;
+        launch-builds)
+            test_pattern="^TestFlyLaunch(WithBuildSecrets|BasicNodeApp)$"
             ;;
         scale)
             test_pattern="^TestFlyScale"
@@ -132,12 +147,19 @@ if [[ -n "$group" ]]; then
             ;;
         *)
             echo "Unknown test group: $group"
-            echo "Available groups: apps, deploy, deploy-detach, deploy-fixtures, bluegreen, deploy-machine-checks, launch, scale, volume, console, logs, machine, postgres, postgres-flex-failover, tokens, wireguard, sprites, misc, harness"
+            echo "Available groups: apps, deploy, deploy-builds, deploy-tokens, deploy-wireguard-mode, deploy-detach, deploy-fixtures, bluegreen, deploy-machine-checks, launch, launch-builds, scale, volume, console, logs, machine, postgres, postgres-flex-failover, tokens, wireguard, sprites, misc, harness"
             exit 1
             ;;
     esac
 
-    test_timeout=15m
+    # A healthy shard should finish in roughly three minutes including setup.
+    # Keep a short ceiling so new serial waits and live-resource hangs fail fast
+    # instead of turning one bad preflight into a 15-minute CI tail.
+    test_timeout=5m
+    if [[ "$group" == "postgres" ]]; then
+        # Preserve the bounded create retry and cleanup path on transient failures.
+        test_timeout=10m
+    fi
     if [[ "$group" == "postgres-flex-failover" ]]; then
         # Three create attempts and their cleanup can exceed the default package timeout.
         test_timeout=45m
@@ -157,7 +179,22 @@ if [[ -n "$group" ]]; then
     fi
     go_test_args+=(-run "$test_pattern" github.com/superfly/flyctl/test/preflight/...)
 
-    go test "${go_test_args[@]}" | tee "$test_log"
+    if [[ "$group" != "harness" && -x "${FLY_PREFLIGHT_TEST_BINARY:-}" ]]; then
+        binary_args=(-test.v -test.timeout="$test_timeout")
+        if [[ -n "$test_opts" ]]; then
+            binary_args+=(-test.short)
+        fi
+        if [[ -n "$test_skip_pattern" ]]; then
+            binary_args+=(-test.skip "$test_skip_pattern")
+        fi
+        if [[ -n "$test_parallel" ]]; then
+            binary_args+=(-test.parallel "$test_parallel")
+        fi
+        binary_args+=(-test.run "$test_pattern")
+        "$FLY_PREFLIGHT_TEST_BINARY" "${binary_args[@]}" | tee "$test_log"
+    else
+        go test "${go_test_args[@]}" | tee "$test_log"
+    fi
     test_status=$?
 # Legacy numeric sharding using gotesplit (deprecated)
 elif [[ -n "$total" && -n "$index" ]]; then

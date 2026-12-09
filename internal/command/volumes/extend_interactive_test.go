@@ -27,6 +27,7 @@ func TestExtendByRelativeSizePicksVolumeFirst(t *testing.T) {
 	}{
 		{"picked from the list", []string{"--size", "+10"}},
 		{"given as an argument", []string{"--size", "+10", "vol_one"}},
+		{"size with units", []string{"--size", "+10gb", "vol_one"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := newExtend()

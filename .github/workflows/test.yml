@@ -20,5 +20,8 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: "${{ matrix.test.workdir }}/go.mod"
+          cache-dependency-path: |
+            go.sum
+            Makefile
       - name: Run Tests (${{ matrix.test.target }})
         run: make ${{ matrix.test.target }}
