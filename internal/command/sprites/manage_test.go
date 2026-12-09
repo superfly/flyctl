@@ -209,6 +209,7 @@ func TestCreatePropagatesTraceContext(t *testing.T) {
 						assert.Equal(t, tt.wantConfig, len(body.Config) > 0)
 					}
 					jsonReply(w, http.StatusCreated, map[string]any{"name": "my-sprite", "backend": "compute_provider"})
+
 					return
 				}
 

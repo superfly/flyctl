@@ -149,6 +149,7 @@ func newRunE(fn Runner, preparers ...preparers.Preparer) func(*cobra.Command, []
 			if workflow != "" {
 				return tracing.RunWorkflow(ctx, workflow, appconfig.NameFromContext(ctx), fn)
 			}
+
 			return fn(ctx)
 		}, preparers)
 	}
@@ -176,6 +177,7 @@ func runPreparedCommand(ctx context.Context, run Runner, preparers []preparers.P
 		finalize(ctx)
 		sendOsMetric(ctx, "successful")
 	}
+
 	return err
 }
 

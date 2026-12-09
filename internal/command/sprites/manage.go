@@ -185,6 +185,7 @@ func runCreate(ctx context.Context, s *session) error {
 	fmt.Fprintln(io.Out, "Connecting to console...")
 
 	tracing.FinishWorkflow(ctx)
+
 	return openConsole(ctx, sprite, true)
 }
 
