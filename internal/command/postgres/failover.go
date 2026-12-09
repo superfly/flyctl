@@ -409,6 +409,7 @@ func startFlexMachine(ctx context.Context, appName, machineID, leaseNonce string
 					return retry.Unrecoverable(err)
 				}
 				response = &fly.MachineStartResponse{}
+
 				return nil
 			}
 			message = strings.TrimPrefix(message, "failed_precondition: ")
@@ -424,6 +425,7 @@ func startFlexMachine(ctx context.Context, appName, machineID, leaseNonce string
 				response = &fly.MachineStartResponse{}
 				return nil
 			}
+
 			return err
 		},
 		retry.Context(ctx), retry.Attempts(31), retry.Delay(time.Second), retry.DelayType(retry.FixedDelay), retry.LastErrorOnly(true),

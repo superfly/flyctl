@@ -27,6 +27,7 @@ func TestStartFlexMachineRetriesIncompleteStopCleanup(t *testing.T) {
 						OriginalError:      errors.New("machine still active, refusing to start"),
 					}
 				}
+
 				return &fly.MachineStartResponse{}, nil
 			},
 			GetFunc: func(context.Context, string, string) (*fly.Machine, error) {
