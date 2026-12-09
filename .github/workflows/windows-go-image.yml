@@ -1,9 +1,10 @@
-name: Build Windows Go dependency image
+name: Compare Windows disk transfers
 on:
   push:
     branches: [tomr/windows-go-image-seed]
 permissions:
   contents: read
+  actions: read
 
 jobs:
   image:
@@ -14,16 +15,34 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/setup-go@v7
+      - name: Download normal dependency disk
+        uses: actions/download-artifact@v8
         with:
-          go-version-file: go.mod
-          cache: false
-      - name: Compile Windows Go dependencies
-        shell: pwsh
-        run: ./scripts/ci/windows-go-image.ps1 -Mode Build -Image "$env:RUNNER_TEMP/flyctl-go.vhdx"
+          name: windows-go-disk-v1-x64-8420db0d2881d709195a88163bfa6ecabc6b00e90b8e4d778718ead5e79bc65f
+          github-token: ${{ github.token }}
+          run-id: 48404280923
+          path: ${{ runner.temp }}/original
+      - name: Compress dependency disk
+        run: zstd --long=27 -T4 -15 "$env:RUNNER_TEMP/original/flyctl-go.vhdx" -o "$env:RUNNER_TEMP/flyctl-go.vhdx.zst"
       - uses: actions/upload-artifact@v7
         with:
-          name: windows-go-disk-v1-x64-${{ hashFiles('go.mod', 'go.sum', 'scripts/ci/windows-go-image.ps1') }}
-          path: ${{ runner.temp }}/flyctl-go.vhdx
+          name: packed-windows-disk
+          path: ${{ runner.temp }}/flyctl-go.vhdx.zst
+          compression-level: 0
           retention-days: 1
           if-no-files-found: error
+      - name: Download packed dependency disk
+        uses: actions/download-artifact@v8
+        with:
+          name: packed-windows-disk
+          path: ${{ runner.temp }}/packed
+      - name: Decompress dependency disk
+        run: zstd -d --long=27 "$env:RUNNER_TEMP/packed/flyctl-go.vhdx.zst" -o "$env:RUNNER_TEMP/packed/flyctl-go.vhdx"
+      - name: Verify disk and mount it
+        run: |
+          $original = Get-FileHash "$env:RUNNER_TEMP/original/flyctl-go.vhdx"
+          $image = "$env:RUNNER_TEMP/packed/flyctl-go.vhdx"
+          if ((Get-FileHash $image).Hash -ne $original.Hash) { throw 'Disk contents changed' }
+          ./scripts/ci/windows-go-image.ps1 -Mode Attach -Image $image
+      - name: Verify mounted toolchain and dependencies
+        run: go test ./internal/build/imgsrc
