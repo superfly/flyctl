@@ -153,11 +153,20 @@ func startAfterStopping(ctx context.Context, appName string, original *fly.Machi
 		if err != nil {
 			return err
 		}
-		if leased.Version != original.Version || leased.State != fly.MachineStateStopped {
+		if leased != current {
 			return refusal
 		}
 
-		return startSelected(ctx, appName, leased, false)
+		var confirmed bool
+		err = tracing.WorkflowPhase(ctx, "request_start", func(ctx context.Context) error {
+			var err error
+			confirmed, err = startIfStillIn(ctx, appName, leased, fly.MachineStateStopped)
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		return finishSelectedStart(ctx, appName, leased, confirmed)
 	default:
 		return refusal
 	}
@@ -227,6 +236,11 @@ func startSelected(ctx context.Context, appName string, machine *fly.Machine, co
 			return err
 		}
 	}
+	return finishSelectedStart(ctx, appName, machine, confirmedStart)
+}
+
+func finishSelectedStart(ctx context.Context, appName string, machine *fly.Machine, confirmedStart bool) error {
+	var err error
 	if flag.GetBool(ctx, "wait") {
 		if !confirmedStart {
 			if err = tracing.WorkflowPhase(ctx, "wait_for_start", func(ctx context.Context) error {

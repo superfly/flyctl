@@ -359,14 +359,18 @@ func TestRunMachineStartStoppingReplay(t *testing.T) {
 	const refusal = "failed_precondition: unable to start machine from current state: 'stopping'"
 	for _, tc := range []struct {
 		name, state, version, startError, getError, wantError string
+		underLeaseState, underLeaseVersion, retryError        string
 		waitError                                             error
 		batch, noWait                                         bool
 		wantReads, wantWaits, wantStarts                      int
 	}{
-		{name: "default starts after stop", state: "stopped", version: "v1", noWait: true, wantReads: 1, wantWaits: 1, wantStarts: 2},
-		{name: "older stopping refusal", state: "stopped", version: "v1", startError: "machine still stopping, refusing to start", noWait: true, wantReads: 1, wantWaits: 1, wantStarts: 2},
-		{name: "wait starts after stop", state: "stopped", version: "v1", wantReads: 2, wantWaits: 2, wantStarts: 2},
+		{name: "default starts after stop", state: "stopped", version: "v1", noWait: true, wantReads: 2, wantWaits: 1, wantStarts: 2},
+		{name: "older stopping refusal", state: "stopped", version: "v1", startError: "machine still stopping, refusing to start", noWait: true, wantReads: 2, wantWaits: 1, wantStarts: 2},
+		{name: "wait starts after stop", state: "stopped", version: "v1", wantReads: 3, wantWaits: 2, wantStarts: 2},
 		{name: "same version started after batch release", state: "started", version: "v1", batch: true, wantReads: 2, wantWaits: 1, wantStarts: 1},
+		{name: "started before reacquisition", state: "stopped", version: "v1", underLeaseState: "started", noWait: true, wantReads: 2, wantWaits: 1, wantStarts: 1},
+		{name: "changed before retry", state: "stopped", version: "v1", underLeaseVersion: "v2", noWait: true, wantError: "changed version", wantReads: 2, wantWaits: 1, wantStarts: 1},
+		{name: "retry rate limited", state: "stopped", version: "v1", retryError: "resource_exhausted: rate limit exceeded", noWait: true, wantError: "rate limit exceeded", wantReads: 2, wantWaits: 1, wantStarts: 2},
 		{name: "successor started", state: "started", version: "v2", wantError: refusal, wantReads: 1, wantWaits: 1, wantStarts: 1},
 		{name: "ordinary stop times out", waitError: context.DeadlineExceeded, wantError: refusal, wantWaits: 1, wantStarts: 1},
 		{name: "cancel during wait", waitError: context.Canceled, wantError: context.Canceled.Error(), wantWaits: 1, wantStarts: 1},
@@ -399,7 +403,7 @@ func TestRunMachineStartStoppingReplay(t *testing.T) {
 							state = "stopped"
 						}
 						if id == "target" && starts[id] > 0 {
-							if starts[id] == 1 {
+							if reads == 0 {
 								require.Empty(t, holds)
 							}
 							reads++
@@ -408,6 +412,12 @@ func TestRunMachineStartStoppingReplay(t *testing.T) {
 								break
 							}
 							state, version = tc.state, tc.version
+							if holds[id] && tc.underLeaseState != "" {
+								state = tc.underLeaseState
+							}
+							if holds[id] && tc.underLeaseVersion != "" {
+								version = tc.underLeaseVersion
+							}
 							if starts[id] > 1 {
 								state = "started"
 							}
@@ -438,6 +448,9 @@ func TestRunMachineStartStoppingReplay(t *testing.T) {
 							<-r.Context().Done()
 							return nil, r.Context().Err()
 						}
+					case "GET lease":
+						require.True(t, holds[id])
+						body = fmt.Sprintf(`{"data":{"nonce":"nonce","version":"v1","expires_at":%d}}`, time.Now().Add(time.Minute).Unix())
 					case "POST lease":
 						holds[id] = true
 						body = `{"data":{"nonce":"nonce","version":"v1"}}`
@@ -446,6 +459,10 @@ func TestRunMachineStartStoppingReplay(t *testing.T) {
 					case "POST start":
 						require.True(t, holds[id])
 						starts[id]++
+						if starts[id] == 2 && tc.retryError != "" {
+							status, body = 429, fmt.Sprintf(`{"error":%q}`, tc.retryError)
+							break
+						}
 						if id == "other" || starts[id] > 1 {
 							break
 						}
