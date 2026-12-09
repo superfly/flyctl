@@ -51,6 +51,41 @@ func TestGetOrganizationRetryBoundary(t *testing.T) {
 	}
 }
 
+func TestGetOrganizationRetriesOneGatewayFailure(t *testing.T) {
+	ctx, client := newLaunchChecksTestClient(t, nil)
+	attempts := 0
+	client.httpClient.Transport = organizationTransport(func(req *http.Request) (*http.Response, error) {
+		attempts++
+		status := http.StatusGatewayTimeout
+		body := `{}`
+		if attempts == 2 {
+			status = http.StatusOK
+			body = `{"organization":{"slug":"demo"}}`
+		}
+
+		return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Request: req}, nil
+	})
+
+	org, err := client.GetOrganization(ctx, "demo")
+	require.NoError(t, err)
+	require.Equal(t, "demo", org.Slug)
+	require.Equal(t, 2, attempts)
+}
+
+func TestGetOrganizationStopsAfterTwoGatewayFailures(t *testing.T) {
+	ctx, client := newLaunchChecksTestClient(t, nil)
+	attempts := 0
+	client.httpClient.Transport = organizationTransport(func(req *http.Request) (*http.Response, error) {
+		attempts++
+
+		return &http.Response{StatusCode: http.StatusGatewayTimeout, Body: io.NopCloser(strings.NewReader("gateway timeout")), Request: req}, nil
+	})
+
+	_, err := client.GetOrganization(ctx, "demo")
+	require.ErrorContains(t, err, "status 504")
+	require.Equal(t, 2, attempts)
+}
+
 // A slug is one path segment, so characters like / ? # and .. can't change
 // which endpoint is called.
 func TestGetOrganizationEscapesSlug(t *testing.T) {
