@@ -355,6 +355,8 @@ func TestFlyDeployBasicNodeWithWGEnabled(t *testing.T) {
 }
 
 func TestFlyDeploy_DeployMachinesCheck(t *testing.T) {
+	t.Parallel()
+
 	f := testlib.NewTestEnvFromEnv(t)
 
 	appName := f.CreateRandomAppName()
@@ -377,6 +379,8 @@ func TestFlyDeploy_DeployMachinesCheck(t *testing.T) {
 }
 
 func TestFlyDeploy_NoServiceDeployMachinesCheck(t *testing.T) {
+	t.Parallel()
+
 	f := testlib.NewTestEnvFromEnv(t)
 
 	appName := f.CreateRandomAppName()
