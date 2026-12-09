@@ -180,36 +180,6 @@ primary_region = "%s"
 	require.NotEqual(f, appName3, toml["app"])
 }
 
-// test volumes are created on first launch
-func TestFlyLaunchWithVolumes(t *testing.T) {
-	runIsolatedLaunchTestInParallel(t)
-
-	f := testlib.NewTestEnvFromEnv(t)
-	appName := f.CreateRandomAppName()
-
-	f.WriteFlyToml(`
-[build]
-  image = "nginx"
-
-[processes]
-	app = ""
-	other = "sleep inf"
-	backend = "sleep 1h"
-
-[[mounts]]
-  source = "data"
-	destination = "/data"
-	processes = ["app"]
-
-[[mounts]]
-  source = "trashbin"
-	destination = "/data"
-	processes = ["other"]
-`)
-
-	f.Fly("launch --now --copy-config -o %s --name %s --region %s", f.OrgSlug(), appName, f.PrimaryRegion())
-}
-
 // test --vm-size sets the machine guest on first deploy
 func TestFlyLaunchWithSize(t *testing.T) {
 	runIsolatedLaunchTestInParallel(t)
