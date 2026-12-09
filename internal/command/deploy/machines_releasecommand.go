@@ -390,7 +390,7 @@ func (md *machineDeployment) createReleaseCommandMachine(ctx context.Context) (f
 	if err := md.releaseCommandMachine.GetMachines()[0].RefreshLease(fly.WithoutHTTPRetries(ctx), leaseDuration); err != nil {
 		return nil, fmt.Errorf("refresh lease for release_command machine %s: %w", releaseCmdMachine.ID, err)
 	}
-	md.startReleaseCommandLeaseRefresh(ctx)
+	md.releaseCommandMachine.StartBackgroundLeaseRefresh(fly.WithoutHTTPRetries(ctx), leaseDuration, md.releaseCommandLeaseRefreshDelay())
 
 	lm := md.releaseCommandMachine.GetMachines()[0]
 	if err := lm.WaitForState(ctx, fly.MachineStateStopped, md.waitTimeout, machine.WithJustCreated()); err != nil {
@@ -548,28 +548,34 @@ func (md *machineDeployment) startRecoveredReleaseCommandMachine(ctx, ownerCtx c
 		owned := *candidate
 		owned.LeaseNonce = nonce
 		ownedSet := machine.NewMachineSet(md.flapsClient, md.io, appName, []*fly.Machine{&owned}, true)
+		delay := md.releaseCommandLeaseRefreshDelay()
 		if refreshErr := ownedSet.GetMachines()[0].RefreshLease(fly.WithoutHTTPRetries(ownerCtx), md.releaseCommandLeaseDuration()); refreshErr != nil {
 			if isReleaseCommandNotFound(refreshErr) {
 				// A fast command can auto-destroy before renewal. Verify its exit normally.
 				return err
 			}
 
-			return fmt.Errorf("refresh recovered release_command machine lease: %w", refreshErr)
+			if isReleaseCommandLeaseConflict(refreshErr) || ownerCtx.Err() != nil {
+				return fmt.Errorf("refresh recovered release_command machine lease: %w", refreshErr)
+			}
+			fmt.Fprintf(md.io.ErrOut, "Warning: could not refresh the lease for release_command machine %s: %v. Retrying in the background.\n", candidate.ID, refreshErr)
+			// Only the original recovery lease is confirmed. Retry promptly even for a long configured TTL.
+			delay = min(delay, time.Second)
 		}
 		md.releaseCommandMachine = ownedSet
-		md.startReleaseCommandLeaseRefresh(ownerCtx)
+		ownedSet.StartBackgroundLeaseRefresh(fly.WithoutHTTPRetries(ownerCtx), md.releaseCommandLeaseDuration(), delay)
 	}
 
 	return err
 }
 
-func (md *machineDeployment) startReleaseCommandLeaseRefresh(ctx context.Context) {
-	duration := md.releaseCommandLeaseDuration()
+func (md *machineDeployment) releaseCommandLeaseRefreshDelay() time.Duration {
 	delay := md.leaseDelayBetween
 	if delay <= 0 {
-		delay = (duration - time.Second) / 3
+		delay = (md.releaseCommandLeaseDuration() - time.Second) / 3
 	}
-	md.releaseCommandMachine.StartBackgroundLeaseRefresh(fly.WithoutHTTPRetries(ctx), duration, delay)
+
+	return delay
 }
 
 func (md *machineDeployment) releaseCommandLeaseDuration() time.Duration {

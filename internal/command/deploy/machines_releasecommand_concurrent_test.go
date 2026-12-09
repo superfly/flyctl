@@ -35,6 +35,7 @@ func TestConcurrentReleaseCommandsRunSerially(t *testing.T) {
 		renewed      = make(chan struct{}, 1)
 		destroyTried = make(chan bool, 1)
 		finishFirst  = make(chan struct{})
+		secondEarly  bool
 	)
 
 	transport := releaseStartTransport(func(r *http.Request) (*http.Response, error) {
@@ -49,6 +50,13 @@ func TestConcurrentReleaseCommandsRunSerially(t *testing.T) {
 			mu.Lock()
 			launches++
 			id := fmt.Sprintf("release-%d", launches)
+			if launches == 2 {
+				select {
+				case <-finishFirst:
+				default:
+					secondEarly = true
+				}
+			}
 			m := &fly.Machine{ID: id, InstanceID: id + "-version", State: fly.MachineStateStopped, Config: input.Config}
 			if input.LeaseTTL > 0 {
 				m.LeaseNonce = id + "-lease"
@@ -210,5 +218,6 @@ func TestConcurrentReleaseCommandsRunSerially(t *testing.T) {
 	mu.Lock()
 	defer mu.Unlock()
 	require.Equal(t, 2, launches)
+	require.False(t, secondEarly, "second release command launched while the first was running")
 	require.Equal(t, map[string]int{"release-1": 1, "release-2": 1}, starts)
 }
