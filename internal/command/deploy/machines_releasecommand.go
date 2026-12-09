@@ -36,6 +36,10 @@ const releaseCommandAttemptKey = "fly_release_command_attempt"
 
 var natsConnectTimeout = 10 * time.Second
 
+const releaseCommandLaunchLeaseTimeout = 15 * time.Second
+
+var releaseCommandLeaseRetryDelay = 100 * time.Millisecond
+
 func (md *machineDeployment) runReleaseCommands(ctx context.Context) error {
 	err := md.runReleaseCommand(ctx, "release")
 
@@ -65,6 +69,11 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 
 		return nil
 	}
+	defer func() {
+		if releaseErr := md.releaseCommandMachine.ReleaseLeases(fly.WithoutHTTPRetries(ctx)); releaseErr != nil {
+			tracing.RecordError(ctx, span, releaseErr, "failed to release release command machine lease")
+		}
+	}()
 
 	fmt.Fprintf(md.io.ErrOut, "Running %s %s_command: %s\n",
 		md.colorize.Bold(md.app.Name),
@@ -86,11 +95,11 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 	}
 	var stream logs.LogStream
 
-	eg, groupCtx := errgroup.WithContext(ctx)
+	var eg errgroup.Group
 	var recoveredStart func(context.Context) error
 	eg.Go(func() error {
 		var err error
-		recoveredStart, err = md.createOrUpdateReleaseCmdMachine(groupCtx)
+		recoveredStart, err = md.createOrUpdateReleaseCmdMachine(ctx)
 		if err != nil {
 			tracing.RecordError(ctx, span, err, "failed to create "+commandType+" cmd machine")
 
@@ -114,7 +123,6 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 	if err = eg.Wait(); err != nil {
 		return err
 	}
-
 	releaseCmdMachine := md.releaseCommandMachine.GetMachines()[0]
 
 	logOpts.VMID = releaseCmdMachine.Machine().ID
@@ -153,10 +161,13 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 
 	if recoveredStart == nil {
 		err = startReleaseCommandMachine(ctx, func(ctx context.Context) error {
-			return md.checkReleaseCommandStart(ctx, releaseCmdMachine.Machine(), releaseCmdMachine.Start(fly.WithoutHTTPRetries(ctx)))
+			_, startErr := md.flapsClient.Start(fly.WithoutHTTPRetries(ctx), md.app.Name, releaseCmdMachine.Machine().ID, releaseCmdMachine.Machine().LeaseNonce)
+
+			return md.checkReleaseCommandStart(ctx, releaseCmdMachine.Machine(), startErr)
 		}, md.waitTimeout, true)
 	} else {
 		err = recoveredStart(ctx)
+		releaseCmdMachine = md.releaseCommandMachine.GetMachines()[0]
 	}
 	exitCode := 0
 	var verifiedExit *verifiedReleaseExitError
@@ -274,15 +285,58 @@ func (md *machineDeployment) createOrUpdateReleaseCmdMachine(ctx context.Context
 		mPool := pool.New().WithErrors().WithMaxGoroutines(4).WithContext(ctx)
 		for _, m := range md.releaseCommandMachine.GetMachines() {
 			mPool.Go(func(ctx context.Context) error {
-				return m.Destroy(ctx, true)
+				return md.destroyOldReleaseCommandMachine(ctx, m)
 			})
 		}
 		if err := mPool.Wait(); err != nil {
 			tracing.RecordError(ctx, span, err, "failed to destroy old release_command machine")
+			var activeErr *activeReleaseCommandError
+			if errors.As(err, &activeErr) {
+				return nil, activeErr
+			}
 		}
 	}
 
 	return md.createReleaseCommandMachine(ctx)
+}
+
+type activeReleaseCommandError struct {
+	err error
+}
+
+func (e *activeReleaseCommandError) Error() string { return e.err.Error() }
+func (e *activeReleaseCommandError) Unwrap() error { return e.err }
+
+func (md *machineDeployment) destroyOldReleaseCommandMachine(ctx context.Context, m machine.LeasableMachine) error {
+	timeout := md.releaseCmdTimeout
+	if timeout <= 0 {
+		timeout = DefaultReleaseCommandTimeout
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	delay := releaseCommandLeaseRetryDelay
+	held := false
+	for {
+		err := m.Destroy(fly.WithoutHTTPRetries(waitCtx), true)
+		if err == nil || isReleaseCommandNotFound(err) {
+			return nil
+		}
+		if !isReleaseCommandLeaseConflict(err) {
+			if held || waitCtx.Err() != nil {
+				return &activeReleaseCommandError{err: err}
+			}
+			return err
+		}
+		held = true
+		timer := time.NewTimer(delay)
+		delay = min(2*delay, 2*time.Second)
+		select {
+		case <-waitCtx.Done():
+			timer.Stop()
+			return &activeReleaseCommandError{err: fmt.Errorf("wait for active release_command machine %s: %w", m.Machine().ID, context.Cause(waitCtx))}
+		case <-timer.C:
+		}
+	}
 }
 
 func (md *machineDeployment) createReleaseCommandMachine(ctx context.Context) (func(context.Context) error, error) {
@@ -296,6 +350,9 @@ func (md *machineDeployment) createReleaseCommandMachine(ctx context.Context) (f
 
 	attempt := rand.Text()
 	launchInput.Config.Metadata[releaseCommandAttemptKey] = attempt
+	leaseDuration := md.releaseCommandLeaseDuration()
+	leaseTTL := min(leaseDuration, releaseCommandLaunchLeaseTimeout)
+	launchInput.LeaseTTL = max(1, int(leaseTTL.Seconds()))
 	// A failed response can arrive after create commits. Issue a single write
 	// so the attempt marker identifies only one create request.
 	releaseCmdMachine, err := md.flapsClient.Launch(fly.WithoutHTTPRetries(ctx), md.app.Name, *launchInput)
@@ -311,7 +368,7 @@ func (md *machineDeployment) createReleaseCommandMachine(ctx context.Context) (f
 				recoveredStart = func(ctx context.Context) error {
 					recoveryCtx, cancel := context.WithDeadline(ctx, deadline)
 					defer cancel()
-					return md.startRecoveredReleaseCommandMachine(recoveryCtx, candidate, attempt)
+					return md.startRecoveredReleaseCommandMachine(recoveryCtx, ctx, candidate, attempt)
 				}
 				releaseCmdMachine, err = candidate, nil
 			}
@@ -327,6 +384,13 @@ func (md *machineDeployment) createReleaseCommandMachine(ctx context.Context) (f
 	if recoveredStart != nil {
 		return recoveredStart, nil
 	}
+	if releaseCmdMachine.LeaseNonce == "" {
+		return nil, fmt.Errorf("missing lease for release_command machine %s", releaseCmdMachine.ID)
+	}
+	if err := md.releaseCommandMachine.GetMachines()[0].RefreshLease(fly.WithoutHTTPRetries(ctx), leaseDuration); err != nil {
+		return nil, fmt.Errorf("refresh lease for release_command machine %s: %w", releaseCmdMachine.ID, err)
+	}
+	md.startReleaseCommandLeaseRefresh(ctx)
 
 	lm := md.releaseCommandMachine.GetMachines()[0]
 	if err := lm.WaitForState(ctx, fly.MachineStateStopped, md.waitTimeout, machine.WithJustCreated()); err != nil {
@@ -409,7 +473,7 @@ func (md *machineDeployment) findReleaseCommandMachine(ctx context.Context, atte
 	return nil
 }
 
-func (md *machineDeployment) startRecoveredReleaseCommandMachine(ctx context.Context, candidate *fly.Machine, attempt string) error {
+func (md *machineDeployment) startRecoveredReleaseCommandMachine(ctx, ownerCtx context.Context, candidate *fly.Machine, attempt string) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -417,7 +481,7 @@ func (md *machineDeployment) startRecoveredReleaseCommandMachine(ctx context.Con
 	ttl := 120
 	// The lease endpoint treats an empty nonce as a new lease. Use the SDK's
 	// one-shot POST here because AcquireLease retries ambiguous responses.
-	lease, err := md.flapsClient.RefreshLease(fly.WithoutHTTPRetries(ctx), appName, candidate.ID, &ttl, "")
+	lease, err := md.acquireRecoveredReleaseCommandLease(ctx, candidate.ID, ttl)
 	if err != nil {
 		return fmt.Errorf("acquire lease for recovered release_command machine %s: %w", candidate.ID, err)
 	}
@@ -448,7 +512,7 @@ func (md *machineDeployment) startRecoveredReleaseCommandMachine(ctx context.Con
 	leaseCtx, cancel := context.WithDeadline(ctx, time.Unix(lease.Data.ExpiresAt, 0).Add(-5*time.Second))
 	defer cancel()
 
-	return startReleaseCommandMachine(leaseCtx, func(ctx context.Context) error {
+	err = startReleaseCommandMachine(leaseCtx, func(ctx context.Context) error {
 		fresh, err := md.flapsClient.Get(ctx, appName, candidate.ID)
 		if err != nil {
 			return fmt.Errorf("check recovered release_command machine %s: %w", candidate.ID, err)
@@ -479,6 +543,70 @@ func (md *machineDeployment) startRecoveredReleaseCommandMachine(ctx context.Con
 
 		return nil
 	}, md.waitTimeout, false)
+	if err == nil || errors.Is(err, errReleaseCommandStartTimedOut) {
+		releaseLease = false
+		owned := *candidate
+		owned.LeaseNonce = nonce
+		ownedSet := machine.NewMachineSet(md.flapsClient, md.io, appName, []*fly.Machine{&owned}, true)
+		if refreshErr := ownedSet.GetMachines()[0].RefreshLease(fly.WithoutHTTPRetries(ownerCtx), md.releaseCommandLeaseDuration()); refreshErr != nil {
+			if isReleaseCommandNotFound(refreshErr) {
+				// A fast command can auto-destroy before renewal. Verify its exit normally.
+				return err
+			}
+
+			return fmt.Errorf("refresh recovered release_command machine lease: %w", refreshErr)
+		}
+		md.releaseCommandMachine = ownedSet
+		md.startReleaseCommandLeaseRefresh(ownerCtx)
+	}
+
+	return err
+}
+
+func (md *machineDeployment) startReleaseCommandLeaseRefresh(ctx context.Context) {
+	duration := md.releaseCommandLeaseDuration()
+	delay := md.leaseDelayBetween
+	if delay <= 0 {
+		delay = (duration - time.Second) / 3
+	}
+	md.releaseCommandMachine.StartBackgroundLeaseRefresh(fly.WithoutHTTPRetries(ctx), duration, delay)
+}
+
+func (md *machineDeployment) releaseCommandLeaseDuration() time.Duration {
+	if md.leaseTimeout > 0 {
+		return md.leaseTimeout
+	}
+
+	return DefaultLeaseTtl
+}
+
+func (md *machineDeployment) acquireRecoveredReleaseCommandLease(ctx context.Context, machineID string, ttl int) (*fly.MachineLease, error) {
+	for {
+		lease, err := md.flapsClient.RefreshLease(fly.WithoutHTTPRetries(ctx), md.app.Name, machineID, &ttl, "")
+		if !isReleaseCommandLeaseConflict(err) {
+			return lease, err
+		}
+		timer := time.NewTimer(releaseCommandLeaseRetryDelay)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil, context.Cause(ctx)
+		case <-timer.C:
+		}
+	}
+}
+
+func isReleaseCommandLeaseConflict(err error) bool {
+	var apiErr *flaps.FlapsError
+
+	return errors.As(err, &apiErr) && apiErr.ResponseStatusCode == http.StatusConflict &&
+		strings.Contains(apiErr.Error(), "lease currently held")
+}
+
+func isReleaseCommandNotFound(err error) bool {
+	var apiErr *flaps.FlapsError
+
+	return errors.As(err, &apiErr) && apiErr.ResponseStatusCode == http.StatusNotFound
 }
 
 func (md *machineDeployment) isUnstartedReleaseCommandMachine(candidate, fresh *fly.Machine, attempt string) bool {
@@ -642,7 +770,7 @@ func (md *machineDeployment) waitForReleaseCommandDestroyed(ctx context.Context,
 
 		return fmt.Errorf("error waiting for release_command machine %s to finish running: %w", releaseCmdMachine.Machine().ID, err)
 	}
-	md.releaseCommandMachine.RemoveMachines(ctx, []machine.LeasableMachine{releaseCmdMachine})
+	md.releaseCommandMachine.RemoveMachines(fly.WithoutHTTPRetries(ctx), []machine.LeasableMachine{releaseCmdMachine})
 
 	return nil
 }

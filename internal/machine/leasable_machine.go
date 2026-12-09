@@ -634,6 +634,10 @@ func (lm *leasableMachine) RefreshLease(ctx context.Context, duration time.Durat
 	lm.mu.Lock()
 	defer lm.mu.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	seconds := int(duration.Seconds())
 	refreshedLease, err := lm.flapsClient.RefreshLease(ctx, lm.appName, lm.machine.ID, &seconds, lm.leaseNonce)
 	if err != nil {

@@ -74,6 +74,8 @@ func TestRunReleaseCommandStartTimeout(t *testing.T) {
 					}}
 					if tc.recovered {
 						status = http.StatusRequestTimeout
+					} else {
+						created.LeaseNonce = "lease"
 					}
 				case "GET " + machines:
 					out, err := json.Marshal([]fly.Machine{created})
@@ -81,6 +83,7 @@ func TestRunReleaseCommandStartTimeout(t *testing.T) {
 					body = string(out)
 				case "POST " + machines + "/" + machineID + "/lease":
 					body = fmt.Sprintf(`{"status":"success","data":{"nonce":"lease","version":%q,"expires_at":%d}}`, version, time.Now().Add(2*time.Minute).Unix())
+				case "DELETE " + machines + "/" + machineID + "/lease":
 				case "POST " + machines + "/" + machineID + "/start":
 					starts++
 					body = `{"status":"success","previous_state":"stopped"}`
