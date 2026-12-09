@@ -34,7 +34,7 @@ jobs:
         shell: pwsh
         env:
           GH_TOKEN: ${{ github.token }}
-          DISK_NAME: windows-go-disk-v2-x64-${{ hashFiles('go.mod', 'go.sum', 'scripts/ci/windows-go-image.ps1') }}
+          DISK_NAME: windows-go-disk-v1-x64-${{ hashFiles('go.mod', 'go.sum', 'scripts/ci/windows-go-image.ps1') }}
         run: |
           $repo = $env:GITHUB_REPOSITORY
           $result = gh api "repos/$repo/actions/artifacts?name=$env:DISK_NAME&per_page=50" | ConvertFrom-Json
@@ -55,7 +55,7 @@ jobs:
         if: steps.image.outputs.run_id != ''
         continue-on-error: true
         with:
-          name: windows-go-disk-v2-x64-${{ hashFiles('go.mod', 'go.sum', 'scripts/ci/windows-go-image.ps1') }}
+          name: windows-go-disk-v1-x64-${{ hashFiles('go.mod', 'go.sum', 'scripts/ci/windows-go-image.ps1') }}
           path: ${{ runner.temp }}/dependency-image
           github-token: ${{ github.token }}
           run-id: ${{ steps.image.outputs.run_id }}
@@ -64,11 +64,7 @@ jobs:
         if: steps.download.outcome == 'success'
         continue-on-error: true
         shell: pwsh
-        run: |
-          $image = "$env:RUNNER_TEMP/dependency-image/flyctl-go.vhdx"
-          zstd -d --long=27 "$image.zst" -o $image
-          if ($LASTEXITCODE -ne 0) { throw 'Could not decompress the dependency disk' }
-          ./scripts/ci/windows-go-image.ps1 -Mode Attach -Image $image
+        run: ./scripts/ci/windows-go-image.ps1 -Mode Attach -Image "$env:RUNNER_TEMP/dependency-image/flyctl-go.vhdx"
       - uses: ./.github/actions/setup-go-ci
         if: steps.mount.outcome != 'success'
         with:
