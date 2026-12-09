@@ -111,6 +111,20 @@ func (c *Client) GetOrganization(ctx context.Context, orgSlug string) (*Organiza
 	if err != nil {
 		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
+	if ctx.Err() == nil && (res.StatusCode == http.StatusBadGateway ||
+		res.StatusCode == http.StatusServiceUnavailable ||
+		res.StatusCode == http.StatusGatewayTimeout) {
+		res.Body.Close()
+		res, err = c.httpClient.Do(req.Clone(ctx))
+		if err != nil {
+			return nil, err
+		}
+		defer res.Body.Close()
+		body, err = io.ReadAll(res.Body)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read response body: %w", err)
+		}
+	}
 
 	switch res.StatusCode {
 	case http.StatusOK:
