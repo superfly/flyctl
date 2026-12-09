@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -20,6 +21,7 @@ import (
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/requestauth/authtest"
+	"github.com/superfly/flyctl/internal/statuslogger"
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/iostreams"
 )
@@ -350,4 +352,48 @@ func TestPostDeployDNSProxy(t *testing.T) {
 			}
 		})
 	}
+}
+
+// deploysDisabledUpdateClient fails Update the way flyd does when deploys to
+// the Machine's host are disabled.
+type deploysDisabledUpdateClient struct {
+	*mockFlapsClient
+}
+
+func (c *deploysDisabledUpdateClient) Update(ctx context.Context, appName string, builder fly.LaunchMachineInput, nonce string) (*fly.Machine, error) {
+	return nil, &flaps.FlapsError{
+		OriginalError: errors.New("failed_precondition: deploys to this host are temporarily disabled, " +
+			"usually because of maintenance. The Machine's attached volume keeps it on this host"),
+		ResponseStatusCode: http.StatusPreconditionFailed,
+	}
+}
+
+func TestUpdateMachineDeploysDisabledWithVolume(t *testing.T) {
+	ios, _, _, _ := iostreams.Test()
+	ctx := iostreams.NewContext(t.Context(), ios)
+	md := &machineDeployment{
+		app:         &flaps.App{Name: "test-app"},
+		io:          ios,
+		colorize:    ios.ColorScheme(),
+		flapsClient: &deploysDisabledUpdateClient{mockFlapsClient: &mockFlapsClient{}},
+	}
+	lm := machine.NewLeasableMachine(md.flapsClient, ios, "test-app", &fly.Machine{
+		ID:         "m1",
+		LeaseNonce: "m1-nonce",
+		Config: &fly.MachineConfig{
+			Mounts: []fly.MachineMount{{Volume: "vol_1", Path: "/data"}},
+		},
+	}, false)
+	entry := &machineUpdateEntry{
+		leasableMachine: lm,
+		launchInput:     &fly.LaunchMachineInput{ID: "m1", Config: &fly.MachineConfig{}},
+	}
+
+	logger := statuslogger.Create(ctx, 1, false)
+	defer logger.Destroy(false)
+	err := md.updateMachine(ctx, entry, logger.Line(0))
+
+	var unrecoverable *unrecoverableError
+	require.ErrorAs(t, err, &unrecoverable, "retrying the deploy can't help while deploys are disabled")
+	require.ErrorContains(t, err, "deploys to this host are temporarily disabled")
 }
