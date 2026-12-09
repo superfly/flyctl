@@ -64,7 +64,7 @@ var directStdoutAllowlist = map[string]int{
 	"internal/command/ping/ping.go":                  3,
 	"internal/command/postgres/barman.go":            1,
 	"internal/command/postgres/connect.go":           1,
-	"internal/command/postgres/failover.go":          10,
+	"internal/command/postgres/failover.go":          9,
 	"internal/command/postgres/import.go":            1,
 	"internal/command/sprites/file.go":               1,
 	"internal/command/sprites/proxy_ssh.go":          2,
