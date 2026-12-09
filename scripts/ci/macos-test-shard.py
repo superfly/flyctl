@@ -22,19 +22,19 @@ SECONDS = {
 
 
 def partition(packages, count):
-    if count != 3 or DEPLOY_PACKAGE not in packages:
-        raise ValueError("macOS package partition requires three shards and the deploy package")
+    if count != 4 or DEPLOY_PACKAGE not in packages:
+        raise ValueError("macOS package partition requires four shards and the deploy package")
 
     # Go runs package tests concurrently. Give the dominant deploy package a
-    # runner and balance the remaining packages across two more runners.
-    shards = [[], []]
-    totals = [0, 0]
+    # runner and balance the remaining packages across three more runners.
+    shards = [[], [], []]
+    totals = [0, 0, 0]
     remaining = [package for package in packages if package != DEPLOY_PACKAGE]
     for package in sorted(
         remaining,
         key=lambda item: (-SECONDS.get(item.removeprefix(PREFIX), 1), item),
     ):
-        index = min(range(2), key=totals.__getitem__)
+        index = min(range(3), key=totals.__getitem__)
         shards[index].append(package)
         totals[index] += SECONDS.get(package.removeprefix(PREFIX), 1)
     return [[DEPLOY_PACKAGE], *shards]
@@ -42,7 +42,7 @@ def partition(packages, count):
 
 if __name__ == "__main__":
     index, count = map(int, sys.argv[1:])
-    if count != 3 or not 1 <= index <= count:
+    if count != 4 or not 1 <= index <= count:
         sys.exit("invalid macOS shard")
     packages = subprocess.check_output(["go", "list", "./..."], text=True).splitlines()
     selected = partition(packages, count)[index - 1]

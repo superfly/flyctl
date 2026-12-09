@@ -16,6 +16,8 @@ jobs:
             shard: 2
           - os: macos-latest
             shard: 3
+          - os: macos-latest
+            shard: 4
           - os: windows-latest
             shard: 1
           - os: windows-latest
@@ -89,7 +91,7 @@ jobs:
         run: make test
       - name: Run macOS package shard
         if: runner.os == 'macOS'
-        run: python scripts/ci/macos-test-shard.py ${{ matrix.shard }} 3
+        run: python scripts/ci/macos-test-shard.py ${{ matrix.shard }} 4
       - name: Run Windows package shard
         if: runner.os == 'Windows'
         run: python scripts/ci/windows-test-shard.py ${{ matrix.shard }} 4
