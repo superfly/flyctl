@@ -16,4 +16,7 @@ concurrency:
 
 jobs:
   test:
+    permissions:
+      contents: read
+      actions: read
     uses: ./.github/workflows/test.yml

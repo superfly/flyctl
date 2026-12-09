@@ -13,15 +13,39 @@ jobs:
           - workdir: "."
             target: "test"
     runs-on: ${{ matrix.os }}
+    env:
+      WINDOWS_DISK_BENCHMARK: ${{ matrix.os == 'windows-latest' && github.head_ref == 'tomr/ci-cache-fallback' && github.event.pull_request.head.repo.full_name == github.repository }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
-      - uses: actions/setup-go@v7
+      - name: Locate the prebuilt Windows dependency disk
+        if: env.WINDOWS_DISK_BENCHMARK == 'true'
+        id: image
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $seed = '8e28111bc9a78c21e7eef6625c2f92702677026e'
+          $runs = gh api "repos/superfly/flyctl/actions/runs?head_sha=$seed&event=push&status=success" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Could not query the image build' }
+          $build = @($runs.workflow_runs | Where-Object path -eq '.github/workflows/windows-go-image.yml')
+          if ($build.Count -ne 1) { throw 'Expected one successful build of the pinned image' }
+          "run_id=$($build[0].id)" >> $env:GITHUB_OUTPUT
+      - uses: actions/download-artifact@v8
+        if: env.WINDOWS_DISK_BENCHMARK == 'true'
         with:
-          go-version-file: "${{ matrix.test.workdir }}/go.mod"
-          cache-dependency-path: |
-            go.sum
-            Makefile
+          name: windows-go-disk
+          path: ${{ runner.temp }}/dependency-image
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.image.outputs.run_id }}
+      - name: Mount the prebuilt Windows dependency disk
+        if: env.WINDOWS_DISK_BENCHMARK == 'true'
+        shell: pwsh
+        run: ./scripts/ci/windows-go-image.ps1 -Mode Attach -Image "$env:RUNNER_TEMP/dependency-image/flyctl-go.vhdx"
+      - uses: ./.github/actions/setup-go-ci
+        if: env.WINDOWS_DISK_BENCHMARK != 'true'
+        with:
+          suite: unit
       - name: Run Tests (${{ matrix.test.target }})
         run: make ${{ matrix.test.target }}
