@@ -535,12 +535,6 @@ func runBuildKitBuild(ctx context.Context, docker *dockerclient.Client, opts Ima
 	return res.ExporterResponse[exptypes.ExporterImageDigestKey], nil
 }
 
-func pushToFly(ctx context.Context, docker *dockerclient.Client, streams *iostreams.IOStreams, tag string) error {
-	_, err := pushToFlyWithDigest(ctx, docker, streams, tag)
-
-	return err
-}
-
 func pushToFlyWithDigest(ctx context.Context, docker *dockerclient.Client, streams *iostreams.IOStreams, tag string) (pushed digest.Digest, err error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "push_image_to_registry", trace.WithAttributes(attribute.String("tag", tag)))
 	defer span.End()
@@ -591,20 +585,24 @@ func pushToFlyWithDigest(ctx context.Context, docker *dockerclient.Client, strea
 func pushDeploymentImage(ctx context.Context, docker *dockerclient.Client, streams *iostreams.IOStreams, opts ImageOptions, imageID string) (DeploymentImage, digest.Digest, error) {
 	image := DeploymentImage{Tag: opts.Tag}
 	pushed, err := pushToFlyWithDigest(ctx, docker, streams, opts.Tag)
-	retryable := registryBlobRequest(err, opts.Tag) || registryPushResponseClosed(err)
+	retryable := registryBlobRequest(err, opts.Tag) || registryPushResponseClosed(err) || registryCredentialExpired(err)
 	if err == nil || ctx.Err() != nil || !retryable {
 		return image, pushed, err
 	}
 	switch {
 	case opts.ImageLabel == "" && deploymentLabel(opts.Tag):
-		if registryPushResponseClosed(err) {
+		if registryCredentialExpired(err) {
+			fmt.Fprintln(streams.ErrOut, "Registry credential expired during the image push. Retrying once.")
+		} else if registryPushResponseClosed(err) {
 			fmt.Fprintln(streams.ErrOut, "Registry connection closed during the image push. Retrying once.")
 		} else {
 			fmt.Fprintln(streams.ErrOut, "Registry returned 502 for a blob. Retrying image push once.")
 		}
 		pushed, err = pushToFlyWithDigest(ctx, docker, streams, opts.Tag)
 	case opts.ImageLabel != "" && imageID != "":
-		if registryPushResponseClosed(err) {
+		if registryCredentialExpired(err) {
+			fmt.Fprintln(streams.ErrOut, "Registry credential expired during the image push. Retrying the image built by digest.")
+		} else if registryPushResponseClosed(err) {
 			fmt.Fprintln(streams.ErrOut, "Registry connection closed during the image push. Retrying the image built by digest.")
 		} else {
 			fmt.Fprintln(streams.ErrOut, "Registry returned 502 for a blob. Retrying the image built by digest.")
@@ -620,6 +618,15 @@ func pushDeploymentImage(ctx context.Context, docker *dockerclient.Client, strea
 	}
 
 	return image, pushed, err
+}
+
+func registryCredentialExpired(err error) bool {
+	var msg *jsonmessage.JSONError
+	if !errors.As(err, &msg) {
+		return false
+	}
+
+	return msg.Message == "unauthorized: token expired"
 }
 
 func registryPushResponseClosed(err error) bool {

@@ -131,11 +131,13 @@ func (*builtinBuilder) Run(ctx context.Context, dockerFactory *dockerClientFacto
 	build.BuildFinish()
 	cmdfmt.PrintDone(streams.ErrOut, "Building image done")
 
+	pushedImage := DeploymentImage{Tag: opts.Tag}
 	if opts.Publish {
 		build.PushStart()
 		cmdfmt.PrintBegin(streams.ErrOut, "Pushing image to fly")
 
-		if err := pushToFly(ctx, docker, streams, opts.Tag); err != nil {
+		pushedImage, _, err = pushDeploymentImage(ctx, docker, streams, opts, imageID)
+		if err != nil {
 			build.PushFinish()
 
 			return nil, "", err
@@ -152,8 +154,9 @@ func (*builtinBuilder) Run(ctx context.Context, dockerFactory *dockerClientFacto
 	fmt.Println(img)
 
 	return &DeploymentImage{
-		ID:   img.ID,
-		Tag:  opts.Tag,
-		Size: img.Size,
+		ID:     img.ID,
+		Tag:    pushedImage.Tag,
+		Digest: pushedImage.Digest,
+		Size:   img.Size,
 	}, "", nil
 }

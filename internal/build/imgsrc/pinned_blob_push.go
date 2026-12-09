@@ -21,8 +21,8 @@ import (
 // Push layers from the build's immutable source using the original daemon.
 // Publish the caller's label only from the exact manifest in the registry.
 func pushBuiltManifest(ctx context.Context, docker *dockerclient.Client, streams *iostreams.IOStreams, tag, imageID string) (digest.Digest, error) {
-	expected, err := digest.Parse(imageID)
-	if err != nil || expected.Algorithm() != digest.SHA256 {
+	localID, err := digest.Parse(imageID)
+	if err != nil || localID.Algorithm() != digest.SHA256 {
 		return "", errors.New("build did not return a sha256 digest")
 	}
 	ref, err := name.NewTag(tag, name.StrictValidation)
@@ -38,9 +38,10 @@ func pushBuiltManifest(ctx context.Context, docker *dockerclient.Client, streams
 	if err != nil {
 		return "", err
 	}
-	if inspect.Descriptor == nil || inspect.Descriptor.Digest != expected || !types.MediaType(inspect.Descriptor.MediaType).IsImage() {
-		return "", errors.New("daemon did not confirm a single-image manifest for the build digest")
+	if inspect.Descriptor == nil || inspect.Descriptor.Digest.Algorithm() != digest.SHA256 || !types.MediaType(inspect.Descriptor.MediaType).IsImage() {
+		return "", errors.New("daemon did not confirm a single-image manifest for the built image")
 	}
+	expected := inspect.Descriptor.Digest
 	staging := ref.Context().Tag("deployment-" + ulid.Make().String())
 	if staging == ref {
 		return "", errors.New("recovery tag matches requested tag")
@@ -53,7 +54,7 @@ func pushBuiltManifest(ctx context.Context, docker *dockerclient.Client, streams
 		return "", err
 	}
 	opts := []remote.Option{remote.WithContext(ctx), remote.WithAuth(&authn.Basic{Username: creds.Username, Password: creds.Password}), remote.WithRetryStatusCodes(), remote.WithRetryPredicate(func(error) bool { return false })}
-	manifest, err := remote.Get(ref.Context().Digest(imageID), opts...)
+	manifest, err := remote.Get(ref.Context().Digest(expected.String()), opts...)
 	if err != nil {
 		return "", err
 	}

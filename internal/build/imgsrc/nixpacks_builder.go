@@ -216,8 +216,17 @@ func (b *nixpacksBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 	build.ImageBuildFinish()
 	build.BuildFinish()
 
+	var imageID string
+	if opts.ImageLabel != "" {
+		built, err := docker.ImageInspect(ctx, opts.Tag)
+		if err != nil {
+			return nil, "", errors.Wrap(err, "could not inspect built image")
+		}
+		imageID = built.ID
+	}
+
 	build.PushStart()
-	pushed, err := pushToFlyWithDigest(ctx, docker, streams, opts.Tag)
+	pushedImage, pushed, err := pushDeploymentImage(ctx, docker, streams, opts, imageID)
 	if err != nil {
 		build.PushFinish()
 
@@ -226,6 +235,10 @@ func (b *nixpacksBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 	build.PushFinish()
 
 	img, err := findTaggedBuildImage(ctx, docker, dockerFactory.apiClient, opts, streams.ErrOut, pushed)
+	if err == nil && pushedImage.Digest != "" {
+		img.Tag = pushedImage.Tag
+		img.Digest = pushedImage.Digest
+	}
 
 	return img, "", err
 }
