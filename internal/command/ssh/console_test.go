@@ -18,6 +18,7 @@ func sshFlagContext(t *testing.T, args ...string) (context.Context, *bytes.Buffe
 	t.Helper()
 
 	fs := pflag.NewFlagSet("ssh", pflag.ContinueOnError)
+	fs.String("address", "", "")
 	fs.String("container", "", "")
 	fs.Bool("no-container", false, "")
 	fs.Bool("select", false, "")

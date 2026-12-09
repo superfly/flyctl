@@ -135,7 +135,7 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, recreate
 			span.AddEvent(fmt.Sprintf("deleting existing invalid builder due to %s", validateBuilderErr))
 			flapsClient := flapsutil.ClientFromContext(ctx)
 			err := flapsClient.DeleteApp(ctx, builderApp.Name)
-			if err != nil {
+			if err != nil && !isAppNotFound(err) {
 				tracing.RecordError(ctx, span, err, "error deleting invalid builder app")
 
 				return nil, nil, err
@@ -148,7 +148,7 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, recreate
 		if builderApp != nil {
 			flapsClient := flapsutil.ClientFromContext(ctx)
 			err := flapsClient.DeleteApp(ctx, builderApp.Name)
-			if err != nil {
+			if err != nil && !isAppNotFound(err) {
 				tracing.RecordError(ctx, span, err, "error deleting existing builder app")
 
 				return nil, nil, err
@@ -169,6 +169,12 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, recreate
 	}
 
 	return machine, app, nil
+}
+
+func isAppNotFound(err error) bool {
+	var flapsErr *flaps.FlapsError
+
+	return errors.As(err, &flapsErr) && flapsErr.ResponseStatusCode == http.StatusNotFound
 }
 
 func EnsureFlyManagedBuilder(ctx context.Context, orgSlug string, region string) (*fly.Machine, *flaps.App, error) {

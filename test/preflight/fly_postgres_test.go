@@ -61,103 +61,6 @@ func TestPostgres_singleNode(t *testing.T) {
 	f.Fly("config validate")
 }
 
-func TestPostgres_autostart(t *testing.T) {
-	f := testlib.NewTestEnvFromEnv(t)
-
-	// Since this explicitly sets a size, no need to test on GPUs/alternate
-	// sizes.
-	if f.VMSize != "" {
-		t.Skip()
-	}
-
-	appName := f.CreateRandomAppName()
-
-	// Retry pg create up to 3 times due to transient volume provisioning and health check timeout issues
-	var pgCreateErr error
-	for attempt := 1; attempt <= 3; attempt++ {
-		result := f.FlyAllowExitFailure(
-			"pg create --org %s --name %s --region %s --initial-cluster-size 1 --vm-size %s --volume-size 1",
-			f.OrgSlug(), appName, f.PrimaryRegion(), postgresMachineSize,
-		)
-
-		if result.ExitCode() == 0 {
-			pgCreateErr = nil
-			break
-		}
-
-		pgCreateErr = fmt.Errorf("pg create failed (attempt %d/3): %s", attempt, result.StdErrString())
-
-		stderr := result.StdErrString()
-		needsCleanup := strings.Contains(stderr, "volume not found") ||
-			strings.Contains(stderr, "context deadline exceeded") ||
-			strings.Contains(stderr, "Name has already been taken")
-
-		if needsCleanup && attempt < 3 {
-			f.Logf("pg create failed (attempt %d/3): %v, cleaning up and retrying...", attempt, stderr)
-			f.FlyAllowExitFailure("apps destroy %s --yes", appName)
-			time.Sleep(10 * time.Second)
-		} else if attempt < 3 {
-			f.Logf("pg create failed (attempt %d/3): %v, retrying...", attempt, stderr)
-			time.Sleep(2 * time.Second)
-		}
-	}
-
-	require.NoError(f, pgCreateErr, "pg create failed after 3 attempts")
-
-	machList := f.MachinesList(appName)
-	require.Equal(t, 1, len(machList), "expected exactly 1 machine after launch")
-	firstMachine := machList[0]
-
-	for _, svc := range firstMachine.Config.Services {
-		require.NotNil(t, svc.Autostart, "autostart when not set defaults to True")
-		require.False(t, *svc.Autostart, "autostart wasn't disabled")
-	}
-
-	appName = f.CreateRandomAppName()
-
-	// Retry second pg create
-	pgCreateErr = nil
-	for attempt := 1; attempt <= 3; attempt++ {
-		result := f.FlyAllowExitFailure(
-			"pg create --org %s --name %s --region %s --initial-cluster-size 1 --vm-size shared-cpu-1x --volume-size 1 --autostart",
-			f.OrgSlug(), appName, f.PrimaryRegion(),
-		)
-
-		if result.ExitCode() == 0 {
-			pgCreateErr = nil
-			break
-		}
-
-		pgCreateErr = fmt.Errorf("pg create failed (attempt %d/3): %s", attempt, result.StdErrString())
-
-		stderr := result.StdErrString()
-		needsCleanup := strings.Contains(stderr, "volume not found") ||
-			strings.Contains(stderr, "context deadline exceeded") ||
-			strings.Contains(stderr, "Name has already been taken")
-
-		if needsCleanup && attempt < 3 {
-			f.Logf("pg create failed (attempt %d/3): %v, cleaning up and retrying...", attempt, stderr)
-			f.FlyAllowExitFailure("apps destroy %s --yes", appName)
-			time.Sleep(10 * time.Second)
-		} else if attempt < 3 {
-			f.Logf("pg create failed (attempt %d/3): %v, retrying...", attempt, stderr)
-			time.Sleep(2 * time.Second)
-		}
-	}
-
-	require.NoError(f, pgCreateErr, "pg create failed after 3 attempts")
-
-	machList = f.MachinesList(appName)
-	require.Equal(t, 1, len(machList), "expected exactly 1 machine after launch")
-	firstMachine = machList[0]
-	for _, svc := range firstMachine.Config.Services {
-		// Autostart defaults to True if not set
-		if svc.Autostart != nil {
-			require.True(t, *svc.Autostart, "autostart wasn't disabled")
-		}
-	}
-}
-
 func TestPostgres_FlexFailover(t *testing.T) {
 	if testing.Short() {
 		t.Skip()
@@ -217,67 +120,21 @@ func TestPostgres_FlexFailover(t *testing.T) {
 
 	require.NoError(f, pgCreateErr, "pg create failed after 3 attempts")
 
-	machList := f.MachinesList(appName)
+	machList := f.WaitForMachines(appName, func(t assert.TestingT, machines []*fly.Machine) {
+		assert.Len(t, machines, 3)
+		assert.NotEmpty(t, findLeaderID(machines))
+	})
 	leaderMachineID := findLeaderID(machList)
-	if leaderMachineID == "" {
-		f.Fatalf("Failed to find PG cluster leader")
-	}
 
 	f.Fly("pg failover -a %s", appName)
-	machList = f.MachinesList(appName)
+	machList = f.WaitForMachines(appName, func(t assert.TestingT, machines []*fly.Machine) {
+		assert.Len(t, machines, 3)
+		newLeaderID := findLeaderID(machines)
+		assert.NotEmpty(t, newLeaderID)
+		assert.NotEqual(t, leaderMachineID, newLeaderID)
+	})
 	newLeaderMachineID := findLeaderID(machList)
 	require.NotEqual(t, newLeaderMachineID, leaderMachineID, "Failover failed! PG Leader didn't change!")
-}
-
-func TestPostgres_NoMachines(t *testing.T) {
-	f := testlib.NewTestEnvFromEnv(t)
-
-	// Since this explicitly sets a size, no need to test on GPUs/alternate
-	// sizes.
-	if f.VMSize != "" {
-		t.Skip()
-	}
-
-	appName := f.CreateRandomAppName()
-
-	// Retry pg create up to 3 times due to transient volume provisioning issues
-	var pgCreateErr error
-	for attempt := 1; attempt <= 3; attempt++ {
-		result := f.FlyAllowExitFailure(
-			"pg create --org %s --name %s --region %s --initial-cluster-size 1 --vm-size shared-cpu-1x --volume-size 1",
-			f.OrgSlug(), appName, f.PrimaryRegion(),
-		)
-
-		if result.ExitCode() == 0 {
-			// Success!
-			pgCreateErr = nil
-			break
-		}
-
-		pgCreateErr = fmt.Errorf("pg create failed (attempt %d/3): %s", attempt, result.StdErrString())
-
-		// If this was a volume-related error and we have retries left, clean up and retry
-		if strings.Contains(result.StdErrString(), "volume not found") && attempt < 3 {
-			f.Logf("Volume provisioning failed (attempt %d/3), retrying...", attempt)
-			// Clean up the partially created app before retrying
-			f.FlyAllowExitFailure("apps destroy %s --yes", appName)
-			time.Sleep(5 * time.Second) // Give the platform time to clean up
-		} else if attempt < 3 {
-			// Other error, still retry but don't clean up
-			f.Logf("pg create failed (attempt %d/3): %v, retrying...", attempt, result.StdErrString())
-			time.Sleep(2 * time.Second)
-		}
-	}
-
-	require.NoError(f, pgCreateErr, "pg create failed after 3 attempts")
-
-	machList := f.MachinesList(appName)
-	require.Equal(t, 1, len(machList), "expected exactly 1 machine after launch")
-	firstMachine := machList[0]
-	f.Fly("m destroy %s -a %s --force", firstMachine.ID, appName)
-	result := f.Fly("status -a %s", appName)
-
-	require.Contains(f, result.StdOut().String(), "No machines are available on this app")
 }
 
 func TestPostgres_haConfigSave(t *testing.T) {

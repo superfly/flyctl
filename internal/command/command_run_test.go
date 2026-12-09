@@ -179,6 +179,28 @@ func TestDetermineServicesPortRange(t *testing.T) {
 	}
 }
 
+func TestDetermineServicesUpdatePorts(t *testing.T) {
+	services, err := DetermineServices(portFlagsContext(t, "443:80/tcp:http:tls"), nil)
+	require.NoError(t, err)
+	https := fly.MachinePort{Port: new(443), Handlers: []string{"http", "tls"}}
+	require.Equal(t, []fly.MachineService{
+		{Protocol: "tcp", InternalPort: 80, Ports: []fly.MachinePort{https}},
+	}, services)
+
+	services, err = DetermineServices(portFlagsContext(t, "80/tcp:http", "1001/udp"), services)
+	require.NoError(t, err)
+	require.Equal(t, []fly.MachineService{
+		{Protocol: "tcp", InternalPort: 80, Ports: []fly.MachinePort{https, {Port: new(80), Handlers: []string{"http"}}}},
+		{Protocol: "udp", InternalPort: 1001, Ports: []fly.MachinePort{{Port: new(1001)}}},
+	}, services)
+
+	services, err = DetermineServices(portFlagsContext(t, "80/tcp:-", "1001/udp:tls"), services)
+	require.NoError(t, err)
+	require.Equal(t, []fly.MachineService{
+		{Protocol: "udp", InternalPort: 1001, Ports: []fly.MachinePort{{Port: new(1001), Handlers: []string{"tls"}}}},
+	}, services)
+}
+
 func TestDetermineServicesUpdatePortRange(t *testing.T) {
 	for _, end := range []int{8010, 8001, 8000} {
 		t.Run(fmt.Sprint(end), func(t *testing.T) {
