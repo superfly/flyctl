@@ -575,6 +575,7 @@ func TestFlyDeploy_BlueGreen_StoppedMachines(t *testing.T) {
 	// Before the fix this exited 0 with "Deployment Complete" while machines
 	// were still stopped and no traffic was served.
 	t.Run("fails when app crashes", func(t *testing.T) {
+		t.Parallel()
 		f, _ := setupBlueMachinesStopped(t)
 
 		// Overwrite the entrypoint with /bin/false so the container exits immediately.
@@ -595,6 +596,7 @@ func TestFlyDeploy_BlueGreen_StoppedMachines(t *testing.T) {
 	// Before the fix this also appeared to succeed — but machines stayed stopped
 	// because green machines were never actually started.
 	t.Run("succeeds and machines are started", func(t *testing.T) {
+		t.Parallel()
 		f, appName := setupBlueMachinesStopped(t)
 
 		// Re-deploy the same healthy nginx image; no changes, no builder needed.

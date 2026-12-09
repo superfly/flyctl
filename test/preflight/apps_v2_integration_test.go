@@ -424,7 +424,7 @@ func TestLaunchDetach(t *testing.T) {
 
 	f.Fly("apps destroy --yes %s", appName)
 	res = f.Fly("launch --org %s --name %s --region %s --no-deploy --image nginx --auto-confirm --copy-config", f.OrgSlug(), appName, f.PrimaryRegion())
-	require.Contains(f, res.StdOutString(), "success")
+	require.Contains(f, res.StdOutString(), "Created app")
 }
 
 func TestDeployDetach(t *testing.T) {
