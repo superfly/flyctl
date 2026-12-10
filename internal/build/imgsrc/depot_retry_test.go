@@ -436,3 +436,24 @@ func serveDepotRetryWorker(t *testing.T, worker *depotRetryWorker, serverName st
 
 	return activeConnection("tcp://"+listener.Addr().String(), serverName, certPEM, keyPEM)
 }
+
+func serveDepotHandshakeEOF(t *testing.T, serverName string) *cliv1.GetBuildKitConnectionResponse {
+	t.Helper()
+	certPEM, keyPEM := depotTestCert(t, serverName)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, listener.Close()) })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			buf := make([]byte, 4096)
+			_, _ = conn.Read(buf)
+			conn.Close()
+		}
+	}()
+
+	return activeConnection("tcp://"+listener.Addr().String(), serverName, certPEM, keyPEM)
+}
