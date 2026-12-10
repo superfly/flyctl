@@ -51,6 +51,66 @@ func TestUpdateExistingMachinesWRecovery(t *testing.T) {
 	assert.Error(t, err, "failed to find machine test-machine-id")
 }
 
+type blueGreenLeaseFailureClient struct {
+	*mockFlapsClient
+	leaseErr error
+}
+
+func (c *blueGreenLeaseFailureClient) AcquireLease(ctx context.Context, appName, id string, ttl *int) (*fly.MachineLease, error) {
+	if id == "blocked" {
+		return nil, c.leaseErr
+	}
+
+	return c.mockFlapsClient.AcquireLease(ctx, appName, id, ttl)
+}
+
+func TestBlueGreenDeployFailsSafelyWhenLeaseTargetCannotBeFound(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     int
+		wantAdvice bool
+	}{
+		{name: "machine not found", status: http.StatusNotFound, wantAdvice: true},
+		{name: "lease conflict", status: http.StatusConflict},
+	} {
+		for _, retries := range []int{0, 2} {
+			t.Run(fmt.Sprintf("%s with %d retries", tc.name, retries), func(t *testing.T) {
+				leaseErr := &flaps.FlapsError{OriginalError: errors.New(tc.name), ResponseStatusCode: tc.status}
+				machines := []*fly.Machine{{ID: "survivor"}, {ID: "blocked"}}
+				client := &blueGreenLeaseFailureClient{mockFlapsClient: &mockFlapsClient{machines: machines}, leaseErr: leaseErr}
+				ios, _, _, _ := iostreams.Test()
+				md := &machineDeployment{
+					app:           &flaps.App{Name: "test-app"},
+					io:            ios,
+					colorize:      ios.ColorScheme(),
+					flapsClient:   client,
+					machineSet:    machine.NewMachineSet(client, ios, "test-app", machines, false),
+					strategy:      "bluegreen",
+					deployRetries: retries,
+					leaseTimeout:  time.Minute,
+				}
+				var entries machineUpdateEntries
+				for _, lm := range md.machineSet.GetMachines() {
+					entries = append(entries, &machineUpdateEntry{leasableMachine: lm, launchInput: &fly.LaunchMachineInput{}})
+				}
+
+				ctx := flapsutil.NewContextWithClient(t.Context(), client)
+				err := md.updateExistingMachines(ctx, entries)
+				require.ErrorIs(t, err, leaseErr)
+				advice := flyerr.GetErrorSuggestion(err)
+				if tc.wantAdvice {
+					require.Contains(t, advice, "Run fly deploy again to build a fresh plan.")
+				} else {
+					require.Empty(t, advice)
+				}
+				require.Empty(t, client.leases)
+				require.Empty(t, client.launchInputs)
+				require.Empty(t, client.destroyCalls)
+			})
+		}
+	}
+}
+
 // TestUpdateMachineInPlaceRetriesTransientFailures guards the retry loop
 // wrapped around leasableMachine.Update. flaps.Update is nonce-scoped and
 // therefore idempotent under retry, so a transient 408 (upstream

@@ -715,7 +715,7 @@ func (md *machineDeployment) updateExistingMachines(ctx context.Context, updateE
 		return nil
 	}
 
-	if err := md.machineSet.AcquireLeases(ctx, md.leaseTimeout); err != nil {
+	if err := md.acquireExistingMachineLeases(ctx); err != nil {
 		tracing.RecordError(ctx, span, err, "failed to acquire lease")
 
 		return err
@@ -792,7 +792,7 @@ func (md *machineDeployment) updateExistingMachinesWRecovery(ctx context.Context
 
 	switch md.strategy {
 	case "bluegreen":
-		if err := md.machineSet.AcquireLeases(ctx, md.leaseTimeout); err != nil {
+		if err := md.acquireExistingMachineLeases(ctx); err != nil {
 			tracing.RecordError(ctx, span, err, "failed to acquire lease")
 
 			return err
@@ -861,6 +861,15 @@ func (md *machineDeployment) updateExistingMachinesWRecovery(ctx context.Context
 			skipSmokeChecks:  md.skipSmokeChecks,
 		})
 	}
+}
+
+func (md *machineDeployment) acquireExistingMachineLeases(ctx context.Context) error {
+	err := md.machineSet.AcquireLeases(ctx, md.leaseTimeout)
+	if md.strategy == "bluegreen" && isMissingLeaseTarget(err) {
+		return flyerr.WithSuggestion(err, "A Machine in the bluegreen deployment plan could not be found. Run fly deploy again to build a fresh plan.")
+	}
+
+	return err
 }
 
 func (md *machineDeployment) updateUsingBlueGreenStrategy(ctx context.Context, updateEntries []*machineUpdateEntry) error {
