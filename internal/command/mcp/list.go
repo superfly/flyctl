@@ -98,7 +98,7 @@ func runList(ctx context.Context) error {
 		if mcpServers, ok := data[configPath.ConfigName].(map[string]any); ok {
 			// add metadata about the tool
 			config := make(map[string]any)
-			config["mcpServers"] = mcpServers
+			config["mcpServers"] = redactServerMap(mcpServers)
 			config["configName"] = configPath.ConfigName
 
 			if configPath.ToolName != "" {
@@ -114,6 +114,8 @@ func runList(ctx context.Context) error {
 					if err != nil {
 						return fmt.Errorf("failed to extract config for %s: %w", name, err)
 					}
+
+					server = redactServerEntry(server)
 
 					for key, value := range server {
 						if key != "command" && key != "args" {
