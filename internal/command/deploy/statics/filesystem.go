@@ -19,8 +19,7 @@ import (
 )
 
 // Upload a directory to the tigris bucket with the given prefix `dest`.
-func (deployer *DeployerState) uploadDirectory(ctx context.Context, dest, localPath string) error {
-
+func (deployer *DeployerState) uploadDirectory(ctx context.Context, dest, localPath string, localRoot *os.Root, files []string) error {
 	// Clean the destination path.
 	// This is for the case where someone launches an app, it fails, then they
 	// just delete the app and re-launch it.
@@ -29,24 +28,6 @@ func (deployer *DeployerState) uploadDirectory(ctx context.Context, dest, localP
 	}
 
 	// Recursively upload the directory to the bucket.
-	var files []string
-	localDir := os.DirFS(localPath)
-	err := fs.WalkDir(localDir, ".", func(name string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if d.IsDir() {
-			return nil
-		}
-		files = append(files, name)
-
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-
-	// Create a work queue, then start a number of workers to upload the files.
 	workQueue := make(chan string, len(files))
 	for _, file := range files {
 		workQueue <- file
@@ -56,9 +37,21 @@ func (deployer *DeployerState) uploadDirectory(ctx context.Context, dest, localP
 	waitForWorkers := spawnWorkers(ctx, 5, func(ctx context.Context) error {
 		for file := range workQueue {
 
-			reader, err := os.Open(filepath.Join(localPath, file))
+			reader, err := openStaticFile(localRoot, file)
 			if err != nil {
 				return err
+			}
+
+			info, err := reader.Stat()
+			if err != nil {
+				_ = reader.Close()
+
+				return err
+			}
+			if !info.Mode().IsRegular() {
+				_ = reader.Close()
+
+				return fmt.Errorf("static path %q is not a regular file", filepath.Join(localPath, file))
 			}
 
 			mimeType := "application/octet-stream"
@@ -68,10 +61,14 @@ func (deployer *DeployerState) uploadDirectory(ctx context.Context, dest, localP
 				first512 := make([]byte, 512)
 				_, err = reader.Read(first512)
 				if err != nil {
+					_ = reader.Close()
+
 					return fmt.Errorf("failed to read static file %s: %w", file, err)
 				} else {
 					_, err = reader.Seek(0, 0)
 					if err != nil {
+						_ = reader.Close()
+
 						return fmt.Errorf("failed to seek static file %s: %w", file, err)
 					}
 					mimeType = http.DetectContentType(first512)
@@ -92,6 +89,8 @@ func (deployer *DeployerState) uploadDirectory(ctx context.Context, dest, localP
 				ContentType: &mimeType,
 			})
 			if err != nil {
+				_ = reader.Close()
+
 				return err
 			}
 
@@ -105,6 +104,82 @@ func (deployer *DeployerState) uploadDirectory(ctx context.Context, dest, localP
 	})
 
 	return waitForWorkers()
+}
+
+func openStaticFiles(localPath string) (*os.Root, []string, error) {
+	projectRoot, err := os.OpenRoot(".")
+	if err != nil {
+		return nil, nil, err
+	}
+	defer projectRoot.Close()
+
+	cleanPath := filepath.Clean(localPath)
+	if cleanPath == "" || filepath.IsAbs(cleanPath) {
+		return nil, nil, fmt.Errorf("invalid static path %q", localPath)
+	}
+	var current string
+	if cleanPath != "." {
+		for _, part := range strings.Split(filepath.ToSlash(cleanPath), "/") {
+			if part == "" || part == "." || part == ".." {
+				return nil, nil, fmt.Errorf("invalid static path %q", localPath)
+			}
+			current = path.Join(current, part)
+			info, err := projectRoot.Lstat(current)
+			if err != nil {
+				return nil, nil, fmt.Errorf("invalid static path %q: %w", localPath, err)
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				return nil, nil, fmt.Errorf("static path %q includes a symbolic link", localPath)
+			}
+		}
+	}
+
+	rootInfo, err := projectRoot.Lstat(cleanPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid static path %q: %w", localPath, err)
+	}
+	if rootInfo.Mode()&os.ModeSymlink != 0 {
+		return nil, nil, fmt.Errorf("static path %q is a symbolic link", localPath)
+	}
+	if !rootInfo.IsDir() {
+		return nil, nil, fmt.Errorf("static path %q is not a directory", localPath)
+	}
+
+	localRoot, err := projectRoot.OpenRoot(cleanPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("invalid static path %q: %w", localPath, err)
+	}
+
+	var files []string
+	err = fs.WalkDir(localRoot.FS(), ".", func(name string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return nil
+		}
+		if d.Type()&os.ModeSymlink != 0 {
+			return fmt.Errorf("static path %q is a symbolic link", filepath.Join(localPath, name))
+		}
+
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("static path %q is not a regular file", filepath.Join(localPath, name))
+		}
+		files = append(files, name)
+
+		return nil
+	})
+	if err != nil {
+		_ = localRoot.Close()
+
+		return nil, nil, err
+	}
+
+	return localRoot, files, nil
 }
 
 // Delete all files with the given prefix `dir` from the bucket.
