@@ -46,6 +46,13 @@ func mapToConfig(cfgMap map[string]any) (*Config, error) {
 
 // Migrate whatever we found in old fly.toml files to newish format
 func patchRoot(cfgMap map[string]any) (map[string]any, error) {
+	// A TOML/JSON/YAML document can parse successfully to a nil map (an empty
+	// file, `null`, or a bare YAML tag). The patches below write into the map,
+	// so normalize it first instead of panicking on user input.
+	if cfgMap == nil {
+		cfgMap = map[string]any{}
+	}
+
 	var err error
 	for _, patchFunc := range configPatches {
 		cfgMap, err = patchFunc(cfgMap)
