@@ -19,7 +19,10 @@ import (
 	cliv1 "github.com/depot/depot-go/proto/depot/cli/v1"
 	"github.com/depot/depot-go/proto/depot/cli/v1/cliv1connect"
 	"github.com/moby/buildkit/client"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/internal/uiex"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 )
@@ -125,7 +128,29 @@ func acquireDepotWorker(ctx context.Context, buildID, token string) (*depotWorke
 	return worker, nil
 }
 
-func waitForDepotWorker(ctx context.Context, rpc cliv1connect.BuildServiceClient, buildID, token string) (*cliv1.GetBuildKitConnectionResponse_ActiveConnection, error) {
+func waitForDepotWorker(ctx context.Context, rpc cliv1connect.BuildServiceClient, buildID, token string) (_ *cliv1.GetBuildKitConnectionResponse_ActiveConnection, retErr error) {
+	ctx, span := tracing.GetTracer().Start(ctx, "depot.acquire_worker", trace.WithSpanKind(trace.SpanKindClient),
+		trace.WithAttributes(attribute.String("depot.build.id", buildID)))
+	if deadline, ok := ctx.Deadline(); ok {
+		span.SetAttributes(attribute.Int64("depot.acquire.budget_ms", max(0, time.Until(deadline).Milliseconds())))
+	}
+	phase := "rpc"
+	var calls, pendingResponses, lastWaitMs int64
+	var rpcDuration, pendingDuration time.Duration
+	defer func() {
+		span.SetAttributes(
+			attribute.String("depot.acquire.phase", phase),
+			attribute.String("depot.acquire.outcome", depotConnectOutcome(ctx, retErr)),
+			attribute.Int64("depot.acquire.rpc_calls", calls),
+			attribute.Int64("depot.acquire.pending_responses", pendingResponses),
+			attribute.Int64("depot.acquire.last_wait_ms", lastWaitMs),
+			attribute.Int64("depot.acquire.rpc_duration_ms", rpcDuration.Milliseconds()),
+			attribute.Int64("depot.acquire.pending_duration_ms", pendingDuration.Milliseconds()),
+		)
+		tracing.RecordError(ctx, span, retErr, "Depot worker acquisition failed")
+		span.End()
+	}()
+
 	req := &cliv1.GetBuildKitConnectionRequest{
 		BuildId:  buildID,
 		Platform: depotBuilderPlatform,
@@ -136,21 +161,34 @@ func waitForDepotWorker(ctx context.Context, rpc cliv1connect.BuildServiceClient
 		},
 	}
 	for {
+		phase = "rpc"
+		calls++
+		started := time.Now()
 		resp, err := rpc.GetBuildKitConnection(ctx, depotapi.WithAuthentication(connect.NewRequest(req), token))
+		rpcDuration += time.Since(started)
 		if err != nil {
+			span.SetAttributes(attribute.String("depot.acquire.rpc_code", connect.CodeOf(err).String()))
 			return nil, err
 		}
 		if active := resp.Msg.GetActive(); active != nil {
+			phase = "active"
 			return active, nil
 		}
 		pending := resp.Msg.GetPending()
 		if pending == nil {
+			phase = "response"
 			return nil, errors.New("Depot returned no worker connection")
 		}
+		pendingResponses++
+		lastWaitMs = int64(pending.GetWaitMs())
+		phase = "pending"
+		started = time.Now()
 		select {
 		case <-ctx.Done():
+			pendingDuration += time.Since(started)
 			return nil, ctx.Err()
 		case <-time.After(time.Duration(pending.GetWaitMs()) * time.Millisecond):
+			pendingDuration += time.Since(started)
 		}
 	}
 }
