@@ -11,6 +11,7 @@ import (
 	"time"
 
 	fly "github.com/superfly/fly-go"
+	"github.com/superfly/flyctl/helpers"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/sentry"
@@ -119,15 +120,12 @@ func (m *DeployManifest) Encode(w io.Writer) error {
 }
 
 func (m *DeployManifest) WriteToFile(filename string) error {
-	file, err := os.Create(filename)
-	if err != nil {
+	var buf bytes.Buffer
+	if err := m.Encode(&buf); err != nil {
 		return err
 	}
-	defer func() {
-		_ = file.Close()
-	}()
 
-	return m.Encode(file)
+	return helpers.WriteFileAtomically(filename, buf.Bytes(), 0o600)
 }
 
 func (m *DeployManifest) ToBase64() (string, error) {

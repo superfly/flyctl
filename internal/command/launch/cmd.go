@@ -16,6 +16,7 @@ import (
 	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 	"github.com/superfly/client-signals/go"
+	"github.com/superfly/flyctl/helpers"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/appsecrets"
 	"github.com/superfly/flyctl/internal/command"
@@ -515,22 +516,21 @@ func run(ctx context.Context) (err error) {
 		manifestPath := flag.GetString(ctx, "manifest-path")
 
 		if manifestFlag {
-			var jsonEncoder *json.Encoder
 			if manifestPath != "" {
-				file, err := os.OpenFile(manifestPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0755)
-				if err != nil {
+				var buf bytes.Buffer
+				jsonEncoder := json.NewEncoder(&buf)
+				jsonEncoder.SetIndent("", "  ")
+				if err := jsonEncoder.Encode(launchManifest); err != nil {
 					return err
 				}
-				defer file.Close()
 
-				jsonEncoder = json.NewEncoder(file)
-			} else {
-				jsonEncoder = json.NewEncoder(io.Out)
+				return helpers.WriteFileAtomically(manifestPath, buf.Bytes(), 0o600)
 			}
-			jsonEncoder.SetIndent("", "  ")
-			encodeErr := jsonEncoder.Encode(launchManifest)
 
-			return encodeErr
+			jsonEncoder := json.NewEncoder(io.Out)
+			jsonEncoder.SetIndent("", "  ")
+
+			return jsonEncoder.Encode(launchManifest)
 		}
 	}
 
