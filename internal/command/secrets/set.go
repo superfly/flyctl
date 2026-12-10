@@ -55,31 +55,31 @@ func runSet(ctx context.Context) (err error) {
 
 	flapsClient := flapsutil.ClientFromContext(ctx)
 
-	app, err := flapsClient.GetApp(ctx, appName)
+	app, err := tracing.WorkflowStepWithCode(ctx, "lookup_app", tracing.WorkflowErrorAppLookup, func(ctx context.Context) (*flaps.App, error) { return flapsClient.GetApp(ctx, appName) })
 	if err != nil {
 		return err
 	}
 
 	secrets, err := cmdutil.ParseKVStringsToMap(flag.Args(ctx))
 	if err != nil {
-		return fmt.Errorf("could not parse secrets: %w", err)
+		return tracing.WithWorkflowErrorCode(fmt.Errorf("could not parse secrets: %w", err), tracing.WorkflowErrorSecretsInput)
 	}
 
 	for k, v := range secrets {
 		if v == "-" {
 			if !helpers.HasPipedStdin() {
-				return fmt.Errorf("secret `%s` expects standard input but none provided", k)
+				return tracing.WithWorkflowErrorCode(fmt.Errorf("secret `%s` expects standard input but none provided", k), tracing.WorkflowErrorSecretsInput)
 			}
 			inval, err := helpers.ReadStdin(64 * 1024)
 			if err != nil {
-				return fmt.Errorf("error reading stdin for '%s': %s", k, err)
+				return tracing.WithWorkflowErrorCode(fmt.Errorf("error reading stdin for '%s': %w", k, err), tracing.WorkflowErrorSecretsInput)
 			}
 			secrets[k] = inval
 		}
 	}
 
 	if len(secrets) < 1 {
-		return errors.New("requires at least one SECRET=VALUE pair")
+		return tracing.WithWorkflowErrorCode(errors.New("requires at least one SECRET=VALUE pair"), tracing.WorkflowErrorSecretsInput)
 	}
 
 	return SetSecretsAndDeploy(ctx, flapsClient, app, secrets, DeploymentArgs{

@@ -16,6 +16,7 @@ import (
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flyerr"
 	mach "github.com/superfly/flyctl/internal/machine"
+	"github.com/superfly/flyctl/internal/tracing"
 )
 
 func newUpdate() *cobra.Command {
@@ -110,11 +111,16 @@ func runUpdate(ctx context.Context) (err error) {
 	appName := appconfig.NameFromContext(ctx)
 
 	if machine.HostStatus != fly.HostStatusOk {
-		return fmt.Errorf("the machine is on an unreachable host, try again later")
+		return tracing.WithWorkflowErrorCode(fmt.Errorf("the machine is on an unreachable host, try again later"), tracing.WorkflowErrorMachineHostUnreachable)
 	}
 
 	// Acquire lease
-	machine, releaseLeaseFunc, err := mach.AcquireLease(ctx, appName, machine)
+	var releaseLeaseFunc func()
+	err = tracing.WorkflowPhaseWithCode(ctx, "acquire_lease", tracing.WorkflowErrorMachineLease, func(ctx context.Context) error {
+		var err error
+		machine, releaseLeaseFunc, err = mach.AcquireLease(ctx, appName, machine)
+		return err
+	})
 	defer releaseLeaseFunc()
 	if err != nil {
 		return err
@@ -128,12 +134,14 @@ func runUpdate(ctx context.Context) (err error) {
 	}
 
 	// Identify configuration changes
-	machineConf, err := determineMachineConfig(ctx, &determineMachineConfigInput{
-		initialMachineConf: *machine.Config,
-		appName:            appName,
-		imageOrPath:        imageOrPath,
-		region:             machine.Region,
-		updating:           true,
+	machineConf, err := tracing.WorkflowStepWithCode(ctx, "prepare_image", tracing.WorkflowErrorMachineConfiguration, func(ctx context.Context) (*fly.MachineConfig, error) {
+		return determineMachineConfig(ctx, &determineMachineConfigInput{
+			initialMachineConf: *machine.Config,
+			appName:            appName,
+			imageOrPath:        imageOrPath,
+			region:             machine.Region,
+			updating:           true,
+		})
 	})
 	if err != nil {
 		return err
@@ -141,14 +149,16 @@ func runUpdate(ctx context.Context) (err error) {
 
 	if mp := flag.GetString(ctx, "mount-point"); mp != "" {
 		if len(machineConf.Mounts) != 1 {
-			return fmt.Errorf("Machine doesn't have a volume attached")
+			return tracing.WithWorkflowErrorCode(fmt.Errorf("Machine doesn't have a volume attached"), tracing.WorkflowErrorMachineVolumeMissing)
 		}
 		machineConf.Mounts[0].Path = mp
 	}
 
 	// Prompt user to confirm changes
 	if !autoConfirm {
-		confirmed, err := mach.ConfirmConfigChanges(ctx, machine, *machineConf, "")
+		confirmed, err := tracing.WorkflowStepWithCode(ctx, "confirm_update", tracing.WorkflowErrorPrompt, func(ctx context.Context) (bool, error) {
+			return mach.ConfirmConfigChanges(ctx, machine, *machineConf, "")
+		})
 		if err != nil {
 			return err
 		}
@@ -159,7 +169,7 @@ func runUpdate(ctx context.Context) (err error) {
 		}
 	}
 
-	minvers, err := appsecrets.GetMinvers(appName)
+	minvers, err := tracing.WorkflowStepWithCode(ctx, "lookup_secrets", tracing.WorkflowErrorConfigurationRead, func(context.Context) (*uint64, error) { return appsecrets.GetMinvers(appName) })
 	if err != nil {
 		return err
 	}
