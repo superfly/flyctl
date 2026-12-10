@@ -495,6 +495,16 @@ func runBuildKitBuild(ctx context.Context, docker *dockerclient.Client, opts Ima
 		return "", err
 	}
 
+	// BuildKit's session and status streams can outlive the build context.
+	// Closing the client also cancels any pending gRPC connection attempt.
+	closeClient := func() { _ = bc.Close() }
+	stop := context.AfterFunc(ctx, closeClient)
+	defer func() {
+		if stop() {
+			closeClient()
+		}
+	}()
+
 	// Build the image.
 	statusCh := make(chan *client.SolveStatus)
 	eg, ctx := errgroup.WithContext(ctx)
