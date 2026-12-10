@@ -845,8 +845,10 @@ func checkBillingStatusWithConfirm(ctx context.Context, org *uiex.Organization, 
 
 		return paymentError
 
-	case uiex.BillingStatusCurrent:
-		// Billing is current; continue silently.
+	case uiex.BillingStatusCreditsExhausted, uiex.BillingStatusPrepaidCreditsExhausted:
+		fmt.Fprintf(io.ErrOut, "Warning: organization %s is out of credit, so new Machines can't start. Review billing at %s.\n", org.Slug, billingURL)
+
+	case uiex.BillingStatusCurrent, uiex.BillingStatusSuspended, uiex.BillingStatusBillingSuspended, uiex.BillingStatusSpendLimitReached:
 
 	default:
 		// Unknown billing status - log but don't block
