@@ -62,8 +62,14 @@ func TestHandoffAccessTokenPreservesCredentialOrigin(t *testing.T) {
 
 	t.Run("internal parent handoff is propagated", func(t *testing.T) {
 		dir := t.TempDir()
-		tokenPath := filepath.Join(dir, "handoff")
-		require.NoError(t, os.WriteFile(tokenPath, []byte("parent-token"), 0o600))
+		tokenFile, err := os.CreateTemp("", config.InternalAccessTokenFilePrefix+"*")
+		require.NoError(t, err)
+		tokenPath := tokenFile.Name()
+		t.Cleanup(func() { _ = os.Remove(tokenPath) })
+		require.NoError(t, tokenFile.Chmod(0o600))
+		_, err = tokenFile.WriteString("parent-token")
+		require.NoError(t, err)
+		require.NoError(t, tokenFile.Close())
 		t.Setenv(config.InternalAccessTokenFileEnvKey, tokenPath)
 
 		ctx := accessTokenContext(t, "", "saved-token")

@@ -533,7 +533,7 @@ func commandWithAccessToken(name string, args []string, token string) (*exec.Cmd
 		return cmd, func() {}, nil
 	}
 
-	tokenFile, err := os.CreateTemp("", "flyctl-access-token-*")
+	tokenFile, err := os.CreateTemp("", config.InternalAccessTokenFilePrefix+"*")
 	if err != nil {
 		return nil, nil, err
 	}

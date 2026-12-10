@@ -3,8 +3,12 @@ package config
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -26,6 +30,7 @@ const (
 	syntheticsBaseURLEnvKey       = "FLY_SYNTHETICS_BASE_URL"
 	AccessTokenEnvKey             = "FLY_ACCESS_TOKEN"
 	InternalAccessTokenFileEnvKey = "FLYCTL_INTERNAL_ACCESS_TOKEN_FILE"
+	InternalAccessTokenFilePrefix = "flyctl-access-token-"
 	AccessTokenFileKey            = "access_token"
 	MetricsTokenEnvKey            = "FLY_METRICS_TOKEN"
 	MetricsTokenFileKey           = "metrics_token"
@@ -167,17 +172,47 @@ func (cfg *Config) applyAccessTokenFile() error {
 		return nil
 	}
 
+	if err := validateInternalAccessTokenFile(path); err != nil {
+		return err
+	}
+
 	token, err := os.ReadFile(path)
-	removeErr := os.Remove(path)
 	if err != nil {
 		return err
 	}
-	if removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
-		return removeErr
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
 	}
 
 	cfg.Tokens = tokens.Parse(string(token))
 	cfg.accessTokenFromFile = true
+
+	return nil
+}
+
+func validateInternalAccessTokenFile(path string) error {
+	tempDir, err := filepath.Abs(os.TempDir())
+	if err != nil {
+		return err
+	}
+	path, err = filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	if filepath.Dir(path) != tempDir || !strings.HasPrefix(filepath.Base(path), InternalAccessTokenFilePrefix) {
+		return fmt.Errorf("invalid internal access-token handoff path %q", path)
+	}
+
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("internal access-token handoff %q is not a regular file", path)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		return fmt.Errorf("internal access-token handoff %q has permissions %04o, want 0600", path, info.Mode().Perm())
+	}
 
 	return nil
 }

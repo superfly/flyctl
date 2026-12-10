@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/spf13/pflag"
@@ -167,8 +168,7 @@ func TestAccessTokenFileOverridesEnvironmentAndIsConsumed(t *testing.T) {
 	require.NoError(t, os.WriteFile(configPath, []byte("access_token: saved-token\n"), 0o600))
 	t.Setenv(AccessTokenEnvKey, "environment-token")
 
-	tokenPath := filepath.Join(dir, "handoff")
-	require.NoError(t, os.WriteFile(tokenPath, []byte("handoff-token"), 0o600))
+	tokenPath := writeInternalAccessTokenFile(t, "handoff-token")
 	t.Setenv(InternalAccessTokenFileEnvKey, tokenPath)
 
 	ctx := flagctx.NewContext(context.Background(), pflag.NewFlagSet("test", pflag.ContinueOnError))
@@ -184,8 +184,7 @@ func TestAccessTokenFileOverridesEnvironmentAndIsConsumed(t *testing.T) {
 
 func TestAccessTokenFlagOverridesTokenFile(t *testing.T) {
 	dir := t.TempDir()
-	tokenPath := filepath.Join(dir, "handoff")
-	require.NoError(t, os.WriteFile(tokenPath, []byte("handoff-token"), 0o600))
+	tokenPath := writeInternalAccessTokenFile(t, "handoff-token")
 	t.Setenv(InternalAccessTokenFileEnvKey, tokenPath)
 
 	flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
@@ -198,13 +197,61 @@ func TestAccessTokenFlagOverridesTokenFile(t *testing.T) {
 }
 
 func TestMissingAccessTokenFileFailsAfterClearingHandoff(t *testing.T) {
-	t.Setenv(InternalAccessTokenFileEnvKey, filepath.Join(t.TempDir(), "missing"))
+	t.Setenv(InternalAccessTokenFileEnvKey, filepath.Join(os.TempDir(), InternalAccessTokenFilePrefix+"missing"))
 	ctx := flagctx.NewContext(context.Background(), pflag.NewFlagSet("test", pflag.ContinueOnError))
 
 	_, err := Load(ctx, filepath.Join(t.TempDir(), FileName))
 	require.Error(t, err)
 	_, ok := os.LookupEnv(InternalAccessTokenFileEnvKey)
 	assert.False(t, ok)
+}
+
+func TestAccessTokenFileRejectsUnexpectedPathWithoutDeletingIt(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "untrusted")
+	require.NoError(t, os.WriteFile(path, []byte("not-a-token"), 0o600))
+	t.Setenv(InternalAccessTokenFileEnvKey, path)
+	ctx := flagctx.NewContext(context.Background(), pflag.NewFlagSet("test", pflag.ContinueOnError))
+
+	_, err := Load(ctx, filepath.Join(t.TempDir(), FileName))
+	require.Error(t, err)
+	contents, readErr := os.ReadFile(path)
+	require.NoError(t, readErr)
+	assert.Equal(t, "not-a-token", string(contents))
+}
+
+func TestAccessTokenFileRejectsWrongPermissionsWithoutDeletingIt(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows permissions do not use Unix mode bits")
+	}
+
+	file, err := os.CreateTemp("", InternalAccessTokenFilePrefix+"*")
+	require.NoError(t, err)
+	path := file.Name()
+	t.Cleanup(func() { _ = os.Remove(path) })
+	require.NoError(t, file.Chmod(0o644))
+	require.NoError(t, file.Close())
+	t.Setenv(InternalAccessTokenFileEnvKey, path)
+	ctx := flagctx.NewContext(context.Background(), pflag.NewFlagSet("test", pflag.ContinueOnError))
+
+	_, err = Load(ctx, filepath.Join(t.TempDir(), FileName))
+	require.Error(t, err)
+	_, statErr := os.Stat(path)
+	require.NoError(t, statErr)
+}
+
+func writeInternalAccessTokenFile(t *testing.T, token string) string {
+	t.Helper()
+
+	file, err := os.CreateTemp("", InternalAccessTokenFilePrefix+"*")
+	require.NoError(t, err)
+	path := file.Name()
+	t.Cleanup(func() { _ = os.Remove(path) })
+	require.NoError(t, file.Chmod(0o600))
+	_, err = file.WriteString(token)
+	require.NoError(t, err)
+	require.NoError(t, file.Close())
+
+	return path
 }
 
 // Helper functions
