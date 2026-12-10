@@ -179,6 +179,7 @@ func TestSummarySelectionPreservesCancellation(t *testing.T) {
 					if where == "target lookup" {
 						return nil, nil
 					}
+
 					return []*fly.Machine{{ID: "target", InstanceID: "current", State: "started", IncompleteConfig: &fly.MachineConfig{}}}, nil
 				},
 				GetFunc: func(context.Context, string, string) (*fly.Machine, error) { return nil, context.Canceled },
