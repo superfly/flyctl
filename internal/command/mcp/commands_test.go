@@ -21,8 +21,10 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
+	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/logger"
 	"github.com/superfly/flyctl/internal/mock"
@@ -88,6 +90,25 @@ func entryArgs(t *testing.T, path, server string) []string {
 	require.Contains(t, parsed.McpServers, server)
 
 	return parsed.McpServers[server].Args
+}
+
+// configServerNames returns the server names under key in the config at path.
+func configServerNames(t *testing.T, path, key string) []string {
+	t.Helper()
+
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+
+	var parsed map[string]map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(data, &parsed))
+
+	var names []string
+	for name := range parsed[key] {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+
+	return names
 }
 
 func argAfter(args []string, name string) string {
@@ -334,4 +355,157 @@ func TestSelectServerAndConfigNonInteractiveHintWorks(t *testing.T) {
 			require.Equal(t, zedPath(t), paths[0].Path)
 		})
 	}
+}
+
+// claudePath is where ListConfigPaths looks for Claude's configuration.
+func claudePath(t *testing.T) string {
+	t.Helper()
+
+	home, err := os.UserHomeDir()
+	require.NoError(t, err)
+
+	switch runtime.GOOS {
+	case "darwin":
+		return filepath.Join(home, "Library", "Application Support", "Claude", "claude_desktop_config.json")
+	case "windows":
+		return filepath.Join(home, "AppData", "Roaming", "Claude", "claude_desktop_config.json")
+	default:
+		return filepath.Join(home, ".config", "Claude", "claude_desktop_config.json")
+	}
+}
+
+func destroyCalls(calls [][]string) [][]string {
+	var out [][]string
+	for _, c := range calls {
+		if len(c) >= 2 && c[0] == "apps" && c[1] == "destroy" {
+			out = append(out, c)
+		}
+	}
+
+	return out
+}
+
+func withFlaps(ctx context.Context, gone map[string]bool) context.Context {
+	return flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{GetAppFunc: func(_ context.Context, name string) (*flaps.App, error) {
+		if gone[name] {
+			return nil, fmt.Errorf("app %s not found", name)
+		}
+
+		return &flaps.App{Name: name}, nil
+	}})
+}
+
+// recordDestroyFlyctl records flyctl calls and marks destroyed apps gone.
+func recordDestroyFlyctl(t *testing.T) (calls *[][]string, gone map[string]bool) {
+	t.Helper()
+	gone = map[string]bool{}
+	calls = recordFlyctl(t)
+	original := flyctl
+	flyctl = func(args ...string) error {
+		*calls = append(*calls, args)
+		if len(args) >= 3 && args[0] == "apps" && args[1] == "destroy" {
+			gone[args[2]] = true
+		}
+		return nil
+	}
+	t.Cleanup(func() { flyctl = original })
+	return calls, gone
+}
+
+func TestDestroyAmbiguousServerErrorsBeforeDestroy(t *testing.T) {
+	calls, gone := recordDestroyFlyctl(t)
+	ctx := testCommand(t, NewDestroy(), "--yes", "--server", "shared")
+	ios, _, _, _ := iostreams.Test()
+	ctx = iostreams.NewContext(ctx, ios)
+	writeServers(t, claudePath(t), "mcpServers", map[string][]string{"shared": {"mcp", "proxy", "--url", "https://app-one.fly.dev"}})
+	writeServers(t, windsurfPath(t), "mcpServers", map[string][]string{"shared": {"mcp", "proxy", "--url", "https://app-two.fly.dev"}})
+	ctx = withFlaps(ctx, gone)
+
+	err := runDestroy(ctx)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "app-one")
+	require.Contains(t, err.Error(), "app-two")
+	require.Empty(t, destroyCalls(*calls), "must error before any destroy call: %v", *calls)
+	require.Empty(t, *calls)
+}
+
+func TestDestroyResolvesOnlyContainingConfig(t *testing.T) {
+	calls, gone := recordDestroyFlyctl(t)
+	ctx := testCommand(t, NewDestroy(), "--yes", "--server", "only-zed")
+	ios, _, _, _ := iostreams.Test()
+	ctx = iostreams.NewContext(ctx, ios)
+	// Claude file exists but has no such server; only Zed contains it.
+	writeServers(t, claudePath(t), "mcpServers", map[string][]string{"other": {"mcp", "proxy", "--url", "https://other-app.fly.dev"}})
+	writeServers(t, zedPath(t), "context_servers", map[string][]string{"only-zed": {"mcp", "proxy", "--url", "https://zed-app.fly.dev"}})
+	ctx = withFlaps(ctx, gone)
+
+	require.NoError(t, runDestroy(ctx))
+	d := destroyCalls(*calls)
+	require.Len(t, d, 1)
+	require.Equal(t, "zed-app", d[0][2])
+	// Post-destroy removal is in-process on the real files: entry gone from
+	// the resolved (Zed) file only, other file untouched, and no
+	// `fly mcp remove` subprocess (which would re-prompt with >=2 configs).
+	require.Equal(t, []string{"other"}, configServerNames(t, claudePath(t), "mcpServers"))
+	require.Empty(t, configServerNames(t, zedPath(t), "context_servers"))
+	for _, c := range *calls {
+		if len(c) >= 2 {
+			require.NotEqual(t, []string{"mcp", "remove"}, c[:2])
+		}
+	}
+}
+
+// TestDestroyRemovesOnlyFromResolvedFileWithMultipleServerConfigs is the
+// B1 regression test: >=2 server-bearing configs, non-interactive ctx.
+// The old shell-out `fly mcp remove --config <path>` re-expanded to all
+// clients and failed here after destroy; in-process removeConfig must
+// remove the entry from the single resolving file and leave the other
+// file byte-identical.
+func TestDestroyRemovesOnlyFromResolvedFileWithMultipleServerConfigs(t *testing.T) {
+	calls, gone := recordDestroyFlyctl(t)
+	ctx := testCommand(t, NewDestroy(), "--yes", "--server", "only-zed")
+	ios, _, _, _ := iostreams.Test()
+	ctx = iostreams.NewContext(ctx, ios)
+	// Two server-bearing configs; only Zed contains the named server.
+	writeServers(t, claudePath(t), "mcpServers", map[string][]string{"claude-srv": {"mcp", "proxy", "--url", "https://claude-app.fly.dev"}})
+	writeServers(t, zedPath(t), "context_servers", map[string][]string{"only-zed": {"mcp", "proxy", "--url", "https://zed-app.fly.dev"}, "zed-other": {"mcp", "proxy", "--url", "https://zed-other.fly.dev"}})
+	claudeBefore, err := os.ReadFile(claudePath(t))
+	require.NoError(t, err)
+	ctx = withFlaps(ctx, gone)
+
+	require.NoError(t, runDestroy(ctx))
+
+	d := destroyCalls(*calls)
+	require.Len(t, d, 1)
+	require.Equal(t, "zed-app", d[0][2])
+	// Real remove path: entry removed from Zed file only (sibling kept),
+	// Claude file untouched byte-for-byte, no remove subprocess, no prompt
+	// (non-interactive ctx would have errored on any re-selection).
+	require.Equal(t, []string{"zed-other"}, configServerNames(t, zedPath(t), "context_servers"))
+	claudeAfter, err := os.ReadFile(claudePath(t))
+	require.NoError(t, err)
+	require.Equal(t, claudeBefore, claudeAfter)
+	for _, c := range *calls {
+		if len(c) >= 2 {
+			require.NotEqual(t, []string{"mcp", "remove"}, c[:2])
+		}
+	}
+}
+
+func TestDestroySameAppInTwoFilesIsNotAmbiguous(t *testing.T) {
+	calls, gone := recordDestroyFlyctl(t)
+	ctx := testCommand(t, NewDestroy(), "--yes", "--server", "shared")
+	ios, _, _, _ := iostreams.Test()
+	ctx = iostreams.NewContext(ctx, ios)
+	writeServers(t, claudePath(t), "mcpServers", map[string][]string{"shared": {"mcp", "proxy", "--url", "https://same-app.fly.dev"}})
+	writeServers(t, windsurfPath(t), "mcpServers", map[string][]string{"shared": {"mcp", "proxy", "--url", "https://same-app.fly.dev"}})
+	ctx = withFlaps(ctx, gone)
+
+	require.NoError(t, runDestroy(ctx))
+	d := destroyCalls(*calls)
+	require.Len(t, d, 1)
+	require.Equal(t, "same-app", d[0][2])
+	// Entry removed in-process from the first containing file only.
+	require.Empty(t, configServerNames(t, claudePath(t), "mcpServers"))
+	require.Equal(t, []string{"shared"}, configServerNames(t, windsurfPath(t), "mcpServers"))
 }
