@@ -45,6 +45,9 @@ func createAtomicTemp(dir, base string) (*os.File, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := descriptor.SetOwner(user.User.Sid, false); err != nil {
+		return nil, err
+	}
 	if err := descriptor.SetDACL(acl, true, false); err != nil {
 		return nil, err
 	}
