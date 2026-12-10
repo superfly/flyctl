@@ -206,6 +206,8 @@ func redactListedURL(rawURL string) string {
 	}
 	parsed.RawQuery = safeQuery.Encode()
 	parsed.Fragment = ""
+	parsed.Path = ""
+	parsed.RawPath = ""
 
 	return parsed.String()
 }

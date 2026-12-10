@@ -70,7 +70,7 @@ func TestRedactListedServerKeepsOnlyConnectionMetadata(t *testing.T) {
 		"args":        []any{"--bearer-token", "stored-token"},
 		"type":        "http",
 		"transport":   "streamable-http",
-		"url":         "https://url-user-secret:url-password-secret@example.test?apiKey=query-secret&auth=auth-secret&key=key-secret&sig=signature-secret&region=iad#fragment-secret",
+		"url":         "https://url-user-secret:url-password-secret@example.test/mcp/path-secret?apiKey=query-secret&auth=auth-secret&key=key-secret&sig=signature-secret&region=iad#fragment-secret",
 		"accessToken": "camel-token",
 		"env":         map[string]any{"API_KEY": "environment-secret"},
 		"headers":     map[string]any{"Authorization": "Bearer header-secret"},
@@ -86,7 +86,7 @@ func TestRedactListedServerKeepsOnlyConnectionMetadata(t *testing.T) {
 	}
 	for _, secret := range []string{
 		"stored-token", "query-secret", "auth-secret", "key-secret", "signature-secret",
-		"fragment-secret", "camel-token", "environment-secret", "header-secret",
+		"fragment-secret", "path-secret", "camel-token", "environment-secret", "header-secret",
 		"url-user-secret", "url-password-secret",
 	} {
 		if strings.Contains(string(encoded), secret) {
@@ -128,6 +128,23 @@ func TestRedactListedURLFailsClosed(t *testing.T) {
 	} {
 		if got := redactListedURL(rawURL); got != "REDACTED" {
 			t.Errorf("unsafe URL %q was exposed as %q", rawURL, got)
+		}
+	}
+}
+
+func TestRedactListedURLRemovesPath(t *testing.T) {
+	for _, rawURL := range []string{
+		"https://example.test/mcp/path-secret?region=iad",
+		"https://example.test/mcp%2Fencoded-path-secret?region=iad",
+	} {
+		got := redactListedURL(rawURL)
+		if strings.Contains(got, "secret") {
+			t.Errorf("URL path from %q was exposed as %q", rawURL, got)
+		}
+		for _, metadata := range []string{"example.test", "region=iad"} {
+			if !strings.Contains(got, metadata) {
+				t.Errorf("URL %q removed %q", got, metadata)
+			}
 		}
 	}
 }
