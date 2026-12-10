@@ -147,7 +147,7 @@ if [[ -n "$group" ]]; then
             ;;
         harness)
             # Offline tests of the testlib harness itself against a fake binary.
-            test_pattern="^Test(Collect|MachinePolling|RegionCodesAtOffset)"
+            test_pattern="^Test(AppCleanup|Collect|MachinePolling|RegionCodesAtOffset)"
             ;;
         *)
             echo "Unknown test group: $group"
