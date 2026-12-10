@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -463,23 +462,8 @@ func runLaunch(ctx context.Context) error {
 			return fmt.Errorf("failed to extract config: %w", err)
 		}
 
-		args := []string{"@modelcontextprotocol/inspector@latest"}
-		args = append(args, server["command"].(string))
-
-		// Convert []interface{} to []string
-		rawArgs, _ := server["args"].([]any)
-		for _, v := range rawArgs {
-			if s, ok := v.(string); ok {
-				args = append(args, s)
-			}
-		}
-
-		inspectorCmd := exec.Command("npx", args...)
-		inspectorCmd.Env = os.Environ()
-		inspectorCmd.Stdout = os.Stdout
-		inspectorCmd.Stderr = os.Stderr
-		inspectorCmd.Stdin = os.Stdin
-		if err := inspectorCmd.Run(); err != nil {
+		proxyInfo := mcpProxyInfoFromEntry(server)
+		if err := runProxyOrInspect(ctx, proxyInfo, true); err != nil {
 			return fmt.Errorf("failed to run MCP inspector: %w", err)
 		}
 		log.Debug("MCP inspector launched")
