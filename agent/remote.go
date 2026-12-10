@@ -38,6 +38,7 @@ func BringUpAgent(ctx context.Context, client wireguard.WebClient, app *fly.AppC
 
 	if !quiet {
 		io.StartProgressIndicatorMsg("Connecting to tunnel")
+		defer io.StopProgressIndicator()
 	}
 	if err := agentclient.WaitForTunnel(ctx, tunnelOrg(dialer.State(), slug), network); err != nil {
 		captureError(ctx, err, "agent-remote", slug, name)
@@ -48,9 +49,6 @@ func BringUpAgent(ctx context.Context, client wireguard.WebClient, app *fly.AppC
 		}
 
 		return nil, nil, tracing.WithWorkflowErrorFallback(errors.Wrapf(err, "tunnel unavailable"), code)
-	}
-	if !quiet {
-		io.StopProgressIndicator()
 	}
 
 	return agentclient, dialer, nil
