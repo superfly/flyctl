@@ -112,7 +112,10 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, recreate
 		}
 
 		var validateBuilderErr ValidateBuilderError
-		if !errors.As(err, &validateBuilderErr) {
+		if isAppNotFound(err) {
+			span.AddEvent("builder app disappeared during validation")
+			validateBuilderErr = NoBuilderApp
+		} else if !errors.As(err, &validateBuilderErr) {
 			return nil, nil, err
 		}
 
