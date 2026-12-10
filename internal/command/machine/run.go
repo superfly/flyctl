@@ -392,7 +392,9 @@ func runMachineRun(ctx context.Context) error {
 
 	switch {
 	case interact && appName != "":
-		app, err = flapsutil.ClientFromContext(ctx).GetApp(ctx, appName)
+		app, err = tracing.WorkflowStepWithCode(ctx, "lookup_app", tracing.WorkflowErrorAppLookup, func(ctx context.Context) (*flaps.App, error) {
+			return flapsutil.ClientFromContext(ctx).GetApp(ctx, appName)
+		})
 		if err != nil {
 			return err
 		}
@@ -414,7 +416,9 @@ func runMachineRun(ctx context.Context) error {
 		}
 
 	default:
-		app, err = flapsutil.ClientFromContext(ctx).GetApp(ctx, appName)
+		app, err = tracing.WorkflowStepWithCode(ctx, "lookup_app", tracing.WorkflowErrorAppLookup, func(ctx context.Context) (*flaps.App, error) {
+			return flapsutil.ClientFromContext(ctx).GetApp(ctx, appName)
+		})
 		var notFound *flaps.FlapsError
 		if errors.As(err, &notFound) && notFound.ResponseStatusCode == http.StatusNotFound {
 			app, err = createApp(ctx, fmt.Sprintf("App '%s' does not exist, would you like to create it?", appName), appName)
@@ -440,7 +444,7 @@ func runMachineRun(ctx context.Context) error {
 		},
 	}
 
-	minvers, err := appsecrets.GetMinvers(app.Name)
+	minvers, err := tracing.WorkflowStepWithCode(ctx, "lookup_secrets", tracing.WorkflowErrorConfigurationRead, func(context.Context) (*uint64, error) { return appsecrets.GetMinvers(app.Name) })
 	if err != nil {
 		return err
 	}
@@ -465,7 +469,7 @@ func runMachineRun(ctx context.Context) error {
 		return fmt.Errorf("to update an existing machine, use 'flyctl machine update'")
 	}
 
-	machineConf, err = tracing.WorkflowStep(ctx, "prepare_image", func(ctx context.Context) (*fly.MachineConfig, error) {
+	machineConf, err = tracing.WorkflowStepWithCode(ctx, "prepare_image", tracing.WorkflowErrorMachineConfiguration, func(ctx context.Context) (*fly.MachineConfig, error) {
 		return determineMachineConfig(ctx, &determineMachineConfigInput{
 			initialMachineConf: *machineConf,
 			appName:            app.Name,
@@ -755,7 +759,7 @@ func determineMachineConfig(
 	var err error
 	machineConf.Guest, err = flag.GetMachineGuest(ctx, machineConf.Guest)
 	if err != nil {
-		return nil, err
+		return nil, tracing.WithWorkflowErrorCode(err, tracing.WorkflowErrorMachineConfigurationInvalid)
 	}
 
 	if len(flag.GetStringArray(ctx, "kernel-arg")) != 0 {
@@ -777,17 +781,17 @@ func determineMachineConfig(
 			case "restart":
 				machineConf.Rootfs.Persist = fly.MachinePersistRootfsRestart
 			default:
-				return machineConf, fmt.Errorf("invalid rootfs-persist value, must be one of: never, always, restart")
+				return machineConf, tracing.WithWorkflowErrorCode(fmt.Errorf("invalid rootfs-persist value, must be one of: never, always, restart"), tracing.WorkflowErrorMachineConfigurationInvalid)
 			}
 		}
 
 		if flag.IsSpecified(ctx, "rootfs-size") {
 			sizeGB, err := helpers.ParseSize(flag.GetString(ctx, "rootfs-size"), units.RAMInBytes, units.GiB)
 			if err != nil {
-				return machineConf, fmt.Errorf("invalid rootfs size: %w", err)
+				return machineConf, tracing.WithWorkflowErrorCode(fmt.Errorf("invalid rootfs size: %w", err), tracing.WorkflowErrorMachineConfigurationInvalid)
 			}
 			if sizeGB < 0 {
-				return machineConf, fmt.Errorf("--rootfs-size must not be negative")
+				return machineConf, tracing.WithWorkflowErrorCode(fmt.Errorf("--rootfs-size must not be negative"), tracing.WorkflowErrorMachineConfigurationInvalid)
 			}
 			machineConf.Rootfs.SizeGB = uint64(sizeGB)
 		}
@@ -797,10 +801,10 @@ func determineMachineConfig(
 	if flag.IsSpecified(ctx, "swap-size") {
 		sizeMB, err := helpers.ParseSize(flag.GetString(ctx, "swap-size"), units.RAMInBytes, units.MiB)
 		if err != nil {
-			return machineConf, fmt.Errorf("invalid swap size: %w", err)
+			return machineConf, tracing.WithWorkflowErrorCode(fmt.Errorf("invalid swap size: %w", err), tracing.WorkflowErrorMachineConfigurationInvalid)
 		}
 		if sizeMB <= 0 {
-			return machineConf, fmt.Errorf("--swap-size must be greater than zero")
+			return machineConf, tracing.WithWorkflowErrorCode(fmt.Errorf("--swap-size must be greater than zero"), tracing.WorkflowErrorMachineConfigurationInvalid)
 		}
 		machineConf.Init.SwapSizeMB = new(sizeMB)
 	}
@@ -834,7 +838,7 @@ func determineMachineConfig(
 			default:
 				split, err := shlex.Split(command)
 				if err != nil {
-					return machineConf, errors.Wrap(err, "invalid command")
+					return machineConf, tracing.WithWorkflowErrorCode(errors.Wrap(err, "invalid command"), tracing.WorkflowErrorMachineConfigurationInvalid)
 				}
 				machineConf.Init.Cmd = split
 			}
@@ -878,7 +882,7 @@ func determineMachineConfig(
 	if entrypoint := flag.GetString(ctx, "entrypoint"); entrypoint != "" {
 		splitted, err := shlex.Split(entrypoint)
 		if err != nil {
-			return machineConf, errors.Wrap(err, "invalid entrypoint")
+			return machineConf, tracing.WithWorkflowErrorCode(errors.Wrap(err, "invalid entrypoint"), tracing.WorkflowErrorMachineConfigurationInvalid)
 		}
 		machineConf.Init.Entrypoint = splitted
 	}
@@ -919,7 +923,7 @@ func determineMachineConfig(
 			}
 		}
 	default:
-		return machineConf, errors.New("invalid restart provided")
+		return machineConf, tracing.WithWorkflowErrorCode(errors.New("invalid restart provided"), tracing.WorkflowErrorMachineConfigurationInvalid)
 	}
 
 	machineConf.Mounts, err = command.DetermineMounts(ctx, input.appName, machineConf.Mounts, input.region)

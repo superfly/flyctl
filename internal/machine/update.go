@@ -259,6 +259,11 @@ type InvalidConfigErr struct {
 	guest  *fly.MachineGuest
 }
 
+// WorkflowErrorCode preserves the validation cause without exporting the guest configuration.
+func (e InvalidConfigErr) WorkflowErrorCode() tracing.WorkflowErrorCode {
+	return tracing.WorkflowErrorMachineConfigurationInvalid
+}
+
 func (e InvalidConfigErr) Description() string {
 	switch e.Reason {
 	case invalidCpuKind:
