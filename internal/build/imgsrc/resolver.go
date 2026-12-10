@@ -321,6 +321,7 @@ func (r *Resolver) BuildImage(ctx context.Context, streams *iostreams.IOStreams,
 	}
 
 	span.SetAttributes(attribute.String("strategies", strings.Join(strategiesString, ",")))
+
 	return r.buildImageWithStrategies(ctx, streams, opts, strategies, materializer)
 }
 

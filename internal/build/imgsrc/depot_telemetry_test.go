@@ -372,6 +372,22 @@ func TestDepotTLSHandshakeEOFLimit(t *testing.T) {
 	require.NoError(t, ctx.Err())
 }
 
+func TestDepotTLSHandshakeEOFLimitRequiresConsecutiveFailures(t *testing.T) {
+	handshakeEOF := status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: EOF"`)
+	other := status.Error(codes.Unavailable, "worker still starting")
+	var attempts int
+	_, _, err := connectDepotSDKWithRetry(t.Context(), func(context.Context) (*client.Client, error) {
+		attempts++
+		if attempts == depotTLSHandshakeEOFLimit {
+			return nil, other
+		}
+
+		return nil, handshakeEOF
+	}, &uiex.BuilderMeta{}, 0)
+	require.ErrorIs(t, err, handshakeEOF)
+	require.Equal(t, 2*depotTLSHandshakeEOFLimit, attempts)
+}
+
 func TestDepotTLSHandshakeEOF(t *testing.T) {
 	handshakeEOF := status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: EOF"`)
 	for _, tc := range []struct {
