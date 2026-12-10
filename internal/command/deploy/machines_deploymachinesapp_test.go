@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/miekg/dns"
+	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go"
@@ -49,6 +51,296 @@ func TestUpdateExistingMachinesWRecovery(t *testing.T) {
 		},
 	})
 	assert.Error(t, err, "failed to find machine test-machine-id")
+}
+
+type disappearingBlueMachineClient struct {
+	*mockFlapsClient
+	missingIDs    map[string]bool
+	removeMissing bool
+	leaseErrors   map[string]error
+	mu            sync.Mutex
+	leaseHits     map[string]int
+	cordons       []string
+	stops         []string
+	tags          []string
+}
+
+func (c *disappearingBlueMachineClient) AcquireLease(ctx context.Context, appName, machineID string, ttl *int) (*fly.MachineLease, error) {
+	c.mu.Lock()
+	c.leaseHits[machineID]++
+	firstMissingLease := c.missingIDs[machineID] && c.leaseHits[machineID] == 1
+	c.mu.Unlock()
+
+	if err := c.leaseErrors[machineID]; err != nil {
+		return nil, err
+	}
+
+	if firstMissingLease && c.removeMissing {
+		c.mockFlapsClient.mu.Lock()
+		c.machines = lo.Reject(c.machines, func(m *fly.Machine, _ int) bool { return m.ID == machineID })
+		c.mockFlapsClient.mu.Unlock()
+	}
+
+	if firstMissingLease {
+		return nil, &flaps.FlapsError{
+			OriginalError:      errors.New("machine not found"),
+			ResponseStatusCode: http.StatusNotFound,
+			ResponseBody:       []byte("machine not found"),
+		}
+	}
+
+	return c.mockFlapsClient.AcquireLease(ctx, appName, machineID, ttl)
+}
+
+func (c *disappearingBlueMachineClient) Cordon(ctx context.Context, appName, machineID, nonce string) error {
+	c.mu.Lock()
+	c.cordons = append(c.cordons, machineID)
+	c.mu.Unlock()
+
+	return c.mockFlapsClient.Cordon(ctx, appName, machineID, nonce)
+}
+
+func (c *disappearingBlueMachineClient) Stop(ctx context.Context, appName string, in fly.StopMachineInput, nonce string) error {
+	c.mu.Lock()
+	c.stops = append(c.stops, in.ID)
+	c.mu.Unlock()
+
+	return c.mockFlapsClient.Stop(ctx, appName, in, nonce)
+}
+
+func (c *disappearingBlueMachineClient) SetMetadata(ctx context.Context, appName, machineID, key, value string) error {
+	c.mu.Lock()
+	c.tags = append(c.tags, machineID)
+	c.mu.Unlock()
+
+	return c.mockFlapsClient.SetMetadata(ctx, appName, machineID, key, value)
+}
+
+func TestBlueGreenDeployRecoversWhenLeaseTargetWasDeleted(t *testing.T) {
+	for _, scenario := range []struct {
+		name         string
+		oldCount     int
+		missing      map[string]bool
+		marked       map[string]bool
+		oldUntagged  string
+		differentOld string
+		cordoned     string
+		wantErr      error
+		wantLaunches int
+		wantLive     []string
+	}{
+		{name: "one of two", oldCount: 2, missing: map[string]bool{"blue-2": true}, wantLaunches: 2, wantLive: []string{"blue-1"}},
+		{name: "all targets", oldCount: 2, missing: map[string]bool{"blue-1": true, "blue-2": true}, wantLaunches: 2},
+		{name: "sole target", oldCount: 1, missing: map[string]bool{"blue-1": true}, wantLaunches: 1},
+		{name: "last marked old target", oldCount: 2, missing: map[string]bool{"blue-2": true}, marked: map[string]bool{"blue-2": true}, wantLaunches: 1, wantLive: []string{"blue-1"}},
+		{name: "resumed cleanup and missing old target", oldCount: 3, missing: map[string]bool{"blue-3": true}, marked: map[string]bool{"blue-2": true, "blue-3": true}, wantLaunches: 1, wantLive: []string{"blue-2", "blue-1"}},
+		{name: "marked sole target still needed", oldCount: 1, missing: map[string]bool{"blue-1": true}, marked: map[string]bool{"blue-1": true}, wantLaunches: 1},
+		{name: "vanished unmarked old target", oldCount: 3, missing: map[string]bool{"blue-3": true}, marked: map[string]bool{"blue-2": true}, oldUntagged: "blue-3", wantErr: ErrMultipleImageVersions},
+		{name: "all old targets vanished with partial mark", oldCount: 3, missing: map[string]bool{"blue-2": true, "blue-3": true}, marked: map[string]bool{"blue-2": true}, oldUntagged: "blue-3", wantErr: ErrMultipleImageVersions},
+		{name: "marked old vanished with cordoned survivor", oldCount: 2, missing: map[string]bool{"blue-2": true}, marked: map[string]bool{"blue-2": true}, cordoned: "blue-1", wantErr: ErrMultipleImageVersions},
+		{name: "distinct last survivor vanished", oldCount: 2, missing: map[string]bool{"blue-1": true}, marked: map[string]bool{"blue-2": true}, wantErr: ErrMultipleImageVersions},
+		{name: "vanished marked targets ran different images", oldCount: 3, missing: map[string]bool{"blue-2": true, "blue-3": true}, marked: map[string]bool{"blue-2": true, "blue-3": true}, differentOld: "blue-3", wantErr: ErrMultipleImageVersions},
+	} {
+		t.Run(scenario.name, func(t *testing.T) {
+			var machines []*fly.Machine
+			for i := 1; i <= scenario.oldCount; i++ {
+				id := fmt.Sprintf("blue-%d", i)
+				m := &fly.Machine{
+					ID: id, HostStatus: fly.HostStatusOk, Cordoned: scenario.cordoned == id,
+					ImageRef: fly.MachineImageRef{Repository: "test-app", Tag: "current"},
+					Config:   &fly.MachineConfig{Metadata: map[string]string{fly.MachineConfigMetadataKeyFlyProcessGroup: "app"}},
+				}
+				if scenario.marked[id] || scenario.oldUntagged == id {
+					m.ImageRef.Tag = "old"
+				}
+				if scenario.differentOld == id {
+					m.ImageRef.Tag = "other-old"
+				}
+				if scenario.marked[id] {
+					m.Config.Metadata[fly.MachineConfigMetadataKeyFlyctlBGTag] = safeToDestroyValue
+				}
+				machines = append(machines, m)
+			}
+			client := &disappearingBlueMachineClient{
+				mockFlapsClient: &mockFlapsClient{machines: machines},
+				missingIDs:      scenario.missing,
+				removeMissing:   true,
+				leaseHits:       map[string]int{},
+			}
+			client.GetFunc = func(ctx context.Context, app, id string) (*fly.Machine, error) {
+				for _, m := range machines {
+					if id == m.ID {
+						return m, nil
+					}
+				}
+				return &fly.Machine{ID: id, Checks: []*fly.MachineCheckStatus{{Name: "check", Status: fly.Passing}}}, nil
+			}
+			md, entries := blueGreenLeaseDeployment(client, machines)
+			ctx := flapsutil.NewContextWithClient(t.Context(), client)
+			if scenario.name == "one of two" {
+				require.NoError(t, md.updateExistingMachines(ctx, entries))
+			} else {
+				blue, err := md.acquireBlueGreenLeases(ctx, entries)
+				require.NoError(t, err)
+				defer md.machineSet.ReleaseLeases(ctx)
+				bg := BlueGreenStrategy(md, blue)
+				bg.greenMachineBlueprints = entries
+				bg.waitBeforeCordon = 0
+				bg.waitBeforeStop = 0
+				require.ErrorIs(t, bg.Deploy(ctx), scenario.wantErr)
+			}
+
+			require.Len(t, client.launchInputs, scenario.wantLaunches)
+			require.Len(t, client.destroyCalls, len(scenario.wantLive))
+			for i, id := range scenario.wantLive {
+				require.Equal(t, id, client.destroyCalls[i].input.ID)
+				require.Equal(t, fmt.Sprintf("%x-lease", id), client.destroyCalls[i].nonce)
+			}
+			for id := range scenario.missing {
+				require.Equal(t, 1, client.leaseHits[id], "do not reacquire a confirmed-missing Machine")
+			}
+			require.Equal(t, scenario.wantLive, client.cordons)
+			require.Equal(t, scenario.wantLive, client.stops)
+			for _, id := range client.tags {
+				require.NotContains(t, scenario.missing, id)
+			}
+		})
+	}
+}
+
+func blueGreenLeaseDeployment(client flapsutil.FlapsClient, machines []*fly.Machine) (*machineDeployment, machineUpdateEntries) {
+	ios, _, _, _ := iostreams.Test()
+	md := &machineDeployment{
+		app:                &flaps.App{Name: "test-app"},
+		appConfig:          &appconfig.Config{AppName: "test-app"},
+		io:                 ios,
+		colorize:           ios.ColorScheme(),
+		flapsClient:        client,
+		machineSet:         machine.NewMachineSet(client, ios, "test-app", machines, false),
+		leaseTimeout:       time.Minute,
+		leaseDelayBetween:  time.Hour,
+		waitTimeout:        time.Second,
+		maxConcurrent:      2,
+		strategy:           "bluegreen",
+		deployRetryBackoff: func(int) time.Duration { return 0 },
+	}
+	entries := lo.Map(md.machineSet.GetMachines(), func(lm machine.LeasableMachine, _ int) *machineUpdateEntry {
+		return &machineUpdateEntry{
+			leasableMachine: lm,
+			launchInput: &fly.LaunchMachineInput{
+				ID: lm.Machine().ID,
+				Config: &fly.MachineConfig{
+					Metadata: map[string]string{fly.MachineConfigMetadataKeyFlyProcessGroup: "app"},
+					Checks:   map[string]fly.MachineCheck{"check": {}},
+				},
+			},
+		}
+	})
+	return md, entries
+}
+
+func TestAcquireBlueGreenLeasesRetriesWhenMissingTargetIsStillListed(t *testing.T) {
+	for _, retries := range []int{0, 1} {
+		t.Run(fmt.Sprintf("retries=%d", retries), func(t *testing.T) {
+			machines := []*fly.Machine{{ID: "blue-1"}}
+			client := &disappearingBlueMachineClient{
+				mockFlapsClient: &mockFlapsClient{machines: machines},
+				missingIDs:      map[string]bool{"blue-1": true},
+				leaseHits:       map[string]int{},
+			}
+			md, entries := blueGreenLeaseDeployment(client, machines)
+			md.deployRetries = retries
+			blue, err := md.acquireBlueGreenLeases(t.Context(), entries)
+			if retries == 0 {
+				require.Error(t, err)
+				require.True(t, isMissingLeaseTarget(err))
+				require.Empty(t, blue)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, entries, blue)
+			}
+			require.Len(t, md.machineSet.GetMachines(), 1)
+			require.Equal(t, 1+retries, client.leaseHits["blue-1"])
+			require.NoError(t, md.machineSet.ReleaseLeases(t.Context()))
+		})
+	}
+}
+
+func TestAcquireBlueGreenLeasesDoesNotBypassSiblingFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "conflict", err: &flaps.FlapsError{OriginalError: errors.New("lease held by another deploy"), ResponseStatusCode: http.StatusConflict}},
+		{name: "unrelated", err: errors.New("transport failed")},
+		{name: "canceled", err: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			machines := []*fly.Machine{{ID: "missing"}, {ID: "blocked"}, {ID: "leased"}}
+			client := &disappearingBlueMachineClient{
+				mockFlapsClient: &mockFlapsClient{machines: machines},
+				missingIDs:      map[string]bool{"missing": true},
+				removeMissing:   true,
+				leaseErrors:     map[string]error{"blocked": tc.err},
+				leaseHits:       map[string]int{},
+			}
+			md, entries := blueGreenLeaseDeployment(client, machines)
+			md.deployRetries = 3
+			_, err := md.acquireBlueGreenLeases(t.Context(), entries)
+			require.ErrorIs(t, err, tc.err)
+			require.Len(t, md.machineSet.GetMachines(), 3)
+			require.Empty(t, client.leases)
+			require.Equal(t, 1, client.leaseHits["blocked"])
+		})
+	}
+}
+
+func TestAcquireBlueGreenLeasesOnlyRemovesExactMisses(t *testing.T) {
+	planned := []*fly.Machine{{ID: "missing"}, {ID: "omitted"}}
+	client := &disappearingBlueMachineClient{
+		mockFlapsClient: &mockFlapsClient{},
+		missingIDs:      map[string]bool{"missing": true},
+		leaseHits:       map[string]int{},
+	}
+	md, entries := blueGreenLeaseDeployment(client, planned)
+	blue, err := md.acquireBlueGreenLeases(t.Context(), entries)
+	require.NoError(t, err)
+	require.Equal(t, entries[1:], blue)
+	require.True(t, blue[0].leasableMachine.HasLease())
+	require.Equal(t, 2, client.leaseHits["omitted"])
+	require.NoError(t, md.machineSet.ReleaseLeases(t.Context()))
+	require.Empty(t, client.leases)
+}
+
+func TestAcquireBlueGreenLeasesDoesNotRetryListedTargetForFree(t *testing.T) {
+	planned := []*fly.Machine{{ID: "absent"}, {ID: "listed"}}
+	client := &disappearingBlueMachineClient{
+		mockFlapsClient: &mockFlapsClient{machines: planned[1:]},
+		missingIDs:      map[string]bool{"absent": true, "listed": true},
+		leaseHits:       map[string]int{},
+	}
+	md, entries := blueGreenLeaseDeployment(client, planned)
+	_, err := md.acquireBlueGreenLeases(t.Context(), entries)
+	require.True(t, isMissingLeaseTarget(err))
+	require.Equal(t, map[string]int{"absent": 1, "listed": 1}, client.leaseHits)
+}
+
+func TestAcquireBlueGreenLeasesRejectsChangedPlan(t *testing.T) {
+	managedConfig := &fly.MachineConfig{Metadata: map[string]string{
+		fly.MachineConfigMetadataKeyFlyPlatformVersion: fly.MachineFlyPlatformVersion2,
+		fly.MachineConfigMetadataKeyFlyProcessGroup:    "app",
+	}}
+	planned := []*fly.Machine{{ID: "absent", Config: managedConfig}}
+	client := &disappearingBlueMachineClient{
+		mockFlapsClient: &mockFlapsClient{machines: []*fly.Machine{{ID: "replacement", Config: managedConfig}}},
+		missingIDs:      map[string]bool{"absent": true},
+		leaseHits:       map[string]int{},
+	}
+	md, entries := blueGreenLeaseDeployment(client, planned)
+	ctx := flapsutil.NewContextWithClient(t.Context(), client)
+	require.ErrorContains(t, md.updateExistingMachines(ctx, entries), "found unplanned Machine replacement")
+	require.Empty(t, client.launchInputs)
+	require.Empty(t, client.destroyCalls)
 }
 
 // TestUpdateMachineInPlaceRetriesTransientFailures guards the retry loop
