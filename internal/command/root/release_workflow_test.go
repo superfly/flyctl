@@ -51,7 +51,7 @@ func TestReleaseWorkflowOnlyExecutesTrustedCommits(t *testing.T) {
 	require.Equal(t, map[string]string{"contents": "read"}, workflow.Permissions)
 
 	meta := workflow.Jobs["meta"]
-	require.Equal(t, `(github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository) || github.event_name == 'workflow_dispatch'`, strings.Join(strings.Fields(meta.If), " "))
+	require.Equal(t, `(github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master')`, strings.Join(strings.Fields(meta.If), " "))
 	requireCheckoutRef(t, "meta", meta, releaseSHA)
 	verifyIndex := requireRun(t, "meta", meta, "git merge-base --is-ancestor \"$RELEASE_SHA\" refs/remotes/origin/master")
 	setupIndex := requireAction(t, "meta", meta, "actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5")
