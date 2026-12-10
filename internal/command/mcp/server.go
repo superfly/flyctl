@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -152,23 +153,26 @@ func runServer(ctx context.Context) error {
 		}
 
 		if flag.GetBool(ctx, "inspector") {
-			var process *os.Process
-
 			// If sse or stream, start flyctl mcp server in the background
 			if stream || sse {
 				args := localServerArgs(flag.GetInt(ctx, "port"), stream)
-				cmd, cleanup, err := commandWithAccessToken(flyctl, args, getAccessToken(ctx))
+				cmd, cleanup, err := commandWithAccessToken(flyctl, args, handoffAccessToken(ctx))
 				if err != nil {
 					return fmt.Errorf("failed to prepare flyctl mcp server credentials: %w", err)
 				}
-				defer cleanup()
 				cmd.Stdout = os.Stdout
 				cmd.Stderr = os.Stderr
 				if err := cmd.Start(); err != nil {
+					cleanup()
 					return fmt.Errorf("failed to start flyctl mcp server in background: %w", err)
 				}
-
-				process = cmd.Process
+				defer func() {
+					if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+						fmt.Fprintf(os.Stderr, "failed to kill background flyctl mcp server: %v\n", err)
+					}
+					_, _ = cmd.Process.Wait()
+					cleanup()
+				}()
 			}
 
 			// Launch MCP inspector
@@ -182,12 +186,6 @@ func runServer(ctx context.Context) error {
 				return fmt.Errorf("failed to launch MCP inspector: %w", err)
 			}
 
-			if process != nil {
-				// Attempt to kill the background process after inspector exits
-				if err := process.Kill(); err != nil {
-					fmt.Fprintf(os.Stderr, "failed to kill background flyctl mcp server: %v\n", err)
-				}
-			}
 		}
 
 		return nil
@@ -198,7 +196,7 @@ func runServer(ctx context.Context) error {
 		"FlyMCP 🚀",
 		buildinfo.Info().Version.String(),
 	)
-	defaultToken := getAccessToken(ctx)
+	serverToken := handoffAccessToken(ctx)
 
 	// Register commands
 	for _, cmd := range COMMANDS {
@@ -326,9 +324,9 @@ func runServer(ctx context.Context) error {
 				fmt.Fprintf(os.Stderr, "Executing flyctl command: %v\n", cmdArgs)
 			}
 
-			// Execute the command with the request token, or the server's
-			// configured token when the request did not provide one.
-			token := commandAccessToken(ctx, defaultToken)
+			// Hand off request and explicit server tokens. Otherwise the child
+			// loads its inherited environment or saved login as usual.
+			token := commandAccessToken(ctx, serverToken)
 			execCmd, cleanup, err := commandWithAccessToken(flyctl, cmdArgs, token)
 			if err != nil {
 				return nil, fmt.Errorf("failed to prepare command credentials: %w", err)
@@ -516,12 +514,12 @@ func localServerArgs(port int, stream bool) []string {
 	return append(args, "--sse")
 }
 
-func commandAccessToken(ctx context.Context, defaultToken string) string {
+func commandAccessToken(ctx context.Context, serverToken string) string {
 	if token, _ := ctx.Value(authTokenKey).(string); token != "" {
 		return token
 	}
 
-	return defaultToken
+	return serverToken
 }
 
 // commandWithAccessToken passes a token through an owner-only temporary file
@@ -530,7 +528,7 @@ func commandAccessToken(ctx context.Context, defaultToken string) string {
 func commandWithAccessToken(name string, args []string, token string) (*exec.Cmd, func(), error) {
 	cmd := exec.Command(name, args...)
 	if token == "" {
-		cmd.Env = withoutEnv(os.Environ(), config.AccessTokenFileEnvKey)
+		cmd.Env = withoutEnv(os.Environ(), config.InternalAccessTokenFileEnvKey)
 
 		return cmd, func() {}, nil
 	}
@@ -561,7 +559,7 @@ func commandWithAccessToken(name string, args []string, token string) (*exec.Cmd
 		return nil, nil, err
 	}
 
-	cmd.Env = append(withoutEnv(os.Environ(), config.AccessTokenFileEnvKey), config.AccessTokenFileEnvKey+"="+path)
+	cmd.Env = append(withoutEnv(os.Environ(), config.InternalAccessTokenFileEnvKey), config.InternalAccessTokenFileEnvKey+"="+path)
 
 	return cmd, cleanup, nil
 }
@@ -579,13 +577,15 @@ func withoutEnv(environ []string, key string) []string {
 	return filtered
 }
 
-func getAccessToken(ctx context.Context) string {
+func handoffAccessToken(ctx context.Context) string {
 	token := flag.GetString(ctx, flagnames.AccessToken)
-
-	if token == "" {
-		cfg := config.FromContext(ctx)
-		token = cfg.Tokens.GraphQL()
+	if token != "" {
+		return token
 	}
 
-	return token
+	if config.AccessTokenFromFile(ctx) {
+		return config.Tokens(ctx).GraphQL()
+	}
+
+	return ""
 }

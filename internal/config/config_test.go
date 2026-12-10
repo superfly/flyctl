@@ -169,14 +169,14 @@ func TestAccessTokenFileOverridesEnvironmentAndIsConsumed(t *testing.T) {
 
 	tokenPath := filepath.Join(dir, "handoff")
 	require.NoError(t, os.WriteFile(tokenPath, []byte("handoff-token"), 0o600))
-	t.Setenv(AccessTokenFileEnvKey, tokenPath)
+	t.Setenv(InternalAccessTokenFileEnvKey, tokenPath)
 
 	ctx := flagctx.NewContext(context.Background(), pflag.NewFlagSet("test", pflag.ContinueOnError))
 	cfg, err := Load(ctx, configPath)
 	require.NoError(t, err)
 	assert.Equal(t, "handoff-token", cfg.Tokens.GraphQL())
 	assert.True(t, cfg.AccessTokenFromFile())
-	_, ok := os.LookupEnv(AccessTokenFileEnvKey)
+	_, ok := os.LookupEnv(InternalAccessTokenFileEnvKey)
 	assert.False(t, ok)
 	_, err = os.Stat(tokenPath)
 	assert.ErrorIs(t, err, os.ErrNotExist)
@@ -186,7 +186,7 @@ func TestAccessTokenFlagOverridesTokenFile(t *testing.T) {
 	dir := t.TempDir()
 	tokenPath := filepath.Join(dir, "handoff")
 	require.NoError(t, os.WriteFile(tokenPath, []byte("handoff-token"), 0o600))
-	t.Setenv(AccessTokenFileEnvKey, tokenPath)
+	t.Setenv(InternalAccessTokenFileEnvKey, tokenPath)
 
 	flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
 	flags.String(flagnames.AccessToken, "", "")
@@ -198,12 +198,12 @@ func TestAccessTokenFlagOverridesTokenFile(t *testing.T) {
 }
 
 func TestMissingAccessTokenFileFailsAfterClearingHandoff(t *testing.T) {
-	t.Setenv(AccessTokenFileEnvKey, filepath.Join(t.TempDir(), "missing"))
+	t.Setenv(InternalAccessTokenFileEnvKey, filepath.Join(t.TempDir(), "missing"))
 	ctx := flagctx.NewContext(context.Background(), pflag.NewFlagSet("test", pflag.ContinueOnError))
 
 	_, err := Load(ctx, filepath.Join(t.TempDir(), FileName))
 	require.Error(t, err)
-	_, ok := os.LookupEnv(AccessTokenFileEnvKey)
+	_, ok := os.LookupEnv(InternalAccessTokenFileEnvKey)
 	assert.False(t, ok)
 }
 

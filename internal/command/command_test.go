@@ -87,7 +87,7 @@ func TestHasExternallySuppliedToken(t *testing.T) {
 		t.Setenv("FLY_API_TOKEN", "")
 		tokenPath := filepath.Join(t.TempDir(), "token")
 		require.NoError(t, os.WriteFile(tokenPath, []byte("tok"), 0o600))
-		t.Setenv(config.AccessTokenFileEnvKey, tokenPath)
+		t.Setenv(config.InternalAccessTokenFileEnvKey, tokenPath)
 		ctx := withAccessTokenFlagContext(context.Background(), "")
 		cfg, err := config.Load(ctx, filepath.Join(t.TempDir(), config.FileName))
 		require.NoError(t, err)
