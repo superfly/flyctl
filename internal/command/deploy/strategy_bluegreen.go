@@ -16,7 +16,6 @@ import (
 	"github.com/avast/retry-go/v4"
 	"github.com/hashicorp/go-multierror"
 	"github.com/oklog/ulid/v2"
-	"github.com/samber/lo"
 	"github.com/sourcegraph/conc/pool"
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/tracing"
@@ -90,8 +89,7 @@ type blueGreen struct {
 	maxConcurrent       int
 	app                 *flaps.App
 
-	greenMachineBlueprints machineUpdateEntries
-	rollbackLog            RollbackLog
+	rollbackLog RollbackLog
 
 	waitBeforeStop   time.Duration
 	waitBeforeCordon time.Duration
@@ -208,14 +206,6 @@ func (bg *blueGreen) initialize() {
 	bg.teardownRetryDelay = 500 * time.Millisecond
 }
 
-func (bg *blueGreen) greenBlueprints() machineUpdateEntries {
-	if bg.greenMachineBlueprints != nil {
-		return bg.greenMachineBlueprints
-	}
-
-	return bg.blueMachines
-}
-
 func (bg *blueGreen) isAborted() bool {
 	select {
 	case <-bg.aborted:
@@ -254,7 +244,7 @@ func (bg *blueGreen) forceStartRepresentatives() map[int]bool {
 	groupWillStart := map[string]bool{}
 	groupFirstStopped := map[string]int{} // process group -> lowest index of a machine that would stay stopped
 
-	for i, mach := range bg.greenBlueprints() {
+	for i, mach := range bg.blueMachines {
 		cfg := mach.launchInput.Config
 		pg := cfg.ProcessGroup()
 
@@ -289,7 +279,7 @@ func (bg *blueGreen) CreateGreenMachines(ctx context.Context) error {
 	// It helps workaround a resource allocation race when multiple machines
 	// are created at the same time.
 	createConcurrency := int(math.Max(1, math.Min(
-		math.Ceil(float64(len(bg.greenBlueprints()))/3),
+		math.Ceil(float64(len(bg.blueMachines))/3),
 		float64(bg.maxConcurrent),
 	)))
 
@@ -303,7 +293,7 @@ func (bg *blueGreen) CreateGreenMachines(ctx context.Context) error {
 		WithErrors().
 		WithFirstError().
 		WithMaxGoroutines(createConcurrency)
-	for i, mach := range bg.greenBlueprints() {
+	for i, mach := range bg.blueMachines {
 		p.Go(func() error {
 			if bg.isAborted() {
 				return ErrAborted
@@ -952,7 +942,7 @@ func (bg *blueGreen) Deploy(ctx context.Context) error {
 	}
 
 	totalMachinesWithChecks := 0
-	for _, entry := range bg.greenBlueprints() {
+	for _, entry := range bg.blueMachines {
 		machineChecks := len(entry.launchInput.Config.Checks)
 
 		// Also count service-level checks
@@ -969,7 +959,7 @@ func (bg *blueGreen) Deploy(ctx context.Context) error {
 		totalMachinesWithChecks++
 	}
 
-	if totalMachinesWithChecks == 0 && len(bg.greenBlueprints()) != 0 {
+	if totalMachinesWithChecks == 0 && len(bg.blueMachines) != 0 {
 		fmt.Fprintf(bg.io.ErrOut, "\n\nYou need to define at least 1 check in order to use blue-green deployments. Refer to https://docs.fly.io/reference/configuration#services-tcp_checks\n")
 
 		return ErrValidationError
@@ -1116,96 +1106,58 @@ func (bg *blueGreen) printBlueInspection() {
 // list response is only a hint; confirm current ownership while leases are held.
 // Missing or changed data leaves the normal preflight in charge.
 func (bg *blueGreen) resumePreviousCleanup(ctx context.Context) error {
-	greenBlueprints := bg.greenBlueprints()
-	liveIDs := lo.SliceToMap(bg.blueMachines, func(entry *machineUpdateEntry) (string, struct{}) {
-		return entry.leasableMachine.Machine().ID, struct{}{}
-	})
-	unverifiedCleanup := func() error {
-		if len(liveIDs) < len(greenBlueprints) {
-			return fmt.Errorf("%w: could not verify the surviving cohort of the previous bluegreen deployment", ErrMultipleImageVersions)
+	var listedOldImage, listedSurvivingImage string
+	var listedOld, listedSurvivors int
+	for _, entry := range bg.blueMachines {
+		m := entry.leasableMachine.Machine()
+		if !hostIsOk(m) || imageRefIsEmpty(m) || m.Config == nil {
+			return nil
 		}
+		image := m.ImageRefWithVersion()
+		if m.Config.Metadata[fly.MachineConfigMetadataKeyFlyctlBGTag] == safeToDestroyValue {
+			if listedOldImage != "" && listedOldImage != image {
+				return nil
+			}
+			listedOldImage = image
+			listedOld++
+		} else {
+			if listedSurvivingImage != "" && listedSurvivingImage != image {
+				return nil
+			}
+			listedSurvivingImage = image
+			listedSurvivors++
+		}
+	}
+	if listedOld == 0 || listedSurvivors == 0 || listedOldImage == listedSurvivingImage {
 		return nil
 	}
-	var listedOldImage, listedSurvivingImage string
-	vanishedUnmarkedImages := map[string]bool{}
-	for _, entry := range greenBlueprints {
-		m := entry.leasableMachine.Machine()
-		_, live := liveIDs[m.ID]
-		marked := m.GetMetadataByKey(fly.MachineConfigMetadataKeyFlyctlBGTag) == safeToDestroyValue
-		if !live && !marked {
-			if !imageRefIsEmpty(m) {
-				vanishedUnmarkedImages[m.ImageRefWithVersion()] = true
-			}
-			continue
+
+	var old, survivors []*machineUpdateEntry
+	var oldImage, survivingImage string
+	oldGroups := map[string]string{}
+	survivingGroups := map[string]bool{}
+	for _, entry := range bg.blueMachines {
+		if !entry.leasableMachine.HasLease() {
+			return nil
+		}
+		m, err := bg.flaps.Get(ctx, bg.app.Name, entry.leasableMachine.Machine().ID)
+		if err != nil || m.ID != entry.leasableMachine.Machine().ID {
+			return nil
 		}
 		if !hostIsOk(m) || imageRefIsEmpty(m) || m.Config == nil {
 			return nil
 		}
 		image := m.ImageRefWithVersion()
-		if marked {
-			if listedOldImage != "" && listedOldImage != image {
-				return unverifiedCleanup()
-			}
-			listedOldImage = image
-		} else {
-			if listedSurvivingImage != "" && listedSurvivingImage != image {
-				return unverifiedCleanup()
-			}
-			listedSurvivingImage = image
-		}
-	}
-	if listedOldImage == "" || listedOldImage == listedSurvivingImage {
-		return nil
-	}
-	if listedSurvivingImage == "" {
-		for image := range vanishedUnmarkedImages {
-			if image != listedOldImage {
-				return unverifiedCleanup()
-			}
-		}
-
-		return nil
-	}
-
-	if vanishedUnmarkedImages[listedOldImage] {
-		return fmt.Errorf("%w: a vanished Machine from the previous blue cohort was not marked safe to destroy", ErrMultipleImageVersions)
-	}
-
-	var old, survivors machineUpdateEntries
-	var oldImage, survivingImage string
-	oldGroups := map[string]string{}
-	survivingGroups := map[string]bool{}
-	for _, entry := range greenBlueprints {
-		m := entry.leasableMachine.Machine()
-		_, live := liveIDs[m.ID]
-		if live {
-			if !entry.leasableMachine.HasLease() {
-				return unverifiedCleanup()
-			}
-			current, err := bg.flaps.Get(ctx, bg.app.Name, m.ID)
-			if err != nil || current.ID != m.ID {
-				return unverifiedCleanup()
-			}
-			m = current
-			if !hostIsOk(m) || imageRefIsEmpty(m) || m.Config == nil {
-				return unverifiedCleanup()
-			}
-		} else if m.GetMetadataByKey(fly.MachineConfigMetadataKeyFlyctlBGTag) != safeToDestroyValue {
-			continue
-		}
-		image := m.ImageRefWithVersion()
 		if m.Config.Metadata[fly.MachineConfigMetadataKeyFlyctlBGTag] == safeToDestroyValue {
 			if oldImage != "" && oldImage != image {
-				return unverifiedCleanup()
+				return nil
 			}
 			oldImage = image
+			old = append(old, entry)
 			oldGroups[m.ID] = m.ProcessGroup()
-			if live {
-				old = append(old, entry)
-			}
 		} else {
 			if survivingImage != "" && survivingImage != image {
-				return unverifiedCleanup()
+				return nil
 			}
 			survivingImage = image
 			if !m.Cordoned {
@@ -1214,31 +1166,23 @@ func (bg *blueGreen) resumePreviousCleanup(ctx context.Context) error {
 			survivors = append(survivors, entry)
 		}
 	}
-	if len(oldGroups) == 0 || len(survivors) == 0 || oldImage == survivingImage {
-		return unverifiedCleanup()
+	if len(old) == 0 || len(survivors) == 0 || oldImage == survivingImage {
+		return nil
 	}
-	for _, group := range oldGroups {
-		if !survivingGroups[group] {
-			return unverifiedCleanup()
+	for _, entry := range old {
+		if !survivingGroups[oldGroups[entry.leasableMachine.Machine().ID]] {
+			return nil
 		}
 	}
 
-	// A vanished, previously marked Machine is already cleaned up. Only
-	// suppress its replacement when the leased surviving cohort confirms it.
-	if len(old) > 0 {
-		bg.blueMachines = old
-		fmt.Fprintln(bg.io.ErrOut, "  Cleaning up Machines marked safe to destroy by the previous deployment")
-		if err := bg.tearDownBlueMachines(ctx); err != nil {
-			return err
-		}
-		if len(bg.hangingBlueMachines) > 0 {
-			return ErrResumeCleanup
-		}
+	bg.blueMachines = old
+	fmt.Fprintln(bg.io.ErrOut, "  Cleaning up Machines marked safe to destroy by the previous deployment")
+	if err := bg.tearDownBlueMachines(ctx); err != nil {
+		return err
 	}
-	bg.greenMachineBlueprints = lo.Reject(greenBlueprints, func(entry *machineUpdateEntry, _ int) bool {
-		_, removed := oldGroups[entry.leasableMachine.Machine().ID]
-		return removed
-	})
+	if len(bg.hangingBlueMachines) > 0 {
+		return ErrResumeCleanup
+	}
 	bg.blueMachines = survivors
 	if bg.isAborted() {
 		return ErrAborted
@@ -1358,12 +1302,6 @@ func formatDestroyCommand(appName string, machineIDs []string) string {
 }
 
 func (bg *blueGreen) DetectMultipleImageVersions(ctx context.Context) error {
-	// A recovered deployment can have blueprints after every blue Machine
-	// has disappeared. There are no live images to compare in that case.
-	if len(bg.blueMachines) == 0 && len(bg.greenBlueprints()) > 0 {
-		return nil
-	}
-
 	imageToMachineIDs := map[string][]string{}
 	var unreachableIDs []string // machines whose image could not be determined
 

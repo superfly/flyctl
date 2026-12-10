@@ -13,7 +13,6 @@ import (
 	"slices"
 	"strconv"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/avast/retry-go/v4"
@@ -703,28 +702,6 @@ func (md *machineDeployment) updateExistingMachines(ctx context.Context, updateE
 		span.End()
 	}()
 
-	if len(updateEntries) == 0 {
-		return nil
-	}
-
-	// Blue-green must retain a vanished Machine as a blueprint for its green
-	// replacement, while excluding it from lease and teardown operations. This
-	// applies even when general deploy retries are disabled.
-	if md.strategy == "bluegreen" {
-		blueMachines, err := md.acquireBlueGreenLeases(ctx, updateEntries)
-		if err != nil {
-			tracing.RecordError(ctx, span, err, "failed to acquire lease")
-
-			return err
-		}
-		defer md.machineSet.ReleaseLeases(ctx) // skipcq: GO-S2307
-		md.machineSet.StartBackgroundLeaseRefresh(ctx, md.leaseTimeout, md.leaseDelayBetween)
-
-		fmt.Fprintf(md.io.Out, "Updating existing machines in '%s' with %s strategy\n", md.colorize.Bold(md.app.Name), md.strategy)
-
-		return md.updateUsingBlueGreenStrategy(ctx, blueMachines, updateEntries)
-	}
-
 	if md.deployRetries > 0 {
 		err := md.updateExistingMachinesWRecovery(ctx, updateEntries)
 		if err != nil {
@@ -734,7 +711,11 @@ func (md *machineDeployment) updateExistingMachines(ctx context.Context, updateE
 		return err
 	}
 
-	if err := md.machineSet.AcquireLeases(ctx, md.leaseTimeout); err != nil {
+	if len(updateEntries) == 0 {
+		return nil
+	}
+
+	if err := md.acquireExistingMachineLeases(ctx); err != nil {
 		tracing.RecordError(ctx, span, err, "failed to acquire lease")
 
 		return err
@@ -745,6 +726,9 @@ func (md *machineDeployment) updateExistingMachines(ctx context.Context, updateE
 	fmt.Fprintf(md.io.Out, "Updating existing machines in '%s' with %s strategy\n", md.colorize.Bold(md.app.Name), md.strategy)
 
 	switch md.strategy {
+	case "bluegreen":
+		// TODO(billy) do machine checks here
+		err = md.updateUsingBlueGreenStrategy(ctx, updateEntries)
 	case "immediate":
 		err = md.updateUsingImmediateStrategy(ctx, updateEntries)
 	case "canary", "rolling":
@@ -807,6 +791,17 @@ func (md *machineDeployment) updateExistingMachinesWRecovery(ctx context.Context
 	})
 
 	switch md.strategy {
+	case "bluegreen":
+		if err := md.acquireExistingMachineLeases(ctx); err != nil {
+			tracing.RecordError(ctx, span, err, "failed to acquire lease")
+
+			return err
+		}
+		defer md.machineSet.ReleaseLeases(ctx) // skipcq: GO-S2307
+		md.machineSet.StartBackgroundLeaseRefresh(ctx, md.leaseTimeout, md.leaseDelayBetween)
+
+		// TODO(billy) do machine checks here
+		return md.updateUsingBlueGreenStrategy(ctx, updateEntries)
 	case "immediate":
 		return md.updateMachinesWRecovery(ctx, oldAppState, oldAppState, &newAppState, nil, updateMachineSettings{
 			pushForward:      true,
@@ -868,137 +863,17 @@ func (md *machineDeployment) updateExistingMachinesWRecovery(ctx context.Context
 	}
 }
 
-// acquireBlueGreenLeases acquires leases for the blue Machines that still exist.
-func (md *machineDeployment) acquireBlueGreenLeases(ctx context.Context, planned machineUpdateEntries) (machineUpdateEntries, error) {
-	blueMachines := planned
-	missingGroups := map[string]bool{}
-	retries := 0
-	for {
-		if err := context.Cause(ctx); err != nil {
-			return nil, err
-		}
-		leaseMisses, err := md.acquireBlueGreenLeaseBatch(ctx, blueMachines)
-		if err != nil {
-			return nil, err
-		}
-		if len(leaseMisses) == 0 {
-			return blueMachines, nil
-		}
-
-		currentState, err := md.appState(ctx, nil)
-		if cause := context.Cause(ctx); cause != nil {
-			return nil, cause
-		}
-		if err != nil {
-			return nil, fmt.Errorf("failed to refresh app state after lease target disappeared: %w", err)
-		}
-		currentIDs := lo.SliceToMap(currentState.Machines, func(m *fly.Machine) (string, struct{}) {
-			return m.ID, struct{}{}
-		})
-
-		var stillListed error
-		missing, present := lo.FilterReject(blueMachines, func(entry *machineUpdateEntry, _ int) bool {
-			id := entry.leasableMachine.Machine().ID
-			leaseErr, missed := leaseMisses[id]
-			if !missed {
-				return false
-			}
-			if _, listed := currentIDs[id]; listed {
-				stillListed = leaseErr
-				return false
-			}
-
-			return true
-		})
-		if stillListed != nil && retries >= md.deployRetries {
-			return nil, stillListed
-		}
-		for _, entry := range missing {
-			missingGroups[md.machineProcessGroup(entry.leasableMachine.Machine())] = true
-		}
-		if len(missingGroups) > 0 {
-			// A replacement already visible in the affected group invalidates
-			// the original capacity plan. Start over from a new plan.
-			plannedIDs := lo.SliceToMap(planned, func(entry *machineUpdateEntry) (string, struct{}) {
-				return entry.leasableMachine.Machine().ID, struct{}{}
-			})
-			filtersApplied := map[string]struct{}{}
-			for _, m := range currentState.Machines {
-				_, wasPlanned := plannedIDs[m.ID]
-				group := md.machineProcessGroup(m)
-				if missingGroups[group] && !wasPlanned && m.IsFlyAppsPlatform() &&
-					!m.IsFlyAppsReleaseCommand() && !m.IsFlyAppsConsole() &&
-					!md.machineFilteredFromDeploymentByProcessGroup(m, filtersApplied, group) {
-					return nil, fmt.Errorf("bluegreen deployment plan changed after a Machine disappeared: found unplanned Machine %s in group %s; rerun the deploy", m.ID, group)
-				}
-			}
-		}
-		if len(missing) > 0 {
-			if err := md.machineSet.RemoveMachines(ctx, missing.machines()); err != nil {
-				return nil, fmt.Errorf("failed to remove missing blue Machines from lease set: %w", err)
-			}
-			blueMachines = present
-		}
-		if stillListed == nil {
-			continue
-		}
-
-		retries++
-		backoff := retryBackoff(retries)
-		if md.deployRetryBackoff != nil {
-			backoff = md.deployRetryBackoff(retries)
-		}
-		select {
-		case <-time.After(backoff):
-		case <-ctx.Done():
-			return nil, context.Cause(ctx)
-		}
+func (md *machineDeployment) acquireExistingMachineLeases(ctx context.Context) error {
+	err := md.machineSet.AcquireLeases(ctx, md.leaseTimeout)
+	if md.strategy == "bluegreen" && isMissingLeaseTarget(err) {
+		return flyerr.WithSuggestion(err, "A Machine in the bluegreen deployment plan could not be found. Run fly deploy again to build a fresh plan.")
 	}
+
+	return err
 }
 
-func (md *machineDeployment) acquireBlueGreenLeaseBatch(ctx context.Context, blueMachines machineUpdateEntries) (map[string]error, error) {
-	group, leaseCtx := errgroup.WithContext(ctx)
-	var mu sync.Mutex
-	misses := make(map[string]error)
-	for _, entry := range blueMachines {
-		group.Go(func() error {
-			lm := entry.leasableMachine
-			err := lm.AcquireLease(leaseCtx, md.leaseTimeout)
-			if !isMissingLeaseTarget(err) {
-				return err
-			}
-			// Record all 404s. A 404 must not cancel a sibling request
-			// whose result could be a conflict or another hard failure.
-			mu.Lock()
-			misses[lm.Machine().ID] = err
-			mu.Unlock()
-
-			return nil
-		})
-	}
-	err := group.Wait()
-	if cause := context.Cause(ctx); cause != nil {
-		err = cause
-	}
-	if err != nil || len(misses) > 0 {
-		// Reacquire survivors on the next attempt. Their partial leases
-		// may be near expiration by the time the failed requests finish.
-		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-		defer cancel()
-		if releaseErr := md.machineSet.ReleaseLeases(releaseCtx); releaseErr != nil {
-			terminal.Warnf("error releasing machine leases: %v\n", releaseErr)
-		}
-	}
-	for _, leaseErr := range misses {
-		terminal.Warnf("failed to acquire lease: %v\n", leaseErr)
-	}
-
-	return misses, err
-}
-
-func (md *machineDeployment) updateUsingBlueGreenStrategy(ctx context.Context, blueMachines, greenBlueprints machineUpdateEntries) error {
-	bg := BlueGreenStrategy(md, blueMachines)
-	bg.greenMachineBlueprints = greenBlueprints
+func (md *machineDeployment) updateUsingBlueGreenStrategy(ctx context.Context, updateEntries []*machineUpdateEntry) error {
+	bg := BlueGreenStrategy(md, updateEntries)
 	if err := bg.Deploy(ctx); err != nil {
 		if rollbackErr := bg.Rollback(ctx, err); rollbackErr != nil {
 			fmt.Fprintf(md.io.ErrOut, "Error in rollback: %s\n", rollbackErr)
