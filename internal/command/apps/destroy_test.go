@@ -142,6 +142,7 @@ func TestRunDestroyReportsUnconfirmedDeletion(t *testing.T) {
 				require.True(t, ok, "the delete request needs a deadline")
 				require.Equal(t, 2*time.Minute, time.Until(deadline))
 				<-req.Context().Done()
+
 				return nil, req.Context().Err()
 			}),
 		})
