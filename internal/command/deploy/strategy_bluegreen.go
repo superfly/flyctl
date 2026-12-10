@@ -1163,6 +1163,7 @@ func (bg *blueGreen) resumePreviousCleanup(ctx context.Context) error {
 				return unverifiedCleanup()
 			}
 		}
+
 		return nil
 	}
 

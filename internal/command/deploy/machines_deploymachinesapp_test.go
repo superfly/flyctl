@@ -173,6 +173,7 @@ func TestBlueGreenDeployRecoversWhenLeaseTargetWasDeleted(t *testing.T) {
 						return m, nil
 					}
 				}
+
 				return &fly.Machine{ID: id, Checks: []*fly.MachineCheckStatus{{Name: "check", Status: fly.Passing}}}, nil
 			}
 			md, entries := blueGreenLeaseDeployment(client, machines)
@@ -236,6 +237,7 @@ func blueGreenLeaseDeployment(client flapsutil.FlapsClient, machines []*fly.Mach
 			},
 		}
 	})
+
 	return md, entries
 }
 

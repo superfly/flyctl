@@ -907,6 +907,7 @@ func (md *machineDeployment) acquireBlueGreenLeases(ctx context.Context, planned
 				stillListed = leaseErr
 				return false
 			}
+
 			return true
 		})
 		if stillListed != nil && retries >= md.deployRetries {
@@ -933,7 +934,7 @@ func (md *machineDeployment) acquireBlueGreenLeases(ctx context.Context, planned
 			}
 		}
 		if len(missing) > 0 {
-			if err := md.machineSet.RemoveMachines(ctx, machineUpdateEntries(missing).machines()); err != nil {
+			if err := md.machineSet.RemoveMachines(ctx, missing.machines()); err != nil {
 				return nil, fmt.Errorf("failed to remove missing blue Machines from lease set: %w", err)
 			}
 			blueMachines = present
@@ -971,6 +972,7 @@ func (md *machineDeployment) acquireBlueGreenLeaseBatch(ctx context.Context, blu
 			mu.Lock()
 			misses[lm.Machine().ID] = err
 			mu.Unlock()
+
 			return nil
 		})
 	}
