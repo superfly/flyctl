@@ -121,8 +121,14 @@ func TestRedactListedServerOmitsUnexpectedValueShapes(t *testing.T) {
 }
 
 func TestRedactListedURLFailsClosed(t *testing.T) {
-	if got := redactListedURL("https://%zz?access_token=url-token"); got != "REDACTED" {
-		t.Fatalf("malformed URL was exposed: %q", got)
+	for _, rawURL := range []string{
+		"https://%zz?access_token=url-token",
+		"custom:secret-token@host/path",
+		"secret-token@host/path",
+	} {
+		if got := redactListedURL(rawURL); got != "REDACTED" {
+			t.Errorf("unsafe URL %q was exposed as %q", rawURL, got)
+		}
 	}
 }
 

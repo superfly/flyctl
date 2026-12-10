@@ -190,7 +190,7 @@ func redactListedServer(server map[string]any) map[string]any {
 
 func redactListedURL(rawURL string) string {
 	parsed, err := url.Parse(rawURL)
-	if err != nil {
+	if err != nil || parsed.Opaque != "" || parsed.Host == "" {
 		return "REDACTED"
 	}
 
