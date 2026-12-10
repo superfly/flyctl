@@ -9,7 +9,13 @@ import (
 
 	"github.com/moby/buildkit/client"
 	"github.com/superfly/flyctl/internal/uiex"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
+
+// Readiness is retried once a second. Give a new worker time to finish starting,
+// but do not spend the full five-minute provisioning deadline on a broken TLS endpoint.
+const depotTLSHandshakeEOFLimit = 30
 
 // Keep the one-second readiness retry and retain the last completed error when
 // cancellation wins.
@@ -19,6 +25,7 @@ func connectDepotSDK(ctx context.Context, getClient func(context.Context) (*clie
 
 func connectDepotSDKWithRetry(ctx context.Context, getClient func(context.Context) (*client.Client, error), meta *uiex.BuilderMeta, retryDelay time.Duration) (c *client.Client, hostname string, err error) {
 	var last error
+	var handshakeEOFs int
 	defer func() {
 		meta.DepotConnectionStage = depotConnectionStage(last)
 		if err == nil {
@@ -49,6 +56,15 @@ func connectDepotSDKWithRetry(ctx context.Context, getClient func(context.Contex
 			last = err
 			return nil, "", err
 		}
+		if isDepotTLSHandshakeEOF(err) {
+			handshakeEOFs++
+			if handshakeEOFs >= depotTLSHandshakeEOFLimit {
+				last = err
+				return nil, "", err
+			}
+		} else {
+			handshakeEOFs = 0
+		}
 		// A terminal context-only error must not erase an earlier observation.
 		if last == nil || !contextEnded(ctx) || depotConnectionStage(err) != "connecting" {
 			last = err
@@ -60,6 +76,14 @@ func connectDepotSDKWithRetry(ctx context.Context, getClient func(context.Contex
 		case <-timer.C:
 		}
 	}
+}
+
+func isDepotTLSHandshakeEOF(err error) bool {
+	if status.Code(err) != codes.Unavailable {
+		return false
+	}
+
+	return strings.Contains(status.Convert(err).Message(), "transport: authentication handshake failed: EOF")
 }
 
 func isDepotUnknownAuthorityHandshake(err error) bool {
