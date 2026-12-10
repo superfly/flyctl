@@ -1,37 +1,32 @@
 name: Build & Release
 
 on:
-  push:
-    tags:
-      - v**
-
   workflow_run:
     workflows: ["Automatically release a new version of flyctl"]
     types:
       - completed
 
   workflow_dispatch:
-
-  # need this until this file is on the default branch so tag creates are picked up
-  workflow_call:
+    inputs:
+      release_sha:
+        description: Commit containing the release tag
+        required: true
+        type: string
 
 permissions:
-  contents: write
-  packages: write
+  contents: read
 
 # concurrency:
 #   group: ${{ github.workflow }}-${{ github.ref }}
 #   cancel-in-progress: true
 
 jobs:
-  debug:
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo "$GITHUB_CONTEXT"
-        env:
-          GITHUB_CONTEXT: ${{ toJSON(github) }}
-
   meta:
+    if: >-
+      (github.event_name == 'workflow_run' &&
+       github.event.workflow_run.conclusion == 'success' &&
+       github.event.workflow_run.head_repository.full_name == github.repository) ||
+      github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     outputs:
       sha_short: ${{ steps.gen.outputs.sha_short }}
@@ -43,6 +38,14 @@ jobs:
         with:
           fetch-depth: 0
           fetch-tags: true
+          ref: ${{ inputs.release_sha || github.event.workflow_run.head_sha }}
+      - name: Verify release commit
+        env:
+          RELEASE_SHA: ${{ inputs.release_sha || github.event.workflow_run.head_sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          git fetch --no-tags origin refs/heads/master:refs/remotes/origin/master
+          git merge-base --is-ancestor "$RELEASE_SHA" refs/remotes/origin/master
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: "go.mod"
@@ -64,6 +67,9 @@ jobs:
 
   build:
     needs: meta
+    permissions:
+      contents: read
+      packages: write
     strategy:
       matrix:
         GOOS: [linux, windows, darwin]
@@ -72,16 +78,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          ref: ${{ inputs.release_sha || github.event.workflow_run.head_sha }}
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: "go.mod"
       - name: Place wintun.dll
         run: cp -r deps/wintun/bin/amd64/wintun.dll ./
-      - id: cache
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
-        with:
-          path: dist/${{ matrix.GOOS }}
-          key: ${{ matrix.GOOS }}-${{ needs.meta.outputs.sha_short }}
       - name: Login to Docker Hub
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -94,7 +96,6 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Run GoReleaser
-        if: steps.cache.outputs.cache-hit != 'true' # do not run if cache hit
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           distribution: goreleaser-pro
@@ -104,30 +105,36 @@ jobs:
           GORELEASER_KEY: ${{ secrets.GORELEASER_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GGOOS: ${{ matrix.GOOS }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: dist-${{ matrix.GOOS }}
+          path: dist/${{ matrix.GOOS }}
 
   release:
     runs-on: ubuntu-latest
     needs: [meta, build]
+    permissions:
+      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          ref: ${{ inputs.release_sha || github.event.workflow_run.head_sha }}
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: "go.mod"
-      # copy the caches from prepare
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
+          name: dist-linux
           path: dist/linux
-          key: linux-${{ needs.meta.outputs.sha_short }}
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
+          name: dist-darwin
           path: dist/darwin
-          key: darwin-${{ needs.meta.outputs.sha_short }}
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
+          name: dist-windows
           path: dist/windows
-          key: windows-${{ needs.meta.outputs.sha_short }}
       - name: Write release meta
         env:
           RELEASE_JSON: ${{ needs.meta.outputs.json }}
@@ -142,7 +149,6 @@ jobs:
           retention-days: 1
           overwrite: true
       - name: Github release
-        if: steps.cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/master'
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
           distribution: goreleaser-pro
@@ -157,7 +163,6 @@ jobs:
       # get suspect commits and "resolved in next release" works. The name must
       # match the SDK's Release option in internal/sentry/sentry.go ("v" + version).
       - name: Sentry release
-        if: github.ref == 'refs/heads/master'
         # The GitHub release is already out by now; don't fail the job over Sentry.
         continue-on-error: true
         uses: getsentry/action-release@2e505a70ff06dac263413242aa3617fec90134e5 # v3.9.1

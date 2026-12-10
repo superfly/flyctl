@@ -86,6 +86,10 @@ read -p "Are you sure? " -n 1 -r
 echo
 if [[ $REPLY =~ ^[Yy]$ ]]
 then
+  release_sha=$(git rev-parse HEAD)
+  command -v gh >/dev/null || { echo "Error: gh is required to start the release workflow."; exit 1; }
+  gh auth status --active --hostname github.com >/dev/null
   git tag -m "release ${new_version}" -a "$new_version" && git push "${ORIGIN}" tag "$new_version"
+  gh workflow run release.yml --ref master -f "release_sha=${release_sha}"
   echo "done"
 fi
