@@ -374,6 +374,7 @@ func TestEnsureBuilderRecoversWhenBuilderAppDisappearsDuringValidation(t *testin
 				require.Equal(t, buildkitGRPCPort, launched.Config.Services[0].InternalPort)
 				require.Len(t, launched.Config.Mounts, 1)
 				require.Equal(t, "/var/lib/buildkit", launched.Config.Mounts[0].Path)
+
 				return
 			}
 
