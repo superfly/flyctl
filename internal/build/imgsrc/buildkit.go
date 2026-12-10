@@ -4,13 +4,16 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
+	"time"
 
+	"github.com/azazeal/pause"
 	"github.com/docker/docker/api/types"
 	dockerclient "github.com/docker/docker/client"
 	"github.com/moby/buildkit/client"
@@ -19,6 +22,7 @@ import (
 	"github.com/moby/buildkit/session/auth"
 	"github.com/moby/buildkit/util/grpcerrors"
 	"github.com/moby/buildkit/util/progress/progressui"
+	mobyclient "github.com/moby/moby/client"
 	"github.com/superfly/flyctl/internal/flyerr"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -143,9 +147,40 @@ func withBuilderCacheRecoveryAdvice(err error, recreatableBuilder bool) error {
 	}
 }
 
+// Retry only before Docker has upgraded the connection to gRPC. Once it has,
+// a disconnect can leave the outcome of a Solve RPC unknown.
+func dialDockerBuildkit(ctx context.Context, docker *dockerclient.Client, appName string, password func() string) (net.Conn, error) {
+	// Use Moby's cancellable upgrade with the Docker client's existing dialer,
+	// which already handles the builder's proxy, TLS, or WireGuard connection.
+	dial := docker.Dialer()
+	upgrader, err := mobyclient.New(
+		mobyclient.WithHost(docker.DaemonHost()),
+		mobyclient.WithDialContext(func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return dial(ctx)
+		}),
+		mobyclient.WithUserAgent(""),
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer upgrader.Close()
+
+	delays := [...]time.Duration{100 * time.Millisecond, 250 * time.Millisecond}
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		conn, err := dialDockerBuildkitOnce(ctx, upgrader, appName, password)
+		if attempt == len(delays) || (!errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF)) {
+			return conn, err
+		}
+		pause.For(ctx, delays[attempt])
+	}
+}
+
 // Keep recovery advice at the failed upgrade: classic Docker and buildpacks
 // can still use an older builder's HTTP service without BuildKit RPCs.
-func dialDockerBuildkit(ctx context.Context, docker *dockerclient.Client, appName string, password func() string) (net.Conn, error) {
+func dialDockerBuildkitOnce(ctx context.Context, docker *mobyclient.Client, appName string, password func() string) (net.Conn, error) {
 	var headers http.Header
 	if password != nil {
 		headers = make(http.Header)
