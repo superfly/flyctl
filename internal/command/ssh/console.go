@@ -361,7 +361,7 @@ func findRequestedMachine(ctx context.Context, appName, machineID string, machin
 	code := tracing.WorkflowErrorSSHMachineNotFound
 	if err != nil {
 		terminal.Debugf("looking up machine %s: %v\n", machineID, err)
-		code = tracing.WorkflowErrorSSHMachineLookup
+		return nil, tracing.WithWorkflowErrorFallback(fmt.Errorf("machine %s was not found in app %s: %w", machineID, appName, err), tracing.WorkflowErrorSSHMachineLookup)
 	}
 
 	return nil, tracing.WithWorkflowErrorCode(fmt.Errorf("machine %s was not found in app %s", machineID, appName), code)
@@ -378,28 +378,29 @@ func selectMachine(ctx context.Context, app *flaps.App) (*fly.Machine, error) {
 	var apiErr *flaps.FlapsError
 	if flag.GetBool(ctx, "select") || !errors.As(listErr, &apiErr) || apiErr.ResponseStatusCode != 429 ||
 		(apiErr.Error() != "rate limited" && apiErr.Error() != "resource_exhausted: rate limit exceeded") {
-		return nil, tracing.WithWorkflowErrorCode(listErr, tracing.WorkflowErrorSSHMachineList)
+		return nil, tracing.WithWorkflowErrorFallback(listErr, tracing.WorkflowErrorSSHMachineList)
 	}
 	machines, err := client.List(ctx, app.Name, "summary=true")
 	if err != nil {
-		return nil, tracing.WithWorkflowErrorCode(err, tracing.WorkflowErrorSSHMachineList)
+		return nil, tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHMachineList)
 	}
 	machines = lo.Filter(machines, func(m *fly.Machine, _ int) bool {
 		return m != nil && m.GetConfig() != nil && m.IsActive() && !m.IsReleaseCommandMachine() && !m.IsFlyAppsConsole()
 	})
 	selectedMachine, err := selectListedMachine(ctx, app, machines)
 	if err != nil {
-		// The app mismatch comes from a separate API lookup.
-		if tracing.WorkflowErrorCodeFor(err) == tracing.WorkflowErrorSSHMachineAppMismatch {
+		// These outcomes do not depend on the cached row's live state.
+		switch tracing.WorkflowErrorCodeFor(err) {
+		case tracing.WorkflowErrorSSHMachineAppMismatch, tracing.WorkflowErrorCanceled, tracing.WorkflowErrorDeadlineExceeded, tracing.WorkflowErrorInterrupted:
 			return nil, err
 		}
 
 		// A missing or stopped summary row cannot establish the live Machine state.
-		return nil, tracing.WithWorkflowErrorCode(listErr, tracing.WorkflowErrorSSHMachineList)
+		return nil, tracing.WithWorkflowErrorFallback(listErr, tracing.WorkflowErrorSSHMachineList)
 	}
 	current, err := getMachineAfterRateLimit(ctx, client, app.Name, selectedMachine.ID)
 	if err != nil {
-		return nil, tracing.WithWorkflowErrorCode(err, tracing.WorkflowErrorSSHMachineLookup)
+		return nil, tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHMachineLookup)
 	}
 	if current == nil || current.ID != selectedMachine.ID || selectedMachine.InstanceID == "" || current.InstanceID != selectedMachine.InstanceID ||
 		current.State != "started" || current.Region != selectedMachine.Region || current.Config == nil ||
@@ -536,13 +537,13 @@ func selectListedMachine(ctx context.Context, app *flaps.App, machines []*fly.Ma
 			fmt.Fprintf(out, "Starting machine %s..", selectedMachine.ID)
 			_, err := flapsClient.Start(ctx, app.Name, selectedMachine.ID, "")
 			if err != nil {
-				return nil, tracing.WithWorkflowErrorCode(err, tracing.WorkflowErrorSSHMachineStart)
+				return nil, tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHMachineStart)
 			}
 
 			err = flapsClient.Wait(ctx, app.Name, selectedMachine.ID, flaps.WithWaitStates("started"), flaps.WithWaitTimeout(60*time.Second))
 
 			if err != nil {
-				return nil, tracing.WithWorkflowErrorCode(err, tracing.WorkflowErrorSSHMachineStartWait)
+				return nil, tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHMachineStartWait)
 			}
 		}
 	}

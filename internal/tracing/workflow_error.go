@@ -84,6 +84,41 @@ const (
 	WorkflowErrorSSHAddressInvalid
 	WorkflowErrorSpritesAuthentication
 	WorkflowErrorSpritesTokenSetup
+	WorkflowErrorMachineSelectionInvalid
+	WorkflowErrorMachineLookup
+	WorkflowErrorMachineList
+	WorkflowErrorMachineNotFound
+	WorkflowErrorMachineNoMachines
+	WorkflowErrorMachineSelectionPrompt
+	WorkflowErrorMachineHostUnreachable
+	WorkflowErrorMachineLease
+	WorkflowErrorMachineConfiguration
+	WorkflowErrorMachineVolumeMissing
+	WorkflowErrorConfigurationRead
+	WorkflowErrorConfigurationWrite
+	WorkflowErrorAppLookup
+	WorkflowErrorAppCreate
+	WorkflowErrorAppWait
+	WorkflowErrorRegionSelection
+	WorkflowErrorVolumeConfiguration
+	WorkflowErrorMPGPsqlUnavailable
+	WorkflowErrorMPGPsqlStart
+	WorkflowErrorMPGPsqlExit
+	WorkflowErrorMPGSQLInput
+	WorkflowErrorMPGSQLExecution
+	WorkflowErrorMPGPlanLookup
+	WorkflowErrorMPGPlanInvalid
+	WorkflowErrorScaleConfiguration
+	WorkflowErrorScaleApply
+	WorkflowErrorSecretsInput
+	WorkflowErrorPrompt
+	WorkflowErrorMachineConfigurationInvalid
+	WorkflowErrorMPGClusterLookup
+	WorkflowErrorScaleReleaseMissing
+	WorkflowErrorScaleInputInvalid
+	WorkflowErrorAppNameInvalid
+	WorkflowErrorMPGVersionInvalid
+	WorkflowErrorMPGPsqlIO
 )
 
 func (code WorkflowErrorCode) String() string {
@@ -146,6 +181,41 @@ func (code WorkflowErrorCode) String() string {
 		"ssh_address_invalid",
 		"sprites_authentication_failed",
 		"sprites_token_setup_failed",
+		"machine_selection_invalid",
+		"machine_lookup_failed",
+		"machine_list_failed",
+		"machine_not_found",
+		"machine_no_machines",
+		"machine_selection_prompt_failed",
+		"machine_host_unreachable",
+		"machine_lease_failed",
+		"machine_configuration_failed",
+		"machine_volume_missing",
+		"configuration_read_failed",
+		"configuration_write_failed",
+		"app_lookup_failed",
+		"app_create_failed",
+		"app_wait_failed",
+		"region_selection_failed",
+		"volume_configuration_invalid",
+		"mpg_psql_unavailable",
+		"mpg_psql_start_failed",
+		"mpg_psql_exit_failed",
+		"mpg_sql_input_failed",
+		"mpg_sql_execution_failed",
+		"mpg_plan_lookup_failed",
+		"mpg_plan_invalid",
+		"scale_configuration_failed",
+		"scale_apply_failed",
+		"secrets_input_invalid",
+		"prompt_failed",
+		"machine_configuration_invalid",
+		"mpg_cluster_lookup_failed",
+		"scale_release_missing",
+		"scale_input_invalid",
+		"app_name_invalid",
+		"mpg_version_invalid",
+		"mpg_psql_io_failed",
 	}
 	if code < 0 || int(code) >= len(names) {
 		return names[WorkflowErrorUnknown]
@@ -200,6 +270,8 @@ func WorkflowErrorCodeFor(err error) WorkflowErrorCode {
 	switch err := err.(type) {
 	case *workflowError:
 		return err.code
+	case interface{ WorkflowErrorCode() WorkflowErrorCode }:
+		return err.WorkflowErrorCode()
 	case interface{ Unwrap() []error }:
 		children := err.Unwrap()
 		if len(children) == 0 {

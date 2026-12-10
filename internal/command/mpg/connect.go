@@ -15,6 +15,7 @@ import (
 	"github.com/superfly/flyctl/internal/flag/flagnames"
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/mpgutil"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/internal/uiex/mpg"
 	"github.com/superfly/flyctl/iostreams"
 	"github.com/superfly/flyctl/proxy"
@@ -108,26 +109,33 @@ columns and rows; numbers stay numbers and NULL is null.`
 func runConnect(ctx context.Context) (err error) {
 	clusterID := clusterIDFromArgs(ctx)
 	if flag.IsSpecified(ctx, "command") && flag.IsSpecified(ctx, "file") {
-		return fmt.Errorf("--command and --file are mutually exclusive; use psql arguments after -- when both are needed in a specific order")
+		return tracing.WithWorkflowErrorCode(fmt.Errorf("--command and --file are mutually exclusive; use psql arguments after -- when both are needed in a specific order"), tracing.WorkflowErrorMPGSQLInput)
 	}
 	if (flag.IsSpecified(ctx, "command") || flag.IsSpecified(ctx, "file")) && clusterID == "" {
-		return errors.New("cluster ID must be specified when using --command or --file")
+		return tracing.WithWorkflowErrorCode(errors.New("cluster ID must be specified when using --command or --file"), tracing.WorkflowErrorMPGSQLInput)
 	}
 
-	psqlPath, err := psqlPathFor(ctx, mpgutil.PsqlOptionsFromContext(ctx), exec.LookPath)
+	psqlPath, err := tracing.WorkflowStepWithCode(ctx, "locate_psql", tracing.WorkflowErrorMPGPsqlUnavailable, func(ctx context.Context) (string, error) {
+		return psqlPathFor(ctx, mpgutil.PsqlOptionsFromContext(ctx), exec.LookPath)
+	})
 	if err != nil {
 		return err
 	}
 
 	var orgSlug string
 
-	cluster, orgSlug, err := ClusterFromArgOrSelect(ctx, clusterID, "")
+	var cluster *mpg.Cluster
+	err = tracing.WorkflowPhaseWithCode(ctx, "lookup_cluster", tracing.WorkflowErrorMPGClusterLookup, func(ctx context.Context) error {
+		var err error
+		cluster, orgSlug, err = ClusterFromArgOrSelect(ctx, clusterID, "")
+		return err
+	})
 	if err != nil {
 		return err
 	}
 
 	// Resolve org slug alias for wireguard tunnel
-	resolvedOrgSlug, err := AliasedOrganizationSlug(ctx, orgSlug)
+	resolvedOrgSlug, err := tracing.WorkflowStepWithCode(ctx, "lookup_organization", tracing.WorkflowErrorOrganizationLookup, func(ctx context.Context) (string, error) { return AliasedOrganizationSlug(ctx, orgSlug) })
 	if err != nil {
 		return fmt.Errorf("failed to resolve organization slug: %w", err)
 	}
