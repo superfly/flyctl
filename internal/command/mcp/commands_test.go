@@ -1,8 +1,11 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http/httptest"
 	"os"
@@ -117,6 +120,47 @@ func TestAddWritesGivenPassword(t *testing.T) {
 	args := entryArgs(t, config, "my-mcp")
 	require.Equal(t, "bob", argAfter(args, "--user"))
 	require.Equal(t, "s3cret", argAfter(args, "--password"))
+}
+
+func TestAddSetsAndStoresSameGeneratedBearerToken(t *testing.T) {
+	config := filepath.Join(t.TempDir(), "mcp.json")
+	var calls [][]string
+	original := flyctl
+	flyctl = func(args ...string) error {
+		calls = append(calls, args)
+		require.NoFileExists(t, config, "client config must not be written before the app secret")
+
+		return nil
+	}
+	t.Cleanup(func() { flyctl = original })
+
+	ctx := testCommand(t, NewAdd(), "--url", "https://my-mcp.fly.dev", "--config", config)
+	ctx = appconfig.WithConfig(ctx, &appconfig.Config{AppName: "my-mcp"})
+
+	require.NoError(t, runAdd(ctx))
+	require.Len(t, calls, 1)
+	require.Equal(t, []string{"secrets", "set"}, calls[0][:2])
+	secret := strings.TrimPrefix(calls[0][2], "FLY_MCP_BEARER_TOKEN=")
+	require.NotEqual(t, calls[0][2], secret, "bearer secret assignment is missing")
+	decoded, err := base64.StdEncoding.DecodeString(secret)
+	require.NoError(t, err)
+	require.Len(t, decoded, 18)
+	require.Equal(t, secret, argAfter(entryArgs(t, config, "my-mcp"), "--bearer-token"))
+}
+
+func TestAddBearerSecretFailureLeavesNoConfig(t *testing.T) {
+	config := filepath.Join(t.TempDir(), "mcp.json")
+	original := flyctl
+	flyctl = func(args ...string) error {
+		return errors.New("secret write failed")
+	}
+	t.Cleanup(func() { flyctl = original })
+
+	ctx := testCommand(t, NewAdd(), "--url", "https://my-mcp.fly.dev", "--config", config)
+	ctx = appconfig.WithConfig(ctx, &appconfig.Config{AppName: "my-mcp"})
+
+	require.ErrorContains(t, runAdd(ctx), "secret write failed")
+	require.NoFileExists(t, config)
 }
 
 // releaseClient answers the query for an app's released configuration.
@@ -288,9 +332,63 @@ func TestLaunchImageWithoutCmd(t *testing.T) {
 	ctx := testCommand(t, NewLaunch(), "--image", ref)
 
 	require.NoError(t, runLaunch(ctx))
+	require.Len(t, *calls, 3)
+	require.Equal(t, "launch", (*calls)[0][0])
+	require.Equal(t, []string{"mcp", "add"}, (*calls)[1][:2])
+	require.Contains(t, (*calls)[1], "--config")
+	require.Contains(t, (*calls)[1], "--bearer-token")
+	require.Equal(t, "deploy", (*calls)[2][0])
+}
+
+func TestLaunchWithoutClientConfiguresAuthentication(t *testing.T) {
+	calls := recordFlyctl(t)
+	t.Chdir(t.TempDir())
+	ctx := testCommand(t, NewLaunch(), "npx server")
+
+	require.NoError(t, runLaunch(ctx))
+	require.Len(t, *calls, 3)
+	require.Equal(t, "launch", (*calls)[0][0])
+	require.Equal(t, []string{"mcp", "add"}, (*calls)[1][:2])
+	require.Contains(t, (*calls)[1], "--config")
+	require.Contains(t, (*calls)[1], "--bearer-token")
+	require.Equal(t, "deploy", (*calls)[2][0])
+}
+
+func TestLaunchWithoutAuthenticationRequiresExplicitOptOut(t *testing.T) {
+	calls := recordFlyctl(t)
+	t.Chdir(t.TempDir())
+	ctx := testCommand(t, NewLaunch(), "--bearer-token=false", "npx server")
+	var logs bytes.Buffer
+	ctx = logger.NewContext(ctx, logger.New(&logs, logger.Warn, false))
+
+	require.NoError(t, runLaunch(ctx))
 	require.Len(t, *calls, 2)
 	require.Equal(t, "launch", (*calls)[0][0])
 	require.Equal(t, "deploy", (*calls)[1][0])
+	require.Contains(t, logs.String(), "without authentication")
+}
+
+func TestLaunchAuthenticationFailurePreventsDeploy(t *testing.T) {
+	var calls [][]string
+	original := flyctl
+	flyctl = func(args ...string) error {
+		calls = append(calls, args)
+		if len(args) >= 2 && args[0] == "mcp" && args[1] == "add" {
+			return errors.New("authentication setup failed")
+		}
+
+		return nil
+	}
+	t.Cleanup(func() { flyctl = original })
+
+	t.Chdir(t.TempDir())
+	ctx := testCommand(t, NewLaunch(), "npx server")
+
+	err := runLaunch(ctx)
+	require.ErrorContains(t, err, "authentication setup failed")
+	require.Len(t, calls, 2)
+	require.Equal(t, "launch", calls[0][0])
+	require.Equal(t, []string{"mcp", "add"}, calls[1][:2])
 }
 
 func TestLaunchResolvesRelativePaths(t *testing.T) {
