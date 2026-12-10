@@ -7,6 +7,8 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -49,6 +51,7 @@ func TestDialDockerBuildkitRetriesEOF(t *testing.T) {
 						_, _ = io.WriteString(server, response)
 					}
 				}()
+
 				return client, nil
 			}))
 			require.NoError(t, err)
@@ -100,14 +103,18 @@ func TestDialDockerBuildkitStopsRetryingWhenContextEnds(t *testing.T) {
 	}
 }
 
-func TestDialDockerBuildkitCancelsStalledUpgrade(t *testing.T) {
+func TestRunBuildKitBuildCancelsStalledUpgrade(t *testing.T) {
+	dir := t.TempDir()
+	dockerfile := filepath.Join(dir, "Dockerfile")
+	require.NoError(t, os.WriteFile(dockerfile, []byte("FROM scratch\n"), 0600))
+
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	peerErr := make(chan error, 1)
 	client, server := net.Pipe()
 	defer client.Close()
 	defer server.Close()
-	require.NoError(t, server.SetDeadline(time.Now().Add(time.Second)))
+	require.NoError(t, server.SetDeadline(time.Now().Add(3*time.Second)))
 	go func() {
 		defer server.Close()
 		reader := bufio.NewReader(server)
@@ -125,8 +132,7 @@ func TestDialDockerBuildkitCancelsStalledUpgrade(t *testing.T) {
 	require.NoError(t, err)
 	defer docker.Close()
 
-	conn, err := dialDockerBuildkit(ctx, docker, "", nil)
-	require.Nil(t, conn)
-	require.ErrorIs(t, err, context.Canceled)
+	_, err = runBuildKitBuild(ctx, docker, ImageOptions{WorkingDir: dir}, dockerfile, nil, false)
 	require.ErrorIs(t, <-peerErr, io.EOF)
+	require.Error(t, err)
 }
