@@ -4,7 +4,10 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/Khan/genqlient/graphql"
 	"github.com/spf13/viper"
@@ -116,4 +119,56 @@ func TestRunDestroyBatch(t *testing.T) {
 			require.Equal(t, uint64(4), *version)
 		})
 	}
+}
+
+type appDeleteTransport func(*http.Request) (*http.Response, error)
+
+func (f appDeleteTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestRunDestroyReportsUnconfirmedDeletion(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		cmd := newDestroy()
+		require.NoError(t, cmd.ParseFlags([]string{"--yes", "fixture", "second"}))
+		ios, _, out, _ := iostreams.Test()
+		ctx := iostreams.NewContext(flag.NewContext(t.Context(), cmd.Flags()), ios)
+		var attempts []string
+		client, err := flaps.NewWithOptions(t.Context(), flaps.NewClientOpts{
+			Transport: appDeleteTransport(func(req *http.Request) (*http.Response, error) {
+				require.Equal(t, http.MethodDelete, req.Method)
+				attempts = append(attempts, req.URL.Path)
+				deadline, ok := req.Context().Deadline()
+				require.True(t, ok, "the delete request needs a deadline")
+				require.Equal(t, 2*time.Minute, time.Until(deadline))
+				<-req.Context().Done()
+				return nil, req.Context().Err()
+			}),
+		})
+		require.NoError(t, err)
+		ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+			GetAppFunc: func(_ context.Context, name string) (*flaps.App, error) {
+				return &flaps.App{Name: name, Organization: flaps.AppOrganizationInfo{Slug: "owner"}}, nil
+			},
+			DeleteAppFunc: client.DeleteApp,
+		})
+		ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
+			GetOrganizationFunc: func(_ context.Context, slug string) (*uiex.Organization, error) {
+				return &uiex.Organization{Slug: slug}, nil
+			},
+		})
+		ctx = flyutil.NewContextWithClient(ctx, &mock.Client{
+			GenqClientFunc: func() graphql.Client {
+				return mock.GraphQLClient(func(_ context.Context, req *graphql.Request, resp *graphql.Response) error {
+					return json.Unmarshal([]byte(`{"organization":{"addOns":{"nodes":[]}}}`), resp.Data)
+				})
+			},
+		})
+
+		err = RunDestroy(ctx)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.ErrorContains(t, err, "waiting for the Machines API to confirm deletion of app fixture")
+		require.Equal(t, []string{"/v1/apps/fixture"}, attempts)
+		require.Empty(t, out.String())
+	})
 }

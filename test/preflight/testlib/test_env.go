@@ -19,6 +19,7 @@ import (
 	"github.com/oklog/ulid/v2"
 	"github.com/pelletier/go-toml/v2"
 	fly "github.com/superfly/fly-go"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -392,7 +393,10 @@ func (f *FlyctlTestEnv) CreateRandomAppName() string {
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
-		f.FlyContextAndConfig(ctx, FlyCmdConfig{NoAssertSuccessfulExit: true}, "apps destroy --yes %s", appName)
+		result := f.FlyContextAndConfig(ctx, FlyCmdConfig{NoAssertSuccessfulExit: true}, "apps destroy --yes %s", appName)
+		if result.ExitCode() == flyerr.ExitCodeDeadlineExceeded {
+			f.Errorf("app cleanup timed out for %s: %s", appName, result.StdErrString())
+		}
 	})
 	return appName
 }
