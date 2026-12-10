@@ -20,6 +20,7 @@ import (
 	"github.com/superfly/flyctl/internal/render"
 	"github.com/superfly/flyctl/internal/requestauth"
 	"github.com/superfly/flyctl/internal/state"
+	"github.com/superfly/flyctl/internal/tracing"
 )
 
 func newCreate() (cmd *cobra.Command) {
@@ -95,8 +96,8 @@ func RunCreate(ctx context.Context) (err error) {
 	var name string
 	switch {
 	case aName != "" && fName != "" && aName != fName:
-		err = fmt.Errorf("two app names specified %s and %s, only one may be specified",
-			aName, fName)
+		err = tracing.WithWorkflowErrorCode(fmt.Errorf("two app names specified %s and %s, only one may be specified",
+			aName, fName), tracing.WorkflowErrorAppNameInvalid)
 
 		return
 	case aName != "":
@@ -106,9 +107,9 @@ func RunCreate(ctx context.Context) (err error) {
 	case fGenerateName:
 		name = haikunator.GeneratedAppName()
 	default:
-		if name, err = prompt.SelectAppName(ctx); err != nil {
+		if name, err = tracing.WorkflowStepWithCode(ctx, "select_app_name", tracing.WorkflowErrorPrompt, prompt.SelectAppName); err != nil {
 			if prompt.IsNonInteractive(err) {
-				err = prompt.NonInteractiveError("an app name must be specified when not running interactively: pass it as the first argument or with --name, or pass --generate-name to have one made up")
+				err = tracing.WithWorkflowErrorCode(prompt.NonInteractiveError("an app name must be specified when not running interactively: pass it as the first argument or with --name, or pass --generate-name to have one made up"), tracing.WorkflowErrorPrompt)
 			}
 
 			return
@@ -118,7 +119,7 @@ func RunCreate(ctx context.Context) (err error) {
 		}
 	}
 
-	org, err := prompt.Org(ctx)
+	org, err := tracing.WorkflowStepWithCode(ctx, "select_organization", tracing.WorkflowErrorOrganizationLookup, prompt.Org)
 	if err != nil {
 		return
 	}
@@ -133,12 +134,16 @@ func RunCreate(ctx context.Context) (err error) {
 		createReq.Network = v
 	}
 
-	app, err := flapsClient.CreateApp(requestauth.WithOrganizations(ctx, org.InternalNumericID), createReq)
+	app, err := tracing.WorkflowStepWithCode(ctx, "create_app", tracing.WorkflowErrorAppCreate, func(ctx context.Context) (*flaps.App, error) {
+		return flapsClient.CreateApp(requestauth.WithOrganizations(ctx, org.InternalNumericID), createReq)
+	})
 	if err != nil {
 		return err
 	}
 
-	if err := flapsClient.WaitForApp(requestauth.WithOrganizations(ctx, org.InternalNumericID), app.Name); err != nil {
+	if err := tracing.WorkflowPhaseWithCode(ctx, "wait_for_app", tracing.WorkflowErrorAppWait, func(ctx context.Context) error {
+		return flapsClient.WaitForApp(requestauth.WithOrganizations(ctx, org.InternalNumericID), app.Name)
+	}); err != nil {
 		return err
 	}
 
@@ -175,7 +180,7 @@ func RunCreate(ctx context.Context) (err error) {
 			AppName: app.Name,
 		}
 
-		err = cfg.WriteToDisk(ctx, configfilename)
+		err = tracing.WorkflowPhaseWithCode(ctx, "save_configuration", tracing.WorkflowErrorConfigurationWrite, func(ctx context.Context) error { return cfg.WriteToDisk(ctx, configfilename) })
 		if err != nil {
 			return fmt.Errorf("failed to save app name to config file: %w", err)
 		}

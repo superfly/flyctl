@@ -81,7 +81,13 @@ func runMachineStart(ctx context.Context) (err error) {
 	}
 	var pending []pendingStart
 	err = func() error {
-		leased, release, err := mach.AcquireLeases(ctx, appName, machines)
+		var leased []*fly.Machine
+		var release func()
+		err := tracing.WorkflowPhaseWithCode(ctx, "acquire_leases", tracing.WorkflowErrorMachineLease, func(ctx context.Context) error {
+			var err error
+			leased, release, err = mach.AcquireLeases(ctx, appName, machines)
+			return err
+		})
 		defer release()
 		if err != nil {
 			return err

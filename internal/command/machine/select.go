@@ -13,6 +13,7 @@ import (
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/prompt"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -25,6 +26,26 @@ var selectFlag = flag.Bool{
 }
 
 func selectOneMachine(ctx context.Context, appName string, machineID string, haveMachineID bool) (*fly.Machine, context.Context, error) {
+	type selection struct {
+		machines *fly.Machine
+		app      string
+	}
+	selected, err := tracing.WorkflowStepWithCode(ctx, "select_machine", tracing.WorkflowErrorMachineLookup, func(ctx context.Context) (selection, error) {
+		machines, selectedContext, err := selectOneMachineUntraced(ctx, appName, machineID, haveMachineID)
+		if err != nil {
+			return selection{}, err
+		}
+		return selection{machines, appconfig.NameFromContext(selectedContext)}, nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	// Only the app name changes during selection. Continue under the original
+	// parent span rather than the phase that has just ended.
+	return selected.machines, appconfig.WithName(ctx, selected.app), nil
+}
+
+func selectOneMachineUntraced(ctx context.Context, appName string, machineID string, haveMachineID bool) (*fly.Machine, context.Context, error) {
 	if err := checkSelectConditions(ctx, haveMachineID); err != nil {
 		return nil, nil, err
 	}
@@ -63,6 +84,26 @@ func selectOneMachine(ctx context.Context, appName string, machineID string, hav
 }
 
 func selectManyMachines(ctx context.Context, machineIDs []string) ([]*fly.Machine, context.Context, error) {
+	type selection struct {
+		machines []*fly.Machine
+		app      string
+	}
+	selected, err := tracing.WorkflowStepWithCode(ctx, "select_machines", tracing.WorkflowErrorMachineLookup, func(ctx context.Context) (selection, error) {
+		machines, selectedContext, err := selectManyMachinesUntraced(ctx, machineIDs)
+		if err != nil {
+			return selection{}, err
+		}
+		return selection{machines, appconfig.NameFromContext(selectedContext)}, nil
+	})
+	if err != nil {
+		return nil, nil, err
+	}
+	// Only the app name changes during selection. Continue under the original
+	// parent span rather than the phase that has just ended.
+	return selected.machines, appconfig.WithName(ctx, selected.app), nil
+}
+
+func selectManyMachinesUntraced(ctx context.Context, machineIDs []string) ([]*fly.Machine, context.Context, error) {
 	haveMachineIDs := len(machineIDs) > 0
 	if err := checkSelectConditions(ctx, haveMachineIDs); err != nil {
 		return nil, nil, err
@@ -156,15 +197,15 @@ func buildContextFromAppNameOrMachineID(ctx context.Context, machineIDs ...strin
 func promptForOneMachine(ctx context.Context, appName string) (*fly.Machine, error) {
 	machines, err := flapsutil.ClientFromContext(ctx).List(ctx, appName, "")
 	if err != nil {
-		return nil, fmt.Errorf("could not get a list of machines: %w", err)
+		return nil, tracing.WithWorkflowErrorFallback(fmt.Errorf("could not get a list of machines: %w", err), tracing.WorkflowErrorMachineList)
 	} else if len(machines) == 0 {
-		return nil, fmt.Errorf("the app %s has no machines", appconfig.NameFromContext(ctx))
+		return nil, tracing.WithWorkflowErrorCode(fmt.Errorf("the app %s has no machines", appconfig.NameFromContext(ctx)), tracing.WorkflowErrorMachineNoMachines)
 	}
 
 	options := sortAndBuildOptions(machines)
 	var selection int
 	if err := prompt.Select(ctx, &selection, "Select a machine:", "", options...); err != nil {
-		return nil, fmt.Errorf("could not prompt for machine: %w", err)
+		return nil, tracing.WithWorkflowErrorFallback(fmt.Errorf("could not prompt for machine: %w", err), tracing.WorkflowErrorMachineSelectionPrompt)
 	}
 
 	return machines[selection], nil
@@ -173,15 +214,15 @@ func promptForOneMachine(ctx context.Context, appName string) (*fly.Machine, err
 func promptForManyMachines(ctx context.Context, appName string) ([]*fly.Machine, error) {
 	machines, err := flapsutil.ClientFromContext(ctx).List(ctx, appName, "")
 	if err != nil {
-		return nil, fmt.Errorf("could not get a list of machines: %w", err)
+		return nil, tracing.WithWorkflowErrorFallback(fmt.Errorf("could not get a list of machines: %w", err), tracing.WorkflowErrorMachineList)
 	} else if len(machines) == 0 {
-		return nil, fmt.Errorf("the app %s has no machines", appconfig.NameFromContext(ctx))
+		return nil, tracing.WithWorkflowErrorCode(fmt.Errorf("the app %s has no machines", appconfig.NameFromContext(ctx)), tracing.WorkflowErrorMachineNoMachines)
 	}
 
 	options := sortAndBuildOptions(machines)
 	var selections []int
 	if err := prompt.MultiSelect(ctx, &selections, "Select machines:", nil, options...); err != nil {
-		return nil, fmt.Errorf("could not prompt for machines: %w", err)
+		return nil, tracing.WithWorkflowErrorFallback(fmt.Errorf("could not prompt for machines: %w", err), tracing.WorkflowErrorMachineSelectionPrompt)
 	}
 
 	var selectedMachines []*fly.Machine
@@ -237,7 +278,7 @@ func rewriteMachineNotFoundErrors(ctx context.Context, err error, machineID stri
 	if strings.Contains(err.Error(), "machine not found") {
 		appName := appconfig.NameFromContext(ctx)
 
-		return fmt.Errorf("machine %s was not found in app '%s'", machineID, appName)
+		return tracing.WithWorkflowErrorCode(fmt.Errorf("machine %s was not found in app '%s'", machineID, appName), tracing.WorkflowErrorMachineNotFound)
 	} else {
 		return nil
 	}
@@ -248,13 +289,13 @@ func checkSelectConditions(ctx context.Context, haveMachineIDs bool) error {
 	appName := appconfig.NameFromContext(ctx)
 	switch {
 	case haveSelectFlag && haveMachineIDs:
-		return errors.New("machine IDs can't be used with --select")
+		return tracing.WithWorkflowErrorCode(errors.New("machine IDs can't be used with --select"), tracing.WorkflowErrorMachineSelectionInvalid)
 	case haveSelectFlag && appName == "":
-		return errors.New("an app name must be specified to use --select")
+		return tracing.WithWorkflowErrorCode(errors.New("an app name must be specified to use --select"), tracing.WorkflowErrorMachineSelectionInvalid)
 	case !haveMachineIDs && appName == "":
-		return errors.New("a machine ID or an app name is required")
+		return tracing.WithWorkflowErrorCode(errors.New("a machine ID or an app name is required"), tracing.WorkflowErrorMachineSelectionInvalid)
 	case shouldPrompt(ctx, haveMachineIDs) && !iostreams.FromContext(ctx).IsInteractive():
-		return errors.New("a machine ID must be specified when not running interactively")
+		return tracing.WithWorkflowErrorCode(errors.New("a machine ID must be specified when not running interactively"), tracing.WorkflowErrorMachineSelectionInvalid)
 	default:
 		return nil
 	}
