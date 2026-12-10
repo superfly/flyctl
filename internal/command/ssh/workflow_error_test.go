@@ -50,11 +50,15 @@ func TestMachineSelectionWorkflowCodes(t *testing.T) {
 		code       tracing.WorkflowErrorCode
 		diagnostic string
 	}{
+		{name: "canceled list", listErr: context.Canceled, code: tracing.WorkflowErrorCanceled, diagnostic: context.Canceled.Error()},
+		{name: "expired list", listErr: context.DeadlineExceeded, code: tracing.WorkflowErrorDeadlineExceeded, diagnostic: context.DeadlineExceeded.Error()},
+		{name: "coded list", listErr: tracing.WithWorkflowErrorCode(listErr, tracing.WorkflowErrorMachineList), code: tracing.WorkflowErrorMachineList, diagnostic: listErr.Error()},
 		{name: "list failed", listErr: listErr, code: tracing.WorkflowErrorSSHMachineList, diagnostic: listErr.Error()},
 		{name: "empty listing", code: tracing.WorkflowErrorSSHNoStartedMachines, diagnostic: "has no started VMs"},
 		{name: "only stopped Machines", machines: []*fly.Machine{stopped}, code: tracing.WorkflowErrorSSHNoStartedMachines, diagnostic: "has no started VMs"},
 		{name: "requested stopped Machine", machines: []*fly.Machine{stopped}, args: []string{"--machine", stopped.ID}, code: tracing.WorkflowErrorSSHMachineNotStarted, diagnostic: "is not started"},
 		{name: "requested missing Machine", args: []string{"--machine", "missing"}, code: tracing.WorkflowErrorSSHMachineNotFound, diagnostic: "was not found"},
+		{name: "canceled target lookup", args: []string{"--machine", "missing"}, lookupErr: context.Canceled, code: tracing.WorkflowErrorCanceled, diagnostic: "was not found"},
 		{name: "target lookup failed", args: []string{"--machine", "missing"}, lookupErr: errors.New("private lookup error"), code: tracing.WorkflowErrorSSHMachineLookup, diagnostic: "was not found"},
 		{name: "target in another app", args: []string{"--machine", "missing"}, lookup: &fly.GqlMachine{App: &fly.AppCompact{Name: "other-app"}}, code: tracing.WorkflowErrorSSHMachineAppMismatch, diagnostic: "belongs to app"},
 		{name: "region has no started Machines", machines: []*fly.Machine{started}, args: []string{"--region", "ord"}, code: tracing.WorkflowErrorSSHNoMachinesInRegion, diagnostic: "has no VMs in region"},

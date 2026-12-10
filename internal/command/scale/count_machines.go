@@ -35,7 +35,12 @@ func runMachinesScaleCount(ctx context.Context, appName string, appConfig *appco
 	ctx = appconfig.WithConfig(ctx, appConfig)
 	uiexClient := uiexutil.ClientFromContext(ctx)
 
-	machines, _, err := flapsClient.ListFlyAppsMachines(ctx, appName)
+	var machines []*fly.Machine
+	err := tracing.WorkflowPhaseWithCode(ctx, "lookup_machines", tracing.WorkflowErrorMachineList, func(ctx context.Context) error {
+		var err error
+		machines, _, err = flapsClient.ListFlyAppsMachines(ctx, appName)
+		return err
+	})
 	if err != nil {
 		return err
 	}
@@ -44,7 +49,7 @@ func runMachinesScaleCount(ctx context.Context, appName string, appConfig *appco
 		return m.Config != nil
 	})
 
-	releases, err := uiexClient.ListReleases(ctx, appName, 25)
+	releases, err := tracing.WorkflowStepWithCode(ctx, "lookup_releases", tracing.WorkflowErrorScaleConfiguration, func(ctx context.Context) ([]uiex.Release, error) { return uiexClient.ListReleases(ctx, appName, 25) })
 	if err != nil {
 		return err
 	}
@@ -52,7 +57,7 @@ func runMachinesScaleCount(ctx context.Context, appName string, appConfig *appco
 	if latest, ok := lo.Find(releases, func(r uiex.Release) bool { return r.Status == "complete" }); ok {
 		latestCompleteRelease = fly.Release{ID: latest.ID, Version: latest.Version, ImageRef: latest.ImageRef}
 	} else {
-		return fmt.Errorf("this app has no complete releases. Run `fly deploy` to create one and rerun this command")
+		return tracing.WithWorkflowErrorCode(fmt.Errorf("this app has no complete releases. Run `fly deploy` to create one and rerun this command"), tracing.WorkflowErrorScaleReleaseMissing)
 	}
 
 	var regions []string
