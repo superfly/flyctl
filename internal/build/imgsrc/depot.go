@@ -133,13 +133,36 @@ func (d *DepotBuilder) Run(ctx context.Context, _ *dockerClientFactory, streams 
 }
 
 func depotBuild(ctx context.Context, streams *iostreams.IOStreams, opts ImageOptions, dockerfilePath string, buildState *build, scope depotBuilderScope, provisionTimeout time.Duration) (*DeploymentImage, error) {
-	image, retryable, err := depotBuildAttempt(ctx, streams, opts, dockerfilePath, buildState, scope, provisionTimeout)
+	return depotBuildWithAttempt(ctx, streams, opts, dockerfilePath, buildState, scope, provisionTimeout, depotBuildAttempt)
+}
+
+type depotBuildAttemptFunc func(context.Context, *iostreams.IOStreams, ImageOptions, string, *build, depotBuilderScope, time.Duration) (*DeploymentImage, bool, error)
+
+type depotTLSHandshakeEOFFallbackError struct {
+	err error
+}
+
+func (e *depotTLSHandshakeEOFFallbackError) Error() string { return e.err.Error() }
+func (e *depotTLSHandshakeEOFFallbackError) Unwrap() error { return e.err }
+
+func isDepotTLSHandshakeEOFFallback(err error) bool {
+	var fallbackErr *depotTLSHandshakeEOFFallbackError
+
+	return errors.As(err, &fallbackErr)
+}
+
+func depotBuildWithAttempt(ctx context.Context, streams *iostreams.IOStreams, opts ImageOptions, dockerfilePath string, buildState *build, scope depotBuilderScope, provisionTimeout time.Duration, attempt depotBuildAttemptFunc) (*DeploymentImage, error) {
+	image, retryable, err := attempt(ctx, streams, opts, dockerfilePath, buildState, scope, provisionTimeout)
 	if !retryable || contextEnded(ctx) {
 		return image, err
 	}
+	firstAttemptTLSHandshakeEOF := buildState.BuilderMeta.DepotConnectionStage == "tls_handshake" && isDepotTLSHandshakeEOF(err)
 
 	fmt.Fprintln(streams.ErrOut, "Retrying the image build once with a fresh Depot build...")
-	image, _, err = depotBuildAttempt(ctx, streams, opts, dockerfilePath, buildState, scope, provisionTimeout)
+	image, _, err = attempt(ctx, streams, opts, dockerfilePath, buildState, scope, provisionTimeout)
+	if firstAttemptTLSHandshakeEOF && buildState.BuilderMeta.DepotConnectionStage == "tls_handshake" && isDepotTLSHandshakeEOF(err) {
+		err = &depotTLSHandshakeEOFFallbackError{err: err}
+	}
 
 	return image, err
 }

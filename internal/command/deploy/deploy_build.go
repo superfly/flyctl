@@ -130,6 +130,7 @@ func determineImage(ctx context.Context, app *flaps.App, appConfig *appconfig.Co
 		useWG, recreateBuilder,
 		imgsrc.WithProvisioner(provisioner),
 		imgsrc.WithDockerfileMaterializer(dockerfileMaterializer),
+		imgsrc.WithDepotFallback(flag.GetString(ctx, "depot") == "auto"),
 	)
 	defer func() { usedWireguard = resolver.UsedWireguard() }()
 
