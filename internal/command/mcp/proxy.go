@@ -82,6 +82,9 @@ choose ` + "`--sse`" + ` or ` + "`--stream`" + `.
 
 With ` + "`--inspector`" + `, it opens the MCP Inspector through ` + "`npx`" + `
 instead, which needs Node.js installed.
+
+The credential can also come from FLY_MCP_BEARER_TOKEN, or FLY_MCP_USER and
+FLY_MCP_PASSWORD; flags take precedence over the environment.
 `
 		usage = "proxy"
 	)
@@ -149,9 +152,9 @@ entry. For a server that uses HTTP basic auth, pass ` + "`--user`" + ` and
 func getInfo(ctx context.Context) mcpProxy.ProxyInfo {
 	proxyInfo := mcpProxy.ProxyInfo{
 		Url:         flag.GetString(ctx, "url"),
-		BearerToken: flag.GetString(ctx, "bearer-token"),
-		User:        flag.GetString(ctx, "user"),
-		Password:    flag.GetString(ctx, "password"),
+		BearerToken: firstNonEmpty(flag.GetString(ctx, "bearer-token"), os.Getenv(envMCPBearerToken)),
+		User:        firstNonEmpty(flag.GetString(ctx, "user"), os.Getenv(envMCPUser)),
+		Password:    firstNonEmpty(flag.GetString(ctx, "password"), os.Getenv(envMCPPassword)),
 		Instance:    flag.GetString(ctx, "instance"),
 		Mode:        "passthru", // Default mode is passthru
 		Timeout:     flag.GetInt(ctx, "timeout"),
@@ -189,6 +192,29 @@ func entryArg(entry map[string]any, name string) string {
 	return ""
 }
 
+// firstNonEmpty returns the first value that is not blank. Flags win over the
+// environment, so callers pass the flag first.
+func firstNonEmpty(values ...string) string {
+	for _, value := range values {
+		if strings.TrimSpace(value) != "" {
+			return value
+		}
+	}
+
+	return ""
+}
+
+// entryEnv returns a value from the env block of an MCP client configuration
+// entry. New entries carry credentials there so they never appear in the
+// arguments of the spawned proxy.
+func entryEnv(entry map[string]any, name string) string {
+	env, _ := entry["env"].(map[string]any)
+
+	value, _ := env[name].(string)
+
+	return value
+}
+
 func runInspect(ctx context.Context) error {
 	proxyInfo := getInfo(ctx)
 
@@ -208,12 +234,15 @@ func runInspect(ctx context.Context) error {
 		}
 		if proxyInfo.BearerToken == "" {
 			proxyInfo.BearerToken, _ = mcpConfig["bearer-token"].(string)
+			if proxyInfo.BearerToken == "" {
+				proxyInfo.BearerToken = entryEnv(mcpConfig, envMCPBearerToken)
+			}
 		}
 		if proxyInfo.User == "" {
-			proxyInfo.User = entryArg(mcpConfig, "--user")
+			proxyInfo.User = firstNonEmpty(entryArg(mcpConfig, "--user"), entryEnv(mcpConfig, envMCPUser))
 		}
 		if proxyInfo.Password == "" {
-			proxyInfo.Password = entryArg(mcpConfig, "--password")
+			proxyInfo.Password = firstNonEmpty(entryArg(mcpConfig, "--password"), entryEnv(mcpConfig, envMCPPassword))
 		}
 	} else if len(configPaths) > 1 {
 		return fmt.Errorf("multiple MCP client configuration files specified. Please specify at most one")
