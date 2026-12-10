@@ -37,7 +37,9 @@ func TestMayAlreadyBeStarting(t *testing.T) {
 		{http.StatusConflict, "aborted: machine still attempting to start", true},
 		{http.StatusConflict, "machine still attempting to start", true},
 		{http.StatusRequestTimeout, "deadline_exceeded: machine still starting", true},
+		{http.StatusRequestTimeout, "deadline_exceeded: failed to wait for machine to be started", true},
 		{http.StatusRequestTimeout, "machine still starting", false},
+		{http.StatusRequestTimeout, "failed to wait for machine to be started", false},
 		{http.StatusConflict, "deadline_exceeded: machine still starting", false},
 	} {
 		err := fmt.Errorf("start: %w", &flaps.FlapsError{ResponseStatusCode: tc.status, OriginalError: errors.New(tc.message)})
@@ -49,6 +51,14 @@ func TestMayAlreadyBeStarting(t *testing.T) {
 }
 
 func TestStartSelectedAfterRequestTimeout(t *testing.T) {
+	testStartSelectedAfterRequestTimeout(t, "deadline_exceeded: machine still starting")
+}
+
+func TestStartSelectedAfterInitWaitTimeout(t *testing.T) {
+	testStartSelectedAfterRequestTimeout(t, "deadline_exceeded: failed to wait for machine to be started")
+}
+
+func testStartSelectedAfterRequestTimeout(t *testing.T, message string) {
 	const path = "/v1/apps/test-app/machines/test-machine"
 	starts, waits := 0, 0
 	client, err := flaps.NewWithOptions(t.Context(), flaps.NewClientOpts{Transport: startTransport(func(r *http.Request) (*http.Response, error) {
@@ -57,7 +67,7 @@ func TestStartSelectedAfterRequestTimeout(t *testing.T) {
 		case "POST " + path + "/start":
 			starts++
 			status = http.StatusRequestTimeout
-			body = `{"error":"deadline_exceeded: machine still starting"}`
+			body = fmt.Sprintf(`{"error":%q}`, message)
 		case "GET " + path + "/wait":
 			waits++
 			require.Equal(t, "v1", r.URL.Query().Get("version"))
@@ -78,6 +88,29 @@ func TestStartSelectedAfterRequestTimeout(t *testing.T) {
 	require.Equal(t, 1, starts)
 	require.Equal(t, 1, waits)
 	require.Contains(t, out.String(), "test-machine has been started")
+}
+
+func TestStartOnlyRewritesCapacityErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		err        error
+	}{
+		{"capacity", "lack of capacity", errors.New("could not reserve resource for machine: insufficient memory")},
+		{"start timeout", "failed to wait for machine to be started", &flaps.FlapsError{
+			ResponseStatusCode: http.StatusRequestTimeout,
+			OriginalError:      errors.New("deadline_exceeded: failed to wait for machine to be started"),
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &mock.FlapsClient{
+				StartFunc: func(context.Context, string, string, string) (*fly.MachineStartResponse, error) {
+					return nil, tc.err
+				},
+			}
+			err := Start(flapsutil.NewContextWithClient(t.Context(), client), "app", &fly.Machine{ID: "machine"})
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
 }
 
 func TestStartAfterRefusal(t *testing.T) {
