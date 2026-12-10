@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -16,6 +17,11 @@ import (
 	"github.com/superfly/flyctl/ip"
 )
 
+const (
+	ReadyAddressEnvKey = "FLYCTL_INTERNAL_PROXY_READY_ADDRESS"
+	ReadyAddressPrefix = "FLYCTL_PROXY_READY="
+)
+
 type ConnectParams struct {
 	AppName          string
 	OrganizationSlug string
@@ -26,6 +32,7 @@ type ConnectParams struct {
 	PromptInstance   bool
 	DisableSpinner   bool
 	Network          string
+	ReadyWriter      io.Writer
 }
 
 // Binds to a local port and runs a proxy to a remote address over Wireguard.
@@ -163,7 +170,15 @@ func NewServer(ctx context.Context, p *ConnectParams) (*Server, error) {
 		}
 	}
 
-	fmt.Fprintf(io.Out, "Proxying localhost:%s to remote %s\n", localPort, remoteAddr)
+	if p.ReadyWriter != nil {
+		if _, err := fmt.Fprintln(p.ReadyWriter, ReadyAddressPrefix+listener.Addr().String()); err != nil {
+			_ = listener.Close()
+
+			return nil, fmt.Errorf("reporting proxy listener address: %w", err)
+		}
+	} else {
+		fmt.Fprintf(io.Out, "Proxying localhost:%s to remote %s\n", localPort, remoteAddr)
+	}
 
 	return &Server{
 		Addr:     remoteAddr,

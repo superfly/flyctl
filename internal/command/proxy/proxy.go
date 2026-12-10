@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -164,7 +165,17 @@ func run(ctx context.Context) (err error) {
 		ctx = watchStdinAndAbortOnClose(ctx)
 	}
 
-	return proxy.Connect(ctx, params)
+	if os.Getenv(proxy.ReadyAddressEnvKey) == "" {
+		return proxy.Connect(ctx, params)
+	}
+	params.ReadyWriter = os.Stdout
+
+	server, err := proxy.NewServer(ctx, params)
+	if err != nil {
+		return err
+	}
+
+	return server.ProxyServer(ctx)
 }
 
 // Asynchronously watches stdin and abort when it closes.
