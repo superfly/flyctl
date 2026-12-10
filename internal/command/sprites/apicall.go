@@ -12,6 +12,7 @@ import (
 	"time"
 
 	sprites "github.com/superfly/sprites-go"
+	"go.opentelemetry.io/otel/propagation"
 )
 
 // apiHeaderTimeout bounds how long apiCall waits for the API to start its
@@ -73,6 +74,7 @@ func (s *session) send(ctx context.Context, client *http.Client, method, path st
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	propagation.TraceContext{}.Inject(ctx, propagation.HeaderCarrier(req.Header))
 
 	resp, err := client.Do(req)
 	if err != nil {

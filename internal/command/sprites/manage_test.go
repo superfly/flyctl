@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"slices"
@@ -13,6 +15,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/propagation"
 
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flyerr"
@@ -179,6 +182,54 @@ func TestCreate(t *testing.T) {
 	assert.Contains(t, e.errOut.String(), "Open one with: fly sprites console --sprite my-sprite --org acme\n")
 
 	assert.Equal(t, []string{"env:dev", "team:web"}, api.sprites["my-sprite"].info["labels"])
+}
+
+// Ensure the SDK and direct HTTP create requests carry the command's W3C context.
+func TestCreatePropagatesTraceContext(t *testing.T) {
+	const traceparent = "00-12345678901234567890123456789012-1234567890123456-01"
+	const tracestate = "fly=test"
+	for _, tt := range []struct {
+		name       string
+		createArgs []string
+		wantConfig bool
+	}{
+		{name: "SDK"},
+		{name: "direct", createArgs: []string{"--max-cpus", "4"}, wantConfig: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost && r.URL.Path == "/v1/sprites" {
+					assert.Equal(t, traceparent, r.Header.Get("traceparent"))
+					assert.Equal(t, tracestate, r.Header.Get("tracestate"))
+
+					var body struct {
+						Config map[string]any `json:"config"`
+					}
+					if assert.NoError(t, json.NewDecoder(r.Body).Decode(&body)) {
+						assert.Equal(t, tt.wantConfig, len(body.Config) > 0)
+					}
+					jsonReply(w, http.StatusCreated, map[string]any{"name": "my-sprite", "backend": "compute_provider"})
+
+					return
+				}
+
+				http.NotFound(w, r)
+			}))
+			defer api.Close()
+
+			args := append([]string{"--skip-console", "my-sprite"}, tt.createArgs...)
+			e := newEnv(t, newCreate(), args...)
+			t.Setenv(tokenEnv, "test-token")
+			t.Setenv("SPRITES_API_URL", api.URL)
+
+			ctx := propagation.TraceContext{}.Extract(e.ctx, propagation.MapCarrier{"traceparent": traceparent, "tracestate": tracestate})
+			s, err := newSession(ctx)
+			require.NoError(t, err)
+			defer s.close(ctx)
+
+			require.NoError(t, runCreate(ctx, s))
+		})
+	}
 }
 
 func TestCreateSaysWhenAnAgentSkipsTheConsole(t *testing.T) {
