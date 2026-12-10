@@ -575,12 +575,10 @@ func (c *Client) waitForDNS(parent context.Context, dialer Dialer, slug, host, n
 
 	if !flag.GetBool(parent, "quiet") {
 		io.StartProgressIndicatorMsg(fmt.Sprintf("Waiting for host %s", host))
+		defer io.StopProgressIndicator()
 	}
 	ctx, cancel := context.WithTimeoutCause(parent, timeout, fmt.Errorf("waiting for agent DNS: %w", context.DeadlineExceeded))
 	defer cancel()
-	if !flag.GetBool(parent, "quiet") {
-		io.StopProgressIndicator()
-	}
 
 	for {
 		if _, err = c.Resolve(ctx, slug, host, network); err == nil {
