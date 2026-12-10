@@ -65,6 +65,13 @@ func TestWriteFileAtomicallyUsesProtectedOwnerOnlyDACL(t *testing.T) {
 	if !entrySID.Equals(user.User.Sid) {
 		t.Fatalf("file access granted to %s, want current user %s", entrySID, user.User.Sid)
 	}
+	owner, _, err := descriptor.Owner()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if owner == nil || !owner.Equals(user.User.Sid) {
+		t.Fatalf("file owned by %s, want current user %s", owner, user.User.Sid)
+	}
 
 	if data, err := os.ReadFile(path); err != nil || string(data) != "secret\n" {
 		t.Fatalf("read protected file: data=%q err=%v", data, err)

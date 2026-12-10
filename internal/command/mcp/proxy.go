@@ -2,20 +2,30 @@ package mcp
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 
 	"github.com/spf13/cobra"
+	"github.com/superfly/flyctl/helpers"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/command"
 	mcpProxy "github.com/superfly/flyctl/internal/command/mcp/proxy"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flag/flagnames"
+)
+
+const (
+	inspectorProxyInfoFileEnvKey = "FLYCTL_INTERNAL_MCP_PROXY_INFO_FILE"
+	inspectorProxyInfoFilePrefix = "flyctl-mcp-proxy-info-"
+	maxInspectorProxyInfoSize    = 64 << 10
 )
 
 var sharedProxyFlags = flag.Set{
@@ -169,6 +179,13 @@ func getInfo(ctx context.Context) mcpProxy.ProxyInfo {
 
 func runProxy(ctx context.Context) error {
 	proxyInfo := getInfo(ctx)
+	handedOffInfo, err := consumeInspectorProxyInfo()
+	if err != nil {
+		return fmt.Errorf("reading MCP Inspector proxy configuration: %w", err)
+	}
+	if handedOffInfo != nil {
+		proxyInfo = *handedOffInfo
+	}
 
 	return runProxyOrInspect(ctx, proxyInfo, flag.GetBool(ctx, "inspector"))
 }
@@ -187,6 +204,16 @@ func entryArg(entry map[string]any, name string) string {
 	}
 
 	return ""
+}
+
+func mcpProxyInfoFromEntry(entry map[string]any) mcpProxy.ProxyInfo {
+	proxyInfo := mcpProxy.ProxyInfo{Mode: "passthru"}
+	proxyInfo.Url, _ = entry["url"].(string)
+	proxyInfo.BearerToken, _ = entry["bearer-token"].(string)
+	proxyInfo.User = entryArg(entry, "--user")
+	proxyInfo.Password = entryArg(entry, "--password")
+
+	return proxyInfo
 }
 
 func runInspect(ctx context.Context) error {
@@ -247,35 +274,20 @@ func runProxyOrInspect(ctx context.Context, proxyInfo mcpProxy.ProxyInfo, inspec
 			return fmt.Errorf("failed to find executable: %w", err)
 		}
 
-		args := []string{"@modelcontextprotocol/inspector@latest", flyctl, "mcp", "proxy", "--url", proxyInfo.Url}
-
-		if proxyInfo.BearerToken != "" {
-			args = append(args, "--bearer-token", proxyInfo.BearerToken)
+		proxyInfoPath, cleanup, err := writeInspectorProxyInfo(proxyInfo)
+		if err != nil {
+			return fmt.Errorf("preparing MCP Inspector proxy configuration: %w", err)
 		}
-		if proxyInfo.User != "" {
-			args = append(args, "--user", proxyInfo.User)
-		}
-		if proxyInfo.Password != "" {
-			args = append(args, "--password", proxyInfo.Password)
-		}
-		if proxyInfo.Instance != "" {
-			args = append(args, "--instance", proxyInfo.Instance)
-		}
-		switch proxyInfo.Mode {
-		case "sse":
-			args = append(args, "--sse")
-		case "stream":
-			args = append(args, "--stream")
-		}
-		if proxyInfo.Timeout > 0 {
-			args = append(args, "--timeout", fmt.Sprintf("%d", proxyInfo.Timeout))
-		}
-		if proxyInfo.Ping {
-			args = append(args, "--ping")
-		}
+		defer cleanup()
 
 		// Launch MCP inspector
+		args := []string{"@modelcontextprotocol/inspector@latest"}
+		for _, assignment := range inspectorTempEnv(proxyInfoPath) {
+			args = append(args, "-e", assignment)
+		}
+		args = append(args, "-e", inspectorProxyInfoFileEnvKey+"="+proxyInfoPath, flyctl, "mcp", "proxy")
 		cmd := exec.Command("npx", args...)
+		cmd.Env = withoutEnv(os.Environ(), inspectorProxyInfoFileEnvKey)
 		cmd.Stdin = os.Stdin
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
@@ -323,6 +335,121 @@ func runProxyOrInspect(ctx context.Context, proxyInfo mcpProxy.ProxyInfo, inspec
 	}
 
 	return nil
+}
+
+func writeInspectorProxyInfo(proxyInfo mcpProxy.ProxyInfo) (string, func(), error) {
+	data, err := json.Marshal(proxyInfo)
+	if err != nil {
+		return "", nil, err
+	}
+	if len(data) > maxInspectorProxyInfoSize {
+		return "", nil, fmt.Errorf("MCP Inspector proxy configuration is too large")
+	}
+
+	placeholder, err := os.CreateTemp("", inspectorProxyInfoFilePrefix+"*")
+	if err != nil {
+		return "", nil, err
+	}
+	path, err := filepath.Abs(placeholder.Name())
+	if err != nil {
+		_ = placeholder.Close()
+		_ = os.Remove(placeholder.Name())
+
+		return "", nil, err
+	}
+	cleanup := func() {
+		_ = placeholder.Close()
+		_ = os.Remove(path)
+	}
+	if err := placeholder.Close(); err != nil {
+		cleanup()
+
+		return "", nil, err
+	}
+	if err := helpers.WriteFileAtomically(path, data, 0o600); err != nil {
+		cleanup()
+
+		return "", nil, err
+	}
+
+	return path, cleanup, nil
+}
+
+// consumeInspectorProxyInfo removes the handoff from this child's environment,
+// but leaves the file for sibling proxy processes the Inspector may start after
+// a reconnect. The Inspector launcher removes it when npx exits.
+func consumeInspectorProxyInfo() (*mcpProxy.ProxyInfo, error) {
+	path, ok := os.LookupEnv(inspectorProxyInfoFileEnvKey)
+	if !ok {
+		return nil, nil
+	}
+	if err := os.Unsetenv(inspectorProxyInfoFileEnvKey); err != nil {
+		return nil, err
+	}
+	file, info, err := openInspectorProxyInfoFile(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	data, err := io.ReadAll(io.LimitReader(file, maxInspectorProxyInfoSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxInspectorProxyInfoSize || info.Size() > maxInspectorProxyInfoSize {
+		return nil, fmt.Errorf("MCP Inspector proxy configuration %q is too large", path)
+	}
+
+	var proxyInfo mcpProxy.ProxyInfo
+	if err := json.Unmarshal(data, &proxyInfo); err != nil {
+		return nil, err
+	}
+
+	return &proxyInfo, nil
+}
+
+func openInspectorProxyInfoFile(path string) (*os.File, os.FileInfo, error) {
+	tempDir, err := filepath.Abs(os.TempDir())
+	if err != nil {
+		return nil, nil, err
+	}
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return nil, nil, fmt.Errorf("invalid MCP Inspector proxy configuration path %q", path)
+	}
+	if filepath.Dir(path) != tempDir || !strings.HasPrefix(filepath.Base(path), inspectorProxyInfoFilePrefix) {
+		return nil, nil, fmt.Errorf("invalid MCP Inspector proxy configuration path %q", path)
+	}
+
+	linkInfo, err := os.Lstat(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !linkInfo.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("MCP Inspector proxy configuration %q is not a regular file", path)
+	}
+
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+
+		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() || !os.SameFile(linkInfo, info) {
+		_ = file.Close()
+
+		return nil, nil, fmt.Errorf("MCP Inspector proxy configuration %q changed while opening", path)
+	}
+	if err := validateInspectorProxyInfoPermissions(file, info); err != nil {
+		_ = file.Close()
+
+		return nil, nil, err
+	}
+
+	return file, info, nil
 }
 
 // resolveProxy starts the proxy process and returns the new URL
