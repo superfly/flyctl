@@ -37,11 +37,13 @@ func (id id) String() string {
 }
 
 type session struct {
-	srv    *server
-	conn   net.Conn
-	logger *log.Logger
-	id     id
-	tokens *tokens.Tokens
+	srv              *server
+	conn             net.Conn
+	logger           *log.Logger
+	id               id
+	tokens           *tokens.Tokens
+	diagnosticErrors bool
+	failureOperation string
 }
 
 var errUnsupportedCommand = agent.ErrUnsupportedCommand
@@ -108,6 +110,15 @@ func (s *session) runCommand(ctx context.Context) {
 		handler = (*session).kill
 	case "ping":
 		handler = (*session).ping
+	case "establish-diagnostics":
+		s.diagnosticErrors, s.failureOperation = true, "tunnel_establish"
+		handler = (*session).establish
+	case "reestablish-diagnostics":
+		s.diagnosticErrors, s.failureOperation = true, "tunnel_establish"
+		handler = (*session).reestablish
+	case "probe-diagnostics":
+		s.diagnosticErrors, s.failureOperation = true, "tunnel_probe"
+		handler = (*session).probe
 	case "establish":
 		handler = (*session).establish
 	case "reestablish":
@@ -157,10 +168,11 @@ func (s *session) ping(_ context.Context, args ...string) {
 	}
 
 	_ = s.marshal(agent.PingResponse{
-		Version:    buildinfo.Version().String(),
-		PID:        os.Getpid(),
-		Background: s.srv.Background,
-		TokenMode:  s.srv.TokenMode,
+		Version:          buildinfo.Version().String(),
+		PID:              os.Getpid(),
+		Background:       s.srv.Background,
+		TokenMode:        s.srv.TokenMode,
+		ErrorDiagnostics: true,
 	})
 }
 
@@ -172,6 +184,7 @@ func (s *session) doEstablish(ctx context.Context, recycle bool, args ...string)
 	}
 	s.logger.Printf("establishing tunnel for %s, %s", args[0], args[1])
 
+	s.failureOperation = "organization_lookup"
 	org, err := s.fetchOrg(ctx, args[0])
 	if err != nil {
 		s.error(err)
@@ -179,6 +192,7 @@ func (s *session) doEstablish(ctx context.Context, recycle bool, args ...string)
 		return
 	}
 
+	s.failureOperation = "tunnel_establish"
 	tunnel, err := s.srv.buildTunnel(ctx, org, recycle, args[1], s.getClient(ctx), s.tokens)
 	if err != nil {
 		s.error(err)
@@ -281,11 +295,13 @@ func (s *session) probe(ctx context.Context, args ...string) {
 		return
 	}
 
+	s.failureOperation = "organization_lookup"
 	slug, err := s.tunnelSlug(ctx, args[0])
 	if err != nil {
 		s.error(err)
 		return
 	}
+	s.failureOperation = "tunnel_probe"
 	if err := s.srv.probeTunnel(ctx, slug, args[1]); err != nil {
 		s.error(err)
 
@@ -670,6 +686,16 @@ func (s *session) getTokens() *tokens.Tokens {
 }
 
 func (s *session) error(err error) bool {
+	if s.diagnosticErrors {
+		reason, status := diagnosticFailureReason(err)
+		data, marshalErr := json.Marshal(agent.ErrorDiagnosticsResponse{
+			Message: err.Error(), Operation: s.failureOperation, Reason: reason, HTTPStatusCode: status,
+		})
+		if marshalErr == nil {
+			return s.reply("err", string(data))
+		}
+	}
+
 	return s.reply("err", err.Error())
 }
 
