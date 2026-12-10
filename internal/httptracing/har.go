@@ -2,10 +2,12 @@ package httptracing
 
 import (
 	"encoding/json"
-	"github.com/haileys/go-harlog"
-	"github.com/superfly/flyctl/terminal"
 	"net/http"
 	"os"
+
+	"github.com/haileys/go-harlog"
+	"github.com/superfly/flyctl/helpers"
+	"github.com/superfly/flyctl/terminal"
 )
 
 type harOpt struct {
@@ -44,7 +46,7 @@ func Finish() {
 		return
 	}
 
-	err = os.WriteFile(har.Path, harJson, 0644)
+	err = helpers.WriteFileAtomically(har.Path, harJson, 0o600)
 	if err != nil {
 		terminal.Warnf("error writing HAR: %v\n", err)
 	}
