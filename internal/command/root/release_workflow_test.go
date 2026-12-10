@@ -51,7 +51,7 @@ func TestReleaseWorkflowOnlyExecutesTrustedCommits(t *testing.T) {
 	require.Equal(t, map[string]string{"contents": "read"}, workflow.Permissions)
 
 	meta := workflow.Jobs["meta"]
-	require.Equal(t, `(github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository) || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master')`, strings.Join(strings.Fields(meta.If), " "))
+	require.Equal(t, `(github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_repository.full_name == github.repository && github.event.workflow_run.head_branch == 'master') || (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master')`, strings.Join(strings.Fields(meta.If), " "))
 	requireCheckoutRef(t, "meta", meta, releaseSHA)
 	verifyIndex := requireRun(t, "meta", meta, "git merge-base --is-ancestor \"$RELEASE_SHA\" refs/remotes/origin/master")
 	setupIndex := requireAction(t, "meta", meta, "actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5")
@@ -77,12 +77,15 @@ func TestManualReleaseDispatchesTrustedWorkflow(t *testing.T) {
 
 	script := string(data)
 	require.Contains(t, script, "release_sha=$(git rev-parse HEAD)")
+	branchGuard := strings.Index(script, `if [[ "$BRANCH" != "master" ]]`)
 	preflight := strings.Index(script, "gh auth status --active --hostname github.com")
 	push := strings.Index(script, `git push "${ORIGIN}" tag "$new_version"`)
 	dispatch := strings.Index(script, `gh workflow run release.yml --ref master -f "release_sha=${release_sha}"`)
+	require.NotEqual(t, -1, branchGuard)
 	require.NotEqual(t, -1, preflight)
 	require.NotEqual(t, -1, push)
 	require.NotEqual(t, -1, dispatch)
+	require.Less(t, branchGuard, push, "non-master releases must be rejected before the tag is pushed")
 	require.Less(t, preflight, push, "GitHub authentication must be checked before the tag is pushed")
 	require.Less(t, push, dispatch, "the release tag must exist before the workflow is dispatched")
 }

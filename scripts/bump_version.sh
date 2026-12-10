@@ -22,23 +22,8 @@ elif [[ $(git status --porcelain -b | grep -e "ahead" -e "behind") != "" ]]; the
 fi
 
 BRANCH="$(git rev-parse --abbrev-ref HEAD)"
-if [[ "$prerel" == "prerel" && "$BRANCH" != "prerelease" ]]; then
-#  echo "❌ Sorry, you can only cut a pre-release from the 'prelease' branch"
-#  echo "Run 'git checkout prerelease && git pull origin prerelease' and try again."
-#  exit 1
-  echo "⚠️ Pre-releases should be cut from the 'prerelease' branch"
-  echo "Please make sure you're not overwriting someone else's prerelease!"
-  echo
-  read -p "Release anyway? " -n 1 -r
-  echo
-  if [[ $REPLY =~ ^[^Yy]$ ]]; then
-    echo Aborting.
-    exit 1
-  fi
-fi
-
-if [[ "$prerel" != "prerel" && "$BRANCH" != "master" && "$BRANCH" != "main" ]]; then
-  echo "❌ Sorry, you can only cut a release from the 'master' branch"
+if [[ "$BRANCH" != "master" ]]; then
+  echo "❌ Sorry, you can only cut a release or prerelease from the 'master' branch"
   echo "Run 'git checkout master && git pull origin master' and try again."
   exit 1
 fi
