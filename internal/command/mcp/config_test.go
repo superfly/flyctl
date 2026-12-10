@@ -114,7 +114,7 @@ func TestUpdateConfig_writesConfigAt0600_freshFile(t *testing.T) {
 	}
 	path := filepath.Join(t.TempDir(), "client", "mcp.json")
 
-	if err := UpdateConfig(context.Background(), path, "", "flyctl", "flyctl", []string{"mcp", "server"}); err != nil {
+	if err := UpdateConfig(context.Background(), path, "", "flyctl", "flyctl", []string{"mcp", "server"}, nil); err != nil {
 		t.Fatalf("UpdateConfig: %v", err)
 	}
 
@@ -136,7 +136,7 @@ func TestUpdateConfig_appliesPermsToExistingFile(t *testing.T) {
 		t.Fatalf("seed config: %v", err)
 	}
 
-	if err := UpdateConfig(context.Background(), path, "", "flyctl", "flyctl", []string{"mcp", "server"}); err != nil {
+	if err := UpdateConfig(context.Background(), path, "", "flyctl", "flyctl", []string{"mcp", "server"}, nil); err != nil {
 		t.Fatalf("UpdateConfig: %v", err)
 	}
 
@@ -189,7 +189,7 @@ func TestUpdateConfig_rewriteIsInvisibleThroughOldHandle(t *testing.T) {
 	}
 	defer old.Close()
 
-	if err := UpdateConfig(context.Background(), path, "", "flyctl", "flyctl", []string{"mcp", "server"}); err != nil {
+	if err := UpdateConfig(context.Background(), path, "", "flyctl", "flyctl", []string{"mcp", "server"}, nil); err != nil {
 		t.Fatalf("UpdateConfig: %v", err)
 	}
 

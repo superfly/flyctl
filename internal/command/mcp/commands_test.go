@@ -90,6 +90,22 @@ func entryArgs(t *testing.T, path, server string) []string {
 	return parsed.McpServers[server].Args
 }
 
+func entryEnvValue(t *testing.T, path, server, name string) string {
+	t.Helper()
+
+	data, err := os.ReadFile(path)
+	require.NoError(t, err)
+	var parsed struct {
+		McpServers map[string]struct {
+			Env map[string]string `json:"env"`
+		} `json:"mcpServers"`
+	}
+	require.NoError(t, json.Unmarshal(data, &parsed))
+	require.Contains(t, parsed.McpServers, server)
+
+	return parsed.McpServers[server].Env[name]
+}
+
 func argAfter(args []string, name string) string {
 	if i := slices.Index(args, name); i >= 0 && i+1 < len(args) {
 		return args[i+1]
@@ -107,16 +123,40 @@ func TestAddWithoutClientLeavesSecretsAlone(t *testing.T) {
 	require.Empty(t, *calls)
 }
 
-func TestAddWritesGivenPassword(t *testing.T) {
+func TestAddWritesGivenPasswordToEnv(t *testing.T) {
 	recordFlyctl(t)
 	config := filepath.Join(t.TempDir(), "mcp.json")
 	ctx := testCommand(t, NewAdd(), "--url", "https://my-mcp.fly.dev", "--config", config, "--user", "bob", "--password", "s3cret")
 	ctx = appconfig.WithConfig(ctx, &appconfig.Config{AppName: "my-mcp"})
 
 	require.NoError(t, runAdd(ctx))
+
+	require.Equal(t, "bob", entryEnvValue(t, config, "my-mcp", envMCPUser))
+	require.Equal(t, "s3cret", entryEnvValue(t, config, "my-mcp", envMCPPassword))
+
+	// Credentials must not be readable from the spawned process arguments.
 	args := entryArgs(t, config, "my-mcp")
-	require.Equal(t, "bob", argAfter(args, "--user"))
-	require.Equal(t, "s3cret", argAfter(args, "--password"))
+	require.NotContains(t, args, "--user")
+	require.NotContains(t, args, "--password")
+}
+
+func TestAddKeepsBearerTokenOutOfArgs(t *testing.T) {
+	calls := recordFlyctl(t)
+	config := filepath.Join(t.TempDir(), "mcp.json")
+	ctx := testCommand(t, NewAdd(), "--url", "https://my-mcp.fly.dev", "--config", config)
+	ctx = appconfig.WithConfig(ctx, &appconfig.Config{AppName: "my-mcp"})
+
+	require.NoError(t, runAdd(ctx))
+
+	args := entryArgs(t, config, "my-mcp")
+	require.NotContains(t, args, "--bearer-token")
+
+	token := entryEnvValue(t, config, "my-mcp", envMCPBearerToken)
+	require.NotEmpty(t, token)
+
+	// The env value is the same token that was stored as the app secret.
+	require.Len(t, *calls, 1)
+	require.Contains(t, strings.Join((*calls)[0], " "), "FLY_MCP_BEARER_TOKEN="+token)
 }
 
 // releaseClient answers the query for an app's released configuration.
@@ -334,4 +374,38 @@ func TestSelectServerAndConfigNonInteractiveHintWorks(t *testing.T) {
 			require.Equal(t, zedPath(t), paths[0].Path)
 		})
 	}
+}
+
+func TestInspectReadsCredentialFromEnvEntry(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("npx is faked with a shell script")
+	}
+
+	bin := t.TempDir()
+	out := filepath.Join(bin, "args")
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "npx"), fmt.Appendf(nil, "#!/bin/sh\nprintf '%%s\\n' \"$@\" > '%s'\n", out), 0o755))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	ctx := testCommand(t, NewInspect(), "--zed", "--server", "my-mcp")
+
+	path := zedPath(t)
+	data, err := json.Marshal(map[string]any{
+		"context_servers": map[string]any{
+			"my-mcp": map[string]any{
+				"command": "flyctl",
+				"args":    []string{"mcp", "proxy", "--url", "https://my-mcp.fly.dev"},
+				"env":     map[string]string{envMCPBearerToken: "env-token"},
+			},
+		},
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.MkdirAll(filepath.Dir(path), 0o755))
+	require.NoError(t, os.WriteFile(path, data, 0o600))
+
+	require.NoError(t, runInspect(ctx))
+
+	raw, err := os.ReadFile(out)
+	require.NoError(t, err)
+	args := strings.Split(string(raw), "\n")
+	require.Equal(t, "env-token", argAfter(args, "--bearer-token"))
 }

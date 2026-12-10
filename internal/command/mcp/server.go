@@ -148,7 +148,7 @@ func runServer(ctx context.Context) error {
 
 		if len(configs) > 0 {
 			for _, config := range configs {
-				UpdateConfig(ctx, config.Path, config.ConfigName, server, flyctl, args)
+				UpdateConfig(ctx, config.Path, config.ConfigName, server, flyctl, args, nil)
 			}
 		}
 
