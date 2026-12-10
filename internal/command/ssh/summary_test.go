@@ -154,3 +154,39 @@ func TestSummarySelectionPreservesConfirmedAppMismatch(t *testing.T) {
 	require.ErrorContains(t, err, "belongs to app other-app")
 	require.Equal(t, tracing.WorkflowErrorSSHMachineAppMismatch, tracing.WorkflowErrorCodeFor(err))
 }
+
+// Ensure cancellation survives both summary-list selection and live confirmation
+// after rate limiting; the earlier 429 cannot replace the returned cause.
+func TestSummarySelectionPreservesCancellation(t *testing.T) {
+	for _, where := range []string{"summary list", "target lookup", "confirmation"} {
+		t.Run(where, func(t *testing.T) {
+			flags := pflag.NewFlagSet("ssh", pflag.ContinueOnError)
+			flags.String("machine", "target", "")
+			flags.String("region", "", "")
+			flags.String("process-group", "", "")
+			flags.Bool("select", false, "")
+			streams, _, _, _ := iostreams.Test()
+			ctx := flag.NewContext(iostreams.NewContext(t.Context(), streams), flags)
+			ctx = flyutil.NewContextWithClient(ctx, &mock.Client{GetMachineFunc: func(context.Context, string) (*fly.GqlMachine, error) { return nil, context.Canceled }})
+			client := &mock.FlapsClient{
+				ListActiveFunc: func(context.Context, string) ([]*fly.Machine, error) {
+					return nil, &flaps.FlapsError{ResponseStatusCode: 429, OriginalError: errors.New("rate limited")}
+				},
+				ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
+					if where == "summary list" {
+						return nil, context.Canceled
+					}
+					if where == "target lookup" {
+						return nil, nil
+					}
+					return []*fly.Machine{{ID: "target", InstanceID: "current", State: "started", IncompleteConfig: &fly.MachineConfig{}}}, nil
+				},
+				GetFunc: func(context.Context, string, string) (*fly.Machine, error) { return nil, context.Canceled },
+			}
+			got, err := selectMachine(flapsutil.NewContextWithClient(ctx, client), &flaps.App{Name: "demo"})
+			require.Nil(t, got)
+			require.ErrorIs(t, err, context.Canceled)
+			require.Equal(t, tracing.WorkflowErrorCanceled, tracing.WorkflowErrorCodeFor(err))
+		})
+	}
+}
