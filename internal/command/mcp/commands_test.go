@@ -305,9 +305,15 @@ func TestInspectReadsCredentialsFromEntry(t *testing.T) {
 	args := strings.Split(strings.TrimSpace(string(data)), "\n")
 	require.Equal(t, "@modelcontextprotocol/inspector@latest", args[0])
 	require.Equal(t, []string{"mcp", "proxy"}, args[len(args)-2:])
-	require.True(t, slices.ContainsFunc(args, func(arg string) bool {
+	handoffIndex := slices.IndexFunc(args, func(arg string) bool {
 		return strings.HasPrefix(arg, inspectorProxyInfoFileEnvKey+"=")
-	}))
+	})
+	require.NotEqual(t, -1, handoffIndex)
+	handoffArg := args[handoffIndex]
+	handoffPath := strings.TrimPrefix(handoffArg, inspectorProxyInfoFileEnvKey+"=")
+	for _, assignment := range inspectorTempEnv(handoffPath) {
+		require.Contains(t, args, assignment)
+	}
 	require.NotContains(t, string(data), "https://my-mcp.fly.dev")
 	require.NotContains(t, string(data), "bob")
 	require.NotContains(t, string(data), "s3cret")
@@ -319,11 +325,38 @@ func TestInspectReadsCredentialsFromEntry(t *testing.T) {
 	require.Equal(t, "https://my-mcp.fly.dev", proxyInfo.Url)
 	require.Equal(t, "bob", proxyInfo.User)
 	require.Equal(t, "s3cret", proxyInfo.Password)
+	require.NoFileExists(t, handoffPath)
 
 	// `fly mcp list` prints what configExtract returns.
 	entry, err := configExtract(ConfigPath{Path: zedPath(t), ConfigName: "context_servers"}, "my-mcp")
 	require.NoError(t, err)
 	require.NotContains(t, entry, "password")
+}
+
+func TestProxyUsesInspectorHandoff(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("npx is faked with a shell script")
+	}
+
+	bin := t.TempDir()
+	proxyInfoOut := filepath.Join(bin, "proxy-info")
+	script := fmt.Appendf(nil, "#!/bin/sh\nfor arg in \"$@\"; do case \"$arg\" in %s=*) cp \"${arg#*=}\" '%s';; esac; done\n", inspectorProxyInfoFileEnvKey, proxyInfoOut)
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "npx"), script, 0o755))
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	handedOff := mcpProxy.ProxyInfo{Url: "https://handoff.example/mcp", BearerToken: "handoff-secret", Mode: "passthru"}
+	path, cleanup, err := writeInspectorProxyInfo(handedOff)
+	require.NoError(t, err)
+	t.Cleanup(cleanup)
+	t.Setenv(inspectorProxyInfoFileEnvKey, path)
+	ctx := testCommand(t, NewProxy(), "--inspector", "--url", "https://flag.example/mcp")
+
+	require.NoError(t, runProxy(ctx))
+	data, err := os.ReadFile(proxyInfoOut)
+	require.NoError(t, err)
+	var got mcpProxy.ProxyInfo
+	require.NoError(t, json.Unmarshal(data, &got))
+	require.Equal(t, handedOff, got)
 }
 
 func TestLaunchInspectorKeepsCredentialsOutOfArguments(t *testing.T) {
@@ -447,6 +480,16 @@ func TestInspectorProxyInfoHandoffRejectsUnsafeFiles(t *testing.T) {
 		_, err = consumeInspectorProxyInfo()
 		require.ErrorContains(t, err, "is not a regular file")
 	})
+}
+
+func TestInspectorProxyInfoHandoffRejectsFileOutsideTempDirectory(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, inspectorProxyInfoFilePrefix+"outside")
+	require.NoError(t, os.WriteFile(path, []byte(`{"Url":"https://example.com"}`), 0o600))
+	t.Setenv(inspectorProxyInfoFileEnvKey, path)
+
+	_, err := consumeInspectorProxyInfo()
+	require.ErrorContains(t, err, "invalid MCP Inspector proxy configuration path")
 }
 
 func TestInspectorProxyInfoHandoffRejectsOversizedConfiguration(t *testing.T) {
