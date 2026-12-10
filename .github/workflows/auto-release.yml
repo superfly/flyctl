@@ -14,13 +14,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout master branch
-        uses: actions/checkout@v7.0.1
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-tags: true
           fetch-depth: "0"
 
       - name: Bump version
-        uses: superfly/github-tag-action@v1.67.0-fork
+        uses: superfly/github-tag-action@8bc39420fb4de4bbf8b749279629e8f1fb380a86 # v1.67.0-fork
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           WITH_V: true
