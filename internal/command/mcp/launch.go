@@ -36,11 +36,12 @@ name derived from the command, and gets a random suffix if that name is
 taken. This creates billable resources; remove them with
 ` + "`fly mcp destroy`" + `.
 
+By default, launch sets a random bearer token on the app before deploying it.
 With a client flag (such as ` + "`--claude`" + `) or ` + "`--config`" + ` (an absolute path),
-the server is also added to that client's config with ` + "`fly mcp add`" + `, which
-by default sets up bearer-token authentication. Without one (and without
-` + "`--inspector`" + `, which also runs ` + "`fly mcp add`" + `), no client is configured
-and no token is generated.
+the server and token are also written to that client's config. Without one,
+the generated token is not retained locally; use ` + "`fly mcp add`" + ` later to rotate it
+and configure a client. Pass ` + "`--bearer-token=false`" + ` to explicitly deploy without
+authentication.
 `
 		usage = "launch command"
 	)
@@ -371,6 +372,15 @@ func runLaunch(ctx context.Context) error {
 		// If the inspector flag is set, capture the MCP client configuration
 		log.Debug("Adding inspector to MCP client configuration")
 		args = append(args, "--config", tmpConfig)
+	}
+
+	authEnabled := flag.GetBool(ctx, "bearer-token") || flag.GetString(ctx, "user") != ""
+	if len(args) == 0 && authEnabled {
+		log.Debug("Using a temporary MCP client configuration to set up authentication")
+		args = append(args, "--config", tmpConfig)
+	}
+	if !authEnabled {
+		log.Warn("Launching MCP server without authentication")
 	}
 
 	if len(args) == 0 {
