@@ -2,8 +2,6 @@
 
 set -euo pipefail
 
-ORIGIN=${ORIGIN:-origin}
-
 bump=${1:-patch}
 
 prerel=${2:-none}
@@ -30,15 +28,9 @@ fi
 
 git fetch
 if [[ "$(git rev-parse HEAD 2>&1)" != "$(git rev-parse '@{u}' 2>&1)" ]]; then
-  echo "There are upstream commits that won't be included in this release."
-  echo "You probably want to exit, run 'git pull', then release."
-  echo
-  read -p "Release anyway? " -n 1 -r
-  echo
-  if [[ $REPLY =~ ^[^Yy]$ ]]; then
-    echo Aborting.
-    exit 1
-  fi
+  echo "Error: master is not up to date with its upstream branch."
+  echo "Run 'git pull' and try again."
+  exit 1
 fi
 
 dir="$( cd "$( dirname "${BASH_SOURCE[0]}" )" && pwd )"
@@ -74,7 +66,8 @@ then
   release_sha=$(git rev-parse HEAD)
   command -v gh >/dev/null || { echo "Error: gh is required to start the release workflow."; exit 1; }
   gh auth status --active --hostname github.com >/dev/null
-  git tag -m "release ${new_version}" -a "$new_version" && git push "${ORIGIN}" tag "$new_version"
-  gh workflow run release.yml --ref master -f "release_sha=${release_sha}"
+  gh workflow run publish-release.yml --ref master \
+    -f "release_tag=${new_version}" \
+    -f "release_sha=${release_sha}"
   echo "done"
 fi

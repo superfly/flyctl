@@ -1,35 +1,30 @@
-name: Build & Release
+name: Publish flyctl release
 
 on:
-  workflow_run:
-    workflows: ["Automatically release a new version of flyctl"]
-    types:
-      - completed
-
   workflow_dispatch:
     inputs:
+      release_tag:
+        description: Version tag to publish
+        required: true
+        type: string
       release_sha:
-        description: Commit containing the release tag
+        description: Commit to publish
         required: true
         type: string
 
 permissions:
   contents: read
 
-# concurrency:
-#   group: ${{ github.workflow }}-${{ github.ref }}
-#   cancel-in-progress: true
+concurrency:
+  group: publish-release-${{ inputs.release_tag }}
+  cancel-in-progress: false
 
 jobs:
   meta:
-    if: >-
-      (github.event_name == 'workflow_run' &&
-       github.event.workflow_run.conclusion == 'success' &&
-       github.event.workflow_run.head_repository.full_name == github.repository &&
-       github.event.workflow_run.head_branch == 'master') ||
-      (github.event_name == 'workflow_dispatch' &&
-       github.ref == 'refs/heads/master')
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       sha_short: ${{ steps.gen.outputs.sha_short }}
       json: ${{ steps.gen.outputs.json }}
@@ -40,18 +35,28 @@ jobs:
         with:
           fetch-depth: 0
           fetch-tags: true
-          ref: ${{ inputs.release_sha || github.event.workflow_run.head_sha }}
+          ref: ${{ inputs.release_sha }}
       - name: Verify release commit
         env:
-          RELEASE_SHA: ${{ inputs.release_sha || github.event.workflow_run.head_sha }}
+          RELEASE_SHA: ${{ inputs.release_sha }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
         run: |
+          git check-ref-format "refs/tags/$RELEASE_TAG"
+          case "$RELEASE_TAG" in v*) ;; *) exit 1 ;; esac
           test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
           git fetch --no-tags origin refs/heads/master:refs/remotes/origin/master
           git merge-base --is-ancestor "$RELEASE_SHA" refs/remotes/origin/master
+          if git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG"; then
+            test "$(git rev-list -n 1 "$RELEASE_TAG")" = "$RELEASE_SHA"
+          else
+            git tag "$RELEASE_TAG" "$RELEASE_SHA"
+          fi
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: "go.mod"
       - name: Generate release meta
+        env:
+          FLYCTL_RELEASE_REF: refs/tags/${{ inputs.release_tag }}
         run: |
           go run ./tools/version show > release.json
       - name: Output release meta
@@ -71,7 +76,6 @@ jobs:
     needs: meta
     permissions:
       contents: read
-      packages: write
     strategy:
       matrix:
         GOOS: [linux, windows, darwin]
@@ -80,23 +84,23 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          ref: ${{ inputs.release_sha || github.event.workflow_run.head_sha }}
+          fetch-tags: true
+          ref: ${{ inputs.release_sha }}
+      - name: Prepare release tag
+        env:
+          RELEASE_SHA: ${{ inputs.release_sha }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          if git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG"; then
+            test "$(git rev-list -n 1 "$RELEASE_TAG")" = "$RELEASE_SHA"
+          else
+            git tag "$RELEASE_TAG" "$RELEASE_SHA"
+          fi
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: "go.mod"
       - name: Place wintun.dll
         run: cp -r deps/wintun/bin/amd64/wintun.dll ./
-      - name: Login to Docker Hub
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          username: ${{ secrets.FLYIOBUILDS_DOCKERHUB_USERNAME }}
-          password: ${{ secrets.FLYIOBUILDS_DOCKERHUB_TOKEN }}
-      - name: Login to GitHub Container Registry
-        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
       - name: Run GoReleaser
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
@@ -104,39 +108,54 @@ jobs:
           version: "~> v2"
           args: release --clean -f .goreleaser.2.yml --fail-fast --split
         env:
+          GORELEASER_CURRENT_TAG: ${{ inputs.release_tag }}
           GORELEASER_KEY: ${{ secrets.GORELEASER_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GGOOS: ${{ matrix.GOOS }}
+      - name: Preserve split artifact metadata
+        env:
+          GOOS: ${{ matrix.GOOS }}
+        run: tar -C dist -czf "dist-$GOOS.tar.gz" "$GOOS"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: dist-${{ matrix.GOOS }}
-          path: dist/${{ matrix.GOOS }}
+          path: dist-${{ matrix.GOOS }}.tar.gz
+          if-no-files-found: error
+          overwrite: true
 
   release:
     runs-on: ubuntu-latest
     needs: [meta, build]
     permissions:
       contents: write
+      packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          ref: ${{ inputs.release_sha || github.event.workflow_run.head_sha }}
+          fetch-tags: true
+          ref: ${{ inputs.release_sha }}
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: "go.mod"
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: dist-linux
-          path: dist/linux
+          path: .release-parts/linux
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: dist-darwin
-          path: dist/darwin
+          path: .release-parts/darwin
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: dist-windows
-          path: dist/windows
+          path: .release-parts/windows
+      - name: Restore split artifact metadata
+        run: |
+          mkdir -p dist
+          for archive in .release-parts/*/dist-*.tar.gz; do
+            tar -xzf "$archive" -C dist
+          done
       - name: Write release meta
         env:
           RELEASE_JSON: ${{ needs.meta.outputs.json }}
@@ -150,6 +169,35 @@ jobs:
             dist/**/*.tar.gz
           retention-days: 1
           overwrite: true
+      - name: Publish release tag
+        env:
+          RELEASE_SHA: ${{ inputs.release_sha }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          remote_tag=$(git ls-remote origin "refs/tags/$RELEASE_TAG^{}" | awk '{print $1}')
+          if [ -z "$remote_tag" ]; then
+            remote_tag=$(git ls-remote --refs origin "refs/tags/$RELEASE_TAG" | awk '{print $1}')
+          fi
+          if [ -n "$remote_tag" ]; then
+            test "$remote_tag" = "$RELEASE_SHA"
+            if ! git rev-parse --verify --quiet "refs/tags/$RELEASE_TAG"; then
+              git tag "$RELEASE_TAG" "$RELEASE_SHA"
+            fi
+          else
+            git tag "$RELEASE_TAG" "$RELEASE_SHA"
+            git push origin "refs/tags/$RELEASE_TAG"
+          fi
+      - name: Login to Docker Hub
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          username: ${{ secrets.FLYIOBUILDS_DOCKERHUB_USERNAME }}
+          password: ${{ secrets.FLYIOBUILDS_DOCKERHUB_TOKEN }}
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
       - name: Github release
         uses: goreleaser/goreleaser-action@a4f02ab5355a589de60d917a659ce617ed19b3de # v7.3.0
         with:
@@ -157,6 +205,7 @@ jobs:
           version: "~> v2"
           args: continue --merge
         env:
+          GORELEASER_CURRENT_TAG: ${{ inputs.release_tag }}
           GORELEASER_KEY: ${{ secrets.GORELEASER_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GGOOS: ${{ matrix.GOOS }}

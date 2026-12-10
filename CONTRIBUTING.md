@@ -66,6 +66,10 @@ or a full release with:
 
 `scripts/bump_version.sh`
 
+Both commands must run from an up-to-date `master` checkout. They dispatch the
+trusted release workflow, which creates and publishes the requested tag after
+verifying that its commit is on `master`.
+
 
 # Committing to flyctl
 

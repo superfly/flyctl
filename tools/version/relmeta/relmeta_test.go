@@ -4,6 +4,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 // type testRepo struct {
@@ -152,6 +153,47 @@ import (
 // 	assert.Equal(t, expected, meta.Tag)
 // 	assert.Equal(t, &expectedVer, meta.Version)
 // }
+
+func TestCurrentTagUsesExactGitHubTagRef(t *testing.T) {
+	repo := newGitRepo(t.TempDir())
+	for _, args := range [][]string{
+		{"init"},
+		{"config", "user.name", "flyctl test"},
+		{"config", "user.email", "flyctl-test@example.com"},
+		{"commit", "--allow-empty", "-m", "release"},
+	} {
+		_, err := repo.runGit(args...)
+		require.NoError(t, err)
+	}
+
+	sha, err := repo.runGit("rev-parse", "HEAD")
+	require.NoError(t, err)
+	for _, tag := range []string{"v0.5.32", "v0.5.32-pre-1"} {
+		_, err = repo.runGit("tag", tag)
+		require.NoError(t, err)
+	}
+
+	tag, err := repo.currentTag("refs/tags/v0.5.32", sha)
+	require.NoError(t, err)
+	require.Equal(t, "v0.5.32", tag)
+
+	_, err = repo.runGit("commit", "--allow-empty", "-m", "later")
+	require.NoError(t, err)
+	laterSHA, err := repo.runGit("rev-parse", "HEAD")
+	require.NoError(t, err)
+
+	_, err = repo.currentTag("refs/tags/v0.5.32", laterSHA)
+	require.ErrorContains(t, err, "points to")
+}
+
+func TestGitRefUsesExplicitReleaseRef(t *testing.T) {
+	t.Setenv("GITHUB_REF", "refs/heads/master")
+	t.Setenv("FLYCTL_RELEASE_REF", "refs/tags/v0.5.32")
+
+	ref, err := newGitRepo(t.TempDir()).gitRef()
+	require.NoError(t, err)
+	require.Equal(t, "refs/tags/v0.5.32", ref)
+}
 
 func TestChannelFromRef_CI(t *testing.T) {
 	tests := []struct {

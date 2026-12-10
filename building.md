@@ -6,9 +6,9 @@ There are two version types, in line with semver. Releases with major.minor.patc
 
 The process has been for a release
 
-scripts/bump-version.sh [increment field]
+scripts/bump_version.sh [increment field]
 
-the version field named (major/minor/patch (the default)) would be incremented and the act of the new tag being pushed trigger a goreleaser instance to publish.
+the version field named (major/minor/patch (the default)) is incremented and the trusted release workflow creates the new tag and publishes it. Pushing a tag directly does not publish a release.
 
 With prerel support, a new optional parameter, prerel can be used along with the version field. It's action depends on the current version number.
 
