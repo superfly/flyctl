@@ -11,6 +11,8 @@ import (
 )
 
 func TestWriteFileAtomicallyUsesProtectedOwnerOnlyDACL(t *testing.T) {
+	const fileAllAccess = 0x1f01ff
+
 	path := filepath.Join(t.TempDir(), "secret.json")
 	if err := WriteFileAtomically(path, []byte("secret\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -46,7 +48,7 @@ func TestWriteFileAtomicallyUsesProtectedOwnerOnlyDACL(t *testing.T) {
 	if err := windows.GetAce(dacl, 0, &ace); err != nil {
 		t.Fatal(err)
 	}
-	if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE || ace.Mask != windows.GENERIC_ALL {
+	if ace.Header.AceType != windows.ACCESS_ALLOWED_ACE_TYPE || ace.Mask != fileAllAccess {
 		t.Fatalf("unexpected access entry: type=%d mask=%#x", ace.Header.AceType, ace.Mask)
 	}
 
