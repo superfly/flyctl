@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"io/fs"
+	"os"
 	"sync"
 	"time"
 
@@ -24,6 +25,7 @@ const (
 	metricsBaseURLEnvKey       = "FLY_METRICS_BASE_URL"
 	syntheticsBaseURLEnvKey    = "FLY_SYNTHETICS_BASE_URL"
 	AccessTokenEnvKey          = "FLY_ACCESS_TOKEN"
+	AccessTokenFileEnvKey      = "FLY_ACCESS_TOKEN_FILE"
 	AccessTokenFileKey         = "access_token"
 	MetricsTokenEnvKey         = "FLY_METRICS_TOKEN"
 	MetricsTokenFileKey        = "metrics_token"
@@ -59,6 +61,9 @@ const (
 // Instances of Config are safe for concurrent use.
 type Config struct {
 	mu sync.RWMutex
+	// accessTokenFromFile records that a parent flyctl process supplied the
+	// token for this invocation, rather than loading a saved login.
+	accessTokenFromFile bool
 
 	// APIBaseURL denotes the base URL of the API.
 	APIBaseURL string
@@ -134,10 +139,56 @@ func Load(ctx context.Context, path string) (*Config, error) {
 	// Apply config from the environment, overriding anything from the file
 	cfg.applyEnv()
 
+	// Apply a one-shot token handed off by a parent flyctl process. This must
+	// override the ordinary environment, just as the --access-token flag did
+	// before the handoff moved out of process arguments.
+	if err := cfg.applyAccessTokenFile(); err != nil {
+		return nil, err
+	}
+
 	// Finally, apply command line options, overriding any previous setting
 	cfg.applyFlags(flagctx.FromContext(ctx))
 
 	return cfg, nil
+}
+
+// applyAccessTokenFile consumes a token file created for this process. Clear
+// the environment entry before returning so long-running flyctl processes do
+// not pass a stale handoff to descendants.
+func (cfg *Config) applyAccessTokenFile() error {
+	path, ok := os.LookupEnv(AccessTokenFileEnvKey)
+	if !ok {
+		return nil
+	}
+	if err := os.Unsetenv(AccessTokenFileEnvKey); err != nil {
+		return err
+	}
+	if path == "" {
+		return nil
+	}
+
+	token, err := os.ReadFile(path)
+	removeErr := os.Remove(path)
+	if err != nil {
+		return err
+	}
+	if removeErr != nil && !errors.Is(removeErr, fs.ErrNotExist) {
+		return removeErr
+	}
+
+	cfg.Tokens = tokens.Parse(string(token))
+	cfg.accessTokenFromFile = true
+
+	return nil
+}
+
+// AccessTokenFromFile reports whether this invocation consumed the internal
+// one-shot token handoff used for flyctl child processes.
+func (cfg *Config) AccessTokenFromFile() bool {
+	cfg.mu.RLock()
+	defer cfg.mu.RUnlock()
+
+	return cfg.accessTokenFromFile
 }
 
 // applyEnv sets the properties of cfg which may be set via environment

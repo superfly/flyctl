@@ -657,6 +657,9 @@ func hasExternallySuppliedToken(ctx context.Context) bool {
 	if env.First(config.AccessTokenEnvKey, config.APITokenEnvKey) != "" {
 		return true
 	}
+	if config.AccessTokenFromFile(ctx) {
+		return true
+	}
 
 	return flag.GetString(ctx, flagnames.AccessToken) != ""
 }

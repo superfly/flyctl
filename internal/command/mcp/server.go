@@ -57,10 +57,10 @@ address other machines can reach.
 With a client flag (such as ` + "`--claude`" + `) or ` + "`--config`" + `, the server doesn't
 start: instead an entry named "flyctl" (or ` + "`--server`" + `) is written to that
 client's config, which runs ` + "`fly mcp server`" + `. With ` + "`--stream`" + ` or ` + "`--sse`" + `,
-the entry instead connects to http://localhost at ` + "`--port`" + ` and contains
-your access token; start that server separately, by running this command
-with the same flag and port and no client flag. ` + "`--inspector`" + ` opens the
-MCP Inspector through ` + "`npx`" + `.
+the entry instead connects to 127.0.0.1 at ` + "`--port`" + `; start that
+server separately, by running this command with the same transport and port
+and no client flag. The server uses the Fly access token supplied when it
+starts. ` + "`--inspector`" + ` opens the MCP Inspector through ` + "`npx`" + `.
 
 This is distinct from the hosted Fly MCP server that ` + "`fly setup agent`" + `
 configures.
@@ -142,22 +142,7 @@ func runServer(ctx context.Context) error {
 		args := []string{"mcp", "server"}
 
 		if stream || sse {
-			args = []string{
-				"mcp",
-				"proxy",
-				"--url",
-				fmt.Sprintf("http://localhost:%d", flag.GetInt(ctx, "port")),
-			}
-
-			if token := getAccessToken(ctx); token != "" {
-				args = append(args, "--bearer-token", token)
-			}
-
-			if stream {
-				args = append(args, "--stream")
-			} else {
-				args = append(args, "--sse")
-			}
+			args = localProxyArgs(flag.GetInt(ctx, "port"), stream)
 		}
 
 		if len(configs) > 0 {
@@ -171,20 +156,12 @@ func runServer(ctx context.Context) error {
 
 			// If sse or stream, start flyctl mcp server in the background
 			if stream || sse {
-				args := []string{"mcp", "server", "--port", strconv.Itoa(flag.GetInt(ctx, "port"))}
-
-				if token := getAccessToken(ctx); token != "" {
-					args = append(args, "--access-token", token)
+				args := localServerArgs(flag.GetInt(ctx, "port"), stream)
+				cmd, cleanup, err := commandWithAccessToken(flyctl, args, getAccessToken(ctx))
+				if err != nil {
+					return fmt.Errorf("failed to prepare flyctl mcp server credentials: %w", err)
 				}
-
-				if stream {
-					args = append(args, "--stream")
-				} else {
-					args = append(args, "--sse")
-				}
-
-				cmd := exec.Command(flyctl, args...)
-				cmd.Env = os.Environ()
+				defer cleanup()
 				cmd.Stdout = os.Stdout
 				cmd.Stderr = os.Stderr
 				if err := cmd.Start(); err != nil {
@@ -221,6 +198,7 @@ func runServer(ctx context.Context) error {
 		"FlyMCP 🚀",
 		buildinfo.Info().Version.String(),
 	)
+	defaultToken := getAccessToken(ctx)
 
 	// Register commands
 	for _, cmd := range COMMANDS {
@@ -348,13 +326,14 @@ func runServer(ctx context.Context) error {
 				fmt.Fprintf(os.Stderr, "Executing flyctl command: %v\n", cmdArgs)
 			}
 
-			// If auth token is present in context, add --access-token flag
-			if token, ok := ctx.Value(authTokenKey).(string); ok && token != "" {
-				cmdArgs = append(cmdArgs, "--access-token", token)
+			// Execute the command with the request token, or the server's
+			// configured token when the request did not provide one.
+			token := commandAccessToken(ctx, defaultToken)
+			execCmd, cleanup, err := commandWithAccessToken(flyctl, cmdArgs, token)
+			if err != nil {
+				return nil, fmt.Errorf("failed to prepare command credentials: %w", err)
 			}
-
-			// Execute the command
-			execCmd := exec.Command(flyctl, cmdArgs...)
+			defer cleanup()
 			output, err := execCmd.CombinedOutput()
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "Error executing flyctl: %v\nOutput: %s\n", err, string(output))
@@ -454,10 +433,6 @@ func runServer(ctx context.Context) error {
 		)
 	}
 
-	if defaultToken := getAccessToken(ctx); defaultToken != "" {
-		ctx = context.WithValue(ctx, authTokenKey, defaultToken)
-	}
-
 	if stream || sse {
 		port := flag.GetInt(ctx, "port")
 		var start func(string) error
@@ -512,6 +487,96 @@ func runServer(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+func localProxyArgs(port int, stream bool) []string {
+	endpoint := "/sse"
+	if stream {
+		endpoint = "/mcp"
+	}
+	args := []string{
+		"mcp",
+		"proxy",
+		"--url",
+		fmt.Sprintf("http://127.0.0.1:%d%s", port, endpoint),
+	}
+	if stream {
+		return append(args, "--stream")
+	}
+
+	return append(args, "--sse")
+}
+
+func localServerArgs(port int, stream bool) []string {
+	args := []string{"mcp", "server", "--port", strconv.Itoa(port)}
+	if stream {
+		return append(args, "--stream")
+	}
+
+	return append(args, "--sse")
+}
+
+func commandAccessToken(ctx context.Context, defaultToken string) string {
+	if token, _ := ctx.Value(authTokenKey).(string); token != "" {
+		return token
+	}
+
+	return defaultToken
+}
+
+// commandWithAccessToken passes a token through an owner-only temporary file
+// rather than exposing it in the child process's arguments. config.Load removes
+// the file as soon as the child consumes it; cleanup covers startup failures.
+func commandWithAccessToken(name string, args []string, token string) (*exec.Cmd, func(), error) {
+	cmd := exec.Command(name, args...)
+	if token == "" {
+		cmd.Env = withoutEnv(os.Environ(), config.AccessTokenFileEnvKey)
+
+		return cmd, func() {}, nil
+	}
+
+	tokenFile, err := os.CreateTemp("", "flyctl-access-token-*")
+	if err != nil {
+		return nil, nil, err
+	}
+	path := tokenFile.Name()
+	cleanup := func() {
+		_ = tokenFile.Close()
+		_ = os.Remove(path)
+	}
+
+	if err := tokenFile.Chmod(0o600); err != nil {
+		cleanup()
+
+		return nil, nil, err
+	}
+	if _, err := tokenFile.WriteString(token); err != nil {
+		cleanup()
+
+		return nil, nil, err
+	}
+	if err := tokenFile.Close(); err != nil {
+		cleanup()
+
+		return nil, nil, err
+	}
+
+	cmd.Env = append(withoutEnv(os.Environ(), config.AccessTokenFileEnvKey), config.AccessTokenFileEnvKey+"="+path)
+
+	return cmd, cleanup, nil
+}
+
+func withoutEnv(environ []string, key string) []string {
+	prefix := key + "="
+	filtered := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		if !strings.HasPrefix(entry, prefix) {
+			filtered = append(filtered, entry)
+		}
+
+	}
+
+	return filtered
 }
 
 func getAccessToken(ctx context.Context) string {

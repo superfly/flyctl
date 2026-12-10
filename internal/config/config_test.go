@@ -10,6 +10,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/flyctl/internal/flag/flagctx"
+	"github.com/superfly/flyctl/internal/flag/flagnames"
 )
 
 // TestSendMetricsPrecedence tests that the env var overrides the config file if present
@@ -158,6 +159,52 @@ func TestSyntheticsAgentPrecedence(t *testing.T) {
 				tt.expectedValue, tt.envValue, tt.setEnv, tt.configValue)
 		})
 	}
+}
+
+func TestAccessTokenFileOverridesEnvironmentAndIsConsumed(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, FileName)
+	require.NoError(t, os.WriteFile(configPath, []byte("access_token: saved-token\n"), 0o600))
+	t.Setenv(AccessTokenEnvKey, "environment-token")
+
+	tokenPath := filepath.Join(dir, "handoff")
+	require.NoError(t, os.WriteFile(tokenPath, []byte("handoff-token"), 0o600))
+	t.Setenv(AccessTokenFileEnvKey, tokenPath)
+
+	ctx := flagctx.NewContext(context.Background(), pflag.NewFlagSet("test", pflag.ContinueOnError))
+	cfg, err := Load(ctx, configPath)
+	require.NoError(t, err)
+	assert.Equal(t, "handoff-token", cfg.Tokens.GraphQL())
+	assert.True(t, cfg.AccessTokenFromFile())
+	_, ok := os.LookupEnv(AccessTokenFileEnvKey)
+	assert.False(t, ok)
+	_, err = os.Stat(tokenPath)
+	assert.ErrorIs(t, err, os.ErrNotExist)
+}
+
+func TestAccessTokenFlagOverridesTokenFile(t *testing.T) {
+	dir := t.TempDir()
+	tokenPath := filepath.Join(dir, "handoff")
+	require.NoError(t, os.WriteFile(tokenPath, []byte("handoff-token"), 0o600))
+	t.Setenv(AccessTokenFileEnvKey, tokenPath)
+
+	flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	flags.String(flagnames.AccessToken, "", "")
+	require.NoError(t, flags.Set(flagnames.AccessToken, "flag-token"))
+	ctx := flagctx.NewContext(context.Background(), flags)
+	cfg, err := Load(ctx, filepath.Join(dir, FileName))
+	require.NoError(t, err)
+	assert.Equal(t, "flag-token", cfg.Tokens.GraphQL())
+}
+
+func TestMissingAccessTokenFileFailsAfterClearingHandoff(t *testing.T) {
+	t.Setenv(AccessTokenFileEnvKey, filepath.Join(t.TempDir(), "missing"))
+	ctx := flagctx.NewContext(context.Background(), pflag.NewFlagSet("test", pflag.ContinueOnError))
+
+	_, err := Load(ctx, filepath.Join(t.TempDir(), FileName))
+	require.Error(t, err)
+	_, ok := os.LookupEnv(AccessTokenFileEnvKey)
+	assert.False(t, ok)
 }
 
 // Helper functions
