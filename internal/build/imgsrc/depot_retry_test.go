@@ -271,6 +271,38 @@ func TestDepotBuildRetry(t *testing.T) {
 	}
 }
 
+func TestDepotBuildFallbackEligibility(t *testing.T) {
+	handshakeEOF := status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: EOF"`)
+	unknownAuthority := status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: x509: certificate signed by unknown authority"`)
+	connectionTimeout := status.Error(codes.Unavailable, "error reading from server: read tcp 10.0.0.2:443: connection timed out")
+	for _, tc := range []struct {
+		name   string
+		stages [2]string
+		errs   [2]error
+		want   bool
+	}{
+		{name: "both workers reach TLS EOF limit", stages: [2]string{"tls_handshake", "tls_handshake"}, errs: [2]error{handshakeEOF, handshakeEOF}, want: true},
+		{name: "first worker has unknown authority", stages: [2]string{"tls_handshake", "tls_handshake"}, errs: [2]error{unknownAuthority, handshakeEOF}},
+		{name: "first worker has connection timeout", stages: [2]string{"tcp_connect", "tls_handshake"}, errs: [2]error{connectionTimeout, handshakeEOF}},
+		{name: "second worker has another error", stages: [2]string{"tls_handshake", "tcp_connect"}, errs: [2]error{handshakeEOF, connectionTimeout}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			streams, _, _, _ := iostreams.Test()
+			buildState := newBuild(42, false)
+			attempts := 0
+			_, err := depotBuildWithAttempt(t.Context(), streams, ImageOptions{}, "", buildState, DepotBuilderScopeOrganization, time.Second, func(_ context.Context, _ *iostreams.IOStreams, _ ImageOptions, _ string, state *build, _ depotBuilderScope, _ time.Duration) (*DeploymentImage, bool, error) {
+				state.BuilderMeta.DepotConnectionStage = tc.stages[attempts]
+				err := tc.errs[attempts]
+				attempts++
+
+				return nil, true, err
+			})
+			require.Equal(t, 2, attempts)
+			require.Equal(t, tc.want, isDepotTLSHandshakeEOFFallback(err))
+		})
+	}
+}
+
 // Ensure a pending Depot acquisition stops reporting health before flyctl
 // finishes that build and requests a fresh one.
 func TestDepotPendingAcquisitionStopsHealthBeforeRetry(t *testing.T) {
@@ -433,6 +465,27 @@ func serveDepotRetryWorker(t *testing.T, worker *depotRetryWorker, serverName st
 	control.RegisterControlServer(server, worker)
 	go server.Serve(listener)
 	t.Cleanup(server.Stop)
+
+	return activeConnection("tcp://"+listener.Addr().String(), serverName, certPEM, keyPEM)
+}
+
+func serveDepotHandshakeEOF(t *testing.T, serverName string) *cliv1.GetBuildKitConnectionResponse {
+	t.Helper()
+	certPEM, keyPEM := depotTestCert(t, serverName)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, listener.Close()) })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			buf := make([]byte, 4096)
+			_, _ = conn.Read(buf)
+			conn.Close()
+		}
+	}()
 
 	return activeConnection("tcp://"+listener.Addr().String(), serverName, certPEM, keyPEM)
 }
