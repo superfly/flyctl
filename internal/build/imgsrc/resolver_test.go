@@ -64,7 +64,12 @@ func TestDepotTLSHandshakeEOFFallback(t *testing.T) {
 				if tc.cancel {
 					cancel()
 				}
-				return nil, "", tc.depotErr
+				err := tc.depotErr
+				if isDepotTLSHandshakeEOF(err) {
+					err = &depotTLSHandshakeEOFFallbackError{err: err}
+				}
+
+				return nil, "", err
 			}}
 			fallback := &namedImageBuilder{name: "dockerfile", run: func(context.Context, *dockerClientFactory, *iostreams.IOStreams, ImageOptions, *build) (*DeploymentImage, string, error) {
 				fallbackRuns++

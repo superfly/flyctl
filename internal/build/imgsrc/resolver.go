@@ -342,7 +342,7 @@ func (r *Resolver) buildImageWithStrategies(ctx context.Context, streams *iostre
 			bld.FinishStrategy(s, true /* failed */, err, note)
 			if s.Name() == "depot.dev" && r.depotFallback &&
 				bld.BuilderMeta.DepotConnectionStage == "tls_handshake" &&
-				!contextEnded(ctx) && isDepotTLSHandshakeEOF(err) {
+				!contextEnded(ctx) && isDepotTLSHandshakeEOFFallback(err) {
 				fmt.Fprintln(streams.ErrOut, "Depot builder connection failed; retrying with a Docker builder...")
 				continue
 			}
