@@ -118,6 +118,23 @@ func TestLegacyDeploymentCommandsRemainCallable(t *testing.T) {
 	require.NotNil(t, wrap.RunE)
 }
 
+func TestLocalServerRemainsCallableButHiddenFromMCPHelp(t *testing.T) {
+	cmd := New()
+
+	server, _, err := cmd.Find([]string{"server"})
+	require.NoError(t, err)
+	require.Equal(t, "server", server.Name())
+	require.True(t, server.Hidden)
+	require.NotNil(t, server.RunE)
+
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"--help"})
+	require.NoError(t, cmd.Execute())
+	require.NotContains(t, out.String(), "\n  server ")
+}
+
 func TestMCPHelpOmitsLegacyDeploymentCommands(t *testing.T) {
 	cmd := New()
 	require.NotContains(t, cmd.Short, "deploy")
