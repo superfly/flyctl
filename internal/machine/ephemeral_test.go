@@ -28,6 +28,7 @@ func TestEphemeralCleanupAfterCancellation(t *testing.T) {
 			require.Equal(t, "app", app)
 			require.Equal(t, "m1", in.ID)
 			calls = append(calls, "stop")
+
 			return nil
 		},
 		WaitFunc: func(ctx context.Context, app string, id string, _ ...flaps.WaitOption) error {
