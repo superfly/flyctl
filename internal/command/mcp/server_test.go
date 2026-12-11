@@ -1,7 +1,9 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -44,6 +46,43 @@ func TestServerPolicyFlags(t *testing.T) {
 			assert.Equal(t, test.want, got)
 			assert.Equal(t, test.wantArgs, serverPolicyArgs(got))
 		})
+	}
+}
+
+func TestServerHTTPFlagsRemainAcceptedWithDeprecationWarnings(t *testing.T) {
+	for _, test := range []struct {
+		name  string
+		args  []string
+		flags []string
+	}{
+		{name: "stream", args: []string{"--stream"}, flags: []string{"stream"}},
+		{name: "sse", args: []string{"--sse"}, flags: []string{"sse"}},
+		{name: "port and bind", args: []string{"--port", "4321", "--bind-addr", "127.0.0.2"}, flags: []string{"port", "bind-addr"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			cmd := newServer()
+			var stderr bytes.Buffer
+			cmd.Flags().SetOutput(&stderr)
+
+			require.NoError(t, cmd.Flags().Parse(test.args))
+			for _, name := range test.flags {
+				f := cmd.Flags().Lookup(name)
+				require.True(t, f.Changed)
+				require.NotEmpty(t, f.Deprecated)
+				require.NotContains(t, cmd.Flags().FlagUsages(), "--"+name)
+				require.Contains(t, stderr.String(), fmt.Sprintf("Flag --%s has been deprecated", name))
+			}
+		})
+	}
+}
+
+func TestProxyHTTPFlagsRemainSupported(t *testing.T) {
+	cmd := NewProxy()
+	for _, name := range []string{"stream", "sse", flagnames.BindAddr} {
+		f := cmd.Flags().Lookup(name)
+		require.NotNil(t, f)
+		assert.Empty(t, f.Deprecated)
+		assert.Contains(t, cmd.Flags().FlagUsages(), "--"+name)
 	}
 }
 
