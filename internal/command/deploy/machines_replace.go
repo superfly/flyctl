@@ -28,7 +28,7 @@ type stagedReplacement struct {
 }
 
 func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, originalID string, original machine.LeasableMachine, input fly.LaunchMachineInput) (*fly.Machine, error) {
-	entry, _ := md.stagedReplacements.LoadOrStore(originalID, &stagedReplacement{input: input})
+	entry, resuming := md.stagedReplacements.LoadOrStore(originalID, &stagedReplacement{input: input})
 	stage := entry.(*stagedReplacement)
 	input = stage.input // Keep the original launch intent and secrets version through recovery.
 	if stage.machine == nil {
@@ -94,6 +94,19 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 	}
 
 	if !stage.destroyed {
+		if resuming {
+			// Our previous attempt released its lease. Another client may
+			// have updated, started or uncordoned this ID in the meantime.
+			fresh, err := md.flapsClient.Get(ctx, md.app.Name, replacement.ID)
+			if err != nil {
+				return nil, fmt.Errorf("checking staged Machine %s: %w", replacement.ID, err)
+			}
+			if fresh == nil || fresh.ID != replacement.ID || fresh.HostStatus != fly.HostStatusOk || replacement.InstanceID == "" ||
+				fresh.InstanceID != replacement.InstanceID || !fresh.Cordoned || fresh.State != fly.MachineStateStopped ||
+				fresh.GetMetadataByKey(replacementOriginalKey) != originalID {
+				return nil, fmt.Errorf("staged Machine %s changed before deletion of original %s", replacement.ID, originalID)
+			}
+		}
 		// Cordon is idempotent and uses the same control permission on this
 		// Machine as Start and Uncordon. Check it while the original exists.
 		if err := lm.Cordon(ctx); err != nil {

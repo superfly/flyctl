@@ -332,6 +332,7 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 		{"preserve stopped", "stopped", "", []string{"launch", "wait", "destroy", "uncordon"}},
 		{"launch response lost", "started", "launch", []string{"launch", "wait", "destroy", "start", "uncordon"}},
 		{"deletion unconfirmed", "started", "delete-denied", []string{"launch", "wait", "destroy"}},
+		{"stage changed after lease release", "started", "stage-changed", []string{"launch", "wait", "destroy"}},
 		{"destroy response lost", "started", "destroy", []string{"launch", "wait", "destroy", "destroy", "start", "uncordon"}},
 		{"restore schedule", "stopped", "schedule", []string{"launch", "wait", "destroy", "restore", "wait", "uncordon"}},
 		{"lost start response", "started", "lost-start", []string{"launch", "wait", "destroy", "start", "uncordon"}},
@@ -381,6 +382,12 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 				},
 				GetFunc: func(_ context.Context, _ string, id string) (*fly.Machine, error) {
 					require.Equal(t, replacement.ID, id)
+					if tc.fault == "stage-changed" {
+						changed := *replacement
+						changed.InstanceID = "updated-by-other-client"
+						return &changed, nil
+					}
+
 					return replacement, nil
 				},
 				ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
@@ -426,7 +433,7 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 					require.Equal(t, original.ID, input.ID)
 					require.True(t, input.Kill)
 					require.Empty(t, nonce)
-					if tc.fault == "delete-denied" {
+					if tc.fault == "delete-denied" || tc.fault == "stage-changed" {
 						return timeout
 					}
 					if originalDeleted {
@@ -474,6 +481,7 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 					if tc.fault == "no-control" {
 						return &flaps.FlapsError{ResponseStatusCode: 403, OriginalError: fmt.Errorf("insufficient control permission")}
 					}
+
 					return nil
 				},
 				DeleteMetadataFunc: func(_ context.Context, _, id, key string) error {
@@ -518,6 +526,9 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 				require.ErrorContains(t, err, "insufficient control permission")
 				require.False(t, originalDeleted)
 				require.True(t, replacement.Cordoned)
+			case "stage-changed":
+				require.Error(t, err)
+				require.False(t, originalDeleted)
 			case "delete-denied":
 				require.ErrorContains(t, err, "destroying original Machine")
 				require.False(t, originalDeleted)
