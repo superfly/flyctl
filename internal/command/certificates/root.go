@@ -396,7 +396,7 @@ func runCertificatesAdd(ctx context.Context) error {
 	appName := appconfig.NameFromContext(ctx)
 	hostname := flag.FirstArg(ctx)
 
-	resp, err := tracing.WorkflowStep(ctx, "request_certificate", func(ctx context.Context) (*fly.CertificateDetailResponse, error) {
+	resp, err := tracing.WorkflowStepWithCode(ctx, "request_certificate", tracing.WorkflowErrorCertificateRequest, func(ctx context.Context) (*fly.CertificateDetailResponse, error) {
 		return flapsClient.CreateACMECertificate(ctx, appName, fly.CreateCertificateRequest{Hostname: hostname})
 	})
 	if err != nil {
