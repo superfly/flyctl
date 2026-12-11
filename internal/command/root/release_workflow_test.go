@@ -170,6 +170,7 @@ func readWorkflow(t *testing.T, name string) releaseWorkflow {
 	require.NoError(t, err)
 	var workflow releaseWorkflow
 	require.NoError(t, yaml.Unmarshal(data, &workflow))
+
 	return workflow
 }
 
@@ -179,6 +180,7 @@ func readAutomaticWorkflow(t *testing.T) automaticReleaseWorkflow {
 	require.NoError(t, err)
 	var workflow automaticReleaseWorkflow
 	require.NoError(t, yaml.Unmarshal(data, &workflow))
+
 	return workflow
 }
 
@@ -217,6 +219,7 @@ func requireAction(t *testing.T, jobName string, job releaseWorkflowJob, want st
 		}
 	}
 	t.Fatalf("%s job does not use %s", jobName, want)
+
 	return -1
 }
 
@@ -228,6 +231,7 @@ func requireActionPrefix(t *testing.T, jobName string, job releaseWorkflowJob, p
 		}
 	}
 	t.Fatalf("%s job does not use an action with prefix %s", jobName, prefix)
+
 	return -1
 }
 
@@ -237,6 +241,7 @@ func hasActionPrefix(job releaseWorkflowJob, prefix string) bool {
 			return true
 		}
 	}
+
 	return false
 }
 
@@ -248,6 +253,7 @@ func stepNamed(t *testing.T, job releaseWorkflowJob, name string) releaseWorkflo
 		}
 	}
 	t.Fatalf("job has no step named %s", name)
+
 	return releaseWorkflowStep{}
 }
 
@@ -259,6 +265,7 @@ func requireRun(t *testing.T, jobName string, job releaseWorkflowJob, want strin
 		}
 	}
 	t.Fatalf("%s job does not run %s", jobName, want)
+
 	return -1
 }
 
@@ -271,11 +278,6 @@ func requireGoReleaserTag(t *testing.T, job releaseWorkflowJob) {
 		}
 	}
 	t.Fatal("job has no GoReleaser step")
-}
-
-func requireUpload(t *testing.T, job releaseWorkflowJob, name, path string) {
-	t.Helper()
-	requireUploadIndex(t, job, name, path)
 }
 
 func requireUploadIndex(t *testing.T, job releaseWorkflowJob, name, path string) int {
@@ -294,6 +296,7 @@ func requireUploadIndex(t *testing.T, job releaseWorkflowJob, name, path string)
 		}
 	}
 	t.Fatalf("build job does not upload %s from %s", name, path)
+
 	return -1
 }
 
