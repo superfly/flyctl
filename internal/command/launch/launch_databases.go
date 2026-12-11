@@ -182,11 +182,18 @@ func (state *launchState) createFlyPostgres(ctx context.Context) error {
 // fly launch creates. The launch plan carries no Postgres version, so the
 // cluster gets the same default as fly mpg create.
 func managedPostgresClusterRequest(orgSlug string, pgPlan *plan.ManagedPostgresPlan) flaps.CreateManagedPostgresClusterRequest {
+	// A known plan goes out as the key the API takes, in whatever case the
+	// launch plan spells it: performance, as fly mpg plans prints it, is
+	// Performance to the API (#4612). An unknown plan is sent as given.
+	mpgPlan := pgPlan.Plan
+	if key, ok := mpg.PlanKey(mpgPlan); ok {
+		mpgPlan = key
+	}
 	return flaps.CreateManagedPostgresClusterRequest{
 		OrgSlug:        orgSlug,
 		Name:           pgPlan.DbName,
 		Region:         pgPlan.Region,
-		Plan:           pgPlan.Plan,
+		Plan:           mpgPlan,
 		DiskSizeGB:     pgPlan.DiskSize,
 		PGMajorVersion: strconv.Itoa(mpgutil.DefaultPGMajorVersion),
 	}

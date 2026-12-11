@@ -79,7 +79,11 @@ func describeObjectStoragePlan(p plan.ObjectStoragePlan) (string, error) {
 func describeManagedPostgresPlan(p *plan.ManagedPostgresPlan, launchPlan *plan.LaunchPlan) (string, error) {
 	info := []string{}
 
-	planDetails, ok := mpg.MPGPlans[p.Plan]
+	var planDetails mpg.PlanDetails
+	key, ok := mpg.PlanKey(p.Plan)
+	if ok {
+		planDetails = mpg.MPGPlans[key]
+	}
 
 	if p.DbName != "" {
 		info = append(info, fmt.Sprintf("\"%s\"", p.GetDbName(launchPlan)))
