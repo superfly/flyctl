@@ -259,8 +259,20 @@ func isDepotConnectionLoss(err error) bool {
 		return false
 	}
 
-	return st.Code() == codes.Unavailable && isDepotStatusConnectionLoss(st.Message()) ||
-		st.Code() == codes.Canceled && strings.HasSuffix(st.Message(), ": Canceled: grpc: the client connection is closing")
+	if st.Code() == codes.Unavailable {
+		return isDepotStatusConnectionLoss(st.Message())
+	}
+	if st.Code() != codes.Canceled {
+		return false
+	}
+
+	switch st.Message() {
+	case "grpc: the client connection is closing",
+		"rpc error: code = Canceled desc = grpc: the client connection is closing":
+		return true
+	default:
+		return strings.HasSuffix(st.Message(), ": Canceled: grpc: the client connection is closing")
+	}
 }
 
 func isDepotStatusConnectionLoss(message string) bool {

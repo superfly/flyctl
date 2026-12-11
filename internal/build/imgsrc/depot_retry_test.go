@@ -55,6 +55,9 @@ func TestDepotBuildRetry(t *testing.T) {
 	windowsReset := status.Error(codes.Unavailable, "error reading from server: read tcp 192.168.1.5:64108->149.248.212.172:443: wsarecv: An existing connection was forcibly closed by the remote host.")
 	windowsTimeout := status.Error(codes.Unavailable, "error reading from server: read tcp 192.168.1.5:64108->149.248.212.172:443: wsarecv: A connection attempt failed because the connected party did not properly respond after a period of time, or established connection failed because connected host has failed to respond.")
 	closing := status.Error(codes.Canceled, "failed to push registry.example/app:deploy: Canceled: grpc: the client connection is closing")
+	rawClosing := status.Error(codes.Canceled, "grpc: the client connection is closing")
+	nestedRPCClosing := status.Error(codes.Canceled, "rpc error: code = Canceled desc = grpc: the client connection is closing")
+	secondBuildFailure := status.Error(codes.Unknown, "second Depot build failed")
 	for _, tc := range []struct {
 		name             string
 		firstEnsureErr   error
@@ -85,6 +88,10 @@ func TestDepotBuildRetry(t *testing.T) {
 		{name: "recovered on the same worker", firstErr: eof, sameWorker: true, wantAttempts: 2},
 		{name: "recovered from closing connection", firstErr: closing, wantAttempts: 2},
 		{name: "closing connection retry limit", firstErr: closing, secondErr: closing, wantAttempts: 2, wantError: "grpc: the client connection is closing"},
+		{name: "recovered from raw closing connection", firstErr: rawClosing, wantAttempts: 2},
+		{name: "raw closing connection returns final error", firstErr: rawClosing, secondErr: secondBuildFailure, wantAttempts: 2, wantError: "second Depot build failed"},
+		{name: "recovered from nested RPC closing connection", firstErr: nestedRPCClosing, wantAttempts: 2},
+		{name: "nested RPC closing connection returns final error", firstErr: nestedRPCClosing, secondErr: secondBuildFailure, wantAttempts: 2, wantError: "second Depot build failed"},
 		{name: "recovered from mismatched worker CA", firstBadCA: true, wantAttempts: 2},
 		{name: "mismatched worker CA retry limit", firstBadCA: true, secondBadCA: true, wantAttempts: 2, wantError: "x509: certificate signed by unknown authority"},
 		{name: "retry limit", firstErr: eof, secondErr: eof, wantAttempts: 2, wantError: "error reading from server: EOF"},
@@ -95,6 +102,8 @@ func TestDepotBuildRetry(t *testing.T) {
 		{name: "local address exhaustion", firstErr: status.Error(codes.Unavailable, "error reading from server: dial tcp 10.0.0.2:443: connect: cannot assign requested address"), wantAttempts: 1, wantError: "cannot assign requested address"},
 		{name: "other canceled", firstErr: status.Error(codes.Canceled, "build canceled"), wantAttempts: 1, wantError: "build canceled"},
 		{name: "closing message with trailing text", firstErr: status.Error(codes.Canceled, "failed to push: Canceled: grpc: the client connection is closing (build canceled)"), wantAttempts: 1, wantError: "(build canceled)"},
+		{name: "raw closing message with trailing text", firstErr: status.Error(codes.Canceled, "grpc: the client connection is closing (build canceled)"), wantAttempts: 1, wantError: "(build canceled)"},
+		{name: "nested RPC closing message with trailing text", firstErr: status.Error(codes.Canceled, "rpc error: code = Canceled desc = grpc: the client connection is closing (build canceled)"), wantAttempts: 1, wantError: "(build canceled)"},
 		{name: "other code with closing suffix", firstErr: status.Error(codes.Unknown, "build failed: Canceled: grpc: the client connection is closing"), wantAttempts: 1, wantError: "grpc: the client connection is closing"},
 		{name: "build failure", firstErr: status.Error(codes.Unknown, "error reading from server: EOF"), wantAttempts: 1, wantError: "error reading from server: EOF"},
 		{name: "canceled", firstErr: eof, cancelAfterFirst: true, wantAttempts: 1, wantError: "error reading from server: EOF"},
