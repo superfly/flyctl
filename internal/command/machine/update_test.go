@@ -13,9 +13,12 @@ import (
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/mock"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
 )
 
+// Ensure invalid preflight configuration retains its bounded cause and never
+// applies an update, while lease release and timeout behavior remain unchanged.
 func TestRunUpdateErrors(t *testing.T) {
 	tests := []struct {
 		name       string
@@ -110,6 +113,7 @@ func TestRunUpdateErrors(t *testing.T) {
 				require.Equal(t, 1, updates)
 				require.Equal(t, 1, waits)
 			} else {
+				require.Equal(t, tracing.WorkflowErrorMachineConfigurationInvalid, tracing.WorkflowErrorCodeFor(err), "returned type %T", err)
 				require.Zero(t, updates)
 				require.Zero(t, waits)
 			}

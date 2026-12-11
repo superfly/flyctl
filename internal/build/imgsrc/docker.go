@@ -1,6 +1,7 @@
 package imgsrc
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -63,6 +65,9 @@ type dockerClientFactory struct {
 	// usedWireguard is set once buildFn picks an org builder it reaches over
 	// WireGuard. Managed builders never use WireGuard.
 	usedWireguard bool
+	// usedManagedBuilder records the builder path actually selected after
+	// applying the per-user managed-builder override.
+	usedManagedBuilder bool
 	// mobyBuildFn creates a moby client matching the connection config of the
 	// docker client produced by buildFn (same host, dialer, and auth headers).
 	// Callers that need a moby-typed client (e.g. the buildpacks/pack library)
@@ -100,6 +105,7 @@ func newDockerClientFactory(daemonType DockerDaemonType, apiClient flyutil.Clien
 			if cfg.DisableManagedBuilders {
 				managed = false
 			}
+			f.usedManagedBuilder = managed
 			if managed {
 				connectOverWireguard = false
 				orgCtx := requestauth.WithOrganizations(ctx, uint64(app.Organization.InternalNumericID))
@@ -356,17 +362,8 @@ func newRemoteDockerClient(ctx context.Context, apiClient flyutil.Client, flapsC
 	}
 
 	if !connectOverWireguard && !wglessCompatible {
-		client := &http.Client{
-			Timeout: 30 * time.Second, // Add timeout for each request
-			Transport: &http.Transport{
-				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-					return tls.Dial("tcp", fmt.Sprintf("%s.fly.dev:443", app.Name), &tls.Config{})
-				},
-			},
-		}
-
-		url := fmt.Sprintf("http://%s.fly.dev/flyio/v1/settings", app.Name)
-		// url := fmt.Sprintf("http://%s.fly.dev/flyio/v1/prune?since='12h'", app.Name)
+		client := &http.Client{Timeout: 30 * time.Second, CheckRedirect: dockerclient.CheckRedirect}
+		url := fmt.Sprintf("https://%s.fly.dev/flyio/v1/settings", app.Name)
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
@@ -391,7 +388,7 @@ func newRemoteDockerClient(ctx context.Context, apiClient flyutil.Client, flapsC
 		maxRetries := 10 // Up to ~5 minutes total with backoff
 		for attempt := range maxRetries {
 			res, err = client.Do(req)
-			if err == nil {
+			if err == nil || ctx.Err() != nil {
 				break
 			}
 
@@ -633,13 +630,78 @@ func wireguardlessHTTPClient(host string) (*http.Client, error) {
 	}
 	transport.Proxy = nil
 	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		return tls.Dial("tcp", net.JoinHostPort(parsedHostURL.Hostname(), "443"), &tls.Config{})
+		return dialBuilderTLS(ctx, parsedHostURL.Hostname(), http.ProxyFromEnvironment, &tls.Config{})
 	}
 
 	return &http.Client{
 		Transport:     transport,
 		CheckRedirect: dockerclient.CheckRedirect,
 	}, nil
+}
+
+// Docker and Moby use the transport dialer directly for BuildKit upgrades.
+func dialBuilderTLS(ctx context.Context, hostname string, proxyFor func(*http.Request) (*url.URL, error), config *tls.Config) (net.Conn, error) {
+	target := net.JoinHostPort(hostname, "443")
+	proxyURL, err := proxyFor(&http.Request{URL: &url.URL{Scheme: "https", Host: hostname}})
+	if err != nil {
+		return nil, err
+	}
+	dialer := &net.Dialer{Timeout: 30 * time.Second}
+	if proxyURL == nil {
+		return (&tls.Dialer{NetDialer: dialer, Config: config}).DialContext(ctx, "tcp", target)
+	}
+	port := proxyURL.Port()
+	if port == "" {
+		port = proxyURL.Scheme
+	}
+	var conn net.Conn
+	addr := net.JoinHostPort(proxyURL.Hostname(), port)
+	switch proxyURL.Scheme {
+	case "http":
+		conn, err = dialer.DialContext(ctx, "tcp", addr)
+	case "https":
+		conn, err = (&tls.Dialer{NetDialer: dialer}).DialContext(ctx, "tcp", addr)
+	default:
+		return nil, fmt.Errorf("unsupported builder proxy scheme %q", proxyURL.Scheme)
+	}
+	if err != nil {
+		return nil, err
+	}
+	setupCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	stop := context.AfterFunc(setupCtx, func() { conn.Close() })
+	defer stop()
+	req := &http.Request{Method: http.MethodConnect, URL: &url.URL{Opaque: target}, Host: target, Header: make(http.Header)}
+	if proxyURL.User != nil {
+		password, _ := proxyURL.User.Password()
+		req.Header.Set("Proxy-Authorization", "Basic "+basicAuth(proxyURL.User.Username(), password))
+	}
+	if err = req.Write(conn); err == nil {
+		var resp *http.Response
+		resp, err = http.ReadResponse(bufio.NewReader(conn), req) //nolint:bodyclose // A successful CONNECT switches to the tunnel. Draining its body would consume tunnel bytes.
+		if err == nil && resp.StatusCode != http.StatusOK {
+			conn.Close()
+			resp.Body.Close()
+			err = fmt.Errorf("builder proxy CONNECT returned HTTP %d", resp.StatusCode)
+		}
+	}
+	if err != nil {
+		conn.Close()
+		if setupCtx.Err() != nil {
+			return nil, setupCtx.Err()
+		}
+		return nil, err
+	}
+	tlsConfig := config.Clone()
+	tlsConfig.ServerName = hostname
+	secured := tls.Client(conn, tlsConfig)
+	if err := secured.HandshakeContext(setupCtx); err != nil {
+		conn.Close()
+
+		return nil, err
+	}
+
+	return secured, nil
 }
 
 func refreshingBasicAuthHook(hostname, appName string, password func() string) mobyclient.RequestHook {
@@ -1025,4 +1087,8 @@ func (d *dockerClientFactory) IsRemote() bool {
 
 func (d *dockerClientFactory) IsLocal() bool {
 	return !d.remote
+}
+
+func (d *dockerClientFactory) usesRecreatableBuilder() bool {
+	return d.remote && !d.usedManagedBuilder
 }

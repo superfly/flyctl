@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"strconv"
 	"strings"
@@ -11,8 +12,15 @@ import (
 	"github.com/superfly/flyctl/agent"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/prompt"
+	"github.com/superfly/flyctl/internal/tracing"
+	"github.com/superfly/flyctl/internal/wireguard"
 	"github.com/superfly/flyctl/iostreams"
 	"github.com/superfly/flyctl/ip"
+)
+
+const (
+	ReadyAddressEnvKey = "FLYCTL_INTERNAL_PROXY_READY_ADDRESS"
+	ReadyAddressPrefix = "FLYCTL_PROXY_READY="
 )
 
 type ConnectParams struct {
@@ -25,6 +33,8 @@ type ConnectParams struct {
 	PromptInstance   bool
 	DisableSpinner   bool
 	Network          string
+	ReadyWriter      io.Writer
+	establishAgent   func(context.Context, wireguard.WebClient) (*agent.Client, error)
 }
 
 // Binds to a local port and runs a proxy to a remote address over Wireguard.
@@ -98,9 +108,13 @@ func NewServer(ctx context.Context, p *ConnectParams) (*Server, error) {
 		remotePort = p.Ports[1]
 	}
 
-	agentclient, err := agent.Establish(ctx, client)
+	establishAgent := p.establishAgent
+	if establishAgent == nil {
+		establishAgent = agent.Establish
+	}
+	agentclient, err := establishAgent(ctx, client)
 	if err != nil {
-		return nil, err
+		return nil, tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorWireGuardAgent)
 	}
 
 	// Prompt for a specific instance and set it as the remote target
@@ -119,7 +133,9 @@ func NewServer(ctx context.Context, p *ConnectParams) (*Server, error) {
 		// entry to resolve
 		if !ip.IsV6(p.RemoteHost) {
 			if err := agentclient.WaitForDNS(ctx, p.Dialer, orgSlug, p.RemoteHost, p.Network); err != nil {
-				return nil, fmt.Errorf("%s: %w", p.RemoteHost, err)
+				err = fmt.Errorf("%s: %w", p.RemoteHost, err)
+
+				return nil, tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorProxyTargetDNS)
 			}
 		}
 
@@ -132,14 +148,16 @@ func NewServer(ctx context.Context, p *ConnectParams) (*Server, error) {
 		// just numbers
 		addr, err := net.ResolveTCPAddr("tcp", listenAddr(localBindAddr, localPort))
 		if err != nil {
-			return nil, err
+			return nil, tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorProxyListenerSetup)
 		}
 
 		listener, err = net.ListenTCP("tcp", addr)
 		if err != nil {
 			// CheckLocalPort can pass while a proxy started moments earlier
 			// is still opening its tunnel and has yet to bind.
-			return nil, portInUseError(addr.String(), "another local port", err)
+			err = portInUseError(addr.String(), "another local port", err)
+
+			return nil, tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorProxyListenerSetup)
 		}
 
 		if localPort == "0" {
@@ -149,16 +167,24 @@ func NewServer(ctx context.Context, p *ConnectParams) (*Server, error) {
 		// probably a unix path
 		addr, err := net.ResolveUnixAddr("unix", localPort)
 		if err != nil {
-			return nil, err
+			return nil, tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorProxyListenerSetup)
 		}
 
 		listener, err = net.ListenUnix("unix", addr)
 		if err != nil {
-			return nil, err
+			return nil, tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorProxyListenerSetup)
 		}
 	}
 
-	fmt.Fprintf(io.Out, "Proxying localhost:%s to remote %s\n", localPort, remoteAddr)
+	if p.ReadyWriter != nil {
+		if _, err := fmt.Fprintln(p.ReadyWriter, ReadyAddressPrefix+listener.Addr().String()); err != nil {
+			_ = listener.Close()
+
+			return nil, fmt.Errorf("reporting proxy listener address: %w", err)
+		}
+	} else {
+		fmt.Fprintf(io.Out, "Proxying localhost:%s to remote %s\n", localPort, remoteAddr)
+	}
 
 	return &Server{
 		Addr:     remoteAddr,

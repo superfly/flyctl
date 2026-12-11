@@ -162,10 +162,11 @@ func (di *DeploymentImage) ToSpanAttributes() []attribute.KeyValue {
 
 type Resolver struct {
 	// appName is the name of the app that the resolver is going to build.
-	appName         string
-	apiClient       flyutil.Client
-	heartbeatFn     func(ctx context.Context, client *dockerclient.Client, req *http.Request) error
-	recreateBuilder bool
+	appName              string
+	apiClient            flyutil.Client
+	heartbeatFn          func(ctx context.Context, client *dockerclient.Client, req *http.Request) error
+	recreateBuilder      bool
+	connectOverWireguard bool
 	// provisioner is responsible for provisioning a builder machine remotely.
 	provisioner *Provisioner
 	// dockerFactory is a factory for creating docker clients.
@@ -174,6 +175,7 @@ type Resolver struct {
 	// dockerfileMaterializer is shared by deploy retries so a remote Dockerfile
 	// is fetched once and reused across builder connection failover.
 	dockerfileMaterializer *DockerfileMaterializer
+	depotFallback          bool
 }
 
 type StopSignal struct {
@@ -288,7 +290,7 @@ func (r *Resolver) BuildImage(ctx context.Context, streams *iostreams.IOStreams,
 	}
 
 	if r.provisioner.UseBuildkit() {
-		strategies = append(strategies, NewBuildkitBuilder(flag.GetBuildkitAddr(ctx), r.provisioner))
+		strategies = append(strategies, NewBuildkitBuilder(flag.GetBuildkitAddr(ctx), r.provisioner, r.connectOverWireguard))
 	} else if r.dockerFactory.mode.UseNixpacks() {
 		flapsClient := flapsutil.ClientFromContext(ctx)
 		app, err := flapsClient.GetApp(ctx, opts.AppName)
@@ -302,6 +304,9 @@ func (r *Resolver) BuildImage(ctx context.Context, streams *iostreams.IOStreams,
 		strategies = append(strategies, &nixpacksBuilder{provisioner: NewProvisionerUiexOrg(org)})
 	} else if (r.dockerFactory.mode.UseDepot() && !r.dockerFactory.mode.UseManagedBuilder()) && len(opts.Buildpacks) == 0 && opts.Builder == "" && opts.BuiltIn == "" {
 		strategies = append(strategies, &DepotBuilder{Scope: builderScope})
+		if r.depotFallback && (r.dockerFactory.mode.AllowLocal() || r.dockerFactory.mode.AllowRemote()) {
+			strategies = append(strategies, &dockerfileBuilder{})
+		}
 	} else {
 		strategies = []imageBuilder{
 			&buildpacksBuilder{},
@@ -317,6 +322,10 @@ func (r *Resolver) BuildImage(ctx context.Context, streams *iostreams.IOStreams,
 
 	span.SetAttributes(attribute.String("strategies", strings.Join(strategiesString, ",")))
 
+	return r.buildImageWithStrategies(ctx, streams, opts, strategies, materializer)
+}
+
+func (r *Resolver) buildImageWithStrategies(ctx context.Context, streams *iostreams.IOStreams, opts ImageOptions, strategies []imageBuilder, materializer *DockerfileMaterializer) (*DeploymentImage, error) {
 	bld, err := r.createBuild(ctx, strategies, opts)
 	if err != nil {
 		terminal.Warnf("failed to create build in graphql: %v\n", err)
@@ -326,11 +335,17 @@ func (r *Resolver) BuildImage(ctx context.Context, streams *iostreams.IOStreams,
 		bld.ResetTimings()
 		bld.BuildAndPushStart()
 		var note string
-		img, note, err = runImageBuilder(ctx, s, r.dockerFactory, streams, opts, bld, materializer)
+		img, note, err := runImageBuilder(ctx, s, r.dockerFactory, streams, opts, bld, materializer)
 		terminal.Debugf("result image:%+v error:%v\n", img, err)
 		if err != nil {
 			bld.BuildAndPushFinish()
 			bld.FinishStrategy(s, true /* failed */, err, note)
+			if s.Name() == "depot.dev" && r.depotFallback &&
+				bld.BuilderMeta.DepotConnectionStage == "tls_handshake" &&
+				!contextEnded(ctx) && isDepotTLSHandshakeEOFFallback(err) {
+				fmt.Fprintln(streams.ErrOut, "Depot builder connection failed; retrying with a Docker builder...")
+				continue
+			}
 			r.finishBuild(ctx, bld, true /* failed */, err.Error(), nil)
 
 			return nil, err
@@ -891,16 +906,23 @@ func WithDockerfileMaterializer(materializer *DockerfileMaterializer) func(resol
 	}
 }
 
+func WithDepotFallback(enabled bool) func(resolver *Resolver) {
+	return func(resolver *Resolver) {
+		resolver.depotFallback = enabled
+	}
+}
+
 func NewResolver(
 	daemonType DockerDaemonType, apiClient flyutil.Client, appName string, iostreams *iostreams.IOStreams,
 	connectOverWireguard, recreateBuilder bool,
 	opts ...func(resolver *Resolver),
 ) *Resolver {
 	resolver := &Resolver{
-		appName:         appName,
-		apiClient:       apiClient,
-		heartbeatFn:     heartbeat,
-		recreateBuilder: recreateBuilder,
+		appName:              appName,
+		apiClient:            apiClient,
+		heartbeatFn:          heartbeat,
+		recreateBuilder:      recreateBuilder,
+		connectOverWireguard: connectOverWireguard,
 	}
 
 	for _, opt := range opts {

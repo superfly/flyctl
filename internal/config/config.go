@@ -3,7 +3,12 @@ package config
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io/fs"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"sync"
 	"time"
 
@@ -19,33 +24,35 @@ const (
 	// FileName denotes the name of the config file.
 	FileName = "config.yml"
 
-	apiBaseURLEnvKey           = "FLY_API_BASE_URL"
-	flapsBaseURLEnvKey         = "FLY_FLAPS_BASE_URL"
-	metricsBaseURLEnvKey       = "FLY_METRICS_BASE_URL"
-	syntheticsBaseURLEnvKey    = "FLY_SYNTHETICS_BASE_URL"
-	AccessTokenEnvKey          = "FLY_ACCESS_TOKEN"
-	AccessTokenFileKey         = "access_token"
-	MetricsTokenEnvKey         = "FLY_METRICS_TOKEN"
-	MetricsTokenFileKey        = "metrics_token"
-	SendMetricsEnvKey          = "FLY_SEND_METRICS"
-	SyntheticsAgentEnvKey      = "FLY_SYNTHETICS_AGENT"
-	SendMetricsFileKey         = "send_metrics"
-	SyntheticsAgentFileKey     = "synthetics_agent"
-	AutoUpdateFileKey          = "auto_update"
-	AppSecretsMinverFileKey    = "app_secrets_minvers"
-	WireGuardStateFileKey      = "wire_guard_state"
-	WireGuardWebsocketsFileKey = "wire_guard_websockets"
-	WireGuardTokenModeFileKey  = "wire_guard_token_mode"
-	LastLoginFileKey           = "last_login"
-	APITokenEnvKey             = "FLY_API_TOKEN"
-	orgEnvKey                  = "FLY_ORG"
-	registryHostEnvKey         = "FLY_REGISTRY_HOST"
-	organizationEnvKey         = "FLY_ORGANIZATION"
-	regionEnvKey               = "FLY_REGION"
-	verboseOutputEnvKey        = "FLY_VERBOSE"
-	jsonOutputEnvKey           = "FLY_JSON"
-	logGQLEnvKey               = "FLY_LOG_GQL_ERRORS"
-	localOnlyEnvKey            = "FLY_LOCAL_ONLY"
+	apiBaseURLEnvKey              = "FLY_API_BASE_URL"
+	flapsBaseURLEnvKey            = "FLY_FLAPS_BASE_URL"
+	metricsBaseURLEnvKey          = "FLY_METRICS_BASE_URL"
+	syntheticsBaseURLEnvKey       = "FLY_SYNTHETICS_BASE_URL"
+	AccessTokenEnvKey             = "FLY_ACCESS_TOKEN"
+	InternalAccessTokenFileEnvKey = "FLYCTL_INTERNAL_ACCESS_TOKEN_FILE"
+	InternalAccessTokenFilePrefix = "flyctl-access-token-"
+	AccessTokenFileKey            = "access_token"
+	MetricsTokenEnvKey            = "FLY_METRICS_TOKEN"
+	MetricsTokenFileKey           = "metrics_token"
+	SendMetricsEnvKey             = "FLY_SEND_METRICS"
+	SyntheticsAgentEnvKey         = "FLY_SYNTHETICS_AGENT"
+	SendMetricsFileKey            = "send_metrics"
+	SyntheticsAgentFileKey        = "synthetics_agent"
+	AutoUpdateFileKey             = "auto_update"
+	AppSecretsMinverFileKey       = "app_secrets_minvers"
+	WireGuardStateFileKey         = "wire_guard_state"
+	WireGuardWebsocketsFileKey    = "wire_guard_websockets"
+	WireGuardTokenModeFileKey     = "wire_guard_token_mode"
+	LastLoginFileKey              = "last_login"
+	APITokenEnvKey                = "FLY_API_TOKEN"
+	orgEnvKey                     = "FLY_ORG"
+	registryHostEnvKey            = "FLY_REGISTRY_HOST"
+	organizationEnvKey            = "FLY_ORGANIZATION"
+	regionEnvKey                  = "FLY_REGION"
+	verboseOutputEnvKey           = "FLY_VERBOSE"
+	jsonOutputEnvKey              = "FLY_JSON"
+	logGQLEnvKey                  = "FLY_LOG_GQL_ERRORS"
+	localOnlyEnvKey               = "FLY_LOCAL_ONLY"
 
 	defaultAPIBaseURL        = "https://api.fly.io"
 	defaultFlapsBaseURL      = "https://api.machines.dev"
@@ -59,6 +66,9 @@ const (
 // Instances of Config are safe for concurrent use.
 type Config struct {
 	mu sync.RWMutex
+	// accessTokenFromFile records that a parent flyctl process supplied the
+	// token for this invocation, rather than loading a saved login.
+	accessTokenFromFile bool
 
 	// APIBaseURL denotes the base URL of the API.
 	APIBaseURL string
@@ -134,10 +144,86 @@ func Load(ctx context.Context, path string) (*Config, error) {
 	// Apply config from the environment, overriding anything from the file
 	cfg.applyEnv()
 
+	// Apply a one-shot token handed off by a parent flyctl process. This must
+	// override the ordinary environment, just as the --access-token flag did
+	// before the handoff moved out of process arguments.
+	if err := cfg.applyAccessTokenFile(); err != nil {
+		return nil, err
+	}
+
 	// Finally, apply command line options, overriding any previous setting
 	cfg.applyFlags(flagctx.FromContext(ctx))
 
 	return cfg, nil
+}
+
+// applyAccessTokenFile consumes a token file created for this process. Clear
+// the environment entry before returning so long-running flyctl processes do
+// not pass a stale handoff to descendants.
+func (cfg *Config) applyAccessTokenFile() error {
+	path, ok := os.LookupEnv(InternalAccessTokenFileEnvKey)
+	if !ok {
+		return nil
+	}
+	if err := os.Unsetenv(InternalAccessTokenFileEnvKey); err != nil {
+		return err
+	}
+	if path == "" {
+		return nil
+	}
+
+	if err := validateInternalAccessTokenFile(path); err != nil {
+		return err
+	}
+
+	token, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+
+	cfg.Tokens = tokens.Parse(string(token))
+	cfg.accessTokenFromFile = true
+
+	return nil
+}
+
+func validateInternalAccessTokenFile(path string) error {
+	tempDir, err := filepath.Abs(os.TempDir())
+	if err != nil {
+		return err
+	}
+	path, err = filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	if filepath.Dir(path) != tempDir || !strings.HasPrefix(filepath.Base(path), InternalAccessTokenFilePrefix) {
+		return fmt.Errorf("invalid internal access-token handoff path %q", path)
+	}
+
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("internal access-token handoff %q is not a regular file", path)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm() != 0o600 {
+		return fmt.Errorf("internal access-token handoff %q has permissions %04o, want 0600", path, info.Mode().Perm())
+	}
+
+	return nil
+}
+
+// AccessTokenFromFile reports whether this invocation consumed the internal
+// one-shot token handoff used for flyctl child processes.
+func (cfg *Config) AccessTokenFromFile() bool {
+	cfg.mu.RLock()
+	defer cfg.mu.RUnlock()
+
+	return cfg.accessTokenFromFile
 }
 
 // applyEnv sets the properties of cfg which may be set via environment

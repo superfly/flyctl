@@ -1,6 +1,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"net"
@@ -8,7 +9,46 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/superfly/flyctl/agent"
+	"github.com/superfly/flyctl/internal/tracing"
+	"github.com/superfly/flyctl/internal/wireguard"
+	"github.com/superfly/flyctl/iostreams"
+	"github.com/superfly/flyctl/wg"
 )
+
+type testDialer struct{}
+
+func (testDialer) State() *wg.WireGuardState { return nil }
+func (testDialer) Config() *wg.Config        { return nil }
+func (testDialer) DialContext(context.Context, string, string) (net.Conn, error) {
+	return nil, errors.New("not implemented")
+}
+
+func TestNewServerReportsOwnedEphemeralPort(t *testing.T) {
+	var ready bytes.Buffer
+	ctx := iostreams.NewContext(t.Context(), &iostreams.IOStreams{Out: &ready, ErrOut: &ready})
+	server, err := NewServer(ctx, &ConnectParams{
+		BindAddr:    "127.0.0.1",
+		Ports:       []string{"0", "5432"},
+		Dialer:      testDialer{},
+		ReadyWriter: &ready,
+		establishAgent: func(context.Context, wireguard.WebClient) (*agent.Client, error) {
+			return &agent.Client{}, nil
+		},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { server.Listener.Close() })
+
+	reported, ok := strings.CutPrefix(strings.TrimSpace(ready.String()), ReadyAddressPrefix)
+	require.True(t, ok, "readiness response = %q", ready.String())
+	require.Equal(t, server.Listener.Addr().String(), reported)
+
+	second, err := net.Listen("tcp", reported)
+	if second != nil {
+		second.Close()
+	}
+	require.Error(t, err, "reported port was not owned by the proxy listener")
+}
 
 func TestListenAddr(t *testing.T) {
 	for bind, want := range map[string]string{
@@ -90,6 +130,7 @@ func TestPortOrFree(t *testing.T) {
 	require.Equal(t, "0", PortOrFree(port), "taken on every interface")
 }
 
+// Ensure a typed listener error preserves address-in-use detection and retry behavior.
 func TestStartOrFree(t *testing.T) {
 	inUse := func() error {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -99,7 +140,7 @@ func TestStartOrFree(t *testing.T) {
 		_, err = net.Listen("tcp", l.Addr().String())
 		require.Error(t, err)
 
-		return portInUseError(l.Addr().String(), "another local port", err)
+		return tracing.WithWorkflowErrorFallback(portInUseError(l.Addr().String(), "another local port", err), tracing.WorkflowErrorProxyListenerSetup)
 	}()
 	freeAddr := &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 54321}
 

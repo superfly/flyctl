@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	dockerclient "github.com/docker/docker/client"
+	"github.com/oklog/ulid/v2"
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go"
@@ -22,7 +23,7 @@ import (
 	"github.com/superfly/flyctl/iostreams"
 )
 
-func TestNixpacksRecoversItsPushReceipt(t *testing.T) {
+func TestNixpacksRetriesExpiredRegistryCredential(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("the stand-in nixpacks executable is a shell script")
 	}
@@ -33,15 +34,20 @@ func TestNixpacksRecoversItsPushReceipt(t *testing.T) {
 	require.NoError(t, os.Mkdir("bin", 0o700))
 	require.NoError(t, os.WriteFile("bin/nixpacks", []byte("#!/bin/sh\necho \"$3\" >> builds\n"), 0o700))
 
-	opts := ImageOptions{AppName: "app", Tag: "registry.fly.io/app:build", WorkingDir: dir, Publish: true}
+	label := "deployment-" + ulid.Make().String()
+	opts := ImageOptions{AppName: "app", Tag: "registry.fly.io/app:" + label, WorkingDir: dir, Publish: true}
 	ack := digest.FromString("nixpacks manifest")
 	var pushes atomic.Int32
 	daemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		switch r.URL.Path {
 		case "/v1.41/images/registry.fly.io/app/push":
-			pushes.Add(1)
-			_, _ = fmt.Fprintf(w, `{"aux":{"Tag":"build","Digest":%q}}`, ack)
+			if pushes.Add(1) == 1 {
+				message := "unauthorized: token expired"
+				_, _ = fmt.Fprintf(w, `{"errorDetail":{"message":%q},"error":%q}`, message, message)
+				return
+			}
+			_, _ = fmt.Fprintf(w, `{"aux":{"Tag":%q,"Digest":%q}}`, label, ack)
 		case "/v1.41/images/json":
 			_, _ = io.WriteString(w, "[]")
 		case "/v1.41/distribution/" + opts.Tag + "/json":
@@ -69,7 +75,7 @@ func TestNixpacksRecoversItsPushReceipt(t *testing.T) {
 	img, _, err := (&nixpacksBuilder{}).Run(ctx, factory, ios, opts, newBuild(0, false))
 	require.NoError(t, err)
 	require.Equal(t, opts.Tag+"@"+ack.String(), img.Tag)
-	require.EqualValues(t, 1, pushes.Load())
+	require.EqualValues(t, 2, pushes.Load())
 	builds, err := os.ReadFile("builds")
 	require.NoError(t, err)
 	require.Equal(t, opts.Tag+"\n", string(builds))

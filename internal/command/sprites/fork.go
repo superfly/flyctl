@@ -19,8 +19,7 @@ func newFork() *cobra.Command {
 		short = "Create a new sprite from a checkpoint of another"
 
 		long = `Create a new sprite with its own copy of a checkpoint's filesystem and
-services, and the source sprite's current config, labels, secrets and network
-policy.
+services, and the source sprite's current config, labels and network policy.
 
 Without --checkpoint, this command checkpoints the sprite first and forks from
 that checkpoint. Without --name, the API names the new sprite

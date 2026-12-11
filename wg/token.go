@@ -271,6 +271,9 @@ func tokenExchange(conn net.Conn, auth *TokenAuth, token string) (*TokenProvisio
 	}
 
 	start := time.Now()
+	if hello, ok := conn.(*gatewayHelloConn); ok {
+		start = hello.exchangeStart
+	}
 
 	if err := conn.SetDeadline(start.Add(tokenHelloTimeout)); err != nil {
 		return nil, err

@@ -39,6 +39,15 @@ type fakeAPI struct {
 	mu       sync.Mutex
 	requests []string
 	bodies   []string
+
+	// orgSettings answers GET /v1/organization/settings, which the fake
+	// serves itself and leaves out of requests, so tests of commands that
+	// check the organization first see only the command's own requests.
+	// nil answers 404, which the check lets through; settingsStatus, when
+	// set, fails it with that status instead.
+	orgSettings    map[string]any
+	settingsStatus int
+	settingsReads  int
 }
 
 func newFakeAPI(t *testing.T, handler func(w http.ResponseWriter, r *http.Request)) *fakeAPI {
@@ -47,6 +56,24 @@ func newFakeAPI(t *testing.T, handler func(w http.ResponseWriter, r *http.Reques
 	api := &fakeAPI{}
 	api.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
+
+		if r.Method == http.MethodGet && r.URL.Path == "/v1/organization/settings" {
+			api.mu.Lock()
+			settings, status := api.orgSettings, api.settingsStatus
+			api.settingsReads++
+			api.mu.Unlock()
+
+			switch {
+			case status != 0:
+				w.WriteHeader(status)
+			case settings == nil:
+				w.WriteHeader(http.StatusNotFound)
+			default:
+				writeJSONResponse(w, map[string]any{"settings": settings})
+			}
+
+			return
+		}
 
 		api.mu.Lock()
 		api.requests = append(api.requests, r.Method+" "+r.URL.RequestURI())
@@ -78,7 +105,7 @@ func newEnv(t *testing.T, cmd *cobra.Command, args ...string) *testEnv {
 	t.Helper()
 
 	// Keep the developer's own environment out of the tests.
-	for _, name := range []string{tokenEnv, "SPRITES_API_URL", "SPRITE_URL", "FLY_ORG", config.AccessTokenEnvKey, config.APITokenEnvKey} {
+	for _, name := range []string{tokenEnv, "SPRITES_API_URL", "SPRITE_URL", "FLY_ORG", orgEnv, config.AccessTokenEnvKey, config.APITokenEnvKey} {
 		t.Setenv(name, "")
 	}
 

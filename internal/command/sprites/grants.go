@@ -224,6 +224,10 @@ func (s *session) listGrants(ctx context.Context, query url.Values) ([]json.RawM
 }
 
 func runGrantsList(ctx context.Context, s *session) error {
+	if err := s.requireSprites2Org(ctx, "grants"); err != nil {
+		return err
+	}
+
 	ios := iostreams.FromContext(ctx)
 
 	query := url.Values{}
@@ -334,6 +338,10 @@ is needed only when grants for several services share the ID.
 }
 
 func runGrantsGet(ctx context.Context, s *session) error {
+	if err := s.requireSprites2Org(ctx, "grants"); err != nil {
+		return err
+	}
+
 	id := flag.FirstArg(ctx)
 
 	service, err := grantService(ctx, s, id)
@@ -554,6 +562,10 @@ func grantBody(ctx context.Context, id string) (body map[string]any, service str
 }
 
 func runGrantsPut(ctx context.Context, s *session, action string) error {
+	if err := s.requireSprites2Org(ctx, "grants"); err != nil {
+		return err
+	}
+
 	id := flag.FirstArg(ctx)
 
 	body, service, err := grantBody(ctx, id)
@@ -674,6 +686,10 @@ when grants for several services share the ID.
 }
 
 func runGrantsDelete(ctx context.Context, s *session) error {
+	if err := s.requireSprites2Org(ctx, "grants"); err != nil {
+		return err
+	}
+
 	id := flag.FirstArg(ctx)
 
 	if err := refuseManagedGrant(id, "delete"); err != nil {

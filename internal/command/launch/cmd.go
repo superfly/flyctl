@@ -16,6 +16,7 @@ import (
 	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 	"github.com/superfly/client-signals/go"
+	"github.com/superfly/flyctl/helpers"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/appsecrets"
 	"github.com/superfly/flyctl/internal/command"
@@ -202,7 +203,7 @@ skip those.`
 		},
 		flag.String{
 			Name:        "auto-stop",
-			Description: "Automatically suspend the app after a period of inactivity. Valid values are 'off', 'stop', and 'suspend'",
+			Description: "What to do with the app's Machines after a period of inactivity: 'off', 'stop', or 'suspend'",
 			Default:     "stop",
 		},
 		flag.String{
@@ -515,22 +516,21 @@ func run(ctx context.Context) (err error) {
 		manifestPath := flag.GetString(ctx, "manifest-path")
 
 		if manifestFlag {
-			var jsonEncoder *json.Encoder
 			if manifestPath != "" {
-				file, err := os.OpenFile(manifestPath, os.O_RDWR|os.O_CREATE|os.O_TRUNC, 0755)
-				if err != nil {
+				var buf bytes.Buffer
+				jsonEncoder := json.NewEncoder(&buf)
+				jsonEncoder.SetIndent("", "  ")
+				if err := jsonEncoder.Encode(launchManifest); err != nil {
 					return err
 				}
-				defer file.Close()
 
-				jsonEncoder = json.NewEncoder(file)
-			} else {
-				jsonEncoder = json.NewEncoder(io.Out)
+				return helpers.WriteFileAtomically(manifestPath, buf.Bytes(), 0o600)
 			}
-			jsonEncoder.SetIndent("", "  ")
-			encodeErr := jsonEncoder.Encode(launchManifest)
 
-			return encodeErr
+			jsonEncoder := json.NewEncoder(io.Out)
+			jsonEncoder.SetIndent("", "  ")
+
+			return jsonEncoder.Encode(launchManifest)
 		}
 	}
 
@@ -845,8 +845,10 @@ func checkBillingStatusWithConfirm(ctx context.Context, org *uiex.Organization, 
 
 		return paymentError
 
-	case uiex.BillingStatusCurrent:
-		// Billing is current; continue silently.
+	case uiex.BillingStatusCreditsExhausted, uiex.BillingStatusPrepaidCreditsExhausted:
+		fmt.Fprintf(io.ErrOut, "Warning: organization %s is out of credit, so new Machines can't start. Review billing at %s.\n", org.Slug, billingURL)
+
+	case uiex.BillingStatusCurrent, uiex.BillingStatusSuspended, uiex.BillingStatusBillingSuspended, uiex.BillingStatusSpendLimitReached:
 
 	default:
 		// Unknown billing status - log but don't block

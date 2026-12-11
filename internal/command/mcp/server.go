@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -41,6 +42,87 @@ type contextKey string
 
 const authTokenKey contextKey = "authToken"
 
+type serverPolicy uint8
+
+const (
+	serverPolicyLegacy serverPolicy = iota
+	serverPolicyReadOnly
+	serverPolicyAllowWrite
+)
+
+func selectedServerPolicy(ctx context.Context) (serverPolicy, error) {
+	readOnly := flag.GetBool(ctx, "read-only")
+	allowWrite := flag.GetBool(ctx, "allow-write")
+	if readOnly && allowWrite {
+		return serverPolicyLegacy, fmt.Errorf("--read-only and --allow-write cannot be used together")
+	}
+	if readOnly {
+		return serverPolicyReadOnly, nil
+	}
+	if allowWrite {
+		return serverPolicyAllowWrite, nil
+	}
+
+	return serverPolicyLegacy, nil
+}
+
+func serverPolicyArgs(policy serverPolicy) []string {
+	switch policy {
+	case serverPolicyLegacy:
+		return nil
+	case serverPolicyReadOnly:
+		return []string{"--read-only"}
+	case serverPolicyAllowWrite:
+		return []string{"--allow-write"}
+	default:
+		panic("invalid MCP server policy")
+	}
+}
+
+func commandsForPolicy(policy serverPolicy) ([]mcpServer.FlyCommand, error) {
+	switch policy {
+	case serverPolicyLegacy, serverPolicyReadOnly, serverPolicyAllowWrite:
+	default:
+		return nil, fmt.Errorf("invalid MCP server policy")
+	}
+
+	commands := make([]mcpServer.FlyCommand, 0, len(COMMANDS))
+	seen := make(map[string]struct{}, len(COMMANDS))
+	for _, cmd := range COMMANDS {
+		if cmd.ToolName == "" {
+			return nil, fmt.Errorf("MCP tool has no name")
+		}
+		if _, ok := seen[cmd.ToolName]; ok {
+			return nil, fmt.Errorf("duplicate MCP tool name %q", cmd.ToolName)
+		}
+		seen[cmd.ToolName] = struct{}{}
+
+		switch cmd.Access {
+		case mcpServer.ToolAccessReadOnly:
+			commands = append(commands, cmd)
+		case mcpServer.ToolAccessMutating:
+			if policy != serverPolicyReadOnly {
+				commands = append(commands, cmd)
+			}
+		default:
+			return nil, fmt.Errorf("MCP tool %q has no access policy", cmd.ToolName)
+		}
+	}
+
+	return commands, nil
+}
+
+func toolAccessOptions(access mcpServer.ToolAccess) []mcpGo.ToolOption {
+	if access == mcpServer.ToolAccessReadOnly {
+		return []mcpGo.ToolOption{
+			mcpGo.WithReadOnlyHintAnnotation(true),
+			mcpGo.WithDestructiveHintAnnotation(false),
+		}
+	}
+
+	return []mcpGo.ToolOption{mcpGo.WithReadOnlyHintAnnotation(false)}
+}
+
 func newServer() *cobra.Command {
 	const (
 		short = "[experimental] Start a flyctl MCP server"
@@ -48,19 +130,29 @@ func newServer() *cobra.Command {
 access token: apps, machines, volumes, secrets, certificates, IPs, logs,
 organizations and status. Those tools include destructive ones, such as
 destroying apps, Machines and volumes. By default it serves MCP over stdio.
-With ` + "`--stream`" + ` or ` + "`--sse`" + `, it serves HTTP on 127.0.0.1 port 8080
-instead (see ` + "`--port`" + ` and ` + "`--bind-addr`" + `). HTTP mode has no
-authentication: a request without its own token runs with yours, so anyone
-who can reach the port can run these tools as you. Don't bind it to an
-address other machines can reach.
+Use ` + "`--read-only`" + ` to expose only tools that cannot change Fly state, or
+` + "`--allow-write`" + ` to explicitly expose the complete tool set. For compatibility,
+omitting both flags still exposes the complete set for now and prints a
+deprecation warning.
+
+The unauthenticated HTTP transport is deprecated and will be removed. Existing
+users can still select it with ` + "`--stream`" + ` or ` + "`--sse`" + `, which serves on
+127.0.0.1 port 8080 by default (see ` + "`--port`" + ` and ` + "`--bind-addr`" + `). A request
+without its own token runs with yours, so anyone who can reach the port can
+run these tools as you. Don't bind it to an address other machines can reach.
+Access-policy flags apply to the server process; they cannot be stored in a
+separate HTTP proxy client entry.
 
 With a client flag (such as ` + "`--claude`" + `) or ` + "`--config`" + `, the server doesn't
 start: instead an entry named "flyctl" (or ` + "`--server`" + `) is written to that
-client's config, which runs ` + "`fly mcp server`" + `. With ` + "`--stream`" + ` or ` + "`--sse`" + `,
-the entry instead connects to http://localhost at ` + "`--port`" + ` and contains
-your access token; start that server separately, by running this command
-with the same flag and port and no client flag. ` + "`--inspector`" + ` opens the
-MCP Inspector through ` + "`npx`" + `.
+client's config, which runs ` + "`fly mcp server --read-only`" + ` by default. An existing
+stdio entry with that name is kept unless you pass ` + "`--read-only`" + ` or ` + "`--allow-write`" + `
+to replace it explicitly. With ` + "`--stream`" + ` or ` + "`--sse`" + `, the named entry is
+replaced with a connection to 127.0.0.1 at ` + "`--port`" + `; start that
+server separately, by running this command with the same transport and port
+and no client flag. The server uses the Fly access token supplied when it
+starts. Use the same access-policy flag when starting a separately configured
+HTTP server. ` + "`--inspector`" + ` opens the MCP Inspector through ` + "`npx`" + `.
 
 This is distinct from the hosted Fly MCP server that ` + "`fly setup agent`" + `
 configures.
@@ -72,6 +164,14 @@ configures.
 	cmd.Args = cobra.ExactArgs(0)
 
 	flag.Add(cmd,
+		flag.Bool{
+			Name:        "read-only",
+			Description: "Expose only tools that do not change Fly state",
+		},
+		flag.Bool{
+			Name:        "allow-write",
+			Description: "Explicitly expose tools that can change Fly state",
+		},
 		flag.Bool{
 			Name:        "inspector",
 			Description: "Launch MCP inspector: a developer tool for testing and debugging MCP servers",
@@ -116,10 +216,19 @@ configures.
 		)
 	}
 
+	for _, name := range []string{"stream", "sse", "port", flagnames.BindAddr} {
+		_ = cmd.Flags().MarkDeprecated(name, "the unauthenticated fly mcp server HTTP transport will be removed; use stdio or the hosted Fly MCP server")
+	}
+
 	return cmd
 }
 
 func runServer(ctx context.Context) error {
+	policy, err := selectedServerPolicy(ctx)
+	if err != nil {
+		return err
+	}
+
 	flyctl, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("failed to find executable: %w", err)
@@ -132,6 +241,9 @@ func runServer(ctx context.Context) error {
 
 	stream := flag.GetBool(ctx, "stream")
 	sse := flag.GetBool(ctx, "sse")
+	if len(configs) > 0 && (stream || sse) && policy != serverPolicyLegacy {
+		return fmt.Errorf("access policy flags configure the server and cannot be stored in an HTTP proxy config; write the config without a policy flag, then start the server separately with %s", serverPolicyArgs(policy)[0])
+	}
 
 	if flag.GetBool(ctx, "inspector") || len(configs) > 0 {
 		server := flag.GetString(ctx, "server")
@@ -139,59 +251,47 @@ func runServer(ctx context.Context) error {
 			server = "flyctl"
 		}
 
-		args := []string{"mcp", "server"}
+		args := append([]string{"mcp", "server"}, serverPolicyArgs(policy)...)
 
 		if stream || sse {
-			args = []string{
-				"mcp",
-				"proxy",
-				"--url",
-				fmt.Sprintf("http://localhost:%d", flag.GetInt(ctx, "port")),
-			}
-
-			if token := getAccessToken(ctx); token != "" {
-				args = append(args, "--bearer-token", token)
-			}
-
-			if stream {
-				args = append(args, "--stream")
-			} else {
-				args = append(args, "--sse")
-			}
+			args = localProxyArgs(flag.GetInt(ctx, "port"), stream)
 		}
 
 		if len(configs) > 0 {
+			configArgs := args
+			replace := true
+			if !stream && !sse && policy == serverPolicyLegacy {
+				configArgs = []string{"mcp", "server", "--read-only"}
+				replace = false
+			}
 			for _, config := range configs {
-				UpdateConfig(ctx, config.Path, config.ConfigName, server, flyctl, args)
+				if err := updateConfig(ctx, config.Path, config.ConfigName, server, flyctl, configArgs, replace); err != nil {
+					return fmt.Errorf("failed to update MCP client config %s: %w", config.Path, err)
+				}
 			}
 		}
 
 		if flag.GetBool(ctx, "inspector") {
-			var process *os.Process
-
 			// If sse or stream, start flyctl mcp server in the background
 			if stream || sse {
-				args := []string{"mcp", "server", "--port", strconv.Itoa(flag.GetInt(ctx, "port"))}
-
-				if token := getAccessToken(ctx); token != "" {
-					args = append(args, "--access-token", token)
+				args := append(localServerArgs(flag.GetInt(ctx, "port"), stream), serverPolicyArgs(policy)...)
+				cmd, cleanup, err := commandWithAccessToken(flyctl, args, handoffAccessToken(ctx))
+				if err != nil {
+					return fmt.Errorf("failed to prepare flyctl mcp server credentials: %w", err)
 				}
-
-				if stream {
-					args = append(args, "--stream")
-				} else {
-					args = append(args, "--sse")
-				}
-
-				cmd := exec.Command(flyctl, args...)
-				cmd.Env = os.Environ()
 				cmd.Stdout = os.Stdout
 				cmd.Stderr = os.Stderr
 				if err := cmd.Start(); err != nil {
+					cleanup()
 					return fmt.Errorf("failed to start flyctl mcp server in background: %w", err)
 				}
-
-				process = cmd.Process
+				defer func() {
+					if err := cmd.Process.Kill(); err != nil && !errors.Is(err, os.ErrProcessDone) {
+						fmt.Fprintf(os.Stderr, "failed to kill background flyctl mcp server: %v\n", err)
+					}
+					_, _ = cmd.Process.Wait()
+					cleanup()
+				}()
 			}
 
 			// Launch MCP inspector
@@ -205,15 +305,17 @@ func runServer(ctx context.Context) error {
 				return fmt.Errorf("failed to launch MCP inspector: %w", err)
 			}
 
-			if process != nil {
-				// Attempt to kill the background process after inspector exits
-				if err := process.Kill(); err != nil {
-					fmt.Fprintf(os.Stderr, "failed to kill background flyctl mcp server: %v\n", err)
-				}
-			}
 		}
 
 		return nil
+	}
+
+	commands, err := commandsForPolicy(policy)
+	if err != nil {
+		return err
+	}
+	if policy == serverPolicyLegacy {
+		fmt.Fprintln(os.Stderr, "Warning: the legacy fly mcp server default exposes mutating tools; use --read-only or --allow-write explicitly")
 	}
 
 	// Create MCP server
@@ -221,9 +323,10 @@ func runServer(ctx context.Context) error {
 		"FlyMCP 🚀",
 		buildinfo.Info().Version.String(),
 	)
+	serverToken := handoffAccessToken(ctx)
 
 	// Register commands
-	for _, cmd := range COMMANDS {
+	for _, cmd := range commands {
 		// Create a tool function for each command
 		tool := func(ctx context.Context, request mcpGo.CallToolRequest) (*mcpGo.CallToolResult, error) {
 			// Extract arguments from the request
@@ -236,6 +339,12 @@ func runServer(ctx context.Context) error {
 				description, ok := cmd.ToolArgs[argName]
 				if !ok {
 					return nil, fmt.Errorf("unknown argument %s", argName)
+				}
+
+				// Accept and drop deprecated arguments, so calls written
+				// before an argument was removed keep working.
+				if description.Deprecated {
+					continue
 				}
 
 				if description.Required && argValue == nil {
@@ -342,13 +451,14 @@ func runServer(ctx context.Context) error {
 				fmt.Fprintf(os.Stderr, "Executing flyctl command: %v\n", cmdArgs)
 			}
 
-			// If auth token is present in context, add --access-token flag
-			if token, ok := ctx.Value(authTokenKey).(string); ok && token != "" {
-				cmdArgs = append(cmdArgs, "--access-token", token)
+			// Hand off request and explicit server tokens. Otherwise the child
+			// loads its inherited environment or saved login as usual.
+			token := commandAccessToken(ctx, serverToken)
+			execCmd, cleanup, err := commandWithAccessToken(flyctl, cmdArgs, token)
+			if err != nil {
+				return nil, fmt.Errorf("failed to prepare command credentials: %w", err)
 			}
-
-			// Execute the command
-			execCmd := exec.Command(flyctl, cmdArgs...)
+			defer cleanup()
 			output, err := execCmd.CombinedOutput()
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "Error executing flyctl: %v\nOutput: %s\n", err, string(output))
@@ -364,8 +474,13 @@ func runServer(ctx context.Context) error {
 		toolOptions := []mcpGo.ToolOption{
 			mcpGo.WithDescription(cmd.ToolDescription),
 		}
+		toolOptions = append(toolOptions, toolAccessOptions(cmd.Access)...)
 
 		for argName, arg := range cmd.ToolArgs {
+			if arg.Deprecated {
+				continue
+			}
+
 			options := []mcpGo.PropertyOption{
 				mcpGo.Description(arg.Description),
 			}
@@ -444,10 +559,6 @@ func runServer(ctx context.Context) error {
 		)
 	}
 
-	if defaultToken := getAccessToken(ctx); defaultToken != "" {
-		ctx = context.WithValue(ctx, authTokenKey, defaultToken)
-	}
-
 	if stream || sse {
 		port := flag.GetInt(ctx, "port")
 		var start func(string) error
@@ -504,13 +615,105 @@ func runServer(ctx context.Context) error {
 	return nil
 }
 
-func getAccessToken(ctx context.Context) string {
-	token := flag.GetString(ctx, flagnames.AccessToken)
-
-	if token == "" {
-		cfg := config.FromContext(ctx)
-		token = cfg.Tokens.GraphQL()
+func localProxyArgs(port int, stream bool) []string {
+	endpoint := "/sse"
+	if stream {
+		endpoint = "/mcp"
+	}
+	args := []string{
+		"mcp",
+		"proxy",
+		"--url",
+		fmt.Sprintf("http://127.0.0.1:%d%s", port, endpoint),
+	}
+	if stream {
+		return append(args, "--stream")
 	}
 
-	return token
+	return append(args, "--sse")
+}
+
+func localServerArgs(port int, stream bool) []string {
+	args := []string{"mcp", "server", "--port", strconv.Itoa(port)}
+	if stream {
+		return append(args, "--stream")
+	}
+
+	return append(args, "--sse")
+}
+
+func commandAccessToken(ctx context.Context, serverToken string) string {
+	if token, _ := ctx.Value(authTokenKey).(string); token != "" {
+		return token
+	}
+
+	return serverToken
+}
+
+// commandWithAccessToken passes a token through an owner-only temporary file
+// rather than exposing it in the child process's arguments. config.Load removes
+// the file as soon as the child consumes it; cleanup covers startup failures.
+func commandWithAccessToken(name string, args []string, token string) (*exec.Cmd, func(), error) {
+	cmd := exec.Command(name, args...)
+	if token == "" {
+		cmd.Env = withoutEnv(os.Environ(), config.InternalAccessTokenFileEnvKey)
+
+		return cmd, func() {}, nil
+	}
+
+	tokenFile, err := os.CreateTemp("", config.InternalAccessTokenFilePrefix+"*")
+	if err != nil {
+		return nil, nil, err
+	}
+	path := tokenFile.Name()
+	cleanup := func() {
+		_ = tokenFile.Close()
+		_ = os.Remove(path)
+	}
+
+	if err := tokenFile.Chmod(0o600); err != nil {
+		cleanup()
+
+		return nil, nil, err
+	}
+	if _, err := tokenFile.WriteString(token); err != nil {
+		cleanup()
+
+		return nil, nil, err
+	}
+	if err := tokenFile.Close(); err != nil {
+		cleanup()
+
+		return nil, nil, err
+	}
+
+	cmd.Env = append(withoutEnv(os.Environ(), config.InternalAccessTokenFileEnvKey), config.InternalAccessTokenFileEnvKey+"="+path)
+
+	return cmd, cleanup, nil
+}
+
+func withoutEnv(environ []string, key string) []string {
+	prefix := key + "="
+	filtered := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		if !strings.HasPrefix(entry, prefix) {
+			filtered = append(filtered, entry)
+		}
+
+	}
+
+	return filtered
+}
+
+func handoffAccessToken(ctx context.Context) string {
+	token := flag.GetString(ctx, flagnames.AccessToken)
+	if token != "" {
+		return token
+	}
+
+	if config.AccessTokenFromFile(ctx) {
+		return config.Tokens(ctx).GraphQL()
+	}
+
+	return ""
 }

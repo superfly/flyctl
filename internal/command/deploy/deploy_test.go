@@ -7,12 +7,14 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	control "github.com/moby/buildkit/api/services/control"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go"
@@ -25,6 +27,7 @@ import (
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/inmem"
+	"github.com/superfly/flyctl/internal/launchdarkly"
 	"github.com/superfly/flyctl/internal/logger"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/requestauth/authtest"
@@ -36,6 +39,7 @@ import (
 	"github.com/superfly/flyctl/iostreams"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"google.golang.org/grpc"
 )
 
 //go:embed testdata
@@ -118,56 +122,65 @@ func TestCommand_Execute(t *testing.T) {
 	assert.Equal(t, spans["finalize_deployment"][0].SpanContext().SpanID(), spans["update_release_in_backend"][1].Parent().SpanID())
 }
 
-// A failed build that never reached a builder over WireGuard has nothing to
-// fail over from, so deploy must not run it a second time.
-func TestDeployWithConfig_FailedBuildWithoutWireguardRunsOnce(t *testing.T) {
-	makeTerminalLoggerQuiet(t)
+// Automatic Depot selection advertises the Docker fallback to the build API;
+// explicit Depot selection remains a single-strategy build.
+func TestDeployWithConfig_DepotFallbackSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		depotFlag      string
+		wantStrategies []string
+	}{
+		{name: "automatic Depot includes Docker fallback", depotFlag: "auto", wantStrategies: []string{"depot.dev", "Dockerfile"}},
+		{name: "explicit Depot stays strict", depotFlag: "true", wantStrategies: []string{"depot.dev"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			makeTerminalLoggerQuiet(t)
 
-	dir := t.TempDir()
-	fsys, _ := fs.Sub(testdata, "testdata/basic")
-	require.NoError(t, copyFS(fsys, dir))
-	appConfig, err := appconfig.LoadConfig(filepath.Join(dir, "fly.toml"))
-	require.NoError(t, err)
+			dir := t.TempDir()
+			fsys, _ := fs.Sub(testdata, "testdata/basic")
+			require.NoError(t, copyFS(fsys, dir))
+			appConfig, err := appconfig.LoadConfig(filepath.Join(dir, "fly.toml"))
+			require.NoError(t, err)
 
-	// Depot builds never use WireGuard.
-	cmd := New()
-	require.NoError(t, cmd.ParseFlags([]string{"--depot=true", "--builder-pool=false"}))
+			cmd := New()
+			require.NoError(t, cmd.ParseFlags([]string{"--depot=" + tc.depotFlag, "--builder-pool=false"}))
 
-	var buf bytes.Buffer
-	ctx := context.Background()
-	ctx = iostreams.NewContext(ctx, &iostreams.IOStreams{Out: &buf, ErrOut: &buf})
-	ctx = config.NewContext(ctx, &config.Config{Tokens: tokens.Parse("test-token")})
-	ctx = flagctx.NewContext(ctx, cmd.Flags())
-	ctx = appconfig.WithName(ctx, "test-basic")
-	ctx = state.WithWorkingDirectory(ctx, dir)
+			var buf bytes.Buffer
+			ctx := iostreams.NewContext(t.Context(), &iostreams.IOStreams{Out: &buf, ErrOut: &buf})
+			ctx = config.NewContext(ctx, &config.Config{Tokens: tokens.Parse("test-token")})
+			ctx = launchdarkly.NewContextWithClient(ctx, &launchdarkly.Client{})
+			ctx = flagctx.NewContext(ctx, cmd.Flags())
+			ctx = appconfig.WithName(ctx, "test-basic")
+			ctx = state.WithWorkingDirectory(ctx, dir)
 
-	server := inmem.NewServer()
-	server.CreateApp(&fly.App{
-		Name:         "test-basic",
-		Organization: fly.Organization{Slug: "my-org"},
-	})
+			server := inmem.NewServer()
+			server.CreateApp(&fly.App{Name: "test-basic", Organization: fly.Organization{Slug: "my-org"}})
+			ctx = flyutil.NewContextWithClient(ctx, server.Client())
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{GetAppFunc: func(context.Context, string) (*flaps.App, error) {
+				return &flaps.App{Name: "test-basic", Organization: flaps.AppOrganizationInfo{Slug: "my-org", InternalNumericID: 7}}, nil
+			}})
+			checkOrg := authtest.Organization(t, 7)
+			builds := 0
+			var strategies []string
+			ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
+				CreateBuildFunc: func(ctx context.Context, in uiex.CreateBuildRequest) (*uiex.BuildResponse, error) {
+					checkOrg(ctx)
+					builds++
+					strategies = in.StrategiesAvailable
+					return &uiex.BuildResponse{}, nil
+				},
+				EnsureDepotBuilderFunc: func(context.Context, uiex.EnsureDepotBuilderRequest) (*uiex.EnsureDepotBuilderResponse, error) {
+					return nil, errors.New("build failed")
+				},
+			})
 
-	builds := 0
-	ctx = flyutil.NewContextWithClient(ctx, server.Client())
-	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{GetAppFunc: func(context.Context, string) (*flaps.App, error) {
-		return &flaps.App{Name: "test-basic", Organization: flaps.AppOrganizationInfo{Slug: "my-org", InternalNumericID: 7}}, nil
-	}})
-	checkOrg := authtest.Organization(t, 7)
-	ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
-		CreateBuildFunc: func(ctx context.Context, _ uiex.CreateBuildRequest) (*uiex.BuildResponse, error) {
-			checkOrg(ctx)
-			builds++
-			return &uiex.BuildResponse{}, nil
-		},
-		EnsureDepotBuilderFunc: func(context.Context, uiex.EnsureDepotBuilderRequest) (*uiex.EnsureDepotBuilderResponse, error) {
-			return nil, errors.New("build failed")
-		},
-	})
+			err = DeployWithConfig(ctx, appConfig, 0, false)
 
-	err = DeployWithConfig(ctx, appConfig, 0, false)
-
-	require.ErrorContains(t, err, "build failed")
-	assert.Equal(t, 1, builds)
+			require.ErrorContains(t, err, "build failed")
+			assert.Equal(t, 1, builds)
+			assert.Equal(t, tc.wantStrategies, strategies)
+		})
+	}
 }
 
 func TestDeployWithConfig_CanceledWireguardBuildDoesNotRetry(t *testing.T) {
@@ -218,6 +231,115 @@ func TestDeployWithConfig_CanceledWireguardBuildDoesNotRetry(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled) // cli.Run maps this to silent exit 127.
 	assert.Equal(t, 2, orgLookups)
 	assert.Equal(t, 1, strings.Count(buf.String(), "Building image"))
+}
+
+type testBuildkitControl struct {
+	control.UnimplementedControlServer
+	infoErr error
+}
+
+func (s testBuildkitControl) Info(context.Context, *control.InfoRequest) (*control.InfoResponse, error) {
+	return &control.InfoResponse{}, s.infoErr
+}
+
+func (testBuildkitControl) Solve(context.Context, *control.SolveRequest) (*control.SolveResponse, error) {
+	return nil, errors.New("reached direct BuildKit solve")
+}
+
+func (testBuildkitControl) Status(*control.StatusRequest, control.Control_StatusServer) error {
+	return nil
+}
+
+func (testBuildkitControl) Session(stream control.Control_SessionServer) error {
+	<-stream.Context().Done()
+	return stream.Context().Err()
+}
+
+func TestDeployBuildkitWireguard(t *testing.T) {
+	makeTerminalLoggerQuiet(t)
+	t.Setenv("BUILDKIT_ADDR", "")
+	for _, tc := range []struct {
+		name       string
+		flags      []string
+		wantLookup bool
+		direct     bool
+		infoErr    error
+		imageEnv   string
+		wantAdvice string
+	}{
+		{name: "disabled", flags: []string{"--buildkit", "--wg=false"}, wantAdvice: "omit --buildkit to use the HTTPS remote builder with --wg=false"},
+		{name: "direct endpoint with recreate", flags: []string{"--wg=false", "--buildkit-addr=tcp://localhost:1234", "--recreate-builder"}, wantAdvice: "omit --recreate-builder to connect directly to the configured BuildKit endpoint"},
+		{name: "image environment without buildkit flag", flags: []string{"--wg=false"}, imageEnv: "custom/buildkit", wantAdvice: "omit --buildkit and --buildkit-image and unset BUILDKIT_IMAGE to use the HTTPS remote builder with --wg=false"},
+		{name: "image flag", flags: []string{"--wg=false", "--buildkit-image=custom/buildkit"}, wantAdvice: "omit --buildkit and --buildkit-image and unset BUILDKIT_IMAGE to use the HTTPS remote builder with --wg=false"},
+		{name: "enabled by default", flags: []string{"--buildkit"}, wantLookup: true},
+		{name: "direct connection", flags: []string{"--buildkit", "--wg=false"}, direct: true},
+		{name: "failed direct connection", flags: []string{"--buildkit", "--wg=false"}, direct: true, infoErr: errors.New("direct endpoint unavailable")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("BUILDKIT_IMAGE", tc.imageEnv)
+			if tc.direct {
+				lis, err := net.Listen("tcp", "127.0.0.1:0")
+				require.NoError(t, err)
+				srv := grpc.NewServer()
+				control.RegisterControlServer(srv, testBuildkitControl{infoErr: tc.infoErr})
+				go srv.Serve(lis)
+				t.Cleanup(srv.Stop)
+				t.Setenv("BUILDKIT_ADDR", "tcp://"+lis.Addr().String())
+			}
+			dir := t.TempDir()
+			fsys, err := fs.Sub(testdata, "testdata/basic")
+			require.NoError(t, err)
+			require.NoError(t, copyFS(fsys, dir))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "Dockerfile"), []byte("FROM scratch\n"), 0600))
+			appConfig, err := appconfig.LoadConfig(filepath.Join(dir, "fly.toml"))
+			require.NoError(t, err)
+			cmd := New()
+			require.NoError(t, cmd.ParseFlags(append([]string{"--depot=false", "--remote-only"}, tc.flags...)))
+			var buf bytes.Buffer
+			ctx := iostreams.NewContext(t.Context(), &iostreams.IOStreams{Out: &buf, ErrOut: &buf})
+			ctx = config.NewContext(ctx, &config.Config{Tokens: tokens.Parse("test-token")})
+			ctx = flagctx.NewContext(ctx, cmd.Flags())
+			ctx = appconfig.WithName(ctx, "test-basic")
+			ctx = state.WithWorkingDirectory(ctx, dir)
+			server := inmem.NewServer()
+			server.CreateApp(&fly.App{Name: "test-basic", Organization: fly.Organization{Slug: "my-org"}})
+			ctx = flyutil.NewContextWithClient(ctx, server.Client())
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+				GetAppFunc: func(context.Context, string) (*flaps.App, error) {
+					return &flaps.App{Name: "test-basic", Organization: flaps.AppOrganizationInfo{Slug: "my-org", InternalNumericID: 7}}, nil
+				},
+				ListAppsFunc: func(_ context.Context, req flaps.ListAppsRequest) ([]flaps.App, error) {
+					require.True(t, tc.wantLookup, "unexpected private builder lookup")
+					require.Equal(t, "remote-docker-builder", req.AppRole)
+					return []flaps.App{{Name: "fly-builder-test", Organization: flaps.AppOrganizationInfo{Slug: "builder-org"}}}, nil
+				},
+			})
+			sentinel := errors.New("stopped at WireGuard agent organization lookup")
+			ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
+				GetOrganizationFunc: func(_ context.Context, slug string) (*uiex.Organization, error) {
+					if slug == "builder-org" {
+						return nil, sentinel
+					}
+					return &uiex.Organization{Slug: slug}, nil
+				},
+				CreateBuildFunc: func(context.Context, uiex.CreateBuildRequest) (*uiex.BuildResponse, error) {
+					return &uiex.BuildResponse{}, nil
+				},
+			})
+			err = DeployWithConfig(ctx, appConfig, 0, false)
+			switch {
+			case tc.infoErr != nil:
+				require.ErrorContains(t, err, tc.infoErr.Error())
+			case tc.direct:
+				require.ErrorContains(t, err, "reached direct BuildKit solve")
+			case tc.wantLookup:
+				require.ErrorContains(t, err, "failed wireguard connection: "+sentinel.Error())
+			default:
+				require.NotEmpty(t, tc.wantAdvice)
+				require.ErrorContains(t, err, tc.wantAdvice)
+			}
+		})
+	}
 }
 
 // copyFS writes the contents of a file system to a destination path on disk.

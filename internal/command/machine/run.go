@@ -140,7 +140,7 @@ var sharedFlags = flag.Set{
 	flag.String{
 		Name: "restart",
 		Description: `Set the restart policy for a Machine. Options include 'no', 'always', and 'on-failure'.
-	Default is 'on-failure' for Machines created by 'fly deploy' and Machines with a schedule. Default is 'always' for Machines created by 'fly m run'.`,
+	For new Machines, defaults to 'on-failure' (up to 10 retries, or 3 when --restart on-failure or --schedule is set), or 'no' when --rm or --shell is passed. On 'fly machine update', omitting this flag keeps the current policy.`,
 	},
 	flag.StringSlice{
 		Name:        "standby-for",
@@ -153,7 +153,7 @@ var sharedFlags = flag.Set{
 	},
 	flag.StringArray{
 		Name:        "file-literal",
-		Description: "Set of literals to write to the Machine, in the form of /path/inside/machine=VALUE pairs, where VALUE is the base64-encoded raw content. Can be specified multiple times.",
+		Description: "Set of literals to write to the Machine, in the form of /path/inside/machine=VALUE pairs, where VALUE is the literal content to write (automatically base64-encoded by flyctl). Can be specified multiple times.",
 	},
 	flag.StringArray{
 		Name:        "file-secret",
@@ -202,12 +202,12 @@ var runOrCreateFlags = flag.Set{
 	},
 	flag.Bool{
 		Name:        "rm",
-		Description: "Automatically remove the Machine when it exits. Sets the restart-policy to 'never' if not otherwise specified.",
+		Description: "Automatically remove the Machine when it exits. Sets the restart policy to 'no' unless --restart is given.",
 	},
 	flag.StringSlice{
 		Name:        "volume",
 		Shorthand:   "v",
-		Description: "Volume to mount, in the form of <volume_id_or_name>:/path/inside/machine[:<options>]",
+		Description: "Volume to mount, in the form of <volume_id_or_name>:/path/inside/machine",
 	},
 	flag.Bool{
 		Name:        "use-zstd",
@@ -300,12 +300,12 @@ starting it, use ` + "`fly machine create`" + `.`
 		},
 		flag.Bool{
 			Name:        "shell",
-			Description: "Open a shell on the Machine once created (implies --it --rm). If no app is specified, an app for interactive shells is created or reused. The Machine is destroyed when the shell exits; the app is retained for future shells. See also --command and --user.",
+			Description: "Open a shell on the Machine once created (implies --rm). If no app is specified, an app for interactive shells is created or reused. The Machine is destroyed when the shell exits; the app is retained for future shells. See also --command and --user.",
 			Hidden:      false,
 		},
 		flag.String{
 			Name:        "container",
-			Description: "Container to update with the new image, files, etc; defaults to \"app\" or the first container in the config.",
+			Description: "Container whose image to set; defaults to \"app\" or the first container in the config. File flags apply to the Machine's top-level config, not this container.",
 			Hidden:      false,
 		},
 	)
@@ -314,6 +314,7 @@ starting it, use ` + "`fly machine create`" + `.`
 
 	_ = cmd.Flags().MarkDeprecated("cachedrive-size", "use --cache-disk-size instead")
 	_ = cmd.Flags().MarkDeprecated("standby-for", standbyForDeprecation)
+	_ = cmd.Flags().MarkDeprecated("use-zstd", "it is ignored")
 
 	return cmd
 }
@@ -350,6 +351,8 @@ needs a terminal. Start the machine later with ` + "`fly machine start`" + `.`
 
 	_ = cmd.Flags().MarkDeprecated("cachedrive-size", "use --cache-disk-size instead")
 	_ = cmd.Flags().MarkDeprecated("standby-for", standbyForDeprecation)
+	_ = cmd.Flags().MarkDeprecated("use-zstd", "it is ignored")
+	_ = cmd.Flags().MarkDeprecated("detach", "it is ignored by fly machine create, which does not start the Machine or wait for health checks")
 
 	return cmd
 }
@@ -389,7 +392,9 @@ func runMachineRun(ctx context.Context) error {
 
 	switch {
 	case interact && appName != "":
-		app, err = flapsutil.ClientFromContext(ctx).GetApp(ctx, appName)
+		app, err = tracing.WorkflowStepWithCode(ctx, "lookup_app", tracing.WorkflowErrorAppLookup, func(ctx context.Context) (*flaps.App, error) {
+			return flapsutil.ClientFromContext(ctx).GetApp(ctx, appName)
+		})
 		if err != nil {
 			return err
 		}
@@ -411,7 +416,9 @@ func runMachineRun(ctx context.Context) error {
 		}
 
 	default:
-		app, err = flapsutil.ClientFromContext(ctx).GetApp(ctx, appName)
+		app, err = tracing.WorkflowStepWithCode(ctx, "lookup_app", tracing.WorkflowErrorAppLookup, func(ctx context.Context) (*flaps.App, error) {
+			return flapsutil.ClientFromContext(ctx).GetApp(ctx, appName)
+		})
 		var notFound *flaps.FlapsError
 		if errors.As(err, &notFound) && notFound.ResponseStatusCode == http.StatusNotFound {
 			app, err = createApp(ctx, fmt.Sprintf("App '%s' does not exist, would you like to create it?", appName), appName)
@@ -437,7 +444,7 @@ func runMachineRun(ctx context.Context) error {
 		},
 	}
 
-	minvers, err := appsecrets.GetMinvers(app.Name)
+	minvers, err := tracing.WorkflowStepWithCode(ctx, "lookup_secrets", tracing.WorkflowErrorConfigurationRead, func(context.Context) (*uint64, error) { return appsecrets.GetMinvers(app.Name) })
 	if err != nil {
 		return err
 	}
@@ -462,7 +469,7 @@ func runMachineRun(ctx context.Context) error {
 		return fmt.Errorf("to update an existing machine, use 'flyctl machine update'")
 	}
 
-	machineConf, err = tracing.WorkflowStep(ctx, "prepare_image", func(ctx context.Context) (*fly.MachineConfig, error) {
+	machineConf, err = tracing.WorkflowStepWithCode(ctx, "prepare_image", tracing.WorkflowErrorMachineConfiguration, func(ctx context.Context) (*fly.MachineConfig, error) {
 		return determineMachineConfig(ctx, &determineMachineConfigInput{
 			initialMachineConf: *machineConf,
 			appName:            app.Name,
@@ -752,7 +759,7 @@ func determineMachineConfig(
 	var err error
 	machineConf.Guest, err = flag.GetMachineGuest(ctx, machineConf.Guest)
 	if err != nil {
-		return nil, err
+		return nil, tracing.WithWorkflowErrorCode(err, tracing.WorkflowErrorMachineConfigurationInvalid)
 	}
 
 	if len(flag.GetStringArray(ctx, "kernel-arg")) != 0 {
@@ -774,17 +781,17 @@ func determineMachineConfig(
 			case "restart":
 				machineConf.Rootfs.Persist = fly.MachinePersistRootfsRestart
 			default:
-				return machineConf, fmt.Errorf("invalid rootfs-persist value, must be one of: never, always, restart")
+				return machineConf, tracing.WithWorkflowErrorCode(fmt.Errorf("invalid rootfs-persist value, must be one of: never, always, restart"), tracing.WorkflowErrorMachineConfigurationInvalid)
 			}
 		}
 
 		if flag.IsSpecified(ctx, "rootfs-size") {
 			sizeGB, err := helpers.ParseSize(flag.GetString(ctx, "rootfs-size"), units.RAMInBytes, units.GiB)
 			if err != nil {
-				return machineConf, fmt.Errorf("invalid rootfs size: %w", err)
+				return machineConf, tracing.WithWorkflowErrorCode(fmt.Errorf("invalid rootfs size: %w", err), tracing.WorkflowErrorMachineConfigurationInvalid)
 			}
 			if sizeGB < 0 {
-				return machineConf, fmt.Errorf("--rootfs-size must not be negative")
+				return machineConf, tracing.WithWorkflowErrorCode(fmt.Errorf("--rootfs-size must not be negative"), tracing.WorkflowErrorMachineConfigurationInvalid)
 			}
 			machineConf.Rootfs.SizeGB = uint64(sizeGB)
 		}
@@ -794,10 +801,10 @@ func determineMachineConfig(
 	if flag.IsSpecified(ctx, "swap-size") {
 		sizeMB, err := helpers.ParseSize(flag.GetString(ctx, "swap-size"), units.RAMInBytes, units.MiB)
 		if err != nil {
-			return machineConf, fmt.Errorf("invalid swap size: %w", err)
+			return machineConf, tracing.WithWorkflowErrorCode(fmt.Errorf("invalid swap size: %w", err), tracing.WorkflowErrorMachineConfigurationInvalid)
 		}
 		if sizeMB <= 0 {
-			return machineConf, fmt.Errorf("--swap-size must be greater than zero")
+			return machineConf, tracing.WithWorkflowErrorCode(fmt.Errorf("--swap-size must be greater than zero"), tracing.WorkflowErrorMachineConfigurationInvalid)
 		}
 		machineConf.Init.SwapSizeMB = new(sizeMB)
 	}
@@ -831,7 +838,7 @@ func determineMachineConfig(
 			default:
 				split, err := shlex.Split(command)
 				if err != nil {
-					return machineConf, errors.Wrap(err, "invalid command")
+					return machineConf, tracing.WithWorkflowErrorCode(errors.Wrap(err, "invalid command"), tracing.WorkflowErrorMachineConfigurationInvalid)
 				}
 				machineConf.Init.Cmd = split
 			}
@@ -875,7 +882,7 @@ func determineMachineConfig(
 	if entrypoint := flag.GetString(ctx, "entrypoint"); entrypoint != "" {
 		splitted, err := shlex.Split(entrypoint)
 		if err != nil {
-			return machineConf, errors.Wrap(err, "invalid entrypoint")
+			return machineConf, tracing.WithWorkflowErrorCode(errors.Wrap(err, "invalid entrypoint"), tracing.WorkflowErrorMachineConfigurationInvalid)
 		}
 		machineConf.Init.Entrypoint = splitted
 	}
@@ -916,7 +923,7 @@ func determineMachineConfig(
 			}
 		}
 	default:
-		return machineConf, errors.New("invalid restart provided")
+		return machineConf, tracing.WithWorkflowErrorCode(errors.New("invalid restart provided"), tracing.WorkflowErrorMachineConfigurationInvalid)
 	}
 
 	machineConf.Mounts, err = command.DetermineMounts(ctx, input.appName, machineConf.Mounts, input.region)

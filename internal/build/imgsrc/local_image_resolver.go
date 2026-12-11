@@ -91,6 +91,7 @@ func (*localImageResolver) Run(ctx context.Context, dockerFactory *dockerClientF
 
 	span.SetAttributes(attribute.String("image.id", img.ID))
 
+	pushedImage := DeploymentImage{Tag: opts.Tag}
 	if opts.Publish {
 		build.PushStart()
 		err = docker.ImageTag(ctx, img.ID, opts.Tag)
@@ -105,7 +106,8 @@ func (*localImageResolver) Run(ctx context.Context, dockerFactory *dockerClientF
 
 		cmdfmt.PrintBegin(streams.ErrOut, "Pushing image to fly")
 
-		if err := pushToFly(ctx, docker, streams, opts.Tag); err != nil {
+		pushedImage, _, err = pushDeploymentImage(ctx, docker, streams, ImageOptions{Tag: opts.Tag, ImageLabel: opts.ImageLabel}, img.ID)
+		if err != nil {
 			build.PushFinish()
 
 			return nil, "", err
@@ -115,9 +117,10 @@ func (*localImageResolver) Run(ctx context.Context, dockerFactory *dockerClientF
 	}
 
 	di := &DeploymentImage{
-		ID:   img.ID,
-		Tag:  opts.Tag,
-		Size: img.Size,
+		ID:     img.ID,
+		Tag:    pushedImage.Tag,
+		Digest: pushedImage.Digest,
+		Size:   img.Size,
 	}
 
 	span.SetAttributes(di.ToSpanAttributes()...)

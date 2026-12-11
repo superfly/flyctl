@@ -3,6 +3,7 @@ package launch
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -53,7 +54,7 @@ func loadFlyToml(t *testing.T, dir string) *appconfig.Config {
 
 func TestLaunchGoApp(t *testing.T) {
 	env := newManifestEnv()
-	res, out, err := env.launchFrom(t, goApp)
+	res, out, err := env.launchFrom(t, goApp, "--org", "personal")
 	require.NoError(t, err)
 
 	require.Len(t, env.created, 1)
@@ -164,6 +165,16 @@ func TestLaunchCopyConfigKeepsSettings(t *testing.T) {
 primary_region = 'syd'
 kill_signal = 'SIGTERM'
 
+[build]
+  dockerfile = 'Dockerfile.old'
+  ignorefile = '.customignore'
+  build-target = 'runtime'
+  compression = 'gzip'
+  compression_level = 3
+
+  [build.args]
+    MODE = 'production'
+
 [env]
   LOG_LEVEL = 'debug'
 
@@ -175,8 +186,8 @@ kill_signal = 'SIGTERM'
   memory = '2gb'
 `
 	env := newManifestEnv()
-	files := map[string]string{"Dockerfile": "FROM nginx\n"}
-	res, err := env.buildManifestWithFlyToml(t, files, flyToml, "--copy-config", "--no-deploy")
+	files := map[string]string{"Dockerfile.new": "FROM nginx\n"}
+	res, err := env.buildManifestWithFlyToml(t, files, flyToml, "--copy-config", "--no-deploy", "--dockerfile", "Dockerfile.new")
 	require.NoError(t, err)
 
 	_, err = launchPlan(t, res)
@@ -189,6 +200,14 @@ kill_signal = 'SIGTERM'
 	assert.Equal(t, "from-toml", cfg.AppName)
 	assert.Equal(t, "syd", cfg.PrimaryRegion)
 	assert.Equal(t, "SIGTERM", *cfg.KillSignal)
+	require.NotNil(t, cfg.Build)
+	assert.Equal(t, "Dockerfile.new", cfg.Build.Dockerfile)
+	assert.Equal(t, ".customignore", cfg.Build.Ignorefile)
+	assert.Equal(t, "runtime", cfg.Build.DockerBuildTarget)
+	assert.Equal(t, "gzip", cfg.Build.Compression)
+	require.NotNil(t, cfg.Build.CompressionLevel)
+	assert.Equal(t, 3, *cfg.Build.CompressionLevel)
+	assert.Equal(t, map[string]string{"MODE": "production"}, cfg.Build.Args)
 	assert.Equal(t, "debug", cfg.Env["LOG_LEVEL"])
 	require.NotNil(t, cfg.HTTPService)
 	assert.Equal(t, 4000, cfg.HTTPService.InternalPort)
@@ -253,4 +272,71 @@ func TestLaunchDockerignoreForGeneratedDockerfile(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "fly.toml\n.git\n", string(dockerignore))
 	})
+}
+
+func TestDjangoLaunchArtifacts(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		args               []string
+		extra              map[string]string
+		install, port      string
+		pyproject          string
+		omitPyproject      bool
+		explicitDockerfile bool
+	}{
+		{name: "reported project", args: []string{"--yes", "--internal-port", "8080"}, extra: map[string]string{"uv.lock": "", "requirements.txt": "django"}, install: "pip install -r", port: "8080"},
+		{name: "locked Poetry 2", args: []string{"--yes"}, extra: map[string]string{"poetry.lock": ""}, install: "poetry install", port: "8000"},
+		{name: "legacy Poetry without lock", args: []string{"--yes"}, pyproject: "[tool.poetry]\nname = 'demo'\nversion = '0.1.0'\n[tool.poetry.dependencies]\npython = '^3.12'\ndjango = '^5.1'\n", install: "poetry install --only main --no-root --no-interaction", port: "8000"},
+		{name: "plain project metadata", args: []string{"--yes"}, install: "uv pip install --system --no-cache -r pyproject.toml", port: "8000"},
+		{name: "PEP 621 with uv lock", args: []string{"--yes"}, extra: map[string]string{"uv.lock": ""}, install: "uv sync --frozen --no-install-project --no-dev", port: "8000"},
+		{name: "PEP 621 with Poetry settings and uv lock", args: []string{"--yes"}, pyproject: "[project] # package metadata\nname = 'demo'\ndependencies = ['django']\n[tool.poetry]\npackage-mode = false\n", extra: map[string]string{"uv.lock": ""}, install: "uv sync --frozen --no-install-project --no-dev", port: "8000"},
+		{name: "unlocked Pipfile does not mask project metadata", args: []string{"--yes"}, extra: map[string]string{"Pipfile": "[packages]\nrequests = '*'\n"}, install: "uv pip install --system --no-cache -r pyproject.toml", port: "8000"},
+		{name: "locked Pipfile does not mask project metadata", args: []string{"--yes"}, extra: map[string]string{"Pipfile": "[packages]\nrequests = '*'\n", "Pipfile.lock": "{}"}, install: "uv pip install --system --no-cache -r pyproject.toml", port: "8000"},
+		{name: "unrelated requirements do not mask project metadata", args: []string{"--yes"}, extra: map[string]string{"requirements.txt": "requests\n"}, install: "uv pip install --system --no-cache -r pyproject.toml", port: "8000"},
+		{name: "unlocked Pipfile", args: []string{"--yes"}, extra: map[string]string{"Pipfile": "[packages]\ndjango = '*'\n"}, install: "pipenv install --system --skip-lock", port: "8000", omitPyproject: true},
+		{name: "locked Pipfile", args: []string{"--yes"}, extra: map[string]string{"Pipfile": "[packages]\ndjango = '*'\n", "Pipfile.lock": "{}"}, install: "pipenv install --deploy --system", port: "8000", omitPyproject: true},
+		{name: "explicit Dockerfile", args: []string{"--yes", "--dockerfile", "Dockerfile"}, explicitDockerfile: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{"Dockerfile": "FROM custom\nEXPOSE 9000\n", ".dockerignore": "private/\n"}
+			if !tc.omitPyproject {
+				files["pyproject.toml"] = tc.pyproject
+				if tc.pyproject == "" {
+					files["pyproject.toml"] = "[project]\nname = 'demo'\ndependencies = ['django']\n"
+				}
+			}
+			for name, content := range tc.extra {
+				files[name] = content
+			}
+			res, _, err := newManifestEnv().launchFrom(t, files, append(tc.args, "--no-create-app")...)
+			require.NoError(t, err)
+			cfg := loadFlyToml(t, res.dir)
+			require.NotNil(t, cfg.HTTPService)
+			dockerfile, err := os.ReadFile("Dockerfile")
+			require.NoError(t, err)
+			ignore, err := os.ReadFile(".dockerignore")
+			require.NoError(t, err)
+			if tc.explicitDockerfile {
+				assert.Equal(t, "Dockerfile", res.cache.sourceInfo.Family)
+				assert.Equal(t, files["Dockerfile"], string(dockerfile))
+				assert.Equal(t, files[".dockerignore"], string(ignore))
+				return
+			}
+			assert.Equal(t, "Django", res.cache.sourceInfo.Family)
+			assert.Contains(t, string(ignore), "*.sqlite3")
+			assert.Contains(t, string(dockerfile), tc.install)
+			if tc.install != "poetry install" {
+				assert.NotContains(t, string(dockerfile), "poetry.lock")
+			}
+			if tc.name == "PEP 621 with uv lock" {
+				assert.Contains(t, string(dockerfile), "COPY pyproject.toml uv.lock /code/")
+				assert.Contains(t, string(dockerfile), `ENV PATH="/code/.venv/bin:$PATH"`)
+			}
+			assert.NotContains(t, string(dockerfile), "pip install .")
+			assert.Equal(t, tc.port, strconv.Itoa(cfg.HTTPService.InternalPort))
+			assert.Equal(t, tc.port, cfg.Env["PORT"])
+			assert.Contains(t, string(dockerfile), "EXPOSE "+tc.port)
+			assert.Contains(t, string(dockerfile), "0.0.0.0:"+tc.port)
+		})
+	}
 }

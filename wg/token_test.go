@@ -392,3 +392,33 @@ func TestTokenTunnelStatus(t *testing.T) {
 		})
 	}
 }
+
+type exchangeDeadlineRecorder struct {
+	net.Conn
+	deadlines []time.Time
+}
+
+func (c *exchangeDeadlineRecorder) SetDeadline(deadline time.Time) error {
+	c.deadlines = append(c.deadlines, deadline)
+	return c.Conn.SetDeadline(deadline)
+}
+
+func TestTokenExchangeSharesPrefetchedHelloDeadline(t *testing.T) {
+	client, gateway := net.Pipe()
+	defer client.Close()
+	defer gateway.Close()
+	first, err := jsonFrame(&tokenHello{Type: "hello", Version: tokenProtoVersion, Pubkey: testGatewayPubkey})
+	require.NoError(t, err)
+	go func() {
+		var auth tokenAuthPacket
+		if readJSONFrame(gateway, &auth) == nil {
+			_ = writeJSONFrame(gateway, &tokenResult{Type: "ok", PeerIP: "fdaa::1"})
+		}
+	}()
+	start := time.Now().Add(-tokenHelloTimeout / 2)
+	recorder := &exchangeDeadlineRecorder{Conn: client}
+	conn := &gatewayHelloConn{Conn: recorder, first: first, exchangeStart: start}
+	_, err = tokenExchange(conn, &TokenAuth{}, "test-token")
+	require.NoError(t, err)
+	require.Equal(t, []time.Time{start.Add(tokenHelloTimeout), start.Add(tokenExchangeTimeout), {}}, recorder.deadlines)
+}

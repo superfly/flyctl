@@ -2,17 +2,26 @@ package imgsrc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
+	"time"
 
 	"github.com/containerd/containerd/api/services/content/v1"
+	"github.com/google/go-containerregistry/pkg/authn"
+	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/moby/buildkit/client"
+	"github.com/opencontainers/go-digest"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/agent"
 	"github.com/superfly/flyctl/helpers"
 	"github.com/superfly/flyctl/internal/cmdfmt"
+	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyutil"
@@ -27,7 +36,8 @@ var _ imageBuilder = (*BuildkitBuilder)(nil)
 type BuildkitBuilder struct {
 	// addr is the address of the Buildkit daemon.
 	// The client may need a WireGuard connection to reach the address.
-	addr string
+	addr                 string
+	connectOverWireguard bool
 
 	// provisioner is used to provision a builder machine if needed.
 	provisioner *Provisioner
@@ -35,12 +45,12 @@ type BuildkitBuilder struct {
 
 // NewBuildkitBuilder creates a builder that directly uses Buildkit instead of Docker Engine.
 // addr is the address of the deamon (e.g. "foobar.flycast:1234" which is optional).
-func NewBuildkitBuilder(addr string, provisioner *Provisioner) *BuildkitBuilder {
+func NewBuildkitBuilder(addr string, provisioner *Provisioner, connectOverWireguard bool) *BuildkitBuilder {
 	if !provisioner.UseBuildkit() {
 		panic("provisioner must be configured to use Buildkit")
 	}
 
-	return &BuildkitBuilder{addr: addr, provisioner: provisioner}
+	return &BuildkitBuilder{addr: addr, provisioner: provisioner, connectOverWireguard: connectOverWireguard}
 }
 
 func (r *BuildkitBuilder) Name() string { return "Buildkit" }
@@ -95,12 +105,22 @@ func (r *BuildkitBuilder) buildWithBuildkit(ctx context.Context, streams *iostre
 		span.End()
 	}()
 
-	app, err := r.provisioner.GetRemoteBuilderApp(ctx)
-	if err != nil {
-		return nil, err
-	}
-	if r.addr == "" && app != nil {
-		r.addr = fmt.Sprintf("%s.flycast:%d", app.Name, buildkitGRPCPort)
+	var app *flaps.App
+	if r.connectOverWireguard {
+		app, err = r.provisioner.GetRemoteBuilderApp(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if r.addr == "" && app != nil {
+			r.addr = fmt.Sprintf("%s.flycast:%d", app.Name, buildkitGRPCPort)
+		}
+	} else if r.addr == "" {
+		if flag.GetBuildkitImage(ctx) != "" {
+			return nil, fmt.Errorf("the private BuildKit builder requires WireGuard; omit --buildkit and --buildkit-image and unset BUILDKIT_IMAGE to use the HTTPS remote builder with --wg=false")
+		}
+		return nil, fmt.Errorf("the private BuildKit builder requires WireGuard; omit --buildkit to use the HTTPS remote builder with --wg=false")
+	} else if flag.GetRecreateBuilder(ctx) {
+		return nil, fmt.Errorf("--recreate-builder requires WireGuard for the private BuildKit builder; omit --recreate-builder to connect directly to the configured BuildKit endpoint")
 	}
 
 	buildState.BuilderInitStart()
@@ -125,7 +145,7 @@ func (r *BuildkitBuilder) buildWithBuildkit(ctx context.Context, streams *iostre
 		return nil, err
 	}
 
-	image, err := newDeploymentImage(ctx, buildkitClient, res, opts.Tag, "")
+	image, err := newDeploymentImage(ctx, buildkitClient, res, opts.Tag, "", opts.Publish)
 	if err != nil {
 		return nil, err
 	}
@@ -153,8 +173,8 @@ func (r *BuildkitBuilder) connectClient(ctx context.Context, app *flaps.App, app
 		ensureBuilder = true
 	}
 	var opts []client.ClientOpt
-	apiClient := flyutil.ClientFromContext(ctx)
 	if app != nil {
+		apiClient := flyutil.ClientFromContext(ctx)
 		_, dialer, err := agent.BringUpAgentOrgSlug(ctx, apiClient, app.Organization.Slug, app.Network, true)
 		if err != nil {
 			return nil, fmt.Errorf("failed wireguard connection: %w", err)
@@ -165,12 +185,16 @@ func (r *BuildkitBuilder) connectClient(ctx context.Context, app *flaps.App, app
 	}
 
 	updateProgress(ctx, "Connecting to buildkit daemon at %s...", r.addr)
-	buildkitClient, err := client.New(ctx, r.addr, opts...)
+	buildkitClient, err := client.New(buildkitTracingContext(ctx), r.addr, opts...)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create buildkit client: %w", err)
 	}
 	_, err = buildkitClient.Info(ctx)
 	if err != nil {
+		_ = buildkitClient.Close()
+		if !r.connectOverWireguard {
+			return nil, fmt.Errorf("failed to connect to buildkit at %s: %w", r.addr, err)
+		}
 		if app == nil { // Retry with Wireguard connection
 			flapsClient := flapsutil.ClientFromContext(ctx)
 			app, err = flapsClient.GetApp(ctx, appName)
@@ -220,4 +244,45 @@ func readContent(ctx context.Context, contentClient content.ContentClient, desc 
 	}
 
 	return string(data), nil
+}
+
+func readPushedBuildkitManifest(ctx context.Context, tag, manifestDigest string) (string, error) {
+	expected, err := digest.Parse(manifestDigest)
+	if err != nil || expected.Algorithm() != digest.SHA256 {
+		return "", fmt.Errorf("BuildKit did not return a sha256 manifest digest")
+	}
+	ref, err := name.NewTag(tag, name.StrictValidation)
+	if err != nil {
+		return "", err
+	}
+	creds := registryAuth(config.Tokens(ctx).Docker())
+	if ref.RegistryStr() != creds.ServerAddress {
+		return "", fmt.Errorf("registry differs from configured Fly registry")
+	}
+	const manifestWait = 5 * time.Second
+	ctx, cancel := context.WithTimeout(ctx, manifestWait)
+	defer cancel()
+	manifestRef := ref.Context().Digest(expected.String())
+	wait := imageWait{timeout: manifestWait, delay: time.Second, max: 2 * time.Second}
+	// Let the context-aware visibility wait own retries.
+	opts := []remote.Option{
+		remote.WithContext(ctx),
+		remote.WithAuth(&authn.Basic{Username: creds.Username, Password: creds.Password}),
+		remote.WithRetryStatusCodes(),
+		remote.WithRetryPredicate(func(error) bool { return false }),
+	}
+	manifest, err := waitForImage(ctx, "Pushed manifest is not visible yet", wait, io.Discard, func() (*remote.Descriptor, error, bool) {
+		desc, err := remote.Get(manifestRef, opts...)
+		var registryErr *transport.Error
+
+		return desc, err, errors.As(err, &registryErr) && registryErr.StatusCode == http.StatusNotFound
+	})
+	if err != nil {
+		return "", err
+	}
+	if digest.FromBytes(manifest.Manifest) != expected {
+		return "", fmt.Errorf("registry manifest differs from BuildKit digest")
+	}
+
+	return string(manifest.Manifest), nil
 }

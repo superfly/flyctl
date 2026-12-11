@@ -8,10 +8,12 @@ import (
 func New() (cmd *cobra.Command) {
 
 	const (
-		short = "Provision and manage Sentry projects"
-		long  = `Provision and manage Sentry error-tracking projects for your Fly apps.
-Each app can have one project. Create it with ` + "`fly ext sentry create`" + `,
-then open its errors with ` + "`fly ext sentry dashboard`" + `.`
+		short = "Manage existing Sentry projects"
+		long  = `Manage existing Sentry error-tracking projects for your Fly apps.
+New Sentry extension integrations are no longer available (sign up at
+https://sentry.io/signup/ instead), but existing projects can still be
+listed with ` + "`fly ext sentry list`" + `, opened with ` + "`fly ext sentry dashboard`" + `,
+or removed with ` + "`fly ext sentry destroy`" + `.`
 	)
 
 	cmd = command.New("sentry", short, long, nil)

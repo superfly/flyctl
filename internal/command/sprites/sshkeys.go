@@ -69,6 +69,10 @@ type sshKey struct {
 }
 
 func runSSHKeysList(ctx context.Context, s *session) error {
+	if err := s.requireSprites2Org(ctx, "ssh-keys"); err != nil {
+		return err
+	}
+
 	ios := iostreams.FromContext(ctx)
 
 	var keys []json.RawMessage
@@ -164,6 +168,10 @@ Sessions open with the key end, and it can no longer sign in.
 }
 
 func runSSHKeysRevoke(ctx context.Context, s *session) error {
+	if err := s.requireSprites2Org(ctx, "ssh-keys"); err != nil {
+		return err
+	}
+
 	ios := iostreams.FromContext(ctx)
 
 	fingerprint := strings.TrimSpace(flag.FirstArg(ctx))

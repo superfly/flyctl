@@ -1505,3 +1505,45 @@ func TestListCommand_WithAttachedApps(t *testing.T) {
 	formattedApps = FormatAttachedApps(clusters.Data[1].AttachedApps)
 	assert.Equal(t, "<no attached apps>", formattedApps)
 }
+
+func TestExtensionsListClusterSelection(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		args     []string
+		conflict bool
+	}{
+		{"flag", []string{"--cluster", "mpg-123", "--database", "fly-db"}, false},
+		{"positional", []string{"mpg-123", "--database", "fly-db"}, false},
+		{"matching IDs", []string{"mpg-123", "-c", "mpg-123", "-d", "fly-db"}, false},
+		{"conflicting IDs", []string{"mpg-123", "--cluster", "other"}, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd := newExtensionsList()
+			require.NoError(t, cmd.ParseFlags(tt.args))
+			require.NoError(t, cmd.ValidateArgs(cmd.Flags().Args()))
+			ctx := flagctx.NewContext(setupTestContext(), cmd.Flags())
+			ctx = config.NewContext(ctx, &config.Config{})
+			listed := false
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+				GetManagedPostgresClusterFunc: func(_ context.Context, id string) (flaps.ManagedPostgresCluster, error) {
+					require.False(t, tt.conflict)
+					require.Equal(t, "mpg-123", id)
+					return flaps.ManagedPostgresCluster{ID: id}, nil
+				},
+				ListManagedPostgresExtensionsFunc: func(_ context.Context, id, database string) ([]flaps.ManagedPostgresExtension, error) {
+					require.Equal(t, "mpg-123", id)
+					require.Equal(t, "fly-db", database)
+					listed = true
+					return nil, nil
+				},
+			})
+			err := runExtensionsList(ctx)
+			if tt.conflict {
+				require.ErrorContains(t, err, "positional cluster ID and --cluster must match")
+			} else {
+				require.NoError(t, err)
+				require.True(t, listed)
+			}
+		})
+	}
+}

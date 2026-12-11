@@ -536,6 +536,10 @@ func SelectServerAndConfig(ctx context.Context, configIsArray bool) (string, []C
 
 // UpdateConfig updates the configuration at the specified path with the MCP servers
 func UpdateConfig(ctx context.Context, path string, configKey string, server string, command string, args []string) error {
+	return updateConfig(ctx, path, configKey, server, command, args, true)
+}
+
+func updateConfig(ctx context.Context, path string, configKey string, server string, command string, args []string, replace bool) error {
 	log.Debugf("Updating configuration at %s", path)
 
 	if configKey == "" {
@@ -564,8 +568,10 @@ func UpdateConfig(ctx context.Context, path string, configKey string, server str
 		} else {
 			log.Debugf("Successfully read existing configuration at %s", path)
 		}
-	} else {
+	} else if errors.Is(err, os.ErrNotExist) {
 		log.Debugf("Configuration file doesn't exist, will create a new one")
+	} else {
+		return fmt.Errorf("failed to read existing configuration at %s: %w", path, err)
 	}
 
 	// Get or create mcpServers field in config
@@ -585,6 +591,11 @@ func UpdateConfig(ctx context.Context, path string, configKey string, server str
 
 	// Merge the new MCP server with existing ones
 	if _, exists := mcpServers[server]; exists {
+		if !replace {
+			log.Debugf("Keeping existing MCP server: %s", server)
+
+			return nil
+		}
 		log.Debugf("Replacing existing MCP server: %s", server)
 	} else {
 		log.Debugf("Adding new MCP server: %s", server)

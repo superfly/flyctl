@@ -1,0 +1,85 @@
+name: Build Windows Go dependency image
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - go.mod
+      - go.sum
+      - scripts/ci/windows-go-image.ps1
+      - .github/workflows/windows-go-image.yml
+  schedule:
+    - cron: '17 4 * * 1'
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  image:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Find trusted dependency disk seed
+        id: seed
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $repo = $env:GITHUB_REPOSITORY
+          $result = gh api "repos/$repo/actions/workflows/windows-go-image.yml/runs?branch=master&status=success&per_page=20" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot look up dependency disk producers' }
+          foreach ($run in $result.workflow_runs) {
+            if ($run.path -eq '.github/workflows/windows-go-image.yml' -and
+                $run.event -in @('push', 'schedule') -and $run.conclusion -eq 'success' -and
+                $run.head_repository.full_name -eq $repo -and $run.head_branch -eq 'master') {
+              $artifacts = gh api "repos/$repo/actions/runs/$($run.id)/artifacts?per_page=100" | ConvertFrom-Json
+              if ($LASTEXITCODE -ne 0) { throw 'Cannot inspect dependency disk producer' }
+              foreach ($artifact in $artifacts.artifacts) {
+                if (!$artifact.expired -and $artifact.name -match '^windows-go-disk-v2-x64-') {
+                  "run_id=$($run.id)" >> $env:GITHUB_OUTPUT
+                  "name=$($artifact.name)" >> $env:GITHUB_OUTPUT
+                  exit 0
+                }
+              }
+            }
+          }
+      - uses: actions/download-artifact@v8
+        id: seed-download
+        if: steps.seed.outputs.run_id != ''
+        continue-on-error: true
+        with:
+          name: ${{ steps.seed.outputs.name }}
+          path: ${{ runner.temp }}/dependency-image-seed
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.seed.outputs.run_id }}
+      - name: Restore dependency disk seed
+        if: steps.seed-download.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $seed = "$env:RUNNER_TEMP/flyctl-go-seed.vhdx"
+          zstd -d --long=27 "$env:RUNNER_TEMP/dependency-image-seed/flyctl-go.vhdx.zst" -o $seed
+          if ($LASTEXITCODE -ne 0) { throw 'Could not decompress dependency disk seed' }
+          Move-Item $seed "$env:RUNNER_TEMP/flyctl-go.vhdx"
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+          cache: false
+      - name: Compile Windows Go dependencies
+        shell: pwsh
+        run: ./scripts/ci/windows-go-image.ps1 -Mode Build -Image "$env:RUNNER_TEMP/flyctl-go.vhdx"
+      - name: Compress dependency disk
+        shell: pwsh
+        run: zstd --long=27 -T4 -15 "$env:RUNNER_TEMP/flyctl-go.vhdx" -o "$env:RUNNER_TEMP/flyctl-go.vhdx.zst"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: windows-go-disk-v2-x64-${{ hashFiles('go.mod', 'go.sum', 'scripts/ci/windows-go-image.ps1') }}
+          path: ${{ runner.temp }}/flyctl-go.vhdx.zst
+          compression-level: 0
+          retention-days: 14
+          if-no-files-found: error
