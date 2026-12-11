@@ -168,7 +168,7 @@ func run(ctx context.Context) (err error) {
 	if os.Getenv(proxy.ReadyAddressEnvKey) == "" {
 		return proxy.Connect(ctx, params)
 	}
-	params.ReadyWriter = os.Stdout
+	params.ReadyWriter = iostreams.FromContext(ctx).Out
 
 	server, err := proxy.NewServer(ctx, params)
 	if err != nil {
