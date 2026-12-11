@@ -104,7 +104,7 @@ func TestServerConfigPreservesExplicitPolicy(t *testing.T) {
 		args []string
 		want []string
 	}{
-		{name: "legacy", want: []string{"mcp", "server"}},
+		{name: "default", want: []string{"mcp", "server", "--read-only"}},
 		{name: "read-only", args: []string{"--read-only"}, want: []string{"mcp", "server", "--read-only"}},
 		{name: "allow-write", args: []string{"--allow-write"}, want: []string{"mcp", "server", "--allow-write"}},
 	} {
@@ -118,6 +118,75 @@ func TestServerConfigPreservesExplicitPolicy(t *testing.T) {
 	}
 }
 
+func TestServerConfigPreservesExistingPolicyByDefault(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mcp.json")
+	writeServers(t, path, "mcpServers", map[string][]string{
+		"flyctl": {"mcp", "server"},
+	})
+	before, err := os.ReadFile(path)
+	require.NoError(t, err)
+	ctx := testCommand(t, newServer(), "--config", path)
+
+	require.NoError(t, runServer(ctx))
+	after, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, before, after)
+}
+
+func TestServerConfigDoesNotReplaceUnreadableConfig(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("file modes are not meaningful on windows")
+	}
+
+	path := filepath.Join(t.TempDir(), "mcp.json")
+	contents := []byte(`{"mcpServers":{"flyctl":{"command":"flyctl","args":["mcp","server"]}},"unrelated":true}`)
+	require.NoError(t, os.WriteFile(path, contents, 0o600))
+	require.NoError(t, os.Chmod(path, 0))
+	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+	ctx := testCommand(t, newServer(), "--config", path)
+
+	require.ErrorContains(t, runServer(ctx), "failed to read existing configuration")
+	require.NoError(t, os.Chmod(path, 0o600))
+	after, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, contents, after)
+}
+
+func TestServerConfigExplicitPolicyReplacesExistingPolicy(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{name: "read-only", args: []string{"--read-only"}, want: []string{"mcp", "server", "--read-only"}},
+		{name: "allow-write", args: []string{"--allow-write"}, want: []string{"mcp", "server", "--allow-write"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "mcp.json")
+			writeServers(t, path, "mcpServers", map[string][]string{
+				"flyctl": {"mcp", "server"},
+			})
+			args := append(append([]string{}, test.args...), "--config", path)
+			ctx := testCommand(t, newServer(), args...)
+
+			require.NoError(t, runServer(ctx))
+			assert.Equal(t, test.want, entryArgs(t, path, "flyctl"))
+		})
+	}
+}
+
+func TestServerConfigDefaultAddsNamedEntry(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mcp.json")
+	writeServers(t, path, "mcpServers", map[string][]string{
+		"other": {"mcp", "server"},
+	})
+	ctx := testCommand(t, newServer(), "--server", "local-fly", "--config", path)
+
+	require.NoError(t, runServer(ctx))
+	assert.Equal(t, []string{"mcp", "server", "--read-only"}, entryArgs(t, path, "local-fly"))
+	assert.Equal(t, []string{"mcp", "server"}, entryArgs(t, path, "other"))
+}
+
 func TestServerConfigRejectsHTTPPolicyThatCannotBeStored(t *testing.T) {
 	for _, transport := range []string{"--stream", "--sse"} {
 		t.Run(transport, func(t *testing.T) {
@@ -126,6 +195,26 @@ func TestServerConfigRejectsHTTPPolicyThatCannotBeStored(t *testing.T) {
 
 			require.ErrorContains(t, runServer(ctx), "cannot be stored in an HTTP proxy config")
 			require.NoFileExists(t, path)
+		})
+	}
+}
+
+func TestServerHTTPConfigKeepsProxyEntry(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{name: "stream", args: []string{"--stream"}, want: localProxyArgs(8080, true)},
+		{name: "sse", args: []string{"--sse"}, want: localProxyArgs(8080, false)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "mcp.json")
+			args := append(append([]string{}, test.args...), "--config", path)
+			ctx := testCommand(t, newServer(), args...)
+
+			require.NoError(t, runServer(ctx))
+			assert.Equal(t, test.want, entryArgs(t, path, "flyctl"))
 		})
 	}
 }
