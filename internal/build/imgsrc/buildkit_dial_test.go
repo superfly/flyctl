@@ -35,7 +35,9 @@ func TestDialDockerBuildkit(t *testing.T) {
 			if tc.status == 0 {
 				cancel()
 			}
+			attempts := 0
 			docker, err := dockerclient.NewClientWithOpts(dockerclient.WithHost(tc.host), dockerclient.WithDialContext(func(ctx context.Context, _, _ string) (net.Conn, error) {
+				attempts++
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
@@ -48,6 +50,7 @@ func TestDialDockerBuildkit(t *testing.T) {
 					}
 					assert.Equal(t, "/grpc", req.URL.Path)
 					assert.Equal(t, "h2c", req.Header.Get("Upgrade"))
+					assert.Empty(t, req.Header.Get("Authorization"))
 					fmt.Fprintf(server, "HTTP/1.1 %d %s\r\nConnection: Upgrade\r\nUpgrade: h2c\r\nContent-Length: 5\r\n\r\nproof", tc.status, http.StatusText(tc.status))
 				}()
 
@@ -55,19 +58,22 @@ func TestDialDockerBuildkit(t *testing.T) {
 			}))
 			require.NoError(t, err)
 			defer docker.Close()
-			conn, err := dialDockerBuildkit(ctx, docker)
+			conn, err := dialDockerBuildkit(ctx, docker, "", nil)
 			switch tc.status {
 			case 0:
+				require.Zero(t, attempts)
 				require.Nil(t, conn)
 				require.ErrorIs(t, err, context.Canceled)
 				require.NotContains(t, err.Error(), "--recreate-builder")
 			case 101:
+				require.Equal(t, 1, attempts)
 				require.NoError(t, err)
 				defer conn.Close()
 				data, err := io.ReadAll(conn)
 				require.NoError(t, err)
 				require.Equal(t, "proof", string(data))
 			default:
+				require.Equal(t, 1, attempts)
 				require.Nil(t, conn)
 				original := fmt.Sprintf("unable to upgrade to h2c, received %d", tc.status)
 				if tc.advice {

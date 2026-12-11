@@ -60,7 +60,7 @@ func New() *cobra.Command {
 		flag.Bool{
 			Name:        "select",
 			Shorthand:   "s",
-			Description: "Select the machine and container on which to execute the console from a list.",
+			Description: "Select the machine on which to execute the console from a list.",
 			Default:     false,
 		},
 		flag.String{
@@ -158,7 +158,7 @@ func New() *cobra.Command {
 		},
 		flag.StringArray{
 			Name:        "file-literal",
-			Description: "Set of literals to write to the Machine, in the form of /path/inside/machine=VALUE pairs, where VALUE is the base64-encoded raw content. Can be specified multiple times.",
+			Description: "Set of literals to write to the Machine, in the form of /path/inside/machine=VALUE pairs, where VALUE is the literal content to write (automatically base64-encoded by flyctl). Can be specified multiple times.",
 		},
 		flag.StringArray{
 			Name:        "file-secret",
@@ -166,7 +166,7 @@ func New() *cobra.Command {
 		},
 		flag.StringSlice{
 			Name:        "volume",
-			Description: "Volume to mount, in the form of <volume_id_or_name>:/path/inside/machine[:<options>]",
+			Description: "Volume to mount, in the form of <volume_id_or_name>:/path/inside/machine",
 		},
 		flag.VMSizeFlags,
 	)

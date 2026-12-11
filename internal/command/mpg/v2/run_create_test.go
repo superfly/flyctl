@@ -5,6 +5,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -13,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/internal/flag/flagctx"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/mock"
@@ -63,11 +66,14 @@ func samplePlan() *CreatePlanDisplay {
 
 // sampleRegions returns the region list returned by the mocked GetRegions
 // call. Codes here drive the explicit --region validation, the empty-list
-// short-circuit, and the interactive-prompt option list.
+// short-circuit, and the interactive-prompt option list. ord is deprecated
+// and sfo has no MPG, so neither is ever offered.
 func sampleRegions() []fly.Region {
 	return []fly.Region{
 		{Code: "iad", Name: "Ashburn, Virginia (US)", MPGAvailable: true},
 		{Code: "lax", Name: "Los Angeles, California (US)", MPGAvailable: true},
+		{Code: "ord", Name: "Chicago, Illinois (US)", MPGAvailable: true, Deprecated: true},
+		{Code: "sfo", Name: "San Francisco, California (US)"},
 	}
 }
 
@@ -123,6 +129,12 @@ func TestRunCreate_RegionDiscovery(t *testing.T) {
 			wantCreateHit: true,
 		},
 		{
+			name:          "explicit deprecated MPG region is left to the server",
+			regionFlag:    "ord",
+			regions:       sampleRegions(),
+			wantCreateHit: true,
+		},
+		{
 			name:       "explicit invalid region returns error with available codes from the same call",
 			regionFlag: "sfo",
 			regions:    sampleRegions(),
@@ -159,7 +171,7 @@ func TestRunCreate_RegionDiscovery(t *testing.T) {
 					require.Equal(t, "16", req.PGMajorVersion)
 					require.Equal(t, 10, req.DiskSizeGB)
 					require.Equal(t, "my-cluster", req.Name)
-					require.Equal(t, "lax", req.Region)
+					require.Equal(t, test.regionFlag, req.Region)
 					require.True(t, req.PostGISEnabled)
 
 					return flaps.ManagedPostgresCluster{ID: "mpg-123", Region: req.Region, DiskSizeGB: req.DiskSizeGB, PostGISEnabled: req.PostGISEnabled}, nil
@@ -185,7 +197,7 @@ func TestRunCreate_RegionDiscovery(t *testing.T) {
 }
 
 // TestRunCreate_InteractivePromptRegion verifies that when --region is not
-// set, the region options are built from mpgutil.AvailableRegions (so the
+// set, the region options are built from mpgutil.OpenRegions (so the
 // prompt path is wired to the same data source as the explicit path). Without
 // a terminal the prompt can't run, so the error has to name --region and list
 // those regions instead of a bare "prompt: non interactive".
@@ -729,4 +741,26 @@ func TestBuildConnectionURI(t *testing.T) {
 			require.Equal(t, test.want, got)
 		})
 	}
+}
+
+// TestRunCreate_ServerRefusesClosingRegion checks, through a real flaps
+// client, that the server's refusal text reaches the user.
+func TestRunCreate_ServerRefusesClosingRegion(t *testing.T) {
+	const refusal = "Region ord is closing and no longer accepts new Managed Postgres clusters. Please use iad instead."
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(flaps.RegionData{Regions: sampleRegions()})
+			return
+		}
+		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(map[string]string{"error": refusal})
+	}))
+	defer server.Close()
+	t.Setenv("FLY_FLAPS_BASE_URL", server.URL)
+	client, err := flaps.NewWithOptions(t.Context(), flaps.NewClientOpts{Tokens: tokens.Parse("FlyV1 fake")})
+	require.NoError(t, err)
+
+	ctx, _ := createTestContext(t, "ord")
+	err = RunCreate(flapsutil.NewContextWithClient(ctx, client), "my-org", sampleParams(), samplePlan())
+	require.ErrorContains(t, err, refusal)
 }

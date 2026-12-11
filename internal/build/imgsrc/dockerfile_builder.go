@@ -263,8 +263,9 @@ func (*dockerfileBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 
 	build.SetBuilderMetaPart2(buildkitEnabled, serverInfo.ServerVersion, fmt.Sprintf("%s/%s/%s", serverInfo.OSType, serverInfo.Architecture, serverInfo.OSVersion))
 	if buildkitEnabled {
-		imageID, err = runBuildKitBuild(ctx, docker, opts, dockerfile, buildArgs)
+		imageID, err = runBuildKitBuild(ctx, docker, opts, dockerfile, buildArgs, dockerFactory.IsRemote() && !dockerFactory.usedWireguard)
 		if err != nil {
+			err = withBuilderCacheRecoveryAdvice(err, dockerFactory.usesRecreatableBuilder())
 			if dockerFactory.IsRemote() {
 				metrics.SendNoData(ctx, "remote_builder_failure")
 			}
@@ -474,7 +475,7 @@ func solveOptFromImageOptions(opts ImageOptions, dockerfilePath string, buildArg
 	}, nil
 }
 
-func runBuildKitBuild(ctx context.Context, docker *dockerclient.Client, opts ImageOptions, dockerfilePath string, buildArgs map[string]*string) (string, error) {
+func runBuildKitBuild(ctx context.Context, docker *dockerclient.Client, opts ImageOptions, dockerfilePath string, buildArgs map[string]*string, refreshBuilderAuth bool) (string, error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "build_image",
 		trace.WithAttributes(opts.ToSpanAttributes()...),
 		trace.WithAttributes(attribute.String("type", "buildkit")),
@@ -482,13 +483,27 @@ func runBuildKitBuild(ctx context.Context, docker *dockerclient.Client, opts Ima
 	defer span.End()
 
 	// Connect to Docker Engine's embedded Buildkit.
-	dialer := func(ctx context.Context, _ string) (net.Conn, error) {
-		return dialDockerBuildkit(ctx, docker)
+	var builderPassword func() string
+	if refreshBuilderAuth {
+		builderPassword = config.Tokens(ctx).Docker
 	}
-	bc, err := client.New(ctx, "", client.WithContextDialer(dialer))
+	dialer := func(ctx context.Context, _ string) (net.Conn, error) {
+		return dialDockerBuildkit(ctx, docker, opts.AppName, builderPassword)
+	}
+	bc, err := client.New(buildkitTracingContext(ctx), "", client.WithContextDialer(dialer))
 	if err != nil {
 		return "", err
 	}
+
+	// BuildKit's session and status streams can outlive the build context.
+	// Closing the client also cancels any pending gRPC connection attempt.
+	closeClient := func() { _ = bc.Close() }
+	stop := context.AfterFunc(ctx, closeClient)
+	defer func() {
+		if stop() {
+			closeClient()
+		}
+	}()
 
 	// Build the image.
 	statusCh := make(chan *client.SolveStatus)
@@ -528,12 +543,6 @@ func runBuildKitBuild(ctx context.Context, docker *dockerclient.Client, opts Ima
 	}
 
 	return res.ExporterResponse[exptypes.ExporterImageDigestKey], nil
-}
-
-func pushToFly(ctx context.Context, docker *dockerclient.Client, streams *iostreams.IOStreams, tag string) error {
-	_, err := pushToFlyWithDigest(ctx, docker, streams, tag)
-
-	return err
 }
 
 func pushToFlyWithDigest(ctx context.Context, docker *dockerclient.Client, streams *iostreams.IOStreams, tag string) (pushed digest.Digest, err error) {
@@ -586,15 +595,28 @@ func pushToFlyWithDigest(ctx context.Context, docker *dockerclient.Client, strea
 func pushDeploymentImage(ctx context.Context, docker *dockerclient.Client, streams *iostreams.IOStreams, opts ImageOptions, imageID string) (DeploymentImage, digest.Digest, error) {
 	image := DeploymentImage{Tag: opts.Tag}
 	pushed, err := pushToFlyWithDigest(ctx, docker, streams, opts.Tag)
-	if err == nil || ctx.Err() != nil || !registryBlobRequest(err, opts.Tag) {
+	retryable := registryBlobRequest(err, opts.Tag) || registryPushResponseClosed(err) || registryCredentialExpired(err)
+	if err == nil || ctx.Err() != nil || !retryable {
 		return image, pushed, err
 	}
 	switch {
 	case opts.ImageLabel == "" && deploymentLabel(opts.Tag):
-		fmt.Fprintln(streams.ErrOut, "Registry returned 502 for a blob. Retrying image push once.")
+		if registryCredentialExpired(err) {
+			fmt.Fprintln(streams.ErrOut, "Registry credential expired during the image push. Retrying once.")
+		} else if registryPushResponseClosed(err) {
+			fmt.Fprintln(streams.ErrOut, "Registry connection closed during the image push. Retrying once.")
+		} else {
+			fmt.Fprintln(streams.ErrOut, "Registry returned 502 for a blob. Retrying image push once.")
+		}
 		pushed, err = pushToFlyWithDigest(ctx, docker, streams, opts.Tag)
 	case opts.ImageLabel != "" && imageID != "":
-		fmt.Fprintln(streams.ErrOut, "Registry returned 502 for a blob. Retrying the image built by digest.")
+		if registryCredentialExpired(err) {
+			fmt.Fprintln(streams.ErrOut, "Registry credential expired during the image push. Retrying the image built by digest.")
+		} else if registryPushResponseClosed(err) {
+			fmt.Fprintln(streams.ErrOut, "Registry connection closed during the image push. Retrying the image built by digest.")
+		} else {
+			fmt.Fprintln(streams.ErrOut, "Registry returned 502 for a blob. Retrying the image built by digest.")
+		}
 		verified, recoveryErr := pushBuiltManifest(ctx, docker, streams, opts.Tag, imageID)
 		if recoveryErr != nil {
 			return image, "", fmt.Errorf("%w (digest-pinned recovery failed: %v)", err, recoveryErr)
@@ -606,6 +628,27 @@ func pushDeploymentImage(ctx context.Context, docker *dockerclient.Client, strea
 	}
 
 	return image, pushed, err
+}
+
+func registryCredentialExpired(err error) bool {
+	var msg *jsonmessage.JSONError
+	if !errors.As(err, &msg) {
+		return false
+	}
+
+	return msg.Message == "unauthorized: token expired"
+}
+
+func registryPushResponseClosed(err error) bool {
+	if errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+	var msg *jsonmessage.JSONError
+	if !errors.As(err, &msg) {
+		return false
+	}
+
+	return msg.Message == "EOF" || msg.Message == "unexpected EOF"
 }
 
 func deploymentLabel(tag string) bool {

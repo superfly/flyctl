@@ -133,13 +133,36 @@ func (d *DepotBuilder) Run(ctx context.Context, _ *dockerClientFactory, streams 
 }
 
 func depotBuild(ctx context.Context, streams *iostreams.IOStreams, opts ImageOptions, dockerfilePath string, buildState *build, scope depotBuilderScope, provisionTimeout time.Duration) (*DeploymentImage, error) {
-	image, retryable, err := depotBuildAttempt(ctx, streams, opts, dockerfilePath, buildState, scope, provisionTimeout)
+	return depotBuildWithAttempt(ctx, streams, opts, dockerfilePath, buildState, scope, provisionTimeout, depotBuildAttempt)
+}
+
+type depotBuildAttemptFunc func(context.Context, *iostreams.IOStreams, ImageOptions, string, *build, depotBuilderScope, time.Duration) (*DeploymentImage, bool, error)
+
+type depotTLSHandshakeEOFFallbackError struct {
+	err error
+}
+
+func (e *depotTLSHandshakeEOFFallbackError) Error() string { return e.err.Error() }
+func (e *depotTLSHandshakeEOFFallbackError) Unwrap() error { return e.err }
+
+func isDepotTLSHandshakeEOFFallback(err error) bool {
+	var fallbackErr *depotTLSHandshakeEOFFallbackError
+
+	return errors.As(err, &fallbackErr)
+}
+
+func depotBuildWithAttempt(ctx context.Context, streams *iostreams.IOStreams, opts ImageOptions, dockerfilePath string, buildState *build, scope depotBuilderScope, provisionTimeout time.Duration, attempt depotBuildAttemptFunc) (*DeploymentImage, error) {
+	image, retryable, err := attempt(ctx, streams, opts, dockerfilePath, buildState, scope, provisionTimeout)
 	if !retryable || contextEnded(ctx) {
 		return image, err
 	}
+	firstAttemptTLSHandshakeEOF := buildState.BuilderMeta.DepotConnectionStage == "tls_handshake" && isDepotTLSHandshakeEOF(err)
 
 	fmt.Fprintln(streams.ErrOut, "Retrying the image build once with a fresh Depot build...")
-	image, _, err = depotBuildAttempt(ctx, streams, opts, dockerfilePath, buildState, scope, provisionTimeout)
+	image, _, err = attempt(ctx, streams, opts, dockerfilePath, buildState, scope, provisionTimeout)
+	if firstAttemptTLSHandshakeEOF && buildState.BuilderMeta.DepotConnectionStage == "tls_handshake" && isDepotTLSHandshakeEOF(err) {
+		err = &depotTLSHandshakeEOFFallbackError{err: err}
+	}
 
 	return image, err
 }
@@ -177,6 +200,9 @@ func depotBuildAttempt(ctx context.Context, streams *iostreams.IOStreams, opts I
 	defer cancelFinish()
 	buildkit, build, buildErr := initBuilder(provisionCtx, finishCtx, buildState, opts.AppName, streams, scope)
 	if build != nil {
+		if build.ID != "" {
+			span.SetAttributes(attribute.String("depot.build.id", build.ID))
+		}
 		defer func() {
 			timer := time.AfterFunc(10*time.Second, cancelFinish)
 			defer timer.Stop()
@@ -190,11 +216,14 @@ func depotBuildAttempt(ctx context.Context, streams *iostreams.IOStreams, opts I
 	defer buildkit.release()
 
 	recordDepotAcquisition(buildState.BuilderMeta, buildkit.machine.ServerName)
+	if workerID := buildState.BuilderMeta.DepotAcquisitionTarget; workerID != "" {
+		span.SetAttributes(attribute.String("depot.worker.id", workerID))
+	}
 
 	span.AddEvent("connecting to buildkit")
 	var buildkitClient *client.Client
 	var hostname string
-	buildkitClient, hostname, buildErr = connectDepotSDK(provisionCtx, buildkit.buildkitClient, buildState.BuilderMeta)
+	buildkitClient, hostname, buildErr = buildkit.connect(provisionCtx, buildState.BuilderMeta)
 	if buildErr != nil {
 		tracing.RecordCancellation(provisionCtx, span)
 		return nil, true, errors.Wrap(buildErr, "connecting to Depot builder")
@@ -229,8 +258,31 @@ func isDepotConnectionLoss(err error) bool {
 		return false
 	}
 
-	return st.Code() == codes.Unavailable && st.Message() == "error reading from server: EOF" ||
+	return st.Code() == codes.Unavailable && isDepotStatusConnectionLoss(st.Message()) ||
 		st.Code() == codes.Canceled && strings.HasSuffix(st.Message(), ": Canceled: grpc: the client connection is closing")
+}
+
+func isDepotStatusConnectionLoss(message string) bool {
+	if message == "error reading from server: EOF" {
+		return true
+	}
+	if !strings.HasPrefix(message, "error reading from server: read tcp ") {
+		return false
+	}
+
+	for _, suffix := range []string{
+		": read: operation timed out",
+		": read: connection timed out",
+		": read: connection reset by peer",
+		": wsarecv: An existing connection was forcibly closed by the remote host.",
+		": wsarecv: A connection attempt failed because the connected party did not properly respond after a period of time, or established connection failed because connected host has failed to respond.",
+	} {
+		if strings.HasSuffix(message, suffix) {
+			return true
+		}
+	}
+
+	return false
 }
 
 var depotMachineID = regexp.MustCompile(`^[0-9a-f]{14}$`)

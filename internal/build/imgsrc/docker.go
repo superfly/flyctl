@@ -1,6 +1,7 @@
 package imgsrc
 
 import (
+	"bufio"
 	"context"
 	"crypto/tls"
 	"encoding/base64"
@@ -8,6 +9,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -63,6 +65,9 @@ type dockerClientFactory struct {
 	// usedWireguard is set once buildFn picks an org builder it reaches over
 	// WireGuard. Managed builders never use WireGuard.
 	usedWireguard bool
+	// usedManagedBuilder records the builder path actually selected after
+	// applying the per-user managed-builder override.
+	usedManagedBuilder bool
 	// mobyBuildFn creates a moby client matching the connection config of the
 	// docker client produced by buildFn (same host, dialer, and auth headers).
 	// Callers that need a moby-typed client (e.g. the buildpacks/pack library)
@@ -100,6 +105,7 @@ func newDockerClientFactory(daemonType DockerDaemonType, apiClient flyutil.Clien
 			if cfg.DisableManagedBuilders {
 				managed = false
 			}
+			f.usedManagedBuilder = managed
 			if managed {
 				connectOverWireguard = false
 				orgCtx := requestauth.WithOrganizations(ctx, uint64(app.Organization.InternalNumericID))
@@ -356,17 +362,8 @@ func newRemoteDockerClient(ctx context.Context, apiClient flyutil.Client, flapsC
 	}
 
 	if !connectOverWireguard && !wglessCompatible {
-		client := &http.Client{
-			Timeout: 30 * time.Second, // Add timeout for each request
-			Transport: &http.Transport{
-				DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-					return tls.Dial("tcp", fmt.Sprintf("%s.fly.dev:443", app.Name), &tls.Config{})
-				},
-			},
-		}
-
-		url := fmt.Sprintf("http://%s.fly.dev/flyio/v1/settings", app.Name)
-		// url := fmt.Sprintf("http://%s.fly.dev/flyio/v1/prune?since='12h'", app.Name)
+		client := &http.Client{Timeout: 30 * time.Second, CheckRedirect: dockerclient.CheckRedirect}
+		url := fmt.Sprintf("https://%s.fly.dev/flyio/v1/settings", app.Name)
 
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 		if err != nil {
@@ -391,7 +388,7 @@ func newRemoteDockerClient(ctx context.Context, apiClient flyutil.Client, flapsC
 		maxRetries := 10 // Up to ~5 minutes total with backoff
 		for attempt := range maxRetries {
 			res, err = client.Do(req)
-			if err == nil {
+			if err == nil || ctx.Err() != nil {
 				break
 			}
 
@@ -542,17 +539,7 @@ func newRemoteDockerClient(ctx context.Context, apiClient flyutil.Client, flapsC
 
 		cachedClient = wireguardHttpClient
 	} else {
-		wglessOpts, err := buildWireguardlessClientOpts(ctx, host, appName)
-		if err != nil {
-			streams.StopProgressIndicator()
-
-			err = fmt.Errorf("failed building wgless options: %w", err)
-			captureError(err)
-
-			return nil, err
-		}
-
-		wireguardlessHttpsClient, err := dockerclient.NewClientWithOpts(wglessOpts...)
+		wireguardlessHttpsClient, err := newWireguardlessDockerClient(ctx, host, appName)
 		if err != nil {
 			streams.StopProgressIndicator()
 
@@ -610,46 +597,187 @@ func basicAuth(username, password string) string {
 	return base64.StdEncoding.EncodeToString([]byte(auth))
 }
 
-func buildWireguardlessClientOpts(ctx context.Context, host, appName string) ([]dockerclient.Opt, error) {
+type refreshingBasicAuthTransport struct {
+	base     http.RoundTripper
+	hostname string
+	username string
+	password func() string
+}
+
+func (t *refreshingBasicAuthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.URL.Hostname() != t.hostname {
+		return t.base.RoundTrip(req)
+	}
+
+	req = req.Clone(req.Context())
+	req.Header = req.Header.Clone()
+	req.SetBasicAuth(t.username, t.password())
+
+	return t.base.RoundTrip(req)
+}
+
+func wireguardlessHTTPClient(host string) (*http.Client, error) {
+	parsedHostURL, err := dockerclient.ParseHostURL(host)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse host: %w", err)
+	}
+
+	transport := new(http.Transport)
+	transport.MaxIdleConns = 6
+	transport.IdleConnTimeout = 30 * time.Second
+	if err := sockets.ConfigureTransport(transport, parsedHostURL.Scheme, parsedHostURL.Host); err != nil {
+		return nil, fmt.Errorf("failed to configure transport: %w", err)
+	}
+	transport.Proxy = nil
+	transport.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		return dialBuilderTLS(ctx, parsedHostURL.Hostname(), http.ProxyFromEnvironment, &tls.Config{})
+	}
+
+	return &http.Client{
+		Transport:     transport,
+		CheckRedirect: dockerclient.CheckRedirect,
+	}, nil
+}
+
+// Docker and Moby use the transport dialer directly for BuildKit upgrades.
+func dialBuilderTLS(ctx context.Context, hostname string, proxyFor func(*http.Request) (*url.URL, error), config *tls.Config) (net.Conn, error) {
+	target := net.JoinHostPort(hostname, "443")
+	proxyURL, err := proxyFor(&http.Request{URL: &url.URL{Scheme: "https", Host: hostname}})
+	if err != nil {
+		return nil, err
+	}
+	dialer := &net.Dialer{Timeout: 30 * time.Second}
+	if proxyURL == nil {
+		return (&tls.Dialer{NetDialer: dialer, Config: config}).DialContext(ctx, "tcp", target)
+	}
+	port := proxyURL.Port()
+	if port == "" {
+		port = proxyURL.Scheme
+	}
+	var conn net.Conn
+	addr := net.JoinHostPort(proxyURL.Hostname(), port)
+	switch proxyURL.Scheme {
+	case "http":
+		conn, err = dialer.DialContext(ctx, "tcp", addr)
+	case "https":
+		conn, err = (&tls.Dialer{NetDialer: dialer}).DialContext(ctx, "tcp", addr)
+	default:
+		return nil, fmt.Errorf("unsupported builder proxy scheme %q", proxyURL.Scheme)
+	}
+	if err != nil {
+		return nil, err
+	}
+	setupCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	stop := context.AfterFunc(setupCtx, func() { conn.Close() })
+	defer stop()
+	req := &http.Request{Method: http.MethodConnect, URL: &url.URL{Opaque: target}, Host: target, Header: make(http.Header)}
+	if proxyURL.User != nil {
+		password, _ := proxyURL.User.Password()
+		req.Header.Set("Proxy-Authorization", "Basic "+basicAuth(proxyURL.User.Username(), password))
+	}
+	if err = req.Write(conn); err == nil {
+		var resp *http.Response
+		resp, err = http.ReadResponse(bufio.NewReader(conn), req) //nolint:bodyclose // A successful CONNECT switches to the tunnel. Draining its body would consume tunnel bytes.
+		if err == nil && resp.StatusCode != http.StatusOK {
+			conn.Close()
+			resp.Body.Close()
+			err = fmt.Errorf("builder proxy CONNECT returned HTTP %d", resp.StatusCode)
+		}
+	}
+	if err != nil {
+		conn.Close()
+		if setupCtx.Err() != nil {
+			return nil, setupCtx.Err()
+		}
+		return nil, err
+	}
+	tlsConfig := config.Clone()
+	tlsConfig.ServerName = hostname
+	secured := tls.Client(conn, tlsConfig)
+	if err := secured.HandshakeContext(setupCtx); err != nil {
+		conn.Close()
+
+		return nil, err
+	}
+
+	return secured, nil
+}
+
+func refreshingBasicAuthHook(hostname, appName string, password func() string) mobyclient.RequestHook {
+	return func(req *http.Request) error {
+		if req.URL.Hostname() == hostname || req.URL.Hostname() == "" {
+			req.SetBasicAuth(appName, password())
+		}
+
+		return nil
+	}
+}
+
+func newWireguardlessDockerClient(ctx context.Context, host, appName string) (*dockerclient.Client, error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "build_wgless_client_ops")
 	defer span.End()
 
-	parsedHostUrl, err := dockerclient.ParseHostURL(host)
+	httpClient, err := wireguardlessHTTPClient(host)
 	if err != nil {
-		return []dockerclient.Opt{}, fmt.Errorf("failed to parse host: %w", err)
+		return nil, err
 	}
 
-	opts := []dockerclient.Opt{
+	return newWireguardlessDockerClientWithHTTPClient(ctx, host, appName, httpClient)
+}
+
+func newWireguardlessDockerClientWithHTTPClient(ctx context.Context, host, appName string, httpClient *http.Client) (*dockerclient.Client, error) {
+	tokens := config.Tokens(ctx)
+	parsedHostURL, err := dockerclient.ParseHostURL(host)
+	if err != nil {
+		return nil, fmt.Errorf("failed to parse host: %w", err)
+	}
+
+	client, err := dockerclient.NewClientWithOpts(
 		dockerclient.WithHost(host),
 		dockerclient.WithAPIVersionNegotiation(),
 		dockerclient.WithHTTPHeaders(map[string]string{
-			"Authorization": "Basic " + basicAuth(appName, config.Tokens(ctx).Docker()),
+			"Authorization": "Basic " + basicAuth(appName, tokens.Docker()),
 		}),
-		dockerclient.WithDialContext(func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return tls.Dial("tcp", net.JoinHostPort(parsedHostUrl.Hostname(), "443"), &tls.Config{})
-		}),
+		dockerclient.WithHTTPClient(httpClient),
+	)
+	if err != nil {
+		return nil, err
 	}
 
-	return opts, nil
+	// Docker records the concrete transport during construction for hijacked
+	// connections and cleanup. Wrap the same client only after that happens.
+	httpClient.Transport = &refreshingBasicAuthTransport{
+		base:     httpClient.Transport,
+		hostname: parsedHostURL.Hostname(),
+		username: appName,
+		password: tokens.Docker,
+	}
+
+	return client, nil
 }
 
-// buildWireguardlessMobyOpts mirrors buildWireguardlessClientOpts for the
-// moby client type. Keep the two in sync: same host, same TLS dialer to :443,
-// same Basic auth header.
+// buildWireguardlessMobyOpts mirrors newWireguardlessDockerClient for the moby
+// client type. Keep the two in sync: same host, same TLS dialer to :443, same
+// Basic auth behavior.
 func buildWireguardlessMobyOpts(ctx context.Context, host, appName string) ([]mobyclient.Opt, error) {
-	parsedHostUrl, err := dockerclient.ParseHostURL(host)
+	tokens := config.Tokens(ctx)
+	parsedHostURL, err := dockerclient.ParseHostURL(host)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse host: %w", err)
+	}
+	httpClient, err := wireguardlessHTTPClient(host)
+	if err != nil {
+		return nil, err
 	}
 
 	return []mobyclient.Opt{
 		mobyclient.WithHost(host),
 		mobyclient.WithHTTPHeaders(map[string]string{
-			"Authorization": "Basic " + basicAuth(appName, config.Tokens(ctx).Docker()),
+			"Authorization": "Basic " + basicAuth(appName, tokens.Docker()),
 		}),
-		mobyclient.WithDialContext(func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return tls.Dial("tcp", net.JoinHostPort(parsedHostUrl.Hostname(), "443"), &tls.Config{})
-		}),
+		mobyclient.WithHTTPClient(httpClient),
+		mobyclient.WithHTTPRequestHook(refreshingBasicAuthHook(parsedHostURL.Hostname(), appName, tokens.Docker)),
 	}, nil
 }
 
@@ -959,4 +1087,8 @@ func (d *dockerClientFactory) IsRemote() bool {
 
 func (d *dockerClientFactory) IsLocal() bool {
 	return !d.remote
+}
+
+func (d *dockerClientFactory) usesRecreatableBuilder() bool {
+	return d.remote && !d.usedManagedBuilder
 }

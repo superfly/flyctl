@@ -24,7 +24,7 @@ var sharedFlags = flag.Set{
 	flag.Detach(),
 	flag.Bool{
 		Name:        "stage",
-		Description: "Set secrets but skip deployment for machine apps",
+		Description: "Stage secret changes without deploying to Machines",
 	},
 	flag.Bool{
 		Name:        "dns-checks",

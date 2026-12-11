@@ -22,6 +22,7 @@ import (
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/state"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -163,7 +164,8 @@ func runCreate(ctx context.Context, s *session) error {
 	}
 
 	if flag.GetBool(ctx, "no-start") {
-		fmt.Fprintf(io.Out, "The sprite is not started. Start it with: fly sprites start %s\n", sprite.Name())
+		// A hint, like the skipped-console one below, so it goes to stderr.
+		fmt.Fprintf(io.ErrOut, "The sprite is not started. Start it with: fly sprites start %s\n", sprite.Name())
 		return nil
 	}
 
@@ -181,6 +183,8 @@ func runCreate(ctx context.Context, s *session) error {
 	}
 
 	fmt.Fprintln(io.Out, "Connecting to console...")
+
+	tracing.FinishWorkflow(ctx)
 
 	return openConsole(ctx, sprite, true)
 }
@@ -761,8 +765,9 @@ func newConfigUpdate() *cobra.Command {
 		long = `Update a sprite's URL authentication, private access setting, labels,
 access policy, resources or idle policy.
 
---url-auth is "public" (no authentication) or "sprite" (organization members
-only). --private-access applies to private URLs and is "admins" or "org_users".
+--url-auth is "public" (no authentication) or "sprite" (private; organization
+admins by default, or all organization members with --private-access org_users).
+--private-access applies to private URLs and is "admins" (default) or "org_users".
 --public-service and --private-service set the same for a named HTTP service's
 URL; the "http" service's URL is the sprite's, set with --url-auth.
 
@@ -808,7 +813,7 @@ cold start. The disk cannot shrink.
 		},
 		flag.StringArray{
 			Name:        "private-service",
-			Description: "Make a named HTTP service's URL private to the organization (can be repeated)",
+			Description: "Make a named HTTP service's URL private (controlled by --private-access; can be repeated)",
 		},
 	)
 	flag.Add(cmd, resourceFlags(false)...)

@@ -82,6 +82,28 @@ func TestHasExternallySuppliedToken(t *testing.T) {
 		}
 	})
 
+	t.Run("one-shot file set", func(t *testing.T) {
+		t.Setenv("FLY_ACCESS_TOKEN", "")
+		t.Setenv("FLY_API_TOKEN", "")
+		tokenFile, err := os.CreateTemp("", config.InternalAccessTokenFilePrefix+"*")
+		require.NoError(t, err)
+		tokenPath := tokenFile.Name()
+		t.Cleanup(func() { _ = os.Remove(tokenPath) })
+		require.NoError(t, tokenFile.Chmod(0o600))
+		_, err = tokenFile.WriteString("tok")
+		require.NoError(t, err)
+		require.NoError(t, tokenFile.Close())
+		t.Setenv(config.InternalAccessTokenFileEnvKey, tokenPath)
+		ctx := withAccessTokenFlagContext(context.Background(), "")
+		cfg, err := config.Load(ctx, filepath.Join(t.TempDir(), config.FileName))
+		require.NoError(t, err)
+		ctx = config.NewContext(ctx, cfg)
+
+		if !hasExternallySuppliedToken(ctx) {
+			t.Fatal("expected true when the one-shot token file is set")
+		}
+	})
+
 	t.Run("neither set", func(t *testing.T) {
 		t.Setenv("FLY_ACCESS_TOKEN", "")
 		t.Setenv("FLY_API_TOKEN", "")

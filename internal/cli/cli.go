@@ -159,7 +159,7 @@ func Run(ctx context.Context, io *iostreams.IOStreams, args ...string) int {
 	case errors.Is(err, context.DeadlineExceeded):
 		printError(io, cs, cmd, err)
 
-		return 126
+		return flyerr.ExitCodeDeadlineExceeded
 	case isUnchangedError(err):
 		// This means the deployment was a noop, which is noteworthy but not something we should
 		// fail CI on. Print a warning and exit 0. Remove this once we're fully on Machines!

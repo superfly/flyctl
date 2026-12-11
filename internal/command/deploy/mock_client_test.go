@@ -90,6 +90,7 @@ type mockFlapsClient struct {
 	leases        map[string]struct{}
 	nextMachineID int
 	destroyCalls  []destroyCall
+	operationLog  []string
 }
 
 // destroyCall records one Destroy invocation so tests can assert how a
@@ -233,6 +234,7 @@ func (m *mockFlapsClient) DeleteVolume(ctx context.Context, appName, volumeId st
 func (m *mockFlapsClient) Destroy(ctx context.Context, appName string, input fly.RemoveMachineInput, nonce string) (err error) {
 	m.mu.Lock()
 	m.destroyCalls = append(m.destroyCalls, destroyCall{input: input, nonce: nonce})
+	m.operationLog = append(m.operationLog, "destroy:"+input.ID)
 	if m.destroyTransientFailures > 0 {
 		m.destroyTransientFailures--
 		m.mu.Unlock()
@@ -407,6 +409,7 @@ func (m *mockFlapsClient) Launch(ctx context.Context, appName string, builder fl
 	}
 	m.nextMachineID += 1
 	m.launchInputs = append(m.launchInputs, builder)
+	m.operationLog = append(m.operationLog, "launch:"+builder.ID)
 
 	shortDuration := fly.Duration{Duration: 10 * time.Millisecond}
 

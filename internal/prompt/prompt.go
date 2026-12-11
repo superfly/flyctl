@@ -313,6 +313,11 @@ func Org(ctx context.Context) (*uiex.Organization, error) {
 				return &org, nil
 			}
 		}
+		for _, org := range orgs {
+			if slug == org.RawSlug {
+				return &org, nil
+			}
+		}
 
 		return nil, fmt.Errorf("organization %s not found", slug)
 	default:
@@ -540,7 +545,7 @@ func Region(ctx context.Context, splitPaid bool, params RegionParams) (*fly.Regi
 
 		for _, region := range paidOnly {
 			if slug == region.Code {
-				return nil, fmt.Errorf("region %s requires an organization with a Launch plan or higher. See our plans: https://fly.io/plans", slug)
+				return nil, fmt.Errorf("region %s requires an organization on a paid plan. See our plans: https://fly.io/pricing", slug)
 			}
 		}
 
@@ -579,7 +584,7 @@ func SelectRegion(ctx context.Context, msg string, paid []fly.Region, regions []
 	var options []string
 	if isInteractive(ctx) && len(paid) > 0 {
 		io := iostreams.FromContext(ctx)
-		fmt.Fprintf(io.ErrOut, "Some regions require a Launch plan or higher (%s).\nSee https://fly.io/plans to set up a plan.\n\n", strings.Join(lo.Map(paid, func(r fly.Region, _ int) string { return r.Code }), ", "))
+		fmt.Fprintf(io.ErrOut, "Some regions require a paid plan (%s).\nSee https://fly.io/pricing to choose one.\n\n", strings.Join(lo.Map(paid, func(r fly.Region, _ int) string { return r.Code }), ", "))
 	}
 
 	for _, r := range regions {
@@ -611,7 +616,7 @@ func MultiSelectRegion(ctx context.Context, msg string, paid []fly.Region, regio
 
 	if isInteractive(ctx) && len(paid) > 0 {
 		io := iostreams.FromContext(ctx)
-		fmt.Fprintf(io.ErrOut, "Some regions require a Launch plan or higher (%s).\nSee https://fly.io/plans to set up a plan.\n\n", strings.Join(lo.Map(paid, func(r fly.Region, _ int) string { return r.Code }), ", "))
+		fmt.Fprintf(io.ErrOut, "Some regions require a paid plan (%s).\nSee https://fly.io/pricing to choose one.\n\n", strings.Join(lo.Map(paid, func(r fly.Region, _ int) string { return r.Code }), ", "))
 	}
 
 	for i, r := range regions {

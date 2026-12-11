@@ -19,6 +19,7 @@ import (
 	"github.com/oklog/ulid/v2"
 	"github.com/pelletier/go-toml/v2"
 	fly "github.com/superfly/fly-go"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -62,8 +63,7 @@ func (h *cmdHistory) snapshot() []*FlyctlResult {
 }
 
 // Preflight flyctl commands are not supposed to take more than five minutes.
-// If they do take more time, we cancel them, to give the remaining tests more
-// time against the 15m Go package test timeout.
+// The Go test runner enforces a separate timeout for the whole package.
 const defaultFlyctlCommandTimeout = 5 * time.Minute
 
 func (f *FlyctlTestEnv) OrgSlug() string {
@@ -342,7 +342,7 @@ func (f *FlyctlTestEnv) ResetAuthAccessToken() {
 
 func (f *FlyctlTestEnv) DebugPrintHistory() {
 	f.t.Helper()
-	if f.Failed() || f.noHistoryOnFail {
+	if f.noHistoryOnFail || f.Failed() {
 		return
 	}
 	for i, r := range f.history.snapshot() {
@@ -384,7 +384,19 @@ func (f *FlyctlTestEnv) CreateRandomAppName() string {
 
 	appName := randomName(f, prefix)
 	f.Cleanup(func() {
-		f.FlyAllowExitFailure("apps destroy --yes %s", appName)
+		timeout := defaultFlyctlCommandTimeout
+		if t, ok := f.t.(*testing.T); ok {
+			if deadline, ok := t.Deadline(); ok {
+				// Leave time to report a timeout and run the remaining cleanup.
+				timeout = min(timeout, time.Until(deadline)-2*time.Second)
+			}
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		result := f.FlyContextAndConfig(ctx, FlyCmdConfig{NoAssertSuccessfulExit: true}, "apps destroy --yes %s", appName)
+		if result.ExitCode() == flyerr.ExitCodeDeadlineExceeded {
+			f.Errorf("app cleanup timed out for %s: %s", appName, result.StdErrString())
+		}
 	})
 	return appName
 }

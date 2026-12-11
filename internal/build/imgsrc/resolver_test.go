@@ -2,8 +2,11 @@ package imgsrc
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
+	"net"
 	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -18,7 +21,78 @@ import (
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
+
+type namedImageBuilder struct {
+	name string
+	run  imageBuilderFunc
+}
+
+func (b *namedImageBuilder) Name() string { return b.name }
+
+func (b *namedImageBuilder) Run(ctx context.Context, factory *dockerClientFactory, streams *iostreams.IOStreams, opts ImageOptions, build *build) (*DeploymentImage, string, error) {
+	return b.run(ctx, factory, streams, opts, build)
+}
+
+func TestDepotTLSHandshakeEOFFallback(t *testing.T) {
+	handshakeEOF := status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: EOF"`)
+	for _, tc := range []struct {
+		name     string
+		enabled  bool
+		stage    string
+		depotErr error
+		cancel   bool
+		wantRuns int
+		wantErr  bool
+	}{
+		{name: "automatic Depot selection falls back", enabled: true, stage: "tls_handshake", depotErr: handshakeEOF, wantRuns: 1},
+		{name: "explicit Depot selection stays on Depot", stage: "tls_handshake", depotErr: handshakeEOF, wantErr: true},
+		{name: "post-readiness TLS failure does not fall back", enabled: true, stage: "ready", depotErr: handshakeEOF, wantErr: true},
+		{name: "canceled deploy does not fall back", enabled: true, stage: "tls_handshake", depotErr: handshakeEOF, cancel: true, wantErr: true},
+		{name: "other Depot failure does not fall back", enabled: true, stage: "connecting", depotErr: status.Error(codes.Unavailable, "worker unavailable"), wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{})
+			streams, _, _, stderr := iostreams.Test()
+			var fallbackRuns int
+			depot := &namedImageBuilder{name: "depot.dev", run: func(_ context.Context, _ *dockerClientFactory, _ *iostreams.IOStreams, _ ImageOptions, b *build) (*DeploymentImage, string, error) {
+				b.BuilderMeta.DepotConnectionStage = tc.stage
+				if tc.cancel {
+					cancel()
+				}
+				err := tc.depotErr
+				if isDepotTLSHandshakeEOF(err) {
+					err = &depotTLSHandshakeEOFFallbackError{err: err}
+				}
+
+				return nil, "", err
+			}}
+			fallback := &namedImageBuilder{name: "dockerfile", run: func(context.Context, *dockerClientFactory, *iostreams.IOStreams, ImageOptions, *build) (*DeploymentImage, string, error) {
+				fallbackRuns++
+				return &DeploymentImage{ID: "sha256:image", Tag: "registry.fly.io/app:deploy"}, "", nil
+			}}
+			resolver := &Resolver{
+				appName:       "app",
+				depotFallback: tc.enabled,
+				dockerFactory: &dockerClientFactory{mode: DockerDaemonTypeDepot | DockerDaemonTypeRemote, appName: "app"},
+			}
+			image, err := resolver.buildImageWithStrategies(ctx, streams, ImageOptions{AppName: "app"}, []imageBuilder{depot, fallback}, nil)
+			if tc.wantErr {
+				require.ErrorIs(t, err, tc.depotErr)
+				require.Nil(t, image)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, "sha256:image", image.ID)
+				require.Contains(t, stderr.String(), "retrying with a Docker builder")
+			}
+			require.Equal(t, tc.wantRuns, fallbackRuns)
+		})
+	}
+}
 
 // Deploy fails a build over to HTTPS only when it went over WireGuard, so an
 // org builder reached over WireGuard must count as such even when provisioning
@@ -127,6 +201,71 @@ func TestStartHeartbeat(t *testing.T) {
 
 	_, err = resolver.StartHeartbeat(ctx)
 	assert.NoError(t, err)
+}
+
+func TestStartHeartbeatOverWireGuardlessTransport(t *testing.T) {
+	ctx := config.NewContext(t.Context(), &config.Config{Tokens: &tokens.Tokens{}})
+	type receivedRequest struct {
+		host     string
+		path     string
+		username string
+		password string
+		overTLS  bool
+	}
+	requests := make(chan receivedRequest, 1)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if req.Host != "fly-builder-example.fly.dev" {
+			http.Error(w, "Host header port does not match the connection destination port", http.StatusForbidden)
+			return
+		}
+		username, password, _ := req.BasicAuth()
+		requests <- receivedRequest{
+			host:     req.Host,
+			path:     req.URL.Path,
+			username: username,
+			password: password,
+			overTLS:  req.TLS != nil,
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	t.Cleanup(server.Close)
+
+	tlsConfig := &tls.Config{
+		RootCAs:    server.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs,
+		ServerName: "example.com",
+		MinVersion: tls.VersionTLS12,
+	}
+	httpClient := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&tls.Dialer{Config: tlsConfig}).DialContext(ctx, network, server.Listener.Addr().String())
+			},
+		},
+		CheckRedirect: client.CheckRedirect,
+	}
+	dc, err := newWireguardlessDockerClientWithHTTPClient(ctx, "https://fly-builder-example.fly.dev", "myapp", httpClient)
+	require.NoError(t, err)
+
+	resolver := Resolver{
+		dockerFactory: &dockerClientFactory{
+			remote:  true,
+			buildFn: func(context.Context, *build) (*client.Client, error) { return dc, nil },
+			appName: "myapp",
+		},
+		heartbeatFn: heartbeat,
+		provisioner: &Provisioner{},
+	}
+
+	stop, err := resolver.StartHeartbeat(ctx)
+	require.NoError(t, err)
+	stop.Stop()
+	require.Equal(t, receivedRequest{
+		host:     "fly-builder-example.fly.dev",
+		path:     "/flyio/v1/extendDeadline",
+		username: "myapp",
+		overTLS:  true,
+	}, <-requests)
+	require.Empty(t, requests)
 }
 
 func TestStartHeartbeatFirstRetry(t *testing.T) {

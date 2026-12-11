@@ -3,6 +3,7 @@ package imgsrc
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -238,6 +239,151 @@ func TestValidateBuilderKind(t *testing.T) {
 	}
 }
 
+func TestEnsureBuilderContinuesWhenInvalidBuilderWasAlreadyDeleted(t *testing.T) {
+	for _, tc := range []struct {
+		name, deleteError string
+		recreate          bool
+		status            int
+		wantError         bool
+	}{
+		{name: "invalid builder already deleted", status: http.StatusNotFound, deleteError: "Could not find App"},
+		{name: "forced replacement already deleted", recreate: true, status: http.StatusNotFound, deleteError: "Could not find App"},
+		{name: "delete server error", status: http.StatusInternalServerError, deleteError: "delete failed", wantError: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := testingContext(t)
+			org := &uiex.Organization{Slug: "test-org", InternalNumericID: 7}
+			deleted := false
+			created := false
+			flapsClient := mock.FlapsClient{
+				ListAppsFunc: func(context.Context, flaps.ListAppsRequest) ([]flaps.App, error) {
+					return []flaps.App{{Name: "old-builder"}}, nil
+				},
+				GetVolumesFunc: func(context.Context, string) ([]fly.Volume, error) { return nil, nil },
+				DeleteAppFunc: func(_ context.Context, name string) error {
+					require.Equal(t, "old-builder", name)
+					deleted = true
+
+					return &flaps.FlapsError{ResponseStatusCode: tc.status, OriginalError: errors.New(tc.deleteError)}
+				},
+				CreateAppFunc: func(_ context.Context, req flaps.CreateAppRequest) (*flaps.App, error) {
+					created = true
+
+					return &flaps.App{Name: req.Name}, nil
+				},
+				AssignIPFunc: func(context.Context, string, flaps.AssignIPRequest) (*flaps.AssignIPResponse, error) {
+					return &flaps.AssignIPResponse{}, nil
+				},
+				WaitForAppFunc: func(context.Context, string) error { return nil },
+				CreateVolumeFunc: func(_ context.Context, _ string, req fly.CreateVolumeRequest) (*fly.Volume, error) {
+					return &fly.Volume{ID: "new-volume", Region: req.Region}, nil
+				},
+				LaunchFunc: func(context.Context, string, fly.LaunchMachineInput) (*fly.Machine, error) {
+					return &fly.Machine{ID: "new-machine", State: "started"}, nil
+				},
+				WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error { return nil },
+			}
+			ctx = flapsutil.NewContextWithClient(ctx, &flapsClient)
+			ctx = flyutil.NewContextWithClient(ctx, &mock.Client{})
+
+			machine, app, err := NewProvisionerUiexOrg(org).EnsureBuilder(ctx, "iad", tc.recreate)
+			require.True(t, deleted)
+			if tc.wantError {
+				require.ErrorContains(t, err, tc.deleteError)
+				require.False(t, created)
+
+				return
+			}
+			require.NoError(t, err)
+			require.True(t, created)
+			require.Equal(t, "new-machine", machine.ID)
+			require.NotEqual(t, "old-builder", app.Name)
+		})
+	}
+}
+
+func TestEnsureBuilderRecoversWhenBuilderAppDisappearsDuringValidation(t *testing.T) {
+	for _, tc := range []struct {
+		name, failureStage string
+		status             int
+		wantCreated        bool
+	}{
+		{name: "missing builder app during volume validation", failureStage: "volumes", status: http.StatusNotFound, wantCreated: true},
+		{name: "missing builder app during machine validation", failureStage: "machines", status: http.StatusNotFound, wantCreated: true},
+		{name: "forbidden builder app during volume validation", failureStage: "volumes", status: http.StatusForbidden},
+		{name: "forbidden builder app during machine validation", failureStage: "machines", status: http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := testingContext(t)
+			org := &uiex.Organization{Slug: "test-org", InternalNumericID: 7}
+			created := false
+			deleted := false
+			var launched fly.LaunchMachineInput
+			validationError := func() error {
+				return &flaps.FlapsError{
+					ResponseStatusCode: tc.status,
+					OriginalError:      errors.New("builder validation failed"),
+				}
+			}
+			flapsClient := mock.FlapsClient{
+				ListAppsFunc: func(context.Context, flaps.ListAppsRequest) ([]flaps.App, error) {
+					return []flaps.App{{Name: "old-builder"}}, nil
+				},
+				GetVolumesFunc: func(context.Context, string) ([]fly.Volume, error) {
+					if tc.failureStage == "volumes" {
+						return nil, validationError()
+					}
+					return []fly.Volume{{ID: "old-volume"}}, nil
+				},
+				ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
+					return nil, validationError()
+				},
+				DeleteAppFunc: func(context.Context, string) error {
+					deleted = true
+					return nil
+				},
+				CreateAppFunc: func(_ context.Context, req flaps.CreateAppRequest) (*flaps.App, error) {
+					created = true
+					return &flaps.App{Name: req.Name}, nil
+				},
+				AssignIPFunc: func(context.Context, string, flaps.AssignIPRequest) (*flaps.AssignIPResponse, error) {
+					return &flaps.AssignIPResponse{}, nil
+				},
+				WaitForAppFunc: func(context.Context, string) error { return nil },
+				CreateVolumeFunc: func(_ context.Context, _ string, req fly.CreateVolumeRequest) (*fly.Volume, error) {
+					return &fly.Volume{ID: "new-volume", Region: req.Region}, nil
+				},
+				LaunchFunc: func(_ context.Context, _ string, input fly.LaunchMachineInput) (*fly.Machine, error) {
+					launched = input
+					return &fly.Machine{ID: "new-machine", State: "started"}, nil
+				},
+				WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error { return nil },
+			}
+			ctx = flapsutil.NewContextWithClient(ctx, &flapsClient)
+
+			provisioner := NewBuildkitProvisioner(org, "", DefaultBuildkitImage)
+			machine, app, err := provisioner.EnsureBuilder(ctx, "iad", false)
+
+			require.False(t, deleted)
+			if tc.wantCreated {
+				require.NoError(t, err)
+				require.True(t, created)
+				require.Equal(t, "new-machine", machine.ID)
+				require.NotEqual(t, "old-builder", app.Name)
+				require.Len(t, launched.Config.Services, 1)
+				require.Equal(t, buildkitGRPCPort, launched.Config.Services[0].InternalPort)
+				require.Len(t, launched.Config.Mounts, 1)
+				require.Equal(t, "/var/lib/buildkit", launched.Config.Mounts[0].Path)
+
+				return
+			}
+
+			require.ErrorContains(t, err, "builder validation failed")
+			require.False(t, created)
+		})
+	}
+}
+
 func TestCreateBuilder(t *testing.T) {
 	synctest.Test(t, testCreateBuilder)
 }
@@ -257,6 +403,7 @@ func testCreateBuilder(t *testing.T) {
 	waitForAppShouldFail := false
 	launchShouldFail := false
 	var launched *fly.MachineConfig
+	var volumeGuest *fly.MachineGuest
 
 	createVolumeShouldFail := false
 	maxCreateVolumeAttempts := 3
@@ -290,6 +437,7 @@ func testCreateBuilder(t *testing.T) {
 		},
 		CreateVolumeFunc: func(ctx context.Context, appName string, req fly.CreateVolumeRequest) (*fly.Volume, error) {
 			assertOrg(ctx)
+			volumeGuest = req.ComputeRequirements
 			if createVolumeShouldFail {
 				createVolumeAttempts += 1
 
@@ -345,6 +493,33 @@ func testCreateBuilder(t *testing.T) {
 	require.NotNil(t, service.Ports[1].TLSOptions)
 	assert.Equal(t, []string{"http/1.1"}, service.Ports[1].TLSOptions.ALPN)
 	assert.Nil(t, service.Ports[1].HTTPOptions)
+
+	for _, tc := range []struct {
+		name                  string
+		trial, paid, buildkit bool
+		cpus, memory          int
+	}{
+		{"trial classic", true, true, false, 4, 4096},
+		{"trial buildkit", true, false, true, 2, 4096},
+		{"trial buildkit on paid plan", true, true, true, 2, 4096},
+		{"paid buildkit", false, true, true, 8, 8192},
+		{"unpaid buildkit", false, false, true, 4, 4096},
+	} {
+		builderOrg := *org
+		builderOrg.PaidPlan = tc.paid
+		if tc.trial {
+			builderOrg.BillingStatus = uiex.BillingStatusTrialActive
+		}
+		provisioner := NewProvisionerUiexOrg(&builderOrg)
+		if tc.buildkit {
+			provisioner = NewBuildkitProvisioner(&builderOrg, "", DefaultBuildkitImage)
+		}
+		_, _, err := provisioner.createBuilder(ctx, "ord", "builder")
+		require.NoError(t, err)
+		want := &fly.MachineGuest{CPUKind: "shared", CPUs: tc.cpus, MemoryMB: tc.memory}
+		assert.Equal(t, want, volumeGuest, tc.name)
+		assert.Equal(t, want, launched.Guest, tc.name)
+	}
 
 	p.buildkitImage = DefaultBuildkitImage
 	_, _, err = p.createBuilder(ctx, "ord", "builder")

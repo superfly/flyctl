@@ -25,6 +25,9 @@ import (
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
+	"go.opentelemetry.io/otel"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -33,9 +36,24 @@ import (
 )
 
 // Ensure Depot setup failures and build connection losses get one fresh attempt
-// while the deploy is active, and each created build is finished before retrying.
+// while the deploy is active. Each attempt records its own IDs and finishes its
+// build before retrying.
 func TestDepotBuildRetry(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	previousProvider := otel.GetTracerProvider()
+	otel.SetTracerProvider(provider)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previousProvider)
+		assert.NoError(t, provider.Shutdown(context.Background()))
+	})
+
 	eof := status.Error(codes.Unavailable, "error reading from server: EOF")
+	timedOut := status.Error(codes.Unavailable, "error reading from server: read tcp 192.168.1.5:64108->149.248.212.172:443: read: operation timed out")
+	connectionTimedOut := status.Error(codes.Unavailable, "error reading from server: read tcp 10.0.0.2:54123->147.75.40.42:443: read: connection timed out")
+	reset := status.Error(codes.Unavailable, "error reading from server: read tcp 10.0.0.2:54123->147.75.40.42:443: read: connection reset by peer")
+	windowsReset := status.Error(codes.Unavailable, "error reading from server: read tcp 192.168.1.5:64108->149.248.212.172:443: wsarecv: An existing connection was forcibly closed by the remote host.")
+	windowsTimeout := status.Error(codes.Unavailable, "error reading from server: read tcp 192.168.1.5:64108->149.248.212.172:443: wsarecv: A connection attempt failed because the connected party did not properly respond after a period of time, or established connection failed because connected host has failed to respond.")
 	closing := status.Error(codes.Canceled, "failed to push registry.example/app:deploy: Canceled: grpc: the client connection is closing")
 	for _, tc := range []struct {
 		name             string
@@ -48,6 +66,7 @@ func TestDepotBuildRetry(t *testing.T) {
 		firstStatusErr   bool
 		firstBadCA       bool
 		secondBadCA      bool
+		sameWorker       bool
 		cancelAfterFirst bool
 		wantAttempts     int
 		wantError        string
@@ -58,12 +77,22 @@ func TestDepotBuildRetry(t *testing.T) {
 		{name: "recovered from worker readiness timeout", firstNotReady: true, wantAttempts: 2},
 		{name: "canceled during provisioning", firstEnsureErr: io.ErrUnexpectedEOF, cancelAfterFirst: true, wantAttempts: 1, wantError: "unexpected EOF"},
 		{name: "recovered from status EOF", firstErr: eof, firstStatusErr: true, wantAttempts: 2},
+		{name: "recovered from status timeout", firstErr: timedOut, firstStatusErr: true, wantAttempts: 2},
+		{name: "recovered from connection timeout", firstErr: connectionTimedOut, firstStatusErr: true, wantAttempts: 2},
+		{name: "recovered from status reset", firstErr: reset, firstStatusErr: true, wantAttempts: 2},
+		{name: "recovered from Windows status reset", firstErr: windowsReset, firstStatusErr: true, wantAttempts: 2},
+		{name: "recovered from Windows status timeout", firstErr: windowsTimeout, firstStatusErr: true, wantAttempts: 2},
+		{name: "recovered on the same worker", firstErr: eof, sameWorker: true, wantAttempts: 2},
 		{name: "recovered from closing connection", firstErr: closing, wantAttempts: 2},
 		{name: "closing connection retry limit", firstErr: closing, secondErr: closing, wantAttempts: 2, wantError: "grpc: the client connection is closing"},
 		{name: "recovered from mismatched worker CA", firstBadCA: true, wantAttempts: 2},
 		{name: "mismatched worker CA retry limit", firstBadCA: true, secondBadCA: true, wantAttempts: 2, wantError: "x509: certificate signed by unknown authority"},
 		{name: "retry limit", firstErr: eof, secondErr: eof, wantAttempts: 2, wantError: "error reading from server: EOF"},
 		{name: "other unavailable", firstErr: status.Error(codes.Unavailable, "registry unavailable"), wantAttempts: 1, wantError: "registry unavailable"},
+		{name: "unexpected EOF", firstErr: status.Error(codes.Unavailable, "error reading from server: unexpected EOF"), firstStatusErr: true, wantAttempts: 1, wantError: "unexpected EOF"},
+		{name: "non-TCP read timeout", firstErr: status.Error(codes.Unavailable, "error reading from server: read unix /tmp/socket: read: operation timed out"), firstStatusErr: true, wantAttempts: 1, wantError: "operation timed out"},
+		{name: "TLS record error", firstErr: status.Error(codes.Unavailable, "error reading from server: local error: tls: bad record MAC"), wantAttempts: 1, wantError: "bad record MAC"},
+		{name: "local address exhaustion", firstErr: status.Error(codes.Unavailable, "error reading from server: dial tcp 10.0.0.2:443: connect: cannot assign requested address"), wantAttempts: 1, wantError: "cannot assign requested address"},
 		{name: "other canceled", firstErr: status.Error(codes.Canceled, "build canceled"), wantAttempts: 1, wantError: "build canceled"},
 		{name: "closing message with trailing text", firstErr: status.Error(codes.Canceled, "failed to push: Canceled: grpc: the client connection is closing (build canceled)"), wantAttempts: 1, wantError: "(build canceled)"},
 		{name: "other code with closing suffix", firstErr: status.Error(codes.Unknown, "build failed: Canceled: grpc: the client connection is closing"), wantAttempts: 1, wantError: "grpc: the client connection is closing"},
@@ -71,6 +100,7 @@ func TestDepotBuildRetry(t *testing.T) {
 		{name: "canceled", firstErr: eof, cancelAfterFirst: true, wantAttempts: 1, wantError: "error reading from server: EOF"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			recorder.Reset()
 			t.Setenv("TMPDIR", t.TempDir())
 			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
 			defer cancel()
@@ -79,6 +109,11 @@ func TestDepotBuildRetry(t *testing.T) {
 			ctx = config.NewContext(ctx, &config.Config{Tokens: &tokens.Tokens{}})
 
 			const first, second = "first-depot-build", "second-depot-build"
+			const firstWorkerID = "82d1104c0034d8"
+			secondWorkerID := "a2d1104c0034d9"
+			if tc.sameWorker {
+				secondWorkerID = firstWorkerID
+			}
 			digest := "sha256:" + strings.Repeat("a", 64)
 			firstWorker := &depotRetryWorker{solveErr: tc.firstErr}
 			if tc.firstStatusErr {
@@ -88,8 +123,8 @@ func TestDepotBuildRetry(t *testing.T) {
 				firstWorker.readyErr = status.Error(codes.Unavailable, "worker not ready")
 			}
 			connections := map[string]*cliv1.GetBuildKitConnectionResponse{
-				first:  serveDepotRetryWorker(t, firstWorker),
-				second: serveDepotRetryWorker(t, &depotRetryWorker{solveErr: tc.secondErr, digest: digest}),
+				first:  serveDepotRetryWorker(t, firstWorker, firstWorkerID),
+				second: serveDepotRetryWorker(t, &depotRetryWorker{solveErr: tc.secondErr, digest: digest}, secondWorkerID),
 			}
 			if tc.firstBadCA {
 				wrongCA, _ := depotTestCert(t)
@@ -102,11 +137,18 @@ func TestDepotBuildRetry(t *testing.T) {
 			finished := make(chan *cliv1.FinishBuildRequest, 3)
 			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Header().Set("Content-Type", "application/proto")
+				method := filepath.Base(r.URL.Path)
+				// A retry can cancel a health report while it is being sent.
+				if method == "ReportBuildHealth" {
+					w.WriteHeader(http.StatusOK)
+
+					return
+				}
 				body, err := io.ReadAll(r.Body)
 				if !assert.NoError(t, err) {
 					return
 				}
-				switch filepath.Base(r.URL.Path) {
+				switch method {
 				case "GetBuildKitConnection":
 					req := &cliv1.GetBuildKitConnectionRequest{}
 					if !assert.NoError(t, proto.Unmarshal(body, req)) || !assert.Contains(t, connections, req.BuildId) {
@@ -131,8 +173,6 @@ func TestDepotBuildRetry(t *testing.T) {
 					if tc.cancelAfterFirst {
 						cancel()
 					}
-				case "ReportBuildHealth":
-					w.WriteHeader(http.StatusOK)
 				default:
 					t.Errorf("unexpected SDK path %s", r.URL.Path)
 					w.WriteHeader(http.StatusNotFound)
@@ -143,6 +183,7 @@ func TestDepotBuildRetry(t *testing.T) {
 
 			var attempts int
 			var created []string
+			var wantAttemptAttributes []map[string]string
 			ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{EnsureDepotBuilderFunc: func(context.Context, uiex.EnsureDepotBuilderRequest) (*uiex.EnsureDepotBuilderResponse, error) {
 				attempts++
 				require.LessOrEqual(t, attempts, 2)
@@ -152,6 +193,8 @@ func TestDepotBuildRetry(t *testing.T) {
 				if attempts == 2 {
 					id, ensureErr = second, tc.secondEnsureErr
 				}
+				attrs := make(map[string]string)
+				wantAttemptAttributes = append(wantAttemptAttributes, attrs)
 				if ensureErr != nil {
 					if tc.cancelAfterFirst {
 						cancel()
@@ -160,6 +203,10 @@ func TestDepotBuildRetry(t *testing.T) {
 					return nil, ensureErr
 				}
 
+				attrs["depot.build.id"] = id
+				if id != first || !tc.firstAcquireErr {
+					attrs["depot.worker.id"] = connections[id].GetActive().GetServerName()
+				}
 				created = append(created, id)
 
 				return &uiex.EnsureDepotBuilderResponse{BuildId: &id, BuildToken: new("test-token")}, nil
@@ -186,6 +233,20 @@ func TestDepotBuildRetry(t *testing.T) {
 			if tc.firstBadCA || tc.firstNotReady || tc.firstAcquireErr {
 				require.Zero(t, firstWorker.solveCalls)
 			}
+			var attemptAttributes []map[string]string
+			for _, span := range recorder.Ended() {
+				if span.Name() != "depot_build" {
+					continue
+				}
+				attrs := make(map[string]string)
+				for _, attr := range span.Attributes() {
+					if strings.HasPrefix(string(attr.Key), "depot.") {
+						attrs[string(attr.Key)] = attr.Value.AsString()
+					}
+				}
+				attemptAttributes = append(attemptAttributes, attrs)
+			}
+			require.Equal(t, wantAttemptAttributes, attemptAttributes)
 			for _, id := range created {
 				result := <-finished
 				require.Equal(t, id, result.BuildId)
@@ -210,6 +271,38 @@ func TestDepotBuildRetry(t *testing.T) {
 	}
 }
 
+func TestDepotBuildFallbackEligibility(t *testing.T) {
+	handshakeEOF := status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: EOF"`)
+	unknownAuthority := status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: x509: certificate signed by unknown authority"`)
+	connectionTimeout := status.Error(codes.Unavailable, "error reading from server: read tcp 10.0.0.2:443: connection timed out")
+	for _, tc := range []struct {
+		name   string
+		stages [2]string
+		errs   [2]error
+		want   bool
+	}{
+		{name: "both workers reach TLS EOF limit", stages: [2]string{"tls_handshake", "tls_handshake"}, errs: [2]error{handshakeEOF, handshakeEOF}, want: true},
+		{name: "first worker has unknown authority", stages: [2]string{"tls_handshake", "tls_handshake"}, errs: [2]error{unknownAuthority, handshakeEOF}},
+		{name: "first worker has connection timeout", stages: [2]string{"tcp_connect", "tls_handshake"}, errs: [2]error{connectionTimeout, handshakeEOF}},
+		{name: "second worker has another error", stages: [2]string{"tls_handshake", "tcp_connect"}, errs: [2]error{handshakeEOF, connectionTimeout}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			streams, _, _, _ := iostreams.Test()
+			buildState := newBuild(42, false)
+			attempts := 0
+			_, err := depotBuildWithAttempt(t.Context(), streams, ImageOptions{}, "", buildState, DepotBuilderScopeOrganization, time.Second, func(_ context.Context, _ *iostreams.IOStreams, _ ImageOptions, _ string, state *build, _ depotBuilderScope, _ time.Duration) (*DeploymentImage, bool, error) {
+				state.BuilderMeta.DepotConnectionStage = tc.stages[attempts]
+				err := tc.errs[attempts]
+				attempts++
+
+				return nil, true, err
+			})
+			require.Equal(t, 2, attempts)
+			require.Equal(t, tc.want, isDepotTLSHandshakeEOFFallback(err))
+		})
+	}
+}
+
 // Ensure a pending Depot acquisition stops reporting health before flyctl
 // finishes that build and requests a fresh one.
 func TestDepotPendingAcquisitionStopsHealthBeforeRetry(t *testing.T) {
@@ -223,7 +316,7 @@ func TestDepotPendingAcquisitionStopsHealthBeforeRetry(t *testing.T) {
 		},
 	})
 	require.NoError(t, err)
-	active, err := proto.Marshal(serveDepotRetryWorker(t, &depotRetryWorker{digest: digest}))
+	active, err := proto.Marshal(serveDepotRetryWorker(t, &depotRetryWorker{digest: digest}, "builder.test"))
 	require.NoError(t, err)
 
 	firstHealthStarted := make(chan struct{})
@@ -361,9 +454,9 @@ func (*depotRetryWorker) Session(control.Control_SessionServer) error {
 	return nil
 }
 
-func serveDepotRetryWorker(t *testing.T, worker *depotRetryWorker) *cliv1.GetBuildKitConnectionResponse {
+func serveDepotRetryWorker(t *testing.T, worker *depotRetryWorker, serverName string) *cliv1.GetBuildKitConnectionResponse {
 	t.Helper()
-	certPEM, keyPEM := depotTestCert(t)
+	certPEM, keyPEM := depotTestCert(t, serverName)
 	cert, err := tls.X509KeyPair([]byte(certPEM), []byte(keyPEM))
 	require.NoError(t, err)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
@@ -373,5 +466,26 @@ func serveDepotRetryWorker(t *testing.T, worker *depotRetryWorker) *cliv1.GetBui
 	go server.Serve(listener)
 	t.Cleanup(server.Stop)
 
-	return activeConnection("tcp://"+listener.Addr().String(), "builder.test", certPEM, keyPEM)
+	return activeConnection("tcp://"+listener.Addr().String(), serverName, certPEM, keyPEM)
+}
+
+func serveDepotHandshakeEOF(t *testing.T, serverName string) *cliv1.GetBuildKitConnectionResponse {
+	t.Helper()
+	certPEM, keyPEM := depotTestCert(t, serverName)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, listener.Close()) })
+	go func() {
+		for {
+			conn, err := listener.Accept()
+			if err != nil {
+				return
+			}
+			buf := make([]byte, 4096)
+			_, _ = conn.Read(buf)
+			conn.Close()
+		}
+	}()
+
+	return activeConnection("tcp://"+listener.Addr().String(), serverName, certPEM, keyPEM)
 }

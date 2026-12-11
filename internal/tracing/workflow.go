@@ -2,6 +2,7 @@ package tracing
 
 import (
 	"context"
+	"errors"
 	"sync"
 	"time"
 
@@ -28,7 +29,7 @@ func RunWorkflow(ctx context.Context, name, app string, run func(context.Context
 	var once sync.Once
 	finish := func(err error) {
 		once.Do(func() {
-			finishWorkflowSpan(span, err)
+			finishWorkflowSpan(ctx, span, err)
 			flush, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
 			defer cancel()
 			_ = provider.Shutdown(flush)
@@ -58,6 +59,23 @@ func WorkflowStep[T any](ctx context.Context, name string, run func(context.Cont
 	return result, err
 }
 
+// WorkflowStepWithCode records the operation fallback before the phase closes,
+// so the phase and caller retain the same cause. Specific codes and cancellation win.
+func WorkflowStepWithCode[T any](ctx context.Context, name string, code WorkflowErrorCode, run func(context.Context) (T, error)) (T, error) {
+	return WorkflowStep(ctx, name, func(ctx context.Context) (T, error) {
+		value, err := run(ctx)
+		return value, WithWorkflowErrorFallback(err, code)
+	})
+}
+
+// WorkflowPhaseWithCode is the error-only form of WorkflowStepWithCode.
+func WorkflowPhaseWithCode(ctx context.Context, name string, code WorkflowErrorCode, run func(context.Context) error) error {
+	_, err := WorkflowStepWithCode(ctx, name, code, func(ctx context.Context) (struct{}, error) {
+		return struct{}{}, run(ctx)
+	})
+	return err
+}
+
 // StartWorkflowPhase returns a completion function for a phase that finishes asynchronously.
 func StartWorkflowPhase(ctx context.Context, name string) (context.Context, func(error)) {
 	if ctx.Value(workflowContextKey{}) == nil {
@@ -66,7 +84,7 @@ func StartWorkflowPhase(ctx context.Context, name string) (context.Context, func
 	ctx, span := CMDSpan(ctx, "workflow."+name)
 	var once sync.Once
 
-	return ctx, func(err error) { once.Do(func() { finishWorkflowSpan(span, err) }) }
+	return ctx, func(err error) { once.Do(func() { finishWorkflowSpan(ctx, span, err) }) }
 }
 
 func WorkflowPhase(ctx context.Context, name string, run func(context.Context) error) error {
@@ -76,12 +94,32 @@ func WorkflowPhase(ctx context.Context, name string, run func(context.Context) e
 	return err
 }
 
-func finishWorkflowSpan(span trace.Span, err error) {
+func finishWorkflowSpan(ctx context.Context, span trace.Span, err error) {
 	defer span.End()
 	if err != nil {
-		span.SetAttributes(attribute.String("workflow.error.code", WorkflowErrorCodeFor(err).String()))
+		code := WorkflowErrorCodeFor(err)
+		span.SetAttributes(attribute.String("workflow.error.code", code.String()))
+		span.SetAttributes(workflowErrorDetails(err)...)
+		if code == WorkflowErrorCanceled || code == WorkflowErrorDeadlineExceeded {
+			recordWorkflowCancellation(ctx, span)
+		}
 		span.SetStatus(codes.Error, "workflow operation failed")
 	} else {
 		span.SetStatus(codes.Ok, "")
+	}
+}
+
+// Workflow spans can export a fixed cancellation vocabulary. A context's
+// arbitrary cause can contain the same private data as a returned error.
+func recordWorkflowCancellation(ctx context.Context, span trace.Span) {
+	cause := context.Cause(ctx)
+	switch {
+	case errors.Is(cause, context.DeadlineExceeded):
+		span.SetAttributes(attribute.String("context.cause", "context deadline exceeded"), attribute.String("context.cause.type", "deadline"))
+	case errors.Is(cause, context.Canceled):
+		switch message := cause.Error(); message {
+		case "interrupt signal received", "terminated signal received", "aborted by user":
+			span.SetAttributes(attribute.String("context.cause", message), attribute.String("context.cause.type", "canceled"))
+		}
 	}
 }

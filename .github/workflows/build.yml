@@ -38,9 +38,28 @@ jobs:
           path: dist/default_linux_amd64_v1/flyctl
           overwrite: true
 
+  preflight_build:
+    runs-on: ubuntu-latest-m
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - uses: ./.github/actions/setup-go-ci
+        with:
+          suite: preflight
+          check-latest: true
+      - name: Build preflight binaries
+        run: |
+          mkdir -p preflight-artifacts
+          go build -o preflight-artifacts/flyctl .
+          go test -c -tags=integration -o preflight-artifacts/preflight.test ./test/preflight
+      - uses: actions/upload-artifact@v7
+        with:
+          name: preflight-binaries
+          path: preflight-artifacts
+          overwrite: true
+
   preflight:
     # Only run preflight on master pushes, scheduled runs, or pull requests
     if: ${{ (github.event_name == 'schedule' || github.ref == 'refs/heads/master' || github.event_name == 'pull_request') && github.actor != 'dependabot[bot]' }}
-    needs: test_build
+    needs: preflight_build
     uses: ./.github/workflows/preflight.yml
     secrets: inherit

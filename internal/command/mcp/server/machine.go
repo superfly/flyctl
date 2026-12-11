@@ -304,9 +304,9 @@ var MachineCommands = []FlyCommand{
 				Type:        "boolean",
 			},
 			"use-zstd": {
-				Description: "Use zstd compression for the image",
-				Required:    false,
+				Description: "Has no effect",
 				Type:        "boolean",
+				Deprecated:  true,
 			},
 			"vm-cpu-kind": {
 				Description: "The CPU kind to use for the new machine",
@@ -431,15 +431,6 @@ var MachineCommands = []FlyCommand{
 					return nil, fmt.Errorf("invalid value for skip-dns-registration: %v", err)
 				} else if value {
 					cmdArgs = append(cmdArgs, "--skip-dns-registration")
-				}
-			}
-
-			if useZstd, ok := args["use-zstd"]; ok {
-				value, err := strconv.ParseBool(useZstd)
-				if err != nil {
-					return nil, fmt.Errorf("invalid value for use-zstd: %v", err)
-				} else if value {
-					cmdArgs = append(cmdArgs, "--use-zstd")
 				}
 			}
 
@@ -973,9 +964,9 @@ var MachineCommands = []FlyCommand{
 				Type:        "boolean",
 			},
 			"use-zstd": {
-				Description: "Use zstd compression for the image",
-				Required:    false,
+				Description: "Has no effect",
 				Type:        "boolean",
+				Deprecated:  true,
 			},
 			"user": {
 				Description: "User to run the command as",
@@ -1111,15 +1102,6 @@ var MachineCommands = []FlyCommand{
 					return nil, fmt.Errorf("invalid value for skip-dns-registration: %v", err)
 				} else if value {
 					cmdArgs = append(cmdArgs, "--skip-dns-registration")
-				}
-			}
-
-			if useZstd, ok := args["use-zstd"]; ok {
-				value, err := strconv.ParseBool(useZstd)
-				if err != nil {
-					return nil, fmt.Errorf("invalid value for use-zstd: %v", err)
-				} else if value {
-					cmdArgs = append(cmdArgs, "--use-zstd")
 				}
 			}
 

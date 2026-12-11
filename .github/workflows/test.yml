@@ -8,17 +8,87 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ ubuntu-latest, macos-latest, windows-latest ]
-        test:
-          - workdir: "."
-            target: "test"
+        include:
+          - os: ubuntu-latest
+          - os: macos-latest
+            shard: 1
+          - os: macos-latest
+            shard: 2
+          - os: macos-latest
+            shard: 3
+          - os: macos-latest
+            shard: 4
+          - os: windows-latest
+            shard: 1
+          - os: windows-latest
+            shard: 2
+          - os: windows-latest
+            shard: 3
+          - os: windows-latest
+            shard: 4
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
-      - uses: actions/setup-go@v7
+      - name: Find compatible Windows dependency disk
+        id: image
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DISK_NAME: windows-go-disk-v2-x64-${{ hashFiles('go.mod', 'go.sum', 'scripts/ci/windows-go-image.ps1') }}
+        run: |
+          $repo = $env:GITHUB_REPOSITORY
+          $result = gh api "repos/$repo/actions/artifacts?name=$env:DISK_NAME&per_page=50" | ConvertFrom-Json
+          if ($LASTEXITCODE -ne 0) { throw 'Cannot look up dependency disk' }
+          foreach ($artifact in $result.artifacts) {
+            if ($artifact.expired -or $artifact.workflow_run.head_branch -ne 'master') { continue }
+            $run = gh api "repos/$repo/actions/runs/$($artifact.workflow_run.id)" | ConvertFrom-Json
+            if ($LASTEXITCODE -ne 0) { throw 'Cannot verify image producer' }
+            if ($run.path -eq '.github/workflows/windows-go-image.yml' -and
+                $run.event -in @('push', 'schedule') -and $run.conclusion -eq 'success' -and
+                $run.head_repository.full_name -eq $repo -and $run.head_branch -eq 'master') {
+              "run_id=$($run.id)" >> $env:GITHUB_OUTPUT
+              "name=$env:DISK_NAME" >> $env:GITHUB_OUTPUT
+              break
+            }
+          }
+      - uses: actions/download-artifact@v8
+        id: download
+        if: steps.image.outputs.run_id != ''
+        continue-on-error: true
         with:
-          go-version-file: "${{ matrix.test.workdir }}/go.mod"
-      - name: Run Tests (${{ matrix.test.target }})
-        run: make ${{ matrix.test.target }}
+          name: ${{ steps.image.outputs.name }}
+          path: ${{ runner.temp }}/dependency-image
+          github-token: ${{ github.token }}
+          run-id: ${{ steps.image.outputs.run_id }}
+      - name: Mount Windows dependency disk
+        id: mount
+        if: steps.download.outcome == 'success'
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $image = "$env:RUNNER_TEMP/dependency-image/flyctl-go.vhdx"
+          if (Test-Path "$image.zst") {
+            zstd -d --long=27 "$image.zst" -o $image
+            if ($LASTEXITCODE -ne 0) { throw 'Could not decompress the dependency disk' }
+          }
+          ./scripts/ci/windows-go-image.ps1 -Mode Attach -Image $image
+      - uses: ./.github/actions/setup-go-ci
+        if: steps.mount.outcome != 'success'
+        with:
+          suite: unit
+      - name: Run unit tests
+        if: runner.os == 'Linux'
+        run: make test
+      - name: Place wintun.dll
+        if: runner.os == 'Windows'
+        run: cp deps/wintun/bin/amd64/wintun.dll ./
+      - name: Run macOS package shard
+        if: runner.os == 'macOS'
+        run: python scripts/ci/macos-test-shard.py ${{ matrix.shard }} 4
+      - name: Run Windows package shard
+        if: runner.os == 'Windows'
+        run: python scripts/ci/windows-test-shard.py ${{ matrix.shard }} 4

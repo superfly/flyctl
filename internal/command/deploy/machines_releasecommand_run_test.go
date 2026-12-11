@@ -31,30 +31,51 @@ func TestRunReleaseCommandStartTimeout(t *testing.T) {
 		timedOut  = "deadline_exceeded: failed to wait for machine to be started"
 	)
 	for _, tc := range []struct {
-		name         string
-		recovered    bool
-		startStatus  int
-		startError   string
-		exit         string
-		wantErr      string
-		wantExitRead int
+		name          string
+		recovered     bool
+		failRenewal   bool
+		failWait      bool
+		keepLease     bool
+		startStatus   int
+		startError    string
+		startRefusals int
+		exit          string
+		wantErr       string
+		wantExitRead  int
+		wantStarts    int
+		wantNoGuest   bool
 	}{
+		{name: "recovered start survives renewal outage", recovered: true, failRenewal: true, exit: `{"exit_code":0}`},
+		{name: "accepted Start returns 503", startStatus: 503, startError: "lost response", keepLease: true, wantErr: "lost response"},
+		{name: "destroy wait fails after Start", failWait: true, keepLease: true, wantErr: "to finish running"},
+		{name: "recovered destroy wait fails after Start", recovered: true, failWait: true, keepLease: true, wantErr: "to finish running"},
 		{name: "ordinary start", exit: `{"exit_code":0}`},
+		{name: "migration failure then start", startStatus: http.StatusConflict, startError: "aborted: machine can't start at the moment", startRefusals: 1, exit: `{"exit_code":0}`, wantStarts: 2},
 		{name: "timeout then exit 0", startError: timedOut, exit: `{"exit_code":0}`, wantExitRead: 1},
 		{name: "timeout then exit 7", startError: timedOut, exit: `{"exit_code":7}`, wantErr: "non-zero status of 7", wantExitRead: 1},
 		{name: "stopped before Start returns with exit 7", startStatus: http.StatusConflict, startError: "aborted: machine failed to start, currently stopped", exit: `{"exit_code":7}`, wantErr: "non-zero status of 7", wantExitRead: 1},
 		{name: "timeout then exit without a code", startError: timedOut, exit: `{}`, wantErr: "no explicit exit code", wantExitRead: 1},
 		{name: "other timeout still aborts", startError: "deadline_exceeded: machine still starting", exit: `{"exit_code":0}`, wantErr: "machine still starting"},
 		{name: "recovered create, timeout then exit 0", recovered: true, startError: timedOut, exit: `{"exit_code":0}`, wantExitRead: 1},
+		{name: "recovered create, migration failure", recovered: true, startStatus: http.StatusConflict, startError: "aborted: machine can't start at the moment", startRefusals: 1, wantErr: "aborted: machine can't start at the moment", wantStarts: 1, wantNoGuest: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var (
-				mu               sync.Mutex
-				created          fly.Machine
-				starts, exitRead int
-				started          bool
+				mu                                      sync.Mutex
+				created                                 fly.Machine
+				starts, guestStarts, exitRead, releases int
+				started                                 bool
 			)
+			renewed := make(chan struct{}, 1)
+			failedRenewal := false
 			transport := releaseStartTransport(func(r *http.Request) (*http.Response, error) {
+				if tc.failRenewal && r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/wait") && r.URL.Query().Get("state") == fly.MachineStateDestroyed {
+					select {
+					case <-renewed:
+					case <-time.After(3 * time.Second):
+						return nil, fmt.Errorf("no background renewal after failed refresh")
+					}
+				}
 				mu.Lock()
 				defer mu.Unlock()
 				status, body := http.StatusOK, ""
@@ -65,29 +86,61 @@ func TestRunReleaseCommandStartTimeout(t *testing.T) {
 						return nil, err
 					}
 					created = fly.Machine{ID: machineID, InstanceID: version, State: fly.MachineStateStopped, Config: input.Config, Events: []*fly.MachineEvent{
-						{ID: "built", Type: "update", Status: "stopped"}, {ID: "created", Type: "launch", Status: "created"}, {ID: "pending", Type: "launch", Status: "pending"},
+						{ID: "built", Type: "update", Status: "stopped"}, {ID: "created", Type: "launch", Status: "created"}, {ID: "promoted", Type: "promote", Status: "pending", Source: "flyd"}, {ID: "pending", Type: "launch", Status: "pending"},
 					}}
 					if tc.recovered {
 						status = http.StatusRequestTimeout
+					} else {
+						created.LeaseNonce = "lease"
 					}
 				case "GET " + machines:
 					out, err := json.Marshal([]fly.Machine{created})
 					require.NoError(t, err)
 					body = string(out)
 				case "POST " + machines + "/" + machineID + "/lease":
+					if tc.failRenewal && starts > 0 {
+						require.Equal(t, []string{"lease"}, r.Header[flaps.NonceHeader])
+						if !failedRenewal {
+							failedRenewal = true
+							status = http.StatusServiceUnavailable
+							break
+						}
+						select {
+						case renewed <- struct{}{}:
+						default:
+						}
+					}
 					body = fmt.Sprintf(`{"status":"success","data":{"nonce":"lease","version":%q,"expires_at":%d}}`, version, time.Now().Add(2*time.Minute).Unix())
+				case "DELETE " + machines + "/" + machineID + "/lease":
+					releases++
 				case "POST " + machines + "/" + machineID + "/start":
 					starts++
-					started = true
 					body = `{"status":"success","previous_state":"stopped"}`
-					if tc.startError != "" {
+					if tc.startError != "" && (tc.startRefusals == 0 || starts <= tc.startRefusals) {
+						// A timeout can hide an accepted Start. Explicit refusals do not.
+						started = tc.startRefusals == 0
+						if started {
+							guestStarts++
+						} else if tc.wantNoGuest {
+							created.State = "failed"
+							created.Events = append([]*fly.MachineEvent{
+								{ID: "failed", Type: "launch", Status: "failed"},
+								{ID: "start", Type: "start", Status: "starting"},
+							}, created.Events...)
+						}
 						status = tc.startStatus
 						if status == 0 {
 							status = http.StatusRequestTimeout
 						}
 						body = fmt.Sprintf(`{"error":%q}`, tc.startError)
+					} else {
+						started = true
+						guestStarts++
 					}
 				case "GET " + machines + "/" + machineID + "/wait":
+					if tc.failWait && r.URL.Query().Get("state") == fly.MachineStateDestroyed {
+						status = http.StatusServiceUnavailable
+					}
 				case "GET " + machines + "/" + machineID:
 					if r.URL.Query().Get("version") != "" {
 						exitRead++
@@ -131,6 +184,12 @@ func TestRunReleaseCommandStartTimeout(t *testing.T) {
 				releaseId:             "fixture-release", waitTimeout: 2 * time.Second, releaseCmdTimeout: 2 * time.Second,
 			}
 
+			if tc.failWait {
+				md.releaseCmdTimeout = 100 * time.Millisecond
+			}
+			if tc.failRenewal {
+				md.leaseTimeout = 10 * time.Minute
+			}
 			err = md.runReleaseCommand(ctx, "release")
 			mu.Lock()
 			defer mu.Unlock()
@@ -139,8 +198,20 @@ func TestRunReleaseCommandStartTimeout(t *testing.T) {
 			} else {
 				require.ErrorContains(t, err, tc.wantErr)
 			}
-			require.Equal(t, 1, starts)
+			wantStarts := tc.wantStarts
+			if wantStarts == 0 {
+				wantStarts = 1
+			}
+			require.Equal(t, wantStarts, starts)
+			wantGuestStarts := 1
+			if tc.wantNoGuest {
+				wantGuestStarts = 0
+			}
+			require.Equal(t, wantGuestStarts, guestStarts)
 			require.Equal(t, tc.wantExitRead, exitRead)
+			if tc.keepLease {
+				require.Zero(t, releases)
+			}
 		})
 	}
 }

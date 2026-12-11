@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"slices"
@@ -36,11 +35,12 @@ name derived from the command, and gets a random suffix if that name is
 taken. This creates billable resources; remove them with
 ` + "`fly mcp destroy`" + `.
 
+By default, launch sets a random bearer token on the app before deploying it.
 With a client flag (such as ` + "`--claude`" + `) or ` + "`--config`" + ` (an absolute path),
-the server is also added to that client's config with ` + "`fly mcp add`" + `, which
-by default sets up bearer-token authentication. Without one (and without
-` + "`--inspector`" + `, which also runs ` + "`fly mcp add`" + `), no client is configured
-and no token is generated.
+the server and token are also written to that client's config. Without one,
+the generated token is not retained locally; use ` + "`fly mcp add`" + ` later to rotate it
+and configure a client. Pass ` + "`--bearer-token=false`" + ` to explicitly deploy without
+authentication.
 `
 		usage = "launch command"
 	)
@@ -85,7 +85,7 @@ and no token is generated.
 		},
 		flag.String{
 			Name:        "auto-stop",
-			Description: "Automatically suspend the app after a period of inactivity. Valid values are 'off', 'stop', and 'suspend'",
+			Description: "What to do with the app's Machines after a period of inactivity: 'off', 'stop', or 'suspend'",
 			Default:     "suspend",
 		},
 		flag.StringArray{
@@ -102,12 +102,12 @@ and no token is generated.
 		},
 		flag.StringArray{
 			Name:        "file-secret",
-			Description: "Set of secrets in the form of /path/inside/machine=SECRET pairs where SECRET is the name of the secret. Can be specified multiple times.",
+			Description: "Set of secrets in the form of /path/inside/machine=SECRET pairs where SECRET is the name of an app secret containing base64-encoded file contents. Can be specified multiple times.",
 		},
 		flag.String{
 			Name:        "region",
 			Shorthand:   "r",
-			Description: "The target region. By default, the new volume will be created in the source volume's region.",
+			Description: "The region to deploy the MCP server to (see 'fly platform regions')",
 		},
 		flag.String{
 			Name:        "org",
@@ -373,6 +373,15 @@ func runLaunch(ctx context.Context) error {
 		args = append(args, "--config", tmpConfig)
 	}
 
+	authEnabled := flag.GetBool(ctx, "bearer-token") || flag.GetString(ctx, "user") != ""
+	if len(args) == 0 && authEnabled {
+		log.Debug("Using a temporary MCP client configuration to set up authentication")
+		args = append(args, "--config", tmpConfig)
+	}
+	if !authEnabled {
+		log.Warn("Launching MCP server without authentication")
+	}
+
 	if len(args) == 0 {
 		log.Debug("No MCP client configuration flags provided")
 	} else {
@@ -453,23 +462,8 @@ func runLaunch(ctx context.Context) error {
 			return fmt.Errorf("failed to extract config: %w", err)
 		}
 
-		args := []string{"@modelcontextprotocol/inspector@latest"}
-		args = append(args, server["command"].(string))
-
-		// Convert []interface{} to []string
-		rawArgs, _ := server["args"].([]any)
-		for _, v := range rawArgs {
-			if s, ok := v.(string); ok {
-				args = append(args, s)
-			}
-		}
-
-		inspectorCmd := exec.Command("npx", args...)
-		inspectorCmd.Env = os.Environ()
-		inspectorCmd.Stdout = os.Stdout
-		inspectorCmd.Stderr = os.Stderr
-		inspectorCmd.Stdin = os.Stdin
-		if err := inspectorCmd.Run(); err != nil {
+		proxyInfo := mcpProxyInfoFromEntry(server)
+		if err := runProxyOrInspect(ctx, proxyInfo, true); err != nil {
 			return fmt.Errorf("failed to run MCP inspector: %w", err)
 		}
 		log.Debug("MCP inspector launched")

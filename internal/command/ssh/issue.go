@@ -63,7 +63,7 @@ flyctl generated.`
 		flag.Int{
 			Name:        "hours",
 			Default:     24,
-			Description: "Expiration, in hours (<72)",
+			Description: "Expiration, in hours (1-72)",
 		},
 
 		flag.Bool{

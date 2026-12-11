@@ -48,8 +48,8 @@ For pricing, see https://docs.fly.io/about/pricing`
 		flag.ProcessGroup("The process group to scale"),
 		flag.Int{Name: "max-per-region", Description: "Max number of VMs per region", Default: -1},
 		flag.String{Name: "region", Shorthand: "r", Description: "Comma separated list of regions to act on. Defaults to all regions where the group has machines", CompletionFn: completion.CompleteRegions},
-		flag.Bool{Name: "with-new-volumes", Description: "New machines each get a new volumes even if there are unattached volumes available"},
-		flag.String{Name: "from-snapshot", Description: "New volumes are restored from snapshot, use 'last' for most recent snapshot. The default is an empty volume"},
+		flag.Bool{Name: "with-new-volumes", Description: "New machines each get a new volume even if there are unattached volumes available"},
+		flag.String{Name: "from-snapshot", Description: "Restore new volumes from a snapshot ID (e.g. vs_..., see 'fly volumes snapshots list'). The default is an empty volume"},
 		flag.VMSizeFlags,
 		flag.Env(),
 	)
@@ -70,11 +70,13 @@ func runScaleCount(ctx context.Context) error {
 
 	groups, err := parseGroupCounts(args, groupName)
 	if err != nil {
-		return err
+		return tracing.WithWorkflowErrorCode(err, tracing.WorkflowErrorScaleInputInvalid)
 	}
 
 	requested := slices.Sorted(maps.Keys(groups))
-	appConfig, err := appconfig.FromRemoteAppForGroups(ctx, appName, requested)
+	appConfig, err := tracing.WorkflowStepWithCode(ctx, "load_configuration", tracing.WorkflowErrorScaleConfiguration, func(ctx context.Context) (*appconfig.Config, error) {
+		return appconfig.FromRemoteAppForGroups(ctx, appName, requested)
+	})
 	if err != nil {
 		return err
 	}
@@ -94,7 +96,7 @@ func runScaleCount(ctx context.Context) error {
 
 	maxPerRegion := flag.GetInt(ctx, "max-per-region")
 
-	return tracing.WorkflowPhase(ctx, "apply_scale", func(ctx context.Context) error {
+	return tracing.WorkflowPhaseWithCode(ctx, "apply_scale", tracing.WorkflowErrorScaleApply, func(ctx context.Context) error {
 		return runMachinesScaleCount(ctx, appName, appConfig, groups, maxPerRegion)
 	})
 }

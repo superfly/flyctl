@@ -3,6 +3,7 @@ package deploy
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -194,6 +195,117 @@ func TestDeploy(t *testing.T) {
 		}
 		assert.True(t, destroyed, "the non-ok blue machine must be destroyed via the flaps API")
 	})
+}
+
+func TestDeployResumesPreviousCleanup(t *testing.T) {
+	const tag = fly.MachineConfigMetadataKeyFlyctlBGTag
+	for _, tc := range []struct {
+		name                    string
+		images, tags            []string
+		failDestroy, failLaunch bool
+		cordonedSurvivor        bool
+		unreachableSurvivor     bool
+		skipLeases              bool
+		wantErr                 error
+		destroys                []string
+		launches                int
+	}{
+		{name: "marked old image", images: []string{"old", "new"}, tags: []string{safeToDestroyValue, "123"}, destroys: []string{"1", "2"}, launches: 1},
+		{name: "untagged mixed images", images: []string{"old", "new"}, tags: []string{"", ""}, wantErr: ErrMultipleImageVersions},
+		{name: "numeric tags", images: []string{"old", "new"}, tags: []string{"122", "123"}, wantErr: ErrMultipleImageVersions},
+		{name: "partially marked old image", images: []string{"old", "old", "new"}, tags: []string{safeToDestroyValue, "", "123"}, wantErr: ErrMultipleImageVersions},
+		{name: "two marked images", images: []string{"old-a", "old-b", "new"}, tags: []string{safeToDestroyValue, safeToDestroyValue, "123"}, wantErr: ErrMultipleImageVersions},
+		{name: "sole marked cohort", images: []string{"old"}, tags: []string{safeToDestroyValue}, failLaunch: true, wantErr: ErrCreateGreenMachine},
+		{name: "only survivor cordoned", images: []string{"old", "new"}, tags: []string{safeToDestroyValue, "123"}, cordonedSurvivor: true, wantErr: ErrMultipleImageVersions},
+		{name: "survivor unreachable", images: []string{"old", "new"}, tags: []string{safeToDestroyValue, "123"}, unreachableSurvivor: true, failLaunch: true, wantErr: ErrCreateGreenMachine},
+		{name: "without leases", images: []string{"old", "new"}, tags: []string{safeToDestroyValue, "123"}, skipLeases: true, wantErr: ErrMultipleImageVersions},
+		{name: "cleanup fails", images: []string{"old", "new"}, tags: []string{safeToDestroyValue, "123"}, failDestroy: true, wantErr: ErrResumeCleanup, destroys: []string{"1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &mockFlapsClient{breakDestroy: tc.failDestroy, breakLaunch: tc.failLaunch}
+			bg := newBlueGreenStrategy(client, len(tc.images))
+			ctx := flapsutil.NewContextWithClient(context.Background(), client)
+			for i, entry := range bg.blueMachines {
+				m := entry.leasableMachine.Machine()
+				m.ImageRef.Tag = tc.images[i]
+				m.Cordoned = tc.cordonedSurvivor && i == 1
+				if tc.unreachableSurvivor && i == 1 {
+					m.HostStatus = fly.HostStatusUnreachable
+				}
+				m.Config = &fly.MachineConfig{Metadata: map[string]string{tag: tc.tags[i]}}
+				entry.launchInput.ID = m.ID
+				if !tc.skipLeases {
+					require.NoError(t, entry.leasableMachine.AcquireLease(ctx, time.Minute))
+				}
+			}
+			client.GetFunc = func(_ context.Context, _, id string) (*fly.Machine, error) {
+				for _, entry := range bg.blueMachines {
+					if entry.leasableMachine.Machine().ID == id {
+						return entry.leasableMachine.Machine(), nil
+					}
+				}
+
+				return &fly.Machine{ID: id, Checks: []*fly.MachineCheckStatus{{Name: "check1", Status: fly.Passing}}}, nil
+			}
+			err := bg.Deploy(ctx)
+			require.ErrorIs(t, err, tc.wantErr)
+			var destroyed []string
+			for _, call := range client.destroyCalls {
+				destroyed = append(destroyed, call.input.ID)
+			}
+			require.Equal(t, tc.destroys, destroyed)
+			require.Len(t, client.launchInputs, tc.launches)
+			if tc.name == "marked old image" {
+				require.Equal(t, []string{"destroy:1", "launch:2", "destroy:2"}, client.operationLog)
+			}
+		})
+	}
+}
+
+func TestResumePreviousCleanupSkipsGetsWithoutListedCandidate(t *testing.T) {
+	client := &mockFlapsClient{}
+	bg := newBlueGreenStrategy(client, 20)
+	gets := 0
+	client.GetFunc = func(context.Context, string, string) (*fly.Machine, error) {
+		gets++
+
+		return nil, errors.New("unexpected Get")
+	}
+
+	require.NoError(t, bg.resumePreviousCleanup(context.Background()))
+	require.Zero(t, gets)
+}
+
+func TestDeployDoesNotResumeCleanupFromStaleMetadata(t *testing.T) {
+	client := &mockFlapsClient{}
+	bg := newBlueGreenStrategy(client, 2)
+	ctx := flapsutil.NewContextWithClient(context.Background(), client)
+	for i, entry := range bg.blueMachines {
+		m := entry.leasableMachine.Machine()
+		m.ImageRef.Tag = []string{"old", "new"}[i]
+		m.Config = &fly.MachineConfig{Metadata: map[string]string{}}
+		entry.launchInput.ID = m.ID
+		require.NoError(t, entry.leasableMachine.AcquireLease(ctx, time.Minute))
+	}
+	bg.blueMachines[0].leasableMachine.Machine().Config.Metadata[fly.MachineConfigMetadataKeyFlyctlBGTag] = safeToDestroyValue
+	client.GetFunc = func(_ context.Context, _, id string) (*fly.Machine, error) {
+		for _, entry := range bg.blueMachines {
+			if entry.leasableMachine.Machine().ID == id {
+				current := *entry.leasableMachine.Machine()
+				current.Config = machine.CloneConfig(current.Config)
+				delete(current.Config.Metadata, fly.MachineConfigMetadataKeyFlyctlBGTag)
+				return &current, nil
+			}
+		}
+
+		return nil, errors.New("machine not found")
+	}
+
+	err := bg.Deploy(ctx)
+
+	require.ErrorIs(t, err, ErrMultipleImageVersions)
+	require.Empty(t, client.destroyCalls)
+	require.Empty(t, client.launchInputs)
 }
 
 func TestMarkGreenMachinesAsReadyForTrafficRetries(t *testing.T) {

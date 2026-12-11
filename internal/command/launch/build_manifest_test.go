@@ -15,6 +15,7 @@ import (
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
+	"github.com/superfly/flyctl/internal/command/launch/plan"
 	"github.com/superfly/flyctl/internal/flag/flagctx"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/mock"
@@ -145,7 +146,7 @@ func (e *manifestEnv) launchContext(t *testing.T, dir string, args ...string) (c
 		CreateAppFunc: func(_ context.Context, req flaps.CreateAppRequest) (*flaps.App, error) {
 			e.created = append(e.created, req)
 
-			return &flaps.App{Name: req.Name, Organization: flaps.AppOrganizationInfo{Slug: req.Org}}, nil
+			return &flaps.App{Name: req.Name, Organization: flaps.AppOrganizationInfo{Slug: e.org.RawSlug}}, nil
 		},
 		WaitForAppFunc: func(context.Context, string) error { return nil },
 		GetRegionsFunc: func(context.Context) (*flaps.RegionData, error) {
@@ -664,7 +665,7 @@ func TestBuildManifestNothingToBuild(t *testing.T) {
 // source, which has to still be the same kind of app.
 func TestManifestRoundTrip(t *testing.T) {
 	env := newManifestEnv()
-	res, err := env.buildManifestFrom(t, "my-app", djangoApp)
+	res, err := env.buildManifestFrom(t, "my-app", djangoApp, "--internal-port", "8080")
 	require.NoError(t, err)
 
 	var buf bytes.Buffer
@@ -695,6 +696,25 @@ func TestManifestRoundTrip(t *testing.T) {
 		assert.Equal(t, "Django", state.sourceInfo.Family)
 		assert.Equal(t, res.dir, state.workingDir)
 		assert.Equal(t, filepath.Join(res.dir, "fly.toml"), state.configPath)
+	})
+
+	t.Run("saved port survives generate rescan", func(t *testing.T) {
+		ctx := context.WithValue(newCtx(t, res.dir), plan.PlanStepKey, "generate")
+		state, err := stateFromManifest(ctx, loaded, nil, &recoverableErrorBuilder{})
+		require.NoError(t, err)
+
+		assert.Equal(t, 8080, state.sourceInfo.Port)
+		assert.Equal(t, "8080", state.sourceInfo.Env["PORT"])
+		var dockerfile string
+		for _, file := range state.sourceInfo.Files {
+			if file.Path == "Dockerfile" {
+				dockerfile = string(file.Contents)
+				break
+			}
+		}
+		require.NotEmpty(t, dockerfile)
+		assert.Contains(t, dockerfile, "EXPOSE 8080")
+		assert.Contains(t, dockerfile, "0.0.0.0:8080")
 	})
 
 	t.Run("source changed to another kind of app", func(t *testing.T) {

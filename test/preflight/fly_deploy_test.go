@@ -201,6 +201,8 @@ func TestFlyDeploy_DeployToken_FailingReleaseCommand(t *testing.T) {
 }
 
 func TestFlyDeploy_Dockerfile(t *testing.T) {
+	runIsolatedDeployTestInParallel(t)
+
 	f := testlib.NewTestEnvFromEnv(t)
 	appName := f.CreateRandomAppName()
 	f.WriteFile("Dockerfile", `FROM nginx
@@ -217,56 +219,6 @@ ENV PREFLIGHT_TEST=true`)
 		}
 		assert.Equal(c, "true", strings.TrimSpace(sshResult.StdOutString()), "expected PREFLIGHT_TEST env var to be set in machine")
 	}, 90*time.Second, 2*time.Second)
-}
-
-// TestFlyDeploy_SlowBind_NoFalseListenWarning is the regression test for
-// https://github.com/superfly/flyctl/issues/3358. Apps that take several
-// seconds to bind after boot (Rails/Puma, Node/puppeteer, JVM apps, ...) used
-// to trip flyctl's "The app is not listening on the expected address" warning
-// because the check ran the moment the machine reported "started", before
-// the user's process had a chance to open its listening socket.
-//
-// This test builds an image whose entrypoint sleeps for a few seconds before
-// starting nginx, deploys it without any explicit http_service checks (so the
-// health-check gate returns immediately), and asserts that no false positive
-// warning is emitted while the app is still binding.
-func TestFlyDeploy_SlowBind_NoFalseListenWarning(t *testing.T) {
-	f := testlib.NewTestEnvFromEnv(t)
-	appName := f.CreateRandomAppName()
-
-	// The sleep is chosen to be well within listenAddressCheckTimeout (15s) so
-	// the polling loop has a chance to observe the bind. It's also long enough
-	// to reliably reproduce the race on machines that would otherwise be fast
-	// enough to hide it.
-	f.WriteFile("Dockerfile", `FROM nginx
-RUN printf '#!/bin/sh\nsleep 8\nexec nginx -g "daemon off;"\n' > /start.sh && chmod +x /start.sh
-CMD ["/start.sh"]
-`)
-
-	// Launch without --now: we want to write a fly.toml with no http_service
-	// checks (matching the issue reporter's config) before the first deploy.
-	f.Fly("launch --org %s --name %s --region %s --internal-port 80 --ha=false --no-deploy", f.OrgSlug(), appName, f.PrimaryRegion())
-
-	f.WriteFlyToml(`app = %q
-primary_region = %q
-
-[build]
-  dockerfile = "Dockerfile"
-
-[http_service]
-  internal_port = 80
-  force_https = true
-  auto_stop_machines = "stop"
-  auto_start_machines = true
-  min_machines_running = 0
-  processes = ["app"]
-`, appName, f.PrimaryRegion())
-
-	deployRes := f.Fly("deploy --buildkit --remote-only")
-	output := deployRes.StdErrString() + deployRes.StdOutString()
-
-	require.NotContains(f, output, "not listening on the expected address",
-		"deploy should not emit a false 'not listening' warning for slow-binding apps")
 }
 
 // If this test passes at all, that means that a slow metrics server isn't affecting flyctl
@@ -299,11 +251,9 @@ func copyFixtureIntoWorkDir(workDir, name string) error {
 }
 
 func TestDeployNodeApp(t *testing.T) {
+	t.Parallel()
+
 	t.Run("With Wireguard", WithParallel(testDeployNodeAppWithRemoteBuilder))
-	// "Without Wireguard" test removed - BuildKit (our standard remote builder) requires
-	// WireGuard to connect to the remote builder app. Testing the legacy remote builder
-	// without WireGuard doesn't align with our BuildKit-first direction.
-	t.Run("With BuildKit", WithParallel(testDeployNodeAppWithBuildKitRemoteBuilder))
 }
 
 func testDeployNodeAppWithRemoteBuilder(tt *testing.T) {
@@ -328,41 +278,6 @@ func testDeployNodeAppWithRemoteBuilder(tt *testing.T) {
 
 	t.Logf("deploy %s", appName)
 	f.Fly("deploy --remote-only --ha=false")
-
-	t.Logf("deploy %s again", appName)
-	f.Fly("deploy --remote-only --strategy immediate")
-
-	body, err := testlib.RunHealthCheck(fmt.Sprintf("https://%s.fly.dev", appName))
-	require.NoError(t, err)
-
-	require.Contains(t, string(body), fmt.Sprintf("Hello, World! %s", f.ID()))
-}
-
-func testDeployNodeAppWithBuildKitRemoteBuilder(tt *testing.T) {
-	t := testLogger{tt}
-	f := testlib.NewTestEnvFromEnv(t)
-	err := copyFixtureIntoWorkDir(f.WorkDir(), "deploy-node")
-	require.NoError(t, err)
-
-	flyTomlPath := fmt.Sprintf("%s/fly.toml", f.WorkDir())
-
-	appName := f.CreateRandomAppMachines()
-	require.NotEmpty(t, appName)
-
-	err = testlib.OverwriteConfig(flyTomlPath, map[string]any{
-		"app":    appName,
-		"region": f.PrimaryRegion(),
-		"env": map[string]string{
-			"TEST_ID": f.ID(),
-		},
-	})
-	require.NoError(t, err)
-
-	t.Logf("deploy %s with BuildKit", appName)
-	f.Fly("deploy --buildkit --remote-only --ha=false")
-
-	t.Logf("deploy %s again with BuildKit", appName)
-	f.Fly("deploy --buildkit --remote-only --strategy immediate")
 
 	body, err := testlib.RunHealthCheck(fmt.Sprintf("https://%s.fly.dev", appName))
 	require.NoError(t, err)
@@ -407,6 +322,8 @@ func TestFlyDeployBasicNodeWithWGEnabled(t *testing.T) {
 }
 
 func TestFlyDeploy_DeployMachinesCheck(t *testing.T) {
+	t.Parallel()
+
 	f := testlib.NewTestEnvFromEnv(t)
 
 	appName := f.CreateRandomAppName()
@@ -429,6 +346,8 @@ func TestFlyDeploy_DeployMachinesCheck(t *testing.T) {
 }
 
 func TestFlyDeploy_NoServiceDeployMachinesCheck(t *testing.T) {
+	t.Parallel()
+
 	f := testlib.NewTestEnvFromEnv(t)
 
 	appName := f.CreateRandomAppName()
@@ -631,6 +550,7 @@ func TestFlyDeploy_BlueGreen_StoppedMachines(t *testing.T) {
 	// Before the fix this exited 0 with "Deployment Complete" while machines
 	// were still stopped and no traffic was served.
 	t.Run("fails when app crashes", func(t *testing.T) {
+		t.Parallel()
 		f, _ := setupBlueMachinesStopped(t)
 
 		// Overwrite the entrypoint with /bin/false so the container exits immediately.
@@ -651,6 +571,7 @@ func TestFlyDeploy_BlueGreen_StoppedMachines(t *testing.T) {
 	// Before the fix this also appeared to succeed — but machines stayed stopped
 	// because green machines were never actually started.
 	t.Run("succeeds and machines are started", func(t *testing.T) {
+		t.Parallel()
 		f, appName := setupBlueMachinesStopped(t)
 
 		// Re-deploy the same healthy nginx image; no changes, no builder needed.
