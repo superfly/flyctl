@@ -20,11 +20,11 @@ func TestScripts(t *testing.T) {
 
 	got, err := PsqlOptions{Commands: []string{"select 1", ""}}.scripts(nil)
 	require.NoError(t, err)
-	require.Equal(t, []string{"select 1", ""}, got)
+	require.Equal(t, []script{{{sql: "select 1"}}, {{sql: ""}}}, got)
 
 	got, err = PsqlOptions{Files: []string{file, "-"}}.scripts(strings.NewReader("select 2;"))
 	require.NoError(t, err)
-	require.Equal(t, []string{"insert into notes values (1);\n", "select 2;"}, got)
+	require.Equal(t, []script{{{sql: "insert into notes values (1);\n"}}, {{sql: "select 2;"}}}, got)
 
 	_, err = PsqlOptions{Files: []string{filepath.Join(t.TempDir(), "missing.sql")}}.scripts(nil)
 	require.ErrorContains(t, err, "failed to read SQL file")
