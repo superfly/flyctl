@@ -120,6 +120,7 @@ func TestLegacyDeploymentCommandsRemainCallable(t *testing.T) {
 
 func TestMCPHelpOmitsLegacyDeploymentCommands(t *testing.T) {
 	cmd := New()
+	require.NotContains(t, cmd.Short, "deploy")
 	var out bytes.Buffer
 	cmd.SetOut(&out)
 	cmd.SetErr(&out)

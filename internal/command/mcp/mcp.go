@@ -13,7 +13,7 @@ import (
 
 func New() *cobra.Command {
 	const (
-		short = `Run, deploy and connect Model Context Protocol (MCP) servers`
+		short = `Run and connect Model Context Protocol (MCP) servers`
 
 		long = `Experimental commands for Model Context Protocol (MCP) servers, which AI
 clients such as Claude, Cursor and VS Code use to call tools.
