@@ -118,6 +118,56 @@ func TestServerConfigPreservesExplicitPolicy(t *testing.T) {
 	}
 }
 
+func TestServerConfigPreservesExistingPolicyByDefault(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mcp.json")
+	writeServers(t, path, "mcpServers", map[string][]string{
+		"flyctl": {"mcp", "server"},
+	})
+	before, err := os.ReadFile(path)
+	require.NoError(t, err)
+	ctx := testCommand(t, newServer(), "--config", path)
+
+	require.NoError(t, runServer(ctx))
+	after, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, before, after)
+}
+
+func TestServerConfigExplicitPolicyReplacesExistingPolicy(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{name: "read-only", args: []string{"--read-only"}, want: []string{"mcp", "server", "--read-only"}},
+		{name: "allow-write", args: []string{"--allow-write"}, want: []string{"mcp", "server", "--allow-write"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "mcp.json")
+			writeServers(t, path, "mcpServers", map[string][]string{
+				"flyctl": {"mcp", "server"},
+			})
+			args := append(append([]string{}, test.args...), "--config", path)
+			ctx := testCommand(t, newServer(), args...)
+
+			require.NoError(t, runServer(ctx))
+			assert.Equal(t, test.want, entryArgs(t, path, "flyctl"))
+		})
+	}
+}
+
+func TestServerConfigDefaultAddsNamedEntry(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mcp.json")
+	writeServers(t, path, "mcpServers", map[string][]string{
+		"other": {"mcp", "server"},
+	})
+	ctx := testCommand(t, newServer(), "--server", "local-fly", "--config", path)
+
+	require.NoError(t, runServer(ctx))
+	assert.Equal(t, []string{"mcp", "server", "--read-only"}, entryArgs(t, path, "local-fly"))
+	assert.Equal(t, []string{"mcp", "server"}, entryArgs(t, path, "other"))
+}
+
 func TestServerConfigRejectsHTTPPolicyThatCannotBeStored(t *testing.T) {
 	for _, transport := range []string{"--stream", "--sse"} {
 		t.Run(transport, func(t *testing.T) {
