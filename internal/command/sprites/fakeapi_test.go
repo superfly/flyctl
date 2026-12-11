@@ -46,6 +46,11 @@ type spritesAPI struct {
 	failFSWriteBody   string
 	fsWriteAttempts   int
 
+	// startDelay holds up the first filesystem write or exec connection, as
+	// for a sprite that has to start.
+	startDelay time.Duration
+	start      sync.Once
+
 	// tcp handles a proxied TCP connection to a port in the sprite. The
 	// default echoes.
 	tcp func(port int, conn io.ReadWriter)
@@ -241,6 +246,10 @@ func (a *spritesAPI) serveCollection(w http.ResponseWriter, r *http.Request) {
 
 func (a *spritesAPI) serveSprite(w http.ResponseWriter, r *http.Request, name string, sp *fakeSprite, parts []string) {
 	route := strings.Join(parts, "/")
+
+	if parts := strings.Join(parts, "/"); parts == "exec" || parts == "fs/write" {
+		a.start.Do(func() { time.Sleep(a.startDelay) })
+	}
 
 	switch {
 	case route == "" && r.Method == http.MethodGet:

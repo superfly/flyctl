@@ -256,6 +256,11 @@ func runExec(ctx context.Context, s *session) error {
 		return err
 	}
 
+	// An upload may be what starts the sprite, so the wait counts from
+	// before it.
+	connected := noticeSlowStart(io, sprite.Name())
+	defer connected()
+
 	if err := uploadFiles(ctx, io, sprite, dir, files); err != nil {
 		return err
 	}
@@ -292,8 +297,14 @@ func runExec(ctx context.Context, s *session) error {
 	}
 
 	if post {
+		// The request lasts as long as the command, so the sprite's start
+		// can't be told apart from the command's own run.
+		connected()
+
 		return runExecHTTP(ctx, s, sprite.Name(), opts)
 	}
+
+	opts.connected = connected
 
 	return runRemote(ctx, sprite, opts)
 }
@@ -455,6 +466,10 @@ type remoteOptions struct {
 
 	// timeout, when set, stops the command once it has run this long.
 	timeout time.Duration
+
+	// connected, when set, is called once the command has started, before the
+	// terminal is made raw.
+	connected func()
 }
 
 // runRemote runs a command in a sprite, wiring it to the local terminal, and
@@ -728,6 +743,10 @@ func runRemote(ctx context.Context, sprite *sprites.Sprite, opts remoteOptions) 
 			return &flyerr.ExitCodeError{Code: interruptedExitCode}
 		case <-time.After(delay):
 		}
+	}
+
+	if opts.connected != nil {
+		opts.connected()
 	}
 
 	// The connection in use, which changes when the session is reattached.
