@@ -58,6 +58,31 @@ func TestReleaseForAutomaticUpgradeAllowsUnavailableRefresh(t *testing.T) {
 	assert.Nil(t, got)
 }
 
+func TestReleaseForAutomaticUpgradeBoundsRefresh(t *testing.T) {
+	c := cache.New()
+	got, err := releaseForAutomaticUpgrade(t.Context(), c, false, func(ctx context.Context, _ string) (*update.Release, error) {
+		deadline, ok := ctx.Deadline()
+		require.True(t, ok)
+		assert.WithinDuration(t, time.Now().Add(automaticUpgradeLookupTimeout), deadline, time.Second)
+
+		return nil, errors.New("network unavailable")
+	})
+	require.NoError(t, err)
+	assert.Nil(t, got)
+}
+
+func TestReleaseForAutomaticUpgradePreservesCancellation(t *testing.T) {
+	c := cache.New()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	got, err := releaseForAutomaticUpgrade(ctx, c, false, func(ctx context.Context, _ string) (*update.Release, error) {
+		return nil, ctx.Err()
+	})
+	assert.Nil(t, got)
+	assert.ErrorIs(t, err, context.Canceled)
+}
+
 func TestReleaseForAutomaticUpgradeRequiresRefreshForInvalidRelease(t *testing.T) {
 	c := cache.New()
 	got, err := releaseForAutomaticUpgrade(t.Context(), c, true, func(context.Context, string) (*update.Release, error) {

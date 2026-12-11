@@ -148,6 +148,9 @@ func LatestRelease(ctx context.Context, channel string) (*Release, error) {
 			terminal.Debugf("error closing response body: %s", err)
 		}
 	}()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("release service returned %s", resp.Status)
+	}
 
 	var release Release
 	if err := json.NewDecoder(resp.Body).Decode(&release); err != nil {
@@ -174,6 +177,9 @@ func latestHomebrewRelease(ctx context.Context, channel string) (*Release, error
 			terminal.Debugf("error closing response body: %s", err)
 		}
 	}()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("Homebrew release service returned %s", resp.Status)
+	}
 
 	var brewResp struct {
 		Versions struct {

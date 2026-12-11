@@ -52,6 +52,8 @@ const (
 	// TokenTimeout defines how long a login session is valid before requiring re-authentication
 	TokenTimeout = 30 * 24 * time.Hour // 30 days
 
+	automaticUpgradeLookupTimeout = 5 * time.Second
+
 	spritesCreateWorkflow = "cmd.sprites.create"
 )
 
@@ -490,7 +492,13 @@ func promptAndAutoUpdate(ctx context.Context) (context.Context, error) {
 }
 
 func releaseForAutomaticUpgrade(ctx context.Context, c cache.Cache, updateRequired bool, lookup func(context.Context, string) (*update.Release, error)) (*update.Release, error) {
-	release, err := lookup(ctx, c.Channel())
+	lookupCtx, cancel := context.WithTimeout(ctx, automaticUpgradeLookupTimeout)
+	defer cancel()
+
+	release, err := lookup(lookupCtx, c.Channel())
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
 	if err != nil {
 		if updateRequired {
 			return nil, err
