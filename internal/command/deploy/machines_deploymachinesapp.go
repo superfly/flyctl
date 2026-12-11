@@ -1182,6 +1182,7 @@ func (md *machineDeployment) updateMachineByReplace(ctx context.Context, e *mach
 			return err
 		}
 		e.leasableMachine = machine.NewLeasableMachine(md.flapsClient, md.io, md.app.Name, replacement, false)
+
 		return nil
 	}
 

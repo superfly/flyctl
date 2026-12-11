@@ -370,6 +370,7 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 					if tc.fault == "launch" {
 						return nil, timeout
 					}
+
 					return replacement, nil
 				},
 				ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
@@ -383,6 +384,7 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 						copy.LeaseNonce = ""
 						live = append(live, &copy)
 					}
+
 					return live, nil
 				},
 				AcquireLeaseFunc: func(_ context.Context, _, id string, _ *int) (*fly.MachineLease, error) {
@@ -396,6 +398,7 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 					if leaseRecoveries == 1 {
 						return nil, &flaps.FlapsError{ResponseStatusCode: 409, OriginalError: fmt.Errorf("lease currently held by launch")}
 					}
+
 					return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: "recovery-lease"}}, nil
 				},
 				ReleaseLeaseFunc: func(_ context.Context, _, id, nonce string) error {
@@ -423,6 +426,7 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 					if tc.fault == "destroy" {
 						return timeout
 					}
+
 					return nil
 				},
 				UpdateFunc: func(_ context.Context, _ string, input fly.LaunchMachineInput, nonce string) (*fly.Machine, error) {
@@ -433,6 +437,7 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 					require.Equal(t, "hourly", input.Config.Schedule)
 					require.NotEmpty(t, nonce)
 					replacement.Config = input.Config
+
 					return replacement, nil
 				},
 				StartFunc: func(_ context.Context, _, id, nonce string) (*fly.MachineStartResponse, error) {
@@ -442,6 +447,7 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 					require.True(t, originalDeleted)
 					require.True(t, replacement.Cordoned)
 					replacement.State = "started"
+
 					return &fly.MachineStartResponse{}, nil
 				},
 				UncordonFunc: func(_ context.Context, _, id, nonce string) error {
@@ -454,6 +460,7 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 						return timeout
 					}
 					replacement.Cordoned = false
+
 					return nil
 				},
 			}

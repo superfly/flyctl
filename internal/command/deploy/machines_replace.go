@@ -46,6 +46,7 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 			} else {
 				stage.launchErr = err
 			}
+
 			return nil, err
 		}
 		snapshot := *created
@@ -95,7 +96,7 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 		// insufficient to activate the replacement.
 		var apiErr *flaps.FlapsError
 		if err := md.destroyMachine(ctx, originalID, nonce); err != nil &&
-			!(errors.As(err, &apiErr) && apiErr.ResponseStatusCode == http.StatusNotFound) {
+			(!errors.As(err, &apiErr) || apiErr.ResponseStatusCode != http.StatusNotFound) {
 			return nil, fmt.Errorf("destroying original Machine %s before activating replacement %s: %w", originalID, replacement.ID, err)
 		}
 		stage.destroyed = true
@@ -133,5 +134,6 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 	accepted.LeaseNonce = ""
 	accepted.Cordoned = false
 	md.stagedReplacements.Delete(originalID)
+
 	return &accepted, nil
 }
