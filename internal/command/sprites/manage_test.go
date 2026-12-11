@@ -29,7 +29,7 @@ func TestCommandTree(t *testing.T) {
 		"logs", "services",
 		"fork",
 		"automations", "grants",
-		"usage", "labels", "limit", "ssh-keys",
+		"usage", "labels", "spend-limit", "ssh-keys",
 	}
 
 	var got []string

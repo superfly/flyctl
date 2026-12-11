@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"regexp"
 	"strconv"
 	"strings"
 
@@ -18,42 +17,41 @@ import (
 	"github.com/superfly/flyctl/iostreams"
 )
 
-func newLimit() *cobra.Command {
+func newSpendLimit() *cobra.Command {
 	const (
-		short = "Show a sprite's monthly spend limit"
+		short = "Show a Sprite's monthly spend limit"
 
-		long = `Show a sprite's monthly spend limit and this month's estimated spend. When the
-spend reaches the limit, the sprite stops, and requests to its URL, exec,
-console, start and fork are refused until the limit is raised above the spend
-or removed, or the UTC month ends. Amounts are at the public list price,
-before credits. Sprites 2 only.
+		long = `Show a Sprite's monthly spend limit and this month's estimated usage before
+credits. When the usage reaches the limit, the Sprite stops, and requests to
+its URL, exec, console, start and fork are refused until the limit is raised
+above the usage or removed, or the UTC month ends. Amounts are at the public
+list price. Sprites 2 only.
 `
 	)
 
-	cmd := newCommand("limit [flags] [sprite-name]", short, long, runLimit)
+	cmd := newCommand("spend-limit [flags] [sprite-name]", short, long, runLimit)
 	setSpriteArgs(cmd, spriteArgsName)
 	cmd.Args = cobra.MaximumNArgs(1)
-	cmd.Example = `  fly sprites limit my-sprite
-  fly sprites limit set my-sprite 50
-  fly sprites limit remove my-sprite`
+	cmd.Example = `  fly sprites spend-limit my-sprite
+  fly sprites spend-limit set my-sprite 50
+  fly sprites spend-limit remove my-sprite`
 	flag.Add(cmd, flag.JSONOutput())
 
-	set := newCommand("set [flags] [sprite-name] <usd>", "Set a sprite's monthly spend limit",
-		"Set the spend limit in dollars, from 0.01 to 1000000, with up to 2 decimals for\ncents. The sprite is stopped while this month's spend, before credits, is at\nor above it.\n",
+	set := newCommand("set [flags] [sprite-name] <usd>", "Set a Sprite's monthly spend limit",
+		"Set the spend limit to a whole number of dollars, from 1 to 1,000,000. The\nSprite stops when this month's usage before credits reaches it.\n",
 		runLimitSet)
 	setSpriteArgs(set, spriteArgsBeforeLast)
 	set.Args = cobra.RangeArgs(1, 2)
-	set.Example = `  fly sprites limit set my-sprite 50
-  fly sprites limit set my-sprite 0.50`
+	set.Example = `  fly sprites spend-limit set my-sprite 50`
 	flag.Add(set, flag.YesNoop(), flag.JSONOutput())
 
-	remove := newCommand("remove [flags] [sprite-name]", "Remove a sprite's spend limit",
-		"Remove the spend limit. If the limit stopped the sprite, it can start again with fly sprites start.\n",
+	remove := newCommand("remove [flags] [sprite-name]", "Remove a Sprite's spend limit",
+		"Remove the spend limit. If the limit stopped the Sprite, it can start again with fly sprites start.\n",
 		runLimitRemove)
 	setSpriteArgs(remove, spriteArgsName)
 	remove.Aliases = []string{"clear"}
 	remove.Args = cobra.MaximumNArgs(1)
-	remove.Example = `  fly sprites limit remove my-sprite`
+	remove.Example = `  fly sprites spend-limit remove my-sprite`
 	flag.Add(remove, flag.YesNoop(), flag.JSONOutput())
 
 	cmd.AddCommand(set, remove)
@@ -87,7 +85,7 @@ func runLimit(ctx context.Context, s *session) error {
 	}
 
 	if reply.SpendLimit == nil {
-		return fmt.Errorf("spend limits are not available for sprite %s", name)
+		return fmt.Errorf("spend limits are not available for Sprite %s", name)
 	}
 
 	io := iostreams.FromContext(ctx)
@@ -103,25 +101,18 @@ func runLimit(ctx context.Context, s *session) error {
 	}
 
 	if reply.SpendLimit.Reached {
-		fmt.Fprintf(io.Out, "To start it now, raise the limit above this month's spend (fly sprites limit set %s <usd>) or remove it (fly sprites limit remove %s).\n", name, name)
+		fmt.Fprintf(io.Out, "To start it now, raise the limit above this month's usage (fly sprites spend-limit set %s <usd>) or remove it (fly sprites spend-limit remove %s).\n", name, name)
 	}
 
 	return nil
 }
 
-var usdAmount = regexp.MustCompile(`^(\d{1,7})(?:\.(\d{1,2}))?$`)
-
 func runLimitSet(ctx context.Context, s *session) error {
 	args := flag.Args(ctx)
 
-	var cents int
-	if m := usdAmount.FindStringSubmatch(args[len(args)-1]); m != nil {
-		dollars, _ := strconv.Atoi(m[1])
-		frac, _ := strconv.Atoi((m[2] + "00")[:2])
-		cents = dollars*100 + frac
-	}
-	if cents < 1 || cents > 100_000_000 {
-		return errors.New("the spend limit is an amount in dollars from 0.01 to 1000000, with up to 2 decimals, such as 50 or 0.05")
+	dollars, err := strconv.Atoi(args[len(args)-1])
+	if err != nil || dollars < 1 || dollars > 1_000_000 {
+		return errors.New("the spend limit is a whole number of dollars from 1 to 1,000,000")
 	}
 
 	var spriteArg string
@@ -129,15 +120,15 @@ func runLimitSet(ctx context.Context, s *session) error {
 		spriteArg = args[0]
 	}
 
-	amount := usd(cents)
+	amount := usd(dollars * 100)
 
-	return changeLimit(ctx, s, spriteArg, map[string]int{"amount_cents": cents},
-		"Spend limit set to "+amount+" for sprite %s. The sprite is stopped while this month's spend, before credits, is "+amount+" or more.")
+	return changeLimit(ctx, s, spriteArg, map[string]int{"amount_cents": dollars * 100},
+		"Spend limit set to "+amount+" for Sprite %s. The Sprite is stopped while this month's usage before credits is "+amount+" or more.")
 }
 
 func runLimitRemove(ctx context.Context, s *session) error {
 	return changeLimit(ctx, s, flag.FirstArg(ctx), nil,
-		"Spend limit removed for sprite %[1]s. If the limit stopped it, it can start again (fly sprites start %[1]s).")
+		"Spend limit removed for Sprite %[1]s. If the limit stopped it, it can start again (fly sprites start %[1]s).")
 }
 
 func changeLimit(ctx context.Context, s *session, spriteArg string, limit map[string]int, done string) error {
@@ -163,7 +154,7 @@ func changeLimit(ctx context.Context, s *session, spriteArg string, limit map[st
 	}
 
 	if limit != nil && reply.SpendLimit != nil && reply.SpendLimit.Reached {
-		done += " This month's spend is already at or above it, so the sprite stays stopped."
+		done += " This month's usage is already at or above it, so the Sprite stays stopped."
 	}
 
 	fmt.Fprintf(io.Out, done+"\n", name)
@@ -173,16 +164,16 @@ func changeLimit(ctx context.Context, s *session, spriteArg string, limit map[st
 
 func (l *spendLimit) describe(name string) (limit, month string) {
 	if l.AmountCents == nil {
-		return "none. Set one: fly sprites limit set " + name + " <usd>", ""
+		return "none. Set one: fly sprites spend-limit set " + name + " <usd>", ""
 	}
 
-	month = "not estimated yet"
+	month = "usage before credits not estimated yet"
 	if l.MonthSpendCents != nil {
-		month = usd(*l.MonthSpendCents) + " estimated"
+		month = usd(*l.MonthSpendCents) + " estimated usage before credits"
 	}
 
 	if l.Reached {
-		return usd(*l.AmountCents), month + ", reached, sprite stopped"
+		return usd(*l.AmountCents), month + ", reached, Sprite stopped"
 	}
 
 	return usd(*l.AmountCents), month + ", not reached"
