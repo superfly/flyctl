@@ -53,16 +53,23 @@ func TestReleaseWorkflowOnlyRunsAfterTrustedRelease(t *testing.T) {
 	require.Equal(t, []string{"meta"}, workflow.Jobs["build"].Needs)
 	require.ElementsMatch(t, []string{"meta", "build"}, workflow.Jobs["release"].Needs)
 
-	var verifiedReleaseCommit bool
-	for _, step := range workflow.Jobs["meta"].Steps {
+	verifyIndex := -1
+	firstRepositoryCodeIndex := -1
+	for i, step := range workflow.Jobs["meta"].Steps {
 		if step.Name == "Verify release commit is on master" {
-			verifiedReleaseCommit = true
+			verifyIndex = i
 			require.Equal(t, "${{ github.event.workflow_run.head_sha }}", step.Env["RELEASE_SHA"])
 			require.Contains(t, step.Run, `test "$(git rev-parse HEAD)" = "$RELEASE_SHA"`)
 			require.Contains(t, step.Run, `git merge-base --is-ancestor "$RELEASE_SHA" refs/remotes/origin/master`)
+			require.NotContains(t, step.Run, "|| true")
+		}
+		if strings.Contains(step.Run, "go run") && firstRepositoryCodeIndex == -1 {
+			firstRepositoryCodeIndex = i
 		}
 	}
-	require.True(t, verifiedReleaseCommit)
+	require.NotEqual(t, -1, verifyIndex)
+	require.NotEqual(t, -1, firstRepositoryCodeIndex)
+	require.Less(t, verifyIndex, firstRepositoryCodeIndex)
 
 	for _, jobName := range []string{"meta", "build", "release"} {
 		var checkouts int
