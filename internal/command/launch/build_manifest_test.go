@@ -696,7 +696,12 @@ func TestManifestRoundTrip(t *testing.T) {
 	}
 
 	t.Run("same source", func(t *testing.T) {
-		state, err := stateFromManifest(newCtx(t, res.dir), loaded, nil, &recoverableErrorBuilder{})
+		cache := &planBuildCache{
+			appConfig:        loaded.Config,
+			appNameValidated: true,
+			warnedNoCcHa:     true,
+		}
+		state, err := stateFromManifest(newCtx(t, res.dir), loaded, cache, &recoverableErrorBuilder{})
 		require.NoError(t, err)
 
 		assert.Equal(t, "Django", state.sourceInfo.Family)
@@ -728,7 +733,48 @@ func TestManifestRoundTrip(t *testing.T) {
 		writeFiles(t, dir, goApp)
 		t.Chdir(dir)
 
-		_, err := stateFromManifest(newCtx(t, dir), loaded, nil, &recoverableErrorBuilder{})
+		cache := &planBuildCache{
+			appConfig:        loaded.Config,
+			appNameValidated: true,
+			warnedNoCcHa:     true,
+		}
+		_, err := stateFromManifest(newCtx(t, dir), loaded, cache, &recoverableErrorBuilder{})
 		assert.ErrorContains(t, err, "launch manifest was created for a Django app, but this is a Go app")
 	})
+
+	t.Run("manifest without scanner family keeps nil source info", func(t *testing.T) {
+		withoutScanner := loaded
+		withoutScanner.Plan.ScannerFamily = ""
+		cache := &planBuildCache{
+			appConfig:        withoutScanner.Config,
+			appNameValidated: true,
+			warnedNoCcHa:     true,
+		}
+		state, err := stateFromManifest(newCtx(t, res.dir), withoutScanner, cache, &recoverableErrorBuilder{})
+		require.NoError(t, err)
+		assert.Nil(t, state.sourceInfo)
+	})
+
+	for _, step := range []string{"create", "postgres", "redis", "tigris"} {
+		t.Run(step+" step does not rescan", func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "empty")
+			require.NoError(t, os.MkdirAll(dir, 0o755))
+			ctx := context.WithValue(newCtx(t, dir), plan.PlanStepKey, step)
+
+			for name, cache := range map[string]*planBuildCache{
+				"with cache": {
+					appConfig:        loaded.Config,
+					appNameValidated: true,
+					warnedNoCcHa:     true,
+				},
+				"without cache": nil,
+			} {
+				t.Run(name, func(t *testing.T) {
+					state, err := stateFromManifest(ctx, loaded, cache, &recoverableErrorBuilder{})
+					require.NoError(t, err)
+					assert.Nil(t, state.sourceInfo)
+				})
+			}
+		})
+	}
 }
