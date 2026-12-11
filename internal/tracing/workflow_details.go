@@ -93,5 +93,5 @@ func workflowErrorDetails(err error) []attribute.KeyValue {
 		return []attribute.KeyValue{attribute.String("error.type", "filesystem"), attribute.String("error.os_code", code)}
 	}
 
-	return nil
+	return workflowSSHErrorDetails(err)
 }
