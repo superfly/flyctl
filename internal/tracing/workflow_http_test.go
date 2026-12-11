@@ -82,6 +82,15 @@ func TestWorkflowHTTPErrorTelemetry(t *testing.T) {
 				} else {
 					require.Equal(t, codes.Ok, span.Status().Code)
 				}
+				// Independent cancellation tracing can supply this bounded field.
+				for _, attr := range span.Attributes() {
+					if attr.Key == "workflow.cancellation.context_state" {
+						state := attr.Value.AsString()
+						require.Contains(t, []string{"active", "canceled", "deadline_exceeded"}, state)
+						require.Contains(t, []string{"canceled", "deadline_exceeded"}, tt.code)
+						want = append(want, attribute.String("workflow.cancellation.context_state", state))
+					}
+				}
 				require.ElementsMatch(t, want, span.Attributes())
 				require.Empty(t, span.Events())
 			}
