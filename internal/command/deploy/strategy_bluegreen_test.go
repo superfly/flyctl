@@ -10,6 +10,7 @@ import (
 	"os"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -124,6 +125,92 @@ func newBlueGreenStrategy(client flapsutil.FlapsClient, numberOfExistingMachines
 	strategy.teardownRetryDelay = 0
 
 	return strategy
+}
+
+func TestBlueGreenHealthRead(t *testing.T) {
+	missing := fmt.Errorf("get machine: %w", &flaps.FlapsError{
+		ResponseStatusCode: http.StatusNotFound,
+		OriginalError:      errors.New("lookup missed"),
+	})
+	forbidden := &flaps.FlapsError{ResponseStatusCode: http.StatusForbidden, OriginalError: errors.New("forbidden")}
+	type healthRead struct {
+		err             error
+		status          fly.ConsulCheckStatus
+		waitForDeadline bool
+	}
+	miss := healthRead{err: missing}
+	for _, tc := range []struct {
+		name          string
+		reads         []healthRead
+		timeout       time.Duration
+		parentTimeout time.Duration
+		cancelAfter   time.Duration
+		wantErr       error
+		wantMissing   bool
+	}{
+		{name: "404 then unchecked then critical then passing", reads: []healthRead{miss, {}, {status: fly.Critical}, {status: fly.Passing}}, timeout: 535 * time.Millisecond},
+		{name: "persistent 404", reads: []healthRead{miss, miss, miss}, wantErr: missing, wantMissing: true},
+		{name: "health deadline during retry delay", reads: []healthRead{miss}, timeout: 250 * time.Millisecond, wantErr: ErrWaitTimeout, wantMissing: true},
+		{name: "caller deadline during retry delay", reads: []healthRead{miss}, parentTimeout: 250 * time.Millisecond, wantErr: context.DeadlineExceeded, wantMissing: true},
+		{name: "health deadline during retry GET", reads: []healthRead{miss, {waitForDeadline: true, status: fly.Passing}}, timeout: time.Second, wantErr: ErrWaitTimeout, wantMissing: true},
+		{name: "canceled during retry delay", reads: []healthRead{miss}, cancelAfter: 50 * time.Millisecond, wantErr: context.Canceled},
+		{name: "forbidden", reads: []healthRead{{err: forbidden}}, wantErr: forbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &mockFlapsClient{nextMachineID: 0xa0, leases: map[string]struct{}{"a1": {}}}
+			bg := newBlueGreenStrategy(client, 1)
+			t.Cleanup(bg.ctrlcHook.Done)
+			if tc.timeout != 0 {
+				bg.timeout = tc.timeout
+			}
+
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(flapsutil.NewContextWithClient(t.Context(), client))
+				defer cancel()
+				if tc.parentTimeout != 0 {
+					var stop context.CancelFunc
+					ctx, stop = context.WithTimeout(ctx, tc.parentTimeout)
+					defer stop()
+				}
+				var calls atomic.Int32
+				client.GetFunc = func(readCtx context.Context, appName, id string) (*fly.Machine, error) {
+					i := int(calls.Add(1)) - 1
+					if appName != "test-app" || id != "a1" || i >= len(tc.reads) {
+						return nil, fmt.Errorf("unexpected GET %s/%s (call %d)", appName, id, i+1)
+					}
+					if tc.cancelAfter != 0 {
+						time.AfterFunc(tc.cancelAfter, cancel)
+					}
+					read := tc.reads[i]
+					if read.waitForDeadline {
+						<-readCtx.Done()
+					}
+					if read.err != nil {
+						return nil, read.err
+					}
+					m := &fly.Machine{ID: id}
+					if read.status != "" {
+						m.Checks = []*fly.MachineCheckStatus{{Name: "check1", Status: read.status}}
+					}
+
+					return m, nil
+				}
+				require.NoError(t, bg.CreateGreenMachines(ctx))
+				err := bg.WaitForGreenMachinesToBeHealthy(ctx)
+				require.EqualValues(t, len(tc.reads), calls.Load())
+				if tc.wantErr == nil {
+					require.NoError(t, err)
+					return
+				}
+				require.ErrorIs(t, err, tc.wantErr)
+				if tc.wantMissing {
+					require.ErrorIs(t, err, missing)
+					require.ErrorContains(t, err, "a1")
+					require.ErrorContains(t, err, "lookup missed")
+				}
+			})
+		})
+	}
 }
 
 func TestDeploy(t *testing.T) {
