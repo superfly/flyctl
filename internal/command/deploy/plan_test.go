@@ -95,7 +95,7 @@ func TestUpdateMachineConfig(t *testing.T) {
 	ctx = withQuietIOStreams(ctx)
 
 	oldMachine := &fly.Machine{
-		ID:         "machine1",
+		ID: "machine1", State: "started", InstanceID: "original-v1",
 		HostStatus: fly.HostStatusOk,
 		Config: &fly.MachineConfig{
 			Image: "image1",
@@ -145,9 +145,24 @@ func TestUpdateMachineConfig(t *testing.T) {
 	_, err = md.updateMachineConfig(ctx, oldMachine, newMachineConfig, sl, false, false)
 	assert.ErrorIs(t, err, assert.AnError)
 
+	var staged *fly.Machine
 	destroyedMachine := false
 	// recreate machines when we specify that
 	flapsClient := &mock.FlapsClient{
+		RefreshLeaseFunc: func(_ context.Context, _, _ string, _ *int, n string) (*fly.MachineLease, error) {
+			return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: n}}, nil
+		},
+		GetFunc: func(_ context.Context, _, id string) (*fly.Machine, error) {
+			if id == "replacement" {
+				return staged, nil
+			}
+			fresh := *oldMachine
+			if destroyedMachine {
+				fresh.State = fly.MachineStateDestroyed
+			}
+
+			return &fresh, nil
+		},
 		DestroyFunc: func(ctx context.Context, appName string, input fly.RemoveMachineInput, nonce string) (err error) {
 			destroyedMachine = true
 
@@ -161,13 +176,17 @@ func TestUpdateMachineConfig(t *testing.T) {
 			}, nil
 		},
 		LaunchFunc: func(ctx context.Context, appName string, builder fly.LaunchMachineInput) (out *fly.Machine, err error) {
-			return &fly.Machine{
+			staged = &fly.Machine{
 				ID:         "replacement",
+				InstanceID: "staged-v1",
+				Cordoned:   true,
 				State:      fly.MachineStateStopped,
 				LeaseNonce: "replacement-lease",
 				HostStatus: fly.HostStatusOk,
 				Config:     builder.Config,
-			}, nil
+			}
+
+			return staged, nil
 		},
 
 		WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error { return nil },
@@ -252,14 +271,6 @@ func TestUpdateMachines(t *testing.T) {
 			State:      "started",
 			HostStatus: fly.HostStatusOk,
 			Config: &fly.MachineConfig{
-				Image: "image1",
-			},
-		},
-		{
-			ID:         "machine3",
-			State:      "started",
-			HostStatus: fly.HostStatusUnreachable,
-			IncompleteConfig: &fly.MachineConfig{
 				Image: "image1",
 			},
 		},
@@ -821,7 +832,7 @@ func TestUpdateMachinesWithNewMachine(t *testing.T) {
 	assert.NoError(t, err)
 }
 
-func TestUpdateMachinesRecoversWhenLeaseTargetWasDeleted(t *testing.T) {
+func TestUpdateMachinesStopsWhenLeaseTargetWasDeleted(t *testing.T) {
 	t.Parallel()
 	t.Cleanup(func() { healthChecksPassed.Delete("lease-target-1"); healthChecksPassed.Delete("lease-target-2") })
 
@@ -894,17 +905,13 @@ func TestUpdateMachinesRecoversWhenLeaseTargetWasDeleted(t *testing.T) {
 		nil,
 		updateMachineSettings{pushForward: true, skipHealthChecks: true, skipSmokeChecks: true},
 	)
-	require.NoError(t, err)
-	require.EqualValues(t, 1, launchCalls.Load())
-	machine1Calls, ok := leaseCalls.Load("lease-target-1")
-	require.True(t, ok)
-	require.EqualValues(t, 1, machine1Calls.(*atomic.Int32).Load(), "recovery should retain the surviving Machine's lease")
-	machine2Calls, ok := leaseCalls.Load("lease-target-2")
-	require.True(t, ok)
-	require.EqualValues(t, 1, machine2Calls.(*atomic.Int32).Load(), "a missing Machine should trigger a replan instead of repeated lease requests")
-	replacementCalls, ok := leaseCalls.Load("replacement2")
-	require.True(t, ok)
-	require.EqualValues(t, 1, replacementCalls.(*atomic.Int32).Load())
+	require.ErrorContains(t, err, "disappeared during deploy")
+	require.Zero(t, launchCalls.Load(), "never recreate a Machine deleted by another deploy")
+	for _, id := range []string{"lease-target-1", "lease-target-2"} {
+		attempts, ok := leaseCalls.Load(id)
+		require.True(t, ok)
+		require.EqualValues(t, 1, attempts.(*atomic.Int32).Load())
+	}
 }
 
 func TestUpdateMachinesReacquiresLeaseWhenNotFoundTargetStillExists(t *testing.T) {

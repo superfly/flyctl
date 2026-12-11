@@ -137,6 +137,8 @@ type machineDeployment struct {
 	pendingLaunches sync.Map
 	// stagedReplacements maps original IDs to create-first cutovers still in progress.
 	stagedReplacements sync.Map
+	// Only these missing originals are eligible for a destroy-first retry.
+	deletedForVolumeReplacement sync.Map
 
 	// apiClient is a client to use web GraphQL.
 	apiClient webClient

@@ -2,14 +2,11 @@ package deploy
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"maps"
-	"net/http"
 	"time"
 
 	fly "github.com/superfly/fly-go"
-	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/machine"
 )
 
@@ -18,19 +15,31 @@ import (
 const replacementOriginalKey = "fly_flyctl_replacement_for"
 
 type stagedReplacement struct {
-	input     fly.LaunchMachineInput
-	machine   *fly.Machine
-	destroyed bool
-	launchErr error
-	ready     bool
-	started   bool
-	startErr  error
+	originalInstance string
+	input            fly.LaunchMachineInput
+	machine          *fly.Machine
+	destroyed        bool
+	launchErr        error
+	ready            bool
+	started          bool
+	startErr         error
 }
 
 func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, originalID string, original machine.LeasableMachine, input fly.LaunchMachineInput) (*fly.Machine, error) {
-	entry, resuming := md.stagedReplacements.LoadOrStore(originalID, &stagedReplacement{input: input})
+	var originalInstance string
+	if original != nil {
+		originalInstance = original.Machine().InstanceID
+	}
+	entry, resuming := md.stagedReplacements.LoadOrStore(originalID, &stagedReplacement{input: input, originalInstance: originalInstance})
 	stage := entry.(*stagedReplacement)
 	input = stage.input // Keep the original launch intent and secrets version through recovery.
+	if !stage.destroyed && (original == nil || !original.HasLease() || original.Machine().HostStatus != fly.HostStatusOk ||
+		originalInstance == "") {
+		return nil, &unrecoverableError{fmt.Errorf("cannot confirm ownership of original Machine %s; inspect the app's Machines and retry once its host is reachable", originalID)}
+	}
+	if !stage.destroyed && originalInstance != stage.originalInstance {
+		return nil, &unrecoverableError{fmt.Errorf("original Machine %s changed since its replacement was staged; inspect both Machines before retrying", originalID)}
+	}
 	if stage.machine == nil {
 		if stage.launchErr != nil {
 			return nil, stage.launchErr
@@ -86,6 +95,16 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 		lm.StartBackgroundLeaseRefresh(ctx, md.leaseTimeout, md.leaseDelayBetween)
 	}
 
+	if resuming && stage.destroyed {
+		fresh, err := md.flapsClient.Get(ctx, md.app.Name, replacement.ID)
+		if err != nil {
+			return nil, fmt.Errorf("checking replacement %s before resuming activation: %w", replacement.ID, err)
+		}
+		if fresh == nil || fresh.ID != replacement.ID || fresh.HostStatus != fly.HostStatusOk || replacement.InstanceID == "" ||
+			fresh.InstanceID != replacement.InstanceID || fresh.GetMetadataByKey(replacementOriginalKey) != originalID {
+			return nil, &unrecoverableError{fmt.Errorf("replacement Machine %s changed after deletion of original %s; inspect it before activating", replacement.ID, originalID)}
+		}
+	}
 	if !stage.ready {
 		if err := lm.WaitForState(ctx, fly.MachineStateStopped, md.waitTimeout, machine.WithJustCreated(), machine.WithVersion(replacement.Version)); err != nil {
 			return nil, fmt.Errorf("waiting for staged Machine %s to be ready: %w", replacement.ID, err)
@@ -94,38 +113,8 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 	}
 
 	if !stage.destroyed {
-		if resuming {
-			// Our previous attempt released its lease. Another client may
-			// have updated, started or uncordoned this ID in the meantime.
-			fresh, err := md.flapsClient.Get(ctx, md.app.Name, replacement.ID)
-			if err != nil {
-				return nil, fmt.Errorf("checking staged Machine %s: %w", replacement.ID, err)
-			}
-			if fresh == nil || fresh.ID != replacement.ID || fresh.HostStatus != fly.HostStatusOk || replacement.InstanceID == "" ||
-				fresh.InstanceID != replacement.InstanceID || !fresh.Cordoned || fresh.State != fly.MachineStateStopped ||
-				fresh.GetMetadataByKey(replacementOriginalKey) != originalID {
-				return nil, fmt.Errorf("staged Machine %s changed before deletion of original %s", replacement.ID, originalID)
-			}
-		}
-		// Cordon is idempotent and uses the same control permission on this
-		// Machine as Start and Uncordon. Check it while the original exists.
-		if err := lm.Cordon(ctx); err != nil {
-			return nil, fmt.Errorf("confirming control of replacement Machine %s before deleting %s: %w", replacement.ID, originalID, err)
-		}
-		// Flaps can acknowledge deletion by recording a tombstone when the
-		// host is unreachable. A timeout reaching the old host alone is
-		// insufficient to activate the replacement.
-		var err error
-		if original != nil {
-			err = original.Destroy(ctx, true)
-		} else {
-			// A list can omit the original. Confirm deletion by its ID.
-			err = md.destroyMachine(ctx, originalID, "")
-		}
-		var apiErr *flaps.FlapsError
-		if err != nil &&
-			(!errors.As(err, &apiErr) || apiErr.ResponseStatusCode != http.StatusNotFound) {
-			return nil, fmt.Errorf("destroying original Machine %s before activating replacement %s: %w", originalID, replacement.ID, err)
+		if err := md.destroyLeasedOriginal(ctx, original, stage.originalInstance, lm); err != nil {
+			return nil, err
 		}
 		stage.destroyed = true
 	}
@@ -206,4 +195,69 @@ func replacementMetadata(metadata map[string]string, originalID string) map[stri
 	maps.Copy(result, metadata)
 	result[replacementOriginalKey] = originalID
 	return result
+}
+
+// Destroy can also acknowledge an already deleted Machine. Only accept a
+// response within a lease interval in which we observed this original active.
+func (md *machineDeployment) destroyLeasedOriginal(ctx context.Context, original machine.LeasableMachine, originalInstance string, staged machine.LeasableMachine) error {
+	replacement := staged.Machine()
+	replacementID := replacement.ID
+	source := original.Machine()
+	ttl := deploymentLeaseDuration(&md.leaseTimeout).Truncate(time.Second)
+	// Server lease expirations are integral seconds. Start the clock before
+	// renewal so network latency cannot extend the local ownership window.
+	deadline := time.Now().Add(ttl - time.Second)
+	cutover, cancel := context.WithDeadline(fly.WithoutHTTPRetries(ctx), deadline)
+	defer cancel()
+	if err := original.RefreshLease(cutover, ttl); err != nil {
+		return fmt.Errorf("renewing lease on original Machine %s before activating %s: %w", source.ID, replacementID, err)
+	}
+	if err := staged.RefreshLease(cutover, ttl); err != nil {
+		return fmt.Errorf("renewing lease on staged Machine %s before deleting %s: %w", replacementID, source.ID, err)
+	}
+	fresh, err := md.flapsClient.Get(cutover, md.app.Name, replacementID)
+	if err != nil {
+		return fmt.Errorf("checking staged Machine %s: %w", replacementID, err)
+	}
+	if fresh == nil || fresh.ID != replacementID || fresh.HostStatus != fly.HostStatusOk || replacement.InstanceID == "" ||
+		fresh.InstanceID != replacement.InstanceID || !fresh.Cordoned || fresh.State != fly.MachineStateStopped ||
+		fresh.GetMetadataByKey(replacementOriginalKey) != source.ID {
+		return &unrecoverableError{fmt.Errorf("staged Machine %s changed before deletion of original %s", replacementID, source.ID)}
+	}
+	// Check control permission while both Machines still exist.
+	if err := staged.Cordon(cutover); err != nil {
+		return fmt.Errorf("confirming control of replacement Machine %s before deleting %s: %w", replacementID, source.ID, err)
+	}
+	current, err := md.flapsClient.Get(cutover, md.app.Name, source.ID)
+	if err != nil {
+		return fmt.Errorf("checking original Machine %s before activating %s: %w", source.ID, replacementID, err)
+	}
+	sameInstance := func(m *fly.Machine) bool {
+		return m != nil && m.ID == source.ID && m.InstanceID == originalInstance && m.HostStatus == fly.HostStatusOk
+	}
+	if !sameInstance(current) || current.State == "" || !current.IsActive() {
+		return &unrecoverableError{fmt.Errorf("original Machine %s changed before cutover; replacement %s remains cordoned", source.ID, replacementID)}
+	}
+	if err := cutover.Err(); err != nil {
+		return fmt.Errorf("checking original Machine %s before deleting: %w", source.ID, err)
+	}
+	destroyErr := original.Destroy(cutover, true)
+	if destroyErr != nil && !launchOutcomeUnknown(destroyErr) {
+		return fmt.Errorf("destroying original Machine %s before activating replacement %s: %w", source.ID, replacementID, destroyErr)
+	}
+	// A foreign host can acknowledge a tombstone while the source host still
+	// has a live Machine. Require a terminal read from the original host,
+	// even when DELETE succeeded or its response was lost.
+	after, err := md.flapsClient.Get(cutover, md.app.Name, source.ID)
+	if err == nil && sameInstance(after) && after.State == fly.MachineStateDestroyed && time.Now().Before(deadline) && cutover.Err() == nil {
+		return nil
+	}
+	if destroyErr != nil {
+		return fmt.Errorf("destroying original Machine %s before activating replacement %s: %w", source.ID, replacementID, destroyErr)
+	}
+	if err != nil {
+		return &unrecoverableError{fmt.Errorf("checking deletion of original Machine %s; replacement %s remains cordoned: %w", source.ID, replacementID, err)}
+	}
+
+	return &unrecoverableError{fmt.Errorf("could not confirm original Machine %s was destroyed on its host within its lease; replacement %s remains cordoned", source.ID, replacementID)}
 }
