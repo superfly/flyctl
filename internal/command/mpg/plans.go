@@ -2,6 +2,7 @@ package mpg
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 
@@ -58,6 +59,18 @@ type PlanDetails struct {
 	CPU        string
 	Memory     string
 	PricePerMo int
+	// DefaultDiskGB is the disk a new cluster on the plan gets. The API
+	// rejects a disk over the plan's maximum (5 GB for Developer).
+	DefaultDiskGB int
+}
+
+// DefaultDiskGB returns the disk size a new cluster on plan gets.
+func DefaultDiskGB(plan string) int {
+	if d := MPGPlans[plan].DefaultDiskGB; d > 0 {
+		return d
+	}
+
+	return 10
 }
 
 var MPGPlans = map[string]PlanDetails{
@@ -66,6 +79,8 @@ var MPGPlans = map[string]PlanDetails{
 		CPU:        "Shared x 1",
 		Memory:     "256 MB",
 		PricePerMo: 4,
+		// The API's default for the plan, which includes up to 5 GB.
+		DefaultDiskGB: 1,
 	},
 	"basic": {
 		Name:       "Basic",
@@ -97,4 +112,20 @@ var MPGPlans = map[string]PlanDetails{
 		Memory:     "64 GB",
 		PricePerMo: 1922,
 	},
+}
+
+// DefaultPlanForOrg returns the plan fly mpg create would default to for the
+// organization: Basic if it can use it, otherwise the cheapest plan it can use
+// (Developer for Free organizations). ctx must carry the organization's
+// request auth (requestauth.WithOrganizations). It returns no plan and the
+// error if the organization has no plans or the lookup was canceled. If the
+// lookup fails otherwise, it returns Basic and the error, so callers can warn
+// and carry on.
+func DefaultPlanForOrg(ctx context.Context, orgSlug string) (string, error) {
+	plans, err := availablePlans(ctx, orgSlug)
+	if err != nil && (len(plans) == 0 || errors.Is(err, context.Canceled)) {
+		return "", err
+	}
+
+	return defaultPlan(plans), err
 }

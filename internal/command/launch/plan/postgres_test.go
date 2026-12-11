@@ -2,6 +2,7 @@ package plan
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/url"
 	"testing"
@@ -231,6 +232,9 @@ func TestDefaultPostgres_ForceTypes(t *testing.T) {
 			}
 
 			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+				ListManagedPostgresPlansFunc: func(context.Context, string) ([]flaps.ManagedPostgresPlan, error) {
+					return []flaps.ManagedPostgresPlan{{Plan: "dev-256"}, {Plan: "basic"}}, nil
+				},
 				GetRegionsFunc: func(ctx context.Context) (*flaps.RegionData, error) {
 					return &flaps.RegionData{Regions: regions, Nearest: "iad"}, nil
 				},
@@ -305,6 +309,9 @@ func TestDefaultPostgres_RegionSwitching(t *testing.T) {
 		ctx = uiexutil.NewContextWithClient(ctx, mockUIEX)
 
 		ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+			ListManagedPostgresPlansFunc: func(context.Context, string) ([]flaps.ManagedPostgresPlan, error) {
+				return []flaps.ManagedPostgresPlan{{Plan: "dev-256"}, {Plan: "basic"}}, nil
+			},
 			GetRegionsFunc: func(ctx context.Context) (*flaps.RegionData, error) {
 				return &flaps.RegionData{Regions: []fly.Region{
 					{Code: "iad", Name: "Ashburn, Virginia (US)"},
@@ -426,5 +433,132 @@ func TestCreateManagedPostgresPlan(t *testing.T) {
 
 	if result.FlyPostgres != nil {
 		t.Errorf("expected no fly postgres plan but got one")
+	}
+}
+
+// TestDefaultPostgres_ManagedPlanFollowsOrganization checks that --db=mpg picks
+// the plan the organization can use, as fly mpg create does: Free
+// organizations can only use Developer (dev-256), so asking for Basic fails.
+func TestDefaultPostgres_ManagedPlanFollowsOrganization(t *testing.T) {
+	tests := []struct {
+		name     string
+		plans    []flaps.ManagedPostgresPlan
+		plansErr error
+		want     string
+		wantErr  bool
+	}{
+		{name: "Free organization gets Developer", plans: []flaps.ManagedPostgresPlan{{Plan: "dev-256"}}, want: "dev-256"},
+		{name: "paid organization gets Basic", plans: []flaps.ManagedPostgresPlan{{Plan: "dev-256"}, {Plan: "basic"}, {Plan: "starter"}}, want: "basic"},
+		{name: "failed lookup falls back to Basic", plansErr: errors.New("lookup failed"), want: "basic"},
+		{name: "no plans fails, as fly mpg create does", plans: []flaps.ManagedPostgresPlan{}, wantErr: true},
+		{name: "canceled lookup fails", plansErr: context.Canceled, wantErr: true},
+		{name: "timed-out lookup falls back to Basic", plansErr: context.DeadlineExceeded, want: "basic"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := iostreams.NewContext(context.Background(), iostreams.System())
+			flagSet := pflag.NewFlagSet("test", pflag.ContinueOnError)
+			flagSet.String("db", "mpg", "")
+			ctx = flagctx.NewContext(ctx, flagSet)
+			ctx = uiexutil.NewContextWithClient(ctx, &mockUIEXClient{})
+			ctx = flyutil.NewContextWithClient(ctx, &mock.Client{
+				GenqClientFunc: func() genq.Client { return mockGenqClient },
+			})
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+				ListManagedPostgresPlansFunc: func(context.Context, string) ([]flaps.ManagedPostgresPlan, error) {
+					return tt.plans, tt.plansErr
+				},
+				GetRegionsFunc: func(context.Context) (*flaps.RegionData, error) {
+					return &flaps.RegionData{Regions: []fly.Region{{Code: "iad", MPGAvailable: true}}, Nearest: "iad"}, nil
+				},
+			})
+
+			result, err := DefaultPostgres(ctx, &LaunchPlan{AppName: "test-app", OrgSlug: "test-org", RegionCode: "iad"}, true)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("expected an error, got plan %+v", result)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if result.ManagedPostgres == nil {
+				t.Fatal("expected a Managed Postgres plan")
+			}
+			if result.ManagedPostgres.Plan != tt.want {
+				t.Errorf("plan = %q, want %q", result.ManagedPostgres.Plan, tt.want)
+			}
+			// The API rejects a disk over the plan's maximum: 5 GB for Developer.
+			wantDisk := 10
+			if tt.want == "dev-256" {
+				wantDisk = 1
+			}
+			if result.ManagedPostgres.DiskSize != wantDisk {
+				t.Errorf("disk = %d GB, want %d GB", result.ManagedPostgres.DiskSize, wantDisk)
+			}
+		})
+	}
+}
+
+// TestDefaultPostgres_DetectedPostgresWithoutPlans checks that when launch
+// picks Postgres on its own (no --db) for an organization with no Managed
+// Postgres plans, it falls back to Unmanaged Postgres instead of failing.
+func TestDefaultPostgres_DetectedPostgresWithoutPlans(t *testing.T) {
+	tests := []struct {
+		name         string
+		plans        []flaps.ManagedPostgresPlan
+		plansErr     error
+		wantManaged  string
+		wantFallback bool
+		wantErr      bool
+	}{
+		{name: "no plans falls back to Unmanaged", plans: []flaps.ManagedPostgresPlan{}, wantFallback: true},
+		{name: "Free organization gets Developer", plans: []flaps.ManagedPostgresPlan{{Plan: "dev-256"}}, wantManaged: "dev-256"},
+		{name: "paid organization gets Basic", plans: []flaps.ManagedPostgresPlan{{Plan: "dev-256"}, {Plan: "basic"}}, wantManaged: "basic"},
+		{name: "canceled lookup fails", plansErr: context.Canceled, wantErr: true},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ios, _, _, _ := iostreams.Test()
+			ios.SetStdinTTY(true)
+			ios.SetStdoutTTY(true)
+			ctx := iostreams.NewContext(context.Background(), ios)
+			ctx = flagctx.NewContext(ctx, pflag.NewFlagSet("test", pflag.ContinueOnError))
+			ctx = uiexutil.NewContextWithClient(ctx, &mockUIEXClient{})
+			ctx = flyutil.NewContextWithClient(ctx, &mock.Client{
+				GenqClientFunc: func() genq.Client { return mockGenqClient },
+			})
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+				ListManagedPostgresPlansFunc: func(context.Context, string) ([]flaps.ManagedPostgresPlan, error) {
+					return tt.plans, tt.plansErr
+				},
+				GetRegionsFunc: func(context.Context) (*flaps.RegionData, error) {
+					return &flaps.RegionData{Regions: []fly.Region{{Code: "iad", MPGAvailable: true}}, Nearest: "iad"}, nil
+				},
+			})
+
+			result, err := DefaultPostgres(ctx, &LaunchPlan{AppName: "test-app", OrgSlug: "test-org", RegionCode: "iad"}, true)
+			if tt.wantErr {
+				if err == nil {
+					t.Fatalf("expected an error, got plan %+v", result)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if tt.wantFallback {
+				if result.FlyPostgres == nil || result.ManagedPostgres != nil {
+					t.Fatalf("expected Unmanaged Postgres, got %+v", result)
+				}
+				return
+			}
+			if result.ManagedPostgres == nil || result.ManagedPostgres.Plan != tt.wantManaged {
+				t.Fatalf("expected Managed Postgres plan %q, got %+v", tt.wantManaged, result)
+			}
+		})
 	}
 }

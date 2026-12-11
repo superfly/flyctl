@@ -149,6 +149,9 @@ func (e *manifestEnv) launchContext(t *testing.T, dir string, args ...string) (c
 			return &flaps.App{Name: req.Name, Organization: flaps.AppOrganizationInfo{Slug: e.org.RawSlug}}, nil
 		},
 		WaitForAppFunc: func(context.Context, string) error { return nil },
+		ListManagedPostgresPlansFunc: func(context.Context, string) ([]flaps.ManagedPostgresPlan, error) {
+			return []flaps.ManagedPostgresPlan{{Plan: "dev-256"}, {Plan: "basic"}}, nil
+		},
 		GetRegionsFunc: func(context.Context) (*flaps.RegionData, error) {
 			return &flaps.RegionData{
 				Nearest: e.region,
