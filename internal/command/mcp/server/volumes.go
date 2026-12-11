@@ -8,6 +8,7 @@ import (
 var VolumeCommands = []FlyCommand{
 	{
 		ToolName:        "fly-volumes-create",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Create a new volume for an app. Volumes are persistent storage for Fly Machines.",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -81,6 +82,7 @@ var VolumeCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-volumes-destroy",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Destroy one or more volumes. When you destroy a volume, you permanently delete all its data.",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -118,6 +120,7 @@ var VolumeCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-volumes-extend",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Extend a volume to a larger size. You can only extend a volume to a larger size.",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -166,6 +169,7 @@ var VolumeCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-volumes-fork",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Fork the specified volume. Volume forking creates an independent copy of a storage volume for backup, testing, and experimentation without altering the original data.",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -212,6 +216,7 @@ var VolumeCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-volumes-list",
+		Access:          ToolAccessReadOnly,
 		ToolDescription: "List all volumes for an app. Volumes are persistent storage for Fly Machines.",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -253,6 +258,7 @@ var VolumeCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-volumes-show",
+		Access:          ToolAccessReadOnly,
 		ToolDescription: "Show details about a volume. Volumes are persistent storage for Fly Machines.",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -290,6 +296,7 @@ var VolumeCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-volumes-snapshots-create",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Create a snapshot of a volume. Snapshots are point-in-time copies of a volume.",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -327,6 +334,7 @@ var VolumeCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-volumes-snapshots-list",
+		Access:          ToolAccessReadOnly,
 		ToolDescription: "List all snapshots for a volume. Snapshots are point-in-time copies of a volume.",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -364,6 +372,7 @@ var VolumeCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-volumes-update",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Update a volume. You can activate or deactivate snapshotting, and change the snapshot's retention period.",
 		ToolArgs: map[string]FlyArg{
 			"app": {
