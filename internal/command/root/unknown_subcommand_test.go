@@ -17,7 +17,7 @@ import (
 func TestUnknownSubcommands(t *testing.T) {
 	t.Setenv("FLY_CONFIG_DIR", t.TempDir())
 	runnable := map[string]bool{
-		"fly": true, "fly billing": true, "fly billing alert": true,
+		"fly": true, "fly billing": true, "fly billing alert": true, "fly billing limit": true,
 		"fly billing credits": true, "fly dashboard": true, "fly doctor": true,
 		"fly jobs": true, "fly launch": true, "fly settings analytics": true,
 		"fly settings autoupdate": true, "fly settings synthetics": true,

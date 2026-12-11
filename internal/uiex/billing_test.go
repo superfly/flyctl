@@ -401,3 +401,36 @@ func TestRequestMPPChallengeRefused(t *testing.T) {
 	_, err := client.RequestMPPChallenge(ctx, "acme", 25)
 	assert.EqualError(t, err, "This card already paid for 3 Fly.io orgs with no card on file.")
 }
+
+func TestSpendLimitRequests(t *testing.T) {
+	var got []string
+	ctx, client := newBillingTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		got = append(got, r.Method+" "+r.URL.Path)
+		assert.Equal(t, "/api/v1/organizations/acme/billing/spend_limit", r.URL.Path)
+
+		switch r.Method {
+		case http.MethodPut:
+			var in map[string]any
+			require.NoError(t, json.NewDecoder(r.Body).Decode(&in))
+			assert.Equal(t, map[string]any{"amount_cents": 5000.0, "stop": []any{"sprites"}}, in)
+			w.Write([]byte(`{"organization":"acme","spend_limit":{"amount_cents":5000,"stop":["sprites"],"reached":true,"sprites_stopped":true}}`))
+		default:
+			w.Write([]byte(`{"organization":"acme","spend_limit":null}`))
+		}
+	})
+
+	limit, err := client.SetSpendLimit(ctx, "acme", 5000, []string{"sprites"})
+	require.NoError(t, err)
+	assert.Equal(t, &SpendLimit{AmountCents: 5000, Stop: []string{"sprites"}, Reached: true, SpritesStopped: true}, limit)
+
+	limit, err = client.GetSpendLimit(ctx, "acme")
+	require.NoError(t, err)
+	assert.Nil(t, limit)
+
+	require.NoError(t, client.RemoveSpendLimit(ctx, "acme"))
+	assert.Equal(t, []string{
+		"PUT /api/v1/organizations/acme/billing/spend_limit",
+		"GET /api/v1/organizations/acme/billing/spend_limit",
+		"DELETE /api/v1/organizations/acme/billing/spend_limit",
+	}, got)
+}

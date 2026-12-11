@@ -114,7 +114,7 @@ func TestAlertClear(t *testing.T) {
 	assert.EqualError(t, r.err, "yes flag must be specified when not running interactively")
 	assert.False(t, cleared)
 
-	r = h.run(t, runAlertClear, "alert clear", "--org", "acme", "--yes")
+	r = h.run(t, runAlertClear, "alert remove", "--org", "acme", "--yes")
 	require.NoError(t, r.err)
 	assert.True(t, cleared)
 	assert.Equal(t, "Spend alert removed for acme.\n", r.stdout)

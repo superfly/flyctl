@@ -253,10 +253,11 @@ func TestOverviewSpendLimit(t *testing.T) {
 	require.NoError(t, r.err)
 	assert.Contains(t, r.stdout, "Billing status:    Spend limit reached. Sprites are stopped.\n")
 	assert.Contains(t, r.stdout, "Spend alert:       $50.00 (not reached)\nSpend limit:       $100.00\n")
+	assert.Contains(t, r.stdout, "\nTo start Sprites now, raise the limit above this month's usage (fly billing limit set <usd> -o acme) or remove it (fly billing limit remove -o acme).\n")
 
 	r = h.run(t, runOverview, "", "--org", "acme", "--json")
 	require.NoError(t, r.err)
-	assert.Equal(t, map[string]any{"amount_cents": 10000.0, "reached": true}, decode(t, r.stdout)["spend_limit"])
+	assert.Equal(t, map[string]any{"amount_cents": 10000.0, "stop": []any{"sprites"}, "reached": true, "sprites_stopped": true}, decode(t, r.stdout)["spend_limit"])
 
 	for _, body := range []string{`{"spend_limit": null}`, `{"plan": "Pay As You Go Plan"}`} {
 		summary = &uiex.BillingSummary{}
@@ -410,14 +411,17 @@ func TestCreditsNone(t *testing.T) {
 func TestCommandTree(t *testing.T) {
 	root := New()
 	for path, flags := range map[string][]string{
-		"":            {"org", "json"},
-		"show":        {"org", "json"},
-		"credits":     {"org", "json"},
-		"credits buy": {"org", "json", "yes", "pay-with", "spt", "no-wait"},
-		"alert":       {"org", "json"},
-		"alert set":   {"org", "json"},
-		"alert clear": {"org", "json", "yes"},
-		"usage":       {"org", "json", "by", "from", "to"},
+		"":             {"org", "json"},
+		"show":         {"org", "json"},
+		"credits":      {"org", "json"},
+		"credits buy":  {"org", "json", "yes", "pay-with", "spt", "no-wait"},
+		"alert":        {"org", "json"},
+		"alert set":    {"org", "json"},
+		"alert remove": {"org", "json", "yes"},
+		"limit":        {"org", "json"},
+		"limit set":    {"org", "json", "yes", "stop"},
+		"limit remove": {"org", "json", "yes"},
+		"usage":        {"org", "json", "by", "from", "to"},
 	} {
 		cmd, _, err := root.Find(strings.Fields(path))
 		require.NoError(t, err, path)

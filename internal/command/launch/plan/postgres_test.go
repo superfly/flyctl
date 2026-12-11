@@ -21,7 +21,7 @@ import (
 )
 
 // mockUIEXClient implements uiexutil.Client for testing
-type mockUIEXClient struct{}
+type mockUIEXClient struct{ mock.UiexClient }
 
 func (m *mockUIEXClient) BaseURL() *url.URL {
 	return nil

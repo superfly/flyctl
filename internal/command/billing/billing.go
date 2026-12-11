@@ -24,7 +24,7 @@ func New() *cobra.Command {
 		short = "Show and manage an organization's billing"
 		long  = `Show an organization's billing: its status, plan, credit, this month's
 usage and, for org admins only, its spend alert. The subcommands show its
-credits, buy credit, manage the spend alert and show usage by service, app or
+credits, buy credit, manage the spend alert and spend limit and show usage by service, app or
 Sprite since the 1st of the month 3 months ago.`
 	)
 
@@ -38,6 +38,7 @@ Sprite since the 1st of the month 3 months ago.`
 		newShow(),
 		newCredits(),
 		newAlert(),
+		newLimit(),
 		newUsage(),
 	)
 
@@ -192,5 +193,7 @@ func printOverview(w io.Writer, org *organization, summary *uiex.BillingSummary)
 		fmt.Fprintln(w, "Buy credit to start again: "+next)
 	case org.BillingStatus == gql.BillingStatusCreditsExhausted:
 		fmt.Fprintf(w, "Upgrade to Pay As You Go at https://fly.io/dashboard/%s/billing, or wait until the 1st.\n", org.RawSlug)
+	case org.BillingStatus == gql.BillingStatusSpendLimitReached:
+		fmt.Fprintf(w, "To start Sprites now, raise the limit above this month's usage (fly billing limit set <usd> -o %s) or remove it (fly billing limit remove -o %s).\n", org.RawSlug, org.RawSlug)
 	}
 }
