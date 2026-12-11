@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -20,6 +22,7 @@ import (
 	mcpProxy "github.com/superfly/flyctl/internal/command/mcp/proxy"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flag/flagnames"
+	flyProxy "github.com/superfly/flyctl/proxy"
 )
 
 const (
@@ -483,12 +486,6 @@ func resolveProxy(ctx context.Context, originalUrl string) (string, *exec.Cmd, e
 		return "", nil, fmt.Errorf("unsupported URL scheme: %s", parsedURL.Scheme)
 	}
 
-	// get an available port on the local machine
-	localPort, err := getAvailablePort()
-	if err != nil {
-		return "", nil, fmt.Errorf("error getting available port: %w", err)
-	}
-
 	remoteHost := parsedURL.Hostname()
 
 	remotePort := parsedURL.Port()
@@ -501,7 +498,7 @@ func resolveProxy(ctx context.Context, originalUrl string) (string, *exec.Cmd, e
 		}
 	}
 
-	ports := fmt.Sprintf("%d:%s", localPort, remotePort)
+	ports := fmt.Sprintf("0:%s", remotePort)
 
 	flyctl, err := os.Executable()
 	if err != nil {
@@ -509,36 +506,86 @@ func resolveProxy(ctx context.Context, originalUrl string) (string, *exec.Cmd, e
 	}
 
 	cmd := exec.Command(flyctl, "proxy", ports, remoteHost, "--quiet", "--app", appName)
+	cmd.Env = append(withoutEnv(os.Environ(), flyProxy.ReadyAddressEnvKey), flyProxy.ReadyAddressEnvKey+"=1")
 	cmd.Stdin = nil
-	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
+	readyReader, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", nil, fmt.Errorf("preparing fly proxy readiness: %w", err)
+	}
+	defer readyReader.Close()
 
 	if err := cmd.Start(); err != nil {
-		log.Fatalf("Error running subprocess: %v", err)
+		return "", nil, fmt.Errorf("starting fly proxy: %w", err)
+	}
+	localAddress, err := waitForProxyReady(ctx, readyReader)
+	if err != nil {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+
+		return "", nil, err
 	}
 
 	bindAddr := flag.GetBindAddr(ctx)
+	_, localPort, err := net.SplitHostPort(localAddress)
+	if err != nil {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
 
-	parsedURL.Host = net.JoinHostPort(bindAddr, fmt.Sprintf("%d", localPort))
+		return "", nil, fmt.Errorf("invalid fly proxy address %q: %w", localAddress, err)
+	}
+	port, err := strconv.Atoi(localPort)
+	if err != nil || port < 1 || port > 65535 {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+
+		return "", nil, fmt.Errorf("invalid fly proxy port %q", localPort)
+	}
+	parsedURL.Host = net.JoinHostPort(bindAddr, localPort)
 
 	return parsedURL.String(), cmd, nil
 }
 
-// getAvailablePort finds an available port on the local machine
-func getAvailablePort() (int, error) {
-	addr, err := net.ResolveTCPAddr("tcp", "localhost:0")
-
-	if err != nil {
-		return 0, err
+func waitForProxyReady(ctx context.Context, reader io.Reader) (string, error) {
+	type result struct {
+		address string
+		err     error
 	}
+	resultc := make(chan result, 1)
+	go func() {
+		scanner := bufio.NewScanner(reader)
+		for scanner.Scan() {
+			address, ok := strings.CutPrefix(scanner.Text(), flyProxy.ReadyAddressPrefix)
+			if !ok {
+				continue
+			}
+			if address == "" || strings.ContainsAny(address, "\r\n") {
+				resultc <- result{err: fmt.Errorf("invalid fly proxy readiness response")}
 
-	listener, err := net.ListenTCP("tcp", addr)
+				return
+			}
+			resultc <- result{address: address}
 
-	if err != nil {
-		return 0, err
+			return
+		}
+		err := scanner.Err()
+		if err == nil {
+			err = io.ErrUnexpectedEOF
+		}
+		resultc <- result{err: err}
+	}()
+
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case result := <-resultc:
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if result.err != nil {
+			return "", fmt.Errorf("reading fly proxy readiness: %w", result.err)
+		}
+
+		return result.address, nil
 	}
-
-	defer listener.Close()
-
-	return listener.Addr().(*net.TCPAddr).Port, nil
 }
