@@ -1,7 +1,6 @@
 package scanner
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -38,30 +37,26 @@ func TestJsFrameworkUsesPackageManagerGeneratorCommand(t *testing.T) {
 
 			binDir := t.TempDir()
 			command := tc.command
-			script := fmt.Sprintf(`#!/bin/sh
-if [ "$1" != "%s" ] || [ "$2" != "--port=8080" ]; then
-  echo 'unexpected generator command' >&2
-  exit 1
-fi
+			script := `#!/bin/sh
+printf '%s\n' "$*" > generator-args.txt
 printf 'FROM scratch\n' > Dockerfile
-`, tc.generator)
+`
 			if runtime.GOOS == "windows" {
 				command += ".cmd"
-				script = fmt.Sprintf(`@echo off
-if not "%%~1"=="%s" goto invalid
-if not "%%~2"=="--port=8080" goto invalid
+				script = `@echo off
+>generator-args.txt echo %*
 >Dockerfile echo FROM scratch
 exit /b 0
-:invalid
-1>&2 echo unexpected generator command
-exit /b 1
-`, tc.generator)
+`
 			}
 			require.NoError(t, os.WriteFile(filepath.Join(binDir, command), []byte(script), 0o755))
 			t.Setenv("PATH", binDir)
 
 			err := JsFrameworkCallback("node-app", &SourceInfo{NonInteractive: true}, &plan.LaunchPlan{}, []string{"--port=8080"})
 			require.NoError(t, err)
+			args, err := os.ReadFile("generator-args.txt")
+			require.NoError(t, err)
+			require.Equal(t, tc.generator+" --port=8080", strings.TrimSpace(string(args)))
 
 			dockerfile, err := os.ReadFile("Dockerfile")
 			require.NoError(t, err)
