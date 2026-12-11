@@ -5,10 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
+	"github.com/avast/retry-go/v4"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/machine"
 )
 
@@ -21,7 +24,30 @@ type stagedReplacement struct {
 	started   bool
 }
 
-func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, originalID string, original *fly.Machine, input fly.LaunchMachineInput) (*fly.Machine, error) {
+func retryReplacementCutover(ctx context.Context, retryIf func(error) bool, operation func() error) error {
+	return retry.Do(
+		operation,
+		retry.Context(ctx),
+		retry.Attempts(0), // Retry until the cutover deadline.
+		retry.Delay(500*time.Millisecond),
+		retry.MaxDelay(5*time.Second),
+		retry.DelayType(retry.BackOffDelay),
+		retry.RetryIf(retryIf),
+		retry.LastErrorOnly(true),
+	)
+}
+
+func replacementStartRetryable(err error) bool {
+	if flapsutil.IsTransientFlapsError(err) {
+		return true
+	}
+	var apiErr *flaps.FlapsError
+
+	return errors.As(err, &apiErr) && apiErr.ResponseStatusCode == http.StatusConflict &&
+		strings.Contains(apiErr.Error(), "machine still attempting to start")
+}
+
+func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, originalID string, original machine.LeasableMachine, input fly.LaunchMachineInput) (*fly.Machine, error) {
 	entry, _ := md.stagedReplacements.LoadOrStore(originalID, &stagedReplacement{input: input})
 	stage := entry.(*stagedReplacement)
 	input = stage.input // Keep the original launch intent and secrets version through recovery.
@@ -98,20 +124,32 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 	// Once the replacement is ready, finish the cutover even if a sibling
 	// update fails or the deploy is interrupted. Returning after DELETE may
 	// leave the app with neither Machine serving.
-	cutoverCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), md.waitTimeout)
+	cutoverCtx := context.WithoutCancel(ctx)
+	cancel := func() {}
+	if md.waitTimeout > 0 {
+		cutoverCtx, cancel = context.WithTimeout(cutoverCtx, md.waitTimeout)
+	}
 	defer cancel()
 
 	if !stage.destroyed {
-		var nonce string
-		if original != nil && original.HostStatus != fly.HostStatusUnreachable {
-			nonce = original.LeaseNonce
-		}
 		// Flaps can acknowledge deletion by recording a tombstone when the
 		// host is unreachable. A timeout reaching the old host alone is
 		// insufficient to activate the replacement.
-		var apiErr *flaps.FlapsError
-		if err := md.destroyMachine(cutoverCtx, originalID, nonce); err != nil &&
-			(!errors.As(err, &apiErr) || apiErr.ResponseStatusCode != http.StatusNotFound) {
+		err := retryReplacementCutover(cutoverCtx, flapsutil.IsTransientFlapsError, func() error {
+			var err error
+			if original != nil {
+				err = original.Destroy(cutoverCtx, true)
+			} else {
+				err = md.destroyMachine(cutoverCtx, originalID, "")
+			}
+			var apiErr *flaps.FlapsError
+			if errors.As(err, &apiErr) && apiErr.ResponseStatusCode == http.StatusNotFound {
+				return nil
+			}
+
+			return err
+		})
+		if err != nil {
 			return nil, fmt.Errorf("destroying original Machine %s before activating replacement %s: %w", originalID, replacement.ID, err)
 		}
 		stage.destroyed = true
@@ -121,7 +159,13 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 		restore := input
 		restore.ID = replacement.ID
 		restore.SkipLaunch = true
-		updated, err := md.flapsClient.Update(cutoverCtx, md.app.Name, restore, replacement.LeaseNonce)
+		var updated *fly.Machine
+		err := retryReplacementCutover(cutoverCtx, flapsutil.IsTransientFlapsError, func() error {
+			var err error
+			updated, err = md.flapsClient.Update(cutoverCtx, md.app.Name, restore, replacement.LeaseNonce)
+
+			return err
+		})
 		if err != nil {
 			return nil, fmt.Errorf("restoring automatic start settings on replacement %s: %w", replacement.ID, err)
 		}
@@ -137,12 +181,19 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 	}
 
 	if !input.SkipLaunch && input.Config.Schedule == "" && !stage.started {
-		if _, err := md.flapsClient.Start(cutoverCtx, md.app.Name, replacement.ID, replacement.LeaseNonce); err != nil {
+		err := retryReplacementCutover(cutoverCtx, replacementStartRetryable, func() error {
+			_, err := md.flapsClient.Start(cutoverCtx, md.app.Name, replacement.ID, replacement.LeaseNonce)
+
+			return err
+		})
+		if err != nil {
 			return nil, fmt.Errorf("starting replacement Machine %s: %w", replacement.ID, err)
 		}
 		stage.started = true
 	}
-	if err := md.flapsClient.Uncordon(cutoverCtx, md.app.Name, replacement.ID, replacement.LeaseNonce); err != nil {
+	if err := retryReplacementCutover(cutoverCtx, flapsutil.IsTransientFlapsError, func() error {
+		return md.flapsClient.Uncordon(cutoverCtx, md.app.Name, replacement.ID, replacement.LeaseNonce)
+	}); err != nil {
 		return nil, fmt.Errorf("uncordoning replacement Machine %s: %w", replacement.ID, err)
 	}
 	accepted := *stage.machine

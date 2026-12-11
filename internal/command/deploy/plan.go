@@ -699,7 +699,11 @@ func (md *machineDeployment) updateMachineWChecks(ctx context.Context, oldMachin
 
 	if staged, ok := md.stagedReplacements.Load(plannedID); ok && newMachine != nil {
 		sl.LogStatus(statuslogger.StatusRunning, fmt.Sprintf("Resuming replacement for %s", plannedID))
-		machine, err = md.replaceMachineCreateFirst(ctx, plannedID, oldMachine, staged.(*stagedReplacement).input)
+		var original mach.LeasableMachine
+		if oldMachine != nil {
+			original = mach.NewLeasableMachine(md.flapsClient, md.io, md.app.Name, oldMachine, false)
+		}
+		machine, err = md.replaceMachineCreateFirst(ctx, plannedID, original, staged.(*stagedReplacement).input)
 	} else {
 		machine, lease, err = md.updateOrCreateMachine(ctx, oldMachine, newMachine, skipLaunch, sl)
 	}

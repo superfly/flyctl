@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"sync"
 	"testing"
 	"time"
@@ -434,7 +435,7 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 					require.True(t, input.Kill)
 					require.Empty(t, nonce)
 					if tc.fault == "delete-denied" {
-						return timeout
+						return &flaps.FlapsError{ResponseStatusCode: http.StatusForbidden, OriginalError: fmt.Errorf("deletion denied")}
 					}
 					if originalDeleted {
 						return &flaps.FlapsError{ResponseStatusCode: 404, OriginalError: fmt.Errorf("already deleted")}
@@ -519,6 +520,75 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 			require.Equal(t, tc.want, calls)
 		})
 	}
+}
+
+func TestCreateFirstReplacementUsesHeldLeaseAndFinishesCutover(t *testing.T) {
+	ctx := withQuietIOStreams(t.Context())
+	timeout := &flaps.FlapsError{ResponseStatusCode: http.StatusRequestTimeout, OriginalError: fmt.Errorf("upstream timeout")}
+	original := &fly.Machine{
+		ID: "original", State: fly.MachineStateStarted, HostStatus: fly.HostStatusOk,
+		Config: &fly.MachineConfig{Image: "old"},
+	}
+	var destroyCalls, startCalls, uncordonCalls int
+	client := &mock.FlapsClient{
+		AcquireLeaseFunc: func(context.Context, string, string, *int) (*fly.MachineLease, error) {
+			return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: "original-lease"}}, nil
+		},
+		LaunchFunc: func(_ context.Context, _ string, input fly.LaunchMachineInput) (*fly.Machine, error) {
+			return &fly.Machine{ID: "replacement", State: fly.MachineStateStopped, Config: input.Config, LeaseNonce: "replacement-lease", Cordoned: true}, nil
+		},
+		WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error { return nil },
+		DestroyFunc: func(_ context.Context, _ string, input fly.RemoveMachineInput, nonce string) error {
+			require.Equal(t, "original", input.ID)
+			require.Equal(t, "original-lease", nonce)
+			destroyCalls++
+			if destroyCalls == 1 {
+				return timeout
+			}
+
+			return &flaps.FlapsError{ResponseStatusCode: http.StatusNotFound, OriginalError: fmt.Errorf("already deleted")}
+		},
+		StartFunc: func(context.Context, string, string, string) (*fly.MachineStartResponse, error) {
+			startCalls++
+			switch startCalls {
+			case 1:
+				return nil, timeout
+			case 2:
+				return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusConflict, OriginalError: fmt.Errorf("machine still attempting to start")}
+			}
+
+			return &fly.MachineStartResponse{}, nil
+		},
+		UncordonFunc: func(context.Context, string, string, string) error {
+			uncordonCalls++
+			if uncordonCalls == 1 {
+				return timeout
+			}
+
+			return nil
+		},
+		ReleaseLeaseFunc: func(context.Context, string, string, string) error { return nil },
+	}
+	lm := machine.NewLeasableMachine(client, iostreams.FromContext(ctx), "test", original, false)
+	require.NoError(t, lm.AcquireLease(ctx, time.Minute))
+	require.True(t, lm.HasLease())
+	require.Empty(t, lm.Machine().LeaseNonce)
+	entry := &machineUpdateEntry{
+		leasableMachine: lm,
+		launchInput: &fly.LaunchMachineInput{
+			Config: &fly.MachineConfig{Image: "new"},
+		},
+	}
+	md := &machineDeployment{
+		flapsClient: client, io: iostreams.FromContext(ctx), app: &flaps.App{Name: "test"},
+		waitTimeout: 5 * time.Second, leaseTimeout: time.Minute,
+	}
+
+	require.NoError(t, md.updateMachineByReplace(ctx, entry))
+	require.Equal(t, "replacement", entry.leasableMachine.Machine().ID)
+	require.Equal(t, 2, destroyCalls)
+	require.Equal(t, 3, startCalls)
+	require.Equal(t, 2, uncordonCalls)
 }
 
 func TestSpotReplacementKeepsDeleteFirstBehavior(t *testing.T) {

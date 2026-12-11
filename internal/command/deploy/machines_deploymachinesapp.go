@@ -1177,7 +1177,7 @@ func (md *machineDeployment) updateMachineByReplace(ctx context.Context, e *mach
 
 	lm := e.leasableMachine
 	if len(lm.Machine().GetConfig().Mounts) == 0 && len(e.launchInput.Config.Mounts) == 0 && e.launchInput.Config.Spot == nil {
-		replacement, err := md.replaceMachineCreateFirst(ctx, lm.Machine().ID, lm.Machine(), *e.launchInput)
+		replacement, err := md.replaceMachineCreateFirst(ctx, lm.Machine().ID, lm, *e.launchInput)
 		if err != nil {
 			return err
 		}
