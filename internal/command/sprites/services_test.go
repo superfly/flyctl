@@ -93,6 +93,47 @@ func TestServicesSendAPIVersion(t *testing.T) {
 	}
 }
 
+func TestServicesListShortensLongCommands(t *testing.T) {
+	script := "/bin/sh -lc echo " + strings.Repeat("aWRsZT0w", 50) + " | base64 -d | /bin/sh"
+	api := newFakeAPI(t, withBackend("sprites_2", func(w http.ResponseWriter, r *http.Request) {
+		writeJSONResponse(w, map[string]any{"data": map[string]any{
+			"awake": map[string]any{"desired_state": "running", "process": map[string]any{"shell": script}},
+		}})
+	}))
+
+	e := newEnv(t, newServicesList(), "dev")
+	require.NoError(t, runServicesList(e.ctx, testSession(api)))
+
+	out := e.out.String()
+	assert.NotContains(t, out, script)
+	assert.Contains(t, out, shorten(script, listCommandWidth))
+	assert.Equal(t, listCommandWidth, len([]rune(shorten(script, listCommandWidth))))
+	assert.Equal(t, "bin/server", shorten("bin/server", listCommandWidth), "a short command is left alone")
+}
+
+func TestServicesStatusEndpointOnly(t *testing.T) {
+	api := newFakeAPI(t, withBackend("sprites_2", func(w http.ResponseWriter, r *http.Request) {
+		writeJSONResponse(w, map[string]any{"data": map[string]any{
+			"desired_state": "running",
+			"restart":       "always",
+			"endpoint":      map[string]any{"port": 8080, "protocol": "http"},
+			"public_url":    "https://http--dev--default--acme.sprites.app",
+			"runtime":       map[string]any{"running": false, "status": "stopped", "restart_count": 0},
+		}})
+	}))
+
+	// The default http service has an endpoint and no process; calling it
+	// stopped reads as a broken service.
+	e := newEnv(t, newServicesStatus(), "dev", "http")
+	require.NoError(t, runServicesStatus(e.ctx, testSession(api)))
+
+	out := e.out.String()
+	assert.Contains(t, out, "Process:             none (serves whatever listens on port 8080)\n")
+	assert.Contains(t, out, "Public URL:          https://http--dev--default--acme.sprites.app\n")
+	assert.NotContains(t, out, "Running:")
+	assert.NotContains(t, out, "stopped")
+}
+
 func TestServicesListJSON(t *testing.T) {
 	api := newFakeAPI(t, withBackend("sprites_2", func(w http.ResponseWriter, r *http.Request) {
 		writeJSONResponse(w, map[string]any{"data": map[string]any{}})
