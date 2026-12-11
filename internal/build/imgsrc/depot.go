@@ -34,6 +34,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 var _ imageBuilder = (*DepotBuilder)(nil)
@@ -247,7 +248,7 @@ func depotBuildAttempt(ctx context.Context, streams *iostreams.IOStreams, opts I
 	link = streams.CreateLink("Build Summary: ", build.BuildURL)
 	tb.Done(link)
 
-	image, err := newDeploymentImage(ctx, buildkitClient, res, opts.Tag, hostname)
+	image, err := newDeploymentImage(ctx, buildkitClient, res, opts.Tag, hostname, false)
 
 	return image, false, err
 }
@@ -482,7 +483,7 @@ func isMissingCompressionBlob(err error, compression string) bool {
 	return ok && st.Code() == codes.Unknown && st.Message() == fmt.Sprintf("failed to get compression blob %q: not found", compression)
 }
 
-func newDeploymentImage(ctx context.Context, c *client.Client, res *client.SolveResponse, tag, builderHostname string) (*DeploymentImage, error) {
+func newDeploymentImage(ctx context.Context, c *client.Client, res *client.SolveResponse, tag, builderHostname string, allowRegistryRead bool) (*DeploymentImage, error) {
 	id := res.ExporterResponse["containerimage.digest"]
 	encoded := res.ExporterResponse["containerimage.descriptor"]
 	output, err := base64.StdEncoding.DecodeString(encoded)
@@ -498,10 +499,21 @@ func newDeploymentImage(ctx context.Context, c *client.Client, res *client.Solve
 
 	// Standard Buildkit doesn't attach manifest contents to the descriptor.
 	if descriptor.Annotations.RawManifest == "" {
-		descriptor.Annotations.RawManifest, err = readContent(ctx, c.ContentClient(), descriptor)
+		manifest, err := readContent(ctx, c.ContentClient(), descriptor)
+		if allowRegistryRead && status.Code(err) == codes.NotFound {
+			// The worker may drop the manifest after publishing it. Read the
+			// exact digest from the registry where the build pushed it.
+			var registryErr error
+			manifest, registryErr = readPushedBuildkitManifest(ctx, tag, descriptor.Digest)
+			if registryErr != nil {
+				return nil, fmt.Errorf("reading pushed BuildKit manifest: %w (worker read: %w)", registryErr, err)
+			}
+			err = nil
+		}
 		if err != nil {
 			return nil, err
 		}
+		descriptor.Annotations.RawManifest = manifest
 	}
 
 	image := &DeploymentImage{

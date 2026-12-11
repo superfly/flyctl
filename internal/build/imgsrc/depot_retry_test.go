@@ -102,7 +102,11 @@ func TestDepotBuildRetry(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			recorder.Reset()
 			t.Setenv("TMPDIR", t.TempDir())
-			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			testTimeout := 10 * time.Second
+			if tc.firstNotReady {
+				testTimeout = 20 * time.Second
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), testTimeout)
 			defer cancel()
 			streams, _, _, stderr := iostreams.Test()
 			ctx = iostreams.NewContext(ctx, streams)
@@ -215,11 +219,14 @@ func TestDepotBuildRetry(t *testing.T) {
 			dir := t.TempDir()
 			dockerfile := filepath.Join(dir, "Dockerfile")
 			require.NoError(t, os.WriteFile(dockerfile, []byte("FROM scratch\n"), 0o600))
-			provisionTimeout := depotProvisionTimeout
-			if tc.firstNotReady {
-				provisionTimeout = time.Second
+			attempt := func(ctx context.Context, streams *iostreams.IOStreams, opts ImageOptions, dockerfilePath string, state *build, scope depotBuilderScope, timeout time.Duration) (*DeploymentImage, bool, error) {
+				if tc.firstNotReady && attempts == 0 {
+					// Only the worker that never becomes ready needs a short provisioning deadline.
+					timeout = 5 * time.Second
+				}
+				return depotBuildAttempt(ctx, streams, opts, dockerfilePath, state, scope, timeout)
 			}
-			image, err := depotBuild(ctx, streams, ImageOptions{WorkingDir: dir, DockerfilePath: dockerfile, Tag: "registry.example/app:deploy"}, dockerfile, newBuild(42, false), DepotBuilderScopeOrganization, provisionTimeout)
+			image, err := depotBuildWithAttempt(ctx, streams, ImageOptions{WorkingDir: dir, DockerfilePath: dockerfile, Tag: "registry.example/app:deploy"}, dockerfile, newBuild(42, false), DepotBuilderScopeOrganization, depotProvisionTimeout, attempt)
 			if tc.wantError == "" {
 				require.NoError(t, err)
 				require.Equal(t, digest, image.ID)
@@ -258,7 +265,8 @@ func TestDepotBuildRetry(t *testing.T) {
 				case id == first && tc.firstAcquireErr:
 					require.Contains(t, result.GetError().GetError(), "Invalid token")
 				case id == first && tc.firstNotReady:
-					require.Contains(t, result.GetError().GetError(), "context deadline exceeded")
+					require.Contains(t, result.GetError().GetError(), "timed out connecting to machine: context deadline exceeded")
+					require.Contains(t, result.GetError().GetError(), "worker not ready")
 				case status.Code(attemptErr) == codes.Canceled:
 					require.NotNil(t, result.GetCanceled())
 				case attemptErr != nil || badCA:
