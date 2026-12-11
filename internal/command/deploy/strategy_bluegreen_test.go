@@ -1304,3 +1304,85 @@ func TestBlueGreenQuotaRejection(t *testing.T) {
 		})
 	}
 }
+
+func TestBlueGreenRollbackAfterPlacementFailure(t *testing.T) {
+	placementErr := errors.New("machine placement is still in progress")
+	notFound := &flaps.FlapsError{ResponseStatusCode: http.StatusNotFound, OriginalError: errors.New("404 not found")}
+	client := &mockFlapsClient{}
+	launches := 0
+	client.LaunchFunc = func(_ context.Context, _ string, in fly.LaunchMachineInput) (*fly.Machine, error) {
+		launches++
+		if launches == 5 {
+			// Another deploy in the same second can share the timestamp tag.
+			client.machines = []*fly.Machine{{ID: "other-deploy-green", Config: &fly.MachineConfig{
+				Metadata: map[string]string{
+					fly.MachineConfigMetadataKeyFlyctlBGTag: in.Config.Metadata[fly.MachineConfigMetadataKeyFlyctlBGTag],
+					flyctlBGLaunchIDMetadataKey:             "other-launch",
+				},
+			}}}
+			return nil, placementErr
+		}
+		return &fly.Machine{ID: fmt.Sprintf("green-%d", launches), Config: in.Config}, nil
+	}
+	client.destroyFunc = func(id string) error {
+		switch id {
+		case "green-2":
+			return notFound
+		case "green-3":
+			return errors.New("lease conflict")
+		}
+		return nil
+	}
+	fixture := newBlueGreenStrategy(client, 5)
+	defer fixture.ctrlcHook.Done()
+	var stderr bytes.Buffer
+	fixture.io.ErrOut = &stderr
+	md := &machineDeployment{
+		app: fixture.app, io: fixture.io, colorize: fixture.colorize,
+		flapsClient: client, maxConcurrent: 1,
+	}
+	err := md.updateUsingBlueGreenStrategy(t.Context(), fixture.blueMachines)
+	assert.ErrorIs(t, err, placementErr)
+	assert.ErrorIs(t, err, ErrCreateGreenMachine)
+	var attempted []string
+	for _, call := range client.destroyCalls {
+		attempted = append(attempted, call.input.ID)
+	}
+	assert.Equal(t, []string{"green-1", "green-2", "green-3", "green-4"}, attempted)
+	assert.Contains(t, stderr.String(), "green-2: 404 not found")
+	assert.Contains(t, stderr.String(), "green-3: lease conflict")
+	assert.NotContains(t, stderr.String(), "Deleted machine green-2")
+	assert.NotContains(t, stderr.String(), "Deleted machine green-3")
+	assert.Contains(t, stderr.String(), "Deleted machine green-4")
+}
+
+func TestBlueGreenRollbackCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	client := &mockFlapsClient{}
+	bg := newBlueGreenStrategy(client, 3)
+	defer bg.ctrlcHook.Done()
+	bg.greenMachines, bg.blueMachines = bg.blueMachines, nil
+	client.destroyFunc = func(string) error {
+		cancel()
+		return ctx.Err()
+	}
+	err := bg.Rollback(ctx, ErrCreateGreenMachine)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Len(t, client.destroyCalls, 1)
+	assert.ErrorContains(t, err, "could not destroy green machine 1: context canceled")
+	assert.ErrorContains(t, err, "skipped green machine 2: context canceled")
+	assert.ErrorContains(t, err, "skipped green machine 3: context canceled")
+}
+
+func TestBlueGreenRollbackAfterTrafficSwitch(t *testing.T) {
+	client := &mockFlapsClient{}
+	bg := newBlueGreenStrategy(client, 1)
+	defer bg.ctrlcHook.Done()
+	bg.greenMachines, bg.blueMachines = bg.blueMachines, nil
+	bg.rollbackLog.canDeleteGreenMachines = false
+	for _, cause := range []error{ErrAborted, ErrCordonBlueMachines, ErrDestroyBlueMachines} {
+		require.NoError(t, bg.Rollback(t.Context(), cause))
+	}
+	assert.Empty(t, client.destroyCalls)
+}

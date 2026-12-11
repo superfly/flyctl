@@ -876,9 +876,9 @@ func (md *machineDeployment) updateUsingBlueGreenStrategy(ctx context.Context, u
 	bg := BlueGreenStrategy(md, updateEntries)
 	if err := bg.Deploy(ctx); err != nil {
 		if rollbackErr := bg.Rollback(ctx, err); rollbackErr != nil {
-			fmt.Fprintf(md.io.ErrOut, "Error in rollback: %s\n", rollbackErr)
+			fmt.Fprintf(md.io.ErrOut, "Rollback incomplete: %s\n", rollbackErr)
 
-			return rollbackErr
+			return err
 		}
 
 		return suggestChangeWaitTimeout(err, "wait-timeout")
