@@ -102,6 +102,37 @@ func argAfter(args []string, name string) string {
 	return ""
 }
 
+func TestLegacyDeploymentCommandsRemainCallable(t *testing.T) {
+	cmd := New()
+
+	launch, _, err := cmd.Find([]string{"launch"})
+	require.NoError(t, err)
+	require.Equal(t, "launch", launch.Name())
+	require.NotEmpty(t, launch.Deprecated)
+	require.NotNil(t, launch.RunE)
+
+	wrap, _, err := cmd.Find([]string{"wrap"})
+	require.NoError(t, err)
+	require.Equal(t, "wrap", wrap.Name())
+	require.True(t, wrap.Hidden)
+	require.NotNil(t, wrap.RunE)
+}
+
+func TestMCPHelpOmitsLegacyDeploymentCommands(t *testing.T) {
+	cmd := New()
+	require.NotContains(t, cmd.Short, "deploy")
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"--help"})
+
+	require.NoError(t, cmd.Execute())
+	require.NotContains(t, out.String(), "launch")
+	require.NotContains(t, out.String(), "wrap")
+	require.Contains(t, out.String(), "fly setup agent")
+	require.Contains(t, out.String(), "local compatibility server")
+}
+
 func TestAddWithoutClientLeavesSecretsAlone(t *testing.T) {
 	calls := recordFlyctl(t)
 	ctx := testCommand(t, NewAdd(), "--url", "https://my-mcp.fly.dev")
