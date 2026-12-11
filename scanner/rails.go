@@ -18,7 +18,6 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-var healthcheck_channel = make(chan string)
 var bundle, ruby string
 
 func configureRails(sourceDir string, config *ScannerConfig) (*SourceInfo, error) {
@@ -77,6 +76,12 @@ func configureRails(sourceDir string, config *ScannerConfig) (*SourceInfo, error
 		Port:                 3000,
 		ConsoleCommand:       "/rails/bin/rails console",
 		AutoInstrumentErrors: true,
+	}
+	railsRuby := ruby
+	s.PreLaunchCallback = func() error {
+		setRailsHealthCheck(sourceDir, railsRuby, s)
+
+		return nil
 	}
 
 	// add ruby version
@@ -246,7 +251,6 @@ func configureRails(sourceDir string, config *ScannerConfig) (*SourceInfo, error
 	// if the app does not use Rails encrypted credentials.  Rails v6 added
 	// support for multi-environment credentials.  Use the Rails searching
 	// sequence for production credentials to determine the RAILS_MASTER_KEY.
-	binrails := filepath.Join("bin", "rails")
 	masterKey, err := os.ReadFile("config/credentials/production.key")
 	if err != nil {
 		masterKey, err = os.ReadFile("config/master.key")
@@ -261,20 +265,6 @@ func configureRails(sourceDir string, config *ScannerConfig) (*SourceInfo, error
 			},
 		}
 	} else {
-		if _, err = os.Stat(binrails); errors.Is(err, os.ErrNotExist) {
-			// find absolute path to rake executable
-			binrails, err = exec.LookPath("rake")
-			if err != nil {
-				if errors.Is(err, exec.ErrDot) {
-					binrails, err = filepath.Abs(binrails)
-				}
-
-				if err != nil {
-					return nil, errors.Wrap(err, "failure finding rake executable")
-				}
-			}
-		}
-
 		// support Rails 4 through 5.1 applications, ones that started out
 		// there and never were fully upgraded, and ones that intentionally
 		// avoid using Rails encrypted credentials.
@@ -308,33 +298,6 @@ https://docs.fly.io/rails/getting-started/existing#access-to-environment-variabl
 
 Once ready: run 'fly deploy' to deploy your Rails app.
 `
-	}
-
-	// fetch healthcheck route in a separate thread
-	// Skip in tests to avoid file handle issues on Windows during cleanup
-	if config.SkipHealthcheck {
-		// Send empty value immediately to avoid blocking code that reads from the channel
-		go func() {
-			healthcheck_channel <- ""
-		}()
-	} else {
-		go func() {
-			ruby, err := exec.LookPath("ruby")
-			if err != nil {
-				healthcheck_channel <- ""
-
-				return
-			}
-
-			out, err := exec.Command(ruby, binrails, "runner",
-				"puts Rails.application.routes.url_helpers.rails_health_check_path").Output()
-
-			if err == nil {
-				healthcheck_channel <- strings.TrimSpace(string(out))
-			} else {
-				healthcheck_channel <- ""
-			}
-		}()
 	}
 
 	return s, nil
@@ -624,13 +587,38 @@ The following comand can be used to update your Dockerfile:
 		}
 	}
 
-	// add HealthCheck (if found)
-	srcInfo.HttpCheckPath = <-healthcheck_channel
+	return nil
+}
+
+func setRailsHealthCheck(sourceDir, rubyPath string, srcInfo *SourceInfo) {
+	if rubyPath == "" {
+		return
+	}
+
+	runner := filepath.Join("bin", "rails")
+	if _, err := os.Stat(filepath.Join(sourceDir, runner)); errors.Is(err, os.ErrNotExist) {
+		var err error
+		runner, err = exec.LookPath("rake")
+		if errors.Is(err, exec.ErrDot) {
+			runner, err = filepath.Abs(runner)
+		}
+		if err != nil {
+			return
+		}
+	}
+
+	cmd := exec.Command(rubyPath, runner, "runner",
+		"puts Rails.application.routes.url_helpers.rails_health_check_path")
+	cmd.Dir = sourceDir
+	out, err := cmd.Output()
+	if err != nil {
+		return
+	}
+
+	srcInfo.HttpCheckPath = strings.TrimSpace(string(out))
 	if srcInfo.HttpCheckPath != "" {
 		srcInfo.HttpCheckHeaders = map[string]string{"X-Forwarded-Proto": "https"}
 	}
-
-	return nil
 }
 
 func RailsFailureCallback(err error) error {
