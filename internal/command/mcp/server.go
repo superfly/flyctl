@@ -163,6 +163,7 @@ configures.
 
 	cmd := command.New(usage, short, long, runServer)
 	cmd.Args = cobra.ExactArgs(0)
+	cmd.Hidden = true
 
 	flag.Add(cmd,
 		flag.Bool{
@@ -318,9 +319,7 @@ func runServer(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if policy == serverPolicyLegacy {
-		fmt.Fprintln(os.Stderr, "Warning: the legacy fly mcp server default exposes mutating tools; use --read-only or --allow-write explicitly")
-	}
+	fmt.Fprintln(os.Stderr, localServerMigrationWarning(policy))
 
 	// Create MCP server
 	srv := server.NewMCPServer(
@@ -617,6 +616,15 @@ func runServer(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+func localServerMigrationWarning(policy serverPolicy) string {
+	warning := "Warning: fly mcp server is deprecated and will be removed; run `fly setup agent` to configure supported clients, then remove or disable this local entry after confirming the hosted Fly MCP server works"
+	if policy == serverPolicyLegacy {
+		warning += ". The legacy default exposes mutating tools; use --read-only or --allow-write explicitly"
+	}
+
+	return warning
 }
 
 func localProxyArgs(port int, stream bool) []string {
