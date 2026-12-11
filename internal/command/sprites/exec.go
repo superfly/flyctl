@@ -256,6 +256,11 @@ func runExec(ctx context.Context, s *session) error {
 		return err
 	}
 
+	// An upload may be what starts the sprite, so the wait counts from
+	// before it.
+	connected := noticeSlowStart(io, sprite.Name())
+	defer connected()
+
 	if err := uploadFiles(ctx, io, sprite, dir, files); err != nil {
 		return err
 	}
@@ -292,11 +297,14 @@ func runExec(ctx context.Context, s *session) error {
 	}
 
 	if post {
+		// The request lasts as long as the command, so the sprite's start
+		// can't be told apart from the command's own run.
+		connected()
+
 		return runExecHTTP(ctx, s, sprite.Name(), opts)
 	}
 
-	opts.connected = noticeSlowStart(io, sprite.Name())
-	defer opts.connected()
+	opts.connected = connected
 
 	return runRemote(ctx, sprite, opts)
 }

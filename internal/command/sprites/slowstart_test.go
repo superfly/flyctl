@@ -5,6 +5,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -86,6 +87,25 @@ func TestExecNoticesSlowStart(t *testing.T) {
 
 	require.NoError(t, runExec(e.ctx, api.session()))
 	assert.Contains(t, e.errOut.String(), "Still connecting to sprite dev.")
+}
+
+// An upload before the command may be what starts the sprite.
+func TestExecNoticesSlowStartWhileUploading(t *testing.T) {
+	noticeSlowStartAfter(t, 50*time.Millisecond)
+
+	api := newSpritesAPI(t)
+	sp := api.addSprite("dev")
+	api.startDelay = 300 * time.Millisecond
+
+	local := filepath.Join(t.TempDir(), "setup.sh")
+	require.NoError(t, os.WriteFile(local, []byte("true"), 0o644))
+
+	e := newEnv(t, newExec(), "--sprite", "dev", "--file", local+":/tmp/setup.sh", "true")
+	e.ios.SetStderrTTY(true)
+
+	require.NoError(t, runExec(e.ctx, api.session()))
+	assert.Contains(t, sp.files, "/tmp/setup.sh")
+	assert.True(t, strings.HasPrefix(e.errOut.String(), "Still connecting to sprite dev."), e.errOut.String())
 }
 
 // The terminal is made raw after stop, so nothing may be printed past it.

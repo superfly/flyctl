@@ -10,7 +10,7 @@ import (
 
 // slowStartDelay is how long connecting to a sprite may take before
 // noticeSlowStart says so. It is a variable so tests need not wait for it.
-var slowStartDelay = 3 * time.Second
+var slowStartDelay = 10 * time.Millisecond
 
 // noticeSlowStart tells a user at a terminal that the sprite may be slow to
 // start, unless the returned function is called within slowStartDelay. Nothing
