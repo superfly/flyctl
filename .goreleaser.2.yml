@@ -98,33 +98,24 @@ archives:
     wrap_in_directory: false
     format: zip
 
-dockers_v2:
-  - id: flyctl
-    ids: [linux]
-    dockerfile: Dockerfile.goreleaser-v2
-    images:
-      - flyio/flyctl
-      - ghcr.io/superfly/flyctl
-    tags:
-      - "v{{ .Version }}"
-      - "{{ if not .Prerelease }}latest{{ end }}"
-    platforms: [linux/amd64]
-    sbom: false
-    flags: ["--provenance=false"]
-  - id: mcp
-    ids: [linux]
-    dockerfile: Dockerfile.mcp.goreleaser-v2
-    images:
-      - flyio/mcp
-      - ghcr.io/superfly/mcp
-    tags:
-      - "v{{ .Version }}"
-      - "{{ if not .Prerelease }}latest{{ end }}"
-    platforms: [linux/amd64]
-    sbom: false
-    flags: ["--provenance=false"]
+dockers:
+  - goos: linux
+    goarch: amd64
+    image_templates:
+      - "flyio/flyctl:latest"
+      - "flyio/flyctl:v{{ .Version }}"
+      - "ghcr.io/superfly/flyctl:latest"
+      - "ghcr.io/superfly/flyctl:v{{ .Version }}"
+    skip_push: auto
+  - goos: linux
+    goarch: amd64
+    dockerfile: Dockerfile.mcp
+    image_templates:
+      - "flyio/mcp:latest"
+      - "flyio/mcp:v{{ .Version }}"
+      - "ghcr.io/superfly/mcp:latest"
+      - "ghcr.io/superfly/mcp:v{{ .Version }}"
+    skip_push: auto
 
 release:
   disable: false
-  prerelease: auto
-  make_latest: "{{ if .Prerelease }}false{{ else }}true{{ end }}"

@@ -6,8 +6,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  actions: write
-  contents: read
+  contents: write
 
 jobs:
   release:
@@ -21,23 +20,10 @@ jobs:
           fetch-depth: "0"
 
       - name: Bump version
-        id: bump
         uses: superfly/github-tag-action@8bc39420fb4de4bbf8b749279629e8f1fb380a86 # v1.67.0-fork
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           WITH_V: true
           VERBOSE: true
           DEFAULT_BUMP: "patch"
-          DRY_RUN: true
           GIT_API_TAGGING: false
-      - name: Publish release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_TAG: ${{ steps.bump.outputs.new_tag }}
-        run: |
-          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
-            exit 0
-          fi
-          gh workflow run publish-release.yml --ref master \
-            -f "release_tag=$RELEASE_TAG" \
-            -f "release_sha=$GITHUB_SHA"

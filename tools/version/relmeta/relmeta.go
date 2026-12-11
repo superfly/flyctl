@@ -115,7 +115,7 @@ func GenerateReleaseMeta(dir string, stillOnSemver bool) (release.Meta, error) {
 	output.Channel = channel
 	fmt.Fprintln(os.Stderr, "channel:", channel)
 
-	currentTag, err := repo.currentTag(ref, commit)
+	currentTag, err := repo.currentTag(commit)
 	if err != nil {
 		return output, err
 	}

@@ -118,10 +118,6 @@ func (r *gitRepo) branchFromDetachedHEAD() (string, error) {
 }
 
 func (r *gitRepo) gitRef() (string, error) {
-	if ref := os.Getenv("FLYCTL_RELEASE_REF"); ref != "" {
-		return ref, nil
-	}
-
 	ref := os.Getenv("GITHUB_REF")
 	if ref != "" {
 		return ref, nil
@@ -160,19 +156,7 @@ func (r *gitRepo) RefreshTags() error {
 	return err
 }
 
-func (r *gitRepo) currentTag(ref, sha string) (string, error) {
-	if tag, ok := strings.CutPrefix(ref, "refs/tags/"); ok {
-		commit, err := r.runGit("rev-list", "-n", "1", tag)
-		if err != nil {
-			return "", err
-		}
-		if commit != sha {
-			return "", fmt.Errorf("tag %q points to %s, not %s", tag, commit, sha)
-		}
-
-		return tag, nil
-	}
-
+func (r *gitRepo) currentTag(sha string) (string, error) {
 	out, err := r.runGit("tag", "--points-at", sha, "v*")
 	if err != nil {
 		return "", err
