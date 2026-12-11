@@ -9,6 +9,7 @@ import (
 var IPCommands = []FlyCommand{
 	{
 		ToolName:        "fly-ips-allocate-v4",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Allocate an IPv4 address to the application. Dedicated IPv4 addresses cost $2/mo.",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -57,6 +58,7 @@ var IPCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-ips-allocate-v6",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Allocate an IPv6 address to the application",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -120,6 +122,7 @@ var IPCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-ips-list",
+		Access:          ToolAccessReadOnly,
 		ToolDescription: "List all IP addresses allocated to the application",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -146,6 +149,7 @@ var IPCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-ips-release",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Release one or more IP addresses from the application",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -187,6 +191,7 @@ var IPCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-ips-private",
+		Access:          ToolAccessReadOnly,
 		ToolDescription: "List instances' private IP addresses, accessible from within the Fly network",
 		ToolArgs: map[string]FlyArg{
 			"app": {

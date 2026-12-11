@@ -16,10 +16,20 @@ package mcpServer
 // expressed as a slice of strings.  The builder should return an error if there is an issue
 // building the command line arguments, or if the arguments are invalid.
 
-// FlyCommand represents a command for the Fly MCP server
+// ToolAccess describes whether an MCP tool may change Fly state.
+type ToolAccess uint8
+
+const (
+	ToolAccessUnspecified ToolAccess = iota
+	ToolAccessReadOnly
+	ToolAccessMutating
+)
+
+// FlyCommand represents a command for the Fly MCP server.
 type FlyCommand struct {
 	ToolName        string
 	ToolDescription string
+	Access          ToolAccess
 	ToolArgs        map[string]FlyArg
 	Builder         func(args map[string]string) ([]string, error)
 }
