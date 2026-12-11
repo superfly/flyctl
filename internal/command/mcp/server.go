@@ -144,8 +144,9 @@ process; they cannot be stored in a separate HTTP proxy client entry.
 
 With a client flag (such as ` + "`--claude`" + `) or ` + "`--config`" + `, the server doesn't
 start: instead an entry named "flyctl" (or ` + "`--server`" + `) is written to that
-client's config, which runs ` + "`fly mcp server`" + `. With ` + "`--stream`" + ` or ` + "`--sse`" + `,
-the entry instead connects to 127.0.0.1 at ` + "`--port`" + `; start that
+client's config, which runs ` + "`fly mcp server --read-only`" + ` by default. Pass
+` + "`--allow-write`" + ` to expose the complete tool set. With ` + "`--stream`" + ` or
+` + "`--sse`" + `, the entry instead connects to 127.0.0.1 at ` + "`--port`" + `; start that
 server separately, by running this command with the same transport and port
 and no client flag. The server uses the Fly access token supplied when it
 starts. Use the same access-policy flag when starting a separately configured
@@ -251,8 +252,12 @@ func runServer(ctx context.Context) error {
 		}
 
 		if len(configs) > 0 {
+			configArgs := args
+			if !stream && !sse && policy == serverPolicyLegacy {
+				configArgs = []string{"mcp", "server", "--read-only"}
+			}
 			for _, config := range configs {
-				if err := UpdateConfig(ctx, config.Path, config.ConfigName, server, flyctl, args); err != nil {
+				if err := UpdateConfig(ctx, config.Path, config.ConfigName, server, flyctl, configArgs); err != nil {
 					return fmt.Errorf("failed to update MCP client config %s: %w", config.Path, err)
 				}
 			}

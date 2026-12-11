@@ -104,7 +104,7 @@ func TestServerConfigPreservesExplicitPolicy(t *testing.T) {
 		args []string
 		want []string
 	}{
-		{name: "legacy", want: []string{"mcp", "server"}},
+		{name: "default", want: []string{"mcp", "server", "--read-only"}},
 		{name: "read-only", args: []string{"--read-only"}, want: []string{"mcp", "server", "--read-only"}},
 		{name: "allow-write", args: []string{"--allow-write"}, want: []string{"mcp", "server", "--allow-write"}},
 	} {
@@ -126,6 +126,26 @@ func TestServerConfigRejectsHTTPPolicyThatCannotBeStored(t *testing.T) {
 
 			require.ErrorContains(t, runServer(ctx), "cannot be stored in an HTTP proxy config")
 			require.NoFileExists(t, path)
+		})
+	}
+}
+
+func TestServerHTTPConfigKeepsProxyEntry(t *testing.T) {
+	for _, test := range []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{name: "stream", args: []string{"--stream"}, want: localProxyArgs(8080, true)},
+		{name: "sse", args: []string{"--sse"}, want: localProxyArgs(8080, false)},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "mcp.json")
+			args := append(append([]string{}, test.args...), "--config", path)
+			ctx := testCommand(t, newServer(), args...)
+
+			require.NoError(t, runServer(ctx))
+			assert.Equal(t, test.want, entryArgs(t, path, "flyctl"))
 		})
 	}
 }
