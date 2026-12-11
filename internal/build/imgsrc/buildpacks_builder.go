@@ -180,7 +180,7 @@ func (*buildpacksBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 		tracing.RecordError(buildCtx, buildSpan, err, "failed to build image")
 		buildSpan.End()
 
-		return nil, "", err
+		return nil, "", explainBuildpackError(err)
 	}
 
 	buildSpan.End()
@@ -227,6 +227,19 @@ func (*buildpacksBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 	span.SetAttributes(di.ToSpanAttributes()...)
 
 	return di, "", nil
+}
+
+// Pack returns lifecycle exit codes as text. Match its complete error so that
+// an unrelated Docker or registry error with the same number passes through.
+func explainBuildpackError(err error) error {
+	switch err.Error() {
+	case "executing lifecycle: failed with status code: 20":
+		return fmt.Errorf("buildpack detection failed: no buildpack group matched the app. Check the build context and selected builder and buildpacks, or use a Dockerfile: %w", err)
+	case "executing lifecycle: failed with status code: 51":
+		return fmt.Errorf("a buildpack failed during the build phase. Check the preceding buildpack output: %w", err)
+	default:
+		return err
+	}
 }
 
 func normalizeBuildArgs(buildArgs map[string]string) map[string]string {
