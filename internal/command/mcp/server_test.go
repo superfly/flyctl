@@ -49,6 +49,59 @@ func TestServerPolicyFlags(t *testing.T) {
 	}
 }
 
+func TestServerInspectorPolicy(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("npx is faked with a shell script")
+	}
+
+	for _, test := range []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{name: "default", want: []string{"mcp", "server", "--read-only"}},
+		{name: "allow-write", args: []string{"--allow-write"}, want: []string{"mcp", "server", "--allow-write"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			bin := t.TempDir()
+			out := filepath.Join(bin, "args")
+			script := fmt.Appendf(nil, "#!/bin/sh\nprintf '%%s\\n' \"$@\" > '%s'\n", out)
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "npx"), script, 0o755))
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			args := append([]string{"--inspector"}, test.args...)
+			ctx := testCommand(t, newServer(), args...)
+
+			require.NoError(t, runServer(ctx))
+			data, err := os.ReadFile(out)
+			require.NoError(t, err)
+			inspectorArgs := strings.Split(strings.TrimSpace(string(data)), "\n")
+			require.Equal(t, "@modelcontextprotocol/inspector@latest", inspectorArgs[0])
+			require.Equal(t, test.want, inspectorArgs[len(inspectorArgs)-len(test.want):])
+		})
+	}
+}
+
+func TestServerInspectorArgsPreserveExplicitPolicy(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		policy serverPolicy
+		port   int
+		stream bool
+		sse    bool
+		want   []string
+	}{
+		{name: "stdio default", policy: serverPolicyLegacy, want: []string{"mcp", "server", "--read-only"}},
+		{name: "stdio read-only", policy: serverPolicyReadOnly, want: []string{"mcp", "server", "--read-only"}},
+		{name: "stdio allow-write", policy: serverPolicyAllowWrite, want: []string{"mcp", "server", "--allow-write"}},
+		{name: "stream default", policy: serverPolicyLegacy, port: 4321, stream: true, want: []string{"mcp", "server", "--port", "4321", "--stream", "--read-only"}},
+		{name: "sse allow-write", policy: serverPolicyAllowWrite, port: 4321, sse: true, want: []string{"mcp", "server", "--port", "4321", "--sse", "--allow-write"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.want, inspectorServerArgs(test.policy, test.port, test.stream, test.sse))
+		})
+	}
+}
+
 func TestServerHTTPFlagsRemainAcceptedWithDeprecationWarnings(t *testing.T) {
 	for _, test := range []struct {
 		name  string

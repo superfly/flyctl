@@ -152,7 +152,8 @@ replaced with a connection to 127.0.0.1 at ` + "`--port`" + `; start that
 server separately, by running this command with the same transport and port
 and no client flag. The server uses the Fly access token supplied when it
 starts. Use the same access-policy flag when starting a separately configured
-HTTP server. ` + "`--inspector`" + ` opens the MCP Inspector through ` + "`npx`" + `.
+HTTP server. ` + "`--inspector`" + ` opens the MCP Inspector through ` + "`npx`" + ` with
+read-only tools by default; pass ` + "`--allow-write`" + ` to include mutating tools.
 
 This is distinct from the hosted Fly MCP server that ` + "`fly setup agent`" + `
 configures.
@@ -272,10 +273,11 @@ func runServer(ctx context.Context) error {
 		}
 
 		if flag.GetBool(ctx, "inspector") {
+			inspectorArgs := inspectorServerArgs(policy, flag.GetInt(ctx, "port"), stream, sse)
+
 			// If sse or stream, start flyctl mcp server in the background
 			if stream || sse {
-				args := append(localServerArgs(flag.GetInt(ctx, "port"), stream), serverPolicyArgs(policy)...)
-				cmd, cleanup, err := commandWithAccessToken(flyctl, args, handoffAccessToken(ctx))
+				cmd, cleanup, err := commandWithAccessToken(flyctl, inspectorArgs, handoffAccessToken(ctx))
 				if err != nil {
 					return fmt.Errorf("failed to prepare flyctl mcp server credentials: %w", err)
 				}
@@ -292,6 +294,8 @@ func runServer(ctx context.Context) error {
 					_, _ = cmd.Process.Wait()
 					cleanup()
 				}()
+			} else {
+				args = inspectorArgs
 			}
 
 			// Launch MCP inspector
@@ -640,6 +644,19 @@ func localServerArgs(port int, stream bool) []string {
 	}
 
 	return append(args, "--sse")
+}
+
+func inspectorServerArgs(policy serverPolicy, port int, stream, sse bool) []string {
+	if policy == serverPolicyLegacy {
+		policy = serverPolicyReadOnly
+	}
+
+	args := []string{"mcp", "server"}
+	if stream || sse {
+		args = localServerArgs(port, stream)
+	}
+
+	return append(args, serverPolicyArgs(policy)...)
 }
 
 func commandAccessToken(ctx context.Context, serverToken string) string {
