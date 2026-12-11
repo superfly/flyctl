@@ -34,8 +34,10 @@ import (
 	"github.com/superfly/flyctl/scanner"
 )
 
+// Field names are also trace values. Keep user-supplied values in base.
 type recoverableInUiError struct {
-	base error
+	field string
+	base  error
 }
 
 func (e recoverableInUiError) String() string {
@@ -457,7 +459,7 @@ func stateFromManifest(ctx context.Context, m LaunchManifest, optionalCache *pla
 			}
 		}
 		if taken {
-			err := recoverableErrors.tryRecover(recoverableInUiError{appNameTakenErr(m.Plan.AppName)})
+			err := recoverableErrors.tryRecover(recoverableInUiError{"app_name", appNameTakenErr(m.Plan.AppName)})
 			if err != nil {
 				return nil, err
 			}
@@ -708,7 +710,7 @@ func determineAppName(ctx context.Context, parentConfig *appconfig.Config, appCo
 			// they *probably* want to deploy to that app instead.
 			taken, free, err = nudgeTowardsDeploy(ctx, appName)
 			if err != nil {
-				return "", recoverableSpecifyInUi, recoverableInUiError{fmt.Errorf("failed to validate app name: %w", err)}
+				return "", recoverableSpecifyInUi, recoverableInUiError{"app_name", fmt.Errorf("failed to validate app name: %w", err)}
 			}
 		}
 
@@ -723,14 +725,14 @@ func determineAppName(ctx context.Context, parentConfig *appconfig.Config, appCo
 		cause = "generated"
 
 		if !found {
-			return "", recoverableSpecifyInUi, recoverableInUiError{flyerr.GenericErr{
+			return "", recoverableSpecifyInUi, recoverableInUiError{"app_name", flyerr.GenericErr{
 				Err:     "unable to determine app name",
 				Suggest: "You can specify the app name with the --name flag",
 			}}
 		}
 	}
 	if err := validateAppName(appName); err != nil {
-		return "", recoverableSpecifyInUi, recoverableInUiError{err}
+		return "", recoverableSpecifyInUi, recoverableInUiError{"app_name", err}
 	}
 
 	return appName, cause, nil
@@ -816,7 +818,7 @@ func determineOrg(ctx context.Context, config *appconfig.Config) (*uiex.Organiza
 			return nil, "", errors.New("no personal organization found")
 		}
 
-		return &personal, recoverableSpecifyInUi, recoverableInUiError{fmt.Errorf("organization '%s' not found", orgRequested)}
+		return &personal, recoverableSpecifyInUi, recoverableInUiError{"organization", fmt.Errorf("organization '%s' not found", orgRequested)}
 	}
 
 	return &org, "specified on the command line", nil
@@ -967,14 +969,14 @@ func determineRegion(ctx context.Context, config *appconfig.Config, org *uiex.Or
 	})
 	if err != nil {
 		return regionCode, recoverableSpecifyInUi, recoverableInUiError{
-			fmt.Errorf("failed to determine region: %w", nameRegion(err)),
+			"region", fmt.Errorf("failed to determine region: %w", nameRegion(err)),
 		}
 	}
 
 	if len(placements) == 0 {
 		err := errors.New("no regions with capacity for the requested configuration")
 
-		return regionCode, recoverableSpecifyInUi, recoverableInUiError{nameRegion(err)}
+		return regionCode, recoverableSpecifyInUi, recoverableInUiError{"region", nameRegion(err)}
 	}
 
 	return placements[0].Region, explanation, nil
@@ -1111,7 +1113,7 @@ func determineCompute(ctx context.Context, config *appconfig.Config, srcInfo *sc
 
 	guest, err := flag.GetMachineGuest(ctx, helpers.Clone(def))
 	if err != nil {
-		return []*appconfig.Compute{guestToCompute(def)}, recoverableSpecifyInUi, recoverableInUiError{err}
+		return []*appconfig.Compute{guestToCompute(def)}, recoverableSpecifyInUi, recoverableInUiError{"compute", err}
 	}
 
 	if def.CPUs != guest.CPUs || def.CPUKind != guest.CPUKind || def.MemoryMB != guest.MemoryMB {

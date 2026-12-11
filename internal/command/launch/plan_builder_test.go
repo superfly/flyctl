@@ -969,15 +969,15 @@ func TestPlanSummaryRegion(t *testing.T) {
 // it or Ctrl-C at the prompt, records them in launch metrics on one line.
 func TestRecoverableErrorsSummary(t *testing.T) {
 	r := &recoverableErrorBuilder{canEnterUi: true}
-	require.NoError(t, r.tryRecover(recoverableInUiError{errors.New("failed to determine region:\n  invalid region")}))
-	require.NoError(t, r.tryRecover(recoverableInUiError{appNameTakenErr("app")}))
+	require.NoError(t, r.tryRecover(recoverableInUiError{"region", errors.New("failed to determine region:\n  invalid region")}))
+	require.NoError(t, r.tryRecover(recoverableInUiError{"app_name", appNameTakenErr("app")}))
 
 	assert.Equal(t, "failed to determine region: invalid region; app name app is already taken", r.summary())
 	assert.Empty(t, (*recoverableErrorBuilder)(nil).summary())
 	assert.Empty(t, (&recoverableErrorBuilder{}).summary())
 
 	long := &recoverableErrorBuilder{canEnterUi: true}
-	require.NoError(t, long.tryRecover(recoverableInUiError{errors.New(strings.Repeat("€", maxSummaryLen))}))
+	require.NoError(t, long.tryRecover(recoverableInUiError{"region", errors.New(strings.Repeat("€", maxSummaryLen))}))
 	s := long.summary()
 	assert.True(t, utf8.ValidString(s))
 	assert.LessOrEqual(t, len(s), maxSummaryLen+len("…"))
