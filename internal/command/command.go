@@ -445,7 +445,7 @@ func promptAndAutoUpdate(ctx context.Context) (context.Context, error) {
 				fmt.Fprintln(io.ErrOut, colorize.Green(fmt.Sprintf("Automatically updating %s -> %s.", current, latestRel.Version)))
 			}
 
-			err := update.UpgradeInPlace(ctx, io, latestRel.Prerelease, silent)
+			err := update.UpgradeInPlace(ctx, io, latestRel, silent)
 			if err != nil {
 				return nil, fmt.Errorf("failed to update, and the current version is severely out of date: %w", err)
 			}

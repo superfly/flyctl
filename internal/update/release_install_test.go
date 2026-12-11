@@ -1,0 +1,257 @@
+package update
+
+import (
+	"archive/tar"
+	"archive/zip"
+	"bytes"
+	"compress/gzip"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"net/http"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestDownloadVerifiedRelease(t *testing.T) {
+	tag := "v1.2.3"
+	assetName, err := releaseAssetName(tag, runtime.GOOS, runtime.GOARCH)
+	require.NoError(t, err)
+	downloadURL := "https://github.com/superfly/flyctl/releases/download/" + tag + "/" + assetName
+	archive := []byte("authenticated archive")
+	digest := sha256.Sum256(archive)
+	release := &Release{Version: tag, DownloadURL: downloadURL}
+
+	metadata := func(digest string, size int64, url string) []byte {
+		data, err := json.Marshal(map[string]any{
+			"tag_name":   tag,
+			"prerelease": false,
+			"assets": []map[string]any{{
+				"name":                 assetName,
+				"digest":               digest,
+				"browser_download_url": url,
+				"size":                 size,
+			}},
+		})
+		require.NoError(t, err)
+
+		return data
+	}
+
+	client := func(metadata, archive []byte, archiveStatus int) *http.Client {
+		return &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			body := metadata
+			status := http.StatusOK
+			if req.URL.String() == downloadURL {
+				body = archive
+				status = archiveStatus
+			}
+
+			return &http.Response{
+				StatusCode: status,
+				Status:     http.StatusText(status),
+				Body:       io.NopCloser(bytes.NewReader(body)),
+				Request:    req,
+			}, nil
+		})}
+	}
+
+	t.Run("accepts the selected GitHub asset", func(t *testing.T) {
+		got, gotName, err := downloadVerifiedReleaseWithClient(t.Context(), client(
+			metadata("sha256:"+hex.EncodeToString(digest[:]), int64(len(archive)), downloadURL),
+			archive,
+			http.StatusOK,
+		), release)
+		require.NoError(t, err)
+		assert.Equal(t, archive, got)
+		assert.Equal(t, assetName, gotName)
+	})
+
+	t.Run("rejects changed archive bytes", func(t *testing.T) {
+		_, _, err := downloadVerifiedReleaseWithClient(t.Context(), client(
+			metadata("sha256:"+hex.EncodeToString(digest[:]), int64(len(archive)), downloadURL),
+			[]byte("changed"),
+			http.StatusOK,
+		), release)
+		assert.ErrorContains(t, err, "size mismatch")
+	})
+
+	t.Run("rejects a changed digest", func(t *testing.T) {
+		_, _, err := downloadVerifiedReleaseWithClient(t.Context(), client(
+			metadata("sha256:"+strings.Repeat("0", 64), int64(len(archive)), downloadURL),
+			archive,
+			http.StatusOK,
+		), release)
+		assert.ErrorContains(t, err, "checksum mismatch")
+	})
+
+	t.Run("rejects same-size changed archive bytes", func(t *testing.T) {
+		changed := append([]byte(nil), archive...)
+		changed[0] ^= 0xff
+		_, _, err := downloadVerifiedReleaseWithClient(t.Context(), client(
+			metadata("sha256:"+hex.EncodeToString(digest[:]), int64(len(archive)), downloadURL),
+			changed,
+			http.StatusOK,
+		), release)
+		assert.ErrorContains(t, err, "checksum mismatch")
+	})
+
+	t.Run("rejects a different asset URL", func(t *testing.T) {
+		_, _, err := downloadVerifiedReleaseWithClient(t.Context(), client(
+			metadata("sha256:"+hex.EncodeToString(digest[:]), int64(len(archive)), downloadURL+"-other"),
+			archive,
+			http.StatusOK,
+		), release)
+		assert.ErrorContains(t, err, "asset URL does not match")
+	})
+
+	t.Run("rejects a failed download", func(t *testing.T) {
+		_, _, err := downloadVerifiedReleaseWithClient(t.Context(), client(
+			metadata("sha256:"+hex.EncodeToString(digest[:]), int64(len(archive)), downloadURL),
+			archive,
+			http.StatusBadGateway,
+		), release)
+		assert.ErrorContains(t, err, "unexpected HTTP status Bad Gateway")
+	})
+
+	t.Run("rejects an untrusted final response origin", func(t *testing.T) {
+		untrusted := client(
+			metadata("sha256:"+hex.EncodeToString(digest[:]), int64(len(archive)), downloadURL),
+			archive,
+			http.StatusOK,
+		)
+		base := untrusted.Transport
+		untrusted.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			resp, err := base.RoundTrip(req)
+			if err == nil && req.URL.String() == downloadURL {
+				final, parseErr := http.NewRequestWithContext(req.Context(), http.MethodGet, "https://example.com/archive", http.NoBody)
+				require.NoError(t, parseErr)
+				resp.Request = final
+			}
+
+			return resp, err
+		})
+		_, _, err := downloadVerifiedReleaseWithClient(t.Context(), untrusted, release)
+		assert.ErrorContains(t, err, "untrusted URL")
+	})
+}
+
+func TestValidateReleaseDownloadURL(t *testing.T) {
+	assetName, err := releaseAssetName("v1.2.3", runtime.GOOS, runtime.GOARCH)
+	require.NoError(t, err)
+	valid := "https://github.com/superfly/flyctl/releases/download/v1.2.3/" + assetName
+
+	for _, tc := range []struct {
+		name string
+		url  string
+		want string
+	}{
+		{"other origin", "https://example.com/superfly/flyctl/releases/download/v1.2.3/" + assetName, "untrusted"},
+		{"other repository", "https://github.com/attacker/flyctl/releases/download/v1.2.3/" + assetName, "untrusted"},
+		{"other version", strings.Replace(valid, "v1.2.3/", "v1.2.4/", 1), "selected version"},
+		{"other platform", strings.TrimSuffix(valid, assetName) + "flyctl_1.2.3_Linux_386.tar.gz", "want"},
+		{"query", valid + "?download=1", "untrusted"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, err := validateReleaseDownloadURL(&Release{Version: "v1.2.3", DownloadURL: tc.url})
+			assert.ErrorContains(t, err, tc.want)
+		})
+	}
+}
+
+func TestReleaseAssetName(t *testing.T) {
+	for _, tc := range []struct {
+		goos, goarch, want string
+	}{
+		{"darwin", "arm64", "flyctl_1.2.3_macOS_arm64.tar.gz"},
+		{"darwin", "amd64", "flyctl_1.2.3_macOS_x86_64.tar.gz"},
+		{"linux", "arm64", "flyctl_1.2.3_Linux_arm64.tar.gz"},
+		{"linux", "amd64", "flyctl_1.2.3_Linux_x86_64.tar.gz"},
+		{"windows", "arm64", "flyctl_1.2.3_Windows_arm64.zip"},
+		{"windows", "amd64", "flyctl_1.2.3_Windows_x86_64.zip"},
+	} {
+		got, err := releaseAssetName("v1.2.3", tc.goos, tc.goarch)
+		require.NoError(t, err)
+		assert.Equal(t, tc.want, got)
+	}
+	_, err := releaseAssetName("v1.2.3", "linux", "386")
+	assert.ErrorContains(t, err, "not supported")
+}
+
+func TestReleaseArchiveExtraction(t *testing.T) {
+	t.Run("tar extracts only a regular flyctl", func(t *testing.T) {
+		archive := tarGzipArchive(t, &tar.Header{Name: "flyctl", Mode: 0o755, Size: 6, Typeflag: tar.TypeReg}, []byte("binary"))
+		got, err := extractTarGzipFile(archive, "flyctl")
+		require.NoError(t, err)
+		assert.Equal(t, []byte("binary"), got)
+	})
+
+	t.Run("tar rejects a flyctl symlink", func(t *testing.T) {
+		archive := tarGzipArchive(t, &tar.Header{Name: "flyctl", Linkname: "/tmp/evil", Typeflag: tar.TypeSymlink}, nil)
+		_, err := extractTarGzipFile(archive, "flyctl")
+		assert.ErrorContains(t, err, "invalid flyctl")
+	})
+
+	t.Run("zip requires both Windows files", func(t *testing.T) {
+		var archive bytes.Buffer
+		zw := zip.NewWriter(&archive)
+		f, err := zw.Create("flyctl.exe")
+		require.NoError(t, err)
+		_, err = f.Write([]byte("binary"))
+		require.NoError(t, err)
+		require.NoError(t, zw.Close())
+
+		_, err = extractZipFiles(archive.Bytes(), "flyctl.exe", "wintun.dll")
+		assert.ErrorContains(t, err, "does not contain wintun.dll")
+	})
+}
+
+func tarGzipArchive(t *testing.T, header *tar.Header, data []byte) []byte {
+	t.Helper()
+	var archive bytes.Buffer
+	gz := gzip.NewWriter(&archive)
+	tw := tar.NewWriter(gz)
+	require.NoError(t, tw.WriteHeader(header))
+	if data != nil {
+		_, err := tw.Write(data)
+		require.NoError(t, err)
+	}
+	require.NoError(t, tw.Close())
+	require.NoError(t, gz.Close())
+
+	return archive.Bytes()
+}
+
+func TestAllowedReleaseURL(t *testing.T) {
+	for rawURL, want := range map[string]bool{
+		"https://api.github.com/repos/superfly/flyctl/releases/tags/v1": true,
+		"https://github.com/superfly/flyctl/releases/download/v1/a":     true,
+		"https://release-assets.githubusercontent.com/a":                true,
+		"http://github.com/a":   false,
+		"https://example.com/a": false,
+	} {
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, rawURL, http.NoBody)
+		require.NoError(t, err)
+		assert.Equal(t, want, allowedReleaseURL(req.URL), rawURL)
+	}
+}
+
+func TestReleaseHTTPClientRejectsUntrustedRedirect(t *testing.T) {
+	client := newReleaseHTTPClient()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://example.com/release", http.NoBody)
+	require.NoError(t, err)
+	err = client.CheckRedirect(req, []*http.Request{{URL: req.URL}})
+	assert.ErrorContains(t, err, "untrusted URL")
+}
