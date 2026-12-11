@@ -1,6 +1,8 @@
 package launch
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -150,6 +152,50 @@ func TestPhoenixSetupFailureHappensBeforeAppCreation(t *testing.T) {
 	_, err = launchPlan(t, res)
 	require.ErrorContains(t, err, "failed running")
 	require.Empty(t, env.created)
+}
+
+func TestPhoenixManifestResumeRestoresPreLaunchCommands(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses an executable shell fixture")
+	}
+
+	dir := filepath.Join(t.TempDir(), "my-app")
+	callerDir := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "commands")
+	binDir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"mix.exs":  `{:phoenix, "~> 1.7.9"}`,
+		"mix.lock": `%{"phoenix": {:hex, :phoenix, "1.7.18"}}`,
+	})
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "mix"), []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$MARKER\"\n"), 0o700))
+	t.Setenv("PATH", binDir)
+	t.Setenv("MARKER", marker)
+	t.Chdir(callerDir)
+
+	env := newManifestEnv()
+	res, err := env.buildManifestIn(t, dir, "--manifest", "--no-create-app", "--no-deploy")
+	require.NoError(t, err)
+	require.NoFileExists(t, marker)
+
+	var buf bytes.Buffer
+	require.NoError(t, json.NewEncoder(&buf).Encode(res.manifest))
+	var loaded LaunchManifest
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &loaded))
+
+	cache := &planBuildCache{
+		appConfig:        loaded.Config,
+		appNameValidated: true,
+		warnedNoCcHa:     true,
+	}
+	state, err := stateFromManifest(res.ctx, loaded, cache, &recoverableErrorBuilder{})
+	require.NoError(t, err)
+	require.NotNil(t, state.sourceInfo)
+	require.Equal(t, "Phoenix", state.sourceInfo.Family)
+	require.NoError(t, state.satisfyScannerBeforeLaunch(res.ctx))
+
+	commands, err := os.ReadFile(marker)
+	require.NoError(t, err)
+	require.Contains(t, string(commands), "phx.gen.release --docker")
 }
 
 func TestLaunchFlagsReachFlyToml(t *testing.T) {

@@ -696,7 +696,12 @@ func TestManifestRoundTrip(t *testing.T) {
 	}
 
 	t.Run("same source", func(t *testing.T) {
-		state, err := stateFromManifest(newCtx(t, res.dir), loaded, nil, &recoverableErrorBuilder{})
+		cache := &planBuildCache{
+			appConfig:        loaded.Config,
+			appNameValidated: true,
+			warnedNoCcHa:     true,
+		}
+		state, err := stateFromManifest(newCtx(t, res.dir), loaded, cache, &recoverableErrorBuilder{})
 		require.NoError(t, err)
 
 		assert.Equal(t, "Django", state.sourceInfo.Family)
@@ -728,7 +733,25 @@ func TestManifestRoundTrip(t *testing.T) {
 		writeFiles(t, dir, goApp)
 		t.Chdir(dir)
 
-		_, err := stateFromManifest(newCtx(t, dir), loaded, nil, &recoverableErrorBuilder{})
+		cache := &planBuildCache{
+			appConfig:        loaded.Config,
+			appNameValidated: true,
+			warnedNoCcHa:     true,
+		}
+		_, err := stateFromManifest(newCtx(t, dir), loaded, cache, &recoverableErrorBuilder{})
 		assert.ErrorContains(t, err, "launch manifest was created for a Django app, but this is a Go app")
+	})
+
+	t.Run("manifest without scanner family keeps nil source info", func(t *testing.T) {
+		withoutScanner := loaded
+		withoutScanner.Plan.ScannerFamily = ""
+		cache := &planBuildCache{
+			appConfig:        withoutScanner.Config,
+			appNameValidated: true,
+			warnedNoCcHa:     true,
+		}
+		state, err := stateFromManifest(newCtx(t, res.dir), withoutScanner, cache, &recoverableErrorBuilder{})
+		require.NoError(t, err)
+		assert.Nil(t, state.sourceInfo)
 	})
 }
