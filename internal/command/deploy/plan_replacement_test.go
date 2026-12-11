@@ -586,6 +586,7 @@ func TestCreateFirstReplacementUsesHeldLeaseAndFinishesCutover(t *testing.T) {
 
 	require.NoError(t, md.updateMachineByReplace(ctx, entry))
 	require.Equal(t, "replacement", entry.leasableMachine.Machine().ID)
+	require.Equal(t, fly.MachineStateStarted, entry.leasableMachine.Machine().State)
 	require.Equal(t, 2, destroyCalls)
 	require.Equal(t, 3, startCalls)
 	require.Equal(t, 2, uncordonCalls)

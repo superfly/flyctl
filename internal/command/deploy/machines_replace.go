@@ -197,6 +197,9 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 		return nil, fmt.Errorf("uncordoning replacement Machine %s: %w", replacement.ID, err)
 	}
 	accepted := *stage.machine
+	if stage.started {
+		accepted.State = fly.MachineStateStarted
+	}
 	accepted.LeaseNonce = ""
 	accepted.Cordoned = false
 	md.stagedReplacements.Delete(originalID)
