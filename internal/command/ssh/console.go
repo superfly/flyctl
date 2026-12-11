@@ -337,18 +337,12 @@ func Console(ctx context.Context, sshClient *ssh.Client, cmd string, allocPTY bo
 }
 
 // findRequestedMachine resolves the --machine flag against the app's active
-// machines. When the machine can't be used it returns an error that says why:
-// not started, in a different app, or not found.
+// machines, distinguishing a missing Machine from one in another app.
 func findRequestedMachine(ctx context.Context, appName, machineID string, machines []*fly.Machine) (*fly.Machine, error) {
 	for _, m := range machines {
-		if m.ID != machineID {
-			continue
+		if m.ID == machineID {
+			return m, nil
 		}
-		if m.State != "started" {
-			return nil, tracing.WithWorkflowErrorCode(fmt.Errorf("machine %s is not started", machineID), tracing.WorkflowErrorSSHMachineNotStarted)
-		}
-
-		return m, nil
 	}
 
 	// Not in this app's active machines. Ask the API whether it belongs to a
@@ -442,11 +436,13 @@ func getMachineAfterRateLimit(ctx context.Context, client flapsutil.FlapsClient,
 
 func selectListedMachine(ctx context.Context, app *flaps.App, machines []*fly.Machine) (*fly.Machine, error) {
 	out := iostreams.FromContext(ctx).Out
-	flapsClient := flapsutil.ClientFromContext(ctx)
 	var err error
 	machineID := flag.GetString(ctx, "machine")
 	var selectedMachine *fly.Machine
 
+	if flag.GetBool(ctx, "select") && flag.IsSpecified(ctx, "machine") {
+		return nil, tracing.WithWorkflowErrorCode(errors.New("--machine can't be used with -s/--select"), tracing.WorkflowErrorSSHSelectionFlags)
+	}
 	if machineID != "" {
 		selectedMachine, err = findRequestedMachine(ctx, app.Name, machineID, machines)
 		if err != nil {
@@ -454,12 +450,8 @@ func selectListedMachine(ctx context.Context, app *flaps.App, machines []*fly.Ma
 		}
 	}
 
-	machines = lo.Filter(machines, func(m *fly.Machine, _ int) bool {
-		return m.State == "started"
-	})
-
-	if len(machines) < 1 {
-		return nil, tracing.WithWorkflowErrorCode(fmt.Errorf("app %s has no started VMs.\nIt may be unhealthy or not have been deployed yet.\nTry the following command to verify:\n\nfly status", app.Name), tracing.WorkflowErrorSSHNoStartedMachines)
+	if len(machines) == 0 {
+		return nil, tracing.WithWorkflowErrorCode(fmt.Errorf("app %s has no Machines available for SSH. Check with `fly machine list -a %s`. Deploy the app or create a Machine matching your selection, then retry your command", app.Name, app.Name), tracing.WorkflowErrorSSHNoStartedMachines)
 	}
 
 	if region := flag.GetRegion(ctx); region != "" {
@@ -467,7 +459,7 @@ func selectListedMachine(ctx context.Context, app *flaps.App, machines []*fly.Ma
 			return m.Region == region
 		})
 		if len(machines) < 1 {
-			return nil, tracing.WithWorkflowErrorCode(fmt.Errorf("app %s has no VMs in region %s", app.Name, region), tracing.WorkflowErrorSSHNoMachinesInRegion)
+			return nil, tracing.WithWorkflowErrorCode(fmt.Errorf("app %s has no VMs in region %q. Check `fly machine list -a %s`", app.Name, region, app.Name), tracing.WorkflowErrorSSHNoMachinesInRegion)
 		}
 		if selectedMachine != nil && selectedMachine.Region != region {
 			return nil, tracing.WithWorkflowErrorCode(fmt.Errorf("machine %s is in region %s, not selected region %s", machineID, selectedMachine.Region, region), tracing.WorkflowErrorSSHMachineRegionMismatch)
@@ -479,7 +471,7 @@ func selectListedMachine(ctx context.Context, app *flaps.App, machines []*fly.Ma
 			return m.ProcessGroup() == group
 		})
 		if len(machines) < 1 {
-			return nil, tracing.WithWorkflowErrorCode(fmt.Errorf("app %s has no VMs in process group %s", app.Name, group), tracing.WorkflowErrorSSHNoMachinesInProcessGroup)
+			return nil, tracing.WithWorkflowErrorCode(fmt.Errorf("app %s has no VMs in process group %q matching your selection. Check `fly machine list -a %s`", app.Name, group, app.Name), tracing.WorkflowErrorSSHNoMachinesInProcessGroup)
 		}
 		if selectedMachine != nil && selectedMachine.ProcessGroup() != group {
 			if selectedMachine.ProcessGroup() == "" {
@@ -489,10 +481,38 @@ func selectListedMachine(ctx context.Context, app *flaps.App, machines []*fly.Ma
 		}
 	}
 
-	var namesWithRegion []string
-	multipleGroups := len(lo.UniqBy(machines, func(m *fly.Machine) string { return m.ProcessGroup() })) > 1
+	if selectedMachine != nil {
+		if selectedMachine.State != fly.MachineStateStarted {
+			return nil, tracing.WithWorkflowErrorCode(errors.New(machineRecoveryHint(ctx, app.Name, selectedMachine)), tracing.WorkflowErrorSSHMachineNotStarted)
+		}
+		return selectedMachine, nil
+	}
 
-	for _, machine := range machines {
+	started := lo.Filter(machines, func(m *fly.Machine, _ int) bool {
+		return m.State == fly.MachineStateStarted
+	})
+	if len(started) == 0 {
+		hint := machineRecoveryHint(ctx, app.Name, machines[0])
+		if len(machines) > 1 {
+			hint = fmt.Sprintf("no matching Machine is started. Check `fly machine list -a %s` to choose a target. For example, %s", app.Name, hint)
+		}
+		return nil, tracing.WithWorkflowErrorCode(errors.New(hint), tracing.WorkflowErrorSSHNoStartedMachines)
+	}
+	if !flag.GetBool(ctx, "select") {
+		if len(started) > 1 {
+			fmt.Fprintf(out, "No machine specified, using %s in region %s\n", started[0].ID, started[0].Region)
+		}
+		return started[0], nil
+	}
+	if len(started) == 1 {
+		fmt.Fprintf(out, "Only one machine available, selecting %s in region %s\n", started[0].ID, started[0].Region)
+		return started[0], nil
+	}
+
+	var namesWithRegion []string
+	multipleGroups := len(lo.UniqBy(started, func(m *fly.Machine) string { return m.ProcessGroup() })) > 1
+
+	for _, machine := range started {
 		nameWithRegion := fmt.Sprintf("%s: %s %s %s", machine.Region, machine.ID, machine.PrivateIP, machine.Name)
 
 		role := ""
@@ -516,56 +536,16 @@ func selectListedMachine(ctx context.Context, app *flaps.App, machines []*fly.Ma
 		namesWithRegion = append(namesWithRegion, nameWithRegion)
 	}
 
-	if flag.GetBool(ctx, "select") {
-		if flag.IsSpecified(ctx, "machine") {
-			return nil, tracing.WithWorkflowErrorCode(errors.New("--machine can't be used with -s/--select"), tracing.WorkflowErrorSSHSelectionFlags)
+	var selected int
+	if err := prompt.Select(ctx, &selected, "Select VM:", "", namesWithRegion...); err != nil {
+		if prompt.IsNonInteractive(err) {
+			err = prompt.NonInteractiveError("--select needs a terminal to pick a machine: pass --machine <id> instead (fly machine list shows IDs)")
 		}
 
-		selected := 0
-
-		if len(namesWithRegion) > 1 {
-			if err = prompt.Select(ctx, &selected, "Select VM:", "", namesWithRegion...); err != nil {
-				if prompt.IsNonInteractive(err) {
-					err = prompt.NonInteractiveError("--select needs a terminal to pick a machine: pass --machine <id> instead (fly machine list shows IDs)")
-				}
-
-				return nil, fmt.Errorf("selecting VM: %w", workflowPromptError(err, tracing.WorkflowErrorSSHMachinePrompt))
-			}
-		} else if len(machines) == 1 {
-			fmt.Fprintf(out, "Only one machine available, selecting %s in region %s\n", machines[0].ID, machines[0].Region)
-		}
-
-		selectedMachine = machines[selected]
+		return nil, fmt.Errorf("selecting VM: %w", workflowPromptError(err, tracing.WorkflowErrorSSHMachinePrompt))
 	}
 
-	if selectedMachine != nil {
-		if selectedMachine.State != "started" {
-			fmt.Fprintf(out, "Starting machine %s..", selectedMachine.ID)
-			_, err := flapsClient.Start(ctx, app.Name, selectedMachine.ID, "")
-			if err != nil {
-				return nil, tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHMachineStart)
-			}
-
-			err = flapsClient.Wait(ctx, app.Name, selectedMachine.ID, flaps.WithWaitStates("started"), flaps.WithWaitTimeout(60*time.Second))
-
-			if err != nil {
-				return nil, tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHMachineStartWait)
-			}
-		}
-	}
-
-	// No VM was selected or passed as an argument, so just pick the first one for now
-	// Later, we might want to use 'nearest.of' but also resolve the machine IP to be able to start it
-
-	if selectedMachine == nil {
-		selectedMachine = machines[0]
-
-		if len(machines) > 1 || flag.GetBool(ctx, "select") {
-			fmt.Fprintf(out, "No machine specified, using %s in region %s\n", selectedMachine.ID, selectedMachine.Region)
-		}
-	}
-
-	return selectedMachine, nil
+	return started[selected], nil
 }
 
 func workflowPromptError(err error, code tracing.WorkflowErrorCode) error {
