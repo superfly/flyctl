@@ -2,11 +2,13 @@ package mcp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/apex/log"
 	"github.com/spf13/cobra"
+	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/flag"
@@ -24,10 +26,9 @@ The app is taken from ` + "`--app`" + `, ` + "`FLY_APP`" + ` or fly.toml. Otherw
 worked out from the server's URL in an MCP client config: pass ` + "`--server`" + `
 and one client flag (such as ` + "`--claude`" + `) to say which entry.
 
-If you pass a client flag or ` + "`--config`" + `, or the app was worked out from a
-client config, ` + "`fly mcp remove`" + ` then removes an entry. It doesn't look the
-entry up by app, so pass one client flag and ` + "`--server`" + ` to be sure the
-right one is removed.
+When the app is worked out from a client config, only the selected entry is
+removed after the app is destroyed. With an explicit app, pass a client flag or
+` + "`--config`" + ` to also remove an entry.
 `
 		usage = "destroy"
 	)
@@ -67,9 +68,11 @@ right one is removed.
 
 func runDestroy(ctx context.Context) error {
 	appName := appconfig.NameFromContext(ctx)
+	var selectedConfig *ConfigPath
+	var selectedServer string
 
 	if appName == "" {
-		server, configPaths, err := SelectServerAndConfig(ctx, true)
+		server, configPaths, err := SelectServerAndConfig(ctx, false)
 		if err != nil {
 			return err
 		}
@@ -88,6 +91,9 @@ func runDestroy(ctx context.Context) error {
 		if !ok {
 			return fmt.Errorf("No app name found in MCP client configuration")
 		}
+
+		selectedConfig = &configPaths[0]
+		selectedServer = server
 	}
 
 	flapsClient := flapsutil.ClientFromContext(ctx)
@@ -104,12 +110,23 @@ func runDestroy(ctx context.Context) error {
 	}
 
 	if err := flyctl(args...); err != nil {
-		return fmt.Errorf("failed to destroy app': %w", err)
+		return fmt.Errorf("failed to destroy app: %w", err)
 	}
 
 	_, err = flapsClient.GetApp(ctx, appName)
 	if err == nil {
 		return fmt.Errorf("app not destroyed: %s", appName)
+	}
+	if !errors.Is(err, flaps.ErrFlapsNotFound) {
+		return fmt.Errorf("failed to verify app destruction: %w", err)
+	}
+
+	if selectedConfig != nil {
+		if err := removeConfig(ctx, selectedConfig.Path, selectedConfig.ConfigName, selectedServer); err != nil {
+			return fmt.Errorf("failed to remove MCP server from configuration: %w", err)
+		}
+
+		return nil
 	}
 
 	args = []string{}
