@@ -54,6 +54,11 @@ type SpendAlert struct {
 	ApproachingReached bool `json:"approaching_reached"`
 }
 
+type SpendLimit struct {
+	AmountCents int  `json:"amount_cents"`
+	Reached     bool `json:"reached"`
+}
+
 type BillingPurchase struct {
 	Checkout bool    `json:"checkout"`
 	Link     *string `json:"link"`
@@ -67,6 +72,7 @@ type BillingSummary struct {
 	Period              *BillingPeriod  `json:"period"`
 	SpendAlertAvailable bool            `json:"spend_alert_available"`
 	SpendAlert          *SpendAlert     `json:"spend_alert"`
+	SpendLimit          *SpendLimit     `json:"spend_limit"`
 	Purchase            BillingPurchase `json:"purchase"`
 	Unavailable         []string        `json:"unavailable"`
 }

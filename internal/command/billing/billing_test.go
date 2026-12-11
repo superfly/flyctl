@@ -243,6 +243,30 @@ func TestOverviewFreePlanCap(t *testing.T) {
 	assert.NotContains(t, r.stdout, "Buy credit", "credit doesn't lift a Free plan cap")
 }
 
+func TestOverviewSpendLimit(t *testing.T) {
+	h := harness{orgs: []orgState{{Status: "SPEND_LIMIT_REACHED", Card: true}}}
+	summary := testSummary()
+	require.NoError(t, json.Unmarshal([]byte(`{"spend_limit": {"amount_cents": 10000, "stop": ["sprites"], "reached": true, "sprites_stopped": true}}`), summary))
+	h.uiex.GetBillingSummaryFunc = func(context.Context, string) (*uiex.BillingSummary, error) { return summary, nil }
+
+	r := h.run(t, runOverview, "", "--org", "acme")
+	require.NoError(t, r.err)
+	assert.Contains(t, r.stdout, "Billing status:    Spend limit reached. Sprites are stopped.\n")
+	assert.Contains(t, r.stdout, "Spend alert:       $50.00 (not reached)\nSpend limit:       $100.00\n")
+
+	r = h.run(t, runOverview, "", "--org", "acme", "--json")
+	require.NoError(t, r.err)
+	assert.Equal(t, map[string]any{"amount_cents": 10000.0, "reached": true}, decode(t, r.stdout)["spend_limit"])
+
+	for _, body := range []string{`{"spend_limit": null}`, `{"plan": "Pay As You Go Plan"}`} {
+		summary = &uiex.BillingSummary{}
+		require.NoError(t, json.Unmarshal([]byte(body), summary))
+		r = h.run(t, runOverview, "", "--org", "acme")
+		require.NoError(t, r.err)
+		assert.NotContains(t, r.stdout, "Spend limit:", body)
+	}
+}
+
 func TestShow(t *testing.T) {
 	h := harness{orgs: []orgState{{Status: "CURRENT", Card: true, Credit: 1000}}}
 	h.uiex.GetBillingSummaryFunc = func(context.Context, string) (*uiex.BillingSummary, error) { return testSummary(), nil }
@@ -293,7 +317,7 @@ func TestOverviewNamesWhatItCouldntGet(t *testing.T) {
 	h := harness{orgs: []orgState{{Status: "CURRENT"}}}
 	summary := testSummary()
 	summary.Credits, summary.Period, summary.SpendAlert = nil, nil, nil
-	summary.Unavailable = []string{"credits", "period", "spend_alert"}
+	summary.Unavailable = []string{"credits", "period", "spend_alert", "spend_limit"}
 	h.uiex.GetBillingSummaryFunc = func(context.Context, string) (*uiex.BillingSummary, error) { return summary, nil }
 
 	r := h.run(t, runOverview, "", "--org", "acme")
@@ -302,6 +326,7 @@ func TestOverviewNamesWhatItCouldntGet(t *testing.T) {
 	assert.NotContains(t, r.stdout, "Starter Credit")
 	assert.Contains(t, r.stdout, "This month:        Not available right now\n")
 	assert.Contains(t, r.stdout, "Spend alert:       Not available right now\n")
+	assert.Contains(t, r.stdout, "Spend limit:       Not available right now\n")
 
 	r = h.run(t, runOverview, "", "--org", "acme", "--json")
 	require.NoError(t, r.err)
@@ -315,6 +340,7 @@ func TestStatusText(t *testing.T) {
 	assert.Equal(t, "Overdue invoices", statusText("DELINQUENT"))
 	assert.Equal(t, "Out of credit. Machines are stopped.", statusText("CREDITS_EXHAUSTED"))
 	assert.Equal(t, "Suspended", statusText("BILLING_SUSPENDED"))
+	assert.Equal(t, "Spend limit reached. Sprites are stopped.", statusText("SPEND_LIMIT_REACHED"))
 	assert.Equal(t, "SOMETHING_NEW", statusText("SOMETHING_NEW"))
 }
 
