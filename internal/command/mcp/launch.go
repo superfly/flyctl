@@ -46,6 +46,7 @@ authentication.
 	)
 	cmd := command.New(usage, short, long, runLaunch)
 	cmd.Args = cobra.MaximumNArgs(1)
+	cmd.Deprecated = "deploy an MCP server with its own HTTP transport using `fly launch` instead"
 
 	flag.Add(cmd,
 		flag.String{
