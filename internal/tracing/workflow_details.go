@@ -8,6 +8,9 @@ import (
 	"os/exec"
 	"syscall"
 
+	"github.com/Khan/genqlient/graphql"
+	fly "github.com/superfly/fly-go"
+	"github.com/superfly/fly-go/flaps"
 	"go.opentelemetry.io/otel/attribute"
 )
 
@@ -27,9 +30,13 @@ func workflowErrorDetails(err error) []attribute.KeyValue {
 		}
 		current = wrapped.Unwrap()
 	}
+	var attrs []attribute.KeyValue
+	if status := workflowHTTPStatus(err); status != 0 {
+		attrs = append(attrs, attribute.Int("http.response.status_code", status))
+	}
 	var postgres interface{ SQLState() string }
 	if errors.As(err, &postgres) {
-		attrs := []attribute.KeyValue{attribute.String("error.type", "postgresql")}
+		attrs = append(attrs, attribute.String("error.type", "postgresql"))
 		state := postgres.SQLState()
 		valid := len(state) == 5
 		for _, c := range state {
@@ -43,7 +50,7 @@ func workflowErrorDetails(err error) []attribute.KeyValue {
 	}
 	var exit *exec.ExitError
 	if errors.As(err, &exit) {
-		attrs := []attribute.KeyValue{attribute.String("error.type", "process_exit"), attribute.Int("process.exit.code", exit.ExitCode())}
+		attrs = append(attrs, attribute.String("error.type", "process_exit"), attribute.Int("process.exit.code", exit.ExitCode()))
 		if exit.ProcessState != nil {
 			if status, ok := exit.Sys().(syscall.WaitStatus); ok && status.Signaled() {
 				attrs = append(attrs, attribute.Int("process.signal", int(status.Signal())))
@@ -71,7 +78,7 @@ func workflowErrorDetails(err error) []attribute.KeyValue {
 			code = "broken_pipe"
 		}
 
-		return []attribute.KeyValue{attribute.String("error.type", "network"), attribute.String("network.error.code", code)}
+		return append(attrs, attribute.String("error.type", "network"), attribute.String("network.error.code", code))
 	}
 	var path *os.PathError
 	if errors.As(err, &path) {
@@ -90,8 +97,33 @@ func workflowErrorDetails(err error) []attribute.KeyValue {
 			}
 		}
 
-		return []attribute.KeyValue{attribute.String("error.type", "filesystem"), attribute.String("error.os_code", code)}
+		return append(attrs, attribute.String("error.type", "filesystem"), attribute.String("error.os_code", code))
+	}
+	if len(attrs) > 0 {
+		return append(attrs, attribute.String("error.type", "http"))
 	}
 
 	return nil
+}
+
+// Use typed response metadata only. Bodies and error messages can contain
+// credentials, and an HTTP status alone does not identify who caused a refusal.
+func workflowHTTPStatus(err error) int {
+	for err != nil {
+		var status int
+		switch typed := err.(type) {
+		case *flaps.FlapsError:
+			status = typed.ResponseStatusCode
+		case *fly.ApiError:
+			status = typed.Status
+		case *graphql.HTTPError:
+			status = typed.StatusCode
+		}
+		if status >= 100 && status <= 599 {
+			return status
+		}
+		err = errors.Unwrap(err)
+	}
+
+	return 0
 }
