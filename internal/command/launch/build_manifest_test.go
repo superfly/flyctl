@@ -754,4 +754,27 @@ func TestManifestRoundTrip(t *testing.T) {
 		require.NoError(t, err)
 		assert.Nil(t, state.sourceInfo)
 	})
+
+	for _, step := range []string{"create", "postgres", "redis", "tigris"} {
+		t.Run(step+" step does not rescan", func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "empty")
+			require.NoError(t, os.MkdirAll(dir, 0o755))
+			ctx := context.WithValue(newCtx(t, dir), plan.PlanStepKey, step)
+
+			for name, cache := range map[string]*planBuildCache{
+				"with cache": {
+					appConfig:        loaded.Config,
+					appNameValidated: true,
+					warnedNoCcHa:     true,
+				},
+				"without cache": nil,
+			} {
+				t.Run(name, func(t *testing.T) {
+					state, err := stateFromManifest(ctx, loaded, cache, &recoverableErrorBuilder{})
+					require.NoError(t, err)
+					assert.Nil(t, state.sourceInfo)
+				})
+			}
+		})
+	}
 }

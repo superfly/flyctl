@@ -477,13 +477,15 @@ func stateFromManifest(ctx context.Context, m LaunchManifest, optionalCache *pla
 	}
 
 	var srcInfo *scanner.SourceInfo
-
-	if optionalCache != nil && (optionalCache.sourceInfo != nil || m.Plan.ScannerFamily == "") {
-		srcInfo = optionalCache.sourceInfo
+	shouldRescan := m.Plan.ScannerFamily != "" && (planStep == "" || planStep == "generate")
+	if !shouldRescan || (optionalCache != nil && optionalCache.sourceInfo != nil) {
+		if optionalCache != nil {
+			srcInfo = optionalCache.sourceInfo
+		}
 	} else {
 		// A manifest loaded from disk retains its saved app config, but not the
 		// scanner result or its approved launch-time callbacks. Rescan the source
-		// so --from-manifest verifies the app family and restores that work.
+		// for a full resume or generate step, where scanner work can run.
 		existingPort := m.Plan.HttpServicePort
 		if existingPort == 0 {
 			existingPort = appConfig.InternalPort()
