@@ -14,6 +14,7 @@ import (
 	"github.com/superfly/flyctl/internal/appsecrets"
 	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyerr"
 	mach "github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/tracing"
@@ -185,6 +186,10 @@ func runUpdate(ctx context.Context) (err error) {
 		MinSecretsVersion: minvers,
 	}
 	if err := mach.Update(ctx, appName, machine, input); err != nil {
+		var submitted *mach.SubmittedUpdateError
+		if errors.As(err, &submitted) && flapsutil.IsAuthorizationError(err) {
+			return fmt.Errorf("update to machine %s (version %s) was submitted, but its outcome is unconfirmed: %w\nSelect a credential with read access to %s, then check the version with 'fly machine status %s --app %s --json'", machine.ID, submitted.Version, err, appName, machine.ID, appName)
+		}
 		var timeoutErr mach.WaitTimeoutErr
 		if errors.As(err, &timeoutErr) {
 			return flyerr.GenericErr{

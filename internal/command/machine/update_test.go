@@ -2,9 +2,14 @@ package machine
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
@@ -116,6 +121,131 @@ func TestRunUpdateErrors(t *testing.T) {
 				require.Equal(t, tracing.WorkflowErrorMachineConfigurationInvalid, tracing.WorkflowErrorCodeFor(err), "returned type %T", err)
 				require.Zero(t, updates)
 				require.Zero(t, waits)
+			}
+		})
+	}
+}
+
+func TestRunUpdateObservation(t *testing.T) {
+	const app, id = "selected-app", "abc123"
+	const path = "/v1/apps/" + app + "/machines/" + id
+	for _, tc := range []struct {
+		name    string
+		refuse  string
+		status  int
+		wantErr string
+	}{
+		{"submission refused", "submit", 403, "polling denied"},
+		{"wait unauthorized", "wait", 401, "outcome is unconfirmed"},
+		{"promotion read forbidden", "confirm", 403, "outcome is unconfirmed"},
+		{"failed-version probe forbidden", "probe", 403, "outcome is unconfirmed"},
+		{"health retry forbidden", "health-retry", 403, "outcome is unconfirmed"},
+		{"health read forbidden", "health", 403, "outcome is unconfirmed"},
+		{"health of replacement", "replace", 0, "expected version v2"},
+		{"canceled wait", "cancel", 0, "context canceled"},
+		{"matching healthy version", "", 0, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var updates, waits, releases, reads atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				stage, version := "", "v1"
+				switch r.Method + " " + r.URL.Path {
+				case "GET " + path:
+					if updates.Load() != 0 {
+						version = "v2"
+						stage = "confirm"
+						if reads.Add(1) > 1 {
+							stage = "health"
+							if tc.refuse == "health-retry" {
+								if reads.Load() == 2 {
+									w.WriteHeader(http.StatusBadRequest)
+									fmt.Fprint(w, `{"error":"temporary read error"}`)
+									return
+								}
+								stage = "health-retry"
+							}
+							if tc.refuse == "replace" {
+								version = "v3"
+							}
+						} else if tc.refuse == "probe" {
+							version = "v1"
+						}
+					}
+				case "POST " + path + "/lease":
+					fmt.Fprint(w, `{"data":{"nonce":"fixture","version":"v1"}}`)
+					return
+				case "DELETE " + path + "/lease":
+					releases.Add(1)
+					fmt.Fprint(w, "{}")
+					return
+				case "POST " + path:
+					updates.Add(1)
+					stage, version = "submit", "v2"
+				case "GET " + path + "/wait":
+					waits.Add(1)
+					assert.Equal(t, "v2", r.URL.Query().Get("version"))
+					stage = "wait"
+					if r.URL.Query().Get("state") == "failed" {
+						stage = "probe"
+					}
+					if tc.refuse == "cancel" {
+						cancel()
+						<-r.Context().Done()
+						return
+					}
+				default:
+					t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					http.NotFound(w, r)
+					return
+				}
+				if tc.status != 0 && stage == tc.refuse {
+					w.WriteHeader(tc.status)
+					fmt.Fprint(w, `{"error":"polling denied"}`)
+					return
+				}
+				fmt.Fprintf(w, `{"id":"abc123","version":%q,"state":"started","region":"ord","host_status":"ok","config":{"image":"example/image:latest","guest":{"cpu_kind":"shared","cpus":1,"memory_mb":256}},"checks":[{"name":"web","status":"passing"}]}`, version)
+			}))
+			defer server.Close()
+			t.Setenv("FLY_FLAPS_BASE_URL", server.URL)
+			client, err := flaps.NewWithOptions(ctx, flaps.NewClientOpts{})
+			require.NoError(t, err)
+			cmd := newUpdate()
+			require.NoError(t, cmd.ParseFlags([]string{id, "--yes", "--vm-memory", "512", "--wait-timeout", "2"}))
+			ios, _, out, _ := iostreams.Test()
+			ctx = appconfig.WithName(flag.NewContext(iostreams.NewContext(ctx, ios), cmd.Flags()), app)
+			err = runUpdate(flapsutil.NewContextWithClient(ctx, client))
+			require.EqualValues(t, 1, updates.Load())
+			require.EqualValues(t, 1, releases.Load())
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				require.Contains(t, out.String(), "updated successfully!")
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+			require.NotContains(t, out.String(), "updated successfully!")
+			if tc.status != 0 {
+				var apiErr *flaps.FlapsError
+				require.ErrorAs(t, err, &apiErr)
+				require.Equal(t, tc.status, apiErr.ResponseStatusCode)
+				if tc.refuse == "submit" {
+					require.Zero(t, waits.Load())
+					require.NotContains(t, err.Error(), "was submitted")
+				} else {
+					require.Contains(t, err.Error(), "was submitted")
+					require.Contains(t, err.Error(), "v2")
+					require.Contains(t, err.Error(), "fly machine status abc123 --app selected-app")
+					require.Contains(t, err.Error(), "credential")
+					wantWaits := 1
+					if tc.refuse == "probe" {
+						wantWaits = 2
+					}
+					require.EqualValues(t, wantWaits, waits.Load())
+				}
+			}
+			if tc.refuse == "cancel" {
+				require.ErrorIs(t, err, context.Canceled)
 			}
 		})
 	}
