@@ -82,6 +82,9 @@ func StartWorkflowPhase(ctx context.Context, name string) (context.Context, func
 		return ctx, func(error) {}
 	}
 	ctx, span := CMDSpan(ctx, "workflow."+name)
+	if metadata, ok := ctx.Value(sshContextKey{}).(sshContext); ok {
+		span.SetAttributes(metadata.attrs...)
+	}
 	var once sync.Once
 
 	return ctx, func(err error) { once.Do(func() { finishWorkflowSpan(ctx, span, err) }) }

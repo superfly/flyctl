@@ -251,6 +251,7 @@ func runConsole(ctx context.Context) error {
 		allocPTY = true
 	}
 
+	ctx = tracing.WithSSHSession(ctx, cmd != "", allocPTY, flag.GetBool(ctx, "no-container"), container != "")
 	params := &ConnectParams{
 		Ctx:            ctx,
 		Org:            org,
