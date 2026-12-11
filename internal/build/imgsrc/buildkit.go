@@ -24,6 +24,9 @@ import (
 	"github.com/moby/buildkit/util/progress/progressui"
 	mobyclient "github.com/moby/moby/client"
 	"github.com/superfly/flyctl/internal/flyerr"
+	"github.com/superfly/flyctl/internal/tracing"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -147,9 +150,30 @@ func withBuilderCacheRecoveryAdvice(err error, recreatableBuilder bool) error {
 	}
 }
 
+// Bind upgrade diagnostics to the build without inheriting its lifetime.
+func dockerBuildkitDialer(buildCtx context.Context, docker *dockerclient.Client, appName string, password func() string) func(context.Context, string) (net.Conn, error) {
+	parent := trace.SpanContextFromContext(buildCtx)
+	attempt, _ := buildCtx.Value(dockerBuildAttemptKey{}).(trace.SpanContext)
+	return func(ctx context.Context, _ string) (net.Conn, error) {
+		// gRPC dials with its connection context, not the Solve context. Keep
+		// its cancellation/deadline while restoring only trace correlation.
+		ctx = trace.ContextWithSpanContext(ctx, parent)
+		ctx = context.WithValue(ctx, dockerBuildAttemptKey{}, attempt)
+
+		return dialDockerBuildkit(ctx, docker, appName, password)
+	}
+}
+
 // Retry only before Docker has upgraded the connection to gRPC. Once it has,
 // a disconnect can leave the outcome of a Solve RPC unknown.
-func dialDockerBuildkit(ctx context.Context, docker *dockerclient.Client, appName string, password func() string) (net.Conn, error) {
+func dialDockerBuildkit(ctx context.Context, docker *dockerclient.Client, appName string, password func() string) (conn net.Conn, retErr error) {
+	ctx, span := tracing.GetTracer().Start(ctx, "docker_buildkit_upgrade")
+	defer span.End()
+	attempts := 0
+	defer func() {
+		span.SetAttributes(attribute.Int("builder.upgrade.attempts", attempts), attribute.String("builder.transport", dockerBuildTransport(docker.DaemonHost())))
+		recordDockerBuildResult(ctx, span, "buildkit_upgrade", retErr, false)
+	}()
 	// Use Moby's cancellable upgrade with the Docker client's existing dialer,
 	// which already handles the builder's proxy, TLS, or WireGuard connection.
 	dial := docker.Dialer()
@@ -170,6 +194,7 @@ func dialDockerBuildkit(ctx context.Context, docker *dockerclient.Client, appNam
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
+		attempts++
 		conn, err := dialDockerBuildkitOnce(ctx, upgrader, appName, password)
 		if attempt == len(delays) || (!errors.Is(err, io.EOF) && !errors.Is(err, io.ErrUnexpectedEOF)) {
 			return conn, err
