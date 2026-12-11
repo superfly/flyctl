@@ -69,10 +69,10 @@ func (d *healthPollDiagnostics) record(parent context.Context, span trace.Span, 
 	}
 	result := "not_observed"
 	if d.observed {
-		switch {
-		case d.total == 0:
+		switch d.total {
+		case 0:
 			result = "empty"
-		case d.total == d.passing:
+		case d.passing:
 			result = "passing"
 		default:
 			result = "nonpassing"

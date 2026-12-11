@@ -93,6 +93,7 @@ func TestHealthPollDiagnostics(t *testing.T) {
 						return &fly.Machine{}, nil
 					}
 					<-readCtx.Done()
+
 					return nil, readCtx.Err()
 				}
 			}}
