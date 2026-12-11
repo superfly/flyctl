@@ -1068,3 +1068,46 @@ func TestSetMachinesForDeploymentVerifiesMissingProcessGroups(t *testing.T) {
 		})
 	}
 }
+
+func TestSetMachinesForDeploymentNormalizesDefaultGroupDuringRegionalVerification(t *testing.T) {
+	legacyDefault := testFlyLaunchMachine("legacy-default")
+	delete(legacyDefault.Config.Metadata, fly.MachineConfigMetadataKeyFlyProcessGroup)
+	legacyDefault.Region = "iad"
+
+	md := testMachineDeploymentForSetMachines(t, "bluegreen", nil, nil)
+	md.app.Status = "deployed"
+	md.appConfig.Processes = map[string]string{fly.MachineProcessGroupApp: "server"}
+	md.processGroups = map[string]bool{fly.MachineProcessGroupApp: true}
+	reads := 0
+	client := md.flapsClient.(*mock.FlapsClient)
+	client.ListFlyAppsMachinesFunc = func(context.Context, string) ([]*fly.Machine, *fly.Machine, error) {
+		reads++
+
+		return nil, nil, nil
+	}
+	client.GetRegionsFunc = func(context.Context) (*flaps.RegionData, error) {
+		return &flaps.RegionData{Regions: []fly.Region{{Code: "iad"}}}, nil
+	}
+	client.ListFunc = func(context.Context, string, string) ([]*fly.Machine, error) {
+		return []*fly.Machine{legacyDefault}, nil
+	}
+
+	err := md.setMachinesForDeployment(t.Context())
+	require.Equal(t, 2, reads)
+	require.ErrorContains(t, err, "Machine inventory is incomplete")
+	require.Nil(t, md.machineSet)
+}
+
+func TestSetMachinesForDeploymentNormalizesDefaultGroupBeforeFiltering(t *testing.T) {
+	legacyDefault := testFlyLaunchMachine("legacy-default")
+	delete(legacyDefault.Config.Metadata, fly.MachineConfigMetadataKeyFlyProcessGroup)
+
+	md := testMachineDeploymentForSetMachines(t, "bluegreen", []*fly.Machine{legacyDefault}, nil)
+	md.app.Status = "deployed"
+	md.appConfig.Processes = map[string]string{fly.MachineProcessGroupApp: "server"}
+	md.processGroups = map[string]bool{fly.MachineProcessGroupApp: true}
+
+	require.NoError(t, md.setMachinesForDeployment(t.Context()))
+	require.Len(t, md.machineSet.GetMachines(), 1)
+	require.False(t, md.resolveProcessGroupChanges().groupsNeedingMachines[fly.MachineProcessGroupApp])
+}

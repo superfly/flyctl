@@ -554,7 +554,7 @@ func (md *machineDeployment) verifyMissingProcessGroups(ctx context.Context, mis
 }
 
 func (md *machineDeployment) machineFilteredFromDeployment(m *fly.Machine, filtersApplied map[string]struct{}) bool {
-	return md.machineFilteredFromDeploymentByProcessGroup(m, filtersApplied, m.ProcessGroup())
+	return md.machineFilteredFromDeploymentByProcessGroup(m, filtersApplied, md.machineProcessGroup(m))
 }
 
 func (md *machineDeployment) machineFilteredFromDeploymentByProcessGroup(m *fly.Machine, filtersApplied map[string]struct{}, processGroup string) bool {
