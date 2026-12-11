@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -39,6 +40,8 @@ type manifestEnv struct {
 	region string
 	// noCapacity makes placements find no region with room for the app.
 	noCapacity bool
+	// rejectedRegions lists regions that placements rejects.
+	rejectedRegions []string
 	// config is a fly.toml already loaded from the source directory.
 	config *appconfig.Config
 	// mpgEnabled is what the Managed Postgres feature flag says.
@@ -133,6 +136,9 @@ func (e *manifestEnv) launchContext(t *testing.T, dir string, args ...string) (c
 		},
 		GetPlacementsFunc: func(_ context.Context, req *flaps.GetPlacementsRequest) ([]flaps.RegionPlacement, error) {
 			e.placements = append(e.placements, *req)
+			if slices.Contains(e.rejectedRegions, req.Region) {
+				return nil, errors.New("failed to get placements: invalid region")
+			}
 			if e.noCapacity {
 				return nil, nil
 			}
@@ -425,7 +431,7 @@ func TestBuildManifestRegion(t *testing.T) {
 	}{
 		{name: "nearest", wantAsked: "any", wantRegion: "ord", wantSource: "this is the fastest region for you"},
 		{name: "--region", args: []string{"--region", "lhr"}, wantAsked: "lhr", wantRegion: "lhr", wantSource: "specified on the command line"},
-		{name: "retired --region is replaced", args: []string{"--region", "atl"}, wantAsked: "dfw", wantRegion: "dfw", wantSource: "specified on the command line; atl is retired"},
+		{name: "retired --region is replaced", args: []string{"--region", "atl"}, wantAsked: "iad", wantRegion: "iad", wantSource: "specified on the command line; atl is retired"},
 		{
 			name:      "fly.toml primary_region",
 			args:      []string{"--copy-config"},

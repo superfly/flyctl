@@ -126,6 +126,45 @@ func TestLaunchFlagsReachFlyToml(t *testing.T) {
 	assert.Equal(t, dockerfileApp["Dockerfile"], string(dockerfile))
 }
 
+func TestLaunchRetiredRegionReplacements(t *testing.T) {
+	for _, tc := range []struct {
+		requested string
+		rejected  string
+		want      string
+	}{
+		{requested: "waw", rejected: "ams", want: "fra"},
+		{requested: "den", rejected: "dfw", want: "iad"},
+		{requested: "mad", rejected: "cdg", want: "fra"},
+		{requested: "cdg", want: "cdg"},
+	} {
+		t.Run(tc.requested, func(t *testing.T) {
+			env := newManifestEnv()
+			if tc.rejected != "" {
+				env.rejectedRegions = []string{tc.rejected}
+			}
+
+			res, _, err := env.launchFrom(t, dockerfileApp, "--yes", "--region", tc.requested)
+			require.NoError(t, err)
+			require.Len(t, env.placements, 1)
+			assert.Equal(t, tc.want, env.placements[0].Region)
+			require.Len(t, env.created, 1)
+			assert.Equal(t, "personal", env.created[0].Org)
+			assert.Equal(t, tc.want, loadFlyToml(t, res.dir).PrimaryRegion)
+		})
+	}
+
+	t.Run("direct region rejection", func(t *testing.T) {
+		env := newManifestEnv()
+		env.rejectedRegions = []string{"cdg"}
+		_, err := env.buildManifestFrom(t, "my-app", dockerfileApp, "--no-deploy", "--yes", "--region", "cdg")
+
+		require.ErrorContains(t, err, "region cdg specified on the command line: failed to get placements: invalid region")
+		require.Len(t, env.placements, 1)
+		assert.Equal(t, "cdg", env.placements[0].Region)
+		assert.Empty(t, env.created)
+	})
+}
+
 func TestLaunchNoCreateApp(t *testing.T) {
 	env := newManifestEnv()
 	res, out, err := env.launchFrom(t, dockerfileApp, "--no-create-app")
