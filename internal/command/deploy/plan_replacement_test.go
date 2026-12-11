@@ -329,13 +329,17 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 		{"unreachable host", "started", "", []string{"launch", "wait", "destroy", "start", "uncordon"}},
 		{"preserve stopped", "stopped", "", []string{"launch", "wait", "destroy", "uncordon"}},
 		{"launch response lost", "started", "launch", []string{"launch", "wait", "destroy", "start", "uncordon"}},
+		{"staging canceled", "started", "stage-cancel", []string{"launch", "wait", "cleanup"}},
 		{"deletion unconfirmed", "started", "delete-denied", []string{"launch", "wait", "destroy"}},
 		{"destroy response lost", "started", "destroy", []string{"launch", "wait", "destroy", "destroy", "start", "uncordon"}},
+		{"parent canceled after delete", "started", "parent-cancel", []string{"launch", "wait", "destroy", "start", "uncordon"}},
 		{"restore schedule", "stopped", "schedule", []string{"launch", "wait", "destroy", "restore", "wait", "uncordon"}},
 		{"activation retry", "started", "uncordon", []string{"launch", "wait", "destroy", "start", "uncordon", "uncordon"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			ctx := withQuietIOStreams(t.Context())
+			parent, cancelParent := context.WithCancel(t.Context())
+			defer cancelParent()
+			ctx := withQuietIOStreams(parent)
 			original := &fly.Machine{
 				ID: t.Name(), Region: "syd", State: tc.state, HostStatus: fly.HostStatusUnreachable,
 				IncompleteConfig: &fly.MachineConfig{Image: "old"},
@@ -409,9 +413,19 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 				WaitFunc: func(_ context.Context, _, id string, _ ...flaps.WaitOption) error {
 					calls = append(calls, "wait")
 					require.Equal(t, "replacement", id)
+					if tc.fault == "stage-cancel" {
+						cancelParent()
+						return context.Canceled
+					}
 					return nil
 				},
 				DestroyFunc: func(_ context.Context, _ string, input fly.RemoveMachineInput, nonce string) error {
+					if input.ID == "replacement" {
+						calls = append(calls, "cleanup")
+						require.Equal(t, "stage-cancel", tc.fault)
+						require.NotEmpty(t, nonce)
+						return nil
+					}
 					calls = append(calls, "destroy")
 					require.Equal(t, original.ID, input.ID)
 					require.True(t, input.Kill)
@@ -423,6 +437,9 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 						return &flaps.FlapsError{ResponseStatusCode: 404, OriginalError: fmt.Errorf("already deleted")}
 					}
 					originalDeleted = true
+					if tc.fault == "parent-cancel" {
+						cancelParent()
+					}
 					if tc.fault == "destroy" {
 						return timeout
 					}
@@ -440,8 +457,9 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 
 					return replacement, nil
 				},
-				StartFunc: func(_ context.Context, _, id, nonce string) (*fly.MachineStartResponse, error) {
+				StartFunc: func(callCtx context.Context, _, id, nonce string) (*fly.MachineStartResponse, error) {
 					calls = append(calls, "start")
+					require.NoError(t, callCtx.Err())
 					require.Equal(t, "replacement", id)
 					require.NotEmpty(t, nonce)
 					require.True(t, originalDeleted)
@@ -483,6 +501,9 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 				require.False(t, originalDeleted)
 				require.True(t, replacement.Cordoned)
 				require.Equal(t, "stopped", replacement.State)
+			case "stage-cancel":
+				require.ErrorIs(t, err, context.Canceled)
+				require.False(t, originalDeleted)
 			default:
 				require.NoError(t, err)
 				require.True(t, originalDeleted)

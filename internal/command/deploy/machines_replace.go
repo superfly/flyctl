@@ -74,17 +74,32 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 	}
 	stage.machine.LeaseNonce = ""
 	lm := machine.NewLeasableMachine(md.flapsClient, md.io, md.app.Name, &replacement, false)
-	defer releaseLease(ctx, lm)
+	defer releaseLease(context.WithoutCancel(ctx), lm)
 	if md.leaseDelayBetween > 0 {
-		lm.StartBackgroundLeaseRefresh(ctx, md.leaseTimeout, md.leaseDelayBetween)
+		lm.StartBackgroundLeaseRefresh(context.WithoutCancel(ctx), md.leaseTimeout, md.leaseDelayBetween)
 	}
 
 	if !stage.ready {
 		if err := lm.WaitForState(ctx, fly.MachineStateStopped, md.waitTimeout, machine.WithJustCreated(), machine.WithVersion(replacement.Version)); err != nil {
+			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+			cleanupErr := lm.Destroy(cleanupCtx, true)
+			cancel()
+			if cleanupErr == nil {
+				md.stagedReplacements.Delete(originalID)
+			} else {
+				return nil, fmt.Errorf("waiting for staged Machine %s to be ready: %w; cleanup failed: %v", replacement.ID, err, cleanupErr)
+			}
+
 			return nil, fmt.Errorf("waiting for staged Machine %s to be ready: %w", replacement.ID, err)
 		}
 		stage.ready = true
 	}
+
+	// Once the replacement is ready, finish the cutover even if a sibling
+	// update fails or the deploy is interrupted. Returning after DELETE may
+	// leave the app with neither Machine serving.
+	cutoverCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), md.waitTimeout)
+	defer cancel()
 
 	if !stage.destroyed {
 		var nonce string
@@ -95,7 +110,7 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 		// host is unreachable. A timeout reaching the old host alone is
 		// insufficient to activate the replacement.
 		var apiErr *flaps.FlapsError
-		if err := md.destroyMachine(ctx, originalID, nonce); err != nil &&
+		if err := md.destroyMachine(cutoverCtx, originalID, nonce); err != nil &&
 			(!errors.As(err, &apiErr) || apiErr.ResponseStatusCode != http.StatusNotFound) {
 			return nil, fmt.Errorf("destroying original Machine %s before activating replacement %s: %w", originalID, replacement.ID, err)
 		}
@@ -106,7 +121,7 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 		restore := input
 		restore.ID = replacement.ID
 		restore.SkipLaunch = true
-		updated, err := md.flapsClient.Update(ctx, md.app.Name, restore, replacement.LeaseNonce)
+		updated, err := md.flapsClient.Update(cutoverCtx, md.app.Name, restore, replacement.LeaseNonce)
 		if err != nil {
 			return nil, fmt.Errorf("restoring automatic start settings on replacement %s: %w", replacement.ID, err)
 		}
@@ -115,19 +130,19 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 		stage.machine = &snapshot
 		stage.ready = false
 		updatedMachine := machine.NewLeasableMachine(md.flapsClient, md.io, md.app.Name, &snapshot, false)
-		if err := updatedMachine.WaitForState(ctx, fly.MachineStateStopped, md.waitTimeout, machine.WithVersion(snapshot.Version)); err != nil {
+		if err := updatedMachine.WaitForState(cutoverCtx, fly.MachineStateStopped, md.waitTimeout, machine.WithVersion(snapshot.Version)); err != nil {
 			return nil, fmt.Errorf("waiting for restored settings on replacement %s: %w", replacement.ID, err)
 		}
 		stage.ready = true
 	}
 
 	if !input.SkipLaunch && input.Config.Schedule == "" && !stage.started {
-		if _, err := md.flapsClient.Start(ctx, md.app.Name, replacement.ID, replacement.LeaseNonce); err != nil {
+		if _, err := md.flapsClient.Start(cutoverCtx, md.app.Name, replacement.ID, replacement.LeaseNonce); err != nil {
 			return nil, fmt.Errorf("starting replacement Machine %s: %w", replacement.ID, err)
 		}
 		stage.started = true
 	}
-	if err := md.flapsClient.Uncordon(ctx, md.app.Name, replacement.ID, replacement.LeaseNonce); err != nil {
+	if err := md.flapsClient.Uncordon(cutoverCtx, md.app.Name, replacement.ID, replacement.LeaseNonce); err != nil {
 		return nil, fmt.Errorf("uncordoning replacement Machine %s: %w", replacement.ID, err)
 	}
 	accepted := *stage.machine
