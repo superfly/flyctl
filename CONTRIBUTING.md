@@ -58,6 +58,8 @@ Updating the GraphQL schema from web is a manual process at the moment. To do so
 
 `flyctl` is released automatically at 19:00 UTC (3 PM Eastern during daylight time), Monday through Thursday.
 
+To cut a release manually, run the **Automatically release a new version of flyctl** workflow on `master`.
+
 # Committing to flyctl
 
 When committing to `flyctl`, there are a few important things to keep in mind:

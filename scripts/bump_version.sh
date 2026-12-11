@@ -2,5 +2,5 @@
 
 set -euo pipefail
 
-echo "Manual releases are no longer supported; releases are created by the automatic release workflow." >&2
+echo "To cut a release manually, run the 'Automatically release a new version of flyctl' workflow on master." >&2
 exit 1

@@ -51,11 +51,11 @@ func TestReleaseWorkflowOnlyRunsAfterTrustedAutomaticRelease(t *testing.T) {
 	}
 }
 
-func TestManualReleaseScriptsStayRetired(t *testing.T) {
+func TestManualReleaseScriptsUseTrustedWorkflow(t *testing.T) {
 	for _, name := range []string{"bump_version.sh", "force_bump_version.sh"} {
 		data, err := os.ReadFile("../../../scripts/" + name)
 		require.NoError(t, err)
-		require.Contains(t, string(data), "Manual releases are no longer supported")
+		require.Contains(t, string(data), "Automatically release a new version of flyctl")
 		require.NotContains(t, string(data), "git push")
 	}
 }
