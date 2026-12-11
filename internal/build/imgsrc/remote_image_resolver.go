@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strconv"
 
+	"github.com/distribution/reference"
 	"github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
@@ -26,6 +27,13 @@ func (*remoteImageResolver) Name() string {
 func (s *remoteImageResolver) Run(ctx context.Context, _ *dockerClientFactory, streams *iostreams.IOStreams, opts RefOptions, build *build) (*DeploymentImage, string, error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "remote_image_resolver", trace.WithAttributes(opts.ToSpanAttributes()...))
 	defer span.End()
+
+	if _, err := reference.ParseNormalizedNamed(opts.ImageRef); err != nil {
+		err = fmt.Errorf("invalid image reference %q: %w", opts.ImageRef, err)
+		tracing.RecordError(ctx, span, err, "invalid image reference")
+
+		return nil, "", err
+	}
 
 	fmt.Fprintf(streams.ErrOut, "Searching for image '%s' remotely...\n", opts.ImageRef)
 
