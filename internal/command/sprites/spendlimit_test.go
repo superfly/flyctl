@@ -2,6 +2,7 @@ package sprites
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"testing"
 
@@ -130,11 +131,21 @@ func TestLimitSet(t *testing.T) {
 	require.NoError(t, runLimitSet(e.ctx, testSession(api)))
 	assert.Equal(t, "Spend limit set to $12.00 for Sprite dev. The Sprite is stopped while this month's usage before credits is $12.00 or more. This month's usage is already at or above it, so the Sprite stays stopped.\n", e.out.String())
 
-	for _, amount := range []string{"0", "0.05", "0.50", "12.50", "1000001", "1e3", "1,000", "fifty"} {
+	for _, amount := range []string{"0", "0.00", "1000000.01", "0.055", "1e3", "+5", "1,000", ".5", "5.", "fifty"} {
 		e = newEnv(t, limitCommand(t, "set"), "dev", amount)
-		assert.EqualError(t, runLimitSet(e.ctx, testSession(api)), "the spend limit is a whole number of dollars from 1 to 1,000,000", amount)
+		assert.EqualError(t, runLimitSet(e.ctx, testSession(api)), "the spend limit is an amount in dollars from 0.01 to 1000000, with up to 2 decimals, such as 50 or 0.05", amount)
 	}
 	assert.Len(t, api.requests, 3)
+}
+
+func TestLimitSetAcceptsCents(t *testing.T) {
+	for amount, cents := range map[string]int{"0.05": 5, "0.29": 29, "0.5": 50, "12.50": 1250, "1000000": 100_000_000} {
+		api := limitAPI(t, testLimit(nil, 0, false))
+		e := newEnv(t, limitCommand(t, "set"), "dev", amount)
+		require.NoError(t, runLimitSet(e.ctx, testSession(api)), amount)
+		assert.JSONEq(t, fmt.Sprintf(`{"spend_limit":{"amount_cents":%d}}`, cents), api.bodies[0], amount)
+		assert.Contains(t, e.out.String(), "Spend limit set to "+usd(cents)+" for Sprite dev.", amount)
+	}
 }
 
 func TestSpendLimitTakesTheSpriteFlag(t *testing.T) {
