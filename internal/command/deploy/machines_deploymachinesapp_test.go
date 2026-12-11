@@ -221,9 +221,6 @@ func TestDeployMachinesApp(t *testing.T) {
 		{ID: "m3", LeaseNonce: "m3-lease", Config: &fly.MachineConfig{Metadata: map[string]string{fly.MachineConfigMetadataKeyFlyProcessGroup: "app"}}},
 		{ID: "m4", LeaseNonce: "m4-lease", Config: &fly.MachineConfig{Metadata: map[string]string{fly.MachineConfigMetadataKeyFlyProcessGroup: "app"}}},
 	}
-	for _, m := range client.machines {
-		m.HostStatus = fly.HostStatusOk
-	}
 	md := &machineDeployment{
 		app:           &flaps.App{Organization: flaps.AppOrganizationInfo{InternalNumericID: 7}},
 		skipDNSChecks: true,

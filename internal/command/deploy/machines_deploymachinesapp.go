@@ -1177,10 +1177,7 @@ func (md *machineDeployment) updateMachineByReplace(ctx context.Context, e *mach
 
 	lm := e.leasableMachine
 	if len(lm.Machine().GetConfig().Mounts) == 0 && len(e.launchInput.Config.Mounts) == 0 {
-		if e.launchInput.Config.Spot != nil {
-			return &unrecoverableError{err: fmt.Errorf("spot Machine %s requires replacement, but Flaps cannot create a stopped spot Machine; the original has been kept", lm.Machine().ID)}
-		}
-		replacement, err := md.replaceMachineCreateFirst(ctx, lm.Machine().ID, lm, *e.launchInput)
+		replacement, err := md.replaceMachineCreateFirst(ctx, lm.Machine().ID, lm.Machine(), *e.launchInput)
 		if err != nil {
 			return err
 		}
@@ -1193,8 +1190,6 @@ func (md *machineDeployment) updateMachineByReplace(ctx context.Context, e *mach
 	if err := lm.Destroy(ctx, true); err != nil {
 		return err
 	}
-
-	md.deletedForVolumeReplacement.Store(lm.Machine().ID, true)
 
 	// Acquire a lease on the new machine to ensure external factors can't stop or update it
 	// while we wait for its state and/or health checks

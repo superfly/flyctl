@@ -265,7 +265,6 @@ func hasContainerFiles(mConfig *fly.MachineConfig) bool {
 }
 
 func (md *machineDeployment) setMachineReleaseData(mConfig *fly.MachineConfig) {
-	delete(mConfig.Metadata, replacementOriginalKey)
 	mConfig.Metadata = lo.Assign(mConfig.Metadata, map[string]string{
 		fly.MachineConfigMetadataKeyFlyReleaseId:      md.releaseId,
 		fly.MachineConfigMetadataKeyFlyReleaseVersion: strconv.Itoa(md.releaseVersion),

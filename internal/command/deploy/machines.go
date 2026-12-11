@@ -137,8 +137,6 @@ type machineDeployment struct {
 	pendingLaunches sync.Map
 	// stagedReplacements maps original IDs to create-first cutovers still in progress.
 	stagedReplacements sync.Map
-	// Only these missing originals are eligible for a destroy-first retry.
-	deletedForVolumeReplacement sync.Map
 
 	// apiClient is a client to use web GraphQL.
 	apiClient webClient
@@ -447,22 +445,9 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 	}
 
 	filtersApplied := map[string]struct{}{}
-	allMachines := machines
-	machines = lo.Filter(allMachines, func(m *fly.Machine, _ int) bool {
-		return !md.machineFilteredFromDeployment(m, filtersApplied)
+	machines = slices.DeleteFunc(machines, func(m *fly.Machine) bool {
+		return md.machineFilteredFromDeployment(m, filtersApplied)
 	})
-
-	for _, m := range allMachines {
-		originalID := m.GetMetadataByKey(replacementOriginalKey)
-		if originalID == "" || (!m.Cordoned && m.HostStatus == fly.HostStatusOk) {
-			continue
-		}
-		if slices.ContainsFunc(machines, func(selected *fly.Machine) bool {
-			return selected.ID == m.ID || selected.ID == originalID
-		}) {
-			return fmt.Errorf("Machine %s is staged to replace %s. Check both Machines before retrying the deploy. If the original is still active, discard the unused replacement. If deletion is confirmed, verify the replacement's schedule, standby settings and start history, then uncordon it", m.ID, originalID)
-		}
-	}
 
 	if md.strategy == "bluegreen" && len(machines) == 0 {
 		if err := loadActiveMachines(); err != nil {

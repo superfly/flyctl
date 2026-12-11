@@ -195,16 +195,6 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 				oldMachines[target.ID].LeaseNonce = outer.LeaseNonce
 			}
 		}
-		// An original disappearing during a deploy can mean another deploy has
-		// already replaced it. Only recreate it from this plan if our own
-		// volume replacement deliberately released its attachment.
-		if originalMachines[planned.ID] != nil && oldMachines[target.ID] == nil {
-			_, staged := md.stagedReplacements.Load(planned.ID)
-			_, deleted := md.deletedForVolumeReplacement.Load(planned.ID)
-			if !staged && !deleted {
-				return &unrecoverableError{fmt.Errorf("original Machine %s disappeared during deploy; run fly deploy again to plan from the current Machines", planned.ID)}
-			}
-		}
 		healthChecksPassed.LoadOrStore(planned.ID, &healthcheckResult{
 			regularChecksPassed: settings.skipHealthChecks,
 			smokeChecksPassed:   settings.skipSmokeChecks,
@@ -709,11 +699,7 @@ func (md *machineDeployment) updateMachineWChecks(ctx context.Context, oldMachin
 
 	if staged, ok := md.stagedReplacements.Load(plannedID); ok && newMachine != nil {
 		sl.LogStatus(statuslogger.StatusRunning, fmt.Sprintf("Resuming replacement for %s", plannedID))
-		var original mach.LeasableMachine
-		if oldMachine != nil {
-			original = mach.NewLeasableMachine(md.flapsClient, md.io, md.app.Name, oldMachine, false)
-		}
-		machine, err = md.replaceMachineCreateFirst(ctx, plannedID, original, staged.(*stagedReplacement).input)
+		machine, err = md.replaceMachineCreateFirst(ctx, plannedID, oldMachine, staged.(*stagedReplacement).input)
 	} else {
 		machine, lease, err = md.updateOrCreateMachine(ctx, oldMachine, newMachine, skipLaunch, sl)
 	}
