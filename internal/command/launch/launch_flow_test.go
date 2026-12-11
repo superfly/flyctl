@@ -132,9 +132,20 @@ func TestLaunchRetiredRegionReplacements(t *testing.T) {
 		rejected  string
 		want      string
 	}{
-		{requested: "waw", rejected: "ams", want: "fra"},
+		{requested: "atl", rejected: "dfw", want: "iad"},
 		{requested: "den", rejected: "dfw", want: "iad"},
+		{requested: "mia", rejected: "dfw", want: "iad"},
+		{requested: "gdl", rejected: "dfw", want: "iad"},
+		{requested: "qro", rejected: "dfw", want: "iad"},
+		{requested: "bos", rejected: "ewr", want: "iad"},
+		{requested: "phx", rejected: "lax", want: "sjc"},
+		{requested: "yul", rejected: "yyz", want: "iad"},
+		{requested: "waw", rejected: "ams", want: "fra"},
 		{requested: "mad", rejected: "cdg", want: "fra"},
+		{requested: "bog", rejected: "gru", want: "sjc"},
+		{requested: "gig", rejected: "gru", want: "sjc"},
+		{requested: "scl", rejected: "gru", want: "sjc"},
+		{requested: "eze", rejected: "gru", want: "sjc"},
 		{requested: "cdg", want: "cdg"},
 	} {
 		t.Run(tc.requested, func(t *testing.T) {
