@@ -25,18 +25,22 @@ import (
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 const maxConcurrentActions = 5
 
-func runMachinesScaleCount(ctx context.Context, appName string, appConfig *appconfig.Config, expectedGroupCounts groupCounts, maxPerRegion int) error {
+func runMachinesScaleCount(ctx context.Context, appName string, appConfig *appconfig.Config, expectedGroupCounts groupCounts, maxPerRegion int) (err error) {
+	defer func() { recordScaleFailure(ctx, err) }()
+	parentSpan := trace.SpanFromContext(ctx).SpanContext().SpanID()
 	io := iostreams.FromContext(ctx)
 	flapsClient := flapsutil.ClientFromContext(ctx)
 	ctx = appconfig.WithConfig(ctx, appConfig)
 	uiexClient := uiexutil.ClientFromContext(ctx)
 
 	var machines []*fly.Machine
-	err := tracing.WorkflowPhaseWithCode(ctx, "lookup_machines", tracing.WorkflowErrorMachineList, func(ctx context.Context) error {
+	err = tracing.WorkflowPhaseWithCode(ctx, "lookup_machines", tracing.WorkflowErrorMachineList, func(ctx context.Context) error {
 		var err error
 		machines, _, err = flapsClient.ListFlyAppsMachines(ctx, appName)
 		return err
@@ -66,25 +70,38 @@ func runMachinesScaleCount(ctx context.Context, appName string, appConfig *appco
 		for i, region := range regions {
 			regions[i] = strings.TrimSpace(region)
 			if regions[i] == "" {
-				return fmt.Errorf("region must not be empty")
+				return withScaleFailure(fmt.Errorf("region must not be empty"), scaleRegionEmpty, scaleFailureCounts{})
 			}
 		}
 	}
 
-	volumes, err := flapsClient.GetVolumes(ctx, appName)
+	volumes, err := tracing.WorkflowStepWithCode(ctx, "lookup_volumes", tracing.WorkflowErrorScaleApply, func(ctx context.Context) ([]fly.Volume, error) {
+		volumes, err := flapsClient.GetVolumes(ctx, appName)
+		err = withScaleFailure(err, scaleVolumesLookup, scaleFailureCounts{})
+		recordScalePhaseFailure(ctx, parentSpan, err)
+		return volumes, err
+	})
 	if err != nil {
 		return err
 	}
 
 	defaultGuest, err := flag.GetMachineGuest(ctx, nil)
 	if err != nil {
-		return err
+		return withScaleFailure(err, scaleGuestInvalid, scaleFailureCounts{})
 	}
 
 	defaults := newDefaults(appConfig, latestCompleteRelease, machines, volumes,
 		flag.GetString(ctx, "from-snapshot"), flag.GetBool(ctx, "with-new-volumes"), defaultGuest)
 
-	actions, err := computeActions(appName, machines, expectedGroupCounts, regions, maxPerRegion, defaults)
+	actions, err := tracing.WorkflowStepWithCode(ctx, "plan_scale", tracing.WorkflowErrorScaleConfiguration, func(ctx context.Context) ([]*planItem, error) {
+		actions, err := computeActions(appName, machines, expectedGroupCounts, regions, maxPerRegion, defaults)
+		recordScalePhaseFailure(ctx, parentSpan, err)
+		if err == nil {
+			trace.SpanFromContext(ctx).SetAttributes(attribute.Int("scale.plan.action_count", len(actions)), attribute.Int("scale.requested_group_count", len(expectedGroupCounts)))
+		}
+
+		return actions, err
+	})
 	if err != nil {
 		return err
 	}
@@ -93,7 +110,7 @@ func runMachinesScaleCount(ctx context.Context, appName string, appConfig *appco
 	if env := flag.GetStringArray(ctx, "env"); len(env) > 0 {
 		parsedEnv, err := cmdutil.ParseKVStringsToMap(env)
 		if err != nil {
-			return fmt.Errorf("failed parsing environment: %w", err)
+			return withScaleFailure(fmt.Errorf("failed parsing environment: %w", err), scaleEnvironmentInvalid, scaleFailureCounts{})
 		}
 		lo.ForEach(actions, func(plan *planItem, _ int) {
 			c := plan.LaunchMachineInput.Config
@@ -132,16 +149,20 @@ func runMachinesScaleCount(ctx context.Context, appName string, appConfig *appco
 				return nil
 			}
 		case prompt.IsNonInteractive(err):
-			return prompt.NonInteractiveError("--yes flag must be specified when not running interactively")
+			return withScaleFailure(prompt.NonInteractiveError("--yes flag must be specified when not running interactively"), scaleConfirmationRequired, scaleFailureCounts{})
 		default:
-			return err
+			return withScaleFailure(err, scaleConfirmation, scaleFailureCounts{})
 		}
 	}
 
 	// XXX: Don't acquire the leases until the user confirms it wants to execute any action
 	//      The downside is that AcquireLeases has the side effect of fetching an updated copy of machine config
 	//      that we don't use here, but it also updates the `LeaseNonce` field of the original machine which we rely on
-	_, releaseFunc, err := mach.AcquireLeases(ctx, appName, machines)
+	leaseCtx, finishLease := tracing.StartWorkflowPhase(ctx, "acquire_leases")
+	_, releaseFunc, err := mach.AcquireLeases(leaseCtx, appName, machines)
+	err = withScaleFailure(err, scaleLease, scaleFailureCounts{})
+	recordScalePhaseFailure(leaseCtx, parentSpan, err)
+	finishLease(err)
 	defer releaseFunc() // It's important to call the release func even in case of errors
 	if err != nil {
 		return err
@@ -158,7 +179,11 @@ func runMachinesScaleCount(ctx context.Context, appName string, appConfig *appco
 		case action.Delta > 0:
 			for i := 0; i < action.Delta; i++ {
 				updatePool.Go(func(ctx context.Context) error {
-					m, err := tracing.WorkflowStep(ctx, "create_machine", func(ctx context.Context) (*fly.Machine, error) { return launchMachine(ctx, appName, action, i) })
+					m, err := tracing.WorkflowStep(ctx, "create_machine", func(ctx context.Context) (*fly.Machine, error) {
+						m, err := launchMachine(ctx, appName, action, i)
+						recordScalePhaseFailure(ctx, parentSpan, err)
+						return m, err
+					})
 					if err != nil {
 						return err
 					}
@@ -178,7 +203,11 @@ func runMachinesScaleCount(ctx context.Context, appName string, appConfig *appco
 			for i := 0; i > action.Delta; i-- {
 				updatePool.Go(func(ctx context.Context) error {
 					m := action.Machines[-i]
-					err := tracing.WorkflowPhase(ctx, "destroy_machine", func(ctx context.Context) error { return destroyMachine(ctx, appName, m) })
+					err := tracing.WorkflowPhase(ctx, "destroy_machine", func(ctx context.Context) error {
+						err := destroyMachine(ctx, appName, m)
+						recordScalePhaseFailure(ctx, parentSpan, err)
+						return err
+					})
 					if err != nil {
 						return err
 					}
@@ -227,6 +256,7 @@ func withVolumePlacementCapacitySuggestion(err error) error {
 }
 
 func launchMachine(ctx context.Context, appName string, action *planItem, idx int) (*fly.Machine, error) {
+	parentSpan := trace.SpanFromContext(ctx).SpanContext().SpanID()
 	flapsClient := flapsutil.ClientFromContext(ctx)
 	io := iostreams.FromContext(ctx)
 	colorize := io.ColorScheme()
@@ -249,7 +279,12 @@ func launchMachine(ctx context.Context, appName string, action *planItem, idx in
 			}
 			fmt.Fprintln(io.Out)
 
-			volume, err := flapsClient.CreateVolume(ctx, appName, *cvr)
+			volume, err := tracing.WorkflowStepWithCode(ctx, "create_volume", tracing.WorkflowErrorScaleApply, func(ctx context.Context) (*fly.Volume, error) {
+				volume, err := flapsClient.CreateVolume(ctx, appName, *cvr)
+				err = withScaleFailure(err, scaleVolumeCreate, scaleFailureCounts{})
+				recordScalePhaseFailure(ctx, parentSpan, err)
+				return volume, err
+			})
 			if err != nil {
 				return nil, err
 			}
@@ -257,11 +292,13 @@ func launchMachine(ctx context.Context, appName string, action *planItem, idx in
 				input.Config.Mounts[0].Volume = volume.ID
 			}
 		default:
-			return nil, fmt.Errorf("Launching the machine requires a volume but there is no volume to attach or create")
+			return nil, withScaleFailure(fmt.Errorf("Launching the machine requires a volume but there is no volume to attach or create"), scaleVolumeMissing, scaleFailureCounts{})
 		}
 	}
 
-	return flapsClient.Launch(ctx, appName, input)
+	machine, err := flapsClient.Launch(ctx, appName, input)
+
+	return machine, withScaleFailure(err, scaleMachineCreate, scaleFailureCounts{})
 }
 
 func destroyMachine(ctx context.Context, appName string, machine *fly.Machine) error {
@@ -271,7 +308,7 @@ func destroyMachine(ctx context.Context, appName string, machine *fly.Machine) e
 		Kill: true,
 	}
 
-	return flapsClient.Destroy(ctx, appName, input, machine.LeaseNonce)
+	return withScaleFailure(flapsClient.Destroy(ctx, appName, input, machine.LeaseNonce), scaleMachineDestroy, scaleFailureCounts{})
 }
 
 type planItem struct {
@@ -320,7 +357,7 @@ func computeActions(appName string, machines []*fly.Machine, expectedGroupCounts
 
 	minvers, err := appsecrets.GetMinvers(appName)
 	if err != nil {
-		return nil, err
+		return nil, withScaleFailure(err, scaleSecretsUnavailable, scaleFailureCounts{})
 	}
 
 	for groupName, groupMachines := range machineGroups {
@@ -411,12 +448,12 @@ func convergeGroupCounts(count groupCount, current map[string]int, regions []str
 		expected := count.absolute
 		if count.relative != 0 {
 			if count.relative > 0 && current[region] > math.MaxInt-count.relative {
-				return nil, fmt.Errorf("relative count overflows machine count in region %s", region)
+				return nil, withScaleFailure(fmt.Errorf("relative count overflows machine count in region %s", region), scaleRelativeOverflow, scaleFailureCounts{current: new(current[region]), relative: new(count.relative), limit: new(maxPerRegion)})
 			}
 			expected = max(current[region]+count.relative, 0)
 		}
 		if maxPerRegion >= 0 && expected > maxPerRegion {
-			return nil, ErrMaxPerRegion
+			return nil, withScaleFailure(ErrMaxPerRegion, scaleRegionLimit, scaleFailureCounts{current: new(current[region]), target: new(expected), relative: new(count.relative), limit: new(maxPerRegion)})
 		}
 		if delta := expected - current[region]; delta != 0 {
 			diffs[region] = delta
