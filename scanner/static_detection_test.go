@@ -94,6 +94,21 @@ func TestPhoenixReleaseGeneratorSupport(t *testing.T) {
 	}
 }
 
+func TestPhoenixUnsupportedVersionSkipsReleaseGenerator(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "mix.exs"), []byte(`{:phoenix, "~> 1.6.2"}`), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "mix.lock"), []byte(`%{"phoenix": {:hex, :phoenix, "1.6.2"}}`), 0o600))
+
+	info, err := configurePhoenix(dir, &ScannerConfig{})
+	require.NoError(t, err)
+	require.NotNil(t, info)
+	require.True(t, info.SkipDeploy)
+	require.Len(t, info.PreLaunchCommands, 2)
+	for _, command := range info.PreLaunchCommands {
+		require.NotEqual(t, []string{"phx.gen.release", "--docker"}, command.Args)
+	}
+}
+
 func writeExecutable(t *testing.T, path, contents string) {
 	t.Helper()
 	require.NoError(t, os.WriteFile(path, []byte(contents), 0o700))

@@ -57,6 +57,7 @@ func configurePhoenix(sourceDir string, config *ScannerConfig) (*SourceInfo, err
 		"PHX_HOST": "APP_FQDN",
 		"PORT":     "8080",
 	}
+	knownReleaseGenerator, supportsReleaseGenerator := phoenixReleaseGeneratorSupport(sourceDir)
 	s.PreLaunchCommands = []InitCommand{
 		{
 			Command:     "mix",
@@ -68,11 +69,13 @@ func configurePhoenix(sourceDir string, config *ScannerConfig) (*SourceInfo, err
 			Args:        []string{"do", "deps.get,", "compile"},
 			Description: "Installing application dependencies",
 		},
-		{
+	}
+	if !knownReleaseGenerator || supportsReleaseGenerator {
+		s.PreLaunchCommands = append(s.PreLaunchCommands, InitCommand{
 			Command:     "mix",
 			Args:        []string{"phx.gen.release", "--docker"},
 			Description: "Running Docker release generator",
-		},
+		})
 	}
 
 	// Keep project tool installation in the launch phase. Source detection must
@@ -87,7 +90,7 @@ func configurePhoenix(sourceDir string, config *ScannerConfig) (*SourceInfo, err
 
 	// Phoenix 1.6.3 introduced the release generator. Read dependency metadata
 	// instead of loading the application while flyctl is still inspecting it.
-	if known, supported := phoenixReleaseGeneratorSupport(sourceDir); !known || supported {
+	if !knownReleaseGenerator || supportsReleaseGenerator {
 		s.DeployDocs = `
 Your Phoenix app should be ready for deployment!.
 

@@ -98,16 +98,18 @@ func TestPhoenixProjectCodeRunsOnlyDuringLaunch(t *testing.T) {
 	}
 
 	dir := filepath.Join(t.TempDir(), "my-app")
+	callerDir := t.TempDir()
 	marker := filepath.Join(t.TempDir(), "executed")
 	binDir := t.TempDir()
 	writeFiles(t, dir, map[string]string{
 		"mix.exs":  `{:phoenix, "~> 1.7.9"}`,
 		"mix.lock": `%{"phoenix": {:hex, :phoenix, "1.7.18"}}`,
 	})
-	require.NoError(t, os.WriteFile(filepath.Join(binDir, "mix"), []byte("#!/bin/sh\n: > \"$MARKER\"\nexit 0\n"), 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "mix"), []byte("#!/bin/sh\nprintf '%s\\n' \"$PWD\" >> \"$MARKER\"\n[ \"$PWD\" = \"$PROJECT_DIR\" ]\n"), 0o700))
 	t.Setenv("PATH", binDir)
 	t.Setenv("MARKER", marker)
-	t.Chdir(dir)
+	t.Setenv("PROJECT_DIR", dir)
+	t.Chdir(callerDir)
 
 	env := newManifestEnv()
 	res, err := env.buildManifestIn(t, dir, "--no-create-app", "--no-deploy")
@@ -117,6 +119,13 @@ func TestPhoenixProjectCodeRunsOnlyDuringLaunch(t *testing.T) {
 	_, err = launchPlan(t, res)
 	require.NoError(t, err)
 	require.FileExists(t, marker)
+	contents, err := os.ReadFile(marker)
+	require.NoError(t, err)
+	workingDirs := strings.Fields(string(contents))
+	require.Len(t, workingDirs, 3)
+	for _, workingDir := range workingDirs {
+		require.Equal(t, dir, workingDir)
+	}
 }
 
 func TestPhoenixSetupFailureHappensBeforeAppCreation(t *testing.T) {

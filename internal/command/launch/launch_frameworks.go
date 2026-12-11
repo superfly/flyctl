@@ -171,7 +171,7 @@ func (state *launchState) satisfyScannerBeforeLaunch(ctx context.Context) error 
 		}
 	}
 	for _, cmd := range state.sourceInfo.PreLaunchCommands {
-		if err := execInitCommand(ctx, cmd); err != nil {
+		if err := execInitCommand(ctx, state.workingDir, cmd); err != nil {
 			return err
 		}
 	}
@@ -349,7 +349,7 @@ func (state *launchState) scannerRunCallback(ctx context.Context) error {
 func (state *launchState) scannerRunInitCommands(ctx context.Context) error {
 	if state.sourceInfo != nil && len(state.sourceInfo.InitCommands) > 0 {
 		for _, cmd := range state.sourceInfo.InitCommands {
-			if err := execInitCommand(ctx, cmd); err != nil {
+			if err := execInitCommand(ctx, state.workingDir, cmd); err != nil {
 				return err
 			}
 		}
@@ -364,11 +364,11 @@ func (state *launchState) scannerRunInitCommands(ctx context.Context) error {
 	return nil
 }
 
-func execInitCommand(ctx context.Context, command scanner.InitCommand) error {
-	return execInitCommandWithLookPath(ctx, command, exec.LookPath)
+func execInitCommand(ctx context.Context, workingDir string, command scanner.InitCommand) error {
+	return execInitCommandWithLookPath(ctx, workingDir, command, exec.LookPath)
 }
 
-func execInitCommandWithLookPath(ctx context.Context, command scanner.InitCommand, lookPath func(string) (string, error)) (err error) {
+func execInitCommandWithLookPath(ctx context.Context, workingDir string, command scanner.InitCommand, lookPath func(string) (string, error)) (err error) {
 	io := iostreams.FromContext(ctx)
 
 	binary, err := lookPath(command.Command)
@@ -382,6 +382,7 @@ func execInitCommandWithLookPath(ctx context.Context, command scanner.InitComman
 	var cmd *exec.Cmd
 	for range attempts {
 		cmd = exec.CommandContext(ctx, binary, command.Args...)
+		cmd.Dir = workingDir
 		cmd.Stdin = io.In
 		cmd.Stdout = io.Out
 		cmd.Stderr = io.ErrOut
