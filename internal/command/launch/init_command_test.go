@@ -45,3 +45,24 @@ func TestExecInitCommandReportsMissingExecutableBeforeRunning(t *testing.T) {
 	})
 	require.EqualError(t, err, "missing not found in $PATH - make sure app dependencies are installed and try again")
 }
+
+func TestExecInitCommandReportsFailureWithCommandOutput(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses an executable shell fixture")
+	}
+
+	dir := t.TempDir()
+	script := filepath.Join(dir, "command")
+	require.NoError(t, os.WriteFile(script, []byte("#!/bin/sh\necho stdout-message\necho stderr-message >&2\nexit 7\n"), 0o700))
+
+	io, _, out, errOut := iostreams.Test()
+	ctx := iostreams.NewContext(context.Background(), io)
+	err := execInitCommandWithLookPath(ctx, scanner.InitCommand{
+		Command:     "command",
+		Description: "Running project command",
+	}, func(string) (string, error) { return script, nil })
+	require.ErrorContains(t, err, "failed running")
+	require.Contains(t, out.String(), "Running project command")
+	require.Contains(t, out.String(), "stdout-message")
+	require.Contains(t, errOut.String(), "stderr-message")
+}

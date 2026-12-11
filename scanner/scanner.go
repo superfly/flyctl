@@ -78,6 +78,8 @@ type SourceInfo struct {
 	SkipDatabase                    bool
 	Volumes                         []Volume
 	DockerfileAppendix              []string
+	PreLaunchCommands               []InitCommand
+	PreLaunchCallback               func() error
 	InitCommands                    []InitCommand
 	PostgresInitCommands            []InitCommand
 	PostgresInitCommandCondition    bool

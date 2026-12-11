@@ -57,7 +57,7 @@ func configurePhoenix(sourceDir string, config *ScannerConfig) (*SourceInfo, err
 		"PHX_HOST": "APP_FQDN",
 		"PORT":     "8080",
 	}
-	s.InitCommands = []InitCommand{
+	s.PreLaunchCommands = []InitCommand{
 		{
 			Command:     "mix",
 			Args:        []string{"local.rebar", "--force"},
@@ -79,13 +79,13 @@ func configurePhoenix(sourceDir string, config *ScannerConfig) (*SourceInfo, err
 	// not execute repository-controlled code before the user sees the plan.
 	deployTrigger := os.Getenv("DEPLOY_TRIGGER")
 	if deployTrigger == "launch" && helpers.FileExists(filepath.Join(sourceDir, ".tool-versions")) {
-		s.InitCommands = append([]InitCommand{
+		s.PreLaunchCommands = append([]InitCommand{
 			{Command: "asdf", Args: []string{"install"}, Description: "Installing project tool versions", Attempts: 2},
 			{Command: "mix", Args: []string{"local.hex", "--force"}, Description: "Installing Hex"},
-		}, s.InitCommands...)
+		}, s.PreLaunchCommands...)
 	}
 
-	// Phoenix 1.7.9 introduced the release generator. Read dependency metadata
+	// Phoenix 1.6.3 introduced the release generator. Read dependency metadata
 	// instead of loading the application while flyctl is still inspecting it.
 	if known, supported := phoenixReleaseGeneratorSupport(sourceDir); !known || supported {
 		s.DeployDocs = `
@@ -139,27 +139,46 @@ a Postgres database.
 	return s, nil
 }
 
-var phoenixVersionPatterns = []*regexp.Regexp{
-	regexp.MustCompile(`"phoenix"\s*:\s*\{\s*:hex\s*,\s*:phoenix\s*,\s*"([0-9]+\.[0-9]+\.[0-9]+)"`),
-	regexp.MustCompile(`\{\s*:phoenix\s*,\s*"[^"]*?([0-9]+\.[0-9]+\.[0-9]+)`),
-}
+var (
+	phoenixLockVersionPattern = regexp.MustCompile(`"phoenix"\s*:\s*\{\s*:hex\s*,\s*:phoenix\s*,\s*"([^"]+)"`)
+	phoenixRequirementPattern = regexp.MustCompile(`\{\s*:phoenix\s*,\s*"([^"]+)"`)
+	phoenixVersionPattern     = regexp.MustCompile(`[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-[0-9A-Za-z.-]+)?`)
+)
 
 func phoenixReleaseGeneratorSupport(sourceDir string) (known, supported bool) {
-	for _, name := range []string{"mix.lock", "mix.exs"} {
-		contents, err := os.ReadFile(filepath.Join(sourceDir, name))
-		if err != nil {
-			continue
+	if contents, err := os.ReadFile(filepath.Join(sourceDir, "mix.lock")); err == nil {
+		if match := phoenixLockVersionPattern.FindSubmatch(contents); len(match) == 2 {
+			return phoenixVersionSupportsRelease(string(match[1]))
 		}
+	}
 
-		for _, pattern := range phoenixVersionPatterns {
-			match := pattern.FindSubmatch(contents)
-			if len(match) == 2 {
-				return true, semver.Compare("v"+string(match[1]), "v1.7.9") >= 0
+	if contents, err := os.ReadFile(filepath.Join(sourceDir, "mix.exs")); err == nil {
+		if match := phoenixRequirementPattern.FindSubmatch(contents); len(match) == 2 {
+			version := phoenixVersionPattern.FindString(string(match[1]))
+			if version != "" {
+				return phoenixVersionSupportsRelease(version)
 			}
 		}
 	}
 
 	return false, false
+}
+
+func phoenixVersionSupportsRelease(version string) (known, supported bool) {
+	base, suffix, hasSuffix := strings.Cut(version, "-")
+	if strings.Count(base, ".") == 1 {
+		base += ".0"
+	}
+	version = base
+	if hasSuffix {
+		version += "-" + suffix
+	}
+	version = "v" + version
+	if !semver.IsValid(version) {
+		return false, false
+	}
+
+	return true, semver.Compare(version, "v1.6.3") >= 0
 }
 
 func PhoenixCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchPlan, flags []string) error {

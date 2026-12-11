@@ -119,6 +119,30 @@ func TestPhoenixProjectCodeRunsOnlyDuringLaunch(t *testing.T) {
 	require.FileExists(t, marker)
 }
 
+func TestPhoenixSetupFailureHappensBeforeAppCreation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses an executable shell fixture")
+	}
+
+	dir := filepath.Join(t.TempDir(), "my-app")
+	binDir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"mix.exs":  `{:phoenix, "~> 1.7.9"}`,
+		"mix.lock": `%{"phoenix": {:hex, :phoenix, "1.7.18"}}`,
+	})
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "mix"), []byte("#!/bin/sh\necho compile-failed >&2\nexit 7\n"), 0o700))
+	t.Setenv("PATH", binDir)
+	t.Chdir(dir)
+
+	env := newManifestEnv()
+	res, err := env.buildManifestIn(t, dir, "--no-deploy")
+	require.NoError(t, err)
+
+	_, err = launchPlan(t, res)
+	require.ErrorContains(t, err, "failed running")
+	require.Empty(t, env.created)
+}
+
 func TestLaunchFlagsReachFlyToml(t *testing.T) {
 	env := newManifestEnv()
 	res, _, err := env.launchFrom(t, dockerfileApp,

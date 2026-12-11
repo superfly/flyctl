@@ -77,6 +77,12 @@ func configureRails(sourceDir string, config *ScannerConfig) (*SourceInfo, error
 		ConsoleCommand:       "/rails/bin/rails console",
 		AutoInstrumentErrors: true,
 	}
+	railsRuby := ruby
+	s.PreLaunchCallback = func() error {
+		setRailsHealthCheck(sourceDir, railsRuby, s)
+
+		return nil
+	}
 
 	// add ruby version
 
@@ -581,18 +587,38 @@ The following comand can be used to update your Dockerfile:
 		}
 	}
 
-	// This loads the application, so keep it in the approved launch phase
-	// instead of source detection.
-	out, err := exec.Command(ruby, binrails, "runner",
-		"puts Rails.application.routes.url_helpers.rails_health_check_path").Output()
-	if err == nil {
-		srcInfo.HttpCheckPath = strings.TrimSpace(string(out))
-		if srcInfo.HttpCheckPath != "" {
-			srcInfo.HttpCheckHeaders = map[string]string{"X-Forwarded-Proto": "https"}
+	return nil
+}
+
+func setRailsHealthCheck(sourceDir, rubyPath string, srcInfo *SourceInfo) {
+	if rubyPath == "" {
+		return
+	}
+
+	runner := filepath.Join("bin", "rails")
+	if _, err := os.Stat(filepath.Join(sourceDir, runner)); errors.Is(err, os.ErrNotExist) {
+		var err error
+		runner, err = exec.LookPath("rake")
+		if errors.Is(err, exec.ErrDot) {
+			runner, err = filepath.Abs(runner)
+		}
+		if err != nil {
+			return
 		}
 	}
 
-	return nil
+	cmd := exec.Command(rubyPath, runner, "runner",
+		"puts Rails.application.routes.url_helpers.rails_health_check_path")
+	cmd.Dir = sourceDir
+	out, err := cmd.Output()
+	if err != nil {
+		return
+	}
+
+	srcInfo.HttpCheckPath = strings.TrimSpace(string(out))
+	if srcInfo.HttpCheckPath != "" {
+		srcInfo.HttpCheckHeaders = map[string]string{"X-Forwarded-Proto": "https"}
+	}
 }
 
 func RailsFailureCallback(err error) error {

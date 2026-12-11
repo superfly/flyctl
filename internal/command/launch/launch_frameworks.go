@@ -159,6 +159,26 @@ func (state *launchState) satisfyScannerBeforeDb(ctx context.Context) error {
 	return nil
 }
 
+// satisfyScannerBeforeLaunch runs approved project commands before flyctl
+// creates any remote resources for the launch.
+func (state *launchState) satisfyScannerBeforeLaunch(ctx context.Context) error {
+	if state.sourceInfo == nil {
+		return nil
+	}
+	if state.sourceInfo.PreLaunchCallback != nil {
+		if err := state.sourceInfo.PreLaunchCallback(); err != nil {
+			return err
+		}
+	}
+	for _, cmd := range state.sourceInfo.PreLaunchCommands {
+		if err := execInitCommand(ctx, cmd); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 // satisfyScannerBeforeDb performs operations that the scanner requests that must be done after databases are created
 func (state *launchState) satisfyScannerAfterDb(ctx context.Context) error {
 	if err := state.scannerRunCallback(ctx); err != nil {
@@ -362,6 +382,9 @@ func execInitCommandWithLookPath(ctx context.Context, command scanner.InitComman
 	var cmd *exec.Cmd
 	for range attempts {
 		cmd = exec.CommandContext(ctx, binary, command.Args...)
+		cmd.Stdin = io.In
+		cmd.Stdout = io.Out
+		cmd.Stderr = io.ErrOut
 		if err = cmd.Run(); err == nil {
 			return nil
 		}
