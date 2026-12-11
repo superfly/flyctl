@@ -30,3 +30,13 @@ func TestInstallWindowsReleaseFiles(t *testing.T) {
 		assert.NoFileExists(t, filepath.Join(dir, name)+".old")
 	}
 }
+
+func TestInstallWindowsReleaseFilesCreatesDirectory(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "bin")
+	require.NoDirExists(t, dir)
+
+	require.NoError(t, installWindowsReleaseFiles(dir, []byte("new binary"), []byte("new wintun")))
+	assert.FileExists(t, filepath.Join(dir, "flyctl.exe"))
+	assert.FileExists(t, filepath.Join(dir, "fly.exe"))
+	assert.FileExists(t, filepath.Join(dir, "wintun.dll"))
+}

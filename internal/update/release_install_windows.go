@@ -25,6 +25,9 @@ func installReleaseArchive(archive []byte, assetName string) error {
 }
 
 func installWindowsReleaseFiles(dir string, binary, wintun []byte) (err error) {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
 	files := []struct {
 		path string
 		data []byte

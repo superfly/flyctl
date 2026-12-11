@@ -26,7 +26,6 @@ func TestLiveVerifiedReleaseInstall(t *testing.T) {
 	installDir := t.TempDir()
 	t.Setenv("FLYCTL_INSTALL", installDir)
 	target := filepath.Join(installDir, "bin", "flyctl")
-	require.NoError(t, os.MkdirAll(filepath.Dir(target), 0o755))
 	require.NoError(t, installUnixReleaseFiles(target, binary))
 	cmd := exec.Command(target, "version")
 	cmd.Env = append(os.Environ(), "FLY_CONFIG_DIR="+t.TempDir())

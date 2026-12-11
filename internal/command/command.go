@@ -441,6 +441,10 @@ func promptAndAutoUpdate(ctx context.Context) (context.Context, error) {
 	// it's nice to be extra cautious.
 	if cfg.AutoUpdate && !env.IsCI() && update.CanUpdateThisInstallation() {
 		if versionInvalidMsg != "" || current.SignificantlyBehind(latest) {
+			latestRel, err = releaseForAutomaticUpgrade(ctx, cache, update.LatestRelease)
+			if err != nil {
+				return nil, fmt.Errorf("failed to refresh the release before updating: %w", err)
+			}
 			if !silent {
 				fmt.Fprintln(io.ErrOut, colorize.Green(fmt.Sprintf("Automatically updating %s -> %s.", current, latestRel.Version)))
 			}
@@ -476,6 +480,18 @@ func promptAndAutoUpdate(ctx context.Context) (context.Context, error) {
 	}
 
 	return ctx, nil
+}
+
+func releaseForAutomaticUpgrade(ctx context.Context, c cache.Cache, lookup func(context.Context, string) (*update.Release, error)) (*update.Release, error) {
+	release, err := lookup(ctx, c.Channel())
+	if err != nil {
+		return nil, err
+	}
+	if release == nil {
+		return nil, errors.New("Fly returned no release")
+	}
+
+	return release, nil
 }
 
 func killOldAgent(ctx context.Context) (context.Context, error) {

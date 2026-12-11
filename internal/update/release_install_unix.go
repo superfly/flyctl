@@ -28,6 +28,9 @@ func installReleaseArchive(archive []byte, assetName string) error {
 func installUnixReleaseFiles(target string, binary []byte) error {
 	dir := filepath.Dir(target)
 	alias := filepath.Join(dir, "fly")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
 	tmpBinary, err := writeUnixUpgradeTemp(dir, filepath.Base(target), binary)
 	if err != nil {
 		return err

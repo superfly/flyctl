@@ -16,9 +16,11 @@ import (
 	"time"
 
 	"github.com/spf13/pflag"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/tokens"
+	"github.com/superfly/flyctl/internal/cache"
 	"github.com/superfly/flyctl/internal/cmdutil/preparers"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
@@ -27,10 +29,34 @@ import (
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/logger"
 	"github.com/superfly/flyctl/internal/task"
+	"github.com/superfly/flyctl/internal/update"
 	"github.com/superfly/flyctl/iostreams"
 	"github.com/superfly/macaroon"
 	"github.com/superfly/macaroon/flyio"
 )
+
+func TestReleaseForAutomaticUpgradeRefreshesCachedRelease(t *testing.T) {
+	c := cache.New()
+	c.SetLatestRelease(c.Channel(), &update.Release{Version: "v1.2.3"})
+	want := &update.Release{Version: "v1.2.4", DownloadURL: "https://github.com/superfly/flyctl/releases/download/v1.2.4/flyctl.tar.gz"}
+
+	got, err := releaseForAutomaticUpgrade(t.Context(), c, func(_ context.Context, channel string) (*update.Release, error) {
+		require.Equal(t, c.Channel(), channel)
+
+		return want, nil
+	})
+	require.NoError(t, err)
+	assert.Same(t, want, got)
+}
+
+func TestReleaseForAutomaticUpgradeRejectsMissingRelease(t *testing.T) {
+	c := cache.New()
+	got, err := releaseForAutomaticUpgrade(t.Context(), c, func(context.Context, string) (*update.Release, error) {
+		return nil, nil
+	})
+	assert.Nil(t, got)
+	assert.ErrorContains(t, err, "returned no release")
+}
 
 func TestFilesFromCommandUsesPOSIXGuestPath(t *testing.T) {
 	content := []byte("hello from windows")

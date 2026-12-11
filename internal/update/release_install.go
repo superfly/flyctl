@@ -26,9 +26,8 @@ const (
 )
 
 type githubRelease struct {
-	TagName    string `json:"tag_name"`
-	Prerelease bool   `json:"prerelease"`
-	Assets     []struct {
+	TagName string `json:"tag_name"`
+	Assets  []struct {
 		Name               string `json:"name"`
 		Digest             string `json:"digest"`
 		BrowserDownloadURL string `json:"browser_download_url"`
@@ -72,7 +71,7 @@ func downloadVerifiedReleaseWithClient(ctx context.Context, client *http.Client,
 	if err := json.Unmarshal(metadata, &github); err != nil {
 		return nil, "", fmt.Errorf("decoding GitHub release metadata: %w", err)
 	}
-	if github.TagName != tag || github.Prerelease != release.Prerelease {
+	if github.TagName != tag {
 		return nil, "", errors.New("GitHub release metadata does not match the selected flyctl release")
 	}
 
