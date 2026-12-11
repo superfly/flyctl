@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -110,9 +109,13 @@ func makeBuildContext(dockerfile string, opts ImageOptions, isRemote bool) (io.R
 	return r, nil
 }
 
-func (*dockerfileBuilder) Run(ctx context.Context, dockerFactory *dockerClientFactory, streams *iostreams.IOStreams, opts ImageOptions, build *build) (*DeploymentImage, string, error) {
+func (*dockerfileBuilder) Run(ctx context.Context, dockerFactory *dockerClientFactory, streams *iostreams.IOStreams, opts ImageOptions, build *build) (result *DeploymentImage, note string, retErr error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "dockerfile_builder", trace.WithAttributes(opts.ToSpanAttributes()...))
 	defer span.End()
+	ctx = context.WithValue(ctx, dockerBuildAttemptKey{}, span.SpanContext())
+	phase := "dockerfile"
+	recordDockerBuildBackend(span, dockerFactory, nil)
+	defer func() { recordDockerBuildResult(ctx, span, phase, retErr, result == nil && retErr == nil) }()
 
 	build.BuildStart()
 	if !dockerFactory.mode.IsAvailable() {
@@ -162,7 +165,9 @@ func (*dockerfileBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 	span.SetAttributes(attribute.String("relative_dockerfile_path", relDockerfile))
 
 	build.BuilderInitStart()
+	phase = "client"
 	docker, err := dockerFactory.buildFn(ctx, build)
+	recordDockerBuildBackend(span, dockerFactory, docker)
 	if err != nil {
 		build.BuildFinish()
 		build.BuilderInitFinish()
@@ -171,6 +176,7 @@ func (*dockerfileBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 	}
 	defer docker.Close() // skipcq: GO-S2307
 
+	phase = "capabilities"
 	buildkitEnabled, err := buildkitEnabled(docker)
 	terminal.Debugf("buildkitEnabled %v", buildkitEnabled)
 	if err != nil {
@@ -196,6 +202,7 @@ func (*dockerfileBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 	// Without Buildkit, we need to explicitly build a build context beforehand.
 	var buildContext io.ReadCloser
 	if !buildkitEnabled {
+		phase = "context"
 		build.ContextBuildStart()
 
 		tb := render.NewTextBlock(ctx, "Creating build context")
@@ -225,6 +232,7 @@ func (*dockerfileBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 	var imageID string
 
 	build.ImageBuildStart()
+	phase = "server_info"
 	terminal.Debug("fetching docker server info")
 	serverInfo, err := func() (system.Info, error) {
 		infoCtx, cancel := context.WithTimeoutCause(ctx, 10*time.Second, fmt.Errorf("fetching Docker server info: %w", context.DeadlineExceeded))
@@ -263,6 +271,7 @@ func (*dockerfileBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 
 	build.SetBuilderMetaPart2(buildkitEnabled, serverInfo.ServerVersion, fmt.Sprintf("%s/%s/%s", serverInfo.OSType, serverInfo.Architecture, serverInfo.OSVersion))
 	if buildkitEnabled {
+		phase = "buildkit_solve"
 		imageID, err = runBuildKitBuild(ctx, docker, opts, dockerfile, buildArgs, dockerFactory.IsRemote() && !dockerFactory.usedWireguard)
 		if err != nil {
 			err = withBuilderCacheRecoveryAdvice(err, dockerFactory.usesRecreatableBuilder())
@@ -276,6 +285,7 @@ func (*dockerfileBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 			return nil, "", errors.Wrap(err, "error building")
 		}
 	} else {
+		phase = "classic_build"
 		imageID, err = runClassicBuild(ctx, streams, docker, buildContext, opts, relDockerfile, buildArgs)
 		if err != nil {
 			if dockerFactory.IsRemote() {
@@ -296,6 +306,7 @@ func (*dockerfileBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 	var pushedDigest digest.Digest
 	di := DeploymentImage{Tag: opts.Tag}
 	if opts.Publish {
+		phase = "push"
 		build.PushStart()
 		tb := render.NewTextBlock(ctx, "Pushing image to fly")
 		di, pushedDigest, err = pushDeploymentImage(ctx, docker, streams, opts, imageID)
@@ -309,8 +320,10 @@ func (*dockerfileBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 		tb.Done("Pushing image done")
 	}
 
+	phase = "image_inspect"
 	img, _, err := docker.ImageInspectWithRaw(ctx, imageID)
 	if errdefs.IsNotFound(err) && opts.Publish && dockerFactory.apiClient != nil {
+		phase = "registry_readback"
 		recovered, lookupErr := resolveMissingBuildImage(ctx, dockerFactory.apiClient, opts, streams.ErrOut, imageID, pushedDigest, buildkitEnabled)
 		if lookupErr != nil {
 			return nil, "", fmt.Errorf("local image %s is missing: %w", imageID, lookupErr)
@@ -328,6 +341,8 @@ func (*dockerfileBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 	di.ID = img.ID
 	di.Size = img.Size
 	span.SetAttributes(di.ToSpanAttributes()...)
+
+	phase = "complete"
 
 	return &di, "", nil
 }
@@ -487,9 +502,7 @@ func runBuildKitBuild(ctx context.Context, docker *dockerclient.Client, opts Ima
 	if refreshBuilderAuth {
 		builderPassword = config.Tokens(ctx).Docker
 	}
-	dialer := func(ctx context.Context, _ string) (net.Conn, error) {
-		return dialDockerBuildkit(ctx, docker, opts.AppName, builderPassword)
-	}
+	dialer := dockerBuildkitDialer(ctx, docker, opts.AppName, builderPassword)
 	bc, err := client.New(buildkitTracingContext(ctx), "", client.WithContextDialer(dialer))
 	if err != nil {
 		return "", err
