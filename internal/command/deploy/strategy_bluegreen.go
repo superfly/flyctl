@@ -1234,15 +1234,22 @@ func (bg *blueGreen) Rollback(ctx context.Context, err error) error {
 
 	if bg.CanDestroyGreenMachines(err) {
 		fmt.Fprintf(bg.io.ErrOut, "\nRolling back failed deployment\n")
+		var cleanupErrors []error
 		for _, mach := range bg.greenMachines.machines() {
-			err := mach.Destroy(ctx, true)
-			if err != nil {
+			if err := ctx.Err(); err != nil {
+				cleanupErrors = append(cleanupErrors, fmt.Errorf("skipped green machine %s: %w", mach.Machine().ID, err))
+				continue
+			}
+			if err := mach.Destroy(ctx, true); err != nil {
+				err = fmt.Errorf("could not destroy green machine %s: %w", mach.Machine().ID, err)
 				tracing.RecordError(ctx, span, err, "failed to destroy green machine")
-
-				return err
+				cleanupErrors = append(cleanupErrors, err)
+				continue
 			}
 			fmt.Fprintf(bg.io.ErrOut, "  Deleted machine %s\n", bg.colorize.Bold(mach.FormattedMachineId()))
 		}
+
+		return errors.Join(cleanupErrors...)
 	}
 
 	return nil
