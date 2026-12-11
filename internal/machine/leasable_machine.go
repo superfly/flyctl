@@ -431,7 +431,7 @@ func isNotFoundErr(err error) bool {
 	return errors.As(err, &flapsErr) && flapsErr.ResponseStatusCode == http.StatusNotFound
 }
 
-func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeout time.Duration) error {
+func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeout time.Duration) (waitErr error) {
 	// Count configured checks from the machine config, not the runtime status field.
 	// Machine.Checks (runtime status) is empty for freshly-launched machines and
 	// would cause us to skip health checking entirely if used as the gate.
@@ -445,6 +445,8 @@ func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeou
 	}
 	ctx, span := tracing.GetTracer().Start(ctx, "wait_for_healthchecks", trace.WithAttributes(attribute.Int("num_checks", configuredChecks), attribute.Int64("timeout_ms", timeout.Milliseconds())))
 	defer span.End()
+	diagnostics := healthPollDiagnostics{}
+	defer func() { diagnostics.record(ctx, span, waitErr, configuredChecks) }()
 	if configuredChecks == 0 {
 		return nil
 	}
@@ -460,16 +462,20 @@ func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeou
 	printedFirst := false
 	for {
 		updateMachine, err := lm.flapsClient.Get(waitCtx, lm.appName, lm.Machine().ID)
+		diagnostics.observeRead(err)
 		switch {
 		case errors.Is(waitCtx.Err(), context.Canceled):
+			diagnostics.waitContextStopped = true
 			tracing.RecordErrorEvent(waitCtx, span, waitCtx.Err())
 
 			return waitCtx.Err()
 		case errors.Is(waitCtx.Err(), context.DeadlineExceeded):
+			diagnostics.waitContextStopped = true
 			tracing.RecordErrorEvent(waitCtx, span, waitCtx.Err())
 
 			return fmt.Errorf("timeout reached waiting for health checks to pass for machine %s: %w", lm.Machine().ID, waitCtx.Err())
 		case err != nil && (errors.Is(err, syscall.EADDRNOTAVAIL) || flapsutil.IsTransientFlapsError(err)):
+			diagnostics.transientErrors++
 			// A transient Get during health polling is common (flaps' 408 when
 			// its call to flyd times out, brief 5xx blips). Sleep and try
 			// again — the outer waitCtx will cap total time.
@@ -485,6 +491,8 @@ func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeou
 			return fmt.Errorf("error getting machine %s from api: %w", lm.Machine().ID, err)
 		}
 		checkStatus := updateMachine.AllHealthChecks()
+		diagnostics.observed = true
+		diagnostics.total, diagnostics.passing = checkStatus.Total, checkStatus.Passing
 		// Require at least one check result from the platform AND all checks passing.
 		// AllPassing() is vacuously true when Total == 0 (no results yet), so we
 		// must guard against that or we'd exit immediately on a freshly-started machine.
