@@ -135,12 +135,13 @@ Use ` + "`--read-only`" + ` to expose only tools that cannot change Fly state, o
 omitting both flags still exposes the complete set for now and prints a
 deprecation warning.
 
-With ` + "`--stream`" + ` or ` + "`--sse`" + `, it serves HTTP on 127.0.0.1 port 8080
-instead (see ` + "`--port`" + ` and ` + "`--bind-addr`" + `). HTTP mode has no
-authentication: a request without its own token runs with yours, so anyone
-who can reach the port can run these tools as you. Don't bind it to an
-address other machines can reach. Access-policy flags apply to the server
-process; they cannot be stored in a separate HTTP proxy client entry.
+The unauthenticated HTTP transport is deprecated and will be removed. Existing
+users can still select it with ` + "`--stream`" + ` or ` + "`--sse`" + `, which serves on
+127.0.0.1 port 8080 by default (see ` + "`--port`" + ` and ` + "`--bind-addr`" + `). A request
+without its own token runs with yours, so anyone who can reach the port can
+run these tools as you. Don't bind it to an address other machines can reach.
+Access-policy flags apply to the server process; they cannot be stored in a
+separate HTTP proxy client entry.
 
 With a client flag (such as ` + "`--claude`" + `) or ` + "`--config`" + `, the server doesn't
 start: instead an entry named "flyctl" (or ` + "`--server`" + `) is written to that
@@ -213,6 +214,10 @@ configures.
 				Description: "Add flyctl MCP server to the " + name + " client configuration",
 			},
 		)
+	}
+
+	for _, name := range []string{"stream", "sse", "port", flagnames.BindAddr} {
+		_ = cmd.Flags().MarkDeprecated(name, "the unauthenticated fly mcp server HTTP transport will be removed; use stdio or the hosted Fly MCP server")
 	}
 
 	return cmd
