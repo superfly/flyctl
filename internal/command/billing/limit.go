@@ -111,10 +111,10 @@ func runLimitSet(ctx context.Context) error {
 	client := uiexutil.ClientFromContext(ctx)
 	if !flag.GetYes(ctx) {
 		summary, err := client.GetBillingSummary(ctx, org.RawSlug)
-		if err == nil && summary.Period != nil && summary.Period.TotalCents >= dollars*100 &&
+		if err == nil && summary.Period != nil && summary.Period.UsageCents >= dollars*100 &&
 			(summary.SpendLimit == nil || !summary.SpendLimit.SpritesStopped) {
-			msg := fmt.Sprintf("This month's bill is already %s, so a %s limit stops Sprites now.",
-				money(summary.Period.TotalCents), money(dollars*100))
+			msg := fmt.Sprintf("This month's usage is already %s, so a %s limit stops Sprites now.",
+				money(summary.Period.UsageCents), money(dollars*100))
 			switch ok, err := prompt.Confirm(ctx, msg+" Continue?"); {
 			case prompt.IsNonInteractive(err):
 				return prompt.NonInteractiveError(msg + " Pass --yes to set it anyway.")

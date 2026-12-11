@@ -89,10 +89,10 @@ func TestLimitSetAsksWhenTheBillIsPastIt(t *testing.T) {
 
 		return &uiex.SpendLimit{AmountCents: cents, Stop: stop}, nil
 	}
-	summary.Period.TotalCents = 5000
+	summary.Period.UsageCents, summary.Period.CreditUsedCents, summary.Period.TotalCents = 5000, 5000, 0
 
 	r := h.run(t, runLimitSet, "limit set", "50", "--org", "acme")
-	assert.EqualError(t, r.err, "This month's bill is already $50.00, so a $50.00 limit stops Sprites now. Pass --yes to set it anyway.")
+	assert.EqualError(t, r.err, "This month's usage is already $50.00, so a $50.00 limit stops Sprites now. Pass --yes to set it anyway.")
 	assert.Equal(t, 0, set)
 
 	r = h.run(t, runLimitSet, "limit set", "50", "--org", "acme", "--yes")
@@ -100,7 +100,7 @@ func TestLimitSetAsksWhenTheBillIsPastIt(t *testing.T) {
 	assert.Equal(t, 1, set)
 
 	r = h.run(t, runLimitSet, "limit set", "40", "--org", "acme")
-	assert.EqualError(t, r.err, "This month's bill is already $50.00, so a $40.00 limit stops Sprites now. Pass --yes to set it anyway.")
+	assert.EqualError(t, r.err, "This month's usage is already $50.00, so a $40.00 limit stops Sprites now. Pass --yes to set it anyway.")
 
 	r = h.run(t, runLimitSet, "limit set", "51", "--org", "acme")
 	require.NoError(t, r.err, "a limit above the bill needs no question")
