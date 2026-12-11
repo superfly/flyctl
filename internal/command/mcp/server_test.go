@@ -133,6 +133,25 @@ func TestServerConfigPreservesExistingPolicyByDefault(t *testing.T) {
 	assert.Equal(t, before, after)
 }
 
+func TestServerConfigDoesNotReplaceUnreadableConfig(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("file modes are not meaningful on windows")
+	}
+
+	path := filepath.Join(t.TempDir(), "mcp.json")
+	contents := []byte(`{"mcpServers":{"flyctl":{"command":"flyctl","args":["mcp","server"]}},"unrelated":true}`)
+	require.NoError(t, os.WriteFile(path, contents, 0o600))
+	require.NoError(t, os.Chmod(path, 0))
+	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+	ctx := testCommand(t, newServer(), "--config", path)
+
+	require.ErrorContains(t, runServer(ctx), "failed to read existing configuration")
+	require.NoError(t, os.Chmod(path, 0o600))
+	after, err := os.ReadFile(path)
+	require.NoError(t, err)
+	assert.Equal(t, contents, after)
+}
+
 func TestServerConfigExplicitPolicyReplacesExistingPolicy(t *testing.T) {
 	for _, test := range []struct {
 		name string

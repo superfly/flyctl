@@ -568,8 +568,10 @@ func updateConfig(ctx context.Context, path string, configKey string, server str
 		} else {
 			log.Debugf("Successfully read existing configuration at %s", path)
 		}
-	} else {
+	} else if errors.Is(err, os.ErrNotExist) {
 		log.Debugf("Configuration file doesn't exist, will create a new one")
+	} else {
+		return fmt.Errorf("failed to read existing configuration at %s: %w", path, err)
 	}
 
 	// Get or create mcpServers field in config
