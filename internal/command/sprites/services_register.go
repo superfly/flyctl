@@ -453,8 +453,12 @@ func runServicesUnregister(ctx context.Context, s *session) error {
 	}
 	defer resp.Body.Close() //nolint:errcheck
 
-	if _, err := readServiceUpdate(resp.Body, service); err != nil {
-		return fmt.Errorf("failed to unregister service %s: %w", service, err)
+	// The API answers 204 with no body; an older one streamed the updated
+	// sprite instead.
+	if resp.StatusCode != http.StatusNoContent {
+		if _, err := readServiceUpdate(resp.Body, service); err != nil {
+			return fmt.Errorf("failed to unregister service %s: %w", service, err)
+		}
 	}
 
 	if jsonOutput(ctx) {

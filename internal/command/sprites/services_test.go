@@ -58,8 +58,7 @@ func TestServicesSendAPIVersion(t *testing.T) {
 			`{"type":"service","name":"web","action":"start","result":{"ok":true}}`},
 		{"register", newServicesRegister(), []string{"dev", "worker", "--cmd", "bin/worker"}, runServicesRegister,
 			`{"type":"sprite","services":{"worker":{}}}`},
-		{"unregister", newServicesUnregister(), []string{"dev", "worker", "--yes"}, runServicesUnregister,
-			`{"type":"sprite","services":{}}`},
+		{"unregister", newServicesUnregister(), []string{"dev", "worker", "--yes"}, runServicesUnregister, ""},
 		{"logs", newServicesLogs(), []string{"dev", "web", "--no-tail"}, runServicesLogs,
 			`{"type":"logs_status","status":"complete"}`},
 		{"sprite logs", newLogs(), []string{"dev", "--service", "web", "--no-tail"}, runLogs, ""},
@@ -72,6 +71,8 @@ func TestServicesSendAPIVersion(t *testing.T) {
 				case r.URL.Path == "/v1/sprites/dev/services":
 					w.Header().Set("Content-Type", "application/json")
 					_, _ = w.Write([]byte(servicesReply))
+				case r.Method == http.MethodDelete:
+					w.WriteHeader(http.StatusNoContent)
 				case tc.reply == "":
 					ndjsonReply(w, `{"type":"logs_status","status":"complete"}`)
 				default:
