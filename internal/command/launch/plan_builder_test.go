@@ -1003,7 +1003,7 @@ func TestResolveManifestRegion(t *testing.T) {
 		{"", "ord"},
 		{" ANY ", "ord"},
 		{"fra", "fra"},
-		{"qro", "dfw"}, // retired, with a known replacement
+		{"qro", "iad"}, // retired, with a known replacement
 		{"bom", "sin"}, // retired, with a known replacement
 		{"xyz", "fra"},
 	} {
