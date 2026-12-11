@@ -24,14 +24,15 @@ func TestInstallUnixReleaseFiles(t *testing.T) {
 	got, err := os.ReadFile(target)
 	require.NoError(t, err)
 	assert.Equal(t, []byte("new binary"), got)
+	info, err := os.Stat(target)
+	require.NoError(t, err)
+	assert.Equal(t, os.FileMode(0o755), info.Mode().Perm())
 	got, err = os.ReadFile(alias)
 	require.NoError(t, err)
 	assert.Equal(t, []byte("new binary"), got)
-	info, err := os.Lstat(alias)
+	info, err = os.Lstat(alias)
 	require.NoError(t, err)
 	assert.NotZero(t, info.Mode()&os.ModeSymlink)
-	assert.NoFileExists(t, target+".old")
-	assert.NoFileExists(t, alias+".old")
 }
 
 func TestInstallReleaseArchiveUsesFlyctlInstall(t *testing.T) {

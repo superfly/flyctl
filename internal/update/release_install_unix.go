@@ -3,7 +3,6 @@
 package update
 
 import (
-	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -33,81 +32,41 @@ func installUnixReleaseFiles(target string, binary []byte) error {
 	if err != nil {
 		return err
 	}
-	tmpAlias, err := os.CreateTemp(dir, ".fly-upgrade-link-*")
+	if err := replaceWithSymlink(alias, filepath.Base(target)); err != nil {
+		_ = os.Remove(tmpBinary)
+
+		return err
+	}
+	if err := os.Rename(tmpBinary, target); err != nil {
+		_ = os.Remove(tmpBinary)
+
+		return err
+	}
+
+	return nil
+}
+
+func replaceWithSymlink(target, destination string) error {
+	tmp, err := os.CreateTemp(filepath.Dir(target), ".fly-upgrade-link-*")
 	if err != nil {
-		_ = os.Remove(tmpBinary)
+		return err
+	}
+	tmpPath := tmp.Name()
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpPath)
 
 		return err
 	}
-	tmpAliasPath := tmpAlias.Name()
-	if err := tmpAlias.Close(); err != nil {
-		_ = os.Remove(tmpBinary)
-		_ = os.Remove(tmpAliasPath)
-
+	if err := os.Remove(tmpPath); err != nil {
 		return err
 	}
-	if err := os.Remove(tmpAliasPath); err != nil {
-		_ = os.Remove(tmpBinary)
-
+	if err := os.Symlink(destination, tmpPath); err != nil {
 		return err
 	}
-	if err := os.Symlink(filepath.Base(target), tmpAliasPath); err != nil {
-		_ = os.Remove(tmpBinary)
+	if err := os.Rename(tmpPath, target); err != nil {
+		_ = os.Remove(tmpPath)
 
 		return err
-	}
-
-	files := []struct {
-		path string
-		temp string
-	}{
-		{target, tmpBinary},
-		{alias, tmpAliasPath},
-	}
-	for _, file := range files {
-		if err := os.Remove(file.path + ".old"); err != nil && !errors.Is(err, os.ErrNotExist) {
-			_ = os.Remove(tmpBinary)
-			_ = os.Remove(tmpAliasPath)
-
-			return err
-		}
-	}
-	moved := make([]bool, len(files))
-	installed := make([]bool, len(files))
-	var installErr error
-	defer func() {
-		if installErr == nil {
-			return
-		}
-		for i := len(files) - 1; i >= 0; i-- {
-			_ = os.Remove(files[i].temp)
-			if installed[i] {
-				_ = os.Remove(files[i].path)
-			}
-			if moved[i] {
-				_ = os.Rename(files[i].path+".old", files[i].path)
-			}
-		}
-	}()
-	for i, file := range files {
-		if installErr = os.Rename(file.path, file.path+".old"); installErr == nil {
-			moved[i] = true
-		} else if !errors.Is(installErr, os.ErrNotExist) {
-			return installErr
-		} else {
-			installErr = nil
-		}
-	}
-	for i, file := range files {
-		if installErr = os.Rename(file.temp, file.path); installErr != nil {
-			return installErr
-		}
-		installed[i] = true
-	}
-	for i, file := range files {
-		if moved[i] {
-			_ = os.Remove(file.path + ".old")
-		}
 	}
 
 	return nil

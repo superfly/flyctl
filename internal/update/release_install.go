@@ -47,8 +47,8 @@ func newReleaseHTTPClient() *http.Client {
 			if len(via) >= 10 {
 				return errors.New("too many release download redirects")
 			}
-			if !allowedReleaseURL(req.URL) {
-				return fmt.Errorf("release download redirected to untrusted URL %q", req.URL.Redacted())
+			if !secureReleaseURL(req.URL) {
+				return fmt.Errorf("release download redirected to insecure URL %q", req.URL.Redacted())
 			}
 
 			return nil
@@ -63,9 +63,9 @@ func downloadVerifiedReleaseWithClient(ctx context.Context, client *http.Client,
 	}
 
 	metadataURL := "https://api.github.com/repos/superfly/flyctl/releases/tags/" + url.PathEscape(tag)
-	metadata, err := getReleaseBytes(ctx, client, metadataURL, "application/vnd.github+json", maxReleaseMetadataSize)
+	metadata, err := getReleaseBytes(ctx, client, metadataURL, "application/vnd.github+json", maxReleaseMetadataSize, githubMetadataURL)
 	if err != nil {
-		return nil, "", fmt.Errorf("reading GitHub release metadata: %w", err)
+		return nil, "", fmt.Errorf("reading GitHub release metadata: %w; upgrade manually with %s", err, manualUpgradeCommand())
 	}
 
 	var github githubRelease
@@ -101,7 +101,7 @@ func downloadVerifiedReleaseWithClient(ctx context.Context, client *http.Client,
 	if err != nil {
 		return nil, "", fmt.Errorf("invalid GitHub release asset digest: %w", err)
 	}
-	archive, err := getReleaseBytes(ctx, client, release.DownloadURL, "application/octet-stream", maxReleaseArchiveSize)
+	archive, err := getReleaseBytes(ctx, client, release.DownloadURL, "application/octet-stream", maxReleaseArchiveSize, secureReleaseURL)
 	if err != nil {
 		return nil, "", fmt.Errorf("downloading flyctl release: %w", err)
 	}
@@ -172,19 +172,15 @@ func releaseAssetName(tag, goos, goarch string) (string, error) {
 	return fmt.Sprintf("flyctl_%s_%s_%s%s", version, osName, archName, extension), nil
 }
 
-func allowedReleaseURL(u *url.URL) bool {
-	if u == nil || u.Scheme != "https" || u.Port() != "" || u.User != nil {
-		return false
-	}
-	switch u.Hostname() {
-	case "api.github.com", "github.com", "release-assets.githubusercontent.com":
-		return true
-	default:
-		return false
-	}
+func secureReleaseURL(u *url.URL) bool {
+	return u != nil && u.Scheme == "https" && u.User == nil
 }
 
-func getReleaseBytes(ctx context.Context, client *http.Client, rawURL, accept string, limit int64) ([]byte, error) {
+func githubMetadataURL(u *url.URL) bool {
+	return secureReleaseURL(u) && u.Hostname() == "api.github.com" && u.Port() == ""
+}
+
+func getReleaseBytes(ctx context.Context, client *http.Client, rawURL, accept string, limit int64, allowedFinalURL func(*url.URL) bool) ([]byte, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, http.NoBody)
 	if err != nil {
 		return nil, err
@@ -197,7 +193,7 @@ func getReleaseBytes(ctx context.Context, client *http.Client, rawURL, accept st
 		return nil, err
 	}
 	defer resp.Body.Close()
-	if resp.Request == nil || !allowedReleaseURL(resp.Request.URL) {
+	if resp.Request == nil || !allowedFinalURL(resp.Request.URL) {
 		return nil, errors.New("release response came from an untrusted URL")
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -213,6 +209,14 @@ func getReleaseBytes(ctx context.Context, client *http.Client, rawURL, accept st
 	}
 
 	return data, nil
+}
+
+func manualUpgradeCommand() string {
+	if runtime.GOOS == "windows" {
+		return `iwr https://fly.io/install.ps1 -useb | iex`
+	}
+
+	return `curl -L "https://fly.io/install.sh" | sh`
 }
 
 func parseSHA256Digest(digest string) ([]byte, error) {

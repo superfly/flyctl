@@ -126,14 +126,14 @@ func TestDownloadVerifiedRelease(t *testing.T) {
 		assert.ErrorContains(t, err, "unexpected HTTP status Bad Gateway")
 	})
 
-	t.Run("rejects an untrusted final response origin", func(t *testing.T) {
-		untrusted := client(
+	t.Run("accepts a new HTTPS archive origin", func(t *testing.T) {
+		redirected := client(
 			metadata("sha256:"+hex.EncodeToString(digest[:]), int64(len(archive)), downloadURL),
 			archive,
 			http.StatusOK,
 		)
-		base := untrusted.Transport
-		untrusted.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		base := redirected.Transport
+		redirected.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			resp, err := base.RoundTrip(req)
 			if err == nil && req.URL.String() == downloadURL {
 				final, parseErr := http.NewRequestWithContext(req.Context(), http.MethodGet, "https://example.com/archive", http.NoBody)
@@ -143,8 +143,44 @@ func TestDownloadVerifiedRelease(t *testing.T) {
 
 			return resp, err
 		})
-		_, _, err := downloadVerifiedReleaseWithClient(t.Context(), untrusted, release)
+		got, gotName, err := downloadVerifiedReleaseWithClient(t.Context(), redirected, release)
+		require.NoError(t, err)
+		assert.Equal(t, archive, got)
+		assert.Equal(t, assetName, gotName)
+	})
+
+	t.Run("rejects metadata from another origin", func(t *testing.T) {
+		redirected := client(
+			metadata("sha256:"+hex.EncodeToString(digest[:]), int64(len(archive)), downloadURL),
+			archive,
+			http.StatusOK,
+		)
+		base := redirected.Transport
+		redirected.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			resp, err := base.RoundTrip(req)
+			if err == nil && req.URL.String() != downloadURL {
+				final, parseErr := http.NewRequestWithContext(req.Context(), http.MethodGet, "https://example.com/metadata", http.NoBody)
+				require.NoError(t, parseErr)
+				resp.Request = final
+			}
+
+			return resp, err
+		})
+		_, _, err := downloadVerifiedReleaseWithClient(t.Context(), redirected, release)
 		assert.ErrorContains(t, err, "untrusted URL")
+	})
+
+	t.Run("gives a manual fallback when metadata is unavailable", func(t *testing.T) {
+		blocked := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusForbidden,
+				Status:     http.StatusText(http.StatusForbidden),
+				Body:       io.NopCloser(strings.NewReader("rate limited")),
+				Request:    req,
+			}, nil
+		})}
+		_, _, err := downloadVerifiedReleaseWithClient(t.Context(), blocked, release)
+		assert.ErrorContains(t, err, "upgrade manually with "+manualUpgradeCommand())
 	})
 }
 
@@ -234,24 +270,25 @@ func tarGzipArchive(t *testing.T, header *tar.Header, data []byte) []byte {
 	return archive.Bytes()
 }
 
-func TestAllowedReleaseURL(t *testing.T) {
+func TestSecureReleaseURL(t *testing.T) {
 	for rawURL, want := range map[string]bool{
 		"https://api.github.com/repos/superfly/flyctl/releases/tags/v1": true,
 		"https://github.com/superfly/flyctl/releases/download/v1/a":     true,
 		"https://release-assets.githubusercontent.com/a":                true,
-		"http://github.com/a":   false,
-		"https://example.com/a": false,
+		"https://example.com/a":                                         true,
+		"http://github.com/a":                                           false,
+		"https://user@example.com/a":                                    false,
 	} {
 		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, rawURL, http.NoBody)
 		require.NoError(t, err)
-		assert.Equal(t, want, allowedReleaseURL(req.URL), rawURL)
+		assert.Equal(t, want, secureReleaseURL(req.URL), rawURL)
 	}
 }
 
-func TestReleaseHTTPClientRejectsUntrustedRedirect(t *testing.T) {
+func TestReleaseHTTPClientRejectsInsecureRedirect(t *testing.T) {
 	client := newReleaseHTTPClient()
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://example.com/release", http.NoBody)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://example.com/release", http.NoBody)
 	require.NoError(t, err)
 	err = client.CheckRedirect(req, []*http.Request{{URL: req.URL}})
-	assert.ErrorContains(t, err, "untrusted URL")
+	assert.ErrorContains(t, err, "insecure URL")
 }
