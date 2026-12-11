@@ -12,6 +12,7 @@ import (
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/render"
 	"github.com/superfly/flyctl/iostreams"
 )
@@ -25,9 +26,9 @@ an optional machine ID. This isn't an interactive session; for a shell, use
 ` + "`fly ssh console`" + `.
 
 With no machine ID, you pick a machine of the app from a list in a
-terminal; without a terminal, the ID is required. A non-zero exit code from
-the command is printed, but fly itself still exits 0; use ` + "`--json`" + ` to
-get the exit code, stdout and stderr as fields.`
+terminal; without a terminal, the ID is required. fly exits with the
+command's exit code, as ` + "`fly ssh console`" + ` does. With ` + "`--json`" + `, the exit
+code, stdout and stderr are also printed as fields.`
 		usage = "exec [machine-id] <command>"
 	)
 
@@ -111,19 +112,31 @@ func runMachineExec(ctx context.Context) (err error) {
 	}
 
 	if config.JSONOutput {
-		return render.JSON(io.Out, out)
+		if err := render.JSON(io.Out, out); err != nil {
+			return err
+		}
+	} else {
+		if out.StdOut != "" {
+			fmt.Fprint(io.Out, out.StdOut)
+		}
+		if out.StdErr != "" {
+			fmt.Fprint(io.ErrOut, out.StdErr)
+		}
 	}
 
-	if out.ExitCode != 0 {
-		fmt.Fprintf(io.Out, "Exit code: %d\n", out.ExitCode)
+	return remoteExit(out.ExitCode)
+}
+
+// remoteExit makes fly exit with the remote command's status, so scripts and
+// coding agents can tell when it failed. The command's output has already been
+// printed, so there is no error message to add.
+func remoteExit(code int32) error {
+	if code == 0 {
+		return nil
+	}
+	if code < 0 || code > 255 {
+		code = 255
 	}
 
-	if out.StdOut != "" {
-		fmt.Fprint(io.Out, out.StdOut)
-	}
-	if out.StdErr != "" {
-		fmt.Fprint(io.ErrOut, out.StdErr)
-	}
-
-	return
+	return &flyerr.ExitCodeError{Code: int(code)}
 }
