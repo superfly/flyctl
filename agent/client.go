@@ -890,9 +890,14 @@ func (d *dialer) Config() *wg.Config {
 }
 
 func (d *dialer) DialContext(ctx context.Context, network, addr string) (conn net.Conn, err error) {
-	if conn, err = d.client.dialContext(ctx); err != nil {
+	agentCtx, finishAgent := tracing.StartSSHPhase(ctx, "agent_connect")
+	conn, err = d.client.dialContext(agentCtx)
+	finishAgent(err)
+	if err != nil {
 		return
 	}
+	_, finishTunnel := tracing.StartSSHPhase(ctx, "tunnel_connect")
+	defer func() { finishTunnel(err) }()
 	defer func() {
 		if err != nil {
 			_ = conn.Close()

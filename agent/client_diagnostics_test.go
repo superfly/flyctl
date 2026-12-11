@@ -10,6 +10,11 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/flyctl/agent/internal/proto"
+	"github.com/superfly/flyctl/internal/tracing"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 // Ensure each tunnel command negotiates diagnostics, preserves old agent errors, and falls back only when a replaced daemon rejects the new verb.
@@ -90,5 +95,53 @@ func TestAgentFailureDiagnostics(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// Ensure agent socket connection and the remote tunnel request have separate
+// timings, without exporting the target or flattened agent error response.
+func TestSSHDialPhaseDiagnostics(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	previous := otel.GetTracerProvider()
+	otel.SetTracerProvider(provider)
+	t.Cleanup(func() { otel.SetTracerProvider(previous); _ = provider.Shutdown(context.Background()) })
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ctx, parent := provider.Tracer("test").Start(ctx, "ssh.dial")
+	defer parent.End()
+	ctx, _ = tracing.NewSSHAttempt(ctx)
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = listener.Close() })
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		conn, err := listener.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_, err = proto.Read(conn)
+		if err == nil {
+			_ = proto.Write(conn, "err", "private-target-failure")
+		}
+	}()
+	dialer := &dialer{client: newClient("tcp", listener.Addr().String()), slug: "private-org", network: "blue"}
+	_, err = dialer.DialContext(ctx, "tcp", "private-host:22")
+	require.Error(t, err)
+	<-done
+	spans := recorder.Ended()
+	require.Len(t, spans, 2)
+	require.Equal(t, "ssh.agent_connect", spans[0].Name())
+	require.Equal(t, codes.Ok, spans[0].Status().Code)
+	require.Equal(t, "ssh.tunnel_connect", spans[1].Name())
+	require.Equal(t, codes.Error, spans[1].Status().Code)
+	require.False(t, spans[1].StartTime().Before(spans[0].EndTime()))
+	for _, span := range spans {
+		require.Empty(t, span.Events())
+		payload, err := json.Marshal(span.Attributes())
+		require.NoError(t, err)
+		require.NotContains(t, string(payload), "private-")
 	}
 }

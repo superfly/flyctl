@@ -69,9 +69,13 @@ func (s *SessionIO) attach(ctx context.Context, sess *ssh.Session, cmd string) e
 			width, height = w, h
 		}
 
+		_, finishPTY := tracing.StartSSHPhase(ctx, "pty")
 		if err := sess.RequestPty(s.TermEnv, height, width, modes); err != nil {
-			return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHPTYRequest)
+			err = tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHPTYRequest)
+			finishPTY(err)
+			return err
 		}
+		finishPTY(nil)
 	}
 
 	stdin, err := sess.StdinPipe()
@@ -91,7 +95,9 @@ func (s *SessionIO) attach(ctx context.Context, sess *ssh.Session, cmd string) e
 
 	return s.attachPipes(ctx, stdin, stdout, stderr, func() error {
 		if cmd == "" {
+			_, finishRequest := tracing.StartSSHPhase(ctx, "shell_request")
 			err := sess.Shell()
+			finishRequest(tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHShellStart))
 			if err == nil && s.OnStarted != nil {
 				s.OnStarted()
 			}
@@ -104,7 +110,10 @@ func (s *SessionIO) attach(ctx context.Context, sess *ssh.Session, cmd string) e
 			return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHShellStart)
 		}
 
-		if err := sess.Start(cmd); err != nil {
+		_, finishRequest := tracing.StartSSHPhase(ctx, "exec_request")
+		err := sess.Start(cmd)
+		finishRequest(tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHExecStart))
+		if err != nil {
 			if err == io.EOF {
 				return err
 			}
