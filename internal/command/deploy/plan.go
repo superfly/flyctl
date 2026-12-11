@@ -166,7 +166,11 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 				}
 				accepted := *found
 				accepted.LeaseNonce = ""
-				md.recoveryMachines.Store(planned.ID, &accepted)
+				if staged, ok := md.stagedReplacements.Load(planned.ID); ok {
+					staged.(*stagedReplacement).machine = &accepted
+				} else {
+					md.recoveryMachines.Store(planned.ID, &accepted)
+				}
 				md.pendingLaunches.Delete(tag)
 			}
 		}
@@ -693,7 +697,12 @@ func (md *machineDeployment) updateMachineWChecks(ctx context.Context, oldMachin
 
 	var err error
 
-	machine, lease, err = md.updateOrCreateMachine(ctx, oldMachine, newMachine, skipLaunch, sl)
+	if staged, ok := md.stagedReplacements.Load(plannedID); ok && newMachine != nil {
+		sl.LogStatus(statuslogger.StatusRunning, fmt.Sprintf("Resuming replacement for %s", plannedID))
+		machine, err = md.replaceMachineCreateFirst(ctx, plannedID, oldMachine, staged.(*stagedReplacement).input)
+	} else {
+		machine, lease, err = md.updateOrCreateMachine(ctx, oldMachine, newMachine, skipLaunch, sl)
+	}
 	if machine != nil && machine.ID != plannedID && (err == nil || oldMachine == nil) {
 		// Keep the accepted identity and server-resolved config even if readiness
 		// fails next. The old ID and unresolved volume selection cannot be reused.

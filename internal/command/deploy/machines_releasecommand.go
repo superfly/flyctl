@@ -467,7 +467,7 @@ func (md *machineDeployment) startRecoveredReleaseCommandMachine(ctx, ownerCtx c
 	ttl := 120
 	// The lease endpoint treats an empty nonce as a new lease. Use the SDK's
 	// one-shot POST here because AcquireLease retries ambiguous responses.
-	lease, err := md.acquireRecoveredReleaseCommandLease(ctx, candidate.ID, ttl)
+	lease, err := md.acquireLeaseAfterLostLaunch(ctx, candidate.ID, ttl)
 	if err != nil {
 		return fmt.Errorf("acquire lease for recovered release_command machine %s: %w", candidate.ID, err)
 	}
@@ -572,7 +572,7 @@ func (md *machineDeployment) releaseCommandLeaseDuration() time.Duration {
 	return DefaultLeaseTtl
 }
 
-func (md *machineDeployment) acquireRecoveredReleaseCommandLease(ctx context.Context, machineID string, ttl int) (*fly.MachineLease, error) {
+func (md *machineDeployment) acquireLeaseAfterLostLaunch(ctx context.Context, machineID string, ttl int) (*fly.MachineLease, error) {
 	for {
 		lease, err := md.flapsClient.RefreshLease(fly.WithoutHTTPRetries(ctx), md.app.Name, machineID, &ttl, "")
 		if !isReleaseCommandLeaseConflict(err) {
