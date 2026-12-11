@@ -370,12 +370,12 @@ func (bg *blueGreen) renderMachineStates(state map[string]string) func() {
 func (bg *blueGreen) allMachinesStarted(stateMap map[string]string) bool {
 	started := 0
 	bg.stateLock.RLock()
+	defer bg.stateLock.RUnlock()
 	for _, v := range stateMap {
 		if v == "started" {
 			started += 1
 		}
 	}
-	bg.stateLock.RUnlock()
 
 	return started == len(stateMap)
 }

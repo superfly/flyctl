@@ -26,6 +26,8 @@ func TestBlueGreenHealthDiagnostics(t *testing.T) {
 	}{
 		{name: "recovered", outcome: "passed", successes: 3, failures: 1, transient: 1, status: 503, passing: 1},
 		{name: "permanent refusal", outcome: "api_error", failures: 1, status: 403, unobserved: 1},
+		{name: "not found refusal", outcome: "api_error", failures: 3, status: 404, unobserved: 1},
+		{name: "not found deadline", outcome: "wait_deadline", failures: 1, status: 404, unobserved: 1},
 		{name: "empty deadline", outcome: "wait_deadline", successes: 1, empty: 1},
 		{name: "nonpassing deadline", outcome: "wait_deadline", successes: 1, nonpassing: 1},
 		{name: "grace deadline", outcome: "wait_deadline", unobserved: 1, grace: 1},
@@ -62,6 +64,8 @@ func TestBlueGreenHealthDiagnostics(t *testing.T) {
 					}
 				case "permanent refusal":
 					return nil, apiError(http.StatusForbidden)
+				case "not found refusal", "not found deadline":
+					return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusNotFound, OriginalError: flaps.ErrFlapsNotFound}
 				case "parent canceled":
 					cancel()
 					return nil, readCtx.Err()
@@ -80,6 +84,9 @@ func TestBlueGreenHealthDiagnostics(t *testing.T) {
 			bg.greenMachines = bg.blueMachines
 			interval, grace := time.Millisecond, time.Duration(0)
 			bg.timeout = time.Second
+			if tc.name == "not found refusal" {
+				bg.timeout = 4 * time.Second
+			}
 			if strings.Contains(tc.name, "deadline") {
 				bg.timeout = 100 * time.Millisecond
 				interval = 2 * time.Second
