@@ -13,6 +13,7 @@ import (
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/tracing"
+	"github.com/superfly/flyctl/internal/wireguard"
 	"github.com/superfly/flyctl/iostreams"
 	"github.com/superfly/flyctl/ip"
 )
@@ -33,6 +34,7 @@ type ConnectParams struct {
 	DisableSpinner   bool
 	Network          string
 	ReadyWriter      io.Writer
+	establishAgent   func(context.Context, wireguard.WebClient) (*agent.Client, error)
 }
 
 // Binds to a local port and runs a proxy to a remote address over Wireguard.
@@ -106,7 +108,11 @@ func NewServer(ctx context.Context, p *ConnectParams) (*Server, error) {
 		remotePort = p.Ports[1]
 	}
 
-	agentclient, err := agent.Establish(ctx, client)
+	establishAgent := p.establishAgent
+	if establishAgent == nil {
+		establishAgent = agent.Establish
+	}
+	agentclient, err := establishAgent(ctx, client)
 	if err != nil {
 		return nil, tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorWireGuardAgent)
 	}

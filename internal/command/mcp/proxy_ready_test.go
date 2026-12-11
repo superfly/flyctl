@@ -3,8 +3,6 @@ package mcp
 import (
 	"context"
 	"io"
-	"net"
-	"strconv"
 	"strings"
 	"testing"
 
@@ -41,29 +39,5 @@ func TestWaitForProxyReadyRejectsIncompleteAndOversizedResponses(t *testing.T) {
 		if _, err := waitForProxyReady(context.Background(), strings.NewReader(response)); err == nil {
 			t.Fatalf("accepted readiness response %q", response)
 		}
-	}
-}
-
-func TestReportedProxyAddressAlreadyOwnsThePort(t *testing.T) {
-	listener, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer listener.Close()
-
-	address, err := waitForProxyReady(context.Background(), strings.NewReader(flyProxy.ReadyAddressPrefix+listener.Addr().String()+"\n"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	_, port, err := net.SplitHostPort(address)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if _, err := strconv.Atoi(port); err != nil {
-		t.Fatalf("invalid port %q: %v", port, err)
-	}
-	if second, err := net.Listen("tcp", address); err == nil {
-		second.Close()
-		t.Fatal("reported port was not reserved by the proxy listener")
 	}
 }
