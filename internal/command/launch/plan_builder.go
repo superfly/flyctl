@@ -817,24 +817,24 @@ func determineOrg(ctx context.Context, config *appconfig.Config) (*uiex.Organiza
 	return &org, "specified on the command line", nil
 }
 
-// Map of  deprecated region codes and their consolidated replacements
+// Aliases for retired regions point directly to their consolidated destinations.
 var deprecatedRegionReplacements = map[string]string{
-	"atl": "dfw",
-	"den": "dfw",
-	"mia": "dfw",
-	"gdl": "dfw",
-	"qro": "dfw",
-	"bos": "ewr",
-	"phx": "lax",
+	"atl": "iad",
+	"den": "iad",
+	"mia": "iad",
+	"gdl": "iad",
+	"qro": "iad",
+	"bos": "iad",
+	"phx": "sjc",
 	"sea": "sjc",
-	"yul": "yyz",
-	"waw": "ams",
-	"mad": "cdg",
+	"yul": "iad",
+	"waw": "fra",
+	"mad": "fra",
 	"otp": "fra",
-	"bog": "gru",
-	"gig": "gru",
-	"scl": "gru",
-	"eze": "gru",
+	"bog": "sjc",
+	"gig": "sjc",
+	"scl": "sjc",
+	"eze": "sjc",
 	"hkg": "sin",
 	"bom": "sin",
 }
