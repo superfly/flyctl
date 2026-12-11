@@ -258,6 +258,7 @@ func TestToDefinition(t *testing.T) {
 		},
 
 		"deploy": map[string]any{
+			"min_machines":            map[string]any{"web": map[string]any{"sea": int64(2)}},
 			"strategy":                "rolling-eyes",
 			"max_unavailable":         0.2,
 			"release_command":         "release command",

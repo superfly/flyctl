@@ -379,11 +379,30 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 	ctx, span := tracing.GetTracer().Start(ctx, "set_machines_for_deployment")
 	defer span.End()
 
-	machines, releaseCmdMachine, err := md.flapsClient.ListFlyAppsMachines(requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID)), md.app.Name)
-	if err != nil {
-		tracing.RecordError(ctx, span, err, "failed to list machines")
-
-		return err
+	listCtx := requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID))
+	var machines []*fly.Machine
+	var releaseCmdMachine *fly.Machine
+	var nMachines int
+	filtersApplied := map[string]struct{}{}
+	for attempt := range 2 {
+		var err error
+		machines, releaseCmdMachine, err = md.flapsClient.ListFlyAppsMachines(listCtx, md.app.Name)
+		if err != nil {
+			tracing.RecordError(ctx, span, err, "failed to list machines")
+			return err
+		}
+		nMachines = len(machines)
+		machines = slices.DeleteFunc(machines, func(m *fly.Machine) bool {
+			return md.machineFilteredFromDeployment(m, filtersApplied)
+		})
+		if err = md.checkMachineMinimums(machines); err == nil {
+			break
+		}
+		if attempt == 1 {
+			tracing.RecordError(ctx, span, err, "insufficient machines for deployment")
+			return err
+		}
+		fmt.Fprintf(md.io.ErrOut, "%v; refreshing the Machine list\n", err)
 	}
 
 	var activeMachines []*fly.Machine
@@ -394,7 +413,7 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 		}
 
 		var err error
-		activeMachines, err = md.flapsClient.ListActive(requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID)), md.app.Name)
+		activeMachines, err = md.flapsClient.ListActive(listCtx, md.app.Name)
 		if err != nil {
 			tracing.RecordError(ctx, span, err, "failed to list machines")
 
@@ -405,18 +424,12 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 		return nil
 	}
 
-	nMachines := len(machines)
 	if nMachines == 0 {
 		terminal.Debug("Found no machines that are part of Fly Apps Platform. Checking for active machines...")
 		if err := loadActiveMachines(); err != nil {
 			return err
 		}
 	}
-
-	filtersApplied := map[string]struct{}{}
-	machines = slices.DeleteFunc(machines, func(m *fly.Machine) bool {
-		return md.machineFilteredFromDeployment(m, filtersApplied)
-	})
 
 	if md.strategy == "bluegreen" && len(machines) == 0 {
 		if err := loadActiveMachines(); err != nil {
@@ -465,6 +478,30 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 	}
 	md.releaseCommandMachine = machine.NewMachineSet(md.flapsClient, md.io, md.app.Name, releaseCmdSet, true)
 
+	return nil
+}
+
+func (md *machineDeployment) checkMachineMinimums(machines []*fly.Machine) error {
+	if md.appConfig.Deploy == nil || len(md.appConfig.Deploy.MinMachines) == 0 {
+		return nil
+	}
+	type target struct{ group, region string }
+	counts := make(map[target]int)
+	seen := make(map[string]bool)
+	for _, m := range machines {
+		if !seen[m.ID] {
+			counts[target{md.machineProcessGroup(m), m.Region}]++
+			seen[m.ID] = true
+		}
+	}
+	for _, group := range slices.Sorted(maps.Keys(md.appConfig.Deploy.MinMachines)) {
+		regions := md.appConfig.Deploy.MinMachines[group]
+		for _, region := range slices.Sorted(maps.Keys(regions)) {
+			if count := counts[target{group, region}]; count < regions[region] {
+				return fmt.Errorf("deploy.min_machines requires at least %d Machines in process group %q in %s, but this deploy selected %d", regions[region], group, region, count)
+			}
+		}
+	}
 	return nil
 }
 

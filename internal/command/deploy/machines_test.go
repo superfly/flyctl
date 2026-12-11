@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/spf13/pflag"
@@ -913,6 +914,62 @@ func TestProvisionIpsOnFirstDeployPrivateNetwork(t *testing.T) {
 				Organization: "my-org",
 				Network:      tt.wantNetwork,
 			}}, requests)
+		})
+	}
+}
+
+func TestSetMachinesForDeploymentMinimums(t *testing.T) {
+	machineIn := func(id, group, region string) *fly.Machine {
+		m := testFlyLaunchMachine(id)
+		m.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = group
+		m.Region = region
+		return m
+	}
+	worker := machineIn("worker", "worker", "iad")
+	replica := machineIn("replica", "replica", "ord")
+	partial := []*fly.Machine{replica}
+	full := []*fly.Machine{replica, worker}
+	wrongRegion := []*fly.Machine{replica, machineIn("worker", "worker", "ord")}
+	for _, tc := range []struct {
+		name        string
+		reads       [][]*fly.Machine
+		minimum     int
+		onlyRegions map[string]bool
+		wantError   bool
+	}{
+		{name: "complete", reads: [][]*fly.Machine{full}, minimum: 1},
+		{name: "refresh recovers", reads: [][]*fly.Machine{partial, full}, minimum: 1},
+		{name: "region still missing", reads: [][]*fly.Machine{partial, partial}, minimum: 1, wantError: true},
+		{name: "right total wrong region", reads: [][]*fly.Machine{wrongRegion, wrongRegion}, minimum: 1, wantError: true},
+		{name: "duplicate IDs", reads: [][]*fly.Machine{{worker, worker}, {worker, worker}}, minimum: 2, wantError: true},
+		{name: "filtered deploy targets", reads: [][]*fly.Machine{full, full}, minimum: 1, onlyRegions: map[string]bool{"ord": true}, wantError: true},
+		{name: "no minimum configured", reads: [][]*fly.Machine{partial}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			md := testMachineDeploymentForSetMachines(t, "bluegreen", nil, nil)
+			md.onlyRegions = tc.onlyRegions
+			md.appConfig.Processes = map[string]string{"replica": "replica", "worker": "worker", "new": "new"}
+			if tc.minimum > 0 {
+				md.appConfig.Deploy = &appconfig.Deploy{MinMachines: map[string]map[string]int{"worker": {"iad": tc.minimum}}}
+			}
+			reads := 0
+			md.flapsClient.(*mock.FlapsClient).ListFlyAppsMachinesFunc = func(context.Context, string) ([]*fly.Machine, *fly.Machine, error) {
+				require.Less(t, reads, len(tc.reads))
+				rows := slices.Clone(tc.reads[reads])
+				reads++
+				return rows, nil, nil
+			}
+			err := md.setMachinesForDeployment(t.Context())
+			require.Equal(t, len(tc.reads), reads)
+			if tc.wantError {
+				require.ErrorContains(t, err, "deploy.min_machines")
+				require.Nil(t, md.machineSet)
+				return
+			}
+			require.NoError(t, err)
+			changes := md.resolveProcessGroupChanges()
+			require.True(t, changes.groupsNeedingMachines["new"])
+			require.Equal(t, tc.minimum == 0, changes.groupsNeedingMachines["worker"])
 		})
 	}
 }
