@@ -419,12 +419,11 @@ func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchP
 
 			if args[0] == "bun" {
 				xcmd = "bunx"
+				args = []string{"dockerfile"}
 			} else {
 				xcmd = "npx"
+				args = []string{"@flydotio/dockerfile"}
 			}
-
-			// build a new command
-			args = []string{"dockerfile"}
 
 			// find npx/bunx in path
 			xcmdpath, err := exec.LookPath(xcmd)
