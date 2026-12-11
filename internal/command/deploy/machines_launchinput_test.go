@@ -10,6 +10,7 @@ import (
 	"github.com/superfly/flyctl/helpers"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/buildinfo"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/logger"
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/iostreams"
@@ -141,16 +142,29 @@ func testLaunchInputForUpdateHostStatusUnreachable(t *testing.T) {
 	require.True(t, li.RequiresReplacement)
 	require.Equal(t, li.Region, "ord")
 
-	// Updating an unreachable machine with a volume attached must fail until we can move the volume to another host
+	// A replacement can't reuse the same volume unless the host is healthy.
 	md.appConfig.Mounts = []appconfig.Mount{{Source: "data", Destination: "/data"}}
-	_, err = md.launchInputForUpdate(&fly.Machine{
-		ID: "ab1234567890",
-		IncompleteConfig: &fly.MachineConfig{
-			Mounts: []fly.MachineMount{{Volume: "vol_attached", Path: "/data", Name: "data"}},
-		},
-		HostStatus: fly.HostStatusUnreachable,
-	})
-	require.ErrorContains(t, err, "unreachable")
+	for _, status := range []fly.HostStatus{fly.HostStatusUnknown, fly.HostStatusUnreachable} {
+		t.Run(string(status), func(t *testing.T) {
+			input, err := md.launchInputForUpdate(&fly.Machine{
+				ID:         "ab1234567890",
+				HostStatus: status,
+				IncompleteConfig: &fly.MachineConfig{
+					Mounts: []fly.MachineMount{{Volume: "vol_attached", Path: "/data", Name: "data"}},
+				},
+			})
+			require.Nil(t, input)
+			require.ErrorContains(t, err, `host status "`+string(status)+`"`)
+			advice := flyerr.GetErrorSuggestion(err)
+			require.Contains(t, advice, "fly machine status ab1234567890 -a my-cool-app")
+			require.Contains(t, advice, "fly volumes snapshots list vol_attached -a my-cool-app --json")
+			require.Contains(t, advice, "check `created_at` for snapshots with status `created`")
+			require.Contains(t, advice, "Restoring a snapshot excludes writes made after it was taken")
+			require.Contains(t, advice, "If you need newer data or have no usable copy, keep the original Machine and volume and contact Fly Support before replacing either")
+			require.Contains(t, advice, "An empty volume contains none of the original data")
+			require.Contains(t, advice, "https://docs.fly.io/apps/trouble-host-unavailable#apps-with-one-machine-and-an-attached-volume")
+		})
+	}
 
 	// Defensive/future behavior: normal deploy validation currently rejects changing
 	// an attached volume's name before launch inputs are built. If this helper is
