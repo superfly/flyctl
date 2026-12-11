@@ -22,7 +22,7 @@ func TestLimit(t *testing.T) {
 	r := h.run(t, runLimit, "limit", "--org", "acme")
 	require.NoError(t, r.err)
 	assert.Equal(t, `Spend limit:  $50.00
-Stops:        Sprites, when this month's bill, after credits, reaches $50.00
+Stops:        Sprites, when this month's usage before credits reaches $50.00
 This month:   not reached
 `, r.stdout)
 
@@ -65,7 +65,7 @@ func TestLimitSet(t *testing.T) {
 
 	r := h.run(t, runLimitSet, "limit set", "50", "--org", "acme")
 	require.NoError(t, r.err)
-	assert.Equal(t, "Spend limit set to $50.00 for acme. Sprites are stopped while this month's bill, after credits, is $50.00 or more. Machines and Postgres keep running.\n", r.stdout)
+	assert.Equal(t, "Spend limit set to $50.00 for acme. Sprites are stopped while this month's usage before credits is $50.00 or more. Machines and Postgres keep running.\n", r.stdout)
 
 	r = h.run(t, runLimitSet, "limit set", "50", "--org", "acme", "--stop", "machines", "--json")
 	require.NoError(t, r.err)
