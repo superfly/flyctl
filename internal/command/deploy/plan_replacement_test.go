@@ -12,6 +12,7 @@ import (
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/iostreams"
 )
@@ -516,4 +517,37 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 			require.Equal(t, tc.want, calls)
 		})
 	}
+}
+
+func TestSpotReplacementKeepsDeleteFirstBehavior(t *testing.T) {
+	ctx := withQuietIOStreams(t.Context())
+	io := iostreams.FromContext(ctx)
+	original := &fly.Machine{
+		ID: "original", State: fly.MachineStateStarted, LeaseNonce: "original-lease",
+		Config: &fly.MachineConfig{Image: "old", Spot: &fly.MachineSpot{MaxPriceFraction: 0.5}},
+	}
+	destroyed := false
+	client := &mock.FlapsClient{
+		DestroyFunc: func(context.Context, string, fly.RemoveMachineInput, string) error {
+			destroyed = true
+			return nil
+		},
+		LaunchFunc: func(_ context.Context, _ string, input fly.LaunchMachineInput) (*fly.Machine, error) {
+			require.True(t, destroyed)
+			require.False(t, input.SkipLaunch)
+			return &fly.Machine{ID: "replacement", State: fly.MachineStateStarted, LeaseNonce: "replacement-lease", Config: input.Config}, nil
+		},
+		ReleaseLeaseFunc: func(context.Context, string, string, string) error { return nil },
+	}
+	md := &machineDeployment{flapsClient: client, io: io, app: &flaps.App{Name: "test"}}
+	lm := machine.NewLeasableMachine(client, io, "test", original, false)
+	entry := &machineUpdateEntry{
+		leasableMachine: lm,
+		launchInput: &fly.LaunchMachineInput{
+			Config: &fly.MachineConfig{Image: "new", Spot: &fly.MachineSpot{MaxPriceFraction: 0.5}},
+		},
+	}
+
+	require.NoError(t, md.updateMachineByReplace(ctx, entry))
+	require.Equal(t, "replacement", entry.leasableMachine.Machine().ID)
 }
