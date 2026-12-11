@@ -370,12 +370,12 @@ func (bg *blueGreen) renderMachineStates(state map[string]string) func() {
 func (bg *blueGreen) allMachinesStarted(stateMap map[string]string) bool {
 	started := 0
 	bg.stateLock.RLock()
+	defer bg.stateLock.RUnlock()
 	for _, v := range stateMap {
 		if v == "started" {
 			started += 1
 		}
 	}
-	bg.stateLock.RUnlock()
 
 	return started == len(stateMap)
 }
@@ -504,9 +504,11 @@ func (bg *blueGreen) allMachinesHealthy(stateMap map[string]*fly.HealthCheckStat
 	return passed == len(stateMap)
 }
 
-func (bg *blueGreen) WaitForGreenMachinesToBeHealthy(ctx context.Context) error {
+func (bg *blueGreen) WaitForGreenMachinesToBeHealthy(ctx context.Context) (waitErr error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "green_machines_health_wait")
 	defer span.End()
+	diagnostics := &blueGreenHealthDiagnostics{statuses: map[string]*fly.HealthCheckStatus{}}
+	defer func() { diagnostics.record(ctx, span, waitErr) }()
 
 	waitCtx, cancel := context.WithTimeoutCause(ctx, bg.timeout, fmt.Errorf("waiting for green machine health: %w", context.DeadlineExceeded))
 	defer cancel()
@@ -521,6 +523,7 @@ func (bg *blueGreen) WaitForGreenMachinesToBeHealthy(ctx context.Context) error 
 
 	for _, gm := range bg.greenMachines {
 		if gm.launchInput.SkipLaunch {
+			diagnostics.skipped++
 			machineIDToHealthStatus[gm.leasableMachine.FormattedMachineId()] = &fly.HealthCheckStatus{Total: 1, Passing: 1}
 
 			continue
@@ -530,10 +533,12 @@ func (bg *blueGreen) WaitForGreenMachinesToBeHealthy(ctx context.Context) error 
 		// eg. processes that run background workers, etc.
 		// there's no point checking for health, a started state is enough
 		if !machineHasConfiguredChecks(gm.launchInput.Config) {
+			diagnostics.skipped++
 			continue
 		}
 
 		machineIDToHealthStatus[gm.leasableMachine.FormattedMachineId()] = &fly.HealthCheckStatus{}
+		diagnostics.statuses[gm.leasableMachine.FormattedMachineId()] = nil
 	}
 
 	for _, gm := range bg.greenMachines {
@@ -551,6 +556,9 @@ func (bg *blueGreen) WaitForGreenMachinesToBeHealthy(ctx context.Context) error 
 		go func(m machine.LeasableMachine) {
 			id := m.Machine().ID
 			interval, delay := m.GetMinIntervalAndMinGracePeriod()
+			grace := delay
+			firstPoll := true
+			diagnostics.graceStarted(grace)
 			// Only this deployment's newly created greens get extra reads on 404.
 			notFoundRetries := 2
 			for {
@@ -559,11 +567,17 @@ func (bg *blueGreen) WaitForGreenMachinesToBeHealthy(ctx context.Context) error 
 					return
 				case <-time.After(delay):
 				}
+				if firstPoll {
+					diagnostics.graceFinished(grace)
+					firstPoll = false
+				}
 				if waitCtx.Err() != nil {
 					return
 				}
 
+				diagnostics.pollStarted()
 				updateMachine, err := bg.flaps.Get(waitCtx, bg.app.Name, id)
+				diagnostics.pollFinished(err)
 				delay = interval
 				switch {
 				case waitCtx.Err() != nil:
@@ -582,6 +596,7 @@ func (bg *blueGreen) WaitForGreenMachinesToBeHealthy(ctx context.Context) error 
 
 					continue
 				case flapsutil.IsTransientFlapsError(err):
+					diagnostics.retried()
 					continue
 				case err != nil:
 					errChan <- err
@@ -589,6 +604,7 @@ func (bg *blueGreen) WaitForGreenMachinesToBeHealthy(ctx context.Context) error 
 				}
 
 				status := updateMachine.AllHealthChecks()
+				diagnostics.observeChecks(m.FormattedMachineId(), status)
 				bg.healthLock.Lock()
 				delete(missing, id)
 				machineIDToHealthStatus[m.FormattedMachineId()] = status
