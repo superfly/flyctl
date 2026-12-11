@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
 	"time"
 
@@ -12,6 +13,10 @@ import (
 	"github.com/superfly/flyctl/internal/machine"
 )
 
+// The marker lets a new flyctl process recognize a cutover whose in-memory
+// state it no longer owns. It never authorizes deleting the named Machine.
+const replacementOriginalKey = "fly_flyctl_replacement_for"
+
 type stagedReplacement struct {
 	input     fly.LaunchMachineInput
 	machine   *fly.Machine
@@ -19,9 +24,10 @@ type stagedReplacement struct {
 	launchErr error
 	ready     bool
 	started   bool
+	startErr  error
 }
 
-func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, originalID string, original *fly.Machine, input fly.LaunchMachineInput) (*fly.Machine, error) {
+func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, originalID string, original machine.LeasableMachine, input fly.LaunchMachineInput) (*fly.Machine, error) {
 	entry, _ := md.stagedReplacements.LoadOrStore(originalID, &stagedReplacement{input: input})
 	stage := entry.(*stagedReplacement)
 	input = stage.input // Keep the original launch intent and secrets version through recovery.
@@ -30,6 +36,7 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 			return nil, stage.launchErr
 		}
 		cfg := *input.Config
+		cfg.Metadata = replacementMetadata(input.Config.Metadata, originalID)
 		// Cordoning blocks proxy autostart. Schedules and standby failover
 		// have their own start paths, so enable them only after cutover.
 		cfg.Schedule = ""
@@ -87,15 +94,23 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 	}
 
 	if !stage.destroyed {
-		var nonce string
-		if original != nil && original.HostStatus != fly.HostStatusUnreachable {
-			nonce = original.LeaseNonce
+		// Cordon is idempotent and uses the same control permission on this
+		// Machine as Start and Uncordon. Check it while the original exists.
+		if err := lm.Cordon(ctx); err != nil {
+			return nil, fmt.Errorf("confirming control of replacement Machine %s before deleting %s: %w", replacement.ID, originalID, err)
 		}
 		// Flaps can acknowledge deletion by recording a tombstone when the
 		// host is unreachable. A timeout reaching the old host alone is
 		// insufficient to activate the replacement.
+		var err error
+		if original != nil {
+			err = original.Destroy(ctx, true)
+		} else {
+			// A list can omit the original. Confirm deletion by its ID.
+			err = md.destroyMachine(ctx, originalID, "")
+		}
 		var apiErr *flaps.FlapsError
-		if err := md.destroyMachine(ctx, originalID, nonce); err != nil &&
+		if err != nil &&
 			(!errors.As(err, &apiErr) || apiErr.ResponseStatusCode != http.StatusNotFound) {
 			return nil, fmt.Errorf("destroying original Machine %s before activating replacement %s: %w", originalID, replacement.ID, err)
 		}
@@ -104,6 +119,9 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 
 	if input.Config.Schedule != replacement.Config.Schedule || len(input.Config.Standbys) != len(replacement.Config.Standbys) {
 		restore := input
+		cfg := *restore.Config
+		cfg.Metadata = replacementMetadata(cfg.Metadata, originalID)
+		restore.Config = &cfg
 		restore.ID = replacement.ID
 		restore.SkipLaunch = true
 		updated, err := md.flapsClient.Update(ctx, md.app.Name, restore, replacement.LeaseNonce)
@@ -122,8 +140,27 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 	}
 
 	if !input.SkipLaunch && input.Config.Schedule == "" && !stage.started {
-		if _, err := md.flapsClient.Start(ctx, md.app.Name, replacement.ID, replacement.LeaseNonce); err != nil {
-			return nil, fmt.Errorf("starting replacement Machine %s: %w", replacement.ID, err)
+		if stage.startErr == nil {
+			_, err := md.flapsClient.Start(fly.WithoutHTTPRetries(ctx), md.app.Name, replacement.ID, replacement.LeaseNonce)
+			if err != nil {
+				err = fmt.Errorf("starting replacement Machine %s: %w", replacement.ID, err)
+				if !launchOutcomeUnknown(err) {
+					return nil, err
+				}
+				stage.startErr = err
+			}
+		}
+		if stage.startErr != nil {
+			// A committed start can run to completion before the retry. Never
+			// replay it on ambiguous evidence, even if the Machine is stopped.
+			current, err := md.flapsClient.Get(ctx, md.app.Name, replacement.ID)
+			if err != nil {
+				return nil, fmt.Errorf("checking replacement Machine %s after start: %w", replacement.ID, err)
+			}
+			if current == nil || current.HostStatus != fly.HostStatusOk || current.ID != replacement.ID ||
+				stage.machine.InstanceID == "" || current.InstanceID != stage.machine.InstanceID || current.State != fly.MachineStateStarted {
+				return nil, fmt.Errorf("could not confirm start of replacement Machine %s; inspect its events before starting it again: %w", replacement.ID, stage.startErr)
+			}
 		}
 		stage.started = true
 	}
@@ -131,9 +168,29 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 		return nil, fmt.Errorf("uncordoning replacement Machine %s: %w", replacement.ID, err)
 	}
 	accepted := *stage.machine
+	// Activation has committed. A metadata permission error must not retry
+	// the cutover. The next ordinary config update also removes the marker.
+	if err := md.flapsClient.DeleteMetadata(ctx, md.app.Name, replacement.ID, replacementOriginalKey); err != nil {
+		fmt.Fprintf(md.io.ErrOut, "Warning: replacement Machine %s is active but its staging metadata could not be cleared: %v\n", replacement.ID, err)
+	} else {
+		cfg := *accepted.Config
+		cfg.Metadata = maps.Clone(cfg.Metadata)
+		delete(cfg.Metadata, replacementOriginalKey)
+		if len(cfg.Metadata) == 0 && input.Config.Metadata == nil {
+			cfg.Metadata = nil
+		}
+		accepted.Config = &cfg
+	}
 	accepted.LeaseNonce = ""
 	accepted.Cordoned = false
 	md.stagedReplacements.Delete(originalID)
 
 	return &accepted, nil
+}
+
+func replacementMetadata(metadata map[string]string, originalID string) map[string]string {
+	result := make(map[string]string, len(metadata)+1)
+	maps.Copy(result, metadata)
+	result[replacementOriginalKey] = originalID
+	return result
 }

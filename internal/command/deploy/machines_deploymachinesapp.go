@@ -1177,7 +1177,10 @@ func (md *machineDeployment) updateMachineByReplace(ctx context.Context, e *mach
 
 	lm := e.leasableMachine
 	if len(lm.Machine().GetConfig().Mounts) == 0 && len(e.launchInput.Config.Mounts) == 0 {
-		replacement, err := md.replaceMachineCreateFirst(ctx, lm.Machine().ID, lm.Machine(), *e.launchInput)
+		if e.launchInput.Config.Spot != nil {
+			return &unrecoverableError{err: fmt.Errorf("spot Machine %s requires replacement, but Flaps cannot create a stopped spot Machine; the original has been kept", lm.Machine().ID)}
+		}
+		replacement, err := md.replaceMachineCreateFirst(ctx, lm.Machine().ID, lm, *e.launchInput)
 		if err != nil {
 			return err
 		}

@@ -174,7 +174,9 @@ func TestUpdateMachineConfig(t *testing.T) {
 		StartFunc: func(context.Context, string, string, string) (*fly.MachineStartResponse, error) {
 			return &fly.MachineStartResponse{}, nil
 		},
-		UncordonFunc: func(context.Context, string, string, string) error { return nil },
+		CordonFunc:         func(context.Context, string, string, string) error { return nil },
+		DeleteMetadataFunc: func(context.Context, string, string, string) error { return nil },
+		UncordonFunc:       func(context.Context, string, string, string) error { return nil },
 		ReleaseLeaseFunc: func(ctx context.Context, appName, machineID, nonce string) error {
 			return nil
 		},
@@ -311,6 +313,8 @@ func TestUpdateMachines(t *testing.T) {
 				HostStatus: fly.HostStatusOk,
 			}, nil
 		},
+		CordonFunc:         func(context.Context, string, string, string) error { return nil },
+		DeleteMetadataFunc: func(context.Context, string, string, string) error { return nil },
 		UncordonFunc: func(context.Context, string, string, string) error {
 			return nil
 		},

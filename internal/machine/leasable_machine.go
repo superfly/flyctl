@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -84,7 +85,7 @@ type leasableMachine struct {
 	appName                string
 	machine                *fly.Machine
 	leaseRefreshCancelFunc context.CancelFunc
-	destroyed              bool
+	destroyed              atomic.Bool
 	showLogs               bool
 	retryDelay             func(time.Duration) time.Duration
 
@@ -160,7 +161,7 @@ func (lm *leasableMachine) Destroy(ctx context.Context, kill bool) error {
 	if err != nil {
 		return err
 	}
-	lm.destroyed = true
+	lm.destroyed.Store(true)
 
 	return nil
 }
@@ -606,7 +607,7 @@ func (lm *leasableMachine) HasLease() bool {
 }
 
 func (lm *leasableMachine) IsDestroyed() bool {
-	return lm.destroyed
+	return lm.destroyed.Load()
 }
 
 func (lm *leasableMachine) AcquireLease(ctx context.Context, duration time.Duration) error {
