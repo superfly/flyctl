@@ -34,6 +34,12 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
           ref: ${{ github.event.workflow_run.head_sha }}
+      - name: Verify release commit is on master
+        env:
+          RELEASE_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$RELEASE_SHA"
+          git merge-base --is-ancestor "$RELEASE_SHA" refs/remotes/origin/master
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:
           go-version-file: "go.mod"
@@ -54,7 +60,7 @@ jobs:
           overwrite: true
 
   build:
-    needs: meta
+    needs: [meta]
     strategy:
       matrix:
         GOOS: [linux, windows, darwin]

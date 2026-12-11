@@ -2,5 +2,10 @@
 
 set -euo pipefail
 
-echo "To cut a release manually, run the 'Automatically release a new version of flyctl' workflow on master." >&2
-exit 1
+if [[ ${1:-patch} != "patch" ]]; then
+  echo "Only patch releases are supported by the trusted release workflow." >&2
+  exit 1
+fi
+
+gh workflow run auto-release.yml --repo superfly/flyctl --ref master
+echo "Requested a flyctl release from master."
