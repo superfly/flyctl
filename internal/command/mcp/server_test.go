@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -47,6 +48,77 @@ func TestServerPolicyFlags(t *testing.T) {
 			assert.Equal(t, test.wantArgs, serverPolicyArgs(got))
 		})
 	}
+}
+
+func TestLocalServerRemainsCallableButHidden(t *testing.T) {
+	cmd := newServer()
+
+	require.NotNil(t, cmd.RunE)
+	require.True(t, cmd.Hidden)
+	require.NotNil(t, cmd.Flags().Lookup("read-only"))
+	require.NotNil(t, cmd.Flags().Lookup("allow-write"))
+}
+
+func TestLocalServerMigrationWarning(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		policy serverPolicy
+		legacy bool
+	}{
+		{name: "read-only", policy: serverPolicyReadOnly},
+		{name: "allow-write", policy: serverPolicyAllowWrite},
+		{name: "legacy", policy: serverPolicyLegacy, legacy: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			warning := localServerMigrationWarning(test.policy)
+			require.Contains(t, warning, "fly setup agent")
+			require.Contains(t, warning, "supported clients")
+			require.Contains(t, warning, "remove or disable this local entry")
+			require.Contains(t, warning, "after confirming")
+			require.Contains(t, warning, "hosted Fly MCP server")
+			require.Equal(t, test.legacy, strings.Contains(warning, "exposes mutating tools"))
+		})
+	}
+}
+
+func TestLocalServerEmitsMigrationWarningOnlyOnStderr(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("temporarily replacing process stdio is not supported on Windows")
+	}
+
+	stdin, stdinWriter, err := os.Pipe()
+	require.NoError(t, err)
+	require.NoError(t, stdinWriter.Close())
+	stdoutReader, stdout, err := os.Pipe()
+	require.NoError(t, err)
+	stderrReader, stderr, err := os.Pipe()
+	require.NoError(t, err)
+	originalStdin, originalStdout, originalStderr := os.Stdin, os.Stdout, os.Stderr
+	os.Stdin, os.Stdout, os.Stderr = stdin, stdout, stderr
+	t.Cleanup(func() {
+		os.Stdin, os.Stdout, os.Stderr = originalStdin, originalStdout, originalStderr
+		_ = stdin.Close()
+		_ = stdout.Close()
+		_ = stderr.Close()
+		_ = stdoutReader.Close()
+		_ = stderrReader.Close()
+	})
+
+	ctx := testCommand(t, newServer(), "--read-only")
+	require.NoError(t, runServer(ctx))
+	require.NoError(t, stdout.Close())
+	require.NoError(t, stderr.Close())
+	stdoutData, err := io.ReadAll(stdoutReader)
+	require.NoError(t, err)
+	stderrData, err := io.ReadAll(stderrReader)
+	require.NoError(t, err)
+
+	require.Empty(t, stdoutData)
+	require.Contains(t, string(stderrData), "fly setup agent")
+	require.Contains(t, string(stderrData), "supported clients")
+	require.Contains(t, string(stderrData), "remove or disable this local entry")
+	require.Contains(t, string(stderrData), "after confirming")
+	require.Contains(t, string(stderrData), "Starting flyctl MCP server")
 }
 
 func TestServerInspectorPolicy(t *testing.T) {

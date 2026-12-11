@@ -304,7 +304,6 @@ var missingExampleAllowlist = []string{
 	"mcp logs",
 	"mcp proxy",
 	"mcp remove",
-	"mcp server",
 	"orgs create",
 	"orgs cross-network-replays disable",
 	"orgs cross-network-replays enable",
