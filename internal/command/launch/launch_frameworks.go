@@ -344,26 +344,30 @@ func (state *launchState) scannerRunInitCommands(ctx context.Context) error {
 	return nil
 }
 
-func execInitCommand(ctx context.Context, command scanner.InitCommand) (err error) {
+func execInitCommand(ctx context.Context, command scanner.InitCommand) error {
+	return execInitCommandWithLookPath(ctx, command, exec.LookPath)
+}
+
+func execInitCommandWithLookPath(ctx context.Context, command scanner.InitCommand, lookPath func(string) (string, error)) (err error) {
 	io := iostreams.FromContext(ctx)
 
-	binary, err := exec.LookPath(command.Command)
+	binary, err := lookPath(command.Command)
 	if err != nil {
 		return fmt.Errorf("%s not found in $PATH - make sure app dependencies are installed and try again", command.Command)
 	}
 	fmt.Fprintln(io.Out, command.Description)
-	// Run a requested generator command, for example to generate a Dockerfile
-	cmd := exec.CommandContext(ctx, binary, command.Args...)
 
-	if err = cmd.Start(); err != nil {
-		return err
+	attempts := max(command.Attempts, 1)
+	// Run a requested generator command, for example to generate a Dockerfile.
+	var cmd *exec.Cmd
+	for range attempts {
+		cmd = exec.CommandContext(ctx, binary, command.Args...)
+		if err = cmd.Run(); err == nil {
+			return nil
+		}
 	}
 
-	if err = cmd.Wait(); err != nil {
-		err = fmt.Errorf("failed running %s: %w ", cmd.String(), err)
-	}
-
-	return err
+	return fmt.Errorf("failed running %s: %w ", cmd.String(), err)
 }
 
 func (state *launchState) scannerSetAppconfig(ctx context.Context) error {

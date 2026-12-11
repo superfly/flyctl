@@ -22,6 +22,7 @@ type InitCommand struct {
 	Args        []string
 	Description string
 	Condition   bool
+	Attempts    int
 }
 
 type Secret struct {
@@ -107,10 +108,9 @@ type Static = appconfig.Static
 type Volume = appconfig.Mount
 
 type ScannerConfig struct {
-	Mode            string
-	ExistingPort    int
-	Colorize        *iostreams.ColorScheme
-	SkipHealthcheck bool // Skip healthcheck goroutine (primarily for tests)
+	Mode         string
+	ExistingPort int
+	Colorize     *iostreams.ColorScheme
 }
 
 type GitHubActionsStruct struct {

@@ -18,7 +18,6 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-var healthcheck_channel = make(chan string)
 var bundle, ruby string
 
 func configureRails(sourceDir string, config *ScannerConfig) (*SourceInfo, error) {
@@ -310,33 +309,6 @@ Once ready: run 'fly deploy' to deploy your Rails app.
 `
 	}
 
-	// fetch healthcheck route in a separate thread
-	// Skip in tests to avoid file handle issues on Windows during cleanup
-	if config.SkipHealthcheck {
-		// Send empty value immediately to avoid blocking code that reads from the channel
-		go func() {
-			healthcheck_channel <- ""
-		}()
-	} else {
-		go func() {
-			ruby, err := exec.LookPath("ruby")
-			if err != nil {
-				healthcheck_channel <- ""
-
-				return
-			}
-
-			out, err := exec.Command(ruby, binrails, "runner",
-				"puts Rails.application.routes.url_helpers.rails_health_check_path").Output()
-
-			if err == nil {
-				healthcheck_channel <- strings.TrimSpace(string(out))
-			} else {
-				healthcheck_channel <- ""
-			}
-		}()
-	}
-
 	return s, nil
 }
 
@@ -624,10 +596,15 @@ The following comand can be used to update your Dockerfile:
 		}
 	}
 
-	// add HealthCheck (if found)
-	srcInfo.HttpCheckPath = <-healthcheck_channel
-	if srcInfo.HttpCheckPath != "" {
-		srcInfo.HttpCheckHeaders = map[string]string{"X-Forwarded-Proto": "https"}
+	// This loads the application, so keep it in the approved launch phase
+	// instead of source detection.
+	out, err := exec.Command(ruby, binrails, "runner",
+		"puts Rails.application.routes.url_helpers.rails_health_check_path").Output()
+	if err == nil {
+		srcInfo.HttpCheckPath = strings.TrimSpace(string(out))
+		if srcInfo.HttpCheckPath != "" {
+			srcInfo.HttpCheckHeaders = map[string]string{"X-Forwarded-Proto": "https"}
+		}
 	}
 
 	return nil

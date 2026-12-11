@@ -3,6 +3,7 @@ package launch
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -89,6 +90,33 @@ func TestLaunchGoApp(t *testing.T) {
 	require.NoError(t, cfg.SetMachinesPlatform())
 	err, extra := cfg.Validate(res.ctx)
 	assert.NoError(t, err, extra)
+}
+
+func TestPhoenixProjectCodeRunsOnlyDuringLaunch(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses an executable shell fixture")
+	}
+
+	dir := filepath.Join(t.TempDir(), "my-app")
+	marker := filepath.Join(t.TempDir(), "executed")
+	binDir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"mix.exs":  `{:phoenix, "~> 1.7.9"}`,
+		"mix.lock": `%{"phoenix": {:hex, :phoenix, "1.7.18"}}`,
+	})
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "mix"), []byte("#!/bin/sh\n: > \"$MARKER\"\nexit 0\n"), 0o700))
+	t.Setenv("PATH", binDir)
+	t.Setenv("MARKER", marker)
+	t.Chdir(dir)
+
+	env := newManifestEnv()
+	res, err := env.buildManifestIn(t, dir, "--no-create-app", "--no-deploy")
+	require.NoError(t, err)
+	require.NoFileExists(t, marker)
+
+	_, err = launchPlan(t, res)
+	require.NoError(t, err)
+	require.FileExists(t, marker)
 }
 
 func TestLaunchFlagsReachFlyToml(t *testing.T) {
