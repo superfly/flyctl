@@ -502,6 +502,7 @@ func (md *machineDeployment) checkMachineMinimums(machines []*fly.Machine) error
 			}
 		}
 	}
+
 	return nil
 }
 
