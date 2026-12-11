@@ -10,6 +10,7 @@ import (
 var MachineCommands = []FlyCommand{
 	{
 		ToolName:        "fly-machine-clone",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Clone a Fly Machine. The new Machine will be a copy of the specified Machine. If the original Machine has a volume, then a new empty volume will be created and attached to the new Machine.",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -177,6 +178,7 @@ var MachineCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-machine-cordon",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Deactivate all services on a machine",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -212,6 +214,7 @@ var MachineCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-machine-create",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Create, but don’t start, a machine",
 		ToolArgs: map[string]FlyArg{
 			"cache-disk-size": {Description: "Cache disk size in MiB or a human-readable size (e.g. 512mb, 10gb). Set to 0 to disable. Changing the size discards the disk's contents.", Type: "string"},
@@ -466,6 +469,7 @@ var MachineCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-machine-destroy",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Destroy one or more Fly machines. This command requires a machine to be in a stopped or suspended state unless the force flag is used.",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -513,6 +517,7 @@ var MachineCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-machine-egress-ip-allocate",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Allocate a pair of static egress IPv4 and IPv6 for a machine",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -547,6 +552,7 @@ var MachineCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-machine-egress-ip-list",
+		Access:          ToolAccessReadOnly,
 		ToolDescription: "List all static egress IPv4 and IPv6 for a machine",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -582,6 +588,7 @@ var MachineCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-machine-egress-ip-release",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Release a pair of static egress IPv4 and IPv6 for a machine",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -617,6 +624,7 @@ var MachineCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-machine-exec",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Run a command on a machine",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -661,6 +669,7 @@ var MachineCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-machine-leases-clear",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Clear the leases for a machine",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -694,6 +703,7 @@ var MachineCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-machine-kill",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Kill (SIGKILL) a Fly machine",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -727,6 +737,7 @@ var MachineCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-machine-leases-view",
+		Access:          ToolAccessReadOnly,
 		ToolDescription: "View machine leases",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -762,6 +773,7 @@ var MachineCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-machine-list",
+		Access:          ToolAccessReadOnly,
 		ToolDescription: "List all machines for a Fly app",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -788,6 +800,7 @@ var MachineCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-machine-restart",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Restart a Fly machine",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -867,6 +880,7 @@ var MachineCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-machine-run",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Run a machine",
 		ToolArgs: map[string]FlyArg{
 			"cache-disk-size": {Description: "Cache disk size in MiB or a human-readable size (e.g. 512mb, 10gb). Set to 0 to disable. Changing the size discards the disk's contents.", Type: "string"},
@@ -1141,6 +1155,7 @@ var MachineCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-machine-start",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Start a Fly machine",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -1174,6 +1189,7 @@ var MachineCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-machine-status",
+		Access:          ToolAccessReadOnly,
 		ToolDescription: "Show current status of a running machine",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -1221,6 +1237,7 @@ var MachineCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-machine-stop",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Stop a Fly machine",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -1281,6 +1298,7 @@ var MachineCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-machine-suspend",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Suspend a Fly machine",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -1323,6 +1341,7 @@ var MachineCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-machine-upcordon",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Reactivate all services on a machine",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -1356,6 +1375,7 @@ var MachineCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-machine-update",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Update a machine",
 		ToolArgs: map[string]FlyArg{
 			"cache-disk-size": {Description: "Cache disk size in MiB or a human-readable size (e.g. 512mb, 10gb). Set to 0 to disable. Changing the size discards the disk's contents.", Type: "string"},
