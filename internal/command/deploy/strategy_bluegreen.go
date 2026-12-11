@@ -579,6 +579,7 @@ func (bg *blueGreen) WaitForGreenMachinesToBeHealthy(ctx context.Context) error 
 					}
 					notFoundRetries--
 					delay = 500 * time.Millisecond
+
 					continue
 				case flapsutil.IsTransientFlapsError(err):
 					continue
@@ -620,6 +621,7 @@ func (bg *blueGreen) WaitForGreenMachinesToBeHealthy(ctx context.Context) error 
 			for _, err := range missing {
 				waitErr = errors.Join(waitErr, err)
 			}
+
 			return waitErr
 		}
 

@@ -192,6 +192,7 @@ func TestBlueGreenHealthRead(t *testing.T) {
 					if read.status != "" {
 						m.Checks = []*fly.MachineCheckStatus{{Name: "check1", Status: read.status}}
 					}
+
 					return m, nil
 				}
 				require.NoError(t, bg.CreateGreenMachines(ctx))
