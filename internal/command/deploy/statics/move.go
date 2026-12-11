@@ -103,10 +103,11 @@ func transferFiles(ctx context.Context, oldS3Client *s3.Client, oldBucket string
 			}
 
 			_, err = newS3Client.PutObject(ctx, &s3.PutObjectInput{
-				Bucket:      new(newBucket),
-				Key:         new(key),
-				Body:        reader.Body,
-				ContentType: reader.ContentType,
+				Bucket:        new(newBucket),
+				Key:           new(key),
+				Body:          reader.Body,
+				ContentLength: reader.ContentLength,
+				ContentType:   reader.ContentType,
 			})
 
 			_ = reader.Body.Close()
@@ -120,8 +121,7 @@ func transferFiles(ctx context.Context, oldS3Client *s3.Client, oldBucket string
 	})
 
 	paginator := s3.NewListObjectsV2Paginator(oldS3Client, &s3.ListObjectsV2Input{
-		Bucket:    new(oldBucket),
-		Delimiter: new("/"),
+		Bucket: new(oldBucket),
 	})
 
 	for paginator.HasMorePages() {

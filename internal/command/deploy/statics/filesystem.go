@@ -194,9 +194,8 @@ func (deployer *DeployerState) deleteDirectory(ctx context.Context, dir string) 
 	}
 
 	paginator := s3.NewListObjectsV2Paginator(deployer.s3, &s3.ListObjectsV2Input{
-		Bucket:    &deployer.bucket,
-		Prefix:    new(dir),
-		Delimiter: new("/"),
+		Bucket: &deployer.bucket,
+		Prefix: new(dir),
 	})
 
 	for paginator.HasMorePages() {
