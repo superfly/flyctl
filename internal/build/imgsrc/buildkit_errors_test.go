@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	gatewaypb "github.com/moby/buildkit/frontend/gateway/pb"
@@ -60,24 +61,38 @@ func TestIsBuilderHTTPSUnsupported(t *testing.T) {
 }
 
 func TestWithBuilderCacheRecoveryAdvice(t *testing.T) {
-	const advice = "The remote builder cache is damaged. Recreating the shared builder discards its cache and can interrupt other builds. Wait for other builds to finish, then add --recreate-builder to the same fly deploy command."
+	const (
+		recreate = "The remote builder cache is damaged. Recreating the shared builder discards its cache and can interrupt other builds. Wait for other builds to finish, then add --recreate-builder to the same fly deploy command."
+		retry    = "The remote builder lost a cached image layer this build needs. This is a builder problem, not a problem with your Dockerfile. Run the same fly deploy command again. If it fails the same way, wait for other builds to finish, then add --recreate-builder, which replaces the shared builder and discards its cache."
+
+		// What a builder sent back when its cache prune removed a layer as the build started.
+		layerMissing = "failed to prepare sha256:f646bd66e2407082bbefb3fc86d3465e1af662c29e614a64866825f69795b632 as 33u9q9n8jekahslmmre1e4zrp: open /data/docker/overlay2/gantpw463ymb31s5d19s1iydh/.tmp-committed934014194: no such file or directory"
+	)
 
 	for _, tc := range []struct {
 		name        string
 		err         error
 		recreatable bool
-		wantAdvice  bool
+		want        string
 	}{
-		{"bare BuildKit status", fromBuilder(errors.New("unlazy requires an applier")), true, true},
-		{"cache-key BuildKit status", fromBuilder(errors.New("failed to compute cache key: unlazy requires an applier")), true, true},
-		{"local builder", status.Error(codes.Unknown, "unlazy requires an applier"), false, false},
-		{"quoted Dockerfile text", status.Error(codes.InvalidArgument, `invalid instruction "unlazy requires an applier"`), true, false},
-		{"plain error", errors.New("unlazy requires an applier"), true, false},
-		{"RUN step exits non-zero", &gatewaypb.ExitError{ExitCode: 1}, true, false},
+		{"bare BuildKit status", fromBuilder(errors.New("unlazy requires an applier")), true, recreate},
+		{"cache-key BuildKit status", fromBuilder(errors.New("failed to compute cache key: unlazy requires an applier")), true, recreate},
+		{"local builder", status.Error(codes.Unknown, "unlazy requires an applier"), false, ""},
+		{"quoted Dockerfile text", status.Error(codes.InvalidArgument, `invalid instruction "unlazy requires an applier"`), true, ""},
+		{"plain error", errors.New("unlazy requires an applier"), true, ""},
+		{"RUN step exits non-zero", &gatewaypb.ExitError{ExitCode: 1}, true, ""},
+
+		{"cached layer directory missing", fromBuilder(errors.New(layerMissing)), true, retry},
+		{"cached layer directory missing inside a solve error", fromBuilder(errdefs.WithSolveError(errors.New(layerMissing), nil, nil, nil)), true, retry},
+		{"cached layer directory missing on a local builder", fromBuilder(errors.New(layerMissing)), false, ""},
+		{"COPY source missing", fromBuilder(errors.New(`failed to compute cache key: failed to calculate checksum of ref 33u9q9n8jekahslmmre1e4zrp::gantpw463ymb31s5d19s1iydh: "/app/missing": not found`)), true, ""},
+		{"RUN step prints the layer error", fromBuilder(&gatewaypb.ExitError{ExitCode: 1, Err: errors.New(layerMissing)}), true, ""},
+		{"layer error quoted in other text", fromBuilder(fmt.Errorf("invalid instruction %q", layerMissing)), true, ""},
+		{"another file missing in the layer directory", fromBuilder(errors.New(strings.Replace(layerMissing, ".tmp-committed934014194", "link", 1))), true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := withBuilderCacheRecoveryAdvice(tc.err, tc.recreatable)
-			assert.Equal(t, tc.wantAdvice, flyerr.GetErrorSuggestion(got) == advice)
+			assert.Equal(t, tc.want, flyerr.GetErrorSuggestion(got))
 			assert.Equal(t, tc.err.Error(), got.Error())
 			assert.ErrorIs(t, got, tc.err)
 		})

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -129,6 +130,12 @@ func IsBuildFailure(err error) bool {
 	return errors.As(err, &exitErr) && exitErr.ExitCode != gatewaypb.UnknownExitStatus
 }
 
+// builderLayerMissing is Docker failing to build on a cached image layer whose
+// overlay2 directory is gone. A builder low on disk prunes its cache as a
+// build starts, and Docker can remove a layer the build is about to use. The
+// next build usually works. Some builders keep failing until they're recreated.
+var builderLayerMissing = regexp.MustCompile(`failed to prepare sha256:[0-9a-f]{64} as \S+: open /data/docker/overlay2/[^/\s]+/\.tmp-committed\d+: no such file or directory$`)
+
 func withBuilderCacheRecoveryAdvice(err error, recreatableBuilder bool) error {
 	if err == nil || !recreatableBuilder || IsBuildFailure(err) {
 		return err
@@ -139,9 +146,11 @@ func withBuilderCacheRecoveryAdvice(err error, recreatableBuilder bool) error {
 		return err
 	}
 
-	switch st.Message() {
-	case "unlazy requires an applier", "failed to compute cache key: unlazy requires an applier":
+	switch msg := st.Message(); {
+	case msg == "unlazy requires an applier", msg == "failed to compute cache key: unlazy requires an applier":
 		return flyerr.WithSuggestion(err, "The remote builder cache is damaged. Recreating the shared builder discards its cache and can interrupt other builds. Wait for other builds to finish, then add --recreate-builder to the same fly deploy command.")
+	case builderLayerMissing.MatchString(msg):
+		return flyerr.WithSuggestion(err, "The remote builder lost a cached image layer this build needs. This is a builder problem, not a problem with your Dockerfile. Run the same fly deploy command again. If it fails the same way, wait for other builds to finish, then add --recreate-builder, which replaces the shared builder and discards its cache.")
 	default:
 		return err
 	}
