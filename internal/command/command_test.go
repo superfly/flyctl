@@ -40,7 +40,7 @@ func TestReleaseForAutomaticUpgradeRefreshesCachedRelease(t *testing.T) {
 	c.SetLatestRelease(c.Channel(), &update.Release{Version: "v1.2.3"})
 	want := &update.Release{Version: "v1.2.4", DownloadURL: "https://github.com/superfly/flyctl/releases/download/v1.2.4/flyctl.tar.gz"}
 
-	got, err := releaseForAutomaticUpgrade(t.Context(), c, func(_ context.Context, channel string) (*update.Release, error) {
+	got, err := releaseForAutomaticUpgrade(t.Context(), c, false, func(_ context.Context, channel string) (*update.Release, error) {
 		require.Equal(t, c.Channel(), channel)
 
 		return want, nil
@@ -49,9 +49,27 @@ func TestReleaseForAutomaticUpgradeRefreshesCachedRelease(t *testing.T) {
 	assert.Same(t, want, got)
 }
 
-func TestReleaseForAutomaticUpgradeRejectsMissingRelease(t *testing.T) {
+func TestReleaseForAutomaticUpgradeAllowsUnavailableRefresh(t *testing.T) {
 	c := cache.New()
-	got, err := releaseForAutomaticUpgrade(t.Context(), c, func(context.Context, string) (*update.Release, error) {
+	got, err := releaseForAutomaticUpgrade(t.Context(), c, false, func(context.Context, string) (*update.Release, error) {
+		return nil, errors.New("network unavailable")
+	})
+	require.NoError(t, err)
+	assert.Nil(t, got)
+}
+
+func TestReleaseForAutomaticUpgradeRequiresRefreshForInvalidRelease(t *testing.T) {
+	c := cache.New()
+	got, err := releaseForAutomaticUpgrade(t.Context(), c, true, func(context.Context, string) (*update.Release, error) {
+		return nil, errors.New("network unavailable")
+	})
+	assert.Nil(t, got)
+	assert.ErrorContains(t, err, "network unavailable")
+}
+
+func TestReleaseForAutomaticUpgradeRejectsMissingRequiredRelease(t *testing.T) {
+	c := cache.New()
+	got, err := releaseForAutomaticUpgrade(t.Context(), c, true, func(context.Context, string) (*update.Release, error) {
 		return nil, nil
 	})
 	assert.Nil(t, got)
