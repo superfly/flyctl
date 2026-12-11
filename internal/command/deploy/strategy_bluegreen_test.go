@@ -1320,8 +1320,10 @@ func TestBlueGreenRollbackAfterPlacementFailure(t *testing.T) {
 					flyctlBGLaunchIDMetadataKey:             "other-launch",
 				},
 			}}}
+
 			return nil, placementErr
 		}
+
 		return &fly.Machine{ID: fmt.Sprintf("green-%d", launches), Config: in.Config}, nil
 	}
 	client.destroyFunc = func(id string) error {
@@ -1331,6 +1333,7 @@ func TestBlueGreenRollbackAfterPlacementFailure(t *testing.T) {
 		case "green-3":
 			return errors.New("lease conflict")
 		}
+
 		return nil
 	}
 	fixture := newBlueGreenStrategy(client, 5)
