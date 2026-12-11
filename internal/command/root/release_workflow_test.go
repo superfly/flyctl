@@ -2,6 +2,10 @@ package root
 
 import (
 	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -9,7 +13,10 @@ import (
 )
 
 func TestReleaseWorkflowOnlyRunsAfterTrustedRelease(t *testing.T) {
-	data, err := os.ReadFile("../../../.github/workflows/release.yml")
+	_, err := os.Stat("../../../.github/workflows/release.yml")
+	require.ErrorIs(t, err, os.ErrNotExist)
+
+	data, err := os.ReadFile("../../../.github/workflows/publish-release.yml")
 	require.NoError(t, err)
 
 	var workflow struct {
@@ -79,10 +86,65 @@ func TestManualReleaseScriptsUseTrustedWorkflow(t *testing.T) {
 	require.Contains(t, autoRelease.On, "schedule")
 	require.Contains(t, autoRelease.On, "workflow_dispatch")
 
-	for _, name := range []string{"bump_version.sh", "force_bump_version.sh"} {
-		data, err := os.ReadFile("../../../scripts/" + name)
-		require.NoError(t, err)
-		require.Contains(t, string(data), "gh workflow run auto-release.yml --repo superfly/flyctl --ref master")
-		require.NotContains(t, string(data), "git push")
+	bumpData, err := os.ReadFile("../../../scripts/bump_version.sh")
+	require.NoError(t, err)
+	require.Contains(t, string(bumpData), "gh workflow run auto-release.yml --repo superfly/flyctl --ref master")
+	require.NotContains(t, string(bumpData), "git push")
+
+	forceData, err := os.ReadFile("../../../scripts/force_bump_version.sh")
+	require.NoError(t, err)
+	require.Contains(t, string(forceData), "Forced releases are not supported")
+	require.NotContains(t, string(forceData), "gh workflow run")
+	require.NotContains(t, string(forceData), "git push")
+}
+
+func TestManualReleaseScriptDispatchesOnlyTrustedPatchReleases(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("release script requires bash")
 	}
+
+	binDir := t.TempDir()
+	ghPath := filepath.Join(binDir, "gh")
+	require.NoError(t, os.WriteFile(ghPath, []byte("#!/usr/bin/env bash\nprintf '%s\\n' \"$*\"\n"), 0o700))
+	path := binDir + string(os.PathListSeparator) + os.Getenv("PATH")
+
+	for _, tc := range []struct {
+		name       string
+		args       []string
+		input      string
+		wantExit   int
+		wantOutput string
+	}{
+		{name: "default", input: "y", wantOutput: "workflow run auto-release.yml --repo superfly/flyctl --ref master"},
+		{name: "explicit patch", args: []string{"patch"}, input: "y", wantOutput: "workflow run auto-release.yml --repo superfly/flyctl --ref master"},
+		{name: "cancelled", input: "n"},
+		{name: "prerelease shorthand", args: []string{"prerel"}, input: "y", wantExit: 1},
+		{name: "prerelease argument", args: []string{"patch", "prerel"}, input: "y", wantExit: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := exec.Command("../../../scripts/bump_version.sh", tc.args...)
+			cmd.Env = append(os.Environ(), "PATH="+path)
+			cmd.Stdin = strings.NewReader(tc.input)
+			output, err := cmd.CombinedOutput()
+			if tc.wantExit == 0 {
+				require.NoError(t, err)
+			} else {
+				var exitErr *exec.ExitError
+				require.ErrorAs(t, err, &exitErr)
+				require.Equal(t, tc.wantExit, exitErr.ExitCode())
+			}
+			require.Contains(t, string(output), tc.wantOutput)
+			if tc.wantOutput == "" {
+				require.NotContains(t, string(output), "workflow run")
+			}
+		})
+	}
+
+	cmd := exec.Command("../../../scripts/force_bump_version.sh")
+	cmd.Env = append(os.Environ(), "PATH="+path)
+	output, err := cmd.CombinedOutput()
+	var exitErr *exec.ExitError
+	require.ErrorAs(t, err, &exitErr)
+	require.Equal(t, 1, exitErr.ExitCode())
+	require.NotContains(t, string(output), "workflow run")
 }

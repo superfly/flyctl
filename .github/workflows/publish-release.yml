@@ -1,4 +1,4 @@
-name: Build & Release
+name: Publish release
 
 on:
   workflow_run:
