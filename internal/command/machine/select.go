@@ -9,6 +9,7 @@ import (
 
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/appconfig"
+	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyutil"
@@ -51,7 +52,7 @@ func selectOneMachineUntraced(ctx context.Context, appName string, machineID str
 	}
 
 	var err error
-	if appName != "" {
+	if appName != "" && appName != appconfig.NameFromContext(ctx) {
 		ctx, err = buildContextFromAppName(ctx, appName)
 	} else {
 		ctx, err = buildContextFromAppNameOrMachineID(ctx, machineID)
@@ -72,11 +73,7 @@ func selectOneMachineUntraced(ctx context.Context, appName string, machineID str
 	} else {
 		machine, err = flapsutil.ClientFromContext(ctx).Get(ctx, appName, machineID)
 		if err != nil {
-			if err := rewriteMachineNotFoundErrors(ctx, err, machineID); err != nil {
-				return nil, nil, err
-			}
-
-			return nil, nil, fmt.Errorf("could not get machine %s: %w", machineID, err)
+			return nil, nil, machineLookupError(ctx, appName, fmt.Errorf("could not get machine %s: %w", machineID, err))
 		}
 	}
 
@@ -127,11 +124,7 @@ func selectManyMachinesUntraced(ctx context.Context, machineIDs []string) ([]*fl
 		for _, machineID := range machineIDs {
 			machine, err := flapsClient.Get(ctx, appName, machineID)
 			if err != nil {
-				if err := rewriteMachineNotFoundErrors(ctx, err, machineID); err != nil {
-					return nil, nil, err
-				}
-
-				return nil, nil, fmt.Errorf("could not get machine %s: %w", machineID, err)
+				return nil, nil, machineLookupError(ctx, appName, fmt.Errorf("could not get machine %s: %w", machineID, err))
 			}
 			machines = append(machines, machine)
 		}
@@ -186,7 +179,11 @@ func buildContextFromAppNameOrMachineID(ctx context.Context, machineIDs ...strin
 		var gqlMachine *fly.GqlMachine
 		gqlMachine, err := client.GetMachine(ctx, machineIDs[0])
 		if err != nil {
-			return nil, fmt.Errorf("could not get machine from GraphQL to determine app name: %w", err)
+			err = fmt.Errorf("could not get machine from GraphQL to determine app name: %w", err)
+			return nil, machineLookupError(ctx, "", err)
+		}
+		if gqlMachine == nil || gqlMachine.App == nil || gqlMachine.App.Name == "" {
+			return nil, command.WithMachineLookupSuggestion(ctx, "", fmt.Errorf("could not determine app for machine %s", machineIDs[0]))
 		}
 		ctx = appconfig.WithName(ctx, gqlMachine.App.Name)
 	}
@@ -272,6 +269,13 @@ func getMachineRole(machine *fly.Machine) string {
 	}
 
 	return ""
+}
+
+func machineLookupError(ctx context.Context, appName string, err error) error {
+	if command.IsLookupNotFound(err) {
+		return tracing.WithWorkflowErrorCode(command.WithMachineLookupSuggestion(ctx, appName, err), tracing.WorkflowErrorMachineNotFound)
+	}
+	return err
 }
 
 func rewriteMachineNotFoundErrors(ctx context.Context, err error, machineID string) error {

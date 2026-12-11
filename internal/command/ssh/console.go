@@ -209,7 +209,7 @@ func runConsole(ctx context.Context) error {
 		if errors.Is(err, flaps.ErrFlapsNotFound) {
 			code = tracing.WorkflowErrorSSHAppNotFound
 		}
-		err = tracing.WithWorkflowErrorFallback(fmt.Errorf("get app: %w", err), code)
+		err = tracing.WithWorkflowErrorFallback(fmt.Errorf("get app: %w", command.AppLookupError(ctx, appName, err)), code)
 		finishSetup(err)
 
 		return err
@@ -358,13 +358,17 @@ func findRequestedMachine(ctx context.Context, appName, machineID string, machin
 	if err == nil && gqlMachine != nil && gqlMachine.App != nil && gqlMachine.App.Name != "" && gqlMachine.App.Name != appName {
 		return nil, tracing.WithWorkflowErrorCode(fmt.Errorf("machine %s belongs to app %s, not selected app %s", machineID, gqlMachine.App.Name, appName), tracing.WorkflowErrorSSHMachineAppMismatch)
 	}
-	code := tracing.WorkflowErrorSSHMachineNotFound
 	if err != nil {
 		terminal.Debugf("looking up machine %s: %v\n", machineID, err)
-		return nil, tracing.WithWorkflowErrorFallback(fmt.Errorf("machine %s was not found in app %s: %w", machineID, appName, err), tracing.WorkflowErrorSSHMachineLookup)
+		lookupErr := fmt.Errorf("could not look up machine %s for app %s: %w", machineID, appName, err)
+		if command.IsLookupNotFound(err) {
+			lookupErr = command.WithMachineLookupSuggestion(ctx, appName, lookupErr)
+		}
+		return nil, tracing.WithWorkflowErrorFallback(lookupErr, tracing.WorkflowErrorSSHMachineLookup)
 	}
 
-	return nil, tracing.WithWorkflowErrorCode(fmt.Errorf("machine %s was not found in app %s", machineID, appName), code)
+	lookupErr := fmt.Errorf("machine %s was not found in the active Machines listed for app %s", machineID, appName)
+	return nil, tracing.WithWorkflowErrorCode(command.WithMachineLookupSuggestion(ctx, appName, lookupErr), tracing.WorkflowErrorSSHMachineNotFound)
 }
 
 func selectMachine(ctx context.Context, app *flaps.App) (*fly.Machine, error) {

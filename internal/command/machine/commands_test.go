@@ -18,6 +18,7 @@ import (
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/iostreams"
@@ -38,7 +39,7 @@ func newLeaseFake(t *testing.T) *leaseFake {
 	f.GetFunc = func(_ context.Context, app, id string) (*fly.Machine, error) {
 		assert.Equal(t, testApp, app)
 		if id == "missing" {
-			return nil, errors.New("machine not found")
+			return nil, &flaps.FlapsError{OriginalError: errors.New("machine not found"), ResponseStatusCode: 404}
 		}
 
 		return &fly.Machine{ID: id, State: "started", HostStatus: fly.HostStatusOk, Version: "v1"}, nil
@@ -130,7 +131,9 @@ func TestRunMachineStopDefaultsAndErrors(t *testing.T) {
 
 	t.Run("unknown machine names the app", func(t *testing.T) {
 		_, err := runCommand(t, newStop(), runMachineStop, newLeaseFake(t), "missing")
-		require.EqualError(t, err, "machine missing was not found in app 'test-app'")
+		require.ErrorIs(t, err, flaps.ErrFlapsNotFound)
+		require.ErrorContains(t, err, "could not get machine missing")
+		require.Contains(t, flyerr.GetErrorSuggestion(err), "fly machine list --app test-app")
 	})
 
 	t.Run("wait timeout", func(t *testing.T) {
@@ -433,4 +436,23 @@ func TestRunEgressIPs(t *testing.T) {
 	}
 	_, err = run(newListEgressIps(), runListEgressIps)
 	require.EqualError(t, err, "graphql down")
+}
+
+func TestMachineStatusWithoutSelectedApp(t *testing.T) {
+	for _, machine := range []*fly.GqlMachine{nil, {}, {App: &fly.AppCompact{}}} {
+		cmd := newStatus()
+		require.NoError(t, cmd.ParseFlags([]string{"missing"}))
+		ios, _, _, _ := iostreams.Test()
+		ctx := flag.NewContext(iostreams.NewContext(t.Context(), ios), cmd.Flags())
+		ctx = flyutil.NewContextWithClient(ctx, &mock.Client{GetMachineFunc: func(_ context.Context, id string) (*fly.GqlMachine, error) {
+			require.Equal(t, "missing", id)
+			return machine, nil
+		}})
+		err := runMachineStatus(ctx)
+		require.ErrorContains(t, err, "could not determine app for machine missing")
+		hint := flyerr.GetErrorSuggestion(err)
+		require.Contains(t, hint, "fly apps list")
+		require.Contains(t, hint, "--app APP_NAME")
+		require.NotContains(t, hint, "Selected app")
+	}
 }

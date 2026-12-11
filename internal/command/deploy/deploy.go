@@ -351,10 +351,6 @@ func (cmd *Command) run(ctx context.Context) (err error) {
 
 	appConfig, err := determineAppConfig(ctx)
 	if err != nil {
-		if strings.Contains(err.Error(), "Could not find App") {
-			return fmt.Errorf("the app name %s could not be found, did you create the app or misspell it in the fly.toml file or via -a?", appName)
-		}
-
 		return err
 	}
 
@@ -382,7 +378,7 @@ func DeployWithConfig(ctx context.Context, appConfig *appconfig.Config, userID i
 	flapsClient := flapsutil.ClientFromContext(ctx)
 	app, err := flapsClient.GetApp(ctx, appName)
 	if err != nil {
-		return err
+		return command.AppLookupError(ctx, appName, err)
 	}
 
 	ctx = requestauth.WithOrganizations(ctx, uint64(app.Organization.InternalNumericID))
@@ -830,7 +826,7 @@ func determineAppConfig(ctx context.Context) (cfg *appconfig.Config, err error) 
 		if err != nil {
 			tracing.RecordError(ctx, span, err, "get config from remote")
 
-			return nil, err
+			return nil, command.AppLookupError(ctx, appName, err)
 		}
 	}
 
