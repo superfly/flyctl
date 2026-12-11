@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -35,6 +36,7 @@ import (
 	"github.com/superfly/flyctl/terminal"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -44,6 +46,7 @@ const (
 	DefaultMaxUnavailable         = 0.33
 	DefaultVolumeInitialSizeGB    = 1
 	DefaultGPUVolumeInitialSizeGB = 100
+	machineInventoryRegionWorkers = 8
 )
 
 type MachineDeployment interface {
@@ -380,31 +383,39 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 	defer span.End()
 
 	listCtx := requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID))
-	var machines []*fly.Machine
-	var releaseCmdMachine *fly.Machine
-	var nMachines int
-	filtersApplied := map[string]struct{}{}
-	for attempt := range 2 {
-		var err error
-		machines, releaseCmdMachine, err = md.flapsClient.ListFlyAppsMachines(listCtx, md.app.Name)
-		if err != nil {
-			tracing.RecordError(ctx, span, err, "failed to list machines")
-			return err
-		}
-		nMachines = len(machines)
-		machines = slices.DeleteFunc(machines, func(m *fly.Machine) bool {
-			return md.machineFilteredFromDeployment(m, filtersApplied)
-		})
-		if err = md.checkMachineMinimums(machines); err == nil {
-			break
-		}
-		if attempt == 1 {
-			tracing.RecordError(ctx, span, err, "insufficient machines for deployment")
-			return err
-		}
-		fmt.Fprintf(md.io.ErrOut, "%v; refreshing the Machine list\n", err)
+	machines, releaseCmdMachine, err := md.flapsClient.ListFlyAppsMachines(listCtx, md.app.Name)
+	if err != nil {
+		tracing.RecordError(ctx, span, err, "failed to list machines")
+
+		return err
 	}
 
+	missingGroups := md.missingProcessGroups(machines)
+	if md.strategy == "bluegreen" && len(missingGroups) > 0 && (md.app.Deployed() || md.app.MachineCount > 0 || len(machines) > 0) {
+		terminal.Debugf("Machine list omitted configured process groups %s; refreshing before deploy\n", strings.Join(missingGroups, ", "))
+
+		var refreshedReleaseCmdMachine *fly.Machine
+		machines, refreshedReleaseCmdMachine, err = md.flapsClient.ListFlyAppsMachines(listCtx, md.app.Name)
+		if err != nil {
+			tracing.RecordError(ctx, span, err, "failed to list machines")
+
+			return err
+		}
+		if refreshedReleaseCmdMachine != nil {
+			releaseCmdMachine = refreshedReleaseCmdMachine
+		}
+
+		missingGroups = md.missingProcessGroups(machines)
+		if len(missingGroups) > 0 {
+			if err := md.verifyMissingProcessGroups(listCtx, missingGroups); err != nil {
+				tracing.RecordError(ctx, span, err, "failed to verify machine inventory")
+
+				return err
+			}
+		}
+	}
+
+	nMachines := len(machines)
 	var activeMachines []*fly.Machine
 	activeMachinesLoaded := false
 	loadActiveMachines := func() error {
@@ -430,6 +441,11 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 			return err
 		}
 	}
+
+	filtersApplied := map[string]struct{}{}
+	machines = slices.DeleteFunc(machines, func(m *fly.Machine) bool {
+		return md.machineFilteredFromDeployment(m, filtersApplied)
+	})
 
 	if md.strategy == "bluegreen" && len(machines) == 0 {
 		if err := loadActiveMachines(); err != nil {
@@ -481,29 +497,60 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 	return nil
 }
 
-func (md *machineDeployment) checkMachineMinimums(machines []*fly.Machine) error {
-	if md.appConfig.Deploy == nil || len(md.appConfig.Deploy.MinMachines) == 0 {
-		return nil
-	}
-	type target struct{ group, region string }
-	counts := make(map[target]int)
-	seen := make(map[string]bool)
+func (md *machineDeployment) missingProcessGroups(machines []*fly.Machine) []string {
+	present := make(map[string]bool)
 	for _, m := range machines {
-		if !seen[m.ID] {
-			counts[target{md.machineProcessGroup(m), m.Region}]++
-			seen[m.ID] = true
-		}
+		present[md.machineProcessGroup(m)] = true
 	}
-	for _, group := range slices.Sorted(maps.Keys(md.appConfig.Deploy.MinMachines)) {
-		regions := md.appConfig.Deploy.MinMachines[group]
-		for _, region := range slices.Sorted(maps.Keys(regions)) {
-			if count := counts[target{group, region}]; count < regions[region] {
-				return fmt.Errorf("deploy.min_machines requires at least %d Machines in process group %q in %s, but this deploy selected %d", regions[region], group, region, count)
-			}
+
+	missing := make([]string, 0)
+	for _, group := range md.ProcessNames() {
+		if !present[group] {
+			missing = append(missing, group)
 		}
 	}
 
-	return nil
+	return missing
+}
+
+func (md *machineDeployment) verifyMissingProcessGroups(ctx context.Context, missingGroups []string) error {
+	regionData, err := md.flapsClient.GetRegions(ctx)
+	if err != nil {
+		return fmt.Errorf("could not verify whether the Machine inventory is complete: %w", err)
+	}
+	if regionData == nil {
+		return errors.New("could not verify whether the Machine inventory is complete: Fly returned no regions")
+	}
+	group, scanCtx := errgroup.WithContext(ctx)
+	group.SetLimit(machineInventoryRegionWorkers)
+	seenRegions := make(map[string]bool)
+	for _, region := range regionData.Regions {
+		region := region.Code
+		if region == "" || seenRegions[region] {
+			continue
+		}
+		seenRegions[region] = true
+		group.Go(func() error {
+			machines, err := md.flapsClient.List(scanCtx, md.app.Name, url.Values{"region": {region}}.Encode())
+			if err != nil {
+				return fmt.Errorf("could not verify whether the Machine inventory is complete in %s: %w", region, err)
+			}
+			for _, m := range machines {
+				if m.IsActive() && m.IsFlyAppsPlatform() && !m.IsFlyAppsReleaseCommand() && !m.IsFlyAppsConsole() &&
+					slices.Contains(missingGroups, md.machineProcessGroup(m)) &&
+					!md.machineFilteredFromDeployment(m, map[string]struct{}{}) {
+					return fmt.Errorf("Machine inventory is incomplete: process group %q was missing from the global list but exists in %s; retry the deploy", md.machineProcessGroup(m), region)
+				}
+			}
+
+			return nil
+		})
+	}
+	if len(seenRegions) == 0 {
+		return errors.New("could not verify whether the Machine inventory is complete: Fly returned no regions")
+	}
+
+	return group.Wait()
 }
 
 func (md *machineDeployment) machineFilteredFromDeployment(m *fly.Machine, filtersApplied map[string]struct{}) bool {

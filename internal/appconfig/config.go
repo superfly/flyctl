@@ -126,9 +126,6 @@ type Deploy struct {
 	ReleaseCommandTimeout *fly.Duration `toml:"release_command_timeout,omitempty" json:"release_command_timeout,omitempty"`
 	ReleaseCommandCompute *Compute      `toml:"release_command_vm,omitempty" json:"release_command_vm,omitempty"`
 	SeedCommand           string        `toml:"seed_command,omitempty" json:"seed_command,omitempty"`
-
-	// MinMachines is the minimum existing deploy targets per process group and region.
-	MinMachines map[string]map[string]int `toml:"min_machines,omitempty" json:"min_machines,omitempty"`
 }
 
 type File struct {

@@ -474,7 +474,6 @@ func TestLoadTOMLAppConfigReferenceFormat(t *testing.T) {
 		},
 
 		Deploy: &Deploy{
-			MinMachines:           map[string]map[string]int{"web": {"sea": 2}},
 			Strategy:              "rolling-eyes",
 			MaxUnavailable:        new(0.2),
 			ReleaseCommand:        "release command",

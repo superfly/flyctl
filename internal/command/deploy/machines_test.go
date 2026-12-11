@@ -3,8 +3,9 @@ package deploy
 import (
 	"context"
 	"errors"
+	"net/url"
 	"path/filepath"
-	"slices"
+	"sync"
 	"testing"
 
 	"github.com/spf13/pflag"
@@ -918,7 +919,7 @@ func TestProvisionIpsOnFirstDeployPrivateNetwork(t *testing.T) {
 	}
 }
 
-func TestSetMachinesForDeploymentMinimums(t *testing.T) {
+func TestSetMachinesForDeploymentVerifiesMissingProcessGroups(t *testing.T) {
 	machineIn := func(id, group, region string) *fly.Machine {
 		m := testFlyLaunchMachine(id)
 		m.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = group
@@ -929,47 +930,141 @@ func TestSetMachinesForDeploymentMinimums(t *testing.T) {
 	replica := machineIn("replica", "replica", "ord")
 	partial := []*fly.Machine{replica}
 	full := []*fly.Machine{replica, worker}
-	wrongRegion := []*fly.Machine{replica, machineIn("worker", "worker", "ord")}
 	for _, tc := range []struct {
-		name        string
-		reads       [][]*fly.Machine
-		minimum     int
-		onlyRegions map[string]bool
-		wantError   bool
+		name             string
+		strategy         string
+		status           string
+		reads            [][]*fly.Machine
+		releaseReads     []*fly.Machine
+		regions          []fly.Region
+		regionalMachines map[string][]*fly.Machine
+		regionsErr       error
+		regionalErr      map[string]error
+		onlyRegions      map[string]bool
+		wantError        string
+		wantRelease      bool
+		wantWorker       bool
+		wantRegional     bool
 	}{
-		{name: "complete", reads: [][]*fly.Machine{full}, minimum: 1},
-		{name: "refresh recovers", reads: [][]*fly.Machine{partial, full}, minimum: 1},
-		{name: "region still missing", reads: [][]*fly.Machine{partial, partial}, minimum: 1, wantError: true},
-		{name: "right total wrong region", reads: [][]*fly.Machine{wrongRegion, wrongRegion}, minimum: 1, wantError: true},
-		{name: "duplicate IDs", reads: [][]*fly.Machine{{worker, worker}, {worker, worker}}, minimum: 2, wantError: true},
-		{name: "filtered deploy targets", reads: [][]*fly.Machine{full, full}, minimum: 1, onlyRegions: map[string]bool{"ord": true}, wantError: true},
-		{name: "no minimum configured", reads: [][]*fly.Machine{partial}},
+		{name: "complete global inventory", strategy: "bluegreen", status: "deployed", reads: [][]*fly.Machine{full}},
+		{name: "global refresh recovers", strategy: "bluegreen", status: "deployed", reads: [][]*fly.Machine{partial, full}},
+		{
+			name:             "regional read finds omitted group",
+			strategy:         "bluegreen",
+			status:           "deployed",
+			reads:            [][]*fly.Machine{partial, partial},
+			regions:          []fly.Region{{Code: "iad"}, {Code: "ord"}},
+			regionalMachines: map[string][]*fly.Machine{"iad": {worker}},
+			wantError:        "Machine inventory is incomplete",
+			wantRegional:     true,
+		},
+		{
+			name:         "genuinely empty group",
+			strategy:     "bluegreen",
+			status:       "deployed",
+			reads:        [][]*fly.Machine{partial, partial},
+			regions:      []fly.Region{{Code: "iad"}, {Code: "ord"}},
+			wantWorker:   true,
+			wantRegional: true,
+		},
+		{
+			name:         "refresh preserves release command machine",
+			strategy:     "bluegreen",
+			status:       "deployed",
+			reads:        [][]*fly.Machine{partial, partial},
+			releaseReads: []*fly.Machine{testFlyLaunchMachine("release"), nil},
+			regions:      []fly.Region{{Code: "iad"}},
+			wantRelease:  true,
+			wantWorker:   true,
+			wantRegional: true,
+		},
+		{
+			name:             "deploy filters exclude omitted group machines",
+			strategy:         "bluegreen",
+			status:           "deployed",
+			reads:            [][]*fly.Machine{partial, partial},
+			regions:          []fly.Region{{Code: "iad"}, {Code: "ord"}},
+			regionalMachines: map[string][]*fly.Machine{"iad": {worker}},
+			onlyRegions:      map[string]bool{"ord": true},
+			wantWorker:       true,
+			wantRegional:     true,
+		},
+		{
+			name:         "regional error fails closed",
+			strategy:     "bluegreen",
+			status:       "deployed",
+			reads:        [][]*fly.Machine{partial, partial},
+			regions:      []fly.Region{{Code: "iad"}},
+			regionalErr:  map[string]error{"iad": errors.New("unavailable")},
+			wantError:    "could not verify whether the Machine inventory is complete in iad",
+			wantRegional: true,
+		},
+		{
+			name:       "regions error fails closed",
+			strategy:   "bluegreen",
+			status:     "deployed",
+			reads:      [][]*fly.Machine{partial, partial},
+			regionsErr: errors.New("unavailable"),
+			wantError:  "could not verify whether the Machine inventory is complete",
+		},
+		{
+			name:      "no usable regions fails closed",
+			strategy:  "bluegreen",
+			status:    "deployed",
+			reads:     [][]*fly.Machine{partial, partial},
+			regions:   []fly.Region{{Code: ""}},
+			wantError: "Fly returned no regions",
+		},
+		{name: "first deployment", strategy: "bluegreen", reads: [][]*fly.Machine{nil}, wantWorker: true},
+		{name: "rolling deploy remains unchanged", strategy: "rolling", status: "deployed", reads: [][]*fly.Machine{partial}, wantWorker: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			md := testMachineDeploymentForSetMachines(t, "bluegreen", nil, nil)
+			md := testMachineDeploymentForSetMachines(t, tc.strategy, nil, nil)
+			md.app.Status = tc.status
+			md.appConfig.Processes = map[string]string{"replica": "replica", "worker": "worker"}
 			md.onlyRegions = tc.onlyRegions
-			md.appConfig.Processes = map[string]string{"replica": "replica", "worker": "worker", "new": "new"}
-			if tc.minimum > 0 {
-				md.appConfig.Deploy = &appconfig.Deploy{MinMachines: map[string]map[string]int{"worker": {"iad": tc.minimum}}}
-			}
 			reads := 0
 			md.flapsClient.(*mock.FlapsClient).ListFlyAppsMachinesFunc = func(context.Context, string) ([]*fly.Machine, *fly.Machine, error) {
 				require.Less(t, reads, len(tc.reads))
-				rows := slices.Clone(tc.reads[reads])
+				read := reads
 				reads++
-				return rows, nil, nil
+				var releaseMachine *fly.Machine
+				if read < len(tc.releaseReads) {
+					releaseMachine = tc.releaseReads[read]
+				}
+
+				return tc.reads[read], releaseMachine, nil
+			}
+			regionalReads := make(map[string]int)
+			var regionalReadsMu sync.Mutex
+			md.flapsClient.(*mock.FlapsClient).GetRegionsFunc = func(context.Context) (*flaps.RegionData, error) {
+				return &flaps.RegionData{Regions: tc.regions}, tc.regionsErr
+			}
+			md.flapsClient.(*mock.FlapsClient).ListFunc = func(_ context.Context, _ string, filters string) ([]*fly.Machine, error) {
+				values, parseErr := url.ParseQuery(filters)
+				require.NoError(t, parseErr)
+				region := values.Get("region")
+				regionalReadsMu.Lock()
+				regionalReads[region]++
+				regionalReadsMu.Unlock()
+
+				return tc.regionalMachines[region], tc.regionalErr[region]
 			}
 			err := md.setMachinesForDeployment(t.Context())
 			require.Equal(t, len(tc.reads), reads)
-			if tc.wantError {
-				require.ErrorContains(t, err, "deploy.min_machines")
+			regionalReadsMu.Lock()
+			gotRegional := len(regionalReads) > 0
+			regionalReadsMu.Unlock()
+			require.Equal(t, tc.wantRegional, gotRegional)
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
 				require.Nil(t, md.machineSet)
 				return
 			}
 			require.NoError(t, err)
+			require.Equal(t, tc.wantRelease, !md.releaseCommandMachine.IsEmpty())
 			changes := md.resolveProcessGroupChanges()
-			require.True(t, changes.groupsNeedingMachines["new"])
-			require.Equal(t, tc.minimum == 0, changes.groupsNeedingMachines["worker"])
+			require.Equal(t, tc.wantWorker, changes.groupsNeedingMachines["worker"])
 		})
 	}
 }

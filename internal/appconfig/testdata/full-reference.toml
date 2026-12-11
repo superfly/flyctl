@@ -39,9 +39,6 @@ host_dedication_id = "06031957"
   release_command_vm.memory = "8g"
   strategy = "rolling-eyes"
   max_unavailable = 0.2
-  # For established fleets. The selected deploy targets must include this many
-  # existing Machines, including when the deploy is filtered by group or region.
-  min_machines.web.sea = 2
 
 [env]
   FOO = "BAR"

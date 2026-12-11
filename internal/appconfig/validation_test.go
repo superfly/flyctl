@@ -183,18 +183,3 @@ func TestCacheDiskValidation(t *testing.T) {
 	_, err = cfg.ToMachineConfig("app", nil)
 	require.NoError(t, err)
 }
-
-func TestValidateDeployMachineMinimums(t *testing.T) {
-	for _, minimums := range []map[string]map[string]int{
-		{"": {"iad": 1}},
-		{"web": {}},
-		{"web": {"": 1}},
-		{"web": {"iad": 0}},
-		{"web": {"iad": -1}},
-	} {
-		cfg := &Config{Deploy: &Deploy{MinMachines: minimums}}
-		info, err := cfg.validateDeploySection()
-		require.ErrorIs(t, err, ErrInvalidApplicationConfig)
-		require.Contains(t, info, "deploy.min_machines")
-	}
-}

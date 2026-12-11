@@ -102,17 +102,6 @@ func (c *Config) validateDeploySection() (extraInfo string, err error) {
 		return
 	}
 
-	for group, regions := range c.Deploy.MinMachines {
-		if strings.TrimSpace(group) == "" || len(regions) == 0 {
-			return "deploy.min_machines requires a process group and at least one region\n", ErrInvalidApplicationConfig
-		}
-		for region, minimum := range regions {
-			if strings.TrimSpace(region) == "" || minimum < 1 {
-				return fmt.Sprintf("deploy.min_machines for %q requires a region and a positive count\n", group), ErrInvalidApplicationConfig
-			}
-		}
-	}
-
 	if _, vErr := shlex.Split(c.Deploy.ReleaseCommand); vErr != nil {
 		extraInfo += fmt.Sprintf("Can't shell split release command: '%s'\n", c.Deploy.ReleaseCommand)
 		err = ErrInvalidApplicationConfig
