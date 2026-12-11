@@ -57,7 +57,8 @@ For pricing, see https://docs.fly.io/about/pricing`
 	return cmd
 }
 
-func runScaleCount(ctx context.Context) error {
+func runScaleCount(ctx context.Context) (err error) {
+	defer func() { recordScaleFailure(ctx, err) }()
 	appName := appconfig.NameFromContext(ctx)
 
 	args := flag.Args(ctx)
@@ -70,7 +71,7 @@ func runScaleCount(ctx context.Context) error {
 
 	groups, err := parseGroupCounts(args, groupName)
 	if err != nil {
-		return tracing.WithWorkflowErrorCode(err, tracing.WorkflowErrorScaleInputInvalid)
+		return withScaleFailure(err, scaleInputInvalid, scaleFailureCounts{})
 	}
 
 	requested := slices.Sorted(maps.Keys(groups))
@@ -85,13 +86,13 @@ func runScaleCount(ctx context.Context) error {
 		return !slices.Contains(processNames, x)
 	})
 	if len(unknownNames) > 0 {
-		return fmt.Errorf(
+		return withScaleFailure(fmt.Errorf(
 			"Attempting to scale unknown process groups %v but valid names are %v.\n"+
 				" Use `fly scale count COUNT --process-group=NAME` \n"+
 				" or multi group syntax `fly scale count NAME1=COUNT1 NAME2=COUNT2 ...`",
 			unknownNames,
 			processNames,
-		)
+		), scaleUnknownGroup, scaleFailureCounts{requestedGroups: new(len(requested)), validGroups: new(len(processNames)), unknownGroups: new(len(unknownNames))})
 	}
 
 	maxPerRegion := flag.GetInt(ctx, "max-per-region")

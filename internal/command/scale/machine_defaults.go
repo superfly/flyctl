@@ -90,7 +90,7 @@ func newDefaults(appConfig *appconfig.Config, latest fly.Release, machines []*fl
 func (d *defaultValues) ToMachineConfig(groupName string) (*fly.MachineConfig, error) {
 	mc, err := d.appConfig.ToMachineConfig(groupName, nil)
 	if err != nil {
-		return nil, err
+		return nil, withScaleFailure(err, scaleMachineConfigInvalid, scaleFailureCounts{})
 	}
 	// Respect Guest if set by fly.toml
 	if mc.Guest == nil {
