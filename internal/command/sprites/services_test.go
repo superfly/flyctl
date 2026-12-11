@@ -1,16 +1,21 @@
 package sprites
 
 import (
+	"context"
 	"net/http"
 	"strings"
 	"testing"
 
+	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
+// servicesReply is the services list as the API's 2026-12-01 version
+// answers it. The default http service has an endpoint and no process.
 const servicesReply = `{"data":{
-	"web":{"description":"the app","desired_state":"running","restart":"always","endpoint":{"port":8080,"protocol":"http"},"process":{"argv":["bin/server","--port","8080"]}},
+	"http":{"endpoint":{"port":8080,"protocol":"http"},"public_url":"https://http--dev--default--acme.sprites.app","exposure":"authenticated"},
+	"web":{"description":"the app","desired_state":"running","restart":"always","endpoint":{"port":3000,"protocol":"http"},"process":{"argv":["bin/server","--port","3000"]},"public_url":"https://web--dev--default--acme.sprites.app"},
 	"db":{"desired_state":"stopped","restart":"on-failure","endpoint":null,"process":{"shell":"postgres -D /data"}}
 }}`
 
@@ -24,12 +29,67 @@ func TestServicesList(t *testing.T) {
 	require.NoError(t, runServicesList(e.ctx, testSession(api)))
 
 	assert.Equal(t, "GET /v1/sprites/dev/services", api.requests[1])
+	assert.Equal(t, sprites2APIVersion, api.versions[1], "the list asks for the Sprites 2 shape")
 
 	out := e.out.String()
 	assert.Contains(t, out, "8080/http")
-	assert.Contains(t, out, "bin/server --port 8080")
+	assert.Contains(t, out, "https://http--dev--default--acme.sprites.app", "an endpoint-only service is listed with its URL")
+	assert.Contains(t, out, "https://web--dev--default--acme.sprites.app")
+	assert.Contains(t, out, "bin/server --port 3000")
 	assert.Contains(t, out, "postgres -D /data")
 	assert.Less(t, strings.Index(out, "postgres"), strings.Index(out, "bin/server"), "services are sorted by name")
+}
+
+// TestServicesSendAPIVersion checks that every services command, and logs
+// with --service, asks for the Sprites 2 shapes once the sprite is known to
+// be on Sprites 2, and that looking up its backend does not.
+func TestServicesSendAPIVersion(t *testing.T) {
+	cases := []struct {
+		name  string
+		cmd   *cobra.Command
+		args  []string
+		run   func(context.Context, *session) error
+		reply string
+	}{
+		{"list", newServicesList(), []string{"dev"}, runServicesList, servicesReply},
+		{"status", newServicesStatus(), []string{"dev", "web"}, runServicesStatus, `{"data":{}}`},
+		{"start", newServiceControl("start", "Start a service", "Started"), []string{"dev", "web"},
+			func(ctx context.Context, s *session) error { return runServiceControl(ctx, s, "start", "Started") },
+			`{"type":"service","name":"web","action":"start","result":{"ok":true}}`},
+		{"register", newServicesRegister(), []string{"dev", "worker", "--cmd", "bin/worker"}, runServicesRegister,
+			`{"type":"sprite","services":{"worker":{}}}`},
+		{"unregister", newServicesUnregister(), []string{"dev", "worker", "--yes"}, runServicesUnregister,
+			`{"type":"sprite","services":{}}`},
+		{"logs", newServicesLogs(), []string{"dev", "web", "--no-tail"}, runServicesLogs,
+			`{"type":"logs_status","status":"complete"}`},
+		{"sprite logs", newLogs(), []string{"dev", "--service", "web", "--no-tail"}, runLogs, ""},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			api := newFakeAPI(t, withBackend("sprites_2", func(w http.ResponseWriter, r *http.Request) {
+				switch {
+				case r.URL.Path == "/v1/sprites/dev/services":
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(servicesReply))
+				case tc.reply == "":
+					ndjsonReply(w, `{"type":"logs_status","status":"complete"}`)
+				default:
+					ndjsonReply(w, tc.reply)
+				}
+			}))
+
+			e := newEnv(t, tc.cmd, tc.args...)
+			require.NoError(t, tc.run(e.ctx, testSession(api)))
+
+			require.Greater(t, len(api.requests), 1)
+			assert.Equal(t, "GET /v1/sprites/dev", api.requests[0])
+			assert.Empty(t, api.versions[0], "the backend lookup is unversioned")
+			for i := 1; i < len(api.requests); i++ {
+				assert.Equal(t, sprites2APIVersion, api.versions[i], api.requests[i])
+			}
+		})
+	}
 }
 
 func TestServicesListJSON(t *testing.T) {
@@ -155,4 +215,7 @@ func TestServicesRefuseSprites1(t *testing.T) {
 
 	e = newEnv(t, newServicesLogs(), "dev", "web")
 	require.ErrorContains(t, runServicesLogs(e.ctx, testSession(api)), "which runs on Sprites 1")
+
+	// A Sprites 1 sprite only gets the backend lookups, which are unversioned.
+	assert.Equal(t, []string{"", "", "", ""}, api.versions)
 }

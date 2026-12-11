@@ -179,6 +179,8 @@ func runServicesRegister(ctx context.Context, s *session) error {
 		return err
 	}
 
+	ctx = withSprites2API(ctx)
+
 	path := spritePath(name, "services/"+url.PathEscape(service))
 
 	resp, err := s.apiStream(ctx, http.MethodPut, path, body)
@@ -430,6 +432,8 @@ func runServicesUnregister(ctx context.Context, s *session) error {
 	if err := s.requireSprites2(ctx, name, "services"); err != nil {
 		return err
 	}
+
+	ctx = withSprites2API(ctx)
 
 	if !flag.GetYes(ctx) {
 		msg := fmt.Sprintf("Unregister service %s from sprite %s?", service, name)

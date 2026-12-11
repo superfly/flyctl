@@ -65,8 +65,9 @@ func newServicesList() *cobra.Command {
 		short = "List a sprite's services"
 
 		long = `List the services defined for a sprite, with the port and protocol each
-listens on, the command it runs, whether it should be running, and its restart
-policy. Use 'fly sprites services status' for whether one is running now.
+listens on, the public URL of each HTTP service, the command it runs, whether it
+should be running, and its restart policy. Use 'fly sprites services status' for
+whether one is running now.
 `
 	)
 
@@ -142,6 +143,8 @@ func runServicesList(ctx context.Context, s *session) error {
 		return err
 	}
 
+	ctx = withSprites2API(ctx)
+
 	var reply struct {
 		Data map[string]json.RawMessage `json:"data"`
 	}
@@ -180,10 +183,10 @@ func runServicesList(ctx context.Context, s *session) error {
 			return fmt.Errorf("failed to read service %s: %w", n, err)
 		}
 
-		rows = append(rows, []string{n, svc.endpoint(), svc.command(), svc.desiredState(), svc.Restart})
+		rows = append(rows, []string{n, svc.endpoint(), svc.PublicURL, svc.command(), svc.desiredState(), svc.Restart})
 	}
 
-	return render.Table(ios.Out, "", rows, "Name", "Endpoint", "Command", "Desired", "Restart")
+	return render.Table(ios.Out, "", rows, "Name", "Endpoint", "Public URL", "Command", "Desired", "Restart")
 }
 
 func newServicesStatus() *cobra.Command {
@@ -220,6 +223,8 @@ func runServicesStatus(ctx context.Context, s *session) error {
 	if err := s.requireSprites2(ctx, name, "services"); err != nil {
 		return err
 	}
+
+	ctx = withSprites2API(ctx)
 
 	var reply struct {
 		Data json.RawMessage `json:"data"`
@@ -319,6 +324,8 @@ func runServiceControl(ctx context.Context, s *session, action, done string) err
 		return err
 	}
 
+	ctx = withSprites2API(ctx)
+
 	resp, err := s.apiStream(ctx, http.MethodPost, spritePath(name, "services/"+url.PathEscape(service)+"/"+action), nil)
 	if err != nil {
 		return fmt.Errorf("failed to %s service %s: %w", action, service, err)
@@ -399,6 +406,8 @@ func runServicesLogs(ctx context.Context, s *session) error {
 	if err := s.requireSprites2(ctx, name, "services"); err != nil {
 		return err
 	}
+
+	ctx = withSprites2API(ctx)
 
 	return streamLogs(ctx, s, spritePath(name, "services/"+url.PathEscape(service)+"/logs"), url.Values{})
 }
