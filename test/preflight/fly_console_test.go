@@ -4,6 +4,7 @@
 package preflight
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -65,17 +66,25 @@ CMD ["/bin/sleep", "inf"]
 		require.NoError(t, err)
 
 		result := f.Fly("console -a %s --dockerfile %s", appName, dockerfile)
+		f.Logf("Console stderr: %s", result.StdErrString())
 		assert.Contains(t, result.StdOutString(), targetOutput, "console_command is still used")
 
 		// Because of the dockerfile, the image here is Alpine.
 		result = f.Fly("console -a %s --dockerfile %s --command 'cat /etc/os-release'", appName, dockerfile)
+		f.Logf("Console stderr: %s", result.StdErrString())
 		assert.Contains(t, result.StdOutString(), "ID=alpine")
 	})
 
 	// All the tests above make ephemeral machines. They should be gone eventually.
 	f.WaitForMachines(appName, func(t assert.TestingT, machines []*fly.Machine) {
-		if assert.Len(t, machines, 1, "ephemeral console Machines should be gone") {
-			assert.Equal(t, appMachineID, machines[0].ID)
+		if len(machines) != 1 {
+			listed := make([]string, 0, len(machines))
+			for _, machine := range machines {
+				listed = append(listed, fmt.Sprintf("%s (%s)", machine.ID, machine.State))
+			}
+			assert.Fail(t, "ephemeral console Machines should be gone", "listed %v, expected only %s", listed, appMachineID)
+			return
 		}
+		assert.Equal(t, appMachineID, machines[0].ID)
 	})
 }
