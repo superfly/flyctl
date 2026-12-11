@@ -245,7 +245,6 @@ func configureRails(sourceDir string, config *ScannerConfig) (*SourceInfo, error
 	// if the app does not use Rails encrypted credentials.  Rails v6 added
 	// support for multi-environment credentials.  Use the Rails searching
 	// sequence for production credentials to determine the RAILS_MASTER_KEY.
-	binrails := filepath.Join("bin", "rails")
 	masterKey, err := os.ReadFile("config/credentials/production.key")
 	if err != nil {
 		masterKey, err = os.ReadFile("config/master.key")
@@ -260,20 +259,6 @@ func configureRails(sourceDir string, config *ScannerConfig) (*SourceInfo, error
 			},
 		}
 	} else {
-		if _, err = os.Stat(binrails); errors.Is(err, os.ErrNotExist) {
-			// find absolute path to rake executable
-			binrails, err = exec.LookPath("rake")
-			if err != nil {
-				if errors.Is(err, exec.ErrDot) {
-					binrails, err = filepath.Abs(binrails)
-				}
-
-				if err != nil {
-					return nil, errors.Wrap(err, "failure finding rake executable")
-				}
-			}
-		}
-
 		// support Rails 4 through 5.1 applications, ones that started out
 		// there and never were fully upgraded, and ones that intentionally
 		// avoid using Rails encrypted credentials.
