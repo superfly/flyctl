@@ -336,6 +336,7 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 		{"destroy response lost", "started", "destroy", []string{"launch", "wait", "destroy", "destroy", "start", "uncordon"}},
 		{"parent canceled after delete", "started", "parent-cancel", []string{"launch", "wait", "destroy", "start", "uncordon"}},
 		{"restore schedule", "stopped", "schedule", []string{"launch", "wait", "destroy", "restore", "wait", "uncordon"}},
+		{"restore schedule and start", "started", "schedule", []string{"launch", "wait", "destroy", "restore", "wait", "start", "uncordon"}},
 		{"activation retry", "started", "uncordon", []string{"launch", "wait", "destroy", "start", "uncordon", "uncordon"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

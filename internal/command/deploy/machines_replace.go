@@ -180,7 +180,7 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 		stage.ready = true
 	}
 
-	if !input.SkipLaunch && input.Config.Schedule == "" && !stage.started {
+	if !input.SkipLaunch && !stage.started {
 		err := retryReplacementCutover(cutoverCtx, replacementStartRetryable, func() error {
 			_, err := md.flapsClient.Start(cutoverCtx, md.app.Name, replacement.ID, replacement.LeaseNonce)
 
