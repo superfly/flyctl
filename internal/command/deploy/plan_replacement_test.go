@@ -416,8 +416,10 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 					require.Equal(t, "replacement", id)
 					if tc.fault == "stage-cancel" {
 						cancelParent()
+
 						return context.Canceled
 					}
+
 					return nil
 				},
 				DestroyFunc: func(_ context.Context, _ string, input fly.RemoveMachineInput, nonce string) error {
