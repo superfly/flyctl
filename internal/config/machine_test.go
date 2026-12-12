@@ -25,11 +25,13 @@ func TestMachineJSONFileSources(t *testing.T) {
 	require.Equal(t, new("YWJj"), m.Files[0].RawValue)
 	require.Equal(t, "YWJj", *m.Files[1].RawValue)
 	require.Equal(t, "EXAMPLE", *m.Files[2].SecretName)
-	require.Error(t, ParseProjectConfig(&m, dir, path))
+	require.NoError(t, ParseProjectConfig(&m, dir, path))
+	require.Error(t, ParseProjectConfig(&m, t.TempDir(), path))
 }
 
 func TestMachineJSONFileUpdates(t *testing.T) {
 	dir := t.TempDir()
+	t.Chdir(dir)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "replacement"), []byte("new"), 0o600))
 	var m fly.MachineConfig
 	require.NoError(t, ParseConfig(&m, `{
@@ -44,7 +46,7 @@ func TestMachineJSONFileUpdates(t *testing.T) {
 	require.Equal(t, &fly.File{GuestPath: "/plain", RawValue: new("b2xk"), Mode: 420}, m.Files[1])
 	require.Equal(t, &fly.File{GuestPath: "/plain", SecretName: new("WEB"), Mode: 420}, m.Containers[0].Files[0])
 
-	require.NoError(t, ParseProjectConfig(&m, dir, `{
+	require.NoError(t, ParseConfig(&m, `{
 		"files":[{"guest_path":"/secret","local_path":"replacement"},{"guest_path":"/plain","secret_name":"NEW"}],
 		"containers":[{"name":"web","files":[{"guest_path":"/plain","local_path":"replacement","raw_value":null}]}]
 	}`))

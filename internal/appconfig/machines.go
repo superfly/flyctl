@@ -261,9 +261,11 @@ func (c *Config) updateMachineConfig(src *fly.MachineConfig) (*fly.MachineConfig
 	}
 
 	// Parse container configuration (machine config or compose file) directly into mConfig
-	composePath, err := c.projectComposePath()
-	if err != nil {
-		return nil, err
+	// Compose selection is relative to the deploy working directory, even
+	// with --config. Bind mounts are relative to the selected Compose file.
+	composePath := ""
+	if c.Build != nil && c.Build.Compose != nil {
+		composePath = c.DetectComposeFile()
 	}
 	if err := containerconfig.ParseContainerConfig(mConfig, composePath, appMachineConfig, c.Container, c.fileOverrides); err != nil {
 		return nil, err

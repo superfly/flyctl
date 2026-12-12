@@ -309,22 +309,31 @@ volumes:
 	}
 }
 
-func TestComposeRejectsUnsafeFileMounts(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "compose.yml")
+func TestComposeSkipsUnreadableMounts(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "project")
+	require.NoError(t, os.Mkdir(dir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(parent, "shared.conf"), []byte("outside"), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "large"), make([]byte, 1<<20+1), 0o600))
-	for _, name := range []string{"../shared.conf", "./large", "./link"} {
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "settings"), []byte("ok"), 0o600))
+	for _, name := range []string{"../shared.conf", "./large", "./link", "./dirlink"} {
 		t.Run(name, func(t *testing.T) {
-			if name == "./link" {
-				if err := os.Symlink("compose.yml", filepath.Join(dir, "link")); err != nil {
+			if name == "./link" || name == "./dirlink" {
+				target := "../shared.conf"
+				if name == "./dirlink" {
+					target = "."
+				}
+				if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
 					t.Skipf("symlinks unavailable: %v", err)
 				}
 			}
-			data := "services:\n  web:\n    image: example\n    volumes: ['" + name + ":/config']\n"
+			path := filepath.Join(dir, "compose.yml")
+			data := "services:\n  web:\n    image: example\n    volumes: ['" + name + ":/skip', './settings:/config']\n"
 			require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
 			var m fly.MachineConfig
-			require.ErrorContains(t, ParseComposeFileWithPath(&m, path), "project file")
-			require.Empty(t, m.Containers)
+			require.NoError(t, ParseComposeFileWithPath(&m, path))
+			require.Len(t, m.Containers, 1)
+			require.Equal(t, []*fly.File{{GuestPath: "/config", RawValue: new("b2s=")}}, m.Containers[0].Files)
 		})
 	}
 }
@@ -695,5 +704,23 @@ services:
 	}
 	if !depNames["redis"] {
 		t.Error("Expected dependency on 'redis'")
+	}
+}
+
+func TestComposeAbsoluteProjectMount(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	require.NoError(t, os.Mkdir("api", 0o700))
+	require.NoError(t, os.WriteFile("settings", []byte("api"), 0o600))
+	require.NoError(t, os.WriteFile("api/settings", []byte("wrong"), 0o600))
+	other := filepath.Join(t.TempDir(), "outside")
+	require.NoError(t, os.WriteFile(other, []byte("ignored"), 0o600))
+	for _, mode := range []string{"", ":ro"} {
+		data := "services:\n  web:\n    image: example\n    volumes: ['" + filepath.Join(dir, "settings") + ":/config" + mode + "', '" + other + ":/ignored']\n"
+		require.NoError(t, os.WriteFile("api/compose.yaml", []byte(data), 0o600))
+		var m fly.MachineConfig
+		require.NoError(t, ParseContainerConfig(&m, "api/compose.yaml", "", "", nil))
+		require.Len(t, m.Containers, 1)
+		require.Equal(t, []*fly.File{{GuestPath: "/config", RawValue: new("YXBp")}}, m.Containers[0].Files)
 	}
 }

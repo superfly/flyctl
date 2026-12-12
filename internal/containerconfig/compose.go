@@ -2,9 +2,7 @@ package containerconfig
 
 import (
 	"encoding/base64"
-	"errors"
 	"fmt"
-	"io/fs"
 	"maps"
 	"path/filepath"
 	"strconv"
@@ -150,7 +148,12 @@ func parseDependsOn(dependsOn any) (ServiceDependencies, error) {
 // parseVolume parses a Docker Compose volume string
 // Format: [HOST:]CONTAINER[:ro|:rw]
 func parseVolume(volume string) (hostPath, containerPath string, readOnly bool) {
+	// A Windows drive letter belongs to the host path.
 	parts := strings.Split(volume, ":")
+	if len(parts) >= 3 && len(parts[0]) == 1 && parts[0] != "." && filepath.VolumeName(volume) != "" {
+		parts[1] = parts[0] + ":" + parts[1]
+		parts = parts[1:]
+	}
 
 	switch len(parts) {
 	case 1:
@@ -380,25 +383,18 @@ func composeToMachineConfig(mConfig *fly.MachineConfig, compose *ComposeFile, ro
 			if hostPath == "" {
 				continue
 			}
-			// Absolute mounts (e.g. the Docker socket) are never Machine files.
-			// Skip them without inspecting anything outside the project.
-			if strings.HasPrefix(hostPath, "/") || strings.HasPrefix(hostPath, `\`) || filepath.VolumeName(vol) != "" {
-				terminal.Warnf("Skipping absolute Compose mount %q", vol)
-
-				continue
-			}
-			// A bare volume name is not a bind mount, even if a file has that name.
+			// A bare volume name is not a bind mount.
 			if !strings.ContainsAny(hostPath, `/\`) && hostPath != "." && hostPath != ".." {
+				if _, declared := compose.Volumes[hostPath]; !declared {
+					terminal.Warnf("Skipping named volume %q. To include a local file, use ./%s.", hostPath, hostPath)
+				}
 				continue
 			}
 			content, err := projectfile.Read(root, base, hostPath)
-			if errors.Is(err, projectfile.ErrDirectory) || errors.Is(err, fs.ErrNotExist) {
-				terminal.Warnf("Skipping Compose mount %q: %v", vol, err)
+			if err != nil {
+				terminal.Warnf("Skipping Compose mount %q: %v. To include a file, use a readable path inside the project.", vol, err)
 
 				continue
-			}
-			if err != nil {
-				return fmt.Errorf("failed to read volume file %q: %w", hostPath, err)
 			}
 			files = append(files, &fly.File{
 				GuestPath: containerPath,

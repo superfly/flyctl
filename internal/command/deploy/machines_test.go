@@ -740,7 +740,7 @@ func TestMachineFilesReleaseRoundTrip(t *testing.T) {
 			return &uiex.Release{ID: "r1"}, nil
 		},
 	})
-	t.Run("scale from saved definition", func(t *testing.T) {
+	t.Run("auto detection stays optional in saved definition", func(t *testing.T) {
 		cfg := &appconfig.Config{AppName: app.Name, Build: &appconfig.Build{Compose: &appconfig.BuildCompose{}}}
 		cfg.SetConfigFilePath("api/fly.toml")
 		_, err := NewMachineDeployment(appconfig.WithConfig(ctx, cfg), MachineDeploymentArgs{App: app, DeploymentImage: "example"})
@@ -750,11 +750,29 @@ func TestMachineFilesReleaseRoundTrip(t *testing.T) {
 		m, err := reloaded.ToMachineConfig("app", nil)
 		require.NoError(t, err)
 		require.Len(t, m.Containers, 1)
-		require.Equal(t, "nested", m.Containers[0].Image)
+		require.Equal(t, "root", m.Containers[0].Image)
+		require.Empty(t, reloaded.Build.Compose.File)
+		require.NoError(t, reloaded.WriteToFile("api/fly.toml"))
+		for _, tc := range []struct{ dir, path, image string }{
+			{".", "api/fly.toml", "root"},
+			{"api", "fly.toml", "nested"},
+		} {
+			t.Run(tc.image, func(t *testing.T) {
+				t.Chdir(tc.dir)
+				saved, err := appconfig.LoadConfig(tc.path)
+				require.NoError(t, err)
+				m, err := saved.ToMachineConfig("app", nil)
+				require.NoError(t, err)
+				require.Len(t, m.Containers, 1)
+				require.Equal(t, tc.image, m.Containers[0].Image)
+			})
+		}
 		t.Chdir(t.TempDir())
+		err, details := reloaded.Validate(ctx)
+		require.NoError(t, err, details)
 		_, err = NewMachineDeployment(appconfig.WithConfig(ctx, reloaded), MachineDeploymentArgs{App: app, RestartOnly: true})
 		require.NoError(t, err)
-		require.Equal(t, "api/compose.yaml", reloaded.Build.Compose.File)
+		require.Empty(t, reloaded.Build.Compose.File)
 	})
 	t.Run("restart without the original override", func(t *testing.T) {
 		cfg := &appconfig.Config{AppName: app.Name, MachineConfig: `{"files":[{"guest_path":"/config","local_path":"../external"}]}`}

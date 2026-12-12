@@ -28,7 +28,7 @@ func TestManifestComposePath(t *testing.T) {
 	require.NoError(t, os.WriteFile("settings", []byte("root"), 0o600))
 	require.NoError(t, os.WriteFile("api/compose.yaml", compose, 0o600))
 	require.NoError(t, os.WriteFile("api/settings", []byte("api"), 0o600))
-	for _, file := range []string{"compose.yaml", ""} {
+	for _, file := range []string{"api/compose.yaml", "compose.yaml", ""} {
 		t.Run("file="+file, func(t *testing.T) {
 			path := filepath.Join(dir, "api", "fly.toml")
 			require.NoError(t, os.WriteFile(path, []byte("app='sample'\n[build.compose]\nfile='"+file+"'\n"), 0o600))
@@ -40,7 +40,11 @@ func TestManifestComposePath(t *testing.T) {
 			require.Equal(t, file, cfg.Build.Compose.File)
 			saved, err := manifestFromReader(&buf)
 			require.NoError(t, err)
-			require.Equal(t, "api/compose.yaml", saved.Config.Build.Compose.File)
+			require.Equal(t, file, saved.Config.Build.Compose.File)
+			want := "cm9vdA=="
+			if file == "api/compose.yaml" {
+				want = "YXBp"
+			}
 			for _, c := range []*appconfig.Config{cfg, saved.Config} {
 				md, err := stabMachineDeployment(c)
 				require.NoError(t, err)
@@ -48,7 +52,10 @@ func TestManifestComposePath(t *testing.T) {
 				require.NoError(t, err)
 				require.Len(t, input.Config.Containers, 1)
 				require.Len(t, input.Config.Containers[0].Files, 1)
-				require.Equal(t, "YXBp", *input.Config.Containers[0].Files[0].RawValue)
+				require.Equal(t, want, *input.Config.Containers[0].Files[0].RawValue)
+			}
+			if file != "api/compose.yaml" {
+				return
 			}
 			// A missing file on resume must not switch to the root Compose file.
 			require.NoError(t, os.Rename("api/compose.yaml", "api/moved.yaml"))

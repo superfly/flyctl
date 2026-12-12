@@ -99,7 +99,6 @@ type Config struct {
 
 	// Path to application configuration file, usually fly.toml.
 	configFilePath string
-	flattened      bool
 
 	// Set when it fails to unmarshal fly.toml into Config
 	v2UnmarshalError error
@@ -469,52 +468,6 @@ func (c *Config) DeployStrategy() string {
 	}
 
 	return c.Deploy.Strategy
-}
-
-// ForDeployment pins the Compose file relative to the working directory.
-// Manifests and release definitions do not retain the local fly.toml path.
-func (c *Config) ForDeployment() (*Config, error) {
-	if c == nil || c.Build == nil || c.Build.Compose == nil {
-		return c, nil
-	}
-	path, err := c.projectComposePath()
-	if err != nil {
-		return nil, err
-	}
-	cfg, build := *c, *c.Build
-	build.Compose = nil
-	if path != "" {
-		build.Compose = &BuildCompose{File: filepath.ToSlash(path)}
-	}
-	cfg.Build = &build
-	cfg.configFilePath = ""
-
-	return &cfg, nil
-}
-
-// projectComposePath resolves the selected Compose file relative to the
-// deployment directory, including when fly.toml is in a subdirectory.
-func (c *Config) projectComposePath() (string, error) {
-	if c.Build == nil || c.Build.Compose == nil {
-		return "", nil
-	}
-	name := c.DetectComposeFile()
-	if name == "" {
-		return "", nil
-	}
-	base := filepath.Dir(c.configFilePath)
-	if filepath.IsAbs(base) {
-		wd, err := os.Getwd()
-		if err != nil {
-			return "", err
-		}
-		base, err = filepath.Rel(wd, base)
-		if err != nil {
-			return "", err
-		}
-	}
-
-	return projectfile.Resolve(base, name)
 }
 
 // DetectComposeFile returns Build.Compose.File if set, otherwise looks for

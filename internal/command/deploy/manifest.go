@@ -112,14 +112,7 @@ func manifestFromFile(filename string) (*DeployManifest, error) {
 	return manifestFromReader(file)
 }
 
-func (m DeployManifest) Encode(w io.Writer) error {
-	if !m.RestartOnly {
-		cfg, err := m.Config.ForDeployment()
-		if err != nil {
-			return err
-		}
-		m.Config = cfg
-	}
+func (m *DeployManifest) Encode(w io.Writer) error {
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 

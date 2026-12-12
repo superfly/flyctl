@@ -112,6 +112,32 @@ machine_config = '{"files":[{"guest_path":"/config","local_path":"../outside"}]}
 	}
 }
 
+func TestDeploySymlinkedDirectory(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.MkdirAll("repo/app", 0o700))
+	if err := os.Symlink("repo", "alias"); err != nil {
+		t.Skipf("directory symlink unavailable: %v", err)
+	}
+	require.NoError(t, os.WriteFile("repo/app/fly.toml", []byte("app='sample'\n[build.compose]\n"), 0o600))
+	require.NoError(t, os.WriteFile("repo/app/compose.yaml", []byte("services:\n  web:\n    image: example\n"), 0o600))
+	cmd := New()
+	require.NoError(t, cmd.ParseFlags([]string{"alias/app"}))
+	ctx := flag.NewContext(t.Context(), cmd.Flags())
+	ctx = logger.NewContext(ctx, logger.New(os.Stderr, logger.NoLogLevel, false))
+	ctx, err := command.ChangeWorkingDirectoryToFirstArgIfPresent(ctx)
+	require.NoError(t, err)
+	ctx, err = command.LoadAppConfigIfPresent(ctx)
+	require.NoError(t, err)
+	err, details := appconfig.ConfigFromContext(ctx).Validate(ctx)
+	require.NoError(t, err, details)
+	cfg, err := determineAppConfigForMachines(ctx, MachineDeploymentArgs{})
+	require.NoError(t, err)
+	m, err := cfg.ToMachineConfig("app", nil)
+	require.NoError(t, err)
+	require.Len(t, m.Containers, 1)
+	require.Equal(t, "example", m.Containers[0].Image)
+}
+
 func TestLaunchInputProjectFiles(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
@@ -127,11 +153,18 @@ func TestLaunchInputProjectFiles(t *testing.T) {
 	launch, err := md.launchInputForLaunch("app", nil)
 	require.NoError(t, err)
 	require.Equal(t, "b25l", *launch.Config.Containers[0].Files[0].RawValue)
+	// A deploy replaces declared container files, unlike a partial machine update.
+	launch.Config.Containers[0].Files[0].Mode = 0o600
 	original := &fly.Machine{ID: "ab1234567890", Config: launch.Config, HostStatus: fly.HostStatusOk, State: fly.MachineStateStarted}
 	require.NoError(t, os.WriteFile(path, []byte("two"), 0o600))
 	update, err := md.launchInputForUpdate(original)
 	require.NoError(t, err)
 	require.Equal(t, "dHdv", *update.Config.Containers[0].Files[0].RawValue)
+	require.Zero(t, update.Config.Containers[0].Files[0].Mode)
+	cfg.MachineConfig = `{"containers":[{"name":"app","files":[{"guest_path":"/config"}]}]}`
+	update, err = md.launchInputForUpdate(original)
+	require.NoError(t, err)
+	require.Equal(t, &fly.File{GuestPath: "/config"}, update.Config.Containers[0].Files[0])
 
 	// A previous raw value must not mask an invalid new local path.
 	cfg.MachineConfig = `{"containers":[{"name":"app","files":[{"guest_path":"/config","local_path":"../other"}]}]}`

@@ -157,6 +157,21 @@ func TestDetermineMachineConfigDuplicateFileOverride(t *testing.T) {
 	}
 }
 
+func TestDetermineMachineConfigExplicitFile(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.Mkdir("api", 0o700))
+	require.NoError(t, os.Mkdir("shared", 0o700))
+	require.NoError(t, os.WriteFile("settings", []byte("abc"), 0o600))
+	require.NoError(t, os.WriteFile("shared/machine.json", []byte(`{"files":[{"guest_path":"/config","local_path":"settings"}]}`), 0o600))
+	if err := os.Symlink("../shared/machine.json", "api/machine.json"); err != nil {
+		t.Skipf("file symlink unavailable: %v", err)
+	}
+	ctx := flagContext(t, newUpdate(), "--machine-config", "api/machine.json", "m1")
+	m, err := determineMachineConfig(ctx, &determineMachineConfigInput{appName: testApp, updating: true})
+	require.NoError(t, err)
+	require.Equal(t, []*fly.File{{GuestPath: "/config", RawValue: new("YWJj")}}, m.Files)
+}
+
 func TestDetermineMachineConfigForUpdateCommand(t *testing.T) {
 	initial := fly.MachineConfig{
 		Init:    fly.MachineInit{Cmd: []string{"old"}},

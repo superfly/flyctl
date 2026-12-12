@@ -4,7 +4,6 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
-	"path/filepath"
 	"slices"
 	"strings"
 
@@ -13,27 +12,27 @@ import (
 )
 
 func ParseConfig(config *fly.MachineConfig, mc string, overrides ...*fly.File) error {
-	// The CLI may explicitly select a JSON file outside the working directory.
-	if !strings.HasPrefix(mc, "{") && strings.HasSuffix(mc, ".json") {
-		return parseMachineConfig(config, filepath.Dir(mc), filepath.Base(mc), ".", overrides)
-	}
-
-	return parseMachineConfig(config, ".", mc, ".", overrides)
+	return parseMachineConfig(config, ".", mc, overrides, true)
 }
 
 // ParseProjectConfig confines both the JSON path and local_path to the deployment directory.
 func ParseProjectConfig(config *fly.MachineConfig, root, mc string, overrides ...*fly.File) error {
-	return parseMachineConfig(config, root, mc, root, overrides)
+	return parseMachineConfig(config, root, mc, overrides, false)
 }
 
-func parseMachineConfig(config *fly.MachineConfig, configDir, mc, root string, overrides []*fly.File) error {
+func parseMachineConfig(config *fly.MachineConfig, root, mc string, overrides []*fly.File, cli bool) error {
 	var buf []byte
 	switch {
 	case strings.HasPrefix(mc, "{"):
 		buf = []byte(mc)
 	case strings.HasSuffix(mc, ".json"):
 		var err error
-		buf, err = projectfile.Read(configDir, ".", mc)
+		if cli {
+			// Only the JSON file itself was explicitly selected by --machine-config.
+			buf, err = projectfile.ReadExplicit(mc)
+		} else {
+			buf, err = projectfile.Read(root, ".", mc)
+		}
 		if err != nil {
 			return err
 		}
@@ -41,10 +40,10 @@ func parseMachineConfig(config *fly.MachineConfig, configDir, mc, root string, o
 		return fmt.Errorf("invalid machine config source: %q", mc)
 	}
 
-	return decodeMachineConfig(config, buf, root, overrides)
+	return decodeMachineConfig(config, buf, root, overrides, cli)
 }
 
-func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root string, overrides []*fly.File) error {
+func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root string, overrides []*fly.File, partial bool) error {
 	type localFile struct {
 		fly.File
 		LocalPath string `json:"local_path"`
@@ -120,6 +119,11 @@ func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root string, ove
 			container := &fly.ContainerConfig{}
 			if old != nil {
 				*container = *old
+			}
+			// A deploy declares the complete set of container files. Only
+			// machine updates inherit omitted fields from a previous entry.
+			if !partial && len(c.Files) > 0 {
+				container.Files = nil
 			}
 			// --file-local targets Machine files, not files within a container.
 			container.Files = prepare(container.Files, c.Files, nil)

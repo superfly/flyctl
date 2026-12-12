@@ -27,9 +27,9 @@ func TestMachineFilesMonorepo(t *testing.T) {
 	for _, tc := range []struct{ name, config, want string }{
 		{"inline", "machine_config = '" + machine + "'", "project"},
 		{"json", "machine_config = 'nested/machine.json'", "project"},
-		{"compose", "[build.compose]\nfile = 'compose.yaml'", "nested"},
-		{"shared compose mount", "[build.compose]\nfile = 'shared.yaml'", "project"},
-		{"parent directory mounts", "[build.compose]\nfile = 'parent.yaml'", "project"},
+		{"compose", "[build.compose]\nfile = 'nested/compose.yaml'", "nested"},
+		{"shared compose mount", "[build.compose]\nfile = 'nested/shared.yaml'", "project"},
+		{"parent directory mounts", "[build.compose]\nfile = 'nested/parent.yaml'", "project"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			write("nested/fly.toml", "app = 'sample'\n"+tc.config+"\n[[files]]\nguest_path = '/top'\nlocal_path = 'settings'\n")
@@ -57,13 +57,11 @@ func TestMachineFilesRejectExternalSources(t *testing.T) {
 	cfg.Files = []File{{GuestPath: "/config", LocalPath: target}}
 	require.Error(t, cfg.MergeFiles(nil))
 
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "compose.yaml"), []byte("services:\n  app:\n    image: example\n    volumes: ['../other:/config']\n"), 0o600))
 	for _, conf := range []string{
 		`machine_config = '{"files":[{"guest_path":"/config","local_path":"../other"}]}'`,
 		`machine_config = '{"containers":[{"name":"app","files":[{"guest_path":"/config","local_path":"../other"}]}]}'`,
 		`machine_config = '../other.json'`,
 		"[build.compose]\nfile = '../other.yaml'",
-		"[build.compose]\nfile = 'compose.yaml'",
 	} {
 		path := filepath.Join(dir, "fly.toml")
 		require.NoError(t, os.WriteFile(path, []byte("app = 'sample'\n"+conf), 0o600))
