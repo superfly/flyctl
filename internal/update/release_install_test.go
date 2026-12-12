@@ -10,10 +10,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -86,6 +88,7 @@ func TestDownloadVerifiedRelease(t *testing.T) {
 			http.StatusOK,
 		), release)
 		assert.ErrorContains(t, err, "size mismatch")
+		assert.NotErrorIs(t, err, ErrReleaseUnavailable)
 	})
 
 	t.Run("rejects a changed digest", func(t *testing.T) {
@@ -95,6 +98,7 @@ func TestDownloadVerifiedRelease(t *testing.T) {
 			http.StatusOK,
 		), release)
 		assert.ErrorContains(t, err, "checksum mismatch")
+		assert.NotErrorIs(t, err, ErrReleaseUnavailable)
 	})
 
 	t.Run("rejects same-size changed archive bytes", func(t *testing.T) {
@@ -115,6 +119,7 @@ func TestDownloadVerifiedRelease(t *testing.T) {
 			http.StatusOK,
 		), release)
 		assert.ErrorContains(t, err, "asset URL does not match")
+		assert.NotErrorIs(t, err, ErrReleaseUnavailable)
 	})
 
 	t.Run("rejects a failed download", func(t *testing.T) {
@@ -124,6 +129,7 @@ func TestDownloadVerifiedRelease(t *testing.T) {
 			http.StatusBadGateway,
 		), release)
 		assert.ErrorContains(t, err, "unexpected HTTP status Bad Gateway")
+		assert.ErrorIs(t, err, ErrReleaseUnavailable)
 	})
 
 	t.Run("accepts a new HTTPS archive origin", func(t *testing.T) {
@@ -168,6 +174,7 @@ func TestDownloadVerifiedRelease(t *testing.T) {
 		})
 		_, _, err := downloadVerifiedReleaseWithClient(t.Context(), redirected, release)
 		assert.ErrorContains(t, err, "untrusted URL")
+		assert.NotErrorIs(t, err, ErrReleaseUnavailable)
 	})
 
 	t.Run("gives a manual fallback when metadata is unavailable", func(t *testing.T) {
@@ -181,7 +188,42 @@ func TestDownloadVerifiedRelease(t *testing.T) {
 		})}
 		_, _, err := downloadVerifiedReleaseWithClient(t.Context(), blocked, release)
 		assert.ErrorContains(t, err, "upgrade manually with "+manualUpgradeCommand())
+		assert.ErrorIs(t, err, ErrReleaseUnavailable)
 	})
+
+	for _, tc := range []struct {
+		name        string
+		status      int
+		err         error
+		unavailable bool
+	}{
+		{"rate limited", http.StatusTooManyRequests, nil, true},
+		{"missing tag", http.StatusNotFound, nil, false},
+		{"malformed metadata", http.StatusOK, nil, false},
+		{"DNS", 0, &net.DNSError{Err: "unreachable"}, true},
+		{"timeout", 0, context.DeadlineExceeded, true},
+		{"canceled", 0, context.Canceled, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				deadline, ok := req.Context().Deadline()
+				require.True(t, ok)
+				assert.WithinDuration(t, time.Now().Add(5*time.Second), deadline, time.Second)
+				if tc.err != nil {
+					return nil, tc.err
+				}
+
+				return &http.Response{Request: req, StatusCode: tc.status, Body: http.NoBody}, nil
+			})}
+			_, _, err := downloadVerifiedReleaseWithClient(t.Context(), client, release)
+			require.Error(t, err)
+			if tc.unavailable {
+				assert.ErrorIs(t, err, ErrReleaseUnavailable)
+			} else {
+				assert.NotErrorIs(t, err, ErrReleaseUnavailable)
+			}
+		})
+	}
 }
 
 func TestValidateReleaseDownloadURL(t *testing.T) {

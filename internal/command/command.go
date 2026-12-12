@@ -460,6 +460,17 @@ func promptAndAutoUpdate(ctx context.Context) (context.Context, error) {
 
 			err := update.UpgradeInPlace(ctx, io, latestRel, silent)
 			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if errors.Is(err, update.ErrReleaseUnavailable) && cache.IsCurrentVersionInvalid() == "" {
+					if !silent {
+						fmt.Fprintln(io.ErrOut, "GitHub is unavailable, continuing without updating flyctl.")
+					}
+
+					return ctx, nil
+				}
+
 				return nil, fmt.Errorf("failed to update, and the current version is severely out of date: %w", err)
 			}
 			// Does not return on success

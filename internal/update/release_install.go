@@ -12,12 +12,17 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"path"
 	"runtime"
 	"strings"
+	"time"
 )
+
+// ErrReleaseUnavailable marks a failed transfer, never a verification or install error.
+var ErrReleaseUnavailable = errors.New("GitHub release unavailable")
 
 const (
 	maxReleaseMetadataSize = 1 << 20
@@ -62,7 +67,9 @@ func downloadVerifiedReleaseWithClient(ctx context.Context, client *http.Client,
 	}
 
 	metadataURL := "https://api.github.com/repos/superfly/flyctl/releases/tags/" + url.PathEscape(tag)
-	metadata, err := getReleaseBytes(ctx, client, metadataURL, "application/vnd.github+json", maxReleaseMetadataSize, githubMetadataURL)
+	metadataCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	metadata, err := getReleaseBytes(metadataCtx, client, metadataURL, "application/vnd.github+json", maxReleaseMetadataSize, githubMetadataURL)
+	cancel()
 	if err != nil {
 		return nil, "", fmt.Errorf("reading GitHub release metadata: %w; upgrade manually with %s", err, manualUpgradeCommand())
 	}
@@ -189,25 +196,42 @@ func getReleaseBytes(ctx context.Context, client *http.Client, rawURL, accept st
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, releaseTransferError(err)
 	}
 	defer resp.Body.Close()
 	if resp.Request == nil || !allowedFinalURL(resp.Request.URL) {
 		return nil, errors.New("release response came from an untrusted URL")
 	}
-	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("unexpected HTTP status %s", resp.Status)
+	if code := resp.StatusCode; code != http.StatusOK {
+		err := fmt.Errorf("unexpected HTTP status %s", resp.Status)
+		if code == http.StatusForbidden || code == http.StatusTooManyRequests || code == http.StatusRequestTimeout || code/100 == 5 {
+			return nil, fmt.Errorf("%w: %w", ErrReleaseUnavailable, err)
+		}
+
+		return nil, err
 	}
 
 	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
 	if err != nil {
-		return nil, err
+		return nil, releaseTransferError(err)
 	}
 	if int64(len(data)) > limit {
 		return nil, fmt.Errorf("response exceeds %d bytes", limit)
 	}
 
 	return data, nil
+}
+
+func releaseTransferError(err error) error {
+	var op *net.OpError
+	var dns *net.DNSError
+	var network net.Error
+	if errors.As(err, &op) || errors.As(err, &dns) || (errors.As(err, &network) && network.Timeout()) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return fmt.Errorf("%w: %w", ErrReleaseUnavailable, err)
+	}
+
+	return err
 }
 
 func manualUpgradeCommand() string {
