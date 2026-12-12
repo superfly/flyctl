@@ -3,6 +3,7 @@ package scanner
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -273,4 +274,27 @@ func TestPythonVersionFromConstraint(t *testing.T) {
 	} {
 		assert.Equal(t, want, pythonVersionFromConstraint(constraint), "constraint %q", constraint)
 	}
+}
+
+// pip install . builds the project itself, so its build backend needs the
+// README and package sources, not only pyproject.toml.
+func TestConfigurePythonPep621CopiesProjectBeforeInstall(t *testing.T) {
+	t.Chdir(t.TempDir())
+	pyproject := "[project]\nname = \"app\"\nreadme = \"README.md\"\nrequires-python = \">=3.12\"\ndependencies = [\"fastapi[standard]\"]\n\n[build-system]\nrequires = [\"uv_build\"]\nbuild-backend = \"uv_build\"\n"
+	require.NoError(t, os.WriteFile("pyproject.toml", []byte(pyproject), 0o644))
+
+	srcInfo, err := configurePython(".", &ScannerConfig{})
+
+	require.NoError(t, err)
+	require.NotNil(t, srcInfo)
+	var dockerfile string
+	for _, f := range srcInfo.Files {
+		if f.Path == "Dockerfile" {
+			dockerfile = string(f.Contents)
+		}
+	}
+	builder, _, _ := strings.Cut(dockerfile, "-slim")
+	install := strings.Index(builder, "pip install .")
+	require.NotEqual(t, -1, install, dockerfile)
+	assert.Contains(t, builder[:install], "COPY . .", "project must be copied before pip install .")
 }
