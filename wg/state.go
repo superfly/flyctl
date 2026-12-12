@@ -18,6 +18,11 @@ type WireGuardState struct {
 	LocalPrivate string                   `json:"localprivate"`
 	DNS          string                   `json:"dns"`
 	Peer         fly.CreatedWireGuardPeer `json:"peer"`
+	// PresharedKey is the peer's WireGuard preshared key, base64: web's for
+	// a registered peer, the gateway's for a token-mode one. It's empty for
+	// a peer without one: peers saved by older flyctl versions, and
+	// token-mode peers of a gateway that doesn't give them.
+	PresharedKey string `json:"presharedkey,omitempty"`
 }
 
 type States map[string]*WireGuardState
@@ -69,9 +74,18 @@ func (s *WireGuardState) TunnelConfig() *Config {
 		wgLogLevel = device.LogLevelError
 	}
 
+	var psk *PresharedKey
+	if s.PresharedKey != "" {
+		psk = &PresharedKey{}
+		if err := psk.UnmarshalText([]byte(s.PresharedKey)); err != nil {
+			panic(fmt.Sprintf("martian preshared key: %s", err))
+		}
+	}
+
 	return &Config{
 		LocalPrivateKey: skey,
 		LocalNetwork:    &wgl,
+		PresharedKey:    psk,
 		RemotePublicKey: pkey,
 		RemoteNetwork:   &wgr,
 		Endpoint:        net.JoinHostPort(s.Peer.Endpointip, "51820"),

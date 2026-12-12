@@ -189,6 +189,9 @@ func applyProvision(state *WireGuardState, endpoint string, prov *TokenProvision
 		Pubkey:     prov.GatewayPubkey,
 	}
 	state.DNS = prov.DNS
+	// TunnelConfig takes it from here; empty clears one from an earlier
+	// provision
+	state.PresharedKey = prov.PresharedKey
 }
 
 func tokenTunnelConfig(state *WireGuardState, prov *TokenProvision) *Config {
@@ -267,6 +270,9 @@ func startDevice(cfg *Config, endpointAddr string) (*device.Device, tun.Device, 
 	wgConf := bytes.NewBuffer(nil)
 	fmt.Fprintf(wgConf, "private_key=%s\n", cfg.LocalPrivateKey.ToHex())
 	fmt.Fprintf(wgConf, "public_key=%s\n", cfg.RemotePublicKey.ToHex())
+	if cfg.PresharedKey != nil {
+		fmt.Fprintf(wgConf, "preshared_key=%s\n", cfg.PresharedKey.ToHex())
+	}
 	fmt.Fprintf(wgConf, "endpoint=%s\n", endpointAddr)
 	fmt.Fprintf(wgConf, "allowed_ip=%s\n", cfg.RemoteNetwork)
 	fmt.Fprintf(wgConf, "persistent_keepalive_interval=%d\n", cfg.KeepAlive)
