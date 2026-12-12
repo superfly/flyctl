@@ -37,7 +37,7 @@ func scanFilesErr(t *testing.T, files map[string]string) (*SourceInfo, error) {
 	t.Chdir(dir)
 	defer func() { require.NoError(t, os.Chdir(previousDir)) }()
 
-	return Scan(dir, &ScannerConfig{Mode: "launch", SkipHealthcheck: true})
+	return Scan(dir, &ScannerConfig{Mode: "launch"})
 }
 
 // Scan picks the first scanner that recognizes the source, so the order of
@@ -58,7 +58,7 @@ func TestScanDetectsFamily(t *testing.T) {
 		t.Chdir(filepath.Join("testdata", "readme-only"))
 		dir, err := os.Getwd()
 		require.NoError(t, err)
-		si, err := Scan(dir, &ScannerConfig{Mode: "launch", SkipHealthcheck: true})
+		si, err := Scan(dir, &ScannerConfig{Mode: "launch"})
 		require.NoError(t, err)
 		assert.Nil(t, si)
 	})

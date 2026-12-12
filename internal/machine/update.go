@@ -22,6 +22,16 @@ var cpusPerKind = map[string][]int{
 	"performance": {1, 2, 4, 6, 8, 10, 12, 14, 16, 32, 64, 128},
 }
 
+// SubmittedUpdateError retains the accepted version when a subsequent wait fails.
+type SubmittedUpdateError struct {
+	Version          string
+	VersionConfirmed bool
+	err              error
+}
+
+func (e *SubmittedUpdateError) Error() string { return e.err.Error() }
+func (e *SubmittedUpdateError) Unwrap() error { return e.err }
+
 func Update(ctx context.Context, appName string, m *fly.Machine, input *fly.LaunchMachineInput) error {
 	var (
 		flapsClient    = flapsutil.ClientFromContext(ctx)
@@ -108,14 +118,18 @@ func Update(ctx context.Context, appName string, m *fly.Machine, input *fly.Laun
 		return waitForUpdate(ctx, appName, m, updatedMachine, waitTimeout)
 	})
 	if err != nil {
-		return err
+		return &SubmittedUpdateError{Version: updateVersion(updatedMachine), err: err}
 	}
 
 	if settledMachine.State == "started" && !input.SkipHealthChecks {
 		if err := tracing.WorkflowPhase(ctx, "wait_for_health_checks", func(ctx context.Context) error {
-			return watch.MachinesChecks(ctx, appName, []*fly.Machine{settledMachine})
+			return watch.MachineVersionChecks(ctx, appName, settledMachine, updateVersion(updatedMachine))
 		}); err != nil {
-			return fmt.Errorf("failed to wait for health checks to pass: %w", err)
+			return &SubmittedUpdateError{
+				Version:          updateVersion(updatedMachine),
+				VersionConfirmed: true,
+				err:              fmt.Errorf("failed to wait for health checks to pass: %w", err),
+			}
 		}
 	}
 
@@ -195,6 +209,9 @@ func verifyUpdateApplied(ctx context.Context, client flapsutil.FlapsClient, appN
 			current, err = client.Get(ctx, appName, target.ID)
 		}
 		if err != nil {
+			if flapsutil.IsAuthorizationError(err) {
+				return nil, err
+			}
 			if waitErr != nil {
 				return nil, waitErr
 			}
@@ -225,7 +242,7 @@ func verifyUpdateApplied(ctx context.Context, client flapsutil.FlapsClient, appN
 			} else {
 				probeErr := client.Wait(ctx, appName, target.ID,
 					flaps.WithWaitVersion(version), flaps.WithWaitStates("failed"), flaps.WithWaitTimeout(time.Second))
-				if isTerminalVersionWaitError(probeErr) {
+				if isTerminalVersionWaitError(probeErr) || flapsutil.IsAuthorizationError(probeErr) {
 					return nil, probeErr
 				}
 				if probeErr != nil {

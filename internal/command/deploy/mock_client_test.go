@@ -23,6 +23,7 @@ type mockFlapsClient struct {
 	breakList          bool
 	omitListedMachines bool
 	breakDestroy       bool
+	destroyFunc        func(string) error
 	breakLease         bool
 	breakGet           bool
 	// unhealthyGet, when true, makes Get return a Machine whose health check
@@ -247,6 +248,9 @@ func (m *mockFlapsClient) Destroy(ctx context.Context, appName string, input fly
 	}
 	m.mu.Unlock()
 
+	if m.destroyFunc != nil {
+		return m.destroyFunc(input.ID)
+	}
 	if m.breakDestroy {
 		return fmt.Errorf("failed to destroy %s", input.ID)
 	}

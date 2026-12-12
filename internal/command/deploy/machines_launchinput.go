@@ -10,6 +10,7 @@ import (
 	"github.com/superfly/flyctl/internal/appsecrets"
 	"github.com/superfly/flyctl/internal/buildinfo"
 	"github.com/superfly/flyctl/internal/containerconfig"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/terminal"
 )
@@ -203,13 +204,22 @@ func (md *machineDeployment) launchInputForUpdate(origMachineRaw *fly.Machine) (
 	}
 
 	if origMachineRaw.HostStatus != fly.HostStatusOk && len(oMounts) > 0 && len(mMounts) > 0 && oMounts[0].Volume == mMounts[0].Volume {
-		// We are attempting to replace an unreachable machine but reusing the volume id that ties it to the dead host
-		// TODO: Link to recovery instructions to manually create a new volume, empty or from snapshot, an only then recreate the machine.
-		return nil, fmt.Errorf(
-			"machine '%s' requires manual intervention, it can't be automatically replaced because its volume '%s' is on an unreachable host",
-			mID,
-			oMounts[0].Volume,
-		)
+		volumeID := oMounts[0].Volume
+		terminal.Debugf("Volume-pinned replacement blocked: host_status=%q config_present=%t same_volume=true\n", origMachineRaw.HostStatus, origMachineRaw.Config != nil)
+		err := fmt.Errorf("can't replace machine %s: volume %s is pinned to its host (host status %q)", mID, volumeID, origMachineRaw.HostStatus)
+		advice := fmt.Sprintf("Check `fly machine status %s -a %s` and retry the deploy when the host status is ok.\n", mID, md.app.Name)
+		if origMachineRaw.HostStatus == fly.HostStatusUnreachable {
+			advice += "If you can't wait for the host to recover, use a snapshot or an existing fork only if it contains the data you need.\n"
+		} else {
+			advice = "Fly couldn't determine whether the host is reachable. This may be temporary.\n" + advice
+		}
+		advice += fmt.Sprintf("Run `fly volumes snapshots list %s -a %s --json` and check `created_at` for snapshots with status `created`.\n"+
+			"Restoring a snapshot excludes writes made after it was taken.\n"+
+			"If you need newer data or have no usable copy, keep the original Machine and volume and contact Fly Support before replacing either.\n"+
+			"An empty volume contains none of the original data.\n"+
+			"Volume recovery: https://docs.fly.io/apps/trouble-host-unavailable#apps-with-one-machine-and-an-attached-volume", volumeID, md.app.Name)
+
+		return nil, flyerr.WithSuggestion(err, advice)
 	}
 
 	// If this is a standby machine that now has a service, then clear

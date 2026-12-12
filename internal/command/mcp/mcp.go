@@ -19,7 +19,7 @@ func New() *cobra.Command {
 clients such as Claude, Cursor and VS Code use to call tools.
 
 Use ` + "`fly setup agent`" + ` to connect coding agents to the hosted Fly MCP server.
-` + "`fly mcp server`" + ` runs flyctl itself as a local compatibility server, and
+Run ` + "`fly mcp migrate`" + ` to move an existing local flyctl server to hosted MCP.
 ` + "`fly mcp add`" + `, ` + "`fly mcp remove`" + ` and ` + "`fly mcp list`" + ` manage entries in
 local MCP client config files.
 `
@@ -30,6 +30,7 @@ local MCP client config files.
 		NewProxy(),
 		NewInspect(),
 		newServer(),
+		newMigrate(),
 		NewWrap(),
 
 		NewAdd(),

@@ -876,9 +876,9 @@ func (md *machineDeployment) updateUsingBlueGreenStrategy(ctx context.Context, u
 	bg := BlueGreenStrategy(md, updateEntries)
 	if err := bg.Deploy(ctx); err != nil {
 		if rollbackErr := bg.Rollback(ctx, err); rollbackErr != nil {
-			fmt.Fprintf(md.io.ErrOut, "Error in rollback: %s\n", rollbackErr)
+			fmt.Fprintf(md.io.ErrOut, "Rollback incomplete: %s\n", rollbackErr)
 
-			return rollbackErr
+			return err
 		}
 
 		return suggestChangeWaitTimeout(err, "wait-timeout")
@@ -1176,8 +1176,17 @@ func (md *machineDeployment) updateMachineByReplace(ctx context.Context, e *mach
 	defer span.End()
 
 	lm := e.leasableMachine
-	// If machine requires replacement, destroy old machine and launch a new one
-	// This can be the case for machines that changes its volumes.
+	if len(lm.Machine().GetConfig().Mounts) == 0 && len(e.launchInput.Config.Mounts) == 0 && e.launchInput.Config.Spot == nil {
+		replacement, err := md.replaceMachineCreateFirst(ctx, lm.Machine().ID, lm, *e.launchInput)
+		if err != nil {
+			return err
+		}
+		e.leasableMachine = machine.NewLeasableMachine(md.flapsClient, md.io, md.app.Name, replacement, false)
+
+		return nil
+	}
+
+	// Volumes can require detachment first, and spot Machines cannot be created stopped.
 	if err := lm.Destroy(ctx, true); err != nil {
 		return err
 	}

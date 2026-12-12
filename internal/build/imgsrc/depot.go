@@ -139,15 +139,15 @@ func depotBuild(ctx context.Context, streams *iostreams.IOStreams, opts ImageOpt
 
 type depotBuildAttemptFunc func(context.Context, *iostreams.IOStreams, ImageOptions, string, *build, depotBuilderScope, time.Duration) (*DeploymentImage, bool, error)
 
-type depotTLSHandshakeEOFFallbackError struct {
+type depotFallbackError struct {
 	err error
 }
 
-func (e *depotTLSHandshakeEOFFallbackError) Error() string { return e.err.Error() }
-func (e *depotTLSHandshakeEOFFallbackError) Unwrap() error { return e.err }
+func (e *depotFallbackError) Error() string { return e.err.Error() }
+func (e *depotFallbackError) Unwrap() error { return e.err }
 
-func isDepotTLSHandshakeEOFFallback(err error) bool {
-	var fallbackErr *depotTLSHandshakeEOFFallbackError
+func isDepotFallbackError(err error) bool {
+	var fallbackErr *depotFallbackError
 
 	return errors.As(err, &fallbackErr)
 }
@@ -157,12 +157,16 @@ func depotBuildWithAttempt(ctx context.Context, streams *iostreams.IOStreams, op
 	if !retryable || contextEnded(ctx) {
 		return image, err
 	}
-	firstAttemptTLSHandshakeEOF := buildState.BuilderMeta.DepotConnectionStage == "tls_handshake" && isDepotTLSHandshakeEOF(err)
+	firstStage := buildState.BuilderMeta.DepotConnectionStage
+	firstAttemptTLSHandshakeEOF := firstStage == "tls_handshake" && isDepotTLSHandshakeEOF(err)
 
 	fmt.Fprintln(streams.ErrOut, "Retrying the image build once with a fresh Depot build...")
 	image, _, err = attempt(ctx, streams, opts, dockerfilePath, buildState, scope, provisionTimeout)
-	if firstAttemptTLSHandshakeEOF && buildState.BuilderMeta.DepotConnectionStage == "tls_handshake" && isDepotTLSHandshakeEOF(err) {
-		err = &depotTLSHandshakeEOFFallbackError{err: err}
+	// Once a worker reached readiness the first attempt may have run customer build steps.
+	acquireDeadline := firstStage != "ready" && errors.Is(err, errDepotWorkerDeadline)
+	repeatedHandshakeEOF := firstAttemptTLSHandshakeEOF && buildState.BuilderMeta.DepotConnectionStage == "tls_handshake" && isDepotTLSHandshakeEOF(err)
+	if acquireDeadline || repeatedHandshakeEOF {
+		err = &depotFallbackError{err: err}
 	}
 
 	return image, err
@@ -259,8 +263,20 @@ func isDepotConnectionLoss(err error) bool {
 		return false
 	}
 
-	return st.Code() == codes.Unavailable && isDepotStatusConnectionLoss(st.Message()) ||
-		st.Code() == codes.Canceled && strings.HasSuffix(st.Message(), ": Canceled: grpc: the client connection is closing")
+	if st.Code() == codes.Unavailable {
+		return isDepotStatusConnectionLoss(st.Message())
+	}
+	if st.Code() != codes.Canceled {
+		return false
+	}
+
+	switch st.Message() {
+	case "grpc: the client connection is closing",
+		"rpc error: code = Canceled desc = grpc: the client connection is closing":
+		return true
+	default:
+		return strings.HasSuffix(st.Message(), ": Canceled: grpc: the client connection is closing")
+	}
 }
 
 func isDepotStatusConnectionLoss(message string) bool {

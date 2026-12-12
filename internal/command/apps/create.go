@@ -93,7 +93,7 @@ func RunCreate(ctx context.Context) (err error) {
 		apiClient     = flyutil.ClientFromContext(ctx)
 	)
 
-	var name string
+	var name, source string
 	switch {
 	case aName != "" && fName != "" && aName != fName:
 		err = tracing.WithWorkflowErrorCode(fmt.Errorf("two app names specified %s and %s, only one may be specified",
@@ -101,11 +101,11 @@ func RunCreate(ctx context.Context) (err error) {
 
 		return
 	case aName != "":
-		name = aName
+		name, source = aName, "command argument"
 	case fName != "":
-		name = fName
+		name, source = fName, "--name"
 	case fGenerateName:
-		name = haikunator.GeneratedAppName()
+		name, source = haikunator.GeneratedAppName(), "--generate-name"
 	default:
 		if name, err = tracing.WorkflowStepWithCode(ctx, "select_app_name", tracing.WorkflowErrorPrompt, prompt.SelectAppName); err != nil {
 			if prompt.IsNonInteractive(err) {
@@ -114,8 +114,9 @@ func RunCreate(ctx context.Context) (err error) {
 
 			return
 		}
+		source = "prompt"
 		if name == "" {
-			name = haikunator.GeneratedAppName()
+			name, source = haikunator.GeneratedAppName(), "generated name"
 		}
 	}
 
@@ -124,7 +125,6 @@ func RunCreate(ctx context.Context) (err error) {
 		return
 	}
 
-	flapsClient := flapsutil.ClientFromContext(ctx)
 	createReq := flaps.CreateAppRequest{
 		Name: name,
 		Org:  org.Slug,
@@ -135,14 +135,14 @@ func RunCreate(ctx context.Context) (err error) {
 	}
 
 	app, err := tracing.WorkflowStepWithCode(ctx, "create_app", tracing.WorkflowErrorAppCreate, func(ctx context.Context) (*flaps.App, error) {
-		return flapsClient.CreateApp(requestauth.WithOrganizations(ctx, org.InternalNumericID), createReq)
+		return flapsutil.CreateApp(requestauth.WithOrganizations(ctx, org.InternalNumericID), createReq, source)
 	})
 	if err != nil {
 		return err
 	}
 
 	if err := tracing.WorkflowPhaseWithCode(ctx, "wait_for_app", tracing.WorkflowErrorAppWait, func(ctx context.Context) error {
-		return flapsClient.WaitForApp(requestauth.WithOrganizations(ctx, org.InternalNumericID), app.Name)
+		return flapsutil.WaitForApp(requestauth.WithOrganizations(ctx, org.InternalNumericID), app.Name)
 	}); err != nil {
 		return err
 	}
@@ -150,7 +150,7 @@ func RunCreate(ctx context.Context) (err error) {
 	if cfg.JSONOutput {
 		fullApp, err := apiClient.GetApp(ctx, app.Name)
 		if err != nil {
-			return err
+			return flapsutil.WithCreatedAppLookupHint(ctx, err, app.Name, source)
 		}
 
 		return render.JSON(io.Out, fullApp)

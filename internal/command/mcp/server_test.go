@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -45,6 +46,130 @@ func TestServerPolicyFlags(t *testing.T) {
 			require.NoError(t, err)
 			assert.Equal(t, test.want, got)
 			assert.Equal(t, test.wantArgs, serverPolicyArgs(got))
+		})
+	}
+}
+
+func TestLocalServerRemainsCallableButHidden(t *testing.T) {
+	cmd := newServer()
+
+	require.NotNil(t, cmd.RunE)
+	require.True(t, cmd.Hidden)
+	require.NotNil(t, cmd.Flags().Lookup("read-only"))
+	require.NotNil(t, cmd.Flags().Lookup("allow-write"))
+}
+
+func TestLocalServerMigrationWarning(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		policy serverPolicy
+		legacy bool
+	}{
+		{name: "read-only", policy: serverPolicyReadOnly},
+		{name: "allow-write", policy: serverPolicyAllowWrite},
+		{name: "legacy", policy: serverPolicyLegacy, legacy: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			warning := localServerMigrationWarning(test.policy)
+			require.Contains(t, warning, "fly mcp migrate")
+			require.Contains(t, warning, "supported clients")
+			require.Contains(t, warning, "remove or disable this local entry")
+			require.Contains(t, warning, "after confirming")
+			require.Contains(t, warning, "hosted Fly MCP server")
+			require.Equal(t, test.legacy, strings.Contains(warning, "exposes mutating tools"))
+		})
+	}
+}
+
+func TestLocalServerEmitsMigrationWarningOnlyOnStderr(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("temporarily replacing process stdio is not supported on Windows")
+	}
+
+	stdin, stdinWriter, err := os.Pipe()
+	require.NoError(t, err)
+	require.NoError(t, stdinWriter.Close())
+	stdoutReader, stdout, err := os.Pipe()
+	require.NoError(t, err)
+	stderrReader, stderr, err := os.Pipe()
+	require.NoError(t, err)
+	originalStdin, originalStdout, originalStderr := os.Stdin, os.Stdout, os.Stderr
+	os.Stdin, os.Stdout, os.Stderr = stdin, stdout, stderr
+	t.Cleanup(func() {
+		os.Stdin, os.Stdout, os.Stderr = originalStdin, originalStdout, originalStderr
+		_ = stdin.Close()
+		_ = stdout.Close()
+		_ = stderr.Close()
+		_ = stdoutReader.Close()
+		_ = stderrReader.Close()
+	})
+
+	ctx := testCommand(t, newServer(), "--read-only")
+	require.NoError(t, runServer(ctx))
+	require.NoError(t, stdout.Close())
+	require.NoError(t, stderr.Close())
+	stdoutData, err := io.ReadAll(stdoutReader)
+	require.NoError(t, err)
+	stderrData, err := io.ReadAll(stderrReader)
+	require.NoError(t, err)
+
+	require.Empty(t, stdoutData)
+	require.Contains(t, string(stderrData), "fly mcp migrate")
+	require.Contains(t, string(stderrData), "supported clients")
+	require.Contains(t, string(stderrData), "remove or disable this local entry")
+	require.Contains(t, string(stderrData), "after confirming")
+	require.Contains(t, string(stderrData), "Starting flyctl MCP server")
+}
+
+func TestServerInspectorPolicy(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("npx is faked with a shell script")
+	}
+
+	for _, test := range []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{name: "default", want: []string{"mcp", "server", "--read-only"}},
+		{name: "allow-write", args: []string{"--allow-write"}, want: []string{"mcp", "server", "--allow-write"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			bin := t.TempDir()
+			out := filepath.Join(bin, "args")
+			script := fmt.Appendf(nil, "#!/bin/sh\nprintf '%%s\\n' \"$@\" > '%s'\n", out)
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "npx"), script, 0o755))
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+			args := append([]string{"--inspector"}, test.args...)
+			ctx := testCommand(t, newServer(), args...)
+
+			require.NoError(t, runServer(ctx))
+			data, err := os.ReadFile(out)
+			require.NoError(t, err)
+			inspectorArgs := strings.Split(strings.TrimSpace(string(data)), "\n")
+			require.Equal(t, "@modelcontextprotocol/inspector@latest", inspectorArgs[0])
+			require.Equal(t, test.want, inspectorArgs[len(inspectorArgs)-len(test.want):])
+		})
+	}
+}
+
+func TestServerInspectorArgsPreserveExplicitPolicy(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		policy serverPolicy
+		port   int
+		stream bool
+		sse    bool
+		want   []string
+	}{
+		{name: "stdio default", policy: serverPolicyLegacy, want: []string{"mcp", "server", "--read-only"}},
+		{name: "stdio read-only", policy: serverPolicyReadOnly, want: []string{"mcp", "server", "--read-only"}},
+		{name: "stdio allow-write", policy: serverPolicyAllowWrite, want: []string{"mcp", "server", "--allow-write"}},
+		{name: "stream default", policy: serverPolicyLegacy, port: 4321, stream: true, want: []string{"mcp", "server", "--port", "4321", "--stream", "--read-only"}},
+		{name: "sse allow-write", policy: serverPolicyAllowWrite, port: 4321, sse: true, want: []string{"mcp", "server", "--port", "4321", "--sse", "--allow-write"}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			assert.Equal(t, test.want, inspectorServerArgs(test.policy, test.port, test.stream, test.sse))
 		})
 	}
 }

@@ -116,11 +116,7 @@ func Stop(ctx context.Context, appName string, machine *fly.Machine, signal stri
 	client := flapsutil.ClientFromContext(ctx)
 	err = client.Stop(ctx, appName, machineStopInput, machine.LeaseNonce)
 	if err != nil {
-		if err := rewriteMachineNotFoundErrors(ctx, err, machine.ID); err != nil {
-			return err
-		}
-
-		return fmt.Errorf("could not stop machine %s: %w", machine.ID, err)
+		return machineLookupError(ctx, appName, fmt.Errorf("could not stop machine %s: %w", machine.ID, err))
 	}
 
 	if waitTimeout != 0 {

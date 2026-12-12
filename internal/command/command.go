@@ -52,6 +52,8 @@ const (
 	// TokenTimeout defines how long a login session is valid before requiring re-authentication
 	TokenTimeout = 30 * 24 * time.Hour // 30 days
 
+	automaticUpgradeLookupTimeout = 5 * time.Second
+
 	spritesCreateWorkflow = "cmd.sprites.create"
 )
 
@@ -176,6 +178,8 @@ func runPreparedCommand(ctx context.Context, run Runner, preparers []preparers.P
 	if err = run(ctx); err == nil {
 		finalize(ctx)
 		sendOsMetric(ctx, "successful")
+	} else {
+		err = flapsutil.WithAppAuthorizationHint(ctx, err, appconfig.NameFromContext(ctx), appconfig.NameSourceFromContext(ctx))
 	}
 
 	return err
@@ -441,12 +445,47 @@ func promptAndAutoUpdate(ctx context.Context) (context.Context, error) {
 	// it's nice to be extra cautious.
 	if cfg.AutoUpdate && !env.IsCI() && update.CanUpdateThisInstallation() {
 		if versionInvalidMsg != "" || current.SignificantlyBehind(latest) {
+			latestRel, err = releaseForAutomaticUpgrade(ctx, cache, versionInvalidMsg != "", update.LatestRelease)
+			if err != nil {
+				return nil, fmt.Errorf("failed to refresh the release before updating: %w", err)
+			}
+			if latestRel == nil {
+				if !silent {
+					fmt.Fprintln(io.ErrOut, "Unable to check for a fresh flyctl release; continuing without updating.")
+				}
+
+				return ctx, nil
+			}
+			// A release may have been withdrawn since the cache was populated.
+			latest, err = version.Parse(latestRel.Version)
+			if err != nil {
+				return nil, fmt.Errorf("invalid refreshed flyctl version: %w", err)
+			}
+			if !latest.Newer(current) || (versionInvalidMsg == "" && !current.SignificantlyBehind(latest)) {
+				if versionInvalidMsg != "" {
+					return nil, errors.New("the installed flyctl version is invalid and no newer release is available")
+				}
+				cache.SetLatestRelease(cache.Channel(), latestRel)
+
+				return ctx, nil
+			}
 			if !silent {
 				fmt.Fprintln(io.ErrOut, colorize.Green(fmt.Sprintf("Automatically updating %s -> %s.", current, latestRel.Version)))
 			}
 
-			err := update.UpgradeInPlace(ctx, io, latestRel.Prerelease, silent)
+			err := update.UpgradeInPlace(ctx, io, latestRel, silent)
 			if err != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				if errors.Is(err, update.ErrReleaseUnavailable) && cache.IsCurrentVersionInvalid() == "" {
+					if !silent {
+						fmt.Fprintln(io.ErrOut, "GitHub is unavailable, continuing without updating flyctl.")
+					}
+
+					return ctx, nil
+				}
+
 				return nil, fmt.Errorf("failed to update, and the current version is severely out of date: %w", err)
 			}
 			// Does not return on success
@@ -476,6 +515,32 @@ func promptAndAutoUpdate(ctx context.Context) (context.Context, error) {
 	}
 
 	return ctx, nil
+}
+
+func releaseForAutomaticUpgrade(ctx context.Context, c cache.Cache, updateRequired bool, lookup func(context.Context, string) (*update.Release, error)) (*update.Release, error) {
+	lookupCtx, cancel := context.WithTimeout(ctx, automaticUpgradeLookupTimeout)
+	defer cancel()
+
+	release, err := lookup(lookupCtx, c.Channel())
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		if updateRequired {
+			return nil, err
+		}
+
+		return nil, nil
+	}
+	if release == nil {
+		if updateRequired {
+			return nil, errors.New("Fly returned no release")
+		}
+
+		return nil, nil
+	}
+
+	return release, nil
 }
 
 func killOldAgent(ctx context.Context) (context.Context, error) {
@@ -934,29 +999,7 @@ var ErrRequireAppName = fmt.Errorf("the config for your app is missing an app na
 // application name via command line arguments, the environment or an application
 // config file (fly.toml). It embeds LoadAppConfigIfPresent.
 func RequireAppName(ctx context.Context) (context.Context, error) {
-	ctx, err := LoadAppConfigIfPresent(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	name := flag.GetApp(ctx)
-	if name == "" {
-		// if there's no flag present, first consult with the environment
-		if name = env.First("FLY_APP"); name == "" {
-			// and then with the config file (if any)
-			if cfg := appconfig.ConfigFromContext(ctx); cfg != nil {
-				name = cfg.AppName
-			}
-		}
-	}
-
-	if name == "" {
-		return nil, ErrRequireAppName
-	}
-
-	metrics.SetAppName(name)
-
-	return appconfig.WithName(ctx, name), nil
+	return requireAppName(ctx, flag.GetApp(ctx))
 }
 
 // RequireAppNameNoFlag is a Preparer which makes sure the user has selected an
@@ -965,27 +1008,29 @@ func RequireAppName(ctx context.Context) (context.Context, error) {
 //
 // Identical to RequireAppName but does not check for the --app flag.
 func RequireAppNameNoFlag(ctx context.Context) (context.Context, error) {
+	return requireAppName(ctx, "")
+}
+
+func requireAppName(ctx context.Context, flagApp string) (context.Context, error) {
 	ctx, err := LoadAppConfigIfPresent(ctx)
 	if err != nil {
 		return nil, err
 	}
-
-	// First consult with the environment
-	name := env.First("FLY_APP")
+	name, source := flagApp, "--app"
 	if name == "" {
-		// and then with the config file (if any)
+		name, source = env.First("FLY_APP"), "FLY_APP"
+	}
+	if name == "" {
 		if cfg := appconfig.ConfigFromContext(ctx); cfg != nil {
-			name = cfg.AppName
+			name, source = cfg.AppName, "app configuration"
 		}
 	}
-
 	if name == "" {
 		return nil, ErrRequireAppName
 	}
-
 	metrics.SetAppName(name)
 
-	return appconfig.WithName(ctx, name), nil
+	return appconfig.WithNameSource(ctx, name, source), nil
 }
 
 // LoadAppNameIfPresent is a Preparer which adds app name if the user has used --app or there appConfig

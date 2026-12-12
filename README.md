@@ -69,6 +69,8 @@ fly status
 fly open
 ```
 
+For private GHCR base images, run `FLY_BUILD_DOCKER_AUTH=ghcr.io fly deploy`. Flyctl uses the `ghcr.io` entry or credential helper in Docker's `config.json` to request pull tokens locally. The BuildKit builder can request a pull token for any package that login can read, so limit the login to the packages the build needs.
+
 Commands use the app named in `fly.toml` in the current directory. Pass `-a <app-name>` to act on a different app.
 
 ## Scale

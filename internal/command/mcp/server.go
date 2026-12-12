@@ -152,7 +152,8 @@ replaced with a connection to 127.0.0.1 at ` + "`--port`" + `; start that
 server separately, by running this command with the same transport and port
 and no client flag. The server uses the Fly access token supplied when it
 starts. Use the same access-policy flag when starting a separately configured
-HTTP server. ` + "`--inspector`" + ` opens the MCP Inspector through ` + "`npx`" + `.
+HTTP server. ` + "`--inspector`" + ` opens the MCP Inspector through ` + "`npx`" + ` with
+read-only tools by default; pass ` + "`--allow-write`" + ` to include mutating tools.
 
 This is distinct from the hosted Fly MCP server that ` + "`fly setup agent`" + `
 configures.
@@ -162,6 +163,7 @@ configures.
 
 	cmd := command.New(usage, short, long, runServer)
 	cmd.Args = cobra.ExactArgs(0)
+	cmd.Hidden = true
 
 	flag.Add(cmd,
 		flag.Bool{
@@ -272,10 +274,11 @@ func runServer(ctx context.Context) error {
 		}
 
 		if flag.GetBool(ctx, "inspector") {
+			inspectorArgs := inspectorServerArgs(policy, flag.GetInt(ctx, "port"), stream, sse)
+
 			// If sse or stream, start flyctl mcp server in the background
 			if stream || sse {
-				args := append(localServerArgs(flag.GetInt(ctx, "port"), stream), serverPolicyArgs(policy)...)
-				cmd, cleanup, err := commandWithAccessToken(flyctl, args, handoffAccessToken(ctx))
+				cmd, cleanup, err := commandWithAccessToken(flyctl, inspectorArgs, handoffAccessToken(ctx))
 				if err != nil {
 					return fmt.Errorf("failed to prepare flyctl mcp server credentials: %w", err)
 				}
@@ -292,6 +295,8 @@ func runServer(ctx context.Context) error {
 					_, _ = cmd.Process.Wait()
 					cleanup()
 				}()
+			} else {
+				args = inspectorArgs
 			}
 
 			// Launch MCP inspector
@@ -314,9 +319,7 @@ func runServer(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if policy == serverPolicyLegacy {
-		fmt.Fprintln(os.Stderr, "Warning: the legacy fly mcp server default exposes mutating tools; use --read-only or --allow-write explicitly")
-	}
+	fmt.Fprintln(os.Stderr, localServerMigrationWarning(policy))
 
 	// Create MCP server
 	srv := server.NewMCPServer(
@@ -615,6 +618,15 @@ func runServer(ctx context.Context) error {
 	return nil
 }
 
+func localServerMigrationWarning(policy serverPolicy) string {
+	warning := "Warning: fly mcp server is deprecated and will be removed; run `fly mcp migrate` to configure supported clients, then remove or disable this local entry after confirming the hosted Fly MCP server works"
+	if policy == serverPolicyLegacy {
+		warning += ". The legacy default exposes mutating tools; use --read-only or --allow-write explicitly"
+	}
+
+	return warning
+}
+
 func localProxyArgs(port int, stream bool) []string {
 	endpoint := "/sse"
 	if stream {
@@ -640,6 +652,19 @@ func localServerArgs(port int, stream bool) []string {
 	}
 
 	return append(args, "--sse")
+}
+
+func inspectorServerArgs(policy serverPolicy, port int, stream, sse bool) []string {
+	if policy == serverPolicyLegacy {
+		policy = serverPolicyReadOnly
+	}
+
+	args := []string{"mcp", "server"}
+	if stream || sse {
+		args = localServerArgs(port, stream)
+	}
+
+	return append(args, serverPolicyArgs(policy)...)
 }
 
 func commandAccessToken(ctx context.Context, serverToken string) string {

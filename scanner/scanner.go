@@ -22,6 +22,7 @@ type InitCommand struct {
 	Args        []string
 	Description string
 	Condition   bool
+	Attempts    int
 }
 
 type Secret struct {
@@ -77,6 +78,8 @@ type SourceInfo struct {
 	SkipDatabase                    bool
 	Volumes                         []Volume
 	DockerfileAppendix              []string
+	PreLaunchCommands               []InitCommand
+	PreLaunchCallback               func() error
 	InitCommands                    []InitCommand
 	PostgresInitCommands            []InitCommand
 	PostgresInitCommandCondition    bool
@@ -107,10 +110,9 @@ type Static = appconfig.Static
 type Volume = appconfig.Mount
 
 type ScannerConfig struct {
-	Mode            string
-	ExistingPort    int
-	Colorize        *iostreams.ColorScheme
-	SkipHealthcheck bool // Skip healthcheck goroutine (primarily for tests)
+	Mode         string
+	ExistingPort int
+	Colorize     *iostreams.ColorScheme
 }
 
 type GitHubActionsStruct struct {
