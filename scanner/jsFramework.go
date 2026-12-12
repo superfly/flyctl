@@ -362,7 +362,10 @@ func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchP
 
 		deps, _ := packageJson["dependencies"].(map[string]any)
 		devDeps, _ := packageJson["devDependencies"].(map[string]any)
-		declared := deps[nodeGenerator] != nil || devDeps[nodeGenerator] != nil
+		declared, _ := deps[nodeGenerator].(string)
+		if declared == "" {
+			declared, _ = devDeps[nodeGenerator].(string)
+		}
 
 		spec := latestNodeGenerator
 		if srcInfo.Runtime.Language == "node" {
@@ -370,6 +373,9 @@ func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchP
 			spec, err = checkNodeGenerator(manager, srcInfo.Runtime.Version, declared)
 			if err != nil {
 				return err
+			}
+			if declared != "" && spec != nodeGenerator {
+				manager = "npx"
 			}
 		}
 
@@ -390,7 +396,7 @@ func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchP
 		}
 
 		// install/run command
-		if !declared || manager == "npx" {
+		if declared == "" || manager == "npx" {
 			fmt.Printf("installing: %s\n", strings.Join(args[:], " "))
 			cmd := exec.Command(args[0], args[1:]...)
 
@@ -403,7 +409,7 @@ func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchP
 					srcInfo.DeployDocs = "Correct the errors and run 'fly deploy' to deploy your app."
 					fmt.Println()
 				} else {
-					return fmt.Errorf("failed to install @flydotio/dockerfile: %w", err)
+					return nodeGeneratorError(err, "failed to install @flydotio/dockerfile")
 				}
 			}
 		}
@@ -461,7 +467,7 @@ func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchP
 					srcInfo.DeployDocs = "Correct the errors and run 'fly deploy' to deploy your app.\n"
 					fmt.Println()
 				} else {
-					return fmt.Errorf("failed to generate Dockerfile: %w", err)
+					return nodeGeneratorError(err, "failed to generate Dockerfile")
 				}
 			}
 		}

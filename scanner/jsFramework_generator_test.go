@@ -2,6 +2,7 @@ package scanner
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/flyctl/internal/command/launch/plan"
+	"github.com/superfly/flyctl/internal/flyerr"
 )
 
 func TestJsFrameworkUsesPackageManagerGeneratorCommand(t *testing.T) {
@@ -74,27 +76,30 @@ func TestNodeGeneratorPreflight(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses shell fixtures")
 	}
+	originalPackage := packageJson
+	t.Cleanup(func() { packageJson = originalPackage })
 
 	for _, tc := range []struct {
 		name                                    string
 		node                                    string
 		modules, declared, dockerfile, postgres bool
-		missing, hoisted, lookupFailure         bool
+		missing, pinned, hoisted, lookupFailure bool
 		wantError                               string
 		wantCalls                               string
 	}{
-		{name: "direct unsupported", node: "18.0.0", wantError: "requires Node", wantCalls: "view\n"},
-		{name: "install unsupported", modules: true, node: "20.8.9", wantError: "requires Node", wantCalls: "view\n"},
+		{name: "direct unsupported", node: "18.0.0", wantError: "requires a different Node.js version", wantCalls: "view\n"},
+		{name: "install unsupported", modules: true, node: "20.8.9", wantError: "requires a different Node.js version", wantCalls: "view\n"},
 		{name: "install compatible", modules: true, node: "20.9.0", wantCalls: "view\ninstall @flydotio/dockerfile@2.0.0 --save-dev\nrun @flydotio/dockerfile\n"},
 		{name: "direct compatible", node: "22.0.0", wantCalls: "view\nrun --yes @flydotio/dockerfile@2.0.0\n"},
-		{name: "local generator incompatible", modules: true, declared: true, node: "20.9.0", wantError: "requires Node"},
+		{name: "local generator incompatible", modules: true, declared: true, node: "20.9.0", wantError: "requires a different Node.js version"},
 		{name: "local generator compatible", modules: true, declared: true, node: "18.0.0", wantCalls: "run @flydotio/dockerfile\n"},
 		{name: "hoisted generator", declared: true, hoisted: true, node: "18.0.0", wantCalls: "run --yes @flydotio/dockerfile@1.0.0\n"},
 		{name: "clean locked checkout", declared: true, missing: true, node: "22.0.0", wantError: "install your project's dependencies"},
 		{name: "missing locked generator", modules: true, declared: true, missing: true, node: "18.0.0", wantError: "install your project's dependencies"},
+		{name: "missing exact pin", modules: true, declared: true, missing: true, pinned: true, node: "18.0.0", wantCalls: "view\nrun --yes @flydotio/dockerfile@1.0.0\n"},
 		{name: "failed metadata lookup", modules: true, lookupFailure: true, node: "22.0.0", wantError: "could not check", wantCalls: "view\n"},
 		{name: "existing Dockerfile", modules: true, dockerfile: true, node: "18.0.0"},
-		{name: "database still requires generation", dockerfile: true, postgres: true, node: "18.0.0", wantError: "requires Node", wantCalls: "view\n"},
+		{name: "database still requires generation", dockerfile: true, postgres: true, node: "18.0.0", wantError: "requires a different Node.js version", wantCalls: "view\n"},
 		{name: "database generation preserves skip", dockerfile: true, postgres: true, node: "22.0.0", wantCalls: "view\nrun --yes @flydotio/dockerfile@2.0.0 --skip\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -114,6 +119,9 @@ func TestNodeGeneratorPreflight(t *testing.T) {
 			}
 			if tc.declared {
 				project = `{"scripts":{"start":"node app.js"},"devDependencies":{"@flydotio/dockerfile":"1.0.0"}}`
+			}
+			if tc.declared && !tc.pinned {
+				project = strings.Replace(project, "1.0.0", "^1.0.0", 1)
 			}
 			if tc.declared && !tc.missing {
 				generatorDir := "node_modules/@flydotio/dockerfile"
@@ -141,6 +149,10 @@ func TestNodeGeneratorPreflight(t *testing.T) {
 if [ "$1" = view ]; then
   echo view >> calls
   if [ "$FAIL_LOOKUP" = 1 ]; then exit 1; fi
+  if [ "$2" = "@flydotio/dockerfile@1.0.0" ]; then
+    echo '{"version":"1.0.0","engines":{"node":"18.x"}}'
+    exit 0
+  fi
   echo '{"version":"2.0.0","engines":{"node":"^20.9.0 || >=22"}}'
 else
   echo "$*" >> calls
@@ -157,9 +169,9 @@ fi`)
 			err = info.Callback("node-app", info, &plan.LaunchPlan{}, nil)
 			if tc.wantError != "" {
 				require.ErrorContains(t, err, tc.wantError)
-				if tc.wantError == "requires Node" {
-					require.ErrorContains(t, err, "supported host Node")
-					require.ErrorContains(t, err, "Dockerfile")
+				if tc.wantError == "requires a different Node.js version" {
+					require.Contains(t, flyerr.GetErrorSuggestion(err), "host Node.js")
+					require.Contains(t, flyerr.GetErrorSuggestion(err), "Dockerfile")
 				}
 				lock, err := os.ReadFile("package-lock.json")
 				require.NoError(t, err)
@@ -204,8 +216,71 @@ func TestNodeGeneratorRegistryCommands(t *testing.T) {
 				"echo '" + tc.output + "'\n"
 			require.NoError(t, os.WriteFile(filepath.Join(bin, tc.manager), []byte(cmd), 0755))
 			t.Setenv("PATH", bin)
-			_, err := checkNodeGenerator(tc.manager, "18.0.0", false)
-			require.ErrorContains(t, err, "@flydotio/dockerfile@2.0.0 requires Node >=20")
+			_, err := checkNodeGenerator(tc.manager, "18.0.0", "")
+			require.ErrorContains(t, err, "requires a different Node.js version")
+			require.Contains(t, flyerr.GetErrorSuggestion(err), ">=20")
+		})
+	}
+}
+
+func TestNodeGeneratorNpmEngineRefusal(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses shell fixtures")
+	}
+	originalPackage := packageJson
+	t.Cleanup(func() { packageJson = originalPackage })
+
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.Mkdir("node_modules", 0o755))
+	require.NoError(t, os.WriteFile("package.json", []byte(`{"scripts":{"start":"node app.js"}}`), 0o644))
+	bin := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "node"), []byte("#!/bin/sh\necho v23.11.0\n"), 0o755))
+	const npm = `#!/bin/sh
+if [ "$1" = view ]; then
+  echo '{"version":"0.7.15","engines":{"node":">=16.0.0"}}'
+  exit 0
+fi
+printf '%s\n' "$NPM_TEST_ERROR" >&2
+exit 1`
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "npm"), []byte(npm), 0o755))
+	t.Setenv("PATH", bin)
+
+	// npm can omit the package ID and the code falls outside runGenerator's tail.
+	const refusal = `npm error code EBADENGINE
+npm error engine Unsupported engine
+npm error engine Not compatible with your version of node/npm: undefined
+npm error notsup Not compatible with your version of node/npm: undefined
+npm error notsup Required: {"node":"^22.20.0 || >=24.5.0"}
+npm error notsup Actual:   {"npm":"10.9.2","node":"v23.11.0"}
+npm error A complete log of this run can be found in: /private/example`
+	for _, tc := range []struct {
+		name, stderr string
+		wantAdvice   bool
+	}{
+		{"project", refusal, true},
+		{"dependency", strings.ReplaceAll(refusal, "undefined", "dep@1.0.0"), true},
+		{"npm version", strings.Replace(refusal, `{"node":`, `{"npm":`, 1), false},
+		{"warning then unrelated failure", "npm warn EBADENGINE Unsupported engine\nnpm error code EACCES", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("NPM_TEST_ERROR", tc.stderr)
+			info, err := configureJsFramework(".", &ScannerConfig{})
+			require.NoError(t, err)
+			require.NotNil(t, info)
+			err = info.Callback("node-app", info, &plan.LaunchPlan{}, nil)
+			var exit *exec.ExitError
+			require.ErrorAs(t, err, &exit)
+			if tc.wantAdvice {
+				require.ErrorContains(t, err, "npm rejected the host Node.js version")
+				require.NotContains(t, err.Error(), "23.11.0")
+				require.NotContains(t, err.Error(), "/private/example")
+				require.NotContains(t, err.Error(), "^22.20.0")
+				require.Contains(t, flyerr.GetErrorSuggestion(err), "^22.20.0 || >=24.5.0")
+				require.Contains(t, flyerr.GetErrorSuggestion(err), "Dockerfile")
+			} else {
+				require.ErrorContains(t, err, "failed to install @flydotio/dockerfile")
+				require.Empty(t, flyerr.GetErrorSuggestion(err))
+			}
 		})
 	}
 }
