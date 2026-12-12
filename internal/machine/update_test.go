@@ -76,6 +76,7 @@ func TestUpdateAfterMachineLookupMiss(t *testing.T) {
 		{"failed", "m", "v2", "failed", "entered"},
 		{"superseded", "m", "v3", "started", "superseded"},
 		{"deleted", "m", "v2", "destroyed", "machine not found"},
+		{"previous version archived", "m", "v1", "archived", "machine not found"},
 		{"wrong Machine", "other", "v2", "started", "machine not found"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

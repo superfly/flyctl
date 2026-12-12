@@ -149,6 +149,9 @@ func TestRunUpdateObservation(t *testing.T) {
 		{"matching healthy version", "", 0, ""},
 		{"transient Machine miss during wait", "miss-wait", 0, ""},
 		{"transient Machine miss during confirmation", "miss-read", 0, ""},
+		{"Machine deleted after missed wait", "deleted", 0, "machine not found"},
+		{"Machine missing on both reads", "both", 0, "machine not found"},
+		{"Machine missing during failed-version probe", "miss-probe", 0, "machine not found"},
 		{"persistent Machine miss", "gone", 0, "machine not found"},
 		{"version not found", "version", 0, "version not found"},
 	} {
@@ -176,7 +179,10 @@ func TestRunUpdateObservation(t *testing.T) {
 							if tc.refuse == "replace" {
 								version = "v3"
 							}
-						} else if tc.refuse == "probe" {
+						} else if tc.refuse == "deleted" {
+							fmt.Fprint(w, `{"id":"abc123","state":"destroyed","version":"v2"}`)
+							return
+						} else if tc.refuse == "probe" || tc.refuse == "miss-probe" {
 							version = "v1"
 						}
 					}
@@ -212,7 +218,9 @@ func TestRunUpdateObservation(t *testing.T) {
 					fmt.Fprint(w, `{"error":"version not found"}`)
 					return
 				}
-				if (tc.refuse == "miss-wait" && stage == "wait" && waits.Load() == 1) ||
+				if (stage == "wait" && waits.Load() == 1 && (tc.refuse == "miss-wait" || tc.refuse == "deleted" || tc.refuse == "both")) ||
+					(tc.refuse == "miss-probe" && stage == "probe") ||
+					(tc.refuse == "both" && stage == "confirm") ||
 					(tc.refuse == "miss-read" && stage == "confirm") ||
 					(tc.refuse == "gone" && (stage == "confirm" || stage == "health")) {
 					w.WriteHeader(http.StatusNotFound)
@@ -244,8 +252,12 @@ func TestRunUpdateObservation(t *testing.T) {
 			case "gone":
 				require.EqualValues(t, 2, waits.Load())
 				require.EqualValues(t, 2, reads.Load())
-			case "version":
+			case "miss-probe":
+				require.EqualValues(t, 2, waits.Load())
+				require.EqualValues(t, 1, reads.Load())
+			case "deleted", "both", "version":
 				require.EqualValues(t, 1, waits.Load())
+				require.EqualValues(t, 1, reads.Load())
 			}
 			if tc.wantErr == "" {
 				require.NoError(t, err)
