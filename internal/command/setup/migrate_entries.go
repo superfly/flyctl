@@ -2,6 +2,7 @@ package setup
 
 import (
 	"bytes"
+	"io"
 	"path"
 	"reflect"
 	"regexp"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/pelletier/go-toml/v2"
 	"github.com/pelletier/go-toml/v2/unstable"
+	"github.com/spf13/pflag"
 	"github.com/tailscale/hujson"
 )
 
@@ -33,11 +35,8 @@ func localMCP(entry map[string]any) (local, manual bool) {
 	if len(args) < 2 || args[0] != "mcp" {
 		return false, false
 	}
-	if args[1] == "proxy" && len(args) >= 5 && args[2] == "--url" {
-		addr, _ := args[3].(string)
-		last := args[len(args)-1]
-
-		return false, loopbackMCP.MatchString(addr) && (last == "--stream" || last == "--sse")
+	if args[1] == "proxy" {
+		return false, loopbackProxy(args[2:])
 	}
 	if args[1] != "server" {
 		return false, false
@@ -48,6 +47,35 @@ func localMCP(entry map[string]any) (local, manual bool) {
 	}
 
 	return true, false
+}
+
+// Parse options without running the proxy. Values can look like flags and
+// diagnostics can contain credentials, so never print parser output or errors.
+func loopbackProxy(args []any) bool {
+	argv := make([]string, len(args))
+	for i, arg := range args {
+		value, ok := arg.(string)
+		if !ok {
+			return false
+		}
+		argv[i] = value
+	}
+
+	flags := pflag.NewFlagSet("proxy", pflag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	flags.ParseErrorsAllowlist.UnknownFlags = true
+	addr := flags.String("url", "", "")
+	stream := flags.Bool("stream", false, "")
+	sse := flags.Bool("sse", false, "")
+	flags.StringP("app", "a", "", "")
+	flags.StringP("bind-addr", "b", "", "")
+	flags.String("instance", "", "")
+	flags.String("bearer-token", "", "")
+	flags.StringP("user", "u", "", "")
+	flags.StringP("password", "p", "", "")
+	flags.StringP("access-token", "t", "", "")
+
+	return flags.Parse(argv) == nil && (*stream || *sse) && loopbackMCP.MatchString(*addr)
 }
 
 // An existing entry with extra settings (including headers or a command)

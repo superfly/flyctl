@@ -8,6 +8,8 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/gofrs/flock"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -68,6 +70,77 @@ func TestMigrateAgentConfigs(t *testing.T) {
 	}
 }
 
+func TestCursorMigrationLocksBothConfigs(t *testing.T) {
+	_, home, _, _, _, _ := harness(t)
+	local := filepath.Join(home, "Cursor", "config.json")
+	hosted := filepath.Join(home, ".cursor", "mcp.json")
+	legacy := []LegacyMCPConfig{{Client: "cursor", Path: local, Container: "mcpServers"}}
+	writeExisting(t, local, []byte(`{"mcpServers":{"flyctl":{"command":"fly","args":["mcp","server"]}}}`), 0o600)
+
+	// Probe the actual setup locks from separate file handles, without sleeps.
+	checkLocks := func(held bool) {
+		t.Helper()
+		for _, path := range []string{local, hosted} {
+			lock, err := configLockPath(path)
+			require.NoError(t, err)
+			probe := flock.New(lock)
+			ok, err := probe.TryLock()
+			require.NoError(t, err)
+			if ok {
+				require.NoError(t, probe.Unlock())
+			}
+			assert.Equal(t, !held, ok, "lock for %s", path)
+		}
+	}
+
+	t.Cleanup(func() { beforeWriteHook = nil })
+	for _, remove := range []bool{false, true} {
+		plans, err := PlanMCPMigration(home, legacy, "cursor", remove)
+		require.NoError(t, err)
+		require.Len(t, plans, 1)
+		called := false
+		beforeWriteHook = func() {
+			called = true
+			checkLocks(true)
+		}
+		require.NoError(t, plans[0].Apply(t.Context()))
+		require.True(t, called)
+		checkLocks(false)
+	}
+	require.JSONEq(t, `{"mcpServers":{}}`, string(readFile(t, local)))
+	require.JSONEq(t, `{"mcpServers":{"fly":{"url":"https://mcp.fly.io"}}}`, string(readFile(t, hosted)))
+}
+
+func TestMigrationSecondLockFailure(t *testing.T) {
+	_, home, _, _, _, _ := harness(t)
+	local := filepath.Join(home, "Cursor", "config.json")
+	hosted := filepath.Join(home, ".cursor", "mcp.json")
+	legacy := []LegacyMCPConfig{{Client: "cursor", Path: local, Container: "mcpServers"}}
+	original := []byte(`{"mcpServers":{"flyctl":{"command":"fly","args":["mcp","server"]}}}`)
+	writeExisting(t, local, original, 0o600)
+	writeExisting(t, hosted, []byte(`{"mcpServers":{"fly":{"url":"https://mcp.fly.io"}}}`), 0o600)
+	plans, err := PlanMCPMigration(home, legacy, "cursor", true)
+	require.NoError(t, err)
+	require.Len(t, plans, 1)
+
+	// The hosted path sorts first even when removing the local entry.
+	second, err := configLockPath(local)
+	require.NoError(t, err)
+	require.NoError(t, os.Mkdir(second, 0o700))
+	require.ErrorContains(t, plans[0].Apply(t.Context()), "could not lock "+local)
+	require.Empty(t, plans[0].Backup)
+	require.Equal(t, original, readFile(t, local))
+
+	first, err := configLockPath(hosted)
+	require.NoError(t, err)
+	require.FileExists(t, first)
+	probe := flock.New(first)
+	ok, err := probe.TryLock()
+	require.NoError(t, err)
+	require.True(t, ok)
+	require.NoError(t, probe.Unlock())
+}
+
 func TestMigrationPreservesEditsDuringPublish(t *testing.T) {
 	_, home, _, _, _, _ := harness(t)
 	path := filepath.Join(home, ".claude.json")
@@ -105,6 +178,24 @@ func TestMigrationRefusesChangesAfterPreview(t *testing.T) {
 	require.Equal(t, "{}", string(readFile(t, path)))
 }
 
+func TestMigrationProxyFlagOrder(t *testing.T) {
+	for _, tc := range []struct {
+		args   []any
+		manual bool
+	}{
+		{[]any{"--stream", "--url", "http://127.0.0.1:8080/mcp", "--timeout", "10"}, true},
+		{[]any{"--url=http://localhost:8080/sse", "--sse=true"}, true},
+		{[]any{"--stream", "--url", "https://app.fly.dev"}, false},
+		{[]any{"--url", "http://localhost:8080", "--bearer-token", "--stream"}, false},
+		{[]any{"--url", "http://localhost:8080", "--sse=false"}, false},
+	} {
+		args := append([]any{"mcp", "proxy"}, tc.args...)
+		local, manual := localMCP(map[string]any{"command": "fly", "args": args})
+		assert.False(t, local)
+		assert.Equal(t, tc.manual, manual)
+	}
+}
+
 func TestMigrationSkipsAmbiguousEntries(t *testing.T) {
 	_, home, _, _, _, _ := harness(t)
 	path := filepath.Join(home, ".claude.json")
@@ -116,6 +207,7 @@ func TestMigrationSkipsAmbiguousEntries(t *testing.T) {
 		{`{"mcpServers":{` + local + `,"fly":{"type":"http","url":"https://mcp.fly.io","command":"fly"}}}`, "conflict"},
 		{`{"mcpServers":{"fly":{"command":"fly","args":["mcp","server"]}}}`, "conflict"},
 		{`{"mcpServers":{"flyctl":{"command":"fly","args":["mcp","proxy","--url","http://localhost:8080","--bearer-token","old-secret","--sse"]}}}`, "manual"},
+		{`{"mcpServers":{"flyctl":{"command":"fly","args":["mcp","proxy","--url","http://localhost:8080","--sse","--bearer-token","old-secret"]}}}`, "manual"},
 		{`{"mcpServers":{"flyctl":{"command":"fly","args":["mcp","proxy","--url","http://127.0.0.1:8080/mcp","--stream"]}}}`, "manual"},
 		{`{"mcpServers":{"flyctl":{"command":"other","args":["mcp","server"]}}}`, ""},
 	} {

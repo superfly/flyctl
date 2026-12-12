@@ -221,7 +221,7 @@ func (p *MCPMigration) Apply(ctx context.Context) error {
 	if p.Action == "remove" {
 		edit, other = other, edit
 	}
-	out := withFileLock(p.home, edit.path, func(wt writeTarget) mcpOutcome {
+	out := withFileLocks(p.home, edit.path, other.path, func(wt writeTarget) mcpOutcome {
 		fail := func(err error) mcpOutcome { return mcpOutcome{Err: err} }
 		changed := errors.New("config changed since preview, rerun fly mcp migrate")
 		if err := ctx.Err(); err != nil {
