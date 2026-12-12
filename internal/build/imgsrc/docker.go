@@ -77,7 +77,7 @@ type dockerClientFactory struct {
 	mobyBuildFn func(ctx context.Context) (*mobyclient.Client, error)
 }
 
-func newDockerClientFactory(daemonType DockerDaemonType, apiClient flyutil.Client, appName string, streams *iostreams.IOStreams, connectOverWireguard, recreateBuilder bool) *dockerClientFactory {
+func newDockerClientFactory(daemonType DockerDaemonType, apiClient flyutil.Client, appName string, streams *iostreams.IOStreams, connectOverWireguard, recreateBuilder bool, fallback *DepotFallback) *dockerClientFactory {
 	remoteFactory := func() *dockerClientFactory {
 		terminal.Debug("trying remote docker daemon")
 
@@ -121,13 +121,14 @@ func newDockerClientFactory(daemonType DockerDaemonType, apiClient flyutil.Clien
 				}
 
 				provisioner := NewProvisionerUiexOrg(org)
+				provisioner.preserveExisting = fallback.usingDocker()
 				builderMachine, builderApp, err = provisioner.EnsureBuilder(ctx, os.Getenv("FLY_REMOTE_BUILDER_REGION"), recreateBuilder)
 				if err != nil {
 					return nil, err
 				}
 			}
 
-			dc, err := newRemoteDockerClient(ctx, apiClient, flapsClient, appName, streams, build, cachedDocker, connectOverWireguard, builderApp, builderMachine)
+			dc, err := newRemoteDockerClient(ctx, apiClient, flapsClient, appName, streams, build, cachedDocker, connectOverWireguard, fallback.usingDocker(), builderApp, builderMachine)
 			if err != nil {
 				return nil, err
 			}
@@ -333,7 +334,7 @@ func logClearLinesAbove(streams *iostreams.IOStreams, count int) {
 	}
 }
 
-func newRemoteDockerClient(ctx context.Context, apiClient flyutil.Client, flapsClient flapsutil.FlapsClient, appName string, streams *iostreams.IOStreams, build *build, cachedClient *dockerclient.Client, connectOverWireguard bool, builderApp *flaps.App, builderMachine *fly.Machine) (c *dockerclient.Client, err error) {
+func newRemoteDockerClient(ctx context.Context, apiClient flyutil.Client, flapsClient flapsutil.FlapsClient, appName string, streams *iostreams.IOStreams, build *build, cachedClient *dockerclient.Client, connectOverWireguard, preserveExisting bool, builderApp *flaps.App, builderMachine *fly.Machine) (c *dockerclient.Client, err error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "build_remote_docker_client", trace.WithAttributes(
 		attribute.Bool("connect_over_wireguard", connectOverWireguard),
 	))
@@ -407,6 +408,9 @@ func newRemoteDockerClient(ctx context.Context, apiClient flyutil.Client, flapsC
 		defer res.Body.Close()
 
 		if res.StatusCode == http.StatusNotFound {
+			if preserveExisting {
+				return nil, fmt.Errorf("shared Docker builder %s: %w", app.Name, errBuilderHTTPSUnsupported)
+			}
 			logClearLinesAbove(streams, 1)
 			fmt.Fprintln(streams.Out, streams.ColorScheme().Yellow("🔧 automatically deleting and recreating builder"))
 			span.AddEvent("automatically deleting and recreating builder")

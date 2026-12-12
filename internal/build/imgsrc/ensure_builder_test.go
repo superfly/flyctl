@@ -239,6 +239,22 @@ func TestValidateBuilderKind(t *testing.T) {
 	}
 }
 
+func TestDepotFallbackPreservesInvalidSharedBuilder(t *testing.T) {
+	for _, recreate := range []bool{false, true} {
+		ctx := flapsutil.NewContextWithClient(testingContext(t), &mock.FlapsClient{
+			ListAppsFunc: func(context.Context, flaps.ListAppsRequest) ([]flaps.App, error) {
+				return []flaps.App{{Name: "shared-builder"}}, nil
+			},
+			GetVolumesFunc: func(context.Context, string) ([]fly.Volume, error) { return nil, nil },
+			DeleteAppFunc:  func(context.Context, string) error { t.Fatal("deleted shared builder"); return nil },
+		})
+		p := NewProvisionerUiexOrg(&uiex.Organization{})
+		p.preserveExisting = true
+		_, _, err := p.EnsureBuilder(ctx, "iad", recreate)
+		require.ErrorIs(t, err, NoBuilderVolume)
+	}
+}
+
 func TestEnsureBuilderContinuesWhenInvalidBuilderWasAlreadyDeleted(t *testing.T) {
 	for _, tc := range []struct {
 		name, deleteError string
