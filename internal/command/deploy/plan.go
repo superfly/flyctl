@@ -195,6 +195,18 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 				oldMachines[target.ID].LeaseNonce = outer.LeaseNonce
 			}
 		}
+		// A retry whose original disappeared must compete with other deployments
+		// for the same successor instead of launching an ordinary running Machine.
+		if oldMachines[target.ID] == nil && originalMachines[planned.ID] != nil && target.ID == planned.ID &&
+			len(originalMachines[planned.ID].GetConfig().Mounts) == 0 && target.Config != nil && len(target.Config.Mounts) == 0 && target.Config.Spot == nil {
+			if _, staged := md.stagedReplacements.Load(planned.ID); !staged {
+				current, err := md.flapsClient.Get(ctx, md.app.Name, planned.ID)
+				if !errors.Is(err, flaps.ErrFlapsNotFound) && (err != nil || current == nil || current.ID != planned.ID || current.State != fly.MachineStateDestroyed) {
+					return fmt.Errorf("cannot confirm disappearance of Machine %s", planned.ID)
+				}
+				md.stagedReplacements.Store(planned.ID, &stagedReplacement{destroyed: true, input: fly.LaunchMachineInput{Config: target.Config, Region: target.Region, SkipLaunch: shouldSkipLaunch(originalMachines[planned.ID], target.Config)}})
+			}
+		}
 		healthChecksPassed.LoadOrStore(planned.ID, &healthcheckResult{
 			regularChecksPassed: settings.skipHealthChecks,
 			smokeChecksPassed:   settings.skipSmokeChecks,

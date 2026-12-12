@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Khan/genqlient/graphql"
 	"github.com/avast/retry-go/v4"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
@@ -69,6 +70,13 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 		if stage.launchErr != nil {
 			return nil, stage.launchErr
 		}
+		// Check Web support before allocating a Machine or touching the original.
+		checkCtx, cancel := md.replacementContext(ctx)
+		err := md.checkWinner(checkCtx, originalID, "")
+		cancel()
+		if err != nil {
+			return nil, err
+		}
 		cfg := *input.Config
 		cfg.Metadata = replacementMetadata(cfg.Metadata, originalID, !input.SkipLaunch)
 		// Cordoning blocks proxy autostart. Schedules and standby failover
@@ -76,6 +84,7 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 		cfg.Schedule = ""
 		cfg.Standbys = nil
 		stoppedInput := input
+		stoppedInput.ID = ""
 		stoppedInput.Config = &cfg
 		stoppedInput.SkipLaunch = true
 		stoppedInput.SkipServiceRegistration = true
@@ -122,6 +131,9 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 
 	if !stage.ready {
 		if err := lm.WaitForState(ctx, fly.MachineStateStopped, md.waitTimeout, machine.WithJustCreated(), machine.WithVersion(replacement.Version)); err != nil {
+			if stage.destroyed {
+				return nil, fmt.Errorf("waiting for replacement %s after cutover: %w", replacement.ID, err)
+			}
 			cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 			cleanupErr := lm.Destroy(cleanupCtx, true)
 			cancel()
@@ -166,6 +178,9 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 		stage.destroyed = true
 	}
 
+	if err := md.checkWinner(cutoverCtx, originalID, replacement.ID); err != nil {
+		return nil, err
+	}
 	if input.Config.Schedule != replacement.Config.Schedule || len(input.Config.Standbys) != len(replacement.Config.Standbys) {
 		restore := input
 		cfg := *restore.Config
@@ -253,7 +268,7 @@ func (md *machineDeployment) recoverStagedReplacements(ctx context.Context, mach
 	seen := map[string]string{}
 	for _, m := range machines {
 		if id, _, ok := strings.Cut(m.GetMetadataByKey(replacementKey), ":"); ok {
-			if other := seen[id]; other != "" {
+			if other := seen[id]; other != "" && (len(md.onlyMachines) > 0 || len(md.excludeMachines) > 0) {
 				return nil, fmt.Errorf("multiple replacements for Machine %s: %s and %s", id, other, m.ID)
 			}
 			seen[id] = m.ID
@@ -271,7 +286,7 @@ func (md *machineDeployment) recoverStagedReplacements(ctx context.Context, mach
 		listed := slices.ContainsFunc(machines, func(other *fly.Machine) bool {
 			return other != nil && other.ID == id && !md.machineFilteredFromDeployment(other, map[string]struct{}{})
 		})
-		recovered, err := md.recoverReplacement(ctx, m, id, listed, start == "true")
+		recovered, err := md.recoverReplacement(ctx, m, id, listed, start == "true", machines)
 		if err != nil {
 			return nil, fmt.Errorf("recovering replacement %s for %s: %w", m.ID, id, err)
 		}
@@ -281,7 +296,7 @@ func (md *machineDeployment) recoverStagedReplacements(ctx context.Context, mach
 	return slices.DeleteFunc(machines, func(m *fly.Machine) bool { return m == nil }), nil
 }
 
-func (md *machineDeployment) recoverReplacement(ctx context.Context, listed *fly.Machine, id string, originalListed, start bool) (*fly.Machine, error) {
+func (md *machineDeployment) recoverReplacement(ctx context.Context, listed *fly.Machine, id string, originalListed, start bool, inventory []*fly.Machine) (*fly.Machine, error) {
 	lease, err := md.acquireMachineLease(ctx, listed.ID)
 	if err != nil {
 		return nil, err
@@ -317,7 +332,8 @@ func (md *machineDeployment) recoverReplacement(ctx context.Context, listed *fly
 
 		return nil, lm.Destroy(ctx, true)
 	}
-	if originalListed || (current.State != fly.MachineStateStopped && current.State != fly.MachineStateStarted) {
+	starting := start && current.State == "starting"
+	if originalListed || (!starting && current.State != fly.MachineStateStopped && current.State != fly.MachineStateStarted) {
 		return nil, fmt.Errorf("Machine state changed, retry deploy")
 	}
 	stage := &stagedReplacement{
@@ -330,5 +346,68 @@ func (md *machineDeployment) recoverReplacement(ctx context.Context, listed *fly
 	activationCtx, cancel := md.replacementContext(ctx)
 	defer cancel()
 
+	if err := md.checkWinner(activationCtx, id, replacement.ID); err != nil {
+		var conflict *replacementConflict
+		if current.State == fly.MachineStateStopped && errors.As(err, &conflict) && slices.ContainsFunc(inventory, func(m *fly.Machine) bool { return m != nil && m.ID == conflict.winner && m.IsActive() }) {
+			return nil, lm.Destroy(ctx, true)
+		}
+		return nil, err
+	}
+
+	// Replaying Start while flyd is bringing up the VM can be rejected as already active.
+	if starting {
+		if err := lm.WaitForState(activationCtx, fly.MachineStateStarted, md.waitTimeout, machine.WithVersion(current.Version)); err != nil {
+			return nil, fmt.Errorf("waiting for replacement Machine %s to start: %w", current.ID, err)
+		}
+		stage.started = true
+	}
+
 	return md.activateReplacement(activationCtx, stage, replacement)
+}
+
+type replacementConflict struct{ original, winner string }
+
+func (e *replacementConflict) Error() string {
+	return fmt.Sprintf("Machine %s already replaced by %s", e.original, e.winner)
+}
+
+// An empty candidate only reads the decision. Claim after DELETE succeeds
+// so a refused DELETE cannot reserve a replacement indefinitely.
+func (md *machineDeployment) checkWinner(ctx context.Context, original, candidate string) error {
+	vars := map[string]any{"appId": md.app.Name, "originalId": original}
+	if candidate != "" {
+		vars["successorId"] = candidate
+	}
+	var data struct {
+		Claim *struct {
+			Winner string `json:"winner"`
+		} `json:"claimMachineReplacement"`
+	}
+	req := &graphql.Request{OpName: "ClaimMachineReplacement", Query: `mutation ClaimMachineReplacement($input: ClaimMachineReplacementInput!) {
+		claimMachineReplacement(input: $input) { winner }
+	}`, Variables: map[string]any{"input": vars}}
+	// Retrying the same pair is safe even when Web committed but the reply was lost.
+	err := retryReplacementCutover(ctx, func(err error) bool {
+		var response *graphql.HTTPError
+		if errors.As(err, &response) {
+			return response.StatusCode == http.StatusTooManyRequests || response.StatusCode >= 500
+		}
+
+		return flapsutil.HasTransientNetworkSubstring(err)
+	}, func() error {
+		data.Claim = nil
+
+		return md.apiClient.GenqClient().MakeRequest(ctx, req, &graphql.Response{Data: &data})
+	})
+	if err != nil {
+		return fmt.Errorf("checking replacement for %s: %w", original, err)
+	}
+	if data.Claim == nil || (candidate != "" && data.Claim.Winner == "") {
+		return fmt.Errorf("no replacement decision for %s", original)
+	}
+	if winner := data.Claim.Winner; winner != "" && winner != candidate {
+		return &replacementConflict{original, winner}
+	}
+
+	return nil
 }
