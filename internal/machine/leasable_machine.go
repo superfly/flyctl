@@ -523,7 +523,8 @@ func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeou
 			}
 		}
 		if starting || checkStatus.Total == 0 || !checkStatus.AllPassing() || len(unhealthy) > 0 {
-			if lm.showLogs && (!printedFirst || lm.io.IsInteractive()) {
+			// A partial or starting response can look fully green while we still need to wait.
+			if lm.showLogs && !checkStatus.AllPassing() && (!printedFirst || lm.io.IsInteractive()) {
 				lm.logHealthCheckStatus(ctx, checkStatus)
 				printedFirst = true
 			}
