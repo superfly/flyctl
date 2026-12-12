@@ -282,7 +282,7 @@ func UpgradeInPlace(ctx context.Context, io *iostreams.IOStreams, release *Relea
 		return err
 	}
 
-	return installReleaseArchive(archive, assetName)
+	return installReleaseArchive(ctx, archive, assetName)
 }
 
 func GetCurrentBinaryPath() (string, error) {

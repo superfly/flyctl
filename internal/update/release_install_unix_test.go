@@ -40,7 +40,7 @@ func TestInstallReleaseArchiveUsesFlyctlInstall(t *testing.T) {
 	t.Setenv("FLYCTL_INSTALL", installDir)
 	archive := tarGzipArchive(t, &tar.Header{Name: "flyctl", Mode: 0o755, Size: 6, Typeflag: tar.TypeReg}, []byte("binary"))
 
-	require.NoError(t, installReleaseArchive(archive, "flyctl_1.2.3_macOS_arm64.tar.gz"))
+	require.NoError(t, installReleaseArchive(t.Context(), archive, "flyctl_1.2.3_macOS_arm64.tar.gz"))
 	got, err := os.ReadFile(filepath.Join(installDir, "bin", "flyctl"))
 	require.NoError(t, err)
 	assert.Equal(t, []byte("binary"), got)

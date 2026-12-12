@@ -4,13 +4,14 @@ package update
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 )
 
-func installReleaseArchive(archive []byte, assetName string) error {
+func installReleaseArchive(_ context.Context, archive []byte, assetName string) error {
 	if !strings.HasSuffix(assetName, ".tar.gz") {
 		return fmt.Errorf("unsupported flyctl release archive %q", assetName)
 	}

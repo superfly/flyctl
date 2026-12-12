@@ -2,14 +2,17 @@ package update
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
+
+	"github.com/superfly/flyctl/internal/filemu"
 )
 
-func installReleaseArchive(archive []byte, assetName string) error {
+func installReleaseArchive(ctx context.Context, archive []byte, assetName string) error {
 	if !strings.HasSuffix(assetName, ".zip") {
 		return fmt.Errorf("unsupported flyctl release archive %q", assetName)
 	}
@@ -22,10 +25,10 @@ func installReleaseArchive(archive []byte, assetName string) error {
 		return err
 	}
 
-	return installWindowsReleaseFiles(filepath.Join(installDir, "bin"), files["flyctl.exe"], files["wintun.dll"])
+	return installWindowsReleaseFiles(ctx, filepath.Join(installDir, "bin"), files["flyctl.exe"], files["wintun.dll"])
 }
 
-func installWindowsReleaseFiles(dir string, binary, wintun []byte) (err error) {
+func installWindowsReleaseFiles(ctx context.Context, dir string, binary, wintun []byte) (err error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
@@ -37,17 +40,26 @@ func installWindowsReleaseFiles(dir string, binary, wintun []byte) (err error) {
 		{filepath.Join(dir, "fly.exe"), binary},
 		{filepath.Join(dir, "wintun.dll"), wintun},
 	}
-	temps := make([]string, len(files))
-	for i, file := range files {
-		temps[i], err = writeUpgradeTemp(dir, filepath.Base(file.path), bytes.NewReader(file.data))
+	var temps []string
+	defer func() {
+		for _, temp := range temps {
+			_ = os.Remove(temp)
+		}
+	}()
+	for _, file := range files {
+		temp, err := writeUpgradeTemp(dir, filepath.Base(file.path), bytes.NewReader(file.data))
 		if err != nil {
-			for _, temp := range temps {
-				_ = os.Remove(temp)
-			}
-
 			return err
 		}
+		temps = append(temps, temp)
 	}
+
+	// The backup names are shared. Keep the lock until rollback or cleanup completes.
+	unlock, err := filemu.Lock(ctx, filepath.Join(dir, ".flyctl-update.lock"))
+	if err != nil {
+		return fmt.Errorf("locking flyctl installation: %w", err)
+	}
+	defer unlock()
 
 	moved := make([]bool, len(files))
 	installed := make([]bool, len(files))
@@ -56,7 +68,6 @@ func installWindowsReleaseFiles(dir string, binary, wintun []byte) (err error) {
 			return
 		}
 		for i := len(files) - 1; i >= 0; i-- {
-			_ = os.Remove(temps[i])
 			if installed[i] {
 				_ = os.Remove(files[i].path)
 			}
