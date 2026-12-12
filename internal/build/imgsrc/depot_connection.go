@@ -94,7 +94,8 @@ func isDepotTLSResetTimeout(err error) bool {
 	}
 	message := status.Convert(err).Message()
 	return strings.Contains(message, "transport: authentication handshake failed: read tcp ") &&
-		strings.HasSuffix(message, `: read: connection reset by peer"`)
+		(strings.HasSuffix(message, `: read: connection reset by peer"`) ||
+			strings.HasSuffix(message, `: wsarecv: An existing connection was forcibly closed by the remote host."`))
 }
 
 func isDepotUnknownAuthorityHandshake(err error) bool {

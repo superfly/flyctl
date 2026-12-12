@@ -292,6 +292,8 @@ func TestDepotBuildRetry(t *testing.T) {
 func TestDepotBuildFallbackEligibility(t *testing.T) {
 	reset := status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: read tcp 127.0.0.1:1234->127.0.0.1:443: read: connection reset by peer"`)
 	resetTimeout := fmt.Errorf("timed out connecting to machine: %w: %w", context.DeadlineExceeded, reset)
+	windowsReset := status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: read tcp 127.0.0.1:1234->127.0.0.1:443: wsarecv: An existing connection was forcibly closed by the remote host."`)
+	windowsResetTimeout := fmt.Errorf("timed out connecting to machine: %w: %w", context.DeadlineExceeded, windowsReset)
 
 	handshakeEOF := status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: EOF"`)
 	unknownAuthority := status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: x509: certificate signed by unknown authority"`)
@@ -303,6 +305,8 @@ func TestDepotBuildFallbackEligibility(t *testing.T) {
 		want   bool
 	}{
 		{name: "both workers time out with TLS resets", stages: [2]string{"tls_handshake", "tls_handshake"}, errs: [2]error{resetTimeout, resetTimeout}, want: true},
+		{name: "both workers time out with Windows TLS resets", stages: [2]string{"tls_handshake", "tls_handshake"}, errs: [2]error{windowsResetTimeout, windowsResetTimeout}, want: true},
+		{name: "Windows TLS reset without deadline", stages: [2]string{"tls_handshake", "tls_handshake"}, errs: [2]error{windowsResetTimeout, windowsReset}},
 		{name: "TLS reset without deadline", stages: [2]string{"tls_handshake", "tls_handshake"}, errs: [2]error{resetTimeout, reset}},
 		{name: "build ran before TLS reset", stages: [2]string{"ready", "tls_handshake"}, errs: [2]error{resetTimeout, resetTimeout}},
 		{name: "certificate failure then TLS reset", stages: [2]string{"tls_handshake", "tls_handshake"}, errs: [2]error{unknownAuthority, resetTimeout}},
