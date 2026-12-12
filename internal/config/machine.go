@@ -29,9 +29,9 @@ func parseMachineConfig(config *fly.MachineConfig, root, mc string, overrides []
 		var err error
 		if cli {
 			// Only the JSON file itself was explicitly selected by --machine-config.
-			buf, err = projectfile.ReadExplicit(mc)
+			buf, err = projectfile.ReadExplicitConfig(mc)
 		} else {
-			buf, err = projectfile.Read(root, ".", mc)
+			buf, err = projectfile.ReadConfig(root, mc)
 		}
 		if err != nil {
 			return err

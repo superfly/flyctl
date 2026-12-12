@@ -74,7 +74,7 @@ type ComposeFile struct {
 
 // parseComposeFile reads and parses a Docker Compose YAML file
 func parseComposeFile(root, composePath string) (*ComposeFile, error) {
-	data, err := projectfile.Read(root, ".", composePath)
+	data, err := projectfile.ReadConfig(root, composePath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read compose file: %w", err)
 	}

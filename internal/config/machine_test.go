@@ -3,11 +3,33 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
 )
+
+func TestMachineJSONLargeSource(t *testing.T) {
+	t.Chdir(t.TempDir())
+	data := strings.Repeat(" ", 1<<20) + `{"image":"nginx"}`
+	require.NoError(t, os.WriteFile("machine.json", []byte(data), 0o600))
+	t.Run("project", func(t *testing.T) {
+		var m fly.MachineConfig
+		require.NoError(t, ParseProjectConfig(&m, ".", "machine.json"))
+		require.Equal(t, "nginx", m.Image)
+	})
+	t.Run("explicit", func(t *testing.T) {
+		var m fly.MachineConfig
+		require.NoError(t, ParseConfig(&m, "machine.json"))
+		require.Equal(t, "nginx", m.Image)
+	})
+
+	// A JSON extension does not raise the limit for a file being uploaded.
+	var m fly.MachineConfig
+	err := ParseConfig(&m, `{"files":[{"guest_path":"/config","local_path":"machine.json"}]}`)
+	require.ErrorContains(t, err, "exceeds 1 MiB")
+}
 
 func TestMachineJSONFileSources(t *testing.T) {
 	dir := t.TempDir()

@@ -39,14 +39,32 @@ func TestReadProjectFile(t *testing.T) {
 		_, err := Read(root, ".", name)
 		require.Error(t, err, name)
 	}
-	require.NoError(t, os.Truncate(file, maxSize))
+	require.NoError(t, os.Truncate(file, maxFileSize))
 	got, err = Read(root, ".", "dir/file")
 	require.NoError(t, err)
-	require.Len(t, got, maxSize)
-	require.NoError(t, os.Truncate(file, maxSize+1))
+	require.Len(t, got, maxFileSize)
+	require.NoError(t, os.Truncate(file, maxFileSize+1))
 	got, err = Read(root, ".", "dir/file")
 	require.ErrorContains(t, err, "1 MiB")
 	require.Nil(t, got)
+}
+
+func TestReadProjectFileConfigLimit(t *testing.T) {
+	root := t.TempDir()
+	path := filepath.Join(root, "machine.json")
+	require.NoError(t, os.WriteFile(path, nil, 0o600))
+	require.NoError(t, os.Truncate(path, maxConfigSize))
+	data, err := ReadConfig(root, "machine.json")
+	require.NoError(t, err)
+	require.Len(t, data, maxConfigSize)
+
+	require.NoError(t, os.Truncate(path, maxConfigSize+1))
+	data, err = ReadConfig(root, "machine.json")
+	require.ErrorContains(t, err, "exceeds 16 MiB")
+	require.Nil(t, data)
+	data, err = ReadExplicitConfig(path)
+	require.ErrorContains(t, err, "exceeds 16 MiB")
+	require.Nil(t, data)
 }
 
 func TestReadProjectFileLinks(t *testing.T) {

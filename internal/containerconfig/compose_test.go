@@ -309,6 +309,17 @@ volumes:
 	}
 }
 
+func TestComposeLargeSource(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "compose.yaml")
+	// Comments are parsed locally and never included in the Machine request.
+	data := "#" + strings.Repeat(" ", 1<<20) + "\nservices:\n  web:\n    image: nginx\n"
+	require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
+	var m fly.MachineConfig
+	require.NoError(t, ParseComposeFileWithPath(&m, path))
+	require.Len(t, m.Containers, 1)
+	require.Equal(t, "nginx", m.Containers[0].Image)
+}
+
 func TestComposeSkipsUnreadableMounts(t *testing.T) {
 	parent := t.TempDir()
 	dir := filepath.Join(parent, "project")

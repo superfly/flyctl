@@ -13,14 +13,28 @@ import (
 	"syscall"
 )
 
-// Bound memory per local file before encoding it into the Machine config.
-const maxSize = 1 << 20
+const (
+	// Bound each local file before encoding it in the Machine request.
+	maxFileSize = 1 << 20
+	// Source files can contain comments, whitespace and unused settings
+	// that never become part of the request. Bound their memory separately.
+	maxConfigSize = 16 << 20
+)
 
 var errDirectory = errors.New("expected a regular file, got a directory")
 
 // Read resolves a file selected by configuration under rootDir. Only the
 // relative path is passed to os.Root, including for absolute project files.
 func Read(rootDir, base, name string) ([]byte, error) {
+	return read(rootDir, base, name, maxFileSize)
+}
+
+// ReadConfig reads a Compose or Machine config selected by the project.
+func ReadConfig(rootDir, name string) ([]byte, error) {
+	return read(rootDir, ".", name, maxConfigSize)
+}
+
+func read(rootDir, base, name string, limit int64) ([]byte, error) {
 	path := name
 	if !filepath.IsAbs(name) && base != "." && base != "" {
 		if filepath.VolumeName(name) != "" || strings.HasPrefix(name, "/") || strings.HasPrefix(name, `\`) {
@@ -51,16 +65,15 @@ func Read(rootDir, base, name string) ([]byte, error) {
 	}
 	defer root.Close()
 
-	return readRegular(path, root.Stat, root.OpenFile)
+	return readRegular(path, limit, root.Stat, root.OpenFile)
 }
 
-// ReadExplicit reads a path supplied directly on the command line. Paths
-// selected by a configuration file must use Read instead.
-func ReadExplicit(path string) ([]byte, error) {
-	return readRegular(path, os.Stat, os.OpenFile)
+// ReadExplicitConfig reads only the path supplied directly via --machine-config.
+func ReadExplicitConfig(path string) ([]byte, error) {
+	return readRegular(path, maxConfigSize, os.Stat, os.OpenFile)
 }
 
-func readRegular(path string, stat func(string) (os.FileInfo, error), open func(string, int, os.FileMode) (*os.File, error)) ([]byte, error) {
+func readRegular(path string, limit int64, stat func(string) (os.FileInfo, error), open func(string, int, os.FileMode) (*os.File, error)) ([]byte, error) {
 	info, err := stat(path)
 	if err != nil {
 		return nil, fmt.Errorf("project file %q: %w", path, err)
@@ -90,9 +103,9 @@ func readRegular(path string, stat func(string) (os.FileInfo, error), open func(
 		return nil, fmt.Errorf("project file %q changed while opening", path)
 	}
 
-	data, err := io.ReadAll(io.LimitReader(f, maxSize+1))
-	if len(data) > maxSize {
-		return nil, fmt.Errorf("project file %q exceeds 1 MiB", path)
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("project file %q exceeds %d MiB", path, limit>>20)
 	}
 
 	return data, err
