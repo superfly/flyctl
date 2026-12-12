@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/gofrs/flock"
@@ -68,6 +69,41 @@ func TestMigrateAgentConfigs(t *testing.T) {
 			require.NotContains(t, entries, "old/~one")
 		})
 	}
+}
+
+func TestCodexMigrationRequiresHostedEntry(t *testing.T) {
+	_, home, _, _, _, _ := harness(t)
+	path := filepath.Join(home, ".codex", "config.toml")
+	local := []byte("[mcp_servers.flyctl]\ncommand = 'fly'\nargs = ['mcp', 'server']")
+	writeExisting(t, path, local, 0o600)
+	plans, err := PlanMCPMigration(home, nil, "codex", true)
+	require.NoError(t, err)
+	require.Len(t, plans, 1)
+	require.Equal(t, "conflict", plans[0].Action)
+	require.NoError(t, plans[0].Apply(t.Context()))
+	require.Empty(t, plans[0].Backup)
+	require.Equal(t, local, readFile(t, path))
+
+	both := append(local, "\n[mcp_servers.fly]\nurl = 'https://mcp.fly.io'\n"...)
+	writeExisting(t, path, both, 0o600)
+	plans, err = PlanMCPMigration(home, nil, "codex", true)
+	require.NoError(t, err)
+	require.Len(t, plans, 1)
+	require.Equal(t, "remove", plans[0].Action)
+	require.NoError(t, plans[0].Apply(t.Context()))
+	require.Equal(t, both, readFile(t, plans[0].Backup))
+	require.Equal(t, "[mcp_servers.fly]\nurl = 'https://mcp.fly.io'", strings.TrimSpace(string(readFile(t, path))))
+}
+
+func TestMigrationSkipsOpenCodeWithoutMCP(t *testing.T) {
+	_, home, _, _, _, _ := harness(t)
+	path := opencodeMCPPath(home)
+	original := []byte(`{"model":"example/model"}`)
+	writeExisting(t, path, original, 0o600)
+	plans, err := PlanMCPMigration(home, nil, "", false)
+	require.NoError(t, err)
+	require.Empty(t, plans)
+	require.Equal(t, original, readFile(t, path))
 }
 
 func TestCursorMigrationLocksBothConfigs(t *testing.T) {

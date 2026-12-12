@@ -60,6 +60,11 @@ func TestMigrateLegacyCursor(t *testing.T) {
 	got, err := os.ReadFile(old)
 	require.NoError(t, err)
 	require.Equal(t, before, got)
+
+	// Both files can contain local entries. Clean them up in one invocation.
+	require.NoError(t, UpdateConfig(ctx, current, "mcpServers", "second", executable, []string{"mcp", "server"}))
+	currentBefore, err := os.ReadFile(current)
+	require.NoError(t, err)
 	require.NoError(t, flags.Set("remove-local", "true"))
 	require.NoError(t, flags.Set("agent", ""))
 	require.ErrorContains(t, migrateClients(ctx, fixtureDir), "--agent")
@@ -70,13 +75,20 @@ func TestMigrateLegacyCursor(t *testing.T) {
 	require.NotContains(t, string(got), `"flyctl":`)
 	require.Contains(t, string(got), "private-value")
 	require.Contains(t, string(got), "legacy-http")
+	got, err = os.ReadFile(current)
+	require.NoError(t, err)
+	require.JSONEq(t, string(data), string(got))
 	require.NoError(t, migrateClients(ctx, fixtureDir))
 	backups, err := filepath.Glob(filepath.Join(state, "mcp-*.bak"))
 	require.NoError(t, err)
-	require.Len(t, backups, 1)
-	backup, err := os.ReadFile(backups[0])
-	require.NoError(t, err)
-	require.Equal(t, before, backup)
+	require.Len(t, backups, 2)
+	var saved [][]byte
+	for _, path := range backups {
+		backup, err := os.ReadFile(path)
+		require.NoError(t, err)
+		saved = append(saved, backup)
+	}
+	require.ElementsMatch(t, [][]byte{before, currentBefore}, saved)
 }
 
 func TestMigrateUnsupportedClients(t *testing.T) {
