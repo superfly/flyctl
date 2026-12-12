@@ -1,21 +1,34 @@
 package mcp
 
 import (
+	"bufio"
 	"context"
+	"encoding/json"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/spf13/cobra"
+	"github.com/superfly/flyctl/helpers"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/command"
 	mcpProxy "github.com/superfly/flyctl/internal/command/mcp/proxy"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flag/flagnames"
+	flyProxy "github.com/superfly/flyctl/proxy"
+)
+
+const (
+	inspectorProxyInfoFileEnvKey = "FLYCTL_INTERNAL_MCP_PROXY_INFO_FILE"
+	inspectorProxyInfoFilePrefix = "flyctl-mcp-proxy-info-"
+	maxInspectorProxyInfoSize    = 64 << 10
 )
 
 var sharedProxyFlags = flag.Set{
@@ -169,6 +182,13 @@ func getInfo(ctx context.Context) mcpProxy.ProxyInfo {
 
 func runProxy(ctx context.Context) error {
 	proxyInfo := getInfo(ctx)
+	handedOffInfo, err := consumeInspectorProxyInfo()
+	if err != nil {
+		return fmt.Errorf("reading MCP Inspector proxy configuration: %w", err)
+	}
+	if handedOffInfo != nil {
+		proxyInfo = *handedOffInfo
+	}
 
 	return runProxyOrInspect(ctx, proxyInfo, flag.GetBool(ctx, "inspector"))
 }
@@ -187,6 +207,16 @@ func entryArg(entry map[string]any, name string) string {
 	}
 
 	return ""
+}
+
+func mcpProxyInfoFromEntry(entry map[string]any) mcpProxy.ProxyInfo {
+	proxyInfo := mcpProxy.ProxyInfo{Mode: "passthru"}
+	proxyInfo.Url, _ = entry["url"].(string)
+	proxyInfo.BearerToken, _ = entry["bearer-token"].(string)
+	proxyInfo.User = entryArg(entry, "--user")
+	proxyInfo.Password = entryArg(entry, "--password")
+
+	return proxyInfo
 }
 
 func runInspect(ctx context.Context) error {
@@ -247,35 +277,20 @@ func runProxyOrInspect(ctx context.Context, proxyInfo mcpProxy.ProxyInfo, inspec
 			return fmt.Errorf("failed to find executable: %w", err)
 		}
 
-		args := []string{"@modelcontextprotocol/inspector@latest", flyctl, "mcp", "proxy", "--url", proxyInfo.Url}
-
-		if proxyInfo.BearerToken != "" {
-			args = append(args, "--bearer-token", proxyInfo.BearerToken)
+		proxyInfoPath, cleanup, err := writeInspectorProxyInfo(proxyInfo)
+		if err != nil {
+			return fmt.Errorf("preparing MCP Inspector proxy configuration: %w", err)
 		}
-		if proxyInfo.User != "" {
-			args = append(args, "--user", proxyInfo.User)
-		}
-		if proxyInfo.Password != "" {
-			args = append(args, "--password", proxyInfo.Password)
-		}
-		if proxyInfo.Instance != "" {
-			args = append(args, "--instance", proxyInfo.Instance)
-		}
-		switch proxyInfo.Mode {
-		case "sse":
-			args = append(args, "--sse")
-		case "stream":
-			args = append(args, "--stream")
-		}
-		if proxyInfo.Timeout > 0 {
-			args = append(args, "--timeout", fmt.Sprintf("%d", proxyInfo.Timeout))
-		}
-		if proxyInfo.Ping {
-			args = append(args, "--ping")
-		}
+		defer cleanup()
 
 		// Launch MCP inspector
+		args := []string{"@modelcontextprotocol/inspector@latest"}
+		for _, assignment := range inspectorTempEnv(proxyInfoPath) {
+			args = append(args, "-e", assignment)
+		}
+		args = append(args, "-e", inspectorProxyInfoFileEnvKey+"="+proxyInfoPath, flyctl, "mcp", "proxy")
 		cmd := exec.Command("npx", args...)
+		cmd.Env = withoutEnv(os.Environ(), inspectorProxyInfoFileEnvKey)
 		cmd.Stdin = os.Stdin
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
@@ -325,6 +340,121 @@ func runProxyOrInspect(ctx context.Context, proxyInfo mcpProxy.ProxyInfo, inspec
 	return nil
 }
 
+func writeInspectorProxyInfo(proxyInfo mcpProxy.ProxyInfo) (string, func(), error) {
+	data, err := json.Marshal(proxyInfo)
+	if err != nil {
+		return "", nil, err
+	}
+	if len(data) > maxInspectorProxyInfoSize {
+		return "", nil, fmt.Errorf("MCP Inspector proxy configuration is too large")
+	}
+
+	placeholder, err := os.CreateTemp("", inspectorProxyInfoFilePrefix+"*")
+	if err != nil {
+		return "", nil, err
+	}
+	path, err := filepath.Abs(placeholder.Name())
+	if err != nil {
+		_ = placeholder.Close()
+		_ = os.Remove(placeholder.Name())
+
+		return "", nil, err
+	}
+	cleanup := func() {
+		_ = placeholder.Close()
+		_ = os.Remove(path)
+	}
+	if err := placeholder.Close(); err != nil {
+		cleanup()
+
+		return "", nil, err
+	}
+	if err := helpers.WriteFileAtomically(path, data, 0o600); err != nil {
+		cleanup()
+
+		return "", nil, err
+	}
+
+	return path, cleanup, nil
+}
+
+// consumeInspectorProxyInfo removes the handoff from this child's environment,
+// but leaves the file for sibling proxy processes the Inspector may start after
+// a reconnect. The Inspector launcher removes it when npx exits.
+func consumeInspectorProxyInfo() (*mcpProxy.ProxyInfo, error) {
+	path, ok := os.LookupEnv(inspectorProxyInfoFileEnvKey)
+	if !ok {
+		return nil, nil
+	}
+	if err := os.Unsetenv(inspectorProxyInfoFileEnvKey); err != nil {
+		return nil, err
+	}
+	file, info, err := openInspectorProxyInfoFile(path)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	data, err := io.ReadAll(io.LimitReader(file, maxInspectorProxyInfoSize+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxInspectorProxyInfoSize || info.Size() > maxInspectorProxyInfoSize {
+		return nil, fmt.Errorf("MCP Inspector proxy configuration %q is too large", path)
+	}
+
+	var proxyInfo mcpProxy.ProxyInfo
+	if err := json.Unmarshal(data, &proxyInfo); err != nil {
+		return nil, err
+	}
+
+	return &proxyInfo, nil
+}
+
+func openInspectorProxyInfoFile(path string) (*os.File, os.FileInfo, error) {
+	tempDir, err := filepath.Abs(os.TempDir())
+	if err != nil {
+		return nil, nil, err
+	}
+	if !filepath.IsAbs(path) || filepath.Clean(path) != path {
+		return nil, nil, fmt.Errorf("invalid MCP Inspector proxy configuration path %q", path)
+	}
+	if filepath.Dir(path) != tempDir || !strings.HasPrefix(filepath.Base(path), inspectorProxyInfoFilePrefix) {
+		return nil, nil, fmt.Errorf("invalid MCP Inspector proxy configuration path %q", path)
+	}
+
+	linkInfo, err := os.Lstat(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	if !linkInfo.Mode().IsRegular() {
+		return nil, nil, fmt.Errorf("MCP Inspector proxy configuration %q is not a regular file", path)
+	}
+
+	file, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	info, err := file.Stat()
+	if err != nil {
+		_ = file.Close()
+
+		return nil, nil, err
+	}
+	if !info.Mode().IsRegular() || !os.SameFile(linkInfo, info) {
+		_ = file.Close()
+
+		return nil, nil, fmt.Errorf("MCP Inspector proxy configuration %q changed while opening", path)
+	}
+	if err := validateInspectorProxyInfoPermissions(file, info); err != nil {
+		_ = file.Close()
+
+		return nil, nil, err
+	}
+
+	return file, info, nil
+}
+
 // resolveProxy starts the proxy process and returns the new URL
 func resolveProxy(ctx context.Context, originalUrl string) (string, *exec.Cmd, error) {
 	appName := flag.GetString(ctx, "app")
@@ -356,12 +486,6 @@ func resolveProxy(ctx context.Context, originalUrl string) (string, *exec.Cmd, e
 		return "", nil, fmt.Errorf("unsupported URL scheme: %s", parsedURL.Scheme)
 	}
 
-	// get an available port on the local machine
-	localPort, err := getAvailablePort()
-	if err != nil {
-		return "", nil, fmt.Errorf("error getting available port: %w", err)
-	}
-
 	remoteHost := parsedURL.Hostname()
 
 	remotePort := parsedURL.Port()
@@ -374,7 +498,7 @@ func resolveProxy(ctx context.Context, originalUrl string) (string, *exec.Cmd, e
 		}
 	}
 
-	ports := fmt.Sprintf("%d:%s", localPort, remotePort)
+	ports := fmt.Sprintf("0:%s", remotePort)
 
 	flyctl, err := os.Executable()
 	if err != nil {
@@ -382,36 +506,86 @@ func resolveProxy(ctx context.Context, originalUrl string) (string, *exec.Cmd, e
 	}
 
 	cmd := exec.Command(flyctl, "proxy", ports, remoteHost, "--quiet", "--app", appName)
+	cmd.Env = append(withoutEnv(os.Environ(), flyProxy.ReadyAddressEnvKey), flyProxy.ReadyAddressEnvKey+"=1")
 	cmd.Stdin = nil
-	cmd.Stdout = os.Stderr
 	cmd.Stderr = os.Stderr
+	readyReader, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", nil, fmt.Errorf("preparing fly proxy readiness: %w", err)
+	}
+	defer readyReader.Close()
 
 	if err := cmd.Start(); err != nil {
-		log.Fatalf("Error running subprocess: %v", err)
+		return "", nil, fmt.Errorf("starting fly proxy: %w", err)
+	}
+	localAddress, err := waitForProxyReady(ctx, readyReader)
+	if err != nil {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+
+		return "", nil, err
 	}
 
 	bindAddr := flag.GetBindAddr(ctx)
+	_, localPort, err := net.SplitHostPort(localAddress)
+	if err != nil {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
 
-	parsedURL.Host = net.JoinHostPort(bindAddr, fmt.Sprintf("%d", localPort))
+		return "", nil, fmt.Errorf("invalid fly proxy address %q: %w", localAddress, err)
+	}
+	port, err := strconv.Atoi(localPort)
+	if err != nil || port < 1 || port > 65535 {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+
+		return "", nil, fmt.Errorf("invalid fly proxy port %q", localPort)
+	}
+	parsedURL.Host = net.JoinHostPort(bindAddr, localPort)
 
 	return parsedURL.String(), cmd, nil
 }
 
-// getAvailablePort finds an available port on the local machine
-func getAvailablePort() (int, error) {
-	addr, err := net.ResolveTCPAddr("tcp", "localhost:0")
-
-	if err != nil {
-		return 0, err
+func waitForProxyReady(ctx context.Context, reader io.Reader) (string, error) {
+	type result struct {
+		address string
+		err     error
 	}
+	resultc := make(chan result, 1)
+	go func() {
+		scanner := bufio.NewScanner(reader)
+		for scanner.Scan() {
+			address, ok := strings.CutPrefix(scanner.Text(), flyProxy.ReadyAddressPrefix)
+			if !ok {
+				continue
+			}
+			if address == "" || strings.ContainsAny(address, "\r\n") {
+				resultc <- result{err: fmt.Errorf("invalid fly proxy readiness response")}
 
-	listener, err := net.ListenTCP("tcp", addr)
+				return
+			}
+			resultc <- result{address: address}
 
-	if err != nil {
-		return 0, err
+			return
+		}
+		err := scanner.Err()
+		if err == nil {
+			err = io.ErrUnexpectedEOF
+		}
+		resultc <- result{err: err}
+	}()
+
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case result := <-resultc:
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if result.err != nil {
+			return "", fmt.Errorf("reading fly proxy readiness: %w", result.err)
+		}
+
+		return result.address, nil
 	}
-
-	defer listener.Close()
-
-	return listener.Addr().(*net.TCPAddr).Port, nil
 }

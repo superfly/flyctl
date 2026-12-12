@@ -23,6 +23,7 @@ import (
 	"github.com/docker/docker/pkg/streamformatter"
 	"github.com/moby/buildkit/client"
 	"github.com/moby/buildkit/exporter/containerimage/exptypes"
+	"github.com/moby/buildkit/identity"
 	"github.com/moby/buildkit/session/secrets/secretsprovider"
 	"github.com/oklog/ulid/v2"
 	"github.com/opencontainers/go-digest"
@@ -475,7 +476,7 @@ func solveOptFromImageOptions(opts ImageOptions, dockerfilePath string, buildArg
 	}, nil
 }
 
-func runBuildKitBuild(ctx context.Context, docker *dockerclient.Client, opts ImageOptions, dockerfilePath string, buildArgs map[string]*string, refreshBuilderAuth bool) (string, error) {
+func runBuildKitBuild(ctx context.Context, docker *dockerclient.Client, opts ImageOptions, dockerfilePath string, buildArgs map[string]*string, remoteHTTPS bool) (string, error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "build_image",
 		trace.WithAttributes(opts.ToSpanAttributes()...),
 		trace.WithAttributes(attribute.String("type", "buildkit")),
@@ -484,22 +485,32 @@ func runBuildKitBuild(ctx context.Context, docker *dockerclient.Client, opts Ima
 
 	// Connect to Docker Engine's embedded Buildkit.
 	var builderPassword func() string
-	if refreshBuilderAuth {
+	if remoteHTTPS {
 		builderPassword = config.Tokens(ctx).Docker
 	}
-	dialer := func(ctx context.Context, _ string) (net.Conn, error) {
+	dialer := client.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
 		return dialDockerBuildkit(ctx, docker, opts.AppName, builderPassword)
-	}
-	bc, err := client.New(buildkitTracingContext(ctx), "", client.WithContextDialer(dialer))
+	})
+	bc, err := client.New(buildkitTracingContext(ctx), "", dialer)
 	if err != nil {
 		return "", err
 	}
+
+	// BuildKit's session and status streams can outlive the build context.
+	// Closing the client also cancels any pending gRPC connection attempt.
+	closeClient := func() { _ = bc.Close() }
+	stop := context.AfterFunc(ctx, closeClient)
+	defer func() {
+		if stop() {
+			closeClient()
+		}
+	}()
 
 	// Build the image.
 	statusCh := make(chan *client.SolveStatus)
 	eg, ctx := errgroup.WithContext(ctx)
 	eg.Go(newDisplay(statusCh))
-	var res *client.SolveResponse
+	var imageID string
 	eg.Go(func() error {
 		options, err := solveOptFromImageOptions(opts, dockerfilePath, buildArgs)
 		if err != nil {
@@ -519,10 +530,20 @@ func runBuildKitBuild(ctx context.Context, docker *dockerclient.Client, opts Ima
 			secretsprovider.FromMap(secrets),
 		)
 
-		res, err = bc.Solve(ctx, nil, options, statusCh)
+		options.Ref = identity.NewID()
+		res, err := bc.Solve(ctx, nil, options, statusCh)
 		if err != nil {
+			if remoteHTTPS && ctx.Err() == nil && opts.ImageLabel == "" && deploymentLabel(opts.Tag) && solveDisconnected(err) {
+				imageID = completedDockerSolve(ctx, dialer, docker, options.Ref, opts.Tag)
+				span.SetAttributes(attribute.Bool("buildkit.solve.recovered", imageID != ""))
+				if imageID != "" {
+					return nil
+				}
+			}
+
 			return err
 		}
+		imageID = res.ExporterResponse[exptypes.ExporterImageDigestKey]
 
 		return nil
 	})
@@ -532,7 +553,7 @@ func runBuildKitBuild(ctx context.Context, docker *dockerclient.Client, opts Ima
 		return "", err
 	}
 
-	return res.ExporterResponse[exptypes.ExporterImageDigestKey], nil
+	return imageID, nil
 }
 
 func pushToFlyWithDigest(ctx context.Context, docker *dockerclient.Client, streams *iostreams.IOStreams, tag string) (pushed digest.Digest, err error) {

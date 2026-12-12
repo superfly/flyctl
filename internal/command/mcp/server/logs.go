@@ -3,6 +3,7 @@ package mcpServer
 var LogCommands = []FlyCommand{
 	{
 		ToolName:        "fly-logs",
+		Access:          ToolAccessReadOnly,
 		ToolDescription: "Get logs for a Fly.io app or specific machine",
 		ToolArgs: map[string]FlyArg{
 			"app": {

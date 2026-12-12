@@ -55,6 +55,11 @@ func (state *launchState) Launch(ctx context.Context) (err error) {
 
 	planStep := plan.GetPlanStep(ctx)
 	createdAppName := ""
+	if planStep == "" || planStep == "generate" {
+		if err = state.satisfyScannerBeforeLaunch(ctx); err != nil {
+			return err
+		}
+	}
 
 	if !noCreateApp(ctx) && (planStep == "" || planStep == "create") {
 		app, err := state.createApp(ctx)
@@ -532,6 +537,13 @@ func findFreeAppName(ctx context.Context, prefix string) (string, bool) {
 	return "", false
 }
 
+func (state *launchState) appNameSource() string {
+	if state.PlanSource != nil && state.PlanSource.appNameSource != "" {
+		return state.PlanSource.appNameSource
+	}
+	return "launch plan"
+}
+
 // createApp creates the fly.io app for the plan
 func (state *launchState) createApp(ctx context.Context) (*fly.App, error) {
 	org, err := state.orgCompact(ctx)
@@ -539,11 +551,11 @@ func (state *launchState) createApp(ctx context.Context) (*fly.App, error) {
 		return nil, err
 	}
 
-	flapsClient := flapsutil.ClientFromContext(ctx)
-	app, err := flapsClient.CreateApp(requestauth.WithOrganizations(ctx, org.InternalNumericID), flaps.CreateAppRequest{
+	appCtx := requestauth.WithOrganizations(ctx, org.InternalNumericID)
+	app, err := flapsutil.CreateApp(appCtx, flaps.CreateAppRequest{
 		Name: state.Plan.AppName,
 		Org:  org.Slug,
-	})
+	}, state.appNameSource())
 	if flaps.IsNameTakenError(err) && appNameIsDerived(state.PlanSource) {
 		// The name came from the directory, not from the user, and app names
 		// are global: pick a free one instead of failing the launch.
@@ -561,14 +573,14 @@ func (state *launchState) createApp(ctx context.Context) (*fly.App, error) {
 			state.appConfig.AppName = name
 			state.PlanSource.appNameSource = "generated"
 
-			app, err = flapsClient.CreateApp(requestauth.WithOrganizations(ctx, org.InternalNumericID), flaps.CreateAppRequest{Name: name, Org: org.Slug})
+			app, err = flapsutil.CreateApp(appCtx, flaps.CreateAppRequest{Name: name, Org: org.Slug}, state.appNameSource())
 		}
 	}
 	if err != nil {
 		return nil, err
 	}
 
-	if err := flapsClient.WaitForApp(requestauth.WithOrganizations(ctx, org.InternalNumericID), app.Name); err != nil {
+	if err := flapsutil.WaitForApp(appCtx, app.Name); err != nil {
 		return nil, err
 	}
 

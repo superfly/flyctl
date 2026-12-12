@@ -12,7 +12,23 @@ import (
 	"time"
 
 	sprites "github.com/superfly/sprites-go"
+	"go.opentelemetry.io/otel/propagation"
 )
+
+// sprites2APIVersion is the Sprites API version whose request and reply
+// shapes the services and logs commands use. A request without a version
+// header gets the Sprites 1 shapes, even for a Sprites 2 sprite.
+const sprites2APIVersion = "2026-12-01"
+
+// sprites2APIKey marks a context whose API requests ask for sprites2APIVersion.
+type sprites2APIKey struct{}
+
+// withSprites2API returns ctx with every apiCall, apiStream and getJSON made
+// under it sending the Sprites-Api-Version header for sprites2APIVersion.
+// Use it only for requests to a sprite requireSprites2 has let through.
+func withSprites2API(ctx context.Context) context.Context {
+	return context.WithValue(ctx, sprites2APIKey{}, true)
+}
 
 // apiHeaderTimeout bounds how long apiCall waits for the API to start its
 // reply, so a request the API never answers fails rather than hangs.
@@ -73,6 +89,10 @@ func (s *session) send(ctx context.Context, client *http.Client, method, path st
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	if ctx.Value(sprites2APIKey{}) != nil {
+		req.Header.Set("Sprites-Api-Version", sprites2APIVersion)
+	}
+	propagation.TraceContext{}.Inject(ctx, propagation.HeaderCarrier(req.Header))
 
 	resp, err := client.Do(req)
 	if err != nil {

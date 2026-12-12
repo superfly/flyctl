@@ -59,6 +59,23 @@ func WorkflowStep[T any](ctx context.Context, name string, run func(context.Cont
 	return result, err
 }
 
+// WorkflowStepWithCode records the operation fallback before the phase closes,
+// so the phase and caller retain the same cause. Specific codes and cancellation win.
+func WorkflowStepWithCode[T any](ctx context.Context, name string, code WorkflowErrorCode, run func(context.Context) (T, error)) (T, error) {
+	return WorkflowStep(ctx, name, func(ctx context.Context) (T, error) {
+		value, err := run(ctx)
+		return value, WithWorkflowErrorFallback(err, code)
+	})
+}
+
+// WorkflowPhaseWithCode is the error-only form of WorkflowStepWithCode.
+func WorkflowPhaseWithCode(ctx context.Context, name string, code WorkflowErrorCode, run func(context.Context) error) error {
+	_, err := WorkflowStepWithCode(ctx, name, code, func(ctx context.Context) (struct{}, error) {
+		return struct{}{}, run(ctx)
+	})
+	return err
+}
+
 // StartWorkflowPhase returns a completion function for a phase that finishes asynchronously.
 func StartWorkflowPhase(ctx context.Context, name string) (context.Context, func(error)) {
 	if ctx.Value(workflowContextKey{}) == nil {
@@ -80,8 +97,10 @@ func WorkflowPhase(ctx context.Context, name string, run func(context.Context) e
 func finishWorkflowSpan(ctx context.Context, span trace.Span, err error) {
 	defer span.End()
 	if err != nil {
+		recordWireGuardFailure(span, err)
 		code := WorkflowErrorCodeFor(err)
 		span.SetAttributes(attribute.String("workflow.error.code", code.String()))
+		span.SetAttributes(workflowErrorDetails(err)...)
 		if code == WorkflowErrorCanceled || code == WorkflowErrorDeadlineExceeded {
 			recordWorkflowCancellation(ctx, span)
 		}

@@ -21,7 +21,90 @@ import (
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
+
+type namedImageBuilder struct {
+	name string
+	run  imageBuilderFunc
+}
+
+func (b *namedImageBuilder) Name() string { return b.name }
+
+func (b *namedImageBuilder) Run(ctx context.Context, factory *dockerClientFactory, streams *iostreams.IOStreams, opts ImageOptions, build *build) (*DeploymentImage, string, error) {
+	return b.run(ctx, factory, streams, opts, build)
+}
+
+func TestDepotFallback(t *testing.T) {
+	workerDeadline := &depotFallbackError{err: errDepotWorkerDeadline}
+	handshakeEOF := &depotFallbackError{err: status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: EOF"`)}
+	dockerErr := errors.New("Docker build failed")
+	for _, tc := range []struct {
+		name       string
+		depotErr   error
+		explicit   bool
+		noDocker   bool
+		cancel     bool
+		wantDocker bool
+		dockerErr  error
+	}{
+		{name: "persistent TLS EOF", depotErr: handshakeEOF, wantDocker: true},
+		{name: "worker deadline", depotErr: workerDeadline, wantDocker: true},
+		{name: "Docker fails after worker deadline", depotErr: workerDeadline, wantDocker: true, dockerErr: dockerErr},
+		{name: "explicit Depot", depotErr: workerDeadline, explicit: true},
+		{name: "no configured Docker strategy", depotErr: workerDeadline, noDocker: true},
+		{name: "caller canceled", depotErr: workerDeadline, cancel: true},
+		{name: "unclassified deadline", depotErr: context.DeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{})
+			streams, _, _, stderr := iostreams.Test()
+			depot := &namedImageBuilder{name: "depot.dev", run: func(context.Context, *dockerClientFactory, *iostreams.IOStreams, ImageOptions, *build) (*DeploymentImage, string, error) {
+				if tc.cancel {
+					cancel()
+				}
+				return nil, "", tc.depotErr
+			}}
+			strategies := []imageBuilder{depot}
+			var dockerRuns int
+			if !tc.noDocker {
+				strategies = append(strategies, &namedImageBuilder{name: "Dockerfile", run: func(context.Context, *dockerClientFactory, *iostreams.IOStreams, ImageOptions, *build) (*DeploymentImage, string, error) {
+					dockerRuns++
+					if tc.dockerErr != nil {
+						return nil, "", tc.dockerErr
+					}
+					return &DeploymentImage{ID: "sha256:image"}, "", nil
+				}})
+			}
+			resolver := &Resolver{
+				appName:       "app",
+				dockerFactory: &dockerClientFactory{mode: DockerDaemonTypeDepot | DockerDaemonTypeRemote, appName: "app"},
+			}
+			if !tc.explicit {
+				resolver.depotFallback = new(DepotFallback)
+			}
+			image, err := resolver.buildImageWithStrategies(ctx, streams, ImageOptions{AppName: "app"}, strategies, nil)
+			if !tc.wantDocker {
+				require.Zero(t, dockerRuns)
+				require.NotContains(t, stderr.String(), "retrying with a Docker builder")
+				require.ErrorIs(t, err, tc.depotErr)
+				return
+			}
+			require.Equal(t, 1, dockerRuns)
+			require.Contains(t, stderr.String(), "retrying with a Docker builder")
+			if tc.dockerErr != nil {
+				require.ErrorIs(t, err, tc.dockerErr)
+				require.Nil(t, image)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "sha256:image", image.ID)
+		})
+	}
+}
 
 // Deploy fails a build over to HTTPS only when it went over WireGuard, so an
 // org builder reached over WireGuard must count as such even when provisioning

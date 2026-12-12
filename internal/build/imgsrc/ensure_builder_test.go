@@ -14,6 +14,7 @@ import (
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/requestauth/authtest"
@@ -239,6 +240,22 @@ func TestValidateBuilderKind(t *testing.T) {
 	}
 }
 
+func TestDepotFallbackPreservesInvalidSharedBuilder(t *testing.T) {
+	for _, recreate := range []bool{false, true} {
+		ctx := flapsutil.NewContextWithClient(testingContext(t), &mock.FlapsClient{
+			ListAppsFunc: func(context.Context, flaps.ListAppsRequest) ([]flaps.App, error) {
+				return []flaps.App{{Name: "shared-builder"}}, nil
+			},
+			GetVolumesFunc: func(context.Context, string) ([]fly.Volume, error) { return nil, nil },
+			DeleteAppFunc:  func(context.Context, string) error { t.Fatal("deleted shared builder"); return nil },
+		})
+		p := NewProvisionerUiexOrg(&uiex.Organization{})
+		p.preserveExisting = true
+		_, _, err := p.EnsureBuilder(ctx, "iad", recreate)
+		require.ErrorIs(t, err, NoBuilderVolume)
+	}
+}
+
 func TestEnsureBuilderContinuesWhenInvalidBuilderWasAlreadyDeleted(t *testing.T) {
 	for _, tc := range []struct {
 		name, deleteError string
@@ -396,11 +413,12 @@ func testCreateBuilder(t *testing.T) {
 	}
 	p := NewProvisionerUiexOrg(org)
 
-	createAppShouldFail := false
+	var createAppErr error
 	allocateIPAddressShouldFail := false
 	apiClient := mock.Client{}
 
-	waitForAppShouldFail := false
+	var waitForAppErr error
+	deleted := 0
 	launchShouldFail := false
 	var launched *fly.MachineConfig
 	var volumeGuest *fly.MachineGuest
@@ -412,8 +430,8 @@ func testCreateBuilder(t *testing.T) {
 	flapsClient := mock.FlapsClient{
 		CreateAppFunc: func(ctx context.Context, req flaps.CreateAppRequest) (*flaps.App, error) {
 			assertOrg(ctx)
-			if createAppShouldFail {
-				return nil, errors.New("create app failed")
+			if createAppErr != nil {
+				return nil, createAppErr
 			}
 
 			return &flaps.App{
@@ -429,9 +447,12 @@ func testCreateBuilder(t *testing.T) {
 			return &flaps.AssignIPResponse{}, nil
 		},
 		WaitForAppFunc: func(ctx context.Context, name string) error {
-			if waitForAppShouldFail {
-				return errors.New("wait for app failed")
-			}
+			return waitForAppErr
+		},
+		DeleteAppFunc: func(ctx context.Context, name string) error {
+			assertOrg(ctx)
+			require.Equal(t, "builder", name)
+			deleted++
 
 			return nil
 		},
@@ -529,21 +550,36 @@ func testCreateBuilder(t *testing.T) {
 	assert.Empty(t, launched.Services[0].Ports[0].Handlers)
 	p.buildkitImage = ""
 
-	createAppShouldFail = true
+	createAppErr = errors.New("create app failed")
 	_, _, err = p.createBuilder(ctx, "ord", "builder")
 	assert.Error(t, err)
 
-	createAppShouldFail = false
+	createAppErr = &flaps.FlapsError{OriginalError: errors.New("unauthorized"), ResponseStatusCode: http.StatusForbidden}
+	_, _, err = p.createBuilder(ctx, "ord", "builder")
+	require.ErrorIs(t, err, createAppErr)
+	hint := flyerr.GetErrorSuggestion(err)
+	require.Contains(t, hint, `"builder" (remote builder) in organization "bigorg"`)
+	require.NotContains(t, hint, "cannot create another app")
+
+	createAppErr = nil
 	allocateIPAddressShouldFail = true
 	_, _, err = p.createBuilder(ctx, "ord", "builder")
 	assert.Error(t, err)
 
 	allocateIPAddressShouldFail = false
-	waitForAppShouldFail = true
+	waitForAppErr = errors.New("wait for app failed")
 	_, _, err = p.createBuilder(ctx, "ord", "builder")
-	assert.Error(t, err)
+	require.ErrorIs(t, err, waitForAppErr)
+	require.Empty(t, flyerr.GetErrorSuggestion(err))
 
-	waitForAppShouldFail = false
+	before := deleted
+	waitForAppErr = &flaps.FlapsError{OriginalError: errors.New("unauthorized"), ResponseStatusCode: http.StatusForbidden}
+	_, _, err = p.createBuilder(ctx, "ord", "builder")
+	require.ErrorIs(t, err, waitForAppErr)
+	require.Equal(t, before+1, deleted)
+	require.Contains(t, flyerr.GetErrorSuggestion(err), `"builder" (remote builder)`)
+
+	waitForAppErr = nil
 	createVolumeShouldFail = true
 	_, _, err = p.createBuilder(ctx, "ord", "builder")
 	assert.NoError(t, err)

@@ -21,7 +21,7 @@ func TestAlert(t *testing.T) {
 	r := h.run(t, runAlert, "alert", "--org", "acme")
 	require.NoError(t, r.err)
 	assert.Equal(t, `Spend alert:  $50.00
-Emails:       at $45.00 (90%) and $50.00 of this month's invoice, after credits
+Emails:       at $45.00 (90%) and $50.00 of this month's usage before credits
 To:           acme's admins and billing email
 This month:   $45.00 reached, $50.00 not reached
 `, r.stdout)
@@ -54,7 +54,7 @@ func TestAlertSet(t *testing.T) {
 
 	r := h.run(t, runAlertSet, "alert set", "50", "--org", "acme")
 	require.NoError(t, r.err)
-	assert.Contains(t, r.stdout, "Spend alert set to $50.00. We email acme's admins and billing email at $45.00 and at $50.00 of this month's invoice, after credits.\n")
+	assert.Contains(t, r.stdout, "Spend alert set to $50.00. We email acme's admins and billing email at $45.00 and at $50.00 of this month's usage before credits.\n")
 
 	r = h.run(t, runAlertSet, "alert set", "50", "--org", "acme", "--json")
 	require.NoError(t, r.err)

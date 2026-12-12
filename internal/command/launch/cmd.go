@@ -263,8 +263,7 @@ func getManifestArgument(ctx context.Context) (*LaunchManifest, error) {
 }
 
 // launchUiAvailable reports whether a recoverable error can wait for the Launch
-// UI. --yes and plan steps never offer the UI, so deferring there would replace
-// the real error with "launch can not continue with errors present".
+// UI. Modes that never offer the UI return the original error immediately.
 func launchUiAvailable(ctx context.Context) bool {
 	return plan.GetPlanStep(ctx) == "" &&
 		!flag.GetYes(ctx) &&
@@ -437,29 +436,6 @@ func run(ctx context.Context) (err error) {
 		}
 	}
 
-	// For "generate" step, allow command-line flags to override manifest values.
-	// This is necessary because buildManifest() is skipped when loading a manifest from file.
-	// The "generate" step specifically needs this because it's called after propose/create steps,
-	// and the deployer wrapper needs to be able to override specific values without re-proposing.
-	if launchManifest != nil && planStep == "generate" {
-		// Override org if --org flag was provided
-		if orgRequested := flag.GetOrg(ctx); orgRequested != "" {
-			launchManifest.Plan.OrgSlug = orgRequested
-		}
-
-		// Override app name if --app flag was provided
-		// This allows explicit override while preserving manifest value by default
-		if appRequested := flag.GetApp(ctx); appRequested != "" && flag.IsSpecified(ctx, "app") {
-			launchManifest.Plan.AppName = appRequested
-		}
-
-		// Override region if --region flag was provided
-		if regionRequested := flag.GetRegion(ctx); regionRequested != "" && flag.IsSpecified(ctx, "region") {
-			launchManifest.Plan.RegionCode = regionRequested
-		}
-
-	}
-
 	if launchManifest != nil {
 		normalizeLoadedManifest(ctx, launchManifest)
 	}
@@ -488,7 +464,6 @@ func run(ctx context.Context) (err error) {
 		return err
 	}
 
-	incompleteLaunchManifest := false
 	canEnterUi := launchUiAvailable(ctx)
 
 	recoverableErrors := recoverableErrorBuilder{canEnterUi: canEnterUi}
@@ -639,15 +614,18 @@ func run(ctx context.Context) (err error) {
 	if errors := recoverableErrors.build(); errors != "" {
 
 		fmt.Fprintf(io.ErrOut, "\n%s\n%s\n", aurora.Reverse(aurora.Red("The following problems must be fixed in the Launch UI:")), errors)
-		incompleteLaunchManifest = true
 		unresolved = &recoverableErrors
 	}
 
 	editInUi := false
+	uiOutcome := "unavailable"
 	if !flag.GetBool(ctx, "yes") && planStep == "" {
 		colorize := io.ColorScheme()
-		if incompleteLaunchManifest {
+		if unresolved != nil {
 			editInUi, err = prompt.ConfirmYes(ctx, "Would you like to continue in the web UI?")
+			if err == nil && !editInUi {
+				uiOutcome = "declined"
+			}
 		} else {
 			editInUi, err = prompt.Confirm(ctx, colorize.Yellow("Do you want to tweak these settings before proceeding?"))
 		}
@@ -670,14 +648,15 @@ func run(ctx context.Context) (err error) {
 		// The plan may have reached the UI with a region placements rejected.
 		status.Region = state.Plan.RegionCode
 		unresolved = nil
-	} else if incompleteLaunchManifest {
-		// UI was required to reconcile launch issues, but user denied. Abort.
-		return errors.New("launch can not continue with errors present")
+	} else if unresolved != nil {
+		failure := incompletePlanError{problems: unresolved, uiOutcome: uiOutcome}
+		span.SetAttributes(failure.traceAttributes()...)
+		return failure
 	}
 
 	err = state.Launch(ctx)
 	if err != nil {
-		return err
+		return flapsutil.WithAppAuthorizationHint(ctx, err, state.Plan.AppName, state.appNameSource())
 	}
 
 	if flag.GetBool(ctx, "attach") && parentConfig != nil && !noCreateApp(ctx) {
@@ -699,7 +678,7 @@ func run(ctx context.Context) (err error) {
 			flapsClient := flapsutil.ClientFromContext(parentCtx)
 			err = appsecrets.Update(parentCtx, flapsClient, parentConfig.AppName, exports, nil)
 			if err != nil {
-				return err
+				return flapsutil.WithAppAuthorizationHint(parentCtx, err, parentConfig.AppName, "parent app configuration")
 			}
 
 			fmt.Fprintf(io.Out, "Set secrets on %s: %s\n", parentConfig.AppName, strings.Join(lo.Keys(exports), ", "))
@@ -707,6 +686,36 @@ func run(ctx context.Context) (err error) {
 	}
 
 	return nil
+}
+
+// The CLI renders Description and Suggestion locally. Error is also recorded
+// in traces, so it only includes the UI outcome.
+type incompletePlanError struct {
+	problems  *recoverableErrorBuilder
+	uiOutcome string
+}
+
+func (e incompletePlanError) Error() string {
+	return "launch plan is incomplete (Launch UI " + e.uiOutcome + ")"
+}
+
+func (e incompletePlanError) Description() string {
+	return strings.TrimSuffix(e.problems.build(), "\n")
+}
+
+func (e incompletePlanError) Suggestion() string {
+	return "Correct the settings above and rerun fly launch, or continue in the Launch UI from an interactive terminal."
+}
+
+func (e incompletePlanError) traceAttributes() []attribute.KeyValue {
+	fields := make([]string, 0, len(e.problems.errors))
+	for _, problem := range e.problems.errors {
+		fields = append(fields, problem.field)
+	}
+	return []attribute.KeyValue{
+		attribute.StringSlice("launch.incomplete_plan.fields", fields),
+		attribute.String("launch.incomplete_plan.ui_outcome", e.uiOutcome),
+	}
 }
 
 // familyToAppType returns a string that describes the app type based on the source info

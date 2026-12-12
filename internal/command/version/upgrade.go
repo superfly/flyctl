@@ -32,7 +32,8 @@ changes when you already have the latest version.
 Whether there's a newer release is decided by your update channel. Homebrew
 installs then run ` + "`brew upgrade flyctl`" + ` and get the version Homebrew has.
 Other installs get the channel's latest release from the Fly.io install
-script; flyctl must be in the
+metadata, verify the matching GitHub release archive, and install it directly;
+flyctl must be in the
 install directory (FLYCTL_INSTALL, or ~/.fly by default).`
 	)
 
@@ -79,7 +80,7 @@ func runUpgrade(ctx context.Context) error {
 
 	homebrew := update.IsUnderHomebrew()
 
-	if err = update.UpgradeInPlace(ctx, io, release.Prerelease, false); err != nil {
+	if err = update.UpgradeInPlace(ctx, io, release, false); err != nil {
 		return err
 	}
 

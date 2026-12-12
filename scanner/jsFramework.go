@@ -75,7 +75,6 @@ func configureJsFramework(sourceDir string, config *ScannerConfig) (*SourceInfo,
 	if err != nil {
 		return nil, nil
 	} else {
-		// Unmarshal merges into an existing map, so drop what an earlier scan read.
 		packageJson = nil
 		err = json.Unmarshal(data, &packageJson)
 		if err != nil {
@@ -353,55 +352,45 @@ func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchP
 		}
 
 		_, err = os.Stat("node_modules")
-		if errors.Is(err, fs.ErrNotExist) {
-			// no existing node_modules directory: run package directly
-			args = []string{"npx", "--yes", "@flydotio/dockerfile@latest"}
-
-			// add additional flags from launch command
-			if len(flags) > 0 {
-				args = append(args, flags...)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			args = []string{"npx", "--yes"}
+		case absFileExists("bun.lockb"):
+			args = []string{"bun", "add", "-d"}
+		case absFileExists("pnpm-lock.yaml"):
+			args = []string{"pnpm", "add", "-D"}
+			if absFileExists("pnpm-workspace.yaml") {
+				args = []string{"pnpm", "add", "-w", "-D"}
 			}
-		} else {
-			// build command to install package using preferred package manager
-			args = []string{"npm", "install", "@flydotio/dockerfile@latest", "--save-dev"}
-
-			_, err = os.Stat("yarn.lock")
-			if !errors.Is(err, fs.ErrNotExist) {
-				args = []string{"yarn", "add", "@flydotio/dockerfile@latest", "--dev"}
-			}
-
-			_, err = os.Stat("pnpm-lock.yaml")
-			if !errors.Is(err, fs.ErrNotExist) {
-
-				_, err = os.Stat("pnpm-workspace.yaml")
-				if errors.Is(err, fs.ErrNotExist) {
-					args = []string{"pnpm", "add", "-D", "@flydotio/dockerfile@latest"}
-				} else {
-					args = []string{"pnpm", "add", "-w", "-D", "@flydotio/dockerfile@latest"}
-				}
-			}
-
-			_, err = os.Stat("bun.lockb")
-			if !errors.Is(err, fs.ErrNotExist) {
-				args = []string{"bun", "add", "-d", "@flydotio/dockerfile@latest"}
-			}
+		case absFileExists("yarn.lock"):
+			args = []string{"yarn", "add", "--dev"}
+		default:
+			args = []string{"npm", "install", "--save-dev"}
 		}
 
-		// check first to see if the package is already installed
-		installed := false
-
-		deps, ok := packageJson["dependencies"].(map[string]any)
-		if ok && deps["@flydotio/dockerfile"] != nil {
-			installed = true
+		deps, _ := packageJson["dependencies"].(map[string]any)
+		devDeps, _ := packageJson["devDependencies"].(map[string]any)
+		declared, _ := deps[nodeGenerator].(string)
+		if declared == "" {
+			declared, _ = devDeps[nodeGenerator].(string)
 		}
 
-		deps, ok = packageJson["devDependencies"].(map[string]any)
-		if ok && deps["@flydotio/dockerfile"] != nil {
-			installed = true
+		spec := latestNodeGenerator
+		if srcInfo.Runtime.Language == "node" {
+			// Use the checked version for both install and npx. npm can
+			// omit devDependencies even when the install succeeds.
+			spec, err = checkNodeGenerator(args[0], srcInfo.Runtime.Version, declared)
+			if err != nil {
+				return err
+			}
 		}
 
 		// install/run command
-		if !installed || args[0] == "npx" {
+		if declared == "" || args[0] == "npx" {
+			args = append(args, spec)
+			if args[0] == "npx" {
+				args = append(args, flags...)
+			}
 			fmt.Printf("installing: %s\n", strings.Join(args[:], " "))
 			cmd := exec.Command(args[0], args[1:]...)
 
@@ -414,7 +403,7 @@ func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchP
 					srcInfo.DeployDocs = "Correct the errors and run 'fly deploy' to deploy your app."
 					fmt.Println()
 				} else {
-					return fmt.Errorf("failed to install @flydotio/dockerfile: %w", err)
+					return nodeGeneratorError(err, "failed to install @flydotio/dockerfile")
 				}
 			}
 		}
@@ -426,12 +415,11 @@ func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchP
 
 			if args[0] == "bun" {
 				xcmd = "bunx"
+				args = []string{"dockerfile"}
 			} else {
 				xcmd = "npx"
+				args = []string{spec}
 			}
-
-			// build a new command
-			args = []string{"dockerfile"}
 
 			// find npx/bunx in path
 			xcmdpath, err := exec.LookPath(xcmd)
@@ -473,7 +461,7 @@ func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchP
 					srcInfo.DeployDocs = "Correct the errors and run 'fly deploy' to deploy your app.\n"
 					fmt.Println()
 				} else {
-					return fmt.Errorf("failed to generate Dockerfile: %w", err)
+					return nodeGeneratorError(err, "failed to generate Dockerfile")
 				}
 			}
 		}

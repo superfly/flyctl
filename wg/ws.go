@@ -143,7 +143,7 @@ func dialGatewayWebsocket(dialCtx, lifetimeCtx context.Context, endpoint, server
 		subprotocols = []string{wsBinarySubprotocol}
 	}
 
-	ws, _, err := websocket.Dial(dialCtx, rurl, &websocket.DialOptions{ // nolint: bodyclose
+	ws, response, err := websocket.Dial(dialCtx, rurl, &websocket.DialOptions{ // nolint: bodyclose
 		HTTPClient: &http.Client{
 			Transport: &http.Transport{
 				Proxy: http.ProxyFromEnvironment,
@@ -160,6 +160,9 @@ func dialGatewayWebsocket(dialCtx, lifetimeCtx context.Context, endpoint, server
 		Subprotocols: subprotocols,
 	})
 	if err != nil {
+		if response != nil {
+			err = &handshakeError{cause: err, status: response.StatusCode}
+		}
 		return nil, fmt.Errorf("websocket: %w", err)
 	}
 
@@ -397,14 +400,14 @@ func (wswg *WsWgProxy) connect(dialCtx, lifetimeCtx context.Context, endpoint, s
 			// own key and allocated us a fresh address. Frames from the new
 			// peer must not be relayed to the old device, which the owner is
 			// about to replace.
-			log.Printf("gateway re-provisioned our peer (%s -> %s, direct %q)", wswg.prov.PeerIP, prov.PeerIP, prov.Direct)
+			log.Printf("gateway re-provisioned our peer (%s -> %s, direct %q, preshared key: %t)", wswg.prov.PeerIP, prov.PeerIP, prov.Direct, prov.PresharedKey != "")
 
 			reprovisioned = prov
 			wswg.lastPlugAddr = nil
 		} else if wswg.prov != nil {
 			log.Printf("gateway session re-authenticated: peer %s, direct %q, expires %s", prov.PeerIP, prov.Direct, prov.ExpiresAt.Format(time.RFC3339))
 		} else {
-			log.Printf("gateway provisioned peer %s, direct %q, expires %s", prov.PeerIP, prov.Direct, prov.ExpiresAt.Format(time.RFC3339))
+			log.Printf("gateway provisioned peer %s, direct %q, preshared key: %t, expires %s", prov.PeerIP, prov.Direct, prov.PresharedKey != "", prov.ExpiresAt.Format(time.RFC3339))
 		}
 		wswg.prov = prov
 		wswg.scheduleRefresh(prov)
@@ -842,3 +845,13 @@ func (wswg *WsWgProxy) start(lifetimeCtx context.Context, endpoint string) {
 		}
 	}()
 }
+
+// handshakeError retains only the numeric HTTP result, never response headers or body.
+type handshakeError struct {
+	cause  error
+	status int
+}
+
+func (e *handshakeError) Error() string       { return e.cause.Error() }
+func (e *handshakeError) Unwrap() error       { return e.cause }
+func (e *handshakeError) HTTPStatusCode() int { return e.status }

@@ -1,6 +1,16 @@
 package flapsutil
 
-import "github.com/superfly/fly-go/flaps"
+import (
+	"errors"
+	"net/http"
+
+	"github.com/superfly/fly-go/flaps"
+)
+
+func IsAuthorizationError(err error) bool {
+	var apiErr *flaps.FlapsError
+	return errors.As(err, &apiErr) && (apiErr.ResponseStatusCode == http.StatusUnauthorized || apiErr.ResponseStatusCode == http.StatusForbidden)
+}
 
 const VolumePlacementCapacityStatus = flaps.StatusCode("volume_placement_capacity")
 
