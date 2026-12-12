@@ -7,7 +7,6 @@ import (
 	"github.com/superfly/flyctl/internal/tracing"
 	"net/url"
 
-	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/appsecrets"
@@ -224,24 +223,21 @@ func createUserPublicFirst(ctx context.Context, flapsClient flapsutil.FlapsClien
 		Role:     role,
 	}
 
-	// Creating a user isn't idempotent: if a retry follows a 502 or 503 that
-	// came after the user was created, it fails with "already exists".
-	ctx = fly.WithoutHTTPRetries(ctx)
-	created, err := flapsClient.CreateManagedPostgresUser(ctx, clusterID, req)
+	created, err := uiexmpg.RetryCreateV2User(ctx, func(ctx context.Context) (flaps.ManagedPostgresUser, error) {
+		created, err := flapsClient.CreateManagedPostgresUser(ctx, clusterID, req)
+
+		return created, uiexmpg.PublicCreateUserError(clusterID, err)
+	})
 	if errors.Is(err, flaps.ErrFlapsNotFound) {
-		input := mpgv2.CreateUserWithRoleInput{
-			Username: username,
-			Role:     role,
-		}
-		response, legacyErr := legacyClient.CreateUserWithRole(ctx, clusterID, input)
+		response, legacyErr := legacyClient.CreateUserWithRole(ctx, clusterID, mpgv2.CreateUserWithRoleInput(req))
 		if legacyErr != nil {
 			return mpgv2.User{}, legacyErr
 		}
 
-		return mpgv2.User{Name: response.Data.Name, Role: response.Data.Role}, nil
+		return response.Data, nil
 	}
 	if err != nil {
-		return mpgv2.User{}, uiexmpg.PublicCreateUserError(clusterID, err)
+		return mpgv2.User{}, err
 	}
 	// The public API (ui-ex Flaps.ManagedPostgresController.create_user)
 	// always sends {"data": {"username", "role"}} on success, so an empty
