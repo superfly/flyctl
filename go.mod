@@ -92,7 +92,7 @@ require (
 	github.com/superfly/fly-go v0.12.20
 	github.com/superfly/graphql v0.2.6
 	github.com/superfly/macaroon v0.3.4
-	github.com/superfly/sprites-go v0.2.4
+	github.com/superfly/sprites-go v0.3.0
 	github.com/superfly/tokenizer v0.0.3-0.20240826174224-a17a2e0a9dc0
 	github.com/tailscale/hujson v0.0.0-20260727124030-b80ff77dac4f
 	github.com/tonistiigi/fsutil v0.0.0-20261103125000-e075fd9305eb

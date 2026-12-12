@@ -77,6 +77,7 @@ type spriteJSON struct {
 	LastWarmingAt *time.Time           `json:"last_warming_at,omitempty"`
 	BucketName    string               `json:"bucket_name,omitempty"`
 	PrimaryRegion string               `json:"primary_region,omitempty"`
+	StopReason    *sprites.StopReason  `json:"stop_reason,omitempty"`
 }
 
 type listJSON struct {
@@ -107,6 +108,7 @@ func spriteToJSON(sprite *sprites.Sprite) spriteJSON {
 		LastWarmingAt: sprite.LastWarmingAt,
 		BucketName:    sprite.BucketName,
 		PrimaryRegion: sprite.PrimaryRegion,
+		StopReason:    sprite.StopReason,
 	}
 }
 
@@ -168,6 +170,10 @@ func runList(ctx context.Context, s *session) error {
 		}
 
 		return nil
+	}
+
+	for _, sprite := range result.Sprites {
+		sprite.Status = statusText(sprite.Status, sprite.StopReason)
 	}
 
 	return renderList(io, s, result, prefix)
