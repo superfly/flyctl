@@ -613,55 +613,61 @@ func TestWaitForHealthchecksToPass_PersistentReadAddressLoss(t *testing.T) {
 }
 
 func TestWaitForHealthchecksToPass_MissingMachine(t *testing.T) {
-	missing := fmt.Errorf("failed to get VM m1: %w", &flaps.FlapsError{
-		ResponseStatusCode: http.StatusNotFound, OriginalError: errors.New("machine not found"),
-	})
-	appMissing := &flaps.FlapsError{ResponseStatusCode: http.StatusNotFound, OriginalError: errors.New("app not found")}
+	type read struct {
+		machine *fly.Machine
+		err     error
+	}
+	passing := func(id, version, state string) read {
+		return read{machine: &fly.Machine{
+			ID: id, Version: version, State: state,
+			Checks: []*fly.MachineCheckStatus{{Name: "alive", Status: fly.Passing}},
+		}}
+	}
+	missing := read{err: fmt.Errorf("failed to get VM m1: %w", notFoundErr())}
+	appMissing := read{err: &flaps.FlapsError{ResponseStatusCode: http.StatusNotFound, OriginalError: errors.New("app not found")}}
+	pending := read{machine: &fly.Machine{ID: "m1", Version: "v1", State: fly.MachineStateStarted}}
+	other := read{machine: &fly.Machine{ID: "m1", Version: "v2", State: fly.MachineStateStarted}}
+	healthy := passing("m1", "v1", fly.MachineStateStarted)
 	for _, tc := range []struct {
-		name               string
-		first              error
-		again              error
-		id, version, state string
-		calls              int
-		wantErr            bool
+		name    string
+		reads   []read
+		wantErr string
 	}{
-		{"same started version", missing, nil, "m1", "v1", fly.MachineStateStarted, 2, false},
-		{"still missing", missing, missing, "", "", "", 2, true},
-		{"app missing", appMissing, nil, "", "", "", 1, true},
-		{"untyped", errors.New("machine not found"), nil, "", "", "", 1, true},
-		{"replaced", missing, nil, "m1", "v2", fly.MachineStateStarted, 2, true},
-		{"wrong machine", missing, nil, "m2", "v1", fly.MachineStateStarted, 2, true},
-		{"failed", missing, nil, "m1", "v1", "failed", 2, true},
+		{"first poll", []read{missing, healthy}, ""},
+		{"checks pending", []read{pending, missing, pending, healthy}, ""},
+		{"still missing", []read{missing, missing}, "machine not found"},
+		{"second miss after pending", []read{missing, pending, missing}, "machine not found"},
+		{"app missing", []read{appMissing}, "app not found"},
+		{"untyped", []read{{err: errors.New("machine not found")}}, "machine not found"},
+		{"replaced before miss", []read{other, missing}, "machine not found"},
+		{"replaced after miss", []read{missing, pending, passing("m1", "v2", fly.MachineStateStarted)}, "cannot verify health"},
+		{"wrong machine", []read{missing, passing("m2", "v1", fly.MachineStateStarted)}, "cannot verify health"},
+		{"failed", []read{missing, passing("m1", "v1", "failed")}, "cannot verify health"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
 			client := &mock.FlapsClient{GetFunc: func(ctx context.Context, app, id string) (*fly.Machine, error) {
 				assert.Equal(t, "test-app", app)
 				assert.Equal(t, "m1", id)
+				if calls >= len(tc.reads) {
+					t.Fatal("unexpected extra health read")
+				}
+				r := tc.reads[calls]
 				calls++
-				if calls == 1 {
-					return nil, tc.first
-				}
-				if tc.again != nil {
-					return nil, tc.again
-				}
 
-				return &fly.Machine{
-					ID: tc.id, Version: tc.version, State: tc.state,
-					Checks: []*fly.MachineCheckStatus{{Name: "alive", Status: fly.Passing}},
-				}, nil
+				return r.machine, r.err
 			}}
 			lm := newTestLeasableMachine(client, &fly.Machine{
 				ID: "m1", Version: "v1",
 				Config: &fly.MachineConfig{Checks: map[string]fly.MachineCheck{"alive": {}}},
 			})
-			err := lm.WaitForHealthchecksToPass(context.Background(), time.Second)
-			if tc.wantErr {
-				assert.Error(t, err)
+			err := lm.WaitForHealthchecksToPass(t.Context(), time.Second)
+			if tc.wantErr != "" {
+				assert.ErrorContains(t, err, tc.wantErr)
 			} else {
 				assert.NoError(t, err)
 			}
-			assert.Equal(t, tc.calls, calls)
+			assert.Equal(t, len(tc.reads), calls)
 		})
 	}
 }

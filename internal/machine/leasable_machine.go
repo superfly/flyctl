@@ -459,6 +459,7 @@ func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeou
 
 	printedFirst := false
 	target := lm.Machine()
+	canRecheck := target.Version != ""
 	rechecked := false
 	for {
 		updateMachine, err := lm.flapsClient.Get(waitCtx, lm.appName, target.ID)
@@ -472,7 +473,7 @@ func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeou
 			tracing.RecordErrorEvent(waitCtx, span, waitCtx.Err())
 
 			return fmt.Errorf("timeout reached waiting for health checks to pass for machine %s: %w", lm.Machine().ID, waitCtx.Err())
-		case !rechecked && target.Version != "" && errors.As(err, &apiErr) &&
+		case canRecheck && !rechecked && errors.As(err, &apiErr) &&
 			apiErr.ResponseStatusCode == http.StatusNotFound && apiErr.Error() == "machine not found":
 			// A Flaps replica can miss a Machine that already started. Allow
 			// one more health poll for the same version within this wait.
@@ -483,7 +484,7 @@ func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeou
 			case <-waitCtx.Done():
 				tracing.RecordErrorEvent(waitCtx, span, waitCtx.Err())
 
-				return waitCtx.Err()
+				return fmt.Errorf("waiting for health checks on machine %s (%v): %w", target.ID, apiErr, waitCtx.Err())
 			}
 		case err != nil && (errors.Is(err, syscall.EADDRNOTAVAIL) || flapsutil.IsTransientFlapsError(err)):
 			// A transient Get during health polling is common (flaps' 408 when
@@ -500,8 +501,15 @@ func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeou
 
 			return fmt.Errorf("error getting machine %s from api: %w", lm.Machine().ID, err)
 		}
-		if rechecked && (updateMachine.ID != target.ID || updateMachine.Version != target.Version || updateMachine.State != fly.MachineStateStarted) {
-			return fmt.Errorf("cannot verify health of started machine %s at version %s", target.ID, target.Version)
+		if updateMachine.ID != target.ID || updateMachine.Version != target.Version || updateMachine.State != fly.MachineStateStarted {
+			if rechecked {
+				err := fmt.Errorf("cannot verify health of started machine %s at version %s", target.ID, target.Version)
+				tracing.RecordErrorEvent(waitCtx, span, err)
+
+				return err
+			}
+			// A later passing read could be stale if we already saw a different target.
+			canRecheck = false
 		}
 		checkStatus := updateMachine.AllHealthChecks()
 		// Require at least one check result from the platform AND all checks passing.
