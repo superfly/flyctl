@@ -137,10 +137,12 @@ func newDisplay(statusCh chan *client.SolveStatus) func() error {
 // always refuse it over HTTPS. Docker returns it untyped, so match the text.
 const h2cUpgradeFailure = "unable to upgrade to h2c, received 500"
 
+var errBuilderHTTPSUnsupported = errors.New("builder does not support HTTPS")
+
 // IsBuilderHTTPSUnsupported reports whether err is an org builder refusing
 // BuildKit over HTTPS. A build that fails this way never started.
 func IsBuilderHTTPSUnsupported(err error) bool {
-	return err != nil && strings.Contains(err.Error(), h2cUpgradeFailure)
+	return errors.Is(err, errBuilderHTTPSUnsupported) || (err != nil && strings.Contains(err.Error(), h2cUpgradeFailure))
 }
 
 // IsBuildFailure reports whether err is a RUN step that ran on the builder and

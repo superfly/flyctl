@@ -97,6 +97,7 @@ func TestDepotAcquisitionDiagnostics(t *testing.T) {
 						require.ErrorIs(t, err, ctx.Err())
 					}
 				}
+				require.Equal(t, tc.outcome == "deadline_exceeded", errors.Is(err, errDepotWorkerDeadline))
 				require.Equal(t, tc.calls, calls)
 				spans := recorder.Ended()
 				require.Len(t, spans, 2)
