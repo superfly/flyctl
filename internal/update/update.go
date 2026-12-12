@@ -277,12 +277,7 @@ func UpgradeInPlace(ctx context.Context, io *iostreams.IOStreams, release *Relea
 		fmt.Fprintf(io.ErrOut, "Downloading and verifying flyctl %s\n", release.Version)
 	}
 
-	archive, assetName, err := downloadVerifiedRelease(ctx, release)
-	if err != nil {
-		return err
-	}
-
-	return installReleaseArchive(ctx, archive, assetName)
+	return installRelease(ctx, newReleaseHTTPClient(), release)
 }
 
 func GetCurrentBinaryPath() (string, error) {

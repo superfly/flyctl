@@ -3,6 +3,8 @@
 package update
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -15,12 +17,13 @@ import (
 )
 
 func TestInstallWindowsReleaseFiles(t *testing.T) {
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "bin")
+	require.NoError(t, os.Mkdir(dir, 0o755))
 	for _, name := range []string{"flyctl.exe", "fly.exe", "wintun.dll"} {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte("old "+name), 0o600))
 	}
 
-	require.NoError(t, installWindowsReleaseFiles(t.Context(), dir, []byte("new binary"), []byte("new wintun")))
+	require.NoError(t, testWindowsInstall(t, t.Context(), dir, []byte("new binary"), []byte("new wintun")))
 	for _, name := range []string{"flyctl.exe", "fly.exe"} {
 		got, err := os.ReadFile(filepath.Join(dir, name))
 		require.NoError(t, err)
@@ -38,14 +41,15 @@ func TestInstallWindowsReleaseFilesCreatesDirectory(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "bin")
 	require.NoDirExists(t, dir)
 
-	require.NoError(t, installWindowsReleaseFiles(t.Context(), dir, []byte("new binary"), []byte("new wintun")))
+	require.NoError(t, testWindowsInstall(t, t.Context(), dir, []byte("new binary"), []byte("new wintun")))
 	assert.FileExists(t, filepath.Join(dir, "flyctl.exe"))
 	assert.FileExists(t, filepath.Join(dir, "fly.exe"))
 	assert.FileExists(t, filepath.Join(dir, "wintun.dll"))
 }
 
 func TestWindowsUpgradePreservesAnotherInstallersBackups(t *testing.T) {
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "bin")
+	require.NoError(t, os.Mkdir(dir, 0o755))
 	unlock, err := filemu.Lock(t.Context(), filepath.Join(dir, ".flyctl-update.lock"))
 	require.NoError(t, err)
 	defer unlock()
@@ -57,7 +61,7 @@ func TestWindowsUpgradePreservesAnotherInstallersBackups(t *testing.T) {
 	}
 	ctx, cancel := context.WithTimeout(t.Context(), 250*time.Millisecond)
 	defer cancel()
-	err = installWindowsReleaseFiles(ctx, dir, []byte("second"), []byte("second DLL"))
+	err = testWindowsInstall(t, ctx, dir, []byte("second"), []byte("second DLL"))
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	checkWindowsOriginals(t, dir, names)
 }
@@ -69,7 +73,8 @@ func TestWindowsUpgradeRollsBackAndReleasesLock(t *testing.T) {
 
 func testWindowsUpgradeRollback(t *testing.T, interrupted bool) {
 	t.Helper()
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "bin")
+	require.NoError(t, os.Mkdir(dir, 0o755))
 	names := []string{"flyctl.exe", "fly.exe", "wintun.dll"}
 	for _, name := range names {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(name), 0o600))
@@ -83,13 +88,18 @@ func testWindowsUpgradeRollback(t *testing.T, interrupted bool) {
 	// An open handle without delete sharing blocks the DLL rename on Windows.
 	dll, err := os.Open(filepath.Join(dir, "wintun.dll"))
 	require.NoError(t, err)
-	err = installWindowsReleaseFiles(t.Context(), dir, []byte("new"), []byte("new DLL"))
+	err = testWindowsInstall(t, t.Context(), dir, []byte("new"), []byte("new DLL"))
 	require.NoError(t, dll.Close())
 	var renameErr *os.LinkError
 	require.ErrorAs(t, err, &renameErr)
-	require.Equal(t, dll.Name(), renameErr.Old)
+	// Resolving the install directory can change the case of the path.
+	held, err := os.Stat(dll.Name())
+	require.NoError(t, err)
+	blocked, err := os.Stat(renameErr.Old)
+	require.NoError(t, err)
+	require.True(t, os.SameFile(held, blocked))
 	checkWindowsOriginals(t, dir, names)
-	require.NoError(t, installWindowsReleaseFiles(t.Context(), dir, []byte("new"), []byte("new DLL")))
+	require.NoError(t, testWindowsInstall(t, t.Context(), dir, []byte("new"), []byte("new DLL")))
 }
 
 func checkWindowsOriginals(t *testing.T, dir string, names []string) {
@@ -102,4 +112,19 @@ func checkWindowsOriginals(t *testing.T, dir string, names []string) {
 	entries, err := os.ReadDir(dir)
 	require.NoError(t, err)
 	assert.Len(t, entries, len(names)+1) // the originals and the lock file
+}
+
+func testWindowsInstall(t *testing.T, ctx context.Context, dir string, binary, dll []byte) error {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	for name, data := range map[string][]byte{"flyctl.exe": binary, "wintun.dll": dll} {
+		w, err := zw.Create(name)
+		require.NoError(t, err)
+		_, err = w.Write(data)
+		require.NoError(t, err)
+	}
+	require.NoError(t, zw.Close())
+
+	return installTestArchive(t, ctx, dir, buf.Bytes(), &buf)
 }

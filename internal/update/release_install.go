@@ -17,6 +17,7 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -41,8 +42,37 @@ type githubRelease struct {
 	} `json:"assets"`
 }
 
-func downloadVerifiedRelease(ctx context.Context, release *Release) ([]byte, string, error) {
-	return downloadVerifiedReleaseWithClient(ctx, newReleaseHTTPClient(), release)
+// Keep the verified archive open and stage files on the installation filesystem.
+func installRelease(ctx context.Context, client *http.Client, release *Release) error {
+	root, err := flyctlInstallDir()
+	if err != nil {
+		return err
+	}
+	dir := filepath.Join(root, "bin")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	stage, err := os.MkdirTemp(dir, ".flyctl-upgrade-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stage)
+
+	archive, err := os.CreateTemp(stage, "archive-*")
+	if err != nil {
+		return err
+	}
+	defer archive.Close()
+
+	size, err := downloadVerifiedRelease(ctx, client, release, archive)
+	if err != nil {
+		return err
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	return installReleaseArchive(ctx, dir, stage, io.NewSectionReader(archive, 0, size))
 }
 
 func newReleaseHTTPClient() *http.Client {
@@ -61,26 +91,27 @@ func newReleaseHTTPClient() *http.Client {
 	}
 }
 
-func downloadVerifiedReleaseWithClient(ctx context.Context, client *http.Client, release *Release) ([]byte, string, error) {
+func downloadVerifiedRelease(ctx context.Context, client *http.Client, release *Release, dst io.Writer) (int64, error) {
 	tag, assetName, err := validateReleaseDownloadURL(release)
 	if err != nil {
-		return nil, "", err
+		return 0, err
 	}
 
 	metadataURL := "https://api.github.com/repos/superfly/flyctl/releases/tags/" + url.PathEscape(tag)
 	metadataCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	metadata, err := getReleaseBytes(metadataCtx, client, metadataURL, "application/vnd.github+json", maxReleaseMetadataSize, githubMetadataURL)
+	var metadata bytes.Buffer
+	_, err = copyRelease(metadataCtx, client, metadataURL, "application/vnd.github+json", maxReleaseMetadataSize, githubMetadataURL, &metadata)
 	cancel()
 	if err != nil {
-		return nil, "", fmt.Errorf("reading GitHub release metadata: %w; upgrade manually with %s", err, manualUpgradeCommand())
+		return 0, fmt.Errorf("reading GitHub release metadata: %w; upgrade manually with %s", err, manualUpgradeCommand())
 	}
 
 	var github githubRelease
-	if err := json.Unmarshal(metadata, &github); err != nil {
-		return nil, "", fmt.Errorf("decoding GitHub release metadata: %w", err)
+	if err := json.Unmarshal(metadata.Bytes(), &github); err != nil {
+		return 0, fmt.Errorf("decoding GitHub release metadata: %w", err)
 	}
 	if github.TagName != tag {
-		return nil, "", errors.New("GitHub release metadata does not match the selected flyctl release")
+		return 0, errors.New("GitHub release metadata does not match the selected flyctl release")
 	}
 
 	var expectedDigest string
@@ -90,7 +121,7 @@ func downloadVerifiedReleaseWithClient(ctx context.Context, client *http.Client,
 			continue
 		}
 		if asset.BrowserDownloadURL != release.DownloadURL {
-			return nil, "", errors.New("GitHub release asset URL does not match the selected flyctl release")
+			return 0, errors.New("GitHub release asset URL does not match the selected flyctl release")
 		}
 		expectedDigest = asset.Digest
 		expectedSize = asset.Size
@@ -98,29 +129,29 @@ func downloadVerifiedReleaseWithClient(ctx context.Context, client *http.Client,
 		break
 	}
 	if expectedDigest == "" {
-		return nil, "", fmt.Errorf("GitHub release %s has no digest for %s", tag, assetName)
+		return 0, fmt.Errorf("GitHub release %s has no digest for %s", tag, assetName)
 	}
 	if expectedSize < 1 || expectedSize > maxReleaseArchiveSize {
-		return nil, "", fmt.Errorf("invalid GitHub release asset size %d", expectedSize)
+		return 0, fmt.Errorf("invalid GitHub release asset size %d", expectedSize)
 	}
 
 	wantDigest, err := parseSHA256Digest(expectedDigest)
 	if err != nil {
-		return nil, "", fmt.Errorf("invalid GitHub release asset digest: %w", err)
+		return 0, fmt.Errorf("invalid GitHub release asset digest: %w", err)
 	}
-	archive, err := getReleaseBytes(ctx, client, release.DownloadURL, "application/octet-stream", expectedSize, secureReleaseURL)
+	h := sha256.New()
+	n, err := copyRelease(ctx, client, release.DownloadURL, "application/octet-stream", expectedSize, secureReleaseURL, io.MultiWriter(dst, h))
 	if err != nil {
-		return nil, "", fmt.Errorf("downloading flyctl release: %w", err)
+		return 0, fmt.Errorf("downloading flyctl release: %w", err)
 	}
-	if int64(len(archive)) != expectedSize {
-		return nil, "", fmt.Errorf("flyctl release size mismatch: got %d, want %d", len(archive), expectedSize)
+	if n != expectedSize {
+		return 0, fmt.Errorf("flyctl release size mismatch: got %d, want %d", n, expectedSize)
 	}
-	gotDigest := sha256.Sum256(archive)
-	if !bytes.Equal(gotDigest[:], wantDigest) {
-		return nil, "", errors.New("flyctl release checksum mismatch")
+	if !bytes.Equal(h.Sum(nil), wantDigest) {
+		return 0, errors.New("flyctl release checksum mismatch")
 	}
 
-	return archive, assetName, nil
+	return n, nil
 }
 
 func validateReleaseDownloadURL(release *Release) (string, string, error) {
@@ -187,52 +218,73 @@ func githubMetadataURL(u *url.URL) bool {
 	return secureReleaseURL(u) && u.Hostname() == "api.github.com" && u.Port() == ""
 }
 
-func getReleaseBytes(ctx context.Context, client *http.Client, rawURL, accept string, limit int64, allowedFinalURL func(*url.URL) bool) ([]byte, error) {
+func copyRelease(ctx context.Context, client *http.Client, rawURL, accept string, limit int64, allowedFinalURL func(*url.URL) bool, dst io.Writer) (int64, error) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	timer := time.AfterFunc(releaseIdleTimeout, func() { cancel(context.DeadlineExceeded) })
+	defer timer.Stop()
+
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, rawURL, http.NoBody)
 	if err != nil {
-		return nil, err
+		return 0, err
 	}
 	req.Header.Set("Accept", accept)
 	req.Header.Set("User-Agent", "flyctl")
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return nil, releaseTransferError(err)
+		return 0, releaseTransferError(ctx, err)
 	}
 	defer resp.Body.Close()
 	if resp.Request == nil || !allowedFinalURL(resp.Request.URL) {
-		return nil, errors.New("release response came from an untrusted URL")
+		return 0, errors.New("release response came from an untrusted URL")
 	}
 	if code := resp.StatusCode; code != http.StatusOK {
 		err := fmt.Errorf("unexpected HTTP status %s", resp.Status)
 		if code == http.StatusForbidden || code == http.StatusTooManyRequests || code == http.StatusRequestTimeout || code/100 == 5 {
-			return nil, fmt.Errorf("%w: %w", ErrReleaseUnavailable, err)
+			return 0, fmt.Errorf("%w: %w", ErrReleaseUnavailable, err)
 		}
 
-		return nil, err
+		return 0, err
 	}
 
-	data, err := readReleaseBytes(resp.Body, limit)
+	n, err := io.Copy(dst, io.LimitReader(progressReader{resp.Body, timer}, limit+1))
 	if err != nil {
-		return nil, releaseTransferError(err)
+		return 0, releaseTransferError(ctx, err)
 	}
-	if int64(len(data)) > limit {
-		return nil, fmt.Errorf("response exceeds %d bytes", limit)
+	if err := context.Cause(ctx); err != nil {
+		return 0, releaseTransferError(ctx, err)
+	}
+	if n > limit {
+		return 0, fmt.Errorf("response exceeds %d bytes", limit)
 	}
 
-	return data, nil
+	return n, nil
 }
 
-// Callers cap the size before allocating. Leave room for one excess byte and
-// the final read through EOF (including the ZIP checksum) without growing.
-func readReleaseBytes(r io.Reader, limit int64) ([]byte, error) {
-	buf := bytes.NewBuffer(make([]byte, 0, limit+1+bytes.MinRead))
-	_, err := buf.ReadFrom(io.LimitReader(r, limit+1))
+// Cover both waiting for headers and a stalled response body. A slow transfer
+// can continue while it makes progress.
+const releaseIdleTimeout = 30 * time.Second
 
-	return buf.Bytes(), err
+type progressReader struct {
+	io.Reader
+	timer *time.Timer
 }
 
-func releaseTransferError(err error) error {
+func (r progressReader) Read(p []byte) (int, error) {
+	n, err := r.Reader.Read(p)
+	if n > 0 {
+		r.timer.Reset(releaseIdleTimeout)
+	}
+
+	return n, err
+}
+
+func releaseTransferError(ctx context.Context, err error) error {
+	if errors.Is(err, context.Canceled) && ctx.Err() != nil {
+		err = context.Cause(ctx)
+	}
+
 	var op *net.OpError
 	var dns *net.DNSError
 	var network net.Error
@@ -244,33 +296,46 @@ func releaseTransferError(err error) error {
 	return err
 }
 
-func writeUpgradeTemp(dir, name string, data io.Reader) (string, error) {
-	f, err := os.CreateTemp(dir, "."+name+"-upgrade-*")
+func stageReleaseFile(ctx context.Context, target string, data io.Reader, size int64) (err error) {
+	f, err := os.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
-		return "", err
+		return err
 	}
 	defer func() {
-		if err != nil {
-			_ = f.Close()
-			_ = os.Remove(f.Name())
+		if closeErr := f.Close(); err == nil {
+			err = closeErr
 		}
 	}()
-	if _, err = io.Copy(f, data); err != nil {
-		return "", err
+
+	// Read through EOF for ZIP checksum verification. The caller has already
+	// checked the declared size against the file limit.
+	n, err := io.Copy(f, io.LimitReader(cancelReader{ctx, data}, size+1))
+	if err != nil {
+		return err
 	}
-	if err = f.Sync(); err != nil {
-		return "", err
+	if n != size {
+		return fmt.Errorf("release file size mismatch: got %d, want %d", n, size)
 	}
 	if runtime.GOOS != "windows" {
-		if err = f.Chmod(0o755); err != nil {
-			return "", err
+		if err := f.Chmod(0o755); err != nil {
+			return err
 		}
 	}
-	if err = f.Close(); err != nil {
-		return "", err
+
+	return f.Sync()
+}
+
+type cancelReader struct {
+	ctx context.Context
+	io.Reader
+}
+
+func (r cancelReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
 	}
 
-	return f.Name(), nil
+	return r.Reader.Read(p)
 }
 
 func manualUpgradeCommand() string {
@@ -294,89 +359,82 @@ func parseSHA256Digest(digest string) ([]byte, error) {
 	return decoded, nil
 }
 
-func extractTarGzipFile(archive []byte, filename string) ([]byte, error) {
-	gz, err := gzip.NewReader(bytes.NewReader(archive))
+func extractTarGzipFile(ctx context.Context, archive io.Reader, stage, filename string) error {
+	gz, err := gzip.NewReader(archive)
 	if err != nil {
-		return nil, err
+		return err
 	}
 	defer gz.Close()
 
-	tr := tar.NewReader(gz)
-	var data []byte
+	tr := tar.NewReader(cancelReader{ctx, gz})
+	found := false
 	for {
 		header, err := tr.Next()
 		if errors.Is(err, io.EOF) {
 			break
 		}
 		if err != nil {
-			return nil, err
+			return err
 		}
 		if header.Name != filename && header.Name != "./"+filename {
 			continue
 		}
-		if data != nil {
-			return nil, fmt.Errorf("release archive contains more than one %s", filename)
+		if found {
+			return fmt.Errorf("release archive contains more than one %s", filename)
 		}
 		if header.Typeflag != tar.TypeReg || header.Size < 1 || header.Size > maxReleaseFileSize {
-			return nil, fmt.Errorf("release archive contains an invalid %s", filename)
+			return fmt.Errorf("release archive contains an invalid %s", filename)
 		}
-		data, err = readReleaseBytes(tr, header.Size)
-		if err != nil {
-			return nil, err
+		if err := stageReleaseFile(ctx, filepath.Join(stage, filename), tr, header.Size); err != nil {
+			return err
 		}
-		if int64(len(data)) != header.Size {
-			return nil, fmt.Errorf("release archive contains a truncated %s", filename)
-		}
+		found = true
 	}
-	if data == nil {
-		return nil, fmt.Errorf("release archive does not contain %s", filename)
+	if !found {
+		return fmt.Errorf("release archive does not contain %s", filename)
 	}
 
-	return data, nil
+	// tar can finish before gzip validates its trailer.
+	_, err = io.Copy(io.Discard, cancelReader{ctx, gz})
+
+	return err
 }
 
-func extractZipFiles(archive []byte, filenames ...string) (map[string][]byte, error) {
-	zr, err := zip.NewReader(bytes.NewReader(archive), int64(len(archive)))
+func extractZipFiles(ctx context.Context, archive *io.SectionReader, stage string, filenames ...string) error {
+	zr, err := zip.NewReader(archive, archive.Size())
 	if err != nil {
-		return nil, err
-	}
-	wanted := make(map[string]bool, len(filenames))
-	for _, filename := range filenames {
-		wanted[filename] = true
-	}
-	extracted := make(map[string][]byte, len(filenames))
-	for _, file := range zr.File {
-		if !wanted[file.Name] {
-			continue
-		}
-		if _, ok := extracted[file.Name]; ok {
-			return nil, fmt.Errorf("release archive contains more than one %s", file.Name)
-		}
-		if !file.Mode().IsRegular() || file.UncompressedSize64 < 1 || file.UncompressedSize64 > maxReleaseFileSize {
-			return nil, fmt.Errorf("release archive contains an invalid %s", file.Name)
-		}
-		reader, err := file.Open()
-		if err != nil {
-			return nil, err
-		}
-		data, readErr := readReleaseBytes(reader, int64(file.UncompressedSize64))
-		closeErr := reader.Close()
-		if readErr != nil {
-			return nil, readErr
-		}
-		if closeErr != nil {
-			return nil, closeErr
-		}
-		if uint64(len(data)) != file.UncompressedSize64 {
-			return nil, fmt.Errorf("release archive contains a truncated %s", file.Name)
-		}
-		extracted[file.Name] = data
+		return err
 	}
 	for _, filename := range filenames {
-		if extracted[filename] == nil {
-			return nil, fmt.Errorf("release archive does not contain %s", filename)
+		found := false
+		for _, file := range zr.File {
+			if file.Name != filename {
+				continue
+			}
+			if found {
+				return fmt.Errorf("release archive contains more than one %s", filename)
+			}
+			if !file.Mode().IsRegular() || file.UncompressedSize64 < 1 || file.UncompressedSize64 > maxReleaseFileSize {
+				return fmt.Errorf("release archive contains an invalid %s", filename)
+			}
+			reader, err := file.Open()
+			if err != nil {
+				return err
+			}
+			writeErr := stageReleaseFile(ctx, filepath.Join(stage, filename), reader, int64(file.UncompressedSize64))
+			closeErr := reader.Close()
+			if writeErr != nil {
+				return writeErr
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+			found = true
+		}
+		if !found {
+			return fmt.Errorf("release archive does not contain %s", filename)
 		}
 	}
 
-	return extracted, nil
+	return nil
 }

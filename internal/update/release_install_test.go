@@ -13,10 +13,12 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"testing"
 	"testing/iotest"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -29,15 +31,129 @@ func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
 }
 
-func TestWriteUpgradeTempRemovesPartialFile(t *testing.T) {
-	dir := t.TempDir()
-	data := io.MultiReader(strings.NewReader("partial"), iotest.ErrReader(io.ErrUnexpectedEOF))
-	path, err := writeUpgradeTemp(dir, "flyctl", data)
-	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
-	assert.Empty(t, path)
-	files, err := os.ReadDir(dir)
+func installTestArchive(t *testing.T, ctx context.Context, dir string, archive []byte, body io.Reader) error {
+	t.Helper()
+	t.Setenv("FLYCTL_INSTALL", filepath.Dir(dir))
+	tag := "v1.2.3"
+	name, err := releaseAssetName(tag, runtime.GOOS, runtime.GOARCH)
 	require.NoError(t, err)
-	assert.Empty(t, files)
+	url := "https://github.com/superfly/flyctl/releases/download/" + tag + "/" + name
+	sum := sha256.Sum256(archive)
+	meta, err := json.Marshal(map[string]any{"tag_name": tag, "assets": []map[string]any{{
+		"name": name, "size": len(archive), "digest": "sha256:" + hex.EncodeToString(sum[:]), "browser_download_url": url,
+	}}})
+	require.NoError(t, err)
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		var r io.Reader = bytes.NewReader(meta)
+		if req.URL.String() == url {
+			r = body
+		}
+
+		return &http.Response{StatusCode: http.StatusOK, Request: req, Body: io.NopCloser(r)}, nil
+	})}
+
+	return installRelease(ctx, client, &Release{Version: tag, DownloadURL: url})
+}
+
+func TestFailedReleaseLeavesInstallationIntact(t *testing.T) {
+	archive := []byte("invalid archive")
+	for _, tc := range []struct {
+		name string
+		body io.Reader
+		want string
+	}{
+		{"interrupted", io.MultiReader(strings.NewReader("partial"), iotest.ErrReader(io.ErrUnexpectedEOF)), "unexpected EOF"},
+		{"wrong digest", strings.NewReader("changed archive"), "checksum mismatch"},
+		{"bad archive", bytes.NewReader(archive), "extracting flyctl release"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := filepath.Join(t.TempDir(), "bin")
+			require.NoError(t, os.Mkdir(dir, 0o755))
+			name := "flyctl"
+			if runtime.GOOS == "windows" {
+				name += ".exe"
+			}
+			target := filepath.Join(dir, name)
+			require.NoError(t, os.WriteFile(target, []byte("old"), 0o755))
+			err := installTestArchive(t, t.Context(), dir, archive, tc.body)
+			require.ErrorContains(t, err, tc.want)
+			if tc.name == "interrupted" {
+				assert.ErrorIs(t, err, ErrReleaseUnavailable)
+			} else {
+				assert.NotErrorIs(t, err, ErrReleaseUnavailable)
+			}
+			got, err := os.ReadFile(target)
+			require.NoError(t, err)
+			assert.Equal(t, "old", string(got))
+			files, err := os.ReadDir(dir)
+			require.NoError(t, err)
+			assert.Len(t, files, 1)
+		})
+	}
+}
+
+func TestReleaseTransferTimeout(t *testing.T) {
+	for _, scenario := range []string{"headers", "stalled", "progress", "canceled"} {
+		t.Run(scenario, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+					if scenario == "headers" {
+						<-req.Context().Done()
+
+						return nil, req.Context().Err()
+					}
+					r, w := io.Pipe()
+					go func() {
+						defer w.Close()
+						for range 3 {
+							select {
+							case <-req.Context().Done():
+								_ = w.CloseWithError(req.Context().Err())
+
+								return
+							case <-time.After(20 * time.Second):
+							}
+							if _, err := w.Write([]byte("a")); err != nil {
+								return
+							}
+							if scenario == "canceled" {
+								cancel()
+							}
+							if scenario == "stalled" {
+								<-req.Context().Done()
+								_ = w.CloseWithError(req.Context().Err())
+
+								return
+							}
+						}
+					}()
+
+					return &http.Response{StatusCode: http.StatusOK, Request: req, Body: r}, nil
+				})}
+				start := time.Now()
+				n, err := copyRelease(ctx, client, "https://github.com/archive", "application/octet-stream", 3, secureReleaseURL, io.Discard)
+				switch scenario {
+				case "progress":
+					require.NoError(t, err)
+					assert.Equal(t, int64(3), n)
+					assert.Equal(t, time.Minute, time.Since(start))
+				case "canceled":
+					require.ErrorIs(t, err, context.Canceled)
+					assert.NotErrorIs(t, err, ErrReleaseUnavailable)
+				default:
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+					assert.ErrorIs(t, err, ErrReleaseUnavailable)
+					want := 30 * time.Second
+					if scenario == "stalled" {
+						want += 20 * time.Second
+					}
+					assert.Equal(t, want, time.Since(start))
+				}
+			})
+		})
+	}
 }
 
 func TestDownloadVerifiedRelease(t *testing.T) {
@@ -84,42 +200,43 @@ func TestDownloadVerifiedRelease(t *testing.T) {
 	}
 
 	t.Run("accepts the selected GitHub asset", func(t *testing.T) {
-		got, gotName, err := downloadVerifiedReleaseWithClient(t.Context(), client(
+		var got bytes.Buffer
+		n, err := downloadVerifiedRelease(t.Context(), client(
 			metadata("sha256:"+hex.EncodeToString(digest[:]), int64(len(archive)), downloadURL),
 			archive,
 			http.StatusOK,
-		), release)
+		), release, &got)
 		require.NoError(t, err)
-		assert.Equal(t, archive, got)
-		assert.Equal(t, assetName, gotName)
+		assert.Equal(t, archive, got.Bytes())
+		assert.Equal(t, int64(len(archive)), n)
 	})
 
 	t.Run("rejects changed archive bytes", func(t *testing.T) {
-		_, _, err := downloadVerifiedReleaseWithClient(t.Context(), client(
+		_, err := downloadVerifiedRelease(t.Context(), client(
 			metadata("sha256:"+hex.EncodeToString(digest[:]), int64(len(archive)), downloadURL),
 			[]byte("changed"),
 			http.StatusOK,
-		), release)
+		), release, io.Discard)
 		assert.ErrorContains(t, err, "size mismatch")
 		assert.NotErrorIs(t, err, ErrReleaseUnavailable)
 	})
 
 	t.Run("rejects a valid archive followed by extra bytes", func(t *testing.T) {
-		_, _, err := downloadVerifiedReleaseWithClient(t.Context(), client(
+		_, err := downloadVerifiedRelease(t.Context(), client(
 			metadata("sha256:"+hex.EncodeToString(digest[:]), int64(len(archive)), downloadURL),
 			append(archive, 0),
 			http.StatusOK,
-		), release)
+		), release, io.Discard)
 		assert.ErrorContains(t, err, "response exceeds")
 		assert.NotErrorIs(t, err, ErrReleaseUnavailable)
 	})
 
 	t.Run("rejects a changed digest", func(t *testing.T) {
-		_, _, err := downloadVerifiedReleaseWithClient(t.Context(), client(
+		_, err := downloadVerifiedRelease(t.Context(), client(
 			metadata("sha256:"+strings.Repeat("0", 64), int64(len(archive)), downloadURL),
 			archive,
 			http.StatusOK,
-		), release)
+		), release, io.Discard)
 		assert.ErrorContains(t, err, "checksum mismatch")
 		assert.NotErrorIs(t, err, ErrReleaseUnavailable)
 	})
@@ -127,30 +244,30 @@ func TestDownloadVerifiedRelease(t *testing.T) {
 	t.Run("rejects same-size changed archive bytes", func(t *testing.T) {
 		changed := append([]byte(nil), archive...)
 		changed[0] ^= 0xff
-		_, _, err := downloadVerifiedReleaseWithClient(t.Context(), client(
+		_, err := downloadVerifiedRelease(t.Context(), client(
 			metadata("sha256:"+hex.EncodeToString(digest[:]), int64(len(archive)), downloadURL),
 			changed,
 			http.StatusOK,
-		), release)
+		), release, io.Discard)
 		assert.ErrorContains(t, err, "checksum mismatch")
 	})
 
 	t.Run("rejects a different asset URL", func(t *testing.T) {
-		_, _, err := downloadVerifiedReleaseWithClient(t.Context(), client(
+		_, err := downloadVerifiedRelease(t.Context(), client(
 			metadata("sha256:"+hex.EncodeToString(digest[:]), int64(len(archive)), downloadURL+"-other"),
 			archive,
 			http.StatusOK,
-		), release)
+		), release, io.Discard)
 		assert.ErrorContains(t, err, "asset URL does not match")
 		assert.NotErrorIs(t, err, ErrReleaseUnavailable)
 	})
 
 	t.Run("rejects a failed download", func(t *testing.T) {
-		_, _, err := downloadVerifiedReleaseWithClient(t.Context(), client(
+		_, err := downloadVerifiedRelease(t.Context(), client(
 			metadata("sha256:"+hex.EncodeToString(digest[:]), int64(len(archive)), downloadURL),
 			archive,
 			http.StatusBadGateway,
-		), release)
+		), release, io.Discard)
 		assert.ErrorContains(t, err, "unexpected HTTP status Bad Gateway")
 		assert.ErrorIs(t, err, ErrReleaseUnavailable)
 	})
@@ -172,10 +289,11 @@ func TestDownloadVerifiedRelease(t *testing.T) {
 
 			return resp, err
 		})
-		got, gotName, err := downloadVerifiedReleaseWithClient(t.Context(), redirected, release)
+		var got bytes.Buffer
+		n, err := downloadVerifiedRelease(t.Context(), redirected, release, &got)
 		require.NoError(t, err)
-		assert.Equal(t, archive, got)
-		assert.Equal(t, assetName, gotName)
+		assert.Equal(t, archive, got.Bytes())
+		assert.Equal(t, int64(len(archive)), n)
 	})
 
 	t.Run("rejects metadata from another origin", func(t *testing.T) {
@@ -195,7 +313,7 @@ func TestDownloadVerifiedRelease(t *testing.T) {
 
 			return resp, err
 		})
-		_, _, err := downloadVerifiedReleaseWithClient(t.Context(), redirected, release)
+		_, err := downloadVerifiedRelease(t.Context(), redirected, release, io.Discard)
 		assert.ErrorContains(t, err, "untrusted URL")
 		assert.NotErrorIs(t, err, ErrReleaseUnavailable)
 	})
@@ -209,7 +327,7 @@ func TestDownloadVerifiedRelease(t *testing.T) {
 				Request:    req,
 			}, nil
 		})}
-		_, _, err := downloadVerifiedReleaseWithClient(t.Context(), blocked, release)
+		_, err := downloadVerifiedRelease(t.Context(), blocked, release, io.Discard)
 		assert.ErrorContains(t, err, "upgrade manually with "+manualUpgradeCommand())
 		assert.ErrorIs(t, err, ErrReleaseUnavailable)
 	})
@@ -238,7 +356,7 @@ func TestDownloadVerifiedRelease(t *testing.T) {
 
 				return &http.Response{Request: req, StatusCode: tc.status, Body: http.NoBody}, nil
 			})}
-			_, _, err := downloadVerifiedReleaseWithClient(t.Context(), client, release)
+			_, err := downloadVerifiedRelease(t.Context(), client, release, io.Discard)
 			require.Error(t, err)
 			if tc.unavailable {
 				assert.ErrorIs(t, err, ErrReleaseUnavailable)
@@ -294,14 +412,23 @@ func TestReleaseAssetName(t *testing.T) {
 func TestReleaseArchiveExtraction(t *testing.T) {
 	t.Run("tar extracts only a regular flyctl", func(t *testing.T) {
 		archive := tarGzipArchive(t, &tar.Header{Name: "flyctl", Mode: 0o755, Size: 6, Typeflag: tar.TypeReg}, []byte("binary"))
-		got, err := extractTarGzipFile(archive, "flyctl")
+		stage := t.TempDir()
+		require.NoError(t, extractTarGzipFile(t.Context(), bytes.NewReader(archive), stage, "flyctl"))
+		got, err := os.ReadFile(filepath.Join(stage, "flyctl"))
 		require.NoError(t, err)
 		assert.Equal(t, []byte("binary"), got)
 	})
 
+	t.Run("tar checks the gzip trailer after writing the binary", func(t *testing.T) {
+		archive := tarGzipArchive(t, &tar.Header{Name: "flyctl", Size: 6, Typeflag: tar.TypeReg}, []byte("binary"))
+		archive[len(archive)-8] ^= 1
+		err := extractTarGzipFile(t.Context(), bytes.NewReader(archive), t.TempDir(), "flyctl")
+		assert.ErrorIs(t, err, gzip.ErrChecksum)
+	})
+
 	t.Run("tar rejects a flyctl symlink", func(t *testing.T) {
 		archive := tarGzipArchive(t, &tar.Header{Name: "flyctl", Linkname: "/tmp/evil", Typeflag: tar.TypeSymlink}, nil)
-		_, err := extractTarGzipFile(archive, "flyctl")
+		err := extractTarGzipFile(t.Context(), bytes.NewReader(archive), t.TempDir(), "flyctl")
 		assert.ErrorContains(t, err, "invalid flyctl")
 	})
 
@@ -315,7 +442,7 @@ func TestReleaseArchiveExtraction(t *testing.T) {
 		require.NoError(t, zw.Close())
 
 		corrupted := bytes.Replace(archive.Bytes(), []byte("binary"), []byte("BinAry"), 1)
-		_, err = extractZipFiles(corrupted, "flyctl.exe")
+		err = extractZipFiles(t.Context(), io.NewSectionReader(bytes.NewReader(corrupted), 0, int64(len(corrupted))), t.TempDir(), "flyctl.exe")
 		assert.ErrorIs(t, err, zip.ErrChecksum)
 	})
 
@@ -328,7 +455,7 @@ func TestReleaseArchiveExtraction(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, zw.Close())
 
-		_, err = extractZipFiles(archive.Bytes(), "flyctl.exe", "wintun.dll")
+		err = extractZipFiles(t.Context(), io.NewSectionReader(bytes.NewReader(archive.Bytes()), 0, int64(archive.Len())), t.TempDir(), "flyctl.exe", "wintun.dll")
 		assert.ErrorContains(t, err, "does not contain wintun.dll")
 	})
 }
