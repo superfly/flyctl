@@ -30,7 +30,7 @@ func machineRecoveryHint(ctx context.Context, app string, m *fly.Machine) string
 		}
 
 		fallthrough
-	case fly.MachineStateSuspended:
+	case fly.MachineStateCreated, fly.MachineStateSuspended:
 		prefix += fmt.Sprintf("Start it with `fly machine start %s`.\n", target)
 	case "starting":
 		// A start is already in progress.

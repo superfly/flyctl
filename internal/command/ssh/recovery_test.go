@@ -36,6 +36,7 @@ func TestSSHTargetStateGuidance(t *testing.T) {
 		want, absent []string
 	}{
 		{name: "stopped in selected scope", state: "stopped", want: []string{start, wait, retry}},
+		{name: "explicit created", state: fly.MachineStateCreated, args: []string{"--machine", "chosen"}, want: []string{start, wait, retry}, absent: []string{logs}},
 		{name: "explicit suspended", state: "suspended", args: []string{"--machine", "chosen"}, want: []string{start, wait, retry}},
 		{name: "starting", state: "starting", want: []string{wait, retry}, absent: []string{start}},
 		{name: "starting after failure", state: "starting", events: []*fly.MachineEvent{{Type: "start"}, exit}, want: []string{wait, retry}, absent: []string{start, logs, "unexpected"}},
