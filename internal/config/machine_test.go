@@ -161,10 +161,10 @@ func TestMachineJSONRenameWithSiblings(t *testing.T) {
 	require.Equal(t, new("B"), m.Containers[0].Files[0].SecretName)
 }
 
-func TestMachineJSONAmbiguousChangesDoNotCopyFiles(t *testing.T) {
+func TestMachineJSONDoesNotReuseMatchedOrRemovedFiles(t *testing.T) {
 	for _, patch := range []string{
 		`[{"name":"web"},{"name":"web"}]`,
-		`[{"name":"one","image":"img"},{"name":"two","image":"img"}]`,
+		`[{"name":"web"},{"name":"worker","files":[]},{"name":"new","image":"img"}]`,
 		`[{"name":"new","image":"img"}]`,
 	} {
 		var m fly.MachineConfig
@@ -202,6 +202,21 @@ func TestMachineJSONFilesStayWithContainer(t *testing.T) {
 	require.Equal(t, "WEB", *m.Containers[2].Files[0].SecretName)
 	require.NoError(t, ParseConfig(&m, `{"containers":[{"name":"other"}]}`))
 	require.Equal(t, "WEB", *m.Containers[0].Files[0].SecretName)
+}
+
+func TestMachineJSONRenamesWithNewImages(t *testing.T) {
+	var m fly.MachineConfig
+	require.NoError(t, ParseConfig(&m, `{"containers":[
+		{"name":"web","files":[{"guest_path":"/config","raw_value":"YQ=="}]},
+		{"name":"worker","files":[{"guest_path":"/config","secret_name":"WORKER"}]}
+	]}`))
+	// Updates keep omitted settings by position when all names change.
+	// An explicit empty list still clears the files on that container.
+	require.NoError(t, ParseConfig(&m, `{"containers":[
+		{"name":"one","image":"img","files":[]},{"name":"two","image":"img"}
+	]}`))
+	require.Empty(t, m.Containers[0].Files)
+	require.Equal(t, []*fly.File{{GuestPath: "/config", SecretName: new("WORKER")}}, m.Containers[1].Files)
 }
 
 func TestMachineJSONMixedRenames(t *testing.T) {

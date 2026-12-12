@@ -265,3 +265,40 @@ func TestDetermineMachineConfigRejectsBadFlags(t *testing.T) {
 		require.ErrorContains(t, err, tc.want, "args %q", tc.args)
 	}
 }
+
+func TestDetermineMachineConfigRenameWithNewSibling(t *testing.T) {
+	initial := fly.MachineConfig{
+		Files: []*fly.File{{GuestPath: "/old", RawValue: new("YWJj"), Mode: 0o755}},
+		Containers: []*fly.ContainerConfig{{
+			Name: "web", Image: "nginx", ExtraEnv: map[string]string{"PORT": "8080"},
+			Files: []*fly.File{{GuestPath: "/config", RawValue: new("YWJj"), Mode: 0o600}},
+		}},
+	}
+	for _, tc := range []struct {
+		file, contents string
+		mode           uint32
+	}{
+		{`{"mode":420}`, "YWJj", 0o644},
+		{`{"guest_path":"/config","mode":420}`, "YWJj", 0o644},
+		{`{"guest_path":"/config","raw_value":"Yg=="}`, "Yg==", 0o600},
+		{`{"guest_path":"/config","raw_value":"Yg==","mode":0}`, "Yg==", 0},
+	} {
+		patch := `{
+			"files":[{"guest_path":"/renamed","raw_value":"Yg=="},{"guest_path":"/new","raw_value":"YQ=="}],
+			"containers":[{"name":"proxy","image":"nginx:v2","files":[` + tc.file + `]}, {"name":"db","image":"postgres"}]
+		}`
+		ctx := flagContext(t, newUpdate(), "--machine-config", patch, "m1")
+		m, err := determineMachineConfig(ctx, &determineMachineConfigInput{
+			appName: testApp, updating: true, initialMachineConf: initial,
+		})
+		require.NoError(t, err)
+		require.Len(t, m.Files, 2)
+		require.Equal(t, &fly.File{GuestPath: "/renamed", RawValue: new("Yg=="), Mode: 0o755}, m.Files[0])
+		require.Equal(t, &fly.File{GuestPath: "/new", RawValue: new("YQ==")}, m.Files[1])
+		require.Len(t, m.Containers, 2)
+		require.Equal(t, "nginx:v2", m.Containers[0].Image)
+		require.Equal(t, "8080", m.Containers[0].ExtraEnv["PORT"])
+		require.Equal(t, []*fly.File{{GuestPath: "/config", RawValue: &tc.contents, Mode: tc.mode}}, m.Containers[0].Files, tc.file)
+		require.Equal(t, &fly.ContainerConfig{Name: "db", Image: "postgres"}, m.Containers[1])
+	}
+}
