@@ -299,7 +299,7 @@ func TestVerifyUpdateAppliedRetriesSlowRead(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
-			current, err := verifyUpdateApplied(ctx, client, "app", &fly.Machine{Version: "previous"}, &fly.Machine{ID: "m1", Version: "target"}, nil, firstReadTimeout)
+			current, _, err := verifyUpdateApplied(ctx, client, "app", &fly.Machine{Version: "previous"}, &fly.Machine{ID: "m1", Version: "target"}, nil, nil, firstReadTimeout)
 			if version == "target" {
 				if err != nil || current == nil || current.Version != version {
 					t.Fatalf("got machine %v, error %v", current, err)
