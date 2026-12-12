@@ -688,6 +688,7 @@ func createApp(ctx context.Context, message, name string) (*flaps.App, error) {
 
 	// The handle from creation lacks the organization and network.
 	fullApp, err := flapsutil.ClientFromContext(ctx).GetApp(ctx, app.Name)
+
 	return fullApp, flapsutil.WithAppAuthorizationHint(ctx, err, app.Name, source)
 }
 

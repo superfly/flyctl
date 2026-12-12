@@ -40,6 +40,7 @@ func CreateApp(ctx context.Context, req flaps.CreateAppRequest, source string) (
 		}
 		err = authorizationHint(ctx, err, target, advice)
 	}
+
 	return app, err
 }
 
@@ -68,5 +69,6 @@ func authorizationHint(ctx context.Context, err error, target, advice string) er
 	default:
 		target += "\n" + source + " overrides your saved login."
 	}
+
 	return flyerr.WithSuggestion(err, target+"\n"+advice+"\nAsk an authorized operator for help. https://docs.fly.io/security/tokens/")
 }

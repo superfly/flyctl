@@ -86,9 +86,10 @@ FLY_ACCESS_TOKEN overrides your saved login.`},
 			defer cancel()
 			cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestCriticalCommandProcess$")
 			cmd.Dir = t.TempDir()
-			if tc.Mode == "ssh-discharge" {
+			switch tc.Mode {
+			case "ssh-discharge":
 				writeUnavailableDischargeLogin(t, filepath.Join(cmd.Dir, "config"))
-			} else if tc.Mode == "saved-refused" {
+			case "saved-refused":
 				writeSavedLogin(t, filepath.Join(cmd.Dir, "config"), "saved-fixture")
 			}
 			cmd.Env = append(os.Environ(), "FLYCTL_CRITICAL_COMMAND_TEST="+string(data))
@@ -222,6 +223,7 @@ func TestCriticalCommandProcess(t *testing.T) {
 			if tc.Mode == "wait-refused" {
 				return &flaps.App{Name: req.Name}, nil
 			}
+
 			return nil, refused
 		},
 		WaitForAppFunc: func(_ context.Context, name string) error {
@@ -242,6 +244,7 @@ func TestCriticalCommandProcess(t *testing.T) {
 			case "lookup-error":
 				return nil, &flaps.FlapsError{OriginalError: errors.New(tc.Error), ResponseStatusCode: tc.LookupStatus}
 			}
+
 			return &flaps.App{Name: name, Status: "deployed", Organization: flaps.AppOrganizationInfo{Slug: "owner"}}, nil
 		},
 		DeleteVolumeFunc: func(_ context.Context, app, id string) (*fly.Volume, error) {
@@ -264,6 +267,7 @@ func TestCriticalCommandProcess(t *testing.T) {
 			if tc.Mode == "write-refused" {
 				return nil, refused
 			}
+
 			return &fly.UpdateAppSecretsResp{Version: 42}, nil
 		},
 	})
