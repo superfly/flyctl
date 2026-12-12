@@ -75,6 +75,7 @@ func configureJsFramework(sourceDir string, config *ScannerConfig) (*SourceInfo,
 	if err != nil {
 		return nil, nil
 	} else {
+		packageJson = nil
 		err = json.Unmarshal(data, &packageJson)
 		if err != nil {
 			return nil, nil
@@ -345,56 +346,51 @@ func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchP
 			flags = append([]string{"--skip"}, flags...)
 		}
 
-		_, err = os.Stat("node_modules")
-		if errors.Is(err, fs.ErrNotExist) {
-			// no existing node_modules directory: run package directly
-			args = []string{"npx", "--yes", "@flydotio/dockerfile@latest"}
-
-			// add additional flags from launch command
-			if len(flags) > 0 {
-				args = append(args, flags...)
+		manager := "npx"
+		if _, err := os.Stat("node_modules"); !errors.Is(err, fs.ErrNotExist) {
+			manager = "npm"
+			if checksPass(".", fileExists("yarn.lock")) {
+				manager = "yarn"
 			}
-		} else {
-			// build command to install package using preferred package manager
-			args = []string{"npm", "install", "@flydotio/dockerfile@latest", "--save-dev"}
-
-			_, err = os.Stat("yarn.lock")
-			if !errors.Is(err, fs.ErrNotExist) {
-				args = []string{"yarn", "add", "@flydotio/dockerfile@latest", "--dev"}
+			if checksPass(".", fileExists("pnpm-lock.yaml")) {
+				manager = "pnpm"
 			}
-
-			_, err = os.Stat("pnpm-lock.yaml")
-			if !errors.Is(err, fs.ErrNotExist) {
-
-				_, err = os.Stat("pnpm-workspace.yaml")
-				if errors.Is(err, fs.ErrNotExist) {
-					args = []string{"pnpm", "add", "-D", "@flydotio/dockerfile@latest"}
-				} else {
-					args = []string{"pnpm", "add", "-w", "-D", "@flydotio/dockerfile@latest"}
-				}
-			}
-
-			_, err = os.Stat("bun.lockb")
-			if !errors.Is(err, fs.ErrNotExist) {
-				args = []string{"bun", "add", "-d", "@flydotio/dockerfile@latest"}
+			if checksPass(".", fileExists("bun.lockb")) {
+				manager = "bun"
 			}
 		}
 
-		// check first to see if the package is already installed
-		installed := false
+		deps, _ := packageJson["dependencies"].(map[string]any)
+		devDeps, _ := packageJson["devDependencies"].(map[string]any)
+		installed := deps[nodeGenerator] != nil || devDeps[nodeGenerator] != nil
 
-		deps, ok := packageJson["dependencies"].(map[string]any)
-		if ok && deps["@flydotio/dockerfile"] != nil {
-			installed = true
+		spec := latestNodeGenerator
+		if srcInfo.Runtime.Language == "node" {
+			// Install the version we checked even if the latest tag moves.
+			spec, err = checkNodeGenerator(manager, srcInfo.Runtime.Version, installed)
+			if err != nil {
+				return err
+			}
 		}
 
-		deps, ok = packageJson["devDependencies"].(map[string]any)
-		if ok && deps["@flydotio/dockerfile"] != nil {
-			installed = true
+		switch manager {
+		case "npx":
+			args = append([]string{"npx", "--yes", spec}, flags...)
+		case "npm":
+			args = []string{"npm", "install", spec, "--save-dev"}
+		case "yarn":
+			args = []string{"yarn", "add", spec, "--dev"}
+		case "pnpm":
+			args = []string{"pnpm", "add", "-D", spec}
+			if checksPass(".", fileExists("pnpm-workspace.yaml")) {
+				args = []string{"pnpm", "add", "-w", "-D", spec}
+			}
+		case "bun":
+			args = []string{"bun", "add", "-d", spec}
 		}
 
 		// install/run command
-		if !installed || args[0] == "npx" {
+		if !installed || manager == "npx" {
 			fmt.Printf("installing: %s\n", strings.Join(args[:], " "))
 			cmd := exec.Command(args[0], args[1:]...)
 
@@ -413,16 +409,16 @@ func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchP
 		}
 
 		// run the package if we haven't already
-		if args[0] != "npx" {
+		if manager != "npx" {
 			// determine whether we need bunx or npx
 			var xcmd string
 
-			if args[0] == "bun" {
+			if manager == "bun" {
 				xcmd = "bunx"
 				args = []string{"dockerfile"}
 			} else {
 				xcmd = "npx"
-				args = []string{"@flydotio/dockerfile"}
+				args = []string{nodeGenerator}
 			}
 
 			// find npx/bunx in path
