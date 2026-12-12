@@ -176,6 +176,8 @@ func runPreparedCommand(ctx context.Context, run Runner, preparers []preparers.P
 	if err = run(ctx); err == nil {
 		finalize(ctx)
 		sendOsMetric(ctx, "successful")
+	} else {
+		err = flapsutil.WithAppAuthorizationHint(ctx, err, appconfig.NameFromContext(ctx), appconfig.NameSourceFromContext(ctx))
 	}
 
 	return err

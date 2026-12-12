@@ -436,29 +436,6 @@ func run(ctx context.Context) (err error) {
 		}
 	}
 
-	// For "generate" step, allow command-line flags to override manifest values.
-	// This is necessary because buildManifest() is skipped when loading a manifest from file.
-	// The "generate" step specifically needs this because it's called after propose/create steps,
-	// and the deployer wrapper needs to be able to override specific values without re-proposing.
-	if launchManifest != nil && planStep == "generate" {
-		// Override org if --org flag was provided
-		if orgRequested := flag.GetOrg(ctx); orgRequested != "" {
-			launchManifest.Plan.OrgSlug = orgRequested
-		}
-
-		// Override app name if --app flag was provided
-		// This allows explicit override while preserving manifest value by default
-		if appRequested := flag.GetApp(ctx); appRequested != "" && flag.IsSpecified(ctx, "app") {
-			launchManifest.Plan.AppName = appRequested
-		}
-
-		// Override region if --region flag was provided
-		if regionRequested := flag.GetRegion(ctx); regionRequested != "" && flag.IsSpecified(ctx, "region") {
-			launchManifest.Plan.RegionCode = regionRequested
-		}
-
-	}
-
 	if launchManifest != nil {
 		normalizeLoadedManifest(ctx, launchManifest)
 	}
@@ -679,7 +656,7 @@ func run(ctx context.Context) (err error) {
 
 	err = state.Launch(ctx)
 	if err != nil {
-		return err
+		return flapsutil.WithAppAuthorizationHint(ctx, err, state.Plan.AppName, state.appNameSource())
 	}
 
 	if flag.GetBool(ctx, "attach") && parentConfig != nil && !noCreateApp(ctx) {
@@ -701,7 +678,7 @@ func run(ctx context.Context) (err error) {
 			flapsClient := flapsutil.ClientFromContext(parentCtx)
 			err = appsecrets.Update(parentCtx, flapsClient, parentConfig.AppName, exports, nil)
 			if err != nil {
-				return err
+				return flapsutil.WithAppAuthorizationHint(parentCtx, err, parentConfig.AppName, "parent app configuration")
 			}
 
 			fmt.Fprintf(io.Out, "Set secrets on %s: %s\n", parentConfig.AppName, strings.Join(lo.Keys(exports), ", "))
