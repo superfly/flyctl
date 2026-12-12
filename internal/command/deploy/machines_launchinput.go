@@ -213,6 +213,7 @@ func (md *machineDeployment) launchInputForUpdate(origMachineRaw *fly.Machine) (
 			"If you need newer data or have no usable copy, keep the original Machine and volume and contact Fly Support before replacing either.\n"+
 			"If you already have a fork, verify it contains the data you need. An empty volume contains none of the original data.\n"+
 			"Volume recovery: https://docs.fly.io/apps/trouble-host-unavailable#apps-with-one-machine-and-an-attached-volume", mID, md.app.Name, volumeID)
+
 		return nil, flyerr.WithSuggestion(err, advice)
 	}
 
