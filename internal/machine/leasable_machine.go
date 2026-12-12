@@ -436,8 +436,9 @@ func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeou
 	// Machine.Checks (runtime status) is empty for freshly-launched machines and
 	// would cause us to skip health checking entirely if used as the gate.
 	// Use GetConfig() to safely handle a nil Config field.
+	target := lm.Machine()
 	configuredChecks := 0
-	if cfg := lm.Machine().GetConfig(); cfg != nil {
+	if cfg := target.GetConfig(); cfg != nil {
 		configuredChecks = len(cfg.Checks)
 		for _, svc := range cfg.Services {
 			configuredChecks += len(svc.Checks)
@@ -458,9 +459,9 @@ func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeou
 	}
 
 	printedFirst := false
-	target := lm.Machine()
-	canRecheck := target.Version != ""
-	rechecked := false
+	version := updateVersion(target)
+	canRecheck := version != ""
+	unhealthy := make(map[string]bool)
 	for {
 		updateMachine, err := lm.flapsClient.Get(waitCtx, lm.appName, target.ID)
 		var apiErr *flaps.FlapsError
@@ -472,12 +473,12 @@ func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeou
 		case errors.Is(waitCtx.Err(), context.DeadlineExceeded):
 			tracing.RecordErrorEvent(waitCtx, span, waitCtx.Err())
 
-			return fmt.Errorf("timeout reached waiting for health checks to pass for machine %s: %w", lm.Machine().ID, waitCtx.Err())
-		case canRecheck && !rechecked && errors.As(err, &apiErr) &&
+			return fmt.Errorf("timeout reached waiting for health checks to pass for machine %s: %w", target.ID, waitCtx.Err())
+		case canRecheck && errors.As(err, &apiErr) &&
 			apiErr.ResponseStatusCode == http.StatusNotFound && apiErr.Error() == "machine not found":
 			// A Flaps replica can miss a Machine that already started. Allow
 			// one more health poll for the same version within this wait.
-			rechecked = true
+			canRecheck = false
 			select {
 			case <-time.After(lm.nextRetryDelay(b)):
 				continue
@@ -499,23 +500,29 @@ func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeou
 		case err != nil:
 			tracing.RecordErrorEvent(waitCtx, span, err)
 
-			return fmt.Errorf("error getting machine %s from api: %w", lm.Machine().ID, err)
+			return fmt.Errorf("error getting machine %s from api: %w", target.ID, err)
 		}
-		if updateMachine.ID != target.ID || updateMachine.Version != target.Version || updateMachine.State != fly.MachineStateStarted {
-			if rechecked {
-				err := fmt.Errorf("cannot verify health of started machine %s at version %s", target.ID, target.Version)
-				tracing.RecordErrorEvent(waitCtx, span, err)
+		currentVersion := updateVersion(updateMachine)
+		starting := updateMachine.State == "starting"
+		if updateMachine.ID != target.ID || (version != "" && currentVersion != version) ||
+			(updateMachine.State != fly.MachineStateStarted && !starting) {
+			err := fmt.Errorf("cannot verify health of machine %s at version %q: got machine %s at version %q in state %q",
+				target.ID, version, updateMachine.ID, currentVersion, updateMachine.State)
+			tracing.RecordErrorEvent(waitCtx, span, err)
 
-				return err
-			}
-			// A later passing read could be stale if we already saw a different target.
-			canRecheck = false
+			return err
 		}
 		checkStatus := updateMachine.AllHealthChecks()
-		// Require at least one check result from the platform AND all checks passing.
-		// AllPassing() is vacuously true when Total == 0 (no results yet), so we
-		// must guard against that or we'd exit immediately on a freshly-started machine.
-		if checkStatus.Total == 0 || !checkStatus.AllPassing() {
+		// A partial response can omit a failing check. Wait until that check
+		// reports a pass, even if the other checks are already passing.
+		for _, check := range updateMachine.Checks {
+			if check.Status != fly.Passing {
+				unhealthy[check.Name] = true
+			} else if !starting {
+				delete(unhealthy, check.Name)
+			}
+		}
+		if starting || checkStatus.Total == 0 || !checkStatus.AllPassing() || len(unhealthy) > 0 {
 			if lm.showLogs && (!printedFirst || lm.io.IsInteractive()) {
 				lm.logHealthCheckStatus(ctx, checkStatus)
 				printedFirst = true

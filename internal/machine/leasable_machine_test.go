@@ -39,7 +39,8 @@ func newTestLeasableMachine(client *mock.FlapsClient, m *fly.Machine) *leasableM
 func passingGetFunc(checkName string) func(context.Context, string, string) (*fly.Machine, error) {
 	return func(_ context.Context, _ string, machineID string) (*fly.Machine, error) {
 		return &fly.Machine{
-			ID: machineID,
+			ID:    machineID,
+			State: fly.MachineStateStarted,
 			Checks: []*fly.MachineCheckStatus{
 				{Name: checkName, Status: fly.Passing},
 			},
@@ -52,7 +53,8 @@ func passingGetFunc(checkName string) func(context.Context, string, string) (*fl
 func failingGetFunc(checkName string) func(context.Context, string, string) (*fly.Machine, error) {
 	return func(_ context.Context, _ string, machineID string) (*fly.Machine, error) {
 		return &fly.Machine{
-			ID: machineID,
+			ID:    machineID,
+			State: fly.MachineStateStarted,
 			Checks: []*fly.MachineCheckStatus{
 				{Name: checkName, Status: fly.Critical},
 			},
@@ -109,12 +111,14 @@ func TestWaitForHealthchecksToPass_TotalZeroDoesNotPass(t *testing.T) {
 				// First poll: platform hasn't reported any results yet.
 				return &fly.Machine{
 					ID:     machineID,
+					State:  fly.MachineStateStarted,
 					Checks: []*fly.MachineCheckStatus{}, // Total == 0
 				}, nil
 			}
 			// Second poll: checks are now passing.
 			return &fly.Machine{
-				ID: machineID,
+				ID:    machineID,
+				State: fly.MachineStateStarted,
 				Checks: []*fly.MachineCheckStatus{
 					{Name: "alive", Status: fly.Passing},
 				},
@@ -197,7 +201,8 @@ func TestWaitForHealthchecksToPass_ServiceChecksAreIncluded(t *testing.T) {
 			getCalls.Add(1)
 
 			return &fly.Machine{
-				ID: machineID,
+				ID:    machineID,
+				State: fly.MachineStateStarted,
 				Checks: []*fly.MachineCheckStatus{
 					{Name: "servicecheck-00-http-8080", Status: fly.Passing},
 				},
@@ -242,7 +247,8 @@ func TestWaitForHealthchecksToPass_ToleratesTransientGetErrors(t *testing.T) {
 			}
 
 			return &fly.Machine{
-				ID: machineID,
+				ID:    machineID,
+				State: fly.MachineStateStarted,
 				Checks: []*fly.MachineCheckStatus{
 					{Name: "alive", Status: fly.Passing},
 				},
@@ -571,7 +577,8 @@ func TestWaitForHealthchecksToPass_RecoversReadAddressLoss(t *testing.T) {
 			}
 
 			return &fly.Machine{
-				ID: machineID,
+				ID:    machineID,
+				State: fly.MachineStateStarted,
 				Checks: []*fly.MachineCheckStatus{
 					{Name: "alive", Status: fly.Passing},
 				},
@@ -612,7 +619,7 @@ func TestWaitForHealthchecksToPass_PersistentReadAddressLoss(t *testing.T) {
 	t.Logf("active GETs=%d elapsed=%v", activeReads, elapsed)
 }
 
-func TestWaitForHealthchecksToPass_MissingMachine(t *testing.T) {
+func TestWaitForHealthchecksToPass_HealthReads(t *testing.T) {
 	type read struct {
 		machine *fly.Machine
 		err     error
@@ -626,23 +633,45 @@ func TestWaitForHealthchecksToPass_MissingMachine(t *testing.T) {
 	missing := read{err: fmt.Errorf("failed to get VM m1: %w", notFoundErr())}
 	appMissing := read{err: &flaps.FlapsError{ResponseStatusCode: http.StatusNotFound, OriginalError: errors.New("app not found")}}
 	pending := read{machine: &fly.Machine{ID: "m1", Version: "v1", State: fly.MachineStateStarted}}
-	other := read{machine: &fly.Machine{ID: "m1", Version: "v2", State: fly.MachineStateStarted}}
+	other := passing("m1", "v2", fly.MachineStateStarted)
+	legacy := passing("m1", "", fly.MachineStateStarted)
+	legacy.machine.InstanceID = "v1"
+	replacedLegacy := passing("m1", "", fly.MachineStateStarted)
+	replacedLegacy.machine.InstanceID = "v2"
+	mixed := passing("m1", "v1", fly.MachineStateStarted)
+	mixed.machine.Checks = append(mixed.machine.Checks, &fly.MachineCheckStatus{Name: "ready", Status: fly.Critical})
+	both := passing("m1", "v1", fly.MachineStateStarted)
+	both.machine.Checks = append(both.machine.Checks, &fly.MachineCheckStatus{Name: "ready", Status: fly.Passing})
 	healthy := passing("m1", "v1", fly.MachineStateStarted)
+	target := &fly.Machine{ID: "m1", Version: "v1"}
+	oldTarget := &fly.Machine{ID: "m1", InstanceID: "v1"}
+	twoChecks := &fly.Machine{ID: "m1", Version: "v1", Config: &fly.MachineConfig{
+		Checks: map[string]fly.MachineCheck{"alive": {}, "ready": {}},
+	}}
 	for _, tc := range []struct {
 		name    string
+		target  *fly.Machine
 		reads   []read
 		wantErr string
 	}{
-		{"first poll", []read{missing, healthy}, ""},
-		{"checks pending", []read{pending, missing, pending, healthy}, ""},
-		{"still missing", []read{missing, missing}, "machine not found"},
-		{"second miss after pending", []read{missing, pending, missing}, "machine not found"},
-		{"app missing", []read{appMissing}, "app not found"},
-		{"untyped", []read{{err: errors.New("machine not found")}}, "machine not found"},
-		{"replaced before miss", []read{other, missing}, "machine not found"},
-		{"replaced after miss", []read{missing, pending, passing("m1", "v2", fly.MachineStateStarted)}, "cannot verify health"},
-		{"wrong machine", []read{missing, passing("m2", "v1", fly.MachineStateStarted)}, "cannot verify health"},
-		{"failed", []read{missing, passing("m1", "v1", "failed")}, "cannot verify health"},
+		{"first poll", target, []read{missing, healthy}, ""},
+		{"checks pending", target, []read{pending, missing, pending, healthy}, ""},
+		{"still missing", target, []read{missing, missing}, "machine not found"},
+		{"second miss after pending", target, []read{missing, pending, missing}, "machine not found"},
+		{"app missing", target, []read{appMissing}, "app not found"},
+		{"untyped", target, []read{{err: errors.New("machine not found")}}, "machine not found"},
+		{"replaced on first read", target, []read{other}, "cannot verify health"},
+		{"stopped on first read", target, []read{passing("m1", "v1", fly.MachineStateStopped)}, "cannot verify health"},
+		{"starting", target, []read{passing("m1", "v1", "starting"), healthy}, ""},
+		{"instance id target", oldTarget, []read{missing, healthy}, ""},
+		{"instance id target changed", oldTarget, []read{missing, replacedLegacy}, "cannot verify health"},
+		{"no version to recheck", &fly.Machine{ID: "m1"}, []read{missing}, "machine not found"},
+		{"instance id response", target, []read{missing, legacy}, ""},
+		{"missing check", twoChecks, []read{mixed, healthy, both}, ""},
+		{"missing check after miss", twoChecks, []read{mixed, missing, healthy, both}, ""},
+		{"replaced after miss", target, []read{missing, pending, other}, "cannot verify health"},
+		{"wrong machine", target, []read{missing, passing("m2", "v1", fly.MachineStateStarted)}, "cannot verify health"},
+		{"failed", target, []read{missing, passing("m1", "v1", "failed")}, "cannot verify health"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			calls := 0
@@ -657,10 +686,11 @@ func TestWaitForHealthchecksToPass_MissingMachine(t *testing.T) {
 
 				return r.machine, r.err
 			}}
-			lm := newTestLeasableMachine(client, &fly.Machine{
-				ID: "m1", Version: "v1",
-				Config: &fly.MachineConfig{Checks: map[string]fly.MachineCheck{"alive": {}}},
-			})
+			m := *tc.target
+			if m.Config == nil {
+				m.Config = &fly.MachineConfig{Checks: map[string]fly.MachineCheck{"alive": {}}}
+			}
+			lm := newTestLeasableMachine(client, &m)
 			err := lm.WaitForHealthchecksToPass(t.Context(), time.Second)
 			if tc.wantErr != "" {
 				assert.ErrorContains(t, err, tc.wantErr)
