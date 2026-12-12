@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -15,6 +17,8 @@ import (
 	"github.com/superfly/flyctl/internal/machine"
 )
 
+const replacementKey = "fly_flyctl_replacement_for"
+
 type stagedReplacement struct {
 	input     fly.LaunchMachineInput
 	machine   *fly.Machine
@@ -22,6 +26,16 @@ type stagedReplacement struct {
 	launchErr error
 	ready     bool
 	started   bool
+}
+
+func (md *machineDeployment) replacementContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	timeout := md.waitTimeout
+	if timeout <= 0 {
+		// Detached retries still need a deadline when --wait-timeout is zero.
+		timeout = 5 * time.Minute
+	}
+
+	return context.WithTimeout(ctx, timeout)
 }
 
 func retryReplacementCutover(ctx context.Context, retryIf func(error) bool, operation func() error) error {
@@ -56,6 +70,7 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 			return nil, stage.launchErr
 		}
 		cfg := *input.Config
+		cfg.Metadata = replacementMetadata(cfg.Metadata, originalID, !input.SkipLaunch)
 		// Cordoning blocks proxy autostart. Schedules and standby failover
 		// have their own start paths, so enable them only after cutover.
 		cfg.Schedule = ""
@@ -124,11 +139,7 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 	// Once the replacement is ready, finish the cutover even if a sibling
 	// update fails or the deploy is interrupted. Returning after DELETE may
 	// leave the app with neither Machine serving.
-	cutoverCtx := context.WithoutCancel(ctx)
-	cancel := func() {}
-	if md.waitTimeout > 0 {
-		cutoverCtx, cancel = context.WithTimeout(cutoverCtx, md.waitTimeout)
-	}
+	cutoverCtx, cancel := md.replacementContext(context.WithoutCancel(ctx))
 	defer cancel()
 
 	if !stage.destroyed {
@@ -157,6 +168,9 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 
 	if input.Config.Schedule != replacement.Config.Schedule || len(input.Config.Standbys) != len(replacement.Config.Standbys) {
 		restore := input
+		cfg := *restore.Config
+		cfg.Metadata = replacementMetadata(cfg.Metadata, originalID, !input.SkipLaunch)
+		restore.Config = &cfg
 		restore.ID = replacement.ID
 		restore.SkipLaunch = true
 		var updated *fly.Machine
@@ -180,7 +194,16 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 		stage.ready = true
 	}
 
-	if !input.SkipLaunch && !stage.started {
+	accepted, err := md.activateReplacement(cutoverCtx, stage, replacement)
+	if err == nil {
+		md.stagedReplacements.Delete(originalID)
+	}
+
+	return accepted, err
+}
+
+func (md *machineDeployment) activateReplacement(cutoverCtx context.Context, stage *stagedReplacement, replacement fly.Machine) (*fly.Machine, error) {
+	if !stage.input.SkipLaunch && !stage.started {
 		err := retryReplacementCutover(cutoverCtx, replacementStartRetryable, func() error {
 			_, err := md.flapsClient.Start(cutoverCtx, md.app.Name, replacement.ID, replacement.LeaseNonce)
 
@@ -200,9 +223,112 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 	if stage.started {
 		accepted.State = fly.MachineStateStarted
 	}
+	if err := md.flapsClient.DeleteMetadata(cutoverCtx, md.app.Name, replacement.ID, replacementKey); err != nil {
+		fmt.Fprintf(md.io.ErrOut, "Warning: could not clear replacement metadata on %s: %v\n", replacement.ID, err)
+	} else {
+		cfg := *accepted.Config
+		cfg.Metadata = maps.Clone(cfg.Metadata)
+		delete(cfg.Metadata, replacementKey)
+		accepted.Config = &cfg
+	}
 	accepted.LeaseNonce = ""
 	accepted.Cordoned = false
-	md.stagedReplacements.Delete(originalID)
 
 	return &accepted, nil
+}
+
+func replacementMetadata(metadata map[string]string, originalID string, shouldStart bool) map[string]string {
+	result := maps.Clone(metadata)
+	if result == nil {
+		result = map[string]string{}
+	}
+	result[replacementKey] = fmt.Sprintf("%s:%t", originalID, shouldStart)
+
+	return result
+}
+
+// A list can omit a live original. Check both IDs under the replacement's
+// lease before replaying activation or discarding an unused stage.
+func (md *machineDeployment) recoverStagedReplacements(ctx context.Context, machines []*fly.Machine) ([]*fly.Machine, error) {
+	seen := map[string]string{}
+	for _, m := range machines {
+		if id, _, ok := strings.Cut(m.GetMetadataByKey(replacementKey), ":"); ok {
+			if other := seen[id]; other != "" {
+				return nil, fmt.Errorf("multiple replacements for Machine %s: %s and %s", id, other, m.ID)
+			}
+			seen[id] = m.ID
+		}
+	}
+	for i, m := range machines {
+		marker := m.GetMetadataByKey(replacementKey)
+		if marker == "" || !m.Cordoned || md.machineFilteredFromDeployment(m, map[string]struct{}{}) {
+			continue
+		}
+		id, start, ok := strings.Cut(marker, ":")
+		if !ok || id == "" || id == m.ID || (start != "true" && start != "false") {
+			return nil, fmt.Errorf("invalid replacement metadata on Machine %s", m.ID)
+		}
+		listed := slices.ContainsFunc(machines, func(other *fly.Machine) bool {
+			return other != nil && other.ID == id && !md.machineFilteredFromDeployment(other, map[string]struct{}{})
+		})
+		recovered, err := md.recoverReplacement(ctx, m, id, listed, start == "true")
+		if err != nil {
+			return nil, fmt.Errorf("recovering replacement %s for %s: %w", m.ID, id, err)
+		}
+		machines[i] = recovered
+	}
+
+	return slices.DeleteFunc(machines, func(m *fly.Machine) bool { return m == nil }), nil
+}
+
+func (md *machineDeployment) recoverReplacement(ctx context.Context, listed *fly.Machine, id string, originalListed, start bool) (*fly.Machine, error) {
+	lease, err := md.acquireMachineLease(ctx, listed.ID)
+	if err != nil {
+		return nil, err
+	}
+	owned := *listed
+	owned.LeaseNonce = lease.Data.Nonce
+	lm := machine.NewLeasableMachine(md.flapsClient, md.io, md.app.Name, &owned, false)
+	defer releaseLease(ctx, lm)
+	if md.leaseDelayBetween > 0 {
+		lm.StartBackgroundLeaseRefresh(ctx, md.leaseTimeout, md.leaseDelayBetween)
+	}
+
+	current, err := md.flapsClient.Get(ctx, md.app.Name, listed.ID)
+	if err != nil {
+		return nil, err
+	}
+	if current == nil || current.ID != listed.ID || current.Config == nil || !current.Cordoned ||
+		current.GetMetadataByKey(replacementKey) != listed.GetMetadataByKey(replacementKey) || len(current.Config.Mounts) != 0 {
+		return nil, fmt.Errorf("staged Machine changed, retry deploy")
+	}
+	original, err := md.flapsClient.Get(ctx, md.app.Name, id)
+	switch {
+	case errors.Is(err, flaps.ErrFlapsNotFound):
+		// The original is gone.
+	case err != nil:
+		return nil, err
+	case original == nil || original.ID != id:
+		return nil, fmt.Errorf("could not verify original Machine")
+	case original.State != fly.MachineStateDestroyed:
+		if !originalListed || original.State == "" || !original.IsActive() || current.State != fly.MachineStateStopped {
+			return nil, fmt.Errorf("original Machine still present, retry deploy")
+		}
+
+		return nil, lm.Destroy(ctx, true)
+	}
+	if originalListed || (current.State != fly.MachineStateStopped && current.State != fly.MachineStateStarted) {
+		return nil, fmt.Errorf("Machine state changed, retry deploy")
+	}
+	stage := &stagedReplacement{
+		machine: current, started: current.State == fly.MachineStateStarted,
+		input: fly.LaunchMachineInput{SkipLaunch: !start},
+	}
+	replacement := *current
+	replacement.LeaseNonce = owned.LeaseNonce
+
+	activationCtx, cancel := md.replacementContext(ctx)
+	defer cancel()
+
+	return md.activateReplacement(activationCtx, stage, replacement)
 }
