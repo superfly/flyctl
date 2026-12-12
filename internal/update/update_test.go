@@ -4,11 +4,32 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
+	"time"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/superfly/flyctl/iostreams"
 )
+
+func TestRelaunchCanceledDuringDelay(t *testing.T) {
+	// Prevent a regression from recursively launching the test binary.
+	args := os.Args
+	t.Cleanup(func() { os.Args = args })
+	os.Args = []string{filepath.Join(t.TempDir(), "missing-flyctl")}
+	ios, _, _, _ := iostreams.Test()
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(iostreams.NewContext(t.Context(), ios))
+		defer cancel()
+		time.AfterFunc(60*time.Millisecond, cancel)
+		start := time.Now()
+		assert.ErrorIs(t, Relaunch(ctx, true), context.Canceled)
+		assert.Equal(t, 60*time.Millisecond, time.Since(start))
+	})
+}
 
 func TestLatestReleaseRejectsErrorResponse(t *testing.T) {
 	oldTransport := http.DefaultClient.Transport

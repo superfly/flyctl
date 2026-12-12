@@ -102,8 +102,11 @@ func downloadVerifiedRelease(ctx context.Context, client *http.Client, release *
 	var metadata bytes.Buffer
 	_, err = copyRelease(metadataCtx, client, metadataURL, "application/vnd.github+json", maxReleaseMetadataSize, githubMetadataURL, &metadata)
 	cancel()
+	if errors.Is(err, ErrReleaseUnavailable) {
+		return 0, fmt.Errorf("reading GitHub release metadata: %w. Try 'fly version upgrade' again later", err)
+	}
 	if err != nil {
-		return 0, fmt.Errorf("reading GitHub release metadata: %w; upgrade manually with %s", err, manualUpgradeCommand())
+		return 0, fmt.Errorf("reading GitHub release metadata: %w", err)
 	}
 
 	var github githubRelease
@@ -336,14 +339,6 @@ func (r cancelReader) Read(p []byte) (int, error) {
 	}
 
 	return r.Reader.Read(p)
-}
-
-func manualUpgradeCommand() string {
-	if runtime.GOOS == "windows" {
-		return `iwr https://fly.io/install.ps1 -useb | iex`
-	}
-
-	return `curl -L "https://fly.io/install.sh" | sh`
 }
 
 func parseSHA256Digest(digest string) ([]byte, error) {

@@ -314,11 +314,13 @@ func TestDownloadVerifiedRelease(t *testing.T) {
 			return resp, err
 		})
 		_, err := downloadVerifiedRelease(t.Context(), redirected, release, io.Discard)
-		assert.ErrorContains(t, err, "untrusted URL")
+		require.ErrorContains(t, err, "untrusted URL")
 		assert.NotErrorIs(t, err, ErrReleaseUnavailable)
+		assert.NotContains(t, err.Error(), "fly version upgrade")
+		assert.NotContains(t, err.Error(), "fly.io/install")
 	})
 
-	t.Run("gives a manual fallback when metadata is unavailable", func(t *testing.T) {
+	t.Run("suggests retrying the verified upgrade when metadata is unavailable", func(t *testing.T) {
 		blocked := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
 			return &http.Response{
 				StatusCode: http.StatusForbidden,
@@ -328,8 +330,9 @@ func TestDownloadVerifiedRelease(t *testing.T) {
 			}, nil
 		})}
 		_, err := downloadVerifiedRelease(t.Context(), blocked, release, io.Discard)
-		assert.ErrorContains(t, err, "upgrade manually with "+manualUpgradeCommand())
-		assert.ErrorIs(t, err, ErrReleaseUnavailable)
+		require.ErrorIs(t, err, ErrReleaseUnavailable)
+		assert.ErrorContains(t, err, "fly version upgrade")
+		assert.NotContains(t, err.Error(), "fly.io/install")
 	})
 
 	for _, tc := range []struct {

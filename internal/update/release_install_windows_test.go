@@ -29,12 +29,27 @@ func TestInstallWindowsReleaseFiles(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, []byte("new binary"), got)
 	}
+	binary, err := os.Stat(filepath.Join(dir, "flyctl.exe"))
+	require.NoError(t, err)
+	alias, err := os.Stat(filepath.Join(dir, "fly.exe"))
+	require.NoError(t, err)
+	assert.True(t, os.SameFile(binary, alias))
 	got, err := os.ReadFile(filepath.Join(dir, "wintun.dll"))
 	require.NoError(t, err)
 	assert.Equal(t, []byte("new wintun"), got)
 	for _, name := range []string{"flyctl.exe", "fly.exe", "wintun.dll"} {
 		assert.NoFileExists(t, filepath.Join(dir, name)+".old")
 	}
+}
+
+func TestWindowsAliasFallsBackToCopy(t *testing.T) {
+	stage := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(stage, "flyctl.exe"), []byte("verified"), 0o600))
+	err := stageWindowsAlias(t.Context(), stage, func(string, string) error { return os.ErrPermission })
+	require.NoError(t, err)
+	got, err := os.ReadFile(filepath.Join(stage, "fly.exe"))
+	require.NoError(t, err)
+	assert.Equal(t, "verified", string(got))
 }
 
 func TestInstallWindowsReleaseFilesCreatesDirectory(t *testing.T) {

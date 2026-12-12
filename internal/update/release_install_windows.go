@@ -15,24 +15,33 @@ func installReleaseArchive(ctx context.Context, dir, stage string, archive *io.S
 	if err := extractZipFiles(ctx, archive, stage, "flyctl.exe", "wintun.dll"); err != nil {
 		return fmt.Errorf("extracting flyctl release: %w", err)
 	}
-	// Keep the two executables independent, as in the previous installer.
-	binary, err := os.Open(filepath.Join(stage, "flyctl.exe"))
-	if err != nil {
-		return err
-	}
-	info, err := binary.Stat()
-	if err == nil {
-		err = stageReleaseFile(ctx, filepath.Join(stage, "fly.exe"), binary, info.Size())
-	}
-	closeErr := binary.Close()
-	if err != nil {
-		return err
-	}
-	if closeErr != nil {
-		return closeErr
+	if err := stageWindowsAlias(ctx, stage, os.Link); err != nil {
+		return fmt.Errorf("creating fly.exe: %w", err)
 	}
 
 	return installWindowsReleaseFiles(ctx, dir, stage)
+}
+
+func stageWindowsAlias(ctx context.Context, stage string, link func(string, string) error) error {
+	source := filepath.Join(stage, "flyctl.exe")
+	alias := filepath.Join(stage, "fly.exe")
+	if err := link(source, alias); err == nil {
+		return nil
+	}
+
+	// Some filesystems do not support hard links. Copy the verified binary instead.
+	binary, err := os.Open(source)
+	if err != nil {
+		return err
+	}
+	defer binary.Close()
+
+	info, err := binary.Stat()
+	if err != nil {
+		return err
+	}
+
+	return stageReleaseFile(ctx, alias, binary, info.Size())
 }
 
 func installWindowsReleaseFiles(ctx context.Context, dir, stage string) (err error) {

@@ -351,7 +351,11 @@ func Relaunch(ctx context.Context, silent bool) error {
 
 	// Wait a bit for the update to take effect.
 	// Windows seemed to need this for whatever reason.
-	time.Sleep(400 * time.Millisecond)
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(400 * time.Millisecond):
+	}
 
 	binPath, err := GetCurrentBinaryPath()
 	if err != nil {
@@ -367,6 +371,10 @@ func Relaunch(ctx context.Context, silent bool) error {
 	cmd.Env = os.Environ()
 	cmd.Env = append(cmd.Env, "FLY_NO_UPDATE_CHECK=1")
 
+	// Honor cancellation until the handoff. Once started, the child handles signals itself.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := cmd.Start(); err != nil {
 		return err
 	}
