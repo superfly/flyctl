@@ -15,6 +15,15 @@ import (
 
 var ErrInvalidImageReference = errors.New("invalid image reference")
 
+// ValidateRemoteImageReference checks registry syntax without rewriting the caller's reference.
+func ValidateRemoteImageReference(ref string) error {
+	if _, err := reference.ParseNormalizedNamed(ref); err != nil {
+		return fmt.Errorf("%w %q: %w", ErrInvalidImageReference, ref, err)
+	}
+
+	return nil
+}
+
 type flyClient interface {
 	ResolveImageForApp(ctx context.Context, appName, imageRef string) (*fly.Image, error)
 }
@@ -32,9 +41,8 @@ func (s *remoteImageResolver) Run(ctx context.Context, _ *dockerClientFactory, s
 	defer span.End()
 
 	build.BuildStart()
-	if _, err := reference.ParseNormalizedNamed(opts.ImageRef); err != nil {
+	if err := ValidateRemoteImageReference(opts.ImageRef); err != nil {
 		build.BuildFinish()
-		err = fmt.Errorf("%w %q: %w", ErrInvalidImageReference, opts.ImageRef, err)
 		tracing.RecordError(ctx, span, err, "invalid image reference")
 
 		return nil, "", err
