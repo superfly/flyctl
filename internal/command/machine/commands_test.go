@@ -15,6 +15,7 @@ import (
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
+	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
@@ -451,6 +452,21 @@ func TestRunEgressIPs(t *testing.T) {
 	}
 	_, err = run(newListEgressIps(), runListEgressIps)
 	require.EqualError(t, err, "graphql down")
+}
+
+func TestCloneMissingMachinePreservesAppSource(t *testing.T) {
+	cmd := newClone()
+	require.NoError(t, cmd.ParseFlags([]string{"missing", "--app", testApp}))
+	ios, _, _, _ := iostreams.Test()
+	ctx := flag.NewContext(iostreams.NewContext(t.Context(), ios), cmd.Flags())
+	ctx = appconfig.WithConfig(ctx, &appconfig.Config{AppName: "config-app"})
+	ctx, err := command.RequireAppName(ctx)
+	require.NoError(t, err)
+	ctx = flapsutil.NewContextWithClient(ctx, newLeaseFake(t))
+
+	err = runMachineClone(ctx)
+	require.ErrorIs(t, err, flaps.ErrFlapsNotFound)
+	require.Contains(t, flyerr.GetErrorSuggestion(err), `Selected app "test-app" from --app`)
 }
 
 func TestMachineStatusWithoutSelectedApp(t *testing.T) {

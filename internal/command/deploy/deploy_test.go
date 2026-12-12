@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Khan/genqlient/graphql"
 	control "github.com/moby/buildkit/api/services/control"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -25,6 +26,7 @@ import (
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag/flagctx"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/inmem"
 	"github.com/superfly/flyctl/internal/launchdarkly"
@@ -44,6 +46,36 @@ import (
 
 //go:embed testdata
 var testdata embed.FS
+
+func TestDeployMissingApp(t *testing.T) {
+	ios, _, _, _ := iostreams.Test()
+	ctx := appconfig.WithNameSource(iostreams.NewContext(t.Context(), ios), "old-app", "FLY_APP")
+	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+		GetAppFunc: func(_ context.Context, app string) (*flaps.App, error) {
+			require.Equal(t, "old-app", app)
+			return nil, flaps.ErrFlapsNotFound
+		},
+		ListFunc: func(_ context.Context, app, _ string) ([]*fly.Machine, error) {
+			require.Equal(t, "old-app", app)
+			return nil, flaps.ErrFlapsNotFound
+		},
+	})
+	ctx = flyutil.NewContextWithClient(ctx, &mock.Client{GenqClientFunc: func() graphql.Client {
+		return mock.GraphQLClient(func(context.Context, *graphql.Request, *graphql.Response) error {
+			return errors.New("Could not find App")
+		})
+	}})
+
+	// Without a local config, deploy falls back to listing Machines after the release lookup fails.
+	_, remoteErr := determineAppConfig(ctx)
+	localErr := DeployWithConfig(ctx, &appconfig.Config{AppName: "old-app"}, 0, false)
+	for _, err := range []error{remoteErr, localErr} {
+		require.ErrorIs(t, err, flaps.ErrFlapsNotFound)
+		hint := flyerr.GetErrorSuggestion(err)
+		require.Contains(t, hint, `Selected app "old-app" from FLY_APP`)
+		require.Contains(t, hint, "fly apps list")
+	}
+}
 
 // Ensure deploy succeeds and configuration and finalization own their operation spans.
 func TestCommand_Execute(t *testing.T) {
