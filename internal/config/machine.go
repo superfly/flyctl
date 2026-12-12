@@ -43,6 +43,46 @@ func parseMachineConfig(config *fly.MachineConfig, root, mc string, overrides []
 	return decodeMachineConfig(config, buf, root, overrides, cli)
 }
 
+// matchEntries keeps settings with named entries across reorders. An omitted
+// name edits the entry at that position. Only infer a rename for a partial
+// update with exactly one unmatched pair and no change in list length.
+func matchEntries[T any](old []*T, key func(*T) string, count int, name func(int) string, partial bool) []*T {
+	remaining := make(map[string]*T, len(old))
+	for _, item := range old {
+		if item != nil {
+			remaining[key(item)] = item
+		}
+	}
+	matches := make([]*T, count)
+	canRename := partial && len(old) == count && len(remaining) == count
+	unmatched := -1
+	for i := range matches {
+		k := name(i)
+		if k == "" && i < len(old) && old[i] != nil {
+			k = key(old[i])
+		}
+		item, found := remaining[k]
+		if item == nil {
+			// A repeated name or multiple new names make the mapping ambiguous.
+			if found || unmatched >= 0 {
+				canRename = false
+			}
+			unmatched = i
+		}
+		matches[i] = item
+		remaining[k] = nil
+	}
+	if canRename && unmatched >= 0 {
+		for _, item := range remaining {
+			if item != nil {
+				matches[unmatched] = item
+			}
+		}
+	}
+
+	return matches
+}
+
 func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root string, overrides []*fly.File, partial bool) error {
 	type localFile struct {
 		fly.File
@@ -70,23 +110,12 @@ func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root string, ove
 		if len(sources) == 0 {
 			return files
 		}
-		previous := make(map[string]*fly.File, len(files))
-		for _, f := range files {
-			if f != nil {
-				previous[f.GuestPath] = f
-			}
-		}
+		previous := matchEntries(files, func(f *fly.File) string { return f.GuestPath },
+			len(sources), func(i int) string { return sources[i].GuestPath }, partial)
 		next := make([]*fly.File, len(sources))
 		for i, src := range sources {
 			file := &fly.File{GuestPath: src.GuestPath}
-			old := previous[src.GuestPath]
-			// A single file can be renamed in a partial update. For lists,
-			// only unnamed entries update by position.
-			if partial && len(files) == 1 && len(sources) == 1 {
-				old = files[0]
-			} else if src.GuestPath == "" && i < len(files) {
-				old = files[i]
-			}
+			old := previous[i]
 			if old != nil {
 				file.Mode = old.Mode
 				if src.LocalPath == "" && src.RawValue == nil && src.SecretName == nil && src.ImageConfig == nil {
@@ -109,22 +138,11 @@ func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root string, ove
 
 	config.Files = prepare(config.Files, source.Files, overrides)
 	if len(source.Containers) > 0 {
-		byName := make(map[string]*fly.ContainerConfig, len(config.Containers))
-		for _, c := range config.Containers {
-			if c != nil {
-				byName[c.Name] = c
-			}
-		}
+		previous := matchEntries(config.Containers, func(c *fly.ContainerConfig) string { return c.Name },
+			len(source.Containers), func(i int) string { return source.Containers[i].Name }, partial)
 		containers := make([]*fly.ContainerConfig, len(source.Containers))
 		for i, c := range source.Containers {
-			old := byName[c.Name]
-			// Preserve omitted fields on a single-container rename. A new
-			// name in a longer list must not inherit another container's data.
-			if partial && len(config.Containers) == 1 && len(source.Containers) == 1 {
-				old = config.Containers[0]
-			} else if c.Name == "" && i < len(config.Containers) {
-				old = config.Containers[i]
-			}
+			old := previous[i]
 			container := &fly.ContainerConfig{}
 			if old != nil {
 				*container = *old

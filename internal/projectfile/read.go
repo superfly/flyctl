@@ -48,12 +48,19 @@ func read(rootDir, base, name string, limit int64) ([]byte, error) {
 		if err != nil {
 			return nil, err
 		}
-		if slices.Contains(strings.Split(filepath.ToSlash(path), "/"), "..") {
-			return nil, fmt.Errorf("project file %q must be inside the project", name)
-		}
-		path, err = filepath.Rel(rootPath, path)
-		if err != nil {
-			return nil, fmt.Errorf("project file %q must be inside the project: %w", name, err)
+		// Rel cleans parent segments before following symlinks. Keep the
+		// suffix intact when the path starts at the project directory.
+		prefix := strings.TrimSuffix(filepath.ToSlash(rootPath), "/") + "/"
+		if suffix, ok := strings.CutPrefix(filepath.ToSlash(path), prefix); ok {
+			path = filepath.FromSlash(strings.TrimLeft(suffix, "/"))
+		} else {
+			if slices.Contains(strings.Split(filepath.ToSlash(path), "/"), "..") {
+				return nil, fmt.Errorf("project file %q must be inside the project", name)
+			}
+			path, err = filepath.Rel(rootPath, path)
+			if err != nil {
+				return nil, fmt.Errorf("project file %q must be inside the project: %w", name, err)
+			}
 		}
 	}
 	if !filepath.IsLocal(path) {

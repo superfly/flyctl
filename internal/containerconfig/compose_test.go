@@ -726,8 +726,12 @@ func TestComposeAbsoluteProjectMount(t *testing.T) {
 	require.NoError(t, os.WriteFile("api/settings", []byte("wrong"), 0o600))
 	other := filepath.Join(t.TempDir(), "outside")
 	require.NoError(t, os.WriteFile(other, []byte("ignored"), 0o600))
-	for _, mode := range []string{"", ":ro"} {
-		data := "services:\n  web:\n    image: example\n    volumes: ['" + filepath.Join(dir, "settings") + ":/config" + mode + "', '" + other + ":/ignored']\n"
+	for _, mount := range []string{
+		filepath.Join(dir, "settings") + ":/config",
+		filepath.Join(dir, "settings") + ":/config:ro",
+		dir + "/api/../settings:/config:ro",
+	} {
+		data := "services:\n  web:\n    image: example\n    volumes: ['" + mount + "', '" + other + ":/ignored']\n"
 		require.NoError(t, os.WriteFile("api/compose.yaml", []byte(data), 0o600))
 		var m fly.MachineConfig
 		require.NoError(t, ParseContainerConfig(&m, "api/compose.yaml", "", "", nil))

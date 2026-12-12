@@ -122,6 +122,60 @@ func TestMachineJSONModeOnlyUpdate(t *testing.T) {
 	require.Equal(t, &fly.File{GuestPath: "/config", ImageConfig: new("."), Mode: 384}, m.Containers[0].Files[0])
 }
 
+func TestMachineJSONRenameWithSiblings(t *testing.T) {
+	const initial = `{
+		"files":[{"guest_path":"/a","raw_value":"YQ==","mode":384},{"guest_path":"/b","secret_name":"B"}],
+		"containers":[
+			{"name":"web","image":"nginx","env":{"PORT":"80"},"files":[{"guest_path":"/a","secret_name":"A","mode":416},{"guest_path":"/b","secret_name":"B"}]},
+			{"name":"worker","image":"job"}
+		]
+	}`
+	for _, tc := range []struct {
+		name, patch, image string
+		index              int
+	}{
+		{"in place", `[{"name":"proxy"},{"name":"worker"}]`, "nginx", 0},
+		{"new image", `[{"name":"proxy","image":"next"},{"name":"worker"}]`, "next", 0},
+		{"reordered", `[{"name":"worker"},{"name":"proxy"}]`, "nginx", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var m fly.MachineConfig
+			require.NoError(t, ParseConfig(&m, initial))
+			require.NoError(t, ParseConfig(&m, `{"containers":`+tc.patch+`}`))
+			proxy := m.Containers[tc.index]
+			require.Equal(t, tc.image, proxy.Image)
+			require.Equal(t, "80", proxy.ExtraEnv["PORT"])
+			require.Len(t, proxy.Files, 2)
+			require.Equal(t, "job", m.Containers[1-tc.index].Image)
+			require.Empty(t, m.Containers[1-tc.index].Files)
+		})
+	}
+	var m fly.MachineConfig
+	require.NoError(t, ParseConfig(&m, initial))
+	require.NoError(t, ParseConfig(&m, `{
+		"files":[{"guest_path":"/new"},{"guest_path":"/b"}],
+		"containers":[{"name":"web","files":[{"guest_path":"/b"},{"guest_path":"/new"}]},{"name":"worker"}]
+	}`))
+	require.Equal(t, &fly.File{GuestPath: "/new", RawValue: new("YQ=="), Mode: 0o600}, m.Files[0])
+	require.Equal(t, &fly.File{GuestPath: "/new", SecretName: new("A"), Mode: 0o640}, m.Containers[0].Files[1])
+	require.Equal(t, new("B"), m.Containers[0].Files[0].SecretName)
+}
+
+func TestMachineJSONAmbiguousChangesDoNotCopyFiles(t *testing.T) {
+	for _, patch := range []string{
+		`[{"name":"web"},{"name":"web"}]`,
+		`[{"name":"one","image":"img"},{"name":"two","image":"img"}]`,
+		`[{"name":"new","image":"img"}]`,
+	} {
+		var m fly.MachineConfig
+		require.NoError(t, ParseConfig(&m, `{"containers":[{"name":"web"},{"name":"worker","files":[{"guest_path":"/config","secret_name":"WORKER"}]}]}`))
+		require.NoError(t, ParseConfig(&m, `{"containers":`+patch+`}`))
+		for _, container := range m.Containers {
+			require.Empty(t, container.Files)
+		}
+	}
+}
+
 func TestMachineJSONFilesStayWithContainer(t *testing.T) {
 	var m fly.MachineConfig
 	require.NoError(t, ParseConfig(&m, `{"containers":[
@@ -135,7 +189,17 @@ func TestMachineJSONFilesStayWithContainer(t *testing.T) {
 	require.Equal(t, "worker:v1", m.Containers[0].Image)
 	require.Equal(t, "WORKER", *m.Containers[0].Files[0].SecretName)
 	require.Equal(t, "WEB", *m.Containers[1].Files[0].SecretName)
+
+	// A single unmatched pair is a rename, even when another entry clears its files.
 	require.NoError(t, ParseConfig(&m, `{"containers":[{"name":"worker","files":[]},{"name":"other"}]}`))
 	require.Empty(t, m.Containers[0].Files)
+	require.Equal(t, "WEB", *m.Containers[1].Files[0].SecretName)
+
+	// Inserting a new sibling must not copy the files previously at its index.
+	require.NoError(t, ParseConfig(&m, `{"containers":[{"name":"worker","files":[]},{"name":"new","image":"new"},{"name":"other"}]}`))
+	require.Empty(t, m.Containers[0].Files)
 	require.Empty(t, m.Containers[1].Files)
+	require.Equal(t, "WEB", *m.Containers[2].Files[0].SecretName)
+	require.NoError(t, ParseConfig(&m, `{"containers":[{"name":"other"}]}`))
+	require.Equal(t, "WEB", *m.Containers[0].Files[0].SecretName)
 }
