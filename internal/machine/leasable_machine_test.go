@@ -611,3 +611,57 @@ func TestWaitForHealthchecksToPass_PersistentReadAddressLoss(t *testing.T) {
 	assert.Less(t, elapsed, time.Second)
 	t.Logf("active GETs=%d elapsed=%v", activeReads, elapsed)
 }
+
+func TestWaitForHealthchecksToPass_MissingMachine(t *testing.T) {
+	missing := fmt.Errorf("failed to get VM m1: %w", &flaps.FlapsError{
+		ResponseStatusCode: http.StatusNotFound, OriginalError: errors.New("machine not found"),
+	})
+	appMissing := &flaps.FlapsError{ResponseStatusCode: http.StatusNotFound, OriginalError: errors.New("app not found")}
+	for _, tc := range []struct {
+		name               string
+		first              error
+		again              error
+		id, version, state string
+		calls              int
+		wantErr            bool
+	}{
+		{"same started version", missing, nil, "m1", "v1", fly.MachineStateStarted, 2, false},
+		{"still missing", missing, missing, "", "", "", 2, true},
+		{"app missing", appMissing, nil, "", "", "", 1, true},
+		{"untyped", errors.New("machine not found"), nil, "", "", "", 1, true},
+		{"replaced", missing, nil, "m1", "v2", fly.MachineStateStarted, 2, true},
+		{"wrong machine", missing, nil, "m2", "v1", fly.MachineStateStarted, 2, true},
+		{"failed", missing, nil, "m1", "v1", "failed", 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			client := &mock.FlapsClient{GetFunc: func(ctx context.Context, app, id string) (*fly.Machine, error) {
+				assert.Equal(t, "test-app", app)
+				assert.Equal(t, "m1", id)
+				calls++
+				if calls == 1 {
+					return nil, tc.first
+				}
+				if tc.again != nil {
+					return nil, tc.again
+				}
+
+				return &fly.Machine{
+					ID: tc.id, Version: tc.version, State: tc.state,
+					Checks: []*fly.MachineCheckStatus{{Name: "alive", Status: fly.Passing}},
+				}, nil
+			}}
+			lm := newTestLeasableMachine(client, &fly.Machine{
+				ID: "m1", Version: "v1",
+				Config: &fly.MachineConfig{Checks: map[string]fly.MachineCheck{"alive": {}}},
+			})
+			err := lm.WaitForHealthchecksToPass(context.Background(), time.Second)
+			if tc.wantErr {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
+			assert.Equal(t, tc.calls, calls)
+		})
+	}
+}

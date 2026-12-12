@@ -458,8 +458,11 @@ func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeou
 	}
 
 	printedFirst := false
+	target := lm.Machine()
+	rechecked := false
 	for {
-		updateMachine, err := lm.flapsClient.Get(waitCtx, lm.appName, lm.Machine().ID)
+		updateMachine, err := lm.flapsClient.Get(waitCtx, lm.appName, target.ID)
+		var apiErr *flaps.FlapsError
 		switch {
 		case errors.Is(waitCtx.Err(), context.Canceled):
 			tracing.RecordErrorEvent(waitCtx, span, waitCtx.Err())
@@ -469,6 +472,19 @@ func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeou
 			tracing.RecordErrorEvent(waitCtx, span, waitCtx.Err())
 
 			return fmt.Errorf("timeout reached waiting for health checks to pass for machine %s: %w", lm.Machine().ID, waitCtx.Err())
+		case !rechecked && target.Version != "" && errors.As(err, &apiErr) &&
+			apiErr.ResponseStatusCode == http.StatusNotFound && apiErr.Error() == "machine not found":
+			// A Flaps replica can miss a Machine that already started. Allow
+			// one more health poll for the same version within this wait.
+			rechecked = true
+			select {
+			case <-time.After(lm.nextRetryDelay(b)):
+				continue
+			case <-waitCtx.Done():
+				tracing.RecordErrorEvent(waitCtx, span, waitCtx.Err())
+
+				return waitCtx.Err()
+			}
 		case err != nil && (errors.Is(err, syscall.EADDRNOTAVAIL) || flapsutil.IsTransientFlapsError(err)):
 			// A transient Get during health polling is common (flaps' 408 when
 			// its call to flyd times out, brief 5xx blips). Sleep and try
@@ -483,6 +499,9 @@ func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeou
 			tracing.RecordErrorEvent(waitCtx, span, err)
 
 			return fmt.Errorf("error getting machine %s from api: %w", lm.Machine().ID, err)
+		}
+		if rechecked && (updateMachine.ID != target.ID || updateMachine.Version != target.Version || updateMachine.State != fly.MachineStateStarted) {
+			return fmt.Errorf("cannot verify health of started machine %s at version %s", target.ID, target.Version)
 		}
 		checkStatus := updateMachine.AllHealthChecks()
 		// Require at least one check result from the platform AND all checks passing.
