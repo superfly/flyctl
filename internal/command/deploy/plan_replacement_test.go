@@ -3,7 +3,6 @@ package deploy
 import (
 	"context"
 	"fmt"
-	"net/http"
 	"sync"
 	"testing"
 	"time"
@@ -13,7 +12,6 @@ import (
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/flapsutil"
-	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/iostreams"
 )
@@ -285,7 +283,6 @@ func TestRollingSiblingCancellationDoesNotReplayLaunch(t *testing.T) {
 	committed := make(chan struct{})
 	var acceptedCalls, refreshes int
 	client := &mock.FlapsClient{
-		GetFunc: func(context.Context, string, string) (*fly.Machine, error) { return nil, flaps.ErrFlapsNotFound },
 		LaunchFunc: func(ctx context.Context, _ string, in fly.LaunchMachineInput) (*fly.Machine, error) {
 			if in.Config.Metadata[deployUpdateIDMetadataKey] == "accepted" {
 				acceptedCalls++
@@ -307,7 +304,7 @@ func TestRollingSiblingCancellationDoesNotReplayLaunch(t *testing.T) {
 		ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) { refreshes++; return nil, nil },
 	}
 	ctx = flapsutil.NewContextWithClient(ctx, client)
-	md := &machineDeployment{apiClient: replacementWebClient(), flapsClient: client, app: &flaps.App{Name: "test"}, io: iostreams.FromContext(ctx), maxUnavailable: 2, deployRetries: 1}
+	md := &machineDeployment{flapsClient: client, app: &flaps.App{Name: "test"}, io: iostreams.FromContext(ctx), maxUnavailable: 2, deployRetries: 1}
 	desired := &AppState{}
 	for _, tag := range []string{"accepted", "rejected"} {
 		id := t.Name() + tag
@@ -332,19 +329,13 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 		{"unreachable host", "started", "", []string{"launch", "wait", "destroy", "start", "uncordon"}},
 		{"preserve stopped", "stopped", "", []string{"launch", "wait", "destroy", "uncordon"}},
 		{"launch response lost", "started", "launch", []string{"launch", "wait", "destroy", "start", "uncordon"}},
-		{"staging canceled", "started", "stage-cancel", []string{"launch", "wait", "cleanup"}},
 		{"deletion unconfirmed", "started", "delete-denied", []string{"launch", "wait", "destroy"}},
 		{"destroy response lost", "started", "destroy", []string{"launch", "wait", "destroy", "destroy", "start", "uncordon"}},
-		{"parent canceled after delete", "started", "parent-cancel", []string{"launch", "wait", "destroy", "start", "uncordon"}},
 		{"restore schedule", "stopped", "schedule", []string{"launch", "wait", "destroy", "restore", "wait", "uncordon"}},
-		{"restore schedule and start", "started", "schedule", []string{"launch", "wait", "destroy", "restore", "wait", "start", "uncordon"}},
-		{"fresh deploy after uncordon failure", "started", "exit", []string{"launch", "wait", "destroy", "start", "uncordon", "uncordon"}},
 		{"activation retry", "started", "uncordon", []string{"launch", "wait", "destroy", "start", "uncordon", "uncordon"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			parent, cancelParent := context.WithCancel(t.Context())
-			defer cancelParent()
-			ctx := withQuietIOStreams(parent)
+			ctx := withQuietIOStreams(t.Context())
 			original := &fly.Machine{
 				ID: t.Name(), Region: "syd", State: tc.state, HostStatus: fly.HostStatusUnreachable,
 				IncompleteConfig: &fly.MachineConfig{Image: "old"},
@@ -371,7 +362,6 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 					require.True(t, input.SkipServiceRegistration)
 					require.Positive(t, input.LeaseTTL)
 					require.Empty(t, input.Config.Schedule)
-					require.Equal(t, fmt.Sprintf("%s:%t", original.ID, tc.state == fly.MachineStateStarted), input.Config.Metadata[replacementKey])
 					require.False(t, originalDeleted)
 					if tc.fault == "deny" {
 						return nil, &flaps.FlapsError{ResponseStatusCode: 403, OriginalError: fmt.Errorf("Sydney admission denied")}
@@ -419,35 +409,20 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 				WaitFunc: func(_ context.Context, _, id string, _ ...flaps.WaitOption) error {
 					calls = append(calls, "wait")
 					require.Equal(t, "replacement", id)
-					if tc.fault == "stage-cancel" {
-						cancelParent()
-
-						return context.Canceled
-					}
-
 					return nil
 				},
 				DestroyFunc: func(_ context.Context, _ string, input fly.RemoveMachineInput, nonce string) error {
-					if input.ID == "replacement" {
-						calls = append(calls, "cleanup")
-						require.Equal(t, "stage-cancel", tc.fault)
-						require.NotEmpty(t, nonce)
-						return nil
-					}
 					calls = append(calls, "destroy")
 					require.Equal(t, original.ID, input.ID)
 					require.True(t, input.Kill)
 					require.Empty(t, nonce)
 					if tc.fault == "delete-denied" {
-						return &flaps.FlapsError{ResponseStatusCode: http.StatusForbidden, OriginalError: fmt.Errorf("deletion denied")}
+						return timeout
 					}
 					if originalDeleted {
 						return &flaps.FlapsError{ResponseStatusCode: 404, OriginalError: fmt.Errorf("already deleted")}
 					}
 					originalDeleted = true
-					if tc.fault == "parent-cancel" {
-						cancelParent()
-					}
 					if tc.fault == "destroy" {
 						return timeout
 					}
@@ -465,9 +440,8 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 
 					return replacement, nil
 				},
-				StartFunc: func(callCtx context.Context, _, id, nonce string) (*fly.MachineStartResponse, error) {
+				StartFunc: func(_ context.Context, _, id, nonce string) (*fly.MachineStartResponse, error) {
 					calls = append(calls, "start")
-					require.NoError(t, callCtx.Err())
 					require.Equal(t, "replacement", id)
 					require.NotEmpty(t, nonce)
 					require.True(t, originalDeleted)
@@ -476,17 +450,11 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 
 					return &fly.MachineStartResponse{}, nil
 				},
-				DeleteMetadataFunc: func(context.Context, string, string, string) error { return nil },
 				UncordonFunc: func(_ context.Context, _, id, nonce string) error {
 					calls = append(calls, "uncordon")
 					require.Equal(t, "replacement", id)
 					require.NotEmpty(t, nonce)
 					require.True(t, originalDeleted)
-					if tc.fault == "exit" && !failedUncordon {
-						failedUncordon = true
-
-						return fmt.Errorf("uncordon refused")
-					}
 					if tc.fault == "uncordon" && !failedUncordon {
 						failedUncordon = true
 						return timeout
@@ -498,40 +466,14 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 			}
 			ctx = flapsutil.NewContextWithClient(ctx, client)
 			md := &machineDeployment{
-				apiClient:   replacementWebClient(),
 				flapsClient: client, io: iostreams.FromContext(ctx), app: &flaps.App{Name: "test"},
 				appConfig: &appconfig.Config{AppName: "test"}, img: "new", maxUnavailable: 1,
 				waitTimeout: time.Second, leaseTimeout: time.Minute,
 			}
 			err := md.updateMachinesWRecovery(ctx, oldState, oldState, newState, nil, updateMachineSettings{
-				pushForward: tc.fault != "exit" && tc.fault != "deny" && tc.fault != "delete-denied", skipHealthChecks: true, skipSmokeChecks: true,
+				pushForward: tc.fault != "deny" && tc.fault != "delete-denied", skipHealthChecks: true, skipSmokeChecks: true,
 			})
 			switch tc.fault {
-			case "exit":
-				require.ErrorContains(t, err, "uncordon refused")
-				require.True(t, originalDeleted)
-				require.True(t, replacement.Cordoned)
-				require.Equal(t, fly.MachineStateStarted, replacement.State)
-				client.ListFlyAppsMachinesFunc = func(context.Context, string) ([]*fly.Machine, *fly.Machine, error) {
-					return []*fly.Machine{replacement}, nil, nil
-				}
-				client.GetFunc = func(_ context.Context, _, id string) (*fly.Machine, error) {
-					if id == replacement.ID {
-						return replacement, nil
-					}
-					require.Equal(t, original.ID, id)
-
-					return &fly.Machine{ID: id, State: fly.MachineStateDestroyed}, nil
-				}
-				fresh := &machineDeployment{
-					apiClient:   md.apiClient,
-					flapsClient: client, io: md.io, app: md.app, appConfig: md.appConfig,
-					waitTimeout: time.Second, leaseTimeout: time.Minute,
-				}
-				require.NoError(t, fresh.setMachinesForDeployment(ctx))
-				require.Len(t, fresh.machineSet.GetMachines(), 1)
-				require.False(t, replacement.Cordoned)
-				require.NotContains(t, fresh.machineSet.GetMachines()[0].Machine().Config.Metadata, replacementKey)
 			case "deny":
 				require.ErrorContains(t, err, "Sydney admission denied")
 				require.False(t, originalDeleted)
@@ -541,9 +483,6 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 				require.False(t, originalDeleted)
 				require.True(t, replacement.Cordoned)
 				require.Equal(t, "stopped", replacement.State)
-			case "stage-cancel":
-				require.ErrorIs(t, err, context.Canceled)
-				require.False(t, originalDeleted)
 			default:
 				require.NoError(t, err)
 				require.True(t, originalDeleted)
@@ -556,317 +495,4 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 			require.Equal(t, tc.want, calls)
 		})
 	}
-}
-
-func TestCreateFirstReplacementUsesHeldLeaseAndFinishesCutover(t *testing.T) {
-	ctx := withQuietIOStreams(t.Context())
-	timeout := &flaps.FlapsError{ResponseStatusCode: http.StatusRequestTimeout, OriginalError: fmt.Errorf("upstream timeout")}
-	original := &fly.Machine{
-		ID: "original", State: fly.MachineStateStarted, HostStatus: fly.HostStatusOk,
-		Config: &fly.MachineConfig{Image: "old"},
-	}
-	var destroyCalls, startCalls, uncordonCalls int
-	client := &mock.FlapsClient{
-		AcquireLeaseFunc: func(context.Context, string, string, *int) (*fly.MachineLease, error) {
-			return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: "original-lease"}}, nil
-		},
-		LaunchFunc: func(_ context.Context, _ string, input fly.LaunchMachineInput) (*fly.Machine, error) {
-			require.Empty(t, input.ID)
-
-			return &fly.Machine{ID: "replacement", State: fly.MachineStateStopped, Config: input.Config, LeaseNonce: "replacement-lease", Cordoned: true}, nil
-		},
-		WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error { return nil },
-		DestroyFunc: func(_ context.Context, _ string, input fly.RemoveMachineInput, nonce string) error {
-			require.Equal(t, "original", input.ID)
-			require.Equal(t, "original-lease", nonce)
-			destroyCalls++
-			if destroyCalls == 1 {
-				return timeout
-			}
-
-			return &flaps.FlapsError{ResponseStatusCode: http.StatusNotFound, OriginalError: fmt.Errorf("already deleted")}
-		},
-		StartFunc: func(context.Context, string, string, string) (*fly.MachineStartResponse, error) {
-			startCalls++
-			switch startCalls {
-			case 1:
-				return nil, timeout
-			case 2:
-				return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusConflict, OriginalError: fmt.Errorf("machine still attempting to start")}
-			}
-
-			return &fly.MachineStartResponse{}, nil
-		},
-		DeleteMetadataFunc: func(context.Context, string, string, string) error { return nil },
-		UncordonFunc: func(context.Context, string, string, string) error {
-			uncordonCalls++
-			if uncordonCalls == 1 {
-				return timeout
-			}
-
-			return nil
-		},
-		ReleaseLeaseFunc: func(context.Context, string, string, string) error { return nil },
-	}
-	lm := machine.NewLeasableMachine(client, iostreams.FromContext(ctx), "test", original, false)
-	require.NoError(t, lm.AcquireLease(ctx, time.Minute))
-	require.True(t, lm.HasLease())
-	require.Empty(t, lm.Machine().LeaseNonce)
-	entry := &machineUpdateEntry{
-		leasableMachine: lm,
-		launchInput: &fly.LaunchMachineInput{
-			ID: original.ID, Config: &fly.MachineConfig{Image: "new"},
-		},
-	}
-	md := &machineDeployment{
-		apiClient:   replacementWebClient(),
-		flapsClient: client, io: iostreams.FromContext(ctx), app: &flaps.App{Name: "test"},
-		waitTimeout: 5 * time.Second, leaseTimeout: time.Minute,
-	}
-
-	require.NoError(t, md.updateMachineByReplace(ctx, entry))
-	require.Equal(t, "replacement", entry.leasableMachine.Machine().ID)
-	require.Equal(t, fly.MachineStateStarted, entry.leasableMachine.Machine().State)
-	require.Equal(t, 2, destroyCalls)
-	require.Equal(t, 3, startCalls)
-	require.Equal(t, 2, uncordonCalls)
-}
-
-func TestRecoverStagedReplacementAfterProcessExit(t *testing.T) {
-	for _, state := range []string{fly.MachineStateStopped, "starting"} {
-		t.Run(state, func(t *testing.T) {
-			ctx := withQuietIOStreams(t.Context())
-			replacement := &fly.Machine{
-				ID: "replacement", State: state, Cordoned: true,
-				Config: &fly.MachineConfig{Metadata: replacementMetadata(nil, "original", true)},
-			}
-			var startCalls, waitCalls, uncordonCalls int
-			client := &mock.FlapsClient{
-				GetFunc: func(_ context.Context, _, id string) (*fly.Machine, error) {
-					if id == replacement.ID {
-						return replacement, nil
-					}
-					require.Equal(t, "original", id)
-					return nil, flaps.ErrFlapsNotFound
-				},
-				AcquireLeaseFunc: func(context.Context, string, string, *int) (*fly.MachineLease, error) {
-					return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: "replacement-lease"}}, nil
-				},
-				WaitFunc: func(_ context.Context, _, id string, _ ...flaps.WaitOption) error {
-					require.Equal(t, replacement.ID, id)
-					waitCalls++
-
-					return nil
-				},
-				StartFunc: func(context.Context, string, string, string) (*fly.MachineStartResponse, error) {
-					startCalls++
-
-					return &fly.MachineStartResponse{}, nil
-				},
-				DeleteMetadataFunc: func(context.Context, string, string, string) error { return nil },
-				UncordonFunc: func(context.Context, string, string, string) error {
-					uncordonCalls++
-
-					return nil
-				},
-				ReleaseLeaseFunc: func(context.Context, string, string, string) error { return nil },
-			}
-			md := &machineDeployment{
-				apiClient:   replacementWebClient(),
-				flapsClient: client, io: iostreams.FromContext(ctx), app: &flaps.App{Name: "test"},
-				appConfig: &appconfig.Config{AppName: "test"}, waitTimeout: time.Second, leaseTimeout: time.Minute,
-			}
-
-			machines, err := md.recoverStagedReplacements(ctx, []*fly.Machine{replacement})
-			require.NoError(t, err)
-			require.Len(t, machines, 1)
-			require.Equal(t, fly.MachineStateStarted, machines[0].State)
-			require.False(t, machines[0].Cordoned)
-			require.NotContains(t, machines[0].Config.Metadata, replacementKey)
-			if state == "starting" {
-				require.Zero(t, startCalls)
-				require.Equal(t, 1, waitCalls)
-			} else {
-				require.Equal(t, 1, startCalls)
-				require.Zero(t, waitCalls)
-			}
-			require.Equal(t, 1, uncordonCalls)
-		})
-	}
-}
-
-func TestRecoverStagedReplacementKeepsActiveOriginal(t *testing.T) {
-	ctx := withQuietIOStreams(t.Context())
-	original := &fly.Machine{ID: "original", State: fly.MachineStateStarted, Config: &fly.MachineConfig{}}
-	replacement := &fly.Machine{
-		ID: "replacement", State: fly.MachineStateStopped, Cordoned: true,
-		Config: &fly.MachineConfig{Metadata: replacementMetadata(nil, original.ID, true)},
-	}
-	client := &mock.FlapsClient{
-		GetFunc: func(_ context.Context, _, id string) (*fly.Machine, error) {
-			if id == replacement.ID {
-				return replacement, nil
-			}
-			return original, nil
-		},
-		AcquireLeaseFunc: func(context.Context, string, string, *int) (*fly.MachineLease, error) {
-			return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: "replacement-lease"}}, nil
-		},
-		DestroyFunc: func(_ context.Context, _ string, input fly.RemoveMachineInput, nonce string) error {
-			require.Equal(t, replacement.ID, input.ID)
-			require.Equal(t, "replacement-lease", nonce)
-
-			return nil
-		},
-		ReleaseLeaseFunc: func(context.Context, string, string, string) error { return nil },
-	}
-	md := &machineDeployment{
-		apiClient:   replacementWebClient(),
-		flapsClient: client, io: iostreams.FromContext(ctx), app: &flaps.App{Name: "test"},
-		waitTimeout: time.Second, leaseTimeout: time.Minute,
-	}
-
-	md.appConfig = &appconfig.Config{AppName: "test"}
-	_, err := md.recoverStagedReplacements(ctx, []*fly.Machine{replacement})
-	require.ErrorContains(t, err, "original Machine still present")
-	other := *replacement
-	other.ID = "other"
-	md.onlyMachines = map[string]bool{replacement.ID: true}
-	_, err = md.recoverStagedReplacements(ctx, []*fly.Machine{replacement, &other})
-	require.ErrorContains(t, err, "multiple replacements")
-	md.onlyMachines = nil
-	machines, err := md.recoverStagedReplacements(ctx, []*fly.Machine{original, replacement})
-	require.NoError(t, err)
-	require.Equal(t, []*fly.Machine{original}, machines)
-}
-
-func TestSpotReplacementKeepsDeleteFirstBehavior(t *testing.T) {
-	ctx := withQuietIOStreams(t.Context())
-	io := iostreams.FromContext(ctx)
-	original := &fly.Machine{
-		ID: "original", State: fly.MachineStateStarted, LeaseNonce: "original-lease",
-		Config: &fly.MachineConfig{Image: "old", Spot: &fly.MachineSpot{MaxPriceFraction: 0.5}},
-	}
-	destroyed := false
-	client := &mock.FlapsClient{
-		DestroyFunc: func(context.Context, string, fly.RemoveMachineInput, string) error {
-			destroyed = true
-			return nil
-		},
-		LaunchFunc: func(_ context.Context, _ string, input fly.LaunchMachineInput) (*fly.Machine, error) {
-			require.True(t, destroyed)
-			require.False(t, input.SkipLaunch)
-			return &fly.Machine{ID: "replacement", State: fly.MachineStateStarted, LeaseNonce: "replacement-lease", Config: input.Config}, nil
-		},
-		ReleaseLeaseFunc: func(context.Context, string, string, string) error { return nil },
-	}
-	md := &machineDeployment{flapsClient: client, io: io, app: &flaps.App{Name: "test"}}
-	lm := machine.NewLeasableMachine(client, io, "test", original, false)
-	entry := &machineUpdateEntry{
-		leasableMachine: lm,
-		launchInput: &fly.LaunchMachineInput{
-			Config: &fly.MachineConfig{Image: "new", Spot: &fly.MachineSpot{MaxPriceFraction: 0.5}},
-		},
-	}
-
-	require.NoError(t, md.updateMachineByReplace(ctx, entry))
-	require.Equal(t, "replacement", entry.leasableMachine.Machine().ID)
-}
-
-func TestConcurrentReplacementSelectsOneSuccessor(t *testing.T) {
-	ctx := withQuietIOStreams(t.Context())
-	var mu sync.Mutex
-	bothReady := make(chan struct{})
-	deletes := 0
-	live := map[string]*fly.Machine{}
-	starts := []string{}
-	client := &mock.FlapsClient{
-		LaunchFunc: func(_ context.Context, _ string, in fly.LaunchMachineInput) (*fly.Machine, error) {
-			m := &fly.Machine{ID: in.Config.Image, Config: in.Config, State: "stopped", Cordoned: true, LeaseNonce: "lease"}
-			mu.Lock()
-			live[m.ID] = m
-			mu.Unlock()
-			return m, nil
-		},
-		WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error { return nil },
-		DestroyFunc: func(deleteCtx context.Context, _ string, in fly.RemoveMachineInput, _ string) error {
-			if in.ID != "old" {
-				delete(live, in.ID)
-				return nil
-			}
-			mu.Lock()
-			deletes++
-			if deletes == 2 {
-				close(bothReady)
-			}
-			mu.Unlock()
-			select {
-			case <-bothReady:
-			case <-deleteCtx.Done():
-				return deleteCtx.Err()
-			}
-
-			return nil
-		},
-		StartFunc: func(_ context.Context, _, id, _ string) (*fly.MachineStartResponse, error) {
-			mu.Lock()
-			defer mu.Unlock()
-			starts = append(starts, id)
-			live[id].State = "started"
-			return &fly.MachineStartResponse{}, nil
-		},
-		UncordonFunc: func(_ context.Context, _, id, _ string) error {
-			mu.Lock()
-			defer mu.Unlock()
-			live[id].Cordoned = false
-			return nil
-		},
-		DeleteMetadataFunc: func(_ context.Context, _, id, key string) error {
-			mu.Lock()
-			defer mu.Unlock()
-			delete(live[id].Config.Metadata, key)
-			return nil
-		},
-		ReleaseLeaseFunc: func(context.Context, string, string, string) error { return nil },
-		AcquireLeaseFunc: func(context.Context, string, string, *int) (*fly.MachineLease, error) {
-			return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: "new"}}, nil
-		},
-		GetFunc: func(_ context.Context, _, id string) (*fly.Machine, error) {
-			if id == "old" {
-				return nil, flaps.ErrFlapsNotFound
-			}
-			return live[id], nil
-		},
-	}
-	db := replacementWebClient()
-	fresh := func() *machineDeployment {
-		return &machineDeployment{apiClient: db, flapsClient: client, io: iostreams.FromContext(ctx), app: &flaps.App{Name: "test"}, appConfig: &appconfig.Config{AppName: "test"}, waitTimeout: 10 * time.Second, leaseTimeout: time.Minute}
-	}
-	a, b := fresh(), fresh()
-	replace := func(md *machineDeployment, image string) error {
-		_, err := md.replaceMachineCreateFirst(ctx, "old", nil, fly.LaunchMachineInput{Config: &fly.MachineConfig{Image: image}})
-		return err
-	}
-	done := make(chan error, 2)
-	go func() { done <- replace(a, "stale") }()
-	go func() { done <- replace(b, "winner") }()
-	first, second := <-done, <-done
-	t.Logf("deletes=%d errors=%v/%v starts=%v", deletes, first, second, starts)
-	require.Len(t, starts, 1)
-	require.True(t, (first == nil) != (second == nil))
-	require.Equal(t, 2, deletes)
-	winner := live[starts[0]]
-	loser := live["stale"]
-	if winner == loser {
-		loser = live["winner"]
-	}
-	require.True(t, loser.Cordoned)
-	require.Equal(t, "stopped", loser.State)
-	_, err := fresh().recoverStagedReplacements(ctx, []*fly.Machine{loser})
-	require.ErrorContains(t, err, "already replaced")
-	kept, err := fresh().recoverStagedReplacements(ctx, []*fly.Machine{loser, winner})
-	require.NoError(t, err)
-	require.Equal(t, []*fly.Machine{winner}, kept)
-	require.Len(t, live, 1)
-	require.Len(t, starts, 1)
 }

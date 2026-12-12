@@ -211,7 +211,6 @@ func TestDeployMachinesApp(t *testing.T) {
 	assertOrg := authtest.Organization(t, 7)
 	client := &mockFlapsClient{checkRequest: func(ctx context.Context) { assertOrg(ctx); checks.Add(1) }}
 	webClient := &mock.Client{
-		GenqClientFunc: replacementWebClient().GenqClientFunc,
 		GetAppLogsFunc: func(ctx context.Context, appName, token, region, instanceID string) (entries []fly.LogEntry, nextToken string, err error) {
 			return nil, "", nil
 		},

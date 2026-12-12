@@ -445,12 +445,6 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 	}
 
 	filtersApplied := map[string]struct{}{}
-	machines, err = md.recoverStagedReplacements(listCtx, machines)
-	if err != nil {
-		tracing.RecordError(ctx, span, err, "failed to recover staged replacements")
-
-		return err
-	}
 	machines = slices.DeleteFunc(machines, func(m *fly.Machine) bool {
 		return md.machineFilteredFromDeployment(m, filtersApplied)
 	})

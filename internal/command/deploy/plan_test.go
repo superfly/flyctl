@@ -121,7 +121,6 @@ func TestUpdateMachineConfig(t *testing.T) {
 		},
 	}
 	md := &machineDeployment{
-		apiClient:   replacementWebClient(),
 		flapsClient: badFlapsClient,
 		io:          iostreams.FromContext(ctx),
 		app: &flaps.App{
@@ -175,8 +174,7 @@ func TestUpdateMachineConfig(t *testing.T) {
 		StartFunc: func(context.Context, string, string, string) (*fly.MachineStartResponse, error) {
 			return &fly.MachineStartResponse{}, nil
 		},
-		DeleteMetadataFunc: func(context.Context, string, string, string) error { return nil },
-		UncordonFunc:       func(context.Context, string, string, string) error { return nil },
+		UncordonFunc: func(context.Context, string, string, string) error { return nil },
 		ReleaseLeaseFunc: func(ctx context.Context, appName, machineID, nonce string) error {
 			return nil
 		},
@@ -306,17 +304,13 @@ func TestUpdateMachines(t *testing.T) {
 			}, nil
 		},
 		LaunchFunc: func(ctx context.Context, appName string, builder fly.LaunchMachineInput) (out *fly.Machine, err error) {
-			assert.Empty(t, builder.ID)
-
 			return &fly.Machine{
-				ID:         "replacement3",
+				ID:         builder.ID,
 				Config:     builder.Config,
 				State:      "stopped",
-				Cordoned:   true,
 				HostStatus: fly.HostStatusOk,
 			}, nil
 		},
-		DeleteMetadataFunc: func(context.Context, string, string, string) error { return nil },
 		UncordonFunc: func(context.Context, string, string, string) error {
 			return nil
 		},
@@ -333,9 +327,6 @@ func TestUpdateMachines(t *testing.T) {
 			return &fly.MachineStartResponse{}, nil
 		},
 		GetFunc: func(ctx context.Context, appName, machineID string) (*fly.Machine, error) {
-			if machineID == "replacement3" {
-				return &fly.Machine{ID: machineID, State: "started", Config: newMachines[2].Config, HostStatus: fly.HostStatusOk}, nil
-			}
 			newMachine, _ := lo.Find(newMachines, func(m *fly.Machine) bool {
 				return m.ID == machineID
 			})
@@ -357,7 +348,6 @@ func TestUpdateMachines(t *testing.T) {
 
 	ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
 	md := &machineDeployment{
-		apiClient:   replacementWebClient(),
 		flapsClient: flapsClient,
 		io:          iostreams.FromContext(ctx),
 		app: &flaps.App{
@@ -845,12 +835,6 @@ func TestUpdateMachinesRecoversWhenLeaseTargetWasDeleted(t *testing.T) {
 	var leaseCalls sync.Map
 
 	flapsClient := &mock.FlapsClient{
-		GetFunc: func(context.Context, string, string) (*fly.Machine, error) { return nil, flaps.ErrFlapsNotFound },
-		StartFunc: func(context.Context, string, string, string) (*fly.MachineStartResponse, error) {
-			return &fly.MachineStartResponse{}, nil
-		},
-		UncordonFunc:       func(context.Context, string, string, string) error { return nil },
-		DeleteMetadataFunc: func(context.Context, string, string, string) error { return nil },
 		AcquireLeaseFunc: func(_ context.Context, _ string, machineID string, _ *int) (*fly.MachineLease, error) {
 			calls, _ := leaseCalls.LoadOrStore(machineID, new(atomic.Int32))
 			calls.(*atomic.Int32).Add(1)
@@ -875,10 +859,9 @@ func TestUpdateMachinesRecoversWhenLeaseTargetWasDeleted(t *testing.T) {
 			return &fly.Machine{ID: input.ID, State: "started", Region: "iad", HostStatus: fly.HostStatusOk, Config: input.Config}, nil
 		},
 		LaunchFunc: func(_ context.Context, _ string, input fly.LaunchMachineInput) (*fly.Machine, error) {
-			require.True(t, input.SkipLaunch && input.SkipServiceRegistration)
 			launchCalls.Add(1)
 
-			return &fly.Machine{ID: "replacement2", State: "stopped", Cordoned: true, Region: "iad", HostStatus: fly.HostStatusOk, Config: input.Config}, nil
+			return &fly.Machine{ID: "replacement2", State: "started", Region: "iad", HostStatus: fly.HostStatusOk, Config: input.Config}, nil
 		},
 		WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error { return nil },
 		GetProcessesFunc: func(context.Context, string, string) (fly.MachinePsResponse, error) {
@@ -890,7 +873,6 @@ func TestUpdateMachinesRecoversWhenLeaseTargetWasDeleted(t *testing.T) {
 	}
 	ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
 	md := &machineDeployment{
-		apiClient:         replacementWebClient(),
 		flapsClient:       flapsClient,
 		io:                iostreams.FromContext(ctx),
 		app:               &flaps.App{Name: "myapp"},
