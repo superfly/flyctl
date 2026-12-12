@@ -362,12 +362,12 @@ func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchP
 
 		deps, _ := packageJson["dependencies"].(map[string]any)
 		devDeps, _ := packageJson["devDependencies"].(map[string]any)
-		installed := deps[nodeGenerator] != nil || devDeps[nodeGenerator] != nil
+		declared := deps[nodeGenerator] != nil || devDeps[nodeGenerator] != nil
 
 		spec := latestNodeGenerator
 		if srcInfo.Runtime.Language == "node" {
 			// Install the version we checked even if the latest tag moves.
-			spec, err = checkNodeGenerator(manager, srcInfo.Runtime.Version, installed)
+			spec, err = checkNodeGenerator(manager, srcInfo.Runtime.Version, declared)
 			if err != nil {
 				return err
 			}
@@ -390,7 +390,7 @@ func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchP
 		}
 
 		// install/run command
-		if !installed || manager == "npx" {
+		if !declared || manager == "npx" {
 			fmt.Printf("installing: %s\n", strings.Join(args[:], " "))
 			cmd := exec.Command(args[0], args[1:]...)
 

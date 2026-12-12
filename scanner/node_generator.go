@@ -93,21 +93,16 @@ func latestGeneratorManifest(manager string) ([]byte, error) {
 	return nil, fmt.Errorf("yarn returned no generator metadata")
 }
 
-func checkNodeGenerator(manager, nodeVersion string, installed bool) (string, error) {
+func checkNodeGenerator(manager, nodeVersion string, declared bool) (string, error) {
 	var data []byte
 	var err error
-	if installed {
+	if declared {
 		data, err = installedGeneratorManifest()
 		if errors.Is(err, os.ErrNotExist) {
-			// On a clean checkout the scanner runs latest directly. With
-			// node_modules it expects the project's own generator.
-			if manager != "npx" {
-				return "", fmt.Errorf("%s is declared but missing: install your project's locked dependencies before running fly launch", nodeGenerator)
-			}
-			installed = false
+			// A clean checkout may lock a different version than latest.
+			return "", fmt.Errorf("%s is declared but missing: install your project's dependencies before running fly launch", nodeGenerator)
 		}
-	}
-	if !installed {
+	} else {
 		data, err = latestGeneratorManifest(manager)
 	}
 	if err != nil {
