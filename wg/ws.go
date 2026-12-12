@@ -400,14 +400,14 @@ func (wswg *WsWgProxy) connect(dialCtx, lifetimeCtx context.Context, endpoint, s
 			// own key and allocated us a fresh address. Frames from the new
 			// peer must not be relayed to the old device, which the owner is
 			// about to replace.
-			log.Printf("gateway re-provisioned our peer (%s -> %s, direct %q)", wswg.prov.PeerIP, prov.PeerIP, prov.Direct)
+			log.Printf("gateway re-provisioned our peer (%s -> %s, direct %q, preshared key: %t)", wswg.prov.PeerIP, prov.PeerIP, prov.Direct, prov.PresharedKey != "")
 
 			reprovisioned = prov
 			wswg.lastPlugAddr = nil
 		} else if wswg.prov != nil {
 			log.Printf("gateway session re-authenticated: peer %s, direct %q, expires %s", prov.PeerIP, prov.Direct, prov.ExpiresAt.Format(time.RFC3339))
 		} else {
-			log.Printf("gateway provisioned peer %s, direct %q, expires %s", prov.PeerIP, prov.Direct, prov.ExpiresAt.Format(time.RFC3339))
+			log.Printf("gateway provisioned peer %s, direct %q, preshared key: %t, expires %s", prov.PeerIP, prov.Direct, prov.PresharedKey != "", prov.ExpiresAt.Format(time.RFC3339))
 		}
 		wswg.prov = prov
 		wswg.scheduleRefresh(prov)
