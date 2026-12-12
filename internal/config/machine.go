@@ -79,15 +79,22 @@ func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root string, ove
 		}
 		next := make([]*fly.File, len(sources))
 		for i, src := range sources {
-			file := &fly.File{}
-			if old := previous[src.GuestPath]; old != nil {
+			file := &fly.File{GuestPath: src.GuestPath}
+			old := previous[src.GuestPath]
+			// A partial update without guest_path edits the file at this
+			// index. Named entries still follow their path across reorders.
+			if src.GuestPath == "" && i < len(files) {
+				old = files[i]
+			}
+			if old != nil {
+				file.GuestPath = old.GuestPath
 				file.Mode = old.Mode
 				if src.LocalPath == "" && src.RawValue == nil && src.SecretName == nil && src.ImageConfig == nil {
 					*file = *old
 				}
 			}
 			if src.LocalPath != "" && src.RawValue == nil && src.SecretName == nil &&
-				!slices.ContainsFunc(replacements, func(f *fly.File) bool { return f.GuestPath == src.GuestPath }) {
+				!slices.ContainsFunc(replacements, func(f *fly.File) bool { return f.GuestPath == file.GuestPath }) {
 				reads = append(reads, localRead{file, src.LocalPath})
 			}
 			next[i] = file

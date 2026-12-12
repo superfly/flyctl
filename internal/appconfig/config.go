@@ -16,6 +16,7 @@ import (
 	"github.com/superfly/flyctl/internal/dockerfileurl"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/launchdarkly"
+	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/projectfile"
 )
 
@@ -444,6 +445,9 @@ func (c *Config) MergeFiles(files []*fly.File) error {
 	cfgFiles := make([]*fly.File, 0, len(c.Files))
 	for _, f := range c.Files {
 		if slices.ContainsFunc(files, func(file *fly.File) bool { return file.GuestPath == f.GuestPath }) {
+			// Reserve the original position without reading the source.
+			cfgFiles = append(cfgFiles, &fly.File{GuestPath: f.GuestPath})
+
 			continue
 		}
 		machineFile, err := f.toMachineFile()
@@ -453,16 +457,7 @@ func (c *Config) MergeFiles(files []*fly.File) error {
 		cfgFiles = append(cfgFiles, machineFile)
 	}
 
-	// Merge the config files with the provided files.
-	mConfig := &fly.MachineConfig{
-		Files: cfgFiles,
-	}
-	fly.MergeFiles(mConfig, files)
-
-	// MergeFiles appends unmatched removals. Don't send those as empty files.
-	c.MergedFiles = slices.DeleteFunc(mConfig.Files, func(f *fly.File) bool {
-		return f.RawValue == nil && f.SecretName == nil && f.ImageConfig == nil
-	})
+	c.MergedFiles = machine.ApplyFileOverrides(cfgFiles, files)
 	c.fileOverrides = files
 
 	return nil
@@ -474,6 +469,31 @@ func (c *Config) DeployStrategy() string {
 	}
 
 	return c.Deploy.Strategy
+}
+
+// ProjectComposePath resolves the selected Compose file once relative to the
+// deployment directory, including when fly.toml is in a subdirectory.
+func (c *Config) ProjectComposePath() (string, error) {
+	if c.Build == nil || c.Build.Compose == nil {
+		return "", nil
+	}
+	name := c.DetectComposeFile()
+	if name == "" {
+		return "", nil
+	}
+	base := filepath.Dir(c.configFilePath)
+	if filepath.IsAbs(base) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		base, err = filepath.Rel(wd, base)
+		if err != nil {
+			return "", err
+		}
+	}
+
+	return projectfile.Resolve(base, name)
 }
 
 // DetectComposeFile returns Build.Compose.File if set, otherwise looks for

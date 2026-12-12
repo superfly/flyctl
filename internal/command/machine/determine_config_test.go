@@ -138,6 +138,25 @@ func TestDetermineMachineConfigFileOverride(t *testing.T) {
 	require.Equal(t, "cmVwbw==", *m.Containers[0].Files[0].RawValue)
 }
 
+func TestDetermineMachineConfigDuplicateFileOverride(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.WriteFile("data", []byte("new"), 0o600))
+	const machine = `{"files":[{"local_path":"missing"},{"guest_path":"/keep","secret_name":"KEEP"},
+		{"guest_path":"/config","local_path":"missing"}]}`
+	initial := fly.MachineConfig{Files: []*fly.File{{GuestPath: "/config", RawValue: new("b2xk")}}}
+	keep := &fly.File{GuestPath: "/keep", SecretName: new("KEEP")}
+	for _, path := range []string{"data", ""} {
+		ctx := flagContext(t, newUpdate(), "--machine-config", machine, "--file-local", "/config="+path, "--file-local", "/absent=", "m1")
+		m, err := determineMachineConfig(ctx, &determineMachineConfigInput{appName: testApp, updating: true, initialMachineConf: initial})
+		require.NoError(t, err)
+		if path == "" {
+			require.Equal(t, []*fly.File{keep}, m.Files)
+		} else {
+			require.Equal(t, []*fly.File{{GuestPath: "/config", RawValue: new("bmV3")}, keep}, m.Files)
+		}
+	}
+}
+
 func TestDetermineMachineConfigForUpdateCommand(t *testing.T) {
 	initial := fly.MachineConfig{
 		Init:    fly.MachineInit{Cmd: []string{"old"}},

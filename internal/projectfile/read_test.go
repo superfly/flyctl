@@ -21,6 +21,14 @@ func TestReadProjectFile(t *testing.T) {
 	require.Equal(t, "ok", string(got))
 	_, err = Read(root, "dir", "../../outside")
 	require.ErrorContains(t, err, "inside the project")
+	for _, name := range []string{".", "./", "..", "../", "./../", "../."} {
+		_, err := Read(root, "dir", name)
+		require.ErrorIs(t, err, ErrDirectory, name)
+	}
+	for _, name := range []string{"../..", "../../", "./../../file", "../dir/../file"} {
+		_, err := Read(root, "dir", name)
+		require.ErrorContains(t, err, "inside the project", name)
+	}
 
 	for _, name := range []string{file, ".", "dir", "dir/../dir/file", "../file"} {
 		_, err := Read(root, ".", name)

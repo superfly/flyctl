@@ -997,7 +997,7 @@ func determineMachineConfig(
 
 	applyStandbyForFlag(ctx, machineConf)
 
-	fly.MergeFiles(machineConf, machineFiles)
+	machineConf.Files = mach.ApplyFileOverrides(machineConf.Files, machineFiles)
 
 	return machineConf, nil
 }

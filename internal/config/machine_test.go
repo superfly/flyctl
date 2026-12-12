@@ -53,6 +53,21 @@ func TestMachineJSONFileUpdates(t *testing.T) {
 	require.Equal(t, &fly.File{GuestPath: "/plain", RawValue: new("bmV3"), Mode: 420}, m.Containers[0].Files[0])
 }
 
+func TestMachineJSONModeOnlyUpdate(t *testing.T) {
+	var m fly.MachineConfig
+	require.NoError(t, ParseConfig(&m, `{
+		"files":[{"guest_path":"/plain","raw_value":"b2xk"},{"guest_path":"/secret","secret_name":"EXAMPLE"}],
+		"containers":[{"name":"web","files":[{"guest_path":"/config","image_config":"."}]}]
+	}`))
+	require.NoError(t, ParseConfig(&m, `{
+		"files":[{"mode":420},{"mode":384}],
+		"containers":[{"name":"web","files":[{"mode":384}]}]
+	}`))
+	require.Equal(t, &fly.File{GuestPath: "/plain", RawValue: new("b2xk"), Mode: 420}, m.Files[0])
+	require.Equal(t, &fly.File{GuestPath: "/secret", SecretName: new("EXAMPLE"), Mode: 384}, m.Files[1])
+	require.Equal(t, &fly.File{GuestPath: "/config", ImageConfig: new("."), Mode: 384}, m.Containers[0].Files[0])
+}
+
 func TestMachineJSONFilesStayWithContainer(t *testing.T) {
 	var m fly.MachineConfig
 	require.NoError(t, ParseConfig(&m, `{"containers":[

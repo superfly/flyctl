@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/superfly/flyctl/internal/appconfig"
 )
 
 func TestManifest(t *testing.T) {
@@ -16,6 +17,46 @@ func TestManifest(t *testing.T) {
 	var buf bytes.Buffer
 	m.Encode(&buf)
 	assert.Contains(t, buf.String(), "{")
+}
+
+func TestManifestComposePath(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	require.NoError(t, os.Mkdir("api", 0o700))
+	compose := []byte("services:\n  web:\n    image: example\n    volumes: ['./settings:/config']\n")
+	require.NoError(t, os.WriteFile("compose.yaml", compose, 0o600))
+	require.NoError(t, os.WriteFile("settings", []byte("root"), 0o600))
+	require.NoError(t, os.WriteFile("api/compose.yaml", compose, 0o600))
+	require.NoError(t, os.WriteFile("api/settings", []byte("api"), 0o600))
+	for _, file := range []string{"compose.yaml", ""} {
+		t.Run("file="+file, func(t *testing.T) {
+			path := filepath.Join(dir, "api", "fly.toml")
+			require.NoError(t, os.WriteFile(path, []byte("app='sample'\n[build.compose]\nfile='"+file+"'\n"), 0o600))
+			cfg, err := appconfig.LoadConfig(path)
+			require.NoError(t, err)
+			var buf bytes.Buffer
+			require.NoError(t, NewManifest("sample", cfg, MachineDeploymentArgs{}).Encode(&buf))
+			require.NotContains(t, buf.String(), dir)
+			require.Equal(t, file, cfg.Build.Compose.File)
+			saved, err := manifestFromReader(&buf)
+			require.NoError(t, err)
+			require.Equal(t, "api/compose.yaml", saved.Config.Build.Compose.File)
+			for _, c := range []*appconfig.Config{cfg, saved.Config} {
+				md, err := stabMachineDeployment(c)
+				require.NoError(t, err)
+				input, err := md.launchInputForLaunch("app", nil)
+				require.NoError(t, err)
+				require.Len(t, input.Config.Containers, 1)
+				require.Len(t, input.Config.Containers[0].Files, 1)
+				require.Equal(t, "YXBp", *input.Config.Containers[0].Files[0].RawValue)
+			}
+			// A missing file on resume must not switch to the root Compose file.
+			require.NoError(t, os.Rename("api/compose.yaml", "api/moved.yaml"))
+			t.Cleanup(func() { require.NoError(t, os.Rename("api/moved.yaml", "api/compose.yaml")) })
+			_, err = saved.Config.ToMachineConfig("app", nil)
+			require.ErrorIs(t, err, os.ErrNotExist)
+		})
+	}
 }
 
 func TestManifestWriteToFileProtectsSensitiveContents(t *testing.T) {

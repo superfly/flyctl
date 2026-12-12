@@ -19,23 +19,41 @@ const maxSize = 1 << 20
 // ErrDirectory lets Compose ignore directory mounts without a second, unrooted stat.
 var ErrDirectory = errors.New("expected a regular file, got a directory")
 
-// Read resolves a relative name from base, staying inside rootDir. Compose
-// mounts may refer to a sibling of the directory containing the Compose file.
-func Read(rootDir, base, name string) ([]byte, error) {
+// Resolve returns a project-relative path without collapsing unchecked components.
+func Resolve(base, name string) (string, error) {
 	if !filepath.IsLocal(base) || slices.Contains(strings.Split(filepath.ToSlash(base), "/"), "..") {
-		return nil, fmt.Errorf("project file directory %q must be inside the project", base)
+		return "", fmt.Errorf("project file directory %q must be inside the project", base)
 	}
-	// Only ascend from the known base. Never clean "link/../file" into
-	// "file" before checking the original path components.
+	// Compose mounts may ascend from the known base, but never through a
+	// component of the supplied name (e.g. "link/../file").
 	relative := filepath.ToSlash(name)
-	for strings.HasPrefix(relative, "../") && base != "." {
-		base = filepath.Dir(base)
-		relative = strings.TrimPrefix(relative, "../")
+	for base != "." {
+		part, rest, _ := strings.Cut(relative, "/")
+		if part != "." && part != ".." {
+			break
+		}
+		if part == ".." {
+			base = filepath.Dir(base)
+		}
+		relative = strings.TrimLeft(rest, "/")
+		if relative == "" {
+			relative = "."
+			break
+		}
 	}
 	if !filepath.IsLocal(relative) || slices.Contains(strings.Split(relative, "/"), "..") {
-		return nil, fmt.Errorf("project file %q must be a relative path inside the project", name)
+		return "", fmt.Errorf("project file %q must be a relative path inside the project", name)
 	}
 
+	return filepath.Join(base, relative), nil
+}
+
+// Read resolves a relative name from base, staying inside rootDir.
+func Read(rootDir, base, name string) ([]byte, error) {
+	path, err := Resolve(base, name)
+	if err != nil {
+		return nil, err
+	}
 	root, err := os.OpenRoot(rootDir)
 	if err != nil {
 		return nil, err
@@ -44,7 +62,6 @@ func Read(rootDir, base, name string) ([]byte, error) {
 
 	// Reject links even when they resolve inside the project. Keep the open
 	// rooted as well so a concurrent rename cannot redirect it outside.
-	path := filepath.Join(base, relative)
 	var info os.FileInfo
 	var prefix string
 	for _, part := range strings.Split(path, string(filepath.Separator)) {
