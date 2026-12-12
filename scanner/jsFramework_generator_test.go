@@ -94,6 +94,9 @@ func TestNodeGeneratorPreflight(t *testing.T) {
 		{name: "local generator incompatible", modules: true, declared: "^1.0.0", installedAt: ".", node: "20.9.0", wantError: "requires a different Node.js version"},
 		{name: "local generator compatible", modules: true, declared: "^1.0.0", installedAt: ".", node: "18.0.0", wantCalls: "run @flydotio/dockerfile@1.0.0\n"},
 		{name: "hoisted generator", declared: "^1.0.0", installedAt: "..", node: "18.0.0", wantCalls: "run --yes @flydotio/dockerfile@1.0.0\n"},
+		{name: "hoisted generator conflicts with pin", declared: "2.0.0", installedAt: "..", node: "18.0.0", wantError: "install your project's dependencies"},
+		{name: "stale local generator", modules: true, declared: "^2.0.0", installedAt: ".", node: "18.0.0", wantError: "install your project's dependencies"},
+		{name: "local file dependency", modules: true, declared: "file:vendor/generator", installedAt: ".", node: "18.0.0", wantCalls: "run @flydotio/dockerfile@1.0.0\n"},
 		{name: "clean locked checkout", declared: "^1.0.0", node: "22.0.0", wantError: "install your project's dependencies"},
 		{name: "missing locked generator", modules: true, declared: "^1.0.0", node: "18.0.0", wantError: "install your project's dependencies"},
 		{name: "missing exact pin", modules: true, declared: "1.0.0", node: "18.0.0", wantCalls: "view\nrun @flydotio/dockerfile@1.0.0\n"},
@@ -127,8 +130,9 @@ func TestNodeGeneratorPreflight(t *testing.T) {
 			}
 			write("package.json", project)
 			lockfile := "{}"
-			if tc.declared != "" {
-				lockfile = `{"lockfileVersion":3,"packages":{"node_modules/@flydotio/dockerfile":{"version":"1.0.0"}}}`
+			if tc.declared != "" && !strings.HasPrefix(tc.declared, "file:") {
+				locked := strings.TrimPrefix(tc.declared, "^")
+				lockfile = `{"lockfileVersion":3,"packages":{"node_modules/@flydotio/dockerfile":{"version":"` + locked + `"}}}`
 			}
 			write("package-lock.json", lockfile)
 			if tc.lookupFailure {

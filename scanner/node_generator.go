@@ -91,7 +91,6 @@ func registryGeneratorManifest(manager, spec string) ([]byte, error) {
 func checkNodeGenerator(manager, nodeVersion, declared string) (string, error) {
 	var data []byte
 	var err error
-	var pin string
 	if declared != "" {
 		data, err = installedGeneratorManifest()
 		if errors.Is(err, os.ErrNotExist) {
@@ -100,8 +99,7 @@ func checkNodeGenerator(manager, nodeVersion, declared string) (string, error) {
 			if _, err := semver.StrictNewVersion(declared); err != nil {
 				return "", fmt.Errorf("%s is declared but missing: install your project's dependencies before running fly launch", nodeGenerator)
 			}
-			pin = declared
-			data, err = registryGeneratorManifest("npm", nodeGenerator+"@"+pin)
+			data, err = registryGeneratorManifest("npm", nodeGenerator+"@"+declared)
 		}
 	} else {
 		data, err = registryGeneratorManifest(manager, latestNodeGenerator)
@@ -116,11 +114,16 @@ func checkNodeGenerator(manager, nodeVersion, declared string) (string, error) {
 	if err := json.Unmarshal(data, &manifest); err != nil {
 		return "", fmt.Errorf("invalid %s package metadata: %w", nodeGenerator, err)
 	}
-	if _, err := semver.StrictNewVersion(manifest.Version); err != nil {
+	generatorVersion, err := semver.StrictNewVersion(manifest.Version)
+	if err != nil {
 		return "", fmt.Errorf("invalid %s package version: %w", nodeGenerator, err)
 	}
-	if pin != "" && manifest.Version != pin {
-		return "", fmt.Errorf("could not resolve the pinned version of %s", nodeGenerator)
+	// A stale or hoisted copy may belong to a different workspace. Leave
+	// non-semver declarations (such as file: dependencies) to the installer.
+	if declared != "" {
+		if versions, err := semver.NewConstraint(declared); err == nil && !versions.Check(generatorVersion) {
+			return "", fmt.Errorf("%s does not match package.json: install your project's dependencies before running fly launch", nodeGenerator)
+		}
 	}
 	if manifest.Engines.Node != "" {
 		constraint, err := semver.NewConstraint(manifest.Engines.Node)
