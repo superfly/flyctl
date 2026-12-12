@@ -16,6 +16,9 @@ type Config struct {
 	RemotePublicKey PublicKey `toml:"remote_public_key"`
 	RemoteNetwork   *IPNet    `toml:"remote_network"`
 
+	// PresharedKey is nil for a peer without one.
+	PresharedKey *PresharedKey `toml:"preshared_key,omitempty"`
+
 	Endpoint  string `toml:"endpoint"`
 	DNS       net.IP `toml:"dns"`
 	KeepAlive int    `toml:"keepalive"`
@@ -66,6 +69,30 @@ func (pk PrivateKey) ToHex() string {
 	val := (device.NoisePrivateKey)(pk)
 
 	return hex.EncodeToString(val[:])
+}
+
+type PresharedKey device.NoisePresharedKey
+
+func (pk PresharedKey) MarshalText() ([]byte, error) {
+	return []byte(base64.StdEncoding.EncodeToString(pk[:])), nil
+}
+
+func (pk *PresharedKey) UnmarshalText(text []byte) error {
+	buf, err := base64.StdEncoding.DecodeString(string(text))
+	if err != nil {
+		return err
+	}
+	if len(buf) != device.NoisePresharedKeySize {
+		return errors.New("invalid preshared key")
+	}
+
+	copy(pk[:], buf)
+
+	return nil
+}
+
+func (pk PresharedKey) ToHex() string {
+	return hex.EncodeToString(pk[:])
 }
 
 type PublicKey device.NoisePublicKey

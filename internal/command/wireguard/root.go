@@ -66,7 +66,12 @@ The output file must not exist yet; pass "stdout" to print the configuration
 instead. Without a file argument you are prompted for one, and without a
 terminal the file argument is required. The configuration contains the
 peer's private key, which cannot be recovered later; if you lose it, remove
-the peer and create a new one.`
+the peer and create a new one.
+
+The peer also gets a WireGuard preshared key, a second secret both ends mix
+into each handshake. Fly.io generates it and the configuration carries it as
+PresharedKey; like the private key, it is shown only this once. Pass
+` + "`--preshared-key=false`" + ` to create a peer without one.`
 	)
 	cmd := command.New("create [org] [region] [name] [file]", short, long, runWireguardCreate,
 		command.RequireSession,
@@ -76,6 +81,11 @@ the peer and create a new one.`
 		flag.String{
 			Name:        "network",
 			Description: "Custom network name",
+		},
+		flag.Bool{
+			Name:        "preshared-key",
+			Description: "Give the peer a WireGuard preshared key, written to the configuration as PresharedKey",
+			Default:     true,
 		},
 	)
 
