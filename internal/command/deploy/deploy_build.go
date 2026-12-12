@@ -155,7 +155,7 @@ func determineImage(ctx context.Context, app *flaps.App, appConfig *appconfig.Co
 		img, err = resolver.ResolveReference(ctx, io, opts)
 		if err != nil {
 			tracing.RecordError(ctx, span, err, "failed to resolve reference for prebuilt docker image")
-			if trigger := os.Getenv("DEPLOY_TRIGGER"); trigger == "" {
+			if os.Getenv("DEPLOY_TRIGGER") == "" || errors.Is(err, imgsrc.ErrInvalidImageReference) {
 				return
 			} else {
 				img = &imgsrc.DeploymentImage{

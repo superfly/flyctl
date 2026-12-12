@@ -2,6 +2,7 @@ package imgsrc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 
@@ -11,6 +12,8 @@ import (
 	"github.com/superfly/flyctl/iostreams"
 	"go.opentelemetry.io/otel/trace"
 )
+
+var ErrInvalidImageReference = errors.New("invalid image reference")
 
 type flyClient interface {
 	ResolveImageForApp(ctx context.Context, appName, imageRef string) (*fly.Image, error)
@@ -28,8 +31,10 @@ func (s *remoteImageResolver) Run(ctx context.Context, _ *dockerClientFactory, s
 	ctx, span := tracing.GetTracer().Start(ctx, "remote_image_resolver", trace.WithAttributes(opts.ToSpanAttributes()...))
 	defer span.End()
 
+	build.BuildStart()
 	if _, err := reference.ParseNormalizedNamed(opts.ImageRef); err != nil {
-		err = fmt.Errorf("invalid image reference %q: %w", opts.ImageRef, err)
+		build.BuildFinish()
+		err = fmt.Errorf("%w %q: %w", ErrInvalidImageReference, opts.ImageRef, err)
 		tracing.RecordError(ctx, span, err, "invalid image reference")
 
 		return nil, "", err
@@ -37,7 +42,6 @@ func (s *remoteImageResolver) Run(ctx context.Context, _ *dockerClientFactory, s
 
 	fmt.Fprintf(streams.ErrOut, "Searching for image '%s' remotely...\n", opts.ImageRef)
 
-	build.BuildStart()
 	img, err := resolveImageWithRetry(ctx, s.flyApi, opts.AppName, opts.ImageRef, defaultImageWait, streams.ErrOut)
 	build.BuildFinish()
 	if err != nil {

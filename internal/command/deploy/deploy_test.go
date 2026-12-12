@@ -122,6 +122,57 @@ func TestCommand_Execute(t *testing.T) {
 	assert.Equal(t, spans["finalize_deployment"][0].SpanContext().SpanID(), spans["update_release_in_backend"][1].Parent().SpanID())
 }
 
+func TestTriggeredDeployImageFallback(t *testing.T) {
+	t.Setenv("DEPLOY_TRIGGER", "github")
+	server := inmem.NewServer()
+	server.CreateApp(&fly.App{Name: "app", Organization: fly.Organization{Slug: "org"}})
+
+	for _, tc := range []struct {
+		ref       string
+		wantCalls int
+		wantErr   bool
+	}{
+		{ref: "--yes", wantErr: true},
+		{ref: "busybox:RC1", wantCalls: 1},
+	} {
+		t.Run(tc.ref, func(t *testing.T) {
+			cmd := New()
+			require.NoError(t, cmd.ParseFlags([]string{"--build-only", "--remote-only", "--image=" + tc.ref}))
+			streams, _, _, _ := iostreams.Test()
+			ctx := iostreams.NewContext(t.Context(), streams)
+			ctx = flagctx.NewContext(ctx, cmd.Flags())
+			ctx = state.WithWorkingDirectory(ctx, t.TempDir())
+			ctx = launchdarkly.NewContextWithClient(ctx, &launchdarkly.Client{})
+			ctx = appconfig.WithName(ctx, "app")
+			ctx = flapsutil.NewContextWithClient(ctx, server.FlapsClient("app"))
+			calls := 0
+			ctx = flyutil.NewContextWithClient(ctx, &mock.Client{
+				ResolveImageForAppFunc: func(context.Context, string, string) (*fly.Image, error) {
+					calls++
+					return nil, errors.New("registry unavailable")
+				},
+			})
+			var report uiex.FinishBuildRequest
+			ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
+				FinishBuildFunc: func(_ context.Context, in uiex.FinishBuildRequest) (*uiex.BuildResponse, error) {
+					report = in
+					return &uiex.BuildResponse{}, nil
+				},
+			})
+
+			err := DeployWithConfig(ctx, &appconfig.Config{AppName: "app"}, 0, false)
+			if tc.wantErr {
+				assert.ErrorIs(t, err, imgsrc.ErrInvalidImageReference)
+			} else {
+				assert.NoError(t, err)
+			}
+			assert.Equal(t, tc.wantCalls, calls)
+			assert.Equal(t, "failed", report.Status)
+			assert.GreaterOrEqual(t, report.Timings.BuildMs, int64(0))
+		})
+	}
+}
+
 // Automatic Depot selection advertises the Docker fallback to the build API;
 // explicit Depot selection remains a single-strategy build.
 func TestDeployWithConfig_DepotFallbackSelection(t *testing.T) {
