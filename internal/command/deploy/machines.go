@@ -29,6 +29,7 @@ import (
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/requestauth"
+	"github.com/superfly/flyctl/internal/state"
 	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/internal/uiexutil"
@@ -999,6 +1000,8 @@ func determineAppConfigForMachines(ctx context.Context, args MachineDeploymentAr
 
 	// Restarts reuse the files in each Machine's deployed config.
 	if !args.RestartOnly {
+		// Bind the current selection here, including after decoding a manifest.
+		appConfig.SetWorkingDirectory(state.MaybeWorkingDirectory(ctx))
 		if err := appConfig.MergeFiles(args.Files); err != nil {
 			return nil, err
 		}

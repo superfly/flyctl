@@ -1,6 +1,7 @@
 package deploy
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
@@ -134,14 +135,20 @@ func TestDeploySymlinkedDirectory(t *testing.T) {
 	require.NoError(t, err)
 	err, details := appconfig.ConfigFromContext(ctx).Validate(ctx)
 	require.NoError(t, err, details)
-	cfg, err := determineAppConfigForMachines(ctx, MachineDeploymentArgs{})
+	var buf bytes.Buffer
+	require.NoError(t, NewManifest("sample", appconfig.ConfigFromContext(ctx), MachineDeploymentArgs{}).Encode(&buf))
+	saved, err := manifestFromReader(&buf)
 	require.NoError(t, err)
-	m, err := cfg.ToMachineConfig("app", nil)
-	require.NoError(t, err)
-	require.Len(t, m.Containers, 1)
-	require.Equal(t, "example", m.Containers[0].Image)
-	require.Equal(t, []*fly.File{{GuestPath: "/top", RawValue: new("b2s=")}}, m.Files)
-	require.Equal(t, []*fly.File{{GuestPath: "/config", RawValue: new("b2s=")}}, m.Containers[0].Files)
+	for _, cfg := range []*appconfig.Config{appconfig.ConfigFromContext(ctx), saved.Config} {
+		cfg, err := determineAppConfigForMachines(appconfig.WithConfig(ctx, cfg), MachineDeploymentArgs{})
+		require.NoError(t, err)
+		m, err := cfg.ToMachineConfig("app", nil)
+		require.NoError(t, err)
+		require.Len(t, m.Containers, 1)
+		require.Equal(t, "example", m.Containers[0].Image)
+		require.Equal(t, []*fly.File{{GuestPath: "/top", RawValue: new("b2s=")}}, m.Files)
+		require.Equal(t, []*fly.File{{GuestPath: "/config", RawValue: new("b2s=")}}, m.Containers[0].Files)
+	}
 }
 
 func TestLaunchInputProjectFiles(t *testing.T) {

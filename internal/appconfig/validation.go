@@ -16,6 +16,7 @@ import (
 	"github.com/superfly/flyctl/internal/flag/flagctx"
 	"github.com/superfly/flyctl/internal/flag/validation"
 	"github.com/superfly/flyctl/internal/sentry"
+	"github.com/superfly/flyctl/internal/state"
 )
 
 var (
@@ -270,6 +271,7 @@ func (c *Config) validateProcessesSection() (extraInfo string, err error) {
 // PreviewMachineConfig lets validation and launch planning skip overridden
 // Machine files before deploy reads file contents from flags.
 func (c Config) PreviewMachineConfig(ctx context.Context, group string) (*fly.MachineConfig, error) {
+	c.SetWorkingDirectory(state.MaybeWorkingDirectory(ctx))
 	if flags, ok := flagctx.Lookup(ctx); ok && c.fileOverrides == nil {
 		for _, name := range []string{"file-local", "file-literal", "file-secret"} {
 			values, _ := flags.GetStringArray(name)
