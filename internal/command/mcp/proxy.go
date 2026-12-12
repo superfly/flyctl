@@ -589,3 +589,15 @@ func waitForProxyReady(ctx context.Context, reader io.Reader) (string, error) {
 		return result.address, nil
 	}
 }
+
+func withoutEnv(environ []string, key string) []string {
+	prefix := key + "="
+	filtered := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		if !strings.HasPrefix(entry, prefix) {
+			filtered = append(filtered, entry)
+		}
+	}
+
+	return filtered
+}

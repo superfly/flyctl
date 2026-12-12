@@ -25,6 +25,41 @@ import (
 	"github.com/superfly/flyctl/iostreams"
 )
 
+func TestRemovedMCPServer(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mcp.json")
+	original := []byte(`{"mcpServers":{"other":{"command":"other"}}}`)
+	require.NoError(t, os.WriteFile(path, original, 0o600))
+
+	for _, args := range [][]string{
+		{},
+		{"--read-only"},
+		{"--allow-write", "--access-token", "test-token"},
+		{"--stream", "--port", "8080"},
+		{"--sse", "--inspector"},
+		{"--config", path, "--server", "custom"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			code, stdout, stderr := runCLI(t, []string{"FLY_CONFIG_DIR=" + t.TempDir()}, append([]string{"mcp", "server"}, args...)...)
+			require.Equal(t, 1, code)
+			require.Empty(t, stdout)
+			require.Contains(t, stderr, "fly mcp server has been removed")
+			require.Contains(t, stderr, "fly mcp migrate")
+			require.Contains(t, stderr, "https://mcp.fly.io")
+			require.NotContains(t, stderr, "test-token")
+
+			got, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.Equal(t, original, got)
+		})
+	}
+
+	for _, help := range []string{"--help", "-h"} {
+		code, stdout, _ := runCLI(t, []string{"FLY_CONFIG_DIR=" + t.TempDir()}, "mcp", "server", help)
+		require.Zero(t, code)
+		require.Contains(t, stdout, "fly mcp migrate")
+	}
+}
+
 func TestFlyNoPrompt(t *testing.T) {
 	clearAgentMarkers(t)
 

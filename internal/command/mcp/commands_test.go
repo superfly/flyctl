@@ -27,6 +27,7 @@ import (
 	"github.com/superfly/flyctl/internal/appconfig"
 	mcpProxy "github.com/superfly/flyctl/internal/command/mcp/proxy"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flag/flagnames"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/logger"
 	"github.com/superfly/flyctl/internal/mock"
@@ -118,7 +119,17 @@ func TestLegacyDeploymentCommandsRemainCallable(t *testing.T) {
 	require.NotNil(t, wrap.RunE)
 }
 
-func TestLocalServerRemainsCallableButHiddenFromMCPHelp(t *testing.T) {
+func TestProxyHTTPFlagsRemainSupported(t *testing.T) {
+	cmd := NewProxy()
+	for _, name := range []string{"stream", "sse", flagnames.BindAddr} {
+		f := cmd.Flags().Lookup(name)
+		require.NotNil(t, f)
+		require.Empty(t, f.Deprecated)
+		require.Contains(t, cmd.Flags().FlagUsages(), "--"+name)
+	}
+}
+
+func TestRemovedServerIsHiddenFromMCPHelp(t *testing.T) {
 	cmd := New()
 
 	server, _, err := cmd.Find([]string{"server"})
