@@ -234,7 +234,7 @@ func TestRunUpdateObservation(t *testing.T) {
 					require.NotContains(t, err.Error(), "was submitted")
 				} else {
 					require.EqualError(t, err, "Machine abc123 update was submitted, but fly couldn't confirm version v2 because access was denied.")
-					require.Equal(t, "Check your credentials, then run 'fly machine status abc123 --app selected-app --json'.", flyerr.GetErrorSuggestion(err))
+					require.Equal(t, "Check your credentials, then run 'fly machine status abc123 --app selected-app --json'.", flyerr.GetErrorDescription(err))
 					require.EqualError(t, apiErr, "polling denied")
 					wantWaits := 1
 					if tc.refuse == "probe" {

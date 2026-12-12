@@ -94,6 +94,7 @@ health checks to pass (skip this with ` + "`--skip-health-checks`" + `).
 }
 
 type updateStatusDenied struct {
+	appName   string
 	machineID string
 	submitted *mach.SubmittedUpdateError
 }
@@ -103,6 +104,10 @@ func (e updateStatusDenied) Error() string {
 }
 
 func (e updateStatusDenied) Unwrap() error { return e.submitted }
+
+func (e updateStatusDenied) Description() string {
+	return fmt.Sprintf("Check your credentials, then run 'fly machine status %s --app %s --json'.", e.machineID, e.appName)
+}
 
 func runUpdate(ctx context.Context) (err error) {
 	var (
@@ -199,8 +204,7 @@ func runUpdate(ctx context.Context) (err error) {
 	if err := mach.Update(ctx, appName, machine, input); err != nil {
 		var submitted *mach.SubmittedUpdateError
 		if errors.As(err, &submitted) && flapsutil.IsAuthorizationError(err) {
-			return flyerr.WithSuggestion(updateStatusDenied{machine.ID, submitted},
-				fmt.Sprintf("Check your credentials, then run 'fly machine status %s --app %s --json'.", machine.ID, appName))
+			return updateStatusDenied{appName: appName, machineID: machine.ID, submitted: submitted}
 		}
 		var timeoutErr mach.WaitTimeoutErr
 		if errors.As(err, &timeoutErr) {
