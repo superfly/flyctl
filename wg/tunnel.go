@@ -609,11 +609,15 @@ func (t *Tunnel) Probe(parent context.Context) ([]net.IP, error) {
 	started := time.Now()
 	retried := t.retryProbeHandshake(ctx)
 	results, err := t.LookupAAAA(ctx, "_api.internal")
+	// The socket deadline can fire before the parent's timer runs.
+	deadline, bounded := parent.Deadline()
+	callerActive := parent.Err() == nil && (!bounded || time.Now().Before(deadline))
+
 	t.mu.Lock()
 	switch {
 	case err == nil:
 		t.lastProbeSuccess = time.Now()
-	case parent.Err() == nil && errors.Is(err, context.DeadlineExceeded) && started.After(t.lastProbeSuccess):
+	case callerActive && isTimeout(err) && started.After(t.lastProbeSuccess):
 		// A concurrent successful probe supersedes this timeout.
 		t.lastProbeTimeout = time.Now()
 	}
@@ -693,12 +697,16 @@ func (t *Tunnel) queryDNS(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer c.Close()
 
-	conn := &dns.Conn{Conn: c}
-	defer conn.Close()
-
-	r, _, err := client.ExchangeWithConn(msg, conn)
+	// ExchangeWithConnContext applies the deadline but doesn't interrupt
+	// a blocked read on early cancellation. This connection is per query.
+	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+	r, _, err := client.ExchangeWithConnContext(ctx, msg, &dns.Conn{Conn: c})
+	if stop() {
+		_ = c.Close()
+	} else if err != nil {
+		return nil, ctx.Err()
+	}
 
 	return r, err
 }

@@ -112,26 +112,89 @@ func TestProbeAfterGatewayLostSession(t *testing.T) {
 	require.NotZero(t, tunnel.lastProbeHandshake)
 }
 
-func TestProbeHandshakeLimits(t *testing.T) {
-	// Count forced handshakes independently of WireGuard's own retries.
+func localProbeTunnel(t *testing.T) *Tunnel {
+	t.Helper()
 	sink, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	require.NoError(t, err)
-	defer sink.Close()
+	t.Cleanup(func() { _ = sink.Close() })
 	_, priv := testKeypair(t)
 	gwPub, _ := testKeypair(t)
 	state := &WireGuardState{LocalPrivate: priv, Peer: fly.CreatedWireGuardPeer{Pubkey: gwPub, Peerip: "fdaa:1:1::101"}}
-	// Point DNS at an unused port on the local netstack for a refusal.
+	// Keep DNS inside the tunnel's own TCP stack.
 	cfg := state.TunnelConfig()
 	cfg.DNS = cfg.LocalNetwork.IP
 	tunnel, err := newTunnel(state, cfg, sink.LocalAddr().String(), nil)
 	require.NoError(t, err)
-	defer tunnel.Close()
+	t.Cleanup(func() { _ = tunnel.Close() })
+
+	return tunnel
+}
+
+func TestProbeDNSExchange(t *testing.T) {
+	tunnel := localProbeTunnel(t)
+	tunnel.lastProbeSuccess = time.Now()
+	listener, err := tunnel.net.ListenTCP(&net.TCPAddr{IP: tunnel.dnsIP, Port: 53})
+	require.NoError(t, err)
+	defer listener.Close()
+
+	// Accept the query but never reply. The probe must close its connection.
+	probe := func(ctx context.Context, onQuery func()) error {
+		t.Helper()
+		done := make(chan error, 1)
+		go func() {
+			c, err := listener.Accept()
+			if err != nil {
+				done <- err
+				return
+			}
+			defer c.Close()
+			d := dns.Conn{Conn: c}
+			if _, err := d.ReadMsg(); err != nil {
+				done <- err
+				return
+			}
+			onQuery()
+			_, err = io.Copy(io.Discard, c)
+			done <- err
+		}()
+		_, err := tunnel.Probe(ctx)
+		select {
+		case e := <-done:
+			require.NoError(t, e)
+		case <-time.After(time.Second):
+			t.Fatal("DNS exchange did not close")
+		}
+
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 300*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	require.True(t, isTimeout(probe(ctx, func() {})))
+	require.Less(t, time.Since(start), 1500*time.Millisecond)
+	require.Zero(t, tunnel.lastProbeTimeout)
+
+	ctx, stop := context.WithCancel(t.Context())
+	defer stop()
+	start = time.Now()
+	require.ErrorIs(t, probe(ctx, stop), context.Canceled)
+	require.Less(t, time.Since(start), 1500*time.Millisecond)
+	require.Zero(t, tunnel.lastProbeTimeout)
+
+	// A DNS read timeout while the caller is still waiting enables recovery.
+	require.ErrorContains(t, probe(t.Context(), func() {}), ":53: i/o timeout")
+	require.True(t, tunnel.retryProbeHandshake(t.Context()))
+}
+
+func TestProbeHandshakeLimits(t *testing.T) {
+	tunnel := localProbeTunnel(t)
 	ctx := t.Context()
 	tunnel.lastProbeTimeout = time.Now()
 	require.False(t, tunnel.retryProbeHandshake(ctx), "cold tunnel")
 	tunnel.lastProbeSuccess = time.Now().Add(-time.Minute)
 	tunnel.lastProbeTimeout = time.Time{}
-	_, err = tunnel.Probe(ctx)
+	_, err := tunnel.Probe(ctx)
 	require.Error(t, err)
 	require.NotErrorIs(t, err, context.DeadlineExceeded)
 	require.Zero(t, tunnel.lastProbeTimeout, "permanent errors must not trigger a handshake")
