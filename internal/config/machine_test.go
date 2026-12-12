@@ -77,6 +77,36 @@ func TestMachineJSONFileUpdates(t *testing.T) {
 	require.Equal(t, &fly.File{GuestPath: "/plain", RawValue: new("bmV3"), Mode: 420}, m.Containers[0].Files[0])
 }
 
+func TestMachineJSONRenameWithReplacement(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.WriteFile("settings", []byte("new"), 0o600))
+	for _, tc := range []struct{ source, want string }{
+		{`"raw_value":"YmFy"`, "YmFy"},
+		{`"local_path":"settings"`, "bmV3"},
+	} {
+		m := fly.MachineConfig{Files: []*fly.File{{GuestPath: "/old", SecretName: new("OLD"), Mode: 0o600}}}
+		require.NoError(t, ParseConfig(&m, `{"files":[{"guest_path":"/new",`+tc.source+`}]}`))
+		require.Equal(t, []*fly.File{{GuestPath: "/new", RawValue: &tc.want, Mode: 0o600}}, m.Files)
+	}
+}
+
+func TestMachineJSONRenameWithOverride(t *testing.T) {
+	m := fly.MachineConfig{Files: []*fly.File{{GuestPath: "/old", RawValue: new("b2xk"), Mode: 0o600}}}
+	const patch = `{"files":[{"guest_path":"/new","local_path":"missing"}]}`
+	require.NoError(t, ParseConfig(&m, patch, &fly.File{GuestPath: "/new", RawValue: new("bmV3")}))
+	require.Nil(t, m.Files[0].RawValue)
+	require.Equal(t, "/new", m.Files[0].GuestPath)
+}
+
+func TestMachineJSONRenameDoesNotInheritOnDeploy(t *testing.T) {
+	m := fly.MachineConfig{Containers: []*fly.ContainerConfig{{
+		Name: "web", Image: "nginx", ExtraEnv: map[string]string{"PORT": "80"},
+		Files: []*fly.File{{GuestPath: "/old", RawValue: new("b2xk")}},
+	}}}
+	require.NoError(t, ParseProjectConfig(&m, ".", `{"containers":[{"name":"worker","image":"worker:v1"}]}`))
+	require.Equal(t, []*fly.ContainerConfig{{Name: "worker", Image: "worker:v1"}}, m.Containers)
+}
+
 func TestMachineJSONModeOnlyUpdate(t *testing.T) {
 	var m fly.MachineConfig
 	require.NoError(t, ParseConfig(&m, `{

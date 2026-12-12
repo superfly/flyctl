@@ -29,6 +29,7 @@ func TestMachineFilesMonorepo(t *testing.T) {
 		{"json", "machine_config = 'nested/machine.json'", "project"},
 		{"compose", "[build.compose]\nfile = 'nested/compose.yaml'", "nested"},
 		{"shared compose mount", "[build.compose]\nfile = 'nested/shared.yaml'", "project"},
+		{"absolute compose with shared mount", "[build.compose]\nfile = '" + filepath.Join(dir, "nested", "shared.yaml") + "'", "project"},
 		{"parent directory mounts", "[build.compose]\nfile = 'nested/parent.yaml'", "project"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

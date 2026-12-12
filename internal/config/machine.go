@@ -80,16 +80,21 @@ func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root string, ove
 		for i, src := range sources {
 			file := &fly.File{GuestPath: src.GuestPath}
 			old := previous[src.GuestPath]
-			// A partial update without guest_path edits the file at this
-			// index. Named entries still follow their path across reorders.
-			if src.GuestPath == "" && i < len(files) {
+			// A single file can be renamed in a partial update. For lists,
+			// only unnamed entries update by position.
+			if partial && len(files) == 1 && len(sources) == 1 {
+				old = files[0]
+			} else if src.GuestPath == "" && i < len(files) {
 				old = files[i]
 			}
 			if old != nil {
-				file.GuestPath = old.GuestPath
 				file.Mode = old.Mode
 				if src.LocalPath == "" && src.RawValue == nil && src.SecretName == nil && src.ImageConfig == nil {
 					*file = *old
+				}
+				file.GuestPath = src.GuestPath
+				if file.GuestPath == "" {
+					file.GuestPath = old.GuestPath
 				}
 			}
 			if src.LocalPath != "" && src.RawValue == nil && src.SecretName == nil &&
@@ -113,7 +118,11 @@ func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root string, ove
 		containers := make([]*fly.ContainerConfig, len(source.Containers))
 		for i, c := range source.Containers {
 			old := byName[c.Name]
-			if c.Name == "" && i < len(config.Containers) {
+			// Preserve omitted fields on a single-container rename. A new
+			// name in a longer list must not inherit another container's data.
+			if partial && len(config.Containers) == 1 && len(source.Containers) == 1 {
+				old = config.Containers[0]
+			} else if c.Name == "" && i < len(config.Containers) {
 				old = config.Containers[i]
 			}
 			container := &fly.ContainerConfig{}

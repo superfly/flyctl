@@ -172,6 +172,42 @@ func TestDetermineMachineConfigExplicitFile(t *testing.T) {
 	require.Equal(t, []*fly.File{{GuestPath: "/config", RawValue: new("YWJj")}}, m.Files)
 }
 
+func TestDetermineMachineConfigPartialRename(t *testing.T) {
+	initial := fly.MachineConfig{
+		Files: []*fly.File{{GuestPath: "/old", RawValue: new("Zm9v"), Mode: 0o600}},
+		Containers: []*fly.ContainerConfig{{
+			Name: "web", Image: "nginx", ExtraEnv: map[string]string{"PORT": "80"},
+			Files: []*fly.File{{GuestPath: "/old", SecretName: new("SETTINGS"), Mode: 0o640}},
+		}},
+	}
+	for _, tc := range []struct {
+		name, patch, image string
+	}{
+		{"rename", `{"name":"proxy"}`, "nginx"},
+		{"rename with image", `{"name":"proxy","image":"nginx:latest"}`, "nginx:latest"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := flagContext(t, newUpdate(), "--machine-config", `{"containers":[`+tc.patch+`]}`, "m1")
+			m, err := determineMachineConfig(ctx, &determineMachineConfigInput{appName: testApp, updating: true, initialMachineConf: initial})
+			require.NoError(t, err)
+			require.Len(t, m.Containers, 1)
+			c := m.Containers[0]
+			require.Equal(t, "proxy", c.Name)
+			require.Equal(t, tc.image, c.Image)
+			require.Equal(t, initial.Containers[0].ExtraEnv, c.ExtraEnv)
+			require.Equal(t, initial.Containers[0].Files, c.Files)
+		})
+	}
+	t.Run("file paths", func(t *testing.T) {
+		const patch = `{"files":[{"guest_path":"/new"}],"containers":[{"name":"web","files":[{"guest_path":"/new"}]}]}`
+		ctx := flagContext(t, newUpdate(), "--machine-config", patch, "m1")
+		m, err := determineMachineConfig(ctx, &determineMachineConfigInput{appName: testApp, updating: true, initialMachineConf: initial})
+		require.NoError(t, err)
+		require.Equal(t, []*fly.File{{GuestPath: "/new", RawValue: new("Zm9v"), Mode: 0o600}}, m.Files)
+		require.Equal(t, []*fly.File{{GuestPath: "/new", SecretName: new("SETTINGS"), Mode: 0o640}}, m.Containers[0].Files)
+	})
+}
+
 func TestDetermineMachineConfigForUpdateCommand(t *testing.T) {
 	initial := fly.MachineConfig{
 		Init:    fly.MachineInit{Cmd: []string{"old"}},
