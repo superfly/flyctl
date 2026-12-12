@@ -72,6 +72,44 @@ func TestFailureReason(t *testing.T) {
 	}
 }
 
+func TestIsGatewayUnauthorized(t *testing.T) {
+	cases := map[string]struct {
+		err  error
+		want bool
+	}{
+		"gateway unauthorized": {
+			err:  &wg.GatewayError{Code: wg.GatewayErrUnauthorized},
+			want: true,
+		},
+		"wrapped gateway unauthorized": {
+			err:  fmt.Errorf("token-mode WireGuard via gw: %w", &wg.GatewayError{Code: wg.GatewayErrUnauthorized, Message: "token not authorized for wireguard access"}),
+			want: true,
+		},
+		"gateway invalid request": {
+			err:  &wg.GatewayError{Code: wg.GatewayErrInvalidRequest},
+			want: false,
+		},
+		"gateway transient": {
+			err:  &wg.GatewayError{Code: wg.GatewayErrTransient},
+			want: false,
+		},
+		"other error": {
+			err:  errors.New("martian"),
+			want: false,
+		},
+		"nil": {
+			err:  nil,
+			want: false,
+		},
+	}
+
+	for name, tc := range cases {
+		t.Run(name, func(t *testing.T) {
+			assert.Equal(t, tc.want, isGatewayUnauthorized(tc.err))
+		})
+	}
+}
+
 func TestUnexpectedTokenFailure(t *testing.T) {
 	now := time.Now()
 	fresh := &wg.TokenProvision{ExpiresAt: now.Add(10 * time.Minute)}

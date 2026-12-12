@@ -59,6 +59,18 @@ func failureReason(err error) string {
 	}
 }
 
+// isGatewayUnauthorized reports whether err is the gateway rejecting the
+// session token itself (as opposed to a transient or protocol failure).
+// Only then is falling back to ordinary peers sensible: the gateway has
+// decided this token can't do token-mode WireGuard, but the token may still
+// be able to add ordinary peers — app-scoped SSH tokens are documented as
+// able to, and they used ordinary peers before token mode existed.
+func isGatewayUnauthorized(err error) bool {
+	var gwErr *wg.GatewayError
+
+	return errors.As(err, &gwErr) && gwErr.Code == wg.GatewayErrUnauthorized
+}
+
 // unexpectedTokenFailure reports whether a token-mode failure points at a
 // client or gateway problem worth a Sentry event, as opposed to the user's
 // token aging out, a legacy gateway, or a network blip:
