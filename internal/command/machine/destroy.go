@@ -222,11 +222,7 @@ func Destroy(ctx context.Context, appName string, machine *fly.Machine, force bo
 
 	err := flapsClient.Destroy(ctx, appName, input, machine.LeaseNonce)
 	if err != nil {
-		if err := rewriteMachineNotFoundErrors(ctx, err, machine.ID); err != nil {
-			return err
-		}
-
-		return fmt.Errorf("could not destroy machine %s: %w", machine.ID, err)
+		return machineLookupError(ctx, appName, fmt.Errorf("could not destroy machine %s: %w", machine.ID, err))
 	}
 
 	// Best effort post-deletion hook.

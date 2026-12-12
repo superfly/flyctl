@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-	"strings"
 
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/appconfig"
@@ -43,7 +42,7 @@ func selectOneMachine(ctx context.Context, appName string, machineID string, hav
 	}
 	// Only the app name changes during selection. Continue under the original
 	// parent span rather than the phase that has just ended.
-	return selected.machines, appconfig.WithName(ctx, selected.app), nil
+	return selected.machines, withSelectedApp(ctx, selected.app), nil
 }
 
 func selectOneMachineUntraced(ctx context.Context, appName string, machineID string, haveMachineID bool) (*fly.Machine, context.Context, error) {
@@ -53,7 +52,7 @@ func selectOneMachineUntraced(ctx context.Context, appName string, machineID str
 
 	var err error
 	if appName != "" && appName != appconfig.NameFromContext(ctx) {
-		ctx, err = buildContextFromAppName(ctx, appName)
+		ctx = appconfig.WithName(ctx, appName)
 	} else {
 		ctx, err = buildContextFromAppNameOrMachineID(ctx, machineID)
 	}
@@ -61,7 +60,7 @@ func selectOneMachineUntraced(ctx context.Context, appName string, machineID str
 		return nil, nil, err
 	}
 
-	// appName is added to context by buildContextFromAppName or buildContextFromAppNameOrMachineID
+	// Selection may have resolved the app from the Machine ID.
 	appName = appconfig.NameFromContext(ctx)
 
 	var machine *fly.Machine
@@ -97,7 +96,7 @@ func selectManyMachines(ctx context.Context, machineIDs []string) ([]*fly.Machin
 	}
 	// Only the app name changes during selection. Continue under the original
 	// parent span rather than the phase that has just ended.
-	return selected.machines, appconfig.WithName(ctx, selected.app), nil
+	return selected.machines, withSelectedApp(ctx, selected.app), nil
 }
 
 func selectManyMachinesUntraced(ctx context.Context, machineIDs []string) ([]*fly.Machine, context.Context, error) {
@@ -160,10 +159,12 @@ func selectManyMachineIDs(ctx context.Context, machineIDs []string) ([]string, c
 	return machineIDs, ctx, nil
 }
 
-func buildContextFromAppName(ctx context.Context, appName string) (context.Context, error) {
-	ctx = appconfig.WithName(ctx, appName)
-
-	return ctx, nil
+// Retain the original app source unless selection resolved a different app.
+func withSelectedApp(ctx context.Context, name string) context.Context {
+	if name == appconfig.NameFromContext(ctx) {
+		return ctx
+	}
+	return appconfig.WithName(ctx, name)
 }
 
 func buildContextFromAppNameOrMachineID(ctx context.Context, machineIDs ...string) (context.Context, error) {
@@ -276,16 +277,6 @@ func machineLookupError(ctx context.Context, appName string, err error) error {
 		return tracing.WithWorkflowErrorCode(command.WithMachineLookupSuggestion(ctx, appName, err), tracing.WorkflowErrorMachineNotFound)
 	}
 	return err
-}
-
-func rewriteMachineNotFoundErrors(ctx context.Context, err error, machineID string) error {
-	if strings.Contains(err.Error(), "machine not found") {
-		appName := appconfig.NameFromContext(ctx)
-
-		return tracing.WithWorkflowErrorCode(fmt.Errorf("machine %s was not found in app '%s'", machineID, appName), tracing.WorkflowErrorMachineNotFound)
-	} else {
-		return nil
-	}
 }
 
 func checkSelectConditions(ctx context.Context, haveMachineIDs bool) error {

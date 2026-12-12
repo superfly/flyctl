@@ -22,6 +22,7 @@ import (
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/mock"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -77,6 +78,59 @@ func runCommand(t *testing.T, cmd *cobra.Command, run func(context.Context) erro
 	err := run(ctx)
 
 	return out.String(), err
+}
+
+func TestMachineMissingAfterSelection(t *testing.T) {
+	for _, tc := range []struct {
+		cmd *cobra.Command
+		run func(context.Context) error
+	}{
+		{newStop(), runMachineStop},
+		{newStart(), runMachineStart},
+		{newSuspend(), runMachineSuspend},
+		{newKill(), runMachineKill},
+		{newDestroy(), runMachineDestroy},
+	} {
+		t.Run(tc.cmd.Name(), func(t *testing.T) {
+			client := newLeaseFake(t)
+			refusal := &flaps.FlapsError{ResponseStatusCode: 404, OriginalError: errors.New("machine not found")}
+			attempts := 0
+			fail := func() error {
+				attempts++
+				return refusal
+			}
+			client.StopFunc = func(context.Context, string, fly.StopMachineInput, string) error { return fail() }
+			client.StartFunc = func(context.Context, string, string, string) (*fly.MachineStartResponse, error) {
+				refusal.OriginalError = errors.New("no record for machine one")
+				return nil, fail()
+			}
+			client.SuspendFunc = func(context.Context, string, string, string) error { return fail() }
+			client.KillFunc = func(context.Context, string, string) error { return fail() }
+			client.GetAppFunc = func(context.Context, string) (*flaps.App, error) {
+				return &flaps.App{Name: testApp}, nil
+			}
+			client.DestroyFunc = func(context.Context, string, fly.RemoveMachineInput, string) error { return fail() }
+
+			args := []string{"one"}
+			if tc.cmd.Name() == "destroy" {
+				args = append(args, "--force")
+			}
+			_, err := runCommand(t, tc.cmd, func(ctx context.Context) error {
+				return tc.run(appconfig.WithNameSource(ctx, testApp, "FLY_APP"))
+			}, client, args...)
+			require.Equal(t, 1, attempts)
+			var apiErr *flaps.FlapsError
+			require.ErrorAs(t, err, &apiErr)
+			require.Same(t, refusal, apiErr)
+			require.Equal(t, tracing.WorkflowErrorMachineNotFound, tracing.WorkflowErrorCodeFor(err))
+			require.ErrorContains(t, err, "one")
+			hint := flyerr.GetErrorSuggestion(err)
+			require.Contains(t, hint, `Selected app "test-app" from FLY_APP`)
+			require.Contains(t, hint, "fly machine list --app test-app")
+			require.Contains(t, hint, "--app APP_NAME")
+			require.ElementsMatch(t, client.acquired, client.released)
+		})
+	}
 }
 
 func TestRunMachineStop(t *testing.T) {

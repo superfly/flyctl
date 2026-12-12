@@ -64,11 +64,7 @@ func runMachineKill(ctx context.Context) (err error) {
 
 	err = flapsClient.Kill(ctx, appName, current.ID)
 	if err != nil {
-		if err := rewriteMachineNotFoundErrors(ctx, err, current.ID); err != nil {
-			return err
-		}
-
-		return fmt.Errorf("could not kill machine %s: %w", current.ID, err)
+		return machineLookupError(ctx, appName, fmt.Errorf("could not kill machine %s: %w", current.ID, err))
 	}
 
 	fmt.Fprintln(io.Out, "kill signal has been sent")
