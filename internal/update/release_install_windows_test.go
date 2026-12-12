@@ -63,18 +63,31 @@ func TestWindowsUpgradePreservesAnotherInstallersBackups(t *testing.T) {
 }
 
 func TestWindowsUpgradeRollsBackAndReleasesLock(t *testing.T) {
+	t.Run("normal", func(t *testing.T) { testWindowsUpgradeRollback(t, false) })
+	t.Run("interrupted after first backup", func(t *testing.T) { testWindowsUpgradeRollback(t, true) })
+}
+
+func testWindowsUpgradeRollback(t *testing.T, interrupted bool) {
+	t.Helper()
 	dir := t.TempDir()
 	names := []string{"flyctl.exe", "fly.exe", "wintun.dll"}
 	for _, name := range names {
 		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(name), 0o600))
 	}
 
-	// An open handle without delete sharing blocks the third rename on Windows.
+	if interrupted {
+		exe := filepath.Join(dir, "flyctl.exe")
+		require.NoError(t, os.Rename(exe, exe+".old"))
+	}
+
+	// An open handle without delete sharing blocks the DLL rename on Windows.
 	dll, err := os.Open(filepath.Join(dir, "wintun.dll"))
 	require.NoError(t, err)
 	err = installWindowsReleaseFiles(t.Context(), dir, []byte("new"), []byte("new DLL"))
 	require.NoError(t, dll.Close())
-	require.Error(t, err)
+	var renameErr *os.LinkError
+	require.ErrorAs(t, err, &renameErr)
+	require.Equal(t, dll.Name(), renameErr.Old)
 	checkWindowsOriginals(t, dir, names)
 	require.NoError(t, installWindowsReleaseFiles(t.Context(), dir, []byte("new"), []byte("new DLL")))
 }

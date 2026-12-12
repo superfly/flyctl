@@ -72,17 +72,25 @@ func installWindowsReleaseFiles(ctx context.Context, dir string, binary, wintun 
 				_ = os.Remove(files[i].path)
 			}
 			if moved[i] {
-				_ = os.Rename(files[i].path+".old", files[i].path)
+				if restoreErr := os.Rename(files[i].path+".old", files[i].path); restoreErr != nil {
+					err = errors.Join(err, fmt.Errorf("restoring flyctl installation: %w", restoreErr))
+				}
 			}
 		}
 	}()
 
 	for i, file := range files {
-		_ = os.Remove(file.path + ".old")
-		if renameErr := os.Rename(file.path, file.path+".old"); renameErr == nil {
+		// Rename replaces an old backup only if the live file exists. If a
+		// previous updater exited mid-swap, keep its backup for rollback.
+		backup := file.path + ".old"
+		if renameErr := os.Rename(file.path, backup); renameErr == nil {
 			moved[i] = true
 		} else if !errors.Is(renameErr, os.ErrNotExist) {
 			return renameErr
+		} else if info, statErr := os.Lstat(backup); statErr == nil {
+			moved[i] = info.Mode().IsRegular()
+		} else if !errors.Is(statErr, os.ErrNotExist) {
+			return statErr
 		}
 	}
 	for i, file := range files {
