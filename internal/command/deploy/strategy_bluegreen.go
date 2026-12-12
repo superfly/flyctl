@@ -1511,8 +1511,8 @@ attemptsLoop:
 			if launchErr == nil {
 				return created, nil
 			}
-			lookupOnly = launchOutcomeUnknown(launchErr)
-			if !lookupOnly && !launchFailedBeforeSend(launchErr) && !flapsutil.IsTransientFlapsError(launchErr) {
+			lookupOnly = machineWriteOutcomeUnknown(launchErr)
+			if !lookupOnly && !failedBeforeSend(launchErr) && !flapsutil.IsTransientFlapsError(launchErr) {
 				return nil, launchErr
 			}
 		}

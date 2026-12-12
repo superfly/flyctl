@@ -135,6 +135,8 @@ type machineDeployment struct {
 	recoveryMachines sync.Map
 	// pendingLaunches retains the original error until the tagged Machine is visible.
 	pendingLaunches sync.Map
+	// stagedReplacements maps original IDs to create-first cutovers still in progress.
+	stagedReplacements sync.Map
 
 	// apiClient is a client to use web GraphQL.
 	apiClient webClient
