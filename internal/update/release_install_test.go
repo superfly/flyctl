@@ -104,6 +104,16 @@ func TestDownloadVerifiedRelease(t *testing.T) {
 		assert.NotErrorIs(t, err, ErrReleaseUnavailable)
 	})
 
+	t.Run("rejects a valid archive followed by extra bytes", func(t *testing.T) {
+		_, _, err := downloadVerifiedReleaseWithClient(t.Context(), client(
+			metadata("sha256:"+hex.EncodeToString(digest[:]), int64(len(archive)), downloadURL),
+			append(archive, 0),
+			http.StatusOK,
+		), release)
+		assert.ErrorContains(t, err, "response exceeds")
+		assert.NotErrorIs(t, err, ErrReleaseUnavailable)
+	})
+
 	t.Run("rejects a changed digest", func(t *testing.T) {
 		_, _, err := downloadVerifiedReleaseWithClient(t.Context(), client(
 			metadata("sha256:"+strings.Repeat("0", 64), int64(len(archive)), downloadURL),
@@ -293,6 +303,20 @@ func TestReleaseArchiveExtraction(t *testing.T) {
 		archive := tarGzipArchive(t, &tar.Header{Name: "flyctl", Linkname: "/tmp/evil", Typeflag: tar.TypeSymlink}, nil)
 		_, err := extractTarGzipFile(archive, "flyctl")
 		assert.ErrorContains(t, err, "invalid flyctl")
+	})
+
+	t.Run("zip checks the checksum after reading the declared size", func(t *testing.T) {
+		var archive bytes.Buffer
+		zw := zip.NewWriter(&archive)
+		f, err := zw.CreateHeader(&zip.FileHeader{Name: "flyctl.exe", Method: zip.Store})
+		require.NoError(t, err)
+		_, err = f.Write([]byte("binary"))
+		require.NoError(t, err)
+		require.NoError(t, zw.Close())
+
+		corrupted := bytes.Replace(archive.Bytes(), []byte("binary"), []byte("BinAry"), 1)
+		_, err = extractZipFiles(corrupted, "flyctl.exe")
+		assert.ErrorIs(t, err, zip.ErrChecksum)
 	})
 
 	t.Run("zip requires both Windows files", func(t *testing.T) {

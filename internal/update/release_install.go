@@ -108,7 +108,7 @@ func downloadVerifiedReleaseWithClient(ctx context.Context, client *http.Client,
 	if err != nil {
 		return nil, "", fmt.Errorf("invalid GitHub release asset digest: %w", err)
 	}
-	archive, err := getReleaseBytes(ctx, client, release.DownloadURL, "application/octet-stream", maxReleaseArchiveSize, secureReleaseURL)
+	archive, err := getReleaseBytes(ctx, client, release.DownloadURL, "application/octet-stream", expectedSize, secureReleaseURL)
 	if err != nil {
 		return nil, "", fmt.Errorf("downloading flyctl release: %w", err)
 	}
@@ -212,7 +212,7 @@ func getReleaseBytes(ctx context.Context, client *http.Client, rawURL, accept st
 		return nil, err
 	}
 
-	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	data, err := readReleaseBytes(resp.Body, limit)
 	if err != nil {
 		return nil, releaseTransferError(err)
 	}
@@ -221,6 +221,15 @@ func getReleaseBytes(ctx context.Context, client *http.Client, rawURL, accept st
 	}
 
 	return data, nil
+}
+
+// Callers cap the size before allocating. Leave room for one excess byte and
+// the final read through EOF (including the ZIP checksum) without growing.
+func readReleaseBytes(r io.Reader, limit int64) ([]byte, error) {
+	buf := bytes.NewBuffer(make([]byte, 0, limit+1+bytes.MinRead))
+	_, err := buf.ReadFrom(io.LimitReader(r, limit+1))
+
+	return buf.Bytes(), err
 }
 
 func releaseTransferError(err error) error {
@@ -311,7 +320,7 @@ func extractTarGzipFile(archive []byte, filename string) ([]byte, error) {
 		if header.Typeflag != tar.TypeReg || header.Size < 1 || header.Size > maxReleaseFileSize {
 			return nil, fmt.Errorf("release archive contains an invalid %s", filename)
 		}
-		data, err = io.ReadAll(io.LimitReader(tr, maxReleaseFileSize+1))
+		data, err = readReleaseBytes(tr, header.Size)
 		if err != nil {
 			return nil, err
 		}
@@ -350,7 +359,7 @@ func extractZipFiles(archive []byte, filenames ...string) (map[string][]byte, er
 		if err != nil {
 			return nil, err
 		}
-		data, readErr := io.ReadAll(io.LimitReader(reader, maxReleaseFileSize+1))
+		data, readErr := readReleaseBytes(reader, int64(file.UncompressedSize64))
 		closeErr := reader.Close()
 		if readErr != nil {
 			return nil, readErr
