@@ -957,28 +957,25 @@ func registryAuth(token string) registry.AuthConfig {
 	}
 }
 
+const dockerHubConfigKey = "https://index.docker.io/v1/"
+
+func flyMirrorRegistry() string {
+	return net.JoinHostPort(machinesapi.InternalURL.Hostname(), "5000")
+}
+
+func dockerHubAuth() (registry.AuthConfig, bool) {
+	user, password := os.Getenv("DOCKER_HUB_USERNAME"), os.Getenv("DOCKER_HUB_PASSWORD")
+	return registry.AuthConfig{Username: user, Password: password, ServerAddress: "index.docker.io"}, user != "" && password != ""
+}
+
 func authConfigs(token string) map[string]registry.AuthConfig {
-	targetRegistry := viper.GetString(flyctl.ConfigRegistryHost)
-	mirrorRegistry := net.JoinHostPort(machinesapi.InternalURL.Hostname(), "5000")
-
-	authConfigs := map[string]registry.AuthConfig{}
-
-	authConfigs[targetRegistry] = registryAuth(token)
-	authConfigs[mirrorRegistry] = registryAuth(token)
-
-	dockerhubUsername := os.Getenv("DOCKER_HUB_USERNAME")
-	dockerhubPassword := os.Getenv("DOCKER_HUB_PASSWORD")
-
-	if dockerhubUsername != "" && dockerhubPassword != "" {
-		cfg := registry.AuthConfig{
-			Username:      dockerhubUsername,
-			Password:      dockerhubPassword,
-			ServerAddress: "index.docker.io",
-		}
-		authConfigs["https://index.docker.io/v1/"] = cfg
+	fly := registryAuth(token)
+	auths := map[string]registry.AuthConfig{fly.ServerAddress: fly, flyMirrorRegistry(): fly}
+	if hub, ok := dockerHubAuth(); ok {
+		auths[dockerHubConfigKey] = hub
 	}
 
-	return authConfigs
+	return auths
 }
 
 func flyRegistryAuth(token string) string {
