@@ -302,3 +302,31 @@ func TestDetermineMachineConfigRenameWithNewSibling(t *testing.T) {
 		require.Equal(t, &fly.ContainerConfig{Name: "db", Image: "postgres"}, m.Containers[1])
 	}
 }
+
+func TestDetermineMachineConfigAmbiguousUpdate(t *testing.T) {
+	files := []*fly.File{
+		{GuestPath: "/old", RawValue: new("Zm9v"), Mode: 0o600},
+		{GuestPath: "/b", SecretName: new("B")},
+	}
+	initial := fly.MachineConfig{
+		Files: files,
+		Containers: []*fly.ContainerConfig{
+			{Name: "web", Image: "nginx", ExtraEnv: map[string]string{"PORT": "80"}, Files: files},
+			{Name: "worker", Image: "jobs"},
+		},
+	}
+	const movedFiles = `[{"guest_path":"/b"},{"guest_path":"/new"},{"guest_path":"/extra","raw_value":"WA=="}]`
+	for _, patch := range []string{
+		`{"containers":[{"name":"worker"},{"name":"proxy"},{"name":"db","image":"postgres"}]}`,
+		`{"containers":[{"name":"db","image":"postgres"},{"name":"proxy","image":"new"},{"name":"worker"}]}`,
+		`{"containers":[{"name":"db","image":"postgres"},{"name":"worker"},{"name":"proxy"}]}`,
+		`{"files":[{"guest_path":"/extra","raw_value":"WA=="},{"guest_path":"/b"},{"guest_path":"/new"}]}`,
+		`{"files":` + movedFiles + `}`,
+		`{"containers":[{"name":"web","files":` + movedFiles + `},{"name":"worker"}]}`,
+	} {
+		ctx := flagContext(t, newUpdate(), "--machine-config", patch, "m1")
+		m, err := determineMachineConfig(ctx, &determineMachineConfigInput{appName: testApp, updating: true, initialMachineConf: initial})
+		require.ErrorContains(t, err, "separate updates", patch)
+		require.Nil(t, m)
+	}
+}

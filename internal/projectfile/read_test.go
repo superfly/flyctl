@@ -78,14 +78,20 @@ func TestReadProjectFileLinks(t *testing.T) {
 		t.Skipf("symlinks unavailable: %v", err)
 	}
 	require.NoError(t, os.Symlink(filepath.Join("dir", "file"), filepath.Join(root, "link")))
-	for _, name := range []string{"alias/file", "link"} {
+	require.NoError(t, os.Symlink(filepath.Join(root, "dir"), filepath.Join(root, "absdir")))
+	require.NoError(t, os.Symlink(filepath.Join(root, "dir", "file"), filepath.Join(root, "absfile")))
+	require.NoError(t, os.Symlink("absdir", filepath.Join(root, "chain")))
+	for _, name := range []string{"alias/file", "link", "absfile", "absdir/file", "chain/file"} {
 		got, err := Read(root, ".", name)
 		require.NoError(t, err)
 		require.Equal(t, "ok", string(got))
 	}
 	require.NoError(t, os.Symlink("../other", filepath.Join(root, "outside")))
 	require.NoError(t, os.Symlink("..", filepath.Join(root, "parent")))
-	for _, name := range []string{"outside", "parent/other"} {
+	require.NoError(t, os.Symlink(filepath.Join(parent, "other"), filepath.Join(root, "external")))
+	require.NoError(t, os.Symlink(filepath.Join(root, "outside"), filepath.Join(root, "indirect")))
+	require.NoError(t, os.Symlink(filepath.Join(root, "loop"), filepath.Join(root, "loop")))
+	for _, name := range []string{"outside", "parent/other", "external", "indirect", "loop"} {
 		got, err := Read(root, ".", name)
 		require.Error(t, err)
 		require.Nil(t, got)

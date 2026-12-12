@@ -46,7 +46,7 @@ func parseMachineConfig(config *fly.MachineConfig, root, mc string, overrides []
 // matchEntries keeps settings with named entries across reorders. An omitted
 // name edits the entry at that position. A single unmatched pair in an
 // otherwise unchanged list is a rename, even across a reorder.
-func matchEntries[T any](old []*T, key func(*T) string, count int, name func(int) string, partial bool) []*T {
+func matchEntries[T any](old []*T, key func(*T) string, count int, entry func(int) (name string, hasSource bool), partial bool) ([]*T, error) {
 	remaining := make(map[string]*T, len(old))
 	for _, item := range old {
 		if item != nil {
@@ -55,9 +55,10 @@ func matchEntries[T any](old []*T, key func(*T) string, count int, name func(int
 	}
 	matches := make([]*T, count)
 	unique := len(remaining) == len(old)
+	moved, incompleteAppend := false, false
 	unmatched, last := 0, 0
 	for i := range matches {
-		k := name(i)
+		k, hasSource := entry(i)
 		if k == "" && i < len(old) && old[i] != nil {
 			k = key(old[i])
 		}
@@ -66,14 +67,19 @@ func matchEntries[T any](old []*T, key func(*T) string, count int, name func(int
 			if found {
 				unique = false
 			}
+			if i >= len(old) && !hasSource {
+				incompleteAppend = true
+			}
 			unmatched++
 			last = i
+		} else if i >= len(old) || item != old[i] {
+			moved = true
 		}
 		matches[i] = item
 		remaining[k] = nil
 	}
 	if !partial || !unique || unmatched == 0 {
-		return matches
+		return matches, nil
 	}
 	if len(old) == count && unmatched == 1 {
 		for _, item := range remaining {
@@ -82,7 +88,14 @@ func matchEntries[T any](old []*T, key func(*T) string, count int, name func(int
 			}
 		}
 
-		return matches
+		return matches, nil
+	}
+
+	// Positional renames only work when named siblings stay put and
+	// appended entries supply their own image or file source.
+	matched := count - unmatched
+	if matched < len(old) && (moved || incompleteAppend) {
+		return nil, fmt.Errorf("ambiguous rename: make renames and list changes in separate updates")
 	}
 
 	// CLI updates have always patched lists by position. Keep that
@@ -93,7 +106,7 @@ func matchEntries[T any](old []*T, key func(*T) string, count int, name func(int
 		}
 	}
 
-	return matches
+	return matches, nil
 }
 
 func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root string, overrides []*fly.File, partial bool) error {
@@ -105,6 +118,7 @@ func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root string, ove
 		Files      []localFile `json:"files"`
 		Containers []struct {
 			Name  string      `json:"name"`
+			Image string      `json:"image"`
 			Files []localFile `json:"files"`
 		} `json:"containers"`
 	}
@@ -119,21 +133,33 @@ func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root string, ove
 		path string
 	}
 	var reads []localRead
-	prepare := func(files []*fly.File, sources []localFile, replacements []*fly.File) []*fly.File {
+	prepare := func(files []*fly.File, sources []localFile, replacements []*fly.File) ([]*fly.File, error) {
 		if len(sources) == 0 {
-			return files
+			return files, nil
 		}
 		// Even a replacement source can inherit an omitted mode. The JSON
 		// decode below applies any explicit mode, including zero.
-		previous := matchEntries(files, func(f *fly.File) string { return f.GuestPath },
-			len(sources), func(i int) string { return sources[i].GuestPath }, partial)
+		hasSource := func(src localFile) bool {
+			return src.LocalPath != "" || src.RawValue != nil || src.SecretName != nil || src.ImageConfig != nil
+		}
+		overridden := func(path string) bool {
+			return slices.ContainsFunc(replacements, func(f *fly.File) bool { return f.GuestPath == path })
+		}
+		previous, err := matchEntries(files, func(f *fly.File) string { return f.GuestPath },
+			len(sources), func(i int) (string, bool) {
+				src := sources[i]
+				return src.GuestPath, hasSource(src) || overridden(src.GuestPath)
+			}, partial)
+		if err != nil {
+			return nil, fmt.Errorf("machine files: %w", err)
+		}
 		next := make([]*fly.File, len(sources))
 		for i, src := range sources {
 			file := &fly.File{GuestPath: src.GuestPath}
 			old := previous[i]
 			if old != nil {
 				file.Mode = old.Mode
-				if src.LocalPath == "" && src.RawValue == nil && src.SecretName == nil && src.ImageConfig == nil {
+				if !hasSource(src) {
 					*file = *old
 				}
 				file.GuestPath = src.GuestPath
@@ -142,19 +168,27 @@ func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root string, ove
 				}
 			}
 			if src.LocalPath != "" && src.RawValue == nil && src.SecretName == nil &&
-				!slices.ContainsFunc(replacements, func(f *fly.File) bool { return f.GuestPath == file.GuestPath }) {
+				!overridden(file.GuestPath) {
 				reads = append(reads, localRead{file, src.LocalPath})
 			}
 			next[i] = file
 		}
 
-		return next
+		return next, nil
 	}
 
-	config.Files = prepare(config.Files, source.Files, overrides)
+	files, err := prepare(config.Files, source.Files, overrides)
+	if err != nil {
+		return err
+	}
 	if len(source.Containers) > 0 {
-		previous := matchEntries(config.Containers, func(c *fly.ContainerConfig) string { return c.Name },
-			len(source.Containers), func(i int) string { return source.Containers[i].Name }, partial)
+		previous, err := matchEntries(config.Containers, func(c *fly.ContainerConfig) string { return c.Name },
+			len(source.Containers), func(i int) (string, bool) {
+				return source.Containers[i].Name, source.Containers[i].Image != ""
+			}, partial)
+		if err != nil {
+			return fmt.Errorf("containers: %w", err)
+		}
 		containers := make([]*fly.ContainerConfig, len(source.Containers))
 		for i, c := range source.Containers {
 			old := previous[i]
@@ -168,12 +202,16 @@ func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root string, ove
 				container.Files = nil
 			}
 			// --file-local targets Machine files, not files within a container.
-			container.Files = prepare(container.Files, c.Files, nil)
+			container.Files, err = prepare(container.Files, c.Files, nil)
+			if err != nil {
+				return fmt.Errorf("container %q: %w", c.Name, err)
+			}
 			containers[i] = container
 		}
 		config.Containers = containers
 	}
 
+	config.Files = files
 	if err := json.Unmarshal(buf, config); err != nil {
 		return fmt.Errorf("invalid machine config: %w", err)
 	}

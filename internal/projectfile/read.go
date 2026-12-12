@@ -43,10 +43,38 @@ func read(rootDir, base, name string, limit int64) ([]byte, error) {
 		// Let os.Root resolve .. after following any directory symlinks.
 		path = base + string(filepath.Separator) + name
 	}
+	path, err := projectPath(rootDir, path)
+	if err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(rootDir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+
+	info, err := root.Stat(path)
+	if err != nil {
+		// os.Root rejects absolute symlinks even when they point inside
+		// the project. Translate those links without leaving this root.
+		path, err = resolveLinks(root, path)
+		if err != nil {
+			return nil, fmt.Errorf("project file %q: %w", name, err)
+		}
+		info, err = root.Stat(path)
+		if err != nil {
+			return nil, fmt.Errorf("project file %q: %w", name, err)
+		}
+	}
+
+	return readRegular(path, limit, info, root.OpenFile)
+}
+
+func projectPath(rootDir, path string) (string, error) {
 	if filepath.IsAbs(path) {
 		rootPath, err := filepath.Abs(rootDir)
 		if err != nil {
-			return nil, err
+			return "", err
 		}
 		// Rel cleans parent segments before following symlinks. Keep the
 		// suffix intact when the path starts at the project directory.
@@ -55,36 +83,74 @@ func read(rootDir, base, name string, limit int64) ([]byte, error) {
 			path = filepath.FromSlash(strings.TrimLeft(suffix, "/"))
 		} else {
 			if slices.Contains(strings.Split(filepath.ToSlash(path), "/"), "..") {
-				return nil, fmt.Errorf("project file %q must be inside the project", name)
+				return "", fmt.Errorf("project file %q must be inside the project", path)
 			}
 			path, err = filepath.Rel(rootPath, path)
 			if err != nil {
-				return nil, fmt.Errorf("project file %q must be inside the project: %w", name, err)
+				return "", fmt.Errorf("project file %q must be inside the project: %w", path, err)
 			}
 		}
 	}
 	if !filepath.IsLocal(path) {
-		return nil, fmt.Errorf("project file %q must be inside the project", name)
+		return "", fmt.Errorf("project file %q must be inside the project", path)
 	}
-	root, err := os.OpenRoot(rootDir)
-	if err != nil {
-		return nil, err
-	}
-	defer root.Close()
 
-	return readRegular(path, limit, root.Stat, root.OpenFile)
+	return path, nil
+}
+
+func resolveLinks(root *os.Root, path string) (string, error) {
+	var prefix string
+	links := 0
+	for rest := filepath.ToSlash(path); rest != ""; {
+		part, tail, more := strings.Cut(rest, "/")
+		current := prefix + part
+		info, err := root.Lstat(filepath.FromSlash(current))
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			if !more {
+				return filepath.FromSlash(current), nil
+			}
+			prefix, rest = current+"/", tail
+
+			continue
+		}
+		links++
+		if links > 40 {
+			return "", errors.New("too many symbolic links")
+		}
+		target, err := root.Readlink(filepath.FromSlash(current))
+		if err != nil {
+			return "", err
+		}
+		if filepath.IsAbs(target) {
+			target, err = projectPath(root.Name(), target)
+			if err != nil {
+				return "", err
+			}
+			prefix = ""
+		}
+		rest = filepath.ToSlash(target)
+		if more {
+			rest += "/" + tail
+		}
+	}
+
+	return filepath.FromSlash(prefix), nil
 }
 
 // ReadExplicitConfig reads only the path supplied directly via --machine-config.
 func ReadExplicitConfig(path string) ([]byte, error) {
-	return readRegular(path, maxConfigSize, os.Stat, os.OpenFile)
-}
-
-func readRegular(path string, limit int64, stat func(string) (os.FileInfo, error), open func(string, int, os.FileMode) (*os.File, error)) ([]byte, error) {
-	info, err := stat(path)
+	info, err := os.Stat(path)
 	if err != nil {
 		return nil, fmt.Errorf("project file %q: %w", path, err)
 	}
+
+	return readRegular(path, maxConfigSize, info, os.OpenFile)
+}
+
+func readRegular(path string, limit int64, info os.FileInfo, open func(string, int, os.FileMode) (*os.File, error)) ([]byte, error) {
 	if info.IsDir() {
 		return nil, fmt.Errorf("project file %q: %w", path, errDirectory)
 	}
