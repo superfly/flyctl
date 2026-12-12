@@ -73,8 +73,8 @@ type ComposeFile struct {
 }
 
 // parseComposeFile reads and parses a Docker Compose YAML file
-func parseComposeFile(root, composePath string) (*ComposeFile, error) {
-	data, err := projectfile.ReadConfig(root, composePath)
+func parseComposeFile(root projectfile.Directory, composePath string) (*ComposeFile, error) {
+	data, err := root.ReadConfig(composePath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read compose file: %w", err)
 	}
@@ -270,7 +270,7 @@ func parseRestartPolicy(policy string) (*fly.MachineRestart, error) {
 
 // composeToMachineConfig converts a Docker Compose file to Fly machine configuration
 // Always uses containers for compose files, regardless of service count
-func composeToMachineConfig(mConfig *fly.MachineConfig, compose *ComposeFile, root, base string) error {
+func composeToMachineConfig(mConfig *fly.MachineConfig, compose *ComposeFile, root projectfile.Directory, base string) error {
 	if len(compose.Services) == 0 {
 		return fmt.Errorf("no services defined in compose file")
 	}
@@ -390,7 +390,7 @@ func composeToMachineConfig(mConfig *fly.MachineConfig, compose *ComposeFile, ro
 				}
 				continue
 			}
-			content, err := projectfile.Read(root, base, hostPath)
+			content, err := root.Read(base, hostPath)
 			if err != nil {
 				terminal.Warnf("Skipping Compose mount %q: %v. To include a file, use a readable path inside the project.", vol, err)
 
@@ -452,10 +452,10 @@ func composeToMachineConfig(mConfig *fly.MachineConfig, compose *ComposeFile, ro
 
 // ParseComposeFileWithPath parses a Docker Compose file and converts it to machine config
 func ParseComposeFileWithPath(mConfig *fly.MachineConfig, composePath string) error {
-	return parseProjectCompose(mConfig, filepath.Dir(composePath), filepath.Base(composePath))
+	return parseProjectCompose(mConfig, projectfile.At(filepath.Dir(composePath)), filepath.Base(composePath))
 }
 
-func parseProjectCompose(mConfig *fly.MachineConfig, root, composePath string) error {
+func parseProjectCompose(mConfig *fly.MachineConfig, root projectfile.Directory, composePath string) error {
 	compose, err := parseComposeFile(root, composePath)
 	if err != nil {
 		return err

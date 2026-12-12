@@ -8,6 +8,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
+	"github.com/superfly/flyctl/internal/projectfile"
 )
 
 func TestMachineJSONLargeSource(t *testing.T) {
@@ -16,7 +17,7 @@ func TestMachineJSONLargeSource(t *testing.T) {
 	require.NoError(t, os.WriteFile("machine.json", []byte(data), 0o600))
 	t.Run("project", func(t *testing.T) {
 		var m fly.MachineConfig
-		require.NoError(t, ParseProjectConfig(&m, ".", "machine.json"))
+		require.NoError(t, ParseProjectConfig(&m, projectfile.At("."), "machine.json"))
 		require.Equal(t, "nginx", m.Image)
 	})
 	t.Run("explicit", func(t *testing.T) {
@@ -47,8 +48,8 @@ func TestMachineJSONFileSources(t *testing.T) {
 	require.Equal(t, new("YWJj"), m.Files[0].RawValue)
 	require.Equal(t, "YWJj", *m.Files[1].RawValue)
 	require.Equal(t, "EXAMPLE", *m.Files[2].SecretName)
-	require.NoError(t, ParseProjectConfig(&m, dir, path))
-	require.Error(t, ParseProjectConfig(&m, t.TempDir(), path))
+	require.NoError(t, ParseProjectConfig(&m, projectfile.At(dir), path))
+	require.Error(t, ParseProjectConfig(&m, projectfile.At(t.TempDir()), path))
 }
 
 func TestMachineJSONFileUpdates(t *testing.T) {
@@ -103,7 +104,7 @@ func TestMachineJSONRenameDoesNotInheritOnDeploy(t *testing.T) {
 		Name: "web", Image: "nginx", ExtraEnv: map[string]string{"PORT": "80"},
 		Files: []*fly.File{{GuestPath: "/old", RawValue: new("b2xk")}},
 	}}}
-	require.NoError(t, ParseProjectConfig(&m, ".", `{"containers":[{"name":"worker","image":"worker:v1"}]}`))
+	require.NoError(t, ParseProjectConfig(&m, projectfile.At("."), `{"containers":[{"name":"worker","image":"worker:v1"}]}`))
 	require.Equal(t, []*fly.ContainerConfig{{Name: "worker", Image: "worker:v1"}}, m.Containers)
 }
 

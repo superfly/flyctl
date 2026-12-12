@@ -96,6 +96,7 @@ type Config struct {
 	// MergedFiles is a list of files that have been merged from the app config and flags.
 	MergedFiles   []*fly.File `toml:"-" json:"-"`
 	fileOverrides []*fly.File
+	projectDir    projectfile.Directory
 
 	// Path to application configuration file, usually fly.toml.
 	configFilePath string
@@ -139,14 +140,14 @@ type File struct {
 	Processes  []string `json:"processes,omitempty" toml:"processes,omitempty"`
 }
 
-func (f File) toMachineFile() (*fly.File, error) {
+func (f File) toMachineFile(root projectfile.Directory) (*fly.File, error) {
 	file := &fly.File{
 		GuestPath: f.GuestPath,
 	}
 	switch {
 	case f.LocalPath != "":
 		// deploy changes into the selected working directory before loading --config.
-		content, err := projectfile.Read(".", ".", f.LocalPath)
+		content, err := root.Read(".", f.LocalPath)
 		if err != nil {
 			return nil, fmt.Errorf("could not read file %s: %w", f.LocalPath, err)
 		}
@@ -234,6 +235,11 @@ type Restart struct {
 
 func (c *Config) ConfigFilePath() string {
 	return c.configFilePath
+}
+
+// SetWorkingDirectory records the path selected on the command line for local files.
+func (c *Config) SetWorkingDirectory(dir string) {
+	c.projectDir = projectfile.WorkingDirectory(dir)
 }
 
 func (c *Config) SetConfigFilePath(configFilePath string) {
@@ -449,7 +455,7 @@ func (c *Config) MergeFiles(files []*fly.File) error {
 
 			continue
 		}
-		machineFile, err := f.toMachineFile()
+		machineFile, err := f.toMachineFile(c.projectDir)
 		if err != nil {
 			return err
 		}

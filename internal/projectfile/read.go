@@ -8,7 +8,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"slices"
 	"strings"
 	"syscall"
 )
@@ -23,18 +22,32 @@ const (
 
 var errDirectory = errors.New("expected a regular file, got a directory")
 
-// Read resolves a file selected by configuration under rootDir. Only the
+// Directory holds the two spellings of the selected project. Only dir is
+// opened. The zero value always opens the current working directory.
+type Directory struct {
+	dir      string
+	selected string
+}
+
+// At uses dir as the root for an explicitly selected project.
+func At(dir string) Directory { return Directory{dir: dir} }
+
+// WorkingDirectory remembers the path passed to deploy before Chdir.
+// An alias is only a prefix for translating names, never an open target.
+func WorkingDirectory(selected string) Directory { return Directory{selected: selected} }
+
+// Read resolves a file selected by configuration under the project directory. Only the
 // relative path is passed to os.Root, including for absolute project files.
-func Read(rootDir, base, name string) ([]byte, error) {
-	return read(rootDir, base, name, maxFileSize)
+func (d Directory) Read(base, name string) ([]byte, error) {
+	return d.read(base, name, maxFileSize)
 }
 
 // ReadConfig reads a Compose or Machine config selected by the project.
-func ReadConfig(rootDir, name string) ([]byte, error) {
-	return read(rootDir, ".", name, maxConfigSize)
+func (d Directory) ReadConfig(name string) ([]byte, error) {
+	return d.read(".", name, maxConfigSize)
 }
 
-func read(rootDir, base, name string, limit int64) ([]byte, error) {
+func (d Directory) read(base, name string, limit int64) ([]byte, error) {
 	path := name
 	if !filepath.IsAbs(name) && base != "." && base != "" {
 		if filepath.VolumeName(name) != "" || strings.HasPrefix(name, "/") || strings.HasPrefix(name, `\`) {
@@ -43,7 +56,11 @@ func read(rootDir, base, name string, limit int64) ([]byte, error) {
 		// Let os.Root resolve .. after following any directory symlinks.
 		path = base + string(filepath.Separator) + name
 	}
-	path, err := projectPath(rootDir, path)
+	rootDir := d.dir
+	if rootDir == "" {
+		rootDir = "."
+	}
+	path, err := d.projectPath(rootDir, path)
 	if err != nil {
 		return nil, err
 	}
@@ -57,9 +74,9 @@ func read(rootDir, base, name string, limit int64) ([]byte, error) {
 	if err != nil {
 		// os.Root rejects absolute symlinks even when they point inside
 		// the project. Translate those links without leaving this root.
-		path, err = resolveLinks(root, path)
+		path, err = d.resolveLinks(root, path)
 		if err != nil {
-			return nil, fmt.Errorf("project file %q: %w", name, err)
+			return nil, fmt.Errorf("project file %q must resolve inside the project: %w", name, err)
 		}
 		info, err = root.Stat(path)
 		if err != nil {
@@ -70,35 +87,52 @@ func read(rootDir, base, name string, limit int64) ([]byte, error) {
 	return readRegular(path, limit, info, root.OpenFile)
 }
 
-func projectPath(rootDir, path string) (string, error) {
-	if filepath.IsAbs(path) {
-		rootPath, err := filepath.Abs(rootDir)
-		if err != nil {
-			return "", err
-		}
-		// Rel cleans parent segments before following symlinks. Keep the
-		// suffix intact when the path starts at the project directory.
-		prefix := strings.TrimSuffix(filepath.ToSlash(rootPath), "/") + "/"
-		if suffix, ok := strings.CutPrefix(filepath.ToSlash(path), prefix); ok {
-			path = filepath.FromSlash(strings.TrimLeft(suffix, "/"))
-		} else {
-			if slices.Contains(strings.Split(filepath.ToSlash(path), "/"), "..") {
-				return "", fmt.Errorf("project file %q must be inside the project", path)
+func (d Directory) projectPath(rootDir, path string) (string, error) {
+	if !filepath.IsAbs(path) {
+		// Let os.Root evaluate parent segments after following links.
+		return path, nil
+	}
+	dir, err := filepath.Abs(rootDir)
+	if err != nil {
+		return "", err
+	}
+	if rel, ok := projectSuffix(dir, path); ok {
+		return rel, nil
+	}
+	// A path remembered before Chdir is only an alias for the same
+	// directory. Never resolve arbitrary config paths outside os.Root.
+	if d.selected != "" && d.selected != dir {
+		current, err := os.Stat(rootDir)
+		selected, selectedErr := os.Stat(d.selected)
+		if err == nil && selectedErr == nil && os.SameFile(current, selected) {
+			if rel, ok := projectSuffix(d.selected, path); ok {
+				return rel, nil
 			}
-			path, err = filepath.Rel(rootPath, path)
-			if err != nil {
-				return "", fmt.Errorf("project file %q must be inside the project: %w", path, err)
+			// macOS can report /private/var for a project below /var.
+			parent, err := filepath.EvalSymlinks(filepath.Dir(d.selected))
+			if err == nil {
+				if rel, ok := projectSuffix(filepath.Join(parent, filepath.Base(d.selected)), path); ok {
+					return rel, nil
+				}
 			}
 		}
 	}
-	if !filepath.IsLocal(path) {
-		return "", fmt.Errorf("project file %q must be inside the project", path)
+	if physical, err := filepath.EvalSymlinks(dir); err == nil {
+		if rel, ok := projectSuffix(physical, path); ok {
+			return rel, nil
+		}
 	}
 
-	return path, nil
+	return "", fmt.Errorf("project file %q must be inside the project", path)
 }
 
-func resolveLinks(root *os.Root, path string) (string, error) {
+func projectSuffix(dir, path string) (string, bool) {
+	prefix := strings.TrimSuffix(filepath.ToSlash(dir), "/") + "/"
+	suffix, ok := strings.CutPrefix(filepath.ToSlash(path), prefix)
+	return filepath.FromSlash(strings.TrimLeft(suffix, "/")), ok
+}
+
+func (d Directory) resolveLinks(root *os.Root, path string) (string, error) {
 	var prefix string
 	links := 0
 	for rest := filepath.ToSlash(path); rest != ""; {
@@ -125,7 +159,7 @@ func resolveLinks(root *os.Root, path string) (string, error) {
 			return "", err
 		}
 		if filepath.IsAbs(target) {
-			target, err = projectPath(root.Name(), target)
+			target, err = d.projectPath(root.Name(), target)
 			if err != nil {
 				return "", err
 			}

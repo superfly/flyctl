@@ -267,7 +267,7 @@ func (c *Config) updateMachineConfig(src *fly.MachineConfig) (*fly.MachineConfig
 	if c.Build != nil && c.Build.Compose != nil {
 		composePath = c.DetectComposeFile()
 	}
-	if err := containerconfig.ParseContainerConfig(mConfig, composePath, appMachineConfig, c.Container, c.fileOverrides); err != nil {
+	if err := containerconfig.ParseContainerConfig(mConfig, c.projectDir, composePath, appMachineConfig, c.Container, c.fileOverrides); err != nil {
 		return nil, err
 	}
 

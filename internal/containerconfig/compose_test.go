@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/logger"
+	"github.com/superfly/flyctl/internal/projectfile"
 	"github.com/superfly/flyctl/terminal"
 )
 
@@ -734,7 +735,7 @@ func TestComposeAbsoluteProjectMount(t *testing.T) {
 		data := "services:\n  web:\n    image: example\n    volumes: ['" + mount + "', '" + other + ":/ignored']\n"
 		require.NoError(t, os.WriteFile("api/compose.yaml", []byte(data), 0o600))
 		var m fly.MachineConfig
-		require.NoError(t, ParseContainerConfig(&m, "api/compose.yaml", "", "", nil))
+		require.NoError(t, ParseContainerConfig(&m, projectfile.Directory{}, "api/compose.yaml", "", "", nil))
 		require.Len(t, m.Containers, 1)
 		require.Equal(t, []*fly.File{{GuestPath: "/config", RawValue: new("YXBp")}}, m.Containers[0].Files)
 	}
@@ -756,7 +757,7 @@ func TestComposeMountUsesSelectedDirectory(t *testing.T) {
 	const path = "defs/current/../compose.yaml"
 	for _, file := range []string{path, dir + "/" + path} {
 		var m fly.MachineConfig
-		require.NoError(t, ParseContainerConfig(&m, file, "", "", nil))
+		require.NoError(t, ParseContainerConfig(&m, projectfile.Directory{}, file, "", "", nil))
 		require.Len(t, m.Containers, 1)
 		c := m.Containers[0]
 		require.Len(t, c.Files, 1)

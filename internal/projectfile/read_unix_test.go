@@ -13,6 +13,6 @@ import (
 func TestReadProjectFileRejectsFIFO(t *testing.T) {
 	root := t.TempDir()
 	require.NoError(t, unix.Mkfifo(filepath.Join(root, "pipe"), 0o600))
-	_, err := Read(root, ".", "pipe")
+	_, err := At(root).Read(".", "pipe")
 	require.ErrorContains(t, err, "regular file")
 }

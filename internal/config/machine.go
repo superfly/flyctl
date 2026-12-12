@@ -12,15 +12,15 @@ import (
 )
 
 func ParseConfig(config *fly.MachineConfig, mc string, overrides ...*fly.File) error {
-	return parseMachineConfig(config, ".", mc, overrides, true)
+	return parseMachineConfig(config, projectfile.Directory{}, mc, overrides, true)
 }
 
 // ParseProjectConfig confines both the JSON path and local_path to the deployment directory.
-func ParseProjectConfig(config *fly.MachineConfig, root, mc string, overrides ...*fly.File) error {
+func ParseProjectConfig(config *fly.MachineConfig, root projectfile.Directory, mc string, overrides ...*fly.File) error {
 	return parseMachineConfig(config, root, mc, overrides, false)
 }
 
-func parseMachineConfig(config *fly.MachineConfig, root, mc string, overrides []*fly.File, cli bool) error {
+func parseMachineConfig(config *fly.MachineConfig, root projectfile.Directory, mc string, overrides []*fly.File, cli bool) error {
 	var buf []byte
 	switch {
 	case strings.HasPrefix(mc, "{"):
@@ -31,7 +31,7 @@ func parseMachineConfig(config *fly.MachineConfig, root, mc string, overrides []
 			// Only the JSON file itself was explicitly selected by --machine-config.
 			buf, err = projectfile.ReadExplicitConfig(mc)
 		} else {
-			buf, err = projectfile.ReadConfig(root, mc)
+			buf, err = root.ReadConfig(mc)
 		}
 		if err != nil {
 			return err
@@ -109,7 +109,7 @@ func matchEntries[T any](old []*T, key func(*T) string, count int, entry func(in
 	return matches, nil
 }
 
-func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root string, overrides []*fly.File, partial bool) error {
+func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root projectfile.Directory, overrides []*fly.File, partial bool) error {
 	type localFile struct {
 		fly.File
 		LocalPath string `json:"local_path"`
@@ -217,7 +217,7 @@ func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root string, ove
 	}
 	// Apply local contents last, including when JSON specifies raw_value:null.
 	for _, read := range reads {
-		content, err := projectfile.Read(root, ".", read.path)
+		content, err := root.Read(".", read.path)
 		if err != nil {
 			return fmt.Errorf("failed to read file at %s: %w", read.path, err)
 		}

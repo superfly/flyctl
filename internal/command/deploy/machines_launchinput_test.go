@@ -113,13 +113,17 @@ machine_config = '{"files":[{"guest_path":"/config","local_path":"../outside"}]}
 }
 
 func TestDeploySymlinkedDirectory(t *testing.T) {
-	t.Chdir(t.TempDir())
+	dir := t.TempDir()
+	t.Chdir(dir)
 	require.NoError(t, os.MkdirAll("repo/app", 0o700))
 	if err := os.Symlink("repo", "alias"); err != nil {
 		t.Skipf("directory symlink unavailable: %v", err)
 	}
-	require.NoError(t, os.WriteFile("repo/app/fly.toml", []byte("app='sample'\n[build.compose]\n"), 0o600))
-	require.NoError(t, os.WriteFile("repo/app/compose.yaml", []byte("services:\n  web:\n    image: example\n"), 0o600))
+	settings := filepath.Join(dir, "alias", "app", "settings")
+	require.NoError(t, os.WriteFile("repo/app/settings", []byte("ok"), 0o600))
+	conf := "app='sample'\n[build.compose]\n[[files]]\nguest_path='/top'\nlocal_path='" + settings + "'\n"
+	require.NoError(t, os.WriteFile("repo/app/fly.toml", []byte(conf), 0o600))
+	require.NoError(t, os.WriteFile("repo/app/compose.yaml", []byte("services:\n  web:\n    image: example\n    volumes: ['"+settings+":/config']\n"), 0o600))
 	cmd := New()
 	require.NoError(t, cmd.ParseFlags([]string{"alias/app"}))
 	ctx := flag.NewContext(t.Context(), cmd.Flags())
@@ -136,6 +140,8 @@ func TestDeploySymlinkedDirectory(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, m.Containers, 1)
 	require.Equal(t, "example", m.Containers[0].Image)
+	require.Equal(t, []*fly.File{{GuestPath: "/top", RawValue: new("b2s=")}}, m.Files)
+	require.Equal(t, []*fly.File{{GuestPath: "/config", RawValue: new("b2s=")}}, m.Containers[0].Files)
 }
 
 func TestLaunchInputProjectFiles(t *testing.T) {

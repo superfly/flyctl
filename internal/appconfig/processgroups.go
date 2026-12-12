@@ -110,6 +110,7 @@ func (c *Config) Flatten(groupName string) (*Config, error) {
 	dst := helpers.Clone(c)
 	dst.configFilePath = "--flatten--"
 	dst.fileOverrides = c.fileOverrides
+	dst.projectDir = c.projectDir
 	dst.defaultGroupName = groupName
 
 	// [processes]

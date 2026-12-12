@@ -3,6 +3,7 @@ package projectfile
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -13,38 +14,38 @@ func TestReadProjectFile(t *testing.T) {
 	require.NoError(t, os.Mkdir(filepath.Join(root, "dir"), 0o700))
 	file := filepath.Join(root, "dir", "file")
 	require.NoError(t, os.WriteFile(file, []byte("ok"), 0o600))
-	got, err := Read(root, "dir", "./file")
+	got, err := At(root).Read("dir", "./file")
 	require.NoError(t, err)
 	require.Equal(t, "ok", string(got))
-	got, err = Read(root, "dir", "../dir/file")
+	got, err = At(root).Read("dir", "../dir/file")
 	require.NoError(t, err)
 	require.Equal(t, "ok", string(got))
-	_, err = Read(root, "dir", "../../outside")
+	_, err = At(root).Read("dir", "../../outside")
 	require.ErrorContains(t, err, "inside the project")
 	for _, name := range []string{".", "./", "..", "../", "./../", "../."} {
-		_, err := Read(root, "dir", name)
+		_, err := At(root).Read("dir", name)
 		require.ErrorIs(t, err, errDirectory, name)
 	}
 	for _, name := range []string{"../..", "../../", "./../../file"} {
-		_, err := Read(root, "dir", name)
+		_, err := At(root).Read("dir", name)
 		require.ErrorContains(t, err, "inside the project", name)
 	}
 
 	for _, name := range []string{file, "dir/../dir/file"} {
-		got, err := Read(root, ".", name)
+		got, err := At(root).Read(".", name)
 		require.NoError(t, err)
 		require.Equal(t, "ok", string(got))
 	}
 	for _, name := range []string{".", "dir", "../file"} {
-		_, err := Read(root, ".", name)
+		_, err := At(root).Read(".", name)
 		require.Error(t, err, name)
 	}
 	require.NoError(t, os.Truncate(file, maxFileSize))
-	got, err = Read(root, ".", "dir/file")
+	got, err = At(root).Read(".", "dir/file")
 	require.NoError(t, err)
 	require.Len(t, got, maxFileSize)
 	require.NoError(t, os.Truncate(file, maxFileSize+1))
-	got, err = Read(root, ".", "dir/file")
+	got, err = At(root).Read(".", "dir/file")
 	require.ErrorContains(t, err, "1 MiB")
 	require.Nil(t, got)
 }
@@ -54,12 +55,12 @@ func TestReadProjectFileConfigLimit(t *testing.T) {
 	path := filepath.Join(root, "machine.json")
 	require.NoError(t, os.WriteFile(path, nil, 0o600))
 	require.NoError(t, os.Truncate(path, maxConfigSize))
-	data, err := ReadConfig(root, "machine.json")
+	data, err := At(root).ReadConfig("machine.json")
 	require.NoError(t, err)
 	require.Len(t, data, maxConfigSize)
 
 	require.NoError(t, os.Truncate(path, maxConfigSize+1))
-	data, err = ReadConfig(root, "machine.json")
+	data, err = At(root).ReadConfig("machine.json")
 	require.ErrorContains(t, err, "exceeds 16 MiB")
 	require.Nil(t, data)
 	data, err = ReadExplicitConfig(path)
@@ -82,7 +83,15 @@ func TestReadProjectFileLinks(t *testing.T) {
 	require.NoError(t, os.Symlink(filepath.Join(root, "dir", "file"), filepath.Join(root, "absfile")))
 	require.NoError(t, os.Symlink("absdir", filepath.Join(root, "chain")))
 	for _, name := range []string{"alias/file", "link", "absfile", "absdir/file", "chain/file"} {
-		got, err := Read(root, ".", name)
+		got, err := At(root).Read(".", name)
+		require.NoError(t, err)
+		require.Equal(t, "ok", string(got))
+	}
+	if runtime.GOOS != "windows" {
+		// Unix follows the link before interpreting parent segments.
+		require.NoError(t, os.Mkdir(filepath.Join(root, "dir", "deep"), 0o700))
+		require.NoError(t, os.Symlink("dir/deep", filepath.Join(root, "current")))
+		got, err := At(root).Read(".", "current/../../dir/file")
 		require.NoError(t, err)
 		require.Equal(t, "ok", string(got))
 	}
@@ -92,7 +101,7 @@ func TestReadProjectFileLinks(t *testing.T) {
 	require.NoError(t, os.Symlink(filepath.Join(root, "outside"), filepath.Join(root, "indirect")))
 	require.NoError(t, os.Symlink(filepath.Join(root, "loop"), filepath.Join(root, "loop")))
 	for _, name := range []string{"outside", "parent/other", "external", "indirect", "loop"} {
-		got, err := Read(root, ".", name)
+		got, err := At(root).Read(".", name)
 		require.Error(t, err)
 		require.Nil(t, got)
 	}
