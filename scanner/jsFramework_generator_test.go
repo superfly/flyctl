@@ -23,7 +23,7 @@ func TestJsFrameworkUsesPackageManagerGeneratorCommand(t *testing.T) {
 		generator string
 		files     []string
 	}{
-		{name: "npm uses scoped package", command: "npx", generator: "@flydotio/dockerfile"},
+		{name: "npm uses scoped package", command: "npx", generator: "@flydotio/dockerfile@0.7.14"},
 		{name: "bun keeps executable name", command: "bunx", generator: "dockerfile", files: []string{"bun.lockb"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -80,23 +80,23 @@ func TestNodeGeneratorPreflight(t *testing.T) {
 	t.Cleanup(func() { packageJson = originalPackage })
 
 	for _, tc := range []struct {
-		name                                    string
-		node                                    string
-		modules, declared, dockerfile, postgres bool
-		missing, pinned, hoisted, lookupFailure bool
-		wantError                               string
-		wantCalls                               string
+		name                                         string
+		node                                         string
+		declared, installedAt                        string
+		modules, dockerfile, postgres, lookupFailure bool
+		wantError                                    string
+		wantCalls                                    string
 	}{
 		{name: "direct unsupported", node: "18.0.0", wantError: "requires a different Node.js version", wantCalls: "view\n"},
 		{name: "install unsupported", modules: true, node: "20.8.9", wantError: "requires a different Node.js version", wantCalls: "view\n"},
-		{name: "install compatible", modules: true, node: "20.9.0", wantCalls: "view\ninstall @flydotio/dockerfile@2.0.0 --save-dev\nrun @flydotio/dockerfile\n"},
+		{name: "run checked version even if npm omits dev dependencies", modules: true, node: "20.9.0", wantCalls: "view\ninstall --save-dev @flydotio/dockerfile@2.0.0\nrun @flydotio/dockerfile@2.0.0\n"},
 		{name: "direct compatible", node: "22.0.0", wantCalls: "view\nrun --yes @flydotio/dockerfile@2.0.0\n"},
-		{name: "local generator incompatible", modules: true, declared: true, node: "20.9.0", wantError: "requires a different Node.js version"},
-		{name: "local generator compatible", modules: true, declared: true, node: "18.0.0", wantCalls: "run @flydotio/dockerfile\n"},
-		{name: "hoisted generator", declared: true, hoisted: true, node: "18.0.0", wantCalls: "run --yes @flydotio/dockerfile@1.0.0\n"},
-		{name: "clean locked checkout", declared: true, missing: true, node: "22.0.0", wantError: "install your project's dependencies"},
-		{name: "missing locked generator", modules: true, declared: true, missing: true, node: "18.0.0", wantError: "install your project's dependencies"},
-		{name: "missing exact pin", modules: true, declared: true, missing: true, pinned: true, node: "18.0.0", wantCalls: "view\nrun --yes @flydotio/dockerfile@1.0.0\n"},
+		{name: "local generator incompatible", modules: true, declared: "^1.0.0", installedAt: ".", node: "20.9.0", wantError: "requires a different Node.js version"},
+		{name: "local generator compatible", modules: true, declared: "^1.0.0", installedAt: ".", node: "18.0.0", wantCalls: "run @flydotio/dockerfile@1.0.0\n"},
+		{name: "hoisted generator", declared: "^1.0.0", installedAt: "..", node: "18.0.0", wantCalls: "run --yes @flydotio/dockerfile@1.0.0\n"},
+		{name: "clean locked checkout", declared: "^1.0.0", node: "22.0.0", wantError: "install your project's dependencies"},
+		{name: "missing locked generator", modules: true, declared: "^1.0.0", node: "18.0.0", wantError: "install your project's dependencies"},
+		{name: "missing exact pin", modules: true, declared: "1.0.0", node: "18.0.0", wantCalls: "view\nrun @flydotio/dockerfile@1.0.0\n"},
 		{name: "failed metadata lookup", modules: true, lookupFailure: true, node: "22.0.0", wantError: "could not check", wantCalls: "view\n"},
 		{name: "existing Dockerfile", modules: true, dockerfile: true, node: "18.0.0"},
 		{name: "database still requires generation", dockerfile: true, postgres: true, node: "18.0.0", wantError: "requires a different Node.js version", wantCalls: "view\n"},
@@ -104,7 +104,7 @@ func TestNodeGeneratorPreflight(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			if tc.hoisted {
+			if tc.installedAt == ".." {
 				dir = filepath.Join(dir, "workspace")
 				require.NoError(t, os.Mkdir(dir, 0755))
 			}
@@ -117,23 +117,17 @@ func TestNodeGeneratorPreflight(t *testing.T) {
 			if tc.modules {
 				require.NoError(t, os.Mkdir("node_modules", 0755))
 			}
-			if tc.declared {
-				project = `{"scripts":{"start":"node app.js"},"devDependencies":{"@flydotio/dockerfile":"1.0.0"}}`
+			if tc.declared != "" {
+				project = `{"scripts":{"start":"node app.js"},"devDependencies":{"@flydotio/dockerfile":"` + tc.declared + `"}}`
 			}
-			if tc.declared && !tc.pinned {
-				project = strings.Replace(project, "1.0.0", "^1.0.0", 1)
-			}
-			if tc.declared && !tc.missing {
-				generatorDir := "node_modules/@flydotio/dockerfile"
-				if tc.hoisted {
-					generatorDir = filepath.Join("..", generatorDir)
-				}
+			if tc.installedAt != "" {
+				generatorDir := filepath.Join(tc.installedAt, "node_modules/@flydotio/dockerfile")
 				require.NoError(t, os.MkdirAll(generatorDir, 0755))
 				write(filepath.Join(generatorDir, "package.json"), `{"version":"1.0.0","engines":{"node":"18.x"}}`)
 			}
 			write("package.json", project)
 			lockfile := "{}"
-			if tc.declared {
+			if tc.declared != "" {
 				lockfile = `{"lockfileVersion":3,"packages":{"node_modules/@flydotio/dockerfile":{"version":"1.0.0"}}}`
 			}
 			write("package-lock.json", lockfile)

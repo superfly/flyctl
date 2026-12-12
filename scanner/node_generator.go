@@ -20,13 +20,6 @@ import (
 const nodeGenerator = "@flydotio/dockerfile"
 const latestNodeGenerator = nodeGenerator + "@latest"
 
-type generatorManifest struct {
-	Version string
-	Engines struct {
-		Node string
-	}
-}
-
 func installedGeneratorManifest() ([]byte, error) {
 	// npm workspaces can hoist the generator into an ancestor's node_modules.
 	dir, err := os.Getwd()
@@ -98,8 +91,8 @@ func registryGeneratorManifest(manager, spec string) ([]byte, error) {
 func checkNodeGenerator(manager, nodeVersion, declared string) (string, error) {
 	var data []byte
 	var err error
-	local := declared != ""
-	if local {
+	var pin string
+	if declared != "" {
 		data, err = installedGeneratorManifest()
 		if errors.Is(err, os.ErrNotExist) {
 			// An exact pin can be run directly by npx. A range may lock a
@@ -107,8 +100,8 @@ func checkNodeGenerator(manager, nodeVersion, declared string) (string, error) {
 			if _, err := semver.StrictNewVersion(declared); err != nil {
 				return "", fmt.Errorf("%s is declared but missing: install your project's dependencies before running fly launch", nodeGenerator)
 			}
-			local = false
-			data, err = registryGeneratorManifest("npx", nodeGenerator+"@"+declared)
+			pin = declared
+			data, err = registryGeneratorManifest("npm", nodeGenerator+"@"+pin)
 		}
 	} else {
 		data, err = registryGeneratorManifest(manager, latestNodeGenerator)
@@ -116,17 +109,19 @@ func checkNodeGenerator(manager, nodeVersion, declared string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("could not check %s prerequisites: verify your package manager and registry access: %w", nodeGenerator, err)
 	}
-	var manifest generatorManifest
+	var manifest struct {
+		Version string
+		Engines struct{ Node string }
+	}
 	if err := json.Unmarshal(data, &manifest); err != nil {
 		return "", fmt.Errorf("invalid %s package metadata: %w", nodeGenerator, err)
 	}
 	if _, err := semver.StrictNewVersion(manifest.Version); err != nil {
 		return "", fmt.Errorf("invalid %s package version: %w", nodeGenerator, err)
 	}
-	if !local && declared != "" && manifest.Version != declared {
+	if pin != "" && manifest.Version != pin {
 		return "", fmt.Errorf("could not resolve the pinned version of %s", nodeGenerator)
 	}
-	spec := nodeGenerator + "@" + manifest.Version
 	if manifest.Engines.Node != "" {
 		constraint, err := semver.NewConstraint(manifest.Engines.Node)
 		if err != nil {
@@ -140,11 +135,7 @@ func checkNodeGenerator(manager, nodeVersion, declared string) (string, error) {
 		}
 	}
 
-	if local && manager != "npx" {
-		return nodeGenerator, nil
-	}
-
-	return spec, nil
+	return nodeGenerator + "@" + manifest.Version, nil
 }
 
 func nodeAdvice(required string) string {

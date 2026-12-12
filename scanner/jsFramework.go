@@ -346,18 +346,21 @@ func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchP
 			flags = append([]string{"--skip"}, flags...)
 		}
 
-		manager := "npx"
-		if _, err := os.Stat("node_modules"); !errors.Is(err, fs.ErrNotExist) {
-			manager = "npm"
-			if checksPass(".", fileExists("yarn.lock")) {
-				manager = "yarn"
+		_, err = os.Stat("node_modules")
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			args = []string{"npx", "--yes"}
+		case absFileExists("bun.lockb"):
+			args = []string{"bun", "add", "-d"}
+		case absFileExists("pnpm-lock.yaml"):
+			args = []string{"pnpm", "add", "-D"}
+			if absFileExists("pnpm-workspace.yaml") {
+				args = []string{"pnpm", "add", "-w", "-D"}
 			}
-			if checksPass(".", fileExists("pnpm-lock.yaml")) {
-				manager = "pnpm"
-			}
-			if checksPass(".", fileExists("bun.lockb")) {
-				manager = "bun"
-			}
+		case absFileExists("yarn.lock"):
+			args = []string{"yarn", "add", "--dev"}
+		default:
+			args = []string{"npm", "install", "--save-dev"}
 		}
 
 		deps, _ := packageJson["dependencies"].(map[string]any)
@@ -369,34 +372,20 @@ func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchP
 
 		spec := latestNodeGenerator
 		if srcInfo.Runtime.Language == "node" {
-			// Install the version we checked even if the latest tag moves.
-			spec, err = checkNodeGenerator(manager, srcInfo.Runtime.Version, declared)
+			// Use the checked version for both install and npx. npm can
+			// omit devDependencies even when the install succeeds.
+			spec, err = checkNodeGenerator(args[0], srcInfo.Runtime.Version, declared)
 			if err != nil {
 				return err
 			}
-			if declared != "" && spec != nodeGenerator {
-				manager = "npx"
-			}
-		}
-
-		switch manager {
-		case "npx":
-			args = append([]string{"npx", "--yes", spec}, flags...)
-		case "npm":
-			args = []string{"npm", "install", spec, "--save-dev"}
-		case "yarn":
-			args = []string{"yarn", "add", spec, "--dev"}
-		case "pnpm":
-			args = []string{"pnpm", "add", "-D", spec}
-			if checksPass(".", fileExists("pnpm-workspace.yaml")) {
-				args = []string{"pnpm", "add", "-w", "-D", spec}
-			}
-		case "bun":
-			args = []string{"bun", "add", "-d", spec}
 		}
 
 		// install/run command
-		if declared == "" || manager == "npx" {
+		if declared == "" || args[0] == "npx" {
+			args = append(args, spec)
+			if args[0] == "npx" {
+				args = append(args, flags...)
+			}
 			fmt.Printf("installing: %s\n", strings.Join(args[:], " "))
 			cmd := exec.Command(args[0], args[1:]...)
 
@@ -415,16 +404,16 @@ func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchP
 		}
 
 		// run the package if we haven't already
-		if manager != "npx" {
+		if args[0] != "npx" {
 			// determine whether we need bunx or npx
 			var xcmd string
 
-			if manager == "bun" {
+			if args[0] == "bun" {
 				xcmd = "bunx"
 				args = []string{"dockerfile"}
 			} else {
 				xcmd = "npx"
-				args = []string{nodeGenerator}
+				args = []string{spec}
 			}
 
 			// find npx/bunx in path
