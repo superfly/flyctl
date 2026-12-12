@@ -450,6 +450,10 @@ func run(ctx context.Context) (err error) {
 		// This allows explicit override while preserving manifest value by default
 		if appRequested := flag.GetApp(ctx); appRequested != "" && flag.IsSpecified(ctx, "app") {
 			launchManifest.Plan.AppName = appRequested
+			if launchManifest.PlanSource == nil {
+				launchManifest.PlanSource = newDefaultPlanSource("from manifest")
+			}
+			launchManifest.PlanSource.appNameSource = "--app"
 		}
 
 		// Override region if --region flag was provided
