@@ -138,7 +138,12 @@ func (m *DeployManifest) ToBase64() (string, error) {
 	return base64Encoded, nil
 }
 
-func deployFromManifest(ctx context.Context, manifest *DeployManifest) error {
+func deployFromManifest(ctx context.Context, manifest *DeployManifest) (err error) {
+	// The manifest overrides the app selected during command preparation.
+	defer func() {
+		err = flapsutil.WithAppAuthorizationHint(ctx, err, manifest.AppName, "--from-manifest")
+	}()
+
 	var (
 		io = iostreams.FromContext(ctx)
 	)

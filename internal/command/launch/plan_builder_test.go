@@ -708,6 +708,20 @@ func TestDeprecatedRegionReplacementsAreLive(t *testing.T) {
 func TestNormalizeLoadedManifest(t *testing.T) {
 	const warning = "Warning: region bom is retired, using sin instead\n"
 
+	t.Run("generate overrides the manifest app and its source", func(t *testing.T) {
+		flags := newGenerate().Flags()
+		require.NoError(t, flags.Parse([]string{"plan.json", "--app", "requested", "--org", "owner", "--region", "ord"}))
+		ctx := flagctx.NewContext(context.WithValue(t.Context(), plan.PlanStepKey, "generate"), flags)
+		m := LaunchManifest{Plan: &plan.LaunchPlan{AppName: "original"}}
+
+		normalizeLoadedManifest(ctx, &m)
+
+		require.Equal(t, "requested", m.Plan.AppName)
+		require.Equal(t, "--app", m.PlanSource.appNameSource)
+		require.Equal(t, "owner", m.Plan.OrgSlug)
+		require.Equal(t, "ord", m.Plan.RegionCode)
+	})
+
 	t.Run("moves a retired region", func(t *testing.T) {
 		ctx := newBuildManifestCtx(t)
 		ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{

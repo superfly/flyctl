@@ -367,13 +367,12 @@ func runMachineCreate(ctx context.Context) error {
 	return runMachineRun(context.WithValue(ctx, createCommandCtxKey, true))
 }
 
-func runMachineRun(ctx context.Context) error {
+func runMachineRun(ctx context.Context) (err error) {
 	var (
 		appName  = appconfig.NameFromContext(ctx)
 		client   = flyutil.ClientFromContext(ctx)
 		io       = iostreams.FromContext(ctx)
 		colorize = io.ColorScheme()
-		err      error
 		app      *flaps.App
 		isCreate = false
 		interact = false
@@ -400,6 +399,11 @@ func runMachineRun(ctx context.Context) error {
 		}
 
 	case interact && appName == "":
+		// Generated shell app names contain the organization ID.
+		defer func() {
+			err = flapsutil.WithAuthorizationHint(ctx, err, "Using an interactive shell app.",
+				"Check that the token allows this operation on the shell app.")
+		}()
 		app, err = getOrCreateEphemeralShellApp(ctx)
 		if err != nil {
 			return err
@@ -435,6 +439,10 @@ func runMachineRun(ctx context.Context) error {
 		}
 	}
 
+	if appName == "" && !interact {
+		// A prompted name isn't available during command preparation.
+		defer func() { err = flapsutil.WithAppAuthorizationHint(ctx, err, app.Name, "prompt") }()
+	}
 	network := flapsutil.NetworkName(app)
 
 	machineConf := &fly.MachineConfig{
@@ -633,11 +641,14 @@ func getOrCreateEphemeralShellApp(ctx context.Context) (*flaps.App, error) {
 			Name: shellAppName,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("create interactive shell app: %w", err)
+			return nil, flapsutil.WithAuthorizationHint(ctx, fmt.Errorf("create interactive shell app: %w", err),
+				fmt.Sprintf("Creating an interactive shell app in organization %q.", org.Slug),
+				"An app-scoped token cannot create another app.")
 		}
 
 		if err := flapsClient.WaitForApp(ctx, createdApp.Name); err != nil {
-			return nil, err
+			return nil, flapsutil.WithAuthorizationHint(ctx, err, "Created the interactive shell app, but couldn't read its status.",
+				"Check that the token allows reading the shell app.")
 		}
 		appc = createdApp
 	}
@@ -662,28 +673,31 @@ func createApp(ctx context.Context, message, name string) (*flaps.App, error) {
 		return nil, err
 	}
 
+	source := appconfig.NameSourceFromContext(ctx)
 	if name == "" {
+		source = "prompt"
 		name, err = selectAppName(ctx)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	flapsClient := flapsutil.ClientFromContext(ctx)
-	app, err := flapsClient.CreateApp(ctx, flaps.CreateAppRequest{
+	app, err := flapsutil.CreateApp(ctx, flaps.CreateAppRequest{
 		Name: name,
 		Org:  org.Slug,
-	})
+	}, source)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := flapsClient.WaitForApp(ctx, app.Name); err != nil {
+	if err := flapsutil.WaitForApp(ctx, app.Name); err != nil {
 		return nil, err
 	}
 
 	// The handle from creation lacks the organization and network.
-	return flapsClient.GetApp(ctx, app.Name)
+	fullApp, err := flapsutil.ClientFromContext(ctx).GetApp(ctx, app.Name)
+
+	return fullApp, flapsutil.WithAppAuthorizationHint(ctx, err, app.Name, source)
 }
 
 func parseKVFlag(ctx context.Context, flagName string, initialMap map[string]string) (parsed map[string]string, err error) {
