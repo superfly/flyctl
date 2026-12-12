@@ -55,6 +55,11 @@ func (state *launchState) Launch(ctx context.Context) (err error) {
 
 	planStep := plan.GetPlanStep(ctx)
 	createdAppName := ""
+	if planStep == "" || planStep == "generate" {
+		if err = state.satisfyScannerBeforeLaunch(ctx); err != nil {
+			return err
+		}
+	}
 
 	if !noCreateApp(ctx) && (planStep == "" || planStep == "create") {
 		app, err := state.createApp(ctx)

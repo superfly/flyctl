@@ -934,29 +934,7 @@ var ErrRequireAppName = fmt.Errorf("the config for your app is missing an app na
 // application name via command line arguments, the environment or an application
 // config file (fly.toml). It embeds LoadAppConfigIfPresent.
 func RequireAppName(ctx context.Context) (context.Context, error) {
-	ctx, err := LoadAppConfigIfPresent(ctx)
-	if err != nil {
-		return nil, err
-	}
-
-	name := flag.GetApp(ctx)
-	if name == "" {
-		// if there's no flag present, first consult with the environment
-		if name = env.First("FLY_APP"); name == "" {
-			// and then with the config file (if any)
-			if cfg := appconfig.ConfigFromContext(ctx); cfg != nil {
-				name = cfg.AppName
-			}
-		}
-	}
-
-	if name == "" {
-		return nil, ErrRequireAppName
-	}
-
-	metrics.SetAppName(name)
-
-	return appconfig.WithName(ctx, name), nil
+	return requireAppName(ctx, flag.GetApp(ctx))
 }
 
 // RequireAppNameNoFlag is a Preparer which makes sure the user has selected an
@@ -965,27 +943,29 @@ func RequireAppName(ctx context.Context) (context.Context, error) {
 //
 // Identical to RequireAppName but does not check for the --app flag.
 func RequireAppNameNoFlag(ctx context.Context) (context.Context, error) {
+	return requireAppName(ctx, "")
+}
+
+func requireAppName(ctx context.Context, flagApp string) (context.Context, error) {
 	ctx, err := LoadAppConfigIfPresent(ctx)
 	if err != nil {
 		return nil, err
 	}
-
-	// First consult with the environment
-	name := env.First("FLY_APP")
+	name, source := flagApp, "--app"
 	if name == "" {
-		// and then with the config file (if any)
+		name, source = env.First("FLY_APP"), "FLY_APP"
+	}
+	if name == "" {
 		if cfg := appconfig.ConfigFromContext(ctx); cfg != nil {
-			name = cfg.AppName
+			name, source = cfg.AppName, "app configuration"
 		}
 	}
-
 	if name == "" {
 		return nil, ErrRequireAppName
 	}
-
 	metrics.SetAppName(name)
 
-	return appconfig.WithName(ctx, name), nil
+	return appconfig.WithNameSource(ctx, name, source), nil
 }
 
 // LoadAppNameIfPresent is a Preparer which adds app name if the user has used --app or there appConfig

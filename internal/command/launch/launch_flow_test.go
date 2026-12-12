@@ -1,8 +1,11 @@
 package launch
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -91,6 +94,110 @@ func TestLaunchGoApp(t *testing.T) {
 	assert.NoError(t, err, extra)
 }
 
+func TestPhoenixProjectCodeRunsOnlyDuringLaunch(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses an executable shell fixture")
+	}
+
+	dir := filepath.Join(t.TempDir(), "my-app")
+	callerDir := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "executed")
+	binDir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"mix.exs":  `{:phoenix, "~> 1.7.9"}`,
+		"mix.lock": `%{"phoenix": {:hex, :phoenix, "1.7.18"}}`,
+	})
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "mix"), []byte("#!/bin/sh\nprintf '%s\\n' \"$PWD\" >> \"$MARKER\"\n[ \"$PWD\" = \"$PROJECT_DIR\" ]\n"), 0o700))
+	t.Setenv("PATH", binDir)
+	t.Setenv("MARKER", marker)
+	t.Setenv("PROJECT_DIR", dir)
+	t.Chdir(callerDir)
+
+	env := newManifestEnv()
+	res, err := env.buildManifestIn(t, dir, "--no-create-app", "--no-deploy")
+	require.NoError(t, err)
+	require.NoFileExists(t, marker)
+
+	_, err = launchPlan(t, res)
+	require.NoError(t, err)
+	require.FileExists(t, marker)
+	contents, err := os.ReadFile(marker)
+	require.NoError(t, err)
+	workingDirs := strings.Fields(string(contents))
+	require.Len(t, workingDirs, 3)
+	for _, workingDir := range workingDirs {
+		require.Equal(t, dir, workingDir)
+	}
+}
+
+func TestPhoenixSetupFailureHappensBeforeAppCreation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses an executable shell fixture")
+	}
+
+	dir := filepath.Join(t.TempDir(), "my-app")
+	binDir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"mix.exs":  `{:phoenix, "~> 1.7.9"}`,
+		"mix.lock": `%{"phoenix": {:hex, :phoenix, "1.7.18"}}`,
+	})
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "mix"), []byte("#!/bin/sh\necho compile-failed >&2\nexit 7\n"), 0o700))
+	t.Setenv("PATH", binDir)
+	t.Chdir(dir)
+
+	env := newManifestEnv()
+	res, err := env.buildManifestIn(t, dir, "--no-deploy")
+	require.NoError(t, err)
+
+	_, err = launchPlan(t, res)
+	require.ErrorContains(t, err, "failed running")
+	require.Empty(t, env.created)
+}
+
+func TestPhoenixManifestResumeRestoresPreLaunchCommands(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses an executable shell fixture")
+	}
+
+	dir := filepath.Join(t.TempDir(), "my-app")
+	callerDir := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "commands")
+	binDir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"mix.exs":  `{:phoenix, "~> 1.7.9"}`,
+		"mix.lock": `%{"phoenix": {:hex, :phoenix, "1.7.18"}}`,
+	})
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "mix"), []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$MARKER\"\n"), 0o700))
+	t.Setenv("PATH", binDir)
+	t.Setenv("MARKER", marker)
+	t.Chdir(callerDir)
+
+	env := newManifestEnv()
+	res, err := env.buildManifestIn(t, dir, "--manifest", "--no-create-app", "--no-deploy")
+	require.NoError(t, err)
+	require.NoFileExists(t, marker)
+
+	var buf bytes.Buffer
+	require.NoError(t, json.NewEncoder(&buf).Encode(res.manifest))
+	var loaded LaunchManifest
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &loaded))
+
+	cache := &planBuildCache{
+		appConfig:        loaded.Config,
+		appNameValidated: true,
+		warnedNoCcHa:     true,
+	}
+	state, err := stateFromManifest(res.ctx, loaded, cache, &recoverableErrorBuilder{})
+	require.NoError(t, err)
+	require.NotNil(t, state.sourceInfo)
+	require.Equal(t, "Phoenix", state.sourceInfo.Family)
+	require.NoError(t, state.satisfyScannerBeforeLaunch(res.ctx))
+
+	commands, err := os.ReadFile(marker)
+	require.NoError(t, err)
+	require.Contains(t, string(commands), "phx.gen.release --docker")
+}
+
 func TestLaunchFlagsReachFlyToml(t *testing.T) {
 	env := newManifestEnv()
 	res, _, err := env.launchFrom(t, dockerfileApp,
@@ -124,6 +231,56 @@ func TestLaunchFlagsReachFlyToml(t *testing.T) {
 	dockerfile, err := os.ReadFile(filepath.Join(res.dir, "Dockerfile"))
 	require.NoError(t, err)
 	assert.Equal(t, dockerfileApp["Dockerfile"], string(dockerfile))
+}
+
+func TestLaunchRetiredRegionReplacements(t *testing.T) {
+	for _, tc := range []struct {
+		requested string
+		rejected  string
+		want      string
+	}{
+		{requested: "atl", rejected: "dfw", want: "iad"},
+		{requested: "den", rejected: "dfw", want: "iad"},
+		{requested: "mia", rejected: "dfw", want: "iad"},
+		{requested: "gdl", rejected: "dfw", want: "iad"},
+		{requested: "qro", rejected: "dfw", want: "iad"},
+		{requested: "bos", rejected: "ewr", want: "iad"},
+		{requested: "phx", rejected: "lax", want: "sjc"},
+		{requested: "yul", rejected: "yyz", want: "iad"},
+		{requested: "waw", rejected: "ams", want: "fra"},
+		{requested: "mad", rejected: "cdg", want: "fra"},
+		{requested: "bog", rejected: "gru", want: "sjc"},
+		{requested: "gig", rejected: "gru", want: "sjc"},
+		{requested: "scl", rejected: "gru", want: "sjc"},
+		{requested: "eze", rejected: "gru", want: "sjc"},
+		{requested: "cdg", want: "cdg"},
+	} {
+		t.Run(tc.requested, func(t *testing.T) {
+			env := newManifestEnv()
+			if tc.rejected != "" {
+				env.rejectedRegions = []string{tc.rejected}
+			}
+
+			res, _, err := env.launchFrom(t, dockerfileApp, "--yes", "--region", tc.requested)
+			require.NoError(t, err)
+			require.Len(t, env.placements, 1)
+			assert.Equal(t, tc.want, env.placements[0].Region)
+			require.Len(t, env.created, 1)
+			assert.Equal(t, "personal", env.created[0].Org)
+			assert.Equal(t, tc.want, loadFlyToml(t, res.dir).PrimaryRegion)
+		})
+	}
+
+	t.Run("direct region rejection", func(t *testing.T) {
+		env := newManifestEnv()
+		env.rejectedRegions = []string{"cdg"}
+		_, err := env.buildManifestFrom(t, "my-app", dockerfileApp, "--no-deploy", "--yes", "--region", "cdg")
+
+		require.ErrorContains(t, err, "region cdg specified on the command line: failed to get placements: invalid region")
+		require.Len(t, env.placements, 1)
+		assert.Equal(t, "cdg", env.placements[0].Region)
+		assert.Empty(t, env.created)
+	})
 }
 
 func TestLaunchNoCreateApp(t *testing.T) {
