@@ -397,6 +397,7 @@ func (p *Provisioner) createBuilder(ctx context.Context, region, builderName str
 			span.AddEvent("cleaning up new builder app due to error")
 			flapsClient.DeleteApp(ctx, builderName)
 			_ = appsecrets.DeleteMinvers(ctx, builderName)
+			retErr = flapsutil.WithAppAuthorizationHint(ctx, retErr, builderName, "remote builder")
 		}
 	}()
 

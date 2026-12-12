@@ -24,7 +24,7 @@ func WithAppAuthorizationHint(ctx context.Context, err error, name, source strin
 	if name == "" || err == nil {
 		return err
 	}
-	return authorizationHint(ctx, err, "Selected app "+appLabel(name, source)+".",
+	return WithAuthorizationHint(ctx, err, "Selected app "+appLabel(name, source)+".",
 		"Check that the token allows this operation on this app.")
 }
 
@@ -38,7 +38,7 @@ func CreateApp(ctx context.Context, req flaps.CreateAppRequest, source string) (
 			// Deploy tokens can have separate permission to create remote builders.
 			advice = "Check that the token allows creating this app in this organization."
 		}
-		err = authorizationHint(ctx, err, target, advice)
+		err = WithAuthorizationHint(ctx, err, target, advice)
 	}
 
 	return app, err
@@ -50,11 +50,13 @@ func WaitForApp(ctx context.Context, name string) error {
 	if err == nil {
 		return nil
 	}
-	return authorizationHint(ctx, err, fmt.Sprintf("Created app %q, but couldn't read its status.", name),
+	return WithAuthorizationHint(ctx, err, fmt.Sprintf("Created app %q, but couldn't read its status.", name),
 		"Check that the token allows reading this app.")
 }
 
-func authorizationHint(ctx context.Context, err error, target, advice string) error {
+// WithAuthorizationHint adds recovery advice to a bare Machines API refusal.
+// Use only caller-visible labels for the target, never internal IDs.
+func WithAuthorizationHint(ctx context.Context, err error, target, advice string) error {
 	// An expired token also returns 403, with a more specific message.
 	var apiErr *flaps.FlapsError
 	if !errors.As(err, &apiErr) || apiErr.ResponseStatusCode != http.StatusForbidden ||

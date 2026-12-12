@@ -47,7 +47,11 @@ func TestCriticalCommandsCLI(t *testing.T) {
 Using your saved login.`},
 		{Name: "secret write refused after lookup", Args: []string{"secrets", "set", "PASSWORD=private-value", "--stage"}, Mode: "write-refused", App: "env-app", EnvApp: "env-app", ConfigApp: "cfg-app", Code: 1, Error: `Selected app "env-app" (FLY_APP).
 FLY_ACCESS_TOKEN overrides your saved login.`},
-		{Name: "app creation refused", Args: []string{"apps", "create", "new-app", "--org", "owner"}, Mode: "create-refused", App: "new-app", Code: 1, Error: `Creating app "new-app" (command argument) in organization "owner".`},
+		{Name: "shell creation refused", Args: []string{"machine", "run", "--shell", "--org", "owner"}, Mode: "shell-create", Code: 1, Error: "Creating an interactive shell app"},
+		{Name: "shell status refused", Args: []string{"machine", "run", "--shell", "--org", "owner"}, Mode: "shell-wait", Code: 1, Error: "Created the interactive shell app"},
+		{Name: "existing shell lookup refused", Args: []string{"machine", "run", "--shell", "--org", "owner"}, Mode: "shell-get", App: "flyctl-interactive-shells-private-org-id-1", Code: 1, Error: "Using an interactive shell app."},
+		{Name: "app creation refused", Args: []string{"apps", "create", "new-app", "--org", "owner"}, Mode: "create-refused", App: "new-app", Code: 1, Error: `Creating app "new-app" (command argument) in organization "owner".
+FLY_API_TOKEN overrides your saved login.`},
 		{Name: "status refused after creation", Args: []string{"apps", "create", "new-app", "--org", "owner"}, Mode: "wait-refused", App: "new-app", Code: 1, Error: `Created app "new-app", but couldn't read its status.`},
 		{Name: "token expired", Args: []string{"ssh", "console", "-a", "app"}, Mode: "lookup-error", App: "app", LookupStatus: http.StatusForbidden, Code: 1, Error: "unauthorized: token expired"},
 		{Name: "invalid token", Args: []string{"ssh", "console", "-a", "app"}, Mode: "lookup-error", App: "app", LookupStatus: http.StatusUnauthorized, Code: 1, Error: "unauthorized"},
@@ -154,6 +158,10 @@ func TestCriticalCommandProcess(t *testing.T) {
 	t.Setenv("FLY_CONFIG_DIR", filepath.Join(dir, "config"))
 	t.Setenv("FLY_ACCESS_TOKEN", "test-token")
 	t.Setenv("FLY_API_TOKEN", "")
+	if tc.Mode == "create-refused" {
+		require.NoError(t, os.Unsetenv("FLY_ACCESS_TOKEN"))
+		t.Setenv("FLY_API_TOKEN", "api-fixture")
+	}
 	if tc.Mode == "ssh-discharge" || tc.Mode == "saved-refused" {
 		// An explicitly empty FLY_ACCESS_TOKEN masks FLY_API_TOKEN.
 		t.Setenv("FLY_ACCESS_TOKEN", "")
@@ -207,29 +215,45 @@ func TestCriticalCommandProcess(t *testing.T) {
 	}
 	ctx = flyutil.NewContextWithClient(ctx, client)
 	ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{ListOrganizationsFunc: func(_ context.Context, _ bool) ([]uiex.Organization, error) {
-		require.Contains(t, []string{"create-refused", "wait-refused"}, tc.Mode)
-		return []uiex.Organization{{Slug: "owner", InternalNumericID: 42}}, nil
+		require.Contains(t, []string{"create-refused", "wait-refused", "shell-create", "shell-wait", "shell-get"}, tc.Mode)
+		return []uiex.Organization{{Slug: "owner", ID: "private-org-id", InternalNumericID: 42}}, nil
 	}, GetOrganizationFunc: func(_ context.Context, slug string) (*uiex.Organization, error) {
 		require.Equal(t, "owner", slug)
 		return &uiex.Organization{ID: "org-42"}, nil
 	}})
 	refused := &flaps.FlapsError{OriginalError: errors.New("unauthorized"), ResponseStatusCode: http.StatusForbidden}
 	lookups := 0
+	var created string
 	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+		ListAppsFunc: func(_ context.Context, req flaps.ListAppsRequest) ([]flaps.App, error) {
+			require.True(t, strings.HasPrefix(tc.Mode, "shell-"))
+			require.Equal(t, "owner", req.OrgSlug)
+			if tc.Mode == "shell-get" {
+				return []flaps.App{{Name: tc.App}}, nil
+			}
+
+			return nil, nil
+		},
 		CreateAppFunc: func(_ context.Context, req flaps.CreateAppRequest) (*flaps.App, error) {
-			require.Equal(t, tc.App, req.Name)
+			if strings.HasPrefix(tc.Mode, "shell-") {
+				require.Contains(t, req.Name, "private-org-id")
+			} else {
+				require.Equal(t, tc.App, req.Name)
+			}
 			require.Equal(t, "owner", req.Org)
 			mutations++
-			if tc.Mode == "wait-refused" {
+			if tc.Mode == "wait-refused" || tc.Mode == "shell-wait" {
+				created = req.Name
 				return &flaps.App{Name: req.Name}, nil
 			}
 
 			return nil, refused
 		},
 		WaitForAppFunc: func(_ context.Context, name string) error {
-			require.Equal(t, "wait-refused", tc.Mode)
-			require.Equal(t, tc.App, name)
+			require.NotEmpty(t, created)
+			require.Equal(t, created, name)
 			lookups++
+
 			return refused
 		},
 		GetAppFunc: func(_ context.Context, name string) (*flaps.App, error) {
@@ -239,7 +263,7 @@ func TestCriticalCommandProcess(t *testing.T) {
 			require.Equal(t, tc.App, name)
 			lookups++
 			switch tc.Mode {
-			case "lookup-refused", "saved-refused":
+			case "lookup-refused", "saved-refused", "shell-get":
 				return nil, refused
 			case "lookup-error":
 				return nil, &flaps.FlapsError{OriginalError: errors.New(tc.Error), ResponseStatusCode: tc.LookupStatus}
@@ -279,6 +303,12 @@ func TestCriticalCommandProcess(t *testing.T) {
 		failures := map[string]int{"revoke-all-fail": 2, "revoke-partial": 1}[tc.Mode]
 		require.Equal(t, failures, strings.Count(stderr, "permission denied"), stderr)
 		require.NotContains(t, stdout, "permission denied")
+	case "shell-create", "shell-wait", "shell-get":
+		require.Equal(t, 1, strings.Count(stderr, "FLY_ACCESS_TOKEN overrides your saved login."))
+		require.NotContains(t, stdout+stderr, "private-org-id")
+		require.NotContains(t, stdout+stderr, "test-token")
+		require.Equal(t, map[string]int{"shell-create": 1, "shell-wait": 1}[tc.Mode], mutations)
+		require.Equal(t, map[string]int{"shell-get": 1, "shell-wait": 1}[tc.Mode], lookups)
 	case "lookup-error":
 		require.NotContains(t, stderr, "https://docs.fly.io/security/tokens/")
 		require.Equal(t, 1, lookups)
@@ -286,7 +316,7 @@ func TestCriticalCommandProcess(t *testing.T) {
 	case "lookup-refused", "write-refused", "create-refused", "saved-refused", "wait-refused":
 		require.Contains(t, stderr, "unauthorized")
 		require.Equal(t, 1, strings.Count(stderr, "https://docs.fly.io/security/tokens/"))
-		for _, private := range []string{"private-value", "flag-fixture", "test-token", "saved-fixture", "masked-fixture"} {
+		for _, private := range []string{"private-value", "flag-fixture", "test-token", "saved-fixture", "masked-fixture", "api-fixture"} {
 			require.NotContains(t, stdout+stderr, private)
 		}
 		switch tc.Mode {

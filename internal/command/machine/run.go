@@ -399,6 +399,11 @@ func runMachineRun(ctx context.Context) (err error) {
 		}
 
 	case interact && appName == "":
+		// Generated shell app names contain the organization ID.
+		defer func() {
+			err = flapsutil.WithAuthorizationHint(ctx, err, "Using an interactive shell app.",
+				"Check that the token allows this operation on the shell app.")
+		}()
 		app, err = getOrCreateEphemeralShellApp(ctx)
 		if err != nil {
 			return err
@@ -636,11 +641,14 @@ func getOrCreateEphemeralShellApp(ctx context.Context) (*flaps.App, error) {
 			Name: shellAppName,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("create interactive shell app: %w", err)
+			return nil, flapsutil.WithAuthorizationHint(ctx, fmt.Errorf("create interactive shell app: %w", err),
+				fmt.Sprintf("Creating an interactive shell app in organization %q.", org.Slug),
+				"An app-scoped token cannot create another app.")
 		}
 
 		if err := flapsClient.WaitForApp(ctx, createdApp.Name); err != nil {
-			return nil, err
+			return nil, flapsutil.WithAuthorizationHint(ctx, err, "Created the interactive shell app, but couldn't read its status.",
+				"Check that the token allows reading the shell app.")
 		}
 		appc = createdApp
 	}

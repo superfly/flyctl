@@ -436,33 +436,6 @@ func run(ctx context.Context) (err error) {
 		}
 	}
 
-	// For "generate" step, allow command-line flags to override manifest values.
-	// This is necessary because buildManifest() is skipped when loading a manifest from file.
-	// The "generate" step specifically needs this because it's called after propose/create steps,
-	// and the deployer wrapper needs to be able to override specific values without re-proposing.
-	if launchManifest != nil && planStep == "generate" {
-		// Override org if --org flag was provided
-		if orgRequested := flag.GetOrg(ctx); orgRequested != "" {
-			launchManifest.Plan.OrgSlug = orgRequested
-		}
-
-		// Override app name if --app flag was provided
-		// This allows explicit override while preserving manifest value by default
-		if appRequested := flag.GetApp(ctx); appRequested != "" && flag.IsSpecified(ctx, "app") {
-			launchManifest.Plan.AppName = appRequested
-			if launchManifest.PlanSource == nil {
-				launchManifest.PlanSource = newDefaultPlanSource("from manifest")
-			}
-			launchManifest.PlanSource.appNameSource = "--app"
-		}
-
-		// Override region if --region flag was provided
-		if regionRequested := flag.GetRegion(ctx); regionRequested != "" && flag.IsSpecified(ctx, "region") {
-			launchManifest.Plan.RegionCode = regionRequested
-		}
-
-	}
-
 	if launchManifest != nil {
 		normalizeLoadedManifest(ctx, launchManifest)
 	}

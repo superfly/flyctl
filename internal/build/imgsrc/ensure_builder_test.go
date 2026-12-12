@@ -417,7 +417,8 @@ func testCreateBuilder(t *testing.T) {
 	allocateIPAddressShouldFail := false
 	apiClient := mock.Client{}
 
-	waitForAppShouldFail := false
+	var waitForAppErr error
+	deleted := 0
 	launchShouldFail := false
 	var launched *fly.MachineConfig
 	var volumeGuest *fly.MachineGuest
@@ -446,9 +447,12 @@ func testCreateBuilder(t *testing.T) {
 			return &flaps.AssignIPResponse{}, nil
 		},
 		WaitForAppFunc: func(ctx context.Context, name string) error {
-			if waitForAppShouldFail {
-				return errors.New("wait for app failed")
-			}
+			return waitForAppErr
+		},
+		DeleteAppFunc: func(ctx context.Context, name string) error {
+			assertOrg(ctx)
+			require.Equal(t, "builder", name)
+			deleted++
 
 			return nil
 		},
@@ -563,11 +567,19 @@ func testCreateBuilder(t *testing.T) {
 	assert.Error(t, err)
 
 	allocateIPAddressShouldFail = false
-	waitForAppShouldFail = true
+	waitForAppErr = errors.New("wait for app failed")
 	_, _, err = p.createBuilder(ctx, "ord", "builder")
-	assert.Error(t, err)
+	require.ErrorIs(t, err, waitForAppErr)
+	require.Empty(t, flyerr.GetErrorSuggestion(err))
 
-	waitForAppShouldFail = false
+	before := deleted
+	waitForAppErr = &flaps.FlapsError{OriginalError: errors.New("unauthorized"), ResponseStatusCode: http.StatusForbidden}
+	_, _, err = p.createBuilder(ctx, "ord", "builder")
+	require.ErrorIs(t, err, waitForAppErr)
+	require.Equal(t, before+1, deleted)
+	require.Contains(t, flyerr.GetErrorSuggestion(err), `"builder" (remote builder)`)
+
+	waitForAppErr = nil
 	createVolumeShouldFail = true
 	_, _, err = p.createBuilder(ctx, "ord", "builder")
 	assert.NoError(t, err)

@@ -869,6 +869,20 @@ func normalizeLoadedManifest(ctx context.Context, m *LaunchManifest) {
 		return
 	}
 
+	// Generation can override a saved plan without running buildManifest.
+	if plan.GetPlanStep(ctx) == "generate" {
+		if org := flag.GetOrg(ctx); org != "" {
+			m.Plan.OrgSlug = org
+		}
+		if app := flag.GetApp(ctx); app != "" && flag.IsSpecified(ctx, "app") {
+			m.Plan.AppName = app
+			m.PlanSource.appNameSource = "--app"
+		}
+		if region := flag.GetRegion(ctx); region != "" && flag.IsSpecified(ctx, "region") {
+			m.Plan.RegionCode = region
+		}
+	}
+
 	primaryMoved := false
 	if replacement, ok := replaceRetiredRegion(ctx, m.Plan.RegionCode); ok {
 		m.PlanSource.regionSource = fmt.Sprintf("from manifest; %s is retired", m.Plan.RegionCode)
