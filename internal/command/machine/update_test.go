@@ -136,11 +136,11 @@ func TestRunUpdateObservation(t *testing.T) {
 		wantErr string
 	}{
 		{"submission refused", "submit", 403, "polling denied"},
-		{"wait unauthorized", "wait", 401, "outcome is unconfirmed"},
-		{"promotion read forbidden", "confirm", 403, "outcome is unconfirmed"},
-		{"failed-version probe forbidden", "probe", 403, "outcome is unconfirmed"},
-		{"health retry forbidden", "health-retry", 403, "outcome is unconfirmed"},
-		{"health read forbidden", "health", 403, "outcome is unconfirmed"},
+		{"wait unauthorized", "wait", 401, "couldn't confirm version v2"},
+		{"promotion read forbidden", "confirm", 403, "couldn't confirm version v2"},
+		{"failed-version probe forbidden", "probe", 403, "couldn't confirm version v2"},
+		{"health retry forbidden", "health-retry", 403, "couldn't confirm version v2"},
+		{"health read forbidden", "health", 403, "couldn't confirm version v2"},
 		{"health of replacement", "replace", 0, "expected version v2"},
 		{"canceled wait", "cancel", 0, "context canceled"},
 		{"matching healthy version", "", 0, ""},
@@ -233,10 +233,9 @@ func TestRunUpdateObservation(t *testing.T) {
 					require.Zero(t, waits.Load())
 					require.NotContains(t, err.Error(), "was submitted")
 				} else {
-					require.Contains(t, err.Error(), "was submitted")
-					require.Contains(t, err.Error(), "v2")
-					require.Contains(t, err.Error(), "fly machine status abc123 --app selected-app")
-					require.Contains(t, err.Error(), "credential")
+					require.EqualError(t, err, "Machine abc123 update was submitted, but fly couldn't confirm version v2 because access was denied.")
+					require.Equal(t, "Check your credentials, then run 'fly machine status abc123 --app selected-app --json'.", flyerr.GetErrorSuggestion(err))
+					require.EqualError(t, apiErr, "polling denied")
 					wantWaits := 1
 					if tc.refuse == "probe" {
 						wantWaits = 2

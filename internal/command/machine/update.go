@@ -93,6 +93,17 @@ health checks to pass (skip this with ` + "`--skip-health-checks`" + `).
 	return cmd
 }
 
+type updateStatusDenied struct {
+	machineID string
+	submitted *mach.SubmittedUpdateError
+}
+
+func (e updateStatusDenied) Error() string {
+	return fmt.Sprintf("Machine %s update was submitted, but fly couldn't confirm version %s because access was denied.", e.machineID, e.submitted.Version)
+}
+
+func (e updateStatusDenied) Unwrap() error { return e.submitted }
+
 func runUpdate(ctx context.Context) (err error) {
 	var (
 		io               = iostreams.FromContext(ctx)
@@ -188,7 +199,8 @@ func runUpdate(ctx context.Context) (err error) {
 	if err := mach.Update(ctx, appName, machine, input); err != nil {
 		var submitted *mach.SubmittedUpdateError
 		if errors.As(err, &submitted) && flapsutil.IsAuthorizationError(err) {
-			return fmt.Errorf("update to machine %s (version %s) was submitted, but its outcome is unconfirmed: %w\nSelect a credential with read access to %s, then check the version with 'fly machine status %s --app %s --json'", machine.ID, submitted.Version, err, appName, machine.ID, appName)
+			return flyerr.WithSuggestion(updateStatusDenied{machine.ID, submitted},
+				fmt.Sprintf("Check your credentials, then run 'fly machine status %s --app %s --json'.", machine.ID, appName))
 		}
 		var timeoutErr mach.WaitTimeoutErr
 		if errors.As(err, &timeoutErr) {
