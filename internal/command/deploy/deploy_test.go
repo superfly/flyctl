@@ -6,6 +6,7 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"net"
 	"net/http"
@@ -14,10 +15,12 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/Khan/genqlient/graphql"
 	control "github.com/moby/buildkit/api/services/control"
+	gatewaypb "github.com/moby/buildkit/frontend/gateway/pb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go"
@@ -232,63 +235,118 @@ func TestTriggeredDeployImageFallback(t *testing.T) {
 	}
 }
 
-// Automatic Depot selection advertises the Docker fallback to the build API;
-// explicit Depot selection remains a single-strategy build.
+// Hold both acquisition RPCs until flyctl exhausts its real provisioning budgets
+// on the synthetic clock. An empty protobuf acknowledges health and finish calls.
+type stalledDepotTransport struct{}
+
+func (stalledDepotTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body != nil {
+		defer req.Body.Close()
+	}
+	switch filepath.Base(req.URL.Path) {
+	case "settings":
+		return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header), Body: http.NoBody}, nil
+	case "GetBuildKitConnection":
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	case "ReportBuildHealth", "FinishBuild":
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/proto"}}, Body: http.NoBody}, nil
+	default:
+		return nil, errors.New("unexpected Depot request: " + req.URL.Path)
+	}
+}
+
 func TestDeployWithConfig_DepotFallbackSelection(t *testing.T) {
+	wireguardErr := errors.New("builder connection failed")
+	runErr := fmt.Errorf("RUN echo Could not find App: %w", &gatewaypb.ExitError{ExitCode: 1})
 	for _, tc := range []struct {
 		name           string
 		depotFlag      string
-		wantStrategies []string
+		firstDockerErr error
+		wantStrategies [][]string
 	}{
-		{name: "automatic Depot includes Docker fallback", depotFlag: "auto", wantStrategies: []string{"depot.dev", "Dockerfile"}},
-		{name: "explicit Depot stays strict", depotFlag: "true", wantStrategies: []string{"depot.dev"}},
+		{name: "automatic Depot includes Docker fallback", depotFlag: "auto", firstDockerErr: errors.New("Could not find App"), wantStrategies: [][]string{{"depot.dev", "Dockerfile"}, {"Dockerfile"}}},
+		{name: "Docker transport retry preserves both errors", depotFlag: "auto", firstDockerErr: wireguardErr, wantStrategies: [][]string{{"depot.dev", "Dockerfile"}, {"Dockerfile"}}},
+		{name: "customer build failure mentioning missing app", depotFlag: "auto", firstDockerErr: runErr, wantStrategies: [][]string{{"depot.dev", "Dockerfile"}}},
+		{name: "explicit Depot stays strict", depotFlag: "true", wantStrategies: [][]string{{"depot.dev"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			makeTerminalLoggerQuiet(t)
+			synctest.Test(t, func(t *testing.T) {
+				makeTerminalLoggerQuiet(t)
+				previous := http.DefaultTransport
+				http.DefaultTransport = stalledDepotTransport{}
+				t.Cleanup(func() { http.DefaultTransport = previous })
+				t.Setenv("DEPOT_API_URL", "http://depot.test.invalid")
 
-			dir := t.TempDir()
-			fsys, _ := fs.Sub(testdata, "testdata/basic")
-			require.NoError(t, copyFS(fsys, dir))
-			appConfig, err := appconfig.LoadConfig(filepath.Join(dir, "fly.toml"))
-			require.NoError(t, err)
+				dir := t.TempDir()
+				fsys, _ := fs.Sub(testdata, "testdata/basic")
+				require.NoError(t, copyFS(fsys, dir))
+				appConfig, err := appconfig.LoadConfig(filepath.Join(dir, "fly.toml"))
+				require.NoError(t, err)
 
-			cmd := New()
-			require.NoError(t, cmd.ParseFlags([]string{"--depot=" + tc.depotFlag, "--builder-pool=false"}))
+				cmd := New()
+				require.NoError(t, cmd.ParseFlags([]string{"--depot=" + tc.depotFlag, "--builder-pool=false", "--remote-only", "--wg=true"}))
 
-			var buf bytes.Buffer
-			ctx := iostreams.NewContext(t.Context(), &iostreams.IOStreams{Out: &buf, ErrOut: &buf})
-			ctx = config.NewContext(ctx, &config.Config{Tokens: tokens.Parse("test-token")})
-			ctx = launchdarkly.NewContextWithClient(ctx, &launchdarkly.Client{})
-			ctx = flagctx.NewContext(ctx, cmd.Flags())
-			ctx = appconfig.WithName(ctx, "test-basic")
-			ctx = state.WithWorkingDirectory(ctx, dir)
+				var buf bytes.Buffer
+				ctx := iostreams.NewContext(t.Context(), &iostreams.IOStreams{Out: &buf, ErrOut: &buf})
+				ctx = config.NewContext(ctx, &config.Config{Tokens: tokens.Parse("test-token")})
+				ctx = launchdarkly.NewContextWithClient(ctx, &launchdarkly.Client{})
+				ctx = flagctx.NewContext(ctx, cmd.Flags())
+				ctx = appconfig.WithName(ctx, "test-basic")
+				ctx = state.WithWorkingDirectory(ctx, dir)
 
-			server := inmem.NewServer()
-			server.CreateApp(&fly.App{Name: "test-basic", Organization: fly.Organization{Slug: "my-org"}})
-			ctx = flyutil.NewContextWithClient(ctx, server.Client())
-			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{GetAppFunc: func(context.Context, string) (*flaps.App, error) {
-				return &flaps.App{Name: "test-basic", Organization: flaps.AppOrganizationInfo{Slug: "my-org", InternalNumericID: 7}}, nil
-			}})
-			checkOrg := authtest.Organization(t, 7)
-			builds := 0
-			var strategies []string
-			ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
-				CreateBuildFunc: func(ctx context.Context, in uiex.CreateBuildRequest) (*uiex.BuildResponse, error) {
-					checkOrg(ctx)
-					builds++
-					strategies = in.StrategiesAvailable
-					return &uiex.BuildResponse{}, nil
-				},
-				EnsureDepotBuilderFunc: func(context.Context, uiex.EnsureDepotBuilderRequest) (*uiex.EnsureDepotBuilderResponse, error) {
-					return nil, errors.New("build failed")
-				},
+				server := inmem.NewServer()
+				server.CreateApp(&fly.App{Name: "test-basic", Organization: fly.Organization{Slug: "my-org"}})
+				ctx = flyutil.NewContextWithClient(ctx, server.Client())
+				var dockerAttempts int
+				ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{GetAppFunc: func(context.Context, string) (*flaps.App, error) {
+					return &flaps.App{Name: "test-basic", Organization: flaps.AppOrganizationInfo{Slug: "my-org", InternalNumericID: 7}}, nil
+				}, ListAppsFunc: func(context.Context, flaps.ListAppsRequest) ([]flaps.App, error) {
+					dockerAttempts++
+					if dockerAttempts == 1 {
+						return nil, tc.firstDockerErr
+					}
+					return []flaps.App{{Name: "shared-builder"}}, nil
+				}, GetVolumesFunc: func(context.Context, string) ([]fly.Volume, error) { return []fly.Volume{{ID: "vol"}}, nil },
+					ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
+						return []*fly.Machine{{State: "started"}}, nil
+					},
+					DeleteAppFunc: func(context.Context, string) error { t.Fatal("Docker fallback deleted the shared builder"); return nil },
+				})
+				checkOrg := authtest.Organization(t, 7)
+				depotAttempts := 0
+				var strategies [][]string
+				ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
+					CreateBuildFunc: func(ctx context.Context, in uiex.CreateBuildRequest) (*uiex.BuildResponse, error) {
+						checkOrg(ctx)
+						strategies = append(strategies, in.StrategiesAvailable)
+						return &uiex.BuildResponse{}, nil
+					},
+					EnsureDepotBuilderFunc: func(context.Context, uiex.EnsureDepotBuilderRequest) (*uiex.EnsureDepotBuilderResponse, error) {
+						depotAttempts++
+						require.LessOrEqual(t, depotAttempts, 2)
+						return &uiex.EnsureDepotBuilderResponse{BuildId: new("test-build"), BuildToken: new("test-token")}, nil
+					},
+				})
+
+				err = DeployWithConfig(ctx, appConfig, 0, false)
+
+				if tc.firstDockerErr == runErr {
+					require.ErrorIs(t, err, runErr)
+					assert.Equal(t, 1, dockerAttempts)
+				} else if tc.depotFlag == "auto" {
+					require.ErrorContains(t, err, "shared Docker builder shared-builder: builder does not support HTTPS")
+					if tc.firstDockerErr == wireguardErr {
+						require.ErrorIs(t, err, wireguardErr)
+					}
+					assert.Equal(t, 2, dockerAttempts)
+				} else {
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+					assert.Zero(t, dockerAttempts)
+				}
+				assert.Equal(t, 2, depotAttempts)
+				assert.Equal(t, tc.wantStrategies, strategies)
 			})
-
-			err = DeployWithConfig(ctx, appConfig, 0, false)
-
-			require.ErrorContains(t, err, "build failed")
-			assert.Equal(t, 1, builds)
-			assert.Equal(t, tc.wantStrategies, strategies)
 		})
 	}
 }

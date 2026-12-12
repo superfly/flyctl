@@ -299,6 +299,10 @@ func TestDepotBuildFallbackEligibility(t *testing.T) {
 		want   bool
 	}{
 		{name: "both workers reach TLS EOF limit", stages: [2]string{"tls_handshake", "tls_handshake"}, errs: [2]error{handshakeEOF, handshakeEOF}, want: true},
+		{name: "pending workers reach acquisition deadline", stages: [2]string{"acquire", "acquire"}, errs: [2]error{errDepotWorkerDeadline, errDepotWorkerDeadline}, want: true},
+		{name: "setup then acquisition deadline", stages: [2]string{"ensure_builder", "acquire"}, errs: [2]error{io.ErrUnexpectedEOF, errDepotWorkerDeadline}, want: true},
+		{name: "build interrupted before acquisition deadline", stages: [2]string{"ready", "acquire"}, errs: [2]error{connectionTimeout, errDepotWorkerDeadline}},
+		{name: "unrelated deadline after acquisition timeout", stages: [2]string{"acquire", "ensure_builder"}, errs: [2]error{errDepotWorkerDeadline, context.DeadlineExceeded}},
 		{name: "first worker has unknown authority", stages: [2]string{"tls_handshake", "tls_handshake"}, errs: [2]error{unknownAuthority, handshakeEOF}},
 		{name: "first worker has connection timeout", stages: [2]string{"tcp_connect", "tls_handshake"}, errs: [2]error{connectionTimeout, handshakeEOF}},
 		{name: "second worker has another error", stages: [2]string{"tls_handshake", "tcp_connect"}, errs: [2]error{handshakeEOF, connectionTimeout}},
@@ -315,7 +319,7 @@ func TestDepotBuildFallbackEligibility(t *testing.T) {
 				return nil, true, err
 			})
 			require.Equal(t, 2, attempts)
-			require.Equal(t, tc.want, isDepotTLSHandshakeEOFFallback(err))
+			require.Equal(t, tc.want, isDepotFallbackError(err))
 		})
 	}
 }
