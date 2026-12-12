@@ -619,7 +619,7 @@ func runServer(ctx context.Context) error {
 }
 
 func localServerMigrationWarning(policy serverPolicy) string {
-	warning := "Warning: fly mcp server is deprecated and will be removed; run `fly setup agent` to configure supported clients, then remove or disable this local entry after confirming the hosted Fly MCP server works"
+	warning := "Warning: fly mcp server is deprecated and will be removed; run `fly mcp migrate` to configure supported clients, then remove or disable this local entry after confirming the hosted Fly MCP server works"
 	if policy == serverPolicyLegacy {
 		warning += ". The legacy default exposes mutating tools; use --read-only or --allow-write explicitly"
 	}
