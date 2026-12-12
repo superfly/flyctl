@@ -11,16 +11,20 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/spf13/pflag"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/internal/appconfig"
+	"github.com/superfly/flyctl/internal/buildinfo"
+	"github.com/superfly/flyctl/internal/cache"
 	"github.com/superfly/flyctl/internal/cmdutil/preparers"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
@@ -29,10 +33,184 @@ import (
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/logger"
 	"github.com/superfly/flyctl/internal/task"
+	"github.com/superfly/flyctl/internal/update"
 	"github.com/superfly/flyctl/iostreams"
 	"github.com/superfly/macaroon"
 	"github.com/superfly/macaroon/flyio"
 )
+
+func TestReleaseForAutomaticUpgradeRefreshesCachedRelease(t *testing.T) {
+	c := cache.New()
+	c.SetLatestRelease(c.Channel(), &update.Release{Version: "v1.2.3"})
+	want := &update.Release{Version: "v1.2.4", DownloadURL: "https://github.com/superfly/flyctl/releases/download/v1.2.4/flyctl.tar.gz"}
+
+	got, err := releaseForAutomaticUpgrade(t.Context(), c, false, func(_ context.Context, channel string) (*update.Release, error) {
+		require.Equal(t, c.Channel(), channel)
+
+		return want, nil
+	})
+	require.NoError(t, err)
+	assert.Same(t, want, got)
+}
+
+func TestReleaseForAutomaticUpgradeAllowsUnavailableRefresh(t *testing.T) {
+	c := cache.New()
+	got, err := releaseForAutomaticUpgrade(t.Context(), c, false, func(context.Context, string) (*update.Release, error) {
+		return nil, errors.New("network unavailable")
+	})
+	require.NoError(t, err)
+	assert.Nil(t, got)
+}
+
+func TestReleaseForAutomaticUpgradeBoundsRefresh(t *testing.T) {
+	c := cache.New()
+	got, err := releaseForAutomaticUpgrade(t.Context(), c, false, func(ctx context.Context, _ string) (*update.Release, error) {
+		deadline, ok := ctx.Deadline()
+		require.True(t, ok)
+		assert.WithinDuration(t, time.Now().Add(automaticUpgradeLookupTimeout), deadline, time.Second)
+
+		return nil, errors.New("network unavailable")
+	})
+	require.NoError(t, err)
+	assert.Nil(t, got)
+}
+
+func TestReleaseForAutomaticUpgradePreservesCancellation(t *testing.T) {
+	c := cache.New()
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	got, err := releaseForAutomaticUpgrade(ctx, c, false, func(ctx context.Context, _ string) (*update.Release, error) {
+		return nil, ctx.Err()
+	})
+	assert.Nil(t, got)
+	assert.ErrorIs(t, err, context.Canceled)
+}
+
+func TestReleaseForAutomaticUpgradeRequiresRefreshForInvalidRelease(t *testing.T) {
+	c := cache.New()
+	got, err := releaseForAutomaticUpgrade(t.Context(), c, true, func(context.Context, string) (*update.Release, error) {
+		return nil, errors.New("network unavailable")
+	})
+	assert.Nil(t, got)
+	assert.ErrorContains(t, err, "network unavailable")
+}
+
+func TestReleaseForAutomaticUpgradeRejectsMissingRequiredRelease(t *testing.T) {
+	c := cache.New()
+	got, err := releaseForAutomaticUpgrade(t.Context(), c, true, func(context.Context, string) (*update.Release, error) {
+		return nil, nil
+	})
+	assert.Nil(t, got)
+	assert.ErrorContains(t, err, "returned no release")
+}
+
+type upgradeTransport func(*http.Request) (*http.Response, error)
+
+func (f upgradeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	return f(req)
+}
+
+func TestPromptAndAutoUpdateRefresh(t *testing.T) {
+	for _, key := range []string{"CI", "GITHUB_ACTIONS", "CONTINUOUS_INTEGRATION", "BUILD_NUMBER", "RUN_ID"} {
+		t.Setenv(key, "")
+		require.NoError(t, os.Unsetenv(key))
+	}
+	t.Setenv("FLY_UPDATE_CHECK", "1")
+	binary, err := update.GetCurrentBinaryPath()
+	require.NoError(t, err)
+	t.Setenv("FLYCTL_INSTALL", filepath.Dir(binary))
+
+	platform := map[string]string{"darwin": "macOS", "linux": "Linux", "windows": "Windows"}[runtime.GOOS]
+	arch := map[string]string{"amd64": "x86_64", "arm64": "arm64"}[runtime.GOARCH]
+	ext := ".tar.gz"
+	if runtime.GOOS == "windows" {
+		ext = ".zip"
+	}
+	original := http.DefaultTransport
+	t.Cleanup(func() { http.DefaultTransport = original })
+
+	current := buildinfo.Version()
+	next := current
+	next.Patch++
+	for _, tc := range []struct {
+		name, fresh               string
+		yanked, silent, interrupt bool
+		skipDownload              bool
+	}{
+		{name: "stale", fresh: "9999.1.1"},
+		{name: "JSON", fresh: "9999.1.1", silent: true},
+		{name: "yanked", fresh: next.String(), yanked: true},
+		{name: "interrupted", fresh: "9999.1.1", interrupt: true},
+		{name: "older", fresh: "0.0.0", skipDownload: true},
+		{name: "same", fresh: current.String(), skipDownload: true},
+		{name: "one patch behind", fresh: next.String(), skipDownload: true},
+		{name: "yanked without replacement", fresh: current.String(), yanked: true, skipDownload: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			asset := "flyctl_" + tc.fresh + "_" + platform + "_" + arch + ext
+			release := fmt.Sprintf(`{"version":"v%[1]s","download_url":"https://github.com/superfly/flyctl/releases/download/v%[1]s/%[2]s"}`, tc.fresh, asset)
+			c := cache.New()
+			c.SetLatestRelease(c.Channel(), &update.Release{Version: "v9999.1.1"})
+			if tc.yanked {
+				c.SetCurrentVersionInvalid(errors.New("yanked"))
+			}
+			ios, _, out, stderr := iostreams.Test()
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ctx = NewContext(ctx, New("deploy", "", "", nil))
+			ctx = config.NewContext(ctx, &config.Config{AutoUpdate: true, JSONOutput: tc.silent})
+			ctx = logger.NewContext(ctx, logger.New(ios.ErrOut, logger.Info, false))
+			ctx = cache.NewContext(iostreams.NewContext(ctx, ios), c)
+			var hosts []string
+			http.DefaultTransport = upgradeTransport(func(req *http.Request) (*http.Response, error) {
+				hosts = append(hosts, req.URL.Host)
+				if req.URL.Host == "api.fly.io" {
+					return &http.Response{Request: req, StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(release))}, nil
+				}
+				if tc.interrupt {
+					cancel()
+				}
+
+				return &http.Response{Request: req, StatusCode: http.StatusForbidden, Status: "403 Forbidden", Body: http.NoBody}, nil
+			})
+
+			got, err := promptAndAutoUpdate(ctx)
+			assert.Empty(t, out.String())
+			if tc.skipDownload {
+				require.Equal(t, []string{"api.fly.io"}, hosts)
+				if tc.yanked {
+					assert.ErrorContains(t, err, "no newer release")
+					assert.Nil(t, got)
+				} else {
+					require.NoError(t, err)
+					assert.Same(t, ctx, got)
+					assert.Equal(t, "v"+tc.fresh, c.LatestRelease().Version)
+					assert.Empty(t, stderr.String())
+				}
+
+				return
+			}
+			require.Equal(t, []string{"api.fly.io", "api.github.com"}, hosts)
+			switch {
+			case tc.yanked:
+				assert.ErrorContains(t, err, "403 Forbidden")
+				assert.Nil(t, got)
+			case tc.interrupt:
+				assert.ErrorIs(t, err, context.Canceled)
+				assert.Nil(t, got)
+			default:
+				require.NoError(t, err)
+				assert.Same(t, ctx, got)
+				if tc.silent {
+					assert.Empty(t, stderr.String())
+				} else {
+					assert.Contains(t, stderr.String(), "continuing without updating")
+				}
+			}
+		})
+	}
+}
 
 func TestRequireAppNameNoFlag(t *testing.T) {
 	t.Setenv("FLY_APP", "env-app")
