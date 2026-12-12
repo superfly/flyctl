@@ -12,6 +12,7 @@ import (
 	"net/netip"
 	"strconv"
 	"sync"
+	"time"
 
 	"github.com/miekg/dns"
 	fly "github.com/superfly/fly-go"
@@ -30,7 +31,7 @@ var tokenGatewayUDPPort = 51820
 type Tunnel struct {
 	// mu guards everything below it. Token-mode tunnels replace their
 	// device, netstack and addresses when an anycast reconnect lands on a
-	// different gateway; legacy tunnels never change after construction.
+	// different gateway; legacy tunnels keep their original device and addresses.
 	mu     sync.RWMutex
 	dev    *device.Device
 	tun    tun.Device
@@ -49,6 +50,10 @@ type Tunnel struct {
 	// die with it: closing the device doesn't reset their endpoints, so
 	// without this they'd hang instead of failing.
 	conns map[*tunnelConn]struct{}
+
+	// A timed-out probe of a previously working tunnel can prompt a
+	// handshake on the next probe.
+	lastProbeSuccess, lastProbeTimeout, lastProbeHandshake time.Time
 
 	// token mode
 	ephemeral bool
@@ -590,6 +595,72 @@ func (t *Tunnel) ListenPing() (*netstack.PingConn, error) {
 	return conn, nil
 }
 
+// Probe checks the agent's API route. WaitForTunnel already retries once.
+// Wait for that next probe before sending anything, so a client that gave
+// up after the first timeout doesn't start a recovery on its own.
+func (t *Tunnel) Probe(parent context.Context) ([]net.IP, error) {
+	ctx, cancel := context.WithTimeoutCause(parent, 5*time.Second, fmt.Errorf("probing WireGuard tunnel: %w", context.DeadlineExceeded))
+	defer cancel()
+
+	if t.ephemeral {
+		return t.LookupAAAA(ctx, "_api.internal")
+	}
+
+	started := time.Now()
+	retried := t.retryProbeHandshake(ctx)
+	results, err := t.LookupAAAA(ctx, "_api.internal")
+	// The socket deadline can fire before the parent's timer runs.
+	deadline, bounded := parent.Deadline()
+	callerActive := parent.Err() == nil && (!bounded || time.Now().Before(deadline))
+
+	t.mu.Lock()
+	switch {
+	case err == nil:
+		t.lastProbeSuccess = time.Now()
+	case callerActive && isTimeout(err) && started.After(t.lastProbeSuccess):
+		// A concurrent successful probe supersedes this timeout.
+		t.lastProbeTimeout = time.Now()
+	}
+	t.mu.Unlock()
+
+	if retried {
+		log.Printf("WireGuard probe after expiring session keys: success=%t", err == nil)
+	}
+
+	return results, err
+}
+
+// A gateway can forget a session before our keys expire. Only force a
+// handshake when there are no open client streams. The resolver alone
+// could be unreachable while other connections are still working.
+func (t *Tunnel) retryProbeHandshake(ctx context.Context) bool {
+	const gap = 30 * time.Second
+
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	if t.dev == nil || len(t.conns) != 0 || ctx.Err() != nil {
+		return false
+	}
+	if t.lastProbeSuccess.IsZero() || !t.lastProbeTimeout.After(t.lastProbeSuccess) {
+		return false
+	}
+	if time.Since(t.lastProbeTimeout) >= gap || time.Since(t.lastProbeHandshake) < gap {
+		return false
+	}
+
+	peer := t.dev.LookupPeer(device.NoisePublicKey(t.Config.RemotePublicKey))
+	if peer == nil {
+		return false
+	}
+	t.lastProbeHandshake = time.Now()
+	// The next outgoing packet (normally this probe) triggers WireGuard's
+	// own handshake and retry timers. No socket I/O under the tunnel lock.
+	peer.ExpireCurrentKeypairs()
+
+	return true
+}
+
 func (t *Tunnel) LookupAAAA(ctx context.Context, name string) ([]net.IP, error) {
 	var m dns.Msg
 	_ = m.SetQuestion(dns.Fqdn(name), dns.TypeAAAA)
@@ -626,12 +697,16 @@ func (t *Tunnel) queryDNS(ctx context.Context, msg *dns.Msg) (*dns.Msg, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer c.Close()
 
-	conn := &dns.Conn{Conn: c}
-	defer conn.Close()
-
-	r, _, err := client.ExchangeWithConn(msg, conn)
+	// ExchangeWithConnContext applies the deadline but doesn't interrupt
+	// a blocked read on early cancellation. This connection is per query.
+	stop := context.AfterFunc(ctx, func() { _ = c.Close() })
+	r, _, err := client.ExchangeWithConnContext(ctx, msg, &dns.Conn{Conn: c})
+	if stop() {
+		_ = c.Close()
+	} else if err != nil {
+		return nil, ctx.Err()
+	}
 
 	return r, err
 }
