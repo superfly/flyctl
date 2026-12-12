@@ -155,16 +155,20 @@ func determineImage(ctx context.Context, app *flaps.App, appConfig *appconfig.Co
 		img, err = resolver.ResolveReference(ctx, io, opts)
 		if err != nil {
 			tracing.RecordError(ctx, span, err, "failed to resolve reference for prebuilt docker image")
-			if trigger := os.Getenv("DEPLOY_TRIGGER"); trigger == "" {
+			if os.Getenv("DEPLOY_TRIGGER") == "" {
 				return
-			} else {
-				img = &imgsrc.DeploymentImage{
-					ID:  imageRef,
-					Tag: imageRef,
-				}
-				terminal.Debugf("Failed to resolve reference for prebuilt docker image, using imageRef %s: %v\n", img.String(), err)
-				err = nil
 			}
+
+			// Local Docker can fail before the remote resolver checks the fallback reference.
+			if refErr := imgsrc.ValidateRemoteImageReference(imageRef); refErr != nil {
+				return nil, false, refErr
+			}
+			img = &imgsrc.DeploymentImage{
+				ID:  imageRef,
+				Tag: imageRef,
+			}
+			terminal.Debugf("Failed to resolve reference for prebuilt docker image, using imageRef %s: %v\n", img.String(), err)
+			err = nil
 		}
 
 		span.AddEvent("using pre-built docker image")
