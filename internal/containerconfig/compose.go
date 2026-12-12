@@ -2,7 +2,9 @@ package containerconfig
 
 import (
 	"encoding/base64"
+	"errors"
 	"fmt"
+	"io/fs"
 	"maps"
 	"path/filepath"
 	"strconv"
@@ -10,6 +12,7 @@ import (
 
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/projectfile"
+	"github.com/superfly/flyctl/terminal"
 	"gopkg.in/yaml.v3"
 )
 
@@ -374,26 +377,33 @@ func composeToMachineConfig(mConfig *fly.MachineConfig, compose *ComposeFile, ro
 		// Handle volume mounts
 		for _, vol := range service.Volumes {
 			hostPath, containerPath, _ := parseVolume(vol)
-			if _, named := compose.Volumes[hostPath]; named {
+			if hostPath == "" {
 				continue
 			}
-			if filepath.VolumeName(vol) != "" {
-				return fmt.Errorf("project volume %q must use a relative path", vol)
-			}
-			if hostPath != "" {
-				content, err := projectfile.Read(root, base, hostPath)
-				if err != nil {
-					return fmt.Errorf("failed to read volume file %q: %w", hostPath, err)
-				}
+			// Absolute mounts (e.g. the Docker socket) are never Machine files.
+			// Skip them without inspecting anything outside the project.
+			if strings.HasPrefix(hostPath, "/") || strings.HasPrefix(hostPath, `\`) || filepath.VolumeName(vol) != "" {
+				terminal.Warnf("Skipping absolute Compose mount %q", vol)
 
-				// Add file to container
-				encodedContent := base64.StdEncoding.EncodeToString(content)
-
-				files = append(files, &fly.File{
-					GuestPath: containerPath,
-					RawValue:  &encodedContent,
-				})
+				continue
 			}
+			// A bare volume name is not a bind mount, even if a file has that name.
+			if !strings.ContainsAny(hostPath, `/\`) && hostPath != "." && hostPath != ".." {
+				continue
+			}
+			content, err := projectfile.Read(root, base, hostPath)
+			if errors.Is(err, projectfile.ErrDirectory) || errors.Is(err, fs.ErrNotExist) {
+				terminal.Warnf("Skipping Compose mount %q: %v", vol, err)
+
+				continue
+			}
+			if err != nil {
+				return fmt.Errorf("failed to read volume file %q: %w", hostPath, err)
+			}
+			files = append(files, &fly.File{
+				GuestPath: containerPath,
+				RawValue:  new(base64.StdEncoding.EncodeToString(content)),
+			})
 		}
 
 		container.Files = files

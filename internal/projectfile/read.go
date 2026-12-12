@@ -2,6 +2,7 @@
 package projectfile
 
 import (
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -14,6 +15,9 @@ import (
 
 // The entire Machines API request is limited to 1 MiB.
 const maxSize = 1 << 20
+
+// ErrDirectory lets Compose ignore directory mounts without a second, unrooted stat.
+var ErrDirectory = errors.New("expected a regular file, got a directory")
 
 // Read resolves name relative to the config that names it. Both base (the
 // config's directory) and name must be relative to the trusted project root.
@@ -44,6 +48,9 @@ func Read(rootDir, base, name string) ([]byte, error) {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return nil, fmt.Errorf("project file %q uses symbolic link %q", path, prefix)
 		}
+	}
+	if info.IsDir() {
+		return nil, fmt.Errorf("project file %q: %w", path, ErrDirectory)
 	}
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("project file %q must be a regular file", path)
