@@ -3,6 +3,7 @@ package machine
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -64,6 +65,36 @@ func TestUpdateUsesCallerDeadline(t *testing.T) {
 					t.Fatalf("elapsed=%s err=%v", time.Since(start), err)
 				}
 			})
+		})
+	}
+}
+
+func TestUpdateAfterMachineLookupMiss(t *testing.T) {
+	for _, tc := range []struct {
+		name, id, version, state, want string
+	}{
+		{"failed", "m", "v2", "failed", "entered"},
+		{"superseded", "m", "v3", "started", "superseded"},
+		{"deleted", "m", "v2", "destroyed", "machine not found"},
+		{"wrong Machine", "other", "v2", "started", "machine not found"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reads := 0
+			client := &mock.FlapsClient{
+				WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error { return nil },
+				GetFunc: func(context.Context, string, string) (*fly.Machine, error) {
+					reads++
+					if reads == 1 {
+						return nil, &flaps.FlapsError{ResponseStatusCode: 404, OriginalError: errors.New("machine not found")}
+					}
+					return &fly.Machine{ID: tc.id, Version: tc.version, State: tc.state}, nil
+				},
+			}
+			ctx := flapsutil.NewContextWithClient(t.Context(), client)
+			_, err := waitForUpdate(ctx, "app", &fly.Machine{ID: "m", Version: "v1"}, &fly.Machine{ID: "m", Version: "v2"}, time.Second)
+			if reads != 2 || err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("reads=%d err=%v, want %q", reads, err, tc.want)
+			}
 		})
 	}
 }

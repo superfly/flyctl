@@ -147,6 +147,10 @@ func TestRunUpdateObservation(t *testing.T) {
 		{"health of replacement", "replace", 0, "expected version v2"},
 		{"canceled wait", "cancel", 0, "context canceled"},
 		{"matching healthy version", "", 0, ""},
+		{"transient Machine miss during wait", "miss-wait", 0, ""},
+		{"transient Machine miss during confirmation", "miss-read", 0, ""},
+		{"persistent Machine miss", "gone", 0, "machine not found"},
+		{"version not found", "version", 0, "version not found"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
@@ -203,6 +207,18 @@ func TestRunUpdateObservation(t *testing.T) {
 					http.NotFound(w, r)
 					return
 				}
+				if stage == "wait" && tc.refuse == "version" {
+					w.WriteHeader(http.StatusNotFound)
+					fmt.Fprint(w, `{"error":"version not found"}`)
+					return
+				}
+				if (tc.refuse == "miss-wait" && stage == "wait" && waits.Load() == 1) ||
+					(tc.refuse == "miss-read" && stage == "confirm") ||
+					(tc.refuse == "gone" && (stage == "confirm" || stage == "health")) {
+					w.WriteHeader(http.StatusNotFound)
+					fmt.Fprint(w, `{"error":"machine not found"}`)
+					return
+				}
 				if tc.status != 0 && stage == tc.refuse {
 					w.WriteHeader(tc.status)
 					fmt.Fprint(w, `{"error":"polling denied"}`)
@@ -221,6 +237,16 @@ func TestRunUpdateObservation(t *testing.T) {
 			err = runUpdate(flapsutil.NewContextWithClient(ctx, client))
 			require.EqualValues(t, 1, updates.Load())
 			require.EqualValues(t, 1, releases.Load())
+			switch tc.refuse {
+			case "miss-wait", "miss-read":
+				require.EqualValues(t, 2, waits.Load())
+				require.EqualValues(t, 3, reads.Load())
+			case "gone":
+				require.EqualValues(t, 2, waits.Load())
+				require.EqualValues(t, 2, reads.Load())
+			case "version":
+				require.EqualValues(t, 1, waits.Load())
+			}
 			if tc.wantErr == "" {
 				require.NoError(t, err)
 				require.Contains(t, out.String(), "updated successfully!")

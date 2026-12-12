@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -156,11 +157,24 @@ func waitForUpdate(ctx context.Context, appName string, previous, target *fly.Ma
 		return nil, fmt.Errorf("cannot confirm update of machine %s: update response omitted version", target.ID)
 	}
 	client := flapsutil.ClientFromContext(ctx)
+	var lookupMiss error
 	for {
 		_, waitErr := waitForStartOrStop(ctx, appName, target, "settled", timeout, "", version)
 		current, err := VerifyUpdateApplied(ctx, client, appName, previous, target, waitErr)
 		if err != nil {
+			// A Flaps replica can miss the Machine on either read after accepting
+			// an update. Recheck the same pinned version once under the original
+			// deadline. A missing version or a failed update is still terminal.
+			var apiErr *flaps.FlapsError
+			if lookupMiss == nil && ctx.Err() == nil && errors.As(err, &apiErr) &&
+				apiErr.ResponseStatusCode == http.StatusNotFound && apiErr.Error() == "machine not found" {
+				lookupMiss = err
+				continue
+			}
 			return nil, fmt.Errorf("error while waiting for machine to update: %w", err)
+		}
+		if lookupMiss != nil && (current.ID != target.ID || !current.IsActive() || current.State == fly.MachineStateArchived) {
+			return nil, fmt.Errorf("error while waiting for machine to update: %w", lookupMiss)
 		}
 		switch current.State {
 		case "started", "stopped", "suspended", "destroying", "destroyed", "archived":
