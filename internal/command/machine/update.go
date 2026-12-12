@@ -14,6 +14,7 @@ import (
 	"github.com/superfly/flyctl/internal/appsecrets"
 	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyerr"
 	mach "github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/tracing"
@@ -90,6 +91,25 @@ health checks to pass (skip this with ` + "`--skip-health-checks`" + `).
 	_ = cmd.Flags().MarkDeprecated("detach", "it is ignored by fly machine update; use --skip-health-checks to skip waiting for health checks")
 
 	return cmd
+}
+
+type updateStatusDenied struct {
+	appName   string
+	machineID string
+	submitted *mach.SubmittedUpdateError
+}
+
+func (e updateStatusDenied) Error() string {
+	if e.submitted.VersionConfirmed {
+		return fmt.Sprintf("Machine %s was updated to version %s, but access to its health checks was denied.", e.machineID, e.submitted.Version)
+	}
+	return fmt.Sprintf("Machine %s update was submitted, but fly couldn't confirm version %s because access was denied.", e.machineID, e.submitted.Version)
+}
+
+func (e updateStatusDenied) Unwrap() error { return e.submitted }
+
+func (e updateStatusDenied) Description() string {
+	return fmt.Sprintf("Check your credentials, then run 'fly machine status %s --app %s --json'.", e.machineID, e.appName)
 }
 
 func runUpdate(ctx context.Context) (err error) {
@@ -185,6 +205,10 @@ func runUpdate(ctx context.Context) (err error) {
 		MinSecretsVersion: minvers,
 	}
 	if err := mach.Update(ctx, appName, machine, input); err != nil {
+		var submitted *mach.SubmittedUpdateError
+		if errors.As(err, &submitted) && flapsutil.IsAuthorizationError(err) {
+			return updateStatusDenied{appName: appName, machineID: machine.ID, submitted: submitted}
+		}
 		var timeoutErr mach.WaitTimeoutErr
 		if errors.As(err, &timeoutErr) {
 			return flyerr.GenericErr{
