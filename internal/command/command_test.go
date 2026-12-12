@@ -18,7 +18,9 @@ import (
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
+	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/fly-go/tokens"
+	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/cmdutil/preparers"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
@@ -31,6 +33,28 @@ import (
 	"github.com/superfly/macaroon"
 	"github.com/superfly/macaroon/flyio"
 )
+
+func TestRequireAppNameNoFlag(t *testing.T) {
+	t.Setenv("FLY_APP", "env-app")
+	flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
+	flags.String("app", "", "")
+	require.NoError(t, flags.Parse([]string{"--app", "flag-app"}))
+	ctx := appconfig.WithConfig(flag.NewContext(t.Context(), flags), &appconfig.Config{AppName: "config-app"})
+
+	ctx, err := RequireAppNameNoFlag(ctx)
+	require.NoError(t, err)
+	require.Equal(t, "env-app", appconfig.NameFromContext(ctx))
+	require.Equal(t, "FLY_APP", appconfig.NameSourceFromContext(ctx))
+}
+
+func TestAppLookupDoesNotAttributeAnotherAppsSource(t *testing.T) {
+	ctx := appconfig.WithNameSource(t.Context(), "env-app", "FLY_APP")
+	err := AppLookupError(ctx, "other-app", flaps.ErrFlapsNotFound)
+	hint := flyerr.GetErrorSuggestion(err)
+	require.Contains(t, hint, `Selected app "other-app"`)
+	require.NotContains(t, hint, "FLY_APP")
+	require.NotContains(t, hint, "env-app")
+}
 
 func TestFilesFromCommandUsesPOSIXGuestPath(t *testing.T) {
 	content := []byte("hello from windows")
