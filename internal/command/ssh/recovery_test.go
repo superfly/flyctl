@@ -18,6 +18,10 @@ func TestSSHTargetStateGuidance(t *testing.T) {
 		return &fly.MachineEvent{Type: "exit", Request: &fly.MachineRequest{ExitEvent: &e}}
 	}
 	exit := exited(fly.MachineExitEvent{ExitCode: 1, Restarting: true})
+	stop := exited(fly.MachineExitEvent{ExitCode: 130, RequestedStop: true})
+	restart := &fly.MachineEvent{Type: "restart", Status: "stopping"}
+	monitor := &fly.MachineMonitorEvent{ExitEvent: &fly.MachineExitEvent{Restarting: true, Signal: -1, GuestSignal: -1}}
+	crash := &fly.MachineEvent{Type: "crash", Request: &fly.MachineRequest{ExitEvent: &fly.MachineExitEvent{Restarting: true}}}
 	const (
 		start = "fly machine start chosen -a demo"
 		wait  = "fly machine wait chosen -a demo --state started"
@@ -38,6 +42,14 @@ func TestSSHTargetStateGuidance(t *testing.T) {
 		{name: "starting before new event arrives", state: "starting", events: []*fly.MachineEvent{exit}, want: []string{wait, retry}, absent: []string{start, logs}},
 		{name: "picker with command", state: "stopped", args: []string{"-s", "-C", "private-command"}, want: []string{"replace -s/--select with --machine chosen"}, absent: []string{"private-command", retry}},
 		{name: "crashing", state: "stopped", events: []*fly.MachineEvent{exit}, want: []string{logs, "fly machine status chosen -a demo"}, absent: []string{start, wait}},
+		{name: "restart pending", state: "stopped", events: []*fly.MachineEvent{exited(fly.MachineExitEvent{Restarting: true}), exit}, want: []string{wait, retry}, absent: []string{start, logs, "unexpected"}},
+		{name: "user restart", state: "stopped", events: []*fly.MachineEvent{stop, restart}, want: []string{wait, retry}, absent: []string{start, logs}},
+		{name: "metadata during user restart", state: "stopped", events: []*fly.MachineEvent{stop, {Type: "metadata_update", Status: "stopping"}, restart}, want: []string{wait, retry}, absent: []string{start, logs}},
+		{name: "stop after previous restart", state: "stopped", events: []*fly.MachineEvent{stop, {Type: "stop", Status: "stopping"}, restart}, want: []string{start}, absent: []string{logs}},
+		{name: "clean monitor restart", state: "stopped", events: []*fly.MachineEvent{{Type: "exit", Request: &fly.MachineRequest{MonitorEvent: monitor}}}, want: []string{wait, retry}, absent: []string{start, logs}},
+		{name: "explicit crash", state: "stopped", events: []*fly.MachineEvent{{Type: "crash"}, {Type: "start"}}, want: []string{logs, "fly machine status chosen -a demo"}, absent: []string{start, wait}},
+		{name: "crash with restart pending", state: "stopped", events: []*fly.MachineEvent{crash}, want: []string{logs}, absent: []string{start, wait}},
+		{name: "old crash before restart", state: "stopped", events: []*fly.MachineEvent{{Type: "restart"}, crash}, want: []string{start}, absent: []string{logs}},
 		{name: "previous deployment", state: "stopped", events: []*fly.MachineEvent{{Type: "launch"}, exit}, want: []string{start}, absent: []string{logs}},
 		{name: "clean exit", state: "stopped", events: []*fly.MachineEvent{exited(fly.MachineExitEvent{Signal: -1, GuestSignal: -1})}, want: []string{start, wait, retry}, absent: []string{logs}},
 		{name: "host signal", state: "stopped", events: []*fly.MachineEvent{exited(fly.MachineExitEvent{Signal: 9})}, want: []string{logs}, absent: []string{start}},

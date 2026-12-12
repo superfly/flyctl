@@ -18,11 +18,19 @@ func machineRecoveryHint(ctx context.Context, app string, m *fly.Machine) string
 		return fmt.Sprintf("the current state of machine %s in app %s could not be confirmed. %s", m.ID, app, status)
 	}
 	prefix := fmt.Sprintf("machine %s in app %s is %s. ", m.ID, app, m.State)
-	if m.State == fly.MachineStateStopped && lastExitFailed(m) {
-		return prefix + "Its last exit was unexpected. " + status
-	}
 	switch m.State {
-	case fly.MachineStateStopped, fly.MachineStateSuspended:
+	case fly.MachineStateStopped:
+		failed, restarting := lastExitState(m)
+		if failed {
+			return prefix + "Its last exit was unexpected. " + status
+		}
+		if restarting {
+			prefix += "A restart was scheduled. "
+			break
+		}
+
+		fallthrough
+	case fly.MachineStateSuspended:
 		prefix += fmt.Sprintf("Start it with `fly machine start %s`.\n", target)
 	case "starting":
 		// A start is already in progress.
@@ -34,26 +42,53 @@ func machineRecoveryHint(ctx context.Context, app string, m *fly.Machine) string
 }
 
 // Events are newest first. Only diagnose an exit from the current run.
-func lastExitFailed(m *fly.Machine) bool {
-	for _, event := range m.Events {
+func lastExitState(m *fly.Machine) (failed, restarting bool) {
+	for i, event := range m.Events {
 		if event == nil {
 			continue
 		}
 		switch event.Type {
-		case "start", "launch", "stop", "suspend":
-			return false
-		case "exit":
-			if event.Request == nil {
-				return false
+		case "start", "restart", "launch", "stop", "suspend", "suspension":
+			return false, false
+		case "exit", "crash":
+			var exit *fly.MachineExitEvent
+			if req := event.Request; req != nil {
+				exit = req.ExitEvent
+				if monitor := req.MonitorEvent; monitor != nil && monitor.ExitEvent != nil {
+					exit = monitor.ExitEvent
+				}
 			}
-			exit := event.Request.ExitEvent
-			if monitor := event.Request.MonitorEvent; monitor != nil && monitor.ExitEvent != nil {
-				exit = monitor.ExitEvent
+			if exit == nil {
+				return event.Type == "crash", false
+			}
+			if exit.RequestedStop {
+				return false, restartRequested(m.Events[i+1:])
 			}
 
-			// A clean exit can report -1 for both signals.
-			return exit != nil && !exit.RequestedStop && (exit.ExitCode != 0 || exit.GuestExitCode != 0 ||
-				exit.OOMKilled || exit.Signal > 0 || exit.GuestSignal > 0)
+			// The always policy can restart a clean exit. Absent signals can be -1.
+			failed = event.Type == "crash" || exit.ExitCode != 0 || exit.GuestExitCode != 0 ||
+				exit.OOMKilled || exit.Signal > 0 || exit.GuestSignal > 0
+
+			return failed, exit.Restarting
+		}
+	}
+
+	return false, false
+}
+
+// During a user restart, flyd records a requested stop before starting again.
+// Only the preceding transition can distinguish it from an ordinary stop.
+func restartRequested(older []*fly.MachineEvent) bool {
+	for _, event := range older {
+		if event == nil {
+			continue
+		}
+		// These events can copy the previous status without changing it.
+		switch event.Type {
+		case "metadata_update", "cordon", "uncordon", "promote", "rootfs_usage":
+			continue
+		default:
+			return event.Type == "restart" && event.Status == "stopping"
 		}
 	}
 
