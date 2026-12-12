@@ -1089,24 +1089,24 @@ func (md *machineDeployment) createMachine(ctx context.Context, machConfig *fly.
 	return machine, nil
 }
 
-// A failed dial never sent the POST. A response timeout, read failure, or
-// cancellation can arrive after the server has committed the Machine.
-func launchFailedBeforeSend(err error) bool {
+// A failed dial never sent the request. A response timeout, read failure, or
+// cancellation can arrive after the server has committed the change.
+func failedBeforeSend(err error) bool {
 	var op *net.OpError
 	return errors.As(err, &op) && op.Op == "dial"
 }
 
-func launchOutcomeUnknown(err error) bool {
+func machineWriteOutcomeUnknown(err error) bool {
 	var response *flaps.FlapsError
 	if errors.As(err, &response) && response.ResponseStatusCode >= 400 && response.ResponseStatusCode < 500 {
 		return response.ResponseStatusCode == 408
 	}
-	return err != nil && !launchFailedBeforeSend(err)
+	return err != nil && !failedBeforeSend(err)
 }
 
 func (md *machineDeployment) launchPlannedMachine(ctx context.Context, input fly.LaunchMachineInput) (*fly.Machine, error) {
 	m, err := md.flapsClient.Launch(fly.WithoutHTTPRetries(ctx), md.app.Name, input)
-	if launchOutcomeUnknown(err) && input.Config != nil {
+	if machineWriteOutcomeUnknown(err) && input.Config != nil {
 		if tag := input.Config.Metadata[deployUpdateIDMetadataKey]; tag != "" {
 			err = fmt.Errorf("could not confirm Machine for launch %s: %w", tag, err)
 			md.pendingLaunches.Store(tag, err)

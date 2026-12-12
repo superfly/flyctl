@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"net/http"
 	"time"
 
 	fly "github.com/superfly/fly-go"
@@ -13,12 +12,13 @@ import (
 )
 
 type stagedReplacement struct {
-	input     fly.LaunchMachineInput
-	machine   *fly.Machine
-	destroyed bool
-	launchErr error
-	ready     bool
-	started   bool
+	input             fly.LaunchMachineInput
+	machine           *fly.Machine
+	destroyed         bool
+	deleteUnconfirmed bool
+	launchErr         error
+	ready             bool
+	started           bool
 }
 
 func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, originalID string, original machine.LeasableMachine, input fly.LaunchMachineInput) (*fly.Machine, error) {
@@ -41,7 +41,7 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 		stoppedInput.LeaseTTL = max(1, int(md.leaseTimeout.Seconds()))
 		created, err := md.launchPlannedMachine(ctx, stoppedInput)
 		if err != nil {
-			if !launchOutcomeUnknown(err) {
+			if !machineWriteOutcomeUnknown(err) {
 				md.stagedReplacements.Delete(originalID)
 			} else {
 				stage.launchErr = err
@@ -99,17 +99,25 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 	defer cancel()
 
 	if !stage.destroyed {
-		var err error
-		if original != nil && original.Machine().HostStatus != fly.HostStatusUnreachable {
-			err = original.Destroy(ctx, true)
-		} else {
-			err = md.destroyMachine(ctx, originalID, "")
+		destroy := func(ctx context.Context) error {
+			if original != nil && original.Machine().HostStatus != fly.HostStatusUnreachable {
+				return original.Destroy(ctx, true)
+			}
+
+			return md.destroyMachine(ctx, originalID, "")
 		}
-		// Flaps can acknowledge deletion by recording a tombstone when the
-		// host is unreachable. A timeout reaching the old host alone is
-		// insufficient to activate the replacement.
-		var apiErr *flaps.FlapsError
-		if err != nil && (!errors.As(err, &apiErr) || apiErr.ResponseStatusCode != http.StatusNotFound) {
+		// Observe the first response ourselves. A first 404 may mean another
+		// deploy replaced the original. Only this stage can retry a lost reply.
+		err := destroy(fly.WithoutHTTPRetries(ctx))
+		if !stage.deleteUnconfirmed && machineWriteOutcomeUnknown(err) {
+			stage.deleteUnconfirmed = true
+			err = destroy(ctx)
+		}
+		if errors.Is(err, flaps.ErrFlapsNotFound) {
+			if !stage.deleteUnconfirmed {
+				return nil, &unrecoverableError{err: fmt.Errorf("original Machine %s already gone, leaving replacement %s stopped: %w", originalID, replacement.ID, err)}
+			}
+		} else if err != nil {
 			return nil, fmt.Errorf("destroying original Machine %s before activating replacement %s: %w", originalID, replacement.ID, err)
 		}
 		stage.destroyed = true

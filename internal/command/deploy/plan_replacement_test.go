@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"fmt"
+	"io"
 	"sync"
 	"testing"
 	"time"
@@ -330,8 +331,10 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 		{"unreachable host", "started", "", []string{"launch", "wait", "destroy", "start", "uncordon"}},
 		{"preserve stopped", "stopped", "", []string{"launch", "wait", "destroy", "uncordon"}},
 		{"launch response lost", "started", "launch", []string{"launch", "wait", "destroy", "start", "uncordon"}},
-		{"deletion unconfirmed", "started", "delete-denied", []string{"launch", "wait", "destroy"}},
-		{"destroy response lost", "started", "destroy", []string{"launch", "wait", "destroy", "destroy", "start", "uncordon"}},
+		{"another deploy deleted original", "started", "missing", []string{"launch", "wait", "destroy"}},
+		{"deletion unconfirmed", "started", "delete-denied", []string{"launch", "wait", "destroy", "destroy"}},
+		{"destroy response lost across deploy retry", "started", "destroy", []string{"launch", "wait", "destroy", "destroy", "destroy", "start", "uncordon"}},
+		{"lost reply without deploy retries", "started", "eof", []string{"launch", "wait", "destroy", "destroy", "start", "uncordon"}},
 		{"restore schedule", "stopped", "schedule", []string{"launch", "wait", "destroy", "restore", "wait", "uncordon"}},
 		{"running scheduled", "started", "schedule", []string{"launch", "wait", "destroy", "restore", "wait", "start", "uncordon"}},
 		{"activation retry", "started", "uncordon", []string{"launch", "wait", "destroy", "start", "uncordon", "uncordon"}},
@@ -356,6 +359,7 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 			originalDeleted := false
 			failedUncordon := false
 			leaseRecoveries := 0
+			deleteAttempts := 0
 			timeout := &flaps.FlapsError{ResponseStatusCode: 408, OriginalError: fmt.Errorf("upstream timeout")}
 			client := &mock.FlapsClient{
 				LaunchFunc: func(_ context.Context, _ string, input fly.LaunchMachineInput) (*fly.Machine, error) {
@@ -415,18 +419,23 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 				},
 				DestroyFunc: func(_ context.Context, _ string, input fly.RemoveMachineInput, nonce string) error {
 					calls = append(calls, "destroy")
+					deleteAttempts++
 					require.Equal(t, original.ID, input.ID)
 					require.True(t, input.Kill)
 					require.Empty(t, nonce)
 					if tc.fault == "delete-denied" {
 						return timeout
 					}
-					if originalDeleted {
+					if tc.fault == "destroy" && deleteAttempts <= 2 {
+						originalDeleted = true
+						return timeout
+					}
+					if tc.fault == "missing" || originalDeleted {
 						return &flaps.FlapsError{ResponseStatusCode: 404, OriginalError: fmt.Errorf("already deleted")}
 					}
 					originalDeleted = true
-					if tc.fault == "destroy" {
-						return timeout
+					if tc.fault == "eof" {
+						return fmt.Errorf("lost DELETE reply: %w", io.ErrUnexpectedEOF)
 					}
 
 					return nil
@@ -473,13 +482,17 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 				waitTimeout: time.Second, leaseTimeout: time.Minute,
 			}
 			err := md.updateMachinesWRecovery(ctx, oldState, oldState, newState, nil, updateMachineSettings{
-				pushForward: tc.fault != "deny" && tc.fault != "delete-denied", skipHealthChecks: true, skipSmokeChecks: true,
+				pushForward: tc.fault != "deny" && tc.fault != "delete-denied" && tc.fault != "eof", skipHealthChecks: true, skipSmokeChecks: true,
 			})
 			switch tc.fault {
 			case "deny":
 				require.ErrorContains(t, err, "Sydney admission denied")
 				require.False(t, originalDeleted)
 				require.Nil(t, replacement)
+			case "missing":
+				require.ErrorIs(t, err, flaps.ErrFlapsNotFound)
+				require.True(t, replacement.Cordoned)
+				require.Equal(t, "stopped", replacement.State)
 			case "delete-denied":
 				require.ErrorContains(t, err, "destroying original Machine")
 				require.False(t, originalDeleted)
