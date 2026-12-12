@@ -367,13 +367,12 @@ func runMachineCreate(ctx context.Context) error {
 	return runMachineRun(context.WithValue(ctx, createCommandCtxKey, true))
 }
 
-func runMachineRun(ctx context.Context) error {
+func runMachineRun(ctx context.Context) (err error) {
 	var (
 		appName  = appconfig.NameFromContext(ctx)
 		client   = flyutil.ClientFromContext(ctx)
 		io       = iostreams.FromContext(ctx)
 		colorize = io.ColorScheme()
-		err      error
 		app      *flaps.App
 		isCreate = false
 		interact = false
@@ -435,6 +434,10 @@ func runMachineRun(ctx context.Context) error {
 		}
 	}
 
+	if appName == "" && !interact {
+		// A prompted name isn't available during command preparation.
+		defer func() { err = flapsutil.WithAppAuthorizationHint(ctx, err, app.Name, "prompt") }()
+	}
 	network := flapsutil.NetworkName(app)
 
 	machineConf := &fly.MachineConfig{
@@ -662,28 +665,30 @@ func createApp(ctx context.Context, message, name string) (*flaps.App, error) {
 		return nil, err
 	}
 
+	source := appconfig.NameSourceFromContext(ctx)
 	if name == "" {
+		source = "prompt"
 		name, err = selectAppName(ctx)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	flapsClient := flapsutil.ClientFromContext(ctx)
-	app, err := flapsClient.CreateApp(ctx, flaps.CreateAppRequest{
+	app, err := flapsutil.CreateApp(ctx, flaps.CreateAppRequest{
 		Name: name,
 		Org:  org.Slug,
-	})
+	}, source)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := flapsClient.WaitForApp(ctx, app.Name); err != nil {
+	if err := flapsutil.WaitForApp(ctx, app.Name); err != nil {
 		return nil, err
 	}
 
 	// The handle from creation lacks the organization and network.
-	return flapsClient.GetApp(ctx, app.Name)
+	fullApp, err := flapsutil.ClientFromContext(ctx).GetApp(ctx, app.Name)
+	return fullApp, flapsutil.WithAppAuthorizationHint(ctx, err, app.Name, source)
 }
 
 func parseKVFlag(ctx context.Context, flagName string, initialMap map[string]string) (parsed map[string]string, err error) {

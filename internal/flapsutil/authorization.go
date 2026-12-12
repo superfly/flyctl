@@ -1,0 +1,67 @@
+package flapsutil
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+
+	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/flyctl/internal/config"
+	"github.com/superfly/flyctl/internal/flyerr"
+)
+
+func appLabel(name, source string) string {
+	if source != "" {
+		source = " (" + source + ")"
+	}
+	return fmt.Sprintf("%q%s", name, source)
+}
+
+// WithAppAuthorizationHint describes the command's selection. A deploy may
+// also touch other resources, so the refusal alone doesn't identify the cause.
+func WithAppAuthorizationHint(ctx context.Context, err error, name, source string) error {
+	if name == "" || err == nil {
+		return err
+	}
+	return authorizationHint(ctx, err, "Selected app "+appLabel(name, source)+".",
+		"Check that the token allows this operation on this app.")
+}
+
+// CreateApp knows the actual target, including generated and builder names.
+func CreateApp(ctx context.Context, req flaps.CreateAppRequest, source string) (*flaps.App, error) {
+	app, err := ClientFromContext(ctx).CreateApp(ctx, req)
+	if err != nil {
+		target := fmt.Sprintf("Creating app %s in organization %q.", appLabel(req.Name, source), req.Org)
+		err = authorizationHint(ctx, err, target, "An app-scoped token cannot create another app.")
+	}
+	return app, err
+}
+
+// WaitForApp runs after creation succeeded.
+func WaitForApp(ctx context.Context, name string) error {
+	err := ClientFromContext(ctx).WaitForApp(ctx, name)
+	if err == nil {
+		return nil
+	}
+	return authorizationHint(ctx, err, fmt.Sprintf("Created app %q, but couldn't read its status.", name),
+		"Check that the token allows reading this app.")
+}
+
+func authorizationHint(ctx context.Context, err error, target, advice string) error {
+	// An expired token also returns 403, with a more specific message.
+	var apiErr *flaps.FlapsError
+	if !errors.As(err, &apiErr) || apiErr.ResponseStatusCode != http.StatusForbidden ||
+		apiErr.Error() != "unauthorized" || flyerr.GetErrorSuggestion(err) != "" {
+		return err
+	}
+
+	switch source := config.AccessTokenSource(ctx); source {
+	case "":
+	case "saved login", "token file":
+		target += "\nUsing your " + source + "."
+	default:
+		target += "\n" + source + " overrides your saved login."
+	}
+	return flyerr.WithSuggestion(err, target+"\n"+advice+"\nAsk an authorized operator for help. https://docs.fly.io/security/tokens/")
+}

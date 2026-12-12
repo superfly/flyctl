@@ -381,11 +381,11 @@ func (p *Provisioner) createBuilder(ctx context.Context, region, builderName str
 
 	flapsClient := flapsutil.ClientFromContext(ctx)
 
-	app, retErr = flapsClient.CreateApp(ctx, flaps.CreateAppRequest{
+	app, retErr = flapsutil.CreateApp(ctx, flaps.CreateAppRequest{
 		Org:       p.orgSlug,
 		Name:      builderName,
 		AppRoleID: appRoleRemoteBuilder,
-	})
+	}, "remote builder")
 	if retErr != nil {
 		tracing.RecordError(ctx, span, retErr, "error creating app")
 

@@ -69,6 +69,8 @@ type Config struct {
 	// accessTokenFromFile records that a parent flyctl process supplied the
 	// token for this invocation, rather than loading a saved login.
 	accessTokenFromFile bool
+	// accessTokenSource is fixed at load time. It never contains a token or file path.
+	accessTokenSource string
 
 	// APIBaseURL denotes the base URL of the API.
 	APIBaseURL string
@@ -186,6 +188,7 @@ func (cfg *Config) applyAccessTokenFile() error {
 
 	cfg.Tokens = tokens.Parse(string(token))
 	cfg.accessTokenFromFile = true
+	cfg.accessTokenSource = "token file"
 
 	return nil
 }
@@ -234,8 +237,15 @@ func (cfg *Config) applyEnv() {
 	cfg.mu.Lock()
 	defer cfg.mu.Unlock()
 
-	if token := env.First(AccessTokenEnvKey, APITokenEnvKey); token != "" {
+	// An explicitly empty FLY_ACCESS_TOKEN masks FLY_API_TOKEN.
+	key := AccessTokenEnvKey
+	token, ok := os.LookupEnv(key)
+	if !ok {
+		key, token = APITokenEnvKey, os.Getenv(APITokenEnvKey)
+	}
+	if token != "" {
 		cfg.Tokens = tokens.Parse(token)
+		cfg.accessTokenSource = key
 	}
 
 	cfg.VerboseOutput = env.IsTruthy(verboseOutputEnvKey) || cfg.VerboseOutput
@@ -282,6 +292,9 @@ func (cfg *Config) applyFile(path string) (err error) {
 
 	if err = unmarshal(path, &w); err == nil {
 		cfg.Tokens = tokens.ParseFromFile(w.AccessToken, path)
+		if w.AccessToken != "" {
+			cfg.accessTokenSource = "saved login"
+		}
 		cfg.MetricsToken = w.MetricsToken
 		cfg.SendMetrics = w.SendMetrics
 		cfg.AutoUpdate = w.AutoUpdate
@@ -315,6 +328,7 @@ func (cfg *Config) applyFlags(fs *pflag.FlagSet) {
 			panic(err)
 		} else {
 			cfg.Tokens = tokens.Parse(v)
+			cfg.accessTokenSource = "--access-token"
 		}
 	}
 }

@@ -679,7 +679,7 @@ func run(ctx context.Context) (err error) {
 
 	err = state.Launch(ctx)
 	if err != nil {
-		return err
+		return flapsutil.WithAppAuthorizationHint(ctx, err, state.Plan.AppName, state.appNameSource())
 	}
 
 	if flag.GetBool(ctx, "attach") && parentConfig != nil && !noCreateApp(ctx) {
@@ -701,7 +701,7 @@ func run(ctx context.Context) (err error) {
 			flapsClient := flapsutil.ClientFromContext(parentCtx)
 			err = appsecrets.Update(parentCtx, flapsClient, parentConfig.AppName, exports, nil)
 			if err != nil {
-				return err
+				return flapsutil.WithAppAuthorizationHint(parentCtx, err, parentConfig.AppName, "parent app configuration")
 			}
 
 			fmt.Fprintf(io.Out, "Set secrets on %s: %s\n", parentConfig.AppName, strings.Join(lo.Keys(exports), ", "))
