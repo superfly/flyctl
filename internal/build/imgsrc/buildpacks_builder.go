@@ -20,7 +20,9 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
-type buildpacksBuilder struct{}
+type buildpacksBuilder struct {
+	packBuild func(context.Context, packclient.BuildOptions) error
+}
 
 func (*buildpacksBuilder) Name() string {
 	return "Buildpacks"
@@ -30,7 +32,7 @@ func returnTrue(s string) bool {
 	return true
 }
 
-func (*buildpacksBuilder) Run(ctx context.Context, dockerFactory *dockerClientFactory, streams *iostreams.IOStreams, opts ImageOptions, build *build) (*DeploymentImage, string, error) {
+func (b *buildpacksBuilder) Run(ctx context.Context, dockerFactory *dockerClientFactory, streams *iostreams.IOStreams, opts ImageOptions, build *build) (*DeploymentImage, string, error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "buildpacks_builder", trace.WithAttributes(opts.ToSpanAttributes()...))
 	defer span.End()
 
@@ -96,13 +98,17 @@ func (*buildpacksBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 		return nil, "", err
 	}
 
-	packClient, err := packclient.NewClient(packclient.WithDockerClient(mobyClient), packclient.WithLogger(newPackLogger(streams.Out)))
-	if err != nil {
-		build.BuilderInitFinish()
-		build.BuildFinish()
-		tracing.RecordError(ctx, span, err, "failed to create packet client")
+	packBuild := b.packBuild
+	if packBuild == nil {
+		packClient, err := packclient.NewClient(packclient.WithDockerClient(mobyClient), packclient.WithLogger(newPackLogger(streams.Out)))
+		if err != nil {
+			build.BuilderInitFinish()
+			build.BuildFinish()
+			tracing.RecordError(ctx, span, err, "failed to create packet client")
 
-		return nil, "", err
+			return nil, "", err
+		}
+		packBuild = packClient.Build
 	}
 	build.BuilderInitFinish()
 
@@ -148,7 +154,7 @@ func (*buildpacksBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 	)
 	var gid = -1
 	var uid = -1
-	err = packClient.Build(buildCtx, packclient.BuildOptions{
+	err = packBuild(buildCtx, packclient.BuildOptions{
 		AppPath:        opts.WorkingDir,
 		Builder:        builder,
 		ClearCache:     opts.NoCache,
@@ -180,7 +186,7 @@ func (*buildpacksBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 		tracing.RecordError(buildCtx, buildSpan, err, "failed to build image")
 		buildSpan.End()
 
-		return nil, "", err
+		return nil, "", explainBuildpackError(err)
 	}
 
 	buildSpan.End()
@@ -227,6 +233,19 @@ func (*buildpacksBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 	span.SetAttributes(di.ToSpanAttributes()...)
 
 	return di, "", nil
+}
+
+// Pack returns lifecycle exit codes as text. Match its complete error so that
+// an unrelated Docker or registry error with the same number passes through.
+func explainBuildpackError(err error) error {
+	switch err.Error() {
+	case "executing lifecycle: failed with status code: 20":
+		return fmt.Errorf("buildpack detection failed: no buildpack group matched the app. Check the build context and selected builder and buildpacks, or use a Dockerfile: %w", err)
+	case "executing lifecycle: failed with status code: 51":
+		return fmt.Errorf("a buildpack failed during the build phase. Check the preceding buildpack output: %w", err)
+	default:
+		return err
+	}
 }
 
 func normalizeBuildArgs(buildArgs map[string]string) map[string]string {
