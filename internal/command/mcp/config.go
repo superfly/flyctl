@@ -282,57 +282,11 @@ func ListConfigPaths(ctx context.Context, configIsArray bool) ([]ConfigPath, err
 		return nil, fmt.Errorf("failed to get home directory: %w", err)
 	}
 
-	// OS-specific paths
-	var configDir string
-	switch runtime.GOOS {
-	case "darwin":
-		configDir = filepath.Join(home, "Library", "Application Support")
-	case "windows":
-		configDir = filepath.Join(home, "AppData", "Roaming")
-	default:
-		configDir = filepath.Join(home, ".config")
-	}
-
-	// Claude configuration
-	if flag.GetBool(ctx, "claude") {
-		claudePath := filepath.Join(configDir, "Claude", "claude_desktop_config.json")
-		log.Debugf("Adding Claude configuration path: %s", claudePath)
-		paths = append(paths, ConfigPath{ToolName: "claude", Path: claudePath})
-	}
-
-	// VS Code configuration
-	if flag.GetBool(ctx, "vscode") {
-		vscodePath := filepath.Join(configDir, "Code", "User", "settings.json")
-		log.Debugf("Adding VS Code configuration path: %s", vscodePath)
-		paths = append(paths, ConfigPath{ToolName: "vscode", Path: vscodePath, ConfigName: "mcp"})
-	}
-
-	// Cursor configuration
-	if flag.GetBool(ctx, "cursor") {
-		cursorPath := filepath.Join(configDir, "Cursor", "config.json")
-		log.Debugf("Adding Cursor configuration path: %s", cursorPath)
-		paths = append(paths, ConfigPath{ToolName: "cursor", Path: cursorPath})
-	}
-
-	// Neovim configuration
-	if flag.GetBool(ctx, "neovim") {
-		neovimPath := filepath.Join(configDir, "nvim", "init.json")
-		log.Debugf("Adding Neovim configuration path: %s", neovimPath)
-		paths = append(paths, ConfigPath{ToolName: "neovim", Path: neovimPath})
-	}
-
-	// Windsurf configuration
-	if flag.GetBool(ctx, "windsurf") {
-		windsurfPath := filepath.Join(home, ".codeium", "windsurf", "config.json")
-		log.Debugf("Adding Windsurf configuration path: %s", windsurfPath)
-		paths = append(paths, ConfigPath{ToolName: "windsurf", Path: windsurfPath})
-	}
-
-	// Zed configuration
-	if flag.GetBool(ctx, "zed") {
-		zedPath := filepath.Join(home, ".config", "zed", "settings.json")
-		log.Debugf("Adding Zed configuration path: %s", zedPath)
-		paths = append(paths, ConfigPath{ToolName: "zed", Path: zedPath, ConfigName: "context_servers"})
+	for _, path := range legacyConfigPaths(home) {
+		if flag.GetBool(ctx, path.ToolName) {
+			log.Debugf("Adding %s configuration path: %s", path.ToolName, path.Path)
+			paths = append(paths, path)
+		}
 	}
 
 	if configIsArray {
@@ -364,6 +318,30 @@ func ListConfigPaths(ctx context.Context, configIsArray bool) ([]ConfigPath, err
 	}
 
 	return paths, nil
+}
+
+// legacyConfigPaths also supplies discovery for fly mcp migrate. These are
+// the original writers' paths, which can differ from the hosted client's.
+func legacyConfigPaths(home string) []ConfigPath {
+	// OS-specific paths
+	var configDir string
+	switch runtime.GOOS {
+	case "darwin":
+		configDir = filepath.Join(home, "Library", "Application Support")
+	case "windows":
+		configDir = filepath.Join(home, "AppData", "Roaming")
+	default:
+		configDir = filepath.Join(home, ".config")
+	}
+
+	return []ConfigPath{
+		{ToolName: "claude", Path: filepath.Join(configDir, "Claude", "claude_desktop_config.json"), ConfigName: "mcpServers"},
+		{ToolName: "vscode", Path: filepath.Join(configDir, "Code", "User", "settings.json"), ConfigName: "mcp"},
+		{ToolName: "cursor", Path: filepath.Join(configDir, "Cursor", "config.json"), ConfigName: "mcpServers"},
+		{ToolName: "neovim", Path: filepath.Join(configDir, "nvim", "init.json"), ConfigName: "mcpServers"},
+		{ToolName: "windsurf", Path: filepath.Join(home, ".codeium", "windsurf", "config.json"), ConfigName: "mcpServers"},
+		{ToolName: "zed", Path: filepath.Join(home, ".config", "zed", "settings.json"), ConfigName: "context_servers"},
+	}
 }
 
 func ServerMap(configPaths []ConfigPath) (map[string]any, error) {

@@ -71,7 +71,7 @@ func TestLocalServerMigrationWarning(t *testing.T) {
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			warning := localServerMigrationWarning(test.policy)
-			require.Contains(t, warning, "fly setup agent")
+			require.Contains(t, warning, "fly mcp migrate")
 			require.Contains(t, warning, "supported clients")
 			require.Contains(t, warning, "remove or disable this local entry")
 			require.Contains(t, warning, "after confirming")
@@ -114,7 +114,7 @@ func TestLocalServerEmitsMigrationWarningOnlyOnStderr(t *testing.T) {
 	require.NoError(t, err)
 
 	require.Empty(t, stdoutData)
-	require.Contains(t, string(stderrData), "fly setup agent")
+	require.Contains(t, string(stderrData), "fly mcp migrate")
 	require.Contains(t, string(stderrData), "supported clients")
 	require.Contains(t, string(stderrData), "remove or disable this local entry")
 	require.Contains(t, string(stderrData), "after confirming")

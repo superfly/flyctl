@@ -219,6 +219,10 @@ func readConfig(wt writeTarget) (data []byte, missing bool, err error) {
 // so any other hard link keeps the previous contents. Writing through the
 // inode would update every name, and would give up the atomic replace.
 func writeConfig(wt writeTarget, data []byte) error {
+	return writeConfigChecked(wt, data, nil)
+}
+
+func writeConfigChecked(wt writeTarget, data []byte, check func() error) error {
 	if beforeWriteHook != nil {
 		beforeWriteHook()
 	}
@@ -243,6 +247,11 @@ func writeConfig(wt writeTarget, data []byte) error {
 	}
 	if err := f.Close(); err != nil {
 		return err
+	}
+	if check != nil {
+		if err := check(); err != nil {
+			return err
+		}
 	}
 	restore, err := prepareReplace(wt.dir, name)
 	if err != nil {

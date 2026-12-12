@@ -147,7 +147,7 @@ func TestMCPHelpOmitsLegacyDeploymentCommands(t *testing.T) {
 	require.NotContains(t, out.String(), "launch")
 	require.NotContains(t, out.String(), "wrap")
 	require.Contains(t, out.String(), "fly setup agent")
-	require.Contains(t, out.String(), "local compatibility server")
+	require.Contains(t, out.String(), "fly mcp migrate")
 }
 
 func TestAddWithoutClientLeavesSecretsAlone(t *testing.T) {
