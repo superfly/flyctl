@@ -8,7 +8,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"path/filepath"
 	"time"
 
 	fly "github.com/superfly/fly-go"
@@ -114,20 +113,12 @@ func manifestFromFile(filename string) (*DeployManifest, error) {
 }
 
 func (m DeployManifest) Encode(w io.Writer) error {
-	// The config filename isn't serialized. Save the selected Compose file
-	// relative to the project so a resume can't pick a different root file.
-	if m.Config != nil && m.Config.Build != nil && m.Config.Build.Compose != nil {
-		path, err := m.Config.ProjectComposePath()
+	if !m.RestartOnly {
+		cfg, err := m.Config.ForDeployment()
 		if err != nil {
 			return err
 		}
-		cfg, build := *m.Config, *m.Config.Build
-		build.Compose = nil
-		if path != "" {
-			build.Compose = &appconfig.BuildCompose{File: filepath.ToSlash(path)}
-		}
-		cfg.Build = &build
-		m.Config = &cfg
+		m.Config = cfg
 	}
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")

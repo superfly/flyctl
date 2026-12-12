@@ -67,6 +67,24 @@ func (c *Config) Validate(ctx context.Context) (err error, extra_info string) {
 	return nil, extra_info
 }
 
+// ForRestartValidation leaves local sources out of the validation copy.
+// Restarts use the deployed Machine config and keep the original release definition.
+func (c Config) ForRestartValidation() *Config {
+	c.MachineConfig = ""
+	if c.Experimental != nil {
+		experimental := *c.Experimental
+		experimental.MachineConfig = ""
+		c.Experimental = &experimental
+	}
+	if c.Build != nil {
+		build := *c.Build
+		build.Compose = nil
+		c.Build = &build
+	}
+
+	return &c
+}
+
 func (c *Config) ValidateGroups(ctx context.Context, groups []string) (err error, extraInfo string) {
 	if len(groups) == 0 {
 		return c.Validate(ctx)

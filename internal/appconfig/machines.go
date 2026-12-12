@@ -261,7 +261,7 @@ func (c *Config) updateMachineConfig(src *fly.MachineConfig) (*fly.MachineConfig
 	}
 
 	// Parse container configuration (machine config or compose file) directly into mConfig
-	composePath, err := c.ProjectComposePath()
+	composePath, err := c.projectComposePath()
 	if err != nil {
 		return nil, err
 	}

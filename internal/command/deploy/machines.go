@@ -220,8 +220,12 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 		return nil, err
 	}
 
+	validationConfig := appConfig
+	if args.RestartOnly {
+		validationConfig = appConfig.ForRestartValidation()
+	}
 	// TODO: Blend extraInfo into ValidationError and remove this hack
-	if err, extraInfo := appConfig.ValidateGroups(ctx, lo.Keys(args.ProcessGroups)); err != nil {
+	if err, extraInfo := validationConfig.ValidateGroups(ctx, lo.Keys(args.ProcessGroups)); err != nil {
 		fmt.Fprint(io.ErrOut, extraInfo)
 		tracing.RecordError(ctx, span, err, "failed to validate process groups")
 
@@ -995,6 +999,11 @@ func determineAppConfigForMachines(ctx context.Context, args MachineDeploymentAr
 
 	// Restarts reuse the files in each Machine's deployed config.
 	if !args.RestartOnly {
+		var err error
+		appConfig, err = appConfig.ForDeployment()
+		if err != nil {
+			return nil, err
+		}
 		if err := appConfig.MergeFiles(args.Files); err != nil {
 			return nil, err
 		}

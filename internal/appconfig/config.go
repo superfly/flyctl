@@ -471,9 +471,30 @@ func (c *Config) DeployStrategy() string {
 	return c.Deploy.Strategy
 }
 
-// ProjectComposePath resolves the selected Compose file once relative to the
+// ForDeployment pins the Compose file relative to the working directory.
+// Manifests and release definitions do not retain the local fly.toml path.
+func (c *Config) ForDeployment() (*Config, error) {
+	if c == nil || c.Build == nil || c.Build.Compose == nil {
+		return c, nil
+	}
+	path, err := c.projectComposePath()
+	if err != nil {
+		return nil, err
+	}
+	cfg, build := *c, *c.Build
+	build.Compose = nil
+	if path != "" {
+		build.Compose = &BuildCompose{File: filepath.ToSlash(path)}
+	}
+	cfg.Build = &build
+	cfg.configFilePath = ""
+
+	return &cfg, nil
+}
+
+// projectComposePath resolves the selected Compose file relative to the
 // deployment directory, including when fly.toml is in a subdirectory.
-func (c *Config) ProjectComposePath() (string, error) {
+func (c *Config) projectComposePath() (string, error) {
 	if c.Build == nil || c.Build.Compose == nil {
 		return "", nil
 	}
