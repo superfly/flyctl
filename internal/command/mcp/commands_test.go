@@ -668,3 +668,41 @@ func TestSelectServerAndConfigNonInteractiveHintWorks(t *testing.T) {
 		})
 	}
 }
+
+// fly mcp proxy accepts -u/-p and --flag=value, so an entry written that way
+// (by hand, or by another tool) must give fly mcp inspect the same credentials.
+func TestInspectReadsCredentialsInAnyFlagForm(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("npx is faked with a shell script")
+	}
+
+	cases := map[string][]string{
+		"shorthand":         {"-u", "bob", "-p", "s3cret"},
+		"long with equals":  {"--user=bob", "--password=s3cret"},
+		"short with equals": {"-u=bob", "-p=s3cret"},
+		"short attached":    {"-ubob", "-ps3cret"},
+	}
+
+	for name, credentials := range cases {
+		t.Run(name, func(t *testing.T) {
+			bin := t.TempDir()
+			proxyInfoOut := filepath.Join(bin, "proxy-info")
+			script := fmt.Appendf(nil, "#!/bin/sh\nfor arg in \"$@\"; do case \"$arg\" in %s=*) cp \"${arg#*=}\" '%s';; esac; done\n", inspectorProxyInfoFileEnvKey, proxyInfoOut)
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "npx"), script, 0o755))
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			ctx := testCommand(t, NewInspect(), "--zed", "--server", "my-mcp")
+			writeServers(t, zedPath(t), "context_servers", map[string][]string{
+				"my-mcp": append([]string{"mcp", "proxy", "--url", "https://my-mcp.fly.dev"}, credentials...),
+			})
+
+			require.NoError(t, runInspect(ctx))
+			data, err := os.ReadFile(proxyInfoOut)
+			require.NoError(t, err)
+			var proxyInfo mcpProxy.ProxyInfo
+			require.NoError(t, json.Unmarshal(data, &proxyInfo))
+			require.Equal(t, "bob", proxyInfo.User)
+			require.Equal(t, "s3cret", proxyInfo.Password)
+		})
+	}
+}
