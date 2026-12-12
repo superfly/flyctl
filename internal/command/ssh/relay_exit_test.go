@@ -81,6 +81,7 @@ func runRemote(t *testing.T, exit func(gossh.Channel)) error {
 	return session.Run("false")
 }
 
+// A nil exit makes the server refuse the exec request.
 func remoteTestClient(t *testing.T, exit func(gossh.Channel)) *gossh.Client {
 	t.Helper()
 
@@ -118,8 +119,9 @@ func remoteTestClient(t *testing.T, exit func(gossh.Channel)) *gossh.Client {
 			}
 			go func() {
 				for req := range chReqs {
-					_ = req.Reply(req.Type == "exec", nil)
-					if req.Type == "exec" {
+					accepted := req.Type == "exec" && exit != nil
+					_ = req.Reply(accepted, nil)
+					if accepted {
 						exit(ch)
 						ch.Close()
 					}
