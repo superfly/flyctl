@@ -100,6 +100,9 @@ type updateStatusDenied struct {
 }
 
 func (e updateStatusDenied) Error() string {
+	if e.submitted.VersionConfirmed {
+		return fmt.Sprintf("Machine %s was updated to version %s, but access to its health checks was denied.", e.machineID, e.submitted.Version)
+	}
 	return fmt.Sprintf("Machine %s update was submitted, but fly couldn't confirm version %s because access was denied.", e.machineID, e.submitted.Version)
 }
 

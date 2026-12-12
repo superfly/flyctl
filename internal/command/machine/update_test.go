@@ -129,6 +129,8 @@ func TestRunUpdateErrors(t *testing.T) {
 func TestRunUpdateObservation(t *testing.T) {
 	const app, id = "selected-app", "abc123"
 	const path = "/v1/apps/" + app + "/machines/" + id
+	const unconfirmed = "Machine abc123 update was submitted, but fly couldn't confirm version v2 because access was denied."
+	const healthDenied = "Machine abc123 was updated to version v2, but access to its health checks was denied."
 	for _, tc := range []struct {
 		name    string
 		refuse  string
@@ -136,11 +138,12 @@ func TestRunUpdateObservation(t *testing.T) {
 		wantErr string
 	}{
 		{"submission refused", "submit", 403, "polling denied"},
-		{"wait unauthorized", "wait", 401, "couldn't confirm version v2"},
-		{"promotion read forbidden", "confirm", 403, "couldn't confirm version v2"},
-		{"failed-version probe forbidden", "probe", 403, "couldn't confirm version v2"},
-		{"health retry forbidden", "health-retry", 403, "couldn't confirm version v2"},
-		{"health read forbidden", "health", 403, "couldn't confirm version v2"},
+		{"wait unauthorized", "wait", 401, unconfirmed},
+		{"promotion read forbidden", "confirm", 403, unconfirmed},
+		{"failed-version probe forbidden", "probe", 403, unconfirmed},
+		{"health retry forbidden", "health-retry", 403, healthDenied},
+		{"health read forbidden", "health", 403, healthDenied},
+		{"health read unauthorized", "health", 401, healthDenied},
 		{"health of replacement", "replace", 0, "expected version v2"},
 		{"canceled wait", "cancel", 0, "context canceled"},
 		{"matching healthy version", "", 0, ""},
@@ -233,7 +236,7 @@ func TestRunUpdateObservation(t *testing.T) {
 					require.Zero(t, waits.Load())
 					require.NotContains(t, err.Error(), "was submitted")
 				} else {
-					require.EqualError(t, err, "Machine abc123 update was submitted, but fly couldn't confirm version v2 because access was denied.")
+					require.EqualError(t, err, tc.wantErr)
 					require.Equal(t, "Check your credentials, then run 'fly machine status abc123 --app selected-app --json'.", flyerr.GetErrorDescription(err))
 					require.EqualError(t, apiErr, "polling denied")
 					wantWaits := 1

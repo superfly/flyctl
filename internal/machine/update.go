@@ -24,8 +24,9 @@ var cpusPerKind = map[string][]int{
 
 // SubmittedUpdateError retains the accepted version when a subsequent wait fails.
 type SubmittedUpdateError struct {
-	Version string
-	err     error
+	Version          string
+	VersionConfirmed bool
+	err              error
 }
 
 func (e *SubmittedUpdateError) Error() string { return e.err.Error() }
@@ -124,7 +125,11 @@ func Update(ctx context.Context, appName string, m *fly.Machine, input *fly.Laun
 		if err := tracing.WorkflowPhase(ctx, "wait_for_health_checks", func(ctx context.Context) error {
 			return watch.MachineVersionChecks(ctx, appName, settledMachine, updateVersion(updatedMachine))
 		}); err != nil {
-			return &SubmittedUpdateError{Version: updateVersion(updatedMachine), err: fmt.Errorf("failed to wait for health checks to pass: %w", err)}
+			return &SubmittedUpdateError{
+				Version:          updateVersion(updatedMachine),
+				VersionConfirmed: true,
+				err:              fmt.Errorf("failed to wait for health checks to pass: %w", err),
+			}
 		}
 	}
 
