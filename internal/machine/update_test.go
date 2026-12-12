@@ -88,7 +88,7 @@ func TestUpdateAfterMachineLookupMiss(t *testing.T) {
 					if reads == 1 {
 						return nil, &flaps.FlapsError{ResponseStatusCode: 404, OriginalError: errors.New("machine not found")}
 					}
-					return &fly.Machine{ID: tc.id, Version: tc.version, State: tc.state}, nil
+					return &fly.Machine{ID: tc.id, Version: tc.version, State: tc.state, HostStatus: fly.HostStatusOk}, nil
 				},
 			}
 			ctx := flapsutil.NewContextWithClient(t.Context(), client)

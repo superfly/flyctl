@@ -149,6 +149,8 @@ func TestRunUpdateObservation(t *testing.T) {
 		{"matching healthy version", "", 0, ""},
 		{"transient Machine miss during wait", "miss-wait", 0, ""},
 		{"transient Machine miss during confirmation", "miss-read", 0, ""},
+		{"unreachable after missed wait", "wait-unreachable", 0, "machine not found"},
+		{"unreachable after missed confirmation", "read-unreachable", 0, "machine not found"},
 		{"Machine deleted after missed wait", "deleted", 0, "machine not found"},
 		{"Machine missing on both reads", "both", 0, "machine not found"},
 		{"Machine missing during failed-version probe", "miss-probe", 0, "machine not found"},
@@ -166,7 +168,12 @@ func TestRunUpdateObservation(t *testing.T) {
 					if updates.Load() != 0 {
 						version = "v2"
 						stage = "confirm"
-						if reads.Add(1) > 1 {
+						read := reads.Add(1)
+						if (tc.refuse == "wait-unreachable" && read == 1) || (tc.refuse == "read-unreachable" && read == 2) {
+							fmt.Fprint(w, `{"id":"abc123","state":"started","version":"v2","host_status":"unreachable","incomplete_config":{"checks":{"web":{"type":"tcp","port":8080}}}}`)
+							return
+						}
+						if read > waits.Load() {
 							stage = "health"
 							if tc.refuse == "health-retry" {
 								if reads.Load() == 2 {
@@ -180,7 +187,7 @@ func TestRunUpdateObservation(t *testing.T) {
 								version = "v3"
 							}
 						} else if tc.refuse == "deleted" {
-							fmt.Fprint(w, `{"id":"abc123","state":"destroyed","version":"v2"}`)
+							fmt.Fprint(w, `{"id":"abc123","state":"destroyed","version":"v2","host_status":"ok"}`)
 							return
 						} else if tc.refuse == "probe" || tc.refuse == "miss-probe" {
 							version = "v1"
@@ -202,6 +209,8 @@ func TestRunUpdateObservation(t *testing.T) {
 					stage = "wait"
 					if r.URL.Query().Get("state") == "failed" {
 						stage = "probe"
+					} else {
+						assert.Equal(t, "settled", r.URL.Query().Get("state"))
 					}
 					if tc.refuse == "cancel" {
 						cancel()
@@ -218,11 +227,12 @@ func TestRunUpdateObservation(t *testing.T) {
 					fmt.Fprint(w, `{"error":"version not found"}`)
 					return
 				}
-				if (stage == "wait" && waits.Load() == 1 && (tc.refuse == "miss-wait" || tc.refuse == "deleted" || tc.refuse == "both")) ||
-					(tc.refuse == "miss-probe" && stage == "probe") ||
-					(tc.refuse == "both" && stage == "confirm") ||
-					(tc.refuse == "miss-read" && stage == "confirm") ||
-					(tc.refuse == "gone" && (stage == "confirm" || stage == "health")) {
+				missWait := tc.refuse == "miss-wait" || tc.refuse == "wait-unreachable" || tc.refuse == "deleted" || tc.refuse == "both"
+				missRead := tc.refuse == "miss-read" || tc.refuse == "read-unreachable" || tc.refuse == "both"
+				if (stage == "wait" && waits.Load() == 1 && missWait) ||
+					(stage == "confirm" && reads.Load() == 1 && missRead) ||
+					(stage == "probe" && tc.refuse == "miss-probe") ||
+					(stage == "confirm" && tc.refuse == "gone") {
 					w.WriteHeader(http.StatusNotFound)
 					fmt.Fprint(w, `{"error":"machine not found"}`)
 					return
@@ -249,13 +259,13 @@ func TestRunUpdateObservation(t *testing.T) {
 			case "miss-wait", "miss-read":
 				require.EqualValues(t, 2, waits.Load())
 				require.EqualValues(t, 3, reads.Load())
-			case "gone":
+			case "gone", "read-unreachable":
 				require.EqualValues(t, 2, waits.Load())
 				require.EqualValues(t, 2, reads.Load())
 			case "miss-probe":
 				require.EqualValues(t, 2, waits.Load())
 				require.EqualValues(t, 1, reads.Load())
-			case "deleted", "both", "version":
+			case "deleted", "both", "version", "wait-unreachable":
 				require.EqualValues(t, 1, waits.Load())
 				require.EqualValues(t, 1, reads.Load())
 			}

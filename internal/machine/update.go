@@ -187,7 +187,7 @@ func waitForUpdate(ctx context.Context, appName string, previous, target *fly.Ma
 const firstUpdateReadTimeout = 30 * time.Second
 
 func liveUpdateMachine(current, target *fly.Machine) bool {
-	return current.ID == target.ID && current.IsActive() && current.State != fly.MachineStateArchived
+	return current.ID == target.ID && current.HostStatus == fly.HostStatusOk && current.IsActive() && current.State != fly.MachineStateArchived
 }
 
 func isMachineLookupMiss(err error) bool {
