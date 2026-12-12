@@ -20,8 +20,13 @@ import (
 // gateway allocates the peer inline:
 //
 //	gateway -> client   tokenHello  {version, pubkey}
-//	client  -> gateway  tokenAuth   {version, token, pubkey, org_slug, network_name?}
-//	gateway -> client   tokenResult {peer_ip, dns, expires_at, direct?} or {error, code}
+//	client  -> gateway  tokenAuth   {version, token, pubkey, org_slug, network_name?, psk}
+//	gateway -> client   tokenResult {peer_ip, dns, expires_at, direct?, psk?} or {error, code}
+//
+// The auth packet asks for a WireGuard preshared key (psk), and the gateway
+// returns one for the device to use. It returns the same one when we
+// reconnect to the same gateway. A gateway from before preshared keys
+// ignores the request and returns none, and the peer then has none.
 //
 // followed by the usual length-prefixed WireGuard frame relay. Control
 // packets use the same 4-byte big-endian length framing, with JSON payloads.
@@ -101,16 +106,21 @@ type TokenProvision struct {
 	// which keeps our peer address.
 	Direct string
 
+	// PresharedKey is the peer's WireGuard preshared key, base64, or empty
+	// if the gateway gave none.
+	PresharedKey string
+
 	// token is the header this provision was granted for, so a refresh can
 	// tell whether there's anything new to present
 	token string
 }
 
 // same returns whether p and o describe the same peer on the same gateway
-// with the same resolver. Anything else means the tunnel's addresses and
-// remote key must change.
+// with the same resolver and preshared key. Anything else means the
+// tunnel's addresses and keys must change.
 func (p *TokenProvision) same(o *TokenProvision) bool {
-	return p != nil && o != nil && p.PeerIP == o.PeerIP && p.GatewayPubkey == o.GatewayPubkey && p.DNS == o.DNS
+	return p != nil && o != nil && p.PeerIP == o.PeerIP && p.GatewayPubkey == o.GatewayPubkey && p.DNS == o.DNS &&
+		p.PresharedKey == o.PresharedKey
 }
 
 // validate rejects provisions the tunnel code couldn't build a device from
@@ -127,6 +137,13 @@ func (p *TokenProvision) validate() error {
 	if p.DNS != "" {
 		if ip := net.ParseIP(p.DNS); ip == nil || ip.To4() != nil {
 			return fmt.Errorf("%w: dns %q", ErrMalformedReply, p.DNS)
+		}
+	}
+
+	if p.PresharedKey != "" {
+		// the key itself stays out of the error
+		if err := new(PresharedKey).UnmarshalText([]byte(p.PresharedKey)); err != nil {
+			return fmt.Errorf("%w: preshared key", ErrMalformedReply)
 		}
 	}
 
@@ -147,6 +164,8 @@ type tokenAuthPacket struct {
 	Pubkey      string `json:"pubkey"`
 	OrgSlug     string `json:"org_slug"`
 	NetworkName string `json:"network_name,omitempty"`
+	// PSK asks the gateway for a preshared key.
+	PSK bool `json:"psk,omitempty"`
 }
 
 type tokenRefresh struct {
@@ -161,6 +180,7 @@ type tokenResult struct {
 	DNS       string `json:"dns,omitempty"`
 	ExpiresAt int64  `json:"expires_at,omitempty"`
 	Direct    string `json:"direct,omitempty"`
+	PSK       string `json:"psk,omitempty"`
 	Code      string `json:"code,omitempty"`
 	Error     string `json:"error,omitempty"`
 }
@@ -312,6 +332,7 @@ func tokenExchange(conn net.Conn, auth *TokenAuth, token string) (*TokenProvisio
 		Pubkey:      auth.Pubkey,
 		OrgSlug:     auth.OrgSlug,
 		NetworkName: auth.NetworkName,
+		PSK:         true,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("write auth packet: %w", err)
@@ -329,6 +350,7 @@ func tokenExchange(conn net.Conn, auth *TokenAuth, token string) (*TokenProvisio
 			PeerIP:        res.PeerIP,
 			DNS:           res.DNS,
 			ExpiresAt:     time.Unix(res.ExpiresAt, 0),
+			PresharedKey:  res.PSK,
 			token:         token,
 		}
 		// optional, and only ever a shortcut: ignore one we can't use

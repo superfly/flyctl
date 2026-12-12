@@ -413,16 +413,11 @@ func Start(ctx context.Context, appName string, machine *fly.Machine) (err error
 	res, err := flapsutil.ClientFromContext(ctx).Start(ctx, appName, machine.ID, machine.LeaseNonce)
 	if err != nil {
 		// TODO(dov): just do the clone
-		switch {
-		case !startTimedOutWhileStarting(err) && strings.Contains(err.Error(), " for machine"):
+		if !command.IsLookupNotFound(err) && !startTimedOutWhileStarting(err) && strings.Contains(err.Error(), " for machine") {
 			return fmt.Errorf("could not start machine due to lack of capacity. Try 'flyctl machine clone %s -a %s'", machine.ID, appconfig.NameFromContext(ctx))
-		default:
-			if err := rewriteMachineNotFoundErrors(ctx, err, machine.ID); err != nil {
-				return err
-			}
-
-			return fmt.Errorf("could not start machine %s: %w", machine.ID, err)
 		}
+
+		return machineLookupError(ctx, appName, fmt.Errorf("could not start machine %s: %w", machine.ID, err))
 	}
 
 	if res.Status == "error" {

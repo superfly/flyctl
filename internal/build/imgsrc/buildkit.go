@@ -2,6 +2,7 @@ package imgsrc
 
 import (
 	"context"
+	"crypto/ed25519"
 	"errors"
 	"fmt"
 	"io"
@@ -19,7 +20,6 @@ import (
 	dockerclient "github.com/docker/docker/client"
 	"github.com/moby/buildkit/client"
 	gatewaypb "github.com/moby/buildkit/frontend/gateway/pb"
-	"github.com/moby/buildkit/session"
 	"github.com/moby/buildkit/session/auth"
 	"github.com/moby/buildkit/util/grpcerrors"
 	"github.com/moby/buildkit/util/progress/progressui"
@@ -47,14 +47,23 @@ func buildkitEnabled(docker *dockerclient.Client) (buildkitEnabled bool, err err
 	return buildkitEnabled, nil
 }
 
-func newBuildkitAuthProvider(tokenGetter func() string) session.Attachable {
-	return &buildkitAuthProvider{
-		tokenGetter: tokenGetter,
+func newBuildkitAuthProvider(tokenGetter func() string) *buildkitAuthProvider {
+	ap := &buildkitAuthProvider{tokenGetter: tokenGetter}
+	if os.Getenv("FLY_BUILD_DOCKER_AUTH") == ghcrHost {
+		ap.ghcrClient = &http.Client{
+			Timeout: 30 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return errors.New("unexpected GHCR token redirect")
+			},
+		}
 	}
+
+	return ap
 }
 
 type buildkitAuthProvider struct {
 	tokenGetter func() string
+	ghcrClient  *http.Client
 }
 
 func (ap *buildkitAuthProvider) Register(server *grpc.Server) {
@@ -62,26 +71,42 @@ func (ap *buildkitAuthProvider) Register(server *grpc.Server) {
 }
 
 func (ap *buildkitAuthProvider) Credentials(ctx context.Context, req *auth.CredentialsRequest) (*auth.CredentialsResponse, error) {
-	token := ""
-	if ap.tokenGetter != nil {
-		token = ap.tokenGetter()
+	host := req.Host
+	// An empty credential would let BuildKit reuse an anonymous session's
+	// cached authorizer, bypassing FetchToken. Never share the Docker login.
+	if ap.ghcrClient != nil && host == ghcrHost {
+		return nil, status.Error(codes.Unavailable, "GHCR requires client-side token exchange")
 	}
-	auths := authConfigs(token)
-	res := &auth.CredentialsResponse{}
-	if a, ok := auths[req.Host]; ok {
-		res.Username = a.Username
-		res.Secret = a.Password
+	if host == "" {
+		return &auth.CredentialsResponse{}, nil
+	}
+	if fly := registryAuth(""); host == fly.ServerAddress || host == flyMirrorRegistry() {
+		if ap.tokenGetter != nil {
+			fly.Password = ap.tokenGetter()
+		}
+		return &auth.CredentialsResponse{Username: fly.Username, Secret: fly.Password}, nil
+	}
+	if host == dockerHubConfigKey {
+		if hub, ok := dockerHubAuth(); ok {
+			return &auth.CredentialsResponse{Username: hub.Username, Secret: hub.Password}, nil
+		}
 	}
 
-	return res, nil
-}
-
-func (ap *buildkitAuthProvider) FetchToken(ctx context.Context, req *auth.FetchTokenRequest) (*auth.FetchTokenResponse, error) {
-	return nil, status.Errorf(codes.Unavailable, "client side tokens disabled")
+	return &auth.CredentialsResponse{}, nil
 }
 
 func (ap *buildkitAuthProvider) GetTokenAuthority(ctx context.Context, req *auth.GetTokenAuthorityRequest) (*auth.GetTokenAuthorityResponse, error) {
-	return nil, status.Errorf(codes.Unavailable, "client side tokens disabled")
+	if ap.ghcrClient == nil || req.Host != ghcrHost {
+		return nil, status.Error(codes.Unavailable, "client side tokens disabled")
+	}
+	// A fresh authority selects FetchToken without sharing cached tokens
+	// between builds. We deliberately decline cross-session verification.
+	publicKey, _, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		return nil, err
+	}
+
+	return &auth.GetTokenAuthorityResponse{PublicKey: publicKey}, nil
 }
 
 func (ap *buildkitAuthProvider) VerifyTokenAuthority(ctx context.Context, req *auth.VerifyTokenAuthorityRequest) (*auth.VerifyTokenAuthorityResponse, error) {
@@ -112,10 +137,12 @@ func newDisplay(statusCh chan *client.SolveStatus) func() error {
 // always refuse it over HTTPS. Docker returns it untyped, so match the text.
 const h2cUpgradeFailure = "unable to upgrade to h2c, received 500"
 
+var errBuilderHTTPSUnsupported = errors.New("builder does not support HTTPS")
+
 // IsBuilderHTTPSUnsupported reports whether err is an org builder refusing
 // BuildKit over HTTPS. A build that fails this way never started.
 func IsBuilderHTTPSUnsupported(err error) bool {
-	return err != nil && strings.Contains(err.Error(), h2cUpgradeFailure)
+	return errors.Is(err, errBuilderHTTPSUnsupported) || (err != nil && strings.Contains(err.Error(), h2cUpgradeFailure))
 }
 
 // IsBuildFailure reports whether err is a RUN step that ran on the builder and

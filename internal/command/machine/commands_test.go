@@ -15,11 +15,14 @@ import (
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
+	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/mock"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -38,7 +41,7 @@ func newLeaseFake(t *testing.T) *leaseFake {
 	f.GetFunc = func(_ context.Context, app, id string) (*fly.Machine, error) {
 		assert.Equal(t, testApp, app)
 		if id == "missing" {
-			return nil, errors.New("machine not found")
+			return nil, &flaps.FlapsError{OriginalError: errors.New("machine not found"), ResponseStatusCode: 404}
 		}
 
 		return &fly.Machine{ID: id, State: "started", HostStatus: fly.HostStatusOk, Version: "v1"}, nil
@@ -75,6 +78,59 @@ func runCommand(t *testing.T, cmd *cobra.Command, run func(context.Context) erro
 	err := run(ctx)
 
 	return out.String(), err
+}
+
+func TestMachineMissingAfterSelection(t *testing.T) {
+	for _, tc := range []struct {
+		cmd *cobra.Command
+		run func(context.Context) error
+	}{
+		{newStop(), runMachineStop},
+		{newStart(), runMachineStart},
+		{newSuspend(), runMachineSuspend},
+		{newKill(), runMachineKill},
+		{newDestroy(), runMachineDestroy},
+	} {
+		t.Run(tc.cmd.Name(), func(t *testing.T) {
+			client := newLeaseFake(t)
+			refusal := &flaps.FlapsError{ResponseStatusCode: 404, OriginalError: errors.New("machine not found")}
+			attempts := 0
+			fail := func() error {
+				attempts++
+				return refusal
+			}
+			client.StopFunc = func(context.Context, string, fly.StopMachineInput, string) error { return fail() }
+			client.StartFunc = func(context.Context, string, string, string) (*fly.MachineStartResponse, error) {
+				refusal.OriginalError = errors.New("no record for machine one")
+				return nil, fail()
+			}
+			client.SuspendFunc = func(context.Context, string, string, string) error { return fail() }
+			client.KillFunc = func(context.Context, string, string) error { return fail() }
+			client.GetAppFunc = func(context.Context, string) (*flaps.App, error) {
+				return &flaps.App{Name: testApp}, nil
+			}
+			client.DestroyFunc = func(context.Context, string, fly.RemoveMachineInput, string) error { return fail() }
+
+			args := []string{"one"}
+			if tc.cmd.Name() == "destroy" {
+				args = append(args, "--force")
+			}
+			_, err := runCommand(t, tc.cmd, func(ctx context.Context) error {
+				return tc.run(appconfig.WithNameSource(ctx, testApp, "FLY_APP"))
+			}, client, args...)
+			require.Equal(t, 1, attempts)
+			var apiErr *flaps.FlapsError
+			require.ErrorAs(t, err, &apiErr)
+			require.Same(t, refusal, apiErr)
+			require.Equal(t, tracing.WorkflowErrorMachineNotFound, tracing.WorkflowErrorCodeFor(err))
+			require.ErrorContains(t, err, "one")
+			hint := flyerr.GetErrorSuggestion(err)
+			require.Contains(t, hint, `Selected app "test-app" from FLY_APP`)
+			require.Contains(t, hint, "fly machine list --app test-app")
+			require.Contains(t, hint, "--app APP_NAME")
+			require.ElementsMatch(t, client.acquired, client.released)
+		})
+	}
 }
 
 func TestRunMachineStop(t *testing.T) {
@@ -130,7 +186,9 @@ func TestRunMachineStopDefaultsAndErrors(t *testing.T) {
 
 	t.Run("unknown machine names the app", func(t *testing.T) {
 		_, err := runCommand(t, newStop(), runMachineStop, newLeaseFake(t), "missing")
-		require.EqualError(t, err, "machine missing was not found in app 'test-app'")
+		require.ErrorIs(t, err, flaps.ErrFlapsNotFound)
+		require.ErrorContains(t, err, "could not get machine missing")
+		require.Contains(t, flyerr.GetErrorSuggestion(err), "fly machine list --app test-app")
 	})
 
 	t.Run("wait timeout", func(t *testing.T) {
@@ -393,6 +451,21 @@ func TestRunMachineList(t *testing.T) {
 	client.ListFunc = func(context.Context, string, string) ([]*fly.Machine, error) { return nil, errors.New("flaps down") }
 	_, err = runCommand(t, newList(), runMachineList, client)
 	require.EqualError(t, err, "flaps down")
+	require.Empty(t, flyerr.GetErrorSuggestion(err))
+
+	// A failed Machine lookup already suggested listing this app's Machines.
+	// If that list is also unavailable, direct the user to their apps.
+	client.ListFunc = func(context.Context, string, string) ([]*fly.Machine, error) {
+		return nil, flaps.ErrFlapsNotFound
+	}
+	out, err = runCommand(t, newList(), runMachineList, client, "--json")
+	require.Empty(t, out)
+	require.ErrorIs(t, err, flaps.ErrFlapsNotFound)
+	hint := flyerr.GetErrorSuggestion(err)
+	require.Contains(t, hint, testApp)
+	require.Contains(t, hint, "fly apps list")
+	require.Contains(t, hint, "--app APP_NAME")
+	require.NotContains(t, hint, "fly machine list")
 }
 
 func TestRunEgressIPs(t *testing.T) {
@@ -433,4 +506,38 @@ func TestRunEgressIPs(t *testing.T) {
 	}
 	_, err = run(newListEgressIps(), runListEgressIps)
 	require.EqualError(t, err, "graphql down")
+}
+
+func TestCloneMissingMachinePreservesAppSource(t *testing.T) {
+	cmd := newClone()
+	require.NoError(t, cmd.ParseFlags([]string{"missing", "--app", testApp}))
+	ios, _, _, _ := iostreams.Test()
+	ctx := flag.NewContext(iostreams.NewContext(t.Context(), ios), cmd.Flags())
+	ctx = appconfig.WithConfig(ctx, &appconfig.Config{AppName: "config-app"})
+	ctx, err := command.RequireAppName(ctx)
+	require.NoError(t, err)
+	ctx = flapsutil.NewContextWithClient(ctx, newLeaseFake(t))
+
+	err = runMachineClone(ctx)
+	require.ErrorIs(t, err, flaps.ErrFlapsNotFound)
+	require.Contains(t, flyerr.GetErrorSuggestion(err), `Selected app "test-app" from --app`)
+}
+
+func TestMachineStatusWithoutSelectedApp(t *testing.T) {
+	for _, machine := range []*fly.GqlMachine{nil, {}, {App: &fly.AppCompact{}}} {
+		cmd := newStatus()
+		require.NoError(t, cmd.ParseFlags([]string{"missing"}))
+		ios, _, _, _ := iostreams.Test()
+		ctx := flag.NewContext(iostreams.NewContext(t.Context(), ios), cmd.Flags())
+		ctx = flyutil.NewContextWithClient(ctx, &mock.Client{GetMachineFunc: func(_ context.Context, id string) (*fly.GqlMachine, error) {
+			require.Equal(t, "missing", id)
+			return machine, nil
+		}})
+		err := runMachineStatus(ctx)
+		require.ErrorContains(t, err, "could not determine app for machine missing")
+		hint := flyerr.GetErrorSuggestion(err)
+		require.Contains(t, hint, "fly apps list")
+		require.Contains(t, hint, "--app APP_NAME")
+		require.NotContains(t, hint, "Selected app")
+	}
 }

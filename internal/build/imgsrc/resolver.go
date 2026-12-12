@@ -175,7 +175,7 @@ type Resolver struct {
 	// dockerfileMaterializer is shared by deploy retries so a remote Dockerfile
 	// is fetched once and reused across builder connection failover.
 	dockerfileMaterializer *DockerfileMaterializer
-	depotFallback          bool
+	depotFallback          *DepotFallback
 }
 
 type StopSignal struct {
@@ -264,7 +264,9 @@ func (r *Resolver) BuildImage(ctx context.Context, streams *iostreams.IOStreams,
 		return nil, err
 	}
 
-	if opts.Tag == "" {
+	if r.depotFallback.usingDocker() {
+		opts = *r.depotFallback.dockerOptions
+	} else if opts.Tag == "" {
 		opts.Tag = NewDeploymentTag(opts.AppName, opts.ImageLabel)
 	}
 
@@ -289,7 +291,9 @@ func (r *Resolver) BuildImage(ctx context.Context, streams *iostreams.IOStreams,
 		return nil, fmt.Errorf("invalid depot-scope value. must be 'org' or 'app'")
 	}
 
-	if r.provisioner.UseBuildkit() {
+	if r.depotFallback.usingDocker() {
+		strategies = append(strategies, &dockerfileBuilder{})
+	} else if r.provisioner.UseBuildkit() {
 		strategies = append(strategies, NewBuildkitBuilder(flag.GetBuildkitAddr(ctx), r.provisioner, r.connectOverWireguard))
 	} else if r.dockerFactory.mode.UseNixpacks() {
 		flapsClient := flapsutil.ClientFromContext(ctx)
@@ -304,7 +308,7 @@ func (r *Resolver) BuildImage(ctx context.Context, streams *iostreams.IOStreams,
 		strategies = append(strategies, &nixpacksBuilder{provisioner: NewProvisionerUiexOrg(org)})
 	} else if (r.dockerFactory.mode.UseDepot() && !r.dockerFactory.mode.UseManagedBuilder()) && len(opts.Buildpacks) == 0 && opts.Builder == "" && opts.BuiltIn == "" {
 		strategies = append(strategies, &DepotBuilder{Scope: builderScope})
-		if r.depotFallback && (r.dockerFactory.mode.AllowLocal() || r.dockerFactory.mode.AllowRemote()) {
+		if r.depotFallback != nil && (r.dockerFactory.mode.AllowLocal() || r.dockerFactory.mode.AllowRemote()) {
 			strategies = append(strategies, &dockerfileBuilder{})
 		}
 	} else {
@@ -330,7 +334,7 @@ func (r *Resolver) buildImageWithStrategies(ctx context.Context, streams *iostre
 	if err != nil {
 		terminal.Warnf("failed to create build in graphql: %v\n", err)
 	}
-	for _, s := range strategies {
+	for i, s := range strategies {
 		terminal.Debugf("Trying '%s' strategy\n", s.Name())
 		bld.ResetTimings()
 		bld.BuildAndPushStart()
@@ -340,10 +344,12 @@ func (r *Resolver) buildImageWithStrategies(ctx context.Context, streams *iostre
 		if err != nil {
 			bld.BuildAndPushFinish()
 			bld.FinishStrategy(s, true /* failed */, err, note)
-			if s.Name() == "depot.dev" && r.depotFallback &&
-				bld.BuilderMeta.DepotConnectionStage == "tls_handshake" &&
-				!contextEnded(ctx) && isDepotTLSHandshakeEOFFallback(err) {
-				fmt.Fprintln(streams.ErrOut, "Depot builder connection failed; retrying with a Docker builder...")
+			if s.Name() == "depot.dev" && r.depotFallback != nil && i+1 < len(strategies) &&
+				!contextEnded(ctx) && isDepotFallbackError(err) {
+				if errors.Is(err, errDepotWorkerDeadline) {
+					r.depotFallback.dockerOptions = &opts
+				}
+				fmt.Fprintln(streams.ErrOut, "Depot builder setup failed; retrying with a Docker builder...")
 				continue
 			}
 			r.finishBuild(ctx, bld, true /* failed */, err.Error(), nil)
@@ -906,9 +912,19 @@ func WithDockerfileMaterializer(materializer *DockerfileMaterializer) func(resol
 	}
 }
 
-func WithDepotFallback(enabled bool) func(resolver *Resolver) {
+// DepotFallback is shared across a deploy's builder transport retries. After a
+// worker acquisition timeout, those retries continue the same Docker build.
+type DepotFallback struct {
+	dockerOptions *ImageOptions
+}
+
+func (f *DepotFallback) usingDocker() bool {
+	return f != nil && f.dockerOptions != nil
+}
+
+func WithDepotFallback(fallback *DepotFallback) func(resolver *Resolver) {
 	return func(resolver *Resolver) {
-		resolver.depotFallback = enabled
+		resolver.depotFallback = fallback
 	}
 }
 
@@ -929,7 +945,7 @@ func NewResolver(
 		opt(resolver)
 	}
 
-	resolver.dockerFactory = newDockerClientFactory(daemonType, apiClient, appName, iostreams, connectOverWireguard, recreateBuilder)
+	resolver.dockerFactory = newDockerClientFactory(daemonType, apiClient, appName, iostreams, connectOverWireguard, recreateBuilder, resolver.depotFallback)
 
 	return resolver
 }
