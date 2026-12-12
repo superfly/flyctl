@@ -71,7 +71,7 @@ func TestFlyDeployHA(t *testing.T) {
 	appName := f.CreateRandomAppName()
 
 	f.Fly(
-		"launch --now --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false",
+		"launch --vm-size shared-cpu-1x --now --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false",
 		f.OrgSlug(), appName, f.PrimaryRegion(),
 	)
 	f.Fly("scale count 1 --region %s --yes", f.SecondaryRegion())
@@ -111,7 +111,7 @@ func TestFlyDeploy_AddNewMount(t *testing.T) {
 	appName := f.CreateRandomAppName()
 
 	f.Fly(
-		"launch --now --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false",
+		"launch --vm-size shared-cpu-1x --now --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false",
 		f.OrgSlug(), appName, f.PrimaryRegion(),
 	)
 
@@ -140,7 +140,7 @@ func TestFlyDeployHAPlacement(t *testing.T) {
 	appName := f.CreateRandomAppName()
 
 	f.Fly(
-		"launch --org %s --name %s --region %s --image nginx --internal-port 80 --ha",
+		"launch --vm-size shared-cpu-1x --org %s --name %s --region %s --image nginx --internal-port 80 --ha",
 		f.OrgSlug(), appName, f.PrimaryRegion(),
 	)
 
@@ -152,7 +152,7 @@ func TestFlyDeploy_DeployToken_Simple(t *testing.T) {
 
 	f := testlib.NewTestEnvFromEnv(t)
 	appName := f.CreateRandomAppName()
-	f.Fly("launch --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false", f.OrgSlug(), appName, f.PrimaryRegion())
+	f.Fly("launch --vm-size shared-cpu-1x --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false", f.OrgSlug(), appName, f.PrimaryRegion())
 
 	useShortLivedDeployToken(t, f)
 	f.Fly("deploy --buildkit --remote-only")
@@ -164,7 +164,7 @@ func TestFlyDeploy_DeployToken_FailingSmokeCheck(t *testing.T) {
 	f := testlib.NewTestEnvFromEnv(t)
 
 	appName := f.CreateRandomAppName()
-	f.Fly("launch --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false", f.OrgSlug(), appName, f.PrimaryRegion())
+	f.Fly("launch --vm-size shared-cpu-1x --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false", f.OrgSlug(), appName, f.PrimaryRegion())
 	appConfig := f.ReadFile("fly.toml")
 	appConfig += `
 [experimental]
@@ -185,7 +185,7 @@ func TestFlyDeploy_DeployToken_FailingReleaseCommand(t *testing.T) {
 	f := testlib.NewTestEnvFromEnv(t)
 
 	appName := f.CreateRandomAppName()
-	f.Fly("launch --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false", f.OrgSlug(), appName, f.PrimaryRegion())
+	f.Fly("launch --vm-size shared-cpu-1x --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false", f.OrgSlug(), appName, f.PrimaryRegion())
 	appConfig := f.ReadFile("fly.toml")
 	appConfig += `
 [deploy]
@@ -207,7 +207,7 @@ func TestFlyDeploy_Dockerfile(t *testing.T) {
 	appName := f.CreateRandomAppName()
 	f.WriteFile("Dockerfile", `FROM nginx
 ENV PREFLIGHT_TEST=true`)
-	f.Fly("launch --org %s --name %s --region %s --internal-port 80 --ha=false --now", f.OrgSlug(), appName, f.PrimaryRegion())
+	f.Fly("launch --vm-size shared-cpu-1x --org %s --name %s --region %s --internal-port 80 --ha=false --now", f.OrgSlug(), appName, f.PrimaryRegion())
 
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
 		// A failed attempt (transient WireGuard API 500, SSH server not up yet)
@@ -233,7 +233,7 @@ func TestFlyDeploySlowMetrics(t *testing.T) {
 	appName := f.CreateRandomAppName()
 
 	f.Fly(
-		"launch --now --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false",
+		"launch --vm-size shared-cpu-1x --now --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false",
 		f.OrgSlug(), appName, f.PrimaryRegion(),
 	)
 
@@ -327,7 +327,7 @@ func TestFlyDeploy_DeployMachinesCheck(t *testing.T) {
 	f := testlib.NewTestEnvFromEnv(t)
 
 	appName := f.CreateRandomAppName()
-	f.Fly("launch --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false", f.OrgSlug(), appName, f.PrimaryRegion())
+	f.Fly("launch --vm-size shared-cpu-1x --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false", f.OrgSlug(), appName, f.PrimaryRegion())
 	appConfig := f.ReadFile("fly.toml")
 	appConfig += `
 		[[http_service.machine_checks]]
@@ -351,7 +351,7 @@ func TestFlyDeploy_NoServiceDeployMachinesCheck(t *testing.T) {
 	f := testlib.NewTestEnvFromEnv(t)
 
 	appName := f.CreateRandomAppName()
-	f.Fly("launch --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false", f.OrgSlug(), appName, f.PrimaryRegion())
+	f.Fly("launch --vm-size shared-cpu-1x --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false", f.OrgSlug(), appName, f.PrimaryRegion())
 	appConfig := f.ReadFile("fly.toml")
 	appConfig += `
 		[[machine_checks]]
@@ -415,7 +415,7 @@ func TestDeployManifest(t *testing.T) {
 	f := testlib.NewTestEnvFromEnv(t)
 
 	appName := f.CreateRandomAppName()
-	f.Fly("launch --org %s --name %s --region %s --image nginx:latest --internal-port 80 --ha=false --strategy rolling", f.OrgSlug(), appName, f.PrimaryRegion())
+	f.Fly("launch --vm-size shared-cpu-1x --org %s --name %s --region %s --image nginx:latest --internal-port 80 --ha=false --strategy rolling", f.OrgSlug(), appName, f.PrimaryRegion())
 
 	manifestPath := filepath.Join(f.WorkDir(), "manifest.json")
 
@@ -511,7 +511,7 @@ func TestFlyDeploy_BlueGreen_StoppedMachines(t *testing.T) {
 		f := testlib.NewTestEnvFromEnv(t)
 		appName := f.CreateRandomAppName()
 
-		f.Fly("launch --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false",
+		f.Fly("launch --vm-size shared-cpu-1x --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false",
 			f.OrgSlug(), appName, f.PrimaryRegion())
 
 		// Add a service health check so bluegreen actually waits for check results.
