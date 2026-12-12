@@ -3,6 +3,7 @@
 package update
 
 import (
+	"bytes"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -31,7 +32,7 @@ func installUnixReleaseFiles(target string, binary []byte) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
-	tmpBinary, err := writeUnixUpgradeTemp(dir, filepath.Base(target), binary)
+	tmpBinary, err := writeUpgradeTemp(dir, filepath.Base(target), bytes.NewReader(binary))
 	if err != nil {
 		return err
 	}
@@ -73,32 +74,4 @@ func replaceWithSymlink(target, destination string) error {
 	}
 
 	return nil
-}
-
-func writeUnixUpgradeTemp(dir, name string, data []byte) (path string, err error) {
-	f, err := os.CreateTemp(dir, "."+name+"-upgrade-*")
-	if err != nil {
-		return "", err
-	}
-	path = f.Name()
-	defer func() {
-		if err != nil {
-			_ = f.Close()
-			_ = os.Remove(path)
-		}
-	}()
-	if _, err = f.Write(data); err != nil {
-		return "", err
-	}
-	if err = f.Sync(); err != nil {
-		return "", err
-	}
-	if err = f.Chmod(0o755); err != nil {
-		return "", err
-	}
-	if err = f.Close(); err != nil {
-		return "", err
-	}
-
-	return path, nil
 }

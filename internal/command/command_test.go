@@ -23,6 +23,7 @@ import (
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/internal/appconfig"
+	"github.com/superfly/flyctl/internal/buildinfo"
 	"github.com/superfly/flyctl/internal/cache"
 	"github.com/superfly/flyctl/internal/cmdutil/preparers"
 	"github.com/superfly/flyctl/internal/config"
@@ -110,7 +111,7 @@ func (f upgradeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
 }
 
-func TestPromptAndAutoUpdateGitHubUnavailable(t *testing.T) {
+func TestPromptAndAutoUpdateRefresh(t *testing.T) {
 	for _, key := range []string{"CI", "GITHUB_ACTIONS", "CONTINUOUS_INTEGRATION", "BUILD_NUMBER", "RUN_ID"} {
 		t.Setenv(key, "")
 		require.NoError(t, os.Unsetenv(key))
@@ -126,21 +127,29 @@ func TestPromptAndAutoUpdateGitHubUnavailable(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		ext = ".zip"
 	}
-	asset := "flyctl_9999.1.1_" + platform + "_" + arch + ext
-	release := `{"version":"v9999.1.1","download_url":"https://github.com/superfly/flyctl/releases/download/v9999.1.1/` + asset + `"}`
 	original := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = original })
 
+	current := buildinfo.Version()
+	next := current
+	next.Patch++
 	for _, tc := range []struct {
-		name                      string
+		name, fresh               string
 		yanked, silent, interrupt bool
+		skipDownload              bool
 	}{
-		{name: "stale"},
-		{name: "JSON", silent: true},
-		{name: "yanked", yanked: true},
-		{name: "interrupted", interrupt: true},
+		{name: "stale", fresh: "9999.1.1"},
+		{name: "JSON", fresh: "9999.1.1", silent: true},
+		{name: "yanked", fresh: next.String(), yanked: true},
+		{name: "interrupted", fresh: "9999.1.1", interrupt: true},
+		{name: "older", fresh: "0.0.0", skipDownload: true},
+		{name: "same", fresh: current.String(), skipDownload: true},
+		{name: "one patch behind", fresh: next.String(), skipDownload: true},
+		{name: "yanked without replacement", fresh: current.String(), yanked: true, skipDownload: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			asset := "flyctl_" + tc.fresh + "_" + platform + "_" + arch + ext
+			release := fmt.Sprintf(`{"version":"v%[1]s","download_url":"https://github.com/superfly/flyctl/releases/download/v%[1]s/%[2]s"}`, tc.fresh, asset)
 			c := cache.New()
 			c.SetLatestRelease(c.Channel(), &update.Release{Version: "v9999.1.1"})
 			if tc.yanked {
@@ -167,8 +176,22 @@ func TestPromptAndAutoUpdateGitHubUnavailable(t *testing.T) {
 			})
 
 			got, err := promptAndAutoUpdate(ctx)
-			require.Equal(t, []string{"api.fly.io", "api.github.com"}, hosts)
 			assert.Empty(t, out.String())
+			if tc.skipDownload {
+				require.Equal(t, []string{"api.fly.io"}, hosts)
+				if tc.yanked {
+					assert.ErrorContains(t, err, "no newer release")
+					assert.Nil(t, got)
+				} else {
+					require.NoError(t, err)
+					assert.Same(t, ctx, got)
+					assert.Equal(t, "v"+tc.fresh, c.LatestRelease().Version)
+					assert.Empty(t, stderr.String())
+				}
+
+				return
+			}
+			require.Equal(t, []string{"api.fly.io", "api.github.com"}, hosts)
 			switch {
 			case tc.yanked:
 				assert.ErrorContains(t, err, "403 Forbidden")

@@ -15,6 +15,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"path"
 	"runtime"
 	"strings"
@@ -232,6 +233,35 @@ func releaseTransferError(err error) error {
 	}
 
 	return err
+}
+
+func writeUpgradeTemp(dir, name string, data io.Reader) (string, error) {
+	f, err := os.CreateTemp(dir, "."+name+"-upgrade-*")
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		if err != nil {
+			_ = f.Close()
+			_ = os.Remove(f.Name())
+		}
+	}()
+	if _, err = io.Copy(f, data); err != nil {
+		return "", err
+	}
+	if err = f.Sync(); err != nil {
+		return "", err
+	}
+	if runtime.GOOS != "windows" {
+		if err = f.Chmod(0o755); err != nil {
+			return "", err
+		}
+	}
+	if err = f.Close(); err != nil {
+		return "", err
+	}
+
+	return f.Name(), nil
 }
 
 func manualUpgradeCommand() string {

@@ -454,6 +454,19 @@ func promptAndAutoUpdate(ctx context.Context) (context.Context, error) {
 
 				return ctx, nil
 			}
+			// A release may have been withdrawn since the cache was populated.
+			latest, err = version.Parse(latestRel.Version)
+			if err != nil {
+				return nil, fmt.Errorf("invalid refreshed flyctl version: %w", err)
+			}
+			if !latest.Newer(current) || (versionInvalidMsg == "" && !current.SignificantlyBehind(latest)) {
+				if versionInvalidMsg != "" {
+					return nil, errors.New("the installed flyctl version is invalid and no newer release is available")
+				}
+				cache.SetLatestRelease(cache.Channel(), latestRel)
+
+				return ctx, nil
+			}
 			if !silent {
 				fmt.Fprintln(io.ErrOut, colorize.Green(fmt.Sprintf("Automatically updating %s -> %s.", current, latestRel.Version)))
 			}

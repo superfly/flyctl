@@ -1,6 +1,7 @@
 package update
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"os"
@@ -38,7 +39,7 @@ func installWindowsReleaseFiles(dir string, binary, wintun []byte) (err error) {
 	}
 	temps := make([]string, len(files))
 	for i, file := range files {
-		temps[i], err = writeUpgradeTemp(dir, filepath.Base(file.path), file.data)
+		temps[i], err = writeUpgradeTemp(dir, filepath.Base(file.path), bytes.NewReader(file.data))
 		if err != nil {
 			for _, temp := range temps {
 				_ = os.Remove(temp)
@@ -86,29 +87,4 @@ func installWindowsReleaseFiles(dir string, binary, wintun []byte) (err error) {
 	}
 
 	return nil
-}
-
-func writeUpgradeTemp(dir, name string, data []byte) (path string, err error) {
-	f, err := os.CreateTemp(dir, "."+name+"-upgrade-*")
-	if err != nil {
-		return "", err
-	}
-	path = f.Name()
-	defer func() {
-		if err != nil {
-			_ = f.Close()
-			_ = os.Remove(path)
-		}
-	}()
-	if _, err = f.Write(data); err != nil {
-		return "", err
-	}
-	if err = f.Sync(); err != nil {
-		return "", err
-	}
-	if err = f.Close(); err != nil {
-		return "", err
-	}
-
-	return path, nil
 }

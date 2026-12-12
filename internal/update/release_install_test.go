@@ -12,9 +12,11 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"runtime"
 	"strings"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -25,6 +27,17 @@ type roundTripFunc func(*http.Request) (*http.Response, error)
 
 func (f roundTripFunc) RoundTrip(req *http.Request) (*http.Response, error) {
 	return f(req)
+}
+
+func TestWriteUpgradeTempRemovesPartialFile(t *testing.T) {
+	dir := t.TempDir()
+	data := io.MultiReader(strings.NewReader("partial"), iotest.ErrReader(io.ErrUnexpectedEOF))
+	path, err := writeUpgradeTemp(dir, "flyctl", data)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	assert.Empty(t, path)
+	files, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	assert.Empty(t, files)
 }
 
 func TestDownloadVerifiedRelease(t *testing.T) {
