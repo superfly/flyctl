@@ -38,20 +38,10 @@ func ParseProjectConfig(config *fly.MachineConfig, root, mc string) error {
 		return fmt.Errorf("invalid machine config source: %q", mc)
 	}
 
-	if err := json.Unmarshal(buf, config); err != nil {
-		return fmt.Errorf("invalid machine config %q: %w", mc, err)
-	}
-
-	return readLocalFiles(config, buf, root, base)
+	return decodeMachineConfig(config, buf, root, base)
 }
 
-// Unmarshalling onto an existing Machine reuses slice elements. Decode file
-// sources separately so an old raw_value cannot hide a new local_path.
-func readLocalFiles(config *fly.MachineConfig, buf []byte, root, base string) error {
-	if len(config.Files) == 0 && len(config.Containers) == 0 {
-		return nil
-	}
-
+func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root, base string) error {
 	type localFile struct {
 		fly.File
 		LocalPath string `json:"local_path"`
@@ -59,6 +49,7 @@ func readLocalFiles(config *fly.MachineConfig, buf []byte, root, base string) er
 	var source struct {
 		Files      []localFile `json:"files"`
 		Containers []struct {
+			Name  string      `json:"name"`
 			Files []localFile `json:"files"`
 		} `json:"containers"`
 	}
@@ -66,38 +57,75 @@ func readLocalFiles(config *fly.MachineConfig, buf []byte, root, base string) er
 		return fmt.Errorf("invalid machine files: %w", err)
 	}
 
-	apply := func(files []*fly.File, sources []localFile) error {
-		if len(files) != len(sources) {
-			return fmt.Errorf("inconsistent machine file list")
+	// JSON reuses slice elements by index. Match partial updates by guest
+	// path, and clear the old source when the update supplies a new one.
+	type localRead struct {
+		file *fly.File
+		path string
+	}
+	var reads []localRead
+	prepare := func(files []*fly.File, sources []localFile) []*fly.File {
+		if len(sources) == 0 {
+			return files
 		}
+		previous := make(map[string]*fly.File, len(files))
+		for _, f := range files {
+			if f != nil {
+				previous[f.GuestPath] = f
+			}
+		}
+		next := make([]*fly.File, len(sources))
 		for i, src := range sources {
-			if src.LocalPath != "" && src.RawValue == nil && src.SecretName == nil {
-				content, err := projectfile.Read(root, base, src.LocalPath)
-				if err != nil {
-					return fmt.Errorf("failed to read file at %s: %w", src.LocalPath, err)
+			file := &fly.File{}
+			if old := previous[src.GuestPath]; old != nil {
+				file.Mode = old.Mode
+				if src.LocalPath == "" && src.RawValue == nil && src.SecretName == nil && src.ImageConfig == nil {
+					*file = *old
 				}
-				src.RawValue = new(base64.StdEncoding.EncodeToString(content))
 			}
-			files[i] = &src.File
+			if src.LocalPath != "" && src.RawValue == nil && src.SecretName == nil {
+				reads = append(reads, localRead{file, src.LocalPath})
+			}
+			next[i] = file
 		}
 
-		return nil
+		return next
 	}
 
-	if len(source.Files) > 0 {
-		if err := apply(config.Files, source.Files); err != nil {
-			return err
+	config.Files = prepare(config.Files, source.Files)
+	if len(source.Containers) > 0 {
+		byName := make(map[string]*fly.ContainerConfig, len(config.Containers))
+		for _, c := range config.Containers {
+			if c != nil {
+				byName[c.Name] = c
+			}
 		}
+		containers := make([]*fly.ContainerConfig, len(source.Containers))
+		for i, c := range source.Containers {
+			old := byName[c.Name]
+			if c.Name == "" && i < len(config.Containers) {
+				old = config.Containers[i]
+			}
+			container := &fly.ContainerConfig{}
+			if old != nil {
+				*container = *old
+			}
+			container.Files = prepare(container.Files, c.Files)
+			containers[i] = container
+		}
+		config.Containers = containers
 	}
-	for i, container := range source.Containers {
-		if len(container.Files) > 0 {
-			if i >= len(config.Containers) || config.Containers[i] == nil {
-				return fmt.Errorf("missing container for machine files")
-			}
-			if err := apply(config.Containers[i].Files, container.Files); err != nil {
-				return err
-			}
+
+	if err := json.Unmarshal(buf, config); err != nil {
+		return fmt.Errorf("invalid machine config: %w", err)
+	}
+	// Apply local contents last, including when JSON specifies raw_value:null.
+	for _, read := range reads {
+		content, err := projectfile.Read(root, base, read.path)
+		if err != nil {
+			return fmt.Errorf("failed to read file at %s: %w", read.path, err)
 		}
+		read.file.RawValue = new(base64.StdEncoding.EncodeToString(content))
 	}
 
 	return nil
