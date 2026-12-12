@@ -13,6 +13,7 @@ import (
 	"github.com/logrusorgru/aurora"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/helpers"
+	"github.com/superfly/flyctl/internal/flag/flagctx"
 	"github.com/superfly/flyctl/internal/flag/validation"
 	"github.com/superfly/flyctl/internal/sentry"
 )
@@ -33,7 +34,7 @@ func (c *Config) Validate(ctx context.Context) (err error, extra_info string) {
 		c.validateChecksSection,
 		c.validateServicesSection,
 		c.validateProcessesSection,
-		c.validateMachineConversion,
+		func() (string, error) { return c.validateMachineConversion(ctx) },
 		c.validateConsoleCommand,
 		c.validateMounts,
 		c.validateCacheDisks,
@@ -248,9 +249,26 @@ func (c *Config) validateProcessesSection() (extraInfo string, err error) {
 	return extraInfo, err
 }
 
-func (c *Config) validateMachineConversion() (extraInfo string, err error) {
+// PreviewMachineConfig lets validation and launch planning skip overridden
+// Machine files before deploy reads file contents from flags.
+func (c Config) PreviewMachineConfig(ctx context.Context, group string) (*fly.MachineConfig, error) {
+	if flags, ok := flagctx.Lookup(ctx); ok && c.fileOverrides == nil {
+		for _, name := range []string{"file-local", "file-literal", "file-secret"} {
+			values, _ := flags.GetStringArray(name)
+			for _, value := range values {
+				if guest, _, ok := strings.Cut(value, "="); ok {
+					c.fileOverrides = append(c.fileOverrides, &fly.File{GuestPath: guest})
+				}
+			}
+		}
+	}
+
+	return c.ToMachineConfig(group, nil)
+}
+
+func (c *Config) validateMachineConversion(ctx context.Context) (extraInfo string, err error) {
 	for _, name := range c.ProcessNames() {
-		if _, vErr := c.ToMachineConfig(name, nil); vErr != nil {
+		if _, vErr := c.PreviewMachineConfig(ctx, name); vErr != nil {
 			extraInfo += fmt.Sprintf("Converting to machine in process group '%s' will fail because of: %s\n", name, vErr)
 			err = ErrInvalidApplicationConfig
 		}
@@ -269,7 +287,7 @@ func (c *Config) validateConsoleCommand() (extraInfo string, err error) {
 }
 
 func (c *Config) validateMounts() (extraInfo string, err error) {
-	if c.configFilePath == "--flatten--" && len(c.Mounts) > 1 {
+	if c.flattened && len(c.Mounts) > 1 {
 		extraInfo += fmt.Sprintf("group '%s' has more than one [[mounts]] section defined\n", c.defaultGroupName)
 		err = ErrInvalidApplicationConfig
 	}

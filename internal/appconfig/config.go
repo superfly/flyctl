@@ -16,6 +16,7 @@ import (
 	"github.com/superfly/flyctl/internal/dockerfileurl"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/launchdarkly"
+	"github.com/superfly/flyctl/internal/projectfile"
 )
 
 const (
@@ -92,10 +93,12 @@ type Config struct {
 	Metrics []*Metrics `toml:"metrics,omitempty" json:"metrics,omitempty"`
 
 	// MergedFiles is a list of files that have been merged from the app config and flags.
-	MergedFiles []*fly.File `toml:"-" json:"-"`
+	MergedFiles   []*fly.File `toml:"-" json:"-"`
+	fileOverrides []*fly.File
 
 	// Path to application configuration file, usually fly.toml.
 	configFilePath string
+	flattened      bool
 
 	// Set when it fails to unmarshal fly.toml into Config
 	v2UnmarshalError error
@@ -142,7 +145,8 @@ func (f File) toMachineFile() (*fly.File, error) {
 	}
 	switch {
 	case f.LocalPath != "":
-		content, err := os.ReadFile(f.LocalPath)
+		// deploy changes into the selected working directory before loading --config.
+		content, err := projectfile.Read(".", ".", f.LocalPath)
 		if err != nil {
 			return nil, fmt.Errorf("could not read file %s: %w", f.LocalPath, err)
 		}
@@ -436,9 +440,12 @@ func (c *Config) URL() *url.URL {
 // MergeFiles merges the provided files with the files in the config wherein the provided files
 // take precedence.
 func (c *Config) MergeFiles(files []*fly.File) error {
-	// First convert the Config files to Machine files.
+	// Skip every occurrence of an overridden guest path before opening files.
 	cfgFiles := make([]*fly.File, 0, len(c.Files))
 	for _, f := range c.Files {
+		if slices.ContainsFunc(files, func(file *fly.File) bool { return file.GuestPath == f.GuestPath }) {
+			continue
+		}
 		machineFile, err := f.toMachineFile()
 		if err != nil {
 			return err
@@ -452,8 +459,11 @@ func (c *Config) MergeFiles(files []*fly.File) error {
 	}
 	fly.MergeFiles(mConfig, files)
 
-	// Persist the merged files back to the config to be used later for deploying.
-	c.MergedFiles = mConfig.Files
+	// MergeFiles appends unmatched removals. Don't send those as empty files.
+	c.MergedFiles = slices.DeleteFunc(mConfig.Files, func(f *fly.File) bool {
+		return f.RawValue == nil && f.SecretName == nil && f.ImageConfig == nil
+	})
+	c.fileOverrides = files
 
 	return nil
 }

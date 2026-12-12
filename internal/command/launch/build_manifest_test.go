@@ -496,6 +496,17 @@ func (e *manifestEnv) buildManifestWithFlyToml(t *testing.T, files map[string]st
 	return e.buildManifestIn(t, dir, args...)
 }
 
+func TestBuildManifestFileOverride(t *testing.T) {
+	const conf = `app = "my-app"
+machine_config = '{"files":[{"guest_path":"/config","local_path":"../outside"}]}'`
+	res, err := newManifestEnv().buildManifestWithFlyToml(t, dockerfileApp, conf, "--copy-config", "--file-local", "/config=external")
+	require.NoError(t, err)
+	state, err := stateFromManifest(res.ctx, *res.manifest, res.cache, &recoverableErrorBuilder{})
+	require.NoError(t, err)
+	_, err = state.PlanSummary(res.ctx)
+	require.NoError(t, err)
+}
+
 func TestBuildManifestCompute(t *testing.T) {
 	t.Run("--vm-memory", func(t *testing.T) {
 		res, err := newManifestEnv().buildManifestFrom(t, "my-app", goApp, "--vm-memory", "2048")

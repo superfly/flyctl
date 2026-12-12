@@ -1,13 +1,17 @@
 package containerconfig
 
 import (
+	"bytes"
 	"encoding/base64"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
+	"github.com/superfly/flyctl/internal/logger"
+	"github.com/superfly/flyctl/terminal"
 )
 
 func TestParseComposeFileWithPath(t *testing.T) {
@@ -263,6 +267,65 @@ services:
 	// Verify containers were created
 	if len(mConfig.Containers) != 2 {
 		t.Errorf("Expected 2 containers, got %d", len(mConfig.Containers))
+	}
+}
+
+func TestComposeSkipsUnsupportedMounts(t *testing.T) {
+	var warnings bytes.Buffer
+	previous := terminal.DefaultLogger
+	terminal.DefaultLogger = logger.New(&warnings, logger.Warn, false)
+	t.Cleanup(func() { terminal.DefaultLogger = previous })
+
+	dir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "data"), 0o700))
+	for _, name := range []string{"declared", "undeclared", "app.conf"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(name), 0o600))
+	}
+	path := filepath.Join(dir, "compose.yml")
+	require.NoError(t, os.WriteFile(path, []byte(`services:
+  web:
+    image: example
+    volumes:
+      - ./data:/data
+      - .:/app
+      - /var/run/docker.sock:/var/run/docker.sock
+      - declared:/declared
+      - undeclared:/undeclared
+      - /anonymous
+      - ./nope.conf:/missing
+      - ./app.conf:/etc/app.conf:ro
+volumes:
+  declared: {}
+`), 0o600))
+	var m fly.MachineConfig
+	require.NoError(t, ParseComposeFileWithPath(&m, path))
+	require.Len(t, m.Containers, 1)
+	files := m.Containers[0].Files
+	require.Len(t, files, 1)
+	require.Equal(t, "/etc/app.conf", files[0].GuestPath)
+	require.Equal(t, base64.StdEncoding.EncodeToString([]byte("app.conf")), *files[0].RawValue)
+	for _, mount := range []string{"./data:/data", ".:/app", "/var/run/docker.sock", "./nope.conf:/missing"} {
+		require.Contains(t, warnings.String(), mount)
+	}
+}
+
+func TestComposeRejectsUnsafeFileMounts(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "compose.yml")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "large"), make([]byte, 1<<20+1), 0o600))
+	for _, name := range []string{"../shared.conf", "./large", "./link"} {
+		t.Run(name, func(t *testing.T) {
+			if name == "./link" {
+				if err := os.Symlink("compose.yml", filepath.Join(dir, "link")); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+			}
+			data := "services:\n  web:\n    image: example\n    volumes: ['" + name + ":/config']\n"
+			require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
+			var m fly.MachineConfig
+			require.ErrorContains(t, ParseComposeFileWithPath(&m, path), "project file")
+			require.Empty(t, m.Containers)
+		})
 	}
 }
 

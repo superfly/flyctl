@@ -1,0 +1,72 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	fly "github.com/superfly/fly-go"
+)
+
+func TestMachineJSONFileSources(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	path := filepath.Join(dir, "machine.json")
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "data"), []byte("abc"), 0o600))
+	require.NoError(t, os.WriteFile(path, []byte(`{"files":[
+		{"guest_path":"/local","local_path":"data","raw_value":null},
+		{"guest_path":"/literal","raw_value":"YWJj"},
+		{"guest_path":"/secret","secret_name":"EXAMPLE"}
+	]}`), 0o600))
+	var m fly.MachineConfig
+	require.NoError(t, ParseConfig(&m, path))
+	require.Len(t, m.Files, 3)
+	require.Equal(t, new("YWJj"), m.Files[0].RawValue)
+	require.Equal(t, "YWJj", *m.Files[1].RawValue)
+	require.Equal(t, "EXAMPLE", *m.Files[2].SecretName)
+	require.Error(t, ParseProjectConfig(&m, dir, path))
+}
+
+func TestMachineJSONFileUpdates(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "replacement"), []byte("new"), 0o600))
+	var m fly.MachineConfig
+	require.NoError(t, ParseConfig(&m, `{
+		"files":[{"guest_path":"/plain","raw_value":"b2xk","mode":384},{"guest_path":"/secret","secret_name":"EXAMPLE"}],
+		"containers":[{"name":"web","files":[{"guest_path":"/plain","secret_name":"WEB","mode":420}]}]
+	}`))
+	require.NoError(t, ParseConfig(&m, `{
+		"files":[{"guest_path":"/secret"},{"guest_path":"/plain","mode":420}],
+		"containers":[{"name":"web","files":[{"guest_path":"/plain"}]}]
+	}`))
+	require.Equal(t, &fly.File{GuestPath: "/secret", SecretName: new("EXAMPLE")}, m.Files[0])
+	require.Equal(t, &fly.File{GuestPath: "/plain", RawValue: new("b2xk"), Mode: 420}, m.Files[1])
+	require.Equal(t, &fly.File{GuestPath: "/plain", SecretName: new("WEB"), Mode: 420}, m.Containers[0].Files[0])
+
+	require.NoError(t, ParseProjectConfig(&m, dir, `{
+		"files":[{"guest_path":"/secret","local_path":"replacement"},{"guest_path":"/plain","secret_name":"NEW"}],
+		"containers":[{"name":"web","files":[{"guest_path":"/plain","local_path":"replacement","raw_value":null}]}]
+	}`))
+	require.Equal(t, &fly.File{GuestPath: "/secret", RawValue: new("bmV3")}, m.Files[0])
+	require.Equal(t, &fly.File{GuestPath: "/plain", SecretName: new("NEW"), Mode: 420}, m.Files[1])
+	require.Equal(t, &fly.File{GuestPath: "/plain", RawValue: new("bmV3"), Mode: 420}, m.Containers[0].Files[0])
+}
+
+func TestMachineJSONFilesStayWithContainer(t *testing.T) {
+	var m fly.MachineConfig
+	require.NoError(t, ParseConfig(&m, `{"containers":[
+		{"name":"web","image":"web:v1","files":[{"guest_path":"/config","secret_name":"WEB"}]},
+		{"name":"worker","image":"worker:v1","files":[{"guest_path":"/config","secret_name":"WORKER"}]}
+	]}`))
+	require.NoError(t, ParseConfig(&m, `{"containers":[
+		{"name":"worker","files":[{"guest_path":"/config"}]},
+		{"name":"web"}
+	]}`))
+	require.Equal(t, "worker:v1", m.Containers[0].Image)
+	require.Equal(t, "WORKER", *m.Containers[0].Files[0].SecretName)
+	require.Equal(t, "WEB", *m.Containers[1].Files[0].SecretName)
+	require.NoError(t, ParseConfig(&m, `{"containers":[{"name":"worker","files":[]},{"name":"other"}]}`))
+	require.Empty(t, m.Containers[0].Files)
+	require.Empty(t, m.Containers[1].Files)
+}
