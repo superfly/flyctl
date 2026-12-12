@@ -150,7 +150,7 @@ func RunCreate(ctx context.Context) (err error) {
 	if cfg.JSONOutput {
 		fullApp, err := apiClient.GetApp(ctx, app.Name)
 		if err != nil {
-			return err
+			return flapsutil.WithCreatedAppLookupHint(ctx, err, app.Name, source)
 		}
 
 		return render.JSON(io.Out, fullApp)

@@ -9,6 +9,7 @@ import (
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flyerr"
+	"github.com/superfly/graphql"
 )
 
 func appLabel(name, source string) string {
@@ -59,8 +60,26 @@ func WaitForApp(ctx context.Context, name string) error {
 func WithAuthorizationHint(ctx context.Context, err error, target, advice string) error {
 	// An expired token also returns 403, with a more specific message.
 	var apiErr *flaps.FlapsError
-	if !errors.As(err, &apiErr) || apiErr.ResponseStatusCode != http.StatusForbidden ||
-		apiErr.Error() != "unauthorized" || flyerr.GetErrorSuggestion(err) != "" {
+	if !errors.As(err, &apiErr) || apiErr.ResponseStatusCode != http.StatusForbidden || apiErr.Error() != "unauthorized" {
+		return err
+	}
+
+	return withTokenAdvice(ctx, err, target, advice)
+}
+
+// WithCreatedAppLookupHint handles the final GraphQL read for apps create --json.
+func WithCreatedAppLookupHint(ctx context.Context, err error, name, source string) error {
+	var gqlErr *graphql.GraphQLError
+	if !errors.As(err, &gqlErr) || !graphql.IsUnauthorizedError(gqlErr) || gqlErr.Message != "unauthorized" {
+		return err
+	}
+
+	return withTokenAdvice(ctx, err, "Created app "+appLabel(name, source)+", but couldn't read its details.",
+		"Check that the token allows reading this app.")
+}
+
+func withTokenAdvice(ctx context.Context, err error, target, advice string) error {
+	if flyerr.GetErrorSuggestion(err) != "" {
 		return err
 	}
 

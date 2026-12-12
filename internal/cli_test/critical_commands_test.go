@@ -25,6 +25,7 @@ import (
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/internal/uiexutil"
+	flygraphql "github.com/superfly/graphql"
 	"github.com/superfly/macaroon"
 	"github.com/superfly/macaroon/flyio"
 )
@@ -53,6 +54,9 @@ FLY_ACCESS_TOKEN overrides your saved login.`},
 		{Name: "app creation refused", Args: []string{"apps", "create", "new-app", "--org", "owner"}, Mode: "create-refused", App: "new-app", Code: 1, Error: `Creating app "new-app" (command argument) in organization "owner".
 FLY_API_TOKEN overrides your saved login.`},
 		{Name: "status refused after creation", Args: []string{"apps", "create", "new-app", "--org", "owner"}, Mode: "wait-refused", App: "new-app", Code: 1, Error: `Created app "new-app", but couldn't read its status.`},
+		{Name: "JSON read refused after creation", Args: []string{"apps", "create", "--name", "new-app", "--org", "owner", "--json"}, Mode: "json-refused", App: "new-app", Code: 1, Error: `Created app "new-app" (--name), but couldn't read its details.
+FLY_ACCESS_TOKEN overrides your saved login.`},
+		{Name: "JSON read not found after creation", Args: []string{"apps", "create", "new-app", "--org", "owner", "--json"}, Mode: "json-missing", App: "new-app", Code: 1, Error: "failed to run get_app: unauthorized"},
 		{Name: "token expired", Args: []string{"ssh", "console", "-a", "app"}, Mode: "lookup-error", App: "app", LookupStatus: http.StatusForbidden, Code: 1, Error: "unauthorized: token expired"},
 		{Name: "invalid token", Args: []string{"ssh", "console", "-a", "app"}, Mode: "lookup-error", App: "app", LookupStatus: http.StatusUnauthorized, Code: 1, Error: "unauthorized"},
 		{Name: "missing app", Args: []string{"ssh", "console", "-a", "app"}, Mode: "lookup-error", App: "app", LookupStatus: http.StatusNotFound, Code: 1, Error: "unauthorized"},
@@ -187,7 +191,22 @@ func TestCriticalCommandProcess(t *testing.T) {
 	ctx := metrics.WithDisableFlushMetrics(t.Context())
 	mutations, inferred := 0, 0
 	var revoked []string
+	jsonRead := tc.Mode == "json-refused" || tc.Mode == "json-missing"
+	lookups := 0
 	client := &mock.Client{
+		GetAppFunc: func(_ context.Context, name string) (*fly.App, error) {
+			require.True(t, jsonRead)
+			require.Equal(t, tc.App, name)
+			lookups++
+			code := "UNAUTHORIZED"
+			if tc.Mode == "json-missing" {
+				code = "NOT_FOUND"
+			}
+
+			return nil, fmt.Errorf("failed to run get_app: %w", &flygraphql.GraphQLError{
+				Message: "unauthorized", Extensions: flygraphql.GraphQLErrorExtensions{Code: code},
+			})
+		},
 		AuthenticatedFunc: func() bool { return true },
 		RevokeLimitedAccessTokenFunc: func(_ context.Context, id string) error {
 			revoked = append(revoked, id)
@@ -215,14 +234,13 @@ func TestCriticalCommandProcess(t *testing.T) {
 	}
 	ctx = flyutil.NewContextWithClient(ctx, client)
 	ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{ListOrganizationsFunc: func(_ context.Context, _ bool) ([]uiex.Organization, error) {
-		require.Contains(t, []string{"create-refused", "wait-refused", "shell-create", "shell-wait", "shell-get"}, tc.Mode)
+		require.Contains(t, []string{"create-refused", "wait-refused", "json-refused", "json-missing", "shell-create", "shell-wait", "shell-get"}, tc.Mode)
 		return []uiex.Organization{{Slug: "owner", ID: "private-org-id", InternalNumericID: 42}}, nil
 	}, GetOrganizationFunc: func(_ context.Context, slug string) (*uiex.Organization, error) {
 		require.Equal(t, "owner", slug)
 		return &uiex.Organization{ID: "org-42"}, nil
 	}})
 	refused := &flaps.FlapsError{OriginalError: errors.New("unauthorized"), ResponseStatusCode: http.StatusForbidden}
-	lookups := 0
 	var created string
 	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
 		ListAppsFunc: func(_ context.Context, req flaps.ListAppsRequest) ([]flaps.App, error) {
@@ -242,7 +260,7 @@ func TestCriticalCommandProcess(t *testing.T) {
 			}
 			require.Equal(t, "owner", req.Org)
 			mutations++
-			if tc.Mode == "wait-refused" || tc.Mode == "shell-wait" {
+			if tc.Mode == "wait-refused" || tc.Mode == "shell-wait" || jsonRead {
 				created = req.Name
 				return &flaps.App{Name: req.Name}, nil
 			}
@@ -253,6 +271,9 @@ func TestCriticalCommandProcess(t *testing.T) {
 			require.NotEmpty(t, created)
 			require.Equal(t, created, name)
 			lookups++
+			if jsonRead {
+				return nil
+			}
 
 			return refused
 		},
@@ -303,6 +324,14 @@ func TestCriticalCommandProcess(t *testing.T) {
 		failures := map[string]int{"revoke-all-fail": 2, "revoke-partial": 1}[tc.Mode]
 		require.Equal(t, failures, strings.Count(stderr, "permission denied"), stderr)
 		require.NotContains(t, stdout, "permission denied")
+	case "json-refused", "json-missing":
+		require.Empty(t, stdout)
+		require.Contains(t, stderr, "failed to run get_app: unauthorized")
+		require.Equal(t, tc.Mode == "json-refused", strings.Contains(stderr, "FLY_ACCESS_TOKEN"))
+		require.NotContains(t, stderr, "test-token")
+		require.NotContains(t, stderr, "cannot create another app")
+		require.Equal(t, 1, mutations)
+		require.Equal(t, 2, lookups)
 	case "shell-create", "shell-wait", "shell-get":
 		require.Equal(t, 1, strings.Count(stderr, "FLY_ACCESS_TOKEN overrides your saved login."))
 		require.NotContains(t, stdout+stderr, "private-org-id")
