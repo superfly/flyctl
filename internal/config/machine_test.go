@@ -203,3 +203,41 @@ func TestMachineJSONFilesStayWithContainer(t *testing.T) {
 	require.NoError(t, ParseConfig(&m, `{"containers":[{"name":"other"}]}`))
 	require.Equal(t, "WEB", *m.Containers[0].Files[0].SecretName)
 }
+
+func TestMachineJSONMixedRenames(t *testing.T) {
+	const initial = `{
+		"files":[{"guest_path":"/a","raw_value":"YQ==","mode":384},{"guest_path":"/b","secret_name":"B"}],
+		"containers":[
+			{"name":"web","image":"nginx","env":{"PORT":"80"},"files":[{"guest_path":"/a","raw_value":"YQ==","mode":384},{"guest_path":"/b","secret_name":"B"}]},
+			{"name":"worker","image":"job"}
+		]
+	}`
+	for _, tc := range []struct{ name, patch string }{
+		{"append", `{
+			"files":[{"guest_path":"/new"},{"guest_path":"/b"},{"guest_path":"/c","raw_value":"Yw=="}],
+			"containers":[{"name":"front"},{"name":"worker"},{"name":"db","image":"postgres"}]
+		}`},
+		{"remove", `{"files":[{"guest_path":"/new"}],"containers":[{"name":"front"}]}`},
+		{"both", `{
+			"files":[{"guest_path":"/new"},{"guest_path":"/other"}],
+			"containers":[{"name":"front","files":[{"guest_path":"/new"},{"guest_path":"/other"}]},{"name":"jobs"}]
+		}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var m fly.MachineConfig
+			require.NoError(t, ParseConfig(&m, initial))
+			require.NoError(t, ParseConfig(&m, tc.patch))
+			require.Equal(t, &fly.File{GuestPath: "/new", RawValue: new("YQ=="), Mode: 0o600}, m.Files[0])
+			require.Equal(t, "nginx", m.Containers[0].Image)
+			require.Equal(t, "80", m.Containers[0].ExtraEnv["PORT"])
+			if tc.name == "both" {
+				require.Equal(t, "job", m.Containers[1].Image)
+				require.Equal(t, new("B"), m.Files[1].SecretName)
+				require.Equal(t, m.Files, m.Containers[0].Files)
+			}
+			if tc.name == "append" {
+				require.Equal(t, &fly.ContainerConfig{Name: "db", Image: "postgres"}, m.Containers[2])
+			}
+		})
+	}
+}

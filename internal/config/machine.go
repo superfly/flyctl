@@ -44,9 +44,9 @@ func parseMachineConfig(config *fly.MachineConfig, root, mc string, overrides []
 }
 
 // matchEntries keeps settings with named entries across reorders. An omitted
-// name edits the entry at that position. Only infer a rename for a partial
-// update with exactly one unmatched pair and no change in list length.
-func matchEntries[T any](old []*T, key func(*T) string, count int, name func(int) string, partial bool) []*T {
+// name edits the entry at that position. A single unmatched pair in an
+// otherwise unchanged list is a rename, even across a reorder.
+func matchEntries[T any](old []*T, key func(*T) string, count int, name func(int) string, partial bool, incomplete func(int) bool) []*T {
 	remaining := make(map[string]*T, len(old))
 	for _, item := range old {
 		if item != nil {
@@ -54,8 +54,8 @@ func matchEntries[T any](old []*T, key func(*T) string, count int, name func(int
 		}
 	}
 	matches := make([]*T, count)
-	canRename := partial && len(old) == count && len(remaining) == count
-	unmatched := -1
+	unique := len(remaining) == len(old)
+	unmatched, last := 0, 0
 	for i := range matches {
 		k := name(i)
 		if k == "" && i < len(old) && old[i] != nil {
@@ -63,20 +63,34 @@ func matchEntries[T any](old []*T, key func(*T) string, count int, name func(int
 		}
 		item, found := remaining[k]
 		if item == nil {
-			// A repeated name or multiple new names make the mapping ambiguous.
-			if found || unmatched >= 0 {
-				canRename = false
+			if found {
+				unique = false
 			}
-			unmatched = i
+			unmatched++
+			last = i
 		}
 		matches[i] = item
 		remaining[k] = nil
 	}
-	if canRename && unmatched >= 0 {
+	if !partial || !unique || unmatched == 0 {
+		return matches
+	}
+	if len(old) == count && unmatched == 1 {
 		for _, item := range remaining {
 			if item != nil {
-				matches[unmatched] = item
+				matches[last] = item
 			}
+		}
+
+		return matches
+	}
+
+	// Preserve the CLI's positional updates for partial renames mixed with
+	// additions or other renames. Never borrow a sibling matched by name,
+	// or copy its settings into a fully specified new entry.
+	for i := range min(count, len(old)) {
+		if matches[i] == nil && incomplete(i) {
+			matches[i] = remaining[key(old[i])]
 		}
 	}
 
@@ -92,6 +106,7 @@ func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root string, ove
 		Files      []localFile `json:"files"`
 		Containers []struct {
 			Name  string      `json:"name"`
+			Image string      `json:"image"`
 			Files []localFile `json:"files"`
 		} `json:"containers"`
 	}
@@ -110,15 +125,20 @@ func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root string, ove
 		if len(sources) == 0 {
 			return files
 		}
+		needsSource := func(i int) bool {
+			src := sources[i]
+
+			return src.LocalPath == "" && src.RawValue == nil && src.SecretName == nil && src.ImageConfig == nil
+		}
 		previous := matchEntries(files, func(f *fly.File) string { return f.GuestPath },
-			len(sources), func(i int) string { return sources[i].GuestPath }, partial)
+			len(sources), func(i int) string { return sources[i].GuestPath }, partial, needsSource)
 		next := make([]*fly.File, len(sources))
 		for i, src := range sources {
 			file := &fly.File{GuestPath: src.GuestPath}
 			old := previous[i]
 			if old != nil {
 				file.Mode = old.Mode
-				if src.LocalPath == "" && src.RawValue == nil && src.SecretName == nil && src.ImageConfig == nil {
+				if needsSource(i) {
 					*file = *old
 				}
 				file.GuestPath = src.GuestPath
@@ -139,7 +159,8 @@ func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root string, ove
 	config.Files = prepare(config.Files, source.Files, overrides)
 	if len(source.Containers) > 0 {
 		previous := matchEntries(config.Containers, func(c *fly.ContainerConfig) string { return c.Name },
-			len(source.Containers), func(i int) string { return source.Containers[i].Name }, partial)
+			len(source.Containers), func(i int) string { return source.Containers[i].Name }, partial,
+			func(i int) bool { return source.Containers[i].Image == "" })
 		containers := make([]*fly.ContainerConfig, len(source.Containers))
 		for i, c := range source.Containers {
 			old := previous[i]

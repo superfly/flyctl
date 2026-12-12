@@ -739,3 +739,27 @@ func TestComposeAbsoluteProjectMount(t *testing.T) {
 		require.Equal(t, []*fly.File{{GuestPath: "/config", RawValue: new("YXBp")}}, m.Containers[0].Files)
 	}
 }
+
+func TestComposeMountUsesSelectedDirectory(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	require.NoError(t, os.MkdirAll("package/nested", 0o700))
+	require.NoError(t, os.Mkdir("defs", 0o700))
+	if err := os.Symlink(filepath.FromSlash("../package/nested"), "defs/current"); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	for _, base := range []string{"package", "defs"} {
+		data := "services:\n  web:\n    image: " + base + "\n    volumes: ['./settings:/config']\n"
+		require.NoError(t, os.WriteFile(base+"/compose.yaml", []byte(data), 0o600))
+		require.NoError(t, os.WriteFile(base+"/settings", []byte(base), 0o600))
+	}
+	const path = "defs/current/../compose.yaml"
+	for _, file := range []string{path, dir + "/" + path} {
+		var m fly.MachineConfig
+		require.NoError(t, ParseContainerConfig(&m, file, "", "", nil))
+		require.Len(t, m.Containers, 1)
+		c := m.Containers[0]
+		require.Len(t, c.Files, 1)
+		require.Equal(t, new(base64.StdEncoding.EncodeToString([]byte(c.Image))), c.Files[0].RawValue, file)
+	}
+}

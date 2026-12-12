@@ -461,20 +461,9 @@ func parseProjectCompose(mConfig *fly.MachineConfig, root, composePath string) e
 		return err
 	}
 
-	// Resolve relative mounts from a project-relative directory even when
-	// the Compose file was selected by absolute path. Leave any .. in the
-	// mount for the rooted reader to resolve.
-	base := filepath.Dir(composePath)
-	if filepath.IsAbs(base) {
-		project, err := filepath.Abs(root)
-		if err != nil {
-			return err
-		}
-		base, err = filepath.Rel(project, base)
-		if err != nil {
-			return err
-		}
-	}
+	// Preserve symlinks followed by .. so the YAML and its mounts use
+	// the same directory. The project reader resolves absolute paths too.
+	base, _ := filepath.Split(composePath)
 
 	return composeToMachineConfig(mConfig, compose, root, base)
 }
