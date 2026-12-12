@@ -45,5 +45,6 @@ func withTargetSuggestion(ctx context.Context, err error, app, check string) err
 		}
 		selection += ". "
 	}
+
 	return flyerr.WithSuggestion(err, selection+"Check the target with `"+check+"`. To specify the intended app, pass `--app APP_NAME` to the original command.")
 }

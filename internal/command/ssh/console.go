@@ -364,10 +364,12 @@ func findRequestedMachine(ctx context.Context, appName, machineID string, machin
 		if command.IsLookupNotFound(err) {
 			lookupErr = command.WithMachineLookupSuggestion(ctx, appName, lookupErr)
 		}
+
 		return nil, tracing.WithWorkflowErrorFallback(lookupErr, tracing.WorkflowErrorSSHMachineLookup)
 	}
 
 	lookupErr := fmt.Errorf("machine %s was not found in the active Machines listed for app %s", machineID, appName)
+
 	return nil, tracing.WithWorkflowErrorCode(command.WithMachineLookupSuggestion(ctx, appName, lookupErr), tracing.WorkflowErrorSSHMachineNotFound)
 }
 

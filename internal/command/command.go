@@ -964,6 +964,7 @@ func requireAppName(ctx context.Context, flagApp string) (context.Context, error
 		return nil, ErrRequireAppName
 	}
 	metrics.SetAppName(name)
+
 	return appconfig.WithNameSource(ctx, name, source), nil
 }
 
