@@ -12,6 +12,7 @@ import (
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/iostreams"
 )
@@ -332,6 +333,7 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 		{"deletion unconfirmed", "started", "delete-denied", []string{"launch", "wait", "destroy"}},
 		{"destroy response lost", "started", "destroy", []string{"launch", "wait", "destroy", "destroy", "start", "uncordon"}},
 		{"restore schedule", "stopped", "schedule", []string{"launch", "wait", "destroy", "restore", "wait", "uncordon"}},
+		{"running scheduled", "started", "schedule", []string{"launch", "wait", "destroy", "restore", "wait", "start", "uncordon"}},
 		{"activation retry", "started", "uncordon", []string{"launch", "wait", "destroy", "start", "uncordon", "uncordon"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -492,6 +494,67 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 			if tc.fault == "launch" {
 				require.Equal(t, 2, leaseRecoveries)
 			}
+			require.Equal(t, tc.want, calls)
+		})
+	}
+}
+
+func TestReplacementWithHeldLease(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		spot *fly.MachineSpot
+		want []string
+	}{
+		{"cancel during delete", nil, []string{"launch", "destroy", "start", "uncordon"}},
+		{"spot", &fly.MachineSpot{MaxPriceFraction: 0.5}, []string{"destroy", "launch"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(withQuietIOStreams(t.Context()))
+			defer cancel()
+			var calls []string
+			client := &mock.FlapsClient{
+				AcquireLeaseFunc: func(context.Context, string, string, *int) (*fly.MachineLease, error) {
+					return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: "held"}}, nil
+				},
+				ReleaseLeaseFunc: func(context.Context, string, string, string) error { return nil },
+				LaunchFunc: func(_ context.Context, _ string, input fly.LaunchMachineInput) (*fly.Machine, error) {
+					calls = append(calls, "launch")
+					require.Equal(t, tc.spot == nil, input.SkipLaunch)
+
+					return &fly.Machine{ID: "new", Config: input.Config, LeaseNonce: "new-lease"}, nil
+				},
+				WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error { return nil },
+				DestroyFunc: func(call context.Context, _ string, input fly.RemoveMachineInput, nonce string) error {
+					calls = append(calls, "destroy")
+					require.Equal(t, "old", input.ID)
+					require.Equal(t, "held", nonce)
+					if tc.spot == nil {
+						cancel()
+					}
+
+					return call.Err()
+				},
+				StartFunc: func(call context.Context, _, id, _ string) (*fly.MachineStartResponse, error) {
+					calls = append(calls, "start")
+					require.Equal(t, "new", id)
+					_, bounded := call.Deadline()
+					require.True(t, bounded)
+
+					return &fly.MachineStartResponse{}, call.Err()
+				},
+				UncordonFunc: func(call context.Context, _, id, _ string) error {
+					calls = append(calls, "uncordon")
+					require.Equal(t, "new", id)
+
+					return call.Err()
+				},
+			}
+			md := &machineDeployment{flapsClient: client, io: iostreams.FromContext(ctx), app: &flaps.App{Name: "test"}, leaseTimeout: time.Minute}
+			cfg := &fly.MachineConfig{Spot: tc.spot}
+			lm := machine.NewLeasableMachine(client, md.io, "test", &fly.Machine{ID: "old", Config: cfg, HostStatus: fly.HostStatusOk}, false)
+			require.NoError(t, lm.AcquireLease(ctx, md.leaseTimeout))
+			entry := &machineUpdateEntry{leasableMachine: lm, launchInput: &fly.LaunchMachineInput{Config: cfg}}
+			require.NoError(t, md.updateMachineByReplace(ctx, entry))
 			require.Equal(t, tc.want, calls)
 		})
 	}

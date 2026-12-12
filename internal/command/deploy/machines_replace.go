@@ -21,7 +21,7 @@ type stagedReplacement struct {
 	started   bool
 }
 
-func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, originalID string, original *fly.Machine, input fly.LaunchMachineInput) (*fly.Machine, error) {
+func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, originalID string, original machine.LeasableMachine, input fly.LaunchMachineInput) (*fly.Machine, error) {
 	entry, _ := md.stagedReplacements.LoadOrStore(originalID, &stagedReplacement{input: input})
 	stage := entry.(*stagedReplacement)
 	input = stage.input // Keep the original launch intent and secrets version through recovery.
@@ -76,7 +76,7 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 	lm := machine.NewLeasableMachine(md.flapsClient, md.io, md.app.Name, &replacement, false)
 	defer releaseLease(ctx, lm)
 	if md.leaseDelayBetween > 0 {
-		lm.StartBackgroundLeaseRefresh(ctx, md.leaseTimeout, md.leaseDelayBetween)
+		lm.StartBackgroundLeaseRefresh(context.WithoutCancel(ctx), md.leaseTimeout, md.leaseDelayBetween)
 	}
 
 	if !stage.ready {
@@ -86,17 +86,30 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 		stage.ready = true
 	}
 
+	// Honor cancellation before DELETE. Once it starts, a sibling failure
+	// must not leave the replacement stopped and cordoned.
+	if err := ctx.Err(); err != nil && !stage.destroyed {
+		return nil, err
+	}
+	timeout := md.waitTimeout
+	if timeout <= 0 {
+		timeout = DefaultWaitTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
+	defer cancel()
+
 	if !stage.destroyed {
-		var nonce string
-		if original != nil && original.HostStatus != fly.HostStatusUnreachable {
-			nonce = original.LeaseNonce
+		var err error
+		if original != nil && original.Machine().HostStatus != fly.HostStatusUnreachable {
+			err = original.Destroy(ctx, true)
+		} else {
+			err = md.destroyMachine(ctx, originalID, "")
 		}
 		// Flaps can acknowledge deletion by recording a tombstone when the
 		// host is unreachable. A timeout reaching the old host alone is
 		// insufficient to activate the replacement.
 		var apiErr *flaps.FlapsError
-		if err := md.destroyMachine(ctx, originalID, nonce); err != nil &&
-			(!errors.As(err, &apiErr) || apiErr.ResponseStatusCode != http.StatusNotFound) {
+		if err != nil && (!errors.As(err, &apiErr) || apiErr.ResponseStatusCode != http.StatusNotFound) {
 			return nil, fmt.Errorf("destroying original Machine %s before activating replacement %s: %w", originalID, replacement.ID, err)
 		}
 		stage.destroyed = true
@@ -121,7 +134,7 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 		stage.ready = true
 	}
 
-	if !input.SkipLaunch && input.Config.Schedule == "" && !stage.started {
+	if !input.SkipLaunch && !stage.started {
 		if _, err := md.flapsClient.Start(ctx, md.app.Name, replacement.ID, replacement.LeaseNonce); err != nil {
 			return nil, fmt.Errorf("starting replacement Machine %s: %w", replacement.ID, err)
 		}
