@@ -333,6 +333,8 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 		{"launch response lost", "started", "launch", []string{"launch", "wait", "destroy", "start", "uncordon"}},
 		{"another deploy deleted original", "started", "missing", []string{"launch", "wait", "destroy"}},
 		{"deletion unconfirmed", "started", "delete-denied", []string{"launch", "wait", "destroy", "destroy"}},
+		{"timeout then missing", "started", "timeout-missing", []string{"launch", "wait", "destroy", "destroy"}},
+		{"bad gateway then missing", "started", "gateway-missing", []string{"launch", "wait", "destroy", "destroy"}},
 		{"destroy response lost across deploy retry", "started", "destroy", []string{"launch", "wait", "destroy", "destroy", "destroy", "start", "uncordon"}},
 		{"lost reply without deploy retries", "started", "eof", []string{"launch", "wait", "destroy", "destroy", "start", "uncordon"}},
 		{"restore schedule", "stopped", "schedule", []string{"launch", "wait", "destroy", "restore", "wait", "uncordon"}},
@@ -430,7 +432,18 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 						originalDeleted = true
 						return timeout
 					}
-					if tc.fault == "missing" || originalDeleted {
+					if originalDeleted {
+						return nil // flyd acknowledges a repeated DELETE of a destroyed Machine.
+					}
+					if deleteAttempts == 1 {
+						switch tc.fault {
+						case "timeout-missing":
+							return timeout
+						case "gateway-missing":
+							return &flaps.FlapsError{ResponseStatusCode: 502, OriginalError: fmt.Errorf("bad gateway")}
+						}
+					}
+					if tc.fault == "missing" || tc.fault == "timeout-missing" || tc.fault == "gateway-missing" {
 						return &flaps.FlapsError{ResponseStatusCode: 404, OriginalError: fmt.Errorf("already deleted")}
 					}
 					originalDeleted = true
@@ -489,7 +502,7 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 				require.ErrorContains(t, err, "Sydney admission denied")
 				require.False(t, originalDeleted)
 				require.Nil(t, replacement)
-			case "missing":
+			case "missing", "timeout-missing", "gateway-missing":
 				require.ErrorIs(t, err, flaps.ErrFlapsNotFound)
 				require.True(t, replacement.Cordoned)
 				require.Equal(t, "stopped", replacement.State)
