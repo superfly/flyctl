@@ -8,6 +8,8 @@ import (
 	"errors"
 	"io/fs"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -120,6 +122,82 @@ func TestCommand_Execute(t *testing.T) {
 	require.Len(t, spans["finalize_deployment"], 1)
 	require.Len(t, spans["update_release_in_backend"], 2)
 	assert.Equal(t, spans["finalize_deployment"][0].SpanContext().SpanID(), spans["update_release_in_backend"][1].Parent().SpanID())
+}
+
+func TestTriggeredDeployImageFallback(t *testing.T) {
+	t.Setenv("DEPLOY_TRIGGER", "github")
+	daemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/_ping":
+			w.Header().Set("API-Version", "1.41")
+		case strings.HasSuffix(r.URL.Path, "/info"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte("{}"))
+		default:
+			t.Errorf("unexpected Docker request: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer daemon.Close()
+	t.Setenv("DOCKER_HOST", "tcp://"+daemon.Listener.Addr().String())
+	t.Setenv("DOCKER_CERT_PATH", "")
+	t.Setenv("DOCKER_TLS_VERIFY", "")
+	server := inmem.NewServer()
+	server.CreateApp(&fly.App{Name: "app", Organization: fly.Organization{Slug: "org"}})
+
+	for _, tc := range []struct {
+		mode      string
+		ref       string
+		wantCalls int
+		wantErr   bool
+	}{
+		{mode: "--remote-only", ref: "--yes", wantErr: true},
+		{mode: "--remote-only", ref: "busybox:RC1", wantCalls: 1},
+		{mode: "--local-only", ref: "--yes", wantErr: true},
+		// The local parser rejects IPv6 registries even though they are valid remotely.
+		{mode: "--local-only", ref: "[::1]:5000/team/app:RC1"},
+	} {
+		t.Run(tc.mode+"/"+tc.ref, func(t *testing.T) {
+			cmd := New()
+			require.NoError(t, cmd.ParseFlags([]string{"--build-only", tc.mode, "--image=" + tc.ref}))
+			streams, _, _, _ := iostreams.Test()
+			ctx := iostreams.NewContext(t.Context(), streams)
+			ctx = flagctx.NewContext(ctx, cmd.Flags())
+			ctx = state.WithWorkingDirectory(ctx, t.TempDir())
+			ctx = launchdarkly.NewContextWithClient(ctx, &launchdarkly.Client{})
+			ctx = appconfig.WithName(ctx, "app")
+			ctx = flapsutil.NewContextWithClient(ctx, server.FlapsClient("app"))
+			calls := 0
+			ctx = flyutil.NewContextWithClient(ctx, &mock.Client{
+				ResolveImageForAppFunc: func(context.Context, string, string) (*fly.Image, error) {
+					calls++
+					return nil, errors.New("registry unavailable")
+				},
+			})
+			var report uiex.FinishBuildRequest
+			ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
+				FinishBuildFunc: func(_ context.Context, in uiex.FinishBuildRequest) (*uiex.BuildResponse, error) {
+					report = in
+					return &uiex.BuildResponse{}, nil
+				},
+			})
+
+			err := DeployWithConfig(ctx, &appconfig.Config{AppName: "app"}, 0, false)
+			if tc.wantErr {
+				assert.ErrorIs(t, err, imgsrc.ErrInvalidImageReference)
+			} else {
+				assert.NoError(t, err)
+			}
+			assert.Equal(t, tc.wantCalls, calls)
+			assert.Equal(t, "failed", report.Status)
+			assert.GreaterOrEqual(t, report.Timings.BuildMs, int64(0))
+			if tc.mode == "--local-only" {
+				require.Len(t, report.StrategiesAttempted, 1)
+				assert.Equal(t, "Local Image Reference", report.StrategiesAttempted[0].Strategy)
+				assert.Contains(t, report.Logs, tc.ref)
+			}
+		})
+	}
 }
 
 // Automatic Depot selection advertises the Docker fallback to the build API;
