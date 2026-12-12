@@ -157,6 +157,13 @@ func testLaunchInputForUpdateHostStatusUnreachable(t *testing.T) {
 			require.ErrorContains(t, err, `host status "`+string(status)+`"`)
 			advice := flyerr.GetErrorSuggestion(err)
 			require.Contains(t, advice, "fly machine status ab1234567890 -a my-cool-app")
+			if status == fly.HostStatusUnknown {
+				require.Contains(t, advice, "Fly couldn't determine whether the host is reachable. This may be temporary")
+				require.NotContains(t, advice, "If you can't wait for the host to recover")
+			} else {
+				require.Contains(t, advice, "If you can't wait for the host to recover, use a snapshot or an existing fork only if it contains the data you need")
+				require.NotContains(t, advice, "couldn't determine whether the host is reachable")
+			}
 			require.Contains(t, advice, "fly volumes snapshots list vol_attached -a my-cool-app --json")
 			require.Contains(t, advice, "check `created_at` for snapshots with status `created`")
 			require.Contains(t, advice, "Restoring a snapshot excludes writes made after it was taken")

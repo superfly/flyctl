@@ -207,12 +207,17 @@ func (md *machineDeployment) launchInputForUpdate(origMachineRaw *fly.Machine) (
 		volumeID := oMounts[0].Volume
 		terminal.Debugf("Volume-pinned replacement blocked: host_status=%q config_present=%t same_volume=true\n", origMachineRaw.HostStatus, origMachineRaw.Config != nil)
 		err := fmt.Errorf("can't replace machine %s: volume %s is pinned to its host (host status %q)", mID, volumeID, origMachineRaw.HostStatus)
-		advice := fmt.Sprintf("Check `fly machine status %[1]s -a %[2]s` and retry the deploy when the host status is ok.\n"+
-			"Run `fly volumes snapshots list %[3]s -a %[2]s --json` and check `created_at` for snapshots with status `created`.\n"+
+		advice := fmt.Sprintf("Check `fly machine status %s -a %s` and retry the deploy when the host status is ok.\n", mID, md.app.Name)
+		if origMachineRaw.HostStatus == fly.HostStatusUnreachable {
+			advice += "If you can't wait for the host to recover, use a snapshot or an existing fork only if it contains the data you need.\n"
+		} else {
+			advice = "Fly couldn't determine whether the host is reachable. This may be temporary.\n" + advice
+		}
+		advice += fmt.Sprintf("Run `fly volumes snapshots list %s -a %s --json` and check `created_at` for snapshots with status `created`.\n"+
 			"Restoring a snapshot excludes writes made after it was taken.\n"+
 			"If you need newer data or have no usable copy, keep the original Machine and volume and contact Fly Support before replacing either.\n"+
-			"If you already have a fork, verify it contains the data you need. An empty volume contains none of the original data.\n"+
-			"Volume recovery: https://docs.fly.io/apps/trouble-host-unavailable#apps-with-one-machine-and-an-attached-volume", mID, md.app.Name, volumeID)
+			"An empty volume contains none of the original data.\n"+
+			"Volume recovery: https://docs.fly.io/apps/trouble-host-unavailable#apps-with-one-machine-and-an-attached-volume", volumeID, md.app.Name)
 
 		return nil, flyerr.WithSuggestion(err, advice)
 	}
