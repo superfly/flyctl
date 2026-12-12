@@ -11,20 +11,16 @@ import (
 // ParseContainerConfig determines the type of container configuration and parses it directly into mConfig
 func ParseContainerConfig(mConfig *fly.MachineConfig, composePath, machineConfigStr, configFilePath, containerName string) error {
 	var selectedContainer *fly.ContainerConfig
+	root := filepath.Dir(configFilePath)
 
 	// Check if compose file is specified
 	if composePath != "" {
-		// Make path relative to fly.toml directory if not absolute
-		if !filepath.IsAbs(composePath) {
-			configDir := filepath.Dir(configFilePath)
-			composePath = filepath.Join(configDir, composePath)
-		}
-		if err := ParseComposeFileWithPath(mConfig, composePath); err != nil {
+		if err := parseProjectCompose(mConfig, root, composePath); err != nil {
 			return err
 		}
 	} else if machineConfigStr != "" {
 		// Fall back to machine config if specified
-		if err := config.ParseConfig(mConfig, machineConfigStr); err != nil {
+		if err := config.ParseProjectConfig(mConfig, root, machineConfigStr); err != nil {
 			return err
 		}
 

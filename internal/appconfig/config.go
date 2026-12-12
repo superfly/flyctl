@@ -16,6 +16,7 @@ import (
 	"github.com/superfly/flyctl/internal/dockerfileurl"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/launchdarkly"
+	"github.com/superfly/flyctl/internal/projectfile"
 )
 
 const (
@@ -96,6 +97,7 @@ type Config struct {
 
 	// Path to application configuration file, usually fly.toml.
 	configFilePath string
+	flattened      bool
 
 	// Set when it fails to unmarshal fly.toml into Config
 	v2UnmarshalError error
@@ -136,13 +138,13 @@ type File struct {
 	Processes  []string `json:"processes,omitempty" toml:"processes,omitempty"`
 }
 
-func (f File) toMachineFile() (*fly.File, error) {
+func (f File) toMachineFile(configDir string) (*fly.File, error) {
 	file := &fly.File{
 		GuestPath: f.GuestPath,
 	}
 	switch {
 	case f.LocalPath != "":
-		content, err := os.ReadFile(f.LocalPath)
+		content, err := projectfile.Read(configDir, ".", f.LocalPath)
 		if err != nil {
 			return nil, fmt.Errorf("could not read file %s: %w", f.LocalPath, err)
 		}
@@ -439,7 +441,7 @@ func (c *Config) MergeFiles(files []*fly.File) error {
 	// First convert the Config files to Machine files.
 	cfgFiles := make([]*fly.File, 0, len(c.Files))
 	for _, f := range c.Files {
-		machineFile, err := f.toMachineFile()
+		machineFile, err := f.toMachineFile(filepath.Dir(c.configFilePath))
 		if err != nil {
 			return err
 		}

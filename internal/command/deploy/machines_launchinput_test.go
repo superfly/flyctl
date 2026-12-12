@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -39,6 +40,36 @@ func TestLaunchInputForUpdate(t *testing.T) {
 	t.Run("LaunchFiles", testLaunchInputForLaunchFiles)
 	t.Run("LaunchFiles", testLaunchInputForUpdateFiles)
 	t.Run("ImageConfigSubstitution", testUpdateContainerImageConfig)
+}
+
+func TestLaunchInputProjectFiles(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "settings")
+	require.NoError(t, os.WriteFile(path, []byte("one"), 0o600))
+	cfg := &appconfig.Config{
+		AppName:       "my-cool-app",
+		MachineConfig: `{"containers":[{"name":"app","files":[{"guest_path":"/config","local_path":"settings"}]}]}`,
+	}
+	cfg.SetConfigFilePath(filepath.Join(dir, "fly.toml"))
+	md, err := stabMachineDeployment(cfg)
+	require.NoError(t, err)
+	launch, err := md.launchInputForLaunch("app", nil)
+	require.NoError(t, err)
+	require.Equal(t, "b25l", *launch.Config.Containers[0].Files[0].RawValue)
+	original := &fly.Machine{ID: "ab1234567890", Config: launch.Config, HostStatus: fly.HostStatusOk, State: fly.MachineStateStarted}
+	require.NoError(t, os.WriteFile(path, []byte("two"), 0o600))
+	update, err := md.launchInputForUpdate(original)
+	require.NoError(t, err)
+	require.Equal(t, "dHdv", *update.Config.Containers[0].Files[0].RawValue)
+
+	// A previous raw value must not mask an invalid new local path.
+	cfg.MachineConfig = `{"containers":[{"name":"app","files":[{"guest_path":"/config","local_path":"../other"}]}]}`
+	update, err = md.launchInputForUpdate(original)
+	require.ErrorContains(t, err, "project file")
+	require.Nil(t, update)
+	restart, err := md.launchInputForRestart(original)
+	require.NoError(t, err)
+	require.Equal(t, "b25l", *restart.Config.Containers[0].Files[0].RawValue)
 }
 
 // Test the basic flow of launching, restarting and updating a machine for default process group

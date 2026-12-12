@@ -269,7 +269,7 @@ func (c *Config) validateConsoleCommand() (extraInfo string, err error) {
 }
 
 func (c *Config) validateMounts() (extraInfo string, err error) {
-	if c.configFilePath == "--flatten--" && len(c.Mounts) > 1 {
+	if c.flattened && len(c.Mounts) > 1 {
 		extraInfo += fmt.Sprintf("group '%s' has more than one [[mounts]] section defined\n", c.defaultGroupName)
 		err = ErrInvalidApplicationConfig
 	}

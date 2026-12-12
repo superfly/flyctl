@@ -4,12 +4,12 @@ import (
 	"encoding/base64"
 	"fmt"
 	"maps"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 
 	fly "github.com/superfly/fly-go"
+	"github.com/superfly/flyctl/internal/projectfile"
 	"gopkg.in/yaml.v3"
 )
 
@@ -72,8 +72,8 @@ type ComposeFile struct {
 }
 
 // parseComposeFile reads and parses a Docker Compose YAML file
-func parseComposeFile(composePath string) (*ComposeFile, error) {
-	data, err := os.ReadFile(composePath)
+func parseComposeFile(root, composePath string) (*ComposeFile, error) {
+	data, err := projectfile.Read(root, ".", composePath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read compose file: %w", err)
 	}
@@ -264,7 +264,7 @@ func parseRestartPolicy(policy string) (*fly.MachineRestart, error) {
 
 // composeToMachineConfig converts a Docker Compose file to Fly machine configuration
 // Always uses containers for compose files, regardless of service count
-func composeToMachineConfig(mConfig *fly.MachineConfig, compose *ComposeFile, composePath string) error {
+func composeToMachineConfig(mConfig *fly.MachineConfig, compose *ComposeFile, root, base string) error {
 	if len(compose.Services) == 0 {
 		return fmt.Errorf("no services defined in compose file")
 	}
@@ -374,19 +374,16 @@ func composeToMachineConfig(mConfig *fly.MachineConfig, compose *ComposeFile, co
 		// Handle volume mounts
 		for _, vol := range service.Volumes {
 			hostPath, containerPath, _ := parseVolume(vol)
+			if _, named := compose.Volumes[hostPath]; named {
+				continue
+			}
+			if filepath.VolumeName(vol) != "" {
+				return fmt.Errorf("project volume %q must use a relative path", vol)
+			}
 			if hostPath != "" {
-				// Make host path absolute if relative
-				if !filepath.IsAbs(hostPath) {
-					hostPath = filepath.Join(filepath.Dir(composePath), hostPath)
-				}
-
-				// Read the file content
-				content, err := os.ReadFile(hostPath)
+				content, err := projectfile.Read(root, base, hostPath)
 				if err != nil {
-					// Log warning but continue
-					fmt.Printf("Warning: Could not read volume file %s: %v\n", hostPath, err)
-
-					continue
+					return fmt.Errorf("failed to read volume file %q: %w", hostPath, err)
 				}
 
 				// Add file to container
@@ -449,10 +446,14 @@ func composeToMachineConfig(mConfig *fly.MachineConfig, compose *ComposeFile, co
 
 // ParseComposeFileWithPath parses a Docker Compose file and converts it to machine config
 func ParseComposeFileWithPath(mConfig *fly.MachineConfig, composePath string) error {
-	compose, err := parseComposeFile(composePath)
+	return parseProjectCompose(mConfig, filepath.Dir(composePath), filepath.Base(composePath))
+}
+
+func parseProjectCompose(mConfig *fly.MachineConfig, root, composePath string) error {
+	compose, err := parseComposeFile(root, composePath)
 	if err != nil {
 		return err
 	}
 
-	return composeToMachineConfig(mConfig, compose, composePath)
+	return composeToMachineConfig(mConfig, compose, root, filepath.Dir(composePath))
 }
