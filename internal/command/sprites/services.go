@@ -65,8 +65,9 @@ func newServicesList() *cobra.Command {
 		short = "List a sprite's services"
 
 		long = `List the services defined for a sprite, with the port and protocol each
-listens on, the command it runs, whether it should be running, and its restart
-policy. Use 'fly sprites services status' for whether one is running now.
+listens on, the public URL of each HTTP service, the command it runs, whether it
+should be running, and its restart policy. Use 'fly sprites services status' for
+whether one is running now.
 `
 	)
 
@@ -142,6 +143,8 @@ func runServicesList(ctx context.Context, s *session) error {
 		return err
 	}
 
+	ctx = withSprites2API(ctx)
+
 	var reply struct {
 		Data map[string]json.RawMessage `json:"data"`
 	}
@@ -180,10 +183,26 @@ func runServicesList(ctx context.Context, s *session) error {
 			return fmt.Errorf("failed to read service %s: %w", n, err)
 		}
 
-		rows = append(rows, []string{n, svc.endpoint(), svc.command(), svc.desiredState(), svc.Restart})
+		rows = append(rows, []string{n, svc.endpoint(), svc.PublicURL, shorten(svc.command(), listCommandWidth), svc.desiredState(), svc.Restart})
 	}
 
-	return render.Table(ios.Out, "", rows, "Name", "Endpoint", "Command", "Desired", "Restart")
+	return render.Table(ios.Out, "", rows, "Name", "Endpoint", "Public URL", "Command", "Desired", "Restart")
+}
+
+// listCommandWidth is the most of a service's command 'services list'
+// shows. A long command, such as an inline script, would otherwise widen
+// every row past the terminal; 'services status' shows it in full.
+const listCommandWidth = 40
+
+// shorten cuts s to at most n characters, ending it with "…" when it was
+// longer.
+func shorten(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+
+	return string(r[:n-1]) + "…"
 }
 
 func newServicesStatus() *cobra.Command {
@@ -221,6 +240,8 @@ func runServicesStatus(ctx context.Context, s *session) error {
 		return err
 	}
 
+	ctx = withSprites2API(ctx)
+
 	var reply struct {
 		Data json.RawMessage `json:"data"`
 	}
@@ -256,6 +277,15 @@ func runServicesStatus(ctx context.Context, s *session) error {
 	field("Desired state", svc.desiredState())
 	field("Restart", svc.Restart)
 	field("Public URL", svc.PublicURL)
+
+	// A service with only an endpoint, such as the default http service,
+	// has no process of its own to be running or stopped: it reaches
+	// whatever listens on its port.
+	if svc.Process == nil && svc.Endpoint != nil && svc.Endpoint.Port != 0 {
+		field("Process", fmt.Sprintf("none (serves whatever listens on port %d)", svc.Endpoint.Port))
+
+		return nil
+	}
 
 	running := "no"
 	if r, _ := svc.Runtime["running"].(bool); r {
@@ -318,6 +348,8 @@ func runServiceControl(ctx context.Context, s *session, action, done string) err
 	if err := s.requireSprites2(ctx, name, "services"); err != nil {
 		return err
 	}
+
+	ctx = withSprites2API(ctx)
 
 	resp, err := s.apiStream(ctx, http.MethodPost, spritePath(name, "services/"+url.PathEscape(service)+"/"+action), nil)
 	if err != nil {
@@ -399,6 +431,8 @@ func runServicesLogs(ctx context.Context, s *session) error {
 	if err := s.requireSprites2(ctx, name, "services"); err != nil {
 		return err
 	}
+
+	ctx = withSprites2API(ctx)
 
 	return streamLogs(ctx, s, spritePath(name, "services/"+url.PathEscape(service)+"/logs"), url.Values{})
 }
