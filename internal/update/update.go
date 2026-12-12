@@ -16,7 +16,6 @@ import (
 	"time"
 
 	"github.com/cli/safeexec"
-	"github.com/morikuni/aec"
 	"github.com/superfly/flyctl/terminal"
 
 	"github.com/superfly/flyctl/internal/buildinfo"
@@ -149,6 +148,9 @@ func LatestRelease(ctx context.Context, channel string) (*Release, error) {
 			terminal.Debugf("error closing response body: %s", err)
 		}
 	}()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("release service returned %s", resp.Status)
+	}
 
 	var release Release
 	if err := json.NewDecoder(resp.Body).Decode(&release); err != nil {
@@ -175,6 +177,9 @@ func latestHomebrewRelease(ctx context.Context, channel string) (*Release, error
 			terminal.Debugf("error closing response body: %s", err)
 		}
 	}()
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("Homebrew release service returned %s", resp.Status)
+	}
 
 	var brewResp struct {
 		Versions struct {
@@ -244,37 +249,8 @@ func IsUnderHomebrew() bool {
 	return val
 }
 
-func upgradeCommand(prerelease bool) string {
+func UpgradeInPlace(ctx context.Context, io *iostreams.IOStreams, release *Release, silent bool) error {
 	if IsUnderHomebrew() {
-		return "brew upgrade flyctl"
-	}
-
-	if runtime.GOOS == "windows" {
-		cmd := "iwr https://fly.io/install.ps1 -useb | iex"
-		if prerelease {
-			cmd = "$v=\"pre\"; " + cmd
-		}
-
-		return cmd
-	} else {
-		cmd := "curl -L \"https://fly.io/install.sh\" | sh"
-		if prerelease {
-			cmd = cmd + " -s pre"
-		}
-
-		return cmd
-	}
-}
-
-func UpgradeInPlace(ctx context.Context, io *iostreams.IOStreams, prelease, silent bool) error {
-	if runtime.GOOS == "windows" {
-		if err := renameCurrentBinaries(); err != nil {
-			return err
-		}
-	}
-
-	if IsUnderHomebrew() {
-
 		brewExe, err := safeexec.LookPath("brew")
 		if err == nil {
 			err = exec.Command(brewExe, "update").Run()
@@ -282,41 +258,26 @@ func UpgradeInPlace(ctx context.Context, io *iostreams.IOStreams, prelease, sile
 		if err != nil {
 			terminal.Debugf("error updating homebrew cache: %s", err)
 		}
-	}
 
-	shellToUse, switchToUse := "sh", "-c"
-	if runtime.GOOS == "windows" {
-		shellToUse, switchToUse = "powershell.exe", "-Command"
-		// Prefer PowerShell 6+ when available.
-		if commandInPath("pwsh.exe") {
-			shellToUse = "pwsh.exe"
+		cmd := exec.Command(brewExe, "upgrade", "flyctl")
+		if !silent {
+			fmt.Fprintln(io.ErrOut, "Running automatic upgrade [brew upgrade flyctl]")
+			cmd.Stdout = io.Out
+			cmd.Stderr = io.ErrOut
+			cmd.Stdin = io.In
 		}
+
+		return cmd.Run()
 	}
 
-	command := upgradeCommand(prelease)
-	cmd := exec.Command(shellToUse, switchToUse, command)
-
+	if release == nil {
+		return errors.New("missing flyctl release metadata")
+	}
 	if !silent {
-		fmt.Fprintf(io.ErrOut, "Running automatic upgrade [%s]\n", command)
-
-		cmd.Stdout = io.Out
-		cmd.Stderr = io.ErrOut
-		cmd.Stdin = io.In
+		fmt.Fprintf(io.ErrOut, "Downloading and verifying flyctl %s\n", release.Version)
 	}
 
-	err := cmd.Run()
-	if err != nil {
-		return err
-	}
-
-	// Remove the line that says `Run 'flyctl --help' to get started`
-	if !IsUnderHomebrew() && io.IsInteractive() && !silent {
-		builder := aec.EmptyBuilder
-		str := builder.Up(1).EraseLine(aec.EraseModes.All).ANSI
-		fmt.Fprint(io.ErrOut, str.String())
-	}
-
-	return nil
+	return installRelease(ctx, newReleaseHTTPClient(), release)
 }
 
 func GetCurrentBinaryPath() (string, error) {
@@ -354,11 +315,20 @@ func CanUpdateThisInstallation() bool {
 	if err != nil {
 		return false
 	}
+	installDir, err := flyctlInstallDir()
+	if err != nil {
+		return false
+	}
+
+	return strings.HasPrefix(binaryPath, installDir+string(filepath.Separator))
+}
+
+func flyctlInstallDir() (string, error) {
 	installDir := os.Getenv("FLYCTL_INSTALL")
 	if installDir == "" {
 		homeDir, err := os.UserHomeDir()
 		if err != nil {
-			return false
+			return "", err
 		}
 		installDir = filepath.Join(homeDir, ".fly")
 	}
@@ -367,7 +337,7 @@ func CanUpdateThisInstallation() bool {
 		installDir = installDirRealpath
 	}
 
-	return strings.HasPrefix(binaryPath, installDir+string(filepath.Separator))
+	return installDir, nil
 }
 
 // Relaunch only returns on error
@@ -381,7 +351,11 @@ func Relaunch(ctx context.Context, silent bool) error {
 
 	// Wait a bit for the update to take effect.
 	// Windows seemed to need this for whatever reason.
-	time.Sleep(400 * time.Millisecond)
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-time.After(400 * time.Millisecond):
+	}
 
 	binPath, err := GetCurrentBinaryPath()
 	if err != nil {
@@ -397,6 +371,10 @@ func Relaunch(ctx context.Context, silent bool) error {
 	cmd.Env = os.Environ()
 	cmd.Env = append(cmd.Env, "FLY_NO_UPDATE_CHECK=1")
 
+	// Honor cancellation until the handoff. Once started, the child handles signals itself.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if err := cmd.Start(); err != nil {
 		return err
 	}
@@ -412,50 +390,6 @@ func Relaunch(ctx context.Context, silent bool) error {
 	os.Exit(0)
 
 	return nil
-}
-
-func commandInPath(command string) bool {
-	for _, dir := range filepath.SplitList(os.Getenv("PATH")) {
-		path := filepath.Join(dir, command)
-		if _, err := os.Stat(path); err == nil {
-			return true
-		}
-	}
-
-	return false
-}
-
-// can't replace binary on windows, need to move
-func renameCurrentBinaries() error {
-	binaries, err := currentWindowsBinaries()
-	if err != nil {
-		return err
-	}
-
-	for _, p := range binaries {
-		if err := os.Rename(p, p+".old"); err != nil {
-			return err
-		}
-	}
-
-	return nil
-}
-
-func currentWindowsBinaries() ([]string, error) {
-	execPath, err := os.Executable()
-	if err != nil {
-		return nil, err
-	}
-
-	canonicalPath, err := filepath.EvalSymlinks(execPath)
-	if err != nil {
-		return nil, err
-	}
-
-	return []string{
-		canonicalPath,
-		filepath.Join(filepath.Dir(canonicalPath), "wintun.dll"),
-	}, nil
 }
 
 // BackgroundUpdate begins an update in the background.
