@@ -37,7 +37,7 @@ func TestAppsV2Example(t *testing.T) {
 	appUrl := fmt.Sprintf("https://%s.fly.dev", appName)
 
 	result := f.Fly(
-		"launch --org %s --name %s --region %s --image nginx --internal-port 80 --now --auto-confirm --ha=false",
+		"launch --vm-size shared-cpu-1x --org %s --name %s --region %s --image nginx --internal-port 80 --now --auto-confirm --ha=false",
 		f.OrgSlug(), appName, f.PrimaryRegion(),
 	)
 	require.Contains(f, result.StdOutString(), "Using image nginx")
@@ -79,7 +79,7 @@ func TestAppsV2ConfigChanges(t *testing.T) {
 	configFilePath := filepath.Join(f.WorkDir(), appconfig.DefaultConfigFileName)
 
 	f.Fly(
-		"launch --org %s --name %s --region %s --image nginx --internal-port 8080 --ha=false --now --env FOO=BAR",
+		"launch --vm-size shared-cpu-1x --org %s --name %s --region %s --image nginx --internal-port 8080 --ha=false --now --env FOO=BAR",
 		f.OrgSlug(), appName, f.PrimaryRegion(),
 	)
 
@@ -347,7 +347,7 @@ web = "nginx -g 'daemon off;'"
 func TestNoPublicIPDeployMachines(t *testing.T) {
 	f := testlib.NewTestEnvFromEnv(t)
 	appName := f.CreateRandomAppName()
-	f.Fly("launch --org %s --name %s --region %s --now --internal-port 80 --ha=false --image nginx --auto-confirm --no-public-ips", f.OrgSlug(), appName, f.PrimaryRegion())
+	f.Fly("launch --vm-size shared-cpu-1x --org %s --name %s --region %s --now --internal-port 80 --ha=false --image nginx --auto-confirm --no-public-ips", f.OrgSlug(), appName, f.PrimaryRegion())
 	result := f.Fly("ips list --json")
 	// There should be no ips allocated
 	require.Equal(f, "[]\n", result.StdOutString())
@@ -362,7 +362,8 @@ func TestLaunchCpusMem(t *testing.T) {
 	const maxLaunchAttempts = 3
 	var launchResult *testlib.FlyctlResult
 	for attempt := 1; attempt <= maxLaunchAttempts; attempt++ {
-		launchResult = f.FlyAllowExitFailure("launch --org %s --name %s --region %s --now --internal-port 80 --image nginx --auto-confirm --vm-cpus 4 --vm-memory 8192 --vm-cpu-kind performance", f.OrgSlug(), appName, f.PrimaryRegion())
+		// Use more than the performance-2x preset so ignoring --vm-memory fails.
+		launchResult = f.FlyAllowExitFailure("launch --org %s --name %s --region %s --now --internal-port 80 --image nginx --auto-confirm --ha=false --vm-cpus 2 --vm-memory 5120 --vm-cpu-kind performance", f.OrgSlug(), appName, f.PrimaryRegion())
 		if launchResult.ExitCode() == 0 {
 			break
 		}
@@ -378,12 +379,9 @@ func TestLaunchCpusMem(t *testing.T) {
 	}
 	launchResult.AssertSuccessfulExit()
 
-	machines := f.MachinesList(appName)
-	require.GreaterOrEqual(f, len(machines), 1)
-
-	firstMachineGuest := machines[0].Config.Guest
-	require.Equal(f, 4, firstMachineGuest.CPUs)
-	require.Equal(f, 8192, firstMachineGuest.MemoryMB)
+	firstMachineGuest := f.WaitForMachineCount(appName, 1)[0].Config.Guest
+	require.Equal(f, 2, firstMachineGuest.CPUs)
+	require.Equal(f, 5120, firstMachineGuest.MemoryMB)
 	require.Equal(f, "performance", firstMachineGuest.CPUKind)
 }
 
@@ -393,7 +391,7 @@ func TestLaunchDetach(t *testing.T) {
 	f := testlib.NewTestEnvFromEnv(t)
 	appName := f.CreateRandomAppName()
 
-	res := f.Fly("launch --org %s --name %s --region %s --now --internal-port 80 --image nginx --auto-confirm --detach", f.OrgSlug(), appName, f.PrimaryRegion())
+	res := f.Fly("launch --vm-size shared-cpu-1x --org %s --name %s --region %s --now --internal-port 80 --image nginx --auto-confirm --ha=false --detach", f.OrgSlug(), appName, f.PrimaryRegion())
 	require.NotContains(f, res.StdOutString(), "success")
 
 	f.Fly("apps destroy --yes %s", appName)
@@ -407,7 +405,7 @@ func TestDeployDetach(t *testing.T) {
 
 	// With auto-stop on, the proxy stops these idle machines and deploy
 	// leaves them stopped, so they would never reach "started".
-	f.Fly("launch --org %s --name %s --region %s --now --internal-port 80 --image nginx --auto-confirm --auto-stop off", f.OrgSlug(), appName, f.PrimaryRegion())
+	f.Fly("launch --vm-size shared-cpu-1x --org %s --name %s --region %s --now --internal-port 80 --image nginx --auto-confirm --auto-stop off", f.OrgSlug(), appName, f.PrimaryRegion())
 	const count = 6
 	f.Fly("scale count %d --yes", count)
 
@@ -451,7 +449,7 @@ func TestErrOutput(t *testing.T) {
 
 	appName := f.CreateRandomAppName()
 
-	f.Fly("launch --org %s --name %s --region %s --now --internal-port 80 --image nginx --auto-confirm --ha=false", f.OrgSlug(), appName, f.PrimaryRegion())
+	f.Fly("launch --vm-size shared-cpu-1x --org %s --name %s --region %s --now --internal-port 80 --image nginx --auto-confirm --ha=false", f.OrgSlug(), appName, f.PrimaryRegion())
 	machList := f.WaitForMachineCount(appName, 1)
 	firstMachine := machList[0]
 
@@ -486,7 +484,7 @@ ENV BUILT_BY_DOCKERFILE=true
 		f.Fatalf("failed to write dockerfile at %s error: %v", dockerfilePath, err)
 	}
 
-	f.Fly("launch --org %s --name %s --region %s --no-deploy --internal-port 80 --ha=false --auto-confirm", f.OrgSlug(), appName, f.PrimaryRegion())
+	f.Fly("launch --vm-size shared-cpu-1x --org %s --name %s --region %s --no-deploy --internal-port 80 --ha=false --auto-confirm", f.OrgSlug(), appName, f.PrimaryRegion())
 	f.Fly("deploy --buildkit --remote-only --ha=false --label Z=ZZZ -a %s", appName)
 	res := f.Fly("image show -a %s --json", appName)
 
