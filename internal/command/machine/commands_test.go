@@ -396,6 +396,21 @@ func TestRunMachineList(t *testing.T) {
 	client.ListFunc = func(context.Context, string, string) ([]*fly.Machine, error) { return nil, errors.New("flaps down") }
 	_, err = runCommand(t, newList(), runMachineList, client)
 	require.EqualError(t, err, "flaps down")
+	require.Empty(t, flyerr.GetErrorSuggestion(err))
+
+	// A failed Machine lookup already suggested listing this app's Machines.
+	// If that list is also unavailable, direct the user to their apps.
+	client.ListFunc = func(context.Context, string, string) ([]*fly.Machine, error) {
+		return nil, flaps.ErrFlapsNotFound
+	}
+	out, err = runCommand(t, newList(), runMachineList, client, "--json")
+	require.Empty(t, out)
+	require.ErrorIs(t, err, flaps.ErrFlapsNotFound)
+	hint := flyerr.GetErrorSuggestion(err)
+	require.Contains(t, hint, testApp)
+	require.Contains(t, hint, "fly apps list")
+	require.Contains(t, hint, "--app APP_NAME")
+	require.NotContains(t, hint, "fly machine list")
 }
 
 func TestRunEgressIPs(t *testing.T) {
