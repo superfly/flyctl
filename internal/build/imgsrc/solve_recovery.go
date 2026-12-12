@@ -69,6 +69,7 @@ func completedDockerSolve(ctx context.Context, dialer client.ClientOpt, docker *
 	if img.ID == result || (img.Descriptor != nil && img.Descriptor.Digest == id) {
 		return result
 	}
+
 	return ""
 }
 

@@ -540,9 +540,11 @@ func runBuildKitBuild(ctx context.Context, docker *dockerclient.Client, opts Ima
 					return nil
 				}
 			}
+
 			return err
 		}
 		imageID = res.ExporterResponse[exptypes.ExporterImageDigestKey]
+
 		return nil
 	})
 	err = eg.Wait()

@@ -51,6 +51,7 @@ func (b *disconnectedBuilder) Status(req *control.StatusRequest, s control.Contr
 		}
 		return s.Send(&control.StatusResponse{Statuses: b.statuses})
 	}
+
 	return nil
 }
 
@@ -92,6 +93,7 @@ func (b *disconnectedBuilder) ListenBuildHistory(r *control.BuildHistoryRequest,
 			return err
 		}
 	}
+
 	return s.Send(b.event)
 }
 
@@ -198,6 +200,7 @@ func TestDisconnectedDockerSolve(t *testing.T) {
 						g.ServeHTTP(w, r)
 					})
 					(&http2.Server{}).ServeConn(c, &http2.ServeConnOpts{Handler: handler})
+
 					return
 				}
 				if strings.HasSuffix(r.URL.Path, "/images/"+tag+"/json") {
