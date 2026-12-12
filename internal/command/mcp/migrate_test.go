@@ -30,11 +30,15 @@ func TestMigrateLegacyCursor(t *testing.T) {
 	}
 	require.NotEmpty(t, old)
 	current := filepath.Join(fixtureDir, ".cursor", "mcp.json")
-	writeServers(t, old, "mcpServers", map[string][]string{"mine": {"mcp", "server", "--allow-write"}, "app": {"mcp", "proxy", "--bearer-token", "private-value"}})
+	executable := filepath.Join(fixtureDir, "bin", "flyctl")
+	require.NoError(t, UpdateConfig(ctx, old, "mcpServers", "flyctl", executable, []string{"mcp", "server", "--read-only"}))
+	require.NoError(t, UpdateConfig(ctx, old, "mcpServers", "legacy-http", executable, []string{"mcp", "proxy", "--url", "http://localhost:8080", "--bearer-token", "private-value", "--sse"}))
 	before, err := os.ReadFile(old)
 	require.NoError(t, err)
 	require.True(t, prompt.IsNonInteractive(migrateClients(ctx, fixtureDir)))
-	require.Contains(t, out.String(), "mine")
+	require.Contains(t, out.String(), "flyctl")
+	require.Contains(t, out.String(), "legacy-http")
+	require.Contains(t, out.String(), "Manual review only")
 	require.NotContains(t, out.String(), "private-value")
 	require.NoDirExists(t, filepath.Dir(current))
 	flags := flag.FromContext(ctx)
@@ -63,8 +67,9 @@ func TestMigrateLegacyCursor(t *testing.T) {
 	require.NoError(t, migrateClients(ctx, fixtureDir))
 	got, err = os.ReadFile(old)
 	require.NoError(t, err)
-	require.NotContains(t, string(got), "mine")
+	require.NotContains(t, string(got), `"flyctl":`)
 	require.Contains(t, string(got), "private-value")
+	require.Contains(t, string(got), "legacy-http")
 	require.NoError(t, migrateClients(ctx, fixtureDir))
 	backups, err := filepath.Glob(filepath.Join(state, "mcp-*.bak"))
 	require.NoError(t, err)
@@ -87,16 +92,18 @@ func TestMigrateUnsupportedClients(t *testing.T) {
 		if c.ToolName == "cursor" {
 			continue
 		}
-		writeServers(t, c.Path, c.ConfigName, map[string][]string{"server-" + c.ToolName: {"mcp", "server"}})
+		writeServers(t, c.Path, c.ConfigName, map[string][]string{"server-" + c.ToolName: {"mcp", "server"}, "loopback-" + c.ToolName: {"mcp", "proxy", "--url", "http://127.0.0.1:8080/mcp", "--stream"}})
 	}
 	require.NoError(t, migrateClients(ctx, fixtureDir))
 	require.Contains(t, out.String(), "Claude Desktop")
+	require.Contains(t, out.String(), "any saved tokens")
 	require.Contains(t, out.String(), "https://mcp.fly.io")
 	for _, c := range legacyConfigPaths(fixtureDir) {
 		if c.ToolName == "cursor" {
 			continue
 		}
 		require.Contains(t, out.String(), "server-"+c.ToolName)
+		require.Contains(t, out.String(), "loopback-"+c.ToolName)
 		data, err := os.ReadFile(c.Path)
 		require.NoError(t, err)
 		require.NotContains(t, string(data), "https://mcp.fly.io")

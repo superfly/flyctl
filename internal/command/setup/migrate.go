@@ -22,6 +22,7 @@ type MCPMigration struct {
 	Client  string   `json:"client"`
 	Source  string   `json:"source"`
 	Entries []string `json:"entries,omitempty"`
+	Manual  []string `json:"manual_entries,omitempty"`
 	Target  string   `json:"target,omitempty"`
 	Action  string   `json:"action"`
 	Detail  string   `json:"detail,omitempty"`
@@ -83,8 +84,14 @@ func PlanMCPMigration(home string, legacy []LegacyMCPConfig, agent string, remov
 		known = true
 		plan := MCPMigration{home: home, Client: src.Client, Source: src.Path}
 		plan.inspect(src.Container, remove)
+		if len(plan.Manual) > 0 {
+			if plan.Detail != "" {
+				plan.Detail += " "
+			}
+			plan.Detail += "Check the custom or loopback entries manually. If they use the local Fly server, connect to https://mcp.fly.io with OAuth and verify access before removing them and any saved tokens."
+		}
 		if plan.Action == "add" && slices.ContainsFunc(plans, func(prev MCPMigration) bool { return prev.Action == "add" && prev.Target == plan.Target }) {
-			plan.Action, plan.Detail, plan.next = "shared", "Uses the same hosted entry.", nil
+			plan.Action, plan.next = "shared", nil
 		}
 		if plan.Action != "" {
 			plans = append(plans, plan)
@@ -120,12 +127,14 @@ func (p *MCPMigration) inspect(container string, remove bool) {
 	for name, entry := range entries {
 		local, manual := localMCP(entry)
 		if manual {
-			p.Action, p.Detail = "manual", "Review the custom or loopback connection manually. If it runs the local Fly server, connect to https://mcp.fly.io with OAuth and verify access before removing the old entry and any saved token."
+			p.Action = "manual"
+			p.Manual = append(p.Manual, name)
 		}
 		if local {
 			p.Entries = append(p.Entries, name)
 		}
 	}
+	slices.Sort(p.Manual)
 	if len(p.Entries) == 0 {
 		return
 	}
@@ -201,6 +210,13 @@ func (p *MCPMigration) Apply(ctx context.Context) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	dir, err := helpers.GetConfigDirectory()
+	if err != nil {
+		return err
+	}
+	if dir == "" {
+		return errors.New("set FLY_CONFIG_DIR to a nonempty directory before migrating")
+	}
 	edit, other := p.target, p.source
 	if p.Action == "remove" {
 		edit, other = other, edit
@@ -231,7 +247,7 @@ func (p *MCPMigration) Apply(ctx context.Context) error {
 			if err != nil || !bytes.Equal(data, edit.data) {
 				return fail(changed)
 			}
-			p.Backup, err = backupMCPConfig(data)
+			p.Backup, err = backupMCPConfig(dir, data)
 			if err != nil {
 				return fail(err)
 			}
@@ -255,11 +271,7 @@ func (p *MCPMigration) Apply(ctx context.Context) error {
 	return out.Err
 }
 
-func backupMCPConfig(data []byte) (string, error) {
-	dir, err := helpers.GetConfigDirectory()
-	if err != nil {
-		return "", err
-	}
+func backupMCPConfig(dir string, data []byte) (string, error) {
 	f, err := os.CreateTemp(dir, "mcp-*.bak")
 	if err != nil {
 		return "", err

@@ -155,8 +155,13 @@ func printMigration(out io.Writer, plans []setup.MCPMigration) {
 			fmt.Fprintf(out, "  Add fly (https://mcp.fly.io) to %q and keep the local entries.\n", p.Target)
 		case "remove":
 			fmt.Fprintf(out, "  Remove the listed local entries. Keep hosted fly in %q.\n", p.Target)
+		case "shared":
+			fmt.Fprintf(out, "  Uses the same hosted entry in %q.\n", p.Target)
 		case "configured":
 			fmt.Fprintf(out, "  Hosted fly is configured in %q.\n", p.Target)
+		}
+		if len(p.Manual) > 0 {
+			fmt.Fprintf(out, "  Manual review only %q\n", p.Manual)
 		}
 		if p.Detail != "" {
 			fmt.Fprintf(out, "  %s\n", p.Detail)
