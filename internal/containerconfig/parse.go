@@ -9,18 +9,28 @@ import (
 )
 
 // ParseContainerConfig determines the type of container configuration and parses it directly into mConfig
-func ParseContainerConfig(mConfig *fly.MachineConfig, composePath, machineConfigStr, configFilePath, containerName string) error {
+func ParseContainerConfig(mConfig *fly.MachineConfig, composePath, machineConfigStr, configFilePath, containerName string, overrides []*fly.File) error {
 	var selectedContainer *fly.ContainerConfig
-	root := filepath.Dir(configFilePath)
 
 	// Check if compose file is specified
 	if composePath != "" {
-		if err := parseProjectCompose(mConfig, root, composePath); err != nil {
+		base := filepath.Dir(configFilePath)
+		if filepath.IsAbs(base) {
+			wd, err := filepath.Abs(".")
+			if err != nil {
+				return err
+			}
+			base, err = filepath.Rel(wd, base)
+			if err != nil {
+				return err
+			}
+		}
+		if err := parseProjectCompose(mConfig, ".", base, composePath); err != nil {
 			return err
 		}
 	} else if machineConfigStr != "" {
 		// Fall back to machine config if specified
-		if err := config.ParseProjectConfig(mConfig, root, machineConfigStr); err != nil {
+		if err := config.ParseProjectConfig(mConfig, ".", machineConfigStr, overrides...); err != nil {
 			return err
 		}
 

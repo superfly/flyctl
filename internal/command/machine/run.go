@@ -738,8 +738,12 @@ func determineMachineConfig(
 ) (*fly.MachineConfig, error) {
 	machineConf := mach.CloneConfig(&input.initialMachineConf)
 
+	machineFiles, err := command.FilesFromCommand(ctx)
+	if err != nil {
+		return machineConf, err
+	}
 	if mc := flag.GetString(ctx, "machine-config"); mc != "" {
-		if err := config.ParseConfig(machineConf, mc); err != nil {
+		if err := config.ParseConfig(machineConf, mc, machineFiles...); err != nil {
 			return nil, err
 		}
 	}
@@ -770,7 +774,6 @@ func determineMachineConfig(
 		}
 	}
 
-	var err error
 	machineConf.Guest, err = flag.GetMachineGuest(ctx, machineConf.Guest)
 	if err != nil {
 		return nil, tracing.WithWorkflowErrorCode(err, tracing.WorkflowErrorMachineConfigurationInvalid)
@@ -994,10 +997,6 @@ func determineMachineConfig(
 
 	applyStandbyForFlag(ctx, machineConf)
 
-	machineFiles, err := command.FilesFromCommand(ctx)
-	if err != nil {
-		return machineConf, err
-	}
 	fly.MergeFiles(machineConf, machineFiles)
 
 	return machineConf, nil

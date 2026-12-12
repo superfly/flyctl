@@ -2,6 +2,7 @@ package machine
 
 import (
 	"maps"
+	"os"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -120,6 +121,21 @@ func TestDetermineMachineConfigForRun(t *testing.T) {
 			require.Equal(t, initialEnv, tc.initial.Env, "the initial config must not be modified")
 		})
 	}
+}
+
+func TestDetermineMachineConfigFileOverride(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.Mkdir("app", 0o700))
+	require.NoError(t, os.WriteFile("data", []byte("repo"), 0o600))
+	require.NoError(t, os.WriteFile("app/data", []byte("wrong"), 0o600))
+	const machine = `{"files":[{"guest_path":"/config","local_path":"../missing"}],
+		"containers":[{"name":"web","files":[{"guest_path":"/config","local_path":"data"}]}]}`
+	require.NoError(t, os.WriteFile("app/machine.json", []byte(machine), 0o600))
+	ctx := flagContext(t, newUpdate(), "--machine-config", "app/machine.json", "--file-local", "/config=app/data", "m1")
+	m, err := determineMachineConfig(ctx, &determineMachineConfigInput{appName: testApp, updating: true})
+	require.NoError(t, err)
+	require.Equal(t, []*fly.File{{GuestPath: "/config", RawValue: new("d3Jvbmc=")}}, m.Files)
+	require.Equal(t, "cmVwbw==", *m.Containers[0].Files[0].RawValue)
 }
 
 func TestDetermineMachineConfigForUpdateCommand(t *testing.T) {

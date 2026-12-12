@@ -75,8 +75,8 @@ type ComposeFile struct {
 }
 
 // parseComposeFile reads and parses a Docker Compose YAML file
-func parseComposeFile(root, composePath string) (*ComposeFile, error) {
-	data, err := projectfile.Read(root, ".", composePath)
+func parseComposeFile(root, base, composePath string) (*ComposeFile, error) {
+	data, err := projectfile.Read(root, base, composePath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read compose file: %w", err)
 	}
@@ -456,14 +456,14 @@ func composeToMachineConfig(mConfig *fly.MachineConfig, compose *ComposeFile, ro
 
 // ParseComposeFileWithPath parses a Docker Compose file and converts it to machine config
 func ParseComposeFileWithPath(mConfig *fly.MachineConfig, composePath string) error {
-	return parseProjectCompose(mConfig, filepath.Dir(composePath), filepath.Base(composePath))
+	return parseProjectCompose(mConfig, filepath.Dir(composePath), ".", filepath.Base(composePath))
 }
 
-func parseProjectCompose(mConfig *fly.MachineConfig, root, composePath string) error {
-	compose, err := parseComposeFile(root, composePath)
+func parseProjectCompose(mConfig *fly.MachineConfig, root, base, composePath string) error {
+	compose, err := parseComposeFile(root, base, composePath)
 	if err != nil {
 		return err
 	}
 
-	return composeToMachineConfig(mConfig, compose, root, filepath.Dir(composePath))
+	return composeToMachineConfig(mConfig, compose, root, filepath.Dir(filepath.Join(base, composePath)))
 }

@@ -5,32 +5,35 @@ import (
 	"encoding/json"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/projectfile"
 )
 
-func ParseConfig(config *fly.MachineConfig, mc string) error {
+func ParseConfig(config *fly.MachineConfig, mc string, overrides ...*fly.File) error {
 	// The CLI may explicitly select a JSON file outside the working directory.
 	if !strings.HasPrefix(mc, "{") && strings.HasSuffix(mc, ".json") {
-		return ParseProjectConfig(config, filepath.Dir(mc), filepath.Base(mc))
+		return parseMachineConfig(config, filepath.Dir(mc), filepath.Base(mc), ".", overrides)
 	}
 
-	return ParseProjectConfig(config, ".", mc)
+	return parseMachineConfig(config, ".", mc, ".", overrides)
 }
 
-// ParseProjectConfig reads Machine JSON and its local files under the directory containing fly.toml.
-func ParseProjectConfig(config *fly.MachineConfig, root, mc string) error {
-	base := "."
+// ParseProjectConfig confines both the JSON path and local_path to the deployment directory.
+func ParseProjectConfig(config *fly.MachineConfig, root, mc string, overrides ...*fly.File) error {
+	return parseMachineConfig(config, root, mc, root, overrides)
+}
+
+func parseMachineConfig(config *fly.MachineConfig, configDir, mc, root string, overrides []*fly.File) error {
 	var buf []byte
 	switch {
 	case strings.HasPrefix(mc, "{"):
 		buf = []byte(mc)
 	case strings.HasSuffix(mc, ".json"):
-		base = filepath.Dir(mc)
 		var err error
-		buf, err = projectfile.Read(root, ".", mc)
+		buf, err = projectfile.Read(configDir, ".", mc)
 		if err != nil {
 			return err
 		}
@@ -38,10 +41,10 @@ func ParseProjectConfig(config *fly.MachineConfig, root, mc string) error {
 		return fmt.Errorf("invalid machine config source: %q", mc)
 	}
 
-	return decodeMachineConfig(config, buf, root, base)
+	return decodeMachineConfig(config, buf, root, overrides)
 }
 
-func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root, base string) error {
+func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root string, overrides []*fly.File) error {
 	type localFile struct {
 		fly.File
 		LocalPath string `json:"local_path"`
@@ -64,7 +67,7 @@ func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root, base strin
 		path string
 	}
 	var reads []localRead
-	prepare := func(files []*fly.File, sources []localFile) []*fly.File {
+	prepare := func(files []*fly.File, sources []localFile, replacements []*fly.File) []*fly.File {
 		if len(sources) == 0 {
 			return files
 		}
@@ -83,7 +86,8 @@ func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root, base strin
 					*file = *old
 				}
 			}
-			if src.LocalPath != "" && src.RawValue == nil && src.SecretName == nil {
+			if src.LocalPath != "" && src.RawValue == nil && src.SecretName == nil &&
+				!slices.ContainsFunc(replacements, func(f *fly.File) bool { return f.GuestPath == src.GuestPath }) {
 				reads = append(reads, localRead{file, src.LocalPath})
 			}
 			next[i] = file
@@ -92,7 +96,7 @@ func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root, base strin
 		return next
 	}
 
-	config.Files = prepare(config.Files, source.Files)
+	config.Files = prepare(config.Files, source.Files, overrides)
 	if len(source.Containers) > 0 {
 		byName := make(map[string]*fly.ContainerConfig, len(config.Containers))
 		for _, c := range config.Containers {
@@ -110,7 +114,8 @@ func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root, base strin
 			if old != nil {
 				*container = *old
 			}
-			container.Files = prepare(container.Files, c.Files)
+			// --file-local targets Machine files, not files within a container.
+			container.Files = prepare(container.Files, c.Files, nil)
 			containers[i] = container
 		}
 		config.Containers = containers
@@ -121,7 +126,7 @@ func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root, base strin
 	}
 	// Apply local contents last, including when JSON specifies raw_value:null.
 	for _, read := range reads {
-		content, err := projectfile.Read(root, base, read.path)
+		content, err := projectfile.Read(root, ".", read.path)
 		if err != nil {
 			return fmt.Errorf("failed to read file at %s: %w", read.path, err)
 		}

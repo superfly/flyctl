@@ -16,6 +16,11 @@ func TestReadProjectFile(t *testing.T) {
 	got, err := Read(root, "dir", "./file")
 	require.NoError(t, err)
 	require.Equal(t, "ok", string(got))
+	got, err = Read(root, "dir", "../dir/file")
+	require.NoError(t, err)
+	require.Equal(t, "ok", string(got))
+	_, err = Read(root, "dir", "../../outside")
+	require.ErrorContains(t, err, "inside the project")
 
 	for _, name := range []string{file, ".", "dir", "dir/../dir/file", "../file"} {
 		_, err := Read(root, ".", name)
@@ -43,4 +48,6 @@ func TestReadProjectFileRejectsLinks(t *testing.T) {
 		_, err := Read(root, ".", name)
 		require.ErrorContains(t, err, "symbolic link")
 	}
+	_, err := Read(root, "dir", "../alias/file")
+	require.ErrorContains(t, err, "symbolic link")
 }

@@ -9,8 +9,9 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestMachineFilesRelativeToConfig(t *testing.T) {
+func TestMachineFilesMonorepo(t *testing.T) {
 	dir := t.TempDir()
+	t.Chdir(dir)
 	require.NoError(t, os.Mkdir(filepath.Join(dir, "nested"), 0o755))
 	write := func(name, data string) {
 		t.Helper()
@@ -20,15 +21,17 @@ func TestMachineFilesRelativeToConfig(t *testing.T) {
 	write("nested/settings", "nested")
 	const machine = `{"containers":[{"name":"app","files":[{"guest_path":"/config","local_path":"./settings"}]}]}`
 	write("nested/machine.json", machine)
+	write("nested/shared.yaml", "services:\n  app:\n    image: example\n    volumes: ['../settings:/config:ro']\n")
 	write("nested/compose.yaml", "services:\n  app:\n    image: example\n    volumes: ['./settings:/config:ro', 'data:/data']\nvolumes:\n  data: {}\n")
 	for _, tc := range []struct{ name, config, want string }{
 		{"inline", "machine_config = '" + machine + "'", "project"},
-		{"json", "machine_config = 'nested/machine.json'", "nested"},
-		{"compose", "[build.compose]\nfile = 'nested/compose.yaml'", "nested"},
+		{"json", "machine_config = 'nested/machine.json'", "project"},
+		{"compose", "[build.compose]\nfile = 'compose.yaml'", "nested"},
+		{"shared compose mount", "[build.compose]\nfile = 'shared.yaml'", "project"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			write("fly.toml", "app = 'sample'\n"+tc.config+"\n[[files]]\nguest_path = '/top'\nlocal_path = 'settings'\n")
-			cfg, err := LoadConfig(filepath.Join(dir, "fly.toml"))
+			write("nested/fly.toml", "app = 'sample'\n"+tc.config+"\n[[files]]\nguest_path = '/top'\nlocal_path = 'settings'\n")
+			cfg, err := LoadConfig(filepath.Join(dir, "nested", "fly.toml"))
 			require.NoError(t, err)
 			require.NoError(t, cfg.MergeFiles(nil))
 			m, err := cfg.ToMachineConfig("app", nil)
@@ -44,6 +47,7 @@ func TestMachineFilesRelativeToConfig(t *testing.T) {
 
 func TestMachineFilesRejectExternalSources(t *testing.T) {
 	dir := t.TempDir()
+	t.Chdir(dir)
 	target := filepath.Join(t.TempDir(), "other")
 	require.NoError(t, os.WriteFile(target, []byte("fixture"), 0o600))
 	cfg := NewConfig()

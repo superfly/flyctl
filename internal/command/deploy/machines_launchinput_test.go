@@ -11,6 +11,8 @@ import (
 	"github.com/superfly/flyctl/helpers"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/buildinfo"
+	"github.com/superfly/flyctl/internal/command"
+	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/logger"
 	"github.com/superfly/flyctl/internal/machine"
@@ -42,8 +44,77 @@ func TestLaunchInputForUpdate(t *testing.T) {
 	t.Run("ImageConfigSubstitution", testUpdateContainerImageConfig)
 }
 
+func TestDeployMonorepoFiles(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.MkdirAll("repo/api/shared", 0o700))
+	require.NoError(t, os.MkdirAll("repo/shared", 0o700))
+	require.NoError(t, os.WriteFile("repo/shared/config", []byte("repo"), 0o600))
+	require.NoError(t, os.WriteFile("repo/api/shared/config", []byte("wrong"), 0o600))
+	require.NoError(t, os.WriteFile("outside", []byte("override"), 0o600))
+
+	for _, tc := range []struct {
+		name, source, flag, want string
+		reject                   bool
+	}{
+		{"shared", "shared/config", "", "cmVwbw==", false},
+		{"explicit override", "../outside", "/config=../outside", "b3ZlcnJpZGU=", false},
+		{"inline JSON", "", "/config=../outside", "b3ZlcnJpZGU=", false},
+		{"different guest", "../outside", "/other=../outside", "", true},
+		{"remove", "../outside", "/config=", "", false},
+		{"remove inline JSON", "", "/config=", "", false},
+		{"duplicate guest", "duplicate", "/config=../outside", "b3ZlcnJpZGU=", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(".")
+			data := "app = 'sample'\n[[files]]\nguest_path = '/config'\nlocal_path = '" + tc.source + "'\n"
+			switch tc.source {
+			case "":
+				data = `app = 'sample'
+machine_config = '{"files":[{"guest_path":"/config","local_path":"../outside"}]}'`
+			case "duplicate":
+				data += "[[files]]\nguest_path = '/config'\nlocal_path = '../outside'\n"
+			}
+			require.NoError(t, os.WriteFile("repo/api/fly.toml", []byte(data), 0o600))
+			args := []string{"repo", "--config", "api/fly.toml"}
+			if tc.flag != "" {
+				args = append(args, "--file-local", tc.flag)
+			}
+			cmd := New()
+			require.NoError(t, cmd.ParseFlags(args))
+			ctx := flag.NewContext(t.Context(), cmd.Flags())
+			ctx = logger.NewContext(ctx, logger.New(os.Stderr, logger.NoLogLevel, false))
+			ctx, err := command.ChangeWorkingDirectoryToFirstArgIfPresent(ctx)
+			require.NoError(t, err)
+			ctx, err = command.LoadAppConfigIfPresent(ctx)
+			require.NoError(t, err)
+			err, details := appconfig.ConfigFromContext(ctx).Validate(ctx)
+			require.NoError(t, err, details)
+			files, err := command.FilesFromCommand(ctx)
+			require.NoError(t, err)
+			cfg, err := determineAppConfigForMachines(ctx, MachineDeploymentArgs{Files: files})
+			if tc.reject {
+				require.ErrorContains(t, err, "project file")
+
+				return
+			}
+			require.NoError(t, err)
+			md, err := stabMachineDeployment(cfg)
+			require.NoError(t, err)
+			input, err := md.launchInputForLaunch("app", nil)
+			require.NoError(t, err)
+			if tc.want == "" {
+				require.Empty(t, input.Config.Files)
+
+				return
+			}
+			require.Equal(t, []*fly.File{{GuestPath: "/config", RawValue: &tc.want}}, input.Config.Files)
+		})
+	}
+}
+
 func TestLaunchInputProjectFiles(t *testing.T) {
 	dir := t.TempDir()
+	t.Chdir(dir)
 	path := filepath.Join(dir, "settings")
 	require.NoError(t, os.WriteFile(path, []byte("one"), 0o600))
 	cfg := &appconfig.Config{

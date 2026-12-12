@@ -68,7 +68,7 @@ func TestValidateMachineConversionReportsGuestError(t *testing.T) {
 		Compute: []*Compute{{Memory: "not-a-size"}},
 	}
 
-	extra, err := cfg.validateMachineConversion()
+	extra, err := cfg.validateMachineConversion(t.Context())
 
 	require.ErrorIs(t, err, ErrInvalidApplicationConfig)
 	require.Contains(t, extra, "process group 'app'")

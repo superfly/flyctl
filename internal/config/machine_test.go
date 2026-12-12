@@ -11,6 +11,7 @@ import (
 
 func TestMachineJSONFileSources(t *testing.T) {
 	dir := t.TempDir()
+	t.Chdir(dir)
 	path := filepath.Join(dir, "machine.json")
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "data"), []byte("abc"), 0o600))
 	require.NoError(t, os.WriteFile(path, []byte(`{"files":[

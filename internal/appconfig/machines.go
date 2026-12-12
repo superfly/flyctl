@@ -266,7 +266,7 @@ func (c *Config) updateMachineConfig(src *fly.MachineConfig) (*fly.MachineConfig
 		// DetectComposeFile returns the explicit file if set, otherwise auto-detects
 		composePath = c.DetectComposeFile()
 	}
-	if err := containerconfig.ParseContainerConfig(mConfig, composePath, appMachineConfig, c.ConfigFilePath(), c.Container); err != nil {
+	if err := containerconfig.ParseContainerConfig(mConfig, composePath, appMachineConfig, c.ConfigFilePath(), c.Container, c.fileOverrides); err != nil {
 		return nil, err
 	}
 
