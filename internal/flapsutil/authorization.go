@@ -33,7 +33,12 @@ func CreateApp(ctx context.Context, req flaps.CreateAppRequest, source string) (
 	app, err := ClientFromContext(ctx).CreateApp(ctx, req)
 	if err != nil {
 		target := fmt.Sprintf("Creating app %s in organization %q.", appLabel(req.Name, source), req.Org)
-		err = authorizationHint(ctx, err, target, "An app-scoped token cannot create another app.")
+		advice := "An app-scoped token cannot create another app."
+		if req.AppRoleID != "" {
+			// Deploy tokens can have separate permission to create remote builders.
+			advice = "Check that the token allows creating this app in this organization."
+		}
+		err = authorizationHint(ctx, err, target, advice)
 	}
 	return app, err
 }
