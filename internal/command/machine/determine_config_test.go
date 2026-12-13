@@ -462,3 +462,42 @@ func TestDetermineMachineConfigKeepImageWhenSiblingsMove(t *testing.T) {
 		{Name: "db", Image: "postgres:17"},
 	}, m.Containers)
 }
+
+func TestMachineConfigImageOverride(t *testing.T) {
+	for _, tc := range []struct {
+		name, target, patch, selected string
+	}{
+		{"explicit", "cache", `[{"name":"worker","image":"jobs:2"},{"name":"cache"}]`, "cache"},
+		{"app by default", "", `[{"name":"worker","image":"jobs:2"},{"name":"app"}]`, "app"},
+		{"first by default", "", `[{"name":"cache"},{"name":"web","image":"nginx:2"}]`, "cache"},
+		{"append", "db", `[{"name":"web"},{"name":"cache","image":"redis:7"},{"name":"db"}]`, "db"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := fly.MachineConfig{Containers: []*fly.ContainerConfig{
+				{Name: "web", Image: "nginx:1", ExtraEnv: map[string]string{"PORT": "80"},
+					Files: []*fly.File{{GuestPath: "/site.txt", RawValue: new("d2Vi")}}},
+				{Name: "worker", Image: "jobs:1", ExtraEnv: map[string]string{"QUEUE": "mail"}},
+			}}
+			ctx := flagContext(t, newUpdate(), "--machine-config", `{"containers":`+tc.patch+`}`, "--container", tc.target, "m1")
+			target, err := applyMachineConfig(ctx, &m, nil, true)
+			require.NoError(t, err)
+			require.Equal(t, &fly.ContainerConfig{Name: tc.selected}, target)
+		})
+	}
+}
+
+func TestMachineConfigImageOnlyCoversSelectedContainer(t *testing.T) {
+	for _, tc := range []struct {
+		patch    string
+		hasImage bool
+	}{
+		{`[{"name":"worker","image":"jobs:2"},{"name":"cache","image":""}]`, false},
+		{`[{"name":"web"},{"name":"cache"},{"name":"db","image":""}]`, true},
+		{`[{"name":"web"},{"name":"cache","image":"redis:7"},{"name":"db"}]`, true},
+	} {
+		m := fly.MachineConfig{Containers: []*fly.ContainerConfig{{Name: "web", Image: "nginx"}, {Name: "worker", Image: "jobs"}}}
+		ctx := flagContext(t, newUpdate(), "--machine-config", `{"containers":`+tc.patch+`}`, "--container", "cache", "m1")
+		_, err := applyMachineConfig(ctx, &m, nil, tc.hasImage)
+		require.ErrorContains(t, err, "ambiguous rename")
+	}
+}

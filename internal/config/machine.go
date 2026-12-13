@@ -11,16 +11,46 @@ import (
 	"github.com/superfly/flyctl/internal/projectfile"
 )
 
-func ParseConfig(config *fly.MachineConfig, mc string, overrides ...*fly.File) error {
+// MachineOverrides describes CLI inputs that take precedence over the JSON.
+type MachineOverrides struct {
+	Files     []*fly.File
+	Container string
+	HasImage  bool
+}
+
+func ParseConfig(config *fly.MachineConfig, mc string, files ...*fly.File) error {
+	return ParseConfigWithOverrides(config, mc, MachineOverrides{Files: files})
+}
+
+func ParseConfigWithOverrides(config *fly.MachineConfig, mc string, overrides MachineOverrides) error {
 	return parseMachineConfig(config, projectfile.Directory{}, mc, overrides, true)
+}
+
+// ImageContainerIndex selects the image target before and after decoding a
+// partial update. Prefer app, then the first container, unless explicitly named.
+func ImageContainerIndex(name string, count int, nameAt func(int) string) int {
+	target := name
+	if target == "" {
+		target = "app"
+	}
+	for i := range count {
+		if nameAt(i) == target {
+			return i
+		}
+	}
+	if name == "" && count > 0 {
+		return 0
+	}
+
+	return -1
 }
 
 // ParseProjectConfig confines both the JSON path and local_path to the deployment directory.
 func ParseProjectConfig(config *fly.MachineConfig, root projectfile.Directory, mc string, overrides ...*fly.File) error {
-	return parseMachineConfig(config, root, mc, overrides, false)
+	return parseMachineConfig(config, root, mc, MachineOverrides{Files: overrides}, false)
 }
 
-func parseMachineConfig(config *fly.MachineConfig, root projectfile.Directory, mc string, overrides []*fly.File, cli bool) error {
+func parseMachineConfig(config *fly.MachineConfig, root projectfile.Directory, mc string, overrides MachineOverrides, cli bool) error {
 	var buf []byte
 	switch {
 	case strings.HasPrefix(mc, "{"):
@@ -120,7 +150,7 @@ func matchEntries[T any](old []*T, key func(*T) string, count int, entry func(in
 	return matches, false
 }
 
-func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root projectfile.Directory, overrides []*fly.File, partial bool) error {
+func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root projectfile.Directory, overrides MachineOverrides, partial bool) error {
 	type localFile struct {
 		fly.File
 		LocalPath string `json:"local_path"`
@@ -203,23 +233,37 @@ func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root projectfile
 		return next, nil
 	}
 
-	files, err := prepare(config.Files, source.Files, overrides)
+	files, err := prepare(config.Files, source.Files, overrides.Files)
 	if err != nil {
 		return err
 	}
 	if len(source.Containers) > 0 {
+		// The CLI resolves the image after validation. Account for its target
+		// now so a replacement is not mistaken for a partial rename.
+		imageIndex := -1
+		if overrides.HasImage {
+			imageIndex = ImageContainerIndex(overrides.Container, len(source.Containers), func(i int) string {
+				if source.Containers[i].Name == "" && i < len(config.Containers) && config.Containers[i] != nil {
+					return config.Containers[i].Name
+				}
+				return source.Containers[i].Name
+			})
+		}
 		previous, ambiguous := matchEntries(config.Containers, func(c *fly.ContainerConfig) string { return c.Name },
 			len(source.Containers), func(i int) (string, bool) {
 				c := source.Containers[i]
-				return c.Name, c.Image != nil && *c.Image != ""
+				// An explicit empty image is not a rename, but it cannot
+				// satisfy an appended container's image requirement.
+				supplied := c.Image != nil && (i < len(config.Containers) || *c.Image != "")
+				return c.Name, i == imageIndex || supplied
 			}, partial)
 		containers := make([]*fly.ContainerConfig, len(source.Containers))
 		for i, c := range source.Containers {
 			old := previous[i]
 			// A named container that stayed in place can keep its image
 			// even when other containers moved or were replaced.
-			hasImage := c.Image != nil && *c.Image != ""
-			if c.Image == nil && old != nil && i < len(config.Containers) && old == config.Containers[i] {
+			hasImage := i == imageIndex || (c.Image != nil && *c.Image != "")
+			if !hasImage && c.Image == nil && old != nil && i < len(config.Containers) && old == config.Containers[i] {
 				hasImage = old.Image != ""
 			}
 			if (ambiguous && (c.Name == "" || !hasImage)) ||

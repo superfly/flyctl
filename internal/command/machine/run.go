@@ -732,6 +732,30 @@ type determineMachineConfigInput struct {
 	interact           bool
 }
 
+// applyMachineConfig merges --machine-config and returns the container that
+// will receive the resolved image, if this is a multi-container Machine.
+func applyMachineConfig(ctx context.Context, machineConf *fly.MachineConfig, machineFiles []*fly.File, hasImage bool) (*fly.ContainerConfig, error) {
+	containerName := flag.GetString(ctx, "container")
+	if mc := flag.GetString(ctx, "machine-config"); mc != "" {
+		overrides := config.MachineOverrides{Files: machineFiles, Container: containerName, HasImage: hasImage}
+		if err := config.ParseConfigWithOverrides(machineConf, mc, overrides); err != nil {
+			return nil, err
+		}
+	}
+
+	if len(machineConf.Containers) == 0 {
+		return nil, nil
+	}
+	index := config.ImageContainerIndex(containerName, len(machineConf.Containers), func(i int) string {
+		return machineConf.Containers[i].Name
+	})
+	if index < 0 {
+		return nil, fmt.Errorf("container %q not found", containerName)
+	}
+
+	return machineConf.Containers[index], nil
+}
+
 func determineMachineConfig(
 	ctx context.Context,
 	input *determineMachineConfigInput,
@@ -742,36 +766,9 @@ func determineMachineConfig(
 	if err != nil {
 		return machineConf, err
 	}
-	if mc := flag.GetString(ctx, "machine-config"); mc != "" {
-		if err := config.ParseConfig(machineConf, mc, machineFiles...); err != nil {
-			return nil, err
-		}
-	}
-
-	// identify the container to use
-	// if no container is specified, look for "app" or the first container
-	var container *fly.ContainerConfig
-	if len(machineConf.Containers) > 0 {
-		match := flag.GetString(ctx, "container")
-		if match == "" {
-			match = "app"
-		}
-
-		for _, c := range machineConf.Containers {
-			if c.Name == match {
-				container = c
-
-				break
-			}
-		}
-
-		if container == nil {
-			if flag.GetString(ctx, "container") != "" {
-				return nil, fmt.Errorf("container %q not found", flag.GetString(ctx, "container"))
-			} else {
-				container = machineConf.Containers[0]
-			}
-		}
+	container, err := applyMachineConfig(ctx, machineConf, machineFiles, input.imageOrPath != "")
+	if err != nil {
+		return nil, err
 	}
 
 	machineConf.Guest, err = flag.GetMachineGuest(ctx, machineConf.Guest)
