@@ -53,7 +53,8 @@ type Tunnel struct {
 
 	// A timed-out probe of a previously working tunnel can prompt a
 	// handshake on the next probe.
-	lastProbeSuccess, lastProbeTimeout, lastProbeHandshake time.Time
+	probeSuccesses                       uint64
+	lastProbeTimeout, lastProbeHandshake time.Time
 
 	// token mode
 	ephemeral bool
@@ -606,22 +607,13 @@ func (t *Tunnel) Probe(parent context.Context) ([]net.IP, error) {
 		return t.LookupAAAA(ctx, "_api.internal")
 	}
 
-	started := time.Now()
-	retried := t.retryProbeHandshake(ctx)
+	successes, retried := t.beginProbe(ctx)
 	results, err := t.LookupAAAA(ctx, "_api.internal")
 	// The socket deadline can fire before the parent's timer runs.
 	deadline, bounded := parent.Deadline()
 	callerActive := parent.Err() == nil && (!bounded || time.Now().Before(deadline))
 
-	t.mu.Lock()
-	switch {
-	case err == nil:
-		t.lastProbeSuccess = time.Now()
-	case callerActive && isTimeout(err) && started.After(t.lastProbeSuccess):
-		// A concurrent successful probe supersedes this timeout.
-		t.lastProbeTimeout = time.Now()
-	}
-	t.mu.Unlock()
+	t.finishProbe(successes, err, callerActive)
 
 	if retried {
 		log.Printf("WireGuard probe after expiring session keys: success=%t", err == nil)
@@ -630,35 +622,51 @@ func (t *Tunnel) Probe(parent context.Context) ([]net.IP, error) {
 	return results, err
 }
 
+// A success supersedes any outstanding timeout, including a probe that
+// started earlier but hasn't returned yet. Success and the next probe can
+// share a clock tick on Windows, so count successes instead of comparing times.
+func (t *Tunnel) finishProbe(successes uint64, err error, callerActive bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	switch {
+	case err == nil:
+		t.probeSuccesses++
+		t.lastProbeTimeout = time.Time{}
+	case callerActive && isTimeout(err) && successes == t.probeSuccesses:
+		t.lastProbeTimeout = time.Now()
+	}
+}
+
 // A gateway can forget a session before our keys expire. Only force a
 // handshake when there are no open client streams. The resolver alone
 // could be unreachable while other connections are still working.
-func (t *Tunnel) retryProbeHandshake(ctx context.Context) bool {
+func (t *Tunnel) beginProbe(ctx context.Context) (uint64, bool) {
 	const gap = 30 * time.Second
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
 	if t.dev == nil || len(t.conns) != 0 || ctx.Err() != nil {
-		return false
+		return t.probeSuccesses, false
 	}
-	if t.lastProbeSuccess.IsZero() || !t.lastProbeTimeout.After(t.lastProbeSuccess) {
-		return false
+	if t.probeSuccesses == 0 || t.lastProbeTimeout.IsZero() {
+		return t.probeSuccesses, false
 	}
 	if time.Since(t.lastProbeTimeout) >= gap || time.Since(t.lastProbeHandshake) < gap {
-		return false
+		return t.probeSuccesses, false
 	}
 
 	peer := t.dev.LookupPeer(device.NoisePublicKey(t.Config.RemotePublicKey))
 	if peer == nil {
-		return false
+		return t.probeSuccesses, false
 	}
 	t.lastProbeHandshake = time.Now()
 	// The next outgoing packet (normally this probe) triggers WireGuard's
 	// own handshake and retry timers. No socket I/O under the tunnel lock.
 	peer.ExpireCurrentKeypairs()
 
-	return true
+	return t.probeSuccesses, true
 }
 
 func (t *Tunnel) LookupAAAA(ctx context.Context, name string) ([]net.IP, error) {
