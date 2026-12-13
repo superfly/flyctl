@@ -113,6 +113,19 @@ func TestScanSvelteKitWithoutStartScript(t *testing.T) {
 		assert.Equal(t, 3000, si.Port)
 	})
 
+	// A database adapter is not a SvelteKit adapter.
+	t.Run("with a Prisma driver adapter", func(t *testing.T) {
+		si := scanFiles(t, map[string]string{
+			"package.json": `{"name": "site", "type": "module", "scripts": {"dev": "vite dev", "build": "vite build"},
+				"dependencies": {"@prisma/adapter-pg": "^7.0.0"},
+				"devDependencies": {"@sveltejs/adapter-auto": "^8.0.1", "@sveltejs/kit": "^3.2.0"}}`,
+			"src/routes/+page.svelte": "<h1>hi</h1>\n",
+		})
+
+		require.NotNil(t, si)
+		assert.Equal(t, "SvelteKit", si.Family)
+	})
+
 	// The scanner runs last, so projects that were detected as something
 	// else before this still are.
 	for _, tc := range []struct {
@@ -170,6 +183,8 @@ func TestScanSvelteKitWithoutStartScript(t *testing.T) {
 			"devDependencies": {"@sveltejs/adapter-auto": "^8.0.1", "@sveltejs/adapter-static": "^3.0.0", "@sveltejs/kit": "^3.2.0"}}`,
 		"a community adapter": `{"name": "site", "type": "module", "scripts": {"dev": "vite dev", "build": "vite build"},
 			"devDependencies": {"@sveltejs/adapter-auto": "^8.0.1", "svelte-adapter-deno": "^0.9.0", "@sveltejs/kit": "^3.2.0"}}`,
+		"SvelteKit 2": `{"name": "site", "type": "module", "scripts": {"dev": "vite dev", "build": "vite build"},
+			"devDependencies": {"@sveltejs/adapter-auto": "^6.0.0", "@sveltejs/kit": "^2.22.0"}}`,
 		"no adapter listed": `{"name": "site", "type": "module", "scripts": {"dev": "vite dev", "build": "vite build"},
 			"devDependencies": {"@sveltejs/kit": "^3.2.0"}}`,
 		"kit in dependencies": `{"name": "site", "type": "module", "scripts": {"dev": "vite dev", "build": "vite build"},

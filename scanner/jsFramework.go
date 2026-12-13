@@ -68,12 +68,29 @@ func configureSvelteKitStarter(sourceDir string, config *ScannerConfig) (*Source
 	return scanJsFramework(sourceDir, config, true)
 }
 
+// svelteKitMajor captures the major version of a range such as "^3.2.0".
+var svelteKitMajor = regexp.MustCompile(`^[\^~>=v\s]*(\d+)`)
+
+// otherSvelteKitAdapter matches SvelteKit adapter packages by name, official
+// (@sveltejs/adapter-static) and community (svelte-adapter-bun,
+// sveltekit-adapter-x). It does not match unrelated packages such as
+// @prisma/adapter-pg.
+var otherSvelteKitAdapter = regexp.MustCompile(`^@sveltejs/adapter-|(?:^|/)svelte-?kit-adapter-|(?:^|/)svelte-adapter-`)
+
 // isSvelteKitWithoutStartScript reports whether the Dockerfile generator
 // builds and starts package.json as a SvelteKit app without a start script.
 func isSvelteKitWithoutStartScript(packageJson map[string]any) bool {
 	// The generator and the family check below only look in devDependencies.
 	devDeps, _ := packageJson["devDependencies"].(map[string]any)
-	if devDeps["@sveltejs/kit"] == nil {
+	kit, _ := devDeps["@sveltejs/kit"].(string)
+
+	// The generator installs the current adapter-node, which needs
+	// SvelteKit 3 or later; npm refuses it on an older one.
+	m := svelteKitMajor.FindStringSubmatch(kit)
+	if m == nil {
+		return false
+	}
+	if major, err := strconv.Atoi(m[1]); err != nil || major < 3 {
 		return false
 	}
 
@@ -101,7 +118,7 @@ func isSvelteKitWithoutStartScript(packageJson map[string]any) bool {
 			switch {
 			case name == "@sveltejs/adapter-auto" || name == "@sveltejs/adapter-node":
 				hasAdapter = true
-			case strings.Contains(name, "adapter"):
+			case otherSvelteKitAdapter.MatchString(name):
 				return false
 			}
 		}
