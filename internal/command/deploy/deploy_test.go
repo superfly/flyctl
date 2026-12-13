@@ -28,6 +28,7 @@ import (
 	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/build/imgsrc"
+	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag/flagctx"
 	"github.com/superfly/flyctl/internal/flapsutil"
@@ -51,6 +52,51 @@ import (
 
 //go:embed testdata
 var testdata embed.FS
+
+func TestDeployStoredReleaseFiles(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.WriteFile("settings", []byte("unrelated"), 0o600))
+	require.NoError(t, os.WriteFile("selected", []byte("ok"), 0o600))
+	const release = `{"app":{"currentReleaseUnprocessed":{"configDefinition":{
+		"files":[{"guest_path":"/config","local_path":"settings"}]
+	}}}}`
+	for _, override := range []bool{false, true} {
+		cmd := New()
+		args := []string{"--image", "example:latest"}
+		if override {
+			args = append(args, "--file-local", "/config=selected")
+		}
+		require.NoError(t, cmd.ParseFlags(args))
+		ios, _, out, _ := iostreams.Test()
+		ctx := appconfig.WithName(iostreams.NewContext(t.Context(), ios), "sample")
+		ctx = flagctx.NewContext(ctx, cmd.Flags())
+		ctx = state.WithWorkingDirectory(ctx, ".")
+		ctx = flyutil.NewContextWithClient(ctx, &mock.Client{GenqClientFunc: func() graphql.Client {
+			return mock.GraphQLClient(func(_ context.Context, req *graphql.Request, resp *graphql.Response) error {
+				require.Equal(t, "FlyctlConfigCurrentRelease", req.OpName)
+
+				return json.Unmarshal([]byte(release), resp.Data)
+			})
+		}})
+		cfg, err := determineAppConfig(ctx)
+		if !override {
+			require.Error(t, err)
+			require.Contains(t, out.String(), "stored release")
+
+			continue
+		}
+		require.NoError(t, err, out.String())
+		files, err := command.FilesFromCommand(ctx)
+		require.NoError(t, err)
+		cfg, err = determineAppConfigForMachines(appconfig.WithConfig(ctx, cfg), MachineDeploymentArgs{Files: files})
+		require.NoError(t, err)
+		md, err := stabMachineDeployment(cfg)
+		require.NoError(t, err)
+		input, err := md.launchInputForLaunch("app", nil)
+		require.NoError(t, err)
+		require.Equal(t, []*fly.File{{GuestPath: "/config", RawValue: new("b2s=")}}, input.Config.Files)
+	}
+}
 
 func TestDeployMissingApp(t *testing.T) {
 	ios, _, _, _ := iostreams.Test()

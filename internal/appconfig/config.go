@@ -16,6 +16,8 @@ import (
 	"github.com/superfly/flyctl/internal/dockerfileurl"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/launchdarkly"
+	"github.com/superfly/flyctl/internal/machine"
+	"github.com/superfly/flyctl/internal/projectfile"
 )
 
 const (
@@ -92,7 +94,9 @@ type Config struct {
 	Metrics []*Metrics `toml:"metrics,omitempty" json:"metrics,omitempty"`
 
 	// MergedFiles is a list of files that have been merged from the app config and flags.
-	MergedFiles []*fly.File `toml:"-" json:"-"`
+	MergedFiles   []*fly.File `toml:"-" json:"-"`
+	fileOverrides []*fly.File
+	projectDir    projectfile.Directory
 
 	// Path to application configuration file, usually fly.toml.
 	configFilePath string
@@ -136,13 +140,14 @@ type File struct {
 	Processes  []string `json:"processes,omitempty" toml:"processes,omitempty"`
 }
 
-func (f File) toMachineFile() (*fly.File, error) {
+func (f File) toMachineFile(root projectfile.Directory) (*fly.File, error) {
 	file := &fly.File{
 		GuestPath: f.GuestPath,
 	}
 	switch {
 	case f.LocalPath != "":
-		content, err := os.ReadFile(f.LocalPath)
+		// deploy changes into the selected working directory before loading --config.
+		content, err := root.Read(".", f.LocalPath)
 		if err != nil {
 			return nil, fmt.Errorf("could not read file %s: %w", f.LocalPath, err)
 		}
@@ -230,6 +235,22 @@ type Restart struct {
 
 func (c *Config) ConfigFilePath() string {
 	return c.configFilePath
+}
+
+// SetWorkingDirectory records the path selected on the command line for local files.
+func (c *Config) SetWorkingDirectory(dir string) {
+	if !c.IsStoredRelease() {
+		c.projectDir = projectfile.WorkingDirectory(dir)
+	}
+}
+
+// MarkStoredRelease prevents a saved release from selecting files on the caller's machine.
+func (c *Config) MarkStoredRelease() {
+	c.projectDir = projectfile.Directory{StoredRelease: true}
+}
+
+func (c *Config) IsStoredRelease() bool {
+	return c.projectDir.StoredRelease
 }
 
 func (c *Config) SetConfigFilePath(configFilePath string) {
@@ -436,24 +457,24 @@ func (c *Config) URL() *url.URL {
 // MergeFiles merges the provided files with the files in the config wherein the provided files
 // take precedence.
 func (c *Config) MergeFiles(files []*fly.File) error {
-	// First convert the Config files to Machine files.
+	// Skip every occurrence of an overridden guest path before opening files.
 	cfgFiles := make([]*fly.File, 0, len(c.Files))
 	for _, f := range c.Files {
-		machineFile, err := f.toMachineFile()
+		if slices.ContainsFunc(files, func(file *fly.File) bool { return file.GuestPath == f.GuestPath }) {
+			// Reserve the original position without reading the source.
+			cfgFiles = append(cfgFiles, &fly.File{GuestPath: f.GuestPath})
+
+			continue
+		}
+		machineFile, err := f.toMachineFile(c.projectDir)
 		if err != nil {
 			return err
 		}
 		cfgFiles = append(cfgFiles, machineFile)
 	}
 
-	// Merge the config files with the provided files.
-	mConfig := &fly.MachineConfig{
-		Files: cfgFiles,
-	}
-	fly.MergeFiles(mConfig, files)
-
-	// Persist the merged files back to the config to be used later for deploying.
-	c.MergedFiles = mConfig.Files
+	c.MergedFiles = machine.ApplyFileOverrides(cfgFiles, files)
+	c.fileOverrides = files
 
 	return nil
 }

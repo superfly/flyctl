@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"os"
 	"strings"
 	"testing"
 
@@ -238,6 +239,55 @@ func countTestMachines(counts map[string]map[string]int) []*fly.Machine {
 	}
 
 	return machines
+}
+
+func TestComputeActionsStoredRelease(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.WriteFile("settings", []byte("unrelated"), 0o600))
+	cfg, err := appconfig.FromDefinition(&fly.Definition{
+		"primary_region": "ord",
+		"machine_config": `{"containers":[{"name":"app","files":[{"guest_path":"/config","local_path":"settings"}]}]}`,
+	})
+	require.NoError(t, err)
+	machines := countTestMachines(map[string]map[string]int{"app": {"ord": 1}})
+	machines[0].Config.Files = []*fly.File{{GuestPath: "/config", RawValue: new("b2s=")}}
+	defaults := newDefaults(cfg, fly.Release{ImageRef: "test-image"}, machines, nil, "", false, nil)
+	counts := groupCounts{"app": {absolute: 2}}
+	actions, err := computeActions("local-test", machines, counts, nil, -1, defaults)
+	require.NoError(t, err)
+	require.Len(t, actions, 1)
+	require.Equal(t, machines[0].Config.Files, actions[0].LaunchMachineInput.Config.Files)
+
+	actions, err = computeActions("local-test", nil, counts, nil, -1, defaults)
+	require.ErrorContains(t, err, "stored release")
+	require.Empty(t, actions)
+	actions, err = computeActions("local-test", nil, groupCounts{"app": {}}, nil, -1, defaults)
+	require.NoError(t, err)
+	require.Empty(t, actions)
+}
+
+func TestScaleFromZeroDoesNotRestoreOverriddenFiles(t *testing.T) {
+	// Older releases saved these declarations even when deploy flags
+	// removed /remove and replaced /replace.
+	cfg, err := appconfig.FromDefinition(&fly.Definition{
+		"primary_region": "ord",
+		"files": []any{
+			map[string]any{"guest_path": "/remove", "raw_value": "old"},
+			map[string]any{"guest_path": "/replace", "secret_name": "OLD"},
+			map[string]any{"guest_path": "/local", "local_path": "settings"},
+		},
+		"machine_config": `{"containers":[{"name":"app","files":[{"guest_path":"/keep","secret_name":"KEEP"}]}]}`,
+	})
+	require.NoError(t, err)
+	defaults := newDefaults(cfg, fly.Release{ImageRef: "test-image"}, nil, nil, "", false, nil)
+	actions, err := computeActions("local-test", nil, groupCounts{"app": {absolute: 1}}, nil, -1, defaults)
+	require.NoError(t, err)
+	require.Len(t, actions, 1)
+	got := actions[0].LaunchMachineInput.Config
+	require.Empty(t, got.Files)
+	require.Len(t, got.Containers, 1)
+	require.Equal(t, []*fly.File{{GuestPath: "/keep", SecretName: new("KEEP")}}, got.Containers[0].Files)
+	require.Len(t, cfg.Files, 3)
 }
 
 func TestComputeActionsPerRegionNewGroup(t *testing.T) {

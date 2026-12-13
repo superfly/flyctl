@@ -156,7 +156,7 @@ func (state *launchState) PlanSummary(ctx context.Context) (string, error) {
 
 	// Expensive but should accurately simulate the whole machine building path, meaning we end up with the same
 	// guest description that will be deployed down the road :)
-	fakeMachine, err := state.appConfig.ToMachineConfig(state.appConfig.DefaultProcessName(), nil)
+	fakeMachine, err := state.appConfig.PreviewMachineConfig(ctx, state.appConfig.DefaultProcessName())
 	if err != nil {
 		return "", fmt.Errorf("failed to resolve machine guest config: %w", err)
 	}

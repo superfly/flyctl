@@ -261,12 +261,16 @@ func (c *Config) updateMachineConfig(src *fly.MachineConfig) (*fly.MachineConfig
 	}
 
 	// Parse container configuration (machine config or compose file) directly into mConfig
+	// Compose selection is relative to the deploy working directory, even
+	// with --config. Bind mounts are relative to the selected Compose file.
 	composePath := ""
 	if c.Build != nil && c.Build.Compose != nil {
-		// DetectComposeFile returns the explicit file if set, otherwise auto-detects
+		if c.IsStoredRelease() {
+			return nil, fmt.Errorf("stored release cannot load Compose files. Deploy with a local fly.toml")
+		}
 		composePath = c.DetectComposeFile()
 	}
-	if err := containerconfig.ParseContainerConfig(mConfig, composePath, appMachineConfig, c.ConfigFilePath(), c.Container); err != nil {
+	if err := containerconfig.ParseContainerConfig(mConfig, c.projectDir, composePath, appMachineConfig, c.Container, c.fileOverrides); err != nil {
 		return nil, err
 	}
 
@@ -399,7 +403,13 @@ func (c *Config) updateMachineConfig(src *fly.MachineConfig) (*fly.MachineConfig
 	// StopConfig
 	c.tomachineSetStopConfig(mConfig)
 
-	// Files
+	// Validation can convert a stored release before deploy merges files.
+	// Scale from zero omits top-level file declarations before conversion.
+	if c.IsStoredRelease() && c.MergedFiles == nil {
+		if err := c.MergeFiles(c.fileOverrides); err != nil {
+			return nil, err
+		}
+	}
 	mConfig.Files = nil
 	fly.MergeFiles(mConfig, c.MergedFiles)
 

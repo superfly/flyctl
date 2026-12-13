@@ -20,6 +20,7 @@ import (
 
 type DeployManifest struct {
 	AppName               string
+	StoredRelease         bool                      `json:"stored_release,omitempty"`
 	Config                *appconfig.Config         `json:"config"`
 	DeploymentImage       string                    `json:"deployment_image,omitempty"`
 	Strategy              string                    `json:"strategy,omitempty"`
@@ -58,6 +59,7 @@ func NewManifest(AppName string, config *appconfig.Config, args MachineDeploymen
 	return &DeployManifest{
 		AppName:               AppName,
 		Config:                config,
+		StoredRelease:         config != nil && config.IsStoredRelease(),
 		DeploymentImage:       args.DeploymentImage,
 		Strategy:              args.Strategy,
 		EnvFromFlags:          args.EnvFromFlags,
@@ -95,6 +97,10 @@ func manifestFromReader(r io.Reader) (*DeployManifest, error) {
 	manifest := &DeployManifest{}
 	if err := json.NewDecoder(r).Decode(manifest); err != nil {
 		return nil, err
+	}
+
+	if manifest.StoredRelease && manifest.Config != nil {
+		manifest.Config.MarkStoredRelease()
 	}
 
 	return manifest, nil

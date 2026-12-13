@@ -732,45 +732,45 @@ type determineMachineConfigInput struct {
 	interact           bool
 }
 
+// applyMachineConfig merges --machine-config and returns the container that
+// will receive the resolved image, if this is a multi-container Machine.
+func applyMachineConfig(ctx context.Context, machineConf *fly.MachineConfig, machineFiles []*fly.File, hasImage bool) (*fly.ContainerConfig, error) {
+	containerName := flag.GetString(ctx, "container")
+	if mc := flag.GetString(ctx, "machine-config"); mc != "" {
+		overrides := config.MachineOverrides{Files: machineFiles, Container: containerName, HasImage: hasImage}
+		if err := config.ParseConfigWithOverrides(machineConf, mc, overrides); err != nil {
+			return nil, err
+		}
+	}
+
+	if len(machineConf.Containers) == 0 {
+		return nil, nil
+	}
+	index := config.ImageContainerIndex(containerName, len(machineConf.Containers), func(i int) string {
+		return machineConf.Containers[i].Name
+	})
+	if index < 0 {
+		return nil, fmt.Errorf("container %q not found", containerName)
+	}
+
+	return machineConf.Containers[index], nil
+}
+
 func determineMachineConfig(
 	ctx context.Context,
 	input *determineMachineConfigInput,
 ) (*fly.MachineConfig, error) {
 	machineConf := mach.CloneConfig(&input.initialMachineConf)
 
-	if mc := flag.GetString(ctx, "machine-config"); mc != "" {
-		if err := config.ParseConfig(machineConf, mc); err != nil {
-			return nil, err
-		}
+	machineFiles, err := command.FilesFromCommand(ctx)
+	if err != nil {
+		return machineConf, err
+	}
+	container, err := applyMachineConfig(ctx, machineConf, machineFiles, input.imageOrPath != "")
+	if err != nil {
+		return nil, err
 	}
 
-	// identify the container to use
-	// if no container is specified, look for "app" or the first container
-	var container *fly.ContainerConfig
-	if len(machineConf.Containers) > 0 {
-		match := flag.GetString(ctx, "container")
-		if match == "" {
-			match = "app"
-		}
-
-		for _, c := range machineConf.Containers {
-			if c.Name == match {
-				container = c
-
-				break
-			}
-		}
-
-		if container == nil {
-			if flag.GetString(ctx, "container") != "" {
-				return nil, fmt.Errorf("container %q not found", flag.GetString(ctx, "container"))
-			} else {
-				container = machineConf.Containers[0]
-			}
-		}
-	}
-
-	var err error
 	machineConf.Guest, err = flag.GetMachineGuest(ctx, machineConf.Guest)
 	if err != nil {
 		return nil, tracing.WithWorkflowErrorCode(err, tracing.WorkflowErrorMachineConfigurationInvalid)
@@ -994,11 +994,7 @@ func determineMachineConfig(
 
 	applyStandbyForFlag(ctx, machineConf)
 
-	machineFiles, err := command.FilesFromCommand(ctx)
-	if err != nil {
-		return machineConf, err
-	}
-	fly.MergeFiles(machineConf, machineFiles)
+	machineConf.Files = mach.ApplyFileOverrides(machineConf.Files, machineFiles)
 
 	return machineConf, nil
 }
