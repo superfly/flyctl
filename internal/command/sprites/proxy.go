@@ -5,8 +5,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/spf13/cobra"
 	sprites "github.com/superfly/sprites-go"
@@ -82,6 +84,13 @@ func runProxy(ctx context.Context, s *session) error {
 	if err != nil {
 		return err
 	}
+
+	// Closing the terminal, or ssh exiting when this is its ProxyCommand,
+	// sends SIGHUP, which would otherwise end the process on the spot. Stop
+	// as for Ctrl+C instead, so connections close and Sprites 2 bridges end
+	// rather than holding the sprite's exec slots.
+	ctx, stop := signal.NotifyContext(ctx, syscall.SIGHUP)
+	defer stop()
 
 	sprite, err := s.sprite(ctx, "")
 	if err != nil {
