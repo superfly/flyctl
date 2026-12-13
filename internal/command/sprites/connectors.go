@@ -128,7 +128,9 @@ gateway response that is not a connector list.
 // sprite. The gateway identifies the sprite by where the request comes from,
 // so only the sprite can ask for its connectors. With --json its output is
 // passed through as is; otherwise it is rendered for a person. Its stderr and
-// exit status, such as 1 when the gateway fails, are passed through either way.
+// exit status, such as 1 when the gateway fails, are passed through either
+// way, except from a sprite-env too old to have the command, which gets a
+// plain error instead.
 func runConnectors(subcommand string) runner {
 	return func(ctx context.Context, s *session) error {
 		sprite, err := s.sprite(ctx, "")
@@ -136,36 +138,102 @@ func runConnectors(subcommand string) runner {
 			return err
 		}
 
-		// Sprites 1's sprite-env has no connectors command.
-		if err := s.requireSprites2(ctx, sprite.Name(), "connectors"); err != nil {
-			return err
-		}
-
 		args := append([]string{"/.sprite/bin/sprite-env", "connectors", subcommand}, flag.Args(ctx)...)
+		asJSON := flag.GetBool(ctx, "json")
 
-		if flag.GetBool(ctx, "json") {
-			return runRemote(ctx, sprite, remoteOptions{args: args})
-		}
-
-		// Capture sprite-env's JSON to render it; stderr still streams.
+		// Capture stdout to render it. Stderr still streams, except that an
+		// old sprite-env's complaint about the command is held back.
 		ios := iostreams.FromContext(ctx)
 		captured := *ios
 		var out bytes.Buffer
 		captured.Out = &out
+		stderr := &oldSpriteEnvFilter{w: ios.ErrOut}
+		captured.ErrOut = stderr
 
-		if err := runRemote(iostreams.NewContext(ctx, &captured), sprite, remoteOptions{args: args}); err != nil {
-			// Keep stdout for the rendered result; anything sprite-env
-			// printed there before failing is a diagnostic.
-			_, _ = ios.ErrOut.Write(out.Bytes())
+		err = runRemote(iostreams.NewContext(ctx, &captured), sprite, remoteOptions{args: args})
+		stderr.flush()
+
+		if err != nil {
+			if stderr.matched {
+				return fmt.Errorf("connectors is not available for sprite %s yet: its sprite-env has no connectors command", sprite.Name())
+			}
+
+			// With --json, stdout is passed through as is. Otherwise keep it
+			// for the rendered result; anything sprite-env printed there
+			// before failing is a diagnostic.
+			if asJSON {
+				_, _ = ios.Out.Write(out.Bytes())
+			} else {
+				_, _ = ios.ErrOut.Write(out.Bytes())
+			}
+
 			return err
 		}
 
-		if subcommand == "find" {
+		switch {
+		case asJSON:
+			_, err := ios.Out.Write(out.Bytes())
+			return err
+		case subcommand == "find":
 			return renderConnectorMatch(ios.Out, out.Bytes())
+		default:
+			return renderConnectorList(ios.Out, out.Bytes())
+		}
+	}
+}
+
+// oldSpriteEnvMessage starts what a sprite-env from before the connectors
+// command prints for it: "error: unknown command: connectors (try
+// 'sprite-env help')".
+const oldSpriteEnvMessage = "error: unknown command: connectors"
+
+// oldSpriteEnvFilter passes stderr through to w, except that it holds back
+// the start of it until it can tell whether it is oldSpriteEnvMessage, and
+// drops it all if so. matched reports that it was.
+type oldSpriteEnvFilter struct {
+	w       io.Writer
+	buf     []byte
+	decided bool
+	matched bool
+}
+
+// Write passes p to w once the start of stderr is known not to be
+// oldSpriteEnvMessage.
+func (f *oldSpriteEnvFilter) Write(p []byte) (int, error) {
+	if f.decided {
+		if f.matched {
+			return len(p), nil
 		}
 
-		return renderConnectorList(ios.Out, out.Bytes())
+		return f.w.Write(p)
 	}
+
+	f.buf = append(f.buf, p...)
+	if len(f.buf) < len(oldSpriteEnvMessage) && !bytes.ContainsRune(f.buf, '\n') {
+		return len(p), nil
+	}
+
+	f.decided = true
+	f.matched = bytes.HasPrefix(f.buf, []byte(oldSpriteEnvMessage))
+
+	if f.matched {
+		return len(p), nil
+	}
+
+	_, err := f.w.Write(f.buf)
+	f.buf = nil
+
+	return len(p), err
+}
+
+// flush writes any short stderr still held back.
+func (f *oldSpriteEnvFilter) flush() {
+	if !f.decided && len(f.buf) > 0 {
+		_, _ = f.w.Write(f.buf)
+	}
+
+	f.decided = true
+	f.buf = nil
 }
 
 // connectorEntry holds the fields of a gateway list entry shown to a person.
