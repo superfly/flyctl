@@ -278,6 +278,9 @@ In this case, you can specify which settings file to use when running the Django
 						s.Statics = []Static{{GuestPath: guestPath, UrlPrefix: "/static/"}}
 					}
 				}
+				if !config.HasStatics && len(s.Statics) == 0 {
+					s.Notice += "Could not determine the path to STATIC_ROOT, so fly launch skipped [[statics]]. To serve these files with Fly, add a [[statics]] entry to fly.toml.\n"
+				}
 				vars["collectStatic"] = true
 				s.DeployDocs = s.DeployDocs + fmt.Sprintf(`
 'STATIC_ROOT' setting was detected in '%s'!
@@ -390,12 +393,16 @@ For detailed documentation, see https://fly.dev/docs/django/
 	return s, nil
 }
 
+const djangoRootPath = `BASE_DIR\s*/\s*["']([\w./-]+)["']`
+
 var (
 	djangoComments     = regexp.MustCompile(`(?s)""".*?"""|'''.*?'''|#[^\n]*`)
 	djangoRootSetting  = regexp.MustCompile(`\bSTATIC_ROOT\b`)
 	djangoPathSettings = regexp.MustCompile(`(?m)(?:^|[:;])[ \t]*(?:BASE_DIR|STATIC_ROOT)\b.*$`)
 	djangoBaseDir      = regexp.MustCompile(`^BASE_DIR\s*=\s*Path\(__file__\)\.resolve\(\)\.parent\.parent\s*$`)
-	djangoRootDir      = regexp.MustCompile(`^STATIC_ROOT\s*=\s*BASE_DIR\s*/\s*["']([\w./-]+)["']\s*$`)
+	djangoLegacyBase   = regexp.MustCompile(`^BASE_DIR\s*=\s*os\.path\.dirname\(os\.path\.dirname\(os\.path\.abspath\(__file__\)\)\)\s*$`)
+	djangoRootDir      = regexp.MustCompile(`^STATIC_ROOT\s*=\s*` + djangoRootPath + `\s*$`)
+	djangoStringRoot   = regexp.MustCompile(`^STATIC_ROOT\s*=\s*str\(` + djangoRootPath + `\)\s*$`)
 	djangoJoinedRoot   = regexp.MustCompile(`^STATIC_ROOT\s*=\s*os\.path\.join\(BASE_DIR,\s*["']([\w./-]+)["']\)\s*$`)
 )
 
@@ -403,14 +410,21 @@ var (
 // subdirectory. Never import settings.py or evaluate project code.
 func djangoStaticPath(settingsPath, settings string) string {
 	assignments := djangoPathSettings.FindAllString(settings, 3)
-	if len(assignments) != 2 || !djangoBaseDir.MatchString(assignments[0]) {
+	if len(assignments) != 2 || filepath.Dir(settingsPath) == "." {
 		return ""
 	}
-	match := djangoRootDir.FindStringSubmatch(assignments[1])
-	if match == nil {
-		match = djangoJoinedRoot.FindStringSubmatch(assignments[1])
+	pathBase := djangoBaseDir.MatchString(assignments[0])
+	if !pathBase && !djangoLegacyBase.MatchString(assignments[0]) {
+		return ""
 	}
-	if match == nil || filepath.Dir(settingsPath) == "." {
+	match := djangoJoinedRoot.FindStringSubmatch(assignments[1])
+	if match == nil && pathBase {
+		match = djangoRootDir.FindStringSubmatch(assignments[1])
+		if match == nil {
+			match = djangoStringRoot.FindStringSubmatch(assignments[1])
+		}
+	}
+	if match == nil {
 		return ""
 	}
 	dir := strings.TrimSuffix(match[1], "/")

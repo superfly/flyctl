@@ -500,6 +500,7 @@ func TestDjangoLaunchArtifacts(t *testing.T) {
 
 func TestDjangoStaticRoot(t *testing.T) {
 	const base = "from pathlib import Path\nBASE_DIR = Path(__file__).resolve().parent.parent\nSTATIC_URL = 'static/'\n"
+	const legacy = "import os\nBASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))\n"
 	const root = "STATIC_ROOT = BASE_DIR / \"staticfiles\"\n"
 	for _, tc := range []struct {
 		name, settings, guestPath string
@@ -508,6 +509,8 @@ func TestDjangoStaticRoot(t *testing.T) {
 		{"staticfiles", base + root, "/code/staticfiles", true},
 		{"static", base + "STATIC_ROOT = BASE_DIR / 'static' # assets", "/code/static", true},
 		{"joined", base + "STATIC_ROOT = os.path.join(BASE_DIR, 'static')", "/code/static", true},
+		{"legacy", legacy + "STATIC_ROOT = os.path.join(BASE_DIR, 'static')", "/code/static", true},
+		{"string", base + "STATIC_ROOT = str(BASE_DIR / 'staticfiles')", "/code/staticfiles", true},
 		{"nested", base + "STATIC_ROOT = BASE_DIR / 'public/assets/'", "/code/public/assets", true},
 		{"missing", base, "", false},
 		{"commented out", base + "# " + root, "", false},
@@ -521,9 +524,10 @@ func TestDjangoStaticRoot(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			files := map[string]string{"requirements.txt": "Django\n", "demo/settings.py": tc.settings}
-			res, _, err := newManifestEnv().launchFrom(t, files, "--no-create-app", "--no-db", "--yes")
+			res, out, err := newManifestEnv().launchFrom(t, files, "--no-create-app", "--no-db", "--yes")
 			require.NoError(t, err)
 			cfg := loadFlyToml(t, res.dir)
+			assert.Equal(t, tc.collect && tc.guestPath == "", strings.Contains(out, "skipped [[statics]]"))
 			if tc.guestPath == "" {
 				assert.Empty(t, cfg.Statics)
 			} else {
@@ -535,14 +539,30 @@ func TestDjangoStaticRoot(t *testing.T) {
 		})
 	}
 
+	for name, settings := range map[string][]string{
+		"project root":      {"settings.py"},
+		"multiple settings": {"demo/settings.py", "other/settings.py"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			files := map[string]string{"requirements.txt": "Django\n"}
+			for _, file := range settings {
+				files[file] = base + root
+			}
+			res, _, err := newManifestEnv().launchFrom(t, files, "--no-create-app", "--yes")
+			require.NoError(t, err)
+			assert.Empty(t, loadFlyToml(t, res.dir).Statics)
+		})
+	}
+
 	t.Run("existing statics", func(t *testing.T) {
 		files := map[string]string{"requirements.txt": "Django\n", "demo/settings.py": base + root}
 		const config = copyConfigBase + "\n[[statics]]\nguest_path = '/custom/public'\nurl_prefix = '/assets/'\n"
 		res, err := newManifestEnv().buildManifestWithFlyToml(t, files, config, "--copy-config", "--no-create-app", "--no-deploy")
 		require.NoError(t, err)
 		original := loadFlyToml(t, res.dir)
-		_, err = launchPlan(t, res)
+		out, err := launchPlan(t, res)
 		require.NoError(t, err)
+		assert.NotContains(t, out, "skipped [[statics]]")
 		assert.Equal(t, original.Statics, loadFlyToml(t, res.dir).Statics)
 	})
 }
