@@ -7,6 +7,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 
@@ -734,6 +735,7 @@ func TestMachineFilesReleaseRoundTrip(t *testing.T) {
 			body, err := json.Marshal(req.Definition)
 			require.NoError(t, err)
 			require.NotContains(t, string(body), "b2xk")
+			require.NotContains(t, string(body), "bmV3")
 			stored = nil
 			require.NoError(t, json.Unmarshal(body, &stored))
 
@@ -773,6 +775,32 @@ func TestMachineFilesReleaseRoundTrip(t *testing.T) {
 		_, err = NewMachineDeployment(appconfig.WithConfig(ctx, reloaded), MachineDeploymentArgs{App: app, RestartOnly: true})
 		require.NoError(t, err)
 		require.Empty(t, reloaded.Build.Compose.File)
+	})
+	t.Run("scale from zero after file overrides", func(t *testing.T) {
+		declared := []appconfig.File{
+			{GuestPath: "/remove", RawValue: "original"},
+			{GuestPath: "/replace", SecretName: "ORIGINAL"},
+			{GuestPath: "/keep", SecretName: "KEEP"},
+		}
+		cfg := &appconfig.Config{AppName: app.Name, Files: slices.Clone(declared)}
+		replacement := &fly.File{GuestPath: "/replace", RawValue: new("bmV3")}
+		md, err := NewMachineDeployment(appconfig.WithConfig(ctx, cfg), MachineDeploymentArgs{
+			App: app, DeploymentImage: "example",
+			Files: []*fly.File{{GuestPath: "/remove"}, replacement},
+		})
+		require.NoError(t, err)
+		require.Equal(t, declared, cfg.Files)
+		input, err := md.(*machineDeployment).launchInputForLaunch("app", nil)
+		require.NoError(t, err)
+		kept := &fly.File{GuestPath: "/keep", SecretName: new("KEEP")}
+		require.ElementsMatch(t, []*fly.File{replacement, kept}, input.Config.Files)
+
+		reloaded, err := appconfig.FromDefinition(&stored)
+		require.NoError(t, err)
+		require.Equal(t, declared[2:], reloaded.Files)
+		first, err := reloaded.ToMachineConfig("app", nil)
+		require.NoError(t, err)
+		require.Equal(t, []*fly.File{kept}, first.Files)
 	})
 	t.Run("restart without the original override", func(t *testing.T) {
 		cfg := &appconfig.Config{AppName: app.Name, MachineConfig: `{"files":[{"guest_path":"/config","local_path":"../external"}]}`}
