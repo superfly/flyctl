@@ -109,9 +109,14 @@ func configureJsFramework(sourceDir string, config *ScannerConfig) (*SourceInfo,
 		deps, _ := packageJson["dependencies"].(map[string]any)
 		isAstro := deps["astro"] != nil && !checksPass(sourceDir, fileExists("Dockerfile", "Containerfile"))
 
+		// Nuxt's starter has no start script either; the generator builds it
+		// with "nuxt build" and runs .output/server/index.mjs. It only
+		// recognizes nuxt under dependencies, which is where the starter puts it.
+		isNuxt := deps["nuxt"] != nil && !checksPass(sourceDir, fileExists("Dockerfile", "Containerfile"))
+
 		// bail if no entrypoint can be found, or if there's a package.json but no start script
 		// (this allows static sites with package.json for dev serving to fall through to configureStatic)
-		if !isAstro && (main == "" || !hasStartScript) {
+		if !isAstro && !isNuxt && (main == "" || !hasStartScript) {
 			return nil, nil
 		}
 	}
