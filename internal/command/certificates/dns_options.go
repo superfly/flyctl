@@ -64,6 +64,7 @@ func (o DNSOptions) forJSON() DNSOptions {
 		}
 	}
 	o.AdditionalRecords = records
+
 	return o
 }
 
@@ -229,8 +230,6 @@ func printDNSOptions(ctx context.Context, opts DNSOptions) {
 		for _, rec := range opt.Records {
 			if rec.Type == "A" {
 				fmt.Fprintf(io.Out, "     %s    %s \u2192 %s\n", colorize.Cyan("A"), rec.Name, rec.Value)
-			} else if rec.Type == "AAAA" {
-				fmt.Fprintf(io.Out, "     %s %s \u2192 %s\n", colorize.Cyan("AAAA"), rec.Name, rec.Value)
 			} else {
 				fmt.Fprintf(io.Out, "     %s %s \u2192 %s\n", colorize.Cyan(rec.Type), rec.Name, rec.Value)
 			}

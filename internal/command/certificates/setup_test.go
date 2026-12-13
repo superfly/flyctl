@@ -164,6 +164,8 @@ func TestCertificatesSetupJSON_WildcardACME(t *testing.T) {
 	resp.Hostname = "*.example.com"
 	resp.DNSRequirements.ACMEChallenge.Name = "_acme-challenge.example.com"
 	resp.DNSRequirements.ACMEChallenge.Target = "example.com.fw3d.flydns.net"
+	resp.DNSRequirements.Ownership.Name = "_fly-ownership.example.com"
+	resp.DNSRequirements.Ownership.AppValue = "app-token"
 
 	ctx, stdout, _ := setupContext(t, []string{"--json", "*.example.com"}, func(_ context.Context, appName, hostname string) (*fly.CertificateDetailResponse, error) {
 		return resp, nil
@@ -187,6 +189,9 @@ func TestCertificatesSetupJSON_WildcardACME(t *testing.T) {
 func TestCertificatesSetupJSON_CustomWildcardOwnership(t *testing.T) {
 	resp := setupResponse()
 	resp.Hostname = "*.example.com"
+	resp.AcmeRequested = false
+	resp.DNSRequirements.ACMEChallenge.Name = "_acme-challenge.example.com"
+	resp.DNSRequirements.ACMEChallenge.Target = "example.com.fw3d.flydns.net"
 	resp.Certificates = []fly.CertificateDetail{
 		{
 			Source: "custom",
@@ -278,6 +283,7 @@ func goldenCases() map[string]struct {
 		"cname_only": {"www.example.com", func() *fly.CertificateDetailResponse {
 			r := setupResponse()
 			r.DNSRequirements.A, r.DNSRequirements.AAAA = nil, nil
+
 			return r
 		}},
 		"wildcard_acme": {"*.example.com", func() *fly.CertificateDetailResponse {
@@ -286,6 +292,7 @@ func goldenCases() map[string]struct {
 			r.DNSRequirements.ACMEChallenge.Target = "example.com.fw3d.flydns.net"
 			r.DNSRequirements.Ownership.Name = "_fly-ownership.example.com"
 			r.DNSRequirements.Ownership.AppValue = "app-token"
+
 			return r
 		}},
 		"custom_wildcard_ownership": {"*.example.com", func() *fly.CertificateDetailResponse {
@@ -293,11 +300,13 @@ func goldenCases() map[string]struct {
 			r.Certificates = []fly.CertificateDetail{{Source: "custom", Status: "pending_ownership"}}
 			r.DNSRequirements.Ownership.Name = "_fly-ownership.example.com"
 			r.DNSRequirements.Ownership.AppValue = "app-token"
+
 			return r
 		}},
 		"ownership_without_value": {"www.example.com", func() *fly.CertificateDetailResponse {
 			r := setupResponse()
 			r.DNSRequirements.Ownership.Name = "_fly-ownership.www.example.com"
+
 			return r
 		}},
 		"subdomain_acme_and_ownership": {"www.example.com", func() *fly.CertificateDetailResponse {
@@ -306,6 +315,7 @@ func goldenCases() map[string]struct {
 			r.DNSRequirements.ACMEChallenge.Target = "www.example.com.fw3d.flydns.net"
 			r.DNSRequirements.Ownership.Name = "_fly-ownership.www.example.com"
 			r.DNSRequirements.Ownership.AppValue = "app-token"
+
 			return r
 		}},
 	}
