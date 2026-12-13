@@ -57,18 +57,20 @@ func detectPortFromSource() int {
 	return 0
 }
 
-// generatedSvelteKitDockerfile matches the label the Dockerfile generator
-// writes, which tells its Dockerfile apart from one the user wrote.
-var generatedSvelteKitDockerfile = regexp.MustCompile(`(?m)^LABEL\s+fly_launch_runtime="SvelteKit"`)
-
-// isSvelteKitWithoutStartScript reports whether package.json is a SvelteKit
-// app the Dockerfile generator can build although it has no start script, as
-// in SvelteKit's starter template. The generator switches the app to
-// adapter-node, runs the build and starts ./build/index.js.
+// configureSvelteKitStarter picks up a SvelteKit app that has no start
+// script, as in SvelteKit's starter template. The Dockerfile generator
+// switches the app to adapter-node, runs the build and starts ./build/index.js.
 //
-// It stays narrow so that projects other scanners picked up before keep
-// their detection.
-func isSvelteKitWithoutStartScript(sourceDir string, packageJson map[string]any) bool {
+// It runs after every other scanner, so a project that was detected as
+// something else before (its own Dockerfile, a server in another language
+// with a SvelteKit front end, a prebuilt static site) still is.
+func configureSvelteKitStarter(sourceDir string, config *ScannerConfig) (*SourceInfo, error) {
+	return scanJsFramework(sourceDir, config, true)
+}
+
+// isSvelteKitWithoutStartScript reports whether the Dockerfile generator
+// builds and starts package.json as a SvelteKit app without a start script.
+func isSvelteKitWithoutStartScript(packageJson map[string]any) bool {
 	// The generator and the family check below only look in devDependencies.
 	devDeps, _ := packageJson["devDependencies"].(map[string]any)
 	if devDeps["@sveltejs/kit"] == nil {
@@ -81,24 +83,10 @@ func isSvelteKitWithoutStartScript(sourceDir string, packageJson map[string]any)
 		return false
 	}
 
-	// An app with its own Dockerfile is launched from that. A Dockerfile the
-	// generator wrote on an earlier run still counts as SvelteKit, so that
-	// resuming a launch sees the same kind of app.
-	if checksPass(sourceDir, fileExists("Containerfile")) {
-		return false
-	}
-	if dockerfile, err := os.ReadFile(filepath.Join(sourceDir, "Dockerfile")); err == nil {
-		if !generatedSvelteKitDockerfile.Match(dockerfile) {
-			return false
-		}
-	}
-
-	// A SvelteKit front end next to a server in another language (a Go
-	// binary that embeds it, say) is launched as that server, as before.
-	return !checksPass(sourceDir, fileExists(
-		"go.mod", "Cargo.toml", "mix.exs", "Gemfile", "requirements.txt",
-		"pyproject.toml", "Pipfile", "deno.json", "deno.jsonc", "index.html",
-	))
+	// With this exact dev script the generator serves the app from nginx as
+	// a plain Vite site instead.
+	scripts, _ := packageJson["scripts"].(map[string]any)
+	return scripts["dev"] != "vite"
 }
 
 // Handle js frameworks separate from other node applications.  Currently the requirements
@@ -108,6 +96,12 @@ func isSvelteKitWithoutStartScript(sourceDir string, packageJson map[string]any)
 // for bun the running bun version must be at least 0.5.3.  If there turns out to be
 // demand for earlier versions of node or bun, we can adjust this requirement.
 func configureJsFramework(sourceDir string, config *ScannerConfig) (*SourceInfo, error) {
+	return scanJsFramework(sourceDir, config, false)
+}
+
+// scanJsFramework is configureJsFramework; svelteKitStarter also accepts a
+// SvelteKit app with no start script (see configureSvelteKitStarter).
+func scanJsFramework(sourceDir string, config *ScannerConfig, svelteKitStarter bool) (*SourceInfo, error) {
 	// first ensure that there is a package.json
 	if !checksPass(sourceDir, fileExists("package.json")) {
 		return nil, nil
@@ -153,7 +147,7 @@ func configureJsFramework(sourceDir string, config *ScannerConfig) (*SourceInfo,
 		deps, _ := packageJson["dependencies"].(map[string]any)
 		isAstro := deps["astro"] != nil && !checksPass(sourceDir, fileExists("Dockerfile", "Containerfile"))
 
-		isSvelteKit := isSvelteKitWithoutStartScript(sourceDir, packageJson)
+		isSvelteKit := svelteKitStarter && isSvelteKitWithoutStartScript(packageJson)
 
 		// bail if no entrypoint can be found, or if there's a package.json but no start script
 		// (this allows static sites with package.json for dev serving to fall through to configureStatic)
