@@ -6,6 +6,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -177,9 +178,11 @@ func TestFilePullOnSprites2ReadsThroughExec(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "port=1", string(data))
 
-	info, err := os.Stat(filepath.Join(local, "app.conf"))
-	require.NoError(t, err)
-	assert.Equal(t, os.FileMode(0o640), info.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(filepath.Join(local, "app.conf"))
+		require.NoError(t, err)
+		assert.Equal(t, os.FileMode(0o640), info.Mode().Perm(), "the remote permissions are kept")
+	}
 
 	e = newEnv(t, newFilePull(), "--sprite", "dev", "-r", "/home/sprite/dist", filepath.Join(local, "out"))
 	require.NoError(t, runFilePull(e.ctx, api.session()))
