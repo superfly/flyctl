@@ -40,7 +40,12 @@ func parseMachineConfig(config *fly.MachineConfig, root projectfile.Directory, m
 		return fmt.Errorf("invalid machine config source: %q", mc)
 	}
 
-	return decodeMachineConfig(config, buf, root, overrides, cli)
+	err := decodeMachineConfig(config, buf, root, overrides, cli)
+	if err != nil && !strings.HasPrefix(mc, "{") {
+		return fmt.Errorf("machine config %q: %w", mc, err)
+	}
+
+	return err
 }
 
 const ambiguousRename = "ambiguous rename: make renames and list changes in separate updates"
@@ -118,15 +123,28 @@ func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root projectfile
 		LocalPath string `json:"local_path"`
 	}
 	var source struct {
-		Files      []localFile `json:"files"`
-		Containers []struct {
-			Name  string      `json:"name"`
-			Image string      `json:"image"`
-			Files []localFile `json:"files"`
+		Files      []*localFile `json:"files"`
+		Containers []*struct {
+			Name  string       `json:"name"`
+			Image string       `json:"image"`
+			Files []*localFile `json:"files"`
 		} `json:"containers"`
 	}
 	if err := json.Unmarshal(buf, &source); err != nil {
-		return fmt.Errorf("invalid machine files: %w", err)
+		return fmt.Errorf("invalid machine config: %w", err)
+	}
+	// A null list element would become a nil pointer in the Machine config.
+	// A null field inside an entry is still handled by the normal JSON decoder.
+	if slices.Contains(source.Files, nil) {
+		return fmt.Errorf("machine files cannot contain null entries")
+	}
+	for i, c := range source.Containers {
+		if c == nil {
+			return fmt.Errorf("container at index %d cannot be null", i)
+		}
+		if slices.Contains(c.Files, nil) {
+			return fmt.Errorf("container %q files cannot contain null entries", c.Name)
+		}
 	}
 
 	// JSON reuses slice elements by index. Match partial updates by guest
@@ -136,10 +154,10 @@ func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root projectfile
 		path string
 	}
 	var reads []localRead
-	hasSource := func(src localFile) bool {
+	hasSource := func(src *localFile) bool {
 		return src.LocalPath != "" || src.RawValue != nil || src.SecretName != nil || src.ImageConfig != nil
 	}
-	prepare := func(files []*fly.File, sources []localFile, replacements []*fly.File) ([]*fly.File, error) {
+	prepare := func(files []*fly.File, sources []*localFile, replacements []*fly.File) ([]*fly.File, error) {
 		if len(sources) == 0 {
 			return files, nil
 		}
@@ -196,13 +214,14 @@ func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root projectfile
 			old := previous[i]
 			// When positions are ambiguous, accept a full list of named
 			// images. Only a name match can supply omitted settings.
-			if ambiguous && (c.Name == "" || c.Image == "") {
-				return fmt.Errorf("containers: %s", ambiguousRename)
+			if (ambiguous && (c.Name == "" || c.Image == "")) ||
+				(partial && len(config.Containers) > 0 && old == nil && c.Name == "") {
+				return fmt.Errorf("containers: ambiguous rename: give every container a name and image or make renames and list changes in separate updates")
 			}
 			if ambiguous && old == nil {
 				for _, f := range c.Files {
 					if f.GuestPath == "" || !hasSource(f) {
-						return fmt.Errorf("container %q files: %s", c.Name, ambiguousRename)
+						return fmt.Errorf("container %q: give each new file a guest_path and a source or make renames and list changes in separate updates", c.Name)
 					}
 				}
 			}

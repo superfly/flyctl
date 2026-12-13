@@ -317,6 +317,8 @@ func TestDetermineMachineConfigAmbiguousUpdate(t *testing.T) {
 	}
 	const movedFiles = `[{"guest_path":"/b"},{"guest_path":"/new"},{"guest_path":"/extra","raw_value":"WA=="}]`
 	for _, patch := range []string{
+		`{"containers":[{"name":"worker","image":"jobs"},{"image":"redis"},{"name":"db","image":"postgres"}]}`,
+		`{"containers":[{"name":"worker","image":"jobs"},{"name":"proxy","image":"new","files":[{"raw_value":"YQ=="}]},{"name":"db","image":"postgres"}]}`,
 		`{"containers":[{"name":"worker"},{"name":"proxy"},{"name":"db","image":"postgres"}]}`,
 		`{"containers":[{"name":"worker","image":"jobs"},{"name":"proxy"},{"name":"db","image":"postgres"}]}`,
 		`{"containers":[{"name":"worker","image":"jobs"},{"name":"proxy","image":"new"},{"image":"postgres"}]}`,
@@ -376,10 +378,11 @@ func TestDetermineMachineConfigReplaceContainersAfterReorder(t *testing.T) {
 	initial := fly.MachineConfig{Containers: []*fly.ContainerConfig{
 		{Name: "web", Image: "nginx", ExtraEnv: map[string]string{"PORT": "80"},
 			Files: []*fly.File{{GuestPath: "/old", SecretName: new("OLD")}}},
-		{Name: "worker", Image: "jobs", ExtraEnv: map[string]string{"QUEUE": "mail"}},
+		{Name: "worker", Image: "jobs", ExtraEnv: map[string]string{"QUEUE": "mail"},
+			Files: []*fly.File{{GuestPath: "/kept", SecretName: new("WORKER"), Mode: 0o600}}},
 	}}
 	const patch = `{"containers":[
-		{"name":"worker","image":"jobs:2","files":[]},
+		{"name":"worker","image":"jobs:2","files":[{"guest_path":"/kept"}]},
 		{"name":"cache","image":"redis:7","files":[{"guest_path":"/config","raw_value":"YQ=="}]},
 		{"name":"db","image":"postgres:17","files":[]}
 	]}`
@@ -387,7 +390,8 @@ func TestDetermineMachineConfigReplaceContainersAfterReorder(t *testing.T) {
 	m, err := determineMachineConfig(ctx, &determineMachineConfigInput{appName: testApp, updating: true, initialMachineConf: initial})
 	require.NoError(t, err)
 	require.Equal(t, []*fly.ContainerConfig{
-		{Name: "worker", Image: "jobs:2", ExtraEnv: map[string]string{"QUEUE": "mail"}, Files: []*fly.File{}},
+		{Name: "worker", Image: "jobs:2", ExtraEnv: map[string]string{"QUEUE": "mail"},
+			Files: []*fly.File{{GuestPath: "/kept", SecretName: new("WORKER"), Mode: 0o600}}},
 		{Name: "cache", Image: "redis:7", Files: []*fly.File{{GuestPath: "/config", RawValue: new("YQ==")}}},
 		{Name: "db", Image: "postgres:17", Files: []*fly.File{}},
 	}, m.Containers)

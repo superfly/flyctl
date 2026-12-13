@@ -32,6 +32,18 @@ func TestMachineJSONLargeSource(t *testing.T) {
 	require.ErrorContains(t, err, "exceeds 1 MiB")
 }
 
+func TestMachineJSONInvalidEntries(t *testing.T) {
+	t.Chdir(t.TempDir())
+	for _, input := range []string{
+		`{"files":[null]}`, `{"containers":[null]}`, `{"containers":[{"name":"web","files":[null]}]}`,
+	} {
+		var m fly.MachineConfig
+		require.ErrorContains(t, ParseConfig(&m, input), "null", input)
+	}
+	require.NoError(t, os.WriteFile("bad.json", []byte(`{"files":`), 0o600))
+	require.ErrorContains(t, ParseConfig(&fly.MachineConfig{}, "bad.json"), "bad.json")
+}
+
 func TestMachineJSONFileSources(t *testing.T) {
 	dir := t.TempDir()
 	t.Chdir(dir)
