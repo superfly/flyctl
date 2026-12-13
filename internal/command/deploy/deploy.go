@@ -450,13 +450,26 @@ func DeployWithConfig(ctx context.Context, appConfig *appconfig.Config, userID i
 	if err := deployToMachines(ctx, appConfig, app, img); err != nil {
 		return machinelimit.WithRequestLink(ctx, err, app.Organization.Slug)
 	}
-	var ip = "public"
-	if flag.GetBool(ctx, "flycast") || flag.GetBool(ctx, "attach") {
-		ip = "private"
-	} else if flag.GetBool(ctx, "no-public-ips") {
-		ip = "none"
+
+	machinelimit.Warn(ctx, app.Organization.Slug)
+
+	return nil
+}
+
+func printDeploySuccess(ctx context.Context, appConfig *appconfig.Config, assignments *flaps.ListIPAssignmentsResponse) {
+	io := iostreams.FromContext(ctx)
+	var public, flycast bool
+	if assignments != nil {
+		for _, ip := range assignments.IPs {
+			switch ip.Type() {
+			case flaps.IPAssignmentTypePrivateV6:
+				flycast = true
+			case flaps.IPAssignmentTypeV4, flaps.IPAssignmentTypeSharedV4, flaps.IPAssignmentTypeV6:
+				public = true
+			}
+		}
 	}
-	if appURL := appConfig.URL(); appURL != nil && ip == "public" {
+	if appURL := appConfig.URL(); appURL != nil && public {
 		// Check if this is a first launch (celebratory mode) or regular deploy (simple mode)
 		isFirstLaunch, _ := ctx.Value(deploycontext.IsFirstLaunchKey).(bool)
 		colorize := io.ColorScheme()
@@ -525,15 +538,14 @@ func DeployWithConfig(ctx context.Context, appConfig *appconfig.Config, userID i
 			fmt.Fprintf(io.Out, "Visit your newly deployed app at %s\n", colorize.Green(appURL.String()))
 			fmt.Fprintln(io.Out)
 		}
-	} else if ip == "private" {
-		fmt.Fprintf(io.Out, "\nYour your newly deployed app is available in the organizations' private network under http://%s.flycast\n", appName)
-	} else if ip == "none" {
-		fmt.Fprintf(io.Out, "\nYour app is deployed but does not have a public or private IP address\n")
+	} else if assignments != nil && !public && !flycast {
+		fmt.Fprintln(io.Out, "\nYour app is deployed with no public or Flycast IP address.")
+	} else if !flycast {
+		fmt.Fprintln(io.Out, "\nYour app is deployed.")
 	}
-
-	machinelimit.Warn(ctx, app.Organization.Slug)
-
-	return err
+	if flycast {
+		fmt.Fprintf(io.Out, "Flycast hostname: %s.flycast\n", appConfig.AppName)
+	}
 }
 
 // A different transport or builder cannot recover a failed customer RUN step
@@ -798,13 +810,20 @@ func deployToMachines(
 		return err
 	}
 
-	// Deployments are a good time to check if the app's egress IP config makes sense
-	// Bluegreen may also require more egress IPs
-	ips.SanityCheckAppScopedEgressIps(ctx, nil, nil, nil, status.Strategy)
+	// Reuse the egress check's lookup after first-deploy IP provisioning.
+	// Allocation flags say nothing about addresses the app already has.
+	assignments, ipErr := flapsutil.ClientFromContext(ctx).GetIPAssignments(ctx, app.Name)
+	if ipErr != nil {
+		assignments = nil
+	} else if assignments != nil {
+		ips.SanityCheckAppScopedEgressIps(ctx, nil, assignments, nil, status.Strategy)
+	}
 
 	err = md.DeployMachinesApp(ctx)
 	if err != nil {
 		sentry.CaptureExceptionWithFlapsAppInfo(ctx, err, "deploy", app)
+	} else {
+		printDeploySuccess(ctx, cfg, assignments)
 	}
 
 	return err
