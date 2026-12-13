@@ -797,10 +797,12 @@ func TestMachineFilesReleaseRoundTrip(t *testing.T) {
 
 		reloaded, err := appconfig.FromDefinition(&stored)
 		require.NoError(t, err)
-		require.Equal(t, declared[2:], reloaded.Files)
-		first, err := reloaded.ToMachineConfig("app", nil)
+		require.Equal(t, declared, reloaded.Files)
+		path := filepath.Join(t.TempDir(), "fly.toml")
+		require.NoError(t, reloaded.WriteToFile(path))
+		saved, err := appconfig.LoadConfig(path)
 		require.NoError(t, err)
-		require.Equal(t, []*fly.File{kept}, first.Files)
+		require.Equal(t, declared, saved.Files)
 	})
 	t.Run("restart without the original override", func(t *testing.T) {
 		cfg := &appconfig.Config{AppName: app.Name, MachineConfig: `{"files":[{"guest_path":"/config","local_path":"../external"}]}`}

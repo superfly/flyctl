@@ -855,7 +855,7 @@ func (md *machineDeployment) createReleaseInBackend(ctx context.Context) error {
 	resp, err := md.uiexClient.CreateRelease(requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID)), uiex.CreateReleaseRequest{
 		AppName:    md.app.Name,
 		Strategy:   uiex.DeploymentStrategy(strings.ToUpper(md.strategy)),
-		Definition: md.appConfig.ForRelease(),
+		Definition: md.appConfig,
 		Image:      md.img,
 		BuildId:    md.buildID,
 	})

@@ -479,21 +479,6 @@ func (c *Config) MergeFiles(files []*fly.File) error {
 	return nil
 }
 
-// ForRelease omits overridden values and secret references so scaling from
-// zero cannot restore them. Local paths still require a local deploy, and
-// the contents supplied on the command line stay out of the release.
-func (c Config) ForRelease() *Config {
-	if len(c.fileOverrides) > 0 {
-		c.Files = slices.DeleteFunc(slices.Clone(c.Files), func(f File) bool {
-			return f.LocalPath == "" && slices.ContainsFunc(c.fileOverrides, func(override *fly.File) bool {
-				return override.GuestPath == f.GuestPath
-			})
-		})
-	}
-
-	return &c
-}
-
 func (c *Config) DeployStrategy() string {
 	if c.Deploy == nil {
 		return ""

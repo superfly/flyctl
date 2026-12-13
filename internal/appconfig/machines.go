@@ -403,8 +403,8 @@ func (c *Config) updateMachineConfig(src *fly.MachineConfig) (*fly.MachineConfig
 	// StopConfig
 	c.tomachineSetStopConfig(mConfig)
 
-	// Scale can create the first Machine in a group directly from a release,
-	// without the deploy step that merges files and explicit overrides.
+	// Validation can convert a stored release before deploy merges files.
+	// Scale from zero omits top-level file declarations before conversion.
 	if c.IsStoredRelease() && c.MergedFiles == nil {
 		if err := c.MergeFiles(c.fileOverrides); err != nil {
 			return nil, err

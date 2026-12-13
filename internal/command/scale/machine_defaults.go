@@ -88,8 +88,8 @@ func newDefaults(appConfig *appconfig.Config, latest fly.Release, machines []*fl
 }
 
 func (d *defaultValues) ToMachineConfig(groupName string) (*fly.MachineConfig, error) {
-	// Older releases saved [[files]] even when deploy flags removed or
-	// replaced them. Without a Machine to copy, keep those files unset.
+	// Releases store [[files]] without deploy-time overrides. Without a
+	// Machine to copy, keep those files unset.
 	cfg := *d.appConfig
 	if cfg.IsStoredRelease() {
 		cfg.Files = nil
