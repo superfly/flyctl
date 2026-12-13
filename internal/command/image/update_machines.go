@@ -46,6 +46,13 @@ func updateImageForMachines(ctx context.Context, app *flaps.App) error {
 
 		machineConf.Image = image
 
+		// Skip Machines already running the target image. This must not
+		// depend on the confirmation prompt: with --yes there is no
+		// prompt, and updating anyway restarts the Machine for nothing.
+		if imageAlreadyCurrent(machine, image) {
+			continue
+		}
+
 		if !autoConfirm {
 			confirmed, err := mach.ConfirmConfigChanges(ctx, machine, *machineConf, "")
 			if err != nil {
@@ -287,6 +294,35 @@ func machineRole(machine *fly.Machine) (role string) {
 	}
 
 	return role
+}
+
+// imageAlreadyCurrent reports whether image is the image the Machine is
+// already running, comparing by digest. A matching tag alone is not
+// enough: the tag may have been repointed at a newer image since the
+// Machine started, so a tag-only target is never treated as current.
+// The tag may differ as long as the repository and digest match.
+func imageAlreadyCurrent(machine *fly.Machine, image string) bool {
+	if machine == nil || machine.ImageRef.Digest == "" {
+		return false
+	}
+
+	name, digest, ok := strings.Cut(image, "@")
+	if !ok || digest != machine.ImageRef.Digest {
+		return false
+	}
+
+	// Strip the tag, if any: a colon after the last slash. A colon
+	// before it belongs to a registry host:port.
+	if i := strings.LastIndex(name, ":"); i > strings.LastIndex(name, "/") {
+		name = name[:i]
+	}
+
+	repository := machine.ImageRef.Repository
+	if machine.ImageRef.Registry != "" {
+		repository = machine.ImageRef.Registry + "/" + repository
+	}
+
+	return name == repository
 }
 
 func resolveImage(ctx context.Context, machine fly.Machine) (string, error) {
