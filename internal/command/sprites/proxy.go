@@ -35,8 +35,8 @@ ProxyCommand:
   Host my-sprite
     ProxyCommand fly sprites proxy --ssh -s my-sprite
 
-On Sprites 2 only --ssh is available; forwarding ports and --stdio need
-Sprites 1.
+Sprites 2 has no proxy endpoint, so there each connection runs a small
+bash relay in the sprite instead, and the sprite's image needs bash.
 `
 	)
 
@@ -88,33 +88,21 @@ func runProxy(ctx context.Context, s *session) error {
 		return err
 	}
 
-	// Sprites 2 has no proxy endpoint, so every forwarded connection would
-	// fail after the proxy reports it is listening. Say so up front. A failed
-	// lookup lets the proxy run and report its own error.
-	if !ssh {
-		if backend, err := s.spriteBackend(ctx, sprite.Name()); err == nil && backend == "sprites_2" {
-			suggestion := "For HTTP, register the port as a service with " +
-				"'fly sprites services register <name> --port <port> -- <command>' " +
-				"and open the URL 'fly sprites services list' shows for it."
-			if strings.HasSuffix(stdio, ":22") {
-				suggestion = "For SSH, use 'fly sprites proxy --ssh' as the ProxyCommand instead."
-			}
-
-			return flyerr.WithSuggestion(
-				fmt.Errorf("proxy is not available for sprite %s, which runs on Sprites 2", sprite.Name()),
-				suggestion,
-			)
-		}
-	}
-
-	switch {
-	case ssh:
+	if ssh {
 		return proxySSH(ctx, s, sprite)
-	case stdio != "":
-		return proxyStdio(ctx, sprite, stdio)
-	default:
-		return proxyPorts(ctx, sprite, mappings)
 	}
+
+	sprites2 := onSprites2(ctx, s, sprite)
+
+	if stdio != "" {
+		return proxyStdio(ctx, sprite.Name(), spriteDialer(s, sprite, sprites2), stdio)
+	}
+
+	if sprites2 {
+		return proxyPortsExec(ctx, sprite, spriteDialer(s, sprite, true), mappings)
+	}
+
+	return proxyPorts(ctx, sprite, mappings)
 }
 
 // parsePortMappings parses "port" and "local:remote" arguments.
@@ -152,20 +140,14 @@ func parsePort(s string) (int, error) {
 	return port, nil
 }
 
+// proxyPorts forwards local ports to the sprite through the proxy endpoint
+// until ctx ends.
 func proxyPorts(ctx context.Context, sprite *sprites.Sprite, mappings []sprites.PortMapping) error {
 	ios := iostreams.FromContext(ctx)
 
 	forwards, err := sprite.ProxyPorts(ctx, mappings)
 	if err != nil {
-		if errors.Is(err, addrInUseErr) {
-			return flyerr.WithSuggestion(
-				fmt.Errorf("failed to start proxy: %w", err),
-				"A local port is already in use. Stop whatever is using it, including a 'fly sprites exec' or "+
-					"'console' that auto-forwarded it, or map a different local port with <local>:<remote>.",
-			)
-		}
-
-		return fmt.Errorf("failed to start proxy: %w", err)
+		return proxyStartError(err)
 	}
 
 	defer func() {
@@ -185,17 +167,31 @@ func proxyPorts(ctx context.Context, sprite *sprites.Sprite, mappings []sprites.
 	return nil
 }
 
-// proxyStdio connects stdin and stdout to one address in the sprite.
-func proxyStdio(ctx context.Context, sprite *sprites.Sprite, addr string) error {
+// proxyStartError explains why the port forwards could not start.
+func proxyStartError(err error) error {
+	if errors.Is(err, addrInUseErr) {
+		return flyerr.WithSuggestion(
+			fmt.Errorf("failed to start proxy: %w", err),
+			"A local port is already in use. Stop whatever is using it, including a 'fly sprites exec' or "+
+				"'console' that auto-forwarded it, or map a different local port with <local>:<remote>.",
+		)
+	}
+
+	return fmt.Errorf("failed to start proxy: %w", err)
+}
+
+// proxyStdio connects stdin and stdout to one address in sprite name,
+// connecting with dial.
+func proxyStdio(ctx context.Context, name string, dial dialFunc, addr string) error {
 	ios := iostreams.FromContext(ctx)
 
 	if !strings.Contains(addr, ":") {
 		addr = ":" + addr
 	}
 
-	conn, err := sprite.ProxySocket(ctx, "tcp", addr)
+	conn, err := dial(ctx, addr)
 	if err != nil {
-		return fmt.Errorf("failed to connect to %s in sprite %s: %w", addr, sprite.Name(), err)
+		return fmt.Errorf("failed to connect to %s in sprite %s: %w", addr, name, err)
 	}
 
 	stop := context.AfterFunc(ctx, func() { _ = conn.Close() })

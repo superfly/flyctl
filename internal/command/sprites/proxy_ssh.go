@@ -60,6 +60,8 @@ func serveSSH(ctx context.Context, client net.Conn, s *session, sprite *sprites.
 
 	go ssh.DiscardRequests(requests)
 
+	dialer := &lazyDialer{s: s, sprite: sprite}
+
 	var wg sync.WaitGroup
 	defer wg.Wait()
 
@@ -83,7 +85,7 @@ func serveSSH(ctx context.Context, client net.Conn, s *session, sprite *sprites.
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					serveSSHForward(ctx, newChannel, sprite)
+					serveSSHForward(ctx, newChannel, dialer.Dial)
 				}()
 			default:
 				_ = newChannel.Reject(ssh.UnknownChannelType, "unsupported channel type")
@@ -368,8 +370,8 @@ func envNames(env []string) string {
 }
 
 // serveSSHForward connects a direct-tcpip channel, which is what `ssh -L` and
-// `ssh -W` open, to a port in the sprite.
-func serveSSHForward(ctx context.Context, newChannel ssh.NewChannel, sprite *sprites.Sprite) {
+// `ssh -W` open, to a port in the sprite, connecting with dial.
+func serveSSHForward(ctx context.Context, newChannel ssh.NewChannel, dial dialFunc) {
 	var payload sshDirectTCPIPRequest
 	if err := ssh.Unmarshal(newChannel.ExtraData(), &payload); err != nil {
 		_ = newChannel.Reject(ssh.ConnectionFailed, "invalid direct-tcpip request")
@@ -378,7 +380,7 @@ func serveSSHForward(ctx context.Context, newChannel ssh.NewChannel, sprite *spr
 
 	addr := net.JoinHostPort(payload.DestHost, strconv.FormatUint(uint64(payload.DestPort), 10))
 
-	remote, err := sprite.ProxySocket(ctx, "tcp", addr)
+	remote, err := dial(ctx, addr)
 	if err != nil {
 		_ = newChannel.Reject(ssh.ConnectionFailed, err.Error())
 		return
