@@ -180,8 +180,15 @@ func TestFilePushDirectory(t *testing.T) {
 	api := newSpritesAPI(t)
 	sp := api.addSprite("dev")
 
+	var mkdirStdin string
+	api.exec = func(c *execConn) {
+		mkdirStdin = c.readStdin()
+		c.exit(0)
+	}
+
 	src := localTree(t, map[string]string{"a.txt": "A", "sub/b.txt": "B"})
 	require.NoError(t, os.MkdirAll(filepath.Join(src, "empty", "nested"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(src, "also empty"), 0o755))
 
 	// Without --recursive a directory is refused.
 	e := newEnv(t, newFilePush(), "--sprite", "dev", src, "/tmp/tree")
@@ -195,10 +202,12 @@ func TestFilePushDirectory(t *testing.T) {
 	assert.Equal(t, map[string]string{"/tmp/tree/a.txt": "A", "/tmp/tree/sub/b.txt": "B"}, remoteFiles(sp))
 
 	// Directories with no files in them are made with mkdir in the sprite,
-	// and no placeholder files are left behind.
+	// named on stdin rather than in the URL, and no placeholder files are
+	// left behind.
 	query := api.lastExecQuery()
 	require.NotNil(t, query)
-	assert.Equal(t, []string{"mkdir", "-p", "--", "/tmp/tree/empty/nested"}, query["cmd"])
+	assert.Equal(t, []string{"xargs", "-0", "-r", "mkdir", "-p", "--"}, query["cmd"])
+	assert.Equal(t, "/tmp/tree/also empty\x00/tmp/tree/empty/nested\x00", mkdirStdin)
 }
 
 func TestFilePushFollowsSymlinksToFiles(t *testing.T) {
@@ -805,6 +814,7 @@ func TestProxySSHExec(t *testing.T) {
 	assert.Contains(t, cmd, "--user=sprite")
 	assert.Contains(t, cmd, "--preserve-env=LANG")
 	assert.Equal(t, "echo hi", cmd[len(cmd)-1])
+	assert.Equal(t, sshCommandScript, cmd[len(cmd)-3])
 	assert.Equal(t, []string{"LANG=C"}, query["env"])
 	assert.Empty(t, query.Get("tty"))
 }
@@ -848,10 +858,12 @@ func TestProxySSHShellWithTerminal(t *testing.T) {
 	require.NoError(t, session.Wait())
 	assert.Equal(t, "prompt$ ", stdout.String())
 
-	// With no command, the session is the console wrapper on a terminal.
+	// With no command, the session is the console wrapper, or a login shell
+	// where there is none, on a terminal.
 	query := api.lastExecQuery()
 	assert.Equal(t, "true", query.Get("tty"))
 	assert.Equal(t, consoleCommand, query["cmd"][len(query["cmd"])-1])
+	assert.Equal(t, sshShellScript, query["cmd"][len(query["cmd"])-3])
 	assert.Contains(t, query["env"], "TERM=xterm-256color")
 }
 
@@ -975,6 +987,46 @@ func TestAPICommand(t *testing.T) {
 	// The token reaches curl in a file, which is gone afterwards.
 	leftovers, _ := filepath.Glob(filepath.Join(os.TempDir(), "fly-sprites-api-*"))
 	assert.Empty(t, leftovers)
+}
+
+// Piped output gets no progress meter on stderr, only the URL line.
+func TestAPICommandHasNoProgressMeter(t *testing.T) {
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("curl is not installed")
+	}
+
+	api := newSpritesAPI(t)
+	api.addSprite("dev")
+
+	e := newEnv(t, newAPI(), "--sprite", "dev", "/checkpoints")
+	require.NoError(t, runAPI(e.ctx, api.session()))
+
+	assert.NotEmpty(t, e.out.String())
+	assert.Equal(t, "URL: "+api.URL+"/v1/sprites/dev/checkpoints\n\n", e.errOut.String())
+
+	// On a terminal curl is run as given. The test's stdout is still a
+	// buffer, so curl, which can't tell, prints its meter.
+	e = newEnv(t, newAPI(), "--sprite", "dev", "/checkpoints")
+	e.ios.SetStdoutTTY(true)
+	require.NoError(t, runAPI(e.ctx, api.session()))
+	assert.Contains(t, e.errOut.String(), "% Total")
+}
+
+// curl's own errors still reach stderr when the progress meter is dropped.
+func TestAPICommandKeepsCurlErrors(t *testing.T) {
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("curl is not installed")
+	}
+
+	// Nothing listens on port 1, so curl's connection is refused.
+	s := newSpritesAPI(t).session()
+	s.APIURL = "http://127.0.0.1:1"
+
+	e := newEnv(t, newAPI(), "/v1/sprites")
+	err := runAPI(e.ctx, s)
+
+	assert.Equal(t, 7, exitCode(t, err))
+	assert.Contains(t, e.errOut.String(), "curl: (7)")
 }
 
 func TestAPICommandWithoutCurl(t *testing.T) {

@@ -1,6 +1,7 @@
 package containerconfig
 
 import (
+	"bytes"
 	"encoding/base64"
 	"os"
 	"path/filepath"
@@ -8,7 +9,11 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
+	"github.com/superfly/flyctl/internal/logger"
+	"github.com/superfly/flyctl/internal/projectfile"
+	"github.com/superfly/flyctl/terminal"
 	"gopkg.in/yaml.v3"
 )
 
@@ -265,6 +270,105 @@ services:
 	// Verify containers were created
 	if len(mConfig.Containers) != 2 {
 		t.Errorf("Expected 2 containers, got %d", len(mConfig.Containers))
+	}
+}
+
+func TestComposeSkipsUnsupportedMounts(t *testing.T) {
+	var warnings bytes.Buffer
+	previous := terminal.DefaultLogger
+	terminal.DefaultLogger = logger.New(&warnings, logger.Warn, false)
+	t.Cleanup(func() { terminal.DefaultLogger = previous })
+
+	dir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "data"), 0o700))
+	for _, name := range []string{"declared", "undeclared", "app.conf"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(name), 0o600))
+	}
+	path := filepath.Join(dir, "compose.yml")
+	require.NoError(t, os.WriteFile(path, []byte(`services:
+  web:
+    image: example
+    volumes:
+      - ./data:/data
+      - .:/app
+      - /var/run/docker.sock:/var/run/docker.sock
+      - declared:/declared
+      - undeclared:/undeclared
+      - /anonymous
+      - ./nope.conf:/missing
+      - ./app.conf:/etc/app.conf:ro
+volumes:
+  declared: {}
+`), 0o600))
+	var m fly.MachineConfig
+	require.NoError(t, ParseComposeFileWithPath(&m, path))
+	require.Len(t, m.Containers, 1)
+	files := m.Containers[0].Files
+	require.Len(t, files, 1)
+	require.Equal(t, "/etc/app.conf", files[0].GuestPath)
+	require.Equal(t, base64.StdEncoding.EncodeToString([]byte("app.conf")), *files[0].RawValue)
+	for _, mount := range []string{"./data:/data", ".:/app", "/var/run/docker.sock", "./nope.conf:/missing"} {
+		require.Contains(t, warnings.String(), mount)
+	}
+}
+
+func TestComposeDotfileMount(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.Mkdir("api", 0o700))
+	require.NoError(t, os.WriteFile(".env", []byte("wrong"), 0o600))
+	require.NoError(t, os.WriteFile("api/.env", []byte("api"), 0o600))
+	require.NoError(t, os.WriteFile("api/nginx.conf", []byte("named"), 0o600))
+	require.NoError(t, os.WriteFile("api/compose.yaml", []byte(`services:
+  web:
+    image: example
+    volumes:
+      - .env:/app/.env:ro
+      - nginx.conf:/etc/nginx.conf
+`), 0o600))
+
+	var m fly.MachineConfig
+	require.NoError(t, ParseContainerConfig(&m, projectfile.Directory{}, "api/compose.yaml", "", "", nil))
+	require.Len(t, m.Containers, 1)
+	require.Equal(t, []*fly.File{{GuestPath: "/app/.env", RawValue: new("YXBp")}}, m.Containers[0].Files)
+}
+
+func TestComposeLargeSource(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "compose.yaml")
+	// Comments are parsed locally and never included in the Machine request.
+	data := "#" + strings.Repeat(" ", 1<<20) + "\nservices:\n  web:\n    image: nginx\n"
+	require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
+	var m fly.MachineConfig
+	require.NoError(t, ParseComposeFileWithPath(&m, path))
+	require.Len(t, m.Containers, 1)
+	require.Equal(t, "nginx", m.Containers[0].Image)
+}
+
+func TestComposeSkipsUnreadableMounts(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "project")
+	require.NoError(t, os.Mkdir(dir, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(parent, "shared.conf"), []byte("outside"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "large"), make([]byte, 1<<20+1), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "settings"), []byte("ok"), 0o600))
+	for _, name := range []string{"../shared.conf", "./large", ".linked", "./link", "./dirlink"} {
+		t.Run(name, func(t *testing.T) {
+			if name == ".linked" || name == "./link" || name == "./dirlink" {
+				target := "../shared.conf"
+				if name == "./dirlink" {
+					target = "."
+				}
+				if err := os.Symlink(target, filepath.Join(dir, name)); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+			}
+			path := filepath.Join(dir, "compose.yml")
+			data := "services:\n  web:\n    image: example\n    volumes: ['" + name + ":/skip', './settings:/config']\n"
+			require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
+			var m fly.MachineConfig
+			require.NoError(t, ParseComposeFileWithPath(&m, path))
+			require.Len(t, m.Containers, 1)
+			require.Equal(t, []*fly.File{{GuestPath: "/config", RawValue: new("b2s=")}}, m.Containers[0].Files)
+		})
 	}
 }
 
@@ -685,5 +789,51 @@ services:
 	}
 	if !depNames["redis"] {
 		t.Error("Expected dependency on 'redis'")
+	}
+}
+
+func TestComposeAbsoluteProjectMount(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	require.NoError(t, os.Mkdir("api", 0o700))
+	require.NoError(t, os.WriteFile("settings", []byte("api"), 0o600))
+	require.NoError(t, os.WriteFile("api/settings", []byte("wrong"), 0o600))
+	other := filepath.Join(t.TempDir(), "outside")
+	require.NoError(t, os.WriteFile(other, []byte("ignored"), 0o600))
+	for _, mount := range []string{
+		filepath.Join(dir, "settings") + ":/config",
+		filepath.Join(dir, "settings") + ":/config:ro",
+		dir + "/api/../settings:/config:ro",
+	} {
+		data := "services:\n  web:\n    image: example\n    volumes: ['" + mount + "', '" + other + ":/ignored']\n"
+		require.NoError(t, os.WriteFile("api/compose.yaml", []byte(data), 0o600))
+		var m fly.MachineConfig
+		require.NoError(t, ParseContainerConfig(&m, projectfile.Directory{}, "api/compose.yaml", "", "", nil))
+		require.Len(t, m.Containers, 1)
+		require.Equal(t, []*fly.File{{GuestPath: "/config", RawValue: new("YXBp")}}, m.Containers[0].Files)
+	}
+}
+
+func TestComposeMountUsesSelectedDirectory(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	require.NoError(t, os.MkdirAll("package/nested", 0o700))
+	require.NoError(t, os.Mkdir("defs", 0o700))
+	if err := os.Symlink(filepath.FromSlash("../package/nested"), "defs/current"); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	for _, base := range []string{"package", "defs"} {
+		data := "services:\n  web:\n    image: " + base + "\n    volumes: ['./settings:/config']\n"
+		require.NoError(t, os.WriteFile(base+"/compose.yaml", []byte(data), 0o600))
+		require.NoError(t, os.WriteFile(base+"/settings", []byte(base), 0o600))
+	}
+	const path = "defs/current/../compose.yaml"
+	for _, file := range []string{path, dir + "/" + path} {
+		var m fly.MachineConfig
+		require.NoError(t, ParseContainerConfig(&m, projectfile.Directory{}, file, "", "", nil))
+		require.Len(t, m.Containers, 1)
+		c := m.Containers[0]
+		require.Len(t, c.Files, 1)
+		require.Equal(t, new(base64.StdEncoding.EncodeToString([]byte(c.Image))), c.Files[0].RawValue, file)
 	}
 }

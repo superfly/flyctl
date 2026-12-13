@@ -350,9 +350,11 @@ func TestBuyWithLinkChallengeErrors(t *testing.T) {
 		{err: &uiex.BillingError{StatusCode: 500, Message: "Fly.io couldn't reach its billing provider. Try again in a minute."},
 			want: "Fly.io couldn't reach its billing provider. Try again in a minute."},
 		{err: &uiex.BillingError{StatusCode: 403, Message: "This org can't buy credits with MPP."},
-			want: "acme can't buy credit with Link. Add a card at https://fly.io/dashboard/acme/billing, or run with --pay-with checkout"},
+			want: "This org can't buy credits with MPP. Check billing at https://fly.io/dashboard/acme/billing"},
+		{err: &uiex.BillingError{StatusCode: 403, Message: "Verify your account at https://fly.io/high-risk-unlock."},
+			want: "Verify your account at https://fly.io/high-risk-unlock."},
 		{err: &uiex.BillingError{StatusCode: 404, Message: "Not Found"},
-			want: "acme can't buy credit with Link. Run with --pay-with checkout, or buy at https://fly.io/dashboard/acme/billing"},
+			want: "acme can't buy credit with Link. Check billing at https://fly.io/dashboard/acme/billing"},
 		{err: &uiex.BillingError{StatusCode: 404, Message: "This token has no access to the organization's billing, or can't change it", NoAccess: true},
 			want: "This token has no access to the organization's billing, or can't change it"},
 		{challenge: challenge(5000, 10*time.Minute),
@@ -570,7 +572,25 @@ func TestBuyWithCheckoutPointsToLink(t *testing.T) {
 	}
 
 	r := h.run(t, runBuy, "credits buy", "50", "--org", "acme", "--pay-with", "checkout", "--yes")
-	assert.EqualError(t, r.err, "acme can't buy credit by Stripe Checkout. It needs a card or Link as its payment method in the dashboard. Pay with Link: fly billing credits buy 25 -o acme --pay-with link")
+	assert.EqualError(t, r.err, "acme can't buy credit by Stripe Checkout. It needs a card or Link as its payment method in the dashboard. Pay with Link: fly billing credits buy 50 -o acme --pay-with link")
+}
+
+func TestCheckoutWithoutLinkAlternative(t *testing.T) {
+	h, _ := checkoutHarness(t)
+	for _, tc := range []struct {
+		kind   *string
+		amount string
+	}{
+		{nil, "25"},
+		{ptr("unknown"), "25"},
+		{ptr("card"), "30"},
+	} {
+		h.uiex.CreateCreditCheckoutFunc = func(context.Context, string, int) (*uiex.CreditCheckout, error) {
+			return nil, &uiex.BillingError{StatusCode: 403, Message: "Set up billing first.", Link: tc.kind}
+		}
+		r := h.run(t, runBuy, "credits buy", tc.amount, "--org", "acme", "--pay-with", "checkout", "--yes")
+		assert.EqualError(t, r.err, "Set up billing first. Check billing at https://fly.io/dashboard/acme/billing")
+	}
 }
 
 func TestBuyChoosesHowToPay(t *testing.T) {
@@ -604,7 +624,7 @@ func TestBuyChoosesHowToPay(t *testing.T) {
 	assert.EqualError(t, r.err, installLink)
 
 	r = lh.run(t, runBuy, "credits buy", "30", "--org", "acme", "--yes")
-	assert.EqualError(t, r.err, "Link takes 5, 10, 25, 50 or 100 dollars. For another amount, use --pay-with checkout")
+	assert.EqualError(t, r.err, "Link takes 5, 10, 25, 50 or 100 dollars. Checkout takes 25 to 1,000 dollars where available")
 	lh, _ = linkHarness(t)
 	lh.interactive = true
 	lh.orgs = []orgState{{Status: "CURRENT", Role: "member"}}
@@ -652,7 +672,7 @@ func TestBuyRefusals(t *testing.T) {
 	}{
 		{[]string{"ten"}, "the amount is a whole number of dollars, like 25"},
 		{[]string{"0"}, "the amount is a whole number of dollars, like 25"},
-		{[]string{"30", "--pay-with", "link"}, "Link takes 5, 10, 25, 50 or 100 dollars. For another amount, use --pay-with checkout"},
+		{[]string{"30", "--pay-with", "link"}, "Link takes 5, 10, 25, 50 or 100 dollars. Checkout takes 25 to 1,000 dollars where available"},
 		{[]string{"2000", "--pay-with", "checkout"}, "Checkout takes 25 to 1,000 dollars"},
 		{[]string{"10", "--pay-with", "checkout"}, "Checkout takes 25 to 1,000 dollars"},
 		{[]string{"2"}, "the amount is 5, 10 or 25 to 1,000 dollars"},

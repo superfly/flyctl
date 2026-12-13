@@ -60,6 +60,8 @@ func serveSSH(ctx context.Context, client net.Conn, s *session, sprite *sprites.
 
 	go ssh.DiscardRequests(requests)
 
+	dialer := &lazyDialer{s: s, sprite: sprite}
+
 	var wg sync.WaitGroup
 	defer wg.Wait()
 
@@ -77,13 +79,13 @@ func serveSSH(ctx context.Context, client net.Conn, s *session, sprite *sprites.
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					serveSSHSession(ctx, newChannel, sprite)
+					serveSSHSession(ctx, newChannel, s, sprite)
 				}()
 			case "direct-tcpip":
 				wg.Add(1)
 				go func() {
 					defer wg.Done()
-					serveSSHForward(ctx, newChannel, sprite)
+					serveSSHForward(ctx, newChannel, dialer.Dial)
 				}()
 			default:
 				_ = newChannel.Reject(ssh.UnknownChannelType, "unsupported channel type")
@@ -165,6 +167,7 @@ type (
 
 // sshSession is the state of one SSH session channel.
 type sshSession struct {
+	s       *session
 	sprite  *sprites.Sprite
 	channel ssh.Channel
 
@@ -174,9 +177,10 @@ type sshSession struct {
 	rows, cols uint16
 	cmd        *sprites.Cmd
 	started    bool
+	sessionID  string
 }
 
-func serveSSHSession(ctx context.Context, newChannel ssh.NewChannel, sprite *sprites.Sprite) {
+func serveSSHSession(ctx context.Context, newChannel ssh.NewChannel, s *session, sprite *sprites.Sprite) {
 	channel, requests, err := newChannel.Accept()
 	if err != nil {
 		return
@@ -186,7 +190,8 @@ func serveSSHSession(ctx context.Context, newChannel ssh.NewChannel, sprite *spr
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
-	sess := &sshSession{sprite: sprite, channel: channel}
+	sess := &sshSession{s: s, sprite: sprite, channel: channel}
+	defer sess.hangUp()
 
 	for {
 		select {
@@ -282,6 +287,18 @@ func (s *sshSession) handle(ctx context.Context, done context.CancelFunc, req *s
 	}
 }
 
+// The scripts an SSH session runs in the sprite with /bin/sh, given the
+// command as $1. sshCommandScript runs the command through the user's login
+// shell. sshShellScript, for a session with no command, runs the console
+// wrapper ($1) the same way where the sprite has one, and the user's login
+// shell where it doesn't: Sprites 2 sprites have no wrapper, and their exec
+// stands in for it only when it is the whole command, not when a shell runs
+// it.
+const (
+	sshCommandScript = `cd && exec "${SHELL:-/bin/bash}" -lc "$1"`
+	sshShellScript   = `cd && if [ -x "$1" ]; then exec "${SHELL:-/bin/bash}" -lc "$1"; fi; exec "${SHELL:-/bin/bash}" -l`
+)
+
 // start runs command, or a login shell when it is empty, as the sprite user
 // from their home directory, the way an SSH server would.
 func (s *sshSession) start(ctx context.Context, done context.CancelFunc, command string) error {
@@ -293,8 +310,9 @@ func (s *sshSession) start(ctx context.Context, done context.CancelFunc, command
 	}
 	s.started = true
 
+	script := sshCommandScript
 	if command == "" {
-		command = consoleCommand
+		script, command = sshShellScript, consoleCommand
 	}
 
 	args := []string{"--user=sprite", "--non-interactive", "--set-home"}
@@ -302,11 +320,12 @@ func (s *sshSession) start(ctx context.Context, done context.CancelFunc, command
 		args = append(args, "--preserve-env="+names)
 	}
 
-	args = append(args, "--", "/bin/sh", "-c", `cd && exec "${SHELL:-/bin/bash}" -lc "$1"`, "sh", command)
+	args = append(args, "--", "/bin/sh", "-c", script, "sh", command)
 
 	cmd := s.sprite.CommandContext(ctx, "/usr/bin/sudo", args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = s.channel, s.channel, s.channel.Stderr()
 	cmd.Env = s.env
+	cmd.TextMessageHandler = s.noteSession
 
 	if s.tty {
 		cmd.SetTTY(true)
@@ -354,6 +373,31 @@ func (s *sshSession) start(ctx context.Context, done context.CancelFunc, command
 	return nil
 }
 
+// noteSession keeps the session ID from the command's session_info message,
+// which hangUp needs.
+func (s *sshSession) noteSession(data []byte) {
+	if id := execSessionID(data); id != "" {
+		s.mu.Lock()
+		s.sessionID = id
+		s.mu.Unlock()
+	}
+}
+
+// hangUp ends the session's command if it is still running once the session
+// is over: the client closed the channel or went away, or the proxy is
+// stopping. Dropping the exec connection alone leaves the command running
+// in a Sprites 2 sprite. It sends SIGHUP, as an SSH server's hangup does:
+// an interactive shell ignores SIGTERM.
+func (s *sshSession) hangUp() {
+	s.mu.Lock()
+	cmd, id := s.cmd, s.sessionID
+	s.mu.Unlock()
+
+	if cmd != nil && cmd.ExitCode() < 0 {
+		killExecSession(s.s, s.sprite.Name(), id, "HUP")
+	}
+}
+
 // envNames lists the variable names in env, for sudo's --preserve-env.
 func envNames(env []string) string {
 	names := make([]string, 0, len(env))
@@ -368,8 +412,8 @@ func envNames(env []string) string {
 }
 
 // serveSSHForward connects a direct-tcpip channel, which is what `ssh -L` and
-// `ssh -W` open, to a port in the sprite.
-func serveSSHForward(ctx context.Context, newChannel ssh.NewChannel, sprite *sprites.Sprite) {
+// `ssh -W` open, to a port in the sprite, connecting with dial.
+func serveSSHForward(ctx context.Context, newChannel ssh.NewChannel, dial dialFunc) {
 	var payload sshDirectTCPIPRequest
 	if err := ssh.Unmarshal(newChannel.ExtraData(), &payload); err != nil {
 		_ = newChannel.Reject(ssh.ConnectionFailed, "invalid direct-tcpip request")
@@ -378,7 +422,7 @@ func serveSSHForward(ctx context.Context, newChannel ssh.NewChannel, sprite *spr
 
 	addr := net.JoinHostPort(payload.DestHost, strconv.FormatUint(uint64(payload.DestPort), 10))
 
-	remote, err := sprite.ProxySocket(ctx, "tcp", addr)
+	remote, err := dial(ctx, addr)
 	if err != nil {
 		_ = newChannel.Reject(ssh.ConnectionFailed, err.Error())
 		return

@@ -2,29 +2,24 @@ package containerconfig
 
 import (
 	"fmt"
-	"path/filepath"
 
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/config"
+	"github.com/superfly/flyctl/internal/projectfile"
 )
 
 // ParseContainerConfig determines the type of container configuration and parses it directly into mConfig
-func ParseContainerConfig(mConfig *fly.MachineConfig, composePath, machineConfigStr, configFilePath, containerName string) error {
+func ParseContainerConfig(mConfig *fly.MachineConfig, root projectfile.Directory, composePath, machineConfigStr, containerName string, overrides []*fly.File) error {
 	var selectedContainer *fly.ContainerConfig
 
 	// Check if compose file is specified
 	if composePath != "" {
-		// Make path relative to fly.toml directory if not absolute
-		if !filepath.IsAbs(composePath) {
-			configDir := filepath.Dir(configFilePath)
-			composePath = filepath.Join(configDir, composePath)
-		}
-		if err := ParseComposeFileWithPath(mConfig, composePath); err != nil {
+		if err := parseProjectCompose(mConfig, root, composePath); err != nil {
 			return err
 		}
 	} else if machineConfigStr != "" {
 		// Fall back to machine config if specified
-		if err := config.ParseConfig(mConfig, machineConfigStr); err != nil {
+		if err := config.ParseProjectConfig(mConfig, root, machineConfigStr, overrides...); err != nil {
 			return err
 		}
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -318,25 +319,31 @@ func (lm *leasableMachine) WaitForState(ctx context.Context, desiredState string
 	}
 }
 
-func (lm *leasableMachine) isConstantlyRestarting(machine *fly.Machine) bool {
-	var ev *fly.MachineEvent
-
-	for _, mev := range machine.Events {
-		if mev.Type == "exit" {
-			ev = mev
-
-			break
-		}
+func checkSmokeExit(machine *fly.Machine) error {
+	// Both event lookups assume every entry is present.
+	if slices.Contains(machine.Events, nil) {
+		return errors.New("incomplete machine event during smoke checks")
 	}
-
+	ev := machine.GetLatestEventOfType("exit")
 	if ev == nil {
-		return false
+		return nil
+	}
+	req := ev.Request
+	if req == nil {
+		return errors.New("incomplete exit event during smoke checks")
+	}
+	exit := req.ExitEvent
+	if exit == nil && req.MonitorEvent != nil {
+		exit = req.MonitorEvent.ExitEvent
+	}
+	if exit == nil {
+		return errors.New("incomplete exit event during smoke checks")
+	}
+	if !exit.RequestedStop && exit.Restarting && req.RestartCount > 1 && exit.ExitCode != 0 {
+		return flyerr.Expected(errors.New("the app appears to be crashing"))
 	}
 
-	return !ev.Request.ExitEvent.RequestedStop &&
-		ev.Request.ExitEvent.Restarting &&
-		ev.Request.RestartCount > 1 &&
-		ev.Request.ExitEvent.ExitCode != 0
+	return nil
 }
 
 func (lm *leasableMachine) WaitForSmokeChecksToPass(ctx context.Context) error {
@@ -357,17 +364,31 @@ func (lm *leasableMachine) WaitForSmokeChecksToPass(ctx context.Context) error {
 		statuslogger.Logf(ctx, "Checking that %s is up and running", lm.colorize.Bold(lm.FormattedMachineId()))
 	}
 
+	target := lm.Machine()
+	version := updateVersion(target)
+	started := func(m *fly.Machine) bool {
+		return m != nil && m.ID == target.ID && version != "" && updateVersion(m) == version &&
+			m.State == fly.MachineStateStarted && m.HostStatus == fly.HostStatusOk
+	}
+	deadline, _ := waitCtx.Deadline()
+	observed, finalRead := false, false
 	var notFoundErr error
 	for {
-		machine, err := lm.flapsClient.Get(waitCtx, lm.appName, lm.Machine().ID)
-		if err == nil {
-			notFoundErr = nil
-		}
-
+		machine, err := lm.flapsClient.Get(waitCtx, lm.appName, target.ID)
 		switch {
+		case finalRead:
+			if err != nil {
+				return fmt.Errorf("rechecking machine %s during smoke checks: %w", target.ID, err)
+			}
+			if waitCtx.Err() != nil {
+				return waitCtx.Err()
+			}
+			if !started(machine) || time.Until(deadline) <= 0 {
+				return fmt.Errorf("could not confirm machine %s at version %s after lookup failure: %w", target.ID, version, notFoundErr)
+			}
 		case errors.Is(waitCtx.Err(), context.Canceled):
 			tracing.RecordCancellation(waitCtx, span)
-			return err
+			return waitCtx.Err()
 		case errors.Is(waitCtx.Err(), context.DeadlineExceeded):
 			if notFoundErr != nil {
 				tracing.RecordErrorEvent(waitCtx, span, notFoundErr)
@@ -381,8 +402,16 @@ func (lm *leasableMachine) WaitForSmokeChecksToPass(ctx context.Context) error {
 			// possible for the machine to not be found yet; especially if we're
 			// checking across regions.
 			notFoundErr = err
+			delay := lm.nextRetryDelay(b)
+			// If backoff would exhaust the smoke check, use the remaining
+			// time for one read of the version we just saw running.
+			if observed && isMachineLookupMiss(err) && time.Until(deadline) <= delay {
+				finalRead = true
+				continue
+			}
+			observed = false
 			select {
-			case <-time.After(lm.nextRetryDelay(b)):
+			case <-time.After(delay):
 			case <-waitCtx.Done():
 			}
 
@@ -404,24 +433,28 @@ func (lm *leasableMachine) WaitForSmokeChecksToPass(ctx context.Context) error {
 			return fmt.Errorf("error getting machine %s from api: %w", lm.Machine().ID, err)
 		}
 
-		startedAt, startedAtErr := machine.MostRecentStartTimeAfterLaunch()
-		uptime := 0 * time.Second
-		if startedAtErr == nil {
-			uptime = time.Since(startedAt)
-		}
-		switch {
-		case uptime > 10*time.Second && !lm.isConstantlyRestarting(machine):
-			return nil
-		case lm.isConstantlyRestarting(machine):
-			err := flyerr.Expected(errors.New("the app appears to be crashing"))
+		notFoundErr = nil
+		observed = started(machine)
+		if err := checkSmokeExit(machine); err != nil {
 			tracing.RecordErrorEvent(waitCtx, span, err)
 
 			return err
-		default:
-			select {
-			case <-time.After(lm.nextRetryDelay(b)):
-			case <-waitCtx.Done():
+		}
+		if startedAt, err := machine.MostRecentStartTimeAfterLaunch(); err == nil && time.Since(startedAt) > 10*time.Second {
+			return nil
+		}
+		if finalRead {
+			// Preserve the observation window without drawing a shorter delay.
+			<-waitCtx.Done()
+			if errors.Is(waitCtx.Err(), context.Canceled) {
+				return waitCtx.Err()
 			}
+
+			return nil
+		}
+		select {
+		case <-time.After(lm.nextRetryDelay(b)):
+		case <-waitCtx.Done():
 		}
 	}
 }

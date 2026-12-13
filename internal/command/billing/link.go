@@ -73,7 +73,7 @@ func requestChallenge(ctx context.Context, org *organization, dollars int) (*uie
 	if err != nil {
 		var billingErr *uiex.BillingError
 		if errors.As(err, &billingErr) && billingErr.StatusCode == http.StatusForbidden {
-			return nil, fmt.Errorf("%s can't buy credit with Link. Add a card at https://fly.io/dashboard/%s/billing, or run with --pay-with checkout", org.RawSlug, org.RawSlug)
+			return nil, billingGuidance(org, err)
 		}
 
 		return nil, linkError(org, err)
@@ -114,7 +114,7 @@ func linkError(org *organization, err error) error {
 
 		return fmt.Errorf("Too many purchase attempts for %s. Wait %s, then run the command again. Nothing was charged", org.RawSlug, inWords(wait))
 	case billingErr.StatusCode == http.StatusNotFound && !billingErr.NoAccess:
-		return fmt.Errorf("%s can't buy credit with Link. Run with --pay-with checkout, or buy at https://fly.io/dashboard/%s/billing", org.RawSlug, org.RawSlug)
+		return fmt.Errorf("%s can't buy credit with Link. Check billing at https://fly.io/dashboard/%s/billing", org.RawSlug, org.RawSlug)
 	}
 
 	return err

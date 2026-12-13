@@ -336,6 +336,36 @@ func TestUpdateConfigWritesPlanMemoryOnce(t *testing.T) {
 		assert.Equal(t, 2048, got.MemoryMB)
 		assert.Empty(t, got.Memory)
 	})
+
+	for _, tc := range []struct {
+		name, size, memory string
+		planMB             int
+		want               string
+	}{
+		{"edited memory", "shared-cpu-1x", "512mb", 1024, "1gb"},
+		{"edit back to preset", "shared-cpu-1x", "512mb", 256, "256mb"},
+		{"equivalent memory", "shared-cpu-1x", "1024mb", 1024, "1024mb"},
+		{"unknown size has no preset defaults", "unknown", "", 1024, "1gb"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			compute := &appconfig.Compute{
+				Size:         tc.size,
+				Memory:       tc.memory,
+				MachineGuest: &fly.MachineGuest{KernelArgs: []string{"quiet"}},
+			}
+			state := newState(compute, tc.planMB)
+			state.updateConfig(context.Background())
+			assert.Equal(t, tc.want, compute.Memory)
+			assert.Zero(t, compute.MemoryMB)
+		})
+	}
+
+	t.Run("edited memory on a size-only block", func(t *testing.T) {
+		compute := &appconfig.Compute{Size: "shared-cpu-1x"}
+		state := newState(compute, 1024)
+		state.updateConfig(context.Background())
+		assert.Equal(t, "1gb", compute.Memory)
+	})
 }
 
 // The plan's memory comes from the default process group, so it must not

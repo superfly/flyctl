@@ -9,7 +9,6 @@ import (
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/appsecrets"
 	"github.com/superfly/flyctl/internal/buildinfo"
-	"github.com/superfly/flyctl/internal/containerconfig"
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/terminal"
@@ -119,30 +118,6 @@ func (md *machineDeployment) launchInputForUpdate(origMachineRaw *fly.Machine) (
 	// Update container image
 	if err = md.updateContainerImage(mConfig); err != nil {
 		return nil, err
-	}
-
-	// Ensure container files are re-processed if they reference local files
-	// This is necessary because local files may have been updated since initial parsing
-	if (md.appConfig.MachineConfig != "" || (md.appConfig.Build != nil && md.appConfig.Build.Compose != nil)) && hasContainerFiles(mConfig) {
-		// Re-parse the container config to get fresh file content
-		composePath := ""
-		if md.appConfig.Build != nil && md.appConfig.Build.Compose != nil {
-			// DetectComposeFile returns the explicit file if set, otherwise auto-detects
-			composePath = md.appConfig.DetectComposeFile()
-		}
-		tempConfig := &fly.MachineConfig{}
-		err := containerconfig.ParseContainerConfig(tempConfig, composePath, md.appConfig.MachineConfig, md.appConfig.ConfigFilePath(), md.appConfig.Container)
-		if err == nil && len(tempConfig.Containers) > 0 {
-			// Apply container files from the re-parsed config
-			for _, container := range mConfig.Containers {
-				for _, tempContainer := range tempConfig.Containers {
-					if container.Name == tempContainer.Name && len(tempContainer.Files) > 0 {
-						// Update container files with fresh content
-						container.Files = tempContainer.Files
-					}
-				}
-			}
-		}
 	}
 
 	// Mounts needs special treatment:
@@ -260,18 +235,6 @@ func (md *machineDeployment) launchInputForUpdate(origMachineRaw *fly.Machine) (
 		RequiresReplacement: machineShouldBeReplaced,
 		MinSecretsVersion:   minvers,
 	}, nil
-}
-
-// hasContainerFiles returns true if any container has file configurations
-// that might need refreshing from local sources
-func hasContainerFiles(mConfig *fly.MachineConfig) bool {
-	for _, container := range mConfig.Containers {
-		if len(container.Files) > 0 {
-			return true
-		}
-	}
-
-	return false
 }
 
 func (md *machineDeployment) setMachineReleaseData(mConfig *fly.MachineConfig) {

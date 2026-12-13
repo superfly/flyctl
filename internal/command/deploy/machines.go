@@ -29,6 +29,7 @@ import (
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/requestauth"
+	"github.com/superfly/flyctl/internal/state"
 	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/internal/uiexutil"
@@ -137,6 +138,8 @@ type machineDeployment struct {
 	pendingLaunches sync.Map
 	// stagedReplacements maps original IDs to create-first cutovers still in progress.
 	stagedReplacements sync.Map
+	// updateProgress records per-planned-ID outcomes across parallel updates and retries.
+	updateProgress sync.Map
 
 	// apiClient is a client to use web GraphQL.
 	apiClient webClient
@@ -222,8 +225,12 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 		return nil, err
 	}
 
+	validationConfig := appConfig
+	if args.RestartOnly {
+		validationConfig = appConfig.WithoutLocalSources()
+	}
 	// TODO: Blend extraInfo into ValidationError and remove this hack
-	if err, extraInfo := appConfig.ValidateGroups(ctx, lo.Keys(args.ProcessGroups)); err != nil {
+	if err, extraInfo := validationConfig.ValidateGroups(ctx, lo.Keys(args.ProcessGroups)); err != nil {
 		fmt.Fprint(io.ErrOut, extraInfo)
 		tracing.RecordError(ctx, span, err, "failed to validate process groups")
 
@@ -997,6 +1004,8 @@ func determineAppConfigForMachines(ctx context.Context, args MachineDeploymentAr
 
 	// Restarts reuse the files in each Machine's deployed config.
 	if !args.RestartOnly {
+		// Bind the current selection here, including after decoding a manifest.
+		appConfig.SetWorkingDirectory(state.MaybeWorkingDirectory(ctx))
 		if err := appConfig.MergeFiles(args.Files); err != nil {
 			return nil, err
 		}

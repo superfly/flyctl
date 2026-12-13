@@ -77,6 +77,12 @@ func set(ctx context.Context, key contextKeyType, val any) context.Context {
 	return context.WithValue(ctx, key, val)
 }
 
+// MaybeWorkingDirectory returns the selected directory, if present.
+func MaybeWorkingDirectory(ctx context.Context) string {
+	wd, _ := get(ctx, workDirKey).(string)
+	return wd
+}
+
 // MaybeConfigDirectory returns the config directory ctx carries, or "" when
 // it carries none.
 func MaybeConfigDirectory(ctx context.Context) string {
