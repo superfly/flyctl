@@ -413,6 +413,7 @@ func (lm *leasableMachine) WaitForSmokeChecksToPass(ctx context.Context) error {
 		case uptime > 10*time.Second && !lm.isConstantlyRestarting(machine):
 			return nil
 		case lm.isConstantlyRestarting(machine):
+			recordSmokeRefusal(span, machine, lm.Machine())
 			err := flyerr.Expected(errors.New("the app appears to be crashing"))
 			tracing.RecordErrorEvent(waitCtx, span, err)
 
