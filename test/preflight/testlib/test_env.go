@@ -376,13 +376,17 @@ func (f *FlyctlTestEnv) verifyTestOrgExists() {
 	}
 }
 
-func (f *FlyctlTestEnv) CreateRandomAppName() string {
+func (f *FlyctlTestEnv) randomAppName() string {
 	prefix := os.Getenv("FLY_PREFLIGHT_TEST_APP_PREFIX")
 	if prefix == "" {
 		prefix = "preflight"
 	}
 
-	appName := randomName(f, prefix)
+	return randomName(f, prefix)
+}
+
+func (f *FlyctlTestEnv) CreateRandomAppName() string {
+	appName := f.randomAppName()
 	f.Cleanup(func() {
 		timeout := defaultFlyctlCommandTimeout
 		if t, ok := f.t.(*testing.T); ok {
