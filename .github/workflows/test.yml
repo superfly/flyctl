@@ -37,22 +37,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           DISK_NAME: windows-go-disk-v2-x64-${{ hashFiles('go.mod', 'go.sum', 'scripts/ci/windows-go-image.ps1') }}
-        run: |
-          $repo = $env:GITHUB_REPOSITORY
-          $result = gh api "repos/$repo/actions/artifacts?name=$env:DISK_NAME&per_page=50" | ConvertFrom-Json
-          if ($LASTEXITCODE -ne 0) { throw 'Cannot look up dependency disk' }
-          foreach ($artifact in $result.artifacts) {
-            if ($artifact.expired -or $artifact.workflow_run.head_branch -ne 'master') { continue }
-            $run = gh api "repos/$repo/actions/runs/$($artifact.workflow_run.id)" | ConvertFrom-Json
-            if ($LASTEXITCODE -ne 0) { throw 'Cannot verify image producer' }
-            if ($run.path -eq '.github/workflows/windows-go-image.yml' -and
-                $run.event -in @('push', 'schedule') -and $run.conclusion -eq 'success' -and
-                $run.head_repository.full_name -eq $repo -and $run.head_branch -eq 'master') {
-              "run_id=$($run.id)" >> $env:GITHUB_OUTPUT
-              "name=$env:DISK_NAME" >> $env:GITHUB_OUTPUT
-              break
-            }
-          }
+        run: python -I scripts/ci/windows_go_disk.py
       - uses: actions/download-artifact@v8
         id: download
         if: steps.image.outputs.run_id != ''
@@ -80,7 +65,9 @@ jobs:
           suite: unit
       - name: Run unit tests
         if: runner.os == 'Linux'
-        run: make test
+        run: |
+          python3 -B scripts/ci/test_windows_go_disk.py
+          make test
       - name: Place wintun.dll
         if: runner.os == 'Windows'
         run: cp deps/wintun/bin/amd64/wintun.dll ./
