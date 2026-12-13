@@ -977,6 +977,46 @@ func TestAPICommand(t *testing.T) {
 	assert.Empty(t, leftovers)
 }
 
+// Piped output gets no progress meter on stderr, only the URL line.
+func TestAPICommandHasNoProgressMeter(t *testing.T) {
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("curl is not installed")
+	}
+
+	api := newSpritesAPI(t)
+	api.addSprite("dev")
+
+	e := newEnv(t, newAPI(), "--sprite", "dev", "/checkpoints")
+	require.NoError(t, runAPI(e.ctx, api.session()))
+
+	assert.NotEmpty(t, e.out.String())
+	assert.Equal(t, "URL: "+api.URL+"/v1/sprites/dev/checkpoints\n\n", e.errOut.String())
+
+	// On a terminal curl is run as given. The test's stdout is still a
+	// buffer, so curl, which can't tell, prints its meter.
+	e = newEnv(t, newAPI(), "--sprite", "dev", "/checkpoints")
+	e.ios.SetStdoutTTY(true)
+	require.NoError(t, runAPI(e.ctx, api.session()))
+	assert.Contains(t, e.errOut.String(), "% Total")
+}
+
+// curl's own errors still reach stderr when the progress meter is dropped.
+func TestAPICommandKeepsCurlErrors(t *testing.T) {
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("curl is not installed")
+	}
+
+	// Nothing listens on port 1, so curl's connection is refused.
+	s := newSpritesAPI(t).session()
+	s.APIURL = "http://127.0.0.1:1"
+
+	e := newEnv(t, newAPI(), "/v1/sprites")
+	err := runAPI(e.ctx, s)
+
+	assert.Equal(t, 7, exitCode(t, err))
+	assert.Contains(t, e.errOut.String(), "curl: (7)")
+}
+
 func TestAPICommandWithoutCurl(t *testing.T) {
 	api := newSpritesAPI(t)
 
