@@ -209,6 +209,7 @@ func TestScanDjangoLocalPythonTooOldForDjango(t *testing.T) {
 		// Projects that run on the local Python keep its image.
 		{name: "one line per Python", local: "3.9.6", files: map[string]string{"requirements.txt": "Django==5.2; python_version >= \"3.10\"\nDjango==4.2; python_version < \"3.10\"\n"}, wantFrom: "3.9"},
 		{name: "only an upper bound", local: "3.9.6", files: map[string]string{"pyproject.toml": "[project]\nname = \"x\"\ndescription = \"built with django ~ 5 in mind\"\ndependencies = [\"Django<4\"]\n[dependency-groups]\nnext = [\"django>=6.0a1\"]\n"}, wantFrom: "3.9"},
+		{name: "Poetry alternatives", local: "3.9.6", files: map[string]string{"pyproject.toml": "[tool.poetry]\nname = \"x\"\n[tool.poetry.dependencies]\ndjango = \"^5.0 || ^4.2\"\n"}, wantFrom: "3.9"},
 		{name: "any version in a Pipfile", local: "3.9.6", files: map[string]string{"Pipfile": "[packages]\ndjango = \"*\"\n"}, wantFrom: "3.9"},
 		{name: "Django 4.2 on 3.9", local: "3.9.18", files: map[string]string{"requirements.txt": "Django==4.2.16\n"}, wantFrom: "3.9"},
 		{name: "unversioned Django on 3.9", local: "3.9.6", files: map[string]string{"requirements.txt": "Django\n"}, wantFrom: "3.9"},

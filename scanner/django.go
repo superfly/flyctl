@@ -415,7 +415,9 @@ func djangoRequiredPython(depsFile string) (string, *semver.Version) {
 	} else {
 		specs, ok = djangoTomlSpecs(depsFile)
 	}
-	if !ok || len(specs) != 1 {
+	// Poetry's "^5.0 || ^4.2" allows either range; we don't work out which
+	// one the local Python would get.
+	if !ok || len(specs) != 1 || strings.Contains(specs[0], "|") {
 		return "", nil
 	}
 
