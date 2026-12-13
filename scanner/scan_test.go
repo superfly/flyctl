@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/superfly/flyctl/internal/flyerr"
 )
 
 // scanFiles writes files into a fresh directory and scans it as fly launch
@@ -168,6 +169,13 @@ func TestScanRustNeedsAPackage(t *testing.T) {
 	t.Run("no [package]", func(t *testing.T) {
 		_, err := scanFilesErr(t, map[string]string{"Cargo.toml": "[workspace]\nmembers = [\"a\"]\n"})
 		assert.ErrorContains(t, err, "does not contain a valid package section")
+		assert.Contains(t, flyerr.GetErrorSuggestion(err), "Add a Dockerfile", "says what to do about a workspace")
+	})
+
+	t.Run("no [package] and no [workspace]", func(t *testing.T) {
+		_, err := scanFilesErr(t, map[string]string{"Cargo.toml": "[dependencies]\nserde = \"1\"\n"})
+		assert.ErrorContains(t, err, "does not contain a valid package section")
+		assert.Empty(t, flyerr.GetErrorSuggestion(err))
 	})
 }
 

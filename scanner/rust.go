@@ -1,6 +1,10 @@
 package scanner
 
-import "fmt"
+import (
+	"fmt"
+
+	"github.com/superfly/flyctl/internal/flyerr"
+)
 
 func configureRust(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
 	if !checksPass(sourceDir, fileExists("Cargo.toml", "Cargo.lock")) {
@@ -35,7 +39,13 @@ func configureRust(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
 
 	pkg, ok := cargoData["package"].(map[string]any)
 	if !ok {
-		return nil, fmt.Errorf("file Cargo.toml does not contain a valid package section")
+		err := fmt.Errorf("file Cargo.toml does not contain a valid package section")
+		if _, workspace := cargoData["workspace"]; workspace {
+			// A workspace root names its crates but isn't one itself.
+			return nil, flyerr.WithSuggestion(err, "This Cargo.toml is a workspace, and fly launch can't tell which of its crates to deploy. Add a Dockerfile that builds the one you want, then run 'fly launch' again.")
+		}
+
+		return nil, err
 	}
 
 	vars := make(map[string]any)
