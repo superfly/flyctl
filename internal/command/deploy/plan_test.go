@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -817,16 +818,147 @@ func TestUpdateMachinesWithNewMachine(t *testing.T) {
 	assert.NoError(t, err)
 }
 
-func TestUpdateMachinesRecoversWhenLeaseTargetWasDeleted(t *testing.T) {
-	t.Parallel()
-	for _, strategy := range []string{"rolling", "canary"} {
-		t.Run(strategy, func(t *testing.T) {
-			testDeletedLeaseTarget(t, strategy)
+func TestUpdateConfirmsOmittedLeaseTarget(t *testing.T) {
+	for _, tc := range []struct {
+		name, wantErr         string
+		leases, reads, writes int
+	}{
+		{"stopped", "", 1, 1, 1},
+		{"changed version", "could not confirm omitted Machine", 1, 1, 0},
+		{"planned replacement", "could not confirm omitted Machine", 1, 1, 0},
+		{"missing nonce", "missing lease nonce", 0, 0, 0},
+		{"canceled read", "context canceled", 1, 1, 0},
+		{"already applied", "", 1, 2, 1},
+		{"lease miss then listed", "", 1, 0, 1},
+		{"lease miss then found by ID", "", 1, 1, 1},
+		{"lease miss then forbidden", "forbidden", 0, 1, 0},
+		{"lease miss then changed version", "could not confirm", 0, 1, 0},
+		{"lease miss then listed then omitted", "failed to acquire leases", 1, 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(withQuietIOStreams(t.Context()))
+			defer cancel()
+			id := t.Name()
+			t.Cleanup(func() { healthChecksPassed.Delete(id) })
+			planned := &fly.Machine{ID: id, Version: "v1", HostStatus: fly.HostStatusOk, State: "stopped", LeaseNonce: "from-plan",
+				Config: &fly.MachineConfig{Image: "new", Metadata: map[string]string{
+					"fly_platform_version": "v2", "fly_process_group": "app", deployUpdateIDMetadataKey: "update",
+				}}}
+			live := *planned
+			live.Config = &fly.MachineConfig{Image: "old", Metadata: map[string]string{"fly_platform_version": "v2"}}
+			live.LeaseNonce = "from-read"
+			switch tc.name {
+			case "changed version", "lease miss then changed version":
+				live.Version = "v2"
+			case "planned replacement":
+				planned.State = "replacing"
+			}
+			var acquired, released, reads, writes, lists int
+			client := &mock.FlapsClient{
+				AcquireLeaseFunc: func(_ context.Context, _, target string, _ *int) (*fly.MachineLease, error) {
+					assert.Equal(t, id, target)
+					if tc.name == "missing nonce" {
+						return &fly.MachineLease{}, nil
+					}
+					if strings.HasPrefix(tc.name, "lease miss") && lists == 0 {
+						return nil, &flaps.FlapsError{ResponseStatusCode: 404, OriginalError: errors.New("machine missing")}
+					}
+					acquired++
+
+					return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: "owned"}}, nil
+				},
+				ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
+					lists++
+					if strings.HasPrefix(tc.name, "lease miss then listed") && lists == 1 {
+						return []*fly.Machine{&live}, nil
+					}
+
+					return nil, nil
+				},
+				GetFunc: func(_ context.Context, app, target string) (*fly.Machine, error) {
+					if strings.HasPrefix(tc.name, "lease miss") {
+						assert.Equal(t, 0, acquired)
+					} else {
+						assert.Equal(t, 1, acquired-released)
+					}
+					assert.Equal(t, "myapp", app)
+					assert.Equal(t, id, target)
+					reads++
+					if tc.name == "lease miss then forbidden" {
+						return nil, &flaps.FlapsError{ResponseStatusCode: 403, OriginalError: errors.New("forbidden")}
+					}
+					if tc.name == "canceled read" {
+						cancel()
+						return nil, context.Canceled
+					}
+
+					return &live, nil
+				},
+				UpdateFunc: func(_ context.Context, _ string, input fly.LaunchMachineInput, nonce string) (*fly.Machine, error) {
+					assert.Equal(t, "owned", nonce)
+					assert.Equal(t, id, input.ID)
+					assert.True(t, input.SkipLaunch)
+					writes++
+					switch tc.name {
+					case "already applied":
+						live.Config, live.Version = input.Config, "v2"
+						return nil, errors.New("lost response")
+					case "lease miss then listed then omitted":
+						return nil, errors.New("update failed")
+					}
+
+					return planned, nil
+				},
+				LaunchFunc: func(context.Context, string, fly.LaunchMachineInput) (*fly.Machine, error) {
+					t.Error("attempted to create a duplicate Machine")
+					return nil, assert.AnError
+				},
+				ReleaseLeaseFunc: func(ctx context.Context, _, target, nonce string) error {
+					assert.NoError(t, ctx.Err())
+					assert.Equal(t, id, target)
+					assert.Equal(t, "owned", nonce)
+					released++
+
+					return nil
+				},
+				WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error { return nil },
+			}
+			ctx = flapsutil.NewContextWithClient(ctx, client)
+			md := &machineDeployment{flapsClient: client, io: iostreams.FromContext(ctx), app: &flaps.App{Name: "myapp"},
+				appConfig: &appconfig.Config{AppName: "myapp"}, strategy: "immediate", maxUnavailable: 1,
+				deployRetries: 1, deployRetryBackoff: func(int) time.Duration { return 0 },
+				waitTimeout: time.Second, leaseTimeout: time.Minute, leaseDelayBetween: time.Hour}
+			state := &AppState{}
+			err := md.updateMachinesWRecovery(ctx, state, state, &AppState{Machines: []*fly.Machine{planned}}, nil,
+				updateMachineSettings{pushForward: true, skipSmokeChecks: true, skipHealthChecks: true})
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tc.writes, writes)
+			assert.Equal(t, tc.reads, reads)
+			assert.Equal(t, tc.leases, acquired)
+			assert.Equal(t, acquired, released)
+			assert.Empty(t, planned.LeaseNonce)
 		})
 	}
 }
 
-func testDeletedLeaseTarget(t *testing.T, strategy string) {
+func TestUpdateMachinesRecoversWhenLeaseTargetWasDeleted(t *testing.T) {
+	t.Parallel()
+	for _, strategy := range []string{"rolling", "canary"} {
+		t.Run(strategy, func(t *testing.T) {
+			testDeletedLeaseTarget(t, strategy, false)
+		})
+	}
+	t.Run("omitted survivor", func(t *testing.T) {
+		testDeletedLeaseTarget(t, "rolling", true)
+	})
+}
+
+func testDeletedLeaseTarget(t *testing.T, strategy string, omitted bool) {
+	t.Helper()
 	t.Cleanup(func() { healthChecksPassed.Delete("lease-target-1"); healthChecksPassed.Delete("lease-target-2") })
 
 	ctx := withQuietIOStreams(context.Background())
@@ -837,7 +969,10 @@ func testDeletedLeaseTarget(t *testing.T, strategy string) {
 	desiredMachines := lo.Map(oldMachines, func(m *fly.Machine, _ int) *fly.Machine {
 		return &fly.Machine{ID: m.ID, State: m.State, Region: m.Region, HostStatus: m.HostStatus, Config: &fly.MachineConfig{Image: "image2"}}
 	})
-	liveMachines := []*fly.Machine{oldMachines[0]}
+	// Only the second Machine is gone, even when both lists omit the survivor.
+	oldMachines[0].Version, desiredMachines[0].Version = "v1", "v1"
+	oldMachines[0].Config.Metadata = map[string]string{"fly_platform_version": "v2"}
+	var updates, releases, missingReads atomic.Int32
 	firstLeaseAcquired := make(chan struct{})
 	var launchCalls atomic.Int32
 	var leaseCalls sync.Map
@@ -861,10 +996,44 @@ func testDeletedLeaseTarget(t *testing.T, strategy string) {
 
 			return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: machineID + "nonce"}}, nil
 		},
-		ReleaseLeaseFunc: func(context.Context, string, string, string) error { return nil },
-		ListFunc:         func(context.Context, string, string) ([]*fly.Machine, error) { return liveMachines, nil },
-		UpdateFunc: func(_ context.Context, _ string, input fly.LaunchMachineInput, _ string) (*fly.Machine, error) {
-			return &fly.Machine{ID: input.ID, State: "started", Region: "iad", HostStatus: fly.HostStatusOk, Config: input.Config}, nil
+		ReleaseLeaseFunc: func(_ context.Context, _, id, nonce string) error {
+			assert.Equal(t, id+"nonce", nonce)
+			if id == "lease-target-1" {
+				releases.Add(1)
+			}
+
+			return nil
+		},
+		ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
+			if omitted {
+				return nil, nil
+			}
+
+			return oldMachines[:1], nil
+		},
+		GetFunc: func(_ context.Context, _, id string) (*fly.Machine, error) {
+			if id == "lease-target-2" {
+				missingReads.Add(1)
+				if omitted {
+					return &fly.Machine{ID: id, State: fly.MachineStateDestroyed}, nil
+				}
+
+				return nil, flaps.ErrFlapsNotFound
+			}
+			assert.Equal(t, "lease-target-1", id)
+			if updates.Load() > 0 {
+				return &fly.Machine{ID: id, State: "started", Version: "v2", Config: desiredMachines[0].Config}, nil
+			}
+			assert.True(t, omitted)
+
+			return oldMachines[0], nil
+		},
+		UpdateFunc: func(_ context.Context, _ string, input fly.LaunchMachineInput, nonce string) (*fly.Machine, error) {
+			assert.Equal(t, "lease-target-1", input.ID)
+			assert.Equal(t, input.ID+"nonce", nonce)
+			updates.Add(1)
+
+			return &fly.Machine{ID: input.ID, Version: "v2", State: "started", Region: "iad", HostStatus: fly.HostStatusOk, Config: input.Config}, nil
 		},
 		LaunchFunc: func(_ context.Context, _ string, input fly.LaunchMachineInput) (*fly.Machine, error) {
 			launchCalls.Add(1)
@@ -888,18 +1057,27 @@ func testDeletedLeaseTarget(t *testing.T, strategy string) {
 		waitTimeout:       time.Second,
 		leaseTimeout:      time.Minute,
 		leaseDelayBetween: time.Hour,
-		maxUnavailable:    2,
 		strategy:          strategy,
+		maxUnavailable:    2,
 	}
 
-	err := md.updateMachinesWRecovery(ctx,
-		&AppState{Machines: oldMachines},
-		&AppState{Machines: oldMachines},
+	state := &AppState{Machines: oldMachines}
+	if omitted {
+		state.Machines = oldMachines[1:]
+	}
+	err := md.updateMachinesWRecovery(ctx, state, state,
 		&AppState{Machines: desiredMachines},
 		nil,
 		updateMachineSettings{pushForward: true, skipHealthChecks: true, skipSmokeChecks: true},
 	)
 	require.NoError(t, err)
+	if strategy == "rolling" {
+		require.EqualValues(t, 1, missingReads.Load())
+	} else {
+		require.Zero(t, missingReads.Load())
+	}
+	require.EqualValues(t, 1, updates.Load())
+	require.EqualValues(t, 1, releases.Load())
 	require.EqualValues(t, 1, launchCalls.Load())
 	machine1Calls, ok := leaseCalls.Load("lease-target-1")
 	require.True(t, ok)

@@ -217,6 +217,9 @@ func TestRecoveryRetainsSuccessfulReplacement(t *testing.T) {
 			}
 			ctx = flapsutil.NewContextWithClient(ctx, client)
 			md := &machineDeployment{flapsClient: client, io: iostreams.FromContext(ctx), app: &flaps.App{Name: "test"}, appConfig: &appconfig.Config{AppName: "test", Mounts: []appconfig.Mount{{Source: "data", Destination: "/data"}}}, img: "new", maxUnavailable: 1, deployRetries: 1, waitTimeout: time.Second, leaseTimeout: time.Minute, leaseDelayBetween: time.Hour}
+			if !tc.createOnly && !tc.canary {
+				md.strategy = "rolling"
+			}
 			settings := updateMachineSettings{pushForward: true, skipHealthChecks: !tc.readinessFailure, skipSmokeChecks: true}
 			current := oldState
 			if tc.createOnly {
@@ -337,6 +340,7 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 		{"timeout then missing", "started", "timeout-missing", []string{"launch", "wait", "destroy", "destroy"}},
 		{"bad gateway then missing", "started", "gateway-missing", []string{"launch", "wait", "destroy", "destroy"}},
 		{"destroy response lost across deploy retry", "started", "destroy", []string{"launch", "wait", "destroy", "destroy", "destroy", "start", "uncordon"}},
+		{"rolling destroy response lost", "started", "rolling-destroy", []string{"launch", "wait", "destroy", "destroy", "destroy", "start", "uncordon"}},
 		{"lost reply without deploy retries", "started", "eof", []string{"launch", "wait", "destroy", "destroy", "start", "uncordon"}},
 		{"restore schedule", "stopped", "schedule", []string{"launch", "wait", "destroy", "restore", "wait", "uncordon"}},
 		{"running scheduled", "started", "schedule", []string{"launch", "wait", "destroy", "restore", "wait", "start", "uncordon"}},
@@ -455,7 +459,7 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 					if tc.fault == "delete-denied" {
 						return timeout
 					}
-					if tc.fault == "destroy" && deleteAttempts <= 2 {
+					if (tc.fault == "destroy" || tc.fault == "rolling-destroy") && deleteAttempts <= 2 {
 						originalDeleted = true
 						return timeout
 					}
@@ -526,7 +530,9 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 				md.deployRetryBackoff = func(int) time.Duration { return 0 }
 				md.leaseDelayBetween = time.Hour
 			}
-			if tc.fault == "destroy" || tc.fault == "uncordon" || retryLease {
+			if tc.fault == "rolling-destroy" {
+				md.strategy = "rolling"
+			} else if tc.fault == "destroy" || tc.fault == "uncordon" || retryLease {
 				md.strategy = "canary"
 			}
 			err := md.updateMachinesWRecovery(ctx, oldState, oldState, newState, nil, updateMachineSettings{
