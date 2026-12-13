@@ -100,6 +100,19 @@ func TestScanSvelteKitWithoutStartScript(t *testing.T) {
 		assert.Equal(t, "Dockerfile", si.Family)
 	})
 
+	// The image starts the adapter-node build, not a server.js left in the root.
+	t.Run("with a server.js on another port", func(t *testing.T) {
+		si := scanFiles(t, map[string]string{
+			"package.json":            packageJson,
+			"src/routes/+page.svelte": "<h1>hi</h1>\n",
+			"server.js":               "const port = process.env.PORT || 8080\n",
+		})
+
+		require.NotNil(t, si)
+		assert.Equal(t, "SvelteKit", si.Family)
+		assert.Equal(t, 3000, si.Port)
+	})
+
 	// The scanner runs last, so projects that were detected as something
 	// else before this still are.
 	for _, tc := range []struct {
@@ -144,20 +157,23 @@ func TestScanSvelteKitWithoutStartScript(t *testing.T) {
 		})
 	}
 
-	// Shapes the generator does not build as SvelteKit: it starts "main" in
-	// preference to the SvelteKit build, only reads @sveltejs/kit from
-	// devDependencies, and serves a bare "vite" dev script from nginx.
+	// Shapes the generator does not build as SvelteKit, or would change: each
+	// differs from the starter in the one way its name says.
 	for name, pj := range map[string]string{
 		"with a main field": `{"name": "site", "main": "index.js", "scripts": {"dev": "vite dev", "build": "vite build"},
-			"devDependencies": {"@sveltejs/kit": "^3.2.0"}}`,
+			"devDependencies": {"@sveltejs/adapter-auto": "^8.0.1", "@sveltejs/kit": "^3.2.0"}}`,
 		"a bare vite dev script": `{"name": "site", "type": "module", "scripts": {"dev": "vite", "build": "vite build"},
-			"devDependencies": {"@sveltejs/kit": "^3.2.0"}}`,
+			"devDependencies": {"@sveltejs/adapter-auto": "^8.0.1", "@sveltejs/kit": "^3.2.0"}}`,
 		"no build script": `{"name": "site", "type": "module", "scripts": {"dev": "vite dev"},
-			"devDependencies": {"@sveltejs/kit": "^3.2.0"}}`,
+			"devDependencies": {"@sveltejs/adapter-auto": "^8.0.1", "@sveltejs/kit": "^3.2.0"}}`,
 		"another adapter": `{"name": "site", "type": "module", "scripts": {"dev": "vite dev", "build": "vite build"},
-			"devDependencies": {"@sveltejs/adapter-static": "^3.0.0", "@sveltejs/kit": "^3.2.0"}}`,
+			"devDependencies": {"@sveltejs/adapter-auto": "^8.0.1", "@sveltejs/adapter-static": "^3.0.0", "@sveltejs/kit": "^3.2.0"}}`,
+		"a community adapter": `{"name": "site", "type": "module", "scripts": {"dev": "vite dev", "build": "vite build"},
+			"devDependencies": {"@sveltejs/adapter-auto": "^8.0.1", "svelte-adapter-deno": "^0.9.0", "@sveltejs/kit": "^3.2.0"}}`,
+		"no adapter listed": `{"name": "site", "type": "module", "scripts": {"dev": "vite dev", "build": "vite build"},
+			"devDependencies": {"@sveltejs/kit": "^3.2.0"}}`,
 		"kit in dependencies": `{"name": "site", "type": "module", "scripts": {"dev": "vite dev", "build": "vite build"},
-			"dependencies": {"@sveltejs/kit": "^3.2.0"}}`,
+			"devDependencies": {"@sveltejs/adapter-auto": "^8.0.1"}, "dependencies": {"@sveltejs/kit": "^3.2.0"}}`,
 	} {
 		t.Run(name, func(t *testing.T) {
 			si := scanFiles(t, map[string]string{

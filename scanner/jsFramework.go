@@ -93,18 +93,21 @@ func isSvelteKitWithoutStartScript(packageJson map[string]any) bool {
 
 	// The generator replaces the configured adapter with adapter-node. That
 	// is what the starter's adapter-auto is for; a project that chose a
-	// static, Cloudflare or other adapter is left alone.
+	// static, Cloudflare, Bun or other adapter is left alone.
 	deps, _ := packageJson["dependencies"].(map[string]any)
+	hasAdapter := false
 	for _, section := range []map[string]any{deps, devDeps} {
 		for name := range section {
-			if strings.HasPrefix(name, "@sveltejs/adapter-") &&
-				name != "@sveltejs/adapter-auto" && name != "@sveltejs/adapter-node" {
+			switch {
+			case name == "@sveltejs/adapter-auto" || name == "@sveltejs/adapter-node":
+				hasAdapter = true
+			case strings.Contains(name, "adapter"):
 				return false
 			}
 		}
 	}
 
-	return true
+	return hasAdapter
 }
 
 // Handle js frameworks separate from other node applications.  Currently the requirements
@@ -359,6 +362,12 @@ func scanJsFramework(sourceDir string, config *ScannerConfig, svelteKitStarter b
 	} else if scripts["dev"] == "vite" {
 		srcInfo.Family = "Vite"
 		srcInfo.Port = 80
+	}
+
+	// A SvelteKit app with no start script is started from its adapter-node
+	// build, which listens on 3000 whatever a stray server.js says.
+	if svelteKitStarter && srcInfo.Port == 0 {
+		srcInfo.Port = 3000
 	}
 
 	// Try to detect port from source code if not found in Dockerfile
