@@ -87,13 +87,35 @@ func configureDjango(sourceDir string, config *ScannerConfig) (*SourceInfo, erro
 				// it is required to have Major, Minor and Patch (e.g. 3.12.0) to be able to use GT
 				// but only Major and Minor (e.g. 3.12) is used in the Dockerfile
 				if userVersion.GTE(supportedVersion) {
-					v, err := semver.Parse(pythonFullVersion)
-					if err == nil {
-						pythonVersion = fmt.Sprintf("%d.%d", v.Major, v.Minor)
+					// The python3 on PATH is often the system one, not the one
+					// the project uses: macOS still ships 3.9. Don't build on
+					// it when the Django this project asks for can't be
+					// installed there.
+					depsFile := "pyproject.toml"
+					switch {
+					case pipfileHasDjango && checksPass(sourceDir, fileExists("Pipfile.lock")):
+						depsFile = "Pipfile"
+					case pyprojectHasDjango && (legacyPoetry || checksPass(sourceDir, fileExists("poetry.lock"))):
+					case requirementsHasDjango:
+						depsFile = "requirements.txt"
+					case pipfileHasDjango:
+						depsFile = "Pipfile"
 					}
-					s.Notice += fmt.Sprintf(`
+					djangoVersion, djangoPython := djangoRequiredPython(filepath.Join(sourceDir, depsFile))
+					if djangoPython != nil && userVersion.LT(*djangoPython) {
+						s.Notice += fmt.Sprintf(`
+[WARNING] It looks like you have Python %s installed, but Django %s needs Python %d.%d or newer. Using Python %s to build your image instead.
+Make sure to update the Dockerfile to use an image that is compatible with the Python version you are using.
+`, pythonFullVersion, djangoVersion, djangoPython.Major, djangoPython.Minor, pythonVersion)
+					} else {
+						v, err := semver.Parse(pythonFullVersion)
+						if err == nil {
+							pythonVersion = fmt.Sprintf("%d.%d", v.Major, v.Minor)
+						}
+						s.Notice += fmt.Sprintf(`
 %s Python %s was detected. 'python:%s-slim' image will be set in the Dockerfile.
 `, aurora.Faint("[INFO]"), pythonFullVersion, pythonVersion)
+					}
 				} else {
 					s.Notice += fmt.Sprintf(`
 %s It looks like you have Python %s installed, but it has reached its end of support. Using Python %s to build your image instead.
@@ -374,6 +396,151 @@ For detailed documentation, see https://fly.dev/docs/django/
 	s.Runtime = plan.RuntimeStruct{Language: "python", Version: pythonVersion}
 
 	return s, nil
+}
+
+// djangoRequiredPython returns the Django major version that depsFile (the
+// requirements.txt, pyproject.toml or Pipfile the image installs from) asks
+// for, and the oldest Python that version can be installed on.
+//
+// The Python is nil unless the file has exactly one plain Django requirement
+// with a lower bound of Django 5 or later. Anything less certain (no version,
+// only an upper bound, environment markers, several entries) leaves the
+// image as it was.
+// https://docs.djangoproject.com/en/dev/faq/install/#what-python-version-can-i-use-with-django
+func djangoRequiredPython(depsFile string) (string, *semver.Version) {
+	var specs []string
+	var ok bool
+	if filepath.Base(depsFile) == "requirements.txt" {
+		specs, ok = djangoRequirementsTxtSpecs(depsFile)
+	} else {
+		specs, ok = djangoTomlSpecs(depsFile)
+	}
+	// Poetry's "^5.0 || ^4.2" allows either range; we don't work out which
+	// one the local Python would get.
+	if !ok || len(specs) != 1 || strings.Contains(specs[0], "|") {
+		return "", nil
+	}
+
+	major := 0
+	for _, clause := range strings.Split(specs[0], ",") {
+		if m := djangoLowerBound.FindStringSubmatch(strings.TrimSpace(clause)); m != nil {
+			if n, err := strconv.Atoi(m[1]); err == nil && n > major {
+				major = n
+			}
+		}
+	}
+
+	switch {
+	case major >= 6:
+		return strconv.Itoa(major), &semver.Version{Major: 3, Minor: 12}
+	case major == 5:
+		return strconv.Itoa(major), &semver.Version{Major: 3, Minor: 10}
+	}
+
+	return "", nil
+}
+
+// djangoLowerBound matches a version clause that sets a minimum: "==6.0",
+// "~=5.1", ">=5.2", ">5", Poetry's "^5.1" and "~5.1", or a bare "6.0".
+var djangoLowerBound = regexp.MustCompile(`^(?:===?|~=|>=?|\^|~)?\s*v?(\d+)`)
+
+// djangoPEP508 matches a PEP 508 requirement on Django itself and captures
+// what follows the name and any extras. The name has to end there, so that
+// "django-environ" and "django_filter" don't match.
+var djangoPEP508 = regexp.MustCompile(`(?i)^django\s*(?:\[[^\]]*\])?\s*(?:$|([(=~<>!;@].*)$)`)
+
+// djangoPEP508Spec returns the version specifier of a requirement string. It
+// reports found=false when the string is for another package, and
+// plain=false when the requirement has an environment marker or a direct
+// URL, which we don't evaluate.
+func djangoPEP508Spec(requirement string) (spec string, found, plain bool) {
+	m := djangoPEP508.FindStringSubmatch(strings.TrimSpace(requirement))
+	if m == nil {
+		return "", false, false
+	}
+	if strings.ContainsAny(m[1], ";@") {
+		return "", true, false
+	}
+
+	return strings.Trim(m[1], "() \t"), true, true
+}
+
+var requirementsComment = regexp.MustCompile(`(?:^|\s)#.*$`)
+var requirementsOption = regexp.MustCompile(`\s--\S.*$`)
+
+func djangoRequirementsTxtSpecs(file string) ([]string, bool) {
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return nil, false
+	}
+
+	var specs []string
+	for _, line := range strings.Split(string(data), "\n") {
+		line = requirementsComment.ReplaceAllString(strings.TrimRight(line, "\r"), "")
+		line = strings.TrimSuffix(strings.TrimSpace(requirementsOption.ReplaceAllString(line, "")), "\\")
+		spec, found, plain := djangoPEP508Spec(line)
+		if !found {
+			continue
+		}
+		if !plain {
+			return nil, false
+		}
+		specs = append(specs, spec)
+	}
+
+	return specs, true
+}
+
+// djangoTomlSpecs reads the Django requirement from a pyproject.toml
+// (PEP 621 or Poetry) or a Pipfile.
+func djangoTomlSpecs(file string) ([]string, bool) {
+	doc, err := readTomlFile(file)
+	if err != nil {
+		return nil, false
+	}
+
+	var specs []string
+
+	// Poetry's [tool.poetry.dependencies] and Pipenv's [packages] map the
+	// package name to a version string or to a table with a version.
+	tool, _ := doc["tool"].(map[string]any)
+	poetry, _ := tool["poetry"].(map[string]any)
+	for _, table := range []any{poetry["dependencies"], doc["packages"]} {
+		deps, _ := table.(map[string]any)
+		for name, value := range deps {
+			if !strings.EqualFold(name, "django") {
+				continue
+			}
+			switch v := value.(type) {
+			case string:
+				specs = append(specs, v)
+			case map[string]any:
+				version, isString := v["version"].(string)
+				if !isString || v["markers"] != nil || v["python"] != nil {
+					return nil, false
+				}
+				specs = append(specs, version)
+			default:
+				return nil, false
+			}
+		}
+	}
+
+	project, _ := doc["project"].(map[string]any)
+	dependencies, _ := project["dependencies"].([]any)
+	for _, dependency := range dependencies {
+		requirement, _ := dependency.(string)
+		spec, found, plain := djangoPEP508Spec(requirement)
+		if !found {
+			continue
+		}
+		if !plain {
+			return nil, false
+		}
+		specs = append(specs, spec)
+	}
+
+	return specs, true
 }
 
 // Match relative to the build context, which can differ from the current
