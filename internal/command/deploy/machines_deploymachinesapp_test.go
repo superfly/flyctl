@@ -26,6 +26,144 @@ import (
 	"github.com/superfly/flyctl/iostreams"
 )
 
+func TestSelectCanary(t *testing.T) {
+	unplanned := &fly.Machine{ID: "excluded", State: fly.MachineStateStarted}
+	a := &fly.Machine{ID: "a", State: fly.MachineStateStopped}
+	b := &fly.Machine{ID: "b", State: fly.MachineStateStarted}
+	c := &fly.Machine{ID: "c", State: fly.MachineStateStarted}
+	wantA := &fly.Machine{ID: a.ID, State: fly.MachineStateStarted}
+	wantB := &fly.Machine{ID: b.ID, State: fly.MachineStateStopped}
+	wantC := &fly.Machine{ID: c.ID, State: fly.MachineStateStarted}
+
+	// Use live state and list order, even if the plan has different states and order.
+	current, desired := selectCanary([]*fly.Machine{unplanned, a, b, c}, []*fly.Machine{wantC, wantB, wantA})
+	require.Same(t, b, current)
+	require.Same(t, wantB, desired)
+
+	current, desired = selectCanary([]*fly.Machine{unplanned, a}, []*fly.Machine{wantA})
+	require.Same(t, a, current)
+	require.Same(t, wantA, desired)
+
+	current, desired = selectCanary([]*fly.Machine{a}, []*fly.Machine{wantA, wantA})
+	require.Nil(t, current)
+	require.Nil(t, desired)
+
+	destroying := &fly.Machine{ID: a.ID, State: fly.MachineStateDestroying}
+	for _, live := range [][]*fly.Machine{nil, {unplanned}, {unplanned, b}, {destroying, b}} {
+		current, desired = selectCanary(live, []*fly.Machine{wantA, wantB})
+		require.Nil(t, current)
+		require.Nil(t, desired)
+	}
+}
+
+func TestFilteredCanaryRecovery(t *testing.T) {
+	for _, tc := range []struct {
+		name, wantErr        string
+		omitAfter, wantLists int
+	}{
+		{"complete", "", 0, 2},
+		{"missing after canary", "missing after canary refresh", 1, 2},
+		{"stale canary", "cannot confirm applied canary update", 0, 2},
+		{"missing on retry", "update denied", 1, 3},
+		{"sibling lease missing", "machine not found", 2, 4},
+		{"lease reacquired", "machine not found", 2, 3},
+		{"lease conflict", "machine not found", 2, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := withQuietIOStreams(t.Context())
+			ios := iostreams.FromContext(ctx)
+			first, second := t.Name()+"-a", t.Name()+"-b"
+			t.Cleanup(func() {
+				healthChecksPassed.Delete(first)
+				healthChecksPassed.Delete(second)
+			})
+			current := &fly.MachineConfig{Image: "old"}
+			var updates []string
+			var lists, launches, leaseAttempts int
+			client := &mock.FlapsClient{
+				ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
+					lists++
+					live := []*fly.Machine{{ID: "excluded", State: "started"}}
+					if tc.omitAfter > 0 && lists > tc.omitAfter {
+						return live, nil
+					}
+
+					return append(live,
+						&fly.Machine{ID: first, State: "started", HostStatus: fly.HostStatusOk, Config: current},
+						&fly.Machine{ID: second, State: "started", HostStatus: fly.HostStatusOk, Config: &fly.MachineConfig{Image: "old"}},
+					), nil
+				},
+				AcquireLeaseFunc: func(_ context.Context, _, id string, _ *int) (*fly.MachineLease, error) {
+					assert.Contains(t, []string{first, second}, id)
+					leaseAttempts++
+					if (id == second && tc.name == "sibling lease missing") ||
+						((tc.name == "lease reacquired" || tc.name == "lease conflict") && leaseAttempts <= 2) {
+						return nil, &flaps.FlapsError{ResponseStatusCode: 404, OriginalError: errors.New("machine not found")}
+					}
+					if tc.name == "lease conflict" {
+						return nil, &flaps.FlapsError{ResponseStatusCode: 409, OriginalError: errors.New("lease currently held by another deploy")}
+					}
+
+					return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: id}}, nil
+				},
+				ReleaseLeaseFunc: func(_ context.Context, _, id, nonce string) error {
+					assert.Equal(t, id, nonce)
+					return nil
+				},
+				UpdateFunc: func(_ context.Context, _ string, in fly.LaunchMachineInput, nonce string) (*fly.Machine, error) {
+					assert.Equal(t, in.ID, nonce)
+					updates = append(updates, in.ID)
+					if tc.name == "missing on retry" || tc.name == "lease reacquired" {
+						return nil, &flaps.FlapsError{ResponseStatusCode: 403, OriginalError: errors.New("update denied")}
+					}
+					if in.ID == first && tc.name != "stale canary" {
+						current = in.Config
+					}
+
+					return &fly.Machine{ID: in.ID, Config: in.Config, State: "started"}, nil
+				},
+				LaunchFunc: func(context.Context, string, fly.LaunchMachineInput) (*fly.Machine, error) {
+					launches++
+
+					return nil, errors.New("unexpected launch")
+				},
+				GetProcessesFunc: func(context.Context, string, string) (fly.MachinePsResponse, error) {
+					return fly.MachinePsResponse{}, nil
+				},
+			}
+			ctx = flapsutil.NewContextWithClient(ctx, client)
+			md := &machineDeployment{
+				app: &flaps.App{Name: "test"}, appConfig: &appconfig.Config{AppName: "test"},
+				io: ios, colorize: ios.ColorScheme(), flapsClient: client, strategy: "canary", deployRetries: 1,
+				deployRetryBackoff: func(int) time.Duration { return 0 },
+				leaseTimeout:       time.Minute, leaseDelayBetween: time.Hour, maxUnavailable: 1,
+				skipHealthChecks: true, skipSmokeChecks: true,
+			}
+			var entries machineUpdateEntries
+			for _, id := range []string{first, second} {
+				entries = append(entries, &machineUpdateEntry{
+					leasableMachine: machine.NewLeasableMachine(client, ios, "test", &fly.Machine{ID: id}, false),
+					launchInput:     &fly.LaunchMachineInput{Config: &fly.MachineConfig{Image: "new"}},
+				})
+			}
+			err := md.updateExistingMachines(ctx, entries)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				require.Equal(t, []string{first, second}, updates)
+			} else {
+				require.ErrorContains(t, err, tc.wantErr)
+				if tc.name == "lease conflict" {
+					require.Empty(t, updates)
+				} else {
+					require.Equal(t, []string{first}, updates)
+				}
+			}
+			require.Zero(t, launches)
+			require.Equal(t, tc.wantLists, lists)
+		})
+	}
+}
+
 func TestUpdateExistingMachinesWRecovery(t *testing.T) {
 	ios, _, _, _ := iostreams.Test()
 	client := &mockFlapsClient{}
@@ -48,7 +186,7 @@ func TestUpdateExistingMachinesWRecovery(t *testing.T) {
 			launchInput:     &fly.LaunchMachineInput{},
 		},
 	})
-	assert.Error(t, err, "failed to find machine test-machine-id")
+	require.ErrorContains(t, err, "could not find all planned Machines")
 }
 
 type blueGreenLeaseFailureClient struct {

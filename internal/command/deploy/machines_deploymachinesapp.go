@@ -809,27 +809,14 @@ func (md *machineDeployment) updateExistingMachinesWRecovery(ctx context.Context
 			skipSmokeChecks:  true,
 		})
 	case "canary":
-		// Prefer a started machine as the canary, otherwise take the first machine.
-		canaryIdx := 0
-		for i, m := range oldAppState.Machines {
-			if m.State == "started" {
-				canaryIdx = i
-
-				break
-			}
+		canaryOld, canaryMach := selectCanary(oldAppState.Machines, newAppState.Machines)
+		if canaryOld == nil {
+			return fmt.Errorf("could not find all planned Machines for canary deployment of %s", md.app.Name)
 		}
-		canaryOld := oldAppState.Machines[canaryIdx]
-
 		canaryAppState := *oldAppState
 		canaryAppState.Machines = []*fly.Machine{canaryOld}
 
 		newCanaryAppState := newAppState
-		canaryMach, exists := lo.Find(newAppState.Machines, func(m *fly.Machine) bool {
-			return m.ID == canaryOld.ID
-		})
-		if !exists {
-			return fmt.Errorf("failed to find machine %s under app %s", canaryOld.ID, md.app.Name)
-		}
 		newCanaryAppState.Machines = []*fly.Machine{canaryMach}
 
 		if err := md.updateMachinesWRecovery(ctx, &canaryAppState, &canaryAppState, &newCanaryAppState, nil, updateMachineSettings{
@@ -861,6 +848,31 @@ func (md *machineDeployment) updateExistingMachinesWRecovery(ctx context.Context
 			skipSmokeChecks:  md.skipSmokeChecks,
 		})
 	}
+}
+
+// The live app list can include Machines excluded from this deploy. Prefer
+// the first started target in live order, falling back to the first target.
+func selectCanary(live, planned []*fly.Machine) (current, desired *fly.Machine) {
+	remaining := lo.KeyBy(planned, func(m *fly.Machine) string { return m.ID })
+	if len(remaining) != len(planned) {
+		return nil, nil
+	}
+	for _, m := range live {
+		target, ok := remaining[m.ID]
+		if !ok || !m.IsActive() || m.State == fly.MachineStateArchived {
+			continue
+		}
+		delete(remaining, m.ID)
+		if current == nil || (current.State != fly.MachineStateStarted && m.State == fly.MachineStateStarted) {
+			current, desired = m, target
+		}
+	}
+	// Recovery treats a missing target as a request to create a Machine.
+	if len(remaining) != 0 {
+		return nil, nil
+	}
+
+	return current, desired
 }
 
 func (md *machineDeployment) acquireExistingMachineLeases(ctx context.Context) error {
@@ -1189,6 +1201,10 @@ func (md *machineDeployment) updateMachineByReplace(ctx context.Context, e *mach
 	// Volumes can require detachment first, and spot Machines cannot be created stopped.
 	if err := lm.Destroy(ctx, true); err != nil {
 		return err
+	}
+
+	if md.strategy == "canary" {
+		md.canaryProgress.Store(lm.Machine().ID, canaryTargetRemoved)
 	}
 
 	// Acquire a lease on the new machine to ensure external factors can't stop or update it
