@@ -57,11 +57,11 @@ primary_region = "%s"
 	f.Fly("deploy --buildkit --remote-only --ha=false")
 	ml := f.WaitForMachineCount(appName, 1)
 
-	f.Fly("volume extend %s --size 4 --app %s", ml[0].Config.Mounts[0].Volume, appName)
+	f.Fly("volume extend %s --size 2 --app %s", ml[0].Config.Mounts[0].Volume, appName)
 	require.EventuallyWithT(f, func(c *assert.CollectT) {
 		vl := f.Collect(c).VolumeList(appName)
 		if assert.NotEmpty(c, vl) {
-			assert.Equal(c, 4, vl[0].SizeGb)
+			assert.Equal(c, 2, vl[0].SizeGb)
 		}
 	}, time.Minute, 2*time.Second)
 }

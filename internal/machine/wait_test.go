@@ -13,6 +13,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/fly-go/tokens"
@@ -299,7 +301,7 @@ func TestVerifyUpdateAppliedRetriesSlowRead(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
-			current, err := verifyUpdateApplied(ctx, client, "app", &fly.Machine{Version: "previous"}, &fly.Machine{ID: "m1", Version: "target"}, nil, firstReadTimeout)
+			current, _, err := verifyUpdateApplied(ctx, client, "app", &fly.Machine{Version: "previous"}, &fly.Machine{ID: "m1", Version: "target"}, nil, nil, firstReadTimeout)
 			if version == "target" {
 				if err != nil || current == nil || current.Version != version {
 					t.Fatalf("got machine %v, error %v", current, err)
@@ -467,24 +469,17 @@ func TestWaitForStartOrStopStoppedSendsVersion(t *testing.T) {
 		}, nil
 	})
 
-	client, err := flaps.NewWithOptions(t.Context(), flaps.NewClientOpts{Transport: transport})
-	if err != nil {
-		t.Fatal(err)
-	}
+	client, err := flaps.NewWithOptions(context.Background(), flaps.NewClientOpts{Transport: transport})
+	require.NoError(t, err)
 
-	ctx := flapsutil.NewContextWithClient(t.Context(), client)
+	ctx := flapsutil.NewContextWithClient(context.Background(), client)
 	m := &fly.Machine{ID: "m1", Version: "01HMVXC16ED6SHK9452AF029Y7"}
 
-	if err := WaitForStartOrStop(ctx, "test-app", m, "stop", 5*time.Second); err != nil {
-		t.Fatal(err)
-	}
+	err = WaitForStartOrStop(ctx, "test-app", m, "stop", 5*time.Second)
+	require.NoError(t, err)
 
-	if !strings.Contains(gotQuery, "state=stopped") {
-		t.Errorf("query %q does not wait for stopped", gotQuery)
-	}
-	if !strings.Contains(gotQuery, "version="+m.Version) {
-		t.Errorf("wait for stopped state must send the Machine version; query was %q", gotQuery)
-	}
+	assert.Contains(t, gotQuery, "state=stopped")
+	assert.Contains(t, gotQuery, "version="+m.Version, "wait for stopped state must send the Machine version; query was %q", gotQuery)
 }
 
 // TestWaitForStartOrStopStoppedFallsBackToInstanceID verifies that when a
@@ -502,22 +497,15 @@ func TestWaitForStartOrStopStoppedFallsBackToInstanceID(t *testing.T) {
 		}, nil
 	})
 
-	client, err := flaps.NewWithOptions(t.Context(), flaps.NewClientOpts{Transport: transport})
-	if err != nil {
-		t.Fatal(err)
-	}
+	client, err := flaps.NewWithOptions(context.Background(), flaps.NewClientOpts{Transport: transport})
+	require.NoError(t, err)
 
-	ctx := flapsutil.NewContextWithClient(t.Context(), client)
+	ctx := flapsutil.NewContextWithClient(context.Background(), client)
 	m := &fly.Machine{ID: "m1", InstanceID: "01HMVXC16ED6SHK9452AF029Y8"}
 
-	if err := WaitForStartOrStop(ctx, "test-app", m, "stop", 5*time.Second); err != nil {
-		t.Fatal(err)
-	}
+	err = WaitForStartOrStop(ctx, "test-app", m, "stop", 5*time.Second)
+	require.NoError(t, err)
 
-	if !strings.Contains(gotQuery, "state=stopped") {
-		t.Errorf("query %q does not wait for stopped", gotQuery)
-	}
-	if !strings.Contains(gotQuery, "version="+m.InstanceID) {
-		t.Errorf("wait for stopped state must fall back to InstanceID; query was %q", gotQuery)
-	}
+	assert.Contains(t, gotQuery, "state=stopped")
+	assert.Contains(t, gotQuery, "version="+m.InstanceID, "wait for stopped state must fall back to InstanceID; query was %q", gotQuery)
 }

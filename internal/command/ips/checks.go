@@ -6,6 +6,7 @@ import (
 	"math"
 
 	"github.com/superfly/fly-go"
+	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/iostreams"
@@ -20,22 +21,22 @@ type appScopedEgressIpsRegionCounters struct {
 	v6 int
 }
 
-func SanityCheckAppScopedEgressIps(ctx context.Context, regionFilter map[string]any, ips map[string][]fly.EgressIPAddress, machines []*fly.Machine, deploymentStrategy string) {
+func SanityCheckAppScopedEgressIps(ctx context.Context, regionFilter map[string]any, assignments *flaps.ListIPAssignmentsResponse, machines []*fly.Machine, deploymentStrategy string) {
 	var err error
 
 	flapsClient := flapsutil.ClientFromContext(ctx)
 	errOut := iostreams.FromContext(ctx).ErrOut
 	appName := appconfig.NameFromContext(ctx)
 
-	if ips == nil {
-		res, err := flapsClient.GetIPAssignments(ctx, appName)
-		if err != nil {
+	if assignments == nil {
+		assignments, err = flapsClient.GetIPAssignments(ctx, appName)
+		if err != nil || assignments == nil {
 			return
 		}
-		ips = egressIPAddressesByRegion(res.IPs)
-		if len(ips) == 0 {
-			return
-		}
+	}
+	ips := egressIPAddressesByRegion(assignments.IPs)
+	if len(ips) == 0 {
+		return
 	}
 
 	ipRegions := make(map[string]appScopedEgressIpsRegionCounters)

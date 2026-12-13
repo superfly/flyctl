@@ -158,14 +158,16 @@ func depotBuildWithAttempt(ctx context.Context, streams *iostreams.IOStreams, op
 		return image, err
 	}
 	firstStage := buildState.BuilderMeta.DepotConnectionStage
-	firstAttemptTLSHandshakeEOF := firstStage == "tls_handshake" && isDepotTLSHandshakeEOF(err)
+	firstErr := err
 
 	fmt.Fprintln(streams.ErrOut, "Retrying the image build once with a fresh Depot build...")
 	image, _, err = attempt(ctx, streams, opts, dockerfilePath, buildState, scope, provisionTimeout)
 	// Once a worker reached readiness the first attempt may have run customer build steps.
 	acquireDeadline := firstStage != "ready" && errors.Is(err, errDepotWorkerDeadline)
-	repeatedHandshakeEOF := firstAttemptTLSHandshakeEOF && buildState.BuilderMeta.DepotConnectionStage == "tls_handshake" && isDepotTLSHandshakeEOF(err)
-	if acquireDeadline || repeatedHandshakeEOF {
+	bothHandshakes := firstStage == "tls_handshake" && buildState.BuilderMeta.DepotConnectionStage == "tls_handshake"
+	repeatedEOF := isDepotTLSHandshakeEOF(firstErr) && isDepotTLSHandshakeEOF(err)
+	repeatedReset := isDepotTLSResetTimeout(firstErr) && isDepotTLSResetTimeout(err)
+	if acquireDeadline || (bothHandshakes && (repeatedEOF || repeatedReset)) {
 		err = &depotFallbackError{err: err}
 	}
 
