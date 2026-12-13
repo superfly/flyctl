@@ -34,6 +34,9 @@ ProxyCommand:
 
   Host my-sprite
     ProxyCommand fly sprites proxy --ssh -s my-sprite
+
+On Sprites 2 only --ssh is available; forwarding ports and --stdio need
+Sprites 1.
 `
 	)
 
@@ -83,6 +86,25 @@ func runProxy(ctx context.Context, s *session) error {
 	sprite, err := s.sprite(ctx, "")
 	if err != nil {
 		return err
+	}
+
+	// Sprites 2 has no proxy endpoint, so every forwarded connection would
+	// fail after the proxy reports it is listening. Say so up front. A failed
+	// lookup lets the proxy run and report its own error.
+	if !ssh {
+		if backend, err := s.spriteBackend(ctx, sprite.Name()); err == nil && backend == "sprites_2" {
+			suggestion := "For HTTP, register the port as a service with " +
+				"'fly sprites services register <name> --port <port> -- <command>' " +
+				"and open the URL 'fly sprites services list' shows for it."
+			if strings.HasSuffix(stdio, ":22") {
+				suggestion = "For SSH, use 'fly sprites proxy --ssh' as the ProxyCommand instead."
+			}
+
+			return flyerr.WithSuggestion(
+				fmt.Errorf("proxy is not available for sprite %s, which runs on Sprites 2", sprite.Name()),
+				suggestion,
+			)
+		}
 	}
 
 	switch {

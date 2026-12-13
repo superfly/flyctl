@@ -185,18 +185,29 @@ func spritePath(name, path string) string {
 // a request for an operation a Sprites 1 sprite lacks would wake it before
 // failing. A sprite the API does not say a backend for is let through.
 func (s *session) requireSprites2(ctx context.Context, name, what string) error {
-	var info struct {
-		Backend string `json:"backend"`
-	}
-	if err := s.getJSON(ctx, spritePath(name, ""), &info); err != nil {
-		return fmt.Errorf("failed to look up sprite %s: %w", name, err)
+	backend, err := s.spriteBackend(ctx, name)
+	if err != nil {
+		return err
 	}
 
-	if info.Backend == "sprites_1" {
+	if backend == "sprites_1" {
 		return fmt.Errorf("%s is not available for sprite %s, which runs on Sprites 1", what, name)
 	}
 
 	return nil
+}
+
+// spriteBackend returns the backend the API says the sprite runs on,
+// "sprites_1" or "sprites_2", or "" when it doesn't say.
+func (s *session) spriteBackend(ctx context.Context, name string) (string, error) {
+	var info struct {
+		Backend string `json:"backend"`
+	}
+	if err := s.getJSON(ctx, spritePath(name, ""), &info); err != nil {
+		return "", fmt.Errorf("failed to look up sprite %s: %w", name, err)
+	}
+
+	return info.Backend, nil
 }
 
 // requireSprites2Org fails when the organization has never had Sprites 2,
