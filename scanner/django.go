@@ -252,7 +252,7 @@ In this case, you can specify which settings file to use when running the Django
 		// several settings files we can't tell which one the app runs with.
 		if settingsFilesLen == 1 {
 			if data, err := os.ReadFile(filepath.Join(sourceDir, settingsFiles[0])); err == nil &&
-				djangoAllowedHostsIsEmpty(string(data)) {
+				djangoAllowedHostsIsEmpty(string(data)) && djangoRunsWithSettings(sourceDir, settingsFiles[0]) {
 				s.Notice += fmt.Sprintf(`
 [WARNING] 'ALLOWED_HOSTS' is empty in '%s'. Unless another settings module fills it in, Django will answer requests to your app with "Bad Request (400)".
 Add your app's hostname below that line and run 'fly deploy', for example:
@@ -396,12 +396,46 @@ For detailed documentation, see https://fly.dev/docs/django/
 }
 
 // djangoEmptyAllowedHosts matches the ALLOWED_HOSTS that startproject writes.
-var djangoEmptyAllowedHosts = regexp.MustCompile(`(?m)^ALLOWED_HOSTS\s*=\s*\[\s*\]\s*$`)
+var djangoEmptyAllowedHosts = regexp.MustCompile(`(?m)^ALLOWED_HOSTS\s*=\s*\[\s*\][ \t]*(?:#.*)?$`)
+
+// djangoSettingsModule captures the module in
+// os.environ.setdefault("DJANGO_SETTINGS_MODULE", "mysite.settings").
+var djangoSettingsModule = regexp.MustCompile(`DJANGO_SETTINGS_MODULE["']\s*(?:,|\]\s*=)\s*["']([\w.]+)["']`)
+
+// djangoRunsWithSettings reports whether the project's entry points all name
+// settingsPath as the settings module, as startproject sets them up. A
+// project that runs with another module (a production.py that imports this
+// one, say) may well set what this file leaves empty.
+func djangoRunsWithSettings(sourceDir, settingsPath string) bool {
+	module := strings.ReplaceAll(strings.TrimSuffix(filepath.ToSlash(settingsPath), ".py"), "/", ".")
+	settingsDir := filepath.Dir(filepath.Join(sourceDir, settingsPath))
+
+	named := false
+	for _, entryPoint := range []string{
+		filepath.Join(sourceDir, "manage.py"),
+		filepath.Join(settingsDir, "wsgi.py"),
+		filepath.Join(settingsDir, "asgi.py"),
+	} {
+		data, err := os.ReadFile(entryPoint)
+		if err != nil {
+			continue
+		}
+		for _, m := range djangoSettingsModule.FindAllSubmatch(data, -1) {
+			if string(m[1]) != module {
+				return false
+			}
+			named = true
+		}
+	}
+
+	return named
+}
 
 // djangoSettingsFromElsewhere matches the ways a settings file hands its
 // names to other code that can set them: a star import, a helper given
-// locals(), globals() or __name__, exec, or django-split-settings' include.
-var djangoSettingsFromElsewhere = regexp.MustCompile(`\bimport\s+\*|\b(?:locals|globals|exec|include)\s*\(|__name__`)
+// locals(), globals(), vars() or __name__, setattr, exec, or
+// django-split-settings' include.
+var djangoSettingsFromElsewhere = regexp.MustCompile(`\bimport\s+\*|\b(?:locals|globals|vars|setattr|exec|include)\s*\(|__name__`)
 
 // djangoAllowedHostsIsEmpty reports whether a settings file leaves
 // ALLOWED_HOSTS as the empty list that startproject writes.
@@ -411,7 +445,7 @@ var djangoSettingsFromElsewhere = regexp.MustCompile(`\bimport\s+\*|\b(?:locals|
 // possibly filling it (an append, another assignment, an import, an alias),
 // even one that only reads it or sits in a comment or string.
 func djangoAllowedHostsIsEmpty(settings string) bool {
-	return djangoEmptyAllowedHosts.MatchString(djangoComments.ReplaceAllString(settings, "")) &&
+	return djangoEmptyAllowedHosts.MatchString(settings) &&
 		strings.Count(settings, "ALLOWED_HOSTS") == 1 &&
 		!djangoSettingsFromElsewhere.MatchString(settings)
 }

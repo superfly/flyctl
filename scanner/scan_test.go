@@ -173,6 +173,12 @@ func TestScanRustNeedsAPackage(t *testing.T) {
 
 // A project straight from startproject deploys but answers 400 to every
 // request until the app's hostname is in ALLOWED_HOSTS.
+// djangoManagePy is the part of startproject's manage.py that names the
+// settings module.
+func djangoManagePy(module string) string {
+	return "import os\n\nos.environ.setdefault('DJANGO_SETTINGS_MODULE', '" + module + "')\n"
+}
+
 func TestScanDjangoWarnsAboutEmptyAllowedHosts(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
@@ -193,6 +199,9 @@ func TestScanDjangoWarnsAboutEmptyAllowedHosts(t *testing.T) {
 		{name: "assigned again on an if line", settings: "ALLOWED_HOSTS = []\nif not DEBUG: ALLOWED_HOSTS = [\"example.com\"]\n", want: false},
 		{name: "imported by name", settings: "ALLOWED_HOSTS = []\ntry:\n    from .local_settings import DEBUG, ALLOWED_HOSTS\nexcept ImportError:\n    pass\n", want: false},
 		{name: "appended after a # in a string", settings: "ALLOWED_HOSTS = []\nfor h in '#a #b'.split(): ALLOWED_HOSTS.append(h)\n", want: false},
+		{name: "filled through vars()", settings: "ALLOWED_HOSTS = []\nvars().update(load_env_settings())\n", want: false},
+		{name: "a triple-quoted host", settings: "ALLOWED_HOSTS = [\n    '''example.com'''\n]\n", want: false},
+		{name: "empty over two lines", settings: "ALLOWED_HOSTS = [\n]\n", want: true},
 		{name: "split settings", settings: "ALLOWED_HOSTS = []\ninclude('components/*.py')\n", want: false},
 		{name: "dynaconf", settings: "ALLOWED_HOSTS = []\nsettings = dynaconf.DjangoDynaconf(__name__)\n", want: false},
 		{name: "assigned again", settings: "ALLOWED_HOSTS = []\nif not DEBUG:\n    ALLOWED_HOSTS = [\"example.com\"]\n", want: false},
@@ -204,6 +213,7 @@ func TestScanDjangoWarnsAboutEmptyAllowedHosts(t *testing.T) {
 			si := scanFiles(t, map[string]string{
 				"requirements.txt":   "Django==5.0\n",
 				"mysite/settings.py": tc.settings,
+				"manage.py":          djangoManagePy("mysite.settings"),
 			})
 			require.NotNil(t, si)
 
@@ -222,11 +232,36 @@ func TestScanDjangoWarnsAboutEmptyAllowedHosts(t *testing.T) {
 
 // With several settings files there is no telling which one the app runs
 // with, so the warning stays out of it.
+// A project that runs with another settings module, which usually imports
+// the startproject one and overrides it, gets no warning.
+func TestScanDjangoAllowedHostsWithAnotherSettingsModule(t *testing.T) {
+	for name, files := range map[string]map[string]string{
+		"manage.py names another module": {"manage.py": djangoManagePy("mysite.production")},
+		"wsgi.py names another module": {
+			"manage.py":      djangoManagePy("mysite.settings"),
+			"mysite/wsgi.py": "os.environ[\"DJANGO_SETTINGS_MODULE\"] = \"mysite.production\"\n",
+		},
+		"no entry point names a module": {},
+	} {
+		t.Run(name, func(t *testing.T) {
+			files["requirements.txt"] = "Django==5.0\n"
+			files["mysite/settings.py"] = "ALLOWED_HOSTS = []\n"
+			files["mysite/production.py"] = "from .settings import *\n\nALLOWED_HOSTS = [\"example.fly.dev\"]\n"
+
+			si := scanFiles(t, files)
+			require.NotNil(t, si)
+
+			assert.NotContains(t, si.Notice, "ALLOWED_HOSTS")
+		})
+	}
+}
+
 func TestScanDjangoAllowedHostsWithSeveralSettingsFiles(t *testing.T) {
 	si := scanFiles(t, map[string]string{
 		"requirements.txt":         "Django==5.0\n",
 		"mysite/settings.py":       "ALLOWED_HOSTS = [\"example.fly.dev\"]\n",
 		"docs/example/settings.py": "ALLOWED_HOSTS = []\n",
+		"manage.py":                djangoManagePy("docs.example.settings"),
 	})
 	require.NotNil(t, si)
 
