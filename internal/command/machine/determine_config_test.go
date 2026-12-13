@@ -396,3 +396,38 @@ func TestDetermineMachineConfigReplaceContainersAfterReorder(t *testing.T) {
 		{Name: "db", Image: "postgres:17", Files: []*fly.File{}},
 	}, m.Containers)
 }
+
+func TestDetermineMachineConfigEqualLengthReplacements(t *testing.T) {
+	initial := fly.MachineConfig{
+		Files: []*fly.File{
+			{GuestPath: "/a", RawValue: new("YQ=="), Mode: 0o755},
+			{GuestPath: "/b", RawValue: new("Yg=="), Mode: 0o600},
+		},
+		Containers: []*fly.ContainerConfig{
+			{Name: "web", Image: "nginx", ExtraEnv: map[string]string{"PORT": "80"},
+				Files: []*fly.File{{GuestPath: "/site.txt", RawValue: new("d2Vi")}}},
+			{Name: "worker", Image: "jobs", ExtraEnv: map[string]string{"QUEUE": "mail"}},
+		},
+	}
+	// Dropping one entry and adding another after a reorder is still a
+	// replacement when the new entry supplies its own image or file source.
+	const patch = `{
+		"files":[{"guest_path":"/b"},{"guest_path":"/d","raw_value":"RA=="}],
+		"containers":[{"name":"worker","image":"jobs:2","files":[]},{"name":"cache","image":"redis:7"}]
+	}`
+	ctx := flagContext(t, newUpdate(), "--machine-config", patch, "m1")
+	m, err := determineMachineConfig(ctx, &determineMachineConfigInput{appName: testApp, updating: true, initialMachineConf: initial})
+	require.NoError(t, err)
+	t.Run("files", func(t *testing.T) {
+		require.Equal(t, []*fly.File{
+			{GuestPath: "/b", RawValue: new("Yg=="), Mode: 0o600},
+			{GuestPath: "/d", RawValue: new("RA==")},
+		}, m.Files)
+	})
+	t.Run("containers", func(t *testing.T) {
+		require.Equal(t, []*fly.ContainerConfig{
+			{Name: "worker", Image: "jobs:2", ExtraEnv: map[string]string{"QUEUE": "mail"}, Files: []*fly.File{}},
+			{Name: "cache", Image: "redis:7"},
+		}, m.Containers)
+	})
+}

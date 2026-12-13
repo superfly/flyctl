@@ -51,9 +51,9 @@ func parseMachineConfig(config *fly.MachineConfig, root projectfile.Directory, m
 const ambiguousRename = "ambiguous rename: make renames and list changes in separate updates"
 
 // matchEntries keeps settings with named entries across reorders. An omitted
-// name edits the entry at that position. A single unmatched pair in an
-// otherwise unchanged list is a rename, even across a reorder. If positional
-// matching is ambiguous, only entries matched by name are returned.
+// name edits the entry at that position. After a reorder, infer a rename
+// only when the single unmatched entry needs the old image or file source.
+// Otherwise, only entries matched by name can inherit settings.
 func matchEntries[T any](old []*T, key func(*T) string, count int, entry func(int) (name string, hasSource bool), partial bool) (matches []*T, ambiguous bool) {
 	remaining := make(map[string]*T, len(old))
 	for _, item := range old {
@@ -90,6 +90,9 @@ func matchEntries[T any](old []*T, key func(*T) string, count int, entry func(in
 		return matches, false
 	}
 	if len(old) == count && unmatched == 1 {
+		if _, supplied := entry(last); moved && supplied {
+			return matches, true
+		}
 		for _, item := range remaining {
 			if item != nil {
 				matches[last] = item
