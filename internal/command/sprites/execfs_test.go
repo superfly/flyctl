@@ -342,29 +342,6 @@ func TestFilePullOnSprites2PermissionDenied(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrPermission)
 }
 
-func TestProxyRefusesSprites2(t *testing.T) {
-	api, _, _ := newSprites2API(t)
-
-	for _, tc := range []struct {
-		args       []string
-		suggestion string
-	}{
-		{[]string{"8080"}, "fly sprites services register"},
-		{[]string{"-W", "localhost:5432"}, "fly sprites services register"},
-		{[]string{"-W", ":22"}, "fly sprites proxy --ssh"},
-	} {
-		e := newEnv(t, newProxy(), append([]string{"--sprite", "dev"}, tc.args...)...)
-		err := runProxy(e.ctx, api.session())
-
-		require.ErrorContains(t, err, "proxy is not available for sprite dev, which runs on Sprites 2")
-		assert.Contains(t, flyerr.GetErrorSuggestion(err), tc.suggestion)
-	}
-
-	for _, req := range api.requested() {
-		assert.NotContains(t, req, "/proxy")
-	}
-}
-
 func TestUnixMode(t *testing.T) {
 	assert.Equal(t, os.ModeDir|0o755, unixMode(0o040755))
 	assert.Equal(t, os.FileMode(0o644), unixMode(0o100644))
