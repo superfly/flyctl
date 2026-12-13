@@ -25,7 +25,10 @@ func renderListTable(ctx context.Context, appName string, ipAddresses []fly.IPAd
 			ipType = "public"
 		}
 
-		createdAt := format.RelativeTime(ipAddr.CreatedAt)
+		createdAt := "N/A"
+		if !ipAddr.CreatedAt.IsZero() {
+			createdAt = format.RelativeTime(ipAddr.CreatedAt)
+		}
 		network := networkName(ipAddr, appOrgSlug)
 
 		switch ipAddr.Type {
