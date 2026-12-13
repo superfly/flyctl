@@ -3,9 +3,11 @@ package scanner
 import (
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -55,12 +57,6 @@ func configureDjango(sourceDir string, config *ScannerConfig) (*SourceInfo, erro
 				Generate: func() (string, error) {
 					return helpers.RandString(64)
 				},
-			},
-		},
-		Statics: []Static{
-			{
-				GuestPath: "/code/static",
-				UrlPrefix: "/static/",
 			},
 		},
 		SkipDeploy:     false,
@@ -232,27 +228,10 @@ This module is used on Dockerfile to start the Daphne server process.
 		}
 	}
 
-	// check if settings.py file exists
-	allSettingsFiles, err := zglob.Glob(`./**/settings.py`)
-
-	if err == nil && len(allSettingsFiles) == 0 {
-		// if no settings.py files are found, check if any *prod*.py (e.g. production.py, prod.py, settings_prod.py) exists in 'settings/' folder
-		allSettingsFiles, err = zglob.Glob(`./**/settings/*prod*.py`)
+	settingsFiles, err := djangoSettingsFiles(sourceDir, "**/settings.py")
+	if err == nil && len(settingsFiles) == 0 {
+		settingsFiles, err = djangoSettingsFiles(sourceDir, "**/settings/*prod*.py")
 	}
-	var settingsFiles []string
-	if err == nil && len(allSettingsFiles) > 0 {
-		for _, settingsFile := range allSettingsFiles {
-			// When using a virtual environment to manage the dependencies (e.g. venv),
-			// the 'site-packages/' folder is created within the virtual environment
-			// folder. This folder contains all the (dependencies) packages installed
-			// within the virtual environment.
-			// Exclude dependencies matches that contain 'site-packages'.
-			if !strings.Contains(settingsFile, "site-packages") {
-				settingsFiles = append(settingsFiles, settingsFile)
-			}
-		}
-	}
-
 	if err == nil && len(settingsFiles) > 0 {
 		settingsFilesLen := len(settingsFiles)
 		// check if multiple settings.py files were found; warn the user it's not recommended and what to do instead
@@ -267,10 +246,24 @@ Instead, you can have a 'settings/' folder with the settings files according to 
 In this case, you can specify which settings file to use when running the Django application by setting the 'DJANGO_SETTINGS_MODULE' environment variable to the corresponding settings file.
 `, strings.Join(settingsFiles, ", "))
 		}
-		// check if STATIC_ROOT setting is set in ANY of the settings.py files
 		for _, settingsPath := range settingsFiles {
-			// in production, you must define a STATIC_ROOT directory where collectstatic will copy them.
-			if checksPass(sourceDir, dirContains(settingsPath, "STATIC_ROOT")) {
+			data, err := os.ReadFile(filepath.Join(sourceDir, settingsPath))
+			if err != nil {
+				continue
+			}
+
+			// A dynamic STATIC_ROOT still needs collectstatic, even when we
+			// can't tell fly.toml where to serve the result from.
+			settings := djangoComments.ReplaceAllString(string(data), "")
+			if djangoRootSetting.MatchString(settings) {
+				if settingsFilesLen == 1 && !config.HasStatics {
+					if guestPath := djangoStaticPath(settingsPath, settings); guestPath != "" {
+						s.Statics = []Static{{GuestPath: guestPath, UrlPrefix: "/static/"}}
+					}
+				}
+				if !config.HasStatics && len(s.Statics) == 0 {
+					s.Notice += "Could not determine the path to STATIC_ROOT, so fly launch skipped [[statics]]. To serve these files with Fly, add a [[statics]] entry to fly.toml.\n"
+				}
 				vars["collectStatic"] = true
 				s.DeployDocs = s.DeployDocs + fmt.Sprintf(`
 'STATIC_ROOT' setting was detected in '%s'!
@@ -381,4 +374,78 @@ For detailed documentation, see https://fly.dev/docs/django/
 	s.Runtime = plan.RuntimeStruct{Language: "python", Version: pythonVersion}
 
 	return s, nil
+}
+
+// Match relative to the build context, which can differ from the current
+// directory when launching with --path.
+func djangoSettingsFiles(sourceDir, pattern string) ([]string, error) {
+	glob, err := zglob.New(pattern)
+	if err != nil {
+		return nil, err
+	}
+
+	var files []string
+	err = fs.WalkDir(os.DirFS(sourceDir), ".", func(name string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() && entry.Name() == "site-packages" {
+			return fs.SkipDir
+		}
+		if !entry.IsDir() && glob.Match(name) {
+			files = append(files, filepath.FromSlash(name))
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return files, nil
+}
+
+const djangoRootPath = `BASE_DIR\s*/\s*["']([\w./-]+)["']`
+
+var (
+	djangoComments     = regexp.MustCompile(`(?s)""".*?"""|'''.*?'''|#[^\n]*`)
+	djangoRootSetting  = regexp.MustCompile(`\bSTATIC_ROOT\b`)
+	djangoPathSettings = regexp.MustCompile(`(?m)(?:^|[:;])[ \t]*(?:BASE_DIR|STATIC_ROOT)\b.*$`)
+	djangoBaseDir      = regexp.MustCompile(`^BASE_DIR\s*=\s*Path\(__file__\)\.resolve\(\)\.parent\.parent\s*$`)
+	djangoLegacyBase   = regexp.MustCompile(`^BASE_DIR\s*=\s*os\.path\.dirname\(os\.path\.dirname\(os\.path\.abspath\(__file__\)\)\)\s*$`)
+	djangoRootDir      = regexp.MustCompile(`^STATIC_ROOT\s*=\s*` + djangoRootPath + `\s*$`)
+	djangoStringRoot   = regexp.MustCompile(`^STATIC_ROOT\s*=\s*str\(` + djangoRootPath + `\)\s*$`)
+	djangoJoinedRoot   = regexp.MustCompile(`^STATIC_ROOT\s*=\s*os\.path\.join\(BASE_DIR,\s*["']([\w./-]+)["']\)\s*$`)
+)
+
+// Only infer a directory for the standard Django BASE_DIR and a literal
+// subdirectory. Never import settings.py or evaluate project code.
+func djangoStaticPath(settingsPath, settings string) string {
+	assignments := djangoPathSettings.FindAllString(settings, 3)
+	if len(assignments) != 2 || filepath.Dir(settingsPath) == "." {
+		return ""
+	}
+	pathBase := djangoBaseDir.MatchString(assignments[0])
+	if !pathBase && !djangoLegacyBase.MatchString(assignments[0]) {
+		return ""
+	}
+	match := djangoJoinedRoot.FindStringSubmatch(assignments[1])
+	if match == nil && pathBase {
+		match = djangoRootDir.FindStringSubmatch(assignments[1])
+		if match == nil {
+			match = djangoStringRoot.FindStringSubmatch(assignments[1])
+		}
+	}
+	if match == nil {
+		return ""
+	}
+	dir := strings.TrimSuffix(match[1], "/")
+	if dir == "." || !fs.ValidPath(dir) {
+		return ""
+	}
+
+	// COPY . /code preserves the directory containing the project package.
+	project := filepath.Dir(filepath.Dir(settingsPath))
+
+	return path.Join("/code", filepath.ToSlash(project), dir)
 }
