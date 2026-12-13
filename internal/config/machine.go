@@ -136,18 +136,18 @@ func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root projectfile
 		path string
 	}
 	var reads []localRead
+	hasSource := func(src localFile) bool {
+		return src.LocalPath != "" || src.RawValue != nil || src.SecretName != nil || src.ImageConfig != nil
+	}
 	prepare := func(files []*fly.File, sources []localFile, replacements []*fly.File) ([]*fly.File, error) {
 		if len(sources) == 0 {
 			return files, nil
 		}
-		// Even a replacement source can inherit an omitted mode. The JSON
-		// decode below applies any explicit mode, including zero.
-		hasSource := func(src localFile) bool {
-			return src.LocalPath != "" || src.RawValue != nil || src.SecretName != nil || src.ImageConfig != nil
-		}
 		overridden := func(path string) bool {
 			return slices.ContainsFunc(replacements, func(f *fly.File) bool { return f.GuestPath == path })
 		}
+		// Even a replacement source can inherit an omitted mode. The JSON
+		// decode below applies any explicit mode, including zero.
 		previous, ambiguous := matchEntries(files, func(f *fly.File) string { return f.GuestPath },
 			len(sources), func(i int) (string, bool) {
 				src := sources[i]
@@ -191,12 +191,21 @@ func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root projectfile
 			len(source.Containers), func(i int) (string, bool) {
 				return source.Containers[i].Name, source.Containers[i].Image != ""
 			}, partial)
-		if ambiguous {
-			return fmt.Errorf("containers: %s", ambiguousRename)
-		}
 		containers := make([]*fly.ContainerConfig, len(source.Containers))
 		for i, c := range source.Containers {
 			old := previous[i]
+			// When positions are ambiguous, accept a full list of named
+			// images. Only a name match can supply omitted settings.
+			if ambiguous && (c.Name == "" || c.Image == "") {
+				return fmt.Errorf("containers: %s", ambiguousRename)
+			}
+			if ambiguous && old == nil {
+				for _, f := range c.Files {
+					if f.GuestPath == "" || !hasSource(f) {
+						return fmt.Errorf("container %q files: %s", c.Name, ambiguousRename)
+					}
+				}
+			}
 			container := &fly.ContainerConfig{}
 			if old != nil {
 				*container = *old

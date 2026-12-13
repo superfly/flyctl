@@ -318,6 +318,9 @@ func TestDetermineMachineConfigAmbiguousUpdate(t *testing.T) {
 	const movedFiles = `[{"guest_path":"/b"},{"guest_path":"/new"},{"guest_path":"/extra","raw_value":"WA=="}]`
 	for _, patch := range []string{
 		`{"containers":[{"name":"worker"},{"name":"proxy"},{"name":"db","image":"postgres"}]}`,
+		`{"containers":[{"name":"worker","image":"jobs"},{"name":"proxy"},{"name":"db","image":"postgres"}]}`,
+		`{"containers":[{"name":"worker","image":"jobs"},{"name":"proxy","image":"new"},{"image":"postgres"}]}`,
+		`{"containers":[{"name":"worker","image":"jobs"},{"name":"proxy","image":"new","files":[{"guest_path":"/old"}]},{"name":"db","image":"postgres"}]}`,
 		`{"containers":[{"name":"db","image":"postgres"},{"name":"proxy","image":"new"},{"name":"worker"}]}`,
 		`{"containers":[{"name":"db","image":"postgres"},{"name":"worker"},{"name":"proxy"}]}`,
 		`{"files":[{"guest_path":"/extra","raw_value":"WA=="},{"guest_path":"/b"},{"guest_path":"/new"}]}`,
@@ -367,4 +370,25 @@ func TestDetermineMachineConfigReplaceFilesAfterReorder(t *testing.T) {
 		{GuestPath: "/b", RawValue: new("Yg==")},
 		{GuestPath: "/e", SecretName: new("E")},
 	}, m.Containers[0].Files)
+}
+
+func TestDetermineMachineConfigReplaceContainersAfterReorder(t *testing.T) {
+	initial := fly.MachineConfig{Containers: []*fly.ContainerConfig{
+		{Name: "web", Image: "nginx", ExtraEnv: map[string]string{"PORT": "80"},
+			Files: []*fly.File{{GuestPath: "/old", SecretName: new("OLD")}}},
+		{Name: "worker", Image: "jobs", ExtraEnv: map[string]string{"QUEUE": "mail"}},
+	}}
+	const patch = `{"containers":[
+		{"name":"worker","image":"jobs:2","files":[]},
+		{"name":"cache","image":"redis:7","files":[{"guest_path":"/config","raw_value":"YQ=="}]},
+		{"name":"db","image":"postgres:17","files":[]}
+	]}`
+	ctx := flagContext(t, newUpdate(), "--machine-config", patch, "m1")
+	m, err := determineMachineConfig(ctx, &determineMachineConfigInput{appName: testApp, updating: true, initialMachineConf: initial})
+	require.NoError(t, err)
+	require.Equal(t, []*fly.ContainerConfig{
+		{Name: "worker", Image: "jobs:2", ExtraEnv: map[string]string{"QUEUE": "mail"}, Files: []*fly.File{}},
+		{Name: "cache", Image: "redis:7", Files: []*fly.File{{GuestPath: "/config", RawValue: new("YQ==")}}},
+		{Name: "db", Image: "postgres:17", Files: []*fly.File{}},
+	}, m.Containers)
 }
