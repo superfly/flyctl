@@ -177,22 +177,38 @@ func convertHealthcheck(composeHC *ComposeHealthcheck) *fly.ContainerHealthcheck
 
 	hc := &fly.ContainerHealthcheck{}
 
-	// Parse test command
+	// Parse test command. Exec health checks run their command without a
+	// shell, so the shell forms have to start one, as Docker does.
 	var cmd []string
 	switch test := composeHC.Test.(type) {
 	case string:
-		// HEALTHCHECK test
-		cmd = []string{test}
+		// A plain string is the same as ["CMD-SHELL", test]
+		if test != "" {
+			cmd = []string{"/bin/sh", "-c", test}
+		}
 	case []any:
 		// ["CMD", "wget", "--spider", "localhost:80"]
+		// ["CMD-SHELL", "pg_isready || exit 1"]
+		// ["NONE"] disables the health check
+		shell := false
 		for i, t := range test {
 			if str, ok := t.(string); ok {
-				// Skip "CMD" or "CMD-SHELL" prefix
-				if i == 0 && (str == "CMD" || str == "CMD-SHELL") {
-					continue
+				if i == 0 {
+					switch str {
+					case "NONE":
+						return nil
+					case "CMD":
+						continue
+					case "CMD-SHELL":
+						shell = true
+						continue
+					}
 				}
 				cmd = append(cmd, str)
 			}
+		}
+		if shell && len(cmd) > 0 {
+			cmd = append([]string{"/bin/sh", "-c"}, cmd...)
 		}
 	}
 

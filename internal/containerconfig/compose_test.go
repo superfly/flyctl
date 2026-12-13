@@ -4,10 +4,12 @@ import (
 	"encoding/base64"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	fly "github.com/superfly/fly-go"
+	"gopkg.in/yaml.v3"
 )
 
 func TestParseComposeFileWithPath(t *testing.T) {
@@ -379,6 +381,57 @@ services:
 		if hc.FailureThreshold != 3 {
 			t.Errorf("Expected failure threshold 3, got %d", hc.FailureThreshold)
 		}
+	}
+}
+
+func TestConvertHealthcheckTestForms(t *testing.T) {
+	tests := []struct {
+		name string
+		yaml string
+		want []string
+	}{
+		{
+			name: "exec form",
+			yaml: `test: ["CMD", "wget", "--spider", "localhost:80"]`,
+			want: []string{"wget", "--spider", "localhost:80"},
+		},
+		{
+			name: "shell form",
+			yaml: `test: ["CMD-SHELL", "pg_isready -U postgres || exit 1"]`,
+			want: []string{"/bin/sh", "-c", "pg_isready -U postgres || exit 1"},
+		},
+		{
+			name: "string",
+			yaml: `test: curl -f http://localhost/ || exit 1`,
+			want: []string{"/bin/sh", "-c", "curl -f http://localhost/ || exit 1"},
+		},
+		{
+			name: "disabled",
+			yaml: `test: ["NONE"]`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var composeHC ComposeHealthcheck
+			if err := yaml.Unmarshal([]byte(tt.yaml), &composeHC); err != nil {
+				t.Fatalf("Failed to parse healthcheck: %v", err)
+			}
+
+			hc := convertHealthcheck(&composeHC)
+			if tt.want == nil {
+				if hc != nil {
+					t.Fatalf("Expected no health check, got %#v", hc)
+				}
+				return
+			}
+			if hc == nil || hc.Exec == nil {
+				t.Fatalf("Expected exec health check, got %#v", hc)
+			}
+			if !slices.Equal(hc.Exec.Command, tt.want) {
+				t.Errorf("Expected health check command %q, got %q", tt.want, hc.Exec.Command)
+			}
+		})
 	}
 }
 
