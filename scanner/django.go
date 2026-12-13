@@ -246,7 +246,24 @@ Instead, you can have a 'settings/' folder with the settings files according to 
 In this case, you can specify which settings file to use when running the Django application by setting the 'DJANGO_SETTINGS_MODULE' environment variable to the corresponding settings file.
 `, strings.Join(settingsFiles, ", "))
 		}
-		warnedAllowedHosts := false
+		// startproject leaves ALLOWED_HOSTS empty, and Django then answers
+		// every request to the app's hostname with a 400. This goes in Notice
+		// because DeployDocs is only printed when launch doesn't deploy. With
+		// several settings files we can't tell which one the app runs with.
+		if settingsFilesLen == 1 {
+			if data, err := os.ReadFile(filepath.Join(sourceDir, settingsFiles[0])); err == nil &&
+				djangoAllowedHostsIsEmpty(djangoComments.ReplaceAllString(string(data), "")) {
+				s.Notice += fmt.Sprintf(`
+[WARNING] 'ALLOWED_HOSTS' is empty in '%s'. Unless another settings module fills it in, Django will answer requests to your app with "Bad Request (400)".
+Add your app's hostname below that line and run 'fly deploy', for example:
+
+    if os.environ.get("FLY_APP_NAME"):
+        ALLOWED_HOSTS.append(f"{os.environ['FLY_APP_NAME']}.fly.dev")
+
+(with 'import os' at the top of the file)
+`, settingsFiles[0])
+			}
+		}
 		for _, settingsPath := range settingsFiles {
 			data, err := os.ReadFile(filepath.Join(sourceDir, settingsPath))
 			if err != nil {
@@ -256,22 +273,6 @@ In this case, you can specify which settings file to use when running the Django
 			// A dynamic STATIC_ROOT still needs collectstatic, even when we
 			// can't tell fly.toml where to serve the result from.
 			settings := djangoComments.ReplaceAllString(string(data), "")
-
-			// startproject leaves ALLOWED_HOSTS empty, and Django then answers
-			// every request to the app's hostname with a 400. This goes in
-			// Notice because DeployDocs is only printed when launch doesn't deploy.
-			if !warnedAllowedHosts && djangoAllowedHostsIsEmpty(settings) {
-				warnedAllowedHosts = true
-				s.Notice += fmt.Sprintf(`
-[WARNING] 'ALLOWED_HOSTS' is empty in '%s', so Django will answer requests to your app with "Bad Request (400)".
-Add your app's hostname below that line and run 'fly deploy', for example:
-
-    if os.environ.get("FLY_APP_NAME"):
-        ALLOWED_HOSTS.append(f"{os.environ['FLY_APP_NAME']}.fly.dev")
-
-(with 'import os' at the top of the file)
-`, settingsPath)
-			}
 
 			if djangoRootSetting.MatchString(settings) {
 				if settingsFilesLen == 1 && !config.HasStatics {
@@ -397,11 +398,23 @@ For detailed documentation, see https://fly.dev/docs/django/
 // djangoEmptyAllowedHosts matches the ALLOWED_HOSTS that startproject writes.
 var djangoEmptyAllowedHosts = regexp.MustCompile(`(?m)^ALLOWED_HOSTS\s*=\s*\[\s*\]\s*$`)
 
+// djangoAllowedHostsFilled matches the ways a settings file gives
+// ALLOWED_HOSTS a value other than by assigning it: adding to the list, or
+// handing the module's names to something that can set them (a star import,
+// or a helper such as django_heroku.settings(locals())).
+var djangoAllowedHostsFilled = regexp.MustCompile(`ALLOWED_HOSTS\s*(?:\+=|\.\s*(?:append|extend|insert)\s*\()|\bimport\s+\*|\b(?:locals|globals)\s*\(`)
+
+// djangoAllowedHostsAssigned matches each assignment to ALLOWED_HOSTS.
+var djangoAllowedHostsAssigned = regexp.MustCompile(`(?m)^\s*ALLOWED_HOSTS\s*(?::[^=\n]*)?=[^=]`)
+
 // djangoAllowedHostsIsEmpty reports whether settings (with comments removed)
-// leaves ALLOWED_HOSTS as the empty list. Any other mention of the name
-// (an append, a +=, a second assignment) may fill it in, so that counts as set.
+// leaves ALLOWED_HOSTS as the empty list that startproject writes. Reading
+// the name elsewhere doesn't change that; a second assignment or anything
+// djangoAllowedHostsFilled matches might, so those get no warning.
 func djangoAllowedHostsIsEmpty(settings string) bool {
-	return djangoEmptyAllowedHosts.MatchString(settings) && strings.Count(settings, "ALLOWED_HOSTS") == 1
+	return djangoEmptyAllowedHosts.MatchString(settings) &&
+		len(djangoAllowedHostsAssigned.FindAllString(settings, 2)) == 1 &&
+		!djangoAllowedHostsFilled.MatchString(settings)
 }
 
 // Match relative to the build context, which can differ from the current

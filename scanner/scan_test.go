@@ -187,6 +187,10 @@ func TestScanDjangoWarnsAboutEmptyAllowedHosts(t *testing.T) {
 		{name: "appended to later", settings: "ALLOWED_HOSTS = []\nif os.environ.get(\"FLY_APP_NAME\"):\n    ALLOWED_HOSTS.append(os.environ[\"FLY_APP_NAME\"] + \".fly.dev\")\n", want: false},
 		{name: "extended later", settings: "ALLOWED_HOSTS = []\nALLOWED_HOSTS += env.list(\"HOSTS\")\n", want: false},
 		{name: "empty list plus more", settings: "ALLOWED_HOSTS = [] + env.list(\"HOSTS\")\n", want: false},
+		{name: "read elsewhere", settings: "ALLOWED_HOSTS = []\nCSRF_TRUSTED_ORIGINS = [f\"https://{h}\" for h in ALLOWED_HOSTS]\n", want: true},
+		{name: "assigned again", settings: "ALLOWED_HOSTS = []\nif not DEBUG:\n    ALLOWED_HOSTS = [\"example.com\"]\n", want: false},
+		{name: "star import after", settings: "ALLOWED_HOSTS = []\nfrom .local_settings import *\n", want: false},
+		{name: "settings helper", settings: "ALLOWED_HOSTS = []\ndjango_heroku.settings(locals())\n", want: false},
 		{name: "conditional", settings: "ALLOWED_HOSTS = [] if DEBUG else [\"example.com\"]\n", want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -207,6 +211,19 @@ func TestScanDjangoWarnsAboutEmptyAllowedHosts(t *testing.T) {
 			assert.False(t, si.SkipDeploy)
 		})
 	}
+}
+
+// With several settings files there is no telling which one the app runs
+// with, so the warning stays out of it.
+func TestScanDjangoAllowedHostsWithSeveralSettingsFiles(t *testing.T) {
+	si := scanFiles(t, map[string]string{
+		"requirements.txt":         "Django==5.0\n",
+		"mysite/settings.py":       "ALLOWED_HOSTS = [\"example.fly.dev\"]\n",
+		"docs/example/settings.py": "ALLOWED_HOSTS = []\n",
+	})
+	require.NotNil(t, si)
+
+	assert.NotContains(t, si.Notice, "ALLOWED_HOSTS")
 }
 
 func TestScanDjango(t *testing.T) {
