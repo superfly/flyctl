@@ -431,3 +431,34 @@ func TestDetermineMachineConfigEqualLengthReplacements(t *testing.T) {
 		}, m.Containers)
 	})
 }
+
+func TestDetermineMachineConfigKeepImageWhenSiblingsMove(t *testing.T) {
+	initial := fly.MachineConfig{Containers: []*fly.ContainerConfig{
+		{Name: "web", Image: "nginx:1"},
+		{Name: "worker", Image: "jobs:1"},
+		{Name: "cache", Image: "redis:6"},
+	}}
+	const emptyImage = `{"containers":[
+		{"name":"web","image":""},
+		{"name":"cache","image":"redis:7"},
+		{"name":"db","image":"postgres:17"}
+	]}`
+	input := &determineMachineConfigInput{appName: testApp, updating: true, initialMachineConf: initial}
+	ctx := flagContext(t, newUpdate(), "--machine-config", emptyImage, "m1")
+	_, err := determineMachineConfig(ctx, input)
+	require.ErrorContains(t, err, "ambiguous rename")
+
+	const patch = `{"containers":[
+		{"name":"web"},
+		{"name":"cache","image":"redis:7"},
+		{"name":"db","image":"postgres:17"}
+	]}`
+	ctx = flagContext(t, newUpdate(), "--machine-config", patch, "m1")
+	m, err := determineMachineConfig(ctx, input)
+	require.NoError(t, err)
+	require.Equal(t, []*fly.ContainerConfig{
+		{Name: "web", Image: "nginx:1"},
+		{Name: "cache", Image: "redis:7"},
+		{Name: "db", Image: "postgres:17"},
+	}, m.Containers)
+}

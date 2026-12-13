@@ -129,7 +129,7 @@ func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root projectfile
 		Files      []*localFile `json:"files"`
 		Containers []*struct {
 			Name  string       `json:"name"`
-			Image string       `json:"image"`
+			Image *string      `json:"image"`
 			Files []*localFile `json:"files"`
 		} `json:"containers"`
 	}
@@ -210,16 +210,21 @@ func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root projectfile
 	if len(source.Containers) > 0 {
 		previous, ambiguous := matchEntries(config.Containers, func(c *fly.ContainerConfig) string { return c.Name },
 			len(source.Containers), func(i int) (string, bool) {
-				return source.Containers[i].Name, source.Containers[i].Image != ""
+				c := source.Containers[i]
+				return c.Name, c.Image != nil && *c.Image != ""
 			}, partial)
 		containers := make([]*fly.ContainerConfig, len(source.Containers))
 		for i, c := range source.Containers {
 			old := previous[i]
-			// When positions are ambiguous, accept a full list of named
-			// images. Only a name match can supply omitted settings.
-			if (ambiguous && (c.Name == "" || c.Image == "")) ||
+			// A named container that stayed in place can keep its image
+			// even when other containers moved or were replaced.
+			hasImage := c.Image != nil && *c.Image != ""
+			if c.Image == nil && old != nil && i < len(config.Containers) && old == config.Containers[i] {
+				hasImage = old.Image != ""
+			}
+			if (ambiguous && (c.Name == "" || !hasImage)) ||
 				(partial && len(config.Containers) > 0 && old == nil && c.Name == "") {
-				return fmt.Errorf("containers: ambiguous rename: give every container a name and image or make renames and list changes in separate updates")
+				return fmt.Errorf("containers: ambiguous rename: name every container and specify images for new or moved containers, or make renames and list changes in separate updates")
 			}
 			if ambiguous && old == nil {
 				for _, f := range c.Files {
