@@ -201,6 +201,7 @@ func TestScanDjangoWarnsAboutEmptyAllowedHosts(t *testing.T) {
 		{name: "appended after a # in a string", settings: "ALLOWED_HOSTS = []\nfor h in '#a #b'.split(): ALLOWED_HOSTS.append(h)\n", want: false},
 		{name: "filled through vars()", settings: "ALLOWED_HOSTS = []\nvars().update(load_env_settings())\n", want: false},
 		{name: "a triple-quoted host", settings: "ALLOWED_HOSTS = [\n    '''example.com'''\n]\n", want: false},
+		{name: "Windows line endings", settings: "DEBUG = True\r\nALLOWED_HOSTS = []\r\nROOT_URLCONF = \"mysite.urls\"\r\n", want: true},
 		{name: "empty over two lines", settings: "ALLOWED_HOSTS = [\n]\n", want: true},
 		{name: "split settings", settings: "ALLOWED_HOSTS = []\ninclude('components/*.py')\n", want: false},
 		{name: "dynaconf", settings: "ALLOWED_HOSTS = []\nsettings = dynaconf.DjangoDynaconf(__name__)\n", want: false},
@@ -240,6 +241,18 @@ func TestScanDjangoAllowedHostsWithAnotherSettingsModule(t *testing.T) {
 		"wsgi.py names another module": {
 			"manage.py":      djangoManagePy("mysite.settings"),
 			"mysite/wsgi.py": "os.environ[\"DJANGO_SETTINGS_MODULE\"] = \"mysite.production\"\n",
+		},
+		"wsgi.py works the module out at run time": {
+			"manage.py":      djangoManagePy("mysite.settings"),
+			"mysite/wsgi.py": "os.environ.setdefault(\"DJANGO_SETTINGS_MODULE\", os.getenv(\"X\", \"mysite.production\"))\n",
+		},
+		"a wsgi.py elsewhere names another module": {
+			"manage.py":      djangoManagePy("mysite.settings"),
+			"deploy/wsgi.py": "os.environ.setdefault(\"DJANGO_SETTINGS_MODULE\", \"mysite.production\")\n",
+		},
+		"fly.toml sets the module": {
+			"manage.py": djangoManagePy("mysite.settings"),
+			"fly.toml":  "app = \"x\"\n\n[env]\n  DJANGO_SETTINGS_MODULE = \"mysite.production\"\n",
 		},
 		"no entry point names a module": {},
 	} {

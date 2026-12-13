@@ -1,6 +1,7 @@
 package scanner
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"io/fs"
@@ -396,36 +397,55 @@ For detailed documentation, see https://fly.dev/docs/django/
 }
 
 // djangoEmptyAllowedHosts matches the ALLOWED_HOSTS that startproject writes.
-var djangoEmptyAllowedHosts = regexp.MustCompile(`(?m)^ALLOWED_HOSTS\s*=\s*\[\s*\][ \t]*(?:#.*)?$`)
+var djangoEmptyAllowedHosts = regexp.MustCompile(`(?m)^ALLOWED_HOSTS\s*=\s*\[\s*\][ \t]*(?:#.*)?\r?$`)
 
 // djangoSettingsModule captures the module in
 // os.environ.setdefault("DJANGO_SETTINGS_MODULE", "mysite.settings").
 var djangoSettingsModule = regexp.MustCompile(`DJANGO_SETTINGS_MODULE["']\s*(?:,|\]\s*=)\s*["']([\w.]+)["']`)
 
-// djangoRunsWithSettings reports whether the project's entry points all name
-// settingsPath as the settings module, as startproject sets them up. A
-// project that runs with another module (a production.py that imports this
-// one, say) may well set what this file leaves empty.
+// djangoRunsWithSettings reports whether everything that picks the settings
+// module names settingsPath, as startproject sets it up. A project that runs
+// with another module (a production.py that imports this one, say) may well
+// set what this file leaves empty, and so may one we can't follow: a module
+// worked out at run time, or set in a Dockerfile or fly.toml.
 func djangoRunsWithSettings(sourceDir, settingsPath string) bool {
 	module := strings.ReplaceAll(strings.TrimSuffix(filepath.ToSlash(settingsPath), ".py"), "/", ".")
-	settingsDir := filepath.Dir(filepath.Join(sourceDir, settingsPath))
+
+	for _, name := range []string{"Dockerfile", "Containerfile", "fly.toml"} {
+		if data, err := os.ReadFile(filepath.Join(sourceDir, name)); err == nil &&
+			bytes.Contains(data, []byte("DJANGO_SETTINGS_MODULE")) {
+			return false
+		}
+	}
+
+	entryPoints := []string{filepath.Join(sourceDir, "manage.py")}
+	for _, pattern := range []string{"**/wsgi.py", "**/asgi.py"} {
+		// the same files the Dockerfile's CMD is chosen from
+		found, _ := zglob.Glob(filepath.Join(sourceDir, pattern))
+		for _, file := range found {
+			if !strings.Contains(file, "site-packages") {
+				entryPoints = append(entryPoints, file)
+			}
+		}
+	}
 
 	named := false
-	for _, entryPoint := range []string{
-		filepath.Join(sourceDir, "manage.py"),
-		filepath.Join(settingsDir, "wsgi.py"),
-		filepath.Join(settingsDir, "asgi.py"),
-	} {
+	for _, entryPoint := range entryPoints {
 		data, err := os.ReadFile(entryPoint)
-		if err != nil {
+		if err != nil || !bytes.Contains(data, []byte("DJANGO_SETTINGS_MODULE")) {
 			continue
 		}
-		for _, m := range djangoSettingsModule.FindAllSubmatch(data, -1) {
+
+		modules := djangoSettingsModule.FindAllSubmatch(data, -1)
+		if len(modules) == 0 {
+			return false
+		}
+		for _, m := range modules {
 			if string(m[1]) != module {
 				return false
 			}
-			named = true
 		}
+		named = true
 	}
 
 	return named
