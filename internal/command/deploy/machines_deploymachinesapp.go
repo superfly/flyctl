@@ -854,9 +854,12 @@ func (md *machineDeployment) updateExistingMachinesWRecovery(ctx context.Context
 // the first started target in live order, falling back to the first target.
 func selectCanary(live, planned []*fly.Machine) (current, desired *fly.Machine) {
 	remaining := lo.KeyBy(planned, func(m *fly.Machine) string { return m.ID })
+	if len(remaining) != len(planned) {
+		return nil, nil
+	}
 	for _, m := range live {
 		target, ok := remaining[m.ID]
-		if !ok {
+		if !ok || !m.IsActive() || m.State == fly.MachineStateArchived {
 			continue
 		}
 		delete(remaining, m.ID)
@@ -1198,6 +1201,10 @@ func (md *machineDeployment) updateMachineByReplace(ctx context.Context, e *mach
 	// Volumes can require detachment first, and spot Machines cannot be created stopped.
 	if err := lm.Destroy(ctx, true); err != nil {
 		return err
+	}
+
+	if md.strategy == "canary" {
+		md.canaryProgress.Store(lm.Machine().ID, canaryTargetRemoved)
 	}
 
 	// Acquire a lease on the new machine to ensure external factors can't stop or update it

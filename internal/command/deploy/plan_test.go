@@ -819,6 +819,14 @@ func TestUpdateMachinesWithNewMachine(t *testing.T) {
 
 func TestUpdateMachinesRecoversWhenLeaseTargetWasDeleted(t *testing.T) {
 	t.Parallel()
+	for _, strategy := range []string{"rolling", "canary"} {
+		t.Run(strategy, func(t *testing.T) {
+			testDeletedLeaseTarget(t, strategy)
+		})
+	}
+}
+
+func testDeletedLeaseTarget(t *testing.T, strategy string) {
 	t.Cleanup(func() { healthChecksPassed.Delete("lease-target-1"); healthChecksPassed.Delete("lease-target-2") })
 
 	ctx := withQuietIOStreams(context.Background())
@@ -881,6 +889,7 @@ func TestUpdateMachinesRecoversWhenLeaseTargetWasDeleted(t *testing.T) {
 		leaseTimeout:      time.Minute,
 		leaseDelayBetween: time.Hour,
 		maxUnavailable:    2,
+		strategy:          strategy,
 	}
 
 	err := md.updateMachinesWRecovery(ctx,

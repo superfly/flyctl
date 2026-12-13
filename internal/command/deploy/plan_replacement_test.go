@@ -224,6 +224,7 @@ func TestRecoveryRetainsSuccessfulReplacement(t *testing.T) {
 				delete(live, oldState.Machines[0].ID)
 			}
 			if tc.canary {
+				md.strategy = "canary"
 				require.NoError(t, md.updateMachinesWRecovery(ctx, &AppState{Machines: oldState.Machines[:1]}, oldState, &AppState{Machines: desired.Machines[:1]}, nil, settings))
 				var err error
 				current, err = md.appState(ctx, oldState)
@@ -340,12 +341,19 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 		{"restore schedule", "stopped", "schedule", []string{"launch", "wait", "destroy", "restore", "wait", "uncordon"}},
 		{"running scheduled", "started", "schedule", []string{"launch", "wait", "destroy", "restore", "wait", "start", "uncordon"}},
 		{"activation retry", "started", "uncordon", []string{"launch", "wait", "destroy", "start", "uncordon", "uncordon"}},
+		{"activation after lease retry", "started", "lease-uncordon", []string{"launch", "wait", "destroy", "start", "uncordon", "uncordon"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := withQuietIOStreams(t.Context())
 			original := &fly.Machine{
 				ID: t.Name(), Region: "syd", State: tc.state, HostStatus: fly.HostStatusUnreachable,
 				IncompleteConfig: &fly.MachineConfig{Image: "old"},
+			}
+			retryLease := tc.fault == "lease-uncordon"
+			originalLeases := 0
+			if retryLease {
+				original.HostStatus = fly.HostStatusOk
+				original.Config = original.IncompleteConfig
 			}
 			t.Cleanup(func() { healthChecksPassed.Delete(original.ID) })
 			desired := *original
@@ -396,7 +404,16 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 					return live, nil
 				},
 				AcquireLeaseFunc: func(_ context.Context, _, id string, _ *int) (*fly.MachineLease, error) {
+					if retryLease && id == original.ID {
+						originalLeases++
+						if originalLeases == 1 || originalDeleted {
+							return nil, &flaps.FlapsError{ResponseStatusCode: 404, OriginalError: fmt.Errorf("machine not found")}
+						}
+
+						return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: "original-lease"}}, nil
+					}
 					require.Equal(t, "replacement", id)
+
 					return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: "recovery-lease"}}, nil
 				},
 				RefreshLeaseFunc: func(_ context.Context, _, id string, _ *int, nonce string) (*fly.MachineLease, error) {
@@ -410,8 +427,14 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 					return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: "recovery-lease"}}, nil
 				},
 				ReleaseLeaseFunc: func(_ context.Context, _, id, nonce string) error {
+					if retryLease && id == original.ID {
+						require.Equal(t, "original-lease", nonce)
+
+						return nil
+					}
 					require.Equal(t, "replacement", id)
 					require.NotEmpty(t, nonce)
+
 					return nil
 				},
 				WaitFunc: func(_ context.Context, _, id string, _ ...flaps.WaitOption) error {
@@ -424,7 +447,11 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 					deleteAttempts++
 					require.Equal(t, original.ID, input.ID)
 					require.True(t, input.Kill)
-					require.Empty(t, nonce)
+					if retryLease {
+						require.Equal(t, "original-lease", nonce)
+					} else {
+						require.Empty(t, nonce)
+					}
 					if tc.fault == "delete-denied" {
 						return timeout
 					}
@@ -479,7 +506,7 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 					require.Equal(t, "replacement", id)
 					require.NotEmpty(t, nonce)
 					require.True(t, originalDeleted)
-					if tc.fault == "uncordon" && !failedUncordon {
+					if (tc.fault == "uncordon" || retryLease) && !failedUncordon {
 						failedUncordon = true
 						return timeout
 					}
@@ -493,6 +520,14 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 				flapsClient: client, io: iostreams.FromContext(ctx), app: &flaps.App{Name: "test"},
 				appConfig: &appconfig.Config{AppName: "test"}, img: "new", maxUnavailable: 1,
 				waitTimeout: time.Second, leaseTimeout: time.Minute,
+			}
+			if retryLease {
+				md.deployRetries = 1
+				md.deployRetryBackoff = func(int) time.Duration { return 0 }
+				md.leaseDelayBetween = time.Hour
+			}
+			if tc.fault == "destroy" || tc.fault == "uncordon" || retryLease {
+				md.strategy = "canary"
 			}
 			err := md.updateMachinesWRecovery(ctx, oldState, oldState, newState, nil, updateMachineSettings{
 				pushForward: tc.fault != "deny" && tc.fault != "delete-denied" && tc.fault != "eof", skipHealthChecks: true, skipSmokeChecks: true,
@@ -516,6 +551,9 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 				require.True(t, originalDeleted)
 				require.False(t, replacement.Cordoned)
 				require.Equal(t, tc.state, replacement.State)
+			}
+			if retryLease {
+				require.Equal(t, 2, originalLeases)
 			}
 			if tc.fault == "launch" {
 				require.Equal(t, 2, leaseRecoveries)
