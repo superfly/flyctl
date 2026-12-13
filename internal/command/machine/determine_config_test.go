@@ -330,3 +330,41 @@ func TestDetermineMachineConfigAmbiguousUpdate(t *testing.T) {
 		require.Nil(t, m)
 	}
 }
+
+func TestDetermineMachineConfigReplaceFilesAfterReorder(t *testing.T) {
+	files := []*fly.File{
+		{GuestPath: "/a", SecretName: new("OLD"), Mode: 0o755},
+		{GuestPath: "/b", RawValue: new("Yg=="), Mode: 0o600},
+		{GuestPath: "/c", SecretName: new("C"), Mode: 0o640},
+	}
+	initial := fly.MachineConfig{
+		Files:      files,
+		Containers: []*fly.ContainerConfig{{Name: "web", Image: "nginx", Files: files}},
+	}
+	// Both lists drop /a. The new /d must not inherit /a's mode even when
+	// it lands in the same slot. Retained paths keep omitted fields.
+	const patch = `{
+		"files":[{"guest_path":"/b","raw_value":"Qg=="},{"guest_path":"/c","raw_value":"Qw=="},
+		         {"guest_path":"/d","raw_value":"RA=="},{"guest_path":"/e","raw_value":"RQ=="}],
+		"containers":[{"name":"web","files":[
+			{"guest_path":"/d","raw_value":"RA=="},{"guest_path":"/c"},
+			{"guest_path":"/b","mode":0},{"guest_path":"/e","secret_name":"E"}
+		]}]
+	}`
+	ctx := flagContext(t, newUpdate(), "--machine-config", patch, "m1")
+	m, err := determineMachineConfig(ctx, &determineMachineConfigInput{appName: testApp, updating: true, initialMachineConf: initial})
+	require.NoError(t, err)
+	require.Equal(t, []*fly.File{
+		{GuestPath: "/b", RawValue: new("Qg=="), Mode: 0o600},
+		{GuestPath: "/c", RawValue: new("Qw=="), Mode: 0o640},
+		{GuestPath: "/d", RawValue: new("RA==")},
+		{GuestPath: "/e", RawValue: new("RQ==")},
+	}, m.Files)
+	require.Len(t, m.Containers, 1)
+	require.Equal(t, []*fly.File{
+		{GuestPath: "/d", RawValue: new("RA==")},
+		{GuestPath: "/c", SecretName: new("C"), Mode: 0o640},
+		{GuestPath: "/b", RawValue: new("Yg==")},
+		{GuestPath: "/e", SecretName: new("E")},
+	}, m.Containers[0].Files)
+}

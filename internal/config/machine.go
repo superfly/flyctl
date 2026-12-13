@@ -43,17 +43,20 @@ func parseMachineConfig(config *fly.MachineConfig, root projectfile.Directory, m
 	return decodeMachineConfig(config, buf, root, overrides, cli)
 }
 
+const ambiguousRename = "ambiguous rename: make renames and list changes in separate updates"
+
 // matchEntries keeps settings with named entries across reorders. An omitted
 // name edits the entry at that position. A single unmatched pair in an
-// otherwise unchanged list is a rename, even across a reorder.
-func matchEntries[T any](old []*T, key func(*T) string, count int, entry func(int) (name string, hasSource bool), partial bool) ([]*T, error) {
+// otherwise unchanged list is a rename, even across a reorder. If positional
+// matching is ambiguous, only entries matched by name are returned.
+func matchEntries[T any](old []*T, key func(*T) string, count int, entry func(int) (name string, hasSource bool), partial bool) (matches []*T, ambiguous bool) {
 	remaining := make(map[string]*T, len(old))
 	for _, item := range old {
 		if item != nil {
 			remaining[key(item)] = item
 		}
 	}
-	matches := make([]*T, count)
+	matches = make([]*T, count)
 	unique := len(remaining) == len(old)
 	moved, incompleteAppend := false, false
 	unmatched, last := 0, 0
@@ -79,7 +82,7 @@ func matchEntries[T any](old []*T, key func(*T) string, count int, entry func(in
 		remaining[k] = nil
 	}
 	if !partial || !unique || unmatched == 0 {
-		return matches, nil
+		return matches, false
 	}
 	if len(old) == count && unmatched == 1 {
 		for _, item := range remaining {
@@ -88,14 +91,14 @@ func matchEntries[T any](old []*T, key func(*T) string, count int, entry func(in
 			}
 		}
 
-		return matches, nil
+		return matches, false
 	}
 
 	// Positional renames only work when named siblings stay put and
 	// appended entries supply their own image or file source.
 	matched := count - unmatched
 	if matched < len(old) && (moved || incompleteAppend) {
-		return nil, fmt.Errorf("ambiguous rename: make renames and list changes in separate updates")
+		return matches, true
 	}
 
 	// CLI updates have always patched lists by position. Keep that
@@ -106,7 +109,7 @@ func matchEntries[T any](old []*T, key func(*T) string, count int, entry func(in
 		}
 	}
 
-	return matches, nil
+	return matches, false
 }
 
 func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root projectfile.Directory, overrides []*fly.File, partial bool) error {
@@ -145,18 +148,20 @@ func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root projectfile
 		overridden := func(path string) bool {
 			return slices.ContainsFunc(replacements, func(f *fly.File) bool { return f.GuestPath == path })
 		}
-		previous, err := matchEntries(files, func(f *fly.File) string { return f.GuestPath },
+		previous, ambiguous := matchEntries(files, func(f *fly.File) string { return f.GuestPath },
 			len(sources), func(i int) (string, bool) {
 				src := sources[i]
 				return src.GuestPath, hasSource(src) || overridden(src.GuestPath)
 			}, partial)
-		if err != nil {
-			return nil, fmt.Errorf("machine files: %w", err)
-		}
 		next := make([]*fly.File, len(sources))
 		for i, src := range sources {
 			file := &fly.File{GuestPath: src.GuestPath}
 			old := previous[i]
+			// A new file with its own source needs no positional match.
+			// Never borrow a removed file's mode when siblings have moved.
+			if ambiguous && old == nil && !hasSource(src) && !overridden(src.GuestPath) {
+				return nil, fmt.Errorf("machine files: %s", ambiguousRename)
+			}
 			if old != nil {
 				file.Mode = old.Mode
 				if !hasSource(src) {
@@ -182,12 +187,12 @@ func decodeMachineConfig(config *fly.MachineConfig, buf []byte, root projectfile
 		return err
 	}
 	if len(source.Containers) > 0 {
-		previous, err := matchEntries(config.Containers, func(c *fly.ContainerConfig) string { return c.Name },
+		previous, ambiguous := matchEntries(config.Containers, func(c *fly.ContainerConfig) string { return c.Name },
 			len(source.Containers), func(i int) (string, bool) {
 				return source.Containers[i].Name, source.Containers[i].Image != ""
 			}, partial)
-		if err != nil {
-			return fmt.Errorf("containers: %w", err)
+		if ambiguous {
+			return fmt.Errorf("containers: %s", ambiguousRename)
 		}
 		containers := make([]*fly.ContainerConfig, len(source.Containers))
 		for i, c := range source.Containers {
