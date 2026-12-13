@@ -36,6 +36,7 @@ import (
 )
 
 type ImageOptions struct {
+	DepotProgress        *DepotProgress
 	AppName              string
 	WorkingDir           string
 	DockerfilePath       string

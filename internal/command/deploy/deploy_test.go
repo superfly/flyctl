@@ -307,11 +307,13 @@ func TestDeployWithConfig_DepotFallbackSelection(t *testing.T) {
 		name           string
 		depotFlag      string
 		firstDockerErr error
+		missingApp     bool
 		wantStrategies [][]string
 	}{
 		{name: "automatic Depot includes Docker fallback", depotFlag: "auto", firstDockerErr: errors.New("Could not find App"), wantStrategies: [][]string{{"depot.dev", "Dockerfile"}, {"Dockerfile"}}},
 		{name: "Docker transport retry preserves both errors", depotFlag: "auto", firstDockerErr: wireguardErr, wantStrategies: [][]string{{"depot.dev", "Dockerfile"}, {"Dockerfile"}}},
 		{name: "customer build failure mentioning missing app", depotFlag: "auto", firstDockerErr: runErr, wantStrategies: [][]string{{"depot.dev", "Dockerfile"}}},
+		{name: "explicit Depot retries missing app without repeating the hint", depotFlag: "true", missingApp: true, wantStrategies: [][]string{{"depot.dev"}, {"depot.dev"}}},
 		{name: "explicit Depot stays strict", depotFlag: "true", wantStrategies: [][]string{{"depot.dev"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -331,8 +333,8 @@ func TestDeployWithConfig_DepotFallbackSelection(t *testing.T) {
 				cmd := New()
 				require.NoError(t, cmd.ParseFlags([]string{"--depot=" + tc.depotFlag, "--builder-pool=false", "--remote-only", "--wg=true"}))
 
-				var buf bytes.Buffer
-				ctx := iostreams.NewContext(t.Context(), &iostreams.IOStreams{Out: &buf, ErrOut: &buf})
+				streams, _, stdout, stderr := iostreams.Test()
+				ctx := iostreams.NewContext(t.Context(), streams)
 				ctx = config.NewContext(ctx, &config.Config{Tokens: tokens.Parse("test-token")})
 				ctx = launchdarkly.NewContextWithClient(ctx, &launchdarkly.Client{})
 				ctx = flagctx.NewContext(ctx, cmd.Flags())
@@ -358,7 +360,10 @@ func TestDeployWithConfig_DepotFallbackSelection(t *testing.T) {
 					DeleteAppFunc: func(context.Context, string) error { t.Fatal("Docker fallback deleted the shared builder"); return nil },
 				})
 				checkOrg := authtest.Organization(t, 7)
-				depotAttempts := 0
+				depotAttempts, wantAttempts := 0, 2
+				if tc.missingApp {
+					wantAttempts = 4
+				}
 				var strategies [][]string
 				ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
 					CreateBuildFunc: func(ctx context.Context, in uiex.CreateBuildRequest) (*uiex.BuildResponse, error) {
@@ -368,7 +373,12 @@ func TestDeployWithConfig_DepotFallbackSelection(t *testing.T) {
 					},
 					EnsureDepotBuilderFunc: func(context.Context, uiex.EnsureDepotBuilderRequest) (*uiex.EnsureDepotBuilderResponse, error) {
 						depotAttempts++
-						require.LessOrEqual(t, depotAttempts, 2)
+						require.LessOrEqual(t, depotAttempts, wantAttempts)
+						if tc.missingApp && depotAttempts <= 2 {
+							time.Sleep(31 * time.Second)
+							return nil, errors.New("Could not find App")
+						}
+
 						return &uiex.EnsureDepotBuilderResponse{BuildId: new("test-build"), BuildToken: new("test-token")}, nil
 					},
 				})
@@ -388,7 +398,16 @@ func TestDeployWithConfig_DepotFallbackSelection(t *testing.T) {
 					require.ErrorIs(t, err, context.DeadlineExceeded)
 					assert.Zero(t, dockerAttempts)
 				}
-				assert.Equal(t, 2, depotAttempts)
+				assert.Contains(t, stderr.String(), "Waiting for a Depot worker...")
+				assert.Equal(t, 1, strings.Count(stderr.String(), "--depot=false"))
+				assert.Equal(t, 1, strings.Count(stderr.String(), "--image"))
+				assert.NotContains(t, stdout.String(), "Depot")
+				assert.Equal(t, wantAttempts, depotAttempts)
+				if tc.missingApp {
+					assert.Contains(t, stderr.String(), "Requesting a Depot build... (30s elapsed)")
+				} else {
+					assert.Contains(t, stderr.String(), "Waiting for a Depot worker... (30s elapsed)")
+				}
 				assert.Equal(t, tc.wantStrategies, strategies)
 			})
 		})
