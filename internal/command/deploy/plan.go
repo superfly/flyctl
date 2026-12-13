@@ -70,6 +70,7 @@ type machinePairing struct {
 	originalMachine *fly.Machine
 	oldMachine      *fly.Machine
 	newMachine      *fly.Machine
+	leaseOwner      mach.LeasableMachine
 }
 
 // appState returns the app's state from Flaps.
@@ -121,6 +122,7 @@ type updateMachineSettings struct {
 	skipHealthChecks bool
 	skipSmokeChecks  bool
 	outerMachines    map[string]*fly.Machine
+	verifyLeases     bool
 }
 
 type canaryOutcome int
@@ -291,6 +293,10 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 		}()
 
 		defer func() {
+			// Release waits for in-flight refreshes. Cancel a stuck refresh
+			// after one lease duration without canceling the DELETE requests.
+			timer := time.AfterFunc(md.leaseTimeout, func() { cancelCause(context.DeadlineExceeded) })
+			defer timer.Stop()
 			err := md.releaseLeases(ctx, leaseTuples, machineLogger)
 			if err != nil {
 				fmt.Fprintln(md.io.ErrOut, "Failed to release leases:", err)
@@ -298,8 +304,13 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 			}
 		}()
 
+		first := -1
+		if md.strategy == "rolling" && settings.outerMachines == nil && settings.pushForward {
+			first = firstRollingLease(leaseTuples)
+			settings.verifyLeases = first >= 0
+		}
 		for {
-			err := md.acquireLeases(ctx, leaseTuples, poolSize, machineLogger)
+			err := md.acquireLeases(ctx, leaseTuples, poolSize, machineLogger, first)
 			if err == nil {
 				break
 			}
@@ -321,6 +332,11 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 	}
 
 	if updateErr == nil {
+		if settings.verifyLeases {
+			if err := md.verifyRollingLeases(ctx, machineTuples, poolSize); err != nil {
+				return &unrecoverableError{err: err}
+			}
+		}
 		updateErr = md.updateMachineGroups(ctx, machPairByProcessGroup, machineLogger)
 	}
 
@@ -372,6 +388,7 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 				skipHealthChecks: settings.skipHealthChecks,
 				skipSmokeChecks:  settings.skipSmokeChecks,
 				outerMachines:    oldMachines,
+				verifyLeases:     settings.verifyLeases,
 			})
 			if err == nil {
 				break
@@ -545,7 +562,59 @@ func (md *machineDeployment) updateProcessGroup(ctx context.Context, machineTupl
 	return nil
 }
 
-func (md *machineDeployment) acquireLeases(ctx context.Context, machineTuples []machinePairing, poolSize int, machToLogger *MachineLogger) error {
+// The lease response can reflect a version read before the grant. Check
+// the version and nonce under the leases before any group starts writing.
+// A missing lease here is not evidence that the Machine was deleted.
+func (md *machineDeployment) verifyRollingLeases(ctx context.Context, pairs []machinePairing, poolSize int) error {
+	group, ctx := errgroup.WithContext(ctx)
+	group.SetLimit(poolSize)
+	for _, pair := range pairs {
+		m := pair.oldMachine
+		if m == nil || m.ID != pair.plannedID {
+			continue // Recovery is creating or has already accepted a replacement.
+		}
+		group.Go(func() error {
+			readCtx, cancel := context.WithTimeout(ctx, md.leaseTimeout)
+			defer cancel()
+			lease, err := md.flapsClient.FindLease(readCtx, md.app.Name, m.ID)
+			if err != nil {
+				return fmt.Errorf("checking lease for Machine %s: %w", m.ID, err)
+			}
+			if lease == nil || lease.Data == nil || m.LeaseNonce == "" || lease.Data.Nonce != m.LeaseNonce {
+				return fmt.Errorf("lost lease for Machine %s, rerun the deploy", m.ID)
+			}
+			if lease.Data.Version != m.Version || (m.Version != pair.newMachine.Version && !hasDeployUpdate(m.Config, pair.newMachine.Config)) {
+				return fmt.Errorf("Machine %s changed while acquiring leases, rerun the deploy", m.ID)
+			}
+
+			return nil
+		})
+	}
+
+	return group.Wait()
+}
+
+// Rolling deploys of the same set must agree on one lease before acquiring
+// the rest in parallel. Otherwise each can renew leases the other needs.
+func firstRollingLease(pairs []machinePairing) int {
+	if len(pairs) < 2 {
+		return -1
+	}
+	first := 0
+	for i, pair := range pairs {
+		m := pair.oldMachine
+		if m == nil || pair.newMachine == nil || pair.newMachine.ID != m.ID || m.ID == "" || m.Version == "" || m.HostStatus != fly.HostStatusOk || m.LeaseNonce != "" {
+			return -1
+		}
+		if m.ID < pairs[first].oldMachine.ID {
+			first = i
+		}
+	}
+
+	return first
+}
+
+func (md *machineDeployment) acquireLeases(ctx context.Context, machineTuples []machinePairing, poolSize int, machToLogger *MachineLogger, first int) error {
 	ctx, span := tracing.GetTracer().Start(ctx, "acquire_leases")
 	defer span.End()
 
@@ -559,9 +628,8 @@ func (md *machineDeployment) acquireLeases(ctx context.Context, machineTuples []
 	}
 	leaseGroup.SetLimit(poolSize)
 
-	for _, machineTuple := range machineTuples {
+	schedule := func(machineTuple *machinePairing) {
 		leaseGroup.Go(func() error {
-
 			var machine *fly.Machine
 			if machineTuple.oldMachine != nil {
 				machine = machineTuple.oldMachine
@@ -606,7 +674,11 @@ func (md *machineDeployment) acquireLeases(ctx context.Context, machineTuples []
 			}
 
 			machine.LeaseNonce = lease.Data.Nonce
+			if first >= 0 && (lease.Data.Version != machine.Version || machineTuple.newMachine.Version != machine.Version) {
+				return &unrecoverableError{err: fmt.Errorf("Machine %s changed while acquiring leases, rerun the deploy", machine.ID)}
+			}
 			lm := mach.NewLeasableMachine(md.flapsClient, md.io, md.app.Name, machine, false)
+			machineTuple.leaseOwner = lm
 			lm.StartBackgroundLeaseRefresh(ctx, md.leaseTimeout, md.leaseDelayBetween)
 			sl.LogStatus(statuslogger.StatusRunning, fmt.Sprintf("Acquired lease for %s", machine.ID))
 
@@ -614,6 +686,21 @@ func (md *machineDeployment) acquireLeases(ctx context.Context, machineTuples []
 		})
 	}
 
+	if first >= 0 {
+		schedule(&machineTuples[first])
+		if err := leaseGroup.Wait(); err != nil {
+			return err
+		}
+	}
+	// A missing target still needs the other results for recovery. A hard
+	// failure on the first lease must not leave us holding any other leases.
+	if otherErr == nil {
+		for i := range machineTuples {
+			if i != first {
+				schedule(&machineTuples[i])
+			}
+		}
+	}
 	if err := leaseGroup.Wait(); err != nil {
 		return err
 	}
@@ -665,7 +752,7 @@ func (md *machineDeployment) releaseLeases(ctx context.Context, machineTuples []
 			}
 			sl := machToLogger.getLoggerFromID(machine.ID)
 			sl.LogStatus(statuslogger.StatusRunning, fmt.Sprintf("Clearing lease for %s", machine.ID))
-			err := md.clearMachineLease(ctx, machine.ID, machine.LeaseNonce)
+			err := md.clearMachineLease(ctx, machine.ID, machine.LeaseNonce, machineTuple.leaseOwner)
 			if err != nil {
 				sl.LogStatus(statuslogger.StatusFailure, fmt.Sprintf("Failed to clear lease for %s: %v", machine.ID, err))
 
@@ -960,11 +1047,17 @@ func (md *machineDeployment) destroyMachine(ctx context.Context, machineID strin
 	return nil
 }
 
-func (md *machineDeployment) clearMachineLease(ctx context.Context, machID, leaseNonce string) error {
+func (md *machineDeployment) clearMachineLease(ctx context.Context, machID, leaseNonce string, owner mach.LeasableMachine) error {
 	// TODO: remove this when the flaps retry work is done
 	attempts := 0
 	for {
-		err := md.flapsClient.ReleaseLease(ctx, md.app.Name, machID, leaseNonce)
+		var err error
+		if attempts == 0 && owner != nil {
+			// Serialize release with the refresher. A late refresh can recreate a cleared lease.
+			err = owner.ReleaseLease(ctx)
+		} else {
+			err = md.flapsClient.ReleaseLease(ctx, md.app.Name, machID, leaseNonce)
+		}
 		if err == nil {
 			return nil
 		}
@@ -1089,6 +1182,10 @@ func (md *machineDeployment) acquireMachineLease(ctx context.Context, machID str
 		} else {
 			return nil, err
 		}
+	}
+
+	if lease == nil || lease.Data == nil || lease.Data.Nonce == "" {
+		return nil, &unrecoverableError{err: fmt.Errorf("missing lease nonce for Machine %s", machID)}
 	}
 
 	return lease, nil

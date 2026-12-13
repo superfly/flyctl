@@ -1012,10 +1012,134 @@ func TestAcquireLeasesDoesNotRecoverPastAnotherLeaseFailure(t *testing.T) {
 			logger := NewMachineLogger(map[string]statuslogger.StatusLine{}, status)
 			logger.initFromMachinePairs(pairs)
 
-			err := md.acquireLeases(ctx, pairs, len(pairs), logger)
-			require.ErrorContains(t, err, tt.contains)
-			var missingErr *missingLeaseTargetError
-			require.False(t, errors.As(err, &missingErr))
+			for _, first := range []int{-1, 0} {
+				err := md.acquireLeases(ctx, pairs, len(pairs), logger, first)
+				require.ErrorContains(t, err, tt.contains)
+				var missingErr *missingLeaseTargetError
+				require.False(t, errors.As(err, &missingErr))
+			}
+		})
+	}
+}
+
+func TestRollingLeaseOrder(t *testing.T) {
+	t.Parallel()
+	const a, b = "rolling-a", "rolling-b"
+	for _, tt := range []struct {
+		name    string
+		want    []string
+		wantErr string
+	}{
+		{"unchanged", []string{a, b}, ""},
+		{"stale plan", []string{a}, "changed"},
+		{"changed first", []string{a}, "changed"},
+		{"changed second", []string{a, b}, "changed"},
+		{"changed before grant", []string{a, b}, "changed"},
+		{"lost lease", []string{a, b}, "lost lease"},
+		{"lease lookup 404", []string{a, b}, "checking lease"},
+		{"stalled lookup", []string{a, b}, "deadline exceeded"},
+		{"changed after 404", []string{b, a}, "changed"},
+		{"unchanged after 404", []string{b, a}, ""},
+		{"empty grant", nil, "missing lease nonce"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := withQuietIOStreams(t.Context())
+			retryMissing := tt.name == "changed after 404" || tt.name == "unchanged after 404"
+			var old, plan AppState
+			for _, id := range []string{b, a} {
+				t.Cleanup(func() { healthChecksPassed.Delete(id) })
+				m := &fly.Machine{ID: id, State: "started", Region: "iad", HostStatus: fly.HostStatusOk, Version: "old", Config: &fly.MachineConfig{Image: "old"}}
+				desired := *m
+				desired.Config = &fly.MachineConfig{Image: "new"}
+				if tt.name == "stale plan" {
+					desired.Version = "earlier"
+				}
+				old.Machines = append(old.Machines, m)
+				plan.Machines = append(plan.Machines, &desired)
+			}
+			var mu sync.Mutex
+			var acquired, released, writes []string
+			missing := &flaps.FlapsError{ResponseStatusCode: http.StatusNotFound, OriginalError: errors.New("not found")}
+			client := &mock.FlapsClient{
+				AcquireLeaseFunc: func(_ context.Context, _ string, id string, _ *int) (*fly.MachineLease, error) {
+					if tt.name == "empty grant" {
+						return &fly.MachineLease{}, nil
+					}
+					if retryMissing && id == a && len(acquired) == 0 {
+						return nil, missing
+					}
+					acquired = append(acquired, id)
+					version := "old"
+					if tt.name == "changed first" && id == a || tt.name == "changed second" && id == b {
+						version = "new"
+					}
+
+					return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: id, Version: version}}, nil
+				},
+				FindLeaseFunc: func(ctx context.Context, _ string, id string) (*fly.MachineLease, error) {
+					data := &fly.MachineLeaseData{Nonce: id, Version: "old"}
+					switch tt.name {
+					case "stalled lookup":
+						if _, ok := ctx.Deadline(); !ok {
+							return nil, errors.New("unbounded lease check")
+						}
+						<-ctx.Done()
+
+						return nil, ctx.Err()
+					case "lost lease":
+						data.Nonce = "other"
+					case "lease lookup 404":
+						return nil, missing
+					case "changed before grant", "changed after 404":
+						if id == a {
+							data.Version = "new"
+						}
+					}
+
+					return &fly.MachineLease{Data: data}, nil
+				},
+				ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
+					require.True(t, retryMissing)
+
+					return old.Machines, nil
+				},
+				ReleaseLeaseFunc: func(_ context.Context, _ string, id, nonce string) error {
+					mu.Lock()
+					defer mu.Unlock()
+					assert.Equal(t, id, nonce)
+					released = append(released, id)
+
+					return nil
+				},
+				UpdateFunc: func(_ context.Context, _ string, input fly.LaunchMachineInput, nonce string) (*fly.Machine, error) {
+					assert.Equal(t, input.ID, nonce)
+					writes = append(writes, input.ID)
+
+					return &fly.Machine{ID: input.ID, State: "started", Version: "old", Config: input.Config}, nil
+				},
+				GetProcessesFunc: func(context.Context, string, string) (fly.MachinePsResponse, error) {
+					return fly.MachinePsResponse{}, nil
+				},
+			}
+			ctx = flapsutil.NewContextWithClient(ctx, client)
+			md := &machineDeployment{
+				strategy: "rolling", maxUnavailable: 1,
+				flapsClient: client, io: iostreams.FromContext(ctx),
+				app: &flaps.App{Name: "myapp"}, appConfig: &appconfig.Config{AppName: "myapp"},
+				leaseTimeout: time.Second, leaseDelayBetween: time.Hour,
+			}
+			err := md.updateMachinesWRecovery(ctx, &old, &old, &plan, nil, updateMachineSettings{
+				pushForward: true, skipHealthChecks: true, skipSmokeChecks: true,
+			})
+			if tt.wantErr == "" {
+				require.NoError(t, err)
+				require.Equal(t, []string{b, a}, writes)
+			} else {
+				require.ErrorContains(t, err, tt.wantErr)
+				require.Empty(t, writes)
+			}
+			require.Equal(t, tt.want, acquired)
+			require.ElementsMatch(t, acquired, released)
 		})
 	}
 }
