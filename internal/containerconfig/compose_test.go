@@ -310,6 +310,26 @@ volumes:
 	}
 }
 
+func TestComposeDotfileMount(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.Mkdir("api", 0o700))
+	require.NoError(t, os.WriteFile(".env", []byte("wrong"), 0o600))
+	require.NoError(t, os.WriteFile("api/.env", []byte("api"), 0o600))
+	require.NoError(t, os.WriteFile("api/nginx.conf", []byte("named"), 0o600))
+	require.NoError(t, os.WriteFile("api/compose.yaml", []byte(`services:
+  web:
+    image: example
+    volumes:
+      - .env:/app/.env:ro
+      - nginx.conf:/etc/nginx.conf
+`), 0o600))
+
+	var m fly.MachineConfig
+	require.NoError(t, ParseContainerConfig(&m, projectfile.Directory{}, "api/compose.yaml", "", "", nil))
+	require.Len(t, m.Containers, 1)
+	require.Equal(t, []*fly.File{{GuestPath: "/app/.env", RawValue: new("YXBp")}}, m.Containers[0].Files)
+}
+
 func TestComposeLargeSource(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "compose.yaml")
 	// Comments are parsed locally and never included in the Machine request.
@@ -328,9 +348,9 @@ func TestComposeSkipsUnreadableMounts(t *testing.T) {
 	require.NoError(t, os.WriteFile(filepath.Join(parent, "shared.conf"), []byte("outside"), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "large"), make([]byte, 1<<20+1), 0o600))
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "settings"), []byte("ok"), 0o600))
-	for _, name := range []string{"../shared.conf", "./large", "./link", "./dirlink"} {
+	for _, name := range []string{"../shared.conf", "./large", ".linked", "./link", "./dirlink"} {
 		t.Run(name, func(t *testing.T) {
-			if name == "./link" || name == "./dirlink" {
+			if name == ".linked" || name == "./link" || name == "./dirlink" {
 				target := "../shared.conf"
 				if name == "./dirlink" {
 					target = "."

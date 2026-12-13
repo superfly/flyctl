@@ -383,8 +383,8 @@ func composeToMachineConfig(mConfig *fly.MachineConfig, compose *ComposeFile, ro
 			if hostPath == "" {
 				continue
 			}
-			// A bare volume name is not a bind mount.
-			if !strings.ContainsAny(hostPath, `/\`) && hostPath != "." && hostPath != ".." {
+			// Compose treats a leading dot as a path even without a separator.
+			if !strings.HasPrefix(hostPath, ".") && !strings.ContainsAny(hostPath, `/\`) {
 				if _, declared := compose.Volumes[hostPath]; !declared {
 					terminal.Warnf("Skipping named volume %q. To include a local file, use ./%s.", hostPath, hostPath)
 				}
