@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"slices"
 	"strings"
 	"time"
@@ -156,10 +157,16 @@ func waitForUpdate(ctx context.Context, appName string, previous, target *fly.Ma
 		return nil, fmt.Errorf("cannot confirm update of machine %s: update response omitted version", target.ID)
 	}
 	client := flapsutil.ClientFromContext(ctx)
+	var lookupMiss error
 	for {
 		_, waitErr := waitForStartOrStop(ctx, appName, target, "settled", timeout, "", version)
-		current, err := VerifyUpdateApplied(ctx, client, appName, previous, target, waitErr)
+		current, retry, err := verifyUpdateApplied(ctx, client, appName, previous, target, waitErr, lookupMiss, firstUpdateReadTimeout)
 		if err != nil {
+			// Recheck the same pinned version once under the original deadline.
+			if retry && lookupMiss == nil && ctx.Err() == nil {
+				lookupMiss = err
+				continue
+			}
 			return nil, fmt.Errorf("error while waiting for machine to update: %w", err)
 		}
 		switch current.State {
@@ -177,29 +184,43 @@ func waitForUpdate(ctx context.Context, appName string, previous, target *fly.Ma
 	}
 }
 
+const firstUpdateReadTimeout = 30 * time.Second
+
+func liveUpdateMachine(current, target *fly.Machine) bool {
+	return current.ID == target.ID && current.HostStatus == fly.HostStatusOk && current.IsActive() && current.State != fly.MachineStateArchived
+}
+
+func isMachineLookupMiss(err error) bool {
+	var apiErr *flaps.FlapsError
+	return errors.As(err, &apiErr) && apiErr.ResponseStatusCode == http.StatusNotFound && apiErr.Error() == "machine not found"
+}
+
 // VerifyUpdateApplied checks the current version after a successful wait or
 // when the pinned version disappeared or entered a terminal state. The caller
 // supplies the same deadline used for the state wait.
 func VerifyUpdateApplied(ctx context.Context, client flapsutil.FlapsClient, appName string, previous, target *fly.Machine, waitErr error) (*fly.Machine, error) {
-	return verifyUpdateApplied(ctx, client, appName, previous, target, waitErr, 30*time.Second)
+	current, _, err := verifyUpdateApplied(ctx, client, appName, previous, target, waitErr, nil, firstUpdateReadTimeout)
+	return current, err
 }
 
-func verifyUpdateApplied(ctx context.Context, client flapsutil.FlapsClient, appName string, previous, target *fly.Machine, waitErr error, firstReadTimeout time.Duration) (*fly.Machine, error) {
+// The boolean marks a Machine lookup miss on the settled wait or confirmation
+// read. A failed-version probe is terminal even if it returns the same 404.
+func verifyUpdateApplied(ctx context.Context, client flapsutil.FlapsClient, appName string, previous, target *fly.Machine, waitErr, lookupMiss error, firstReadTimeout time.Duration) (*fly.Machine, bool, error) {
 	version := updateVersion(target)
 	if waitErr != nil && !isTerminalVersionWaitError(waitErr) {
-		return nil, waitErr
+		return nil, false, waitErr
 	}
 
 	for {
 		if err := ctx.Err(); err != nil {
 			if errors.Is(err, context.DeadlineExceeded) && waitErr == nil {
-				return nil, fmt.Errorf("could not confirm promotion of machine %s to version %s: %w", target.ID, version, err)
+				return nil, false, fmt.Errorf("could not confirm promotion of machine %s to version %s: %w", target.ID, version, err)
 			}
 			if waitErr != nil {
-				return nil, waitErr
+				return nil, false, waitErr
 			}
 
-			return nil, err
+			return nil, false, err
 		}
 		readCtx, cancelRead := context.WithTimeout(ctx, firstReadTimeout)
 		current, err := client.Get(readCtx, appName, target.ID)
@@ -210,40 +231,46 @@ func verifyUpdateApplied(ctx context.Context, client flapsutil.FlapsClient, appN
 		}
 		if err != nil {
 			if flapsutil.IsAuthorizationError(err) {
-				return nil, err
+				return nil, false, err
 			}
 			if waitErr != nil {
-				return nil, waitErr
+				return nil, false, waitErr
 			}
 			if ctx.Err() != nil {
 				continue
 			}
 
-			return nil, fmt.Errorf("failed to get machine %s after update: %w", target.ID, err)
+			return nil, isMachineLookupMiss(err), fmt.Errorf("failed to get machine %s after update: %w", target.ID, err)
 		}
+		if lookupMiss != nil && !liveUpdateMachine(current, target) {
+			return nil, false, lookupMiss
+		}
+		// A missed wait is recoverable only if its diagnostic read still
+		// shows this Machine on the accepted or previous version.
+		retry := isMachineLookupMiss(waitErr) && liveUpdateMachine(current, target)
 		currentVersion := updateVersion(current)
 		switch currentVersion {
 		case version:
 			if current.State == "failed" {
-				return nil, fmt.Errorf("machine %s update failed: machine entered %q state", target.ID, current.State)
+				return nil, false, fmt.Errorf("machine %s update failed: machine entered %q state", target.ID, current.State)
 			}
 			if waitErr != nil {
-				return nil, waitErr
+				return nil, retry, waitErr
 			}
 
-			return current, nil
+			return current, false, nil
 		case updateVersion(previous):
 			// A candidate can reach stopped before flyd promotes it. Probe the
 			// candidate's failed state because a settled wait also accepts failed.
 			if waitErr != nil {
 				if !strings.Contains(waitErr.Error(), "machine reached terminal state failed") {
-					return nil, waitErr
+					return nil, retry, waitErr
 				}
 			} else {
 				probeErr := client.Wait(ctx, appName, target.ID,
 					flaps.WithWaitVersion(version), flaps.WithWaitStates("failed"), flaps.WithWaitTimeout(time.Second))
 				if isTerminalVersionWaitError(probeErr) || flapsutil.IsAuthorizationError(probeErr) {
-					return nil, probeErr
+					return nil, false, probeErr
 				}
 				if probeErr != nil {
 					select {
@@ -254,9 +281,9 @@ func verifyUpdateApplied(ctx context.Context, client flapsutil.FlapsClient, appN
 				}
 			}
 
-			return nil, fmt.Errorf("machine %s update failed: machine remains on previous version %s (state: %s)", target.ID, currentVersion, current.State)
+			return nil, false, fmt.Errorf("machine %s update failed: machine remains on previous version %s (state: %s)", target.ID, currentVersion, current.State)
 		default:
-			return nil, fmt.Errorf("machine %s update was superseded: expected version %s, found %s (state: %s)", target.ID, version, currentVersion, current.State)
+			return nil, false, fmt.Errorf("machine %s update was superseded: expected version %s, found %s (state: %s)", target.ID, version, currentVersion, current.State)
 		}
 	}
 }

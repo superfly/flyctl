@@ -299,7 +299,7 @@ func (m *mockFlapsClient) Get(ctx context.Context, appName, machineID string) (*
 	// unhealthyGet. Health-check loops exit on all-passing; setting Critical
 	// keeps them polling until the strategy's timeout fires.
 	return &fly.Machine{
-		ID: machineID,
+		ID: machineID, State: fly.MachineStateStarted,
 		Checks: []*fly.MachineCheckStatus{
 			{Name: "check1", Status: status},
 		},

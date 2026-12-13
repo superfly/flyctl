@@ -8,7 +8,24 @@ import (
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/flyctl/iostreams"
 )
+
+func TestRenderListTableCreatedAt(t *testing.T) {
+	ios, _, out, _ := iostreams.Test()
+	ctx := iostreams.NewContext(t.Context(), ios)
+
+	createdAt := time.Date(2025, 11, 14, 17, 9, 0, 0, time.UTC)
+	renderListTable(ctx, "app", []fly.IPAddress{
+		{Type: "shared_v4", Address: "192.0.2.1"},
+		{Type: "v6", Address: "2001:db8::1", CreatedAt: createdAt},
+		{Type: "shared_v4", Address: "192.0.2.2", CreatedAt: createdAt},
+	})
+
+	assert.Regexp(t, `192\.0\.2\.1.*N/A`, out.String())
+	assert.Regexp(t, `2001:db8::1.*Nov 14 2025 17:09`, out.String())
+	assert.Regexp(t, `192\.0\.2\.2.*Nov 14 2025 17:09`, out.String())
+}
 
 func TestIPAssignmentsToIPAddresses(t *testing.T) {
 	now := time.Now()

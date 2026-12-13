@@ -128,6 +128,17 @@ func TestDeployMissingApp(t *testing.T) {
 	}
 }
 
+type flycastDeployClient struct {
+	*inmem.FlapsClient
+	reads int
+}
+
+func (c *flycastDeployClient) GetIPAssignments(context.Context, string) (*flaps.ListIPAssignmentsResponse, error) {
+	c.reads++
+
+	return &flaps.ListIPAssignmentsResponse{IPs: []flaps.IPAssignment{{IP: "fdaa:0:1::2"}}}, nil
+}
+
 // Ensure deploy succeeds and configuration and finalization own their operation spans.
 func TestCommand_Execute(t *testing.T) {
 	recorder := tracetest.NewSpanRecorder()
@@ -147,7 +158,7 @@ func TestCommand_Execute(t *testing.T) {
 	cmd := New()
 	cmd.SetOut(&stdout)
 	cmd.SetErr(&stderr)
-	cmd.SetArgs([]string{"--image", "test-registry.fly.io/my-image:deployment-00000000000000000000000000", "--smoke-checks=false"})
+	cmd.SetArgs([]string{"--image", "test-registry.fly.io/my-image:deployment-00000000000000000000000000", "--smoke-checks=false", "--no-public-ips"})
 
 	ctx := context.Background()
 	ctx = iostreams.NewContext(ctx, &iostreams.IOStreams{Out: &stdout, ErrOut: &stderr})
@@ -175,7 +186,8 @@ func TestCommand_Execute(t *testing.T) {
 	}
 
 	ctx = flyutil.NewContextWithClient(ctx, server.Client())
-	ctx = flapsutil.NewContextWithClient(ctx, server.FlapsClient("test-basic"))
+	client := &flycastDeployClient{FlapsClient: server.FlapsClient("test-basic")}
+	ctx = flapsutil.NewContextWithClient(ctx, client)
 	ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{})
 
 	provider, err := tracing.InitTraceProvider(ctx, "test-basic")
@@ -186,6 +198,9 @@ func TestCommand_Execute(t *testing.T) {
 	if err := cmd.ExecuteContext(ctx); err != nil {
 		t.Fatal(err)
 	}
+	assert.Equal(t, 1, client.reads)
+	assert.Contains(t, stdout.String(), "Flycast hostname: test-basic.flycast")
+	assert.NotContains(t, stdout.String(), "does not have a public or private IP address")
 	const warning = " may be a potentially sensitive environment variable"
 	assert.Contains(t, stderr.String(), "SECRET_KEY"+warning)
 	output := stdout.String() + stderr.String()
@@ -203,6 +218,35 @@ func TestCommand_Execute(t *testing.T) {
 	require.Len(t, spans["finalize_deployment"], 1)
 	require.Len(t, spans["update_release_in_backend"], 2)
 	assert.Equal(t, spans["finalize_deployment"][0].SpanContext().SpanID(), spans["update_release_in_backend"][1].Parent().SpanID())
+}
+
+func TestPrintDeploySuccess(t *testing.T) {
+	public := flaps.IPAssignment{IP: "192.0.2.1", Shared: true}
+	private := flaps.IPAssignment{IP: "fdaa:0:1::2"}
+	egress := flaps.IPAssignment{IP: "2001:db8::1", Egress: true}
+	const visit = "Visit your newly deployed app at https://demo.fly.dev/"
+	const flycast = "Flycast hostname: demo.flycast"
+	const noIngress = "Your app is deployed with no public or Flycast IP address."
+
+	for _, tc := range []struct {
+		name        string
+		assignments *flaps.ListIPAssignmentsResponse
+		want        string
+	}{
+		{"public", &flaps.ListIPAssignmentsResponse{IPs: []flaps.IPAssignment{public}}, visit},
+		{"private", &flaps.ListIPAssignmentsResponse{IPs: []flaps.IPAssignment{private, egress}}, flycast},
+		{"both", &flaps.ListIPAssignmentsResponse{IPs: []flaps.IPAssignment{private, public}}, visit + " " + flycast},
+		{"none", &flaps.ListIPAssignmentsResponse{}, noIngress},
+		{"egress only", &flaps.ListIPAssignmentsResponse{IPs: []flaps.IPAssignment{egress}}, noIngress},
+		{"unknown", nil, "Your app is deployed."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ios, _, out, _ := iostreams.Test()
+			cfg := &appconfig.Config{AppName: "demo", HTTPService: &appconfig.HTTPService{InternalPort: 8080}}
+			printDeploySuccess(iostreams.NewContext(t.Context(), ios), cfg, tc.assignments)
+			assert.Equal(t, tc.want, strings.Join(strings.Fields(out.String()), " "))
+		})
+	}
 }
 
 func TestTriggeredDeployImageFallback(t *testing.T) {

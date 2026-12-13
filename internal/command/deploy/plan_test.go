@@ -162,12 +162,19 @@ func TestUpdateMachineConfig(t *testing.T) {
 		},
 		LaunchFunc: func(ctx context.Context, appName string, builder fly.LaunchMachineInput) (out *fly.Machine, err error) {
 			return &fly.Machine{
-				ID:         builder.ID,
+				ID:         "replacement",
+				State:      fly.MachineStateStopped,
+				LeaseNonce: "replacement-lease",
 				HostStatus: fly.HostStatusOk,
 				Config:     builder.Config,
 			}, nil
 		},
 
+		WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error { return nil },
+		StartFunc: func(context.Context, string, string, string) (*fly.MachineStartResponse, error) {
+			return &fly.MachineStartResponse{}, nil
+		},
+		UncordonFunc: func(context.Context, string, string, string) error { return nil },
 		ReleaseLeaseFunc: func(ctx context.Context, appName, machineID, nonce string) error {
 			return nil
 		},
@@ -180,7 +187,7 @@ func TestUpdateMachineConfig(t *testing.T) {
 	machine, err = md.updateMachineConfig(ctx, oldMachine, newMachineConfig, sl, true, false)
 	assert.NoError(t, err)
 	assert.Equal(t, machine.Config, newMachineConfig)
-	assert.NotEqual(t, machine.ID, "machine2")
+	assert.Equal(t, "replacement", machine.ID)
 	assert.True(t, destroyedMachine)
 
 	// just a regular machine update
@@ -300,9 +307,12 @@ func TestUpdateMachines(t *testing.T) {
 			return &fly.Machine{
 				ID:         builder.ID,
 				Config:     builder.Config,
-				State:      "started",
+				State:      "stopped",
 				HostStatus: fly.HostStatusOk,
 			}, nil
+		},
+		UncordonFunc: func(context.Context, string, string, string) error {
+			return nil
 		},
 		DestroyFunc: func(ctx context.Context, appName string, input fly.RemoveMachineInput, nonce string) (err error) {
 			return nil

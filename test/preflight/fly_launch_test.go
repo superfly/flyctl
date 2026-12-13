@@ -191,12 +191,13 @@ func TestFlyLaunchWithSize(t *testing.T) {
 
 	appName := f.CreateRandomAppName()
 	f.Fly(
-		"launch --ha=false --now -o %s --name %s --region %s --ha=false --image nginx --vm-size shared-cpu-4x",
+		"launch --now -o %s --name %s --region %s --ha=false --image nginx --vm-size shared-cpu-2x",
 		f.OrgSlug(), appName, f.PrimaryRegion(),
 	)
 
 	ml := f.WaitForMachineCount(appName, 1)
-	require.Equal(f, "shared-cpu-4x", ml[0].Config.Guest.ToSize())
+	require.Equal(f, "shared-cpu-2x", ml[0].Config.Guest.ToSize())
+	require.Equal(f, 512, ml[0].Config.Guest.MemoryMB)
 }
 
 // test default HA setup
@@ -227,7 +228,7 @@ func TestFlyLaunchHA(t *testing.T) {
 	processes = ["app"]
 `)
 
-	f.Fly("launch --now --copy-config -o %s --name %s --region %s", f.OrgSlug(), appName, f.PrimaryRegion())
+	f.Fly("launch --vm-size shared-cpu-1x --now --copy-config -o %s --name %s --region %s", f.OrgSlug(), appName, f.PrimaryRegion())
 
 	ml := f.WaitForMachineCount(appName, 4)
 
@@ -274,7 +275,7 @@ func TestFlyLaunchSingleMount(t *testing.T) {
 	processes = ["app", "task"]
 `)
 
-	f.Fly("launch --now --copy-config -o %s --name %s --region %s", f.OrgSlug(), appName, f.PrimaryRegion())
+	f.Fly("launch --vm-size shared-cpu-1x --now --copy-config -o %s --name %s --region %s", f.OrgSlug(), appName, f.PrimaryRegion())
 	f.WaitForMachineCount(appName, 2)
 
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
@@ -293,7 +294,7 @@ func TestFlyLaunchWithBuildSecrets(t *testing.T) {
 RUN --mount=type=secret,id=secret1 cat /run/secrets/secret1 > /tmp/secrets.txt
 `)
 
-	f.Fly("launch --org %s --name %s --region %s --internal-port 80 --ha=false --now --build-secret secret1=SECRET1 --remote-only --auto-stop off", f.OrgSlug(), appName, f.PrimaryRegion())
+	f.Fly("launch --vm-size shared-cpu-1x --org %s --name %s --region %s --internal-port 80 --ha=false --now --build-secret secret1=SECRET1 --remote-only --auto-stop off", f.OrgSlug(), appName, f.PrimaryRegion())
 
 	// The SSH server on a fresh machine may not be up yet, so a failed attempt
 	// must be retried rather than failing the test. The agent keeps the

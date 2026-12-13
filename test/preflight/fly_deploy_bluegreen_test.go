@@ -96,7 +96,7 @@ func TestFlyDeploy_BlueGreen_LaunchIdempotencyMetadata(t *testing.T) {
 	f := testlib.NewTestEnvFromEnv(t)
 	appName := f.CreateRandomAppName()
 
-	f.Fly("launch --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false",
+	f.Fly("launch --vm-size shared-cpu-1x --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false",
 		f.OrgSlug(), appName, f.PrimaryRegion())
 
 	// Bluegreen requires at least one configured healthcheck; without it the

@@ -191,7 +191,19 @@ func captureError(ctx context.Context, err error, app *flaps.App) {
 		return
 	}
 
-	sentry.CaptureExceptionWithFlapsAppInfo(ctx, err, "ssh-console", app)
+	// Don't downgrade a joined failure just because one part was rejected.
+	var opts []sentry.CaptureOption
+	for e := err; e != nil; e = errors.Unwrap(e) {
+		if e == ssh.ErrExecRejected {
+			// The server refused exec but didn't say why. Keep the event.
+			opts = append(opts, sentry.AsWarning, sentry.WithFingerprint("ssh-console", "exec-rejected"))
+		}
+		if _, ok := e.(*gossh.ExitMissingError); ok {
+			opts = append(opts, sentry.WithFingerprint("ssh-console", "missing-exit-status"))
+		}
+	}
+
+	sentry.CaptureExceptionWithFlapsAppInfo(ctx, err, "ssh-console", app, opts...)
 }
 
 func runConsole(ctx context.Context) error {

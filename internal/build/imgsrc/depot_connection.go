@@ -86,6 +86,18 @@ func isDepotTLSHandshakeEOF(err error) bool {
 	return strings.Contains(status.Convert(err).Message(), "transport: authentication handshake failed: EOF")
 }
 
+// The provisioning deadline wraps the last completed ListWorkers error.
+// A reset during the TLS handshake happens before the worker can accept a build.
+func isDepotTLSResetTimeout(err error) bool {
+	if !errors.Is(err, context.DeadlineExceeded) || status.Code(err) != codes.Unavailable {
+		return false
+	}
+	message := status.Convert(err).Message()
+	return strings.Contains(message, "transport: authentication handshake failed: read tcp ") &&
+		(strings.HasSuffix(message, `: read: connection reset by peer"`) ||
+			strings.HasSuffix(message, `: wsarecv: An existing connection was forcibly closed by the remote host."`))
+}
+
 func isDepotUnknownAuthorityHandshake(err error) bool {
 	if err == nil {
 		return false
