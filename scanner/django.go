@@ -3,9 +3,11 @@ package scanner
 import (
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -55,12 +57,6 @@ func configureDjango(sourceDir string, config *ScannerConfig) (*SourceInfo, erro
 				Generate: func() (string, error) {
 					return helpers.RandString(64)
 				},
-			},
-		},
-		Statics: []Static{
-			{
-				GuestPath: "/code/static",
-				UrlPrefix: "/static/",
 			},
 		},
 		SkipDeploy:     false,
@@ -267,10 +263,21 @@ Instead, you can have a 'settings/' folder with the settings files according to 
 In this case, you can specify which settings file to use when running the Django application by setting the 'DJANGO_SETTINGS_MODULE' environment variable to the corresponding settings file.
 `, strings.Join(settingsFiles, ", "))
 		}
-		// check if STATIC_ROOT setting is set in ANY of the settings.py files
 		for _, settingsPath := range settingsFiles {
-			// in production, you must define a STATIC_ROOT directory where collectstatic will copy them.
-			if checksPass(sourceDir, dirContains(settingsPath, "STATIC_ROOT")) {
+			data, err := os.ReadFile(filepath.Join(sourceDir, settingsPath))
+			if err != nil {
+				continue
+			}
+
+			// A dynamic STATIC_ROOT still needs collectstatic, even when we
+			// can't tell fly.toml where to serve the result from.
+			settings := djangoComments.ReplaceAllString(string(data), "")
+			if djangoRootSetting.MatchString(settings) {
+				if settingsFilesLen == 1 && !config.HasStatics {
+					if guestPath := djangoStaticPath(settingsPath, settings); guestPath != "" {
+						s.Statics = []Static{{GuestPath: guestPath, UrlPrefix: "/static/"}}
+					}
+				}
 				vars["collectStatic"] = true
 				s.DeployDocs = s.DeployDocs + fmt.Sprintf(`
 'STATIC_ROOT' setting was detected in '%s'!
@@ -381,4 +388,37 @@ For detailed documentation, see https://fly.dev/docs/django/
 	s.Runtime = plan.RuntimeStruct{Language: "python", Version: pythonVersion}
 
 	return s, nil
+}
+
+var (
+	djangoComments     = regexp.MustCompile(`(?s)""".*?"""|'''.*?'''|#[^\n]*`)
+	djangoRootSetting  = regexp.MustCompile(`\bSTATIC_ROOT\b`)
+	djangoPathSettings = regexp.MustCompile(`(?m)(?:^|[:;])[ \t]*(?:BASE_DIR|STATIC_ROOT)\b.*$`)
+	djangoBaseDir      = regexp.MustCompile(`^BASE_DIR\s*=\s*Path\(__file__\)\.resolve\(\)\.parent\.parent\s*$`)
+	djangoRootDir      = regexp.MustCompile(`^STATIC_ROOT\s*=\s*BASE_DIR\s*/\s*["']([\w./-]+)["']\s*$`)
+	djangoJoinedRoot   = regexp.MustCompile(`^STATIC_ROOT\s*=\s*os\.path\.join\(BASE_DIR,\s*["']([\w./-]+)["']\)\s*$`)
+)
+
+// Only infer a directory for the standard Django BASE_DIR and a literal
+// subdirectory. Never import settings.py or evaluate project code.
+func djangoStaticPath(settingsPath, settings string) string {
+	assignments := djangoPathSettings.FindAllString(settings, 3)
+	if len(assignments) != 2 || !djangoBaseDir.MatchString(assignments[0]) {
+		return ""
+	}
+	match := djangoRootDir.FindStringSubmatch(assignments[1])
+	if match == nil {
+		match = djangoJoinedRoot.FindStringSubmatch(assignments[1])
+	}
+	if match == nil || filepath.Dir(settingsPath) == "." {
+		return ""
+	}
+	dir := strings.TrimSuffix(match[1], "/")
+	if dir == "." || !fs.ValidPath(dir) {
+		return ""
+	}
+
+	// COPY . /code preserves the directory containing the project package.
+	project := filepath.Dir(filepath.Dir(settingsPath))
+	return path.Join("/code", filepath.ToSlash(project), dir)
 }
