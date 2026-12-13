@@ -282,6 +282,18 @@ func (s *sshSession) handle(ctx context.Context, done context.CancelFunc, req *s
 	}
 }
 
+// The scripts an SSH session runs in the sprite with /bin/sh, given the
+// command as $1. sshCommandScript runs the command through the user's login
+// shell. sshShellScript, for a session with no command, runs the console
+// wrapper ($1) the same way where the sprite has one, and the user's login
+// shell where it doesn't: Sprites 2 sprites have no wrapper, and their exec
+// stands in for it only when it is the whole command, not when a shell runs
+// it.
+const (
+	sshCommandScript = `cd && exec "${SHELL:-/bin/bash}" -lc "$1"`
+	sshShellScript   = `cd && if [ -x "$1" ]; then exec "${SHELL:-/bin/bash}" -lc "$1"; fi; exec "${SHELL:-/bin/bash}" -l`
+)
+
 // start runs command, or a login shell when it is empty, as the sprite user
 // from their home directory, the way an SSH server would.
 func (s *sshSession) start(ctx context.Context, done context.CancelFunc, command string) error {
@@ -293,8 +305,9 @@ func (s *sshSession) start(ctx context.Context, done context.CancelFunc, command
 	}
 	s.started = true
 
+	script := sshCommandScript
 	if command == "" {
-		command = consoleCommand
+		script, command = sshShellScript, consoleCommand
 	}
 
 	args := []string{"--user=sprite", "--non-interactive", "--set-home"}
@@ -302,7 +315,7 @@ func (s *sshSession) start(ctx context.Context, done context.CancelFunc, command
 		args = append(args, "--preserve-env="+names)
 	}
 
-	args = append(args, "--", "/bin/sh", "-c", `cd && exec "${SHELL:-/bin/bash}" -lc "$1"`, "sh", command)
+	args = append(args, "--", "/bin/sh", "-c", script, "sh", command)
 
 	cmd := s.sprite.CommandContext(ctx, "/usr/bin/sudo", args...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = s.channel, s.channel, s.channel.Stderr()

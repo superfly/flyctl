@@ -805,6 +805,7 @@ func TestProxySSHExec(t *testing.T) {
 	assert.Contains(t, cmd, "--user=sprite")
 	assert.Contains(t, cmd, "--preserve-env=LANG")
 	assert.Equal(t, "echo hi", cmd[len(cmd)-1])
+	assert.Equal(t, sshCommandScript, cmd[len(cmd)-3])
 	assert.Equal(t, []string{"LANG=C"}, query["env"])
 	assert.Empty(t, query.Get("tty"))
 }
@@ -848,10 +849,12 @@ func TestProxySSHShellWithTerminal(t *testing.T) {
 	require.NoError(t, session.Wait())
 	assert.Equal(t, "prompt$ ", stdout.String())
 
-	// With no command, the session is the console wrapper on a terminal.
+	// With no command, the session is the console wrapper, or a login shell
+	// where there is none, on a terminal.
 	query := api.lastExecQuery()
 	assert.Equal(t, "true", query.Get("tty"))
 	assert.Equal(t, consoleCommand, query["cmd"][len(query["cmd"])-1])
+	assert.Equal(t, sshShellScript, query["cmd"][len(query["cmd"])-3])
 	assert.Contains(t, query["env"], "TERM=xterm-256color")
 }
 
