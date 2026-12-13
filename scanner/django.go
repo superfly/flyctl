@@ -246,6 +246,7 @@ Instead, you can have a 'settings/' folder with the settings files according to 
 In this case, you can specify which settings file to use when running the Django application by setting the 'DJANGO_SETTINGS_MODULE' environment variable to the corresponding settings file.
 `, strings.Join(settingsFiles, ", "))
 		}
+		warnedAllowedHosts := false
 		for _, settingsPath := range settingsFiles {
 			data, err := os.ReadFile(filepath.Join(sourceDir, settingsPath))
 			if err != nil {
@@ -255,6 +256,21 @@ In this case, you can specify which settings file to use when running the Django
 			// A dynamic STATIC_ROOT still needs collectstatic, even when we
 			// can't tell fly.toml where to serve the result from.
 			settings := djangoComments.ReplaceAllString(string(data), "")
+
+			// startproject leaves ALLOWED_HOSTS empty, and Django then answers
+			// every request to the app's hostname with a 400.
+			if !warnedAllowedHosts && djangoEmptyAllowedHosts.MatchString(settings) {
+				warnedAllowedHosts = true
+				s.DeployDocs = s.DeployDocs + fmt.Sprintf(`
+'ALLOWED_HOSTS' is empty in '%s', so Django will answer requests to your app with "Bad Request (400)".
+Add your app's hostname to it and run 'fly deploy', for example:
+
+    ALLOWED_HOSTS = [f"{os.environ.get('FLY_APP_NAME')}.fly.dev"]
+
+(with 'import os' at the top of the file)
+`, settingsPath)
+			}
+
 			if djangoRootSetting.MatchString(settings) {
 				if settingsFilesLen == 1 && !config.HasStatics {
 					if guestPath := djangoStaticPath(settingsPath, settings); guestPath != "" {
@@ -378,6 +394,9 @@ For detailed documentation, see https://fly.dev/docs/django/
 
 // Match relative to the build context, which can differ from the current
 // directory when launching with --path.
+// djangoEmptyAllowedHosts matches the ALLOWED_HOSTS that startproject writes.
+var djangoEmptyAllowedHosts = regexp.MustCompile(`(?m)^ALLOWED_HOSTS\s*=\s*\[\s*\]`)
+
 func djangoSettingsFiles(sourceDir, pattern string) ([]string, error) {
 	glob, err := zglob.New(pattern)
 	if err != nil {

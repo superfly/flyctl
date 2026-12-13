@@ -171,6 +171,36 @@ func TestScanRustNeedsAPackage(t *testing.T) {
 	})
 }
 
+// A project straight from startproject deploys but answers 400 to every
+// request until the app's hostname is in ALLOWED_HOSTS.
+func TestScanDjangoWarnsAboutEmptyAllowedHosts(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		settings string
+		want     bool
+	}{
+		{name: "startproject default", settings: "DEBUG = True\n\nALLOWED_HOSTS = []\n", want: true},
+		{name: "hosts set", settings: "ALLOWED_HOSTS = [\"example.fly.dev\"]\n", want: false},
+		{name: "hosts from the environment", settings: "ALLOWED_HOSTS = env.list(\"ALLOWED_HOSTS\")\n", want: false},
+		{name: "commented out", settings: "# ALLOWED_HOSTS = []\nALLOWED_HOSTS = [\"*\"]\n", want: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			si := scanFiles(t, map[string]string{
+				"requirements.txt":   "Django==5.0\n",
+				"mysite/settings.py": tc.settings,
+			})
+			require.NotNil(t, si)
+
+			if tc.want {
+				assert.Contains(t, si.DeployDocs, "'ALLOWED_HOSTS' is empty in '"+filepath.Join("mysite", "settings.py")+"'")
+			} else {
+				assert.NotContains(t, si.DeployDocs, "ALLOWED_HOSTS")
+			}
+			assert.False(t, si.SkipDeploy)
+		})
+	}
+}
+
 func TestScanDjango(t *testing.T) {
 	t.Run("plain", func(t *testing.T) {
 		si := scanFiles(t, map[string]string{"requirements.txt": "Django==5.0\n"})
