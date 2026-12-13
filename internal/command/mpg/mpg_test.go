@@ -550,6 +550,46 @@ func TestDestroyCommand_Logic(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestStatusJSONAttachedApps(t *testing.T) {
+	public := []flaps.ManagedPostgresAttachedApp{{Name: "web"}, {Name: "worker"}}
+	legacy := []mpg.AttachedApp{{Name: "api", Id: 42}}
+
+	for _, tt := range []struct {
+		name         string
+		public       []flaps.ManagedPostgresAttachedApp
+		legacy, want []mpg.AttachedApp
+	}{
+		{"uses resolved apps", public, nil, []mpg.AttachedApp{{Name: "web"}, {Name: "worker"}}},
+		{"known empty", []flaps.ManagedPostgresAttachedApp{}, nil, []mpg.AttachedApp{}},
+		{"unknown", nil, nil, nil},
+		{"keeps explicit empty", public, []mpg.AttachedApp{}, []mpg.AttachedApp{}},
+		{"keeps detailed apps", public, legacy, legacy},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := setupTestContext()
+			require.NoError(t, flagctx.FromContext(ctx).Parse([]string{"mpg-123"}))
+			ctx = config.NewContext(ctx, &config.Config{JSONOutput: true})
+			io, _, stdout, _ := iostreams.Test()
+			ctx = iostreams.NewContext(ctx, io)
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+				GetManagedPostgresClusterFunc: func(_ context.Context, id string) (flaps.ManagedPostgresCluster, error) {
+					return flaps.ManagedPostgresCluster{ID: id, AttachedApps: tt.public}, nil
+				},
+			})
+			ctx = mpgv2.NewContextWithClient(ctx, &mock.MpgV2Client{
+				GetClusterByIdFunc: func(_ context.Context, id string) (mpgv2.GetClusterResponse, error) {
+					return mpgv2.GetClusterResponse{Data: mpgv2.ManagedCluster{Id: id, AttachedApps: tt.legacy}}, nil
+				},
+			})
+
+			require.NoError(t, runStatus(ctx))
+			var got mpgv2.GetClusterResponse
+			require.NoError(t, json.Unmarshal(stdout.Bytes(), &got))
+			require.Equal(t, tt.want, got.Data.AttachedApps)
+		})
+	}
+}
+
 // Test the status command logic (extracted from runStatus)
 func TestStatusCommand_Logic(t *testing.T) {
 	ctx := setupTestContext()
