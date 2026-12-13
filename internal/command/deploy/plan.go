@@ -573,6 +573,12 @@ func (md *machineDeployment) verifyRollingLeases(ctx context.Context, pairs []ma
 		if m == nil || m.ID != pair.plannedID {
 			continue // Recovery is creating or has already accepted a replacement.
 		}
+		// A Machine that became unreachable during recovery can still
+		// hold a lease from the outer attempt.
+		original := pair.originalMachine
+		if m.HostStatus == fly.HostStatusUnreachable && original != nil && original.HostStatus == fly.HostStatusUnreachable {
+			continue
+		}
 		group.Go(func() error {
 			readCtx, cancel := context.WithTimeout(ctx, md.leaseTimeout)
 			defer cancel()
@@ -597,18 +603,22 @@ func (md *machineDeployment) verifyRollingLeases(ctx context.Context, pairs []ma
 // Rolling deploys of the same set must agree on one lease before acquiring
 // the rest in parallel. Otherwise each can renew leases the other needs.
 func firstRollingLease(pairs []machinePairing) int {
-	if len(pairs) < 2 {
-		return -1
-	}
-	first := 0
+	first, eligible := -1, 0
 	for i, pair := range pairs {
 		m := pair.oldMachine
+		if m != nil && m.HostStatus == fly.HostStatusUnreachable {
+			continue // acquireLeases skips this Machine.
+		}
 		if m == nil || pair.newMachine == nil || pair.newMachine.ID != m.ID || m.ID == "" || m.Version == "" || m.HostStatus != fly.HostStatusOk || m.LeaseNonce != "" {
 			return -1
 		}
-		if m.ID < pairs[first].oldMachine.ID {
+		eligible++
+		if first < 0 || m.ID < pairs[first].oldMachine.ID {
 			first = i
 		}
+	}
+	if eligible < 2 {
+		return -1
 	}
 
 	return first

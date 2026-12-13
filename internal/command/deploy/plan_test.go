@@ -1031,6 +1031,7 @@ func TestRollingLeaseOrder(t *testing.T) {
 		wantErr string
 	}{
 		{"unchanged", []string{a, b}, ""},
+		{"unreachable first", []string{a, b}, "replacement denied"},
 		{"stale plan", []string{a}, "changed"},
 		{"changed first", []string{a}, "changed"},
 		{"changed second", []string{a, b}, "changed"},
@@ -1046,6 +1047,13 @@ func TestRollingLeaseOrder(t *testing.T) {
 			ctx := withQuietIOStreams(t.Context())
 			retryMissing := tt.name == "changed after 404" || tt.name == "unchanged after 404"
 			var old, plan AppState
+			if tt.name == "unreachable first" {
+				const id = "rolling-0"
+				t.Cleanup(func() { healthChecksPassed.Delete(id) })
+				m := &fly.Machine{ID: id, State: "started", Region: "iad", HostStatus: fly.HostStatusUnreachable, IncompleteConfig: &fly.MachineConfig{Image: "old"}}
+				old.Machines = append(old.Machines, m)
+				plan.Machines = append(plan.Machines, &fly.Machine{ID: id, State: "replacing", Config: &fly.MachineConfig{Image: "new"}})
+			}
 			for _, id := range []string{b, a} {
 				t.Cleanup(func() { healthChecksPassed.Delete(id) })
 				m := &fly.Machine{ID: id, State: "started", Region: "iad", HostStatus: fly.HostStatusOk, Version: "old", Config: &fly.MachineConfig{Image: "old"}}
@@ -1058,7 +1066,7 @@ func TestRollingLeaseOrder(t *testing.T) {
 				plan.Machines = append(plan.Machines, &desired)
 			}
 			var mu sync.Mutex
-			var acquired, released, writes []string
+			var acquired, verified, released, writes []string
 			missing := &flaps.FlapsError{ResponseStatusCode: http.StatusNotFound, OriginalError: errors.New("not found")}
 			client := &mock.FlapsClient{
 				AcquireLeaseFunc: func(_ context.Context, _ string, id string, _ *int) (*fly.MachineLease, error) {
@@ -1077,6 +1085,7 @@ func TestRollingLeaseOrder(t *testing.T) {
 					return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: id, Version: version}}, nil
 				},
 				FindLeaseFunc: func(ctx context.Context, _ string, id string) (*fly.MachineLease, error) {
+					verified = append(verified, id)
 					data := &fly.MachineLeaseData{Nonce: id, Version: "old"}
 					switch tt.name {
 					case "stalled lookup":
@@ -1111,6 +1120,9 @@ func TestRollingLeaseOrder(t *testing.T) {
 
 					return nil
 				},
+				LaunchFunc: func(context.Context, string, fly.LaunchMachineInput) (*fly.Machine, error) {
+					return nil, &unrecoverableError{err: errors.New("replacement denied")}
+				},
 				UpdateFunc: func(_ context.Context, _ string, input fly.LaunchMachineInput, nonce string) (*fly.Machine, error) {
 					assert.Equal(t, input.ID, nonce)
 					writes = append(writes, input.ID)
@@ -1137,6 +1149,9 @@ func TestRollingLeaseOrder(t *testing.T) {
 			} else {
 				require.ErrorContains(t, err, tt.wantErr)
 				require.Empty(t, writes)
+			}
+			if tt.name == "unreachable first" {
+				require.ElementsMatch(t, []string{a, b}, verified)
 			}
 			require.Equal(t, tt.want, acquired)
 			require.ElementsMatch(t, acquired, released)
