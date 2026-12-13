@@ -344,6 +344,8 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 		{"lost reply without deploy retries", "started", "eof", []string{"launch", "wait", "destroy", "destroy", "start", "uncordon"}},
 		{"restore schedule", "stopped", "schedule", []string{"launch", "wait", "destroy", "restore", "wait", "uncordon"}},
 		{"running scheduled", "started", "schedule", []string{"launch", "wait", "destroy", "restore", "wait", "start", "uncordon"}},
+		{"rolling lease throttled", "started", "throttle", []string{"launch", "wait", "destroy", "start", "start", "uncordon"}},
+		{"rolling lease throttling persists", "started", "exhausted", []string{"launch", "wait", "destroy", "start"}},
 		{"activation retry", "started", "uncordon", []string{"launch", "wait", "destroy", "start", "uncordon", "uncordon"}},
 		{"activation after lease retry", "started", "lease-uncordon", []string{"launch", "wait", "destroy", "start", "uncordon", "uncordon"}},
 	} {
@@ -368,6 +370,19 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 			}
 			oldState := &AppState{Machines: []*fly.Machine{original}}
 			newState := &AppState{Machines: []*fly.Machine{&desired}}
+			throttle := tc.fault == "throttle" || tc.fault == "exhausted"
+			var recoveryChecks int
+			if throttle {
+				// Two reachable siblings require lease verification before resuming cutover.
+				for _, suffix := range []string{"-a", "-b"} {
+					id := t.Name() + suffix
+					t.Cleanup(func() { healthChecksPassed.Delete(id) })
+					sibling := &fly.Machine{ID: id, State: "started", Region: "syd", HostStatus: fly.HostStatusOk, Version: "v1", Config: &fly.MachineConfig{Image: "new"}}
+					planned := *sibling
+					oldState.Machines = append(oldState.Machines, sibling)
+					newState.Machines = append(newState.Machines, &planned)
+				}
+			}
 			var calls []string
 			var replacement *fly.Machine
 			originalDeleted := false
@@ -395,6 +410,11 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 				},
 				ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
 					var live []*fly.Machine
+					for _, sibling := range oldState.Machines[1:] {
+						current := *sibling
+						current.LeaseNonce = ""
+						live = append(live, &current)
+					}
 					if !originalDeleted {
 						copy := *original
 						live = append(live, &copy)
@@ -407,7 +427,20 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 
 					return live, nil
 				},
+				FindLeaseFunc: func(_ context.Context, _, id string) (*fly.MachineLease, error) {
+					if originalDeleted && id == t.Name()+"-b" {
+						recoveryChecks++
+						if recoveryChecks == 1 || tc.fault == "exhausted" {
+							return nil, &flaps.FlapsError{ResponseStatusCode: 429, OriginalError: fmt.Errorf("rate limited")}
+						}
+					}
+
+					return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: id, Version: "v1"}}, nil
+				},
 				AcquireLeaseFunc: func(_ context.Context, _, id string, _ *int) (*fly.MachineLease, error) {
+					if throttle && id != "replacement" {
+						return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: id, Version: "v1"}}, nil
+					}
 					if retryLease && id == original.ID {
 						originalLeases++
 						if originalLeases == 1 || originalDeleted {
@@ -431,6 +464,11 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 					return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: "recovery-lease"}}, nil
 				},
 				ReleaseLeaseFunc: func(_ context.Context, _, id, nonce string) error {
+					if throttle && id != "replacement" {
+						require.Equal(t, id, nonce)
+
+						return nil
+					}
 					if retryLease && id == original.ID {
 						require.Equal(t, "original-lease", nonce)
 
@@ -501,6 +539,9 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 					require.NotEmpty(t, nonce)
 					require.True(t, originalDeleted)
 					require.True(t, replacement.Cordoned)
+					if throttle && recoveryChecks == 0 {
+						return nil, timeout
+					}
 					replacement.State = "started"
 
 					return &fly.MachineStartResponse{}, nil
@@ -525,12 +566,12 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 				appConfig: &appconfig.Config{AppName: "test"}, img: "new", maxUnavailable: 1,
 				waitTimeout: time.Second, leaseTimeout: time.Minute,
 			}
-			if retryLease {
+			if retryLease || throttle {
 				md.deployRetries = 1
 				md.deployRetryBackoff = func(int) time.Duration { return 0 }
 				md.leaseDelayBetween = time.Hour
 			}
-			if tc.fault == "rolling-destroy" {
+			if tc.fault == "rolling-destroy" || throttle {
 				md.strategy = "rolling"
 			} else if tc.fault == "destroy" || tc.fault == "uncordon" || retryLease {
 				md.strategy = "canary"
@@ -545,6 +586,11 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 				require.Nil(t, replacement)
 			case "missing", "timeout-missing", "gateway-missing":
 				require.ErrorIs(t, err, flaps.ErrFlapsNotFound)
+				require.True(t, replacement.Cordoned)
+				require.Equal(t, "stopped", replacement.State)
+			case "exhausted":
+				require.Error(t, err)
+				require.True(t, originalDeleted)
 				require.True(t, replacement.Cordoned)
 				require.Equal(t, "stopped", replacement.State)
 			case "delete-denied":
@@ -563,6 +609,9 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 			}
 			if tc.fault == "launch" {
 				require.Equal(t, 2, leaseRecoveries)
+			}
+			if throttle {
+				require.Equal(t, 2, recoveryChecks)
 			}
 			require.Equal(t, tc.want, calls)
 		})

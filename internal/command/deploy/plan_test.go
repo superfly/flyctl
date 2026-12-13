@@ -1230,6 +1230,27 @@ func TestVerifyRollingLeasesDuringStagedReplacement(t *testing.T) {
 	require.ErrorContains(t, md.verifyRollingLeases(t.Context(), pairs, 1), "lost lease")
 }
 
+func TestRollingLeaseCheckPrefersLostOwnershipOverThrottling(t *testing.T) {
+	a := &fly.Machine{ID: "a", LeaseNonce: "held"}
+	b := &fly.Machine{ID: "b", LeaseNonce: "held"}
+	client := &mock.FlapsClient{
+		FindLeaseFunc: func(_ context.Context, _, id string) (*fly.MachineLease, error) {
+			if id == a.ID {
+				return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusTooManyRequests, OriginalError: errors.New("rate limited")}
+			}
+			return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: "other"}}, nil
+		},
+	}
+	md := &machineDeployment{flapsClient: client, app: &flaps.App{Name: "myapp"}, leaseTimeout: time.Second}
+	err := md.verifyRollingLeases(t.Context(), []machinePairing{
+		{plannedID: a.ID, oldMachine: a, newMachine: a},
+		{plannedID: b.ID, oldMachine: b, newMachine: b},
+	}, 1)
+	var terminal *unrecoverableError
+	require.ErrorAs(t, err, &terminal)
+	require.ErrorContains(t, err, "lost lease")
+}
+
 func TestRollingLeaseOrder(t *testing.T) {
 	t.Parallel()
 	const a, b = "rolling-a", "rolling-b"

@@ -17,6 +17,7 @@ import (
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/ctrlc"
+	"github.com/superfly/flyctl/internal/flapsutil"
 	mach "github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/statuslogger"
 	"github.com/superfly/flyctl/internal/tracing"
@@ -412,7 +413,7 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 	if updateErr == nil {
 		if settings.verifyLeases {
 			if err := md.verifyRollingLeases(ctx, machineTuples, poolSize); err != nil {
-				return &unrecoverableError{err: err}
+				return err
 			}
 		}
 		updateErr = md.updateMachineGroups(ctx, machPairByProcessGroup, machineLogger)
@@ -672,6 +673,8 @@ func (md *machineDeployment) lookupOmittedTarget(ctx context.Context, planned *f
 // the version and nonce under the leases before any group starts writing.
 // A missing lease here is not evidence that the Machine was deleted.
 func (md *machineDeployment) verifyRollingLeases(ctx context.Context, pairs []machinePairing, poolSize int) error {
+	var firstTransient sync.Once
+	var transientErr error
 	group, ctx := errgroup.WithContext(ctx)
 	group.SetLimit(poolSize)
 	for _, pair := range pairs {
@@ -701,7 +704,16 @@ func (md *machineDeployment) verifyRollingLeases(ctx context.Context, pairs []ma
 					}
 				}
 
-				return fmt.Errorf("checking lease for Machine %s: %w", m.ID, err)
+				checkErr := fmt.Errorf("checking lease for Machine %s: %w", m.ID, err)
+				if !isMissingLeaseTarget(err) && flapsutil.IsTransientFlapsError(err) {
+					// Let sibling checks finish so a lost lease or changed version
+					// takes precedence over retrying a transient read.
+					firstTransient.Do(func() { transientErr = checkErr })
+
+					return nil
+				}
+
+				return checkErr
 			}
 			if lease == nil || lease.Data == nil || m.LeaseNonce == "" || lease.Data.Nonce != m.LeaseNonce {
 				return fmt.Errorf("lost lease for Machine %s, rerun the deploy", m.ID)
@@ -714,7 +726,12 @@ func (md *machineDeployment) verifyRollingLeases(ctx context.Context, pairs []ma
 		})
 	}
 
-	return group.Wait()
+	if err := group.Wait(); err != nil {
+		return &unrecoverableError{err: err}
+	}
+
+	// Only an existing recovery loop can retry. Never write on a failed check.
+	return transientErr
 }
 
 // Rolling deploys of the same set must agree on one lease before acquiring
