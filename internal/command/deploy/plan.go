@@ -84,6 +84,12 @@ func (md *machineDeployment) appState(ctx context.Context, existingAppState *App
 		return nil, err
 	}
 
+	if md.strategy == "canary" {
+		// Clear every reappearing target before a sibling can abort planning.
+		for _, machine := range machines {
+			md.canaryProgress.CompareAndDelete(machine.ID, canaryLeaseNotFound)
+		}
+	}
 	if existingAppState != nil {
 		for _, machine := range machines {
 			if existingMachine, ok := lo.Find(existingAppState.Machines, func(m *fly.Machine) bool {
@@ -221,9 +227,6 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 				return fmt.Errorf("Machine %s is no longer active during canary deployment", target.ID)
 			case progress == canaryTargetRemoved && target.ID == planned.ID:
 				return fmt.Errorf("removed Machine %s still listed during canary deployment", target.ID)
-			case progress == canaryLeaseNotFound:
-				// The target reappeared. A later omission needs fresh evidence.
-				md.canaryProgress.Delete(planned.ID)
 			case progress == canaryUpdateApplied:
 				if !hasDeployUpdate(current.Config, target.Config) && !compareConfigs(ctx, current.Config, target.Config) {
 					return fmt.Errorf("cannot confirm applied canary update on Machine %s", target.ID)
@@ -583,6 +586,10 @@ func (md *machineDeployment) acquireLeases(ctx context.Context, machineTuples []
 
 			sl.LogStatus(statuslogger.StatusRunning, fmt.Sprintf("Acquiring lease for %s", machine.ID))
 
+			if md.strategy == "canary" {
+				// A nested lease retry supersedes the previous result, even on conflict.
+				md.canaryProgress.CompareAndDelete(machine.ID, canaryLeaseNotFound)
+			}
 			lease, err := md.acquireMachineLease(ctx, machine.ID)
 			if err != nil {
 				sl.LogStatus(statuslogger.StatusFailure, fmt.Sprintf("Failed to acquire lease for %s: %v", machine.ID, err))
@@ -598,10 +605,6 @@ func (md *machineDeployment) acquireLeases(ctx context.Context, machineTuples []
 				return nil
 			}
 
-			if md.strategy == "canary" {
-				// A nested lease retry can succeed without another list.
-				md.canaryProgress.CompareAndDelete(machine.ID, canaryLeaseNotFound)
-			}
 			machine.LeaseNonce = lease.Data.Nonce
 			lm := mach.NewLeasableMachine(md.flapsClient, md.io, md.app.Name, machine, false)
 			lm.StartBackgroundLeaseRefresh(ctx, md.leaseTimeout, md.leaseDelayBetween)

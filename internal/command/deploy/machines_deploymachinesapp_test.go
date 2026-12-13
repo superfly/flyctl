@@ -67,6 +67,7 @@ func TestFilteredCanaryRecovery(t *testing.T) {
 		{"missing on retry", "update denied", 1, 3},
 		{"sibling lease missing", "machine not found", 2, 4},
 		{"lease reacquired", "machine not found", 2, 3},
+		{"lease conflict", "machine not found", 2, 3},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := withQuietIOStreams(t.Context())
@@ -95,8 +96,12 @@ func TestFilteredCanaryRecovery(t *testing.T) {
 				AcquireLeaseFunc: func(_ context.Context, _, id string, _ *int) (*fly.MachineLease, error) {
 					assert.Contains(t, []string{first, second}, id)
 					leaseAttempts++
-					if (id == second && tc.name == "sibling lease missing") || (tc.name == "lease reacquired" && leaseAttempts <= 2) {
+					if (id == second && tc.name == "sibling lease missing") ||
+						((tc.name == "lease reacquired" || tc.name == "lease conflict") && leaseAttempts <= 2) {
 						return nil, &flaps.FlapsError{ResponseStatusCode: 404, OriginalError: errors.New("machine not found")}
+					}
+					if tc.name == "lease conflict" {
+						return nil, &flaps.FlapsError{ResponseStatusCode: 409, OriginalError: errors.New("lease currently held by another deploy")}
 					}
 
 					return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: id}}, nil
@@ -147,7 +152,11 @@ func TestFilteredCanaryRecovery(t *testing.T) {
 				require.Equal(t, []string{first, second}, updates)
 			} else {
 				require.ErrorContains(t, err, tc.wantErr)
-				require.Equal(t, []string{first}, updates)
+				if tc.name == "lease conflict" {
+					require.Empty(t, updates)
+				} else {
+					require.Equal(t, []string{first}, updates)
+				}
 			}
 			require.Zero(t, launches)
 			require.Equal(t, tc.wantLists, lists)
