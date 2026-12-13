@@ -769,8 +769,8 @@ func isClosed(err error) bool {
 }
 
 var (
-	redactPrivateKeyRx = regexp.MustCompile(`(PrivateKey|private)":".*?"`)
-	redactTokenRx      = regexp.MustCompile(`(fo1_|fm1[ar]_|fm2_)[a-zA-Z0-9/+_-]+=*`)
+	redactWireGuardKeyRx = regexp.MustCompile(`(PrivateKey|private|PresharedKey|presharedkey)":".*?"`)
+	redactTokenRx        = regexp.MustCompile(`(fo1_|fm1[ar]_|fm2_)[a-zA-Z0-9/+_-]+=*`)
 )
 
 // setTokenStrPrefix starts the message a client sends with its tokens inline.
@@ -783,7 +783,7 @@ func redact(buf []byte) []byte {
 		return []byte("set-token str [redacted]")
 	}
 
-	buf = redactPrivateKeyRx.ReplaceAll(buf, []byte(`PrivateKey":"[redacted]"`))
+	buf = redactWireGuardKeyRx.ReplaceAll(buf, []byte(`$1":"[redacted]"`))
 	buf = redactTokenRx.ReplaceAll(buf, []byte(`$1[redacted]`))
 
 	return buf
