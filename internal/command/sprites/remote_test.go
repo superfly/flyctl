@@ -1227,6 +1227,17 @@ func TestConnectorsRunSpriteEnvInTheSprite(t *testing.T) {
 	assert.Equal(t, "{\"error\":\"gateway down\"}\n", e.errOut.String())
 }
 
+func TestConnectorsRefuseSprites1(t *testing.T) {
+	api := newSpritesAPI(t)
+	api.addSprite("dev").info["backend"] = "sprites_1"
+
+	e := newEnv(t, newConnectorsList(), "--sprite", "dev")
+	err := runConnectors("list")(e.ctx, api.session())
+
+	require.EqualError(t, err, "connectors is not available for sprite dev, which runs on Sprites 1")
+	assert.Empty(t, api.execQueries)
+}
+
 func TestConnectorsInvalidArgsKeepStdoutEmpty(t *testing.T) {
 	for _, tc := range []struct {
 		args []string

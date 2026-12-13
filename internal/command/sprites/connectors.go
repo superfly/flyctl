@@ -136,6 +136,11 @@ func runConnectors(subcommand string) runner {
 			return err
 		}
 
+		// Sprites 1's sprite-env has no connectors command.
+		if err := s.requireSprites2(ctx, sprite.Name(), "connectors"); err != nil {
+			return err
+		}
+
 		args := append([]string{"/.sprite/bin/sprite-env", "connectors", subcommand}, flag.Args(ctx)...)
 
 		if flag.GetBool(ctx, "json") {
