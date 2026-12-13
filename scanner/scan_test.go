@@ -175,28 +175,46 @@ func TestScanRustNeedsAPackage(t *testing.T) {
 // The image comes from the python3 on PATH, which is often the system one
 // rather than the one the project uses. macOS still ships Python 3.9, which
 // Django 5 and later cannot be installed on.
-func TestScanDjangoIgnoresEndOfLifeLocalPython(t *testing.T) {
+func TestScanDjangoLocalPythonTooOldForDjango(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("stubs python3 with a shell script")
 	}
 
 	for _, tc := range []struct {
+		name     string
 		local    string
+		files    map[string]string
 		wantFrom string
+		wantWarn bool
 	}{
-		{local: "3.9.6", wantFrom: "ARG PYTHON_VERSION=3.12-slim"},
-		{local: "3.13.1", wantFrom: "ARG PYTHON_VERSION=3.13-slim"},
+		{name: "Django 6 on 3.9", local: "3.9.6", files: map[string]string{"requirements.txt": "Django==6.0\n"}, wantFrom: "3.12", wantWarn: true},
+		{name: "Django 6 on 3.11", local: "3.11.9", files: map[string]string{"requirements.txt": "Django==6.1.4\n"}, wantFrom: "3.12", wantWarn: true},
+		{name: "Django 6 on 3.13", local: "3.13.1", files: map[string]string{"requirements.txt": "Django==6.0\n"}, wantFrom: "3.13"},
+		{name: "Django 5 on 3.9", local: "3.9.6", files: map[string]string{"requirements.txt": "asgiref==3.8.1\ndjango~=5.1\n"}, wantFrom: "3.12", wantWarn: true},
+		{name: "Django 5 on 3.10", local: "3.10.12", files: map[string]string{"requirements.txt": "Django==5.2\n"}, wantFrom: "3.10"},
+		{name: "Django 5 or later in pyproject on 3.9", local: "3.9.6", files: map[string]string{"pyproject.toml": "[project]\nname = \"x\"\ndependencies = [\"django>=5.2,<6\"]\n"}, wantFrom: "3.12", wantWarn: true},
+		{name: "Django 6 in a Pipfile on 3.11", local: "3.11.9", files: map[string]string{"Pipfile": "[packages]\ndjango = \"==6.0\"\n"}, wantFrom: "3.12", wantWarn: true},
+		// Projects that run on the local Python keep its image.
+		{name: "Django 4.2 on 3.9", local: "3.9.18", files: map[string]string{"requirements.txt": "Django==4.2.16\n"}, wantFrom: "3.9"},
+		{name: "unversioned Django on 3.9", local: "3.9.6", files: map[string]string{"requirements.txt": "Django\n"}, wantFrom: "3.9"},
+		{name: "another django package's version", local: "3.9.6", files: map[string]string{"requirements.txt": "Django==4.2\ndjango-environ==6.0\n"}, wantFrom: "3.9"},
+		{name: "commented out", local: "3.9.6", files: map[string]string{"requirements.txt": "# Django==6.0\nDjango==4.2\n"}, wantFrom: "3.9"},
 	} {
-		t.Run(tc.local, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			bin := t.TempDir()
 			stub := "#!/bin/sh\necho Python " + tc.local + "\n"
 			require.NoError(t, os.WriteFile(filepath.Join(bin, "python3"), []byte(stub), 0o755))
 			t.Setenv("PATH", bin)
 
-			si := scanFiles(t, map[string]string{"requirements.txt": "Django==6.0\n"})
+			si := scanFiles(t, tc.files)
 			require.NotNil(t, si)
 
-			assert.Contains(t, string(sourceFile(t, si, "Dockerfile")), tc.wantFrom)
+			assert.Contains(t, string(sourceFile(t, si, "Dockerfile")), "ARG PYTHON_VERSION="+tc.wantFrom+"-slim")
+			if tc.wantWarn {
+				assert.Contains(t, si.Notice, "Using Python 3.12 to build your image instead")
+			} else {
+				assert.NotContains(t, si.Notice, "instead")
+			}
 		})
 	}
 }

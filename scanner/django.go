@@ -67,7 +67,7 @@ func configureDjango(sourceDir string, config *ScannerConfig) (*SourceInfo, erro
 
 	// keep `pythonLatestSupported` up to date: https://devguide.python.org/versions/#supported-versions
 	// Keep the default `pythonVersion` as "3.12"
-	pythonLatestSupported := "3.10.0"
+	pythonLatestSupported := "3.9.0"
 	pythonVersion := "3.12"
 
 	pythonFullVersion, pinned, err := extractPythonVersion()
@@ -83,17 +83,29 @@ func configureDjango(sourceDir string, config *ScannerConfig) (*SourceInfo, erro
 			supportedVersion, supportedErr := semver.ParseTolerant(pythonLatestSupported)
 
 			if userErr == nil && supportedErr == nil {
-				// if Python version is below 3.10.0, use Python 3.12 (default)
+				// if Python version is below 3.9.0, use Python 3.12 (default)
 				// it is required to have Major, Minor and Patch (e.g. 3.12.0) to be able to use GT
 				// but only Major and Minor (e.g. 3.12) is used in the Dockerfile
 				if userVersion.GTE(supportedVersion) {
-					v, err := semver.Parse(pythonFullVersion)
-					if err == nil {
-						pythonVersion = fmt.Sprintf("%d.%d", v.Major, v.Minor)
-					}
-					s.Notice += fmt.Sprintf(`
+					// The python3 on PATH is often the system one, not the one
+					// the project uses: macOS still ships 3.9. Don't build on
+					// it when the Django this project asks for can't be
+					// installed there.
+					djangoVersion, djangoPython := djangoRequiredPython(sourceDir)
+					if djangoPython != nil && userVersion.LT(*djangoPython) {
+						s.Notice += fmt.Sprintf(`
+[WARNING] It looks like you have Python %s installed, but Django %s needs Python %d.%d or newer. Using Python %s to build your image instead.
+Make sure to update the Dockerfile to use an image that is compatible with the Python version you are using.
+`, pythonFullVersion, djangoVersion, djangoPython.Major, djangoPython.Minor, pythonVersion)
+					} else {
+						v, err := semver.Parse(pythonFullVersion)
+						if err == nil {
+							pythonVersion = fmt.Sprintf("%d.%d", v.Major, v.Minor)
+						}
+						s.Notice += fmt.Sprintf(`
 %s Python %s was detected. 'python:%s-slim' image will be set in the Dockerfile.
 `, aurora.Faint("[INFO]"), pythonFullVersion, pythonVersion)
+					}
 				} else {
 					s.Notice += fmt.Sprintf(`
 %s It looks like you have Python %s installed, but it has reached its end of support. Using Python %s to build your image instead.
@@ -374,6 +386,44 @@ For detailed documentation, see https://fly.dev/docs/django/
 	s.Runtime = plan.RuntimeStruct{Language: "python", Version: pythonVersion}
 
 	return s, nil
+}
+
+// djangoRequirement matches the Django requirement in requirements.txt,
+// pyproject.toml or a Pipfile, and captures the major version it starts at:
+// "Django==6.0", "django>=5.2,<6", `django = "^5.1"`, `django = "~=5.0"`.
+// It does not match other packages (django-environ) or an unversioned Django.
+var djangoRequirement = regexp.MustCompile(`(?im)(?:^|["'\s])django\s*(?:=\s*["'])?\s*(?:===?|~=|>=|\^|~)\s*(\d+)\b`)
+
+// djangoRequiredPython returns the Django major version the project asks for
+// and the oldest Python that version can be installed on. The Python is nil
+// when the project does not say which Django it wants, or wants one old
+// enough to run on any Python the scanner accepts.
+// https://docs.djangoproject.com/en/dev/faq/install/#what-python-version-can-i-use-with-django
+func djangoRequiredPython(sourceDir string) (string, *semver.Version) {
+	for _, name := range []string{"requirements.txt", "pyproject.toml", "Pipfile"} {
+		data, err := os.ReadFile(filepath.Join(sourceDir, name))
+		if err != nil {
+			continue
+		}
+		m := djangoRequirement.FindSubmatch(djangoComments.ReplaceAll(data, nil))
+		if m == nil {
+			continue
+		}
+		major, err := strconv.Atoi(string(m[1]))
+		if err != nil {
+			continue
+		}
+
+		switch {
+		case major >= 6:
+			return string(m[1]), &semver.Version{Major: 3, Minor: 12}
+		case major == 5:
+			return string(m[1]), &semver.Version{Major: 3, Minor: 10}
+		}
+		return string(m[1]), nil
+	}
+
+	return "", nil
 }
 
 // Match relative to the build context, which can differ from the current
