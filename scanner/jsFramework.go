@@ -86,6 +86,7 @@ func isSvelteKitWithoutStartScript(packageJson map[string]any) bool {
 	// With this exact dev script the generator serves the app from nginx as
 	// a plain Vite site instead.
 	scripts, _ := packageJson["scripts"].(map[string]any)
+
 	return scripts["dev"] != "vite"
 }
 
