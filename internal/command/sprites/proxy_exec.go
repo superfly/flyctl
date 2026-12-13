@@ -170,16 +170,26 @@ func dialExec(ctx context.Context, s *session, sprite *sprites.Sprite, addr stri
 // noteSession keeps the session ID from the command's session_info message,
 // which the kill endpoint needs.
 func (c *bridgeConn) noteSession(data []byte) {
+	if id := execSessionID(data); id != "" {
+		c.mu.Lock()
+		c.sessionID = id
+		c.mu.Unlock()
+	}
+}
+
+// execSessionID returns the session ID in an exec text message, if it is the
+// session_info message that names one.
+func execSessionID(data []byte) string {
 	var msg struct {
 		Type      string `json:"type"`
 		SessionID string `json:"session_id"`
 	}
 
-	if json.Unmarshal(data, &msg) == nil && msg.Type == "session_info" && msg.SessionID != "" {
-		c.mu.Lock()
-		c.sessionID = msg.SessionID
-		c.mu.Unlock()
+	if json.Unmarshal(data, &msg) != nil || msg.Type != "session_info" {
+		return ""
 	}
+
+	return msg.SessionID
 }
 
 // Read reads what the sprite's side of the connection sent.
@@ -224,13 +234,20 @@ func (c *bridgeConn) waitDone() bool {
 }
 
 // kill asks the API to send the command SIGTERM, which the script traps.
-// Without a session ID there is nothing to name, and a failed request leaves
-// the command to end when its connection in the sprite does.
 func (c *bridgeConn) kill() {
 	c.mu.Lock()
 	id := c.sessionID
 	c.mu.Unlock()
 
+	killExecSession(c.s, c.name, id, "TERM")
+}
+
+// killExecSession asks the API to send signal to exec session id in sprite.
+// Sprites 2 keeps a session running after its connection goes, holding one of
+// the sprite's exec slots, so a command flyctl gives up on has to be ended
+// this way. Without a session ID there is nothing to name, and a failed
+// request leaves the command to end by itself or be reaped.
+func killExecSession(s *session, sprite, id, signal string) {
 	if id == "" {
 		return
 	}
@@ -238,8 +255,8 @@ func (c *bridgeConn) kill() {
 	ctx, cancel := context.WithTimeout(context.Background(), bridgeGrace)
 	defer cancel()
 
-	path := fmt.Sprintf("/v1/sprites/%s/exec/%s/kill?signal=TERM", url.PathEscape(c.name), url.PathEscape(id))
-	if resp, err := c.s.request(ctx, http.MethodPost, path); err == nil {
+	path := fmt.Sprintf("/v1/sprites/%s/exec/%s/kill?signal=%s", url.PathEscape(sprite), url.PathEscape(id), url.QueryEscape(signal))
+	if resp, err := s.request(ctx, http.MethodPost, path); err == nil {
 		_ = resp.Body.Close()
 	}
 }

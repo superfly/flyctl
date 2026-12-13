@@ -236,3 +236,62 @@ func TestProxySSHPortForwardOnSprites2(t *testing.T) {
 	assert.Equal(t, "ping on localhost:5432", string(reply))
 	assertNoProxyEndpoint(t, api)
 }
+
+func TestProxySSHSessionHangsUpACommandStillRunning(t *testing.T) {
+	// When the client goes away mid-command, dropping the exec connection
+	// would leave the command running in a Sprites 2 sprite. The session ends
+	// it with SIGHUP, which an interactive shell, unlike SIGTERM, obeys.
+	api := newSpritesAPI(t)
+	sp := api.addSprite("dev")
+
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+
+	api.exec = func(c *execConn) {
+		c.text(map[string]any{"type": "session_info", "session_id": "9"})
+		c.stdout("ready\n")
+		<-release
+	}
+
+	session, err := sshClient(t, api).NewSession()
+	require.NoError(t, err)
+
+	stdout, err := session.StdoutPipe()
+	require.NoError(t, err)
+	require.NoError(t, session.Start("sleep 600"))
+
+	line := make([]byte, len("ready\n"))
+	_, err = io.ReadFull(stdout, line)
+	require.NoError(t, err)
+
+	require.NoError(t, session.Close())
+
+	require.Eventually(t, func() bool {
+		api.mu.Lock()
+		defer api.mu.Unlock()
+
+		return slices.Contains(sp.killed, "9 signal=HUP")
+	}, 10*time.Second, 20*time.Millisecond)
+}
+
+func TestProxySSHSessionLeavesAFinishedCommand(t *testing.T) {
+	api := newSpritesAPI(t)
+	sp := api.addSprite("dev")
+
+	api.exec = func(c *execConn) {
+		c.text(map[string]any{"type": "session_info", "session_id": "9"})
+		c.exit(0)
+	}
+
+	session, err := sshClient(t, api).NewSession()
+	require.NoError(t, err)
+	require.NoError(t, session.Run("true"))
+	_ = session.Close()
+
+	// Give a stray kill time to arrive before checking there was none.
+	time.Sleep(200 * time.Millisecond)
+
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	assert.Empty(t, sp.killed)
+}
