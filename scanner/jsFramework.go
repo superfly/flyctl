@@ -109,9 +109,15 @@ func configureJsFramework(sourceDir string, config *ScannerConfig) (*SourceInfo,
 		deps, _ := packageJson["dependencies"].(map[string]any)
 		isAstro := deps["astro"] != nil && !checksPass(sourceDir, fileExists("Dockerfile", "Containerfile"))
 
+		// SvelteKit's starter template has no start script either; the
+		// Dockerfile generator switches it to adapter-node and runs the build.
+		devDeps, _ := packageJson["devDependencies"].(map[string]any)
+		isSvelteKit := (devDeps["@sveltejs/kit"] != nil || deps["@sveltejs/kit"] != nil) &&
+			!checksPass(sourceDir, fileExists("Dockerfile", "Containerfile"))
+
 		// bail if no entrypoint can be found, or if there's a package.json but no start script
 		// (this allows static sites with package.json for dev serving to fall through to configureStatic)
-		if !isAstro && (main == "" || !hasStartScript) {
+		if !isAstro && !isSvelteKit && (main == "" || !hasStartScript) {
 			return nil, nil
 		}
 	}

@@ -66,6 +66,41 @@ func TestScanAstroWithoutStartScript(t *testing.T) {
 	})
 }
 
+func TestScanSvelteKitWithoutStartScript(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node is not installed")
+	}
+
+	// What `npx sv create --template minimal` writes: there is no start script,
+	// and @sveltejs/kit is a devDependency.
+	const packageJson = `{"name": "site", "private": true, "type": "module",
+		"scripts": {"dev": "vite dev", "build": "vite build", "preview": "vite preview"},
+		"devDependencies": {"@sveltejs/adapter-auto": "^8.0.1", "@sveltejs/kit": "^3.2.0", "svelte": "^5.57.3", "vite": "^8.3.8"}}`
+
+	t.Run("starter template", func(t *testing.T) {
+		si := scanFiles(t, map[string]string{
+			"package.json":            packageJson,
+			"vite.config.ts":          "import adapter from '@sveltejs/adapter-auto';\n",
+			"src/routes/+page.svelte": "<h1>hi</h1>\n",
+		})
+
+		require.NotNil(t, si)
+		assert.Equal(t, "SvelteKit", si.Family)
+		assert.False(t, si.SkipDeploy)
+	})
+
+	t.Run("with its own Dockerfile", func(t *testing.T) {
+		si := scanFiles(t, map[string]string{
+			"package.json":            packageJson,
+			"src/routes/+page.svelte": "<h1>hi</h1>\n",
+			"Dockerfile":              "FROM node:22-slim\nEXPOSE 3000\n",
+		})
+
+		require.NotNil(t, si)
+		assert.Equal(t, "Dockerfile", si.Family)
+	})
+}
+
 // A package.json that only serves files for local development still falls
 // through to the static scanner.
 func TestScanPackageJsonWithoutStartScriptIsStatic(t *testing.T) {
