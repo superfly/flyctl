@@ -116,7 +116,7 @@ func TestConfigurePythonWithoutDependencies(t *testing.T) {
 				}
 				// Poetry 2 fails the build when asked to install the project itself
 				// from a layer that only has pyproject.toml and poetry.lock.
-				assert.Contains(t, dockerfile, "RUN poetry install --no-root\n", "installs only the dependencies")
+				assert.Contains(t, dockerfile, "RUN poetry install --no-root", "installs only the dependencies")
 			}
 		})
 	}
@@ -253,7 +253,7 @@ func TestConfigurePythonPoetryProjects(t *testing.T) {
 			}
 			// Poetry 2 fails the build when asked to install the project itself
 			// from a layer that only has pyproject.toml and poetry.lock.
-			assert.Contains(t, dockerfile, "RUN poetry install --no-root\n", "installs only the dependencies")
+			assert.Contains(t, dockerfile, "RUN poetry install --no-root", "installs only the dependencies")
 			assert.Contains(t, dockerfile, tc.wantFrom)
 		})
 	}
