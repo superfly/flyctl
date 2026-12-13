@@ -180,8 +180,15 @@ func TestFilePushDirectory(t *testing.T) {
 	api := newSpritesAPI(t)
 	sp := api.addSprite("dev")
 
+	var mkdirStdin string
+	api.exec = func(c *execConn) {
+		mkdirStdin = c.readStdin()
+		c.exit(0)
+	}
+
 	src := localTree(t, map[string]string{"a.txt": "A", "sub/b.txt": "B"})
 	require.NoError(t, os.MkdirAll(filepath.Join(src, "empty", "nested"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(src, "also empty"), 0o755))
 
 	// Without --recursive a directory is refused.
 	e := newEnv(t, newFilePush(), "--sprite", "dev", src, "/tmp/tree")
@@ -195,10 +202,12 @@ func TestFilePushDirectory(t *testing.T) {
 	assert.Equal(t, map[string]string{"/tmp/tree/a.txt": "A", "/tmp/tree/sub/b.txt": "B"}, remoteFiles(sp))
 
 	// Directories with no files in them are made with mkdir in the sprite,
-	// and no placeholder files are left behind.
+	// named on stdin rather than in the URL, and no placeholder files are
+	// left behind.
 	query := api.lastExecQuery()
 	require.NotNil(t, query)
-	assert.Equal(t, []string{"mkdir", "-p", "--", "/tmp/tree/empty/nested"}, query["cmd"])
+	assert.Equal(t, []string{"xargs", "-0", "-r", "mkdir", "-p", "--"}, query["cmd"])
+	assert.Equal(t, "/tmp/tree/also empty\x00/tmp/tree/empty/nested\x00", mkdirStdin)
 }
 
 func TestFilePushFollowsSymlinksToFiles(t *testing.T) {

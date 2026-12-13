@@ -137,8 +137,8 @@ func runFakeCommand(c *execConn, sp *fakeSprite, args []string) int {
 		c.stderr(fmt.Sprintf("cat: %s: No such file or directory\n", args[4]))
 
 		return 1
-	case len(args) > 3 && args[0] == "mkdir":
-		for _, dir := range args[3:] {
+	case strings.Join(args, " ") == "xargs -0 -r mkdir -p --":
+		for _, dir := range strings.Split(strings.TrimSuffix(c.readStdin(), "\x00"), "\x00") {
 			sp.dirs[abs(dir)] = true
 		}
 
@@ -250,7 +250,7 @@ func TestFilePushOnSprites2MakesEmptyDirectoriesWithSudo(t *testing.T) {
 	e := newEnv(t, newFilePush(), "--sprite", "dev", "--parents", "-r", src, "/home/sprite/up")
 	require.NoError(t, runFilePush(e.ctx, api.session()))
 
-	assert.Contains(t, commands(), "sudo -n mkdir -p -- /home/sprite/up/empty")
+	assert.Contains(t, commands(), "sudo -n xargs -0 -r mkdir -p --")
 	assert.True(t, sp.dirs["/home/sprite/up/empty"])
 	assert.Equal(t, "A", remoteFiles(sp)["/home/sprite/up/a.txt"])
 }

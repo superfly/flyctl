@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
@@ -520,18 +521,30 @@ func pushDir(ctx context.Context, log *transferLog, target remotePath, localDir,
 	for dir := range empty {
 		dirs = append(dirs, dir)
 	}
+	sort.Strings(dirs)
+
+	// The directories go to xargs on stdin, NUL-separated, rather than as
+	// arguments: Sprites 2 takes at most 128 arguments to a command and also
+	// limits how long its request URL can be, and a tree can have any number
+	// of empty directories.
+	var list bytes.Buffer
+	for _, dir := range dirs {
+		list.WriteString(dir)
+		list.WriteByte(0)
+	}
 
 	// The file API has no way to make a directory without putting a file in
 	// it, so run mkdir in the sprite. Sprites 2 writes files, and the
 	// directories it makes for them, as root, while commands run as the
 	// sprite user, so there mkdir needs sudo.
-	args := append([]string{"-p", "--"}, dirs...)
-
-	mkdir := target.sprite.CommandContext(ctx, "mkdir", args...)
+	args := []string{"xargs", "-0", "-r", "mkdir", "-p", "--"}
 	if target.sprites2 {
-		mkdir = target.sprite.CommandContext(ctx, "sudo", append([]string{"-n", "mkdir"}, args...)...)
+		args = append([]string{"sudo", "-n"}, args...)
 	}
+
+	mkdir := target.sprite.CommandContext(ctx, args[0], args[1:]...)
 	mkdir.Dir = remoteHome
+	mkdir.Stdin = &list
 
 	if output, err := mkdir.CombinedOutput(); err != nil {
 		return fmt.Errorf("failed to create empty directories in the sprite: %w: %s", err, strings.TrimSpace(string(output)))
