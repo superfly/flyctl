@@ -99,6 +99,51 @@ func TestScanSvelteKitWithoutStartScript(t *testing.T) {
 		require.NotNil(t, si)
 		assert.Equal(t, "Dockerfile", si.Family)
 	})
+
+	// Resuming a launch rescans after the generator has written its
+	// Dockerfile, and has to see the same kind of app.
+	t.Run("with the generator's Dockerfile", func(t *testing.T) {
+		si := scanFiles(t, map[string]string{
+			"package.json":            packageJson,
+			"src/routes/+page.svelte": "<h1>hi</h1>\n",
+			"Dockerfile":              "FROM node:22-slim\nLABEL fly_launch_runtime=\"SvelteKit\"\nEXPOSE 3000\n",
+		})
+
+		require.NotNil(t, si)
+		assert.Equal(t, "SvelteKit", si.Family)
+	})
+
+	// A SvelteKit front end beside a server in another language is still
+	// launched as that server.
+	t.Run("beside a Go server", func(t *testing.T) {
+		si := scanFiles(t, map[string]string{
+			"package.json":            packageJson,
+			"src/routes/+page.svelte": "<h1>hi</h1>\n",
+			"go.mod":                  "module x\n\ngo 1.22\n",
+			"go.sum":                  "",
+		})
+
+		require.NotNil(t, si)
+		assert.Equal(t, "Go", si.Family)
+	})
+
+	// The generator starts "main" in preference to the SvelteKit build, and
+	// only reads @sveltejs/kit from devDependencies, so neither shape is
+	// one it can build yet.
+	for name, pj := range map[string]string{
+		"with a main field": `{"name": "site", "main": "index.js", "scripts": {"dev": "vite dev", "build": "vite build"},
+			"devDependencies": {"@sveltejs/kit": "^3.2.0"}}`,
+		"kit in dependencies": `{"name": "site", "type": "module", "scripts": {"dev": "vite dev", "build": "vite build"},
+			"dependencies": {"@sveltejs/kit": "^3.2.0"}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			si := scanFiles(t, map[string]string{
+				"package.json":            pj,
+				"src/routes/+page.svelte": "<h1>hi</h1>\n",
+			})
+			assert.Nil(t, si)
+		})
+	}
 }
 
 // A package.json that only serves files for local development still falls

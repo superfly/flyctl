@@ -57,6 +57,50 @@ func detectPortFromSource() int {
 	return 0
 }
 
+// generatedSvelteKitDockerfile matches the label the Dockerfile generator
+// writes, which tells its Dockerfile apart from one the user wrote.
+var generatedSvelteKitDockerfile = regexp.MustCompile(`(?m)^LABEL\s+fly_launch_runtime="SvelteKit"`)
+
+// isSvelteKitWithoutStartScript reports whether package.json is a SvelteKit
+// app the Dockerfile generator can build although it has no start script, as
+// in SvelteKit's starter template. The generator switches the app to
+// adapter-node, runs the build and starts ./build/index.js.
+//
+// It stays narrow so that projects other scanners picked up before keep
+// their detection.
+func isSvelteKitWithoutStartScript(sourceDir string, packageJson map[string]any) bool {
+	// The generator and the family check below only look in devDependencies.
+	devDeps, _ := packageJson["devDependencies"].(map[string]any)
+	if devDeps["@sveltejs/kit"] == nil {
+		return false
+	}
+
+	// The generator starts "main" or "module" in preference to the SvelteKit
+	// build, and neither file is in the image.
+	if packageJson["main"] != nil || packageJson["module"] != nil {
+		return false
+	}
+
+	// An app with its own Dockerfile is launched from that. A Dockerfile the
+	// generator wrote on an earlier run still counts as SvelteKit, so that
+	// resuming a launch sees the same kind of app.
+	if checksPass(sourceDir, fileExists("Containerfile")) {
+		return false
+	}
+	if dockerfile, err := os.ReadFile(filepath.Join(sourceDir, "Dockerfile")); err == nil {
+		if !generatedSvelteKitDockerfile.Match(dockerfile) {
+			return false
+		}
+	}
+
+	// A SvelteKit front end next to a server in another language (a Go
+	// binary that embeds it, say) is launched as that server, as before.
+	return !checksPass(sourceDir, fileExists(
+		"go.mod", "Cargo.toml", "mix.exs", "Gemfile", "requirements.txt",
+		"pyproject.toml", "Pipfile", "deno.json", "deno.jsonc", "index.html",
+	))
+}
+
 // Handle js frameworks separate from other node applications.  Currently the requirements
 // for a framework is pretty low: to have a "start" script.  Because we are actually
 // going to be running a js application to generate a Dockerfile there is one more
@@ -109,11 +153,7 @@ func configureJsFramework(sourceDir string, config *ScannerConfig) (*SourceInfo,
 		deps, _ := packageJson["dependencies"].(map[string]any)
 		isAstro := deps["astro"] != nil && !checksPass(sourceDir, fileExists("Dockerfile", "Containerfile"))
 
-		// SvelteKit's starter template has no start script either; the
-		// Dockerfile generator switches it to adapter-node and runs the build.
-		devDeps, _ := packageJson["devDependencies"].(map[string]any)
-		isSvelteKit := (devDeps["@sveltejs/kit"] != nil || deps["@sveltejs/kit"] != nil) &&
-			!checksPass(sourceDir, fileExists("Dockerfile", "Containerfile"))
+		isSvelteKit := isSvelteKitWithoutStartScript(sourceDir, packageJson)
 
 		// bail if no entrypoint can be found, or if there's a package.json but no start script
 		// (this allows static sites with package.json for dev serving to fall through to configureStatic)
