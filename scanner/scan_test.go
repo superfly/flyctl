@@ -148,12 +148,16 @@ func TestScanGo(t *testing.T) {
 		assert.False(t, si.SkipDeploy)
 	})
 
-	// The generated Dockerfile runs go mod download, which needs go.sum.
-	t.Run("no go.sum skips the deploy", func(t *testing.T) {
+	// A module with no dependencies has no go.sum. The Dockerfile copies
+	// go.mod alone, so launch can go on to deploy.
+	t.Run("no go.sum still deploys", func(t *testing.T) {
 		si := scanFiles(t, map[string]string{"go.mod": "module x\n\ngo 1.22\n"})
 		require.NotNil(t, si)
 
-		assert.True(t, si.SkipDeploy)
+		assert.False(t, si.SkipDeploy)
+		dockerfile := string(sourceFile(t, si, "Dockerfile"))
+		assert.Contains(t, dockerfile, "COPY go.mod ./")
+		assert.NotContains(t, dockerfile, "go.sum")
 	})
 
 	t.Run("invalid go.mod still launches", func(t *testing.T) {

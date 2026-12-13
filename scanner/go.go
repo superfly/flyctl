@@ -16,11 +16,10 @@ func configureGo(sourceDir string, config *ScannerConfig) (*SourceInfo, error) {
 
 	vars := make(map[string]any)
 
-	var skipDeploy bool
-
+	// A module with no dependencies has no go.sum; the Dockerfile template
+	// leaves it out of the COPY, so the app still builds and can deploy.
 	if !absFileExists("go.sum") {
 		vars["skipGoSum"] = true
-		skipDeploy = true
 	}
 
 	gomod, parseErr := parseModfile()
@@ -43,7 +42,6 @@ func configureGo(sourceDir string, config *ScannerConfig) (*SourceInfo, error) {
 		BuildArgs: map[string]string{
 			"GO_VERSION": version,
 		},
-		SkipDeploy: skipDeploy,
 	}
 
 	return s, nil
