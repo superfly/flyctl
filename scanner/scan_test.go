@@ -194,7 +194,22 @@ func TestScanDjangoLocalPythonTooOldForDjango(t *testing.T) {
 		{name: "Django 5 on 3.10", local: "3.10.12", files: map[string]string{"requirements.txt": "Django==5.2\n"}, wantFrom: "3.10"},
 		{name: "Django 5 or later in pyproject on 3.9", local: "3.9.6", files: map[string]string{"pyproject.toml": "[project]\nname = \"x\"\ndependencies = [\"django>=5.2,<6\"]\n"}, wantFrom: "3.12", wantWarn: true},
 		{name: "Django 6 in a Pipfile on 3.11", local: "3.11.9", files: map[string]string{"Pipfile": "[packages]\ndjango = \"==6.0\"\n"}, wantFrom: "3.12", wantWarn: true},
+		{name: "extras", local: "3.9.6", files: map[string]string{"requirements.txt": "Django[argon2]==6.0\n"}, wantFrom: "3.12", wantWarn: true},
+		{name: "greater than", local: "3.9.6", files: map[string]string{"requirements.txt": "Django>5\n"}, wantFrom: "3.12", wantWarn: true},
+		{name: "upper bound first", local: "3.9.6", files: map[string]string{"requirements.txt": "Django<6,>=5.2\n"}, wantFrom: "3.12", wantWarn: true},
+		{name: "hashes", local: "3.9.6", files: map[string]string{"requirements.txt": "django==6.0 \\\n    --hash=sha256:abc\n"}, wantFrom: "3.12", wantWarn: true},
+		{name: "parentheses in pyproject", local: "3.9.6", files: map[string]string{"pyproject.toml": "[project]\nname = \"x\"\ndependencies = [\"x @ git+https://h/x#egg=x\", \"django (>=6.0,<7.0)\"]\n"}, wantFrom: "3.12", wantWarn: true},
+		{name: "Poetry bare version", local: "3.9.6", files: map[string]string{"pyproject.toml": "[tool.poetry]\nname = \"x\"\n[tool.poetry.dependencies]\npython = \"^3.12\"\ndjango = \"6.0\"\n"}, wantFrom: "3.12", wantWarn: true},
+		{name: "Poetry table", local: "3.9.6", files: map[string]string{"pyproject.toml": "[tool.poetry]\nname = \"x\"\n[tool.poetry.dependencies]\nDjango = {version = \"^6.0\"}\n"}, wantFrom: "3.12", wantWarn: true},
+		// The image installs from poetry.lock, so pyproject.toml is what counts.
+		{name: "stale requirements.txt beside poetry.lock", local: "3.9.6", files: map[string]string{
+			"requirements.txt": "Django==4.2\n", "poetry.lock": "",
+			"pyproject.toml": "[tool.poetry]\nname = \"x\"\n[tool.poetry.dependencies]\ndjango = \"^6.0\"\n",
+		}, wantFrom: "3.12", wantWarn: true},
 		// Projects that run on the local Python keep its image.
+		{name: "one line per Python", local: "3.9.6", files: map[string]string{"requirements.txt": "Django==5.2; python_version >= \"3.10\"\nDjango==4.2; python_version < \"3.10\"\n"}, wantFrom: "3.9"},
+		{name: "only an upper bound", local: "3.9.6", files: map[string]string{"pyproject.toml": "[project]\nname = \"x\"\ndescription = \"built with django ~ 5 in mind\"\ndependencies = [\"Django<4\"]\n[dependency-groups]\nnext = [\"django>=6.0a1\"]\n"}, wantFrom: "3.9"},
+		{name: "any version in a Pipfile", local: "3.9.6", files: map[string]string{"Pipfile": "[packages]\ndjango = \"*\"\n"}, wantFrom: "3.9"},
 		{name: "Django 4.2 on 3.9", local: "3.9.18", files: map[string]string{"requirements.txt": "Django==4.2.16\n"}, wantFrom: "3.9"},
 		{name: "unversioned Django on 3.9", local: "3.9.6", files: map[string]string{"requirements.txt": "Django\n"}, wantFrom: "3.9"},
 		{name: "another django package's version", local: "3.9.6", files: map[string]string{"requirements.txt": "Django==4.2\ndjango-environ==6.0\n"}, wantFrom: "3.9"},
