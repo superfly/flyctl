@@ -84,11 +84,9 @@ func (md *machineDeployment) appState(ctx context.Context, existingAppState *App
 		return nil, err
 	}
 
-	if md.strategy == "canary" {
-		// Clear every reappearing target before a sibling can abort planning.
-		for _, machine := range machines {
-			md.canaryProgress.CompareAndDelete(machine.ID, canaryLeaseNotFound)
-		}
+	// Clear every reappearing target before a sibling can abort planning.
+	for _, machine := range machines {
+		md.updateProgress.CompareAndDelete(machine.ID, leaseNotFound)
 	}
 	if existingAppState != nil {
 		for _, machine := range machines {
@@ -123,12 +121,12 @@ type updateMachineSettings struct {
 	outerMachines    map[string]*fly.Machine
 }
 
-type canaryOutcome int
+type updateOutcome int
 
 const (
-	canaryLeaseNotFound canaryOutcome = iota
-	canaryTargetRemoved
-	canaryUpdateApplied
+	leaseNotFound updateOutcome = iota
+	targetRemoved
+	updateApplied
 )
 
 const rollingStrategyMaxConcurrentGroups = 16
@@ -159,6 +157,7 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 	for _, machine := range oldAppState.Machines {
 		oldMachines[machine.ID] = machine
 	}
+	confirmOmissions := md.strategy == "rolling" || md.strategy == "immediate"
 	machineTuples := make([]machinePairing, 0, len(newAppState.Machines))
 	for _, planned := range newAppState.Machines {
 		target := planned
@@ -204,13 +203,31 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 				refreshed.LeaseNonce = ""
 				oldMachines[target.ID] = &refreshed
 			}
-			// Only the outer attempt can supply an owned lease for this exact ID.
-			if outer := settings.outerMachines[target.ID]; outer != nil {
-				oldMachines[target.ID].LeaseNonce = outer.LeaseNonce
+		}
+		// A list or GET never grants a lease. A second refresh after waiting for
+		// replacements can also lose a lease carried by the first refresh.
+		if current := oldMachines[target.ID]; current != nil {
+			outer := settings.outerMachines[target.ID]
+			if outer != nil && (confirmOmissions || target != planned) {
+				current.LeaseNonce = outer.LeaseNonce
+			} else if confirmOmissions {
+				current.LeaseNonce = ""
+			}
+		} else if confirmOmissions {
+			target.LeaseNonce = ""
+		}
+		if confirmOmissions && settings.outerMachines != nil && originalMachines[planned.ID] == nil && originalAppState != nil {
+			// A lease 404 can be followed by a successful refresh. Preserve
+			// that first snapshot for skip_launch, including on later retries.
+			if current := oldMachines[planned.ID]; current != nil {
+				snapshot := *current
+				snapshot.LeaseNonce = ""
+				originalMachines[planned.ID] = &snapshot
+				originalAppState.Machines = append(originalAppState.Machines, &snapshot)
 			}
 		}
 		if md.strategy == "canary" {
-			progress, _ := md.canaryProgress.Load(planned.ID)
+			progress, _ := md.updateProgress.Load(planned.ID)
 			current := oldMachines[target.ID]
 			switch {
 			case current == nil:
@@ -220,14 +237,14 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 					if outer := settings.outerMachines[target.ID]; !stage.(*stagedReplacement).destroyed && outer != nil && outer.LeaseNonce != "" {
 						oldMachines[target.ID] = outer
 					}
-				} else if progress != canaryLeaseNotFound && progress != canaryTargetRemoved {
+				} else if progress != leaseNotFound && progress != targetRemoved {
 					return fmt.Errorf("planned Machine %s missing after canary refresh", planned.ID)
 				}
 			case !current.IsActive() || current.State == fly.MachineStateArchived:
 				return fmt.Errorf("Machine %s is no longer active during canary deployment", target.ID)
-			case progress == canaryTargetRemoved && target.ID == planned.ID:
+			case progress == targetRemoved && target.ID == planned.ID:
 				return fmt.Errorf("removed Machine %s still listed during canary deployment", target.ID)
-			case progress == canaryUpdateApplied:
+			case progress == updateApplied:
 				if !hasDeployUpdate(current.Config, target.Config) && !compareConfigs(ctx, current.Config, target.Config) {
 					return fmt.Errorf("cannot confirm applied canary update on Machine %s", target.ID)
 				}
@@ -261,16 +278,6 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 	)
 
 	machineLogger.initFromMachinePairs(machineTuples)
-
-	machPairByProcessGroup := lo.GroupBy(machineTuples, func(machPair machinePairing) string {
-		if machPair.oldMachine != nil {
-			return machPair.oldMachine.ProcessGroup()
-		} else if machPair.newMachine != nil {
-			return machPair.newMachine.ProcessGroup()
-		} else {
-			return ""
-		}
-	})
 
 	poolSize := md.getPoolSize(len(machineTuples))
 	var updateErr error
@@ -319,6 +326,62 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 			}
 		}
 	}
+
+	if confirmOmissions {
+		for i := range machineTuples {
+			pair := &machineTuples[i]
+			if pair.oldMachine != nil {
+				continue
+			}
+			planned := pair.newMachine
+			// A list omission alone never permits a create. Keep recovery
+			// for a lease 404 or an original we deleted during replacement.
+			progress, _ := md.updateProgress.Load(planned.ID)
+			if progress == leaseNotFound || progress == targetRemoved {
+				continue
+			}
+			if stage, ok := md.stagedReplacements.Load(planned.ID); ok {
+				// The original may already be gone after a lost DELETE
+				// reply. Resume the staged cutover with its original lease.
+				if outer := settings.outerMachines[planned.ID]; !stage.(*stagedReplacement).destroyed && outer != nil && outer.LeaseNonce != "" {
+					pair.oldMachine = outer
+				}
+				continue
+			}
+			nonce := planned.LeaseNonce
+			if outer := settings.outerMachines[planned.ID]; outer != nil {
+				nonce = outer.LeaseNonce
+			}
+			if nonce == "" {
+				return fmt.Errorf("no lease for missing update target %s", planned.ID)
+			}
+			current, err := md.confirmLeasedTarget(ctx, planned, nonce)
+			if err != nil {
+				return err
+			}
+			if progress == updateApplied && !hasDeployUpdate(current.Config, planned.Config) && !compareConfigs(ctx, current.Config, planned.Config) {
+				return fmt.Errorf("cannot confirm applied update on Machine %s", planned.ID)
+			}
+			pair.oldMachine = current
+			if settings.outerMachines == nil {
+				// The outer attempt owns the lease and the pre-deploy snapshot.
+				planned.LeaseNonce = ""
+				pair.originalMachine = current
+				oldMachines[planned.ID] = current
+				oldAppState.Machines = append(oldAppState.Machines, current)
+			}
+		}
+	}
+
+	machPairByProcessGroup := lo.GroupBy(machineTuples, func(machPair machinePairing) string {
+		if machPair.oldMachine != nil {
+			return machPair.oldMachine.ProcessGroup()
+		} else if machPair.newMachine != nil {
+			return machPair.newMachine.ProcessGroup()
+		} else {
+			return ""
+		}
+	})
 
 	if updateErr == nil {
 		updateErr = md.updateMachineGroups(ctx, machPairByProcessGroup, machineLogger)
@@ -545,6 +608,28 @@ func (md *machineDeployment) updateProcessGroup(ctx context.Context, machineTupl
 	return nil
 }
 
+func (md *machineDeployment) confirmLeasedTarget(ctx context.Context, planned *fly.Machine, nonce string) (*fly.Machine, error) {
+	ctx, cancel := context.WithTimeout(ctx, md.waitTimeout)
+	defer cancel()
+	current, err := md.flapsClient.Get(ctx, md.app.Name, planned.ID)
+	if err != nil {
+		return nil, fmt.Errorf("refresh leased Machine %s: %w", planned.ID, err)
+	}
+	if current == nil || current.ID != planned.ID || current.Version == "" ||
+		(current.Version != planned.Version && !hasDeployUpdate(current.Config, planned.Config)) ||
+		current.Region != planned.Region || current.HostStatus != fly.HostStatusOk || current.Config == nil ||
+		!current.IsFlyAppsPlatform() || current.IsReleaseCommandMachine() || current.IsFlyAppsConsole() ||
+		md.machineProcessGroup(current) != md.machineProcessGroup(planned) || planned.State == "replacing" ||
+		(current.State != fly.MachineStateStarted && current.State != fly.MachineStateStopped && current.State != fly.MachineStateSuspended) {
+		return nil, fmt.Errorf("could not confirm leased Machine %s at version %s", planned.ID, planned.Version)
+	}
+
+	restored := *current
+	restored.LeaseNonce = nonce
+
+	return &restored, nil
+}
+
 func (md *machineDeployment) acquireLeases(ctx context.Context, machineTuples []machinePairing, poolSize int, machToLogger *MachineLogger) error {
 	ctx, span := tracing.GetTracer().Start(ctx, "acquire_leases")
 	defer span.End()
@@ -586,10 +671,8 @@ func (md *machineDeployment) acquireLeases(ctx context.Context, machineTuples []
 
 			sl.LogStatus(statuslogger.StatusRunning, fmt.Sprintf("Acquiring lease for %s", machine.ID))
 
-			if md.strategy == "canary" {
-				// A nested lease retry supersedes the previous result, even on conflict.
-				md.canaryProgress.CompareAndDelete(machine.ID, canaryLeaseNotFound)
-			}
+			// A nested lease retry supersedes the previous result, even on conflict.
+			md.updateProgress.CompareAndDelete(machine.ID, leaseNotFound)
 			lease, err := md.acquireMachineLease(ctx, machine.ID)
 			if err != nil {
 				sl.LogStatus(statuslogger.StatusFailure, fmt.Sprintf("Failed to acquire lease for %s: %v", machine.ID, err))
@@ -605,6 +688,9 @@ func (md *machineDeployment) acquireLeases(ctx context.Context, machineTuples []
 				return nil
 			}
 
+			if lease == nil || lease.Data == nil || lease.Data.Nonce == "" {
+				return &unrecoverableError{err: fmt.Errorf("missing lease nonce for Machine %s", machine.ID)}
+			}
 			machine.LeaseNonce = lease.Data.Nonce
 			lm := mach.NewLeasableMachine(md.flapsClient, md.io, md.app.Name, machine, false)
 			lm.StartBackgroundLeaseRefresh(ctx, md.leaseTimeout, md.leaseDelayBetween)
@@ -623,12 +709,10 @@ func (md *machineDeployment) acquireLeases(ctx context.Context, machineTuples []
 		return otherErr
 	}
 	if missingTargetErr != nil {
-		if md.strategy == "canary" {
-			// Only a pure missing-target failure enables recovery. Don't
-			// overwrite an applied update if its phase-two lease fails.
-			for _, id := range missingIDs {
-				md.canaryProgress.LoadOrStore(id, canaryLeaseNotFound)
-			}
+		// Only a pure missing-target failure enables recovery. Don't
+		// overwrite an applied update if a later lease fails.
+		for _, id := range missingIDs {
+			md.updateProgress.LoadOrStore(id, leaseNotFound)
 		}
 		err := &missingLeaseTargetError{err: missingTargetErr}
 		tracing.RecordError(ctx, span, err, "lease targets disappeared")
@@ -775,9 +859,7 @@ func (md *machineDeployment) updateMachineWChecks(ctx context.Context, oldMachin
 		return err
 	}
 
-	if md.strategy == "canary" {
-		md.canaryProgress.Store(plannedID, canaryUpdateApplied)
-	}
+	md.updateProgress.Store(plannedID, updateApplied)
 	checkErr := md.checkUpdatedMachine(ctx, oldMachine, machine, skipLaunch, sl, io, healthcheckResult)
 	if lease != nil {
 		// A fallback create owns this lease only for its readiness checks.

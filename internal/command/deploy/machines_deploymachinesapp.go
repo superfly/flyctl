@@ -1203,9 +1203,7 @@ func (md *machineDeployment) updateMachineByReplace(ctx context.Context, e *mach
 		return err
 	}
 
-	if md.strategy == "canary" {
-		md.canaryProgress.Store(lm.Machine().ID, canaryTargetRemoved)
-	}
+	md.updateProgress.Store(lm.Machine().ID, targetRemoved)
 
 	// Acquire a lease on the new machine to ensure external factors can't stop or update it
 	// while we wait for its state and/or health checks
