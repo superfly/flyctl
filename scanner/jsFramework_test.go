@@ -152,6 +152,10 @@ func TestScanSvelteKitWithoutStartScript(t *testing.T) {
 			"devDependencies": {"@sveltejs/kit": "^3.2.0"}}`,
 		"a bare vite dev script": `{"name": "site", "type": "module", "scripts": {"dev": "vite", "build": "vite build"},
 			"devDependencies": {"@sveltejs/kit": "^3.2.0"}}`,
+		"no build script": `{"name": "site", "type": "module", "scripts": {"dev": "vite dev"},
+			"devDependencies": {"@sveltejs/kit": "^3.2.0"}}`,
+		"another adapter": `{"name": "site", "type": "module", "scripts": {"dev": "vite dev", "build": "vite build"},
+			"devDependencies": {"@sveltejs/adapter-static": "^3.0.0", "@sveltejs/kit": "^3.2.0"}}`,
 		"kit in dependencies": `{"name": "site", "type": "module", "scripts": {"dev": "vite dev", "build": "vite build"},
 			"dependencies": {"@sveltejs/kit": "^3.2.0"}}`,
 	} {

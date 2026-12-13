@@ -83,11 +83,28 @@ func isSvelteKitWithoutStartScript(packageJson map[string]any) bool {
 		return false
 	}
 
-	// With this exact dev script the generator serves the app from nginx as
-	// a plain Vite site instead.
+	// The generator only builds the app when there is a build script, and
+	// with a dev script of exactly "vite" it serves a plain Vite site from
+	// nginx instead.
 	scripts, _ := packageJson["scripts"].(map[string]any)
+	if scripts["build"] == nil || scripts["dev"] == "vite" {
+		return false
+	}
 
-	return scripts["dev"] != "vite"
+	// The generator replaces the configured adapter with adapter-node. That
+	// is what the starter's adapter-auto is for; a project that chose a
+	// static, Cloudflare or other adapter is left alone.
+	deps, _ := packageJson["dependencies"].(map[string]any)
+	for _, section := range []map[string]any{deps, devDeps} {
+		for name := range section {
+			if strings.HasPrefix(name, "@sveltejs/adapter-") &&
+				name != "@sveltejs/adapter-auto" && name != "@sveltejs/adapter-node" {
+				return false
+			}
+		}
+	}
+
+	return true
 }
 
 // Handle js frameworks separate from other node applications.  Currently the requirements
