@@ -524,9 +524,9 @@ func pushDir(ctx context.Context, log *transferLog, target remotePath, localDir,
 	sort.Strings(dirs)
 
 	// The directories go to xargs on stdin, NUL-separated, rather than as
-	// arguments: the API takes at most 128 arguments to a command, Sprites 2
-	// also limits how long its request URL can be, and a tree can have any
-	// number of empty directories.
+	// arguments: Sprites 2 takes at most 128 arguments to a command and also
+	// limits how long its request URL can be, and a tree can have any number
+	// of empty directories.
 	var list bytes.Buffer
 	for _, dir := range dirs {
 		list.WriteString(dir)
