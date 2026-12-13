@@ -26,7 +26,9 @@ Paths starting with /v1/ are used as given. Other paths are resolved against
 the target sprite when there is one, so /checkpoints becomes
 /v1/sprites/<sprite>/checkpoints, and against /v1 otherwise.
 
-Everything after the path is passed to curl.
+Everything after the path is passed to curl. When the output is piped, curl
+runs with -sS, so it prints errors but no progress meter or warnings; pass
+--no-silent to get them back.
 `
 	)
 
@@ -86,7 +88,16 @@ func runAPI(ctx context.Context, s *session) error {
 
 	fmt.Fprintf(ios.ErrOut, "URL: %s\n\n", url)
 
-	cmd := exec.CommandContext(ctx, curl, append([]string{"-H", "@" + header.Name(), url}, curlArgs...)...)
+	// curl prints a progress meter when its output is piped. -sS drops it,
+	// and curl's warnings, but keeps its errors. On a terminal curl is left
+	// as it is, so warnings such as the one about binary output still show.
+	// Options after it, such as -v, still apply.
+	curlFlags := []string{"-H", "@" + header.Name(), url}
+	if !ios.IsStdoutTTY() {
+		curlFlags = append([]string{"-sS"}, curlFlags...)
+	}
+
+	cmd := exec.CommandContext(ctx, curl, append(curlFlags, curlArgs...)...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = ios.Out
 	cmd.Stderr = ios.ErrOut

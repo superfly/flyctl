@@ -1227,6 +1227,101 @@ func TestConnectorsRunSpriteEnvInTheSprite(t *testing.T) {
 	assert.Equal(t, "{\"error\":\"gateway down\"}\n", e.errOut.String())
 }
 
+// A sprite-env from before the connectors command gets a plain error rather
+// than its own usage hint. The backend doesn't decide this: Sprites 1's
+// sprite-env gains the command in a later image.
+func TestConnectorsOldSpriteEnv(t *testing.T) {
+	api := newSpritesAPI(t)
+	api.addSprite("dev").info["backend"] = "sprites_1"
+	api.exec = func(c *execConn) {
+		c.stderr("error: unknown command: connectors (try 'sprite-env help')\n")
+		c.exit(1)
+	}
+
+	for _, asJSON := range []bool{false, true} {
+		args := []string{"--sprite", "dev"}
+		if asJSON {
+			args = append(args, "--json")
+		}
+
+		e := newEnv(t, newConnectorsList(), args...)
+		err := runConnectors("list")(e.ctx, api.session())
+
+		require.EqualError(t, err, "connectors is not available for sprite dev yet: its sprite-env has no connectors command")
+		assert.Empty(t, e.out.String())
+		assert.Empty(t, e.errOut.String())
+	}
+}
+
+// With --json, a failing sprite-env's stdout, stderr and exit status all
+// come through, and stderr stays out of the JSON on success.
+func TestConnectorsJSONPassesOutputThrough(t *testing.T) {
+	api := newSpritesAPI(t)
+	api.addSprite("dev")
+	api.exec = func(c *execConn) {
+		c.stdout("{\"error\":\"gateway down\"}\n")
+		c.stderr("error: could not fetch https://gw.test/v1/gateway/list\n")
+		c.exit(1)
+	}
+
+	e := newEnv(t, newConnectorsList(), "--sprite", "dev", "--json")
+	err := runConnectors("list")(e.ctx, api.session())
+	assert.Equal(t, 1, exitCode(t, err))
+	assert.Equal(t, "{\"error\":\"gateway down\"}\n", e.out.String())
+	assert.Equal(t, "error: could not fetch https://gw.test/v1/gateway/list\n", e.errOut.String())
+
+	api.exec = func(c *execConn) {
+		c.stderr("w\n")
+		c.stdout("{\"connections\":[],\"available\":[]}\n")
+		c.exit(0)
+	}
+
+	e = newEnv(t, newConnectorsList(), "--sprite", "dev", "--json")
+	require.NoError(t, runConnectors("list")(e.ctx, api.session()))
+	assert.JSONEq(t, `{"connections":[],"available":[]}`, e.out.String())
+	assert.Equal(t, "w\n", e.errOut.String())
+}
+
+func TestOldSpriteEnvFilter(t *testing.T) {
+	for _, tc := range []struct {
+		writes  []string
+		matched bool
+		out     string
+	}{
+		{[]string{"error: unknown command: connectors (try 'sprite-env help')\n"}, true, ""},
+		{[]string{"error: unknown ", "command: connectors (try", " 'sprite-env help')\n"}, true, ""},
+		{[]string{"x\n", "error: unknown command: connectors\n"}, false, "x\nerror: unknown command: connectors\n"},
+		{[]string{"error: could not fetch the list\n"}, false, "error: could not fetch the list\n"},
+		{[]string{"short"}, false, "short"},
+	} {
+		var out strings.Builder
+		f := &oldSpriteEnvFilter{w: &out}
+
+		for _, w := range tc.writes {
+			_, err := f.Write([]byte(w))
+			require.NoError(t, err)
+		}
+
+		f.flush()
+		assert.Equal(t, tc.matched, f.matched, tc.writes)
+		assert.Equal(t, tc.out, out.String(), tc.writes)
+	}
+}
+
+// A Sprites 1 sprite whose sprite-env has the command works like any other.
+func TestConnectorsWorkOnSprites1WithNewSpriteEnv(t *testing.T) {
+	api := newSpritesAPI(t)
+	api.addSprite("dev").info["backend"] = "sprites_1"
+	api.exec = func(c *execConn) {
+		c.stdout("{\"connections\":[],\"available\":[]}\n")
+		c.exit(0)
+	}
+
+	e := newEnv(t, newConnectorsList(), "--sprite", "dev", "--json")
+	require.NoError(t, runConnectors("list")(e.ctx, api.session()))
+	assert.JSONEq(t, `{"connections":[],"available":[]}`, e.out.String())
+}
+
 func TestConnectorsInvalidArgsKeepStdoutEmpty(t *testing.T) {
 	for _, tc := range []struct {
 		args []string

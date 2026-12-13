@@ -31,22 +31,38 @@ func (p *PostgresPlan) Provider() any {
 	return nil
 }
 
+// NormalizeDBFlag canonicalizes the --db flag to "true" (default postgres),
+// "mpg" (managed postgres), "upg" (unmanaged postgres), or "" when postgres
+// is disabled. The second return value is false for unrecognized values.
+func NormalizeDBFlag(dbFlag string) (normalized string, ok bool) {
+	switch dbFlag {
+	case "", "false", "0", "no":
+		return "", true
+	case "true", "1", "yes":
+		return "true", true
+	case "mpg", "managed":
+		return "mpg", true
+	case "upg", "unmanaged", "legacy":
+		return "upg", true
+	default:
+		return "", false
+	}
+}
+
 // DefaultPostgres returns the default postgres configuration, with support for forcing postgres type and interactive region selection
 func DefaultPostgres(ctx context.Context, plan *LaunchPlan, mpgEnabled bool) (PostgresPlan, error) {
 	io := iostreams.FromContext(ctx)
 	isInteractive := io != nil && io.IsInteractive()
 
-	// Check the --db flag value to determine postgres type preference
-	dbFlag := flag.GetString(ctx, "db")
+	// Check the --db flag value to determine postgres type preference.
+	// Unrecognized values were already rejected by validatePostgresFlags.
+	dbFlag, _ := NormalizeDBFlag(flag.GetString(ctx, "db"))
 
-	// Normalize db flag values
 	var forceType string
 	switch dbFlag {
-	case "true", "1", "yes":
-		forceType = "default" // Use default behavior
-	case "mpg", "managed":
+	case "mpg":
 		forceType = "managed" // Force managed postgres
-	case "upg", "unmanaged", "legacy":
+	case "upg":
 		forceType = "unmanaged" // Force unmanaged postgres
 	default:
 		forceType = "default" // Default behavior for empty or unrecognized values
