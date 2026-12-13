@@ -194,6 +194,68 @@ fi`)
 	}
 }
 
+// Adding the generator to the project can fail on the project's own
+// dependencies. The generator doesn't need to be installed there to run.
+func TestNodeGeneratorFallsBackToNpx(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses shell fixtures")
+	}
+	originalPackage := packageJson
+	t.Cleanup(func() { packageJson = originalPackage })
+
+	const npm = `#!/bin/sh
+if [ "$1" = view ]; then
+  echo '{"version":"0.7.15","engines":{"node":">=16.0.0"}}'
+  exit 0
+fi
+echo "$*" >> calls
+echo 'npm error code EUNSUPPORTEDPROTOCOL' >&2
+echo 'npm error Unsupported URL Type "workspace:": workspace:*' >&2
+exit 1`
+
+	for _, tc := range []struct {
+		name, npx, wantError, wantCalls string
+	}{
+		{
+			name:      "npx generates the Dockerfile",
+			npx:       "#!/bin/sh\necho run \"$@\" >> calls\necho 'FROM scratch' > Dockerfile\n",
+			wantCalls: "install --save-dev @flydotio/dockerfile@0.7.15\nrun --yes @flydotio/dockerfile@0.7.15 --port=8080\n",
+		},
+		{
+			name:      "npx fails too",
+			npx:       "#!/bin/sh\necho run \"$@\" >> calls\nexit 1\n",
+			wantError: "workspace:*",
+			wantCalls: "install --save-dev @flydotio/dockerfile@0.7.15\nrun --yes @flydotio/dockerfile@0.7.15 --port=8080\n",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			require.NoError(t, os.Mkdir("node_modules", 0o755))
+			require.NoError(t, os.WriteFile("package.json", []byte(`{"scripts":{"start":"node app.js"},"dependencies":{"shared":"workspace:*"}}`), 0o644))
+			bin := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "node"), []byte("#!/bin/sh\necho v22.0.0\n"), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "npm"), []byte(npm), 0o755))
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "npx"), []byte(tc.npx), 0o755))
+			t.Setenv("PATH", bin)
+
+			info, err := configureJsFramework(".", &ScannerConfig{})
+			require.NoError(t, err)
+			require.NotNil(t, info)
+			err = info.Callback("node-app", info, &plan.LaunchPlan{}, []string{"--port=8080"})
+			if tc.wantError == "" {
+				require.NoError(t, err)
+				require.FileExists(t, "Dockerfile")
+			} else {
+				require.ErrorContains(t, err, "failed to install @flydotio/dockerfile")
+				require.ErrorContains(t, err, tc.wantError)
+			}
+			calls, err := os.ReadFile("calls")
+			require.NoError(t, err)
+			require.Equal(t, tc.wantCalls, string(calls))
+		})
+	}
+}
+
 func TestNodeGeneratorRegistryCommands(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("uses shell fixtures")

@@ -317,6 +317,30 @@ func configureJsFramework(sourceDir string, config *ScannerConfig) (*SourceInfo,
 	return srcInfo, nil
 }
 
+// runGeneratorWithNpx runs the Dockerfile generator without adding it to the
+// project. Adding it can fail for reasons that have nothing to do with the
+// generator: "workspace:" dependencies npm can't read, peer dependency
+// conflicts, a native module that won't compile. It reports whether a
+// Dockerfile was generated; on false the caller returns the install error.
+func runGeneratorWithNpx(spec string, flags []string, srcInfo *SourceInfo) bool {
+	fmt.Printf("Couldn't add %s to this project, so running it with npx instead.\n", nodeGenerator)
+
+	cmd := exec.Command("npx", append([]string{"--yes", spec}, flags...)...)
+	err := runGenerator(cmd, !srcInfo.NonInteractive)
+
+	var exitError *exec.ExitError
+	if errors.As(err, &exitError) && exitError.ExitCode() == 42 {
+		// the existing Dockerfile has errors which will prevent deployment
+		srcInfo.SkipDeploy = true
+		srcInfo.DeployDocs = "Correct the errors and run 'fly deploy' to deploy your app."
+		fmt.Println()
+
+		return true
+	}
+
+	return err == nil
+}
+
 func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchPlan, flags []string) error {
 	// create temporary fly.toml for merge purposes
 	flyToml := "fly.toml"
@@ -385,6 +409,9 @@ func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchP
 			}
 		}
 
+		// set when the generator couldn't be added to the project and ran from npx instead
+		ranWithNpx := false
+
 		// install/run command
 		if declared == "" || args[0] == "npx" {
 			args = append(args, spec)
@@ -402,14 +429,17 @@ func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchP
 					srcInfo.SkipDeploy = true
 					srcInfo.DeployDocs = "Correct the errors and run 'fly deploy' to deploy your app."
 					fmt.Println()
-				} else {
+				} else if args[0] == "npx" || args[0] == "bun" || exitError != nil && exitError.ExitCode() == -1 || !runGeneratorWithNpx(spec, flags, srcInfo) {
+					// already npx, no npx with bun, stopped by a signal, or npx failed as well
 					return nodeGeneratorError(err, "failed to install @flydotio/dockerfile")
+				} else {
+					ranWithNpx = true
 				}
 			}
 		}
 
 		// run the package if we haven't already
-		if args[0] != "npx" {
+		if args[0] != "npx" && !ranWithNpx {
 			// determine whether we need bunx or npx
 			var xcmd string
 
