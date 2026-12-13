@@ -173,11 +173,11 @@ primary_region = "%s"
 
 	f.Fly("launch --no-deploy --copy-config --generate-name -o %s", f.OrgSlug())
 	toml = f.UnmarshalFlyToml()
-	generatedName := toml["app"]
-	f.Cleanup(func() {
-		f.Fly("apps destroy -y %s", generatedName)
-	})
-	require.NotEqual(f, appName3, toml["app"])
+	generatedName, ok := toml["app"].(string)
+	require.True(f, ok)
+	require.NotEmpty(f, generatedName)
+	require.NotEqual(f, appName3, generatedName)
+	f.CleanupApp(generatedName)
 }
 
 // test --vm-size sets the machine guest on first deploy

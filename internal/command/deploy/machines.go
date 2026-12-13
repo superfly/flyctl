@@ -138,8 +138,8 @@ type machineDeployment struct {
 	pendingLaunches sync.Map
 	// stagedReplacements maps original IDs to create-first cutovers still in progress.
 	stagedReplacements sync.Map
-	// canaryProgress records per-planned-ID outcomes across parallel updates and retries.
-	canaryProgress sync.Map
+	// updateProgress records per-planned-ID outcomes across parallel updates and retries.
+	updateProgress sync.Map
 
 	// apiClient is a client to use web GraphQL.
 	apiClient webClient
