@@ -10,6 +10,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/miekg/dns"
@@ -106,6 +107,7 @@ func TestProbeAfterGatewayLostSession(t *testing.T) {
 	require.NoError(t, gateway.IpcSet("replace_peers=true\n"+peer))
 	_, err = tunnel.Probe(ctx)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.NotZero(t, tunnel.lastProbeTimeout)
 	require.Zero(t, tunnel.lastProbeHandshake, "a timeout alone should not send anything")
 	_, err = tunnel.Probe(ctx)
 	require.NoError(t, err)
@@ -132,7 +134,7 @@ func localProbeTunnel(t *testing.T) *Tunnel {
 
 func TestProbeDNSExchange(t *testing.T) {
 	tunnel := localProbeTunnel(t)
-	tunnel.lastProbeSuccess = time.Now()
+	tunnel.probeSuccesses = 1
 	listener, err := tunnel.net.ListenTCP(&net.TCPAddr{IP: tunnel.dnsIP, Port: 53})
 	require.NoError(t, err)
 	defer listener.Close()
@@ -187,12 +189,39 @@ func TestProbeDNSExchange(t *testing.T) {
 	require.True(t, tunnel.retryProbeHandshake(t.Context()))
 }
 
+func TestProbeTimeoutOrdering(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var tunnel Tunnel
+		ctx := t.Context()
+		tunnel.probeSuccesses = 1
+
+		// All three probes start in the same clock tick. Only the last
+		// one starts after the successful lookup.
+		first, _ := tunnel.beginProbe(ctx)
+		second, _ := tunnel.beginProbe(ctx)
+		tunnel.finishProbe(second, nil, true)
+		next, _ := tunnel.beginProbe(ctx)
+
+		time.Sleep(5 * time.Second)
+		tunnel.finishProbe(first, context.DeadlineExceeded, true)
+		require.Zero(t, tunnel.lastProbeTimeout, "a concurrent success supersedes the timeout")
+		tunnel.finishProbe(next, context.DeadlineExceeded, true)
+		require.NotZero(t, tunnel.lastProbeTimeout, "the next timeout must count")
+	})
+}
+
+func (t *Tunnel) retryProbeHandshake(ctx context.Context) bool {
+	_, retried := t.beginProbe(ctx)
+
+	return retried
+}
+
 func TestProbeHandshakeLimits(t *testing.T) {
 	tunnel := localProbeTunnel(t)
 	ctx := t.Context()
 	tunnel.lastProbeTimeout = time.Now()
 	require.False(t, tunnel.retryProbeHandshake(ctx), "cold tunnel")
-	tunnel.lastProbeSuccess = time.Now().Add(-time.Minute)
+	tunnel.probeSuccesses = 1
 	tunnel.lastProbeTimeout = time.Time{}
 	_, err := tunnel.Probe(ctx)
 	require.Error(t, err)
