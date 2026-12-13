@@ -258,17 +258,19 @@ In this case, you can specify which settings file to use when running the Django
 			settings := djangoComments.ReplaceAllString(string(data), "")
 
 			// startproject leaves ALLOWED_HOSTS empty, and Django then answers
-			// every request to the app's hostname with a 400.
-			if !warnedAllowedHosts && djangoEmptyAllowedHosts.MatchString(settings) {
+			// every request to the app's hostname with a 400. This goes in
+			// Notice because DeployDocs is only printed when launch doesn't deploy.
+			if !warnedAllowedHosts && djangoAllowedHostsIsEmpty(settings) {
 				warnedAllowedHosts = true
-				s.DeployDocs = s.DeployDocs + fmt.Sprintf(`
-'ALLOWED_HOSTS' is empty in '%s', so Django will answer requests to your app with "Bad Request (400)".
-Add your app's hostname to it and run 'fly deploy', for example:
+				s.Notice += fmt.Sprintf(`
+%s 'ALLOWED_HOSTS' is empty in '%s', so Django will answer requests to your app with "Bad Request (400)".
+Add your app's hostname below that line and run 'fly deploy', for example:
 
-    ALLOWED_HOSTS = [f"{os.environ.get('FLY_APP_NAME')}.fly.dev"]
+    if os.environ.get("FLY_APP_NAME"):
+        ALLOWED_HOSTS.append(f"{os.environ['FLY_APP_NAME']}.fly.dev")
 
 (with 'import os' at the top of the file)
-`, settingsPath)
+`, aurora.Yellow("[WARNING]"), settingsPath)
 			}
 
 			if djangoRootSetting.MatchString(settings) {
@@ -392,11 +394,18 @@ For detailed documentation, see https://fly.dev/docs/django/
 	return s, nil
 }
 
+// djangoEmptyAllowedHosts matches the ALLOWED_HOSTS that startproject writes.
+var djangoEmptyAllowedHosts = regexp.MustCompile(`(?m)^ALLOWED_HOSTS\s*=\s*\[\s*\]\s*$`)
+
+// djangoAllowedHostsIsEmpty reports whether settings (with comments removed)
+// leaves ALLOWED_HOSTS as the empty list. Any other mention of the name
+// (an append, a +=, a second assignment) may fill it in, so that counts as set.
+func djangoAllowedHostsIsEmpty(settings string) bool {
+	return djangoEmptyAllowedHosts.MatchString(settings) && strings.Count(settings, "ALLOWED_HOSTS") == 1
+}
+
 // Match relative to the build context, which can differ from the current
 // directory when launching with --path.
-// djangoEmptyAllowedHosts matches the ALLOWED_HOSTS that startproject writes.
-var djangoEmptyAllowedHosts = regexp.MustCompile(`(?m)^ALLOWED_HOSTS\s*=\s*\[\s*\]`)
-
 func djangoSettingsFiles(sourceDir, pattern string) ([]string, error) {
 	glob, err := zglob.New(pattern)
 	if err != nil {

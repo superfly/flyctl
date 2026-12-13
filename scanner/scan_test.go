@@ -183,6 +183,11 @@ func TestScanDjangoWarnsAboutEmptyAllowedHosts(t *testing.T) {
 		{name: "hosts set", settings: "ALLOWED_HOSTS = [\"example.fly.dev\"]\n", want: false},
 		{name: "hosts from the environment", settings: "ALLOWED_HOSTS = env.list(\"ALLOWED_HOSTS\")\n", want: false},
 		{name: "commented out", settings: "# ALLOWED_HOSTS = []\nALLOWED_HOSTS = [\"*\"]\n", want: false},
+		{name: "empty with a trailing comment", settings: "ALLOWED_HOSTS = []  # set me\n", want: true},
+		{name: "appended to later", settings: "ALLOWED_HOSTS = []\nif os.environ.get(\"FLY_APP_NAME\"):\n    ALLOWED_HOSTS.append(os.environ[\"FLY_APP_NAME\"] + \".fly.dev\")\n", want: false},
+		{name: "extended later", settings: "ALLOWED_HOSTS = []\nALLOWED_HOSTS += env.list(\"HOSTS\")\n", want: false},
+		{name: "empty list plus more", settings: "ALLOWED_HOSTS = [] + env.list(\"HOSTS\")\n", want: false},
+		{name: "conditional", settings: "ALLOWED_HOSTS = [] if DEBUG else [\"example.com\"]\n", want: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			si := scanFiles(t, map[string]string{
@@ -192,10 +197,13 @@ func TestScanDjangoWarnsAboutEmptyAllowedHosts(t *testing.T) {
 			require.NotNil(t, si)
 
 			if tc.want {
-				assert.Contains(t, si.DeployDocs, "'ALLOWED_HOSTS' is empty in '"+filepath.Join("mysite", "settings.py")+"'")
+				// Notice is printed whether or not launch deploys; DeployDocs
+				// is only printed when it doesn't.
+				assert.Contains(t, si.Notice, "'ALLOWED_HOSTS' is empty in '"+filepath.Join("mysite", "settings.py")+"'")
 			} else {
-				assert.NotContains(t, si.DeployDocs, "ALLOWED_HOSTS")
+				assert.NotContains(t, si.Notice, "ALLOWED_HOSTS")
 			}
+			assert.NotContains(t, si.DeployDocs, "ALLOWED_HOSTS")
 			assert.False(t, si.SkipDeploy)
 		})
 	}
