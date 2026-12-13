@@ -68,9 +68,10 @@ func (c *Config) Validate(ctx context.Context) (err error, extra_info string) {
 	return nil, extra_info
 }
 
-// ForRestartValidation leaves local sources out of the validation copy.
-// Restarts use the deployed Machine config and keep the original release definition.
-func (c Config) ForRestartValidation() *Config {
+// WithoutLocalSources returns a validation copy for operations that don't
+// rebuild Machines from project files, such as restarts and remote consoles.
+func (c Config) WithoutLocalSources() *Config {
+	c.Files = nil
 	c.MachineConfig = ""
 	if c.Experimental != nil {
 		experimental := *c.Experimental

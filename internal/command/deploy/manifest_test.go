@@ -9,6 +9,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/appconfig"
 )
 
@@ -17,6 +18,34 @@ func TestManifest(t *testing.T) {
 	var buf bytes.Buffer
 	m.Encode(&buf)
 	assert.Contains(t, buf.String(), "{")
+}
+
+func TestManifestStoredRelease(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.WriteFile("settings", []byte("unrelated"), 0o600))
+	cfg, err := appconfig.FromDefinition(&fly.Definition{
+		"app":   "sample",
+		"files": []any{map[string]any{"guest_path": "/config", "local_path": "settings"}},
+	})
+	require.NoError(t, err)
+	override := &fly.File{GuestPath: "/config", RawValue: new("b2s=")}
+	for _, files := range [][]*fly.File{nil, {override}} {
+		var buf bytes.Buffer
+		require.NoError(t, NewManifest("sample", cfg, MachineDeploymentArgs{Files: files}).Encode(&buf))
+		saved, err := manifestFromReader(&buf)
+		require.NoError(t, err)
+		ctx := appconfig.WithConfig(t.Context(), saved.Config)
+		got, err := determineAppConfigForMachines(ctx, argsFromManifest(saved, nil))
+		if files == nil {
+			require.ErrorContains(t, err, "stored release")
+
+			continue
+		}
+		require.NoError(t, err)
+		m, err := got.ToMachineConfig("app", nil)
+		require.NoError(t, err)
+		require.Equal(t, files, m.Files)
+	}
 }
 
 func TestManifestComposePath(t *testing.T) {

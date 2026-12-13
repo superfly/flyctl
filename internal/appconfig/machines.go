@@ -265,6 +265,9 @@ func (c *Config) updateMachineConfig(src *fly.MachineConfig) (*fly.MachineConfig
 	// with --config. Bind mounts are relative to the selected Compose file.
 	composePath := ""
 	if c.Build != nil && c.Build.Compose != nil {
+		if c.IsStoredRelease() {
+			return nil, fmt.Errorf("stored release cannot load Compose files. Deploy with a local fly.toml")
+		}
 		composePath = c.DetectComposeFile()
 	}
 	if err := containerconfig.ParseContainerConfig(mConfig, c.projectDir, composePath, appMachineConfig, c.Container, c.fileOverrides); err != nil {
@@ -400,7 +403,13 @@ func (c *Config) updateMachineConfig(src *fly.MachineConfig) (*fly.MachineConfig
 	// StopConfig
 	c.tomachineSetStopConfig(mConfig)
 
-	// Files
+	// Scale can create the first Machine in a group directly from a release,
+	// without the deploy step that merges files and explicit overrides.
+	if c.IsStoredRelease() && c.MergedFiles == nil {
+		if err := c.MergeFiles(c.fileOverrides); err != nil {
+			return nil, err
+		}
+	}
 	mConfig.Files = nil
 	fly.MergeFiles(mConfig, c.MergedFiles)
 

@@ -27,6 +27,9 @@ var errDirectory = errors.New("expected a regular file, got a directory")
 type Directory struct {
 	dir      string
 	selected string
+
+	// A stored release has no local project, even when the caller is in one.
+	StoredRelease bool
 }
 
 // At uses dir as the root for an explicitly selected project.
@@ -48,6 +51,9 @@ func (d Directory) ReadConfig(name string) ([]byte, error) {
 }
 
 func (d Directory) read(base, name string, limit int64) ([]byte, error) {
+	if d.StoredRelease {
+		return nil, fmt.Errorf("stored release cannot read local file %q. Deploy with a local fly.toml", name)
+	}
 	path := name
 	if !filepath.IsAbs(name) && base != "." && base != "" {
 		if filepath.VolumeName(name) != "" || strings.HasPrefix(name, "/") || strings.HasPrefix(name, `\`) {
@@ -76,6 +82,10 @@ func (d Directory) read(base, name string, limit int64) ([]byte, error) {
 		// the project. Translate those links without leaving this root.
 		path, err = d.resolveLinks(root, path)
 		if err != nil {
+			if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
+				return nil, fmt.Errorf("project file %q: %w", name, err)
+			}
+
 			return nil, fmt.Errorf("project file %q must resolve inside the project: %w", name, err)
 		}
 		info, err = root.Stat(path)
@@ -127,8 +137,13 @@ func (d Directory) projectPath(rootDir, path string) (string, error) {
 }
 
 func projectSuffix(dir, path string) (string, bool) {
-	prefix := strings.TrimSuffix(filepath.ToSlash(dir), "/") + "/"
-	suffix, ok := strings.CutPrefix(filepath.ToSlash(path), prefix)
+	base := strings.TrimSuffix(filepath.ToSlash(dir), "/")
+	path = filepath.ToSlash(path)
+	if strings.TrimSuffix(path, "/") == base {
+		return ".", true
+	}
+	suffix, ok := strings.CutPrefix(path, base+"/")
+
 	return filepath.FromSlash(strings.TrimLeft(suffix, "/")), ok
 }
 

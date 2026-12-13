@@ -370,16 +370,19 @@ func computeActions(appName string, machines []*fly.Machine, expectedGroupCounts
 			continue
 		}
 
-		mConfig, err := defaults.ToMachineConfig(groupName)
-		if err != nil {
-			return nil, err
-		}
-
 		groupRegions := regions
 		if len(groupRegions) == 0 {
 			groupRegions = []string{defaults.appConfig.PrimaryRegion}
 		}
 		regionDiffs, err := convergeGroupCounts(expected, nil, groupRegions, maxPerRegion)
+		if err != nil {
+			return nil, err
+		}
+
+		if len(regionDiffs) == 0 {
+			continue
+		}
+		mConfig, err := defaults.ToMachineConfig(groupName)
 		if err != nil {
 			return nil, err
 		}

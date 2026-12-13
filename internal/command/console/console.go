@@ -197,6 +197,7 @@ func runConsole(ctx context.Context) error {
 		if err != nil {
 			return fmt.Errorf("failed to fetch app config from backend: %w", err)
 		}
+		appConfig = appConfig.WithoutLocalSources()
 	}
 
 	if err, extraInfo := appConfig.Validate(ctx); err != nil {

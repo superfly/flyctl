@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	fly "github.com/superfly/fly-go"
 )
 
 func TestMachineFilesMonorepo(t *testing.T) {
@@ -49,9 +50,13 @@ func TestMachineFilesMonorepo(t *testing.T) {
 }
 
 func TestMachineFilesRejectExternalSources(t *testing.T) {
-	dir := t.TempDir()
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "project")
+	require.NoError(t, os.Mkdir(dir, 0o700))
 	t.Chdir(dir)
-	target := filepath.Join(t.TempDir(), "other")
+	require.NoError(t, os.WriteFile("../other.json", []byte("{}"), 0o600))
+	require.NoError(t, os.WriteFile("../other.yaml", []byte("services:\n  web:\n    image: example\n"), 0o600))
+	target := filepath.Join(parent, "other")
 	require.NoError(t, os.WriteFile(target, []byte("fixture"), 0o600))
 	cfg := NewConfig()
 	cfg.SetConfigFilePath(filepath.Join(dir, "fly.toml"))
@@ -71,4 +76,32 @@ func TestMachineFilesRejectExternalSources(t *testing.T) {
 		_, err = cfg.ToMachineConfig("app", nil)
 		require.ErrorContains(t, err, "project", conf)
 	}
+}
+
+func TestStoredReleaseSources(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.WriteFile("machine.json", []byte("{}"), 0o600))
+	require.NoError(t, os.WriteFile("compose.yaml", []byte("services:\n  web:\n    image: example\n"), 0o600))
+	require.NoError(t, os.WriteFile("settings", []byte("unrelated"), 0o600))
+	for _, data := range []fly.Definition{
+		{"machine_config": "machine.json"},
+		{"experimental": map[string]any{"machine_config": "machine.json"}},
+		{"build": map[string]any{"compose": map[string]any{"file": "compose.yaml"}}},
+		{"machine_config": `{"files":[{"guest_path":"/cfg","local_path":"settings"}]}`},
+	} {
+		cfg, err := FromDefinition(&data)
+		require.NoError(t, err)
+		cfg.SetWorkingDirectory(".")
+		_, err = cfg.PreviewMachineConfig(t.Context(), "app")
+		require.ErrorContains(t, err, "stored release", data)
+		err, details := cfg.WithoutLocalSources().Validate(t.Context())
+		require.NoError(t, err, details)
+		_, err = cfg.ToMachineConfig("app", nil)
+		require.ErrorContains(t, err, "stored release", data)
+	}
+	cfg, err := cfgFromJSON(`{"files":[{"guest_path":"/a","raw_value":"ok"},{"guest_path":"/b","secret_name":"B"}]}`)
+	require.NoError(t, err)
+	m, err := cfg.ToMachineConfig("app", nil)
+	require.NoError(t, err)
+	require.Equal(t, []*fly.File{{GuestPath: "/a", RawValue: new("b2s=")}, {GuestPath: "/b", SecretName: new("B")}}, m.Files)
 }

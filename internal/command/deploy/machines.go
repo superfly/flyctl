@@ -223,7 +223,7 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 
 	validationConfig := appConfig
 	if args.RestartOnly {
-		validationConfig = appConfig.ForRestartValidation()
+		validationConfig = appConfig.WithoutLocalSources()
 	}
 	// TODO: Blend extraInfo into ValidationError and remove this hack
 	if err, extraInfo := validationConfig.ValidateGroups(ctx, lo.Keys(args.ProcessGroups)); err != nil {

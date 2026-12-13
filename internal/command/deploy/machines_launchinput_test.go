@@ -152,8 +152,10 @@ func TestDeploySymlinkedDirectory(t *testing.T) {
 }
 
 func TestLaunchInputProjectFiles(t *testing.T) {
-	dir := t.TempDir()
+	dir := filepath.Join(t.TempDir(), "project")
+	require.NoError(t, os.Mkdir(dir, 0o700))
 	t.Chdir(dir)
+	require.NoError(t, os.WriteFile("../other", []byte("outside"), 0o600))
 	path := filepath.Join(dir, "settings")
 	require.NoError(t, os.WriteFile(path, []byte("one"), 0o600))
 	cfg := &appconfig.Config{

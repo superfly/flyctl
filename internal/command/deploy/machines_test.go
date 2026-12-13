@@ -740,17 +740,16 @@ func TestMachineFilesReleaseRoundTrip(t *testing.T) {
 			return &uiex.Release{ID: "r1"}, nil
 		},
 	})
-	t.Run("auto detection stays optional in saved definition", func(t *testing.T) {
+	t.Run("auto detection requires local config", func(t *testing.T) {
 		cfg := &appconfig.Config{AppName: app.Name, Build: &appconfig.Build{Compose: &appconfig.BuildCompose{}}}
 		cfg.SetConfigFilePath("api/fly.toml")
 		_, err := NewMachineDeployment(appconfig.WithConfig(ctx, cfg), MachineDeploymentArgs{App: app, DeploymentImage: "example"})
 		require.NoError(t, err)
 		reloaded, err := appconfig.FromDefinition(&stored)
 		require.NoError(t, err)
-		m, err := reloaded.ToMachineConfig("app", nil)
-		require.NoError(t, err)
-		require.Len(t, m.Containers, 1)
-		require.Equal(t, "root", m.Containers[0].Image)
+		// Only an explicitly loaded local config can discover Compose files.
+		_, err = reloaded.ToMachineConfig("app", nil)
+		require.ErrorContains(t, err, "local fly.toml")
 		require.Empty(t, reloaded.Build.Compose.File)
 		require.NoError(t, reloaded.WriteToFile("api/fly.toml"))
 		for _, tc := range []struct{ dir, path, image string }{
@@ -769,7 +768,8 @@ func TestMachineFilesReleaseRoundTrip(t *testing.T) {
 		}
 		t.Chdir(t.TempDir())
 		err, details := reloaded.Validate(ctx)
-		require.NoError(t, err, details)
+		require.Error(t, err)
+		require.Contains(t, details, "local fly.toml")
 		_, err = NewMachineDeployment(appconfig.WithConfig(ctx, reloaded), MachineDeploymentArgs{App: app, RestartOnly: true})
 		require.NoError(t, err)
 		require.Empty(t, reloaded.Build.Compose.File)

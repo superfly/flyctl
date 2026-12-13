@@ -20,6 +20,9 @@ func TestReadProjectFile(t *testing.T) {
 	got, err = At(root).Read("dir", "../dir/file")
 	require.NoError(t, err)
 	require.Equal(t, "ok", string(got))
+	_, err = At(root).Read("dir", "missing")
+	require.ErrorIs(t, err, os.ErrNotExist)
+	require.NotContains(t, err.Error(), "must resolve inside")
 	_, err = At(root).Read("dir", "../../outside")
 	require.ErrorContains(t, err, "inside the project")
 	for _, name := range []string{".", "./", "..", "../", "./../", "../."} {
@@ -82,7 +85,8 @@ func TestReadProjectFileLinks(t *testing.T) {
 	require.NoError(t, os.Symlink(filepath.Join(root, "dir"), filepath.Join(root, "absdir")))
 	require.NoError(t, os.Symlink(filepath.Join(root, "dir", "file"), filepath.Join(root, "absfile")))
 	require.NoError(t, os.Symlink("absdir", filepath.Join(root, "chain")))
-	for _, name := range []string{"alias/file", "link", "absfile", "absdir/file", "chain/file"} {
+	require.NoError(t, os.Symlink(root, filepath.Join(root, "self")))
+	for _, name := range []string{"alias/file", "link", "absfile", "absdir/file", "chain/file", "self/dir/file"} {
 		got, err := At(root).Read(".", name)
 		require.NoError(t, err)
 		require.Equal(t, "ok", string(got))

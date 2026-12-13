@@ -239,7 +239,18 @@ func (c *Config) ConfigFilePath() string {
 
 // SetWorkingDirectory records the path selected on the command line for local files.
 func (c *Config) SetWorkingDirectory(dir string) {
-	c.projectDir = projectfile.WorkingDirectory(dir)
+	if !c.IsStoredRelease() {
+		c.projectDir = projectfile.WorkingDirectory(dir)
+	}
+}
+
+// MarkStoredRelease prevents a saved release from selecting files on the caller's machine.
+func (c *Config) MarkStoredRelease() {
+	c.projectDir = projectfile.Directory{StoredRelease: true}
+}
+
+func (c *Config) IsStoredRelease() bool {
+	return c.projectDir.StoredRelease
 }
 
 func (c *Config) SetConfigFilePath(configFilePath string) {
