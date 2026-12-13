@@ -161,8 +161,9 @@ if [[ -n "$group" ]]; then
     # instead of turning one bad preflight into a 15-minute CI tail.
     test_timeout=5m
     if [[ "$group" == "postgres" ]]; then
-        # Preserve the bounded create retry and cleanup path on transient failures.
-        test_timeout=10m
+        # A timed-out create and its cleanup can each take 5m. Leave room
+        # for a retry plus the 3m reserved for assertions and final cleanup.
+        test_timeout=15m
     fi
     if [[ "$group" == "postgres-flex-failover" ]]; then
         # Three create attempts and their cleanup can exceed the default package timeout.

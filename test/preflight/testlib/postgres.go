@@ -25,8 +25,7 @@ func (f *FlyctlTestEnv) createPostgres(options string, timeout time.Duration) (s
 		if err := f.t.Context().Err(); err != nil {
 			return "", err
 		}
-		// The single-node shard has ten minutes total. Leave room for the
-		// remaining assertions and the two-minute app delete request.
+		// Leave room for the remaining assertions and the two-minute app delete request.
 		budget := f.commandBudget(timeout, 3*time.Minute)
 		if budget <= 0 {
 			return "", fmt.Errorf("insufficient time for pg create and cleanup (attempt %d/%d)", attempt, attempts)
