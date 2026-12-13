@@ -420,5 +420,6 @@ func djangoStaticPath(settingsPath, settings string) string {
 
 	// COPY . /code preserves the directory containing the project package.
 	project := filepath.Dir(filepath.Dir(settingsPath))
+
 	return path.Join("/code", filepath.ToSlash(project), dir)
 }
