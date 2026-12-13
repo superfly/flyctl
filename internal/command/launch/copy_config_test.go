@@ -308,3 +308,70 @@ func TestLaunchCopyConfigFalseCreatesHTTPService(t *testing.T) {
 	assert.Empty(t, cfg.Services)
 	assert.Empty(t, cfg.Processes)
 }
+
+// A copied size must still control the Machine after a later size edit.
+// Extra guest fields used to cause launch to pin the default group's sizing.
+func TestLaunchCopyConfigPreservesVMSize(t *testing.T) {
+	const config = copyConfigBase + `
+[processes]
+  app = "bin/web"
+  worker = "bin/worker"
+
+[[vm]]
+  processes = ["app"]
+  size = "shared-cpu-1x"
+  kernel_args = ["quiet"]
+
+[[vm]]
+  processes = ["worker"]
+  size = "performance-4x"
+  cpus = 4
+`
+	res, err := newManifestEnv().buildManifestWithFlyToml(t, dockerfileApp, config, "--copy-config", "--no-deploy")
+	require.NoError(t, err)
+	original := loadFlyToml(t, res.dir)
+	_, err = launchPlan(t, res)
+	require.NoError(t, err)
+
+	cfg := loadFlyToml(t, res.dir)
+	assert.Equal(t, original.Compute, cfg.Compute)
+	worker, err := cfg.ToMachineConfig("worker", nil)
+	require.NoError(t, err)
+	assert.Equal(t, "performance", worker.Guest.CPUKind)
+	assert.Equal(t, 8192, worker.Guest.MemoryMB)
+
+	cfg.ComputeForGroup("app").Size = "performance-2x"
+	app, err := cfg.ToMachineConfig("app", nil)
+	require.NoError(t, err)
+	assert.Equal(t, "performance", app.Guest.CPUKind)
+	assert.Equal(t, 2, app.Guest.CPUs)
+	assert.Equal(t, 4096, app.Guest.MemoryMB)
+}
+
+func TestLaunchCopyConfigResizeFromManifest(t *testing.T) {
+	const config = copyConfigBase + "\n[[vm]]\nsize = 'shared-cpu-1x'\n"
+	env := newManifestEnv()
+	env.region = "iad"
+	res, err := env.buildManifestWithFlyToml(t, dockerfileApp, config, "--copy-config", "--no-deploy")
+	require.NoError(t, err)
+	data, err := json.Marshal(res.manifest)
+	require.NoError(t, err)
+	var loaded LaunchManifest
+	require.NoError(t, json.Unmarshal(data, &loaded))
+	require.Nil(t, loaded.Plan.Compute[0].MachineGuest)
+	loaded.Plan.CPUKind, loaded.Plan.CPUs, loaded.Plan.MemoryMB = "performance", 2, 4096
+	loaded.Plan.VmSize = "performance-2x"
+
+	state, err := stateFromManifest(res.ctx, loaded, res.cache, &recoverableErrorBuilder{})
+	require.NoError(t, err)
+	summary, err := state.PlanSummary(res.ctx)
+	require.NoError(t, err)
+	assert.Contains(t, summary, "performance-2x, 4GB RAM")
+	assert.Nil(t, loaded.Plan.Compute[0].MachineGuest)
+	require.NoError(t, state.Launch(res.ctx))
+	machine, err := loadFlyToml(t, res.dir).ToMachineConfig("app", nil)
+	require.NoError(t, err)
+	assert.Equal(t, "performance", machine.Guest.CPUKind)
+	assert.Equal(t, 2, machine.Guest.CPUs)
+	assert.Equal(t, 4096, machine.Guest.MemoryMB)
+}
