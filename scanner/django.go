@@ -263,14 +263,14 @@ In this case, you can specify which settings file to use when running the Django
 			if !warnedAllowedHosts && djangoAllowedHostsIsEmpty(settings) {
 				warnedAllowedHosts = true
 				s.Notice += fmt.Sprintf(`
-%s 'ALLOWED_HOSTS' is empty in '%s', so Django will answer requests to your app with "Bad Request (400)".
+[WARNING] 'ALLOWED_HOSTS' is empty in '%s', so Django will answer requests to your app with "Bad Request (400)".
 Add your app's hostname below that line and run 'fly deploy', for example:
 
     if os.environ.get("FLY_APP_NAME"):
         ALLOWED_HOSTS.append(f"{os.environ['FLY_APP_NAME']}.fly.dev")
 
 (with 'import os' at the top of the file)
-`, aurora.Yellow("[WARNING]"), settingsPath)
+`, settingsPath)
 			}
 
 			if djangoRootSetting.MatchString(settings) {
