@@ -7,8 +7,9 @@ import sys
 PREFIX = "github.com/superfly/flyctl/"
 DEPLOY_PACKAGE = PREFIX + "internal/command/deploy"
 SECONDS = {
+    "internal/build/imgsrc": 57,
+    "wg": 26,
     "internal/command/sprites": 12,
-    "internal/build/imgsrc": 11,
     "internal/command/launch": 6,
     "internal/command/root": 5,
     "internal/command/auth": 4,

@@ -29,8 +29,6 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v7.0.1
-        with:
-          fetch-depth: 0
       - name: Find compatible Windows dependency disk
         id: image
         if: runner.os == 'Windows'
