@@ -240,7 +240,23 @@ func TestScanDjangoAllowedHostsWithAnotherSettingsModule(t *testing.T) {
 		"manage.py names another module": {"manage.py": djangoManagePy("mysite.production")},
 		"wsgi.py names another module": {
 			"manage.py":      djangoManagePy("mysite.settings"),
-			"mysite/wsgi.py": "os.environ[\"DJANGO_SETTINGS_MODULE\"] = \"mysite.production\"\n",
+			"mysite/wsgi.py": djangoManagePy("mysite.production"),
+		},
+		"wsgi.py chooses between two modules": {
+			"manage.py":      djangoManagePy("mysite.settings"),
+			"mysite/wsgi.py": "os.environ.setdefault(\"DJANGO_SETTINGS_MODULE\", \"mysite.settings\" if DEBUG else \"mysite.production\")\n",
+		},
+		"wsgi.py sets the module twice": {
+			"manage.py":      djangoManagePy("mysite.settings"),
+			"mysite/wsgi.py": "if os.environ.get(\"FLY_APP_NAME\"):\n    os.environ[\"DJANGO_SETTINGS_MODULE\"] = PROD\n" + djangoManagePy("mysite.settings"),
+		},
+		"wsgi.py leaves the module to a helper": {
+			"manage.py":      djangoManagePy("mysite.settings"),
+			"mysite/wsgi.py": "from mysite.boot import configure\n\nconfigure()\n",
+		},
+		"a Dockerfile of its own": {
+			"manage.py":       djangoManagePy("mysite.settings"),
+			"Dockerfile.prod": "FROM python:3.12-slim\nENV DJANGO_SETTINGS_MODULE=mysite.production\n",
 		},
 		"wsgi.py works the module out at run time": {
 			"manage.py":      djangoManagePy("mysite.settings"),

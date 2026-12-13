@@ -399,56 +399,59 @@ For detailed documentation, see https://fly.dev/docs/django/
 // djangoEmptyAllowedHosts matches the ALLOWED_HOSTS that startproject writes.
 var djangoEmptyAllowedHosts = regexp.MustCompile(`(?m)^ALLOWED_HOSTS\s*=\s*\[\s*\][ \t]*(?:#.*)?\r?$`)
 
-// djangoSettingsModule captures the module in
-// os.environ.setdefault("DJANGO_SETTINGS_MODULE", "mysite.settings").
-var djangoSettingsModule = regexp.MustCompile(`DJANGO_SETTINGS_MODULE["']\s*(?:,|\]\s*=)\s*["']([\w.]+)["']`)
+// djangoSettingsModule matches the line startproject writes in manage.py,
+// wsgi.py and asgi.py, and captures the module:
+// os.environ.setdefault('DJANGO_SETTINGS_MODULE', 'mysite.settings')
+var djangoSettingsModule = regexp.MustCompile(`\.setdefault\(\s*["']DJANGO_SETTINGS_MODULE["']\s*,\s*["']([\w.]+)["']\s*\)`)
 
-// djangoRunsWithSettings reports whether everything that picks the settings
-// module names settingsPath, as startproject sets it up. A project that runs
-// with another module (a production.py that imports this one, say) may well
-// set what this file leaves empty, and so may one we can't follow: a module
-// worked out at run time, or set in a Dockerfile or fly.toml.
+// djangoRunsWithSettings reports whether the project picks its settings
+// module the way startproject sets it up, and picks settingsPath.
+//
+// It is strict on purpose. A project that runs with another module (a
+// production.py that imports this one, say) may well set what this file
+// leaves empty, and there are more ways to choose a module than we can
+// follow: an expression, a helper, a Dockerfile ENV, fly.toml's [env], a
+// --settings flag. So manage.py and every wsgi.py and asgi.py have to
+// mention DJANGO_SETTINGS_MODULE exactly once, in startproject's own form,
+// and a project that already has a Dockerfile or fly.toml gets no warning.
 func djangoRunsWithSettings(sourceDir, settingsPath string) bool {
 	module := strings.ReplaceAll(strings.TrimSuffix(filepath.ToSlash(settingsPath), ".py"), "/", ".")
 
-	for _, name := range []string{"Dockerfile", "Containerfile", "fly.toml"} {
-		if data, err := os.ReadFile(filepath.Join(sourceDir, name)); err == nil &&
-			bytes.Contains(data, []byte("DJANGO_SETTINGS_MODULE")) {
+	entries, err := os.ReadDir(sourceDir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		name := entry.Name()
+		if name == "fly.toml" || strings.HasPrefix(name, "Dockerfile") || strings.HasPrefix(name, "Containerfile") {
 			return false
 		}
 	}
 
-	entryPoints := []string{filepath.Join(sourceDir, "manage.py")}
+	entryPoints := []string{"manage.py"}
 	for _, pattern := range []string{"**/wsgi.py", "**/asgi.py"} {
 		// the same files the Dockerfile's CMD is chosen from
-		found, _ := zglob.Glob(filepath.Join(sourceDir, pattern))
-		for _, file := range found {
-			if !strings.Contains(file, "site-packages") {
-				entryPoints = append(entryPoints, file)
-			}
+		found, err := djangoSettingsFiles(sourceDir, pattern)
+		if err != nil {
+			return false
 		}
+		entryPoints = append(entryPoints, found...)
 	}
 
-	named := false
 	for _, entryPoint := range entryPoints {
-		data, err := os.ReadFile(entryPoint)
-		if err != nil || !bytes.Contains(data, []byte("DJANGO_SETTINGS_MODULE")) {
-			continue
+		data, err := os.ReadFile(filepath.Join(sourceDir, entryPoint))
+		if err != nil {
+			return false
 		}
 
 		modules := djangoSettingsModule.FindAllSubmatch(data, -1)
-		if len(modules) == 0 {
+		if len(modules) != 1 || bytes.Count(data, []byte("DJANGO_SETTINGS_MODULE")) != 1 ||
+			string(modules[0][1]) != module {
 			return false
 		}
-		for _, m := range modules {
-			if string(m[1]) != module {
-				return false
-			}
-		}
-		named = true
 	}
 
-	return named
+	return true
 }
 
 // djangoSettingsFromElsewhere matches the ways a settings file hands its
