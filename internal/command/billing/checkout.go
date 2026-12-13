@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"time"
 
 	"github.com/skratchdot/open-golang/open"
@@ -30,9 +31,14 @@ func buyWithCheckout(ctx context.Context, org *organization, dollars int) error 
 	checkout, err := client.CreateCreditCheckout(ctx, org.RawSlug, dollars*100)
 	if err != nil {
 		var billingErr *uiex.BillingError
-		if errors.As(err, &billingErr) && billingErr.StatusCode == http.StatusForbidden && billingErr.Link != nil {
-			return fmt.Errorf("%s Pay with Link: fly billing credits buy 25 -o %s --pay-with link", billingErr.Message, org.RawSlug)
+		if errors.As(err, &billingErr) && billingErr.StatusCode == http.StatusForbidden {
+			if linkAvailable(billingErr.Link) && slices.Contains(linkAmounts, dollars) {
+				return fmt.Errorf("%w Pay with Link: fly billing credits buy %d -o %s --pay-with link", err, dollars, org.RawSlug)
+			}
+
+			return billingGuidance(org, err)
 		}
+
 		return err
 	}
 	if httpsHost(checkout.URL) != "checkout.stripe.com" {

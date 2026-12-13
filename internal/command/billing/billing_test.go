@@ -224,12 +224,18 @@ func TestOverviewOutOfCredit(t *testing.T) {
 	h.orgs = []orgState{{Status: "PREPAID_CREDITS_EXHAUSTED"}}
 	r = h.run(t, runOverview, "", "--org", "acme")
 	require.NoError(t, r.err)
-	assert.Contains(t, r.stdout, "Buy credit to start again: fly billing credits buy 25 -o acme\n", "Checkout takes 25 or more")
+	assert.Contains(t, r.stdout, "Buy credit to start again: fly billing credits buy 25 -o acme --pay-with checkout\n", "Checkout takes 25 or more")
 
 	h.orgs = []orgState{{Status: "PREPAID_CREDITS_EXHAUSTED", Role: "member"}}
 	r = h.run(t, runOverview, "", "--org", "acme")
 	require.NoError(t, r.err)
 	assert.Contains(t, r.stdout, "Buy credit to start again: fly billing credits buy 10 -o acme --pay-with link\n", "Checkout is for admins")
+
+	summary.Purchase = uiex.BillingPurchase{}
+	r = h.run(t, runOverview, "", "--org", "acme")
+	require.NoError(t, r.err)
+	assert.Contains(t, r.stdout, "Check billing at https://fly.io/dashboard/acme/billing")
+	assert.NotContains(t, r.stdout, "credits buy")
 }
 
 func TestOverviewFreePlanCap(t *testing.T) {
