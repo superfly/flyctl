@@ -194,6 +194,10 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 			if outer := settings.outerMachines[target.ID]; outer != nil {
 				oldMachines[target.ID].LeaseNonce = outer.LeaseNonce
 			}
+		} else if md.strategy == "canary" && settings.pushForward && oldMachines[planned.ID] == nil {
+			// A missing row after the canary phase is not proof that we
+			// removed the original. Only recovery may need to recreate it.
+			return fmt.Errorf("planned Machine %s missing after canary deployment", planned.ID)
 		}
 		healthChecksPassed.LoadOrStore(planned.ID, &healthcheckResult{
 			regularChecksPassed: settings.skipHealthChecks,

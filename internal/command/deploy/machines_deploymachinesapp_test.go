@@ -26,6 +26,39 @@ import (
 	"github.com/superfly/flyctl/iostreams"
 )
 
+func TestSelectCanary(t *testing.T) {
+	unplanned := &fly.Machine{ID: "excluded", State: fly.MachineStateStarted}
+	a := &fly.Machine{ID: "a", State: fly.MachineStateStopped}
+	b := &fly.Machine{ID: "b", State: fly.MachineStateStarted}
+	c := &fly.Machine{ID: "c", State: fly.MachineStateStarted}
+	wantA := &fly.Machine{ID: a.ID, State: fly.MachineStateStarted}
+	wantB := &fly.Machine{ID: b.ID, State: fly.MachineStateStopped}
+	wantC := &fly.Machine{ID: c.ID, State: fly.MachineStateStarted}
+
+	// Use live state and list order, even if the plan has different states and order.
+	current, desired := selectCanary([]*fly.Machine{unplanned, a, b, c}, []*fly.Machine{wantC, wantB, wantA})
+	require.Same(t, b, current)
+	require.Same(t, wantB, desired)
+
+	current, desired = selectCanary([]*fly.Machine{unplanned, a}, []*fly.Machine{wantA})
+	require.Same(t, a, current)
+	require.Same(t, wantA, desired)
+
+	for _, live := range [][]*fly.Machine{nil, {unplanned}, {unplanned, b}} {
+		current, desired = selectCanary(live, []*fly.Machine{wantA, wantB})
+		require.Nil(t, current)
+		require.Nil(t, desired)
+	}
+}
+
+func TestCanaryRefreshMissingTarget(t *testing.T) {
+	m := &fly.Machine{ID: "planned"}
+	plan := &AppState{Machines: []*fly.Machine{m}}
+	md := &machineDeployment{strategy: "canary"}
+	err := md.updateMachinesWRecovery(t.Context(), plan, &AppState{}, plan, nil, updateMachineSettings{pushForward: true})
+	require.ErrorContains(t, err, "planned Machine planned missing after canary")
+}
+
 func TestUpdateExistingMachinesWRecovery(t *testing.T) {
 	ios, _, _, _ := iostreams.Test()
 	client := &mockFlapsClient{}
@@ -48,7 +81,7 @@ func TestUpdateExistingMachinesWRecovery(t *testing.T) {
 			launchInput:     &fly.LaunchMachineInput{},
 		},
 	})
-	assert.Error(t, err, "failed to find machine test-machine-id")
+	require.ErrorContains(t, err, "could not find all planned Machines")
 }
 
 type blueGreenLeaseFailureClient struct {
