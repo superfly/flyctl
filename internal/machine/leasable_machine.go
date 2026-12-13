@@ -357,9 +357,17 @@ func (lm *leasableMachine) WaitForSmokeChecksToPass(ctx context.Context) error {
 		statuslogger.Logf(ctx, "Checking that %s is up and running", lm.colorize.Bold(lm.FormattedMachineId()))
 	}
 
+	target := lm.Machine()
+	version := updateVersion(target)
+	started := func(m *fly.Machine) bool {
+		return m != nil && m.ID == target.ID && version != "" && updateVersion(m) == version &&
+			m.State == fly.MachineStateStarted && m.HostStatus == fly.HostStatusOk
+	}
+	deadline, _ := waitCtx.Deadline()
+	observed, rechecked := false, false
 	var notFoundErr error
 	for {
-		machine, err := lm.flapsClient.Get(waitCtx, lm.appName, lm.Machine().ID)
+		machine, err := lm.flapsClient.Get(waitCtx, lm.appName, target.ID)
 		if err == nil {
 			notFoundErr = nil
 		}
@@ -380,9 +388,26 @@ func (lm *leasableMachine) WaitForSmokeChecksToPass(ctx context.Context) error {
 			// Smoke checks run right after a machine is created, so it's
 			// possible for the machine to not be found yet; especially if we're
 			// checking across regions.
+			delay := lm.nextRetryDelay(b)
+			// If backoff would exhaust the smoke check, use the remaining
+			// time for one read of the version we just saw running.
+			if observed && !rechecked && isMachineLookupMiss(err) && time.Until(deadline) <= delay {
+				rechecked = true
+				miss := err
+				machine, err = lm.flapsClient.Get(waitCtx, lm.appName, target.ID)
+				if err != nil {
+					return fmt.Errorf("rechecking machine %s during smoke checks: %w", target.ID, err)
+				}
+				if !started(machine) || waitCtx.Err() != nil {
+					return fmt.Errorf("could not confirm machine %s at version %s after lookup failure: %w", target.ID, version, miss)
+				}
+
+				break
+			}
+			observed = false
 			notFoundErr = err
 			select {
-			case <-time.After(lm.nextRetryDelay(b)):
+			case <-time.After(delay):
 			case <-waitCtx.Done():
 			}
 
@@ -404,6 +429,7 @@ func (lm *leasableMachine) WaitForSmokeChecksToPass(ctx context.Context) error {
 			return fmt.Errorf("error getting machine %s from api: %w", lm.Machine().ID, err)
 		}
 
+		observed = started(machine)
 		startedAt, startedAtErr := machine.MostRecentStartTimeAfterLaunch()
 		uptime := 0 * time.Second
 		if startedAtErr == nil {

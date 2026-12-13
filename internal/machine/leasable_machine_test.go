@@ -382,6 +382,83 @@ func TestWaitForSmokeChecksToPass_ToleratesNotFound(t *testing.T) {
 	assert.Equal(t, int32(3), calls.Load(), "should poll past the two 404s and see the started machine")
 }
 
+func TestSmokeCheckLateLookupMiss(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		wantErr string
+	}{
+		{"running", ""},
+		{"missing", "machine not found"},
+		{"denied", "forbidden"},
+		{"superseded", "could not confirm"},
+		{"failed", "could not confirm"},
+		{"unreachable", "could not confirm"},
+		{"wrong ID", "could not confirm"},
+		{"crashing", "appears to be crashing"},
+		{"timeout", "deadline exceeded"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			target := fly.Machine{ID: "m1", Version: "v1", State: fly.MachineStateStarted, HostStatus: fly.HostStatusOk}
+			wait, cancel := context.WithTimeout(t.Context(), 610*time.Millisecond)
+			defer cancel()
+			calls := 0
+			client := &mock.FlapsClient{GetFunc: func(ctx context.Context, app, id string) (*fly.Machine, error) {
+				assert.Equal(t, "test-app", app)
+				assert.Equal(t, target.ID, id)
+				calls++
+				switch calls {
+				case 1:
+					return &target, nil
+				case 2:
+					return nil, notFoundErr()
+				}
+
+				current := target
+				switch tc.name {
+				case "missing":
+					return nil, notFoundErr()
+				case "denied":
+					return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusForbidden, OriginalError: errors.New("forbidden")}
+				case "superseded":
+					current.Version = "v2"
+				case "unreachable":
+					current.HostStatus = "unreachable"
+				case "wrong ID":
+					current.ID = "other"
+				case "failed":
+					current.State = "failed"
+				case "crashing":
+					current.Events = []*fly.MachineEvent{{Type: "exit", Request: &fly.MachineRequest{
+						RestartCount: 2, ExitEvent: &fly.MachineExitEvent{Restarting: true, ExitCode: 1},
+					}}}
+				case "timeout":
+					<-ctx.Done()
+					return nil, ctx.Err()
+				}
+				current.Events = append(current.Events, startedMachine(id).Events...)
+
+				return &current, nil
+			}}
+			lm := newTestLeasableMachine(client, &target)
+			// The first poll fits. Waiting again after the miss would exhaust the window.
+			lm.retryDelay = func(time.Duration) time.Duration {
+				if calls == 1 {
+					return 0
+				}
+				return time.Second
+			}
+			err := lm.WaitForSmokeChecksToPass(wait)
+			assert.Equal(t, 3, calls)
+
+			if tc.wantErr != "" {
+				assert.ErrorContains(t, err, tc.wantErr)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
 // TestWaitForSmokeChecksToPass_PersistentNotFoundFails verifies that a machine
 // that never shows up within the smoke check window is reported as an error
 // rather than treated as healthy.
