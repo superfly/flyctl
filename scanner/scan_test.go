@@ -4,6 +4,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -169,6 +170,35 @@ func TestScanRustNeedsAPackage(t *testing.T) {
 		_, err := scanFilesErr(t, map[string]string{"Cargo.toml": "[workspace]\nmembers = [\"a\"]\n"})
 		assert.ErrorContains(t, err, "does not contain a valid package section")
 	})
+}
+
+// The image comes from the python3 on PATH, which is often the system one
+// rather than the one the project uses. macOS still ships Python 3.9, which
+// Django 5 and later cannot be installed on.
+func TestScanDjangoIgnoresEndOfLifeLocalPython(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("stubs python3 with a shell script")
+	}
+
+	for _, tc := range []struct {
+		local    string
+		wantFrom string
+	}{
+		{local: "3.9.6", wantFrom: "ARG PYTHON_VERSION=3.12-slim"},
+		{local: "3.13.1", wantFrom: "ARG PYTHON_VERSION=3.13-slim"},
+	} {
+		t.Run(tc.local, func(t *testing.T) {
+			bin := t.TempDir()
+			stub := "#!/bin/sh\necho Python " + tc.local + "\n"
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "python3"), []byte(stub), 0o755))
+			t.Setenv("PATH", bin)
+
+			si := scanFiles(t, map[string]string{"requirements.txt": "Django==6.0\n"})
+			require.NotNil(t, si)
+
+			assert.Contains(t, string(sourceFile(t, si, "Dockerfile")), tc.wantFrom)
+		})
+	}
 }
 
 func TestScanDjango(t *testing.T) {
