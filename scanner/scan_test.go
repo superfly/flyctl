@@ -187,7 +187,14 @@ func TestScanDjangoWarnsAboutEmptyAllowedHosts(t *testing.T) {
 		{name: "appended to later", settings: "ALLOWED_HOSTS = []\nif os.environ.get(\"FLY_APP_NAME\"):\n    ALLOWED_HOSTS.append(os.environ[\"FLY_APP_NAME\"] + \".fly.dev\")\n", want: false},
 		{name: "extended later", settings: "ALLOWED_HOSTS = []\nALLOWED_HOSTS += env.list(\"HOSTS\")\n", want: false},
 		{name: "empty list plus more", settings: "ALLOWED_HOSTS = [] + env.list(\"HOSTS\")\n", want: false},
-		{name: "read elsewhere", settings: "ALLOWED_HOSTS = []\nCSRF_TRUSTED_ORIGINS = [f\"https://{h}\" for h in ALLOWED_HOSTS]\n", want: true},
+		// Any second mention might fill the list (an alias, a slice
+		// assignment), so even a read keeps the warning away.
+		{name: "read elsewhere", settings: "ALLOWED_HOSTS = []\nCSRF_TRUSTED_ORIGINS = [f\"https://{h}\" for h in ALLOWED_HOSTS]\n", want: false},
+		{name: "assigned again on an if line", settings: "ALLOWED_HOSTS = []\nif not DEBUG: ALLOWED_HOSTS = [\"example.com\"]\n", want: false},
+		{name: "imported by name", settings: "ALLOWED_HOSTS = []\ntry:\n    from .local_settings import DEBUG, ALLOWED_HOSTS\nexcept ImportError:\n    pass\n", want: false},
+		{name: "appended after a # in a string", settings: "ALLOWED_HOSTS = []\nfor h in '#a #b'.split(): ALLOWED_HOSTS.append(h)\n", want: false},
+		{name: "split settings", settings: "ALLOWED_HOSTS = []\ninclude('components/*.py')\n", want: false},
+		{name: "dynaconf", settings: "ALLOWED_HOSTS = []\nsettings = dynaconf.DjangoDynaconf(__name__)\n", want: false},
 		{name: "assigned again", settings: "ALLOWED_HOSTS = []\nif not DEBUG:\n    ALLOWED_HOSTS = [\"example.com\"]\n", want: false},
 		{name: "star import after", settings: "ALLOWED_HOSTS = []\nfrom .local_settings import *\n", want: false},
 		{name: "settings helper", settings: "ALLOWED_HOSTS = []\ndjango_heroku.settings(locals())\n", want: false},

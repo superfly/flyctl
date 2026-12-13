@@ -252,7 +252,7 @@ In this case, you can specify which settings file to use when running the Django
 		// several settings files we can't tell which one the app runs with.
 		if settingsFilesLen == 1 {
 			if data, err := os.ReadFile(filepath.Join(sourceDir, settingsFiles[0])); err == nil &&
-				djangoAllowedHostsIsEmpty(djangoComments.ReplaceAllString(string(data), "")) {
+				djangoAllowedHostsIsEmpty(string(data)) {
 				s.Notice += fmt.Sprintf(`
 [WARNING] 'ALLOWED_HOSTS' is empty in '%s'. Unless another settings module fills it in, Django will answer requests to your app with "Bad Request (400)".
 Add your app's hostname below that line and run 'fly deploy', for example:
@@ -398,23 +398,22 @@ For detailed documentation, see https://fly.dev/docs/django/
 // djangoEmptyAllowedHosts matches the ALLOWED_HOSTS that startproject writes.
 var djangoEmptyAllowedHosts = regexp.MustCompile(`(?m)^ALLOWED_HOSTS\s*=\s*\[\s*\]\s*$`)
 
-// djangoAllowedHostsFilled matches the ways a settings file gives
-// ALLOWED_HOSTS a value other than by assigning it: adding to the list, or
-// handing the module's names to something that can set them (a star import,
-// or a helper such as django_heroku.settings(locals())).
-var djangoAllowedHostsFilled = regexp.MustCompile(`ALLOWED_HOSTS\s*(?:\+=|\.\s*(?:append|extend|insert)\s*\()|\bimport\s+\*|\b(?:locals|globals)\s*\(`)
+// djangoSettingsFromElsewhere matches the ways a settings file hands its
+// names to other code that can set them: a star import, a helper given
+// locals(), globals() or __name__, exec, or django-split-settings' include.
+var djangoSettingsFromElsewhere = regexp.MustCompile(`\bimport\s+\*|\b(?:locals|globals|exec|include)\s*\(|__name__`)
 
-// djangoAllowedHostsAssigned matches each assignment to ALLOWED_HOSTS.
-var djangoAllowedHostsAssigned = regexp.MustCompile(`(?m)^\s*ALLOWED_HOSTS\s*(?::[^=\n]*)?=[^=]`)
-
-// djangoAllowedHostsIsEmpty reports whether settings (with comments removed)
-// leaves ALLOWED_HOSTS as the empty list that startproject writes. Reading
-// the name elsewhere doesn't change that; a second assignment or anything
-// djangoAllowedHostsFilled matches might, so those get no warning.
+// djangoAllowedHostsIsEmpty reports whether a settings file leaves
+// ALLOWED_HOSTS as the empty list that startproject writes.
+//
+// It errs towards saying no. Telling a working app that it will answer 400
+// is worse than staying quiet, so any second mention of the name counts as
+// possibly filling it (an append, another assignment, an import, an alias),
+// even one that only reads it or sits in a comment or string.
 func djangoAllowedHostsIsEmpty(settings string) bool {
-	return djangoEmptyAllowedHosts.MatchString(settings) &&
-		len(djangoAllowedHostsAssigned.FindAllString(settings, 2)) == 1 &&
-		!djangoAllowedHostsFilled.MatchString(settings)
+	return djangoEmptyAllowedHosts.MatchString(djangoComments.ReplaceAllString(settings, "")) &&
+		strings.Count(settings, "ALLOWED_HOSTS") == 1 &&
+		!djangoSettingsFromElsewhere.MatchString(settings)
 }
 
 // Match relative to the build context, which can differ from the current
