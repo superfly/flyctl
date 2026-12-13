@@ -204,6 +204,21 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 				oldMachines[target.ID] = &refreshed
 			}
 		}
+		// A lease 404 and a partial list can both miss a live Machine.
+		// Look it up before filtering leases so a live target is leased
+		// just like one that reappeared in the list.
+		if confirmOmissions && settings.outerMachines != nil && oldMachines[target.ID] == nil {
+			if progress, _ := md.updateProgress.Load(target.ID); progress == leaseNotFound {
+				current, err := md.lookupOmittedTarget(ctx, target, "")
+				if err != nil {
+					return &unrecoverableError{err: err}
+				}
+				if current != nil {
+					md.updateProgress.CompareAndDelete(target.ID, leaseNotFound)
+					oldMachines[target.ID] = current
+				}
+			}
+		}
 		// A list or GET never grants a lease. A second refresh after waiting for
 		// replacements can also lose a lease carried by the first refresh.
 		if current := oldMachines[target.ID]; current != nil {
@@ -355,7 +370,7 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 			if nonce == "" {
 				return fmt.Errorf("no lease for missing update target %s", planned.ID)
 			}
-			current, err := md.confirmLeasedTarget(ctx, planned, nonce)
+			current, err := md.lookupOmittedTarget(ctx, planned, nonce)
 			if err != nil {
 				return err
 			}
@@ -608,12 +623,18 @@ func (md *machineDeployment) updateProcessGroup(ctx context.Context, machineTupl
 	return nil
 }
 
-func (md *machineDeployment) confirmLeasedTarget(ctx context.Context, planned *fly.Machine, nonce string) (*fly.Machine, error) {
+func (md *machineDeployment) lookupOmittedTarget(ctx context.Context, planned *fly.Machine, nonce string) (*fly.Machine, error) {
 	ctx, cancel := context.WithTimeout(ctx, md.waitTimeout)
 	defer cancel()
 	current, err := md.flapsClient.Get(ctx, md.app.Name, planned.ID)
+	// Only recovery after a lease miss can fall back to creation. A
+	// successful lease always requires a matching live Machine.
+	if nonce == "" && (errors.Is(err, flaps.ErrFlapsNotFound) ||
+		(err == nil && current != nil && current.ID == planned.ID && current.State == fly.MachineStateDestroyed)) {
+		return nil, nil
+	}
 	if err != nil {
-		return nil, fmt.Errorf("refresh leased Machine %s: %w", planned.ID, err)
+		return nil, fmt.Errorf("refresh omitted Machine %s: %w", planned.ID, err)
 	}
 	if current == nil || current.ID != planned.ID || current.Version == "" ||
 		(current.Version != planned.Version && !hasDeployUpdate(current.Config, planned.Config)) ||
@@ -621,7 +642,7 @@ func (md *machineDeployment) confirmLeasedTarget(ctx context.Context, planned *f
 		!current.IsFlyAppsPlatform() || current.IsReleaseCommandMachine() || current.IsFlyAppsConsole() ||
 		md.machineProcessGroup(current) != md.machineProcessGroup(planned) || planned.State == "replacing" ||
 		(current.State != fly.MachineStateStarted && current.State != fly.MachineStateStopped && current.State != fly.MachineStateSuspended) {
-		return nil, fmt.Errorf("could not confirm leased Machine %s at version %s", planned.ID, planned.Version)
+		return nil, fmt.Errorf("could not confirm omitted Machine %s at version %s", planned.ID, planned.Version)
 	}
 
 	restored := *current

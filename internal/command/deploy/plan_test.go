@@ -824,12 +824,15 @@ func TestUpdateConfirmsOmittedLeaseTarget(t *testing.T) {
 		leases, reads, writes int
 	}{
 		{"stopped", "", 1, 1, 1},
-		{"changed version", "could not confirm leased Machine", 1, 1, 0},
-		{"planned replacement", "could not confirm leased Machine", 1, 1, 0},
+		{"changed version", "could not confirm omitted Machine", 1, 1, 0},
+		{"planned replacement", "could not confirm omitted Machine", 1, 1, 0},
 		{"missing nonce", "missing lease nonce", 0, 0, 0},
 		{"canceled read", "context canceled", 1, 1, 0},
 		{"already applied", "", 1, 2, 1},
 		{"lease miss then listed", "", 1, 0, 1},
+		{"lease miss then found by ID", "", 1, 1, 1},
+		{"lease miss then forbidden", "forbidden", 0, 1, 0},
+		{"lease miss then changed version", "could not confirm", 0, 1, 0},
 		{"lease miss then listed then omitted", "failed to acquire leases", 1, 0, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -845,7 +848,7 @@ func TestUpdateConfirmsOmittedLeaseTarget(t *testing.T) {
 			live.Config = &fly.MachineConfig{Image: "old", Metadata: map[string]string{"fly_platform_version": "v2"}}
 			live.LeaseNonce = "from-read"
 			switch tc.name {
-			case "changed version":
+			case "changed version", "lease miss then changed version":
 				live.Version = "v2"
 			case "planned replacement":
 				planned.State = "replacing"
@@ -866,17 +869,24 @@ func TestUpdateConfirmsOmittedLeaseTarget(t *testing.T) {
 				},
 				ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
 					lists++
-					if strings.HasPrefix(tc.name, "lease miss") && lists == 1 {
+					if strings.HasPrefix(tc.name, "lease miss then listed") && lists == 1 {
 						return []*fly.Machine{&live}, nil
 					}
 
 					return nil, nil
 				},
 				GetFunc: func(_ context.Context, app, target string) (*fly.Machine, error) {
-					assert.Equal(t, 1, acquired-released)
+					if strings.HasPrefix(tc.name, "lease miss") {
+						assert.Equal(t, 0, acquired)
+					} else {
+						assert.Equal(t, 1, acquired-released)
+					}
 					assert.Equal(t, "myapp", app)
 					assert.Equal(t, id, target)
 					reads++
+					if tc.name == "lease miss then forbidden" {
+						return nil, &flaps.FlapsError{ResponseStatusCode: 403, OriginalError: errors.New("forbidden")}
+					}
 					if tc.name == "canceled read" {
 						cancel()
 						return nil, context.Canceled
@@ -962,7 +972,7 @@ func testDeletedLeaseTarget(t *testing.T, strategy string, omitted bool) {
 	// Only the second Machine is gone, even when both lists omit the survivor.
 	oldMachines[0].Version, desiredMachines[0].Version = "v1", "v1"
 	oldMachines[0].Config.Metadata = map[string]string{"fly_platform_version": "v2"}
-	var updates, releases atomic.Int32
+	var updates, releases, missingReads atomic.Int32
 	firstLeaseAcquired := make(chan struct{})
 	var launchCalls atomic.Int32
 	var leaseCalls sync.Map
@@ -1002,6 +1012,14 @@ func testDeletedLeaseTarget(t *testing.T, strategy string, omitted bool) {
 			return oldMachines[:1], nil
 		},
 		GetFunc: func(_ context.Context, _, id string) (*fly.Machine, error) {
+			if id == "lease-target-2" {
+				missingReads.Add(1)
+				if omitted {
+					return &fly.Machine{ID: id, State: fly.MachineStateDestroyed}, nil
+				}
+
+				return nil, flaps.ErrFlapsNotFound
+			}
 			assert.Equal(t, "lease-target-1", id)
 			if updates.Load() > 0 {
 				return &fly.Machine{ID: id, State: "started", Version: "v2", Config: desiredMachines[0].Config}, nil
@@ -1053,6 +1071,11 @@ func testDeletedLeaseTarget(t *testing.T, strategy string, omitted bool) {
 		updateMachineSettings{pushForward: true, skipHealthChecks: true, skipSmokeChecks: true},
 	)
 	require.NoError(t, err)
+	if strategy == "rolling" {
+		require.EqualValues(t, 1, missingReads.Load())
+	} else {
+		require.Zero(t, missingReads.Load())
+	}
 	require.EqualValues(t, 1, updates.Load())
 	require.EqualValues(t, 1, releases.Load())
 	require.EqualValues(t, 1, launchCalls.Load())
