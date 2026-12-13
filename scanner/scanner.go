@@ -112,6 +112,7 @@ type Volume = appconfig.Mount
 type ScannerConfig struct {
 	Mode         string
 	ExistingPort int
+	HasStatics   bool
 	Colorize     *iostreams.ColorScheme
 }
 
