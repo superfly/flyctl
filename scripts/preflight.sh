@@ -160,6 +160,11 @@ if [[ -n "$group" ]]; then
     # Keep a short ceiling so new serial waits and live-resource hangs fail fast
     # instead of turning one bad preflight into a 15-minute CI tail.
     test_timeout=5m
+    if [[ "$group" == "misc" ]]; then
+        # TestImageLabel runs a remote build after two serial tests. Leave
+        # room for its five-minute command deadline and app cleanup.
+        test_timeout=10m
+    fi
     if [[ "$group" == "postgres" ]]; then
         # Preserve the bounded create retry and cleanup path on transient failures.
         test_timeout=10m
