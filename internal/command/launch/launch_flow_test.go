@@ -566,3 +566,32 @@ func TestDjangoStaticRoot(t *testing.T) {
 		assert.Equal(t, original.Statics, loadFlyToml(t, res.dir).Statics)
 	})
 }
+
+func TestDjangoStaticRootWithPath(t *testing.T) {
+	const settings = "from pathlib import Path\nBASE_DIR = Path(__file__).resolve().parent.parent\nSTATIC_ROOT = BASE_DIR / 'staticfiles'\n"
+	for _, tc := range []struct{ file, guestPath string }{
+		{"demo/settings.py", "/code/staticfiles"},
+		{"demo/settings/production.py", "/code/demo/staticfiles"},
+	} {
+		t.Run(tc.file, func(t *testing.T) {
+			caller := t.TempDir()
+			writeFiles(t, caller, map[string]string{"other/settings.py": "STATIC_ROOT = get_root()\n"})
+			t.Chdir(caller)
+			dir := filepath.Join(t.TempDir(), "my-app")
+			writeFiles(t, dir, map[string]string{
+				"requirements.txt":                          "Django\n",
+				".venv/lib/site-packages/other/settings.py": settings,
+				tc.file: settings,
+			})
+
+			res, err := newManifestEnv().buildManifestIn(t, dir, "--no-create-app", "--no-deploy", "--yes")
+			require.NoError(t, err)
+			_, err = launchPlan(t, res)
+			require.NoError(t, err)
+			assert.Equal(t, []appconfig.Static{{GuestPath: tc.guestPath, UrlPrefix: "/static/"}}, loadFlyToml(t, dir).Statics)
+			dockerfile, err := os.ReadFile(filepath.Join(dir, "Dockerfile"))
+			require.NoError(t, err)
+			assert.Contains(t, string(dockerfile), "RUN python manage.py collectstatic --noinput")
+		})
+	}
+}

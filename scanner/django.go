@@ -228,27 +228,10 @@ This module is used on Dockerfile to start the Daphne server process.
 		}
 	}
 
-	// check if settings.py file exists
-	allSettingsFiles, err := zglob.Glob(`./**/settings.py`)
-
-	if err == nil && len(allSettingsFiles) == 0 {
-		// if no settings.py files are found, check if any *prod*.py (e.g. production.py, prod.py, settings_prod.py) exists in 'settings/' folder
-		allSettingsFiles, err = zglob.Glob(`./**/settings/*prod*.py`)
+	settingsFiles, err := djangoSettingsFiles(sourceDir, "**/settings.py")
+	if err == nil && len(settingsFiles) == 0 {
+		settingsFiles, err = djangoSettingsFiles(sourceDir, "**/settings/*prod*.py")
 	}
-	var settingsFiles []string
-	if err == nil && len(allSettingsFiles) > 0 {
-		for _, settingsFile := range allSettingsFiles {
-			// When using a virtual environment to manage the dependencies (e.g. venv),
-			// the 'site-packages/' folder is created within the virtual environment
-			// folder. This folder contains all the (dependencies) packages installed
-			// within the virtual environment.
-			// Exclude dependencies matches that contain 'site-packages'.
-			if !strings.Contains(settingsFile, "site-packages") {
-				settingsFiles = append(settingsFiles, settingsFile)
-			}
-		}
-	}
-
 	if err == nil && len(settingsFiles) > 0 {
 		settingsFilesLen := len(settingsFiles)
 		// check if multiple settings.py files were found; warn the user it's not recommended and what to do instead
@@ -391,6 +374,35 @@ For detailed documentation, see https://fly.dev/docs/django/
 	s.Runtime = plan.RuntimeStruct{Language: "python", Version: pythonVersion}
 
 	return s, nil
+}
+
+// Match relative to the build context, which can differ from the current
+// directory when launching with --path.
+func djangoSettingsFiles(sourceDir, pattern string) ([]string, error) {
+	glob, err := zglob.New(pattern)
+	if err != nil {
+		return nil, err
+	}
+
+	var files []string
+	err = fs.WalkDir(os.DirFS(sourceDir), ".", func(name string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() && entry.Name() == "site-packages" {
+			return fs.SkipDir
+		}
+		if !entry.IsDir() && glob.Match(name) {
+			files = append(files, filepath.FromSlash(name))
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return files, nil
 }
 
 const djangoRootPath = `BASE_DIR\s*/\s*["']([\w./-]+)["']`
