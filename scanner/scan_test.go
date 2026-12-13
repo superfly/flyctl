@@ -160,6 +160,24 @@ func TestScanGo(t *testing.T) {
 		assert.NotContains(t, dockerfile, "go.sum")
 	})
 
+	// With dependencies, go build fails on the missing go.sum entries, so
+	// launch stops before the deploy as it did before.
+	t.Run("dependencies but no go.sum skips the deploy", func(t *testing.T) {
+		si := scanFiles(t, map[string]string{
+			"go.mod": "module x\n\ngo 1.22\n\nrequire github.com/google/uuid v1.6.0\n",
+		})
+		require.NotNil(t, si)
+
+		assert.True(t, si.SkipDeploy)
+	})
+
+	t.Run("invalid go.mod and no go.sum skips the deploy", func(t *testing.T) {
+		si := scanFiles(t, map[string]string{"go.mod": "not a go.mod\n"})
+		require.NotNil(t, si)
+
+		assert.True(t, si.SkipDeploy)
+	})
+
 	t.Run("invalid go.mod still launches", func(t *testing.T) {
 		si := scanFiles(t, map[string]string{"go.mod": "not a go.mod\n", "go.sum": ""})
 		require.NotNil(t, si)

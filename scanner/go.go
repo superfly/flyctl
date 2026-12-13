@@ -16,13 +16,17 @@ func configureGo(sourceDir string, config *ScannerConfig) (*SourceInfo, error) {
 
 	vars := make(map[string]any)
 
+	gomod, parseErr := parseModfile()
+
 	// A module with no dependencies has no go.sum; the Dockerfile template
 	// leaves it out of the COPY, so the app still builds and can deploy.
+	// With dependencies (or a go.mod we can't read) the build fails on the
+	// missing go.sum entries, so leave the deploy to the user.
+	var skipDeploy bool
 	if !absFileExists("go.sum") {
 		vars["skipGoSum"] = true
+		skipDeploy = parseErr != nil || len(gomod.Require) > 0
 	}
-
-	gomod, parseErr := parseModfile()
 
 	version := "1"
 	if parseErr != nil {
@@ -42,6 +46,7 @@ func configureGo(sourceDir string, config *ScannerConfig) (*SourceInfo, error) {
 		BuildArgs: map[string]string{
 			"GO_VERSION": version,
 		},
+		SkipDeploy: skipDeploy,
 	}
 
 	return s, nil
