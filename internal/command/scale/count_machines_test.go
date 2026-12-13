@@ -266,6 +266,30 @@ func TestComputeActionsStoredRelease(t *testing.T) {
 	require.Empty(t, actions)
 }
 
+func TestScaleFromZeroDoesNotRestoreOverriddenFiles(t *testing.T) {
+	// Older releases saved these declarations even when deploy flags
+	// removed /remove and replaced /replace.
+	cfg, err := appconfig.FromDefinition(&fly.Definition{
+		"primary_region": "ord",
+		"files": []any{
+			map[string]any{"guest_path": "/remove", "raw_value": "old"},
+			map[string]any{"guest_path": "/replace", "secret_name": "OLD"},
+			map[string]any{"guest_path": "/local", "local_path": "settings"},
+		},
+		"machine_config": `{"containers":[{"name":"app","files":[{"guest_path":"/keep","secret_name":"KEEP"}]}]}`,
+	})
+	require.NoError(t, err)
+	defaults := newDefaults(cfg, fly.Release{ImageRef: "test-image"}, nil, nil, "", false, nil)
+	actions, err := computeActions("local-test", nil, groupCounts{"app": {absolute: 1}}, nil, -1, defaults)
+	require.NoError(t, err)
+	require.Len(t, actions, 1)
+	got := actions[0].LaunchMachineInput.Config
+	require.Empty(t, got.Files)
+	require.Len(t, got.Containers, 1)
+	require.Equal(t, []*fly.File{{GuestPath: "/keep", SecretName: new("KEEP")}}, got.Containers[0].Files)
+	require.Len(t, cfg.Files, 3)
+}
+
 func TestComputeActionsPerRegionNewGroup(t *testing.T) {
 	defaults := newDefaults(&appconfig.Config{PrimaryRegion: "ord"}, fly.Release{ImageRef: "test-image"}, nil, nil, "", false, nil)
 	actions, err := computeActions("local-test", nil, groupCounts{"app": {absolute: 4}}, []string{"ord", "sjc", "ord"}, -1, defaults)

@@ -776,7 +776,7 @@ func TestMachineFilesReleaseRoundTrip(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, reloaded.Build.Compose.File)
 	})
-	t.Run("scale from zero after file overrides", func(t *testing.T) {
+	t.Run("saved release after file overrides", func(t *testing.T) {
 		declared := []appconfig.File{
 			{GuestPath: "/remove", RawValue: "original"},
 			{GuestPath: "/replace", SecretName: "ORIGINAL"},
