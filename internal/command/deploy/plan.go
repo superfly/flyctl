@@ -618,7 +618,6 @@ func (md *machineDeployment) acquireLeases(ctx context.Context, machineTuples []
 	ctx, span := tracing.GetTracer().Start(ctx, "acquire_leases")
 	defer span.End()
 
-	leaseGroup := errgroup.Group{}
 	var leaseErrorsMu sync.Mutex
 	var missingTargetErr error
 	var missingIDs []string
@@ -626,83 +625,81 @@ func (md *machineDeployment) acquireLeases(ctx context.Context, machineTuples []
 	if poolSize <= 0 {
 		panic("pool size must be > 0")
 	}
-	leaseGroup.SetLimit(poolSize)
 
-	schedule := func(machineTuple *machinePairing) {
-		leaseGroup.Go(func() error {
-			var machine *fly.Machine
-			if machineTuple.oldMachine != nil {
-				machine = machineTuple.oldMachine
-			} else if machineTuple.newMachine != nil {
-				machine = machineTuple.newMachine
-			} else {
-				return nil
-			}
-			sl := machToLogger.getLoggerFromID(machine.ID)
+	acquire := func(machineTuple *machinePairing) error {
+		var machine *fly.Machine
+		if machineTuple.oldMachine != nil {
+			machine = machineTuple.oldMachine
+		} else if machineTuple.newMachine != nil {
+			machine = machineTuple.newMachine
+		} else {
+			return nil
+		}
+		sl := machToLogger.getLoggerFromID(machine.ID)
 
-			if machine.HostStatus == fly.HostStatusUnreachable {
-				sl.LogStatus(statuslogger.StatusRunning, fmt.Sprintf("Skipped lease for unreachable machine %s", machine.ID))
-
-				return nil
-			}
-
-			if machine.LeaseNonce != "" {
-				sl.LogStatus(statuslogger.StatusRunning, fmt.Sprintf("Already have lease for %s", machine.ID))
-
-				return nil
-			}
-
-			sl.LogStatus(statuslogger.StatusRunning, fmt.Sprintf("Acquiring lease for %s", machine.ID))
-
-			if md.strategy == "canary" {
-				// A nested lease retry supersedes the previous result, even on conflict.
-				md.canaryProgress.CompareAndDelete(machine.ID, canaryLeaseNotFound)
-			}
-			lease, err := md.acquireMachineLease(ctx, machine.ID)
-			if err != nil {
-				sl.LogStatus(statuslogger.StatusFailure, fmt.Sprintf("Failed to acquire lease for %s: %v", machine.ID, err))
-				leaseErrorsMu.Lock()
-				if isMissingLeaseTarget(err) {
-					missingIDs = append(missingIDs, machine.ID)
-					missingTargetErr = errors.Join(missingTargetErr, err)
-				} else {
-					otherErr = errors.Join(otherErr, err)
-				}
-				leaseErrorsMu.Unlock()
-
-				return nil
-			}
-
-			machine.LeaseNonce = lease.Data.Nonce
-			if first >= 0 && (lease.Data.Version != machine.Version || machineTuple.newMachine.Version != machine.Version) {
-				return &unrecoverableError{err: fmt.Errorf("Machine %s changed while acquiring leases, rerun the deploy", machine.ID)}
-			}
-			lm := mach.NewLeasableMachine(md.flapsClient, md.io, md.app.Name, machine, false)
-			machineTuple.leaseOwner = lm
-			lm.StartBackgroundLeaseRefresh(ctx, md.leaseTimeout, md.leaseDelayBetween)
-			sl.LogStatus(statuslogger.StatusRunning, fmt.Sprintf("Acquired lease for %s", machine.ID))
+		if machine.HostStatus == fly.HostStatusUnreachable {
+			sl.LogStatus(statuslogger.StatusRunning, fmt.Sprintf("Skipped lease for unreachable machine %s", machine.ID))
 
 			return nil
-		})
+		}
+
+		if machine.LeaseNonce != "" {
+			sl.LogStatus(statuslogger.StatusRunning, fmt.Sprintf("Already have lease for %s", machine.ID))
+
+			return nil
+		}
+
+		sl.LogStatus(statuslogger.StatusRunning, fmt.Sprintf("Acquiring lease for %s", machine.ID))
+
+		if md.strategy == "canary" {
+			// A nested lease retry supersedes the previous result, even on conflict.
+			md.canaryProgress.CompareAndDelete(machine.ID, canaryLeaseNotFound)
+		}
+		lease, err := md.acquireMachineLease(ctx, machine.ID)
+		if err != nil {
+			sl.LogStatus(statuslogger.StatusFailure, fmt.Sprintf("Failed to acquire lease for %s: %v", machine.ID, err))
+			leaseErrorsMu.Lock()
+			if isMissingLeaseTarget(err) {
+				missingIDs = append(missingIDs, machine.ID)
+				missingTargetErr = errors.Join(missingTargetErr, err)
+			} else {
+				otherErr = errors.Join(otherErr, err)
+			}
+			leaseErrorsMu.Unlock()
+
+			return nil
+		}
+
+		machine.LeaseNonce = lease.Data.Nonce
+		if first >= 0 && (lease.Data.Version != machine.Version || machineTuple.newMachine.Version != machine.Version) {
+			return &unrecoverableError{err: fmt.Errorf("Machine %s changed while acquiring leases, rerun the deploy", machine.ID)}
+		}
+		lm := mach.NewLeasableMachine(md.flapsClient, md.io, md.app.Name, machine, false)
+		machineTuple.leaseOwner = lm
+		lm.StartBackgroundLeaseRefresh(ctx, md.leaseTimeout, md.leaseDelayBetween)
+		sl.LogStatus(statuslogger.StatusRunning, fmt.Sprintf("Acquired lease for %s", machine.ID))
+
+		return nil
 	}
 
 	if first >= 0 {
-		schedule(&machineTuples[first])
-		if err := leaseGroup.Wait(); err != nil {
+		if err := acquire(&machineTuples[first]); err != nil {
 			return err
 		}
 	}
 	// A missing target still needs the other results for recovery. A hard
 	// failure on the first lease must not leave us holding any other leases.
 	if otherErr == nil {
+		var leaseGroup errgroup.Group
+		leaseGroup.SetLimit(poolSize)
 		for i := range machineTuples {
 			if i != first {
-				schedule(&machineTuples[i])
+				leaseGroup.Go(func() error { return acquire(&machineTuples[i]) })
 			}
 		}
-	}
-	if err := leaseGroup.Wait(); err != nil {
-		return err
+		if err := leaseGroup.Wait(); err != nil {
+			return err
+		}
 	}
 	if otherErr != nil {
 		tracing.RecordError(ctx, span, otherErr, "failed to acquire leases")
