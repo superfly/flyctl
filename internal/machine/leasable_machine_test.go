@@ -384,36 +384,59 @@ func TestWaitForSmokeChecksToPass_ToleratesNotFound(t *testing.T) {
 
 func TestSmokeCheckLateLookupMiss(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		wantErr string
+		name, wantErr string
+		wantReads     int
 	}{
-		{"running", ""},
-		{"missing", "machine not found"},
-		{"denied", "forbidden"},
-		{"superseded", "could not confirm"},
-		{"failed", "could not confirm"},
-		{"unreachable", "could not confirm"},
-		{"wrong ID", "could not confirm"},
-		{"crashing", "appears to be crashing"},
-		{"timeout", "deadline exceeded"},
+		{"running", "", 3},
+		{"instance ID only", "", 3},
+		{"missing", "machine not found", 3},
+		{"denied", "forbidden", 3},
+		{"superseded", "could not confirm", 3},
+		{"failed", "could not confirm", 3},
+		{"missing host status", "could not confirm", 3},
+		{"wrong ID", "could not confirm", 3},
+		{"missing version", "could not confirm", 3},
+		{"crashing", "appears to be crashing", 3},
+		{"monitor exit", "appears to be crashing", 3},
+		{"incomplete exit", "incomplete exit", 3},
+		{"timeout", "deadline exceeded", 3},
+		{"canceled", "context canceled", 3},
+		{"app missing", "app not found", 2},
+		{"no prior start", "machine not found", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			target := fly.Machine{ID: "m1", Version: "v1", State: fly.MachineStateStarted, HostStatus: fly.HostStatusOk}
-			wait, cancel := context.WithTimeout(t.Context(), 610*time.Millisecond)
+			wait, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 			defer cancel()
-			calls := 0
+			deadline, _ := wait.Deadline()
+			reads := 0
 			client := &mock.FlapsClient{GetFunc: func(ctx context.Context, app, id string) (*fly.Machine, error) {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
 				assert.Equal(t, "test-app", app)
 				assert.Equal(t, target.ID, id)
-				calls++
-				switch calls {
+				reads++
+				current := target
+				switch reads {
 				case 1:
-					return &target, nil
+					if tc.name == "no prior start" {
+						current.State = "starting"
+					}
+
+					return &current, nil
 				case 2:
+					if tc.name == "app missing" {
+						return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusNotFound, OriginalError: errors.New("app not found")}
+					}
+
 					return nil, notFoundErr()
+				case 3:
+					// The confirmation is the last live smoke read.
+				default:
+					return nil, errors.New("unexpected extra poll")
 				}
 
-				current := target
 				switch tc.name {
 				case "missing":
 					return nil, notFoundErr()
@@ -421,39 +444,47 @@ func TestSmokeCheckLateLookupMiss(t *testing.T) {
 					return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusForbidden, OriginalError: errors.New("forbidden")}
 				case "superseded":
 					current.Version = "v2"
-				case "unreachable":
-					current.HostStatus = "unreachable"
+				case "missing version":
+					current.Version = ""
+				case "instance ID only":
+					current.Version, current.InstanceID = "", "v1"
+				case "missing host status":
+					current.HostStatus = ""
 				case "wrong ID":
 					current.ID = "other"
 				case "failed":
 					current.State = "failed"
-				case "crashing":
-					current.Events = []*fly.MachineEvent{{Type: "exit", Request: &fly.MachineRequest{
-						RestartCount: 2, ExitEvent: &fly.MachineExitEvent{Restarting: true, ExitCode: 1},
-					}}}
+				case "incomplete exit":
+					current.Events = []*fly.MachineEvent{{Type: "exit"}}
+				case "crashing", "monitor exit":
+					req := &fly.MachineRequest{RestartCount: 2, ExitEvent: &fly.MachineExitEvent{Restarting: true, ExitCode: 1}}
+					if tc.name == "monitor exit" {
+						req.MonitorEvent = &fly.MachineMonitorEvent{ExitEvent: req.ExitEvent}
+						req.ExitEvent = nil
+					}
+					current.Events = append([]*fly.MachineEvent{{Type: "exit", Request: req}}, startedMachine(id).Events...)
 				case "timeout":
-					<-ctx.Done()
-					return nil, ctx.Err()
+					<-ctx.Done() // Even a successful response is too late.
+				case "canceled":
+					time.AfterFunc(10*time.Millisecond, cancel)
 				}
-				current.Events = append(current.Events, startedMachine(id).Events...)
 
 				return &current, nil
 			}}
 			lm := newTestLeasableMachine(client, &target)
-			// The first poll fits. Waiting again after the miss would exhaust the window.
 			lm.retryDelay = func(time.Duration) time.Duration {
-				if calls == 1 {
-					return 0
+				if reads == 2 {
+					return time.Second // Backoff exceeds the remaining time. Later jitter could be shorter.
 				}
-				return time.Second
+				return 0
 			}
 			err := lm.WaitForSmokeChecksToPass(wait)
-			assert.Equal(t, 3, calls)
-
+			assert.Equal(t, tc.wantReads, reads)
 			if tc.wantErr != "" {
 				assert.ErrorContains(t, err, tc.wantErr)
 			} else {
 				assert.NoError(t, err)
+				assert.False(t, time.Now().Before(deadline))
 			}
 		})
 	}
