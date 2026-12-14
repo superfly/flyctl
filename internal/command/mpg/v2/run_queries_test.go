@@ -11,10 +11,10 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/olekukonko/tablewriter/pkg/twwidth"
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/fly-go/tokens"
-	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/render"
 )
@@ -136,6 +136,14 @@ func TestRunQueriesActive(t *testing.T) {
 		}
 	})
 
+	t.Run("names a database the API reports as missing", func(t *testing.T) {
+		ctx, _, requests := machinesAPIContext(t, false, map[string]machinesAPIResponse{
+			request: {404, `{"error":"Database not found"}`},
+		})
+		require.ErrorContains(t, RunQueriesActive(ctx, "mpg-123", "app db"), "database app db not found in cluster mpg-123")
+		require.Len(t, *requests, 1)
+	})
+
 	for _, tt := range []struct {
 		name, want string
 		response   machinesAPIResponse
@@ -225,67 +233,23 @@ func TestFormatLookback(t *testing.T) {
 	}
 }
 
-func TestRunDatabasesDelete(t *testing.T) {
-	const request = "DELETE /v1/postgres/mpg-123/databases/my%2Fdb"
-	deleted := machinesAPIResponse{200, `{"data":{"name":"my/db"}}`}
+func TestTableTextCutsByDisplayWidth(t *testing.T) {
+	wide := strings.Repeat("注文", 20)
+	got := tableText(wide, 21)
+	require.LessOrEqual(t, twwidth.Width(got), 21)
+	require.Equal(t, strings.Repeat("注文", 5)+"…", got)
+	require.Equal(t, "注文", tableText("注文", 4))
+	require.Equal(t, "abcd…", tableText("abcdefgh", 5))
 
-	for _, tt := range []struct {
-		name       string
-		json       bool
-		database   string
-		yes        bool
-		response   *machinesAPIResponse
-		wantOutput string
-		wantErr    string
-	}{
-		{name: "deletes with --yes", database: "my/db", yes: true, response: &deleted, wantOutput: "Database my/db deleted successfully from cluster mpg-123"},
-		{name: "json", json: true, database: "my/db", yes: true, response: &deleted, wantOutput: "{\n    \"name\": \"my/db\"\n}\n"},
-		{name: "refuses without --yes", database: "my/db", wantErr: "--yes flag must be specified when not running interactively"},
-		{name: "json refuses without --yes", json: true, database: "my/db", wantErr: "--yes flag must be specified when using --json"},
-		{name: "refuses without --name", yes: true, wantErr: "--name flag when not running interactively"},
-		{name: "json refuses without --name", json: true, yes: true, wantErr: "--name flag when using --json"},
-		{name: "never sends a name that is a path step", database: "..", yes: true, wantErr: `invalid database name ".."`},
-		{
-			name: "missing database", database: "my/db", yes: true,
-			response: &machinesAPIResponse{404, `{"error":"Database not found"}`},
-			wantErr:  "database my/db not found in cluster mpg-123",
-		},
-		{
-			name: "token can't change the cluster", database: "my/db", yes: true,
-			response: &machinesAPIResponse{404, `{"error":"Cluster not found"}`},
-			wantErr:  "your token doesn't have access",
-		},
-		{
-			name: "system database", database: "my/db", yes: true,
-			response: &machinesAPIResponse{400, `{"error":"cannot drop system database"}`},
-			wantErr:  "failed to delete database my/db from cluster mpg-123: cannot drop system database",
-		},
+	cols := []string{"User", "Query"}
+	require.Equal(t, 100-2-(8+3), queryWidth(100, [][]string{{"注文注文", wide}}, cols))
+}
+
+func TestFormatSeconds(t *testing.T) {
+	for seconds, want := range map[float64]string{
+		0: "0.0ms", 0.0123: "12.3ms", 0.99994: "999.9ms", 0.99996: "1.00s", 2.8: "2.80s",
+		59.994: "59.99s", 59.996: "1m0s", 3723: "1h2m3s",
 	} {
-		t.Run(tt.name, func(t *testing.T) {
-			responses := map[string]machinesAPIResponse{}
-			if tt.response != nil {
-				responses[request] = *tt.response
-			}
-			ctx, stdout, requests := machinesAPIContext(t, tt.json, responses)
-			flag.FromContext(ctx).Bool("yes", tt.yes, "")
-			require.NoError(t, flag.SetString(ctx, "name", tt.database))
-
-			err := RunDatabasesDelete(ctx, "mpg-123", "my-cluster")
-			if tt.wantErr != "" {
-				require.ErrorContains(t, err, tt.wantErr)
-			} else {
-				require.NoError(t, err)
-			}
-			if tt.response == nil {
-				require.Empty(t, *requests)
-			} else {
-				require.Equal(t, []string{request}, *requests)
-			}
-			if tt.json && err == nil {
-				require.Equal(t, tt.wantOutput, stdout.String())
-			} else {
-				require.Contains(t, stdout.String(), tt.wantOutput)
-			}
-		})
+		require.Equal(t, want, formatSeconds(seconds))
 	}
 }

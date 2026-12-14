@@ -103,6 +103,10 @@ func DeleteManagedPostgresDatabase(ctx context.Context, client FlapsClient, id, 
 
 	path := fmt.Sprintf("/postgres/%s/databases/%s", url.PathEscape(id), url.PathEscape(database))
 
+	// A retry after an answer that hides a finished drop would report the
+	// database as missing.
+	ctx = fly.WithoutHTTPRetries(ctx)
+
 	return sendManagedPostgresRequest(ctx, client, http.MethodDelete, path, nil)
 }
 

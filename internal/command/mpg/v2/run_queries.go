@@ -4,14 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
 	"unicode"
-	"unicode/utf8"
 
+	"github.com/olekukonko/tablewriter/pkg/twwidth"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flapsutil"
@@ -129,11 +130,19 @@ func RunQueriesSlow(ctx context.Context, clusterID string, lookback time.Duratio
 }
 
 // databaseMissing reports whether a request about a database failed because
-// the cluster has no such database. The API answers that like any other
-// failure inside the cluster, so this looks at the cluster's databases.
+// the cluster has no such database. The API says so with a 404, or answers
+// like any other failure inside the cluster, and then this looks at the
+// cluster's databases.
 func databaseMissing(ctx context.Context, clusterID, database string, err error) bool {
 	var flapsErr *flaps.FlapsError
-	if !errors.As(err, &flapsErr) || flapsErr.ResponseStatusCode != http.StatusInternalServerError {
+	if !errors.As(err, &flapsErr) {
+		return false
+	}
+	switch flapsErr.ResponseStatusCode {
+	case http.StatusNotFound:
+		return apiErrorMessage(flapsErr) == "Database not found"
+	case http.StatusInternalServerError:
+	default:
 		return false
 	}
 
@@ -172,9 +181,9 @@ func queryWidth(terminalWidth int, rows [][]string, cols []string) int {
 
 	left := terminalWidth - padding
 	for i, col := range cols[:len(cols)-1] {
-		widest := utf8.RuneCountInString(col)
+		widest := twwidth.Width(col)
 		for _, row := range rows {
-			widest = max(widest, utf8.RuneCountInString(row[i]))
+			widest = max(widest, twwidth.Width(row[i]))
 		}
 		left -= widest + padding + separator
 	}
@@ -207,7 +216,7 @@ func clusterRequestError(what, clusterID string, err error) error {
 }
 
 // tableText makes s fit a table cell: one line, without control characters,
-// cut to limit characters.
+// cut to limit terminal columns.
 func tableText(s string, limit int) string {
 	s = strings.Join(strings.Fields(s), " ")
 	s = strings.Map(func(r rune) rune {
@@ -218,22 +227,33 @@ func tableText(s string, limit int) string {
 		return r
 	}, s)
 
-	if runes := []rune(s); len(runes) > limit {
-		return string(runes[:limit-1]) + "…"
+	if twwidth.Width(s) <= limit {
+		return s
+	}
+
+	// Leave a column for the ellipsis.
+	width := 0
+	for i, r := range s {
+		width += twwidth.Width(string(r))
+		if width > limit-1 {
+			return s[:i] + "…"
+		}
 	}
 
 	return s
 }
 
 func formatSeconds(seconds float64) string {
-	switch {
-	case seconds < 1:
-		return strconv.FormatFloat(seconds*1000, 'f', 1, 64) + "ms"
-	case seconds < 60:
-		return strconv.FormatFloat(seconds, 'f', 2, 64) + "s"
-	default:
-		return time.Duration(seconds * float64(time.Second)).Round(time.Second).String()
+	// Each unit is chosen from the rounded value, so 0.99996 is 1.00s and not
+	// 1000.0ms.
+	if ms := math.Round(seconds*1e4) / 10; ms < 1000 {
+		return strconv.FormatFloat(ms, 'f', 1, 64) + "ms"
 	}
+	if s := math.Round(seconds*100) / 100; s < 60 {
+		return strconv.FormatFloat(s, 'f', 2, 64) + "s"
+	}
+
+	return time.Duration(seconds * float64(time.Second)).Round(time.Second).String()
 }
 
 // formatLookback writes a duration without the zero units of its String, such
