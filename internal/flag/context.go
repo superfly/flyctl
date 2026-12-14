@@ -164,6 +164,7 @@ func NormalizeRegionList(value string) string {
 			codes[i] = normalized
 		}
 	}
+
 	return strings.Join(codes, ",")
 }
 
