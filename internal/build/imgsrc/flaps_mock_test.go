@@ -1237,6 +1237,21 @@ func (mr *MockFlapsClientMockRecorder) UpdateAppSecrets(ctx, appName, values any
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateAppSecrets", reflect.TypeOf((*MockFlapsClient)(nil).UpdateAppSecrets), ctx, appName, values)
 }
 
+// UpdateCertificate mocks base method.
+func (m *MockFlapsClient) UpdateCertificate(ctx context.Context, appName, hostname string, req fly.UpdateCertificateRequest) (*fly.CertificateDetailResponse, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "UpdateCertificate", ctx, appName, hostname, req)
+	ret0, _ := ret[0].(*fly.CertificateDetailResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// UpdateCertificate indicates an expected call of UpdateCertificate.
+func (mr *MockFlapsClientMockRecorder) UpdateCertificate(ctx, appName, hostname, req any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateCertificate", reflect.TypeOf((*MockFlapsClient)(nil).UpdateCertificate), ctx, appName, hostname, req)
+}
+
 // UpdateManagedPostgresMaintenanceWindow mocks base method.
 func (m *MockFlapsClient) UpdateManagedPostgresMaintenanceWindow(ctx context.Context, id string, req flaps.UpdateManagedPostgresMaintenanceWindowRequest) (*flaps.ManagedPostgresMaintenanceWindow, error) {
 	m.ctrl.T.Helper()
