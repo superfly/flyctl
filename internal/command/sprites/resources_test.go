@@ -177,7 +177,29 @@ func TestConfigUpdateResourcesThenSettingsFailing(t *testing.T) {
 
 	e := newEnv(t, newConfigUpdate(), "dev", "--label", "env:prod", "--max-cpus", "2")
 	require.EqualError(t, runConfigUpdate(e.ctx, testSession(api)),
-		"updated sprite dev's resources or access policy, but failed to update its other settings: labels are restricted")
+		"updated sprite dev's resources, but failed to update its labels: labels are restricted")
+}
+
+// The API can't take URL settings in the same request as the access policy,
+// so a refusal of the second names what was and wasn't changed.
+func TestConfigUpdateAccessThenURLSettingsFailing(t *testing.T) {
+	var puts atomic.Int32
+
+	api := newFakeAPI(t, withBackend("sprites_2", func(w http.ResponseWriter, r *http.Request) {
+		if puts.Add(1) == 2 {
+			w.WriteHeader(http.StatusBadRequest)
+			writeJSONResponse(w, map[string]any{"error": "invalid url_settings"})
+
+			return
+		}
+
+		ndjsonReply(w, `{"type":"sprite","name":"dev"}`)
+	}))
+
+	e := newEnv(t, newConfigUpdate(), "dev", "--required-label", "team:web", "--max-cpus", "2",
+		"--url-auth", "public", "--label", "env:prod", "--clear-labels")
+	require.EqualError(t, runConfigUpdate(e.ctx, testSession(api)),
+		"updated sprite dev's resources and access settings, but failed to update its labels and URL settings: invalid url_settings")
 }
 
 func TestConfigUpdateResourcesJSON(t *testing.T) {

@@ -928,7 +928,9 @@ func runConfigUpdate(ctx context.Context, s *session) error {
 	// Resources and the access policy go first, in a request of their own:
 	// the API answers them with a stream rather than the sprite, and is
 	// likelier to refuse them, which then leaves the sprite unchanged. So is
-	// a Sprites 1 sprite.
+	// a Sprites 1 sprite. They can't share a request with url_settings
+	// anyway: given url_settings, the API applies only those. If the second
+	// request fails, the error names what the first one changed.
 	var resources json.RawMessage
 	if config != nil || access != nil {
 		if err := s.requireSprites2(ctx, name, "changing resources, idle or access settings"); err != nil {
@@ -975,7 +977,9 @@ func runConfigUpdate(ctx context.Context, s *session) error {
 		resp, err := s.apiCall(ctx, http.MethodPut, spritePath(name, ""), body)
 		if err != nil {
 			if config != nil || access != nil {
-				return fmt.Errorf("updated sprite %s's resources or access policy, but failed to update its other settings: %w", name, err)
+				return fmt.Errorf("updated sprite %s's %s, but failed to update its %s: %w",
+					name, settingNames(config != nil, "resources", access != nil, "access settings"),
+					settingNames(body["labels"] != nil, "labels", body["url_settings"] != nil, "URL settings"), err)
 			}
 
 			return fmt.Errorf("failed to update sprite: %w", err)
@@ -1008,6 +1012,19 @@ func runConfigUpdate(ctx context.Context, s *session) error {
 	}
 
 	return nil
+}
+
+// settingNames names the settings of a sprite update that are set, a and b,
+// such as "resources", "access settings" or "resources and access settings".
+func settingNames(hasA bool, a string, hasB bool, b string) string {
+	switch {
+	case hasA && hasB:
+		return a + " and " + b
+	case hasA:
+		return a
+	default:
+		return b
+	}
 }
 
 // hasColdStartResources reports whether config changes a resource that only
