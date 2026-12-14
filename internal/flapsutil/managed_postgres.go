@@ -31,17 +31,19 @@ import (
 // ManagedPostgresActiveQuery is a database session and its query. Durations
 // are in seconds.
 type ManagedPostgresActiveQuery struct {
-	PID                  int64   `json:"pid"`
-	Database             string  `json:"database"`
-	User                 string  `json:"user"`
-	ApplicationName      string  `json:"application_name"`
-	Client               string  `json:"client"`
-	State                string  `json:"state"`
-	WaitEventType        string  `json:"wait_event_type"`
-	WaitEvent            string  `json:"wait_event"`
-	DurationSeconds      float64 `json:"duration_seconds"`
-	StateDurationSeconds float64 `json:"state_duration_seconds"`
-	Query                string  `json:"query"`
+	// The API sends the PID as a string. json.Number reads that or a number,
+	// and is written as a number.
+	PID                  json.Number `json:"pid"`
+	Database             string      `json:"database"`
+	User                 string      `json:"user"`
+	ApplicationName      string      `json:"application_name"`
+	Client               string      `json:"client"`
+	State                string      `json:"state"`
+	WaitEventType        string      `json:"wait_event_type"`
+	WaitEvent            string      `json:"wait_event"`
+	DurationSeconds      float64     `json:"duration_seconds"`
+	StateDurationSeconds float64     `json:"state_duration_seconds"`
+	Query                string      `json:"query"`
 }
 
 // ManagedPostgresSlowQuery is a query pattern with its cumulative execution

@@ -60,7 +60,7 @@ func RunQueriesActive(ctx context.Context, clusterID, database string) error {
 			wait = strings.TrimPrefix(wait+":"+query.WaitEvent, ":")
 		}
 		rows = append(rows, []string{
-			strconv.FormatInt(query.PID, 10),
+			query.PID.String(),
 			tableText(query.User, maxNameWidth),
 			tableText(query.ApplicationName, maxNameWidth),
 			query.State,

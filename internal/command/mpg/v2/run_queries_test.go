@@ -61,7 +61,8 @@ func machinesAPIContext(t *testing.T, jsonOutput bool, responses map[string]mach
 func TestRunQueriesActive(t *testing.T) {
 	const request = "GET /v1/postgres/mpg-123/queries/active?database=app+db"
 	longQuery := "SELECT\n  " + strings.Repeat("column_name, ", 25) + "id FROM widgets"
-	body := `{"data":[{"pid":1234,"database":"app db","user":"fly-user","application_name":"my-app\u001b[31m",` +
+	// The API sends the PID as a string.
+	body := `{"data":[{"pid":"1234","database":"app db","user":"fly-user","application_name":"my-app\u001b[31m",` +
 		`"client":"10.0.0.1","state":"active","wait_event_type":"Lock","wait_event":"relation",` +
 		`"duration_seconds":12.4,"state_duration_seconds":2.5,"query":"` + strings.ReplaceAll(longQuery, "\n", `\n`) + `"}]}`
 
@@ -78,7 +79,16 @@ func TestRunQueriesActive(t *testing.T) {
 	t.Run("json has every field and the full query", func(t *testing.T) {
 		ctx, stdout, _ := machinesAPIContext(t, true, map[string]machinesAPIResponse{request: {200, body}})
 		require.NoError(t, RunQueriesActive(ctx, "mpg-123", "app db"))
-		require.JSONEq(t, strings.TrimSuffix(strings.TrimPrefix(body, `{"data":`), "}"), stdout.String())
+		want := strings.TrimSuffix(strings.TrimPrefix(body, `{"data":`), "}")
+		require.JSONEq(t, strings.Replace(want, `"1234"`, "1234", 1), stdout.String())
+	})
+
+	t.Run("accepts a numeric PID", func(t *testing.T) {
+		ctx, stdout, _ := machinesAPIContext(t, true, map[string]machinesAPIResponse{
+			request: {200, strings.Replace(body, `"1234"`, "1234", 1)},
+		})
+		require.NoError(t, RunQueriesActive(ctx, "mpg-123", "app db"))
+		require.Contains(t, stdout.String(), `"pid": 1234,`)
 	})
 
 	t.Run("empty", func(t *testing.T) {
