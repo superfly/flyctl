@@ -3,6 +3,7 @@ package deployments
 import (
 	"context"
 	"fmt"
+	"strconv"
 
 	"github.com/spf13/cobra"
 
@@ -92,7 +93,8 @@ func runRetry(ctx context.Context) error {
 	}
 
 	appName := appconfig.NameFromContext(ctx)
-	if ok, err := confirm(ctx, fmt.Sprintf("Run %s of %s again?", deploymentName(id), appName)); !ok {
+	id, ok, err := confirmDeployment(ctx, id, "Retry %s of %s?")
+	if !ok {
 		return err
 	}
 
@@ -130,7 +132,8 @@ func runCancel(ctx context.Context) error {
 	}
 
 	appName := appconfig.NameFromContext(ctx)
-	if ok, err := confirm(ctx, fmt.Sprintf("Stop %s of %s?", deploymentName(id), appName)); !ok {
+	id, ok, err := confirmDeployment(ctx, id, "Stop %s of %s?")
+	if !ok {
 		return err
 	}
 
@@ -160,12 +163,27 @@ func printStarted(ctx context.Context, d *uiex.Deployment) error {
 	return nil
 }
 
-func deploymentName(id string) string {
-	if id == uiex.LatestDeployment {
-		return "the latest deployment"
+// confirmDeployment asks about the deployment id, saying what it deployed, and
+// returns the ID to act on. The answer is about the deployment in the question,
+// so latest becomes its ID: a push can start a newer one in the meantime.
+func confirmDeployment(ctx context.Context, id, question string) (string, bool, error) {
+	if flag.GetYes(ctx) {
+		return id, true, nil
 	}
 
-	return "deployment " + id
+	appName := appconfig.NameFromContext(ctx)
+	name := "deployment " + id
+	if iostreams.FromContext(ctx).IsInteractive() {
+		deployment, err := uiexutil.ClientFromContext(ctx).GetDeployment(ctx, appName, id, 0)
+		if err != nil {
+			return "", false, explainRead(ctx, err, id)
+		}
+		id = strconv.FormatInt(deployment.ID, 10)
+		name = fmt.Sprintf("deployment %s (%s)", id, truncate(whatText(&deployment.DeploymentSummary), 60))
+	}
+	ok, err := confirm(ctx, fmt.Sprintf(question, name, appName))
+
+	return id, ok, err
 }
 
 // confirm reports whether to go ahead: --yes was passed or the user agreed.
@@ -176,7 +194,7 @@ func confirm(ctx context.Context, question string) (bool, error) {
 
 	ok, err := prompt.Confirm(ctx, question)
 	if prompt.IsNonInteractive(err) {
-		return false, prompt.NonInteractiveError("yes flag must be specified when not running interactively")
+		return false, prompt.NonInteractiveError("--yes flag must be specified when not running interactively")
 	}
 
 	return ok, err

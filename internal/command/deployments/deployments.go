@@ -120,9 +120,9 @@ func runList(ctx context.Context) error {
 
 	if len(page.Deployments) == 0 {
 		if before > 0 {
-			fmt.Fprintf(io.ErrOut, "%s has no GitHub deployments before %d.\n", appName, before)
+			fmt.Fprintf(io.Out, "%s has no GitHub deployments before %d.\n", appName, before)
 		} else {
-			fmt.Fprintf(io.ErrOut, "%s has no GitHub deployments. For the releases made with fly deploy, run fly releases -a %s\n", appName, appName)
+			fmt.Fprintf(io.Out, "%s has no GitHub deployments. For the releases made with fly deploy, run fly releases -a %s\n", appName, appName)
 		}
 
 		return nil
@@ -133,7 +133,7 @@ func runList(ctx context.Context) error {
 		rows = append(rows, []string{
 			strconv.FormatInt(d.ID, 10),
 			statusText(&d),
-			deref(d.Trigger),
+			triggerText(d.Trigger),
 			truncate(whatText(&d), 60),
 			format.RelativeTime(d.CreatedAt),
 		})
@@ -143,7 +143,7 @@ func runList(ctx context.Context) error {
 	}
 
 	if page.NextBefore != nil {
-		fmt.Fprintf(io.ErrOut, "Older deployments: fly deployments list -a %s --before %d\n", appName, *page.NextBefore)
+		fmt.Fprintf(io.Out, "Older deployments: fly deployments list -a %s --before %d\n", appName, *page.NextBefore)
 	}
 
 	return nil
@@ -200,8 +200,12 @@ func waitForDeployment(ctx context.Context, appName string, deployment *uiex.Dep
 	client := uiexutil.ClientFromContext(ctx)
 	id := strconv.FormatInt(deployment.ID, 10)
 
+	if isWaiting(deployment) {
+		fmt.Fprintf(io.ErrOut, "Waiting for deployment %s to finish (Ctrl-C stops waiting, not the deployment)\n", id)
+	}
+
 	step := ""
-	for deployment.Status == uiex.DeploymentStatusRunning && !needsConfirmation(&deployment.DeploymentSummary) {
+	for isWaiting(deployment) {
 		if now := deref(deployment.CurrentStep); now != step {
 			step = now
 			if step != "" {
@@ -227,6 +231,10 @@ func waitForDeployment(ctx context.Context, appName string, deployment *uiex.Dep
 	}
 
 	return deployment, nil
+}
+
+func isWaiting(d *uiex.Deployment) bool {
+	return d.Status == uiex.DeploymentStatusRunning && !needsConfirmation(&d.DeploymentSummary)
 }
 
 func needsConfirmation(d *uiex.DeploymentSummary) bool {
@@ -265,9 +273,9 @@ func showDeployment(ctx context.Context, d *uiex.Deployment) error {
 
 	switch {
 	case needsConfirmation(&d.DeploymentSummary):
-		fmt.Fprintf(io.ErrOut, "This first launch waits for someone to confirm its plan: %s\n", d.DashboardURL)
+		fmt.Fprintf(io.Out, "This first launch waits for someone to confirm its plan: %s\n", d.DashboardURL)
 	case d.Status == "failed":
-		fmt.Fprintf(io.ErrOut, "To see what to fix: fly deployments diagnose %d -a %s\n", d.ID, d.App)
+		fmt.Fprintf(io.Out, "To see what to fix: fly deployments diagnose %d -a %s\n", d.ID, d.App)
 	}
 
 	return nil
@@ -286,7 +294,7 @@ func printSummary(w io.Writer, d *uiex.Deployment) {
 	if d.Failure != nil {
 		line("Failure", d.Failure.Title)
 	}
-	line("Trigger", deref(d.Trigger))
+	line("Trigger", triggerText(d.Trigger))
 	line("Repository", deref(d.Git.Repository))
 	if d.Image != nil {
 		line("Image", *d.Image)
@@ -321,6 +329,22 @@ func statusText(d *uiex.DeploymentSummary) string {
 	}
 
 	return fmt.Sprintf("%s (%s)", d.Status, step)
+}
+
+// triggers words the common ones. --json has them as the API names them.
+var triggers = map[string]string{
+	"webhook:github":      "push to GitHub",
+	"launch":              "first launch",
+	"ui:retry":            "retry (dashboard)",
+	"ui:deployments_page": "deploy now (dashboard)",
+	"api":                 "deploy now (API)",
+	"api:launch":          "first launch (API)",
+	"api:retry":           "retry (API)",
+	"api:image":           "image (API)",
+}
+
+func triggerText(trigger *string) string {
+	return cmp.Or(triggers[deref(trigger)], deref(trigger))
 }
 
 // whatText is what was deployed: the image, or the commit and the first line of

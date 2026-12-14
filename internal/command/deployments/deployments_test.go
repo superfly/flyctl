@@ -102,13 +102,15 @@ func TestList(t *testing.T) {
 	assert.Contains(t, got.stdout, "2222bbb Switch to pnpm")
 	assert.NotContains(t, got.stdout, "Longer text")
 	assert.Contains(t, got.stdout, "registry.fly.io/my-app:v1")
-	assert.Contains(t, got.stderr, "--before 1")
+	assert.Contains(t, got.stdout, "push to GitHub")
+	assert.Contains(t, got.stdout, "--before 1")
 
 	got = run(t, client, runList, "list", "--limit", "2", "--before", "9", "--json")
 	require.NoError(t, got.err)
 	var list []map[string]any
 	require.NoError(t, json.Unmarshal([]byte(got.stdout), &list))
 	require.Len(t, list, 2)
+	assert.Equal(t, "webhook:github", list[0]["trigger"])
 	assert.Equal(t, sha, list[0]["git"].(map[string]any)["commit"])
 	assert.Empty(t, got.stderr)
 }
@@ -116,8 +118,7 @@ func TestList(t *testing.T) {
 func TestListEmpty(t *testing.T) {
 	got := run(t, &mock.UiexClient{}, runList, "list")
 	require.NoError(t, got.err)
-	assert.Empty(t, got.stdout)
-	assert.Contains(t, got.stderr, "my-app has no GitHub deployments")
+	assert.Contains(t, got.stdout, "my-app has no GitHub deployments")
 
 	got = run(t, &mock.UiexClient{}, runList, "list", "--json")
 	require.NoError(t, got.err)
@@ -142,7 +143,7 @@ func TestShow(t *testing.T) {
 	} {
 		assert.Contains(t, got.stdout, want)
 	}
-	assert.Contains(t, got.stderr, "fly deployments diagnose 2 -a my-app")
+	assert.Contains(t, got.stdout, "fly deployments diagnose 2 -a my-app")
 }
 
 func TestShowWaitsForTheSameDeployment(t *testing.T) {
@@ -163,7 +164,7 @@ func TestShowWaitsForTheSameDeployment(t *testing.T) {
 	got := run(t, client, runShow, "show", "--wait", "--json")
 	require.NoError(t, got.err)
 	assert.Equal(t, []string{"latest", "3", "3", "3"}, ids)
-	assert.Equal(t, "Deployment 3: build\nDeployment 3: deploy\n", got.stderr)
+	assert.Equal(t, "Waiting for deployment 3 to finish (Ctrl-C stops waiting, not the deployment)\nDeployment 3: build\nDeployment 3: deploy\n", got.stderr)
 	assert.Contains(t, got.stdout, `"status": "failed"`)
 }
 
@@ -183,7 +184,8 @@ func TestShowDoesntWaitForAPlanToBeConfirmed(t *testing.T) {
 	require.NoError(t, got.err)
 	assert.Equal(t, 1, requests)
 	assert.Contains(t, got.stdout, "running (awaiting confirmation)")
-	assert.Contains(t, got.stderr, "confirm its plan")
+	assert.Contains(t, got.stdout, "confirm its plan")
+	assert.Empty(t, got.stderr)
 }
 
 func TestLogs(t *testing.T) {
@@ -252,7 +254,7 @@ func TestChangesNeedYesWhenNonInteractive(t *testing.T) {
 			args = []string{"2"}
 		}
 		got := run(t, &mock.UiexClient{}, runner, path, args...)
-		require.ErrorContains(t, got.err, "yes flag must be specified", path)
+		require.ErrorContains(t, got.err, "--yes flag must be specified", path)
 		assert.True(t, prompt.IsNonInteractive(got.err))
 	}
 }
@@ -399,4 +401,10 @@ func TestAPIErrorsNameTheFlags(t *testing.T) {
 	got = run(t, client, runLogs, "logs")
 	require.EqualError(t, got.err, "Too many requests")
 	assert.Equal(t, "Try again in 30s.", flyerr.GetErrorSuggestion(got.err))
+}
+
+func TestTriggerText(t *testing.T) {
+	assert.Equal(t, "retry (API)", triggerText(ptr("api:retry")))
+	assert.Equal(t, "ui_deploy_secrets", triggerText(ptr("ui_deploy_secrets")), "unknown ones stay as they are")
+	assert.Empty(t, triggerText(nil))
 }
