@@ -64,6 +64,41 @@ func TestCreateWithResourcesOnSprites1Fails(t *testing.T) {
 	assert.NotContains(t, flyerr.GetErrorSuggestion(err), "--yes", "destroy still asks")
 }
 
+// An organization without Sprite secrets has the API ignore them, so the
+// create succeeds without them. The reply's secret_env_names says so.
+func TestCreateWithSecretsTheAPIIgnoredFails(t *testing.T) {
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		writeJSONResponse(w, map[string]any{"name": "dev", "backend": "sprites_2", "secret_env_names": []string{}})
+	})
+
+	e := newEnv(t, newCreate(), "dev", "--secret", "TOKEN=abc", "--secret", "OTHER=def")
+	err := runCreate(e.ctx, testSession(api))
+	require.EqualError(t, err, "created sprite dev, but the Sprites API did not set its secrets OTHER, TOKEN")
+	assert.Contains(t, flyerr.GetErrorSuggestion(err), "'fly sprites destroy dev --org acme'")
+	assert.Equal(t, []string{"POST /v1/sprites"}, api.requests)
+}
+
+func TestCreateWithSecretsTheAPISet(t *testing.T) {
+	for _, reply := range []map[string]any{
+		{"name": "dev", "backend": "sprites_2", "secret_env_names": []string{"OTHER", "TOKEN"}},
+		// A reply without the field can't say, so it is taken at its word.
+		{"name": "dev"},
+	} {
+		api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				w.WriteHeader(http.StatusCreated)
+			}
+
+			writeJSONResponse(w, reply)
+		})
+
+		e := newEnv(t, newCreate(), "dev", "--skip-console", "--secret", "TOKEN=abc", "--secret", "OTHER=def")
+		require.NoError(t, runCreate(e.ctx, testSession(api)), reply)
+		assert.Contains(t, e.out.String(), "Created sprite dev")
+	}
+}
+
 func TestResourceFlagValidation(t *testing.T) {
 	for _, tc := range []struct {
 		args []string

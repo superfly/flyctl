@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -209,6 +210,9 @@ func createSprite(ctx context.Context, s *session, body map[string]any) (*sprite
 	var created struct {
 		Name    string `json:"name"`
 		Backend string `json:"backend"`
+		// The names of the secrets the sprite has, nil when the reply
+		// leaves them out.
+		SecretEnvNames *[]string `json:"secret_env_names"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&created); err != nil {
 		return nil, fmt.Errorf("created sprite %s, but failed to read the reply: %w", name, err)
@@ -232,7 +236,42 @@ func createSprite(ctx context.Context, s *session, body map[string]any) (*sprite
 		)
 	}
 
+	secrets, _ := body["secrets"].(map[string]string)
+	if missing := missingSecrets(secrets, created.SecretEnvNames); len(missing) > 0 {
+		destroy := "fly sprites destroy " + name
+		if s.Org != "" {
+			destroy += " --org " + s.Org
+		}
+
+		return nil, flyerr.WithSuggestion(
+			fmt.Errorf("created sprite %s, but the Sprites API did not set its secrets %s", name, strings.Join(missing, ", ")),
+			fmt.Sprintf("Sprite secrets are not available to every organization. If the sprite needs them, destroy it with '%s'.", destroy),
+		)
+	}
+
 	return s.Client.Sprite(name), nil
+}
+
+// missingSecrets returns, sorted, the names of the requested secrets that a
+// create reply's secret_env_names lacks. The API ignores secrets for an
+// organization without them, so the create succeeds regardless. A reply
+// without the field (got is nil) can't say, so nothing is missing.
+func missingSecrets(requested map[string]string, got *[]string) []string {
+	if got == nil {
+		return nil
+	}
+
+	var missing []string
+
+	for name := range requested {
+		if !slices.Contains(*got, name) {
+			missing = append(missing, name)
+		}
+	}
+
+	slices.Sort(missing)
+
+	return missing
 }
 
 // updateResources sends a sprite update with fields only Sprites 2 takes,
