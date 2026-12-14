@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/config"
@@ -91,6 +92,92 @@ func RunDatabasesCreate(ctx context.Context, clusterID string) error {
 		name = dbName
 	}
 	fmt.Fprintf(out, "  Name: %s\n", name)
+
+	return nil
+}
+
+// RunDatabasesDelete deletes a database after a confirmation that names it
+// and its cluster.
+func RunDatabasesDelete(ctx context.Context, clusterID, clusterName string) error {
+	var (
+		io          = iostreams.FromContext(ctx)
+		jsonOutput  = config.FromContext(ctx).JSONOutput
+		flapsClient = flapsutil.ClientFromContext(ctx)
+	)
+
+	dbName := flag.GetString(ctx, "name")
+	if dbName == "" {
+		if jsonOutput {
+			return prompt.NonInteractiveError("database name must be specified with --name flag when using --json")
+		}
+		if !io.IsInteractive() {
+			return prompt.NonInteractiveError("database name must be specified with --name flag when not running interactively")
+		}
+
+		databases, err := listDatabasesPublicFirst(ctx, flapsClient, mpgv2.ClientFromContext(ctx), clusterID)
+		if err != nil {
+			return fmt.Errorf("failed to list databases for cluster %s: %w", clusterID, err)
+		}
+		if len(databases) == 0 {
+			return fmt.Errorf("no databases found in cluster %s", clusterID)
+		}
+
+		options := make([]string, 0, len(databases))
+		for _, db := range databases {
+			options = append(options, db.Name)
+		}
+
+		var index int
+		if err := prompt.Select(ctx, &index, "Select database to delete:", "", options...); err != nil {
+			return err
+		}
+		dbName = databases[index].Name
+	}
+
+	if !flag.GetYes(ctx) {
+		if jsonOutput {
+			return prompt.NonInteractiveError("--yes flag must be specified when using --json")
+		}
+
+		const msg = "Deleting a database is not reversible. All its data will be permanently lost."
+		fmt.Fprintln(io.ErrOut, io.ColorScheme().Red(msg))
+
+		switch confirmed, err := prompt.Confirmf(ctx, "Delete database %s from cluster %s (%s)? This cannot be undone.", dbName, clusterName, clusterID); {
+		case err == nil:
+			if !confirmed {
+				return nil
+			}
+		case prompt.IsNonInteractive(err):
+			return prompt.NonInteractiveError("--yes flag must be specified when not running interactively")
+		default:
+			return err
+		}
+	}
+
+	if !jsonOutput {
+		fmt.Fprintf(io.Out, "Deleting database %s from cluster %s...\n", dbName, clusterID)
+	}
+
+	if err := flapsutil.DeleteManagedPostgresDatabase(ctx, flapsClient, clusterID, dbName); err != nil {
+		// A missing database and a cluster the token can't change are both
+		// a 404; only the message tells them apart.
+		var flapsErr *flaps.FlapsError
+		if errors.As(err, &flapsErr) && flapsErr.ResponseStatusCode == http.StatusNotFound &&
+			apiErrorMessage(flapsErr) == "Database not found" {
+			return &apiRefusalError{
+				msg: fmt.Sprintf("database %s not found in cluster %s", dbName, clusterID),
+				err: err,
+			}
+		}
+
+		return clusterRequestError(fmt.Sprintf("failed to delete database %s from cluster %s", dbName, clusterID), clusterID, err)
+	}
+
+	if jsonOutput {
+		return render.JSON(io.Out, flaps.ManagedPostgresDatabase{Name: dbName})
+	}
+
+	fmt.Fprintf(io.Out, "Database %s deleted from cluster %s\n", dbName, clusterID)
 
 	return nil
 }
