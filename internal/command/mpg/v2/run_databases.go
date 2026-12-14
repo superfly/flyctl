@@ -142,7 +142,7 @@ func RunDatabasesDelete(ctx context.Context, clusterID, clusterName string) erro
 		const msg = "Deleting a database is not reversible. All its data will be permanently lost."
 		fmt.Fprintln(io.ErrOut, io.ColorScheme().Red(msg))
 
-		switch confirmed, err := prompt.Confirmf(ctx, "Delete database %s from cluster %s (%s)? This cannot be undone.", dbName, clusterName, clusterID); {
+		switch confirmed, err := prompt.Confirmf(ctx, "Delete database %s from cluster %s (%s)?", dbName, clusterName, clusterID); {
 		case err == nil:
 			if !confirmed {
 				return nil
@@ -177,7 +177,7 @@ func RunDatabasesDelete(ctx context.Context, clusterID, clusterName string) erro
 		return render.JSON(io.Out, flaps.ManagedPostgresDatabase{Name: dbName})
 	}
 
-	fmt.Fprintf(io.Out, "Database %s deleted from cluster %s\n", dbName, clusterID)
+	fmt.Fprintf(io.Out, "Database %s deleted successfully from cluster %s\n", dbName, clusterID)
 
 	return nil
 }

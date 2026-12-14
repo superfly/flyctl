@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
+	"strings"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -109,15 +111,15 @@ required. Not available for v1 clusters.`
 		requireMacaroonToken,
 	)
 	cmd.Example = `  fly mpg queries slow <CLUSTER_ID>
-  fly mpg queries slow <CLUSTER_ID> --range 24h --json`
+  fly mpg queries slow <CLUSTER_ID> --range 7d --json`
 
 	cmd.Args = cobra.MaximumNArgs(1)
 
 	flag.Add(cmd,
-		flag.Duration{
+		flag.String{
 			Name:        "range",
-			Description: "How far back to look for query statistics, from 1s to 168h (7 days)",
-			Default:     time.Hour,
+			Description: "How far back to look for query statistics, such as 30m, 24h or 7d, up to 7d",
+			Default:     "1h",
 		},
 		flag.JSONOutput(),
 	)
@@ -126,9 +128,9 @@ required. Not available for v1 clusters.`
 }
 
 func runQueriesSlow(ctx context.Context) error {
-	lookback := flag.GetDuration(ctx, "range")
-	if lookback < time.Second || lookback > maxSlowQueryRange || lookback%time.Second != 0 {
-		return fmt.Errorf("--range must be a whole number of seconds from 1s to 168h, got %s", lookback)
+	lookback, err := parseSlowQueryRange(flag.GetString(ctx, "range"))
+	if err != nil {
+		return err
 	}
 
 	cluster, _, err := ClusterFromArgOrSelect(ctx, flag.FirstArg(ctx), "")
@@ -141,4 +143,30 @@ func runQueriesSlow(ctx context.Context) error {
 	}
 
 	return cmdv2.RunQueriesSlow(ctx, cluster.Id, lookback)
+}
+
+// parseSlowQueryRange reads a duration such as 30m, or a whole number of days
+// such as 7d.
+func parseSlowQueryRange(value string) (time.Duration, error) {
+	var (
+		lookback time.Duration
+		err      error
+	)
+	if days, ok := strings.CutSuffix(value, "d"); ok {
+		var n int
+		n, err = strconv.Atoi(days)
+		// Checked before the multiplication, which could overflow.
+		if n < 1 || n > int(maxSlowQueryRange/(24*time.Hour)) {
+			n = 0
+		}
+		lookback = time.Duration(n) * 24 * time.Hour
+	} else {
+		lookback, err = time.ParseDuration(value)
+	}
+
+	if err != nil || lookback < time.Second || lookback > maxSlowQueryRange || lookback%time.Second != 0 {
+		return 0, fmt.Errorf("--range must be a whole number of seconds from 1s to 7d, such as 30m, 24h or 7d, not %q", value)
+	}
+
+	return lookback, nil
 }

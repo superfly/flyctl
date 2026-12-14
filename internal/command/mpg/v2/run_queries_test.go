@@ -9,12 +9,14 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/render"
 )
 
 type machinesAPIResponse struct {
@@ -118,6 +120,22 @@ func TestRunQueriesActive(t *testing.T) {
 		require.ErrorContains(t, RunQueriesActive(ctx, "mpg-123", ""), "pass --database")
 	})
 
+	t.Run("names a missing database", func(t *testing.T) {
+		failed := machinesAPIResponse{500, `{"error":"Failed to load active queries (status 404)"}`}
+		for databases, want := range map[string]string{
+			`{"data":[{"name":"fly-db"}]}`: "database app db not found in cluster mpg-123; run `fly mpg databases list mpg-123`",
+			`{"data":[{"name":"app db"}]}`: "Failed to load active queries (status 404)",
+		} {
+			ctx, _, _ := machinesAPIContext(t, false, map[string]machinesAPIResponse{
+				request:                              failed,
+				"GET /v1/postgres/mpg-123/databases": {200, databases},
+			})
+			err := RunQueriesActive(ctx, "mpg-123", "app db")
+			require.ErrorContains(t, err, want)
+			require.Equal(t, "req-1", flaps.GetErrorRequestID(err))
+		}
+	})
+
 	for _, tt := range []struct {
 		name, want string
 		response   machinesAPIResponse
@@ -157,6 +175,12 @@ func TestRunQueriesSlow(t *testing.T) {
 		require.JSONEq(t, data, stdout.String())
 	})
 
+	t.Run("empty names the range", func(t *testing.T) {
+		ctx, stdout, _ := machinesAPIContext(t, false, map[string]machinesAPIResponse{request: {200, `{"data":[]}`}})
+		require.NoError(t, RunQueriesSlow(ctx, "mpg-123", 15*time.Minute))
+		require.Equal(t, "No slow queries found for cluster mpg-123 in the last 15m\n", stdout.String())
+	})
+
 	t.Run("empty json", func(t *testing.T) {
 		ctx, stdout, _ := machinesAPIContext(t, true, map[string]machinesAPIResponse{request: {200, `{"data":[]}`}})
 		require.NoError(t, RunQueriesSlow(ctx, "mpg-123", 15*time.Minute))
@@ -172,6 +196,35 @@ func TestRunQueriesSlow(t *testing.T) {
 	})
 }
 
+func TestQueryTableFitsTerminal(t *testing.T) {
+	cols := []string{"PID", "User", "Query"}
+	query := strings.Repeat("column_name, ", 20)
+
+	for _, width := range []int{50, 80, 200} {
+		rows := [][]string{{"1234", "fly-user", query}, {"5", "a-longer-user", query}}
+		for _, row := range rows {
+			row[2] = tableText(row[2], queryWidth(width, rows, cols))
+		}
+		var out bytes.Buffer
+		require.NoError(t, render.Table(&out, "", rows, cols...))
+		for _, line := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+			require.LessOrEqual(t, utf8.RuneCountInString(line), width)
+		}
+		require.Contains(t, out.String(), "…")
+	}
+
+	require.Equal(t, minQueryWidth, queryWidth(10, [][]string{{"1", "u", query}}, cols))
+}
+
+func TestFormatLookback(t *testing.T) {
+	for want, d := range map[string]time.Duration{
+		"45s": 45 * time.Second, "30m": 30 * time.Minute, "10m": 10 * time.Minute, "1h": time.Hour, "20h": 20 * time.Hour,
+		"1h30m": 90 * time.Minute, "1h0m5s": time.Hour + 5*time.Second, "24h": 24 * time.Hour, "7d": 168 * time.Hour,
+	} {
+		require.Equal(t, want, formatLookback(d))
+	}
+}
+
 func TestRunDatabasesDelete(t *testing.T) {
 	const request = "DELETE /v1/postgres/mpg-123/databases/my%2Fdb"
 	deleted := machinesAPIResponse{200, `{"data":{"name":"my/db"}}`}
@@ -185,7 +238,7 @@ func TestRunDatabasesDelete(t *testing.T) {
 		wantOutput string
 		wantErr    string
 	}{
-		{name: "deletes with --yes", database: "my/db", yes: true, response: &deleted, wantOutput: "Database my/db deleted from cluster mpg-123"},
+		{name: "deletes with --yes", database: "my/db", yes: true, response: &deleted, wantOutput: "Database my/db deleted successfully from cluster mpg-123"},
 		{name: "json", json: true, database: "my/db", yes: true, response: &deleted, wantOutput: "{\n    \"name\": \"my/db\"\n}\n"},
 		{name: "refuses without --yes", database: "my/db", wantErr: "--yes flag must be specified when not running interactively"},
 		{name: "json refuses without --yes", json: true, database: "my/db", wantErr: "--yes flag must be specified when using --json"},

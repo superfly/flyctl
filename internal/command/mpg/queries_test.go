@@ -3,6 +3,7 @@ package mpg
 import (
 	"context"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
@@ -31,11 +32,21 @@ func TestV2OnlyCommandsRefuseV1Clusters(t *testing.T) {
 }
 
 func TestRunQueriesSlowRejectsBadRange(t *testing.T) {
-	for _, value := range []string{"0s", "-1h", "500ms", "1500ms", "169h"} {
+	for _, value := range []string{"0s", "-1h", "500ms", "1500ms", "169h", "8d", "0d", "-1d", "1.5d", "d", "200000000000d", "soon", ""} {
 		t.Run(value, func(t *testing.T) {
-			ctx, err := maintenanceWindowCommandContext(t, newQueriesSlow(), 2, &mock.FlapsClient{}, "cluster-123", "--range", value)
+			ctx, err := maintenanceWindowCommandContext(t, newQueriesSlow(), 2, &mock.FlapsClient{}, "cluster-123", "--range="+value)
 			require.NoError(t, err)
-			require.ErrorContains(t, runQueriesSlow(ctx), "--range must be a whole number of seconds from 1s to 168h")
+			require.ErrorContains(t, runQueriesSlow(ctx), "--range must be a whole number of seconds from 1s to 7d")
 		})
+	}
+}
+
+func TestParseSlowQueryRange(t *testing.T) {
+	for value, want := range map[string]time.Duration{
+		"1s": time.Second, "1h30m": 90 * time.Minute, "168h": maxSlowQueryRange, "1d": 24 * time.Hour, "7d": maxSlowQueryRange,
+	} {
+		got, err := parseSlowQueryRange(value)
+		require.NoError(t, err, value)
+		require.Equal(t, want, got, value)
 	}
 }

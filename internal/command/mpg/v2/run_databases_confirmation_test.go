@@ -26,7 +26,7 @@ func TestRunDatabasesDeleteConfirmation(t *testing.T) {
 
 			require.NoError(t, RunDatabasesDelete(ctx, "mpg-123", "my-cluster"))
 			require.Equal(t, wantRequests, *requests)
-			require.Contains(t, stdout.String(), "Delete database app from cluster my-cluster (mpg-123)? This cannot be undone.")
+			require.Contains(t, stdout.String(), "Delete database app from cluster my-cluster (mpg-123)?")
 			require.Contains(t, stderr.String(), "not reversible")
 		})
 	}
