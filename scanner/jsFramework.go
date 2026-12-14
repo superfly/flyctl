@@ -57,6 +57,86 @@ func detectPortFromSource() int {
 	return 0
 }
 
+// Each scanner can opt in to its own starter without changing scan order.
+type jsStarter uint8
+
+const (
+	noJSStarter jsStarter = iota
+	nuxtStarter
+	svelteKitStarter
+)
+
+// configureSvelteKitStarter picks up a SvelteKit app that has no start
+// script, as in SvelteKit's starter template. The Dockerfile generator
+// switches the app to adapter-node, runs the build and starts ./build/index.js.
+//
+// It runs after every other scanner, so a project that was detected as
+// something else before (its own Dockerfile, a server in another language
+// with a SvelteKit front end, a prebuilt static site) still is.
+func configureSvelteKitStarter(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
+	return scanJSFramework(sourceDir, svelteKitStarter)
+}
+
+// svelteKitMajor captures the major version of a range such as "^3.2.0".
+var svelteKitMajor = regexp.MustCompile(`^[\^~>=v\s]*(\d+)`)
+
+// otherSvelteKitAdapter matches SvelteKit adapter packages by name, official
+// (@sveltejs/adapter-static) and community (svelte-adapter-bun,
+// sveltekit-adapter-x). It does not match unrelated packages such as
+// @prisma/adapter-pg.
+var otherSvelteKitAdapter = regexp.MustCompile(`^@sveltejs/adapter-|(?:^|/)svelte-?kit-adapter-|(?:^|/)svelte-adapter-`)
+
+// isSvelteKitWithoutStartScript reports whether the Dockerfile generator
+// builds and starts package.json as a SvelteKit app without a start script.
+func isSvelteKitWithoutStartScript(packageJson map[string]any) bool {
+	// The generator and the family check below only look in devDependencies.
+	devDeps, _ := packageJson["devDependencies"].(map[string]any)
+	kit, _ := devDeps["@sveltejs/kit"].(string)
+
+	// The generator installs the current adapter-node, which needs
+	// SvelteKit 3 or later; npm refuses it on an older one.
+	m := svelteKitMajor.FindStringSubmatch(kit)
+	if m == nil {
+		return false
+	}
+	if major, err := strconv.Atoi(m[1]); err != nil || major < 3 {
+		return false
+	}
+
+	// The generator starts "main" or "module" in preference to the SvelteKit
+	// build, and neither file is in the image.
+	if packageJson["main"] != nil || packageJson["module"] != nil {
+		return false
+	}
+
+	// The generator only builds the app when there is a build script, and
+	// with a dev script of exactly "vite" it serves a plain Vite site from
+	// nginx instead.
+	scripts, _ := packageJson["scripts"].(map[string]any)
+	build, _ := scripts["build"].(string)
+	if strings.TrimSpace(build) == "" || scripts["dev"] == "vite" {
+		return false
+	}
+
+	// The generator replaces the configured adapter with adapter-node. That
+	// is what the starter's adapter-auto is for; a project that chose a
+	// static, Cloudflare, Bun or other adapter is left alone.
+	deps, _ := packageJson["dependencies"].(map[string]any)
+	hasAdapter := false
+	for _, section := range []map[string]any{deps, devDeps} {
+		for name := range section {
+			switch {
+			case name == "@sveltejs/adapter-auto" || name == "@sveltejs/adapter-node":
+				hasAdapter = true
+			case otherSvelteKitAdapter.MatchString(name):
+				return false
+			}
+		}
+	}
+
+	return hasAdapter
+}
+
 // Handle js frameworks separate from other node applications.  Currently the requirements
 // for a framework is pretty low: to have a "start" script.  Because we are actually
 // going to be running a js application to generate a Dockerfile there is one more
@@ -64,10 +144,10 @@ func detectPortFromSource() int {
 // for bun the running bun version must be at least 0.5.3.  If there turns out to be
 // demand for earlier versions of node or bun, we can adjust this requirement.
 func configureJsFramework(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
-	return scanJSFramework(sourceDir, false)
+	return scanJSFramework(sourceDir, noJSStarter)
 }
 
-func scanJSFramework(sourceDir string, allowNuxtStarter bool) (*SourceInfo, error) {
+func scanJSFramework(sourceDir string, starter jsStarter) (*SourceInfo, error) {
 	// first ensure that there is a package.json
 	if !checksPass(sourceDir, fileExists("package.json")) {
 		return nil, nil
@@ -116,11 +196,12 @@ func scanJSFramework(sourceDir string, allowNuxtStarter bool) (*SourceInfo, erro
 		// The generator builds Nuxt starters without a start script. It
 		// recognizes nuxt only in dependencies.
 		build, _ := scripts["build"].(string)
-		isNuxt := allowNuxtStarter && deps["nuxt"] != nil && build != ""
+		isNuxt := starter == nuxtStarter && deps["nuxt"] != nil && build != ""
+		isSvelteKit := starter == svelteKitStarter && isSvelteKitWithoutStartScript(packageJson)
 
 		// bail if no entrypoint can be found, or if there's a package.json but no start script
 		// (this allows static sites with package.json for dev serving to fall through to configureStatic)
-		if !isAstro && !isNuxt && (main == "" || !hasStartScript) {
+		if !isAstro && !isNuxt && !isSvelteKit && (main == "" || !hasStartScript) {
 			return nil, nil
 		}
 	}
@@ -312,8 +393,8 @@ func scanJSFramework(sourceDir string, allowNuxtStarter bool) (*SourceInfo, erro
 		srcInfo.Port = 80
 	}
 
-	// Try to detect port from source code if not found in Dockerfile
-	if srcInfo.Port == 0 {
+	// SvelteKit starts its adapter-node build on 3000, even if a stray server.js specifies another port.
+	if srcInfo.Port == 0 && starter != svelteKitStarter {
 		if detectedPort := detectPortFromSource(); detectedPort != 0 {
 			srcInfo.Port = detectedPort
 		}

@@ -148,6 +148,8 @@ func Scan(sourceDir string, config *ScannerConfig) (*SourceInfo, error) {
 		configureStatic,
 		configureDotnet,
 		configureRust,
+		// last, so that it only takes what nothing above recognises
+		configureSvelteKitStarter,
 	}
 
 	for _, scanner := range scanners {

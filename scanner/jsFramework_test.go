@@ -137,6 +137,142 @@ func TestScanNuxtWithoutStartScript(t *testing.T) {
 	})
 }
 
+func TestScanSvelteKitWithoutStartScript(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node is not installed")
+	}
+
+	// What `npx sv create --template minimal` writes: there is no start script,
+	// and @sveltejs/kit is a devDependency.
+	const packageJson = `{"name": "site", "private": true, "type": "module",
+		"scripts": {"dev": "vite dev", "build": "vite build", "preview": "vite preview"},
+		"devDependencies": {"@sveltejs/adapter-auto": "^8.0.1", "@sveltejs/kit": "^3.2.0", "svelte": "^5.57.3", "vite": "^8.3.8"}}`
+
+	t.Run("starter template", func(t *testing.T) {
+		si := scanFiles(t, map[string]string{
+			"package.json":            packageJson,
+			"vite.config.ts":          "import adapter from '@sveltejs/adapter-auto';\n",
+			"src/routes/+page.svelte": "<h1>hi</h1>\n",
+		})
+
+		require.NotNil(t, si)
+		assert.Equal(t, "SvelteKit", si.Family)
+		assert.False(t, si.SkipDeploy)
+	})
+
+	t.Run("with its own Dockerfile", func(t *testing.T) {
+		si := scanFiles(t, map[string]string{
+			"package.json":            packageJson,
+			"src/routes/+page.svelte": "<h1>hi</h1>\n",
+			"Dockerfile":              "FROM node:22-slim\nEXPOSE 3000\n",
+		})
+
+		require.NotNil(t, si)
+		assert.Equal(t, "Dockerfile", si.Family)
+	})
+
+	// The image starts the adapter-node build, not a server.js left in the root.
+	t.Run("with a server.js on another port", func(t *testing.T) {
+		si := scanFiles(t, map[string]string{
+			"package.json":            packageJson,
+			"src/routes/+page.svelte": "<h1>hi</h1>\n",
+			"server.js":               "const port = process.env.PORT || 8080\n",
+		})
+
+		require.NotNil(t, si)
+		assert.Equal(t, "SvelteKit", si.Family)
+		assert.Equal(t, 3000, si.Port)
+	})
+
+	// A database adapter is not a SvelteKit adapter.
+	t.Run("with a Prisma driver adapter", func(t *testing.T) {
+		si := scanFiles(t, map[string]string{
+			"package.json": `{"name": "site", "type": "module", "scripts": {"dev": "vite dev", "build": "vite build"},
+				"dependencies": {"@prisma/adapter-pg": "^7.0.0"},
+				"devDependencies": {"@sveltejs/adapter-auto": "^8.0.1", "@sveltejs/kit": "^3.2.0"}}`,
+			"src/routes/+page.svelte": "<h1>hi</h1>\n",
+		})
+
+		require.NotNil(t, si)
+		assert.Equal(t, "SvelteKit", si.Family)
+	})
+
+	// The scanner runs last, so projects that were detected as something
+	// else before this still are.
+	for _, tc := range []struct {
+		name       string
+		files      map[string]string
+		wantFamily string
+	}{
+		{
+			// The generator labels its Dockerfile; launching again uses it as is.
+			name:       "with the generator's Dockerfile",
+			files:      map[string]string{"Dockerfile": "FROM node:22-slim\nLABEL fly_launch_runtime=\"SvelteKit\"\nEXPOSE 3000\n"},
+			wantFamily: "Dockerfile",
+		},
+		{
+			name:       "beside a Go server",
+			files:      map[string]string{"go.mod": "module x\n\ngo 1.22\n", "go.sum": ""},
+			wantFamily: "Go",
+		},
+		{
+			name:       "beside a Python package",
+			files:      map[string]string{"setup.py": "from setuptools import setup\nsetup()\n"},
+			wantFamily: "Python",
+		},
+		{
+			name:       "with a built static site",
+			files:      map[string]string{"index.html": "<h1>hi</h1>\n"},
+			wantFamily: "Static",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{
+				"package.json":            packageJson,
+				"src/routes/+page.svelte": "<h1>hi</h1>\n",
+			}
+			for name, contents := range tc.files {
+				files[name] = contents
+			}
+
+			si := scanFiles(t, files)
+			require.NotNil(t, si)
+			assert.Equal(t, tc.wantFamily, si.Family)
+		})
+	}
+
+	// Shapes the generator does not build as SvelteKit, or would change: each
+	// differs from the starter in the one way its name says.
+	for name, pj := range map[string]string{
+		"with a main field": `{"name": "site", "main": "index.js", "scripts": {"dev": "vite dev", "build": "vite build"},
+			"devDependencies": {"@sveltejs/adapter-auto": "^8.0.1", "@sveltejs/kit": "^3.2.0"}}`,
+		"a bare vite dev script": `{"name": "site", "type": "module", "scripts": {"dev": "vite", "build": "vite build"},
+			"devDependencies": {"@sveltejs/adapter-auto": "^8.0.1", "@sveltejs/kit": "^3.2.0"}}`,
+		"empty build script": `{"name": "site", "type": "module", "scripts": {"dev": "vite dev", "build": ""},
+            "devDependencies": {"@sveltejs/adapter-auto": "^8.0.1", "@sveltejs/kit": "^3.2.0"}}`,
+		"no build script": `{"name": "site", "type": "module", "scripts": {"dev": "vite dev"},
+			"devDependencies": {"@sveltejs/adapter-auto": "^8.0.1", "@sveltejs/kit": "^3.2.0"}}`,
+		"another adapter": `{"name": "site", "type": "module", "scripts": {"dev": "vite dev", "build": "vite build"},
+			"devDependencies": {"@sveltejs/adapter-auto": "^8.0.1", "@sveltejs/adapter-static": "^3.0.0", "@sveltejs/kit": "^3.2.0"}}`,
+		"a community adapter": `{"name": "site", "type": "module", "scripts": {"dev": "vite dev", "build": "vite build"},
+			"devDependencies": {"@sveltejs/adapter-auto": "^8.0.1", "svelte-adapter-deno": "^0.9.0", "@sveltejs/kit": "^3.2.0"}}`,
+		"SvelteKit 2": `{"name": "site", "type": "module", "scripts": {"dev": "vite dev", "build": "vite build"},
+			"devDependencies": {"@sveltejs/adapter-auto": "^6.0.0", "@sveltejs/kit": "^2.22.0"}}`,
+		"no adapter listed": `{"name": "site", "type": "module", "scripts": {"dev": "vite dev", "build": "vite build"},
+			"devDependencies": {"@sveltejs/kit": "^3.2.0"}}`,
+		"kit in dependencies": `{"name": "site", "type": "module", "scripts": {"dev": "vite dev", "build": "vite build"},
+			"devDependencies": {"@sveltejs/adapter-auto": "^8.0.1"}, "dependencies": {"@sveltejs/kit": "^3.2.0"}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			si := scanFiles(t, map[string]string{
+				"package.json":            pj,
+				"src/routes/+page.svelte": "<h1>hi</h1>\n",
+			})
+			assert.Nil(t, si)
+		})
+	}
+}
+
 // A package.json that only serves files for local development still falls
 // through to the static scanner.
 func TestScanPackageJsonWithoutStartScriptIsStatic(t *testing.T) {

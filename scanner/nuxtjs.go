@@ -7,7 +7,7 @@ func configureNuxt(sourceDir string, config *ScannerConfig) (*SourceInfo, error)
 
 	// Wait until the Nuxt scanner so a frontend can't take precedence
 	// over a backend or an existing Dockerfile.
-	if info, err := scanJSFramework(sourceDir, true); info != nil || err != nil {
+	if info, err := scanJSFramework(sourceDir, nuxtStarter); info != nil || err != nil {
 		return info, err
 	}
 
