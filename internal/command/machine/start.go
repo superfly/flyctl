@@ -96,7 +96,11 @@ func runMachineStart(ctx context.Context) (err error) {
 			err := startSelected(ctx, appName, machine, false)
 			var retryErr *startRetryError
 			if errors.As(err, &retryErr) {
-				return retryErr.Unwrap()
+				if machine.State != fly.MachineStateCreated || startPreconditionMessage(retryErr) != refusedWhileCreated {
+					return retryErr.Unwrap()
+				}
+				pending = append(pending, pendingStart{machine, retryErr.Unwrap()})
+				continue
 			}
 			if machine.Version != "" && (refusedReplacementStart(err) || startRefusedWhileStopping(err)) {
 				pending = append(pending, pendingStart{machine, err})
@@ -113,10 +117,10 @@ func runMachineStart(ctx context.Context) (err error) {
 		return err
 	}
 	for _, start := range pending {
-		if startRefusedWhileStopping(start.refusal) {
-			err = startAfterStopping(ctx, appName, start.machine, start.refusal)
-		} else {
+		if refusedReplacementStart(start.refusal) {
 			err = startReplacement(ctx, appName, start.machine, start.refusal)
+		} else {
+			err = startAfterTransition(ctx, appName, start.machine, start.refusal)
 		}
 		if err != nil {
 			return err
@@ -126,7 +130,7 @@ func runMachineStart(ctx context.Context) (err error) {
 	return nil
 }
 
-func startAfterStopping(ctx context.Context, appName string, original *fly.Machine, refusal error) error {
+func startAfterTransition(ctx context.Context, appName string, original *fly.Machine, refusal error) error {
 	const timeout = time.Minute
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -149,6 +153,14 @@ func startAfterStopping(ctx context.Context, appName string, original *fly.Machi
 	}
 	if current.Version != original.Version {
 		return refusal
+	}
+	if startPreconditionMessage(refusal) == refusedWhileCreated {
+		// Creation can finish on its own. The rate-limit retry used our
+		// last Start, so only accept a live confirmation of this version.
+		if current.ID != original.ID || current.HostStatus != fly.HostStatusOk || current.State != fly.MachineStateStarted {
+			return refusal
+		}
+		return finishSelectedStart(ctx, appName, current, true, original.Version)
 	}
 	switch current.State {
 	case fly.MachineStateStarted:
@@ -184,7 +196,7 @@ func startAfterStopping(ctx context.Context, appName string, original *fly.Machi
 			return err
 		}
 
-		return finishSelectedStart(ctx, appName, leased, confirmed)
+		return finishSelectedStart(ctx, appName, leased, confirmed, "")
 	default:
 		return refusal
 	}
@@ -255,10 +267,10 @@ func startSelected(ctx context.Context, appName string, machine *fly.Machine, co
 		}
 	}
 
-	return finishSelectedStart(ctx, appName, machine, confirmedStart)
+	return finishSelectedStart(ctx, appName, machine, confirmedStart, "")
 }
 
-func finishSelectedStart(ctx context.Context, appName string, machine *fly.Machine, confirmedStart bool) error {
+func finishSelectedStart(ctx context.Context, appName string, machine *fly.Machine, confirmedStart bool, healthVersion string) error {
 	var err error
 	if flag.GetBool(ctx, "wait") {
 		if !confirmedStart {
@@ -270,7 +282,7 @@ func finishSelectedStart(ctx context.Context, appName string, machine *fly.Machi
 		}
 		if len(machine.Checks) > 0 {
 			if err = tracing.WorkflowPhase(ctx, "wait_for_health_checks", func(ctx context.Context) error {
-				return watch.MachinesChecks(ctx, appName, []*fly.Machine{machine})
+				return watch.MachineVersionChecks(ctx, appName, machine, healthVersion)
 			}); err != nil {
 				return err
 			}
