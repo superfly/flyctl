@@ -110,7 +110,7 @@ func keyTypeFlag() flag.StringSlice {
 	return flag.StringSlice{
 		Name: "key-type",
 		Description: "Key type of the Fly-managed certificates, at most one for ECDSA and one for RSA: " +
-			"ecdsa-p256 (default), ecdsa-p384, rsa-2048 (default). Repeat or separate with commas.",
+			"ecdsa-p256 (default), ecdsa-p384, rsa-2048 (default), rsa-3072. Repeat or separate with commas.",
 	}
 }
 
