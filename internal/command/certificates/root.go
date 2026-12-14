@@ -123,6 +123,7 @@ func keyTypesFromFlag(ctx context.Context) []string {
 			keyTypes = append(keyTypes, k)
 		}
 	}
+
 	return keyTypes
 }
 
@@ -258,6 +259,7 @@ func pendingKeyTypes(resp *fly.CertificateDetailResponse) []string {
 			pending = append(pending, k)
 		}
 	}
+
 	return pending
 }
 

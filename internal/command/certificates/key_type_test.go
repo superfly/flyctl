@@ -28,6 +28,7 @@ func commandContext(t *testing.T, cmd *cobra.Command, client *mock.FlapsClient, 
 	ctx = appconfig.WithName(ctx, "test-app")
 	ctx = flag.NewContext(ctx, cmd.Flags())
 	ctx = flapsutil.NewContextWithClient(ctx, client)
+
 	return ctx, out.String
 }
 
@@ -40,6 +41,7 @@ func detail(keyTypes []string, issued ...string) *fly.CertificateDetailResponse 
 		}
 		resp.Certificates = []fly.CertificateDetail{cert}
 	}
+
 	return resp
 }
 
