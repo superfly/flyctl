@@ -26,6 +26,9 @@ const MaxDeploymentWait = 30 * time.Second
 // DeploymentStatusRunning is the status of a deployment that hasn't finished.
 const DeploymentStatusRunning = "running"
 
+// DeploymentStatusComplete is the status of a deployment that succeeded.
+const DeploymentStatusComplete = "complete"
+
 // DeploymentPlanAwaitingConfirmation is the plan status of a first launch that
 // stays running until someone confirms its plan.
 const DeploymentPlanAwaitingConfirmation = "awaiting_confirmation"

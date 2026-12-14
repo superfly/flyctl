@@ -162,10 +162,41 @@ func TestShowWaitsForTheSameDeployment(t *testing.T) {
 	}
 
 	got := run(t, client, runShow, "show", "--wait", "--json")
-	require.NoError(t, got.err)
+	assertExit1(t, got.err)
 	assert.Equal(t, []string{"latest", "3", "3", "3"}, ids)
 	assert.Equal(t, "Waiting for deployment 3 to finish (Ctrl-C stops waiting, not the deployment)\nDeployment 3: build\nDeployment 3: deploy\n", got.stderr)
 	assert.Contains(t, got.stdout, `"status": "failed"`)
+}
+
+func TestShowExitStatus(t *testing.T) {
+	for _, status := range []string{"complete", "failed", "stopped"} {
+		client := &mock.UiexClient{
+			GetDeploymentFunc: func(context.Context, string, string, time.Duration) (*uiex.Deployment, error) {
+				d := running("")
+				d.Status = status
+
+				return d, nil
+			},
+		}
+
+		got := run(t, client, runShow, "show")
+		require.NoError(t, got.err, status)
+
+		got = run(t, client, runShow, "show", "--wait")
+		if status == "complete" {
+			require.NoError(t, got.err)
+		} else {
+			assertExit1(t, got.err)
+		}
+		assert.Contains(t, got.stdout, status)
+	}
+}
+
+func assertExit1(t *testing.T, err error) {
+	t.Helper()
+	var exit *flyerr.ExitCodeError
+	require.ErrorAs(t, err, &exit)
+	assert.Equal(t, 1, exit.Code)
 }
 
 func TestShowDoesntWaitForAPlanToBeConfirmed(t *testing.T) {
@@ -181,7 +212,7 @@ func TestShowDoesntWaitForAPlanToBeConfirmed(t *testing.T) {
 	}
 
 	got := run(t, client, runShow, "show", "--wait")
-	require.NoError(t, got.err)
+	assertExit1(t, got.err)
 	assert.Equal(t, 1, requests)
 	assert.Contains(t, got.stdout, "running (awaiting confirmation)")
 	assert.Contains(t, got.stdout, "confirm its plan")

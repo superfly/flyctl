@@ -16,6 +16,7 @@ import (
 	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/format"
 	"github.com/superfly/flyctl/internal/render"
 	"github.com/superfly/flyctl/internal/uiex"
@@ -154,13 +155,14 @@ func newShow() *cobra.Command {
 		short = "Show a GitHub deployment's status, steps and errors"
 		long  = `Show a GitHub deployment: its status, commit, release, steps and errors. Without an
 ID, it shows the app's latest one. --wait waits until a running deployment
-finishes, or needs someone to confirm its plan in the dashboard. The command
-succeeds whatever the deployment's status is, so a script has to check the
-status. --json also has the content of the files Fly.io generated for the build.`
+finishes, or needs someone to confirm its plan in the dashboard. It then exits
+with status 1 unless the deployment is complete, so a script can tell. Without
+--wait, the command succeeds whatever the deployment's status is. --json also has
+the content of the files Fly.io generated for the build.`
 	)
 
 	cmd := newCommand("show [id]", short, long, runShow,
-		flag.Bool{Name: "wait", Description: "Wait for a running deployment to finish"},
+		flag.Bool{Name: "wait", Description: "Wait for a running deployment to finish, and exit with status 1 unless it completes"},
 	)
 	cmd.Args = cobra.MaximumNArgs(1)
 	cmd.Example = `  # The latest deployment
@@ -184,13 +186,20 @@ func runShow(ctx context.Context) error {
 	if err != nil {
 		return explainRead(ctx, err, id)
 	}
-	if flag.GetBool(ctx, "wait") {
+	wait := flag.GetBool(ctx, "wait")
+	if wait {
 		if deployment, err = waitForDeployment(ctx, appName, deployment); err != nil {
 			return explainRead(ctx, err, id)
 		}
 	}
+	if err := showDeployment(ctx, deployment); err != nil {
+		return err
+	}
+	if wait && deployment.Status != uiex.DeploymentStatusComplete {
+		return &flyerr.ExitCodeError{Code: 1}
+	}
 
-	return showDeployment(ctx, deployment)
+	return nil
 }
 
 // waitForDeployment follows the deployment it was given by its ID, so a newer
