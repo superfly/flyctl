@@ -139,16 +139,23 @@ RSA certificate expires. A type left out isn't renewed; its current certificate
 is served until it expires.
 
 Certificates of other key types are replaced as soon as the platform can issue
-new ones; follow progress with ` + "`fly certs check`" + `.`
+new ones; follow progress with ` + "`fly certs check`" + `.
+
+fly asks you to confirm. Pass ` + "`--yes`" + ` to skip the prompt; it's required
+without a terminal.`
 	)
 	cmd := command.New("update <hostname>", short, long, runCertificatesUpdate,
 		command.RequireSession,
 		command.RequireAppName,
 	)
+	cmd.Example = `  fly certs update example.com --key-type ecdsa-p384,rsa-2048
+  fly certs update example.com --key-type ecdsa-p384
+  fly certs update example.com --default-key-types`
 	flag.Add(cmd,
 		flag.App(),
 		flag.AppConfig(),
 		flag.JSONOutput(),
+		flag.Yes(),
 		keyTypeFlag(),
 		flag.Bool{
 			Name:        "default-key-types",
@@ -174,12 +181,18 @@ func runCertificatesUpdate(ctx context.Context) error {
 		return fmt.Errorf("nothing to update: specify --key-type or --default-key-types")
 	}
 
+	io := iostreams.FromContext(ctx)
+	if !flag.GetYes(ctx) {
+		if confirmed, err := confirmKeyTypes(ctx, io, appName, hostname, keyTypes); err != nil || !confirmed {
+			return err
+		}
+	}
+
 	resp, err := flapsClient.UpdateCertificate(ctx, appName, hostname, fly.UpdateCertificateRequest{KeyTypes: keyTypes})
 	if err != nil {
 		return err
 	}
 
-	io := iostreams.FromContext(ctx)
 	if config.FromContext(ctx).JSONOutput {
 		render.JSON(io.Out, resp)
 
@@ -194,6 +207,31 @@ func runCertificatesUpdate(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// confirmKeyTypes asks before changing a hostname's key types, warning when only one is given:
+// the hostname then gets one certificate, and the other type isn't renewed. Nil keyTypes means
+// the defaults.
+func confirmKeyTypes(ctx context.Context, io *iostreams.IOStreams, appName, hostname string, keyTypes []string) (bool, error) {
+	if keyTypes == nil {
+		return prompt.Confirm(ctx, fmt.Sprintf("Go back to the default key types (ecdsa-p256, rsa-2048) for %s on app %s?", hostname, appName))
+	}
+
+	if len(keyTypes) == 1 {
+		certType, _, _ := strings.Cut(keyTypes[0], "-")
+		other := "RSA"
+		if certType == "rsa" {
+			other = "ECDSA"
+		}
+		warning := fmt.Sprintf("%s will only get an %s certificate: %s certificates won't be issued or renewed.",
+			hostname, strings.ToUpper(certType), other)
+		if other == "RSA" {
+			warning += " Clients that don't support ECDSA can't connect once any current RSA certificate expires."
+		}
+		fmt.Fprintf(io.ErrOut, "%s %s\n", io.ColorScheme().WarningIcon(), warning)
+	}
+
+	return prompt.Confirm(ctx, fmt.Sprintf("Change the key types for %s on app %s to %s?", hostname, appName, strings.Join(keyTypes, ", ")))
 }
 
 // pendingKeyTypes returns the requested key types no issued Fly-managed certificate has yet.

@@ -80,14 +80,14 @@ func TestCertificatesUpdate(t *testing.T) {
 				require.Equal(t, "test-app", appName)
 				require.Equal(t, "example.com", hostname)
 				got = req
-				return detail([]string{"ecdsa-p384", "rsa-2048"}, "ecdsa-p256", "rsa-2048"), nil
+				return detail([]string{"ecdsa-p384"}, "ecdsa-p256", "rsa-2048"), nil
 			},
 		}
-		ctx, out := commandContext(t, newCertificatesUpdate(), client, "example.com", "--key-type", "ecdsa-p384")
+		ctx, out := commandContext(t, newCertificatesUpdate(), client, "example.com", "--key-type", "ecdsa-p384", "--yes")
 
 		require.NoError(t, runCertificatesUpdate(ctx))
 		require.Equal(t, []string{"ecdsa-p384"}, got.KeyTypes)
-		require.Contains(t, out(), "Key types for example.com: ecdsa-p384, rsa-2048")
+		require.Contains(t, out(), "Key types for example.com: ecdsa-p384")
 		require.Contains(t, out(), "Requesting new certificates for ecdsa-p384.")
 	})
 
@@ -100,11 +100,23 @@ func TestCertificatesUpdate(t *testing.T) {
 				return detail([]string{"ecdsa-p256", "rsa-2048"}, "ecdsa-p256", "rsa-2048"), nil
 			},
 		}
-		ctx, out := commandContext(t, newCertificatesUpdate(), client, "example.com", "--default-key-types")
+		ctx, out := commandContext(t, newCertificatesUpdate(), client, "example.com", "--default-key-types", "--yes")
 
 		require.NoError(t, runCertificatesUpdate(ctx))
 		require.True(t, called)
 		require.NotContains(t, out(), "Requesting")
+	})
+
+	t.Run("asks first, so it needs --yes without a terminal", func(t *testing.T) {
+		client := &mock.FlapsClient{
+			UpdateCertificateFunc: func(context.Context, string, string, fly.UpdateCertificateRequest) (*fly.CertificateDetailResponse, error) {
+				t.Fatal("updated without confirmation")
+				return nil, nil
+			},
+		}
+		ctx, _ := commandContext(t, newCertificatesUpdate(), client, "example.com", "--key-type", "ecdsa-p384")
+
+		require.Error(t, runCertificatesUpdate(ctx))
 	})
 
 	t.Run("needs exactly one of --key-type and --default-key-types", func(t *testing.T) {
@@ -124,4 +136,35 @@ func TestPendingKeyTypes(t *testing.T) {
 	// The old certificate stays until it expires, so a new one alongside it isn't pending.
 	require.Empty(t, pendingKeyTypes(detail([]string{"ecdsa-p384", "rsa-2048"}, "ecdsa-p256", "rsa-2048", "ecdsa-p384")))
 	require.Equal(t, []string{"ecdsa-p384"}, pendingKeyTypes(detail([]string{"ecdsa-p384", "rsa-2048"}, "ecdsa-p256", "rsa-2048")))
+}
+
+func TestConfirmKeyTypesWarnsWhenOneTypeIsLeft(t *testing.T) {
+	for _, tc := range []struct {
+		keyTypes []string
+		want     []string
+		notWant  []string
+	}{
+		{
+			keyTypes: []string{"ecdsa-p384"},
+			want:     []string{"example.com will only get an ECDSA certificate: RSA certificates won't be issued or renewed.", "Clients that don't support ECDSA can't connect once any current RSA certificate expires."},
+		},
+		{
+			keyTypes: []string{"rsa-3072"},
+			want:     []string{"example.com will only get an RSA certificate: ECDSA certificates won't be issued or renewed."},
+			notWant:  []string{"can't connect"},
+		},
+		{keyTypes: []string{"ecdsa-p384", "rsa-3072"}, notWant: []string{"will only get"}},
+		{keyTypes: nil, notWant: []string{"will only get"}},
+	} {
+		io, _, _, errOut := iostreams.Test()
+		ctx := iostreams.NewContext(t.Context(), io)
+		// Without a terminal the prompt itself fails; only the warning matters here.
+		_, _ = confirmKeyTypes(ctx, io, "test-app", "example.com", tc.keyTypes)
+		for _, s := range tc.want {
+			require.Contains(t, errOut.String(), s, "key types %v", tc.keyTypes)
+		}
+		for _, s := range tc.notWant {
+			require.NotContains(t, errOut.String(), s, "key types %v", tc.keyTypes)
+		}
+	}
 }
