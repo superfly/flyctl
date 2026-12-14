@@ -20,6 +20,26 @@ func TestManifest(t *testing.T) {
 	assert.Contains(t, buf.String(), "{")
 }
 
+func TestManifestKeepsSkipFlagsApart(t *testing.T) {
+	type skips struct{ smoke, health, dns, releaseCommand bool }
+	skipsOf := func(args MachineDeploymentArgs) skips {
+		return skips{args.SkipSmokeChecks, args.SkipHealthChecks, args.SkipDNSChecks, args.SkipReleaseCommand}
+	}
+	for _, args := range []MachineDeploymentArgs{
+		{SkipSmokeChecks: true},
+		{SkipHealthChecks: true},
+		{SkipDNSChecks: true},
+		{SkipReleaseCommand: true},
+	} {
+		var buf bytes.Buffer
+		require.NoError(t, NewManifest("app1", nil, args).Encode(&buf))
+		saved, err := manifestFromReader(&buf)
+		require.NoError(t, err)
+		// A deploy resumed with --from-manifest must skip exactly what the original deploy skipped.
+		assert.Equal(t, skipsOf(args), skipsOf(argsFromManifest(saved, nil)))
+	}
+}
+
 func TestManifestStoredRelease(t *testing.T) {
 	t.Chdir(t.TempDir())
 	require.NoError(t, os.WriteFile("settings", []byte("unrelated"), 0o600))
