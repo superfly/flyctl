@@ -2,8 +2,10 @@ package plan
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -426,5 +428,98 @@ func TestCreateManagedPostgresPlan(t *testing.T) {
 
 	if result.FlyPostgres != nil {
 		t.Errorf("expected no fly postgres plan but got one")
+	}
+}
+
+// In a terminal, --yes accepts the plan without showing it and skips the
+// question about what the cluster costs, so the launch picks the cheapest
+// Managed Postgres plan, Developer, when the organization can use it. Being
+// asked, or asking for Managed Postgres with --db=mpg, keeps Basic.
+func TestDefaultPostgres_YesPicksDeveloperPlan(t *testing.T) {
+	var (
+		paid     = []flaps.ManagedPostgresPlan{{Plan: "starter"}, {Plan: "basic"}, {Plan: "dev-256"}}
+		free     = []flaps.ManagedPostgresPlan{{Plan: "DEV-256"}}
+		noDev    = []flaps.ManagedPostgresPlan{{Plan: "basic"}, {Plan: "starter"}}
+		mpgInIAD = []fly.Region{{Code: "iad", Name: "Ashburn, Virginia (US)", MPGAvailable: true}}
+	)
+
+	for _, tc := range []struct {
+		name     string
+		yes      bool
+		db       string
+		plans    []flaps.ManagedPostgresPlan
+		plansErr error
+		wantPlan string
+		// wantDisk is the size the launch asks for: 0 leaves it to the plan.
+		wantDisk int
+		// wantWarning is whether stderr says the plan lookup failed.
+		wantWarning bool
+		// wantLookup is whether the organization's plans are looked up at all.
+		wantLookup bool
+	}{
+		{name: "no --yes keeps Basic", plans: paid, wantPlan: "basic", wantDisk: 10},
+		{name: "--yes picks Developer", yes: true, plans: paid, wantPlan: "dev-256", wantDisk: 0, wantLookup: true},
+		{name: "--yes --db picks Developer", yes: true, db: "true", plans: paid, wantPlan: "dev-256", wantDisk: 0, wantLookup: true},
+		{name: "--yes on a Free organization picks Developer", yes: true, plans: free, wantPlan: "dev-256", wantDisk: 0, wantLookup: true},
+		{name: "--yes without Developer keeps Basic", yes: true, plans: noDev, wantPlan: "basic", wantDisk: 10, wantLookup: true},
+		{name: "--yes with a failed lookup keeps Basic", yes: true, plansErr: errors.New("lookup failed"), wantPlan: "basic", wantDisk: 10, wantLookup: true, wantWarning: true},
+		{name: "--yes --db=mpg keeps Basic", yes: true, db: "mpg", plans: paid, wantPlan: "basic", wantDisk: 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ios, _, out, errOut := iostreams.Test()
+			ios.SetStdinTTY(true)
+			ios.SetStdoutTTY(true)
+			ctx := iostreams.NewContext(context.Background(), ios)
+
+			flagSet := pflag.NewFlagSet("test", pflag.ContinueOnError)
+			flagSet.String("db", tc.db, "")
+			flagSet.Bool("yes", tc.yes, "")
+			ctx = flagctx.NewContext(ctx, flagSet)
+
+			lookedUp := false
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+				GetRegionsFunc: func(ctx context.Context) (*flaps.RegionData, error) {
+					return &flaps.RegionData{Regions: mpgInIAD, Nearest: "iad"}, nil
+				},
+				ListManagedPostgresPlansFunc: func(ctx context.Context, orgSlug string) ([]flaps.ManagedPostgresPlan, error) {
+					lookedUp = true
+
+					return tc.plans, tc.plansErr
+				},
+			})
+			ctx = uiexutil.NewContextWithClient(ctx, &mockUIEXClient{})
+			ctx = flyutil.NewContextWithClient(ctx, &mock.Client{
+				GenqClientFunc: func() genq.Client { return mockGenqClient },
+			})
+
+			result, err := DefaultPostgres(ctx, &LaunchPlan{AppName: "test-app", OrgSlug: "test-org", RegionCode: "iad"}, true)
+			if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+
+			if result.FlyPostgres != nil {
+				t.Errorf("expected no unmanaged postgres plan but got one")
+			}
+			if result.ManagedPostgres == nil {
+				t.Fatalf("expected a managed postgres plan but got nil")
+			}
+			if got := result.ManagedPostgres.Plan; got != tc.wantPlan {
+				t.Errorf("plan = %q, want %q", got, tc.wantPlan)
+			}
+			if got := result.ManagedPostgres.DiskSize; got != tc.wantDisk {
+				t.Errorf("disk size = %d, want %d", got, tc.wantDisk)
+			}
+			if lookedUp != tc.wantLookup {
+				t.Errorf("plans looked up = %v, want %v", lookedUp, tc.wantLookup)
+			}
+			if got := strings.Contains(errOut.String(), "lookup failed. Using the Basic plan."); got != tc.wantWarning {
+				t.Errorf("lookup warning printed = %v, want %v: %q", got, tc.wantWarning, errOut.String())
+			}
+			// The plan and its price are printed as the plan is built.
+			wantPrice := map[string]string{"basic": "Price: $38 per month", "dev-256": "Price: $4 per month"}[tc.wantPlan]
+			if !strings.Contains(out.String(), wantPrice) {
+				t.Errorf("stdout %q does not mention %q", out.String(), wantPrice)
+			}
+		})
 	}
 }

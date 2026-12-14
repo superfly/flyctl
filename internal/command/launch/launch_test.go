@@ -921,13 +921,17 @@ func TestConfirmManagedPostgresCreationWithoutPrompt(t *testing.T) {
 	for _, tc := range []struct {
 		yes  bool
 		db   string
+		plan string
+		cost string
 		hint bool
 	}{
-		{hint: true},
-		{yes: true, hint: true},
-		{db: "true", hint: true},
+		{plan: "basic", cost: "Basic plan ($38/mo)", hint: true},
+		{yes: true, plan: "basic", cost: "Basic plan ($38/mo)", hint: true},
+		// What --yes plans in a terminal when the organization can use it.
+		{yes: true, plan: "dev-256", cost: "Developer plan ($4/mo)", hint: true},
+		{db: "true", plan: "basic", cost: "Basic plan ($38/mo)", hint: true},
 		// Asked for by name: no point saying how to avoid it.
-		{db: "mpg"},
+		{db: "mpg", plan: "basic", cost: "Basic plan ($38/mo)"},
 	} {
 		ios, _, _, errOut := iostreams.Test()
 		ctx := iostreams.NewContext(context.Background(), ios)
@@ -943,7 +947,7 @@ func TestConfirmManagedPostgresCreationWithoutPrompt(t *testing.T) {
 					AppName:    "my-app",
 					RegionCode: "iad",
 					Postgres: plan.PostgresPlan{
-						ManagedPostgres: &plan.ManagedPostgresPlan{Plan: "basic"},
+						ManagedPostgres: &plan.ManagedPostgresPlan{Plan: tc.plan},
 					},
 				},
 			},
@@ -951,9 +955,14 @@ func TestConfirmManagedPostgresCreationWithoutPrompt(t *testing.T) {
 
 		require.NoError(t, state.confirmManagedPostgresCreation(ctx, "my-app", ""))
 		assert.NotNil(t, state.Plan.Postgres.ManagedPostgres, "the cluster is still created")
-		assert.Contains(t, errOut.String(), "($38/mo)")
+		assert.Contains(t, errOut.String(), tc.cost)
 		assert.Equal(t, tc.hint, strings.Contains(errOut.String(), "--no-db"), "%+v: %s", tc, errOut.String())
-		if tc.hint {
+		switch {
+		case !tc.hint:
+		case tc.plan == "dev-256":
+			assert.Contains(t, errOut.String(), "--db=mpg for the Basic plan")
+			assert.NotContains(t, errOut.String(), "--db=upg")
+		default:
 			assert.Contains(t, errOut.String(), "--db=upg for Unmanaged Postgres instead")
 		}
 	}

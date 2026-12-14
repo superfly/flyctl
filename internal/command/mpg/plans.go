@@ -7,6 +7,8 @@ import (
 
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/requestauth"
+	"github.com/superfly/flyctl/internal/uiexutil"
 )
 
 // availablePlans returns known plans in local price order. A failed lookup
@@ -38,6 +40,34 @@ func availablePlans(ctx context.Context, orgSlug string) ([]flaps.ManagedPostgre
 	sort.Slice(plans, func(i, j int) bool { return MPGPlans[plans[i].Plan].PricePerMo < MPGPlans[plans[j].Plan].PricePerMo })
 
 	return plans, err
+}
+
+// PlanAvailable reports whether the organization can use the plan with the
+// given key. A failed lookup is an error, not a yes: availablePlans falls back
+// to the whole local catalog, which says nothing about this organization.
+func PlanAvailable(ctx context.Context, orgSlug, key string) (bool, error) {
+	org, err := uiexutil.ClientFromContext(ctx).GetOrganization(ctx, orgSlug)
+	if err != nil {
+		return false, err
+	}
+
+	// The lookup needs the real slug, not "personal".
+	slug := org.Slug
+	if org.Slug == "personal" {
+		slug = org.RawSlug
+	}
+
+	plans, err := availablePlans(requestauth.WithOrganizations(ctx, org.InternalNumericID), slug)
+	if err != nil {
+		return false, err
+	}
+	for _, p := range plans {
+		if p.Plan == key {
+			return true, nil
+		}
+	}
+
+	return false, nil
 }
 
 // defaultPlan prefers Basic and otherwise picks the cheapest available plan.

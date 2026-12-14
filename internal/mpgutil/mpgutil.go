@@ -65,13 +65,13 @@ func ValidatePGMajorVersion(version int) error {
 	return fmt.Errorf("invalid Postgres major version: %d. Supported versions are %s", version, SupportedPGMajorVersionsText())
 }
 
-// developerPlan is the key of the Developer plan.
-const developerPlan = "dev-256"
+// DeveloperPlan is the key of the Developer plan.
+const DeveloperPlan = "dev-256"
 
 // AppEndpoint returns the endpoint an app's DATABASE_URL points at: the direct
 // one on the Developer plan (dev-256), the pooler on the others.
 func AppEndpoint(c flaps.ManagedPostgresCluster) flaps.ManagedPostgresEndpoint {
-	if c.Plan == developerPlan {
+	if c.Plan == DeveloperPlan {
 		return c.Endpoints.Primary.Direct
 	}
 

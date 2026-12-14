@@ -57,7 +57,10 @@ that question, and without a terminal the plan is used as is.
 If the plan includes a new Managed Postgres cluster, which is billed
 monthly, you're asked to confirm it after the app is created. --yes, or
 running without a terminal, creates it without asking; pass --no-db to leave
-it out.
+it out. In a terminal, a plan that includes Managed Postgres without --db=mpg
+uses the Basic plan ($38/mo) when you're asked and, since --yes skips the
+question, the Developer plan ($4/mo) with --yes if your organization can use
+it. --db=mpg uses Basic.
 
 --path sets the directory to scan and to write fly.toml in. An existing
 fly.toml is looked for only in the working directory (or at --config), so

@@ -87,3 +87,49 @@ func TestRunPlans(t *testing.T) {
 		assert.ErrorIs(t, err, context.Canceled)
 	})
 }
+
+// fly launch asks this before it picks a plan nobody confirmed. The lookup
+// goes out for the real slug with the organization's own token, and a failed
+// one is not a yes.
+func TestPlanAvailable(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		plans    []flaps.ManagedPostgresPlan
+		plansErr error
+		orgErr   error
+		want     bool
+		wantErr  bool
+	}{
+		{name: "offered", plans: []flaps.ManagedPostgresPlan{{Plan: "basic"}, {Plan: "dev-256"}}, want: true},
+		{name: "offered under another case", plans: []flaps.ManagedPostgresPlan{{Plan: "DEV-256"}}, want: true},
+		{name: "not offered", plans: []flaps.ManagedPostgresPlan{{Plan: "basic"}}},
+		{name: "failed plan lookup", plansErr: errors.New("lookup failed"), wantErr: true},
+		{name: "failed organization lookup", orgErr: errors.New("no such organization"), wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := uiexutil.NewContextWithClient(context.Background(), &mock.UiexClient{
+				GetOrganizationFunc: func(_ context.Context, slug string) (*uiex.Organization, error) {
+					assert.Equal(t, "personal", slug)
+					if tc.orgErr != nil {
+						return nil, tc.orgErr
+					}
+
+					return &uiex.Organization{Slug: "personal", RawSlug: "someone", Personal: true, InternalNumericID: 7}, nil
+				},
+			})
+			checkOrg := authtest.Organization(t, 7)
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+				ListManagedPostgresPlansFunc: func(ctx context.Context, slug string) ([]flaps.ManagedPostgresPlan, error) {
+					checkOrg(ctx)
+					assert.Equal(t, "someone", slug, "the lookup needs the real slug, not personal")
+
+					return tc.plans, tc.plansErr
+				},
+			})
+
+			got, err := PlanAvailable(ctx, "personal", "dev-256")
+			assert.Equal(t, tc.want, got)
+			assert.Equal(t, tc.wantErr, err != nil, "%v", err)
+		})
+	}
+}

@@ -22,6 +22,7 @@ import (
 	"github.com/superfly/flyctl/internal/flag/flagnames"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/haikunator"
+	"github.com/superfly/flyctl/internal/mpgutil"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/requestauth"
 	"github.com/superfly/flyctl/internal/tracing"
@@ -253,7 +254,12 @@ func (state *launchState) confirmManagedPostgresCreation(ctx context.Context, cr
 		// coding agents see this.
 		notice := state.managedPostgresCreationNotice() + " Creating it without asking."
 		if planStep == "" && !explicitlyManagedPostgres(ctx) {
-			notice += " Pass --no-db to launch without a database, or --db=upg for Unmanaged Postgres instead."
+			if state.Plan.Postgres.ManagedPostgres.Plan == mpgutil.DeveloperPlan {
+				// --yes picked the cheapest plan; say how to get the usual one.
+				notice += " Pass --no-db to launch without a database, or --db=mpg for the Basic plan."
+			} else {
+				notice += " Pass --no-db to launch without a database, or --db=upg for Unmanaged Postgres instead."
+			}
 		}
 		fmt.Fprintln(io.ErrOut, notice)
 
