@@ -66,8 +66,6 @@ func TestScanAstroWithoutStartScript(t *testing.T) {
 	})
 }
 
-// A package.json that only serves files for local development still falls
-// through to the static scanner.
 func TestScanNuxtWithoutStartScript(t *testing.T) {
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("node is not installed")
@@ -93,6 +91,40 @@ func TestScanNuxtWithoutStartScript(t *testing.T) {
 		assert.False(t, si.SkipDeploy)
 	})
 
+	t.Run("Go backend", func(t *testing.T) {
+		si := scanFiles(t, map[string]string{
+			"package.json":   packageJson,
+			"nuxt.config.ts": "export default defineNuxtConfig({})\n",
+			"go.mod":         "module example.com/app\n\ngo 1.22\n",
+			"go.sum":         "",
+		})
+
+		require.NotNil(t, si)
+		assert.Equal(t, "Go", si.Family)
+	})
+
+	t.Run("Flask backend", func(t *testing.T) {
+		si := scanFiles(t, map[string]string{
+			"package.json":     packageJson,
+			"nuxt.config.ts":   "export default defineNuxtConfig({})\n",
+			"requirements.txt": "Flask==3.1.2\n",
+			"app.py":           "from flask import Flask\napp = Flask(__name__)\n",
+		})
+
+		require.NotNil(t, si)
+		assert.Equal(t, "Flask", si.Family)
+	})
+
+	t.Run("static site with a Nuxt dependency", func(t *testing.T) {
+		si := scanFiles(t, map[string]string{
+			"package.json": `{"scripts":{"dev":"nuxt dev"},"dependencies":{"nuxt":"^4.7.1"}}`,
+			"index.html":   "<h1>hi</h1>\n",
+		})
+
+		require.NotNil(t, si)
+		assert.Equal(t, "Static", si.Family)
+	})
+
 	t.Run("with its own Dockerfile", func(t *testing.T) {
 		si := scanFiles(t, map[string]string{
 			"package.json":   packageJson,
@@ -105,6 +137,8 @@ func TestScanNuxtWithoutStartScript(t *testing.T) {
 	})
 }
 
+// A package.json that only serves files for local development still falls
+// through to the static scanner.
 func TestScanPackageJsonWithoutStartScriptIsStatic(t *testing.T) {
 	si := scanFiles(t, map[string]string{
 		"package.json": `{"name": "site", "type": "module", "scripts": {"dev": "serve ."}, "devDependencies": {"serve": "^14.0.0"}}`,
