@@ -113,7 +113,8 @@ func isSvelteKitWithoutStartScript(packageJson map[string]any) bool {
 	// with a dev script of exactly "vite" it serves a plain Vite site from
 	// nginx instead.
 	scripts, _ := packageJson["scripts"].(map[string]any)
-	if scripts["build"] == nil || scripts["dev"] == "vite" {
+	build, _ := scripts["build"].(string)
+	if strings.TrimSpace(build) == "" || scripts["dev"] == "vite" {
 		return false
 	}
 
