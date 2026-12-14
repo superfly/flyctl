@@ -409,11 +409,12 @@ func DeployWithConfig(ctx context.Context, appConfig *appconfig.Config, userID i
 
 	// Fetch an image ref or build from source to get the final image reference to deploy
 	dockerfileMaterializer := imgsrc.NewDockerfileMaterializer()
+	var depotProgress imgsrc.DepotProgress
 	var depotFallback *imgsrc.DepotFallback
 	if flag.GetString(ctx, "depot") == "auto" {
 		depotFallback = new(imgsrc.DepotFallback)
 	}
-	img, usedWireguard, err := determineImage(ctx, app, appConfig, usingWireguard, recreateBuilder, dockerfileMaterializer, depotFallback)
+	img, usedWireguard, err := determineImage(ctx, app, appConfig, usingWireguard, recreateBuilder, dockerfileMaterializer, depotFallback, &depotProgress)
 	if err != nil && ctx.Err() != nil {
 		// BuildKit's cancellation error may not wrap context.Canceled. Keep
 		// the CLI's cancellation exit behavior without attempting another build.
@@ -427,7 +428,7 @@ func DeployWithConfig(ctx context.Context, appConfig *appconfig.Config, userID i
 			span.SetAttributes(attribute.String("builder.failover_error", err.Error()))
 			span.AddEvent("using http failover")
 			wireguardErr := err
-			img, _, err = determineImage(ctx, app, appConfig, false, recreateBuilder, dockerfileMaterializer, depotFallback)
+			img, _, err = determineImage(ctx, app, appConfig, false, recreateBuilder, dockerfileMaterializer, depotFallback, &depotProgress)
 			if !noBuilder {
 				err = httpsFailoverError(wireguardErr, err)
 			}

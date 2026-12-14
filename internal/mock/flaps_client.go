@@ -90,6 +90,7 @@ type FlapsClient struct {
 	StopFunc                                   func(ctx context.Context, appName string, in fly.StopMachineInput, nonce string) (err error)
 	SuspendFunc                                func(ctx context.Context, appName, machineID, nonce string) error
 	UncordonFunc                               func(ctx context.Context, appName, machineID string, nonce string) (err error)
+	UpdateCertificateFunc                      func(ctx context.Context, appName, hostname string, req fly.UpdateCertificateRequest) (*fly.CertificateDetailResponse, error)
 	UpdateFunc                                 func(ctx context.Context, appName string, builder fly.LaunchMachineInput, nonce string) (out *fly.Machine, err error)
 	UpdateAppSecretsFunc                       func(ctx context.Context, appName string, values map[string]*string) (*fly.UpdateAppSecretsResp, error)
 	UpdateManagedPostgresMaintenanceWindowFunc func(ctx context.Context, id string, req flaps.UpdateManagedPostgresMaintenanceWindowRequest) (*flaps.ManagedPostgresMaintenanceWindow, error)
@@ -446,4 +447,8 @@ func (m *FlapsClient) Wait(ctx context.Context, appName string, machineID string
 
 func (m *FlapsClient) WaitForApp(ctx context.Context, name string) error {
 	return m.WaitForAppFunc(ctx, name)
+}
+
+func (m *FlapsClient) UpdateCertificate(ctx context.Context, appName, hostname string, req fly.UpdateCertificateRequest) (*fly.CertificateDetailResponse, error) {
+	return m.UpdateCertificateFunc(ctx, appName, hostname, req)
 }

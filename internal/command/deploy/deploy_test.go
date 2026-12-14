@@ -28,6 +28,7 @@ import (
 	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/build/imgsrc"
+	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag/flagctx"
 	"github.com/superfly/flyctl/internal/flapsutil"
@@ -51,6 +52,51 @@ import (
 
 //go:embed testdata
 var testdata embed.FS
+
+func TestDeployStoredReleaseFiles(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.WriteFile("settings", []byte("unrelated"), 0o600))
+	require.NoError(t, os.WriteFile("selected", []byte("ok"), 0o600))
+	const release = `{"app":{"currentReleaseUnprocessed":{"configDefinition":{
+		"files":[{"guest_path":"/config","local_path":"settings"}]
+	}}}}`
+	for _, override := range []bool{false, true} {
+		cmd := New()
+		args := []string{"--image", "example:latest"}
+		if override {
+			args = append(args, "--file-local", "/config=selected")
+		}
+		require.NoError(t, cmd.ParseFlags(args))
+		ios, _, out, _ := iostreams.Test()
+		ctx := appconfig.WithName(iostreams.NewContext(t.Context(), ios), "sample")
+		ctx = flagctx.NewContext(ctx, cmd.Flags())
+		ctx = state.WithWorkingDirectory(ctx, ".")
+		ctx = flyutil.NewContextWithClient(ctx, &mock.Client{GenqClientFunc: func() graphql.Client {
+			return mock.GraphQLClient(func(_ context.Context, req *graphql.Request, resp *graphql.Response) error {
+				require.Equal(t, "FlyctlConfigCurrentRelease", req.OpName)
+
+				return json.Unmarshal([]byte(release), resp.Data)
+			})
+		}})
+		cfg, err := determineAppConfig(ctx)
+		if !override {
+			require.Error(t, err)
+			require.Contains(t, out.String(), "stored release")
+
+			continue
+		}
+		require.NoError(t, err, out.String())
+		files, err := command.FilesFromCommand(ctx)
+		require.NoError(t, err)
+		cfg, err = determineAppConfigForMachines(appconfig.WithConfig(ctx, cfg), MachineDeploymentArgs{Files: files})
+		require.NoError(t, err)
+		md, err := stabMachineDeployment(cfg)
+		require.NoError(t, err)
+		input, err := md.launchInputForLaunch("app", nil)
+		require.NoError(t, err)
+		require.Equal(t, []*fly.File{{GuestPath: "/config", RawValue: new("b2s=")}}, input.Config.Files)
+	}
+}
 
 func TestDeployMissingApp(t *testing.T) {
 	ios, _, _, _ := iostreams.Test()
@@ -307,11 +353,13 @@ func TestDeployWithConfig_DepotFallbackSelection(t *testing.T) {
 		name           string
 		depotFlag      string
 		firstDockerErr error
+		missingApp     bool
 		wantStrategies [][]string
 	}{
 		{name: "automatic Depot includes Docker fallback", depotFlag: "auto", firstDockerErr: errors.New("Could not find App"), wantStrategies: [][]string{{"depot.dev", "Dockerfile"}, {"Dockerfile"}}},
 		{name: "Docker transport retry preserves both errors", depotFlag: "auto", firstDockerErr: wireguardErr, wantStrategies: [][]string{{"depot.dev", "Dockerfile"}, {"Dockerfile"}}},
 		{name: "customer build failure mentioning missing app", depotFlag: "auto", firstDockerErr: runErr, wantStrategies: [][]string{{"depot.dev", "Dockerfile"}}},
+		{name: "explicit Depot retries missing app without repeating the hint", depotFlag: "true", missingApp: true, wantStrategies: [][]string{{"depot.dev"}, {"depot.dev"}}},
 		{name: "explicit Depot stays strict", depotFlag: "true", wantStrategies: [][]string{{"depot.dev"}}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -331,8 +379,8 @@ func TestDeployWithConfig_DepotFallbackSelection(t *testing.T) {
 				cmd := New()
 				require.NoError(t, cmd.ParseFlags([]string{"--depot=" + tc.depotFlag, "--builder-pool=false", "--remote-only", "--wg=true"}))
 
-				var buf bytes.Buffer
-				ctx := iostreams.NewContext(t.Context(), &iostreams.IOStreams{Out: &buf, ErrOut: &buf})
+				streams, _, stdout, stderr := iostreams.Test()
+				ctx := iostreams.NewContext(t.Context(), streams)
 				ctx = config.NewContext(ctx, &config.Config{Tokens: tokens.Parse("test-token")})
 				ctx = launchdarkly.NewContextWithClient(ctx, &launchdarkly.Client{})
 				ctx = flagctx.NewContext(ctx, cmd.Flags())
@@ -358,7 +406,10 @@ func TestDeployWithConfig_DepotFallbackSelection(t *testing.T) {
 					DeleteAppFunc: func(context.Context, string) error { t.Fatal("Docker fallback deleted the shared builder"); return nil },
 				})
 				checkOrg := authtest.Organization(t, 7)
-				depotAttempts := 0
+				depotAttempts, wantAttempts := 0, 2
+				if tc.missingApp {
+					wantAttempts = 4
+				}
 				var strategies [][]string
 				ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
 					CreateBuildFunc: func(ctx context.Context, in uiex.CreateBuildRequest) (*uiex.BuildResponse, error) {
@@ -368,7 +419,12 @@ func TestDeployWithConfig_DepotFallbackSelection(t *testing.T) {
 					},
 					EnsureDepotBuilderFunc: func(context.Context, uiex.EnsureDepotBuilderRequest) (*uiex.EnsureDepotBuilderResponse, error) {
 						depotAttempts++
-						require.LessOrEqual(t, depotAttempts, 2)
+						require.LessOrEqual(t, depotAttempts, wantAttempts)
+						if tc.missingApp && depotAttempts <= 2 {
+							time.Sleep(31 * time.Second)
+							return nil, errors.New("Could not find App")
+						}
+
 						return &uiex.EnsureDepotBuilderResponse{BuildId: new("test-build"), BuildToken: new("test-token")}, nil
 					},
 				})
@@ -388,7 +444,16 @@ func TestDeployWithConfig_DepotFallbackSelection(t *testing.T) {
 					require.ErrorIs(t, err, context.DeadlineExceeded)
 					assert.Zero(t, dockerAttempts)
 				}
-				assert.Equal(t, 2, depotAttempts)
+				assert.Contains(t, stderr.String(), "Waiting for a Depot worker...")
+				assert.Equal(t, 1, strings.Count(stderr.String(), "--depot=false"))
+				assert.Equal(t, 1, strings.Count(stderr.String(), "--image"))
+				assert.NotContains(t, stdout.String(), "Depot")
+				assert.Equal(t, wantAttempts, depotAttempts)
+				if tc.missingApp {
+					assert.Contains(t, stderr.String(), "Requesting a Depot build... (30s elapsed)")
+				} else {
+					assert.Contains(t, stderr.String(), "Waiting for a Depot worker... (30s elapsed)")
+				}
 				assert.Equal(t, tc.wantStrategies, strategies)
 			})
 		})

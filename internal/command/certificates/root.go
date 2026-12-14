@@ -37,6 +37,7 @@ record options with ` + "`fly certs setup`" + `.`
 	cmd.AddCommand(
 		newCertificatesList(),
 		newCertificatesAdd(),
+		newCertificatesUpdate(),
 		newCertificatesImport(),
 		newCertificatesRemove(),
 		newCertificatesCheck(),
@@ -81,7 +82,11 @@ wildcard hostnames. If fly reports that the app has no public IPs, run
 ` + "`fly ips allocate`" + `, then ` + "`fly certs setup`" + ` for the records to create.
 
 After creating the records, follow validation with ` + "`fly certs check`" + `,
-and see other DNS setups with ` + "`fly certs setup`" + `.`
+and see other DNS setups with ` + "`fly certs setup`" + `.
+
+Each hostname gets an ECDSA and an RSA certificate, on P-256 and RSA 2048
+by default. Pick other key types with ` + "`--key-type`" + `, such as
+` + "`--key-type ecdsa-p384`" + `, and change them later with ` + "`fly certs update`" + `.`
 	)
 	cmd := command.New("add <hostname>", short, long, runCertificatesAdd,
 		command.RequireSession,
@@ -91,11 +96,171 @@ and see other DNS setups with ` + "`fly certs setup`" + `.`
 		flag.App(),
 		flag.AppConfig(),
 		flag.JSONOutput(),
+		keyTypeFlag(),
 	)
 	cmd.Args = cobra.ExactArgs(1)
 	cmd.Aliases = []string{"create"}
 
 	return cmd
+}
+
+// keyTypeFlag picks the key types of a hostname's Fly-managed certificates. The values aren't
+// checked here, so key types the platform adds later work without a new flyctl.
+func keyTypeFlag() flag.StringSlice {
+	return flag.StringSlice{
+		Name: "key-type",
+		Description: "Key types of the Fly-managed certificates, at most one ECDSA and one RSA: " +
+			"ecdsa-p256, ecdsa-p384, rsa-2048, rsa-3072. Repeat or separate with commas. Only the listed " +
+			"types get a certificate; the default is ecdsa-p256 and rsa-2048. Without an RSA certificate, " +
+			"clients that don't support ECDSA can't connect.",
+	}
+}
+
+func keyTypesFromFlag(ctx context.Context) []string {
+	var keyTypes []string
+	for _, k := range flag.GetStringSlice(ctx, "key-type") {
+		if k = strings.ToLower(strings.TrimSpace(k)); k != "" {
+			keyTypes = append(keyTypes, k)
+		}
+	}
+
+	return keyTypes
+}
+
+func newCertificatesUpdate() *cobra.Command {
+	const (
+		short = "Change a hostname's certificate settings"
+		long  = `Change the key types of a hostname's Fly-managed certificates with
+` + "`--key-type`" + `, such as ` + "`--key-type ecdsa-p384,rsa-2048`" + `, or go back to the
+defaults (ecdsa-p256 and rsa-2048) with ` + "`--default-key-types`" + `.
+
+Only the listed types get a certificate: ` + "`--key-type ecdsa-p384`" + ` alone means no RSA
+certificate, so clients that don't support ECDSA can't connect once the current
+RSA certificate expires. A type left out isn't renewed; its current certificate
+is served until it expires.
+
+Certificates of other key types are replaced as soon as the platform can issue
+new ones; follow progress with ` + "`fly certs check`" + `.
+
+fly asks you to confirm. Pass ` + "`--yes`" + ` to skip the prompt; it's required
+without a terminal.`
+	)
+	cmd := command.New("update <hostname>", short, long, runCertificatesUpdate,
+		command.RequireSession,
+		command.RequireAppName,
+	)
+	cmd.Example = `  fly certs update example.com --key-type ecdsa-p384,rsa-2048
+  fly certs update example.com --key-type ecdsa-p384
+  fly certs update example.com --default-key-types`
+	flag.Add(cmd,
+		flag.App(),
+		flag.AppConfig(),
+		flag.JSONOutput(),
+		flag.Yes(),
+		keyTypeFlag(),
+		flag.Bool{
+			Name:        "default-key-types",
+			Description: "Go back to the default key types, ecdsa-p256 and rsa-2048",
+		},
+	)
+	cmd.Args = cobra.ExactArgs(1)
+
+	return cmd
+}
+
+func runCertificatesUpdate(ctx context.Context) error {
+	flapsClient := flapsutil.ClientFromContext(ctx)
+	appName := appconfig.NameFromContext(ctx)
+	hostname := flag.FirstArg(ctx)
+	keyTypes := keyTypesFromFlag(ctx)
+	defaults := flag.GetBool(ctx, "default-key-types")
+
+	switch {
+	case defaults && len(keyTypes) > 0:
+		return fmt.Errorf("cannot specify both --key-type and --default-key-types")
+	case !defaults && len(keyTypes) == 0:
+		return fmt.Errorf("nothing to update: specify --key-type or --default-key-types")
+	}
+
+	io := iostreams.FromContext(ctx)
+	if !flag.GetYes(ctx) {
+		if confirmed, err := confirmKeyTypes(ctx, io, appName, hostname, keyTypes); err != nil || !confirmed {
+			return err
+		}
+	}
+
+	resp, err := flapsClient.UpdateCertificate(ctx, appName, hostname, fly.UpdateCertificateRequest{KeyTypes: keyTypes})
+	if err != nil {
+		return err
+	}
+
+	if config.FromContext(ctx).JSONOutput {
+		render.JSON(io.Out, resp)
+
+		return nil
+	}
+
+	colorize := io.ColorScheme()
+	fmt.Fprintf(io.Out, "Key types for %s: %s\n", resp.Hostname, strings.Join(resp.KeyTypes, ", "))
+	if pending := pendingKeyTypes(resp); len(pending) > 0 {
+		fmt.Fprintf(io.Out, "Requesting new certificates for %s. Run %s to follow progress.\n",
+			strings.Join(pending, ", "), colorize.Bold("fly certs check "+quoteHostname(hostname)))
+	}
+
+	return nil
+}
+
+// confirmKeyTypes asks before changing a hostname's key types, warning when only one is given:
+// the hostname then gets one certificate, and the other type isn't renewed. Nil keyTypes means
+// the defaults.
+func confirmKeyTypes(ctx context.Context, io *iostreams.IOStreams, appName, hostname string, keyTypes []string) (bool, error) {
+	if keyTypes == nil {
+		return prompt.Confirm(ctx, fmt.Sprintf("Go back to the default key types (ecdsa-p256, rsa-2048) for %s on app %s?", hostname, appName))
+	}
+
+	if len(keyTypes) == 1 {
+		certType, _, _ := strings.Cut(keyTypes[0], "-")
+		other := "RSA"
+		if certType == "rsa" {
+			other = "ECDSA"
+		}
+		warning := fmt.Sprintf("%s will only get an %s certificate: %s certificates won't be issued or renewed.",
+			hostname, strings.ToUpper(certType), other)
+		if other == "RSA" {
+			warning += " Clients that don't support ECDSA can't connect once any current RSA certificate expires."
+		}
+		fmt.Fprintf(io.ErrOut, "%s %s\n", io.ColorScheme().WarningIcon(), warning)
+	}
+
+	return prompt.Confirm(ctx, fmt.Sprintf("Change the key types for %s on app %s to %s?", hostname, appName, strings.Join(keyTypes, ", ")))
+}
+
+// pendingKeyTypes returns the requested key types no issued Fly-managed certificate has yet.
+func pendingKeyTypes(resp *fly.CertificateDetailResponse) []string {
+	have := map[string]bool{}
+	issuedAny := false
+	for _, cert := range resp.Certificates {
+		if cert.Source == "custom" {
+			continue
+		}
+		for _, issued := range cert.Issued {
+			issuedAny = true
+			have[issued.KeyType] = true
+		}
+	}
+	if !issuedAny {
+		// Nothing issued yet: the first certificates get these key types.
+		return nil
+	}
+
+	var pending []string
+	for _, k := range resp.KeyTypes {
+		if !have[k] {
+			pending = append(pending, k)
+		}
+	}
+
+	return pending
 }
 
 func newCertificatesImport() *cobra.Command {
@@ -396,7 +561,10 @@ func runCertificatesAdd(ctx context.Context) error {
 	hostname := flag.FirstArg(ctx)
 
 	resp, err := tracing.WorkflowStep(ctx, "request_certificate", func(ctx context.Context) (*fly.CertificateDetailResponse, error) {
-		return flapsClient.CreateACMECertificate(ctx, appName, fly.CreateCertificateRequest{Hostname: hostname})
+		return flapsClient.CreateACMECertificate(ctx, appName, fly.CreateCertificateRequest{
+			Hostname: hostname,
+			KeyTypes: keyTypesFromFlag(ctx),
+		})
 	})
 	if err != nil {
 		return err
@@ -676,7 +844,11 @@ func printCertSection(colorize *iostreams.ColorScheme, myprnt func(string, strin
 	if len(cert.Issued) > 0 {
 		var certTypes []string
 		for _, issued := range cert.Issued {
-			certTypes = append(certTypes, issued.Type)
+			if issued.KeyType != "" {
+				certTypes = append(certTypes, issued.KeyType)
+			} else {
+				certTypes = append(certTypes, issued.Type)
+			}
 		}
 		myprnt("Issued", strings.Join(certTypes, ","))
 	}

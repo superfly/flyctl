@@ -90,6 +90,47 @@ func TestRateLimitedStartRechecksState(t *testing.T) {
 	}
 }
 
+func TestCreatedAfterRateLimitedStart(t *testing.T) {
+	const refused = "failed_precondition: unable to start machine from current state: 'created'"
+	for _, tc := range []struct {
+		name, id, state, version, host string
+		healthVersion, wantError       string
+	}{
+		{"started", "test-machine", "started", "v1", "ok", "", ""},
+		{"stopped", "test-machine", "stopped", "v1", "ok", "", refused},
+		{"replaced", "test-machine", "started", "v2", "ok", "", refused},
+		{"wrong machine", "other", "started", "v1", "ok", "", refused},
+		{"cached state", "test-machine", "started", "v1", "unreachable", "", refused},
+		{"healthy", "test-machine", "started", "v1", "ok", "v1", ""},
+		{"replaced during checks", "test-machine", "started", "v1", "ok", "v2", "expected version v1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var calls []string
+				want := []string{"start", "start", "release", "wait", "get"}
+				const snapshot = `{"id":%q,"state":%q,"version":%q,"host_status":%q,"checks":[{"name":"ready","status":%q}]}`
+				after := []string{fmt.Sprintf(snapshot, tc.id, tc.state, tc.version, tc.host, "warning")}
+				if tc.healthVersion != "" {
+					want = append(want, "get")
+					after = append(after, fmt.Sprintf(snapshot, tc.id, tc.state, tc.healthVersion, tc.host, "passing"))
+				}
+				err := runRateLimitFixture(t, t.Context(), tc.healthVersion != "", "created", "created", &calls, func(attempt int) (int, string) {
+					if attempt == 1 {
+						return 429, startRateLimit
+					}
+					return 412, refused
+				}, after...)
+				require.Equal(t, want, calls)
+				if tc.wantError == "" {
+					require.NoError(t, err)
+				} else {
+					require.ErrorContains(t, err, tc.wantError)
+				}
+			})
+		})
+	}
+}
+
 func TestCancelRateLimitedStart(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
@@ -106,13 +147,20 @@ func TestCancelRateLimitedStart(t *testing.T) {
 	})
 }
 
-func runRateLimitFixture(t *testing.T, ctx context.Context, wait bool, initialState, currentState string, calls *[]string, start func(int) (int, string)) error {
+func runRateLimitFixture(t *testing.T, ctx context.Context, wait bool, initialState, currentState string, calls *[]string, start func(int) (int, string), afterWait ...string) error {
 	t.Helper()
 	const path = "/v1/apps/test-app/machines/test-machine"
+	var waited bool
 	client, err := flaps.NewWithOptions(ctx, flaps.NewClientOpts{Transport: startTransport(func(r *http.Request) (*http.Response, error) {
 		status, body := 200, "{}"
 		switch r.Method + " " + r.URL.Path {
 		case "GET " + path:
+			if waited {
+				require.NotEmpty(t, afterWait)
+				*calls = append(*calls, "get")
+				body, afterWait = afterWait[0], afterWait[1:]
+				break
+			}
 			state := initialState
 			if len(*calls) > 0 {
 				state = currentState
@@ -129,8 +177,17 @@ func runRateLimitFixture(t *testing.T, ctx context.Context, wait bool, initialSt
 			}
 		case "GET " + path + "/wait":
 			*calls = append(*calls, "wait")
-			require.Equal(t, "started", r.URL.Query().Get("state"))
+			if afterWait != nil {
+				waited = true
+				require.Equal(t, "v1", r.URL.Query().Get("version"))
+				require.ElementsMatch(t, []string{"started", "stopped"}, r.URL.Query()["state"])
+			} else {
+				require.Equal(t, "started", r.URL.Query().Get("state"))
+			}
 		case "DELETE " + path + "/lease":
+			if afterWait != nil {
+				*calls = append(*calls, "release")
+			}
 		default:
 			return nil, fmt.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
 		}

@@ -17,44 +17,12 @@ import (
 
 func TestPostgres_singleNode(t *testing.T) {
 	f := testlib.NewTestEnvFromEnv(t)
-	appName := f.CreateRandomAppName() // Since this explicitly sets a size, no need to test on GPUs/alternate
-
-	// sizes.
 	if f.VMSize != "" {
 		t.Skip()
 	}
 
-	// Retry pg create up to 3 times due to transient volume provisioning and health check timeout issues
-	var pgCreateErr error
-	for attempt := 1; attempt <= 3; attempt++ {
-		result := f.FlyAllowExitFailure(
-			"pg create --org %s --name %s --region %s --initial-cluster-size 1 --vm-size shared-cpu-1x --volume-size 1",
-			f.OrgSlug(), appName, f.PrimaryRegion(),
-		)
-
-		if result.ExitCode() == 0 {
-			pgCreateErr = nil
-			break
-		}
-
-		pgCreateErr = fmt.Errorf("pg create failed (attempt %d/3): %s", attempt, result.StdErrString())
-
-		stderr := result.StdErrString()
-		needsCleanup := strings.Contains(stderr, "volume not found") ||
-			strings.Contains(stderr, "context deadline exceeded") ||
-			strings.Contains(stderr, "Name has already been taken")
-
-		if needsCleanup && attempt < 3 {
-			f.Logf("pg create failed (attempt %d/3): %v, cleaning up and retrying...", attempt, stderr)
-			f.FlyAllowExitFailure("apps destroy %s --yes", appName)
-			time.Sleep(10 * time.Second)
-		} else if attempt < 3 {
-			f.Logf("pg create failed (attempt %d/3): %v, retrying...", attempt, stderr)
-			time.Sleep(2 * time.Second)
-		}
-	}
-
-	require.NoError(f, pgCreateErr, "pg create failed after 3 attempts")
+	appName, err := f.CreatePostgres("--initial-cluster-size 1")
+	require.NoError(t, err)
 
 	f.Fly("status -a %s", appName)
 	f.Fly("config save -a %s", appName)
@@ -74,7 +42,9 @@ func TestPostgres_FlexFailover(t *testing.T) {
 		t.Skip()
 	}
 
-	appName := f.CreateRandomAppName()
+	appName, err := f.CreatePostgres("--flex --initial-cluster-size 3")
+	require.NoError(t, err)
+
 	findLeaderID := func(ml []*fly.Machine) string {
 		for _, mach := range ml {
 			for _, chk := range mach.Checks {
@@ -85,40 +55,6 @@ func TestPostgres_FlexFailover(t *testing.T) {
 		}
 		return ""
 	}
-
-	// Retry pg create up to 3 times due to transient volume provisioning and health check timeout issues
-	var pgCreateErr error
-	for attempt := 1; attempt <= 3; attempt++ {
-		// Return command deadlines to this loop instead of failing the test on
-		// the first timeout, so the cleanup and retry policy below can run.
-		result := f.FlyBestEffort(5*time.Minute,
-			"pg create --flex --org %s --name %s --region %s --initial-cluster-size 3 --vm-size shared-cpu-1x --volume-size 1",
-			f.OrgSlug(), appName, f.PrimaryRegion(),
-		)
-
-		if result.ExitCode() == 0 {
-			pgCreateErr = nil
-			break
-		}
-
-		pgCreateErr = fmt.Errorf("pg create failed (attempt %d/3): %s", attempt, result.StdErrString())
-
-		stderr := result.StdErrString()
-		needsCleanup := strings.Contains(stderr, "volume not found") ||
-			strings.Contains(stderr, "context deadline exceeded") ||
-			strings.Contains(stderr, "Name has already been taken")
-
-		if needsCleanup && attempt < 3 {
-			f.Logf("pg create failed (attempt %d/3): %v, cleaning up and retrying...", attempt, stderr)
-			f.FlyAllowExitFailure("apps destroy %s --yes", appName)
-			time.Sleep(10 * time.Second)
-		} else if attempt < 3 {
-			f.Logf("pg create failed (attempt %d/3): %v, retrying...", attempt, stderr)
-			time.Sleep(2 * time.Second)
-		}
-	}
-
-	require.NoError(f, pgCreateErr, "pg create failed after 3 attempts")
 
 	machList := f.WaitForMachines(appName, func(t assert.TestingT, machines []*fly.Machine) {
 		assert.Len(t, machines, 3)

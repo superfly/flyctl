@@ -218,7 +218,7 @@ func buildManifest(ctx context.Context, parentConfig *appconfig.Config, recovera
 	//       understand the "compute" field. We want to move towards supporting the
 	//       full compute definition at some point.
 	appConfig.Compute = compute
-	fakeDefaultMachine, err := appConfig.ToMachineConfig(appConfig.DefaultProcessName(), nil)
+	fakeDefaultMachine, err := appConfig.PreviewMachineConfig(ctx, appConfig.DefaultProcessName())
 	if err != nil {
 		return nil, nil, err
 	}

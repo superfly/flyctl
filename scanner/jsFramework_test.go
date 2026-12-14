@@ -66,6 +66,77 @@ func TestScanAstroWithoutStartScript(t *testing.T) {
 	})
 }
 
+func TestScanNuxtWithoutStartScript(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node is not installed")
+	}
+
+	// What `npx nuxi init --template minimal` writes: there is no start
+	// script. Without one the app used to fall through to the NuxtJS
+	// scanner, whose Dockerfile runs yarn on an image that has none.
+	const packageJson = `{"name": "site", "private": true, "type": "module",
+		"scripts": {"build": "nuxt build", "dev": "nuxt dev", "generate": "nuxt generate", "preview": "nuxt preview", "postinstall": "nuxt prepare"},
+		"dependencies": {"nuxt": "^4.7.1", "vue": "^3.5.46", "vue-router": "^5.5.3"}}`
+
+	t.Run("starter template", func(t *testing.T) {
+		si := scanFiles(t, map[string]string{
+			"package.json":   packageJson,
+			"nuxt.config.ts": "export default defineNuxtConfig({})\n",
+			"app/app.vue":    "<template><div>hi</div></template>\n",
+		})
+
+		require.NotNil(t, si)
+		assert.Equal(t, "Nuxt", si.Family)
+		assert.NotNil(t, si.Callback, "uses the Node Dockerfile generator")
+		assert.False(t, si.SkipDeploy)
+	})
+
+	t.Run("Go backend", func(t *testing.T) {
+		si := scanFiles(t, map[string]string{
+			"package.json":   packageJson,
+			"nuxt.config.ts": "export default defineNuxtConfig({})\n",
+			"go.mod":         "module example.com/app\n\ngo 1.22\n",
+			"go.sum":         "",
+		})
+
+		require.NotNil(t, si)
+		assert.Equal(t, "Go", si.Family)
+	})
+
+	t.Run("Flask backend", func(t *testing.T) {
+		si := scanFiles(t, map[string]string{
+			"package.json":     packageJson,
+			"nuxt.config.ts":   "export default defineNuxtConfig({})\n",
+			"requirements.txt": "Flask==3.1.2\n",
+			"app.py":           "from flask import Flask\napp = Flask(__name__)\n",
+		})
+
+		require.NotNil(t, si)
+		assert.Equal(t, "Flask", si.Family)
+	})
+
+	t.Run("static site with a Nuxt dependency", func(t *testing.T) {
+		si := scanFiles(t, map[string]string{
+			"package.json": `{"scripts":{"dev":"nuxt dev"},"dependencies":{"nuxt":"^4.7.1"}}`,
+			"index.html":   "<h1>hi</h1>\n",
+		})
+
+		require.NotNil(t, si)
+		assert.Equal(t, "Static", si.Family)
+	})
+
+	t.Run("with its own Dockerfile", func(t *testing.T) {
+		si := scanFiles(t, map[string]string{
+			"package.json":   packageJson,
+			"nuxt.config.ts": "export default defineNuxtConfig({})\n",
+			"Dockerfile":     "FROM node:22-slim\nEXPOSE 3000\n",
+		})
+
+		require.NotNil(t, si)
+		assert.Equal(t, "Dockerfile", si.Family)
+	})
+}
+
 func TestScanSvelteKitWithoutStartScript(t *testing.T) {
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("node is not installed")

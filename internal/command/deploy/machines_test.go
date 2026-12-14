@@ -2,9 +2,12 @@ package deploy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/url"
+	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"testing"
 
@@ -20,6 +23,8 @@ import (
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/prompt"
+	"github.com/superfly/flyctl/internal/uiex"
+	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -703,6 +708,120 @@ func Test_launchInputForRestart_nilConfig(t *testing.T) {
 	})
 	assert.Nil(t, got)
 	assert.ErrorContains(t, err, `can't restart machine unreachable: its host status is "unreachable"`)
+}
+
+func TestMachineFilesReleaseRoundTrip(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.Mkdir("api", 0o700))
+	require.NoError(t, os.WriteFile("api/compose.yaml", []byte("services:\n  web:\n    image: nested\n"), 0o600))
+	require.NoError(t, os.WriteFile("compose.yaml", []byte("services:\n  web:\n    image: root\n"), 0o600))
+	app := &flaps.App{Name: "sample", Status: "deployed"}
+	orig := &fly.Machine{ID: "m1", State: fly.MachineStateStarted, Config: &fly.MachineConfig{
+		Image: "example", Files: []*fly.File{{GuestPath: "/config", RawValue: new("b2xk")}},
+	}}
+	ios, _, _, _ := iostreams.Test()
+	ctx := iostreams.NewContext(t.Context(), ios)
+	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+		ListFlyAppsMachinesFunc: func(context.Context, string) ([]*fly.Machine, *fly.Machine, error) {
+			return []*fly.Machine{orig}, nil, nil
+		},
+	})
+	var stored fly.Definition
+	ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
+		ListReleasesFunc: func(context.Context, string, int) ([]uiex.Release, error) {
+			return []uiex.Release{{ImageRef: "example"}}, nil
+		},
+		CreateReleaseFunc: func(_ context.Context, req uiex.CreateReleaseRequest) (*uiex.Release, error) {
+			body, err := json.Marshal(req.Definition)
+			require.NoError(t, err)
+			require.NotContains(t, string(body), "b2xk")
+			require.NotContains(t, string(body), "bmV3")
+			stored = nil
+			require.NoError(t, json.Unmarshal(body, &stored))
+
+			return &uiex.Release{ID: "r1"}, nil
+		},
+	})
+	t.Run("auto detection requires local config", func(t *testing.T) {
+		cfg := &appconfig.Config{AppName: app.Name, Build: &appconfig.Build{Compose: &appconfig.BuildCompose{}}}
+		cfg.SetConfigFilePath("api/fly.toml")
+		_, err := NewMachineDeployment(appconfig.WithConfig(ctx, cfg), MachineDeploymentArgs{App: app, DeploymentImage: "example"})
+		require.NoError(t, err)
+		reloaded, err := appconfig.FromDefinition(&stored)
+		require.NoError(t, err)
+		// Only an explicitly loaded local config can discover Compose files.
+		_, err = reloaded.ToMachineConfig("app", nil)
+		require.ErrorContains(t, err, "local fly.toml")
+		require.Empty(t, reloaded.Build.Compose.File)
+		require.NoError(t, reloaded.WriteToFile("api/fly.toml"))
+		for _, tc := range []struct{ dir, path, image string }{
+			{".", "api/fly.toml", "root"},
+			{"api", "fly.toml", "nested"},
+		} {
+			t.Run(tc.image, func(t *testing.T) {
+				t.Chdir(tc.dir)
+				saved, err := appconfig.LoadConfig(tc.path)
+				require.NoError(t, err)
+				m, err := saved.ToMachineConfig("app", nil)
+				require.NoError(t, err)
+				require.Len(t, m.Containers, 1)
+				require.Equal(t, tc.image, m.Containers[0].Image)
+			})
+		}
+		t.Chdir(t.TempDir())
+		err, details := reloaded.Validate(ctx)
+		require.Error(t, err)
+		require.Contains(t, details, "local fly.toml")
+		_, err = NewMachineDeployment(appconfig.WithConfig(ctx, reloaded), MachineDeploymentArgs{App: app, RestartOnly: true})
+		require.NoError(t, err)
+		require.Empty(t, reloaded.Build.Compose.File)
+	})
+	t.Run("saved release after file overrides", func(t *testing.T) {
+		declared := []appconfig.File{
+			{GuestPath: "/remove", RawValue: "original"},
+			{GuestPath: "/replace", SecretName: "ORIGINAL"},
+			{GuestPath: "/keep", SecretName: "KEEP"},
+		}
+		cfg := &appconfig.Config{AppName: app.Name, Files: slices.Clone(declared)}
+		replacement := &fly.File{GuestPath: "/replace", RawValue: new("bmV3")}
+		md, err := NewMachineDeployment(appconfig.WithConfig(ctx, cfg), MachineDeploymentArgs{
+			App: app, DeploymentImage: "example",
+			Files: []*fly.File{{GuestPath: "/remove"}, replacement},
+		})
+		require.NoError(t, err)
+		require.Equal(t, declared, cfg.Files)
+		input, err := md.(*machineDeployment).launchInputForLaunch("app", nil)
+		require.NoError(t, err)
+		kept := &fly.File{GuestPath: "/keep", SecretName: new("KEEP")}
+		require.ElementsMatch(t, []*fly.File{replacement, kept}, input.Config.Files)
+
+		reloaded, err := appconfig.FromDefinition(&stored)
+		require.NoError(t, err)
+		require.Equal(t, declared, reloaded.Files)
+		path := filepath.Join(t.TempDir(), "fly.toml")
+		require.NoError(t, reloaded.WriteToFile(path))
+		saved, err := appconfig.LoadConfig(path)
+		require.NoError(t, err)
+		require.Equal(t, declared, saved.Files)
+	})
+	t.Run("restart without the original override", func(t *testing.T) {
+		cfg := &appconfig.Config{AppName: app.Name, MachineConfig: `{"files":[{"guest_path":"/config","local_path":"../external"}]}`}
+		_, err := NewMachineDeployment(appconfig.WithConfig(ctx, cfg), MachineDeploymentArgs{App: app, DeploymentImage: "example", Files: orig.Config.Files})
+		require.NoError(t, err)
+		reloaded, err := appconfig.FromDefinition(&stored)
+		require.NoError(t, err)
+		restartCtx := appconfig.WithConfig(ctx, reloaded)
+		args := MachineDeploymentArgs{App: app, RestartOnly: true}
+		md, err := NewMachineDeployment(restartCtx, args)
+		require.NoError(t, err)
+		input, err := md.(*machineDeployment).launchInputForRestart(orig)
+		require.NoError(t, err)
+		require.Equal(t, orig.Config.Files, input.Config.Files)
+		require.Equal(t, cfg.MachineConfig, stored["machine_config"])
+		reloaded.Processes = map[string]string{"app": "unclosed '"}
+		_, err = NewMachineDeployment(restartCtx, args)
+		require.ErrorContains(t, err, "not valid")
+	})
 }
 
 func TestDetermineAppConfigForMachinesMissingLocalFile(t *testing.T) {
