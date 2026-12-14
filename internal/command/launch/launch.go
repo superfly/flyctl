@@ -255,8 +255,9 @@ func (state *launchState) confirmManagedPostgresCreation(ctx context.Context, cr
 		notice := state.managedPostgresCreationNotice() + " Creating it without asking."
 		if planStep == "" && !explicitlyManagedPostgres(ctx) {
 			if state.Plan.Postgres.ManagedPostgres.Plan == mpgutil.DeveloperPlan {
-				// --yes picked the cheapest plan; say how to get the usual one.
-				notice += " Pass --no-db to launch without a database, or --db=mpg for the Basic plan."
+				// --yes picked the cheapest plan; say how to get the usual
+				// one, which not every organization can use.
+				notice += " Pass --no-db to launch without a database, or --db=mpg for the Basic plan if your organization can use it (fly mpg plans lists its plans)."
 			} else {
 				notice += " Pass --no-db to launch without a database, or --db=upg for Unmanaged Postgres instead."
 			}
