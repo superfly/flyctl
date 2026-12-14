@@ -213,6 +213,33 @@ func TestBlueGreenHealthRead(t *testing.T) {
 	}
 }
 
+func TestAllMachinesHealthyNeedsEveryCheckPassing(t *testing.T) {
+	status := func(checks ...fly.ConsulCheckStatus) *fly.HealthCheckStatus {
+		m := &fly.Machine{}
+		for i, s := range checks {
+			m.Checks = append(m.Checks, &fly.MachineCheckStatus{Name: fmt.Sprintf("check%d", i+1), Status: s})
+		}
+
+		return m.AllHealthChecks()
+	}
+	for _, tc := range []struct {
+		name   string
+		states map[string]*fly.HealthCheckStatus
+		want   bool
+	}{
+		{name: "every check passing", states: map[string]*fly.HealthCheckStatus{"a1": status(fly.Passing, fly.Passing), "a2": status(fly.Passing)}, want: true},
+		{name: "one of two checks critical", states: map[string]*fly.HealthCheckStatus{"a1": status(fly.Passing, fly.Critical)}},
+		{name: "one of two checks warning", states: map[string]*fly.HealthCheckStatus{"a1": status(fly.Warning, fly.Passing)}},
+		{name: "one green machine still failing", states: map[string]*fly.HealthCheckStatus{"a1": status(fly.Passing, fly.Passing), "a2": status(fly.Critical, fly.Passing)}},
+		{name: "no results yet", states: map[string]*fly.HealthCheckStatus{"a1": {}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bg := &blueGreen{}
+			require.Equal(t, tc.want, bg.allMachinesHealthy(tc.states))
+		})
+	}
+}
+
 func TestDeploy(t *testing.T) {
 	flapsClient := &mockFlapsClient{}
 
