@@ -1029,6 +1029,69 @@ func TestAPICommandKeepsCurlErrors(t *testing.T) {
 	assert.Contains(t, e.errOut.String(), "curl: (7)")
 }
 
+// An HTTP error fails the command, as curl's --fail would, but its body is
+// still printed: it says what went wrong.
+func TestAPICommandFailsOnHTTPErrors(t *testing.T) {
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("curl is not installed")
+	}
+
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"error":"already exists"}`))
+	})
+
+	e := newEnv(t, newAPI(), "/v1/sprites", "-X", "POST", "-d", `{"name":"dev"}`)
+	err := runAPI(e.ctx, testSession(api))
+
+	assert.Equal(t, 22, exitCode(t, err))
+	assert.Equal(t, `{"error":"already exists"}`, e.out.String())
+	assert.Contains(t, e.errOut.String(), "The Sprites API answered with HTTP 409\n")
+
+	// curl's own --fail still works, without the body.
+	e = newEnv(t, newAPI(), "/v1/sprites", "--fail")
+	assert.Equal(t, 22, exitCode(t, runAPI(e.ctx, testSession(api))))
+	assert.Empty(t, e.out.String())
+
+	// A redirect followed to a success is a success.
+	ok := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/sprites" {
+			http.Redirect(w, r, "/v1/sprites/", http.StatusTemporaryRedirect)
+			return
+		}
+
+		writeJSONResponse(w, map[string]any{"sprites": []any{}})
+	})
+
+	e = newEnv(t, newAPI(), "/v1/sprites", "-L", "-i")
+	require.NoError(t, runAPI(e.ctx, testSession(ok)))
+	assert.Contains(t, e.out.String(), `{"sprites":[]}`)
+
+	leftovers, _ := filepath.Glob(filepath.Join(os.TempDir(), "fly-sprites-api-*"))
+	assert.Empty(t, leftovers)
+}
+
+// A -D of the user's own takes curl's header dump, so the status can't be
+// read and the command keeps curl's status, as before.
+func TestAPICommandUserDumpHeader(t *testing.T) {
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("curl is not installed")
+	}
+
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	})
+
+	headers := filepath.Join(t.TempDir(), "headers")
+	e := newEnv(t, newAPI(), "/v1/sprites/ghost", "-D", headers)
+	require.NoError(t, runAPI(e.ctx, testSession(api)))
+
+	data, err := os.ReadFile(headers)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), "404")
+}
+
 func TestAPICommandWithoutCurl(t *testing.T) {
 	api := newSpritesAPI(t)
 
