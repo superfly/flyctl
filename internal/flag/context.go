@@ -150,9 +150,26 @@ func GetMPGClusterID(ctx context.Context) string {
 	return GetString(ctx, flagnames.MPGClusterID)
 }
 
-// GetRegion is shorthand for GetString(ctx, Region).
+// NormalizeRegion returns the canonical spelling of a user-supplied region code.
+func NormalizeRegion(code string) string {
+	return strings.ToLower(strings.TrimSpace(code))
+}
+
+// NormalizeRegionList preserves placement order and blank entries. In particular,
+// whitespace alone must not become an omitted region and trigger a default.
+func NormalizeRegionList(value string) string {
+	codes := strings.Split(value, ",")
+	for i, code := range codes {
+		if normalized := NormalizeRegion(code); normalized != "" {
+			codes[i] = normalized
+		}
+	}
+	return strings.Join(codes, ",")
+}
+
+// GetRegion returns the normalized --region placement expression.
 func GetRegion(ctx context.Context) string {
-	return GetString(ctx, flagnames.Region)
+	return NormalizeRegionList(GetString(ctx, flagnames.Region))
 }
 
 // GetYes is shorthand for GetBool(ctx, Yes).
