@@ -52,10 +52,11 @@ func TestFirstLaunch(t *testing.T) {
 			f.SetWorkDir(project)
 			f.Setenv("PATH", os.Getenv("PATH"))
 			f.Setenv("LD_LIBRARY_PATH", os.Getenv("LD_LIBRARY_PATH"))
-			app := f.CreateRandomAppName() // Registers cleanup before launch can create anything.
+			// Cleanup is registered for this exact name. Don't let launch add a suffix.
+			app := f.CreateRandomAppName()
 			phase = "launch"
 			launch = f.FlyBestEffort(10*time.Minute,
-				"launch --now --ha=false --no-db --no-redis --no-object-storage --name %s --org %s --region %s",
+				"launch --now --ha=false --no-db --no-redis --no-object-storage --force-name --name %s --org %s --region %s",
 				app, f.OrgSlug(), f.PrimaryRegion())
 			require.Zero(t, launch.ExitCode(), "first launch failed for %s", app)
 			phase = "fly.toml"
