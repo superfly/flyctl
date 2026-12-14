@@ -402,3 +402,7 @@ func (m *FlapsClient) Wait(ctx context.Context, appName string, machineID string
 func (m *FlapsClient) WaitForApp(ctx context.Context, name string) error {
 	panic("TODO")
 }
+
+func (m *FlapsClient) UpdateCertificate(ctx context.Context, appName, hostname string, req fly.UpdateCertificateRequest) (*fly.CertificateDetailResponse, error) {
+	panic("TODO")
+}

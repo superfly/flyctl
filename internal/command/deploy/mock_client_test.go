@@ -697,3 +697,7 @@ func (m *mockFlapsClient) Wait(ctx context.Context, appName string, machineID st
 func (m *mockFlapsClient) WaitForApp(ctx context.Context, name string) error {
 	return fmt.Errorf("failed to wait for app %s", name)
 }
+
+func (m *mockFlapsClient) UpdateCertificate(ctx context.Context, appName, hostname string, req fly.UpdateCertificateRequest) (*fly.CertificateDetailResponse, error) {
+	return nil, fmt.Errorf("not implemented")
+}
