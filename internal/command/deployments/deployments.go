@@ -4,8 +4,10 @@ package deployments
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"strconv"
 	"strings"
 	"time"
@@ -144,7 +146,11 @@ func runList(ctx context.Context) error {
 	}
 
 	if page.NextBefore != nil {
-		fmt.Fprintf(io.Out, "Older deployments: fly deployments list -a %s --before %d\n", appName, *page.NextBefore)
+		hint := fmt.Sprintf("fly deployments list -a %s --before %d", appName, *page.NextBefore)
+		if flag.IsSpecified(ctx, "limit") {
+			hint += fmt.Sprintf(" --limit %d", limit)
+		}
+		fmt.Fprintf(io.Out, "Older deployments: %s\n", hint)
 	}
 
 	return nil
@@ -213,7 +219,7 @@ func waitForDeployment(ctx context.Context, appName string, deployment *uiex.Dep
 		fmt.Fprintf(io.ErrOut, "Waiting for deployment %s to finish (Ctrl-C stops waiting, not the deployment)\n", id)
 	}
 
-	step := ""
+	step, failures := "", 0
 	for isWaiting(deployment) {
 		if now := deref(deployment.CurrentStep); now != step {
 			step = now
@@ -225,8 +231,20 @@ func waitForDeployment(ctx context.Context, appName string, deployment *uiex.Dep
 		started := time.Now()
 		next, err := client.GetDeployment(ctx, appName, id, uiex.MaxDeploymentWait)
 		if err != nil {
-			return nil, err
+			failures++
+			delay, transient := waitRetryDelay(err, failures)
+			if !transient || failures > maxWaitFailures || ctx.Err() != nil {
+				return nil, err
+			}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(delay):
+			}
+
+			continue
 		}
+		failures = 0
 		deployment = next
 
 		if deployment.Status != uiex.DeploymentStatusRunning {
@@ -240,6 +258,26 @@ func waitForDeployment(ctx context.Context, appName string, deployment *uiex.Dep
 	}
 
 	return deployment, nil
+}
+
+// maxWaitFailures is how many requests in a row show --wait lets fail before it
+// gives up: the deployment goes on whatever happens to a request about it.
+const maxWaitFailures = 3
+
+// waitRetryDelay reports whether a failed request of show --wait is worth
+// another try, and how long to wait first: the API was busy or broken, or the
+// connection failed. A refused request would be refused again.
+func waitRetryDelay(err error, failures int) (time.Duration, bool) {
+	delay := time.Duration(failures) * minWaitInterval
+
+	var apiErr *uiex.DeploymentsError
+	if errors.As(err, &apiErr) {
+		transient := apiErr.StatusCode == http.StatusTooManyRequests || apiErr.StatusCode >= http.StatusInternalServerError
+
+		return max(delay, apiErr.RetryAfter), transient
+	}
+
+	return delay, !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded)
 }
 
 func isWaiting(d *uiex.Deployment) bool {

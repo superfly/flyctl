@@ -106,6 +106,10 @@ func runSourceUpdate(ctx context.Context) error {
 
 	source, err := uiexutil.ClientFromContext(ctx).UpdateDeploymentSource(ctx, appconfig.NameFromContext(ctx), in)
 	if err != nil {
+		if !isNotFound(err) {
+			return explain(err, cliWordsSource)
+		}
+
 		return explainWrite(ctx, err, "")
 	}
 

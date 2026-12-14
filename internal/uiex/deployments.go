@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	fly "github.com/superfly/fly-go"
@@ -332,7 +333,21 @@ func deploymentsError(res *http.Response, body []byte) error {
 	return &DeploymentsError{
 		StatusCode: res.StatusCode,
 		Message: cmp.Or(out.Error, out.Errors.Detail,
-			fmt.Sprintf("Fly.io answered %d: %s", res.StatusCode, bytes.TrimSpace(body))),
+			fmt.Sprintf("Fly.io answered %d: %s", res.StatusCode, firstLine(body))),
 		RetryAfter: retryAfter(res.Header, 0),
 	}
+}
+
+// firstLine is the start of a body that isn't the API's JSON, such as a proxy's
+// error page: enough to say what answered, without printing the page.
+func firstLine(body []byte) string {
+	const limit = 200
+
+	line, _, _ := bytes.Cut(bytes.TrimSpace(body), []byte("\n"))
+	line = bytes.TrimSpace(line)
+	if len(line) <= limit {
+		return string(line)
+	}
+
+	return strings.ToValidUTF8(string(line[:limit]), "") + "…"
 }

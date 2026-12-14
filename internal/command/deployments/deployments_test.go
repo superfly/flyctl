@@ -245,10 +245,10 @@ func TestLogs(t *testing.T) {
 
 	answer = &uiex.DeploymentLogs{DeploymentID: 2, Status: "failed", UnavailableReason: ptr("temporarily_unavailable")}
 	got = run(t, client, runLogs, "logs", "2")
-	require.NoError(t, got.err)
+	require.ErrorContains(t, got.err, "aren't available right now")
 	assert.Equal(t, uiex.DeploymentLogsQuery{}, query)
 	assert.Empty(t, got.stdout)
-	assert.Contains(t, got.stderr, "Try again later")
+	assert.Contains(t, flyerr.GetErrorSuggestion(got.err), "Try again later")
 }
 
 func TestDiagnose(t *testing.T) {

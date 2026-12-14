@@ -25,6 +25,13 @@ var (
 		`, cancel it, or pass "replace": true`, " or cancel it",
 		"with POST /api/v1/apps/:app_name/deployments/launch, or from the dashboard", "from the dashboard",
 	)
+	// A refused setting comes back as "field: why", by the API's name for it.
+	cliWordsSource = strings.NewReplacer(
+		"branch: ", "--branch: ",
+		"auto_deploy: ", "--auto-deploy: ",
+		"config_path: ", "--config-path: ",
+		"working_directory: ", "--working-directory: ",
+	)
 )
 
 // explainRead explains an error from reading the deployment id, or the app's

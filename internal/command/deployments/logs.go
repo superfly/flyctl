@@ -10,6 +10,7 @@ import (
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/render"
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/internal/uiexutil"
@@ -57,6 +58,14 @@ func runLogs(ctx context.Context) error {
 		return explainRead(ctx, err, id)
 	}
 
+	// Not an empty log: a script must be able to tell the two apart.
+	if !logs.Available && deref(logs.UnavailableReason) != "expired" {
+		return flyerr.WithSuggestion(
+			fmt.Errorf("the logs of deployment %d aren't available right now", logs.DeploymentID),
+			"Try again later.",
+		)
+	}
+
 	io := iostreams.FromContext(ctx)
 	if config.FromContext(ctx).JSONOutput {
 		return render.JSON(io.Out, logs)
@@ -67,10 +76,8 @@ func runLogs(ctx context.Context) error {
 	}
 
 	switch {
-	case !logs.Available && deref(logs.UnavailableReason) == "expired":
-		fmt.Fprintf(io.ErrOut, "The logs of deployment %d are no longer kept.\n", logs.DeploymentID)
 	case !logs.Available:
-		fmt.Fprintf(io.ErrOut, "The logs of deployment %d aren't available right now. Try again later.\n", logs.DeploymentID)
+		fmt.Fprintf(io.ErrOut, "The logs of deployment %d are no longer kept.\n", logs.DeploymentID)
 	case len(logs.Lines) == 0 && query.Step != "":
 		fmt.Fprintf(io.ErrOut, "Deployment %d (%s) has no logs for step %s.\n", logs.DeploymentID, logs.Status, query.Step)
 	case len(logs.Lines) == 0:
