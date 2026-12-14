@@ -155,7 +155,7 @@ func runAllocateIPAddress(ctx context.Context, addrType flaps.IPAssignmentType, 
 	flapsClient := flapsutil.ClientFromContext(ctx)
 	appName := appconfig.NameFromContext(ctx)
 
-	res, err := tracing.WorkflowStep(ctx, "allocate_ip", func(ctx context.Context) (*flaps.AssignIPResponse, error) {
+	res, err := tracing.WorkflowStepWithCode(ctx, "allocate_ip", tracing.WorkflowErrorIPAllocation, func(ctx context.Context) (*flaps.AssignIPResponse, error) {
 		return flapsClient.AssignIP(ctx, appName, flaps.AssignIPRequest{
 			Type:         addrType,
 			Region:       regionForIPType(ctx, addrType),
