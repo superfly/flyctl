@@ -56,6 +56,7 @@ organization, use ` + "`fly postgres`" + `.`
 		newRestore(),
 		newFork(),
 		newDatabases(),
+		newQueries(),
 		newUsers(),
 		newMaintenanceWindow(),
 	)
