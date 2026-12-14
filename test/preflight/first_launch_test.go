@@ -5,7 +5,6 @@ package preflight
 import (
 	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -68,25 +67,10 @@ func TestFirstLaunch(t *testing.T) {
 				}
 			})
 			phase = "HTTP"
-			checkStarterResponse(t, "https://"+app+".fly.dev/", "hello from "+starter)
+			require.NoError(t, checkStarterResponse(t.Context(), http.DefaultTransport, "https://"+app+".fly.dev/", "hello from "+starter))
 			phase = "cleanup"
 		})
 	}
-}
-
-func checkStarterResponse(t *testing.T, url, want string) {
-	t.Helper()
-	client := http.Client{
-		Timeout:       30 * time.Second,
-		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
-	}
-	resp, err := client.Get(url)
-	require.NoError(t, err)
-	defer resp.Body.Close()
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-	body, err := io.ReadAll(io.LimitReader(resp.Body, int64(len(want)+1)))
-	require.NoError(t, err)
-	require.True(t, string(body) == want, "unexpected response from %s, wanted %q", url, want)
 }
 
 // Never upload the project directory, flyctl home or raw test transcript.
