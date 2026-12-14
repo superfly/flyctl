@@ -109,8 +109,10 @@ by default. Pick other key types with ` + "`--key-type`" + `, such as
 func keyTypeFlag() flag.StringSlice {
 	return flag.StringSlice{
 		Name: "key-type",
-		Description: "Key type of the Fly-managed certificates, at most one for ECDSA and one for RSA: " +
-			"ecdsa-p256 (default), ecdsa-p384, rsa-2048 (default), rsa-3072. Repeat or separate with commas.",
+		Description: "Key types of the Fly-managed certificates, at most one ECDSA and one RSA: " +
+			"ecdsa-p256, ecdsa-p384, rsa-2048, rsa-3072. Repeat or separate with commas. Only the listed " +
+			"types get a certificate; the default is ecdsa-p256 and rsa-2048. Without an RSA certificate, " +
+			"clients that don't support ECDSA can't connect.",
 	}
 }
 
@@ -128,10 +130,16 @@ func newCertificatesUpdate() *cobra.Command {
 	const (
 		short = "Change a hostname's certificate settings"
 		long  = `Change the key types of a hostname's Fly-managed certificates with
-` + "`--key-type`" + `, such as ` + "`--key-type ecdsa-p384`" + `, or go back to the defaults
-(ecdsa-p256 and rsa-2048) with ` + "`--default-key-types`" + `. Certificates
-of other key types are replaced as soon as the platform can issue new ones;
-follow progress with ` + "`fly certs check`" + `.`
+` + "`--key-type`" + `, such as ` + "`--key-type ecdsa-p384,rsa-2048`" + `, or go back to the
+defaults (ecdsa-p256 and rsa-2048) with ` + "`--default-key-types`" + `.
+
+Only the listed types get a certificate: ` + "`--key-type ecdsa-p384`" + ` alone means no RSA
+certificate, so clients that don't support ECDSA can't connect once the current
+RSA certificate expires. A type left out isn't renewed; its current certificate
+is served until it expires.
+
+Certificates of other key types are replaced as soon as the platform can issue
+new ones; follow progress with ` + "`fly certs check`" + `.`
 	)
 	cmd := command.New("update <hostname>", short, long, runCertificatesUpdate,
 		command.RequireSession,
