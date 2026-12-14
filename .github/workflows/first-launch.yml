@@ -1,0 +1,78 @@
+name: First launch
+
+on:
+  schedule:
+    - cron: '37 7 * * *'
+  workflow_call:
+    secrets:
+      FLYCTL_PREFLIGHT_CI_FLY_API_TOKEN:
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  starters:
+    if: github.repository == 'superfly/flyctl' && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-latest
+    timeout-minutes: 85
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: '22.23.1'
+      # Django 6 needs 3.12. The scanner must see an older python3 on PATH.
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.11'
+      - name: Build this revision and record tool versions
+        run: |
+          go build -o bin/flyctl .
+          mkdir -p "$RUNNER_TEMP/first-launch"
+          {
+            git rev-parse HEAD
+            bin/flyctl version
+            go version
+            node --version
+            npm --version
+            python3 --version
+            head -1 test/preflight/fixtures/first-launch/flask/poetry.lock
+          } > "$RUNNER_TEMP/first-launch/versions.txt"
+      - name: Launch each starter once
+        shell: bash
+        env:
+          FLY_PREFLIGHT_TEST_ACCESS_TOKEN: ${{ secrets.FLYCTL_PREFLIGHT_CI_FLY_API_TOKEN }}
+          FLY_PREFLIGHT_TEST_FLY_ORG: flyctl-ci-preflight
+          FLY_PREFLIGHT_TEST_APP_PREFIX: gha-${{ github.run_id }}-${{ github.run_attempt }}
+          FLY_PREFLIGHT_TEST_NO_PRINT_HISTORY_ON_FAIL: 'true'
+          FLY_FIRST_LAUNCH_ARTIFACTS: ${{ runner.temp }}/first-launch
+        run: |
+          : "${FLY_PREFLIGHT_TEST_ACCESS_TOKEN:?missing preflight token}"
+          # Match the test harness's isolated CLI environment. A missing
+          # interpreter silently defaults to 3.12 in the Django scanner.
+          env -i PATH="$PATH" LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}" python3 --version | grep -E '^Python 3\.11\.'
+          if [[ "$GITHUB_RUN_ATTEMPT" != 1 ]]; then
+            echo "A rerun cannot replace the first launch result. Start a new workflow run."
+            exit 1
+          fi
+          # Emit only outcomes. Require exactly one pass per starter, even
+          # when go test exits zero (e.g. a renamed or skipped test).
+          go test -json -count=1 -timeout=70m -tags=integration,firstlaunch \
+            -run '^TestFirstLaunch$' ./test/preflight |
+            jq -r 'select(.Test and (.Test | startswith("TestFirstLaunch/")) and
+              (.Action == "pass" or .Action == "fail" or .Action == "skip")) |
+              [.Action, .Test] | @tsv' | sort | tee "$RUNNER_TEMP/outcomes"
+          printf 'pass\tTestFirstLaunch/%s\n' django flask nuxt sveltekit |
+            diff -u - "$RUNNER_TEMP/outcomes"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        if: failure()
+        with:
+          name: first-launch-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/first-launch/
+          retention-days: 7
+          if-no-files-found: error
