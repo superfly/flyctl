@@ -472,7 +472,7 @@ const localOnlyName = "local-only"
 func LocalOnly() Bool {
 	return Bool{
 		Name:        localOnlyName,
-		Description: "Perform builds locally using the local docker daemon. The default is --remote-only.",
+		Description: "Perform builds locally using the local docker daemon. Use --remote-only to build remotely.",
 	}
 }
 

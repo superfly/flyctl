@@ -85,7 +85,7 @@ func (state *launchState) createDatabases(ctx context.Context) error {
 	if state.Plan.Postgres.Provider() != nil && state.sourceInfo != nil && (planStep == "" || planStep == "postgres") {
 		for _, cmd := range state.sourceInfo.PostgresInitCommands {
 			if cmd.Condition {
-				if err := execInitCommand(ctx, cmd); err != nil {
+				if err := execInitCommand(ctx, state.workingDir, cmd); err != nil {
 					// Keep the provider errors and their recovery steps.
 					return errors.Join(append(errs, err)...)
 				}

@@ -70,11 +70,13 @@ func runScaleCount(ctx context.Context) error {
 
 	groups, err := parseGroupCounts(args, groupName)
 	if err != nil {
-		return err
+		return tracing.WithWorkflowErrorCode(err, tracing.WorkflowErrorScaleInputInvalid)
 	}
 
 	requested := slices.Sorted(maps.Keys(groups))
-	appConfig, err := appconfig.FromRemoteAppForGroups(ctx, appName, requested)
+	appConfig, err := tracing.WorkflowStepWithCode(ctx, "load_configuration", tracing.WorkflowErrorScaleConfiguration, func(ctx context.Context) (*appconfig.Config, error) {
+		return appconfig.FromRemoteAppForGroups(ctx, appName, requested)
+	})
 	if err != nil {
 		return err
 	}
@@ -94,7 +96,7 @@ func runScaleCount(ctx context.Context) error {
 
 	maxPerRegion := flag.GetInt(ctx, "max-per-region")
 
-	return tracing.WorkflowPhase(ctx, "apply_scale", func(ctx context.Context) error {
+	return tracing.WorkflowPhaseWithCode(ctx, "apply_scale", tracing.WorkflowErrorScaleApply, func(ctx context.Context) error {
 		return runMachinesScaleCount(ctx, appName, appConfig, groups, maxPerRegion)
 	})
 }

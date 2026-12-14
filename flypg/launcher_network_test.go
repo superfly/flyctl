@@ -44,7 +44,7 @@ func launchUntilAssignIP(t *testing.T, network string) (flaps.CreateAppRequest, 
 		},
 	}
 
-	ios, _, _, _ := iostreams.Test()
+	ios, _, stdout, _ := iostreams.Test()
 	ctx := iostreams.NewContext(context.Background(), ios)
 	ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
 
@@ -59,6 +59,7 @@ func launchUntilAssignIP(t *testing.T, network string) (flaps.CreateAppRequest, 
 		Guest:    &fly.MachineGuest{CPUKind: "shared", CPUs: 1, MemoryMB: 1024},
 	}, true)
 	require.ErrorIs(t, err, errStopLaunch)
+	require.Contains(t, stdout.String(), "Created app my-pg\n")
 
 	return createReq, assignReq, assignCalls
 }

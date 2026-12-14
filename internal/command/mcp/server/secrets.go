@@ -10,6 +10,7 @@ import (
 var SecretsCommands = []FlyCommand{
 	{
 		ToolName:        "fly-secrets-deploy",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Deploy secrets to the specified app",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -32,6 +33,7 @@ var SecretsCommands = []FlyCommand{
 	},
 	{
 		ToolName:        "fly-secrets-list",
+		Access:          ToolAccessReadOnly,
 		ToolDescription: "List secrets for the specified app",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -54,6 +56,7 @@ var SecretsCommands = []FlyCommand{
 	},
 	{
 		ToolName:        "fly-secrets-set",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Set secrets for the specified app; secrets are staged for the next deploy",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -92,6 +95,7 @@ var SecretsCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-secrets-unset",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Unset secrets for the specified app; changes are staged for the next deploy",
 		ToolArgs: map[string]FlyArg{
 			"app": {

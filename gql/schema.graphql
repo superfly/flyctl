@@ -504,6 +504,11 @@ input AddWireGuardPeerInput {
   organizationId: ID!
 
   """
+  Generate a WireGuard preshared key for the peer
+  """
+  psk: Boolean
+
+  """
   The 25519 public key for the peer
   """
   pubkey: String!
@@ -525,6 +530,7 @@ type AddWireGuardPeerPayload {
   endpointip: String!
   network: String
   peerip: String!
+  presharedKey: String
   pubkey: String!
 }
 

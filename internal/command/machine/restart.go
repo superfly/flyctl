@@ -62,6 +62,8 @@ then waits for its health checks to pass, unless you pass
 		},
 	)
 
+	_ = cmd.Flags().MarkDeprecated("force", "it is ignored by the Machines API; use --signal SIGKILL to request an immediate stop")
+
 	return cmd
 }
 

@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"crypto/x509"
 	"errors"
 	"net"
@@ -84,3 +85,19 @@ func unexpectedTokenFailure(reason string, prov *wg.TokenProvision, now time.Tim
 }
 
 const unauthorizedGrace = 90 * time.Second
+
+// diagnosticFailureReason preserves the existing metric classes and adds transport
+// outcomes that were previously flattened at the agent IPC boundary.
+func diagnosticFailureReason(err error) (string, int) {
+	var handshake interface{ HTTPStatusCode() int }
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "canceled", 0
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline", 0
+	case errors.As(err, &handshake):
+		return "http_handshake", handshake.HTTPStatusCode()
+	default:
+		return failureReason(err), 0
+	}
+}

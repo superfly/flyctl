@@ -1,8 +1,11 @@
 package launch
 
 import (
+	"bytes"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -91,6 +94,110 @@ func TestLaunchGoApp(t *testing.T) {
 	assert.NoError(t, err, extra)
 }
 
+func TestPhoenixProjectCodeRunsOnlyDuringLaunch(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses an executable shell fixture")
+	}
+
+	dir := filepath.Join(t.TempDir(), "my-app")
+	callerDir := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "executed")
+	binDir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"mix.exs":  `{:phoenix, "~> 1.7.9"}`,
+		"mix.lock": `%{"phoenix": {:hex, :phoenix, "1.7.18"}}`,
+	})
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "mix"), []byte("#!/bin/sh\nprintf '%s\\n' \"$PWD\" >> \"$MARKER\"\n[ \"$PWD\" = \"$PROJECT_DIR\" ]\n"), 0o700))
+	t.Setenv("PATH", binDir)
+	t.Setenv("MARKER", marker)
+	t.Setenv("PROJECT_DIR", dir)
+	t.Chdir(callerDir)
+
+	env := newManifestEnv()
+	res, err := env.buildManifestIn(t, dir, "--no-create-app", "--no-deploy")
+	require.NoError(t, err)
+	require.NoFileExists(t, marker)
+
+	_, err = launchPlan(t, res)
+	require.NoError(t, err)
+	require.FileExists(t, marker)
+	contents, err := os.ReadFile(marker)
+	require.NoError(t, err)
+	workingDirs := strings.Fields(string(contents))
+	require.Len(t, workingDirs, 3)
+	for _, workingDir := range workingDirs {
+		require.Equal(t, dir, workingDir)
+	}
+}
+
+func TestPhoenixSetupFailureHappensBeforeAppCreation(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses an executable shell fixture")
+	}
+
+	dir := filepath.Join(t.TempDir(), "my-app")
+	binDir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"mix.exs":  `{:phoenix, "~> 1.7.9"}`,
+		"mix.lock": `%{"phoenix": {:hex, :phoenix, "1.7.18"}}`,
+	})
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "mix"), []byte("#!/bin/sh\necho compile-failed >&2\nexit 7\n"), 0o700))
+	t.Setenv("PATH", binDir)
+	t.Chdir(dir)
+
+	env := newManifestEnv()
+	res, err := env.buildManifestIn(t, dir, "--no-deploy")
+	require.NoError(t, err)
+
+	_, err = launchPlan(t, res)
+	require.ErrorContains(t, err, "failed running")
+	require.Empty(t, env.created)
+}
+
+func TestPhoenixManifestResumeRestoresPreLaunchCommands(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses an executable shell fixture")
+	}
+
+	dir := filepath.Join(t.TempDir(), "my-app")
+	callerDir := t.TempDir()
+	marker := filepath.Join(t.TempDir(), "commands")
+	binDir := t.TempDir()
+	writeFiles(t, dir, map[string]string{
+		"mix.exs":  `{:phoenix, "~> 1.7.9"}`,
+		"mix.lock": `%{"phoenix": {:hex, :phoenix, "1.7.18"}}`,
+	})
+	require.NoError(t, os.WriteFile(filepath.Join(binDir, "mix"), []byte("#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$MARKER\"\n"), 0o700))
+	t.Setenv("PATH", binDir)
+	t.Setenv("MARKER", marker)
+	t.Chdir(callerDir)
+
+	env := newManifestEnv()
+	res, err := env.buildManifestIn(t, dir, "--manifest", "--no-create-app", "--no-deploy")
+	require.NoError(t, err)
+	require.NoFileExists(t, marker)
+
+	var buf bytes.Buffer
+	require.NoError(t, json.NewEncoder(&buf).Encode(res.manifest))
+	var loaded LaunchManifest
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &loaded))
+
+	cache := &planBuildCache{
+		appConfig:        loaded.Config,
+		appNameValidated: true,
+		warnedNoCcHa:     true,
+	}
+	state, err := stateFromManifest(res.ctx, loaded, cache, &recoverableErrorBuilder{})
+	require.NoError(t, err)
+	require.NotNil(t, state.sourceInfo)
+	require.Equal(t, "Phoenix", state.sourceInfo.Family)
+	require.NoError(t, state.satisfyScannerBeforeLaunch(res.ctx))
+
+	commands, err := os.ReadFile(marker)
+	require.NoError(t, err)
+	require.Contains(t, string(commands), "phx.gen.release --docker")
+}
+
 func TestLaunchFlagsReachFlyToml(t *testing.T) {
 	env := newManifestEnv()
 	res, _, err := env.launchFrom(t, dockerfileApp,
@@ -124,6 +231,56 @@ func TestLaunchFlagsReachFlyToml(t *testing.T) {
 	dockerfile, err := os.ReadFile(filepath.Join(res.dir, "Dockerfile"))
 	require.NoError(t, err)
 	assert.Equal(t, dockerfileApp["Dockerfile"], string(dockerfile))
+}
+
+func TestLaunchRetiredRegionReplacements(t *testing.T) {
+	for _, tc := range []struct {
+		requested string
+		rejected  string
+		want      string
+	}{
+		{requested: "atl", rejected: "dfw", want: "iad"},
+		{requested: "den", rejected: "dfw", want: "iad"},
+		{requested: "mia", rejected: "dfw", want: "iad"},
+		{requested: "gdl", rejected: "dfw", want: "iad"},
+		{requested: "qro", rejected: "dfw", want: "iad"},
+		{requested: "bos", rejected: "ewr", want: "iad"},
+		{requested: "phx", rejected: "lax", want: "sjc"},
+		{requested: "yul", rejected: "yyz", want: "iad"},
+		{requested: "waw", rejected: "ams", want: "fra"},
+		{requested: "mad", rejected: "cdg", want: "fra"},
+		{requested: "bog", rejected: "gru", want: "sjc"},
+		{requested: "gig", rejected: "gru", want: "sjc"},
+		{requested: "scl", rejected: "gru", want: "sjc"},
+		{requested: "eze", rejected: "gru", want: "sjc"},
+		{requested: "cdg", want: "cdg"},
+	} {
+		t.Run(tc.requested, func(t *testing.T) {
+			env := newManifestEnv()
+			if tc.rejected != "" {
+				env.rejectedRegions = []string{tc.rejected}
+			}
+
+			res, _, err := env.launchFrom(t, dockerfileApp, "--yes", "--region", tc.requested)
+			require.NoError(t, err)
+			require.Len(t, env.placements, 1)
+			assert.Equal(t, tc.want, env.placements[0].Region)
+			require.Len(t, env.created, 1)
+			assert.Equal(t, "personal", env.created[0].Org)
+			assert.Equal(t, tc.want, loadFlyToml(t, res.dir).PrimaryRegion)
+		})
+	}
+
+	t.Run("direct region rejection", func(t *testing.T) {
+		env := newManifestEnv()
+		env.rejectedRegions = []string{"cdg"}
+		_, err := env.buildManifestFrom(t, "my-app", dockerfileApp, "--no-deploy", "--yes", "--region", "cdg")
+
+		require.ErrorContains(t, err, "region cdg specified on the command line: failed to get placements: invalid region")
+		require.Len(t, env.placements, 1)
+		assert.Equal(t, "cdg", env.placements[0].Region)
+		assert.Empty(t, env.created)
+	})
 }
 
 func TestLaunchNoCreateApp(t *testing.T) {
@@ -337,6 +494,104 @@ func TestDjangoLaunchArtifacts(t *testing.T) {
 			assert.Equal(t, tc.port, cfg.Env["PORT"])
 			assert.Contains(t, string(dockerfile), "EXPOSE "+tc.port)
 			assert.Contains(t, string(dockerfile), "0.0.0.0:"+tc.port)
+		})
+	}
+}
+
+func TestDjangoStaticRoot(t *testing.T) {
+	const base = "from pathlib import Path\nBASE_DIR = Path(__file__).resolve().parent.parent\nSTATIC_URL = 'static/'\n"
+	const legacy = "import os\nBASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))\n"
+	const root = "STATIC_ROOT = BASE_DIR / \"staticfiles\"\n"
+	for _, tc := range []struct {
+		name, settings, guestPath string
+		collect                   bool
+	}{
+		{"staticfiles", base + root, "/code/staticfiles", true},
+		{"static", base + "STATIC_ROOT = BASE_DIR / 'static' # assets", "/code/static", true},
+		{"joined", base + "STATIC_ROOT = os.path.join(BASE_DIR, 'static')", "/code/static", true},
+		{"legacy", legacy + "STATIC_ROOT = os.path.join(BASE_DIR, 'static')", "/code/static", true},
+		{"string", base + "STATIC_ROOT = str(BASE_DIR / 'staticfiles')", "/code/staticfiles", true},
+		{"nested", base + "STATIC_ROOT = BASE_DIR / 'public/assets/'", "/code/public/assets", true},
+		{"missing", base, "", false},
+		{"commented out", base + "# " + root, "", false},
+		{"example", base + "'''\n" + root + "'''", "", false},
+		{"dynamic", base + "STATIC_ROOT = os.getenv('ROOT')", "", true},
+		{"unknown base", "BASE_DIR = get_base()\n" + root, "", true},
+		{"override", base + root + "if DEBUG:\n    STATIC_ROOT = other", "", true},
+		{"expression", base + "STATIC_ROOT = BASE_DIR / 'static' / tenant", "", true},
+		{"absolute", base + "STATIC_ROOT = BASE_DIR / '/etc'", "", true},
+		{"parent", base + "STATIC_ROOT = BASE_DIR / '../private'", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{"requirements.txt": "Django\n", "demo/settings.py": tc.settings}
+			res, out, err := newManifestEnv().launchFrom(t, files, "--no-create-app", "--no-db", "--yes")
+			require.NoError(t, err)
+			cfg := loadFlyToml(t, res.dir)
+			assert.Equal(t, tc.collect && tc.guestPath == "", strings.Contains(out, "skipped [[statics]]"))
+			if tc.guestPath == "" {
+				assert.Empty(t, cfg.Statics)
+			} else {
+				assert.Equal(t, []appconfig.Static{{GuestPath: tc.guestPath, UrlPrefix: "/static/"}}, cfg.Statics)
+			}
+			dockerfile, err := os.ReadFile(filepath.Join(res.dir, "Dockerfile"))
+			require.NoError(t, err)
+			assert.Equal(t, tc.collect, strings.Contains(string(dockerfile), "RUN python manage.py collectstatic --noinput"))
+		})
+	}
+
+	for name, settings := range map[string][]string{
+		"project root":      {"settings.py"},
+		"multiple settings": {"demo/settings.py", "other/settings.py"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			files := map[string]string{"requirements.txt": "Django\n"}
+			for _, file := range settings {
+				files[file] = base + root
+			}
+			res, _, err := newManifestEnv().launchFrom(t, files, "--no-create-app", "--yes")
+			require.NoError(t, err)
+			assert.Empty(t, loadFlyToml(t, res.dir).Statics)
+		})
+	}
+
+	t.Run("existing statics", func(t *testing.T) {
+		files := map[string]string{"requirements.txt": "Django\n", "demo/settings.py": base + root}
+		const config = copyConfigBase + "\n[[statics]]\nguest_path = '/custom/public'\nurl_prefix = '/assets/'\n"
+		res, err := newManifestEnv().buildManifestWithFlyToml(t, files, config, "--copy-config", "--no-create-app", "--no-deploy")
+		require.NoError(t, err)
+		original := loadFlyToml(t, res.dir)
+		out, err := launchPlan(t, res)
+		require.NoError(t, err)
+		assert.NotContains(t, out, "skipped [[statics]]")
+		assert.Equal(t, original.Statics, loadFlyToml(t, res.dir).Statics)
+	})
+}
+
+func TestDjangoStaticRootWithPath(t *testing.T) {
+	const settings = "from pathlib import Path\nBASE_DIR = Path(__file__).resolve().parent.parent\nSTATIC_ROOT = BASE_DIR / 'staticfiles'\n"
+	for _, tc := range []struct{ file, guestPath string }{
+		{"demo/settings.py", "/code/staticfiles"},
+		{"demo/settings/production.py", "/code/demo/staticfiles"},
+	} {
+		t.Run(tc.file, func(t *testing.T) {
+			caller := t.TempDir()
+			writeFiles(t, caller, map[string]string{"other/settings.py": "STATIC_ROOT = get_root()\n"})
+			t.Chdir(caller)
+			dir := filepath.Join(t.TempDir(), "my-app")
+			writeFiles(t, dir, map[string]string{
+				"requirements.txt":                          "Django\n",
+				".venv/lib/site-packages/other/settings.py": settings,
+				tc.file: settings,
+			})
+
+			res, err := newManifestEnv().buildManifestIn(t, dir, "--no-create-app", "--no-deploy", "--yes")
+			require.NoError(t, err)
+			_, err = launchPlan(t, res)
+			require.NoError(t, err)
+			assert.Equal(t, []appconfig.Static{{GuestPath: tc.guestPath, UrlPrefix: "/static/"}}, loadFlyToml(t, dir).Statics)
+			dockerfile, err := os.ReadFile(filepath.Join(dir, "Dockerfile"))
+			require.NoError(t, err)
+			assert.Contains(t, string(dockerfile), "RUN python manage.py collectstatic --noinput")
 		})
 	}
 }

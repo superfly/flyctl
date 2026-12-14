@@ -8,6 +8,7 @@ import (
 
 	"github.com/samber/lo"
 	fly "github.com/superfly/fly-go"
+	"github.com/superfly/flyctl/helpers"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/command/launch/plan"
 	"github.com/superfly/flyctl/internal/config"
@@ -151,19 +152,21 @@ func (state *launchState) Region(ctx context.Context) (fly.Region, error) {
 // PlanSummary returns a human-readable summary of the launch plan.
 // Used to confirm the plan before executing it.
 func (state *launchState) PlanSummary(ctx context.Context) (string, error) {
-	// It feels wrong to modify the appConfig here, but in well-formed states these should be identical anyway.
 	state.appConfig.Compute = state.Plan.Compute
 
-	// Expensive but should accurately simulate the whole machine building path, meaning we end up with the same
-	// guest description that will be deployed down the road :)
-	fakeMachine, err := state.appConfig.ToMachineConfig(state.appConfig.DefaultProcessName(), nil)
+	// Preview the same overrides Launch will write without changing the
+	// original plan before the user has a chance to edit it.
+	cfg := *state.appConfig
+	cfg.Compute = helpers.Clone(cfg.Compute)
+	applyPlanCompute(&cfg, state.Plan)
+	fakeMachine, err := cfg.PreviewMachineConfig(ctx, cfg.DefaultProcessName())
 	if err != nil {
 		return "", fmt.Errorf("failed to resolve machine guest config: %w", err)
 	}
 	guestStr := fakeMachine.Guest.String()
 
-	if len(state.appConfig.Compute) > 1 {
-		guestStr += fmt.Sprintf(", %d more", len(state.appConfig.Compute)-1)
+	if len(cfg.Compute) > 1 {
+		guestStr += fmt.Sprintf(", %d more", len(cfg.Compute)-1)
 	}
 
 	org, err := state.orgCompact(ctx)

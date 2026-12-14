@@ -7,6 +7,7 @@ import (
 var CertsCommands = []FlyCommand{
 	{
 		ToolName:        "fly-certs-add",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Add an SSL/TLS certificate for a Fly.io app.",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -40,6 +41,7 @@ var CertsCommands = []FlyCommand{
 	},
 	{
 		ToolName:        "fly-certs-check",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Check the status of an SSL/TLS certificate for a Fly.io app.",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -73,6 +75,7 @@ var CertsCommands = []FlyCommand{
 	},
 	{
 		ToolName:        "fly-certs-list",
+		Access:          ToolAccessReadOnly,
 		ToolDescription: "List all SSL/TLS certificates for a Fly.io app.",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -95,6 +98,7 @@ var CertsCommands = []FlyCommand{
 	},
 	{
 		ToolName:        "fly-certs-remove",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Remove an SSL/TLS certificate for a Fly.io app.",
 		ToolArgs: map[string]FlyArg{
 			"app": {
@@ -128,6 +132,7 @@ var CertsCommands = []FlyCommand{
 	},
 	{
 		ToolName:        "fly-certs-show",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Show details for an SSL/TLS certificate for a Fly.io app.",
 		ToolArgs: map[string]FlyArg{
 			"app": {

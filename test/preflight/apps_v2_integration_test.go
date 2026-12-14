@@ -37,7 +37,7 @@ func TestAppsV2Example(t *testing.T) {
 	appUrl := fmt.Sprintf("https://%s.fly.dev", appName)
 
 	result := f.Fly(
-		"launch --org %s --name %s --region %s --image nginx --internal-port 80 --now --auto-confirm --ha=false",
+		"launch --vm-size shared-cpu-1x --org %s --name %s --region %s --image nginx --internal-port 80 --now --auto-confirm --ha=false",
 		f.OrgSlug(), appName, f.PrimaryRegion(),
 	)
 	require.Contains(f, result.StdOutString(), "Using image nginx")
@@ -79,7 +79,7 @@ func TestAppsV2ConfigChanges(t *testing.T) {
 	configFilePath := filepath.Join(f.WorkDir(), appconfig.DefaultConfigFileName)
 
 	f.Fly(
-		"launch --org %s --name %s --region %s --image nginx --internal-port 8080 --ha=false --now --env FOO=BAR",
+		"launch --vm-size shared-cpu-1x --org %s --name %s --region %s --image nginx --internal-port 8080 --ha=false --now --env FOO=BAR",
 		f.OrgSlug(), appName, f.PrimaryRegion(),
 	)
 
@@ -111,31 +111,6 @@ func TestAppsV2ConfigSave_ProcessGroups(t *testing.T) {
 	appName := f.CreateRandomAppMachines()
 	configFilePath := filepath.Join(f.WorkDir(), appconfig.DefaultConfigFileName)
 
-	f.Fly("m run -a %s -r %s --env ENV=preflight --  nginx nginx -g 'daemon off;'", appName, f.PrimaryRegion())
-	f.Fly("m run -a %s -r %s --env ENV=preflight --  nginx nginx -g 'daemon off;'", appName, f.PrimaryRegion())
-	f.Fly("m run -a %s -r %s --env ENV=preflight --  nginx tail -F /dev/null", appName, f.PrimaryRegion())
-	f.Fly("m list -a %s", appName)
-	result := f.Fly("config save -a %s", appName)
-	configFileBytes, err := os.ReadFile(configFilePath)
-	if err != nil {
-		f.Fatalf("error trying to read %s after running fly config save: %v", configFilePath, err)
-	}
-	configFileContent := string(configFileBytes)
-	require.Contains(f, configFileContent, "[env]")
-	require.Contains(f, configFileContent, `ENV = 'preflight'`)
-	require.Contains(f, configFileContent, `[processes]`)
-	require.Contains(f, configFileContent, `app = "nginx -g 'daemon off;'"`)
-	require.Contains(f, result.StdErr().String(), "Found these additional commands on some machines")
-	require.Contains(f, result.StdErr().String(), "tail -F /dev/null")
-}
-
-func TestAppsV2ConfigSave_OneMachineNoAppConfig(t *testing.T) {
-	runIsolatedAppsTestInParallel(t)
-
-	f := testlib.NewTestEnvFromEnv(t)
-	appName := f.CreateRandomAppMachines()
-	configFilePath := filepath.Join(f.WorkDir(), appconfig.DefaultConfigFileName)
-
 	f.Fly("m run -a %s -r %s --env ENV=preflight --  nginx tail -F /dev/null", appName, f.PrimaryRegion())
 	if _, err := os.Stat(configFilePath); !errors.Is(err, os.ErrNotExist) {
 		f.Fatalf("config file exists at %s :-(", configFilePath)
@@ -150,6 +125,25 @@ func TestAppsV2ConfigSave_OneMachineNoAppConfig(t *testing.T) {
 	require.Contains(f, configFileContent, `ENV = 'preflight'`)
 	require.Contains(f, configFileContent, `[processes]`)
 	require.Contains(f, configFileContent, `app = 'tail -F /dev/null'`)
+
+	// Repeat config reconstruction without a local file after the app gains a
+	// majority command. Keep the original Machine as the minority command.
+	require.NoError(t, os.Remove(configFilePath))
+	f.Fly("m run -a %s -r %s --env ENV=preflight --  nginx nginx -g 'daemon off;'", appName, f.PrimaryRegion())
+	f.Fly("m run -a %s -r %s --env ENV=preflight --  nginx nginx -g 'daemon off;'", appName, f.PrimaryRegion())
+	f.Fly("m list -a %s", appName)
+	result := f.Fly("config save -a %s", appName)
+	configFileBytes, err = os.ReadFile(configFilePath)
+	if err != nil {
+		f.Fatalf("error trying to read %s after running fly config save: %v", configFilePath, err)
+	}
+	configFileContent = string(configFileBytes)
+	require.Contains(f, configFileContent, "[env]")
+	require.Contains(f, configFileContent, `ENV = 'preflight'`)
+	require.Contains(f, configFileContent, `[processes]`)
+	require.Contains(f, configFileContent, `app = "nginx -g 'daemon off;'"`)
+	require.Contains(f, result.StdErr().String(), "Found these additional commands on some machines")
+	require.Contains(f, result.StdErr().String(), "tail -F /dev/null")
 }
 
 func TestAppsV2Config_ProcessGroups(t *testing.T) {
@@ -353,7 +347,7 @@ web = "nginx -g 'daemon off;'"
 func TestNoPublicIPDeployMachines(t *testing.T) {
 	f := testlib.NewTestEnvFromEnv(t)
 	appName := f.CreateRandomAppName()
-	f.Fly("launch --org %s --name %s --region %s --now --internal-port 80 --ha=false --image nginx --auto-confirm --no-public-ips", f.OrgSlug(), appName, f.PrimaryRegion())
+	f.Fly("launch --vm-size shared-cpu-1x --org %s --name %s --region %s --now --internal-port 80 --ha=false --image nginx --auto-confirm --no-public-ips", f.OrgSlug(), appName, f.PrimaryRegion())
 	result := f.Fly("ips list --json")
 	// There should be no ips allocated
 	require.Equal(f, "[]\n", result.StdOutString())
@@ -368,7 +362,8 @@ func TestLaunchCpusMem(t *testing.T) {
 	const maxLaunchAttempts = 3
 	var launchResult *testlib.FlyctlResult
 	for attempt := 1; attempt <= maxLaunchAttempts; attempt++ {
-		launchResult = f.FlyAllowExitFailure("launch --org %s --name %s --region %s --now --internal-port 80 --image nginx --auto-confirm --vm-cpus 4 --vm-memory 8192 --vm-cpu-kind performance", f.OrgSlug(), appName, f.PrimaryRegion())
+		// Use more than the performance-2x preset so ignoring --vm-memory fails.
+		launchResult = f.FlyAllowExitFailure("launch --org %s --name %s --region %s --now --internal-port 80 --image nginx --auto-confirm --ha=false --vm-cpus 2 --vm-memory 5120 --vm-cpu-kind performance", f.OrgSlug(), appName, f.PrimaryRegion())
 		if launchResult.ExitCode() == 0 {
 			break
 		}
@@ -384,12 +379,9 @@ func TestLaunchCpusMem(t *testing.T) {
 	}
 	launchResult.AssertSuccessfulExit()
 
-	machines := f.MachinesList(appName)
-	require.GreaterOrEqual(f, len(machines), 1)
-
-	firstMachineGuest := machines[0].Config.Guest
-	require.Equal(f, 4, firstMachineGuest.CPUs)
-	require.Equal(f, 8192, firstMachineGuest.MemoryMB)
+	firstMachineGuest := f.WaitForMachineCount(appName, 1)[0].Config.Guest
+	require.Equal(f, 2, firstMachineGuest.CPUs)
+	require.Equal(f, 5120, firstMachineGuest.MemoryMB)
 	require.Equal(f, "performance", firstMachineGuest.CPUKind)
 }
 
@@ -399,7 +391,7 @@ func TestLaunchDetach(t *testing.T) {
 	f := testlib.NewTestEnvFromEnv(t)
 	appName := f.CreateRandomAppName()
 
-	res := f.Fly("launch --org %s --name %s --region %s --now --internal-port 80 --image nginx --auto-confirm --detach", f.OrgSlug(), appName, f.PrimaryRegion())
+	res := f.Fly("launch --vm-size shared-cpu-1x --org %s --name %s --region %s --now --internal-port 80 --image nginx --auto-confirm --ha=false --detach", f.OrgSlug(), appName, f.PrimaryRegion())
 	require.NotContains(f, res.StdOutString(), "success")
 
 	f.Fly("apps destroy --yes %s", appName)
@@ -413,7 +405,7 @@ func TestDeployDetach(t *testing.T) {
 
 	// With auto-stop on, the proxy stops these idle machines and deploy
 	// leaves them stopped, so they would never reach "started".
-	f.Fly("launch --org %s --name %s --region %s --now --internal-port 80 --image nginx --auto-confirm --auto-stop off", f.OrgSlug(), appName, f.PrimaryRegion())
+	f.Fly("launch --vm-size shared-cpu-1x --org %s --name %s --region %s --now --internal-port 80 --image nginx --auto-confirm --auto-stop off", f.OrgSlug(), appName, f.PrimaryRegion())
 	const count = 6
 	f.Fly("scale count %d --yes", count)
 
@@ -457,7 +449,7 @@ func TestErrOutput(t *testing.T) {
 
 	appName := f.CreateRandomAppName()
 
-	f.Fly("launch --org %s --name %s --region %s --now --internal-port 80 --image nginx --auto-confirm --ha=false", f.OrgSlug(), appName, f.PrimaryRegion())
+	f.Fly("launch --vm-size shared-cpu-1x --org %s --name %s --region %s --now --internal-port 80 --image nginx --auto-confirm --ha=false", f.OrgSlug(), appName, f.PrimaryRegion())
 	machList := f.WaitForMachineCount(appName, 1)
 	firstMachine := machList[0]
 
@@ -492,7 +484,7 @@ ENV BUILT_BY_DOCKERFILE=true
 		f.Fatalf("failed to write dockerfile at %s error: %v", dockerfilePath, err)
 	}
 
-	f.Fly("launch --org %s --name %s --region %s --no-deploy --internal-port 80 --ha=false --auto-confirm", f.OrgSlug(), appName, f.PrimaryRegion())
+	f.Fly("launch --vm-size shared-cpu-1x --org %s --name %s --region %s --no-deploy --internal-port 80 --ha=false --auto-confirm", f.OrgSlug(), appName, f.PrimaryRegion())
 	f.Fly("deploy --buildkit --remote-only --ha=false --label Z=ZZZ -a %s", appName)
 	res := f.Fly("image show -a %s --json", appName)
 

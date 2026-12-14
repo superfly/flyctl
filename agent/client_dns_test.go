@@ -107,6 +107,7 @@ func TestWaitForDNSReturnsDeadlineWhenResolveStallsAfterMissingHost(t *testing.T
 
 	ctx, cancel := waitForDNSTestContext(t, 5*time.Second)
 	defer cancel()
+	secondRequestRead := make(chan struct{})
 	go func() {
 		conn, err := listener.Accept()
 		if err != nil {
@@ -122,14 +123,21 @@ func TestWaitForDNSReturnsDeadlineWhenResolveStallsAfterMissingHost(t *testing.T
 			return
 		}
 		defer conn.Close()
-		_, _ = proto.Read(conn)
+		if _, err = proto.Read(conn); err == nil {
+			close(secondRequestRead)
+		}
 		<-t.Context().Done()
 	}()
 
 	client := newClient("tcp", listener.Addr().String())
 	client.agentRefusedTokens = true
 
-	err = client.waitForDNS(ctx, &dialer{}, "acme", "missing.internal", "", 100*time.Millisecond, 10*time.Millisecond)
+	err = client.waitForDNS(ctx, &dialer{}, "acme", "missing.internal", "", time.Second, 10*time.Millisecond)
+	select {
+	case <-secondRequestRead:
+	default:
+		require.Fail(t, "second DNS request was not read before the wait deadline")
+	}
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.NotErrorIs(t, err, ErrNoSuchHost)
 }

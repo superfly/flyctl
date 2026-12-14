@@ -5,6 +5,7 @@ import "fmt"
 var OrgCommands = []FlyCommand{
 	{
 		ToolName:        "fly-orgs-create",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Create a new organization. Other users can be invited to join the organization later.",
 		ToolArgs: map[string]FlyArg{
 			"name": {
@@ -31,6 +32,7 @@ var OrgCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-orgs-delete",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Delete an organization. All apps and machines in the organization will be deleted.",
 		ToolArgs: map[string]FlyArg{
 			"slug": {
@@ -57,6 +59,7 @@ var OrgCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-orgs-invite",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Invite a user, by email, to join organization. The invitation will be sent, and the user will be pending until they respond.",
 		ToolArgs: map[string]FlyArg{
 			"slug": {
@@ -94,6 +97,7 @@ var OrgCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-orgs-list",
+		Access:          ToolAccessReadOnly,
 		ToolDescription: "List all organizations the user is a member of.  Keys are names of the organizations, values are slugs.",
 		ToolArgs:        map[string]FlyArg{},
 
@@ -106,6 +110,7 @@ var OrgCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-orgs-remove",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Remove a user from an organization. The user will no longer have access to the organization.",
 		ToolArgs: map[string]FlyArg{
 			"slug": {
@@ -141,6 +146,7 @@ var OrgCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-orgs-show",
+		Access:          ToolAccessReadOnly,
 		ToolDescription: "Shows information about an organization. Includes name, slug and type. Summarizes user permissions, DNS zones and associated member. Details full list of members and roles.",
 		ToolArgs: map[string]FlyArg{
 			"slug": {

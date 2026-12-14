@@ -13,7 +13,9 @@ import (
 	"github.com/oklog/ulid/v2"
 	"github.com/pkg/errors"
 	"github.com/spf13/viper"
+	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/flyctl"
+	"github.com/superfly/flyctl/gql"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/state"
@@ -76,7 +78,20 @@ func StateForOrg(ctx context.Context, apiClient flyutil.Client, orgID, orgSlug s
 	return stateb, nil
 }
 
+// Create registers a new peer. Its handshakes need a preshared key as well
+// as its private key: the API generates one and returns it this once, in the
+// state's PresharedKey. The agent's own peers are created this way too.
 func Create(apiClient flyutil.Client, orgID, orgSlug, regionCode, name, network string, namePrefix string) (*wg.WireGuardState, error) {
+	return create(apiClient, orgID, orgSlug, regionCode, name, network, namePrefix, true)
+}
+
+// CreateWithoutPresharedKey is Create for a peer with no preshared key, as
+// every peer was before. It's for `fly wireguard create --preshared-key=false`.
+func CreateWithoutPresharedKey(apiClient flyutil.Client, orgID, orgSlug, regionCode, name, network string, namePrefix string) (*wg.WireGuardState, error) {
+	return create(apiClient, orgID, orgSlug, regionCode, name, network, namePrefix, false)
+}
+
+func create(apiClient flyutil.Client, orgID, orgSlug, regionCode, name, network string, namePrefix string, presharedKey bool) (*wg.WireGuardState, error) {
 	ctx := context.TODO()
 	var (
 		err error
@@ -111,6 +126,34 @@ func Create(apiClient flyutil.Client, orgID, orgSlug, regionCode, name, network 
 	fmt.Printf("Creating WireGuard peer \"%s\" in region \"%s\" for organization %s\n", name, regionCode, orgSlug)
 
 	pubkey, privatekey := C25519pair()
+
+	if presharedKey {
+		resp, err := gql.AddWireGuardPeerWithPresharedKey(ctx, apiClient.GenqClient(), orgID, regionCode, name, pubkey, network)
+		if err != nil {
+			return nil, err
+		}
+
+		peer := resp.AddWireGuardPeer
+		if peer.PresharedKey == "" {
+			// The gateway would have none either, so the peer would
+			// work, but not as the one that was asked for.
+			return nil, fmt.Errorf("peer %q was created, but the API returned no preshared key for it; remove it with 'fly wireguard remove %s %s'", name, orgSlug, name)
+		}
+
+		return &wg.WireGuardState{
+			Name:         name,
+			Region:       regionCode,
+			Org:          orgSlug,
+			LocalPublic:  pubkey,
+			LocalPrivate: privatekey,
+			Peer: fly.CreatedWireGuardPeer{
+				Peerip:     peer.Peerip,
+				Endpointip: peer.Endpointip,
+				Pubkey:     peer.Pubkey,
+			},
+			PresharedKey: peer.PresharedKey,
+		}, nil
+	}
 
 	data, err := apiClient.CreateWireGuardPeer(ctx, orgID, regionCode, name, pubkey, network)
 	if err != nil {

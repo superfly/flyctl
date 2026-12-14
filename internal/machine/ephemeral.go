@@ -131,9 +131,8 @@ func makeCleanupFunc(ctx context.Context, appName string, machine *fly.Machine) 
 	return func() {
 		const stopTimeout = 15 * time.Second
 
-		// FIXME: is there a reason we *need* to use context.Background here, instead of the normal context
-		// As far as I can tell, this is the only place in the codebase that does this
-		stopCtx, cancel := context.WithTimeoutCause(ctx, stopTimeout, fmt.Errorf("stopping ephemeral machine: %w", context.DeadlineExceeded))
+		// A canceled console or import still needs to stop the Machine it created.
+		stopCtx, cancel := context.WithTimeoutCause(context.WithoutCancel(ctx), stopTimeout, fmt.Errorf("stopping ephemeral machine: %w", context.DeadlineExceeded))
 		stopCtx, cancel = ctrlc.HookCancelableContext(stopCtx, cancel)
 		defer cancel()
 
@@ -142,9 +141,8 @@ func makeCleanupFunc(ctx context.Context, appName string, machine *fly.Machine) 
 			Timeout: fly.Duration{Duration: stopTimeout},
 		}
 		if err := flapsClient.Stop(stopCtx, appName, stopInput, ""); err != nil {
-			terminal.Warnf("Failed to stop ephemeral machine: %v", err)
-			terminal.Warn("You may need to destroy it manually (`fly machine destroy`).")
-
+			fmt.Fprintf(io.ErrOut, "Failed to stop ephemeral machine %s: %v\n", machine.ID, err)
+			fmt.Fprintln(io.ErrOut, "You may need to destroy it manually (`fly machine destroy`).")
 			return
 		}
 

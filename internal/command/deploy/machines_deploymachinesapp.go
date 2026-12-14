@@ -187,6 +187,12 @@ func withVolumePlacementCapacitySuggestion(err error) error {
 	return err
 }
 
+// isHostDeploysDisabled reports whether flyd refused the update because
+// deploys to the Machine's host are disabled.
+func isHostDeploysDisabled(err error) bool {
+	return strings.Contains(err.Error(), "deploys to this host are temporarily disabled")
+}
+
 func (md *machineDeployment) updateMachine(ctx context.Context, e *machineUpdateEntry, sl statuslogger.StatusLine) error {
 	ctx, span := tracing.GetTracer().Start(ctx, "update_machine", trace.WithAttributes(
 		attribute.String("id", e.launchInput.ID),
@@ -220,10 +226,15 @@ func (md *machineDeployment) updateMachine(ctx context.Context, e *machineUpdate
 					"Retry when the host has capacity, or migrate the workload and its data to another host."
 				return &unrecoverableError{err: flyerr.WithSuggestion(err, suggestion)}
 			}
+			if isHostDeploysDisabled(err) {
+				// Deploys stay disabled for hours, so retrying the deploy
+				// can't help; flyd's message explains how to move the Machine.
+				return &unrecoverableError{err: err}
+			}
 
 			return err
 		case strings.Contains(err.Error(), "could not reserve resource for machine"),
-			strings.Contains(err.Error(), "deploys to this host are temporarily disabled"):
+			isHostDeploysDisabled(err):
 			err := replaceMachine()
 			if err != nil {
 				tracing.RecordErrorEvent(ctx, span, err)
@@ -704,7 +715,7 @@ func (md *machineDeployment) updateExistingMachines(ctx context.Context, updateE
 		return nil
 	}
 
-	if err := md.machineSet.AcquireLeases(ctx, md.leaseTimeout); err != nil {
+	if err := md.acquireExistingMachineLeases(ctx); err != nil {
 		tracing.RecordError(ctx, span, err, "failed to acquire lease")
 
 		return err
@@ -781,7 +792,7 @@ func (md *machineDeployment) updateExistingMachinesWRecovery(ctx context.Context
 
 	switch md.strategy {
 	case "bluegreen":
-		if err := md.machineSet.AcquireLeases(ctx, md.leaseTimeout); err != nil {
+		if err := md.acquireExistingMachineLeases(ctx); err != nil {
 			tracing.RecordError(ctx, span, err, "failed to acquire lease")
 
 			return err
@@ -798,27 +809,14 @@ func (md *machineDeployment) updateExistingMachinesWRecovery(ctx context.Context
 			skipSmokeChecks:  true,
 		})
 	case "canary":
-		// Prefer a started machine as the canary, otherwise take the first machine.
-		canaryIdx := 0
-		for i, m := range oldAppState.Machines {
-			if m.State == "started" {
-				canaryIdx = i
-
-				break
-			}
+		canaryOld, canaryMach := selectCanary(oldAppState.Machines, newAppState.Machines)
+		if canaryOld == nil {
+			return fmt.Errorf("could not find all planned Machines for canary deployment of %s", md.app.Name)
 		}
-		canaryOld := oldAppState.Machines[canaryIdx]
-
 		canaryAppState := *oldAppState
 		canaryAppState.Machines = []*fly.Machine{canaryOld}
 
 		newCanaryAppState := newAppState
-		canaryMach, exists := lo.Find(newAppState.Machines, func(m *fly.Machine) bool {
-			return m.ID == canaryOld.ID
-		})
-		if !exists {
-			return fmt.Errorf("failed to find machine %s under app %s", canaryOld.ID, md.app.Name)
-		}
 		newCanaryAppState.Machines = []*fly.Machine{canaryMach}
 
 		if err := md.updateMachinesWRecovery(ctx, &canaryAppState, &canaryAppState, &newCanaryAppState, nil, updateMachineSettings{
@@ -852,13 +850,47 @@ func (md *machineDeployment) updateExistingMachinesWRecovery(ctx context.Context
 	}
 }
 
+// The live app list can include Machines excluded from this deploy. Prefer
+// the first started target in live order, falling back to the first target.
+func selectCanary(live, planned []*fly.Machine) (current, desired *fly.Machine) {
+	remaining := lo.KeyBy(planned, func(m *fly.Machine) string { return m.ID })
+	if len(remaining) != len(planned) {
+		return nil, nil
+	}
+	for _, m := range live {
+		target, ok := remaining[m.ID]
+		if !ok || !m.IsActive() || m.State == fly.MachineStateArchived {
+			continue
+		}
+		delete(remaining, m.ID)
+		if current == nil || (current.State != fly.MachineStateStarted && m.State == fly.MachineStateStarted) {
+			current, desired = m, target
+		}
+	}
+	// Recovery treats a missing target as a request to create a Machine.
+	if len(remaining) != 0 {
+		return nil, nil
+	}
+
+	return current, desired
+}
+
+func (md *machineDeployment) acquireExistingMachineLeases(ctx context.Context) error {
+	err := md.machineSet.AcquireLeases(ctx, md.leaseTimeout)
+	if md.strategy == "bluegreen" && isMissingLeaseTarget(err) {
+		return flyerr.WithSuggestion(err, "A Machine in the bluegreen deployment plan could not be found. Run fly deploy again to build a fresh plan.")
+	}
+
+	return err
+}
+
 func (md *machineDeployment) updateUsingBlueGreenStrategy(ctx context.Context, updateEntries []*machineUpdateEntry) error {
 	bg := BlueGreenStrategy(md, updateEntries)
 	if err := bg.Deploy(ctx); err != nil {
 		if rollbackErr := bg.Rollback(ctx, err); rollbackErr != nil {
-			fmt.Fprintf(md.io.ErrOut, "Error in rollback: %s\n", rollbackErr)
+			fmt.Fprintf(md.io.ErrOut, "Rollback incomplete: %s\n", rollbackErr)
 
-			return rollbackErr
+			return err
 		}
 
 		return suggestChangeWaitTimeout(err, "wait-timeout")
@@ -1156,11 +1188,22 @@ func (md *machineDeployment) updateMachineByReplace(ctx context.Context, e *mach
 	defer span.End()
 
 	lm := e.leasableMachine
-	// If machine requires replacement, destroy old machine and launch a new one
-	// This can be the case for machines that changes its volumes.
+	if len(lm.Machine().GetConfig().Mounts) == 0 && len(e.launchInput.Config.Mounts) == 0 && e.launchInput.Config.Spot == nil {
+		replacement, err := md.replaceMachineCreateFirst(ctx, lm.Machine().ID, lm, *e.launchInput)
+		if err != nil {
+			return err
+		}
+		e.leasableMachine = machine.NewLeasableMachine(md.flapsClient, md.io, md.app.Name, replacement, false)
+
+		return nil
+	}
+
+	// Volumes can require detachment first, and spot Machines cannot be created stopped.
 	if err := lm.Destroy(ctx, true); err != nil {
 		return err
 	}
+
+	md.updateProgress.Store(lm.Machine().ID, targetRemoved)
 
 	// Acquire a lease on the new machine to ensure external factors can't stop or update it
 	// while we wait for its state and/or health checks

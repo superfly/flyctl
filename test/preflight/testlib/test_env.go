@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,6 +20,8 @@ import (
 	"github.com/oklog/ulid/v2"
 	"github.com/pelletier/go-toml/v2"
 	fly "github.com/superfly/fly-go"
+	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -62,8 +65,7 @@ func (h *cmdHistory) snapshot() []*FlyctlResult {
 }
 
 // Preflight flyctl commands are not supposed to take more than five minutes.
-// If they do take more time, we cancel them, to give the remaining tests more
-// time against the 15m Go package test timeout.
+// The Go test runner enforces a separate timeout for the whole package.
 const defaultFlyctlCommandTimeout = 5 * time.Minute
 
 func (f *FlyctlTestEnv) OrgSlug() string {
@@ -258,6 +260,7 @@ func (f *FlyctlTestEnv) FlyBestEffort(timeout time.Duration, flyctlCmd string, v
 }
 
 type FlyCmdConfig struct {
+	stderrObserver         io.Writer
 	NoAssertSuccessfulExit bool
 	// NoAssertDeadline reports a command that exceeds its context deadline
 	// with exit code -1 instead of failing the test.
@@ -294,6 +297,9 @@ func (f *FlyctlTestEnv) FlyContextAndConfig(ctx context.Context, cfg FlyCmdConfi
 	cmd.Stdin = testIostreams.In
 	cmd.Stdout = testIostreams.Out
 	cmd.Stderr = testIostreams.ErrOut
+	if cfg.stderrObserver != nil {
+		cmd.Stderr = io.MultiWriter(cmd.Stderr, cfg.stderrObserver)
+	}
 	start := time.Now()
 	err = cmd.Start()
 	if err == nil {
@@ -302,18 +308,26 @@ func (f *FlyctlTestEnv) FlyContextAndConfig(ctx context.Context, cfg FlyCmdConfi
 		f.Fatalf("failed to start command: %s [error]: %s", res.cmdStr, err)
 	}
 	res.duration = time.Since(start)
-	if err != nil && ctx.Err() != nil {
+	// The process can exit before its last stderr reaches the observer.
+	// Preserve a concrete failure even if the observer cancels the context.
+	var exitErr *exec.ExitError
+	exited := errors.As(err, &exitErr) && exitErr.Exited()
+	if err != nil && ctx.Err() != nil && (cfg.stderrObserver == nil || !exited) {
 		if !cfg.NoAssertDeadline {
 			f.Fatalf("command exceeded its deadline: %s [context error]: %v [stdout]: %s [stderr]: %s", res.cmdStr, ctx.Err(), res.stdOut.String(), res.stdErr.String())
 		}
 		// Record the timeout in stderr so it travels with the result. This may run
 		// in a retry goroutine after the test has finished, where failing the test
 		// would panic.
-		fmt.Fprintf(res.stdErr, "\ncommand exceeded its deadline: %v", ctx.Err())
+		if errors.Is(ctx.Err(), context.Canceled) {
+			fmt.Fprintf(res.stdErr, "\ncommand canceled: %v", context.Cause(ctx))
+		} else {
+			fmt.Fprintf(res.stdErr, "\ncommand exceeded its deadline: %v", ctx.Err())
+		}
 		res.exitCode = -1
 	} else if err == nil {
 		res.exitCode = 0
-	} else if exitErr, ok := err.(*exec.ExitError); ok {
+	} else if exitErr != nil {
 		res.exitCode = exitErr.ExitCode()
 	} else {
 		f.Fatalf("unexpected error waiting on command: %s [error]: %v", res.cmdStr, err)
@@ -376,17 +390,86 @@ func (f *FlyctlTestEnv) verifyTestOrgExists() {
 	}
 }
 
-func (f *FlyctlTestEnv) CreateRandomAppName() string {
+func (f *FlyctlTestEnv) randomAppName() string {
 	prefix := os.Getenv("FLY_PREFLIGHT_TEST_APP_PREFIX")
 	if prefix == "" {
 		prefix = "preflight"
 	}
 
-	appName := randomName(f, prefix)
+	return randomName(f, prefix)
+}
+
+func (f *FlyctlTestEnv) CreateRandomAppName() string {
+	appName := f.randomAppName()
 	f.Cleanup(func() {
-		f.FlyAllowExitFailure("apps destroy --yes %s", appName)
+		// Allow the two-minute delete plus setup. Leave time for a
+		// read if the CLI fails without confirming deletion.
+		budget := f.commandBudget(defaultFlyctlCommandTimeout, 2*time.Second)
+		probe := min(10*time.Second, budget/5)
+		if err := f.destroyApp(appName, min(150*time.Second, budget-probe)); err != nil {
+			if err := f.checkAppAbsent(appName, err); err != nil {
+				f.t.Error(err)
+			}
+		}
 	})
 	return appName
+}
+
+func (f *FlyctlTestEnv) commandBudget(limit, reserve time.Duration) time.Duration {
+	if t, ok := f.t.(*testing.T); ok {
+		if deadline, ok := t.Deadline(); ok {
+			return min(limit, time.Until(deadline)-reserve)
+		}
+	}
+
+	return limit
+}
+
+// CleanupApp registers strict cleanup of a known created app.
+func (f *FlyctlTestEnv) CleanupApp(app string) {
+	f.Cleanup(func() {
+		if err := f.destroyApp(app, defaultFlyctlCommandTimeout); err != nil {
+			f.t.Error(err)
+		}
+	})
+}
+
+func (f *FlyctlTestEnv) destroyApp(app string, limit time.Duration) error {
+	res := f.FlyBestEffort(f.commandBudget(limit, 2*time.Second), "apps destroy --yes %s", app)
+	f.Logf("cleanup of %s exited %d after %s", app, res.ExitCode(), res.duration.Round(time.Millisecond))
+	if res.ExitCode() == 0 {
+		return nil
+	}
+
+	return fmt.Errorf("cleanup of %s exited %d after %s: %s", app, res.ExitCode(), res.duration.Round(time.Millisecond), res.StdErrString())
+}
+
+// A random name may never have been created, or a delete may have succeeded
+// without a response. Check the exact name once, never replay the delete.
+// Keep known Postgres creates strict: the app may still be propagating.
+func (f *FlyctlTestEnv) checkAppAbsent(app string, cleanupErr error) error {
+	probe := f.commandBudget(10*time.Second, 2*time.Second)
+	// The CLI runs with an isolated environment. Never send its token to
+	// an endpoint inherited only by the parent test process.
+	if probe <= 0 || f.env["FLY_ACCESS_TOKEN"] == "" || os.Getenv("FLY_FLAPS_BASE_URL") != f.env["FLY_FLAPS_BASE_URL"] {
+		return cleanupErr
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), probe)
+	defer cancel()
+	client, err := flaps.NewWithOptions(ctx, flaps.NewClientOpts{Tokens: tokens.Parse(f.env["FLY_ACCESS_TOKEN"])})
+	if err != nil {
+		return fmt.Errorf("%w; checking app: %v", cleanupErr, err)
+	}
+	available, err := client.AppNameAvailable(ctx, app)
+	if err != nil {
+		return fmt.Errorf("%w; checking app: %v", cleanupErr, err)
+	}
+	if !available {
+		return fmt.Errorf("%w; app name is still taken", cleanupErr)
+	}
+	f.Logf("confirmed %s is absent after failed cleanup command", app)
+
+	return nil
 }
 
 // CreateRandomSpriteName returns a name for a sprite in the test org, and

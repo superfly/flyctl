@@ -4,12 +4,13 @@ import (
 	"encoding/base64"
 	"fmt"
 	"maps"
-	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 
 	fly "github.com/superfly/fly-go"
+	"github.com/superfly/flyctl/internal/projectfile"
+	"github.com/superfly/flyctl/terminal"
 	"gopkg.in/yaml.v3"
 )
 
@@ -72,8 +73,8 @@ type ComposeFile struct {
 }
 
 // parseComposeFile reads and parses a Docker Compose YAML file
-func parseComposeFile(composePath string) (*ComposeFile, error) {
-	data, err := os.ReadFile(composePath)
+func parseComposeFile(root projectfile.Directory, composePath string) (*ComposeFile, error) {
+	data, err := root.ReadConfig(composePath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read compose file: %w", err)
 	}
@@ -147,7 +148,12 @@ func parseDependsOn(dependsOn any) (ServiceDependencies, error) {
 // parseVolume parses a Docker Compose volume string
 // Format: [HOST:]CONTAINER[:ro|:rw]
 func parseVolume(volume string) (hostPath, containerPath string, readOnly bool) {
+	// A Windows drive letter belongs to the host path.
 	parts := strings.Split(volume, ":")
+	if len(parts) >= 3 && len(parts[0]) == 1 && parts[0] != "." && filepath.VolumeName(volume) != "" {
+		parts[1] = parts[0] + ":" + parts[1]
+		parts = parts[1:]
+	}
 
 	switch len(parts) {
 	case 1:
@@ -177,22 +183,38 @@ func convertHealthcheck(composeHC *ComposeHealthcheck) *fly.ContainerHealthcheck
 
 	hc := &fly.ContainerHealthcheck{}
 
-	// Parse test command
+	// Parse test command. Exec health checks run their command without a
+	// shell, so the shell forms have to start one, as Docker does.
 	var cmd []string
 	switch test := composeHC.Test.(type) {
 	case string:
-		// HEALTHCHECK test
-		cmd = []string{test}
+		// A plain string is the same as ["CMD-SHELL", test]
+		if test != "" {
+			cmd = []string{"/bin/sh", "-c", test}
+		}
 	case []any:
 		// ["CMD", "wget", "--spider", "localhost:80"]
+		// ["CMD-SHELL", "pg_isready || exit 1"]
+		// ["NONE"] disables the health check
+		shell := false
 		for i, t := range test {
 			if str, ok := t.(string); ok {
-				// Skip "CMD" or "CMD-SHELL" prefix
-				if i == 0 && (str == "CMD" || str == "CMD-SHELL") {
-					continue
+				if i == 0 {
+					switch str {
+					case "NONE":
+						return nil
+					case "CMD":
+						continue
+					case "CMD-SHELL":
+						shell = true
+						continue
+					}
 				}
 				cmd = append(cmd, str)
 			}
+		}
+		if shell && len(cmd) > 0 {
+			cmd = append([]string{"/bin/sh", "-c"}, cmd...)
 		}
 	}
 
@@ -264,7 +286,7 @@ func parseRestartPolicy(policy string) (*fly.MachineRestart, error) {
 
 // composeToMachineConfig converts a Docker Compose file to Fly machine configuration
 // Always uses containers for compose files, regardless of service count
-func composeToMachineConfig(mConfig *fly.MachineConfig, compose *ComposeFile, composePath string) error {
+func composeToMachineConfig(mConfig *fly.MachineConfig, compose *ComposeFile, root projectfile.Directory, base string) error {
 	if len(compose.Services) == 0 {
 		return fmt.Errorf("no services defined in compose file")
 	}
@@ -374,29 +396,26 @@ func composeToMachineConfig(mConfig *fly.MachineConfig, compose *ComposeFile, co
 		// Handle volume mounts
 		for _, vol := range service.Volumes {
 			hostPath, containerPath, _ := parseVolume(vol)
-			if hostPath != "" {
-				// Make host path absolute if relative
-				if !filepath.IsAbs(hostPath) {
-					hostPath = filepath.Join(filepath.Dir(composePath), hostPath)
-				}
-
-				// Read the file content
-				content, err := os.ReadFile(hostPath)
-				if err != nil {
-					// Log warning but continue
-					fmt.Printf("Warning: Could not read volume file %s: %v\n", hostPath, err)
-
-					continue
-				}
-
-				// Add file to container
-				encodedContent := base64.StdEncoding.EncodeToString(content)
-
-				files = append(files, &fly.File{
-					GuestPath: containerPath,
-					RawValue:  &encodedContent,
-				})
+			if hostPath == "" {
+				continue
 			}
+			// Compose treats a leading dot as a path even without a separator.
+			if !strings.HasPrefix(hostPath, ".") && !strings.ContainsAny(hostPath, `/\`) {
+				if _, declared := compose.Volumes[hostPath]; !declared {
+					terminal.Warnf("Skipping named volume %q. To include a local file, use ./%s.", hostPath, hostPath)
+				}
+				continue
+			}
+			content, err := root.Read(base, hostPath)
+			if err != nil {
+				terminal.Warnf("Skipping Compose mount %q: %v. To include a file, use a readable path inside the project.", vol, err)
+
+				continue
+			}
+			files = append(files, &fly.File{
+				GuestPath: containerPath,
+				RawValue:  new(base64.StdEncoding.EncodeToString(content)),
+			})
 		}
 
 		container.Files = files
@@ -449,10 +468,18 @@ func composeToMachineConfig(mConfig *fly.MachineConfig, compose *ComposeFile, co
 
 // ParseComposeFileWithPath parses a Docker Compose file and converts it to machine config
 func ParseComposeFileWithPath(mConfig *fly.MachineConfig, composePath string) error {
-	compose, err := parseComposeFile(composePath)
+	return parseProjectCompose(mConfig, projectfile.At(filepath.Dir(composePath)), filepath.Base(composePath))
+}
+
+func parseProjectCompose(mConfig *fly.MachineConfig, root projectfile.Directory, composePath string) error {
+	compose, err := parseComposeFile(root, composePath)
 	if err != nil {
 		return err
 	}
 
-	return composeToMachineConfig(mConfig, compose, composePath)
+	// Preserve symlinks followed by .. so the YAML and its mounts use
+	// the same directory. The project reader resolves absolute paths too.
+	base, _ := filepath.Split(composePath)
+
+	return composeToMachineConfig(mConfig, compose, root, base)
 }

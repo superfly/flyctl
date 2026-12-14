@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -193,6 +194,7 @@ type Client struct {
 	address            string
 	dialer             net.Dialer
 	agentRefusedTokens bool
+	errorDiagnostics   atomic.Bool
 	// rejectedPeerIPs are the saved peers web no longer knows.
 	rejectedPeerIPs []string
 }
@@ -284,6 +286,8 @@ type PingResponse struct {
 	// TokenMode reports whether the agent provisions peers at the token
 	// gateway; absent (false) from agents predating it.
 	TokenMode bool
+	// ErrorDiagnostics advertises opt-in structured tunnel errors.
+	ErrorDiagnostics bool
 }
 
 type errInvalidResponse []byte
@@ -311,6 +315,10 @@ func (c *Client) Ping(ctx context.Context) (res PingResponse, err error) {
 
 		return
 	})
+
+	if err == nil {
+		c.errorDiagnostics.Store(res.ErrorDiagnostics)
+	}
 
 	return
 }
@@ -355,13 +363,20 @@ func tunnelOrg(state *wg.WireGuardState, fallback string) string {
 	return fallback
 }
 
-func (c *Client) doEstablish(ctx context.Context, slug string, reestablish bool, network string) (res *EstablishResponse, err error) {
+func (c *Client) doEstablish(ctx context.Context, slug string, reestablish bool, network string) (*EstablishResponse, error) {
+	return c.doEstablishCommand(ctx, slug, reestablish, network, c.errorDiagnostics.Load())
+}
+
+func (c *Client) doEstablishCommand(ctx context.Context, slug string, reestablish bool, network string, diagnostic bool) (res *EstablishResponse, err error) {
 	err = c.do(ctx, func(conn net.Conn) (err error) {
 		verb := "establish"
 		if reestablish {
 			verb = "reestablish"
 		}
 
+		if diagnostic {
+			verb += "-diagnostics"
+		}
 		if err = proto.Write(conn, verb, slug, network); err != nil {
 			return
 		}
@@ -381,11 +396,22 @@ func (c *Client) doEstablish(ctx context.Context, slug string, reestablish bool,
 				res = nil
 			}
 		case isError(data):
-			err = extractError(data)
+			if diagnostic {
+				err = extractDiagnosticError(data)
+			} else {
+				err = extractError(data)
+			}
 		}
 
 		return
 	})
+
+	if diagnostic && err != nil && err.Error() == ErrUnsupportedCommand.Error() {
+		if _, enhanced := err.(*diagnosticError); !enhanced {
+			c.errorDiagnostics.Store(false)
+			return c.doEstablishCommand(ctx, slug, reestablish, network, false)
+		}
+	}
 
 	return
 }
@@ -405,27 +431,42 @@ func (c *Client) Reestablish(ctx context.Context, slug, network string) (res *Es
 }
 
 func (c *Client) Probe(ctx context.Context, slug, network string) error {
-	return c.do(ctx, func(conn net.Conn) (err error) {
-		if err = proto.Write(conn, "probe", slug, network); err != nil {
-			return
-		}
+	return c.probeCommand(ctx, slug, network, c.errorDiagnostics.Load())
+}
 
-		var data []byte
-		if data, err = proto.Read(conn); err != nil {
-			return
+func (c *Client) probeCommand(ctx context.Context, slug, network string, diagnostic bool) error {
+	err := c.do(ctx, func(conn net.Conn) error {
+		verb := "probe"
+		if diagnostic {
+			verb += "-diagnostics"
 		}
-
+		if err := proto.Write(conn, verb, slug, network); err != nil {
+			return err
+		}
+		data, err := proto.Read(conn)
+		if err != nil {
+			return err
+		}
 		switch {
-		default:
-			err = errInvalidResponse(data)
 		case string(data) == "ok":
-			return // up and running
+			return nil
 		case isError(data):
-			err = extractError(data)
+			if diagnostic {
+				return extractDiagnosticError(data)
+			}
+			return extractError(data)
+		default:
+			return errInvalidResponse(data)
 		}
-
-		return
 	})
+	if diagnostic && err != nil && err.Error() == ErrUnsupportedCommand.Error() {
+		if _, enhanced := err.(*diagnosticError); !enhanced {
+			c.errorDiagnostics.Store(false)
+			return c.probeCommand(ctx, slug, network, false)
+		}
+	}
+
+	return err
 }
 
 // ErrUnsupportedCommand is what an agent replies to a command it predates.

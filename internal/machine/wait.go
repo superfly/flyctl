@@ -88,6 +88,9 @@ func waitForStartOrStop(ctx context.Context, appName string, machine *fly.Machin
 		default:
 			var flapsErr *flaps.FlapsError
 			isFlapsError := errors.As(err, &flapsErr)
+			if action == "settled" && flapsutil.IsAuthorizationError(err) {
+				return "", err
+			}
 			if version != "" && isTerminalVersionWaitError(err) {
 				return "", err
 			}

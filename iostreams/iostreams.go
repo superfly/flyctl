@@ -260,6 +260,14 @@ func (s *IOStreams) AgentRun() string {
 	return s.agentRun
 }
 
+func (s *IOStreams) SetProgressIndicatorEnabled(enabled bool) {
+	s.progressIndicatorEnabled = enabled
+}
+
+func (s *IOStreams) HasProgressIndicator() bool {
+	return s.progressIndicator != nil
+}
+
 func (s *IOStreams) StartProgressIndicator() {
 	s.StartProgressIndicatorMsg("")
 }

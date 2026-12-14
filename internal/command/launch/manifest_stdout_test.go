@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -60,6 +61,10 @@ func TestLaunchManifestKeepsStdout(t *testing.T) {
 		{"terminal", manifestRun{stdoutTTY: true, args: []string{"--manifest"}}, []string{"Scanning source code", "Detected requirements.txt"}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if tc.manifestFile != "" {
+				require.NoError(t, os.WriteFile(tc.manifestFile, []byte("old\n"), 0o644))
+			}
+
 			stdout, _ := tc.run.do(t, flaskApp)
 
 			for _, s := range tc.stdout {
@@ -69,6 +74,11 @@ func TestLaunchManifestKeepsStdout(t *testing.T) {
 				manifest, err := os.ReadFile(tc.manifestFile)
 				require.NoError(t, err)
 				assert.True(t, json.Valid(manifest), "manifest file is not JSON:\n%s", manifest)
+				if runtime.GOOS != "windows" {
+					info, err := os.Stat(tc.manifestFile)
+					require.NoError(t, err)
+					assert.Equal(t, os.FileMode(0o600), info.Mode().Perm())
+				}
 			}
 		})
 	}

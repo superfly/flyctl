@@ -21,8 +21,9 @@ func newMaintenanceWindow() *cobra.Command {
 	const (
 		short = "Show or change a cluster's weekly maintenance window"
 		long  = `Show or change the weekly window during which a Managed Postgres cluster
-may undergo maintenance. Times are in the cluster's regional timezone. Not
-available for v1 clusters.`
+may undergo maintenance. Times are in the cluster's regional timezone.
+Some plans set a fixed window that these commands cannot display or change.
+Not available for v1 clusters.`
 	)
 
 	cmd := command.New("maintenance-window", short, long, nil)
@@ -40,8 +41,9 @@ func newMaintenanceWindowShow() *cobra.Command {
 	const (
 		long = `Show the weekly maintenance window of a Managed Postgres cluster: the day
 it starts, the start hour in the cluster's regional timezone, and how many
-hours it lasts. Some clusters have no window: their maintenance can run at
-any time. For them it prints that, or null with --json.
+hours it lasts. Some plans set a fixed window that this command cannot
+display. For those clusters, it reports that no configurable
+window is available, or prints null with --json.
 
 With no cluster ID, you pick an organization (unless FLY_ORG is set) and a
 cluster from lists in a terminal; without a terminal, the cluster ID is
@@ -80,6 +82,7 @@ func newMaintenanceWindowSet() *cobra.Command {
 Pass at least one of --day, --start-hour and --duration; the rest of the
 window keeps its current value. The start hour is in the cluster's regional
 timezone, shown by ` + "`fly mpg maintenance-window show`" + `.
+Plans with a fixed maintenance window, such as Developer, do not allow changes.
 
 With no cluster ID, you pick an organization (unless FLY_ORG is set) and a
 cluster from lists in a terminal; without a terminal, the cluster ID is

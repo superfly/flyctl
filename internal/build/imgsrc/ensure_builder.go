@@ -28,6 +28,7 @@ type Provisioner struct {
 	orgTrial              bool
 	orgPaidPlan           bool
 	orgRemoteBuilderImage string
+	preserveExisting      bool
 	useVolume             bool
 	buildkitAddr          string
 	buildkitImage         string
@@ -99,7 +100,7 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, recreate
 		return nil, nil, err
 	}
 
-	if !recreateBuilder {
+	if !recreateBuilder || p.preserveExisting {
 		if builderApp != nil {
 			span.SetAttributes(attribute.String("builder_app", builderApp.Name))
 		}
@@ -112,7 +113,10 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, recreate
 		}
 
 		var validateBuilderErr ValidateBuilderError
-		if !errors.As(err, &validateBuilderErr) {
+		if isAppNotFound(err) {
+			span.AddEvent("builder app disappeared during validation")
+			validateBuilderErr = NoBuilderApp
+		} else if !errors.As(err, &validateBuilderErr) {
 			return nil, nil, err
 		}
 
@@ -120,6 +124,7 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, recreate
 			err := startOrRestartBuilderMachine(ctx, builderApp.Name, builderMachine)
 			switch {
 			case errors.Is(err, ShouldReplaceBuilderMachine):
+				validateBuilderErr = ShouldReplaceBuilderMachine
 				span.AddEvent("recreating builder due to resource reservation error")
 			case err != nil:
 				tracing.RecordError(ctx, span, err, "error restarting builder machine")
@@ -132,6 +137,9 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, recreate
 		}
 
 		if validateBuilderErr != NoBuilderApp {
+			if p.preserveExisting {
+				return nil, nil, fmt.Errorf("Docker fallback would replace shared builder %s: %w", builderApp.Name, validateBuilderErr)
+			}
 			span.AddEvent(fmt.Sprintf("deleting existing invalid builder due to %s", validateBuilderErr))
 			flapsClient := flapsutil.ClientFromContext(ctx)
 			err := flapsClient.DeleteApp(ctx, builderApp.Name)
@@ -373,11 +381,11 @@ func (p *Provisioner) createBuilder(ctx context.Context, region, builderName str
 
 	flapsClient := flapsutil.ClientFromContext(ctx)
 
-	app, retErr = flapsClient.CreateApp(ctx, flaps.CreateAppRequest{
+	app, retErr = flapsutil.CreateApp(ctx, flaps.CreateAppRequest{
 		Org:       p.orgSlug,
 		Name:      builderName,
 		AppRoleID: appRoleRemoteBuilder,
-	})
+	}, "remote builder")
 	if retErr != nil {
 		tracing.RecordError(ctx, span, retErr, "error creating app")
 
@@ -389,6 +397,7 @@ func (p *Provisioner) createBuilder(ctx context.Context, region, builderName str
 			span.AddEvent("cleaning up new builder app due to error")
 			flapsClient.DeleteApp(ctx, builderName)
 			_ = appsecrets.DeleteMinvers(ctx, builderName)
+			retErr = flapsutil.WithAppAuthorizationHint(ctx, retErr, builderName, "remote builder")
 		}
 	}()
 
@@ -589,8 +598,8 @@ func startOrRestartBuilderMachine(ctx context.Context, appName string, builderMa
 
 	var err error
 	switch builderMachine.State {
-	case "starting":
-		// The builder is already booting. Join the readiness wait below.
+	case fly.MachineStateCreated, "starting":
+		// Another caller can see the builder before Launch finishes booting it.
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, time.Minute)
 		defer cancel()
@@ -626,14 +635,14 @@ func startOrRestartBuilderMachine(ctx context.Context, appName string, builderMa
 
 			return nil, backoff.Permanent(err)
 		}, backoff.WithBackOff(backoff.NewConstantBackOff(time.Second)))
-	case "stopped":
+	case fly.MachineStateStopped, fly.MachineStateSuspended:
 		_, err = flapsClient.Start(ctx, appName, builderMachine.ID, "")
 	default:
 		err = flapsClient.Restart(ctx, appName, fly.RestartMachineInput{
 			ID: builderMachine.ID,
 		}, "")
 	}
-	if err != nil && (builderMachine.State == "stopped" || builderMachine.State == "stopping") {
+	if err != nil && (builderMachine.State == fly.MachineStateStopped || builderMachine.State == fly.MachineStateSuspended || builderMachine.State == "stopping") {
 		var apiErr *flaps.FlapsError
 		if errors.As(err, &apiErr) && apiErr.ResponseStatusCode == http.StatusConflict &&
 			strings.TrimPrefix(apiErr.Error(), "aborted: ") == "machine still attempting to start" {

@@ -400,7 +400,6 @@ func (l *Launcher) getPostgresConfig(config *CreateClusterInput) *fly.MachineCon
 }
 
 func (l *Launcher) createApp(ctx context.Context, config *CreateClusterInput) (*fly.AppCompact, error) {
-	fmt.Println("Creating app...")
 	flapsClient := flapsutil.ClientFromContext(ctx)
 	app, err := flapsClient.CreateApp(ctx, flaps.CreateAppRequest{
 		Org:       config.Organization.Slug,
@@ -412,6 +411,8 @@ func (l *Launcher) createApp(ctx context.Context, config *CreateClusterInput) (*
 		return nil, err
 	}
 
+	// The app exists even if propagation or provisioning fails below.
+	fmt.Fprintf(iostreams.FromContext(ctx).Out, "Created app %s\n", app.Name)
 	if err := flapsClient.WaitForApp(ctx, app.Name); err != nil {
 		return nil, err
 	}

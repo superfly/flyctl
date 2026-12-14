@@ -4,23 +4,10 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
-	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-// drainHealthcheckChannel waits for the healthcheck goroutine to complete
-// by reading from the channel with a timeout. This prevents file handle
-// issues on Windows during test cleanup.
-func drainHealthcheckChannel() {
-	select {
-	case <-healthcheck_channel:
-		// Goroutine completed and sent its result
-	case <-time.After(200 * time.Millisecond):
-		// Timeout - goroutine may still be running, but we've given it time
-	}
-}
 
 func TestRailsScannerWithExistingDockerfile(t *testing.T) {
 	t.Run("uses existing Dockerfile when bundle install fails", func(t *testing.T) {
@@ -48,8 +35,7 @@ CMD ["rails", "server"]
 
 		// Run the scanner - it should detect the Rails app
 		// No need to change directories, configureRails accepts a directory path
-		si, err := configureRails(dir, &ScannerConfig{SkipHealthcheck: true})
-		drainHealthcheckChannel() // Wait for goroutine to complete before cleanup
+		si, err := configureRails(dir, &ScannerConfig{})
 
 		// The scanner should succeed in detecting Rails
 		require.NoError(t, err)
@@ -85,8 +71,7 @@ CMD ["rails", "server"]`
 		require.NoError(t, err)
 
 		// No need to change directories, configureRails accepts a directory path
-		si, err := configureRails(dir, &ScannerConfig{SkipHealthcheck: true})
-		drainHealthcheckChannel() // Wait for goroutine to complete before cleanup
+		si, err := configureRails(dir, &ScannerConfig{})
 		require.NoError(t, err)
 		require.NotNil(t, si)
 
@@ -115,8 +100,7 @@ CMD ["rails", "server"]`
 		require.NoError(t, err)
 
 		// No need to change directories, configureRails accepts a directory path
-		si, err := configureRails(dir, &ScannerConfig{SkipHealthcheck: true})
-		drainHealthcheckChannel() // Wait for goroutine to complete before cleanup
+		si, err := configureRails(dir, &ScannerConfig{})
 		require.NoError(t, err)
 		require.NotNil(t, si)
 
@@ -143,8 +127,7 @@ CMD ["rails", "server"]`
 		// If bundle is not found and no Dockerfile exists, it should fail
 
 		// For now, we just verify that the scanner can detect Rails
-		si, err := configureRails(dir, &ScannerConfig{SkipHealthcheck: true})
-		drainHealthcheckChannel() // Wait for goroutine to complete before cleanup
+		si, err := configureRails(dir, &ScannerConfig{})
 
 		// If bundle IS available locally, this will succeed
 		// If bundle is NOT available and no Dockerfile exists, this should fail
@@ -183,8 +166,7 @@ EXPOSE 3000`
 		require.NoError(t, err)
 
 		// No need to change directories, configureRails accepts a directory path
-		si, err := configureRails(dir, &ScannerConfig{SkipHealthcheck: true})
-		drainHealthcheckChannel() // Wait for goroutine to complete before cleanup
+		si, err := configureRails(dir, &ScannerConfig{})
 		require.NoError(t, err)
 		require.NotNil(t, si)
 		assert.Equal(t, "Rails", si.Family)

@@ -15,6 +15,7 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/superfly/fly-go/tokens"
 	sprites "github.com/superfly/sprites-go"
+	"go.opentelemetry.io/otel/propagation"
 
 	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/command/orgs"
@@ -26,6 +27,7 @@ import (
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/spritestate"
 	"github.com/superfly/flyctl/internal/state"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -164,7 +166,11 @@ func newOrgCommand(usage, short, long string, fn runner) *cobra.Command {
 
 // requireSession requires a Fly.io login unless a Sprites token is supplied
 // through the environment.
-func requireSession(ctx context.Context) (context.Context, error) {
+func requireSession(ctx context.Context) (_ context.Context, err error) {
+	defer func() {
+		err = tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSpritesAuthentication)
+	}()
+
 	given := flag.GetString(ctx, flagnames.AccessToken)
 
 	if os.Getenv(tokenEnv) != "" {
@@ -282,7 +288,7 @@ func newSession(ctx context.Context) (*session, error) {
 	s.Org = org
 
 	if s.Token, s.cached, err = resolveToken(ctx, s.APIURL, s.Org); err != nil {
-		return nil, err
+		return nil, tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSpritesTokenSetup)
 	}
 
 	// A Fly.io token supplied for this run mints a token that is not saved.
@@ -787,6 +793,7 @@ func (t *sessionTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 
 	// The SDK's REST calls send Go's default User-Agent; name flyctl instead.
 	req.Header.Set("User-Agent", userAgent())
+	propagation.TraceContext{}.Inject(req.Context(), propagation.HeaderCarrier(req.Header))
 
 	resp, err := t.base.RoundTrip(req)
 	if err != nil {

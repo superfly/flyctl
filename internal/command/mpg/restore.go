@@ -21,7 +21,8 @@ new cluster, leaving the source cluster unchanged. The restored cluster is
 provisioned asynchronously in the same organization and billed separately.
 
 Pass exactly one of --backup-id or --pitr-time. Point-in-time restore is
-not available for v1 clusters. Find backup IDs with
+not available for v1 clusters or clusters on the Developer plan; restore
+those from a backup instead. Find backup IDs with
 ` + "`fly mpg backup list`" + `, adding --all for backups older than 24 hours. The command returns once the restore starts
 and prints the new cluster's ID; check on it with ` + "`fly mpg status`" + `.
 

@@ -55,7 +55,7 @@ var directStdoutAllowlist = map[string]int{
 	"internal/command/launch/cmd.go":                 5,
 	"internal/command/launch/plan_commands.go":       1,
 	"internal/command/machine/egress_ip.go":          8,
-	"internal/command/mcp/launch.go":                 2,
+	"internal/command/mcp/launch.go":                 1,
 	"internal/command/mcp/list.go":                   7,
 	"internal/command/mcp/mcp.go":                    1,
 	"internal/command/mcp/proxy.go":                  1,
@@ -82,7 +82,6 @@ var directStdoutAllowlist = map[string]int{
 var directStdinAllowlist = map[string]int{
 	"internal/command/agent/run.go":           1,
 	"internal/command/launch/cmd.go":          1,
-	"internal/command/mcp/launch.go":          1,
 	"internal/command/mcp/mcp.go":             1,
 	"internal/command/mcp/proxy.go":           1,
 	"internal/command/mcp/proxy/passthru.go":  1,

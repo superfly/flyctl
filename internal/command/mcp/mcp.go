@@ -13,26 +13,24 @@ import (
 
 func New() *cobra.Command {
 	const (
-		short = `Run, deploy and connect Model Context Protocol (MCP) servers`
+		short = `Run and connect Model Context Protocol (MCP) servers`
 
 		long = `Experimental commands for Model Context Protocol (MCP) servers, which AI
 clients such as Claude, Cursor and VS Code use to call tools.
 
-` + "`fly mcp server`" + ` runs flyctl itself as an MCP server. ` + "`fly mcp launch`" + `
-deploys an stdio MCP program as a Fly app, and ` + "`fly mcp add`" + `,
-` + "`fly mcp remove`" + ` and ` + "`fly mcp list`" + ` manage the entries in local MCP
-client config files. To connect coding agents to the hosted Fly MCP server
-instead, use ` + "`fly setup agent`" + `.
+Use ` + "`fly setup agent`" + ` to connect coding agents to the hosted Fly MCP server.
+Run ` + "`fly mcp migrate`" + ` to move an existing local flyctl server to hosted MCP.
+` + "`fly mcp add`" + `, ` + "`fly mcp remove`" + ` and ` + "`fly mcp list`" + ` manage entries in
+local MCP client config files.
 `
 	)
 
 	cmd := command.New("mcp", short, long, nil)
-	// cmd.Hidden = true
-
 	cmd.AddCommand(
 		NewProxy(),
 		NewInspect(),
 		newServer(),
+		newMigrate(),
 		NewWrap(),
 
 		NewAdd(),

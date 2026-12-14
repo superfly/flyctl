@@ -88,6 +88,8 @@ time or backup. It works only on clusters managed by repmgr (Flex), the default 
 		},
 	)
 
+	_ = cmd.Flags().MarkDeprecated("detach", "it is ignored by fly postgres backup restore")
+
 	return cmd
 }
 

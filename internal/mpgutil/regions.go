@@ -10,8 +10,27 @@ import (
 )
 
 // AvailableRegions returns the non-deprecated regions where Managed Postgres is
-// available, per the Machines API region list (fly.Region.MPGAvailable).
+// available, per the Machines API region list (fly.Region.MPGAvailable). Use it
+// wherever flyctl offers or picks a region.
 func AvailableRegions(ctx context.Context) ([]fly.Region, error) {
+	regions, err := AllRegions(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	return OpenRegions(regions), nil
+}
+
+// OpenRegions drops deprecated (closing) regions from regions.
+func OpenRegions(regions []fly.Region) []fly.Region {
+	return lo.Filter(regions, func(r fly.Region, _ int) bool { return !r.Deprecated })
+}
+
+// AllRegions returns every region where Managed Postgres is available,
+// including deprecated (closing) ones. Only an explicitly requested region
+// should be checked against it: the server decides whether an organization may
+// still create a cluster in a deprecated region.
+func AllRegions(ctx context.Context) ([]fly.Region, error) {
 	flapsClient := flapsutil.ClientFromContext(ctx)
 	if flapsClient == nil {
 		return nil, fmt.Errorf("flaps client not found in context")
@@ -23,7 +42,7 @@ func AvailableRegions(ctx context.Context) ([]fly.Region, error) {
 	}
 
 	return lo.Filter(res.Regions, func(r fly.Region, _ int) bool {
-		return r.MPGAvailable && !r.Deprecated
+		return r.MPGAvailable
 	}), nil
 }
 

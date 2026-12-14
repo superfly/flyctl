@@ -19,6 +19,7 @@ import (
 	"github.com/superfly/flyctl/internal/mpgutil"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/requestauth"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -130,21 +131,23 @@ func runCreate(ctx context.Context) error {
 			appName = appName + "-db"
 		} else {
 			// If no app name is available, prompt for a name
-			appName, err = prompt.SelectAppNameWithMsg(ctx, "Choose a database name:")
+			appName, err = tracing.WorkflowStepWithCode(ctx, "select_cluster_name", tracing.WorkflowErrorPrompt, func(ctx context.Context) (string, error) {
+				return prompt.SelectAppNameWithMsg(ctx, "Choose a database name:")
+			})
 			if err != nil {
 				return err
 			}
 		}
 	}
 
-	org, err := prompt.Org(ctx)
+	org, err := tracing.WorkflowStepWithCode(ctx, "select_organization", tracing.WorkflowErrorOrganizationLookup, prompt.Org)
 	if err != nil {
 		return err
 	}
 
 	pgMajorVersion := flag.GetInt(ctx, "pg-major-version")
 	if err := mpgutil.ValidatePGMajorVersion(pgMajorVersion); err != nil {
-		return err
+		return tracing.WithWorkflowErrorCode(err, tracing.WorkflowErrorMPGVersionInvalid)
 	}
 
 	// For ui-ex request we need the real org slug
@@ -157,10 +160,12 @@ func runCreate(ctx context.Context) error {
 	plan, ok := planKey(flag.GetString(ctx, "plan"))
 	if !ok {
 		if !io.IsInteractive() && flag.IsSpecified(ctx, "plan") {
-			return fmt.Errorf("unknown plan %q; valid plans are %s (fly mpg plans lists the ones your organization can use)", flag.GetString(ctx, "plan"), planNames())
+			return tracing.WithWorkflowErrorCode(fmt.Errorf("unknown plan %q; valid plans are %s (fly mpg plans lists the ones your organization can use)", flag.GetString(ctx, "plan"), planNames()), tracing.WorkflowErrorMPGPlanInvalid)
 		}
 
-		plans, err := availablePlans(requestauth.WithOrganizations(ctx, org.InternalNumericID), slug)
+		plans, err := tracing.WorkflowStepWithCode(ctx, "lookup_plans", tracing.WorkflowErrorMPGPlanLookup, func(ctx context.Context) ([]flaps.ManagedPostgresPlan, error) {
+			return availablePlans(requestauth.WithOrganizations(ctx, org.InternalNumericID), slug)
+		})
 		if err != nil {
 			if len(plans) == 0 || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
 				return err
@@ -175,7 +180,9 @@ func runCreate(ctx context.Context) error {
 		if io.IsInteractive() {
 			options, keys, defaultOption := planPromptOptions(plans, plan)
 			var selectedIndex int
-			if err := prompt.Select(ctx, &selectedIndex, "Select a plan for your Managed Postgres cluster", defaultOption, options...); err != nil {
+			if err := tracing.WorkflowPhaseWithCode(ctx, "select_plan", tracing.WorkflowErrorPrompt, func(ctx context.Context) error {
+				return prompt.Select(ctx, &selectedIndex, "Select a plan for your Managed Postgres cluster", defaultOption, options...)
+			}); err != nil {
 				return err
 			}
 			plan = keys[selectedIndex]

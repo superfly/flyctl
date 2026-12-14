@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/url"
 	"os"
+	"strings"
 
 	"github.com/spf13/cobra"
 	"github.com/superfly/flyctl/internal/command"
@@ -98,7 +100,8 @@ func runList(ctx context.Context) error {
 		if mcpServers, ok := data[configPath.ConfigName].(map[string]any); ok {
 			// add metadata about the tool
 			config := make(map[string]any)
-			config["mcpServers"] = mcpServers
+			listedServers := make(map[string]any, len(mcpServers))
+			config["mcpServers"] = listedServers
 			config["configName"] = configPath.ConfigName
 
 			if configPath.ToolName != "" {
@@ -109,19 +112,13 @@ func runList(ctx context.Context) error {
 
 			// add metadata about each MCP server
 			for name := range mcpServers {
-				if serverMap, ok := mcpServers[name].(map[string]any); ok {
+				if _, ok := mcpServers[name].(map[string]any); ok {
 					server, err := configExtract(configPath, name)
 					if err != nil {
 						return fmt.Errorf("failed to extract config for %s: %w", name, err)
 					}
 
-					for key, value := range server {
-						if key != "command" && key != "args" {
-							serverMap[key] = value
-						}
-					}
-
-					mcpServers[name] = serverMap
+					listedServers[name] = redactListedServer(server)
 				}
 			}
 		}
@@ -173,4 +170,44 @@ func runList(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+func redactListedServer(server map[string]any) map[string]any {
+	listed := make(map[string]any, 4)
+	for _, key := range []string{"app", "transport", "type", "url"} {
+		value, ok := server[key].(string)
+		if !ok {
+			continue
+		}
+		if key == "url" {
+			value = redactListedURL(value)
+		}
+		listed[key] = value
+	}
+
+	return listed
+}
+
+func redactListedURL(rawURL string) string {
+	parsed, err := url.Parse(rawURL)
+	if err != nil || parsed.Opaque != "" || parsed.Host == "" {
+		return "REDACTED"
+	}
+
+	if parsed.User != nil {
+		parsed.User = url.User("REDACTED")
+	}
+
+	safeQuery := make(url.Values)
+	for key, values := range parsed.Query() {
+		if strings.EqualFold(key, "region") {
+			safeQuery[key] = values
+		}
+	}
+	parsed.RawQuery = safeQuery.Encode()
+	parsed.Fragment = ""
+	parsed.Path = ""
+	parsed.RawPath = ""
+
+	return parsed.String()
 }

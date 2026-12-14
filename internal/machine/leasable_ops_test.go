@@ -326,3 +326,19 @@ func TestGetMinIntervalAndMinGracePeriod(t *testing.T) {
 	assert.Equal(t, 60*time.Second, interval, "default when no checks are configured")
 	assert.Equal(t, time.Second, grace)
 }
+
+func TestLeaseRefreshStopsAtOwnerDeadline(t *testing.T) {
+	ctx, cancel := context.WithDeadline(t.Context(), time.Now().Add(-time.Second))
+	defer cancel()
+	done := make(chan struct{})
+	go func() {
+		var lm leasableMachine
+		lm.refreshLeaseUntilCanceled(ctx, time.Hour, time.Minute)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("lease refresher outlived the owner deadline")
+	}
+}

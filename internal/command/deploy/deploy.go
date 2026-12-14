@@ -131,7 +131,7 @@ var CommonFlags = flag.Set{
 	},
 	flag.StringArray{
 		Name:        "file-secret",
-		Description: "Set of secrets in the form of /path/inside/machine=SECRET pairs where SECRET is the name of the secret. Can be specified multiple times.",
+		Description: "Set of secrets in the form of /path/inside/machine=SECRET pairs where SECRET is the name of an app secret containing base64-encoded file contents. Can be specified multiple times.",
 	},
 	flag.String{
 		Name:        "primary-region",
@@ -180,7 +180,7 @@ var CommonFlags = flag.Set{
 	flag.String{
 		Name:        "signal",
 		Shorthand:   "s",
-		Description: "Signal to stop the machine with for bluegreen strategy (default: SIGINT)",
+		Description: "Override each Machine's configured stop signal for the bluegreen strategy (SIGINT if none is configured)",
 	},
 	flag.String{
 		Name:        "deploy-retries",
@@ -351,10 +351,6 @@ func (cmd *Command) run(ctx context.Context) (err error) {
 
 	appConfig, err := determineAppConfig(ctx)
 	if err != nil {
-		if strings.Contains(err.Error(), "Could not find App") {
-			return fmt.Errorf("the app name %s could not be found, did you create the app or misspell it in the fly.toml file or via -a?", appName)
-		}
-
 		return err
 	}
 
@@ -382,7 +378,7 @@ func DeployWithConfig(ctx context.Context, appConfig *appconfig.Config, userID i
 	flapsClient := flapsutil.ClientFromContext(ctx)
 	app, err := flapsClient.GetApp(ctx, appName)
 	if err != nil {
-		return err
+		return command.AppLookupError(ctx, appName, err)
 	}
 
 	ctx = requestauth.WithOrganizations(ctx, uint64(app.Organization.InternalNumericID))
@@ -413,7 +409,12 @@ func DeployWithConfig(ctx context.Context, appConfig *appconfig.Config, userID i
 
 	// Fetch an image ref or build from source to get the final image reference to deploy
 	dockerfileMaterializer := imgsrc.NewDockerfileMaterializer()
-	img, usedWireguard, err := determineImage(ctx, app, appConfig, usingWireguard, recreateBuilder, dockerfileMaterializer)
+	var depotProgress imgsrc.DepotProgress
+	var depotFallback *imgsrc.DepotFallback
+	if flag.GetString(ctx, "depot") == "auto" {
+		depotFallback = new(imgsrc.DepotFallback)
+	}
+	img, usedWireguard, err := determineImage(ctx, app, appConfig, usingWireguard, recreateBuilder, dockerfileMaterializer, depotFallback, &depotProgress)
 	if err != nil && ctx.Err() != nil {
 		// BuildKit's cancellation error may not wrap context.Canceled. Keep
 		// the CLI's cancellation exit behavior without attempting another build.
@@ -423,11 +424,11 @@ func DeployWithConfig(ctx context.Context, appConfig *appconfig.Config, userID i
 		recreateBuilder = recreateBuilder || noBuilder
 		// Failing over to HTTPS only helps a build that went to its builder over
 		// WireGuard; any other build would just run again unchanged.
-		if noBuilder || (usedWireguard && httpFailover && canFailOverToHTTPS(ctx, err)) {
+		if canRetryBuild(ctx, err) && (noBuilder || (usedWireguard && httpFailover)) {
 			span.SetAttributes(attribute.String("builder.failover_error", err.Error()))
 			span.AddEvent("using http failover")
 			wireguardErr := err
-			img, _, err = determineImage(ctx, app, appConfig, false, recreateBuilder, dockerfileMaterializer)
+			img, _, err = determineImage(ctx, app, appConfig, false, recreateBuilder, dockerfileMaterializer, depotFallback, &depotProgress)
 			if !noBuilder {
 				err = httpsFailoverError(wireguardErr, err)
 			}
@@ -450,13 +451,26 @@ func DeployWithConfig(ctx context.Context, appConfig *appconfig.Config, userID i
 	if err := deployToMachines(ctx, appConfig, app, img); err != nil {
 		return machinelimit.WithRequestLink(ctx, err, app.Organization.Slug)
 	}
-	var ip = "public"
-	if flag.GetBool(ctx, "flycast") || flag.GetBool(ctx, "attach") {
-		ip = "private"
-	} else if flag.GetBool(ctx, "no-public-ips") {
-		ip = "none"
+
+	machinelimit.Warn(ctx, app.Organization.Slug)
+
+	return nil
+}
+
+func printDeploySuccess(ctx context.Context, appConfig *appconfig.Config, assignments *flaps.ListIPAssignmentsResponse) {
+	io := iostreams.FromContext(ctx)
+	var public, flycast bool
+	if assignments != nil {
+		for _, ip := range assignments.IPs {
+			switch ip.Type() {
+			case flaps.IPAssignmentTypePrivateV6:
+				flycast = true
+			case flaps.IPAssignmentTypeV4, flaps.IPAssignmentTypeSharedV4, flaps.IPAssignmentTypeV6:
+				public = true
+			}
+		}
 	}
-	if appURL := appConfig.URL(); appURL != nil && ip == "public" {
+	if appURL := appConfig.URL(); appURL != nil && public {
 		// Check if this is a first launch (celebratory mode) or regular deploy (simple mode)
 		isFirstLaunch, _ := ctx.Value(deploycontext.IsFirstLaunchKey).(bool)
 		colorize := io.ColorScheme()
@@ -525,21 +539,19 @@ func DeployWithConfig(ctx context.Context, appConfig *appconfig.Config, userID i
 			fmt.Fprintf(io.Out, "Visit your newly deployed app at %s\n", colorize.Green(appURL.String()))
 			fmt.Fprintln(io.Out)
 		}
-	} else if ip == "private" {
-		fmt.Fprintf(io.Out, "\nYour your newly deployed app is available in the organizations' private network under http://%s.flycast\n", appName)
-	} else if ip == "none" {
-		fmt.Fprintf(io.Out, "\nYour app is deployed but does not have a public or private IP address\n")
+	} else if assignments != nil && !public && !flycast {
+		fmt.Fprintln(io.Out, "\nYour app is deployed with no public or Flycast IP address.")
+	} else if !flycast {
+		fmt.Fprintln(io.Out, "\nYour app is deployed.")
 	}
-
-	machinelimit.Warn(ctx, app.Organization.Slug)
-
-	return err
+	if flycast {
+		fmt.Fprintf(io.Out, "Flycast hostname: %s.flycast\n", appConfig.AppName)
+	}
 }
 
-// canFailOverToHTTPS reports whether building again over HTTPS could fix a
-// build that failed over WireGuard. It can't when the builder ran the build
-// and the build itself failed, or when the deploy was canceled.
-func canFailOverToHTTPS(ctx context.Context, err error) bool {
+// A different transport or builder cannot recover a failed customer RUN step
+// or a canceled deploy.
+func canRetryBuild(ctx context.Context, err error) bool {
 	return ctx.Err() == nil && !imgsrc.IsBuildFailure(err)
 }
 
@@ -799,13 +811,20 @@ func deployToMachines(
 		return err
 	}
 
-	// Deployments are a good time to check if the app's egress IP config makes sense
-	// Bluegreen may also require more egress IPs
-	ips.SanityCheckAppScopedEgressIps(ctx, nil, nil, nil, status.Strategy)
+	// Reuse the egress check's lookup after first-deploy IP provisioning.
+	// Allocation flags say nothing about addresses the app already has.
+	assignments, ipErr := flapsutil.ClientFromContext(ctx).GetIPAssignments(ctx, app.Name)
+	if ipErr != nil {
+		assignments = nil
+	} else if assignments != nil {
+		ips.SanityCheckAppScopedEgressIps(ctx, nil, assignments, nil, status.Strategy)
+	}
 
 	err = md.DeployMachinesApp(ctx)
 	if err != nil {
 		sentry.CaptureExceptionWithFlapsAppInfo(ctx, err, "deploy", app)
+	} else {
+		printDeploySuccess(ctx, cfg, assignments)
 	}
 
 	return err
@@ -830,7 +849,7 @@ func determineAppConfig(ctx context.Context) (cfg *appconfig.Config, err error) 
 		if err != nil {
 			tracing.RecordError(ctx, span, err, "get config from remote")
 
-			return nil, err
+			return nil, command.AppLookupError(ctx, appName, err)
 		}
 	}
 

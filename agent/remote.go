@@ -33,11 +33,12 @@ func BringUpAgent(ctx context.Context, client wireguard.WebClient, app *fly.AppC
 			code = tracing.WorkflowErrorWireGuardTunnelSetup
 		}
 		// Keep the existing CLI error chain while recording a typed cause.
-		return nil, nil, tracing.WithWorkflowErrorCode(fmt.Errorf("ssh: can't build tunnel for %s: %s\n", slug, err), code)
+		return nil, nil, tracing.WithWorkflowErrorCode(fmt.Errorf("ssh: can't build tunnel for %s: %w\n", slug, err), code)
 	}
 
 	if !quiet {
 		io.StartProgressIndicatorMsg("Connecting to tunnel")
+		defer io.StopProgressIndicator()
 	}
 	if err := agentclient.WaitForTunnel(ctx, tunnelOrg(dialer.State(), slug), network); err != nil {
 		captureError(ctx, err, "agent-remote", slug, name)
@@ -48,9 +49,6 @@ func BringUpAgent(ctx context.Context, client wireguard.WebClient, app *fly.AppC
 		}
 
 		return nil, nil, tracing.WithWorkflowErrorFallback(errors.Wrapf(err, "tunnel unavailable"), code)
-	}
-	if !quiet {
-		io.StopProgressIndicator()
 	}
 
 	return agentclient, dialer, nil

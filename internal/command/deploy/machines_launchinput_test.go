@@ -1,7 +1,9 @@
 package deploy
 
 import (
+	"bytes"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -10,6 +12,9 @@ import (
 	"github.com/superfly/flyctl/helpers"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/buildinfo"
+	"github.com/superfly/flyctl/internal/command"
+	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/logger"
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/iostreams"
@@ -38,6 +43,152 @@ func TestLaunchInputForUpdate(t *testing.T) {
 	t.Run("LaunchFiles", testLaunchInputForLaunchFiles)
 	t.Run("LaunchFiles", testLaunchInputForUpdateFiles)
 	t.Run("ImageConfigSubstitution", testUpdateContainerImageConfig)
+}
+
+func TestDeployMonorepoFiles(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.MkdirAll("repo/api/shared", 0o700))
+	require.NoError(t, os.MkdirAll("repo/shared", 0o700))
+	require.NoError(t, os.WriteFile("repo/shared/config", []byte("repo"), 0o600))
+	require.NoError(t, os.WriteFile("repo/api/shared/config", []byte("wrong"), 0o600))
+	require.NoError(t, os.WriteFile("outside", []byte("override"), 0o600))
+
+	for _, tc := range []struct {
+		name, source, flag, want string
+		reject                   bool
+	}{
+		{"shared", "shared/config", "", "cmVwbw==", false},
+		{"explicit override", "../outside", "/config=../outside", "b3ZlcnJpZGU=", false},
+		{"inline JSON", "", "/config=../outside", "b3ZlcnJpZGU=", false},
+		{"different guest", "../outside", "/other=../outside", "", true},
+		{"remove", "../outside", "/config=", "", false},
+		{"remove inline JSON", "", "/config=", "", false},
+		{"duplicate guest", "duplicate", "/config=../outside", "b3ZlcnJpZGU=", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(".")
+			data := "app = 'sample'\n[[files]]\nguest_path = '/config'\nlocal_path = '" + tc.source + "'\n"
+			switch tc.source {
+			case "":
+				data = `app = 'sample'
+machine_config = '{"files":[{"guest_path":"/config","local_path":"../outside"}]}'`
+			case "duplicate":
+				data += "[[files]]\nguest_path = '/config'\nlocal_path = '../outside'\n"
+			}
+			require.NoError(t, os.WriteFile("repo/api/fly.toml", []byte(data), 0o600))
+			args := []string{"repo", "--config", "api/fly.toml"}
+			if tc.flag != "" {
+				args = append(args, "--file-local", tc.flag)
+			}
+			cmd := New()
+			require.NoError(t, cmd.ParseFlags(args))
+			ctx := flag.NewContext(t.Context(), cmd.Flags())
+			ctx = logger.NewContext(ctx, logger.New(os.Stderr, logger.NoLogLevel, false))
+			ctx, err := command.ChangeWorkingDirectoryToFirstArgIfPresent(ctx)
+			require.NoError(t, err)
+			ctx, err = command.LoadAppConfigIfPresent(ctx)
+			require.NoError(t, err)
+			err, details := appconfig.ConfigFromContext(ctx).Validate(ctx)
+			require.NoError(t, err, details)
+			files, err := command.FilesFromCommand(ctx)
+			require.NoError(t, err)
+			cfg, err := determineAppConfigForMachines(ctx, MachineDeploymentArgs{Files: files})
+			if tc.reject {
+				require.ErrorContains(t, err, "project file")
+
+				return
+			}
+			require.NoError(t, err)
+			md, err := stabMachineDeployment(cfg)
+			require.NoError(t, err)
+			input, err := md.launchInputForLaunch("app", nil)
+			require.NoError(t, err)
+			if tc.want == "" {
+				require.Empty(t, input.Config.Files)
+
+				return
+			}
+			require.Equal(t, []*fly.File{{GuestPath: "/config", RawValue: &tc.want}}, input.Config.Files)
+		})
+	}
+}
+
+func TestDeploySymlinkedDirectory(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	require.NoError(t, os.MkdirAll("repo/app", 0o700))
+	if err := os.Symlink("repo", "alias"); err != nil {
+		t.Skipf("directory symlink unavailable: %v", err)
+	}
+	settings := filepath.Join(dir, "alias", "app", "settings")
+	require.NoError(t, os.WriteFile("repo/app/settings", []byte("ok"), 0o600))
+	conf := "app='sample'\n[build.compose]\n[[files]]\nguest_path='/top'\nlocal_path='" + settings + "'\n"
+	require.NoError(t, os.WriteFile("repo/app/fly.toml", []byte(conf), 0o600))
+	require.NoError(t, os.WriteFile("repo/app/compose.yaml", []byte("services:\n  web:\n    image: example\n    volumes: ['"+settings+":/config']\n"), 0o600))
+	cmd := New()
+	require.NoError(t, cmd.ParseFlags([]string{"alias/app"}))
+	ctx := flag.NewContext(t.Context(), cmd.Flags())
+	ctx = logger.NewContext(ctx, logger.New(os.Stderr, logger.NoLogLevel, false))
+	ctx, err := command.ChangeWorkingDirectoryToFirstArgIfPresent(ctx)
+	require.NoError(t, err)
+	ctx, err = command.LoadAppConfigIfPresent(ctx)
+	require.NoError(t, err)
+	err, details := appconfig.ConfigFromContext(ctx).Validate(ctx)
+	require.NoError(t, err, details)
+	var buf bytes.Buffer
+	require.NoError(t, NewManifest("sample", appconfig.ConfigFromContext(ctx), MachineDeploymentArgs{}).Encode(&buf))
+	saved, err := manifestFromReader(&buf)
+	require.NoError(t, err)
+	for _, cfg := range []*appconfig.Config{appconfig.ConfigFromContext(ctx), saved.Config} {
+		cfg, err := determineAppConfigForMachines(appconfig.WithConfig(ctx, cfg), MachineDeploymentArgs{})
+		require.NoError(t, err)
+		m, err := cfg.ToMachineConfig("app", nil)
+		require.NoError(t, err)
+		require.Len(t, m.Containers, 1)
+		require.Equal(t, "example", m.Containers[0].Image)
+		require.Equal(t, []*fly.File{{GuestPath: "/top", RawValue: new("b2s=")}}, m.Files)
+		require.Equal(t, []*fly.File{{GuestPath: "/config", RawValue: new("b2s=")}}, m.Containers[0].Files)
+	}
+}
+
+func TestLaunchInputProjectFiles(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "project")
+	require.NoError(t, os.Mkdir(dir, 0o700))
+	t.Chdir(dir)
+	require.NoError(t, os.WriteFile("../other", []byte("outside"), 0o600))
+	path := filepath.Join(dir, "settings")
+	require.NoError(t, os.WriteFile(path, []byte("one"), 0o600))
+	cfg := &appconfig.Config{
+		AppName:       "my-cool-app",
+		MachineConfig: `{"containers":[{"name":"app","files":[{"guest_path":"/config","local_path":"settings"}]}]}`,
+	}
+	cfg.SetConfigFilePath(filepath.Join(dir, "fly.toml"))
+	md, err := stabMachineDeployment(cfg)
+	require.NoError(t, err)
+	launch, err := md.launchInputForLaunch("app", nil)
+	require.NoError(t, err)
+	require.Equal(t, "b25l", *launch.Config.Containers[0].Files[0].RawValue)
+	// A deploy replaces declared container files, unlike a partial machine update.
+	launch.Config.Containers[0].Files[0].Mode = 0o600
+	original := &fly.Machine{ID: "ab1234567890", Config: launch.Config, HostStatus: fly.HostStatusOk, State: fly.MachineStateStarted}
+	require.NoError(t, os.WriteFile(path, []byte("two"), 0o600))
+	update, err := md.launchInputForUpdate(original)
+	require.NoError(t, err)
+	require.Equal(t, "dHdv", *update.Config.Containers[0].Files[0].RawValue)
+	require.Zero(t, update.Config.Containers[0].Files[0].Mode)
+	cfg.MachineConfig = `{"containers":[{"name":"app","files":[{"guest_path":"/config"}]}]}`
+	update, err = md.launchInputForUpdate(original)
+	require.NoError(t, err)
+	require.Equal(t, &fly.File{GuestPath: "/config"}, update.Config.Containers[0].Files[0])
+
+	// A previous raw value must not mask an invalid new local path.
+	cfg.MachineConfig = `{"containers":[{"name":"app","files":[{"guest_path":"/config","local_path":"../other"}]}]}`
+	update, err = md.launchInputForUpdate(original)
+	require.ErrorContains(t, err, "project file")
+	require.Nil(t, update)
+	restart, err := md.launchInputForRestart(original)
+	require.NoError(t, err)
+	require.Equal(t, "b25l", *restart.Config.Containers[0].Files[0].RawValue)
 }
 
 // Test the basic flow of launching, restarting and updating a machine for default process group
@@ -141,16 +292,36 @@ func testLaunchInputForUpdateHostStatusUnreachable(t *testing.T) {
 	require.True(t, li.RequiresReplacement)
 	require.Equal(t, li.Region, "ord")
 
-	// Updating an unreachable machine with a volume attached must fail until we can move the volume to another host
+	// A replacement can't reuse the same volume unless the host is healthy.
 	md.appConfig.Mounts = []appconfig.Mount{{Source: "data", Destination: "/data"}}
-	_, err = md.launchInputForUpdate(&fly.Machine{
-		ID: "ab1234567890",
-		IncompleteConfig: &fly.MachineConfig{
-			Mounts: []fly.MachineMount{{Volume: "vol_attached", Path: "/data", Name: "data"}},
-		},
-		HostStatus: fly.HostStatusUnreachable,
-	})
-	require.ErrorContains(t, err, "unreachable")
+	for _, status := range []fly.HostStatus{fly.HostStatusUnknown, fly.HostStatusUnreachable} {
+		t.Run(string(status), func(t *testing.T) {
+			input, err := md.launchInputForUpdate(&fly.Machine{
+				ID:         "ab1234567890",
+				HostStatus: status,
+				IncompleteConfig: &fly.MachineConfig{
+					Mounts: []fly.MachineMount{{Volume: "vol_attached", Path: "/data", Name: "data"}},
+				},
+			})
+			require.Nil(t, input)
+			require.ErrorContains(t, err, `host status "`+string(status)+`"`)
+			advice := flyerr.GetErrorSuggestion(err)
+			require.Contains(t, advice, "fly machine status ab1234567890 -a my-cool-app")
+			if status == fly.HostStatusUnknown {
+				require.Contains(t, advice, "Fly couldn't determine whether the host is reachable. This may be temporary")
+				require.NotContains(t, advice, "If you can't wait for the host to recover")
+			} else {
+				require.Contains(t, advice, "If you can't wait for the host to recover, use a snapshot or an existing fork only if it contains the data you need")
+				require.NotContains(t, advice, "couldn't determine whether the host is reachable")
+			}
+			require.Contains(t, advice, "fly volumes snapshots list vol_attached -a my-cool-app --json")
+			require.Contains(t, advice, "check `created_at` for snapshots with status `created`")
+			require.Contains(t, advice, "Restoring a snapshot excludes writes made after it was taken")
+			require.Contains(t, advice, "If you need newer data or have no usable copy, keep the original Machine and volume and contact Fly Support before replacing either")
+			require.Contains(t, advice, "An empty volume contains none of the original data")
+			require.Contains(t, advice, "https://docs.fly.io/apps/trouble-host-unavailable#apps-with-one-machine-and-an-attached-volume")
+		})
+	}
 
 	// Defensive/future behavior: normal deploy validation currently rejects changing
 	// an attached volume's name before launch inputs are built. If this helper is

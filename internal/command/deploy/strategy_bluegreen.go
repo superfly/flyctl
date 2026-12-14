@@ -488,6 +488,7 @@ func (bg *blueGreen) allMachinesHealthy(stateMap map[string]*fly.HealthCheckStat
 	passed := 0
 
 	bg.healthLock.RLock()
+	defer bg.healthLock.RUnlock()
 	for _, v := range stateMap {
 		// we initialize all machine ids with an empty struct, so all fields are zero'd on init.
 		// without v.hcs.Total != 0, the first call to this function will pass since 0 == 0
@@ -499,7 +500,6 @@ func (bg *blueGreen) allMachinesHealthy(stateMap map[string]*fly.HealthCheckStat
 			passed += 1
 		}
 	}
-	bg.healthLock.RUnlock()
 
 	return passed == len(stateMap)
 }
@@ -508,9 +508,15 @@ func (bg *blueGreen) WaitForGreenMachinesToBeHealthy(ctx context.Context) error 
 	ctx, span := tracing.GetTracer().Start(ctx, "green_machines_health_wait")
 	defer span.End()
 
-	wait := time.NewTicker(bg.timeout)
+	waitCtx, cancel := context.WithTimeoutCause(ctx, bg.timeout, fmt.Errorf("waiting for green machine health: %w", context.DeadlineExceeded))
+	defer cancel()
+	defer func() { tracing.RecordCancellation(waitCtx, span) }()
+
+	// Keep the lookup cause if the health deadline expires before the retry.
+	missing := make(map[string]error) // protected by healthLock
+
 	machineIDToHealthStatus := map[string]*fly.HealthCheckStatus{}
-	errChan := make(chan error)
+	errChan := make(chan error, len(bg.greenMachines))
 	render := bg.renderMachineHealthchecks(machineIDToHealthStatus)
 
 	for _, gm := range bg.greenMachines {
@@ -543,73 +549,92 @@ func (bg *blueGreen) WaitForGreenMachinesToBeHealthy(ctx context.Context) error 
 		}
 
 		go func(m machine.LeasableMachine) {
-			waitCtx, cancel := context.WithTimeoutCause(ctx, bg.timeout, fmt.Errorf("waiting for green machine health: %w", context.DeadlineExceeded))
-			defer cancel()
-			defer func() { tracing.RecordCancellation(waitCtx, trace.SpanFromContext(waitCtx)) }()
-
-			interval, gracePeriod := m.GetMinIntervalAndMinGracePeriod()
-
-			time.Sleep(gracePeriod)
-
+			id := m.Machine().ID
+			interval, delay := m.GetMinIntervalAndMinGracePeriod()
+			// Only this deployment's newly created greens get extra reads on 404.
+			notFoundRetries := 2
 			for {
-				updateMachine, err := bg.flaps.Get(waitCtx, bg.app.Name, m.Machine().ID)
+				select {
+				case <-waitCtx.Done():
+					return
+				case <-time.After(delay):
+				}
+				if waitCtx.Err() != nil {
+					return
+				}
 
+				updateMachine, err := bg.flaps.Get(waitCtx, bg.app.Name, id)
+				delay = interval
 				switch {
 				case waitCtx.Err() != nil:
-					errChan <- waitCtx.Err()
-
 					return
-				case err != nil && flapsutil.IsTransientFlapsError(err):
-					// Transient Get errors during health polling are common
-					// (e.g. flaps' 408 when its call to flyd times out).
-					// Keep polling — the wait context caps total time.
-					time.Sleep(interval)
+				case errors.Is(err, flaps.ErrFlapsNotFound):
+					err = fmt.Errorf("green Machine %s not found during health check: %w", id, err)
+					bg.healthLock.Lock()
+					missing[id] = err
+					bg.healthLock.Unlock()
+					if notFoundRetries == 0 {
+						errChan <- err
+						return
+					}
+					notFoundRetries--
+					delay = 500 * time.Millisecond
 
+					continue
+				case flapsutil.IsTransientFlapsError(err):
 					continue
 				case err != nil:
 					errChan <- err
-
 					return
 				}
 
 				status := updateMachine.AllHealthChecks()
 				bg.healthLock.Lock()
+				delete(missing, id)
 				machineIDToHealthStatus[m.FormattedMachineId()] = status
 				bg.healthLock.Unlock()
 
 				if (status.Total == status.Passing) && (status.Total != 0) {
 					return
 				}
-
-				time.Sleep(interval)
 			}
 		}(gm.leasableMachine)
 	}
 
+	tick := time.NewTicker(90 * time.Millisecond)
+	defer tick.Stop()
 	for {
-
-		if bg.allMachinesHealthy(machineIDToHealthStatus) {
-			render()
-
-			break
+		waitErr := waitCtx.Err()
+		if waitErr == context.Canceled {
+			return waitErr
 		}
+		if ctx.Err() == nil && bg.allMachinesHealthy(machineIDToHealthStatus) {
+			render()
+			return nil
+		}
+		if waitErr != nil {
+			if ctx.Err() == nil {
+				waitErr = ErrWaitTimeout
+			}
+			bg.healthLock.RLock()
+			defer bg.healthLock.RUnlock()
+			for _, err := range missing {
+				waitErr = errors.Join(waitErr, err)
+			}
 
-		if bg.isAborted() {
-			return ErrAborted
+			return waitErr
 		}
 
 		select {
+		case <-bg.aborted:
+			return ErrAborted
 		case err := <-errChan:
 			return err
-		case <-wait.C:
-			return ErrWaitTimeout
-		default:
-			time.Sleep(90 * time.Millisecond)
+		case <-waitCtx.Done():
+		case <-tick.C:
 			render()
 		}
 	}
-
-	return nil
 }
 
 func (bg *blueGreen) MarkGreenMachinesAsReadyForTraffic(ctx context.Context) error {
@@ -1234,15 +1259,22 @@ func (bg *blueGreen) Rollback(ctx context.Context, err error) error {
 
 	if bg.CanDestroyGreenMachines(err) {
 		fmt.Fprintf(bg.io.ErrOut, "\nRolling back failed deployment\n")
+		var cleanupErrors []error
 		for _, mach := range bg.greenMachines.machines() {
-			err := mach.Destroy(ctx, true)
-			if err != nil {
+			if err := ctx.Err(); err != nil {
+				cleanupErrors = append(cleanupErrors, fmt.Errorf("skipped green machine %s: %w", mach.Machine().ID, err))
+				continue
+			}
+			if err := mach.Destroy(ctx, true); err != nil {
+				err = fmt.Errorf("could not destroy green machine %s: %w", mach.Machine().ID, err)
 				tracing.RecordError(ctx, span, err, "failed to destroy green machine")
-
-				return err
+				cleanupErrors = append(cleanupErrors, err)
+				continue
 			}
 			fmt.Fprintf(bg.io.ErrOut, "  Deleted machine %s\n", bg.colorize.Bold(mach.FormattedMachineId()))
 		}
+
+		return errors.Join(cleanupErrors...)
 	}
 
 	return nil
@@ -1479,8 +1511,8 @@ attemptsLoop:
 			if launchErr == nil {
 				return created, nil
 			}
-			lookupOnly = launchOutcomeUnknown(launchErr)
-			if !lookupOnly && !launchFailedBeforeSend(launchErr) && !flapsutil.IsTransientFlapsError(launchErr) {
+			lookupOnly = machineWriteOutcomeUnknown(launchErr)
+			if !lookupOnly && !failedBeforeSend(launchErr) && !flapsutil.IsTransientFlapsError(launchErr) {
 				return nil, launchErr
 			}
 		}

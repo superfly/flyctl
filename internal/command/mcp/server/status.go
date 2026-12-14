@@ -3,6 +3,7 @@ package mcpServer
 var StatusCommands = []FlyCommand{
 	{
 		ToolName:        "fly-status",
+		Access:          ToolAccessReadOnly,
 		ToolDescription: "Get status of a Fly.io app",
 		ToolArgs: map[string]FlyArg{
 			"app": {

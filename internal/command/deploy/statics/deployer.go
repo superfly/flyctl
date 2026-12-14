@@ -3,7 +3,7 @@ package statics
 import (
 	"context"
 	"fmt"
-	"path"
+	"os"
 	"slices"
 	"strconv"
 	"strings"
@@ -193,6 +193,42 @@ func (deployer *DeployerState) deleteOldStatics(ctx context.Context, appName str
 
 // Push statics to the tigris bucket.
 func (deployer *DeployerState) Push(ctx context.Context) (err error) {
+	type staticUpload struct {
+		static    appconfig.Static
+		dest      string
+		localPath string
+		root      *os.Root
+		files     []string
+	}
+
+	var uploads []staticUpload
+	staticNum := 0
+	for _, static := range deployer.originalStatics {
+		if !StaticIsCandidateForTigrisPush(static) {
+			continue
+		}
+		root, files, err := openStaticFiles(static.GuestPath)
+		if err != nil {
+			for _, upload := range uploads {
+				_ = upload.root.Close()
+			}
+
+			return err
+		}
+		uploads = append(uploads, staticUpload{
+			static:    static,
+			dest:      fmt.Sprintf("%s/%d/", deployer.root, staticNum),
+			localPath: static.GuestPath,
+			root:      root,
+			files:     files,
+		})
+		staticNum++
+	}
+	defer func() {
+		for _, upload := range uploads {
+			_ = upload.root.Close()
+		}
+	}()
 
 	defer func() {
 		panicErr := recover()
@@ -204,15 +240,8 @@ func (deployer *DeployerState) Push(ctx context.Context) (err error) {
 		}
 	}()
 
-	staticNum := 0
-	for _, static := range deployer.originalStatics {
-		if !StaticIsCandidateForTigrisPush(static) {
-			continue
-		}
-		dest := fmt.Sprintf("%s/%d/", deployer.root, staticNum)
-		staticNum += 1
-
-		err = deployer.uploadDirectory(ctx, dest, path.Clean(static.GuestPath))
+	for _, upload := range uploads {
+		err = deployer.uploadDirectory(ctx, upload.dest, upload.localPath, upload.root, upload.files)
 		if err != nil {
 			return err
 		}
@@ -220,10 +249,10 @@ func (deployer *DeployerState) Push(ctx context.Context) (err error) {
 		// TODO(allison): This is a temporary workaround.
 		//                When they're available, we want to swap over to virtual services.
 		deployer.appConfig.Statics = append(deployer.appConfig.Statics, appconfig.Static{
-			GuestPath:     "/" + dest,
-			UrlPrefix:     static.UrlPrefix,
+			GuestPath:     "/" + upload.dest,
+			UrlPrefix:     upload.static.UrlPrefix,
 			TigrisBucket:  deployer.bucket,
-			IndexDocument: static.IndexDocument,
+			IndexDocument: upload.static.IndexDocument,
 		})
 	}
 

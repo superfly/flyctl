@@ -187,7 +187,7 @@ func singleDestroyRun(ctx context.Context, machine *fly.Machine) error {
 // checkDestroyable returns why machine can't be destroyed in its state, or nil.
 func checkDestroyable(machine *fly.Machine, force bool) error {
 	switch machine.State {
-	case "stopped", "suspended":
+	case "stopped", "suspended", "archived":
 		return nil
 	case "destroyed":
 		return fmt.Errorf("machine %s has already been destroyed", machine.ID)
@@ -197,7 +197,7 @@ func checkDestroyable(machine *fly.Machine, force bool) error {
 		}
 	default:
 		if !force {
-			return fmt.Errorf("machine %s is in a %s state and cannot be destroyed since it is not stopped or suspended, either stop first or use --force flag", machine.ID, machine.State)
+			return fmt.Errorf("machine %s is in a %s state and cannot be destroyed since it is not stopped, suspended or archived, either stop first or use --force flag", machine.ID, machine.State)
 		}
 	}
 
@@ -222,11 +222,7 @@ func Destroy(ctx context.Context, appName string, machine *fly.Machine, force bo
 
 	err := flapsClient.Destroy(ctx, appName, input, machine.LeaseNonce)
 	if err != nil {
-		if err := rewriteMachineNotFoundErrors(ctx, err, machine.ID); err != nil {
-			return err
-		}
-
-		return fmt.Errorf("could not destroy machine %s: %w", machine.ID, err)
+		return machineLookupError(ctx, appName, fmt.Errorf("could not destroy machine %s: %w", machine.ID, err))
 	}
 
 	// Best effort post-deletion hook.

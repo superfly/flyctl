@@ -159,6 +159,26 @@ func (state *launchState) satisfyScannerBeforeDb(ctx context.Context) error {
 	return nil
 }
 
+// satisfyScannerBeforeLaunch runs approved project commands before flyctl
+// creates any remote resources for the launch.
+func (state *launchState) satisfyScannerBeforeLaunch(ctx context.Context) error {
+	if state.sourceInfo == nil {
+		return nil
+	}
+	if state.sourceInfo.PreLaunchCallback != nil {
+		if err := state.sourceInfo.PreLaunchCallback(); err != nil {
+			return err
+		}
+	}
+	for _, cmd := range state.sourceInfo.PreLaunchCommands {
+		if err := execInitCommand(ctx, state.workingDir, cmd); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 // satisfyScannerBeforeDb performs operations that the scanner requests that must be done after databases are created
 func (state *launchState) satisfyScannerAfterDb(ctx context.Context) error {
 	if err := state.scannerRunCallback(ctx); err != nil {
@@ -329,7 +349,7 @@ func (state *launchState) scannerRunCallback(ctx context.Context) error {
 func (state *launchState) scannerRunInitCommands(ctx context.Context) error {
 	if state.sourceInfo != nil && len(state.sourceInfo.InitCommands) > 0 {
 		for _, cmd := range state.sourceInfo.InitCommands {
-			if err := execInitCommand(ctx, cmd); err != nil {
+			if err := execInitCommand(ctx, state.workingDir, cmd); err != nil {
 				return err
 			}
 		}
@@ -344,26 +364,34 @@ func (state *launchState) scannerRunInitCommands(ctx context.Context) error {
 	return nil
 }
 
-func execInitCommand(ctx context.Context, command scanner.InitCommand) (err error) {
+func execInitCommand(ctx context.Context, workingDir string, command scanner.InitCommand) error {
+	return execInitCommandWithLookPath(ctx, workingDir, command, exec.LookPath)
+}
+
+func execInitCommandWithLookPath(ctx context.Context, workingDir string, command scanner.InitCommand, lookPath func(string) (string, error)) (err error) {
 	io := iostreams.FromContext(ctx)
 
-	binary, err := exec.LookPath(command.Command)
+	binary, err := lookPath(command.Command)
 	if err != nil {
 		return fmt.Errorf("%s not found in $PATH - make sure app dependencies are installed and try again", command.Command)
 	}
 	fmt.Fprintln(io.Out, command.Description)
-	// Run a requested generator command, for example to generate a Dockerfile
-	cmd := exec.CommandContext(ctx, binary, command.Args...)
 
-	if err = cmd.Start(); err != nil {
-		return err
+	attempts := max(command.Attempts, 1)
+	// Run a requested generator command, for example to generate a Dockerfile.
+	var cmd *exec.Cmd
+	for range attempts {
+		cmd = exec.CommandContext(ctx, binary, command.Args...)
+		cmd.Dir = workingDir
+		cmd.Stdin = io.In
+		cmd.Stdout = io.Out
+		cmd.Stderr = io.ErrOut
+		if err = cmd.Run(); err == nil {
+			return nil
+		}
 	}
 
-	if err = cmd.Wait(); err != nil {
-		err = fmt.Errorf("failed running %s: %w ", cmd.String(), err)
-	}
-
-	return err
+	return fmt.Errorf("failed running %s: %w ", cmd.String(), err)
 }
 
 func (state *launchState) scannerSetAppconfig(ctx context.Context) error {

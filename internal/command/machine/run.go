@@ -305,7 +305,7 @@ starting it, use ` + "`fly machine create`" + `.`
 		},
 		flag.String{
 			Name:        "container",
-			Description: "Container to update with the new image, files, etc; defaults to \"app\" or the first container in the config.",
+			Description: "Container whose image to set; defaults to \"app\" or the first container in the config. File flags apply to the Machine's top-level config, not this container.",
 			Hidden:      false,
 		},
 	)
@@ -352,6 +352,7 @@ needs a terminal. Start the machine later with ` + "`fly machine start`" + `.`
 	_ = cmd.Flags().MarkDeprecated("cachedrive-size", "use --cache-disk-size instead")
 	_ = cmd.Flags().MarkDeprecated("standby-for", standbyForDeprecation)
 	_ = cmd.Flags().MarkDeprecated("use-zstd", "it is ignored")
+	_ = cmd.Flags().MarkDeprecated("detach", "it is ignored by fly machine create, which does not start the Machine or wait for health checks")
 
 	return cmd
 }
@@ -366,13 +367,12 @@ func runMachineCreate(ctx context.Context) error {
 	return runMachineRun(context.WithValue(ctx, createCommandCtxKey, true))
 }
 
-func runMachineRun(ctx context.Context) error {
+func runMachineRun(ctx context.Context) (err error) {
 	var (
 		appName  = appconfig.NameFromContext(ctx)
 		client   = flyutil.ClientFromContext(ctx)
 		io       = iostreams.FromContext(ctx)
 		colorize = io.ColorScheme()
-		err      error
 		app      *flaps.App
 		isCreate = false
 		interact = false
@@ -391,12 +391,19 @@ func runMachineRun(ctx context.Context) error {
 
 	switch {
 	case interact && appName != "":
-		app, err = flapsutil.ClientFromContext(ctx).GetApp(ctx, appName)
+		app, err = tracing.WorkflowStepWithCode(ctx, "lookup_app", tracing.WorkflowErrorAppLookup, func(ctx context.Context) (*flaps.App, error) {
+			return flapsutil.ClientFromContext(ctx).GetApp(ctx, appName)
+		})
 		if err != nil {
 			return err
 		}
 
 	case interact && appName == "":
+		// Generated shell app names contain the organization ID.
+		defer func() {
+			err = flapsutil.WithAuthorizationHint(ctx, err, "Using an interactive shell app.",
+				"Check that the token allows this operation on the shell app.")
+		}()
 		app, err = getOrCreateEphemeralShellApp(ctx)
 		if err != nil {
 			return err
@@ -413,7 +420,9 @@ func runMachineRun(ctx context.Context) error {
 		}
 
 	default:
-		app, err = flapsutil.ClientFromContext(ctx).GetApp(ctx, appName)
+		app, err = tracing.WorkflowStepWithCode(ctx, "lookup_app", tracing.WorkflowErrorAppLookup, func(ctx context.Context) (*flaps.App, error) {
+			return flapsutil.ClientFromContext(ctx).GetApp(ctx, appName)
+		})
 		var notFound *flaps.FlapsError
 		if errors.As(err, &notFound) && notFound.ResponseStatusCode == http.StatusNotFound {
 			app, err = createApp(ctx, fmt.Sprintf("App '%s' does not exist, would you like to create it?", appName), appName)
@@ -430,6 +439,10 @@ func runMachineRun(ctx context.Context) error {
 		}
 	}
 
+	if appName == "" && !interact {
+		// A prompted name isn't available during command preparation.
+		defer func() { err = flapsutil.WithAppAuthorizationHint(ctx, err, app.Name, "prompt") }()
+	}
 	network := flapsutil.NetworkName(app)
 
 	machineConf := &fly.MachineConfig{
@@ -439,7 +452,7 @@ func runMachineRun(ctx context.Context) error {
 		},
 	}
 
-	minvers, err := appsecrets.GetMinvers(app.Name)
+	minvers, err := tracing.WorkflowStepWithCode(ctx, "lookup_secrets", tracing.WorkflowErrorConfigurationRead, func(context.Context) (*uint64, error) { return appsecrets.GetMinvers(app.Name) })
 	if err != nil {
 		return err
 	}
@@ -464,7 +477,7 @@ func runMachineRun(ctx context.Context) error {
 		return fmt.Errorf("to update an existing machine, use 'flyctl machine update'")
 	}
 
-	machineConf, err = tracing.WorkflowStep(ctx, "prepare_image", func(ctx context.Context) (*fly.MachineConfig, error) {
+	machineConf, err = tracing.WorkflowStepWithCode(ctx, "prepare_image", tracing.WorkflowErrorMachineConfiguration, func(ctx context.Context) (*fly.MachineConfig, error) {
 		return determineMachineConfig(ctx, &determineMachineConfigInput{
 			initialMachineConf: *machineConf,
 			appName:            app.Name,
@@ -628,11 +641,14 @@ func getOrCreateEphemeralShellApp(ctx context.Context) (*flaps.App, error) {
 			Name: shellAppName,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("create interactive shell app: %w", err)
+			return nil, flapsutil.WithAuthorizationHint(ctx, fmt.Errorf("create interactive shell app: %w", err),
+				fmt.Sprintf("Creating an interactive shell app in organization %q.", org.Slug),
+				"An app-scoped token cannot create another app.")
 		}
 
 		if err := flapsClient.WaitForApp(ctx, createdApp.Name); err != nil {
-			return nil, err
+			return nil, flapsutil.WithAuthorizationHint(ctx, err, "Created the interactive shell app, but couldn't read its status.",
+				"Check that the token allows reading the shell app.")
 		}
 		appc = createdApp
 	}
@@ -657,28 +673,31 @@ func createApp(ctx context.Context, message, name string) (*flaps.App, error) {
 		return nil, err
 	}
 
+	source := appconfig.NameSourceFromContext(ctx)
 	if name == "" {
+		source = "prompt"
 		name, err = selectAppName(ctx)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	flapsClient := flapsutil.ClientFromContext(ctx)
-	app, err := flapsClient.CreateApp(ctx, flaps.CreateAppRequest{
+	app, err := flapsutil.CreateApp(ctx, flaps.CreateAppRequest{
 		Name: name,
 		Org:  org.Slug,
-	})
+	}, source)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := flapsClient.WaitForApp(ctx, app.Name); err != nil {
+	if err := flapsutil.WaitForApp(ctx, app.Name); err != nil {
 		return nil, err
 	}
 
 	// The handle from creation lacks the organization and network.
-	return flapsClient.GetApp(ctx, app.Name)
+	fullApp, err := flapsutil.ClientFromContext(ctx).GetApp(ctx, app.Name)
+
+	return fullApp, flapsutil.WithAppAuthorizationHint(ctx, err, app.Name, source)
 }
 
 func parseKVFlag(ctx context.Context, flagName string, initialMap map[string]string) (parsed map[string]string, err error) {
@@ -713,48 +732,48 @@ type determineMachineConfigInput struct {
 	interact           bool
 }
 
+// applyMachineConfig merges --machine-config and returns the container that
+// will receive the resolved image, if this is a multi-container Machine.
+func applyMachineConfig(ctx context.Context, machineConf *fly.MachineConfig, machineFiles []*fly.File, hasImage bool) (*fly.ContainerConfig, error) {
+	containerName := flag.GetString(ctx, "container")
+	if mc := flag.GetString(ctx, "machine-config"); mc != "" {
+		overrides := config.MachineOverrides{Files: machineFiles, Container: containerName, HasImage: hasImage}
+		if err := config.ParseConfigWithOverrides(machineConf, mc, overrides); err != nil {
+			return nil, err
+		}
+	}
+
+	if len(machineConf.Containers) == 0 {
+		return nil, nil
+	}
+	index := config.ImageContainerIndex(containerName, len(machineConf.Containers), func(i int) string {
+		return machineConf.Containers[i].Name
+	})
+	if index < 0 {
+		return nil, fmt.Errorf("container %q not found", containerName)
+	}
+
+	return machineConf.Containers[index], nil
+}
+
 func determineMachineConfig(
 	ctx context.Context,
 	input *determineMachineConfigInput,
 ) (*fly.MachineConfig, error) {
 	machineConf := mach.CloneConfig(&input.initialMachineConf)
 
-	if mc := flag.GetString(ctx, "machine-config"); mc != "" {
-		if err := config.ParseConfig(machineConf, mc); err != nil {
-			return nil, err
-		}
+	machineFiles, err := command.FilesFromCommand(ctx)
+	if err != nil {
+		return machineConf, err
 	}
-
-	// identify the container to use
-	// if no container is specified, look for "app" or the first container
-	var container *fly.ContainerConfig
-	if len(machineConf.Containers) > 0 {
-		match := flag.GetString(ctx, "container")
-		if match == "" {
-			match = "app"
-		}
-
-		for _, c := range machineConf.Containers {
-			if c.Name == match {
-				container = c
-
-				break
-			}
-		}
-
-		if container == nil {
-			if flag.GetString(ctx, "container") != "" {
-				return nil, fmt.Errorf("container %q not found", flag.GetString(ctx, "container"))
-			} else {
-				container = machineConf.Containers[0]
-			}
-		}
-	}
-
-	var err error
-	machineConf.Guest, err = flag.GetMachineGuest(ctx, machineConf.Guest)
+	container, err := applyMachineConfig(ctx, machineConf, machineFiles, input.imageOrPath != "")
 	if err != nil {
 		return nil, err
+	}
+
+	machineConf.Guest, err = flag.GetMachineGuest(ctx, machineConf.Guest)
+	if err != nil {
+		return nil, tracing.WithWorkflowErrorCode(err, tracing.WorkflowErrorMachineConfigurationInvalid)
 	}
 
 	if len(flag.GetStringArray(ctx, "kernel-arg")) != 0 {
@@ -776,17 +795,17 @@ func determineMachineConfig(
 			case "restart":
 				machineConf.Rootfs.Persist = fly.MachinePersistRootfsRestart
 			default:
-				return machineConf, fmt.Errorf("invalid rootfs-persist value, must be one of: never, always, restart")
+				return machineConf, tracing.WithWorkflowErrorCode(fmt.Errorf("invalid rootfs-persist value, must be one of: never, always, restart"), tracing.WorkflowErrorMachineConfigurationInvalid)
 			}
 		}
 
 		if flag.IsSpecified(ctx, "rootfs-size") {
 			sizeGB, err := helpers.ParseSize(flag.GetString(ctx, "rootfs-size"), units.RAMInBytes, units.GiB)
 			if err != nil {
-				return machineConf, fmt.Errorf("invalid rootfs size: %w", err)
+				return machineConf, tracing.WithWorkflowErrorCode(fmt.Errorf("invalid rootfs size: %w", err), tracing.WorkflowErrorMachineConfigurationInvalid)
 			}
 			if sizeGB < 0 {
-				return machineConf, fmt.Errorf("--rootfs-size must not be negative")
+				return machineConf, tracing.WithWorkflowErrorCode(fmt.Errorf("--rootfs-size must not be negative"), tracing.WorkflowErrorMachineConfigurationInvalid)
 			}
 			machineConf.Rootfs.SizeGB = uint64(sizeGB)
 		}
@@ -796,10 +815,10 @@ func determineMachineConfig(
 	if flag.IsSpecified(ctx, "swap-size") {
 		sizeMB, err := helpers.ParseSize(flag.GetString(ctx, "swap-size"), units.RAMInBytes, units.MiB)
 		if err != nil {
-			return machineConf, fmt.Errorf("invalid swap size: %w", err)
+			return machineConf, tracing.WithWorkflowErrorCode(fmt.Errorf("invalid swap size: %w", err), tracing.WorkflowErrorMachineConfigurationInvalid)
 		}
 		if sizeMB <= 0 {
-			return machineConf, fmt.Errorf("--swap-size must be greater than zero")
+			return machineConf, tracing.WithWorkflowErrorCode(fmt.Errorf("--swap-size must be greater than zero"), tracing.WorkflowErrorMachineConfigurationInvalid)
 		}
 		machineConf.Init.SwapSizeMB = new(sizeMB)
 	}
@@ -833,7 +852,7 @@ func determineMachineConfig(
 			default:
 				split, err := shlex.Split(command)
 				if err != nil {
-					return machineConf, errors.Wrap(err, "invalid command")
+					return machineConf, tracing.WithWorkflowErrorCode(errors.Wrap(err, "invalid command"), tracing.WorkflowErrorMachineConfigurationInvalid)
 				}
 				machineConf.Init.Cmd = split
 			}
@@ -877,7 +896,7 @@ func determineMachineConfig(
 	if entrypoint := flag.GetString(ctx, "entrypoint"); entrypoint != "" {
 		splitted, err := shlex.Split(entrypoint)
 		if err != nil {
-			return machineConf, errors.Wrap(err, "invalid entrypoint")
+			return machineConf, tracing.WithWorkflowErrorCode(errors.Wrap(err, "invalid entrypoint"), tracing.WorkflowErrorMachineConfigurationInvalid)
 		}
 		machineConf.Init.Entrypoint = splitted
 	}
@@ -918,7 +937,7 @@ func determineMachineConfig(
 			}
 		}
 	default:
-		return machineConf, errors.New("invalid restart provided")
+		return machineConf, tracing.WithWorkflowErrorCode(errors.New("invalid restart provided"), tracing.WorkflowErrorMachineConfigurationInvalid)
 	}
 
 	machineConf.Mounts, err = command.DetermineMounts(ctx, input.appName, machineConf.Mounts, input.region)
@@ -975,11 +994,7 @@ func determineMachineConfig(
 
 	applyStandbyForFlag(ctx, machineConf)
 
-	machineFiles, err := command.FilesFromCommand(ctx)
-	if err != nil {
-		return machineConf, err
-	}
-	fly.MergeFiles(machineConf, machineFiles)
+	machineConf.Files = mach.ApplyFileOverrides(machineConf.Files, machineFiles)
 
 	return machineConf, nil
 }

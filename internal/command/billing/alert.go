@@ -23,7 +23,7 @@ func newAlert() *cobra.Command {
 	const (
 		short = "Show the organization's spend alert"
 		long  = `Show the organization's spend alert. Fly.io emails the org's admins and
-billing email when this month's usage invoice, after credits, reaches 90% and
+billing email when this month's usage before credits reaches 90% and
 100% of the amount. The alert stops nothing. Org admins only.`
 	)
 
@@ -79,7 +79,7 @@ func runAlert(ctx context.Context) error {
 	}
 
 	fmt.Fprintf(io.Out, "Spend alert:  %s\n", money(alert.AmountCents))
-	fmt.Fprintf(io.Out, "Emails:       at %s (90%%) and %s of this month's invoice, after credits\n",
+	fmt.Fprintf(io.Out, "Emails:       at %s (90%%) and %s of this month's usage before credits\n",
 		money(alert.ApproachingCents), money(alert.AmountCents))
 	fmt.Fprintf(io.Out, "To:           %s's admins and billing email\n", org.RawSlug)
 	fmt.Fprintf(io.Out, "This month:   %s %s, %s %s\n",
@@ -110,7 +110,7 @@ func runAlertSet(ctx context.Context) error {
 	}
 
 	amount := money(dollars * 100)
-	fmt.Fprintf(io.Out, "Spend alert set to %s. We email %s's admins and billing email at %s and at %s of this month's invoice, after credits.\n",
+	fmt.Fprintf(io.Out, "Spend alert set to %s. We email %s's admins and billing email at %s and at %s of this month's usage before credits.\n",
 		amount, org.RawSlug, money(dollars*90), amount)
 	fmt.Fprintf(io.Out, "Usage takes time to reach billing, so an email can come late. If this month is already past %s, the email goes out now.\n", amount)
 

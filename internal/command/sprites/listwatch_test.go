@@ -381,11 +381,9 @@ func TestListWatchGivesUpOnFailingFeed(t *testing.T) {
 // is given up on for polling too.
 func TestListWatchGivesUpWhenListingKeepsFailing(t *testing.T) {
 	fastFeedRetries(t)
-	feedFirstGiveUp = 50 * time.Millisecond
+	feedFirstGiveUp = 0
 
-	var feeds, ok atomic.Int32
-
-	start := time.Now()
+	var feeds, lists atomic.Int32
 
 	e := watchUntil(t, func(cancel context.CancelFunc, w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -396,14 +394,14 @@ func TestListWatchGivesUpWhenListingKeepsFailing(t *testing.T) {
 			w.(http.Flusher).Flush()
 			<-r.Context().Done()
 		case "/v1/sprites":
-			// Fails until watch has had time to give up on the feed.
-			if time.Since(start) < 150*time.Millisecond {
+			// Two failed listings make the watch give up on the feed.
+			if lists.Add(1) <= 2 {
 				w.WriteHeader(http.StatusServiceUnavailable)
 				return
 			}
 
 			// Stop after the first polled list is drawn.
-			if ok.Add(1) == 2 {
+			if lists.Load() == 4 {
 				cancel()
 			}
 
@@ -411,7 +409,8 @@ func TestListWatchGivesUpWhenListingKeepsFailing(t *testing.T) {
 		}
 	})
 
-	assert.Greater(t, feeds.Load(), int32(1))
+	assert.EqualValues(t, 2, feeds.Load())
+	assert.EqualValues(t, 4, lists.Load())
 	assert.Contains(t, e.out.String(), "the change feed is not available")
 }
 

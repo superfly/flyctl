@@ -8,6 +8,7 @@ import (
 var AppCommands = []FlyCommand{
 	{
 		ToolName:        "fly-apps-create",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Create a new Fly.io app.  If you don't specify a name, one will be generated for you.",
 		ToolArgs: map[string]FlyArg{
 			"name": {
@@ -52,6 +53,7 @@ var AppCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-apps-destroy",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Destroy a Fly.io app.  All machines and volumes will be destroyed.",
 		ToolArgs: map[string]FlyArg{
 			"name": {
@@ -78,6 +80,7 @@ var AppCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-apps-list",
+		Access:          ToolAccessReadOnly,
 		ToolDescription: "List all Fly.io apps in the organization",
 		ToolArgs: map[string]FlyArg{
 			"org": {
@@ -102,6 +105,7 @@ var AppCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-apps-move",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Move a Fly.io app to a different organization",
 		ToolArgs: map[string]FlyArg{
 			"name": {
@@ -148,6 +152,7 @@ var AppCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-apps-releases",
+		Access:          ToolAccessReadOnly,
 		ToolDescription: "List all releases for a Fly.io app, including type, when, success/fail and which user triggered the release.",
 		ToolArgs: map[string]FlyArg{
 			"name": {
@@ -174,6 +179,7 @@ var AppCommands = []FlyCommand{
 
 	{
 		ToolName:        "fly-apps-restart",
+		Access:          ToolAccessMutating,
 		ToolDescription: "Restart a Fly.io app. Perform a rolling restart against all running Machines.",
 		ToolArgs: map[string]FlyArg{
 			"name": {

@@ -24,6 +24,11 @@ func TestDeprecatedFlagsKeepStdoutClean(t *testing.T) {
 		{[]string{"tokens", "debug"}, []string{"-f", "ignored"}, "file"},
 		{[]string{"ssh", "sftp", "find"}, []string{"--tty"}, "tty"},
 		{[]string{"deploy"}, []string{"--now"}, "now"},
+		{[]string{"machine", "create"}, []string{"nginx", "--detach"}, "detach"},
+		{[]string{"machine", "update"}, []string{"--detach"}, "detach"},
+		{[]string{"machine", "restart"}, []string{"--force"}, "force"},
+		{[]string{"postgres", "config", "update"}, []string{"--detach"}, "detach"},
+		{[]string{"postgres", "backup", "restore"}, []string{"restored-app", "--detach"}, "detach"},
 	} {
 		t.Run(strings.Join(append(append([]string{}, tc.path...), tc.args...), " "), func(t *testing.T) {
 			root := New()

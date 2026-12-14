@@ -63,6 +63,7 @@ the private network are rejected.
 
 	cmd := command.New(usage, short, long, runWrap)
 	cmd.Args = cobra.ExactArgs(0)
+	cmd.Hidden = true
 
 	flag.Add(cmd,
 		flag.Int{

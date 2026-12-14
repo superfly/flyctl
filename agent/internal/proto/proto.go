@@ -39,6 +39,11 @@ func Write(w io.Writer, verb string, args ...string) (err error) {
 		if _, err = io.WriteString(w, " "); err != nil {
 			break
 		}
+		// For a trailing empty argument the frame is complete and the
+		// peer may already have closed the socket.
+		if arg == "" {
+			continue
+		}
 		if _, err = io.WriteString(w, arg); err != nil {
 			break
 		}

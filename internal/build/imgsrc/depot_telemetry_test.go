@@ -26,6 +26,7 @@ import (
 
 	cliv1 "github.com/depot/depot-go/proto/depot/cli/v1"
 	control "github.com/moby/buildkit/api/services/control"
+	"github.com/moby/buildkit/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go/tokens"
@@ -348,6 +349,60 @@ func TestDepotUnknownAuthorityHandshake(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.Equal(t, tc.want, isDepotUnknownAuthorityHandshake(tc.err))
+		})
+	}
+}
+
+func TestDepotTLSHandshakeEOFLimit(t *testing.T) {
+	fakeDepotAPI(t, serveDepotHandshakeEOF(t, "builder.test"))
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	machine, err := acquireDepotWorker(ctx, "local-build", "local-token")
+	require.NoError(t, err)
+	defer func() { require.NoError(t, machine.release()) }()
+
+	var attempts int
+	_, _, err = connectDepotSDKWithRetry(ctx, func(ctx context.Context) (*client.Client, error) {
+		attempts++
+		return machine.buildkitClient(ctx)
+	}, &uiex.BuilderMeta{}, 10*time.Millisecond)
+	require.Error(t, err)
+	require.True(t, isDepotTLSHandshakeEOF(err), err)
+	require.Equal(t, depotTLSHandshakeEOFLimit, attempts)
+	require.NoError(t, ctx.Err())
+}
+
+func TestDepotTLSHandshakeEOFLimitRequiresConsecutiveFailures(t *testing.T) {
+	handshakeEOF := status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: EOF"`)
+	other := status.Error(codes.Unavailable, "worker still starting")
+	var attempts int
+	_, _, err := connectDepotSDKWithRetry(t.Context(), func(context.Context) (*client.Client, error) {
+		attempts++
+		if attempts == depotTLSHandshakeEOFLimit {
+			return nil, other
+		}
+
+		return nil, handshakeEOF
+	}, &uiex.BuilderMeta{}, 0)
+	require.ErrorIs(t, err, handshakeEOF)
+	require.Equal(t, 2*depotTLSHandshakeEOFLimit, attempts)
+}
+
+func TestDepotTLSHandshakeEOF(t *testing.T) {
+	handshakeEOF := status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: EOF"`)
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "production error", err: handshakeEOF, want: true},
+		{name: "wrapped production error", err: fmt.Errorf("connecting to Depot builder: %w", handshakeEOF), want: true},
+		{name: "wrong status", err: status.Error(codes.Unknown, `connection error: desc = "transport: authentication handshake failed: EOF"`)},
+		{name: "other EOF", err: status.Error(codes.Unavailable, "error reading from server: EOF")},
+		{name: "plain text", err: errors.New(`transport: authentication handshake failed: EOF`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, isDepotTLSHandshakeEOF(tc.err))
 		})
 	}
 }

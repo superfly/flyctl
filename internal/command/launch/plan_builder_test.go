@@ -708,6 +708,20 @@ func TestDeprecatedRegionReplacementsAreLive(t *testing.T) {
 func TestNormalizeLoadedManifest(t *testing.T) {
 	const warning = "Warning: region bom is retired, using sin instead\n"
 
+	t.Run("generate overrides the manifest app and its source", func(t *testing.T) {
+		flags := newGenerate().Flags()
+		require.NoError(t, flags.Parse([]string{"plan.json", "--app", "requested", "--org", "owner", "--region", "ord"}))
+		ctx := flagctx.NewContext(context.WithValue(t.Context(), plan.PlanStepKey, "generate"), flags)
+		m := LaunchManifest{Plan: &plan.LaunchPlan{AppName: "original"}}
+
+		normalizeLoadedManifest(ctx, &m)
+
+		require.Equal(t, "requested", m.Plan.AppName)
+		require.Equal(t, "--app", m.PlanSource.appNameSource)
+		require.Equal(t, "owner", m.Plan.OrgSlug)
+		require.Equal(t, "ord", m.Plan.RegionCode)
+	})
+
 	t.Run("moves a retired region", func(t *testing.T) {
 		ctx := newBuildManifestCtx(t)
 		ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
@@ -969,15 +983,15 @@ func TestPlanSummaryRegion(t *testing.T) {
 // it or Ctrl-C at the prompt, records them in launch metrics on one line.
 func TestRecoverableErrorsSummary(t *testing.T) {
 	r := &recoverableErrorBuilder{canEnterUi: true}
-	require.NoError(t, r.tryRecover(recoverableInUiError{errors.New("failed to determine region:\n  invalid region")}))
-	require.NoError(t, r.tryRecover(recoverableInUiError{appNameTakenErr("app")}))
+	require.NoError(t, r.tryRecover(recoverableInUiError{"region", errors.New("failed to determine region:\n  invalid region")}))
+	require.NoError(t, r.tryRecover(recoverableInUiError{"app_name", appNameTakenErr("app")}))
 
 	assert.Equal(t, "failed to determine region: invalid region; app name app is already taken", r.summary())
 	assert.Empty(t, (*recoverableErrorBuilder)(nil).summary())
 	assert.Empty(t, (&recoverableErrorBuilder{}).summary())
 
 	long := &recoverableErrorBuilder{canEnterUi: true}
-	require.NoError(t, long.tryRecover(recoverableInUiError{errors.New(strings.Repeat("€", maxSummaryLen))}))
+	require.NoError(t, long.tryRecover(recoverableInUiError{"region", errors.New(strings.Repeat("€", maxSummaryLen))}))
 	s := long.summary()
 	assert.True(t, utf8.ValidString(s))
 	assert.LessOrEqual(t, len(s), maxSummaryLen+len("…"))
@@ -1003,7 +1017,7 @@ func TestResolveManifestRegion(t *testing.T) {
 		{"", "ord"},
 		{" ANY ", "ord"},
 		{"fra", "fra"},
-		{"qro", "dfw"}, // retired, with a known replacement
+		{"qro", "iad"}, // retired, with a known replacement
 		{"bom", "sin"}, // retired, with a known replacement
 		{"xyz", "fra"},
 	} {

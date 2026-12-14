@@ -9,6 +9,8 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/samber/lo"
+	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
@@ -77,47 +79,41 @@ const (
 //
 // orgRawSlug is accepted for API parity with the previous implementation;
 // region discovery is now driven by the non-org-scoped Machines API region
-// list (mpgutil.AvailableRegions).
+// list (mpgutil.AllRegions, filtered with mpgutil.OpenRegions for the
+// picker and error messages).
 func RunCreate(ctx context.Context, orgRawSlug string, params *CreateClusterParams, planDisplay *CreatePlanDisplay) error {
 	_ = orgRawSlug
 
 	io := iostreams.FromContext(ctx)
 	flapsClient := flapsutil.ClientFromContext(ctx)
 
-	// Get available MPG regions from the public Machines API region list.
-	mpgRegions, err := mpgutil.AvailableRegions(ctx)
+	// Get MPG regions from the public Machines API region list. Deprecated
+	// (closing) regions are never offered, but an explicit --region naming one
+	// goes to the server, which still lets organizations already there in.
+	allMPGRegions, err := mpgutil.AllRegions(ctx)
 	if err != nil {
 		return err
 	}
 
-	if len(mpgRegions) == 0 {
-		return fmt.Errorf("no valid regions found for Managed Postgres")
-	}
-
-	availableCodes := make([]string, len(mpgRegions))
-	for i, region := range mpgRegions {
-		availableCodes[i] = region.Code
-	}
+	mpgRegions := mpgutil.OpenRegions(allMPGRegions)
+	availableCodes := lo.Map(mpgRegions, func(r fly.Region, _ int) string { return r.Code })
 
 	// Check if region was specified via flag
 	regionCode := flag.GetString(ctx, "region")
 	var selectedRegionCode string
 
-	if regionCode != "" {
-		// Find the specified region in the allowed regions
-		var matched bool
-		for _, region := range mpgRegions {
-			if region.Code == regionCode {
-				selectedRegionCode = region.Code
-				matched = true
-
-				break
-			}
+	// An explicit MPG region, deprecated ones included, is left to the server.
+	if regionCode != "" && lo.ContainsBy(allMPGRegions, func(r fly.Region) bool { return r.Code == regionCode }) {
+		selectedRegionCode = regionCode
+	} else {
+		if len(mpgRegions) == 0 {
+			return fmt.Errorf("no valid regions found for Managed Postgres")
 		}
-		if !matched {
+
+		if regionCode != "" {
 			return fmt.Errorf("region %s is not available for Managed Postgres. Available regions: %v (fly platform regions shows them in its MPG column)", regionCode, availableCodes)
 		}
-	} else {
+
 		// Create region options for prompt
 		var regionOptions []string
 		for _, region := range mpgRegions {

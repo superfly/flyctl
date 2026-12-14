@@ -55,6 +55,11 @@ func (state *launchState) Launch(ctx context.Context) (err error) {
 
 	planStep := plan.GetPlanStep(ctx)
 	createdAppName := ""
+	if planStep == "" || planStep == "generate" {
+		if err = state.satisfyScannerBeforeLaunch(ctx); err != nil {
+			return err
+		}
+	}
 
 	if !noCreateApp(ctx) && (planStep == "" || planStep == "create") {
 		app, err := state.createApp(ctx)
@@ -471,41 +476,51 @@ func (state *launchState) updateConfig(ctx context.Context) {
 		appConfig.HTTPService = nil
 	}
 
-	// Apply plan-level compute overrides to all compute configurations
-	// Only set fields that haven't already been set (defensive against updateComputeFromDeprecatedGuestFields)
-	if plan.CPUKind != "" {
-		for i := range appConfig.Compute {
-			if isComputeValid(appConfig.Compute[i]) && appConfig.Compute[i].CPUKind == "" {
-				appConfig.Compute[i].CPUKind = plan.CPUKind
-			}
-		}
-	}
+	applyPlanCompute(appConfig, plan)
+}
 
-	if plan.CPUs != 0 {
-		for i := range appConfig.Compute {
-			if isComputeValid(appConfig.Compute[i]) && appConfig.Compute[i].CPUs == 0 {
-				appConfig.Compute[i].CPUs = plan.CPUs
-			}
+// The plan describes the default group. A size preset already supplies CPU
+// and memory defaults. Writing them back as overrides would pin those values
+// even after the user changes size.
+func applyPlanCompute(cfg *appconfig.Config, p *plan.LaunchPlan) {
+	defaultCompute := cfg.ComputeForGroup(cfg.DefaultProcessName())
+	for _, compute := range cfg.Compute {
+		if compute == nil {
+			continue
 		}
-	}
+		preset := fly.MachinePresets[compute.Size]
+		if preset != nil && compute != defaultCompute {
+			continue
+		}
+		if preset == nil && compute.MachineGuest == nil {
+			continue
+		}
 
-	if plan.MemoryMB != 0 {
-		// The plan's memory describes the default process group, so it is
-		// the final word for that group's compute: a vm_memory edited in a
-		// manifest replaces the `memory` the compute came with. Other
-		// computes only take it when they have no memory of their own.
-		//
-		// It is written as `memory` alone. A memory_mb next to it would win
-		// over `memory`, so a later edit of `memory` would do nothing.
-		defaultCompute := appConfig.ComputeForGroup(appConfig.DefaultProcessName())
-		for _, compute := range appConfig.Compute {
-			if !isComputeValid(compute) || compute.MemoryMB != 0 {
+		setKind := p.CPUKind != "" && (preset == nil || p.CPUKind != preset.CPUKind)
+		setCPUs := p.CPUs != 0 && (preset == nil || p.CPUs != preset.CPUs)
+		if (setKind || setCPUs) && compute.MachineGuest == nil {
+			compute.MachineGuest = &fly.MachineGuest{}
+		}
+		if setKind && compute.CPUKind == "" {
+			compute.CPUKind = p.CPUKind
+		}
+		if setCPUs && compute.CPUs == 0 {
+			compute.CPUs = p.CPUs
+		}
+
+		// An edited vm_memory replaces even an existing memory on the
+		// default group. An explicit memory_mb always takes precedence.
+		if p.MemoryMB == 0 || (compute.MachineGuest != nil && compute.MemoryMB != 0) {
+			continue
+		}
+		if compute.Memory != "" {
+			if compute != defaultCompute || memoryEquals(compute.Memory, p.MemoryMB) {
 				continue
 			}
-			if compute.Memory == "" || (compute == defaultCompute && !memoryEquals(compute.Memory, plan.MemoryMB)) {
-				compute.Memory = memoryString(plan.MemoryMB)
-			}
+		} else if preset != nil && p.MemoryMB == preset.MemoryMB {
+			continue
 		}
+		compute.Memory = memoryString(p.MemoryMB)
 	}
 }
 
@@ -532,6 +547,13 @@ func findFreeAppName(ctx context.Context, prefix string) (string, bool) {
 	return "", false
 }
 
+func (state *launchState) appNameSource() string {
+	if state.PlanSource != nil && state.PlanSource.appNameSource != "" {
+		return state.PlanSource.appNameSource
+	}
+	return "launch plan"
+}
+
 // createApp creates the fly.io app for the plan
 func (state *launchState) createApp(ctx context.Context) (*fly.App, error) {
 	org, err := state.orgCompact(ctx)
@@ -539,11 +561,11 @@ func (state *launchState) createApp(ctx context.Context) (*fly.App, error) {
 		return nil, err
 	}
 
-	flapsClient := flapsutil.ClientFromContext(ctx)
-	app, err := flapsClient.CreateApp(requestauth.WithOrganizations(ctx, org.InternalNumericID), flaps.CreateAppRequest{
+	appCtx := requestauth.WithOrganizations(ctx, org.InternalNumericID)
+	app, err := flapsutil.CreateApp(appCtx, flaps.CreateAppRequest{
 		Name: state.Plan.AppName,
 		Org:  org.Slug,
-	})
+	}, state.appNameSource())
 	if flaps.IsNameTakenError(err) && appNameIsDerived(state.PlanSource) {
 		// The name came from the directory, not from the user, and app names
 		// are global: pick a free one instead of failing the launch.
@@ -561,14 +583,14 @@ func (state *launchState) createApp(ctx context.Context) (*fly.App, error) {
 			state.appConfig.AppName = name
 			state.PlanSource.appNameSource = "generated"
 
-			app, err = flapsClient.CreateApp(requestauth.WithOrganizations(ctx, org.InternalNumericID), flaps.CreateAppRequest{Name: name, Org: org.Slug})
+			app, err = flapsutil.CreateApp(appCtx, flaps.CreateAppRequest{Name: name, Org: org.Slug}, state.appNameSource())
 		}
 	}
 	if err != nil {
 		return nil, err
 	}
 
-	if err := flapsClient.WaitForApp(requestauth.WithOrganizations(ctx, org.InternalNumericID), app.Name); err != nil {
+	if err := flapsutil.WaitForApp(appCtx, app.Name); err != nil {
 		return nil, err
 	}
 

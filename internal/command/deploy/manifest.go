@@ -11,6 +11,7 @@ import (
 	"time"
 
 	fly "github.com/superfly/fly-go"
+	"github.com/superfly/flyctl/helpers"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/sentry"
@@ -19,6 +20,7 @@ import (
 
 type DeployManifest struct {
 	AppName               string
+	StoredRelease         bool                      `json:"stored_release,omitempty"`
 	Config                *appconfig.Config         `json:"config"`
 	DeploymentImage       string                    `json:"deployment_image,omitempty"`
 	Strategy              string                    `json:"strategy,omitempty"`
@@ -57,6 +59,7 @@ func NewManifest(AppName string, config *appconfig.Config, args MachineDeploymen
 	return &DeployManifest{
 		AppName:               AppName,
 		Config:                config,
+		StoredRelease:         config != nil && config.IsStoredRelease(),
 		DeploymentImage:       args.DeploymentImage,
 		Strategy:              args.Strategy,
 		EnvFromFlags:          args.EnvFromFlags,
@@ -96,6 +99,10 @@ func manifestFromReader(r io.Reader) (*DeployManifest, error) {
 		return nil, err
 	}
 
+	if manifest.StoredRelease && manifest.Config != nil {
+		manifest.Config.MarkStoredRelease()
+	}
+
 	return manifest, nil
 }
 
@@ -119,15 +126,12 @@ func (m *DeployManifest) Encode(w io.Writer) error {
 }
 
 func (m *DeployManifest) WriteToFile(filename string) error {
-	file, err := os.Create(filename)
-	if err != nil {
+	var buf bytes.Buffer
+	if err := m.Encode(&buf); err != nil {
 		return err
 	}
-	defer func() {
-		_ = file.Close()
-	}()
 
-	return m.Encode(file)
+	return helpers.WriteFileAtomically(filename, buf.Bytes(), 0o600)
 }
 
 func (m *DeployManifest) ToBase64() (string, error) {
@@ -140,7 +144,12 @@ func (m *DeployManifest) ToBase64() (string, error) {
 	return base64Encoded, nil
 }
 
-func deployFromManifest(ctx context.Context, manifest *DeployManifest) error {
+func deployFromManifest(ctx context.Context, manifest *DeployManifest) (err error) {
+	// The manifest overrides the app selected during command preparation.
+	defer func() {
+		err = flapsutil.WithAppAuthorizationHint(ctx, err, manifest.AppName, "--from-manifest")
+	}()
+
 	var (
 		io = iostreams.FromContext(ctx)
 	)

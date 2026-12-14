@@ -17,6 +17,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -103,12 +104,12 @@ func RunBuiltin(ctx context.Context, connectURL string, options PsqlOptions) err
 
 	scripts, err := options.scripts(ios.In)
 	if err != nil {
-		return err
+		return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorMPGSQLInput)
 	}
 
 	conn, err := pgconn.Connect(ctx, connectURL)
 	if err != nil {
-		return fmt.Errorf("failed to connect to the database: %w", err)
+		return tracing.WithWorkflowErrorFallback(fmt.Errorf("failed to connect to the database: %w", err), tracing.WorkflowErrorMPGConnection)
 	}
 	defer conn.Close(context.WithoutCancel(ctx))
 
@@ -143,7 +144,7 @@ func RunBuiltin(ctx context.Context, connectURL string, options PsqlOptions) err
 			scriptResults = append(scriptResults, res)
 		})
 		if err != nil {
-			runErr = scriptError(err, len(scriptResults))
+			runErr = tracing.WithWorkflowErrorFallback(scriptError(err, len(scriptResults)), tracing.WorkflowErrorMPGSQLExecution)
 			break
 		}
 		if options.JSON {
@@ -163,10 +164,10 @@ func RunBuiltin(ctx context.Context, connectURL string, options PsqlOptions) err
 	}
 	out, err := json.MarshalIndent(results, "", "  ")
 	if err != nil {
-		return errors.Join(runErr, err)
+		return errors.Join(runErr, tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorMPGPsqlIO))
 	}
 	if _, err := fmt.Fprintf(ios.Out, "%s\n", out); err != nil {
-		return errors.Join(runErr, err)
+		return errors.Join(runErr, tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorMPGPsqlIO))
 	}
 
 	return runErr

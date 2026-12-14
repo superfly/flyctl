@@ -42,6 +42,7 @@ jobs:
           - sprites
           - misc
           - harness
+          - apps-process-groups
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-go@v7

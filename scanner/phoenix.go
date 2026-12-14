@@ -4,13 +4,13 @@ import (
 	"bufio"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 
-	"github.com/pkg/errors"
 	"github.com/superfly/flyctl/helpers"
 	"github.com/superfly/flyctl/internal/command/launch/plan"
+	"golang.org/x/mod/semver"
 )
 
 func configurePhoenix(sourceDir string, config *ScannerConfig) (*SourceInfo, error) {
@@ -57,7 +57,8 @@ func configurePhoenix(sourceDir string, config *ScannerConfig) (*SourceInfo, err
 		"PHX_HOST": "APP_FQDN",
 		"PORT":     "8080",
 	}
-	s.InitCommands = []InitCommand{
+	knownReleaseGenerator, supportsReleaseGenerator := phoenixReleaseGeneratorSupport(sourceDir)
+	s.PreLaunchCommands = []InitCommand{
 		{
 			Command:     "mix",
 			Args:        []string{"local.rebar", "--force"},
@@ -65,77 +66,31 @@ func configurePhoenix(sourceDir string, config *ScannerConfig) (*SourceInfo, err
 		},
 		{
 			Command:     "mix",
-			Args:        []string{"deps.get"},
+			Args:        []string{"do", "deps.get,", "compile"},
 			Description: "Installing application dependencies",
 		},
-		{
+	}
+	if !knownReleaseGenerator || supportsReleaseGenerator {
+		s.PreLaunchCommands = append(s.PreLaunchCommands, InitCommand{
 			Command:     "mix",
 			Args:        []string{"phx.gen.release", "--docker"},
 			Description: "Running Docker release generator",
-		},
+		})
 	}
 
-	// This adds support on launch UI for repos with different .tool-versions
+	// Keep project tool installation in the launch phase. Source detection must
+	// not execute repository-controlled code before the user sees the plan.
 	deployTrigger := os.Getenv("DEPLOY_TRIGGER")
 	if deployTrigger == "launch" && helpers.FileExists(filepath.Join(sourceDir, ".tool-versions")) {
-		// Check if asdf is installed
-		if _, err := exec.LookPath("asdf"); err != nil {
-			return nil, errors.New("We detected a .tool-versions file but 'asdf' is not installed or not in PATH. Please install asdf (https://asdf-vm.com/) or remove the .tool-versions file.")
-		}
-
-		// Run asdf install with one retry on failure
-		var cmd *exec.Cmd
-		var err error
-		for range 2 {
-			cmd = exec.Command("asdf", "install")
-			cmd.Stdout = os.Stdout
-			cmd.Stderr = os.Stderr
-			err = cmd.Run()
-			if err == nil {
-				break
-			}
-		}
-		if err != nil {
-			return nil, errors.Wrap(err, "We identified .tool-versions but after running `asdf install` we ran into some errors. Please check that your `asdf install` builds successfully and try again.")
-		}
-
-		// Check if mix is installed after asdf install
-		if _, err := exec.LookPath("mix"); err != nil {
-			return nil, errors.New("After running 'asdf install', the 'mix' command is not available. Please ensure Elixir is properly installed via asdf and in your PATH.")
-		}
-
-		cmd = exec.Command("mix", "local.hex", "--force")
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		err = cmd.Run()
-		if err != nil {
-			return nil, errors.Wrap(err, "After installing your elixir version with asdf we found an error while running `mix local.hex --force`. Please confirm that running this command works locally and try again.")
-		}
-
-		cmd = exec.Command("mix", "local.rebar", "--force")
-		cmd.Stdout = os.Stdout
-		cmd.Stderr = os.Stderr
-		err = cmd.Run()
-		if err != nil {
-			return nil, errors.Wrap(err, "After installing your elixir version with asdf we found an error while running `mix local.rebar --force`. Please confirm that running this command works locally and try again.")
-		}
+		s.PreLaunchCommands = append([]InitCommand{
+			{Command: "asdf", Args: []string{"install"}, Description: "Installing project tool versions", Attempts: 2},
+			{Command: "mix", Args: []string{"local.hex", "--force"}, Description: "Installing Hex"},
+		}, s.PreLaunchCommands...)
 	}
 
-	// We found Phoenix, so check if the project compiles.
-	cmd := exec.Command("mix", "do", "deps.get,", "compile")
-	cmd.Stdout = os.Stdout
-	cmd.Stderr = os.Stderr
-	err := cmd.Run()
-	if err != nil {
-		return nil, errors.Wrap(err, "We've identified an Elixir Project but when attempting to compile it we ran into an error. Please check that your Elixir project builds successfully and try again.")
-	}
-
-	// We found Phoenix, so lets check if its a recent version.
-	releaseCmd := exec.Command("mix", "run", "-e", "true = Code.ensure_loaded?(Mix.Tasks.Phx.Gen.Release)")
-	releaseCmd.Stdout = os.Stdout
-	releaseCmd.Stderr = os.Stderr
-	err = releaseCmd.Run()
-	if err == nil {
+	// Phoenix 1.6.3 introduced the release generator. Read dependency metadata
+	// instead of loading the application while flyctl is still inspecting it.
+	if !knownReleaseGenerator || supportsReleaseGenerator {
 		s.DeployDocs = `
 Your Phoenix app should be ready for deployment!.
 
@@ -185,6 +140,48 @@ a Postgres database.
 	}
 
 	return s, nil
+}
+
+var (
+	phoenixLockVersionPattern = regexp.MustCompile(`"phoenix"\s*:\s*\{\s*:hex\s*,\s*:phoenix\s*,\s*"([^"]+)"`)
+	phoenixRequirementPattern = regexp.MustCompile(`\{\s*:phoenix\s*,\s*"([^"]+)"`)
+	phoenixVersionPattern     = regexp.MustCompile(`[0-9]+\.[0-9]+(?:\.[0-9]+)?(?:-[0-9A-Za-z.-]+)?`)
+)
+
+func phoenixReleaseGeneratorSupport(sourceDir string) (known, supported bool) {
+	if contents, err := os.ReadFile(filepath.Join(sourceDir, "mix.lock")); err == nil {
+		if match := phoenixLockVersionPattern.FindSubmatch(contents); len(match) == 2 {
+			return phoenixVersionSupportsRelease(string(match[1]))
+		}
+	}
+
+	if contents, err := os.ReadFile(filepath.Join(sourceDir, "mix.exs")); err == nil {
+		if match := phoenixRequirementPattern.FindSubmatch(contents); len(match) == 2 {
+			version := phoenixVersionPattern.FindString(string(match[1]))
+			if version != "" {
+				return phoenixVersionSupportsRelease(version)
+			}
+		}
+	}
+
+	return false, false
+}
+
+func phoenixVersionSupportsRelease(version string) (known, supported bool) {
+	base, suffix, hasSuffix := strings.Cut(version, "-")
+	if strings.Count(base, ".") == 1 {
+		base += ".0"
+	}
+	version = base
+	if hasSuffix {
+		version += "-" + suffix
+	}
+	version = "v" + version
+	if !semver.IsValid(version) {
+		return false, false
+	}
+
+	return true, semver.Compare(version, "v1.6.3") >= 0
 }
 
 func PhoenixCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchPlan, flags []string) error {

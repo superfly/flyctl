@@ -125,7 +125,7 @@ func RunPsql(ctx context.Context, psqlPath, connectURL string, options PsqlOptio
 
 	err = cmd.Start()
 	if err != nil {
-		return err
+		return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorMPGPsqlStart)
 	}
 
 	done := make(chan struct{})
@@ -174,7 +174,11 @@ func RunPsql(ctx context.Context, psqlPath, connectURL string, options PsqlOptio
 		}
 	}
 
-	return err
+	if errors.As(err, &exitError) {
+		return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorMPGPsqlExit)
+	}
+
+	return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorMPGPsqlIO)
 }
 
 // waitPsql classifies psql's result from its reaped process state.

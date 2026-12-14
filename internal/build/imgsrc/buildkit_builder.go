@@ -2,17 +2,26 @@ package imgsrc
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"os"
+	"time"
 
 	"github.com/containerd/containerd/api/services/content/v1"
+	"github.com/google/go-containerregistry/pkg/authn"
+	"github.com/google/go-containerregistry/pkg/name"
+	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/google/go-containerregistry/pkg/v1/remote/transport"
 	"github.com/moby/buildkit/client"
+	"github.com/opencontainers/go-digest"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/agent"
 	"github.com/superfly/flyctl/helpers"
 	"github.com/superfly/flyctl/internal/cmdfmt"
+	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyutil"
@@ -136,7 +145,7 @@ func (r *BuildkitBuilder) buildWithBuildkit(ctx context.Context, streams *iostre
 		return nil, err
 	}
 
-	image, err := newDeploymentImage(ctx, buildkitClient, res, opts.Tag, "")
+	image, err := newDeploymentImage(ctx, buildkitClient, res, opts.Tag, "", opts.Publish)
 	if err != nil {
 		return nil, err
 	}
@@ -235,4 +244,45 @@ func readContent(ctx context.Context, contentClient content.ContentClient, desc 
 	}
 
 	return string(data), nil
+}
+
+func readPushedBuildkitManifest(ctx context.Context, tag, manifestDigest string) (string, error) {
+	expected, err := digest.Parse(manifestDigest)
+	if err != nil || expected.Algorithm() != digest.SHA256 {
+		return "", fmt.Errorf("BuildKit did not return a sha256 manifest digest")
+	}
+	ref, err := name.NewTag(tag, name.StrictValidation)
+	if err != nil {
+		return "", err
+	}
+	creds := registryAuth(config.Tokens(ctx).Docker())
+	if ref.RegistryStr() != creds.ServerAddress {
+		return "", fmt.Errorf("registry differs from configured Fly registry")
+	}
+	const manifestWait = 5 * time.Second
+	ctx, cancel := context.WithTimeout(ctx, manifestWait)
+	defer cancel()
+	manifestRef := ref.Context().Digest(expected.String())
+	wait := imageWait{timeout: manifestWait, delay: time.Second, max: 2 * time.Second}
+	// Let the context-aware visibility wait own retries.
+	opts := []remote.Option{
+		remote.WithContext(ctx),
+		remote.WithAuth(&authn.Basic{Username: creds.Username, Password: creds.Password}),
+		remote.WithRetryStatusCodes(),
+		remote.WithRetryPredicate(func(error) bool { return false }),
+	}
+	manifest, err := waitForImage(ctx, "Pushed manifest is not visible yet", wait, io.Discard, func() (*remote.Descriptor, error, bool) {
+		desc, err := remote.Get(manifestRef, opts...)
+		var registryErr *transport.Error
+
+		return desc, err, errors.As(err, &registryErr) && registryErr.StatusCode == http.StatusNotFound
+	})
+	if err != nil {
+		return "", err
+	}
+	if digest.FromBytes(manifest.Manifest) != expected {
+		return "", fmt.Errorf("registry manifest differs from BuildKit digest")
+	}
+
+	return string(manifest.Manifest), nil
 }
