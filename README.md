@@ -69,7 +69,7 @@ fly status
 fly open
 ```
 
-Remote BuildKit builds cannot use private GHCR base images while GHCR returns login-equivalent registry tokens. Flyctl refuses to forward those tokens to the builder.
+For private GHCR base images, run `FLY_BUILD_DOCKER_AUTH=ghcr.io fly deploy` to enable local token exchange. Flyctl refuses login-equivalent tokens, so remote BuildKit builds remain unavailable while GHCR returns them.
 
 Commands use the app named in `fly.toml` in the current directory. Pass `-a <app-name>` to act on a different app.
 
