@@ -42,6 +42,17 @@ type Client interface {
 	RequestMPPChallenge(ctx context.Context, orgSlug string, dollars int) (*uiex.MPPChallenge, error)
 	PayMPP(ctx context.Context, orgSlug string, dollars int, challenge *uiex.MPPChallenge, spt string) (*uiex.MPPPurchase, error)
 
+	// Deployments
+	ListDeployments(ctx context.Context, appName string, limit int, before int64) (*uiex.DeploymentPage, error)
+	GetDeployment(ctx context.Context, appName, id string, wait time.Duration) (*uiex.Deployment, error)
+	GetDeploymentLogs(ctx context.Context, appName, id string, q uiex.DeploymentLogsQuery) (*uiex.DeploymentLogs, error)
+	GetDeploymentDiagnosis(ctx context.Context, appName, id string, lines int) (string, error)
+	CreateDeployment(ctx context.Context, appName string, in uiex.CreateDeploymentRequest) (*uiex.Deployment, error)
+	RetryDeployment(ctx context.Context, appName, id string) (*uiex.Deployment, error)
+	CancelDeployment(ctx context.Context, appName, id string) (*uiex.Deployment, error)
+	GetDeploymentSource(ctx context.Context, appName string) (*uiex.DeploymentSource, error)
+	UpdateDeploymentSource(ctx context.Context, appName string, in uiex.UpdateDeploymentSourceRequest) (*uiex.DeploymentSource, error)
+
 	// Releases
 	GetAllAppsCurrentReleaseTimestamps(ctx context.Context, orgSlug string) (*map[string]time.Time, error)
 	ListReleases(ctx context.Context, appName string, count int) ([]uiex.Release, error)

@@ -39,6 +39,16 @@ type UiexClient struct {
 	GetBillingUsageFunc      func(ctx context.Context, orgSlug string, q uiex.BillingUsageQuery) (*uiex.BillingUsage, time.Duration, error)
 	RequestMPPChallengeFunc  func(ctx context.Context, orgSlug string, dollars int) (*uiex.MPPChallenge, error)
 	PayMPPFunc               func(ctx context.Context, orgSlug string, dollars int, challenge *uiex.MPPChallenge, spt string) (*uiex.MPPPurchase, error)
+
+	ListDeploymentsFunc        func(ctx context.Context, appName string, limit int, before int64) (*uiex.DeploymentPage, error)
+	GetDeploymentFunc          func(ctx context.Context, appName, id string, wait time.Duration) (*uiex.Deployment, error)
+	GetDeploymentLogsFunc      func(ctx context.Context, appName, id string, q uiex.DeploymentLogsQuery) (*uiex.DeploymentLogs, error)
+	GetDeploymentDiagnosisFunc func(ctx context.Context, appName, id string, lines int) (string, error)
+	CreateDeploymentFunc       func(ctx context.Context, appName string, in uiex.CreateDeploymentRequest) (*uiex.Deployment, error)
+	RetryDeploymentFunc        func(ctx context.Context, appName, id string) (*uiex.Deployment, error)
+	CancelDeploymentFunc       func(ctx context.Context, appName, id string) (*uiex.Deployment, error)
+	GetDeploymentSourceFunc    func(ctx context.Context, appName string) (*uiex.DeploymentSource, error)
+	UpdateDeploymentSourceFunc func(ctx context.Context, appName string, in uiex.UpdateDeploymentSourceRequest) (*uiex.DeploymentSource, error)
 }
 
 func (m *UiexClient) BaseURL() *url.URL {
@@ -231,4 +241,76 @@ func (m *UiexClient) PayMPP(ctx context.Context, orgSlug string, dollars int, ch
 	}
 
 	return &uiex.MPPPurchase{AmountCents: dollars * 100, Status: "added"}, nil
+}
+
+func (m *UiexClient) ListDeployments(ctx context.Context, appName string, limit int, before int64) (*uiex.DeploymentPage, error) {
+	if m.ListDeploymentsFunc != nil {
+		return m.ListDeploymentsFunc(ctx, appName, limit, before)
+	}
+
+	return &uiex.DeploymentPage{}, nil
+}
+
+func (m *UiexClient) GetDeployment(ctx context.Context, appName, id string, wait time.Duration) (*uiex.Deployment, error) {
+	if m.GetDeploymentFunc != nil {
+		return m.GetDeploymentFunc(ctx, appName, id, wait)
+	}
+
+	return &uiex.Deployment{}, nil
+}
+
+func (m *UiexClient) GetDeploymentLogs(ctx context.Context, appName, id string, q uiex.DeploymentLogsQuery) (*uiex.DeploymentLogs, error) {
+	if m.GetDeploymentLogsFunc != nil {
+		return m.GetDeploymentLogsFunc(ctx, appName, id, q)
+	}
+
+	return &uiex.DeploymentLogs{}, nil
+}
+
+func (m *UiexClient) GetDeploymentDiagnosis(ctx context.Context, appName, id string, lines int) (string, error) {
+	if m.GetDeploymentDiagnosisFunc != nil {
+		return m.GetDeploymentDiagnosisFunc(ctx, appName, id, lines)
+	}
+
+	return "", nil
+}
+
+func (m *UiexClient) CreateDeployment(ctx context.Context, appName string, in uiex.CreateDeploymentRequest) (*uiex.Deployment, error) {
+	if m.CreateDeploymentFunc != nil {
+		return m.CreateDeploymentFunc(ctx, appName, in)
+	}
+
+	return &uiex.Deployment{}, nil
+}
+
+func (m *UiexClient) RetryDeployment(ctx context.Context, appName, id string) (*uiex.Deployment, error) {
+	if m.RetryDeploymentFunc != nil {
+		return m.RetryDeploymentFunc(ctx, appName, id)
+	}
+
+	return &uiex.Deployment{}, nil
+}
+
+func (m *UiexClient) CancelDeployment(ctx context.Context, appName, id string) (*uiex.Deployment, error) {
+	if m.CancelDeploymentFunc != nil {
+		return m.CancelDeploymentFunc(ctx, appName, id)
+	}
+
+	return &uiex.Deployment{}, nil
+}
+
+func (m *UiexClient) GetDeploymentSource(ctx context.Context, appName string) (*uiex.DeploymentSource, error) {
+	if m.GetDeploymentSourceFunc != nil {
+		return m.GetDeploymentSourceFunc(ctx, appName)
+	}
+
+	return &uiex.DeploymentSource{}, nil
+}
+
+func (m *UiexClient) UpdateDeploymentSource(ctx context.Context, appName string, in uiex.UpdateDeploymentSourceRequest) (*uiex.DeploymentSource, error) {
+	if m.UpdateDeploymentSourceFunc != nil {
+		return m.UpdateDeploymentSourceFunc(ctx, appName, in)
+	}
+
+	return &uiex.DeploymentSource{}, nil
 }

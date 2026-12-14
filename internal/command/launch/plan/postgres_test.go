@@ -20,8 +20,9 @@ import (
 	"github.com/superfly/flyctl/iostreams"
 )
 
-// mockUIEXClient implements uiexutil.Client for testing
-type mockUIEXClient struct{}
+// mockUIEXClient implements uiexutil.Client for testing. The embedded mock
+// answers the methods these tests don't care about.
+type mockUIEXClient struct{ mock.UiexClient }
 
 func (m *mockUIEXClient) BaseURL() *url.URL {
 	return nil
