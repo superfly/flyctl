@@ -48,7 +48,6 @@ jobs:
         env:
           FLY_PREFLIGHT_TEST_ACCESS_TOKEN: ${{ secrets.FLYCTL_PREFLIGHT_CI_FLY_API_TOKEN }}
           FLY_PREFLIGHT_TEST_FLY_ORG: flyctl-ci-preflight
-          FLY_PREFLIGHT_TEST_FLY_REGIONS: ord
           FLY_PREFLIGHT_TEST_APP_PREFIX: gha-${{ github.run_id }}-${{ github.run_attempt }}
           FLY_PREFLIGHT_TEST_NO_PRINT_HISTORY_ON_FAIL: 'true'
           FLY_FIRST_LAUNCH_ARTIFACTS: ${{ runner.temp }}/first-launch
