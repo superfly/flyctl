@@ -76,6 +76,11 @@ func (f *FlyctlTestEnv) WorkDir() string {
 	return f.workDir
 }
 
+// SetWorkDir keeps a starter's build context separate from HOME and tool caches.
+func (f *FlyctlTestEnv) SetWorkDir(dir string) {
+	f.workDir = dir
+}
+
 func (f *FlyctlTestEnv) ID() string {
 	return f.id
 }

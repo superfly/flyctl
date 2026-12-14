@@ -9,7 +9,16 @@ permissions:
   contents: write
 
 jobs:
+  first-launch:
+    if: github.ref == 'refs/heads/master'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/first-launch.yml
+    secrets:
+      FLYCTL_PREFLIGHT_CI_FLY_API_TOKEN: ${{ secrets.FLYCTL_PREFLIGHT_CI_FLY_API_TOKEN }}
+
   release:
+    needs: first-launch
     if: github.ref == 'refs/heads/master'
     runs-on: ubuntu-latest
     steps:
