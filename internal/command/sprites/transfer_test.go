@@ -1029,6 +1029,103 @@ func TestAPICommandKeepsCurlErrors(t *testing.T) {
 	assert.Contains(t, e.errOut.String(), "curl: (7)")
 }
 
+// An HTTP error fails the command, as curl's --fail would, but its body is
+// still printed: it says what went wrong.
+func TestAPICommandFailsOnHTTPErrors(t *testing.T) {
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("curl is not installed")
+	}
+
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"error":"already exists"}`))
+	})
+
+	e := newEnv(t, newAPI(), "/v1/sprites", "-X", "POST", "-d", `{"name":"dev"}`)
+	err := runAPI(e.ctx, testSession(api))
+
+	assert.Equal(t, 22, exitCode(t, err))
+	assert.Equal(t, `{"error":"already exists"}`, e.out.String())
+	assert.Contains(t, e.errOut.String(), "The Sprites API answered with HTTP 409\n")
+
+	// curl's own --fail still works, without the body.
+	e = newEnv(t, newAPI(), "/v1/sprites", "--fail")
+	assert.Equal(t, 22, exitCode(t, runAPI(e.ctx, testSession(api))))
+	assert.Empty(t, e.out.String())
+
+	// A redirect followed to a success is a success.
+	ok := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/sprites" {
+			http.Redirect(w, r, "/v1/sprites/", http.StatusTemporaryRedirect)
+			return
+		}
+
+		writeJSONResponse(w, map[string]any{"sprites": []any{}})
+	})
+
+	e = newEnv(t, newAPI(), "/v1/sprites", "-L", "-i")
+	require.NoError(t, runAPI(e.ctx, testSession(ok)))
+	assert.Contains(t, e.out.String(), `{"sprites":[]}`)
+
+	// One followed to an error is an error: the last status counts.
+	missing := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/sprites" {
+			http.Redirect(w, r, "/v1/sprites/", http.StatusTemporaryRedirect)
+			return
+		}
+
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte("gone"))
+	})
+
+	e = newEnv(t, newAPI(), "/v1/sprites", "-L")
+	assert.Equal(t, 22, exitCode(t, runAPI(e.ctx, testSession(missing))))
+	assert.Equal(t, "gone", e.out.String())
+
+	leftovers, _ := filepath.Glob(filepath.Join(os.TempDir(), "fly-sprites-api-*"))
+	assert.Empty(t, leftovers)
+}
+
+func TestLastHTTPStatus(t *testing.T) {
+	for _, tc := range []struct {
+		headers string
+		want    int
+	}{
+		{"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 404 Not Found\r\nServer: x\r\n\r\n", 404},
+		{"HTTP/2 404\r\ncontent-type: text/plain\r\n\r\n", 404},
+		{"HTTP/1.1 200 Connection established\r\n\r\nHTTP/1.1 403 Forbidden\r\n\r\n", 403},
+		{"HTTP/1.1 302 Found\r\nLocation: /x\r\n\r\nHTTP/2 200\r\n\r\n", 200},
+		{"", 0},
+	} {
+		path := filepath.Join(t.TempDir(), "headers")
+		require.NoError(t, os.WriteFile(path, []byte(tc.headers), 0o600))
+		assert.Equal(t, tc.want, lastHTTPStatus(path), tc.headers)
+	}
+
+	assert.Equal(t, 0, lastHTTPStatus(filepath.Join(t.TempDir(), "missing")))
+}
+
+// A -D of the user's own takes curl's header dump, so the status can't be
+// read and the command keeps curl's status, as before.
+func TestAPICommandUserDumpHeader(t *testing.T) {
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("curl is not installed")
+	}
+
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	})
+
+	headers := filepath.Join(t.TempDir(), "headers")
+	e := newEnv(t, newAPI(), "/v1/sprites/ghost", "-D", headers)
+	require.NoError(t, runAPI(e.ctx, testSession(api)))
+
+	data, err := os.ReadFile(headers)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), "404")
+}
+
 func TestAPICommandWithoutCurl(t *testing.T) {
 	api := newSpritesAPI(t)
 

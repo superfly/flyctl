@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"strings"
 	"time"
 
@@ -143,7 +144,7 @@ func runList(ctx context.Context, s *session) error {
 		return watchList(ctx, s, prefix)
 	}
 
-	result, err := s.Client.ListAllSpritesResult(ctx, prefix, nil)
+	result, err := listSprites(ctx, s, prefix)
 	if err != nil {
 		return listError(err)
 	}
@@ -177,6 +178,62 @@ func runList(ctx context.Context, s *session) error {
 	}
 
 	return renderList(io, s, result, prefix)
+}
+
+// listSprites lists the organization's sprites whose names start with prefix,
+// following continuation tokens, with the first page's organization totals.
+// It stands in for the SDK's ListAllSpritesResult, which drops each sprite's
+// labels.
+func listSprites(ctx context.Context, s *session, prefix string) (*sprites.ListResult, error) {
+	result := &sprites.ListResult{}
+	token := ""
+
+	for {
+		query := url.Values{"max_results": {"100"}}
+		if prefix != "" {
+			query.Set("prefix", prefix)
+		}
+		if token != "" {
+			query.Set("continuation_token", token)
+		}
+
+		var page sprites.SpriteList
+		if err := s.getJSON(ctx, "/v1/sprites?"+query.Encode(), &page); err != nil {
+			return nil, err
+		}
+
+		if result.Org == nil {
+			result.Org = page.Org
+		}
+
+		for _, info := range page.Sprites {
+			// Only a handle: the session's client has control connections
+			// off, so this makes no request.
+			sprite := s.Client.Sprite(info.Name)
+			sprite.ID = info.ID
+			sprite.OrganizationName = info.Organization
+			sprite.Status = info.Status
+			sprite.Config = info.Config
+			sprite.Environment = info.Environment
+			sprite.CreatedAt = info.CreatedAt
+			sprite.UpdatedAt = info.UpdatedAt
+			sprite.BucketName = info.BucketName
+			sprite.PrimaryRegion = info.PrimaryRegion
+			sprite.URL = info.URL
+			sprite.URLSettings = info.URLSettings
+			sprite.Labels = info.Labels
+			sprite.LastRunningAt = info.LastRunningAt
+			sprite.LastWarmingAt = info.LastWarmingAt
+			sprite.StopReason = info.StopReason
+			result.Sprites = append(result.Sprites, sprite)
+		}
+
+		if !page.HasMore || page.NextContinuationToken == "" {
+			return result, nil
+		}
+
+		token = page.NextContinuationToken
+	}
 }
 
 func renderList(io *iostreams.IOStreams, s *session, result *sprites.ListResult, prefix string) error {
