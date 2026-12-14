@@ -2,6 +2,8 @@ package imgsrc
 
 import (
 	"context"
+	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -61,12 +63,37 @@ func (ap *buildkitAuthProvider) FetchToken(ctx context.Context, req *auth.FetchT
 
 		return nil, errors.New("could not fetch GHCR pull token")
 	}
+	if tokenDelegatesSecret(token.Token, login.Password) {
+		return nil, errors.New("GHCR returned the Docker login instead of a scoped pull token")
+	}
 	resp := &auth.FetchTokenResponse{Token: token.Token, ExpiresIn: int64(token.ExpiresInSeconds)}
 	if !token.IssuedAt.IsZero() {
 		resp.IssuedAt = token.IssuedAt.Unix()
 	}
 
 	return resp, nil
+}
+
+func tokenDelegatesSecret(token, secret string) bool {
+	if secret == "" {
+		return false
+	}
+	if subtle.ConstantTimeCompare([]byte(token), []byte(secret)) == 1 {
+		return true
+	}
+	for _, encoding := range []*base64.Encoding{
+		base64.StdEncoding,
+		base64.RawStdEncoding,
+		base64.URLEncoding,
+		base64.RawURLEncoding,
+	} {
+		decoded, err := encoding.DecodeString(token)
+		if err == nil && subtle.ConstantTimeCompare(decoded, []byte(secret)) == 1 {
+			return true
+		}
+	}
+
+	return false
 }
 
 func ghcrLogin(ctx context.Context) (authn.AuthConfig, error) {

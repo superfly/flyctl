@@ -93,6 +93,52 @@ func TestBuildkitGHCRToken(t *testing.T) {
 	require.Equal(t, 4, calls)
 }
 
+func TestBuildkitGHCRRejectsDelegatedLogin(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("DOCKER_CONFIG", dir)
+	t.Setenv("FLY_BUILD_DOCKER_AUTH", "ghcr.io")
+
+	const password = "synthetic-password"
+	login := base64.StdEncoding.EncodeToString([]byte("reader:" + password))
+	config := `{"auths":{"ghcr.io":{"auth":"` + login + `"}}}`
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.json"), []byte(config), 0600))
+
+	provider := newBuildkitAuthProvider(nil)
+	provider.ghcrClient.Transport = tokenEndpoint(func(r *http.Request) *http.Response {
+		user, gotPassword, ok := r.BasicAuth()
+		require.True(t, ok)
+		require.Equal(t, "reader", user)
+		require.Equal(t, password, gotPassword)
+
+		w := httptest.NewRecorder()
+		_, _ = w.WriteString(`{"token":"` + base64.StdEncoding.EncodeToString([]byte(password)) + `"}`)
+
+		return w.Result()
+	})
+
+	token, err := provider.FetchToken(t.Context(), ghcrRequest())
+	require.ErrorContains(t, err, "instead of a scoped pull token")
+	require.Nil(t, token)
+}
+
+func TestTokenDelegatesSecret(t *testing.T) {
+	const secret = "synthetic-secret"
+	for name, token := range map[string]string{
+		"literal":      secret,
+		"standard":     base64.StdEncoding.EncodeToString([]byte(secret)),
+		"standard raw": base64.RawStdEncoding.EncodeToString([]byte(secret)),
+		"url":          base64.URLEncoding.EncodeToString([]byte(secret)),
+		"url raw":      base64.RawURLEncoding.EncodeToString([]byte(secret)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.True(t, tokenDelegatesSecret(token, secret))
+		})
+	}
+	require.False(t, tokenDelegatesSecret("synthetic-pull-token", secret))
+	require.False(t, tokenDelegatesSecret("", secret))
+	require.False(t, tokenDelegatesSecret(base64.StdEncoding.EncodeToString([]byte(secret)), ""))
+}
+
 func TestBuildkitGHCRRequiresOptInAndPullChallenge(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("DOCKER_CONFIG", dir)
