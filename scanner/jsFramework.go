@@ -63,7 +63,11 @@ func detectPortFromSource() int {
 // criteria: if you are running node, the running node version must be at least 16,
 // for bun the running bun version must be at least 0.5.3.  If there turns out to be
 // demand for earlier versions of node or bun, we can adjust this requirement.
-func configureJsFramework(sourceDir string, config *ScannerConfig) (*SourceInfo, error) {
+func configureJsFramework(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
+	return scanJSFramework(sourceDir, false)
+}
+
+func scanJSFramework(sourceDir string, allowNuxtStarter bool) (*SourceInfo, error) {
 	// first ensure that there is a package.json
 	if !checksPass(sourceDir, fileExists("package.json")) {
 		return nil, nil
@@ -109,9 +113,14 @@ func configureJsFramework(sourceDir string, config *ScannerConfig) (*SourceInfo,
 		deps, _ := packageJson["dependencies"].(map[string]any)
 		isAstro := deps["astro"] != nil && !checksPass(sourceDir, fileExists("Dockerfile", "Containerfile"))
 
+		// The generator builds Nuxt starters without a start script. It
+		// recognizes nuxt only in dependencies.
+		build, _ := scripts["build"].(string)
+		isNuxt := allowNuxtStarter && deps["nuxt"] != nil && build != ""
+
 		// bail if no entrypoint can be found, or if there's a package.json but no start script
 		// (this allows static sites with package.json for dev serving to fall through to configureStatic)
-		if !isAstro && (main == "" || !hasStartScript) {
+		if !isAstro && !isNuxt && (main == "" || !hasStartScript) {
 			return nil, nil
 		}
 	}
