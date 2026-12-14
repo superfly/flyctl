@@ -112,6 +112,7 @@ func TestBuildkitGHCRRejectsDelegatedLogin(t *testing.T) {
 
 		w := httptest.NewRecorder()
 		_, _ = w.WriteString(`{"token":"` + base64.StdEncoding.EncodeToString([]byte(password)) + `"}`)
+
 		return w.Result()
 	})
 
