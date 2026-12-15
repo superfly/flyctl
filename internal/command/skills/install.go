@@ -160,7 +160,7 @@ func syncSkillsWithResults(ctx context.Context, e env, targets []Target, verb st
 		return nil, err
 	}
 	sha, skills := dl.SHA, dl.Skills
-	paths, err := instructionPlan(ctx, targets, manifest, dl.Instructions, verb == "updated", quiet)
+	paths, err := instructionPlan(ctx, e.home, targets, manifest, dl.Instructions, verb == "updated", quiet)
 	if err != nil {
 		return nil, err
 	}
@@ -262,11 +262,11 @@ func syncSkillsWithResults(ctx context.Context, e env, targets []Target, verb st
 				manifest.Agents[key][t.Slug] = ""
 			}
 		}
-		path, planned := paths[t]
-		if planned && path == "" {
-			result.Instructions = "skipped to preserve the CLAUDE.md fallback"
+		dest := paths[t]
+		if dest.skip != "" {
+			result.Instructions = dest.skip
 			fmt.Fprintf(out, "%s: instructions %s\n", t.ToolName, result.Instructions)
-		} else if planned && result.Err == nil && !result.Incomplete && skills["fly"] != nil {
+		} else if path := dest.path; path != "" && result.Err == nil && !result.Incomplete && skills["fly"] != nil {
 			result.InstructionPath = path
 			result.Instructions, result.InstructionErr = manifest.applyInstructions(t, path, dl.Instructions)
 			if result.InstructionErr != nil {

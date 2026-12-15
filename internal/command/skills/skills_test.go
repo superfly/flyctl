@@ -390,7 +390,8 @@ func clearAgentOverrides(t *testing.T) {
 
 func TestResolveTools(t *testing.T) {
 	clearAgentOverrides(t)
-	home := t.TempDir()
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
 	t.Setenv("HOME", home)
 	require.NoError(t, os.MkdirAll(filepath.Join(home, ".claude"), 0o755))
 	require.NoError(t, os.MkdirAll(filepath.Join(home, ".config", "opencode"), 0o755))

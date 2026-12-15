@@ -141,7 +141,9 @@ edit project files. For unattended installs, opt in with `--with-instructions`;
 `--yes` alone skips the rule. `fly skills update` refreshes the marked block and
 `fly skills remove` removes it. Both leave locally edited blocks alone.
 For OpenCode, flyctl only updates an existing global `AGENTS.md` so it won't
-disable OpenCode's fallback to `~/.claude/CLAUDE.md`.
+disable OpenCode's fallback to `~/.claude/CLAUDE.md`. It skips OpenCode's rule
+when `OPENCODE_CONFIG_DIR` is set. In shared profiles, flyctl skips creating
+`AGENTS.md` if it would hide existing guidance.
 
 ## Reference
 

@@ -27,7 +27,8 @@ const (
 func skillsTestContext(t *testing.T) (context.Context, env, *pflag.FlagSet, *bytes.Buffer) {
 	t.Helper()
 	clearAgentOverrides(t)
-	home := t.TempDir()
+	home, err := filepath.EvalSymlinks(t.TempDir())
+	require.NoError(t, err)
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	t.Setenv(envRef, "")

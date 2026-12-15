@@ -67,9 +67,36 @@ func instructionPath(t Target, name string) (string, error) {
 	}
 }
 
+type instructionDestination struct {
+	path string
+	skip string
+}
+
+func instructionConflict(t Target, path, openCodeDir string) string {
+	if t.Slug == "opencode" && os.Getenv("OPENCODE_CONFIG_DIR") != "" {
+		return "skipped because OPENCODE_CONFIG_DIR is set"
+	}
+	if _, err := os.Lstat(path); !os.IsNotExist(err) {
+		return ""
+	}
+	if t.Slug == "opencode" || (filepath.Dir(path) == openCodeDir && filepath.Base(path) == "AGENTS.md") {
+		return "skipped to preserve the CLAUDE.md fallback"
+	}
+	// A new AGENTS.md can mask another agent's existing instructions, even
+	// when that agent wasn't selected for this install.
+	if filepath.Base(path) == "AGENTS.md" {
+		for _, name := range []string{"AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"} {
+			if _, err := os.Lstat(filepath.Join(filepath.Dir(path), name)); !os.IsNotExist(err) {
+				return "skipped to avoid hiding " + name
+			}
+		}
+	}
+	return ""
+}
+
 // Only an explicit opt-in or the separate default-no prompt authorizes new
 // blocks. Updates operate on existing receipts, never on newly detected agents.
-func instructionPlan(ctx context.Context, targets []Target, m *Manifest, body string, update, quiet bool) (map[Target]string, error) {
+func instructionPlan(ctx context.Context, home string, targets []Target, m *Manifest, body string, update, quiet bool) (map[Target]instructionDestination, error) {
 	streams := iostreams.FromContext(ctx)
 	explicit := flag.GetBool(ctx, "with-instructions")
 	if !update && !explicit && (quiet || flag.GetYes(ctx) || !streams.IsInteractive() || flag.IsSpecified(ctx, "with-instructions")) {
@@ -86,7 +113,9 @@ func instructionPlan(ctx context.Context, targets []Target, m *Manifest, body st
 	}) {
 		return nil, errors.New("invalid Fly instructions in skills archive")
 	}
-	paths := make(map[Target]string)
+	xdg := ConfigDir("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	openCodeDir := profileDir(ConfigDir("OPENCODE_CONFIG_DIR", filepath.Join(xdg, "opencode")))
+	paths := make(map[Target]instructionDestination)
 	preview := make(map[string]bool)
 	for _, t := range targets {
 		name := m.Agents[t.Key()][t.Slug]
@@ -101,14 +130,11 @@ func instructionPlan(ctx context.Context, targets []Target, m *Manifest, body st
 			if _, tracked := m.Instructions[filepath.ToSlash(path)]; update && !tracked {
 				continue
 			}
-			if t.Slug == "opencode" {
-				if _, err := os.Lstat(path); os.IsNotExist(err) {
-					// Creating AGENTS.md would disable the global CLAUDE.md fallback.
-					paths[t] = ""
-					continue
-				}
+			if reason := instructionConflict(t, path, openCodeDir); reason != "" {
+				paths[t] = instructionDestination{skip: reason}
+				continue
 			}
-			paths[t] = path
+			paths[t] = instructionDestination{path: path}
 			preview[path] = true
 		}
 	}

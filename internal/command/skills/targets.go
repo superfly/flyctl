@@ -66,6 +66,24 @@ func defaultTools(home string) []CodingTool {
 	}
 }
 
+// Resolve existing ancestors even when the profile itself will be created
+// by this install. Aliases must share ownership from the first write.
+func profileDir(path string) string {
+	dir, tail := path, ""
+	for {
+		resolved, err := filepath.EvalSymlinks(dir)
+		if err == nil {
+			return filepath.Join(resolved, tail)
+		}
+		parent := filepath.Dir(dir)
+		if !os.IsNotExist(err) || parent == dir {
+			return path
+		}
+		tail = filepath.Join(filepath.Base(dir), tail)
+		dir = parent
+	}
+}
+
 func codingTools(home string) []CodingTool {
 	tools := defaultTools(home)
 	for i, tool := range tools {
@@ -81,6 +99,7 @@ func codingTools(home string) []CodingTool {
 		case "opencode":
 			tools[i].Parent = filepath.Join(ConfigDir("XDG_CONFIG_HOME", filepath.Dir(tool.Parent)), "opencode")
 		}
+		tools[i].Parent = profileDir(tools[i].Parent)
 	}
 	return tools
 }

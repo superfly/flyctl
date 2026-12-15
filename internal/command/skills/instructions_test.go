@@ -131,10 +131,12 @@ func TestInstructionLocalChangesWin(t *testing.T) {
 
 func TestOpenCodeFallback(t *testing.T) {
 	ctx, e, flags, out := skillsTestContext(t)
+	t.Setenv("OPENCODE_CONFIG_DIR", "")
 	writeRuleArchive(t, e.home, "First")
 	writeFiles(t, filepath.Join(e.home, ".claude"), map[string]string{"CLAUDE.md": "Inherited"})
 	dir := filepath.Join(e.home, ".config", "opencode")
-	require.NoError(t, flags.Set("agent", "opencode"))
+	t.Setenv("CODEX_HOME", dir)
+	require.NoError(t, flags.Set("agent", "opencode,codex"))
 	require.NoError(t, flags.Set("with-instructions", "true"))
 	require.NoError(t, runInstall(ctx))
 	require.NoFileExists(t, filepath.Join(dir, "AGENTS.md"))
@@ -144,6 +146,65 @@ func TestOpenCodeFallback(t *testing.T) {
 	data, err := os.ReadFile(filepath.Join(dir, "AGENTS.md"))
 	require.NoError(t, err)
 	require.Contains(t, string(data), "Explicit\n\n"+beginRule)
+}
+
+func TestOpenCodeOverride(t *testing.T) {
+	ctx, e, flags, out := skillsTestContext(t)
+	writeRuleArchive(t, e.home, "First")
+	dir := filepath.Join(e.home, ".config", "opencode")
+	override := filepath.Join(e.home, "other")
+	t.Setenv("OPENCODE_CONFIG_DIR", override)
+	for _, path := range []string{dir, override} {
+		writeFiles(t, path, map[string]string{"AGENTS.md": "Existing"})
+	}
+	require.NoError(t, flags.Set("agent", "opencode"))
+	require.NoError(t, flags.Set("with-instructions", "true"))
+	require.NoError(t, runInstall(ctx))
+	for _, path := range []string{dir, override} {
+		data, err := os.ReadFile(filepath.Join(path, "AGENTS.md"))
+		require.NoError(t, err)
+		require.Equal(t, "Existing", string(data))
+	}
+	require.Contains(t, out.String(), "OPENCODE_CONFIG_DIR")
+}
+
+func TestSharedProfilePreservesPiInstructions(t *testing.T) {
+	ctx, e, flags, out := skillsTestContext(t)
+	dir := filepath.Join(e.home, "shared")
+	t.Setenv("CODEX_HOME", dir)
+	t.Setenv("PI_CODING_AGENT_DIR", dir)
+	writeFiles(t, dir, map[string]string{"CLAUDE.md": "Existing"})
+	writeRuleArchive(t, e.home, "First")
+	require.NoError(t, flags.Set("agent", "pi,codex"))
+	require.NoError(t, flags.Set("with-instructions", "true"))
+	require.NoError(t, runInstall(ctx))
+	require.NoFileExists(t, filepath.Join(dir, "AGENTS.md"))
+	require.Contains(t, out.String(), "skipped")
+	data, err := os.ReadFile(filepath.Join(dir, "CLAUDE.md"))
+	require.NoError(t, err)
+	require.Contains(t, string(data), "Existing\n\n"+beginRule)
+}
+
+func TestSharedProfileAlias(t *testing.T) {
+	ctx, e, flags, _ := skillsTestContext(t)
+	real, alias := filepath.Join(e.home, "real"), filepath.Join(e.home, "alias")
+	require.NoError(t, os.MkdirAll(real, 0o700))
+	linkSkill(t, real, alias)
+	dir := filepath.Join(real, "config")
+	t.Setenv("CODEX_HOME", dir)
+	t.Setenv("PI_CODING_AGENT_DIR", filepath.Join(alias, "config"))
+	writeRuleArchive(t, e.home, "First")
+	require.NoError(t, flags.Set("agent", "codex,pi"))
+	require.NoError(t, flags.Set("with-instructions", "true"))
+	require.NoError(t, runInstall(ctx))
+	agents := flags.Lookup("agent").Value.(pflag.SliceValue)
+	require.NoError(t, agents.Replace([]string{"codex"}))
+	require.NoError(t, runRemove(ctx))
+	require.FileExists(t, filepath.Join(dir, "AGENTS.md"))
+	require.FileExists(t, filepath.Join(dir, "skills", "fly", "SKILL.md"))
+	require.NoError(t, agents.Replace([]string{"pi"}))
+	require.NoError(t, runRemove(ctx))
+	require.NoFileExists(t, filepath.Join(dir, "AGENTS.md"))
 }
 
 func TestSharedInstructionDirectory(t *testing.T) {
