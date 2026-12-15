@@ -42,7 +42,7 @@ func TestUpdateSettledReadback(t *testing.T) {
 }
 
 func TestUpdateUsesCallerDeadline(t *testing.T) {
-	for _, phase := range []string{"poll backoff", "replacing readback"} {
+	for _, phase := range []string{"poll backoff", "replacing readback", "throttled confirmation"} {
 		t.Run(phase, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				client := &mock.FlapsClient{
@@ -53,6 +53,9 @@ func TestUpdateUsesCallerDeadline(t *testing.T) {
 						return nil
 					},
 					GetFunc: func(context.Context, string, string) (*fly.Machine, error) {
+						if phase == "throttled confirmation" {
+							return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusTooManyRequests, OriginalError: errors.New("rate limited")}
+						}
 						return &fly.Machine{InstanceID: "accepted", State: "replacing"}, nil
 					},
 				}
@@ -61,6 +64,12 @@ func TestUpdateUsesCallerDeadline(t *testing.T) {
 				ctx, cancel := context.WithTimeout(flapsutil.NewContextWithClient(t.Context(), client), 50*time.Millisecond)
 				defer cancel()
 				_, err := waitForUpdate(ctx, "app", &fly.Machine{Version: "previous"}, target, time.Minute)
+				if phase == "throttled confirmation" {
+					if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "machine m to version accepted") || time.Since(start) != 50*time.Millisecond {
+						t.Fatalf("elapsed=%s err=%v", time.Since(start), err)
+					}
+					return
+				}
 				var timeout WaitTimeoutErr
 				if !errors.As(err, &timeout) || timeout.machineID != target.ID || timeout.desiredState != "settled" || time.Since(start) != 50*time.Millisecond {
 					t.Fatalf("elapsed=%s err=%v", time.Since(start), err)
@@ -79,7 +88,9 @@ func TestUpdateThrottledConfirmation(t *testing.T) {
 		{"confirmed", "v2", "stopped", "", nil},
 		{"failed", "v2", "failed", "entered", nil},
 		{"superseded", "v3", "started", "superseded", nil},
+		{"deleted", "v2", "destroyed", "rate limit exceeded", nil},
 		{"still throttled", "", "", "rate limit exceeded", throttled},
+		{"missing", "", "", "machine not found", &flaps.FlapsError{ResponseStatusCode: http.StatusNotFound, OriginalError: errors.New("machine not found")}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -107,7 +118,7 @@ func TestUpdateThrottledConfirmation(t *testing.T) {
 				}
 				ctx := flapsutil.NewContextWithClient(t.Context(), client)
 				m, err := waitForUpdate(ctx, "app", &fly.Machine{Version: "v1"}, &fly.Machine{ID: "m", Version: "v2"}, 5*time.Second)
-				if reads != 2 || waits != 1 || time.Since(start) == 0 {
+				if reads != 2 || waits != 1 || time.Since(start) != 2*time.Second {
 					t.Fatalf("reads=%d waits=%d elapsed=%s", reads, waits, time.Since(start))
 				}
 				if tc.want == "" {
