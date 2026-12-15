@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -87,7 +88,7 @@ type leasableMachine struct {
 	appName                string
 	machine                *fly.Machine
 	leaseRefreshCancelFunc context.CancelFunc
-	destroyed              bool
+	destroyed              atomic.Bool // Read by the background lease refresher during teardown.
 	showLogs               bool
 	retryDelay             func(time.Duration) time.Duration
 
@@ -163,7 +164,7 @@ func (lm *leasableMachine) Destroy(ctx context.Context, kill bool) error {
 	if err != nil {
 		return err
 	}
-	lm.destroyed = true
+	lm.destroyed.Store(true)
 
 	return nil
 }
@@ -682,7 +683,7 @@ func (lm *leasableMachine) OwnsLease(nonce string) bool {
 }
 
 func (lm *leasableMachine) IsDestroyed() bool {
-	return lm.destroyed
+	return lm.destroyed.Load()
 }
 
 func (lm *leasableMachine) AcquireLease(ctx context.Context, duration time.Duration) error {
@@ -716,7 +717,7 @@ func (lm *leasableMachine) VerifyLease(ctx context.Context) (int64, error) {
 
 	// Like Stop and Destroy, this runs before ReleaseLease. Background
 	// refreshes never change the nonce and may be blocked on network I/O.
-	if lm.destroyed || lm.leaseNonce == "" || lm.machine.Version == "" ||
+	if lm.IsDestroyed() || lm.leaseNonce == "" || lm.machine.Version == "" ||
 		lease == nil || lease.Status != "success" || lease.Data == nil ||
 		lease.Data.Nonce != lm.leaseNonce || lease.Data.Version != lm.machine.Version {
 		return 0, fmt.Errorf("lease or version changed on machine %s", lm.machine.ID)
