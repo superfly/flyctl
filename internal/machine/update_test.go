@@ -3,6 +3,7 @@ package machine
 import (
 	"context"
 	"errors"
+	"net/http"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -63,6 +64,58 @@ func TestUpdateUsesCallerDeadline(t *testing.T) {
 				var timeout WaitTimeoutErr
 				if !errors.As(err, &timeout) || timeout.machineID != target.ID || timeout.desiredState != "settled" || time.Since(start) != 50*time.Millisecond {
 					t.Fatalf("elapsed=%s err=%v", time.Since(start), err)
+				}
+			})
+		})
+	}
+}
+
+func TestUpdateThrottledConfirmation(t *testing.T) {
+	throttled := &flaps.FlapsError{ResponseStatusCode: http.StatusTooManyRequests, OriginalError: errors.New("rate limit exceeded")}
+	for _, tc := range []struct {
+		name, version, state, want string
+		secondErr                  error
+	}{
+		{"confirmed", "v2", "stopped", "", nil},
+		{"failed", "v2", "failed", "entered", nil},
+		{"superseded", "v3", "started", "superseded", nil},
+		{"still throttled", "", "", "rate limit exceeded", throttled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				reads, waits := 0, 0
+				start := time.Now()
+				client := &mock.FlapsClient{
+					WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error {
+						waits++
+						return nil
+					},
+					GetFunc: func(_ context.Context, app, id string) (*fly.Machine, error) {
+						reads++
+						if app != "app" || id != "m" || reads > 2 {
+							t.Fatalf("unexpected read %d for %s/%s", reads, app, id)
+						}
+						if reads == 1 {
+							return nil, throttled
+						}
+						if tc.secondErr != nil {
+							return nil, tc.secondErr
+						}
+
+						return &fly.Machine{ID: id, Version: tc.version, State: tc.state, HostStatus: fly.HostStatusOk}, nil
+					},
+				}
+				ctx := flapsutil.NewContextWithClient(t.Context(), client)
+				m, err := waitForUpdate(ctx, "app", &fly.Machine{Version: "v1"}, &fly.Machine{ID: "m", Version: "v2"}, 5*time.Second)
+				if reads != 2 || waits != 1 || time.Since(start) == 0 {
+					t.Fatalf("reads=%d waits=%d elapsed=%s", reads, waits, time.Since(start))
+				}
+				if tc.want == "" {
+					if err != nil || m == nil || m.Version != "v2" {
+						t.Fatalf("machine=%v error=%v", m, err)
+					}
+				} else if err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("error=%v, want %q", err, tc.want)
 				}
 			})
 		})

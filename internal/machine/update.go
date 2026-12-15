@@ -161,6 +161,18 @@ func waitForUpdate(ctx context.Context, appName string, previous, target *fly.Ma
 	for {
 		_, waitErr := waitForStartOrStop(ctx, appName, target, "settled", timeout, "", version)
 		current, retry, err := verifyUpdateApplied(ctx, client, appName, previous, target, waitErr, lookupMiss, firstUpdateReadTimeout)
+		// A settled version can still be throttled on the confirmation GET.
+		// Share the single recheck with lookup misses, without repeating the wait.
+		var apiErr *flaps.FlapsError
+		if waitErr == nil && lookupMiss == nil && errors.As(err, &apiErr) && apiErr.ResponseStatusCode == http.StatusTooManyRequests {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(2 * time.Second):
+			}
+			lookupMiss = err
+			current, retry, err = verifyUpdateApplied(ctx, client, appName, previous, target, nil, lookupMiss, firstUpdateReadTimeout)
+		}
 		if err != nil {
 			// Recheck the same pinned version once under the original deadline.
 			if retry && lookupMiss == nil && ctx.Err() == nil {
