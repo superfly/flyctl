@@ -58,6 +58,7 @@ func WithVersion(version string) WaitOption {
 type LeasableMachine interface {
 	Machine() *fly.Machine
 	HasLease() bool
+	OwnsLease(nonce string) bool
 	AcquireLease(context.Context, time.Duration) error
 	RefreshLease(context.Context, time.Duration) error
 	VerifyLease(context.Context) (int64, error)
@@ -672,6 +673,11 @@ func (lm *leasableMachine) Machine() *fly.Machine {
 
 func (lm *leasableMachine) HasLease() bool {
 	return lm.leaseNonce != ""
+}
+
+// OwnsLease compares a live lease without adopting its nonce.
+func (lm *leasableMachine) OwnsLease(nonce string) bool {
+	return nonce != "" && lm.leaseNonce == nonce
 }
 
 func (lm *leasableMachine) IsDestroyed() bool {

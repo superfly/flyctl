@@ -1,0 +1,114 @@
+package deploy
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	fly "github.com/superfly/fly-go"
+	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/flyctl/internal/machine"
+	"github.com/superfly/flyctl/internal/mock"
+	"github.com/superfly/flyctl/iostreams"
+)
+
+func TestImmediateStoppedUpdateTimeout(t *testing.T) {
+	for _, tc := range []string{"promoted", "not promoted", "wrong release", "failed", "lost lease", "version changed", "denied", "cancelled", "batch", "reused release"} {
+		t.Run(tc, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ios, _, _, _ := iostreams.Test()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				old := &fly.Machine{ID: "m", Version: "before", State: "stopped", HostStatus: fly.HostStatusOk, LeaseNonce: "ours", Config: &fly.MachineConfig{Image: "old"}}
+				input := &fly.LaunchMachineInput{ID: old.ID, SkipLaunch: true, Config: &fly.MachineConfig{Image: "new", Metadata: map[string]string{fly.MachineConfigMetadataKeyFlyReleaseId: "release"}}}
+				start, writes, reads := time.Now(), 0, 0
+				client := &mock.FlapsClient{
+					UpdateFunc: func(_ context.Context, app string, in fly.LaunchMachineInput, nonce string) (*fly.Machine, error) {
+						require.Equal(t, "app", app)
+						require.Equal(t, old.ID, in.ID)
+						require.Equal(t, "ours", nonce)
+						writes++
+						if writes > 1 {
+							return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusConflict, OriginalError: errors.New("machine is replacing: concurrent update in progress")}
+						}
+
+						return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusRequestTimeout, OriginalError: errors.New("request timeout")}
+					},
+					GetFunc: func(_ context.Context, app, id string) (*fly.Machine, error) {
+						require.Equal(t, "app", app)
+						require.Equal(t, old.ID, id)
+						reads++
+						if tc == "denied" {
+							return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusForbidden, OriginalError: errors.New("forbidden")}
+						}
+						if tc == "cancelled" {
+							cancel()
+						}
+						m := *old
+						switch {
+						case time.Since(start) < 13*time.Second:
+						case time.Since(start) < 18*time.Second || tc == "not promoted":
+							m.State = "replacing"
+						default:
+							m.Version, m.Config = "accepted", input.Config
+							if tc == "wrong release" {
+								m.Config = &fly.MachineConfig{Image: input.Config.Image, Metadata: map[string]string{fly.MachineConfigMetadataKeyFlyReleaseId: "different"}}
+							}
+							if tc == "failed" {
+								m.State = "failed"
+							}
+						}
+
+						return &m, nil
+					},
+					FindLeaseFunc: func(_ context.Context, app, id string) (*fly.MachineLease, error) {
+						require.Equal(t, "app", app)
+						require.Equal(t, old.ID, id)
+						data := &fly.MachineLeaseData{Nonce: "ours", Version: "accepted"}
+						if tc == "lost lease" {
+							data.Nonce = "other"
+						}
+						if tc == "version changed" {
+							data.Version = "superseded"
+						}
+
+						return &fly.MachineLease{Status: "success", Data: data}, nil
+					},
+				}
+				md := &machineDeployment{strategy: "immediate", app: &flaps.App{Name: "app"}, io: ios, flapsClient: client, waitTimeout: 10 * time.Minute, releaseId: "release"}
+				targets := []*fly.Machine{old}
+				if tc == "batch" {
+					targets = append(targets, &fly.Machine{ID: "second"})
+				}
+				if tc == "reused release" {
+					old.Config.Metadata = input.Config.Metadata
+				}
+				md.machineSet = machine.NewMachineSet(client, ios, "app", targets, false)
+				entry := &machineUpdateEntry{leasableMachine: md.machineSet.GetMachines()[0], launchInput: input}
+				err := md.updateMachineInPlace(ctx, entry)
+				if tc == "batch" || tc == "reused release" {
+					require.Error(t, err)
+					require.Equal(t, 2, writes)
+					require.Zero(t, reads)
+
+					return
+				}
+				if tc == "promoted" {
+					require.NoError(t, err)
+				} else {
+					require.Error(t, err)
+				}
+				require.Equal(t, 1, writes)
+				require.Positive(t, reads)
+				require.LessOrEqual(t, time.Since(start), 30*time.Second)
+				if tc == "denied" || tc == "cancelled" {
+					require.Equal(t, 1, reads)
+				}
+			})
+		})
+	}
+}
