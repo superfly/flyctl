@@ -66,6 +66,7 @@ func TestGreenLaunchConfirmationAfterRequestTimeout(t *testing.T) {
 		{"late visibility", 5 * time.Minute, true},
 		{"short wait", 4 * time.Second, false},
 		{"duplicate tag", 5 * time.Minute, false},
+		{"uncordoned clone", 5 * time.Minute, false},
 		{"denied", 5 * time.Minute, false},
 		{"aborted", 5 * time.Minute, false},
 	} {
@@ -93,7 +94,7 @@ func TestGreenLaunchConfirmationAfterRequestTimeout(t *testing.T) {
 							return nil, nil
 						}
 						cfg := &fly.MachineConfig{Metadata: map[string]string{flyctlBGLaunchIDMetadataKey: "launch"}}
-						found := []*fly.Machine{{ID: "green", Config: cfg}}
+						found := []*fly.Machine{{ID: "green", Version: "v1", Cordoned: tc.name != "uncordoned clone", Config: cfg}}
 						if tc.name == "duplicate tag" {
 							found = append(found, &fly.Machine{ID: "other", Config: cfg})
 						}
@@ -1572,28 +1573,60 @@ func TestBlueGreenRollbackAfterTrafficSwitch(t *testing.T) {
 // The extra lookup window can outlast the blue leases. Verify the entire
 // blue set before any green takes traffic, even if its own blue is current.
 func TestLateGreenLaunchRequiresOriginalBlueLeases(t *testing.T) {
-	for _, tc := range []string{"held", "other owner", "new version", "missing", "denied", "early lookup"} {
+	for _, tc := range []string{"held", "other owner", "new version", "expired during checks", "missing", "denied", "early lookup", "green updated", "green uncordoned", "tag removed", "green deleted", "unconfirmed sibling"} {
 		t.Run(tc, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ios, _, _, _ := iostreams.Test()
 				var ready, reads atomic.Int32
 				lists := 0
+				cfg := &fly.MachineConfig{Metadata: map[string]string{flyctlBGLaunchIDMetadataKey: "launch"}}
+				green := fly.Machine{ID: "green", Version: "new", Cordoned: true, Config: cfg}
+				var destroyed []string
 				client := &mock.FlapsClient{
 					LaunchFunc: func(context.Context, string, fly.LaunchMachineInput) (*fly.Machine, error) {
 						return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusRequestTimeout, OriginalError: errors.New("timeout")}
 					},
 					ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
 						lists++
-						if lists < 4 && tc != "early lookup" {
+						if lists < 4 && tc != "early lookup" || tc == "unconfirmed sibling" {
 							return nil, nil
 						}
-						cfg := &fly.MachineConfig{Metadata: map[string]string{flyctlBGLaunchIDMetadataKey: "launch"}}
 
-						return []*fly.Machine{{ID: "green", Version: "new", Config: cfg}}, nil
+						return []*fly.Machine{&green}, nil
+					},
+					GetFunc: func(_ context.Context, app, id string) (*fly.Machine, error) {
+						current := green
+						if app != "app" || id != green.ID {
+							return nil, errors.New("wrong green target")
+						}
+						switch tc {
+						case "green updated", "unconfirmed sibling":
+							current.Version = "newer"
+						case "green uncordoned":
+							current.Cordoned = false
+						case "tag removed":
+							current.Config = &fly.MachineConfig{}
+						case "green deleted":
+							return nil, flaps.ErrFlapsNotFound
+						}
+
+						return &current, nil
+					},
+					DestroyFunc: func(_ context.Context, _ string, input fly.RemoveMachineInput, _ string) error {
+						destroyed = append(destroyed, input.ID)
+
+						return nil
 					},
 					FindLeaseFunc: func(ctx context.Context, app, id string) (*fly.MachineLease, error) {
 						reads.Add(1)
-						data := &fly.MachineLeaseData{Nonce: id + "-nonce", Version: "old"}
+						data := &fly.MachineLeaseData{Nonce: id + "-nonce", Version: "old", ExpiresAt: time.Now().Add(time.Minute).Unix()}
+						if tc == "expired during checks" {
+							if id == "first" {
+								data.ExpiresAt = time.Now().Add(time.Second).Unix()
+							} else {
+								time.Sleep(2 * time.Second)
+							}
+						}
 						if app != "app" || (id != "first" && id != "second") {
 							return nil, errors.New("wrong lease target")
 						}
@@ -1630,9 +1663,18 @@ func TestLateGreenLaunchRequiresOriginalBlueLeases(t *testing.T) {
 					m := &fly.Machine{ID: id, Version: "old", LeaseNonce: id + "-nonce"}
 					bg.blueMachines = append(bg.blueMachines, &machineUpdateEntry{leasableMachine: machine.NewLeasableMachine(client, ios, "app", m, false)})
 				}
-				m, err := bg.launchGreenMachineWithRetry(t.Context(), &fly.LaunchMachineInput{}, "launch")
+				input := &fly.LaunchMachineInput{Config: cfg}
+				m, err := bg.launchGreenMachineWithRetry(t.Context(), input, "launch")
+				if tc == "unconfirmed sibling" {
+					require.Error(t, err)
+					bg.greenMachines = machineUpdateEntries{{leasableMachine: machine.NewLeasableMachine(client, ios, "app", &green, false), launchInput: input}}
+					require.Error(t, bg.Rollback(t.Context(), ErrCreateGreenMachine))
+					require.Empty(t, destroyed)
+
+					return
+				}
 				require.NoError(t, err)
-				bg.greenMachines = machineUpdateEntries{{leasableMachine: machine.NewLeasableMachine(client, ios, "app", m, false)}}
+				bg.greenMachines = machineUpdateEntries{{leasableMachine: machine.NewLeasableMachine(client, ios, "app", m, false), launchInput: input}}
 				err = bg.MarkGreenMachinesAsReadyForTraffic(t.Context())
 				if tc == "held" || tc == "early lookup" {
 					require.NoError(t, err)
@@ -1646,6 +1688,15 @@ func TestLateGreenLaunchRequiresOriginalBlueLeases(t *testing.T) {
 					require.Error(t, err)
 					require.NotErrorIs(t, err, context.Canceled)
 					require.Zero(t, ready.Load())
+					rollbackErr := bg.Rollback(t.Context(), ErrMarkReadyForTraffic)
+					switch tc {
+					case "green updated", "green uncordoned", "tag removed", "green deleted":
+						require.Error(t, rollbackErr)
+						require.Empty(t, destroyed)
+					default:
+						require.NoError(t, rollbackErr)
+						require.Equal(t, []string{"green"}, destroyed)
+					}
 				}
 			})
 		})
