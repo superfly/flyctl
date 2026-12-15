@@ -24,9 +24,9 @@ import (
 )
 
 // This file calls the Managed Postgres routes of the Machines API that fly-go
-// has no methods for. The client builds each request, so the base URL and the
-// credentials are the ones its own methods use, and failures are
-// *flaps.FlapsError like theirs.
+// has no methods for, as app_secrets.go does for a secrets route. The client
+// builds each request, so the base URL and the credentials are the ones its
+// own methods use, and failures are *flaps.FlapsError like theirs.
 
 // ManagedPostgresActiveQuery is a database session and its query. Durations
 // are in seconds.
@@ -68,7 +68,7 @@ func ListManagedPostgresActiveQueries(ctx context.Context, client FlapsClient, i
 	var response struct {
 		Data []ManagedPostgresActiveQuery `json:"data"`
 	}
-	if err := sendManagedPostgresRequest(ctx, client, http.MethodGet, path, &response); err != nil {
+	if err := sendAPIRequest(ctx, client, http.MethodGet, path, nil, &response); err != nil {
 		return nil, err
 	}
 
@@ -85,7 +85,7 @@ func ListManagedPostgresSlowQueries(ctx context.Context, client FlapsClient, id 
 	var response struct {
 		Data []ManagedPostgresSlowQuery `json:"data"`
 	}
-	if err := sendManagedPostgresRequest(ctx, client, http.MethodGet, path, &response); err != nil {
+	if err := sendAPIRequest(ctx, client, http.MethodGet, path, nil, &response); err != nil {
 		return nil, err
 	}
 
@@ -107,11 +107,14 @@ func DeleteManagedPostgresDatabase(ctx context.Context, client FlapsClient, id, 
 	// database as missing.
 	ctx = fly.WithoutHTTPRetries(ctx)
 
-	return sendManagedPostgresRequest(ctx, client, http.MethodDelete, path, nil)
+	return sendAPIRequest(ctx, client, http.MethodDelete, path, nil, nil)
 }
 
-func sendManagedPostgresRequest(ctx context.Context, client FlapsClient, method, path string, out any) error {
-	req, err := client.NewRequest(ctx, method, path, nil, nil)
+// sendAPIRequest sends a request to the Machines API through client, with in
+// as its JSON body when it is not nil, and decodes a 2xx answer into out when
+// out is not nil. Other answers are a *flaps.FlapsError.
+func sendAPIRequest(ctx context.Context, client FlapsClient, method, path string, in, out any) error {
+	req, err := client.NewRequest(ctx, method, path, in, nil)
 	if err != nil {
 		return err
 	}
@@ -137,7 +140,7 @@ func sendManagedPostgresRequest(ctx context.Context, client FlapsClient, method,
 
 	if res.StatusCode < 200 || res.StatusCode > 299 {
 		return &flaps.FlapsError{
-			OriginalError:      managedPostgresAPIError(res.StatusCode, body),
+			OriginalError:      apiError(res.StatusCode, body),
 			ResponseStatusCode: res.StatusCode,
 			ResponseBody:       body,
 			FlyRequestId:       res.Header.Get("fly-request-id"),
@@ -154,7 +157,7 @@ func sendManagedPostgresRequest(ctx context.Context, client FlapsClient, method,
 	return nil
 }
 
-func managedPostgresAPIError(status int, body []byte) error {
+func apiError(status int, body []byte) error {
 	var payload struct {
 		Error string `json:"error"`
 	}

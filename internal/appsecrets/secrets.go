@@ -4,11 +4,13 @@ import (
 	"context"
 	crand "crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 
 	"github.com/superfly/fly-go"
 
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/logger"
 )
 
 // List returns a list of app secrets. client must be a flaps client for appName.
@@ -40,6 +42,37 @@ func Update(ctx context.Context, client flapsutil.FlapsClient, appName string, s
 
 	resp, err := client.UpdateAppSecrets(ctx, appName, update)
 	if err != nil {
+		return err
+	}
+
+	if err := SetMinvers(ctx, appName, resp.Version); err != nil {
+		return &VersionSaveError{Err: err}
+	}
+
+	return nil
+}
+
+// ErrSecretExists reports that Create found the app already has a secret by
+// that name and left it unchanged.
+var ErrSecretExists = errors.New("secret already exists")
+
+// Create sets the secret name to value only if appName has no secret by that
+// name, and keeps track of the secrets minvers like Update. The API checks and
+// writes in one step, so a secret set by someone else in the meantime is never
+// overwritten: Create returns an error wrapping ErrSecretExists instead.
+//
+// When the API has no create-only route, Create falls back to Update, which
+// overwrites, so callers should still check for the secret beforehand.
+func Create(ctx context.Context, client flapsutil.FlapsClient, appName, name, value string) error {
+	resp, err := flapsutil.CreateAppSecret(ctx, client, appName, name, value)
+	switch {
+	case errors.Is(err, flapsutil.ErrCreateAppSecretUnsupported):
+		logger.MaybeFromContext(ctx).Debugf("%v; setting secret %s with the overwriting setter", err, name)
+
+		return Update(ctx, client, appName, map[string]string{name: value}, nil)
+	case flapsutil.IsSecretConflict(err):
+		return fmt.Errorf("%w: %s", ErrSecretExists, name)
+	case err != nil:
 		return err
 	}
 

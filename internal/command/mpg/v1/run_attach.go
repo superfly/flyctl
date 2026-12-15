@@ -2,6 +2,7 @@ package cmdv1
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"github.com/superfly/flyctl/internal/tracing"
 	"net/url"
@@ -183,7 +184,7 @@ func RunAttach(ctx context.Context, clusterID string) error {
 
 	for _, secret := range secrets {
 		if secret.Name == variableName {
-			return fmt.Errorf("app %s already has %s set. Use 'fly secrets unset %s' to remove it first", appName, variableName, variableName)
+			return secretAlreadySetError(appName, variableName)
 		}
 	}
 
@@ -200,10 +201,14 @@ func RunAttach(ctx context.Context, clusterID string) error {
 	parsedUri.Path = "/" + db
 	connectionUri := parsedUri.String()
 
-	s := map[string]string{}
-	s[variableName] = connectionUri
-
-	if err := tracing.WorkflowPhase(ctx, "set_connection_secret", func(ctx context.Context) error { return appsecrets.Update(ctx, flapsClient, appName, s, nil) }); err != nil {
+	// Create the secret without overwriting one set since the check above.
+	err = tracing.WorkflowPhase(ctx, "set_connection_secret", func(ctx context.Context) error {
+		return appsecrets.Create(ctx, flapsClient, appName, variableName, connectionUri)
+	})
+	if errors.Is(err, appsecrets.ErrSecretExists) {
+		return secretAlreadySetError(appName, variableName)
+	}
+	if err != nil {
 		return err
 	}
 
@@ -220,7 +225,15 @@ func RunAttach(ctx context.Context, clusterID string) error {
 	}
 
 	fmt.Fprintf(io.Out, "\nPostgres cluster %s is being attached to %s\n", clusterID, appName)
-	fmt.Fprintf(io.Out, "The following secret was added to %s:\n  %s=%s\n", appName, variableName, connectionUri)
+	if flag.GetBool(ctx, "hide-connection-string") {
+		fmt.Fprintf(io.Out, "The following secret was added to %s:\n  %s\n", appName, variableName)
+	} else {
+		fmt.Fprintf(io.Out, "The following secret was added to %s:\n  %s=%s\n", appName, variableName, connectionUri)
+	}
 
 	return nil
+}
+
+func secretAlreadySetError(appName, variableName string) error {
+	return fmt.Errorf("app %s already has %s set. Use 'fly secrets unset %s' to remove it first", appName, variableName, variableName)
 }
