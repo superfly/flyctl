@@ -180,6 +180,9 @@ func isPlatformMetadataKey(key string) bool {
 	return strings.HasPrefix(key, "fly_") || strings.HasPrefix(key, "fly-")
 }
 
+// confirmPlatformKeysPrompt asks the confirmation question; tests replace it.
+var confirmPlatformKeysPrompt = prompt.Confirm
+
 // confirmPlatformKeys asks before changing platform-managed keys, unless
 // --yes is set. Without a terminal it fails and names --yes.
 func confirmPlatformKeys(ctx context.Context, verb, machineID string, keys []string) error {
@@ -195,7 +198,7 @@ func confirmPlatformKeys(ctx context.Context, verb, machineID string, keys []str
 
 	list := strings.Join(platform, ", ")
 	question := fmt.Sprintf("%s %s on machine %s? Fly.io manages these keys, and changing them can make deploys skip, replace or destroy the machine", verb, list, machineID)
-	ok, err := prompt.Confirm(ctx, question)
+	ok, err := confirmPlatformKeysPrompt(ctx, question)
 	switch {
 	case prompt.IsNonInteractive(err):
 		is, it := "is", "it"

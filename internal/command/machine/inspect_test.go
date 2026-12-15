@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -85,10 +86,10 @@ func TestPsTable(t *testing.T) {
 	assert.Contains(t, r.out, "4d15h", "rtime is shown in days and hours")
 	assert.Contains(t, r.out, "…", "long command lines are shortened")
 	assert.NotContains(t, r.out, strings.Repeat("--flag ", 30))
-	assert.Equal(t, "1 kernel threads not shown; pass --all to include them\n", r.errOut)
+	assert.Equal(t, "1 processes without a command line not shown; pass --all to include them\n", r.errOut)
 
 	lines := strings.Split(strings.TrimSpace(r.out), "\n")
-	assert.Len(t, lines, 4, "header and three processes, without the kernel thread")
+	assert.Len(t, lines, 4, "header and three processes, without the one with no command line")
 }
 
 func TestPsAllAndSort(t *testing.T) {
@@ -527,6 +528,43 @@ func TestMetadataPlatformKeysNeedYes(t *testing.T) {
 	r = runInspect(t, newMetadataUnset(), runMetadataUnset, client, "m1", "fly_process_group", "--yes")
 	require.NoError(t, r.err)
 	assert.Equal(t, []string{"fly_process_group"}, calls.deleted)
+}
+
+func TestMetadataPlatformKeysAskInATerminal(t *testing.T) {
+	for _, answer := range []bool{true, false} {
+		t.Run(fmt.Sprintf("answer %v", answer), func(t *testing.T) {
+			var questions []string
+			orig := confirmPlatformKeysPrompt
+			t.Cleanup(func() { confirmPlatformKeysPrompt = orig })
+			confirmPlatformKeysPrompt = func(_ context.Context, q string) (bool, error) {
+				questions = append(questions, q)
+
+				return answer, nil
+			}
+
+			var calls metadataCalls
+			client := metadataClient(map[string]string{"fly_process_group": "app", "team": "a"}, &calls)
+
+			setRun := runInspect(t, newMetadataSet(), runMetadataSet, client, "m1", "tier=gold", "fly_process_group=worker")
+			unsetRun := runInspect(t, newMetadataUnset(), runMetadataUnset, client, "m1", "team", "fly_process_group")
+
+			require.Len(t, questions, 2)
+			assert.Contains(t, questions[0], "Set fly_process_group on machine m1?")
+			assert.Contains(t, questions[1], "Remove fly_process_group on machine m1?")
+			if answer {
+				require.NoError(t, setRun.err)
+				require.NoError(t, unsetRun.err)
+				assert.Equal(t, []string{"tier=gold", "fly_process_group=worker"}, calls.set)
+				assert.Equal(t, []string{"team", "fly_process_group"}, calls.deleted)
+			} else {
+				require.EqualError(t, setRun.err, "cancelled: no metadata changed")
+				require.EqualError(t, unsetRun.err, "cancelled: no metadata changed")
+				assert.True(t, flyerr.IsExpected(setRun.err))
+				assert.Empty(t, calls.set, "a no changes no key, not even the ordinary ones")
+				assert.Empty(t, calls.deleted)
+			}
+		})
+	}
 }
 
 func TestMetadataUnset(t *testing.T) {

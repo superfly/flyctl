@@ -32,9 +32,9 @@ func newPs() *cobra.Command {
 		short = "List the processes running in a Fly Machine"
 		long  = `List the processes running in a started Fly Machine, without an SSH
 session: process ID, average CPU, memory in use (RSS), how long each has been
-running, the TCP addresses it listens on, and its command line. Kernel
-threads, which have no command line, are left out unless you pass
-` + "`--all`" + `, and long command lines are shortened. With ` + "`--json`" + `, print every
+running, the TCP addresses it listens on, and its command line. Processes
+without a command line, such as kernel threads and zombies, are left out
+unless you pass ` + "`--all`" + `, and long command lines are shortened. With ` + "`--json`" + `, print every
 process with every field the Machines API returns, including its working
 directory and start time, as a JSON array.
 
@@ -76,7 +76,7 @@ started.`
 		},
 		flag.Bool{
 			Name:        "all",
-			Description: "Include kernel threads in the table",
+			Description: "Include processes without a command line, such as kernel threads",
 		},
 		flag.JSONOutput(),
 	)
@@ -155,7 +155,7 @@ func runPs(ctx context.Context) error {
 		return err
 	}
 	if hidden > 0 {
-		fmt.Fprintf(io.ErrOut, "%d kernel threads not shown; pass --all to include them\n", hidden)
+		fmt.Fprintf(io.ErrOut, "%d processes without a command line not shown; pass --all to include them\n", hidden)
 	}
 
 	return nil
