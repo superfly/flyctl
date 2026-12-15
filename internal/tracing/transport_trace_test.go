@@ -1,9 +1,11 @@
 package tracing
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
@@ -78,8 +80,8 @@ func TestTransportTraceEOF(t *testing.T) {
 			if attrs.HasValue("http.client.first_response_byte_ms") || !attrs.HasValue("http.client.tls_ms") {
 				t.Fatalf("unexpected EOF timing: %v", attrs)
 			}
-			if v, ok := attrs.Value("http.client.write_ok"); ok != tc.sent || v.AsBool() != tc.sent {
-				t.Fatalf("write result = %v, present = %v", v, ok)
+			if v, ok := attrs.Value("http.client.request_serialized"); ok != tc.sent || v.AsBool() != tc.sent {
+				t.Fatalf("serialization result = %v, present = %v", v, ok)
 			}
 		})
 	}
@@ -114,4 +116,104 @@ func TestTransportTraceReuse(t *testing.T) {
 		!attrs.HasValue("http.client.ip_family") || !attrs.HasValue("http.client.alpn") || attrs.HasValue("http.client.tls_ms") {
 		t.Fatalf("received = %d, attributes = %v", received, attrs)
 	}
+}
+
+// Ensure a TLS failure on net/http's internal retry has no stale fields from the reused connection.
+func TestTransportTraceRetry(t *testing.T) {
+	attrs := traceFailedRequest(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		hooks := httptrace.ContextClientTrace(req.Context())
+		conn, peer := net.Pipe()
+		defer conn.Close()
+		defer peer.Close()
+
+		hooks.GetConn("example.test:443")
+		hooks.GotConn(httptrace.GotConnInfo{Conn: conn, Reused: true})
+		hooks.WroteRequest(httptrace.WroteRequestInfo{})
+		// The peer closes the idle connection and net/http retries the GET.
+		hooks.GetConn("example.test:443")
+		hooks.ConnectStart("tcp", "127.0.0.1:443")
+		hooks.ConnectDone("tcp", "127.0.0.1:443", nil)
+		hooks.TLSHandshakeStart()
+		hooks.TLSHandshakeDone(tls.ConnectionState{}, io.EOF)
+
+		return nil, io.EOF
+	}), io.EOF)
+	count, _ := attrs.Value("http.client.get_conn_count")
+	ok, present := attrs.Value("http.client.tls_ok")
+	if count.AsInt64() != 2 || !present || ok.AsBool() || attrs.HasValue("http.client.connection_reused") ||
+		attrs.HasValue("http.client.request_serialized") || attrs.HasValue("http.client.serialization_ms") {
+		t.Fatalf("unexpected retry attributes: %v", attrs)
+	}
+}
+
+// Ensure an unused dial cannot report a TLS error on a pooled connection or its retry.
+func TestTransportTraceBackgroundDial(t *testing.T) {
+	for _, retry := range []bool{false, true} {
+		attrs := traceFailedRequest(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			hooks := httptrace.ContextClientTrace(req.Context())
+			conn, peer := net.Pipe()
+			defer conn.Close()
+			defer peer.Close()
+
+			hooks.GetConn("example.test:443")
+			hooks.ConnectStart("tcp", "127.0.0.1:443")
+			hooks.ConnectDone("tcp", "127.0.0.1:443", nil)
+			hooks.TLSHandshakeStart()
+			hooks.GotConn(httptrace.GotConnInfo{Conn: conn, Reused: true})
+			hooks.WroteRequest(httptrace.WroteRequestInfo{})
+			if retry {
+				hooks.GetConn("example.test:443")
+				hooks.TLSHandshakeStart()
+			}
+			// The background handshake fails after the pooled connection won.
+			hooks.TLSHandshakeDone(tls.ConnectionState{}, io.EOF)
+
+			return nil, io.EOF
+		}), io.EOF)
+		reused, _ := attrs.Value("http.client.connection_reused")
+		if reused.AsBool() == retry || attrs.HasValue("http.client.tls_ok") || attrs.HasValue("http.client.connect_ok") ||
+			attrs.HasValue("http.client.ip_family") {
+			t.Fatalf("unexpected background dial attributes (retry=%t): %v", retry, attrs)
+		}
+	}
+}
+
+type failedFlushConn struct{ net.Conn }
+
+func (failedFlushConn) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
+
+// Ensure a small HTTP/1 GET serialized before a failed flush makes no claim about socket writes.
+func TestTransportTraceFailedFlush(t *testing.T) {
+	conn, peer := net.Pipe()
+	defer peer.Close()
+	transport := &http.Transport{DialContext: func(context.Context, string, string) (net.Conn, error) {
+		return failedFlushConn{conn}, nil
+	}}
+	defer transport.CloseIdleConnections()
+	attrs := traceFailedRequest(t, transport, io.ErrClosedPipe)
+	serialized, _ := attrs.Value("http.client.request_serialized")
+	if !serialized.AsBool() || attrs.HasValue("http.client.write_ok") || attrs.HasValue("http.client.first_response_byte_ms") {
+		t.Fatalf("unexpected failed flush attributes: %v", attrs)
+	}
+}
+
+func traceFailedRequest(t *testing.T, inner http.RoundTripper, want error) attribute.Set {
+	t.Helper()
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	defer provider.Shutdown(t.Context())
+	transport := otelhttp.NewTransport(NewTransport(inner), otelhttp.WithTracerProvider(provider))
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://example.test/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := transport.RoundTrip(req)
+	if resp != nil {
+		resp.Body.Close()
+	}
+	if !errors.Is(err, want) {
+		t.Fatalf("expected %v, got %v", want, err)
+	}
+
+	return attribute.NewSet(recorder.Ended()[0].Attributes()...)
 }
