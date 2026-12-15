@@ -304,9 +304,12 @@ func runSummaryQueries(ctx context.Context, client *prometheus.Client, summary *
 	defer cancel()
 
 	results := make([]*prometheus.Result, len(qs))
-	errs := make([]error, len(qs))
 	sem := make(chan struct{}, metricsConcurrency)
-	var wg sync.WaitGroup
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		firstErr error
+	)
 	for i, q := range qs {
 		wg.Add(1)
 		go func() {
@@ -330,16 +333,19 @@ func runSummaryQueries(ctx context.Context, client *prometheus.Client, summary *
 				results[i], err = res.Decode()
 			}
 			if err != nil {
-				errs[i] = fmt.Errorf("%s: %w", q.name, err)
-				cancel()
+				// Keep the error that stopped the others, not their cancellation.
+				mu.Lock()
+				if firstErr == nil {
+					firstErr = fmt.Errorf("%s: %w", q.name, err)
+					cancel()
+				}
+				mu.Unlock()
 			}
 		}()
 	}
 	wg.Wait()
-	for _, err := range errs {
-		if err != nil {
-			return err
-		}
+	if firstErr != nil {
+		return firstErr
 	}
 
 	for i, q := range qs {
@@ -623,7 +629,11 @@ func renderNetwork(w io.Writer, s *metricsSummary) {
 
 		return
 	}
-	table(w, "Network (all Machines)", rows, 0, "DIRECTION", "LATEST", "AVG", "PEAK")
+	title := "Network (all Machines)"
+	if s.Machine != "" || s.Region != "" {
+		title = "Network"
+	}
+	table(w, title, rows, 0, "DIRECTION", "LATEST", "AVG", "PEAK")
 }
 
 func renderHTTP(w io.Writer, s *metricsSummary) {

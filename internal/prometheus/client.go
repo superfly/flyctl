@@ -269,17 +269,17 @@ type APIError struct {
 }
 
 func (e *APIError) Error() string {
-	switch {
-	case e.StatusCode == http.StatusUnauthorized || e.StatusCode == http.StatusForbidden:
+	switch e.StatusCode {
+	case http.StatusUnauthorized, http.StatusForbidden:
 		return fmt.Sprintf("your token can't read metrics for organization %s (HTTP %d: %s). "+
 			"Metrics need a Fly.io macaroon token (fm2_...) for the organization: run `fly auth login` again, "+
 			"or set FLY_API_TOKEN to a token from `fly tokens create org` or `fly tokens create readonly`",
 			e.Org, e.StatusCode, e.Message)
-	case e.StatusCode == http.StatusNotFound:
+	case http.StatusNotFound:
 		return fmt.Sprintf("Prometheus has no organization %s, or your token can't see it (HTTP 404: %s)", e.Org, e.Message)
-	case e.StatusCode == http.StatusBadRequest || e.StatusCode == http.StatusUnprocessableEntity:
+	case http.StatusBadRequest, http.StatusUnprocessableEntity:
 		return fmt.Sprintf("Prometheus rejected the query: %s", e.Message)
-	case e.StatusCode == http.StatusServiceUnavailable || e.StatusCode == http.StatusGatewayTimeout:
+	case http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 		return fmt.Sprintf("Prometheus couldn't answer for organization %s (HTTP %d: %s). "+
 			"Try again, or ask for less: a shorter range, a larger step or fewer series", e.Org, e.StatusCode, e.Message)
 	default:
