@@ -451,8 +451,9 @@ func diffConfigs(from, to *fly.MachineConfig) ([]configChange, error) {
 }
 
 // flattenJSON maps each leaf of v's JSON form to its compact JSON value, keyed
-// by a path such as services[0].ports[1].port. Empty objects and arrays are
-// leaves, so adding or removing one still shows up.
+// by a path such as services[0].ports[1].port. Nulls, empty objects and empty
+// arrays count as unset: several config fields are written that way when
+// they have no value, so leaving them out keeps them out of the diff.
 func flattenJSON(v any) (map[string]json.RawMessage, error) {
 	raw, err := json.Marshal(v)
 	if err != nil {
@@ -467,29 +468,23 @@ func flattenJSON(v any) (map[string]json.RawMessage, error) {
 	var walk func(path string, node any) error
 	walk = func(path string, node any) error {
 		switch n := node.(type) {
+		case nil:
+			return nil
 		case map[string]any:
-			if len(n) > 0 {
-				for k, child := range n {
-					if err := walk(joinPath(path, k), child); err != nil {
-						return err
-					}
+			for k, child := range n {
+				if err := walk(joinPath(path, k), child); err != nil {
+					return err
 				}
-
-				return nil
 			}
+
+			return nil
 		case []any:
-			if len(n) > 0 {
-				for i, child := range n {
-					if err := walk(path+"["+strconv.Itoa(i)+"]", child); err != nil {
-						return err
-					}
+			for i, child := range n {
+				if err := walk(path+"["+strconv.Itoa(i)+"]", child); err != nil {
+					return err
 				}
-
-				return nil
 			}
-		}
-		if path == "" {
-			// A nil config or an empty object has no fields.
+
 			return nil
 		}
 		b, err := json.Marshal(node)
