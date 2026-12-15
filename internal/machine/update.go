@@ -34,6 +34,16 @@ func (e *SubmittedUpdateError) Error() string { return e.err.Error() }
 func (e *SubmittedUpdateError) Unwrap() error { return e.err }
 
 func Update(ctx context.Context, appName string, m *fly.Machine, input *fly.LaunchMachineInput) error {
+	return update(ctx, appName, m, input, false)
+}
+
+// UpdateSingle is for the standalone machine update command. A batch must
+// not resume after a throttled read with other Machines' leases expiring.
+func UpdateSingle(ctx context.Context, appName string, m *fly.Machine, input *fly.LaunchMachineInput) error {
+	return update(ctx, appName, m, input, true)
+}
+
+func update(ctx context.Context, appName string, m *fly.Machine, input *fly.LaunchMachineInput, retryThrottle bool) error {
 	var (
 		flapsClient    = flapsutil.ClientFromContext(ctx)
 		io             = iostreams.FromContext(ctx)
@@ -116,7 +126,7 @@ func Update(ctx context.Context, appName string, m *fly.Machine, input *fly.Laun
 	}
 
 	settledMachine, err := tracing.WorkflowStep(ctx, "wait_for_update", func(ctx context.Context) (*fly.Machine, error) {
-		return waitForUpdate(ctx, appName, m, updatedMachine, waitTimeout)
+		return waitForUpdate(ctx, appName, m, updatedMachine, waitTimeout, retryThrottle)
 	})
 	if err != nil {
 		return &SubmittedUpdateError{Version: updateVersion(updatedMachine), err: err}
@@ -149,7 +159,7 @@ func updateVersion(m *fly.Machine) string {
 
 // waitForUpdate waits for the accepted update's version to settle and verifies
 // that it is still the current version.
-func waitForUpdate(ctx context.Context, appName string, previous, target *fly.Machine, timeout time.Duration) (*fly.Machine, error) {
+func waitForUpdate(ctx context.Context, appName string, previous, target *fly.Machine, timeout time.Duration, retryThrottle bool) (*fly.Machine, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	version := updateVersion(target)
@@ -157,14 +167,26 @@ func waitForUpdate(ctx context.Context, appName string, previous, target *fly.Ma
 		return nil, fmt.Errorf("cannot confirm update of machine %s: update response omitted version", target.ID)
 	}
 	client := flapsutil.ClientFromContext(ctx)
-	var lookupMiss error
+	var recheckErr error
 	for {
 		_, waitErr := waitForStartOrStop(ctx, appName, target, "settled", timeout, "", version)
-		current, retry, err := verifyUpdateApplied(ctx, client, appName, previous, target, waitErr, lookupMiss, firstUpdateReadTimeout)
+		current, retry, err := verifyUpdateApplied(ctx, client, appName, previous, target, waitErr, recheckErr, firstUpdateReadTimeout)
+		// A settled version can still be throttled on the confirmation GET.
+		// Share the single recheck with lookup misses, without repeating the wait.
+		var apiErr *flaps.FlapsError
+		if retryThrottle && waitErr == nil && recheckErr == nil && errors.As(err, &apiErr) && apiErr.ResponseStatusCode == http.StatusTooManyRequests {
+			select {
+			case <-ctx.Done():
+				// Verification reports the expired deadline before issuing a GET.
+			case <-time.After(2 * time.Second):
+			}
+			recheckErr = err
+			current, retry, err = verifyUpdateApplied(ctx, client, appName, previous, target, nil, recheckErr, firstUpdateReadTimeout)
+		}
 		if err != nil {
 			// Recheck the same pinned version once under the original deadline.
-			if retry && lookupMiss == nil && ctx.Err() == nil {
-				lookupMiss = err
+			if retry && recheckErr == nil && ctx.Err() == nil {
+				recheckErr = err
 				continue
 			}
 			return nil, fmt.Errorf("error while waiting for machine to update: %w", err)
@@ -205,7 +227,7 @@ func VerifyUpdateApplied(ctx context.Context, client flapsutil.FlapsClient, appN
 
 // The boolean marks a Machine lookup miss on the settled wait or confirmation
 // read. A failed-version probe is terminal even if it returns the same 404.
-func verifyUpdateApplied(ctx context.Context, client flapsutil.FlapsClient, appName string, previous, target *fly.Machine, waitErr, lookupMiss error, firstReadTimeout time.Duration) (*fly.Machine, bool, error) {
+func verifyUpdateApplied(ctx context.Context, client flapsutil.FlapsClient, appName string, previous, target *fly.Machine, waitErr, recheckErr error, firstReadTimeout time.Duration) (*fly.Machine, bool, error) {
 	version := updateVersion(target)
 	if waitErr != nil && !isTerminalVersionWaitError(waitErr) {
 		return nil, false, waitErr
@@ -242,8 +264,13 @@ func verifyUpdateApplied(ctx context.Context, client flapsutil.FlapsClient, appN
 
 			return nil, isMachineLookupMiss(err), fmt.Errorf("failed to get machine %s after update: %w", target.ID, err)
 		}
-		if lookupMiss != nil && !liveUpdateMachine(current, target) {
-			return nil, false, lookupMiss
+		// A throttled GET follows a successful wait. Only a lookup miss
+		// requires the Machine to still be active on a reachable host.
+		if recheckErr != nil && current.ID != target.ID {
+			return nil, false, recheckErr
+		}
+		if isMachineLookupMiss(recheckErr) && !liveUpdateMachine(current, target) {
+			return nil, false, recheckErr
 		}
 		// A missed wait is recoverable only if its diagnostic read still
 		// shows this Machine on the accepted or previous version.
