@@ -583,6 +583,16 @@ func pushFile(ctx context.Context, log *transferLog, fsys sprites.FS, local, rem
 		return err
 	}
 
+	if e, ok := fsys.(*execReadFS); ok && info.Size() > maxFileWrite {
+		if err := e.pushLarge(ctx, local, remote, info); err != nil {
+			return fmt.Errorf("failed to upload %s to %s: %w", local, remote, err)
+		}
+
+		log.copied(remote)
+
+		return nil
+	}
+
 	data, err := os.ReadFile(local)
 	if err != nil {
 		return err

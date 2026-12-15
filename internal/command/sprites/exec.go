@@ -103,6 +103,18 @@ func isTransient(err error) bool {
 	return false
 }
 
+// isRateLimited reports whether the API refused a request over a rate limit.
+func isRateLimited(err error) bool {
+	var apiErr *sprites.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode == http.StatusTooManyRequests
+	}
+
+	m := httpStatusRegex.FindStringSubmatch(err.Error())
+
+	return m != nil && m[1] == strconv.Itoa(http.StatusTooManyRequests)
+}
+
 // terminalEnv is the local environment forwarded to TTY sessions so the remote
 // terminal behaves like the local one.
 var terminalEnv = []string{"TERM", "COLORTERM", "LANG", "LC_ALL"}

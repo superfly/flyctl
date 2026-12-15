@@ -3,22 +3,31 @@ package sprites
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
+	"os"
+	"os/signal"
 	"path"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	sprites "github.com/superfly/sprites-go"
+	"golang.org/x/sync/errgroup"
+
+	"github.com/superfly/flyctl/iostreams"
 )
 
 // execReadFS reads a Sprites 2 sprite's files by running commands in it.
 // Sprites 2 has an endpoint to write files but none to stat, list or read
 // them, so the reads behind file pull, push and edit run as stat, find and
-// cat instead. Writes still go through the embedded file API.
+// cat instead. Writes still go through the embedded file API, in parts for a
+// file over its size limit; see writeParts.
 //
 // The commands run as root through sudo, because that endpoint writes as
 // root and the Sprites 1 file API reads as root: a file pushed with mode 0600
@@ -213,6 +222,181 @@ func (e *execReadFS) ReadFileContext(ctx context.Context, name string) ([]byte, 
 	}
 
 	return out, nil
+}
+
+// maxFileWrite is the most the file API takes in one write on Sprites 2; a
+// larger one gets a 413. Larger files go up in parts of filePartSize. Both are
+// variables so tests need not write that much.
+var (
+	maxFileWrite int64 = 16 << 20
+	filePartSize int64 = 8 << 20
+)
+
+// filePartWorkers is how many parts upload at once. The file API acknowledges
+// a write every 24 KiB, which holds one upload to about 3 MiB/s, so parallel
+// parts are what make a large push quick. It also bounds the parts held in
+// memory.
+const filePartWorkers = 8
+
+// filePartAttempts is how many times a request of a large push is tried. A
+// push makes hundreds of them, which count toward the sprite's limit on
+// commands per minute, so it waits out that limit rather than failing partway.
+const filePartAttempts = 8
+
+// filePartGrace is how long parts already being sent may take to finish once
+// a push has failed or been interrupted.
+const filePartGrace = 10 * time.Second
+
+// joinScript appends parts $1.1 to $1.($2-1) to $1.0, checks that the result
+// has $3 bytes and moves it to $4. The first part becomes the file because the
+// file API gave it the mode and owner a file written there should have. Each
+// part is removed once appended, so the join needs room for one extra part
+// rather than a second copy. It removes what is left if it fails, because it
+// keeps running when the client goes away: a cleanScript that runs meanwhile
+// makes it fail, but the next append would bring $1.0 back.
+const joinScript = `trap 'rm -f -- "$1".*' EXIT
+set -e
+i=1
+while [ "$i" -lt "$2" ]; do cat -- "$1.$i" >> "$1.0"; rm -f -- "$1.$i"; i=$((i+1)); done
+size=$(stat -c %s -- "$1.0")
+if [ "$size" != "$3" ]; then echo "joined $size bytes, expected $3" >&2; exit 1; fi
+sync "$1.0"
+mv -fT -- "$1.0" "$4"
+sync "$(dirname -- "$4")"`
+
+// cleanScript removes the parts of a push that failed.
+const cleanScript = `rm -f -- "$1".*`
+
+// writeParts writes size bytes of r to name in parts, then joins them in the
+// sprite. The parts sit beside name, and name is replaced only once the whole
+// file is there, as it is when the file API writes a file. A failure removes
+// the parts.
+func (e *execReadFS) writeParts(ctx context.Context, name string, r io.ReaderAt, size int64, perm fs.FileMode) (err error) {
+	stage := operand(path.Join(path.Dir(name), ".fly-push-"+rand.Text()))
+	parts := int((size + filePartSize - 1) / filePartSize)
+
+	defer func() {
+		if err == nil {
+			return
+		}
+
+		// An interrupted push has a canceled context and still has to clean up.
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+
+		if _, _, cleanErr := e.runRetry(ctx, "sh", "-c", cleanScript, "sh", stage); cleanErr != nil {
+			left := stage
+			if !path.IsAbs(left) {
+				left = path.Join(remoteHome, left)
+			}
+
+			fmt.Fprintf(iostreams.FromContext(ctx).ErrOut,
+				"Warning: could not remove the partial upload from the sprite: %v. Delete %s.* there.\n", cleanErr, left)
+		}
+	}()
+
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(filePartWorkers)
+
+	// The file API finishes a write it has received in full even if the client
+	// has gone, which would put a part back after the cleanup. So a push that
+	// stops starts no new parts but lets the ones being sent finish.
+	sending, cancel := context.WithCancel(context.WithoutCancel(ctx))
+	defer cancel()
+
+	context.AfterFunc(gctx, func() { time.AfterFunc(filePartGrace, cancel) })
+
+	for i := range parts {
+		g.Go(func() error {
+			if err := gctx.Err(); err != nil {
+				return err
+			}
+
+			offset := int64(i) * filePartSize
+			data := make([]byte, min(filePartSize, size-offset))
+
+			if _, err := io.ReadFull(io.NewSectionReader(r, offset, int64(len(data))), data); err != nil {
+				return err
+			}
+
+			return retryRequest(gctx, func() error {
+				return e.WriteFileContext(sending, stage+"."+strconv.Itoa(i), data, perm)
+			})
+		})
+	}
+
+	if err := g.Wait(); err != nil {
+		return err
+	}
+
+	_, stderr, err := e.runRetry(ctx, "sh", "-c", joinScript, "sh",
+		stage, strconv.Itoa(parts), strconv.FormatInt(size, 10), operand(path.Clean(name)))
+	if err != nil {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+
+		return errorFor("write", name, stderr, err)
+	}
+
+	return nil
+}
+
+// runRetry is run for a command of a large push, which is tried again if it
+// could not be started.
+func (e *execReadFS) runRetry(ctx context.Context, name string, args ...string) (stdout []byte, stderr string, err error) {
+	err = retryRequest(ctx, func() error {
+		stdout, stderr, err = e.run(ctx, name, args...)
+		return err
+	})
+
+	return stdout, stderr, err
+}
+
+// retryRequest calls request until it succeeds, for failures that mean the
+// sprite never acted on it: it was unavailable, or a rate limit refused it. It
+// stops early when ctx is done.
+func retryRequest(ctx context.Context, request func() error) error {
+	delay := fileWriteRetryDelay
+
+	for attempt := 1; ; attempt++ {
+		err := request()
+		if err == nil || attempt == filePartAttempts || !isTransient(err) && !isRateLimited(err) {
+			return err
+		}
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(delay):
+		}
+
+		delay = min(2*delay, 8*time.Second)
+	}
+}
+
+// pushLarge copies a local file that is over the file API's size limit.
+func (e *execReadFS) pushLarge(ctx context.Context, local, remote string, info fs.FileInfo) error {
+	f, err := os.Open(local)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	// Closing the terminal would otherwise end flyctl on the spot and leave the
+	// parts in the sprite. Under nohup the signal stays ignored.
+	if !signal.Ignored(syscall.SIGHUP) {
+		var stop context.CancelFunc
+
+		ctx, stop = signal.NotifyContext(ctx, syscall.SIGHUP)
+		defer stop()
+	}
+
+	ios := iostreams.FromContext(ctx)
+	ios.StartProgressIndicatorMsg(fmt.Sprintf("Uploading %s (%d MiB)", local, info.Size()>>20))
+	defer ios.StopProgressIndicator()
+
+	return e.writeParts(ctx, remote, f, info.Size(), info.Mode().Perm())
 }
 
 // unixMode converts a raw st_mode to an fs.FileMode.

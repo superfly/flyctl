@@ -46,6 +46,10 @@ type spritesAPI struct {
 	failFSWriteBody   string
 	fsWriteAttempts   int
 
+	// onFSWrite, if set, is called once each filesystem write has been read.
+	// Only then does the request's context end if the client goes away.
+	onFSWrite func(r *http.Request)
+
 	// startDelay holds up the first filesystem write or exec connection, as
 	// for a sprite that has to start.
 	startDelay time.Duration
@@ -469,6 +473,15 @@ func (a *spritesAPI) serveFS(w http.ResponseWriter, r *http.Request, sp *fakeSpr
 		}
 
 		data, _ := io.ReadAll(r.Body)
+		if a.onFSWrite != nil {
+			a.onFSWrite(r)
+		}
+
+		if sp.info["backend"] == "sprites_2" && int64(len(data)) > maxFileWrite {
+			jsonReply(w, http.StatusRequestEntityTooLarge, map[string]string{"error": "file_too_large"})
+			return
+		}
+
 		mode, _ := strconv.ParseUint(query.Get("mode"), 8, 32)
 		sp.putFile(abs, string(data), fmt.Sprintf("%o", mode))
 
