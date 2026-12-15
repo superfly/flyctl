@@ -172,6 +172,26 @@ func TestSetMachinesForDeploymentIgnoresDetachedProcessGroupMachinesOutsideBlueg
 	assert.True(t, md.isFirstDeploy)
 }
 
+func TestSetMachinesForDeploymentSkipsExcludedRegions(t *testing.T) {
+	var machines []*fly.Machine
+	for _, region := range []string{"iad", "ord", "lax"} {
+		m := testFlyLaunchMachine("app-" + region)
+		m.Region = region
+		machines = append(machines, m)
+	}
+	md := testMachineDeploymentForSetMachines(t, "rolling", machines, machines)
+	md.excludeRegions = map[string]bool{"iad": true}
+
+	err := md.setMachinesForDeployment(context.Background())
+
+	require.NoError(t, err)
+	var deployed []string
+	for _, m := range md.machineSet.GetMachines() {
+		deployed = append(deployed, m.Machine().ID)
+	}
+	assert.ElementsMatch(t, []string{"app-ord", "app-lax"}, deployed)
+}
+
 func testFlyLaunchMachine(id string) *fly.Machine {
 	return testProcessGroupMachine(id, "", map[string]string{
 		fly.MachineConfigMetadataKeyFlyPlatformVersion: fly.MachineFlyPlatformVersion2,

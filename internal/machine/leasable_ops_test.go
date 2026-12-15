@@ -5,6 +5,7 @@ import (
 	"errors"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -259,6 +260,46 @@ func TestLeasableMachineReleaseLease(t *testing.T) {
 }
 
 func TestLeasableMachineBackgroundLeaseRefresh(t *testing.T) {
+	t.Run("destroy during an in-flight refresh stops the next refresh", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			started := make(chan struct{})
+			finished := make(chan struct{})
+			var refreshes int
+			client := &mock.FlapsClient{
+				DestroyFunc: func(context.Context, string, fly.RemoveMachineInput, string) error { return nil },
+				RefreshLeaseFunc: func(_ context.Context, _, _ string, _ *int, nonce string) (*fly.MachineLease, error) {
+					refreshes++
+					if refreshes == 1 {
+						close(started)
+						// Fake time keeps the request in flight without synchronizing
+						// the next destroyed-state read with the write in Destroy.
+						time.Sleep(time.Second)
+						close(finished)
+					}
+
+					return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: nonce}}, nil
+				},
+			}
+			lm := newTestLeasableMachine(client, &fly.Machine{ID: "m1"})
+			lm.leaseNonce = "n1"
+			lm.StartBackgroundLeaseRefresh(t.Context(), time.Minute, time.Second)
+
+			<-started
+			require.NoError(t, lm.Destroy(t.Context(), true))
+			select {
+			case <-finished:
+				t.Fatal("destroy waited for the refresh to finish")
+			default:
+			}
+
+			<-finished
+			// The test helper schedules a refresh every millisecond.
+			time.Sleep(2 * time.Millisecond)
+			synctest.Wait()
+			require.Equal(t, 1, refreshes)
+		})
+	})
+
 	t.Run("refreshes until the lease is released", func(t *testing.T) {
 		var refreshes atomic.Int32
 		released := make(chan struct{})

@@ -45,10 +45,11 @@ const (
 // confirmFn, loginFn, signupFn and selectFn are the prompt and auth entry
 // points. Tests replace them so a unit test never opens a browser.
 var (
-	confirmFn = prompt.ConfirmYes
-	loginFn   = auth.Login
-	signupFn  = auth.Signup
-	selectFn  = prompt.Select
+	confirmFn  = prompt.ConfirmYes
+	confirmMCP = prompt.Confirm
+	loginFn    = auth.Login
+	signupFn   = auth.Signup
+	selectFn   = prompt.Select
 )
 
 var errNotSignedIn = errors.New("not signed in")
@@ -61,10 +62,21 @@ into each of them, and add the hosted Fly MCP server at https://mcp.fly.io.
 
 Skills are installed the same way as 'fly skills install': into ~/.agents/skills
 and into the global skills directory of every detected coding agent (Claude
-Code, Codex, Cursor, OpenCode, GitHub Copilot, Factory Droid, Pi and
-Antigravity). Use --agent to pick agents explicitly. Files you have edited
+Code, Codex, Cursor, OpenCode, GitHub Copilot, Factory Droid, Pi, Antigravity,
+Amp, Delta and Gemini CLI). The last three share ~/.agents/skills.
+Use --agent to pick agents explicitly. Files you have edited
 are left alone. This command's --force does not overwrite those files; use
 'fly skills install --force' for that.
+
+Interactive installs separately offer to add Fly.io guidance to supported
+agents' global instruction files. Use --with-instructions to opt in with
+--yes, --json, embedded mode or non-interactive setup. Updates and removals
+manage only the unchanged Fly block. Cursor and universal are skipped.
+
+Amp (~/.config/amp/settings.json) and Gemini CLI (~/.gemini/settings.json)
+require separate consent for MCP. Pass --with-mcp to opt in without prompting.
+Neither --yes nor --force grants consent. Delta shows manual setup steps.
+Use --skip-mcp to skip MCP for all agents.
 
 Each agent gets its own skills result. A failed directory does not stop the
 other agents, and completed writes are recorded in the skills manifest.
@@ -98,8 +110,7 @@ OpenCode (~/.config/opencode/opencode.json, or $XDG_CONFIG_HOME/opencode
 when that variable is set), GitHub Copilot (~/.copilot/mcp-config.json),
 Factory Droid (~/.factory/mcp.json) and Antigravity
 (~/.gemini/config/mcp_config.json). Pi and the universal ~/.agents target
-receive skills only. Pi has no stable global MCP config that this command
-writes.
+do not receive MCP configuration. Pi uses PI_CODING_AGENT_DIR when set.
 
 CODEX_HOME, CLAUDE_CONFIG_DIR and COPILOT_HOME are honored when set. A
 relative value is made absolute and ".." is cleaned; a leading ~ is not
@@ -107,7 +118,7 @@ expanded. OpenCode uses $XDG_CONFIG_HOME/opencode when XDG_CONFIG_HOME is
 set, and ~/.config/opencode otherwise, for both the MCP config and the
 skills directory. An existing opencode.jsonc is edited instead of creating
 opencode.json. The resolved path is printed for each agent. Cursor, Factory
-Droid, Antigravity and Pi have no confirmed override for the file this
+Droid and Antigravity have no confirmed override for the file this
 command writes.
 
 OpenCode configs that already use the v2 mcp.servers object get
@@ -147,6 +158,10 @@ Pass --json to print the same summary as JSON.`
 			Description: "Repair a fly MCP entry whose type, URL, tools, or enabled state does not match. Extra keys such as headers are kept",
 		},
 		flag.Bool{
+			Name:        "with-mcp",
+			Description: "Configure Fly MCP for Amp and Gemini CLI without a separate prompt (not implied by --yes)",
+		},
+		flag.Bool{
 			Name:        "skip-mcp",
 			Description: "Do not write MCP configuration",
 		},
@@ -158,6 +173,7 @@ Pass --json to print the same summary as JSON.`
 			Name:        "skip-login",
 			Description: "Do not prompt to log in or sign up",
 		},
+		skills.InstructionsFlag(),
 		flag.Yes(),
 		flag.JSONOutput(),
 	)
@@ -175,16 +191,19 @@ type report struct {
 }
 
 type agentResult struct {
-	Slug            string                 `json:"slug"`
-	Name            string                 `json:"name"`
-	SkillsDir       string                 `json:"skills_dir"`
-	Skills          string                 `json:"skills"`
-	SkillsError     string                 `json:"skills_error,omitempty"`
-	SkillsPreserved []skills.PreservedFile `json:"skills_preserved,omitempty"`
-	MCP             string                 `json:"mcp"`
-	MCPPath         string                 `json:"mcp_path,omitempty"`
-	MCPDetail       string                 `json:"mcp_detail,omitempty"`
-	MCPError        string                 `json:"mcp_error,omitempty"`
+	Slug             string                 `json:"slug"`
+	Name             string                 `json:"name"`
+	SkillsDir        string                 `json:"skills_dir"`
+	Skills           string                 `json:"skills"`
+	SkillsError      string                 `json:"skills_error,omitempty"`
+	SkillsPreserved  []skills.PreservedFile `json:"skills_preserved,omitempty"`
+	Instructions     string                 `json:"instructions,omitempty"`
+	InstructionPath  string                 `json:"instruction_path,omitempty"`
+	InstructionError string                 `json:"instruction_error,omitempty"`
+	MCP              string                 `json:"mcp"`
+	MCPPath          string                 `json:"mcp_path,omitempty"`
+	MCPDetail        string                 `json:"mcp_detail,omitempty"`
+	MCPError         string                 `json:"mcp_error,omitempty"`
 }
 
 type authResult struct {
@@ -211,7 +230,14 @@ func runAgent(ctx context.Context) error {
 	embedded := embeddedMode()
 	quiet := embedded || asJSON
 	skipSkills := flag.GetBool(ctx, "skip-skills")
+	if skipSkills && flag.GetBool(ctx, "with-instructions") {
+		return errors.New("--with-instructions requires skills; omit --skip-skills")
+	}
 	skipMCP := flag.GetBool(ctx, "skip-mcp")
+	withMCP := flag.GetBool(ctx, "with-mcp")
+	if skipMCP && withMCP {
+		return errors.New("--with-mcp and --skip-mcp cannot be used together")
+	}
 	if skipSkills && skipMCP {
 		return errors.New("nothing to do: --skip-skills and --skip-mcp were both given")
 	}
@@ -220,17 +246,31 @@ func runAgent(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	tools = prepareTools(home, tools, explicit)
+	sortTools(tools)
 	if !quiet {
 		printPlan(streams.Out, streams.ColorScheme(), home, tools, skipSkills, skipMCP)
 	}
 	if err := confirmSetup(ctx, len(tools), assumeYes); err != nil {
 		return err
 	}
+	if !skipMCP && !quiet && !assumeYes && streams.IsInteractive() && !flag.IsSpecified(ctx, "with-mcp") {
+		var names []string
+		for _, tool := range tools {
+			if optionalMCP(tool.Slug) {
+				names = append(names, tool.Name)
+			}
+		}
+		if len(names) > 0 {
+			withMCP, err = confirmMCP(ctx, fmt.Sprintf("Add %s to the listed settings for %s?", hostedMCPURL, strings.Join(names, " and ")))
+			if err != nil && !prompt.IsNonInteractive(err) {
+				return err
+			}
+		}
+	}
 
 	// Write skills and MCP before sign-in. Browser login can wait a long
 	// time, and a hang or a killed process must not leave the configs unwritten.
-	agents := applySetup(ctx, home, tools, skipSkills, skipMCP, flag.GetBool(ctx, "force"), quiet)
+	agents := applySetup(ctx, home, tools, withMCP, quiet)
 	authReport := ensureAuth(ctx, streams, flag.GetBool(ctx, "skip-login"), assumeYes, quiet)
 	rep := makeReport(agents, authReport, embedded)
 	exitErr := decideExit(agents, explicit)
@@ -435,9 +475,14 @@ func authRejected(err error) bool {
 	return false
 }
 
-func applySetup(ctx context.Context, home string, tools []skills.CodingTool, skipSkills, skipMCP, force, quiet bool) []agentResult {
+func optionalMCP(slug string) bool { return slug == "amp" || slug == "gemini" }
+
+func applySetup(ctx context.Context, home string, tools []skills.CodingTool, withMCP, quiet bool) []agentResult {
+	skipSkills := flag.GetBool(ctx, "skip-skills")
+	skipMCP := flag.GetBool(ctx, "skip-mcp")
+	force := flag.GetBool(ctx, "force")
 	targets := skills.BuildTargets(tools)
-	var outcomes map[string]skills.InstallResult
+	var outcomes map[skills.Target]skills.InstallResult
 	var skillsErr error
 	if !skipSkills {
 		outcomes, skillsErr = skills.InstallInto(ctx, targets, "installed", false, quiet)
@@ -445,13 +490,18 @@ func applySetup(ctx context.Context, home string, tools []skills.CodingTool, ski
 
 	agents := make([]agentResult, 0, len(tools))
 	for i, tool := range tools {
-		outcome := outcomes[targets[i].Key()]
+		outcome := outcomes[targets[i]]
 		result := agentResult{
 			Slug:            tool.Slug,
 			Name:            tool.Name,
 			SkillsDir:       tool.SkillsDir(),
 			Skills:          skillsInstalled,
 			SkillsPreserved: outcome.Preserved,
+			Instructions:    outcome.Instructions,
+			InstructionPath: outcome.InstructionPath,
+		}
+		if outcome.InstructionErr != nil {
+			result.InstructionError = oneLine(outcome.InstructionErr.Error())
 		}
 		switch err := errors.Join(skillsErr, outcome.Err); {
 		case skipSkills:
@@ -463,6 +513,12 @@ func applySetup(ctx context.Context, home string, tools []skills.CodingTool, ski
 			result.Skills = skillsIncomplete
 		case len(outcome.Preserved) > 0:
 			result.Skills = skillsPreserved
+		}
+		if !skipMCP && optionalMCP(tool.Slug) && !withMCP {
+			result.MCP = statusSkipped
+			result.MCPDetail = "skipped (opt in with --with-mcp)"
+			agents = append(agents, result)
+			continue
 		}
 		mcp := configureMCP(home, tool.Slug, force, skipMCP)
 		result.MCP = mcp.Status
@@ -498,7 +554,7 @@ func decideExit(agents []agentResult, explicit bool) error {
 		if agent.Skills == statusFailed {
 			skillsFailed++
 		}
-		if agent.Skills == statusFailed || agent.Skills == skillsIncomplete || (explicit && agent.MCP == statusFailed) {
+		if agent.Skills == statusFailed || agent.Skills == skillsIncomplete || agent.InstructionError != "" || (explicit && agent.MCP == statusFailed) {
 			failed = append(failed, agent.Name)
 		}
 	}
@@ -541,6 +597,9 @@ func mcpPlan(home, slug string, skip bool) string {
 		return "skipped (--skip-mcp)"
 	}
 	if client, ok := clientFor(slug); ok {
+		if optionalMCP(slug) {
+			return "opt-in: " + annotatePath(client.path(home))
+		}
 		return annotatePath(client.path(home))
 	}
 
@@ -588,7 +647,7 @@ func printAuthFooter(out io.Writer, rep report) {
 
 func summaryIcon(colorize *iostreams.ColorScheme, agent agentResult) string {
 	switch {
-	case agent.Skills == statusFailed || agent.MCP == statusFailed:
+	case agent.Skills == statusFailed || agent.MCP == statusFailed || agent.InstructionError != "":
 		return colorize.FailureIcon()
 	case agent.MCP == statusConflict || agent.Skills == skillsIncomplete || agent.Skills == skillsPreserved:
 		return colorize.WarningIcon()
@@ -611,6 +670,14 @@ func agentLine(agent agentResult) string {
 			kept = append(kept, oneLine(file.Path)+" ("+oneLine(file.Reason)+")")
 		}
 		skills += "; preserved " + strings.Join(kept, ", ")
+	}
+	if agent.InstructionError != "" {
+		skills += ", instructions failed (" + agent.InstructionError + ")"
+	} else if agent.Instructions != "" {
+		skills += ", instructions " + agent.Instructions
+		if agent.InstructionPath != "" {
+			skills += " (" + oneLine(agent.InstructionPath) + ")"
+		}
 	}
 	mcp := agent.MCPDetail
 	if mcp == "" {

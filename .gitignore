@@ -1,6 +1,8 @@
 internal/config/flyctl.config.lock
 internal/command/platform/flyctl.cache.lock
 internal/command/platform/flyctl.config.lock
+internal/command/flyctl.config.lock
+internal/command/mcp/flyctl.config.lock
 
 # Binaries for programs and plugins
 *.exe

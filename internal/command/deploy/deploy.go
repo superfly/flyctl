@@ -376,7 +376,7 @@ func DeployWithConfig(ctx context.Context, appConfig *appconfig.Config, userID i
 	io := iostreams.FromContext(ctx)
 	appName := appconfig.NameFromContext(ctx)
 	flapsClient := flapsutil.ClientFromContext(ctx)
-	app, err := flapsClient.GetApp(ctx, appName)
+	app, err := flapsClient.GetApp(tracing.WithHTTPAttemptCounter(ctx), appName)
 	if err != nil {
 		return command.AppLookupError(ctx, appName, err)
 	}

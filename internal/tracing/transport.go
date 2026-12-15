@@ -35,7 +35,7 @@ func (t *InstrumentedTransport) RoundTrip(req *http.Request) (*http.Response, er
 
 	gp.Inject(req.Context(), propagation.HeaderCarrier(req.Header))
 
-	resp, err := t.inner.RoundTrip(req)
+	resp, err := t.inner.RoundTrip(withDNSTrace(req))
 	if err != nil {
 		RecordCancellation(req.Context(), trace.SpanFromContext(req.Context()))
 		return resp, err
