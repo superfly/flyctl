@@ -1501,6 +1501,7 @@ func (bg *blueGreen) TagBlueMachinesAsSafeForDeletion(ctx context.Context) error
 func (bg *blueGreen) launchGreenMachineWithRetry(ctx context.Context, launchInput *fly.LaunchMachineInput, launchID string) (*fly.Machine, error) {
 	var launchErr error
 	lookupOnly := false
+	extendedLookup := false
 	attempts := max(bg.launchRetryAttempts, 1)
 	delay, maxDelay := bg.launchRetryDelay, 5*time.Second
 attemptsLoop:
@@ -1516,6 +1517,7 @@ attemptsLoop:
 			// Machine. Extend only the read-only phase, never the POST budget.
 			var response *flaps.FlapsError
 			if lookupOnly && bg.timeout > 0 && errors.As(launchErr, &response) && response.ResponseStatusCode == http.StatusRequestTimeout {
+				extendedLookup = true
 				var cancel context.CancelFunc
 				ctx, cancel = context.WithTimeoutCause(ctx, min(bg.timeout, time.Minute), launchErr)
 				defer cancel()
@@ -1539,7 +1541,7 @@ attemptsLoop:
 				break
 			}
 			if err != nil {
-				if !flapsutil.IsTransientFlapsError(err) {
+				if extendedLookup && !flapsutil.IsTransientFlapsError(err) {
 					launchErr = err
 					break
 				}

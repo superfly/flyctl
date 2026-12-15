@@ -121,6 +121,33 @@ func TestGreenLaunchConfirmationAfterRequestTimeout(t *testing.T) {
 	}
 }
 
+func TestGreenLaunchOtherAmbiguousResponseKeepsLookupBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		posts, reads := 0, 0
+		client := &mock.FlapsClient{
+			LaunchFunc: func(context.Context, string, fly.LaunchMachineInput) (*fly.Machine, error) {
+				posts++
+				return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusServiceUnavailable, OriginalError: errors.New("unavailable")}
+			},
+			ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
+				reads++
+				if reads == 1 {
+					return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusForbidden, OriginalError: errors.New("denied")}
+				}
+				return []*fly.Machine{{ID: "green", Config: &fly.MachineConfig{Metadata: map[string]string{flyctlBGLaunchIDMetadataKey: "launch"}}}}, nil
+			},
+		}
+		io, _, _, _ := iostreams.Test()
+		bg := &blueGreen{app: &flaps.App{Name: "app"}, flaps: client, io: io, aborted: make(chan struct{}),
+			timeout: 5 * time.Minute, launchRetryAttempts: 3, launchLookupDelay: 500 * time.Millisecond, launchRetryDelay: 500 * time.Millisecond}
+		machine, err := bg.launchGreenMachineWithRetry(t.Context(), &fly.LaunchMachineInput{}, "launch")
+		require.NoError(t, err)
+		require.Equal(t, "green", machine.ID)
+		require.Equal(t, 1, posts)
+		require.Equal(t, 2, reads)
+	})
+}
+
 func TestNew(t *testing.T) {
 	strategy := BlueGreenStrategy(&machineDeployment{}, nil)
 	assert.False(t, strategy.isAborted())
