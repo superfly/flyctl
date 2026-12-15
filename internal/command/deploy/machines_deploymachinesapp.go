@@ -1245,8 +1245,12 @@ func (md *machineDeployment) updateMachineInPlace(ctx context.Context, e *machin
 	needsConfirmation := func(err error) bool {
 		return canConfirm && errors.Is(err, &flaps.FlapsError{ResponseStatusCode: http.StatusRequestTimeout})
 	}
+	updateAttempts := 0
 	err := retry.Do(
-		func() error { return lm.Update(ctx, *e.launchInput) },
+		func() error {
+			updateAttempts++
+			return lm.Update(ctx, *e.launchInput)
+		},
 		retry.Context(ctx),
 		retry.Attempts(updateMachineRetryAttempts),
 		retry.Delay(updateMachineRetryDelay),
@@ -1261,7 +1265,7 @@ func (md *machineDeployment) updateMachineInPlace(ctx context.Context, e *machin
 				lm.FormattedMachineId(), n+2, updateMachineRetryAttempts, err)
 		}),
 	)
-	if needsConfirmation(err) {
+	if updateAttempts == 1 && needsConfirmation(err) {
 		return md.confirmStoppedUpdate(ctx, e, err)
 	}
 
@@ -1304,7 +1308,12 @@ func (md *machineDeployment) confirmStoppedUpdate(ctx context.Context, e *machin
 			return updateErr
 		}
 
-		return context.Cause(ctx)
+		if err := ctx.Err(); err != nil {
+			return context.Cause(ctx)
+		}
+		e.leasableMachine.ObserveUpdate(current)
+
+		return nil
 	}
 }
 

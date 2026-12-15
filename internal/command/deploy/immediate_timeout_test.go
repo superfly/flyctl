@@ -17,7 +17,7 @@ import (
 )
 
 func TestImmediateStoppedUpdateTimeout(t *testing.T) {
-	for _, tc := range []string{"promoted", "not promoted", "wrong release", "failed", "lost lease", "version changed", "denied", "cancelled", "batch", "reused release"} {
+	for _, tc := range []string{"promoted", "not promoted", "wrong release", "failed", "lost lease", "version changed", "denied", "cancelled", "batch", "reused release", "prior transient"} {
 		t.Run(tc, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ios, _, _, _ := iostreams.Test()
@@ -32,6 +32,12 @@ func TestImmediateStoppedUpdateTimeout(t *testing.T) {
 						require.Equal(t, old.ID, in.ID)
 						require.Equal(t, "ours", nonce)
 						writes++
+						if tc == "prior transient" {
+							if writes == 1 {
+								return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusServiceUnavailable, OriginalError: errors.New("unavailable")}
+							}
+							return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusRequestTimeout, OriginalError: errors.New("request timeout")}
+						}
 						if writes > 1 {
 							return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusConflict, OriginalError: errors.New("machine is replacing: concurrent update in progress")}
 						}
@@ -90,7 +96,7 @@ func TestImmediateStoppedUpdateTimeout(t *testing.T) {
 				md.machineSet = machine.NewMachineSet(client, ios, "app", targets, false)
 				entry := &machineUpdateEntry{leasableMachine: md.machineSet.GetMachines()[0], launchInput: input}
 				err := md.updateMachineInPlace(ctx, entry)
-				if tc == "batch" || tc == "reused release" {
+				if tc == "batch" || tc == "reused release" || tc == "prior transient" {
 					require.Error(t, err)
 					require.Equal(t, 2, writes)
 					require.Zero(t, reads)
@@ -99,6 +105,8 @@ func TestImmediateStoppedUpdateTimeout(t *testing.T) {
 				}
 				if tc == "promoted" {
 					require.NoError(t, err)
+					require.Equal(t, "accepted", entry.leasableMachine.Machine().Version)
+					require.Equal(t, "before", entry.previousMachine.Version)
 				} else {
 					require.Error(t, err)
 				}

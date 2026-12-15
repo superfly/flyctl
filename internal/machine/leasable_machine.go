@@ -57,6 +57,7 @@ func WithVersion(version string) WaitOption {
 
 type LeasableMachine interface {
 	Machine() *fly.Machine
+	ObserveUpdate(*fly.Machine)
 	HasLease() bool
 	OwnsLease(nonce string) bool
 	AcquireLease(context.Context, time.Duration) error
@@ -671,12 +672,24 @@ func (lm *leasableMachine) Machine() *fly.Machine {
 	return lm.machine
 }
 
+// ObserveUpdate records a version confirmed after an ambiguous Update response.
+// The lease nonce remains the one acquired by this wrapper.
+func (lm *leasableMachine) ObserveUpdate(m *fly.Machine) {
+	lm.mu.Lock()
+	defer lm.mu.Unlock()
+
+	lm.machine = m
+}
+
 func (lm *leasableMachine) HasLease() bool {
 	return lm.leaseNonce != ""
 }
 
 // OwnsLease compares a live lease without adopting its nonce.
 func (lm *leasableMachine) OwnsLease(nonce string) bool {
+	lm.mu.Lock()
+	defer lm.mu.Unlock()
+
 	return nonce != "" && lm.leaseNonce == nonce
 }
 
