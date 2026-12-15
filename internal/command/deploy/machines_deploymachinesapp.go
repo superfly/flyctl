@@ -1256,6 +1256,7 @@ func (md *machineDeployment) updateMachineInPlace(ctx context.Context, e *machin
 	err := retry.Do(
 		func() error {
 			updateAttempts++
+
 			return lm.Update(updateCtx, *e.launchInput)
 		},
 		retry.Context(ctx),
@@ -1291,6 +1292,9 @@ func (md *machineDeployment) confirmStoppedUpdate(ctx context.Context, e *machin
 		case <-time.After(delay):
 		}
 		current, err := md.flapsClient.Get(ctx, md.app.Name, old.ID)
+		if cause := context.Cause(ctx); cause != nil {
+			return cause
+		}
 		if err != nil || current == nil || current.ID != old.ID || current.HostStatus != fly.HostStatusOk || current.Version == "" {
 			return updateErr
 		}
@@ -1310,7 +1314,11 @@ func (md *machineDeployment) confirmStoppedUpdate(ctx context.Context, e *machin
 		// FindLease returns the live Machine version. Reject a takeover or
 		// a superseding update between the two reads.
 		lease, err := md.flapsClient.FindLease(ctx, md.app.Name, old.ID)
-		if err != nil || !e.leasableMachine.ConfirmUpdate(ctx, current, lease) {
+		if cause := context.Cause(ctx); cause != nil {
+			return cause
+		}
+		if err != nil || lease == nil || lease.Status != "success" || lease.Data == nil ||
+			lease.Data.Version != current.Version || !e.leasableMachine.OwnsLease(lease.Data.Nonce) {
 			return updateErr
 		}
 

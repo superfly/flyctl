@@ -57,8 +57,8 @@ func WithVersion(version string) WaitOption {
 
 type LeasableMachine interface {
 	Machine() *fly.Machine
-	ConfirmUpdate(context.Context, *fly.Machine, *fly.MachineLease) bool
 	HasLease() bool
+	OwnsLease(nonce string) bool
 	AcquireLease(context.Context, time.Duration) error
 	RefreshLease(context.Context, time.Duration) error
 	VerifyLease(context.Context) (int64, error)
@@ -671,25 +671,14 @@ func (lm *leasableMachine) Machine() *fly.Machine {
 	return lm.machine
 }
 
-// ConfirmUpdate records an observed version only if the live lease still
-// belongs to this wrapper and covers that version. Never adopt another nonce.
-func (lm *leasableMachine) ConfirmUpdate(ctx context.Context, m *fly.Machine, lease *fly.MachineLease) bool {
-	lm.mu.Lock()
-	defer lm.mu.Unlock()
-
-	if ctx.Err() != nil || lm.destroyed || m == nil || m.ID != lm.machine.ID ||
-		m.Version == "" || m.Version == lm.machine.Version || lm.leaseNonce == "" ||
-		lease == nil || lease.Status != "success" || lease.Data == nil ||
-		lease.Data.Nonce != lm.leaseNonce || lease.Data.Version != m.Version {
-		return false
-	}
-	lm.machine = m
-
-	return true
-}
-
 func (lm *leasableMachine) HasLease() bool {
 	return lm.leaseNonce != ""
+}
+
+// OwnsLease compares a live lease without adopting its nonce. Background
+// refresh only reads the nonce between acquisition and release.
+func (lm *leasableMachine) OwnsLease(nonce string) bool {
+	return nonce != "" && lm.leaseNonce == nonce
 }
 
 func (lm *leasableMachine) IsDestroyed() bool {

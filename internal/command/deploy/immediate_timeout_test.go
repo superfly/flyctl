@@ -17,7 +17,7 @@ import (
 )
 
 func TestImmediateStoppedUpdateTimeout(t *testing.T) {
-	for _, tc := range []string{"promoted", "not promoted", "wrong release", "failed", "lost lease", "version changed", "denied", "cancelled", "batch", "reused release", "prior transient"} {
+	for _, tc := range []string{"promoted", "not promoted", "wrong release", "failed", "lost lease", "version changed", "denied", "cancelled", "lease cancelled", "batch", "reused release", "prior transient"} {
 		t.Run(tc, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ios, _, _, _ := iostreams.Test()
@@ -36,6 +36,7 @@ func TestImmediateStoppedUpdateTimeout(t *testing.T) {
 							if writes == 1 {
 								return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusServiceUnavailable, OriginalError: errors.New("unavailable")}
 							}
+
 							return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusRequestTimeout, OriginalError: errors.New("request timeout")}
 						}
 						if writes > 1 {
@@ -53,6 +54,8 @@ func TestImmediateStoppedUpdateTimeout(t *testing.T) {
 						}
 						if tc == "cancelled" {
 							cancel()
+
+							return nil, ctx.Err()
 						}
 						m := *old
 						switch {
@@ -74,6 +77,11 @@ func TestImmediateStoppedUpdateTimeout(t *testing.T) {
 					FindLeaseFunc: func(_ context.Context, app, id string) (*fly.MachineLease, error) {
 						require.Equal(t, "app", app)
 						require.Equal(t, old.ID, id)
+						if tc == "lease cancelled" {
+							cancel()
+
+							return nil, ctx.Err()
+						}
 						data := &fly.MachineLeaseData{Nonce: "ours", Version: "accepted"}
 						if tc == "lost lease" {
 							data.Nonce = "other"
@@ -103,12 +111,13 @@ func TestImmediateStoppedUpdateTimeout(t *testing.T) {
 
 					return
 				}
-				if tc == "promoted" {
+				switch tc {
+				case "promoted":
 					require.NoError(t, err)
-					require.Equal(t, "accepted", entry.leasableMachine.Machine().Version)
-					require.Equal(t, "before", entry.previousMachine.Version)
-				} else {
-					require.Error(t, err)
+				case "cancelled", "lease cancelled":
+					require.ErrorIs(t, err, context.Canceled)
+				default:
+					require.ErrorIs(t, err, &flaps.FlapsError{ResponseStatusCode: http.StatusRequestTimeout})
 				}
 				require.Equal(t, 1, writes)
 				require.Positive(t, reads)
