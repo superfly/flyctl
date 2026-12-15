@@ -188,6 +188,17 @@ func versionTime(version string) *time.Time {
 	return &t
 }
 
+// normalizeVersion upper-cases a version ID. Version IDs are ULIDs, which
+// read the same in either case, and the API and the current-version check
+// use upper case. Anything else is left as typed for the error message.
+func normalizeVersion(version string) string {
+	if versionTime(version) == nil {
+		return version
+	}
+
+	return strings.ToUpper(version)
+}
+
 func runVersionsList(ctx context.Context) error {
 	var (
 		io  = iostreams.FromContext(ctx)
@@ -304,7 +315,7 @@ func runVersionsShow(ctx context.Context) error {
 		return err
 	}
 
-	entry, err := getVersion(ctx, appconfig.NameFromContext(ctx), machine, args[1])
+	entry, err := getVersion(ctx, appconfig.NameFromContext(ctx), machine, normalizeVersion(args[1]))
 	if err != nil {
 		return err
 	}
@@ -363,9 +374,9 @@ func runVersionsDiff(ctx context.Context) error {
 	}
 	appName := appconfig.NameFromContext(ctx)
 
-	fromVersion, toVersion := args[1], machine.InstanceID
+	fromVersion, toVersion := normalizeVersion(args[1]), machine.InstanceID
 	if len(args) > 2 {
-		toVersion = args[2]
+		toVersion = normalizeVersion(args[2])
 	}
 	if toVersion == "" {
 		return fmt.Errorf("machine %s reports no current version: pass the version to compare with", machine.ID)

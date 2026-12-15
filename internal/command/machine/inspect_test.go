@@ -285,6 +285,25 @@ func TestVersionsShow(t *testing.T) {
 	assert.Equal(t, "nginx:1", got.UserConfig.Image)
 }
 
+func TestVersionsLowercaseIDs(t *testing.T) {
+	client, asked := versionClient(t, map[string]*fly.MachineConfig{
+		"01JF2Q7X3V9ZK8B5N6M4C2D1E0": {Image: "nginx:1"},
+		"01JF3A0B1C2D3E4F5G6H7J8K9M": {Image: "nginx:2"},
+	}, nil)
+
+	r := runInspect(t, newVersionsShow(), runVersionsShow, client, "m1", "01jf3a0b1c2d3e4f5g6h7j8k9m", "--json")
+	require.NoError(t, r.err)
+	var got versionEntry
+	require.NoError(t, json.Unmarshal([]byte(r.out), &got))
+	assert.Equal(t, "01JF3A0B1C2D3E4F5G6H7J8K9M", got.Version)
+	assert.True(t, got.Current, "a lowercase ID of the current version is current")
+
+	r = runInspect(t, newVersionsDiff(), runVersionsDiff, client, "m1", "01jf2q7x3v9zk8b5n6m4c2d1e0", "--json")
+	require.NoError(t, r.err)
+	assert.Contains(t, r.out, `"from": "01JF2Q7X3V9ZK8B5N6M4C2D1E0"`)
+	assert.Equal(t, []string{"01JF3A0B1C2D3E4F5G6H7J8K9M", "01JF2Q7X3V9ZK8B5N6M4C2D1E0", "01JF3A0B1C2D3E4F5G6H7J8K9M"}, *asked)
+}
+
 func TestVersionsShowMissingVersion(t *testing.T) {
 	t.Run("not a ULID", func(t *testing.T) {
 		client, asked := versionClient(t, nil, nil)
