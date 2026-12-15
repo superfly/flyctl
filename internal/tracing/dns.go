@@ -75,6 +75,7 @@ func withDNSTrace(req *http.Request) *http.Request {
 			))
 		},
 	}
+
 	return req.WithContext(httptrace.WithClientTrace(ctx, hooks))
 }
 
