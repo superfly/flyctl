@@ -128,7 +128,7 @@ func testSummary() *uiex.BillingSummary {
 		Plan:         ptr("Pay As You Go Plan"),
 		Credits: []uiex.BillingCredit{
 			{Kind: "purchased", Name: "Purchased credit", RemainingCents: 618, GrantedCents: ptr(1000)},
-			{Kind: "starter", Name: "Starter credit", RemainingCents: 62, GrantedCents: ptr(100), ExpiresAt: at("2026-12-04T18:00:00Z")},
+			{Kind: "starter", Name: "Welcome credit", RemainingCents: 62, GrantedCents: ptr(100), ExpiresAt: at("2026-12-04T18:00:00Z")},
 			{Kind: "other", Name: "Promotional credit", RemainingCents: 2500, GrantedCents: ptr(2500), ExpiresAt: at("2027-02-01T00:00:00Z")},
 		},
 		Period: &uiex.BillingPeriod{
@@ -164,7 +164,7 @@ Billing status:    Current
 Plan:              Pay As You Go Plan
 Payment method:    Card on file
 Purchased credit:  $10.00
-Starter Credit:    $0.62 left, expires Dec 4, 2026
+Welcome Credit:    $0.62 left, expires Dec 4, 2026
 This month:        Nov 1 to Dec 1, 2026: usage $12.40, credit used $10.00, due $2.40
 Spend alert:       $50.00 (not reached)
 `, r.stdout)
@@ -305,7 +305,7 @@ func TestOverviewNamesWhatItCouldntGet(t *testing.T) {
 	r := h.run(t, runOverview, "", "--org", "acme")
 	require.NoError(t, r.err)
 	assert.Contains(t, r.stdout, "Credits:           Not available right now\n")
-	assert.NotContains(t, r.stdout, "Starter Credit")
+	assert.NotContains(t, r.stdout, "Welcome Credit")
 	assert.Contains(t, r.stdout, "This month:        Not available right now\n")
 	assert.Contains(t, r.stdout, "Spend alert:       Not available right now\n")
 
@@ -317,7 +317,7 @@ func TestOverviewNamesWhatItCouldntGet(t *testing.T) {
 }
 
 func TestStatusText(t *testing.T) {
-	assert.Equal(t, "Starter Credit ended: add a card or buy credit", statusText("TRIAL_ENDED"))
+	assert.Equal(t, "Welcome Credit ended: add a card or buy credit", statusText("TRIAL_ENDED"))
 	assert.Equal(t, "Overdue invoices", statusText("DELINQUENT"))
 	assert.Equal(t, "Out of credit. Machines are stopped.", statusText("CREDITS_EXHAUSTED"))
 	assert.Equal(t, "Suspended", statusText("BILLING_SUSPENDED"))
@@ -330,7 +330,7 @@ func TestCredits(t *testing.T) {
 
 	r := h.run(t, runCredits, "credits", "--org", "acme")
 	require.NoError(t, r.err)
-	for _, want := range []string{"Purchased credit", "$6.18", "$10.00", "Starter credit", "Dec 4, 2026", "Promotional credit", "Feb 1, 2027"} {
+	for _, want := range []string{"Purchased credit", "$6.18", "$10.00", "Welcome credit", "Dec 4, 2026", "Promotional credit", "Feb 1, 2027"} {
 		assert.Contains(t, r.stdout, want)
 	}
 	assert.NotContains(t, r.stdout, "Total")
