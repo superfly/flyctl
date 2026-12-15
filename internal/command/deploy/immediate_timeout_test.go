@@ -120,3 +120,45 @@ func TestImmediateStoppedUpdateTimeout(t *testing.T) {
 		})
 	}
 }
+
+// Exercise the actual fly-go transport. It can retry POSTs below the
+// application retry loop, making a second write look like the first.
+func TestStoppedUpdateDoesNotConfirmAfterSDKReplay(t *testing.T) {
+	t.Setenv("FLY_FLAPS_BASE_URL", "http://flaps.test")
+	synctest.Test(t, func(t *testing.T) {
+		ios, _, _, _ := iostreams.Test()
+		ctx := iostreams.NewContext(t.Context(), ios)
+		writes, reads := 0, 0
+		client, err := flaps.NewWithOptions(ctx, flaps.NewClientOpts{
+			Transport: updateOutcomeRoundTripFunc(func(req *http.Request) (*http.Response, error) {
+				if req.Method != http.MethodPost {
+					reads++
+
+					return machineResponse(req, "{}"), nil
+				}
+				writes++
+				resp := machineResponse(req, `{"error":"unavailable"}`)
+				resp.StatusCode = http.StatusRequestTimeout
+				if writes == 1 {
+					resp.StatusCode = http.StatusServiceUnavailable
+				}
+
+				return resp, nil
+			}),
+		})
+		require.NoError(t, err)
+		old := &fly.Machine{ID: "m", Version: "before", State: "stopped", LeaseNonce: "ours", Config: &fly.MachineConfig{}}
+		md := &machineDeployment{strategy: "immediate", app: &flaps.App{Name: "app"}, io: ios, flapsClient: client, waitTimeout: time.Minute, releaseId: "release"}
+		md.machineSet = machine.NewMachineSet(client, ios, "app", []*fly.Machine{old}, false)
+		entry := &machineUpdateEntry{
+			leasableMachine: md.machineSet.GetMachines()[0],
+			launchInput: &fly.LaunchMachineInput{ID: old.ID, SkipLaunch: true, Config: &fly.MachineConfig{
+				Image: "new", Metadata: map[string]string{fly.MachineConfigMetadataKeyFlyReleaseId: md.releaseId},
+			}},
+		}
+		err = md.updateMachineInPlace(ctx, entry)
+		require.ErrorIs(t, err, &flaps.FlapsError{ResponseStatusCode: http.StatusRequestTimeout})
+		require.Equal(t, 2, writes)
+		require.Zero(t, reads, "the first POST may also have committed")
+	})
+}

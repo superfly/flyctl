@@ -1239,17 +1239,24 @@ func (md *machineDeployment) updateMachineInPlace(ctx context.Context, e *machin
 	canConfirm := md.strategy == "immediate" && md.deployRetries == 0 && !md.restartOnly &&
 		md.machineSet != nil && len(md.machineSet.GetMachines()) == 1 &&
 		e.launchInput.SkipLaunch && !e.launchInput.RequiresReplacement && md.waitTimeout > 0 &&
-		md.releaseId != "" && e.previousMachine.Version != "" && e.launchInput.Config != nil &&
+		md.releaseId != "" && e.previousMachine.Version != "" && e.previousMachine.State == fly.MachineStateStopped &&
+		e.launchInput.Config != nil && e.launchInput.Config.Image != "" &&
 		e.launchInput.Config.Metadata[fly.MachineConfigMetadataKeyFlyReleaseId] == md.releaseId &&
 		e.previousMachine.GetMetadataByKey(fly.MachineConfigMetadataKeyFlyReleaseId) != md.releaseId
 	needsConfirmation := func(err error) bool {
 		return canConfirm && errors.Is(err, &flaps.FlapsError{ResponseStatusCode: http.StatusRequestTimeout})
 	}
+	updateCtx := ctx
+	if canConfirm {
+		// Count actual writes. fly-go can otherwise replay a POST after a
+		// 502, 503 or temporary error inside a single retry.Do attempt.
+		updateCtx = fly.WithoutHTTPRetries(ctx)
+	}
 	updateAttempts := 0
 	err := retry.Do(
 		func() error {
 			updateAttempts++
-			return lm.Update(ctx, *e.launchInput)
+			return lm.Update(updateCtx, *e.launchInput)
 		},
 		retry.Context(ctx),
 		retry.Attempts(updateMachineRetryAttempts),
@@ -1303,15 +1310,9 @@ func (md *machineDeployment) confirmStoppedUpdate(ctx context.Context, e *machin
 		// FindLease returns the live Machine version. Reject a takeover or
 		// a superseding update between the two reads.
 		lease, err := md.flapsClient.FindLease(ctx, md.app.Name, old.ID)
-		if err != nil || lease == nil || lease.Status != "success" || lease.Data == nil ||
-			lease.Data.Version != current.Version || !e.leasableMachine.OwnsLease(lease.Data.Nonce) {
+		if err != nil || !e.leasableMachine.ConfirmUpdate(ctx, current, lease) {
 			return updateErr
 		}
-
-		if err := ctx.Err(); err != nil {
-			return context.Cause(ctx)
-		}
-		e.leasableMachine.ObserveUpdate(current)
 
 		return nil
 	}
