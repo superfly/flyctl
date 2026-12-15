@@ -28,6 +28,7 @@ import (
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
+	"github.com/superfly/flyctl/scanner"
 )
 
 // The plan is validated when it's built and again when it's launched.
@@ -824,6 +825,60 @@ func TestNormalizeLoadedManifest(t *testing.T) {
 
 		assert.NotNil(t, m.PlanSource)
 	})
+}
+
+// --db is an explicit request, so it plans Postgres even when the scanner
+// found nothing (srcInfo is nil for a blank app). It used to sit inside the
+// srcInfo check and was silently dropped there.
+func TestPlanPostgres(t *testing.T) {
+	origManagedPostgresEnabled := managedPostgresEnabled
+	managedPostgresEnabled = func() (bool, error) { return false, nil }
+	t.Cleanup(func() { managedPostgresEnabled = origManagedPostgresEnabled })
+
+	for _, tc := range []struct {
+		name       string
+		dbFlag     string
+		noDb       bool
+		srcInfo    *scanner.SourceInfo
+		wantSource string
+	}{
+		{name: "blank app with --db", dbFlag: "upg", wantSource: "forced by --db flag"},
+		{name: "blank app without --db", wantSource: "not requested"},
+		{name: "blank app with --db=false", dbFlag: "false", wantSource: "not requested"},
+		{
+			name:       "scanner wants postgres",
+			srcInfo:    &scanner.SourceInfo{DatabaseDesired: scanner.DatabaseKindPostgres},
+			wantSource: "determined from app source",
+		},
+		{
+			name:       "scanner wants postgres but --no-db",
+			noDb:       true,
+			srcInfo:    &scanner.SourceInfo{DatabaseDesired: scanner.DatabaseKindPostgres},
+			wantSource: "not requested",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newBuildManifestCtx(t)
+			if tc.dbFlag != "" {
+				require.NoError(t, flag.FromContext(ctx).Set("db", tc.dbFlag))
+			}
+			if tc.noDb {
+				require.NoError(t, flag.FromContext(ctx).Set("no-db", "true"))
+			}
+
+			lp := &plan.LaunchPlan{AppName: "my-app", OrgSlug: "personal", RegionCode: "iad"}
+			source := &launchPlanSource{postgresSource: "not requested"}
+
+			require.NoError(t, planPostgres(ctx, lp, source, tc.srcInfo, "iad"))
+			assert.Equal(t, tc.wantSource, source.postgresSource)
+			if tc.wantSource == "not requested" {
+				assert.Nil(t, lp.Postgres.Provider())
+			} else {
+				require.NotNil(t, lp.Postgres.FlyPostgres)
+				assert.Equal(t, "my-app-db", lp.Postgres.FlyPostgres.AppName)
+			}
+		})
+	}
 }
 
 // The summary row must describe the region the app actually lands in, not the
