@@ -38,6 +38,19 @@ func TestHelpRecordsInstallerContract(t *testing.T) {
 	require.Contains(t, long, "exits non-zero")
 }
 
+func TestDetectDefaultBeforeRelocating(t *testing.T) {
+	ctx, home, flags, _, _, _ := harness(t)
+	mkdirAgent(t, home, "codex")
+	dir := filepath.Join(home, "new-profile")
+	t.Setenv("CODEX_HOME", dir)
+	require.NoError(t, flags.Set("with-instructions", "true"))
+	require.NoError(t, runAgent(ctx))
+	require.FileExists(t, filepath.Join(dir, "config.toml"))
+	require.FileExists(t, filepath.Join(dir, "AGENTS.md"))
+	require.FileExists(t, filepath.Join(dir, "skills", "fly", "SKILL.md"))
+	require.NoFileExists(t, filepath.Join(home, ".codex", "AGENTS.md"))
+}
+
 func TestInstructionOptIn(t *testing.T) {
 	ctx, home, flags, _, out, _ := harness(t)
 	dir := filepath.Join(home, "custom-codex")

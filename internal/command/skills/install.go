@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 
 	"github.com/spf13/cobra"
@@ -109,13 +110,13 @@ type InstallResult struct {
 }
 
 // InstallInto downloads the Fly skills once and writes them into targets.
-// Results are keyed by Target.Key. A target failure does not stop the others;
-// the returned error is reserved for shared download or manifest failures.
+// Results are per agent, even when two agents share a skills directory.
+// The returned error is reserved for shared download or manifest failures.
 // verb names a fresh write in the output ("installed"). When quiet is set,
 // per-skill lines, the closing summary and the progress indicator are omitted;
 // the files and the manifest are still written. fly setup agent uses quiet
 // for --json and for the installer's embedded output.
-func InstallInto(ctx context.Context, targets []Target, verb string, force, quiet bool) (map[string]InstallResult, error) {
+func InstallInto(ctx context.Context, targets []Target, verb string, force, quiet bool) (map[Target]InstallResult, error) {
 	e, err := envFromContext(ctx)
 	if err != nil {
 		return nil, err
@@ -130,14 +131,14 @@ func InstallInto(ctx context.Context, targets []Target, verb string, force, quie
 func syncSkills(ctx context.Context, e env, targets []Target, verb string, force, quiet bool) error {
 	results, err := syncSkillsWithResults(ctx, e, targets, verb, force, quiet, "--force")
 	for _, target := range targets {
-		result := results[target.Key()]
+		result := results[target]
 		err = errors.Join(err, result.Err, result.InstructionErr)
 	}
 
 	return err
 }
 
-func syncSkillsWithResults(ctx context.Context, e env, targets []Target, verb string, force, quiet bool, forceHint string) (map[string]InstallResult, error) {
+func syncSkillsWithResults(ctx context.Context, e env, targets []Target, verb string, force, quiet bool, forceHint string) (map[Target]InstallResult, error) {
 	streams := iostreams.FromContext(ctx)
 	out := streams.Out
 	if quiet {
@@ -169,10 +170,13 @@ func syncSkillsWithResults(ctx context.Context, e env, targets []Target, verb st
 		skipped int
 		failed  int
 	)
-	results := make(map[string]InstallResult, len(targets))
+	byDir := make(map[string]InstallResult, len(targets))
 
 	for _, t := range targets {
 		key := t.Key()
+		if _, done := byDir[key]; done {
+			continue
+		}
 		var result InstallResult
 		names := map[string]bool{}
 		for name := range skills {
@@ -240,15 +244,39 @@ func syncSkillsWithResults(ctx context.Context, e env, targets []Target, verb st
 				}
 			}
 		}
-		if path := paths[key]; path != "" && result.Err == nil && !result.Incomplete && skills["fly"] != nil {
+		byDir[key] = result
+	}
+
+	results := make(map[Target]InstallResult, len(targets))
+	if manifest.Agents == nil {
+		manifest.Agents = make(map[string]map[string]string)
+	}
+	for _, t := range targets {
+		key := t.Key()
+		result := byDir[key]
+		if t.Slug != "" && len(manifest.Targets[key]) > 0 {
+			if manifest.Agents[key] == nil {
+				manifest.Agents[key] = make(map[string]string)
+			}
+			if _, known := manifest.Agents[key][t.Slug]; !known {
+				manifest.Agents[key][t.Slug] = ""
+			}
+		}
+		path, planned := paths[t]
+		if planned && path == "" {
+			result.Instructions = "skipped to preserve the CLAUDE.md fallback"
+			fmt.Fprintf(out, "%s: instructions %s\n", t.ToolName, result.Instructions)
+		} else if planned && result.Err == nil && !result.Incomplete && skills["fly"] != nil {
 			result.InstructionPath = path
-			result.Instructions, result.InstructionErr = manifest.applyInstructions(key, path, dl.Instructions)
+			result.Instructions, result.InstructionErr = manifest.applyInstructions(t, path, dl.Instructions)
 			if result.InstructionErr != nil {
 				result.Instructions = "failed"
+			} else if _, managed := manifest.Instructions[filepath.ToSlash(path)]; managed {
+				manifest.Agents[key][t.Slug] = filepath.Base(path)
 			}
 			fmt.Fprintf(out, "%s: instructions %s (%s)\n", t.ToolName, result.Instructions, path)
 		}
-		results[key] = result
+		results[t] = result
 	}
 
 	// The top-level revision and archive hash describe the last download that
@@ -308,8 +336,22 @@ func plural(n int, one, many string) string {
 // update and remove act on what was actually installed.
 func sortedTargetsFromManifest(e env, manifest *Manifest) []Target {
 	keys := sortedKeys(manifest.Targets)
+	names := make(map[string]string)
+	for _, tool := range defaultTools(e.home) {
+		names[tool.Slug] = tool.Name
+	}
 	targets := make([]Target, 0, len(keys))
 	for _, key := range keys {
+		if agents := manifest.Agents[key]; len(agents) > 0 {
+			for _, slug := range sortedKeys(agents) {
+				name := names[slug]
+				if name == "" {
+					name = slug
+				}
+				targets = append(targets, Target{Slug: slug, ToolName: name, SkillsDir: joinRel("", key)})
+			}
+			continue
+		}
 		targets = append(targets, Target{
 			ToolName:  toolNameForKey(e.home, key),
 			SkillsDir: joinRel("", key),

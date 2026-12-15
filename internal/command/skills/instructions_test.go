@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/require"
 
 	"github.com/superfly/flyctl/iostreams"
@@ -124,6 +125,84 @@ func TestInstructionLocalChangesWin(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, content, string(data))
 			}
+		})
+	}
+}
+
+func TestOpenCodeFallback(t *testing.T) {
+	ctx, e, flags, out := skillsTestContext(t)
+	writeRuleArchive(t, e.home, "First")
+	writeFiles(t, filepath.Join(e.home, ".claude"), map[string]string{"CLAUDE.md": "Inherited"})
+	dir := filepath.Join(e.home, ".config", "opencode")
+	require.NoError(t, flags.Set("agent", "opencode"))
+	require.NoError(t, flags.Set("with-instructions", "true"))
+	require.NoError(t, runInstall(ctx))
+	require.NoFileExists(t, filepath.Join(dir, "AGENTS.md"))
+	require.Contains(t, out.String(), "fallback")
+	writeFiles(t, dir, map[string]string{"AGENTS.md": "Explicit"})
+	require.NoError(t, runInstall(ctx))
+	data, err := os.ReadFile(filepath.Join(dir, "AGENTS.md"))
+	require.NoError(t, err)
+	require.Contains(t, string(data), "Explicit\n\n"+beginRule)
+}
+
+func TestSharedInstructionDirectory(t *testing.T) {
+	for _, other := range []string{"claude-code", "pi"} {
+		t.Run(other, func(t *testing.T) {
+			ctx, e, flags, _ := skillsTestContext(t)
+			dir := filepath.Join(e.home, "shared")
+			t.Setenv("CODEX_HOME", dir)
+			t.Setenv("CLAUDE_CONFIG_DIR", dir)
+			t.Setenv("PI_CODING_AGENT_DIR", dir)
+			writeRuleArchive(t, e.home, "First")
+			require.NoError(t, flags.Set("agent", other+",codex"))
+			require.NoError(t, flags.Set("with-instructions", "true"))
+			require.NoError(t, runInstall(ctx))
+			if other == "claude-code" {
+				require.FileExists(t, filepath.Join(dir, "CLAUDE.md"))
+			}
+			path := filepath.Join(dir, "AGENTS.md")
+			require.FileExists(t, path)
+			agents := flags.Lookup("agent").Value.(pflag.SliceValue)
+			require.NoError(t, agents.Replace([]string{other}))
+			require.NoError(t, runRemove(ctx))
+			require.NoFileExists(t, filepath.Join(dir, "CLAUDE.md"))
+			require.FileExists(t, path)
+			require.FileExists(t, filepath.Join(dir, "skills", "fly", "SKILL.md"))
+			writeRuleArchive(t, e.home, "Second")
+			require.NoError(t, agents.Replace(nil))
+			require.NoError(t, runUpdate(ctx))
+			data, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.Contains(t, string(data), "Second")
+			require.NoError(t, runRemove(ctx))
+			require.NoFileExists(t, path)
+		})
+	}
+}
+
+func TestInstructionLineBoundaries(t *testing.T) {
+	for _, extra := range []string{"Extra\n", "Extra\r\n"} {
+		t.Run(extra, func(t *testing.T) {
+			ctx, e, flags, _ := skillsTestContext(t)
+			dir := filepath.Join(e.home, ".codex")
+			writeFiles(t, dir, map[string]string{"AGENTS.md": "Mine"})
+			writeRuleArchive(t, e.home, "First")
+			require.NoError(t, flags.Set("with-instructions", "true"))
+			require.NoError(t, runInstall(ctx))
+			path := filepath.Join(dir, "AGENTS.md")
+			data, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(path, append(data, extra...), 0o600))
+			writeRuleArchive(t, e.home, "Second")
+			require.NoError(t, runUpdate(ctx))
+			data, err = os.ReadFile(path)
+			require.NoError(t, err)
+			require.Contains(t, string(data), "Second\n")
+			require.NoError(t, runRemove(ctx))
+			data, err = os.ReadFile(path)
+			require.NoError(t, err)
+			require.Equal(t, "Mine\n"+extra, string(data))
 		})
 	}
 }

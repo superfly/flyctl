@@ -45,10 +45,13 @@ type Manifest struct {
 	// value is an older, unscoped cache and cannot be reused by status.
 	LatestRef string `json:"latest_ref,omitempty"`
 	// LatestSHA is the last revision seen for LatestRef, applied or not.
-	LatestSHA    string                            `json:"latest_sha,omitempty"`
-	LastChecked  string                            `json:"last_checked,omitempty"`
-	Targets      map[string]map[string]SkillRecord `json:"targets"`
-	Instructions map[string]instructionRecord      `json:"instructions,omitempty"`
+	LatestSHA   string                            `json:"latest_sha,omitempty"`
+	LastChecked string                            `json:"last_checked,omitempty"`
+	Targets     map[string]map[string]SkillRecord `json:"targets"`
+	// A shared skills directory can have multiple agents. Each agent owns
+	// its chosen instruction filename, or an empty string for skills only.
+	Agents       map[string]map[string]string `json:"agents,omitempty"`
+	Instructions map[string]instructionRecord `json:"instructions,omitempty"` // by instruction path
 }
 
 func manifestPath(configDir string) string {

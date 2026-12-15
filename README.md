@@ -140,6 +140,8 @@ rule to global agent instructions. They show the text and paths first and never
 edit project files. For unattended installs, opt in with `--with-instructions`;
 `--yes` alone skips the rule. `fly skills update` refreshes the marked block and
 `fly skills remove` removes it. Both leave locally edited blocks alone.
+For OpenCode, flyctl only updates an existing global `AGENTS.md` so it won't
+disable OpenCode's fallback to `~/.claude/CLAUDE.md`.
 
 ## Reference
 

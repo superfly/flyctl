@@ -448,7 +448,7 @@ func authRejected(err error) bool {
 
 func applySetup(ctx context.Context, home string, tools []skills.CodingTool, skipSkills, skipMCP, force, quiet bool) []agentResult {
 	targets := skills.BuildTargets(tools)
-	var outcomes map[string]skills.InstallResult
+	var outcomes map[skills.Target]skills.InstallResult
 	var skillsErr error
 	if !skipSkills {
 		outcomes, skillsErr = skills.InstallInto(ctx, targets, "installed", false, quiet)
@@ -456,7 +456,7 @@ func applySetup(ctx context.Context, home string, tools []skills.CodingTool, ski
 
 	agents := make([]agentResult, 0, len(tools))
 	for i, tool := range tools {
-		outcome := outcomes[targets[i].Key()]
+		outcome := outcomes[targets[i]]
 		result := agentResult{
 			Slug:            tool.Slug,
 			Name:            tool.Name,
@@ -631,7 +631,10 @@ func agentLine(agent agentResult) string {
 	if agent.InstructionError != "" {
 		skills += ", instructions failed (" + agent.InstructionError + ")"
 	} else if agent.Instructions != "" {
-		skills += ", instructions " + agent.Instructions + " (" + oneLine(agent.InstructionPath) + ")"
+		skills += ", instructions " + agent.Instructions
+		if agent.InstructionPath != "" {
+			skills += " (" + oneLine(agent.InstructionPath) + ")"
+		}
 	}
 	mcp := agent.MCPDetail
 	if mcp == "" {

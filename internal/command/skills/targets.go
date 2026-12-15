@@ -50,20 +50,39 @@ func ConfigDir(key, fallback string) string {
 	return abs
 }
 
-// codingTools lists every tool we know how to install into, in display order.
+// defaultTools lists every tool we know how to install into, in display order.
 // The universal target comes first and is always selected.
-func codingTools(home string) []CodingTool {
+func defaultTools(home string) []CodingTool {
 	return []CodingTool{
 		{Slug: universalSlug, Name: "Universal (.agents)", Parent: filepath.Join(home, ".agents")},
-		{Slug: "claude-code", Name: "Claude Code", Parent: ConfigDir("CLAUDE_CONFIG_DIR", filepath.Join(home, ".claude"))},
-		{Slug: "codex", Name: "OpenAI Codex", Parent: ConfigDir("CODEX_HOME", filepath.Join(home, ".codex"))},
+		{Slug: "claude-code", Name: "Claude Code", Parent: filepath.Join(home, ".claude")},
+		{Slug: "codex", Name: "OpenAI Codex", Parent: filepath.Join(home, ".codex")},
 		{Slug: "cursor", Name: "Cursor", Parent: filepath.Join(home, ".cursor")},
-		{Slug: "opencode", Name: "OpenCode", Parent: filepath.Join(ConfigDir("XDG_CONFIG_HOME", filepath.Join(home, ".config")), "opencode")},
-		{Slug: "copilot", Name: "GitHub Copilot", Parent: ConfigDir("COPILOT_HOME", filepath.Join(home, ".copilot"))},
+		{Slug: "opencode", Name: "OpenCode", Parent: filepath.Join(home, ".config", "opencode")},
+		{Slug: "copilot", Name: "GitHub Copilot", Parent: filepath.Join(home, ".copilot")},
 		{Slug: "factory-droid", Name: "Factory Droid", Parent: filepath.Join(home, ".factory")},
-		{Slug: "pi", Name: "Pi", Parent: ConfigDir("PI_CODING_AGENT_DIR", filepath.Join(home, ".pi", "agent"))},
+		{Slug: "pi", Name: "Pi", Parent: filepath.Join(home, ".pi", "agent")},
 		{Slug: "antigravity", Name: "Antigravity", Parent: filepath.Join(home, ".gemini", "config")},
 	}
+}
+
+func codingTools(home string) []CodingTool {
+	tools := defaultTools(home)
+	for i, tool := range tools {
+		switch tool.Slug {
+		case "claude-code":
+			tools[i].Parent = ConfigDir("CLAUDE_CONFIG_DIR", tool.Parent)
+		case "codex":
+			tools[i].Parent = ConfigDir("CODEX_HOME", tool.Parent)
+		case "copilot":
+			tools[i].Parent = ConfigDir("COPILOT_HOME", tool.Parent)
+		case "pi":
+			tools[i].Parent = ConfigDir("PI_CODING_AGENT_DIR", tool.Parent)
+		case "opencode":
+			tools[i].Parent = filepath.Join(ConfigDir("XDG_CONFIG_HOME", filepath.Dir(tool.Parent)), "opencode")
+		}
+	}
+	return tools
 }
 
 // resolveTools picks the tools to act on. With no filter, the universal target
@@ -74,8 +93,9 @@ func resolveTools(home string, slugs []string) ([]CodingTool, error) {
 
 	if len(slugs) == 0 {
 		var detected []CodingTool
-		for _, tool := range all {
-			if tool.Slug == universalSlug || isDir(tool.Parent) {
+		defaults := defaultTools(home)
+		for i, tool := range all {
+			if tool.Slug == universalSlug || isDir(tool.Parent) || isDir(defaults[i].Parent) {
 				detected = append(detected, tool)
 			}
 		}
@@ -110,7 +130,7 @@ func resolveTools(home string, slugs []string) ([]CodingTool, error) {
 // KnownAgentSlugs is every agent slug fly skills and fly setup agent accept,
 // in display order.
 func KnownAgentSlugs() []string {
-	return toolSlugs(codingTools(""))
+	return toolSlugs(defaultTools(""))
 }
 
 // ResolveTools picks the tools to act on. With no slugs, the universal target

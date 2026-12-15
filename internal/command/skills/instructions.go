@@ -27,10 +27,8 @@ func InstructionsFlag() flag.Bool {
 	return flag.Bool{Name: "with-instructions", Description: "Add Fly.io guidance to supported agents' global instruction files without a separate prompt (not implied by --yes)"}
 }
 
-// Receipts are keyed by skills directory. Remember the file even if the agent's
-// preferred filename changes, and the separator so removal restores a missing final newline.
+// Remember the separator so removal restores a missing final newline.
 type instructionRecord struct {
-	Name      string `json:"name"`
 	Hash      string `json:"hash"`
 	Separator string `json:"separator,omitempty"`
 	Created   bool   `json:"created,omitempty"`
@@ -71,7 +69,7 @@ func instructionPath(t Target, name string) (string, error) {
 
 // Only an explicit opt-in or the separate default-no prompt authorizes new
 // blocks. Updates operate on existing receipts, never on newly detected agents.
-func instructionPlan(ctx context.Context, targets []Target, m *Manifest, body string, update, quiet bool) (map[string]string, error) {
+func instructionPlan(ctx context.Context, targets []Target, m *Manifest, body string, update, quiet bool) (map[Target]string, error) {
 	streams := iostreams.FromContext(ctx)
 	explicit := flag.GetBool(ctx, "with-instructions")
 	if !update && !explicit && (quiet || flag.GetYes(ctx) || !streams.IsInteractive() || flag.IsSpecified(ctx, "with-instructions")) {
@@ -88,11 +86,11 @@ func instructionPlan(ctx context.Context, targets []Target, m *Manifest, body st
 	}) {
 		return nil, errors.New("invalid Fly instructions in skills archive")
 	}
-	paths := make(map[string]string)
+	paths := make(map[Target]string)
+	preview := make(map[string]bool)
 	for _, t := range targets {
-		rec, tracked := m.Instructions[t.Key()]
-		name := rec.Name
-		if !tracked && !update {
+		name := m.Agents[t.Key()][t.Slug]
+		if name == "" && !update {
 			name = t.instructionName()
 		}
 		if name != "" {
@@ -100,15 +98,26 @@ func instructionPlan(ctx context.Context, targets []Target, m *Manifest, body st
 			if err != nil {
 				return nil, err
 			}
-			paths[t.Key()] = path
+			if _, tracked := m.Instructions[filepath.ToSlash(path)]; update && !tracked {
+				continue
+			}
+			if t.Slug == "opencode" {
+				if _, err := os.Lstat(path); os.IsNotExist(err) {
+					// Creating AGENTS.md would disable the global CLAUDE.md fallback.
+					paths[t] = ""
+					continue
+				}
+			}
+			paths[t] = path
+			preview[path] = true
 		}
 	}
-	if update || explicit || len(paths) == 0 {
+	if update || explicit || len(preview) == 0 {
 		return paths, nil
 	}
 	fmt.Fprintf(streams.Out, "\n%s\n\nGlobal instruction files (managed by fly skills update and remove):\n", body)
-	for _, key := range sortedKeys(paths) {
-		fmt.Fprintf(streams.Out, "  %s\n", paths[key])
+	for _, path := range sortedKeys(preview) {
+		fmt.Fprintf(streams.Out, "  %s\n", path)
 	}
 	ok, err := confirmInstructions(ctx, "Add Fly.io guidance to your agent instruction files?")
 	if prompt.IsNonInteractive(err) {
@@ -122,8 +131,12 @@ func instructionPlan(ctx context.Context, targets []Target, m *Manifest, body st
 
 // An empty body removes only a matching, previously recorded block. A local
 // deletion, ambiguous markers or an untracked block always wins, even with --force.
-func (m *Manifest) applyInstructions(key, path, body string) (string, error) {
+func (m *Manifest) applyInstructions(t Target, path, body string) (string, error) {
+	key := filepath.ToSlash(path)
 	rec, tracked := m.Instructions[key]
+	if !tracked && body == "" {
+		return "kept untracked file", nil
+	}
 	parent, err := os.Lstat(filepath.Dir(path))
 	if os.IsNotExist(err) && tracked {
 		return "kept local changes", nil
@@ -136,6 +149,9 @@ func (m *Manifest) applyInstructions(key, path, body string) (string, error) {
 	}
 	info, err := os.Lstat(path)
 	missing := os.IsNotExist(err)
+	if missing && t.Slug == "opencode" {
+		return "skipped to preserve the CLAUDE.md fallback", nil
+	}
 	if err != nil && !missing {
 		return "", err
 	}
@@ -153,11 +169,11 @@ func (m *Manifest) applyInstructions(key, path, body string) (string, error) {
 		original = string(data)
 	}
 	nl := "\n"
-	if strings.Contains(original, "\r\n") {
-		nl = "\r\n"
-	}
 	before, after := original, ""
 	if tracked {
+		if strings.Contains(original, endRule+"\r\n") {
+			nl = "\r\n"
+		}
 		start := strings.Index(original, rec.Separator+beginRule)
 		end := strings.Index(original, endRule+nl)
 		if start < 0 || end < start || strings.Count(original, "<!-- flyctl:") != 2 {
@@ -172,7 +188,10 @@ func (m *Manifest) applyInstructions(key, path, body string) (string, error) {
 		if strings.Contains(original, "<!-- flyctl:") || !utf8.ValidString(original) || strings.ContainsRune(original, 0) {
 			return "kept unrecognized content", nil
 		}
-		rec = instructionRecord{Name: filepath.Base(path), Created: missing}
+		rec = instructionRecord{Created: missing}
+		if strings.Contains(original, "\r\n") {
+			nl = "\r\n"
+		}
 		if original != "" && !strings.HasSuffix(original, nl+nl) {
 			rec.Separator = nl
 			if !strings.HasSuffix(original, nl) {
@@ -183,6 +202,8 @@ func (m *Manifest) applyInstructions(key, path, body string) (string, error) {
 	block := ""
 	if body != "" {
 		block = rec.Separator + beginRule + nl + strings.ReplaceAll(body, "\n", nl) + nl + endRule + nl
+	} else if before != "" && after != "" && !strings.HasSuffix(before, "\n") && !strings.HasPrefix(after, "\n") && !strings.HasPrefix(after, "\r\n") {
+		block = nl
 	}
 	next := before + block + after
 	if next == original {
