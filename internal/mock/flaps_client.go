@@ -54,6 +54,7 @@ type FlapsClient struct {
 	GetManagedPostgresClusterFunc              func(ctx context.Context, id string) (flaps.ManagedPostgresCluster, error)
 	GetManagedPostgresMaintenanceWindowFunc    func(ctx context.Context, id string) (*flaps.ManagedPostgresMaintenanceWindow, error)
 	GetManagedPostgresUserCredentialsFunc      func(ctx context.Context, id, username string) (flaps.ManagedPostgresUserCredentials, error)
+	GetMachineVersionFunc                      func(ctx context.Context, appName, machineID, version string, out any) error
 	GetManyFunc                                func(ctx context.Context, appName string, machineIDs []string) ([]*fly.Machine, error)
 	GetMetadataFunc                            func(ctx context.Context, appName, machineID string) (map[string]string, error)
 	GetPlacementsFunc                          func(ctx context.Context, req *flaps.GetPlacementsRequest) ([]flaps.RegionPlacement, error)
@@ -271,6 +272,10 @@ func (m *FlapsClient) GetManagedPostgresMaintenanceWindow(ctx context.Context, i
 
 func (m *FlapsClient) GetManagedPostgresUserCredentials(ctx context.Context, id, username string) (flaps.ManagedPostgresUserCredentials, error) {
 	return m.GetManagedPostgresUserCredentialsFunc(ctx, id, username)
+}
+
+func (m *FlapsClient) GetMachineVersion(ctx context.Context, appName, machineID, version string, out any) error {
+	return m.GetMachineVersionFunc(ctx, appName, machineID, version, out)
 }
 
 func (m *FlapsClient) GetMany(ctx context.Context, appName string, machineIDs []string) ([]*fly.Machine, error) {
