@@ -45,10 +45,11 @@ const (
 // confirmFn, loginFn, signupFn and selectFn are the prompt and auth entry
 // points. Tests replace them so a unit test never opens a browser.
 var (
-	confirmFn = prompt.ConfirmYes
-	loginFn   = auth.Login
-	signupFn  = auth.Signup
-	selectFn  = prompt.Select
+	confirmFn  = prompt.ConfirmYes
+	confirmMCP = prompt.Confirm
+	loginFn    = auth.Login
+	signupFn   = auth.Signup
+	selectFn   = prompt.Select
 )
 
 var errNotSignedIn = errors.New("not signed in")
@@ -61,8 +62,9 @@ into each of them, and add the hosted Fly MCP server at https://mcp.fly.io.
 
 Skills are installed the same way as 'fly skills install': into ~/.agents/skills
 and into the global skills directory of every detected coding agent (Claude
-Code, Codex, Cursor, OpenCode, GitHub Copilot, Factory Droid, Pi and
-Antigravity). Use --agent to pick agents explicitly. Files you have edited
+Code, Codex, Cursor, OpenCode, GitHub Copilot, Factory Droid, Pi, Antigravity,
+Amp, Delta and Gemini CLI). The last three share ~/.agents/skills.
+Use --agent to pick agents explicitly. Files you have edited
 are left alone. This command's --force does not overwrite those files; use
 'fly skills install --force' for that.
 
@@ -70,6 +72,11 @@ Interactive installs separately offer to add Fly.io guidance to supported
 agents' global instruction files. Use --with-instructions to opt in with
 --yes, --json, embedded mode or non-interactive setup. Updates and removals
 manage only the unchanged Fly block. Cursor and universal are skipped.
+
+Amp (~/.config/amp/settings.json) and Gemini CLI (~/.gemini/settings.json)
+require separate consent for MCP. Pass --with-mcp to opt in without prompting.
+Neither --yes nor --force grants consent. Delta shows manual setup steps.
+Use --skip-mcp to skip MCP for all agents.
 
 Each agent gets its own skills result. A failed directory does not stop the
 other agents, and completed writes are recorded in the skills manifest.
@@ -151,6 +158,10 @@ Pass --json to print the same summary as JSON.`
 			Description: "Repair a fly MCP entry whose type, URL, tools, or enabled state does not match. Extra keys such as headers are kept",
 		},
 		flag.Bool{
+			Name:        "with-mcp",
+			Description: "Configure Fly MCP for Amp and Gemini CLI without a separate prompt (not implied by --yes)",
+		},
+		flag.Bool{
 			Name:        "skip-mcp",
 			Description: "Do not write MCP configuration",
 		},
@@ -223,6 +234,10 @@ func runAgent(ctx context.Context) error {
 		return errors.New("--with-instructions requires skills; omit --skip-skills")
 	}
 	skipMCP := flag.GetBool(ctx, "skip-mcp")
+	withMCP := flag.GetBool(ctx, "with-mcp")
+	if skipMCP && withMCP {
+		return errors.New("--with-mcp and --skip-mcp cannot be used together")
+	}
 	if skipSkills && skipMCP {
 		return errors.New("nothing to do: --skip-skills and --skip-mcp were both given")
 	}
@@ -238,10 +253,24 @@ func runAgent(ctx context.Context) error {
 	if err := confirmSetup(ctx, len(tools), assumeYes); err != nil {
 		return err
 	}
+	if !skipMCP && !quiet && !assumeYes && streams.IsInteractive() && !flag.IsSpecified(ctx, "with-mcp") {
+		var names []string
+		for _, tool := range tools {
+			if optionalMCP(tool.Slug) {
+				names = append(names, tool.Name)
+			}
+		}
+		if len(names) > 0 {
+			withMCP, err = confirmMCP(ctx, fmt.Sprintf("Add %s to the listed settings for %s?", hostedMCPURL, strings.Join(names, " and ")))
+			if err != nil && !prompt.IsNonInteractive(err) {
+				return err
+			}
+		}
+	}
 
 	// Write skills and MCP before sign-in. Browser login can wait a long
 	// time, and a hang or a killed process must not leave the configs unwritten.
-	agents := applySetup(ctx, home, tools, skipSkills, skipMCP, flag.GetBool(ctx, "force"), quiet)
+	agents := applySetup(ctx, home, tools, withMCP, quiet)
 	authReport := ensureAuth(ctx, streams, flag.GetBool(ctx, "skip-login"), assumeYes, quiet)
 	rep := makeReport(agents, authReport, embedded)
 	exitErr := decideExit(agents, explicit)
@@ -446,7 +475,12 @@ func authRejected(err error) bool {
 	return false
 }
 
-func applySetup(ctx context.Context, home string, tools []skills.CodingTool, skipSkills, skipMCP, force, quiet bool) []agentResult {
+func optionalMCP(slug string) bool { return slug == "amp" || slug == "gemini" }
+
+func applySetup(ctx context.Context, home string, tools []skills.CodingTool, withMCP, quiet bool) []agentResult {
+	skipSkills := flag.GetBool(ctx, "skip-skills")
+	skipMCP := flag.GetBool(ctx, "skip-mcp")
+	force := flag.GetBool(ctx, "force")
 	targets := skills.BuildTargets(tools)
 	var outcomes map[skills.Target]skills.InstallResult
 	var skillsErr error
@@ -479,6 +513,12 @@ func applySetup(ctx context.Context, home string, tools []skills.CodingTool, ski
 			result.Skills = skillsIncomplete
 		case len(outcome.Preserved) > 0:
 			result.Skills = skillsPreserved
+		}
+		if !skipMCP && optionalMCP(tool.Slug) && !withMCP {
+			result.MCP = statusSkipped
+			result.MCPDetail = "skipped (opt in with --with-mcp)"
+			agents = append(agents, result)
+			continue
 		}
 		mcp := configureMCP(home, tool.Slug, force, skipMCP)
 		result.MCP = mcp.Status
@@ -557,6 +597,9 @@ func mcpPlan(home, slug string, skip bool) string {
 		return "skipped (--skip-mcp)"
 	}
 	if client, ok := clientFor(slug); ok {
+		if optionalMCP(slug) {
+			return "opt-in: " + annotatePath(client.path(home))
+		}
 		return annotatePath(client.path(home))
 	}
 

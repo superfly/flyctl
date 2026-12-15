@@ -4,10 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"os"
 	"path/filepath"
-	"slices"
 
 	"github.com/spf13/cobra"
 
@@ -82,11 +80,8 @@ func runRemove(ctx context.Context) error {
 			continue
 		}
 		delete(owners, t.Slug)
-		if name != "" && !slices.Contains(slices.Collect(maps.Values(owners)), name) {
-			path, err := instructionPath(t, name)
-			if err != nil {
-				return err
-			}
+		if name != "" && !manifest.ownsInstruction(name) {
+			path := filepath.FromSlash(name)
 			status, err := manifest.applyInstructions(t, path, "")
 			if err != nil {
 				return err
@@ -131,4 +126,16 @@ func runRemove(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+func (m *Manifest) ownsInstruction(path string) bool {
+	for _, owners := range m.Agents {
+		for _, other := range owners {
+			if other == path {
+				return true
+			}
+		}
+	}
+
+	return false
 }

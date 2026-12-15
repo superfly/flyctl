@@ -61,6 +61,8 @@ func (c mcpClient) path(home string) string {
 		return filepath.Join(skills.ConfigDir("COPILOT_HOME", filepath.Join(home, ".copilot")), "mcp-config.json")
 	case "opencode":
 		return opencodeMCPPath(home)
+	case "gemini":
+		return filepath.Join(skills.ConfigDir("GEMINI_CLI_HOME", home), ".gemini", "settings.json")
 	default:
 		parts := make([]string, 0, len(c.rel)+1)
 		parts = append(parts, home)

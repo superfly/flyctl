@@ -38,6 +38,70 @@ func TestHelpRecordsInstallerContract(t *testing.T) {
 	require.Contains(t, long, "exits non-zero")
 }
 
+func TestSharedSkillsMCPConsent(t *testing.T) {
+	for _, choice := range []string{"accept", "decline", "yes", "explicit", "skip"} {
+		t.Run(choice, func(t *testing.T) {
+			ctx, home, flags, streams, out, _ := harness(t)
+			streams.SetStdinTTY(true)
+			streams.SetStdoutTTY(true)
+			require.NoError(t, flags.Set("agent", "amp,delta,gemini,cursor"))
+			require.NoError(t, flags.Set("with-instructions", "false"))
+			require.NoError(t, flags.Set("force", "true"))
+			interactive := choice == "accept" || choice == "decline"
+			if !interactive {
+				require.NoError(t, flags.Set("yes", "true"))
+			}
+			if choice == "explicit" {
+				require.NoError(t, flags.Set("with-mcp", "true"))
+			}
+			if choice == "skip" {
+				require.NoError(t, flags.Set("skip-mcp", "true"))
+			}
+			confirmFn = func(context.Context, string) (bool, error) { return true, nil }
+			old := confirmMCP
+			t.Cleanup(func() { confirmMCP = old })
+			asked := false
+			amp := filepath.Join(home, ".config", "amp", "settings.json")
+			gemini := filepath.Join(home, ".gemini", "settings.json")
+			confirmMCP = func(_ context.Context, question string) (bool, error) {
+				require.Contains(t, question, hostedMCPURL)
+				require.Contains(t, out.String(), amp)
+				require.Contains(t, out.String(), gemini)
+				asked = true
+				return choice == "accept", nil
+			}
+			require.NoError(t, runAgent(ctx))
+			require.Equal(t, interactive, asked)
+			require.FileExists(t, filepath.Join(home, ".agents", "skills", "fly", "SKILL.md"))
+			require.NoFileExists(t, filepath.Join(home, ".config", "amp", "AGENTS.md"))
+			if choice == "explicit" || choice == "accept" {
+				require.JSONEq(t, `{"amp.mcpServers":{"fly":{"url":"https://mcp.fly.io"}}}`, string(readFile(t, amp)))
+				require.JSONEq(t, `{"mcpServers":{"fly":{"httpUrl":"https://mcp.fly.io"}}}`, string(readFile(t, gemini)))
+			} else {
+				require.NoFileExists(t, amp)
+				require.NoFileExists(t, gemini)
+			}
+			require.NoDirExists(t, filepath.Join(home, ".config", "delta"))
+			if choice != "skip" {
+				require.Contains(t, out.String(), "Settings > MCP > Available > Add Custom Server")
+				require.FileExists(t, filepath.Join(home, ".cursor", "mcp.json"))
+			} else {
+				require.NotContains(t, out.String(), "Add Custom Server")
+				require.NoFileExists(t, filepath.Join(home, ".cursor", "mcp.json"))
+			}
+		})
+	}
+}
+
+func TestGeminiSSEIsNotStreamableHTTP(t *testing.T) {
+	_, home, _, _, _, _ := harness(t)
+	path := filepath.Join(home, ".gemini", "settings.json")
+	writeExisting(t, path, []byte(`{"mcpServers":{"fly":{"url":"https://mcp.fly.io","timeout":2500}}}`), 0o600)
+	require.Equal(t, statusConflict, configureMCP(home, "gemini", false, false).Status)
+	require.Equal(t, statusConfigured, configureMCP(home, "gemini", true, false).Status)
+	require.JSONEq(t, `{"mcpServers":{"fly":{"httpUrl":"https://mcp.fly.io","timeout":2500}}}`, string(readFile(t, path)))
+}
+
 func TestDetectDefaultBeforeRelocating(t *testing.T) {
 	ctx, home, flags, _, _, _ := harness(t)
 	mkdirAgent(t, home, "codex")
@@ -527,7 +591,7 @@ func harness(t *testing.T, client ...flyutil.Client) (context.Context, string, *
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("FLY_CONFIG_DIR", filepath.Join(home, ".fly"))
-	for _, key := range []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR", "COPILOT_HOME", "XDG_CONFIG_HOME", "PI_CODING_AGENT_DIR"} {
+	for _, key := range []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR", "COPILOT_HOME", "XDG_CONFIG_HOME", "PI_CODING_AGENT_DIR", "GEMINI_CLI_HOME", "DELTA_CONFIG_DIR", "APPDATA"} {
 		clearSetupEnv(t, key)
 	}
 	// ReadAccessToken locks flyctl.ConfigDir(), which is a process global.
@@ -552,6 +616,7 @@ func harness(t *testing.T, client ...flyutil.Client) (context.Context, string, *
 
 	flags := pflag.NewFlagSet("setup-test", pflag.ContinueOnError)
 	flags.Bool("with-instructions", false, "")
+	flags.Bool("with-mcp", false, "")
 	flags.StringSlice("agent", nil, "")
 	flags.Bool("yes", false, "")
 	flags.Bool("force", false, "")

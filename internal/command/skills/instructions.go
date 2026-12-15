@@ -2,13 +2,18 @@ package skills
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/tailscale/hujson"
 
 	"github.com/superfly/flyctl/helpers"
 	"github.com/superfly/flyctl/internal/flag"
@@ -60,13 +65,76 @@ func (t Target) instructionName() string {
 	return ""
 }
 
-func instructionPath(t Target, name string) (string, error) {
-	switch name {
-	case "AGENTS.md", "AGENTS.override.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD", "copilot-instructions.md":
-		return filepath.Join(filepath.Dir(t.SkillsDir), name), nil
-	default:
-		return "", fmt.Errorf("invalid instruction filename %q", name)
+func deltaInstructionPath(dirs []string) (string, error) {
+	for _, dir := range dirs {
+		for _, name := range []string{"AGENT.md", "AGENTS.md"} {
+			path := filepath.Join(profileDir(dir), name)
+			info, err := os.Lstat(path)
+			if os.IsNotExist(err) {
+				continue
+			}
+			if err != nil {
+				return "", err
+			}
+			if !info.Mode().IsRegular() {
+				return "", fmt.Errorf("not a regular file: %s", path)
+			}
+			data, err := os.ReadFile(path)
+			if err != nil {
+				return "", err
+			}
+			if strings.TrimSpace(string(data)) != "" {
+				return path, nil
+			}
+		}
 	}
+
+	return filepath.Join(profileDir(dirs[0]), "AGENTS.md"), nil
+}
+
+// Only write the documented global file when Gemini still reads it. A
+// custom context.fileName isn't permission to edit an arbitrary file.
+func geminiInstructionPath(dir string) (string, error) {
+	path := filepath.Join(dir, "GEMINI.md")
+	data, err := os.ReadFile(filepath.Join(dir, "settings.json"))
+	if os.IsNotExist(err) || (err == nil && strings.TrimSpace(string(data)) == "") {
+		return path, nil
+	}
+	if err != nil {
+		return "", err
+	}
+	var settings struct {
+		Context struct {
+			FileName any `json:"fileName"`
+		} `json:"context"`
+	}
+	data, err = hujson.Standardize(data)
+	if err != nil || json.Unmarshal(data, &settings) != nil {
+		return "", errors.New("cannot read Gemini CLI context settings")
+	}
+	name := settings.Context.FileName
+	list, _ := name.([]any)
+	if name == nil || name == "GEMINI.md" || slices.Contains(list, any("GEMINI.md")) {
+		return path, nil
+	}
+
+	return "", errors.New("Gemini CLI context.fileName excludes GEMINI.md")
+}
+
+func (t Target) newInstructionPath(home string) (string, error) {
+	switch t.Slug {
+	case "amp":
+		return filepath.Join(profileDir(filepath.Join(home, ".config", "amp")), "AGENTS.md"), nil
+	case "delta":
+		return deltaInstructionPath(deltaDirs(home, runtime.GOOS))
+	case "gemini":
+		return geminiInstructionPath(profileDir(filepath.Join(ConfigDir("GEMINI_CLI_HOME", home), ".gemini")))
+	}
+	if name := t.instructionName(); name != "" {
+		return filepath.Join(filepath.Dir(t.SkillsDir), name), nil
+	}
+
+	return "", nil
 }
 
 type instructionDestination struct {
@@ -87,7 +155,10 @@ func instructionConflict(t Target, path, openCodeDir string) string {
 	// A new AGENTS.md can mask another agent's existing instructions, even
 	// when that agent wasn't selected for this install.
 	if filepath.Base(path) == "AGENTS.md" {
-		for _, name := range []string{"AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"} {
+		for _, name := range []string{"AGENT.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD"} {
+			if name == "AGENT.md" && t.Slug != "amp" {
+				continue
+			}
 			if _, err := os.Lstat(filepath.Join(filepath.Dir(path), name)); !os.IsNotExist(err) {
 				return "skipped to avoid hiding " + name
 			}
@@ -121,15 +192,20 @@ func instructionPlan(ctx context.Context, home string, targets []Target, m *Mani
 	paths := make(map[Target]instructionDestination)
 	preview := make(map[string]bool)
 	for _, t := range targets {
-		name := m.Agents[t.Key()][t.Slug]
-		if name == "" && !update {
-			name = t.instructionName()
-		}
-		if name != "" {
-			path, err := instructionPath(t, name)
+		path := filepath.FromSlash(m.Agents[t.Key()][t.Slug])
+		if !update {
+			active, err := t.newInstructionPath(home)
 			if err != nil {
-				return nil, err
+				paths[t] = instructionDestination{skip: "skipped: " + err.Error()}
+				continue
 			}
+			if path != "" && path != active {
+				paths[t] = instructionDestination{skip: "skipped because the active instruction path changed; remove the previous installation first"}
+				continue
+			}
+			path = active
+		}
+		if path != "" {
 			if _, tracked := m.Instructions[filepath.ToSlash(path)]; update && !tracked {
 				continue
 			}
@@ -170,6 +246,12 @@ func (m *Manifest) applyInstructions(t Target, path, body string) (string, error
 	parent, err := os.Lstat(filepath.Dir(path))
 	if os.IsNotExist(err) && tracked {
 		return "kept local changes", nil
+	}
+	if os.IsNotExist(err) {
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			return "", err
+		}
+		parent, err = os.Lstat(filepath.Dir(path))
 	}
 	if err != nil {
 		return "", err

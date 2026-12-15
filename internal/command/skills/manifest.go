@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
@@ -49,7 +50,7 @@ type Manifest struct {
 	LastChecked string                            `json:"last_checked,omitempty"`
 	Targets     map[string]map[string]SkillRecord `json:"targets"`
 	// A shared skills directory can have multiple agents. Each agent owns
-	// its chosen instruction filename, or an empty string for skills only.
+	// its chosen instruction path, or an empty string for skills only.
 	Agents       map[string]map[string]string `json:"agents,omitempty"`
 	Instructions map[string]instructionRecord `json:"instructions,omitempty"` // by instruction path
 }
@@ -75,6 +76,27 @@ func readManifest(configDir string) (*Manifest, error) {
 	}
 	if m.Targets == nil {
 		m.Targets = map[string]map[string]SkillRecord{}
+	}
+	// Older receipts used filenames relative to the skills directory's parent.
+	for key, agents := range m.Agents {
+		for slug, path := range agents {
+			if path == "" {
+				continue
+			}
+			native := filepath.FromSlash(path)
+			switch filepath.Base(native) {
+			case "AGENT.md", "AGENTS.md", "AGENTS.override.md", "AGENTS.MD", "CLAUDE.md", "CLAUDE.MD", "copilot-instructions.md", "GEMINI.md":
+			default:
+				return nil, fmt.Errorf("invalid instruction filename %q", path)
+			}
+			if native == filepath.Base(native) {
+				path = filepath.ToSlash(filepath.Join(filepath.Dir(filepath.FromSlash(key)), native))
+			}
+			if _, ok := m.Instructions[path]; !ok || !filepath.IsAbs(filepath.FromSlash(path)) {
+				return nil, fmt.Errorf("invalid instruction receipt %q", path)
+			}
+			agents[slug] = path
+		}
 	}
 
 	return m, nil

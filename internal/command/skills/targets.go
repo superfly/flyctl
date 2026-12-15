@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 )
@@ -14,13 +15,17 @@ const universalSlug = "universal"
 
 // CodingTool is a coding agent that reads skills from a global directory.
 type CodingTool struct {
-	Slug   string
-	Name   string
-	Parent string // directory whose presence means the tool is installed
+	Slug      string
+	Name      string
+	Parent    string // directory whose presence means the tool is installed
+	sharedDir string // skills directory when separate from the profile
 }
 
 // SkillsDir is the directory skills are written into for this tool.
 func (t CodingTool) SkillsDir() string {
+	if t.sharedDir != "" {
+		return t.sharedDir
+	}
 	return filepath.Join(t.Parent, "skills")
 }
 
@@ -64,6 +69,28 @@ func defaultTools(home string) []CodingTool {
 		{Slug: "factory-droid", Name: "Factory Droid", Parent: filepath.Join(home, ".factory")},
 		{Slug: "pi", Name: "Pi", Parent: filepath.Join(home, ".pi", "agent")},
 		{Slug: "antigravity", Name: "Antigravity", Parent: filepath.Join(home, ".gemini", "config")},
+		{Slug: "amp", Name: "Amp", Parent: filepath.Join(home, ".config", "amp")},
+		{Slug: "delta", Name: "Delta", Parent: filepath.Join(home, ".config", "delta")},
+		{Slug: "gemini", Name: "Gemini CLI", Parent: filepath.Join(home, ".gemini")},
+	}
+}
+
+// https://delta.dev/docs/configuration/settings#rules
+func deltaDirs(home, platform string) []string {
+	if dir := ConfigDir("DELTA_CONFIG_DIR", ""); dir != "" {
+		return []string{dir}
+	}
+	standard := filepath.Join(home, ".config", "delta")
+	switch platform {
+	case "darwin":
+		return []string{standard, filepath.Join(home, "Library", "Application Support", "delta")}
+	case "windows":
+		if roaming := ConfigDir("APPDATA", ""); roaming != "" {
+			return []string{filepath.Join(roaming, "delta"), standard}
+		}
+		return []string{standard}
+	default:
+		return []string{filepath.Join(ConfigDir("XDG_CONFIG_HOME", filepath.Join(home, ".config")), "delta")}
 	}
 }
 
@@ -99,6 +126,19 @@ func codingTools(home string) []CodingTool {
 			tools[i].Parent = ConfigDir("PI_CODING_AGENT_DIR", tool.Parent)
 		case "opencode":
 			tools[i].Parent = filepath.Join(ConfigDir("XDG_CONFIG_HOME", filepath.Dir(tool.Parent)), "opencode")
+		case "amp":
+			tools[i].sharedDir = tools[0].SkillsDir()
+		case "delta":
+			tools[i].sharedDir = tools[0].SkillsDir()
+			dirs := deltaDirs(home, runtime.GOOS)
+			tools[i].Parent = dirs[0]
+			if len(dirs) > 1 && !isDir(dirs[0]) {
+				tools[i].Parent = dirs[1]
+			}
+		case "gemini":
+			root := ConfigDir("GEMINI_CLI_HOME", home)
+			tools[i].Parent = filepath.Join(root, ".gemini")
+			tools[i].sharedDir = filepath.Join(profileDir(filepath.Join(root, ".agents")), "skills")
 		}
 		tools[i].Parent = profileDir(tools[i].Parent)
 	}
@@ -116,6 +156,10 @@ func resolveTools(home string, slugs []string) ([]CodingTool, error) {
 		var detected []CodingTool
 		defaults := defaultTools(home)
 		for i, tool := range all {
+			// Antigravity alone also creates ~/.gemini, with just config/.
+			if tool.Slug == "gemini" && !geminiProfile(tool.Parent) && !geminiProfile(defaults[i].Parent) {
+				continue
+			}
 			if tool.Slug == universalSlug || isDir(tool.Parent) || isDir(defaults[i].Parent) {
 				detected = append(detected, tool)
 			}
@@ -146,6 +190,11 @@ func resolveTools(home string, slugs []string) ([]CodingTool, error) {
 	}
 
 	return selected, nil
+}
+
+func geminiProfile(dir string) bool {
+	entries, err := os.ReadDir(dir)
+	return err == nil && (len(entries) != 1 || entries[0].Name() != "config")
 }
 
 // KnownAgentSlugs is every agent slug fly skills and fly setup agent accept,
