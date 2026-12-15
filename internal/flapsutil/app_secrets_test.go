@@ -1,7 +1,6 @@
 package flapsutil
 
 import (
-	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -51,10 +50,13 @@ func TestCreateAppSecret(t *testing.T) {
 			require.Equal(t, []string{"POST /v1/apps/my%20app/secrets/DATABASE_URL/create"}, requests)
 			require.Equal(t, []string{`{"value":"postgres://u:p@h/db"}`}, bodies)
 			require.Equal(t, tt.wantConflict, IsSecretConflict(err))
-			require.Equal(t, tt.wantMissing, errors.Is(err, ErrCreateAppSecretUnsupported))
+			require.Equal(t, tt.wantMissing, IsMissingRoute(err))
 
 			switch {
 			case tt.wantMissing:
+				var flapsErr *flaps.FlapsError
+				require.ErrorAs(t, err, &flapsErr)
+				require.Equal(t, tt.status, flapsErr.ResponseStatusCode)
 				require.Nil(t, resp)
 			case tt.wantErr != "":
 				require.EqualError(t, err, tt.wantErr)

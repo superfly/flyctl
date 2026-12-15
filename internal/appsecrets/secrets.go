@@ -66,8 +66,8 @@ var ErrSecretExists = errors.New("secret already exists")
 func Create(ctx context.Context, client flapsutil.FlapsClient, appName, name, value string) error {
 	resp, err := flapsutil.CreateAppSecret(ctx, client, appName, name, value)
 	switch {
-	case errors.Is(err, flapsutil.ErrCreateAppSecretUnsupported):
-		logger.MaybeFromContext(ctx).Debugf("%v; setting secret %s with the overwriting setter", err, name)
+	case flapsutil.IsMissingRoute(err):
+		logger.MaybeFromContext(ctx).Debugf("the Machines API has no create-only secrets route (%v); setting secret %s with the overwriting setter", err, name)
 
 		return Update(ctx, client, appName, map[string]string{name: value}, nil)
 	case flapsutil.IsSecretConflict(err):
