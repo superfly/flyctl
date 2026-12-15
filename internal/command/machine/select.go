@@ -80,12 +80,18 @@ func selectOneMachineUntraced(ctx context.Context, appName string, machineID str
 }
 
 func selectManyMachines(ctx context.Context, machineIDs []string) ([]*fly.Machine, context.Context, error) {
+	return selectManyMachinesWithLookup(ctx, machineIDs, nil)
+}
+
+type machineLookup func(context.Context, string, string) (*fly.Machine, error)
+
+func selectManyMachinesWithLookup(ctx context.Context, machineIDs []string, lookup machineLookup) ([]*fly.Machine, context.Context, error) {
 	type selection struct {
 		machines []*fly.Machine
 		app      string
 	}
 	selected, err := tracing.WorkflowStepWithCode(ctx, "select_machines", tracing.WorkflowErrorMachineLookup, func(ctx context.Context) (selection, error) {
-		machines, selectedContext, err := selectManyMachinesUntraced(ctx, machineIDs)
+		machines, selectedContext, err := selectManyMachinesUntraced(ctx, machineIDs, lookup)
 		if err != nil {
 			return selection{}, err
 		}
@@ -99,7 +105,7 @@ func selectManyMachines(ctx context.Context, machineIDs []string) ([]*fly.Machin
 	return selected.machines, withSelectedApp(ctx, selected.app), nil
 }
 
-func selectManyMachinesUntraced(ctx context.Context, machineIDs []string) ([]*fly.Machine, context.Context, error) {
+func selectManyMachinesUntraced(ctx context.Context, machineIDs []string, lookup machineLookup) ([]*fly.Machine, context.Context, error) {
 	haveMachineIDs := len(machineIDs) > 0
 	if err := checkSelectConditions(ctx, haveMachineIDs); err != nil {
 		return nil, nil, err
@@ -119,9 +125,11 @@ func selectManyMachinesUntraced(ctx context.Context, machineIDs []string) ([]*fl
 			return nil, nil, err
 		}
 	} else {
-		flapsClient := flapsutil.ClientFromContext(ctx)
+		if lookup == nil {
+			lookup = flapsutil.ClientFromContext(ctx).Get
+		}
 		for _, machineID := range machineIDs {
-			machine, err := flapsClient.Get(ctx, appName, machineID)
+			machine, err := lookup(ctx, appName, machineID)
 			if err != nil {
 				return nil, nil, machineLookupError(ctx, appName, fmt.Errorf("could not get machine %s: %w", machineID, err))
 			}
