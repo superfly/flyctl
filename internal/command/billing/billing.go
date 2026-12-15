@@ -151,7 +151,7 @@ func printOverview(w io.Writer, org *organization, summary *uiex.BillingSummary)
 			if credit.ExpiresAt != nil {
 				value += ", expires " + date(*credit.ExpiresAt)
 			}
-			line("Starter Credit", value)
+			line("Welcome Credit", value)
 		}
 		if strings.Contains(unavailable, "credits") {
 			line("Credits", "Not available right now")
