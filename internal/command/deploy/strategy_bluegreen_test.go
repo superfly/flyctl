@@ -20,6 +20,7 @@ import (
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/machine"
+	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -125,6 +126,29 @@ func newBlueGreenStrategy(client flapsutil.FlapsClient, numberOfExistingMachines
 	strategy.teardownRetryDelay = 0
 
 	return strategy
+}
+
+func TestBlueGreenStartWaitWithSkippedMachine(t *testing.T) {
+	// Put the skipped Machine last so earlier workers can finish during the loop.
+	const count = 64
+	client := &mock.FlapsClient{}
+	bg := newBlueGreenStrategy(client, count)
+	t.Cleanup(bg.ctrlcHook.Done)
+	bg.greenMachines = bg.blueMachines
+	skipped := bg.greenMachines[count-1]
+	skipped.launchInput.SkipLaunch = true
+
+	var waits atomic.Int32
+	client.WaitFunc = func(_ context.Context, _, id string, _ ...flaps.WaitOption) error {
+		assert.NotEqual(t, skipped.leasableMachine.Machine().ID, id)
+		waits.Add(1)
+
+		return nil
+	}
+
+	ctx := flapsutil.NewContextWithClient(t.Context(), client)
+	require.NoError(t, bg.WaitForGreenMachinesToBeStarted(ctx))
+	require.Equal(t, int32(count-1), waits.Load())
 }
 
 func TestBlueGreenHealthRead(t *testing.T) {
