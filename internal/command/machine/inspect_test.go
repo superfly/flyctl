@@ -498,6 +498,9 @@ func TestMetadataPlatformKeysNeedYes(t *testing.T) {
 
 	r = runInspect(t, newMetadataUnset(), runMetadataUnset, client, "m1", "team", "fly_process_group")
 	require.ErrorContains(t, r.err, "pass --yes to remove it")
+
+	r = runInspect(t, newMetadataSet(), runMetadataSet, client, "m1", "fly_process_group=worker", "fly_release_id=r2")
+	require.ErrorContains(t, r.err, "fly_process_group, fly_release_id are managed by Fly.io: pass --yes to set them")
 	assert.Empty(t, calls.deleted)
 
 	r = runInspect(t, newMetadataSet(), runMetadataSet, client, "m1", "fly_process_group=app")

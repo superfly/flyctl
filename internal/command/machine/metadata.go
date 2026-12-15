@@ -198,7 +198,12 @@ func confirmPlatformKeys(ctx context.Context, verb, machineID string, keys []str
 	ok, err := prompt.Confirm(ctx, question)
 	switch {
 	case prompt.IsNonInteractive(err):
-		return prompt.NonInteractiveError(fmt.Sprintf("%s is managed by Fly.io: pass --yes to %s it when not running interactively", list, strings.ToLower(verb)))
+		is, it := "is", "it"
+		if len(platform) > 1 {
+			is, it = "are", "them"
+		}
+
+		return prompt.NonInteractiveError(fmt.Sprintf("%s %s managed by Fly.io: pass --yes to %s %s when not running interactively", list, is, strings.ToLower(verb), it))
 	case err != nil:
 		return err
 	case !ok:
