@@ -383,7 +383,7 @@ func TestRemoveSkillFiles(t *testing.T) {
 
 func clearAgentOverrides(t *testing.T) {
 	t.Helper()
-	for _, key := range []string{"CLAUDE_CONFIG_DIR", "CODEX_HOME", "COPILOT_HOME", "XDG_CONFIG_HOME", "PI_CODING_AGENT_DIR"} {
+	for _, key := range []string{"CLAUDE_CONFIG_DIR", "CODEX_HOME", "COPILOT_HOME", "XDG_CONFIG_HOME", "PI_CODING_AGENT_DIR", "GEMINI_CLI_HOME", "DELTA_CONFIG_DIR", "APPDATA"} {
 		t.Setenv(key, "")
 	}
 }

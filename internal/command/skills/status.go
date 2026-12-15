@@ -129,11 +129,13 @@ func runStatus(ctx context.Context) error {
 	// Detected agents with a Fly skill on disk that the manifest does not
 	// track: installs from before flyctl managed them, or copies synced by
 	// hand.
+	seen := make(map[string]bool)
 	for _, tool := range codingTools(e.home) {
 		target := Target{Slug: tool.Slug, ToolName: tool.Name, SkillsDir: tool.SkillsDir()}
-		if len(manifest.Targets[target.Key()]) > 0 {
+		if len(manifest.Targets[target.Key()]) > 0 || seen[target.Key()] {
 			continue
 		}
+		seen[target.Key()] = true
 		if _, ok := hashDiskFile(joinRel(target.SkillsDir, "fly/SKILL.md")); ok {
 			report.Unmanaged = append(report.Unmanaged, statusTarget{Tool: tool.Name, SkillsDir: target.SkillsDir})
 		}

@@ -22,6 +22,124 @@ func writeRuleArchive(t *testing.T, home, rule string) {
 	require.NoError(t, os.WriteFile(filepath.Join(home, "skills.tar.gz"), data, 0o600))
 }
 
+func TestUniversalAgentInstructions(t *testing.T) {
+	ctx, e, flags, _ := skillsTestContext(t)
+	writeRuleArchive(t, e.home, "First")
+	amp := filepath.Join(e.home, ".config", "amp")
+	delta := filepath.Join(e.home, "delta-profile")
+	gemini := filepath.Join(e.home, ".gemini")
+	t.Setenv("DELTA_CONFIG_DIR", delta)
+	writeFiles(t, amp, map[string]string{"AGENTS.md": "My preferences"})
+	writeFiles(t, delta, map[string]string{"AGENT.md": "Active", "AGENTS.md": "Fallback"})
+	writeFiles(t, gemini, map[string]string{"settings.json": `{"context":{"fileName":["AGENTS.md","GEMINI.md"]}}`})
+	tools, err := resolveTools(e.home, nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{"universal", "amp", "delta", "gemini"}, toolSlugs(tools))
+	require.NoError(t, flags.Set("agent", "amp,delta,gemini"))
+	require.NoError(t, flags.Set("with-instructions", "true"))
+	require.NoError(t, runInstall(ctx))
+	require.NoError(t, runInstall(ctx))
+	m, err := readManifest(e.configDir)
+	require.NoError(t, err)
+	require.Len(t, m.Targets, 1)
+	require.Len(t, m.Instructions, 3)
+	shared := filepath.Join(e.home, ".agents", "skills", "fly", "SKILL.md")
+	require.FileExists(t, shared)
+	for _, dir := range []string{amp, delta, gemini} {
+		require.NoDirExists(t, filepath.Join(dir, "skills"))
+	}
+	read := func(dir, name string) string {
+		data, err := os.ReadFile(filepath.Join(dir, name))
+		require.NoError(t, err)
+		return string(data)
+	}
+	unsetFlag(t, flags, "with-instructions")
+	t.Setenv("DELTA_CONFIG_DIR", filepath.Join(e.home, "different"))
+	writeRuleArchive(t, e.home, "Second")
+	require.NoError(t, runUpdate(ctx))
+	for _, data := range []string{read(amp, "AGENTS.md"), read(delta, "AGENT.md"), read(gemini, "GEMINI.md")} {
+		require.Equal(t, 1, strings.Count(data, beginRule))
+		require.Contains(t, data, "Second")
+	}
+	require.Equal(t, "Fallback", read(delta, "AGENTS.md"))
+	require.NoError(t, flags.Lookup("agent").Value.(pflag.SliceValue).Replace([]string{"amp"}))
+	require.NoError(t, runRemove(ctx))
+	require.Equal(t, "My preferences", read(amp, "AGENTS.md"))
+	require.FileExists(t, shared)
+	require.Contains(t, read(delta, "AGENT.md"), "Second")
+	require.NoError(t, flags.Lookup("agent").Value.(pflag.SliceValue).Replace(nil))
+	require.NoError(t, runRemove(ctx))
+	require.Equal(t, "Active", read(delta, "AGENT.md"))
+	require.NoFileExists(t, filepath.Join(gemini, "GEMINI.md"))
+	require.NoFileExists(t, shared)
+}
+
+func TestLegacyInstructionSharedAcrossSkillsDirectories(t *testing.T) {
+	ctx, e, flags, _ := skillsTestContext(t)
+	writeRuleArchive(t, e.home, "Rule")
+	dir := filepath.Join(e.home, ".codex")
+	t.Setenv("DELTA_CONFIG_DIR", dir)
+	require.NoError(t, flags.Set("agent", "codex"))
+	require.NoError(t, flags.Set("with-instructions", "true"))
+	require.NoError(t, runInstall(ctx))
+	m, err := readManifest(e.configDir)
+	require.NoError(t, err)
+	// #6136 recorded the basename, since instructions always sat beside skills.
+	m.Agents[filepath.ToSlash(filepath.Join(dir, "skills"))]["codex"] = "AGENTS.md"
+	require.NoError(t, m.save(e.configDir))
+	agents := flags.Lookup("agent").Value.(pflag.SliceValue)
+	require.NoError(t, agents.Replace([]string{"delta"}))
+	require.NoError(t, runInstall(ctx))
+	require.NoError(t, agents.Replace([]string{"codex"}))
+	require.NoError(t, runRemove(ctx))
+	require.FileExists(t, filepath.Join(dir, "AGENTS.md"))
+	require.NoError(t, agents.Replace(nil))
+	require.NoError(t, runRemove(ctx))
+	require.NoFileExists(t, filepath.Join(dir, "AGENTS.md"))
+}
+
+func TestDeltaPersonalRules(t *testing.T) {
+	clearAgentOverrides(t)
+	home := profileDir(t.TempDir())
+	primary := filepath.Join(home, ".config", "delta")
+	fallback := filepath.Join(home, "Library", "Application Support", "delta")
+	dirs := deltaDirs(home, "darwin")
+	require.Equal(t, []string{primary, fallback}, dirs)
+	writeFiles(t, primary, map[string]string{"AGENT.md": " \n", "AGENTS.md": ""})
+	writeFiles(t, fallback, map[string]string{"AGENT.md": "Personal"})
+	path, err := deltaInstructionPath(dirs)
+	require.NoError(t, err)
+	require.Equal(t, filepath.Join(fallback, "AGENT.md"), path)
+	writeFiles(t, primary, map[string]string{"AGENTS.md": "Primary"})
+	path, err = deltaInstructionPath(dirs)
+	require.NoError(t, err)
+	require.Equal(t, filepath.Join(primary, "AGENTS.md"), path)
+	t.Setenv("APPDATA", filepath.Join(home, "roaming"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, "xdg"))
+	require.Equal(t, []string{filepath.Join(home, "roaming", "delta"), primary}, deltaDirs(home, "windows"))
+	require.Equal(t, []string{filepath.Join(home, "xdg", "delta")}, deltaDirs(home, "linux"))
+	t.Setenv("DELTA_CONFIG_DIR", home)
+	require.Equal(t, []string{home}, deltaDirs(home, "darwin"))
+}
+
+func TestPreserveOtherAgentRules(t *testing.T) {
+	ctx, e, flags, out := skillsTestContext(t)
+	writeRuleArchive(t, e.home, "Rule")
+	amp := filepath.Join(e.home, ".config", "amp")
+	gemini := filepath.Join(e.home, ".gemini")
+	writeFiles(t, amp, map[string]string{"AGENT.md": "Existing"})
+	require.NoError(t, os.MkdirAll(filepath.Join(gemini, "config"), 0o700))
+	tools, err := resolveTools(e.home, nil)
+	require.NoError(t, err)
+	require.Equal(t, []string{"universal", "antigravity", "amp"}, toolSlugs(tools))
+	writeFiles(t, gemini, map[string]string{"settings.json": `{"context":{"fileName":"OTHER.md"}}`})
+	require.NoError(t, flags.Set("with-instructions", "true"))
+	require.NoError(t, runInstall(ctx))
+	require.NoFileExists(t, filepath.Join(amp, "AGENTS.md"))
+	require.NoFileExists(t, filepath.Join(gemini, "GEMINI.md"))
+	require.Contains(t, out.String(), "context.fileName")
+}
+
 func TestInstructionConsent(t *testing.T) {
 	for _, choice := range []string{"accept", "decline", "noninteractive", "yes", "explicit false"} {
 		t.Run(choice, func(t *testing.T) {

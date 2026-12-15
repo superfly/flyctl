@@ -23,8 +23,9 @@ func newInstall() *cobra.Command {
 		long  = `Download the Fly agent skills from github.com/superfly/skills and install
 them into ~/.agents/skills and the global skills directory of every detected
 coding agent (Claude Code, Codex, Cursor, OpenCode, GitHub Copilot, Factory
-Droid, Pi and Antigravity). With --agent, exactly the agents you name are
-written, so include universal to write ~/.agents/skills.
+Droid, Pi, Antigravity, Amp, Delta and Gemini CLI). Amp, Delta and Gemini CLI
+use ~/.agents/skills even when selected explicitly. For optional MCP setup,
+use 'fly setup agent --with-mcp'.
 
 Files you have edited since the last install are left alone; pass --force to
 overwrite them.
@@ -80,7 +81,7 @@ func runInstall(ctx context.Context) error {
 	printTargets(ctx, "Installing Fly skills to:", targets)
 
 	if !flag.GetYes(ctx) {
-		confirmed, err := prompt.ConfirmYes(ctx, fmt.Sprintf("Install into %d director%s?", len(targets), plural(len(targets), "y", "ies")))
+		confirmed, err := prompt.ConfirmYes(ctx, "Install Fly skills in the listed directories?")
 		if err != nil && !prompt.IsNonInteractive(err) {
 			return err
 		}
@@ -272,7 +273,7 @@ func syncSkillsWithResults(ctx context.Context, e env, targets []Target, verb st
 			if result.InstructionErr != nil {
 				result.Instructions = "failed"
 			} else if _, managed := manifest.Instructions[filepath.ToSlash(path)]; managed {
-				manifest.Agents[key][t.Slug] = filepath.Base(path)
+				manifest.Agents[key][t.Slug] = filepath.ToSlash(path)
 			}
 			fmt.Fprintf(out, "%s: instructions %s (%s)\n", t.ToolName, result.Instructions, path)
 		}
@@ -323,13 +324,6 @@ func syncSkillsWithResults(ctx context.Context, e env, targets []Target, verb st
 	}
 
 	return results, nil
-}
-
-func plural(n int, one, many string) string {
-	if n == 1 {
-		return one
-	}
-	return many
 }
 
 // sortedTargetsFromManifest rebuilds targets from the manifest's keys so
