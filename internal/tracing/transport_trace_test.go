@@ -1,13 +1,16 @@
 package tracing
 
 import (
+	"context"
 	"crypto/tls"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
+	"strings"
 	"testing"
+	"time"
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel/attribute"
@@ -111,7 +114,50 @@ func TestTransportTraceReuse(t *testing.T) {
 	attrs := attribute.NewSet(recorder.Ended()[1].Attributes()...)
 	reused, _ := attrs.Value("http.client.connection_reused")
 	if received != 2 || !reused.AsBool() || !attrs.HasValue("http.client.first_response_byte_ms") ||
-		!attrs.HasValue("http.client.ip_family") || !attrs.HasValue("http.client.alpn") || attrs.HasValue("http.client.tls_ms") {
+		attrValue(attrs.ToSlice(), "http.client.address_class") != "loopback" || !attrs.HasValue("http.client.ip_family") || !attrs.HasValue("http.client.alpn") || attrs.HasValue("http.client.tls_ms") {
 		t.Fatalf("received = %d, attributes = %v", received, attrs)
+	}
+}
+
+// Ensure failed dials expose the peer class and request budget without exporting the target address.
+func TestTransportTraceDialTimeout(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	defer provider.Shutdown(t.Context())
+	for _, tc := range []struct{ target, family, class string }{
+		{"198.18.0.1:443", "ipv4", "benchmark"},
+		{"[::ffff:198.19.255.254]:443", "ipv4", "benchmark"},
+		{"198.20.0.1:443", "ipv4", "global_unicast"},
+		{"[fd00::1]:443", "ipv6", "private"},
+		{"[fe80::1%en0]:443", "ipv6", "link_local"},
+	} {
+		t.Run(tc.target, func(t *testing.T) {
+			recorder.Reset()
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://example.test/", nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, span := provider.Tracer("test").Start(ctx, "HTTP GET")
+			hooks := transportTrace(req, span)
+			hooks.ConnectStart("tcp", tc.target)
+			hooks.ConnectDone("tcp", tc.target, context.DeadlineExceeded)
+			span.End()
+
+			attrs := recorder.Ended()[0].Attributes()
+			if attrValue(attrs, "http.client.address_class") != tc.class || attrValue(attrs, "http.client.ip_family") != tc.family {
+				t.Errorf("target class or family missing: %v", attrs)
+			}
+			set := attribute.NewSet(attrs...)
+			if budget, ok := set.Value("http.client.deadline_remaining_ms"); !ok || budget.AsFloat64() <= 0 || budget.AsFloat64() > 60000 {
+				t.Errorf("unexpected budget %v", budget)
+			}
+			for _, kv := range attrs {
+				if strings.Contains(kv.Value.Emit(), strings.TrimSuffix(tc.target, ":443")) {
+					t.Errorf("address leaked in %v", kv)
+				}
+			}
+		})
 	}
 }

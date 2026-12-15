@@ -20,14 +20,23 @@ func transportTrace(req *http.Request, span trace.Span) *httptrace.ClientTrace {
 		span.SetAttributes(attribute.Bool("http.client.proxy_from_env", proxy != nil))
 	}
 
-	recordFamily := func(ip netip.Addr) {
+	start := time.Now()
+	if deadline, ok := req.Context().Deadline(); ok {
+		span.SetAttributes(attribute.Float64("http.client.deadline_remaining_ms", max(0, deadline.Sub(start).Seconds()*1000)))
+	}
+
+	recordPeer := func(ip netip.Addr) {
+		if !ip.IsValid() {
+			return
+		}
+		ip = ip.Unmap()
 		family := "ipv6"
-		if ip.Unmap().Is4() {
+		if ip.Is4() {
 			family = "ipv4"
 		}
-		span.SetAttributes(attribute.String("http.client.ip_family", family))
+		span.SetAttributes(attribute.String("http.client.ip_family", family),
+			attribute.String("http.client.address_class", addressClass(ip)))
 	}
-	start := time.Now()
 	elapsed := func(key string, since time.Time) attribute.KeyValue {
 		return attribute.Float64(key, time.Since(since).Seconds()*1000)
 	}
@@ -67,9 +76,10 @@ func transportTrace(req *http.Request, span trace.Span) *httptrace.ClientTrace {
 			if ok && !connected {
 				connected = err == nil
 				span.SetAttributes(elapsed("http.client.connect_ms", since), attribute.Bool("http.client.connect_ok", connected))
-				// GotConn never runs if the TLS handshake fails.
-				if peer, err := netip.ParseAddrPort(addr); connected && err == nil {
-					recordFamily(peer.Addr())
+				// Failed dials and TLS handshakes never reach GotConn.
+				// Record only the address class, even for proxy connections.
+				if peer, err := netip.ParseAddrPort(addr); err == nil {
+					recordPeer(peer.Addr())
 				}
 			}
 		},
@@ -92,7 +102,11 @@ func transportTrace(req *http.Request, span trace.Span) *httptrace.ClientTrace {
 			span.SetAttributes(attribute.Bool("http.client.connection_reused", info.Reused),
 				attribute.Float64("http.client.connection_idle_ms", info.IdleTime.Seconds()*1000))
 			if addr, ok := info.Conn.RemoteAddr().(*net.TCPAddr); ok {
-				recordFamily(addr.AddrPort().Addr())
+				// The chosen connection (possibly pooled) wins over a late dial.
+				mu.Lock()
+				connected = true
+				recordPeer(addr.AddrPort().Addr())
+				mu.Unlock()
 			}
 			if conn, ok := info.Conn.(*tls.Conn); ok && info.Reused {
 				span.SetAttributes(alpn(conn.ConnectionState()))
@@ -118,4 +132,25 @@ func alpn(state tls.ConnectionState) attribute.KeyValue {
 	}
 
 	return attribute.String("http.client.alpn", protocol)
+}
+
+var benchmarkNetwork = netip.MustParsePrefix("198.18.0.0/15")
+
+// Classify the socket peer, which may be an intermediary. Benchmark addresses
+// can be synthesized by a local resolver but do not prove proxy use.
+func addressClass(ip netip.Addr) string {
+	switch {
+	case benchmarkNetwork.Contains(ip):
+		return "benchmark"
+	case ip.IsLoopback():
+		return "loopback"
+	case ip.IsPrivate():
+		return "private"
+	case ip.IsLinkLocalUnicast():
+		return "link_local"
+	case ip.IsGlobalUnicast():
+		return "global_unicast"
+	default:
+		return "other"
+	}
 }
