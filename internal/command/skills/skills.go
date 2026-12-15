@@ -160,6 +160,7 @@ type download struct {
 	// ArchiveSHA256 is the hex digest of the tarball bytes.
 	ArchiveSHA256 string
 	Skills        SkillFiles
+	Instructions  string
 }
 
 // fetchSkills resolves the upstream revision, downloads the archive pinned to
@@ -190,7 +191,7 @@ func fetchSkills(ctx context.Context, src source) (*download, error) {
 		return nil, err
 	}
 
-	return &download{SHA: sha, ArchiveSHA256: a.SHA256, Skills: a.Skills}, nil
+	return &download{SHA: sha, ArchiveSHA256: a.SHA256, Skills: a.Skills, Instructions: a.Instructions}, nil
 }
 
 func printTargets(ctx context.Context, action string, targets []Target) {

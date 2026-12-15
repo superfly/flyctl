@@ -217,8 +217,9 @@ type archive struct {
 	// TopLevel is the single directory every entry lives under. GitHub names
 	// it "<repo>-<ref>", which lets us confirm the archive matches the
 	// revision we resolved.
-	TopLevel string
-	Skills   SkillFiles
+	TopLevel     string
+	Skills       SkillFiles
+	Instructions string
 }
 
 func archiveSHA256(tarball []byte) string {
@@ -261,7 +262,7 @@ func extractArchive(tarball []byte, prefix string) (*archive, error) {
 			continue
 		}
 
-		top, _, _ := strings.Cut(strings.TrimPrefix(hdr.Name, "./"), "/")
+		top, entry, _ := strings.Cut(strings.TrimPrefix(hdr.Name, "./"), "/")
 		switch {
 		case top == "":
 			return nil, fmt.Errorf("skills archive has an entry outside a top-level directory: %q", hdr.Name)
@@ -272,6 +273,18 @@ func extractArchive(tarball []byte, prefix string) (*archive, error) {
 		}
 
 		if hdr.Typeflag != tar.TypeReg {
+			continue
+		}
+
+		if entry == "plugins/fly/instructions.md" {
+			if hdr.Size > 16<<10 || a.Instructions != "" {
+				return nil, errors.New("oversized or duplicate Fly instructions")
+			}
+			body, err := io.ReadAll(tr)
+			if err != nil {
+				return nil, err
+			}
+			a.Instructions = strings.TrimSpace(strings.ReplaceAll(string(body), "\r\n", "\n"))
 			continue
 		}
 

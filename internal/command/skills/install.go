@@ -28,6 +28,11 @@ written, so include universal to write ~/.agents/skills.
 Files you have edited since the last install are left alone; pass --force to
 overwrite them.
 
+Interactive installs separately offer to add a marked Fly.io rule to global
+agent instructions. Pass --with-instructions to opt in without prompting.
+Neither --yes nor --force authorizes edits to instruction files. Updates and
+removals manage only the unchanged Fly block. Cursor and universal are skipped.
+
 Skills are fetched from github.com/superfly/skills over TLS: main is resolved
 to a commit SHA through the GitHub API, the archive for that exact SHA is
 downloaded, and the SHA, the archive's SHA-256 and a hash of every file written
@@ -51,6 +56,7 @@ remembered by later update and status runs until you pass --ref main.`
 			Name:        "force",
 			Description: "Overwrite files you have modified locally instead of skipping them",
 		},
+		InstructionsFlag(),
 		flag.Yes(),
 	)
 	addSourceFlags(cmd, installRefDescription)
@@ -94,9 +100,12 @@ type PreservedFile struct {
 // InstallResult is the outcome for one target. Incomplete means an incoming
 // file is still missing because its local deletion was preserved.
 type InstallResult struct {
-	Err        error
-	Preserved  []PreservedFile
-	Incomplete bool
+	Err             error
+	Instructions    string
+	InstructionPath string
+	InstructionErr  error
+	Preserved       []PreservedFile
+	Incomplete      bool
 }
 
 // InstallInto downloads the Fly skills once and writes them into targets.
@@ -121,7 +130,8 @@ func InstallInto(ctx context.Context, targets []Target, verb string, force, quie
 func syncSkills(ctx context.Context, e env, targets []Target, verb string, force, quiet bool) error {
 	results, err := syncSkillsWithResults(ctx, e, targets, verb, force, quiet, "--force")
 	for _, target := range targets {
-		err = errors.Join(err, results[target.Key()].Err)
+		result := results[target.Key()]
+		err = errors.Join(err, result.Err, result.InstructionErr)
 	}
 
 	return err
@@ -149,6 +159,10 @@ func syncSkillsWithResults(ctx context.Context, e env, targets []Target, verb st
 		return nil, err
 	}
 	sha, skills := dl.SHA, dl.Skills
+	paths, err := instructionPlan(ctx, targets, manifest, dl.Instructions, verb == "updated", quiet)
+	if err != nil {
+		return nil, err
+	}
 
 	var (
 		changed int
@@ -225,6 +239,14 @@ func syncSkillsWithResults(ctx context.Context, e env, targets []Target, verb st
 					fmt.Fprintf(out, "    %s (%s)\n", joinRel(skillDir, rel), res.Skipped[rel])
 				}
 			}
+		}
+		if path := paths[key]; path != "" && result.Err == nil && !result.Incomplete && skills["fly"] != nil {
+			result.InstructionPath = path
+			result.Instructions, result.InstructionErr = manifest.applyInstructions(key, path, dl.Instructions)
+			if result.InstructionErr != nil {
+				result.Instructions = "failed"
+			}
+			fmt.Fprintf(out, "%s: instructions %s (%s)\n", t.ToolName, result.Instructions, path)
 		}
 		results[key] = result
 	}

@@ -45,9 +45,10 @@ type Manifest struct {
 	// value is an older, unscoped cache and cannot be reused by status.
 	LatestRef string `json:"latest_ref,omitempty"`
 	// LatestSHA is the last revision seen for LatestRef, applied or not.
-	LatestSHA   string                            `json:"latest_sha,omitempty"`
-	LastChecked string                            `json:"last_checked,omitempty"`
-	Targets     map[string]map[string]SkillRecord `json:"targets"`
+	LatestSHA    string                            `json:"latest_sha,omitempty"`
+	LastChecked  string                            `json:"last_checked,omitempty"`
+	Targets      map[string]map[string]SkillRecord `json:"targets"`
+	Instructions map[string]instructionRecord      `json:"instructions,omitempty"`
 }
 
 func manifestPath(configDir string) string {

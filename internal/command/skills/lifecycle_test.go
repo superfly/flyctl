@@ -26,6 +26,7 @@ const (
 
 func skillsTestContext(t *testing.T) (context.Context, env, *pflag.FlagSet, *bytes.Buffer) {
 	t.Helper()
+	clearAgentOverrides(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
@@ -43,6 +44,7 @@ func skillsTestContext(t *testing.T) (context.Context, env, *pflag.FlagSet, *byt
 	flags.Bool("force", false, "")
 	flags.Bool("offline", true, "")
 	flags.Bool("yes", false, "")
+	flags.Bool("with-instructions", false, "")
 	require.NoError(t, flags.Set("ref", testOldSHA))
 
 	return flag.NewContext(ctx, flags), e, flags, &out

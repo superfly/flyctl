@@ -18,7 +18,8 @@ func newRemove() *cobra.Command {
 		short = "Remove the Fly agent skills from local coding agents"
 		long  = `Delete the files fly skills install wrote, then any directories that became
 empty. Files you added inside a skill directory are left alone. Only agents the
-skills were installed into are touched unless --agent is given.`
+skills were installed into are touched unless --agent is given. Remove only
+unchanged Fly blocks from global instruction files, preserving local edits.`
 	)
 
 	cmd := command.New("remove", short, long, runRemove)
@@ -73,6 +74,18 @@ func runRemove(ctx context.Context) error {
 		if len(skills) == 0 {
 			fmt.Fprintf(io.Out, "%s %s: nothing installed\n", colorize.Gray("-"), t.ToolName)
 			continue
+		}
+		if rec, ok := manifest.Instructions[key]; ok {
+			path, err := instructionPath(t, rec.Name)
+			if err != nil {
+				return err
+			}
+			status, err := manifest.applyInstructions(key, path, "")
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(io.Out, "%s: instructions %s (%s)\n", t.ToolName, status, path)
+			delete(manifest.Instructions, key)
 		}
 		for _, name := range sortedKeys(skills) {
 			if !validSkillName(name) {

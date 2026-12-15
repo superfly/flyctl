@@ -37,18 +37,31 @@ func (t Target) Key() string {
 	return filepath.ToSlash(t.SkillsDir)
 }
 
+// ConfigDir resolves an agent's global directory for skills, instructions and MCP.
+func ConfigDir(key, fallback string) string {
+	dir := os.Getenv(key)
+	if dir == "" {
+		return fallback
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return filepath.Clean(dir)
+	}
+	return abs
+}
+
 // codingTools lists every tool we know how to install into, in display order.
 // The universal target comes first and is always selected.
 func codingTools(home string) []CodingTool {
 	return []CodingTool{
 		{Slug: universalSlug, Name: "Universal (.agents)", Parent: filepath.Join(home, ".agents")},
-		{Slug: "claude-code", Name: "Claude Code", Parent: filepath.Join(home, ".claude")},
-		{Slug: "codex", Name: "OpenAI Codex", Parent: filepath.Join(home, ".codex")},
+		{Slug: "claude-code", Name: "Claude Code", Parent: ConfigDir("CLAUDE_CONFIG_DIR", filepath.Join(home, ".claude"))},
+		{Slug: "codex", Name: "OpenAI Codex", Parent: ConfigDir("CODEX_HOME", filepath.Join(home, ".codex"))},
 		{Slug: "cursor", Name: "Cursor", Parent: filepath.Join(home, ".cursor")},
-		{Slug: "opencode", Name: "OpenCode", Parent: filepath.Join(home, ".config", "opencode")},
-		{Slug: "copilot", Name: "GitHub Copilot", Parent: filepath.Join(home, ".copilot")},
+		{Slug: "opencode", Name: "OpenCode", Parent: filepath.Join(ConfigDir("XDG_CONFIG_HOME", filepath.Join(home, ".config")), "opencode")},
+		{Slug: "copilot", Name: "GitHub Copilot", Parent: ConfigDir("COPILOT_HOME", filepath.Join(home, ".copilot"))},
 		{Slug: "factory-droid", Name: "Factory Droid", Parent: filepath.Join(home, ".factory")},
-		{Slug: "pi", Name: "Pi", Parent: filepath.Join(home, ".pi", "agent")},
+		{Slug: "pi", Name: "Pi", Parent: ConfigDir("PI_CODING_AGENT_DIR", filepath.Join(home, ".pi", "agent"))},
 		{Slug: "antigravity", Name: "Antigravity", Parent: filepath.Join(home, ".gemini", "config")},
 	}
 }

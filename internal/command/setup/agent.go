@@ -66,6 +66,11 @@ Antigravity). Use --agent to pick agents explicitly. Files you have edited
 are left alone. This command's --force does not overwrite those files; use
 'fly skills install --force' for that.
 
+Interactive installs separately offer to add Fly.io guidance to supported
+agents' global instruction files. Use --with-instructions to opt in with
+--yes, --json, embedded mode or non-interactive setup. Updates and removals
+manage only the unchanged Fly block. Cursor and universal are skipped.
+
 Each agent gets its own skills result. A failed directory does not stop the
 other agents, and completed writes are recorded in the skills manifest.
 Preserved local edits are reported as preserved_local_changes, with the
@@ -98,8 +103,7 @@ OpenCode (~/.config/opencode/opencode.json, or $XDG_CONFIG_HOME/opencode
 when that variable is set), GitHub Copilot (~/.copilot/mcp-config.json),
 Factory Droid (~/.factory/mcp.json) and Antigravity
 (~/.gemini/config/mcp_config.json). Pi and the universal ~/.agents target
-receive skills only. Pi has no stable global MCP config that this command
-writes.
+do not receive MCP configuration. Pi uses PI_CODING_AGENT_DIR when set.
 
 CODEX_HOME, CLAUDE_CONFIG_DIR and COPILOT_HOME are honored when set. A
 relative value is made absolute and ".." is cleaned; a leading ~ is not
@@ -107,7 +111,7 @@ expanded. OpenCode uses $XDG_CONFIG_HOME/opencode when XDG_CONFIG_HOME is
 set, and ~/.config/opencode otherwise, for both the MCP config and the
 skills directory. An existing opencode.jsonc is edited instead of creating
 opencode.json. The resolved path is printed for each agent. Cursor, Factory
-Droid, Antigravity and Pi have no confirmed override for the file this
+Droid and Antigravity have no confirmed override for the file this
 command writes.
 
 OpenCode configs that already use the v2 mcp.servers object get
@@ -158,6 +162,7 @@ Pass --json to print the same summary as JSON.`
 			Name:        "skip-login",
 			Description: "Do not prompt to log in or sign up",
 		},
+		skills.InstructionsFlag(),
 		flag.Yes(),
 		flag.JSONOutput(),
 	)
@@ -175,16 +180,19 @@ type report struct {
 }
 
 type agentResult struct {
-	Slug            string                 `json:"slug"`
-	Name            string                 `json:"name"`
-	SkillsDir       string                 `json:"skills_dir"`
-	Skills          string                 `json:"skills"`
-	SkillsError     string                 `json:"skills_error,omitempty"`
-	SkillsPreserved []skills.PreservedFile `json:"skills_preserved,omitempty"`
-	MCP             string                 `json:"mcp"`
-	MCPPath         string                 `json:"mcp_path,omitempty"`
-	MCPDetail       string                 `json:"mcp_detail,omitempty"`
-	MCPError        string                 `json:"mcp_error,omitempty"`
+	Slug             string                 `json:"slug"`
+	Name             string                 `json:"name"`
+	SkillsDir        string                 `json:"skills_dir"`
+	Skills           string                 `json:"skills"`
+	SkillsError      string                 `json:"skills_error,omitempty"`
+	SkillsPreserved  []skills.PreservedFile `json:"skills_preserved,omitempty"`
+	Instructions     string                 `json:"instructions,omitempty"`
+	InstructionPath  string                 `json:"instruction_path,omitempty"`
+	InstructionError string                 `json:"instruction_error,omitempty"`
+	MCP              string                 `json:"mcp"`
+	MCPPath          string                 `json:"mcp_path,omitempty"`
+	MCPDetail        string                 `json:"mcp_detail,omitempty"`
+	MCPError         string                 `json:"mcp_error,omitempty"`
 }
 
 type authResult struct {
@@ -211,6 +219,9 @@ func runAgent(ctx context.Context) error {
 	embedded := embeddedMode()
 	quiet := embedded || asJSON
 	skipSkills := flag.GetBool(ctx, "skip-skills")
+	if skipSkills && flag.GetBool(ctx, "with-instructions") {
+		return errors.New("--with-instructions requires skills; omit --skip-skills")
+	}
 	skipMCP := flag.GetBool(ctx, "skip-mcp")
 	if skipSkills && skipMCP {
 		return errors.New("nothing to do: --skip-skills and --skip-mcp were both given")
@@ -220,7 +231,7 @@ func runAgent(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	tools = prepareTools(home, tools, explicit)
+	sortTools(tools)
 	if !quiet {
 		printPlan(streams.Out, streams.ColorScheme(), home, tools, skipSkills, skipMCP)
 	}
@@ -452,6 +463,11 @@ func applySetup(ctx context.Context, home string, tools []skills.CodingTool, ski
 			SkillsDir:       tool.SkillsDir(),
 			Skills:          skillsInstalled,
 			SkillsPreserved: outcome.Preserved,
+			Instructions:    outcome.Instructions,
+			InstructionPath: outcome.InstructionPath,
+		}
+		if outcome.InstructionErr != nil {
+			result.InstructionError = oneLine(outcome.InstructionErr.Error())
 		}
 		switch err := errors.Join(skillsErr, outcome.Err); {
 		case skipSkills:
@@ -498,7 +514,7 @@ func decideExit(agents []agentResult, explicit bool) error {
 		if agent.Skills == statusFailed {
 			skillsFailed++
 		}
-		if agent.Skills == statusFailed || agent.Skills == skillsIncomplete || (explicit && agent.MCP == statusFailed) {
+		if agent.Skills == statusFailed || agent.Skills == skillsIncomplete || agent.InstructionError != "" || (explicit && agent.MCP == statusFailed) {
 			failed = append(failed, agent.Name)
 		}
 	}
@@ -588,7 +604,7 @@ func printAuthFooter(out io.Writer, rep report) {
 
 func summaryIcon(colorize *iostreams.ColorScheme, agent agentResult) string {
 	switch {
-	case agent.Skills == statusFailed || agent.MCP == statusFailed:
+	case agent.Skills == statusFailed || agent.MCP == statusFailed || agent.InstructionError != "":
 		return colorize.FailureIcon()
 	case agent.MCP == statusConflict || agent.Skills == skillsIncomplete || agent.Skills == skillsPreserved:
 		return colorize.WarningIcon()
@@ -611,6 +627,11 @@ func agentLine(agent agentResult) string {
 			kept = append(kept, oneLine(file.Path)+" ("+oneLine(file.Reason)+")")
 		}
 		skills += "; preserved " + strings.Join(kept, ", ")
+	}
+	if agent.InstructionError != "" {
+		skills += ", instructions failed (" + agent.InstructionError + ")"
+	} else if agent.Instructions != "" {
+		skills += ", instructions " + agent.Instructions + " (" + oneLine(agent.InstructionPath) + ")"
 	}
 	mcp := agent.MCPDetail
 	if mcp == "" {

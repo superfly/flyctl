@@ -135,6 +135,12 @@ Set up your local coding agents with Fly's skills and the hosted MCP server:
 fly setup agent
 ```
 
+`fly setup agent` and `fly skills install` separately ask before adding a Fly.io
+rule to global agent instructions. They show the text and paths first and never
+edit project files. For unattended installs, opt in with `--with-instructions`;
+`--yes` alone skips the rule. `fly skills update` refreshes the marked block and
+`fly skills remove` removes it. Both leave locally edited blocks alone.
+
 ## Reference
 
 Every command has `--help` with flags and examples:
