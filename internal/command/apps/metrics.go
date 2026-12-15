@@ -3,6 +3,7 @@ package apps
 import (
 	"context"
 	"fmt"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
@@ -170,12 +171,21 @@ func metricsClientForApp(ctx context.Context, appName string) (context.Context, 
 		return ctx, nil, fmt.Errorf("failed retrieving app %s: %w", appName, err)
 	}
 	ctx = requestauth.WithOrganizations(ctx, uint64(app.Organization.InternalNumericID))
+	client, err := metricsClient(ctx, app.Organization.Slug)
 
-	return ctx, metricsClient(ctx, app.Organization.Slug), nil
+	return ctx, client, err
 }
 
-func metricsClient(ctx context.Context, orgSlug string) *prometheus.Client {
-	u := uiexutil.ClientFromContext(ctx)
+// metricsClient returns a Prometheus client for orgSlug on the API host
+// (FLY_API_BASE_URL). It borrows the ui-ex client's HTTP client for its
+// tracing, retries and token scoping, but not its base URL, which
+// FLY_UIEX_BASE_URL can point at a host without Prometheus.
+func metricsClient(ctx context.Context, orgSlug string) (*prometheus.Client, error) {
+	cfg := config.FromContext(ctx)
+	base, err := url.Parse(cfg.APIBaseURL)
+	if err != nil || base.Scheme == "" || base.Host == "" {
+		return nil, fmt.Errorf("invalid API base URL %q: check FLY_API_BASE_URL", cfg.APIBaseURL)
+	}
 
-	return prometheus.New(u.HTTPClient(), u.BaseURL(), orgSlug, config.Tokens(ctx))
+	return prometheus.New(uiexutil.ClientFromContext(ctx).HTTPClient(), base, orgSlug, config.Tokens(ctx)), nil
 }

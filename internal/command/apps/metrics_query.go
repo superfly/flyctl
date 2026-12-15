@@ -168,13 +168,17 @@ func runMetricsQuery(ctx context.Context) error {
 // metricsQueryClient picks the organization for `fly apps metrics query`.
 func metricsQueryClient(ctx context.Context) (context.Context, *prometheus.Client, error) {
 	if org := flag.GetString(ctx, "org"); org != "" {
-		return ctx, metricsClient(ctx, org), nil
+		client, err := metricsClient(ctx, org)
+
+		return ctx, client, err
 	}
 	if app := appconfig.NameFromContext(ctx); app != "" {
 		return metricsClientForApp(ctx, app)
 	}
 	if org := env.First("FLY_ORG"); org != "" {
-		return ctx, metricsClient(ctx, org), nil
+		client, err := metricsClient(ctx, org)
+
+		return ctx, client, err
 	}
 
 	return ctx, nil, errors.New("no organization to query: pass --org, or --app to use the app's organization")

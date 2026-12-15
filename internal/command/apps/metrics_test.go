@@ -184,13 +184,11 @@ func newMetricsTestEnv(t *testing.T, args []string, jsonOut bool, machines []*fl
 	prom := &fakePrometheus{t: t}
 	srv := httptest.NewServer(prom)
 	t.Cleanup(srv.Close)
-	base, err := url.Parse(srv.URL)
-	require.NoError(t, err)
 
 	ios, _, out, _ := iostreams.Test()
 	ctx := iostreams.NewContext(context.Background(), ios)
 	tok := tokens.Parse("fm2_macaroon")
-	ctx = config.NewContext(ctx, &config.Config{JSONOutput: jsonOut, Tokens: tok})
+	ctx = config.NewContext(ctx, &config.Config{JSONOutput: jsonOut, Tokens: tok, APIBaseURL: srv.URL})
 
 	flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
 	flags.String("app", "", "")
@@ -203,7 +201,14 @@ func newMetricsTestEnv(t *testing.T, args []string, jsonOut bool, machines []*fl
 	require.NoError(t, flags.Parse(args))
 	ctx = flag.NewContext(ctx, flags)
 
-	u, err := uiex.NewWithOptions(ctx, uiex.NewClientOpts{BaseURL: base, Tokens: tok})
+	// Prometheus is on the API host, not wherever FLY_UIEX_BASE_URL points.
+	uiexSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("request to the ui-ex base URL: %s", r.URL)
+	}))
+	t.Cleanup(uiexSrv.Close)
+	uiexBase, err := url.Parse(uiexSrv.URL)
+	require.NoError(t, err)
+	u, err := uiex.NewWithOptions(ctx, uiex.NewClientOpts{BaseURL: uiexBase, Tokens: tok})
 	require.NoError(t, err)
 	ctx = uiexutil.NewContextWithClient(ctx, u)
 	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
@@ -290,6 +295,32 @@ func TestMetricsShowNoData(t *testing.T) {
 			require.Contains(t, env.out.String(), tc.want)
 		})
 	}
+}
+
+func TestMetricsShowOnlyDestroyedMachinesReported(t *testing.T) {
+	plain := &fly.Machine{ID: "m1", Region: "iad", Config: &fly.MachineConfig{}}
+	env := newMetricsTestEnv(t, []string{"--range", "1h"}, false, []*fly.Machine{plain})
+	env.prom.rules = []rule{
+		{`minutes="1"`, "[" + matrix(`{"instance":"gone1","region":"iad"}`, 1) + "," + matrix(`{"instance":"gone2","region":"iad"}`, 2) + "]"},
+	}
+
+	require.NoError(t, runMetricsShow(appconfig.WithName(env.ctx, "my-app")))
+	got := env.out.String()
+	require.Contains(t, got, "Load average: no data from the app's current Machines; 2 Machines no longer in the app reported, and --json has their series.")
+	require.Contains(t, got, "Memory: no data\n")
+}
+
+func TestMetricsShowHTTPCountsRoundingToZero(t *testing.T) {
+	env := newMetricsTestEnv(t, []string{"--range", "1h"}, false, []*fly.Machine{httpMachine("m1", "iad")})
+	env.prom.rules = []rule{
+		{`minutes="1"`, "[" + matrix(`{"instance":"m1","region":"iad"}`, 1) + "]"},
+		{`by (status)`, "[" + vector(`{"status":"200"}`, 0.3) + "," + vector(`{"status":"500"}`, 0.1) + "]"},
+	}
+
+	require.NoError(t, runMetricsShow(appconfig.WithName(env.ctx, "my-app")))
+	got := env.out.String()
+	require.Contains(t, got, "HTTP: no responses in the last 1h")
+	require.NotContains(t, got, "HTTP responses")
 }
 
 func TestMetricsShowJSON(t *testing.T) {

@@ -156,3 +156,21 @@ func TestTimeout(t *testing.T) {
 	require.ErrorAs(t, err, &timeout)
 	require.ErrorContains(t, err, "didn't answer within 50ms")
 }
+
+func TestCallerDeadlineIsNotATimeoutError(t *testing.T) {
+	release := make(chan struct{})
+	c := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		select {
+		case <-release:
+		case <-r.Context().Done():
+		}
+	})
+	defer close(release)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+	defer cancel()
+	_, _, err := c.Query(ctx, "up", time.Time{})
+	var timeout *TimeoutError
+	require.False(t, errors.As(err, &timeout), "got %v", err)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+}

@@ -196,9 +196,14 @@ func formatTime(t time.Time) string {
 	return strconv.FormatFloat(float64(t.UnixMilli())/1000, 'f', -1, 64)
 }
 
-func (c *Client) do(ctx context.Context, path string, params url.Values) (*Response, []byte, error) {
-	ctx, cancel := context.WithTimeout(ctx, c.timeout)
+func (c *Client) do(parent context.Context, path string, params url.Values) (*Response, []byte, error) {
+	ctx, cancel := context.WithTimeout(parent, c.timeout)
 	defer cancel()
+	// Only the client's own deadline is a TimeoutError; a caller's deadline
+	// or cancellation is returned as it is.
+	timedOut := func(err error) bool {
+		return errors.Is(err, context.DeadlineExceeded) && parent.Err() == nil && ctx.Err() != nil
+	}
 
 	// POST keeps long queries out of the URL; the API takes both.
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint+path, strings.NewReader(params.Encode()))
@@ -215,7 +220,7 @@ func (c *Client) do(ctx context.Context, path string, params url.Values) (*Respo
 
 	res, err := c.httpClient.Do(req)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() != nil {
+		if timedOut(err) {
 			return nil, nil, &TimeoutError{Org: c.org, After: c.timeout}
 		}
 
@@ -225,7 +230,7 @@ func (c *Client) do(ctx context.Context, path string, params url.Values) (*Respo
 
 	body, err := io.ReadAll(res.Body)
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) && ctx.Err() != nil {
+		if timedOut(err) {
 			return nil, nil, &TimeoutError{Org: c.org, After: c.timeout}
 		}
 

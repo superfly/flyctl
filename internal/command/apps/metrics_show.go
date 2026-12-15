@@ -573,7 +573,7 @@ func renderSummary(w io.Writer, s *metricsSummary) error {
 func renderLoad(w io.Writer, s *metricsSummary) {
 	keys, m, hidden := s.byMachine(s.seriesNamed("load_average_1m"), s.seriesNamed("load_average_5m"), s.seriesNamed("load_average_15m"))
 	if len(keys) == 0 {
-		fmt.Fprint(w, "Load average: no data\n\n")
+		noMachineData(w, "Load average", hidden)
 
 		return
 	}
@@ -591,7 +591,7 @@ func renderLoad(w io.Writer, s *metricsSummary) {
 func renderMemory(w io.Writer, s *metricsSummary, title, used, total string) {
 	keys, m, hidden := s.byMachine(s.seriesNamed(used), s.seriesNamed(total))
 	if len(keys) == 0 {
-		fmt.Fprintf(w, "%s: no data\n\n", title)
+		noMachineData(w, title, hidden)
 
 		return
 	}
@@ -604,6 +604,19 @@ func renderMemory(w io.Writer, s *metricsSummary, title, used, total string) {
 		})
 	}
 	table(w, title, rows, hidden, "MACHINE", "REGION", "USED", "AVG", "PEAK", "TOTAL")
+}
+
+// noMachineData says a per-Machine table has no rows. hidden Machines reported
+// but are no longer in the app.
+func noMachineData(w io.Writer, title string, hidden int) {
+	switch hidden {
+	case 0:
+		fmt.Fprintf(w, "%s: no data\n\n", title)
+	case 1:
+		fmt.Fprintf(w, "%s: no data from the app's current Machines; 1 Machine no longer in the app reported, and --json has its series.\n\n", title)
+	default:
+		fmt.Fprintf(w, "%s: no data from the app's current Machines; %d Machines no longer in the app reported, and --json has their series.\n\n", title, hidden)
+	}
 }
 
 func renderSwap(w io.Writer, s *metricsSummary) {
@@ -643,20 +656,21 @@ func renderHTTP(w io.Writer, s *metricsSummary) {
 	for _, r := range responses {
 		total += r.Value
 	}
-	if total == 0 {
+	// Counts are extrapolated, so a status can round to no responses.
+	var rows [][]string
+	for _, r := range responses {
+		if math.Round(r.Value) == 0 {
+			continue
+		}
+		rows = append(rows, []string{
+			r.Labels["status"],
+			humanize.Comma(int64(math.Round(r.Value))),
+			fmt.Sprintf("%.1f%%", 100*r.Value/total),
+		})
+	}
+	if len(rows) == 0 {
 		fmt.Fprintf(w, "HTTP: no responses in the last %s\n\n", s.Range)
 	} else {
-		var rows [][]string
-		for _, r := range responses {
-			if math.Round(r.Value) == 0 {
-				continue
-			}
-			rows = append(rows, []string{
-				r.Labels["status"],
-				humanize.Comma(int64(math.Round(r.Value))),
-				fmt.Sprintf("%.1f%%", 100*r.Value/total),
-			})
-		}
 		fmt.Fprintln(w, "HTTP responses")
 		t := render.NewTable(w, "", rows, "Status", "Count", "Share")
 		t.Render() //nolint:errcheck
@@ -691,11 +705,11 @@ func renderHTTP(w io.Writer, s *metricsSummary) {
 
 	keys, m, hidden := s.byMachine(s.seriesNamed("concurrency"))
 	if len(keys) == 0 {
-		fmt.Fprint(w, "Concurrency: no data\n\n")
+		noMachineData(w, "Concurrency", hidden)
 
 		return
 	}
-	var rows [][]string
+	rows = nil
 	for _, k := range keys {
 		c := m[0][k]
 		rows = append(rows, []string{k.instance, k.region, fmtCount(c.Latest), fmtCount(c.Avg), fmtCount(c.Peak)})
