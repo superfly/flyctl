@@ -20,6 +20,7 @@ import (
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/machine"
+	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -52,6 +53,70 @@ func TestDeployLaunchDoesNotReplayServiceUnavailable(t *testing.T) {
 			}
 			require.Error(t, err)
 			require.Equal(t, 1, posts)
+		})
+	}
+}
+
+func TestGreenLaunchConfirmationAfterRequestTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+		want    bool
+	}{
+		{"late visibility", 5 * time.Minute, true},
+		{"short wait", 4 * time.Second, false},
+		{"duplicate tag", 5 * time.Minute, false},
+		{"denied", 5 * time.Minute, false},
+		{"aborted", 5 * time.Minute, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				posts, reads := 0, 0
+				start := time.Now()
+				aborted := make(chan struct{})
+				client := &mock.FlapsClient{
+					LaunchFunc: func(context.Context, string, fly.LaunchMachineInput) (*fly.Machine, error) {
+						posts++
+
+						return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusRequestTimeout, OriginalError: errors.New("timeout")}
+					},
+					ListFunc: func(_ context.Context, app, _ string) ([]*fly.Machine, error) {
+						require.Equal(t, "app", app)
+						reads++
+						switch tc.name {
+						case "denied":
+							return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusForbidden, OriginalError: errors.New("denied")}
+						case "aborted":
+							close(aborted)
+						}
+						if time.Since(start) < 43*time.Second {
+							return nil, nil
+						}
+						cfg := &fly.MachineConfig{Metadata: map[string]string{flyctlBGLaunchIDMetadataKey: "launch"}}
+						found := []*fly.Machine{{ID: "green", Config: cfg}}
+						if tc.name == "duplicate tag" {
+							found = append(found, &fly.Machine{ID: "other", Config: cfg})
+						}
+
+						return found, nil
+					},
+				}
+				bg := &blueGreen{app: &flaps.App{Name: "app"}, flaps: client, timeout: tc.timeout, aborted: aborted,
+					launchRetryAttempts: 3, launchLookupDelay: 500 * time.Millisecond, launchRetryDelay: 500 * time.Millisecond}
+				m, err := bg.launchGreenMachineWithRetry(t.Context(), &fly.LaunchMachineInput{}, "launch")
+				require.Equal(t, 1, posts)
+				require.LessOrEqual(t, time.Since(start), min(tc.timeout, time.Minute))
+				if tc.want {
+					require.NoError(t, err)
+					require.Equal(t, "green", m.ID)
+				} else {
+					require.Error(t, err)
+					require.Nil(t, m)
+				}
+				if tc.name == "denied" || tc.name == "aborted" {
+					require.Equal(t, 1, reads)
+				}
+			})
 		})
 	}
 }

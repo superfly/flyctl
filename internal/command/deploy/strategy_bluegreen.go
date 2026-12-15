@@ -1502,7 +1502,7 @@ func (bg *blueGreen) launchGreenMachineWithRetry(ctx context.Context, launchInpu
 	var launchErr error
 	lookupOnly := false
 	attempts := max(bg.launchRetryAttempts, 1)
-	delay := bg.launchRetryDelay
+	delay, maxDelay := bg.launchRetryDelay, 5*time.Second
 attemptsLoop:
 	for attempt := uint(0); attempt < attempts && ctx.Err() == nil; attempt++ {
 		if !lookupOnly {
@@ -1512,6 +1512,16 @@ attemptsLoop:
 				return created, nil
 			}
 			lookupOnly = machineWriteOutcomeUnknown(launchErr)
+			// The request can time out while flyd is still publishing the
+			// Machine. Extend only the read-only phase, never the POST budget.
+			var response *flaps.FlapsError
+			if lookupOnly && bg.timeout > 0 && errors.As(launchErr, &response) && response.ResponseStatusCode == http.StatusRequestTimeout {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeoutCause(ctx, min(bg.timeout, time.Minute), launchErr)
+				defer cancel()
+				// Eight lookups span about 50 seconds at the default delays.
+				attempts, delay, maxDelay = attempt+8, bg.launchRetryDelay, 15*time.Second
+			}
 			if !lookupOnly && !failedBeforeSend(launchErr) && !flapsutil.IsTransientFlapsError(launchErr) {
 				return nil, launchErr
 			}
@@ -1519,10 +1529,20 @@ attemptsLoop:
 		if lookupOnly {
 			select {
 			case <-time.After(bg.launchLookupDelay):
+			case <-bg.aborted:
+				return nil, ErrAborted
 			case <-ctx.Done():
 				break attemptsLoop
 			}
-			if existing, err := bg.findGreenMachineByLaunchID(ctx, launchID); err != nil {
+			existing, err := bg.findGreenMachineByLaunchID(ctx, launchID)
+			if ctx.Err() != nil {
+				break
+			}
+			if err != nil {
+				if !flapsutil.IsTransientFlapsError(err) {
+					launchErr = err
+					break
+				}
 				fmt.Fprintf(bg.io.ErrOut, "  Failed to look up green Machine for launch %s: %v\n", launchID, err)
 			} else if existing != nil {
 				return existing, nil
@@ -1531,13 +1551,15 @@ attemptsLoop:
 		if attempt+1 < attempts {
 			select {
 			case <-time.After(delay):
+			case <-bg.aborted:
+				return nil, ErrAborted
 			case <-ctx.Done():
 				break attemptsLoop
 			}
-			delay = min(2*delay, 5*time.Second)
+			delay = min(2*delay, maxDelay)
 		}
 	}
-	if err := ctx.Err(); err != nil {
+	if err := context.Cause(ctx); err != nil {
 		launchErr = err
 	}
 	if lookupOnly {
@@ -1557,16 +1579,18 @@ func (bg *blueGreen) findGreenMachineByLaunchID(ctx context.Context, launchID st
 		return nil, err
 	}
 
+	var match *fly.Machine
 	for _, m := range machines {
-		if m == nil || m.Config == nil {
+		if m == nil || m.Config == nil || m.Config.Metadata[flyctlBGLaunchIDMetadataKey] != launchID {
 			continue
 		}
-		if m.Config.Metadata[flyctlBGLaunchIDMetadataKey] == launchID {
-			return m, nil
+		if match != nil {
+			return nil, errors.New("multiple green Machines have the same launch ID")
 		}
+		match = m
 	}
 
-	return nil, nil
+	return match, nil
 }
 
 // This method tags blue-machines with a safe to destroy value.
