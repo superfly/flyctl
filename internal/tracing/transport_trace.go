@@ -41,7 +41,11 @@ func transportTrace(req *http.Request, span trace.Span) (*httptrace.ClientTrace,
 		attrs := []attribute.KeyValue{attribute.Int("http.client.get_conn_count", count)}
 		if !ambiguousDial {
 			attrs = append(attrs, attempt.connect...)
-			attrs = append(attrs, attempt.tls...)
+			// Until GotConn, a successful handshake may only be with an
+			// HTTPS proxy. A failed handshake never reaches GotConn.
+			if attempt.conn != nil || !attempt.tlsOK {
+				attrs = append(attrs, attempt.tls...)
+			}
 		}
 		attrs = append(attrs, attempt.conn...)
 		attrs = append(attrs, attempt.request...)
@@ -96,6 +100,7 @@ func transportTrace(req *http.Request, span trace.Span) (*httptrace.ClientTrace,
 			defer mu.Unlock()
 			if attempt.conn == nil {
 				attempt.handshake = time.Now()
+				attempt.tls, attempt.tlsOK = nil, false
 			}
 		},
 		TLSHandshakeDone: func(_ tls.ConnectionState, err error) {

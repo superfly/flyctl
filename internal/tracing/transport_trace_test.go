@@ -213,6 +213,27 @@ func TestTransportTraceRetryDuringDNS(t *testing.T) {
 	}
 }
 
+// Ensure a canceled HTTPS tunnel doesn't report the proxy's handshake as the origin's.
+func TestTransportTraceProxyTLS(t *testing.T) {
+	for _, originStarted := range []bool{false, true} {
+		attrs := traceFailedRequest(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			hooks := httptrace.ContextClientTrace(req.Context())
+			hooks.GetConn("proxy.test:443")
+			hooks.TLSHandshakeStart()
+			hooks.TLSHandshakeDone(tls.ConnectionState{}, nil)
+			// Cancellation can occur during CONNECT or after it succeeds.
+			if originStarted {
+				hooks.TLSHandshakeStart()
+			}
+
+			return nil, context.Canceled
+		}), context.Canceled)
+		if attrs.HasValue("http.client.tls_ok") || attrs.HasValue("http.client.tls_ms") {
+			t.Fatalf("proxy TLS reported (origin started=%t): %v", originStarted, attrs)
+		}
+	}
+}
+
 type failedFlushConn struct{ net.Conn }
 
 func (failedFlushConn) Write([]byte) (int, error) { return 0, io.ErrClosedPipe }
