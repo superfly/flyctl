@@ -351,6 +351,10 @@ func (m *mockFlapsClient) GetPlacements(ctx context.Context, req *flaps.GetPlace
 	return nil, fmt.Errorf("failed to get placements")
 }
 
+func (m *mockFlapsClient) GetMachineVersion(ctx context.Context, appName, machineID, version string, out any) error {
+	return fmt.Errorf("not implemented")
+}
+
 func (m *mockFlapsClient) GetProcesses(ctx context.Context, appName, machineID string) (fly.MachinePsResponse, error) {
 	m.mu.Lock()
 	fn := m.GetProcessesFunc
