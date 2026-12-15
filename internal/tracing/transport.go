@@ -29,13 +29,15 @@ func (t *InstrumentedTransport) RoundTrip(req *http.Request) (*http.Response, er
 	gp := otel.GetTextMapPropagator()
 	ctx := req.Context()
 	if span := trace.SpanFromContext(ctx); span.IsRecording() {
-		ctx = httptrace.WithClientTrace(ctx, transportTrace(req, span))
+		hooks, finish := transportTrace(req, span)
+		defer finish()
+		ctx = httptrace.WithClientTrace(ctx, hooks)
 	}
 	req = req.Clone(ctx)
 
 	gp.Inject(req.Context(), propagation.HeaderCarrier(req.Header))
 
-	resp, err := t.inner.RoundTrip(req)
+	resp, err := t.inner.RoundTrip(withDNSTrace(req))
 	if err != nil {
 		RecordCancellation(req.Context(), trace.SpanFromContext(req.Context()))
 		return resp, err

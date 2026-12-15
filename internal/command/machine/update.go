@@ -204,7 +204,7 @@ func runUpdate(ctx context.Context) (err error) {
 		Timeout:           flag.GetInt(ctx, "wait-timeout"),
 		MinSecretsVersion: minvers,
 	}
-	if err := mach.Update(ctx, appName, machine, input); err != nil {
+	if err := mach.UpdateSingle(ctx, appName, machine, input); err != nil {
 		var submitted *mach.SubmittedUpdateError
 		if errors.As(err, &submitted) && flapsutil.IsAuthorizationError(err) {
 			return updateStatusDenied{appName: appName, machineID: machine.ID, submitted: submitted}

@@ -447,6 +447,8 @@ func (m *mockFlapsClient) Launch(ctx context.Context, appName string, builder fl
 
 	if m.launchSilentSuccessFailures > 0 {
 		m.launchSilentSuccessFailures--
+		created.Version = fmt.Sprintf("v%d", m.nextMachineID)
+		created.Cordoned = builder.SkipServiceRegistration
 
 		// Simulate a 408: the machine was committed on the mock side but the
 		// caller sees a transient error. The idempotency lookup should find

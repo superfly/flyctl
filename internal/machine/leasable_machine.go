@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -58,8 +59,10 @@ func WithVersion(version string) WaitOption {
 type LeasableMachine interface {
 	Machine() *fly.Machine
 	HasLease() bool
+	OwnsLease(nonce string) bool
 	AcquireLease(context.Context, time.Duration) error
 	RefreshLease(context.Context, time.Duration) error
+	VerifyLease(context.Context) (int64, error)
 	ReleaseLease(context.Context) error
 	StartBackgroundLeaseRefresh(context.Context, time.Duration, time.Duration)
 	Update(context.Context, fly.LaunchMachineInput) error
@@ -85,7 +88,7 @@ type leasableMachine struct {
 	appName                string
 	machine                *fly.Machine
 	leaseRefreshCancelFunc context.CancelFunc
-	destroyed              bool
+	destroyed              atomic.Bool // Read by the background lease refresher during teardown.
 	showLogs               bool
 	retryDelay             func(time.Duration) time.Duration
 
@@ -161,7 +164,7 @@ func (lm *leasableMachine) Destroy(ctx context.Context, kill bool) error {
 	if err != nil {
 		return err
 	}
-	lm.destroyed = true
+	lm.destroyed.Store(true)
 
 	return nil
 }
@@ -673,8 +676,14 @@ func (lm *leasableMachine) HasLease() bool {
 	return lm.leaseNonce != ""
 }
 
+// OwnsLease compares a live lease without adopting its nonce. Background
+// refresh only reads the nonce between acquisition and release.
+func (lm *leasableMachine) OwnsLease(nonce string) bool {
+	return nonce != "" && lm.leaseNonce == nonce
+}
+
 func (lm *leasableMachine) IsDestroyed() bool {
-	return lm.destroyed
+	return lm.destroyed.Load()
 }
 
 func (lm *leasableMachine) AcquireLease(ctx context.Context, duration time.Duration) error {
@@ -696,6 +705,25 @@ func (lm *leasableMachine) AcquireLease(ctx context.Context, duration time.Durat
 	lm.leaseNonce = lease.Data.Nonce
 
 	return nil
+}
+
+// VerifyLease checks that this wrapper still holds the lease on the same
+// Machine version and returns the observed expiry in Unix seconds.
+func (lm *leasableMachine) VerifyLease(ctx context.Context) (int64, error) {
+	lease, err := lm.flapsClient.FindLease(ctx, lm.appName, lm.machine.ID)
+	if err != nil {
+		return 0, fmt.Errorf("could not verify lease on machine %s: %w", lm.machine.ID, err)
+	}
+
+	// Like Stop and Destroy, this runs before ReleaseLease. Background
+	// refreshes never change the nonce and may be blocked on network I/O.
+	if lm.IsDestroyed() || lm.leaseNonce == "" || lm.machine.Version == "" ||
+		lease == nil || lease.Status != "success" || lease.Data == nil ||
+		lease.Data.Nonce != lm.leaseNonce || lease.Data.Version != lm.machine.Version {
+		return 0, fmt.Errorf("lease or version changed on machine %s", lm.machine.ID)
+	}
+
+	return lease.Data.ExpiresAt, ctx.Err()
 }
 
 func (lm *leasableMachine) RefreshLease(ctx context.Context, duration time.Duration) error {

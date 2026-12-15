@@ -9,6 +9,7 @@ import (
 	"maps"
 	"math"
 	"net"
+	"net/http"
 	"os"
 	"slices"
 	"strconv"
@@ -1221,14 +1222,8 @@ func (md *machineDeployment) updateMachineByReplace(ctx context.Context, e *mach
 	return nil
 }
 
-// updateMachineRetryAttempts / updateMachineRetryDelay control the client-side
-// back-off around leasableMachine.Update. flaps' Update is scoped by the lease
-// nonce, so retrying the same call with the same nonce is safe — flaps will
-// either apply the update (idempotent) or reject it (nonce invalid), in
-// which case the outer deploy-retry loop takes over. Without this a single
-// transient 408 during a rolling or immediate deploy aborts the entire
-// deploy mid-stream even though the operation would have succeeded on a
-// second attempt.
+// A lease prevents another writer from updating the Machine. Each accepted
+// POST under the same lease still creates a new version.
 const (
 	updateMachineRetryAttempts uint          = 3
 	updateMachineRetryDelay    time.Duration = 500 * time.Millisecond
@@ -1238,20 +1233,97 @@ func (md *machineDeployment) updateMachineInPlace(ctx context.Context, e *machin
 	lm := e.leasableMachine
 	e.previousMachine = lm.Machine()
 
-	return retry.Do(
-		func() error { return lm.Update(ctx, *e.launchInput) },
+	// Confirm an ambiguous stopped update without another POST. Limit this
+	// wait to a single immediate target so no queued write waits behind it
+	// under a lease acquired before the timeout.
+	canConfirm := md.strategy == "immediate" && md.deployRetries == 0 && !md.restartOnly &&
+		md.machineSet != nil && len(md.machineSet.GetMachines()) == 1 &&
+		e.launchInput.SkipLaunch && !e.launchInput.RequiresReplacement && md.waitTimeout > 0 &&
+		md.releaseId != "" && e.previousMachine.Version != "" && e.previousMachine.State == fly.MachineStateStopped &&
+		e.launchInput.Config != nil && e.launchInput.Config.Image != "" &&
+		e.launchInput.Config.Metadata[fly.MachineConfigMetadataKeyFlyReleaseId] == md.releaseId &&
+		e.previousMachine.GetMetadataByKey(fly.MachineConfigMetadataKeyFlyReleaseId) != md.releaseId
+	needsConfirmation := func(err error) bool {
+		return canConfirm && errors.Is(err, &flaps.FlapsError{ResponseStatusCode: http.StatusRequestTimeout})
+	}
+	updateCtx := ctx
+	if canConfirm {
+		// Count actual writes. fly-go can otherwise replay a POST after a
+		// 502, 503 or temporary error inside a single retry.Do attempt.
+		updateCtx = fly.WithoutHTTPRetries(ctx)
+	}
+	updateAttempts := 0
+	err := retry.Do(
+		func() error {
+			updateAttempts++
+
+			return lm.Update(updateCtx, *e.launchInput)
+		},
 		retry.Context(ctx),
 		retry.Attempts(updateMachineRetryAttempts),
 		retry.Delay(updateMachineRetryDelay),
 		retry.MaxDelay(5*time.Second),
 		retry.DelayType(retry.BackOffDelay),
-		retry.RetryIf(flapsutil.IsTransientFlapsError),
+		retry.RetryIf(func(err error) bool {
+			return !needsConfirmation(err) && flapsutil.IsTransientFlapsError(err)
+		}),
 		retry.LastErrorOnly(true),
 		retry.OnRetry(func(n uint, err error) {
 			terminal.Debugf("retrying update for machine %s (attempt %d/%d): %v\n",
 				lm.FormattedMachineId(), n+2, updateMachineRetryAttempts, err)
 		}),
 	)
+	if updateAttempts == 1 && needsConfirmation(err) {
+		return md.confirmStoppedUpdate(ctx, e, err)
+	}
+
+	return err
+}
+
+func (md *machineDeployment) confirmStoppedUpdate(ctx context.Context, e *machineUpdateEntry, updateErr error) error {
+	ctx, cancel := context.WithTimeoutCause(ctx, min(md.waitTimeout, 30*time.Second), updateErr)
+	defer cancel()
+
+	old := e.previousMachine
+	for delay := updateMachineRetryDelay; ; delay = min(2*delay, 5*time.Second) {
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-time.After(delay):
+		}
+		current, err := md.flapsClient.Get(ctx, md.app.Name, old.ID)
+		if cause := context.Cause(ctx); cause != nil {
+			return cause
+		}
+		if err != nil || current == nil || current.ID != old.ID || current.HostStatus != fly.HostStatusOk || current.Version == "" {
+			return updateErr
+		}
+		if current.Version == old.Version {
+			if current.State == old.State || current.State == "replacing" {
+				continue
+			}
+
+			return updateErr
+		}
+		if current.State != fly.MachineStateStopped || current.Config == nil ||
+			current.GetMetadataByKey(fly.MachineConfigMetadataKeyFlyReleaseId) != md.releaseId ||
+			current.Config.Image != e.launchInput.Config.Image {
+			return updateErr
+		}
+
+		// FindLease returns the live Machine version. Reject a takeover or
+		// a superseding update between the two reads.
+		lease, err := md.flapsClient.FindLease(ctx, md.app.Name, old.ID)
+		if cause := context.Cause(ctx); cause != nil {
+			return cause
+		}
+		if err != nil || lease == nil || lease.Status != "success" || lease.Data == nil ||
+			lease.Data.Version != current.Version || !e.leasableMachine.OwnsLease(lease.Data.Nonce) {
+			return updateErr
+		}
+
+		return nil
+	}
 }
 
 type spawnOptions struct {
