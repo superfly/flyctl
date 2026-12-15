@@ -110,6 +110,7 @@ type blueGreen struct {
 	launchRetryAttempts uint
 	launchRetryDelay    time.Duration
 	launchLookupDelay   time.Duration
+	recoveredLateLaunch atomic.Bool
 
 	// imageRefRetryAttempts / imageRefRetryDelay control the back-off used when
 	// DetectMultipleImageVersions re-fetches a machine whose ImageRef came back
@@ -640,6 +641,27 @@ func (bg *blueGreen) WaitForGreenMachinesToBeHealthy(ctx context.Context) error 
 func (bg *blueGreen) MarkGreenMachinesAsReadyForTraffic(ctx context.Context) error {
 	ctx, span := tracing.GetTracer().Start(ctx, "mark_green_machines_for_traffic")
 	defer span.End()
+
+	// The extra launch lookups can outlast the original blue leases.
+	// A failed background refresh only warns. Check every blue before
+	// putting any green in service, without acquiring or renewing a lease.
+	if bg.recoveredLateLaunch.Load() {
+		checkCtx, cancel := context.WithTimeout(ctx, min(bg.timeout, time.Minute))
+		defer cancel()
+		checks := pool.New().WithMaxGoroutines(bg.maxConcurrent).WithContext(checkCtx).WithFailFast()
+		for _, blue := range bg.blueMachines {
+			checks.Go(func(ctx context.Context) error {
+				if bg.isAborted() {
+					return ErrAborted
+				}
+
+				return blue.leasableMachine.VerifyLease(ctx)
+			})
+		}
+		if err := checks.Wait(); err != nil {
+			return err
+		}
+	}
 
 	p := pool.New().
 		WithErrors().
@@ -1547,6 +1569,10 @@ attemptsLoop:
 				}
 				fmt.Fprintf(bg.io.ErrOut, "  Failed to look up green Machine for launch %s: %v\n", launchID, err)
 			} else if existing != nil {
+				if extendedLookup && attempt >= max(bg.launchRetryAttempts, 1) {
+					bg.recoveredLateLaunch.Store(true)
+				}
+
 				return existing, nil
 			}
 		}

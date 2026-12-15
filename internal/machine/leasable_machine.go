@@ -60,6 +60,7 @@ type LeasableMachine interface {
 	HasLease() bool
 	AcquireLease(context.Context, time.Duration) error
 	RefreshLease(context.Context, time.Duration) error
+	VerifyLease(context.Context) error
 	ReleaseLease(context.Context) error
 	StartBackgroundLeaseRefresh(context.Context, time.Duration, time.Duration)
 	Update(context.Context, fly.LaunchMachineInput) error
@@ -696,6 +697,25 @@ func (lm *leasableMachine) AcquireLease(ctx context.Context, duration time.Durat
 	lm.leaseNonce = lease.Data.Nonce
 
 	return nil
+}
+
+// VerifyLease checks that this wrapper still holds the lease on the same
+// Machine version. The server filters expired leases. Never adopt a new nonce.
+func (lm *leasableMachine) VerifyLease(ctx context.Context) error {
+	lease, err := lm.flapsClient.FindLease(ctx, lm.appName, lm.machine.ID)
+	if err != nil {
+		return fmt.Errorf("could not verify lease on machine %s: %w", lm.machine.ID, err)
+	}
+	lm.mu.Lock()
+	defer lm.mu.Unlock()
+
+	if lm.destroyed || lm.leaseNonce == "" || lm.machine.Version == "" ||
+		lease == nil || lease.Status != "success" || lease.Data == nil ||
+		lease.Data.Nonce != lm.leaseNonce || lease.Data.Version != lm.machine.Version {
+		return fmt.Errorf("lease or version changed on machine %s", lm.machine.ID)
+	}
+
+	return ctx.Err()
 }
 
 func (lm *leasableMachine) RefreshLease(ctx context.Context, duration time.Duration) error {

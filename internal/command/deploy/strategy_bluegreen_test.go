@@ -1568,3 +1568,86 @@ func TestBlueGreenRollbackAfterTrafficSwitch(t *testing.T) {
 	}
 	assert.Empty(t, client.destroyCalls)
 }
+
+// The extra lookup window can outlast the blue leases. Verify the entire
+// blue set before any green takes traffic, even if its own blue is current.
+func TestLateGreenLaunchRequiresOriginalBlueLeases(t *testing.T) {
+	for _, tc := range []string{"held", "other owner", "new version", "missing", "denied", "early lookup"} {
+		t.Run(tc, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ios, _, _, _ := iostreams.Test()
+				var ready, reads atomic.Int32
+				lists := 0
+				client := &mock.FlapsClient{
+					LaunchFunc: func(context.Context, string, fly.LaunchMachineInput) (*fly.Machine, error) {
+						return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusRequestTimeout, OriginalError: errors.New("timeout")}
+					},
+					ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
+						lists++
+						if lists < 4 && tc != "early lookup" {
+							return nil, nil
+						}
+						cfg := &fly.MachineConfig{Metadata: map[string]string{flyctlBGLaunchIDMetadataKey: "launch"}}
+
+						return []*fly.Machine{{ID: "green", Version: "new", Config: cfg}}, nil
+					},
+					FindLeaseFunc: func(ctx context.Context, app, id string) (*fly.MachineLease, error) {
+						reads.Add(1)
+						data := &fly.MachineLeaseData{Nonce: id + "-nonce", Version: "old"}
+						if app != "app" || (id != "first" && id != "second") {
+							return nil, errors.New("wrong lease target")
+						}
+						if tc == "other owner" && id == "first" {
+							// Canceling a sibling read must not classify the deploy as interrupted.
+							<-ctx.Done()
+
+							return nil, ctx.Err()
+						}
+						if id == "second" {
+							switch tc {
+							case "other owner":
+								data.Nonce = "other"
+							case "new version":
+								data.Version = "changed"
+							case "missing":
+								return nil, nil
+							case "denied":
+								return nil, errors.New("forbidden")
+							}
+						}
+
+						return &fly.MachineLease{Status: "success", Data: data}, nil
+					},
+					UncordonFunc: func(context.Context, string, string, string) error {
+						ready.Add(1)
+
+						return nil
+					},
+				}
+				bg := &blueGreen{app: &flaps.App{Name: "app"}, flaps: client, io: ios, colorize: ios.ColorScheme(), timeout: time.Minute,
+					maxConcurrent: 2, uncordonRetryAttempts: 1, launchRetryAttempts: 3, launchLookupDelay: 500 * time.Millisecond, launchRetryDelay: 500 * time.Millisecond}
+				for _, id := range []string{"first", "second"} {
+					m := &fly.Machine{ID: id, Version: "old", LeaseNonce: id + "-nonce"}
+					bg.blueMachines = append(bg.blueMachines, &machineUpdateEntry{leasableMachine: machine.NewLeasableMachine(client, ios, "app", m, false)})
+				}
+				m, err := bg.launchGreenMachineWithRetry(t.Context(), &fly.LaunchMachineInput{}, "launch")
+				require.NoError(t, err)
+				bg.greenMachines = machineUpdateEntries{{leasableMachine: machine.NewLeasableMachine(client, ios, "app", m, false)}}
+				err = bg.MarkGreenMachinesAsReadyForTraffic(t.Context())
+				if tc == "held" || tc == "early lookup" {
+					require.NoError(t, err)
+					require.EqualValues(t, 1, ready.Load())
+					if tc == "held" {
+						require.EqualValues(t, 2, reads.Load())
+					} else {
+						require.Zero(t, reads.Load())
+					}
+				} else {
+					require.Error(t, err)
+					require.NotErrorIs(t, err, context.Canceled)
+					require.Zero(t, ready.Load())
+				}
+			})
+		})
+	}
+}
