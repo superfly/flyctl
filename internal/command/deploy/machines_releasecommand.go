@@ -89,7 +89,7 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 
 	logOpts := &logs.LogOptions{
 		AppName:    appconfig.NameFromContext(ctx),
-		RegionCode: config.FromContext(ctx).Region,
+		RegionCode: flag.NormalizeRegionList(config.FromContext(ctx).Region),
 		NoTail:     false,
 	}
 	var stream logs.LogStream

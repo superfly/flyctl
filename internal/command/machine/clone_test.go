@@ -19,6 +19,7 @@ func TestCloneCarriesOverMountAutoExtendSettings(t *testing.T) {
 
 	tests := []struct {
 		name   string
+		attach bool
 		source fly.MachineMount
 		want   fly.MachineMount
 	}{
@@ -75,6 +76,12 @@ func TestCloneCarriesOverMountAutoExtendSettings(t *testing.T) {
 				Path:   "/data",
 			},
 		},
+		{
+			name:   "attach existing volume in requested region",
+			attach: true,
+			source: fly.MachineMount{Volume: "vol_source", Path: "/data"},
+			want:   fly.MachineMount{Volume: newVolumeID, Path: "/data"},
+		},
 	}
 
 	for _, tt := range tests {
@@ -95,7 +102,13 @@ func TestCloneCarriesOverMountAutoExtendSettings(t *testing.T) {
 				GetFunc: func(context.Context, string, string) (*fly.Machine, error) {
 					return source, nil
 				},
-				CreateVolumeFunc: func(context.Context, string, fly.CreateVolumeRequest) (*fly.Volume, error) {
+				GetVolumeFunc: func(_ context.Context, _, id string) (*fly.Volume, error) {
+					assert.Equal(t, newVolumeID, id)
+					return &fly.Volume{ID: id, Region: "fra"}, nil
+				},
+				CreateVolumeFunc: func(_ context.Context, _ string, input fly.CreateVolumeRequest) (*fly.Volume, error) {
+					assert.False(t, tt.attach)
+					assert.Equal(t, "fra", input.Region)
 					return &fly.Volume{ID: newVolumeID}, nil
 				},
 				LaunchFunc: func(_ context.Context, _ string, input fly.LaunchMachineInput) (*fly.Machine, error) {
@@ -105,7 +118,11 @@ func TestCloneCarriesOverMountAutoExtendSettings(t *testing.T) {
 			}
 
 			cmd := newClone()
-			require.NoError(t, cmd.Flags().Parse([]string{source.ID, "--region", "fra", "--detach"}))
+			args := []string{source.ID, "--region", " FRA ", "--detach"}
+			if tt.attach {
+				args = append(args, "--attach-volume", newVolumeID)
+			}
+			require.NoError(t, cmd.Flags().Parse(args))
 
 			ios, _, _, _ := iostreams.Test()
 			ctx := iostreams.NewContext(context.Background(), ios)
@@ -116,6 +133,7 @@ func TestCloneCarriesOverMountAutoExtendSettings(t *testing.T) {
 			require.NoError(t, runMachineClone(ctx))
 
 			require.NotNil(t, launched.Config)
+			assert.Equal(t, "fra", launched.Region)
 			assert.Equal(t, []fly.MachineMount{tt.want}, launched.Config.Mounts)
 			assert.Equal(t, source.Config.CacheDrive, launched.Config.CacheDrive)
 			assert.NotSame(t, source.Config.CacheDrive, launched.Config.CacheDrive)

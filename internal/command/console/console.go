@@ -341,7 +341,8 @@ func makeEphemeralConsoleMachine(ctx context.Context, app *flaps.App, appConfig 
 		return nil, nil, fmt.Errorf("failed to generate ephemeral console machine configuration: %w", err)
 	}
 
-	machConfig.Mounts, err = command.DetermineMounts(ctx, app.Name, machConfig.Mounts, config.FromContext(ctx).Region)
+	region := flag.NormalizeRegionList(config.FromContext(ctx).Region)
+	machConfig.Mounts, err = command.DetermineMounts(ctx, app.Name, machConfig.Mounts, region)
 	if err != nil {
 		return nil, nil, fmt.Errorf("unable to process mounts: %w", err)
 	}
@@ -403,7 +404,7 @@ func makeEphemeralConsoleMachine(ctx context.Context, app *flaps.App, appConfig 
 	input := &machine.EphemeralInput{
 		LaunchInput: fly.LaunchMachineInput{
 			Config:            machConfig,
-			Region:            config.FromContext(ctx).Region,
+			Region:            region,
 			MinSecretsVersion: minvers,
 		},
 		What: "to run the console",

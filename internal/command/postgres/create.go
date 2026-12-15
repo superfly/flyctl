@@ -241,7 +241,7 @@ func run(ctx context.Context) (err error) {
 		}
 
 		// If the region isn't specified, set the region of the fork target
-		reg := flag.GetString(ctx, "region")
+		reg := flag.GetRegion(ctx)
 		if reg == "" {
 			reg = vol.Region
 			flag.SetString(ctx, "region", vol.Region)

@@ -659,15 +659,19 @@ func chdir(tb testing.TB, dir string) {
 	})
 }
 
-func TestDeploySizeFlagsThroughManifest(t *testing.T) {
+func TestDeploySizeAndRegionFlagsThroughManifest(t *testing.T) {
 	makeTerminalLoggerQuiet(t)
 	for _, tc := range []struct {
 		name         string
 		flags        []string
 		cpus, memory int
 	}{
-		{"explicit", []string{"--vm-cpus", "4", "--vm-memory", "1024"}, 4, 1024},
+		{"explicit", []string{
+			"--vm-cpus", "4", "--vm-memory", "1024",
+			"--primary-region", " IAD ", "--regions", " IAD, OrD ", "--exclude-regions", " SJc ",
+		}, 4, 1024},
 		{"omitted", nil, 8, 2048},
+		{"empty regions", []string{"--primary-region=", "--regions=", "--exclude-regions="}, 8, 2048},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const appName = "test-basic"
@@ -701,12 +705,19 @@ func TestDeploySizeFlagsThroughManifest(t *testing.T) {
 			require.NoError(t, err)
 			var fields map[string]json.RawMessage
 			require.NoError(t, json.Unmarshal(data, &fields))
-			if len(tc.flags) == 0 {
+			if tc.name == "empty regions" {
+				require.NotContains(t, fields, "primary_region_flag")
+			} else {
+				require.JSONEq(t, `"iad"`, string(fields["primary_region_flag"]))
+			}
+			if tc.name != "explicit" {
 				require.NotContains(t, fields, "override_cpus")
 				require.NotContains(t, fields, "override_memory_mb")
 			} else {
 				require.JSONEq(t, "4", string(fields["override_cpus"]))
 				require.JSONEq(t, "1024", string(fields["override_memory_mb"]))
+				require.JSONEq(t, `{"iad":true,"ord":true}`, string(fields["only_regions"]))
+				require.JSONEq(t, `{"sjc":true}`, string(fields["exclude_regions"]))
 			}
 			manifest, err := manifestFromFile(path)
 			require.NoError(t, err)

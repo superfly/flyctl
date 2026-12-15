@@ -459,7 +459,7 @@ func runMachineRun(ctx context.Context) (err error) {
 
 	input := fly.LaunchMachineInput{
 		Name:              flag.GetString(ctx, "name"),
-		Region:            flag.GetString(ctx, "region"),
+		Region:            flag.GetRegion(ctx),
 		MinSecretsVersion: minvers,
 	}
 

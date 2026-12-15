@@ -360,9 +360,10 @@ func TestRunMachinesScaleCountPerRegion(t *testing.T) {
 			want:   []string{"+4 machines for group 'app' on region 'ord'"},
 		},
 		{
-			name: "space padded regions",
-			args: []string{"2", "-r", " ord, sjc "},
-			want: []string{"+2 machines for group 'app' on region 'ord'", "+2 machines for group 'app' on region 'sjc'"},
+			name:   "mixed case padded regions match existing machines",
+			args:   []string{"2", "-r", " ORD, SjC "},
+			counts: map[string]map[string]int{"app": {"ord": 1, "sjc": 3}},
+			want:   []string{"+1 machines for group 'app' on region 'ord'", "-1 machines for group 'app' on region 'sjc'"},
 		},
 		{name: "empty region entry", args: []string{"2", "-r", "ord,"}, wantError: "region must not be empty"},
 		{name: "empty region flag", args: []string{"2", "-r", ""}, wantError: "region must not be empty"},
