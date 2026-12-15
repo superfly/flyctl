@@ -127,8 +127,9 @@ func newVersionsDiff() *cobra.Command {
 		short = "Compare two config versions of a Fly Machine"
 		long  = `Show the config fields that differ between two versions of a Fly Machine:
 added (+), removed (-) and changed (~), each by its JSON path, such as
-` + "`guest.memory_mb`" + ` or ` + "`services[0].internal_port`" + `. Without a second
-version, compare with the current one. Find version IDs with
+` + "`guest.memory_mb`" + ` or ` + "`services[0].internal_port`" + `. A key with a dot,
+bracket or quote in it is quoted, as in ` + "`metadata[\"com.example.team\"]`" + `.
+Without a second version, compare with the current one. Find version IDs with
 ` + "`fly machine versions list`" + `.
 
 With ` + "`--json`" + `, print the changes as a JSON object whose ` + "`changes`" + ` array
@@ -502,7 +503,12 @@ func flattenJSON(v any) (map[string]json.RawMessage, error) {
 	return out, walk("", tree)
 }
 
+// joinPath appends key to parent as .key, or as ["key"] when the key is
+// empty or holds a character that would make the path ambiguous.
 func joinPath(parent, key string) string {
+	if key == "" || strings.ContainsAny(key, `.[]"`) {
+		return parent + "[" + strconv.Quote(key) + "]"
+	}
 	if parent == "" {
 		return key
 	}

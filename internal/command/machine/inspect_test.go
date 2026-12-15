@@ -358,6 +358,15 @@ func TestDiffConfigs(t *testing.T) {
 		"services[1].internal_port  22",
 	}, got)
 
+	changes, err = diffConfigs(
+		&fly.MachineConfig{Metadata: map[string]string{"com.example.team": "a"}},
+		&fly.MachineConfig{Metadata: map[string]string{"com.example.team": "b", "plain": "c"}},
+	)
+	require.NoError(t, err)
+	require.Len(t, changes, 2)
+	assert.Equal(t, "metadata.plain", changes[0].Path)
+	assert.Equal(t, `metadata["com.example.team"]`, changes[1].Path, "keys with dots are quoted")
+
 	changes, err = diffConfigs(nil, &fly.MachineConfig{Image: "x"})
 	require.NoError(t, err)
 	require.Len(t, changes, 1)
