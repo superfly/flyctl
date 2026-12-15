@@ -110,6 +110,7 @@ type blueGreen struct {
 	launchRetryAttempts uint
 	launchRetryDelay    time.Duration
 	launchLookupDelay   time.Duration
+	launchTimedOut      atomic.Bool
 	extendedLaunchWait  atomic.Bool
 
 	// imageRefRetryAttempts / imageRefRetryDelay control the back-off used when
@@ -726,7 +727,7 @@ func (bg *blueGreen) MarkGreenMachinesAsReadyForTraffic(ctx context.Context) err
 				return err
 			}
 
-			if bg.extendedLaunchWait.Load() {
+			if bg.launchTimedOut.Load() {
 				// Rollback can still run if another uncordon fails.
 				gm.Machine().Cordoned = false
 			}
@@ -1328,7 +1329,7 @@ func (bg *blueGreen) Rollback(ctx context.Context, err error) error {
 				cleanupErrors = append(cleanupErrors, fmt.Errorf("skipped green machine %s: %w", mach.Machine().ID, err))
 				continue
 			}
-			if bg.extendedLaunchWait.Load() {
+			if bg.launchTimedOut.Load() {
 				if err := bg.verifyGreen(ctx, green); err != nil {
 					cleanupErrors = append(cleanupErrors, err)
 					continue
@@ -1570,7 +1571,7 @@ func (bg *blueGreen) TagBlueMachinesAsSafeForDeletion(ctx context.Context) error
 func (bg *blueGreen) launchGreenMachineWithRetry(ctx context.Context, launchInput *fly.LaunchMachineInput, launchID string) (*fly.Machine, error) {
 	var launchErr error
 	lookupOnly := false
-	extendedLookup := false
+	requestTimedOut := false
 	attempts := max(bg.launchRetryAttempts, 1)
 	delay, maxDelay := bg.launchRetryDelay, 5*time.Second
 attemptsLoop:
@@ -1585,8 +1586,12 @@ attemptsLoop:
 			// The request can time out while flyd is still publishing the
 			// Machine. Extend only the read-only phase, never the POST budget.
 			var response *flaps.FlapsError
-			if lookupOnly && bg.timeout > 0 && errors.As(launchErr, &response) && response.ResponseStatusCode == http.StatusRequestTimeout {
-				extendedLookup = true
+			requestTimedOut = lookupOnly && errors.As(launchErr, &response) && response.ResponseStatusCode == http.StatusRequestTimeout
+			if requestTimedOut {
+				// Rollback must check siblings even if the first lookup fails.
+				bg.launchTimedOut.Store(true)
+			}
+			if requestTimedOut && bg.timeout > 0 {
 				var cancel context.CancelFunc
 				ctx, cancel = context.WithTimeoutCause(ctx, min(bg.timeout, time.Minute), launchErr)
 				defer cancel()
@@ -1610,14 +1615,14 @@ attemptsLoop:
 				break
 			}
 			if err != nil {
-				if extendedLookup && !flapsutil.IsTransientFlapsError(err) {
+				if requestTimedOut && bg.timeout > 0 && !flapsutil.IsTransientFlapsError(err) {
 					launchErr = err
 					break
 				}
 				fmt.Fprintf(bg.io.ErrOut, "  Failed to look up green Machine for launch %s: %v\n", launchID, err)
 			} else if existing != nil {
 				// A clone can copy the launch tag but normally takes traffic.
-				if extendedLookup {
+				if requestTimedOut {
 					if !existing.Cordoned || !existing.IsActive() || existing.ID == "" || existing.Version == "" {
 						return nil, fmt.Errorf("could not confirm green Machine for launch %s: expected a cordoned Machine", launchID)
 					}
@@ -1632,8 +1637,8 @@ attemptsLoop:
 			}
 		}
 		if attempt+1 < attempts {
-			// Also protect earlier greens on rollback if the extra reads fail.
-			if extendedLookup && attempt+1 == max(bg.launchRetryAttempts, 1) {
+			// Only the extra wait requires another lease check before cutover.
+			if requestTimedOut && attempt+1 == max(bg.launchRetryAttempts, 1) {
 				bg.extendedLaunchWait.Store(true)
 			}
 			select {
