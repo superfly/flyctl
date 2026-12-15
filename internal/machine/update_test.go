@@ -131,6 +131,7 @@ func TestUpdateThrottledConfirmation(t *testing.T) {
 						case "wrong Machine":
 							id = "other"
 						}
+
 						return &fly.Machine{ID: id, Version: tc.version, State: tc.state, HostStatus: status}, nil
 					},
 				}
