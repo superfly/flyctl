@@ -153,6 +153,27 @@ func TestTransportTraceRetry(t *testing.T) {
 	}
 }
 
+// Ensure an idle HTTP/2 pool miss doesn't hide a TLS EOF on the only dial.
+func TestTransportTraceStaleHTTP2(t *testing.T) {
+	attrs := traceFailedRequest(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		hooks := httptrace.ContextClientTrace(req.Context())
+		// A stale HTTP/2 entry returns ErrNoCachedConn before any dial or GotConn.
+		hooks.GetConn("example.test:443")
+		hooks.GetConn("example.test:443")
+		hooks.ConnectStart("tcp", "127.0.0.1:443")
+		hooks.ConnectDone("tcp", "127.0.0.1:443", nil)
+		hooks.TLSHandshakeStart()
+		hooks.TLSHandshakeDone(tls.ConnectionState{}, io.EOF)
+
+		return nil, io.EOF
+	}), io.EOF)
+	count, _ := attrs.Value("http.client.get_conn_count")
+	ok, present := attrs.Value("http.client.tls_ok")
+	if count.AsInt64() != 2 || !present || ok.AsBool() || !attrs.HasValue("http.client.connect_ms") {
+		t.Fatalf("missing reconnect fields: %v", attrs)
+	}
+}
+
 // Ensure an unused dial cannot report a TLS error on a pooled connection or its retry.
 func TestTransportTraceBackgroundDial(t *testing.T) {
 	for _, retry := range []bool{false, true} {

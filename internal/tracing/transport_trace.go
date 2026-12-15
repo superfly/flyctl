@@ -24,6 +24,8 @@ type transportAttempt struct {
 	tlsOK     bool
 	peerCerts []*x509.Certificate
 
+	dialStarted bool
+
 	connect, tls, conn, request, firstByte []attribute.KeyValue
 }
 
@@ -70,12 +72,18 @@ func transportTrace(req *http.Request, span trace.Span) (*httptrace.ClientTrace,
 		GetConn: func(string) {
 			mu.Lock()
 			defer mu.Unlock()
-			if count > 0 && attempt.conn == nil {
-				// Overlapping acquisitions have no callback IDs.
+			// A stale HTTP/2 pool entry can trigger another GetConn
+			// without a dial. Only discard fields for observed overlap.
+			if attempt.conn == nil && attempt.dialStarted {
 				ambiguousDial = true
 			}
 			count++
 			attempt = transportAttempt{start: time.Now()}
+		},
+		DNSStart: func(httptrace.DNSStartInfo) {
+			mu.Lock()
+			defer mu.Unlock()
+			attempt.dialStarted = true
 		},
 		ConnectStart: func(network, addr string) {
 			mu.Lock()
@@ -83,6 +91,7 @@ func transportTrace(req *http.Request, span trace.Span) (*httptrace.ClientTrace,
 			if attempt.conn != nil || attempt.connected {
 				return
 			}
+			attempt.dialStarted = true
 			// Pair racing dials locally without exporting addresses.
 			if attempt.dials == nil {
 				attempt.dials = make(map[string]time.Time)
@@ -112,6 +121,10 @@ func transportTrace(req *http.Request, span trace.Span) (*httptrace.ClientTrace,
 			mu.Lock()
 			defer mu.Unlock()
 			if attempt.conn == nil {
+				if !attempt.handshake.IsZero() {
+					ambiguousDial = true
+				}
+				attempt.dialStarted = true
 				attempt.handshake = time.Now()
 				attempt.tls, attempt.tlsOK, attempt.peerCerts = nil, false, nil
 			}
@@ -151,8 +164,7 @@ func transportTrace(req *http.Request, span trace.Span) (*httptrace.ClientTrace,
 				// leaves DNS. HTTP/2's WasIdle describes active streams, not
 				// how the connection was acquired. Neither rules out a dial
 				// whose callbacks can arrive during a subsequent retry.
-				sawDial := len(attempt.dials) > 0 || !attempt.handshake.IsZero() || attempt.connect != nil
-				if !info.WasIdle || state.NegotiatedProtocol == "h2" || sawDial {
+				if !info.WasIdle || state.NegotiatedProtocol == "h2" || attempt.dialStarted {
 					ambiguousDial = true
 				}
 				attempt.connect, attempt.tls = nil, nil
