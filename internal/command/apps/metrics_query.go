@@ -39,7 +39,7 @@ the dashboard's Metrics page. --range takes a Go duration up to 360h, the 15
 days Prometheus keeps.
 
 The query sees every series in the organization: add a label matcher such as
-{app="my-app"} to narrow it. See https://fly.io/docs/monitoring/metrics/ for
+{app="my-app"} to narrow it. See https://docs.fly.io/monitoring/metrics/ for
 the built-in metrics and their labels.
 
 --json prints Prometheus' response unchanged. Without it, an instant query
