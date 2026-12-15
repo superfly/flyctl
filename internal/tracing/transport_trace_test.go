@@ -154,7 +154,7 @@ func TestTransportTraceDialTimeout(t *testing.T) {
 				t.Errorf("unexpected budget %v", budget)
 			}
 			for _, kv := range attrs {
-				if strings.Contains(kv.Value.Emit(), strings.TrimSuffix(tc.target, ":443")) {
+				if strings.Contains(kv.Value.String(), strings.TrimSuffix(tc.target, ":443")) {
 					t.Errorf("address leaked in %v", kv)
 				}
 			}
