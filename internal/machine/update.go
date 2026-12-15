@@ -208,6 +208,10 @@ func waitForUpdate(ctx context.Context, appName string, previous, target *fly.Ma
 
 const firstUpdateReadTimeout = 30 * time.Second
 
+func liveUpdateMachine(current, target *fly.Machine) bool {
+	return current.ID == target.ID && current.HostStatus == fly.HostStatusOk && current.IsActive() && current.State != fly.MachineStateArchived
+}
+
 func isMachineLookupMiss(err error) bool {
 	var apiErr *flaps.FlapsError
 	return errors.As(err, &apiErr) && apiErr.ResponseStatusCode == http.StatusNotFound && apiErr.Error() == "machine not found"
@@ -260,16 +264,17 @@ func verifyUpdateApplied(ctx context.Context, client flapsutil.FlapsClient, appN
 
 			return nil, isMachineLookupMiss(err), fmt.Errorf("failed to get machine %s after update: %w", target.ID, err)
 		}
-		// A lookup miss needs a live host. A throttled confirmation GET
-		// follows a successful wait, so host status alone can't invalidate it.
-		sameActiveMachine := current.ID == target.ID && current.IsActive() && current.State != fly.MachineStateArchived
-		hostOK := current.HostStatus == fly.HostStatusOk
-		if recheckErr != nil && (!sameActiveMachine || (isMachineLookupMiss(recheckErr) && !hostOK)) {
+		// A throttled GET follows a successful wait. Only a lookup miss
+		// requires the Machine to still be active on a reachable host.
+		if recheckErr != nil && current.ID != target.ID {
+			return nil, false, recheckErr
+		}
+		if isMachineLookupMiss(recheckErr) && !liveUpdateMachine(current, target) {
 			return nil, false, recheckErr
 		}
 		// A missed wait is recoverable only if its diagnostic read still
 		// shows this Machine on the accepted or previous version.
-		retry := isMachineLookupMiss(waitErr) && sameActiveMachine && hostOK
+		retry := isMachineLookupMiss(waitErr) && liveUpdateMachine(current, target)
 		currentVersion := updateVersion(current)
 		switch currentVersion {
 		case version:

@@ -91,7 +91,11 @@ func TestUpdateThrottledConfirmation(t *testing.T) {
 		{"unreachable host", "v2", "stopped", "", nil},
 		{"failed", "v2", "failed", "entered", nil},
 		{"superseded", "v3", "started", "superseded", nil},
-		{"deleted", "v2", "destroyed", "rate limit exceeded", nil},
+		{"destroying", "v2", "destroying", "", nil},
+		{"destroyed", "v2", "destroyed", "", nil},
+		{"archived", "v2", "archived", "", nil},
+		{"wrong Machine", "v2", "destroyed", "rate limit exceeded", nil},
+		{"superseded before deletion", "v3", "destroyed", "superseded", nil},
 		{"still throttled", "", "", "rate limit exceeded", throttled},
 		{"missing", "", "", "machine not found", &flaps.FlapsError{ResponseStatusCode: http.StatusNotFound, OriginalError: errors.New("machine not found")}},
 	} {
@@ -121,8 +125,11 @@ func TestUpdateThrottledConfirmation(t *testing.T) {
 						}
 
 						status := fly.HostStatusOk
-						if tc.name == "unreachable host" {
+						switch tc.name {
+						case "unreachable host":
 							status = fly.HostStatusUnreachable
+						case "wrong Machine":
+							id = "other"
 						}
 						return &fly.Machine{ID: id, Version: tc.version, State: tc.state, HostStatus: status}, nil
 					},
