@@ -27,7 +27,7 @@ func CreateAppSecret(ctx context.Context, client FlapsClient, appName, name, val
 	ctx = fly.WithoutHTTPRetries(ctx)
 
 	var out fly.SetAppSecretResp
-	err := sendAPIRequest(ctx, client, http.MethodPost, path, fly.SetAppSecretRequest{Value: value}, &out)
+	err := sendRequestWithBody(ctx, client, http.MethodPost, path, fly.SetAppSecretRequest{Value: value}, &out)
 	if errors.Is(err, errResponseNotDecoded) {
 		// The API created the secret; only its answer is unreadable.
 		return &fly.SetAppSecretResp{}, nil

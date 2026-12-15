@@ -34,7 +34,10 @@ would change, it exits with an error. ` + "`--yes`" + ` applies the update witho
 diff, the prompt or that check, and is required without a terminal. After
 the update, fly waits for the machine to settle and, if it started, for its
 health checks to pass (skip this with ` + "`--skip-health-checks`" + `).
-` + "`--skip-start`" + ` applies the update without starting the machine.`
+` + "`--skip-start`" + ` applies the update without starting the machine.
+
+To read, set or remove metadata keys without a full update, use
+` + "`fly machine metadata`" + `.`
 
 		usage = "update [machine_id]"
 	)
@@ -204,7 +207,7 @@ func runUpdate(ctx context.Context) (err error) {
 		Timeout:           flag.GetInt(ctx, "wait-timeout"),
 		MinSecretsVersion: minvers,
 	}
-	if err := mach.Update(ctx, appName, machine, input); err != nil {
+	if err := mach.UpdateSingle(ctx, appName, machine, input); err != nil {
 		var submitted *mach.SubmittedUpdateError
 		if errors.As(err, &submitted) && flapsutil.IsAuthorizationError(err) {
 			return updateStatusDenied{appName: appName, machineID: machine.ID, submitted: submitted}

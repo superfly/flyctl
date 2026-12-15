@@ -40,6 +40,7 @@ source code.`
 		NewOpen(),
 		NewReleases(),
 		newErrors(),
+		newMetrics(),
 	)
 
 	return apps

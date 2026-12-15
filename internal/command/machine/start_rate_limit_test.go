@@ -206,3 +206,89 @@ func runRateLimitFixture(t *testing.T, ctx context.Context, wait bool, initialSt
 
 	return runMachineStart(flapsutil.NewContextWithClient(appconfig.WithName(ctx, "test-app"), client))
 }
+
+func TestStartLookupRateLimit(t *testing.T) {
+	const path = "/v1/apps/test-app/machines/test-machine"
+	for _, tc := range []struct {
+		name    string
+		status  int
+		message string
+		want    []string
+	}{
+		{"recovers", 429, startRateLimit, []string{"get", "get", "lease", "start", "wait", "release"}},
+		{"persistent", 429, startRateLimit, []string{"get", "get"}},
+		{"cancelled", 429, startRateLimit, []string{"get"}},
+		{"wrong machine", 429, startRateLimit, []string{"get", "get"}},
+		{"unreachable", 429, startRateLimit, []string{"get", "get"}},
+		{"permission", 403, startRateLimit, []string{"get"}},
+		{"unrelated", 429, "other rate limit", []string{"get"}},
+		{"batch", 429, startRateLimit, []string{"get"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				begin := time.Now()
+				var calls []string
+				client, err := flaps.NewWithOptions(ctx, flaps.NewClientOpts{Transport: startTransport(func(r *http.Request) (*http.Response, error) {
+					status, body := 200, "{}"
+					switch r.Method + " " + r.URL.Path {
+					case "GET " + path:
+						calls = append(calls, "get")
+						if len(calls) == 1 || tc.name == "persistent" {
+							status, body = tc.status, fmt.Sprintf(`{"error":%q}`, tc.message)
+							if tc.name == "cancelled" {
+								time.AfterFunc(time.Millisecond, cancel)
+							}
+						} else {
+							id, host := "test-machine", "ok"
+							if tc.name == "wrong machine" {
+								id = "other"
+							}
+							if tc.name == "unreachable" {
+								host = "unreachable"
+							}
+							body = fmt.Sprintf(`{"id":%q,"version":"v1","host_status":%q,"state":"stopped"}`, id, host)
+						}
+					case "POST " + path + "/lease":
+						calls = append(calls, "lease")
+						body = `{"status":"success","data":{"nonce":"held","version":"v1"}}`
+					case "POST " + path + "/start":
+						calls = append(calls, "start")
+						require.Equal(t, []string{"held"}, r.Header[flaps.NonceHeader])
+					case "GET " + path + "/wait":
+						calls = append(calls, "wait")
+					case "DELETE " + path + "/lease":
+						calls = append(calls, "release")
+					default:
+						return nil, fmt.Errorf("unexpected route %s", r.URL.Path)
+					}
+
+					return &http.Response{StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+				})})
+				require.NoError(t, err)
+				cmd := newStart()
+				args := []string{"test-machine", "--wait"}
+				if tc.name == "batch" {
+					args = append(args, "second")
+				}
+				require.NoError(t, cmd.ParseFlags(args))
+				ios, _, _, _ := iostreams.Test()
+				ctx = iostreams.NewContext(flag.NewContext(ctx, cmd.Flags()), ios)
+				err = runMachineStart(flapsutil.NewContextWithClient(appconfig.WithName(ctx, "test-app"), client))
+				require.Equal(t, tc.want, calls)
+				if tc.name == "recovers" {
+					require.NoError(t, err)
+				} else {
+					require.Error(t, err)
+				}
+				if len(calls) > 1 {
+					require.Equal(t, 2*time.Second, time.Since(begin))
+				}
+				if tc.name == "cancelled" {
+					require.ErrorIs(t, err, context.Canceled)
+				}
+			})
+		})
+	}
+}

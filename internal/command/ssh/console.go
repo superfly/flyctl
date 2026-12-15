@@ -215,7 +215,7 @@ func runConsole(ctx context.Context) error {
 	}
 
 	setupCtx, finishSetup := tracing.StartWorkflowPhase(ctx, "prepare_connection")
-	app, err := flapsutil.ClientFromContext(setupCtx).GetApp(setupCtx, appName)
+	app, err := flapsutil.ClientFromContext(setupCtx).GetApp(tracing.WithHTTPAttemptCounter(setupCtx), appName)
 	if err != nil {
 		code := tracing.WorkflowErrorSSHAppLookup
 		if errors.Is(err, flaps.ErrFlapsNotFound) {
