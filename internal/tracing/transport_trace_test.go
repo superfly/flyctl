@@ -5,10 +5,12 @@ import (
 	"crypto/tls"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -116,6 +118,90 @@ func TestTransportTraceReuse(t *testing.T) {
 	if received != 2 || !reused.AsBool() || !attrs.HasValue("http.client.first_response_byte_ms") ||
 		attrValue(attrs.ToSlice(), "http.client.address_class") != "loopback" || !attrs.HasValue("http.client.ip_family") || !attrs.HasValue("http.client.alpn") || attrs.HasValue("http.client.tls_ms") {
 		t.Fatalf("received = %d, attributes = %v", received, attrs)
+	}
+}
+
+// Ensure a request canceled during a detached dial records the target before the HTTP span ends.
+func TestTransportTracePendingDial(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	defer provider.Shutdown(t.Context())
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	release := make(chan struct{})
+	defer close(release)
+	base := &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		hooks := httptrace.ContextClientTrace(ctx)
+		hooks.ConnectStart(network, addr)
+		cancel()
+		<-release
+		hooks.ConnectDone(network, addr, context.Canceled)
+
+		return nil, context.Canceled
+	}}
+	transport := otelhttp.NewTransport(NewTransport(base), otelhttp.WithTracerProvider(provider))
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://198.18.0.1/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := transport.RoundTrip(req)
+	if resp != nil {
+		resp.Body.Close()
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation, got %v", err)
+	}
+	attrs := recorder.Ended()[0].Attributes()
+	set := attribute.NewSet(attrs...)
+	if attrValue(attrs, "http.client.address_class") != "benchmark" || attrValue(attrs, "http.client.ip_family") != "ipv4" || set.HasValue("http.client.connect_ok") {
+		t.Fatalf("unexpected pending dial: %v", attrs)
+	}
+}
+
+// Ensure a failed redial after a stale pooled connection replaces the previous peer and reuse state.
+func TestTransportTraceRedial(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/retry" {
+			panic(http.ErrAbortHandler)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer server.Close()
+	var dials atomic.Int32
+	refused := errors.New("redial refused")
+	base := &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if dials.Add(1) == 1 {
+			return (&net.Dialer{}).DialContext(ctx, network, addr)
+		}
+		hooks := httptrace.ContextClientTrace(ctx)
+		hooks.ConnectStart(network, "198.18.0.1:80")
+		hooks.ConnectDone(network, "198.18.0.1:80", refused)
+
+		return nil, refused
+	}}
+	defer base.CloseIdleConnections()
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	defer provider.Shutdown(t.Context())
+	client := http.Client{Transport: otelhttp.NewTransport(NewTransport(base), otelhttp.WithTracerProvider(provider))}
+	resp, err := client.Get(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	resp, err = client.Get(server.URL + "/retry")
+	if resp != nil {
+		resp.Body.Close()
+	}
+	if !errors.Is(err, refused) {
+		t.Fatalf("expected failed redial, got %v", err)
+	}
+	attrs := recorder.Ended()[1].Attributes()
+	set := attribute.NewSet(attrs...)
+	success, ok := set.Value("http.client.connect_ok")
+	reused, _ := set.Value("http.client.connection_reused")
+	if !ok || success.AsBool() || reused.AsBool() || !set.HasValue("http.client.connect_ms") || attrValue(attrs, "http.client.address_class") != "benchmark" {
+		t.Fatalf("unexpected redial: %v", attrs)
 	}
 }
 

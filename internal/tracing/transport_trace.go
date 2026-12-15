@@ -37,6 +37,11 @@ func transportTrace(req *http.Request, span trace.Span) *httptrace.ClientTrace {
 		span.SetAttributes(attribute.String("http.client.ip_family", family),
 			attribute.String("http.client.address_class", addressClass(ip)))
 	}
+	recordDial := func(addr string) {
+		if peer, err := netip.ParseAddrPort(addr); err == nil {
+			recordPeer(peer.Addr())
+		}
+	}
 	elapsed := func(key string, since time.Time) attribute.KeyValue {
 		return attribute.Float64(key, time.Since(since).Seconds()*1000)
 	}
@@ -49,6 +54,18 @@ func transportTrace(req *http.Request, span trace.Span) *httptrace.ClientTrace {
 	var connected bool
 
 	return &httptrace.ClientTrace{
+		GetConn: func(string) {
+			mu.Lock()
+			defer mu.Unlock()
+			// net/http can retry on the same trace after a stale pooled
+			// connection. Ignore outstanding dials from the previous try.
+			clear(dials)
+			if connected {
+				connected = false
+				span.SetAttributes(attribute.Bool("http.client.connection_reused", false),
+					attribute.Float64("http.client.connection_idle_ms", 0))
+			}
+		},
 		DNSStart: func(httptrace.DNSStartInfo) {
 			mu.Lock()
 			defer mu.Unlock()
@@ -64,7 +81,11 @@ func transportTrace(req *http.Request, span trace.Span) *httptrace.ClientTrace {
 		ConnectStart: func(network, addr string) {
 			mu.Lock()
 			defer mu.Unlock()
-			dials[network+" "+addr] = time.Now()
+			if !connected {
+				dials[network+" "+addr] = time.Now()
+				// A request deadline can end the span before ConnectDone.
+				recordDial(addr)
+			}
 		},
 		ConnectDone: func(network, addr string, err error) {
 			mu.Lock()
@@ -76,10 +97,8 @@ func transportTrace(req *http.Request, span trace.Span) *httptrace.ClientTrace {
 			if ok && !connected {
 				connected = err == nil
 				span.SetAttributes(elapsed("http.client.connect_ms", since), attribute.Bool("http.client.connect_ok", connected))
-				// Failed dials and TLS handshakes never reach GotConn.
-				// Record only the address class, even for proxy connections.
-				if peer, err := netip.ParseAddrPort(addr); err == nil {
-					recordPeer(peer.Addr())
+				if connected || len(dials) == 0 {
+					recordDial(addr)
 				}
 			}
 		},
@@ -99,14 +118,14 @@ func transportTrace(req *http.Request, span trace.Span) *httptrace.ClientTrace {
 			}
 		},
 		GotConn: func(info httptrace.GotConnInfo) {
+			mu.Lock()
+			defer mu.Unlock()
+			// The chosen connection (possibly pooled) wins over a late dial.
+			connected = true
 			span.SetAttributes(attribute.Bool("http.client.connection_reused", info.Reused),
 				attribute.Float64("http.client.connection_idle_ms", info.IdleTime.Seconds()*1000))
 			if addr, ok := info.Conn.RemoteAddr().(*net.TCPAddr); ok {
-				// The chosen connection (possibly pooled) wins over a late dial.
-				mu.Lock()
-				connected = true
 				recordPeer(addr.AddrPort().Addr())
-				mu.Unlock()
 			}
 			if conn, ok := info.Conn.(*tls.Conn); ok && info.Reused {
 				span.SetAttributes(alpn(conn.ConnectionState()))
