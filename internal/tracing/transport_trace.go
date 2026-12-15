@@ -20,6 +20,7 @@ type transportAttempt struct {
 	dials     map[string]transportDial
 	connected bool
 	handshake time.Time
+	tlsOK     bool
 
 	connect, tls, conn, request, firstByte []attribute.KeyValue
 }
@@ -72,6 +73,10 @@ func transportTrace(req *http.Request, span trace.Span) (*httptrace.ClientTrace,
 		GetConn: func(string) {
 			mu.Lock()
 			defer mu.Unlock()
+			if count > 0 && attempt.conn == nil {
+				// Overlapping acquisitions have no callback IDs.
+				ambiguousDial = true
+			}
 			count++
 			attempt = transportAttempt{start: time.Now()}
 		},
@@ -112,33 +117,41 @@ func transportTrace(req *http.Request, span trace.Span) (*httptrace.ClientTrace,
 				attempt.handshake = time.Now()
 			}
 		},
-		TLSHandshakeDone: func(state tls.ConnectionState, err error) {
+		TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
 			mu.Lock()
 			defer mu.Unlock()
 			if attempt.conn != nil || attempt.handshake.IsZero() {
 				return
 			}
+			attempt.tlsOK = err == nil
 			attempt.tls = []attribute.KeyValue{
 				elapsedMS("http.client.tls_ms", attempt.handshake),
-				attribute.Bool("http.client.tls_ok", err == nil),
+				attribute.Bool("http.client.tls_ok", attempt.tlsOK),
 			}
 			attempt.handshake = time.Time{}
-			if err == nil {
-				attempt.tls = append(attempt.tls, alpn(state))
-			}
 		},
 		GotConn: func(info httptrace.GotConnInfo) {
 			mu.Lock()
 			defer mu.Unlock()
-			// A pooled connection can win while our own dial continues in
-			// the background. Drop its earlier observations and ignore late ones.
+			conn, isTLS := info.Conn.(*tls.Conn)
+			var state tls.ConnectionState
+			if isTLS {
+				state = conn.ConnectionState()
+			}
 			if info.Reused {
-				// Hooks carry no dial ID. If this dial is still running we
-				// cannot attribute its callbacks during a subsequent retry.
-				if len(attempt.dials) > 0 || !attempt.handshake.IsZero() || attempt.connected {
+				// An HTTP/1 handoff can win before the competing dial even
+				// leaves DNS. HTTP/2's WasIdle describes active streams, not
+				// how the connection was acquired. Neither rules out a dial
+				// whose callbacks can arrive during a subsequent retry.
+				sawDial := len(attempt.dials) > 0 || !attempt.handshake.IsZero() || attempt.connect != nil
+				if !info.WasIdle || state.NegotiatedProtocol == "h2" || sawDial {
 					ambiguousDial = true
 				}
 				attempt.connect, attempt.tls = nil, nil
+			} else if isTLS && !attempt.tlsOK {
+				// A waiter can be the first user of another request's
+				// HTTP/2 connection, even though Reused is false.
+				ambiguousDial = true
 			}
 			attempt.dials = nil
 			attempt.conn = []attribute.KeyValue{
@@ -148,8 +161,8 @@ func transportTrace(req *http.Request, span trace.Span) (*httptrace.ClientTrace,
 			if addr, ok := info.Conn.RemoteAddr().(*net.TCPAddr); ok {
 				attempt.conn = appendPeer(attempt.conn, addr.AddrPort().Addr())
 			}
-			if conn, ok := info.Conn.(*tls.Conn); ok && (info.Reused || ambiguousDial || attempt.tls == nil) {
-				attempt.conn = append(attempt.conn, alpn(conn.ConnectionState()))
+			if isTLS {
+				attempt.conn = append(attempt.conn, alpn(state))
 			}
 		},
 		WroteRequest: func(info httptrace.WroteRequestInfo) {

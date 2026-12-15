@@ -92,9 +92,11 @@ func TestTransportTraceEOF(t *testing.T) {
 
 // Ensure a reused connection reports its protocol and address family and preserves caller hooks.
 func TestTransportTraceReuse(t *testing.T) {
-	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
+	server.EnableHTTP2 = true
+	server.StartTLS()
 	defer server.Close()
 	recorder := tracetest.NewSpanRecorder()
 	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
@@ -115,8 +117,10 @@ func TestTransportTraceReuse(t *testing.T) {
 	}
 	attrs := attribute.NewSet(recorder.Ended()[1].Attributes()...)
 	reused, _ := attrs.Value("http.client.connection_reused")
+	protocol, _ := attrs.Value("http.client.alpn")
 	if received != 2 || !reused.AsBool() || !attrs.HasValue("http.client.first_response_byte_ms") ||
-		attrValue(attrs.ToSlice(), "http.client.address_class") != "loopback" || !attrs.HasValue("http.client.ip_family") || !attrs.HasValue("http.client.alpn") || attrs.HasValue("http.client.tls_ms") {
+		attrValue(attrs.ToSlice(), "http.client.address_class") != "loopback" || !attrs.HasValue("http.client.ip_family") ||
+		protocol.AsString() != "h2" || attrs.HasValue("http.client.tls_ms") {
 		t.Fatalf("received = %d, attributes = %v", received, attrs)
 	}
 }
@@ -130,7 +134,7 @@ func TestTransportTraceRetry(t *testing.T) {
 		defer peer.Close()
 
 		hooks.GetConn("example.test:443")
-		hooks.GotConn(httptrace.GotConnInfo{Conn: conn, Reused: true})
+		hooks.GotConn(httptrace.GotConnInfo{Conn: conn, Reused: true, WasIdle: true})
 		hooks.WroteRequest(httptrace.WroteRequestInfo{})
 		// The peer closes the idle connection and net/http retries the GET.
 		hooks.GetConn("example.test:443")
@@ -178,6 +182,38 @@ func TestTransportTraceBackgroundDial(t *testing.T) {
 			attrs.HasValue("http.client.ip_family") || attrs.HasValue("http.client.address_class") {
 			t.Fatalf("unexpected background dial attributes (retry=%t): %v", retry, attrs)
 		}
+	}
+}
+
+// Ensure a dial still in DNS when a pooled connection wins cannot poison the next handshake.
+func TestTransportTraceRetryDuringDNS(t *testing.T) {
+	attrs := traceFailedRequest(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		hooks := httptrace.ContextClientTrace(req.Context())
+		conn, peer := net.Pipe()
+		defer conn.Close()
+		defer peer.Close()
+
+		hooks.GetConn("example.test:443")
+		hooks.DNSStart(httptrace.DNSStartInfo{Host: "example.test"})
+		// net/http hands a connection directly to a waiting request.
+		hooks.GotConn(httptrace.GotConnInfo{Conn: conn, Reused: true, WasIdle: false})
+		hooks.WroteRequest(httptrace.WroteRequestInfo{})
+		hooks.GetConn("example.test:443")
+		hooks.DNSDone(httptrace.DNSDoneInfo{})
+		hooks.ConnectStart("tcp", "127.0.0.1:443")
+		hooks.ConnectDone("tcp", "127.0.0.1:443", nil)
+		hooks.TLSHandshakeStart()
+		hooks.TLSHandshakeStart()
+		hooks.TLSHandshakeDone(tls.ConnectionState{}, io.EOF)
+		hooks.TLSHandshakeDone(tls.ConnectionState{NegotiatedProtocol: "h2"}, nil)
+		hooks.GotConn(httptrace.GotConnInfo{Conn: conn})
+		hooks.WroteRequest(httptrace.WroteRequestInfo{})
+
+		return nil, io.EOF
+	}), io.EOF)
+	serialized, _ := attrs.Value("http.client.request_serialized")
+	if !serialized.AsBool() || attrs.HasValue("http.client.tls_ok") || attrs.HasValue("http.client.connect_ms") {
+		t.Fatalf("ambiguous dial reported on retry: %v", attrs)
 	}
 }
 
