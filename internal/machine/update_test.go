@@ -88,6 +88,7 @@ func TestUpdateThrottledConfirmation(t *testing.T) {
 	}{
 		{"batch", "v2", "stopped", "rate limit exceeded", nil},
 		{"confirmed", "v2", "stopped", "", nil},
+		{"unreachable host", "v2", "stopped", "", nil},
 		{"failed", "v2", "failed", "entered", nil},
 		{"superseded", "v3", "started", "superseded", nil},
 		{"deleted", "v2", "destroyed", "rate limit exceeded", nil},
@@ -119,7 +120,11 @@ func TestUpdateThrottledConfirmation(t *testing.T) {
 							return nil, tc.secondErr
 						}
 
-						return &fly.Machine{ID: id, Version: tc.version, State: tc.state, HostStatus: fly.HostStatusOk}, nil
+						status := fly.HostStatusOk
+						if tc.name == "unreachable host" {
+							status = fly.HostStatusUnreachable
+						}
+						return &fly.Machine{ID: id, Version: tc.version, State: tc.state, HostStatus: status}, nil
 					},
 				}
 				io, _, _, _ := iostreams.Test()
