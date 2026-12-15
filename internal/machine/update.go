@@ -34,6 +34,16 @@ func (e *SubmittedUpdateError) Error() string { return e.err.Error() }
 func (e *SubmittedUpdateError) Unwrap() error { return e.err }
 
 func Update(ctx context.Context, appName string, m *fly.Machine, input *fly.LaunchMachineInput) error {
+	return update(ctx, appName, m, input, false)
+}
+
+// UpdateSingle is for the standalone machine update command. A batch must
+// not resume after a throttled read with other Machines' leases expiring.
+func UpdateSingle(ctx context.Context, appName string, m *fly.Machine, input *fly.LaunchMachineInput) error {
+	return update(ctx, appName, m, input, true)
+}
+
+func update(ctx context.Context, appName string, m *fly.Machine, input *fly.LaunchMachineInput, retryThrottle bool) error {
 	var (
 		flapsClient    = flapsutil.ClientFromContext(ctx)
 		io             = iostreams.FromContext(ctx)
@@ -116,7 +126,7 @@ func Update(ctx context.Context, appName string, m *fly.Machine, input *fly.Laun
 	}
 
 	settledMachine, err := tracing.WorkflowStep(ctx, "wait_for_update", func(ctx context.Context) (*fly.Machine, error) {
-		return waitForUpdate(ctx, appName, m, updatedMachine, waitTimeout)
+		return waitForUpdate(ctx, appName, m, updatedMachine, waitTimeout, retryThrottle)
 	})
 	if err != nil {
 		return &SubmittedUpdateError{Version: updateVersion(updatedMachine), err: err}
@@ -149,7 +159,7 @@ func updateVersion(m *fly.Machine) string {
 
 // waitForUpdate waits for the accepted update's version to settle and verifies
 // that it is still the current version.
-func waitForUpdate(ctx context.Context, appName string, previous, target *fly.Machine, timeout time.Duration) (*fly.Machine, error) {
+func waitForUpdate(ctx context.Context, appName string, previous, target *fly.Machine, timeout time.Duration, retryThrottle bool) (*fly.Machine, error) {
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 	version := updateVersion(target)
@@ -164,7 +174,7 @@ func waitForUpdate(ctx context.Context, appName string, previous, target *fly.Ma
 		// A settled version can still be throttled on the confirmation GET.
 		// Share the single recheck with lookup misses, without repeating the wait.
 		var apiErr *flaps.FlapsError
-		if waitErr == nil && recheckErr == nil && errors.As(err, &apiErr) && apiErr.ResponseStatusCode == http.StatusTooManyRequests {
+		if retryThrottle && waitErr == nil && recheckErr == nil && errors.As(err, &apiErr) && apiErr.ResponseStatusCode == http.StatusTooManyRequests {
 			select {
 			case <-ctx.Done():
 				// Verification reports the expired deadline before issuing a GET.

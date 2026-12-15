@@ -13,6 +13,7 @@ import (
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/mock"
+	"github.com/superfly/flyctl/iostreams"
 )
 
 func TestUpdateSettledReadback(t *testing.T) {
@@ -33,7 +34,7 @@ func TestUpdateSettledReadback(t *testing.T) {
 					return &fly.Machine{InstanceID: tc.version, State: tc.state}, nil
 				}}
 			ctx := flapsutil.NewContextWithClient(t.Context(), client)
-			m, err := waitForUpdate(ctx, "app", &fly.Machine{Version: "previous"}, &fly.Machine{ID: "m", InstanceID: "accepted"}, 3*time.Second)
+			m, err := waitForUpdate(ctx, "app", &fly.Machine{Version: "previous"}, &fly.Machine{ID: "m", InstanceID: "accepted"}, 3*time.Second, true)
 			if (err == nil) != tc.success || (tc.success && m.State != tc.state) {
 				t.Fatalf("machine=%v error=%v", m, err)
 			}
@@ -63,7 +64,7 @@ func TestUpdateUsesCallerDeadline(t *testing.T) {
 				start := time.Now()
 				ctx, cancel := context.WithTimeout(flapsutil.NewContextWithClient(t.Context(), client), 50*time.Millisecond)
 				defer cancel()
-				_, err := waitForUpdate(ctx, "app", &fly.Machine{Version: "previous"}, target, time.Minute)
+				_, err := waitForUpdate(ctx, "app", &fly.Machine{Version: "previous"}, target, time.Minute, true)
 				if phase == "throttled confirmation" {
 					if !errors.Is(err, context.DeadlineExceeded) || !strings.Contains(err.Error(), "machine m to version accepted") || time.Since(start) != 50*time.Millisecond {
 						t.Fatalf("elapsed=%s err=%v", time.Since(start), err)
@@ -85,6 +86,7 @@ func TestUpdateThrottledConfirmation(t *testing.T) {
 		name, version, state, want string
 		secondErr                  error
 	}{
+		{"batch", "v2", "stopped", "rate limit exceeded", nil},
 		{"confirmed", "v2", "stopped", "", nil},
 		{"failed", "v2", "failed", "entered", nil},
 		{"superseded", "v3", "started", "superseded", nil},
@@ -94,9 +96,13 @@ func TestUpdateThrottledConfirmation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				reads, waits := 0, 0
+				updates, reads, waits := 0, 0, 0
 				start := time.Now()
 				client := &mock.FlapsClient{
+					UpdateFunc: func(context.Context, string, fly.LaunchMachineInput, string) (*fly.Machine, error) {
+						updates++
+						return &fly.Machine{ID: "m", Version: "v2"}, nil
+					},
 					WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error {
 						waits++
 						return nil
@@ -116,14 +122,19 @@ func TestUpdateThrottledConfirmation(t *testing.T) {
 						return &fly.Machine{ID: id, Version: tc.version, State: tc.state, HostStatus: fly.HostStatusOk}, nil
 					},
 				}
-				ctx := flapsutil.NewContextWithClient(t.Context(), client)
-				m, err := waitForUpdate(ctx, "app", &fly.Machine{Version: "v1"}, &fly.Machine{ID: "m", Version: "v2"}, 5*time.Second)
-				if reads != 2 || waits != 1 || time.Since(start) != 2*time.Second {
-					t.Fatalf("reads=%d waits=%d elapsed=%s", reads, waits, time.Since(start))
+				io, _, _, _ := iostreams.Test()
+				ctx := flapsutil.NewContextWithClient(iostreams.NewContext(t.Context(), io), client)
+				run, wantReads, delay := UpdateSingle, 2, 2*time.Second
+				if tc.name == "batch" {
+					run, wantReads, delay = Update, 1, 0
+				}
+				err := run(ctx, "app", &fly.Machine{ID: "m", Version: "v1"}, &fly.LaunchMachineInput{Timeout: 5})
+				if updates != 1 || reads != wantReads || waits != 1 || time.Since(start) != delay {
+					t.Fatalf("updates=%d reads=%d waits=%d elapsed=%s", updates, reads, waits, time.Since(start))
 				}
 				if tc.want == "" {
-					if err != nil || m == nil || m.Version != "v2" {
-						t.Fatalf("machine=%v error=%v", m, err)
+					if err != nil {
+						t.Fatal(err)
 					}
 				} else if err == nil || !strings.Contains(err.Error(), tc.want) {
 					t.Fatalf("error=%v, want %q", err, tc.want)
@@ -156,7 +167,7 @@ func TestUpdateAfterMachineLookupMiss(t *testing.T) {
 				},
 			}
 			ctx := flapsutil.NewContextWithClient(t.Context(), client)
-			_, err := waitForUpdate(ctx, "app", &fly.Machine{ID: "m", Version: "v1"}, &fly.Machine{ID: "m", Version: "v2"}, time.Second)
+			_, err := waitForUpdate(ctx, "app", &fly.Machine{ID: "m", Version: "v1"}, &fly.Machine{ID: "m", Version: "v2"}, time.Second, true)
 			if reads != 2 || err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("reads=%d err=%v, want %q", reads, err, tc.want)
 			}
