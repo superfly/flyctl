@@ -37,9 +37,23 @@ func (t Target) Key() string {
 	return filepath.ToSlash(t.SkillsDir)
 }
 
-// codingTools lists every tool we know how to install into, in display order.
+// ConfigDir resolves an agent's global directory for skills, instructions and MCP.
+func ConfigDir(key, fallback string) string {
+	dir := os.Getenv(key)
+	if dir == "" {
+		return fallback
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return filepath.Clean(dir)
+	}
+
+	return abs
+}
+
+// defaultTools lists every tool we know how to install into, in display order.
 // The universal target comes first and is always selected.
-func codingTools(home string) []CodingTool {
+func defaultTools(home string) []CodingTool {
 	return []CodingTool{
 		{Slug: universalSlug, Name: "Universal (.agents)", Parent: filepath.Join(home, ".agents")},
 		{Slug: "claude-code", Name: "Claude Code", Parent: filepath.Join(home, ".claude")},
@@ -53,6 +67,45 @@ func codingTools(home string) []CodingTool {
 	}
 }
 
+// Resolve existing ancestors even when the profile itself will be created
+// by this install. Aliases must share ownership from the first write.
+func profileDir(path string) string {
+	dir, tail := path, ""
+	for {
+		resolved, err := filepath.EvalSymlinks(dir)
+		if err == nil {
+			return filepath.Join(resolved, tail)
+		}
+		parent := filepath.Dir(dir)
+		if !os.IsNotExist(err) || parent == dir {
+			return path
+		}
+		tail = filepath.Join(filepath.Base(dir), tail)
+		dir = parent
+	}
+}
+
+func codingTools(home string) []CodingTool {
+	tools := defaultTools(home)
+	for i, tool := range tools {
+		switch tool.Slug {
+		case "claude-code":
+			tools[i].Parent = ConfigDir("CLAUDE_CONFIG_DIR", tool.Parent)
+		case "codex":
+			tools[i].Parent = ConfigDir("CODEX_HOME", tool.Parent)
+		case "copilot":
+			tools[i].Parent = ConfigDir("COPILOT_HOME", tool.Parent)
+		case "pi":
+			tools[i].Parent = ConfigDir("PI_CODING_AGENT_DIR", tool.Parent)
+		case "opencode":
+			tools[i].Parent = filepath.Join(ConfigDir("XDG_CONFIG_HOME", filepath.Dir(tool.Parent)), "opencode")
+		}
+		tools[i].Parent = profileDir(tools[i].Parent)
+	}
+
+	return tools
+}
+
 // resolveTools picks the tools to act on. With no filter, the universal target
 // plus every tool whose parent directory exists. With a filter, exactly the
 // named slugs, in the order given.
@@ -61,8 +114,9 @@ func resolveTools(home string, slugs []string) ([]CodingTool, error) {
 
 	if len(slugs) == 0 {
 		var detected []CodingTool
-		for _, tool := range all {
-			if tool.Slug == universalSlug || isDir(tool.Parent) {
+		defaults := defaultTools(home)
+		for i, tool := range all {
+			if tool.Slug == universalSlug || isDir(tool.Parent) || isDir(defaults[i].Parent) {
 				detected = append(detected, tool)
 			}
 		}
@@ -97,7 +151,7 @@ func resolveTools(home string, slugs []string) ([]CodingTool, error) {
 // KnownAgentSlugs is every agent slug fly skills and fly setup agent accept,
 // in display order.
 func KnownAgentSlugs() []string {
-	return toolSlugs(codingTools(""))
+	return toolSlugs(defaultTools(""))
 }
 
 // ResolveTools picks the tools to act on. With no slugs, the universal target

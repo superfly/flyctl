@@ -38,6 +38,37 @@ func TestHelpRecordsInstallerContract(t *testing.T) {
 	require.Contains(t, long, "exits non-zero")
 }
 
+func TestDetectDefaultBeforeRelocating(t *testing.T) {
+	ctx, home, flags, _, _, _ := harness(t)
+	mkdirAgent(t, home, "codex")
+	dir := filepath.Join(home, "new-profile")
+	t.Setenv("CODEX_HOME", dir)
+	require.NoError(t, flags.Set("with-instructions", "true"))
+	require.NoError(t, runAgent(ctx))
+	require.FileExists(t, filepath.Join(dir, "config.toml"))
+	require.FileExists(t, filepath.Join(dir, "AGENTS.md"))
+	require.FileExists(t, filepath.Join(dir, "skills", "fly", "SKILL.md"))
+	require.NoFileExists(t, filepath.Join(home, ".codex", "AGENTS.md"))
+}
+
+func TestInstructionOptIn(t *testing.T) {
+	ctx, home, flags, _, out, _ := harness(t)
+	dir := filepath.Join(home, "custom-codex")
+	t.Setenv("CODEX_HOME", dir)
+	require.NoError(t, flags.Set("agent", "codex"))
+	require.NoError(t, flags.Set("json", "true"))
+	require.NoError(t, flags.Set("with-instructions", "true"))
+	require.NoError(t, runAgent(ctx))
+	var rep report
+	require.NoError(t, json.Unmarshal(out.Bytes(), &rep))
+	require.Len(t, rep.Agents, 1)
+	require.Equal(t, "installed", rep.Agents[0].Instructions)
+	require.Equal(t, filepath.Join(dir, "AGENTS.md"), rep.Agents[0].InstructionPath)
+	require.FileExists(t, rep.Agents[0].InstructionPath)
+	require.NoError(t, flags.Set("skip-skills", "true"))
+	require.ErrorContains(t, runAgent(ctx), "--skip-skills")
+}
+
 func TestYesSkipsPromptOnATTY(t *testing.T) {
 	ctx, home, flags, streams, out, _ := harness(t)
 	mkdirAgent(t, home, "claude-code")
@@ -56,6 +87,7 @@ func TestYesSkipsPromptOnATTY(t *testing.T) {
 	require.Contains(t, text, authorizeHint)
 	require.Contains(t, text, "Claude Code: skills installed, MCP configured (")
 	require.FileExists(t, filepath.Join(home, ".claude", "skills", "fly", "SKILL.md"))
+	require.NoFileExists(t, filepath.Join(home, ".claude", "CLAUDE.md"))
 	require.FileExists(t, filepath.Join(home, ".fly", "skills.json"))
 	require.Equal(t, hostedMCPURL, flyObject(t, filepath.Join(home, ".claude.json"), "mcpServers")["url"])
 }
@@ -495,7 +527,7 @@ func harness(t *testing.T, client ...flyutil.Client) (context.Context, string, *
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
 	t.Setenv("FLY_CONFIG_DIR", filepath.Join(home, ".fly"))
-	for _, key := range []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR", "COPILOT_HOME", "XDG_CONFIG_HOME"} {
+	for _, key := range []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR", "COPILOT_HOME", "XDG_CONFIG_HOME", "PI_CODING_AGENT_DIR"} {
 		clearSetupEnv(t, key)
 	}
 	// ReadAccessToken locks flyctl.ConfigDir(), which is a process global.
@@ -519,6 +551,7 @@ func harness(t *testing.T, client ...flyutil.Client) (context.Context, string, *
 	ctx = flyutil.NewContextWithClient(ctx, chosen)
 
 	flags := pflag.NewFlagSet("setup-test", pflag.ContinueOnError)
+	flags.Bool("with-instructions", false, "")
 	flags.StringSlice("agent", nil, "")
 	flags.Bool("yes", false, "")
 	flags.Bool("force", false, "")
@@ -623,6 +656,10 @@ func skillsTarball(t *testing.T) []byte {
 	}
 	require.NoError(t, tw.WriteHeader(hdr))
 	_, err := tw.Write(body)
+	require.NoError(t, err)
+	hdr.Name = "skills-main/plugins/fly/instructions.md"
+	require.NoError(t, tw.WriteHeader(hdr))
+	_, err = tw.Write(body)
 	require.NoError(t, err)
 	require.NoError(t, tw.Close())
 	require.NoError(t, gz.Close())

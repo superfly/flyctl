@@ -4,7 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
+	"path/filepath"
+	"slices"
 
 	"github.com/spf13/cobra"
 
@@ -18,7 +21,8 @@ func newRemove() *cobra.Command {
 		short = "Remove the Fly agent skills from local coding agents"
 		long  = `Delete the files fly skills install wrote, then any directories that became
 empty. Files you added inside a skill directory are left alone. Only agents the
-skills were installed into are touched unless --agent is given.`
+skills were installed into are touched unless --agent is given. Remove only
+unchanged Fly blocks from global instruction files, preserving local edits.`
 	)
 
 	cmd := command.New("remove", short, long, runRemove)
@@ -67,13 +71,35 @@ func runRemove(ctx context.Context) error {
 	printTargets(ctx, "Removing Fly skills from:", targets)
 
 	removed := 0
+	shared := false
 	for _, t := range targets {
 		key := t.Key()
 		skills := manifest.Targets[key]
-		if len(skills) == 0 {
+		owners := manifest.Agents[key]
+		name, installed := owners[t.Slug]
+		if len(skills) == 0 || (len(owners) > 0 && !installed) {
 			fmt.Fprintf(io.Out, "%s %s: nothing installed\n", colorize.Gray("-"), t.ToolName)
 			continue
 		}
+		delete(owners, t.Slug)
+		if name != "" && !slices.Contains(slices.Collect(maps.Values(owners)), name) {
+			path, err := instructionPath(t, name)
+			if err != nil {
+				return err
+			}
+			status, err := manifest.applyInstructions(t, path, "")
+			if err != nil {
+				return err
+			}
+			fmt.Fprintf(io.Out, "%s: instructions %s (%s)\n", t.ToolName, status, path)
+			delete(manifest.Instructions, filepath.ToSlash(path))
+		}
+		if len(owners) > 0 {
+			shared = true
+			fmt.Fprintf(io.Out, "%s: kept skills shared with %v\n", t.ToolName, sortedKeys(owners))
+			continue
+		}
+		delete(manifest.Agents, key)
 		for _, name := range sortedKeys(skills) {
 			if !validSkillName(name) {
 				return fmt.Errorf("%s records an invalid skill name %q", manifestPath(e.configDir), name)
@@ -98,7 +124,7 @@ func runRemove(ctx context.Context) error {
 	}
 
 	fmt.Fprintln(io.Out)
-	if removed == 0 {
+	if removed == 0 && !shared {
 		fmt.Fprintf(io.Out, "%s No Fly skills were installed in the selected agents.\n", colorize.Yellow("!"))
 	} else {
 		fmt.Fprintf(io.Out, "%s Removed %d skill(s).\n", colorize.SuccessIcon(), removed)
