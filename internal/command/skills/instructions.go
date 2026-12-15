@@ -51,10 +51,12 @@ func (t Target) instructionName() string {
 				return name
 			}
 		}
+
 		return "AGENTS.md"
 	case "opencode", "factory-droid", "antigravity":
 		return "AGENTS.md"
 	}
+
 	return ""
 }
 
@@ -91,6 +93,7 @@ func instructionConflict(t Target, path, openCodeDir string) string {
 			}
 		}
 	}
+
 	return ""
 }
 
@@ -152,6 +155,7 @@ func instructionPlan(ctx context.Context, home string, targets []Target, m *Mani
 	if !ok || err != nil {
 		return nil, err
 	}
+
 	return paths, nil
 }
 
@@ -263,5 +267,6 @@ func (m *Manifest) applyInstructions(t Target, path, body string) (string, error
 	if tracked {
 		return "updated", nil
 	}
+
 	return "installed", nil
 }

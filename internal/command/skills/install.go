@@ -350,6 +350,7 @@ func sortedTargetsFromManifest(e env, manifest *Manifest) []Target {
 				}
 				targets = append(targets, Target{Slug: slug, ToolName: name, SkillsDir: joinRel("", key)})
 			}
+
 			continue
 		}
 		targets = append(targets, Target{

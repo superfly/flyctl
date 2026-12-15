@@ -47,6 +47,7 @@ func ConfigDir(key, fallback string) string {
 	if err != nil {
 		return filepath.Clean(dir)
 	}
+
 	return abs
 }
 
@@ -101,6 +102,7 @@ func codingTools(home string) []CodingTool {
 		}
 		tools[i].Parent = profileDir(tools[i].Parent)
 	}
+
 	return tools
 }
 

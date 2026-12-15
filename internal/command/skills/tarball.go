@@ -285,6 +285,7 @@ func extractArchive(tarball []byte, prefix string) (*archive, error) {
 				return nil, err
 			}
 			a.Instructions = strings.TrimSpace(strings.ReplaceAll(string(body), "\r\n", "\n"))
+
 			continue
 		}
 
