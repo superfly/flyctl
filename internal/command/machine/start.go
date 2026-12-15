@@ -63,10 +63,45 @@ Use ` + "`fly machine wait`" + ` or
 	return cmd
 }
 
+// A busy Machine can exhaust flyd's Get allowance before a lease is
+// acquired. Recheck that single target once, before any write.
+func lookupStartMachine(ctx context.Context, appName, id string) (*fly.Machine, error) {
+	client := flapsutil.ClientFromContext(ctx)
+	m, err := client.Get(ctx, appName, id)
+	if !flydRateLimited(err) {
+		return m, err
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(2 * time.Second):
+	}
+
+	current, readErr := client.Get(fly.WithoutHTTPRetries(ctx), appName, id)
+	if readErr != nil {
+		return nil, readErr
+	}
+	if current == nil || current.ID != id || current.Version == "" || current.HostStatus != fly.HostStatusOk {
+		return nil, err
+	}
+
+	return current, nil
+}
+
+func flydRateLimited(err error) bool {
+	var limit *flaps.FlapsError
+	return errors.As(err, &limit) && limit.ResponseStatusCode == http.StatusTooManyRequests &&
+		limit.Error() == "resource_exhausted: rate limit exceeded"
+}
+
 func runMachineStart(ctx context.Context) (err error) {
 	args := flag.Args(ctx)
 
-	machines, ctx, err := selectManyMachines(ctx, args)
+	var lookup machineLookup
+	if len(args) == 1 {
+		lookup = lookupStartMachine
+	}
+	machines, ctx, err := selectManyMachinesWithLookup(ctx, args, lookup)
 	if err != nil {
 		return err
 	}
@@ -214,9 +249,7 @@ func startSelected(ctx context.Context, appName string, machine *fly.Machine, co
 			if machine.Version == "" || err == nil {
 				return err
 			}
-			var rateLimit *flaps.FlapsError
-			if machine.LeaseNonce != "" && errors.As(err, &rateLimit) &&
-				rateLimit.ResponseStatusCode == http.StatusTooManyRequests && rateLimit.Error() == "resource_exhausted: rate limit exceeded" {
+			if machine.LeaseNonce != "" && flydRateLimited(err) {
 				select {
 				case <-ctx.Done():
 					return ctx.Err()
