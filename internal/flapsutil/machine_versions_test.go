@@ -55,8 +55,8 @@ func TestListMachineVersionsErrors(t *testing.T) {
 		wantErr string
 	}{
 		{"keeps the API's message", http.StatusNotFound, `{"error":"machine not found"}`, "machine not found"},
-		{"describes a body that is not JSON", http.StatusBadGateway, "bad gateway", "the Machines API returned status 502: bad gateway"},
-		{"names the status of an empty body", http.StatusForbidden, "", "the Machines API returned status 403: Forbidden"},
+		{"describes a body that is not JSON", http.StatusBadGateway, "bad gateway", "the API returned status 502: bad gateway"},
+		{"names the status of an empty body", http.StatusForbidden, "", "the API returned status 403: Forbidden"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			client, _ := versionsServer(t, tt.status, tt.body)
