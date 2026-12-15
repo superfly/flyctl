@@ -66,3 +66,21 @@ func TestRunRedisCLIReportsFailure(t *testing.T) {
 	require.ErrorAs(t, runRedisCLI(t.Context(), ios, script("kill -KILL $$"), "16379", "secret"), &exit)
 	require.Equal(t, 137, exit.Code)
 }
+
+// Cancelling the command context (Ctrl-C) must not kill redis-cli: the
+// session is redis-cli's to end. The script outlives the cancellation and
+// still runs to completion.
+func TestRunRedisCLISurvivesContextCancel(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "redis-cli")
+	require.NoError(t, os.WriteFile(path, []byte("#!/bin/sh\nsleep 0.2\necho still-here\n"), 0o755))
+
+	ios, _, out, _ := iostreams.Test()
+	ctx, cancel := context.WithCancel(t.Context())
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		cancel()
+	}()
+
+	require.NoError(t, runRedisCLI(ctx, ios, path, "16379", "secret"))
+	require.Equal(t, "still-here\n", out.String())
+}

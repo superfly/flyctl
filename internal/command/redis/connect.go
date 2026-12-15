@@ -63,7 +63,15 @@ func runConnect(ctx context.Context) (err error) {
 		return err
 	}
 
-	err = proxy.Start(ctx, params)
+	// Ctrl-C belongs to redis-cli: it stops a blocking command like
+	// MONITOR and returns to the prompt. The command context is cancelled
+	// by the same Ctrl-C, so the proxy runs on a session context that
+	// only ends when redis-cli exits. This mirrors how `fly mpg connect`
+	// keeps Ctrl-C for psql query cancellation.
+	sessionCtx, endSession := context.WithCancel(context.WithoutCancel(ctx))
+	defer endSession()
+
+	err = proxy.Start(sessionCtx, params)
 	if err != nil {
 		return err
 	}
@@ -72,7 +80,12 @@ func runConnect(ctx context.Context) (err error) {
 }
 
 func runRedisCLI(ctx context.Context, io *iostreams.IOStreams, path, port, password string) error {
-	cmd := exec.CommandContext(ctx, path, "-p", port)
+	// WithoutCancel: Ctrl-C cancels ctx, but it is redis-cli's to handle
+	// (stopping MONITOR/SUBSCRIBE, or leaving the prompt). Killing
+	// redis-cli from here would end the whole session on the first Ctrl-C.
+	// ctx itself is still watched below to tell a Ctrl-C exit from a
+	// real failure.
+	cmd := exec.CommandContext(context.WithoutCancel(ctx), path, "-p", port)
 	// Keep HOME, TERM and the rest: redis-cli needs HOME for its history.
 	cmd.Env = append(os.Environ(), fmt.Sprintf("REDISCLI_AUTH=%s", password))
 	cmd.Stdout = io.Out
