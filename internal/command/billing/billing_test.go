@@ -125,7 +125,7 @@ func at(s string) *time.Time {
 func testSummary() *uiex.BillingSummary {
 	return &uiex.BillingSummary{
 		Organization: "acme",
-		Plan:         ptr("Pay As You Go Plan"),
+		Plan:         ptr("Starter Plan"),
 		Credits: []uiex.BillingCredit{
 			{Kind: "purchased", Name: "Purchased credit", RemainingCents: 618, GrantedCents: ptr(1000)},
 			{Kind: "starter", Name: "Welcome credit", RemainingCents: 62, GrantedCents: ptr(100), ExpiresAt: at("2026-12-04T18:00:00Z")},
@@ -161,7 +161,7 @@ func TestOverview(t *testing.T) {
 	assert.Equal(t, []string{"personal"}, h.gqlSlugs)
 	assert.Equal(t, `Organization:      acme
 Billing status:    Current
-Plan:              Pay As You Go Plan
+Plan:              Starter Plan
 Payment method:    Card on file
 Purchased credit:  $10.00
 Welcome Credit:    $0.62 left, expires Dec 4, 2026
@@ -201,7 +201,7 @@ func TestOverviewJSON(t *testing.T) {
 	assert.Equal(t, "PREPAID_CREDITS_EXHAUSTED", got["billing_status"])
 	assert.Equal(t, false, got["card_on_file"])
 	assert.Equal(t, 0.0, got["purchased_credit_cents"], "a negative balance shows as 0")
-	assert.Equal(t, "Pay As You Go Plan", got["plan"])
+	assert.Equal(t, "Starter Plan", got["plan"])
 	assert.NotContains(t, got, "credits_total_cents")
 	assert.Equal(t, 240.0, got["period"].(map[string]any)["total_cents"])
 	assert.Equal(t, 5000.0, got["spend_alert"].(map[string]any)["amount_cents"])
@@ -245,7 +245,7 @@ func TestOverviewFreePlanCap(t *testing.T) {
 	r := h.run(t, runOverview, "", "--org", "acme")
 	require.NoError(t, r.err)
 	assert.Contains(t, r.stdout, "Payment method:    No card on file\n")
-	assert.Contains(t, r.stdout, "Upgrade to Pay As You Go at https://fly.io/dashboard/acme/billing, or wait until the 1st.\n")
+	assert.Contains(t, r.stdout, "Upgrade to Starter at https://fly.io/dashboard/acme/billing, or wait until the 1st.\n")
 	assert.NotContains(t, r.stdout, "Buy credit", "credit doesn't lift a Free plan cap")
 }
 
@@ -255,7 +255,7 @@ func TestShow(t *testing.T) {
 
 	r := h.run(t, runOverview, "show", "--org", "acme")
 	require.NoError(t, r.err)
-	assert.Contains(t, r.stdout, "Plan:              Pay As You Go Plan\n")
+	assert.Contains(t, r.stdout, "Plan:              Starter Plan\n")
 
 	cmd, _, err := New().Find([]string{"show"})
 	require.NoError(t, err)
