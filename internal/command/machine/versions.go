@@ -264,6 +264,9 @@ func getVersion(ctx context.Context, appName string, machine *fly.Machine, versi
 	var out fly.Machine
 	err := client.GetMachineVersion(ctx, appName, machine.ID, version, &out)
 	switch {
+	case isNotFound(err) && strings.Contains(err.Error(), "machine not found"):
+		// The Machine itself is gone, for example destroyed since the lookup.
+		return versionEntry{}, machineLookupError(ctx, appName, fmt.Errorf("could not get machine %s: %w", machine.ID, err))
 	case isNotFound(err):
 		return versionEntry{}, noVersion(nil)
 	case err != nil && !flapsutil.IsAuthorizationError(err):

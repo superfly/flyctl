@@ -299,6 +299,13 @@ func TestVersionsShowMissingVersion(t *testing.T) {
 		assert.Contains(t, flyerr.GetErrorSuggestion(r.err), "fly machine versions list m1")
 	})
 
+	t.Run("machine gone", func(t *testing.T) {
+		client, _ := versionClient(t, nil, flapsErr(http.StatusNotFound, "failed to get VM m1: machine not found"))
+		r := runInspect(t, newVersionsShow(), runVersionsShow, client, "m1", "01JF2Q7X3V9ZK8B5N6M4C2D1E0")
+		require.ErrorContains(t, r.err, "could not get machine m1: failed to get VM m1: machine not found")
+		assert.Contains(t, flyerr.GetErrorSuggestion(r.err), "fly machine list --app app")
+	})
+
 	t.Run("server error for a version that isn't listed", func(t *testing.T) {
 		client, _ := versionClient(t, nil, flapsErr(http.StatusInternalServerError, "internal server error"))
 		r := runInspect(t, newVersionsShow(), runVersionsShow, client, "m1", "01JF2Q7X3V9ZK8B5N6M4C2D1E1")
