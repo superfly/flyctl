@@ -8,7 +8,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -20,6 +23,7 @@ import (
 	"github.com/superfly/flyctl/flyctl"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/appsecrets"
+	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag/flagctx"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/mock"
@@ -163,8 +167,8 @@ func wantSecretOutput(appName, varName, uri string) string {
 }
 
 func TestBuildConnectionUri_invalidBase(t *testing.T) {
-	_, err := buildConnectionUri("postgres://host:notaport/db", "user", "pass", "database")
-	require.Error(t, err)
+	_, err := buildConnectionUri("postgres://default_user:default-pass@host:notaport/db", "user", "pass", "database")
+	require.EqualError(t, err, `invalid port ":notaport" after host`)
 }
 
 // TestRunAttach_publicSuccess verifies the happy path using all public APIs
@@ -944,4 +948,65 @@ func TestRunAttach_hideConnectionString(t *testing.T) {
 			require.Empty(t, stderr.String())
 		})
 	}
+}
+
+// TestRunAttach_versionSaveFailureWarns verifies that once the secret is set,
+// failing to save its version locally only warns: the attachment is still
+// recorded and the result printed, so the secret doesn't block a rerun.
+func TestRunAttach_versionSaveFailureWarns(t *testing.T) {
+	ctx, stdout, stderr, flags := attachTestContext(t)
+	addAttachFlags(flags)
+	dir := t.TempDir()
+	t.Chdir(dir) // the config lock file lands in the working directory under tests
+	// A directory in place of config.yml fails even when tests run as root.
+	require.NoError(t, os.Mkdir(filepath.Join(dir, config.FileName), 0o700))
+	ctx = state.WithConfigDirectory(ctx, dir)
+
+	var attached bool
+	flapsClient := minimalAttachFlapsClient(t)
+	flapsClient.CreateManagedPostgresAttachmentFunc = func(context.Context, string, flaps.CreateManagedPostgresAttachmentRequest) (flaps.ManagedPostgresAttachment, error) {
+		attached = true
+
+		return flaps.ManagedPostgresAttachment{}, nil
+	}
+	ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
+	ctx = mpgv2.NewContextWithClient(ctx, minimalAttachLegacyClient())
+
+	require.NoError(t, RunAttach(ctx, "mpg-123"))
+	require.True(t, attached)
+	require.Contains(t, stderr.String(), "Warning: DATABASE_URL was set, but saving the app's secrets version locally failed")
+	require.Equal(t, wantSecretOutput("my-app", "DATABASE_URL", "postgres://default_user:default-pass@pooler.fly.dev:5432/default_db"), stdout.String())
+}
+
+// TestRunAttach_createdWithUnreadableAnswer verifies that a 201 whose body
+// can't be read counts as created, and that the version is then looked up.
+func TestRunAttach_createdWithUnreadableAnswer(t *testing.T) {
+	ctx, stdout, stderr, flags := attachTestContext(t)
+	addAttachFlags(flags)
+
+	var unset []string
+	flapsClient := minimalAttachFlapsClient(t)
+	flapsClient.NewRequestFunc = fakeCreateSecretAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+	})
+	flapsClient.UpdateAppSecretsFunc = func(_ context.Context, appName string, values map[string]*string) (*fly.UpdateAppSecretsResp, error) {
+		for name, value := range values {
+			require.Nil(t, value, "the secret must not be set again")
+			unset = append(unset, name)
+		}
+
+		return &fly.UpdateAppSecretsResp{Version: 9}, nil
+	}
+	ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
+	ctx = mpgv2.NewContextWithClient(ctx, minimalAttachLegacyClient())
+
+	require.NoError(t, RunAttach(ctx, "mpg-123"))
+	require.Len(t, unset, 1)
+	require.True(t, strings.HasPrefix(unset[0], "BogusDummySecret_"))
+	minvers, err := appsecrets.GetMinvers("my-app")
+	require.NoError(t, err)
+	require.NotNil(t, minvers)
+	require.Equal(t, uint64(9), *minvers)
+	require.Equal(t, wantSecretOutput("my-app", "DATABASE_URL", "postgres://default_user:default-pass@pooler.fly.dev:5432/default_db"), stdout.String())
+	require.Empty(t, stderr.String())
 }

@@ -76,6 +76,21 @@ func Create(ctx context.Context, client flapsutil.FlapsClient, appName, name, va
 		return err
 	}
 
+	if resp.Version == 0 {
+		// The API didn't say which version the secret is in: ask for the
+		// latest one, as `fly secrets sync` does.
+		if err := Sync(ctx, client, appName); err != nil {
+			var saveErr *VersionSaveError
+			if !errors.As(err, &saveErr) {
+				err = &VersionSaveError{Err: err}
+			}
+
+			return err
+		}
+
+		return nil
+	}
+
 	if err := SetMinvers(ctx, appName, resp.Version); err != nil {
 		return &VersionSaveError{Err: err}
 	}
@@ -83,8 +98,8 @@ func Create(ctx context.Context, client flapsutil.FlapsClient, appName, name, va
 	return nil
 }
 
-// VersionSaveError reports that Update changed the secrets remotely but could
-// not save their new minimum version locally. Its message is the underlying
+// VersionSaveError reports that Update or Create changed the secrets remotely
+// but could not learn or save their new minimum version locally. Its message is the underlying
 // error's, unchanged, so callers that only print it keep their existing
 // output; callers that need to tell the user the remote change went through
 // can detect it with errors.As.

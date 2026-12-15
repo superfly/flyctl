@@ -110,6 +110,10 @@ func DeleteManagedPostgresDatabase(ctx context.Context, client FlapsClient, id, 
 	return sendAPIRequest(ctx, client, http.MethodDelete, path, nil, nil)
 }
 
+// errResponseNotDecoded reports that sendAPIRequest got a 2xx answer, so the
+// request went through, but couldn't decode its body.
+var errResponseNotDecoded = errors.New("failed decoding response")
+
 // sendAPIRequest sends a request to the Machines API through client, with in
 // as its JSON body when it is not nil, and decodes a 2xx answer into out when
 // out is not nil. Other answers are a *flaps.FlapsError.
@@ -151,7 +155,7 @@ func sendAPIRequest(ctx context.Context, client FlapsClient, method, path string
 		return nil
 	}
 	if err := json.Unmarshal(body, out); err != nil {
-		return fmt.Errorf("failed decoding response: %w", err)
+		return fmt.Errorf("%w: %w", errResponseNotDecoded, err)
 	}
 
 	return nil

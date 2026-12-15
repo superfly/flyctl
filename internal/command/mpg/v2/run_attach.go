@@ -195,10 +195,15 @@ func RunAttach(ctx context.Context, clusterID string) error {
 	err = tracing.WorkflowPhase(ctx, "set_connection_secret", func(ctx context.Context) error {
 		return appsecrets.Create(ctx, flapsClient, appName, variableName, connectionUri)
 	})
-	if errors.Is(err, appsecrets.ErrSecretExists) {
+	var saveErr *appsecrets.VersionSaveError
+	switch {
+	case errors.Is(err, appsecrets.ErrSecretExists):
 		return secretAlreadySetError(appName, variableName)
-	}
-	if err != nil {
+	case errors.As(err, &saveErr):
+		// The secret is set: finish the attachment rather than leave a
+		// secret that blocks running attach again.
+		fmt.Fprintf(io.ErrOut, "Warning: %s was set, but saving the app's secrets version locally failed, so a deploy may not see it until you run 'fly secrets sync': %v\n", variableName, err)
+	case err != nil:
 		return err
 	}
 
@@ -331,6 +336,12 @@ func createDatabasePublicFirst(ctx context.Context, flapsClient flapsutil.FlapsC
 func buildConnectionUri(baseUri, user, password, db string) (string, error) {
 	parsedURI, err := url.Parse(baseUri)
 	if err != nil {
+		// The parse error quotes the URI, and with it the cluster's password.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			return "", urlErr.Err
+		}
+
 		return "", err
 	}
 	parsedURI.User = url.UserPassword(user, password)

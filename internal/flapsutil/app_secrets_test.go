@@ -22,6 +22,8 @@ func TestCreateAppSecret(t *testing.T) {
 		wantMissing  bool
 	}{
 		{name: "created", status: http.StatusCreated, body: `{"name":"DATABASE_URL","version":12}`, wantVersion: 12},
+		// The request went through, so the secret exists; only the version is unknown.
+		{name: "created, unreadable answer", status: http.StatusCreated, body: "", wantVersion: 0},
 		{name: "conflict", status: http.StatusConflict, body: `{"error":"already_exists"}`, wantErr: "already_exists", wantConflict: true},
 		{name: "route missing", status: http.StatusNotFound, body: "404 page not found\n", wantMissing: true},
 		{name: "method not allowed", status: http.StatusMethodNotAllowed, wantMissing: true},
