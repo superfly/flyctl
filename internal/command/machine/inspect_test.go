@@ -486,6 +486,20 @@ func TestMetadataSetNeedsAMachineIDWithoutATerminal(t *testing.T) {
 	assert.Empty(t, calls.set)
 }
 
+func TestMetadataSetNamesTheMachineIDOnALookupFailure(t *testing.T) {
+	var calls metadataCalls
+	client := metadataClient(nil, &calls)
+	client.GetFunc = func(context.Context, string, string) (*fly.Machine, error) {
+		return nil, flaps.ErrFlapsNotFound
+	}
+
+	r := runInspect(t, newMetadataSet(), runMetadataSet, client, "team", "gold=1")
+	require.ErrorContains(t, r.err, `could not get machine team`)
+	require.ErrorContains(t, r.err, `the first argument, "team", is read as a machine ID; pass metadata as KEY=VALUE`)
+	assert.Contains(t, flyerr.GetErrorSuggestion(r.err), "fly machine list --app app", "the lookup suggestion is kept")
+	assert.Empty(t, calls.set)
+}
+
 func TestMetadataPlatformKeysNeedYes(t *testing.T) {
 	var calls metadataCalls
 	client := metadataClient(map[string]string{"fly_process_group": "app", "team": "a"}, &calls)

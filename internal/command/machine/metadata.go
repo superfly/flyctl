@@ -339,6 +339,11 @@ func runMetadataSet(ctx context.Context) error {
 
 	machine, ctx, err := selectOneMachine(ctx, "", machineID, machineID != "")
 	if err != nil {
+		if machineID != "" && command.IsLookupNotFound(err) {
+			// The first argument may be a pair typed without "=".
+			return fmt.Errorf("%w (the first argument, %q, is read as a machine ID; pass metadata as KEY=VALUE)", err, machineID)
+		}
+
 		return err
 	}
 	appName := appconfig.NameFromContext(ctx)
