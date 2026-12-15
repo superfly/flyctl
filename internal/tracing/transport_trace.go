@@ -2,6 +2,7 @@ package tracing
 
 import (
 	"crypto/tls"
+	"crypto/x509"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -21,8 +22,20 @@ type transportAttempt struct {
 	connected bool
 	handshake time.Time
 	tlsOK     bool
+	peerCerts []*x509.Certificate
 
 	connect, tls, conn, request, firstByte []attribute.KeyValue
+}
+
+func (a *transportAttempt) matchesHandshake(state tls.ConnectionState) bool {
+	if !a.tlsOK || state.NegotiatedProtocol != "h2" {
+		return a.tlsOK
+	}
+	// Go allocates a new certificate slice per full client handshake, but
+	// caches the certificates themselves. Compare the slice storage locally.
+	// Resumption can share the slice, so omit timings when we can't tell.
+	return !state.DidResume && len(a.peerCerts) > 0 && len(state.PeerCertificates) > 0 &&
+		&a.peerCerts[0] == &state.PeerCertificates[0]
 }
 
 func transportTrace(req *http.Request, span trace.Span) (*httptrace.ClientTrace, func()) {
@@ -100,16 +113,19 @@ func transportTrace(req *http.Request, span trace.Span) (*httptrace.ClientTrace,
 			defer mu.Unlock()
 			if attempt.conn == nil {
 				attempt.handshake = time.Now()
-				attempt.tls, attempt.tlsOK = nil, false
+				attempt.tls, attempt.tlsOK, attempt.peerCerts = nil, false, nil
 			}
 		},
-		TLSHandshakeDone: func(_ tls.ConnectionState, err error) {
+		TLSHandshakeDone: func(state tls.ConnectionState, err error) {
 			mu.Lock()
 			defer mu.Unlock()
 			if attempt.conn != nil || attempt.handshake.IsZero() {
 				return
 			}
 			attempt.tlsOK = err == nil
+			if !state.DidResume && state.NegotiatedProtocol == "h2" {
+				attempt.peerCerts = state.PeerCertificates
+			}
 			attempt.tls = []attribute.KeyValue{
 				elapsedMS("http.client.tls_ms", attempt.handshake),
 				attribute.Bool("http.client.tls_ok", attempt.tlsOK),
@@ -119,6 +135,12 @@ func transportTrace(req *http.Request, span trace.Span) (*httptrace.ClientTrace,
 		GotConn: func(info httptrace.GotConnInfo) {
 			mu.Lock()
 			defer mu.Unlock()
+			if attempt.conn != nil {
+				// HTTP/2 can skip GetConn on the first use of a connection
+				// from the pool, including during a retry.
+				attempt = transportAttempt{start: time.Now()}
+				ambiguousDial = true
+			}
 			conn, isTLS := info.Conn.(*tls.Conn)
 			var state tls.ConnectionState
 			if isTLS {
@@ -134,7 +156,7 @@ func transportTrace(req *http.Request, span trace.Span) (*httptrace.ClientTrace,
 					ambiguousDial = true
 				}
 				attempt.connect, attempt.tls = nil, nil
-			} else if isTLS && !attempt.tlsOK {
+			} else if isTLS && !attempt.matchesHandshake(state) {
 				// A waiter can be the first user of another request's
 				// HTTP/2 connection, even though Reused is false.
 				ambiguousDial = true
