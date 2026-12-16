@@ -287,45 +287,17 @@ func buildManifest(ctx context.Context, parentConfig *appconfig.Config, recovera
 	buildCache.validateHighAvailability(ctx, lp, org.Billable)
 
 	if srcInfo != nil {
-		mpgEnabled, err := managedPostgresEnabled()
-		if err != nil {
-			return nil, nil, err
-		}
-
 		lp.ScannerFamily = srcInfo.Family
+	}
+
+	// Postgres is planned outside the srcInfo check: --db must be honored
+	// even when the scanner found nothing to launch.
+	if err := planPostgres(ctx, lp, planSource, srcInfo, regionCode); err != nil {
+		return nil, nil, err
+	}
+
+	if srcInfo != nil {
 		const scannerSource = "determined from app source"
-		if !flag.GetBool(ctx, "no-db") {
-			switch srcInfo.DatabaseDesired {
-			case scanner.DatabaseKindPostgres:
-				lp.Postgres, err = plan.DefaultPostgres(ctx, lp, mpgEnabled)
-				if err != nil {
-					return nil, nil, err
-				}
-				planSource.postgresSource = scannerSource
-
-				followManagedPostgresRegion(lp, planSource, regionCode)
-			case scanner.DatabaseKindMySQL:
-				// TODO
-			case scanner.DatabaseKindSqlite:
-				// TODO
-			}
-		}
-		// Force Postgres provisioning if --db flag is set. Values like
-		// --db=false normalize to "" and don't force anything; unrecognized
-		// values were already rejected by validatePostgresFlags.
-		dbFlag, dbFlagOK := plan.NormalizeDBFlag(flag.GetString(ctx, "db"))
-		if !dbFlagOK {
-			return nil, nil, fmt.Errorf("invalid value %q for --db flag", flag.GetString(ctx, "db"))
-		}
-		if dbFlag != "" {
-			lp.Postgres, err = plan.DefaultPostgres(ctx, lp, mpgEnabled)
-			if err != nil {
-				return nil, nil, err
-			}
-			planSource.postgresSource = "forced by --db flag"
-
-			followManagedPostgresRegion(lp, planSource, regionCode)
-		}
 		if !flag.GetBool(ctx, "no-redis") && srcInfo.RedisDesired {
 			lp.Redis = plan.DefaultRedis(lp)
 			planSource.redisSource = scannerSource
@@ -348,6 +320,52 @@ func buildManifest(ctx context.Context, parentConfig *appconfig.Config, recovera
 		PlanSource: planSource,
 		Config:     appConfig,
 	}, buildCache, nil
+}
+
+// planPostgres adds Postgres to the plan when the scanner wants it or the
+// --db flag forces it. The flag is checked even when srcInfo is nil (the
+// scanner found no runtime and no Dockerfile), so `fly launch --db=mpg` in
+// a blank directory still plans a database instead of silently dropping
+// the request.
+func planPostgres(ctx context.Context, lp *plan.LaunchPlan, planSource *launchPlanSource, srcInfo *scanner.SourceInfo, regionCode string) error {
+	// Force Postgres provisioning if --db flag is set. Values like
+	// --db=false normalize to "" and don't force anything; unrecognized
+	// values were already rejected by validatePostgresFlags.
+	dbFlag, dbFlagOK := plan.NormalizeDBFlag(flag.GetString(ctx, "db"))
+	if !dbFlagOK {
+		return fmt.Errorf("invalid value %q for --db flag", flag.GetString(ctx, "db"))
+	}
+
+	scannerWantsPostgres := srcInfo != nil && !flag.GetBool(ctx, "no-db") &&
+		srcInfo.DatabaseDesired == scanner.DatabaseKindPostgres
+	if dbFlag == "" && !scannerWantsPostgres {
+		return nil
+	}
+
+	// The feature flag only chooses the default provider.
+	var mpgEnabled bool
+	var err error
+	if dbFlag == "" || dbFlag == "true" {
+		mpgEnabled, err = managedPostgresEnabled()
+		if err != nil {
+			return err
+		}
+	}
+
+	lp.Postgres, err = plan.DefaultPostgres(ctx, lp, mpgEnabled)
+	if err != nil {
+		return err
+	}
+
+	if dbFlag != "" {
+		planSource.postgresSource = "forced by --db flag"
+	} else {
+		planSource.postgresSource = "determined from app source"
+	}
+
+	followManagedPostgresRegion(lp, planSource, regionCode)
+
+	return nil
 }
 
 // Check to see if they own the named app, and if so, prompt them to try deploying instead.
