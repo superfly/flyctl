@@ -23,6 +23,23 @@ import (
 	"github.com/superfly/flyctl/iostreams"
 )
 
+// The form reads vm_memory and can return it without the VM blocks.
+// Send the edited default VM's memory so confirming the form keeps the edit.
+func (state *launchState) prepareWebUIMemory() error {
+	c := state.appConfig.ComputeForGroup("")
+	if !memoryEdited(c, state.originalCompute) || (c.Memory == "" && explicitMemoryMB(c) == 0) {
+		return nil
+	}
+	guest, err := state.appConfig.GuestForCompute(c)
+	if err != nil {
+		return err
+	}
+	state.otherGroupMemoryMB = new(state.Plan.MemoryMB)
+	state.Plan.MemoryMB = guest.MemoryMB
+
+	return nil
+}
+
 // EditInWebUi launches a web-based editor for the app plan
 func (state *launchState) EditInWebUi(ctx context.Context) error {
 	ctx, closeSession := fly.WithCLISessionClient(ctx)
@@ -31,6 +48,9 @@ func (state *launchState) EditInWebUi(ctx context.Context) error {
 	ctx, span := tracing.GetTracer().Start(ctx, "state.edit_in_web_ui")
 	defer span.End()
 
+	if err := state.prepareWebUIMemory(); err != nil {
+		return err
+	}
 	session, err := fly.StartCLISessionContext(ctx, fmt.Sprintf("%s: %s", state2.Hostname(ctx), state.Plan.AppName), map[string]any{
 		"target":   "launch",
 		"metadata": state.Plan,

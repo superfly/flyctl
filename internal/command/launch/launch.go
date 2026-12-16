@@ -497,13 +497,17 @@ func (state *launchState) applyPlanCompute(cfg *appconfig.Config) {
 			compute.CPUs = p.CPUs
 		}
 
-		if p.MemoryMB == 0 || compute.Memory != "" || explicitMemoryMB(compute) != 0 {
+		mb := p.MemoryMB
+		if compute != defaultCompute && state.otherGroupMemoryMB != nil {
+			mb = *state.otherGroupMemoryMB
+		}
+		if mb == 0 || compute.Memory != "" || explicitMemoryMB(compute) != 0 {
 			continue
 		}
-		if preset != nil && p.MemoryMB == preset.MemoryMB {
+		if preset != nil && mb == preset.MemoryMB {
 			continue
 		}
-		compute.Memory = memoryString(p.MemoryMB)
+		compute.Memory = memoryString(mb)
 	}
 }
 
@@ -514,13 +518,18 @@ func explicitMemoryMB(c *appconfig.Compute) int {
 	return c.MemoryMB
 }
 
+func memoryEdited(c, original *appconfig.Compute) bool {
+	return c != nil && original != nil &&
+		(c.Memory != original.Memory || explicitMemoryMB(c) != explicitMemoryMB(original))
+}
+
 // Apply vm_memory even when memory is the only field in [[vm]].
 // Leave explicit edits to the compute's own memory keys alone.
 func updateExistingMemory(c, original *appconfig.Compute, mb int) {
 	if c == nil || c.Memory == "" || mb == 0 {
 		return
 	}
-	if original != nil && (c.Memory != original.Memory || explicitMemoryMB(c) != explicitMemoryMB(original)) {
+	if memoryEdited(c, original) {
 		return
 	}
 
