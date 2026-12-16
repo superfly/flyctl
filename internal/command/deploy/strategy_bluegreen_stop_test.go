@@ -51,6 +51,26 @@ func TestBlueGreenWaitForSlowStopWithoutRestart(t *testing.T) {
 	})
 }
 
+func TestBlueGreenStopTimeoutPreventsDestroy(t *testing.T) {
+	client := &mockFlapsClient{nextMachineID: 1, leases: map[string]struct{}{"2": {}}}
+	bg := newBlueGreenStrategy(client, 1)
+	blueID := bg.blueMachines[0].leasableMachine.Machine().ID
+	synctest.Test(t, func(t *testing.T) {
+		waits := &mock.FlapsClient{WaitFunc: func(ctx context.Context, _, id string, _ ...flaps.WaitOption) error {
+			if id != blueID {
+				return nil
+			}
+			<-ctx.Done()
+
+			return ctx.Err()
+		}}
+		err := bg.Deploy(flapsutil.NewContextWithClient(t.Context(), waits))
+		require.Empty(t, client.destroyCalls)
+		require.ErrorIs(t, err, ErrWaitTimeout)
+		require.ErrorIs(t, err, ErrWaitForStoppedState)
+	})
+}
+
 func TestBlueGreenStopWaitEndsWorkers(t *testing.T) {
 	for _, tc := range []struct {
 		name string

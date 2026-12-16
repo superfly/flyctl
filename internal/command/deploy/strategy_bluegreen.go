@@ -864,7 +864,8 @@ func (bg *blueGreen) WaitForBlueMachinesToBeStopped(ctx context.Context) error {
 		}
 	}
 
-	waitCtx, cancel := context.WithTimeout(ctx, bg.timeout)
+	deadline := time.Now().Add(bg.timeout)
+	waitCtx, cancel := context.WithDeadline(ctx, deadline)
 	defer cancel()
 
 	// Each worker reports once, even if the caller has timed out or aborted.
@@ -897,7 +898,9 @@ func (bg *blueGreen) WaitForBlueMachinesToBeStopped(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if waitCtx.Err() != nil {
+		// Workers with the same deadline can time out before the shared
+		// context's timer runs. Check the deadline before accepting results.
+		if time.Until(deadline) <= 0 {
 			return ErrWaitTimeout
 		}
 		if remaining == 0 {
