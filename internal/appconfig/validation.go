@@ -34,7 +34,6 @@ func (c *Config) Validate(ctx context.Context) (err error, extra_info string) {
 		c.validateDeploySection,
 		c.validateChecksSection,
 		c.validateServicesSection,
-		c.validateServiceChecksHavePort,
 		c.validateProcessesSection,
 		func() (string, error) { return c.validateMachineConversion(ctx) },
 		c.validateComputeMemory,
@@ -197,7 +196,15 @@ func (c *Config) validateServicesSection() (extraInfo string, err error) {
 			}
 		}
 
-		if len(service.Ports) == 0 {
+		// A service check with no explicit port can still use the platform
+		// default. Point out a misplaced check without rejecting that setup.
+		hasChecks := len(service.HTTPChecks) > 0 || len(service.TCPChecks) > 0
+		if hasChecks && service.InternalPort == 0 && len(service.Ports) == 0 {
+			extraInfo += "WARNING: A service defines health checks but has no internal_port. Set internal_port on the matching [[services]] entry.\n"
+			if c.HTTPService != nil && len(service.HTTPChecks) > 0 {
+				extraInfo += "[[services.http_checks]] does not inherit the port from [http_service]. To check that service, use [[http_service.checks]].\n"
+			}
+		} else if len(service.Ports) == 0 {
 			// XXX: Warn about services without ports instead of hard failing so users have time to
 			//      fix fly.toml configuration -- 2024-01-15
 			extraInfo += fmt.Sprintf(
@@ -218,22 +225,6 @@ func (c *Config) validateServicesSection() (extraInfo string, err error) {
 	}
 
 	return extraInfo, err
-}
-
-func (c *Config) validateServiceChecksHavePort() (extraInfo string, err error) {
-	for i, service := range c.AllServices() {
-		hasChecks := len(service.HTTPChecks) > 0 || len(service.TCPChecks) > 0
-		if hasChecks && service.InternalPort == 0 && len(service.Ports) == 0 {
-			extraInfo += fmt.Sprintf(
-				"Service at index %d defines health checks but has no internal_port or ports; "+
-					"define checks under [[http_service.checks]] or in a [[services]] section with an internal_port\n",
-				i,
-			)
-			err = ErrInvalidApplicationConfig
-		}
-	}
-
-	return
 }
 
 func validateServiceCheckDurations(interval, timeout, gracePeriod *fly.Duration, proto string) (extraInfo string) {

@@ -109,30 +109,62 @@ func TestConfig_ValidateMounts(t *testing.T) {
 	require.Contains(t, x, "group 'app' has more than one [[mounts]] section defined")
 }
 
-func TestConfigValidateServiceChecksHavePort(t *testing.T) {
-	newConfig := func() *Config {
-		return &Config{
-			HTTPService: &HTTPService{InternalPort: 8080},
-			Services: []Service{{
-				HTTPChecks: []*ServiceHTTPCheck{{}},
-			}},
-		}
+func TestConfigValidateServiceChecksWithoutPort(t *testing.T) {
+	const (
+		warning   = "defines health checks but has no internal_port"
+		placement = "[[services.http_checks]] does not inherit the port from [http_service]"
+	)
+	for _, tc := range []struct {
+		name, body        string
+		warn, suggestHTTP bool
+	}{
+		{"mixed sections", `[http_service]
+internal_port = 3000
+[[services.http_checks]]
+path = "/ready"`, true, true},
+		{"standalone HTTP", `[[services.http_checks]]
+path = "/ready"`, true, false},
+		{"TCP", `[http_service]
+internal_port = 8080
+[[services.tcp_checks]]
+interval = "30s"`, true, false},
+		{"shorthand", `[http_service]
+internal_port = 8080
+[[http_service.checks]]
+path = "/ready"`, false, false},
+		{"explicit public port", `[[services]]
+[[services.ports]]
+port = 80
+[[services.http_checks]]
+path = "/ready"`, false, false},
+		{"separate service", `[http_service]
+internal_port = 8080
+[[services]]
+internal_port = 8081
+[[services.http_checks]]
+path = "/ready"`, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			require.NoError(t, os.WriteFile("fly.toml", []byte(tc.body), 0o600))
+			cfg, err := LoadConfig("fly.toml")
+			require.NoError(t, err)
+			err, output := cfg.Validate(context.Background())
+			require.NoError(t, err, output)
+			if tc.warn {
+				require.Contains(t, output, warning)
+				require.NotContains(t, output, "Service must expose at least one port")
+			} else {
+				require.NotContains(t, output, warning)
+			}
+			if tc.suggestHTTP {
+				require.Contains(t, output, placement)
+				require.Contains(t, output, "use [[http_service.checks]]")
+			} else {
+				require.NotContains(t, output, placement)
+			}
+		})
 	}
-
-	// A service that only carries health checks and has no port of its own is
-	// the shape produced by mixing [[services.http_checks]] into a config that
-	// already has [http_service]. Validation must reject it instead of silently
-	// producing a broken machine service.
-	cfg := newConfig()
-	err, output := cfg.Validate(context.Background())
-	require.Error(t, err, output)
-	require.Contains(t, output, "defines health checks but has no internal_port or ports")
-
-	// A service with its own internal_port is fine.
-	cfg = newConfig()
-	cfg.Services[0].InternalPort = 8081
-	err, output = cfg.Validate(context.Background())
-	require.NoError(t, err, output)
 }
 
 func TestConfig_ValidateServices(t *testing.T) {
