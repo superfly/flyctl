@@ -63,6 +63,10 @@ func TestBuildkitTransportAttemptTrace(t *testing.T) {
 func TestBuildkitTransportHint(t *testing.T) {
 	for _, tc := range []struct{ msg, stage, reason string }{
 		{"error reading from server: EOF", "server_read", "eof"},
+		{"error reading from server: unexpected EOF", "server_read", "eof"},
+		{"closing transport due to: connection error: desc = \"error reading from server: EOF\", received prior goaway: private", "server_read", "eof"},
+		{"error reading from server: read tcp private: wsarecv: A connection attempt failed because the connected party did not properly respond after a period of time, or established connection failed because connected host has failed to respond.", "server_read", "timeout"},
+		{"connection error: desc = \"transport: Error while dialing: dial tcp private: connectex: No connection could be made because the target machine actively refused it.\"", "dial", "refused"},
 		{"connection error: desc = \"transport: Error while dialing: dial tcp private:443: i/o timeout\"", "dial", "timeout"},
 		{"connection error: desc = \"error reading server preface: EOF\"", "server_preface", "eof"},
 		{"failed to solve: error reading from server: EOF", "", ""},

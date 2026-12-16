@@ -1,10 +1,11 @@
 package imgsrc
 
 import (
+	"strings"
+
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/trace"
-	"strings"
 )
 
 type buildkitTransportSpan struct{ trace.Span }
@@ -14,7 +15,7 @@ type buildkitTransportSpan struct{ trace.Span }
 func (s buildkitTransportSpan) SetStatus(code codes.Code, description string) {
 	if code == codes.Error {
 		if stage, reason := buildkitTransportHint(description); stage != "" {
-			s.Span.SetAttributes(attribute.String("buildkit.rpc.transport_stage", stage), attribute.String("buildkit.rpc.transport_reason", reason))
+			s.SetAttributes(attribute.String("buildkit.rpc.transport_stage", stage), attribute.String("buildkit.rpc.transport_reason", reason))
 		}
 	}
 	s.Span.SetStatus(code, description)
@@ -26,7 +27,14 @@ func buildkitTransportHint(message string) (stage, reason string) {
 	switch {
 	case message == "grpc: the client connection is closing":
 		return "client_close", "closed"
-	case isDepotStatusConnectionLoss(message):
+	case strings.HasPrefix(message, "closing transport due to: connection error: desc = \"error reading from server: "):
+		var ok bool
+		message, _, ok = strings.Cut(message, "\", received prior goaway: ")
+		if !ok {
+			return "", ""
+		}
+		stage = "server_read"
+	case strings.HasPrefix(message, "error reading from server: "):
 		stage = "server_read"
 	case strings.HasPrefix(message, "connection error: desc = \"") && strings.HasSuffix(message, "\""):
 		message = strings.TrimSuffix(strings.TrimPrefix(message, "connection error: desc = \""), "\"")
@@ -44,18 +52,19 @@ func buildkitTransportHint(message string) (stage, reason string) {
 		return "", ""
 	}
 	switch {
-	case strings.HasSuffix(message, ": EOF"):
+	case strings.HasSuffix(message, ": EOF"), strings.HasSuffix(message, ": unexpected EOF"):
 		reason = "eof"
 	case strings.HasSuffix(message, ": connection reset by peer"), strings.HasSuffix(message, "forcibly closed by the remote host."):
 		reason = "reset"
-	case strings.HasSuffix(message, ": connection refused"):
+	case strings.HasSuffix(message, ": connection refused"), strings.HasSuffix(message, "target machine actively refused it."):
 		reason = "refused"
-	case strings.HasSuffix(message, "timeout"), strings.HasSuffix(message, "timed out"), strings.HasSuffix(message, "context deadline exceeded"):
+	case strings.HasSuffix(message, "connected host has failed to respond."), strings.HasSuffix(message, "timeout"), strings.HasSuffix(message, "timed out"), strings.HasSuffix(message, "context deadline exceeded"):
 		reason = "timeout"
 	case strings.HasSuffix(message, "x509: certificate signed by unknown authority"):
 		reason = "unknown_authority"
 	default:
 		reason = "other"
 	}
+
 	return stage, reason
 }
