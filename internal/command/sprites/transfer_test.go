@@ -106,6 +106,41 @@ func TestFilePushDoesNotRetryPermanentWriteFailure(t *testing.T) {
 	assert.Empty(t, sp.files)
 }
 
+func TestFilePushTooLarge(t *testing.T) {
+	api := newSpritesAPI(t)
+	api.addSprite("dev")
+	api.failFSWrite = 1
+	api.failFSWriteStatus = http.StatusRequestEntityTooLarge
+	api.failFSWriteBody = `{"error":{"code":"file_too_large","message":"Too large","details":{"max_bytes":1234}}}`
+	src := localTree(t, map[string]string{"sub/blob": strings.Repeat("x", 1235)})
+
+	e := newEnv(t, newFilePush(), "--sprite", "dev", "--recursive", "--json", src, "/tmp/tree")
+	err := runFilePush(e.ctx, api.session())
+
+	require.ErrorContains(t, err, filepath.Join(src, "sub", "blob"))
+	assert.ErrorContains(t, err, "/tmp/tree/sub/blob")
+	advice := flyerr.GetErrorSuggestion(err)
+	assert.Contains(t, advice, "1,235 bytes")
+	assert.Contains(t, advice, "at most 1,234 bytes")
+	assert.Contains(t, advice, "split")
+	assert.Equal(t, 1, api.fsWriteAttempts)
+	assert.Empty(t, e.out.String())
+}
+
+func TestFilePushUnrelated413(t *testing.T) {
+	api := newSpritesAPI(t)
+	api.addSprite("dev")
+	api.failFSWrite = 1
+	api.failFSWriteStatus = http.StatusRequestEntityTooLarge
+	api.failFSWriteBody = `{"error":{"code":"other","message":"Request rejected","details":{"max_bytes":2}}}`
+	src := localTree(t, map[string]string{"blob": "abc"})
+
+	e := newEnv(t, newFilePush(), "--sprite", "dev", filepath.Join(src, "blob"), "/tmp/blob")
+	err := runFilePush(e.ctx, api.session())
+	require.ErrorContains(t, err, "Request rejected")
+	assert.Empty(t, flyerr.GetErrorSuggestion(err))
+}
+
 func TestFilePushIntoDirectory(t *testing.T) {
 	api := newSpritesAPI(t)
 	sp := api.addSprite("dev")
@@ -507,6 +542,24 @@ func TestFileEditFromStdin(t *testing.T) {
 	assert.Equal(t, "new contents", string(sp.files["/etc/app.conf"].data))
 	assert.Equal(t, "600", sp.files["/etc/app.conf"].mode, "the file keeps its permissions")
 	assert.Contains(t, e.out.String(), "Updated /etc/app.conf")
+}
+
+func TestFileEditTooLargeWithoutLimit(t *testing.T) {
+	api := newSpritesAPI(t)
+	sp := api.addSprite("dev")
+	sp.putFile("/etc/app.conf", "old", "600")
+	api.failFSWrite = 1
+	api.failFSWriteStatus = http.StatusRequestEntityTooLarge
+	api.failFSWriteBody = `{"error":{"code":"file_too_large","message":"Too large"}}`
+
+	e := newEnv(t, newFileEdit(), "--sprite", "dev", "/etc/app.conf")
+	e.in.WriteString("new contents")
+	err := runFileEdit(e.ctx, api.session())
+	require.ErrorContains(t, err, "/etc/app.conf")
+	advice := flyerr.GetErrorSuggestion(err)
+	assert.Contains(t, advice, "12 bytes")
+	assert.NotContains(t, advice, "at most")
+	assert.Equal(t, "old", string(sp.files["/etc/app.conf"].data))
 }
 
 func TestFileEditUnchanged(t *testing.T) {

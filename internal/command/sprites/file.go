@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/dustin/go-humanize"
 	"github.com/google/shlex"
 	"github.com/spf13/cobra"
 	sprites "github.com/superfly/sprites-go"
@@ -196,7 +197,7 @@ func runFileEdit(ctx context.Context, s *session) error {
 	}
 
 	if err := fsys.WriteFileContext(ctx, target.path, edited, info.Mode()); err != nil {
-		return fmt.Errorf("failed to upload %s: %w", target.path, err)
+		return uploadError(err, "", target.path, len(edited))
 	}
 
 	fmt.Fprintf(ios.Out, "Updated %s\n", target.path)
@@ -589,12 +590,35 @@ func pushFile(ctx context.Context, log *transferLog, fsys sprites.FS, local, rem
 	}
 
 	if err := writeFileWithRetry(ctx, fsys, remote, data, info.Mode().Perm()); err != nil {
-		return fmt.Errorf("failed to upload %s to %s: %w", local, remote, err)
+		return uploadError(err, local, remote, len(data))
 	}
 
 	log.copied(remote)
 
 	return nil
+}
+
+func uploadError(err error, local, remote string, size int) error {
+	var apiErr *sprites.APIError
+	if !errors.As(err, &apiErr) || apiErr.ErrorCode != sprites.ErrCodeFileTooLarge {
+		if local == "" {
+			return fmt.Errorf("failed to upload %s: %w", remote, err)
+		}
+
+		return fmt.Errorf("failed to upload %s to %s: %w", local, remote, err)
+	}
+
+	// The SDK's PathError already names the destination.
+	if local != "" {
+		err = fmt.Errorf("failed to upload %s: %w", local, err)
+	}
+
+	reason := fmt.Sprintf("The file is %s bytes", humanize.Comma(int64(size)))
+	if apiErr.MaxBytes > 0 {
+		reason += fmt.Sprintf(" and this write accepts at most %s bytes", humanize.Comma(apiErr.MaxBytes))
+	}
+
+	return flyerr.WithSuggestion(err, reason+". Compress the file or split it into smaller parts and reassemble them on the Sprite.")
 }
 
 func writeFileWithRetry(ctx context.Context, fsys sprites.FS, remote string, data []byte, perm fs.FileMode) error {
