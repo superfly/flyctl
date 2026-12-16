@@ -90,8 +90,13 @@ func TestManifestComposePath(t *testing.T) {
 			saved, err := manifestFromReader(&buf)
 			require.NoError(t, err)
 			require.Equal(t, file, saved.Config.Build.Compose.File)
+			if file == "" {
+				require.Equal(t, "api/compose.yaml", filepath.ToSlash(saved.DetectedComposeFile))
+			} else {
+				require.Empty(t, saved.DetectedComposeFile)
+			}
 			want := "cm9vdA=="
-			if file == "api/compose.yaml" {
+			if file != "compose.yaml" {
 				want = "YXBp"
 			}
 			for _, c := range []*appconfig.Config{cfg, saved.Config} {
@@ -103,7 +108,7 @@ func TestManifestComposePath(t *testing.T) {
 				require.Len(t, input.Config.Containers[0].Files, 1)
 				require.Equal(t, want, *input.Config.Containers[0].Files[0].RawValue)
 			}
-			if file != "api/compose.yaml" {
+			if file == "compose.yaml" {
 				return
 			}
 			// A missing file on resume must not switch to the root Compose file.

@@ -45,6 +45,51 @@ func (d Directory) Read(base, name string) ([]byte, error) {
 	return d.read(base, name, maxFileSize)
 }
 
+// FindConfig looks beside the application config first, then in the project
+// root. Keep the returned path relative so a manifest can move with the project.
+func (d Directory) FindConfig(configPath string, names []string) (string, error) {
+	if d.StoredRelease {
+		return "", errors.New("stored release cannot select local files")
+	}
+	dir := d.dir
+	if dir == "" {
+		dir = "."
+	}
+	path, err := d.projectPath(dir, configPath)
+	if err != nil {
+		return "", err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+
+	base, _ := filepath.Split(path)
+	for {
+		// Resolve parent links under the project, including absolute links to
+		// directories inside it. Leave the filename itself for ReadConfig.
+		parent, err := d.resolveLinks(root, base)
+		if err != nil {
+			return "", fmt.Errorf("project directory %q: %w", base, err)
+		}
+		if parent != "" {
+			parent += string(filepath.Separator)
+		}
+		for _, name := range names {
+			if _, err := root.Lstat(parent + name); err == nil {
+				return base + name, nil
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return "", err
+			}
+		}
+		if base == "" {
+			return "", nil
+		}
+		base = ""
+	}
+}
+
 // ReadConfig reads a Compose or Machine config selected by the project.
 func (d Directory) ReadConfig(name string) ([]byte, error) {
 	return d.read(".", name, maxConfigSize)

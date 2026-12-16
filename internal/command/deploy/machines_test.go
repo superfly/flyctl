@@ -774,18 +774,18 @@ func TestMachineFilesReleaseRoundTrip(t *testing.T) {
 		require.ErrorContains(t, err, "local fly.toml")
 		require.Empty(t, reloaded.Build.Compose.File)
 		require.NoError(t, reloaded.WriteToFile("api/fly.toml"))
-		for _, tc := range []struct{ dir, path, image string }{
-			{".", "api/fly.toml", "root"},
-			{"api", "fly.toml", "nested"},
+		for _, tc := range []struct{ dir, path string }{
+			{".", "api/fly.toml"},
+			{"api", "fly.toml"},
 		} {
-			t.Run(tc.image, func(t *testing.T) {
+			t.Run(tc.path, func(t *testing.T) {
 				t.Chdir(tc.dir)
 				saved, err := appconfig.LoadConfig(tc.path)
 				require.NoError(t, err)
 				m, err := saved.ToMachineConfig("app", nil)
 				require.NoError(t, err)
 				require.Len(t, m.Containers, 1)
-				require.Equal(t, tc.image, m.Containers[0].Image)
+				require.Equal(t, "nested", m.Containers[0].Image)
 			})
 		}
 		t.Chdir(t.TempDir())

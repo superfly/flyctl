@@ -35,12 +35,13 @@ func selectComposeSource(ctx context.Context, cfg *appconfig.Config) (composeSou
 		flag.GetString(ctx, "image") != "" || flag.GetString(ctx, "dockerfile") != "" || flag.GetBool(ctx, "nixpacks") {
 		return composeSource{}, nil
 	}
-	if cfg.IsStoredRelease() {
-		return composeSource{}, fmt.Errorf("stored release cannot load Compose files. Deploy with a local fly.toml")
+	cfg.SetWorkingDirectory(state.WorkingDirectory(ctx))
+	path, err := cfg.DetectComposeFile()
+	if err != nil {
+		return composeSource{}, err
 	}
-	path := cfg.DetectComposeFile()
-	if path == "" {
-		return composeSource{}, fmt.Errorf("no Compose file found for [build.compose]")
+	if b.Compose.File == "" {
+		cfg.DetectedComposeFile = path
 	}
 	project := projectfile.WorkingDirectory(state.WorkingDirectory(ctx))
 	doc, err := containerconfig.ReadComposeFile(project, path)

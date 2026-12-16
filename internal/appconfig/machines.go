@@ -261,14 +261,9 @@ func (c *Config) updateMachineConfig(src *fly.MachineConfig) (*fly.MachineConfig
 	}
 
 	// Parse container configuration (machine config or compose file) directly into mConfig
-	// Compose selection is relative to the deploy working directory, even
-	// with --config. Bind mounts are relative to the selected Compose file.
-	composePath := ""
-	if c.Build != nil && c.Build.Compose != nil {
-		if c.IsStoredRelease() {
-			return nil, fmt.Errorf("stored release cannot load Compose files. Deploy with a local fly.toml")
-		}
-		composePath = c.DetectComposeFile()
+	composePath, err := c.DetectComposeFile()
+	if err != nil {
+		return nil, err
 	}
 	if err := containerconfig.ParseContainerConfig(mConfig, c.projectDir, composePath, appMachineConfig, c.Container, c.fileOverrides); err != nil {
 		return nil, err

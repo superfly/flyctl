@@ -9,6 +9,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
+	"github.com/superfly/flyctl/internal/build/imgsrc"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/launchdarkly"
 	"github.com/superfly/flyctl/internal/mock"
@@ -158,33 +159,67 @@ func TestComposeBuildProjectBoundary(t *testing.T) {
 	require.ErrorContains(t, err, "stored release")
 }
 
+func TestComposeAutoDetection(t *testing.T) {
+	ctx, _ := composeProject(t, "  app: {image: 'nested:1'}")
+	require.NoError(t, os.WriteFile("nested/fly.toml", []byte("app='sample'\n[build.compose]\n"), 0o600))
+	cfg, err := appconfig.LoadConfig("nested/fly.toml")
+	require.NoError(t, err)
+	img, _, err := determineImage(ctx, &flaps.App{}, cfg, false, false, nil, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, "nested:1", img.Tag)
+
+	// A different file appearing after image selection must not replace it.
+	require.NoError(t, os.WriteFile("compose.yaml", []byte("services:\n  app: {image: 'root:1'}\n"), 0o600))
+	require.NoError(t, os.Rename("nested/compose.yml", "nested/moved.yml"))
+	_, err = cfg.ToMachineConfig("app", nil)
+	require.ErrorIs(t, err, os.ErrNotExist)
+
+	// Fresh deployments still support projects with only a root Compose file.
+	cfg, err = appconfig.LoadConfig("nested/fly.toml")
+	require.NoError(t, err)
+	img, _, err = determineImage(ctx, &flaps.App{}, cfg, false, false, nil, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, "root:1", img.Tag)
+}
+
 func TestComposeBuildOptions(t *testing.T) {
 	for _, args := range []string{
 		"{MODE: prod, COUNT: 3, FLAG: true, EMPTY: '', DATA: 'a=b', UNSET: null}",
 		"['MODE=prod', 'COUNT=3', 'FLAG=true', 'EMPTY=', 'DATA=a=b', UNSET]",
 	} {
-		ctx, cfg := composeProject(t, "  app: {build: {target: runtime, args: "+args+"}}")
+		ctx, cfg := composeProject(t, "  app: {build: {context: api, dockerfile: custom, target: runtime, args: "+args+"}}")
 		t.Setenv("UNSET", "local-only")
-		require.NoError(t, os.WriteFile("nested/Dockerfile", []byte("FROM scratch AS runtime"), 0o600))
-		source, err := selectComposeSource(ctx, cfg)
+		require.NoError(t, os.Mkdir("nested/api", 0o700))
+		require.NoError(t, os.WriteFile("Dockerfile", []byte("FROM unrelated"), 0o600))
+		path, err := filepath.Abs("nested/api/custom")
 		require.NoError(t, err)
-		opts, err := validateImageInputs(ctx, cfg, source)
-		require.NoError(t, err)
+		require.NoError(t, os.WriteFile(path, []byte("FROM scratch AS runtime"), 0o600))
+		options := func() imgsrc.ImageOptions {
+			t.Helper()
+			source, err := selectComposeSource(ctx, cfg)
+			require.NoError(t, err)
+			opts, err := validateImageInputs(ctx, cfg, source)
+			require.NoError(t, err)
+			require.Equal(t, filepath.Dir(path), opts.WorkingDir)
+			require.Equal(t, path, opts.DockerfilePath)
+
+			return opts
+		}
+		opts := options()
 		require.Equal(t, "runtime", opts.Target)
 		require.Equal(t, map[string]string{"MODE": "prod", "COUNT": "3", "FLAG": "true", "EMPTY": "", "DATA": "a=b"}, opts.BuildArgs)
 
 		cfg.Build.Args = map[string]string{"MODE": "config", "COUNT": "4"}
 		require.NoError(t, flag.FromContext(ctx).Set("build-arg", "COUNT=5"))
 		require.NoError(t, flag.FromContext(ctx).Set("build-target", "debug"))
-		opts, err = validateImageInputs(ctx, cfg, source)
-		require.NoError(t, err)
+		opts = options()
 		require.Equal(t, "debug", opts.Target)
 		require.Equal(t, map[string]string{"MODE": "config", "COUNT": "5", "FLAG": "true", "EMPTY": "", "DATA": "a=b"}, opts.BuildArgs)
 		require.Equal(t, map[string]string{"MODE": "config", "COUNT": "4"}, cfg.Build.Args)
 		cfg.Build.DockerBuildTarget = "configured"
-		opts, err = validateImageInputs(ctx, cfg, source)
-		require.NoError(t, err)
-		require.Equal(t, "configured", opts.Target)
+		require.Equal(t, "configured", options().Target)
+		require.NoError(t, flag.FromContext(ctx).Set("build-target", ""))
+		require.Equal(t, "configured", options().Target)
 	}
 }
 

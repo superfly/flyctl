@@ -7,8 +7,6 @@ import (
 	"encoding/base64"
 	"fmt"
 	"net/url"
-	"os"
-	"path/filepath"
 	"reflect"
 	"slices"
 
@@ -100,6 +98,11 @@ type Config struct {
 
 	// Path to application configuration file, usually fly.toml.
 	configFilePath string
+	flattened      bool
+
+	// Pin the file selected for this deploy without changing fly.toml or the
+	// stored release. A deploy manifest carries this path separately.
+	DetectedComposeFile string `toml:"-" json:"-"`
 
 	// Set when it fails to unmarshal fly.toml into Config
 	v2UnmarshalError error
@@ -487,24 +490,28 @@ func (c *Config) DeployStrategy() string {
 	return c.Deploy.Strategy
 }
 
-// DetectComposeFile returns Build.Compose.File if set, otherwise looks for
-// well-known compose filenames in the directory containing the config file.
-// Returns the first found filename or empty string.
-func (c *Config) DetectComposeFile() string {
-	// If compose file is explicitly set, return it
-	if c.Build != nil && c.Build.Compose != nil && c.Build.Compose.File != "" {
-		return c.Build.Compose.File
+// DetectComposeFile keeps explicit paths project-relative. For automatic
+// discovery, prefer a Compose file beside fly.toml over one at the root.
+func (c *Config) DetectComposeFile() (string, error) {
+	if c.Build == nil || c.Build.Compose == nil {
+		return "", nil
+	}
+	if c.IsStoredRelease() {
+		return "", fmt.Errorf("stored release cannot load Compose files. Deploy with a local fly.toml")
+	}
+	if file := c.Build.Compose.File; file != "" {
+		return file, nil
+	}
+	if c.DetectedComposeFile != "" {
+		return c.DetectedComposeFile, nil
+	}
+	path, err := c.projectDir.FindConfig(c.configFilePath, WellKnownComposeFilenames)
+	if err != nil {
+		return "", err
+	}
+	if path == "" {
+		return "", fmt.Errorf("no Compose file found for [build.compose]")
 	}
 
-	// Otherwise, detect well-known filenames
-	configDir := filepath.Dir(c.configFilePath)
-
-	for _, filename := range WellKnownComposeFilenames {
-		path := filepath.Join(configDir, filename)
-		if _, err := os.Stat(path); err == nil {
-			return filename
-		}
-	}
-
-	return ""
+	return path, nil
 }
