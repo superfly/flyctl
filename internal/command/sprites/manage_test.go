@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,7 +16,10 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flyerr"
@@ -611,11 +615,20 @@ func TestListWatchStopsWhenCancelled(t *testing.T) {
 	assert.Contains(t, e.out.String(), "Press Ctrl+C to stop")
 }
 
+// Ensure a missing target records strict delete intent without exporting the Sprite name.
 func TestDestroyUnknownSprite(t *testing.T) {
 	api := newSpritesAPI(t)
 
 	e := newEnv(t, newDestroy(), "--force", "ghost")
-	require.ErrorContains(t, runDestroy(e.ctx, api.session()), "failed to destroy sprite")
+	recording := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recording))
+	ctx, span := tp.Tracer("test").Start(e.ctx, "cmd.sprites.destroy")
+	require.ErrorContains(t, runDestroy(ctx, api.session()), "failed to destroy sprite")
+	span.End()
+	attrs := recording.Ended()[0].Attributes()
+	assert.Contains(t, attrs, attribute.String("sprites.delete.intent", "explicit"))
+	assert.Contains(t, attrs, attribute.Bool("sprites.delete.accept_absent", false))
+	assert.NotContains(t, fmt.Sprint(attrs), "ghost")
 }
 
 func TestDestroyKeepsParentDirectorySpriteFile(t *testing.T) {
