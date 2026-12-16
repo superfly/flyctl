@@ -44,6 +44,9 @@ func RunBackupList(ctx context.Context, clusterID string) error {
 	}
 
 	if len(backups) == 0 {
+		if cfg.JSONOutput {
+			return render.JSON(out, []mpgv2.ClusterBackup{})
+		}
 		fmt.Fprintf(out, "No backups found for cluster %s\n", clusterID)
 
 		return nil
@@ -73,6 +76,9 @@ func RunBackupList(ctx context.Context, clusterID string) error {
 	}
 
 	if len(filteredBackups) == 0 {
+		if cfg.JSONOutput {
+			return render.JSON(out, []mpgv2.ClusterBackup{})
+		}
 		fmt.Fprintf(out, "No backups found for cluster %s in the last 24 hours (use --all to see all backups)\n", clusterID)
 
 		return nil
