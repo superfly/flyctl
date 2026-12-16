@@ -109,6 +109,64 @@ func TestConfig_ValidateMounts(t *testing.T) {
 	require.Contains(t, x, "group 'app' has more than one [[mounts]] section defined")
 }
 
+func TestConfigValidateServiceChecksWithoutPort(t *testing.T) {
+	const (
+		warning   = "defines health checks but has no internal_port"
+		placement = "[[services.http_checks]] does not inherit the port from [http_service]"
+	)
+	for _, tc := range []struct {
+		name, body        string
+		warn, suggestHTTP bool
+	}{
+		{"mixed sections", `[http_service]
+internal_port = 3000
+[[services.http_checks]]
+path = "/ready"`, true, true},
+		{"standalone HTTP", `[[services.http_checks]]
+path = "/ready"`, true, false},
+		{"TCP", `[http_service]
+internal_port = 8080
+[[services.tcp_checks]]
+interval = "30s"`, true, false},
+		{"shorthand", `[http_service]
+internal_port = 8080
+[[http_service.checks]]
+path = "/ready"`, false, false},
+		{"explicit public port", `[[services]]
+[[services.ports]]
+port = 80
+[[services.http_checks]]
+path = "/ready"`, false, false},
+		{"separate service", `[http_service]
+internal_port = 8080
+[[services]]
+internal_port = 8081
+[[services.http_checks]]
+path = "/ready"`, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			require.NoError(t, os.WriteFile("fly.toml", []byte(tc.body), 0o600))
+			cfg, err := LoadConfig("fly.toml")
+			require.NoError(t, err)
+			err, output := cfg.Validate(context.Background())
+			require.NoError(t, err, output)
+			if tc.warn {
+				require.Contains(t, output, warning)
+				require.NotContains(t, output, "Service must expose at least one port")
+			} else {
+				require.NotContains(t, output, warning)
+			}
+			if tc.suggestHTTP {
+				require.Contains(t, output, placement)
+				require.Contains(t, output, "use [[http_service.checks]]")
+			} else {
+				require.NotContains(t, output, placement)
+			}
+		})
+	}
+}
+
 func TestConfig_ValidateServices(t *testing.T) {
 	cfg, err := LoadConfig("./testdata/validate-services.toml")
 	require.NoError(t, err)
