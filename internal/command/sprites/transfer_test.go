@@ -104,6 +104,7 @@ func TestFilePushDoesNotRetryPermanentWriteFailure(t *testing.T) {
 	err := runFilePush(e.ctx, api.session())
 
 	require.ErrorContains(t, err, "invalid path")
+	assert.NotContains(t, err.Error(), "HTTP 400")
 	assert.Equal(t, 1, api.fsWriteAttempts)
 	assert.Empty(t, sp.files)
 }
@@ -149,7 +150,7 @@ func TestFilePushUnrelated413(t *testing.T) {
 
 	e := newEnv(t, newFilePush(), "--sprite", "dev", filepath.Join(src, "blob"), "/tmp/blob")
 	err := runFilePush(e.ctx, api.session())
-	require.ErrorContains(t, err, "Request rejected")
+	require.ErrorContains(t, err, "Request rejected (HTTP 413)")
 	assert.Empty(t, flyerr.GetErrorSuggestion(err))
 }
 

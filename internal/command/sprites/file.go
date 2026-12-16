@@ -600,7 +600,16 @@ func pushFile(ctx context.Context, log *transferLog, fsys sprites.FS, local, rem
 
 func uploadError(err error, local, remote string, size int) error {
 	var apiErr *sprites.APIError
-	if !errors.As(err, &apiErr) || apiErr.ErrorCode != sprites.ErrCodeFileTooLarge {
+	// A structured message replaces the SDK's HTTP status. Leave legacy
+	// string errors, which have no code, as they were.
+	if errors.As(err, &apiErr) && apiErr.ErrorCode != "" && apiErr.StatusCode != 0 {
+		status := fmt.Sprintf("HTTP %d", apiErr.StatusCode)
+		if !strings.Contains(apiErr.Message, status) {
+			err = fmt.Errorf("%w (%s)", err, status)
+		}
+	}
+
+	if apiErr == nil || apiErr.ErrorCode != sprites.ErrCodeFileTooLarge {
 		if local == "" {
 			return fmt.Errorf("failed to upload %s: %w", remote, err)
 		}
@@ -613,11 +622,6 @@ func uploadError(err error, local, remote string, size int) error {
 		err = fmt.Errorf("failed to upload %s: %w", local, err)
 	}
 
-	// Without a server message the SDK already prints the HTTP status.
-	status := fmt.Sprintf("HTTP %d", apiErr.StatusCode)
-	if apiErr.StatusCode != 0 && !strings.Contains(apiErr.Message, status) {
-		err = fmt.Errorf("%w (%s)", err, status)
-	}
 	if apiErr.RequestID != "" {
 		err = fmt.Errorf("%w\nfly-request-id: %s", err, apiErr.RequestID)
 	}
