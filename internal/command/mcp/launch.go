@@ -31,7 +31,7 @@ or use ` + "`--image`" + ` to run an image's own entrypoint and CMD.
 The app is created with ` + "`fly launch --yes --no-deploy`" + ` and then deployed
 to a single Machine, which suspends when idle unless you change
 ` + "`--auto-stop`" + `. The app is named after ` + "`--name`" + `, else ` + "`--server`" + `, else a
-name derived from the command, and gets a random suffix if that name is
+name derived from the command or image, and gets a random suffix if that name is
 taken. This creates billable resources; remove them with
 ` + "`fly mcp destroy`" + `.
 
@@ -142,6 +142,60 @@ authentication.
 	return cmd
 }
 
+// deriveMCPServerName picks a default server (and app) name from the command
+// being launched, or from the image when the image's entrypoint is the whole
+// command and there is no CMD to derive from. Without the image fallback,
+// every entrypoint-only image was named "fly-mcp", so launching a second one
+// replaced the first one's entry in the client config.
+func deriveMCPServerName(cmdParts []string, image string) string {
+	ignoreWords := []string{"npx", "uvx", "-y", "--yes", "go", "run"}
+
+	for _, w := range cmdParts {
+		if slices.Contains(ignoreWords, w) {
+			continue
+		}
+		if name := lastNameSegment(w); name != "" {
+			return name
+		}
+	}
+
+	// flyio/mcp is the generic wrapper image used for --setup launches; its
+	// name says nothing about the server being launched.
+	if image != "" && image != "flyio/mcp" {
+		if name := lastNameSegment(image); name != "" {
+			return name
+		}
+	}
+
+	return "fly-mcp"
+}
+
+// lastNameSegment reduces a package or image reference to its final name
+// segment: "@modelcontextprotocol/server-memory@1.2.3" and
+// "ghcr.io/acme/weather-mcp:v2" become "server-memory" and "weather-mcp".
+func lastNameSegment(ref string) string {
+	// Drop a version or digest suffix. The last "@" is the separator, so a
+	// leading scope "@" survives.
+	if at := strings.LastIndex(ref, "@"); at > 0 {
+		ref = ref[:at]
+	}
+	if slash := strings.LastIndex(ref, "/"); slash != -1 {
+		ref = ref[slash+1:]
+	}
+	// Drop an image tag. This runs after the slash trim, so a registry port
+	// ("localhost:5000/weather-mcp") is already gone.
+	if colon := strings.Index(ref, ":"); colon != -1 {
+		ref = ref[:colon]
+	}
+
+	split := regexp.MustCompile(`[-\w]+`).FindAllString(ref, -1)
+	if len(split) == 0 {
+		return ""
+	}
+
+	return split[len(split)-1]
+}
+
 func runLaunch(ctx context.Context) error {
 	log := logger.FromContext(ctx)
 
@@ -201,26 +255,7 @@ func runLaunch(ctx context.Context) error {
 	}
 
 	if serverName == "" {
-		serverName = "fly-mcp"
-
-		ignoreWords := []string{"npx", "uvx", "-y", "--yes", "go", "run"}
-
-		for _, w := range cmdParts {
-			if !slices.Contains(ignoreWords, w) {
-				if at := strings.Index(w, "@"); at != -1 {
-					w = w[:at]
-				}
-
-				re := regexp.MustCompile(`[-\w]+`)
-				split := re.FindAllString(w, -1)
-
-				if len(split) > 0 {
-					serverName = split[len(split)-1]
-
-					break
-				}
-			}
-		}
+		serverName = deriveMCPServerName(cmdParts, image)
 	}
 
 	// Create a temporary directory

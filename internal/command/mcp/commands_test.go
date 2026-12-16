@@ -613,6 +613,28 @@ func TestLaunchImageWithoutCmd(t *testing.T) {
 	require.Equal(t, "deploy", (*calls)[2][0])
 }
 
+func TestDeriveMCPServerName(t *testing.T) {
+	for _, tc := range []struct {
+		cmdParts []string
+		image    string
+		want     string
+	}{
+		{[]string{"npx", "-y", "@modelcontextprotocol/server-memory"}, "", "server-memory"},
+		{[]string{"npx", "-y", "@modelcontextprotocol/server-memory@1.2.3"}, "", "server-memory"},
+		{[]string{"uvx", "mcp-server-fetch"}, "", "mcp-server-fetch"},
+		// An entrypoint-only image has no CMD to derive from, so the image
+		// names the server instead of every such launch sharing "fly-mcp".
+		{nil, "ghcr.io/acme/weather-mcp:v2", "weather-mcp"},
+		{nil, "weather-mcp", "weather-mcp"},
+		{nil, "localhost:5000/acme/weather-mcp@sha256:abc123", "weather-mcp"},
+		{[]string{}, "flyio/mcp", "fly-mcp"},
+		{nil, "", "fly-mcp"},
+	} {
+		require.Equal(t, tc.want, deriveMCPServerName(tc.cmdParts, tc.image),
+			"cmdParts=%v image=%q", tc.cmdParts, tc.image)
+	}
+}
+
 func TestLaunchWithoutClientConfiguresAuthentication(t *testing.T) {
 	calls := recordFlyctl(t)
 	t.Chdir(t.TempDir())
