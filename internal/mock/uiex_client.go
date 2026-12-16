@@ -40,15 +40,30 @@ type UiexClient struct {
 	RequestMPPChallengeFunc  func(ctx context.Context, orgSlug string, dollars int) (*uiex.MPPChallenge, error)
 	PayMPPFunc               func(ctx context.Context, orgSlug string, dollars int, challenge *uiex.MPPChallenge, spt string) (*uiex.MPPPurchase, error)
 
-	ListDeploymentsFunc        func(ctx context.Context, appName string, limit int, before int64) (*uiex.DeploymentPage, error)
-	GetDeploymentFunc          func(ctx context.Context, appName, id string, wait time.Duration) (*uiex.Deployment, error)
-	GetDeploymentLogsFunc      func(ctx context.Context, appName, id string, q uiex.DeploymentLogsQuery) (*uiex.DeploymentLogs, error)
-	GetDeploymentDiagnosisFunc func(ctx context.Context, appName, id string, lines int) (string, error)
-	CreateDeploymentFunc       func(ctx context.Context, appName string, in uiex.CreateDeploymentRequest) (*uiex.Deployment, error)
-	RetryDeploymentFunc        func(ctx context.Context, appName, id string) (*uiex.Deployment, error)
-	CancelDeploymentFunc       func(ctx context.Context, appName, id string) (*uiex.Deployment, error)
-	GetDeploymentSourceFunc    func(ctx context.Context, appName string) (*uiex.DeploymentSource, error)
-	UpdateDeploymentSourceFunc func(ctx context.Context, appName string, in uiex.UpdateDeploymentSourceRequest) (*uiex.DeploymentSource, error)
+	ListDeploymentsFunc         func(ctx context.Context, appName string, limit int, before int64) (*uiex.DeploymentPage, error)
+	GetDeploymentFunc           func(ctx context.Context, appName, id string, wait time.Duration) (*uiex.Deployment, error)
+	GetDeploymentLogsFunc       func(ctx context.Context, appName, id string, q uiex.DeploymentLogsQuery) (*uiex.DeploymentLogs, error)
+	GetDeploymentDiagnosisFunc  func(ctx context.Context, appName, id string, lines int) (string, error)
+	CreateDeploymentFunc        func(ctx context.Context, appName string, in uiex.CreateDeploymentRequest) (*uiex.Deployment, error)
+	RetryDeploymentFunc         func(ctx context.Context, appName, id string) (*uiex.Deployment, error)
+	CancelDeploymentFunc        func(ctx context.Context, appName, id string) (*uiex.Deployment, error)
+	GetDeploymentSourceFunc     func(ctx context.Context, appName string) (*uiex.DeploymentSource, error)
+	UpdateDeploymentSourceFunc  func(ctx context.Context, appName string, in uiex.UpdateDeploymentSourceRequest) (*uiex.DeploymentSource, error)
+	GetPreviewSettingsFunc      func(ctx context.Context, appName string) (*uiex.PreviewSettings, error)
+	UpdatePreviewSettingsFunc   func(ctx context.Context, appName string, update uiex.PreviewSettingsUpdate) (*uiex.PreviewSettings, error)
+	ListPreviewsFunc            func(ctx context.Context, appName string) ([]uiex.Preview, error)
+	GetPreviewFunc              func(ctx context.Context, appName string, pr int, wait int) (*uiex.Preview, error)
+	RebuildPreviewFunc          func(ctx context.Context, appName string, pr int, freshBaseline bool) (*uiex.Preview, error)
+	ApprovePreviewFunc          func(ctx context.Context, appName string, pr int, sha string) (*uiex.Preview, error)
+	BuildPreviewFunc            func(ctx context.Context, appName string, pr int) (*uiex.Preview, error)
+	RemovePreviewFunc           func(ctx context.Context, appName string, pr int) error
+	RemoveAllPreviewsFunc       func(ctx context.Context, appName string) (int, error)
+	ListPreviewPullRequestsFunc func(ctx context.Context, appName string) ([]uiex.PreviewPullRequest, error)
+	GetPreviewBuildFunc         func(ctx context.Context, appName string, id int64) (*uiex.PreviewBuild, error)
+	GetPreviewBaselineFunc      func(ctx context.Context, appName string) (*uiex.PreviewBaseline, error)
+	RebuildPreviewBaselineFunc  func(ctx context.Context, appName string) (*uiex.PreviewBuild, error)
+	CleanUpPreviewsFunc         func(ctx context.Context, appName string) error
+	CheckPreviewConfigFunc      func(ctx context.Context, appName string, in uiex.PreviewConfigCheckRequest) (*uiex.PreviewConfigCheck, error)
 }
 
 func (m *UiexClient) BaseURL() *url.URL {
@@ -313,4 +328,124 @@ func (m *UiexClient) UpdateDeploymentSource(ctx context.Context, appName string,
 	}
 
 	return &uiex.DeploymentSource{}, nil
+}
+
+func (m *UiexClient) GetPreviewSettings(ctx context.Context, appName string) (*uiex.PreviewSettings, error) {
+	if m.GetPreviewSettingsFunc != nil {
+		return m.GetPreviewSettingsFunc(ctx, appName)
+	}
+
+	return &uiex.PreviewSettings{}, nil
+}
+
+func (m *UiexClient) UpdatePreviewSettings(ctx context.Context, appName string, update uiex.PreviewSettingsUpdate) (*uiex.PreviewSettings, error) {
+	if m.UpdatePreviewSettingsFunc != nil {
+		return m.UpdatePreviewSettingsFunc(ctx, appName, update)
+	}
+
+	return &uiex.PreviewSettings{}, nil
+}
+
+func (m *UiexClient) ListPreviews(ctx context.Context, appName string) ([]uiex.Preview, error) {
+	if m.ListPreviewsFunc != nil {
+		return m.ListPreviewsFunc(ctx, appName)
+	}
+
+	return []uiex.Preview{}, nil
+}
+
+func (m *UiexClient) GetPreview(ctx context.Context, appName string, pr int, wait int) (*uiex.Preview, error) {
+	if m.GetPreviewFunc != nil {
+		return m.GetPreviewFunc(ctx, appName, pr, wait)
+	}
+
+	return &uiex.Preview{PRNumber: pr}, nil
+}
+
+func (m *UiexClient) RebuildPreview(ctx context.Context, appName string, pr int, freshBaseline bool) (*uiex.Preview, error) {
+	if m.RebuildPreviewFunc != nil {
+		return m.RebuildPreviewFunc(ctx, appName, pr, freshBaseline)
+	}
+
+	return &uiex.Preview{PRNumber: pr}, nil
+}
+
+func (m *UiexClient) ApprovePreview(ctx context.Context, appName string, pr int, sha string) (*uiex.Preview, error) {
+	if m.ApprovePreviewFunc != nil {
+		return m.ApprovePreviewFunc(ctx, appName, pr, sha)
+	}
+
+	return &uiex.Preview{PRNumber: pr}, nil
+}
+
+func (m *UiexClient) BuildPreview(ctx context.Context, appName string, pr int) (*uiex.Preview, error) {
+	if m.BuildPreviewFunc != nil {
+		return m.BuildPreviewFunc(ctx, appName, pr)
+	}
+
+	return &uiex.Preview{PRNumber: pr}, nil
+}
+
+func (m *UiexClient) RemovePreview(ctx context.Context, appName string, pr int) error {
+	if m.RemovePreviewFunc != nil {
+		return m.RemovePreviewFunc(ctx, appName, pr)
+	}
+
+	return nil
+}
+
+func (m *UiexClient) RemoveAllPreviews(ctx context.Context, appName string) (int, error) {
+	if m.RemoveAllPreviewsFunc != nil {
+		return m.RemoveAllPreviewsFunc(ctx, appName)
+	}
+
+	return 0, nil
+}
+
+func (m *UiexClient) ListPreviewPullRequests(ctx context.Context, appName string) ([]uiex.PreviewPullRequest, error) {
+	if m.ListPreviewPullRequestsFunc != nil {
+		return m.ListPreviewPullRequestsFunc(ctx, appName)
+	}
+
+	return []uiex.PreviewPullRequest{}, nil
+}
+
+func (m *UiexClient) GetPreviewBuild(ctx context.Context, appName string, id int64) (*uiex.PreviewBuild, error) {
+	if m.GetPreviewBuildFunc != nil {
+		return m.GetPreviewBuildFunc(ctx, appName, id)
+	}
+
+	return &uiex.PreviewBuild{ID: id}, nil
+}
+
+func (m *UiexClient) GetPreviewBaseline(ctx context.Context, appName string) (*uiex.PreviewBaseline, error) {
+	if m.GetPreviewBaselineFunc != nil {
+		return m.GetPreviewBaselineFunc(ctx, appName)
+	}
+
+	return &uiex.PreviewBaseline{}, nil
+}
+
+func (m *UiexClient) RebuildPreviewBaseline(ctx context.Context, appName string) (*uiex.PreviewBuild, error) {
+	if m.RebuildPreviewBaselineFunc != nil {
+		return m.RebuildPreviewBaselineFunc(ctx, appName)
+	}
+
+	return &uiex.PreviewBuild{}, nil
+}
+
+func (m *UiexClient) CleanUpPreviews(ctx context.Context, appName string) error {
+	if m.CleanUpPreviewsFunc != nil {
+		return m.CleanUpPreviewsFunc(ctx, appName)
+	}
+
+	return nil
+}
+
+func (m *UiexClient) CheckPreviewConfig(ctx context.Context, appName string, in uiex.PreviewConfigCheckRequest) (*uiex.PreviewConfigCheck, error) {
+	if m.CheckPreviewConfigFunc != nil {
+		return m.CheckPreviewConfigFunc(ctx, appName, in)
+	}
+
+	return &uiex.PreviewConfigCheck{Valid: true}, nil
 }
