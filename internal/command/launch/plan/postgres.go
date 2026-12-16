@@ -88,15 +88,7 @@ func DefaultPostgres(ctx context.Context, plan *LaunchPlan, mpgEnabled bool) (Po
 				return createManagedPostgresPlan(ctx, plan, "basic"), nil
 			}
 
-			// Only automatic selection may fall back to unmanaged Postgres.
-			pg, err := handleInteractiveRegionSwitch(ctx, plan)
-			if err != nil {
-				fmt.Fprintf(io.ErrOut, "Warning: %v. Using Unmanaged Postgres in region %s\n", err, plan.RegionCode)
-
-				return createFlyPostgresPlan(plan), nil
-			}
-
-			return pg, nil
+			return handleInteractiveRegionSwitch(ctx, plan, true)
 		} else {
 			// Non-interactive: log warning and fall back to FlyPostgres
 			if io != nil && err == nil {
@@ -176,7 +168,7 @@ func handleForcedManagedPostgres(ctx context.Context, plan *LaunchPlan) (Postgre
 	}
 
 	if io != nil && io.IsInteractive() {
-		return handleInteractiveRegionSwitch(ctx, plan)
+		return handleInteractiveRegionSwitch(ctx, plan, false)
 	}
 	availableCodes, err := mpgutil.AvailableRegionCodes(ctx)
 	if err != nil {
@@ -186,15 +178,25 @@ func handleForcedManagedPostgres(ctx context.Context, plan *LaunchPlan) (Postgre
 	return PostgresPlan{}, fmt.Errorf("managed postgres is not available in region %s. Available regions: %v", plan.RegionCode, availableCodes)
 }
 
-// handleInteractiveRegionSwitch prompts user to switch to a region that supports managed postgres
-func handleInteractiveRegionSwitch(ctx context.Context, plan *LaunchPlan) (PostgresPlan, error) {
+// Only automatic selection can fall back when there is no suitable region
+// or the user declines to switch. A failed prompt always stops launch.
+func handleInteractiveRegionSwitch(ctx context.Context, plan *LaunchPlan, allowUnmanaged bool) (PostgresPlan, error) {
 	io := iostreams.FromContext(ctx)
+	unavailable := func(err error) (PostgresPlan, error) {
+		if !allowUnmanaged {
+			return PostgresPlan{}, err
+		}
+		fmt.Fprintf(io.ErrOut, "Warning: %v. Using Unmanaged Postgres in region %s\n", err, plan.RegionCode)
+
+		return createFlyPostgresPlan(plan), nil
+	}
+
 	availableRegions, err := mpgutil.AvailableRegions(ctx)
 	if err != nil {
-		return PostgresPlan{}, err
+		return unavailable(err)
 	}
 	if len(availableRegions) == 0 {
-		return PostgresPlan{}, fmt.Errorf("no regions available for Managed Postgres")
+		return unavailable(fmt.Errorf("no regions available for Managed Postgres"))
 	}
 
 	// Ask user if they want to switch regions
@@ -208,7 +210,7 @@ func handleInteractiveRegionSwitch(ctx context.Context, plan *LaunchPlan) (Postg
 		return PostgresPlan{}, err
 	}
 	if !confirmed {
-		return PostgresPlan{}, fmt.Errorf("managed postgres is not available in region %s", plan.RegionCode)
+		return unavailable(fmt.Errorf("managed postgres is not available in region %s", plan.RegionCode))
 	}
 
 	// Present region options

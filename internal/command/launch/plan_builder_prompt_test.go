@@ -141,6 +141,10 @@ func TestPostgresRegionSwitch(t *testing.T) {
 		{"interrupt selection", "managed", "y\r\x03", ""},
 		{"switch", "mpg", "y\r\r", "ord"},
 		{"automatic fallback", "true", "n\r", "lhr"},
+		{"automatic interrupt confirmation", "true", "\x03", ""},
+		{"automatic interrupt selection", "true", "y\r\x03", ""},
+		{"automatic EOF confirmation", "true", "", ""},
+		{"automatic EOF selection", "true", "y\r", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, _, _ := newManifestEnv().launchContext(t, t.TempDir(), "--db="+tc.db, "-y")
@@ -151,9 +155,12 @@ func TestPostgresRegionSwitch(t *testing.T) {
 			lp := &plan.LaunchPlan{OrgSlug: "personal", RegionCode: "lhr"}
 			pg, err := plan.DefaultPostgres(ctx, lp, true)
 			if tc.wantRegion == "" {
-				if tc.keys == "n\r" {
+				switch tc.keys {
+				case "n\r":
 					require.ErrorContains(t, err, "not available in region lhr")
-				} else {
+				case "", "y\r":
+					require.ErrorIs(t, err, io.EOF)
+				default:
 					require.ErrorIs(t, err, terminal.InterruptErr)
 				}
 				assert.Nil(t, pg.Provider())
