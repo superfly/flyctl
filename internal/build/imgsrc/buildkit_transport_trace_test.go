@@ -1,0 +1,75 @@
+package imgsrc
+
+import (
+	"context"
+	"net"
+	"testing"
+	"time"
+
+	control "github.com/moby/buildkit/api/services/control"
+	"github.com/moby/buildkit/client"
+	"github.com/stretchr/testify/require"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
+)
+
+// Ensure only the failing Solve carries the bounded transport hint when the next attempt succeeds.
+func TestBuildkitTransportAttemptTrace(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	defer provider.Shutdown(context.Background())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ctx, parent := provider.Tracer("test").Start(ctx, "build")
+	defer parent.End()
+	server := grpc.NewServer()
+	listener := bufconn.Listen(1024 * 1024)
+	replies := make(chan error, 2)
+	replies <- status.Error(codes.Unavailable, "connection error: desc = \"transport: authentication handshake failed: read tcp private:443: read: connection reset by peer\"")
+	replies <- nil
+	control.RegisterControlServer(server, buildkitSolveServer{solve: func() error { return <-replies }})
+	go func() { _ = server.Serve(listener) }()
+	defer server.Stop()
+	c, err := client.New(buildkitTracingContext(ctx), "tcp://builder.test:1234", client.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) { return listener.DialContext(ctx) }))
+	require.NoError(t, err)
+	defer c.Close()
+	_, err = c.ControlClient().Solve(ctx, &control.SolveRequest{})
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	_, err = c.ControlClient().Solve(ctx, &control.SolveRequest{})
+	require.NoError(t, err)
+	spans := recorder.Ended()
+	require.Len(t, spans, 2)
+	for i, span := range spans {
+		attrs := map[string]string{}
+		for _, a := range span.Attributes() {
+			attrs[string(a.Key)] = a.Value.Emit()
+		}
+		if i == 0 {
+			require.Equal(t, "tls_handshake", attrs["buildkit.rpc.transport_stage"])
+			require.Equal(t, "reset", attrs["buildkit.rpc.transport_reason"])
+			require.Equal(t, "UNAVAILABLE", attrs["rpc.response.status_code"])
+		} else {
+			require.NotContains(t, attrs, "buildkit.rpc.transport_stage")
+			require.NotContains(t, attrs, "buildkit.rpc.transport_reason")
+		}
+	}
+}
+
+// Ensure transport words inside an application failure cannot identify the RPC stage.
+func TestBuildkitTransportHint(t *testing.T) {
+	for _, tc := range []struct{ msg, stage, reason string }{
+		{"error reading from server: EOF", "server_read", "eof"},
+		{"connection error: desc = \"transport: Error while dialing: dial tcp private:443: i/o timeout\"", "dial", "timeout"},
+		{"connection error: desc = \"error reading server preface: EOF\"", "server_preface", "eof"},
+		{"failed to solve: error reading from server: EOF", "", ""},
+		{"unexpected EOF", "", ""},
+	} {
+		stage, reason := buildkitTransportHint(tc.msg)
+		require.Equal(t, tc.stage, stage)
+		require.Equal(t, tc.reason, reason)
+	}
+}

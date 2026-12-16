@@ -34,7 +34,15 @@ type buildkitTracer struct{ trace.Tracer }
 
 func (t buildkitTracer) Start(ctx context.Context, name string, opts ...trace.SpanStartOption) (context.Context, trace.Span) {
 	ctx, span := t.Tracer.Start(ctx, name, opts...)
-	if name == "moby.buildkit.v1.Control/Solve" && span.IsRecording() {
+	if !span.IsRecording() {
+		return ctx, span
+	}
+	switch name {
+	case "moby.buildkit.v1.Control/Solve", "moby.buildkit.v1.Control/ListWorkers", "moby.buildkit.v1.Control/Status", "moby.buildkit.v1.Control/Session":
+		span = buildkitTransportSpan{Span: span}
+		ctx = trace.ContextWithSpan(ctx, span)
+	}
+	if name == "moby.buildkit.v1.Control/Solve" {
 		span = buildkitSolveSpan{Span: span, ctx: ctx}
 		ctx = trace.ContextWithSpan(ctx, span)
 	}
