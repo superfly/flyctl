@@ -142,40 +142,25 @@ func runRedisCLI(ctx context.Context, io *iostreams.IOStreams, path, port, passw
 
 	session, _ := ctx.Value(terminalSessionKey{}).(*terminalSession)
 	if session == nil {
-		return redisCLIResult(ctx, cmd.Run(), nil, time.Time{})
+		return redisCLIResult(ctx, cmd.Run())
 	}
 
-	// The terminal delivers Ctrl-C directly to redis-cli. Track the most
-	// recent interrupt to tell a clean exit from a later failed command.
-	interrupts := make(chan os.Signal, 1)
-	signal.Notify(interrupts, os.Interrupt)
-	defer signal.Stop(interrupts)
 	if session.parent.Err() != nil {
 		return nil
 	}
 	if err := cmd.Start(); err != nil {
-		return redisCLIResult(ctx, err, nil, time.Time{})
+		return redisCLIResult(ctx, err)
 	}
 	// An interrupt during Start may have reached only flyctl. In that
 	// case leave cancellation enabled so CommandContext stops the child.
 	if session.parent.Err() == nil {
 		close(session.started)
 	}
-	done := make(chan error, 1)
-	go func() { done <- cmd.Wait() }()
 
-	var lastInterrupt time.Time
-	for {
-		select {
-		case err := <-done:
-			return redisCLIResult(ctx, err, interrupts, lastInterrupt)
-		case <-interrupts:
-			lastInterrupt = time.Now()
-		}
-	}
+	return redisCLIResult(ctx, cmd.Wait())
 }
 
-func redisCLIResult(ctx context.Context, err error, interrupts <-chan os.Signal, lastInterrupt time.Time) error {
+func redisCLIResult(ctx context.Context, err error) error {
 	var exitErr *exec.ExitError
 	switch {
 	case err == nil, ctx.Err() != nil:
@@ -183,7 +168,7 @@ func redisCLIResult(ctx context.Context, err error, interrupts <-chan os.Signal,
 		return nil
 	case !errors.As(err, &exitErr):
 		return fmt.Errorf("could not run redis-cli: %w", err)
-	case interrupted(ctx, exitErr, interrupts, lastInterrupt):
+	case interrupted(ctx, exitErr):
 		return nil
 	}
 
@@ -198,12 +183,7 @@ func redisCLIResult(ctx context.Context, err error, interrupts <-chan os.Signal,
 	return fmt.Errorf("redis-cli failed: %w", err)
 }
 
-// redis-cli can catch Ctrl-C and exit 1 shortly before or after flyctl
-// sees the same signal. An earlier interrupt during MONITOR or SUBSCRIBE
-// must not hide a later failure.
-var interruptGrace = 250 * time.Millisecond
-
-func interrupted(ctx context.Context, err *exec.ExitError, interrupts <-chan os.Signal, lastInterrupt time.Time) bool {
+func interrupted(ctx context.Context, err *exec.ExitError) bool {
 	if status, ok := err.Sys().(syscall.WaitStatus); ok && status.Signaled() && status.Signal() == syscall.SIGINT {
 		return true
 	}
@@ -212,18 +192,19 @@ func interrupted(ctx context.Context, err *exec.ExitError, interrupts <-chan os.
 	if uint32(err.ExitCode()) == 0xc000013a {
 		return true
 	}
-	if err.ExitCode() != 1 {
+
+	// In a terminal, Ctrl-C can stop a command without ending redis-cli.
+	// Only the child's exit status can tell us how that session ended.
+	if err.ExitCode() != 1 || ctx.Value(terminalSessionKey{}) != nil {
 		return false
 	}
-	if time.Since(lastInterrupt) < interruptGrace {
-		return true
-	}
+
+	// With piped input Ctrl-C still cancels the whole command. redis-cli
+	// can catch the signal and exit 1 before flyctl sees the cancellation.
 	select {
-	case <-interrupts:
-		return true
 	case <-ctx.Done():
 		return true
-	case <-time.After(interruptGrace):
+	case <-time.After(250 * time.Millisecond):
 		return false
 	}
 }

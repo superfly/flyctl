@@ -6,7 +6,10 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/signal"
 	"path/filepath"
+	"strconv"
+	"syscall"
 	"testing"
 	"time"
 
@@ -72,25 +75,25 @@ func TestRunRedisCLIReportsFailure(t *testing.T) {
 // should leave it running, without hiding a later failure. Ordinary
 // cancellation and non-interactive commands must still stop the child.
 func TestRedisCLISessionCancellation(t *testing.T) {
-	interrupt := errors.New("interrupt signal received")
 	for _, tc := range []struct {
-		name     string
-		tty      bool
-		cause    error
-		resume   bool
-		deadline bool
+		name      string
+		tty       bool
+		interrupt bool
+		wantExit  int
+		deadline  bool
 	}{
-		{"terminal Ctrl-C", true, interrupt, true, false},
-		{"deadline after Ctrl-C", true, interrupt, false, true},
-		{"terminal cancellation", true, context.Canceled, false, false},
-		{"piped Ctrl-C", false, interrupt, false, false},
+		{"terminal Ctrl-C then exit 1", true, true, 1, false},
+		{"terminal Ctrl-C then exit 3", true, true, 3, false},
+		{"deadline after Ctrl-C", true, true, 0, true},
+		{"terminal cancellation", true, false, 0, false},
+		{"piped Ctrl-C", false, true, 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			path := filepath.Join(dir, "redis-cli")
 			started := filepath.Join(dir, "started")
 			t.Setenv("READY_FILE", started)
-			require.NoError(t, os.WriteFile(path, []byte("#!/bin/sh\n: > \"$READY_FILE\"\nread -r line || exit 4\necho \"$line\"\nexit 3\n"), 0o755))
+			require.NoError(t, os.WriteFile(path, []byte("#!/bin/sh\n: > \"$READY_FILE\"\nread -r line || exit 4\necho \"$line\"\nexit "+strconv.Itoa(tc.wantExit)+"\n"), 0o755))
 			in, send, err := os.Pipe()
 			require.NoError(t, err)
 			defer in.Close()
@@ -104,8 +107,13 @@ func TestRedisCLISessionCancellation(t *testing.T) {
 				base, cancelDeadline = context.WithTimeout(base, 2*time.Second)
 				defer cancelDeadline()
 			}
-			parent, cancel := context.WithCancelCause(base)
-			defer cancel(nil)
+			parent, cancel := context.WithCancel(base)
+			defer cancel()
+			if tc.interrupt {
+				var stopSignal context.CancelFunc
+				parent, stopSignal = signal.NotifyContext(parent, os.Interrupt)
+				defer stopSignal()
+			}
 			ctx, stop := redisSessionContext(parent)
 			defer stop()
 			done := make(chan error, 1)
@@ -120,19 +128,30 @@ func TestRedisCLISessionCancellation(t *testing.T) {
 				}
 			}
 			require.NoError(t, ctx.Err())
-			cancel(tc.cause)
-			if tc.resume {
+			if tc.interrupt {
+				// Deliver a real interrupt while the child is blocked. A canceled
+				// parent alone cannot exercise flyctl's signal handling.
+				require.NoError(t, syscall.Kill(os.Getpid(), syscall.SIGINT))
+				select {
+				case <-parent.Done():
+				case <-time.After(3 * time.Second):
+					t.Fatal("interrupt did not reach flyctl")
+				}
+			} else {
+				cancel()
+			}
+			if tc.wantExit != 0 {
 				_, err = send.WriteString("still here\n")
 				require.NoError(t, err)
 			}
 			select {
 			case err := <-done:
-				if tc.resume {
+				if tc.wantExit != 0 {
 					// The proxy and the command finalizers also use this context.
 					require.NoError(t, ctx.Err())
 					var exit *tracecmd.ExitError
 					require.ErrorAs(t, err, &exit)
-					require.Equal(t, 3, exit.Code)
+					require.Equal(t, tc.wantExit, exit.Code)
 					require.Equal(t, "still here\n", out.String())
 				} else {
 					require.NoError(t, err)
