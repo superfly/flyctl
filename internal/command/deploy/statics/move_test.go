@@ -14,7 +14,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/stretchr/testify/assert"
@@ -152,7 +151,7 @@ func newFakeS3(t *testing.T, objects map[string]string) (*fakeS3, *s3.Client) {
 	t.Cleanup(func() { server.Close(); assert.False(t, fake.unsafeWrite) })
 
 	client := s3.New(s3.Options{
-		BaseEndpoint: aws.String(server.URL),
+		BaseEndpoint: new(server.URL),
 		HTTPClient:   server.Client(),
 		Region:       "auto",
 		UsePathStyle: true,
