@@ -26,7 +26,7 @@ func TestOpenStaticFilesConfinesUploadsToRegularProjectFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	root, files, err := openStaticFiles("public")
+	root, files, err := openStaticFiles(t.Context(), "public")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +85,7 @@ func TestOpenStaticFilesRejectsProjectEscapesAndLinks(t *testing.T) {
 
 	for _, path := range []string{"../", parent} {
 		t.Run(path, func(t *testing.T) {
-			root, _, err := openStaticFiles(path)
+			root, _, err := openStaticFiles(t.Context(), path)
 			if root != nil {
 				_ = root.Close()
 			}
@@ -113,7 +113,7 @@ func TestOpenStaticFilesRejectsProjectEscapesAndLinks(t *testing.T) {
 
 	for _, candidate := range []string{"linked-root", "public", filepath.Join("linked-parent", "nested")} {
 		t.Run(candidate, func(t *testing.T) {
-			root, _, err := openStaticFiles(candidate)
+			root, _, err := openStaticFiles(t.Context(), candidate)
 			if root != nil {
 				_ = root.Close()
 			}

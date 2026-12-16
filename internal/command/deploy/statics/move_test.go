@@ -37,6 +37,7 @@ type fakeS3 struct {
 	dropWrites   bool
 	beforeRead   func(http.ResponseWriter) bool
 	beforeWrite  func()
+	afterWrite   func(http.ResponseWriter, *http.Request)
 	contentTypes map[string]string
 	objects      map[string]string // "bucket/key" -> content
 }
@@ -139,6 +140,9 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		if !f.dropWrites {
 			f.objects[bucket+"/"+key] = string(content)
 			f.contentTypes[bucket+"/"+key] = r.Header.Get("Content-Type")
+			if f.afterWrite != nil {
+				f.afterWrite(w, r)
+			}
 		}
 
 	default:
@@ -340,5 +344,87 @@ func TestPushRetainsExistingAndPartialUploads(t *testing.T) {
 		require.Len(t, fake.keys(), 4+2*i)
 		require.Equal(t, "live", fake.objects[live])
 		require.Equal(t, "other", fake.objects[fake.injectKey])
+	}
+}
+
+func TestPushVerifiesConflictingWrite(t *testing.T) {
+	for _, tc := range []string{"lost response", "first conflict", "same bytes, different upload", "changed bytes", "redirect", "read denied", "canceled", "empty file"} {
+		t.Run(tc, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			require.NoError(t, os.Mkdir("public", 0700))
+			body := "abc"
+			if tc == "empty file" {
+				body = ""
+			}
+			require.NoError(t, os.WriteFile("public/file", []byte(body), 0600))
+			f, client := newFakeS3(t, map[string]string{})
+			// Drop the first response after storing the file. The SDK must
+			// retry the same PUT and hit the create-only condition.
+			ctx, cancel := context.WithCancel(moveContext(t))
+			defer cancel()
+			writes, reads := 0, 0
+			f.beforeWrite = func() { writes++ }
+			var marker string
+			f.afterWrite = func(w http.ResponseWriter, r *http.Request) {
+				if tc == "empty file" {
+					return
+				}
+				marker = r.Header.Get("X-Amz-Meta-Fly-Statics-Upload")
+				if tc == "first conflict" {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+				if tc == "changed bytes" {
+					f.objects[strings.TrimPrefix(r.URL.Path, "/")] = "xyz"
+				}
+				panic(http.ErrAbortHandler)
+			}
+			f.beforeRead = func(w http.ResponseWriter) bool {
+				reads++
+				if tc == "canceled" {
+					cancel()
+				}
+				if tc == "read denied" || tc == "canceled" {
+					w.WriteHeader(http.StatusForbidden)
+					return true
+				}
+				if tc != "same bytes, different upload" {
+					w.Header().Set("X-Amz-Meta-Fly-Statics-Upload", marker)
+				}
+				if tc == "redirect" {
+					w.Header().Set("X-Amz-Website-Redirect-Location", "/other")
+				}
+
+				return false
+			}
+			d := &DeployerState{
+				app: &flaps.App{Name: "app"}, s3: client, bucket: "assets", releaseVersion: 1,
+				appConfig: &appconfig.Config{}, originalStatics: []appconfig.Static{{GuestPath: "public", UrlPrefix: "/"}},
+			}
+			err := d.Push(ctx)
+			require.Len(t, f.keys(), 1)
+			if tc == "first conflict" || tc == "empty file" {
+				require.Equal(t, 1, writes)
+				require.Zero(t, reads)
+			} else {
+				require.Equal(t, 2, writes)
+				require.Equal(t, 1, reads)
+			}
+			switch tc {
+			case "lost response", "empty file":
+				require.NoError(t, err)
+				require.Len(t, d.appConfig.Statics, 1)
+				require.Equal(t, body, f.objects["assets"+d.appConfig.Statics[0].GuestPath+"file"])
+			case "canceled":
+				require.ErrorIs(t, err, context.Canceled)
+				require.Empty(t, d.appConfig.Statics)
+			default:
+				require.ErrorContains(t, err, "PreconditionFailed")
+				require.Empty(t, d.appConfig.Statics)
+				if tc == "changed bytes" {
+					require.Equal(t, "xyz", f.objects[f.keys()[0]])
+				}
+			}
+		})
 	}
 }

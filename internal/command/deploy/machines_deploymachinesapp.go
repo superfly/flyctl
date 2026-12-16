@@ -79,6 +79,7 @@ func (md *machineDeployment) DeployMachinesApp(ctx context.Context) error {
 		return fmt.Errorf("failed to set release status to 'running': %w", err)
 	}
 
+	var err error
 	if md.tigrisStatics != nil && !md.restartOnly {
 		// Only consider paths from the Machines selected for this deployment.
 		var previous []*fly.Static
@@ -87,16 +88,18 @@ func (md *machineDeployment) DeployMachinesApp(ctx context.Context) error {
 				previous = append(previous, cfg.Statics...)
 			}
 		}
-		if err := md.tigrisStatics.Push(ctx, previous...); err != nil {
-			return err
-		}
+		err = md.tigrisStatics.Push(ctx, previous...)
 	}
 
-	var err error
-	if md.restartOnly {
-		err = md.restartMachinesApp(ctx)
-	} else {
-		err = md.deployMachinesApp(ctx)
+	// A running release needs a terminal status even when the upload
+	// fails before the first Machine can be updated.
+	staticsFailed := err != nil
+	if !staticsFailed {
+		if md.restartOnly {
+			err = md.restartMachinesApp(ctx)
+		} else {
+			err = md.deployMachinesApp(ctx)
+		}
 	}
 
 	var status string
@@ -114,6 +117,13 @@ func (md *machineDeployment) DeployMachinesApp(ctx context.Context) error {
 		status = "interrupted"
 		var cancel func()
 		ctx, cancel = context.WithTimeoutCause(onInterruptContext, time.Second, fmt.Errorf("updating deployment release after interruption: %w", context.DeadlineExceeded))
+		defer cancel()
+	case staticsFailed:
+		status = "failed"
+		// Keep local paths and storage errors out of release metadata.
+		metadata.PostDeploymentInfo.Error = "failed to upload statics to Tigris"
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(onInterruptContext, 5*time.Second)
 		defer cancel()
 	default:
 		metadata.PostDeploymentInfo.Error = err.Error()

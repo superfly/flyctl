@@ -76,7 +76,7 @@ func (loc location) matchDirectory(ctx context.Context, root *os.Root, localPath
 			break
 		}
 		group.Go(func() error {
-			return loc.compareFile(workerCtx, root, localPath, file, tags[i])
+			return loc.compareFile(workerCtx, root, localPath, file, fileIdentity{etag: tags[i]})
 		})
 	}
 	if group.Wait() != nil || ctx.Err() != nil {
@@ -86,7 +86,13 @@ func (loc location) matchDirectory(ctx context.Context, root *os.Root, localPath
 	return digest
 }
 
-func (loc location) compareFile(ctx context.Context, root *os.Root, localPath, file, etag string) error {
+// Match a listed file by ETag or a retried PUT by its per-file upload ID.
+// In both cases also verify the serving headers and the actual bytes.
+type fileIdentity struct {
+	etag, uploadID string
+}
+
+func (loc location) compareFile(ctx context.Context, root *os.Root, localPath, file string, want fileIdentity) error {
 	reader, typ, err := openUploadFile(root, localPath, file)
 	if err != nil {
 		return err
@@ -97,7 +103,9 @@ func (loc location) compareFile(ctx context.Context, root *os.Root, localPath, f
 		return err
 	}
 	defer remote.Body.Close()
-	if remote.ETag == nil || *remote.ETag != etag || remote.ContentType == nil || *remote.ContentType != typ ||
+	if remote.ETag == nil || *remote.ETag == "" || (want.etag != "" && *remote.ETag != want.etag) ||
+		(want.uploadID != "" && remote.Metadata[uploadIDKey] != want.uploadID) ||
+		remote.ContentType == nil || *remote.ContentType != typ ||
 		remote.ContentEncoding != nil || remote.ContentDisposition != nil || remote.ContentLanguage != nil ||
 		remote.CacheControl != nil || remote.ExpiresString != nil || remote.Expiration != nil || remote.WebsiteRedirectLocation != nil {
 		return errChanged

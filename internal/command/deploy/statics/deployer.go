@@ -144,7 +144,7 @@ func (deployer *DeployerState) Push(ctx context.Context, previous ...*fly.Static
 		if !StaticIsCandidateForTigrisPush(static) {
 			continue
 		}
-		root, files, err := openStaticFiles(static.GuestPath)
+		root, files, err := openStaticFiles(ctx, static.GuestPath)
 		if err != nil {
 			return err
 		}

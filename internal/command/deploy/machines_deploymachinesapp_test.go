@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Khan/genqlient/graphql"
 	"github.com/miekg/dns"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -18,6 +20,7 @@ import (
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyerr"
+	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/requestauth/authtest"
@@ -386,6 +389,62 @@ func TestDeployMachinesApp(t *testing.T) {
 	err := md.DeployMachinesApp(ctx)
 	assert.NoError(t, err)
 	require.Positive(t, checks.Load())
+}
+
+func TestFailedStaticsUploadEndsRelease(t *testing.T) {
+	t.Chdir(t.TempDir())
+	t.Setenv("AWS_CONFIG_FILE", "unused")
+	t.Setenv("AWS_SHARED_CREDENTIALS_FILE", "unused")
+	t.Setenv("AWS_EC2_METADATA_DISABLED", "true")
+	for _, want := range []string{"failed", "interrupted"} {
+		t.Run(want, func(t *testing.T) {
+			ios, _, _, _ := iostreams.Test()
+			ctx, cancel := context.WithCancel(iostreams.NewContext(t.Context(), ios))
+			defer cancel()
+			ctx = flyutil.NewContextWithClient(ctx, &mock.Client{GenqClientFunc: func() graphql.Client {
+				return mock.GraphQLClient(func(_ context.Context, req *graphql.Request, resp *graphql.Response) error {
+					switch req.OpName {
+					case "ListOrganizationAddOns":
+						return json.Unmarshal([]byte(`{"organization":{"addOns":{"nodes":[{"name":"bucket","options":{"public":true},"metadata":{"fly-statics-app-id":"7","fly-statics-bucket-name":"bucket","fly-statics-tokenized-auth":"fixture"}}]}}}`), resp.Data)
+					case "CreateLimitedAccessToken":
+						return json.Unmarshal([]byte(`{"createLimitedAccessToken":{"limitedAccessToken":{"tokenHeader":"fixture"}}}`), resp.Data)
+					default:
+						return fmt.Errorf("unexpected query %s", req.OpName)
+					}
+				})
+			}})
+			var statuses []string
+			md := &machineDeployment{
+				io: ios, app: &flaps.App{Name: "app", InternalNumericID: 7},
+				appConfig:  &appconfig.Config{Statics: []appconfig.Static{{GuestPath: "missing-local-path"}}},
+				machineSet: machine.NewMachineSet(nil, ios, "app", nil, false),
+				releaseId:  "release", skipDNSChecks: true,
+				uiexClient: &mock.UiexClient{
+					GetOrganizationFunc: func(context.Context, string) (*uiex.Organization, error) { return &uiex.Organization{Slug: "org"}, nil },
+					UpdateReleaseFunc: func(ctx context.Context, id, status string, metadata any) (*uiex.Release, error) {
+						require.NoError(t, ctx.Err())
+						require.Equal(t, "release", id)
+						statuses = append(statuses, status)
+						if status == "running" && want == "interrupted" {
+							cancel()
+						}
+						if status == "failed" {
+							require.NotContains(t, metadata.(*fly.ReleaseMetadata).PostDeploymentInfo.Error, "missing-local-path")
+						}
+
+						return &uiex.Release{}, nil
+					},
+				},
+			}
+			err := md.DeployMachinesApp(ctx)
+			if want == "interrupted" {
+				require.ErrorIs(t, err, context.Canceled)
+			} else {
+				require.ErrorContains(t, err, "missing-local-path")
+			}
+			require.Equal(t, []string{"running", want}, statuses)
+		})
+	}
 }
 
 func TestVolumePlacementCapacitySuggestion(t *testing.T) {
