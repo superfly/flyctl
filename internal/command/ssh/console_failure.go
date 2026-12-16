@@ -29,7 +29,7 @@ func consoleFailureKind(err error) string {
 		}
 	}
 	var dns *net.DNSError
-	var nerr net.Error
+	var nerr *net.OpError
 	switch {
 	case errors.Is(err, context.Canceled):
 		return "canceled"

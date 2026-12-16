@@ -7,6 +7,9 @@ import (
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"io"
+	"net"
+	"os"
+	"syscall"
 	"testing"
 
 	surveyterminal "github.com/AlecAivazis/survey/v2/terminal"
@@ -187,6 +190,8 @@ func TestSSHConsolePreflightWorkflowCodes(t *testing.T) {
 
 // Ensure wrapped transport failures keep their type while ambiguous causes stay distinct.
 func TestConsoleFailureKinds(t *testing.T) {
+	require.Equal(t, "other", consoleFailureKind(&os.PathError{Op: "open", Path: "private", Err: syscall.EACCES}))
+	require.Equal(t, "network", consoleFailureKind(&net.OpError{Op: "dial", Net: "tcp", Err: syscall.EACCES}))
 	require.Equal(t, "closed", consoleFailureKind(fmt.Errorf("sensitive detail: %w", io.ErrUnexpectedEOF)))
 	require.Equal(t, "multiple", consoleFailureKind(errors.Join(context.Canceled, io.EOF)))
 	require.Equal(t, "other", consoleFailureKind(errors.New("private text: connection refused")))
