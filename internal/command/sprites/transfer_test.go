@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	sprites "github.com/superfly/sprites-go"
 	"golang.org/x/crypto/ssh"
 
 	"github.com/superfly/flyctl/internal/flyerr"
@@ -119,6 +121,16 @@ func TestFilePushTooLarge(t *testing.T) {
 
 	require.ErrorContains(t, err, filepath.Join(src, "sub", "blob"))
 	assert.ErrorContains(t, err, "/tmp/tree/sub/blob")
+	assert.ErrorContains(t, err, "Too large (HTTP 413)")
+	assert.ErrorContains(t, err, "fly-request-id: req-write")
+
+	var pathErr *fs.PathError
+	require.ErrorAs(t, err, &pathErr)
+	assert.Equal(t, "/tmp/tree/sub/blob", pathErr.Path)
+	var apiErr *sprites.APIError
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, "req-write", apiErr.RequestID)
+
 	advice := flyerr.GetErrorSuggestion(err)
 	assert.Contains(t, advice, "1,235 bytes")
 	assert.Contains(t, advice, "at most 1,234 bytes")
@@ -550,12 +562,13 @@ func TestFileEditTooLargeWithoutLimit(t *testing.T) {
 	sp.putFile("/etc/app.conf", "old", "600")
 	api.failFSWrite = 1
 	api.failFSWriteStatus = http.StatusRequestEntityTooLarge
-	api.failFSWriteBody = `{"error":{"code":"file_too_large","message":"Too large"}}`
+	api.failFSWriteBody = `{"error":{"code":"file_too_large"}}`
 
 	e := newEnv(t, newFileEdit(), "--sprite", "dev", "/etc/app.conf")
 	e.in.WriteString("new contents")
 	err := runFileEdit(e.ctx, api.session())
 	require.ErrorContains(t, err, "/etc/app.conf")
+	assert.Equal(t, 1, strings.Count(err.Error(), "HTTP 413"))
 	advice := flyerr.GetErrorSuggestion(err)
 	assert.Contains(t, advice, "12 bytes")
 	assert.NotContains(t, advice, "at most")

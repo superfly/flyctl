@@ -613,6 +613,15 @@ func uploadError(err error, local, remote string, size int) error {
 		err = fmt.Errorf("failed to upload %s: %w", local, err)
 	}
 
+	// Without a server message the SDK already prints the HTTP status.
+	status := fmt.Sprintf("HTTP %d", apiErr.StatusCode)
+	if apiErr.StatusCode != 0 && !strings.Contains(apiErr.Message, status) {
+		err = fmt.Errorf("%w (%s)", err, status)
+	}
+	if apiErr.RequestID != "" {
+		err = fmt.Errorf("%w\nfly-request-id: %s", err, apiErr.RequestID)
+	}
+
 	reason := fmt.Sprintf("The file is %s bytes", humanize.Comma(int64(size)))
 	if apiErr.MaxBytes > 0 {
 		reason += fmt.Sprintf(" and this write accepts at most %s bytes", humanize.Comma(apiErr.MaxBytes))

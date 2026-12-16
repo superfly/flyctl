@@ -463,6 +463,7 @@ func (a *spritesAPI) serveFS(w http.ResponseWriter, r *http.Request, sp *fakeSpr
 		a.fsWriteAttempts++
 		if a.failFSWrite > 0 {
 			a.failFSWrite--
+			w.Header().Set("Fly-Request-Id", "req-write")
 			w.WriteHeader(a.failFSWriteStatus)
 			_, _ = w.Write([]byte(a.failFSWriteBody))
 			return
