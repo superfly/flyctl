@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"strconv"
 	"time"
@@ -233,6 +234,13 @@ func (state *launchState) createManagedPostgres(ctx context.Context) error {
 		func() error {
 			var retryErr error
 			cluster, retryErr = flapsClient.CreateManagedPostgresCluster(ctx, input)
+			var apiErr *flaps.FlapsError
+			if errors.As(retryErr, &apiErr) {
+				status := apiErr.ResponseStatusCode
+				if status/100 == 4 && status != http.StatusRequestTimeout && status != http.StatusTooManyRequests {
+					return retry.Unrecoverable(retryErr)
+				}
+			}
 
 			return retryErr
 		},
