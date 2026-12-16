@@ -36,6 +36,7 @@ func (c *Config) Validate(ctx context.Context) (err error, extra_info string) {
 		c.validateServicesSection,
 		c.validateProcessesSection,
 		func() (string, error) { return c.validateMachineConversion(ctx) },
+		c.validateComputeMemory,
 		c.validateConsoleCommand,
 		c.validateMounts,
 		c.validateCacheDisks,
@@ -296,6 +297,35 @@ func (c *Config) validateMachineConversion(ctx context.Context) (extraInfo strin
 	}
 
 	return
+}
+
+// validateComputeMemory warns when a [[vm]] block sets both memory and
+// memory_mb to different values. computeToGuest applies memory first and
+// then copies the guest fields over it, so memory_mb wins and editing memory
+// alone does nothing. The precedence itself is left alone: changing it
+// would resize existing Machines on their next deploy. Configs where the
+// two agree (every fly.toml written by older fly launch versions) stay
+// quiet.
+func (c *Config) validateComputeMemory() (extraInfo string, err error) {
+	for _, compute := range c.Compute {
+		if compute == nil || compute.Memory == "" || compute.MachineGuest == nil || compute.MemoryMB == 0 {
+			continue
+		}
+
+		mb, vErr := helpers.ParseSize(compute.Memory, units.RAMInBytes, units.MiB)
+		if vErr != nil || mb == compute.MemoryMB {
+			// An unparsable memory value is already reported by
+			// validateMachineConversion.
+			continue
+		}
+
+		extraInfo += fmt.Sprintf(
+			"Warning: [[vm]] sets both memory = %q (%d MB) and memory_mb = %d; memory_mb takes precedence, so memory is ignored. Remove one of them to avoid confusion.\n",
+			compute.Memory, mb, compute.MemoryMB,
+		)
+	}
+
+	return extraInfo, nil
 }
 
 func (c *Config) validateConsoleCommand() (extraInfo string, err error) {
