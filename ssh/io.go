@@ -92,7 +92,15 @@ func (s *SessionIO) attach(ctx context.Context, sess *ssh.Session, cmd string) e
 		return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHSessionIO)
 	}
 
-	return s.attachPipes(ctx, stdin, stdout, stderr, func() error {
+	// Start waits for the server without a context. The command may return
+	// first, so only the first observed outcome can annotate the session.
+	var once sync.Once
+	recordExecResult := func(err error) {
+		once.Do(func() {
+			trace.SpanFromContext(ctx).SetAttributes(attribute.String("ssh.exec.result", execRequestResult(err, cmd)))
+		})
+	}
+	err = s.attachPipes(ctx, stdin, stdout, stderr, func() error {
 		if cmd == "" {
 			err := sess.Shell()
 			if err == nil && s.OnStarted != nil {
@@ -110,7 +118,7 @@ func (s *SessionIO) attach(ctx context.Context, sess *ssh.Session, cmd string) e
 		// OnStarted ends the workflow. Record only the exec request result,
 		// before any subsequent Wait error or remote exit can be observed.
 		err := sess.Start(cmd)
-		trace.SpanFromContext(ctx).SetAttributes(attribute.String("ssh.exec.result", execRequestResult(err, cmd)))
+		recordExecResult(err)
 		if err != nil {
 			if err == io.EOF {
 				return err
@@ -123,6 +131,10 @@ func (s *SessionIO) attach(ctx context.Context, sess *ssh.Session, cmd string) e
 
 		return sess.Wait()
 	})
+	if cmd != "" && ctx.Err() != nil {
+		recordExecResult(ctx.Err())
+	}
+	return err
 }
 
 func execRequestResult(err error, cmd string) string {

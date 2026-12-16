@@ -159,6 +159,7 @@ func TestSessionIOHidesCommandRejectedByServer(t *testing.T) {
 	}
 	t.Cleanup(func() { listener.Close() })
 
+	pending := make(chan struct{})
 	go func() {
 		conn, err := listener.Accept()
 		if err != nil {
@@ -179,6 +180,10 @@ func TestSessionIOHidesCommandRejectedByServer(t *testing.T) {
 			}
 			go func() {
 				for req := range channelRequests {
+					if req.Type == "exec" && strings.Contains(string(req.Payload), "wait-for-cancel") {
+						close(pending)
+						continue
+					}
 					_ = req.Reply(false, nil)
 				}
 			}()
@@ -233,6 +238,32 @@ func TestSessionIOHidesCommandRejectedByServer(t *testing.T) {
 			}
 		})
 	}
+	t.Run("cancel pending exec", func(t *testing.T) {
+		sess, err := client.NewSession()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sess.Close()
+		recorder := tracetest.NewSpanRecorder()
+		provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+		ctx, span := provider.Tracer("test").Start(t.Context(), "open_session")
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		go func() {
+			select {
+			case <-pending:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		err = (&SessionIO{}).attach(ctx, sess, "wait-for-cancel")
+		span.End()
+		attrs := recorder.Ended()[0].Attributes()
+		if err == nil || len(attrs) != 1 || attrs[0].Key != "ssh.exec.result" || attrs[0].Value.AsString() != "canceled" {
+			t.Fatalf("error=%v attributes=%v", err, attrs)
+		}
+	})
+
 }
 
 // Ensure channel failures and other command text cannot masquerade as a rejected exec request.
