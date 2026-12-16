@@ -32,8 +32,10 @@ replaces it.
 
 The background agent writes diagnostic logs to ` + "`~/.fly/agent-logs`" + ` by
 default. Each run keeps up to two 100 MiB files. You can safely delete
-old logs. To delete the active log, run ` + "`fly agent stop`" + ` first. This
-interrupts any sessions using the agent's tunnels.
+old logs. If you delete the active log, the agent recreates it on its
+next write. If your system won't let you delete an open file, run
+` + "`fly agent stop`" + ` first. Stopping the agent interrupts sessions
+using its tunnels.
 `
 		usage = "agent <command>"
 	)
