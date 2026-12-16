@@ -88,6 +88,43 @@ func TestComposeReleaseCommand(t *testing.T) {
 	require.Equal(t, "example/web:1", source.image)
 }
 
+func TestComposeCommandImages(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		config string
+	}{
+		{"console", "console_command = '/console'"},
+		{"app check", "[[machine_checks]]\ncommand = ['/check']"},
+		{"http check", "[http_service]\ninternal_port = 8080\n[[http_service.machine_checks]]\ncommand = ['/check']"},
+		{"service check", "[[services]]\ninternal_port = 8080\n[[services.machine_checks]]\ncommand = ['/check']"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, _ := composeProject(t, "  web: {image: 'nginx:latest'}\n  cache: {image: 'redis:7'}")
+			data := "app='sample'\n" + tc.config + "\n[build.compose]\nfile='nested/compose.yml'\n"
+			require.NoError(t, os.WriteFile("fly.toml", []byte(data), 0o600))
+			cfg, err := appconfig.LoadConfig("fly.toml")
+			require.NoError(t, err)
+			require.NoError(t, flag.FromContext(ctx).Set("skip-release-command", "true"))
+			_, err = selectComposeSource(ctx, cfg)
+			require.ErrorContains(t, err, "--image")
+			require.NoError(t, os.WriteFile("Dockerfile", []byte("FROM tools"), 0o600))
+			source, err := selectComposeSource(ctx, cfg)
+			require.NoError(t, err)
+			require.Zero(t, source, "retain the project Dockerfile for configured commands")
+		})
+	}
+	ctx, cfg := composeProject(t, "  app: {image: 'web:1'}")
+	cfg.MachineChecks = []*appconfig.ServiceMachineCheck{{Image: "tools:1", Command: []string{"/check"}}}
+	require.NoError(t, os.WriteFile("Dockerfile", []byte("FROM unrelated"), 0o600))
+	source, err := selectComposeSource(ctx, cfg)
+	require.NoError(t, err)
+	require.Equal(t, "web:1", source.image)
+	cfg.MachineChecks[0].Image = ""
+	source, err = selectComposeSource(ctx, cfg)
+	require.NoError(t, err)
+	require.Zero(t, source)
+}
+
 func TestComposeReleaseImage(t *testing.T) {
 	ctx, cfg := composeProject(t, "  web: {image: 'nginx:latest'}\n  cache: {image: 'redis:7'}")
 	source, err := selectComposeSource(ctx, cfg)
@@ -195,8 +232,12 @@ func TestComposeConfigSelectionWithImage(t *testing.T) {
 	ctx = config.NewContext(ctx, &config.Config{})
 	cfg, err = determineAppConfig(appconfig.WithConfig(ctx, cfg))
 	require.NoError(t, err)
-	require.Contains(t, filepath.ToSlash(stderr.String()), "Using Compose file nested/compose.yml")
-	require.NoError(t, os.Rename("nested/compose.yml", "nested/moved.yml"))
+	require.Contains(t, stderr.String(), "Using Compose file compose.yaml")
+	mc, err := cfg.ToMachineConfig("app", nil)
+	require.NoError(t, err)
+	require.Len(t, mc.Containers, 1)
+	require.Equal(t, "root:1", mc.Containers[0].Image)
+	require.NoError(t, os.Rename("compose.yaml", "moved.yaml"))
 	_, err = cfg.ToMachineConfig("app", nil)
 	require.ErrorIs(t, err, os.ErrNotExist)
 }
@@ -242,8 +283,79 @@ func TestComposeBuildOptions(t *testing.T) {
 	}
 }
 
+func TestComposeBuildCompatibility(t *testing.T) {
+	for _, tc := range []struct{ name, settings string }{
+		{"cache sources", "cache_from: ['example/api:latest']"},
+		{"cache export", "cache_to: ['type=inline']"},
+		{"labels", "labels: {tier: web}, x-extra: {key: value}"},
+		{"default network", "network: default"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cfg := composeProject(t, "  app: {build: {context: ., dockerfile: Dockerfile, "+tc.settings+"}}")
+			require.NoError(t, os.WriteFile("nested/Dockerfile", []byte("FROM scratch"), 0o600))
+			ios, _, _, stderr := iostreams.Test()
+			ctx = iostreams.NewContext(ctx, ios)
+			source, err := selectComposeSource(ctx, cfg)
+			require.NoError(t, err)
+			opts, err := validateImageInputs(ctx, cfg, source)
+			require.NoError(t, err)
+			expected, err := filepath.Abs("nested/Dockerfile")
+			require.NoError(t, err)
+			require.Equal(t, expected, opts.DockerfilePath)
+			require.Contains(t, stderr.String(), "Compose build.")
+		})
+	}
+}
+
+func TestComposeBuildArgumentExpressions(t *testing.T) {
+	for _, args := range []string{
+		"{'${ARG_NAME}': value, MODE: '${MODE:-production}', API: 'pre-$USER', CFG: '$OTHER', CLI: '$OTHER', ESC: '$$USER', PRICE: '$5'}",
+		"['${ARG_NAME}=value', 'MODE=${MODE:-production}', 'API=pre-$USER', 'CFG=$OTHER', 'CLI=$OTHER', 'ESC=$$USER', 'PRICE=$5']",
+	} {
+		ctx, cfg := composeProject(t, "  app: {build: {args: "+args+"}}")
+		t.Setenv("MODE", "local-only")
+		require.NoError(t, os.WriteFile("nested/Dockerfile", []byte("FROM scratch\nARG MODE=production"), 0o600))
+		ios, _, _, stderr := iostreams.Test()
+		ctx = iostreams.NewContext(ctx, ios)
+		cfg.Build.Args = map[string]string{"CFG": "configured"}
+		require.NoError(t, flag.FromContext(ctx).Set("build-arg", "CLI=explicit"))
+		source, err := selectComposeSource(ctx, cfg)
+		require.NoError(t, err)
+		opts, err := validateImageInputs(ctx, cfg, source)
+		require.NoError(t, err)
+		require.Equal(t, map[string]string{"CFG": "configured", "CLI": "explicit", "ESC": "$USER", "PRICE": "$5"}, opts.BuildArgs)
+		require.Contains(t, stderr.String(), "MODE")
+		require.Contains(t, stderr.String(), "API")
+		require.NotContains(t, stderr.String(), "CFG")
+		require.NotContains(t, stderr.String(), "CLI")
+		require.NotContains(t, stderr.String(), "local-only")
+		require.NotContains(t, stderr.String(), "production")
+		require.NotContains(t, stderr.String(), "ARG_NAME")
+	}
+}
+
+func TestComposeBuildTargetExpression(t *testing.T) {
+	ctx, cfg := composeProject(t, "  app: {build: {target: '${BUILD_TARGET:-production}'}}")
+	require.NoError(t, os.WriteFile("nested/Dockerfile", []byte("FROM scratch AS production"), 0o600))
+	ios, _, _, stderr := iostreams.Test()
+	ctx = iostreams.NewContext(ctx, ios)
+	source, err := selectComposeSource(ctx, cfg)
+	require.NoError(t, err)
+	opts, err := validateImageInputs(ctx, cfg, source)
+	require.NoError(t, err)
+	require.Empty(t, opts.Target)
+	require.Contains(t, stderr.String(), "--build-target")
+	require.NotContains(t, stderr.String(), "BUILD_TARGET")
+	stderr.Reset()
+	require.NoError(t, flag.FromContext(ctx).Set("build-target", "runtime"))
+	opts, err = validateImageInputs(ctx, cfg, source)
+	require.NoError(t, err)
+	require.Equal(t, "runtime", opts.Target)
+	require.Empty(t, stderr.String())
+}
+
 func TestComposeInvalidBuildOptions(t *testing.T) {
-	for _, option := range []string{"args: 1", "args: {NAME: [x]}", "args: [{NAME: x}]", "args: ['=bad']", "target: [stage]", "unknown: value"} {
+	for _, option := range []string{"args: 1", "args: {NAME: [x]}", "args: [{NAME: x}]", "args: ['=bad']", "target: [stage]", "network: none", "dockerfile_inline: FROM", "unknown: value"} {
 		ctx, cfg := composeProject(t, "  web: {build: {"+option+"}}")
 		require.NoError(t, os.WriteFile("nested/Dockerfile", []byte("FROM scratch"), 0o600))
 		_, _, err := determineImage(ctx, &flaps.App{}, cfg, false, false, nil, nil, nil)

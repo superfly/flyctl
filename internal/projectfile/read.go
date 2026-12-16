@@ -48,8 +48,8 @@ func (d Directory) Read(base, name string) ([]byte, error) {
 	return d.read(base, name, maxFileSize)
 }
 
-// FindConfig looks beside the application config first, then in the project
-// root. Keep the returned path relative so a manifest can move with the project.
+// FindConfig preserves the deploy root's precedence over files beside --config.
+// Keep the returned path relative so a manifest can move with the project.
 func (d Directory) FindConfig(configPath string, names []string) (string, error) {
 	if d.StoredRelease {
 		return "", errors.New("stored release cannot select local files")
@@ -72,13 +72,14 @@ func (d Directory) FindConfig(configPath string, names []string) (string, error)
 	}
 	defer root.Close()
 
-	base, _ := filepath.Split(path)
-	for {
+	dirs := []string{""}
+	if base, _ := filepath.Split(path); base != "" {
+		dirs = append(dirs, base)
+	}
+	for _, base := range dirs {
 		parent, err := d.resolveLinks(root, base)
 		if errors.Is(err, errOutsideProject) {
 			// The config directory can itself be a link outside the project.
-			base = ""
-
 			continue
 		}
 		if err != nil {
@@ -96,11 +97,9 @@ func (d Directory) FindConfig(configPath string, names []string) (string, error)
 				return "", fmt.Errorf("project file %q: %w", base+name, err)
 			}
 		}
-		if base == "" {
-			return "", nil
-		}
-		base = ""
 	}
+
+	return "", nil
 }
 
 // ReadConfig reads a Compose or Machine config selected by the project.

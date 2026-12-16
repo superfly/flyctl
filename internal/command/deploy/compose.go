@@ -7,6 +7,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 
@@ -16,6 +17,7 @@ import (
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/projectfile"
 	"github.com/superfly/flyctl/internal/state"
+	"github.com/superfly/flyctl/iostreams"
 )
 
 type composeSource struct {
@@ -71,16 +73,15 @@ func selectComposeSource(ctx context.Context, cfg *appconfig.Config) (composeSou
 	}
 	if build != nil {
 		base, _ := filepath.Split(path)
-		return composeBuildSource(project, base, build)
+		return composeBuildSource(ctx, project, base, build)
 	}
 	if placeholder || b.DockerBuildTarget != "" || flag.GetString(ctx, "build-target") != "" {
 		return composeSource{}, nil
 	}
 
-	// A project Dockerfile may build just the image for a release command.
-	// Don't silently move that command into a prebuilt service image.
-	hasCommand := !flag.GetBool(ctx, "skip-release-command") &&
-		((cfg.Deploy != nil && cfg.Deploy.ReleaseCommand != "") || appconfig.SeedCommandFromContext(ctx) != "")
+	// A project Dockerfile may supply tools for commands that run
+	// separately from the Compose containers. Preserve that image.
+	hasCommand := needsCommandImage(ctx, cfg)
 	if hasCommand && imgsrc.ResolveDockerfile(state.WorkingDirectory(ctx)) != "" {
 		return composeSource{}, nil
 	}
@@ -90,7 +91,7 @@ func selectComposeSource(ctx context.Context, cfg *appconfig.Config) (composeSou
 	primary, ok := doc.Services["app"]
 	if !ok {
 		if hasCommand && len(doc.Services) > 1 && !flag.GetBuildOnly(ctx) {
-			return composeSource{}, fmt.Errorf("specify --image for the release command when multiple Compose services have no app service")
+			return composeSource{}, fmt.Errorf("specify --image for commands or Machine checks when multiple Compose services have no app service")
 		}
 		primary = doc.Services[slices.Min(slices.Collect(maps.Keys(doc.Services)))]
 	}
@@ -98,7 +99,30 @@ func selectComposeSource(ctx context.Context, cfg *appconfig.Config) (composeSou
 	return composeSource{image: primary.Image}, nil
 }
 
-func composeBuildSource(project projectfile.Directory, base string, build any) (composeSource, error) {
+func needsCommandImage(ctx context.Context, cfg *appconfig.Config) bool {
+	if cfg.ConsoleCommand != "" {
+		return true
+	}
+	if !flag.GetBool(ctx, "skip-release-command") &&
+		((cfg.Deploy != nil && cfg.Deploy.ReleaseCommand != "") || appconfig.SeedCommandFromContext(ctx) != "") {
+		return true
+	}
+	usesAppImage := func(check *appconfig.ServiceMachineCheck) bool {
+		return check != nil && check.Image == ""
+	}
+	if slices.ContainsFunc(cfg.MachineChecks, usesAppImage) {
+		return true
+	}
+	for _, service := range cfg.AllServices() {
+		if slices.ContainsFunc(service.MachineChecks, usesAppImage) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func composeBuildSource(ctx context.Context, project projectfile.Directory, base string, build any) (composeSource, error) {
 	dir, file := ".", "Dockerfile"
 	var explicitFile bool
 	var source composeSource
@@ -106,7 +130,17 @@ func composeBuildSource(project projectfile.Directory, base string, build any) (
 	case string:
 		dir = v
 	case map[string]any:
-		for key, value := range v {
+		for _, key := range slices.Sorted(maps.Keys(v)) {
+			if strings.HasPrefix(key, "x-") {
+				continue
+			}
+			value := v[key]
+			// These settings were ignored by fly deploy. Keep existing builds
+			// working without claiming to honor a different network or build source.
+			if key == "cache_from" || key == "cache_to" || key == "labels" || (key == "network" && value == "default") {
+				fmt.Fprintf(iostreams.FromContext(ctx).ErrOut, "Warning: fly deploy ignores Compose build.%s.\n", key)
+				continue
+			}
 			if key == "args" {
 				args, err := composeBuildArgs(value)
 				if err != nil {
@@ -193,4 +227,43 @@ func composeBuildArgs(value any) (map[string]string, error) {
 	}
 
 	return args, nil
+}
+
+var composeVariable = regexp.MustCompile(`\$[{_a-zA-Z]`)
+
+// Compose escapes a literal dollar with a second dollar. Leave unresolved
+// expressions to Dockerfile defaults instead of reading the host environment.
+func composeLiteral(value string) (string, bool) {
+	if composeVariable.MatchString(strings.ReplaceAll(value, "$$", "")) {
+		return "", false
+	}
+
+	return strings.ReplaceAll(value, "$$", "$"), true
+}
+
+func (s composeSource) applyBuildDefaults(ctx context.Context, opts *imgsrc.ImageOptions) {
+	out := iostreams.FromContext(ctx).ErrOut
+	if opts.Target == "" && s.target != "" {
+		target, ok := composeLiteral(s.target)
+		if !ok {
+			fmt.Fprintln(out, "Warning: fly deploy does not expand variables in the Compose build target. Use --build-target to select a stage.")
+		}
+		opts.Target = target
+	}
+	for _, key := range slices.Sorted(maps.Keys(s.args)) {
+		name, ok := composeLiteral(key)
+		if !ok {
+			fmt.Fprintln(out, "Warning: skipping a Compose build argument with a variable in its name. Use --build-arg to supply it.")
+			continue
+		}
+		if _, set := opts.BuildArgs[name]; set {
+			continue
+		}
+		value, ok := composeLiteral(s.args[key])
+		if !ok {
+			fmt.Fprintf(out, "Warning: skipping Compose build argument %q because fly deploy does not expand variables. Use --build-arg to supply it.\n", name)
+			continue
+		}
+		opts.BuildArgs[name] = value
+	}
 }

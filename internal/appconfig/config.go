@@ -491,7 +491,7 @@ func (c *Config) DeployStrategy() string {
 }
 
 // DetectComposeFile keeps explicit paths project-relative. For automatic
-// discovery, prefer a Compose file beside fly.toml over one at the root.
+// discovery, fall back to the directory of fly.toml if the root has no file.
 func (c *Config) DetectComposeFile() (string, error) {
 	if c.Build == nil || c.Build.Compose == nil {
 		return "", nil

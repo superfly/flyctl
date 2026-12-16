@@ -374,10 +374,8 @@ func validateImageInputs(ctx context.Context, appConfig *appconfig.Config, sourc
 
 	args := build.Args
 	if source.contextDir != "" {
-		// Compose supplies defaults. Keep overrides local to this build.
-		args = make(map[string]string)
-		maps.Copy(args, source.args)
-		maps.Copy(args, build.Args)
+		// Keep CLI overrides and Compose defaults local to this build.
+		args = maps.Clone(args)
 	}
 	if opts.BuildArgs, err = mergeBuildArgs(ctx, args); err != nil {
 		tracing.RecordError(ctx, span, err, "failed to merge build args")
@@ -388,7 +386,6 @@ func validateImageInputs(ctx context.Context, appConfig *appconfig.Config, sourc
 	if source.contextDir != "" {
 		opts.WorkingDir = source.contextDir
 		opts.DockerfilePath = source.dockerfile
-		opts.Target = source.target
 	} else if opts.DockerfilePath, err = resolveDockerfilePath(ctx, appConfig); err != nil {
 		tracing.RecordError(ctx, span, err, "failed to resolveDockerfilePath")
 
@@ -405,6 +402,9 @@ func validateImageInputs(ctx context.Context, appConfig *appconfig.Config, sourc
 		opts.Target = target
 	} else if target := flag.GetString(ctx, "build-target"); target != "" {
 		opts.Target = target
+	}
+	if source.contextDir != "" {
+		source.applyBuildDefaults(ctx, &opts)
 	}
 
 	return opts, nil
