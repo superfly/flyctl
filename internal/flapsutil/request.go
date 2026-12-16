@@ -25,7 +25,17 @@ import (
 // is the escaped path after /v1, with any query string. A 2xx body is decoded
 // into out unless out is nil.
 func sendRequest(ctx context.Context, client FlapsClient, method, path string, out any) error {
-	req, err := client.NewRequest(ctx, method, path, nil, nil)
+	return sendRequestWithBody(ctx, client, method, path, nil, out)
+}
+
+// errResponseNotDecoded reports that a request got a 2xx answer, so it went
+// through, but its body couldn't be decoded.
+var errResponseNotDecoded = errors.New("failed decoding response")
+
+// sendRequestWithBody is sendRequest with in as the request's JSON body, unless
+// in is nil.
+func sendRequestWithBody(ctx context.Context, client FlapsClient, method, path string, in, out any) error {
+	req, err := client.NewRequest(ctx, method, path, in, nil)
 	if err != nil {
 		return err
 	}
@@ -62,7 +72,7 @@ func sendRequest(ctx context.Context, client FlapsClient, method, path string, o
 		return nil
 	}
 	if err := json.Unmarshal(body, out); err != nil {
-		return fmt.Errorf("failed decoding response: %w", err)
+		return fmt.Errorf("%w: %w", errResponseNotDecoded, err)
 	}
 
 	return nil
