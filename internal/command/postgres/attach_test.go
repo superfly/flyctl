@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 
@@ -71,39 +72,17 @@ func TestRunAttachClusterExistingDatabaseWhenNotInteractive(t *testing.T) {
 	assert.Contains(t, err.Error(), "--yes")
 }
 
-func TestAttachClusterChecksAppsBeforeProvisioning(t *testing.T) {
-	for _, tt := range []struct {
-		name   string
-		org    int32
-		want   string
-		locked bool
-	}{
-		{"cross organization", 2, "same organization", false},
-		{"locked", 1, "is locked", true},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			ctx := flapsutil.NewContextWithClient(t.Context(), &mock.FlapsClient{
-				GetAppFunc: func(_ context.Context, name string) (*flaps.App, error) {
-					if name == "my-app-db" {
-						return &flaps.App{Name: name, AppRole: flapsutil.PostgresAppRole, Organization: flaps.AppOrganizationInfo{InternalNumericID: 1}}, nil
-					}
-					return &flaps.App{Name: name, Organization: flaps.AppOrganizationInfo{InternalNumericID: tt.org}}, nil
-				},
-			})
-			ctx = flyutil.NewContextWithClient(ctx, &mock.Client{
-				GetAppLockFunc: func(_ context.Context, name string) (*fly.App, error) {
-					require.Equal(t, "my-app", name)
-					require.True(t, tt.locked)
-					var app fly.App
-					require.NoError(t, json.Unmarshal([]byte(`{"currentLock":{"lockId":"id"}}`), &app))
-
-					return &app, nil
-				},
-			})
-			err := AttachCluster(ctx, AttachParams{AppName: "my-app", PgAppName: "my-app-db"})
-			require.ErrorContains(t, err, tt.want)
-		})
-	}
+func TestAttachClusterRejectsDifferentOrganizations(t *testing.T) {
+	ctx := flapsutil.NewContextWithClient(t.Context(), &mock.FlapsClient{
+		GetAppFunc: func(_ context.Context, name string) (*flaps.App, error) {
+			if name == "my-app-db" {
+				return &flaps.App{Name: name, AppRole: flapsutil.PostgresAppRole, Organization: flaps.AppOrganizationInfo{InternalNumericID: 1}}, nil
+			}
+			return &flaps.App{Name: name, Organization: flaps.AppOrganizationInfo{InternalNumericID: 2}}, nil
+		},
+	})
+	err := AttachCluster(ctx, AttachParams{AppName: "my-app", PgAppName: "my-app-db"})
+	require.ErrorContains(t, err, "same organization")
 }
 
 // attachTestLeader serves the Postgres and create-only secrets endpoints.
@@ -128,6 +107,36 @@ func (l *attachTestLeader) handler(w http.ResponseWriter, r *http.Request) {
 		}
 		http.NotFound(w, r)
 	case "/graphql":
+		var req struct {
+			OperationName string
+			Query         string
+			Variables     map[string]any
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, "invalid request", http.StatusBadRequest)
+			return
+		}
+		if req.OperationName == "ValidatePostgresAttach" {
+			l.events = append(l.events, "validate")
+			if req.Variables["appId"] != "my-app" || req.Variables["postgresClusterAppId"] != "my-app-db" ||
+				!strings.Contains(req.Query, "dryRun:true") {
+				http.Error(w, "wrong attach check", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			switch l.fail {
+			case "denied":
+				fmt.Fprint(w, `{"errors":[{"message":"not authorized"}],"data":{"attachPostgresCluster":null}}`)
+			case "old server":
+				fmt.Fprint(w, `{"errors":[{"message":"unknown argument dryRun"}]}`)
+			case "missing confirmation":
+				fmt.Fprint(w, `{"data":{"attachPostgresCluster":null}}`)
+			default:
+				fmt.Fprint(w, `{"data":{"attachPostgresCluster":{"dryRun":true}}}`)
+			}
+
+			return
+		}
 		// Simulate a committed write whose response failed. A retry would
 		// create a duplicate attachment.
 		l.events = append(l.events, "attach")
@@ -218,7 +227,9 @@ func runAttachClusterWithMocks(t *testing.T, leader *attachTestLeader) ([]string
 	ctx = iostreams.NewContext(ctx, ios)
 	ctx = agent.DialerWithContext(ctx, testDialer{addr: srv.Listener.Addr().String()})
 	ctx = state.WithConfigDirectory(ctx, dir)
+	c := fly.NewClientFromOptions(fly.ClientOptions{BaseURL: srv.URL, AccessToken: "FlyV1 fake"})
 	ctx = flyutil.NewContextWithClient(ctx, &mock.Client{
+		GenqClientFunc: c.GenqClient,
 		ListPostgresClusterAttachmentsFunc: func(_ context.Context, app, pg string) ([]*fly.PostgresClusterAttachment, error) {
 			require.Equal(t, "my-app", app)
 			require.Equal(t, "my-app-db", pg)
@@ -236,7 +247,6 @@ func runAttachClusterWithMocks(t *testing.T, leader *attachTestLeader) ([]string
 		},
 		AttachPostgresClusterFunc: func(ctx context.Context, in fly.AttachPostgresClusterInput) (*fly.AttachPostgresClusterPayload, error) {
 			if leader.fail == "registration unavailable" {
-				c := fly.NewClientFromOptions(fly.ClientOptions{BaseURL: srv.URL, AccessToken: "FlyV1 fake"})
 				return c.AttachPostgresCluster(ctx, in)
 			}
 			leader.record("attach")
@@ -300,7 +310,7 @@ func runAttachClusterWithMocks(t *testing.T, leader *attachTestLeader) ([]string
 func TestRunAttachClusterRegistersAttachmentLast(t *testing.T) {
 	events, output, err := runAttachClusterWithMocks(t, &attachTestLeader{})
 	require.NoError(t, err)
-	assert.Equal(t, []string{"database-create", "user-create", "secret-create", "attach"}, events)
+	assert.Equal(t, []string{"validate", "database-create", "user-create", "secret-create", "attach"}, events)
 	assert.Contains(t, output, "DATABASE_URL")
 	v, err := appsecrets.GetMinvers("my-app")
 	require.NoError(t, err)
@@ -315,7 +325,7 @@ func TestRunAttachClusterKeepsCustomKey(t *testing.T) {
 }
 
 func TestRunAttachClusterFailures(t *testing.T) {
-	writes := []string{"database-create", "user-create", "secret-create", "attach"}
+	events := []string{"validate", "database-create", "user-create", "secret-create", "attach"}
 	for _, tt := range []struct {
 		fail  string
 		count int
@@ -325,23 +335,26 @@ func TestRunAttachClusterFailures(t *testing.T) {
 		{"incomplete", 0, "could not read"},
 		{"duplicate", 0, "existing attachment"},
 		{"key in use", 0, "existing attachment"},
-		{"database", 1, "boom"},
-		{"user", 2, "--database-user"},
-		{"conflict", 3, "secret already exists"},
-		{"unavailable", 3, "503"},
-		{"missing route", 3, "404"},
-		{"empty response", 4, "empty registration response"},
-		{"wrong key", 4, "different secret name"},
-		{"registration", 4, "lost reply"},
-		{"registration unavailable", 4, "503"},
-		{"cancel", 4, "context canceled"},
+		{"denied", 1, "not authorized"},
+		{"old server", 1, "unknown argument dryRun"},
+		{"missing confirmation", 1, "did not confirm"},
+		{"database", 2, "boom"},
+		{"user", 3, "--database-user"},
+		{"conflict", 4, "secret already exists"},
+		{"unavailable", 4, "503"},
+		{"missing route", 4, "404"},
+		{"empty response", 5, "empty registration response"},
+		{"wrong key", 5, "different secret name"},
+		{"registration", 5, "lost reply"},
+		{"registration unavailable", 5, "503"},
+		{"cancel", 5, "context canceled"},
 	} {
 		t.Run(tt.fail, func(t *testing.T) {
-			events, output, err := runAttachClusterWithMocks(t, &attachTestLeader{fail: tt.fail})
+			got, output, err := runAttachClusterWithMocks(t, &attachTestLeader{fail: tt.fail})
 			require.ErrorContains(t, err, tt.want)
 			assert.NotContains(t, output, "is now attached")
-			assert.Equal(t, append([]string(nil), writes[:tt.count]...), events)
-			if tt.count >= 3 && tt.fail != "wrong key" {
+			assert.Equal(t, append([]string(nil), events[:tt.count]...), got)
+			if tt.count >= 4 && tt.fail != "wrong key" {
 				assert.ErrorContains(t, err, "--variable-name")
 			}
 		})
@@ -364,7 +377,7 @@ func TestRunAttachClusterVersionSaveFailureStillAttaches(t *testing.T) {
 		t.Run(fail, func(t *testing.T) {
 			events, output, err := runAttachClusterWithMocks(t, &attachTestLeader{fail: fail})
 			require.NoError(t, err)
-			assert.Equal(t, []string{"database-create", "user-create", "secret-create", "attach"}, events)
+			assert.Equal(t, []string{"validate", "database-create", "user-create", "secret-create", "attach"}, events)
 			assert.Contains(t, output, "fly secrets sync -a my-app")
 		})
 	}

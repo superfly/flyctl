@@ -12,6 +12,7 @@ import (
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/agent"
 	"github.com/superfly/flyctl/flypg"
+	"github.com/superfly/flyctl/gql"
 	"github.com/superfly/flyctl/helpers"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/appsecrets"
@@ -128,16 +129,8 @@ func AttachCluster(ctx context.Context, params AttachParams) error {
 		return fmt.Errorf("failed retrieving app %s: %w", appName, err)
 	}
 
-	// Registration also checks these, but by then the role and secret exist.
 	if app.Organization.InternalNumericID == 0 || app.Organization.InternalNumericID != pgApp.Organization.InternalNumericID {
 		return errors.New("the app and Postgres cluster must be in the same organization")
-	}
-	lock, err := flyutil.ClientFromContext(ctx).GetAppLock(ctx, app.Name)
-	if err != nil {
-		return fmt.Errorf("checking app lock: %w", err)
-	}
-	if lock.CurrentLock != nil {
-		return fmt.Errorf("app %q is locked", app.Name)
 	}
 
 	params.AppName, params.PgAppName = app.Name, pgApp.Name
@@ -356,6 +349,16 @@ func runAttachCluster(ctx context.Context, leaderIP string, params AttachParams,
 		if a.DatabaseUser == dbUser || a.EnvironmentVariableName == varName {
 			return fmt.Errorf("existing attachment to %s already uses database user %q or secret %q. Choose an unused --database-user and --variable-name", pgAppName, dbUser, varName)
 		}
+	}
+
+	// Run the same checks as registration before creating anything. An older
+	// server or a missing confirmation must stop the attach here.
+	check, err := gql.ValidatePostgresAttach(fly.WithoutHTTPRetries(ctx), client.GenqClient(), appName, pgAppName)
+	if err != nil {
+		return fmt.Errorf("checking whether Postgres attach is allowed: %w", err)
+	}
+	if !check.AttachPostgresCluster.DryRun {
+		return errors.New("the API did not confirm the Postgres attach check")
 	}
 
 	pwd, err := helpers.RandString(15)

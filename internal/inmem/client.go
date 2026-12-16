@@ -129,18 +129,6 @@ func (m *Client) GetAppLimitedAccessTokens(ctx context.Context, appName string) 
 	panic("TODO")
 }
 
-func (m *Client) GetAppLock(ctx context.Context, name string) (*fly.App, error) {
-	m.server.mu.Lock()
-	defer m.server.mu.Unlock()
-
-	app := m.server.apps[name]
-	if app == nil {
-		return nil, fmt.Errorf("app not found: %q", name)
-	}
-
-	return &fly.App{CurrentLock: app.CurrentLock}, nil
-}
-
 func (m *Client) GetAppLogs(ctx context.Context, appName, token, region, instanceID string) (entries []fly.LogEntry, nextToken string, err error) {
 	panic("TODO")
 }
