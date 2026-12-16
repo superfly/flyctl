@@ -284,6 +284,44 @@ func TestUpdateConfigSuspendAfterPlanEdits(t *testing.T) {
 	}
 }
 
+func TestWebUIMemoryAfterManifestEdit(t *testing.T) {
+	flags := New().Flags()
+	require.NoError(t, flags.Parse([]string{"--auto-stop", "suspend"}))
+	ctx := flagctx.NewContext(t.Context(), flags)
+
+	for _, tc := range []struct {
+		name, memory string
+		wantMB       int
+		wantAutoStop fly.MachineAutostop
+	}{
+		{"confirm manifest edit", "1024", 1536, fly.MachineAutostopSuspend},
+		{"resize to suspend limit", "2048", 2048, fly.MachineAutostopSuspend},
+		{"resize above suspend limit", "4096", 4096, fly.MachineAutostopStop},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The user edited the VM in the manifest before opening the UI.
+			cfg := appconfig.NewConfig()
+			cfg.Compute = []*appconfig.Compute{{Memory: "1536mb"}}
+			state := &launchState{
+				originalCompute: &appconfig.Compute{Memory: "1gb"},
+				LaunchManifest:  LaunchManifest{Plan: &plan.LaunchPlan{MemoryMB: 1024, Compute: cfg.Compute}},
+				planBuildCache:  planBuildCache{appConfig: cfg},
+			}
+			require.NoError(t, state.applyWebUIPlan(ctx, map[string]any{
+				"compute":           cfg.Compute,
+				"vm_memory":         tc.memory,
+				"http_service_port": 8080,
+			}))
+			state.updateConfig(ctx)
+			machine, err := cfg.ToMachineConfig("", nil)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantMB, machine.Guest.MemoryMB)
+			require.NotNil(t, cfg.HTTPService)
+			assert.Equal(t, new(tc.wantAutoStop), cfg.HTTPService.AutoStopMachines)
+		})
+	}
+}
+
 // The plan's memory is written as `memory` only: a memory_mb beside it takes
 // precedence, so editing `memory` in fly.toml later would have no effect.
 func TestUpdateConfigWritesPlanMemoryOnce(t *testing.T) {
@@ -318,6 +356,14 @@ func TestUpdateConfigWritesPlanMemoryOnce(t *testing.T) {
 		got := state.appConfig.Compute[0]
 		assert.Equal(t, "512mb", got.Memory)
 		assert.Zero(t, got.MemoryMB)
+	})
+
+	t.Run("unchanged plan keeps both memory keys", func(t *testing.T) {
+		compute := &appconfig.Compute{Memory: "2gb", MachineGuest: &fly.MachineGuest{MemoryMB: 1024}}
+		state := newState(compute, 1024)
+		state.updateConfig(context.Background())
+		assert.Equal(t, "2gb", compute.Memory)
+		assert.Equal(t, 1024, compute.MemoryMB)
 	})
 
 	t.Run("an explicit memory_mb is kept", func(t *testing.T) {

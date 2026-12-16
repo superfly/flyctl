@@ -514,9 +514,15 @@ func stateFromManifest(ctx context.Context, m LaunchManifest, optionalCache *pla
 		}
 	}
 
+	var originalCompute *appconfig.Compute
+	if m.Config != nil {
+		originalCompute = m.Config.ComputeForGroup("")
+	}
+
 	return &launchState{
-		workingDir: workingDir,
-		configPath: configPath,
+		originalCompute: originalCompute,
+		workingDir:      workingDir,
+		configPath:      configPath,
 		LaunchManifest: LaunchManifest{
 			m.Plan,
 			m.PlanSource,
