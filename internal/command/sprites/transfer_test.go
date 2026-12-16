@@ -117,10 +117,13 @@ func TestFilePushTooLarge(t *testing.T) {
 	api.failFSWriteBody = `{"error":{"code":"file_too_large","message":"Too large","details":{"max_bytes":1234}}}`
 	src := localTree(t, map[string]string{"sub/blob": strings.Repeat("x", 1235)})
 
-	e := newEnv(t, newFilePush(), "--sprite", "dev", "--recursive", "--json", src, "/tmp/tree")
-	err := runFilePush(e.ctx, api.session())
+	root, err := filepath.EvalSymlinks(src)
+	require.NoError(t, err)
 
-	require.ErrorContains(t, err, filepath.Join(src, "sub", "blob"))
+	e := newEnv(t, newFilePush(), "--sprite", "dev", "--recursive", "--json", src, "/tmp/tree")
+	err = runFilePush(e.ctx, api.session())
+
+	require.ErrorContains(t, err, filepath.Join(root, "sub", "blob"))
 	assert.ErrorContains(t, err, "/tmp/tree/sub/blob")
 	assert.ErrorContains(t, err, "Too large (HTTP 413)")
 	assert.ErrorContains(t, err, "fly-request-id: req-write")
