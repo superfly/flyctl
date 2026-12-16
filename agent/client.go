@@ -637,6 +637,7 @@ func tunnelWaitContext(parent, wait context.Context) string {
 	if wait.Err() == context.DeadlineExceeded {
 		return "wait_deadline"
 	}
+
 	return "active"
 }
 
