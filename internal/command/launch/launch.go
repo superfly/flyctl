@@ -425,7 +425,7 @@ func (state *launchState) updateConfig(ctx context.Context) {
 	}
 
 	appConfig.Compute = plan.Compute
-	applyPlanCompute(appConfig, plan)
+	state.applyPlanCompute(appConfig)
 
 	if plan.HttpServicePort != 0 {
 		if appConfig.HTTPService == nil {
@@ -468,8 +468,11 @@ func launchAutoStop(ctx context.Context, cfg *appconfig.Config) fly.MachineAutos
 // The plan describes the default group. A size preset already supplies CPU
 // and memory defaults. Writing them back as overrides would pin those values
 // even after the user changes size.
-func applyPlanCompute(cfg *appconfig.Config, p *plan.LaunchPlan) {
-	defaultCompute := cfg.ComputeForGroup(cfg.DefaultProcessName())
+func (state *launchState) applyPlanCompute(cfg *appconfig.Config) {
+	p := state.Plan
+	defaultCompute := cfg.ComputeForGroup("")
+	updateExistingMemory(defaultCompute, state.originalCompute, p.MemoryMB)
+
 	for _, compute := range cfg.Compute {
 		if compute == nil {
 			continue
@@ -494,19 +497,43 @@ func applyPlanCompute(cfg *appconfig.Config, p *plan.LaunchPlan) {
 			compute.CPUs = p.CPUs
 		}
 
-		// An edited vm_memory replaces even an existing memory on the
-		// default group. An explicit memory_mb always takes precedence.
-		if p.MemoryMB == 0 || (compute.MachineGuest != nil && compute.MemoryMB != 0) {
+		if p.MemoryMB == 0 || compute.Memory != "" || explicitMemoryMB(compute) != 0 {
 			continue
 		}
-		if compute.Memory != "" {
-			if compute != defaultCompute || memoryEquals(compute.Memory, p.MemoryMB) {
-				continue
-			}
-		} else if preset != nil && p.MemoryMB == preset.MemoryMB {
+		if preset != nil && p.MemoryMB == preset.MemoryMB {
 			continue
 		}
 		compute.Memory = memoryString(p.MemoryMB)
+	}
+}
+
+func explicitMemoryMB(c *appconfig.Compute) int {
+	if c == nil || c.MachineGuest == nil {
+		return 0
+	}
+	return c.MemoryMB
+}
+
+// Apply vm_memory even when memory is the only field in [[vm]].
+// Leave explicit edits to the compute's own memory keys alone.
+func updateExistingMemory(c, original *appconfig.Compute, mb int) {
+	if c == nil || c.Memory == "" || mb == 0 {
+		return
+	}
+	if original != nil && (c.Memory != original.Memory || explicitMemoryMB(c) != explicitMemoryMB(original)) {
+		return
+	}
+
+	// Older launch configs also have memory_mb, which wins on deploy.
+	// Keep both keys unless the plan changes the effective memory.
+	if explicitMemoryMB(c) != 0 {
+		if c.MemoryMB == mb {
+			return
+		}
+		c.MemoryMB = 0
+	}
+	if !memoryEquals(c.Memory, mb) {
+		c.Memory = memoryString(mb)
 	}
 }
 

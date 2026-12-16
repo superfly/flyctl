@@ -50,9 +50,7 @@ func (state *launchState) EditInWebUi(ctx context.Context) error {
 		fmt.Fprintf(io.Out, "Opening %s ...\n\n", colorize.Bold(session.URL))
 	}
 
-	logger := logger.FromContext(ctx)
-
-	finalSession, err := waitForCLISession(ctx, logger, io.ErrOut, session.ID)
+	finalSession, err := waitForCLISession(ctx, logger.FromContext(ctx), io.ErrOut, session.ID)
 	switch {
 	case errors.Is(err, context.DeadlineExceeded):
 		return errors.New("session expired, please try again")
@@ -60,18 +58,22 @@ func (state *launchState) EditInWebUi(ctx context.Context) error {
 		return err
 	}
 
+	return state.applyWebUIPlan(ctx, finalSession.Metadata)
+}
+
+func (state *launchState) applyWebUIPlan(ctx context.Context, metadata map[string]any) error {
 	oldPlan := helpers.Clone(state.Plan)
 	state.Plan = &plan.LaunchPlan{}
 
 	// TODO(Ali): Remove me.
 	// Hack because somewhere from between UI and here, the numbers get converted to strings
-	if err := patchNumbers(finalSession.Metadata, "vm_cpus", "vm_memory"); err != nil {
+	if err := patchNumbers(metadata, "vm_cpus", "vm_memory"); err != nil {
 		return err
 	}
 
 	// Wasteful, but gets the job done without uprooting the session types.
 	// Just round-trip the map[string]interface{} back into json, so we can re-deserialize it into a complete type.
-	metaJson, err := json.Marshal(finalSession.Metadata)
+	metaJson, err := json.Marshal(metadata)
 	if err != nil {
 		return err
 	}
@@ -80,10 +82,16 @@ func (state *launchState) EditInWebUi(ctx context.Context) error {
 		return err
 	}
 
+	// A new UI memory edit applies to the VM blocks we submitted, which
+	// may already include edits to a saved manifest.
+	if state.Plan.MemoryMB != oldPlan.MemoryMB {
+		state.originalCompute = state.appConfig.ComputeForGroup("")
+	}
+
 	// Patch in some fields that we keep in the plan that aren't persisted by the UI.
 	// Technically, we should probably just be persisting this, but there's
 	// no clear value to the UI having these fields currently.
-	if _, ok := finalSession.Metadata["ha"]; !ok {
+	if _, ok := metadata["ha"]; !ok {
 		state.Plan.HighAvailability = oldPlan.HighAvailability
 	}
 	// This should never be changed by the UI!!
@@ -96,7 +104,8 @@ func (state *launchState) EditInWebUi(ctx context.Context) error {
 	}
 
 	// Handle database plan from form data
-	if pgData, ok := finalSession.Metadata["postgres"].(map[string]any); ok {
+	if pgData, ok := metadata["postgres"].(map[string]any); ok {
+		logger := logger.FromContext(ctx)
 		logger.Debugf("Postgres form data: %+v", pgData)
 		if mpgData, ok := pgData["managed_postgres"].(map[string]any); ok {
 			logger.Debugf("Managed Postgres form data: %+v", mpgData)

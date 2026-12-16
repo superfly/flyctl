@@ -60,6 +60,10 @@ type launchState struct {
 	planBuildCache
 	cache map[string]any
 
+	// Keep the manifest's default VM for comparison even when plan generate
+	// reads a fly.toml written by a previous run.
+	originalCompute *appconfig.Compute
+
 	// appID and orgID are the internal numeric IDs of the app and org, for use
 	// in metrics reporting. orgID is set as soon as the org is looked up, appID
 	// once createApp succeeds.
@@ -158,7 +162,7 @@ func (state *launchState) PlanSummary(ctx context.Context) (string, error) {
 	// original plan before the user has a chance to edit it.
 	cfg := *state.appConfig
 	cfg.Compute = helpers.Clone(cfg.Compute)
-	applyPlanCompute(&cfg, state.Plan)
+	state.applyPlanCompute(&cfg)
 	fakeMachine, err := cfg.PreviewMachineConfig(ctx, cfg.DefaultProcessName())
 	if err != nil {
 		return "", fmt.Errorf("failed to resolve machine guest config: %w", err)
