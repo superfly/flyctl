@@ -23,6 +23,7 @@ import (
 	"github.com/superfly/flyctl/internal/command/redis"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/mpgutil"
 	"github.com/superfly/flyctl/internal/requestauth"
 	"github.com/superfly/flyctl/internal/spinner"
@@ -46,8 +47,9 @@ func (state *launchState) createDatabases(ctx context.Context) error {
 		if err != nil {
 			// TODO(Ali): Make error printing here better.
 			fmt.Fprintf(iostreams.FromContext(ctx).ErrOut, "Error creating Postgres cluster: %s\n", err)
-			if errors.Is(err, errPostgresAttach) {
-				// The cluster exists; err already carries the exact retry.
+			if errors.Is(err, errPostgresAttach) || flyerr.GetErrorSuggestion(err) != "" {
+				// Keep specific recovery advice. A failed Flycast allocation
+				// leaves a listed Postgres app with no cluster to attach.
 				errs = append(errs, err)
 			} else {
 				errs = append(errs, fmt.Errorf("creating Postgres: %w (to add it later, run `fly postgres attach <cluster> -a %s`; if `fly postgres list` doesn't show a cluster from this launch, run `fly postgres create` first)", err, app))
@@ -624,6 +626,10 @@ func (state *launchState) tigrisExtensionParams(org *uiex.Organization) extensio
 var errPostgresAttach = errors.New("attaching Postgres failed")
 
 func attachFailed(err error, retry string) error {
+	if flyerr.GetErrorSuggestion(err) != "" {
+		return fmt.Errorf("%w: %w", errPostgresAttach, err)
+	}
+
 	return fmt.Errorf("%w: %w (if DATABASE_URL is unset and there is no attachment, retry with `%s`)", errPostgresAttach, err, retry)
 }
 

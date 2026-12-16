@@ -21,6 +21,7 @@ import (
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flag/flagnames"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/haikunator"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/requestauth"
@@ -114,6 +115,11 @@ func (state *launchState) Launch(ctx context.Context) (err error) {
 	defer func() {
 		if dbErr != nil && err != nil && !errors.Is(err, dbErr) {
 			err = errors.Join(err, dbErr)
+			// The CLI prints only the first suggestion in an error chain.
+			// Even an empty suggestion on the later error can hide this one.
+			if hint := flyerr.GetErrorSuggestion(dbErr); hint != "" && hint != flyerr.GetErrorSuggestion(err) {
+				err = fmt.Errorf("%w\n%s", err, hint)
+			}
 		}
 	}()
 
@@ -226,7 +232,7 @@ func (state *launchState) Launch(ctx context.Context) (err error) {
 	}
 
 	if dbErr != nil {
-		return fmt.Errorf("app %s was created, but provisioning failed:\n%w\n`fly deploy` doesn't provision anything: add what failed with the command above, then run %s, or run it now to deploy without it", state.Plan.AppName, dbErr, deployHint(state.workingDir, configPath))
+		return fmt.Errorf("app %s was created, but provisioning failed:\n%w\n`fly deploy` won't retry these provisioning steps. Finish them before running %s, or run it now to deploy without them.", state.Plan.AppName, dbErr, deployHint(state.workingDir, configPath))
 	}
 
 	if state.sourceInfo != nil {
