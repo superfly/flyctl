@@ -293,7 +293,10 @@ func run(ctx context.Context) (err error) {
 	// Only check a network the user typed. One inherited from --fork-from
 	// already exists, and fly launch never sets one.
 	if params.Network != "" && flag.IsSpecified(ctx, "network") {
-		warnIfNewNetwork(ctx, org.Slug, params.Network)
+		confirmed, err := confirmNewNetwork(ctx, org.Slug, params.Network)
+		if err != nil || !confirmed {
+			return err
+		}
 	}
 
 	return CreateCluster(ctx, org, region, params)
@@ -332,26 +335,28 @@ func forkNetwork(requested string, specified bool, forkApp *flaps.App) string {
 	return flapsutil.NetworkName(forkApp)
 }
 
-// warnIfNewNetwork tells the user when no app in the organization is on
-// network yet. Naming a network that doesn't exist creates it, so this is
-// usually a typo and the cluster would be unreachable from the intended apps.
-// It only warns: a brand-new network is a legitimate choice, and a failed
-// lookup shouldn't block cluster creation.
-func warnIfNewNetwork(ctx context.Context, orgSlug, network string) {
+// confirmNewNetwork catches typos before provisioning a cluster on a new
+// network. A failed lookup shouldn't block creation.
+func confirmNewNetwork(ctx context.Context, orgSlug, network string) (bool, error) {
 	existing, err := flapsutil.ClientFromContext(ctx).ListApps(ctx, flaps.ListAppsRequest{OrgSlug: orgSlug})
 	if err != nil {
-		return
+		return true, nil
 	}
 
 	for _, app := range existing {
 		if flapsutil.NetworkName(&app) == network {
-			return
+			return true, nil
 		}
 	}
 
 	io := iostreams.FromContext(ctx)
 	fmt.Fprintf(io.ErrOut, "%s No apps in %s are on network %q yet, so a new network will be created. If you meant an existing network, check the name.\n",
 		io.ColorScheme().WarningIcon(), orgSlug, network)
+	if !io.IsInteractive() {
+		return true, nil
+	}
+
+	return prompt.Confirmf(ctx, "Create the cluster on the new network %q?", network)
 }
 
 // CreateCluster creates a Postgres cluster with an optional name. The name will be prompted for if not supplied.
