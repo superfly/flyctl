@@ -211,18 +211,28 @@ func startAfterTransition(ctx context.Context, appName string, original *fly.Mac
 		}
 
 		var confirmed bool
-		err = tracing.WorkflowPhase(waitCtx, "request_start", func(ctx context.Context) error {
+		err = tracing.WorkflowPhase(ctx, "request_start", func(ctx context.Context) error {
+			// The stop deadline bounds polling and revalidation. Once those
+			// succeed, let Start finish under the caller and lease deadlines.
+			deadline, _ := waitCtx.Deadline()
+			checkCtx, cancel := context.WithDeadline(ctx, deadline)
+			defer cancel()
+			// Extra time to finish the POST must not let the transport replay it.
+			startCtx := fly.WithoutHTTPRetries(ctx)
 			ticker := time.NewTicker(time.Second)
 			defer ticker.Stop()
 			for {
+				if checkCtx.Err() != nil {
+					return context.Cause(checkCtx)
+				}
 				var err error
-				confirmed, err = startIfStillIn(ctx, appName, leased, fly.MachineStateStopped)
+				confirmed, err = startWithChecks(startCtx, checkCtx, appName, leased, fly.MachineStateStopped)
 				if err == nil || !startRefusedWhileStopping(err) {
 					return err
 				}
 				select {
-				case <-waitCtx.Done():
-					return context.Cause(waitCtx)
+				case <-checkCtx.Done():
+					return context.Cause(checkCtx)
 				case <-ticker.C:
 				}
 			}
@@ -381,8 +391,12 @@ func startReplacement(ctx context.Context, appName string, original *fly.Machine
 // startIfStillIn starts the Machine again only if it is still in state, at the
 // same version, under the original lease. Wait does not return the matched state.
 func startIfStillIn(ctx context.Context, appName string, machine *fly.Machine, state string) (bool, error) {
+	return startWithChecks(ctx, ctx, appName, machine, state)
+}
+
+func startWithChecks(ctx, checkCtx context.Context, appName string, machine *fly.Machine, state string) (bool, error) {
 	client := flapsutil.ClientFromContext(ctx)
-	current, err := client.Get(ctx, appName, machine.ID)
+	current, err := client.Get(checkCtx, appName, machine.ID)
 	if err != nil {
 		return false, err
 	}
@@ -395,12 +409,15 @@ func startIfStillIn(ctx context.Context, appName string, machine *fly.Machine, s
 	case state:
 		// The start endpoint takes a lease nonce but no version. The lease
 		// acquired before the first request may have expired while waiting.
-		lease, err := client.FindLease(ctx, appName, machine.ID)
+		lease, err := client.FindLease(checkCtx, appName, machine.ID)
 		if err != nil {
 			return false, err
 		}
 		if lease.Data == nil || machine.LeaseNonce == "" || lease.Data.Nonce != machine.LeaseNonce || lease.Data.Version != machine.Version {
 			return false, fmt.Errorf("machine %s no longer holds the original lease", machine.ID)
+		}
+		if err := checkCtx.Err(); err != nil {
+			return false, err
 		}
 		startCtx, cancel := context.WithDeadline(ctx, time.Unix(lease.Data.ExpiresAt, 0))
 		defer cancel()
