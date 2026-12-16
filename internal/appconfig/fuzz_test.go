@@ -78,7 +78,7 @@ func exerciseParsedConfig(t *testing.T, cfg *Config) {
 	_ = cfg.HasUdpService()
 	_ = cfg.IsUsingGPU()
 	_ = cfg.DeployStrategy()
-	_ = cfg.DetectComposeFile()
+	_, _ = cfg.DetectComposeFile()
 	_ = cfg.DetermineIPType("shared")
 
 	_, _ = cfg.InitCmd(cfg.DefaultProcessName())

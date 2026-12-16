@@ -946,6 +946,7 @@ func LoadAppConfigIfPresent(ctx context.Context) (context.Context, error) {
 		switch cfg, err := appconfig.LoadConfig(path); {
 		case err == nil:
 			logger.Debugf("app config loaded from %s", path)
+			cfg.SetWorkingDirectory(state.MaybeWorkingDirectory(ctx))
 			if err := cfg.SetMachinesPlatform(); err != nil {
 				logger.Warnf("WARNING the config file at '%s' is not valid: %s", path, err)
 				var typeErr *json.UnmarshalTypeError

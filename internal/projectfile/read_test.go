@@ -110,3 +110,85 @@ func TestReadProjectFileLinks(t *testing.T) {
 		require.Nil(t, got)
 	}
 }
+
+func TestFindConfigLinks(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	require.NoError(t, os.Mkdir("api", 0o700))
+	if err := os.Symlink("missing.yaml", "api/compose.yaml"); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	require.NoError(t, os.WriteFile("service.yml", []byte("service"), 0o600))
+	require.NoError(t, os.Symlink(filepath.Join(dir, "service.yml"), "api/compose.yml"))
+	project := At(dir)
+	find := func() (string, error) {
+		return project.FindConfig("api/fly.toml", []string{"compose.yaml", "compose.yml"})
+	}
+
+	path, err := find()
+	require.NoError(t, err)
+	require.Equal(t, "api/compose.yml", filepath.ToSlash(path))
+	data, err := project.ReadConfig(path)
+	require.NoError(t, err)
+	require.Equal(t, "service", string(data))
+
+	// The deploy root wins even if the config directory has a valid file.
+	require.NoError(t, os.WriteFile("compose.yaml", []byte("root"), 0o600))
+	path, err = find()
+	require.NoError(t, err)
+	require.Equal(t, "compose.yaml", path)
+	require.NoError(t, os.Rename("compose.yaml", "root.yml"))
+	require.NoError(t, os.Symlink("missing-root.yml", "compose.yaml"))
+	path, err = find()
+	require.NoError(t, err)
+	require.Equal(t, "api/compose.yml", filepath.ToSlash(path))
+
+	require.NoError(t, os.Rename("service.yml", "moved.yml"))
+	path, err = find()
+	require.NoError(t, err)
+	require.Empty(t, path)
+
+	// A loop is a configuration error, even with a valid fallback.
+	require.NoError(t, os.Rename("moved.yml", "service.yml"))
+	require.NoError(t, os.Symlink("compose.yaml", "api/missing.yaml"))
+	_, err = find()
+	require.ErrorContains(t, err, "too many symbolic links")
+}
+
+func TestFindConfigWithExternalAppConfig(t *testing.T) {
+	dir := t.TempDir()
+	project := filepath.Join(dir, "service")
+	require.NoError(t, os.Mkdir(project, 0o700))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "fly.toml"), []byte("[build.compose]"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "compose.yaml"), []byte("external"), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(project, "compose.yml"), []byte("local"), 0o600))
+
+	root := At(project)
+	names := []string{"compose.yaml", "compose.yml"}
+	for _, config := range []string{"../fly.toml", filepath.Join(dir, "fly.toml")} {
+		path, err := root.FindConfig(config, names)
+		require.NoError(t, err)
+		require.Equal(t, "compose.yml", path)
+	}
+
+	t.Run("linked config directory", func(t *testing.T) {
+		if err := os.Symlink("..", filepath.Join(project, "relative")); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		require.NoError(t, os.Symlink(dir, filepath.Join(project, "absolute")))
+		for _, config := range []string{"relative/fly.toml", "absolute/fly.toml"} {
+			path, err := root.FindConfig(config, names)
+			require.NoError(t, err)
+			require.Equal(t, "compose.yml", path)
+		}
+	})
+
+	// An external --config never makes external Compose files eligible.
+	require.NoError(t, os.Rename(filepath.Join(project, "compose.yml"), filepath.Join(project, "moved.yml")))
+	path, err := root.FindConfig("../fly.toml", names)
+	require.NoError(t, err)
+	require.Empty(t, path)
+	_, err = root.ReadConfig("../compose.yaml")
+	require.ErrorIs(t, err, errOutsideProject)
+	require.EqualError(t, err, `project file "../compose.yaml" must be inside the project`)
+}

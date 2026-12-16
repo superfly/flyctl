@@ -20,7 +20,10 @@ const (
 	maxConfigSize = 16 << 20
 )
 
-var errDirectory = errors.New("expected a regular file, got a directory")
+var (
+	errDirectory      = errors.New("expected a regular file, got a directory")
+	errOutsideProject = errors.New("must be inside the project")
+)
 
 // Directory holds the two spellings of the selected project. Only dir is
 // opened. The zero value always opens the current working directory.
@@ -43,6 +46,60 @@ func WorkingDirectory(selected string) Directory { return Directory{selected: se
 // relative path is passed to os.Root, including for absolute project files.
 func (d Directory) Read(base, name string) ([]byte, error) {
 	return d.read(base, name, maxFileSize)
+}
+
+// FindConfig preserves the deploy root's precedence over files beside --config.
+// Keep the returned path relative so a manifest can move with the project.
+func (d Directory) FindConfig(configPath string, names []string) (string, error) {
+	if d.StoredRelease {
+		return "", errors.New("stored release cannot select local files")
+	}
+	dir := d.dir
+	if dir == "" {
+		dir = "."
+	}
+	// --config may live outside the selected project. Only search the
+	// project root in that case, never the external config directory.
+	path, err := d.projectPath(dir, configPath)
+	if errors.Is(err, errOutsideProject) {
+		path = ""
+	} else if err != nil {
+		return "", err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+
+	dirs := []string{""}
+	if base, _ := filepath.Split(path); base != "" {
+		dirs = append(dirs, base)
+	}
+	for _, base := range dirs {
+		parent, err := d.resolveLinks(root, base)
+		if errors.Is(err, errOutsideProject) {
+			// The config directory can itself be a link outside the project.
+			continue
+		}
+		if err != nil {
+			return "", fmt.Errorf("project directory %q: %w", base, err)
+		}
+		if parent != "" {
+			parent += string(filepath.Separator)
+		}
+		for _, name := range names {
+			// Skip dangling links, but keep the original path as the base
+			// for relative build contexts and mounts.
+			if _, err := d.resolveLinks(root, parent+name); err == nil {
+				return base + name, nil
+			} else if !errors.Is(err, os.ErrNotExist) {
+				return "", fmt.Errorf("project file %q: %w", base+name, err)
+			}
+		}
+	}
+
+	return "", nil
 }
 
 // ReadConfig reads a Compose or Machine config selected by the project.
@@ -82,6 +139,9 @@ func (d Directory) read(base, name string, limit int64) ([]byte, error) {
 		// the project. Translate those links without leaving this root.
 		path, err = d.resolveLinks(root, path)
 		if err != nil {
+			if errors.Is(err, errOutsideProject) {
+				return nil, fmt.Errorf("project file %q %w", name, errOutsideProject)
+			}
 			if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
 				return nil, fmt.Errorf("project file %q: %w", name, err)
 			}
@@ -133,7 +193,7 @@ func (d Directory) projectPath(rootDir, path string) (string, error) {
 		}
 	}
 
-	return "", fmt.Errorf("project file %q must be inside the project", path)
+	return "", fmt.Errorf("project file %q %w", path, errOutsideProject)
 }
 
 func projectSuffix(dir, path string) (string, bool) {
@@ -153,6 +213,10 @@ func (d Directory) resolveLinks(root *os.Root, path string) (string, error) {
 	for rest := filepath.ToSlash(path); rest != ""; {
 		part, tail, more := strings.Cut(rest, "/")
 		current := prefix + part
+		// Check parent segments only after resolving earlier links.
+		if part == ".." && !filepath.IsLocal(filepath.FromSlash(current)) {
+			return "", errOutsideProject
+		}
 		info, err := root.Lstat(filepath.FromSlash(current))
 		if err != nil {
 			return "", err
@@ -231,4 +295,48 @@ func readRegular(path string, limit int64, info os.FileInfo, open func(string, i
 	}
 
 	return data, err
+}
+
+// BuildPath resolves a Compose context or Dockerfile for builders that
+// need an absolute path. Check every component under the project before
+// cleaning "..", including when the Compose path contains symlinks.
+func (d Directory) BuildPath(base, name string, directory bool) (string, error) {
+	if d.StoredRelease {
+		return "", errors.New("stored release cannot select local build paths")
+	}
+	if name == "" || filepath.VolumeName(name) != "" || strings.HasPrefix(name, "/") || strings.HasPrefix(name, "\\") {
+		return "", errors.New("expected a relative path inside the project")
+	}
+	dir := d.dir
+	if dir == "" {
+		dir = "."
+	}
+	if base != "" {
+		name = base + string(filepath.Separator) + name
+	}
+	path, err := d.projectPath(dir, name)
+	if err != nil {
+		return "", err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	path, err = d.resolveLinks(root, path)
+	if err != nil {
+		return "", err
+	}
+	info, err := root.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	if directory && !info.IsDir() {
+		return "", fmt.Errorf("%q is not a directory", path)
+	}
+	if !directory && !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%q is not a regular file", path)
+	}
+
+	return filepath.Abs(filepath.Join(dir, path))
 }
