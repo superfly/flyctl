@@ -284,6 +284,22 @@ func TestExecFileUploadFailureStopsCommand(t *testing.T) {
 	assert.Nil(t, api.lastExecQuery(), "the command must not run when an upload fails")
 }
 
+func TestExecOversizedUploadStopsCommand(t *testing.T) {
+	api := newSpritesAPI(t)
+	api.addSprite("dev")
+	api.failFSWrite = 1
+	api.failFSWriteStatus = http.StatusRequestEntityTooLarge
+	api.failFSWriteBody = `{"error":{"code":"file_too_large","message":"Too large","details":{"max_bytes":3}}}`
+	src := filepath.Join(localTree(t, map[string]string{"script": "true"}), "script")
+
+	e := newEnv(t, newExec(), "--sprite", "dev", "--no-stdin", "--file", src+":run.sh", "./run.sh")
+	err := runExec(e.ctx, api.session())
+	require.ErrorContains(t, err, src)
+	assert.ErrorContains(t, err, "run.sh")
+	assert.Contains(t, flyerr.GetErrorSuggestion(err), "4 bytes")
+	assert.Nil(t, api.lastExecQuery())
+}
+
 func TestExecRetriesWhenSpriteIsUnavailable(t *testing.T) {
 	fastRetries(t)
 

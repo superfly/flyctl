@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	sprites "github.com/superfly/sprites-go"
 	"golang.org/x/crypto/ssh"
 
 	"github.com/superfly/flyctl/internal/flyerr"
@@ -102,8 +104,57 @@ func TestFilePushDoesNotRetryPermanentWriteFailure(t *testing.T) {
 	err := runFilePush(e.ctx, api.session())
 
 	require.ErrorContains(t, err, "invalid path")
+	assert.NotContains(t, err.Error(), "HTTP 400")
 	assert.Equal(t, 1, api.fsWriteAttempts)
 	assert.Empty(t, sp.files)
+}
+
+func TestFilePushTooLarge(t *testing.T) {
+	api := newSpritesAPI(t)
+	api.addSprite("dev")
+	api.failFSWrite = 1
+	api.failFSWriteStatus = http.StatusRequestEntityTooLarge
+	api.failFSWriteBody = `{"error":{"code":"file_too_large","message":"Too large","details":{"max_bytes":1234}}}`
+	src := localTree(t, map[string]string{"sub/blob": strings.Repeat("x", 1235)})
+
+	root, err := filepath.EvalSymlinks(src)
+	require.NoError(t, err)
+
+	e := newEnv(t, newFilePush(), "--sprite", "dev", "--recursive", "--json", src, "/tmp/tree")
+	err = runFilePush(e.ctx, api.session())
+
+	require.ErrorContains(t, err, filepath.Join(root, "sub", "blob"))
+	assert.ErrorContains(t, err, "/tmp/tree/sub/blob")
+	assert.ErrorContains(t, err, "Too large (HTTP 413)")
+	assert.ErrorContains(t, err, "fly-request-id: req-write")
+
+	var pathErr *fs.PathError
+	require.ErrorAs(t, err, &pathErr)
+	assert.Equal(t, "/tmp/tree/sub/blob", pathErr.Path)
+	var apiErr *sprites.APIError
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, "req-write", apiErr.RequestID)
+
+	advice := flyerr.GetErrorSuggestion(err)
+	assert.Contains(t, advice, "1,235 bytes")
+	assert.Contains(t, advice, "at most 1,234 bytes")
+	assert.Contains(t, advice, "split")
+	assert.Equal(t, 1, api.fsWriteAttempts)
+	assert.Empty(t, e.out.String())
+}
+
+func TestFilePushUnrelated413(t *testing.T) {
+	api := newSpritesAPI(t)
+	api.addSprite("dev")
+	api.failFSWrite = 1
+	api.failFSWriteStatus = http.StatusRequestEntityTooLarge
+	api.failFSWriteBody = `{"error":{"code":"other","message":"Request rejected","details":{"max_bytes":2}}}`
+	src := localTree(t, map[string]string{"blob": "abc"})
+
+	e := newEnv(t, newFilePush(), "--sprite", "dev", filepath.Join(src, "blob"), "/tmp/blob")
+	err := runFilePush(e.ctx, api.session())
+	require.ErrorContains(t, err, "Request rejected (HTTP 413)")
+	assert.Empty(t, flyerr.GetErrorSuggestion(err))
 }
 
 func TestFilePushIntoDirectory(t *testing.T) {
@@ -507,6 +558,25 @@ func TestFileEditFromStdin(t *testing.T) {
 	assert.Equal(t, "new contents", string(sp.files["/etc/app.conf"].data))
 	assert.Equal(t, "600", sp.files["/etc/app.conf"].mode, "the file keeps its permissions")
 	assert.Contains(t, e.out.String(), "Updated /etc/app.conf")
+}
+
+func TestFileEditTooLargeWithoutLimit(t *testing.T) {
+	api := newSpritesAPI(t)
+	sp := api.addSprite("dev")
+	sp.putFile("/etc/app.conf", "old", "600")
+	api.failFSWrite = 1
+	api.failFSWriteStatus = http.StatusRequestEntityTooLarge
+	api.failFSWriteBody = `{"error":{"code":"file_too_large"}}`
+
+	e := newEnv(t, newFileEdit(), "--sprite", "dev", "/etc/app.conf")
+	e.in.WriteString("new contents")
+	err := runFileEdit(e.ctx, api.session())
+	require.ErrorContains(t, err, "/etc/app.conf")
+	assert.Equal(t, 1, strings.Count(err.Error(), "HTTP 413"))
+	advice := flyerr.GetErrorSuggestion(err)
+	assert.Contains(t, advice, "12 bytes")
+	assert.NotContains(t, advice, "at most")
+	assert.Equal(t, "old", string(sp.files["/etc/app.conf"].data))
 }
 
 func TestFileEditUnchanged(t *testing.T) {
