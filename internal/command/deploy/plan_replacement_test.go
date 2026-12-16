@@ -22,7 +22,7 @@ func TestRecoveryRetainsSuccessfulReplacement(t *testing.T) {
 	for _, tc := range []struct {
 		name, originalState                                     string
 		canary, readinessFailure, leaseFailure, missingAccepted bool
-		ambiguous, createOnly, hidden, leaseHeld                bool
+		ambiguous, createOnly, hidden, leaseHeld, superseded    bool
 	}{
 		{name: "still-leased-timeout-replace", originalState: "started", ambiguous: true, leaseHeld: true},
 		{name: "accepted-timeout-replace", originalState: "started", ambiguous: true},
@@ -33,6 +33,7 @@ func TestRecoveryRetainsSuccessfulReplacement(t *testing.T) {
 		{name: "create-lease-failure", originalState: "started", leaseFailure: true},
 		{name: "stopped", originalState: "stopped"},
 		{name: "canary", originalState: "started", canary: true},
+		{name: "superseded canary", originalState: "started", canary: true, superseded: true},
 		{name: "missing canary", originalState: "started", canary: true, missingAccepted: true},
 		{name: "readiness-failure", originalState: "started", readinessFailure: true},
 	} {
@@ -136,6 +137,9 @@ func TestRecoveryRetainsSuccessfulReplacement(t *testing.T) {
 					cfg := *in.Config
 					cfg.Mounts = []fly.MachineMount{{Name: "data", Path: "/data", Volume: fmt.Sprintf("vol-%d", launches)}}
 					m := &fly.Machine{ID: fmt.Sprintf("accepted-%d", launches), State: tc.originalState, HostStatus: fly.HostStatusOk, Config: &cfg}
+					if tc.superseded {
+						m.Version = "accepted"
+					}
 					if tc.readinessFailure && launches == 1 {
 						m.State = "starting"
 					}
@@ -158,6 +162,15 @@ func TestRecoveryRetainsSuccessfulReplacement(t *testing.T) {
 					mu.Lock()
 					defer mu.Unlock()
 					refreshes++
+					if tc.superseded {
+						// The first replacement has been released. Its next
+						// update keeps the tag but changes the image.
+						m := *live["accepted-1"]
+						m.Version = "other"
+						m.Config = machine.CloneConfig(m.Config)
+						m.Config.Image = "other"
+						live[m.ID] = &m
+					}
 					if tc.readinessFailure && refreshes == 2 {
 						// The first replacement is ready only on the final retry.
 						live["accepted-1"].State = "started"
@@ -249,10 +262,16 @@ func TestRecoveryRetainsSuccessfulReplacement(t *testing.T) {
 
 				return
 			}
-			if tc.missingAccepted {
-				require.ErrorContains(t, err, "missing accepted canary")
+			if tc.missingAccepted || tc.superseded {
+				if tc.superseded {
+					require.ErrorContains(t, err, "superseded")
+					require.Empty(t, leases)
+				} else {
+					require.ErrorContains(t, err, "missing accepted canary")
+				}
 				require.Equal(t, 1, launches)
 				require.Zero(t, destroyed["accepted-1"])
+
 				return
 			}
 			require.NoError(t, err)
