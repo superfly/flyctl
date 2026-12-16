@@ -608,6 +608,7 @@ func TestLaunchImageWithoutCmd(t *testing.T) {
 	require.Len(t, *calls, 3)
 	require.Equal(t, "launch", (*calls)[0][0])
 	require.Equal(t, []string{"mcp", "add"}, (*calls)[1][:2])
+	require.Equal(t, "example", argAfter((*calls)[1], "--name"))
 	require.Contains(t, (*calls)[1], "--config")
 	require.Contains(t, (*calls)[1], "--bearer-token")
 	require.Equal(t, "deploy", (*calls)[2][0])
@@ -626,12 +627,111 @@ func TestDeriveMCPServerName(t *testing.T) {
 		// names the server instead of every such launch sharing "fly-mcp".
 		{nil, "ghcr.io/acme/weather-mcp:v2", "weather-mcp"},
 		{nil, "weather-mcp", "weather-mcp"},
+		{nil, "acme/west.weather_mcp:latest", "west-weather-mcp"},
+		{[]string{"npx", "forecast"}, "acme/other:latest", "forecast"},
 		{nil, "localhost:5000/acme/weather-mcp@sha256:abc123", "weather-mcp"},
 		{[]string{}, "flyio/mcp", "fly-mcp"},
 		{nil, "", "fly-mcp"},
 	} {
-		require.Equal(t, tc.want, deriveMCPServerName(tc.cmdParts, tc.image),
+		got, _ := deriveMCPServerName(tc.cmdParts, tc.image)
+		require.Equal(t, tc.want, got,
 			"cmdParts=%v image=%q", tc.cmdParts, tc.image)
+	}
+}
+
+func TestLaunchImagePreservesExistingClientEntry(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	config := filepath.Join(dir, "client.json")
+	existing := []string{"mcp", "proxy", "--url", "https://first.invalid"}
+	writeServers(t, config, "mcpServers", map[string][]string{"example": existing})
+	ref := pushImage(t, v1.Config{Entrypoint: []string{"server"}})
+	ctx := testCommand(t, NewLaunch(), "--image", ref, "--config", config, "--bearer-token=false")
+
+	original := flyctl
+	t.Cleanup(func() { flyctl = original })
+	flyctl = func(args ...string) error {
+		switch args[0] {
+		case "launch", "deploy":
+			return nil
+		case "mcp":
+			require.Equal(t, "add", args[1])
+			add := testCommand(t, NewAdd(), append(args[2:], "--url", "https://second.invalid", "--bearer-token=false")...)
+			return runAdd(appconfig.WithConfig(add, &appconfig.Config{AppName: "actual-app"}))
+		default:
+			return fmt.Errorf("unexpected command %s", args[0])
+		}
+	}
+
+	require.NoError(t, runLaunch(ctx))
+	require.Equal(t, existing, entryArgs(t, config, "example"))
+	require.Equal(t, "https://second.invalid", argAfter(entryArgs(t, config, "example-2"), "--url"))
+}
+
+func TestLaunchChoosesOneFreeNameAcrossSelectedClients(t *testing.T) {
+	calls := recordFlyctl(t)
+	t.Chdir(t.TempDir())
+	ctx := testCommand(t, NewLaunch(), "--zed", "--config", "mcp.json", "npx -y @scope/weather@1")
+	writeServers(t, zedPath(t), "context_servers", map[string][]string{"weather": {}})
+	require.NoError(t, os.WriteFile("mcp.json", []byte(`{
+        // A custom client already uses the next name.
+        "mcpServers": {"weather-2": {},},
+    }`), 0o600))
+
+	require.NoError(t, runLaunch(ctx))
+	require.Len(t, *calls, 3)
+	require.Equal(t, "weather-3", argAfter((*calls)[1], "--name"))
+	require.Contains(t, (*calls)[1], "--zed")
+	require.Contains(t, (*calls)[1], "--config")
+}
+
+func TestLaunchIgnoresUnselectedClientsAndEmptyPaths(t *testing.T) {
+	calls := recordFlyctl(t)
+	t.Chdir(t.TempDir())
+	ctx := testCommand(t, NewLaunch(), "--config", "", "--config", "client.json", "npx @org/weather")
+	writeServers(t, zedPath(t), "context_servers", map[string][]string{"weather": {}})
+
+	require.NoError(t, runLaunch(ctx))
+	require.Len(t, *calls, 3)
+	require.Equal(t, "weather", argAfter((*calls)[1], "--name"))
+	require.NotContains(t, (*calls)[1], "--zed")
+	require.NotContains(t, (*calls)[1], "")
+}
+
+func TestLaunchKeepsExplicitNames(t *testing.T) {
+	for _, f := range []string{"--name", "--server"} {
+		t.Run(f, func(t *testing.T) {
+			calls := recordFlyctl(t)
+			t.Chdir(t.TempDir())
+			ctx := testCommand(t, NewLaunch(), f, "chosen", "--zed", "npx @org/weather")
+			writeServers(t, zedPath(t), "context_servers", map[string][]string{"chosen": {}})
+
+			require.NoError(t, runLaunch(ctx))
+			require.Len(t, *calls, 3)
+			require.Equal(t, "chosen", argAfter((*calls)[1], "--name"))
+		})
+	}
+}
+
+func TestLaunchKeepsPlainCommandName(t *testing.T) {
+	calls := recordFlyctl(t)
+	t.Chdir(t.TempDir())
+	ctx := testCommand(t, NewLaunch(), "--zed", "npx weather")
+	writeServers(t, zedPath(t), "context_servers", map[string][]string{"weather": {}})
+
+	require.NoError(t, runLaunch(ctx))
+	require.Len(t, *calls, 3)
+	require.Equal(t, "weather", argAfter((*calls)[1], "--name"))
+}
+
+func TestLaunchChecksClientBeforeCreatingApp(t *testing.T) {
+	calls := recordFlyctl(t)
+	t.Chdir(t.TempDir())
+	ctx := testCommand(t, NewLaunch(), "--config", "mcp.json", "npx @org/weather")
+	for _, invalid := range []string{"{", "null", `{"mcpServers":[]}`} {
+		require.NoError(t, os.WriteFile("mcp.json", []byte(invalid), 0o600))
+		require.ErrorContains(t, runLaunch(ctx), "mcp.json")
+		require.Empty(t, *calls)
 	}
 }
 
