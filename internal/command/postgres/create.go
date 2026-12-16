@@ -353,26 +353,20 @@ func forkNetwork(requested string, specified bool, forkApp *flaps.App) string {
 
 // extraFlycastNetworks finds the other networks where the source app's
 // .flycast hostname resolves. Network names are scoped to an organization.
-func extraFlycastNetworks(ctx context.Context, source *flaps.App, org *uiex.Organization) ([]string, error) {
+func extraFlycastNetworks(ctx context.Context, source *flaps.App, org *uiex.Organization) (flypg.FlycastNetworks, error) {
 	if org.InternalNumericID == 0 || org.InternalNumericID != uint64(source.Organization.InternalNumericID) {
-		return nil, nil
+		return flypg.FlycastNetworks{}, nil
 	}
-	assignments, err := flapsutil.ClientFromContext(ctx).GetIPAssignments(ctx, source.Name)
+	addresses, err := flapsutil.ListAppFlycastAddresses(ctx, flapsutil.ClientFromContext(ctx), source.Name)
 	if err != nil {
-		return nil, fmt.Errorf("failed to list Flycast addresses for %s: %w", source.Name, err)
-	}
-	if assignments == nil {
-		return nil, fmt.Errorf("no IP assignment response for %s", source.Name)
+		return flypg.FlycastNetworks{}, fmt.Errorf("failed to list Flycast addresses for %s: %w", source.Name, err)
 	}
 
 	// IP assignments use the actual slug even for a personal organization.
 	slug := cmp.Or(org.RawSlug, source.Organization.Slug)
 	seen := map[string]bool{flapsutil.NetworkName(source): true}
 	var extra []string
-	for _, ip := range assignments.IPs {
-		if ip.Type() != flaps.IPAssignmentTypePrivateV6 || ip.ServiceName != "" {
-			continue
-		}
+	for _, ip := range addresses {
 		if ip.Network == nil || ip.Network.OrgSlug == "" {
 			fmt.Fprintf(iostreams.FromContext(ctx).ErrOut, "Skipping a Flycast address on %s with unknown network ownership.\n", source.Name)
 			continue
@@ -386,7 +380,7 @@ func extraFlycastNetworks(ctx context.Context, source *flaps.App, org *uiex.Orga
 		extra = append(extra, name)
 	}
 
-	return extra, nil
+	return flypg.FlycastNetworks{OrgSlug: slug, Names: extra}, nil
 }
 
 // confirmNewNetwork catches typos before provisioning a cluster on a new
@@ -594,7 +588,7 @@ type ClusterParams struct {
 	// Network is the custom private network to create the cluster on. Empty
 	// means the organization's default network.
 	Network              string
-	ExtraFlycastNetworks []string
+	ExtraFlycastNetworks flypg.FlycastNetworks
 }
 
 func postgresConfigurations(manager string) []PostgresConfiguration {

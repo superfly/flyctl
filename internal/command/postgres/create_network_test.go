@@ -8,6 +8,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
+	"github.com/superfly/flyctl/flypg"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/uiex"
 )
@@ -56,12 +57,13 @@ func TestNewClusterInputNetworkFromParams(t *testing.T) {
 		"default": {network: ""},
 	} {
 		t.Run(name, func(t *testing.T) {
-			params := &ClusterParams{Network: tc.network, ExtraFlycastNetworks: []string{"apps"}}
+			extra := flypg.FlycastNetworks{OrgSlug: "owner", Names: []string{"apps"}}
+			params := &ClusterParams{Network: tc.network, ExtraFlycastNetworks: extra}
 			params.Name = "my-pg"
 
 			input := newClusterInput(ctx, org, region, params)
 			assert.Equal(t, tc.network, input.Network)
-			assert.Equal(t, []string{"apps"}, input.ExtraFlycastNetworks)
+			assert.Equal(t, extra, input.ExtraFlycastNetworks)
 			assert.Equal(t, "my-pg", input.AppName)
 			assert.Equal(t, "iad", input.Region)
 		})
