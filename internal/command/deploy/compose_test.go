@@ -7,11 +7,13 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/build/imgsrc"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/launchdarkly"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/state"
@@ -49,9 +51,8 @@ func TestComposeImageOnly(t *testing.T) {
 		if stray {
 			require.NoError(t, os.WriteFile("Dockerfile", []byte("FROM unrelated"), 0o600))
 		}
-		img, wg, err := determineImage(ctx, &flaps.App{Name: "sample"}, cfg, true, false, nil, nil, nil)
+		img, err := prepareDeploymentImage(ctx, &flaps.App{Name: "sample"}, cfg)
 		require.NoError(t, err)
-		require.False(t, wg)
 		require.Equal(t, "example/web:1", img.Tag)
 		md, err := stabMachineDeployment(cfg)
 		require.NoError(t, err)
@@ -69,7 +70,7 @@ func TestComposeImageOnly(t *testing.T) {
 func TestComposeReleaseCommand(t *testing.T) {
 	ctx, cfg := composeProject(t, "  app: {image: 'example/web:1'}")
 	cfg.Deploy = &appconfig.Deploy{ReleaseCommand: "migrate"}
-	img, _, err := determineImage(ctx, &flaps.App{}, cfg, false, false, nil, nil, nil)
+	img, err := prepareDeploymentImage(ctx, &flaps.App{}, cfg)
 	require.NoError(t, err)
 	md, err := stabMachineDeployment(cfg)
 	require.NoError(t, err)
@@ -125,6 +126,102 @@ func TestComposeCommandImages(t *testing.T) {
 	require.Zero(t, source)
 }
 
+func TestComposeAdHocConsoleImage(t *testing.T) {
+	const repo = "registry.fly.io/sample"
+	const digest = "@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const tools = repo + ":tools" + digest
+	for _, tc := range []struct {
+		name, previous, service, next, state string
+		keep                                 bool
+	}{
+		{"tools and service in one repository", tools, repo + ":web", repo + ":web-v2", fly.MachineStateStopped, true},
+		{"separate tools image", tools, "web:1", "web:2", fly.MachineStateStopped, true},
+		{"release with resolved digest", repo + ":web" + digest, repo + ":web", "web:2", fly.MachineStateStopped, false},
+		{"same content under two tags", repo + ":tools" + digest, repo + ":web" + digest, "web:2", fly.MachineStateStopped, false},
+		{"service tag changed", repo + ":web", repo + ":web", repo + ":web-v2", fly.MachineStateStopped, false},
+		{"service registry changed", repo + ":web", repo + ":web", "web:2", fly.MachineStateStopped, false},
+		{"first Compose deploy", repo + ":web", "", "web:2", fly.MachineStateStopped, false},
+		{"removed tools and service", tools, repo + ":web", repo + ":web-v2", fly.MachineStateDestroyed, true},
+		{"removed service changed registry", repo + ":web", repo + ":web", "web:2", fly.MachineStateDestroyed, false},
+		{"no retained Machine", tools, "", "web:2", "", true},
+		{"another app", "registry.fly.io/sample-2:tools", "web:1", "web:2", fly.MachineStateStopped, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cfg := composeProject(t, "  app: {image: '"+tc.next+"'}")
+			require.NoError(t, os.WriteFile("Dockerfile", []byte("FROM tools"), 0o600))
+			ctx = config.NewContext(ctx, &config.Config{RegistryHost: "registry.fly.io"})
+			ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{ListReleasesFunc: func(_ context.Context, app string, count int) ([]uiex.Release, error) {
+				require.Equal(t, "sample", app)
+				require.Equal(t, 1, count)
+				return []uiex.Release{{ID: "latest", ImageRef: tc.previous}}, nil
+			}})
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{ListFunc: func(_ context.Context, app, query string) ([]*fly.Machine, error) {
+				require.Equal(t, "sample", app)
+				require.Equal(t, "include_deleted=true&metadata.fly_release_id=latest", query)
+				if tc.state == "" {
+					return nil, nil
+				}
+				mc := &fly.MachineConfig{Image: tc.previous, Metadata: map[string]string{
+					fly.MachineConfigMetadataKeyFlyPlatformVersion: fly.MachineFlyPlatformVersion2,
+					fly.MachineConfigMetadataKeyFlyReleaseId:       "latest",
+				}}
+				if tc.service != "" {
+					mc.Containers = []*fly.ContainerConfig{{Name: "app", Image: tc.service}}
+				}
+				check := &fly.MachineConfig{Metadata: map[string]string{
+					fly.MachineConfigMetadataKeyFlyPlatformVersion: fly.MachineFlyPlatformVersion2,
+					fly.MachineConfigMetadataKeyFlyReleaseId:       "latest",
+					fly.MachineConfigMetadataKeyFlyProcessGroup:    fly.MachineProcessGroupFlyAppTestMachineCommand,
+				}}
+
+				return []*fly.Machine{{State: fly.MachineStateDestroyed, Config: check}, {State: tc.state, Config: mc}}, nil
+			}})
+			source, err := selectComposeSource(ctx, cfg)
+			require.NoError(t, err)
+			if tc.keep {
+				require.Zero(t, source, "keep building the current project Dockerfile for fly console -C")
+			} else {
+				require.Equal(t, tc.next, source.image)
+			}
+		})
+	}
+}
+
+func TestComposeConsoleLookup(t *testing.T) {
+	ctx, cfg := composeProject(t, "  app: {image: 'web:2'}")
+	lookups := 0
+	ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
+		ListReleasesFunc: func(context.Context, string, int) ([]uiex.Release, error) {
+			lookups++
+			return nil, context.DeadlineExceeded
+		},
+	})
+	source, err := selectComposeSource(ctx, cfg)
+	require.NoError(t, err)
+	require.Equal(t, "web:2", source.image)
+	require.NoError(t, os.WriteFile("Dockerfile", []byte("FROM tools"), 0o600))
+	require.NoError(t, flag.FromContext(ctx).Set("build-only", "true"))
+	source, err = selectComposeSource(ctx, cfg)
+	require.NoError(t, err)
+	require.Equal(t, "web:2", source.image)
+	require.NoError(t, flag.FromContext(ctx).Set("build-only", "false"))
+	require.Zero(t, lookups)
+
+	_, err = selectComposeSource(ctx, cfg)
+	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.Equal(t, 1, lookups)
+
+	ctx = config.NewContext(ctx, &config.Config{RegistryHost: "registry.fly.io"})
+	ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{ListReleasesFunc: func(context.Context, string, int) ([]uiex.Release, error) {
+		return []uiex.Release{{ID: "latest", ImageRef: "registry.fly.io/sample:tools"}}, nil
+	}})
+	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
+		return nil, context.Canceled
+	}})
+	_, err = selectComposeSource(ctx, cfg)
+	require.ErrorIs(t, err, context.Canceled)
+}
+
 func TestComposeReleaseImage(t *testing.T) {
 	ctx, cfg := composeProject(t, "  web: {image: 'nginx:latest'}\n  cache: {image: 'redis:7'}")
 	source, err := selectComposeSource(ctx, cfg)
@@ -149,7 +246,7 @@ func TestComposeBuild(t *testing.T) {
 			ctx, cfg := composeProject(t, "  web: {build: "+tc.build+"}\n  cache: {image: 'redis:7'}")
 			require.NoError(t, os.Mkdir("nested/api", 0o700))
 			require.NoError(t, os.WriteFile("Dockerfile", []byte("FROM unrelated"), 0o600))
-			_, _, err := determineImage(ctx, &flaps.App{}, cfg, false, false, nil, nil, nil)
+			_, err := prepareDeploymentImage(ctx, &flaps.App{}, cfg)
 			require.ErrorIs(t, err, os.ErrNotExist)
 			path := filepath.Join("nested", "api", tc.want)
 			require.NoError(t, os.WriteFile(path, []byte("FROM scratch"), 0o600))
@@ -202,7 +299,7 @@ func TestComposeAutoDetection(t *testing.T) {
 	require.NoError(t, os.WriteFile("nested/fly.toml", []byte("app='sample'\n[build.compose]\n"), 0o600))
 	cfg, err := appconfig.LoadConfig("nested/fly.toml")
 	require.NoError(t, err)
-	img, _, err := determineImage(ctx, &flaps.App{}, cfg, false, false, nil, nil, nil)
+	img, err := prepareDeploymentImage(ctx, &flaps.App{}, cfg)
 	require.NoError(t, err)
 	require.Equal(t, "nested:1", img.Tag)
 
@@ -215,7 +312,7 @@ func TestComposeAutoDetection(t *testing.T) {
 	// Fresh deployments still support projects with only a root Compose file.
 	cfg, err = appconfig.LoadConfig("nested/fly.toml")
 	require.NoError(t, err)
-	img, _, err = determineImage(ctx, &flaps.App{}, cfg, false, false, nil, nil, nil)
+	img, err = prepareDeploymentImage(ctx, &flaps.App{}, cfg)
 	require.NoError(t, err)
 	require.Equal(t, "root:1", img.Tag)
 }
@@ -358,7 +455,7 @@ func TestComposeInvalidBuildOptions(t *testing.T) {
 	for _, option := range []string{"args: 1", "args: {NAME: [x]}", "args: [{NAME: x}]", "args: ['=bad']", "target: [stage]", "network: none", "dockerfile_inline: FROM", "unknown: value"} {
 		ctx, cfg := composeProject(t, "  web: {build: {"+option+"}}")
 		require.NoError(t, os.WriteFile("nested/Dockerfile", []byte("FROM scratch"), 0o600))
-		_, _, err := determineImage(ctx, &flaps.App{}, cfg, false, false, nil, nil, nil)
+		_, err := prepareDeploymentImage(ctx, &flaps.App{}, cfg)
 		require.ErrorContains(t, err, "Compose", option)
 	}
 }

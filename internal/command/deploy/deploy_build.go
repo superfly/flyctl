@@ -55,7 +55,7 @@ func multipleDockerfile(ctx context.Context, appConfig *appconfig.Config) error 
 
 // determineImage picks the deployment strategy, builds the image and returns a
 // DeploymentImage struct
-func determineImage(ctx context.Context, app *flaps.App, appConfig *appconfig.Config, useWG, recreateBuilder bool, dockerfileMaterializer *imgsrc.DockerfileMaterializer, depotFallback *imgsrc.DepotFallback, depotProgress *imgsrc.DepotProgress) (img *imgsrc.DeploymentImage, usedWireguard bool, err error) {
+func determineImage(ctx context.Context, app *flaps.App, appConfig *appconfig.Config, source composeSource, useWG, recreateBuilder bool, dockerfileMaterializer *imgsrc.DockerfileMaterializer, depotFallback *imgsrc.DepotFallback, depotProgress *imgsrc.DepotProgress) (img *imgsrc.DeploymentImage, usedWireguard bool, err error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "determine_image")
 	defer span.End()
 
@@ -87,10 +87,6 @@ func determineImage(ctx context.Context, app *flaps.App, appConfig *appconfig.Co
 		return nil, false, fmt.Errorf("invalid value for the 'builder-pool' flag. must be 'auto', 'true', or 'false'")
 	}
 
-	source, err := selectComposeSource(ctx, appConfig)
-	if err != nil {
-		return nil, false, err
-	}
 	if source.image != "" {
 		// Compose images are registry references. ResolveReference could
 		// substitute and push a same-named local Docker image.

@@ -5,18 +5,24 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 
+	"github.com/distribution/reference"
+	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/build/imgsrc"
+	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/containerconfig"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/projectfile"
 	"github.com/superfly/flyctl/internal/state"
+	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -82,8 +88,18 @@ func selectComposeSource(ctx context.Context, cfg *appconfig.Config) (composeSou
 	// A project Dockerfile may supply tools for commands that run
 	// separately from the Compose containers. Preserve that image.
 	hasCommand := needsCommandImage(ctx, cfg)
-	if hasCommand && imgsrc.ResolveDockerfile(state.WorkingDirectory(ctx)) != "" {
-		return composeSource{}, nil
+	if imgsrc.ResolveDockerfile(state.WorkingDirectory(ctx)) != "" {
+		if hasCommand {
+			return composeSource{}, nil
+		}
+		keep, err := keepComposeConsoleImage(ctx, cfg.AppName, doc)
+		if err != nil {
+			return composeSource{}, err
+		}
+		if keep {
+			fmt.Fprintln(iostreams.FromContext(ctx).ErrOut, "Building the project Dockerfile to preserve the release image for fly console.")
+			return composeSource{}, nil
+		}
 	}
 
 	// The release needs one image even though each container has its own.
@@ -97,6 +113,99 @@ func selectComposeSource(ctx context.Context, cfg *appconfig.Config) (composeSou
 	}
 
 	return composeSource{image: primary.Image}, nil
+}
+
+// Even without console_command, fly console -C runs in the latest release
+// image. Keep building it only when the app had its own image separate from
+// the service images. Comparing with today's tags would mistake a service
+// update for a separate tools image.
+func keepComposeConsoleImage(ctx context.Context, appName string, doc *containerconfig.ComposeFile) (bool, error) {
+	if flag.GetBuildOnly(ctx) {
+		return false, nil
+	}
+	release, err := uiexutil.LatestRelease(ctx, uiexutil.ClientFromContext(ctx), appName)
+	if ctx.Err() != nil {
+		return false, ctx.Err()
+	}
+	if err != nil {
+		return false, fmt.Errorf("checking the previous Compose release image: %w", err)
+	}
+	if release == nil || release.ImageRef == "" {
+		return false, nil
+	}
+	repo := config.FromContext(ctx).RegistryHost + "/" + appName
+	previous, err := reference.ParseNormalizedNamed(release.ImageRef)
+	if err != nil || previous.Name() != repo {
+		return false, nil
+	}
+	// Inspect only app Machines from that release. A console, release command or
+	// Machine check may use a completely different image.
+	if release.ID != "" {
+		// Retained Machine records still describe the release after scaling to zero.
+		query := url.Values{
+			"metadata." + fly.MachineConfigMetadataKeyFlyReleaseId: {release.ID},
+			"include_deleted": {"true"},
+		}
+		machines, err := flapsutil.ClientFromContext(ctx).List(ctx, appName, query.Encode())
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		if err != nil {
+			return false, fmt.Errorf("checking the previous Compose service images: %w", err)
+		}
+		found := false
+		for _, m := range machines {
+			if m == nil || m.GetMetadataByKey(fly.MachineConfigMetadataKeyFlyReleaseId) != release.ID ||
+				!m.IsAppsV2() || m.IsReleaseCommandMachine() || m.HasProcessGroup(fly.MachineProcessGroupFlyAppConsole) ||
+				m.HasProcessGroup(fly.MachineProcessGroupFlyAppTestMachineCommand) {
+				continue
+			}
+			mc := m.GetConfig()
+			if m.Config == nil && len(mc.Containers) == 0 {
+				continue
+			}
+			if len(mc.Containers) == 0 {
+				return false, nil
+			}
+			for _, c := range mc.Containers {
+				if c == nil || c.Image == "" || c.Image == mc.Image || matchesComposeImage(previous, c.Image) {
+					return false, nil
+				}
+			}
+			found = true
+		}
+		if found {
+			return true, nil
+		}
+	}
+
+	// If no Machine remains (for example after scaling to zero), prefer the
+	// existing project build unless it could be a service tag update.
+	for _, service := range doc.Services {
+		ref, err := reference.ParseNormalizedNamed(service.Image)
+		if err != nil || ref.Name() == repo {
+			return false, nil
+		}
+	}
+
+	return true, nil
+}
+
+// A release can pin a digest while the service still names only the tag.
+func matchesComposeImage(previous reference.Named, service string) bool {
+	ref, err := reference.ParseNormalizedNamed(service)
+	if err != nil || ref.Name() != previous.Name() {
+		return false
+	}
+	prevDigest, prevPinned := previous.(reference.Digested)
+	serviceDigest, servicePinned := ref.(reference.Digested)
+	if prevPinned && servicePinned {
+		return prevDigest.Digest() == serviceDigest.Digest()
+	}
+	prevTag, prevTagged := reference.TagNameOnly(previous).(reference.NamedTagged)
+	serviceTag, serviceTagged := reference.TagNameOnly(ref).(reference.NamedTagged)
+
+	return prevTagged && serviceTagged && prevTag.Tag() == serviceTag.Tag()
 }
 
 func needsCommandImage(ctx context.Context, cfg *appconfig.Config) bool {

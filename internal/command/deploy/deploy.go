@@ -371,8 +371,6 @@ func (cmd *Command) run(ctx context.Context) (err error) {
 }
 
 func DeployWithConfig(ctx context.Context, appConfig *appconfig.Config, userID int, forceYes bool) (err error) {
-	span := trace.SpanFromContext(ctx)
-
 	io := iostreams.FromContext(ctx)
 	appName := appconfig.NameFromContext(ctx)
 	flapsClient := flapsutil.ClientFromContext(ctx)
@@ -403,41 +401,7 @@ func DeployWithConfig(ctx context.Context, appConfig *appconfig.Config, userID i
 		}
 	}
 
-	httpFailover := flag.GetHTTPSFailover(ctx)
-	usingWireguard := flag.GetWireguard(ctx)
-	recreateBuilder := flag.GetRecreateBuilder(ctx)
-
-	// Fetch an image ref or build from source to get the final image reference to deploy
-	dockerfileMaterializer := imgsrc.NewDockerfileMaterializer()
-	var depotProgress imgsrc.DepotProgress
-	var depotFallback *imgsrc.DepotFallback
-	if flag.GetString(ctx, "depot") == "auto" {
-		depotFallback = new(imgsrc.DepotFallback)
-	}
-	img, usedWireguard, err := determineImage(ctx, app, appConfig, usingWireguard, recreateBuilder, dockerfileMaterializer, depotFallback, &depotProgress)
-	if err != nil && ctx.Err() != nil {
-		// BuildKit's cancellation error may not wrap context.Canceled. Keep
-		// the CLI's cancellation exit behavior without attempting another build.
-		err = ctx.Err()
-	} else if err != nil {
-		noBuilder := strings.Contains(err.Error(), "Could not find App")
-		recreateBuilder = recreateBuilder || noBuilder
-		// Failing over to HTTPS only helps a build that went to its builder over
-		// WireGuard; any other build would just run again unchanged.
-		if canRetryBuild(ctx, err) && (noBuilder || (usedWireguard && httpFailover)) {
-			span.SetAttributes(attribute.String("builder.failover_error", err.Error()))
-			span.AddEvent("using http failover")
-			wireguardErr := err
-			img, _, err = determineImage(ctx, app, appConfig, false, recreateBuilder, dockerfileMaterializer, depotFallback, &depotProgress)
-			if !noBuilder {
-				err = httpsFailoverError(wireguardErr, err)
-			}
-		}
-	}
-	if cleanupErr := dockerfileMaterializer.Close(); cleanupErr != nil {
-		err = errors.Join(err, cleanupErr)
-	}
-
+	img, err := prepareDeploymentImage(ctx, app, appConfig)
 	if err != nil {
 		return fmt.Errorf("failed to fetch an image or build from source: %w", err)
 	}
@@ -455,6 +419,52 @@ func DeployWithConfig(ctx context.Context, appConfig *appconfig.Config, userID i
 	machinelimit.Warn(ctx, app.Organization.Slug)
 
 	return nil
+}
+
+func prepareDeploymentImage(ctx context.Context, app *flaps.App, appConfig *appconfig.Config) (*imgsrc.DeploymentImage, error) {
+	// Resolve the source once so a builder retry cannot switch release images.
+	source, err := selectComposeSource(ctx, appConfig)
+	if err != nil {
+		return nil, err
+	}
+
+	span := trace.SpanFromContext(ctx)
+	httpFailover := flag.GetHTTPSFailover(ctx)
+	usingWireguard := flag.GetWireguard(ctx)
+	recreateBuilder := flag.GetRecreateBuilder(ctx)
+
+	// Fetch an image ref or build from source to get the final image reference to deploy
+	dockerfileMaterializer := imgsrc.NewDockerfileMaterializer()
+	var depotProgress imgsrc.DepotProgress
+	var depotFallback *imgsrc.DepotFallback
+	if flag.GetString(ctx, "depot") == "auto" {
+		depotFallback = new(imgsrc.DepotFallback)
+	}
+	img, usedWireguard, err := determineImage(ctx, app, appConfig, source, usingWireguard, recreateBuilder, dockerfileMaterializer, depotFallback, &depotProgress)
+	if err != nil && ctx.Err() != nil {
+		// BuildKit's cancellation error may not wrap context.Canceled. Keep
+		// the CLI's cancellation exit behavior without attempting another build.
+		err = ctx.Err()
+	} else if err != nil {
+		noBuilder := strings.Contains(err.Error(), "Could not find App")
+		recreateBuilder = recreateBuilder || noBuilder
+		// Failing over to HTTPS only helps a build that went to its builder over
+		// WireGuard; any other build would just run again unchanged.
+		if canRetryBuild(ctx, err) && (noBuilder || (usedWireguard && httpFailover)) {
+			span.SetAttributes(attribute.String("builder.failover_error", err.Error()))
+			span.AddEvent("using http failover")
+			wireguardErr := err
+			img, _, err = determineImage(ctx, app, appConfig, source, false, recreateBuilder, dockerfileMaterializer, depotFallback, &depotProgress)
+			if !noBuilder {
+				err = httpsFailoverError(wireguardErr, err)
+			}
+		}
+	}
+	if cleanupErr := dockerfileMaterializer.Close(); cleanupErr != nil {
+		err = errors.Join(err, cleanupErr)
+	}
+
+	return img, err
 }
 
 func printDeploySuccess(ctx context.Context, appConfig *appconfig.Config, assignments *flaps.ListIPAssignmentsResponse) {
