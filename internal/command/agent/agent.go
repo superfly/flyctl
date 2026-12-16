@@ -29,6 +29,11 @@ those, see ` + "`fly setup agent`" + `.
 You don't normally need these commands. Use them for debugging:
 ` + "`fly agent ping`" + ` checks the running agent and ` + "`fly agent restart`" + `
 replaces it.
+
+The background agent writes diagnostic logs to ` + "`~/.fly/agent-logs`" + ` by
+default. Each run keeps up to two 100 MiB files. You can safely delete
+old logs. To delete the active log, run ` + "`fly agent stop`" + ` first. This
+interrupts any sessions using the agent's tunnels.
 `
 		usage = "agent <command>"
 	)
