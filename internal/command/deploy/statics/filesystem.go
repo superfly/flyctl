@@ -43,6 +43,7 @@ func (deployer *DeployerState) uploadDirectory(ctx context.Context, dest, localP
 	}
 	close(workQueue)
 
+	loc := location{deployer.s3, deployer.bucket, dest}
 	waitForWorkers := spawnWorkers(ctx, 5, func(ctx context.Context) error {
 		for file := range workQueue {
 			if err := ctx.Err(); err != nil {
@@ -59,29 +60,11 @@ func (deployer *DeployerState) uploadDirectory(ctx context.Context, dest, localP
 
 			terminal.Debugf("Uploading to %s\n", path.Join(dest, file))
 
-			// A retry after a lost response can hit our own create-only
-			// write. A fresh marker distinguishes it from a conflicting file.
-			uploadID := rand.Text()
-			var attempts putAttempts
-			_, err = deployer.s3.PutObject(ctx, &s3.PutObjectInput{
-				Bucket:      &deployer.bucket,
-				Key:         new(path.Join(dest, file)),
-				Body:        reader,
-				ContentType: &mimeType,
-				IfNoneMatch: new("*"),
-				Metadata:    map[string]string{uploadIDKey: uploadID},
-			}, func(o *s3.Options) {
-				attempts.HTTPClient = o.HTTPClient
-				o.HTTPClient = &attempts
-			})
+			_, err = loc.putFile(ctx, file, reader, &mimeType, nil)
 			if closeErr := reader.Close(); closeErr != nil {
 				terminal.Debugf("failed to close file %s: %v", file, closeErr)
 			}
 			if err != nil {
-				loc := location{deployer.s3, deployer.bucket, dest}
-				if attempts.count > 1 && loc.confirmUpload(ctx, err, localRoot, localPath, file, uploadID) {
-					continue
-				}
 				if ctx.Err() != nil {
 					return ctx.Err()
 				}
@@ -96,16 +79,46 @@ func (deployer *DeployerState) uploadDirectory(ctx context.Context, dest, localP
 	return waitForWorkers()
 }
 
-// A retry that finds our own write must still match its headers and bytes.
-func (loc location) confirmUpload(ctx context.Context, err error, root *os.Root, localPath, file, uploadID string) bool {
+// A retry after a lost response can hit our own create-only write. Both
+// uploads and moves must verify that object before publishing its path.
+func (loc location) putFile(ctx context.Context, file string, body *os.File, typ *string, size *int64) (*string, error) {
+	uploadID := rand.Text()
+	var attempts putAttempts
+	result, err := loc.client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:        &loc.bucket,
+		Key:           new(loc.prefix + file),
+		Body:          body,
+		ContentLength: size,
+		ContentType:   typ,
+		IfNoneMatch:   new("*"),
+		Metadata:      map[string]string{uploadIDKey: uploadID},
+	}, func(o *s3.Options) {
+		attempts.HTTPClient = o.HTTPClient
+		o.HTTPClient = &attempts
+	})
+	if err == nil {
+		return result.ETag, nil
+	}
 	var response interface{ HTTPStatusCode() int }
-	if ctx.Err() != nil || !errors.As(err, &response) || response.HTTPStatusCode() != http.StatusPreconditionFailed {
-		return false
+	if attempts.count < 2 || ctx.Err() != nil || typ == nil || !errors.As(err, &response) || response.HTTPStatusCode() != http.StatusPreconditionFailed {
+		return nil, err
+	}
+
+	// Read the same file without sharing the SDK's seek position. A move
+	// needs the confirmed destination ETag for its final listing check.
+	info, statErr := body.Stat()
+	if statErr != nil {
+		return nil, err
 	}
 	checkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
 	defer cancel()
+	reader := io.NewSectionReader(body, 0, info.Size())
+	tag, checkErr := loc.compareFile(checkCtx, file, reader, *typ, fileIdentity{uploadID: uploadID})
+	if checkErr != nil {
+		return nil, err
+	}
 
-	return loc.compareFile(checkCtx, root, localPath, file, fileIdentity{uploadID: uploadID}) == nil
+	return tag, nil
 }
 
 // Use identical file checks and MIME detection for comparison and upload.

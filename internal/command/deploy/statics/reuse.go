@@ -76,7 +76,14 @@ func (loc location) matchDirectory(ctx context.Context, root *os.Root, localPath
 			break
 		}
 		group.Go(func() error {
-			return loc.compareFile(workerCtx, root, localPath, file, fileIdentity{etag: tags[i]})
+			reader, typ, err := openUploadFile(root, localPath, file)
+			if err != nil {
+				return err
+			}
+			defer reader.Close()
+			_, err = loc.compareFile(workerCtx, file, reader, typ, fileIdentity{etag: tags[i]})
+
+			return err
 		})
 	}
 	if group.Wait() != nil || ctx.Err() != nil {
@@ -92,15 +99,10 @@ type fileIdentity struct {
 	etag, uploadID string
 }
 
-func (loc location) compareFile(ctx context.Context, root *os.Root, localPath, file string, want fileIdentity) error {
-	reader, typ, err := openUploadFile(root, localPath, file)
-	if err != nil {
-		return err
-	}
-	defer reader.Close()
+func (loc location) compareFile(ctx context.Context, file string, reader io.Reader, typ string, want fileIdentity) (*string, error) {
 	remote, err := loc.client.GetObject(ctx, &s3.GetObjectInput{Bucket: &loc.bucket, Key: new(loc.prefix + file)})
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer remote.Body.Close()
 	if remote.ETag == nil || *remote.ETag == "" || (want.etag != "" && *remote.ETag != want.etag) ||
@@ -108,20 +110,20 @@ func (loc location) compareFile(ctx context.Context, root *os.Root, localPath, f
 		remote.ContentType == nil || *remote.ContentType != typ ||
 		remote.ContentEncoding != nil || remote.ContentDisposition != nil || remote.ContentLanguage != nil ||
 		remote.CacheControl != nil || remote.ExpiresString != nil || remote.Expiration != nil || remote.WebsiteRedirectLocation != nil {
-		return errChanged
+		return nil, errChanged
 	}
 	localHash, remoteHash := sha256.New(), sha256.New()
 	n, err := io.Copy(localHash, reader)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	size, err := io.Copy(remoteHash, io.LimitReader(remote.Body, n+1))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if size != n || !bytes.Equal(localHash.Sum(nil), remoteHash.Sum(nil)) {
-		return errChanged
+		return nil, errChanged
 	}
 
-	return nil
+	return remote.ETag, nil
 }

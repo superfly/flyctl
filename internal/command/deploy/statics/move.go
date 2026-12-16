@@ -250,21 +250,13 @@ func copyObject(ctx context.Context, src, dst location, obj types.Object) (strin
 	if _, err := file.Seek(0, io.SeekStart); err != nil {
 		return "", err
 	}
-	result, err := dst.client.PutObject(ctx, &s3.PutObjectInput{
-		Bucket:        &dst.bucket,
-		Key:           new(dst.prefix + strings.TrimPrefix(*obj.Key, src.prefix)),
-		Body:          file,
-		ContentLength: &n,
-		ContentType:   reader.ContentType,
-		IfNoneMatch:   new("*"),
-	})
-
+	tag, err := dst.putFile(ctx, strings.TrimPrefix(*obj.Key, src.prefix), file, reader.ContentType, &n)
 	if err != nil {
 		return "", err
 	}
-	if result.ETag == nil || *result.ETag == "" {
+	if tag == nil || *tag == "" {
 		return "", fmt.Errorf("missing ETag after copying %s", *obj.Key)
 	}
 
-	return *result.ETag, nil
+	return *tag, nil
 }

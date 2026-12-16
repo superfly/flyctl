@@ -316,6 +316,78 @@ func TestMoveFailedVerificationKeepsOriginalConfig(t *testing.T) {
 	require.Equal(t, "old", st.TigrisBucket)
 }
 
+func TestMoveVerifiesRetriedCopy(t *testing.T) {
+	const prefix = "/fly-statics/app/1/0/"
+	const key = "old" + prefix + "assets/test.js"
+	for _, tc := range []string{"lost response", "first conflict", "wrong marker", "wrong bytes", "wrong type", "read denied", "changed listing"} {
+		t.Run(tc, func(t *testing.T) {
+			src, from := newFakeS3(t, map[string]string{key: "abc"})
+			src.contentTypes[key] = "text/javascript"
+			dst, to := newFakeS3(t, map[string]string{})
+			writes, reads := 0, 0
+			var marker, storedPath string
+			dst.beforeWrite = func() { writes++ }
+			dst.afterWrite = func(w http.ResponseWriter, r *http.Request) {
+				if tc == "first conflict" {
+					w.WriteHeader(http.StatusPreconditionFailed)
+					return
+				}
+				marker = r.Header.Get("X-Amz-Meta-Fly-Statics-Upload")
+				storedPath = strings.TrimPrefix(r.URL.Path, "/")
+				if tc == "wrong bytes" {
+					dst.objects[storedPath] = "xyz"
+				}
+				if tc == "wrong type" {
+					dst.contentTypes[storedPath] = "text/plain"
+				}
+				panic(http.ErrAbortHandler)
+			}
+			dst.beforeRead = func(w http.ResponseWriter) bool {
+				reads++
+				if tc == "read denied" {
+					w.WriteHeader(http.StatusForbidden)
+					return true
+				}
+				if tc == "wrong marker" {
+					marker = "different"
+				}
+				w.Header().Set("X-Amz-Meta-Fly-Statics-Upload", marker)
+				if tc == "changed listing" {
+					dst.objects[storedPath+".other"] = "extra"
+				}
+
+				return false
+			}
+			st := &fly.Static{GuestPath: prefix, TigrisBucket: "old"}
+			plan, err := PlanMove(addon("old"), "app", []*fly.Machine{{Config: &fly.MachineConfig{Statics: []*fly.Static{st}}}})
+			require.NoError(t, err)
+			err = plan.copySlots(moveContext(t), from, &DeployerState{app: &flaps.App{Name: "app"}, bucket: "new", s3: to, releaseVersion: 1})
+			require.Equal(t, map[string]string{key: "abc"}, src.objects)
+			if tc == "first conflict" {
+				require.Equal(t, 1, writes)
+				require.Zero(t, reads)
+			} else {
+				require.Equal(t, 2, writes)
+				require.Equal(t, 1, reads)
+			}
+			if tc == "lost response" {
+				require.NoError(t, err)
+				require.NotEmpty(t, marker)
+				require.Equal(t, "new", st.TigrisBucket)
+				require.Equal(t, "abc", dst.objects["new"+st.GuestPath+"assets/test.js"])
+				return
+			}
+			if tc == "changed listing" {
+				require.ErrorContains(t, err, "changed during the move")
+			} else {
+				require.ErrorContains(t, err, "PreconditionFailed")
+			}
+			require.Equal(t, prefix, st.GuestPath)
+			require.Equal(t, "old", st.TigrisBucket)
+		})
+	}
+}
+
 func TestPushRetainsExistingAndPartialUploads(t *testing.T) {
 	t.Chdir(t.TempDir())
 	for _, dir := range []string{"one", "two"} {

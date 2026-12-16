@@ -172,23 +172,25 @@ func runMoveAppOnMachines(ctx context.Context, app *flaps.App, targetOrg *uiex.O
 		}
 		fmt.Fprintf(io.ErrOut, "Leaving statics bucket %s in %s. Old and partial uploads may remain public and incur storage charges.\n", oldStaticsBucket.Name, oldOrg.Slug)
 	}
-	// Bound transfers and lease renewal to the statics token lifetime. A
-	// stalled download must leave the parent context usable for Machine updates.
+	// Limit the move and copy to the statics token lifetime. The Machines
+	// still need their leases during the updates, even if the copy times out.
 	staticsCtx := ctx
 	if move != nil {
 		var cancel context.CancelFunc
 		staticsCtx, cancel = context.WithTimeout(ctx, time.Hour)
 		defer cancel()
+		leaseCtx, stopRenewal := context.WithCancel(ctx)
+		defer stopRenewal()
 		for _, m := range machines {
 			if m.LeaseNonce == "" {
 				return fmt.Errorf("no lease acquired for Machine %s", m.ID)
 			}
 			leased := mach.NewLeasableMachine(flapsutil.ClientFromContext(ctx), io, app.Name, m, false)
-			leased.StartBackgroundLeaseRefresh(staticsCtx, 120*time.Second, 30*time.Second)
+			leased.StartBackgroundLeaseRefresh(leaseCtx, 120*time.Second, 30*time.Second)
 		}
 	}
 
-	if _, err := client.MoveApp(ctx, app.Name, targetOrg.ID); err != nil {
+	if _, err := client.MoveApp(staticsCtx, app.Name, targetOrg.ID); err != nil {
 		return fmt.Errorf("failed moving app: %w", err)
 	}
 
