@@ -646,17 +646,17 @@ func TestLaunchImagePreservesExistingClientEntry(t *testing.T) {
 	existing := []string{"mcp", "proxy", "--url", "https://first.invalid"}
 	writeServers(t, config, "mcpServers", map[string][]string{"example": existing})
 	ref := pushImage(t, v1.Config{Entrypoint: []string{"server"}})
-	ctx := testCommand(t, NewLaunch(), "--image", ref, "--config", config, "--bearer-token=false")
+	ctx := testCommand(t, NewLaunch(), "--image", ref, "--config", config)
 
 	original := flyctl
 	t.Cleanup(func() { flyctl = original })
 	flyctl = func(args ...string) error {
 		switch args[0] {
-		case "launch", "deploy":
+		case "launch", "secrets", "deploy":
 			return nil
 		case "mcp":
 			require.Equal(t, "add", args[1])
-			add := testCommand(t, NewAdd(), append(args[2:], "--url", "https://second.invalid", "--bearer-token=false")...)
+			add := testCommand(t, NewAdd(), append(args[2:], "--url", "https://second.invalid")...)
 			return runAdd(appconfig.WithConfig(add, &appconfig.Config{AppName: "actual-app"}))
 		default:
 			return fmt.Errorf("unexpected command %s", args[0])
@@ -837,10 +837,12 @@ func TestInspectReadsCredentialsInAnyFlagForm(t *testing.T) {
 	}
 
 	cases := map[string][]string{
-		"shorthand":         {"-u", "bob", "-p", "s3cret"},
-		"long with equals":  {"--user=bob", "--password=s3cret"},
-		"short with equals": {"-u=bob", "-p=s3cret"},
-		"short attached":    {"-ubob", "-ps3cret"},
+		"shorthand":          {"-u", "bob", "-p", "s3cret"},
+		"long with equals":   {"--user=bob", "--password=s3cret"},
+		"short with equals":  {"-u=bob", "-p=s3cret"},
+		"short attached":     {"-ubob", "-ps3cret"},
+		"last occurrence":    {"--user=first", "--password", "old", "-ubob", "-ps3cret"},
+		"flag-like instance": {"--user", "bob", "--password", "s3cret", "--instance", "-unrelated"},
 	}
 
 	for name, credentials := range cases {
@@ -865,4 +867,71 @@ func TestInspectReadsCredentialsInAnyFlagForm(t *testing.T) {
 			require.Equal(t, "s3cret", proxyInfo.Password)
 		})
 	}
+}
+
+func TestProxyEntryParsesValuesAsProxyFlags(t *testing.T) {
+	for _, tc := range []struct {
+		args           []any
+		user, password string
+	}{
+		{[]any{"--user", "blue", "--password", "-umber"}, "blue", "-umber"},
+		{[]any{"--password", "paint", "-u", "-purple"}, "-purple", "paint"},
+		{[]any{"-ublue", "-p", "--user=orange"}, "blue", "--user=orange"},
+		{[]any{"-iublue", "-ppaint", "--"}, "blue", "paint"},
+		{[]any{"--user=blue", "-p="}, "blue", "="},
+		{[]any{"--user=blue", "-ppaint", "--password="}, "blue", ""},
+	} {
+		info, err := mcpProxyInfoFromEntry(map[string]any{"args": append([]any{"mcp", "proxy"}, tc.args...)})
+		require.NoError(t, err)
+		require.Equal(t, tc.user, info.User)
+		require.Equal(t, tc.password, info.Password)
+	}
+}
+
+func TestInspectSelectsCustomClientFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "client,local.json")
+	ctx := testCommand(t, NewInspect(), "--server", "example", "--config", path)
+	writeServers(t, zedPath(t), "context_servers", map[string][]string{"example": {"mcp", "proxy", "--url", "https://other.invalid"}})
+	writeServers(t, path, "mcpServers", map[string][]string{"example": {"mcp", "proxy", "--url=https://example.invalid", "-ublue", "-p", "--bearer-token", "--ping"}})
+
+	require.Empty(t, flag.GetAppConfigFilePath(ctx))
+	server, paths, err := selectInspectServer(ctx)
+	require.NoError(t, err)
+	require.Len(t, paths, 1)
+	require.Equal(t, path, paths[0].Path)
+	entry, err := readServerEntry(paths[0], server)
+	require.NoError(t, err)
+	info, err := mcpProxyInfoFromEntry(entry)
+	require.NoError(t, err)
+	require.Equal(t, "https://example.invalid", info.Url)
+	require.Equal(t, "blue", info.User)
+	require.Equal(t, "--bearer-token", info.Password)
+	require.Empty(t, info.BearerToken)
+}
+
+func TestProxyFlagsOnlyApplyToProxyEntries(t *testing.T) {
+	for _, args := range [][]any{
+		{"-u", "bridge.py", "--url", "https://example.invalid"},
+		{"bridge.py", "--timeout", "30s", "--url", "https://example.invalid"},
+	} {
+		info, err := mcpProxyInfoFromEntry(map[string]any{"command": "python3", "args": args})
+		require.NoError(t, err)
+		require.Empty(t, info.User)
+		require.Equal(t, "https://example.invalid", info.Url)
+	}
+
+	info, err := mcpProxyInfoFromEntry(map[string]any{
+		"command": "/opt/bin/renamed",
+		"args":    []any{"--debug", "mcp", "proxy", "-ublue", "-ppaint"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "blue", info.User)
+	require.Equal(t, "paint", info.Password)
+}
+
+func TestProxyEntryParseErrorsOmitStoredArguments(t *testing.T) {
+	_, err := mcpProxyInfoFromEntry(map[string]any{"args": []any{"mcp", "proxy", "--timeout", "private-value"}})
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "private-value")
 }

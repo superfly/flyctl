@@ -521,12 +521,15 @@ func runLaunch(ctx context.Context) error {
 
 	// If the inspector flag is set, run the MCP inspector
 	if flag.GetBool(ctx, "inspector") {
-		server, err := configExtract(ConfigPath{Path: tmpConfig, ConfigName: "mcpServers"}, serverName)
+		server, err := readServerEntry(ConfigPath{Path: tmpConfig, ConfigName: "mcpServers"}, serverName)
 		if err != nil {
 			return fmt.Errorf("failed to extract config: %w", err)
 		}
 
-		proxyInfo := mcpProxyInfoFromEntry(server)
+		proxyInfo, err := mcpProxyInfoFromEntry(server)
+		if err != nil {
+			return err
+		}
 		if err := runProxyOrInspect(ctx, proxyInfo, true); err != nil {
 			return fmt.Errorf("failed to run MCP inspector: %w", err)
 		}
