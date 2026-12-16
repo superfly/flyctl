@@ -110,3 +110,36 @@ func TestReadProjectFileLinks(t *testing.T) {
 		require.Nil(t, got)
 	}
 }
+
+func TestFindConfigLinks(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	require.NoError(t, os.Mkdir("api", 0o700))
+	if err := os.Symlink("missing.yaml", "api/compose.yaml"); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	require.NoError(t, os.WriteFile("compose.yaml", []byte("root"), 0o600))
+	require.NoError(t, os.WriteFile("service.yml", []byte("service"), 0o600))
+	require.NoError(t, os.Symlink(filepath.Join(dir, "service.yml"), "api/compose.yml"))
+	project := At(dir)
+	find := func() (string, error) {
+		return project.FindConfig("api/fly.toml", []string{"compose.yaml", "compose.yml"})
+	}
+
+	path, err := find()
+	require.NoError(t, err)
+	require.Equal(t, "api/compose.yml", filepath.ToSlash(path))
+	data, err := project.ReadConfig(path)
+	require.NoError(t, err)
+	require.Equal(t, "service", string(data))
+
+	require.NoError(t, os.Rename("service.yml", "moved.yml"))
+	path, err = find()
+	require.NoError(t, err)
+	require.Equal(t, "compose.yaml", path)
+
+	// A loop is a configuration error, even with a valid fallback.
+	require.NoError(t, os.Symlink("compose.yaml", "api/missing.yaml"))
+	_, err = find()
+	require.ErrorContains(t, err, "too many symbolic links")
+}
