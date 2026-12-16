@@ -568,10 +568,19 @@ func (c *Client) WaitForTunnel(parent context.Context, slug, network string) (er
 	defer cancel()
 
 	attempts := 0
+	var lastProbe error
+	retriedTimeout := false
 	retryTimedOutProbe := true
 	for {
-		attempts++
+		// A cancellation during backoff can leave one call with a dead context.
+		// Preserve the last attempt that actually started with a live budget.
+		live := ctx.Err() == nil
 		err = c.Probe(ctx, slug, network)
+		if live {
+			attempts++
+			lastProbe = err
+			retriedTimeout = !retryTimedOutProbe
+		}
 		if isTimedOutTunnelProbe(err) && retryTimedOutProbe {
 			retryTimedOutProbe = false
 		} else if !errors.Is(err, ErrTunnelUnavailable) {
@@ -585,8 +594,8 @@ func (c *Client) WaitForTunnel(parent context.Context, slug, network string) (er
 	if err != nil {
 		trace.SpanFromContext(parent).SetAttributes(
 			attribute.Int("wireguard.probe.attempts", attempts),
-			attribute.Bool("wireguard.probe.retried_timeout", !retryTimedOutProbe),
-			attribute.String("wireguard.probe.result", tunnelProbeResult(err)),
+			attribute.Bool("wireguard.probe.retried_timeout", retriedTimeout),
+			attribute.String("wireguard.probe.result", tunnelProbeResult(lastProbe)),
 			attribute.String("wireguard.probe.wait_context", tunnelWaitContext(parent, ctx)),
 		)
 	}
@@ -599,12 +608,15 @@ func (c *Client) WaitForTunnel(parent context.Context, slug, network string) (er
 
 func tunnelProbeResult(err error) string {
 	switch {
+	case err == nil:
+		return "not_attempted"
 	case isTimedOutTunnelProbe(err):
 		if strings.HasSuffix(err.Error(), ":53: i/o timeout") {
 			return "dns_read_timeout"
 		}
 		return "probe_timeout"
-	case errors.Is(err, ErrTunnelUnavailable):
+		// Older agent protocol replies carry only the sentinel text.
+	case errors.Is(err, ErrTunnelUnavailable), err.Error() == ErrTunnelUnavailable.Error():
 		return "tunnel_unavailable"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "deadline"

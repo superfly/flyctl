@@ -40,3 +40,20 @@ func TestTunnelWaitDeadlineSource(t *testing.T) {
 	require.Equal(t, "wait_deadline", tunnelWaitContext(t.Context(), ctx))
 	require.Equal(t, "caller_deadline", tunnelWaitContext(ctx, ctx))
 }
+
+// Ensure a pre-canceled wait does not count the context error as an agent reply.
+func TestCanceledTunnelProbeTrace(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	ctx, span := provider.Tracer("test").Start(t.Context(), "wait")
+	ctx, cancel := context.WithCancel(ctx)
+	cancel()
+	client, _ := probeClient(t)
+	require.Error(t, client.WaitForTunnel(ctx, "acme", ""))
+	span.End()
+	attrs := map[string]any{}
+	for _, a := range recorder.Ended()[0].Attributes() {
+		attrs[string(a.Key)] = a.Value.AsInterface()
+	}
+	require.Equal(t, map[string]any{"wireguard.probe.attempts": int64(0), "wireguard.probe.retried_timeout": false, "wireguard.probe.result": "not_attempted", "wireguard.probe.wait_context": "caller_canceled"}, attrs)
+}
