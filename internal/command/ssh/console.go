@@ -446,7 +446,7 @@ func getMachineAfterRateLimit(ctx context.Context, client flapsutil.FlapsClient,
 			// Intermediate 429s must not look like the returned response.
 			span.SetAttributes(attribute.String("ssh.machine_lookup.result", "confirmation_error"))
 			if hasStatus {
-				span.SetAttributes(attribute.Int("ssh.machine_lookup.http_status_code", int(apiErr.ResponseStatusCode)))
+				span.SetAttributes(attribute.Int("ssh.machine_lookup.http_status_code", apiErr.ResponseStatusCode))
 			}
 			return current, err
 		}
