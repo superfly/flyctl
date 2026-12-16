@@ -2,18 +2,27 @@ package apps
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/Khan/genqlient/graphql"
+	"github.com/spf13/viper"
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/flyctl/flyctl"
+	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/uiex"
+	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -25,8 +34,8 @@ func TestMoveReportsMachineUpdateFailures(t *testing.T) {
 		want   string
 	}{
 		{"all updated", nil, ""},
-		{"one fails, the rest are still updated", []string{"m1"}, "1 of 2 Machines were not updated"},
-		{"all fail", []string{"m1", "m2"}, "2 of 2 Machines were not updated"},
+		{"one fails, the rest are still updated", []string{"m1"}, "1 of 2 Machine updates failed or could not be confirmed"},
+		{"all fail", []string{"m1", "m2"}, "2 of 2 Machine updates failed or could not be confirmed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			// Machines start on v1; an accepted update moves them to v2.
@@ -48,7 +57,7 @@ func TestMoveReportsMachineUpdateFailures(t *testing.T) {
 				GetFunc:  func(_ context.Context, _, id string) (*fly.Machine, error) { return machine(id, "v2"), nil },
 			})
 
-			err := updateMovedMachines(ctx, "app", []*fly.Machine{machine("m1", "v1"), machine("m2", "v1")}, true, nil)
+			err := updateMovedMachines(ctx, "app", []*fly.Machine{machine("m1", "v1"), machine("m2", "v1")}, true, nil, false)
 			require.Equal(t, []string{"m1", "m2"}, updated)
 			if tc.want == "" {
 				require.NoError(t, err)
@@ -61,6 +70,146 @@ func TestMoveReportsMachineUpdateFailures(t *testing.T) {
 				// Named once: mach.Update's error already carries the ID.
 				require.Equal(t, 1, strings.Count(err.Error(), id), err.Error())
 			}
+		})
+	}
+}
+
+func TestMoveAppOnMachines(t *testing.T) {
+	previous := viper.Get(flyctl.ConfigAppSecretsMinvers)
+	t.Cleanup(func() { viper.Set(flyctl.ConfigAppSecretsMinvers, previous) })
+
+	for _, tc := range []struct {
+		name            string
+		badVersions     bool
+		releaseErr      error
+		machineFailures bool
+		want            string
+	}{
+		{name: "unreadable secrets version", badVersions: true},
+		{name: "release lookup fails", releaseErr: errors.New("release unavailable"), want: "release unavailable"},
+		{name: "statics and Machine updates fail", machineFailures: true, want: "could not load Machines"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			versions := map[string]any{"app": 41}
+			if tc.badVersions {
+				// A bad entry for another app can hide our minimum.
+				versions["other"] = "broken"
+			}
+			viper.Set(flyctl.ConfigAppSecretsMinvers, versions)
+			machine := func(id, version string) *fly.Machine {
+				return &fly.Machine{ID: id, Version: version, HostStatus: fly.HostStatusOk, State: fly.MachineStateStopped, Config: &fly.MachineConfig{}}
+			}
+			ios, _, out, _ := iostreams.Test()
+			ctx := iostreams.NewContext(flag.NewContext(t.Context(), newMove().Flags()), ios)
+			var moves, releases int
+			ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
+				GetOrganizationFunc: func(context.Context, string) (*uiex.Organization, error) {
+					return &uiex.Organization{Slug: "source"}, nil
+				},
+				ListReleasesFunc: func(context.Context, string, int) ([]uiex.Release, error) {
+					releases++
+					require.Equal(t, 1, moves)
+
+					return nil, tc.releaseErr
+				},
+			})
+			ctx = flyutil.NewContextWithClient(ctx, &mock.Client{
+				GenqClientFunc: func() graphql.Client {
+					return mock.GraphQLClient(func(_ context.Context, req *graphql.Request, resp *graphql.Response) error {
+						if req.OpName == "FlyctlConfigCurrentRelease" {
+							// Force MoveBucket to fall back to listing Machines for its config.
+							require.NoError(t, tc.releaseErr)
+
+							return nil
+						}
+						require.Equal(t, "ListOrganizationAddOns", req.OpName)
+
+						return json.Unmarshal([]byte(`{"organization":{"addOns":{"nodes":[{"metadata":{"fly-statics-app-id":"7"}}]}}}`), resp.Data)
+					})
+				},
+				MoveAppFunc: func(_ context.Context, app, org string) (*fly.App, error) {
+					require.Equal(t, "app", app)
+					require.Equal(t, "target", org)
+					moves++
+
+					return &fly.App{}, nil
+				},
+			})
+
+			var calls []string
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+				ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
+					if moves > 0 {
+						return nil, errors.New("could not load Machines")
+					}
+
+					machines := []*fly.Machine{machine("m1", "v1"), machine("m2", "v1")}
+					if tc.machineFailures {
+						machines = append([]*fly.Machine{machine("soon", "v1"), machine("changed", "v1")}, machines...)
+					}
+
+					return machines, nil
+				},
+				AcquireLeaseFunc: func(_ context.Context, _, id string, _ *int) (*fly.MachineLease, error) {
+					return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: "lease-" + id, Version: "v1"}}, nil
+				},
+				FindLeaseFunc: func(_ context.Context, _, id string) (*fly.MachineLease, error) {
+					calls = append(calls, "check "+id)
+					lease := &fly.MachineLeaseData{Nonce: "lease-" + id, Version: "v1", ExpiresAt: time.Now().Add(time.Minute).Unix()}
+					switch id {
+					case "soon":
+						lease.ExpiresAt = time.Now().Add(2 * time.Second).Unix()
+					case "changed":
+						lease.Version = "newer"
+					}
+
+					return &fly.MachineLease{Status: "success", Data: lease}, nil
+				},
+				ReleaseLeaseFunc: func(context.Context, string, string, string) error { return nil },
+				UpdateFunc: func(_ context.Context, _ string, in fly.LaunchMachineInput, nonce string) (*fly.Machine, error) {
+					calls = append(calls, "update "+in.ID)
+					require.Equal(t, "lease-"+in.ID, nonce)
+					require.Equal(t, new(uint64(41)), in.MinSecretsVersion)
+
+					return machine(in.ID, "v2"), nil
+				},
+				WaitFunc: func(_ context.Context, _, id string, _ ...flaps.WaitOption) error {
+					if tc.machineFailures && id == "m1" {
+						return &flaps.FlapsError{ResponseStatusCode: http.StatusForbidden, OriginalError: errors.New("wait denied")}
+					}
+
+					return nil
+				},
+				GetFunc: func(_ context.Context, _, id string) (*fly.Machine, error) { return machine(id, "v2"), nil },
+			})
+
+			app := &flaps.App{Name: "app", InternalNumericID: 7, Organization: flaps.AppOrganizationInfo{Slug: "source"}}
+			org := &uiex.Organization{ID: "target", Name: "org"}
+			err := runMoveAppOnMachines(ctx, app, org)
+			if tc.badVersions {
+				require.ErrorContains(t, err, "failed to read the app's secrets version")
+				require.Zero(t, moves)
+				require.Empty(t, calls)
+
+				return
+			}
+			require.Equal(t, 1, moves)
+			require.Equal(t, 1, releases)
+			wantCalls := []string{"check m1", "update m1", "check m2", "update m2"}
+			require.ErrorContains(t, err, "moved app to org, but")
+			require.ErrorContains(t, err, tc.want)
+			require.ErrorContains(t, err, "old bucket")
+			if tc.machineFailures {
+				require.ErrorContains(t, err, "3 of 4 Machine updates failed or could not be confirmed")
+				require.ErrorContains(t, err, "machine m1")
+				require.ErrorContains(t, err, "wait denied")
+				require.ErrorContains(t, err, "machine soon: lease expired or about to expire")
+				require.ErrorContains(t, err, "lease or version changed on machine changed")
+				wantCalls = append([]string{"check soon", "check changed"}, wantCalls...)
+			}
+			require.Equal(t, wantCalls, calls)
+			require.ErrorContains(t, err, "fly machine list -a app")
+			require.NotContains(t, out.String(), "successfully moved")
 		})
 	}
 }
@@ -83,9 +232,9 @@ func TestMoveStopsUpdatingMachinesWhenCancelled(t *testing.T) {
 		{ID: "m2", Config: &fly.MachineConfig{}},
 		{ID: "m3", Config: &fly.MachineConfig{}},
 	}
-	err := updateMovedMachines(ctx, "app", machines, true, nil)
+	err := updateMovedMachines(ctx, "app", machines, true, nil, false)
 	require.Equal(t, []string{"m1"}, updated)
-	require.ErrorContains(t, err, "3 of 3 Machines were not updated")
+	require.ErrorContains(t, err, "3 of 3 Machine updates failed or could not be confirmed")
 	require.ErrorContains(t, err, "stopped before updating 2 Machines")
 }
 
@@ -96,9 +245,9 @@ func TestMovedButErrIsAlwaysPrinted(t *testing.T) {
 	app := &flaps.App{Name: "app"}
 	org := &uiex.Organization{Name: "org"}
 	for _, cause := range []error{context.Canceled, context.DeadlineExceeded} {
-		err := movedButErr(app, org, fmt.Errorf("1 of 1 Machines were not updated:\n%w", cause))
+		err := movedButErr(app, org, fmt.Errorf("1 of 1 Machine updates failed or could not be confirmed:\n%w", cause))
 		require.NotErrorIs(t, err, context.Canceled)
 		require.NotErrorIs(t, err, context.DeadlineExceeded)
-		require.ErrorContains(t, err, "moved app to org, but 1 of 1 Machines were not updated")
+		require.ErrorContains(t, err, "moved app to org, but 1 of 1 Machine updates failed or could not be confirmed")
 	}
 }
