@@ -128,15 +128,6 @@ func (md *machineDeployment) DeployMachinesApp(ctx context.Context) error {
 		}
 	}
 
-	if md.tigrisStatics != nil && !md.restartOnly {
-		if err == nil {
-			err = md.tigrisStatics.Finalize(finalizationCtx)
-			tracing.RecordError(finalizationCtx, finalizationSpan, err, "failed to finalize statics")
-		} else {
-			md.tigrisStatics.CleanupAfterFailure(finalizationCtx)
-		}
-	}
-
 	// no need to run dns checks if the deployment failed
 	if !md.skipDNSChecks && err == nil {
 		if err := md.checkDNS(finalizationCtx, "8.8.8.8:53"); err != nil {

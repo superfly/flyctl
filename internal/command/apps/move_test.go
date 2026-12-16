@@ -83,9 +83,11 @@ func TestMoveAppOnMachines(t *testing.T) {
 		badVersions     bool
 		releaseErr      error
 		machineFailures bool
+		missingConfig   bool
 		want            string
 	}{
 		{name: "unreadable secrets version", badVersions: true},
+		{name: "missing config after lease refresh", missingConfig: true},
 		{name: "release lookup fails", releaseErr: errors.New("release unavailable"), want: "release unavailable"},
 		{name: "statics and Machine updates fail", machineFailures: true, want: "could not load Machines"},
 	} {
@@ -97,7 +99,7 @@ func TestMoveAppOnMachines(t *testing.T) {
 			}
 			viper.Set(flyctl.ConfigAppSecretsMinvers, versions)
 			machine := func(id, version string) *fly.Machine {
-				return &fly.Machine{ID: id, Version: version, HostStatus: fly.HostStatusOk, State: fly.MachineStateStopped, Config: &fly.MachineConfig{}}
+				return &fly.Machine{ID: id, Version: version, HostStatus: fly.HostStatusOk, State: fly.MachineStateStopped, Config: &fly.MachineConfig{Statics: []*fly.Static{{TigrisBucket: "old", GuestPath: "/fly-statics/app/3/0/"}}}}
 			}
 			ios, _, out, _ := iostreams.Test()
 			ctx := iostreams.NewContext(flag.NewContext(t.Context(), newMove().Flags()), ios)
@@ -124,7 +126,7 @@ func TestMoveAppOnMachines(t *testing.T) {
 						}
 						require.Equal(t, "ListOrganizationAddOns", req.OpName)
 
-						return json.Unmarshal([]byte(`{"organization":{"addOns":{"nodes":[{"metadata":{"fly-statics-app-id":"7"}}]}}}`), resp.Data)
+						return json.Unmarshal([]byte(`{"organization":{"addOns":{"nodes":[{"name":"old","options":{"public":true},"metadata":{"fly-statics-app-id":"7","fly-statics-tokenized-auth":"test","fly-statics-bucket-name":"old"}}]}}}`), resp.Data)
 					})
 				},
 				MoveAppFunc: func(_ context.Context, app, org string) (*fly.App, error) {
@@ -151,7 +153,12 @@ func TestMoveAppOnMachines(t *testing.T) {
 					return machines, nil
 				},
 				AcquireLeaseFunc: func(_ context.Context, _, id string, _ *int) (*fly.MachineLease, error) {
-					return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: "lease-" + id, Version: "v1"}}, nil
+					version := "v1"
+					if tc.missingConfig && id == "m1" {
+						version = "v2"
+					}
+
+					return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: "lease-" + id, Version: version}}, nil
 				},
 				FindLeaseFunc: func(_ context.Context, _, id string) (*fly.MachineLease, error) {
 					calls = append(calls, "check "+id)
@@ -180,12 +187,26 @@ func TestMoveAppOnMachines(t *testing.T) {
 
 					return nil
 				},
-				GetFunc: func(_ context.Context, _, id string) (*fly.Machine, error) { return machine(id, "v2"), nil },
+				GetFunc: func(_ context.Context, _, id string) (*fly.Machine, error) {
+					m := machine(id, "v2")
+					if tc.missingConfig {
+						m.Config = nil
+					}
+
+					return m, nil
+				},
 			})
 
 			app := &flaps.App{Name: "app", InternalNumericID: 7, Organization: flaps.AppOrganizationInfo{Slug: "source"}}
 			org := &uiex.Organization{ID: "target", Name: "org"}
 			err := runMoveAppOnMachines(ctx, app, org)
+			if tc.missingConfig {
+				require.ErrorContains(t, err, "missing config for Machine m1")
+				require.Zero(t, moves)
+				require.Empty(t, calls)
+
+				return
+			}
 			if tc.badVersions {
 				require.ErrorContains(t, err, "failed to read the app's secrets version")
 				require.Zero(t, moves)

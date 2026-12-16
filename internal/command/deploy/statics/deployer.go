@@ -2,21 +2,16 @@ package statics
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"os"
-	"slices"
-	"strconv"
-	"strings"
-	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/samber/lo"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/iostreams"
-	"github.com/superfly/flyctl/terminal"
 )
 
 const (
@@ -37,8 +32,6 @@ const (
 
 // TODO(allison): Make sure that UI delete/move app operations take this into account.
 
-const staticsKeepVersions = 3
-
 type DeployerState struct {
 	// State that's pulled from the larger machines deployment
 	app            *flaps.App
@@ -49,7 +42,6 @@ type DeployerState struct {
 	// State specific to the statics deployment
 	s3              *s3.Client
 	bucket          string
-	root            string
 	originalStatics []appconfig.Static
 }
 
@@ -79,6 +71,7 @@ func StaticIsCandidateForTigrisPush(static appconfig.Static) bool {
 	}
 	// Now we know that we have a relative path, and that we're not already using a tigris bucket.
 	// We can push this to the bucket.
+
 	return true
 }
 
@@ -108,101 +101,37 @@ func (deployer *DeployerState) Configure(ctx context.Context) error {
 		return err
 	}
 
-	deployer.root = fmt.Sprintf("fly-statics/%s/%d", deployer.appConfig.AppName, deployer.releaseVersion)
-
 	return nil
 }
 
-func (deployer *DeployerState) deleteOldStatics(ctx context.Context, appName string, currentVer int) error {
-
-	// List directories in the app's directory.
-	// Delete all versions except for the three latest versions.
-
-	// List `fly-statics/<app_name>/` to get a list of all versions.
-	paginator := s3.NewListObjectsV2Paginator(deployer.s3, &s3.ListObjectsV2Input{
-		Bucket:    &deployer.bucket,
-		Prefix:    new(fmt.Sprintf("fly-statics/%s/", appName)),
-		Delimiter: new("/"),
+// A release number can be reused. Never clear a prefix or reclaim it after
+// rollout: even a failed deploy or a delayed clone can still serve those files.
+func (deployer *DeployerState) freshRoot(ctx context.Context) (string, error) {
+	prefix := fmt.Sprintf("fly-statics/%s/%d-%s/", deployer.app.Name, deployer.releaseVersion, rand.Text())
+	existing, err := deployer.s3.ListObjectsV2(ctx, &s3.ListObjectsV2Input{
+		Bucket: &deployer.bucket, Prefix: &prefix, MaxKeys: new(int32(1)),
 	})
-
-	versionSet := map[int]struct{}{}
-	for paginator.HasMorePages() {
-
-		listOutput, err := paginator.NextPage(ctx)
-		if err != nil {
-			return err
-		}
-
-		// Extract the version numbers from the common prefixes.
-		// These should be strings of the format `fly-statics/<app_name>/<version>/`.
-		versions := lo.FilterMap(listOutput.CommonPrefixes, func(prefix types.CommonPrefix, _ int) (int, bool) {
-			// The number is the third part of the prefix.
-			parts := strings.Split(*prefix.Prefix, "/")
-			if len(parts) < 3 {
-				return 0, false
-			}
-			num, err := strconv.Atoi(parts[2])
-			if err != nil {
-				return 0, false
-			}
-
-			return num, true
-		})
-		for _, version := range versions {
-			versionSet[version] = struct{}{}
-		}
+	if err != nil {
+		return "", err
 	}
-
-	versions := lo.Keys(versionSet)
-
-	var ignore []int
-	for _, version := range versions {
-		if version > currentVer {
-			ignore = append(ignore, version)
-			terminal.Debugf("Deleting too-new static dir (likely for reused app name): %s\n", fmt.Sprintf("fly-statics/%s/%d/", appName, version))
-			err := deployer.deleteDirectory(ctx, fmt.Sprintf("fly-statics/%s/%d/", appName, version))
-			if err != nil {
-				return err
-			}
-		}
+	if existing.IsTruncated == nil || *existing.IsTruncated || len(existing.Contents) != 0 || len(existing.CommonPrefixes) != 0 {
+		return "", fmt.Errorf("cannot confirm statics path %s is empty", prefix)
 	}
+	fmt.Fprintf(iostreams.FromContext(ctx).ErrOut, "Uploading statics to %s/%s. Previous and partial uploads may remain public and incur storage charges.\n", deployer.bucket, prefix)
 
-	versions = lo.Filter(versions, func(version int, _ int) bool {
-		return !lo.Contains(ignore, version)
-	})
-
-	// Sort the numbers in ascending order.
-	slices.Sort(versions)
-
-	versions = lo.Uniq(versions)
-
-	// Delete versions that are older than we wish to keep.
-	if len(versions) > staticsKeepVersions {
-		versions = versions[:len(versions)-staticsKeepVersions]
-		for _, version := range versions {
-			terminal.Debugf("Deleting old static dir: %s\n", fmt.Sprintf("fly-statics/%s/%d/", appName, version))
-			err := deployer.deleteDirectory(ctx, fmt.Sprintf("fly-statics/%s/%d/", appName, version))
-			if err != nil {
-				return err
-			}
-		}
-	}
-
-	return nil
+	return prefix, nil
 }
 
 // Push statics to the tigris bucket.
-func (deployer *DeployerState) Push(ctx context.Context) (err error) {
+func (deployer *DeployerState) Push(ctx context.Context) error {
 	type staticUpload struct {
 		static    appconfig.Static
-		dest      string
 		localPath string
 		root      *os.Root
 		files     []string
 	}
 
 	var uploads []staticUpload
-	staticNum := 0
 	for _, static := range deployer.originalStatics {
 		if !StaticIsCandidateForTigrisPush(static) {
 			continue
@@ -217,12 +146,10 @@ func (deployer *DeployerState) Push(ctx context.Context) (err error) {
 		}
 		uploads = append(uploads, staticUpload{
 			static:    static,
-			dest:      fmt.Sprintf("%s/%d/", deployer.root, staticNum),
 			localPath: static.GuestPath,
 			root:      root,
 			files:     files,
 		})
-		staticNum++
 	}
 	defer func() {
 		for _, upload := range uploads {
@@ -230,26 +157,22 @@ func (deployer *DeployerState) Push(ctx context.Context) (err error) {
 		}
 	}()
 
-	defer func() {
-		panicErr := recover()
-		if err != nil || panicErr != nil {
-			deployer.CleanupAfterFailure(ctx)
-		}
-		if panicErr != nil {
-			panic(panicErr)
-		}
-	}()
-
-	for _, upload := range uploads {
-		err = deployer.uploadDirectory(ctx, upload.dest, upload.localPath, upload.root, upload.files)
-		if err != nil {
+	prefix, err := deployer.freshRoot(ctx)
+	if err != nil {
+		return err
+	}
+	for i, upload := range uploads {
+		dest := fmt.Sprintf("%s%d/", prefix, i)
+		if err := deployer.uploadDirectory(ctx, dest, upload.localPath, upload.root, upload.files); err != nil {
 			return err
 		}
-
-		// TODO(allison): This is a temporary workaround.
-		//                When they're available, we want to swap over to virtual services.
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for i, upload := range uploads {
 		deployer.appConfig.Statics = append(deployer.appConfig.Statics, appconfig.Static{
-			GuestPath:     "/" + upload.dest,
+			GuestPath:     fmt.Sprintf("/%s%d/", prefix, i),
 			UrlPrefix:     upload.static.UrlPrefix,
 			TigrisBucket:  deployer.bucket,
 			IndexDocument: upload.static.IndexDocument,
@@ -257,38 +180,4 @@ func (deployer *DeployerState) Push(ctx context.Context) (err error) {
 	}
 
 	return nil
-}
-
-// Finalize deletes old statics from the tigris bucket.
-func (deployer *DeployerState) Finalize(ctx context.Context) error {
-
-	io := iostreams.FromContext(ctx)
-
-	// Delete old statics from the bucket.
-	err := deployer.deleteOldStatics(ctx, deployer.appConfig.AppName, deployer.releaseVersion)
-	if err != nil {
-		fmt.Fprintf(io.ErrOut, "Failed to delete old statics: %v\n", err)
-	}
-
-	// TODO(allison): do we need to do anything else here? i.e. push new service config?
-	//                this is dependent on the proxy work to support statics, which I don't
-	//                *believe* is done yet.
-	//                I presume configuring this would happen after machine deployment,
-	//                since you should hypothetically be able to run a static site
-	//                off of tigris and zero machines. we'll see :)
-	return nil
-}
-
-// CleanupAfterFailure removes the incomplete push and restores the app to its original state.
-func (deployer *DeployerState) CleanupAfterFailure(_ context.Context) {
-
-	terminal.Debugf("Cleaning up failed statics push\n")
-
-	deleteCtx, cancel := context.WithTimeoutCause(context.Background(), 5*time.Second, fmt.Errorf("deleting failed statics deployment: %w", context.DeadlineExceeded))
-	defer cancel()
-
-	err := deployer.deleteDirectory(deleteCtx, deployer.root)
-	if err != nil {
-		terminal.Debugf("Failed to delete statics: %v\n", err)
-	}
 }

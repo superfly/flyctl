@@ -13,20 +13,11 @@ import (
 	"strings"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/aws/aws-sdk-go-v2/service/s3/types"
-	"github.com/samber/lo"
 	"github.com/superfly/flyctl/terminal"
 )
 
 // Upload a directory to the tigris bucket with the given prefix `dest`.
 func (deployer *DeployerState) uploadDirectory(ctx context.Context, dest, localPath string, localRoot *os.Root, files []string) error {
-	// Clean the destination path.
-	// This is for the case where someone launches an app, it fails, then they
-	// just delete the app and re-launch it.
-	if err := deployer.deleteDirectory(ctx, dest); err != nil {
-		return err
-	}
-
 	// Recursively upload the directory to the bucket.
 	workQueue := make(chan string, len(files))
 	for _, file := range files {
@@ -87,6 +78,7 @@ func (deployer *DeployerState) uploadDirectory(ctx context.Context, dest, localP
 				Key:         new(path.Join(dest, file)),
 				Body:        reader,
 				ContentType: &mimeType,
+				IfNoneMatch: new("*"),
 			})
 			if err != nil {
 				_ = reader.Close()
@@ -180,52 +172,4 @@ func openStaticFiles(localPath string) (*os.Root, []string, error) {
 	}
 
 	return localRoot, files, nil
-}
-
-// Delete all files with the given prefix `dir` from the bucket.
-func (deployer *DeployerState) deleteDirectory(ctx context.Context, dir string) error {
-
-	if runtime.GOOS == "windows" {
-		dir = strings.ReplaceAll(dir, "\\", "/")
-	}
-
-	if !strings.HasSuffix(dir, "/") {
-		dir += "/"
-	}
-
-	paginator := s3.NewListObjectsV2Paginator(deployer.s3, &s3.ListObjectsV2Input{
-		Bucket: &deployer.bucket,
-		Prefix: new(dir),
-	})
-
-	for paginator.HasMorePages() {
-
-		listOutput, err := paginator.NextPage(ctx)
-		if err != nil {
-			return err
-		}
-
-		objectIdentifiers := lo.Map(listOutput.Contents, func(obj types.Object, _ int) types.ObjectIdentifier {
-			return types.ObjectIdentifier{
-				Key: obj.Key,
-			}
-		})
-
-		// Delete files in batches of 1000
-		split := lo.Chunk(objectIdentifiers, 1000)
-		for _, batch := range split {
-
-			_, err = deployer.s3.DeleteObjects(ctx, &s3.DeleteObjectsInput{
-				Bucket: &deployer.bucket,
-				Delete: &types.Delete{
-					Objects: batch,
-				},
-			})
-			if err != nil {
-				return err
-			}
-		}
-	}
-
-	return nil
 }

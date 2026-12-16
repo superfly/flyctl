@@ -61,7 +61,6 @@ func TestPushValidatesAllStaticPathsBeforeTigrisChanges(t *testing.T) {
 
 	deployer := &DeployerState{
 		appConfig: &appconfig.Config{},
-		root:      "remote/path",
 		originalStatics: []appconfig.Static{
 			{GuestPath: "public"},
 			{GuestPath: "../"},
