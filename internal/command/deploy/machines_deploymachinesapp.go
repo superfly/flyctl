@@ -60,8 +60,9 @@ func (md *machineDeployment) DeployMachinesApp(ctx context.Context) error {
 
 	// TODO(allison): Ensure that if we *aren't* using tigris here, we remove the previously attached bucket from
 	//                the app's services (if one exists).
-	if md.staticsUseTigris(ctx) {
-
+	//
+	// Restarts reuse each Machine's deployed statics without bucket access.
+	if !md.restartOnly && md.staticsUseTigris(ctx) {
 		fullOrg, err := md.uiexClient.GetOrganization(ctx, md.app.Organization.Slug)
 		if err != nil {
 			return err

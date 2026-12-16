@@ -133,7 +133,11 @@ func runMoveAppOnMachines(ctx context.Context, app *flaps.App, targetOrg *uiex.O
 		return fmt.Errorf("failed to read the app's secrets version: %w", err)
 	}
 
-	machines, releaseLeaseFunc, err := mach.AcquireAllLeases(ctx, app.Name)
+	listed, missing, err := mach.ListActiveWithMissingConfigs(ctx, app.Name)
+	if err != nil {
+		return err
+	}
+	machines, releaseLeaseFunc, err := mach.AcquireLeases(ctx, app.Name, listed)
 	defer releaseLeaseFunc()
 	if err != nil {
 		return err
@@ -159,6 +163,9 @@ func runMoveAppOnMachines(ctx context.Context, app *flaps.App, targetOrg *uiex.O
 
 	var move *statics.BucketMove
 	if oldStaticsBucket != nil {
+		if len(missing) > 0 {
+			return fmt.Errorf("cannot check statics, missing config for Machine %s", strings.Join(missing, ", "))
+		}
 		move, err = statics.PlanMove(oldStaticsBucket, app.Name, machines)
 		if err != nil {
 			return err
@@ -243,13 +250,8 @@ func updateAfterStatics(ctx context.Context, appName string, m *fly.Machine, inp
 
 	// Leave room for clock skew and don't replay an ambiguous update.
 	deadline := time.Unix(expires, 0).Add(-5 * time.Second)
-	if !time.Now().Before(deadline) {
-		return errors.New("lease expired or about to expire")
-	}
-	ctx, cancelUpdate := context.WithDeadline(fly.WithoutHTTPRetries(ctx), deadline)
-	defer cancelUpdate()
 
-	return mach.Update(ctx, appName, m, input)
+	return mach.UpdateWithLeaseDeadline(ctx, appName, m, input, deadline)
 }
 
 // The app has already moved, so try each Machine even after a failure.

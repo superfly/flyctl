@@ -391,6 +391,37 @@ func TestDeployMachinesApp(t *testing.T) {
 	require.Positive(t, checks.Load())
 }
 
+func TestRestartSkipsStaticsSetup(t *testing.T) {
+	ios, _, _, _ := iostreams.Test()
+	client := &mockFlapsClient{machines: []*fly.Machine{{
+		ID: "m1", HostStatus: fly.HostStatusOk, State: fly.MachineStateStarted,
+		Config: &fly.MachineConfig{Image: "deployed", Statics: []*fly.Static{{GuestPath: "/fly-statics/app/2/0/", TigrisBucket: "bucket"}}},
+	}}}
+	ctx := flapsutil.NewContextWithClient(iostreams.NewContext(t.Context(), ios), client)
+	var statuses []string
+	md := &machineDeployment{
+		app: &flaps.App{Name: "app"}, appConfig: &appconfig.Config{AppName: "app", Statics: []appconfig.Static{{GuestPath: "public"}}},
+		io: ios, colorize: ios.ColorScheme(), flapsClient: client,
+		machineSet:  machine.NewMachineSet(client, ios, "app", client.machines, false),
+		restartOnly: true, strategy: "rolling", waitTimeout: time.Second, maxUnavailable: 1,
+		skipDNSChecks: true, skipHealthChecks: true, skipSmokeChecks: true,
+		releaseId: "release",
+		uiexClient: &mock.UiexClient{
+			GetOrganizationFunc: func(context.Context, string) (*uiex.Organization, error) {
+				return nil, errors.New("restart should not need bucket access")
+			},
+			UpdateReleaseFunc: func(_ context.Context, _, status string, _ any) (*uiex.Release, error) {
+				statuses = append(statuses, status)
+
+				return &uiex.Release{}, nil
+			},
+		},
+	}
+	require.NoError(t, md.DeployMachinesApp(ctx))
+	require.Equal(t, []string{"running", "complete"}, statuses)
+	require.Equal(t, 1, client.updateCalls)
+}
+
 func TestFailedStaticsUploadEndsRelease(t *testing.T) {
 	t.Chdir(t.TempDir())
 	t.Setenv("AWS_CONFIG_FILE", "unused")
