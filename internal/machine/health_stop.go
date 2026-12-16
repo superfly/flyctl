@@ -47,6 +47,7 @@ func stoppedHealthAttributes(target, current *fly.Machine) []attribute.KeyValue 
 		}
 		freshness = "newer_than_target_history"
 	}
+
 	return []attribute.KeyValue{
 		evidence.String(freshness),
 		attribute.Bool("health.stopped.requested_stop", exit.RequestedStop),

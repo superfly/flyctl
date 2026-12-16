@@ -9,7 +9,7 @@ import (
 
 // Ensure the last exit is scoped to the stopped version and its freshness remains explicit.
 func TestStoppedHealthEvidence(t *testing.T) {
-	for _, name := range []string{"requested", "monitor", "stale", "later start", "missing", "version changed", "different machine", "unverified", "ambiguous"} {
+	for _, name := range []string{"requested", "monitor", "stale", "later start", "missing timestamp", "missing", "version changed", "different machine", "unverified", "ambiguous"} {
 		t.Run(name, func(t *testing.T) {
 			start := &fly.MachineEvent{Type: "start", Timestamp: 10}
 			target := &fly.Machine{ID: "machine", Version: "v1", Events: []*fly.MachineEvent{start}}
@@ -26,6 +26,9 @@ func TestStoppedHealthEvidence(t *testing.T) {
 				want = "stale"
 			case "later start":
 				start.Timestamp = 30
+				want = "inconclusive"
+			case "missing timestamp":
+				event.Timestamp = 0
 				want = "inconclusive"
 			case "missing":
 				current.Events = nil
