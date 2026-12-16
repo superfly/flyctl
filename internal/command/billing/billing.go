@@ -187,6 +187,6 @@ func printOverview(w io.Writer, org *organization, summary *uiex.BillingSummary)
 			fmt.Fprintf(w, "Check billing at https://fly.io/dashboard/%s/billing\n", org.RawSlug)
 		}
 	case org.BillingStatus == gql.BillingStatusCreditsExhausted:
-		fmt.Fprintf(w, "Upgrade to Starter at https://fly.io/dashboard/%s/billing, or wait until the 1st.\n", org.RawSlug)
+		fmt.Fprintf(w, "Upgrade to Developer at https://fly.io/dashboard/%s/billing, or wait until the 1st.\n", org.RawSlug)
 	}
 }
