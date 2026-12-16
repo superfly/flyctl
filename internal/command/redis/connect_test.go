@@ -119,14 +119,8 @@ func TestRedisCLISessionCancellation(t *testing.T) {
 			done := make(chan error, 1)
 			go func() { done <- runRedisCLI(ctx, ios, path, "16379", "test") }()
 			require.Eventually(t, func() bool { _, err := os.Stat(started); return err == nil }, 5*time.Second, 10*time.Millisecond)
-			if tc.tty {
-				session := ctx.Value(terminalSessionKey{}).(*terminalSession)
-				select {
-				case <-session.started:
-				case <-time.After(3 * time.Second):
-					t.Fatal("redis-cli did not take over the terminal")
-				}
-			}
+			// Interrupt as soon as the child is ready. Waiting for flyctl
+			// to finish Start would hide a race with the running child.
 			require.NoError(t, ctx.Err())
 			if tc.interrupt {
 				// Deliver a real interrupt while the child is blocked. A canceled
@@ -181,4 +175,19 @@ func TestRedisSessionInterruptDuringSetup(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("interrupt did not stop setup")
 	}
+}
+
+func TestRedisSessionAlreadyInterruptedAtHandoff(t *testing.T) {
+	ios, _, out, _ := iostreams.Test()
+	ios.SetStdinTTY(true)
+	parent, interrupt := context.WithCancelCause(iostreams.NewContext(t.Context(), ios))
+	defer interrupt(nil)
+	ctx, stop := redisSessionContext(parent)
+	defer stop()
+	path := filepath.Join(t.TempDir(), "redis-cli")
+	require.NoError(t, os.WriteFile(path, []byte("#!/bin/sh\necho started\n"), 0o755))
+
+	interrupt(errors.New("interrupt signal received"))
+	require.NoError(t, runRedisCLI(ctx, ios, path, "16379", "test"))
+	require.Empty(t, out.String())
 }

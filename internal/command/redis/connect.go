@@ -67,10 +67,10 @@ type terminalSessionKey struct{}
 
 type terminalSession struct {
 	parent  context.Context
-	started chan struct{}
+	handoff chan struct{}
 }
 
-// Keep setup cancellable. Once redis-cli starts, Ctrl-C belongs to it.
+// Keep setup cancellable. Hand off Ctrl-C just before launching redis-cli.
 // SIGTERM must still work after the first Ctrl-C cancels main's context.
 func redisSessionContext(parent context.Context) (context.Context, context.CancelFunc) {
 	if parent.Err() != nil || !iostreams.FromContext(parent).IsStdinTTY() {
@@ -84,12 +84,12 @@ func redisSessionContext(parent context.Context) (context.Context, context.Cance
 	}
 	ctx, stopSignals := signal.NotifyContext(ctx, syscall.SIGTERM)
 	ctx, cancel := context.WithCancelCause(ctx)
-	session := &terminalSession{parent: parent, started: make(chan struct{})}
+	session := &terminalSession{parent: parent, handoff: make(chan struct{})}
 	stop := context.AfterFunc(parent, func() {
 		cause := context.Cause(parent)
 		// main uses signal.NotifyContext, which identifies the signal in the cause.
 		select {
-		case <-session.started:
+		case <-session.handoff:
 			if cause.Error() == os.Interrupt.String()+" signal received" {
 				return
 			}
@@ -140,24 +140,18 @@ func runRedisCLI(ctx context.Context, io *iostreams.IOStreams, path, port, passw
 	cmd.Stderr = io.ErrOut
 	cmd.Stdin = io.In
 
-	session, _ := ctx.Value(terminalSessionKey{}).(*terminalSession)
-	if session == nil {
-		return redisCLIResult(ctx, cmd.Run())
+	if session, ok := ctx.Value(terminalSessionKey{}).(*terminalSession); ok {
+		// Hand off before checking the parent. An earlier interrupt stops
+		// setup here, even if the cancellation callback hasn't run yet.
+		// Once Run begins the child can already be handling Ctrl-C, so
+		// the callback must never kill it for that same interrupt.
+		close(session.handoff)
+		if session.parent.Err() != nil {
+			return nil
+		}
 	}
 
-	if session.parent.Err() != nil {
-		return nil
-	}
-	if err := cmd.Start(); err != nil {
-		return redisCLIResult(ctx, err)
-	}
-	// An interrupt during Start may have reached only flyctl. In that
-	// case leave cancellation enabled so CommandContext stops the child.
-	if session.parent.Err() == nil {
-		close(session.started)
-	}
-
-	return redisCLIResult(ctx, cmd.Wait())
+	return redisCLIResult(ctx, cmd.Run())
 }
 
 func redisCLIResult(ctx context.Context, err error) error {
@@ -193,8 +187,9 @@ func interrupted(ctx context.Context, err *exec.ExitError) bool {
 		return true
 	}
 
-	// In a terminal, Ctrl-C can stop a command without ending redis-cli.
-	// Only the child's exit status can tell us how that session ended.
+	// A terminal interrupt can stop MONITOR without ending redis-cli.
+	// A caught interrupt followed by exit(1) is indistinguishable from
+	// a resumed session failing with status 1. Preserve that status.
 	if err.ExitCode() != 1 || ctx.Value(terminalSessionKey{}) != nil {
 		return false
 	}
