@@ -36,6 +36,7 @@ func (state *launchState) prepareWebUIMemory() error {
 	}
 	state.otherGroupMemoryMB = new(state.Plan.MemoryMB)
 	state.Plan.MemoryMB = guest.MemoryMB
+
 	return nil
 }
 
