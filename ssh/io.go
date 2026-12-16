@@ -134,6 +134,7 @@ func (s *SessionIO) attach(ctx context.Context, sess *ssh.Session, cmd string) e
 	if cmd != "" && ctx.Err() != nil {
 		recordExecResult(ctx.Err())
 	}
+
 	return err
 }
 
