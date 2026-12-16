@@ -10,6 +10,7 @@ import (
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/build/imgsrc"
+	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/launchdarkly"
 	"github.com/superfly/flyctl/internal/mock"
@@ -180,6 +181,24 @@ func TestComposeAutoDetection(t *testing.T) {
 	img, _, err = determineImage(ctx, &flaps.App{}, cfg, false, false, nil, nil, nil)
 	require.NoError(t, err)
 	require.Equal(t, "root:1", img.Tag)
+}
+
+func TestComposeConfigSelectionWithImage(t *testing.T) {
+	ctx, _ := composeProject(t, "  app: {image: 'nested:1'}")
+	require.NoError(t, os.WriteFile("compose.yaml", []byte("services:\n  app: {image: 'root:1'}\n"), 0o600))
+	require.NoError(t, os.WriteFile("nested/fly.toml", []byte("app='sample'\n[build.compose]\n"), 0o600))
+	cfg, err := appconfig.LoadConfig("nested/fly.toml")
+	require.NoError(t, err)
+	require.NoError(t, flag.FromContext(ctx).Set("image", "example/web:1"))
+	ios, _, _, stderr := iostreams.Test()
+	ctx = iostreams.NewContext(ctx, ios)
+	ctx = config.NewContext(ctx, &config.Config{})
+	cfg, err = determineAppConfig(appconfig.WithConfig(ctx, cfg))
+	require.NoError(t, err)
+	require.Contains(t, filepath.ToSlash(stderr.String()), "Using Compose file nested/compose.yml")
+	require.NoError(t, os.Rename("nested/compose.yml", "nested/moved.yml"))
+	_, err = cfg.ToMachineConfig("app", nil)
+	require.ErrorIs(t, err, os.ErrNotExist)
 }
 
 func TestComposeBuildOptions(t *testing.T) {

@@ -868,6 +868,17 @@ func determineAppConfig(ctx context.Context) (cfg *appconfig.Config, err error) 
 		cfg.AppName = appName
 	}
 
+	// Select once before validation, including when --image skips the build.
+	// Show which file won when a project has more than one Compose file.
+	if b := cfg.Build; b != nil && b.Compose != nil && b.Compose.File == "" && !cfg.IsStoredRelease() {
+		path, err := cfg.DetectComposeFile()
+		if err != nil {
+			return nil, err
+		}
+		cfg.DetectedComposeFile = path
+		fmt.Fprintf(io.ErrOut, "Using Compose file %s\n", path)
+	}
+
 	err, extraInfo := cfg.Validate(ctx)
 	if extraInfo != "" {
 		fmt.Fprint(io.Out, extraInfo)

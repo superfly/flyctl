@@ -20,7 +20,10 @@ const (
 	maxConfigSize = 16 << 20
 )
 
-var errDirectory = errors.New("expected a regular file, got a directory")
+var (
+	errDirectory      = errors.New("expected a regular file, got a directory")
+	errOutsideProject = errors.New("must be inside the project")
+)
 
 // Directory holds the two spellings of the selected project. Only dir is
 // opened. The zero value always opens the current working directory.
@@ -55,8 +58,12 @@ func (d Directory) FindConfig(configPath string, names []string) (string, error)
 	if dir == "" {
 		dir = "."
 	}
+	// --config may live outside the selected project. Only search the
+	// project root in that case, never the external config directory.
 	path, err := d.projectPath(dir, configPath)
-	if err != nil {
+	if errors.Is(err, errOutsideProject) {
+		path = ""
+	} else if err != nil {
 		return "", err
 	}
 	root, err := os.OpenRoot(dir)
@@ -67,8 +74,13 @@ func (d Directory) FindConfig(configPath string, names []string) (string, error)
 
 	base, _ := filepath.Split(path)
 	for {
-		// A missing config directory is an error even if a root file exists.
 		parent, err := d.resolveLinks(root, base)
+		if errors.Is(err, errOutsideProject) {
+			// The config directory can itself be a link outside the project.
+			base = ""
+
+			continue
+		}
 		if err != nil {
 			return "", fmt.Errorf("project directory %q: %w", base, err)
 		}
@@ -81,7 +93,7 @@ func (d Directory) FindConfig(configPath string, names []string) (string, error)
 			if _, err := d.resolveLinks(root, parent+name); err == nil {
 				return base + name, nil
 			} else if !errors.Is(err, os.ErrNotExist) {
-				return "", err
+				return "", fmt.Errorf("project file %q: %w", base+name, err)
 			}
 		}
 		if base == "" {
@@ -128,6 +140,9 @@ func (d Directory) read(base, name string, limit int64) ([]byte, error) {
 		// the project. Translate those links without leaving this root.
 		path, err = d.resolveLinks(root, path)
 		if err != nil {
+			if errors.Is(err, errOutsideProject) {
+				return nil, fmt.Errorf("project file %q %w", name, errOutsideProject)
+			}
 			if errors.Is(err, os.ErrNotExist) || errors.Is(err, os.ErrPermission) {
 				return nil, fmt.Errorf("project file %q: %w", name, err)
 			}
@@ -179,7 +194,7 @@ func (d Directory) projectPath(rootDir, path string) (string, error) {
 		}
 	}
 
-	return "", fmt.Errorf("project file %q must be inside the project", path)
+	return "", fmt.Errorf("project file %q %w", path, errOutsideProject)
 }
 
 func projectSuffix(dir, path string) (string, bool) {
@@ -199,6 +214,10 @@ func (d Directory) resolveLinks(root *os.Root, path string) (string, error) {
 	for rest := filepath.ToSlash(path); rest != ""; {
 		part, tail, more := strings.Cut(rest, "/")
 		current := prefix + part
+		// Check parent segments only after resolving earlier links.
+		if part == ".." && !filepath.IsLocal(filepath.FromSlash(current)) {
+			return "", errOutsideProject
+		}
 		info, err := root.Lstat(filepath.FromSlash(current))
 		if err != nil {
 			return "", err
