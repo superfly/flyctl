@@ -5,11 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"strings"
 	"sync"
 
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/tracing"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/term"
 )
@@ -104,7 +107,11 @@ func (s *SessionIO) attach(ctx context.Context, sess *ssh.Session, cmd string) e
 			return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHShellStart)
 		}
 
-		if err := sess.Start(cmd); err != nil {
+		// OnStarted ends the workflow. Record only the exec request result,
+		// before any subsequent Wait error or remote exit can be observed.
+		err := sess.Start(cmd)
+		trace.SpanFromContext(ctx).SetAttributes(attribute.String("ssh.exec.result", execRequestResult(err, cmd)))
+		if err != nil {
 			if err == io.EOF {
 				return err
 			}
@@ -116,6 +123,30 @@ func (s *SessionIO) attach(ctx context.Context, sess *ssh.Session, cmd string) e
 
 		return sess.Wait()
 	})
+}
+
+func execRequestResult(err error, cmd string) string {
+	var netErr net.Error
+	switch {
+	case err == nil:
+		return "accepted"
+	// x/crypto/ssh does not expose a typed error for a negative exec reply.
+	case err.Error() == "ssh: command "+cmd+" failed":
+		return "rejected"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline"
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, net.ErrClosed):
+		return "closed"
+	case errors.As(err, &netErr):
+		if netErr.Timeout() {
+			return "timeout"
+		}
+		return "transport"
+	default:
+		return "other"
+	}
 }
 
 // ErrExecRejected is returned when the server refuses to run a command.
