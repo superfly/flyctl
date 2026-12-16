@@ -113,17 +113,21 @@ func UserMayExistHint(clusterID string) string {
 // passwords redacted. When the user may exist anyway, the error says how to
 // check before a retry.
 func CreateUserError(clusterID string, status int, body []byte) error {
+	return errors.New(createUserErrorMessage(clusterID, status, body, userMayExist(status)))
+}
+
+func createUserErrorMessage(clusterID string, status int, body []byte, mayExist bool) string {
 	reason := ResponseSnippet(status, body)
 	if msg := apiErrorMessage(body); msg != "" {
 		reason = ResponseSnippet(status, []byte(msg))
 	}
 
 	hint := ""
-	if userMayExist(status) {
+	if mayExist {
 		hint = UserMayExistHint(clusterID)
 	}
 
-	return fmt.Errorf("the API returned status %d for cluster %s: %s%s", status, clusterID, reason, hint)
+	return fmt.Sprintf("the API returned status %d for cluster %s: %s%s", status, clusterID, reason, hint)
 }
 
 // MaxResponseBody caps how much of a create user response is read. A user
@@ -203,10 +207,8 @@ func PublicCreateUserError(clusterID string, err error) error {
 
 	var flapsErr *flaps.FlapsError
 	if errors.As(err, &flapsErr) && flapsErr.ResponseStatusCode != 0 {
-		return &createUserErr{
-			msg: CreateUserError(clusterID, flapsErr.ResponseStatusCode, flapsErr.ResponseBody).Error(),
-			err: err,
-		}
+		// FlapsError has no response headers.
+		return v2CreateUserError(clusterID, flapsErr.ResponseStatusCode, flapsErr.ResponseBody, "", err)
 	}
 
 	return TransportCreateUserError(clusterID, err)
