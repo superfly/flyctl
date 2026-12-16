@@ -213,8 +213,8 @@ func TestCreateUserWithRole_UnexpectedResponses(t *testing.T) {
 	}
 }
 
-// Creating a user isn't idempotent, so a 502 or 503 must not be retried: if
-// the first try created the user, the retry fails with "already exists".
+// An ambiguous 502 or 503 may follow successful creation. Retrying would
+// then fail with "already exists".
 func TestCreateUserWithRole_NotRetried(t *testing.T) {
 	hits := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -251,7 +251,7 @@ func TestCreateUserWithRole_WakingCluster(t *testing.T) {
 		{name: "recovers", status: 503, body: waking, retryAfter: "0", recovers: true, wantHits: 2},
 		{name: "attempt limit", status: 503, body: waking, retryAfter: "0", wantHits: 3},
 		{name: "retry after exceeds budget", status: 503, body: waking, retryAfter: "31", wantHits: 1},
-		{name: "ambiguous 503 with retry after", status: 503, body: `{"error":"upstream unavailable"}`, retryAfter: "0", wantHits: 1, wantHint: true},
+		{name: "ambiguous 503 with retry after", status: 503, body: `{"error":"The cluster's pg-admin service is temporarily unavailable. Please retry shortly."}`, retryAfter: "5", wantHits: 1, wantHint: true},
 		{name: "ambiguous 502 with waking body", status: 502, body: waking, retryAfter: "0", wantHits: 1, wantHint: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -271,7 +271,9 @@ func TestCreateUserWithRole_WakingCluster(t *testing.T) {
 					return
 				}
 
-				w.Header().Set("Retry-After", tc.retryAfter)
+				if tc.retryAfter != "" {
+					w.Header().Set("Retry-After", tc.retryAfter)
+				}
 				w.WriteHeader(tc.status)
 				w.Write([]byte(tc.body))
 			}))
@@ -306,6 +308,9 @@ func TestCreateUserWithRole_RetryAfter(t *testing.T) {
 		retryAfter string
 		wantAt     []time.Duration
 	}{
+		{name: "missing header uses the wake interval", wantAt: []time.Duration{0, 5 * time.Second, 10 * time.Second}},
+		{name: "malformed delay", retryAfter: "five", wantAt: []time.Duration{0}},
+		{name: "overflowing delay", retryAfter: "18446744073709551616", wantAt: []time.Duration{0}},
 		{name: "waits for the server delay", retryAfter: "7", wantAt: []time.Duration{0, 7 * time.Second, 14 * time.Second}},
 		{name: "cumulative wait is bounded", retryAfter: "20", wantAt: []time.Duration{0, 20 * time.Second}},
 	} {
@@ -321,7 +326,9 @@ func TestCreateUserWithRole_RetryAfter(t *testing.T) {
 					defer r.Body.Close()
 					calls = append(calls, time.Since(start))
 					w := httptest.NewRecorder()
-					w.Header().Set("Retry-After", tc.retryAfter)
+					if tc.retryAfter != "" {
+						w.Header().Set("Retry-After", tc.retryAfter)
+					}
 					w.WriteHeader(http.StatusServiceUnavailable)
 					w.WriteString(`{"error":"The cluster is waking up. Please retry shortly."}`)
 

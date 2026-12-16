@@ -702,9 +702,8 @@ func TestRunUsersCreatePublicAPIError(t *testing.T) {
 	require.Equal(t, "req-1", flaps.GetErrorRequestID(err))
 }
 
-// Creating a user isn't idempotent, so the request must not be retried on a
-// 502 or 503: the retry would fail with "already exists" if the first try
-// created the user.
+// An ambiguous 502 or 503 may follow successful creation. Retrying would
+// then fail with "already exists".
 func TestRunUsersCreateIsNotRetried(t *testing.T) {
 	hits := 0
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -734,7 +733,7 @@ func TestRunUsersCreateIsNotRetried(t *testing.T) {
 
 func TestRunUsersCreateWakingCluster(t *testing.T) {
 	const waking = `{"error":"The cluster is waking up. Please retry shortly."}`
-	const unavailable = `{"error":"upstream unavailable"}`
+	const unavailable = `{"error":"The cluster's pg-admin service is temporarily unavailable. Please retry shortly."}`
 	const listHint = "fly mpg users list mpg-123"
 	for _, tc := range []struct {
 		name     string
@@ -745,12 +744,12 @@ func TestRunUsersCreateWakingCluster(t *testing.T) {
 		wantErr  string
 		wantHint bool
 	}{
-		{name: "recovers", status: 503, bodies: []string{waking}, wantAt: []time.Duration{0, 2 * time.Second}},
-		{name: "attempt limit", status: 503, bodies: []string{waking, waking, waking}, wantAt: []time.Duration{0, 2 * time.Second, 4 * time.Second}, wantErr: "The cluster is waking up."},
-		{name: "ambiguous 503", status: 503, bodies: []string{unavailable}, wantAt: []time.Duration{0}, wantErr: "upstream unavailable", wantHint: true},
+		{name: "recovers", status: 503, bodies: []string{waking}, wantAt: []time.Duration{0, 5 * time.Second}},
+		{name: "attempt limit", status: 503, bodies: []string{waking, waking, waking}, wantAt: []time.Duration{0, 5 * time.Second, 10 * time.Second}, wantErr: "The cluster is waking up."},
+		{name: "ambiguous 503", status: 503, bodies: []string{unavailable}, wantAt: []time.Duration{0}, wantErr: "temporarily unavailable", wantHint: true},
 		{name: "waking text outside error field", status: 503, bodies: []string{`{"message":"The cluster is waking up. Please retry shortly."}`}, wantAt: []time.Duration{0}, wantErr: "The cluster is waking up.", wantHint: true},
 		{name: "ambiguous 502", status: 502, bodies: []string{waking}, wantAt: []time.Duration{0}, wantErr: "status 502", wantHint: true},
-		{name: "ambiguous after waking", status: 503, bodies: []string{waking, unavailable}, wantAt: []time.Duration{0, 2 * time.Second}, wantErr: "upstream unavailable", wantHint: true},
+		{name: "ambiguous after waking", status: 503, bodies: []string{waking, unavailable}, wantAt: []time.Duration{0, 5 * time.Second}, wantErr: "temporarily unavailable", wantHint: true},
 		{name: "deadline during wait", status: 503, bodies: []string{waking}, timeout: time.Second, wantAt: []time.Duration{0}, wantErr: "context deadline exceeded"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

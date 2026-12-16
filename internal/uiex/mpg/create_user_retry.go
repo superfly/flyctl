@@ -12,8 +12,10 @@ import (
 )
 
 const (
-	clusterWakingMessage     = "The cluster is waking up. Please retry shortly."
-	defaultCreateUserDelay   = 2 * time.Second
+	clusterWakingMessage = "The cluster is waking up. Please retry shortly."
+	// FlapsError drops the public API's Retry-After header. Match its
+	// five-second wake interval when no delay is available.
+	defaultCreateUserDelay   = 5 * time.Second
 	maxCreateUserAttempts    = 3
 	maxCreateUserRetryWindow = 30 * time.Second
 )
@@ -29,8 +31,8 @@ func V2CreateUserError(clusterID string, status int, body []byte, retryAfter str
 }
 
 func v2CreateUserError(clusterID string, status int, body []byte, retryAfter string, cause error) error {
-	// The v2 API uses this response when the cluster is waking up or pg-admin
-	// is unreachable. In either case pg-admin never received the request.
+	// Only the waking response guarantees the request did not reach the
+	// database. Other 503s can carry the same Retry-After header.
 	var payload struct {
 		Error string `json:"error"`
 	}
