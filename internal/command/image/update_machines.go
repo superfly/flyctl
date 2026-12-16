@@ -36,22 +36,17 @@ func updateImageForMachines(ctx context.Context, app *flaps.App) error {
 
 	// Loop through machines and compare/confirm changes.
 	for _, machine := range machines {
-		machineConf := mach.CloneConfig(machine.Config)
-		machineConf.Image = machine.FullImageRef()
-
 		image, err := resolveImage(ctx, *machine)
 		if err != nil {
 			return err
 		}
 
-		machineConf.Image = image
-
-		// Skip Machines already running the target image. This must not
-		// depend on the confirmation prompt: with --yes there is no
-		// prompt, and updating anyway restarts the Machine for nothing.
-		if imageAlreadyCurrent(machine, image) {
+		if autoConfirm && imageAlreadyCurrent(machine.ImageRef, image) {
 			continue
 		}
+
+		machineConf := mach.CloneConfig(machine.Config)
+		machineConf.Image = image
 
 		if !autoConfirm {
 			confirmed, err := mach.ConfirmConfigChanges(ctx, machine, *machineConf, "")
@@ -296,33 +291,20 @@ func machineRole(machine *fly.Machine) (role string) {
 	return role
 }
 
-// imageAlreadyCurrent reports whether image is the image the Machine is
-// already running, comparing by digest. A matching tag alone is not
-// enough: the tag may have been repointed at a newer image since the
-// Machine started, so a tag-only target is never treated as current.
-// The tag may differ as long as the repository and digest match.
-func imageAlreadyCurrent(machine *fly.Machine, image string) bool {
-	if machine == nil || machine.ImageRef.Digest == "" {
-		return false
-	}
-
+// A tag alone can move. When a digest is pinned, honor an explicit tag
+// change too, since resolveImage uses the tag for future lookups.
+func imageAlreadyCurrent(ref fly.MachineImageRef, image string) bool {
 	name, digest, ok := strings.Cut(image, "@")
-	if !ok || digest != machine.ImageRef.Digest {
+	if !ok || digest == "" || digest != ref.Digest {
 		return false
 	}
 
-	// Strip the tag, if any: a colon after the last slash. A colon
-	// before it belongs to a registry host:port.
-	if i := strings.LastIndex(name, ":"); i > strings.LastIndex(name, "/") {
-		name = name[:i]
+	repository := ref.Repository
+	if ref.Registry != "" {
+		repository = ref.Registry + "/" + repository
 	}
 
-	repository := machine.ImageRef.Repository
-	if machine.ImageRef.Registry != "" {
-		repository = machine.ImageRef.Registry + "/" + repository
-	}
-
-	return name == repository
+	return name == repository || (ref.Tag != "" && name == repository+":"+ref.Tag)
 }
 
 func resolveImage(ctx context.Context, machine fly.Machine) (string, error) {

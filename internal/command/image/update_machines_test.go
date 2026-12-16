@@ -1,6 +1,7 @@
 package image
 
 import (
+	"cmp"
 	"context"
 	"testing"
 
@@ -10,6 +11,7 @@ import (
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/iostreams"
 )
@@ -69,85 +71,90 @@ func TestUpdateImageSkipsUnchangedMachines(t *testing.T) {
 	}
 }
 
-func TestImageAlreadyCurrent(t *testing.T) {
-	machine := &fly.Machine{ImageRef: fly.MachineImageRef{
-		Registry:   "registry.fly.io",
-		Repository: "test-app",
-		Tag:        "current",
-		Digest:     "sha256:aaa",
-	}}
+func TestUpdateImageYes(t *testing.T) {
+	const (
+		repo    = "registry.fly.io/test-app"
+		current = repo + ":current"
+		digest  = "sha256:aaa"
+		pin     = current + "@" + digest
+	)
 
 	for _, tc := range []struct {
-		name  string
-		image string
-		want  bool
+		name, target, runningDigest string
+		wantUpdates                 int
 	}{
-		{"same tag and digest", "registry.fly.io/test-app:current@sha256:aaa", true},
-		{"different tag, same digest", "registry.fly.io/test-app:other@sha256:aaa", true},
-		{"no tag, same digest", "registry.fly.io/test-app@sha256:aaa", true},
-		{"same tag, different digest", "registry.fly.io/test-app:current@sha256:bbb", false},
-		// A tag can be repointed at a newer image, so a tag-only
-		// target must never be treated as already current.
-		{"tag only", "registry.fly.io/test-app:current", false},
-		{"different repository, same digest", "registry.fly.io/other-app:current@sha256:aaa", false},
-		{"different registry, same digest", "docker.io/test-app:current@sha256:aaa", false},
+		{"automatic lookup already current", "", digest, 0},
+		{"automatic lookup newer digest", "", "sha256:bbb", 1},
+		{"same tag and digest", pin, digest, 0},
+		{"no tag, same digest", repo + "@" + digest, digest, 0},
+		{"different tag, same digest", repo + ":other@" + digest, digest, 1},
+		{"same tag, different digest", pin, "sha256:bbb", 1},
+		{"tag only", current, digest, 1},
+		{"unknown digest", pin, "", 1},
+		{"different repository", "registry.fly.io/other-app:current@" + digest, digest, 1},
+		{"different registry", "docker.io/test-app:current@" + digest, digest, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, imageAlreadyCurrent(machine, tc.image))
+			machine := &fly.Machine{
+				ID:         "machine1",
+				State:      "started",
+				HostStatus: fly.HostStatusOk,
+				ImageRef: fly.MachineImageRef{
+					Registry:   "registry.fly.io",
+					Repository: "test-app",
+					Tag:        "current",
+					Digest:     tc.runningDigest,
+				},
+				Config: &fly.MachineConfig{Image: current},
+			}
+			var updates int
+			updated := &fly.Machine{ID: machine.ID, Version: "updated", State: "started"}
+			client := &mock.FlapsClient{
+				ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
+					return []*fly.Machine{machine}, nil
+				},
+				AcquireLeaseFunc: func(context.Context, string, string, *int) (*fly.MachineLease, error) {
+					return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: "nonce"}}, nil
+				},
+				ReleaseLeaseFunc: func(context.Context, string, string, string) error { return nil },
+				UpdateFunc: func(_ context.Context, _ string, in fly.LaunchMachineInput, nonce string) (*fly.Machine, error) {
+					updates++
+					require.Equal(t, machine.ID, in.ID)
+					require.Equal(t, cmp.Or(tc.target, pin), in.Config.Image)
+					require.Equal(t, "nonce", nonce)
+
+					return updated, nil
+				},
+				WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error { return nil },
+				GetFunc:  func(context.Context, string, string) (*fly.Machine, error) { return updated, nil },
+			}
+			flags := newUpdate().Flags()
+			require.NoError(t, flags.Set("yes", "true"))
+			if tc.target != "" {
+				require.NoError(t, flags.Set("image", tc.target))
+			}
+			io, _, out, _ := iostreams.Test()
+			ctx := iostreams.NewContext(t.Context(), io)
+			ctx = flag.NewContext(ctx, flags)
+			ctx = flapsutil.NewContextWithClient(ctx, client)
+			ctx = flyutil.NewContextWithClient(ctx, &mock.Client{
+				GetLatestImageDetailsFunc: func(context.Context, string, string) (*fly.ImageVersion, error) {
+					require.Empty(t, tc.target)
+
+					return &fly.ImageVersion{
+						Registry:   "registry.fly.io",
+						Repository: "test-app",
+						Tag:        "current",
+						Digest:     digest,
+					}, nil
+				},
+			})
+
+			require.NoError(t, updateImageForMachines(ctx, &flaps.App{Name: "test-app"}))
+			require.Equal(t, tc.wantUpdates, updates)
+			if tc.wantUpdates == 0 {
+				require.Contains(t, out.String(), "No changes to apply")
+			}
 		})
 	}
-
-	noDigest := &fly.Machine{ImageRef: fly.MachineImageRef{
-		Registry:   "registry.fly.io",
-		Repository: "test-app",
-		Tag:        "current",
-	}}
-	require.False(t, imageAlreadyCurrent(noDigest, "registry.fly.io/test-app:current@sha256:aaa"))
-	require.False(t, imageAlreadyCurrent(nil, "registry.fly.io/test-app:current@sha256:aaa"))
-}
-
-// With --yes there is no confirmation prompt to notice that nothing
-// changed, so up-to-date Machines must be skipped before that point
-// instead of being updated (and restarted) anyway.
-func TestUpdateImageYesSkipsMachinesAlreadyOnTargetDigest(t *testing.T) {
-	machine := &fly.Machine{
-		ID:         "machine1",
-		State:      "started",
-		HostStatus: fly.HostStatusOk,
-		ImageRef: fly.MachineImageRef{
-			Registry:   "registry.fly.io",
-			Repository: "test-app",
-			Tag:        "current",
-			Digest:     "sha256:aaa",
-		},
-		Config: &fly.MachineConfig{Image: "registry.fly.io/test-app:current@sha256:aaa"},
-	}
-
-	updates := 0
-	client := &mock.FlapsClient{
-		ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
-			return []*fly.Machine{machine}, nil
-		},
-		AcquireLeaseFunc: func(context.Context, string, string, *int) (*fly.MachineLease, error) {
-			return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: "nonce"}}, nil
-		},
-		ReleaseLeaseFunc: func(context.Context, string, string, string) error { return nil },
-		UpdateFunc: func(context.Context, string, fly.LaunchMachineInput, string) (*fly.Machine, error) {
-			updates++
-
-			return machine, nil
-		},
-	}
-	flags := pflag.NewFlagSet("test", pflag.ContinueOnError)
-	flags.Bool("yes", true, "")
-	flags.Bool("skip-health-checks", false, "")
-	flags.String("image", "registry.fly.io/test-app:current@sha256:aaa", "")
-	io, _, out, _ := iostreams.Test()
-	ctx := iostreams.NewContext(t.Context(), io)
-	ctx = flag.NewContext(ctx, flags)
-	ctx = flapsutil.NewContextWithClient(ctx, client)
-
-	require.NoError(t, updateImageForMachines(ctx, &flaps.App{Name: "test-app"}))
-	require.Contains(t, out.String(), "No changes to apply")
-	require.Zero(t, updates)
 }
