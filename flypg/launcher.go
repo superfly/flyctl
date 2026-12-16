@@ -3,9 +3,14 @@ package flypg
 import (
 	"context"
 	"crypto/ed25519"
+	"errors"
 	"fmt"
 	"time"
 
+	"github.com/Khan/genqlient/graphql"
+	"github.com/vektah/gqlparser/v2/gqlerror"
+
+	"github.com/superfly/flyctl/gql"
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/ssh"
 
@@ -512,10 +517,23 @@ func (l *Launcher) setSecrets(ctx context.Context, config *CreateClusterInput) (
 }
 
 func (l *Launcher) generateConsulURL(ctx context.Context, config *CreateClusterInput) (string, error) {
-	data, err := l.client.EnablePostgresConsul(ctx, config.AppName)
+	// The new app has no volumes or Machines yet. Without the target
+	// region, Web can place Consul near the caller instead of Postgres.
+	data, err := gql.EnablePostgresConsul(ctx, l.client.GenqClient(), config.AppName, config.Region)
 	if err != nil {
-		return "", err
+		// Preserve the errors recognized by preflight. HTTP error bodies
+		// can contain sensitive data and must not be printed.
+		if httpErr, ok := errors.AsType[*graphql.HTTPError](err); ok {
+			err = fmt.Errorf("server returned a non-200 status code: %d", httpErr.StatusCode)
+		} else if list, ok := errors.AsType[gqlerror.List](err); ok && len(list) > 0 && list[0] != nil {
+			err = errors.New(list[0].Message)
+		}
+
+		return "", fmt.Errorf("failed to run enable_postgres_consul: %w", err)
+	}
+	if data.EnablePostgresConsul.ConsulUrl == "" {
+		return "", errors.New("failed to run enable_postgres_consul: missing Consul URL")
 	}
 
-	return data.ConsulURL, nil
+	return data.EnablePostgresConsul.ConsulUrl, nil
 }
