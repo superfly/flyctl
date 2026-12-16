@@ -11,6 +11,32 @@ import (
 	"github.com/superfly/fly-go/flaps"
 )
 
+// ListAppSecretsForCreate requires create-only support before the caller
+// provisions resources. The list is advisory. The write still has to reject
+// a secret created in the meantime.
+func ListAppSecretsForCreate(ctx context.Context, client FlapsClient, appName string, minVersion *uint64) ([]fly.AppSecret, error) {
+	path := fmt.Sprintf("/apps/%s/secrets", url.PathEscape(appName))
+	if minVersion != nil {
+		path += fmt.Sprintf("?min_version=%d", *minVersion)
+	}
+
+	var out struct {
+		fly.ListAppSecretsResp
+		SupportsCreateOnly bool `json:"supports_create_only"`
+	}
+	if err := sendRequest(ctx, client, http.MethodGet, path, &out); err != nil {
+		return nil, fmt.Errorf("listing app secrets: %w", err)
+	}
+	if !out.SupportsCreateOnly {
+		return nil, errors.New("cannot attach until the Machines API confirms support for create-only secrets")
+	}
+	if out.Secrets == nil {
+		return nil, errors.New("the Machines API did not return the app's secret list")
+	}
+
+	return out.Secrets, nil
+}
+
 // CreateAppSecret sets the app secret name to value only if the app has no
 // secret by that name, through the Machines API's create-only route, which
 // fly-go has no method for. The API never overwrites an existing secret: it

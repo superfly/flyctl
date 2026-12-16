@@ -49,6 +49,10 @@ func (d testDialer) DialContext(ctx context.Context, network, _ string) (net.Con
 func TestRunAttachClusterExistingDatabaseWhenNotInteractive(t *testing.T) {
 	// The leader reports that the consuming app's database already exists.
 	leader := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/apps/my-app/secrets" {
+			fmt.Fprint(w, `{"secrets":[],"supports_create_only":true}`)
+			return
+		}
 		if r.URL.Path != "/commands/databases/my_app" {
 			http.NotFound(w, r)
 			return
@@ -60,13 +64,12 @@ func TestRunAttachClusterExistingDatabaseWhenNotInteractive(t *testing.T) {
 	ios, _, _, _ := iostreams.Test()
 	ctx := iostreams.NewContext(context.Background(), ios)
 	ctx = agent.DialerWithContext(ctx, testDialer{addr: leader.Listener.Addr().String()})
-	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
-		ListAppSecretsFunc: func(context.Context, string, *uint64, bool) ([]fly.AppSecret, error) {
-			return nil, nil
-		},
-	})
+	t.Setenv("FLY_FLAPS_BASE_URL", leader.URL)
+	fc, err := flaps.NewWithOptions(ctx, flaps.NewClientOpts{Tokens: tokens.Parse("FlyV1 fake")})
+	require.NoError(t, err)
+	ctx = flapsutil.NewContextWithClient(ctx, fc)
 
-	err := runAttachCluster(ctx, "fdaa::2", AttachParams{AppName: "my-app", PgAppName: "my-app-db"}, nil)
+	err = runAttachCluster(ctx, "fdaa::2", AttachParams{AppName: "my-app", PgAppName: "my-app-db"}, nil)
 
 	require.ErrorIs(t, err, prompt.ErrNonInteractive)
 	assert.Contains(t, err.Error(), "--yes")
@@ -157,6 +160,24 @@ func (l *attachTestLeader) handler(w http.ResponseWriter, r *http.Request) {
 		if l.fail == "user" {
 			http.Error(w, "duplicate "+user.Password, http.StatusConflict)
 		}
+	case "/v1/apps/my-app/secrets":
+		if r.Method != http.MethodGet || r.URL.RawQuery != "min_version=5" {
+			l.events = append(l.events, "unexpected secrets request")
+			http.Error(w, "unexpected secrets request", http.StatusBadRequest)
+			return
+		}
+		switch {
+		case l.fail == "missing route":
+			fmt.Fprint(w, `{"secrets":[]}`)
+		case l.fail == "unsupported":
+			fmt.Fprint(w, `{"secrets":[],"supports_create_only":false}`)
+		case l.fail == "missing list":
+			fmt.Fprint(w, `{"supports_create_only":true}`)
+		case l.secretCreated:
+			fmt.Fprint(w, `{"secrets":[{"name":"DATABASE_URL"}],"supports_create_only":true}`)
+		default:
+			fmt.Fprint(w, `{"secrets":[],"supports_create_only":true}`)
+		}
 	case "/v1/apps/my-app/secrets/DATABASE_URL/create", "/v1/apps/my-app/secrets/DB2URL/create":
 		if (l.fail == "custom key") != (r.URL.Path == "/v1/apps/my-app/secrets/DB2URL/create") {
 			http.Error(w, "wrong key", http.StatusBadRequest)
@@ -174,7 +195,7 @@ func (l *attachTestLeader) handler(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, body.Value, http.StatusConflict)
 		case "unavailable":
 			http.Error(w, body.Value, http.StatusServiceUnavailable)
-		case "missing route":
+		case "missing route", "route removed after list":
 			http.NotFound(w, r)
 		case "unconfirmed":
 			// A 2xx response alone doesn't confirm the secret was created.
@@ -214,7 +235,7 @@ func runAttachClusterWithMocks(t *testing.T, leader *attachTestLeader) ([]string
 	t.Chdir(dir)
 	previous := viper.Get(flyctl.ConfigAppSecretsMinvers)
 	t.Cleanup(func() { viper.Set(flyctl.ConfigAppSecretsMinvers, previous) })
-	viper.Set(flyctl.ConfigAppSecretsMinvers, config.AppSecretsMinvers{})
+	viper.Set(flyctl.ConfigAppSecretsMinvers, config.AppSecretsMinvers{"my-app": 5})
 	if leader.fail == "version save" {
 		file := filepath.Join(dir, "file")
 		require.NoError(t, os.WriteFile(file, nil, 0o600))
@@ -278,18 +299,7 @@ func runAttachClusterWithMocks(t *testing.T, leader *attachTestLeader) ([]string
 			return &fly.AttachPostgresClusterPayload{EnvironmentVariableName: "DATABASE_URL"}, nil
 		},
 	})
-	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
-		ListAppSecretsFunc: func(context.Context, string, *uint64, bool) ([]fly.AppSecret, error) {
-			leader.mu.Lock()
-			defer leader.mu.Unlock()
-			if leader.secretCreated {
-				return []fly.AppSecret{{Name: "DATABASE_URL"}}, nil
-			}
-
-			return nil, nil
-		},
-		NewRequestFunc: fc.NewRequest,
-	})
+	ctx = flapsutil.NewContextWithClient(ctx, fc)
 
 	params := AttachParams{AppName: "my-app", PgAppName: "my-app-db"}
 	if leader.fail == "custom key" {
@@ -348,7 +358,10 @@ func TestRunAttachClusterFailures(t *testing.T) {
 		{"user", 3, "--database-user"},
 		{"conflict", 4, "secret already exists"},
 		{"unavailable", 4, "503"},
-		{"missing route", 4, "404"},
+		{"missing route", 0, "create-only"},
+		{"unsupported", 0, "create-only"},
+		{"missing list", 0, "secret list"},
+		{"route removed after list", 4, "404"},
 		{"unconfirmed", 4, "202"},
 		{"empty success", 4, "204"},
 		{"empty response", 5, "empty registration response"},

@@ -300,7 +300,11 @@ func runAttachCluster(ctx context.Context, leaderIP string, params AttachParams,
 
 	fmt.Fprintln(io.Out, "Checking for existing attachments")
 
-	secrets, err := appsecrets.List(ctx, flapsClient, appName)
+	minVersion, err := appsecrets.GetMinvers(appName)
+	if err != nil {
+		return err
+	}
+	secrets, err := flapsutil.ListAppSecretsForCreate(ctx, flapsClient, appName, minVersion)
 	if err != nil {
 		return err
 	}
