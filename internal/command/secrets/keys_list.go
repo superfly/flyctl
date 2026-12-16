@@ -79,7 +79,7 @@ func runKeysList(ctx context.Context) (err error) {
 	}
 
 	var rows [][]string
-	var jsecrets []jsonSecret
+	jsecrets := []jsonSecret{} // non-nil, so --json prints [] when there are no keys
 	slices.SortFunc(secrets, compareSecrets)
 	for _, secret := range secrets {
 		semType, err := SecretTypeToSemanticType(secret.Type)

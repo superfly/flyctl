@@ -233,6 +233,35 @@ func TestLaunchFlagsReachFlyToml(t *testing.T) {
 	assert.Equal(t, dockerfileApp["Dockerfile"], string(dockerfile))
 }
 
+func TestLaunchAutoStop(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode string
+		args       []string
+		memoryMB   int
+		want       fly.MachineAutostop
+	}{
+		{"large preset", "suspend", []string{"--vm-size", "performance-2x"}, 4096, fly.MachineAutostopStop},
+		{"memory override", "suspend", []string{"--vm-size", "shared-cpu-2x", "--vm-memory", "4096"}, 4096, fly.MachineAutostopStop},
+		{"2GB preset", "suspend", []string{"--vm-size", "performance-1x"}, 2048, fly.MachineAutostopSuspend},
+		{"2GB explicit", "suspend", []string{"--vm-memory", "2048"}, 2048, fly.MachineAutostopSuspend},
+		{"off", "off", []string{"--vm-size", "performance-2x"}, 4096, fly.MachineAutostopOff},
+		{"stop", "stop", []string{"--vm-size", "shared-cpu-1x"}, 256, fly.MachineAutostopStop},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := append([]string{"--auto-stop", tc.mode}, tc.args...)
+			res, _, err := newManifestEnv().launchFrom(t, goApp, args...)
+			require.NoError(t, err)
+
+			cfg := loadFlyToml(t, res.dir)
+			machine, err := cfg.ToMachineConfig("app", nil)
+			require.NoError(t, err)
+			require.Equal(t, tc.memoryMB, machine.Guest.MemoryMB)
+			require.NotNil(t, cfg.HTTPService)
+			assert.Equal(t, new(tc.want), cfg.HTTPService.AutoStopMachines)
+		})
+	}
+}
+
 func TestLaunchRetiredRegionReplacements(t *testing.T) {
 	for _, tc := range []struct {
 		requested string

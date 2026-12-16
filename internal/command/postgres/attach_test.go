@@ -176,6 +176,12 @@ func (l *attachTestLeader) handler(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, body.Value, http.StatusServiceUnavailable)
 		case "missing route":
 			http.NotFound(w, r)
+		case "unconfirmed":
+			// A 2xx response alone doesn't confirm the secret was created.
+			w.WriteHeader(http.StatusAccepted)
+			fmt.Fprint(w, body.Value)
+		case "empty success":
+			w.WriteHeader(http.StatusNoContent)
 		default:
 			l.secretCreated = true
 			w.WriteHeader(http.StatusCreated)
@@ -343,6 +349,8 @@ func TestRunAttachClusterFailures(t *testing.T) {
 		{"conflict", 4, "secret already exists"},
 		{"unavailable", 4, "503"},
 		{"missing route", 4, "404"},
+		{"unconfirmed", 4, "202"},
+		{"empty success", 4, "204"},
 		{"empty response", 5, "empty registration response"},
 		{"wrong key", 5, "different secret name"},
 		{"registration", 5, "lost reply"},

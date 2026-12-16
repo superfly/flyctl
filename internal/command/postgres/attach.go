@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"regexp"
 	"strings"
 
@@ -405,7 +406,7 @@ func runAttachCluster(ctx context.Context, leaderIP string, params AttachParams,
 			dbUser, pwd, pgAppName, dbName,
 		)
 	}
-	version, err := flapsutil.CreateAppSecret(ctx, flapsClient, appName, varName, connectionString)
+	version, err := createAttachSecret(ctx, flapsClient, appName, varName, connectionString)
 	if err != nil {
 		return fmt.Errorf("creating secret %s on %s: %w. Created user %q on %s for database %q. "+
 			"Check `fly secrets list -a %s` before retrying with --yes, a new --database-user and an unused --variable-name", varName, appName, err, dbUser, pgAppName, dbName, appName)
@@ -446,4 +447,24 @@ func runAttachCluster(ctx context.Context, leaderIP string, params AttachParams,
 	fmt.Fprintf(io.Out, "Secret %s was added to %s\n", varName, appName)
 
 	return nil
+}
+
+// appsecrets.Create can fall back to an overwriting update on older servers.
+// Only register after a confirmed create. The response body can echo the URL.
+func createAttachSecret(ctx context.Context, client flapsutil.FlapsClient, app, name, value string) (uint64, error) {
+	secret, status, err := flapsutil.CreateAppSecretWithStatus(ctx, client, app, name, value)
+	switch status {
+	case http.StatusCreated:
+		if err != nil {
+			// The write succeeded but the version could not be read.
+			return 0, nil
+		}
+		return secret.Version, nil
+	case http.StatusConflict:
+		return 0, appsecrets.ErrSecretExists
+	case 0:
+		return 0, err
+	default:
+		return 0, fmt.Errorf("secret creation returned HTTP %d", status)
+	}
 }
