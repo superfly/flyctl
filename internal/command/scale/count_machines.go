@@ -62,9 +62,9 @@ func runMachinesScaleCount(ctx context.Context, appName string, appConfig *appco
 
 	var regions []string
 	if flag.IsSpecified(ctx, "region") {
-		regions = strings.Split(flag.GetRegion(ctx), ",")
+		regions = strings.Split(flag.GetString(ctx, "region"), ",")
 		for i, region := range regions {
-			regions[i] = strings.TrimSpace(region)
+			regions[i] = flag.NormalizeRegion(region)
 			if regions[i] == "" {
 				return fmt.Errorf("region must not be empty")
 			}

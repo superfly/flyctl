@@ -654,12 +654,12 @@ func deployToMachines(
 
 	excludeRegions := make(map[string]bool)
 	for _, r := range flag.GetNonEmptyStringSlice(ctx, "exclude-regions") {
-		excludeRegions[r] = true
+		excludeRegions[flag.NormalizeRegion(r)] = true
 	}
 
 	onlyRegions := make(map[string]bool)
 	for _, r := range flag.GetNonEmptyStringSlice(ctx, "regions") {
-		onlyRegions[r] = true
+		onlyRegions[flag.NormalizeRegion(r)] = true
 	}
 
 	excludeMachines := make(map[string]bool)
@@ -706,7 +706,7 @@ func deployToMachines(
 	}
 
 	if flag.IsSpecified(ctx, "primary-region") {
-		status.PrimaryRegion = flag.GetString(ctx, "primary-region")
+		status.PrimaryRegion = flag.NormalizeRegionList(flag.GetString(ctx, "primary-region"))
 	} else {
 		status.PrimaryRegion = cfg.PrimaryRegion
 	}

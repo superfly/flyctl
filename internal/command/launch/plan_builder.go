@@ -1009,7 +1009,7 @@ func determineRegion(ctx context.Context, config *appconfig.Config, org *uiex.Or
 // become the nearest region; a retired one becomes its replacement, or the
 // closest region still open to new apps.
 func resolveManifestRegion(ctx context.Context, p *plan.LaunchPlan) error {
-	code := strings.ToLower(strings.TrimSpace(p.RegionCode))
+	code := flag.NormalizeRegion(p.RegionCode)
 	if replacement, ok := deprecatedRegionReplacements[code]; ok {
 		p.RegionCode = replacement
 		return nil

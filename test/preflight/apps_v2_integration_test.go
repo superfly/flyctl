@@ -4,12 +4,14 @@
 package preflight
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -78,10 +80,22 @@ func TestAppsV2ConfigChanges(t *testing.T) {
 	appName := f.CreateRandomAppName()
 	configFilePath := filepath.Join(f.WorkDir(), appconfig.DefaultConfigFileName)
 
-	f.Fly(
-		"launch --vm-size shared-cpu-1x --org %s --name %s --region %s --image nginx --internal-port 8080 --ha=false --now --env FOO=BAR",
-		f.OrgSlug(), appName, f.PrimaryRegion(),
+	launch := f.FlyAllowExitFailure(
+		"launch --vm-size %s --org %s --name %s --region %s --image nginx --internal-port 8080 --ha=false --now --env FOO=BAR",
+		cmp.Or(f.VMSize, "shared-cpu-1x"), f.OrgSlug(), appName, f.PrimaryRegion(),
 	)
+	if launch.ExitCode() != 0 {
+		// The target region can still be missing the new app when launch
+		// creates its first Machine. Resume only that deploy, once.
+		created := fmt.Sprintf("Created app '%s' in organization '%s'", appName, f.OrgSlug())
+		missingApp := regexp.MustCompile(`(?m)^Error: error creating a new machine: failed to launch VM: app not found( \(Request ID: [^)\n]+\))?( \(Trace ID: [^)\n]+\))?$`)
+		if !strings.Contains(launch.StdOutString(), created) || !missingApp.MatchString(launch.StdErrString()) {
+			launch.AssertSuccessfulExit()
+		}
+		t.Logf("Checking for Machines before retrying the initial deploy: %s", launch.StdErrString())
+		require.Empty(t, f.MachinesList(appName), "unexpected Machine after rejected launch")
+		f.Fly("deploy --app %s --ha=false --now", appName)
+	}
 
 	f.Fly("config save -a %s -y", appName)
 	configFileBytes, err := os.ReadFile(configFilePath)

@@ -467,7 +467,7 @@ func MultiRegion(ctx context.Context, msg string, splitPaid bool, currentRegions
 	switch {
 	case regionsList != "":
 		for i, code := range regionCodes {
-			regionCodes[i] = strings.ToLower(strings.TrimSpace(code))
+			regionCodes[i] = flag.NormalizeRegion(code)
 		}
 		regionCodes = lo.Compact(regionCodes)
 
@@ -530,9 +530,9 @@ func Region(ctx context.Context, splitPaid bool, params RegionParams) (*fly.Regi
 		regions = sortAndCleanRegions(availableRegions, params.ExcludedRegionCodes)
 	}
 
-	slug := flag.GetString(ctx, "region")
+	slug := flag.GetRegion(ctx)
 	if slug == "" {
-		slug = config.FromContext(ctx).Region
+		slug = flag.NormalizeRegionList(config.FromContext(ctx).Region)
 	}
 
 	switch {

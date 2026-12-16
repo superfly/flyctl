@@ -300,7 +300,7 @@ func runLaunch(ctx context.Context) error {
 		args = append(args, "--auto-stop", autoStop)
 	}
 
-	if region := flag.GetString(ctx, "region"); region != "" {
+	if region := flag.GetRegion(ctx); region != "" {
 		args = append(args, "--region", region)
 	}
 

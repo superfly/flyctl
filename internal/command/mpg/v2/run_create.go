@@ -99,7 +99,7 @@ func RunCreate(ctx context.Context, orgRawSlug string, params *CreateClusterPara
 	availableCodes := lo.Map(mpgRegions, func(r fly.Region, _ int) string { return r.Code })
 
 	// Check if region was specified via flag
-	regionCode := flag.GetString(ctx, "region")
+	regionCode := flag.GetRegion(ctx)
 	var selectedRegionCode string
 
 	// An explicit MPG region, deprecated ones included, is left to the server.

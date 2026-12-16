@@ -596,7 +596,7 @@ func TestDetermineRegionReplacesDeprecatedRegion(t *testing.T) {
 		},
 		{
 			name:            "from the command line",
-			flagRegion:      "bom",
+			flagRegion:      " BoM ",
 			placements:      []flaps.RegionPlacement{{Region: "sin", Count: 1}},
 			wantAsked:       "sin",
 			wantRegion:      "sin",

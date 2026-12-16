@@ -115,6 +115,10 @@ func TestTransportTraceReuse(t *testing.T) {
 		}
 		resp.Body.Close()
 	}
+	first := attribute.NewSet(recorder.Ended()[0].Attributes()...)
+	if !first.HasValue("http.client.tls_ms") || !first.HasValue("http.client.connect_ms") {
+		t.Fatalf("missing initial HTTP/2 timings: %v", first)
+	}
 	attrs := attribute.NewSet(recorder.Ended()[1].Attributes()...)
 	reused, _ := attrs.Value("http.client.connection_reused")
 	protocol, _ := attrs.Value("http.client.alpn")
@@ -150,6 +154,27 @@ func TestTransportTraceRetry(t *testing.T) {
 	if count.AsInt64() != 2 || !present || ok.AsBool() || attrs.HasValue("http.client.connection_reused") ||
 		attrs.HasValue("http.client.request_serialized") || attrs.HasValue("http.client.serialization_ms") {
 		t.Fatalf("unexpected retry attributes: %v", attrs)
+	}
+}
+
+// Ensure an idle HTTP/2 pool miss doesn't hide a TLS EOF on the only dial.
+func TestTransportTraceStaleHTTP2(t *testing.T) {
+	attrs := traceFailedRequest(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		hooks := httptrace.ContextClientTrace(req.Context())
+		// A stale HTTP/2 entry returns ErrNoCachedConn before any dial or GotConn.
+		hooks.GetConn("example.test:443")
+		hooks.GetConn("example.test:443")
+		hooks.ConnectStart("tcp", "127.0.0.1:443")
+		hooks.ConnectDone("tcp", "127.0.0.1:443", nil)
+		hooks.TLSHandshakeStart()
+		hooks.TLSHandshakeDone(tls.ConnectionState{}, io.EOF)
+
+		return nil, io.EOF
+	}), io.EOF)
+	count, _ := attrs.Value("http.client.get_conn_count")
+	ok, present := attrs.Value("http.client.tls_ok")
+	if count.AsInt64() != 2 || !present || ok.AsBool() || !attrs.HasValue("http.client.connect_ms") {
+		t.Fatalf("missing reconnect fields: %v", attrs)
 	}
 }
 
@@ -214,6 +239,70 @@ func TestTransportTraceRetryDuringDNS(t *testing.T) {
 	serialized, _ := attrs.Value("http.client.request_serialized")
 	if !serialized.AsBool() || attrs.HasValue("http.client.tls_ok") || attrs.HasValue("http.client.connect_ms") {
 		t.Fatalf("ambiguous dial reported on retry: %v", attrs)
+	}
+}
+
+// Ensure the first use of another request's HTTP/2 connection can't inherit dial or retry fields.
+func TestTransportTraceHTTP2Handoff(t *testing.T) {
+	server := httptest.NewUnstartedServer(http.NotFoundHandler())
+	server.EnableHTTP2 = true
+	server.StartTLS()
+	defer server.Close()
+	dial := func() *tls.Conn {
+		t.Helper()
+		config := server.Client().Transport.(*http.Transport).TLSClientConfig.Clone()
+		config.NextProtos = []string{"h2"}
+		conn, err := tls.Dial("tcp", server.Listener.Addr().String(), config)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		return conn
+	}
+	own := dial()
+	defer own.Close()
+	other := dial()
+	defer other.Close()
+
+	for _, retry := range []bool{false, true} {
+		attrs := traceFailedRequest(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			hooks := httptrace.ContextClientTrace(req.Context())
+			hooks.GetConn("example.test:443")
+			hooks.TLSHandshakeStart()
+			hooks.TLSHandshakeDone(own.ConnectionState(), nil)
+			if retry {
+				hooks.GotConn(httptrace.GotConnInfo{Conn: own})
+				hooks.WroteRequest(httptrace.WroteRequestInfo{})
+			}
+			// The HTTP/2 pool skips GetConn for a connection supplied by net/http.
+			hooks.GotConn(httptrace.GotConnInfo{Conn: other})
+
+			return nil, io.EOF
+		}), io.EOF)
+		if attrs.HasValue("http.client.request_serialized") || attrs.HasValue("http.client.tls_ms") {
+			t.Errorf("unexpected HTTP/2 handoff fields (retry=%t): %v", retry, attrs)
+		}
+	}
+}
+
+// Ensure a canceled HTTPS tunnel doesn't report the proxy's handshake as the origin's.
+func TestTransportTraceProxyTLS(t *testing.T) {
+	for _, originStarted := range []bool{false, true} {
+		attrs := traceFailedRequest(t, roundTripFunc(func(req *http.Request) (*http.Response, error) {
+			hooks := httptrace.ContextClientTrace(req.Context())
+			hooks.GetConn("proxy.test:443")
+			hooks.TLSHandshakeStart()
+			hooks.TLSHandshakeDone(tls.ConnectionState{}, nil)
+			// Cancellation can occur during CONNECT or after it succeeds.
+			if originStarted {
+				hooks.TLSHandshakeStart()
+			}
+
+			return nil, context.Canceled
+		}), context.Canceled)
+		if attrs.HasValue("http.client.tls_ok") || attrs.HasValue("http.client.tls_ms") {
+			t.Fatalf("proxy TLS reported (origin started=%t): %v", originStarted, attrs)
+		}
 	}
 }
 
