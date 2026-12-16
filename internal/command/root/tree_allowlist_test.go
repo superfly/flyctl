@@ -474,7 +474,6 @@ var mutatingWithoutYesAllowlist = []string{
 	"postgres backup config update",
 	"postgres backup create",
 	"postgres backup enable",
-	"postgres create",
 	"postgres import",
 	"postgres restart",
 	"redis create",

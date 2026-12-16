@@ -39,6 +39,9 @@ list; you're asked for the sizes you didn't pass. Choosing a single-node
 Flex preset on shared-cpu-1x also asks whether to scale it to zero after an
 hour, and no flag answers that.
 
+If no app in the organization uses the network you name with --network,
+you're asked to confirm in a terminal. Pass --yes to skip this check.
+
 Clusters are managed by repmgr (Flex) unless you pass --stolon. Use
 --fork-from to start from a copy of another Fly Postgres app's volume. A
 fork has one machine, runs in that volume's region, and keeps that cluster's
@@ -57,6 +60,7 @@ an app a connection string with ` + "`fly postgres attach`" + `.`
 		flag.Region(),
 		flag.Org(),
 		flag.Detach(),
+		flag.Yes(),
 		flag.VMSizeFlags,
 		flag.Bool{
 			Name:        "enable-backups",
@@ -292,7 +296,7 @@ func run(ctx context.Context) (err error) {
 
 	// Only check a network the user typed. One inherited from --fork-from
 	// already exists, and fly launch never sets one.
-	if params.Network != "" && flag.IsSpecified(ctx, "network") {
+	if params.Network != "" && flag.IsSpecified(ctx, "network") && !flag.GetYes(ctx) {
 		confirmed, err := confirmNewNetwork(ctx, org.Slug, params.Network)
 		if err != nil || !confirmed {
 			return err

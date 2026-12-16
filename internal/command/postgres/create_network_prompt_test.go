@@ -27,6 +27,7 @@ func TestCreateNewNetworkConfirmation(t *testing.T) {
 		name        string
 		answer      string
 		neverPrompt bool
+		yes         bool
 		wantErr     error
 		wantCreates int
 	}{
@@ -34,14 +35,19 @@ func TestCreateNewNetworkConfirmation(t *testing.T) {
 		{name: "default to no"},
 		{name: "interrupt", answer: "\x03", wantErr: terminal.InterruptErr},
 		{name: "accept", answer: "y", wantErr: stop, wantCreates: 1},
+		{name: "explicit yes", yes: true, wantErr: stop, wantCreates: 1},
 		{name: "noninteractive", neverPrompt: true, wantErr: stop, wantCreates: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := newCreate()
-			require.NoError(t, cmd.ParseFlags([]string{
+			args := []string{
 				"--name", "my-pg", "--region", "iad", "--network", " pgnte ",
 				"--vm-size", "shared-cpu-1x", "--initial-cluster-size", "1", "--volume-size", "10",
-			}))
+			}
+			if tc.yes {
+				args = append(args, "--yes")
+			}
+			require.NoError(t, cmd.ParseFlags(args))
 			ios, stdout, stderr := mock.ConfirmationIO(tc.answer)
 			ios.SetNeverPrompt(tc.neverPrompt)
 			ctx := iostreams.NewContext(t.Context(), ios)
@@ -58,6 +64,7 @@ func TestCreateNewNetworkConfirmation(t *testing.T) {
 					return &flaps.RegionData{Regions: []fly.Region{{Code: "iad"}}}, nil
 				},
 				ListAppsFunc: func(context.Context, flaps.ListAppsRequest) ([]flaps.App, error) {
+					assert.False(t, tc.yes, "--yes should skip the network lookup")
 					return []flaps.App{{Network: "pgnet"}}, nil
 				},
 				CreateAppFunc: func(_ context.Context, req flaps.CreateAppRequest) (*flaps.App, error) {
@@ -70,9 +77,11 @@ func TestCreateNewNetworkConfirmation(t *testing.T) {
 			err := run(ctx)
 			assert.Equal(t, tc.wantCreates, creates)
 			assert.ErrorIs(t, err, tc.wantErr)
-			assert.Contains(t, stderr.String(), `No apps in my-org are on network "pgnte"`)
+			if !tc.yes {
+				assert.Contains(t, stderr.String(), `No apps in my-org are on network "pgnte"`)
+			}
 			const question = `Create the cluster on the new network "pgnte"?`
-			if tc.neverPrompt {
+			if tc.neverPrompt || tc.yes {
 				assert.NotContains(t, stdout.String(), question)
 			} else {
 				assert.Contains(t, stdout.String(), question)
