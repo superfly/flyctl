@@ -240,7 +240,7 @@ func testMachineDeploymentForSetMachines(t *testing.T, strategy string, flyLaunc
 // Test any LaunchMachineInput field that must not be set on a machine
 // used to run release command.
 func Test_resolveUpdatedMachineConfig_ReleaseCommand(t *testing.T) {
-	const immutableImage = "super/balloon@sha256:f107dbfaa732063b31ee94aa728c4f5648a672259fd62bfaa245f9b7a53b5479"
+	const immutableImage = "super/balloon:latest@sha256:f107dbfaa732063b31ee94aa728c4f5648a672259fd62bfaa245f9b7a53b5479"
 
 	md, err := stabMachineDeployment(&appconfig.Config{
 		AppName: "my-cool-app",
