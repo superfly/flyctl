@@ -57,6 +57,7 @@ func TestBuildKitSolveCancellationTrace(t *testing.T) {
 				case tt.source == "client_context":
 					cancel(errors.New(tt.cause))
 				}
+
 				return status.Error(tt.code, "context canceled")
 			}})
 			go func() { _ = server.Serve(listener) }()
