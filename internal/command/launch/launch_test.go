@@ -284,6 +284,48 @@ func TestUpdateConfigSuspendAfterPlanEdits(t *testing.T) {
 	}
 }
 
+func TestWebUIConfirmsManifestMemoryWithoutCompute(t *testing.T) {
+	ctx := flagctx.NewContext(t.Context(), New().Flags())
+	for _, tc := range []struct {
+		name   string
+		web    *appconfig.Compute
+		reply  string
+		wantMB int
+	}{
+		{"confirm memory", &appconfig.Compute{Memory: "2gb"}, "2048", 2048},
+		{"confirm memory_mb", &appconfig.Compute{Memory: "1gb", MachineGuest: &fly.MachineGuest{MemoryMB: 2048}}, "2048", 2048},
+		{"resize back", &appconfig.Compute{Memory: "2gb"}, "1024", 1024},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := appconfig.NewConfig()
+			cfg.Processes = map[string]string{"web": "serve", "worker": "work"}
+			tc.web.Processes = []string{"web"}
+			cfg.Compute = []*appconfig.Compute{
+				{Processes: []string{"worker"}, MachineGuest: &fly.MachineGuest{CPUs: 1}},
+				tc.web,
+			}
+			state := &launchState{
+				originalCompute: &appconfig.Compute{Memory: "1gb"},
+				LaunchManifest:  LaunchManifest{Plan: &plan.LaunchPlan{MemoryMB: 1024, Compute: cfg.Compute}},
+				planBuildCache:  planBuildCache{appConfig: cfg},
+			}
+			require.NoError(t, state.prepareWebUIMemory())
+			require.Equal(t, 2048, state.Plan.MemoryMB)
+			require.NoError(t, state.applyWebUIPlan(ctx, map[string]any{
+				"vm_memory": tc.reply, "vm_cpus": 1, "vm_cpu_kind": "shared",
+			}))
+			require.NoError(t, state.updateComputeFromDeprecatedGuestFields(ctx))
+			state.updateConfig(ctx)
+			web, err := cfg.ToMachineConfig("web", nil)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantMB, web.Guest.MemoryMB)
+			worker, err := cfg.ToMachineConfig("worker", nil)
+			require.NoError(t, err)
+			assert.Equal(t, 1024, worker.Guest.MemoryMB)
+		})
+	}
+}
+
 func TestWebUIMemoryAfterManifestEdit(t *testing.T) {
 	flags := New().Flags()
 	require.NoError(t, flags.Parse([]string{"--auto-stop", "suspend"}))

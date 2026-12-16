@@ -64,6 +64,9 @@ type launchState struct {
 	// reads a fly.toml written by a previous run.
 	originalCompute *appconfig.Compute
 
+	// A manifest edit shown in the UI only sizes the default group.
+	otherGroupMemoryMB *int
+
 	// appID and orgID are the internal numeric IDs of the app and org, for use
 	// in metrics reporting. orgID is set as soon as the org is looked up, appID
 	// once createApp succeeds.
