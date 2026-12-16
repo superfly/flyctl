@@ -56,11 +56,12 @@ func TestNewClusterInputNetworkFromParams(t *testing.T) {
 		"default": {network: ""},
 	} {
 		t.Run(name, func(t *testing.T) {
-			params := &ClusterParams{Network: tc.network}
+			params := &ClusterParams{Network: tc.network, ExtraFlycastNetworks: []string{"apps"}}
 			params.Name = "my-pg"
 
 			input := newClusterInput(ctx, org, region, params)
 			assert.Equal(t, tc.network, input.Network)
+			assert.Equal(t, []string{"apps"}, input.ExtraFlycastNetworks)
 			assert.Equal(t, "my-pg", input.AppName)
 			assert.Equal(t, "iad", input.Region)
 		})

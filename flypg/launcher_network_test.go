@@ -100,10 +100,54 @@ func TestConnectHint(t *testing.T) {
 			connectHint(&CreateClusterInput{Organization: org}))
 	})
 
+	t.Run("additional networks", func(t *testing.T) {
+		got := connectHint(&CreateClusterInput{Organization: org, Network: "pgnet", ExtraFlycastNetworks: []string{"apps", ""}})
+		assert.Contains(t, got, "pgnet, apps, default")
+		assert.NotContains(t, got, "can't reach")
+	})
+
 	t.Run("custom network", func(t *testing.T) {
 		got := connectHint(&CreateClusterInput{Organization: org, Network: "pgnet"})
 		assert.Contains(t, got, "Apps on the pgnet network in the Acme organization can connect")
 		assert.Contains(t, got, "can't reach it")
 		assert.NotContains(t, got, "Any app within")
 	})
+}
+
+func TestLaunchMachinesPostgresAdditionalNetworks(t *testing.T) {
+	var requests []flaps.AssignIPRequest
+	client := &mock.FlapsClient{
+		CreateAppFunc: func(_ context.Context, req flaps.CreateAppRequest) (*flaps.App, error) {
+			require.Equal(t, "pgnet", req.Network)
+			return &flaps.App{Name: "generated-name"}, nil
+		},
+		WaitForAppFunc: func(context.Context, string) error { return nil },
+		AssignIPFunc: func(_ context.Context, name string, req flaps.AssignIPRequest) (*flaps.AssignIPResponse, error) {
+			require.Equal(t, "generated-name", name)
+			requests = append(requests, req)
+			if len(requests) == 3 {
+				return nil, errStopLaunch
+			}
+
+			return &flaps.AssignIPResponse{IP: new("fdaa:0:1::1")}, nil
+		},
+	}
+	ios, _, out, _ := iostreams.Test()
+	ctx := flapsutil.NewContextWithClient(iostreams.NewContext(t.Context(), ios), client)
+	config := &CreateClusterInput{
+		Organization: &uiex.Organization{Name: "Acme", Slug: "acme"},
+		Manager:      ReplicationManager, ImageRef: "flyio/postgres-flex:17", Region: "iad",
+		Guest:   &fly.MachineGuest{CPUKind: "shared", CPUs: 1, MemoryMB: 1024},
+		Network: "pgnet", ExtraFlycastNetworks: []string{"apps", "", "unreached"},
+	}
+	err := NewLauncher(nil).LaunchMachinesPostgres(ctx, config, true)
+	require.ErrorIs(t, err, errStopLaunch)
+	require.ErrorContains(t, err, "generated-name")
+	require.ErrorContains(t, err, "default")
+	require.NotContains(t, out.String(), "Setting secrets")
+	require.Equal(t, []flaps.AssignIPRequest{
+		{Type: flaps.IPAssignmentTypePrivateV6, Network: "pgnet"},
+		{Type: flaps.IPAssignmentTypePrivateV6, Network: "apps"},
+		{Type: flaps.IPAssignmentTypePrivateV6},
+	}, requests)
 }

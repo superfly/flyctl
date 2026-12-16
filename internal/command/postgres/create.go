@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -45,7 +46,10 @@ you're asked to confirm in a terminal. Pass --yes to skip this check.
 Clusters are managed by repmgr (Flex) unless you pass --stolon. Use
 --fork-from to start from a copy of another Fly Postgres app's volume. A
 fork has one machine, runs in that volume's region, and keeps that cluster's
-manager unless you pass --stolon.
+manager unless you pass --stolon. A Flex fork keeps the source's private
+network and gets new Flycast addresses on the other networks in the same
+organization that can reach the source app. Pass --network to use only
+that network instead.
 
 The command prints the postgres user's password once; save it. Then give
 an app a connection string with ` + "`fly postgres attach`" + `.`
@@ -274,6 +278,13 @@ func run(ctx context.Context) (err error) {
 		// Resolve the fork-from app manager
 		params.Manager = resolveForkFromManager(ctx, machines)
 		params.ForkFrom = vol.ID
+
+		if params.Manager == flypg.ReplicationManager && !flag.IsSpecified(ctx, "network") {
+			params.ExtraFlycastNetworks, err = extraFlycastNetworks(ctx, forkApp, org)
+			if err != nil {
+				return err
+			}
+		}
 	}
 
 	params.PostgresConfiguration = *pgConfig
@@ -295,7 +306,7 @@ func run(ctx context.Context) (err error) {
 	}
 
 	// Only check a network the user typed. One inherited from --fork-from
-	// already exists, and fly launch never sets one.
+	// already exists.
 	if params.Network != "" && flag.IsSpecified(ctx, "network") && !flag.GetYes(ctx) {
 		confirmed, err := confirmNewNetwork(ctx, org.Slug, params.Network)
 		if err != nil || !confirmed {
@@ -324,6 +335,7 @@ func newClusterInput(ctx context.Context, org *uiex.Organization, region *fly.Re
 		// Eventually we populate this with a full S3 endpoint, but use the
 		// restore app target for now.
 		BarmanRemoteRestoreConfig: flag.GetString(ctx, "restore-target-app"),
+		ExtraFlycastNetworks:      params.ExtraFlycastNetworks,
 	}
 }
 
@@ -337,6 +349,44 @@ func forkNetwork(requested string, specified bool, forkApp *flaps.App) string {
 	}
 
 	return flapsutil.NetworkName(forkApp)
+}
+
+// extraFlycastNetworks finds the other networks where the source app's
+// .flycast hostname resolves. Network names are scoped to an organization.
+func extraFlycastNetworks(ctx context.Context, source *flaps.App, org *uiex.Organization) ([]string, error) {
+	if org.InternalNumericID == 0 || org.InternalNumericID != uint64(source.Organization.InternalNumericID) {
+		return nil, nil
+	}
+	assignments, err := flapsutil.ClientFromContext(ctx).GetIPAssignments(ctx, source.Name)
+	if err != nil {
+		return nil, fmt.Errorf("failed to list Flycast addresses for %s: %w", source.Name, err)
+	}
+	if assignments == nil {
+		return nil, fmt.Errorf("no IP assignment response for %s", source.Name)
+	}
+
+	// IP assignments use the actual slug even for a personal organization.
+	slug := cmp.Or(org.RawSlug, source.Organization.Slug)
+	seen := map[string]bool{flapsutil.NetworkName(source): true}
+	var extra []string
+	for _, ip := range assignments.IPs {
+		if ip.Type() != flaps.IPAssignmentTypePrivateV6 || ip.ServiceName != "" {
+			continue
+		}
+		if ip.Network == nil || ip.Network.OrgSlug == "" {
+			fmt.Fprintf(iostreams.FromContext(ctx).ErrOut, "Skipping a Flycast address on %s with unknown network ownership.\n", source.Name)
+			continue
+		}
+		// Assignment names already use the API form, including "" for default.
+		name := ip.Network.Name
+		if ip.Network.OrgSlug != slug || seen[name] {
+			continue
+		}
+		seen[name] = true
+		extra = append(extra, name)
+	}
+
+	return extra, nil
 }
 
 // confirmNewNetwork catches typos before provisioning a cluster on a new
@@ -543,7 +593,8 @@ type ClusterParams struct {
 	ScaleToZero *bool
 	// Network is the custom private network to create the cluster on. Empty
 	// means the organization's default network.
-	Network string
+	Network              string
+	ExtraFlycastNetworks []string
 }
 
 func postgresConfigurations(manager string) []PostgresConfiguration {

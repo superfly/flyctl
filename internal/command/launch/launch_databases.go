@@ -144,7 +144,7 @@ func (state *launchState) createFlyPostgres(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		params, err := newFlyPostgresClusterParams(ctx, pgPlan, state.Plan.AppName)
+		params, err := newFlyPostgresClusterParams(ctx, pgPlan, state.Plan.AppName, org.InternalNumericID)
 		if err != nil {
 			return err
 		}
@@ -643,10 +643,16 @@ func newPostgresUser(pgApp string) string {
 // newFlyPostgresClusterParams builds the cluster parameters for a Postgres
 // cluster created by launch. The cluster goes on the same private network as
 // the app it is attached to, otherwise the app couldn't reach its database.
-func newFlyPostgresClusterParams(ctx context.Context, pgPlan *plan.FlyPostgresPlan, appName string) (*postgres.ClusterParams, error) {
+func newFlyPostgresClusterParams(ctx context.Context, pgPlan *plan.FlyPostgresPlan, appName string, orgID uint64) (*postgres.ClusterParams, error) {
 	app, err := flapsutil.ClientFromContext(ctx).GetApp(ctx, appName)
 	if err != nil {
 		return nil, fmt.Errorf("failed retrieving app %s: %w", appName, err)
+	}
+
+	// A saved launch plan can outlive the app's membership in the organization.
+	// The same network name in another organization is a different network.
+	if app == nil || app.Organization.InternalNumericID <= 0 || uint64(app.Organization.InternalNumericID) != orgID {
+		return nil, fmt.Errorf("cannot create Postgres for %s: the app must belong to the launch plan's organization", appName)
 	}
 
 	return &postgres.ClusterParams{
