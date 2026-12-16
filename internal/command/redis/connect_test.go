@@ -4,6 +4,7 @@ package redis
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -67,20 +68,98 @@ func TestRunRedisCLIReportsFailure(t *testing.T) {
 	require.Equal(t, 137, exit.Code)
 }
 
-// Cancelling the command context (Ctrl-C) must not kill redis-cli: the
-// session is redis-cli's to end. The script outlives the cancellation and
-// still runs to completion.
-func TestRunRedisCLISurvivesContextCancel(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "redis-cli")
-	require.NoError(t, os.WriteFile(path, []byte("#!/bin/sh\nsleep 0.2\necho still-here\n"), 0o755))
+// redis-cli blocks on stdin until the test releases it. A terminal Ctrl-C
+// should leave it running, without hiding a later failure. Ordinary
+// cancellation and non-interactive commands must still stop the child.
+func TestRedisCLISessionCancellation(t *testing.T) {
+	interrupt := errors.New("interrupt signal received")
+	for _, tc := range []struct {
+		name     string
+		tty      bool
+		cause    error
+		resume   bool
+		deadline bool
+	}{
+		{"terminal Ctrl-C", true, interrupt, true, false},
+		{"deadline after Ctrl-C", true, interrupt, false, true},
+		{"terminal cancellation", true, context.Canceled, false, false},
+		{"piped Ctrl-C", false, interrupt, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "redis-cli")
+			started := filepath.Join(dir, "started")
+			t.Setenv("READY_FILE", started)
+			require.NoError(t, os.WriteFile(path, []byte("#!/bin/sh\n: > \"$READY_FILE\"\nread -r line || exit 4\necho \"$line\"\nexit 3\n"), 0o755))
+			in, send, err := os.Pipe()
+			require.NoError(t, err)
+			defer in.Close()
+			defer send.Close()
+			ios, _, out, _ := iostreams.Test()
+			ios.In = in
+			ios.SetStdinTTY(tc.tty)
+			base := iostreams.NewContext(t.Context(), ios)
+			if tc.deadline {
+				var cancelDeadline context.CancelFunc
+				base, cancelDeadline = context.WithTimeout(base, 2*time.Second)
+				defer cancelDeadline()
+			}
+			parent, cancel := context.WithCancelCause(base)
+			defer cancel(nil)
+			ctx, stop := redisSessionContext(parent)
+			defer stop()
+			done := make(chan error, 1)
+			go func() { done <- runRedisCLI(ctx, ios, path, "16379", "test") }()
+			require.Eventually(t, func() bool { _, err := os.Stat(started); return err == nil }, 5*time.Second, 10*time.Millisecond)
+			if tc.tty {
+				session := ctx.Value(terminalSessionKey{}).(*terminalSession)
+				select {
+				case <-session.started:
+				case <-time.After(3 * time.Second):
+					t.Fatal("redis-cli did not take over the terminal")
+				}
+			}
+			require.NoError(t, ctx.Err())
+			cancel(tc.cause)
+			if tc.resume {
+				_, err = send.WriteString("still here\n")
+				require.NoError(t, err)
+			}
+			select {
+			case err := <-done:
+				if tc.resume {
+					// The proxy and the command finalizers also use this context.
+					require.NoError(t, ctx.Err())
+					var exit *tracecmd.ExitError
+					require.ErrorAs(t, err, &exit)
+					require.Equal(t, 3, exit.Code)
+					require.Equal(t, "still here\n", out.String())
+				} else {
+					require.NoError(t, err)
+					require.Empty(t, out.String())
+					if tc.deadline {
+						require.ErrorIs(t, ctx.Err(), context.DeadlineExceeded)
+					}
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("redis-cli did not exit")
+			}
+		})
+	}
+}
 
-	ios, _, out, _ := iostreams.Test()
-	ctx, cancel := context.WithCancel(t.Context())
-	go func() {
-		time.Sleep(50 * time.Millisecond)
-		cancel()
-	}()
-
-	require.NoError(t, runRedisCLI(ctx, ios, path, "16379", "secret"))
-	require.Equal(t, "still-here\n", out.String())
+func TestRedisSessionInterruptDuringSetup(t *testing.T) {
+	ios, _, _, _ := iostreams.Test()
+	ios.SetStdinTTY(true)
+	parent, interrupt := context.WithCancelCause(iostreams.NewContext(t.Context(), ios))
+	defer interrupt(nil)
+	ctx, stop := redisSessionContext(parent)
+	defer stop()
+	interrupt(errors.New("interrupt signal received"))
+	select {
+	case <-ctx.Done():
+		require.ErrorIs(t, ctx.Err(), context.Canceled)
+	case <-time.After(time.Second):
+		t.Fatal("interrupt did not stop setup")
+	}
 }

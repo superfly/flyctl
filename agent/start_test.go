@@ -81,3 +81,19 @@ func TestStartFailureWithOverlongSocketPathIsExpected(t *testing.T) {
 		t.Fatal("an ordinary start failure must still be reported")
 	}
 }
+
+func TestAgentCommandProcessGroup(t *testing.T) {
+	ctx := t.Context()
+	t.Setenv(IsolatedEnvKey, "0")
+	if agentCommand(ctx, "flyctl", "agent.log").SysProcAttr == nil {
+		t.Fatal("shared agent needs its own process group")
+	}
+
+	t.Setenv(IsolatedEnvKey, "1")
+	if agentCommand(ctx, "flyctl", "agent.log").SysProcAttr != nil {
+		t.Fatal("private agent should normally share the parent's process group")
+	}
+	if agentCommand(WithSeparateProcessGroup(ctx), "flyctl", "agent.log").SysProcAttr == nil {
+		t.Fatal("terminal interrupts would stop the private agent")
+	}
+}
