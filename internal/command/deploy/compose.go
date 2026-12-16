@@ -120,9 +120,6 @@ func selectComposeSource(ctx context.Context, cfg *appconfig.Config) (composeSou
 // the service images. Comparing with today's tags would mistake a service
 // update for a separate tools image.
 func keepComposeConsoleImage(ctx context.Context, appName string, doc *containerconfig.ComposeFile) (bool, error) {
-	if flag.GetBuildOnly(ctx) {
-		return false, nil
-	}
 	release, err := uiexutil.LatestRelease(ctx, uiexutil.ClientFromContext(ctx), appName)
 	if ctx.Err() != nil {
 		return false, ctx.Err()

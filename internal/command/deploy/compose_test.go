@@ -183,6 +183,22 @@ func TestComposeAdHocConsoleImage(t *testing.T) {
 			} else {
 				require.Equal(t, tc.next, source.image)
 			}
+
+			// A separate build must produce the same image as a regular deploy.
+			require.NoError(t, flag.FromContext(ctx).Set("build-only", "true"))
+			require.NoError(t, flag.FromContext(ctx).Set("image-label", "tools-v2"))
+			for _, push := range []string{"false", "true"} {
+				require.NoError(t, flag.FromContext(ctx).Set("push", push))
+				split, err := selectComposeSource(ctx, cfg)
+				require.NoError(t, err)
+				require.Equal(t, source, split)
+				if tc.keep {
+					opts, err := validateImageInputs(ctx, cfg, split)
+					require.NoError(t, err)
+					require.Equal(t, push == "true", opts.Publish)
+					require.Equal(t, "tools-v2", opts.ImageLabel)
+				}
+			}
 		})
 	}
 }
@@ -199,14 +215,13 @@ func TestComposeConsoleLookup(t *testing.T) {
 	source, err := selectComposeSource(ctx, cfg)
 	require.NoError(t, err)
 	require.Equal(t, "web:2", source.image)
-	require.NoError(t, os.WriteFile("Dockerfile", []byte("FROM tools"), 0o600))
 	require.NoError(t, flag.FromContext(ctx).Set("build-only", "true"))
-	source, err = selectComposeSource(ctx, cfg)
-	require.NoError(t, err)
-	require.Equal(t, "web:2", source.image)
-	require.NoError(t, flag.FromContext(ctx).Set("build-only", "false"))
+	require.NoError(t, flag.FromContext(ctx).Set("push", "true"))
+	_, err = prepareDeploymentImage(ctx, &flaps.App{}, cfg)
+	require.ErrorContains(t, err, "--push")
 	require.Zero(t, lookups)
 
+	require.NoError(t, os.WriteFile("Dockerfile", []byte("FROM tools"), 0o600))
 	_, err = selectComposeSource(ctx, cfg)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 	require.Equal(t, 1, lookups)
