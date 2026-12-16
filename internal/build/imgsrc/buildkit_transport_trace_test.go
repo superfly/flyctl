@@ -2,6 +2,8 @@ package imgsrc
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
 	"testing"
 	"time"
@@ -62,6 +64,8 @@ func TestBuildkitTransportAttemptTrace(t *testing.T) {
 // Ensure transport words inside an application failure cannot identify the RPC stage.
 func TestBuildkitTransportHint(t *testing.T) {
 	for _, tc := range []struct{ msg, stage, reason string }{
+		{fmt.Sprintf("connection error: desc = %q", `transport: authentication handshake failed: tls: failed to verify certificate: x509: certificate signed by unknown authority (possibly because of "signature mismatch" while trying to verify candidate authority certificate "private")`), "tls_handshake", "unknown_authority"},
+		{"grpc: the client connection is closing", "client_close", "closed"},
 		{"error reading from server: EOF", "server_read", "eof"},
 		{"error reading from server: unexpected EOF", "server_read", "eof"},
 		{"closing transport due to: connection error: desc = \"error reading from server: EOF\", received prior goaway: private", "server_read", "eof"},
@@ -76,4 +80,30 @@ func TestBuildkitTransportHint(t *testing.T) {
 		require.Equal(t, tc.stage, stage)
 		require.Equal(t, tc.reason, reason)
 	}
+}
+
+// Ensure an actual gRPC dial failure on ListWorkers is recorded before a Solve exists.
+func TestBuildkitWorkerDialTrace(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	defer provider.Shutdown(context.Background())
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	ctx, parent := provider.Tracer("test").Start(ctx, "build")
+	defer parent.End()
+	c, err := client.New(buildkitTracingContext(ctx), "tcp://builder.test:1234", client.WithContextDialer(func(context.Context, string) (net.Conn, error) {
+		return nil, errors.New("dial tcp private:443: connect: connection refused")
+	}))
+	require.NoError(t, err)
+	defer c.Close()
+	_, err = c.ControlClient().ListWorkers(ctx, &control.ListWorkersRequest{})
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	spans := recorder.Ended()
+	require.Len(t, spans, 1)
+	attrs := map[string]string{}
+	for _, a := range spans[0].Attributes() {
+		attrs[string(a.Key)] = a.Value.Emit()
+	}
+	require.Equal(t, "dial", attrs["buildkit.rpc.transport_stage"])
+	require.Equal(t, "refused", attrs["buildkit.rpc.transport_reason"])
 }

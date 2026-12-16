@@ -60,7 +60,7 @@ func buildkitTransportHint(message string) (stage, reason string) {
 		reason = "refused"
 	case strings.HasSuffix(message, "connected host has failed to respond."), strings.HasSuffix(message, "timeout"), strings.HasSuffix(message, "timed out"), strings.HasSuffix(message, "context deadline exceeded"):
 		reason = "timeout"
-	case strings.HasSuffix(message, "x509: certificate signed by unknown authority"):
+	case stage == "tls_handshake" && strings.Contains(message, "x509: certificate signed by unknown authority"):
 		reason = "unknown_authority"
 	default:
 		reason = "other"
