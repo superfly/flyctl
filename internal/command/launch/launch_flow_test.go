@@ -476,6 +476,7 @@ func TestDjangoDockerignore(t *testing.T) {
 		require.Equal(t, "Django", res.cache.sourceInfo.Family)
 		_, err = launchPlan(t, res)
 		assert.NoFileExists(t, ".dockerignore")
+
 		return err
 	}
 
@@ -515,15 +516,20 @@ func TestDjangoDockerignore(t *testing.T) {
 	t.Run("directory", func(t *testing.T) {
 		ignore := project(t)
 		require.NoError(t, os.Mkdir(ignore, 0o700))
+		require.ErrorContains(t, launch(t, ignore), ".dockerignore")
 		require.ErrorContains(t, launch(t, ignore, "--yes"), ".dockerignore")
 		assert.DirExists(t, ignore)
 	})
 	for _, tc := range []struct {
 		name     string
 		existing bool
+		args     []string
+		wantErr  bool
 	}{
-		{"dangling symlink", false},
-		{"symlink to existing file", true},
+		{"dangling symlink", false, nil, true},
+		{"dangling symlink with --yes", false, []string{"--yes"}, true},
+		{"keep symlink to existing file", true, nil, false},
+		{"symlink to existing file with --yes", true, []string{"--yes"}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ignore := project(t)
@@ -537,7 +543,12 @@ func TestDjangoDockerignore(t *testing.T) {
 				}
 				t.Fatal(err)
 			}
-			assert.ErrorContains(t, launch(t, ignore, "--yes"), ".dockerignore")
+			err := launch(t, ignore, tc.args...)
+			if tc.wantErr {
+				assert.ErrorContains(t, err, ".dockerignore")
+			} else {
+				require.NoError(t, err)
+			}
 			link, err := os.Readlink(ignore)
 			require.NoError(t, err)
 			assert.Equal(t, target, link)

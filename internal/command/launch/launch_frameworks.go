@@ -208,6 +208,7 @@ func shouldOverwriteScannerFile(ctx context.Context, path string) bool {
 	if prompt.IsNonInteractive(err) {
 		fmt.Fprintf(io.Out, "Not overwriting %s when not running interactively; pass --yes to overwrite it\n", path)
 	}
+
 	return confirm && err == nil
 }
 
@@ -222,14 +223,21 @@ func writeDjangoDockerignore(ctx context.Context, path string, contents []byte) 
 		return err
 	}
 
-	info, err := os.Lstat(path)
+	overwrite := shouldOverwriteScannerFile(ctx, path)
+	var info fs.FileInfo
+	if overwrite {
+		info, err = os.Lstat(path)
+	} else {
+		// An existing symlink to a regular file is fine to keep.
+		info, err = os.Stat(path)
+	}
 	if err != nil {
 		return err
 	}
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("cannot generate %s: expected a regular file", path)
 	}
-	if !shouldOverwriteScannerFile(ctx, path) {
+	if !overwrite {
 		return nil
 	}
 	// Replace the directory entry without following links after confirmation.
