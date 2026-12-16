@@ -300,11 +300,7 @@ func runAttachCluster(ctx context.Context, leaderIP string, params AttachParams,
 
 	fmt.Fprintln(io.Out, "Checking for existing attachments")
 
-	minVersion, err := appsecrets.GetMinvers(appName)
-	if err != nil {
-		return err
-	}
-	secrets, err := flapsutil.ListAppSecretsForCreate(ctx, flapsClient, appName, minVersion)
+	secrets, err := appsecrets.List(ctx, flapsClient, appName)
 	if err != nil {
 		return err
 	}
@@ -457,6 +453,10 @@ func runAttachCluster(ctx context.Context, leaderIP string, params AttachParams,
 // Only register after a confirmed create. The response body can echo the URL.
 func createAttachSecret(ctx context.Context, client flapsutil.FlapsClient, app, name, value string) (uint64, error) {
 	secret, status, err := flapsutil.CreateAppSecretWithStatus(ctx, client, app, name, value)
+	if flapsutil.IsMissingRoute(err) {
+		return 0, fmt.Errorf("create-only secrets are unavailable (HTTP %d). Wait for API support before retrying", status)
+	}
+
 	switch status {
 	case http.StatusCreated:
 		if err != nil {
