@@ -302,6 +302,39 @@ func TestBuildManifestOptOutFlags(t *testing.T) {
 	}
 }
 
+// A blank app has no scanner result, but --db still requests Postgres.
+func TestBuildManifestBlankAppPostgres(t *testing.T) {
+	t.Run("managed", func(t *testing.T) {
+		res, err := newManifestEnv().buildManifestFrom(t, "my-app", nil, "--no-deploy", "--db=mpg")
+		require.NoError(t, err)
+		require.Nil(t, res.cache.sourceInfo)
+
+		pg := res.manifest.Plan.Postgres
+		require.NotNil(t, pg.ManagedPostgres)
+		assert.Equal(t, "ord", pg.ManagedPostgres.Region)
+		assert.Nil(t, pg.FlyPostgres)
+		assert.Equal(t, "forced by --db flag", res.manifest.PlanSource.postgresSource)
+	})
+
+	t.Run("unmanaged", func(t *testing.T) {
+		res, err := newManifestEnv().buildManifestFrom(t, "my-app", nil, "--no-deploy", "--db=upg")
+		require.NoError(t, err)
+
+		pg := res.manifest.Plan.Postgres
+		require.NotNil(t, pg.FlyPostgres)
+		assert.Equal(t, "my-app-db", pg.FlyPostgres.AppName)
+		assert.Nil(t, pg.ManagedPostgres)
+	})
+
+	for _, args := range [][]string{{"--no-deploy"}, {"--no-deploy", "--db=false"}} {
+		res, err := newManifestEnv().buildManifestFrom(t, "my-app", nil, args...)
+		require.NoError(t, err)
+
+		assert.Nil(t, res.manifest.Plan.Postgres.Provider(), "args: %v", args)
+		assert.Equal(t, "not requested", res.manifest.PlanSource.postgresSource)
+	}
+}
+
 func TestBuildManifestDbFlag(t *testing.T) {
 	t.Run("forces postgres for an app that doesn't ask for it", func(t *testing.T) {
 		res, err := newManifestEnv().buildManifestFrom(t, "my-app", goApp, "--db=upg")

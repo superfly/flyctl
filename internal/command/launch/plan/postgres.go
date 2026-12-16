@@ -157,7 +157,7 @@ func handleForcedManagedPostgres(ctx context.Context, plan *LaunchPlan) (Postgre
 	io := iostreams.FromContext(ctx)
 
 	if _, err := mpg.ResolveOrganizationSlug(ctx, plan.OrgSlug); err != nil {
-		return createFlyPostgresPlan(plan), nil
+		return PostgresPlan{}, err
 	}
 
 	validRegion, err := mpgutil.IsValidRegion(ctx, plan.RegionCode)
