@@ -87,6 +87,23 @@ func determineImage(ctx context.Context, app *flaps.App, appConfig *appconfig.Co
 		return nil, false, fmt.Errorf("invalid value for the 'builder-pool' flag. must be 'auto', 'true', or 'false'")
 	}
 
+	source, err := selectComposeSource(ctx, appConfig)
+	if err != nil {
+		return nil, false, err
+	}
+	if source.image != "" {
+		// Compose images are registry references. ResolveReference could
+		// substitute and push a same-named local Docker image.
+		if flag.GetBool(ctx, "push") {
+			return nil, false, errors.New("no Compose service to build and push. Specify a build or omit --push")
+		}
+		if flag.GetBuildOnly(ctx) {
+			fmt.Fprintln(iostreams.FromContext(ctx).ErrOut, "All Compose services use prebuilt images. Nothing to build.")
+		}
+
+		return &imgsrc.DeploymentImage{ID: source.image, Tag: source.image}, false, nil
+	}
+
 	tb := render.NewTextBlock(ctx, "Building image")
 	daemonType := imgsrc.NewDockerDaemonType(
 		!flag.GetRemoteOnly(ctx),
@@ -189,6 +206,10 @@ func determineImage(ctx context.Context, app *flaps.App, appConfig *appconfig.Co
 		return nil, false, err
 	}
 
+	if source.contextDir != "" {
+		opts.WorkingDir = source.contextDir
+		opts.DockerfilePath = source.dockerfile
+	}
 	span.SetAttributes(opts.ToSpanAttributes()...)
 
 	// finally, build the image

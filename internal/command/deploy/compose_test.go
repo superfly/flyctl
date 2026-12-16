@@ -1,0 +1,159 @@
+package deploy
+
+import (
+	"context"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/stretchr/testify/require"
+	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/flyctl/internal/appconfig"
+	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/launchdarkly"
+	"github.com/superfly/flyctl/internal/mock"
+	"github.com/superfly/flyctl/internal/state"
+	"github.com/superfly/flyctl/internal/uiex"
+	"github.com/superfly/flyctl/internal/uiexutil"
+	"github.com/superfly/flyctl/iostreams"
+)
+
+func composeProject(t *testing.T, services string) (context.Context, *appconfig.Config) {
+	t.Helper()
+	dir := t.TempDir()
+	t.Chdir(dir)
+	require.NoError(t, os.Mkdir("nested", 0o700))
+	require.NoError(t, os.WriteFile("fly.toml", []byte("app='sample'\n[build.compose]\nfile='nested/compose.yml'\n"), 0o600))
+	require.NoError(t, os.WriteFile("nested/compose.yml", []byte("services:\n"+services+"\n"), 0o600))
+	cfg, err := appconfig.LoadConfig("fly.toml")
+	require.NoError(t, err)
+	cmd := New()
+	require.NoError(t, cmd.ParseFlags(nil))
+	ctx := state.WithWorkingDirectory(flag.NewContext(t.Context(), cmd.Flags()), dir)
+	ctx = launchdarkly.NewContextWithClient(ctx, &launchdarkly.Client{})
+	ios, _, _, _ := iostreams.Test()
+	ctx = iostreams.NewContext(ctx, ios)
+	ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{GetOrganizationFunc: func(context.Context, string) (*uiex.Organization, error) {
+		t.Fatal("unexpected builder setup")
+		return nil, nil
+	}})
+
+	return ctx, cfg
+}
+
+func TestComposeImageOnly(t *testing.T) {
+	ctx, cfg := composeProject(t, "  cache: {image: 'redis:7'}\n  app: {image: 'example/web:1'}")
+	for _, stray := range []bool{false, true} {
+		if stray {
+			require.NoError(t, os.WriteFile("Dockerfile", []byte("FROM unrelated"), 0o600))
+		}
+		img, wg, err := determineImage(ctx, &flaps.App{Name: "sample"}, cfg, true, false, nil, nil, nil)
+		require.NoError(t, err)
+		require.False(t, wg)
+		require.Equal(t, "example/web:1", img.Tag)
+		md, err := stabMachineDeployment(cfg)
+		require.NoError(t, err)
+		md.img = img.Tag
+		input, err := md.launchInputForLaunch("app", nil)
+		require.NoError(t, err)
+		images := map[string]string{}
+		for _, c := range input.Config.Containers {
+			images[c.Name] = c.Image
+		}
+		require.Equal(t, map[string]string{"app": "example/web:1", "cache": "redis:7"}, images)
+	}
+}
+
+func TestComposeReleaseCommand(t *testing.T) {
+	ctx, cfg := composeProject(t, "  app: {image: 'example/web:1'}")
+	cfg.Deploy = &appconfig.Deploy{ReleaseCommand: "migrate"}
+	img, _, err := determineImage(ctx, &flaps.App{}, cfg, false, false, nil, nil, nil)
+	require.NoError(t, err)
+	md, err := stabMachineDeployment(cfg)
+	require.NoError(t, err)
+	md.img = img.Tag
+	release, err := md.launchInputForReleaseCommand(nil)
+	require.NoError(t, err)
+	require.Equal(t, "example/web:1", release.Config.Image)
+
+	require.NoError(t, os.WriteFile("Dockerfile", []byte("FROM migrations"), 0o600))
+	source, err := selectComposeSource(ctx, cfg)
+	require.NoError(t, err)
+	require.Zero(t, source, "keep building the existing release image")
+	require.NoError(t, flag.FromContext(ctx).Set("skip-release-command", "true"))
+	source, err = selectComposeSource(ctx, cfg)
+	require.NoError(t, err)
+	require.Equal(t, "example/web:1", source.image)
+}
+
+func TestComposeReleaseImage(t *testing.T) {
+	ctx, cfg := composeProject(t, "  web: {image: 'nginx:latest'}\n  cache: {image: 'redis:7'}")
+	source, err := selectComposeSource(ctx, cfg)
+	require.NoError(t, err)
+	require.Equal(t, "redis:7", source.image)
+	cfg.Deploy = &appconfig.Deploy{ReleaseCommand: "migrate"}
+	_, err = selectComposeSource(ctx, cfg)
+	require.ErrorContains(t, err, "--image")
+	cfg.Build.Image = "example/release"
+	source, err = selectComposeSource(ctx, cfg)
+	require.NoError(t, err)
+	require.Zero(t, source)
+}
+
+func TestComposeBuild(t *testing.T) {
+	for _, tc := range []struct{ build, want string }{
+		{"./api", "Dockerfile"},
+		{"api", "dockerfile"},
+		{"{context: api, dockerfile: custom}", "custom"},
+	} {
+		t.Run(tc.build, func(t *testing.T) {
+			ctx, cfg := composeProject(t, "  web: {build: "+tc.build+"}\n  cache: {image: 'redis:7'}")
+			require.NoError(t, os.Mkdir("nested/api", 0o700))
+			require.NoError(t, os.WriteFile("Dockerfile", []byte("FROM unrelated"), 0o600))
+			_, _, err := determineImage(ctx, &flaps.App{}, cfg, false, false, nil, nil, nil)
+			require.ErrorIs(t, err, os.ErrNotExist)
+			path := filepath.Join("nested", "api", tc.want)
+			require.NoError(t, os.WriteFile(path, []byte("FROM scratch"), 0o600))
+			source, err := selectComposeSource(ctx, cfg)
+			require.NoError(t, err)
+			want, err := filepath.Abs(path)
+			require.NoError(t, err)
+			require.Equal(t, filepath.Dir(want), source.contextDir)
+			info, err := os.Stat(source.dockerfile)
+			require.NoError(t, err)
+			expected, err := os.Stat(want)
+			require.NoError(t, err)
+			require.True(t, os.SameFile(expected, info))
+			md, err := stabMachineDeployment(cfg)
+			require.NoError(t, err)
+			input, err := md.launchInputForLaunch("app", nil)
+			require.NoError(t, err)
+			require.Len(t, input.Config.Containers, 2)
+			for _, c := range input.Config.Containers {
+				require.Equal(t, map[string]string{"web": md.img, "cache": "redis:7"}[c.Name], c.Image)
+			}
+		})
+	}
+}
+
+func TestComposeInvalidSource(t *testing.T) {
+	for _, services := range []string{"  app: {}", "  app: {image: 'bad tag'}", "  app: {build: .}\n  web: {build: .}", "  app: {build: 123}", "  app: {build: {context: ../../}}"} {
+		ctx, cfg := composeProject(t, services)
+		_, err := selectComposeSource(ctx, cfg)
+		require.Error(t, err, services)
+	}
+}
+
+func TestComposeBuildProjectBoundary(t *testing.T) {
+	outside := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(outside, "Dockerfile"), []byte("FROM outside"), 0o600))
+	ctx, cfg := composeProject(t, "  app: {build: api}")
+	if err := os.Symlink(outside, "nested/api"); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	_, err := selectComposeSource(ctx, cfg)
+	require.ErrorContains(t, err, "inside the project")
+	cfg.MarkStoredRelease()
+	_, err = selectComposeSource(ctx, cfg)
+	require.ErrorContains(t, err, "stored release")
+}

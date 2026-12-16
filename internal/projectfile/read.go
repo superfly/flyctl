@@ -232,3 +232,47 @@ func readRegular(path string, limit int64, info os.FileInfo, open func(string, i
 
 	return data, err
 }
+
+// BuildPath resolves a Compose context or Dockerfile for builders that
+// need an absolute path. Check every component under the project before
+// cleaning "..", including when the Compose path contains symlinks.
+func (d Directory) BuildPath(base, name string, directory bool) (string, error) {
+	if d.StoredRelease {
+		return "", errors.New("stored release cannot select local build paths")
+	}
+	if name == "" || filepath.VolumeName(name) != "" || strings.HasPrefix(name, "/") || strings.HasPrefix(name, "\\") {
+		return "", errors.New("expected a relative path inside the project")
+	}
+	dir := d.dir
+	if dir == "" {
+		dir = "."
+	}
+	if base != "" {
+		name = base + string(filepath.Separator) + name
+	}
+	path, err := d.projectPath(dir, name)
+	if err != nil {
+		return "", err
+	}
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return "", err
+	}
+	defer root.Close()
+	path, err = d.resolveLinks(root, path)
+	if err != nil {
+		return "", err
+	}
+	info, err := root.Stat(path)
+	if err != nil {
+		return "", err
+	}
+	if directory && !info.IsDir() {
+		return "", fmt.Errorf("%q is not a directory", path)
+	}
+	if !directory && !info.Mode().IsRegular() {
+		return "", fmt.Errorf("%q is not a regular file", path)
+	}
+
+	return filepath.Abs(filepath.Join(dir, path))
+}

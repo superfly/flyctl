@@ -72,8 +72,8 @@ type ComposeFile struct {
 	Secrets  map[string]any            `yaml:"secrets"`
 }
 
-// parseComposeFile reads and parses a Docker Compose YAML file
-func parseComposeFile(root projectfile.Directory, composePath string) (*ComposeFile, error) {
+// ReadComposeFile reads and parses a Docker Compose YAML file
+func ReadComposeFile(root projectfile.Directory, composePath string) (*ComposeFile, error) {
 	data, err := root.ReadConfig(composePath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read compose file: %w", err)
@@ -472,7 +472,7 @@ func ParseComposeFileWithPath(mConfig *fly.MachineConfig, composePath string) er
 }
 
 func parseProjectCompose(mConfig *fly.MachineConfig, root projectfile.Directory, composePath string) error {
-	compose, err := parseComposeFile(root, composePath)
+	compose, err := ReadComposeFile(root, composePath)
 	if err != nil {
 		return err
 	}
