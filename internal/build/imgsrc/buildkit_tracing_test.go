@@ -22,12 +22,14 @@ import (
 // build wrapper, and a status returned to an active context has no local cause.
 func TestBuildKitSolveCancellationTrace(t *testing.T) {
 	for _, tt := range []struct {
-		name, source, cause string
-		code                codes.Code
+		name, source, cause, caller, group string
+		code                               codes.Code
 	}{
-		{"canceled context", "client_context", "status stream failed", codes.Canceled},
-		{"canceled RPC", "rpc_status", "", codes.Canceled},
-		{"success", "", "", codes.OK},
+		{"canceled context", "client_context", "status stream failed", "active", "active", codes.Canceled},
+		{"canceled RPC", "rpc_status", "", "active", "active", codes.Canceled},
+		{"caller timeout", "client_context", "context deadline exceeded", "deadline", "deadline", codes.Canceled},
+		{"group failure", "client_context", "display failed", "active", "failure", codes.Canceled},
+		{"success", "", "", "", "", codes.OK},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			recorder := tracetest.NewSpanRecorder()
@@ -37,13 +39,22 @@ func TestBuildKitSolveCancellationTrace(t *testing.T) {
 			defer stop()
 			ctx, parent := provider.Tracer("test").Start(ctx, "build")
 			defer parent.End()
-			solveCtx, cancel := context.WithCancelCause(ctx)
+			caller, stopCaller := context.WithCancelCause(ctx)
+			defer stopCaller(nil)
+			group, stopGroup := context.WithCancelCause(caller)
+			defer stopGroup(nil)
+			solveCtx, cancel := context.WithCancelCause(withSolveContexts(group, caller))
 			defer cancel(nil)
 
 			server := grpc.NewServer()
 			listener := bufconn.Listen(1024 * 1024)
 			control.RegisterControlServer(server, buildkitSolveServer{solve: func() error {
-				if tt.source == "client_context" {
+				switch {
+				case tt.caller == "deadline":
+					stopCaller(context.DeadlineExceeded)
+				case tt.group == "failure":
+					stopGroup(errors.New(tt.cause))
+				case tt.source == "client_context":
 					cancel(errors.New(tt.cause))
 				}
 				return status.Error(tt.code, "context canceled")
@@ -72,6 +83,8 @@ func TestBuildKitSolveCancellationTrace(t *testing.T) {
 			for _, attr := range span.Attributes() {
 				attrs[string(attr.Key)] = attr.Value.Emit()
 			}
+			require.Equal(t, tt.caller, attrs["buildkit.solve.caller_context"])
+			require.Equal(t, tt.group, attrs["buildkit.solve.group_context"])
 			require.Equal(t, tt.source, attrs["buildkit.solve.cancellation_source"])
 			require.Equal(t, tt.cause, attrs["context.cause"])
 		})
