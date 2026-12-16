@@ -96,7 +96,7 @@ func (d *defaultValues) ToMachineConfig(groupName string) (*fly.MachineConfig, e
 	}
 	mc, err := cfg.ToMachineConfig(groupName, nil)
 	if err != nil {
-		return nil, err
+		return nil, withScaleFailure(err, scaleMachineConfigInvalid, scaleFailureCounts{})
 	}
 
 	// Respect Guest if set by fly.toml
