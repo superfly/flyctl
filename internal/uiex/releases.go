@@ -280,6 +280,13 @@ func (c *Client) UpdateRelease(ctx context.Context, releaseID, status string, me
 
 	body, err := io.ReadAll(res.Body)
 	if err != nil {
+		// A stalled body must not turn a known 4xx into a retryable timeout.
+		if res.StatusCode >= http.StatusBadRequest && res.StatusCode < http.StatusInternalServerError {
+			statusErr := &StatusError{Op: "update release", StatusCode: res.StatusCode, Body: "failed to read response body"}
+
+			return nil, fmt.Errorf("%w: %w", statusErr, err)
+		}
+
 		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
 
