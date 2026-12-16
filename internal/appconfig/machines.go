@@ -479,6 +479,11 @@ func (c *Config) toMachineGuest(existing *fly.MachineGuest) (*fly.MachineGuest, 
 	return c.computeToGuest(c.Compute[0], existing)
 }
 
+// GuestForCompute resolves a VM preset and its overrides for a new Machine.
+func (c *Config) GuestForCompute(compute *Compute) (*fly.MachineGuest, error) {
+	return c.computeToGuest(compute, nil)
+}
+
 func (c *Config) computeToGuest(compute *Compute, existing *fly.MachineGuest) (*fly.MachineGuest, error) {
 	guest := *fly.MachinePresets[fly.DefaultVMSize]
 	opts := copier.Option{IgnoreEmpty: true, DeepCopy: true}
