@@ -18,6 +18,13 @@ import (
 // have the route yet, IsMissingRoute reports the error. A Version of 0 means
 // the secret was created but the answer didn't say which version it is.
 func CreateAppSecret(ctx context.Context, client FlapsClient, appName, name, value string) (*fly.SetAppSecretResp, error) {
+	resp, _, err := CreateAppSecretWithStatus(ctx, client, appName, name, value)
+	return resp, err
+}
+
+// CreateAppSecretWithStatus also returns the HTTP status for callers that
+// need a confirmed 201 Created before recording a dependent resource.
+func CreateAppSecretWithStatus(ctx context.Context, client FlapsClient, appName, name, value string) (*fly.SetAppSecretResp, int, error) {
 	path := fmt.Sprintf("/apps/%s/secrets/%s/create", url.PathEscape(appName), url.PathEscape(name))
 
 	// A retry after an answer that hides a finished create would see the
@@ -27,16 +34,16 @@ func CreateAppSecret(ctx context.Context, client FlapsClient, appName, name, val
 	ctx = fly.WithoutHTTPRetries(ctx)
 
 	var out fly.SetAppSecretResp
-	err := sendRequestWithBody(ctx, client, http.MethodPost, path, fly.SetAppSecretRequest{Value: value}, &out)
+	status, err := sendRequestWithBody(ctx, client, http.MethodPost, path, fly.SetAppSecretRequest{Value: value}, &out)
 	if errors.Is(err, errResponseNotDecoded) {
 		// The API created the secret; only its answer is unreadable.
-		return &fly.SetAppSecretResp{}, nil
+		return &fly.SetAppSecretResp{}, status, nil
 	}
 	if err != nil {
-		return nil, err
+		return nil, status, err
 	}
 
-	return &out, nil
+	return &out, status, nil
 }
 
 // IsSecretConflict reports whether err is the Machines API refusing to create

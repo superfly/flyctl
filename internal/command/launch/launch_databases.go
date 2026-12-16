@@ -130,7 +130,7 @@ func (state *launchState) createFlyPostgres(ctx context.Context) error {
 		if err != nil {
 			fmt.Fprintf(io.Out, "Failed attaching %s to the Postgres cluster %s: %s\n", state.Plan.AppName, pgPlan.AppName, err)
 
-			return attachFailed(err, postgresAttachRetry(pgPlan.AppName, state.Plan.AppName))
+			return attachFailed(err, postgresAttachRetry(pgPlan.AppName, state.Plan.AppName, false))
 		} else {
 			fmt.Fprintf(io.Out, "Postgres cluster %s is now attached to %s\n", pgPlan.AppName, state.Plan.AppName)
 		}
@@ -167,7 +167,7 @@ func (state *launchState) createFlyPostgres(ctx context.Context) error {
 
 			if err != nil {
 				fmt.Fprintf(io.Out, "Failed attaching %s to the Postgres cluster %s: %s\n", state.Plan.AppName, pgPlan.AppName, err)
-				err = attachFailed(err, postgresAttachRetry(pgPlan.AppName, state.Plan.AppName))
+				err = attachFailed(err, postgresAttachRetry(pgPlan.AppName, state.Plan.AppName, true))
 			} else {
 				fmt.Fprintf(io.Out, "Postgres cluster %s is now attached to %s\n", pgPlan.AppName, state.Plan.AppName)
 			}
@@ -627,17 +627,19 @@ func (state *launchState) tigrisExtensionParams(org *uiex.Organization) extensio
 	}
 }
 
-// errPostgresAttach marks a Postgres cluster that exists but isn't attached.
+// errPostgresAttach marks a cluster whose attachment was not confirmed.
 var errPostgresAttach = errors.New("attaching Postgres failed")
 
 func attachFailed(err error, retry string) error {
-	return fmt.Errorf("%w: %w (to retry, run `%s`)", errPostgresAttach, err, retry)
+	return fmt.Errorf("%w: %w (if DATABASE_URL is unset and there is no attachment, retry with `%s`)", errPostgresAttach, err, retry)
 }
 
 // postgresAttachRetry retries an attach that may have stopped halfway: the
 // app's database can exist (--yes) and so can its default user (a new one).
-func postgresAttachRetry(pgApp, app string) string {
-	return fmt.Sprintf("fly postgres attach --app %s %s --database-user %s --yes", app, pgApp, newPostgresUser(pgApp))
+// Preserve the original role privileges. The CLI defaults to a superuser,
+// while launch attaches to an existing cluster as a regular user.
+func postgresAttachRetry(pgApp, app string, superuser bool) string {
+	return fmt.Sprintf("fly postgres attach --app %s %s --database-user %s --superuser=%t --yes", app, pgApp, newPostgresUser(pgApp), superuser)
 }
 
 // newPostgresUser is unique enough not to collide with an existing user.

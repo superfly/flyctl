@@ -25,7 +25,8 @@ import (
 // is the escaped path after /v1, with any query string. A 2xx body is decoded
 // into out unless out is nil.
 func sendRequest(ctx context.Context, client FlapsClient, method, path string, out any) error {
-	return sendRequestWithBody(ctx, client, method, path, nil, out)
+	_, err := sendRequestWithBody(ctx, client, method, path, nil, out)
+	return err
 }
 
 // errResponseNotDecoded reports that a request got a 2xx answer, so it went
@@ -33,11 +34,12 @@ func sendRequest(ctx context.Context, client FlapsClient, method, path string, o
 var errResponseNotDecoded = errors.New("failed decoding response")
 
 // sendRequestWithBody is sendRequest with in as the request's JSON body, unless
-// in is nil.
-func sendRequestWithBody(ctx context.Context, client FlapsClient, method, path string, in, out any) error {
+// in is nil. It returns the HTTP status even if the body is unreadable,
+// or zero if no response arrived.
+func sendRequestWithBody(ctx context.Context, client FlapsClient, method, path string, in, out any) (int, error) {
 	req, err := client.NewRequest(ctx, method, path, in, nil)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	req.Header.Set("User-Agent", buildinfo.UserAgent())
 
@@ -45,22 +47,22 @@ func sendRequestWithBody(ctx context.Context, client FlapsClient, method, path s
 	transport := signals.WrapTransport(tracing.NewTransport(requestauth.Transport(nil)))
 	httpClient, err := fly.NewHTTPClient(logger.MaybeFromContext(ctx), otelhttp.NewTransport(transport))
 	if err != nil {
-		return fmt.Errorf("can't set up HTTP client: %w", err)
+		return 0, fmt.Errorf("can't set up HTTP client: %w", err)
 	}
 
 	res, err := httpClient.Do(req)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	defer res.Body.Close()
 
 	body, err := io.ReadAll(res.Body)
 	if err != nil {
-		return fmt.Errorf("failed to read response body: %w", err)
+		return res.StatusCode, fmt.Errorf("failed to read response body: %w", err)
 	}
 
 	if res.StatusCode < 200 || res.StatusCode > 299 {
-		return &flaps.FlapsError{
+		return res.StatusCode, &flaps.FlapsError{
 			OriginalError:      apiError(res.StatusCode, body),
 			ResponseStatusCode: res.StatusCode,
 			ResponseBody:       body,
@@ -69,13 +71,13 @@ func sendRequestWithBody(ctx context.Context, client FlapsClient, method, path s
 	}
 
 	if out == nil {
-		return nil
+		return res.StatusCode, nil
 	}
 	if err := json.Unmarshal(body, out); err != nil {
-		return fmt.Errorf("%w: %w", errResponseNotDecoded, err)
+		return res.StatusCode, fmt.Errorf("%w: %w", errResponseNotDecoded, err)
 	}
 
-	return nil
+	return res.StatusCode, nil
 }
 
 // apiError is the API's own error message when the body has one, and

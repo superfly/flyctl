@@ -1549,6 +1549,11 @@ input AttachPostgresClusterInput {
   databaseUser: String
 
   """
+  Check whether attachment is allowed without creating an attachment or provisioning resources.
+  """
+  dryRun: Boolean
+
+  """
   Flag used to indicate that flyctl will exec calls
   """
   manualEntry: Boolean
@@ -1575,6 +1580,11 @@ type AttachPostgresClusterPayload {
   """
   clientMutationId: String
   connectionString: String!
+
+  """
+  True if only the checks ran. The connection string and environment variable name are empty in this case.
+  """
+  dryRun: Boolean!
   environmentVariableName: String!
   postgresClusterApp: App!
 }
