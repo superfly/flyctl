@@ -18,7 +18,7 @@ import (
 // attributes local until it returns so only the final attempt reaches the span.
 type transportAttempt struct {
 	start     time.Time
-	dials     map[string]time.Time
+	dials     map[string]transportDial
 	connected bool
 	handshake time.Time
 	tlsOK     bool
@@ -40,6 +40,11 @@ func (a *transportAttempt) matchesHandshake(state tls.ConnectionState) bool {
 		&a.peerCerts[0] == &state.PeerCertificates[0]
 }
 
+type transportDial struct {
+	start time.Time
+	ip    netip.Addr
+}
+
 func transportTrace(req *http.Request, span trace.Span) (*httptrace.ClientTrace, func()) {
 	// A custom transport can override the environment's proxy selection.
 	if proxy, err := http.ProxyFromEnvironment(req); err == nil {
@@ -50,12 +55,27 @@ func transportTrace(req *http.Request, span trace.Span) (*httptrace.ClientTrace,
 	var count int
 	var ambiguousDial bool
 	attempt := transportAttempt{start: time.Now()}
+	if deadline, ok := req.Context().Deadline(); ok {
+		span.SetAttributes(attribute.Float64("http.client.deadline_remaining_ms", max(0, deadline.Sub(attempt.start).Seconds()*1000)))
+	}
 	finish := func() {
 		mu.Lock()
 		defer mu.Unlock()
 		attrs := []attribute.KeyValue{attribute.Int("http.client.get_conn_count", count)}
 		if !ambiguousDial {
-			attrs = append(attrs, attempt.connect...)
+			// net/http can return before detached dials finish. Report the
+			// latest outstanding target without claiming a connection result.
+			if !attempt.connected && len(attempt.dials) > 0 {
+				var pending transportDial
+				for _, dial := range attempt.dials {
+					if dial.start.After(pending.start) {
+						pending = dial
+					}
+				}
+				attrs = appendPeer(attrs, pending.ip)
+			} else {
+				attrs = append(attrs, attempt.connect...)
+			}
 			// Until GotConn, a successful handshake may only be with an
 			// HTTPS proxy. A failed handshake never reaches GotConn.
 			if attempt.conn != nil || !attempt.tlsOK {
@@ -94,28 +114,27 @@ func transportTrace(req *http.Request, span trace.Span) (*httptrace.ClientTrace,
 			attempt.dialStarted = true
 			// Pair racing dials locally without exporting addresses.
 			if attempt.dials == nil {
-				attempt.dials = make(map[string]time.Time)
+				attempt.dials = make(map[string]transportDial)
 			}
-			attempt.dials[network+" "+addr] = time.Now()
+			peer, _ := netip.ParseAddrPort(addr)
+			attempt.dials[network+" "+addr] = transportDial{start: time.Now(), ip: peer.Addr()}
 		},
 		ConnectDone: func(network, addr string, err error) {
 			mu.Lock()
 			defer mu.Unlock()
 			key := network + " " + addr
-			since, ok := attempt.dials[key]
+			dial, ok := attempt.dials[key]
 			delete(attempt.dials, key)
 			if !ok || attempt.conn != nil || attempt.connected {
 				return
 			}
 			attempt.connected = err == nil
 			attempt.connect = []attribute.KeyValue{
-				elapsedMS("http.client.connect_ms", since),
+				elapsedMS("http.client.connect_ms", dial.start),
 				attribute.Bool("http.client.connect_ok", err == nil),
 			}
-			// GotConn never runs if the TLS handshake fails.
-			if peer, parseErr := netip.ParseAddrPort(addr); err == nil && parseErr == nil {
-				attempt.connect = append(attempt.connect, ipFamily(peer.Addr()))
-			}
+			// Failed dials and TLS handshakes never reach GotConn.
+			attempt.connect = appendPeer(attempt.connect, dial.ip)
 		},
 		TLSHandshakeStart: func() {
 			mu.Lock()
@@ -179,7 +198,7 @@ func transportTrace(req *http.Request, span trace.Span) (*httptrace.ClientTrace,
 				attribute.Float64("http.client.connection_idle_ms", info.IdleTime.Seconds()*1000),
 			}
 			if addr, ok := info.Conn.RemoteAddr().(*net.TCPAddr); ok {
-				attempt.conn = append(attempt.conn, ipFamily(addr.AddrPort().Addr()))
+				attempt.conn = appendPeer(attempt.conn, addr.AddrPort().Addr())
 			}
 			if isTLS {
 				attempt.conn = append(attempt.conn, alpn(state))
@@ -213,13 +232,18 @@ func elapsedMS(key string, since time.Time) attribute.KeyValue {
 	return attribute.Float64(key, time.Since(since).Seconds()*1000)
 }
 
-func ipFamily(ip netip.Addr) attribute.KeyValue {
+func appendPeer(attrs []attribute.KeyValue, ip netip.Addr) []attribute.KeyValue {
+	if !ip.IsValid() {
+		return attrs
+	}
+	ip = ip.Unmap()
 	family := "ipv6"
-	if ip.Unmap().Is4() {
+	if ip.Is4() {
 		family = "ipv4"
 	}
 
-	return attribute.String("http.client.ip_family", family)
+	return append(attrs, attribute.String("http.client.ip_family", family),
+		attribute.String("http.client.address_class", addressClass(ip)))
 }
 
 func alpn(state tls.ConnectionState) attribute.KeyValue {
@@ -233,4 +257,25 @@ func alpn(state tls.ConnectionState) attribute.KeyValue {
 	}
 
 	return attribute.String("http.client.alpn", protocol)
+}
+
+var benchmarkNetwork = netip.MustParsePrefix("198.18.0.0/15")
+
+// Classify the socket peer, which may be an intermediary. Benchmark addresses
+// can be synthesized by a local resolver but do not prove proxy use.
+func addressClass(ip netip.Addr) string {
+	switch {
+	case benchmarkNetwork.Contains(ip):
+		return "benchmark"
+	case ip.IsLoopback():
+		return "loopback"
+	case ip.IsPrivate():
+		return "private"
+	case ip.IsLinkLocalUnicast():
+		return "link_local"
+	case ip.IsGlobalUnicast():
+		return "global_unicast"
+	default:
+		return "other"
+	}
 }
