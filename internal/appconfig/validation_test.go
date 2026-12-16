@@ -9,6 +9,7 @@ import (
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/cmdutil/preparers"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/logger"
@@ -182,4 +183,64 @@ func TestCacheDiskValidation(t *testing.T) {
 	cfg.CacheDisks[0].Size = "100000mib"
 	_, err = cfg.ToMachineConfig("app", nil)
 	require.NoError(t, err)
+}
+
+func TestValidateComputeMemoryWarnsWhenMemoryAndMemoryMBDiffer(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		compute *Compute
+		warn    bool
+	}{
+		{
+			"both set and different",
+			&Compute{Memory: "1gb", MachineGuest: &fly.MachineGuest{MemoryMB: 512}},
+			true,
+		},
+		{
+			"both set and equal",
+			&Compute{Memory: "512mb", MachineGuest: &fly.MachineGuest{MemoryMB: 512}},
+			false,
+		},
+		{
+			"memory only",
+			&Compute{Memory: "1gb"},
+			false,
+		},
+		{
+			"memory_mb only",
+			&Compute{MachineGuest: &fly.MachineGuest{MemoryMB: 512}},
+			false,
+		},
+		{
+			"unparsable memory is left to machine conversion",
+			&Compute{Memory: "not-a-size", MachineGuest: &fly.MachineGuest{MemoryMB: 512}},
+			false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &Config{Compute: []*Compute{tc.compute}}
+
+			info, err := cfg.validateComputeMemory()
+
+			require.NoError(t, err)
+			if tc.warn {
+				require.Contains(t, info, "memory_mb takes precedence")
+				require.Contains(t, info, "memory_mb = 512")
+			} else {
+				require.Empty(t, info)
+			}
+		})
+	}
+}
+
+func TestValidateComputeMemoryWarningDoesNotFailValidation(t *testing.T) {
+	cfg := &Config{Compute: []*Compute{
+		{Memory: "1gb", MachineGuest: &fly.MachineGuest{MemoryMB: 512}},
+	}}
+
+	err, info := cfg.Validate(context.Background())
+
+	require.NoError(t, err)
+	require.Contains(t, info, "memory_mb takes precedence")
+	require.Contains(t, info, "Configuration is valid")
 }
