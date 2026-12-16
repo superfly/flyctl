@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"net/http/httptrace"
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
@@ -26,7 +27,13 @@ type InstrumentedTransport struct {
 
 func (t *InstrumentedTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	gp := otel.GetTextMapPropagator()
-	req = req.Clone(req.Context())
+	ctx := req.Context()
+	if span := trace.SpanFromContext(ctx); span.IsRecording() {
+		hooks, finish := transportTrace(req, span)
+		defer finish()
+		ctx = httptrace.WithClientTrace(ctx, hooks)
+	}
+	req = req.Clone(ctx)
 
 	gp.Inject(req.Context(), propagation.HeaderCarrier(req.Header))
 
