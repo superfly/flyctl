@@ -245,7 +245,7 @@ func TestOverviewFreePlanCap(t *testing.T) {
 	r := h.run(t, runOverview, "", "--org", "acme")
 	require.NoError(t, r.err)
 	assert.Contains(t, r.stdout, "Payment method:    No card on file\n")
-	assert.Contains(t, r.stdout, "Upgrade to Developer at https://fly.io/dashboard/acme/billing, or wait until the 1st.\n")
+	assert.Contains(t, r.stdout, "Upgrade your organization at https://fly.io/dashboard/acme/billing, or wait until the 1st.\n")
 	assert.NotContains(t, r.stdout, "Buy credit", "credit doesn't lift a Free plan cap")
 }
 
