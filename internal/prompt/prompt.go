@@ -527,6 +527,20 @@ func MultiRegion(ctx context.Context, msg string, splitPaid bool, currentRegions
 
 		return &regions, nil
 	default:
+		// The selection replaces the whole list. Ask before dropping a
+		// current region that won't appear in the prompt.
+		hidden := lo.Filter(currentRegions, func(code string, _ int) bool {
+			return !lo.ContainsBy(regions, func(r fly.Region) bool { return r.Code == code })
+		})
+		if len(hidden) > 0 && isInteractive(ctx) {
+			remove, err := Confirmf(ctx, "Remove the current regions that are no longer selectable (%s)?", strings.Join(hidden, ", "))
+			if err != nil {
+				return nil, err
+			}
+			if !remove {
+				return nil, errors.New("region selection canceled")
+			}
+		}
 
 		switch regions, err := MultiSelectRegion(ctx, msg, paidOnly, regions, currentRegions); {
 		case err == nil:
