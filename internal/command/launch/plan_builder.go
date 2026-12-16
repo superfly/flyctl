@@ -342,9 +342,14 @@ func planPostgres(ctx context.Context, lp *plan.LaunchPlan, planSource *launchPl
 		return nil
 	}
 
-	mpgEnabled, err := managedPostgresEnabled()
-	if err != nil {
-		return err
+	// The feature flag only chooses the default provider.
+	var mpgEnabled bool
+	var err error
+	if dbFlag == "" || dbFlag == "true" {
+		mpgEnabled, err = managedPostgresEnabled()
+		if err != nil {
+			return err
+		}
 	}
 
 	lp.Postgres, err = plan.DefaultPostgres(ctx, lp, mpgEnabled)

@@ -45,7 +45,8 @@ type manifestEnv struct {
 	// config is a fly.toml already loaded from the source directory.
 	config *appconfig.Config
 	// mpgEnabled is what the Managed Postgres feature flag says.
-	mpgEnabled bool
+	mpgEnabled   bool
+	mpgFlagReads int
 
 	// placements records each placements request.
 	placements []flaps.GetPlacementsRequest
@@ -105,7 +106,11 @@ func (e *manifestEnv) launchContext(t *testing.T, dir string, args ...string) (c
 	unsetCIEnv(t)
 
 	prev := managedPostgresEnabled
-	managedPostgresEnabled = func() (bool, error) { return e.mpgEnabled, nil }
+	managedPostgresEnabled = func() (bool, error) {
+		e.mpgFlagReads++
+
+		return e.mpgEnabled, nil
+	}
 	t.Cleanup(func() { managedPostgresEnabled = prev })
 
 	ios, _, out, errOut := iostreams.Test()
@@ -305,8 +310,10 @@ func TestBuildManifestOptOutFlags(t *testing.T) {
 // A blank app has no scanner result, but --db still requests Postgres.
 func TestBuildManifestBlankAppPostgres(t *testing.T) {
 	t.Run("managed", func(t *testing.T) {
-		res, err := newManifestEnv().buildManifestFrom(t, "my-app", nil, "--no-deploy", "--db=mpg")
+		env := newManifestEnv()
+		res, err := env.buildManifestFrom(t, "my-app", nil, "--no-deploy", "--db=mpg")
 		require.NoError(t, err)
+		assert.Zero(t, env.mpgFlagReads)
 		require.Nil(t, res.cache.sourceInfo)
 
 		pg := res.manifest.Plan.Postgres
@@ -317,13 +324,25 @@ func TestBuildManifestBlankAppPostgres(t *testing.T) {
 	})
 
 	t.Run("unmanaged", func(t *testing.T) {
-		res, err := newManifestEnv().buildManifestFrom(t, "my-app", nil, "--no-deploy", "--db=upg")
+		env := newManifestEnv()
+		res, err := env.buildManifestFrom(t, "my-app", nil, "--no-deploy", "--db=upg")
 		require.NoError(t, err)
+		assert.Zero(t, env.mpgFlagReads)
 
 		pg := res.manifest.Plan.Postgres
 		require.NotNil(t, pg.FlyPostgres)
 		assert.Equal(t, "my-app-db", pg.FlyPostgres.AppName)
 		assert.Nil(t, pg.ManagedPostgres)
+	})
+
+	t.Run("default", func(t *testing.T) {
+		env := newManifestEnv()
+		env.mpgEnabled = true
+		res, err := env.buildManifestFrom(t, "my-app", nil, "--no-deploy", "--db")
+		require.NoError(t, err)
+		assert.Equal(t, 1, env.mpgFlagReads)
+		assert.NotNil(t, res.manifest.Plan.Postgres.FlyPostgres)
+		assert.Contains(t, res.errOut, "non-interactive launch defaults to Unmanaged Postgres")
 	})
 
 	for _, args := range [][]string{{"--no-deploy"}, {"--no-deploy", "--db=false"}} {
