@@ -67,7 +67,8 @@ func TestWorkflowErrorTelemetry(t *testing.T) {
 				if value := attrValue(span.Attributes(), "workflow.error.code"); value != tt.code {
 					t.Fatalf("%s code=%q, want %q", span.Name(), value, tt.code)
 				}
-				if len(span.Events()) != 0 || len(span.Attributes()) != boolInt(tt.err != nil) {
+				wantAttrs := boolInt(tt.err != nil) + boolInt(tt.code == "canceled" || tt.code == "deadline_exceeded")
+				if len(span.Events()) != 0 || len(span.Attributes()) != wantAttrs {
 					t.Fatalf("unexpected diagnostic payload: attrs=%v events=%v", span.Attributes(), span.Events())
 				}
 				if tt.err != nil && (span.Status().Code != codes.Error || span.Status().Description != "workflow operation failed") {
@@ -130,7 +131,7 @@ func TestSSHWorkflowCancellationCause(t *testing.T) {
 			}
 			for _, span := range spans {
 				if got := attrValue(span.Attributes(), "context.cause"); got != tt.want ||
-					len(span.Events()) != 0 || len(span.Attributes()) != 1+2*boolInt(tt.want != "") {
+					len(span.Events()) != 0 || len(span.Attributes()) != 1+2*boolInt(tt.want != "")+boolInt(tt.err == context.Canceled || tt.err == context.DeadlineExceeded) {
 					t.Fatalf("%s attributes=%v events=%v", span.Name(), span.Attributes(), span.Events())
 				}
 			}

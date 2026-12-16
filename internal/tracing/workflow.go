@@ -113,6 +113,16 @@ func finishWorkflowSpan(ctx context.Context, span trace.Span, err error) {
 // Workflow spans can export a fixed cancellation vocabulary. A context's
 // arbitrary cause can contain the same private data as a returned error.
 func recordWorkflowCancellation(ctx context.Context, span trace.Span) {
+	// Observe the current context without attributing who canceled the operation.
+	state := "active"
+	switch ctx.Err() {
+	case context.Canceled:
+		state = "canceled"
+	case context.DeadlineExceeded:
+		state = "deadline_exceeded"
+	}
+	span.SetAttributes(attribute.String("workflow.cancellation.context_state", state))
+
 	cause := context.Cause(ctx)
 	switch {
 	case errors.Is(cause, context.DeadlineExceeded):
