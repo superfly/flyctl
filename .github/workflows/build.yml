@@ -62,10 +62,10 @@ jobs:
     # Only run preflight on master pushes, scheduled runs, or pull requests
     if: ${{ (github.event_name == 'schedule' || github.ref == 'refs/heads/master' || github.event_name == 'pull_request') && github.actor != 'dependabot[bot]' }}
     needs: preflight_build
-    # Serialize the whole live suite across master pushes and schedules.
-    # Keep the old master group during the transition and queue every waiter.
+    # Live suites share one org with a 100 app deletions/minute limit.
+    # Queue them together, but let forks run the offline harness immediately.
     concurrency:
-      group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.run_id || github.ref }}
+      group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && github.run_id || 'refs/heads/master' }}
       queue: max
     uses: ./.github/workflows/preflight.yml
     secrets: inherit
