@@ -157,3 +157,42 @@ func TestComposeBuildProjectBoundary(t *testing.T) {
 	_, err = selectComposeSource(ctx, cfg)
 	require.ErrorContains(t, err, "stored release")
 }
+
+func TestComposeBuildOptions(t *testing.T) {
+	for _, args := range []string{
+		"{MODE: prod, COUNT: 3, FLAG: true, EMPTY: '', DATA: 'a=b', UNSET: null}",
+		"['MODE=prod', 'COUNT=3', 'FLAG=true', 'EMPTY=', 'DATA=a=b', UNSET]",
+	} {
+		ctx, cfg := composeProject(t, "  app: {build: {target: runtime, args: "+args+"}}")
+		t.Setenv("UNSET", "local-only")
+		require.NoError(t, os.WriteFile("nested/Dockerfile", []byte("FROM scratch AS runtime"), 0o600))
+		source, err := selectComposeSource(ctx, cfg)
+		require.NoError(t, err)
+		opts, err := validateImageInputs(ctx, cfg, source)
+		require.NoError(t, err)
+		require.Equal(t, "runtime", opts.Target)
+		require.Equal(t, map[string]string{"MODE": "prod", "COUNT": "3", "FLAG": "true", "EMPTY": "", "DATA": "a=b"}, opts.BuildArgs)
+
+		cfg.Build.Args = map[string]string{"MODE": "config", "COUNT": "4"}
+		require.NoError(t, flag.FromContext(ctx).Set("build-arg", "COUNT=5"))
+		require.NoError(t, flag.FromContext(ctx).Set("build-target", "debug"))
+		opts, err = validateImageInputs(ctx, cfg, source)
+		require.NoError(t, err)
+		require.Equal(t, "debug", opts.Target)
+		require.Equal(t, map[string]string{"MODE": "config", "COUNT": "5", "FLAG": "true", "EMPTY": "", "DATA": "a=b"}, opts.BuildArgs)
+		require.Equal(t, map[string]string{"MODE": "config", "COUNT": "4"}, cfg.Build.Args)
+		cfg.Build.DockerBuildTarget = "configured"
+		opts, err = validateImageInputs(ctx, cfg, source)
+		require.NoError(t, err)
+		require.Equal(t, "configured", opts.Target)
+	}
+}
+
+func TestComposeInvalidBuildOptions(t *testing.T) {
+	for _, option := range []string{"args: 1", "args: {NAME: [x]}", "args: [{NAME: x}]", "args: ['=bad']", "target: [stage]", "unknown: value"} {
+		ctx, cfg := composeProject(t, "  web: {build: {"+option+"}}")
+		require.NoError(t, os.WriteFile("nested/Dockerfile", []byte("FROM scratch"), 0o600))
+		_, _, err := determineImage(ctx, &flaps.App{}, cfg, false, false, nil, nil, nil)
+		require.ErrorContains(t, err, "Compose", option)
+	}
+}

@@ -193,23 +193,14 @@ func determineImage(ctx context.Context, app *flaps.App, appConfig *appconfig.Co
 		return
 	}
 
-	build := appConfig.Build
-	if build == nil {
-		build = new(appconfig.Build)
-	}
-
 	span.AddEvent("building from source")
 
-	opts, err := validateImageInputs(ctx, appConfig, build)
+	opts, err := validateImageInputs(ctx, appConfig, source)
 	if err != nil {
 		tracing.RecordError(ctx, span, err, "failed to validate image inputs")
 		return nil, false, err
 	}
 
-	if source.contextDir != "" {
-		opts.WorkingDir = source.contextDir
-		opts.DockerfilePath = source.dockerfile
-	}
 	span.SetAttributes(opts.ToSpanAttributes()...)
 
 	// finally, build the image
@@ -323,10 +314,13 @@ func fetchImageRef(ctx context.Context, cfg *appconfig.Config) (ref string, err 
 }
 
 // validateImageInputs resolves source build options before starting a builder.
-func validateImageInputs(ctx context.Context, appConfig *appconfig.Config, build *appconfig.Build) (opts imgsrc.ImageOptions, err error) {
+func validateImageInputs(ctx context.Context, appConfig *appconfig.Config, source composeSource) (opts imgsrc.ImageOptions, err error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "validate_image_inputs")
 	defer span.End()
-	// We're building from source
+	build := appConfig.Build
+	if build == nil {
+		build = new(appconfig.Build)
+	}
 	opts = imgsrc.ImageOptions{
 		AppName:              appConfig.AppName,
 		WorkingDir:           state.WorkingDirectory(ctx),
@@ -378,16 +372,24 @@ func validateImageInputs(ctx context.Context, appConfig *appconfig.Config, build
 		opts.Label = labels
 	}
 
-	var buildArgs map[string]string
-	if buildArgs, err = mergeBuildArgs(ctx, build.Args); err != nil {
+	args := build.Args
+	if source.contextDir != "" {
+		// Compose supplies defaults. Keep overrides local to this build.
+		args = make(map[string]string)
+		maps.Copy(args, source.args)
+		maps.Copy(args, build.Args)
+	}
+	if opts.BuildArgs, err = mergeBuildArgs(ctx, args); err != nil {
 		tracing.RecordError(ctx, span, err, "failed to merge build args")
 
 		return
 	}
 
-	opts.BuildArgs = buildArgs
-
-	if opts.DockerfilePath, err = resolveDockerfilePath(ctx, appConfig); err != nil {
+	if source.contextDir != "" {
+		opts.WorkingDir = source.contextDir
+		opts.DockerfilePath = source.dockerfile
+		opts.Target = source.target
+	} else if opts.DockerfilePath, err = resolveDockerfilePath(ctx, appConfig); err != nil {
 		tracing.RecordError(ctx, span, err, "failed to resolveDockerfilePath")
 
 		return

@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/build/imgsrc"
@@ -21,6 +22,8 @@ type composeSource struct {
 	image      string
 	contextDir string
 	dockerfile string
+	args       map[string]string
+	target     string
 }
 
 // Only replace implicit Dockerfile discovery. Explicit Fly image and build
@@ -97,16 +100,28 @@ func selectComposeSource(ctx context.Context, cfg *appconfig.Config) (composeSou
 func composeBuildSource(project projectfile.Directory, base string, build any) (composeSource, error) {
 	dir, file := ".", "Dockerfile"
 	var explicitFile bool
+	var source composeSource
 	switch v := build.(type) {
 	case string:
 		dir = v
 	case map[string]any:
 		for key, value := range v {
+			if key == "args" {
+				args, err := composeBuildArgs(value)
+				if err != nil {
+					return composeSource{}, err
+				}
+				source.args = args
+
+				continue
+			}
 			s, ok := value.(string)
 			if !ok {
 				return composeSource{}, fmt.Errorf("expected a string for Compose build.%s", key)
 			}
 			switch key {
+			case "target":
+				source.target = s
 			case "context":
 				dir = s
 			case "dockerfile":
@@ -134,5 +149,47 @@ func composeBuildSource(project projectfile.Directory, base string, build any) (
 		return composeSource{}, fmt.Errorf("Compose Dockerfile: %w", err)
 	}
 
-	return composeSource{contextDir: contextDir, dockerfile: dockerfile}, nil
+	source.contextDir = contextDir
+	source.dockerfile = dockerfile
+
+	return source, nil
+}
+
+// Compose accepts both a mapping and a list of NAME=VALUE strings.
+// Leave valueless arguments unset so Dockerfile defaults still apply.
+func composeBuildArgs(value any) (map[string]string, error) {
+	args := make(map[string]string)
+	switch v := value.(type) {
+	case map[string]any:
+		for name, raw := range v {
+			if name == "" || strings.Contains(name, "=") {
+				return nil, fmt.Errorf("invalid Compose build argument name")
+			}
+			switch raw.(type) {
+			case nil:
+				continue
+			case string, bool, int, int64, uint64, float64:
+				args[name] = fmt.Sprint(raw)
+			default:
+				return nil, fmt.Errorf("expected a scalar value for Compose build argument %q", name)
+			}
+		}
+	case []any:
+		for _, item := range v {
+			entry, ok := item.(string)
+			name, val, set := strings.Cut(entry, "=")
+			if !ok || name == "" {
+				return nil, fmt.Errorf("expected NAME or NAME=VALUE in Compose build.args")
+			}
+			if set {
+				args[name] = val
+			} else {
+				delete(args, name)
+			}
+		}
+	default:
+		return nil, fmt.Errorf("expected a mapping or list for Compose build.args")
+	}
+
+	return args, nil
 }
