@@ -28,42 +28,9 @@ func (deployer *DeployerState) uploadDirectory(ctx context.Context, dest, localP
 	waitForWorkers := spawnWorkers(ctx, 5, func(ctx context.Context) error {
 		for file := range workQueue {
 
-			reader, err := openStaticFile(localRoot, file)
+			reader, mimeType, err := openUploadFile(localRoot, localPath, file)
 			if err != nil {
 				return err
-			}
-
-			info, err := reader.Stat()
-			if err != nil {
-				_ = reader.Close()
-
-				return err
-			}
-			if !info.Mode().IsRegular() {
-				_ = reader.Close()
-
-				return fmt.Errorf("static path %q is not a regular file", filepath.Join(localPath, file))
-			}
-
-			mimeType := "application/octet-stream"
-			if detectedMime := mime.TypeByExtension(filepath.Ext(file)); detectedMime != "" {
-				mimeType = detectedMime
-			} else {
-				first512 := make([]byte, 512)
-				_, err = reader.Read(first512)
-				if err != nil {
-					_ = reader.Close()
-
-					return fmt.Errorf("failed to read static file %s: %w", file, err)
-				} else {
-					_, err = reader.Seek(0, 0)
-					if err != nil {
-						_ = reader.Close()
-
-						return fmt.Errorf("failed to seek static file %s: %w", file, err)
-					}
-					mimeType = http.DetectContentType(first512)
-				}
 			}
 
 			if runtime.GOOS == "windows" {
@@ -96,6 +63,42 @@ func (deployer *DeployerState) uploadDirectory(ctx context.Context, dest, localP
 	})
 
 	return waitForWorkers()
+}
+
+// Use identical file checks and MIME detection for comparison and upload.
+func openUploadFile(root *os.Root, localPath, file string) (*os.File, string, error) {
+	reader, err := openStaticFile(root, file)
+	if err != nil {
+		return nil, "", err
+	}
+	info, err := reader.Stat()
+	if err != nil {
+		_ = reader.Close()
+
+		return nil, "", err
+	}
+	if !info.Mode().IsRegular() {
+		_ = reader.Close()
+
+		return nil, "", fmt.Errorf("static path %q is not a regular file", filepath.Join(localPath, file))
+	}
+	if typ := mime.TypeByExtension(filepath.Ext(file)); typ != "" {
+		return reader, typ, nil
+	}
+	var buf [512]byte
+	_, err = reader.Read(buf[:])
+	if err != nil {
+		_ = reader.Close()
+
+		return nil, "", fmt.Errorf("failed to read static file %s: %w", file, err)
+	}
+	if _, err := reader.Seek(0, 0); err != nil {
+		_ = reader.Close()
+
+		return nil, "", fmt.Errorf("failed to seek static file %s: %w", file, err)
+	}
+
+	return reader, http.DetectContentType(buf[:]), nil
 }
 
 func openStaticFiles(localPath string) (*os.Root, []string, error) {

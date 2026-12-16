@@ -5,9 +5,11 @@ import (
 	"crypto/rand"
 	"fmt"
 	"os"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	"github.com/samber/lo"
+	"github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/uiex"
@@ -123,60 +125,109 @@ func (deployer *DeployerState) freshRoot(ctx context.Context) (string, error) {
 }
 
 // Push statics to the tigris bucket.
-func (deployer *DeployerState) Push(ctx context.Context) error {
+func (deployer *DeployerState) Push(ctx context.Context, previous ...*fly.Static) error {
 	type staticUpload struct {
-		static    appconfig.Static
-		localPath string
-		root      *os.Root
-		files     []string
+		static appconfig.Static
+		dest   string
+		digest string
+		root   *os.Root
+		files  []string
 	}
 
 	var uploads []staticUpload
+	defer func() {
+		for _, upload := range uploads {
+			_ = upload.root.Close()
+		}
+	}()
 	for _, static := range deployer.originalStatics {
 		if !StaticIsCandidateForTigrisPush(static) {
 			continue
 		}
 		root, files, err := openStaticFiles(static.GuestPath)
 		if err != nil {
-			for _, upload := range uploads {
-				_ = upload.root.Close()
-			}
-
 			return err
 		}
 		uploads = append(uploads, staticUpload{
-			static:    static,
-			localPath: static.GuestPath,
-			root:      root,
-			files:     files,
+			static: static,
+			root:   root,
+			files:  files,
 		})
 	}
-	defer func() {
-		for _, upload := range uploads {
-			_ = upload.root.Close()
+	// Reuse is optional. Limit the extra reads across the entire deployment
+	// and fall back to an isolated upload on any mismatch or read failure.
+	compareCtx, cancel := context.WithTimeout(ctx, time.Minute)
+	defer cancel()
+	for i := range uploads {
+		u := &uploads[i]
+		u.dest = deployer.previousPath(previous, u.static.UrlPrefix)
+		if u.dest != "" {
+			loc := location{deployer.s3, deployer.bucket, u.dest}
+			u.digest = loc.matchDirectory(compareCtx, u.root, u.static.GuestPath, u.files)
 		}
-	}()
-
-	prefix, err := deployer.freshRoot(ctx)
-	if err != nil {
-		return err
 	}
-	for i, upload := range uploads {
-		dest := fmt.Sprintf("%s%d/", prefix, i)
-		if err := deployer.uploadDirectory(ctx, dest, upload.localPath, upload.root, upload.files); err != nil {
+
+	var prefix string
+	upload := func(i int) error {
+		if err := ctx.Err(); err != nil {
 			return err
+		}
+		if prefix == "" {
+			var err error
+			prefix, err = deployer.freshRoot(ctx)
+			if err != nil {
+				return err
+			}
+		}
+		u := &uploads[i]
+		u.dest = fmt.Sprintf("%s%d/", prefix, i)
+
+		return deployer.uploadDirectory(ctx, u.dest, u.static.GuestPath, u.root, u.files)
+	}
+	for i, u := range uploads {
+		if u.digest != "" {
+			continue
+		}
+		if err := upload(i); err != nil {
+			return err
+		}
+	}
+
+	// Recheck all reused paths after the last upload. A failed check
+	// removes that candidate, so each extra pass has fewer paths to check.
+	checkCtx, stop := context.WithTimeout(ctx, time.Minute)
+	defer stop()
+	for {
+		uploaded := false
+		for i, u := range uploads {
+			if u.digest == "" {
+				continue
+			}
+			loc := location{deployer.s3, deployer.bucket, u.dest}
+			if digest, err := loc.walkFiles(checkCtx, nil); err == nil && digest == u.digest {
+				continue
+			}
+			if err := upload(i); err != nil {
+				return err
+			}
+			uploads[i].digest = ""
+			uploaded = true
+		}
+		if !uploaded {
+			break
 		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-	for i, upload := range uploads {
-		deployer.appConfig.Statics = append(deployer.appConfig.Statics, appconfig.Static{
-			GuestPath:     fmt.Sprintf("/%s%d/", prefix, i),
-			UrlPrefix:     upload.static.UrlPrefix,
-			TigrisBucket:  deployer.bucket,
-			IndexDocument: upload.static.IndexDocument,
-		})
+	for _, upload := range uploads {
+		static := upload.static
+		if upload.digest != "" {
+			fmt.Fprintf(iostreams.FromContext(ctx).ErrOut, "Reusing unchanged statics for %s\n", static.UrlPrefix)
+		}
+		static.GuestPath = "/" + upload.dest
+		static.TigrisBucket = deployer.bucket
+		deployer.appConfig.Statics = append(deployer.appConfig.Statics, static)
 	}
 
 	return nil

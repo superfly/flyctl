@@ -80,7 +80,14 @@ func (md *machineDeployment) DeployMachinesApp(ctx context.Context) error {
 	}
 
 	if md.tigrisStatics != nil && !md.restartOnly {
-		if err := md.tigrisStatics.Push(ctx); err != nil {
+		// Only consider paths from the Machines selected for this deployment.
+		var previous []*fly.Static
+		for _, m := range md.machineSet.GetMachines() {
+			if cfg := m.Machine().Config; cfg != nil {
+				previous = append(previous, cfg.Statics...)
+			}
+		}
+		if err := md.tigrisStatics.Push(ctx, previous...); err != nil {
 			return err
 		}
 	}

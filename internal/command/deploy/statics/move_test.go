@@ -28,14 +28,17 @@ import (
 // fakeS3 is a minimal path-style S3 server which, like the real one, groups
 // keys into common prefixes when a delimiter is given.
 type fakeS3 struct {
-	mu          sync.Mutex
-	rejectKey   string
-	unsafeWrite bool
-	pageSize    int
-	failPage    bool
-	injectKey   string
-	dropWrites  bool
-	objects     map[string]string // "bucket/key" -> content
+	mu           sync.Mutex
+	rejectKey    string
+	unsafeWrite  bool
+	pageSize     int
+	failPage     bool
+	injectKey    string
+	dropWrites   bool
+	beforeRead   func(http.ResponseWriter) bool
+	beforeWrite  func()
+	contentTypes map[string]string
+	objects      map[string]string // "bucket/key" -> content
 }
 
 func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -47,7 +50,10 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch {
 	case r.Method == http.MethodGet && query.Get("list-type") == "2":
-		type object struct{ Key, ETag string }
+		type object struct {
+			Key, ETag string
+			Size      int
+		}
 		type commonPrefix struct{ Prefix string }
 		result := struct {
 			XMLName               xml.Name `xml:"ListBucketResult"`
@@ -73,7 +79,7 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					continue
 				}
 			}
-			result.Contents = append(result.Contents, object{k, "etag"})
+			result.Contents = append(result.Contents, object{k, "etag", len(f.objects[path])})
 		}
 		slices.SortFunc(result.Contents, func(a, b object) int { return strings.Compare(a.Key, b.Key) })
 		if token := query.Get("continuation-token"); token != "" {
@@ -92,10 +98,19 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		_ = xml.NewEncoder(w).Encode(result)
 
 	case r.Method == http.MethodGet:
+		if f.beforeRead != nil && f.beforeRead(w) {
+			return
+		}
+		if typ := f.contentTypes[bucket+"/"+key]; typ != "" {
+			w.Header().Set("Content-Type", typ)
+		}
 		w.Header().Set("ETag", "etag")
 		_, _ = io.WriteString(w, f.objects[bucket+"/"+key])
 
 	case r.Method == http.MethodPut:
+		if f.beforeWrite != nil {
+			f.beforeWrite()
+		}
 		if r.Header.Get("If-None-Match") != "*" {
 			f.unsafeWrite = true
 		}
@@ -123,6 +138,7 @@ func (f *fakeS3) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("ETag", "etag")
 		if !f.dropWrites {
 			f.objects[bucket+"/"+key] = string(content)
+			f.contentTypes[bucket+"/"+key] = r.Header.Get("Content-Type")
 		}
 
 	default:
@@ -145,7 +161,7 @@ func (f *fakeS3) keys() []string {
 }
 
 func newFakeS3(t *testing.T, objects map[string]string) (*fakeS3, *s3.Client) {
-	fake := &fakeS3{objects: objects}
+	fake := &fakeS3{objects: objects, contentTypes: map[string]string{}}
 	// The SDK sees an HTTP endpoint behind the tokenizer proxy.
 	server := httptest.NewServer(fake)
 	t.Cleanup(func() { server.Close(); assert.False(t, fake.unsafeWrite) })
