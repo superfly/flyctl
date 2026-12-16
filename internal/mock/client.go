@@ -33,6 +33,7 @@ type Client struct {
 	GetAppCompactFunc                  func(ctx context.Context, appName string) (*fly.AppCompact, error)
 	GetAppHostIssuesFunc               func(ctx context.Context, appName string) ([]fly.HostIssue, error)
 	GetAppLimitedAccessTokensFunc      func(ctx context.Context, appName string) ([]fly.LimitedAccessToken, error)
+	GetAppLockFunc                     func(ctx context.Context, name string) (*fly.App, error)
 	GetAppLogsFunc                     func(ctx context.Context, appName, token, region, instanceID string) (entries []fly.LogEntry, nextToken string, err error)
 	GetAppNameFromVolumeFunc           func(ctx context.Context, volID string) (*string, error)
 	GetAppReleasesMachinesFunc         func(ctx context.Context, appName, status string, limit int) ([]fly.Release, error)
@@ -147,6 +148,10 @@ func (m *Client) GetAppHostIssues(ctx context.Context, appName string) ([]fly.Ho
 
 func (m *Client) GetAppLimitedAccessTokens(ctx context.Context, appName string) ([]fly.LimitedAccessToken, error) {
 	return m.GetAppLimitedAccessTokensFunc(ctx, appName)
+}
+
+func (m *Client) GetAppLock(ctx context.Context, name string) (*fly.App, error) {
+	return m.GetAppLockFunc(ctx, name)
 }
 
 func (m *Client) GetAppLogs(ctx context.Context, appName, token, region, instanceID string) (entries []fly.LogEntry, nextToken string, err error) {

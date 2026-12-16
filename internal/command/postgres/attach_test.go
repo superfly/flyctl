@@ -2,10 +2,14 @@ package postgres
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 
@@ -13,8 +17,12 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
+	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/agent"
 	"github.com/superfly/flyctl/flyctl"
+	"github.com/superfly/flyctl/flypg"
+	"github.com/superfly/flyctl/internal/appsecrets"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyutil"
@@ -63,36 +71,111 @@ func TestRunAttachClusterExistingDatabaseWhenNotInteractive(t *testing.T) {
 	assert.Contains(t, err.Error(), "--yes")
 }
 
-// attachTestLeader is a fake postgres leader: it answers the flypg
-// endpoints runAttachCluster uses and records the order of the mutating
-// calls, so tests can assert the attachment is registered last.
+func TestAttachClusterChecksAppsBeforeProvisioning(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		org    int32
+		want   string
+		locked bool
+	}{
+		{"cross organization", 2, "same organization", false},
+		{"locked", 1, "is locked", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx := flapsutil.NewContextWithClient(t.Context(), &mock.FlapsClient{
+				GetAppFunc: func(_ context.Context, name string) (*flaps.App, error) {
+					if name == "my-app-db" {
+						return &flaps.App{Name: name, AppRole: flapsutil.PostgresAppRole, Organization: flaps.AppOrganizationInfo{InternalNumericID: 1}}, nil
+					}
+					return &flaps.App{Name: name, Organization: flaps.AppOrganizationInfo{InternalNumericID: tt.org}}, nil
+				},
+			})
+			ctx = flyutil.NewContextWithClient(ctx, &mock.Client{
+				GetAppLockFunc: func(_ context.Context, name string) (*fly.App, error) {
+					require.Equal(t, "my-app", name)
+					require.True(t, tt.locked)
+					var app fly.App
+					require.NoError(t, json.Unmarshal([]byte(`{"currentLock":{"lockId":"id"}}`), &app))
+
+					return &app, nil
+				},
+			})
+			err := AttachCluster(ctx, AttachParams{AppName: "my-app", PgAppName: "my-app-db"})
+			require.ErrorContains(t, err, tt.want)
+		})
+	}
+}
+
+// attachTestLeader serves the Postgres and create-only secrets endpoints.
+// Record every mutation, including unexpected attempts to undo a write.
 type attachTestLeader struct {
-	mu                 sync.Mutex
-	events             []string
-	failCreateDatabase bool
-	failCreateUser     bool
+	mu            sync.Mutex
+	events        []string
+	fail          string
+	password      string
+	secretCreated bool
 }
 
 func (l *attachTestLeader) handler(w http.ResponseWriter, r *http.Request) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
 	switch r.URL.Path {
 	case "/commands/databases/my_app", "/commands/users/my_app":
-		// The database and user don't exist yet.
+		if l.fail == "user" && l.password != "" && r.URL.Path == "/commands/users/my_app" {
+			// A concurrent attach won the race to create the user.
+			fmt.Fprint(w, `{"result":{"username":"my_app"}}`)
+			return
+		}
 		http.NotFound(w, r)
+	case "/graphql":
+		// Simulate a committed write whose response failed. A retry would
+		// create a duplicate attachment.
+		l.events = append(l.events, "attach")
+		w.WriteHeader(http.StatusServiceUnavailable)
 	case "/commands/databases/create":
-		l.record("database-create")
-		if l.failCreateDatabase {
-			http.Error(w, "boom", http.StatusInternalServerError)
-			return
+		l.events = append(l.events, "database-create")
+		if l.fail == "database" {
+			http.Error(w, "boom", http.StatusBadRequest)
 		}
-		w.WriteHeader(http.StatusOK)
 	case "/commands/users/create":
-		l.record("user-create")
-		if l.failCreateUser {
-			http.Error(w, "boom", http.StatusInternalServerError)
+		l.events = append(l.events, "user-create")
+		var user flypg.CreateUserRequest
+		if err := json.NewDecoder(r.Body).Decode(&user); err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
-		w.WriteHeader(http.StatusOK)
+		l.password = user.Password
+		if l.fail == "user" {
+			http.Error(w, "duplicate "+user.Password, http.StatusConflict)
+		}
+	case "/v1/apps/my-app/secrets/DATABASE_URL/create", "/v1/apps/my-app/secrets/DB2URL/create":
+		if (l.fail == "custom key") != (r.URL.Path == "/v1/apps/my-app/secrets/DB2URL/create") {
+			http.Error(w, "wrong key", http.StatusBadRequest)
+			return
+		}
+		l.events = append(l.events, "secret-create")
+		var body fly.SetAppSecretRequest
+		want := "postgres://my_app:" + l.password + "@top2.nearest.of.my-app-db.internal:5432/my_app?sslmode=disable"
+		if r.Method != http.MethodPost || json.NewDecoder(r.Body).Decode(&body) != nil || l.password == "" || body.Value != want {
+			http.Error(w, "wrong secret request", http.StatusBadRequest)
+			return
+		}
+		switch l.fail {
+		case "conflict":
+			http.Error(w, body.Value, http.StatusConflict)
+		case "unavailable":
+			http.Error(w, body.Value, http.StatusServiceUnavailable)
+		case "missing route":
+			http.NotFound(w, r)
+		default:
+			l.secretCreated = true
+			w.WriteHeader(http.StatusCreated)
+			if l.fail != "missing version" {
+				fmt.Fprint(w, `{"version":7}`)
+			}
+		}
 	default:
+		l.events = append(l.events, r.Method+" "+r.URL.Path)
 		http.NotFound(w, r)
 	}
 }
@@ -103,68 +186,186 @@ func (l *attachTestLeader) record(event string) {
 	l.events = append(l.events, event)
 }
 
-func (l *attachTestLeader) recorded() []string {
+func (l *attachTestLeader) recorded() ([]string, string) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return append([]string(nil), l.events...)
+
+	return append([]string(nil), l.events...), l.password
 }
 
-func runAttachClusterWithMocks(t *testing.T, leader *attachTestLeader) ([]string, error) {
+func runAttachClusterWithMocks(t *testing.T, leader *attachTestLeader) ([]string, string, error) {
 	t.Helper()
-
 	dir := t.TempDir()
-	t.Chdir(dir) // the config lock file lands in the working directory under tests
+	t.Chdir(dir)
 	previous := viper.Get(flyctl.ConfigAppSecretsMinvers)
 	t.Cleanup(func() { viper.Set(flyctl.ConfigAppSecretsMinvers, previous) })
 	viper.Set(flyctl.ConfigAppSecretsMinvers, config.AppSecretsMinvers{})
+	if leader.fail == "version save" {
+		file := filepath.Join(dir, "file")
+		require.NoError(t, os.WriteFile(file, nil, 0o600))
+		dir = filepath.Join(file, "config")
+	}
 
 	srv := httptest.NewServer(http.HandlerFunc(leader.handler))
 	t.Cleanup(srv.Close)
+	t.Setenv("FLY_FLAPS_BASE_URL", srv.URL)
+	fc, err := flaps.NewWithOptions(t.Context(), flaps.NewClientOpts{Tokens: tokens.Parse("FlyV1 fake")})
+	require.NoError(t, err)
 
-	ios, _, _, _ := iostreams.Test()
-	ctx := iostreams.NewContext(context.Background(), ios)
+	ios, _, out, errOut := iostreams.Test()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ctx = iostreams.NewContext(ctx, ios)
 	ctx = agent.DialerWithContext(ctx, testDialer{addr: srv.Listener.Addr().String()})
 	ctx = state.WithConfigDirectory(ctx, dir)
 	ctx = flyutil.NewContextWithClient(ctx, &mock.Client{
-		AttachPostgresClusterFunc: func(context.Context, fly.AttachPostgresClusterInput) (*fly.AttachPostgresClusterPayload, error) {
+		ListPostgresClusterAttachmentsFunc: func(_ context.Context, app, pg string) ([]*fly.PostgresClusterAttachment, error) {
+			require.Equal(t, "my-app", app)
+			require.Equal(t, "my-app-db", pg)
+			if leader.fail == "incomplete" {
+				return []*fly.PostgresClusterAttachment{nil}, nil
+			}
+			if leader.fail == "duplicate" {
+				return []*fly.PostgresClusterAttachment{{DatabaseUser: "my_app"}}, nil
+			}
+			if leader.fail == "key in use" {
+				return []*fly.PostgresClusterAttachment{{DatabaseUser: "other", EnvironmentVariableName: "DATABASE_URL"}}, nil
+			}
+
+			return nil, nil
+		},
+		AttachPostgresClusterFunc: func(ctx context.Context, in fly.AttachPostgresClusterInput) (*fly.AttachPostgresClusterPayload, error) {
+			if leader.fail == "registration unavailable" {
+				c := fly.NewClientFromOptions(fly.ClientOptions{BaseURL: srv.URL, AccessToken: "FlyV1 fake"})
+				return c.AttachPostgresCluster(ctx, in)
+			}
 			leader.record("attach")
-			return &fly.AttachPostgresClusterPayload{}, nil
+			require.True(t, in.ManualEntry)
+			require.Equal(t, "my_app", *in.DatabaseUser)
+			if leader.fail == "custom key" {
+				require.Equal(t, "db2url", *in.VariableName)
+				return &fly.AttachPostgresClusterPayload{EnvironmentVariableName: "DB2URL"}, nil
+			}
+			require.Equal(t, "database_url", *in.VariableName)
+			switch leader.fail {
+			case "wrong key":
+				return &fly.AttachPostgresClusterPayload{EnvironmentVariableName: "OTHER_URL"}, nil
+			case "empty response":
+				return nil, nil
+			case "registration":
+				return nil, errors.New("lost reply")
+			case "cancel":
+				cancel()
+				return nil, context.Canceled
+			}
+
+			return &fly.AttachPostgresClusterPayload{EnvironmentVariableName: "DATABASE_URL"}, nil
 		},
 	})
 	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
 		ListAppSecretsFunc: func(context.Context, string, *uint64, bool) ([]fly.AppSecret, error) {
+			leader.mu.Lock()
+			defer leader.mu.Unlock()
+			if leader.secretCreated {
+				return []fly.AppSecret{{Name: "DATABASE_URL"}}, nil
+			}
+
 			return nil, nil
 		},
-		UpdateAppSecretsFunc: func(context.Context, string, map[string]*string) (*fly.UpdateAppSecretsResp, error) {
-			leader.record("secret-update")
-			return &fly.UpdateAppSecretsResp{Version: 1}, nil
-		},
+		NewRequestFunc: fc.NewRequest,
 	})
 
-	err := runAttachCluster(ctx, "fdaa::2", AttachParams{AppName: "my-app", PgAppName: "my-app-db"}, nil)
-	return leader.recorded(), err
+	params := AttachParams{AppName: "my-app", PgAppName: "my-app-db"}
+	if leader.fail == "custom key" {
+		params.VariableName = "DB2URL"
+	}
+	if leader.fail == "name" {
+		params.VariableName = "readUrl"
+	}
+	err = runAttachCluster(ctx, "fdaa::2", params, nil)
+	if leader.fail == "cancel" {
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Contains(t, errOut.String(), "Kept database")
+	}
+	events, password := leader.recorded()
+	output := out.String() + errOut.String() + fmt.Sprint(err)
+	assert.NotContains(t, output, "postgres://")
+	if password != "" {
+		assert.NotContains(t, output, password)
+	}
+
+	return events, output, err
 }
 
 func TestRunAttachClusterRegistersAttachmentLast(t *testing.T) {
-	leader := &attachTestLeader{}
-	events, err := runAttachClusterWithMocks(t, leader)
-
+	events, output, err := runAttachClusterWithMocks(t, &attachTestLeader{})
 	require.NoError(t, err)
-	assert.Equal(t, []string{"database-create", "user-create", "secret-update", "attach"}, events)
+	assert.Equal(t, []string{"database-create", "user-create", "secret-create", "attach"}, events)
+	assert.Contains(t, output, "DATABASE_URL")
+	v, err := appsecrets.GetMinvers("my-app")
+	require.NoError(t, err)
+	require.NotNil(t, v)
+	assert.Equal(t, uint64(7), *v)
 }
 
-func TestRunAttachClusterDatabaseCreateFailureRegistersNothing(t *testing.T) {
-	leader := &attachTestLeader{failCreateDatabase: true}
-	events, err := runAttachClusterWithMocks(t, leader)
-
-	require.Error(t, err)
-	assert.NotContains(t, events, "attach")
+func TestRunAttachClusterKeepsCustomKey(t *testing.T) {
+	_, output, err := runAttachClusterWithMocks(t, &attachTestLeader{fail: "custom key"})
+	require.NoError(t, err)
+	assert.Contains(t, output, "DB2URL")
 }
 
-func TestRunAttachClusterUserCreateFailureRegistersNothing(t *testing.T) {
-	leader := &attachTestLeader{failCreateUser: true}
-	events, err := runAttachClusterWithMocks(t, leader)
+func TestRunAttachClusterFailures(t *testing.T) {
+	writes := []string{"database-create", "user-create", "secret-create", "attach"}
+	for _, tt := range []struct {
+		fail  string
+		count int
+		want  string
+	}{
+		{"name", 0, "--variable-name"},
+		{"incomplete", 0, "could not read"},
+		{"duplicate", 0, "existing attachment"},
+		{"key in use", 0, "existing attachment"},
+		{"database", 1, "boom"},
+		{"user", 2, "--database-user"},
+		{"conflict", 3, "secret already exists"},
+		{"unavailable", 3, "503"},
+		{"missing route", 3, "404"},
+		{"empty response", 4, "empty registration response"},
+		{"wrong key", 4, "different secret name"},
+		{"registration", 4, "lost reply"},
+		{"registration unavailable", 4, "503"},
+		{"cancel", 4, "context canceled"},
+	} {
+		t.Run(tt.fail, func(t *testing.T) {
+			events, output, err := runAttachClusterWithMocks(t, &attachTestLeader{fail: tt.fail})
+			require.ErrorContains(t, err, tt.want)
+			assert.NotContains(t, output, "is now attached")
+			assert.Equal(t, append([]string(nil), writes[:tt.count]...), events)
+			if tt.count >= 3 && tt.fail != "wrong key" {
+				assert.ErrorContains(t, err, "--variable-name")
+			}
+		})
+	}
+}
 
-	require.Error(t, err)
-	assert.NotContains(t, events, "attach")
+func TestRetryAfterRegistrationErrorKeepsSecret(t *testing.T) {
+	leader := &attachTestLeader{fail: "registration"}
+	before, _, err := runAttachClusterWithMocks(t, leader)
+	require.ErrorContains(t, err, "lost reply")
+
+	after, _, err := runAttachClusterWithMocks(t, leader)
+	require.ErrorContains(t, err, "already contains a secret named DATABASE_URL")
+	assert.Equal(t, before, after)
+}
+
+// A 201 means the secret exists even if its version could not be saved.
+func TestRunAttachClusterVersionSaveFailureStillAttaches(t *testing.T) {
+	for _, fail := range []string{"version save", "missing version"} {
+		t.Run(fail, func(t *testing.T) {
+			events, output, err := runAttachClusterWithMocks(t, &attachTestLeader{fail: fail})
+			require.NoError(t, err)
+			assert.Equal(t, []string{"database-create", "user-create", "secret-create", "attach"}, events)
+			assert.Contains(t, output, "fly secrets sync -a my-app")
+		})
+	}
 }

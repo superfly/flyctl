@@ -2,7 +2,9 @@ package postgres
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"regexp"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -44,7 +46,9 @@ consuming app unless --database-name or --database-user say otherwise. Names
 are lowercased and hyphens become underscores, including in names you pass.
 The user is a superuser unless you pass --superuser=false. The connection
 string is then set as a secret on the consuming app (DATABASE_URL unless
---variable-name says otherwise). The app isn't redeployed; run
+--variable-name says otherwise). Use uppercase letters, digits and underscores
+for the secret name so detach can find it. Only the name is printed.
+The app isn't redeployed; run
 ` + "`fly secrets deploy`" + ` or ` + "`fly deploy`" + ` to give its running Machines the
 secret.
 
@@ -75,7 +79,7 @@ terminal. Undo it with ` + "`fly postgres detach`" + `.`
 		flag.String{
 			Name:        "variable-name",
 			Default:     "DATABASE_URL",
-			Description: "The environment variable name that will be added to the consuming app. ",
+			Description: "Secret name on the consuming app (uppercase letters, digits and underscores)",
 		},
 		flag.Bool{
 			Name:        "superuser",
@@ -89,52 +93,18 @@ terminal. Undo it with ` + "`fly postgres detach`" + `.`
 }
 
 func runAttach(ctx context.Context) error {
-	var (
-		pgAppName   = flag.FirstArg(ctx)
-		appName     = appconfig.NameFromContext(ctx)
-		flapsClient = flapsutil.ClientFromContext(ctx)
-	)
-
-	pgApp, err := flapsClient.GetApp(ctx, pgAppName)
-	if err != nil {
-		return fmt.Errorf("failed retrieving postgres app %s: %w", pgAppName, err)
-	}
-
-	if !flapsutil.IsPostgresApp(pgApp) {
-		return fmt.Errorf("app %s is not a postgres app", pgAppName)
-	}
-
-	app, err := flapsClient.GetApp(ctx, appName)
-	if err != nil {
-		return fmt.Errorf("failed retrieving app %s: %w", appName, err)
-	}
-
-	// Build context around the postgres app
-	ctx, err = apps.BuildContextForApp(ctx, pgApp)
-	if err != nil {
-		return err
-	}
-
-	params := AttachParams{
-		AppName:      app.Name,
-		PgAppName:    pgApp.Name,
+	return AttachCluster(ctx, AttachParams{
+		AppName:      appconfig.NameFromContext(ctx),
+		PgAppName:    flag.FirstArg(ctx),
 		DbName:       flag.GetString(ctx, "database-name"),
 		DbUser:       flag.GetString(ctx, "database-user"),
 		VariableName: flag.GetString(ctx, "variable-name"),
 		Force:        flag.GetBool(ctx, "yes"),
 		SuperUser:    flag.GetBool(ctx, "superuser"),
-	}
-
-	flycast, ips, err := flycastAddress(ctx, pgAppName)
-	if err != nil {
-		return err
-	}
-	warnIfUnreachable(ctx, pgApp, app, ips)
-
-	return machineAttachCluster(ctx, params, flycast)
+	})
 }
 
-// AttachCluster is mean't to be called from an external package.
+// AttachCluster is shared by postgres attach and launch.
 func AttachCluster(ctx context.Context, params AttachParams) error {
 	var (
 		flapsClient = flapsutil.ClientFromContext(ctx)
@@ -152,15 +122,28 @@ func AttachCluster(ctx context.Context, params AttachParams) error {
 		return fmt.Errorf("app %s is not a postgres app", pgAppName)
 	}
 
-	ctx, err = apps.BuildContextForApp(ctx, pgApp)
-	if err != nil {
-		return err
-	}
-
 	// Verify that the target app exists.
 	app, err := flapsClient.GetApp(ctx, appName)
 	if err != nil {
 		return fmt.Errorf("failed retrieving app %s: %w", appName, err)
+	}
+
+	// Registration also checks these, but by then the role and secret exist.
+	if app.Organization.InternalNumericID == 0 || app.Organization.InternalNumericID != pgApp.Organization.InternalNumericID {
+		return errors.New("the app and Postgres cluster must be in the same organization")
+	}
+	lock, err := flyutil.ClientFromContext(ctx).GetAppLock(ctx, app.Name)
+	if err != nil {
+		return fmt.Errorf("checking app lock: %w", err)
+	}
+	if lock.CurrentLock != nil {
+		return fmt.Errorf("app %q is locked", app.Name)
+	}
+
+	params.AppName, params.PgAppName = app.Name, pgApp.Name
+	ctx, err = apps.BuildContextForApp(ctx, pgApp)
+	if err != nil {
+		return err
 	}
 
 	flycast, ips, err := flycastAddress(ctx, pgAppName)
@@ -278,7 +261,11 @@ func machineAttachCluster(ctx context.Context, params AttachParams, flycast *str
 	return runAttachCluster(ctx, leader.PrivateIP, params, flycast)
 }
 
-func runAttachCluster(ctx context.Context, leaderIP string, params AttachParams, flycast *string) error {
+// Registration converts names to upper snake case. The secrets API uses
+// the exact name, and detach later unsets the registered name.
+var attachSecretName = regexp.MustCompile(`^[A-Z0-9_]+$`)
+
+func runAttachCluster(ctx context.Context, leaderIP string, params AttachParams, flycast *string) (retErr error) {
 	var (
 		client = flyutil.ClientFromContext(ctx)
 		dialer = agent.DialerFromContext(ctx)
@@ -309,16 +296,11 @@ func runAttachCluster(ctx context.Context, leaderIP string, params AttachParams,
 		varName = "DATABASE_URL"
 	}
 
-	dbName = strings.ToLower(strings.ReplaceAll(dbName, "-", "_"))
-
-	input := fly.AttachPostgresClusterInput{
-		AppID:                appName,
-		PostgresClusterAppID: pgAppName,
-		ManualEntry:          true,
-		DatabaseName:         new(dbName),
-		DatabaseUser:         new(dbUser),
-		VariableName:         new(varName),
+	if !attachSecretName.MatchString(varName) {
+		return fmt.Errorf("invalid --variable-name %q. Use uppercase letters, digits and underscores so detach can find the same secret", varName)
 	}
+
+	dbName = strings.ToLower(strings.ReplaceAll(dbName, "-", "_"))
 
 	pgclient := flypg.NewFromInstance(leaderIP, dialer)
 
@@ -329,98 +311,136 @@ func runAttachCluster(ctx context.Context, leaderIP string, params AttachParams,
 		return err
 	}
 	for _, secret := range secrets {
-		if secret.Name == *input.VariableName {
-			return fmt.Errorf("consumer app %q already contains a secret named %s", input.AppID, *input.VariableName)
+		if secret.Name == varName {
+			return fmt.Errorf("consumer app %q already contains a secret named %s", appName, varName)
 		}
 	}
 
 	// Check to see if database exists
-	dbExists, err := pgclient.DatabaseExists(ctx, *input.DatabaseName)
+	dbExists, err := pgclient.DatabaseExists(ctx, dbName)
 	if err != nil {
 		return err
 	}
 	if dbExists && !force {
-		msg := fmt.Sprintf("Database %q already exists. Continue with the attachment process?", *input.DatabaseName)
+		msg := fmt.Sprintf("Database %q already exists. Continue with the attachment process?", dbName)
 		switch confirm, err := prompt.Confirm(ctx, msg); {
 		case err == nil:
 			if !confirm {
 				return nil
 			}
 		case prompt.IsNonInteractive(err):
-			return prompt.NonInteractiveError(fmt.Sprintf("database %q already exists; pass --yes to attach to it when not running interactively", *input.DatabaseName))
+			return prompt.NonInteractiveError(fmt.Sprintf("database %q already exists; pass --yes to attach to it when not running interactively", dbName))
 		default:
 			return err
 		}
 	}
 
 	// Check to see if user exists
-	usrExists, err := pgclient.UserExists(ctx, *input.DatabaseUser)
+	usrExists, err := pgclient.UserExists(ctx, dbUser)
 	if err != nil {
 		return err
 	}
 	if usrExists {
-		return fmt.Errorf("database user %q already exists. Please specify a new database user via --database-user", *input.DatabaseUser)
+		return fmt.Errorf("database user %q already exists. Please specify a new database user via --database-user", dbUser)
 	}
 
-	// Create database if it doesn't already exist
-	if !dbExists {
-		fmt.Fprintln(io.Out, "Creating database")
-
-		err := pgclient.CreateDatabase(ctx, *input.DatabaseName)
-		if err != nil {
-			if flypg.ErrorStatus(err) >= 500 {
-				return err
-			}
-
-			return fmt.Errorf("error running database-create: %w", err)
+	// A previous failed attach can have left metadata that detach still uses.
+	attachments, err := client.ListPostgresClusterAttachments(ctx, appName, pgAppName)
+	if err != nil {
+		return fmt.Errorf("checking existing attachments: %w", err)
+	}
+	for _, a := range attachments {
+		if a == nil {
+			return errors.New("could not read an existing Postgres attachment")
+		}
+		if a.DatabaseUser == dbUser || a.EnvironmentVariableName == varName {
+			return fmt.Errorf("existing attachment to %s already uses database user %q or secret %q. Choose an unused --database-user and --variable-name", pgAppName, dbUser, varName)
 		}
 	}
 
-	// Create user
 	pwd, err := helpers.RandString(15)
 	if err != nil {
 		return err
 	}
 
+	// The CLI exits silently on Ctrl+C. Once writes begin, show the
+	// recovery advice even on cancellation without changing the exit code.
+	defer func() {
+		if errors.Is(retErr, context.Canceled) {
+			fmt.Fprintln(io.ErrOut, retErr)
+		}
+	}()
+
+	// Create database if it doesn't already exist
+	if !dbExists {
+		fmt.Fprintln(io.Out, "Creating database")
+
+		if err := pgclient.CreateDatabase(ctx, dbName); err != nil {
+			return fmt.Errorf("creating database %q: %w. If it was created, retry with --yes to reuse it", dbName, err)
+		}
+	}
+
 	fmt.Fprintln(io.Out, "Creating user")
 
-	err = pgclient.CreateUser(ctx, *input.DatabaseUser, pwd, superuser)
-	if err != nil {
-		return fmt.Errorf("failed executing create-user: %w", err)
+	if err := pgclient.CreateUser(ctx, dbUser, pwd, superuser); err != nil {
+		// A duplicate or lost reply does not prove that this call owns the user.
+		if strings.Contains(err.Error(), pwd) {
+			err = errors.New("cluster error")
+		}
+
+		return fmt.Errorf("creating user %q on %s: %w. Check `fly postgres users list -a %s`. "+
+			"If the user exists, choose a new --database-user. Use --yes to reuse database %q", dbUser, pgAppName, err, pgAppName, dbName)
 	}
 
 	connectionString := fmt.Sprintf(
 		"postgres://%s:%s@top2.nearest.of.%s.internal:5432/%s?sslmode=disable",
-		*input.DatabaseUser, pwd, input.PostgresClusterAppID, *input.DatabaseName,
+		dbUser, pwd, pgAppName, dbName,
 	)
 	if flycast != nil {
 		connectionString = fmt.Sprintf(
 			"postgres://%s:%s@%s.flycast:5432/%s?sslmode=disable",
-			*input.DatabaseUser, pwd, input.PostgresClusterAppID, *input.DatabaseName,
+			dbUser, pwd, pgAppName, dbName,
 		)
 	}
-	s := map[string]string{}
-	s[*input.VariableName] = connectionString
-
-	err = appsecrets.Update(ctx, flapsClient, appName, s, nil)
+	version, err := flapsutil.CreateAppSecret(ctx, flapsClient, appName, varName, connectionString)
 	if err != nil {
-		return err
+		return fmt.Errorf("creating secret %s on %s: %w. Created user %q on %s for database %q. "+
+			"Check `fly secrets list -a %s` before retrying with --yes, a new --database-user and an unused --variable-name", varName, appName, err, dbUser, pgAppName, dbName, appName)
+	}
+	if version == 0 || appsecrets.SetMinvers(ctx, appName, version) != nil {
+		fmt.Fprintf(io.ErrOut, "Warning: %s was set but its version could not be saved. Run `fly secrets sync -a %s` before deploying.\n", varName, appName)
 	}
 
-	// Register the attachment last, once the database, user and secret all
-	// exist. If any of those steps fails, there is no registered attachment
-	// left behind pointing at a database with no user or no DATABASE_URL
-	// secret (see #5606).
+	// Registration converts the key to upper snake case. Give it lowercase
+	// input so it won't insert new word breaks (e.g. DB2URL -> DB2_URL).
+	input := fly.AttachPostgresClusterInput{
+		AppID:                appName,
+		PostgresClusterAppID: pgAppName,
+		ManualEntry:          true,
+		DatabaseName:         new(dbName),
+		DatabaseUser:         new(dbUser),
+		VariableName:         new(strings.ToLower(varName)),
+	}
+
+	// Detach needs the user and secret. A lost reply may mean registration
+	// succeeded, so never remove either by name or replay the mutation.
 	fmt.Fprintln(io.Out, "Registering attachment")
-
-	// Create attachment
-	_, err = client.AttachPostgresCluster(ctx, input)
+	result, err := client.AttachPostgresCluster(fly.WithoutHTTPRetries(ctx), input)
+	if err == nil && result == nil {
+		err = errors.New("empty registration response")
+	}
 	if err != nil {
-		return err
+		return fmt.Errorf("could not confirm attachment of %s to %s: %w. "+
+			"Kept database %q, user %q and secret %s. Check whether the attachment exists before retrying "+
+			"with --yes, a new --database-user and an unused --variable-name", pgAppName, appName, err, dbName, dbUser, varName)
 	}
 
-	fmt.Fprintf(io.Out, "\nPostgres cluster %s is now attached to %s\n", input.PostgresClusterAppID, input.AppID)
-	fmt.Fprintf(io.Out, "The following secret was added to %s:\n  %s=%s\n", input.AppID, *input.VariableName, connectionString)
+	if result.EnvironmentVariableName != varName {
+		return fmt.Errorf("the attachment registered a different secret name than %s. Check the attachment and secrets on %s before detaching or retrying", varName, appName)
+	}
+
+	fmt.Fprintf(io.Out, "\nPostgres cluster %s is now attached to %s\n", pgAppName, appName)
+	fmt.Fprintf(io.Out, "Secret %s was added to %s\n", varName, appName)
 
 	return nil
 }

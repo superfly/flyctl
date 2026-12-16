@@ -497,7 +497,9 @@ func TestDeployHintKeepsPathsOutOfTheCommand(t *testing.T) {
 // A cluster that exists but failed to attach may already have the app's
 // database and default user: retrying needs --yes and a new user.
 func TestPostgresAttachRetry(t *testing.T) {
-	retry := postgresAttachRetry("my-app-db", "my-app")
+	retry := postgresAttachRetry("my-app-db", "my-app", false)
+	assert.Contains(t, retry, "--superuser=false")
+	assert.Contains(t, postgresAttachRetry("my-app-db", "my-app", true), "--superuser=true")
 
 	assert.Contains(t, retry, "fly postgres attach --app my-app my-app-db")
 	assert.Contains(t, retry, "--yes")
@@ -506,6 +508,7 @@ func TestPostgresAttachRetry(t *testing.T) {
 	err := attachFailed(errors.New("secrets unavailable"), retry)
 	assert.ErrorIs(t, err, errPostgresAttach)
 	assert.ErrorContains(t, err, retry)
+	assert.ErrorContains(t, err, "if DATABASE_URL is unset and there is no attachment")
 }
 
 // Launching onto an existing Managed Postgres cluster sets the URL `fly mpg

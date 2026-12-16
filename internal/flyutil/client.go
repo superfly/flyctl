@@ -32,6 +32,7 @@ type Client interface {
 	GetAppCompact(ctx context.Context, appName string) (*fly.AppCompact, error)
 	GetAppHostIssues(ctx context.Context, appName string) ([]fly.HostIssue, error)
 	GetAppLimitedAccessTokens(ctx context.Context, appName string) ([]fly.LimitedAccessToken, error)
+	GetAppLock(ctx context.Context, name string) (*fly.App, error)
 	GetAppLogs(ctx context.Context, appName, token, region, instanceID string) (entries []fly.LogEntry, nextToken string, err error)
 	GetAppNameFromVolume(ctx context.Context, volID string) (*string, error)
 	GetAppReleasesMachines(ctx context.Context, appName, status string, limit int) ([]fly.Release, error)
