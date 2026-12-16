@@ -40,10 +40,10 @@ func parseSecrets(reader io.Reader) (map[string]string, error) {
 				value = strings.TrimRight(l, " \t")
 			}
 
-			if strings.HasPrefix(value, `"""`) && strings.HasSuffix(value, `"""`) && len(value) >= 6 {
+			// Spaces or tabs after closing quotes are not part of the value.
+			if closed := strings.TrimRight(value, " \t"); strings.HasPrefix(closed, `"""`) && strings.HasSuffix(closed, `"""`) && len(closed) >= 6 {
 				// Single-line triple-quoted string
-				value = value[3 : len(value)-3]
-				secrets[key] = value
+				secrets[key] = closed[3 : len(closed)-3]
 			} else if strings.HasPrefix(value, `"""`) {
 				// Switch to multiline
 				parserState = parserStateMultiline
@@ -61,7 +61,7 @@ func parseSecrets(reader io.Reader) (map[string]string, error) {
 				secrets[key] = value
 			}
 		case parserStateMultiline:
-			if before, ok := strings.CutSuffix(line, `"""`); ok {
+			if before, ok := strings.CutSuffix(strings.TrimRight(line, " \t"), `"""`); ok {
 				// End of multiline
 				parsedVal.WriteString(before)
 				secrets[parsedKey] = parsedVal.String()
