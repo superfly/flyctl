@@ -244,48 +244,42 @@ func TestLaunchWithoutManagedPostgresCluster(t *testing.T) {
 	assert.False(t, state.willCreateManagedPostgresCluster(""))
 }
 
-func TestIsComputeValid(t *testing.T) {
-	tests := []struct {
-		name     string
-		compute  *appconfig.Compute
-		expected bool
-	}{
-		{
-			name:     "nil compute",
-			compute:  nil,
-			expected: false,
-		},
-		{
-			name: "compute with nil MachineGuest",
-			compute: &appconfig.Compute{
-				MachineGuest: nil,
-			},
-			expected: false,
-		},
-		{
-			name: "valid compute with MachineGuest",
-			compute: &appconfig.Compute{
-				MachineGuest: &fly.MachineGuest{
-					CPUKind:  "shared",
-					CPUs:     1,
-					MemoryMB: 256,
-				},
-			},
-			expected: true,
-		},
-		{
-			name: "valid compute with empty MachineGuest",
-			compute: &appconfig.Compute{
-				MachineGuest: &fly.MachineGuest{},
-			},
-			expected: true,
-		},
-	}
+func TestUpdateConfigSuspendAfterPlanEdits(t *testing.T) {
+	flags := New().Flags()
+	require.NoError(t, flags.Parse([]string{"--auto-stop", "suspend"}))
+	ctx := flagctx.NewContext(context.Background(), flags)
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := isComputeValid(tt.compute)
-			assert.Equal(t, tt.expected, result)
+	for _, tc := range []struct {
+		name   string
+		worker *appconfig.Compute
+		want   fly.MachineAutostop
+	}{
+		{"resized app", nil, fly.MachineAutostopSuspend},
+		{"large worker", &appconfig.Compute{Size: "performance-2x"}, fly.MachineAutostopStop},
+		{"memory_mb wins", &appconfig.Compute{Memory: "1gb", MachineGuest: &fly.MachineGuest{CPUs: 2, MemoryMB: 4096}}, fly.MachineAutostopStop},
+		{"GPU with memory override", &appconfig.Compute{Size: "a100-40gb", Memory: "1gb"}, fly.MachineAutostopStop},
+		{"invalid memory", &appconfig.Compute{Memory: "invalid"}, fly.MachineAutostopStop},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The manifest resized the app from 4GB to 1GB.
+			app := &appconfig.Compute{Memory: "4gb", MachineGuest: &fly.MachineGuest{CPUKind: "shared", CPUs: 2}}
+			cfg := appconfig.NewConfig()
+			if tc.worker != nil {
+				cfg.Processes = map[string]string{"app": "run-app", "worker": "run-worker"}
+				app.Processes = []string{"app"}
+				tc.worker.Processes = []string{"worker"}
+			}
+			state := &launchState{
+				LaunchManifest: LaunchManifest{Plan: &plan.LaunchPlan{
+					HttpServicePort: 8080,
+					MemoryMB:        1024,
+					Compute:         []*appconfig.Compute{app, tc.worker},
+				}},
+				planBuildCache: planBuildCache{appConfig: cfg},
+			}
+			state.updateConfig(ctx)
+			assert.Equal(t, "1gb", app.Memory)
+			assert.Equal(t, new(tc.want), cfg.HTTPService.AutoStopMachines)
 		})
 	}
 }

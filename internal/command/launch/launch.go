@@ -402,11 +402,6 @@ func (state *launchState) updateComputeFromDeprecatedGuestFields(ctx context.Con
 	return nil
 }
 
-// isComputeValid checks if a compute configuration is valid and can be safely modified
-func isComputeValid(c *appconfig.Compute) bool {
-	return c != nil && c.MachineGuest != nil
-}
-
 // memoryEquals reports whether a fly.toml `memory` value is mb megabytes.
 func memoryEquals(memory string, mb int) bool {
 	parsed, err := helpers.ParseSize(memory, units.RAMInBytes, units.MiB)
@@ -430,43 +425,14 @@ func (state *launchState) updateConfig(ctx context.Context) {
 	}
 
 	appConfig.Compute = plan.Compute
+	applyPlanCompute(appConfig, plan)
 
 	if plan.HttpServicePort != 0 {
-		autostop := fly.MachineAutostopStop
-		autostopFlag := flag.GetString(ctx, "auto-stop")
-
-		if autostopFlag == "off" {
-			autostop = fly.MachineAutostopOff
-		} else if autostopFlag == "suspend" {
-			autostop = fly.MachineAutostopSuspend
-
-			// if any compute has a GPU or more than 2GB of memory, set autostop to stop
-			for _, compute := range appConfig.Compute {
-				if !isComputeValid(compute) {
-					continue
-				}
-				if compute.GPUKind != "" {
-					autostop = fly.MachineAutostopStop
-
-					break
-				}
-
-				if compute.Memory != "" {
-					mb, err := helpers.ParseSize(compute.Memory, units.RAMInBytes, units.MiB)
-					if err != nil || mb >= 2048 {
-						autostop = fly.MachineAutostopStop
-
-						break
-					}
-				}
-			}
-		}
-
 		if appConfig.HTTPService == nil {
 			appConfig.HTTPService = &appconfig.HTTPService{
 				ForceHTTPS:         true,
 				AutoStartMachines:  new(true),
-				AutoStopMachines:   new(autostop),
+				AutoStopMachines:   new(launchAutoStop(ctx, appConfig)),
 				MinMachinesRunning: new(0),
 				Processes:          []string{"app"},
 			}
@@ -475,8 +441,28 @@ func (state *launchState) updateConfig(ctx context.Context) {
 	} else {
 		appConfig.HTTPService = nil
 	}
+}
 
-	applyPlanCompute(appConfig, plan)
+func launchAutoStop(ctx context.Context, cfg *appconfig.Config) fly.MachineAutostop {
+	switch flag.GetString(ctx, "auto-stop") {
+	case "off":
+		return fly.MachineAutostopOff
+	case "suspend":
+		// Prefer stop if any VM has a GPU or more than 2 GiB of memory.
+		for _, compute := range cfg.Compute {
+			if compute == nil {
+				continue
+			}
+			guest, err := cfg.GuestForCompute(compute)
+			if err != nil || guest.GPUKind != "" || guest.GPUs > 0 || guest.MemoryMB > 2048 {
+				return fly.MachineAutostopStop
+			}
+		}
+
+		return fly.MachineAutostopSuspend
+	default:
+		return fly.MachineAutostopStop
+	}
 }
 
 // The plan describes the default group. A size preset already supplies CPU
