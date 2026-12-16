@@ -61,6 +61,10 @@ func runUpdate(ctx context.Context) error {
 		volumeID = flag.FirstArg(ctx)
 	)
 
+	if volumeID == "" {
+		return fmt.Errorf("volume ID required")
+	}
+
 	appName := appconfig.NameFromContext(ctx)
 	if appName == "" {
 		n, err := client.GetAppNameFromVolume(ctx, volumeID)
