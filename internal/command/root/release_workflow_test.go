@@ -83,6 +83,55 @@ func TestReleaseWorkflowOnlyRunsAfterTrustedRelease(t *testing.T) {
 	}
 }
 
+func TestReleaseWorkflowAttestsPublishedArchives(t *testing.T) {
+	data, err := os.ReadFile("../../../.github/workflows/publish-release.yml")
+	require.NoError(t, err)
+
+	var workflow struct {
+		Permissions map[string]string `yaml:"permissions"`
+		Jobs        map[string]struct {
+			Permissions map[string]string `yaml:"permissions"`
+			Steps       []struct {
+				ID              string            `yaml:"id"`
+				If              string            `yaml:"if"`
+				Uses            string            `yaml:"uses"`
+				With            map[string]string `yaml:"with"`
+				ContinueOnError bool              `yaml:"continue-on-error"`
+			} `yaml:"steps"`
+		} `yaml:"jobs"`
+	}
+	require.NoError(t, yaml.Unmarshal(data, &workflow))
+	for _, permission := range []string{"id-token", "attestations"} {
+		require.NotContains(t, workflow.Permissions, permission)
+		for name, job := range workflow.Jobs {
+			if name != "release" {
+				require.NotContains(t, job.Permissions, permission)
+			}
+		}
+	}
+	release := workflow.Jobs["release"]
+	require.Equal(t, map[string]string{
+		"contents": "write", "packages": "write", "id-token": "write", "attestations": "write",
+	}, release.Permissions)
+
+	published := false
+	attestations := 0
+	for _, step := range release.Steps {
+		if step.ID == "publish" {
+			require.Equal(t, "continue --merge", step.With["args"])
+			published = true
+		}
+		if strings.HasPrefix(step.Uses, "actions/attest@") {
+			attestations++
+			require.True(t, published)
+			require.Equal(t, "steps.publish.outcome == 'success'", step.If)
+			require.False(t, step.ContinueOnError)
+			require.Equal(t, "dist/flyctl_${{ needs.meta.outputs.version }}_checksums.txt", step.With["subject-checksums"])
+		}
+	}
+	require.Equal(t, 1, attestations)
+}
+
 func TestManualReleaseScriptsUseTrustedWorkflow(t *testing.T) {
 	autoReleaseData, err := os.ReadFile("../../../.github/workflows/auto-release.yml")
 	require.NoError(t, err)
