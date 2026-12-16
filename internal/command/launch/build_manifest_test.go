@@ -335,6 +335,29 @@ func TestBuildManifestBlankAppPostgres(t *testing.T) {
 	}
 }
 
+func TestForcedManagedPostgresRegionFailure(t *testing.T) {
+	lookupErr := errors.New("region lookup failed")
+	for _, errRegions := range []error{nil, lookupErr} {
+		ctx, _, _ := newManifestEnv().launchContext(t, t.TempDir(), "--db=mpg", "-y")
+		ios := iostreams.FromContext(ctx)
+		ios.SetStdinTTY(true)
+		ios.SetStdoutTTY(true)
+		ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+			GetRegionsFunc: func(context.Context) (*flaps.RegionData, error) {
+				return &flaps.RegionData{}, errRegions
+			},
+		})
+
+		pg, err := plan.DefaultPostgres(ctx, &plan.LaunchPlan{OrgSlug: "personal", RegionCode: "ord"}, true)
+		assert.Nil(t, pg.Provider())
+		if errRegions != nil {
+			assert.ErrorIs(t, err, lookupErr)
+		} else {
+			assert.ErrorContains(t, err, "no regions")
+		}
+	}
+}
+
 func TestBuildManifestDbFlag(t *testing.T) {
 	t.Run("forces postgres for an app that doesn't ask for it", func(t *testing.T) {
 		res, err := newManifestEnv().buildManifestFrom(t, "my-app", goApp, "--db=upg")

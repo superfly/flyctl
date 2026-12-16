@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
+	"github.com/superfly/flyctl/internal/command/launch/plan"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/iostreams"
@@ -126,4 +127,49 @@ func interactiveNudgeContext(t *testing.T, answer string, args ...string) (conte
 	streams.SetStdoutTTY(true)
 
 	return ctx, output
+}
+
+func TestPostgresRegionSwitch(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		db         string
+		keys       string
+		wantRegion string
+	}{
+		{"decline", "mpg", "n\r", ""},
+		{"interrupt confirmation", "mpg", "\x03", ""},
+		{"interrupt selection", "managed", "y\r\x03", ""},
+		{"switch", "mpg", "y\r\r", "ord"},
+		{"automatic fallback", "true", "n\r", "lhr"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, _, _ := newManifestEnv().launchContext(t, t.TempDir(), "--db="+tc.db, "-y")
+			// Only the confirmation asks for a cursor position. The region
+			// selector reads the next keystroke directly.
+			ios, _, _ := mock.PromptIO(tc.keys)
+			ctx = iostreams.NewContext(ctx, ios)
+			lp := &plan.LaunchPlan{OrgSlug: "personal", RegionCode: "lhr"}
+			pg, err := plan.DefaultPostgres(ctx, lp, true)
+			if tc.wantRegion == "" {
+				if tc.keys == "n\r" {
+					require.ErrorContains(t, err, "not available in region lhr")
+				} else {
+					require.ErrorIs(t, err, terminal.InterruptErr)
+				}
+				assert.Nil(t, pg.Provider())
+				assert.Equal(t, "lhr", lp.RegionCode)
+
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantRegion, lp.RegionCode)
+			if tc.db == "true" {
+				require.NotNil(t, pg.FlyPostgres)
+			} else {
+				require.NotNil(t, pg.ManagedPostgres)
+				assert.Equal(t, tc.wantRegion, pg.ManagedPostgres.Region)
+			}
+		})
+	}
 }
