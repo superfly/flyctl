@@ -142,9 +142,9 @@ func runFakeCommand(c *execConn, sp *fakeSprite, args []string) int {
 		c.stderr(fmt.Sprintf("cat: %s: No such file or directory\n", args[4]))
 
 		return 1
-	case len(args) == 8 && args[0] == "sh" && args[2] == joinScript:
-		stage, dest := abs(args[4]), abs(args[7])
-		parts, _ := strconv.Atoi(args[5])
+	case len(args) == 9 && pushMode(args) == "join":
+		stage, dest := abs(args[5]), abs(args[8])
+		parts, _ := strconv.Atoi(args[6])
 		first := sp.files[stage+".0"]
 
 		for i := 1; i < parts; i++ {
@@ -153,7 +153,7 @@ func runFakeCommand(c *execConn, sp *fakeSprite, args []string) int {
 			delete(sp.files, part)
 		}
 
-		if sumOf(string(first.data)) != args[6] {
+		if sumOf(string(first.data)) != args[7] {
 			c.stderr("the uploaded parts don't match the local file\n")
 			return 1
 		}
@@ -169,9 +169,9 @@ func runFakeCommand(c *execConn, sp *fakeSprite, args []string) int {
 		c.stdout("joined\n")
 
 		return 0
-	case len(args) == 5 && args[0] == "sh" && args[2] == cleanScript:
+	case len(args) == 6 && pushMode(args) == "clean":
 		for name := range sp.files {
-			if strings.HasPrefix(name, abs(args[4])+".") {
+			if strings.HasPrefix(name, abs(args[5])+".") {
 				delete(sp.files, name)
 			}
 		}
@@ -187,6 +187,16 @@ func runFakeCommand(c *execConn, sp *fakeSprite, args []string) int {
 		c.stderr("unexpected command\n")
 		return 127
 	}
+}
+
+// pushMode returns what a command asks pushScript to do, or "" if it doesn't
+// run it.
+func pushMode(args []string) string {
+	if i := slices.Index(args, pushScript); i >= 0 && i+2 < len(args) {
+		return args[i+2]
+	}
+
+	return ""
 }
 
 // sumOf is the SHA-256 sum of data, as sha256sum prints it.
@@ -383,7 +393,7 @@ func TestFilePushOnSprites2KeepsOldFileWhenPartsFail(t *testing.T) {
 	assert.Equal(t, map[string]string{"/home/sprite/big": "old"}, remoteFiles(sp))
 
 	for _, command := range commands() {
-		assert.NotContains(t, command, "mv -fT", "must not join an incomplete upload")
+		assert.NotContains(t, command, " sh join ", "must not join an incomplete upload")
 	}
 }
 
@@ -419,9 +429,9 @@ func TestFilePushOnSprites2RetriesRateLimits(t *testing.T) {
 		kind := ""
 
 		switch {
-		case slices.Contains(args, joinScript):
+		case pushMode(args) == "join":
 			kind = "join"
-		case slices.Contains(args, cleanScript):
+		case pushMode(args) == "clean":
 			kind = "clean"
 		case strings.HasSuffix(args[len(args)-1], ".probe"):
 			kind = "probe"
@@ -438,7 +448,7 @@ func TestFilePushOnSprites2RetriesRateLimits(t *testing.T) {
 
 	run := api.exec
 	api.exec = func(c *execConn) {
-		if slices.Contains(c.query["cmd"], joinScript) {
+		if pushMode(c.query["cmd"]) == "join" {
 			c.stderr("disk is read-only\n")
 			c.exit(1)
 
@@ -466,7 +476,7 @@ func TestFilePushOnSprites2RejectsAlteredParts(t *testing.T) {
 
 	run := api.exec
 	api.exec = func(c *execConn) {
-		if args := c.query["cmd"]; len(args) > 4 && args[4] == joinScript {
+		if pushMode(c.query["cmd"]) == "join" {
 			api.mu.Lock()
 			for name, file := range sp.files {
 				if strings.HasSuffix(name, ".3") {
@@ -517,7 +527,7 @@ func TestFilePushOnSprites2InterruptedWhileUploading(t *testing.T) {
 	assert.LessOrEqual(t, api.fsWriteAttempts, filePartWorkers, "no part starts after the interrupt")
 
 	for _, command := range commands() {
-		assert.NotContains(t, command, "mv -fT", "must not join an incomplete upload")
+		assert.NotContains(t, command, " sh join ", "must not join an incomplete upload")
 	}
 }
 
@@ -531,7 +541,7 @@ func TestFilePushOnSprites2FailsWhenSpriteStopsWhileJoining(t *testing.T) {
 
 	run := api.exec
 	api.exec = func(c *execConn) {
-		if args := c.query["cmd"]; len(args) > 4 && args[4] == joinScript {
+		if pushMode(c.query["cmd"]) == "join" {
 			c.exit(0)
 			return
 		}
@@ -557,7 +567,7 @@ func TestFilePushOnSprites2InterruptedWhileJoining(t *testing.T) {
 
 	run := api.exec
 	api.exec = func(c *execConn) {
-		if args := c.query["cmd"]; len(args) > 4 && args[4] == joinScript {
+		if pushMode(c.query["cmd"]) == "join" {
 			cancel()
 			return
 		}
@@ -577,7 +587,7 @@ func TestFilePushOnSprites2WarnsWhenPartsStay(t *testing.T) {
 
 	run := api.exec
 	api.exec = func(c *execConn) {
-		if args := c.query["cmd"]; len(args) > 4 && (args[4] == joinScript || args[4] == cleanScript) {
+		if pushMode(c.query["cmd"]) != "" {
 			c.stderr("disk is read-only\n")
 			c.exit(1)
 
@@ -593,8 +603,8 @@ func TestFilePushOnSprites2WarnsWhenPartsStay(t *testing.T) {
 	assert.Contains(t, e.errOut.String(), "Delete /home/sprite/.fly-push-")
 }
 
-// TestJoinScript runs the scripts behind a large push in a real shell.
-func TestJoinScript(t *testing.T) {
+// TestPushScript runs the script behind a large push in a real shell.
+func TestPushScript(t *testing.T) {
 	if runtime.GOOS != "linux" {
 		t.Skip("needs the stat and mv a sprite has")
 	}
@@ -634,7 +644,7 @@ func TestJoinScript(t *testing.T) {
 
 	t.Run("joins in order", func(t *testing.T) {
 		stage, dest := setup(t)
-		out, err := exec.Command("sh", "-c", joinScript, "sh", stage, "12", joined, dest).CombinedOutput()
+		out, err := exec.Command("sh", "-c", pushScript, "sh", "join", stage, "12", joined, dest).CombinedOutput()
 		require.NoError(t, err, string(out))
 		assert.Equal(t, "joined\n", string(out))
 
@@ -651,7 +661,7 @@ func TestJoinScript(t *testing.T) {
 	t.Run("keeps the old file when a part is missing", func(t *testing.T) {
 		stage, dest := setup(t)
 		require.NoError(t, os.Remove(stage+".5"))
-		require.Error(t, exec.Command("sh", "-c", joinScript, "sh", stage, "12", joined, dest).Run())
+		require.Error(t, exec.Command("sh", "-c", pushScript, "sh", "join", stage, "12", joined, dest).Run())
 
 		data, err := os.ReadFile(dest)
 		require.NoError(t, err)
@@ -664,7 +674,7 @@ func TestJoinScript(t *testing.T) {
 		dir := t.TempDir()
 		require.NoError(t, os.Remove(dest))
 		require.NoError(t, os.Symlink(dir, dest))
-		require.NoError(t, exec.Command("sh", "-c", joinScript, "sh", stage, "12", joined, dest).Run())
+		require.NoError(t, exec.Command("sh", "-c", pushScript, "sh", "join", stage, "12", joined, dest).Run())
 
 		info, err := os.Lstat(dest)
 		require.NoError(t, err)
@@ -682,12 +692,12 @@ func TestJoinScript(t *testing.T) {
 		require.NoError(t, os.Remove(stage+".1"))
 		require.NoError(t, exec.Command("mkfifo", stage+".1").Run())
 
-		join := exec.Command("sh", "-c", joinScript, "sh", stage, "12", joined, dest)
+		join := exec.Command("sh", "-c", pushScript, "sh", "join", stage, "12", joined, dest)
 		require.NoError(t, join.Start())
 
 		fifo, err := os.OpenFile(stage+".1", os.O_WRONLY, 0)
 		require.NoError(t, err)
-		require.NoError(t, exec.Command("sh", "-c", cleanScript, "sh", stage).Run())
+		require.NoError(t, exec.Command("sh", "-c", pushScript, "sh", "clean", stage).Run())
 		require.NoError(t, fifo.Close())
 		require.Error(t, join.Wait())
 
@@ -703,7 +713,7 @@ func TestJoinScript(t *testing.T) {
 		require.NoError(t, os.Remove(stage+".1"))
 		require.NoError(t, exec.Command("mkfifo", stage+".1").Run())
 
-		join := exec.Command("sh", "-c", joinScript, "sh", stage, "12", joined, dest)
+		join := exec.Command("sh", "-c", pushScript, "sh", "join", stage, "12", joined, dest)
 		require.NoError(t, join.Start())
 
 		fifo, err := os.OpenFile(stage+".1", os.O_WRONLY, 0)
@@ -724,7 +734,7 @@ func TestJoinScript(t *testing.T) {
 	t.Run("cleans up only its own parts", func(t *testing.T) {
 		stage, dest := setup(t)
 		require.NoError(t, os.WriteFile(stage+"Y.0", []byte("another push"), 0o600))
-		require.NoError(t, exec.Command("sh", "-c", cleanScript, "sh", stage).Run())
+		require.NoError(t, exec.Command("sh", "-c", pushScript, "sh", "clean", stage).Run())
 
 		data, err := os.ReadFile(dest)
 		require.NoError(t, err)
@@ -735,7 +745,7 @@ func TestJoinScript(t *testing.T) {
 	t.Run("keeps the old file when a part has the wrong contents", func(t *testing.T) {
 		stage, dest := setup(t)
 		require.NoError(t, os.WriteFile(stage+".5", []byte("xx "), 0o600))
-		out, err := exec.Command("sh", "-c", joinScript, "sh", stage, "12", joined, dest).CombinedOutput()
+		out, err := exec.Command("sh", "-c", pushScript, "sh", "join", stage, "12", joined, dest).CombinedOutput()
 		require.Error(t, err)
 		assert.Contains(t, string(out), "the uploaded parts don't match the local file")
 

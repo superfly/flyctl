@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	_ "embed"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -250,32 +251,10 @@ const filePartAttempts = 8
 // a push has failed or been interrupted.
 const filePartGrace = 10 * time.Second
 
-// joinScript appends parts $1.1 to $1.($2-1) to $1.0, checks that the result
-// has the SHA-256 sum $3 and moves it to $4. The first part becomes the file
-// because the file API gave it the mode and owner a file written there should
-// have. It is renamed first, as an earlier try at writing $1.0 may still land.
-// Each part is removed once appended, so the join needs room for one extra part
-// rather than a second copy. It removes what is left if it fails, because it
-// keeps running when the client goes away: a cleanScript that runs meanwhile
-// makes it fail, but the next append would bring the file back. It ends by
-// printing "joined", because a command cut short by the sprite stopping can
-// report success.
-const joinScript = `trap '` + cleanScript + `' EXIT
-set -e
-mv -- "$1.0" "$1.joined"
-i=1
-while [ "$i" -lt "$2" ]; do cat -- "$1.$i" >> "$1.joined"; rm -f -- "$1.$i"; i=$((i+1)); done
-sum=$(sha256sum < "$1.joined")
-if [ "${sum%% *}" != "$3" ]; then echo "the uploaded parts don't match the local file" >&2; exit 1; fi
-sync "$1.joined"
-mv -fT -- "$1.joined" "$4"
-sync "$(dirname -- "$4")"
-echo joined`
-
-// cleanScript removes the parts of a push, and the temporary files the file
-// API sometimes leaves beside them when it fails to write one. The names go
-// through xargs because a very large push has too many for one command.
-const cleanScript = `printf "%s\0" "$1".* "${1%/*}/.${1##*/}".* | xargs -0 rm -f --`
+// pushScript joins the parts of a large push in the sprite, or removes them.
+//
+//go:embed push_large.sh
+var pushScript string
 
 // writeParts writes size bytes of r to name in parts, then joins them in the
 // sprite. The parts sit beside name, and name is replaced only once the whole
@@ -294,7 +273,7 @@ func (e *execReadFS) writeParts(ctx context.Context, name string, r io.Reader, s
 		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer cancel()
 
-		if _, _, cleanErr := e.runRetry(ctx, "sh", "-c", cleanScript, "sh", stage); cleanErr != nil {
+		if _, _, cleanErr := e.runRetry(ctx, "sh", "-c", pushScript, "sh", "clean", stage); cleanErr != nil {
 			left := stage
 			if !path.IsAbs(left) {
 				left = path.Join(remoteHome, left)
@@ -369,7 +348,7 @@ func (e *execReadFS) writeParts(ctx context.Context, name string, r io.Reader, s
 		return err
 	}
 
-	out, stderr, err := e.runRetry(ctx, "sh", "-c", joinScript, "sh",
+	out, stderr, err := e.runRetry(ctx, "sh", "-c", pushScript, "sh", "join",
 		stage, strconv.Itoa(parts), hex.EncodeToString(sum.Sum(nil)), operand(path.Clean(name)))
 	if err != nil {
 		if ctx.Err() != nil {
@@ -401,8 +380,8 @@ func (e *execReadFS) runRetry(ctx context.Context, name string, args ...string) 
 // connection, a rate limit or a server error. A 500 is how the API answers
 // when the sprite has too many writes under way, as during another push.
 // Writing a part again is safe even if the last try may still land: it has the
-// same contents, and joinScript moves the first part before adding to it. The retries stop when ctx
-// is done, and a write under way when sending is.
+// same contents, and pushScript moves the first part before adding to it. The
+// retries stop when ctx is done, and a write under way when sending is.
 func (e *execReadFS) writeRetry(ctx, sending context.Context, name string, data []byte, perm fs.FileMode) error {
 	retriable := func(err error) bool {
 		status := httpStatus(err)
