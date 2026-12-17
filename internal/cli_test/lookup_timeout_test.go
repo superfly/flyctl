@@ -9,8 +9,7 @@ import (
 	"syscall"
 )
 
-// Record both API clients' requests below their retries. Only the deploy
-// organization case gets past the app lookup.
+// Record both API clients' requests below their retries.
 type lookupTimeoutTransport struct {
 	appOK    bool
 	requests []string

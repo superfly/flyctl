@@ -46,8 +46,6 @@ func TestCriticalCommandsCLI(t *testing.T) {
 	cases := []criticalCommandCase{
 		{Name: "restart argument overrides environment", Args: []string{"apps", "restart", "requested"}, Mode: "lookup-refused", App: "requested", EnvApp: "env-app", ConfigApp: "cfg-app", Code: 1, Error: `Selected app "requested" (command argument).`},
 		{Name: "deploy uses manifest app over config", Args: []string{"deploy", "--from-manifest", "deploy.json"}, Mode: "lookup-refused", App: "manifest-app", ConfigApp: "cfg-app", Code: 1, Error: `Selected app "manifest-app" (--from-manifest).`},
-		{Name: "deploy app timeout", Args: []string{"deploy", "--app", "example"}, ConfigApp: "example", Mode: "timeout-app", Code: 1, Error: "app lookup. In PowerShell, run `Test-NetConnection api.machines.dev -Port 443`"},
-		{Name: "deploy organization timeout", Args: []string{"deploy", "--app", "example"}, ConfigApp: "example", Mode: "timeout-org", Code: 1, Error: "organization lookup. In PowerShell, run `Test-NetConnection api.fly.io -Port 443`"},
 		{Name: "machine start timeout", Args: []string{"machine", "start", "one", "--app", "example"}, Mode: "timeout-machine", Code: 1, Error: "Machine lookup. In PowerShell, run `Test-NetConnection api.machines.dev -Port 443`"},
 		{Name: "ssh refused on selected app", Args: []string{"ssh", "console", "--app", "flag-app", "--access-token", "flag-fixture"}, Mode: "lookup-refused", App: "flag-app", EnvApp: "env-app", ConfigApp: "cfg-app", Code: 1, Error: `Selected app "flag-app" (--app).
 --access-token overrides your saved login.`},
@@ -92,9 +90,12 @@ FLY_ACCESS_TOKEN overrides your saved login.`},
 		{Name: "unknown flag rejected", Args: []string{"volumes", "destroy", "--definitely-invalid"}, Code: 1, Error: "unknown flag"},
 	}
 	for _, args := range [][]string{{"ssh", "console"}, {"deploy"}} {
+		lookupArgs := append(args, "--app", "example")
 		cases = append(cases,
 			criticalCommandCase{Name: args[0] + " DNS recovery", Args: args, ConfigApp: "example", Mode: "dns-recovered", Code: 1},
 			criticalCommandCase{Name: args[0] + " DNS failure", Args: args, ConfigApp: "example", Mode: "dns-failed", Code: 1},
+			criticalCommandCase{Name: args[0] + " app timeout", Args: lookupArgs, ConfigApp: "example", Mode: "timeout-app", Code: 1, Error: "app lookup. In PowerShell, run `Test-NetConnection api.machines.dev -Port 443`"},
+			criticalCommandCase{Name: args[0] + " organization timeout", Args: lookupArgs, ConfigApp: "example", Mode: "timeout-org", Code: 1, Error: "organization lookup. In PowerShell, run `Test-NetConnection api.fly.io -Port 443`"},
 		)
 	}
 	for _, tc := range cases {
