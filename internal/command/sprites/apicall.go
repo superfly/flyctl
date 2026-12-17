@@ -151,6 +151,7 @@ func apiError(resp *http.Response) error {
 	if apiErr != nil {
 		return apiErr
 	}
+
 	return fmt.Errorf("the Sprites API returned status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 }
 
