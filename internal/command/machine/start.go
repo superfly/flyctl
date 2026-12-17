@@ -474,8 +474,10 @@ func startPreconditionMessage(err error) string {
 func Start(ctx context.Context, appName string, machine *fly.Machine) (err error) {
 	res, err := flapsutil.ClientFromContext(ctx).Start(ctx, appName, machine.ID, machine.LeaseNonce)
 	if err != nil {
-		// TODO(dov): just do the clone
-		if !command.IsLookupNotFound(err) && !startTimedOutWhileStarting(err) && strings.Contains(err.Error(), " for machine") {
+		// A plain clone creates an empty volume. Keep the API's recovery advice for mounted Machines.
+		config := machine.GetConfig()
+		hasVolume := config != nil && len(config.Mounts) > 0
+		if !hasVolume && !command.IsLookupNotFound(err) && !startTimedOutWhileStarting(err) && strings.Contains(err.Error(), " for machine") {
 			return fmt.Errorf("could not start machine due to lack of capacity. Try 'flyctl machine clone %s -a %s'", machine.ID, appconfig.NameFromContext(ctx))
 		}
 
