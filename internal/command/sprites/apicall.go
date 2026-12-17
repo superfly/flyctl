@@ -119,28 +119,12 @@ func (s *session) getJSON(ctx context.Context, path string, v any) error {
 	return json.NewDecoder(resp.Body).Decode(v)
 }
 
-// apiError describes a failed response. The SDK's parser keeps the status,
-// request ID and rate-limit headers, but misreads two shapes newer endpoints
-// use, so start from it and fix the code and message for those; anything
-// else goes to responseError.
+// apiError uses the SDK's structured error parser and adds CLI context
+// for network policy errors with a rule index or key.
 func apiError(resp *http.Response) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 
 	apiErr := sprites.ParseAPIError(resp, body)
-
-	// The code and message nested under "error".
-	var structured struct {
-		Error struct {
-			Code    string `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-
-	if apiErr != nil && json.Unmarshal(body, &structured) == nil && (structured.Error.Code != "" || structured.Error.Message != "") {
-		apiErr.ErrorCode, apiErr.Message = structured.Error.Code, structured.Error.Message
-
-		return apiErr
-	}
 
 	// A refused network policy names the rule at fault, by its index in
 	// "rules", and the unknown field, next to a flat code.
@@ -164,9 +148,11 @@ func apiError(resp *http.Response) error {
 		return apiErr
 	}
 
-	resp.Body = io.NopCloser(bytes.NewReader(body))
+	if apiErr != nil {
+		return apiErr
+	}
 
-	return responseError(resp)
+	return fmt.Errorf("the Sprites API returned status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 }
 
 // spritePath is the API path of a sprite, or of path below it when path is
