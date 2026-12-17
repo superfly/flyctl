@@ -250,6 +250,12 @@ func TestParseSecretsValidEdgeCases(t *testing.T) {
 		{name: "single-line triple quotes with trailing tab", input: "FOO=\"\"\"abc\"\"\"\t\nBAR=value", want: map[string]string{"FOO": "abc", "BAR": "value"}},
 		{name: "multiline closing quotes with trailing spaces", input: "FOO=\"\"\"a\nb\"\"\"  \nBAR=value", want: map[string]string{"FOO": "a\nb", "BAR": "value"}},
 		{name: "multiline closing quotes alone with trailing tab", input: "FOO=\"\"\"\na\n\"\"\"\t\nBAR=value", want: map[string]string{"FOO": "\na\n", "BAR": "value"}},
+		{name: "comment after multiline", input: "FOO=\"\"\"\na\n\"\"\" # note\nBAR=x\nEND=\"\"\"ok\"\"\"", want: map[string]string{"FOO": "\na\n", "BAR": "x", "END": "ok"}},
+		{name: "hash inside triple quotes", input: `FOO="""a#b""" # note`, want: map[string]string{"FOO": "a#b"}},
+		{name: "empty triple quotes before comment", input: `FOO=""""""# note """`, want: map[string]string{"FOO": ""}},
+		{name: "indented comment outside value", input: " \t# OLD=1\nFOO=x", want: map[string]string{"FOO": "x"}},
+		{name: "indented hash inside value", input: "FOO=\"\"\"\r\n  # OLD=1\r\nx  \"\"\"\t# note\r\n", want: map[string]string{"FOO": "\n  # OLD=1\nx  "}},
+		{name: "quotes in value", input: `FOO="""a"""b"""" # note`, want: map[string]string{"FOO": `a"""b"`}},
 		{name: "unquoted value keeps trailing spaces", input: "FOO=bar  ", want: map[string]string{"FOO": "bar  "}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
