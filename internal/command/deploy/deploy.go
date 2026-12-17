@@ -379,7 +379,7 @@ func deployWithConfig(ctx context.Context, appConfig *appconfig.Config, userID i
 	appName := appconfig.NameFromContext(ctx)
 	app, err := getApp(tracing.WithHTTPAttemptCounter(ctx), appName)
 	if err != nil {
-		return command.AppLookupError(ctx, appName, err)
+		return command.WithLookupTimeout(ctx, "app", command.AppLookupError(ctx, appName, err))
 	}
 
 	ctx = requestauth.WithOrganizations(ctx, uint64(app.Organization.InternalNumericID))
