@@ -10,6 +10,11 @@ on:
         type: string
   workflow_call:
 
+# Share Build's live queue with manual runs. Fork PRs only run the offline harness.
+concurrency:
+  group: Build-${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && github.run_id || 'refs/heads/master' }}
+  queue: max
+
 jobs:
   preflight-tests:
     name: "preflight-tests (${{ matrix.group }})"
