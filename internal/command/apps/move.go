@@ -8,7 +8,6 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
-	"github.com/superfly/flyctl/gql"
 	"github.com/superfly/flyctl/internal/appsecrets"
 	"github.com/superfly/flyctl/internal/command/deploy/statics"
 	"github.com/superfly/flyctl/internal/flag/completion"
@@ -36,9 +35,10 @@ one of them is required.
 Moving updates and restarts every Machine in the app, so expect downtime,
 and the app may not come back healthy if it relies on services in its
 current organization. You're asked to confirm first; pass --yes to skip
-that, and without a terminal --yes is required. If the app has a Tigris
-bucket for statics, the bucket moves with it. Check that every Machine came
-back with ` + "`fly status`" + `.`
+that, and without a terminal --yes is required. For managed Tigris statics, flyctl
+copies the files used by Machines. The original bucket stays in the source
+organization. Old and partial uploads may remain public and incur storage
+charges. Check that every Machine came back with ` + "`fly status`" + `.`
 		short = "Move an app to another organization"
 		usage = "move <app name>"
 	)
@@ -133,7 +133,11 @@ func runMoveAppOnMachines(ctx context.Context, app *flaps.App, targetOrg *uiex.O
 		return fmt.Errorf("failed to read the app's secrets version: %w", err)
 	}
 
-	machines, releaseLeaseFunc, err := mach.AcquireAllLeases(ctx, app.Name)
+	listed, missing, err := mach.ListActiveWithMissingConfigs(ctx, app.Name)
+	if err != nil {
+		return err
+	}
+	machines, releaseLeaseFunc, err := mach.AcquireLeases(ctx, app.Name, listed)
 	defer releaseLeaseFunc()
 	if err != nil {
 		return err
@@ -149,17 +153,53 @@ func runMoveAppOnMachines(ctx context.Context, app *flaps.App, targetOrg *uiex.O
 		return fmt.Errorf("failed to find app's original statics bucket: %w", err)
 	}
 
-	if _, err := client.MoveApp(ctx, app.Name, targetOrg.ID); err != nil {
+	// Acquiring a lease can replace the listed config with a fresh one
+	// from an unreachable host. Stop while the move is still retryable.
+	for _, machine := range machines {
+		if machine.Config == nil {
+			return fmt.Errorf("missing config for Machine %s", machine.ID)
+		}
+	}
+
+	var move *statics.BucketMove
+	if oldStaticsBucket != nil {
+		if len(missing) > 0 {
+			return fmt.Errorf("cannot check statics, missing config for Machine %s", strings.Join(missing, ", "))
+		}
+		move, err = statics.PlanMove(oldStaticsBucket, app.Name, machines)
+		if err != nil {
+			return err
+		}
+		fmt.Fprintf(io.ErrOut, "Leaving statics bucket %s in %s. Old and partial uploads may remain public and incur storage charges.\n", oldStaticsBucket.Name, oldOrg.Slug)
+	}
+	// Limit the move and copy to the statics token lifetime. The Machines
+	// still need their leases during the updates, even if the copy times out.
+	staticsCtx := ctx
+	if move != nil {
+		var cancel context.CancelFunc
+		staticsCtx, cancel = context.WithTimeout(ctx, time.Hour)
+		defer cancel()
+		leaseCtx, stopRenewal := context.WithCancel(ctx)
+		defer stopRenewal()
+		for _, m := range machines {
+			if m.LeaseNonce == "" {
+				return fmt.Errorf("no lease acquired for Machine %s", m.ID)
+			}
+			leased := mach.NewLeasableMachine(flapsutil.ClientFromContext(ctx), io, app.Name, m, false)
+			leased.StartBackgroundLeaseRefresh(leaseCtx, 120*time.Second, 30*time.Second)
+		}
+	}
+
+	if _, err := client.MoveApp(staticsCtx, app.Name, targetOrg.ID); err != nil {
 		return fmt.Errorf("failed moving app: %w", err)
 	}
 
 	// The app has moved. A statics failure must not skip the Machine updates.
 	var staticsErr error
-	if oldStaticsBucket != nil {
-		staticsErr = moveAppStatics(ctx, oldStaticsBucket, oldOrg, app, targetOrg, machines)
+	if move != nil {
+		staticsErr = moveAppStatics(staticsCtx, move, oldOrg, app, targetOrg)
 	}
-
-	updateErr := updateMovedMachines(ctx, app.Name, machines, skipHealthChecks, minvers, staticsErr != nil)
+	updateErr := updateMovedMachines(ctx, app.Name, machines, skipHealthChecks, minvers, move != nil)
 	if err := errors.Join(staticsErr, updateErr); err != nil {
 		if oldStaticsBucket != nil {
 			err = fmt.Errorf("%w\nCheck your statics. Machines may still point to the old bucket.", err)
@@ -172,7 +212,7 @@ func runMoveAppOnMachines(ctx context.Context, app *flaps.App, targetOrg *uiex.O
 	return nil
 }
 
-func moveAppStatics(ctx context.Context, bucket *gql.StaticsAddOn, oldOrg *uiex.Organization, app *flaps.App, targetOrg *uiex.Organization, machines []*fly.Machine) error {
+func moveAppStatics(ctx context.Context, move *statics.BucketMove, oldOrg *uiex.Organization, app *flaps.App, targetOrg *uiex.Organization) error {
 	if err := context.Cause(ctx); err != nil {
 		return fmt.Errorf("skipped moving statics bucket: %w", err)
 	}
@@ -188,16 +228,17 @@ func moveAppStatics(ctx context.Context, bucket *gql.StaticsAddOn, oldOrg *uiex.
 	if err := context.Cause(ctx); err != nil {
 		return fmt.Errorf("skipped moving statics bucket: %w", err)
 	}
-	if err := statics.MoveBucket(ctx, bucket, oldOrg, app, targetOrg, releaseVersion, machines); err != nil {
+	err = move.Copy(ctx, oldOrg, app, targetOrg, releaseVersion)
+	if err != nil {
 		return fmt.Errorf("failed to move statics bucket: %w", err)
 	}
 
 	return nil
 }
 
-// A failed statics operation may have outlasted the lease. An expired nonce
+// A statics operation may have outlasted the lease. An expired nonce
 // alone doesn't stop a stale config from replacing a newer one.
-func updateAfterStaticsFailure(ctx context.Context, appName string, m *fly.Machine, input *fly.LaunchMachineInput) error {
+func updateAfterStatics(ctx context.Context, appName string, m *fly.Machine, input *fly.LaunchMachineInput) error {
 	if m.LeaseNonce == "" {
 		return errors.New("no lease acquired")
 	}
@@ -211,20 +252,15 @@ func updateAfterStaticsFailure(ctx context.Context, appName string, m *fly.Machi
 
 	// Leave room for clock skew and don't replay an ambiguous update.
 	deadline := time.Unix(expires, 0).Add(-5 * time.Second)
-	if !time.Now().Before(deadline) {
-		return errors.New("lease expired or about to expire")
-	}
-	ctx, cancelUpdate := context.WithDeadline(fly.WithoutHTTPRetries(ctx), deadline)
-	defer cancelUpdate()
 
-	return mach.Update(ctx, appName, m, input)
+	return mach.UpdateWithLeaseDeadline(ctx, appName, m, input, deadline)
 }
 
 // The app has already moved, so try each Machine even after a failure.
 func updateMovedMachines(ctx context.Context, appName string, machines []*fly.Machine, skipHealthChecks bool, minvers *uint64, recheckLeases bool) error {
 	update := mach.Update
 	if recheckLeases {
-		update = updateAfterStaticsFailure
+		update = updateAfterStatics
 	}
 	var (
 		errs   []error

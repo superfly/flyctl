@@ -34,16 +34,31 @@ func (e *SubmittedUpdateError) Error() string { return e.err.Error() }
 func (e *SubmittedUpdateError) Unwrap() error { return e.err }
 
 func Update(ctx context.Context, appName string, m *fly.Machine, input *fly.LaunchMachineInput) error {
-	return update(ctx, appName, m, input, false)
+	return update(ctx, appName, m, input, updateOptions{})
 }
 
 // UpdateSingle is for the standalone machine update command. A batch must
 // not resume after a throttled read with other Machines' leases expiring.
 func UpdateSingle(ctx context.Context, appName string, m *fly.Machine, input *fly.LaunchMachineInput) error {
-	return update(ctx, appName, m, input, true)
+	return update(ctx, appName, m, input, updateOptions{retryThrottle: true})
 }
 
-func update(ctx context.Context, appName string, m *fly.Machine, input *fly.LaunchMachineInput, retryThrottle bool) error {
+// UpdateWithLeaseDeadline bounds the write by the verified lease. Once
+// accepted, the pinned version and its health checks use the normal timeouts.
+func UpdateWithLeaseDeadline(ctx context.Context, appName string, m *fly.Machine, input *fly.LaunchMachineInput, deadline time.Time) error {
+	if !time.Now().Before(deadline) {
+		return errors.New("lease expired or about to expire")
+	}
+
+	return update(ctx, appName, m, input, updateOptions{submitBy: deadline})
+}
+
+type updateOptions struct {
+	retryThrottle bool
+	submitBy      time.Time
+}
+
+func update(ctx context.Context, appName string, m *fly.Machine, input *fly.LaunchMachineInput, opts updateOptions) error {
 	var (
 		flapsClient    = flapsutil.ClientFromContext(ctx)
 		io             = iostreams.FromContext(ctx)
@@ -114,6 +129,12 @@ func update(ctx context.Context, appName string, m *fly.Machine, input *fly.Laun
 
 	input.ID = m.ID
 	updatedMachine, err = tracing.WorkflowStep(ctx, "update_machine", func(ctx context.Context) (*fly.Machine, error) {
+		if !opts.submitBy.IsZero() {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithDeadline(fly.WithoutHTTPRetries(ctx), opts.submitBy)
+			defer cancel()
+		}
+
 		return flapsClient.Update(ctx, appName, *input, m.LeaseNonce)
 	})
 	if err != nil {
@@ -126,7 +147,7 @@ func update(ctx context.Context, appName string, m *fly.Machine, input *fly.Laun
 	}
 
 	settledMachine, err := tracing.WorkflowStep(ctx, "wait_for_update", func(ctx context.Context) (*fly.Machine, error) {
-		return waitForUpdate(ctx, appName, m, updatedMachine, waitTimeout, retryThrottle)
+		return waitForUpdate(ctx, appName, m, updatedMachine, waitTimeout, opts.retryThrottle)
 	})
 	if err != nil {
 		return &SubmittedUpdateError{Version: updateVersion(updatedMachine), err: err}

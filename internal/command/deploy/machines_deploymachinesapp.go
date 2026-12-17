@@ -60,8 +60,9 @@ func (md *machineDeployment) DeployMachinesApp(ctx context.Context) error {
 
 	// TODO(allison): Ensure that if we *aren't* using tigris here, we remove the previously attached bucket from
 	//                the app's services (if one exists).
-	if md.staticsUseTigris(ctx) {
-
+	//
+	// Restarts reuse each Machine's deployed statics without bucket access.
+	if !md.restartOnly && md.staticsUseTigris(ctx) {
 		fullOrg, err := md.uiexClient.GetOrganization(ctx, md.app.Organization.Slug)
 		if err != nil {
 			return err
@@ -79,17 +80,27 @@ func (md *machineDeployment) DeployMachinesApp(ctx context.Context) error {
 		return fmt.Errorf("failed to set release status to 'running': %w", err)
 	}
 
+	var err error
 	if md.tigrisStatics != nil && !md.restartOnly {
-		if err := md.tigrisStatics.Push(ctx); err != nil {
-			return err
+		// Only consider paths from the Machines selected for this deployment.
+		var previous []*fly.Static
+		for _, m := range md.machineSet.GetMachines() {
+			if cfg := m.Machine().Config; cfg != nil {
+				previous = append(previous, cfg.Statics...)
+			}
 		}
+		err = md.tigrisStatics.Push(ctx, previous...)
 	}
 
-	var err error
-	if md.restartOnly {
-		err = md.restartMachinesApp(ctx)
-	} else {
-		err = md.deployMachinesApp(ctx)
+	// A running release needs a terminal status even when the upload
+	// fails before the first Machine can be updated.
+	staticsFailed := err != nil
+	if !staticsFailed {
+		if md.restartOnly {
+			err = md.restartMachinesApp(ctx)
+		} else {
+			err = md.deployMachinesApp(ctx)
+		}
 	}
 
 	var status string
@@ -108,6 +119,13 @@ func (md *machineDeployment) DeployMachinesApp(ctx context.Context) error {
 		var cancel func()
 		ctx, cancel = context.WithTimeoutCause(onInterruptContext, time.Second, fmt.Errorf("updating deployment release after interruption: %w", context.DeadlineExceeded))
 		defer cancel()
+	case staticsFailed:
+		status = "failed"
+		// Keep local paths and storage errors out of release metadata.
+		metadata.PostDeploymentInfo.Error = "failed to upload statics to Tigris"
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(onInterruptContext, 5*time.Second)
+		defer cancel()
 	default:
 		metadata.PostDeploymentInfo.Error = err.Error()
 		status = "failed"
@@ -125,15 +143,6 @@ func (md *machineDeployment) DeployMachinesApp(ctx context.Context) error {
 			terminal.Warnf("failed to set final release status after successful deployment: %v\n", updateErr)
 		} else {
 			terminal.Warnf("failed to set final release status after deployment failure: %v\n", updateErr)
-		}
-	}
-
-	if md.tigrisStatics != nil && !md.restartOnly {
-		if err == nil {
-			err = md.tigrisStatics.Finalize(finalizationCtx)
-			tracing.RecordError(finalizationCtx, finalizationSpan, err, "failed to finalize statics")
-		} else {
-			md.tigrisStatics.CleanupAfterFailure(finalizationCtx)
 		}
 	}
 
