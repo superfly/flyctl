@@ -22,6 +22,7 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+// Ensure tracing preserves token session recovery and records the handshake on the retry.
 func TestWaitForTunnelAfterTokenSessionLoss(t *testing.T) {
 	for _, direct := range []bool{true, false} {
 		for _, psk := range []bool{true, false} {
@@ -40,9 +41,14 @@ func testTokenSessionLoss(t *testing.T, direct, psk bool) {
 	ctx = iostreams.NewContext(ctx, ios)
 	ctx = config.NewContext(ctx, &config.Config{Tokens: new(tokens.Tokens)})
 	var probes atomic.Int32
+	var recovered atomic.Pointer[wg.TunnelTrace]
 	agenttest.StartWithProbe(t, "establish acme ", func() string {
 		probes.Add(1)
-		_, err := tunnel.Probe(ctx)
+		probeCtx, tr := wg.WithTunnelTrace(ctx, "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+		_, err := tunnel.Probe(probeCtx)
+		if tr.HandshakeRetry && err == nil {
+			recovered.Store(tr)
+		}
 		if err == nil {
 			return ""
 		}
@@ -62,6 +68,11 @@ func testTokenSessionLoss(t *testing.T, direct, psk bool) {
 	reset()
 	require.NoError(t, client.WaitForTunnel(ctx, "acme", ""))
 	require.EqualValues(t, 2, probes.Load(), "one timeout and one successful retry")
+	tr := recovered.Load()
+	require.NotNil(t, tr)
+	require.True(t, tr.Token)
+	require.Equal(t, !direct, tr.WebSocket)
+	require.NotZero(t, tr.DNSExchange.Start)
 	checkSSH(t, ctx, tunnel, listener)
 }
 
