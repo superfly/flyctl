@@ -115,8 +115,71 @@ func TestResourceFlagValidation(t *testing.T) {
 		require.ErrorContains(t, runCreate(e.ctx, &session{}), tc.want, tc.args)
 	}
 
-	e := newEnv(t, newConfigUpdate(), "dev", "--auto-idle", "--no-auto-idle")
-	require.ErrorContains(t, runConfigUpdate(e.ctx, &session{}), "cannot be combined")
+	for _, args := range [][]string{
+		{"--auto-idle", "--no-auto-idle"},
+		{"--auto-idle", "--warm-when-idle"},
+		{"--no-auto-idle", "--warm-when-idle"},
+	} {
+		e := newEnv(t, newConfigUpdate(), append([]string{"dev"}, args...)...)
+		require.ErrorContains(t, runConfigUpdate(e.ctx, &session{}), args[0]+" and "+args[1]+" cannot be combined")
+	}
+
+	e := newEnv(t, newCreate(), "dev", "--no-auto-idle", "--warm-when-idle")
+	require.ErrorContains(t, runCreate(e.ctx, &session{}), "--no-auto-idle and --warm-when-idle cannot be combined")
+
+	e = newEnv(t, newConfigUpdate(), "dev", "--init", "openrc")
+	require.ErrorContains(t, runConfigUpdate(e.ctx, &session{}), `invalid --init "openrc"`)
+}
+
+func TestCreateWarmWhenIdle(t *testing.T) {
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPost {
+			w.WriteHeader(http.StatusCreated)
+		}
+
+		writeJSONResponse(w, map[string]any{"name": "dev"})
+	})
+
+	e := newEnv(t, newCreate(), "dev", "--warm-when-idle", "--skip-console")
+	require.NoError(t, runCreate(e.ctx, testSession(api)))
+	assert.JSONEq(t, `{"name":"dev","config":{"auto_idle":"warm"}}`, api.bodies[0])
+}
+
+func TestConfigUpdateWarmWhenIdle(t *testing.T) {
+	api := newFakeAPI(t, withBackend("sprites_2", func(w http.ResponseWriter, r *http.Request) {
+		ndjsonReply(w, `{"type":"sprite","name":"dev","config":{"auto_idle":"warm"}}`)
+	}))
+
+	e := newEnv(t, newConfigUpdate(), "dev", "--warm-when-idle")
+	require.NoError(t, runConfigUpdate(e.ctx, testSession(api)))
+	assert.JSONEq(t, `{"config":{"auto_idle":"warm"}}`, api.bodies[1])
+	assert.Equal(t, "Updated dev\n", e.out.String())
+}
+
+// --init changes what runs as init only from the next cold start, and says so.
+func TestConfigUpdateInit(t *testing.T) {
+	api := newFakeAPI(t, withBackend("sprites_2", func(w http.ResponseWriter, r *http.Request) {
+		ndjsonReply(w, `{"type":"sprite","name":"dev","config":{"init":"none"}}`)
+	}))
+
+	e := newEnv(t, newConfigUpdate(), "dev", "--init", "none")
+	require.NoError(t, runConfigUpdate(e.ctx, testSession(api)))
+	assert.Equal(t, []string{"GET /v1/sprites/dev", "PUT /v1/sprites/dev"}, api.requests)
+	assert.JSONEq(t, `{"config":{"init":"none"}}`, api.bodies[1])
+	assert.Equal(t, "Updated dev\nThe init change takes effect at the sprite's next cold start.\n", e.out.String())
+
+	e = newEnv(t, newConfigUpdate(), "dev", "--init", "systemd", "--max-cpus", "2")
+	require.NoError(t, runConfigUpdate(e.ctx, testSession(api)))
+	assert.JSONEq(t, `{"config":{"init":"systemd","max_cpus":2}}`, api.bodies[3])
+}
+
+func TestConfigUpdateInitRefusesSprites1(t *testing.T) {
+	api := newFakeAPI(t, withBackend("sprites_1", func(w http.ResponseWriter, r *http.Request) {
+		t.Errorf("unexpected request %s %s", r.Method, r.URL)
+	}))
+
+	e := newEnv(t, newConfigUpdate(), "dev", "--init", "none")
+	require.ErrorContains(t, runConfigUpdate(e.ctx, testSession(api)), "which runs on Sprites 1")
 }
 
 func TestConfigUpdateResources(t *testing.T) {

@@ -2,6 +2,7 @@ package sprites
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -53,11 +54,18 @@ func newCheckpointCreate() *cobra.Command {
 		long = `Save the sprite's current writable filesystem state as a new checkpoint,
 which 'fly sprites restore' can roll back to later. Use --comment to say what
 the checkpoint holds.
+
+Checkpoints are named v1, v2 and so on, unless you give an ID of your own: it
+starts with a letter or digit, then letters, digits, '_', '.', ':' or '-', up
+to 128 bytes, and doesn't start with "cp:". An ID can't be reused. Naming a
+checkpoint needs a Sprites 2 sprite.
 `
 	)
 
-	cmd := newCommand("create [flags]", short, long, runCheckpointCreate)
-	cmd.Args = cobra.NoArgs
+	cmd := newCommand("create [flags] [checkpoint-id]", short, long, runCheckpointCreate)
+	cmd.Args = cobra.MaximumNArgs(1)
+	cmd.Example = `  fly sprites checkpoint create
+  fly sprites checkpoint create before-upgrade --comment "before the Postgres upgrade"`
 
 	flag.Add(cmd,
 		flag.JSONOutput(),
@@ -107,6 +115,28 @@ func consumeProgress(stream progressStream, what string, handle func(*sprites.St
 	}
 }
 
+// ndjsonStream reads a stream of progress messages, one JSON object per
+// line, from an API response body.
+type ndjsonStream struct {
+	body io.ReadCloser
+	dec  *json.Decoder
+}
+
+// Next returns the next message, or io.EOF at the end of the stream.
+func (n *ndjsonStream) Next() (*sprites.StreamMessage, error) {
+	var msg sprites.StreamMessage
+	if err := n.dec.Decode(&msg); err != nil {
+		return nil, err
+	}
+
+	return &msg, nil
+}
+
+// Close closes the response body.
+func (n *ndjsonStream) Close() error {
+	return n.body.Close()
+}
+
 // checkpointResultJSON is what the checkpoint commands that change something
 // print with --json.
 type checkpointResultJSON struct {
@@ -123,7 +153,15 @@ func runCheckpointCreate(ctx context.Context, s *session) error {
 		return err
 	}
 
-	id, err := createCheckpoint(ctx, s, name, flag.GetString(ctx, "comment"))
+	id := flag.FirstArg(ctx)
+	if id != "" {
+		// A Sprites 1 sprite would ignore the ID and take the next vN.
+		if err := s.requireSprites2(ctx, name, "naming a checkpoint"); err != nil {
+			return err
+		}
+	}
+
+	id, err = createCheckpoint(ctx, s, name, id, flag.GetString(ctx, "comment"))
 	if err != nil {
 		return err
 	}
@@ -143,18 +181,29 @@ func runCheckpointCreate(ctx context.Context, s *session) error {
 	return nil
 }
 
-// createCheckpoint checkpoints the sprite and returns the new checkpoint's
-// ID, or "" when the server did not report one. Progress goes to stderr.
-func createCheckpoint(ctx context.Context, s *session, name, comment string) (string, error) {
-	stream, err := s.Client.CreateCheckpointWithComment(ctx, name, comment)
+// createCheckpoint checkpoints the sprite, naming the checkpoint id unless
+// id is "", and returns the new checkpoint's ID as the server reports it.
+// When the server reports none, that is id, which may be "". Progress goes
+// to stderr.
+func createCheckpoint(ctx context.Context, s *session, name, id, comment string) (string, error) {
+	// The SDK's request takes no ID, so this one is built here.
+	body := map[string]any{}
+	if id != "" {
+		body["id"] = id
+	}
+	if comment != "" {
+		body["comment"] = comment
+	}
+
+	resp, err := s.apiStream(ctx, http.MethodPost, spritePath(name, "checkpoint"), body)
 	if err != nil {
 		return "", fmt.Errorf("failed to create checkpoint: %w", err)
 	}
 
+	stream := &ndjsonStream{body: resp.Body, dec: json.NewDecoder(resp.Body)}
+
 	progress := progressOut(ctx)
 	fmt.Fprintln(progress, "Creating checkpoint...")
-
-	var id string
 
 	err = consumeProgress(stream, "checkpoint", func(msg *sprites.StreamMessage) {
 		switch msg.Type {
