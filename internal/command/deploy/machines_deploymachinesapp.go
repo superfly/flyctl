@@ -27,6 +27,7 @@ import (
 	"github.com/superfly/flyctl/helpers"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/buildinfo"
+	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/command/deploy/statics"
 	machcmd "github.com/superfly/flyctl/internal/command/machine"
 	"github.com/superfly/flyctl/internal/flapsutil"
@@ -65,7 +66,7 @@ func (md *machineDeployment) DeployMachinesApp(ctx context.Context) error {
 	if !md.restartOnly && md.staticsUseTigris(ctx) {
 		fullOrg, err := md.uiexClient.GetOrganization(ctx, md.app.Organization.Slug)
 		if err != nil {
-			return err
+			return command.WithLookupTimeout(ctx, "organization", err)
 		}
 
 		md.tigrisStatics = statics.Deployer(md.appConfig, md.app, fullOrg, md.releaseVersion)

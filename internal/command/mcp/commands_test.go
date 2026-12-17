@@ -47,6 +47,7 @@ func testCommand(t *testing.T, cmd *cobra.Command, args ...string) context.Conte
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
+	t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
 
 	require.NoError(t, cmd.Flags().Parse(args))
 	ctx := logger.NewContext(t.Context(), logger.New(os.Stderr, logger.Error, false))

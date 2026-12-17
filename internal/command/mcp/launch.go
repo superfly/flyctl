@@ -182,33 +182,43 @@ func deriveMCPServerName(cmdParts []string, image string) (name string, checkCli
 	return "fly-mcp", false
 }
 
+// A missing file or missing server map is valid for a new entry.
+func (c ConfigPath) serverEntries() (map[string]any, error) {
+	data, err := os.ReadFile(c.Path)
+	if os.IsNotExist(err) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	var config map[string]any
+	if err := unmarshalJSONC(data, &config); err != nil {
+		return nil, fmt.Errorf("failed to parse %s: %w", c.Path, err)
+	}
+	if config == nil {
+		return nil, fmt.Errorf("expected a JSON object in %s", c.Path)
+	}
+	raw, exists := config[c.ConfigName]
+	if !exists {
+		return nil, nil
+	}
+	entries, ok := raw.(map[string]any)
+	if !ok {
+		return nil, fmt.Errorf("%s field exists in %s but is not a map", c.ConfigName, c.Path)
+	}
+
+	return entries, nil
+}
+
 // A launch creates one server entry in every selected client. Only choose
 // a new name for implicit launches, before creating a billable app.
 func availableLaunchName(paths []ConfigPath, base string) (string, error) {
 	used := make(map[string]bool)
 	for _, dest := range paths {
-		data, err := os.ReadFile(dest.Path)
-		if os.IsNotExist(err) {
-			continue
-		}
+		entries, err := dest.serverEntries()
 		if err != nil {
 			return "", err
-		}
-
-		var config map[string]any
-		if err := unmarshalJSONC(data, &config); err != nil {
-			return "", fmt.Errorf("failed to parse %s: %w", dest.Path, err)
-		}
-		if config == nil {
-			return "", fmt.Errorf("expected a JSON object in %s", dest.Path)
-		}
-		raw, exists := config[dest.ConfigName]
-		if !exists {
-			continue
-		}
-		entries, ok := raw.(map[string]any)
-		if !ok {
-			return "", fmt.Errorf("%s field exists in %s but is not a map", dest.ConfigName, dest.Path)
 		}
 		for key := range entries {
 			used[key] = true
@@ -423,10 +433,11 @@ func runLaunch(ctx context.Context) error {
 
 	// Add the MCP server to the MCP client configurations
 	for _, config := range configs {
-		if config.ToolName != "" {
-			args = append(args, "--"+config.ToolName)
-		} else {
+		// Keep the exact Claude file checked for name collisions before launch.
+		if config.ToolName == "" || config.windowsClaude() {
 			args = append(args, "--config", config.Path)
+		} else {
+			args = append(args, "--"+config.ToolName)
 		}
 	}
 
@@ -563,7 +574,7 @@ func launchConfigPaths(ctx context.Context) ([]ConfigPath, error) {
 		configs = append(configs, ConfigPath{Path: abs, ConfigName: "mcpServers"})
 	}
 
-	return configs, nil
+	return resolveClaudeTargets(home, configs)
 }
 
 // absoluteLocalFiles makes the local path of each /path/inside/machine=<local/path>

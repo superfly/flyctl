@@ -3,14 +3,27 @@ package ssh
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"errors"
 	"testing"
+	"time"
 
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
+	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/fly-go/tokens"
+	"github.com/superfly/flyctl/agent/agenttest"
+	"github.com/superfly/flyctl/internal/appconfig"
+	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyutil"
+	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/tracing"
+	"github.com/superfly/flyctl/internal/uiex"
+	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -190,5 +203,53 @@ func TestConsoleTarget(t *testing.T) {
 			want = "explicit"
 		}
 		require.Equal(t, want, consoleTarget(ctx))
+	}
+}
+
+func TestConsoleReusesAppOrganization(t *testing.T) {
+	for _, tc := range []struct {
+		slug, network, wantEstablish string
+	}{
+		{"demo", "blue", "establish renamed blue"},
+		{"personal", "default", "establish personal "},
+	} {
+		t.Run(tc.slug, func(t *testing.T) {
+			agenttest.Start(t, tc.wantEstablish, "")
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			ios, _, _, _ := iostreams.Test()
+			ctx = iostreams.NewContext(ctx, ios)
+			ctx = config.NewContext(ctx, &config.Config{Tokens: new(tokens.Tokens)})
+			ctx = flag.NewContext(appconfig.WithName(ctx, "example"), newConsole().Flags())
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+				GetAppFunc: func(_ context.Context, name string) (*flaps.App, error) {
+					return &flaps.App{Name: name, Network: tc.network, Organization: flaps.AppOrganizationInfo{Slug: tc.slug}}, nil
+				},
+				ListActiveFunc: func(context.Context, string) ([]*fly.Machine, error) {
+					return []*fly.Machine{{ID: "m", State: "started", PrivateIP: "fdaa::1", Config: &fly.MachineConfig{}}}, nil
+				},
+			})
+			lookups := 0
+			ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
+				GetOrganizationFunc: func(_ context.Context, slug string) (*uiex.Organization, error) {
+					lookups++
+					require.Equal(t, 1, lookups)
+					require.Equal(t, tc.slug, slug)
+
+					return &uiex.Organization{ID: "org-id", Slug: "renamed"}, nil
+				},
+			})
+			// Tunnel setup succeeded. Stop at the first SSH operation.
+			reachedSSH := errors.New("reached certificate issuance")
+			ctx = flyutil.NewContextWithClient(ctx, &mock.Client{
+				IssueSSHCertificateFunc: func(_ context.Context, orgID string, _ []string, _ []string, _ *int, _ ed25519.PublicKey) (*fly.IssuedCertificate, error) {
+					require.Equal(t, "org-id", orgID)
+
+					return nil, reachedSSH
+				},
+			})
+			require.ErrorIs(t, runConsole(ctx), reachedSSH)
+			require.Equal(t, 1, lookups)
+		})
 	}
 }

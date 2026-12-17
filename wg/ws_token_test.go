@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -40,6 +42,8 @@ func testKeypair(t *testing.T) (pub, priv string) {
 // an "ok" answer is followed by draining the relay until the gateway is
 // told to drop the connection or the test ends.
 type fakeTokenGateway struct {
+	wireguard    net.Conn // optional UDP connection to a loopback WireGuard device
+	active       atomic.Int32
 	t            *testing.T
 	srv          *httptest.Server
 	pubkeys      []string
@@ -65,7 +69,14 @@ type fakeTokenGateway struct {
 func newFakeTokenGateway(t *testing.T, pubkeys []string, answers []tokenResult) *fakeTokenGateway {
 	t.Helper()
 
-	g := &fakeTokenGateway{t: t, pubkeys: pubkeys, answers: answers, ready: make(chan struct{}, 16), refreshed: make(chan struct{}, 16)}
+	return startTokenGateway(t, &fakeTokenGateway{pubkeys: pubkeys, answers: answers})
+}
+
+func startTokenGateway(t *testing.T, g *fakeTokenGateway) *fakeTokenGateway {
+	t.Helper()
+	g.t = t
+	g.ready = make(chan struct{}, 16)
+	g.refreshed = make(chan struct{}, 16)
 	g.srv = httptest.NewServer(http.HandlerFunc(g.handle))
 	t.Cleanup(g.srv.Close)
 
@@ -123,6 +134,8 @@ func (g *fakeTokenGateway) handle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	g.active.Add(1)
+	defer g.active.Add(-1)
 	g.ready <- struct{}{}
 
 	if g.answers[n].Type != "ok" {
@@ -143,6 +156,21 @@ func (g *fakeTokenGateway) handle(w http.ResponseWriter, r *http.Request) {
 
 // relay drains a session's frames, answering refresh packets.
 func (g *fakeTokenGateway) relay(conn net.Conn) {
+	if g.wireguard != nil {
+		go func() {
+			var packet [2048]byte
+			for {
+				n, err := g.wireguard.Read(packet[4:])
+				if err != nil {
+					return
+				}
+				binary.BigEndian.PutUint32(packet[:4], uint32(n))
+				if _, err = conn.Write(packet[:4+n]); err != nil {
+					return
+				}
+			}
+		}()
+	}
 	pbuf := make([]byte, 2000)
 
 	for {
@@ -152,6 +180,12 @@ func (g *fakeTokenGateway) relay(conn net.Conn) {
 		}
 
 		if !isControlFrame(pkt) {
+			if g.wireguard != nil {
+				if _, err := g.wireguard.Write(pkt); err != nil {
+					return
+				}
+			}
+
 			continue
 		}
 
