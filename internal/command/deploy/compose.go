@@ -151,11 +151,8 @@ func keepComposeConsoleImage(ctx context.Context, appName string) (bool, error) 
 		return *role, nil
 	}
 
-	// Only older releases need the registry heuristic. An explicit
-	// --image can provide a separate console image from any registry.
-	if appImage(ctx, appName, release.ImageRef) == nil {
-		return false, nil
-	}
+	// A separate console image can come from any registry. Compare it
+	// with the services that actually ran in that release.
 	role, err := legacyComposeImage(ctx, appName, release, machines)
 	if err != nil {
 		return false, err
@@ -177,12 +174,12 @@ func legacyComposeImage(ctx context.Context, appName string, release *uiex.Relea
 			return nil, ctx.Err()
 		}
 		if err != nil {
-			return nil, fmt.Errorf("checking the previous Compose service images: %w: %w", err, errUnknownComposeImage)
+			return nil, fmt.Errorf("checking the previous Compose service images: %w", err)
 		}
 		machines = append(machines, retained...)
 	}
-	if role := composeMachineImage(ctx, appName, release, machines); role != nil {
-		return role, nil
+	if role, err := composeMachineImage(release, machines); role != nil || err != nil {
+		return role, err
 	}
 	if release.Config.NonCompose {
 		return nil, nil
@@ -233,7 +230,7 @@ func deployedComposeRelease(ctx context.Context, client uiexutil.Client, appName
 		return nil, ctx.Err()
 	}
 	if err != nil {
-		return nil, fmt.Errorf("checking Compose release history: %w: %w", err, errUnknownComposeImage)
+		return nil, fmt.Errorf("checking Compose release history: %w", err)
 	}
 	for i, r := range history {
 		if r.Status == "complete" || deployed[r.ID] {
@@ -324,11 +321,11 @@ func (md *machineDeployment) restartImage(ctx context.Context, release *uiex.Rel
 	role = release.Config.Build.ComposeProjectImage
 	if role == nil {
 		// Older clients can drop the marker and leave an empty build section.
-		role = composeMachineImage(ctx, md.app.Name, release, machines)
-	}
-	if role == nil && !release.Config.NonCompose {
 		var err error
-		role, err = legacyComposeImage(ctx, md.app.Name, release, machines)
+		role, err = composeMachineImage(release, machines)
+		if err == nil && role == nil && !release.Config.NonCompose {
+			role, err = legacyComposeImage(ctx, md.app.Name, release, machines)
+		}
 		if err != nil {
 			return "", nil, err
 		}
@@ -339,7 +336,7 @@ func (md *machineDeployment) restartImage(ctx context.Context, release *uiex.Rel
 
 // Older releases don't record the image choice. All usable Machines from
 // the selected release must agree before a restart can persist that choice.
-func composeMachineImage(ctx context.Context, appName string, release *uiex.Release, machines []*fly.Machine) *bool {
+func composeMachineImage(release *uiex.Release, machines []*fly.Machine) (*bool, error) {
 	var configs []*fly.MachineConfig
 	for _, m := range machines {
 		if !composeReleaseMachine(m, release) {
@@ -353,39 +350,49 @@ func composeMachineImage(ctx context.Context, appName string, release *uiex.Rele
 	}
 
 	role := composeConfigImage(release.ImageRef, configs)
-	// Without a saved marker, a restart must not turn a legacy external
-	// image into an instruction to build a project Dockerfile.
-	if role != nil && *role && appImage(ctx, appName, release.ImageRef) == nil {
-		return new(false)
+	if len(configs) > 0 && role == nil {
+		return nil, errUnknownComposeImage
+	}
+
+	return role, nil
+}
+
+func composeConfigImage(image string, configs []*fly.MachineConfig) *bool {
+	var role *bool
+	for _, mc := range configs {
+		project := composeProjectImage(image, mc.Containers)
+		if project == nil || (role != nil && *role != *project) {
+			return nil
+		}
+		// Older restarts could register the image of a failed deploy while
+		// cloning the previous Machine. Both must agree on the image's role.
+		if mc.Image != "" && mc.Image != image {
+			actual := composeProjectImage(mc.Image, mc.Containers)
+			if actual == nil || *actual != *project {
+				return nil
+			}
+		}
+		role = project
 	}
 
 	return role
 }
 
-func composeConfigImage(image string, configs []*fly.MachineConfig) *bool {
+func composeProjectImage(image string, containers []*fly.ContainerConfig) *bool {
 	previous, err := reference.ParseNormalizedNamed(image)
 	if err != nil {
 		return nil
 	}
-	var role *bool
-	for _, mc := range configs {
-		project := len(mc.Containers) > 0
-		for _, c := range mc.Containers {
-			if c == nil || c.Image == "" {
-				return nil
-			}
-			if c.Image == mc.Image || matchesComposeImage(previous, c.Image) {
-				project = false
-				break
-			}
-		}
-		if role != nil && *role != project {
+	for _, c := range containers {
+		if c == nil || c.Image == "" {
 			return nil
 		}
-		role = new(project)
+		if matchesComposeImage(previous, c.Image) {
+			return new(false)
+		}
 	}
 
-	return role
+	return new(len(containers) > 0)
 }
 
 // Classify the actual deployment image, including --image and manifest
@@ -438,10 +445,25 @@ func (md *machineDeployment) releaseDefinition() any {
 	}
 }
 
+// A Docker Hub service can be resolved through the mirror or the primary
+// registry. Compare the repository without rewriting the actual image.
+func composeImageName(ref reference.Named) string {
+	switch host := reference.Domain(ref); host {
+	case "registry-1.docker.io", "registry.hub.docker.com", "docker-hub-mirror.fly.io":
+		path := reference.Path(ref)
+		if host == "registry-1.docker.io" && !strings.Contains(path, "/") {
+			path = "library/" + path
+		}
+		return "docker.io/" + path
+	default:
+		return ref.Name()
+	}
+}
+
 // A release can pin a digest while the service still names only the tag.
 func matchesComposeImage(previous reference.Named, service string) bool {
 	ref, err := reference.ParseNormalizedNamed(service)
-	if err != nil || ref.Name() != previous.Name() {
+	if err != nil || composeImageName(ref) != composeImageName(previous) {
 		return false
 	}
 	prevDigest, prevPinned := previous.(reference.Digested)

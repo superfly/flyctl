@@ -829,7 +829,7 @@ func (md *machineDeployment) setImg(ctx context.Context) error {
 	release, err := uiexutil.LatestRelease(ctx, md.uiexClient, md.app.Name)
 	if err == nil && release != nil {
 		md.img, md.composeProjectImage, err = md.restartImage(ctx, release)
-		if md.img != "" || errors.Is(err, errUnknownComposeImage) {
+		if err != nil || md.img != "" {
 			return err
 		}
 	}
@@ -862,7 +862,7 @@ func (md *machineDeployment) setImg(ctx context.Context) error {
 			if mixed {
 				return fmt.Errorf("could not determine the Compose release image from Machines with different images: %w", err)
 			}
-			// A failed lookup doesn't tell us whether an external image had a saved marker.
+			// Without a release to verify, don't infer a project build from an external image alone.
 			role := composeConfigImage(image, fallback)
 			if role == nil || (*role && appImage(ctx, md.app.Name, image) == nil) {
 				return fmt.Errorf("%w: %w", err, errUnknownComposeImage)
