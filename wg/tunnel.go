@@ -290,17 +290,8 @@ func startDevice(cfg *Config, endpointAddr string, tr *TunnelTrace) (*device.Dev
 		return nil, nil, nil, err
 	}
 
-	bind := conn.NewDefaultBind()
-	if tr != nil {
-		observed := &tracedBind{Bind: bind}
-		bind = observed
-		defer func() {
-			if first := observed.first.Load(); first != nil {
-				tr.SocketBind = *first
-			}
-		}()
-	}
-	wgDev := device.NewDevice(tunDev, bind, device.NewLogger(cfg.LogLevel, "(fly-ssh) "))
+	// The Linux route listener requires the concrete default bind.
+	wgDev := device.NewDevice(tunDev, conn.NewDefaultBind(), device.NewLogger(cfg.LogLevel, "(fly-ssh) "))
 
 	wgConf := bytes.NewBuffer(nil)
 	fmt.Fprintf(wgConf, "private_key=%s\n", cfg.LocalPrivateKey.ToHex())
@@ -317,7 +308,15 @@ func startDevice(cfg *Config, endpointAddr string, tr *TunnelTrace) (*device.Dev
 
 		return nil, nil, nil, err
 	}
-	wgDev.Up()
+	// Netstack may already have triggered Up via EventUp. Time the
+	// explicit call without assuming it performed the socket bind.
+	if tr != nil {
+		tr.DeviceUp.Start = time.Now()
+	}
+	upErr := wgDev.Up()
+	if tr != nil {
+		tr.DeviceUp.Finish(upErr)
+	}
 
 	return wgDev, tunDev, gNet, nil
 }

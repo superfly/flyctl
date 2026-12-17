@@ -103,8 +103,8 @@ func TestPersonalAccountsUseDistinctTunnels(t *testing.T) {
 		return &response
 	}
 	const parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
-	// Ensure a fresh UDP tunnel measures the saved peer, endpoint and real
-	// socket bind without claiming a WebSocket connection.
+	// Ensure a fresh UDP tunnel measures the saved peer, endpoint and
+	// device startup without claiming a WebSocket connection.
 	var fresh struct{ Trace *wg.TunnelTrace }
 	reply := personalCommand(t, ctx, srv, "fo1_a", "establish-trace", "personal", "", parent)
 	require.NoError(t, json.Unmarshal([]byte(strings.TrimPrefix(reply, "ok ")), &fresh))
@@ -112,8 +112,8 @@ func TestPersonalAccountsUseDistinctTunnels(t *testing.T) {
 	require.False(t, fresh.Trace.Reused)
 	require.NotZero(t, fresh.Trace.PeerSetup.Start)
 	require.NotZero(t, fresh.Trace.EndpointLookup.Start)
-	require.NotZero(t, fresh.Trace.SocketBind.Start)
-	require.False(t, fresh.Trace.SocketBind.Failed)
+	require.NotZero(t, fresh.Trace.DeviceUp.Start)
+	require.False(t, fresh.Trace.DeviceUp.Failed)
 	require.Zero(t, fresh.Trace.Upgrade)
 
 	require.Equal(t, "a", establish("a", "personal").WireGuardState.Name)
@@ -139,7 +139,7 @@ func TestPersonalAccountsUseDistinctTunnels(t *testing.T) {
 	require.NotZero(t, traced.Trace.PeerID)
 	require.False(t, traced.Trace.Setup.Start.IsZero())
 	require.Zero(t, traced.Trace.PeerSetup)
-	require.Zero(t, traced.Trace.SocketBind)
+	require.Zero(t, traced.Trace.DeviceUp)
 
 	// Control requests still using the alias resolve it with their own tokens.
 	for _, account := range []string{"a", "b"} {

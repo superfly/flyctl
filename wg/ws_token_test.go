@@ -1049,5 +1049,5 @@ func TestTokenConnectCanceledAwaitingResult(t *testing.T) {
 	require.False(t, tr.ProxyListen.Failed)
 	require.True(t, tr.GatewayAuth.Failed)
 	require.Zero(t, tr.GatewayInit)
-	require.Zero(t, tr.SocketBind)
+	require.Zero(t, tr.DeviceUp)
 }
