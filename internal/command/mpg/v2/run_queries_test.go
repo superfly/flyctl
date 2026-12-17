@@ -149,6 +149,7 @@ func TestRunQueriesActive(t *testing.T) {
 		response   machinesAPIResponse
 	}{
 		{"waking", "The cluster is waking up. Please retry shortly.", machinesAPIResponse{503, `{"error":"The cluster is waking up. Please retry shortly."}`}},
+		{"waking 409", "The cluster is waking up. Please retry shortly.", machinesAPIResponse{409, `{"error":"The cluster is waking up. Please retry shortly."}`}},
 		{"no access", "your token doesn't have access", machinesAPIResponse{404, `{"error":"Cluster not found"}`}},
 		{"deleted", "cluster mpg-123 has been deleted", machinesAPIResponse{410, `{"error":"This cluster has been deleted"}`}},
 		{"not JSON", "the API returned status 502: <html>bad gateway</html>", machinesAPIResponse{502, "<html>bad\ngateway</html>"}},
