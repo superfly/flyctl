@@ -722,7 +722,7 @@ func deployToMachines(
 	status.OrgSlug = app.Organization.Slug
 	status.AppID = fmt.Sprint(app.InternalNumericID)
 	status.OrgID = fmt.Sprint(app.Organization.InternalNumericID)
-	status.Image = img.String()
+	status.Image = img.Tag
 	status.Strategy = cfg.DeployStrategy()
 	if flag.GetString(ctx, "strategy") != "" {
 		status.Strategy = flag.GetString(ctx, "strategy")
@@ -768,7 +768,7 @@ func deployToMachines(
 
 	args := MachineDeploymentArgs{
 		App:                   app,
-		DeploymentImage:       img.String(),
+		DeploymentImage:       img.Tag,
 		Strategy:              flag.GetString(ctx, "strategy"),
 		EnvFromFlags:          flag.GetStringArray(ctx, "env"),
 		PrimaryRegionFlag:     status.PrimaryRegion,
