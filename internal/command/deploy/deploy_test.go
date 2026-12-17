@@ -552,6 +552,7 @@ func (testBuildkitControl) Session(stream control.Control_SessionServer) error {
 	return stream.Context().Err()
 }
 
+// Ensure private BuildKit uses WireGuard even on builder recovery, and direct endpoints honor --wg=false.
 func TestDeployBuildkitWireguard(t *testing.T) {
 	makeTerminalLoggerQuiet(t)
 	t.Setenv("BUILDKIT_ADDR", "")
@@ -559,6 +560,7 @@ func TestDeployBuildkitWireguard(t *testing.T) {
 		name       string
 		flags      []string
 		wantLookup bool
+		missingApp bool
 		direct     bool
 		infoErr    error
 		imageEnv   string
@@ -569,6 +571,7 @@ func TestDeployBuildkitWireguard(t *testing.T) {
 		{name: "image environment without buildkit flag", flags: []string{"--wg=false"}, imageEnv: "custom/buildkit", wantAdvice: "omit --buildkit and --buildkit-image and unset BUILDKIT_IMAGE to use the HTTPS remote builder with --wg=false"},
 		{name: "image flag", flags: []string{"--wg=false", "--buildkit-image=custom/buildkit"}, wantAdvice: "omit --buildkit and --buildkit-image and unset BUILDKIT_IMAGE to use the HTTPS remote builder with --wg=false"},
 		{name: "enabled by default", flags: []string{"--buildkit"}, wantLookup: true},
+		{name: "missing builder retry", flags: []string{"--buildkit"}, wantLookup: true, missingApp: true},
 		{name: "direct connection", flags: []string{"--buildkit", "--wg=false"}, direct: true},
 		{name: "failed direct connection", flags: []string{"--buildkit", "--wg=false"}, direct: true, infoErr: errors.New("direct endpoint unavailable")},
 	} {
@@ -601,6 +604,7 @@ func TestDeployBuildkitWireguard(t *testing.T) {
 			server := inmem.NewServer()
 			server.CreateApp(&fly.App{Name: "test-basic", Organization: fly.Organization{Slug: "my-org"}})
 			ctx = flyutil.NewContextWithClient(ctx, server.Client())
+			lookups := 0
 			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
 				GetAppFunc: func(context.Context, string) (*flaps.App, error) {
 					return &flaps.App{Name: "test-basic", Organization: flaps.AppOrganizationInfo{Slug: "my-org", InternalNumericID: 7}}, nil
@@ -608,6 +612,10 @@ func TestDeployBuildkitWireguard(t *testing.T) {
 				ListAppsFunc: func(_ context.Context, req flaps.ListAppsRequest) ([]flaps.App, error) {
 					require.True(t, tc.wantLookup, "unexpected private builder lookup")
 					require.Equal(t, "remote-docker-builder", req.AppRole)
+					lookups++
+					if tc.missingApp && lookups == 1 {
+						return nil, errors.New("Could not find App")
+					}
 					return []flaps.App{{Name: "fly-builder-test", Organization: flaps.AppOrganizationInfo{Slug: "builder-org"}}}, nil
 				},
 			})
