@@ -570,9 +570,9 @@ func printDeploySuccess(ctx context.Context, appConfig *appconfig.Config, assign
 }
 
 // Changing the builder transport cannot fix a failed RUN step or a registry
-// timeout after the build. Never start a new build after cancellation.
+// transport failure after the build. Never start a new build after cancellation.
 func canRetryBuild(ctx context.Context, err error) bool {
-	return ctx.Err() == nil && !imgsrc.IsBuildFailure(err) && !errors.Is(err, imgsrc.ErrRegistryBlobTimeout)
+	return ctx.Err() == nil && !imgsrc.IsBuildFailure(err) && !imgsrc.IsRegistryBlobTransportError(err)
 }
 
 // httpsFailoverError picks the error to report when a build failed over

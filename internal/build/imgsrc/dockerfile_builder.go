@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -578,6 +579,10 @@ func pushToFlyWithDigest(ctx context.Context, docker *dockerclient.Client, strea
 	metrics.Status(ctx, "image_push", err == nil)
 
 	if err != nil {
+		// Docker can also return the upload URL in an HTTP error outside the stream.
+		if message := err.Error(); uploadURL.MatchString(message) {
+			err = errors.New(uploadURL.ReplaceAllString(message, "[registry upload]"))
+		}
 		return "", errors.Wrap(err, "error pushing image to registry")
 	}
 	defer pushResp.Close() // skipcq: GO-S2307
@@ -598,6 +603,9 @@ func pushToFlyWithDigest(ctx context.Context, docker *dockerclient.Client, strea
 			if registryBlobHeaderTimeout(msgerr.Message, tag) {
 				// Don't forward the upload URL (including its state) to logs or traces.
 				return "", ErrRegistryBlobTimeout
+			}
+			if registryLayerWriteFailed(msgerr.Message, tag) {
+				return "", ErrRegistryLayerWrite
 			}
 			if registryBlobRequest(err, tag) {
 				return "", errRegistryBlobBadGateway
@@ -629,7 +637,7 @@ func pushDeploymentImage(ctx context.Context, docker *dockerclient.Client, strea
 		reason = "Registry returned 502 for a blob."
 	case registryCredentialExpired(err):
 		reason = "Registry credential expired during the image push."
-	case registryPushResponseClosed(err):
+	case registryPushResponseClosed(err), errors.Is(err, ErrRegistryLayerWrite):
 		reason = "Registry connection closed during the image push."
 	default:
 		return image, pushed, err
@@ -638,10 +646,10 @@ func pushDeploymentImage(ctx context.Context, docker *dockerclient.Client, strea
 	switch {
 	case opts.ImageLabel == "" && deploymentLabel(opts.Tag):
 		fmt.Fprintln(streams.ErrOut, reason, "Retrying image push once.")
-		timeout := errors.Is(err, ErrRegistryBlobTimeout)
+		firstErr := err
 		pushed, err = pushToFlyWithDigest(ctx, docker, streams, opts.Tag)
-		if timeout && err != nil {
-			return image, "", fmt.Errorf("%w (retry failed: %w)", ErrRegistryBlobTimeout, err)
+		if err != nil && IsRegistryBlobTransportError(firstErr) {
+			return image, "", fmt.Errorf("%w (retry failed: %w)", firstErr, err)
 		}
 	case opts.ImageLabel != "" && imageID != "":
 		fmt.Fprintln(streams.ErrOut, reason, "Retrying the image built by digest.")
@@ -662,8 +670,17 @@ func pushDeploymentImage(ctx context.Context, docker *dockerclient.Client, strea
 // Switching builder transports must not restart the build or the retry budget.
 var ErrRegistryBlobTimeout = errors.New("registry blob request timed out awaiting response headers")
 
+// ErrRegistryLayerWrite marks a closed connection while uploading a built layer.
+var ErrRegistryLayerWrite = errors.New("registry connection closed while writing an image layer")
+
+// IsRegistryBlobTransportError identifies failures that must not restart the
+// build or fall back to a different image after the push attempt.
+func IsRegistryBlobTransportError(err error) bool {
+	return errors.Is(err, ErrRegistryBlobTimeout) || errors.Is(err, ErrRegistryLayerWrite)
+}
+
 var errRegistryBlobBadGateway = errors.New("registry returned 502 for a blob")
-var uploadURL = regexp.MustCompile(`(?i)https?://[^"\\\s]+/blobs/uploads/[^"\\\s]*`)
+var uploadURL = regexp.MustCompile(`(?i)https?://[^"\\\s]+(?:/blobs/uploads/|\?_state=)[^"\\\s]*`)
 
 // Docker reports the upload digest as a query parameter, usually URL-escaped.
 var layerUpload = regexp.MustCompile(`^[a-zA-Z0-9_-]+\?(?:_state=[a-zA-Z0-9_-]+(?:=|%3[Dd]){0,2}&)?digest=sha256(?::|%3[Aa])([a-f0-9]{64})$`)
@@ -694,6 +711,40 @@ func registryBlobHeaderTimeout(message, tag string) bool {
 	match := layerUpload.FindStringSubmatch(upload)
 
 	return match != nil && layer == "sha256:"+match[1]
+}
+
+func registryLayerWriteFailed(message, tag string) bool {
+	request, connection, ok := strings.Cut(message, `": write tcp `)
+	if !ok {
+		return false
+	}
+	endpoints, cause, ok := strings.Cut(connection, ": ")
+	if !ok {
+		return false
+	}
+	switch cause {
+	case "write: broken pipe", "write: connection reset by peer", "use of closed network connection":
+	default:
+		return false
+	}
+	local, peer, ok := strings.Cut(endpoints, "->")
+	if !ok {
+		return false
+	}
+	for _, endpoint := range []string{local, peer} {
+		addr, err := netip.ParseAddrPort(endpoint)
+		if err != nil || addr.Port() == 0 || addr.Addr().Zone() != "" {
+			return false
+		}
+	}
+	ref, err := name.NewTag(tag, name.StrictValidation)
+	if err != nil || ref.RegistryStr() != registryAuth("").ServerAddress {
+		return false
+	}
+	base := "https://" + ref.RegistryStr() + "/v2/" + ref.RepositoryStr() + "/blobs/uploads/"
+	upload, ok := strings.CutPrefix(request, `failed to copy: failed to do request: Put "`+base)
+
+	return ok && layerUpload.MatchString(upload)
 }
 
 func registryCredentialExpired(err error) bool {
