@@ -21,12 +21,20 @@ type TunnelTrace struct {
 	TunnelID, PeerID                     [16]byte
 	WebSocket, Token, Reused             bool
 	HandshakeRetry                       bool
-	LastHandshake                        *int64 // Unix seconds, zero means never
+	LastHandshake                        *int64                   // Unix seconds, zero means never
+	OrganizationLookup                   *OrganizationLookupTrace `json:",omitempty"`
 	Setup, Upgrade, DNSDial, DNSExchange TracePhase
 
 	PeerSetup, EndpointLookup, ProxyListen TracePhase `json:",omitzero"`
 	GatewayHello, GatewayAuth, GatewayInit TracePhase `json:",omitzero"`
 	DeviceStart, SocketBind                TracePhase `json:",omitzero"`
+}
+
+// OrganizationLookupTrace records successful HTTP milestones across all
+// attempts. Reused connections can skip DNS, connect and TLS entirely.
+type OrganizationLookupTrace struct {
+	TracePhase
+	DNS, TCP, TLS, GotConn, WroteRequest, FirstByte bool
 }
 
 type TracePhase struct {
