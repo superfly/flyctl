@@ -180,3 +180,15 @@ func TestSelectContainer(t *testing.T) {
 		})
 	}
 }
+
+// Ensure an explicit SSH destination is distinguishable from the selected Machine without recording it.
+func TestConsoleTarget(t *testing.T) {
+	for _, args := range [][]string{nil, {"--address", "private.example"}, {"private.example"}} {
+		ctx, _ := sshFlagContext(t, args...)
+		want := "selected_machine"
+		if len(args) > 0 {
+			want = "explicit"
+		}
+		require.Equal(t, want, consoleTarget(ctx))
+	}
+}

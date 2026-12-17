@@ -7,6 +7,7 @@ import (
 	"net"
 	"syscall"
 
+	"github.com/superfly/flyctl/internal/flag"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -51,4 +52,12 @@ func consoleFailureKind(err error) string {
 	default:
 		return "other"
 	}
+}
+
+// Mirror lookupAddressAndContainer without exporting an address or hostname.
+func consoleTarget(ctx context.Context) string {
+	if flag.GetString(ctx, "address") != "" || len(flag.Args(ctx)) > 0 {
+		return "explicit"
+	}
+	return "selected_machine"
 }
