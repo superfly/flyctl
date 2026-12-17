@@ -226,7 +226,7 @@ func runConsole(ctx context.Context) error {
 		err = tracing.WithWorkflowErrorFallback(fmt.Errorf("get app: %w", command.AppLookupError(ctx, appName, err)), code)
 		finishSetup(err)
 
-		return err
+		return consoleFailure(ctx, "app_lookup", err)
 	}
 
 	org, err := uiexutil.AppOrganization(setupCtx, app)
@@ -234,13 +234,13 @@ func runConsole(ctx context.Context) error {
 		err = tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorOrganizationLookup)
 		finishSetup(err)
 
-		return err
+		return consoleFailure(ctx, "organization_lookup", err)
 	}
 
 	agentclient, dialer, err := agent.BringUpAgentOrgSlug(setupCtx, client, app.Organization.Slug, flapsutil.NetworkName(app), quiet(ctx))
 	finishSetup(err)
 	if err != nil {
-		return err
+		return consoleFailure(ctx, "agent_setup", err)
 	}
 
 	var container string
@@ -251,7 +251,7 @@ func runConsole(ctx context.Context) error {
 		return address, err
 	})
 	if err != nil {
-		return err
+		return consoleFailure(ctx, "select_machine", err)
 	}
 
 	// TODO: eventually remove the exception for sh and bash.
@@ -283,7 +283,7 @@ func runConsole(ctx context.Context) error {
 	if err != nil {
 		captureError(ctx, err, app)
 
-		return err
+		return consoleFailure(ctx, "connect_ssh", err)
 	}
 
 	target := SessionTarget{Container: params.Container, Machine: params.Machine}
@@ -291,7 +291,7 @@ func runConsole(ctx context.Context) error {
 	if err := Console(ctx, sshc, cmd, allocPTY, target); err != nil {
 		captureError(ctx, err, app)
 
-		return relayRemoteExit(err)
+		return relayRemoteExit(consoleFailure(ctx, "open_session", err))
 	}
 
 	return nil
