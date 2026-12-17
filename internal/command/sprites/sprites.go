@@ -56,6 +56,7 @@ to use a Sprites API token instead.
 		newAutomations(),
 		newGrants(),
 		newConnectors(),
+		newFlyNetwork(),
 		newAPI(),
 		newUsage(),
 		newLabels(),
