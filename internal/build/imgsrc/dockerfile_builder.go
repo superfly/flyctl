@@ -508,6 +508,7 @@ func runBuildKitBuild(ctx context.Context, docker *dockerclient.Client, opts Ima
 
 	// Build the image.
 	statusCh := make(chan *client.SolveStatus)
+	buildCtx := ctx
 	eg, ctx := errgroup.WithContext(ctx)
 	eg.Go(newDisplay(statusCh))
 	var imageID string
@@ -531,7 +532,7 @@ func runBuildKitBuild(ctx context.Context, docker *dockerclient.Client, opts Ima
 		)
 
 		options.Ref = identity.NewID()
-		res, err := bc.Solve(ctx, nil, options, statusCh)
+		res, err := bc.Solve(withSolveContexts(ctx, buildCtx), nil, options, statusCh)
 		if err != nil {
 			if remoteHTTPS && ctx.Err() == nil && opts.ImageLabel == "" && deploymentLabel(opts.Tag) && solveDisconnected(err) {
 				imageID = completedDockerSolve(ctx, dialer, docker, options.Ref, opts.Tag)

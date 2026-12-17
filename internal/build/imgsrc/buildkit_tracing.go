@@ -2,6 +2,7 @@ package imgsrc
 
 import (
 	"context"
+	"errors"
 
 	"github.com/superfly/flyctl/internal/tracing"
 	"go.opentelemetry.io/otel/attribute"
@@ -42,6 +43,35 @@ func (t buildkitTracer) Start(ctx context.Context, name string, opts ...trace.Sp
 	return ctx, span
 }
 
+type solveContextKey struct{}
+type solveContexts struct {
+	caller, group context.Context
+}
+
+// The build and display share an errgroup. BuildKit creates its own child
+// contexts below it. Keep both boundaries observable until the RPC returns.
+func withSolveContexts(group, caller context.Context) context.Context {
+	return context.WithValue(group, solveContextKey{}, solveContexts{caller: caller, group: group})
+}
+
+func solveContextState(ctx context.Context) string {
+	cause := context.Cause(ctx)
+	switch {
+	case cause == nil:
+		return "active"
+	case errors.Is(cause, context.DeadlineExceeded):
+		return "deadline"
+	case errors.Is(cause, context.Canceled):
+		switch cause.Error() {
+		case "interrupt signal received", "terminated signal received", "aborted by user":
+			return "interrupted"
+		}
+		return "canceled"
+	default:
+		return "failure"
+	}
+}
+
 type buildkitSolveSpan struct {
 	trace.Span
 	ctx context.Context
@@ -55,6 +85,13 @@ func (s buildkitSolveSpan) SetAttributes(attrs ...attribute.KeyValue) {
 		if attr.Key == "rpc.response.status_code" {
 			switch attr.Value.AsString() {
 			case "CANCELLED", "DEADLINE_EXCEEDED":
+				// Observe these before errgroup.Wait cancels the group on every exit.
+				if parents, ok := s.ctx.Value(solveContextKey{}).(solveContexts); ok {
+					s.Span.SetAttributes(
+						attribute.String("buildkit.solve.caller_context", solveContextState(parents.caller)),
+						attribute.String("buildkit.solve.group_context", solveContextState(parents.group)),
+					)
+				}
 				source := "rpc_status"
 				if len(tracing.RecordCancellation(s.ctx, s.Span)) > 0 {
 					source = "client_context"
