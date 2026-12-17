@@ -54,13 +54,19 @@ func observeBuilderHTTP(ctx context.Context, span trace.Span) (context.Context, 
 	return httptrace.WithClientTrace(ctx, hooks), func(err error) {
 		mu.Lock()
 		defer mu.Unlock()
+		result := builderRequestResult(err)
+		// The Info decoder drops the error chain. Use the request's own
+		// cancellation signal only for a failed response read.
+		if result == "response_read" && ctx.Err() != nil {
+			result = builderRequestResult(ctx.Err())
+		}
 		span.SetAttributes(attribute.Int("builder.http.connections", connections),
 			attribute.Int("builder.http.reused", reused),
 			attribute.Int("builder.http.write_callbacks", writes),
 			attribute.Int("builder.http.write_errors", writeErrors),
 			attribute.Int("builder.http.first_bytes", firstBytes),
 			attribute.Int64("builder.http.elapsed_ms", time.Since(start).Milliseconds()),
-			attribute.String("builder.http.result", builderRequestResult(err)))
+			attribute.String("builder.http.result", result))
 		if deadline, ok := ctx.Deadline(); ok {
 			span.SetAttributes(attribute.Int64("builder.http.budget_ms", max(0, deadline.Sub(start).Milliseconds())))
 		}
@@ -99,6 +105,9 @@ func builderRequestResult(err error) string {
 func depotAttemptResult(err error) string {
 	if err == nil {
 		return "ok"
+	}
+	if errors.Is(err, errDepotWorkerDeadline) {
+		return "deadline"
 	}
 	// A closing client connection can carry Canceled. Both Solve and
 	// Status can report this loss, so the status alone cannot name the RPC.

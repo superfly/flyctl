@@ -11,6 +11,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	dockerclient "github.com/docker/docker/client"
@@ -89,6 +90,7 @@ func TestDepotGRPCResults(t *testing.T) {
 		{status.Error(codes.Canceled, "grpc: the client connection is closing"), "connection_lost"},
 		{status.Error(codes.Canceled, "context canceled"), "canceled"},
 		{status.Error(codes.DeadlineExceeded, "deadline"), "deadline"},
+		{fmt.Errorf("%w: %w", errDepotWorkerDeadline, errors.New("worker pending")), "deadline"},
 		{status.Error(codes.Unavailable, "unrelated"), "other"},
 	} {
 		require.Equal(t, tc.want, depotAttemptResult(tc.err), tc.err.Error())
@@ -128,6 +130,44 @@ func TestBuilderClientErrors(t *testing.T) {
 			require.Equal(t, tc.heartbeat, builderRequestResult(err))
 			_, err = docker.Info(t.Context())
 			require.Equal(t, tc.info, builderRequestResult(err))
+		})
+	}
+}
+
+// Ensure a stalled Docker Info body preserves cancellation and timeout
+// even though the SDK returns a formatted decoder error without a cause.
+func TestBuilderInfoBodyCancellation(t *testing.T) {
+	for _, want := range []string{"deadline", "canceled"} {
+		t.Run(want, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				rec := tracetest.NewSpanRecorder()
+				provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
+				defer provider.Shutdown(context.Background())
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				ctx, span := provider.Tracer("test").Start(ctx, "docker.info")
+				ctx, finish := observeBuilderHTTP(ctx, span)
+				client := &http.Client{Transport: builderTransport(func(req *http.Request) (*http.Response, error) {
+					reader, writer := io.Pipe()
+					go func() {
+						<-req.Context().Done()
+						_ = writer.CloseWithError(req.Context().Err())
+					}()
+					if want == "canceled" {
+						time.AfterFunc(time.Second, cancel)
+					}
+
+					return &http.Response{Request: req, StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: reader}, nil
+				})}
+				docker, err := dockerclient.NewClientWithOpts(dockerclient.WithHost("tcp://builder.invalid:2375"), dockerclient.WithHTTPClient(client), dockerclient.WithVersion("1.47"))
+				require.NoError(t, err)
+				defer docker.Close()
+				_, err = docker.Info(ctx)
+				require.Error(t, err)
+				finish(err)
+				span.End()
+				require.Contains(t, span.(sdktrace.ReadOnlySpan).Attributes(), attribute.String("builder.http.result", want))
+			})
 		})
 	}
 }
