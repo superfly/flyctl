@@ -595,9 +595,27 @@ func (state *launchState) createApp(ctx context.Context) (*fly.App, error) {
 		Org:  org.Slug,
 	}, state.appNameSource())
 	if flaps.IsNameTakenError(err) && appNameIsDerived(state.PlanSource) {
+		// A fast name check can miss an app we can deploy to. Give it the
+		// normal replication wait before creating a second app.
+		if state.tentativeAppName {
+			_, lookupErr := flapsutil.ClientFromContext(ctx).GetApp(ctx, state.Plan.AppName)
+			switch {
+			case lookupErr == nil:
+				if err := confirmNewApp(ctx, state.Plan.AppName); err != nil {
+					return nil, err
+				}
+			case errors.Is(lookupErr, flaps.ErrFlapsNotFound):
+				// Creation says the name is taken, but we still can't tell
+				// whether it's ours. Preserve the conflict instead of guessing.
+				return nil, err
+			case !flapsutil.IsAuthorizationError(lookupErr):
+				return nil, lookupErr
+			}
+		}
+
 		// The name came from the directory, not from the user, and app names
 		// are global: pick a free one instead of failing the launch.
-		if name, ok := findFreeAppName(ctx, state.Plan.AppName); ok {
+		if name, ok := findFreeAppName(flaps.WithAppNameCheck(ctx), state.Plan.AppName); ok {
 			fmt.Fprintf(iostreams.FromContext(ctx).ErrOut,
 				"App name %q is already taken, so this app is called %q instead. Use --name to choose one.\n",
 				state.Plan.AppName, name)
