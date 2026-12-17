@@ -19,6 +19,45 @@ import (
 	"github.com/superfly/flyctl/internal/flyerr"
 )
 
+// Ensure a reset during app creation only retries the same name after a confirmed 404.
+func TestAppCreateStreamReset(t *testing.T) {
+	for _, tc := range []struct {
+		status, attempts, exit int
+	}{
+		{http.StatusNotFound, 2, 0},
+		{http.StatusOK, 1, 1},
+		{http.StatusForbidden, 1, 1},
+		{http.StatusUnauthorized, 1, 1},
+	} {
+		t.Run(http.StatusText(tc.status), func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != "GET" || r.URL.Path != "/v1/apps/test-app" {
+					t.Errorf("unexpected probe: %s %s", r.Method, r.URL.Path)
+				}
+				w.WriteHeader(tc.status)
+				fmt.Fprint(w, `{"name":"test-app"}`)
+			}))
+			defer server.Close()
+			t.Setenv("FLY_FLAPS_BASE_URL", server.URL)
+			bin := filepath.Join(t.TempDir(), "fly")
+			require.NoError(t, os.WriteFile(bin, []byte(`#!/bin/sh
+[ "$*" = "apps create test-app --org test-org --machines" ] || exit 2
+[ -f attempted ] && exit 0
+echo 'Error: Post "https://api.machines.dev/v1/apps?wait=true": stream error: stream ID 1; INTERNAL_ERROR; received from peer' >&2
+echo yes > attempted
+exit 1
+`), 0700))
+			f := newLocalEnv(t, bin)
+			f.orgSlug = "test-org"
+			f.Setenv("FLY_FLAPS_BASE_URL", server.URL)
+			f.Setenv("FLY_ACCESS_TOKEN", "fake")
+			result := f.createAppMachines("test-app", 0)
+			require.Equal(t, tc.exit, result.ExitCode())
+			require.Len(t, f.history.snapshot(), tc.attempts)
+		})
+	}
+}
+
 func TestAppCleanupReportsTimeoutBeforePackageDeadline(t *testing.T) {
 	const fakeFlyEnv = "FLY_PREFLIGHT_FAKE_CLEANUP_BINARY"
 	if fakeFly := os.Getenv(fakeFlyEnv); fakeFly != "" {
