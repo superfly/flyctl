@@ -301,7 +301,15 @@ func (s *server) buildTunnel(ctx context.Context, org *fly.Organization, reestab
 		}
 	} else {
 		var state *wg.WireGuardState
-		if state, err = wireguard.StateForOrg(ctx, client, org.ID, org.Slug, os.Getenv("FLY_AGENT_WG_REGION"), "", reestablish, network); err != nil {
+		tr := wg.TunnelTraceFromContext(ctx)
+		if tr != nil {
+			tr.PeerSetup.Start = time.Now()
+		}
+		state, err = wireguard.StateForOrg(ctx, client, org.ID, org.Slug, os.Getenv("FLY_AGENT_WG_REGION"), "", reestablish, network)
+		if tr != nil {
+			tr.PeerSetup.Finish(err)
+		}
+		if err != nil {
 			return
 		}
 

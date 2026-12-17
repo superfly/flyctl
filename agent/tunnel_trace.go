@@ -80,7 +80,15 @@ func finishTunnelSpan(ctx context.Context, verb string, tr *wg.TunnelTrace, err 
 		child.End(trace.WithTimestamp(p.Start.Add(p.Duration)))
 	}
 	phase("wireguard.tunnel.setup", tr.Setup)
+	phase("wireguard.peer.setup", tr.PeerSetup)
+	phase("wireguard.endpoint.lookup", tr.EndpointLookup)
+	phase("wireguard.proxy.listen", tr.ProxyListen)
 	phase("wireguard.websocket.upgrade", tr.Upgrade)
+	phase("wireguard.gateway.hello", tr.GatewayHello)
+	phase("wireguard.gateway.auth", tr.GatewayAuth)
+	phase("wireguard.gateway.init", tr.GatewayInit)
+	phase("wireguard.device.start", tr.DeviceStart)
+	phase("wireguard.socket.bind", tr.SocketBind)
 	phase("wireguard.dns.dial", tr.DNSDial)
 	phase("wireguard.dns.exchange", tr.DNSExchange)
 }

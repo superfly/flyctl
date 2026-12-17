@@ -62,7 +62,7 @@ func TestProbeAfterGatewayLostSession(t *testing.T) {
 	}()
 
 	state := &WireGuardState{LocalPublic: pub, LocalPrivate: priv, Peer: fly.CreatedWireGuardPeer{Pubkey: gwPub, Peerip: "fdaa:1:1::101"}}
-	tunnel, err := newTunnel(state, state.TunnelConfig(), "127.0.0.1:"+port, nil)
+	tunnel, err := newTunnel(state, state.TunnelConfig(), "127.0.0.1:"+port, nil, nil)
 	require.NoError(t, err)
 	defer tunnel.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 16*time.Second)
@@ -132,7 +132,7 @@ func localProbeTunnel(t *testing.T) *Tunnel {
 	// Keep DNS inside the tunnel's own TCP stack.
 	cfg := state.TunnelConfig()
 	cfg.DNS = cfg.LocalNetwork.IP
-	tunnel, err := newTunnel(state, cfg, sink.LocalAddr().String(), nil)
+	tunnel, err := newTunnel(state, cfg, sink.LocalAddr().String(), nil, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = tunnel.Close() })
 
