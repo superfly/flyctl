@@ -22,8 +22,9 @@ func TestCanRetryBuild(t *testing.T) {
 	runFailed := pkgerrors.Wrap(&gatewaypb.ExitError{ExitCode: 1}, `process "/bin/sh -c npm run build" did not complete successfully`)
 	assert.False(t, canRetryBuild(ctx, pkgerrors.Wrap(runFailed, "error building")))
 
-	// A registry timeout has already had its one chance to recover the push.
+	// A registry transport error has already had its one chance to recover the push.
 	assert.False(t, canRetryBuild(ctx, pkgerrors.Wrap(imgsrc.ErrRegistryBlobTimeout, "push failed")))
+	assert.False(t, canRetryBuild(ctx, pkgerrors.Wrap(imgsrc.ErrRegistryLayerWrite, "push failed")))
 
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
