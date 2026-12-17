@@ -143,7 +143,7 @@ func dialGatewayWebsocket(dialCtx, lifetimeCtx context.Context, endpoint, server
 		subprotocols = []string{wsBinarySubprotocol}
 	}
 
-	tr := tunnelTrace(dialCtx)
+	tr := TunnelTraceFromContext(dialCtx)
 	if tr != nil {
 		header.Set("traceparent", tr.parent)
 		tr.Upgrade.Start = time.Now()
@@ -187,6 +187,10 @@ func dialGatewayWebsocket(dialCtx, lifetimeCtx context.Context, endpoint, server
 	defer stop()
 	defer cancel()
 	typ, first, err := ws.Read(helloCtx)
+	if tr != nil {
+		tr.GatewayHello.Start = start
+		tr.GatewayHello.Finish(err)
+	}
 	if err != nil {
 		_ = ws.CloseNow()
 		if cause := context.Cause(helloCtx); cause != nil {
@@ -384,14 +388,21 @@ func (wswg *WsWgProxy) connect(dialCtx, lifetimeCtx context.Context, endpoint, s
 	}
 
 	var reprovisioned *TokenProvision
+	tr := TunnelTraceFromContext(dialCtx)
 
 	if wswg.auth != nil {
 		// The established tunnel belongs to lifetimeCtx. During authentication
 		// a canceled dial must also interrupt a blocked read or write.
 		stop := context.AfterFunc(dialCtx, func() { _ = wsConn.Close() })
+		if tr != nil {
+			tr.GatewayAuth.Start = time.Now()
+		}
 		prov, err := tokenExchange(wsConn, wswg.auth, token)
 		if !stop() || dialCtx.Err() != nil {
 			err = context.Cause(dialCtx)
+		}
+		if tr != nil {
+			tr.GatewayAuth.Finish(err)
 		}
 		if err != nil {
 			_ = wsConn.Close()
@@ -423,7 +434,14 @@ func (wswg *WsWgProxy) connect(dialCtx, lifetimeCtx context.Context, endpoint, s
 		var magic [4]byte
 		binary.BigEndian.PutUint32(magic[:], 0x2FACED77)
 
-		if _, err = wsConn.Write(magic[:]); err != nil {
+		if tr != nil {
+			tr.GatewayInit.Start = time.Now()
+		}
+		_, err = wsConn.Write(magic[:])
+		if tr != nil {
+			tr.GatewayInit.Finish(err)
+		}
+		if err != nil {
 			_ = wsConn.Close()
 
 			return fmt.Errorf("write websocket magic: %w", err)
@@ -685,7 +703,14 @@ func websocketConnect(dialCtx, lifetimeCtx context.Context, endpoint string) (in
 // token exchange; wswg.prov holds the latest provision). Nothing runs yet:
 // the caller inspects the proxy, installs callbacks, and then calls start.
 func websocketConnectAuth(dialCtx, lifetimeCtx context.Context, endpoint string, auth *TokenAuth) (*WsWgProxy, error) {
+	tr := TunnelTraceFromContext(dialCtx)
+	if tr != nil {
+		tr.ProxyListen.Start = time.Now()
+	}
 	wswg, err := NewWsWgProxy()
+	if tr != nil {
+		tr.ProxyListen.Finish(err)
+	}
 	if err != nil {
 		return nil, err
 	}

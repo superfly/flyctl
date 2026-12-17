@@ -963,6 +963,7 @@ func TestDialWebsocketNegotiatesTokenFraming(t *testing.T) {
 	}
 }
 
+// Ensure the gateway hello is measured even when negotiation falls back to the opcode.
 func TestTokenDialWithoutResponseSubprotocol(t *testing.T) {
 	hello := []byte{0, 0, 0, 1, '{'}
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -977,8 +978,11 @@ func TestTokenDialWithoutResponseSubprotocol(t *testing.T) {
 	defer server.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
+	ctx, tr := WithTunnelTrace(ctx, testTraceparent)
 	conn, err := dialGatewayWebsocket(ctx, ctx, server.Listener.Addr().String(), "", false, "token")
 	require.NoError(t, err)
+	require.NotZero(t, tr.GatewayHello.Start)
+	require.False(t, tr.GatewayHello.Failed)
 	defer conn.Close()
 	buf := make([]byte, len(hello))
 	_, err = io.ReadFull(conn, buf)
@@ -986,6 +990,7 @@ func TestTokenDialWithoutResponseSubprotocol(t *testing.T) {
 	require.Equal(t, hello, buf)
 }
 
+// Ensure a silent token gateway fails after the upgrade and before authentication.
 func TestTokenDialSilentGateway(t *testing.T) {
 	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ws, err := websocket.Accept(w, r, &websocket.AcceptOptions{Subprotocols: []string{wsBinarySubprotocol}})
@@ -998,14 +1003,20 @@ func TestTokenDialSilentGateway(t *testing.T) {
 	defer server.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), tokenHelloTimeout+3*time.Second)
 	defer cancel()
+	ctx, tr := WithTunnelTrace(ctx, testTraceparent)
 	conn, err := dialGatewayWebsocket(ctx, ctx, server.Listener.Addr().String(), "", false, "token")
 	if conn != nil {
 		defer conn.Close()
 	}
 	require.ErrorIs(t, err, ErrNoHello)
 	require.NoError(t, ctx.Err())
+	require.NotZero(t, tr.Upgrade.Start)
+	require.False(t, tr.Upgrade.Failed)
+	require.True(t, tr.GatewayHello.Failed)
+	require.Zero(t, tr.GatewayAuth)
 }
 
+// Ensure cancellation after the hello is attributed to authentication.
 func TestTokenConnectCanceledAwaitingResult(t *testing.T) {
 	dialCtx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -1029,8 +1040,14 @@ func TestTokenConnectCanceledAwaitingResult(t *testing.T) {
 	defer server.Close()
 	lifetime, cancelLifetime := context.WithTimeout(t.Context(), 3*time.Second)
 	defer cancelLifetime()
+	dialCtx, tr := WithTunnelTrace(dialCtx, testTraceparent)
 	proxy, err := websocketConnectAuth(dialCtx, lifetime, server.Listener.Addr().String(), &TokenAuth{Token: func() string { return "test-token" }})
 	require.ErrorIs(t, err, context.Canceled)
 	require.Nil(t, proxy)
 	require.NoError(t, lifetime.Err())
+	require.NotZero(t, tr.ProxyListen.Start)
+	require.False(t, tr.ProxyListen.Failed)
+	require.True(t, tr.GatewayAuth.Failed)
+	require.Zero(t, tr.GatewayInit)
+	require.Zero(t, tr.SocketBind)
 }

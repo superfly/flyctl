@@ -86,7 +86,14 @@ func doConnect(ctx context.Context, state *WireGuardState, wswg bool) (*Tunnel, 
 		return nil, err
 	}
 
+	tr := TunnelTraceFromContext(ctx)
+	if tr != nil {
+		tr.EndpointLookup.Start = time.Now()
+	}
 	endpointIPs, err := net.LookupIP(endpointHost)
+	if tr != nil {
+		tr.EndpointLookup.Finish(err)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -108,7 +115,7 @@ func doConnect(ctx context.Context, state *WireGuardState, wswg bool) (*Tunnel, 
 		endpointAddr = fmt.Sprintf("127.0.0.1:%d", port)
 	}
 
-	tunnel, err := newTunnel(state, cfg, endpointAddr, wscancel)
+	tunnel, err := newTunnel(state, cfg, endpointAddr, wscancel, tr)
 	if err != nil {
 		if wscancel != nil {
 			wscancel()
@@ -162,7 +169,7 @@ func ConnectToken(ctx context.Context, state *WireGuardState, endpoint string, a
 	endpointAddr := tokenEndpoint(udp, wsProxyAddr, prov)
 	log.Printf("sending WireGuard for peer %s to %s", prov.PeerIP, endpointAddr)
 
-	tunnel, err := newTunnel(state, tokenTunnelConfig(state, prov), endpointAddr, wscancel)
+	tunnel, err := newTunnel(state, tokenTunnelConfig(state, prov), endpointAddr, wscancel, TunnelTraceFromContext(ctx))
 	if err != nil {
 		wscancel()
 		wswg.close()
@@ -216,8 +223,14 @@ func tokenTunnelConfig(state *WireGuardState, prov *TokenProvision) *Config {
 	return cfg
 }
 
-func newTunnel(state *WireGuardState, cfg *Config, endpointAddr string, wscancel context.CancelFunc) (*Tunnel, error) {
-	dev, tunDev, gNet, err := startDevice(cfg, endpointAddr)
+func newTunnel(state *WireGuardState, cfg *Config, endpointAddr string, wscancel context.CancelFunc, tr *TunnelTrace) (*Tunnel, error) {
+	if tr != nil {
+		tr.DeviceStart.Start = time.Now()
+	}
+	dev, tunDev, gNet, err := startDevice(cfg, endpointAddr, tr)
+	if tr != nil {
+		tr.DeviceStart.Finish(err)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -256,7 +269,7 @@ func newTunnel(state *WireGuardState, cfg *Config, endpointAddr string, wscancel
 
 // startDevice builds a userspace WireGuard device (and the netstack behind
 // it) for cfg, pointed at endpointAddr, and brings it up.
-func startDevice(cfg *Config, endpointAddr string) (*device.Device, tun.Device, *netstack.Net, error) {
+func startDevice(cfg *Config, endpointAddr string, tr *TunnelTrace) (*device.Device, tun.Device, *netstack.Net, error) {
 	addr, ok := netip.AddrFromSlice(cfg.LocalNetwork.IP)
 	if !ok {
 		return nil, nil, nil, fmt.Errorf("could not generate local network addr from IP %s: ", cfg.LocalNetwork.IP)
@@ -277,7 +290,17 @@ func startDevice(cfg *Config, endpointAddr string) (*device.Device, tun.Device, 
 		return nil, nil, nil, err
 	}
 
-	wgDev := device.NewDevice(tunDev, conn.NewDefaultBind(), device.NewLogger(cfg.LogLevel, "(fly-ssh) "))
+	bind := conn.NewDefaultBind()
+	if tr != nil {
+		observed := &tracedBind{Bind: bind}
+		bind = observed
+		defer func() {
+			if first := observed.first.Load(); first != nil {
+				tr.SocketBind = *first
+			}
+		}()
+	}
+	wgDev := device.NewDevice(tunDev, bind, device.NewLogger(cfg.LogLevel, "(fly-ssh) "))
 
 	wgConf := bytes.NewBuffer(nil)
 	fmt.Fprintf(wgConf, "private_key=%s\n", cfg.LocalPrivateKey.ToHex())
@@ -346,7 +369,7 @@ func (t *Tunnel) reprovision(prov *TokenProvision) {
 	// another gateway: over UDP, that's its own direct IP
 	endpointAddr := tokenEndpoint(t.udp, t.wsProxyAddr, prov)
 
-	dev, tunDev, gNet, err := startDevice(cfg, endpointAddr)
+	dev, tunDev, gNet, err := startDevice(cfg, endpointAddr, nil)
 	if err != nil {
 		t.failLocked(&RebuildError{PeerIP: prov.PeerIP, Err: err})
 
@@ -613,7 +636,7 @@ func (t *Tunnel) ListenPing() (*netstack.PingConn, error) {
 // command that established it has already finished. Direct UDP handshakes
 // carry no traceparent, so correlate their peer by the public key digest.
 func (t *Tunnel) RecordTunnelTrace(ctx context.Context, reused bool) {
-	tr := tunnelTrace(ctx)
+	tr := TunnelTraceFromContext(ctx)
 	if tr == nil {
 		return
 	}
@@ -640,7 +663,7 @@ func (t *Tunnel) Probe(parent context.Context) ([]net.IP, error) {
 	ctx, cancel := context.WithTimeoutCause(parent, 5*time.Second, fmt.Errorf("probing WireGuard tunnel: %w", context.DeadlineExceeded))
 	defer cancel()
 
-	tr := tunnelTrace(ctx)
+	tr := TunnelTraceFromContext(ctx)
 	attempt, retried := t.beginProbe(ctx)
 	if attempt.net == nil {
 		return nil, errTunnelClosed
@@ -699,7 +722,7 @@ func (t *Tunnel) beginProbe(ctx context.Context) (probeAttempt, bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	if tr := tunnelTrace(ctx); tr != nil {
+	if tr := TunnelTraceFromContext(ctx); tr != nil {
 		t.recordTunnelTraceLocked(tr, true)
 	}
 	attempt := probeAttempt{net: t.net, dnsIP: t.dnsIP, successes: t.probeSuccesses}

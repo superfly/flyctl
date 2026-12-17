@@ -103,3 +103,36 @@ func traceClient(t *testing.T, replies ...string) (*Client, <-chan string) {
 
 	return client, requests
 }
+
+// Ensure a peer setup error ends the trace before the gateway and never
+// exports the diagnostic response's raw error or the organization slug.
+func TestTracedPeerFailure(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	ctx, root := provider.Tracer("test").Start(t.Context(), "command")
+	defer root.End()
+
+	phase := wg.TracePhase{Start: time.Now(), Duration: time.Millisecond, Failed: true}
+	data, err := json.Marshal(ErrorDiagnosticsResponse{
+		Message: "private error", Operation: "tunnel_establish", Reason: "network",
+		Trace: &wg.TunnelTrace{Setup: phase, PeerSetup: phase},
+	})
+	require.NoError(t, err)
+	client, _ := traceClient(t, "err "+string(data))
+	client.errorDiagnostics.Store(true)
+	client.tunnelTracing.Store(true)
+	_, err = client.Establish(ctx, "acme", "")
+	require.Error(t, err)
+	spans := recorder.Ended()
+	require.Len(t, spans, 3)
+	require.Equal(t, "wireguard.tunnel.setup", spans[0].Name())
+	require.Equal(t, "wireguard.peer.setup", spans[1].Name())
+	require.Equal(t, "wireguard.agent.establish", spans[2].Name())
+	require.Equal(t, spans[2].SpanContext().SpanID(), spans[1].Parent().SpanID())
+	for _, s := range spans {
+		require.Equal(t, codes.Error, s.Status().Code)
+		exported := fmt.Sprint(s.Attributes(), s.Status(), s.Events())
+		require.NotContains(t, exported, "private error")
+		require.NotContains(t, exported, "acme")
+	}
+}
