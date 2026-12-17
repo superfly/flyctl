@@ -295,6 +295,18 @@ func (s *session) probe(ctx context.Context, args ...string) {
 		return
 	}
 
+	// A probe is the last request on this connection. If the client
+	// disconnects, cancel the lookup before its timeout can arm recovery
+	// for the next caller. On a normal reply runSession closes the socket
+	// and releases the reader.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		var b [1]byte
+		_, _ = s.conn.Read(b[:])
+		cancel()
+	}()
+
 	s.failureOperation = "organization_lookup"
 	slug, err := s.tunnelSlug(ctx, args[0])
 	if err != nil {
