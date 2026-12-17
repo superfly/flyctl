@@ -2,6 +2,7 @@ package flapsutil
 
 import (
 	"context"
+	"net/http"
 
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
@@ -33,7 +34,10 @@ func NewClientWithOptions(ctx context.Context, opts flaps.NewClientOpts) (*flaps
 		}
 	}
 
-	opts.Transport = tracing.NewTransport(requestauth.Transport(opts.Transport))
+	if opts.Transport == nil {
+		opts.Transport = http.DefaultTransport
+	}
+	opts.Transport = tracing.NewTransport(requestauth.Transport(appLookupTransport{opts.Transport}))
 
 	return flaps.NewWithOptions(ctx, opts)
 }

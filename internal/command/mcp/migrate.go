@@ -55,12 +55,17 @@ func runMigrate(ctx context.Context) error {
 }
 
 func migrateClients(ctx context.Context, home string) error {
+	agent := flag.GetString(ctx, "agent")
 	var legacy []setup.LegacyMCPConfig
-	for _, c := range legacyConfigPaths(home) {
-		legacy = append(legacy, setup.LegacyMCPConfig{Client: c.ToolName, Path: c.Path, Container: c.ConfigName})
+	for _, client := range legacyConfigPaths(home) {
+		if agent != "" && agent != client.ToolName {
+			continue
+		}
+		for _, c := range client.sources(home) {
+			legacy = append(legacy, setup.LegacyMCPConfig{Client: c.ToolName, Path: c.Path, Container: c.ConfigName})
+		}
 	}
 	remove := flag.GetBool(ctx, "remove-local")
-	agent := flag.GetString(ctx, "agent")
 	if remove && agent == "" {
 		return errors.New("use --agent to select the client where you verified hosted MCP")
 	}

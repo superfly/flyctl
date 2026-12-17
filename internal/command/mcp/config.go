@@ -128,9 +128,10 @@ func NewRemove() *cobra.Command {
 changed on Fly.io; to also destroy the app, use ` + "`fly mcp destroy`" + `.
 
 Say which file to change with one client flag (such as ` + "`--claude`" + `), and
-name the entry with ` + "`--server`" + `. Without a client flag, even if you pass
-` + "`--config`" + `, the config files of all known clients are considered, and you
-choose one if more than one has servers. Without ` + "`--server`" + `, the server is
+name the entry with ` + "`--server`" + `. Without a client flag, all known clients are
+considered and you choose one if more than one has servers. On Windows,
+passing ` + "`--config`" + ` without a client flag limits the choice to the files
+you specify. Without ` + "`--server`" + `, the server is
 picked for you if there is only one, or you choose from a list; ` + "`--app`" + `
 doesn't select it. Without a terminal, pass the client flag and ` + "`--server`" + `
 when there is more than one choice.
@@ -280,8 +281,12 @@ func runAdd(ctx context.Context) error {
 	return nil
 }
 
-// Build a list of configuration paths to update
+// ListConfigPaths resolves one target per selected client.
 func ListConfigPaths(ctx context.Context, configIsArray bool) ([]ConfigPath, error) {
+	return selectedConfigPaths(ctx, configIsArray, false)
+}
+
+func selectedConfigPaths(ctx context.Context, configIsArray, listAll bool) ([]ConfigPath, error) {
 	log := logger.FromContext(ctx)
 
 	var paths []ConfigPath
@@ -294,7 +299,10 @@ func ListConfigPaths(ctx context.Context, configIsArray bool) ([]ConfigPath, err
 
 	for _, path := range legacyConfigPaths(home) {
 		if flag.GetBool(ctx, path.ToolName) {
-			log.Debugf("Adding %s configuration path: %s", path.ToolName, path.Path)
+			if listAll {
+				paths = append(paths, path.sources(home)...)
+				continue
+			}
 			paths = append(paths, path)
 		}
 	}
@@ -327,7 +335,11 @@ func ListConfigPaths(ctx context.Context, configIsArray bool) ([]ConfigPath, err
 		}
 	}
 
-	return paths, nil
+	if listAll {
+		return paths, nil
+	}
+
+	return resolveClaudeTargets(home, paths)
 }
 
 // legacyConfigPaths also supplies discovery for fly mcp migrate. These are
@@ -422,8 +434,9 @@ func SelectServerAndConfig(ctx context.Context, configIsArray bool) (string, []C
 		configSelected = configSelected || flag.GetBool(ctx, client)
 	}
 
-	// if no cllent is selected, select all clients
-	if !configSelected {
+	// On Windows --config disambiguates installations. Never infer an app
+	// from a different client's file if the requested entry is missing.
+	if !configSelected && (runtime.GOOS != "windows" || !flag.IsSpecified(ctx, "config")) {
 		for client := range McpClients {
 			flag.SetString(ctx, client, "true")
 		}
@@ -556,6 +569,8 @@ func updateConfig(ctx context.Context, path string, configKey string, server str
 		err = unmarshalJSONC(fileData, &configData)
 		if err != nil {
 			return fmt.Errorf("failed to parse existing configuration at %s: %w", path, err)
+		} else if configData == nil {
+			return fmt.Errorf("expected a JSON object in %s", path)
 		} else {
 			log.Debugf("Successfully read existing configuration at %s", path)
 		}
@@ -803,8 +818,7 @@ func unmarshalJSONC(data []byte, v any) error {
 // mcpChoiceRequired is the error for a selection that can't be prompted for.
 // It adds the hint only when the running command registers flagName.
 //
-// The client hint leaves out --config: when no client flag is set every client
-// is selected, so a --config path adds one more choice instead of making one.
+// Outside Windows a --config path can add a choice instead of making one.
 func mcpChoiceRequired(ctx context.Context, flagName, msg, hint string) error {
 	if prompt.HasFlag(ctx, flagName) {
 		msg += ": " + hint

@@ -379,6 +379,9 @@ func (t *Tunnel) reprovision(prov *TokenProvision) {
 	t.dev, t.tun, t.net, t.dnsIP = dev, tunDev, gNet, cfg.DNS
 	t.State, t.Config = &state, cfg
 	t.endpointAddr = endpointAddr
+	// The replacement starts cold. Keep the handshake limit per tunnel.
+	t.probeSuccesses = 0
+	t.lastProbeTimeout = time.Time{}
 
 	old.Close()
 	t.closeConnsLocked()
@@ -583,7 +586,11 @@ func (t *Tunnel) LookupTXT(ctx context.Context, name string) ([]string, error) {
 	var m dns.Msg
 	_ = m.SetQuestion(dns.Fqdn(name), dns.TypeTXT)
 
-	r, err := t.queryDNS(ctx, &m, nil)
+	gNet, dnsIP, err := t.netstack()
+	if err != nil {
+		return nil, err
+	}
+	r, err := t.queryDNS(ctx, &m, gNet, dnsIP, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -635,6 +642,10 @@ func (t *Tunnel) RecordTunnelTrace(ctx context.Context, reused bool) {
 	t.mu.RLock()
 	defer t.mu.RUnlock()
 
+	t.recordTunnelTraceLocked(tr, reused)
+}
+
+func (t *Tunnel) recordTunnelTraceLocked(tr *TunnelTrace, reused bool) {
 	tr.TunnelID, tr.Token, tr.Reused = t.traceID, t.ephemeral, reused
 	tr.WebSocket = t.wscancel != nil && (!t.ephemeral || t.endpointAddr == t.wsProxyAddr)
 	var key PublicKey
@@ -651,22 +662,20 @@ func (t *Tunnel) Probe(parent context.Context) ([]net.IP, error) {
 	ctx, cancel := context.WithTimeoutCause(parent, 5*time.Second, fmt.Errorf("probing WireGuard tunnel: %w", context.DeadlineExceeded))
 	defer cancel()
 
-	t.RecordTunnelTrace(ctx, true)
 	tr := TunnelTraceFromContext(ctx)
-	if t.ephemeral {
-		return t.lookupAAAA(ctx, "_api.internal", tr)
+	attempt, retried := t.beginProbe(ctx)
+	if attempt.net == nil {
+		return nil, errTunnelClosed
 	}
-
-	successes, retried := t.beginProbe(ctx)
 	if tr != nil {
 		tr.HandshakeRetry = retried
 	}
-	results, err := t.lookupAAAA(ctx, "_api.internal", tr)
+	results, err := t.lookupAAAA(ctx, "_api.internal", attempt.net, attempt.dnsIP, tr)
 	// The socket deadline can fire before the parent's timer runs.
 	deadline, bounded := parent.Deadline()
 	callerActive := parent.Err() == nil && (!bounded || time.Now().Before(deadline))
 
-	t.finishProbe(successes, err, callerActive)
+	t.finishProbe(attempt, err, callerActive)
 
 	if retried {
 		log.Printf("WireGuard probe after expiring session keys: success=%t", err == nil)
@@ -675,18 +684,30 @@ func (t *Tunnel) Probe(parent context.Context) ([]net.IP, error) {
 	return results, err
 }
 
+// A reconnect can replace the device between starting a probe and
+// dialing DNS. Use the same netstack for the lookup and its bookkeeping.
+type probeAttempt struct {
+	net       *netstack.Net
+	dnsIP     net.IP
+	successes uint64
+}
+
 // A success supersedes any outstanding timeout, including a probe that
 // started earlier but hasn't returned yet. Success and the next probe can
 // share a clock tick on Windows, so count successes instead of comparing times.
-func (t *Tunnel) finishProbe(successes uint64, err error, callerActive bool) {
+func (t *Tunnel) finishProbe(attempt probeAttempt, err error, callerActive bool) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
+
+	if t.net != attempt.net {
+		return
+	}
 
 	switch {
 	case err == nil:
 		t.probeSuccesses++
 		t.lastProbeTimeout = time.Time{}
-	case callerActive && isTimeout(err) && successes == t.probeSuccesses:
+	case callerActive && isTimeout(err) && attempt.successes == t.probeSuccesses:
 		t.lastProbeTimeout = time.Now()
 	}
 }
@@ -694,39 +715,47 @@ func (t *Tunnel) finishProbe(successes uint64, err error, callerActive bool) {
 // A gateway can forget a session before our keys expire. Only force a
 // handshake when there are no open client streams. The resolver alone
 // could be unreachable while other connections are still working.
-func (t *Tunnel) beginProbe(ctx context.Context) (uint64, bool) {
+func (t *Tunnel) beginProbe(ctx context.Context) (probeAttempt, bool) {
 	const gap = 30 * time.Second
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
+	if tr := TunnelTraceFromContext(ctx); tr != nil {
+		t.recordTunnelTraceLocked(tr, true)
+	}
+	attempt := probeAttempt{net: t.net, dnsIP: t.dnsIP, successes: t.probeSuccesses}
 	if t.dev == nil || len(t.conns) != 0 || ctx.Err() != nil {
-		return t.probeSuccesses, false
+		return attempt, false
 	}
 	if t.probeSuccesses == 0 || t.lastProbeTimeout.IsZero() {
-		return t.probeSuccesses, false
+		return attempt, false
 	}
 	if time.Since(t.lastProbeTimeout) >= gap || time.Since(t.lastProbeHandshake) < gap {
-		return t.probeSuccesses, false
+		return attempt, false
 	}
 
 	peer := t.dev.LookupPeer(device.NoisePublicKey(t.Config.RemotePublicKey))
 	if peer == nil {
-		return t.probeSuccesses, false
+		return attempt, false
 	}
 	t.lastProbeHandshake = time.Now()
 	// The next outgoing packet (normally this probe) triggers WireGuard's
 	// own handshake and retry timers. No socket I/O under the tunnel lock.
 	peer.ExpireCurrentKeypairs()
 
-	return t.probeSuccesses, true
+	return attempt, true
 }
 
 func (t *Tunnel) LookupAAAA(ctx context.Context, name string) ([]net.IP, error) {
-	return t.lookupAAAA(ctx, name, nil)
+	gNet, dnsIP, err := t.netstack()
+	if err != nil {
+		return nil, err
+	}
+	return t.lookupAAAA(ctx, name, gNet, dnsIP, nil)
 }
 
-func (t *Tunnel) lookupAAAA(ctx context.Context, name string, tr *TunnelTrace) ([]net.IP, error) {
+func (t *Tunnel) lookupAAAA(ctx context.Context, name string, gNet *netstack.Net, dnsIP net.IP, tr *TunnelTrace) ([]net.IP, error) {
 	var m dns.Msg
 	_ = m.SetQuestion(dns.Fqdn(name), dns.TypeAAAA)
 
@@ -736,7 +765,7 @@ func (t *Tunnel) lookupAAAA(ctx context.Context, name string, tr *TunnelTrace) (
 		m.SetEdns0(1232, false)
 		m.IsEdns0().Option = []dns.EDNS0{&dns.EDNS0_LOCAL{Code: 65001, Data: []byte(tr.parent)}}
 	}
-	r, err := t.queryDNS(ctx, &m, tr)
+	r, err := t.queryDNS(ctx, &m, gNet, dnsIP, tr)
 	if err != nil {
 		return nil, err
 	}
@@ -751,17 +780,12 @@ func (t *Tunnel) lookupAAAA(ctx context.Context, name string, tr *TunnelTrace) (
 	return results, nil
 }
 
-func (t *Tunnel) queryDNS(ctx context.Context, msg *dns.Msg, tr *TunnelTrace) (*dns.Msg, error) {
+func (t *Tunnel) queryDNS(ctx context.Context, msg *dns.Msg, gNet *netstack.Net, dnsIP net.IP, tr *TunnelTrace) (*dns.Msg, error) {
 	client := dns.Client{
 		Net: "tcp",
 		Dialer: &net.Dialer{
 			Resolver: t.resolv,
 		},
-	}
-
-	gNet, dnsIP, err := t.netstack()
-	if err != nil {
-		return nil, err
 	}
 
 	if tr != nil {
