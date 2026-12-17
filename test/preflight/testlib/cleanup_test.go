@@ -66,7 +66,10 @@ func TestAppCleanupReportsTimeoutBeforePackageDeadline(t *testing.T) {
 		f.Setenv("FLY_FLAPS_BASE_URL", os.Getenv("FLY_FLAPS_BASE_URL"))
 		f.Setenv("FLY_ACCESS_TOKEN", "fake")
 		t.Setenv("FLY_PREFLIGHT_TEST_APP_PREFIX", "preflight-cleanup-test")
-		t.Cleanup(func() { t.Log("remaining cleanup ran") })
+		t.Cleanup(func() {
+			require.Len(t, f.history.snapshot(), 1, "cleanup must not repeat the destroy")
+			t.Log("remaining cleanup ran")
+		})
 		f.CreateRandomAppName()
 		return
 	}
@@ -78,21 +81,30 @@ func TestAppCleanupReportsTimeoutBeforePackageDeadline(t *testing.T) {
 	for _, tc := range []struct {
 		name, shell, want string
 		status            int
+		stallFirst        bool
 	}{
-		{"success", "exit 0", "", 0},
-		{"stuck subprocess", "exec /bin/sleep 4", "command exceeded its deadline:", 200},
-		{"lost response", "exec /bin/sleep 4", "", 404},
-		{"CLI deadline", fmt.Sprintf("exit %d", flyerr.ExitCodeDeadlineExceeded), "app name is still taken", 403},
-		{"already gone", "exit 1", "", 404},
-		{"still exists", "exit 1", "app name is still taken", 200},
-		{"read failed", "exit 1", "checking app", 401},
+		{"success", "exit 0", "", 0, false},
+		{"stuck subprocess", "exec /bin/sleep 4", "command exceeded its deadline:", 200, false},
+		{"lost response", "exec /bin/sleep 4", "", 404, false},
+		{"CLI deadline", fmt.Sprintf("exit %d", flyerr.ExitCodeDeadlineExceeded), "app name is still taken", 403, false},
+		{"already gone", "exit 1", "", 404, false},
+		{"still exists", "exit 1", "app name is still taken", 200, false},
+		{"read failed", "exit 1", "checking app", 401, false},
+		{"probe timeout then gone", "exit 1", "", 404, true},
+		{"probe timeout then taken", "exit 1", "app name is still taken", 200, true},
+		{"probe timeout then unauthorized", "exit 1", "checking app", 401, true},
+		{"both probes time out", "exit 1", "checking app", 0, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var reads atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				reads.Add(1)
+				read := reads.Add(1)
 				if r.Method != "GET" || !strings.HasPrefix(r.URL.Path, "/v1/apps/preflight-cleanup-test-") {
 					t.Errorf("unexpected cleanup probe: %s %s", r.Method, r.URL.Path)
+				}
+				if tc.stallFirst && (read == 1 || tc.status == 0) {
+					<-r.Context().Done()
+					return
 				}
 				w.WriteHeader(tc.status)
 				fmt.Fprint(w, `{"error":"not found"}`)
@@ -115,7 +127,9 @@ exit 2
 			cmd.Env = append(cmd.Environ(), fakeFlyEnv+"="+fakeFly)
 			output, err := cmd.CombinedOutput()
 
-			if tc.status == 0 {
+			if tc.stallFirst {
+				require.EqualValues(t, 2, reads.Load(), "%s", output)
+			} else if tc.status == 0 {
 				require.Zero(t, reads.Load())
 			} else {
 				require.EqualValues(t, 1, reads.Load(), "%s", output)

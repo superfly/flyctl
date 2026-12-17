@@ -233,7 +233,7 @@ func depotBuildAttempt(ctx context.Context, streams *iostreams.IOStreams, opts I
 	stop()
 	if buildErr != nil {
 		tracing.RecordCancellation(provisionCtx, span)
-		return nil, true, errors.Wrap(buildErr, "connecting to Depot builder")
+		return nil, !errors.Is(buildErr, errDepotProxyForbidden), errors.Wrap(buildErr, "connecting to Depot builder")
 	}
 
 	tb := render.NewTextBlock(ctx, "Building image with Depot")

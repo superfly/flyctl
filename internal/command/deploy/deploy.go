@@ -365,18 +365,21 @@ func (cmd *Command) run(ctx context.Context) (err error) {
 	span.SetAttributes(attribute.StringSlice("gpu.kinds", gpuKinds))
 	span.SetAttributes(attribute.StringSlice("cpu.kinds", cpuKinds))
 
-	err = DeployWithConfig(ctx, appConfig, 0, flag.GetYes(ctx))
+	err = deployWithConfig(ctx, appConfig, 0, flag.GetYes(ctx), flapsutil.GetInitialApp)
 
 	return err
 }
 
 func DeployWithConfig(ctx context.Context, appConfig *appconfig.Config, userID int, forceYes bool) (err error) {
+	return deployWithConfig(ctx, appConfig, userID, forceYes, flapsutil.ClientFromContext(ctx).GetApp)
+}
+
+func deployWithConfig(ctx context.Context, appConfig *appconfig.Config, userID int, forceYes bool, getApp func(context.Context, string) (*flaps.App, error)) (err error) {
 	io := iostreams.FromContext(ctx)
 	appName := appconfig.NameFromContext(ctx)
-	flapsClient := flapsutil.ClientFromContext(ctx)
-	app, err := flapsClient.GetApp(tracing.WithHTTPAttemptCounter(ctx), appName)
+	app, err := getApp(tracing.WithHTTPAttemptCounter(ctx), appName)
 	if err != nil {
-		return command.AppLookupError(ctx, appName, err)
+		return command.WithLookupTimeout(ctx, "app", command.AppLookupError(ctx, appName, err))
 	}
 
 	ctx = requestauth.WithOrganizations(ctx, uint64(app.Organization.InternalNumericID))
@@ -408,6 +411,10 @@ func DeployWithConfig(ctx context.Context, appConfig *appconfig.Config, userID i
 
 	if flag.GetBuildOnly(ctx) {
 		return nil
+	}
+	// The post-push visibility check can return success after cancellation.
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	colorize := io.ColorScheme()
@@ -565,10 +572,10 @@ func printDeploySuccess(ctx context.Context, appConfig *appconfig.Config, assign
 	}
 }
 
-// A different transport or builder cannot recover a failed customer RUN step
-// or a canceled deploy.
+// Changing the builder transport cannot fix a failed RUN step or a registry
+// transport failure after the build. Never start a new build after cancellation.
 func canRetryBuild(ctx context.Context, err error) bool {
-	return ctx.Err() == nil && !imgsrc.IsBuildFailure(err)
+	return ctx.Err() == nil && !imgsrc.IsBuildFailure(err) && !imgsrc.IsRegistryBlobTransportError(err)
 }
 
 // httpsFailoverError picks the error to report when a build failed over
@@ -715,7 +722,7 @@ func deployToMachines(
 	status.OrgSlug = app.Organization.Slug
 	status.AppID = fmt.Sprint(app.InternalNumericID)
 	status.OrgID = fmt.Sprint(app.Organization.InternalNumericID)
-	status.Image = img.String()
+	status.Image = img.Tag
 	status.Strategy = cfg.DeployStrategy()
 	if flag.GetString(ctx, "strategy") != "" {
 		status.Strategy = flag.GetString(ctx, "strategy")
@@ -761,7 +768,7 @@ func deployToMachines(
 
 	args := MachineDeploymentArgs{
 		App:                   app,
-		DeploymentImage:       img.String(),
+		DeploymentImage:       img.Tag,
 		Strategy:              flag.GetString(ctx, "strategy"),
 		EnvFromFlags:          flag.GetStringArray(ctx, "env"),
 		PrimaryRegionFlag:     status.PrimaryRegion,

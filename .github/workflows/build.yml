@@ -60,7 +60,17 @@ jobs:
 
   preflight:
     # Only run preflight on master pushes, scheduled runs, or pull requests
-    if: ${{ (github.event_name == 'schedule' || github.ref == 'refs/heads/master' || github.event_name == 'pull_request') && github.actor != 'dependabot[bot]' }}
+    if: &run-preflight ${{ (github.event_name == 'schedule' || github.ref == 'refs/heads/master' || github.event_name == 'pull_request') && github.actor != 'dependabot[bot]' }}
     needs: preflight_build
-    uses: ./.github/workflows/preflight.yml
+    uses: ./.github/workflows/preflight-shards.yml
+    secrets: inherit
+
+  # A long provisioning retry must not keep every other test waiting.
+  preflight_isolated:
+    name: preflight
+    if: *run-preflight
+    needs: preflight_build
+    uses: ./.github/workflows/preflight-shards.yml
+    with:
+      isolated: true
     secrets: inherit

@@ -217,7 +217,7 @@ func runConsole(ctx context.Context) error {
 	}
 
 	setupCtx, finishSetup := tracing.StartWorkflowPhase(ctx, "prepare_connection")
-	app, err := flapsutil.ClientFromContext(setupCtx).GetApp(tracing.WithHTTPAttemptCounter(setupCtx), appName)
+	app, err := flapsutil.GetInitialApp(tracing.WithHTTPAttemptCounter(setupCtx), appName)
 	if err != nil {
 		code := tracing.WorkflowErrorSSHAppLookup
 		if errors.Is(err, flaps.ErrFlapsNotFound) {
@@ -226,7 +226,7 @@ func runConsole(ctx context.Context) error {
 		err = tracing.WithWorkflowErrorFallback(fmt.Errorf("get app: %w", command.AppLookupError(ctx, appName, err)), code)
 		finishSetup(err)
 
-		return consoleFailure(ctx, "app_lookup", err)
+		return consoleFailure(ctx, "app_lookup", command.WithLookupTimeout(ctx, "app", err))
 	}
 
 	org, err := uiexutil.AppOrganization(setupCtx, app)
@@ -234,10 +234,10 @@ func runConsole(ctx context.Context) error {
 		err = tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorOrganizationLookup)
 		finishSetup(err)
 
-		return consoleFailure(ctx, "organization_lookup", err)
+		return consoleFailure(ctx, "organization_lookup", command.WithLookupTimeout(ctx, "organization", err))
 	}
 
-	agentclient, dialer, err := agent.BringUpAgentOrgSlug(setupCtx, client, app.Organization.Slug, flapsutil.NetworkName(app), quiet(ctx))
+	agentclient, dialer, err := agent.BringUpAgentForOrg(setupCtx, client, app.Organization.Slug, org, flapsutil.NetworkName(app), quiet(ctx))
 	finishSetup(err)
 	if err != nil {
 		return consoleFailure(ctx, "agent_setup", err)

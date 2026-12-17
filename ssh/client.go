@@ -38,12 +38,6 @@ func (c *Client) Close() error {
 	return nil
 }
 
-type connResp struct {
-	err    error
-	conn   ssh.Conn
-	client *ssh.Client
-}
-
 func (c *Client) Connect(ctx context.Context) error {
 	pubKey, _, _, _, err := ssh.ParseAuthorizedKey([]byte(c.Certificate))
 	if err != nil {
@@ -79,36 +73,25 @@ func (c *Client) Connect(ctx context.Context) error {
 		HostKeyAlgorithms: []string{ssh.KeyAlgoED25519},
 	}
 
-	respCh := make(chan connResp)
-
-	// ssh.NewClientConn doesn't take a context, so we need to handle cancelation on our end
-	go func() {
-		conn, chans, reqs, err := ssh.NewClientConn(tcpConn, tcpConn.RemoteAddr().String(), conf)
-		if err != nil {
-			respCh <- connResp{err: err}
-
-			return
-		}
-
-		client := ssh.NewClient(conn, chans, reqs)
-
-		respCh <- connResp{nil, conn, client}
-	}()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case resp := <-respCh:
-			if resp.err != nil {
-				return tracing.WithWorkflowErrorFallback(resp.err, tracing.WorkflowErrorSSHHandshake)
-			}
-			c.conn = resp.conn
-			c.Client = resp.client
-
-			return nil
-		}
+	// NewClientConn has no context. Interrupt its I/O on cancellation.
+	stop := context.AfterFunc(ctx, func() { _ = tcpConn.Close() })
+	conn, chans, reqs, err := ssh.NewClientConn(tcpConn, tcpConn.RemoteAddr().String(), conf)
+	var client *ssh.Client
+	if err == nil {
+		client = ssh.NewClient(conn, chans, reqs)
 	}
+
+	// Only hand off the connection if cancellation can no longer close it.
+	if !stop() {
+		return ctx.Err()
+	}
+	if err != nil {
+		return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHHandshake)
+	}
+	c.conn = conn
+	c.Client = client
+
+	return nil
 }
 
 // SessionTarget selects where a session runs on the remote machine.
