@@ -376,7 +376,7 @@ func DeployWithConfig(ctx context.Context, appConfig *appconfig.Config, userID i
 	flapsClient := flapsutil.ClientFromContext(ctx)
 	app, err := flapsClient.GetApp(tracing.WithHTTPAttemptCounter(ctx), appName)
 	if err != nil {
-		return command.AppLookupError(ctx, appName, err)
+		return command.WithLookupTimeout(ctx, "app", command.AppLookupError(ctx, appName, err))
 	}
 
 	ctx = requestauth.WithOrganizations(ctx, uint64(app.Organization.InternalNumericID))
