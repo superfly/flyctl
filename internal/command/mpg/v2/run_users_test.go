@@ -751,6 +751,10 @@ func TestRunUsersCreateWakingCluster(t *testing.T) {
 		{name: "ambiguous 502", status: 502, bodies: []string{waking}, wantAt: []time.Duration{0}, wantErr: "status 502", wantHint: true},
 		{name: "ambiguous after waking", status: 503, bodies: []string{waking, unavailable}, wantAt: []time.Duration{0, 5 * time.Second}, wantErr: "temporarily unavailable", wantHint: true},
 		{name: "deadline during wait", status: 503, bodies: []string{waking}, timeout: time.Second, wantAt: []time.Duration{0}, wantErr: "context deadline exceeded"},
+		{name: "waking 409 recovers", status: 409, bodies: []string{waking}, wantAt: []time.Duration{0, 5 * time.Second}},
+		{name: "waking 409 attempt limit", status: 409, bodies: []string{waking, waking, waking}, wantAt: []time.Duration{0, 5 * time.Second, 10 * time.Second}, wantErr: "The cluster is waking up."},
+		{name: "paused 409", status: 409, bodies: []string{`{"error":"The cluster is paused."}`}, wantAt: []time.Duration{0}, wantErr: "The cluster is paused."},
+		{name: "user exists 409", status: 409, bodies: []string{`{"error":"User already exists"}`}, wantAt: []time.Duration{0}, wantErr: "User already exists"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {

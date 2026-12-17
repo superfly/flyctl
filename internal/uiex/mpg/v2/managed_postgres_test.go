@@ -246,52 +246,62 @@ func TestCreateUserWithRole_WakingCluster(t *testing.T) {
 		retryAfter string
 		recovers   bool
 		wantHits   int32
+		wantErr    string
 		wantHint   bool
 	}{
 		{name: "recovers", status: 503, body: waking, retryAfter: "0", recovers: true, wantHits: 2},
-		{name: "attempt limit", status: 503, body: waking, retryAfter: "0", wantHits: 3},
-		{name: "retry after exceeds budget", status: 503, body: waking, retryAfter: "31", wantHits: 1},
+		{name: "attempt limit", status: 503, body: waking, retryAfter: "0", wantHits: 3, wantErr: "The cluster is waking up."},
+		{name: "retry after exceeds budget", status: 503, body: waking, retryAfter: "31", wantHits: 1, wantErr: "The cluster is waking up."},
 		{name: "ambiguous 503 with retry after", status: 503, body: `{"error":"The cluster's pg-admin service is temporarily unavailable. Please retry shortly."}`, retryAfter: "5", wantHits: 1, wantHint: true},
 		{name: "ambiguous 502 with waking body", status: 502, body: waking, retryAfter: "0", wantHits: 1, wantHint: true},
+		{name: "waking 409 recovers", status: 409, body: waking, retryAfter: "5", recovers: true, wantHits: 2},
+		{name: "paused 409", status: 409, body: `{"error":"The cluster is paused."}`, wantHits: 1, wantErr: "The cluster is paused."},
+		{name: "failed 409", status: 409, body: `{"error":"Failed to create user (status 409)"}`, wantHits: 1, wantErr: "Failed to create user (status 409)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var hits atomic.Int32
-			input := CreateUserWithRoleInput{Username: "alice", Role: "writer"}
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				assert.Equal(t, http.MethodPost, r.Method)
-				assert.Equal(t, "/api/v1/postgresv2/c-1/users", r.URL.Path)
-				var requested CreateUserWithRoleInput
-				assert.NoError(t, json.NewDecoder(r.Body).Decode(&requested))
-				assert.Equal(t, input, requested)
-
-				if hits.Add(1) > 1 && tc.recovers {
-					w.WriteHeader(http.StatusCreated)
-					w.Write([]byte(`{"data":{"username":"alice"}}`))
-
-					return
-				}
-
-				if tc.retryAfter != "" {
-					w.Header().Set("Retry-After", tc.retryAfter)
-				}
-				w.WriteHeader(tc.status)
-				w.Write([]byte(tc.body))
-			}))
-			defer server.Close()
-
-			client, ctx, err := setupTestClient(server)
-			require.NoError(t, err)
-			res, err := client.CreateUserWithRole(ctx, "c-1", input)
-			if tc.recovers {
+			synctest.Test(t, func(t *testing.T) {
+				var hits atomic.Int32
+				input := CreateUserWithRoleInput{Username: "alice", Role: "writer"}
+				ctx := config.NewContext(t.Context(), &config.Config{Tokens: &tokens.Tokens{}})
+				client, err := NewClientWithOptions(ctx, uiex.NewClientOpts{BaseURL: &url.URL{Scheme: "http", Host: "mpg.test"}})
 				require.NoError(t, err)
-				require.Equal(t, User{Name: "alice", Role: "writer"}, res.Data)
-			} else if tc.wantHint {
-				require.ErrorContains(t, err, listHint)
-			} else {
-				require.ErrorContains(t, err, "The cluster is waking up.")
-				require.NotContains(t, err.Error(), listHint)
-			}
-			require.Equal(t, tc.wantHits, hits.Load())
+				client.HTTPClient().Transport = createUserTransport(func(r *http.Request) (*http.Response, error) {
+					defer r.Body.Close()
+					assert.Equal(t, http.MethodPost, r.Method)
+					assert.Equal(t, "/api/v1/postgresv2/c-1/users", r.URL.Path)
+					var requested CreateUserWithRoleInput
+					assert.NoError(t, json.NewDecoder(r.Body).Decode(&requested))
+					assert.Equal(t, input, requested)
+
+					w := httptest.NewRecorder()
+					if hits.Add(1) > 1 && tc.recovers {
+						w.WriteHeader(http.StatusCreated)
+						w.WriteString(`{"data":{"username":"alice"}}`)
+
+						return w.Result(), nil
+					}
+
+					if tc.retryAfter != "" {
+						w.Header().Set("Retry-After", tc.retryAfter)
+					}
+					w.WriteHeader(tc.status)
+					w.WriteString(tc.body)
+
+					return w.Result(), nil
+				})
+
+				res, err := client.CreateUserWithRole(ctx, "c-1", input)
+				if tc.recovers {
+					require.NoError(t, err)
+					require.Equal(t, User{Name: "alice", Role: "writer"}, res.Data)
+				} else if tc.wantHint {
+					require.ErrorContains(t, err, listHint)
+				} else {
+					require.ErrorContains(t, err, tc.wantErr)
+					require.NotContains(t, err.Error(), listHint)
+				}
+				require.Equal(t, tc.wantHits, hits.Load())
+			})
 		})
 	}
 }
