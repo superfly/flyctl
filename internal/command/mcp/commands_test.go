@@ -163,16 +163,18 @@ func TestAddWithoutClientLeavesSecretsAlone(t *testing.T) {
 	require.Empty(t, *calls)
 }
 
-func TestAddWritesGivenPassword(t *testing.T) {
+func TestAddWritesGivenPasswordToEnv(t *testing.T) {
 	recordFlyctl(t)
 	config := filepath.Join(t.TempDir(), "mcp.json")
 	ctx := testCommand(t, NewAdd(), "--url", "https://my-mcp.fly.dev", "--config", config, "--user", "bob", "--password", "s3cret")
 	ctx = appconfig.WithConfig(ctx, &appconfig.Config{AppName: "my-mcp"})
 
 	require.NoError(t, runAdd(ctx))
-	args := entryArgs(t, config, "my-mcp")
-	require.Equal(t, "bob", argAfter(args, "--user"))
-	require.Equal(t, "s3cret", argAfter(args, "--password"))
+
+	entry, err := readServerEntry(ConfigPath{Path: config, ConfigName: "mcpServers"}, "my-mcp")
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{envMCPUser: "bob", envMCPPassword: "s3cret"}, entry["env"])
+	require.Equal(t, []string{"mcp", "proxy", "--url", "https://my-mcp.fly.dev", "--auth-from-env", "basic"}, entryArgs(t, config, "my-mcp"))
 }
 
 func TestAddSetsAndStoresSameGeneratedBearerToken(t *testing.T) {
@@ -198,7 +200,10 @@ func TestAddSetsAndStoresSameGeneratedBearerToken(t *testing.T) {
 	decoded, err := base64.StdEncoding.DecodeString(secret)
 	require.NoError(t, err)
 	require.Len(t, decoded, 18)
-	require.Equal(t, secret, argAfter(entryArgs(t, config, "my-mcp"), "--bearer-token"))
+	entry, err := readServerEntry(ConfigPath{Path: config, ConfigName: "mcpServers"}, "my-mcp")
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{envMCPBearerToken: secret}, entry["env"])
+	require.Equal(t, []string{"mcp", "proxy", "--url", "https://my-mcp.fly.dev", "--auth-from-env", "bearer"}, entryArgs(t, config, "my-mcp"))
 }
 
 func TestAddBearerSecretFailureLeavesNoConfig(t *testing.T) {
@@ -419,30 +424,114 @@ func TestInspectReadsCredentialsFromEntry(t *testing.T) {
 	require.NotContains(t, entry, "password")
 }
 
-func TestProxyUsesInspectorHandoff(t *testing.T) {
+// captureInspector replaces npx and records the protected handoff. Only
+// the proxy itself should receive the client environment.
+func captureInspector(t *testing.T) func() mcpProxy.ProxyInfo {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("npx is faked with a shell script")
 	}
-
 	bin := t.TempDir()
-	proxyInfoOut := filepath.Join(bin, "proxy-info")
-	script := fmt.Appendf(nil, "#!/bin/sh\nfor arg in \"$@\"; do case \"$arg\" in %s=*) cp \"${arg#*=}\" '%s';; esac; done\n", inspectorProxyInfoFileEnvKey, proxyInfoOut)
+	out := filepath.Join(bin, "proxy-info")
+	script := fmt.Appendf(nil, `#!/bin/sh
+[ -z "$FLY_MCP_PROXY_BEARER_TOKEN$FLY_MCP_PROXY_USER$FLY_MCP_PROXY_PASSWORD" ] || exit 1
+for arg in "$@"; do case "$arg" in %s=*) cp "${arg#*=}" '%s';; esac; done
+`, inspectorProxyInfoFileEnvKey, out)
 	require.NoError(t, os.WriteFile(filepath.Join(bin, "npx"), script, 0o755))
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
+	return func() mcpProxy.ProxyInfo {
+		t.Helper()
+		data, err := os.ReadFile(out)
+		require.NoError(t, err)
+		require.NoError(t, os.Remove(out))
+		var got mcpProxy.ProxyInfo
+		require.NoError(t, json.Unmarshal(data, &got))
+
+		return got
+	}
+}
+
+func TestProxyUsesInspectorHandoff(t *testing.T) {
+	read := captureInspector(t)
+	t.Setenv(envMCPBearerToken, "client-token")
 	handedOff := mcpProxy.ProxyInfo{Url: "https://handoff.example/mcp", BearerToken: "handoff-secret", Mode: "passthru"}
 	path, cleanup, err := writeInspectorProxyInfo(handedOff)
 	require.NoError(t, err)
 	t.Cleanup(cleanup)
 	t.Setenv(inspectorProxyInfoFileEnvKey, path)
-	ctx := testCommand(t, NewProxy(), "--inspector", "--url", "https://flag.example/mcp")
+	ctx := testCommand(t, NewProxy(), "--inspector", "--auth-from-env", "bearer", "--url", "https://flag.example/mcp")
 
 	require.NoError(t, runProxy(ctx))
-	data, err := os.ReadFile(proxyInfoOut)
+	require.Equal(t, handedOff, read())
+}
+
+func TestProxyClientEnvironment(t *testing.T) {
+	read := captureInspector(t)
+	recordFlyctl(t)
+	t.Setenv(inspectorProxyInfoFileEnvKey, "")
+	require.NoError(t, os.Unsetenv(inspectorProxyInfoFileEnvKey))
+	file := filepath.Join(t.TempDir(), "client.json")
+	const url = "https://app.example"
+	add := testCommand(t, NewAdd(), "--config", file, "--url", url, "--user", "bob", "--password", "-paint")
+	require.NoError(t, runAdd(appconfig.WithConfig(add, &appconfig.Config{AppName: "demo"})))
+
+	entry, err := readServerEntry(ConfigPath{Path: file, ConfigName: "mcpServers"}, "demo")
 	require.NoError(t, err)
-	var got mcpProxy.ProxyInfo
-	require.NoError(t, json.Unmarshal(data, &got))
-	require.Equal(t, handedOff, got)
+	for key, value := range entry["env"].(map[string]any) {
+		t.Setenv(key, value.(string))
+	}
+	args := entryArgs(t, file, "demo")[2:]
+	require.NoError(t, runProxy(testCommand(t, NewProxy(), append(args, "--inspector")...)))
+	want := mcpProxy.ProxyInfo{Url: url, Mode: "passthru", User: "bob", Password: "-paint"}
+	require.Equal(t, want, read())
+
+	t.Setenv(envMCPPassword, "from-shell")
+	require.NoError(t, runInspect(testCommand(t, NewInspect(), "--config", file, "--server", "demo", "-ualice")))
+	want.User = "alice"
+	require.Equal(t, want, read())
+
+	// A cleared password is not permission to reuse the saved password.
+	require.ErrorContains(t, runInspect(testCommand(t, NewInspect(), "--config", file, "--server", "demo", "--password=")), "password")
+
+	// An unmarked entry ignores the ambient environment.
+	require.NoError(t, runProxy(testCommand(t, NewProxy(), "--inspector", "--url", url)))
+	require.Equal(t, mcpProxy.ProxyInfo{Url: url, Mode: "passthru"}, read())
+}
+
+func TestProxyEntryAuthOverrides(t *testing.T) {
+	entry := map[string]any{"args": []any{"mcp", "proxy", "--auth-from-env", "bearer"}}
+	_, err := mcpProxyInfoFromEntry(entry)
+	require.ErrorContains(t, err, envMCPBearerToken)
+	got, err := proxyInfoWithEntry(mcpProxy.ProxyInfo{BearerToken: "override"}, entry, nil)
+	require.NoError(t, err)
+	require.Equal(t, "override", got.BearerToken)
+
+	entry["env"] = map[string]any{envMCPBearerToken: "saved"}
+	got, err = proxyInfoWithEntry(mcpProxy.ProxyInfo{Password: "unused"}, entry, nil)
+	require.NoError(t, err)
+	require.Equal(t, "saved", got.BearerToken)
+
+	entry["args"] = []any{"mcp", "proxy", "--auth-from-env", "basic", "--password="}
+	entry["env"] = map[string]any{envMCPUser: "bob", envMCPPassword: "paint"}
+	_, err = mcpProxyInfoFromEntry(entry)
+	require.ErrorContains(t, err, "password")
+
+	// An Inspector override also wins over an inline value in a mixed entry.
+	entry["args"] = []any{"mcp", "proxy", "--auth-from-env", "basic", "--password=saved"}
+	ctx := testCommand(t, NewInspect(), "--password=")
+	_, err = proxyInfoWithEntry(getInfo(ctx), entry, flag.FromContext(ctx))
+	require.ErrorContains(t, err, "password")
+
+	entry["args"] = []any{"mcp", "proxy", "--auth-from-env="}
+	_, err = mcpProxyInfoFromEntry(entry)
+	require.ErrorContains(t, err, "--auth-from-env")
+
+	// Keep legacy per-field fallback even when the override sets a user.
+	legacy := map[string]any{"args": []any{"mcp", "proxy", "--bearer-token", "old"}}
+	got, err = proxyInfoWithEntry(mcpProxy.ProxyInfo{User: "bob"}, legacy, nil)
+	require.NoError(t, err)
+	require.Equal(t, "old", got.BearerToken)
 }
 
 func TestLaunchInspectorKeepsCredentialsOutOfArguments(t *testing.T) {
