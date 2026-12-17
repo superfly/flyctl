@@ -84,9 +84,9 @@ wildcard hostnames. If fly reports that the app has no public IPs, run
 After creating the records, follow validation with ` + "`fly certs check`" + `,
 and see other DNS setups with ` + "`fly certs setup`" + `.
 
-Each hostname gets an ECDSA and an RSA certificate, on P-256 and RSA 2048
+Each hostname gets an ECDSA and an RSA certificate, on P-384 and RSA 2048
 by default. Pick other key types with ` + "`--key-type`" + `, such as
-` + "`--key-type ecdsa-p384`" + `, and change them later with ` + "`fly certs update`" + `.`
+` + "`--key-type ecdsa-p256`" + `, and change them later with ` + "`fly certs update`" + `.`
 	)
 	cmd := command.New("add <hostname>", short, long, runCertificatesAdd,
 		command.RequireSession,
@@ -111,7 +111,7 @@ func keyTypeFlag() flag.StringSlice {
 		Name: "key-type",
 		Description: "Key types of the Fly-managed certificates, at most one ECDSA and one RSA: " +
 			"ecdsa-p256, ecdsa-p384, rsa-2048, rsa-3072. Repeat or separate with commas. Only the listed " +
-			"types get a certificate; the default is ecdsa-p256 and rsa-2048. Without an RSA certificate, " +
+			"types get a certificate; the default is ecdsa-p384 and rsa-2048. Without an RSA certificate, " +
 			"clients that don't support ECDSA can't connect.",
 	}
 }
@@ -131,8 +131,8 @@ func newCertificatesUpdate() *cobra.Command {
 	const (
 		short = "Change a hostname's certificate settings"
 		long  = `Change the key types of a hostname's Fly-managed certificates with
-` + "`--key-type`" + `, such as ` + "`--key-type ecdsa-p384,rsa-2048`" + `, or go back to the
-defaults (ecdsa-p256 and rsa-2048) with ` + "`--default-key-types`" + `.
+` + "`--key-type`" + `, such as ` + "`--key-type ecdsa-p256,rsa-2048`" + `, or go back to the
+defaults (ecdsa-p384 and rsa-2048) with ` + "`--default-key-types`" + `.
 
 Only the listed types get a certificate: ` + "`--key-type ecdsa-p384`" + ` alone means no RSA
 certificate, so clients that don't support ECDSA can't connect once the current
@@ -160,7 +160,7 @@ without a terminal.`
 		keyTypeFlag(),
 		flag.Bool{
 			Name:        "default-key-types",
-			Description: "Go back to the default key types, ecdsa-p256 and rsa-2048",
+			Description: "Go back to the default key types, ecdsa-p384 and rsa-2048",
 		},
 	)
 	cmd.Args = cobra.ExactArgs(1)
@@ -215,7 +215,7 @@ func runCertificatesUpdate(ctx context.Context) error {
 // the defaults.
 func confirmKeyTypes(ctx context.Context, io *iostreams.IOStreams, appName, hostname string, keyTypes []string) (bool, error) {
 	if keyTypes == nil {
-		return prompt.Confirm(ctx, fmt.Sprintf("Go back to the default key types (ecdsa-p256, rsa-2048) for %s on app %s?", hostname, appName))
+		return prompt.Confirm(ctx, fmt.Sprintf("Go back to the default key types (ecdsa-p384, rsa-2048) for %s on app %s?", hostname, appName))
 	}
 
 	if len(keyTypes) == 1 {
