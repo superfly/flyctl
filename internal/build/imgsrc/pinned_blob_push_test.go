@@ -23,6 +23,7 @@ import (
 	"github.com/oklog/ulid/v2"
 	"github.com/opencontainers/go-digest"
 	"github.com/spf13/viper"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/flyctl"
@@ -34,6 +35,7 @@ type recoveryFixture struct {
 	ref                         name.Tag
 	docker                      *dockerclient.Client
 	built, prior                v1.Hash
+	layer                       v1.Layer
 	imageID                     digest.Digest
 	pushes, registryCredentials []string
 	failures, streamEOFFailures int
@@ -65,7 +67,9 @@ func newRecoveryFixture(t *testing.T, label string) *recoveryFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &recoveryFixture{ref: ref}
+	layers, err := built.Layers()
+	require.NoError(t, err)
+	f := &recoveryFixture{ref: ref, layer: layers[0]}
 	f.built, err = built.Digest()
 	if err != nil {
 		t.Fatal(err)
@@ -479,7 +483,7 @@ func TestRegistryBlobHeaderTimeout(t *testing.T) {
 	viper.Set(flyctl.ConfigRegistryHost, "registry.fly.io")
 	t.Cleanup(func() { viper.Set(flyctl.ConfigRegistryHost, previous) })
 	const tag = "registry.fly.io/demo:latest"
-	head, put := blobTimeoutMessages("registry.fly.io")
+	head, put := blobTimeoutMessages("registry.fly.io", strings.Repeat("a", 64))
 	require.True(t, registryBlobHeaderTimeout(head, tag))
 	require.True(t, registryBlobHeaderTimeout(put, tag))
 	require.False(t, registryBlobHeaderTimeout(strings.Replace(put, "registry.fly.io", "example.org", 1), "example.org/demo:latest"))
@@ -504,8 +508,7 @@ func TestRegistryBlobHeaderTimeout(t *testing.T) {
 	}
 }
 
-func blobTimeoutMessages(host string) (string, string) {
-	hex := strings.Repeat("a", 64)
+func blobTimeoutMessages(host, hex string) (string, string) {
 	base := "https://" + host + "/v2/demo/blobs/"
 	const suffix = `": net/http: timeout awaiting response headers`
 	return `failed to do request: Head "` + base + "sha256:" + hex + suffix,
@@ -520,7 +523,9 @@ func TestPushDeploymentImageBlobTimeout(t *testing.T) {
 		wantError           bool
 	}{
 		{"lookup", generated, "", 2, false},
-		{"commit", generated, "", 2, false},
+		{"layer missing", generated, "", 2, false},
+		{"layer committed", generated, "", 2, false},
+		{"layer committed with retag", "release", "release", 2, false},
 		{"retag", "release", "release", 2, false},
 		{"explicit deployment label", generated, generated, 2, false},
 		{"missing identity", "release", "release", 1, true},
@@ -534,10 +539,31 @@ func TestPushDeploymentImageBlobTimeout(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newRecoveryFixture(t, tc.label)
 			f.retag = tc.custom != ""
-			head, put := blobTimeoutMessages(f.ref.RegistryStr())
+			blob, err := f.layer.Digest()
+			require.NoError(t, err)
+			head, put := blobTimeoutMessages(f.ref.RegistryStr(), blob.Hex)
 			f.streamErrors = []string{put}
 			id := f.imageID.String()
 			switch tc.name {
+			case "layer committed", "layer committed with retag":
+				f.onPush = func() {
+					if len(f.pushes) == 1 {
+						// Commit just the layer before Docker reports the lost response.
+						assert.NoError(t, remote.WriteLayer(f.ref.Context(), f.layer))
+
+						return
+					}
+					// Check the partial push before the retry can change the registry.
+					layer, err := remote.Layer(f.ref.Context().Digest(blob.String()))
+					if assert.NoError(t, err) {
+						_, err = layer.Size() // HEAD the blob.
+						assert.NoError(t, err)
+					}
+					desc, err := remote.Head(f.ref)
+					if assert.NoError(t, err) {
+						assert.Equal(t, f.prior, desc.Digest)
+					}
+				}
 			case "lookup":
 				f.streamErrors = []string{head}
 			case "missing identity":
@@ -586,7 +612,7 @@ func TestPushDeploymentImageBlobTimeout(t *testing.T) {
 
 func TestRejectedBlobTimeoutRedactsUpload(t *testing.T) {
 	f := newRecoveryFixture(t, "deployment-"+ulid.Make().String())
-	_, put := blobTimeoutMessages(f.ref.RegistryStr())
+	_, put := blobTimeoutMessages(f.ref.RegistryStr(), strings.Repeat("a", 64))
 	f.streamErrors = []string{strings.Replace(put, "layer-sha256:aa", "layer-sha256:bb", 1)}
 	ios, _, _, stderr := iostreams.Test()
 	ctx := config.NewContext(t.Context(), &config.Config{Tokens: tokens.Parse("")})
