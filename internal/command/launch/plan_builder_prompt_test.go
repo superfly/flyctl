@@ -69,7 +69,7 @@ func TestDetermineAppNameInteractive(t *testing.T) {
 					return true, nil
 				},
 			})
-			name, cause, err := determineAppName(ctx, nil, &appconfig.Config{}, "fly.toml")
+			name, cause, err := determineAppName(ctx, nil, &appconfig.Config{}, "fly.toml", false)
 
 			require.ErrorIs(t, err, tc.wantErr)
 			assert.Equal(t, []string{"existing-app"}, lookups)
@@ -93,7 +93,7 @@ func TestNudgeTowardsDeployDecline(t *testing.T) {
 		// Make the prompt visible to the parent before nudgeTowardsDeploy
 		// exits, so a successful child exit alone cannot satisfy the test.
 		iostreams.FromContext(ctx).Out = mock.PromptOutput{Writer: os.Stdout}
-		_, _, _ = determineAppName(ctx, nil, &appconfig.Config{}, "fly.toml")
+		_, _, _ = determineAppName(ctx, nil, &appconfig.Config{}, "fly.toml", false)
 		t.Fatal("declining must exit before name selection continues")
 	}
 

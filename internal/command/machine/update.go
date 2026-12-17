@@ -17,6 +17,7 @@ import (
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyerr"
 	mach "github.com/superfly/flyctl/internal/machine"
+	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/tracing"
 )
 
@@ -180,7 +181,16 @@ func runUpdate(ctx context.Context) (err error) {
 	// Prompt user to confirm changes
 	if !autoConfirm {
 		confirmed, err := tracing.WorkflowStepWithCode(ctx, "confirm_update", tracing.WorkflowErrorPrompt, func(ctx context.Context) (bool, error) {
-			return mach.ConfirmConfigChanges(ctx, machine, *machineConf, "")
+			confirmed, err := mach.ConfirmConfigChanges(ctx, machine, *machineConf, "")
+			var noChanges *mach.ErrNoConfigChangesFound
+			switch {
+			case errors.As(err, &noChanges):
+				return confirmed, tracing.MachineFailureSite(ctx, "machine.no_changes", err)
+			case prompt.IsNonInteractive(err):
+				return confirmed, tracing.MachineFailureSite(ctx, "machine.non_interactive", err)
+			default:
+				return confirmed, tracing.MachineFailureSite(ctx, "machine.confirm", err)
+			}
 		})
 		if err != nil {
 			return err

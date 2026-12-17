@@ -13,6 +13,7 @@ import (
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/build/imgsrc"
 	"github.com/superfly/flyctl/internal/cmdutil"
+	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/dockerfileurl"
 	"github.com/superfly/flyctl/internal/env"
 	"github.com/superfly/flyctl/internal/flag"
@@ -124,7 +125,7 @@ func determineImage(ctx context.Context, app *flaps.App, appConfig *appconfig.Co
 	org, err := uiexClient.GetOrganization(ctx, app.Organization.Slug)
 	if err != nil {
 		tracing.RecordError(ctx, span, err, "failed to get organization")
-		return nil, false, err
+		return nil, false, command.WithLookupTimeout(ctx, "organization", err)
 	}
 
 	var provisioner *imgsrc.Provisioner
@@ -168,7 +169,7 @@ func determineImage(ctx context.Context, app *flaps.App, appConfig *appconfig.Co
 		img, err = resolver.ResolveReference(ctx, io, opts)
 		if err != nil {
 			tracing.RecordError(ctx, span, err, "failed to resolve reference for prebuilt docker image")
-			if os.Getenv("DEPLOY_TRIGGER") == "" {
+			if os.Getenv("DEPLOY_TRIGGER") == "" || imgsrc.IsRegistryBlobTransportError(err) {
 				return
 			}
 

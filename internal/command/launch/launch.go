@@ -21,6 +21,7 @@ import (
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flag/flagnames"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/haikunator"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/requestauth"
@@ -114,6 +115,11 @@ func (state *launchState) Launch(ctx context.Context) (err error) {
 	defer func() {
 		if dbErr != nil && err != nil && !errors.Is(err, dbErr) {
 			err = errors.Join(err, dbErr)
+			// The CLI prints only the first suggestion in an error chain.
+			// Even an empty suggestion on the later error can hide this one.
+			if hint := flyerr.GetErrorSuggestion(dbErr); hint != "" && hint != flyerr.GetErrorSuggestion(err) {
+				err = fmt.Errorf("%w\n%s", err, hint)
+			}
 		}
 	}()
 
@@ -226,7 +232,7 @@ func (state *launchState) Launch(ctx context.Context) (err error) {
 	}
 
 	if dbErr != nil {
-		return fmt.Errorf("app %s was created, but provisioning failed:\n%w\n`fly deploy` doesn't provision anything: add what failed with the command above, then run %s, or run it now to deploy without it", state.Plan.AppName, dbErr, deployHint(state.workingDir, configPath))
+		return fmt.Errorf("app %s was created, but provisioning failed:\n%w\n`fly deploy` won't retry these provisioning steps. Finish them before running %s, or run it now to deploy without them.", state.Plan.AppName, dbErr, deployHint(state.workingDir, configPath))
 	}
 
 	if state.sourceInfo != nil {
@@ -589,9 +595,27 @@ func (state *launchState) createApp(ctx context.Context) (*fly.App, error) {
 		Org:  org.Slug,
 	}, state.appNameSource())
 	if flaps.IsNameTakenError(err) && appNameIsDerived(state.PlanSource) {
+		// A fast name check can miss an app we can deploy to. Give it the
+		// normal replication wait before creating a second app.
+		if state.tentativeAppName {
+			_, lookupErr := flapsutil.ClientFromContext(ctx).GetApp(ctx, state.Plan.AppName)
+			switch {
+			case lookupErr == nil:
+				if err := confirmNewApp(ctx, state.Plan.AppName); err != nil {
+					return nil, err
+				}
+			case errors.Is(lookupErr, flaps.ErrFlapsNotFound):
+				// Creation says the name is taken, but we still can't tell
+				// whether it's ours. Preserve the conflict instead of guessing.
+				return nil, err
+			case !flapsutil.IsAuthorizationError(lookupErr):
+				return nil, lookupErr
+			}
+		}
+
 		// The name came from the directory, not from the user, and app names
 		// are global: pick a free one instead of failing the launch.
-		if name, ok := findFreeAppName(ctx, state.Plan.AppName); ok {
+		if name, ok := findFreeAppName(flaps.WithAppNameCheck(ctx), state.Plan.AppName); ok {
 			fmt.Fprintf(iostreams.FromContext(ctx).ErrOut,
 				"App name %q is already taken, so this app is called %q instead. Use --name to choose one.\n",
 				state.Plan.AppName, name)

@@ -28,6 +28,7 @@ type linkFake struct {
 	decisions   []string
 	tokenMisses int
 	createExit  int
+	createError string
 	id          string
 	approvalURL *string
 }
@@ -47,6 +48,12 @@ func fakeLinkCLI(t *testing.T, f linkFake) (calls func() []string) {
 		"_next":        "retrieve lsrq_1 --interval 2 --max-attempts 300",
 	})
 	require.NoError(t, err)
+	output := `{"type":"chunk","data":` + string(created) + `}
+{"type":"done","ok":true,"meta":{"command":"spend-request create","duration":"14ms"}}`
+	if f.createError != "" {
+		f.createExit = 1
+		output = `{"type":"error","ok":false,"error":{"code":"spend_request_rate_limited","message":"` + f.createError + `"}}`
+	}
 
 	dir := t.TempDir()
 	callsFile := filepath.Join(dir, "calls")
@@ -63,19 +70,22 @@ count() { n=$(cat "$1" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$1"; e
 case "$1 $2" in
 "spend-request create")
 	echo 'Creating spend request…' >&2
-	printf '%s\n' '`+string(created)+`'
+	printf '%s\n' '`+output+`'
 	exit `+strconv.Itoa(f.createExit)+` ;;
 "spend-request retrieve")
 	case "$*" in
 	*--include=shared_payment_token*)
 		if [ "$(count '`+dir+`/token')" -le `+strconv.Itoa(f.tokenMisses)+` ]; then
-			echo '[{"id":"lsrq_1","status":"approved"}]'
+			echo '{"type":"chunk","data":{"id":"lsrq_1","status":"approved"}}'
 		else
-			echo '[{"id":"lsrq_1","status":"approved","shared_payment_token":{"id":"`+testSPT+`"}}]'
+			echo '{"type":"chunk","data":{"id":"lsrq_1","status":"approved","shared_payment_token":{"id":"`+testSPT+`"}}}'
 		fi ;;
 	*--interval=2*)
 		echo 'Waiting for approval…' >&2
-		sed -n "$(count '`+dir+`/waits')p" '`+decisions+`' ;;
+		decision=$(sed -n "$(count '`+dir+`/waits')p" '`+decisions+`')
+		echo '{"type":"chunk","data":{"id":"lsrq_1","status":"pending_approval"}}'
+		case "$decision" in *'"code"'*) echo '{"type":"error","ok":false,"error":'"$decision}"; exit 1 ;; esac
+		echo '{"type":"chunk","data":'"$decision}" ;;
 	*) exit 3 ;;
 	esac ;;
 *) exit 3 ;;
@@ -169,8 +179,8 @@ Billing status:    Current (was: Out of credit). Machines can start again.
 	}
 	context := got[0][strings.Index(got[0], "--context=")+len("--context="):]
 	assert.GreaterOrEqual(t, len(context[:strings.Index(context, " --line-item=")]), 100, "Link wants at least 100 characters of context")
-	assert.Equal(t, "spend-request retrieve lsrq_1 --interval=2 --max-attempts=900 --timeout=1800 --format json", got[1])
-	assert.Equal(t, "spend-request retrieve lsrq_1 --include=shared_payment_token --format json", got[2])
+	assert.Equal(t, "spend-request retrieve lsrq_1 --interval=2 --max-attempts=900 --timeout=1800 --format jsonl", got[1])
+	assert.Equal(t, "spend-request retrieve lsrq_1 --include=shared_payment_token --format jsonl", got[2])
 	assert.Equal(t, got[2], got[3])
 }
 
@@ -293,6 +303,19 @@ func TestBuyWithLinkNotApproved(t *testing.T) {
 	fakeLinkCLI(t, linkFake{createExit: 1})
 	r = h.run(t, runBuy, "credits buy", "25", "--org", "acme", "--pay-with", "link", "--yes")
 	assert.EqualError(t, r.err, "link-cli failed: exit status 1. Nothing was charged")
+
+	for message, id := range map[string]string{
+		"A matching spend request already exists: lsrq_1 (status: pending_approval).": "lsrq_1",
+		"Too many matching spend requests.":                                           "<id>",
+	} {
+		fakeLinkCLI(t, linkFake{createError: message})
+		r = h.run(t, runBuy, "credits buy", "25", "--org", "acme", "--pay-with", "link", "--yes")
+		assert.EqualError(t, r.err, "link-cli failed: "+message+" To start over, cancel it with `link-cli spend-request cancel "+id+"`, then run this again. Nothing was charged")
+	}
+
+	fakeLinkCLI(t, linkFake{decisions: []string{`{"code":"NOT_FOUND","message":"Spend request lsrq_1 not found"}`}})
+	r = h.run(t, runBuy, "credits buy", "25", "--org", "acme", "--pay-with", "link", "--yes")
+	assert.EqualError(t, r.err, "link-cli failed: Spend request lsrq_1 not found. Nothing was charged")
 
 	fakeLinkCLI(t, linkFake{decisions: []string{approved}, tokenMisses: 99})
 	r = h.run(t, runBuy, "credits buy", "25", "--org", "acme", "--pay-with", "link", "--yes")

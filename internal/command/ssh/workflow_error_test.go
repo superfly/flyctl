@@ -4,6 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
+	"io"
+	"net"
+	"os"
+	"syscall"
 	"testing"
 
 	surveyterminal "github.com/AlecAivazis/survey/v2/terminal"
@@ -159,9 +165,34 @@ func TestSSHConsolePreflightWorkflowCodes(t *testing.T) {
 				return &flaps.App{Name: "private-app", Organization: flaps.AppOrganizationInfo{Slug: "private-org"}}, tc.appErr
 			}})
 			ctx = uiexutil.NewContextWithClient(ctx, failedSSHOrganizationLookup{err: tc.orgErr})
+			recorder := tracetest.NewSpanRecorder()
+			provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+			ctx, span := provider.Tracer("test").Start(ctx, "cmd.ssh.console")
 			err := runConsole(ctx)
+			span.End()
+			attrs := map[string]string{}
+			for _, a := range recorder.Ended()[0].Attributes() {
+				attrs[string(a.Key)] = a.Value.AsString()
+			}
+			step, kind := "app_lookup", "other"
+			if tc.orgErr != nil {
+				step = "organization_lookup"
+			}
+			if tc.appErr == context.Canceled {
+				kind = "canceled"
+			}
+			require.Equal(t, map[string]string{"ssh.failure.step": step, "ssh.failure.kind": kind}, attrs)
 			require.ErrorIs(t, err, tc.want)
 			require.Equal(t, tc.code, tracing.WorkflowErrorCodeFor(err))
 		})
 	}
+}
+
+// Ensure wrapped transport failures keep their type while ambiguous causes stay distinct.
+func TestConsoleFailureKinds(t *testing.T) {
+	require.Equal(t, "other", consoleFailureKind(&os.PathError{Op: "open", Path: "private", Err: syscall.EACCES}))
+	require.Equal(t, "network", consoleFailureKind(&net.OpError{Op: "dial", Net: "tcp", Err: syscall.EACCES}))
+	require.Equal(t, "closed", consoleFailureKind(fmt.Errorf("sensitive detail: %w", io.ErrUnexpectedEOF)))
+	require.Equal(t, "multiple", consoleFailureKind(errors.Join(context.Canceled, io.EOF)))
+	require.Equal(t, "other", consoleFailureKind(errors.New("private text: connection refused")))
 }

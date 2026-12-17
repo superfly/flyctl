@@ -267,7 +267,7 @@ func runServer(ctx context.Context) error {
 				replace = false
 			}
 			for _, config := range configs {
-				if err := updateConfig(ctx, config.Path, config.ConfigName, server, flyctl, configArgs, replace); err != nil {
+				if err := updateConfig(ctx, config.Path, config.ConfigName, server, flyctl, configArgs, nil, replace); err != nil {
 					return fmt.Errorf("failed to update MCP client config %s: %w", config.Path, err)
 				}
 			}

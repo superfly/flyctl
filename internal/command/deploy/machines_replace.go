@@ -6,10 +6,13 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/samber/lo"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/machine"
 )
+
+const composeReplacementReleaseKey = "fly_flyctl_replacement_release"
 
 type stagedReplacement struct {
 	input     fly.LaunchMachineInput
@@ -21,6 +24,13 @@ type stagedReplacement struct {
 }
 
 func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, originalID string, original machine.LeasableMachine, input fly.LaunchMachineInput) (*fly.Machine, error) {
+	// A retry ID can also identify an in-place update, and is absent
+	// without retries. Record which Compose release staged this Machine.
+	if md.composeProjectImage != nil && md.releaseId != "" {
+		cfg := *input.Config
+		cfg.Metadata = lo.Assign(cfg.Metadata, map[string]string{composeReplacementReleaseKey: md.releaseId})
+		input.Config = &cfg
+	}
 	entry, _ := md.stagedReplacements.LoadOrStore(originalID, &stagedReplacement{input: input})
 	stage := entry.(*stagedReplacement)
 	input = stage.input // Keep the original launch intent and secrets version through recovery.

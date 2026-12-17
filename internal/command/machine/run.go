@@ -764,11 +764,11 @@ func determineMachineConfig(
 
 	machineFiles, err := command.FilesFromCommand(ctx)
 	if err != nil {
-		return machineConf, err
+		return machineConf, tracing.MachineFailureSite(ctx, "machine.files", err)
 	}
 	container, err := applyMachineConfig(ctx, machineConf, machineFiles, input.imageOrPath != "")
 	if err != nil {
-		return nil, err
+		return nil, tracing.MachineFailureSite(ctx, "machine.container", err)
 	}
 
 	machineConf.Guest, err = flag.GetMachineGuest(ctx, machineConf.Guest)
@@ -824,12 +824,12 @@ func determineMachineConfig(
 	}
 
 	if err := applyCacheDiskFlags(ctx, machineConf); err != nil {
-		return machineConf, err
+		return machineConf, tracing.MachineFailureSite(ctx, "machine.cache_disk", err)
 	}
 
 	parsedEnv, err := parseKVFlag(ctx, "env", machineConf.Env)
 	if err != nil {
-		return machineConf, err
+		return machineConf, tracing.MachineFailureSite(ctx, "machine.environment", err)
 	}
 
 	if machineConf.Env == nil {
@@ -878,7 +878,7 @@ func determineMachineConfig(
 	// Metadata
 	parsedMetadata, err := parseKVFlag(ctx, "metadata", machineConf.Metadata)
 	if err != nil {
-		return machineConf, err
+		return machineConf, tracing.MachineFailureSite(ctx, "machine.metadata", err)
 	}
 
 	if machineConf.Metadata == nil {
@@ -889,7 +889,7 @@ func determineMachineConfig(
 
 	services, err := command.DetermineServices(ctx, machineConf.Services)
 	if err != nil {
-		return machineConf, err
+		return machineConf, tracing.MachineFailureSite(ctx, "machine.services", err)
 	}
 	machineConf.Services = services
 
@@ -942,13 +942,13 @@ func determineMachineConfig(
 
 	machineConf.Mounts, err = command.DetermineMounts(ctx, input.appName, machineConf.Mounts, input.region)
 	if err != nil {
-		return machineConf, err
+		return machineConf, tracing.MachineFailureSite(ctx, "machine.mounts", err)
 	}
 
 	if input.imageOrPath != "" {
 		img, err := command.DetermineImage(ctx, input.appName, input.imageOrPath)
 		if err != nil {
-			return machineConf, err
+			return machineConf, tracing.MachineFailureSite(ctx, "machine.image", err)
 		}
 
 		if container != nil {
@@ -981,7 +981,7 @@ func determineMachineConfig(
 			} else {
 				var value fly.MachineAutostop
 				if err := value.UnmarshalText([]byte(asString)); err != nil {
-					return nil, err
+					return nil, tracing.MachineFailureSite(ctx, "machine.autostop", err)
 				}
 				s.Autostop = new(value)
 			}

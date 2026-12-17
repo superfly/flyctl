@@ -11,6 +11,9 @@ import (
 	"net"
 	"strings"
 	"testing"
+
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"time"
 
 	"github.com/superfly/flyctl/internal/flyerr"
@@ -156,6 +159,7 @@ func TestSessionIOHidesCommandRejectedByServer(t *testing.T) {
 	}
 	t.Cleanup(func() { listener.Close() })
 
+	pending := make(chan struct{})
 	go func() {
 		conn, err := listener.Accept()
 		if err != nil {
@@ -176,6 +180,10 @@ func TestSessionIOHidesCommandRejectedByServer(t *testing.T) {
 			}
 			go func() {
 				for req := range channelRequests {
+					if req.Type == "exec" && strings.Contains(string(req.Payload), "wait-for-cancel") {
+						close(pending)
+						continue
+					}
 					_ = req.Reply(false, nil)
 				}
 			}()
@@ -209,7 +217,19 @@ func TestSessionIOHidesCommandRejectedByServer(t *testing.T) {
 			t.Cleanup(func() { _ = sess.Close() })
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
+			recorder := tracetest.NewSpanRecorder()
+			provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+			ctx, span := provider.Tracer("test").Start(ctx, "open_session")
 			err = (&SessionIO{AllocPTY: tc.pty}).attach(ctx, sess, tc.command)
+			span.End()
+			attrs := recorder.Ended()[0].Attributes()
+			if tc.name == "exec" {
+				if len(attrs) != 1 || attrs[0].Key != "ssh.exec.result" || attrs[0].Value.AsString() != "rejected" {
+					t.Fatalf("unexpected exec attributes: %v", attrs)
+				}
+			} else if len(attrs) != 0 {
+				t.Fatal("shell or PTY rejection emitted exec attributes")
+			}
 			if tracing.WorkflowErrorCodeFor(err) != tc.code {
 				t.Fatalf("wrong workflow code for refused %s: %v", tc.name, err)
 			}
@@ -217,5 +237,46 @@ func TestSessionIOHidesCommandRejectedByServer(t *testing.T) {
 				t.Fatalf("err = %v, want ErrExecRejected without the command", err)
 			}
 		})
+	}
+	t.Run("cancel pending exec", func(t *testing.T) {
+		sess, err := client.NewSession()
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer sess.Close()
+		recorder := tracetest.NewSpanRecorder()
+		provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+		ctx, span := provider.Tracer("test").Start(t.Context(), "open_session")
+		ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		defer cancel()
+		go func() {
+			select {
+			case <-pending:
+				cancel()
+			case <-ctx.Done():
+			}
+		}()
+		err = (&SessionIO{}).attach(ctx, sess, "wait-for-cancel")
+		span.End()
+		attrs := recorder.Ended()[0].Attributes()
+		if err == nil || len(attrs) != 1 || attrs[0].Key != "ssh.exec.result" || attrs[0].Value.AsString() != "canceled" {
+			t.Fatalf("error=%v attributes=%v", err, attrs)
+		}
+	})
+
+}
+
+// Ensure channel failures and other command text cannot masquerade as a rejected exec request.
+func TestExecRequestResult(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{nil, "accepted"}, {io.EOF, "closed"}, {context.Canceled, "canceled"}, {context.DeadlineExceeded, "deadline"},
+		{errors.New("ssh: command different failed"), "other"}, {errors.New("ssh: command private failed"), "rejected"},
+	} {
+		if got := execRequestResult(tc.err, "private"); got != tc.want {
+			t.Fatalf("got %q, want %q", got, tc.want)
+		}
 	}
 }

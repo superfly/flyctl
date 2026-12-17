@@ -21,6 +21,7 @@ import (
 	"github.com/superfly/flyctl/internal/command/apps"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/flyutil"
 	mach "github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/prompt"
@@ -240,7 +241,8 @@ func machineAttachCluster(ctx context.Context, params AttachParams, flycast *str
 	}
 
 	if len(machines) == 0 {
-		return fmt.Errorf("no active machines found")
+		return flyerr.WithSuggestion(errors.New("no active machines found"),
+			fmt.Sprintf("Check `fly machines list -a %s`. If a failed launch left an empty app, use a different name when creating the Postgres cluster.", params.PgAppName))
 	}
 
 	if err := hasRequiredVersionOnMachines(params.PgAppName, machines, MinPostgresHaVersion, MinPostgresFlexVersion, MinPostgresStandaloneVersion); err != nil {

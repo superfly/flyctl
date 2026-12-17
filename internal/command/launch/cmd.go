@@ -221,7 +221,7 @@ skip those.`
 		},
 		flag.String{
 			Name:        "db",
-			Description: "Provision a Postgres database. Options: mpg (managed postgres), upg/legacy (unmanaged postgres), or true (default type)",
+			Description: "Provision Postgres. Use --db for the default, --db mpg or --db=mpg for managed, and --db upg or --db=upg for unmanaged (alias legacy).",
 			NoOptDefVal: "true",
 		},
 	}

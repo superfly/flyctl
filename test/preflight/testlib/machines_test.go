@@ -53,6 +53,19 @@ esac
 	require.Len(t, f.history.snapshot(), 3, "poll until the full assertion passes")
 }
 
+// Ensure a matching count with a missing config is polled again before callers inspect it.
+func TestMachinePollingCountRequiresConfigs(t *testing.T) {
+	f := machineListEnv(t, `if [ "$count" = 1 ]; then
+  echo '[{"id":"one","config":{}},{"id":"two"}]'
+else
+  echo '[{"id":"one","config":{}},{"id":"two","config":{"image":"nginx"}}]'
+fi`)
+	machines := f.WaitForMachineCount("test-app", 2)
+	require.NotNil(t, machines[1].Config)
+	require.Equal(t, "nginx", machines[1].Config.Image)
+	require.Len(t, f.history.snapshot(), 2)
+}
+
 // Ensure a failed list command fails the wait even if the next call would succeed.
 func TestMachinePollingReportsCommandFailure(t *testing.T) {
 	f := machineListEnv(t, `case "$count" in

@@ -68,6 +68,7 @@ func RecordError(ctx context.Context, span trace.Span, err error, description st
 	if err == nil {
 		return
 	}
+	recordReturnedError(ctx, span, err)
 	RecordErrorEvent(ctx, span, err)
 	span.SetStatus(codes.Error, description)
 }
@@ -98,7 +99,7 @@ func CMDSpan(ctx context.Context, spanName string, opts ...trace.SpanStartOption
 
 	startOpts = append(startOpts, opts...)
 
-	return GetTracer().Start(ctx, spanName, startOpts...)
+	return GetTracer().Start(withErrorObservations(ctx, spanName), spanName, startOpts...)
 }
 
 func getToken(ctx context.Context) string {

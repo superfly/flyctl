@@ -23,6 +23,7 @@ import (
 	"github.com/superfly/flyctl/internal/command/redis"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/mpgutil"
 	"github.com/superfly/flyctl/internal/requestauth"
 	"github.com/superfly/flyctl/internal/spinner"
@@ -46,8 +47,9 @@ func (state *launchState) createDatabases(ctx context.Context) error {
 		if err != nil {
 			// TODO(Ali): Make error printing here better.
 			fmt.Fprintf(iostreams.FromContext(ctx).ErrOut, "Error creating Postgres cluster: %s\n", err)
-			if errors.Is(err, errPostgresAttach) {
-				// The cluster exists; err already carries the exact retry.
+			if errors.Is(err, errPostgresAttach) || flyerr.GetErrorSuggestion(err) != "" {
+				// Keep specific recovery advice. A failed Flycast allocation
+				// leaves a listed Postgres app with no cluster to attach.
 				errs = append(errs, err)
 			} else {
 				errs = append(errs, fmt.Errorf("creating Postgres: %w (to add it later, run `fly postgres attach <cluster> -a %s`; if `fly postgres list` doesn't show a cluster from this launch, run `fly postgres create` first)", err, app))
@@ -144,18 +146,11 @@ func (state *launchState) createFlyPostgres(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		err = postgres.CreateCluster(ctx, org, &region, &postgres.ClusterParams{
-			PostgresConfiguration: postgres.PostgresConfiguration{
-				Name:               pgPlan.AppName,
-				DiskGb:             pgPlan.DiskSizeGB,
-				InitialClusterSize: pgPlan.Nodes,
-				VMSize:             pgPlan.VmSize,
-				MemoryMb:           pgPlan.VmRam,
-			},
-			ScaleToZero: &pgPlan.AutoStop,
-			Autostart:   true, // TODO(Ali): Do we want this?
-			Manager:     flypg.ReplicationManager,
-		})
+		params, err := newFlyPostgresClusterParams(ctx, pgPlan, state.Plan.AppName, org.InternalNumericID)
+		if err != nil {
+			return err
+		}
+		err = postgres.CreateCluster(ctx, org, &region, params)
 		if err != nil {
 			fmt.Fprintf(io.Out, "Failed creating the Postgres cluster %s: %s\n", pgPlan.AppName, err)
 		} else {
@@ -631,6 +626,10 @@ func (state *launchState) tigrisExtensionParams(org *uiex.Organization) extensio
 var errPostgresAttach = errors.New("attaching Postgres failed")
 
 func attachFailed(err error, retry string) error {
+	if flyerr.GetErrorSuggestion(err) != "" {
+		return fmt.Errorf("%w: %w", errPostgresAttach, err)
+	}
+
 	return fmt.Errorf("%w: %w (if DATABASE_URL is unset and there is no attachment, retry with `%s`)", errPostgresAttach, err, retry)
 }
 
@@ -645,4 +644,34 @@ func postgresAttachRetry(pgApp, app string, superuser bool) string {
 // newPostgresUser is unique enough not to collide with an existing user.
 func newPostgresUser(pgApp string) string {
 	return fmt.Sprintf("%s-%d", pgApp, time.Now().Nanosecond())
+}
+
+// newFlyPostgresClusterParams builds the cluster parameters for a Postgres
+// cluster created by launch. The cluster goes on the same private network as
+// the app it is attached to, otherwise the app couldn't reach its database.
+func newFlyPostgresClusterParams(ctx context.Context, pgPlan *plan.FlyPostgresPlan, appName string, orgID uint64) (*postgres.ClusterParams, error) {
+	app, err := flapsutil.ClientFromContext(ctx).GetApp(ctx, appName)
+	if err != nil {
+		return nil, fmt.Errorf("failed retrieving app %s: %w", appName, err)
+	}
+
+	// A saved launch plan can outlive the app's membership in the organization.
+	// The same network name in another organization is a different network.
+	if app == nil || app.Organization.InternalNumericID <= 0 || uint64(app.Organization.InternalNumericID) != orgID {
+		return nil, fmt.Errorf("cannot create Postgres for %s: the app must belong to the launch plan's organization", appName)
+	}
+
+	return &postgres.ClusterParams{
+		PostgresConfiguration: postgres.PostgresConfiguration{
+			Name:               pgPlan.AppName,
+			DiskGb:             pgPlan.DiskSizeGB,
+			InitialClusterSize: pgPlan.Nodes,
+			VMSize:             pgPlan.VmSize,
+			MemoryMb:           pgPlan.VmRam,
+		},
+		ScaleToZero: &pgPlan.AutoStop,
+		Autostart:   true, // TODO(Ali): Do we want this?
+		Manager:     flypg.ReplicationManager,
+		Network:     flapsutil.NetworkName(app),
+	}, nil
 }

@@ -25,14 +25,14 @@ func confirmAlloc(ctx context.Context, msg string) error {
 	switch confirmed, err := prompt.Confirm(ctx, msg); {
 	case err == nil:
 		if !confirmed {
-			return fmt.Errorf("user aborted")
+			return tracing.MachineFailureSite(ctx, "ip.declined", fmt.Errorf("user aborted"))
 		}
 
 		return nil
 	case prompt.IsNonInteractive(err):
-		return prompt.NonInteractiveError("--yes flag must be specified when not running interactively")
+		return tracing.MachineFailureSite(ctx, "ip.non_interactive", prompt.NonInteractiveError("--yes flag must be specified when not running interactively"))
 	default:
-		return err
+		return tracing.MachineFailureSite(ctx, "ip.confirm", err)
 	}
 }
 
