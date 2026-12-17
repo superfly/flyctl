@@ -2,6 +2,7 @@ package deploy
 
 import (
 	"context"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"testing"
@@ -15,6 +16,7 @@ import (
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/launchdarkly"
+	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/state"
 	"github.com/superfly/flyctl/internal/uiex"
@@ -135,6 +137,7 @@ func TestComposeAdHocConsoleImage(t *testing.T) {
 		keep                                 bool
 	}{
 		{"tools and service in one repository", tools, repo + ":web", repo + ":web-v2", fly.MachineStateStopped, true},
+		{"reconstructed config", tools, "web:1", "web:2", fly.MachineStateStopped, true},
 		{"separate tools image", tools, "web:1", "web:2", fly.MachineStateStopped, true},
 		{"release with resolved digest", repo + ":web" + digest, repo + ":web", "web:2", fly.MachineStateStopped, false},
 		{"same content under two tags", repo + ":tools" + digest, repo + ":web" + digest, "web:2", fly.MachineStateStopped, false},
@@ -143,7 +146,7 @@ func TestComposeAdHocConsoleImage(t *testing.T) {
 		{"first Compose deploy", repo + ":web", "", "web:2", fly.MachineStateStopped, false},
 		{"removed tools and service", tools, repo + ":web", repo + ":web-v2", fly.MachineStateDestroyed, true},
 		{"removed service changed registry", repo + ":web", repo + ":web", "web:2", fly.MachineStateDestroyed, false},
-		{"no retained Machine", tools, "", "web:2", "", true},
+		{"no retained Machine", tools, "", "web:2", "", false},
 		{"another app", "registry.fly.io/sample-2:tools", "web:1", "web:2", fly.MachineStateStopped, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -153,7 +156,10 @@ func TestComposeAdHocConsoleImage(t *testing.T) {
 			ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{ListReleasesFunc: func(_ context.Context, app string, count int) ([]uiex.Release, error) {
 				require.Equal(t, "sample", app)
 				require.Equal(t, 1, count)
-				return []uiex.Release{{ID: "latest", ImageRef: tc.previous}}, nil
+				release := uiex.Release{ID: "latest", ImageRef: tc.previous}
+				release.Config.NonCompose = tc.name == "reconstructed config"
+
+				return []uiex.Release{release}, nil
 			}})
 			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{ListFunc: func(_ context.Context, app, query string) ([]*fly.Machine, error) {
 				require.Equal(t, "sample", app)
@@ -177,6 +183,11 @@ func TestComposeAdHocConsoleImage(t *testing.T) {
 				return []*fly.Machine{{State: fly.MachineStateDestroyed, Config: check}, {State: tc.state, Config: mc}}, nil
 			}})
 			source, err := selectComposeSource(ctx, cfg)
+			if tc.state == "" {
+				require.ErrorContains(t, err, "--dockerfile")
+				require.ErrorContains(t, err, "--image")
+				return
+			}
 			require.NoError(t, err)
 			if tc.keep {
 				require.Zero(t, source, "keep building the current project Dockerfile for fly console -C")
@@ -473,4 +484,209 @@ func TestComposeInvalidBuildOptions(t *testing.T) {
 		_, err := prepareDeploymentImage(ctx, &flaps.App{}, cfg)
 		require.ErrorContains(t, err, "Compose", option)
 	}
+}
+
+func TestComposeReleaseImageRole(t *testing.T) {
+	const repo = "registry.fly.io/sample"
+	for _, tc := range []struct {
+		name, service, image, next string
+		project                    bool
+	}{
+		{"same repository", "image: '" + repo + ":web'", repo + ":tools", repo + ":next", true},
+		{"change repository", "image: '" + repo + ":web'", repo + ":web@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "example/web:2", false},
+		{"previous service build", "build: .", repo + ":built", "example/web:2", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cfg := composeProject(t, "  app: {"+tc.service+"}")
+			ctx = config.NewContext(ctx, &config.Config{RegistryHost: "registry.fly.io"})
+			require.NoError(t, os.WriteFile("Dockerfile", []byte("FROM tools"), 0o600))
+			md, err := stabMachineDeployment(cfg)
+			require.NoError(t, err)
+			md.img = tc.image
+			require.NoError(t, md.setImg(ctx))
+			var latest uiex.Release
+			var saved fly.Definition
+			client := &mock.UiexClient{
+				CreateReleaseFunc: func(_ context.Context, req uiex.CreateReleaseRequest) (*uiex.Release, error) {
+					data, err := json.Marshal(req.Definition)
+					require.NoError(t, err)
+					original, err := json.Marshal(cfg)
+					require.NoError(t, err)
+					require.NoError(t, json.Unmarshal(data, &saved))
+					var stored map[string]json.RawMessage
+					require.NoError(t, json.Unmarshal(data, &stored))
+					delete(stored, "flyctl_compose_project_image")
+					rest, err := json.Marshal(stored)
+					require.NoError(t, err)
+					require.JSONEq(t, string(original), string(rest))
+					response, err := json.Marshal(map[string]any{"config": req.Definition, "image_ref": req.Image, "id": "release", "status": "complete"})
+					require.NoError(t, err)
+					latest = uiex.Release{}
+					require.NoError(t, json.Unmarshal(response, &latest))
+					require.Equal(t, new(tc.project), latest.Config.ComposeProjectImage)
+
+					return &latest, nil
+				},
+				ListReleasesFunc: func(context.Context, string, int) ([]uiex.Release, error) {
+					return []uiex.Release{latest}, nil
+				},
+			}
+			md.uiexClient = client
+			require.NoError(t, md.createReleaseInBackend(ctx))
+			// Restart the same release without a checkout, then lose all Machines.
+			require.NoError(t, os.Rename("nested/compose.yml", "moved.yml"))
+			reloaded, err := appconfig.FromDefinition(&saved)
+			require.NoError(t, err)
+			md, err = stabMachineDeployment(reloaded)
+			require.NoError(t, err)
+			md.uiexClient = client
+			md.restartOnly = true
+			md.img = ""
+			require.NoError(t, md.setImg(ctx))
+			require.NoError(t, md.createReleaseInBackend(ctx))
+			require.NoError(t, os.WriteFile("nested/compose.yml", []byte("services:\n  app: {image: '"+tc.next+"'}\n"), 0o600))
+			ctx = uiexutil.NewContextWithClient(ctx, client)
+			source, err := selectComposeSource(ctx, cfg)
+			require.NoError(t, err)
+			if tc.project {
+				require.Zero(t, source)
+			} else {
+				require.Equal(t, tc.next, source.image)
+			}
+		})
+	}
+}
+
+func TestComposeIncompleteRelease(t *testing.T) {
+	ctx, cfg := composeProject(t, "  app: {image: 'registry.fly.io/sample:web'}")
+	ctx = config.NewContext(ctx, &config.Config{RegistryHost: "registry.fly.io"})
+	require.NoError(t, os.WriteFile("Dockerfile", []byte("FROM tools"), 0o600))
+	last := &uiex.Release{ID: "good", Status: "complete", ImageRef: "registry.fly.io/sample:tools"}
+	current := uiex.Release{ID: "attempt", Status: "failed", ImageRef: "elsewhere/web:1"}
+	var lookupErr error
+	client := &mock.UiexClient{
+		ListReleasesFunc: func(context.Context, string, int) ([]uiex.Release, error) { return []uiex.Release{current}, nil },
+		GetCurrentReleaseFunc: func(_ context.Context, app string) (*uiex.Release, error) {
+			require.Equal(t, "sample", app)
+			return last, lookupErr
+		},
+	}
+	ctx = uiexutil.NewContextWithClient(ctx, client)
+	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{ListFunc: func(_ context.Context, app, q string) ([]*fly.Machine, error) {
+		require.Equal(t, "sample", app)
+		if q == "include_deleted=true&metadata.fly_release_id=attempt" && current.Status != "running" {
+			// A stopped canary and a discarded green Machine never served the app.
+			trial := func(state, canary string) *fly.Machine {
+				return &fly.Machine{State: state, Config: &fly.MachineConfig{Metadata: map[string]string{
+					fly.MachineConfigMetadataKeyFlyReleaseId:       "attempt",
+					fly.MachineConfigMetadataKeyFlyPlatformVersion: fly.MachineFlyPlatformVersion2,
+					"fly_canary": canary,
+				}}}
+			}
+
+			return []*fly.Machine{trial(fly.MachineStateStopped, "true"), trial(fly.MachineStateDestroyed, "")}, nil
+		}
+		id := "good"
+		if current.Status == "running" {
+			id = "attempt"
+		}
+		require.Equal(t, "include_deleted=true&metadata.fly_release_id="+id, q)
+
+		return []*fly.Machine{{State: fly.MachineStateStopped, Config: &fly.MachineConfig{
+			Metadata:   map[string]string{fly.MachineConfigMetadataKeyFlyReleaseId: id, fly.MachineConfigMetadataKeyFlyPlatformVersion: fly.MachineFlyPlatformVersion2},
+			Containers: []*fly.ContainerConfig{{Name: "app", Image: "registry.fly.io/sample:web"}},
+		}}}, nil
+	}})
+	source, err := selectComposeSource(ctx, cfg)
+	require.NoError(t, err)
+	require.Zero(t, source)
+	last = nil
+	source, err = selectComposeSource(ctx, cfg)
+	require.NoError(t, err)
+	require.Equal(t, "registry.fly.io/sample:web", source.image)
+	lookupErr = context.DeadlineExceeded
+	_, err = selectComposeSource(ctx, cfg)
+	require.ErrorIs(t, err, lookupErr)
+	// An updated Machine outranks a stale "running" release status.
+	current.Status = "running"
+	source, err = selectComposeSource(ctx, cfg)
+	require.NoError(t, err)
+	require.Equal(t, "registry.fly.io/sample:web", source.image)
+}
+
+func TestComposeRestartAfterFailedDeploy(t *testing.T) {
+	const tools, service = "registry.fly.io/sample:tools", "registry.fly.io/sample:web"
+	for _, tc := range []struct {
+		name, previous, attempt string
+		project, updated        bool
+	}{
+		{"preserve tools", tools, service, true, false},
+		{"preserve service", service, tools, false, false},
+		{"partial rollout", tools, service, true, true},
+		{"legacy restart", tools, service, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cfg := composeProject(t, "  app: {image: '"+service+"'}")
+			md, err := stabMachineDeployment(cfg.WithoutLocalSources())
+			require.NoError(t, err)
+			md.restartOnly, md.img = true, ""
+			last := uiex.Release{ID: "last", Status: "complete", ImageRef: tc.previous, Config: uiex.ReleaseConfig{ComposeProjectImage: new(tc.project)}}
+			attempt := uiex.Release{ID: "attempt", Status: "failed", ImageRef: tc.attempt, Config: uiex.ReleaseConfig{ComposeProjectImage: new(!tc.project)}}
+			if tc.name == "legacy restart" {
+				last.Config = uiex.ReleaseConfig{}
+				attempt.Config = uiex.ReleaseConfig{NonCompose: true}
+			}
+			deployed := last
+			if tc.updated {
+				deployed = attempt
+			}
+			orig := &fly.Machine{ID: "app", State: fly.MachineStateStopped, Config: &fly.MachineConfig{
+				Image: deployed.ImageRef, Containers: []*fly.ContainerConfig{{Name: "app", Image: service}},
+				Metadata: map[string]string{fly.MachineConfigMetadataKeyFlyReleaseId: deployed.ID, fly.MachineConfigMetadataKeyFlyPlatformVersion: fly.MachineFlyPlatformVersion2},
+			}}
+			md.machineSet = machine.NewMachineSet(nil, iostreams.FromContext(ctx), md.app.Name, []*fly.Machine{orig}, true)
+			md.uiexClient = &mock.UiexClient{
+				ListReleasesFunc: func(context.Context, string, int) ([]uiex.Release, error) { return []uiex.Release{attempt}, nil },
+				GetCurrentReleaseFunc: func(context.Context, string) (*uiex.Release, error) {
+					require.False(t, tc.updated)
+
+					return &last, nil
+				},
+			}
+			require.NoError(t, md.setImg(ctx))
+			input, err := md.launchInputForRestart(orig)
+			require.NoError(t, err)
+			require.Equal(t, input.Config.Image, md.img)
+			require.Equal(t, deployed.Config.ComposeProjectImage, md.composeProjectImage)
+		})
+	}
+}
+
+func TestComposeRestartUnavailableRelease(t *testing.T) {
+	ctx, cfg := composeProject(t, "  app: {image: 'web:1'}")
+	cfg.MarkStoredRelease()
+	md, err := stabMachineDeployment(cfg)
+	require.NoError(t, err)
+	md.restartOnly, md.img = true, ""
+	unreachable := &fly.Machine{ID: "missing", HostStatus: fly.HostStatusUnreachable, IncompleteConfig: &fly.MachineConfig{
+		Metadata: map[string]string{fly.MachineConfigMetadataKeyFlyPlatformVersion: fly.MachineFlyPlatformVersion2, fly.MachineConfigMetadataKeyFlyReleaseId: "old"},
+	}}
+	md.machineSet = machine.NewMachineSet(nil, iostreams.FromContext(ctx), md.app.Name, []*fly.Machine{unreachable}, true)
+	var lookupErr error
+	md.uiexClient = &mock.UiexClient{
+		ListReleasesFunc: func(context.Context, string, int) ([]uiex.Release, error) {
+			return []uiex.Release{{ID: "attempt", Status: "failed", ImageRef: "web:2"}}, nil
+		},
+		GetCurrentReleaseFunc: func(context.Context, string) (*uiex.Release, error) { return nil, lookupErr },
+	}
+	require.ErrorContains(t, md.setImg(ctx), "no current release")
+	lookupErr = context.DeadlineExceeded
+	require.ErrorIs(t, md.setImg(ctx), lookupErr)
+	require.Empty(t, md.img)
+	reachable := &fly.Machine{ID: "available", Config: &fly.MachineConfig{Image: "web:1"}}
+	canary := &fly.Machine{ID: "canary", Config: &fly.MachineConfig{Image: "web:2", Metadata: map[string]string{"fly_canary": "true"}}}
+	md.machineSet = machine.NewMachineSet(nil, iostreams.FromContext(ctx), md.app.Name, []*fly.Machine{unreachable, canary, reachable}, true)
+	require.NoError(t, md.setImg(ctx))
+	require.Equal(t, "web:1", md.img)
+	require.Nil(t, md.composeProjectImage)
 }

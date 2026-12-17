@@ -152,6 +152,8 @@ type machineDeployment struct {
 	app        *flaps.App
 	appConfig  *appconfig.Config
 	img        string
+	// Only Compose releases record whether the console has a separate image.
+	composeProjectImage *bool
 	// machineSet is this application's machines.
 	machineSet            machine.MachineSet
 	releaseCommandMachine machine.MachineSet
@@ -821,21 +823,31 @@ func (md *machineDeployment) validateVolumeConfig(ctx context.Context) error {
 
 func (md *machineDeployment) setImg(ctx context.Context) error {
 	if md.img != "" {
-		return nil
+		return md.setComposeImageRole(ctx)
 	}
-	release, err := uiexutil.LatestRelease(requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID)), md.uiexClient, md.app.Name)
+	ctx = requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID))
+	release, err := uiexutil.LatestRelease(ctx, md.uiexClient, md.app.Name)
+	// A restart clones existing Machine configs. Don't promote an image
+	// from a failed Compose deploy that never reached those Machines.
+	if err == nil && incompleteComposeRelease(release) && md.needsPreviousComposeRelease(release) {
+		release, err = md.uiexClient.GetCurrentRelease(ctx, md.app.Name)
+	}
 	if err == nil && release != nil && release.ImageRef != "" {
 		md.img = release.ImageRef
+		md.composeProjectImage = release.Config.ComposeProjectImage
 
 		return nil
 	}
 	if err == nil {
 		err = errors.New("app has no current release")
 	}
-	if !md.machineSet.IsEmpty() {
-		md.img = md.machineSet.GetMachines()[0].Machine().Config.Image
+	for _, lm := range md.machineSet.GetMachines() {
+		// An unreachable host may only provide an incomplete config.
+		if m := lm.Machine(); m.Config != nil && m.Config.Image != "" && !temporaryDeployMachine(m) {
+			md.img = m.Config.Image
 
-		return nil
+			return nil
+		}
 	}
 
 	return fmt.Errorf("could not find image to use for deployment; backend error was: %w", err)
@@ -857,7 +869,7 @@ func (md *machineDeployment) createReleaseInBackend(ctx context.Context) error {
 	resp, err := md.uiexClient.CreateRelease(requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID)), uiex.CreateReleaseRequest{
 		AppName:    md.app.Name,
 		Strategy:   uiex.DeploymentStrategy(strings.ToUpper(md.strategy)),
-		Definition: md.appConfig,
+		Definition: md.releaseDefinition(),
 		Image:      md.img,
 		BuildId:    md.buildID,
 	})

@@ -1,6 +1,7 @@
 package uiex
 
 import (
+	"encoding/json"
 	"net/http"
 	"testing"
 
@@ -32,5 +33,24 @@ func TestCreateReleaseMarksOverdueInvoicesExpected(t *testing.T) {
 			require.Contains(t, err.Error(), tc.body)
 			require.Equal(t, tc.expected, flyerr.IsExpected(err))
 		})
+	}
+}
+
+func TestReleaseConfig(t *testing.T) {
+	for _, tc := range []struct {
+		data            string
+		knownNonCompose bool
+	}{
+		{`{"app":"legacy","build":{}}`, true},
+		{`{"app":"legacy","build":{"compose":{}}}`, false},
+		{`{}`, false},
+		{`null`, false},
+		{`"unrecognized"`, false},
+	} {
+		var release Release
+		require.NoError(t, json.Unmarshal([]byte(`{"image_ref":"web","config":`+tc.data+`}`), &release))
+		require.Equal(t, "web", release.ImageRef)
+		require.Nil(t, release.Config.ComposeProjectImage)
+		require.Equal(t, tc.knownNonCompose, release.Config.NonCompose)
 	}
 }
