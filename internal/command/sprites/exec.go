@@ -103,16 +103,22 @@ func isTransient(err error) bool {
 	return false
 }
 
-// isRateLimited reports whether the API refused a request over a rate limit.
-func isRateLimited(err error) bool {
+// httpStatus returns the HTTP status the API answered a failed request with, or
+// 0 if it gave no answer.
+func httpStatus(err error) int {
 	var apiErr *sprites.APIError
 	if errors.As(err, &apiErr) {
-		return apiErr.StatusCode == http.StatusTooManyRequests
+		return apiErr.StatusCode
 	}
 
 	m := httpStatusRegex.FindStringSubmatch(err.Error())
+	if m == nil {
+		return 0
+	}
 
-	return m != nil && m[1] == strconv.Itoa(http.StatusTooManyRequests)
+	status, _ := strconv.Atoi(m[1])
+
+	return status
 }
 
 // terminalEnv is the local environment forwarded to TTY sessions so the remote

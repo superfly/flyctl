@@ -126,6 +126,40 @@ func TestSprites(t *testing.T) {
 		assert.True(t, bytes.Equal(data, got), "the pulled copy differs")
 	})
 
+	// On Sprites 2 this is over the most the file API takes in one write, so it
+	// goes up in parts that are joined in the sprite.
+	t.Run("large file push", func(t *testing.T) {
+		f := f.WithTest(t)
+
+		// The org decides which kind of sprite it gets, so say which one this
+		// covered.
+		var sprite struct {
+			Backend string `json:"backend"`
+		}
+		f.Fly("sprites api -o %s /v1/sprites/%s", org, name).StdOutJSON(&sprite)
+		f.Logf("pushing to a %s sprite", sprite.Backend)
+
+		data := make([]byte, 40<<20+1)
+		_, err := rand.Read(data)
+		require.NoError(t, err)
+
+		sum := sha256.Sum256(data)
+		local := filepath.Join(f.WorkDir(), "large.bin")
+		require.NoError(t, os.WriteFile(local, data, 0o755))
+
+		f.Fly(`sprites exec %s -- sh -c "mkdir /tmp/large && echo old > /tmp/large/file"`, target)
+		f.Fly("sprites file push %s %s /tmp/large/file", target, local)
+
+		res := f.Fly("sprites exec %s -- sha256sum /tmp/large/file", target)
+		assert.Equal(t, hex.EncodeToString(sum[:]), strings.Fields(res.StdOutString())[0], "the sprite's copy differs")
+
+		res = f.Fly("sprites exec %s -- stat -c %%a /tmp/large/file", target)
+		assert.Equal(t, "755", strings.TrimSpace(res.StdOutString()))
+
+		res = f.Fly("sprites exec %s -- ls -A /tmp/large", target)
+		assert.Equal(t, "file", strings.TrimSpace(res.StdOutString()), "the push left parts behind")
+	})
+
 	t.Run("checkpoint and restore", func(t *testing.T) {
 		f := f.WithTest(t)
 		f.Fly(`sprites exec %s -- sh -c "echo before > /home/sprite/marker"`, target)

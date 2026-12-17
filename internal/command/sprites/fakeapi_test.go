@@ -40,11 +40,20 @@ type spritesAPI struct {
 	failExec       int
 	failExecStatus int
 
+	// refuseExec, if set, reports whether to refuse a command with a 429
+	// before it starts.
+	refuseExec func(args []string) bool
+
 	// failFSWrite makes that many filesystem writes fail with this status first.
 	failFSWrite       int
 	failFSWriteStatus int
 	failFSWriteBody   string
 	fsWriteAttempts   int
+
+	// mountedDir, if set, is a directory commands see a mounted filesystem at.
+	// The file API writes under the mount, which underMount collects.
+	mountedDir string
+	underMount []string
 
 	// onFSWrite, if set, is called once each filesystem write has been read.
 	// Only then does the request's context end if the client goes away.
@@ -464,9 +473,31 @@ func (a *spritesAPI) serveFS(w http.ResponseWriter, r *http.Request, sp *fakeSpr
 			_, _ = w.Write(file.data)
 		}
 	case "write":
+		if a.mountedDir != "" && path.Dir(abs) == a.mountedDir {
+			a.underMount = append(a.underMount, path.Base(abs))
+			jsonReply(w, http.StatusOK, map[string]any{"path": abs})
+
+			return
+		}
+
+		// The empty file a large push sends first. The hooks below are about
+		// the writes that carry data.
+		if strings.HasSuffix(abs, ".probe") {
+			sp.putFile(abs, "", "600")
+			jsonReply(w, http.StatusOK, map[string]any{"path": abs})
+
+			return
+		}
+
 		a.fsWriteAttempts++
 		if a.failFSWrite > 0 {
 			a.failFSWrite--
+
+			// No status means the connection drops.
+			if a.failFSWriteStatus == 0 {
+				panic(http.ErrAbortHandler)
+			}
+
 			w.WriteHeader(a.failFSWriteStatus)
 			_, _ = w.Write([]byte(a.failFSWriteBody))
 			return
@@ -540,6 +571,9 @@ func (a *spritesAPI) serveExec(w http.ResponseWriter, r *http.Request, sp *fakeS
 	}
 
 	status, handler := a.failExecStatus, a.exec
+	if a.refuseExec != nil && a.refuseExec(query["cmd"]) {
+		fail, status = true, http.StatusTooManyRequests
+	}
 	a.mu.Unlock()
 
 	if fail {

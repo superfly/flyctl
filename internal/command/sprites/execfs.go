@@ -4,10 +4,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"net/http"
 	"os"
 	"os/signal"
 	"path"
@@ -248,31 +251,38 @@ const filePartAttempts = 8
 const filePartGrace = 10 * time.Second
 
 // joinScript appends parts $1.1 to $1.($2-1) to $1.0, checks that the result
-// has $3 bytes and moves it to $4. The first part becomes the file because the
-// file API gave it the mode and owner a file written there should have. Each
-// part is removed once appended, so the join needs room for one extra part
+// has the SHA-256 sum $3 and moves it to $4. The first part becomes the file
+// because the file API gave it the mode and owner a file written there should
+// have. It is renamed first, as an earlier try at writing $1.0 may still land.
+// Each part is removed once appended, so the join needs room for one extra part
 // rather than a second copy. It removes what is left if it fails, because it
 // keeps running when the client goes away: a cleanScript that runs meanwhile
-// makes it fail, but the next append would bring $1.0 back.
-const joinScript = `trap 'rm -f -- "$1".*' EXIT
+// makes it fail, but the next append would bring the file back. It ends by
+// printing "joined", because a command cut short by the sprite stopping can
+// report success.
+const joinScript = `trap '` + cleanScript + `' EXIT
 set -e
+mv -- "$1.0" "$1.joined"
 i=1
-while [ "$i" -lt "$2" ]; do cat -- "$1.$i" >> "$1.0"; rm -f -- "$1.$i"; i=$((i+1)); done
-size=$(stat -c %s -- "$1.0")
-if [ "$size" != "$3" ]; then echo "joined $size bytes, expected $3" >&2; exit 1; fi
-sync "$1.0"
-mv -fT -- "$1.0" "$4"
-sync "$(dirname -- "$4")"`
+while [ "$i" -lt "$2" ]; do cat -- "$1.$i" >> "$1.joined"; rm -f -- "$1.$i"; i=$((i+1)); done
+sum=$(sha256sum < "$1.joined")
+if [ "${sum%% *}" != "$3" ]; then echo "the uploaded parts don't match the local file" >&2; exit 1; fi
+sync "$1.joined"
+mv -fT -- "$1.joined" "$4"
+sync "$(dirname -- "$4")"
+echo joined`
 
-// cleanScript removes the parts of a push that failed.
-const cleanScript = `rm -f -- "$1".*`
+// cleanScript removes the parts of a push, and the temporary files the file
+// API sometimes leaves beside them when it fails to write one. The names go
+// through xargs because a very large push has too many for one command.
+const cleanScript = `printf "%s\0" "$1".* "${1%/*}/.${1##*/}".* | xargs -0 rm -f --`
 
 // writeParts writes size bytes of r to name in parts, then joins them in the
 // sprite. The parts sit beside name, and name is replaced only once the whole
 // file is there, as it is when the file API writes a file. A failure removes
 // the parts.
-func (e *execReadFS) writeParts(ctx context.Context, name string, r io.ReaderAt, size int64, perm fs.FileMode) (err error) {
-	stage := operand(path.Join(path.Dir(name), ".fly-push-"+rand.Text()))
+func (e *execReadFS) writeParts(ctx context.Context, name string, r io.Reader, size int64, perm fs.FileMode) (err error) {
+	stage := operand(strings.TrimSuffix(path.Dir(name), "/") + "/.fly-push-" + rand.Text())
 	parts := int((size + filePartSize - 1) / filePartSize)
 
 	defer func() {
@@ -290,7 +300,10 @@ func (e *execReadFS) writeParts(ctx context.Context, name string, r io.ReaderAt,
 				left = path.Join(remoteHome, left)
 			}
 
-			fmt.Fprintf(iostreams.FromContext(ctx).ErrOut,
+			// The spinner would erase part of the warning.
+			ios := iostreams.FromContext(ctx)
+			ios.StopProgressIndicator()
+			fmt.Fprintf(ios.ErrOut,
 				"Warning: could not remove the partial upload from the sprite: %v. Delete %s.* there.\n", cleanErr, left)
 		}
 	}()
@@ -306,22 +319,45 @@ func (e *execReadFS) writeParts(ctx context.Context, name string, r io.ReaderAt,
 
 	context.AfterFunc(gctx, func() { time.AfterFunc(filePartGrace, cancel) })
 
+	// The file API doesn't see filesystems mounted inside the sprite: it writes
+	// to the directory underneath, where the join would not find the parts and
+	// the cleanup would leave them. Send an empty file first to find out.
+	probe := stage + ".probe"
+	if err := e.writeRetry(gctx, sending, probe, nil, 0o600); err != nil {
+		return err
+	}
+
+	if err := retryRequest(gctx, notStarted, func() error { _, err := e.Stat(probe); return err }); err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return fmt.Errorf("%s is on a filesystem mounted inside the sprite, which uploads can't reach. "+
+				"Push the file to another directory and move it there", path.Dir(name))
+		}
+
+		return err
+	}
+
+	// The parts are read in order, so this sums exactly what is sent.
+	sum := sha256.New()
+
 	for i := range parts {
+		if gctx.Err() != nil {
+			break
+		}
+
+		data := make([]byte, min(filePartSize, size-int64(i)*filePartSize))
+		if _, err := io.ReadFull(r, data); err != nil {
+			g.Go(func() error { return err })
+			break
+		}
+
+		sum.Write(data)
+
 		g.Go(func() error {
 			if err := gctx.Err(); err != nil {
 				return err
 			}
 
-			offset := int64(i) * filePartSize
-			data := make([]byte, min(filePartSize, size-offset))
-
-			if _, err := io.ReadFull(io.NewSectionReader(r, offset, int64(len(data))), data); err != nil {
-				return err
-			}
-
-			return retryRequest(gctx, func() error {
-				return e.WriteFileContext(sending, stage+"."+strconv.Itoa(i), data, perm)
-			})
+			return e.writeRetry(gctx, sending, stage+"."+strconv.Itoa(i), data, perm)
 		})
 	}
 
@@ -329,8 +365,12 @@ func (e *execReadFS) writeParts(ctx context.Context, name string, r io.ReaderAt,
 		return err
 	}
 
-	_, stderr, err := e.runRetry(ctx, "sh", "-c", joinScript, "sh",
-		stage, strconv.Itoa(parts), strconv.FormatInt(size, 10), operand(path.Clean(name)))
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	out, stderr, err := e.runRetry(ctx, "sh", "-c", joinScript, "sh",
+		stage, strconv.Itoa(parts), hex.EncodeToString(sum.Sum(nil)), operand(path.Clean(name)))
 	if err != nil {
 		if ctx.Err() != nil {
 			return ctx.Err()
@@ -339,13 +379,17 @@ func (e *execReadFS) writeParts(ctx context.Context, name string, r io.ReaderAt,
 		return errorFor("write", name, stderr, err)
 	}
 
+	if string(out) != "joined\n" {
+		return errors.New("the sprite stopped before the file was in place")
+	}
+
 	return nil
 }
 
 // runRetry is run for a command of a large push, which is tried again if it
 // could not be started.
 func (e *execReadFS) runRetry(ctx context.Context, name string, args ...string) (stdout []byte, stderr string, err error) {
-	err = retryRequest(ctx, func() error {
+	err = retryRequest(ctx, notStarted, func() error {
 		stdout, stderr, err = e.run(ctx, name, args...)
 		return err
 	})
@@ -353,15 +397,37 @@ func (e *execReadFS) runRetry(ctx context.Context, name string, args ...string) 
 	return stdout, stderr, err
 }
 
-// retryRequest calls request until it succeeds, for failures that mean the
-// sprite never acted on it: it was unavailable, or a rate limit refused it. It
-// stops early when ctx is done.
-func retryRequest(ctx context.Context, request func() error) error {
+// writeRetry writes one file of a large push, trying again after a dropped
+// connection, a rate limit or a server error. A 500 is how the API answers
+// when the sprite has too many writes under way, as during another push.
+// Writing a part again is safe even if the last try may still land: it has the
+// same contents, and joinScript moves the first part before adding to it. The retries stop when ctx
+// is done, and a write under way when sending is.
+func (e *execReadFS) writeRetry(ctx, sending context.Context, name string, data []byte, perm fs.FileMode) error {
+	retriable := func(err error) bool {
+		status := httpStatus(err)
+		return status == 0 || status == http.StatusTooManyRequests || status >= 500
+	}
+
+	return retryRequest(ctx, retriable, func() error {
+		return e.WriteFileContext(sending, name, data, perm)
+	})
+}
+
+// notStarted reports whether err means the sprite never acted on a request: it
+// was unavailable, or a rate limit refused it.
+func notStarted(err error) bool {
+	return isTransient(err) || httpStatus(err) == http.StatusTooManyRequests
+}
+
+// retryRequest calls request until it succeeds or fails with an error that is
+// not retriable. It stops early when ctx is done.
+func retryRequest(ctx context.Context, retriable func(error) bool, request func() error) error {
 	delay := fileWriteRetryDelay
 
 	for attempt := 1; ; attempt++ {
 		err := request()
-		if err == nil || attempt == filePartAttempts || !isTransient(err) && !isRateLimited(err) {
+		if err == nil || attempt == filePartAttempts || !retriable(err) {
 			return err
 		}
 
