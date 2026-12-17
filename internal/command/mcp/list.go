@@ -67,7 +67,7 @@ func runList(ctx context.Context) error {
 	}
 
 	// Get a list of config paths
-	configPaths, err := ListConfigPaths(ctx, true)
+	configPaths, err := selectedConfigPaths(ctx, true, true)
 	if err != nil {
 		return err
 	}
