@@ -171,7 +171,8 @@ func TestSprites(t *testing.T) {
 		var destroyed struct {
 			Destroyed bool `json:"destroyed"`
 		}
-		f.Fly("sprites destroy %s -o %s --yes --json", name, org).StdOutJSON(&destroyed)
+		// Sprites 2 deletes in the background, so wait for it to finish.
+		f.Fly("sprites destroy %s -o %s --yes --wait --json", name, org).StdOutJSON(&destroyed)
 		assert.True(t, destroyed.Destroyed)
 
 		res := f.FlyAllowExitFailure("sprites info %s -o %s", name, org)

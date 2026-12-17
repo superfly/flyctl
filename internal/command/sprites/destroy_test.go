@@ -44,7 +44,7 @@ func errorReply(code int) http.HandlerFunc {
 	}
 }
 
-// fastDestroy makes destroy check on the sprite often, and give up after wait.
+// fastDestroy makes destroy --wait check on the sprite often, and give up after wait.
 func fastDestroy(t *testing.T, wait time.Duration) {
 	t.Helper()
 
@@ -54,7 +54,7 @@ func fastDestroy(t *testing.T, wait time.Duration) {
 	t.Cleanup(func() { destroyWait, destroyPollInterval = oldWait, oldInterval })
 }
 
-func TestDestroyWaitsUntilTheSpriteIsGone(t *testing.T) {
+func TestDestroyWaitWaitsUntilTheSpriteIsGone(t *testing.T) {
 	fastDestroy(t, 10*time.Second)
 
 	for _, tc := range []struct {
@@ -71,7 +71,7 @@ func TestDestroyWaitsUntilTheSpriteIsGone(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			api := newFakeAPI(t, destroyReplies(tc.looks))
 
-			e := newEnv(t, newDestroy(), "--yes", "--json", "dev")
+			e := newEnv(t, newDestroy(), "--yes", "--wait", "--json", "dev")
 			require.NoError(t, runDestroy(e.ctx, testSession(api)))
 
 			assert.Len(t, api.requests, 1+tc.gets)
@@ -86,7 +86,7 @@ func TestDestroyWaitsUntilTheSpriteIsGone(t *testing.T) {
 	}
 }
 
-func TestDestroyFailsWhenTheSpriteStays(t *testing.T) {
+func TestDestroyWaitFailsWhenTheSpriteStays(t *testing.T) {
 	fastDestroy(t, 50*time.Millisecond)
 
 	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
@@ -98,7 +98,7 @@ func TestDestroyFailsWhenTheSpriteStays(t *testing.T) {
 		statusReply("deleting")(w, r)
 	})
 
-	e := newEnv(t, newDestroy(), "--yes")
+	e := newEnv(t, newDestroy(), "--yes", "--wait")
 	require.NoError(t, writeSpriteFile(e.workDir, "acme", "dev"))
 
 	err := runDestroy(e.ctx, testSession(api))
@@ -110,20 +110,18 @@ func TestDestroyFailsWhenTheSpriteStays(t *testing.T) {
 	assert.NoFileExists(t, filepath.Join(e.workDir, ".sprite"))
 }
 
-func TestDestroyWithATokenThatCannotReadTheSprite(t *testing.T) {
+func TestDestroyWaitWithATokenThatCannotReadTheSprite(t *testing.T) {
 	api := newFakeAPI(t, destroyReplies([]http.HandlerFunc{errorReply(http.StatusForbidden)}))
 
-	e := newEnv(t, newDestroy(), "--yes", "dev")
-	require.NoError(t, runDestroy(e.ctx, testSession(api)))
-
-	assert.Contains(t, e.out.String(), "Sprite dev destroyed")
-	assert.Contains(t, e.errOut.String(), "Warning: could not check that sprite dev is gone")
+	e := newEnv(t, newDestroy(), "--yes", "--wait", "dev")
+	require.ErrorContains(t, runDestroy(e.ctx, testSession(api)), "could not check that it is gone")
+	assert.Len(t, api.requests, 2, "a refusal is not tried again")
 }
 
 func TestDestroyInterruptedWhileWaiting(t *testing.T) {
 	fastDestroy(t, 10*time.Second)
 
-	e := newEnv(t, newDestroy(), "--yes", "dev")
+	e := newEnv(t, newDestroy(), "--yes", "--wait", "dev")
 	ctx, cancel := context.WithCancel(e.ctx)
 	defer cancel()
 

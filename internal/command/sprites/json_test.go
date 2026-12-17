@@ -38,7 +38,9 @@ func TestCreateJSON(t *testing.T) {
 }
 
 func TestDestroyJSON(t *testing.T) {
-	api := newFakeAPI(t, destroyReplies(nil))
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
 
 	e := newEnv(t, newDestroy(), "--yes", "--json", "dev")
 	require.NoError(t, runDestroy(e.ctx, testSession(api)))

@@ -223,8 +223,9 @@ func newDestroy() *cobra.Command {
 		long = `Permanently destroy a sprite and all of its data, including its checkpoints.
 This cannot be undone.
 
-A Sprites 2 sprite is deleted in the background. The command waits up to 2
-minutes for it to be gone, so that its name can be used again.
+A Sprites 2 sprite is deleted in the background, and its name can't be used
+again until that finishes. --wait waits up to 2 minutes for the sprite to be
+gone, and fails if it isn't.
 `
 	)
 
@@ -236,6 +237,10 @@ minutes for it to be gone, so that its name can be used again.
 	flag.Add(cmd,
 		flag.Yes(),
 		flag.JSONOutput(),
+		flag.Bool{
+			Name:        "wait",
+			Description: "Wait for the sprite to be gone, so that its name can be used again",
+		},
 		// --force comes from the standalone sprite CLI, so it still works, but
 		// it's hidden: on fly machine destroy, --force kills a running
 		// Machine rather than skipping the prompt.
@@ -293,8 +298,10 @@ func runDestroy(ctx context.Context, s *session) error {
 		}
 	}
 
-	if err := awaitDestroyed(ctx, s, name); err != nil {
-		return err
+	if flag.GetBool(ctx, "wait") {
+		if err := awaitDestroyed(ctx, s, name); err != nil {
+			return err
+		}
 	}
 
 	if jsonOutput(ctx) {
@@ -310,7 +317,7 @@ func runDestroy(ctx context.Context, s *session) error {
 }
 
 var (
-	// destroyWait is how long destroy waits for a sprite to be gone.
+	// destroyWait is how long destroy --wait waits for a sprite to be gone.
 	destroyWait = 2 * time.Minute
 
 	// destroyPollInterval is how often destroy checks whether it is.
@@ -320,7 +327,8 @@ var (
 // awaitDestroyed waits until a sprite whose destroy the API accepted is gone.
 // Sprites 2 deletes in the background: until that finishes, the sprite is
 // still there with the status "deleting", and its name can't be used again. It
-// returns an error if the sprite isn't seen to be gone within destroyWait.
+// returns an error if the sprite isn't seen to be gone within destroyWait, or
+// if the API refuses to say, as with a token that may destroy but not read it.
 func awaitDestroyed(ctx context.Context, s *session, name string) error {
 	waitCtx, cancel := context.WithTimeout(ctx, destroyWait)
 	defer cancel()
@@ -342,10 +350,7 @@ func awaitDestroyed(ctx context.Context, s *session, name string) error {
 			case status == http.StatusNotFound:
 				return nil
 			case status < 500 && status != http.StatusTooManyRequests:
-				// A token may be allowed to destroy a sprite but not to read it.
-				fmt.Fprintf(iostreams.FromContext(ctx).ErrOut,
-					"Warning: could not check that sprite %s is gone: %v\n", name, err)
-				return nil
+				return fmt.Errorf("the API accepted the destroy of sprite %s, but flyctl could not check that it is gone: %w", name, err)
 			}
 		}
 
