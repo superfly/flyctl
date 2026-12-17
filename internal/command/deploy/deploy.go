@@ -409,6 +409,10 @@ func DeployWithConfig(ctx context.Context, appConfig *appconfig.Config, userID i
 	if flag.GetBuildOnly(ctx) {
 		return nil
 	}
+	// The post-push visibility check can return success after cancellation.
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	colorize := io.ColorScheme()
 	fmt.Fprintf(io.Out, "\nWatch your deployment at %s\n\n", colorize.Purple(fmt.Sprintf("https://fly.io/apps/%s/monitoring", appName)))
@@ -565,10 +569,10 @@ func printDeploySuccess(ctx context.Context, appConfig *appconfig.Config, assign
 	}
 }
 
-// A different transport or builder cannot recover a failed customer RUN step
-// or a canceled deploy.
+// Changing the builder transport cannot fix a failed RUN step or a registry
+// timeout after the build. Never start a new build after cancellation.
 func canRetryBuild(ctx context.Context, err error) bool {
-	return ctx.Err() == nil && !imgsrc.IsBuildFailure(err)
+	return ctx.Err() == nil && !imgsrc.IsBuildFailure(err) && !errors.Is(err, imgsrc.ErrRegistryBlobTimeout)
 }
 
 // httpsFailoverError picks the error to report when a build failed over

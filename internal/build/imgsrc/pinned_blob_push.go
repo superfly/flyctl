@@ -38,10 +38,14 @@ func pushBuiltManifest(ctx context.Context, docker *dockerclient.Client, streams
 	if err != nil {
 		return "", err
 	}
-	if inspect.Descriptor == nil || inspect.Descriptor.Digest.Algorithm() != digest.SHA256 || !types.MediaType(inspect.Descriptor.MediaType).IsImage() {
+	if inspect.Descriptor == nil || !types.MediaType(inspect.Descriptor.MediaType).IsImage() ||
+		inspect.Descriptor.Digest.Validate() != nil || inspect.Descriptor.Digest.Algorithm() != digest.SHA256 {
 		return "", errors.New("daemon did not confirm a single-image manifest for the built image")
 	}
 	expected := inspect.Descriptor.Digest
+	if inspect.ID != imageID && expected != localID {
+		return "", errors.New("daemon returned a different image for the build digest")
+	}
 	staging := ref.Context().Tag("deployment-" + ulid.Make().String())
 	if staging == ref {
 		return "", errors.New("recovery tag matches requested tag")
