@@ -365,16 +365,19 @@ func (cmd *Command) run(ctx context.Context) (err error) {
 	span.SetAttributes(attribute.StringSlice("gpu.kinds", gpuKinds))
 	span.SetAttributes(attribute.StringSlice("cpu.kinds", cpuKinds))
 
-	err = DeployWithConfig(ctx, appConfig, 0, flag.GetYes(ctx))
+	err = deployWithConfig(ctx, appConfig, 0, flag.GetYes(ctx), flapsutil.GetInitialApp)
 
 	return err
 }
 
 func DeployWithConfig(ctx context.Context, appConfig *appconfig.Config, userID int, forceYes bool) (err error) {
+	return deployWithConfig(ctx, appConfig, userID, forceYes, flapsutil.ClientFromContext(ctx).GetApp)
+}
+
+func deployWithConfig(ctx context.Context, appConfig *appconfig.Config, userID int, forceYes bool, getApp func(context.Context, string) (*flaps.App, error)) (err error) {
 	io := iostreams.FromContext(ctx)
 	appName := appconfig.NameFromContext(ctx)
-	flapsClient := flapsutil.ClientFromContext(ctx)
-	app, err := flapsClient.GetApp(tracing.WithHTTPAttemptCounter(ctx), appName)
+	app, err := getApp(tracing.WithHTTPAttemptCounter(ctx), appName)
 	if err != nil {
 		return command.AppLookupError(ctx, appName, err)
 	}

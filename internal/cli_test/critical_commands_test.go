@@ -13,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -90,6 +91,10 @@ FLY_ACCESS_TOKEN overrides your saved login.`},
 	}
 	for _, args := range [][]string{{"ssh", "console"}, {"deploy"}} {
 		cases = append(cases,
+			criticalCommandCase{Name: args[0] + " EOF normal", Args: args, ConfigApp: "example", Mode: "eof-normal", Code: 1},
+			criticalCommandCase{Name: args[0] + " EOF once", Args: args, ConfigApp: "example", Mode: "eof-once", Code: 1},
+			criticalCommandCase{Name: args[0] + " EOF recovery", Args: args, ConfigApp: "example", Mode: "eof-recovered", Code: 1},
+			criticalCommandCase{Name: args[0] + " EOF failure", Args: args, ConfigApp: "example", Mode: "eof-failed", Code: 1},
 			criticalCommandCase{Name: args[0] + " DNS recovery", Args: args, ConfigApp: "example", Mode: "dns-recovered", Code: 1},
 			criticalCommandCase{Name: args[0] + " DNS failure", Args: args, ConfigApp: "example", Mode: "dns-failed", Code: 1},
 		)
@@ -245,15 +250,23 @@ func TestCriticalCommandProcess(t *testing.T) {
 		},
 	}
 	ctx = flyutil.NewContextWithClient(ctx, client)
-	dnsLookup := tc.Mode == "dns-recovered" || tc.Mode == "dns-failed"
+	closures, eofLookup := map[string]int32{"eof-normal": 0, "eof-once": 1, "eof-recovered": 3, "eof-failed": 4}[tc.Mode]
+	var requests atomic.Int32
+	var server *httptest.Server
+	appLookup := eofLookup || tc.Mode == "dns-recovered" || tc.Mode == "dns-failed"
 	orgLookups := 0
 	ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{ListOrganizationsFunc: func(_ context.Context, _ bool) ([]uiex.Organization, error) {
 		require.Contains(t, []string{"create-refused", "wait-refused", "json-refused", "json-missing", "shell-create", "shell-wait", "shell-get"}, tc.Mode)
 		return []uiex.Organization{{Slug: "owner", ID: "private-org-id", InternalNumericID: 42}}, nil
 	}, GetOrganizationFunc: func(_ context.Context, slug string) (*uiex.Organization, error) {
 		require.Equal(t, "owner", slug)
-		if dnsLookup {
+		if appLookup {
 			orgLookups++
+			if eofLookup {
+				// An EOF from the next operation must not restart the command.
+				return nil, fmt.Errorf("reached organization lookup: %w", io.EOF)
+			}
+
 			return nil, errors.New("reached organization lookup")
 		}
 
@@ -335,11 +348,12 @@ func TestCriticalCommandProcess(t *testing.T) {
 			return &fly.UpdateAppSecretsResp{Version: 42}, nil
 		},
 	})
-	if dnsLookup {
+	if appLookup {
 		t.Setenv("FLY_FLAPS_BASE_URL", "")
 		t.Setenv("LOG_LEVEL", "trace") // Keep workflow spans in the test process.
 		client.GetCurrentUserFunc = func(context.Context) (*fly.User, error) {
-			require.Equal(t, "dns-recovered", tc.Mode)
+			require.NotEqual(t, "dns-failed", tc.Mode)
+			require.NotEqual(t, "eof-failed", tc.Mode)
 			return &fly.User{}, nil
 		}
 		ctx = launchdarkly.NewContextWithClient(ctx, &launchdarkly.Client{})
@@ -360,11 +374,37 @@ func TestCriticalCommandProcess(t *testing.T) {
 
 			return &http.Response{Request: r, StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
 		})
-		flapsClient, err := flapsutil.NewClientWithOptions(ctx, flaps.NewClientOpts{Tokens: tokens.Parse("test-token"), Transport: transport})
+		opts := flaps.NewClientOpts{Tokens: tokens.Parse("test-token"), Transport: transport}
+		if eofLookup {
+			server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.RequestURI() != "/v1/apps/example" {
+					t.Errorf("unexpected request %s %s", r.Method, r.URL)
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				if requests.Add(1) <= closures {
+					conn, _, err := http.NewResponseController(w).Hijack()
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					conn.Close()
+
+					return
+				}
+				fmt.Fprint(w, `{"name":"example","organization":{"slug":"owner","internal_numeric_id":42}}`)
+			}))
+			t.Setenv("FLY_FLAPS_BASE_URL", server.URL)
+			opts.Transport = nil
+		}
+		flapsClient, err := flapsutil.NewClientWithOptions(ctx, opts)
 		require.NoError(t, err)
 		ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
 	}
 	stdout, stderr, code := capture(ctx, t, tc.Args...)
+	if server != nil {
+		server.Close()
+	}
 	switch tc.Mode {
 	case "revoke", "revoke-all-fail", "revoke-partial":
 		require.Equal(t, []string{"one", "two"}, revoked)
@@ -386,6 +426,18 @@ func TestCriticalCommandProcess(t *testing.T) {
 		require.NotContains(t, stdout+stderr, "test-token")
 		require.Equal(t, map[string]int{"shell-create": 1, "shell-wait": 1}[tc.Mode], mutations)
 		require.Equal(t, map[string]int{"shell-get": 1, "shell-wait": 1}[tc.Mode], lookups)
+	case "eof-normal", "eof-once", "eof-recovered", "eof-failed":
+		require.Equal(t, min(closures+1, 4), requests.Load(), "org calls %d: %s", orgLookups, stderr)
+		require.Zero(t, mutations)
+		if tc.Mode != "eof-failed" {
+			require.NotContains(t, stderr, "Retry the command")
+			require.Equal(t, 1, orgLookups)
+			require.Contains(t, stderr, "reached organization lookup: EOF")
+		} else {
+			require.Zero(t, orgLookups)
+			require.Contains(t, stderr, `looking up app "example": connection closed before a response`)
+			require.Equal(t, 1, strings.Count(stderr, "Retry the command"), stderr)
+		}
 	case "dns-recovered", "dns-failed":
 		require.Equal(t, 2, lookups)
 		if tc.Mode == "dns-recovered" {
