@@ -26,7 +26,9 @@ gh attestation verify "$archive" -R superfly/flyctl \
 
 Wait for verification to succeed before using the archive. Attestations are created
 after publication. Earlier releases may have none. If signing fails, maintainers
-can rerun just the `attest` job in the original publish run.
+can rerun just the `attest` job in the original publish run. If the `release` job
+failed to save its checksums, check the published release first. Rerunning that
+job also reruns publication.
 
 ## Install logic
 

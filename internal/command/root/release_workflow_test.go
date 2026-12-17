@@ -116,11 +116,14 @@ func TestReleaseWorkflowAttestsPublishedArchives(t *testing.T) {
 	require.Equal(t, "${{ steps.publish.outcome }}", release.Outputs["published"])
 	require.Equal(t, "${{ steps.manifest.outputs.checksums }}", release.Outputs["checksums"])
 	var capture string
+	published := false
 	for _, step := range release.Steps {
 		switch step.ID {
 		case "publish":
 			require.Equal(t, "continue --merge", step.With["args"])
+			published = true
 		case "manifest":
+			require.True(t, published)
 			require.Equal(t, "steps.publish.outcome == 'success'", step.If)
 			capture = step.Run
 		}
