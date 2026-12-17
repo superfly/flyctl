@@ -53,7 +53,8 @@ func transportTrace(req *http.Request, span trace.Span) (*httptrace.ClientTrace,
 
 	var mu sync.Mutex
 	var count int
-	var ambiguousDial bool
+	var ambiguousDial, finished bool
+	var dials tcpDialEvents
 	attempt := transportAttempt{start: time.Now()}
 	if deadline, ok := req.Context().Deadline(); ok {
 		span.SetAttributes(attribute.Float64("http.client.deadline_remaining_ms", max(0, deadline.Sub(attempt.start).Seconds()*1000)))
@@ -61,6 +62,8 @@ func transportTrace(req *http.Request, span trace.Span) (*httptrace.ClientTrace,
 	finish := func() {
 		mu.Lock()
 		defer mu.Unlock()
+		finished = true
+		dials.record(span)
 		attrs := []attribute.KeyValue{attribute.Int("http.client.get_conn_count", count)}
 		if !ambiguousDial {
 			// net/http can return before detached dials finish. Report the
@@ -108,6 +111,15 @@ func transportTrace(req *http.Request, span trace.Span) (*httptrace.ClientTrace,
 		ConnectStart: func(network, addr string) {
 			mu.Lock()
 			defer mu.Unlock()
+			if finished {
+				return
+			}
+			key := network + " " + addr
+			peer, _ := netip.ParseAddrPort(addr)
+			dial := transportDial{start: time.Now(), ip: peer.Addr()}
+			if dials.start(network, key, dial) {
+				ambiguousDial = true
+			}
 			if attempt.conn != nil || attempt.connected {
 				return
 			}
@@ -116,13 +128,16 @@ func transportTrace(req *http.Request, span trace.Span) (*httptrace.ClientTrace,
 			if attempt.dials == nil {
 				attempt.dials = make(map[string]transportDial)
 			}
-			peer, _ := netip.ParseAddrPort(addr)
-			attempt.dials[network+" "+addr] = transportDial{start: time.Now(), ip: peer.Addr()}
+			attempt.dials[key] = dial
 		},
 		ConnectDone: func(network, addr string, err error) {
 			mu.Lock()
 			defer mu.Unlock()
+			if finished {
+				return
+			}
 			key := network + " " + addr
+			dials.done(key, err)
 			dial, ok := attempt.dials[key]
 			delete(attempt.dials, key)
 			if !ok || attempt.conn != nil || attempt.connected {
