@@ -664,23 +664,19 @@ func TestDestroyNeedsConfirmationWhenNotInteractive(t *testing.T) {
 }
 
 func TestDestroyRemovesMatchingSpriteFile(t *testing.T) {
-	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
-	})
+	api := newFakeAPI(t, destroyReplies(nil))
 
 	e := newEnv(t, newDestroy(), "--yes")
 	require.NoError(t, writeSpriteFile(e.workDir, "acme", "dev"))
 
 	require.NoError(t, runDestroy(e.ctx, testSession(api)))
 
-	assert.Equal(t, []string{"DELETE /v1/sprites/dev"}, api.requests)
+	assert.Equal(t, []string{"DELETE /v1/sprites/dev", "GET /v1/sprites/dev"}, api.requests)
 	assert.NoFileExists(t, filepath.Join(e.workDir, ".sprite"))
 }
 
 func TestDestroyKeepsSpriteFileForAnotherSprite(t *testing.T) {
-	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
-		w.WriteHeader(http.StatusNoContent)
-	})
+	api := newFakeAPI(t, destroyReplies(nil))
 
 	e := newEnv(t, newDestroy(), "--yes", "other")
 	require.NoError(t, writeSpriteFile(e.workDir, "acme", "dev"))

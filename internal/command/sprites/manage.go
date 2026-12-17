@@ -222,6 +222,9 @@ func newDestroy() *cobra.Command {
 
 		long = `Permanently destroy a sprite and all of its data, including its checkpoints.
 This cannot be undone.
+
+A Sprites 2 sprite is deleted in the background. The command waits up to 2
+minutes for it to be gone, so that its name can be used again.
 `
 	)
 
@@ -290,6 +293,10 @@ func runDestroy(ctx context.Context, s *session) error {
 		}
 	}
 
+	if err := awaitDestroyed(ctx, s, name); err != nil {
+		return err
+	}
+
 	if jsonOutput(ctx) {
 		return writeJSON(io.Out, struct {
 			Sprite    string `json:"sprite"`
@@ -300,6 +307,72 @@ func runDestroy(ctx context.Context, s *session) error {
 	fmt.Fprintf(io.Out, "%s Sprite %s destroyed\n", colorize.SuccessIcon(), colorize.Bold(name))
 
 	return nil
+}
+
+var (
+	// destroyWait is how long destroy waits for a sprite to be gone.
+	destroyWait = 2 * time.Minute
+
+	// destroyPollInterval is how often destroy checks whether it is.
+	destroyPollInterval = time.Second
+)
+
+// awaitDestroyed waits until a sprite whose destroy the API accepted is gone.
+// Sprites 2 deletes in the background: until that finishes, the sprite is
+// still there with the status "deleting", and its name can't be used again. It
+// returns an error if the sprite isn't seen to be gone within destroyWait.
+func awaitDestroyed(ctx context.Context, s *session, name string) error {
+	waitCtx, cancel := context.WithTimeout(ctx, destroyWait)
+	defer cancel()
+
+	for waiting := false; ; {
+		var info struct {
+			Status string `json:"status"`
+		}
+		err := s.getJSON(waitCtx, spritePath(name, ""), &info)
+
+		// A sprite that isn't being deleted is a new one with the same name.
+		if err == nil && info.Status != "deleting" {
+			return nil
+		}
+
+		var apiErr *sprites.APIError
+		if errors.As(err, &apiErr) {
+			switch status := apiErr.StatusCode; {
+			case status == http.StatusNotFound:
+				return nil
+			case status < 500 && status != http.StatusTooManyRequests:
+				// A token may be allowed to destroy a sprite but not to read it.
+				fmt.Fprintf(iostreams.FromContext(ctx).ErrOut,
+					"Warning: could not check that sprite %s is gone: %v\n", name, err)
+				return nil
+			}
+		}
+
+		if err == nil && !waiting {
+			waiting = true
+			fmt.Fprintf(progressOut(ctx), "Sprite %s is being deleted; waiting for it to finish...\n", name)
+		}
+
+		// Any other failure may pass, so it is tried again.
+		select {
+		case <-waitCtx.Done():
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+
+			check := "fly sprites info " + name
+			if s.Org != "" {
+				check += " --org " + s.Org
+			}
+
+			return flyerr.WithSuggestion(
+				fmt.Errorf("the API accepted the destroy of sprite %s, but it was not seen to finish within %s", name, destroyWait),
+				"The delete continues without flyctl. Check on it with '"+check+"'.",
+			)
+		case <-time.After(destroyPollInterval):
+		}
+	}
 }
 
 // printCancelled says a declined command did nothing: on stdout, unless
