@@ -46,6 +46,9 @@ func TestCriticalCommandsCLI(t *testing.T) {
 	cases := []criticalCommandCase{
 		{Name: "restart argument overrides environment", Args: []string{"apps", "restart", "requested"}, Mode: "lookup-refused", App: "requested", EnvApp: "env-app", ConfigApp: "cfg-app", Code: 1, Error: `Selected app "requested" (command argument).`},
 		{Name: "deploy uses manifest app over config", Args: []string{"deploy", "--from-manifest", "deploy.json"}, Mode: "lookup-refused", App: "manifest-app", ConfigApp: "cfg-app", Code: 1, Error: `Selected app "manifest-app" (--from-manifest).`},
+		{Name: "deploy app timeout", Args: []string{"deploy", "--app", "example"}, ConfigApp: "example", Mode: "timeout-app", Code: 1, Error: "app lookup. In PowerShell, run `Test-NetConnection api.machines.dev -Port 443`"},
+		{Name: "deploy organization timeout", Args: []string{"deploy", "--app", "example"}, ConfigApp: "example", Mode: "timeout-org", Code: 1, Error: "organization lookup. In PowerShell, run `Test-NetConnection api.fly.io -Port 443`"},
+		{Name: "machine start timeout", Args: []string{"machine", "start", "one", "--app", "example"}, Mode: "timeout-machine", Code: 1, Error: "Machine lookup. In PowerShell, run `Test-NetConnection api.machines.dev -Port 443`"},
 		{Name: "ssh refused on selected app", Args: []string{"ssh", "console", "--app", "flag-app", "--access-token", "flag-fixture"}, Mode: "lookup-refused", App: "flag-app", EnvApp: "env-app", ConfigApp: "cfg-app", Code: 1, Error: `Selected app "flag-app" (--app).
 --access-token overrides your saved login.`},
 		{Name: "saved login refused on configured app", Args: []string{"machine", "run", "example.invalid/image"}, Mode: "saved-refused", App: "cfg-app", ConfigApp: "cfg-app", Code: 1, Error: `Selected app "cfg-app" (app configuration).
@@ -364,6 +367,25 @@ func TestCriticalCommandProcess(t *testing.T) {
 		require.NoError(t, err)
 		ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
 	}
+	var timeout lookupTimeoutTransport
+	if strings.HasPrefix(tc.Mode, "timeout-") {
+		t.Setenv("FLY_FLAPS_BASE_URL", "")
+		t.Setenv("FLY_UIEX_BASE_URL", "")
+		t.Setenv("LOG_LEVEL", "trace")
+		client.GetCurrentUserFunc = func(context.Context) (*fly.User, error) {
+			require.Equal(t, "timeout-org", tc.Mode)
+			return &fly.User{}, nil
+		}
+		ctx = launchdarkly.NewContextWithClient(ctx, launchdarkly.NewOrgClient(42))
+		timeout.appOK = tc.Mode == "timeout-org"
+		token := tokens.Parse("test-token")
+		machines, err := flapsutil.NewClientWithOptions(ctx, flaps.NewClientOpts{Tokens: token, Transport: &timeout})
+		require.NoError(t, err)
+		ctx = flapsutil.NewContextWithClient(ctx, machines)
+		orgs, err := uiex.NewWithOptions(ctx, uiex.NewClientOpts{Tokens: token, Transport: &timeout})
+		require.NoError(t, err)
+		ctx = uiexutil.NewContextWithClient(ctx, orgs)
+	}
 	stdout, stderr, code := capture(ctx, t, tc.Args...)
 	switch tc.Mode {
 	case "revoke", "revoke-all-fail", "revoke-partial":
@@ -372,6 +394,17 @@ func TestCriticalCommandProcess(t *testing.T) {
 		failures := map[string]int{"revoke-all-fail": 2, "revoke-partial": 1}[tc.Mode]
 		require.Equal(t, failures, strings.Count(stderr, "permission denied"), stderr)
 		require.NotContains(t, stdout, "permission denied")
+	case "timeout-app", "timeout-org", "timeout-machine":
+		const appGET = "GET https://api.machines.dev/v1/apps/example"
+		want := map[string][]string{
+			"timeout-app":     {appGET},
+			"timeout-org":     {appGET, "GET https://api.fly.io/api/v1/organizations/owner"},
+			"timeout-machine": {appGET + "/machines/one"},
+		}
+		require.Equal(t, want[tc.Mode], timeout.requests, stderr)
+		require.Zero(t, mutations)
+		require.Equal(t, 1, strings.Count(stderr, "Test-NetConnection"), stderr)
+		require.NotContains(t, stdout, "Test-NetConnection")
 	case "json-refused", "json-missing":
 		require.Empty(t, stdout)
 		require.Contains(t, stderr, "failed to run get_app: unauthorized")
