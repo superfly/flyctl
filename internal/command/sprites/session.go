@@ -243,6 +243,8 @@ func explainLimit(err error) error {
 		if apiErr.Limit > 0 && apiErr.WindowSeconds > 0 {
 			advice = append(advice, fmt.Sprintf("The limit is %d sprites per %ds.", apiErr.Limit, apiErr.WindowSeconds))
 		}
+	case apiErr.IsActiveSpriteLimitExceeded():
+		// The SDK already explains how to free a running slot. Keep Retry-After below.
 	case apiErr.IsConcurrentLimitExceeded():
 		if apiErr.Limit > 0 && apiErr.CurrentCount > 0 {
 			advice = append(advice, fmt.Sprintf("%d of %d concurrent sprites are in use.", apiErr.CurrentCount, apiErr.Limit))
