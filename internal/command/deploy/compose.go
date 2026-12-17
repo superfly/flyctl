@@ -144,36 +144,51 @@ func keepComposeConsoleImage(ctx context.Context, appName string) (bool, error) 
 			return false, err
 		}
 	}
-	if release == nil || appImage(ctx, appName, release.ImageRef) == nil {
+	if release == nil {
 		return false, nil
 	}
 	if role := release.Config.Build.ComposeProjectImage; role != nil {
 		return *role, nil
 	}
 
-	// A completed release may have scaled to zero. Retained records can
-	// still identify its image, but never count them for failed rollouts.
+	// Only older releases need the registry heuristic. An explicit
+	// --image can provide a separate console image from any registry.
+	if appImage(ctx, appName, release.ImageRef) == nil {
+		return false, nil
+	}
+	role, err := legacyComposeImage(ctx, appName, release, machines)
+	if err != nil {
+		return false, err
+	}
+
+	return role != nil && *role, nil
+}
+
+// A completed release may have scaled to zero. A restart must recover
+// its image choice before a new release severs the link to those Machines.
+func legacyComposeImage(ctx context.Context, appName string, release *uiex.Release, machines []*fly.Machine) (*bool, error) {
 	if !incompleteComposeRelease(release) && release.ID != "" {
 		query := url.Values{
 			"metadata." + fly.MachineConfigMetadataKeyFlyReleaseId: {release.ID},
 			"include_deleted": {"true"},
 		}
-		machines, err = flapsutil.ClientFromContext(ctx).List(ctx, appName, query.Encode())
+		retained, err := flapsutil.ClientFromContext(ctx).List(ctx, appName, query.Encode())
 		if ctx.Err() != nil {
-			return false, ctx.Err()
+			return nil, ctx.Err()
 		}
 		if err != nil {
-			return false, fmt.Errorf("checking the previous Compose service images: %w", err)
+			return nil, fmt.Errorf("checking the previous Compose service images: %w: %w", err, errUnknownComposeImage)
 		}
+		machines = append(machines, retained...)
 	}
-	if role := composeMachineImage(release, machines); role != nil {
-		return *role, nil
+	if role := composeMachineImage(ctx, appName, release, machines); role != nil {
+		return role, nil
 	}
 	if release.Config.NonCompose {
-		return false, nil
+		return nil, nil
 	}
 
-	return false, errUnknownComposeImage
+	return nil, errUnknownComposeImage
 }
 
 // A rollout can reach Machines and lose its final status update. If a later
@@ -308,7 +323,15 @@ func (md *machineDeployment) restartImage(ctx context.Context, release *uiex.Rel
 	}
 	role = release.Config.Build.ComposeProjectImage
 	if role == nil {
-		role = composeMachineImage(release, machines)
+		// Older clients can drop the marker and leave an empty build section.
+		role = composeMachineImage(ctx, md.app.Name, release, machines)
+	}
+	if role == nil && !release.Config.NonCompose {
+		var err error
+		role, err = legacyComposeImage(ctx, md.app.Name, release, machines)
+		if err != nil {
+			return "", nil, err
+		}
 	}
 
 	return release.ImageRef, role, nil
@@ -316,20 +339,36 @@ func (md *machineDeployment) restartImage(ctx context.Context, release *uiex.Rel
 
 // Older releases don't record the image choice. All usable Machines from
 // the selected release must agree before a restart can persist that choice.
-func composeMachineImage(release *uiex.Release, machines []*fly.Machine) *bool {
-	previous, err := reference.ParseNormalizedNamed(release.ImageRef)
-	if err != nil {
-		return nil
-	}
-	var role *bool
+func composeMachineImage(ctx context.Context, appName string, release *uiex.Release, machines []*fly.Machine) *bool {
+	var configs []*fly.MachineConfig
 	for _, m := range machines {
 		if !composeReleaseMachine(m, release) {
 			continue
 		}
 		mc := m.GetConfig()
-		if m.Config == nil && len(mc.Containers) == 0 {
+		if (m.Config == nil || mc.Image == "") && len(mc.Containers) == 0 {
 			continue
 		}
+		configs = append(configs, mc)
+	}
+
+	role := composeConfigImage(release.ImageRef, configs)
+	// Without a saved marker, a restart must not turn a legacy external
+	// image into an instruction to build a project Dockerfile.
+	if role != nil && *role && appImage(ctx, appName, release.ImageRef) == nil {
+		return new(false)
+	}
+
+	return role
+}
+
+func composeConfigImage(image string, configs []*fly.MachineConfig) *bool {
+	previous, err := reference.ParseNormalizedNamed(image)
+	if err != nil {
+		return nil
+	}
+	var role *bool
+	for _, mc := range configs {
 		project := len(mc.Containers) > 0
 		for _, c := range mc.Containers {
 			if c == nil || c.Image == "" {

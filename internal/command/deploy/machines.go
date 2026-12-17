@@ -840,6 +840,7 @@ func (md *machineDeployment) setImg(ctx context.Context) error {
 		err = errors.New("app has no current release")
 	}
 	var image string
+	var fallback []*fly.MachineConfig
 	var containers, mixed bool
 	for _, lm := range md.machineSet.GetMachines() {
 		// An unreachable host may only provide an incomplete config.
@@ -851,13 +852,22 @@ func (md *machineDeployment) setImg(ctx context.Context) error {
 		if image == "" {
 			image = m.Config.Image
 		}
+		fallback = append(fallback, m.Config)
 		containers = containers || len(m.Config.Containers) > 0
 		mixed = mixed || image != m.Config.Image
 	}
 	if image != "" {
 		// Without release history, Machine ordering cannot resolve a partial rollout.
-		if mixed && containers && !md.usesMachineConfig() {
-			return fmt.Errorf("could not determine the Compose release image from Machines with different images: %w", err)
+		if containers && !md.usesMachineConfig() {
+			if mixed {
+				return fmt.Errorf("could not determine the Compose release image from Machines with different images: %w", err)
+			}
+			// A failed lookup doesn't tell us whether an external image had a saved marker.
+			role := composeConfigImage(image, fallback)
+			if role == nil || (*role && appImage(ctx, md.app.Name, image) == nil) {
+				return fmt.Errorf("%w: %w", err, errUnknownComposeImage)
+			}
+			md.composeProjectImage = role
 		}
 		md.img = image
 
