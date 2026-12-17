@@ -146,8 +146,8 @@ func TestPersonalAccountsUseDistinctTunnels(t *testing.T) {
 	require.NotNil(t, lookup)
 	require.False(t, lookup.Failed)
 	require.False(t, lookup.Start.IsZero())
-	require.Positive(t, lookup.Duration)
-	require.True(t, lookup.Start.Before(traced.Trace.Setup.Start))
+	// A local GraphQL response can finish within one Windows clock tick.
+	require.False(t, lookup.Start.After(traced.Trace.Setup.Start))
 	require.True(t, lookup.GotConn)
 	require.True(t, lookup.WroteRequest)
 	require.True(t, lookup.FirstByte)
