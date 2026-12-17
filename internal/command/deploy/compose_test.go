@@ -630,10 +630,12 @@ func TestComposeIncompleteRelease(t *testing.T) {
 	source, err := selectComposeSource(ctx, cfg)
 	require.NoError(t, err)
 	require.Zero(t, source)
+	// A failed attempt without a completed release or usable app Machine
+	// is ambiguous even when the Compose service has an image.
 	last = nil
-	source, err = selectComposeSource(ctx, cfg)
-	require.NoError(t, err)
-	require.Equal(t, "registry.fly.io/sample:web", source.image)
+	img, err := prepareDeploymentImage(ctx, &flaps.App{Name: cfg.AppName}, cfg)
+	require.ErrorIs(t, err, errUnknownComposeImage)
+	require.Nil(t, img)
 	lookupErr = context.DeadlineExceeded
 	_, err = selectComposeSource(ctx, cfg)
 	require.ErrorIs(t, err, lookupErr)

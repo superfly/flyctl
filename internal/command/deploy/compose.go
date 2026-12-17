@@ -130,6 +130,10 @@ func keepComposeConsoleImage(ctx context.Context, appName string) (bool, error) 
 		return false, fmt.Errorf("checking the previous Compose release image: %w", err)
 	}
 
+	if release == nil {
+		return false, nil
+	}
+
 	var machines []*fly.Machine
 	if incompleteComposeRelease(release) {
 		machines, err = flapsutil.ClientFromContext(ctx).List(ctx, appName, "")
@@ -143,9 +147,10 @@ func keepComposeConsoleImage(ctx context.Context, appName string) (bool, error) 
 		if err != nil {
 			return false, err
 		}
-	}
-	if release == nil {
-		return false, nil
+		if release == nil {
+			// An incomplete release can have reached Machines that are now gone.
+			return false, errUnknownComposeImage
+		}
 	}
 	if role := release.Config.Build.ComposeProjectImage; role != nil {
 		return *role, nil
