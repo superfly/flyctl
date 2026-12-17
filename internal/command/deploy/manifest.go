@@ -13,6 +13,7 @@ import (
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/helpers"
 	"github.com/superfly/flyctl/internal/appconfig"
+	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/sentry"
 	"github.com/superfly/flyctl/internal/tracing"
@@ -175,7 +176,7 @@ func deployFromManifest(ctx context.Context, manifest *DeployManifest) (err erro
 	if err != nil {
 		sentry.CaptureException(err, sentry.WithTraceID(ctx))
 
-		return err
+		return command.WithLookupTimeout(ctx, "app", err)
 	}
 
 	recordDeployIdentity(ctx, app)

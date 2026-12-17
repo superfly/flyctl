@@ -101,10 +101,11 @@ func runMachineStart(ctx context.Context) (err error) {
 	if len(args) == 1 {
 		lookup = lookupStartMachine
 	}
-	machines, ctx, err := selectManyMachinesWithLookup(ctx, args, lookup)
+	machines, selectedCtx, err := selectManyMachinesWithLookup(ctx, args, lookup)
 	if err != nil {
-		return err
+		return command.WithLookupTimeout(ctx, "Machine", err)
 	}
+	ctx = selectedCtx
 
 	// appName is added to context by selectManyMachines
 	appName := appconfig.NameFromContext(ctx)

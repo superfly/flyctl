@@ -22,6 +22,12 @@ import (
 // Start accepts the expected establish request and optionally fails the probe.
 func Start(t *testing.T, wantEstablish, probeReply string) {
 	t.Helper()
+	StartWithProbe(t, wantEstablish, func() string { return probeReply })
+}
+
+// StartWithProbe calls probe on each request. An empty reply means success.
+func StartWithProbe(t *testing.T, wantEstablish string, probe func() string) {
+	t.Helper()
 
 	sockDir, err := os.MkdirTemp("", "fly-agent-test-")
 	require.NoError(t, err)
@@ -76,7 +82,7 @@ func Start(t *testing.T, wantEstablish, probeReply string) {
 					establishes.Add(1)
 					_ = proto.Write(conn, "ok", string(estPayload))
 				case strings.HasPrefix(msg, "probe "):
-					if probeReply == "" {
+					if probeReply := probe(); probeReply == "" {
 						_ = proto.Write(conn, "ok")
 					} else {
 						_ = proto.Write(conn, "err", probeReply)
