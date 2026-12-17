@@ -278,6 +278,7 @@ func runConsole(ctx context.Context) error {
 	sshc, err := tracing.WorkflowStep(ctx, "connect_ssh", func(ctx context.Context) (*ssh.Client, error) {
 		params.Ctx = ctx
 
+		trace.SpanFromContext(ctx).SetAttributes(attribute.String("ssh.connect.target", consoleTarget(ctx)))
 		return Connect(params, addr)
 	})
 	if err != nil {
