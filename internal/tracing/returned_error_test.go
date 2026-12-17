@@ -109,3 +109,22 @@ func TestReturnedErrorReplacement(t *testing.T) {
 		t.Fatalf("replacement attributes %v", attrs)
 	}
 }
+
+// Ensure an intact join identifies its returning phase without blaming one of the child errors.
+func TestReturnedWholeJoin(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	tracer := trace.NewTracerProvider(trace.WithSpanProcessor(recorder)).Tracer("test")
+	ctx := withErrorObservations(context.Background(), "cmd.deploy")
+	ctx, cmd := tracer.Start(ctx, "cmd.deploy")
+	firstCtx, first := tracer.Start(ctx, "first")
+	api := &flaps.FlapsError{ResponseStatusCode: 503}
+	finishWorkflowSpan(firstCtx, first, api)
+	phaseCtx, phase := tracer.Start(ctx, "rollout")
+	joined := errors.Join(api, context.DeadlineExceeded)
+	finishWorkflowSpan(phaseCtx, phase, joined)
+	finishWorkflowSpan(ctx, cmd, fmt.Errorf("deployment: %w", joined))
+	attrs := recorder.Ended()[2].Attributes()
+	if returnedValue(attrs, "failure.multiple_causes") != "true" || returnedValue(attrs, "failure.flaps_status") != "0" || returnedValue(attrs, "failure.observed_span_ids") != phase.SpanContext().SpanID().String() {
+		t.Fatalf("joined error attributes %v", attrs)
+	}
+}

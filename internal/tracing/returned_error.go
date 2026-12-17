@@ -70,7 +70,6 @@ func recordReturnedError(ctx context.Context, span trace.Span, err error) {
 		)
 	}()
 	var chain []error
-
 	var observed error
 	for cause, depth := err, 0; cause != nil; depth++ {
 		typ := reflect.TypeOf(cause)
@@ -90,23 +89,29 @@ func recordReturnedError(ctx context.Context, span trace.Span, err error) {
 					multiple = true
 					status = 0
 
-					return
+					break
 				}
 				next = child
 			}
 		} else {
 			next = errors.Unwrap(cause)
 		}
-		if api, ok := cause.(*flaps.FlapsError); ok && status == 0 && api.ResponseStatusCode >= 400 && api.ResponseStatusCode <= 599 {
+		api, isAPI := cause.(*flaps.FlapsError)
+		if isAPI && status == 0 && api.ResponseStatusCode >= 400 && api.ResponseStatusCode <= 599 {
 			status = api.ResponseStatusCode
 		}
 		// A wrapped pointer has a stable identity. Avoid common leaf sentinels
 		// (including context.Canceled and io.EOF), values and zero-size pointers.
-		if typ.Kind() == reflect.Pointer && typ.Elem().Size() > 0 && next != nil {
+		if typ.Kind() == reflect.Pointer && typ.Elem().Size() > 0 && (next != nil || isAPI) {
 			chain = append(chain, cause)
 			if depth == 0 {
 				observed = cause
 			}
+		}
+		// A wrapper around a join may itself be returned intact. Link that
+		// observation without descending into any individual branch.
+		if multiple {
+			break
 		}
 		cause = next
 	}
