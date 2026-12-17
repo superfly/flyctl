@@ -26,6 +26,7 @@ import (
 	"github.com/superfly/flyctl/internal/appsecrets"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/prompt"
@@ -44,6 +45,18 @@ func (testDialer) Config() *wg.Config        { return nil }
 func (d testDialer) DialContext(ctx context.Context, network, _ string) (net.Conn, error) {
 	var dialer net.Dialer
 	return dialer.DialContext(ctx, network, d.addr)
+}
+
+func TestMachineAttachClusterWithoutMachines(t *testing.T) {
+	ctx := flapsutil.NewContextWithClient(t.Context(), &mock.FlapsClient{
+		ListFunc: func(_ context.Context, name, _ string) ([]*fly.Machine, error) {
+			require.Equal(t, "db", name)
+			return nil, nil
+		},
+	})
+	err := machineAttachCluster(ctx, AttachParams{AppName: "consumer", PgAppName: "db"}, nil)
+	require.ErrorContains(t, err, "no active machines found")
+	require.Contains(t, flyerr.GetErrorSuggestion(err), "fly machines list -a db")
 }
 
 func TestRunAttachClusterExistingDatabaseWhenNotInteractive(t *testing.T) {

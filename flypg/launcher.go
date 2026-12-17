@@ -1,10 +1,12 @@
 package flypg
 
 import (
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/Khan/genqlient/graphql"
@@ -20,6 +22,7 @@ import (
 	"github.com/superfly/flyctl/internal/appsecrets"
 	"github.com/superfly/flyctl/internal/buildinfo"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/flyutil"
 	mach "github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/watch"
@@ -47,6 +50,13 @@ type Launcher struct {
 	client flyutil.Client
 }
 
+// FlycastNetworks keeps the network names together with the owner verified
+// during discovery. A personal organization's CLI slug can be an alias.
+type FlycastNetworks struct {
+	OrgSlug string
+	Names   []string
+}
+
 type CreateClusterInput struct {
 	AppName            string
 	Network            string
@@ -71,6 +81,7 @@ type CreateClusterInput struct {
 	RestoreTargetName         string
 	RestoreTargetTime         string
 	RestoreTargetInclusive    bool
+	ExtraFlycastNetworks      FlycastNetworks
 }
 
 func NewLauncher(client flyutil.Client) *Launcher {
@@ -119,13 +130,11 @@ func (l *Launcher) LaunchMachinesPostgres(ctx context.Context, config *CreateClu
 		config.ImageRef = imageRef
 	}
 
+	flapsClient := flapsutil.ClientFromContext(ctx)
 	var addr *flaps.AssignIPResponse
 
 	if config.Manager == ReplicationManager {
-		addr, err = flapsutil.ClientFromContext(ctx).AssignIP(ctx, config.AppName, flaps.AssignIPRequest{
-			Type:    flaps.IPAssignmentTypePrivateV6,
-			Network: config.Network,
-		})
+		addr, err = allocatePostgresFlycast(ctx, config)
 		if err != nil {
 			return err
 		}
@@ -138,8 +147,6 @@ func (l *Launcher) LaunchMachinesPostgres(ctx context.Context, config *CreateClu
 			}
 		}
 	}
-
-	flapsClient := flapsutil.ClientFromContext(ctx)
 
 	secrets, err := l.setSecrets(ctx, config)
 	if err != nil {
@@ -319,9 +326,57 @@ func (l *Launcher) LaunchMachinesPostgres(ctx context.Context, config *CreateClu
 	return nil
 }
 
-// connectHint says which apps can use the printed connection string. A cluster
-// on a custom network is only reachable from apps on that same network.
+// Allocate before creating storage or Machines. A gateway error can arrive
+// after an address was assigned. Retrying the POST would create a second one.
+func allocatePostgresFlycast(ctx context.Context, config *CreateClusterInput) (*flaps.AssignIPResponse, error) {
+	client := flapsutil.ClientFromContext(ctx)
+	ctx = fly.WithoutHTTPRetries(ctx)
+	extra := config.ExtraFlycastNetworks
+	var primary *flaps.AssignIPResponse
+	for i, network := range append([]string{config.Network}, extra.Names...) {
+		addr, err := client.AssignIP(ctx, config.AppName, flaps.AssignIPRequest{
+			Type:    flaps.IPAssignmentTypePrivateV6,
+			Network: network,
+		})
+		if err == nil && len(extra.Names) > 0 {
+			// Check every network in a multi-network copy before provisioning.
+			expected := flaps.IPAssignmentNetwork{Name: network, OrgSlug: extra.OrgSlug}
+			switch {
+			case addr == nil || addr.IP == nil || !strings.HasPrefix(*addr.IP, "fdaa:") || addr.ServiceName != "" || addr.Egress || addr.Shared:
+				err = errors.New("expected an app-wide Flycast address")
+			case addr.Network == nil || extra.OrgSlug == "" || *addr.Network != expected:
+				err = fmt.Errorf("unexpected network or owner for organization %q", extra.OrgSlug)
+			}
+		}
+		if err != nil {
+			err = fmt.Errorf("created app %s but could not confirm a Flycast address on network %q: %w", config.AppName, cmp.Or(network, flapsutil.DefaultNetwork), err)
+			advice := fmt.Sprintf("Postgres was not provisioned. The app and any allocated addresses remain. Check them with `fly ips list -a %s`. Use a different name to retry while this app exists.", config.AppName)
+			if errors.Is(err, context.Canceled) {
+				// The CLI suppresses normal error output on Ctrl-C.
+				fmt.Fprintln(iostreams.FromContext(ctx).ErrOut, advice)
+
+				return nil, err
+			}
+
+			return nil, flyerr.WithSuggestion(err, advice)
+		}
+		if i == 0 {
+			primary = addr
+		}
+	}
+
+	return primary, nil
+}
+
+// connectHint says which apps can use the printed connection string.
 func connectHint(config *CreateClusterInput) string {
+	if len(config.ExtraFlycastNetworks.Names) > 0 {
+		names := []string{cmp.Or(config.Network, flapsutil.DefaultNetwork)}
+		for _, network := range config.ExtraFlycastNetworks.Names {
+			names = append(names, cmp.Or(network, flapsutil.DefaultNetwork))
+		}
+		return fmt.Sprintf("Apps in the %s organization can connect using the above connection string on these networks: %s.", config.Organization.Name, strings.Join(names, ", "))
+	}
 	if config.Network != "" {
 		return fmt.Sprintf("Apps on the %s network in the %s organization can connect to this Postgres using the above connection string. Apps on other networks, including the organization's default network, can't reach it.", config.Network, config.Organization.Name)
 	}
