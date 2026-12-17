@@ -6,6 +6,29 @@ Stable releases are created automatically from `master`. To request a patch rele
 
 Prereleases and major or minor version bumps are not supported by this workflow.
 
+## Verify a release archive
+
+Before extracting a release, check its signed archive digest with [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify).
+Set `archive` to the downloaded file, `tag` to the expected tag (including `v`), and
+`commit` to the full release commit SHA you trust. The publishing workflow can run
+at a newer revision of master, so check the release commit in the signed statement.
+
+```bash
+set -eo pipefail
+gh attestation verify "$archive" -R superfly/flyctl \
+  --signer-workflow superfly/flyctl/.github/workflows/publish-release.yml \
+  --source-ref refs/heads/master \
+  --predicate-type https://github.com/superfly/flyctl/attestations/release/v1 \
+  --format json |
+  jq -e --arg tag "$tag" --arg commit "$commit" \
+    'any(.[]; .verificationResult.statement.predicate | .tag == $tag and .commit == $commit)'
+```
+
+Wait for verification to succeed before using the archive. Attestations are created
+after publication. Earlier releases may have none. If signing fails, maintainers
+can rerun just the `attest` job in the original publish run. If the `release` job
+failed to save its checksums, check the published release first. Rerunning that
+job also reruns publication.
 
 ## Install logic
 
