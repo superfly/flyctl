@@ -4,11 +4,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"go.opentelemetry.io/otel/attribute"
 	"strings"
 	"testing"
 
 	"github.com/superfly/fly-go/flaps"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
@@ -51,7 +51,7 @@ func TestReturnedWorkflowJoin(t *testing.T) {
 	cancel()
 	finishWorkflowSpan(ctx, root, fmt.Errorf("private: %w", errors.Join(failed, context.Canceled)))
 	attrs := recorder.Ended()[1].Attributes()
-	if returnedValue(attrs, "failure.multiple_causes") != "true" || returnedValue(attrs, "failure.context_state") != "canceled" || returnedValue(attrs, "failure.flaps_status") != "" || returnedValue(attrs, "failure.observed_span_ids") != "" {
+	if returnedValue(attrs, "failure.multiple_causes") != "true" || returnedValue(attrs, "failure.context_state") != "canceled" || returnedValue(attrs, "failure.flaps_status") != "0" || returnedValue(attrs, "failure.observed_span_ids") != "" {
 		t.Fatalf("attributes %v", attrs)
 	}
 }
@@ -62,6 +62,7 @@ func returnedValue(attrs []attribute.KeyValue, key string) string {
 			return a.Value.Emit()
 		}
 	}
+
 	return ""
 }
 
@@ -84,5 +85,27 @@ func TestReturnedDeployError(t *testing.T) {
 				t.Fatalf("linked spans %q", got)
 			}
 		}
+	}
+}
+
+// Ensure a single live join branch keeps its source, and a later independent failure resets all optional attributes.
+func TestReturnedErrorReplacement(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	tracer := trace.NewTracerProvider(trace.WithSpanProcessor(recorder)).Tracer("test")
+	ctx := withErrorObservations(context.Background(), "cmd.deploy")
+	ctx, cmd := tracer.Start(ctx, "cmd.deploy")
+	childCtx, child := tracer.Start(ctx, "deployment_readiness")
+	failed := fmt.Errorf("wrapper: %w", &flaps.FlapsError{ResponseStatusCode: 429})
+	finishWorkflowSpan(childCtx, child, failed)
+	RecordError(ctx, cmd, errors.Join(failed, nil), "failed")
+	attrs := cmd.(trace.ReadOnlySpan).Attributes()
+	if returnedValue(attrs, "failure.flaps_status") != "429" || returnedValue(attrs, "failure.observed_span_ids") != child.SpanContext().SpanID().String() || returnedValue(attrs, "failure.multiple_causes") != "false" {
+		t.Fatalf("single error attributes %v", attrs)
+	}
+	RecordError(ctx, cmd, errors.Join(failed, context.Canceled), "failed")
+	cmd.End()
+	attrs = recorder.Ended()[1].Attributes()
+	if returnedValue(attrs, "failure.flaps_status") != "0" || returnedValue(attrs, "failure.observed_span_ids") != "" || returnedValue(attrs, "failure.multiple_causes") != "true" {
+		t.Fatalf("replacement attributes %v", attrs)
 	}
 }

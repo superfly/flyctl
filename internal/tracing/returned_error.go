@@ -35,6 +35,7 @@ func withErrorObservations(ctx context.Context, name string) context.Context {
 			return context.WithValue(ctx, observedErrorsKey{}, &observedErrors{})
 		}
 	}
+
 	return ctx
 }
 
@@ -52,29 +53,55 @@ func recordReturnedError(ctx context.Context, span trace.Span, err error) {
 	case context.DeadlineExceeded:
 		state = "deadline"
 	}
-	attrs := []attribute.KeyValue{attribute.String("failure.context_state", state)}
-	if deadline, ok := ctx.Deadline(); ok {
-		attrs = append(attrs, attribute.Bool("failure.deadline_elapsed", !time.Now().Before(deadline)))
-	}
-	var chain []error
+	// Each call replaces the whole snapshot, including absent fields. A retry
+	// may have already recorded a different error on this span.
+	deadline, hasDeadline := ctx.Deadline()
+	var linked string
+	var truncated, multiple bool
 	var status int
+	defer func() {
+		span.SetAttributes(
+			attribute.String("failure.context_state", state),
+			attribute.Bool("failure.deadline_elapsed", hasDeadline && !time.Now().Before(deadline)),
+			attribute.Int("failure.flaps_status", status),
+			attribute.String("failure.observed_span_ids", linked),
+			attribute.Bool("failure.multiple_causes", multiple),
+			attribute.Bool("failure.observations_truncated", truncated),
+		)
+	}()
+	var chain []error
+
 	var observed error
 	for cause, depth := err, 0; cause != nil; depth++ {
-		if depth == 32 {
-			span.SetAttributes(append(attrs, attribute.Bool("failure.observations_truncated", true))...)
+		typ := reflect.TypeOf(cause)
+		if depth == 32 || (typ.Kind() == reflect.Pointer && reflect.ValueOf(cause).IsNil()) {
+			truncated = true
+			status = 0
+
 			return
 		}
-		if _, joined := cause.(interface{ Unwrap() []error }); joined {
-			span.SetAttributes(append(attrs, attribute.Bool("failure.multiple_causes", true))...)
-			return
+		var next error
+		if joined, ok := cause.(interface{ Unwrap() []error }); ok {
+			for _, child := range joined.Unwrap() {
+				if child == nil {
+					continue
+				}
+				if next != nil {
+					multiple = true
+					status = 0
+
+					return
+				}
+				next = child
+			}
+		} else {
+			next = errors.Unwrap(cause)
 		}
-		if api, ok := cause.(*flaps.FlapsError); ok && api != nil && status == 0 {
+		if api, ok := cause.(*flaps.FlapsError); ok && status == 0 && api.ResponseStatusCode >= 400 && api.ResponseStatusCode <= 599 {
 			status = api.ResponseStatusCode
 		}
 		// A wrapped pointer has a stable identity. Avoid common leaf sentinels
 		// (including context.Canceled and io.EOF), values and zero-size pointers.
-		next := errors.Unwrap(cause)
-		typ := reflect.TypeOf(cause)
 		if typ.Kind() == reflect.Pointer && typ.Elem().Size() > 0 && next != nil {
 			chain = append(chain, cause)
 			if depth == 0 {
@@ -83,19 +110,11 @@ func recordReturnedError(ctx context.Context, span trace.Span, err error) {
 		}
 		cause = next
 	}
-	if status >= 400 && status <= 599 {
-		attrs = append(attrs, attribute.Int("failure.flaps_status", status))
-	}
 	if len(chain) > 0 {
-		ids, truncated := history.observe(span.SpanContext().SpanID(), observed, chain)
-		if len(ids) > 0 {
-			attrs = append(attrs, attribute.String("failure.observed_span_ids", strings.Join(ids, ",")))
-		}
-		if truncated {
-			attrs = append(attrs, attribute.Bool("failure.observations_truncated", true))
-		}
+		var ids []string
+		ids, truncated = history.observe(span.SpanContext().SpanID(), observed, chain)
+		linked = strings.Join(ids, ",")
 	}
-	span.SetAttributes(attrs...)
 }
 
 func (h *observedErrors) observe(id trace.SpanID, observed error, chain []error) ([]string, bool) {
@@ -118,5 +137,6 @@ func (h *observedErrors) observe(id trace.SpanID, observed error, chain []error)
 		h.truncated = true
 	}
 	h.entries = append(h.entries, observedError{observed, id})
+
 	return ids, h.truncated
 }

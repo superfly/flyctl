@@ -130,7 +130,7 @@ func TestSSHWorkflowCancellationCause(t *testing.T) {
 			}
 			for _, span := range spans {
 				if got := attrValue(span.Attributes(), "context.cause"); got != tt.want ||
-					attrValue(span.Attributes(), "failure.context_state") != "canceled" || len(span.Events()) != 0 || len(span.Attributes()) != 2+2*boolInt(tt.want != "") {
+					attrValue(span.Attributes(), "failure.context_state") != "canceled" || len(span.Events()) != 0 || len(span.Attributes()) != 7+2*boolInt(tt.want != "") {
 					t.Fatalf("%s attributes=%v events=%v", span.Name(), span.Attributes(), span.Events())
 				}
 			}
