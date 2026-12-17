@@ -139,7 +139,7 @@ func keepComposeConsoleImage(ctx context.Context, appName string) (bool, error) 
 		if err != nil {
 			return false, fmt.Errorf("checking deployed Compose Machines: %w", err)
 		}
-		release, err = deployedComposeRelease(ctx, client, appName, release, machines)
+		release, err = deployedComposeRelease(ctx, client, appName, release, machines, true)
 		if err != nil {
 			return false, err
 		}
@@ -161,20 +161,26 @@ func keepComposeConsoleImage(ctx context.Context, appName string) (bool, error) 
 	return role != nil && *role, nil
 }
 
-// A completed release may have scaled to zero. A restart must recover
-// its image choice before a new release severs the link to those Machines.
+func retainedComposeMachines(ctx context.Context, appName, key, value string) ([]*fly.Machine, error) {
+	query := url.Values{"include_deleted": {"true"}, "metadata." + key: {value}}
+	machines, err := flapsutil.ClientFromContext(ctx).List(ctx, appName, query.Encode())
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		return nil, fmt.Errorf("checking the previous Compose service images: %w", err)
+	}
+
+	return machines, nil
+}
+
+// A rollout can scale to zero even if its final status update was lost. Recover
+// the image choice before a new release severs the link to those Machines.
 func legacyComposeImage(ctx context.Context, appName string, release *uiex.Release, machines []*fly.Machine) (*bool, error) {
 	if !incompleteComposeRelease(release) && release.ID != "" {
-		query := url.Values{
-			"metadata." + fly.MachineConfigMetadataKeyFlyReleaseId: {release.ID},
-			"include_deleted": {"true"},
-		}
-		retained, err := flapsutil.ClientFromContext(ctx).List(ctx, appName, query.Encode())
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
-		}
+		retained, err := retainedComposeMachines(ctx, appName, fly.MachineConfigMetadataKeyFlyReleaseId, release.ID)
 		if err != nil {
-			return nil, fmt.Errorf("checking the previous Compose service images: %w", err)
+			return nil, err
 		}
 		machines = append(machines, retained...)
 	}
@@ -190,7 +196,7 @@ func legacyComposeImage(ctx context.Context, appName string, release *uiex.Relea
 
 // A rollout can reach Machines and lose its final status update. If a later
 // attempt also fails, the last completed release can predate the deployed one.
-func deployedComposeRelease(ctx context.Context, client uiexutil.Client, appName string, latest *uiex.Release, machines []*fly.Machine) (*uiex.Release, error) {
+func deployedComposeRelease(ctx context.Context, client uiexutil.Client, appName string, latest *uiex.Release, machines []*fly.Machine, compose bool) (*uiex.Release, error) {
 	deployed := make(map[string]bool)
 	for _, m := range machines {
 		if m == nil || !m.IsFlyAppsPlatform() || temporaryDeployMachine(m) || awaitingCutover(m) {
@@ -208,18 +214,19 @@ func deployedComposeRelease(ctx context.Context, client uiexutil.Client, appName
 		}
 		deployed[id] = true
 	}
-	current, err := client.GetCurrentRelease(ctx, appName)
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
-	if err != nil && len(deployed) == 0 {
-		return nil, fmt.Errorf("checking the last completed Compose release: %w", err)
-	}
-	if err == nil && current != nil {
-		delete(deployed, current.ID)
-	}
-	if len(deployed) == 0 {
-		return current, nil
+	var current *uiex.Release
+	if compose {
+		var err error
+		current, err = client.GetCurrentRelease(ctx, appName)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if err != nil && len(deployed) == 0 {
+			return nil, fmt.Errorf("checking the last completed Compose release: %w", err)
+		}
+		if err == nil && current != nil && len(deployed) == 1 && deployed[current.ID] {
+			return current, nil
+		}
 	}
 
 	// The API orders releases newest first. Match actual IDs, since a
@@ -232,14 +239,62 @@ func deployedComposeRelease(ctx context.Context, client uiexutil.Client, appName
 	if err != nil {
 		return nil, fmt.Errorf("checking Compose release history: %w", err)
 	}
+	if !compose && !hasComposeHistory(history) {
+		return nil, nil
+	}
+
+	// An update can apply before health checks fail, cancellation or a lost
+	// status write. Check retained app Machines once for the entire retry chain.
+	var retained []*fly.Machine
+	if len(deployed) == 0 {
+		retained, err = retainedComposeMachines(ctx, appName, fly.MachineConfigMetadataKeyFlyPlatformVersion, fly.MachineFlyPlatformVersion2)
+		if err != nil {
+			return nil, err
+		}
+	}
 	for i, r := range history {
 		if r.Status == "complete" || deployed[r.ID] {
 			return &history[i], nil
 		}
+		if len(deployed) > 0 || r.Status == "pending" {
+			continue
+		}
+		role, err := composeMachineImage(&r, retained)
+		if err != nil {
+			return nil, err
+		}
+		if role != nil {
+			r.Config.Build.ComposeProjectImage = role
+
+			return &r, nil
+		}
+		// A running release can be a successful rollout whose records
+		// expired. Its marker alone cannot establish whether it reached a Machine.
+		if r.Status == "running" {
+			return nil, errUnknownComposeImage
+		}
+	}
+	if len(deployed) == 0 && len(history) < historyLimit {
+		return current, nil
 	}
 	// Don't guess from Machine order if neither the deployed nor the
 	// completed release is in the bounded history.
 	return nil, errUnknownComposeImage
+}
+
+// A failed switch away from Compose can hide [build.compose] in the
+// latest config. Look back only as far as the most recent completed release.
+func hasComposeHistory(history []uiex.Release) bool {
+	for _, r := range history {
+		if r.Config.Compose || r.Config.Build.ComposeProjectImage != nil {
+			return true
+		}
+		if r.Status == "complete" {
+			break
+		}
+	}
+
+	return false
 }
 
 func appImage(ctx context.Context, appName, image string) reference.Named {
@@ -255,23 +310,31 @@ func incompleteComposeRelease(release *uiex.Release) bool {
 	return release != nil && release.Status != "" && release.Status != "complete"
 }
 
-// A failed rollout can leave canaries or discarded green Machines behind.
-// Retained Machines are useful after a completed release scales to zero.
+// Temporary Machines never establish which image served the app.
 func composeReleaseMachine(m *fly.Machine, release *uiex.Release) bool {
 	if m == nil || release.ID == "" || m.GetMetadataByKey(fly.MachineConfigMetadataKeyFlyReleaseId) != release.ID ||
 		!m.IsAppsV2() || temporaryDeployMachine(m) {
 		return false
 	}
 
-	return !incompleteComposeRelease(release) || (m.IsActive() && !awaitingCutover(m))
+	if !incompleteComposeRelease(release) {
+		return true
+	}
+	if m.IsActive() {
+		return !awaitingCutover(m)
+	}
+	// Rollback may delete even an uncordoned green. Only ordinary app
+	// Machines establish that the update took effect after scale-down.
+	return release.DeploymentStrategy != uiex.DeploymentStrategyBluegreen && !m.Cordoned && !stagedLaunch(m) && len(m.GetConfig().Containers) > 0
 }
 
 // A failed rollout can leave a green Machine or a staged replacement
 // cordoned before it starts serving. A stopped app Machine still counts.
 func awaitingCutover(m *fly.Machine) bool {
-	if !m.Cordoned {
-		return false
-	}
+	return m.Cordoned && stagedLaunch(m)
+}
+
+func stagedLaunch(m *fly.Machine) bool {
 	replacement := m.GetMetadataByKey(composeReplacementReleaseKey)
 
 	return m.GetMetadataByKey(flyctlBGLaunchIDMetadataKey) != "" ||
@@ -295,28 +358,35 @@ func (md *machineDeployment) usesMachineConfig() bool {
 // can lack [build], so save the image choice while the evidence is available.
 func (md *machineDeployment) restartImage(ctx context.Context, release *uiex.Release) (string, *bool, error) {
 	role := release.Config.Build.ComposeProjectImage
-	if (role != nil && !incompleteComposeRelease(release)) || (role == nil && md.usesMachineConfig()) {
+	machineConfig := role == nil && md.usesMachineConfig()
+	if (role != nil || machineConfig) && !incompleteComposeRelease(release) {
 		return release.ImageRef, role, nil
 	}
 
-	compose := role != nil || (md.appConfig != nil && md.appConfig.Build != nil && md.appConfig.Build.Compose != nil)
+	compose := role != nil || release.Config.Compose || (md.appConfig != nil && md.appConfig.Build != nil && md.appConfig.Build.Compose != nil)
 	var machines []*fly.Machine
 	for _, lm := range md.machineSet.GetMachines() {
 		m := lm.Machine()
 		machines = append(machines, m)
-		if mc := m.GetConfig(); mc != nil && len(mc.Containers) > 0 {
+		if mc := m.GetConfig(); !machineConfig && mc != nil && len(mc.Containers) > 0 {
 			compose = true
 		}
 	}
-	if !compose {
+	if !compose && (!incompleteComposeRelease(release) || len(machines) > 0 && !machineConfig) {
 		return release.ImageRef, nil, nil
 	}
 	if incompleteComposeRelease(release) {
-		var err error
-		release, err = deployedComposeRelease(ctx, md.uiexClient, md.app.Name, release, machines)
-		if err != nil || release == nil {
+		previous, err := deployedComposeRelease(ctx, md.uiexClient, md.app.Name, release, machines, compose)
+		if err != nil {
 			return "", nil, err
 		}
+		if !compose && (previous == nil || !previous.Config.Compose && previous.Config.Build.ComposeProjectImage == nil) {
+			return release.ImageRef, nil, nil
+		}
+		if previous == nil {
+			return "", nil, nil
+		}
+		release = previous
 	}
 	role = release.Config.Build.ComposeProjectImage
 	if role == nil {
@@ -334,8 +404,8 @@ func (md *machineDeployment) restartImage(ctx context.Context, release *uiex.Rel
 	return release.ImageRef, role, nil
 }
 
-// Older releases don't record the image choice. All usable Machines from
-// the selected release must agree before a restart can persist that choice.
+// A marker is authoritative once a Machine establishes the release.
+// For older releases, all usable Machine configs must agree.
 func composeMachineImage(release *uiex.Release, machines []*fly.Machine) (*bool, error) {
 	var configs []*fly.MachineConfig
 	for _, m := range machines {
@@ -349,6 +419,9 @@ func composeMachineImage(release *uiex.Release, machines []*fly.Machine) (*bool,
 		configs = append(configs, mc)
 	}
 
+	if len(configs) > 0 && release.Config.Build.ComposeProjectImage != nil {
+		return release.Config.Build.ComposeProjectImage, nil
+	}
 	role := composeConfigImage(release.ImageRef, configs)
 	if len(configs) > 0 && role == nil {
 		return nil, errUnknownComposeImage

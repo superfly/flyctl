@@ -594,7 +594,7 @@ func TestComposeIncompleteRelease(t *testing.T) {
 	ctx = uiexutil.NewContextWithClient(ctx, client)
 	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{ListFunc: func(_ context.Context, app, q string) ([]*fly.Machine, error) {
 		require.Equal(t, "sample", app)
-		if q == "" && current.Status != "running" {
+		if (q == "" || q == "include_deleted=true&metadata.fly_platform_version=v2") && current.Status != "running" {
 			// A stopped canary and a discarded green Machine never served the app.
 			trial := func(state, canary string) *fly.Machine {
 				return &fly.Machine{State: state, Config: &fly.MachineConfig{Metadata: map[string]string{
@@ -723,6 +723,9 @@ func TestComposeRestartUnavailableRelease(t *testing.T) {
 		},
 		GetCurrentReleaseFunc: func(context.Context, string) (*uiex.Release, error) { return nil, lookupErr },
 	}
+	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
+		return []*fly.Machine{unreachable}, nil
+	}})
 	require.ErrorContains(t, md.setImg(ctx), "no current release")
 	lookupErr = context.DeadlineExceeded
 	require.ErrorIs(t, md.setImg(ctx), lookupErr)
@@ -823,6 +826,7 @@ func TestComposeConsecutiveReleases(t *testing.T) {
 			applied.Config.Build.ComposeProjectImage = new(tc.project)
 			failed := uiex.Release{ID: "failed", Status: "failed", ImageRef: tc.previous}
 			history := []uiex.Release{failed, applied, done}
+			current := &done
 			var historyErr, currentErr, listErr error
 			client := &mock.UiexClient{
 				ListReleasesFunc: func(_ context.Context, _ string, limit int) ([]uiex.Release, error) {
@@ -841,7 +845,7 @@ func TestComposeConsecutiveReleases(t *testing.T) {
 						return nil, currentErr
 					}
 
-					return &done, nil
+					return current, nil
 				},
 			}
 			ctx = uiexutil.NewContextWithClient(ctx, client)
@@ -881,6 +885,74 @@ func TestComposeConsecutiveReleases(t *testing.T) {
 				require.Empty(t, md.img)
 				currentErr, listErr = nil, nil
 			}
+			t.Run("after scaling to zero", func(t *testing.T) {
+				m := app(applied)
+				m.State = fly.MachineStateDestroyed
+				var retainedErr error
+				var active []*fly.Machine
+				ctx := flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{ListFunc: func(_ context.Context, app, q string) ([]*fly.Machine, error) {
+					require.Equal(t, "sample", app)
+					if q == "" {
+						return active, nil
+					}
+					require.Equal(t, "include_deleted=true&metadata.fly_platform_version=v2", q)
+
+					return []*fly.Machine{m}, retainedErr
+				}})
+				check := func(wantErr error) {
+					t.Helper()
+					source, err := selectComposeSource(ctx, cfg)
+					require.ErrorIs(t, err, wantErr)
+					if wantErr == nil {
+						require.Equal(t, tc.project, source.image == "")
+					}
+					md, err := stabMachineDeployment(cfg)
+					require.NoError(t, err)
+					md.app.Name, md.img, md.restartOnly, md.uiexClient = cfg.AppName, "", true, client
+					require.ErrorIs(t, md.setImg(ctx), wantErr)
+					if wantErr == nil {
+						require.Equal(t, tc.applied, md.img)
+						require.Equal(t, new(tc.project), md.composeProjectImage)
+					} else {
+						require.Empty(t, md.img)
+					}
+				}
+				history = []uiex.Release{applied, done}
+				check(nil)
+				history = []uiex.Release{failed, applied, done}
+				check(nil)
+				history[1].Config = uiex.ReleaseConfig{}
+				check(nil)
+				history[1] = applied
+				for _, status := range []string{"failed", "interrupted"} {
+					history[1].Status = status
+					check(nil)
+				}
+				// Temporary Machines must not hide the app's retained record, even before the first complete release.
+				current = nil
+				history = []uiex.Release{history[1]}
+				check(nil)
+				console := app(applied)
+				console.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = fly.MachineProcessGroupFlyAppConsole
+				active = []*fly.Machine{console}
+				check(nil)
+				current, active = &done, nil
+				history = []uiex.Release{failed, applied, done}
+				retainedErr = context.DeadlineExceeded
+				check(retainedErr)
+				retainedErr = nil
+				m.Config.Metadata["fly_canary"] = "true"
+				check(errUnknownComposeImage)
+				delete(m.Config.Metadata, "fly_canary")
+				m.Config.Metadata[flyctlBGLaunchIDMetadataKey] = "green"
+				check(errUnknownComposeImage)
+				m.State, m.Cordoned = fly.MachineStateStopped, true
+				check(errUnknownComposeImage)
+				delete(m.Config.Metadata, flyctlBGLaunchIDMetadataKey)
+				m.Config.Metadata[composeReplacementReleaseKey] = applied.ID
+				check(errUnknownComposeImage)
+			})
+
 			// A truncated or unavailable history must not select a random Machine.
 			history = append([]uiex.Release{failed}, make([]uiex.Release, 24)...)
 			history = append(history, applied, done)
@@ -896,6 +968,56 @@ func TestComposeConsecutiveReleases(t *testing.T) {
 			require.Empty(t, md.img)
 		})
 	}
+}
+
+func TestRestartAfterBuildConfigChangedAtZero(t *testing.T) {
+	ctx, _ := composeProject(t, "  app: {image: 'example.com/web:1'}")
+	latest := uiex.Release{ID: "attempt", Status: "failed", ImageRef: "example.com/web:1"}
+	done := uiex.Release{ID: "done", Status: "complete", ImageRef: "registry.fly.io/sample:tools"}
+	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) { return nil, nil }})
+	md, err := stabMachineDeployment(&appconfig.Config{AppName: "sample"})
+	require.NoError(t, err)
+	md.app.Name, md.img, md.restartOnly = "sample", "", true
+	md.uiexClient = &mock.UiexClient{
+		ListReleasesFunc: func(_ context.Context, _ string, limit int) ([]uiex.Release, error) {
+			return []uiex.Release{latest, done}[:min(limit, 2)], nil
+		},
+	}
+	require.NoError(t, md.setImg(ctx))
+	require.Equal(t, latest.ImageRef, md.img)
+	require.Nil(t, md.composeProjectImage)
+	md.img = ""
+	latest.Status = "running"
+	require.NoError(t, md.setImg(ctx))
+	require.Equal(t, latest.ImageRef, md.img)
+	require.Nil(t, md.composeProjectImage)
+	md.img = ""
+	latest.Status = "failed"
+	done.Config.Build.ComposeProjectImage = new(true)
+	require.NoError(t, md.setImg(ctx))
+	require.Equal(t, done.ImageRef, md.img)
+	require.Equal(t, new(true), md.composeProjectImage)
+	for _, cfg := range []*appconfig.Config{
+		{MachineConfig: "machine.json"},
+		{Experimental: &appconfig.Experimental{MachineConfig: "machine.json"}},
+	} {
+		md.appConfig, md.img = cfg, ""
+		require.NoError(t, md.setImg(ctx))
+		require.Equal(t, done.ImageRef, md.img)
+		require.Equal(t, new(true), md.composeProjectImage)
+	}
+	md.appConfig, md.img = &appconfig.Config{AppName: "sample"}, ""
+	require.NoError(t, json.Unmarshal([]byte(`{"app":"sample","build":{"compose":{"file":"compose.yml"}}}`), &done.Config))
+	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{ListFunc: func(_ context.Context, _ string, q string) ([]*fly.Machine, error) {
+		if q == "include_deleted=true&metadata.fly_platform_version=v2" {
+			return nil, nil
+		}
+		require.Equal(t, "include_deleted=true&metadata.fly_release_id=done", q)
+
+		return nil, nil
+	}})
+	require.ErrorIs(t, md.setImg(ctx), errUnknownComposeImage)
+	require.Empty(t, md.img)
 }
 
 func TestRestartMachineConfigContainers(t *testing.T) {

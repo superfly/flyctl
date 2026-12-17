@@ -67,6 +67,7 @@ type ReleaseBuild struct {
 // Retain only the fields needed to identify a previous Compose deployment.
 type ReleaseConfig struct {
 	Build      ReleaseBuild `json:"build,omitzero"`
+	Compose    bool         `json:"-"`
 	NonCompose bool         `json:"-"`
 }
 
@@ -83,6 +84,7 @@ func (c *ReleaseConfig) UnmarshalJSON(data []byte) error {
 	// A Machine-derived config can include app but omit build entirely.
 	if err := json.Unmarshal(data, &cfg); err == nil && cfg.Build != nil {
 		c.Build = cfg.Build.ReleaseBuild
+		c.Compose = cfg.Build.Compose != nil
 		c.NonCompose = cfg.App != "" && cfg.Build.Compose == nil && c.Build.ComposeProjectImage == nil
 	}
 
