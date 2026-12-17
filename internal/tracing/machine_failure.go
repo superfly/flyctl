@@ -1,0 +1,28 @@
+package tracing
+
+import (
+	"context"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+)
+
+// MachineFailureSite marks the return site on the current workflow span.
+// Do not export arbitrary labels, filenames, environment, prompts or errors.
+// Keep the original error identity for callers and workflow classification.
+func MachineFailureSite(ctx context.Context, site string, err error) error {
+	if err == nil || ctx.Value(workflowContextKey{}) == nil {
+		return err
+	}
+	switch site {
+	case "scale.process_group", "scale.region", "scale.volumes", "scale.guest", "scale.plan", "scale.environment",
+		"scale.non_interactive", "scale.confirm", "scale.leases", "scale.execute",
+		"machine.files", "machine.container", "machine.cache_disk", "machine.environment", "machine.metadata", "machine.services",
+		"machine.mounts", "machine.image", "machine.autostop", "machine.no_changes", "machine.non_interactive", "machine.confirm",
+		"ip.declined", "ip.non_interactive", "ip.confirm",
+		"secrets.app", "secrets.machines", "secrets.config", "secrets.plan":
+		trace.SpanFromContext(ctx).SetAttributes(attribute.String("workflow.failure.site", site))
+	}
+
+	return err
+}

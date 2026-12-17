@@ -66,19 +66,19 @@ func runMachinesScaleCount(ctx context.Context, appName string, appConfig *appco
 		for i, region := range regions {
 			regions[i] = flag.NormalizeRegion(region)
 			if regions[i] == "" {
-				return fmt.Errorf("region must not be empty")
+				return tracing.MachineFailureSite(ctx, "scale.region", fmt.Errorf("region must not be empty"))
 			}
 		}
 	}
 
 	volumes, err := flapsClient.GetVolumes(ctx, appName)
 	if err != nil {
-		return err
+		return tracing.MachineFailureSite(ctx, "scale.volumes", err)
 	}
 
 	defaultGuest, err := flag.GetMachineGuest(ctx, nil)
 	if err != nil {
-		return err
+		return tracing.MachineFailureSite(ctx, "scale.guest", err)
 	}
 
 	defaults := newDefaults(appConfig, latestCompleteRelease, machines, volumes,
@@ -86,14 +86,14 @@ func runMachinesScaleCount(ctx context.Context, appName string, appConfig *appco
 
 	actions, err := computeActions(appName, machines, expectedGroupCounts, regions, maxPerRegion, defaults)
 	if err != nil {
-		return err
+		return tracing.MachineFailureSite(ctx, "scale.plan", err)
 	}
 
 	// Add env variable overrides to launch configs
 	if env := flag.GetStringArray(ctx, "env"); len(env) > 0 {
 		parsedEnv, err := cmdutil.ParseKVStringsToMap(env)
 		if err != nil {
-			return fmt.Errorf("failed parsing environment: %w", err)
+			return tracing.MachineFailureSite(ctx, "scale.environment", fmt.Errorf("failed parsing environment: %w", err))
 		}
 		lo.ForEach(actions, func(plan *planItem, _ int) {
 			c := plan.LaunchMachineInput.Config
@@ -132,9 +132,9 @@ func runMachinesScaleCount(ctx context.Context, appName string, appConfig *appco
 				return nil
 			}
 		case prompt.IsNonInteractive(err):
-			return prompt.NonInteractiveError("--yes flag must be specified when not running interactively")
+			return tracing.MachineFailureSite(ctx, "scale.non_interactive", prompt.NonInteractiveError("--yes flag must be specified when not running interactively"))
 		default:
-			return err
+			return tracing.MachineFailureSite(ctx, "scale.confirm", err)
 		}
 	}
 
@@ -144,7 +144,7 @@ func runMachinesScaleCount(ctx context.Context, appName string, appConfig *appco
 	_, releaseFunc, err := mach.AcquireLeases(ctx, appName, machines)
 	defer releaseFunc() // It's important to call the release func even in case of errors
 	if err != nil {
-		return err
+		return tracing.MachineFailureSite(ctx, "scale.leases", err)
 	}
 
 	updatePool := pool.New().
@@ -197,7 +197,7 @@ func runMachinesScaleCount(ctx context.Context, appName string, appConfig *appco
 			err = machinelimit.WithRequestLink(ctx, err, machinelimit.AppOrgSlug(ctx, appName))
 		}
 
-		return err
+		return tracing.MachineFailureSite(ctx, "scale.execute", err)
 	}
 
 	// Scaling may change the situation of app-scoped egress IPs in affected regions
