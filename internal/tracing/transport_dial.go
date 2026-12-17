@@ -62,7 +62,7 @@ func (d *tcpDialEvents) done(key string, err error) {
 		event.key = ""
 		if event.result != "overlap" {
 			event.elapsed = time.Since(event.start)
-			event.result, event.winsock = tcpDialOutcome(err)
+			event.result, event.winsock = socketOutcome(err)
 		}
 
 		return
@@ -96,7 +96,7 @@ func (d *tcpDialEvents) record(span trace.Span) {
 	d.events = nil
 }
 
-func tcpDialOutcome(err error) (string, int) {
+func socketOutcome(err error) (string, int) {
 	switch {
 	case err == nil:
 		return "ok", 0
@@ -106,7 +106,7 @@ func tcpDialOutcome(err error) (string, int) {
 		return "deadline", 0
 	}
 
-	// ConnectEx returns a wrapped native Winsock code. Go's ETIMEDOUT
+	// Windows returns a wrapped native Winsock code. Go's ETIMEDOUT
 	// constant and Timeout method do not identify WSAETIMEDOUT on Windows.
 	var errno syscall.Errno
 	if runtime.GOOS == "windows" && errors.As(err, &errno) {

@@ -7,6 +7,7 @@ import (
 	"strings"
 	"testing"
 
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
@@ -46,5 +47,34 @@ func TestMachineFailureSiteScope(t *testing.T) {
 	span.End()
 	if len(recorder.Ended()[0].Attributes()) != 0 {
 		t.Fatal("unexpected telemetry")
+	}
+}
+
+// Ensure the egress warning can ignore a config error while a required load
+// retains its specific failure alongside the enclosing secrets operation.
+func TestConfigFailureSiteScope(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := trace.NewTracerProvider(trace.WithSpanProcessor(recorder))
+	old, oldTP := otel.GetTracerProvider(), tp
+	otel.SetTracerProvider(provider)
+	tp = provider
+	t.Cleanup(func() {
+		otel.SetTracerProvider(old)
+		tp = oldTP
+		_ = provider.Shutdown(context.Background())
+	})
+	ctx := context.WithValue(t.Context(), workflowContextKey{}, func(error) {})
+	ctx, root := provider.Tracer("test").Start(ctx, "cmd.secrets.set")
+	cause := errors.New("private")
+	if MachineFailureSite(WithoutMachineFailureSite(ctx), "config.list", cause) != cause || attrValue(root.(trace.ReadOnlySpan).Attributes(), "workflow.failure.site") != "" {
+		t.Fatal("optional configuration load changed the caller")
+	}
+	_, err := WorkflowStep(ctx, "load_configuration", func(ctx context.Context) (int, error) {
+		return 0, MachineFailureSite(ctx, "config.rebuild", cause)
+	})
+	finishWorkflowSpan(ctx, root, MachineFailureSite(ctx, "secrets.config", err))
+	spans := recorder.Ended()
+	if err != cause || len(spans) != 2 || attrValue(spans[0].Attributes(), "workflow.failure.site") != "config.rebuild" || attrValue(spans[1].Attributes(), "workflow.failure.site") != "secrets.config" {
+		t.Fatalf("config failure attributed to the wrong operation: %v", spans)
 	}
 }
