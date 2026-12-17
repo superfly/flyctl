@@ -294,6 +294,7 @@ func TestCheck(t *testing.T) {
 			body = `{"valid":false,"ref":null,"errors":[{"message":"services must define at least one process"}],"notes":["Files weren't checked."]}`
 		}
 		require.NoError(t, json.Unmarshal([]byte(body), &check))
+
 		return &check, nil
 	}}
 

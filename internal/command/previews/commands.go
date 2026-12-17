@@ -72,6 +72,7 @@ func runList(ctx context.Context) error {
 			format.RelativeTime(p.UpdatedAt.Time),
 		})
 	}
+
 	return render.Table(io.Out, "", rows, "PR", "State", "Branch", "URL", "Updated")
 }
 
@@ -83,6 +84,7 @@ failed, waiting for approval) or when the wait runs out.`, runShow,
 		flag.Duration{Name: "wait", Description: "Wait up to this long for a build in progress to settle, e.g. 5m"},
 	)
 	cmd.Args = cobra.ExactArgs(1)
+
 	return cmd
 }
 
@@ -104,6 +106,7 @@ func runShow(ctx context.Context) error {
 	}
 
 	printPreview(io, preview)
+
 	return nil
 }
 
@@ -182,6 +185,7 @@ output, as much as previews keep.`, runLogs,
 		flag.String{Name: "step", Description: "Only this step's output"},
 	)
 	cmd.Args = cobra.MaximumNArgs(1)
+
 	return cmd
 }
 
@@ -227,6 +231,7 @@ func runLogs(ctx context.Context) error {
 			fmt.Fprintln(io.Out, out)
 		}
 	}
+
 	return nil
 }
 
@@ -276,6 +281,7 @@ func logsBuildID(ctx context.Context, appName string) (int64, error) {
 		if preview.LatestBuildID == nil {
 			return 0, flyerr.Expected(fmt.Errorf("the preview of #%d hasn't built yet", pr))
 		}
+
 		return *preview.LatestBuildID, nil
 	}
 }
@@ -288,6 +294,7 @@ top of it.`, runRebuild,
 		flag.Bool{Name: "fresh-baseline", Description: "Rebuild the baseline first, then the preview on top of it"},
 	)
 	cmd.Args = cobra.ExactArgs(1)
+
 	return cmd
 }
 
@@ -308,6 +315,7 @@ func runRebuild(ctx context.Context) error {
 	if fresh {
 		message = fmt.Sprintf("Rebuilding the baseline, then the preview of #%d.", pr)
 	}
+
 	return queued(ctx, preview, message, fmt.Sprintf("fly previews show %d --wait 10m", pr))
 }
 
@@ -321,6 +329,7 @@ without it, the command shows the current commit and asks.`, runApprove,
 		flag.Yes(),
 	)
 	cmd.Args = cobra.ExactArgs(1)
+
 	return cmd
 }
 
@@ -359,6 +368,7 @@ func runApprove(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+
 	return queued(ctx, preview, fmt.Sprintf("Approved %s. Building the preview of #%d.", shortSHA(sha), pr),
 		fmt.Sprintf("fly previews show %d --wait 10m", pr))
 }
@@ -372,6 +382,7 @@ func newRemove() *cobra.Command {
 	)
 	cmd.Aliases = []string{"rm"}
 	cmd.Args = cobra.MaximumNArgs(1)
+
 	return cmd
 }
 
@@ -398,6 +409,7 @@ func runRemove(ctx context.Context) error {
 			return render.JSON(io.Out, map[string]int{"removed": removed})
 		}
 		fmt.Fprintf(io.Out, "Removing %d %s.\n", removed, plural(removed, "preview", "previews"))
+
 		return nil
 	}
 
@@ -415,6 +427,7 @@ func runRemove(ctx context.Context) error {
 		return render.JSON(io.Out, map[string]int{"removed": 1})
 	}
 	fmt.Fprintf(io.Out, "Removing the preview of #%d. A later push to the pull request builds it again.\n", pr)
+
 	return nil
 }
 
@@ -424,6 +437,7 @@ func newBuild() *cobra.Command {
 would: create it, or rebuild it at the latest commit. Without a number, list the
 open pull requests previews can build (not from forks).`, runBuild)
 	cmd.Args = cobra.MaximumNArgs(1)
+
 	return cmd
 }
 
@@ -456,6 +470,7 @@ func runBuild(ctx context.Context) error {
 			return err
 		}
 		fmt.Fprintf(io.Out, "Build one: fly previews build <pr> -a %s\n", appName)
+
 		return nil
 	}
 
@@ -467,6 +482,7 @@ func runBuild(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+
 	return queued(ctx, preview, fmt.Sprintf("Building the preview of #%d.", pr),
 		fmt.Sprintf("fly previews show %d --wait 10m", pr))
 }
@@ -479,6 +495,7 @@ a compatible one exists; previews keep theirs until they rebuild.`, runBaseline,
 		flag.Bool{Name: "rebuild", Description: "Rebuild the baseline at the default branch's head"},
 	)
 	cmd.Args = cobra.NoArgs
+
 	return cmd
 }
 
@@ -498,6 +515,7 @@ func runBaseline(ctx context.Context) error {
 		}
 		fmt.Fprintf(io.Out, "Rebuilding the baseline (build %d).\n", build.ID)
 		fmt.Fprintf(io.Out, "Follow it: fly previews logs --build %d -a %s, or %s\n", build.ID, appName, build.DashboardURL)
+
 		return nil
 	}
 
@@ -520,6 +538,7 @@ func runBaseline(ctx context.Context) error {
 	if b := status.Building; b != nil {
 		fmt.Fprintf(io.Out, "Building:  build %d (%s), started %s\n", b.ID, b.State, format.RelativeTime(b.CreatedAt.Time))
 	}
+
 	return nil
 }
 
@@ -542,6 +561,7 @@ func runCleanup(ctx context.Context) error {
 		return render.JSON(io.Out, map[string]bool{"queued": true})
 	}
 	fmt.Fprintln(io.Out, "Cleanup queued: previews of closed pull requests, orphaned Sprites and unused baselines.")
+
 	return nil
 }
 
@@ -558,6 +578,7 @@ default when `+configPath+` exists here), the file at a pull request's head
 	)
 	cmd.Args = cobra.NoArgs
 	cmd.MarkFlagsMutuallyExclusive("file", "pr", "ref")
+
 	return cmd
 }
 
@@ -598,6 +619,7 @@ func runCheck(ctx context.Context) error {
 	if !check.Valid {
 		return flyerr.Expected(errors.New("the preview configuration isn't valid"))
 	}
+
 	return nil
 }
 
@@ -649,6 +671,7 @@ func queued(ctx context.Context, preview *uiex.Preview, message, follow string) 
 	}
 	fmt.Fprintln(io.Out, message)
 	fmt.Fprintf(io.Out, "Follow it: %s -a %s\n", follow, appconfig.NameFromContext(ctx))
+
 	return nil
 }
 
@@ -660,6 +683,7 @@ func confirm(ctx context.Context, question string) (bool, error) {
 	if prompt.IsNonInteractive(err) {
 		return false, prompt.NonInteractiveError("yes flag must be specified when not running interactively")
 	}
+
 	return ok, err
 }
 
@@ -669,6 +693,7 @@ func prArg(ctx context.Context) (int, error) {
 	if err != nil || pr < 1 {
 		return 0, fmt.Errorf("%q isn't a pull request number", flag.FirstArg(ctx))
 	}
+
 	return pr, nil
 }
 
@@ -707,6 +732,7 @@ func firstURL(urls []uiex.PreviewURL) string {
 	if len(urls) > 0 {
 		return urls[0].URL
 	}
+
 	return ""
 }
 

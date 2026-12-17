@@ -55,6 +55,7 @@ func (u PreviewSettingsUpdate) MarshalJSON() ([]byte, error) {
 	case u.MaxRunning != nil:
 		body["max_running"] = *u.MaxRunning
 	}
+
 	return json.Marshal(body)
 }
 
@@ -109,6 +110,7 @@ func (t *PreviewTime) UnmarshalJSON(data []byte) error {
 		return fmt.Errorf("previews API sent an unexpected time %q: %w", s, err)
 	}
 	t.Time = parsed
+
 	return nil
 }
 
@@ -285,6 +287,7 @@ func (c *Client) RemoveAllPreviews(ctx context.Context, appName string) (int, er
 	if err := c.previewRaw(ctx, http.MethodDelete, appName, path, nil, &out); err != nil {
 		return 0, err
 	}
+
 	return out.Removed, nil
 }
 
@@ -356,6 +359,7 @@ func (c *Client) previewDo(ctx context.Context, method, appName, path string, bo
 	envelope := struct {
 		Data any `json:"data"`
 	}{Data: out}
+
 	return c.previewRaw(ctx, method, appName, path, body, &envelope)
 }
 
@@ -403,6 +407,7 @@ func (c *Client) previewRaw(ctx context.Context, method, appName, path string, b
 	if err := json.Unmarshal(data, out); err != nil {
 		return fmt.Errorf("failed to decode response: %w", err)
 	}
+
 	return nil
 }
 
@@ -424,5 +429,6 @@ func previewError(appName string, status int, body []byte) error {
 	if status < 500 {
 		err = flyerr.Expected(err)
 	}
+
 	return err
 }
