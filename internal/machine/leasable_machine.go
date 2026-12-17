@@ -542,6 +542,7 @@ func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeou
 		starting := updateMachine.State == "starting"
 		if updateMachine.ID != target.ID || (version != "" && currentVersion != version) ||
 			(updateMachine.State != fly.MachineStateStarted && !starting) {
+			span.SetAttributes(stoppedHealthAttributes(target, updateMachine)...)
 			err := fmt.Errorf("cannot verify health of machine %s at version %q: got machine %s at version %q in state %q",
 				target.ID, version, updateMachine.ID, currentVersion, updateMachine.State)
 			tracing.RecordErrorEvent(waitCtx, span, err)
