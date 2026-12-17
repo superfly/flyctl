@@ -46,6 +46,7 @@ type criticalCommandCase struct {
 func TestCriticalCommandsCLI(t *testing.T) {
 	cases := []criticalCommandCase{
 		{Name: "restart argument overrides environment", Args: []string{"apps", "restart", "requested"}, Mode: "lookup-refused", App: "requested", EnvApp: "env-app", ConfigApp: "cfg-app", Code: 1, Error: `Selected app "requested" (command argument).`},
+		{Name: "deploy manifest EOF recovery", Args: []string{"deploy", "--from-manifest", "deploy.json"}, Mode: "eof-manifest", ConfigApp: "cfg-app", Code: 1},
 		{Name: "deploy uses manifest app over config", Args: []string{"deploy", "--from-manifest", "deploy.json"}, Mode: "lookup-refused", App: "manifest-app", ConfigApp: "cfg-app", Code: 1, Error: `Selected app "manifest-app" (--from-manifest).`},
 		{Name: "ssh refused on selected app", Args: []string{"ssh", "console", "--app", "flag-app", "--access-token", "flag-fixture"}, Mode: "lookup-refused", App: "flag-app", EnvApp: "env-app", ConfigApp: "cfg-app", Code: 1, Error: `Selected app "flag-app" (--app).
 --access-token overrides your saved login.`},
@@ -203,7 +204,11 @@ func TestCriticalCommandProcess(t *testing.T) {
 		require.NoError(t, os.WriteFile("fly.toml", []byte("app = '"+tc.ConfigApp+"'\n"), 0600))
 	}
 	if tc.Args[0] == "deploy" {
-		require.NoError(t, os.WriteFile("deploy.json", []byte(`{"AppName":"manifest-app"}`), 0600))
+		manifest := `{"AppName":"manifest-app"}`
+		if tc.Mode == "eof-manifest" {
+			manifest = `{"AppName":"example","config":{"app":"example"},"deployment_image":"example.invalid/image"}`
+		}
+		require.NoError(t, os.WriteFile("deploy.json", []byte(manifest), 0600))
 	}
 	ctx := metrics.WithDisableFlushMetrics(t.Context())
 	mutations, inferred := 0, 0
@@ -250,8 +255,8 @@ func TestCriticalCommandProcess(t *testing.T) {
 		},
 	}
 	ctx = flyutil.NewContextWithClient(ctx, client)
-	closures, eofLookup := map[string]int32{"eof-normal": 0, "eof-once": 1, "eof-recovered": 3, "eof-failed": 4}[tc.Mode]
-	var requests atomic.Int32
+	closures, eofLookup := map[string]int32{"eof-normal": 0, "eof-once": 1, "eof-recovered": 3, "eof-manifest": 3, "eof-failed": 4}[tc.Mode]
+	var requests, machineLists atomic.Int32
 	var server *httptest.Server
 	appLookup := eofLookup || tc.Mode == "dns-recovered" || tc.Mode == "dns-failed"
 	orgLookups := 0
@@ -357,8 +362,8 @@ func TestCriticalCommandProcess(t *testing.T) {
 			return &fly.User{}, nil
 		}
 		ctx = launchdarkly.NewContextWithClient(ctx, &launchdarkly.Client{})
-		// Keep the real client and retry policies. Stop both commands at the
-		// organization lookup, before opening SSH or building an image.
+		// Keep the real client and retry policies. Stop at the first
+		// organization lookup or Machine list after the app lookup.
 		transport := appLookupTransport(func(r *http.Request) (*http.Response, error) {
 			lookups++
 			require.Equal(t, http.MethodGet, r.Method)
@@ -376,7 +381,12 @@ func TestCriticalCommandProcess(t *testing.T) {
 		})
 		opts := flaps.NewClientOpts{Tokens: tokens.Parse("test-token"), Transport: transport}
 		if eofLookup {
-			server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.Mode == "eof-manifest" && r.Method == http.MethodGet && r.URL.Path == "/v1/apps/example/machines" {
+					machineLists.Add(1)
+					http.Error(w, `{"error":"reached Machine list"}`, http.StatusBadRequest)
+					return
+				}
 				if r.Method != http.MethodGet || r.URL.RequestURI() != "/v1/apps/example" {
 					t.Errorf("unexpected request %s %s", r.Method, r.URL)
 					w.WriteHeader(http.StatusBadRequest)
@@ -394,8 +404,16 @@ func TestCriticalCommandProcess(t *testing.T) {
 				}
 				fmt.Fprint(w, `{"name":"example","organization":{"slug":"owner","internal_numeric_id":42}}`)
 			}))
-			t.Setenv("FLY_FLAPS_BASE_URL", server.URL)
-			opts.Transport = nil
+			// Exercise the default Machines API URL while keeping every dial local.
+			tr := server.Client().Transport.(*http.Transport)
+			tr.TLSClientConfig.ServerName = server.Certificate().DNSNames[0]
+			tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if addr != "api.machines.dev:443" {
+					return nil, fmt.Errorf("unexpected dial to %s", addr)
+				}
+				return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
+			}
+			opts.Transport = tr
 		}
 		flapsClient, err := flapsutil.NewClientWithOptions(ctx, opts)
 		require.NoError(t, err)
@@ -426,6 +444,11 @@ func TestCriticalCommandProcess(t *testing.T) {
 		require.NotContains(t, stdout+stderr, "test-token")
 		require.Equal(t, map[string]int{"shell-create": 1, "shell-wait": 1}[tc.Mode], mutations)
 		require.Equal(t, map[string]int{"shell-get": 1, "shell-wait": 1}[tc.Mode], lookups)
+	case "eof-manifest":
+		require.EqualValues(t, 4, requests.Load(), stderr)
+		require.EqualValues(t, 1, machineLists.Load(), stderr)
+		require.Contains(t, stderr, "reached Machine list")
+		require.Zero(t, mutations)
 	case "eof-normal", "eof-once", "eof-recovered", "eof-failed":
 		require.Equal(t, min(closures+1, 4), requests.Load(), "org calls %d: %s", orgLookups, stderr)
 		require.Zero(t, mutations)
