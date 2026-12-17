@@ -43,7 +43,14 @@ type criticalCommandCase struct {
 }
 
 func TestCriticalCommandsCLI(t *testing.T) {
+	const memory = "aborted: could not reserve resource for machine: insufficient memory available to fulfill request on the current host."
+	const recovery = memory + "\nFind the source volume with `flyctl volumes list -a example`." +
+		"\nFork a copy with `flyctl volumes fork VOLUME_ID -a example`." +
+		"\nA snapshot may be missing the latest writes."
 	cases := []criticalCommandCase{
+		{Name: "start preserves volume recovery advice", Args: []string{"machine", "start", "one", "-a", "example"}, Mode: "start-volume", Code: 1, Error: recovery},
+		{Name: "start without volume recovery advice", Args: []string{"machine", "start", "one", "-a", "example"}, Mode: "start-volume", Code: 1, Error: memory},
+		{Name: "start with a volume succeeds", Args: []string{"machine", "start", "one", "-a", "example"}, Mode: "start-volume", Output: "one has been started"},
 		{Name: "restart argument overrides environment", Args: []string{"apps", "restart", "requested"}, Mode: "lookup-refused", App: "requested", EnvApp: "env-app", ConfigApp: "cfg-app", Code: 1, Error: `Selected app "requested" (command argument).`},
 		{Name: "deploy uses manifest app over config", Args: []string{"deploy", "--from-manifest", "deploy.json"}, Mode: "lookup-refused", App: "manifest-app", ConfigApp: "cfg-app", Code: 1, Error: `Selected app "manifest-app" (--from-manifest).`},
 		{Name: "ssh refused on selected app", Args: []string{"ssh", "console", "--app", "flag-app", "--access-token", "flag-fixture"}, Mode: "lookup-refused", App: "flag-app", EnvApp: "env-app", ConfigApp: "cfg-app", Code: 1, Error: `Selected app "flag-app" (--app).
@@ -364,8 +371,42 @@ func TestCriticalCommandProcess(t *testing.T) {
 		require.NoError(t, err)
 		ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
 	}
+	const machinePath = "/v1/apps/example/machines/one"
+	var startRequests []string
+	if tc.Mode == "start-volume" {
+		transport := appLookupTransport(func(r *http.Request) (*http.Response, error) {
+			status, body := http.StatusOK, "{}"
+			request := r.Method + " " + r.URL.Path
+			startRequests = append(startRequests, request)
+			switch request {
+			case "GET " + machinePath:
+				body = `{"id":"one","state":"stopped","host_status":"ok","version":"v1","config":{"mounts":[{"volume":"vol_one","path":"/data"}]}}`
+			case "POST " + machinePath + "/lease":
+				body = `{"data":{"nonce":"held","version":"v1"}}`
+			case "POST " + machinePath + "/start":
+				require.Equal(t, []string{"held"}, r.Header[flaps.NonceHeader])
+				if tc.Error != "" {
+					status, body = http.StatusConflict, fmt.Sprintf(`{"error":%q}`, tc.Error)
+				}
+			}
+
+			return &http.Response{Request: r, StatusCode: status, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+		})
+		flapsClient, err := flaps.NewWithOptions(ctx, flaps.NewClientOpts{Transport: transport})
+		require.NoError(t, err)
+		ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
+	}
 	stdout, stderr, code := capture(ctx, t, tc.Args...)
 	switch tc.Mode {
+	case "start-volume":
+		require.Equal(t, []string{
+			"GET " + machinePath, "POST " + machinePath + "/lease",
+			"POST " + machinePath + "/start", "DELETE " + machinePath + "/lease",
+		}, startRequests)
+		require.NotContains(t, stdout+stderr, "machine clone")
+		if tc.Error != "" {
+			require.Empty(t, stdout)
+		}
 	case "revoke", "revoke-all-fail", "revoke-partial":
 		require.Equal(t, []string{"one", "two"}, revoked)
 		// Each failed token is named once, and only on stderr.
