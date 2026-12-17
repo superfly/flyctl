@@ -157,14 +157,17 @@ func depotBuildWithAttempt(ctx context.Context, streams *iostreams.IOStreams, op
 		opts.DepotProgress = new(DepotProgress)
 	}
 	image, retryable, err := attempt(ctx, streams, opts, dockerfilePath, buildState, scope, provisionTimeout)
-	if !retryable || contextEnded(ctx) {
+	retrying := retryable && !contextEnded(ctx)
+	recordDepotAttempt(ctx, 1, err, retryable, retrying)
+	if !retrying {
 		return image, err
 	}
 	firstStage := buildState.BuilderMeta.DepotConnectionStage
 	firstErr := err
 
 	fmt.Fprintln(streams.ErrOut, "Retrying the image build once with a fresh Depot build...")
-	image, _, err = attempt(ctx, streams, opts, dockerfilePath, buildState, scope, provisionTimeout)
+	image, retryable, err = attempt(ctx, streams, opts, dockerfilePath, buildState, scope, provisionTimeout)
+	recordDepotAttempt(ctx, 2, err, retryable, false)
 	// Once a worker reached readiness the first attempt may have run customer build steps.
 	acquireDeadline := firstStage != "ready" && errors.Is(err, errDepotWorkerDeadline)
 	bothHandshakes := firstStage == "tls_handshake" && buildState.BuilderMeta.DepotConnectionStage == "tls_handshake"
