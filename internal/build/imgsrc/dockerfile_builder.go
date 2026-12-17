@@ -234,7 +234,11 @@ func (*dockerfileBuilder) Run(ctx context.Context, dockerFactory *dockerClientFa
 		infoCtx, cancel := context.WithTimeoutCause(ctx, 10*time.Second, fmt.Errorf("fetching Docker server info: %w", context.DeadlineExceeded))
 		defer cancel()
 
+		infoCtx, infoSpan := tracing.GetTracer().Start(infoCtx, "docker.info", trace.WithAttributes(attribute.Bool("builder.remote", dockerFactory.IsRemote())))
+		defer infoSpan.End()
+		infoCtx, finishHTTP := observeBuilderHTTP(infoCtx, infoSpan)
 		info, err := docker.Info(infoCtx)
+		finishHTTP(err)
 		if err != nil {
 			tracing.RecordCancellation(infoCtx, span)
 		}

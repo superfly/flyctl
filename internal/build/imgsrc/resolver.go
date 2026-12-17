@@ -753,7 +753,9 @@ func heartbeat(ctx context.Context, client *dockerclient.Client, req *http.Reque
 	ctx, cancel := context.WithTimeoutCause(ctx, 10*time.Second, fmt.Errorf("sending remote builder heartbeat: %w", context.DeadlineExceeded))
 	defer cancel()
 
-	resp, err := client.HTTPClient().Do(req.Clone(ctx))
+	requestCtx, finishHTTP := observeBuilderHTTP(ctx, span)
+	resp, err := client.HTTPClient().Do(req.Clone(requestCtx))
+	finishHTTP(err)
 	if err != nil {
 		tracing.RecordError(ctx, span, err, "failed to check heartbeat")
 
