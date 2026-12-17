@@ -564,6 +564,7 @@ func (p *Provisioner) createBuilder(ctx context.Context, region, builderName str
 				return nil, err
 			}
 		}
+
 		return nil, backoff.Permanent(err)
 	}, backoff.WithMaxTries(5), backoff.WithBackOff(backoff.NewConstantBackOff(time.Second)))
 	if retErr != nil {

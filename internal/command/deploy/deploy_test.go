@@ -617,6 +617,7 @@ func TestDeployBuildkitWireguard(t *testing.T) {
 					if tc.missingApp && lookups == 1 {
 						return nil, errors.New("Could not find App")
 					}
+
 					return []flaps.App{{Name: "fly-builder-test", Organization: flaps.AppOrganizationInfo{Slug: "builder-org"}}}, nil
 				},
 			})
