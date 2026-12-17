@@ -133,7 +133,18 @@ func testVolumeFork(t *testing.T) {
 func testVolumeCreateFromDestroyedVolSnapshot(tt *testing.T) {
 	t := testLogger{tt}
 
-	f := testlib.NewTestEnvFromEnv(t)
+	// Keep the real test deadline visible to the harness during app cleanup.
+	f := testlib.NewTestEnvFromEnv(tt)
+	pollTimeout := func() time.Duration {
+		const limit = 5 * time.Minute
+		if deadline, ok := tt.Deadline(); ok {
+			// The sequential polls share a budget. Reserve time for app deletion.
+			remaining := time.Until(deadline) - 3*time.Minute
+			require.Positive(tt, remaining, "no time left for volume polling before cleanup")
+			return min(limit, remaining)
+		}
+		return limit
+	}
 	appName := f.CreateRandomAppMachines()
 	createRes := f.Fly("volume create test_destroy --size 1 --app %s --region %s --yes --json", appName, f.PrimaryRegion())
 	var vol *fly.Volume
@@ -153,8 +164,16 @@ func testVolumeCreateFromDestroyedVolSnapshot(tt *testing.T) {
 
 	f.Fly("m destroy --force %s", machine.ID)
 	require.EventuallyWithT(f, func(c *assert.CollectT) {
-		assert.Empty(c, f.Collect(c).MachinesList(appName))
-	}, 5*time.Minute, 10*time.Second, "machine %s never destroyed", machine.ID)
+		fc := f.Collect(c)
+		if !assert.Empty(c, fc.MachinesList(appName)) {
+			return
+		}
+		// The volume can still be detaching after the Machine disappears.
+		var current fly.Volume
+		fc.Fly("volume show %s --app %s --json", vol.ID, appName).StdOutJSON(&current)
+		assert.Equal(c, vol.ID, current.ID)
+		assert.False(c, current.IsAttached())
+	}, pollTimeout(), 2*time.Second, "volume %s never detached from machine %s", vol.ID, machine.ID)
 
 	t.Logf("machine %s is destroyed; Snapshot volume %s", machine.ID, vol.ID)
 	f.Fly("volume snapshot create %s --app %s --json", vol.ID, appName)
@@ -182,8 +201,8 @@ func testVolumeCreateFromDestroyedVolSnapshot(tt *testing.T) {
 			lastSnapshotStatus = currentSnapshotStatus
 		}
 
-		assert.NotNil(c, snapshot)
-	}, 5*time.Minute, 5*time.Second, "snapshot never made it to created state")
+		assert.NotNil(c, snapshot, "volume %s snapshot status: %s", vol.ID, currentSnapshotStatus)
+	}, pollTimeout(), 5*time.Second, "snapshot never made it to created state")
 
 	// Now destroy a volume (remembering to specify the app name)
 	t.Logf("Destroy volume %s", vol.ID)
@@ -197,7 +216,7 @@ func testVolumeCreateFromDestroyedVolSnapshot(tt *testing.T) {
 		if assert.Len(t, ls, 1) {
 			assert.Contains(t, []string{"scheduling_destroy", "pending_destroy", "destroying", "destroyed"}, ls[0].State)
 		}
-	}, 5*time.Minute, 10*time.Second, "volume %s never made it to a destroy state", vol.ID)
+	}, pollTimeout(), 10*time.Second, "volume %s never made it to a destroy state", vol.ID)
 
 	ls := f.Fly("volume snapshot ls %s --json --app %s", vol.ID, appName)
 	var snapshots2 []*fly.VolumeSnapshot
@@ -218,5 +237,5 @@ func testVolumeCreateFromDestroyedVolSnapshot(tt *testing.T) {
 		if assert.Len(t, ls, 1) {
 			assert.Equal(t, "created", ls[0].State)
 		}
-	}, 5*time.Minute, 10*time.Second, "final volume %s never made it to created state", vol.ID)
+	}, pollTimeout(), 10*time.Second, "final volume %s never made it to created state", vol.ID)
 }
