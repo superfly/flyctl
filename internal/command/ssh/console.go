@@ -237,7 +237,7 @@ func runConsole(ctx context.Context) error {
 		return consoleFailure(ctx, "organization_lookup", err)
 	}
 
-	agentclient, dialer, err := agent.BringUpAgentOrgSlug(setupCtx, client, app.Organization.Slug, flapsutil.NetworkName(app), quiet(ctx))
+	agentclient, dialer, err := agent.BringUpAgentForOrg(setupCtx, client, app.Organization.Slug, org, flapsutil.NetworkName(app), quiet(ctx))
 	finishSetup(err)
 	if err != nil {
 		return consoleFailure(ctx, "agent_setup", err)
