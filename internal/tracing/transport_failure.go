@@ -83,7 +83,7 @@ func recordHTTPResponse(ctx context.Context, resp *http.Response) {
 	if !span.IsRecording() {
 		return
 	}
-	if resp.StatusCode >= 500 && resp.StatusCode <= 599 {
+	if resp.StatusCode >= 400 && resp.StatusCode <= 599 {
 		// The API can return a separate server trace. Link it without
 		// changing the current parent or copying arbitrary response headers.
 		remote := SpanContextFromHeaders(resp)

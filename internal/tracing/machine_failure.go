@@ -15,7 +15,8 @@ func MachineFailureSite(ctx context.Context, site string, err error) error {
 		return err
 	}
 	switch site {
-	case "scale.process_group", "scale.region", "scale.volumes", "scale.guest", "scale.plan", "scale.environment",
+	case "config.list", "config.rebuild", "config.release_missing", "config.release_error", "config.recovery", "config.platform",
+		"scale.process_group", "scale.region", "scale.volumes", "scale.guest", "scale.plan", "scale.environment",
 		"scale.non_interactive", "scale.confirm", "scale.leases", "scale.execute",
 		"machine.files", "machine.container", "machine.cache_disk", "machine.environment", "machine.metadata", "machine.services",
 		"machine.mounts", "machine.image", "machine.autostop", "machine.no_changes", "machine.non_interactive", "machine.confirm",

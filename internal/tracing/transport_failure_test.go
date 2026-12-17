@@ -92,16 +92,19 @@ func TestHTTPFailureLink(t *testing.T) {
 	rec := tracetest.NewSpanRecorder()
 	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
 	defer tp.Shutdown(context.Background())
-	for _, id := range []string{"private text", "aabbccddeeff00112233445566778899"} {
+	for _, tc := range []struct {
+		status int
+		id     string
+	}{{500, "private text"}, {500, "aabbccddeeff00112233445566778899"}, {422, "aabbccddeeff00112233445566778899"}, {200, "aabbccddeeff00112233445566778899"}} {
 		ctx, span := tp.Tracer("test").Start(t.Context(), "request")
 		h := http.Header{}
-		h.Set(HeaderFlyTraceId, id)
+		h.Set(HeaderFlyTraceId, tc.id)
 		h.Set(HeaderFlySpanId, "1234567890abcdef")
-		recordHTTPResponse(ctx, &http.Response{StatusCode: 500, Header: h})
+		recordHTTPResponse(ctx, &http.Response{StatusCode: tc.status, Header: h})
 		span.End()
 	}
 	s := rec.Ended()
-	if len(s[0].Links()) != 0 || len(s[1].Links()) != 1 || s[1].Links()[0].SpanContext.SpanID().String() != "1234567890abcdef" || s[1].Parent().IsValid() {
+	if len(s[0].Links()) != 0 || len(s[1].Links()) != 1 || len(s[2].Links()) != 1 || len(s[3].Links()) != 0 || s[1].Links()[0].SpanContext.SpanID().String() != "1234567890abcdef" || s[1].Parent().IsValid() {
 		t.Fatal("unexpected server correlation")
 	}
 }
