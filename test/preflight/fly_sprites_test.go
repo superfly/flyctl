@@ -35,15 +35,24 @@ const staleSpriteAge = 30 * time.Minute
 //
 // The test env passes its token in FLY_ACCESS_TOKEN, so every command also
 // exchanges it for a Sprites API token and revokes that when it exits.
+//
+// The org decides which kind of sprite it gets. With
+// FLY_PREFLIGHT_TEST_SPRITES_2=true the test fails unless it got a Sprites 2
+// one, so that an org or token set up wrong can't pass for coverage of it.
 func TestSprites(t *testing.T) {
 	f := testlib.NewTestEnvFromEnv(t)
 	if f.VMSize != "" {
 		t.Skip("sprites have no VM size to vary")
 	}
 
+	wantSprites2 := os.Getenv("FLY_PREFLIGHT_TEST_SPRITES_2") == "true"
+
 	// Sprites commands mint their API token from a macaroon. A user token
 	// (fo1_) can't do that, so the test can't run with one.
 	if len(tokens.Parse(os.Getenv("FLY_PREFLIGHT_TEST_ACCESS_TOKEN")).GetMacaroonTokens()) == 0 {
+		if wantSprites2 {
+			t.Fatal("sprites commands need a macaroon token, and FLY_PREFLIGHT_TEST_ACCESS_TOKEN has none")
+		}
 		t.Skip("sprites commands need a macaroon token, and FLY_PREFLIGHT_TEST_ACCESS_TOKEN has none")
 	}
 
@@ -75,12 +84,20 @@ func TestSprites(t *testing.T) {
 		assert.Equal(t, name, list.Sprites[0].Name)
 
 		var info struct {
-			Name string `json:"name"`
-			URL  string `json:"url"`
+			Name      string          `json:"name"`
+			URL       string          `json:"url"`
+			Discovery json.RawMessage `json:"discovery"`
 		}
-		f.Fly("sprites info %s -o %s --json", name, org).StdOutJSON(&info)
+		res := f.Fly("sprites info %s -o %s --json", name, org)
+		res.StdOutJSON(&info)
 		assert.Equal(t, name, info.Name)
 		assert.NotEmpty(t, info.URL)
+
+		// Only Sprites 2 has discovery.
+		f.Logf("testing a Sprites 2 sprite: %t", info.Discovery != nil)
+		if wantSprites2 {
+			require.NotNil(t, info.Discovery, "%s did not create a Sprites 2 sprite, or its discovery could not be read: %s", org, res.StdErrString())
+		}
 	})
 
 	t.Run("exec relays output and exit status", func(t *testing.T) {
@@ -157,8 +174,22 @@ func TestSprites(t *testing.T) {
 		f.Fly("sprites destroy %s -o %s --yes --json", name, org).StdOutJSON(&destroyed)
 		assert.True(t, destroyed.Destroyed)
 
-		res := f.FlyAllowExitFailure("sprites info %s -o %s", name, org)
-		assert.NotEqual(t, 0, res.ExitCode(), "the sprite is still there after destroy")
+		// Sprites 2 cleans up in the background once it has accepted the
+		// destroy, and reports the sprite as deleting until it is gone.
+		res := f.FlyAllowExitFailure("sprites info %s -o %s --json", name, org)
+		if res.ExitCode() == 0 {
+			var info struct {
+				Status string `json:"status"`
+			}
+			res.StdOutJSON(&info)
+			require.Equal(t, "deleting", info.Status, "the sprite is still there after destroy")
+		}
+
+		require.EventuallyWithT(t, func(c *assert.CollectT) {
+			res := f.Collect(c).FlyAllowExitFailure("sprites info %s -o %s", name, org)
+			assert.NotEqual(c, 0, res.ExitCode(), "the sprite is still there after destroy")
+			assert.Contains(c, res.StdErrString(), "sprite not found")
+		}, 2*time.Minute, 2*time.Second)
 	})
 }
 
