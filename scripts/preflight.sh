@@ -160,6 +160,11 @@ if [[ -n "$group" ]]; then
     # Keep a short ceiling so new serial waits and live-resource hangs fail fast
     # instead of turning one bad preflight into a 15-minute CI tail.
     test_timeout=5m
+    if [[ "$group" == "volume" || "$group" == "bluegreen" ]]; then
+        # Snapshot polling and the initial deploy can each take 5m on
+        # their own. Leave room for setup, assertions and app cleanup.
+        test_timeout=10m
+    fi
     if [[ "$group" == "postgres" ]]; then
         # A timed-out create and its cleanup can each take 5m. Leave room
         # for a retry plus the 3m reserved for assertions and final cleanup.
