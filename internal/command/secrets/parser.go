@@ -19,8 +19,16 @@ func parseSecrets(reader io.Reader) (map[string]string, error) {
 	parsedKey := ""
 	parsedVal := strings.Builder{}
 
+	firstLine := true
 	for scanner.Scan() {
 		line := scanner.Text()
+		if firstLine {
+			// Editors on Windows may save the file with a UTF-8 byte order
+			// mark; without this it becomes part of the first secret's name
+			// (or stops a leading comment from being skipped).
+			line = strings.TrimPrefix(line, "\ufeff")
+			firstLine = false
+		}
 		switch parserState {
 		case parserStateSingleline:
 			// Skip comments and empty lines
@@ -33,6 +41,12 @@ func parseSecrets(reader io.Reader) (map[string]string, error) {
 				return nil, fmt.Errorf("Secrets must be provided as NAME=VALUE pairs (%s is invalid)", line)
 			}
 			key = strings.TrimSpace(key)
+			// Shell-style .env files prefix assignments with "export "; the
+			// secret's name is what follows it. A secret actually named
+			// "export" has no space before its "=", so it is unaffected.
+			if strings.HasPrefix(key, "export ") || strings.HasPrefix(key, "export\t") {
+				key = strings.TrimSpace(key[len("export"):])
+			}
 			value = strings.TrimLeft(value, " \t")
 			if first, ok := strings.CutPrefix(value, `"""`); ok {
 				if before, closed := cutTripleQuote(first); closed {
