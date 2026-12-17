@@ -48,6 +48,7 @@ jobs:
           - misc
           - harness
           - apps-process-groups
+          - sprites-2
     steps:
       - uses: actions/checkout@v7.0.1
       - uses: actions/setup-go@v7
@@ -81,9 +82,11 @@ jobs:
         # Keep running the offline harness tests for those contributions.
         if: ${{ matrix.group == 'harness' || github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
         env:
-          # Use user token if available (required for deploy token tests), otherwise fall back to limited token
-          FLY_PREFLIGHT_TEST_ACCESS_TOKEN: ${{ secrets.FLYCTL_PREFLIGHT_CI_USER_TOKEN || secrets.FLYCTL_PREFLIGHT_CI_FLY_API_TOKEN }}
-          FLY_PREFLIGHT_TEST_FLY_ORG: flyctl-ci-preflight
+          # Use user token if available (required for deploy token tests), otherwise fall back to limited token.
+          # sprites-2 runs in an org of its own, whose new sprites are Sprites 2, with that org's token. It never
+          # falls back to the others, so a missing secret fails the shard.
+          FLY_PREFLIGHT_TEST_ACCESS_TOKEN: ${{ matrix.group != 'sprites-2' && (secrets.FLYCTL_PREFLIGHT_CI_USER_TOKEN || secrets.FLYCTL_PREFLIGHT_CI_FLY_API_TOKEN) || secrets.FLYCTL_PREFLIGHT_CI_SPRITES_2_TOKEN }}
+          FLY_PREFLIGHT_TEST_FLY_ORG: ${{ matrix.group == 'sprites-2' && 'flyctl-ci-preflight-sprites-2' || 'flyctl-ci-preflight' }}
           FLY_PREFLIGHT_TEST_FLY_REGIONS: ${{ inputs.region }}
           FLY_PREFLIGHT_TEST_REGION_OFFSET: ${{ strategy.job-index }}
           FLY_PREFLIGHT_TEST_NO_PRINT_HISTORY_ON_FAIL: 'true'
