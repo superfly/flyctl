@@ -3,6 +3,8 @@ package agent
 import (
 	"encoding/json"
 	"errors"
+
+	"github.com/superfly/flyctl/wg"
 )
 
 var (
@@ -13,10 +15,11 @@ var (
 // ErrorDiagnosticsResponse is sent only for commands that opt into diagnostic replies.
 // Message remains local to the agent protocol; tracing uses only bounded fields.
 type ErrorDiagnosticsResponse struct {
-	Message        string `json:"message"`
-	Operation      string `json:"operation"`
-	Reason         string `json:"reason"`
-	HTTPStatusCode int    `json:"http_status_code,omitempty"`
+	Message        string          `json:"message"`
+	Operation      string          `json:"operation"`
+	Reason         string          `json:"reason"`
+	HTTPStatusCode int             `json:"http_status_code,omitempty"`
+	Trace          *wg.TunnelTrace `json:"trace,omitempty"`
 }
 
 type diagnosticError struct{ detail ErrorDiagnosticsResponse }

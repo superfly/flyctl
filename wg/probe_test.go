@@ -110,12 +110,19 @@ func TestProbeAfterGatewayLostSession(t *testing.T) {
 	require.False(t, tunnel.retryProbeHandshake(ctx))
 
 	reset()
-	_, err = tunnel.Probe(ctx)
+	first, failed := WithTunnelTrace(ctx, testTraceparent)
+	_, err = tunnel.Probe(first)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.True(t, failed.DNSDial.Failed)
+	require.Zero(t, failed.DNSExchange.Start)
+	require.NotNil(t, failed.LastHandshake)
+	require.Positive(t, *failed.LastHandshake)
 	require.NotZero(t, tunnel.lastProbeTimeout)
 	require.Zero(t, tunnel.lastProbeHandshake, "a timeout alone should not send anything")
-	_, err = tunnel.Probe(ctx)
+	second, recovered := WithTunnelTrace(ctx, testTraceparent)
+	_, err = tunnel.Probe(second)
 	require.NoError(t, err)
+	require.True(t, recovered.HandshakeRetry)
 	require.NotZero(t, tunnel.lastProbeHandshake)
 }
 
@@ -174,9 +181,9 @@ func localProbeTunnel(t *testing.T) *Tunnel {
 	sink, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sink.Close() })
-	_, priv := testKeypair(t)
+	pub, priv := testKeypair(t)
 	gwPub, _ := testKeypair(t)
-	state := &WireGuardState{LocalPrivate: priv, Peer: fly.CreatedWireGuardPeer{Pubkey: gwPub, Peerip: "fdaa:1:1::101"}}
+	state := &WireGuardState{LocalPublic: pub, LocalPrivate: priv, Peer: fly.CreatedWireGuardPeer{Pubkey: gwPub, Peerip: "fdaa:1:1::101"}}
 	// Keep DNS inside the tunnel's own TCP stack.
 	cfg := state.TunnelConfig()
 	cfg.DNS = cfg.LocalNetwork.IP

@@ -143,6 +143,11 @@ func dialGatewayWebsocket(dialCtx, lifetimeCtx context.Context, endpoint, server
 		subprotocols = []string{wsBinarySubprotocol}
 	}
 
+	tr := tunnelTrace(dialCtx)
+	if tr != nil {
+		header.Set("traceparent", tr.parent)
+		tr.Upgrade.Start = time.Now()
+	}
 	ws, response, err := websocket.Dial(dialCtx, rurl, &websocket.DialOptions{ // nolint: bodyclose
 		HTTPClient: &http.Client{
 			Transport: &http.Transport{
@@ -159,6 +164,9 @@ func dialGatewayWebsocket(dialCtx, lifetimeCtx context.Context, endpoint, server
 		HTTPHeader:   header,
 		Subprotocols: subprotocols,
 	})
+	if tr != nil {
+		tr.Upgrade.Finish(err)
+	}
 	if err != nil {
 		if response != nil {
 			err = &handshakeError{cause: err, status: response.StatusCode}
