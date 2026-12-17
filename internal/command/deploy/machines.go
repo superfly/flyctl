@@ -827,20 +827,20 @@ func (md *machineDeployment) setImg(ctx context.Context) error {
 	}
 	ctx = requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID))
 	release, err := uiexutil.LatestRelease(ctx, md.uiexClient, md.app.Name)
-	// A restart clones existing Machine configs. Don't promote an image
-	// from a failed Compose deploy that never reached those Machines.
-	if err == nil && incompleteComposeRelease(release) && md.needsPreviousComposeRelease(release) {
-		release, err = md.uiexClient.GetCurrentRelease(ctx, md.app.Name)
+	if err == nil && release != nil {
+		md.img, md.composeProjectImage, err = md.restartImage(ctx, release)
+		if md.img != "" || errors.Is(err, errUnknownComposeImage) {
+			return err
+		}
 	}
-	if err == nil && release != nil && release.ImageRef != "" {
-		md.img = release.ImageRef
-		md.composeProjectImage = release.Config.Build.ComposeProjectImage
-
-		return nil
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	if err == nil {
 		err = errors.New("app has no current release")
 	}
+	var image string
+	var containers, mixed bool
 	for _, lm := range md.machineSet.GetMachines() {
 		// An unreachable host may only provide an incomplete config.
 		m := lm.Machine()
@@ -848,7 +848,18 @@ func (md *machineDeployment) setImg(ctx context.Context) error {
 			(len(m.Config.Containers) > 0 && awaitingCutover(m)) {
 			continue
 		}
-		md.img = m.Config.Image
+		if image == "" {
+			image = m.Config.Image
+		}
+		containers = containers || len(m.Config.Containers) > 0
+		mixed = mixed || image != m.Config.Image
+	}
+	if image != "" {
+		// Without release history, Machine ordering cannot resolve a partial rollout.
+		if mixed && containers && !md.usesMachineConfig() {
+			return fmt.Errorf("could not determine the Compose release image from Machines with different images: %w", err)
+		}
+		md.img = image
 
 		return nil
 	}

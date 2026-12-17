@@ -43,6 +43,7 @@ func TestReleaseConfig(t *testing.T) {
 	}{
 		{`{"app":"legacy","build":{}}`, true},
 		{`{"app":"legacy","build":{"compose":{}}}`, false},
+		{`{"app":"reconstructed"}`, false},
 		{`{}`, false},
 		{`null`, false},
 		{`"unrecognized"`, false},

@@ -73,14 +73,15 @@ type ReleaseConfig struct {
 func (c *ReleaseConfig) UnmarshalJSON(data []byte) error {
 	var cfg struct {
 		App   string `json:"app"`
-		Build struct {
+		Build *struct {
 			ReleaseBuild
 			Compose *struct{} `json:"compose"`
 		} `json:"build"`
 	}
 	// Other release consumers do not require a parseable app config.
 	*c = ReleaseConfig{}
-	if err := json.Unmarshal(data, &cfg); err == nil {
+	// A Machine-derived config can include app but omit build entirely.
+	if err := json.Unmarshal(data, &cfg); err == nil && cfg.Build != nil {
 		c.Build = cfg.Build.ReleaseBuild
 		c.NonCompose = cfg.App != "" && cfg.Build.Compose == nil && c.Build.ComposeProjectImage == nil
 	}

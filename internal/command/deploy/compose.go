@@ -116,6 +116,8 @@ func selectComposeSource(ctx context.Context, cfg *appconfig.Config) (composeSou
 	return composeSource{image: primary.Image}, nil
 }
 
+var errUnknownComposeImage = errors.New("cannot determine the previous Compose console image. Deploy once with --dockerfile Dockerfile for project tools or --image <service-image> for a prebuilt service")
+
 // An ephemeral console uses the release image even without console_command.
 // Preserve a separate project image without guessing from today's service tags.
 func keepComposeConsoleImage(ctx context.Context, appName string) (bool, error) {
@@ -127,43 +129,105 @@ func keepComposeConsoleImage(ctx context.Context, appName string) (bool, error) 
 	if err != nil {
 		return false, fmt.Errorf("checking the previous Compose release image: %w", err)
 	}
-	// A release may be created before any app Machine is updated. Prefer
-	// actual Machines if a partial deploy got that far, including when only
-	// the final status update failed.
+
+	var machines []*fly.Machine
 	if incompleteComposeRelease(release) {
-		if keep, err := composeMachineImage(ctx, appName, release); err != nil {
-			return false, err
-		} else if keep != nil {
-			return *keep, nil
-		}
-		release, err = client.GetCurrentRelease(ctx, appName)
+		machines, err = flapsutil.ClientFromContext(ctx).List(ctx, appName, "")
 		if ctx.Err() != nil {
 			return false, ctx.Err()
 		}
 		if err != nil {
-			return false, fmt.Errorf("checking the last completed Compose release: %w", err)
+			return false, fmt.Errorf("checking deployed Compose Machines: %w", err)
+		}
+		release, err = deployedComposeRelease(ctx, client, appName, release, machines)
+		if err != nil {
+			return false, err
 		}
 	}
 	if release == nil || appImage(ctx, appName, release.ImageRef) == nil {
 		return false, nil
 	}
-	if keep := release.Config.Build.ComposeProjectImage; keep != nil {
-		return *keep, nil
-	}
-	keep, err := composeMachineImage(ctx, appName, release)
-	if err != nil {
-		return false, err
-	}
-	// A restart can reconstruct the config from Machines without [build].
-	// Use the saved config only when no Machine records the previous image.
-	if keep == nil && release.Config.NonCompose {
-		return false, nil
-	}
-	if keep == nil {
-		return false, errors.New("cannot determine the previous Compose console image. Deploy once with --dockerfile Dockerfile for project tools or --image <service-image> for a prebuilt service")
+	if role := release.Config.Build.ComposeProjectImage; role != nil {
+		return *role, nil
 	}
 
-	return *keep, nil
+	// A completed release may have scaled to zero. Retained records can
+	// still identify its image, but never count them for failed rollouts.
+	if !incompleteComposeRelease(release) && release.ID != "" {
+		query := url.Values{
+			"metadata." + fly.MachineConfigMetadataKeyFlyReleaseId: {release.ID},
+			"include_deleted": {"true"},
+		}
+		machines, err = flapsutil.ClientFromContext(ctx).List(ctx, appName, query.Encode())
+		if ctx.Err() != nil {
+			return false, ctx.Err()
+		}
+		if err != nil {
+			return false, fmt.Errorf("checking the previous Compose service images: %w", err)
+		}
+	}
+	if role := composeMachineImage(release, machines); role != nil {
+		return *role, nil
+	}
+	if release.Config.NonCompose {
+		return false, nil
+	}
+
+	return false, errUnknownComposeImage
+}
+
+// A rollout can reach Machines and lose its final status update. If a later
+// attempt also fails, the last completed release can predate the deployed one.
+func deployedComposeRelease(ctx context.Context, client uiexutil.Client, appName string, latest *uiex.Release, machines []*fly.Machine) (*uiex.Release, error) {
+	deployed := make(map[string]bool)
+	for _, m := range machines {
+		if m == nil || !m.IsFlyAppsPlatform() || temporaryDeployMachine(m) || awaitingCutover(m) {
+			continue
+		}
+		if m.Config == nil && len(m.GetConfig().Containers) == 0 {
+			continue
+		}
+		id := m.GetMetadataByKey(fly.MachineConfigMetadataKeyFlyReleaseId)
+		if id == "" {
+			continue
+		}
+		if id == latest.ID {
+			return latest, nil
+		}
+		deployed[id] = true
+	}
+	current, err := client.GetCurrentRelease(ctx, appName)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err != nil && len(deployed) == 0 {
+		return nil, fmt.Errorf("checking the last completed Compose release: %w", err)
+	}
+	if err == nil && current != nil {
+		delete(deployed, current.ID)
+	}
+	if len(deployed) == 0 {
+		return current, nil
+	}
+
+	// The API orders releases newest first. Match actual IDs, since a
+	// Machine can lack a version and concurrent releases can share one.
+	const historyLimit = 25
+	history, err := client.ListReleases(ctx, appName, historyLimit)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err != nil {
+		return nil, fmt.Errorf("checking Compose release history: %w: %w", err, errUnknownComposeImage)
+	}
+	for i, r := range history {
+		if r.Status == "complete" || deployed[r.ID] {
+			return &history[i], nil
+		}
+	}
+	// Don't guess from Machine order if neither the deployed nor the
+	// completed release is in the bounded history.
+	return nil, errUnknownComposeImage
 }
 
 func appImage(ctx context.Context, appName, image string) reference.Named {
@@ -207,40 +271,57 @@ func temporaryDeployMachine(m *fly.Machine) bool {
 		m.HasProcessGroup(fly.MachineProcessGroupFlyAppTestMachineCommand) || m.GetMetadataByKey("fly_canary") == "true"
 }
 
-func (md *machineDeployment) needsPreviousComposeRelease(release *uiex.Release) bool {
-	compose := release.Config.Build.ComposeProjectImage != nil || (md.appConfig.Build != nil && md.appConfig.Build.Compose != nil)
+// A machine_config can also define multiple containers without Compose.
+func (md *machineDeployment) usesMachineConfig() bool {
+	cfg := md.appConfig
+
+	return cfg != nil && (cfg.Build == nil || cfg.Build.Compose == nil) &&
+		(cfg.MachineConfig != "" || (cfg.Experimental != nil && cfg.Experimental.MachineConfig != ""))
+}
+
+// Restarts clone the deployed Machines. A config reconstructed from them
+// can lack [build], so save the image choice while the evidence is available.
+func (md *machineDeployment) restartImage(ctx context.Context, release *uiex.Release) (string, *bool, error) {
+	role := release.Config.Build.ComposeProjectImage
+	if (role != nil && !incompleteComposeRelease(release)) || (role == nil && md.usesMachineConfig()) {
+		return release.ImageRef, role, nil
+	}
+
+	compose := role != nil || (md.appConfig != nil && md.appConfig.Build != nil && md.appConfig.Build.Compose != nil)
+	var machines []*fly.Machine
 	for _, lm := range md.machineSet.GetMachines() {
 		m := lm.Machine()
-		if composeReleaseMachine(m, release) {
-			return false
-		}
-		// A config reconstructed from Machines may lack its build settings.
+		machines = append(machines, m)
 		if mc := m.GetConfig(); mc != nil && len(mc.Containers) > 0 {
 			compose = true
 		}
 	}
+	if !compose {
+		return release.ImageRef, nil, nil
+	}
+	if incompleteComposeRelease(release) {
+		var err error
+		release, err = deployedComposeRelease(ctx, md.uiexClient, md.app.Name, release, machines)
+		if err != nil || release == nil {
+			return "", nil, err
+		}
+	}
+	role = release.Config.Build.ComposeProjectImage
+	if role == nil {
+		role = composeMachineImage(release, machines)
+	}
 
-	return compose
+	return release.ImageRef, role, nil
 }
 
-// Return nil if no app Machine, including a retained one, records the choice.
-func composeMachineImage(ctx context.Context, appName string, release *uiex.Release) (*bool, error) {
-	if release.ID == "" {
-		return nil, nil
-	}
-	query := url.Values{
-		"metadata." + fly.MachineConfigMetadataKeyFlyReleaseId: {release.ID},
-		"include_deleted": {"true"},
-	}
-	machines, err := flapsutil.ClientFromContext(ctx).List(ctx, appName, query.Encode())
-	if ctx.Err() != nil {
-		return nil, ctx.Err()
-	}
+// Older releases don't record the image choice. All usable Machines from
+// the selected release must agree before a restart can persist that choice.
+func composeMachineImage(release *uiex.Release, machines []*fly.Machine) *bool {
+	previous, err := reference.ParseNormalizedNamed(release.ImageRef)
 	if err != nil {
-		return nil, fmt.Errorf("checking the previous Compose service images: %w", err)
+		return nil
 	}
-	previous := appImage(ctx, appName, release.ImageRef)
-	var keep *bool
+	var role *bool
 	for _, m := range machines {
 		if !composeReleaseMachine(m, release) {
 			continue
@@ -249,18 +330,23 @@ func composeMachineImage(ctx context.Context, appName string, release *uiex.Rele
 		if m.Config == nil && len(mc.Containers) == 0 {
 			continue
 		}
-		if previous == nil || len(mc.Containers) == 0 {
-			return new(false), nil
-		}
+		project := len(mc.Containers) > 0
 		for _, c := range mc.Containers {
-			if c == nil || c.Image == "" || c.Image == mc.Image || matchesComposeImage(previous, c.Image) {
-				return new(false), nil
+			if c == nil || c.Image == "" {
+				return nil
+			}
+			if c.Image == mc.Image || matchesComposeImage(previous, c.Image) {
+				project = false
+				break
 			}
 		}
-		keep = new(true)
+		if role != nil && *role != project {
+			return nil
+		}
+		role = new(project)
 	}
 
-	return keep, nil
+	return role
 }
 
 // Classify the actual deployment image, including --image and manifest
