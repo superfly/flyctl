@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
@@ -13,18 +14,22 @@ import (
 	"github.com/superfly/flyctl/iostreams"
 )
 
+// Ensure cleanup survives cancellation and each request has time for the server to respond.
 func TestEphemeralCleanupAfterCancellation(t *testing.T) {
 	streams, _, _, stderr := iostreams.Test()
 	ctx, cancel := context.WithCancel(iostreams.NewContext(t.Context(), streams))
 	defer cancel()
 	var calls []string
+	var stopCtx context.Context
 	client := &mock.FlapsClient{
 		StopFunc: func(ctx context.Context, app string, in fly.StopMachineInput, _ string) error {
 			if err := ctx.Err(); err != nil {
 				return err
 			}
-			_, hasDeadline := ctx.Deadline()
+			stopCtx = ctx
+			deadline, hasDeadline := ctx.Deadline()
 			require.True(t, hasDeadline)
+			require.Greater(t, time.Until(deadline), in.Timeout.Duration)
 			require.Equal(t, "app", app)
 			require.Equal(t, "m1", in.ID)
 			calls = append(calls, "stop")
@@ -32,7 +37,10 @@ func TestEphemeralCleanupAfterCancellation(t *testing.T) {
 			return nil
 		},
 		WaitFunc: func(ctx context.Context, app string, id string, _ ...flaps.WaitOption) error {
+			require.ErrorIs(t, stopCtx.Err(), context.Canceled)
 			require.NoError(t, ctx.Err())
+			_, hasDeadline := ctx.Deadline()
+			require.True(t, hasDeadline)
 			require.Equal(t, "app", app)
 			require.Equal(t, "m1", id)
 			calls = append(calls, "wait")
