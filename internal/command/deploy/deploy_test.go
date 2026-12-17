@@ -572,6 +572,7 @@ func TestDeployBuildkitWireguard(t *testing.T) {
 		{name: "image flag", flags: []string{"--wg=false", "--buildkit-image=custom/buildkit"}, wantAdvice: "omit --buildkit and --buildkit-image and unset BUILDKIT_IMAGE to use the HTTPS remote builder with --wg=false"},
 		{name: "enabled by default", flags: []string{"--buildkit"}, wantLookup: true},
 		{name: "missing builder retry", flags: []string{"--buildkit"}, wantLookup: true, missingApp: true},
+		{name: "missing custom builder retry", imageEnv: "custom/buildkit", wantLookup: true, missingApp: true},
 		{name: "direct connection", flags: []string{"--buildkit", "--wg=false"}, direct: true},
 		{name: "failed direct connection", flags: []string{"--buildkit", "--wg=false"}, direct: true, infoErr: errors.New("direct endpoint unavailable")},
 	} {
