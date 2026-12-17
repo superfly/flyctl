@@ -110,7 +110,9 @@ func DeploySecrets(ctx context.Context, appName string, args DeploymentArgs) err
 
 	// It would be confusing for setting secrets to deploy the current fly.toml file.
 	// Instead, we always grab the currently deployed app config
-	cfg, err := appconfig.FromRemoteApp(ctx, app.Name)
+	cfg, err := tracing.WorkflowStep(ctx, "load_configuration", func(ctx context.Context) (*appconfig.Config, error) {
+		return appconfig.FromRemoteApp(ctx, app.Name)
+	})
 	if err != nil {
 		return tracing.MachineFailureSite(ctx, "secrets.config", fmt.Errorf("error loading appv2 config: %w", err))
 	}
