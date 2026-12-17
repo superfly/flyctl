@@ -28,6 +28,7 @@ type linkFake struct {
 	decisions   []string
 	tokenMisses int
 	createExit  int
+	createError string
 	id          string
 	approvalURL *string
 }
@@ -47,6 +48,12 @@ func fakeLinkCLI(t *testing.T, f linkFake) (calls func() []string) {
 		"_next":        "retrieve lsrq_1 --interval 2 --max-attempts 300",
 	})
 	require.NoError(t, err)
+	output := `{"type":"chunk","data":` + string(created) + `}
+{"type":"done","ok":true,"meta":{"command":"spend-request create","duration":"14ms"}}`
+	if f.createError != "" {
+		f.createExit = 1
+		output = `{"type":"error","ok":false,"error":{"code":"spend_request_rate_limited","message":"` + f.createError + `"}}`
+	}
 
 	dir := t.TempDir()
 	callsFile := filepath.Join(dir, "calls")
@@ -63,7 +70,7 @@ count() { n=$(cat "$1" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$1"; e
 case "$1 $2" in
 "spend-request create")
 	echo 'Creating spend request…' >&2
-	printf '%s\n' '`+string(created)+`'
+	printf '%s\n' '`+output+`'
 	exit `+strconv.Itoa(f.createExit)+` ;;
 "spend-request retrieve")
 	case "$*" in
@@ -75,7 +82,9 @@ case "$1 $2" in
 		fi ;;
 	*--interval=2*)
 		echo 'Waiting for approval…' >&2
-		sed -n "$(count '`+dir+`/waits')p" '`+decisions+`' ;;
+		decision=$(sed -n "$(count '`+dir+`/waits')p" '`+decisions+`')
+		case "$decision" in *'"code"'*) echo "$decision"; exit 1 ;; esac
+		echo "[$decision]" ;;
 	*) exit 3 ;;
 	esac ;;
 *) exit 3 ;;
@@ -293,6 +302,14 @@ func TestBuyWithLinkNotApproved(t *testing.T) {
 	fakeLinkCLI(t, linkFake{createExit: 1})
 	r = h.run(t, runBuy, "credits buy", "25", "--org", "acme", "--pay-with", "link", "--yes")
 	assert.EqualError(t, r.err, "link-cli failed: exit status 1. Nothing was charged")
+
+	fakeLinkCLI(t, linkFake{createError: "A matching spend request already exists: lsrq_1 (status: pending_approval)."})
+	r = h.run(t, runBuy, "credits buy", "25", "--org", "acme", "--pay-with", "link", "--yes")
+	assert.EqualError(t, r.err, "link-cli failed: A matching spend request already exists: lsrq_1 (status: pending_approval). Nothing was charged")
+
+	fakeLinkCLI(t, linkFake{decisions: []string{`{"code":"NOT_FOUND","message":"Spend request lsrq_1 not found"}`}})
+	r = h.run(t, runBuy, "credits buy", "25", "--org", "acme", "--pay-with", "link", "--yes")
+	assert.EqualError(t, r.err, "link-cli failed: Spend request lsrq_1 not found. Nothing was charged")
 
 	fakeLinkCLI(t, linkFake{decisions: []string{approved}, tokenMisses: 99})
 	r = h.run(t, runBuy, "credits buy", "25", "--org", "acme", "--pay-with", "link", "--yes")

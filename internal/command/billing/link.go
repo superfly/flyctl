@@ -2,6 +2,7 @@ package billing
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -226,11 +227,26 @@ func runLink(ctx context.Context, path string, errOut io.Writer, args ...string)
 	stdout, runErr := cmd.Output()
 
 	var request spendRequest
+	var message string
 	dec := json.NewDecoder(bytes.NewReader(stdout))
 	for {
 		var value json.RawMessage
 		if dec.Decode(&value) != nil {
 			break
+		}
+
+		// --format jsonl wraps each value and error in an envelope; --format json prints them bare.
+		var line struct {
+			Type    string                   `json:"type"`
+			Data    json.RawMessage          `json:"data"`
+			Message string                   `json:"message"`
+			Error   struct{ Message string } `json:"error"`
+		}
+		if json.Unmarshal(value, &line) == nil {
+			message = cmp.Or(line.Error.Message, line.Message, message)
+			if line.Type == "chunk" {
+				value = line.Data
+			}
 		}
 
 		var items []spendRequest
@@ -257,6 +273,9 @@ func runLink(ctx context.Context, path string, errOut io.Writer, args ...string)
 		}
 	}
 
+	if runErr != nil && message != "" {
+		return request, fmt.Errorf("link-cli failed: %s. Nothing was charged", strings.TrimSuffix(message, "."))
+	}
 	if runErr != nil {
 		return request, fmt.Errorf("link-cli failed: %w. Nothing was charged", runErr)
 	}
