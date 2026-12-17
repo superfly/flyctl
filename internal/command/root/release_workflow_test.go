@@ -186,6 +186,7 @@ func checkReleaseArchives(t *testing.T, capture, verify string, inputs map[strin
 		if err != nil {
 			t.Logf("%s", out)
 		}
+
 		return err
 	}
 	require.NoError(t, run(capture, ""))
