@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -503,9 +504,50 @@ func TestNudgeTowardsDeployNonInteractive(t *testing.T) {
 	})
 }
 
-// A 404 from the deploy nudge's lookup already answers whether the name is
-// free. Asking again is the same GET, and flaps spends about five seconds on
-// every 404, so only other outcomes go on to the availability check.
+func TestLaunchNameCheckWait(t *testing.T) {
+	for _, tc := range []struct {
+		args  []string
+		query string
+	}{
+		{nil, "wait=false"},
+		{[]string{"--yes"}, "wait=false"},
+		{[]string{"--generate-name"}, "wait=false"},
+		{[]string{"--manifest"}, ""},
+		{[]string{"--no-create-app"}, ""},
+		{[]string{"--no-create"}, ""},
+		{[]string{"--name", "chosen"}, ""},
+		{[]string{"--yes", "--name", "chosen"}, ""},
+	} {
+		t.Run("launch "+strings.Join(tc.args, " "), func(t *testing.T) {
+			var queries []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				queries = append(queries, r.URL.RawQuery)
+				http.Error(w, "app not found", http.StatusNotFound)
+			}))
+			defer func() {
+				server.Close()
+				assert.Equal(t, []string{tc.query}, queries)
+			}()
+			t.Setenv("FLY_FLAPS_BASE_URL", server.URL)
+			dir := t.TempDir()
+			writeFiles(t, dir, goApp)
+			t.Chdir(dir)
+			ctx, _, _ := newManifestEnv().launchContext(t, dir, append(tc.args, "--no-deploy")...)
+			client, err := flaps.NewWithOptions(ctx, flaps.NewClientOpts{})
+			require.NoError(t, err)
+			fc := flapsutil.ClientFromContext(ctx).(*mock.FlapsClient)
+			fc.GetAppFunc = client.GetApp
+			fc.AppNameAvailableFunc = client.AppNameAvailable
+			m, cache, err := buildManifest(ctx, nil, &recoverableErrorBuilder{})
+			require.NoError(t, err)
+			state, err := stateFromManifest(ctx, *m, cache, &recoverableErrorBuilder{})
+			require.NoError(t, err)
+			assert.Equal(t, tc.args == nil, state.tentativeAppName)
+		})
+	}
+}
+
+// A 404 from the deploy nudge already answers the availability check.
 func TestDetermineAppNameChecksNameOnce(t *testing.T) {
 	notFound := &flaps.FlapsError{ResponseStatusCode: http.StatusNotFound}
 	forbidden := &flaps.FlapsError{ResponseStatusCode: http.StatusForbidden}
@@ -553,7 +595,7 @@ func TestDetermineAppNameChecksNameOnce(t *testing.T) {
 				},
 			})
 
-			appName, _, err := determineAppName(ctx, nil, &appconfig.Config{}, "fly.toml")
+			appName, _, err := determineAppName(ctx, nil, &appconfig.Config{}, "fly.toml", false)
 
 			require.NoError(t, err)
 			if tc.wantName != "" {
