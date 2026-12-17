@@ -404,15 +404,17 @@ func (f *FlyctlTestEnv) randomAppName() string {
 	return randomName(f, prefix)
 }
 
+const cleanupProbeTimeout = 15 * time.Second
+
 func (f *FlyctlTestEnv) CreateRandomAppName() string {
 	appName := f.randomAppName()
 	f.Cleanup(func() {
 		// Allow the two-minute delete plus setup. Leave time for a
 		// read if the CLI fails without confirming deletion.
 		budget := f.commandBudget(defaultFlyctlCommandTimeout, 2*time.Second)
-		probe := min(10*time.Second, budget/5)
+		probe := min(cleanupProbeTimeout, budget/5)
 		if err := f.destroyApp(appName, min(150*time.Second, budget-probe)); err != nil {
-			if err := f.checkAppAbsent(appName, err); err != nil {
+			if err := f.checkAppAbsent(appName, err, true); err != nil {
 				f.t.Error(err)
 			}
 		}
@@ -451,8 +453,12 @@ func (f *FlyctlTestEnv) destroyApp(app string, limit time.Duration) error {
 
 // Check the exact random name after losing a create or delete response.
 // Never replay a delete or accept a taken name as a successful create.
-func (f *FlyctlTestEnv) checkAppAbsent(app string, commandErr error) error {
-	probe := f.commandBudget(10*time.Second, 2*time.Second)
+func (f *FlyctlTestEnv) checkAppAbsent(app string, commandErr error, retryTimeout bool) error {
+	limit := 10 * time.Second
+	if retryTimeout {
+		limit = cleanupProbeTimeout
+	}
+	probe := f.commandBudget(limit, 2*time.Second)
 	// The CLI runs with an isolated environment. Never send its token to
 	// an endpoint inherited only by the parent test process.
 	if probe <= 0 || f.env["FLY_ACCESS_TOKEN"] == "" || os.Getenv("FLY_FLAPS_BASE_URL") != f.env["FLY_FLAPS_BASE_URL"] {
@@ -464,7 +470,19 @@ func (f *FlyctlTestEnv) checkAppAbsent(app string, commandErr error) error {
 	if err != nil {
 		return fmt.Errorf("%w; checking app: %v", commandErr, err)
 	}
-	available, err := client.AppNameAvailable(ctx, app)
+	// A stalled lookup can return "request canceled" even when the probe
+	// timed out. Use the actual deadline and retry only the read, never
+	// the delete. Keep a single lookup before retrying app creation.
+	first := ctx
+	if retryTimeout {
+		var stop context.CancelFunc
+		first, stop = context.WithTimeout(ctx, probe*2/3)
+		defer stop()
+	}
+	available, err := client.AppNameAvailable(first, app)
+	if retryTimeout && err != nil && first.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+		available, err = client.AppNameAvailable(ctx, app)
+	}
 	if err != nil {
 		return fmt.Errorf("%w; checking app: %v", commandErr, err)
 	}
@@ -518,7 +536,7 @@ func (f *FlyctlTestEnv) createAppMachines(appName string, delay time.Duration) *
 
 		time.Sleep(delay)
 		if reset {
-			if err := f.checkAppAbsent(appName, errors.New("app create response lost")); err != nil {
+			if err := f.checkAppAbsent(appName, errors.New("app create response lost"), false); err != nil {
 				f.Logf("cannot retry creation of %s: %v", appName, err)
 				return result
 			}
