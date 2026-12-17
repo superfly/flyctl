@@ -59,6 +59,11 @@ func connectDepotSDKWithRetry(ctx context.Context, getClient func(context.Contex
 		if status.Code(err) == codes.Unavailable && strings.HasSuffix(status.Convert(err).Message(),
 			`connection error: desc = "transport: Error while dialing: builder proxy CONNECT returned HTTP 403"`) {
 			last = err
+			// Keep the refusal non-retryable even if the provisioning deadline won.
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, "", fmt.Errorf("%w: %w", ctxErr, errDepotProxyForbidden)
+			}
+
 			return nil, "", errDepotProxyForbidden
 		}
 		if isDepotUnknownAuthorityHandshake(err) {

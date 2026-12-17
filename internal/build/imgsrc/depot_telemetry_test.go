@@ -338,6 +338,37 @@ func TestDepotSDKReadinessRetry(t *testing.T) {
 	}
 }
 
+func TestDepotProxyRefusalAfterContextEnds(t *testing.T) {
+	refusal := status.Error(codes.Unavailable, `connection error: desc = "transport: Error while dialing: builder proxy CONNECT returned HTTP 403"`)
+	for _, tc := range []struct {
+		outcome string
+		want    error
+	}{
+		{"canceled", context.Canceled},
+		{"deadline_exceeded", context.DeadlineExceeded},
+	} {
+		t.Run(tc.outcome, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				meta := &uiex.BuilderMeta{}
+				_, _, err := connectDepotSDK(ctx, func(ctx context.Context) (*client.Client, error) {
+					if tc.want == context.Canceled {
+						cancel()
+					}
+					<-ctx.Done()
+
+					return nil, fmt.Errorf("failed to list workers: %w", refusal)
+				}, meta)
+				require.ErrorIs(t, err, tc.want)
+				require.ErrorIs(t, err, errDepotProxyForbidden)
+				require.Equal(t, "tcp_connect", meta.DepotConnectionStage)
+				require.Equal(t, tc.outcome, meta.DepotConnectionOutcome)
+			})
+		})
+	}
+}
+
 func TestDepotUnknownAuthorityHandshake(t *testing.T) {
 	for _, tc := range []struct {
 		name string
