@@ -238,11 +238,19 @@ func (md *machineDeployment) launchInputForUpdate(origMachineRaw *fly.Machine) (
 }
 
 func (md *machineDeployment) setMachineReleaseData(mConfig *fly.MachineConfig) {
+	previous := mConfig.Metadata[fly.MachineConfigMetadataKeyFlyReleaseId]
 	mConfig.Metadata = lo.Assign(mConfig.Metadata, map[string]string{
 		fly.MachineConfigMetadataKeyFlyReleaseId:      md.releaseId,
 		fly.MachineConfigMetadataKeyFlyReleaseVersion: strconv.Itoa(md.releaseVersion),
 		fly.MachineConfigMetadataKeyFlyctlVersion:     buildinfo.Version().String(),
 	})
+
+	// A rolling update or restart copies the previous Machine config.
+	// Only a new green launch should carry a launch ID for this release.
+	if len(mConfig.Containers) > 0 && previous != md.releaseId {
+		delete(mConfig.Metadata, flyctlBGLaunchIDMetadataKey)
+		delete(mConfig.Metadata, composeReplacementReleaseKey)
+	}
 
 	// These defaults should come from appConfig.ToMachineConfig() and set on launch;
 	// leave them here for the moment becase very old machines may not have them

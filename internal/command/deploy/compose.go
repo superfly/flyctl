@@ -147,7 +147,7 @@ func keepComposeConsoleImage(ctx context.Context, appName string) (bool, error) 
 	if release == nil || appImage(ctx, appName, release.ImageRef) == nil {
 		return false, nil
 	}
-	if keep := release.Config.ComposeProjectImage; keep != nil {
+	if keep := release.Config.Build.ComposeProjectImage; keep != nil {
 		return *keep, nil
 	}
 	keep, err := composeMachineImage(ctx, appName, release)
@@ -182,8 +182,24 @@ func incompleteComposeRelease(release *uiex.Release) bool {
 // A failed rollout can leave canaries or discarded green Machines behind.
 // Retained Machines are useful after a completed release scales to zero.
 func composeReleaseMachine(m *fly.Machine, release *uiex.Release) bool {
-	return m != nil && release.ID != "" && m.GetMetadataByKey(fly.MachineConfigMetadataKeyFlyReleaseId) == release.ID &&
-		m.IsAppsV2() && !temporaryDeployMachine(m) && (m.IsActive() || !incompleteComposeRelease(release))
+	if m == nil || release.ID == "" || m.GetMetadataByKey(fly.MachineConfigMetadataKeyFlyReleaseId) != release.ID ||
+		!m.IsAppsV2() || temporaryDeployMachine(m) {
+		return false
+	}
+
+	return !incompleteComposeRelease(release) || (m.IsActive() && !awaitingCutover(m))
+}
+
+// A failed rollout can leave a green Machine or a staged replacement
+// cordoned before it starts serving. A stopped app Machine still counts.
+func awaitingCutover(m *fly.Machine) bool {
+	if !m.Cordoned {
+		return false
+	}
+	replacement := m.GetMetadataByKey(composeReplacementReleaseKey)
+
+	return m.GetMetadataByKey(flyctlBGLaunchIDMetadataKey) != "" ||
+		(replacement != "" && replacement == m.GetMetadataByKey(fly.MachineConfigMetadataKeyFlyReleaseId))
 }
 
 func temporaryDeployMachine(m *fly.Machine) bool {
@@ -192,7 +208,7 @@ func temporaryDeployMachine(m *fly.Machine) bool {
 }
 
 func (md *machineDeployment) needsPreviousComposeRelease(release *uiex.Release) bool {
-	compose := release.Config.ComposeProjectImage != nil || (md.appConfig.Build != nil && md.appConfig.Build.Compose != nil)
+	compose := release.Config.Build.ComposeProjectImage != nil || (md.appConfig.Build != nil && md.appConfig.Build.Compose != nil)
 	for _, lm := range md.machineSet.GetMachines() {
 		m := lm.Machine()
 		if composeReleaseMachine(m, release) {
@@ -283,10 +299,18 @@ func (md *machineDeployment) releaseDefinition() any {
 		return md.appConfig
 	}
 	type definition appconfig.Config
+	type build struct {
+		*appconfig.Build
+		uiex.ReleaseBuild
+	}
+
 	return struct {
 		definition
-		uiex.ReleaseConfig
-	}{definition(*md.appConfig), uiex.ReleaseConfig{ComposeProjectImage: md.composeProjectImage}}
+		Build build `json:"build"`
+	}{
+		definition: definition(*md.appConfig),
+		Build:      build{md.appConfig.Build, uiex.ReleaseBuild{ComposeProjectImage: md.composeProjectImage}},
+	}
 }
 
 // A release can pin a digest while the service still names only the tag.

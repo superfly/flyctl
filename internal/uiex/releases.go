@@ -58,28 +58,31 @@ const (
 	DeploymentStrategySimple DeploymentStrategy = "SIMPLE"
 )
 
-// ReleaseConfig contains only the deploy decision that a later Compose
-// deploy needs. Do not retain the rest of the app's configuration here.
-type ReleaseConfig struct {
+// ReleaseBuild records the image choice under build. Readers that validate
+// top-level app settings already ignore this client-only section.
+type ReleaseBuild struct {
 	ComposeProjectImage *bool `json:"flyctl_compose_project_image,omitempty"`
-	NonCompose          bool  `json:"-"`
 }
 
-// Older releases have no image marker. A saved fly.toml without Compose
-// is positive evidence of a migration. Missing or unreadable config isn't.
+// Retain only the fields needed to identify a previous Compose deployment.
+type ReleaseConfig struct {
+	Build      ReleaseBuild `json:"build,omitzero"`
+	NonCompose bool         `json:"-"`
+}
+
 func (c *ReleaseConfig) UnmarshalJSON(data []byte) error {
-	type fields ReleaseConfig
 	var cfg struct {
-		fields
 		App   string `json:"app"`
 		Build struct {
+			ReleaseBuild
 			Compose *struct{} `json:"compose"`
 		} `json:"build"`
 	}
 	// Other release consumers do not require a parseable app config.
+	*c = ReleaseConfig{}
 	if err := json.Unmarshal(data, &cfg); err == nil {
-		*c = ReleaseConfig(cfg.fields)
-		c.NonCompose = cfg.App != "" && cfg.Build.Compose == nil
+		c.Build = cfg.Build.ReleaseBuild
+		c.NonCompose = cfg.App != "" && cfg.Build.Compose == nil && c.Build.ComposeProjectImage == nil
 	}
 
 	return nil

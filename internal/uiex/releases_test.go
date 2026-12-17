@@ -46,11 +46,41 @@ func TestReleaseConfig(t *testing.T) {
 		{`{}`, false},
 		{`null`, false},
 		{`"unrecognized"`, false},
+		{`{"app":"sample","build":{"flyctl_compose_project_image":"invalid"}}`, false},
 	} {
 		var release Release
 		require.NoError(t, json.Unmarshal([]byte(`{"image_ref":"web","config":`+tc.data+`}`), &release))
 		require.Equal(t, "web", release.ImageRef)
-		require.Nil(t, release.Config.ComposeProjectImage)
+		require.Nil(t, release.Config.Build.ComposeProjectImage)
 		require.Equal(t, tc.knownNonCompose, release.Config.NonCompose)
 	}
+}
+
+func TestComposeReleaseHistory(t *testing.T) {
+	ctx, client := newLaunchChecksTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.RequestURI() {
+		case "/api/v1/apps/sample/releases?limit=1":
+			_, _ = w.Write([]byte(`{"releases":[{"id":"attempt","status":"failed","config":{"build":{"flyctl_compose_project_image":false}}}]}`))
+		case "/api/v1/apps/sample/releases/current":
+			_, _ = w.Write([]byte(`{"id":"good","status":"complete","config":{"build":{"flyctl_compose_project_image":true}}}`))
+		case "/api/v1/apps/new/releases/current":
+			http.NotFound(w, r)
+		default:
+			t.Errorf("unexpected release lookup %s", r.URL)
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	})
+	latest, err := client.ListReleases(ctx, "sample", 1)
+	require.NoError(t, err)
+	require.Len(t, latest, 1)
+	require.Equal(t, "attempt", latest[0].ID)
+	require.Equal(t, new(false), latest[0].Config.Build.ComposeProjectImage)
+	current, err := client.GetCurrentRelease(ctx, "sample")
+	require.NoError(t, err)
+	require.NotNil(t, current)
+	require.Equal(t, "good", current.ID)
+	require.Equal(t, new(true), current.Config.Build.ComposeProjectImage)
+	current, err = client.GetCurrentRelease(ctx, "new")
+	require.NoError(t, err)
+	require.Nil(t, current)
 }

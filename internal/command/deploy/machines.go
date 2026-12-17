@@ -834,7 +834,7 @@ func (md *machineDeployment) setImg(ctx context.Context) error {
 	}
 	if err == nil && release != nil && release.ImageRef != "" {
 		md.img = release.ImageRef
-		md.composeProjectImage = release.Config.ComposeProjectImage
+		md.composeProjectImage = release.Config.Build.ComposeProjectImage
 
 		return nil
 	}
@@ -843,11 +843,14 @@ func (md *machineDeployment) setImg(ctx context.Context) error {
 	}
 	for _, lm := range md.machineSet.GetMachines() {
 		// An unreachable host may only provide an incomplete config.
-		if m := lm.Machine(); m.Config != nil && m.Config.Image != "" && !temporaryDeployMachine(m) {
-			md.img = m.Config.Image
-
-			return nil
+		m := lm.Machine()
+		if m.Config == nil || m.Config.Image == "" || temporaryDeployMachine(m) ||
+			(len(m.Config.Containers) > 0 && awaitingCutover(m)) {
+			continue
 		}
+		md.img = m.Config.Image
+
+		return nil
 	}
 
 	return fmt.Errorf("could not find image to use for deployment; backend error was: %w", err)
