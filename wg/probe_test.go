@@ -24,6 +24,11 @@ import (
 // Forget the gateway's session without removing the configured peer or
 // interrupting its TCP stack. The client's keys still look usable to it.
 func TestProbeAfterGatewayLostSession(t *testing.T) {
+	t.Run("legacy", func(t *testing.T) { testProbeAfterGatewayLostSession(t, false) })
+	t.Run("token", func(t *testing.T) { testProbeAfterGatewayLostSession(t, true) })
+}
+
+func testProbeAfterGatewayLostSession(t *testing.T, token bool) {
 	pub, priv := testKeypair(t)
 	gwPub, gwPriv := testKeypair(t)
 	var sk PrivateKey
@@ -65,19 +70,12 @@ func TestProbeAfterGatewayLostSession(t *testing.T) {
 	tunnel, err := newTunnel(state, state.TunnelConfig(), "127.0.0.1:"+port, nil)
 	require.NoError(t, err)
 	defer tunnel.Close()
+	tunnel.ephemeral = token
 	ctx, cancel := context.WithTimeout(t.Context(), 16*time.Second)
 	defer cancel()
 	_, err = tunnel.Probe(ctx)
 	require.NoError(t, err)
 	require.Zero(t, tunnel.lastProbeHandshake)
-
-	// Token gateways own their own reconnects.
-	tunnel.lastProbeTimeout = time.Now()
-	tunnel.ephemeral = true
-	_, err = tunnel.Probe(ctx)
-	require.NoError(t, err)
-	require.Zero(t, tunnel.lastProbeHandshake)
-	tunnel.ephemeral = false
 
 	echo, err := stack.ListenTCPAddrPort(netip.AddrPortFrom(ip, 2222))
 	require.NoError(t, err)
@@ -187,6 +185,39 @@ func TestProbeDNSExchange(t *testing.T) {
 	// A DNS read timeout while the caller is still waiting enables recovery.
 	require.ErrorContains(t, probe(t.Context(), func() {}), ":53: i/o timeout")
 	require.True(t, tunnel.retryProbeHandshake(t.Context()))
+}
+
+func TestProbeReprovision(t *testing.T) {
+	tunnel := localProbeTunnel(t)
+	tunnel.wsProxyAddr = tunnel.endpointAddr
+	ctx := t.Context()
+
+	// Both devices will have one success. The count alone can't
+	// distinguish the old device's outstanding probes.
+	tunnel.probeSuccesses = 1
+	oldTimeout, _ := tunnel.beginProbe(ctx)
+	oldSuccess, _ := tunnel.beginProbe(ctx)
+	tunnel.lastProbeTimeout = time.Now()
+	handshake := time.Now()
+	tunnel.lastProbeHandshake = handshake
+
+	pub, _ := testKeypair(t)
+	tunnel.reprovision(&TokenProvision{GatewayPubkey: pub, PeerIP: testTokenPeerIP, DNS: "fdaa:0:18::3"})
+	require.NoError(t, tunnel.Err())
+	require.Zero(t, tunnel.probeSuccesses)
+	require.Zero(t, tunnel.lastProbeTimeout)
+
+	current, _ := tunnel.beginProbe(ctx)
+	tunnel.finishProbe(current, nil, true)
+	tunnel.finishProbe(oldTimeout, context.DeadlineExceeded, true)
+	require.Zero(t, tunnel.lastProbeTimeout)
+
+	current, _ = tunnel.beginProbe(ctx)
+	tunnel.finishProbe(current, context.DeadlineExceeded, true)
+	tunnel.finishProbe(oldSuccess, nil, true)
+	require.NotZero(t, tunnel.lastProbeTimeout)
+	require.Equal(t, handshake, tunnel.lastProbeHandshake)
+	require.False(t, tunnel.retryProbeHandshake(ctx), "cooldown spans device replacements")
 }
 
 func TestProbeTimeoutOrdering(t *testing.T) {
