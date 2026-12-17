@@ -9,6 +9,7 @@ import (
 	pkgerrors "github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/superfly/flyctl/internal/build/imgsrc"
 )
 
 func TestCanRetryBuild(t *testing.T) {
@@ -20,6 +21,10 @@ func TestCanRetryBuild(t *testing.T) {
 	// The builder ran the build and a RUN step failed: HTTPS would fail the same way.
 	runFailed := pkgerrors.Wrap(&gatewaypb.ExitError{ExitCode: 1}, `process "/bin/sh -c npm run build" did not complete successfully`)
 	assert.False(t, canRetryBuild(ctx, pkgerrors.Wrap(runFailed, "error building")))
+
+	// A registry transport error has already had its one chance to recover the push.
+	assert.False(t, canRetryBuild(ctx, pkgerrors.Wrap(imgsrc.ErrRegistryBlobTimeout, "push failed")))
+	assert.False(t, canRetryBuild(ctx, pkgerrors.Wrap(imgsrc.ErrRegistryLayerWrite, "push failed")))
 
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
