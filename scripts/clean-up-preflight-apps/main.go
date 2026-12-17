@@ -54,9 +54,9 @@ func run() error {
 	if err != nil {
 		return err
 	}
-	// Leave 70 of the org's 100 deletions per minute for live tests, even
-	// when canceled runs have left a large backlog.
-	deletes := rate.NewLimiter(rate.Every(2*time.Second), 1)
+	// Pace stale cleanup at 15 starts per minute. Live tests share the
+	// same org's limit of 100 app deletions per minute.
+	deletes := rate.NewLimiter(rate.Every(4*time.Second), 1)
 	for _, app := range resp.Organization.Apps.Nodes {
 		if time.Since(app.CreatedAt) > 30*time.Minute {
 			if err := deletes.Wait(ctx); err != nil {
