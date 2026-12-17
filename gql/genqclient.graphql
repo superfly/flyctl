@@ -92,6 +92,12 @@ mutation AddWireGuardPeerWithPresharedKey($organizationId: ID!, $region: String!
 	}
 }
 
+mutation ValidatePostgresAttach($appId: ID!, $postgresClusterAppId: ID!) {
+	attachPostgresCluster(input: {appId: $appId, postgresClusterAppId: $postgresClusterAppId, manualEntry: true, dryRun: true}) {
+		dryRun
+	}
+}
+
 mutation CreateTosAgreement($providerName: String!) {
 	createExtensionTosAgreement(input: {addOnProviderName: $providerName}) {
 		clientMutationId
@@ -348,5 +354,11 @@ query OrgTokenCheckPeriodic {
 			# @genqlient(bind: "string")
 			internalNumericId
 		}
+	}
+}
+
+mutation EnablePostgresConsul($appName: ID!, $region: String!) {
+	enablePostgresConsul(input: {appId: $appName, region: $region}) {
+		consulUrl
 	}
 }

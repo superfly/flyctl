@@ -6,12 +6,15 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gorilla/websocket"
@@ -332,30 +335,73 @@ func TestExecReattachesWithStdinFromDevNull(t *testing.T) {
 }
 
 func TestExecGivesUpReattaching(t *testing.T) {
-	fastReconnects(t, 200*time.Millisecond)
+	for _, tc := range []struct {
+		name     string
+		delay    time.Duration
+		attempts int
+	}{
+		{"retry before cutoff", 0, 3},
+		{"first response consumes window", 3 * time.Second, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				testExecGivesUpReattaching(t, tc.delay, tc.attempts)
+			})
+		})
+	}
+}
 
-	api := newSpritesAPI(t)
+func testExecGivesUpReattaching(t *testing.T, delay time.Duration, attempts int) {
+	// With the usual backoff, retries at 500ms and 1.5s fit, but 3.5s doesn't.
+	original := reconnectWindow
+	reconnectWindow = 3 * time.Second
+	t.Cleanup(func() { reconnectWindow = original })
+
+	// Keep the WebSocket exchange on synctest's clock too.
+	api := &spritesAPI{t: t, sprites: map[string]*fakeSprite{}}
 	api.addSprite("dev")
+	server := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if websocket.IsWebSocketUpgrade(r) && len(api.execQueryList()) > 0 {
+			time.Sleep(delay)
+		}
+		api.serve(w, r)
+	}))
+	dial := server.Client().Transport.(*http.Transport).DialContext
+	client := sprites.New("test-token", sprites.WithBaseURL("http://127.0.0.1"),
+		sprites.WithDisableControl(), sprites.WithNetDialContext(dial))
 
 	api.exec = func(c *execConn) {
 		c.sessionInfo("12")
 		c.stdout("partial")
 
 		// From here on the sprite can't be reached.
-		setFailExec(api, 1_000_000, 503)
+		setFailExec(api, 1_000_000, http.StatusServiceUnavailable)
 		c.drop(websocket.CloseServiceRestart)
 	}
 
 	e := newEnv(t, newExec(), "--sprite", "dev", "--no-stdin", "server")
 
 	start := time.Now()
-	err := runExec(e.ctx, api.session())
+	err := runExec(e.ctx, &session{Client: client})
 
-	require.ErrorContains(t, err, "could not reconnect to session 12 within 200ms")
+	require.ErrorContains(t, err, "could not reconnect to session 12 within 3s")
 	assert.Contains(t, flyerr.GetErrorSuggestion(err), "fly sprites sessions attach -s dev 12")
-	assert.Contains(t, e.errOut.String(), "Connection to session 12 lost")
+	assert.Equal(t, "partial", e.out.String())
 	assert.Less(t, time.Since(start), 5*time.Second)
-	assert.Greater(t, len(api.execQueryList()), 2, "reattaching is retried")
+
+	if attempts > 1 {
+		assert.Equal(t, 1, strings.Count(e.errOut.String(), "Connection to session 12 lost"))
+	} else {
+		assert.Empty(t, e.errOut.String())
+	}
+
+	queries := api.execQueryList()
+	require.Len(t, queries, 1+attempts)
+	assert.Empty(t, queries[0]["id"])
+	for _, q := range queries[1:] {
+		assert.Equal(t, "12", q["id"])
+		assert.Equal(t, "7", q["output_offset"])
+	}
 }
 
 func TestExecStopsReattachingWhenSessionIsGone(t *testing.T) {

@@ -48,6 +48,27 @@ func TestMultiRegionFromFlag(t *testing.T) {
 	}
 }
 
+// A replica already in a deprecated region must be keepable via
+// --replica-regions; a deprecated region that isn't already in use must not
+// become selectable.
+func TestMultiRegionDeprecatedCurrentRegion(t *testing.T) {
+	ctx := regionFlagContext(t, "replica-regions", "ord,xyz")
+
+	regions, err := MultiRegion(ctx, "", false, []string{"xyz"}, []string{"lhr"}, "replica-regions")
+	require.NoError(t, err)
+
+	var codes []string
+	for _, r := range *regions {
+		codes = append(codes, r.Code)
+	}
+	require.ElementsMatch(t, []string{"ord", "xyz"}, codes)
+
+	ctx = regionFlagContext(t, "replica-regions", "xyz")
+
+	_, err = MultiRegion(ctx, "", false, nil, []string{"lhr"}, "replica-regions")
+	require.EqualError(t, err, "region xyz can't be used for --replica-regions")
+}
+
 func TestRegionFromFlag(t *testing.T) {
 	ctx := regionFlagContext(t, "region", " OrD ")
 	region, err := Region(ctx, false, RegionParams{})
@@ -64,6 +85,7 @@ func regionFlagContext(t *testing.T, name, value string) context.Context {
 		GetRegionsFunc: func(context.Context) (*flaps.RegionData, error) {
 			return &flaps.RegionData{Regions: []fly.Region{
 				{Code: "iad", Name: "Ashburn"}, {Code: "lhr", Name: "London"}, {Code: "ord", Name: "Chicago"},
+				{Code: "xyz", Name: "Deprecatedville", Deprecated: true},
 			}}, nil
 		},
 	})

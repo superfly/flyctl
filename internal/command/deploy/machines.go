@@ -879,6 +879,8 @@ const (
 	// releaseStatusRetryDelay is the delay before the first retry; it doubles on
 	// each subsequent attempt.
 	releaseStatusRetryDelay = 500 * time.Millisecond
+	// Bound each attempt so a stalled response can be retried.
+	releaseStatusAttemptTimeout = 30 * time.Second
 )
 
 func (md *machineDeployment) updateReleaseInBackend(ctx context.Context, status string, metadata *fly.ReleaseMetadata) error {
@@ -892,11 +894,22 @@ func (md *machineDeployment) updateReleaseInBackend(ctx context.Context, status 
 	// retry. Without this, a single blip anywhere between flyctl and api.fly.io
 	// aborts an otherwise healthy deploy after the image has already been built
 	// and pushed -- the user's only recourse being to run the whole deploy again.
+	ctx = requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID))
+	errAttemptTimeout := fmt.Errorf("updating release status: %w", context.DeadlineExceeded)
 	attempts := 0
 	err := retry.Do(
 		func() error {
 			attempts++
-			_, err := md.uiexClient.UpdateRelease(requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID)), md.releaseId, status, metadata)
+			attemptCtx, cancel := context.WithTimeoutCause(ctx, releaseStatusAttemptTimeout, errAttemptTimeout)
+			defer cancel()
+
+			_, err := md.uiexClient.UpdateRelease(attemptCtx, md.releaseId, status, metadata)
+			// The transport can report a generic cancellation on timeout.
+			// Keep an HTTP status if the response raced the deadline.
+			var statusErr *uiex.StatusError
+			if err != nil && attemptCtx.Err() != nil && !errors.As(err, &statusErr) {
+				return context.Cause(attemptCtx)
+			}
 
 			return err
 		},
@@ -904,9 +917,15 @@ func (md *machineDeployment) updateReleaseInBackend(ctx context.Context, status 
 		retry.Attempts(releaseStatusRetryAttempts),
 		retry.Delay(releaseStatusRetryDelay),
 		retry.DelayType(retry.BackOffDelay),
-		retry.RetryIf(isRetryableReleaseStatusError),
+		retry.RetryIf(func(err error) bool {
+			return ctx.Err() == nil && (err == errAttemptTimeout || isRetryableReleaseStatusError(err))
+		}),
 		retry.LastErrorOnly(true),
 		retry.OnRetry(func(n uint, err error) {
+			// retry-go also calls OnRetry after the last attempt.
+			if n+1 == releaseStatusRetryAttempts {
+				return
+			}
 			terminal.Debugf("retrying release status update to %q (attempt %d/%d): %v\n",
 				status, n+2, releaseStatusRetryAttempts, err)
 		}),
@@ -934,9 +953,8 @@ func (md *machineDeployment) updateReleaseInBackend(ctx context.Context, status 
 // that could not be read or decoded -- carries no status code to judge, so we
 // cannot tell a transient fault from a permanent one. Setting a release status is
 // idempotent and the retry budget is small and bounded, so the default is to try
-// again rather than fail a deploy that might well have succeeded. Context
-// cancellation and deadline expiry are the exceptions: both are explicit
-// instructions to stop.
+// again rather than fail a deploy that might well have succeeded. The caller
+// handles its own per-attempt timeout separately.
 func isRetryableReleaseStatusError(err error) bool {
 	if err == nil {
 		return false

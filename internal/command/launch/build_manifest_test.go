@@ -45,7 +45,8 @@ type manifestEnv struct {
 	// config is a fly.toml already loaded from the source directory.
 	config *appconfig.Config
 	// mpgEnabled is what the Managed Postgres feature flag says.
-	mpgEnabled bool
+	mpgEnabled   bool
+	mpgFlagReads int
 
 	// placements records each placements request.
 	placements []flaps.GetPlacementsRequest
@@ -105,7 +106,11 @@ func (e *manifestEnv) launchContext(t *testing.T, dir string, args ...string) (c
 	unsetCIEnv(t)
 
 	prev := managedPostgresEnabled
-	managedPostgresEnabled = func() (bool, error) { return e.mpgEnabled, nil }
+	managedPostgresEnabled = func() (bool, error) {
+		e.mpgFlagReads++
+
+		return e.mpgEnabled, nil
+	}
 	t.Cleanup(func() { managedPostgresEnabled = prev })
 
 	ios, _, out, errOut := iostreams.Test()
@@ -299,6 +304,76 @@ func TestBuildManifestOptOutFlags(t *testing.T) {
 			}
 			assert.Equal(t, wantSource, res.manifest.PlanSource.postgresSource)
 		})
+	}
+}
+
+// A blank app has no scanner result, but --db still requests Postgres.
+func TestBuildManifestBlankAppPostgres(t *testing.T) {
+	t.Run("managed", func(t *testing.T) {
+		env := newManifestEnv()
+		res, err := env.buildManifestFrom(t, "my-app", nil, "--no-deploy", "--db=mpg")
+		require.NoError(t, err)
+		assert.Zero(t, env.mpgFlagReads)
+		require.Nil(t, res.cache.sourceInfo)
+
+		pg := res.manifest.Plan.Postgres
+		require.NotNil(t, pg.ManagedPostgres)
+		assert.Equal(t, "ord", pg.ManagedPostgres.Region)
+		assert.Nil(t, pg.FlyPostgres)
+		assert.Equal(t, "forced by --db flag", res.manifest.PlanSource.postgresSource)
+	})
+
+	t.Run("unmanaged", func(t *testing.T) {
+		env := newManifestEnv()
+		res, err := env.buildManifestFrom(t, "my-app", nil, "--no-deploy", "--db=upg")
+		require.NoError(t, err)
+		assert.Zero(t, env.mpgFlagReads)
+
+		pg := res.manifest.Plan.Postgres
+		require.NotNil(t, pg.FlyPostgres)
+		assert.Equal(t, "my-app-db", pg.FlyPostgres.AppName)
+		assert.Nil(t, pg.ManagedPostgres)
+	})
+
+	t.Run("default", func(t *testing.T) {
+		env := newManifestEnv()
+		env.mpgEnabled = true
+		res, err := env.buildManifestFrom(t, "my-app", nil, "--no-deploy", "--db")
+		require.NoError(t, err)
+		assert.Equal(t, 1, env.mpgFlagReads)
+		assert.NotNil(t, res.manifest.Plan.Postgres.FlyPostgres)
+		assert.Contains(t, res.errOut, "non-interactive launch defaults to Unmanaged Postgres")
+	})
+
+	for _, args := range [][]string{{"--no-deploy"}, {"--no-deploy", "--db=false"}} {
+		res, err := newManifestEnv().buildManifestFrom(t, "my-app", nil, args...)
+		require.NoError(t, err)
+
+		assert.Nil(t, res.manifest.Plan.Postgres.Provider(), "args: %v", args)
+		assert.Equal(t, "not requested", res.manifest.PlanSource.postgresSource)
+	}
+}
+
+func TestForcedManagedPostgresRegionFailure(t *testing.T) {
+	lookupErr := errors.New("region lookup failed")
+	for _, errRegions := range []error{nil, lookupErr} {
+		ctx, _, _ := newManifestEnv().launchContext(t, t.TempDir(), "--db=mpg", "-y")
+		ios := iostreams.FromContext(ctx)
+		ios.SetStdinTTY(true)
+		ios.SetStdoutTTY(true)
+		ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+			GetRegionsFunc: func(context.Context) (*flaps.RegionData, error) {
+				return &flaps.RegionData{}, errRegions
+			},
+		})
+
+		pg, err := plan.DefaultPostgres(ctx, &plan.LaunchPlan{OrgSlug: "personal", RegionCode: "ord"}, true)
+		assert.Nil(t, pg.Provider())
+		if errRegions != nil {
+			assert.ErrorIs(t, err, lookupErr)
+		} else {
+			assert.ErrorContains(t, err, "no regions")
+		}
 	}
 }
 

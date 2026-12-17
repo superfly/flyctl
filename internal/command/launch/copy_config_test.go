@@ -375,3 +375,87 @@ func TestLaunchCopyConfigResizeFromManifest(t *testing.T) {
 	assert.Equal(t, 2, machine.Guest.CPUs)
 	assert.Equal(t, 4096, machine.Guest.MemoryMB)
 }
+
+func TestLaunchCopyConfigManifestMemory(t *testing.T) {
+	const config = copyConfigBase + `
+[processes]
+  web = "serve"
+  worker = "work"
+
+[[vm]]
+  memory = "4gb"
+
+[[vm]]
+  processes = ["web"]
+`
+	for _, tc := range []struct {
+		name, fields, edit string
+	}{
+		{"memory only", "memory = '1gb'", "vm_memory"},
+		{"edit compute memory", "memory = '1gb'", "memory"},
+		{"edit compute memory_mb", "memory = '1gb'\nmemory_mb = 1024", "memory_mb"},
+		{"both keys", "memory = '1gb'\nmemory_mb = 1024", "vm_memory"},
+		{"memory already matches the edit", "memory = '2gb'\nmemory_mb = 1024", "vm_memory"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newManifestEnv()
+			env.region = "iad"
+			res, err := env.buildManifestWithFlyToml(t, dockerfileApp, config+tc.fields, "--copy-config", "--no-deploy")
+			require.NoError(t, err)
+			data, err := json.Marshal(res.manifest)
+			require.NoError(t, err)
+			var loaded LaunchManifest
+			require.NoError(t, json.Unmarshal(data, &loaded))
+			require.Equal(t, 1024, loaded.Plan.MemoryMB)
+			switch tc.edit {
+			case "vm_memory":
+				loaded.Plan.MemoryMB = 2048
+			case "memory":
+				loaded.Plan.Compute[1].Memory = "2gb"
+			case "memory_mb":
+				loaded.Plan.Compute[1].MemoryMB = 2048
+			}
+
+			saved, err := json.Marshal(loaded)
+			require.NoError(t, err)
+			state, err := stateFromManifest(res.ctx, loaded, &planBuildCache{appConfig: loaded.Config}, &recoverableErrorBuilder{})
+			require.NoError(t, err)
+			summary, err := state.PlanSummary(res.ctx)
+			require.NoError(t, err)
+			assert.Contains(t, summary, "2GB RAM")
+			require.NoError(t, state.Launch(res.ctx))
+
+			cfg := loadFlyToml(t, res.dir)
+			web, err := cfg.ToMachineConfig("web", nil)
+			require.NoError(t, err)
+			assert.Equal(t, 2048, web.Guest.MemoryMB)
+			worker, err := cfg.ToMachineConfig("worker", nil)
+			require.NoError(t, err)
+			assert.Equal(t, 4096, worker.Guest.MemoryMB)
+
+			// Replaying the plan reads the fly.toml we just wrote. It must
+			// still compare the edit against the config saved in the manifest.
+			var replay LaunchManifest
+			require.NoError(t, json.Unmarshal(saved, &replay))
+			ctx := context.WithValue(res.ctx, plan.PlanStepKey, "generate")
+			ctx = appconfig.WithConfig(ctx, cfg)
+			again, err := stateFromManifest(ctx, replay, nil, &recoverableErrorBuilder{})
+			require.NoError(t, err)
+			require.NoError(t, again.Launch(ctx))
+			cfg = loadFlyToml(t, res.dir)
+			web, err = cfg.ToMachineConfig("web", web)
+			require.NoError(t, err)
+			assert.Equal(t, 2048, web.Guest.MemoryMB)
+
+			// Only an explicitly edited memory_mb should win on the next deploy.
+			cfg.ComputeForGroup("web").Memory = "1536mb"
+			web, err = cfg.ToMachineConfig("web", web)
+			require.NoError(t, err)
+			if tc.edit == "memory_mb" {
+				assert.Equal(t, 2048, web.Guest.MemoryMB)
+			} else {
+				assert.Equal(t, 1536, web.Guest.MemoryMB)
+			}
+		})
+	}
+}

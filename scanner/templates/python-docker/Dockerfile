@@ -18,7 +18,7 @@ COPY pyproject.toml poetry.lock ./
 RUN poetry install --no-root
 {{ else if .pep621 -}}
 RUN python -m venv .venv
-COPY pyproject.toml ./
+COPY . .
 RUN .venv/bin/pip install .
 {{ else if .pip }}
 RUN python -m venv .venv

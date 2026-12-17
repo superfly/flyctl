@@ -233,6 +233,35 @@ func TestLaunchFlagsReachFlyToml(t *testing.T) {
 	assert.Equal(t, dockerfileApp["Dockerfile"], string(dockerfile))
 }
 
+func TestLaunchAutoStop(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode string
+		args       []string
+		memoryMB   int
+		want       fly.MachineAutostop
+	}{
+		{"large preset", "suspend", []string{"--vm-size", "performance-2x"}, 4096, fly.MachineAutostopStop},
+		{"memory override", "suspend", []string{"--vm-size", "shared-cpu-2x", "--vm-memory", "4096"}, 4096, fly.MachineAutostopStop},
+		{"2GB preset", "suspend", []string{"--vm-size", "performance-1x"}, 2048, fly.MachineAutostopSuspend},
+		{"2GB explicit", "suspend", []string{"--vm-memory", "2048"}, 2048, fly.MachineAutostopSuspend},
+		{"off", "off", []string{"--vm-size", "performance-2x"}, 4096, fly.MachineAutostopOff},
+		{"stop", "stop", []string{"--vm-size", "shared-cpu-1x"}, 256, fly.MachineAutostopStop},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := append([]string{"--auto-stop", tc.mode}, tc.args...)
+			res, _, err := newManifestEnv().launchFrom(t, goApp, args...)
+			require.NoError(t, err)
+
+			cfg := loadFlyToml(t, res.dir)
+			machine, err := cfg.ToMachineConfig("app", nil)
+			require.NoError(t, err)
+			require.Equal(t, tc.memoryMB, machine.Guest.MemoryMB)
+			require.NotNil(t, cfg.HTTPService)
+			assert.Equal(t, new(tc.want), cfg.HTTPService.AutoStopMachines)
+		})
+	}
+}
+
 func TestLaunchRetiredRegionReplacements(t *testing.T) {
 	for _, tc := range []struct {
 		requested string
@@ -429,6 +458,110 @@ func TestLaunchDockerignoreForGeneratedDockerfile(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "fly.toml\n.git\n", string(dockerignore))
 	})
+}
+
+func TestDjangoDockerignore(t *testing.T) {
+	const custom = "private/\n"
+	// Launch with --path from a different directory.
+	t.Chdir(t.TempDir())
+	project := func(t *testing.T) string {
+		dir := filepath.Join(t.TempDir(), "my-app")
+		writeFiles(t, dir, map[string]string{"requirements.txt": "Django\n"})
+		return filepath.Join(dir, ".dockerignore")
+	}
+	launch := func(t *testing.T, ignore string, args ...string) error {
+		t.Helper()
+		res, err := newManifestEnv().buildManifestIn(t, filepath.Dir(ignore), append([]string{"--no-create-app", "--no-deploy"}, args...)...)
+		require.NoError(t, err)
+		require.Equal(t, "Django", res.cache.sourceInfo.Family)
+		_, err = launchPlan(t, res)
+		assert.NoFileExists(t, ".dockerignore")
+
+		return err
+	}
+
+	t.Run("missing", func(t *testing.T) {
+		ignore := project(t)
+		require.NoError(t, launch(t, ignore))
+		got, err := os.ReadFile(ignore)
+		require.NoError(t, err)
+		assert.Contains(t, string(got), "*.sqlite3")
+	})
+	t.Run("existing", func(t *testing.T) {
+		ignore := project(t)
+		require.NoError(t, os.WriteFile(ignore, []byte(custom), 0o600))
+		require.NoError(t, launch(t, ignore))
+		got, err := os.ReadFile(ignore)
+		require.NoError(t, err)
+		assert.Equal(t, custom, string(got))
+	})
+	t.Run("approved replacement", func(t *testing.T) {
+		ignore := project(t)
+		require.NoError(t, os.WriteFile(ignore, []byte(custom), 0o640))
+		other := filepath.Join(t.TempDir(), "other")
+		require.NoError(t, os.Link(ignore, other))
+		require.NoError(t, launch(t, ignore, "--yes"))
+		got, err := os.ReadFile(ignore)
+		require.NoError(t, err)
+		assert.Contains(t, string(got), "*.sqlite3")
+		got, err = os.ReadFile(other)
+		require.NoError(t, err)
+		assert.Equal(t, custom, string(got))
+		before, err := os.Stat(other)
+		require.NoError(t, err)
+		after, err := os.Stat(ignore)
+		require.NoError(t, err)
+		assert.Equal(t, before.Mode().Perm(), after.Mode().Perm())
+	})
+	t.Run("directory", func(t *testing.T) {
+		ignore := project(t)
+		require.NoError(t, os.Mkdir(ignore, 0o700))
+		require.ErrorContains(t, launch(t, ignore), ".dockerignore")
+		require.ErrorContains(t, launch(t, ignore, "--yes"), ".dockerignore")
+		assert.DirExists(t, ignore)
+	})
+	for _, tc := range []struct {
+		name     string
+		existing bool
+		args     []string
+		wantErr  bool
+	}{
+		{"dangling symlink", false, nil, true},
+		{"dangling symlink with --yes", false, []string{"--yes"}, true},
+		{"keep symlink to existing file", true, nil, false},
+		{"symlink to existing file with --yes", true, []string{"--yes"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ignore := project(t)
+			target := filepath.Join(t.TempDir(), "target")
+			if tc.existing {
+				require.NoError(t, os.WriteFile(target, []byte(custom), 0o600))
+			}
+			if err := os.Symlink(target, ignore); err != nil {
+				if runtime.GOOS == "windows" {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+				t.Fatal(err)
+			}
+			err := launch(t, ignore, tc.args...)
+			if tc.wantErr {
+				assert.ErrorContains(t, err, ".dockerignore")
+			} else {
+				require.NoError(t, err)
+			}
+			link, err := os.Readlink(ignore)
+			require.NoError(t, err)
+			assert.Equal(t, target, link)
+			if !tc.existing {
+				_, err := os.Lstat(target)
+				assert.ErrorIs(t, err, os.ErrNotExist)
+				return
+			}
+			got, err := os.ReadFile(target)
+			require.NoError(t, err)
+			assert.Equal(t, custom, string(got))
+		})
+	}
 }
 
 func TestDjangoLaunchArtifacts(t *testing.T) {

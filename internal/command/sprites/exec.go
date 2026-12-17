@@ -82,7 +82,7 @@ func isTransient(err error) bool {
 
 	var apiErr *sprites.APIError
 	if errors.As(err, &apiErr) {
-		return unavailable(apiErr.StatusCode)
+		return apiErr.ErrorCode != sprites.ErrCodeFileTooLarge && unavailable(apiErr.StatusCode)
 	}
 
 	msg := err.Error()
@@ -442,7 +442,7 @@ func uploadFiles(ctx context.Context, io *iostreams.IOStreams, sprite *sprites.S
 			// Keep the local permissions, so an uploaded script stays
 			// executable.
 			if err := fsys.WriteFileContext(gctx, file.dest, data, info.Mode().Perm()); err != nil {
-				return fmt.Errorf("failed to upload %s to %s: %w", file.source, file.dest, err)
+				return uploadError(err, file.source, file.dest, len(data))
 			}
 
 			mu.Lock()

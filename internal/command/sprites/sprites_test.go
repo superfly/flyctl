@@ -949,6 +949,7 @@ func TestIsTransient(t *testing.T) {
 	for _, err := range []error{
 		&sprites.APIError{StatusCode: http.StatusNotFound},
 		&sprites.APIError{StatusCode: http.StatusGatewayTimeout},
+		&sprites.APIError{StatusCode: http.StatusServiceUnavailable, ErrorCode: sprites.ErrCodeFileTooLarge},
 		errors.New("failed to connect: HTTP 404"),
 		errors.New("read tcp: i/o timeout"),
 		errors.New("read: connection reset by peer"),

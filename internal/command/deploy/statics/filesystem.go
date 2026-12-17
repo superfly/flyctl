@@ -2,7 +2,10 @@ package statics
 
 import (
 	"context"
+	"crypto/rand"
+	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"mime"
 	"net/http"
@@ -11,22 +14,28 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 
 	"github.com/aws/aws-sdk-go-v2/service/s3"
-	"github.com/aws/aws-sdk-go-v2/service/s3/types"
-	"github.com/samber/lo"
 	"github.com/superfly/flyctl/terminal"
 )
 
+const uploadIDKey = "fly-statics-upload"
+
+// Each PUT gets its own counter. The SDK makes its HTTP attempts serially.
+// A conflict on the first attempt stops workers without a readback.
+type putAttempts struct {
+	s3.HTTPClient
+	count int
+}
+
+func (a *putAttempts) Do(req *http.Request) (*http.Response, error) {
+	a.count++
+	return a.HTTPClient.Do(req)
+}
+
 // Upload a directory to the tigris bucket with the given prefix `dest`.
 func (deployer *DeployerState) uploadDirectory(ctx context.Context, dest, localPath string, localRoot *os.Root, files []string) error {
-	// Clean the destination path.
-	// This is for the case where someone launches an app, it fails, then they
-	// just delete the app and re-launch it.
-	if err := deployer.deleteDirectory(ctx, dest); err != nil {
-		return err
-	}
-
 	// Recursively upload the directory to the bucket.
 	workQueue := make(chan string, len(files))
 	for _, file := range files {
@@ -34,45 +43,15 @@ func (deployer *DeployerState) uploadDirectory(ctx context.Context, dest, localP
 	}
 	close(workQueue)
 
+	loc := location{deployer.s3, deployer.bucket, dest}
 	waitForWorkers := spawnWorkers(ctx, 5, func(ctx context.Context) error {
 		for file := range workQueue {
-
-			reader, err := openStaticFile(localRoot, file)
-			if err != nil {
+			if err := ctx.Err(); err != nil {
 				return err
 			}
-
-			info, err := reader.Stat()
+			reader, mimeType, err := openUploadFile(localRoot, localPath, file)
 			if err != nil {
-				_ = reader.Close()
-
 				return err
-			}
-			if !info.Mode().IsRegular() {
-				_ = reader.Close()
-
-				return fmt.Errorf("static path %q is not a regular file", filepath.Join(localPath, file))
-			}
-
-			mimeType := "application/octet-stream"
-			if detectedMime := mime.TypeByExtension(filepath.Ext(file)); detectedMime != "" {
-				mimeType = detectedMime
-			} else {
-				first512 := make([]byte, 512)
-				_, err = reader.Read(first512)
-				if err != nil {
-					_ = reader.Close()
-
-					return fmt.Errorf("failed to read static file %s: %w", file, err)
-				} else {
-					_, err = reader.Seek(0, 0)
-					if err != nil {
-						_ = reader.Close()
-
-						return fmt.Errorf("failed to seek static file %s: %w", file, err)
-					}
-					mimeType = http.DetectContentType(first512)
-				}
 			}
 
 			if runtime.GOOS == "windows" {
@@ -81,22 +60,16 @@ func (deployer *DeployerState) uploadDirectory(ctx context.Context, dest, localP
 
 			terminal.Debugf("Uploading to %s\n", path.Join(dest, file))
 
-			// Upload the file to the bucket.
-			_, err = deployer.s3.PutObject(ctx, &s3.PutObjectInput{
-				Bucket:      &deployer.bucket,
-				Key:         new(path.Join(dest, file)),
-				Body:        reader,
-				ContentType: &mimeType,
-			})
-			if err != nil {
-				_ = reader.Close()
-
-				return err
+			_, err = loc.putFile(ctx, file, reader, &mimeType, nil)
+			if closeErr := reader.Close(); closeErr != nil {
+				terminal.Debugf("failed to close file %s: %v", file, closeErr)
 			}
-
-			err = reader.Close()
 			if err != nil {
-				terminal.Debugf("failed to close file %s: %v", file, err)
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+
+				return fmt.Errorf("failed to upload static file %q: %w", file, err)
 			}
 		}
 
@@ -106,7 +79,88 @@ func (deployer *DeployerState) uploadDirectory(ctx context.Context, dest, localP
 	return waitForWorkers()
 }
 
-func openStaticFiles(localPath string) (*os.Root, []string, error) {
+// A retry after a lost response can hit our own create-only write. Both
+// uploads and moves must verify that object before publishing its path.
+func (loc location) putFile(ctx context.Context, file string, body *os.File, typ *string, size *int64) (*string, error) {
+	uploadID := rand.Text()
+	var attempts putAttempts
+	result, err := loc.client.PutObject(ctx, &s3.PutObjectInput{
+		Bucket:        &loc.bucket,
+		Key:           new(loc.prefix + file),
+		Body:          body,
+		ContentLength: size,
+		ContentType:   typ,
+		IfNoneMatch:   new("*"),
+		Metadata:      map[string]string{uploadIDKey: uploadID},
+	}, func(o *s3.Options) {
+		attempts.HTTPClient = o.HTTPClient
+		o.HTTPClient = &attempts
+	})
+	if err == nil {
+		return result.ETag, nil
+	}
+	var response interface{ HTTPStatusCode() int }
+	if attempts.count < 2 || ctx.Err() != nil || typ == nil || !errors.As(err, &response) || response.HTTPStatusCode() != http.StatusPreconditionFailed {
+		return nil, err
+	}
+
+	// Read the same file without sharing the SDK's seek position. A move
+	// needs the confirmed destination ETag for its final listing check.
+	info, statErr := body.Stat()
+	if statErr != nil {
+		return nil, err
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	reader := io.NewSectionReader(body, 0, info.Size())
+	tag, checkErr := loc.compareFile(checkCtx, file, reader, *typ, fileIdentity{uploadID: uploadID})
+	if checkErr != nil {
+		return nil, err
+	}
+
+	return tag, nil
+}
+
+// Use identical file checks and MIME detection for comparison and upload.
+func openUploadFile(root *os.Root, localPath, file string) (*os.File, string, error) {
+	reader, err := openStaticFile(root, file)
+	if err != nil {
+		return nil, "", err
+	}
+	info, err := reader.Stat()
+	if err != nil {
+		_ = reader.Close()
+
+		return nil, "", err
+	}
+	if !info.Mode().IsRegular() {
+		_ = reader.Close()
+
+		return nil, "", fmt.Errorf("static path %q is not a regular file", filepath.Join(localPath, file))
+	}
+	if typ := mime.TypeByExtension(filepath.Ext(file)); typ != "" {
+		return reader, typ, nil
+	}
+	var buf [512]byte
+	_, err = reader.Read(buf[:])
+	if err != nil && err != io.EOF {
+		_ = reader.Close()
+
+		return nil, "", fmt.Errorf("failed to read static file %s: %w", file, err)
+	}
+	if _, err := reader.Seek(0, 0); err != nil {
+		_ = reader.Close()
+
+		return nil, "", fmt.Errorf("failed to seek static file %s: %w", file, err)
+	}
+
+	return reader, http.DetectContentType(buf[:]), nil
+}
+
+func openStaticFiles(ctx context.Context, localPath string) (*os.Root, []string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, nil, err
+	}
 	projectRoot, err := os.OpenRoot(".")
 	if err != nil {
 		return nil, nil, err
@@ -155,6 +209,9 @@ func openStaticFiles(localPath string) (*os.Root, []string, error) {
 		if err != nil {
 			return err
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if d.IsDir() {
 			return nil
 		}
@@ -169,6 +226,15 @@ func openStaticFiles(localPath string) (*os.Root, []string, error) {
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf("static path %q is not a regular file", filepath.Join(localPath, name))
 		}
+		// Discover unreadable files in any directory before the first PUT.
+		// Reopen and validate again at upload time in case a file changed.
+		f, _, err := openUploadFile(localRoot, localPath, name)
+		if err != nil {
+			return fmt.Errorf("cannot read static file %q: %w", filepath.Join(localPath, name), err)
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
 		files = append(files, name)
 
 		return nil
@@ -180,53 +246,4 @@ func openStaticFiles(localPath string) (*os.Root, []string, error) {
 	}
 
 	return localRoot, files, nil
-}
-
-// Delete all files with the given prefix `dir` from the bucket.
-func (deployer *DeployerState) deleteDirectory(ctx context.Context, dir string) error {
-
-	if runtime.GOOS == "windows" {
-		dir = strings.ReplaceAll(dir, "\\", "/")
-	}
-
-	if !strings.HasSuffix(dir, "/") {
-		dir += "/"
-	}
-
-	paginator := s3.NewListObjectsV2Paginator(deployer.s3, &s3.ListObjectsV2Input{
-		Bucket:    &deployer.bucket,
-		Prefix:    new(dir),
-		Delimiter: new("/"),
-	})
-
-	for paginator.HasMorePages() {
-
-		listOutput, err := paginator.NextPage(ctx)
-		if err != nil {
-			return err
-		}
-
-		objectIdentifiers := lo.Map(listOutput.Contents, func(obj types.Object, _ int) types.ObjectIdentifier {
-			return types.ObjectIdentifier{
-				Key: obj.Key,
-			}
-		})
-
-		// Delete files in batches of 1000
-		split := lo.Chunk(objectIdentifiers, 1000)
-		for _, batch := range split {
-
-			_, err = deployer.s3.DeleteObjects(ctx, &s3.DeleteObjectsInput{
-				Bucket: &deployer.bucket,
-				Delete: &types.Delete{
-					Objects: batch,
-				},
-			})
-			if err != nil {
-				return err
-			}
-		}
-	}
-
-	return nil
 }

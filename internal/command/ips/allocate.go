@@ -145,7 +145,9 @@ Are you ok with this? Alternatively, you could allocate a shared IPv4 address wi
 
 func runAllocateIPAddressV6(ctx context.Context) (err error) {
 	if flag.GetBool(ctx, "private") {
-		return runAllocateIPAddress(ctx, flaps.IPAssignmentTypePrivateV6, flag.GetOrg(ctx), flag.GetString(ctx, "network"))
+		network := flapsutil.NormalizeNetworkName(flag.GetString(ctx, "network"))
+
+		return runAllocateIPAddress(ctx, flaps.IPAssignmentTypePrivateV6, flag.GetOrg(ctx), network)
 	}
 
 	return runAllocateIPAddress(ctx, flaps.IPAssignmentTypeV6, "", "")

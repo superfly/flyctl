@@ -182,6 +182,12 @@ func (state *launchState) scannerGeneratedDockerfile() bool {
 
 // determineDockerIgnore attempts to create a .dockerignore from .gitignore
 func (state *launchState) createDockerIgnore(ctx context.Context) (err error) {
+	// Django already generated or preserved the project's .dockerignore,
+	// even when --path points outside the current directory.
+	if state.sourceInfo != nil && state.sourceInfo.Family == "Django" {
+		return nil
+	}
+
 	io := iostreams.FromContext(ctx)
 	dockerIgnore := ".dockerignore"
 	gitIgnore := ".gitignore"

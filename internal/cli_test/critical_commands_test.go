@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,9 +20,11 @@ import (
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyutil"
+	"github.com/superfly/flyctl/internal/launchdarkly"
 	"github.com/superfly/flyctl/internal/metrics"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/uiex"
@@ -69,6 +73,8 @@ FLY_ACCESS_TOKEN overrides your saved login.`},
 		{Name: "volume env overrides config", Args: []string{"volume", "destroy", "vol_one", "-y"}, Mode: "volume", App: "env-app", EnvApp: "env-app", ConfigApp: "config-app", Output: "Destroyed volume ID: vol_one"},
 		{Name: "volume uses config", Args: []string{"volumes", "destroy", "vol_one", "-y"}, Mode: "volume", App: "config-app", ConfigApp: "config-app", Output: "Destroyed volume ID: vol_one"},
 		{Name: "volume infers app", Args: []string{"volumes", "destroy", "vol_one", "-y"}, Mode: "volume-infer", App: "inferred-app", Output: "Destroyed volume ID: vol_one"},
+		{Name: "volume update rejects empty ID", Args: []string{"volumes", "update", ""}, Code: 1, Error: "volume ID required"},
+		{Name: "volume update rejects empty ID even with an app", Args: []string{"volumes", "update", "", "--app", "example"}, Code: 1, Error: "volume ID required"},
 		{Name: "volume update infers app", Args: []string{"volumes", "update", "vol_one", "--snapshot-retention", "10"}, Mode: "volume-infer", App: "inferred-app", Output: "vol_one"},
 		{Name: "volume update env overrides config", Args: []string{"volumes", "update", "vol_one", "--snapshot-retention", "10"}, Mode: "volume", App: "env-app", EnvApp: "env-app", ConfigApp: "config-app", Output: "vol_one"},
 		{Name: "secrets stage flag reaches handler", Args: []string{"secrets", "set", "PASSWORD=private-value", "--stage", "--app", "flag-app"}, Mode: "secrets", App: "flag-app", EnvApp: "env-app", ConfigApp: "config-app", Output: "Secrets have been staged"},
@@ -81,6 +87,12 @@ FLY_ACCESS_TOKEN overrides your saved login.`},
 		{Name: "unset requires arguments", Args: []string{"secrets", "unset"}, Code: 1, Error: "requires at least 1 arg"},
 		{Name: "invalid expiry rejected", Args: []string{"tokens", "create", "deploy", "--expiry", "tomorrow"}, Code: 1, Error: "invalid duration"},
 		{Name: "unknown flag rejected", Args: []string{"volumes", "destroy", "--definitely-invalid"}, Code: 1, Error: "unknown flag"},
+	}
+	for _, args := range [][]string{{"ssh", "console"}, {"deploy"}} {
+		cases = append(cases,
+			criticalCommandCase{Name: args[0] + " DNS recovery", Args: args, ConfigApp: "example", Mode: "dns-recovered", Code: 1},
+			criticalCommandCase{Name: args[0] + " DNS failure", Args: args, ConfigApp: "example", Mode: "dns-failed", Code: 1},
+		)
 	}
 	for _, tc := range cases {
 		t.Run(tc.Name, func(t *testing.T) {
@@ -233,11 +245,18 @@ func TestCriticalCommandProcess(t *testing.T) {
 		},
 	}
 	ctx = flyutil.NewContextWithClient(ctx, client)
+	dnsLookup := tc.Mode == "dns-recovered" || tc.Mode == "dns-failed"
+	orgLookups := 0
 	ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{ListOrganizationsFunc: func(_ context.Context, _ bool) ([]uiex.Organization, error) {
 		require.Contains(t, []string{"create-refused", "wait-refused", "json-refused", "json-missing", "shell-create", "shell-wait", "shell-get"}, tc.Mode)
 		return []uiex.Organization{{Slug: "owner", ID: "private-org-id", InternalNumericID: 42}}, nil
 	}, GetOrganizationFunc: func(_ context.Context, slug string) (*uiex.Organization, error) {
 		require.Equal(t, "owner", slug)
+		if dnsLookup {
+			orgLookups++
+			return nil, errors.New("reached organization lookup")
+		}
+
 		return &uiex.Organization{ID: "org-42"}, nil
 	}})
 	refused := &flaps.FlapsError{OriginalError: errors.New("unauthorized"), ResponseStatusCode: http.StatusForbidden}
@@ -316,6 +335,35 @@ func TestCriticalCommandProcess(t *testing.T) {
 			return &fly.UpdateAppSecretsResp{Version: 42}, nil
 		},
 	})
+	if dnsLookup {
+		t.Setenv("FLY_FLAPS_BASE_URL", "")
+		t.Setenv("LOG_LEVEL", "trace") // Keep workflow spans in the test process.
+		client.GetCurrentUserFunc = func(context.Context) (*fly.User, error) {
+			require.Equal(t, "dns-recovered", tc.Mode)
+			return &fly.User{}, nil
+		}
+		ctx = launchdarkly.NewContextWithClient(ctx, &launchdarkly.Client{})
+		// Keep the real client and retry policies. Stop both commands at the
+		// organization lookup, before opening SSH or building an image.
+		transport := appLookupTransport(func(r *http.Request) (*http.Response, error) {
+			lookups++
+			require.Equal(t, http.MethodGet, r.Method)
+			require.Equal(t, "https://api.machines.dev/v1/apps/example", r.URL.String())
+			if lookups == 1 || tc.Mode == "dns-failed" {
+				dns := &net.DNSError{Name: r.URL.Hostname(), Err: "no such host", IsNotFound: true}
+				if lookups == 2 {
+					dns.Server = "192.0.2.2:53"
+				}
+				return nil, &net.OpError{Op: "dial", Net: "tcp", Err: dns}
+			}
+			body := `{"name":"example","organization":{"slug":"owner","internal_numeric_id":42}}`
+
+			return &http.Response{Request: r, StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
+		})
+		flapsClient, err := flapsutil.NewClientWithOptions(ctx, flaps.NewClientOpts{Tokens: tokens.Parse("test-token"), Transport: transport})
+		require.NoError(t, err)
+		ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
+	}
 	stdout, stderr, code := capture(ctx, t, tc.Args...)
 	switch tc.Mode {
 	case "revoke", "revoke-all-fail", "revoke-partial":
@@ -338,6 +386,16 @@ func TestCriticalCommandProcess(t *testing.T) {
 		require.NotContains(t, stdout+stderr, "test-token")
 		require.Equal(t, map[string]int{"shell-create": 1, "shell-wait": 1}[tc.Mode], mutations)
 		require.Equal(t, map[string]int{"shell-get": 1, "shell-wait": 1}[tc.Mode], lookups)
+	case "dns-recovered", "dns-failed":
+		require.Equal(t, 2, lookups)
+		if tc.Mode == "dns-recovered" {
+			require.Equal(t, 1, orgLookups)
+			require.Contains(t, stderr, "reached organization lookup")
+		} else {
+			require.Zero(t, orgLookups)
+			require.Contains(t, stderr, "on 192.0.2.2:53: no such host")
+		}
+		require.Zero(t, mutations)
 	case "lookup-error":
 		require.NotContains(t, stderr, "https://docs.fly.io/security/tokens/")
 		require.Equal(t, 1, lookups)
@@ -383,3 +441,7 @@ func TestCriticalCommandProcess(t *testing.T) {
 	fmt.Fprintln(os.Stderr, "CLI_CHECKS_PASSED")
 	os.Exit(code)
 }
+
+type appLookupTransport func(*http.Request) (*http.Response, error)
+
+func (f appLookupTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }

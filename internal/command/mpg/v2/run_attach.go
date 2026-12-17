@@ -7,7 +7,6 @@ import (
 	"github.com/superfly/flyctl/internal/tracing"
 	"net/url"
 
-	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/appsecrets"
@@ -43,7 +42,7 @@ func RunAttach(ctx context.Context, clusterID string) error {
 
 	for _, secret := range secrets {
 		if secret.Name == variableName {
-			return fmt.Errorf("app %s already has %s set. Use 'fly secrets unset %s' to remove it first", appName, variableName, variableName)
+			return secretAlreadySetError(appName, variableName)
 		}
 	}
 
@@ -191,10 +190,19 @@ func RunAttach(ctx context.Context, clusterID string) error {
 	}
 
 	// Write the secret.
-	s := map[string]string{}
-	s[variableName] = connectionUri
-
-	if err := tracing.WorkflowPhase(ctx, "set_connection_secret", func(ctx context.Context) error { return appsecrets.Update(ctx, flapsClient, appName, s, nil) }); err != nil {
+	// Create the secret without overwriting one set since the check above.
+	err = tracing.WorkflowPhase(ctx, "set_connection_secret", func(ctx context.Context) error {
+		return appsecrets.Create(ctx, flapsClient, appName, variableName, connectionUri)
+	})
+	var saveErr *appsecrets.VersionSaveError
+	switch {
+	case errors.Is(err, appsecrets.ErrSecretExists):
+		return secretAlreadySetError(appName, variableName)
+	case errors.As(err, &saveErr):
+		// The secret is set: finish the attachment rather than leave a
+		// secret that blocks running attach again.
+		fmt.Fprintf(io.ErrOut, "Warning: %s was set, but saving the app's secrets version locally failed, so a deploy may not see it until you run 'fly secrets sync': %v\n", variableName, err)
+	case err != nil:
 		return err
 	}
 
@@ -211,7 +219,11 @@ func RunAttach(ctx context.Context, clusterID string) error {
 	}
 
 	fmt.Fprintf(io.Out, "\nPostgres cluster %s is being attached to %s\n", clusterID, appName)
-	fmt.Fprintf(io.Out, "The following secret was added to %s:\n  %s=%s\n", appName, variableName, connectionUri)
+	if flag.GetBool(ctx, "hide-connection-string") {
+		fmt.Fprintf(io.Out, "The following secret was added to %s:\n  %s\n", appName, variableName)
+	} else {
+		fmt.Fprintf(io.Out, "The following secret was added to %s:\n  %s=%s\n", appName, variableName, connectionUri)
+	}
 
 	return nil
 }
@@ -224,24 +236,21 @@ func createUserPublicFirst(ctx context.Context, flapsClient flapsutil.FlapsClien
 		Role:     role,
 	}
 
-	// Creating a user isn't idempotent: if a retry follows a 502 or 503 that
-	// came after the user was created, it fails with "already exists".
-	ctx = fly.WithoutHTTPRetries(ctx)
-	created, err := flapsClient.CreateManagedPostgresUser(ctx, clusterID, req)
+	created, err := uiexmpg.RetryCreateV2User(ctx, func(ctx context.Context) (flaps.ManagedPostgresUser, error) {
+		created, err := flapsClient.CreateManagedPostgresUser(ctx, clusterID, req)
+
+		return created, uiexmpg.PublicCreateUserError(clusterID, err)
+	})
 	if errors.Is(err, flaps.ErrFlapsNotFound) {
-		input := mpgv2.CreateUserWithRoleInput{
-			Username: username,
-			Role:     role,
-		}
-		response, legacyErr := legacyClient.CreateUserWithRole(ctx, clusterID, input)
+		response, legacyErr := legacyClient.CreateUserWithRole(ctx, clusterID, mpgv2.CreateUserWithRoleInput(req))
 		if legacyErr != nil {
 			return mpgv2.User{}, legacyErr
 		}
 
-		return mpgv2.User{Name: response.Data.Name, Role: response.Data.Role}, nil
+		return response.Data, nil
 	}
 	if err != nil {
-		return mpgv2.User{}, uiexmpg.PublicCreateUserError(clusterID, err)
+		return mpgv2.User{}, err
 	}
 	// The public API (ui-ex Flaps.ManagedPostgresController.create_user)
 	// always sends {"data": {"username", "role"}} on success, so an empty
@@ -323,6 +332,12 @@ func createDatabasePublicFirst(ctx context.Context, flapsClient flapsutil.FlapsC
 func buildConnectionUri(baseUri, user, password, db string) (string, error) {
 	parsedURI, err := url.Parse(baseUri)
 	if err != nil {
+		// The parse error quotes the URI, and with it the cluster's password.
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			return "", urlErr.Err
+		}
+
 		return "", err
 	}
 	parsedURI.User = url.UserPassword(user, password)
@@ -349,4 +364,8 @@ func createAttachmentPublicFirst(ctx context.Context, flapsClient flapsutil.Flap
 	}
 
 	return nil
+}
+
+func secretAlreadySetError(appName, variableName string) error {
+	return fmt.Errorf("app %s already has %s set. Use 'fly secrets unset %s' to remove it first", appName, variableName, variableName)
 }

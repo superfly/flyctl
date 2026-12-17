@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -171,6 +172,8 @@ func TestPrintBlueInspection(t *testing.T) {
 func newBlueGreenStrategy(client flapsutil.FlapsClient, numberOfExistingMachines int) *blueGreen {
 	var machines []*machineUpdateEntry
 	ios, _, _, _ := iostreams.Test()
+	// Concurrent rollout workers share this stream. Output tests install their own writer.
+	ios.ErrOut = io.Discard
 
 	// testImageRef is a stable ImageRef used by test helpers. All machines in
 	// a test share the same image so DetectMultipleImageVersions passes without
