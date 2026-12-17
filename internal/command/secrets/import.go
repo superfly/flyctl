@@ -17,7 +17,9 @@ func newImport() (cmd *cobra.Command) {
 	const (
 		long = `Set one or more encrypted secrets for an app from standard input, one
 NAME=VALUE pair per line, for example ` + "`cat .env | fly secrets import`" + `. Blank
-lines and lines starting with # are skipped. Values can be wrapped in single
+lines and lines starting with # are skipped, as are a leading export on an
+assignment (as in shell-style .env files) and a UTF-8 byte order mark at the
+start of the input. Values can be wrapped in single
 or double quotes, and triple double quotes (""") allow multi-line values.
 In an unquoted value, a # starts a comment that runs to the end of the line.
 A # inside single or double quotes is part of the value, and a # comment can

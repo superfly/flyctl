@@ -257,6 +257,16 @@ func TestParseSecretsValidEdgeCases(t *testing.T) {
 		{name: "indented hash inside value", input: "FOO=\"\"\"\r\n  # OLD=1\r\nx  \"\"\"\t# note\r\n", want: map[string]string{"FOO": "\n  # OLD=1\nx  "}},
 		{name: "quotes in value", input: `FOO="""a"""b"""" # note`, want: map[string]string{"FOO": `a"""b"`}},
 		{name: "unquoted value keeps trailing spaces", input: "FOO=bar  ", want: map[string]string{"FOO": "bar  "}},
+		{name: "byte order mark before first secret", input: "\ufeffFOO=bar\nBAR=baz", want: map[string]string{"FOO": "bar", "BAR": "baz"}},
+		{name: "byte order mark before comment", input: "\ufeff# comment\nFOO=bar", want: map[string]string{"FOO": "bar"}},
+		{name: "byte order mark with CRLF", input: "\ufeffFOO=bar\r\nBAR=baz\r\n", want: map[string]string{"FOO": "bar", "BAR": "baz"}},
+		{name: "export prefix", input: "export FOO=bar", want: map[string]string{"FOO": "bar"}},
+		{name: "export prefix with tab and spaces", input: "export\t  FOO = bar", want: map[string]string{"FOO": "bar"}},
+		{name: "indented export prefix", input: "  export FOO=bar\nBAR=baz", want: map[string]string{"FOO": "bar", "BAR": "baz"}},
+		{name: "export prefix with quoted hash and comment", input: "export FOO='a#b' # comment", want: map[string]string{"FOO": "a#b"}},
+		{name: "export prefix with multiline value", input: "export FOO=\"\"\"a\nb\"\"\"\nBAR=baz", want: map[string]string{"FOO": "a\nb", "BAR": "baz"}},
+		{name: "byte order mark and export prefix", input: "\ufeffexport FOO=bar", want: map[string]string{"FOO": "bar"}},
+		{name: "secret named export", input: "export=bar", want: map[string]string{"export": "bar"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			secrets, err := parseSecrets(strings.NewReader(tt.input))
