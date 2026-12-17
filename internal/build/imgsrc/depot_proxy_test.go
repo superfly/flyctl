@@ -53,7 +53,9 @@ func TestDepotProxyConnect(t *testing.T) {
 func TestDepotWorkerThroughProxy(t *testing.T) {
 	const hostname = "worker.invalid"
 	if os.Getenv("FLYCTL_TEST_PROXY_CHILD") == "1" {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		// Allow for DNS resolution and the worker's initial readiness retry
+		// on busy runners. The proxy request count verifies the route.
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 		defer cancel()
 		// Only this subprocess uses the test DNS server.
 		net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {

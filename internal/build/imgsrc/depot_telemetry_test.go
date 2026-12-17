@@ -97,7 +97,9 @@ func TestDepotFailureReporting(t *testing.T) {
 			listener, err := net.Listen("tcp", "127.0.0.1:0")
 			require.NoError(t, err)
 			done := make(chan struct{})
-			canceled := ctx.Done()
+			// Keep stalled handshakes open until depotBuild has returned.
+			// Closing on ctx.Done races gRPC cancellation with a real TLS EOF.
+			release := make(chan struct{})
 			go func() {
 				defer close(done)
 				for {
@@ -117,12 +119,12 @@ func TestDepotFailureReporting(t *testing.T) {
 						if tc.name == "cancel_handshake" {
 							cancel()
 						}
-						<-canceled
+						<-release
 						conn.Close()
 					}
 				}
 			}()
-			defer func() { listener.Close(); <-done }()
+			defer func() { listener.Close(); close(release); <-done }()
 
 			connection := activeConnection("tcp://"+listener.Addr().String(), "82d1104c0034d8", certPEM, keyPEM)
 			if tc.name == "acquire_timeout" {
