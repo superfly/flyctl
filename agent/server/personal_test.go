@@ -110,6 +110,22 @@ func TestPersonalAccountsUseDistinctTunnels(t *testing.T) {
 	sharedB := establish("b", "shared")
 	require.Equal(t, sharedA, sharedB)
 
+	// Ensure a new traced command can join a tunnel created by a prior
+	// untraced invocation without disclosing that account's key in telemetry.
+	const parent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	reply := personalCommand(t, ctx, srv, "fo1_b", "establish-trace", "shared", "", parent)
+	var traced struct {
+		agent.EstablishResponse
+		Trace *wg.TunnelTrace
+	}
+	require.NoError(t, json.Unmarshal([]byte(strings.TrimPrefix(reply, "ok ")), &traced))
+	require.Equal(t, *sharedA, traced.EstablishResponse)
+	require.NotNil(t, traced.Trace)
+	require.True(t, traced.Trace.Reused)
+	require.NotZero(t, traced.Trace.TunnelID)
+	require.NotZero(t, traced.Trace.PeerID)
+	require.False(t, traced.Trace.Setup.Start.IsZero())
+
 	// Control requests still using the alias resolve it with their own tokens.
 	for _, account := range []string{"a", "b"} {
 		session := &session{srv: srv, tokens: tokens.Parse("fo1_" + account)}
