@@ -141,6 +141,28 @@ func TestPersonalAccountsUseDistinctTunnels(t *testing.T) {
 	require.Zero(t, traced.Trace.PeerSetup)
 	require.Zero(t, traced.Trace.DeviceUp)
 
+	// Ensure reuse still resolves the organization before checking the cache.
+	lookup := traced.Trace.OrganizationLookup
+	require.NotNil(t, lookup)
+	require.False(t, lookup.Failed)
+	require.False(t, lookup.Start.IsZero())
+	// A local GraphQL response can finish within one Windows clock tick.
+	require.False(t, lookup.Start.After(traced.Trace.Setup.Start))
+	require.True(t, lookup.GotConn)
+	require.True(t, lookup.WroteRequest)
+	require.True(t, lookup.FirstByte)
+
+	// Ensure a null GraphQL result returns the lookup without entering setup.
+	reply = personalCommand(t, ctx, srv, "fo1_b", "establish-trace", "missing", "", parent)
+	var failure agent.ErrorDiagnosticsResponse
+	require.NoError(t, json.Unmarshal([]byte(strings.TrimPrefix(reply, "err ")), &failure))
+	require.Equal(t, "organization_lookup", failure.Operation)
+	require.NotNil(t, failure.Trace)
+	require.NotNil(t, failure.Trace.OrganizationLookup)
+	require.True(t, failure.Trace.OrganizationLookup.Failed)
+	require.True(t, failure.Trace.OrganizationLookup.FirstByte)
+	require.Zero(t, failure.Trace.Setup)
+
 	// Control requests still using the alias resolve it with their own tokens.
 	for _, account := range []string{"a", "b"} {
 		session := &session{srv: srv, tokens: tokens.Parse("fo1_" + account)}

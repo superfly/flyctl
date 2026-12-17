@@ -69,15 +69,25 @@ func finishTunnelSpan(ctx context.Context, verb string, tr *wg.TunnelTrace, err 
 	// Both processes run on the same machine. Reconstruct the phases on
 	// their original timeline, including ones that ended in a timeout.
 	tracer := span.TracerProvider().Tracer("github.com/superfly/flyctl/agent")
-	phase := func(name string, p wg.TracePhase) {
+	phase := func(name string, p wg.TracePhase, attrs ...attribute.KeyValue) {
 		if p.Start.IsZero() {
 			return
 		}
-		_, child := tracer.Start(ctx, name, trace.WithTimestamp(p.Start))
+		_, child := tracer.Start(ctx, name, trace.WithTimestamp(p.Start), trace.WithAttributes(attrs...))
 		if p.Failed {
 			child.SetStatus(codes.Error, "failed")
 		}
 		child.End(trace.WithTimestamp(p.Start.Add(p.Duration)))
+	}
+	if org := tr.OrganizationLookup; org != nil {
+		phase("wireguard.organization.lookup", org.TracePhase,
+			attribute.Bool("wireguard.organization.dns_ok", org.DNS),
+			attribute.Bool("wireguard.organization.tcp_ok", org.TCP),
+			attribute.Bool("wireguard.organization.tls_ok", org.TLS),
+			attribute.Bool("wireguard.organization.got_connection", org.GotConn),
+			attribute.Bool("wireguard.organization.wrote_request", org.WroteRequest),
+			attribute.Bool("wireguard.organization.first_response_byte", org.FirstByte),
+		)
 	}
 	phase("wireguard.tunnel.setup", tr.Setup)
 	phase("wireguard.peer.setup", tr.PeerSetup)

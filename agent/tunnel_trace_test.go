@@ -136,3 +136,47 @@ func TestTracedPeerFailure(t *testing.T) {
 		require.NotContains(t, exported, "acme")
 	}
 }
+
+// Ensure the agent's failed organization request is visible before setup,
+// without forwarding the GraphQL error, organization slug or endpoint.
+func TestTracedOrganizationFailure(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	ctx, root := provider.Tracer("test").Start(t.Context(), "command")
+	defer root.End()
+	lookup := &wg.OrganizationLookupTrace{
+		TracePhase: wg.TracePhase{Start: time.Now(), Duration: 13 * time.Millisecond, Failed: true},
+		GotConn:    true, WroteRequest: true,
+	}
+	data, err := json.Marshal(ErrorDiagnosticsResponse{
+		Message: "lookup acme at secret.invalid failed", Operation: "organization_lookup", Reason: "network",
+		Trace: &wg.TunnelTrace{OrganizationLookup: lookup},
+	})
+	require.NoError(t, err)
+	client, _ := traceClient(t, "err "+string(data))
+	client.errorDiagnostics.Store(true)
+	client.tunnelTracing.Store(true)
+	_, err = client.Establish(ctx, "acme", "")
+	require.Error(t, err)
+
+	spans := recorder.Ended()
+	require.Len(t, spans, 2)
+	org, rpc := spans[0], spans[1]
+	require.Equal(t, "wireguard.organization.lookup", org.Name())
+	require.Equal(t, "wireguard.agent.establish", rpc.Name())
+	require.Equal(t, rpc.SpanContext().SpanID(), org.Parent().SpanID())
+	require.Equal(t, lookup.Duration, org.EndTime().Sub(org.StartTime()))
+	flags := make(map[string]bool)
+	for _, attr := range org.Attributes() {
+		flags[string(attr.Key)] = attr.Value.AsBool()
+	}
+	require.Contains(t, flags, "wireguard.organization.first_response_byte")
+	require.False(t, flags["wireguard.organization.first_response_byte"])
+	require.True(t, flags["wireguard.organization.wrote_request"])
+	for _, s := range spans {
+		require.Equal(t, codes.Error, s.Status().Code)
+		exported := fmt.Sprint(s.Attributes(), s.Status(), s.Events())
+		require.NotContains(t, exported, "acme")
+		require.NotContains(t, exported, "secret.invalid")
+	}
+}

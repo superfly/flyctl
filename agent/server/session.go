@@ -233,10 +233,16 @@ func (s *session) reestablish(ctx context.Context, args ...string) {
 
 var errNoSuchOrg = errors.New("no such organization")
 
-func (s *session) fetchOrg(ctx context.Context, slug string) (*fly.Organization, error) {
+func (s *session) fetchOrg(ctx context.Context, slug string) (org *fly.Organization, err error) {
+	if s.trace != nil {
+		var finish func(error)
+		ctx, finish = traceOrganizationLookup(ctx, s.trace)
+		defer func() { finish(err) }()
+	}
+
 	// Listing every organization can fail for tokens restricted to one org.
 	// Tunnel setup only needs the organization the client requested.
-	org, err := s.getClient(ctx).GetOrganizationBySlug(ctx, slug)
+	org, err = s.getClient(ctx).GetOrganizationBySlug(ctx, slug)
 	if isOrgNotFound(err) || (err == nil && org == nil) {
 		return nil, errNoSuchOrg
 	}
