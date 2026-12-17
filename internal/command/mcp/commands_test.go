@@ -608,9 +608,131 @@ func TestLaunchImageWithoutCmd(t *testing.T) {
 	require.Len(t, *calls, 3)
 	require.Equal(t, "launch", (*calls)[0][0])
 	require.Equal(t, []string{"mcp", "add"}, (*calls)[1][:2])
+	require.Equal(t, "example", argAfter((*calls)[1], "--name"))
 	require.Contains(t, (*calls)[1], "--config")
 	require.Contains(t, (*calls)[1], "--bearer-token")
 	require.Equal(t, "deploy", (*calls)[2][0])
+}
+
+func TestDeriveMCPServerName(t *testing.T) {
+	for _, tc := range []struct {
+		cmdParts []string
+		image    string
+		want     string
+	}{
+		{[]string{"npx", "-y", "@modelcontextprotocol/server-memory"}, "", "server-memory"},
+		{[]string{"npx", "-y", "@modelcontextprotocol/server-memory@1.2.3"}, "", "server-memory"},
+		{[]string{"uvx", "mcp-server-fetch"}, "", "mcp-server-fetch"},
+		// An entrypoint-only image has no CMD to derive from, so the image
+		// names the server instead of every such launch sharing "fly-mcp".
+		{nil, "ghcr.io/acme/weather-mcp:v2", "weather-mcp"},
+		{nil, "weather-mcp", "weather-mcp"},
+		{nil, "acme/west.weather_mcp:latest", "west-weather-mcp"},
+		{[]string{"npx", "forecast"}, "acme/other:latest", "forecast"},
+		{nil, "localhost:5000/acme/weather-mcp@sha256:abc123", "weather-mcp"},
+		{[]string{}, "flyio/mcp", "fly-mcp"},
+		{nil, "", "fly-mcp"},
+	} {
+		got, _ := deriveMCPServerName(tc.cmdParts, tc.image)
+		require.Equal(t, tc.want, got,
+			"cmdParts=%v image=%q", tc.cmdParts, tc.image)
+	}
+}
+
+func TestLaunchImagePreservesExistingClientEntry(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	config := filepath.Join(dir, "client.json")
+	existing := []string{"mcp", "proxy", "--url", "https://first.invalid"}
+	writeServers(t, config, "mcpServers", map[string][]string{"example": existing})
+	ref := pushImage(t, v1.Config{Entrypoint: []string{"server"}})
+	ctx := testCommand(t, NewLaunch(), "--image", ref, "--config", config)
+
+	original := flyctl
+	t.Cleanup(func() { flyctl = original })
+	flyctl = func(args ...string) error {
+		switch args[0] {
+		case "launch", "secrets", "deploy":
+			return nil
+		case "mcp":
+			require.Equal(t, "add", args[1])
+			add := testCommand(t, NewAdd(), append(args[2:], "--url", "https://second.invalid")...)
+			return runAdd(appconfig.WithConfig(add, &appconfig.Config{AppName: "actual-app"}))
+		default:
+			return fmt.Errorf("unexpected command %s", args[0])
+		}
+	}
+
+	require.NoError(t, runLaunch(ctx))
+	require.Equal(t, existing, entryArgs(t, config, "example"))
+	require.Equal(t, "https://second.invalid", argAfter(entryArgs(t, config, "example-2"), "--url"))
+}
+
+func TestLaunchChoosesOneFreeNameAcrossSelectedClients(t *testing.T) {
+	calls := recordFlyctl(t)
+	t.Chdir(t.TempDir())
+	ctx := testCommand(t, NewLaunch(), "--zed", "--config", "mcp.json", "npx -y @scope/weather@1")
+	writeServers(t, zedPath(t), "context_servers", map[string][]string{"weather": {}})
+	require.NoError(t, os.WriteFile("mcp.json", []byte(`{
+        // A custom client already uses the next name.
+        "mcpServers": {"weather-2": {},},
+    }`), 0o600))
+
+	require.NoError(t, runLaunch(ctx))
+	require.Len(t, *calls, 3)
+	require.Equal(t, "weather-3", argAfter((*calls)[1], "--name"))
+	require.Contains(t, (*calls)[1], "--zed")
+	require.Contains(t, (*calls)[1], "--config")
+}
+
+func TestLaunchIgnoresUnselectedClientsAndEmptyPaths(t *testing.T) {
+	calls := recordFlyctl(t)
+	t.Chdir(t.TempDir())
+	ctx := testCommand(t, NewLaunch(), "--config", "", "--config", "client.json", "npx @org/weather")
+	writeServers(t, zedPath(t), "context_servers", map[string][]string{"weather": {}})
+
+	require.NoError(t, runLaunch(ctx))
+	require.Len(t, *calls, 3)
+	require.Equal(t, "weather", argAfter((*calls)[1], "--name"))
+	require.NotContains(t, (*calls)[1], "--zed")
+	require.NotContains(t, (*calls)[1], "")
+}
+
+func TestLaunchKeepsExplicitNames(t *testing.T) {
+	for _, f := range []string{"--name", "--server"} {
+		t.Run(f, func(t *testing.T) {
+			calls := recordFlyctl(t)
+			t.Chdir(t.TempDir())
+			ctx := testCommand(t, NewLaunch(), f, "chosen", "--zed", "npx @org/weather")
+			writeServers(t, zedPath(t), "context_servers", map[string][]string{"chosen": {}})
+
+			require.NoError(t, runLaunch(ctx))
+			require.Len(t, *calls, 3)
+			require.Equal(t, "chosen", argAfter((*calls)[1], "--name"))
+		})
+	}
+}
+
+func TestLaunchKeepsPlainCommandName(t *testing.T) {
+	calls := recordFlyctl(t)
+	t.Chdir(t.TempDir())
+	ctx := testCommand(t, NewLaunch(), "--zed", "npx weather")
+	writeServers(t, zedPath(t), "context_servers", map[string][]string{"weather": {}})
+
+	require.NoError(t, runLaunch(ctx))
+	require.Len(t, *calls, 3)
+	require.Equal(t, "weather", argAfter((*calls)[1], "--name"))
+}
+
+func TestLaunchChecksClientBeforeCreatingApp(t *testing.T) {
+	calls := recordFlyctl(t)
+	t.Chdir(t.TempDir())
+	ctx := testCommand(t, NewLaunch(), "--config", "mcp.json", "npx @org/weather")
+	for _, invalid := range []string{"{", "null", `{"mcpServers":[]}`} {
+		require.NoError(t, os.WriteFile("mcp.json", []byte(invalid), 0o600))
+		require.ErrorContains(t, runLaunch(ctx), "mcp.json")
+		require.Empty(t, *calls)
+	}
 }
 
 func TestLaunchWithoutClientConfiguresAuthentication(t *testing.T) {
@@ -705,4 +827,111 @@ func TestSelectServerAndConfigNonInteractiveHintWorks(t *testing.T) {
 			require.Equal(t, zedPath(t), paths[0].Path)
 		})
 	}
+}
+
+// fly mcp proxy accepts -u/-p and --flag=value, so an entry written that way
+// (by hand, or by another tool) must give fly mcp inspect the same credentials.
+func TestInspectReadsCredentialsInAnyFlagForm(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("npx is faked with a shell script")
+	}
+
+	cases := map[string][]string{
+		"shorthand":          {"-u", "bob", "-p", "s3cret"},
+		"long with equals":   {"--user=bob", "--password=s3cret"},
+		"short with equals":  {"-u=bob", "-p=s3cret"},
+		"short attached":     {"-ubob", "-ps3cret"},
+		"last occurrence":    {"--user=first", "--password", "old", "-ubob", "-ps3cret"},
+		"flag-like instance": {"--user", "bob", "--password", "s3cret", "--instance", "-unrelated"},
+	}
+
+	for name, credentials := range cases {
+		t.Run(name, func(t *testing.T) {
+			bin := t.TempDir()
+			proxyInfoOut := filepath.Join(bin, "proxy-info")
+			script := fmt.Appendf(nil, "#!/bin/sh\nfor arg in \"$@\"; do case \"$arg\" in %s=*) cp \"${arg#*=}\" '%s';; esac; done\n", inspectorProxyInfoFileEnvKey, proxyInfoOut)
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "npx"), script, 0o755))
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			ctx := testCommand(t, NewInspect(), "--zed", "--server", "my-mcp")
+			writeServers(t, zedPath(t), "context_servers", map[string][]string{
+				"my-mcp": append([]string{"mcp", "proxy", "--url", "https://my-mcp.fly.dev"}, credentials...),
+			})
+
+			require.NoError(t, runInspect(ctx))
+			data, err := os.ReadFile(proxyInfoOut)
+			require.NoError(t, err)
+			var proxyInfo mcpProxy.ProxyInfo
+			require.NoError(t, json.Unmarshal(data, &proxyInfo))
+			require.Equal(t, "bob", proxyInfo.User)
+			require.Equal(t, "s3cret", proxyInfo.Password)
+		})
+	}
+}
+
+func TestProxyEntryParsesValuesAsProxyFlags(t *testing.T) {
+	for _, tc := range []struct {
+		args           []any
+		user, password string
+	}{
+		{[]any{"--user", "blue", "--password", "-umber"}, "blue", "-umber"},
+		{[]any{"--password", "paint", "-u", "-purple"}, "-purple", "paint"},
+		{[]any{"-ublue", "-p", "--user=orange"}, "blue", "--user=orange"},
+		{[]any{"-iublue", "-ppaint", "--"}, "blue", "paint"},
+		{[]any{"--user=blue", "-p="}, "blue", "="},
+		{[]any{"--user=blue", "-ppaint", "--password="}, "blue", ""},
+	} {
+		info, err := mcpProxyInfoFromEntry(map[string]any{"args": append([]any{"mcp", "proxy"}, tc.args...)})
+		require.NoError(t, err)
+		require.Equal(t, tc.user, info.User)
+		require.Equal(t, tc.password, info.Password)
+	}
+}
+
+func TestInspectSelectsCustomClientFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "client,local.json")
+	ctx := testCommand(t, NewInspect(), "--server", "example", "--config", path)
+	writeServers(t, zedPath(t), "context_servers", map[string][]string{"example": {"mcp", "proxy", "--url", "https://other.invalid"}})
+	writeServers(t, path, "mcpServers", map[string][]string{"example": {"mcp", "proxy", "--url=https://example.invalid", "-ublue", "-p", "--bearer-token", "--ping"}})
+
+	require.Empty(t, flag.GetAppConfigFilePath(ctx))
+	server, paths, err := selectInspectServer(ctx)
+	require.NoError(t, err)
+	require.Len(t, paths, 1)
+	require.Equal(t, path, paths[0].Path)
+	entry, err := readServerEntry(paths[0], server)
+	require.NoError(t, err)
+	info, err := mcpProxyInfoFromEntry(entry)
+	require.NoError(t, err)
+	require.Equal(t, "https://example.invalid", info.Url)
+	require.Equal(t, "blue", info.User)
+	require.Equal(t, "--bearer-token", info.Password)
+	require.Empty(t, info.BearerToken)
+}
+
+func TestProxyFlagsOnlyApplyToProxyEntries(t *testing.T) {
+	for _, args := range [][]any{
+		{"-u", "bridge.py", "--url", "https://example.invalid"},
+		{"bridge.py", "--timeout", "30s", "--url", "https://example.invalid"},
+	} {
+		info, err := mcpProxyInfoFromEntry(map[string]any{"command": "python3", "args": args})
+		require.NoError(t, err)
+		require.Empty(t, info.User)
+		require.Equal(t, "https://example.invalid", info.Url)
+	}
+
+	info, err := mcpProxyInfoFromEntry(map[string]any{
+		"command": "/opt/bin/renamed",
+		"args":    []any{"--debug", "mcp", "proxy", "-ublue", "-ppaint"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "blue", info.User)
+	require.Equal(t, "paint", info.Password)
+}
+
+func TestProxyEntryParseErrorsOmitStoredArguments(t *testing.T) {
+	_, err := mcpProxyInfoFromEntry(map[string]any{"args": []any{"mcp", "proxy", "--timeout", "private-value"}})
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "private-value")
 }

@@ -403,8 +403,6 @@ func ServerMap(configPaths []ConfigPath) (map[string]any, error) {
 }
 
 func SelectServerAndConfig(ctx context.Context, configIsArray bool) (string, []ConfigPath, error) {
-	server := flag.GetString(ctx, "server")
-
 	// Check if the user has specified any client flags
 	configSelected := false
 	for client := range McpClients {
@@ -418,7 +416,12 @@ func SelectServerAndConfig(ctx context.Context, configIsArray bool) (string, []C
 		}
 	}
 
-	// Get a list of config paths
+	return selectConfiguredServer(ctx, configIsArray)
+}
+
+// selectConfiguredServer uses only the clients and paths selected by the caller.
+func selectConfiguredServer(ctx context.Context, configIsArray bool) (string, []ConfigPath, error) {
+	server := flag.GetString(ctx, "server")
 	configPaths, err := ListConfigPaths(ctx, true)
 	if err != nil {
 		return "", nil, err
@@ -701,9 +704,7 @@ type MCPServer struct {
 	Command string   `json:"command"`
 }
 
-func configExtract(config ConfigPath, server string) (map[string]any, error) {
-	// Check if the file exists
-	// Read the configuration file
+func readServerEntry(config ConfigPath, server string) (map[string]any, error) {
 	data, err := os.ReadFile(config.Path)
 	if err != nil {
 		return nil, fmt.Errorf("Error reading file: %v", err)
@@ -725,6 +726,19 @@ func configExtract(config ConfigPath, server string) (map[string]any, error) {
 		return nil, fmt.Errorf("Error finding MCP server configuration: %v", err)
 	}
 
+	return serverConfig, nil
+}
+
+func configExtract(config ConfigPath, server string) (map[string]any, error) {
+	serverConfig, err := readServerEntry(config, server)
+	if err != nil {
+		return nil, err
+	}
+
+	return withServerMetadata(serverConfig), nil
+}
+
+func withServerMetadata(serverConfig map[string]any) map[string]any {
 	args, ok := serverConfig["args"].([]any)
 
 	if ok {
@@ -754,7 +768,7 @@ func configExtract(config ConfigPath, server string) (map[string]any, error) {
 		}
 	}
 
-	return serverConfig, nil
+	return serverConfig
 }
 
 // unmarshalJSONC unmarshals JSONC (JSON with line/block comments and trailing

@@ -31,8 +31,9 @@ or use ` + "`--image`" + ` to run an image's own entrypoint and CMD.
 The app is created with ` + "`fly launch --yes --no-deploy`" + ` and then deployed
 to a single Machine, which suspends when idle unless you change
 ` + "`--auto-stop`" + `. The app is named after ` + "`--name`" + `, else ` + "`--server`" + `, else a
-name derived from the command, and gets a random suffix if that name is
-taken. This creates billable resources; remove them with
+name derived from the command or image. For an image with no CMD or a
+scoped npm package, an occupied client name gets a numeric suffix. The app
+gets a random suffix if its name is taken. Remove these billable resources with
 ` + "`fly mcp destroy`" + `.
 
 By default, launch sets a random bearer token on the app before deploying it.
@@ -142,6 +143,86 @@ authentication.
 	return cmd
 }
 
+// deriveMCPServerName picks a default server (and app) name from the command
+// being launched, or from the image when the image's entrypoint is the whole
+// command and there is no CMD to derive from. Without the image fallback,
+// every entrypoint-only image was named "fly-mcp", so launching a second one
+// replaced the first one's entry in the client config.
+func deriveMCPServerName(cmdParts []string, image string) (name string, checkClients bool) {
+	ignoreWords := []string{"npx", "uvx", "-y", "--yes", "go", "run"}
+
+	for _, w := range cmdParts {
+		if slices.Contains(ignoreWords, w) {
+			continue
+		}
+		// Preserve plain command names and their existing replacement behavior.
+		scoped := strings.HasPrefix(w, "@") && strings.Contains(w, "/")
+		if scoped {
+			_, w, _ = strings.Cut(w, "/")
+		}
+		w, _, _ = strings.Cut(w, "@")
+		parts := regexp.MustCompile(`[-\w]+`).FindAllString(w, -1)
+		if len(parts) > 0 {
+			return parts[len(parts)-1], scoped
+		}
+	}
+
+	// flyio/mcp is the generic wrapper image used for --setup launches; its
+	// name says nothing about the server being launched.
+	if len(cmdParts) == 0 && image != "" && image != "flyio/mcp" {
+		// Keep the entire repository name, including the parts before a dot.
+		repo, _, _ := strings.Cut(image, "@")
+		repo = repo[strings.LastIndexByte(repo, '/')+1:]
+		repo, _, _ = strings.Cut(repo, ":")
+		if repo != "" {
+			return regexp.MustCompile(`[._]+`).ReplaceAllString(repo, "-"), true
+		}
+	}
+
+	return "fly-mcp", false
+}
+
+// A launch creates one server entry in every selected client. Only choose
+// a new name for implicit launches, before creating a billable app.
+func availableLaunchName(paths []ConfigPath, base string) (string, error) {
+	used := make(map[string]bool)
+	for _, dest := range paths {
+		data, err := os.ReadFile(dest.Path)
+		if os.IsNotExist(err) {
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+
+		var config map[string]any
+		if err := unmarshalJSONC(data, &config); err != nil {
+			return "", fmt.Errorf("failed to parse %s: %w", dest.Path, err)
+		}
+		if config == nil {
+			return "", fmt.Errorf("expected a JSON object in %s", dest.Path)
+		}
+		raw, exists := config[dest.ConfigName]
+		if !exists {
+			continue
+		}
+		entries, ok := raw.(map[string]any)
+		if !ok {
+			return "", fmt.Errorf("%s field exists in %s but is not a map", dest.ConfigName, dest.Path)
+		}
+		for key := range entries {
+			used[key] = true
+		}
+	}
+
+	candidate := base
+	for n := 2; used[candidate]; n++ {
+		candidate = fmt.Sprintf("%s-%d", base, n)
+	}
+
+	return candidate, nil
+}
+
 func runLaunch(ctx context.Context) error {
 	log := logger.FromContext(ctx)
 
@@ -149,7 +230,7 @@ func runLaunch(ctx context.Context) error {
 
 	// These paths are relative to the directory the user ran the command in, so
 	// resolve them before changing directory below.
-	configs, err := absoluteConfigs(flag.GetStringArray(ctx, "config"))
+	configs, err := launchConfigPaths(ctx)
 	if err != nil {
 		return err
 	}
@@ -201,24 +282,12 @@ func runLaunch(ctx context.Context) error {
 	}
 
 	if serverName == "" {
-		serverName = "fly-mcp"
-
-		ignoreWords := []string{"npx", "uvx", "-y", "--yes", "go", "run"}
-
-		for _, w := range cmdParts {
-			if !slices.Contains(ignoreWords, w) {
-				if at := strings.Index(w, "@"); at != -1 {
-					w = w[:at]
-				}
-
-				re := regexp.MustCompile(`[-\w]+`)
-				split := re.FindAllString(w, -1)
-
-				if len(split) > 0 {
-					serverName = split[len(split)-1]
-
-					break
-				}
+		var checkClients bool
+		serverName, checkClients = deriveMCPServerName(cmdParts, image)
+		if checkClients {
+			serverName, err = availableLaunchName(configs, serverName)
+			if err != nil {
+				return err
 			}
 		}
 	}
@@ -353,17 +422,11 @@ func runLaunch(ctx context.Context) error {
 	args = []string{}
 
 	// Add the MCP server to the MCP client configurations
-	for client := range McpClients {
-		if flag.GetBool(ctx, client) {
-			log.Debugf("Adding %s to MCP client configuration", client)
-			args = append(args, "--"+client)
-		}
-	}
-
 	for _, config := range configs {
-		if config != "" {
-			log.Debugf("Adding %s to MCP client configuration", config)
-			args = append(args, "--config", config)
+		if config.ToolName != "" {
+			args = append(args, "--"+config.ToolName)
+		} else {
+			args = append(args, "--config", config.Path)
 		}
 	}
 
@@ -458,12 +521,15 @@ func runLaunch(ctx context.Context) error {
 
 	// If the inspector flag is set, run the MCP inspector
 	if flag.GetBool(ctx, "inspector") {
-		server, err := configExtract(ConfigPath{Path: tmpConfig, ConfigName: "mcpServers"}, serverName)
+		server, err := readServerEntry(ConfigPath{Path: tmpConfig, ConfigName: "mcpServers"}, serverName)
 		if err != nil {
 			return fmt.Errorf("failed to extract config: %w", err)
 		}
 
-		proxyInfo := mcpProxyInfoFromEntry(server)
+		proxyInfo, err := mcpProxyInfoFromEntry(server)
+		if err != nil {
+			return err
+		}
 		if err := runProxyOrInspect(ctx, proxyInfo, true); err != nil {
 			return fmt.Errorf("failed to run MCP inspector: %w", err)
 		}
@@ -473,21 +539,31 @@ func runLaunch(ctx context.Context) error {
 	return nil
 }
 
-// absoluteConfigs makes each path absolute, leaving empty ones as they are.
-func absoluteConfigs(paths []string) ([]string, error) {
-	out := make([]string, 0, len(paths))
-	for _, path := range paths {
-		if path != "" {
-			abs, err := filepath.Abs(path)
+// Resolve only the clients launch will pass to mcp add. Unlike other MCP
+// commands, launch also works with no clients and ignores empty --config paths.
+func launchConfigPaths(ctx context.Context) ([]ConfigPath, error) {
+	var configs []ConfigPath
+	home, err := os.UserHomeDir()
+	for _, client := range legacyConfigPaths(home) {
+		if flag.GetBool(ctx, client.ToolName) {
 			if err != nil {
-				return nil, fmt.Errorf("failed to get absolute path for %s: %w", path, err)
+				return nil, fmt.Errorf("failed to get home directory: %w", err)
 			}
-			path = abs
+			configs = append(configs, client)
 		}
-		out = append(out, path)
+	}
+	for _, path := range flag.GetStringArray(ctx, "config") {
+		if path == "" {
+			continue
+		}
+		abs, err := filepath.Abs(path)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get absolute path for %s: %w", path, err)
+		}
+		configs = append(configs, ConfigPath{Path: abs, ConfigName: "mcpServers"})
 	}
 
-	return out, nil
+	return configs, nil
 }
 
 // absoluteLocalFiles makes the local path of each /path/inside/machine=<local/path>

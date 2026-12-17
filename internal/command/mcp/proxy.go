@@ -123,10 +123,11 @@ connected to a remote MCP server through ` + "`fly mcp proxy`" + `. The Inspecto
 runs through ` + "`npx`" + `, which needs Node.js installed.
 
 The URL and bearer token are read from an entry in an MCP client config
-file, chosen with ` + "`--server`" + ` and one client flag (such as ` + "`--claude`" + `).
+file, chosen with ` + "`--server`" + ` and a client flag such as ` + "`--claude`" + ` or ` + "`--config`" + `.
 Leave either out and it is picked as described in ` + "`fly mcp remove --help`" + `.
 Flags such as ` + "`--url`" + ` and ` + "`--bearer-token`" + ` override the values in the
-entry. For a server that uses HTTP basic auth, pass ` + "`--user`" + ` and
+entry. For a server that uses HTTP basic auth, the entry supplies the
+user and password unless you override them with ` + "`--user`" + ` and
 ` + "`--password`" + `.
 `
 		usage = "inspect"
@@ -141,7 +142,7 @@ entry. For a server that uses HTTP basic auth, pass ` + "`--user`" + ` and
 			Name:        "server",
 			Description: "Name of the MCP server in the MCP client configuration",
 		},
-		flag.String{
+		flag.StringArray{
 			Name:        "config",
 			Description: "Path to the MCP client configuration file",
 		},
@@ -209,41 +210,101 @@ func entryArg(entry map[string]any, name string) string {
 	return ""
 }
 
-func mcpProxyInfoFromEntry(entry map[string]any) mcpProxy.ProxyInfo {
-	proxyInfo := mcpProxy.ProxyInfo{Mode: "passthru"}
-	proxyInfo.Url, _ = entry["url"].(string)
-	proxyInfo.BearerToken, _ = entry["bearer-token"].(string)
-	proxyInfo.User = entryArg(entry, "--user")
-	proxyInfo.Password = entryArg(entry, "--password")
+// Parse the proxy arguments together so a value that looks like a flag is
+// consumed by the right option. Keep basic auth out of configExtract, whose
+// result is also used by fly mcp list.
+func mcpProxyInfoFromEntry(entry map[string]any) (mcpProxy.ProxyInfo, error) {
+	info := mcpProxy.ProxyInfo{Mode: "passthru"}
+	info.Url, _ = entry["url"].(string)
+	info.BearerToken, _ = entry["bearer-token"].(string)
 
-	return proxyInfo
+	raw, _ := entry["args"].([]any)
+	if len(raw) == 0 {
+		return info, nil
+	}
+	args := make([]string, len(raw))
+	for i, value := range raw {
+		arg, ok := value.(string)
+		if !ok {
+			return info, fmt.Errorf("expected strings in MCP client arguments")
+		}
+		args[i] = arg
+	}
+
+	flags := NewProxy().Flags()
+	// These are normally inherited from the root command.
+	flags.StringP(flagnames.AccessToken, "t", "", "")
+	flags.Bool(flagnames.Verbose, false, "")
+	flags.Bool(flagnames.Debug, false, "")
+	flags.SetOutput(io.Discard)
+	parseErr := flags.Parse(args)
+	// Other executables use -u and -p for unrelated options. Keep the
+	// previous long-form lookup for those entries. The flyctl binary can
+	// be renamed, so use the command words after parsing global flags.
+	words := flags.Args()
+	if len(words) < 2 || words[0] != "mcp" || words[1] != "proxy" {
+		entry = withServerMetadata(entry)
+		info.Url, _ = entry["url"].(string)
+		info.BearerToken, _ = entry["bearer-token"].(string)
+		info.User = entryArg(entry, "--user")
+		info.Password = entryArg(entry, "--password")
+
+		return info, nil
+	}
+	if parseErr != nil {
+		// Parser diagnostics can include the stored arguments.
+		return info, fmt.Errorf("invalid MCP proxy arguments in the client configuration")
+	}
+	info.User, _ = flags.GetString("user")
+	info.Password, _ = flags.GetString("password")
+	if flags.Changed("url") {
+		info.Url, _ = flags.GetString("url")
+	}
+	if flags.Changed("bearer-token") {
+		info.BearerToken, _ = flags.GetString("bearer-token")
+	}
+
+	return info, nil
+}
+
+func selectInspectServer(ctx context.Context) (string, []ConfigPath, error) {
+	// An explicit file must not silently fall back to another client's entry.
+	if flag.IsSpecified(ctx, "config") {
+		return selectConfiguredServer(ctx, false)
+	}
+
+	return SelectServerAndConfig(ctx, false)
 }
 
 func runInspect(ctx context.Context) error {
 	proxyInfo := getInfo(ctx)
 
-	server, configPaths, err := SelectServerAndConfig(ctx, false)
+	server, configPaths, err := selectInspectServer(ctx)
 	if err != nil {
 		return err
 	}
 
 	if len(configPaths) == 1 {
-		mcpConfig, err := configExtract(configPaths[0], server)
+		mcpConfig, err := readServerEntry(configPaths[0], server)
 		if err != nil {
 			return err
 		}
 
+		stored, err := mcpProxyInfoFromEntry(mcpConfig)
+		if err != nil {
+			return err
+		}
 		if proxyInfo.Url == "" {
-			proxyInfo.Url, _ = mcpConfig["url"].(string)
+			proxyInfo.Url = stored.Url
 		}
 		if proxyInfo.BearerToken == "" {
-			proxyInfo.BearerToken, _ = mcpConfig["bearer-token"].(string)
+			proxyInfo.BearerToken = stored.BearerToken
 		}
 		if proxyInfo.User == "" {
-			proxyInfo.User = entryArg(mcpConfig, "--user")
+			proxyInfo.User = stored.User
 		}
 		if proxyInfo.Password == "" {
-			proxyInfo.Password = entryArg(mcpConfig, "--password")
+			proxyInfo.Password = stored.Password
 		}
 	} else if len(configPaths) > 1 {
 		return fmt.Errorf("multiple MCP client configuration files specified. Please specify at most one")
