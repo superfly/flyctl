@@ -5,12 +5,10 @@ import (
 	"context"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"time"
 
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
-	"golang.zx2c4.com/wireguard/conn"
 )
 
 // TunnelTrace belongs to one agent request. Return only measurements to the
@@ -26,7 +24,7 @@ type TunnelTrace struct {
 
 	PeerSetup, EndpointLookup, ProxyListen TracePhase `json:",omitzero"`
 	GatewayHello, GatewayAuth, GatewayInit TracePhase `json:",omitzero"`
-	DeviceStart, SocketBind                TracePhase `json:",omitzero"`
+	DeviceStart, DeviceUp                  TracePhase `json:",omitzero"`
 }
 
 type TracePhase struct {
@@ -62,22 +60,6 @@ func WithTunnelTrace(ctx context.Context, parent string) (context.Context, *Tunn
 func TunnelTraceFromContext(ctx context.Context) *TunnelTrace {
 	tr, _ := ctx.Value(tunnelTraceKey{}).(*TunnelTrace)
 	return tr
-}
-
-// The netstack can signal EventUp before the explicit Device.Up call.
-// Observe the first bind at the socket boundary and copy it after startup.
-// The device can outlive this request, so never retain the trace here.
-type tracedBind struct {
-	conn.Bind
-	first atomic.Pointer[TracePhase]
-}
-
-func (b *tracedBind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
-	phase := &TracePhase{Start: time.Now()}
-	fns, port, err := b.Bind.Open(port)
-	phase.Finish(err)
-	b.first.CompareAndSwap(nil, phase)
-	return fns, port, err
 }
 
 // WireGuard writes an entire device configuration, including secret keys,
