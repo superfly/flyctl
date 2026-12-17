@@ -36,6 +36,7 @@ func (c *Config) Validate(ctx context.Context) (err error, extra_info string) {
 		c.validateServicesSection,
 		c.validateProcessesSection,
 		func() (string, error) { return c.validateMachineConversion(ctx) },
+		c.validateComputeMemory,
 		c.validateConsoleCommand,
 		c.validateMounts,
 		c.validateCacheDisks,
@@ -195,7 +196,15 @@ func (c *Config) validateServicesSection() (extraInfo string, err error) {
 			}
 		}
 
-		if len(service.Ports) == 0 {
+		// A service check with no explicit port can still use the platform
+		// default. Point out a misplaced check without rejecting that setup.
+		hasChecks := len(service.HTTPChecks) > 0 || len(service.TCPChecks) > 0
+		if hasChecks && service.InternalPort == 0 && len(service.Ports) == 0 {
+			extraInfo += "WARNING: A service defines health checks but has no internal_port. Set internal_port on the matching [[services]] entry.\n"
+			if c.HTTPService != nil && len(service.HTTPChecks) > 0 {
+				extraInfo += "[[services.http_checks]] does not inherit the port from [http_service]. To check that service, use [[http_service.checks]].\n"
+			}
+		} else if len(service.Ports) == 0 {
 			// XXX: Warn about services without ports instead of hard failing so users have time to
 			//      fix fly.toml configuration -- 2024-01-15
 			extraInfo += fmt.Sprintf(
@@ -298,6 +307,35 @@ func (c *Config) validateMachineConversion(ctx context.Context) (extraInfo strin
 	return
 }
 
+// validateComputeMemory warns when a [[vm]] block sets both memory and
+// memory_mb to different values. computeToGuest applies memory first and
+// then copies the guest fields over it, so memory_mb wins and editing memory
+// alone does nothing. The precedence itself is left alone: changing it
+// would resize existing Machines on their next deploy. Configs where the
+// two agree (every fly.toml written by older fly launch versions) stay
+// quiet.
+func (c *Config) validateComputeMemory() (extraInfo string, err error) {
+	for _, compute := range c.Compute {
+		if compute == nil || compute.Memory == "" || compute.MachineGuest == nil || compute.MemoryMB == 0 {
+			continue
+		}
+
+		mb, vErr := helpers.ParseSize(compute.Memory, units.RAMInBytes, units.MiB)
+		if vErr != nil || mb == compute.MemoryMB {
+			// An unparsable memory value is already reported by
+			// validateMachineConversion.
+			continue
+		}
+
+		extraInfo += fmt.Sprintf(
+			"Warning: [[vm]] sets both memory = %q (%d MB) and memory_mb = %d; memory_mb takes precedence, so memory is ignored. Remove one of them to avoid confusion.\n",
+			compute.Memory, mb, compute.MemoryMB,
+		)
+	}
+
+	return extraInfo, nil
+}
+
 func (c *Config) validateConsoleCommand() (extraInfo string, err error) {
 	if _, vErr := shlex.Split(c.ConsoleCommand); vErr != nil {
 		extraInfo += fmt.Sprintf("Can't shell split console command: '%s'\n", c.ConsoleCommand)
@@ -308,7 +346,7 @@ func (c *Config) validateConsoleCommand() (extraInfo string, err error) {
 }
 
 func (c *Config) validateMounts() (extraInfo string, err error) {
-	if c.configFilePath == "--flatten--" && len(c.Mounts) > 1 {
+	if c.flattened && len(c.Mounts) > 1 {
 		extraInfo += fmt.Sprintf("group '%s' has more than one [[mounts]] section defined\n", c.defaultGroupName)
 		err = ErrInvalidApplicationConfig
 	}

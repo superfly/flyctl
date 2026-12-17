@@ -182,18 +182,15 @@ func runAdd(ctx context.Context) error {
 		return errors.New("no configuration paths found")
 	}
 
+	appName := appconfig.NameFromContext(ctx)
 	appConfig := appconfig.ConfigFromContext(ctx)
-	// An app named with --app wins over the one in fly.toml.
-	if app := flag.GetApp(ctx); appConfig == nil || (app != "" && app != appConfig.AppName) {
-		appName := appconfig.NameFromContext(ctx)
+	if appConfig == nil || (appName != "" && appName != appConfig.AppName) {
 		if appName == "" {
 			return errors.New("app name is required")
-		} else {
-			var err error
-			appConfig, err = appconfig.FromRemoteApp(ctx, appName)
-			if err != nil {
-				return err
-			}
+		}
+		appConfig, err = appconfig.FromRemoteApp(ctx, appName)
+		if err != nil {
+			return err
 		}
 	}
 

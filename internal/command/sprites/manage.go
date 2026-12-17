@@ -16,6 +16,8 @@ import (
 
 	"github.com/spf13/cobra"
 	sprites "github.com/superfly/sprites-go"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/superfly/flyctl/internal/env"
 	"github.com/superfly/flyctl/internal/flag"
@@ -268,6 +270,12 @@ func runDestroy(ctx context.Context, s *session) error {
 		}
 	}
 
+	// Record intent only after confirmation. A missing target fails this
+	// command, unlike an idempotent cleanup of a trial Sprite.
+	trace.SpanFromContext(ctx).SetAttributes(
+		attribute.String("sprites.delete.intent", "explicit"),
+		attribute.Bool("sprites.delete.accept_absent", false),
+	)
 	if err := s.Client.DeleteSprite(ctx, name); err != nil {
 		return fmt.Errorf("failed to destroy sprite: %w", err)
 	}

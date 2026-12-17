@@ -371,8 +371,12 @@ func regionsRequired(ctx context.Context, flagName string) error {
 }
 
 type RegionInfo struct {
-	Regions       []fly.Region
-	DefaultRegion *fly.Region
+	Regions []fly.Region
+	// DeprecatedRegions are filtered out of Regions, but kept so callers can
+	// still offer a deprecated region that is already in use (for example an
+	// existing Redis replica) instead of silently dropping it.
+	DeprecatedRegions []fly.Region
+	DefaultRegion     *fly.Region
 }
 
 var (
@@ -383,7 +387,8 @@ var (
 // Fetches all Fly regions and app's default region.
 // Only the first call to this function will issue an HTTP request using ctx.
 // Subsequent calls will return the same future as the first.
-// Deprecated regions are automatically filtered out.
+// Deprecated regions are automatically filtered out of Regions and returned
+// separately in DeprecatedRegions.
 func PlatformRegions(ctx context.Context) *future.Future[RegionInfo] {
 	regionsOnce.Do(func() {
 		regionsFuture = future.Spawn(func() (RegionInfo, error) {
@@ -401,14 +406,19 @@ func PlatformRegions(ctx context.Context) *future.Future[RegionInfo] {
 				}
 			}
 
-			// Filter out deprecated regions
+			// Filter out deprecated regions, keeping them aside for callers
+			// that need to preserve an existing placement in one.
+			deprecatedRegions := lo.Filter(regions, func(r fly.Region, _ int) bool {
+				return r.Deprecated
+			})
 			regions = lo.Filter(regions, func(r fly.Region, _ int) bool {
 				return !r.Deprecated
 			})
 
 			regionInfo := RegionInfo{
-				Regions:       regions,
-				DefaultRegion: defaultRegion,
+				Regions:           regions,
+				DeprecatedRegions: deprecatedRegions,
+				DefaultRegion:     defaultRegion,
 			}
 
 			return regionInfo, err
@@ -461,6 +471,27 @@ func MultiRegion(ctx context.Context, msg string, splitPaid bool, currentRegions
 		regions = sortAndCleanRegions(availableRegions, excludedRegionCodes)
 	}
 
+	// A current region that has since been deprecated is filtered out of the
+	// region list above. Put it back so it can be kept: without this, the
+	// interactive prompt silently drops it (removing, for example, an
+	// existing Redis replica) and passing it via the flag fails with
+	// "region X not found". Deprecated regions that aren't already in use
+	// stay unselectable.
+	if len(currentRegions) > 0 {
+		regionInfo, err := PlatformRegions(ctx).Get()
+		if err != nil {
+			return nil, err
+		}
+
+		for _, region := range regionInfo.DeprecatedRegions {
+			if lo.Contains(currentRegions, region.Code) &&
+				!lo.Contains(excludedRegionCodes, region.Code) &&
+				!lo.ContainsBy(regions, func(r fly.Region) bool { return r.Code == region.Code }) {
+				regions = append(regions, region)
+			}
+		}
+	}
+
 	regionsList := flag.GetString(ctx, flagName)
 	regionCodes := strings.Split(regionsList, ",")
 
@@ -482,7 +513,8 @@ func MultiRegion(ctx context.Context, msg string, splitPaid bool, currentRegions
 		selectable := append(slices.Clone(regions), paidOnly...)
 		for _, code := range regionCodes {
 			switch {
-			case !lo.ContainsBy(regionInfo.Regions, func(region fly.Region) bool { return region.Code == code }):
+			case !lo.ContainsBy(regionInfo.Regions, func(region fly.Region) bool { return region.Code == code }) &&
+				!lo.ContainsBy(regionInfo.DeprecatedRegions, func(region fly.Region) bool { return region.Code == code }):
 				return nil, fmt.Errorf("region %s not found", code)
 			case !lo.ContainsBy(selectable, func(region fly.Region) bool { return region.Code == code }):
 				return nil, fmt.Errorf("region %s can't be used for --%s", code, flagName)
@@ -495,6 +527,20 @@ func MultiRegion(ctx context.Context, msg string, splitPaid bool, currentRegions
 
 		return &regions, nil
 	default:
+		// The selection replaces the whole list. Ask before dropping a
+		// current region that won't appear in the prompt.
+		hidden := lo.Filter(currentRegions, func(code string, _ int) bool {
+			return !lo.ContainsBy(regions, func(r fly.Region) bool { return r.Code == code })
+		})
+		if len(hidden) > 0 && isInteractive(ctx) {
+			remove, err := Confirmf(ctx, "Remove the current regions that are no longer selectable (%s)?", strings.Join(hidden, ", "))
+			if err != nil {
+				return nil, err
+			}
+			if !remove {
+				return nil, errors.New("region selection canceled")
+			}
+		}
 
 		switch regions, err := MultiSelectRegion(ctx, msg, paidOnly, regions, currentRegions); {
 		case err == nil:

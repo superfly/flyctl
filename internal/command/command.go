@@ -54,7 +54,8 @@ const (
 
 	automaticUpgradeLookupTimeout = 5 * time.Second
 
-	spritesCreateWorkflow = "cmd.sprites.create"
+	spritesCreateWorkflow  = "cmd.sprites.create"
+	spritesDestroyWorkflow = "cmd.sprites.destroy"
 )
 
 func New(usage, short, long string, fn Runner, p ...preparers.Preparer) *cobra.Command {
@@ -122,13 +123,13 @@ func newRunE(fn Runner, preparers ...preparers.Preparer) func(*cobra.Command, []
 			return err
 		}
 
-		// Config supplies the export credential. Start observing create before
+		// Config supplies the export credential. Start observing Sprite mutations before
 		// checking the login or resolving the Sprites token.
-		if workflowCommand(cmd) == spritesCreateWorkflow {
+		if workflow := workflowCommand(cmd); workflow == spritesCreateWorkflow || workflow == spritesDestroyWorkflow {
 			if inheritedTrace {
 				ctx = tracing.WithDeployTrace(ctx)
 			}
-			return tracing.RunWorkflow(ctx, spritesCreateWorkflow, "", func(ctx context.Context) error {
+			return tracing.RunWorkflow(ctx, workflow, "", func(ctx context.Context) error {
 				return runPreparedCommand(ctx, fn, preparers)
 			})
 		}
@@ -945,6 +946,7 @@ func LoadAppConfigIfPresent(ctx context.Context) (context.Context, error) {
 		switch cfg, err := appconfig.LoadConfig(path); {
 		case err == nil:
 			logger.Debugf("app config loaded from %s", path)
+			cfg.SetWorkingDirectory(state.MaybeWorkingDirectory(ctx))
 			if err := cfg.SetMachinesPlatform(); err != nil {
 				logger.Warnf("WARNING the config file at '%s' is not valid: %s", path, err)
 				var typeErr *json.UnmarshalTypeError
@@ -1094,6 +1096,8 @@ func workflowCommand(cmd *cobra.Command) string {
 	switch cmd.Parent().Name() + " " + cmd.Name() {
 	case "sprites create":
 		return spritesCreateWorkflow
+	case "sprites destroy":
+		return spritesDestroyWorkflow
 	case "apps create":
 		return "cmd.apps.create"
 	case "apps destroy":

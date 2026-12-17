@@ -24,7 +24,7 @@ func parseSecrets(reader io.Reader) (map[string]string, error) {
 		switch parserState {
 		case parserStateSingleline:
 			// Skip comments and empty lines
-			if strings.HasPrefix(line, "#") || strings.TrimSpace(line) == "" {
+			if trimmed := strings.TrimSpace(line); trimmed == "" || strings.HasPrefix(trimmed, "#") {
 				continue
 			}
 
@@ -34,23 +34,21 @@ func parseSecrets(reader io.Reader) (map[string]string, error) {
 			}
 			key = strings.TrimSpace(key)
 			value = strings.TrimLeft(value, " \t")
-			if quoted, ok := cutQuotedComment(value); ok {
-				value = quoted
-			} else if l, _, ok := strings.Cut(value, "#"); ok && strings.Count(l, `"`)%2 == 0 {
-				value = strings.TrimRight(l, " \t")
-			}
-
-			if strings.HasPrefix(value, `"""`) && strings.HasSuffix(value, `"""`) && len(value) >= 6 {
-				// Single-line triple-quoted string
-				value = value[3 : len(value)-3]
-				secrets[key] = value
-			} else if strings.HasPrefix(value, `"""`) {
-				// Switch to multiline
+			if first, ok := strings.CutPrefix(value, `"""`); ok {
+				if before, closed := cutTripleQuote(first); closed {
+					secrets[key] = before
+					continue
+				}
 				parserState = parserStateMultiline
 				parsedKey = key
-				parsedVal.WriteString(strings.TrimPrefix(value, `"""`))
+				parsedVal.WriteString(first)
 				parsedVal.WriteString("\n")
 			} else {
+				if quoted, ok := cutQuotedComment(value); ok {
+					value = quoted
+				} else if l, _, ok := strings.Cut(value, "#"); ok && strings.Count(l, `"`)%2 == 0 {
+					value = strings.TrimRight(l, " \t")
+				}
 				if len(value) >= 2 && strings.HasPrefix(value, `"`) && strings.HasSuffix(value, `"`) {
 					// Remove double quotes
 					value = value[1 : len(value)-1]
@@ -61,7 +59,7 @@ func parseSecrets(reader io.Reader) (map[string]string, error) {
 				secrets[key] = value
 			}
 		case parserStateMultiline:
-			if before, ok := strings.CutSuffix(line, `"""`); ok {
+			if before, ok := cutTripleQuote(line); ok {
 				// End of multiline
 				parsedVal.WriteString(before)
 				secrets[parsedKey] = parsedVal.String()
@@ -84,6 +82,23 @@ func parseSecrets(reader io.Reader) (map[string]string, error) {
 	}
 
 	return secrets, nil
+}
+
+// cutTripleQuote accepts a closing delimiter followed by spaces, tabs or a
+// comment. Hashes before the delimiter belong to the value.
+func cutTripleQuote(line string) (string, bool) {
+	const delim = `"""`
+	for i := 0; i+len(delim) <= len(line); i++ {
+		if !strings.HasPrefix(line[i:], delim) {
+			continue
+		}
+		rest := strings.TrimLeft(line[i+len(delim):], " \t")
+		if rest == "" || strings.HasPrefix(rest, "#") {
+			return line[:i], true
+		}
+	}
+
+	return "", false
 }
 
 // cutQuotedComment returns a value that starts with a quote up to its closing

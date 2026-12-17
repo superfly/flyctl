@@ -398,6 +398,7 @@ func buildImageOnce(ctx context.Context, buildkitClient *client.Client, opts Ima
 	}
 
 	ch := make(chan *client.SolveStatus)
+	buildCtx := ctx
 	eg, ctx := errgroup.WithContext(ctx)
 	eg.Go(func() error {
 		solverOptions := client.SolveOpt{
@@ -437,7 +438,7 @@ func buildImageOnce(ctx context.Context, buildkitClient *client.Client, opts Ima
 			secretsprovider.FromMap(secrets),
 		)
 
-		res, err = buildkitClient.Solve(ctx, nil, solverOptions, ch)
+		res, err = buildkitClient.Solve(withSolveContexts(ctx, buildCtx), nil, solverOptions, ch)
 
 		return err
 	})

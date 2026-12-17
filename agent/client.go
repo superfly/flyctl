@@ -19,6 +19,8 @@ import (
 
 	"github.com/azazeal/pause"
 	"github.com/fsnotify/fsnotify"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/sync/errgroup"
 
 	"github.com/superfly/flyctl/agent/internal/proto"
@@ -565,9 +567,20 @@ func (c *Client) WaitForTunnel(parent context.Context, slug, network string) (er
 	ctx, cancel := context.WithTimeoutCause(parent, 4*time.Minute, fmt.Errorf("waiting for WireGuard tunnel: %w", context.DeadlineExceeded))
 	defer cancel()
 
+	attempts := 0
+	var lastProbe error
+	retriedTimeout := false
 	retryTimedOutProbe := true
 	for {
+		// A cancellation during backoff can leave one call with a dead context.
+		// Preserve the last attempt that actually started with a live budget.
+		live := ctx.Err() == nil
 		err = c.Probe(ctx, slug, network)
+		if live {
+			attempts++
+			lastProbe = err
+			retriedTimeout = !retryTimedOutProbe
+		}
 		if isTimedOutTunnelProbe(err) && retryTimedOutProbe {
 			retryTimedOutProbe = false
 		} else if !errors.Is(err, ErrTunnelUnavailable) {
@@ -577,11 +590,55 @@ func (c *Client) WaitForTunnel(parent context.Context, slug, network string) (er
 		pause.For(ctx, cycle)
 	}
 
+	// Capture the last probe before converting an expired wait to ErrTunnelUnavailable.
+	if err != nil {
+		trace.SpanFromContext(parent).SetAttributes(
+			attribute.Int("wireguard.probe.attempts", attempts),
+			attribute.Bool("wireguard.probe.retried_timeout", retriedTimeout),
+			attribute.String("wireguard.probe.result", tunnelProbeResult(lastProbe)),
+			attribute.String("wireguard.probe.wait_context", tunnelWaitContext(parent, ctx)),
+		)
+	}
 	if parent.Err() == nil && errors.Is(err, context.DeadlineExceeded) {
 		err = ErrTunnelUnavailable
 	}
 
 	return
+}
+
+func tunnelProbeResult(err error) string {
+	switch {
+	case err == nil:
+		return "not_attempted"
+	case isTimedOutTunnelProbe(err):
+		if strings.HasSuffix(err.Error(), ":53: i/o timeout") {
+			return "dns_read_timeout"
+		}
+		return "probe_timeout"
+		// Older agent protocol replies carry only the sentinel text.
+	case errors.Is(err, ErrTunnelUnavailable), err.Error() == ErrTunnelUnavailable.Error():
+		return "tunnel_unavailable"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	default:
+		return "other"
+	}
+}
+
+func tunnelWaitContext(parent, wait context.Context) string {
+	switch parent.Err() {
+	case context.Canceled:
+		return "caller_canceled"
+	case context.DeadlineExceeded:
+		return "caller_deadline"
+	}
+	if wait.Err() == context.DeadlineExceeded {
+		return "wait_deadline"
+	}
+
+	return "active"
 }
 
 func isTimedOutTunnelProbe(err error) bool {
@@ -616,12 +673,10 @@ func (c *Client) waitForDNS(parent context.Context, dialer Dialer, slug, host, n
 
 	if !flag.GetBool(parent, "quiet") {
 		io.StartProgressIndicatorMsg(fmt.Sprintf("Waiting for host %s", host))
+		defer io.StopProgressIndicator()
 	}
 	ctx, cancel := context.WithTimeoutCause(parent, timeout, fmt.Errorf("waiting for agent DNS: %w", context.DeadlineExceeded))
 	defer cancel()
-	if !flag.GetBool(parent, "quiet") {
-		io.StopProgressIndicator()
-	}
 
 	for {
 		if _, err = c.Resolve(ctx, slug, host, network); err == nil {

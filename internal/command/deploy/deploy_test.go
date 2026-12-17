@@ -144,6 +144,12 @@ func TestCommand_Execute(t *testing.T) {
 	recorder := tracetest.NewSpanRecorder()
 	makeTerminalLoggerQuiet(t)
 
+	const (
+		imageTag       = "test-registry.fly.io/my-image:deployment-00000000000000000000000000"
+		imageDigest    = "sha256:f107dbfaa732063b31ee94aa728c4f5648a672259fd62bfaa245f9b7a53b5479"
+		imageReference = imageTag + "@" + imageDigest
+	)
+
 	// Set FLY_ACCESS_TOKEN to simulate CI/CD environment
 	t.Setenv("FLY_ACCESS_TOKEN", "test-token")
 
@@ -158,7 +164,7 @@ func TestCommand_Execute(t *testing.T) {
 	cmd := New()
 	cmd.SetOut(&stdout)
 	cmd.SetErr(&stderr)
-	cmd.SetArgs([]string{"--image", "test-registry.fly.io/my-image:deployment-00000000000000000000000000", "--smoke-checks=false", "--no-public-ips"})
+	cmd.SetArgs([]string{"--image", imageTag, "--smoke-checks=false", "--no-public-ips"})
 
 	ctx := context.Background()
 	ctx = iostreams.NewContext(ctx, &iostreams.IOStreams{Out: &stdout, ErrOut: &stderr})
@@ -177,9 +183,10 @@ func TestCommand_Execute(t *testing.T) {
 		Name:         "test-basic",
 		Organization: fly.Organization{Slug: "my-org"},
 	})
-	if err := server.CreateImage(context.Background(), "test-basic", "test-registry.fly.io/my-image:deployment-00000000000000000000000000", &fly.Image{
+	if err := server.CreateImage(context.Background(), "test-basic", imageTag, &fly.Image{
 		ID:             "IMAGE1",
-		Ref:            "test-registry.fly.io/my-image:deployment-00000000000000000000000000",
+		Ref:            imageTag,
+		Digest:         imageDigest,
 		CompressedSize: "1000",
 	}); err != nil {
 		t.Fatal(err)
@@ -198,6 +205,19 @@ func TestCommand_Execute(t *testing.T) {
 	if err := cmd.ExecuteContext(ctx); err != nil {
 		t.Fatal(err)
 	}
+	machines, err := server.FlapsClient("test-basic").ListActive(ctx, "test-basic")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(machines) == 0 {
+		t.Fatal("expected at least one active app machine")
+	}
+	for _, machine := range machines {
+		if got := machine.Config.Image; got != imageReference {
+			t.Fatalf("expected immutable deployment image %q, got %q", imageReference, got)
+		}
+	}
+
 	assert.Equal(t, 1, client.reads)
 	assert.Contains(t, stdout.String(), "Flycast hostname: test-basic.flycast")
 	assert.NotContains(t, stdout.String(), "does not have a public or private IP address")
@@ -532,6 +552,7 @@ func (testBuildkitControl) Session(stream control.Control_SessionServer) error {
 	return stream.Context().Err()
 }
 
+// Ensure private BuildKit uses WireGuard even on builder recovery, and direct endpoints honor --wg=false.
 func TestDeployBuildkitWireguard(t *testing.T) {
 	makeTerminalLoggerQuiet(t)
 	t.Setenv("BUILDKIT_ADDR", "")
@@ -539,6 +560,7 @@ func TestDeployBuildkitWireguard(t *testing.T) {
 		name       string
 		flags      []string
 		wantLookup bool
+		missingApp bool
 		direct     bool
 		infoErr    error
 		imageEnv   string
@@ -549,6 +571,8 @@ func TestDeployBuildkitWireguard(t *testing.T) {
 		{name: "image environment without buildkit flag", flags: []string{"--wg=false"}, imageEnv: "custom/buildkit", wantAdvice: "omit --buildkit and --buildkit-image and unset BUILDKIT_IMAGE to use the HTTPS remote builder with --wg=false"},
 		{name: "image flag", flags: []string{"--wg=false", "--buildkit-image=custom/buildkit"}, wantAdvice: "omit --buildkit and --buildkit-image and unset BUILDKIT_IMAGE to use the HTTPS remote builder with --wg=false"},
 		{name: "enabled by default", flags: []string{"--buildkit"}, wantLookup: true},
+		{name: "missing builder retry", flags: []string{"--buildkit"}, wantLookup: true, missingApp: true},
+		{name: "missing custom builder retry", imageEnv: "custom/buildkit", wantLookup: true, missingApp: true},
 		{name: "direct connection", flags: []string{"--buildkit", "--wg=false"}, direct: true},
 		{name: "failed direct connection", flags: []string{"--buildkit", "--wg=false"}, direct: true, infoErr: errors.New("direct endpoint unavailable")},
 	} {
@@ -581,6 +605,7 @@ func TestDeployBuildkitWireguard(t *testing.T) {
 			server := inmem.NewServer()
 			server.CreateApp(&fly.App{Name: "test-basic", Organization: fly.Organization{Slug: "my-org"}})
 			ctx = flyutil.NewContextWithClient(ctx, server.Client())
+			lookups := 0
 			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
 				GetAppFunc: func(context.Context, string) (*flaps.App, error) {
 					return &flaps.App{Name: "test-basic", Organization: flaps.AppOrganizationInfo{Slug: "my-org", InternalNumericID: 7}}, nil
@@ -588,6 +613,11 @@ func TestDeployBuildkitWireguard(t *testing.T) {
 				ListAppsFunc: func(_ context.Context, req flaps.ListAppsRequest) ([]flaps.App, error) {
 					require.True(t, tc.wantLookup, "unexpected private builder lookup")
 					require.Equal(t, "remote-docker-builder", req.AppRole)
+					lookups++
+					if tc.missingApp && lookups == 1 {
+						return nil, errors.New("Could not find App")
+					}
+
 					return []flaps.App{{Name: "fly-builder-test", Organization: flaps.AppOrganizationInfo{Slug: "builder-org"}}}, nil
 				},
 			})

@@ -9,6 +9,7 @@ import (
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/cmdutil/preparers"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/logger"
@@ -108,6 +109,64 @@ func TestConfig_ValidateMounts(t *testing.T) {
 	require.Contains(t, x, "group 'app' has more than one [[mounts]] section defined")
 }
 
+func TestConfigValidateServiceChecksWithoutPort(t *testing.T) {
+	const (
+		warning   = "defines health checks but has no internal_port"
+		placement = "[[services.http_checks]] does not inherit the port from [http_service]"
+	)
+	for _, tc := range []struct {
+		name, body        string
+		warn, suggestHTTP bool
+	}{
+		{"mixed sections", `[http_service]
+internal_port = 3000
+[[services.http_checks]]
+path = "/ready"`, true, true},
+		{"standalone HTTP", `[[services.http_checks]]
+path = "/ready"`, true, false},
+		{"TCP", `[http_service]
+internal_port = 8080
+[[services.tcp_checks]]
+interval = "30s"`, true, false},
+		{"shorthand", `[http_service]
+internal_port = 8080
+[[http_service.checks]]
+path = "/ready"`, false, false},
+		{"explicit public port", `[[services]]
+[[services.ports]]
+port = 80
+[[services.http_checks]]
+path = "/ready"`, false, false},
+		{"separate service", `[http_service]
+internal_port = 8080
+[[services]]
+internal_port = 8081
+[[services.http_checks]]
+path = "/ready"`, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			require.NoError(t, os.WriteFile("fly.toml", []byte(tc.body), 0o600))
+			cfg, err := LoadConfig("fly.toml")
+			require.NoError(t, err)
+			err, output := cfg.Validate(context.Background())
+			require.NoError(t, err, output)
+			if tc.warn {
+				require.Contains(t, output, warning)
+				require.NotContains(t, output, "Service must expose at least one port")
+			} else {
+				require.NotContains(t, output, warning)
+			}
+			if tc.suggestHTTP {
+				require.Contains(t, output, placement)
+				require.Contains(t, output, "use [[http_service.checks]]")
+			} else {
+				require.NotContains(t, output, placement)
+			}
+		})
+	}
+}
+
 func TestConfig_ValidateServices(t *testing.T) {
 	cfg, err := LoadConfig("./testdata/validate-services.toml")
 	require.NoError(t, err)
@@ -182,4 +241,64 @@ func TestCacheDiskValidation(t *testing.T) {
 	cfg.CacheDisks[0].Size = "100000mib"
 	_, err = cfg.ToMachineConfig("app", nil)
 	require.NoError(t, err)
+}
+
+func TestValidateComputeMemoryWarnsWhenMemoryAndMemoryMBDiffer(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		compute *Compute
+		warn    bool
+	}{
+		{
+			"both set and different",
+			&Compute{Memory: "1gb", MachineGuest: &fly.MachineGuest{MemoryMB: 512}},
+			true,
+		},
+		{
+			"both set and equal",
+			&Compute{Memory: "512mb", MachineGuest: &fly.MachineGuest{MemoryMB: 512}},
+			false,
+		},
+		{
+			"memory only",
+			&Compute{Memory: "1gb"},
+			false,
+		},
+		{
+			"memory_mb only",
+			&Compute{MachineGuest: &fly.MachineGuest{MemoryMB: 512}},
+			false,
+		},
+		{
+			"unparsable memory is left to machine conversion",
+			&Compute{Memory: "not-a-size", MachineGuest: &fly.MachineGuest{MemoryMB: 512}},
+			false,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &Config{Compute: []*Compute{tc.compute}}
+
+			info, err := cfg.validateComputeMemory()
+
+			require.NoError(t, err)
+			if tc.warn {
+				require.Contains(t, info, "memory_mb takes precedence")
+				require.Contains(t, info, "memory_mb = 512")
+			} else {
+				require.Empty(t, info)
+			}
+		})
+	}
+}
+
+func TestValidateComputeMemoryWarningDoesNotFailValidation(t *testing.T) {
+	cfg := &Config{Compute: []*Compute{
+		{Memory: "1gb", MachineGuest: &fly.MachineGuest{MemoryMB: 512}},
+	}}
+
+	err, info := cfg.Validate(context.Background())
+
+	require.NoError(t, err)
+	require.Contains(t, info, "memory_mb takes precedence")
+	require.Contains(t, info, "Configuration is valid")
 }

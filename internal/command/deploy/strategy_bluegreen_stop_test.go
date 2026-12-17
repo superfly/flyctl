@@ -1,0 +1,133 @@
+package deploy
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/hashicorp/go-multierror"
+	"github.com/stretchr/testify/require"
+	fly "github.com/superfly/fly-go"
+	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/mock"
+)
+
+func TestBlueGreenWaitForSlowStopWithoutRestart(t *testing.T) {
+	// Give the replacement a distinct ID and a launch lease.
+	client := &mockFlapsClient{nextMachineID: 1, leases: map[string]struct{}{"2": {}}}
+	bg := newBlueGreenStrategy(client, 1)
+	bg.timeout = 5 * time.Minute
+	m := bg.blueMachines[0].leasableMachine.Machine()
+	m.State = fly.MachineStateStarted
+	m.Config = &fly.MachineConfig{Restart: &fly.MachineRestart{Policy: fly.MachineRestartPolicyNo}}
+	synctest.Test(t, func(t *testing.T) {
+		var start time.Time
+		calls := 0
+		waits := &mock.FlapsClient{}
+		waits.WaitFunc = func(_ context.Context, _, id string, _ ...flaps.WaitOption) error {
+			if id != m.ID {
+				return nil
+			}
+			calls++
+			if calls == 1 {
+				start = time.Now()
+				time.Sleep(time.Minute)
+				return &flaps.FlapsError{ResponseStatusCode: http.StatusRequestTimeout, OriginalError: errors.New("deadline_exceeded: machine failed to reach desired state, stopped, currently stopping")}
+			}
+			time.Sleep(time.Until(start.Add(71 * time.Second)))
+
+			return nil
+		}
+		ctx := flapsutil.NewContextWithClient(t.Context(), waits)
+		require.NoError(t, bg.Deploy(ctx))
+		require.Len(t, client.destroyCalls, 1)
+		require.Equal(t, m.ID, client.destroyCalls[0].input.ID)
+		require.Equal(t, 2, calls)
+		require.GreaterOrEqual(t, time.Since(start), 71*time.Second)
+	})
+}
+
+func TestBlueGreenStopTimeoutPreventsDestroy(t *testing.T) {
+	client := &mockFlapsClient{nextMachineID: 1, leases: map[string]struct{}{"2": {}}}
+	bg := newBlueGreenStrategy(client, 1)
+	blueID := bg.blueMachines[0].leasableMachine.Machine().ID
+	synctest.Test(t, func(t *testing.T) {
+		waits := &mock.FlapsClient{WaitFunc: func(ctx context.Context, _, id string, _ ...flaps.WaitOption) error {
+			if id != blueID {
+				return nil
+			}
+			<-ctx.Done()
+
+			return ctx.Err()
+		}}
+		err := bg.Deploy(flapsutil.NewContextWithClient(t.Context(), waits))
+		require.Empty(t, client.destroyCalls)
+		require.ErrorIs(t, err, ErrWaitTimeout)
+		require.ErrorIs(t, err, ErrWaitForStoppedState)
+	})
+}
+
+func TestBlueGreenStopWaitEndsWorkers(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		want error
+	}{
+		{"timeout", ErrWaitTimeout},
+		{"abort", ErrAborted},
+		{"cancel", context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &mock.FlapsClient{}
+			bg := newBlueGreenStrategy(client, 2)
+			defer bg.ctrlcHook.Done()
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				bg.aborted = make(chan struct{})
+				started := make(chan struct{}, 2)
+				ended := make(chan struct{}, 2)
+				client.WaitFunc = func(ctx context.Context, _ string, _ string, _ ...flaps.WaitOption) error {
+					started <- struct{}{}
+					<-ctx.Done()
+					ended <- struct{}{}
+					return ctx.Err()
+				}
+				go func() {
+					<-started
+					<-started
+					switch tc.name {
+					case "abort":
+						close(bg.aborted)
+					case "cancel":
+						cancel()
+					}
+				}()
+				err := bg.WaitForBlueMachinesToBeStopped(flapsutil.NewContextWithClient(ctx, client))
+				require.ErrorIs(t, err, tc.want)
+				synctest.Wait()
+				require.Len(t, ended, 2)
+			})
+		})
+	}
+}
+
+func TestBlueGreenStopWaitKeepsIndividualFailures(t *testing.T) {
+	client := &mock.FlapsClient{WaitFunc: func(_ context.Context, _, id string, _ ...flaps.WaitOption) error {
+		if id == "1" {
+			return nil
+		}
+		return &flaps.FlapsError{ResponseStatusCode: http.StatusBadRequest, OriginalError: errors.New("invalid wait")}
+	}}
+	bg := newBlueGreenStrategy(client, 3)
+	defer bg.ctrlcHook.Done()
+	err := bg.WaitForBlueMachinesToBeStopped(flapsutil.NewContextWithClient(t.Context(), client))
+	var failures *multierror.Error
+	require.ErrorAs(t, err, &failures)
+	require.Len(t, failures.Errors, 2)
+	require.ErrorContains(t, err, "failed to stop machine 2")
+	require.ErrorContains(t, err, "failed to stop machine 3")
+}

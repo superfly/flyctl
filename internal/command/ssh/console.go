@@ -34,6 +34,8 @@ import (
 	"github.com/superfly/flyctl/ip"
 	"github.com/superfly/flyctl/ssh"
 	"github.com/superfly/flyctl/terminal"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	gossh "golang.org/x/crypto/ssh"
 )
 
@@ -224,7 +226,7 @@ func runConsole(ctx context.Context) error {
 		err = tracing.WithWorkflowErrorFallback(fmt.Errorf("get app: %w", command.AppLookupError(ctx, appName, err)), code)
 		finishSetup(err)
 
-		return err
+		return consoleFailure(ctx, "app_lookup", err)
 	}
 
 	org, err := uiexutil.AppOrganization(setupCtx, app)
@@ -232,13 +234,13 @@ func runConsole(ctx context.Context) error {
 		err = tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorOrganizationLookup)
 		finishSetup(err)
 
-		return err
+		return consoleFailure(ctx, "organization_lookup", err)
 	}
 
 	agentclient, dialer, err := agent.BringUpAgentOrgSlug(setupCtx, client, app.Organization.Slug, flapsutil.NetworkName(app), quiet(ctx))
 	finishSetup(err)
 	if err != nil {
-		return err
+		return consoleFailure(ctx, "agent_setup", err)
 	}
 
 	var container string
@@ -249,7 +251,7 @@ func runConsole(ctx context.Context) error {
 		return address, err
 	})
 	if err != nil {
-		return err
+		return consoleFailure(ctx, "select_machine", err)
 	}
 
 	// TODO: eventually remove the exception for sh and bash.
@@ -281,7 +283,7 @@ func runConsole(ctx context.Context) error {
 	if err != nil {
 		captureError(ctx, err, app)
 
-		return err
+		return consoleFailure(ctx, "connect_ssh", err)
 	}
 
 	target := SessionTarget{Container: params.Container, Machine: params.Machine}
@@ -289,7 +291,7 @@ func runConsole(ctx context.Context) error {
 	if err := Console(ctx, sshc, cmd, allocPTY, target); err != nil {
 		captureError(ctx, err, app)
 
-		return relayRemoteExit(err)
+		return relayRemoteExit(consoleFailure(ctx, "open_session", err))
 	}
 
 	return nil
@@ -383,7 +385,11 @@ func selectMachine(ctx context.Context, app *flaps.App) (*fly.Machine, error) {
 	client := flapsutil.ClientFromContext(ctx)
 	machines, listErr := client.ListActive(ctx, app.Name)
 	if listErr == nil {
-		return selectListedMachine(ctx, app, machines)
+		selected, err := selectListedMachine(ctx, app, machines)
+		if err != nil && tracing.WorkflowErrorCodeFor(err) == tracing.WorkflowErrorSSHMachineLookup {
+			trace.SpanFromContext(ctx).SetAttributes(attribute.String("ssh.machine_lookup.result", "graphql_error"))
+		}
+		return selected, err
 	}
 	// Flaps exposes different rate-limit messages for local and multi-region lists.
 	// The interactive picker needs role checks, which summary rows omit.
@@ -417,6 +423,7 @@ func selectMachine(ctx context.Context, app *flaps.App) (*fly.Machine, error) {
 	if current == nil || current.ID != selectedMachine.ID || selectedMachine.InstanceID == "" || current.InstanceID != selectedMachine.InstanceID ||
 		current.State != "started" || current.Region != selectedMachine.Region || current.Config == nil ||
 		current.ProcessGroup() != selectedMachine.ProcessGroup() || current.IsReleaseCommandMachine() || current.IsFlyAppsConsole() {
+		trace.SpanFromContext(ctx).SetAttributes(attribute.String("ssh.machine_lookup.result", "summary_mismatch"))
 		return nil, tracing.WithWorkflowErrorCode(fmt.Errorf("could not confirm the current state of machine %s", selectedMachine.ID), tracing.WorkflowErrorSSHMachineLookup)
 	}
 
@@ -428,8 +435,19 @@ func getMachineAfterRateLimit(ctx context.Context, client flapsutil.FlapsClient,
 	var err error
 	for attempt := range 3 {
 		current, err = client.Get(ctx, appName, machineID)
+		span := trace.SpanFromContext(ctx)
+		span.SetAttributes(attribute.Int("ssh.machine_lookup.confirmation_attempts", attempt+1))
 		var apiErr *flaps.FlapsError
-		if err == nil || attempt == 2 || !errors.As(err, &apiErr) || apiErr.ResponseStatusCode != 429 {
+		if err == nil {
+			return current, nil
+		}
+		hasStatus := errors.As(err, &apiErr) && apiErr.ResponseStatusCode >= 100 && apiErr.ResponseStatusCode <= 599
+		if attempt == 2 || !hasStatus || apiErr.ResponseStatusCode != 429 {
+			// Intermediate 429s must not look like the returned response.
+			span.SetAttributes(attribute.String("ssh.machine_lookup.result", "confirmation_error"))
+			if hasStatus {
+				span.SetAttributes(attribute.Int("ssh.machine_lookup.http_status_code", apiErr.ResponseStatusCode))
+			}
 			return current, err
 		}
 
@@ -438,6 +456,7 @@ func getMachineAfterRateLimit(ctx context.Context, client flapsutil.FlapsClient,
 		select {
 		case <-ctx.Done():
 			timer.Stop()
+			span.SetAttributes(attribute.String("ssh.machine_lookup.result", "backoff_interrupted"))
 			return nil, ctx.Err()
 		case <-timer.C:
 		}

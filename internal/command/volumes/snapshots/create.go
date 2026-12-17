@@ -10,6 +10,7 @@ import (
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyutil"
+	"github.com/superfly/flyctl/internal/metrics"
 )
 
 func newCreate() *cobra.Command {
@@ -46,6 +47,8 @@ func create(ctx context.Context) error {
 		}
 		appName = *n
 	}
+
+	metrics.SetAppName(appName)
 
 	flapsClient := flapsutil.ClientFromContext(ctx)
 

@@ -24,14 +24,18 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
+	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/appconfig"
+	"github.com/superfly/flyctl/internal/command"
 	mcpProxy "github.com/superfly/flyctl/internal/command/mcp/proxy"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flag/flagnames"
+	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/logger"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/prompt"
+	"github.com/superfly/flyctl/internal/state"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -223,35 +227,69 @@ func TestAddBearerSecretFailureLeavesNoConfig(t *testing.T) {
 	require.NoFileExists(t, config)
 }
 
-// releaseClient answers the query for an app's released configuration.
-type releaseClient struct{}
-
-func (releaseClient) MakeRequest(_ context.Context, _ *genq.Request, resp *genq.Response) error {
-	return json.Unmarshal([]byte(`{"app":{"currentReleaseUnprocessed":{"configDefinition":{"app":"other"}}}}`), resp.Data)
-}
-
-func TestAddAppFlagWinsOverAppConfig(t *testing.T) {
-	for _, tc := range []struct{ flag, want string }{
-		{"other", "other"},
-		{"web", "web"},
-		{"", "web"},
+func TestAddAppSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name, env, flag, want string
+	}{
+		{"environment overrides fly.toml", "other", "", "other"},
+		{"flag overrides environment", "other", "explicit", "explicit"},
+		{"flag selects local app", "other", "web", "web"},
+		{"environment matches fly.toml", "web", "", "web"},
+		{"fly.toml fallback", "", "", "web"},
+		{"lookup fails", "missing", "", "missing"},
 	} {
-		t.Run("app="+tc.flag, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("FLY_APP", tc.env)
 			calls := recordFlyctl(t)
-			config := filepath.Join(t.TempDir(), "mcp.json")
-			args := []string{"--flycast", "--config", config}
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "fly.toml"), []byte("app = 'web'\n[http_service]\ninternal_port = 8080\n"), 0o600))
+			config := filepath.Join(dir, "mcp.json")
+			args := []string{"--config", config}
+			wantURL := "https://" + tc.want + ".fly.dev/"
 			if tc.flag != "" {
-				args = append(args, "--app", tc.flag)
+				args = append(args, "--app", tc.flag, "--flycast")
+				wantURL = "http://" + tc.want + ".flycast/"
 			}
 			ctx := testCommand(t, NewAdd(), args...)
-			ctx = appconfig.WithConfig(ctx, &appconfig.Config{AppName: "web"})
-			ctx = appconfig.WithName(ctx, tc.want)
-			ctx = flyutil.NewContextWithClient(ctx, &mock.Client{GenqClientFunc: func() genq.Client { return releaseClient{} }})
+			ctx, err := command.RequireAppName(state.WithWorkingDirectory(ctx, dir))
+			require.NoError(t, err)
 
-			require.NoError(t, runAdd(ctx))
+			var lookups []string
+			release := mock.GraphQLClient(func(_ context.Context, req *genq.Request, resp *genq.Response) error {
+				app := req.Variables.(interface{ GetAppName() string }).GetAppName()
+				lookups = append(lookups, app)
+				if app == "missing" {
+					return errors.New("release unavailable")
+				}
+
+				return json.Unmarshal([]byte(`{"app":{"currentReleaseUnprocessed":{"configDefinition":{"http_service":{"internal_port":8080}}}}}`), resp.Data)
+			})
+			ctx = flyutil.NewContextWithClient(ctx, &mock.Client{GenqClientFunc: func() genq.Client { return release }})
+			lookupErr := errors.New("cannot list machines")
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+				ListFunc: func(_ context.Context, app, _ string) ([]*fly.Machine, error) {
+					require.Equal(t, tc.want, app)
+					return nil, lookupErr
+				},
+			})
+
+			err = runAdd(ctx)
+			if tc.want == "web" {
+				require.Empty(t, lookups)
+			} else {
+				require.Equal(t, []string{tc.want}, lookups)
+			}
+			if tc.want == "missing" {
+				require.ErrorIs(t, err, lookupErr)
+				require.Empty(t, *calls)
+				require.NoFileExists(t, config)
+
+				return
+			}
+			require.NoError(t, err)
 			require.Len(t, *calls, 1)
 			require.Equal(t, tc.want, argAfter((*calls)[0], "--app"))
-			require.Equal(t, "http://"+tc.want+".flycast/", argAfter(entryArgs(t, config, tc.want), "--url"))
+			require.Equal(t, wantURL, argAfter(entryArgs(t, config, tc.want), "--url"))
 		})
 	}
 }

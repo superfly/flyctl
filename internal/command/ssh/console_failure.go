@@ -1,0 +1,54 @@
+package ssh
+
+import (
+	"context"
+	"errors"
+	"io"
+	"net"
+	"syscall"
+
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
+)
+
+// Keep the return site on the command even when child spans are unavailable.
+// A started session has already closed its workflow and must stay successful.
+func consoleFailure(ctx context.Context, step string, err error) error {
+	span := trace.SpanFromContext(ctx)
+	if span.IsRecording() {
+		span.SetAttributes(attribute.String("ssh.failure.step", step), attribute.String("ssh.failure.kind", consoleFailureKind(err)))
+	}
+	return err
+}
+
+// A joined error does not identify which branch caused the command to fail.
+func consoleFailureKind(err error) string {
+	for cause := err; cause != nil; cause = errors.Unwrap(cause) {
+		if _, ok := cause.(interface{ Unwrap() []error }); ok {
+			return "multiple"
+		}
+	}
+	var dns *net.DNSError
+	var nerr *net.OpError
+	switch {
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline"
+	case errors.As(err, &dns):
+		return "dns"
+	case errors.Is(err, syscall.ECONNREFUSED):
+		return "refused"
+	case errors.Is(err, syscall.ECONNRESET):
+		return "reset"
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, net.ErrClosed):
+		return "closed"
+	case errors.As(err, &nerr):
+		if nerr.Timeout() {
+			return "timeout"
+		}
+		return "network"
+	default:
+		return "other"
+	}
+}

@@ -864,51 +864,61 @@ func (bg *blueGreen) WaitForBlueMachinesToBeStopped(ctx context.Context) error {
 		}
 	}
 
-	wait := time.NewTicker(bg.timeout)
+	deadline := time.Now().Add(bg.timeout)
+	waitCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+
+	// Each worker reports once, even if the caller has timed out or aborted.
+	type stopResult struct {
+		id  string
+		err error
+	}
+	results := make(chan stopResult, len(waitable))
 	machineIDToState := map[string]string{}
-	for _, gm := range waitable.machines() {
-		machineIDToState[gm.FormattedMachineId()] = gm.Machine().State
+	for _, lm := range waitable.machines() {
+		id, m := lm.FormattedMachineId(), lm.Machine()
+		machineIDToState[id] = m.State
+		go func() {
+			err := machine.WaitForStartOrStop(waitCtx, bg.app.Name, m, "stop", bg.timeout)
+			results <- stopResult{id, err}
+		}()
 	}
 
 	render := bg.renderMachineStates(machineIDToState)
-	errChan := make(chan error)
-
-	var done atomic.Uint32
-	for _, gm := range waitable {
-		id := gm.leasableMachine.FormattedMachineId()
-
-		go func(lm machine.LeasableMachine) {
-			err := machine.WaitForStartOrStop(ctx, bg.app.Name, lm.Machine(), "stop", bg.timeout)
-			if err != nil {
-				errChan <- fmt.Errorf("failed to stop machine %s: %v", lm.FormattedMachineId(), err)
-			} else {
-				bg.stateLock.Lock()
-				machineIDToState[id] = "stopped"
-				bg.stateLock.Unlock()
-			}
-			done.Add(1)
-		}(gm.leasableMachine)
-	}
-
+	refresh := time.NewTicker(90 * time.Millisecond)
+	defer refresh.Stop()
 	var merr *multierror.Error
+	remaining := len(waitable)
 	for {
-		if done.Load() == uint32(len(waitable)) {
-			return merr.ErrorOrNil()
-		}
-
+		// Cancellation and the shared deadline must never become nonfatal
+		// per-Machine errors that let teardown proceed.
 		if bg.isAborted() {
 			return ErrAborted
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Workers with the same deadline can time out before the shared
+		// context's timer runs. Check the deadline before accepting results.
+		if time.Until(deadline) <= 0 {
+			return ErrWaitTimeout
+		}
+		if remaining == 0 {
+			render()
+			return merr.ErrorOrNil()
+		}
 
 		select {
-		case <-wait.C:
-			return ErrWaitTimeout
-		case err := <-errChan:
-			// Collect all the errors to report later. Treat them as not fatal as we are gonna
-			// destroy the machines later anyway
-			merr = multierror.Append(merr, err)
-		default:
-			time.Sleep(90 * time.Millisecond)
+		case <-bg.aborted:
+		case <-waitCtx.Done():
+		case result := <-results:
+			remaining--
+			if result.err != nil {
+				merr = multierror.Append(merr, fmt.Errorf("failed to stop machine %s: %v", result.id, result.err))
+			} else {
+				machineIDToState[result.id] = "stopped"
+			}
+		case <-refresh.C:
 			render()
 		}
 	}

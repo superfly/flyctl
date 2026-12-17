@@ -90,6 +90,11 @@ func TestManifestComposePath(t *testing.T) {
 			saved, err := manifestFromReader(&buf)
 			require.NoError(t, err)
 			require.Equal(t, file, saved.Config.Build.Compose.File)
+			if file == "" {
+				require.Equal(t, "compose.yaml", filepath.ToSlash(saved.DetectedComposeFile))
+			} else {
+				require.Empty(t, saved.DetectedComposeFile)
+			}
 			want := "cm9vdA=="
 			if file == "api/compose.yaml" {
 				want = "YXBp"
@@ -103,12 +108,13 @@ func TestManifestComposePath(t *testing.T) {
 				require.Len(t, input.Config.Containers[0].Files, 1)
 				require.Equal(t, want, *input.Config.Containers[0].Files[0].RawValue)
 			}
-			if file != "api/compose.yaml" {
-				return
+			// Removing the selected file must not silently switch to the other one on resume.
+			selected := file
+			if selected == "" {
+				selected = "compose.yaml"
 			}
-			// A missing file on resume must not switch to the root Compose file.
-			require.NoError(t, os.Rename("api/compose.yaml", "api/moved.yaml"))
-			t.Cleanup(func() { require.NoError(t, os.Rename("api/moved.yaml", "api/compose.yaml")) })
+			require.NoError(t, os.Rename(selected, "moved.yaml"))
+			t.Cleanup(func() { require.NoError(t, os.Rename("moved.yaml", selected)) })
 			_, err = saved.Config.ToMachineConfig("app", nil)
 			require.ErrorIs(t, err, os.ErrNotExist)
 		})

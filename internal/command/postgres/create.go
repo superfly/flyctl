@@ -1,6 +1,7 @@
 package postgres
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -39,10 +40,16 @@ list; you're asked for the sizes you didn't pass. Choosing a single-node
 Flex preset on shared-cpu-1x also asks whether to scale it to zero after an
 hour, and no flag answers that.
 
+If no app in the organization uses the network you name with --network,
+you're asked to confirm in a terminal. Pass --yes to skip this check.
+
 Clusters are managed by repmgr (Flex) unless you pass --stolon. Use
 --fork-from to start from a copy of another Fly Postgres app's volume. A
 fork has one machine, runs in that volume's region, and keeps that cluster's
-manager unless you pass --stolon.
+manager unless you pass --stolon. A Flex fork keeps the source's private
+network and gets new Flycast addresses on the other networks in the same
+organization that can reach the source app. Pass --network to use only
+that network instead.
 
 The command prints the postgres user's password once; save it. Then give
 an app a connection string with ` + "`fly postgres attach`" + `.`
@@ -57,6 +64,7 @@ an app a connection string with ` + "`fly postgres attach`" + `.`
 		flag.Region(),
 		flag.Org(),
 		flag.Detach(),
+		flag.Yes(),
 		flag.VMSizeFlags,
 		flag.Bool{
 			Name:        "enable-backups",
@@ -270,6 +278,13 @@ func run(ctx context.Context) (err error) {
 		// Resolve the fork-from app manager
 		params.Manager = resolveForkFromManager(ctx, machines)
 		params.ForkFrom = vol.ID
+
+		if params.Manager == flypg.ReplicationManager && !flag.IsSpecified(ctx, "network") {
+			params.ExtraFlycastNetworks, err = extraFlycastNetworks(ctx, forkApp, org)
+			if err != nil {
+				return err
+			}
+		}
 	}
 
 	params.PostgresConfiguration = *pgConfig
@@ -291,9 +306,12 @@ func run(ctx context.Context) (err error) {
 	}
 
 	// Only check a network the user typed. One inherited from --fork-from
-	// already exists, and fly launch never sets one.
-	if params.Network != "" && flag.IsSpecified(ctx, "network") {
-		warnIfNewNetwork(ctx, org.Slug, params.Network)
+	// already exists.
+	if params.Network != "" && flag.IsSpecified(ctx, "network") && !flag.GetYes(ctx) {
+		confirmed, err := confirmNewNetwork(ctx, org.Slug, params.Network)
+		if err != nil || !confirmed {
+			return err
+		}
 	}
 
 	return CreateCluster(ctx, org, region, params)
@@ -317,6 +335,7 @@ func newClusterInput(ctx context.Context, org *uiex.Organization, region *fly.Re
 		// Eventually we populate this with a full S3 endpoint, but use the
 		// restore app target for now.
 		BarmanRemoteRestoreConfig: flag.GetString(ctx, "restore-target-app"),
+		ExtraFlycastNetworks:      params.ExtraFlycastNetworks,
 	}
 }
 
@@ -332,26 +351,60 @@ func forkNetwork(requested string, specified bool, forkApp *flaps.App) string {
 	return flapsutil.NetworkName(forkApp)
 }
 
-// warnIfNewNetwork tells the user when no app in the organization is on
-// network yet. Naming a network that doesn't exist creates it, so this is
-// usually a typo and the cluster would be unreachable from the intended apps.
-// It only warns: a brand-new network is a legitimate choice, and a failed
-// lookup shouldn't block cluster creation.
-func warnIfNewNetwork(ctx context.Context, orgSlug, network string) {
+// extraFlycastNetworks finds the other networks where the source app's
+// .flycast hostname resolves. Network names are scoped to an organization.
+func extraFlycastNetworks(ctx context.Context, source *flaps.App, org *uiex.Organization) (flypg.FlycastNetworks, error) {
+	if org.InternalNumericID == 0 || org.InternalNumericID != uint64(source.Organization.InternalNumericID) {
+		return flypg.FlycastNetworks{}, nil
+	}
+	addresses, err := flapsutil.ListAppFlycastAddresses(ctx, flapsutil.ClientFromContext(ctx), source.Name)
+	if err != nil {
+		return flypg.FlycastNetworks{}, fmt.Errorf("failed to list Flycast addresses for %s: %w", source.Name, err)
+	}
+
+	// IP assignments use the actual slug even for a personal organization.
+	slug := cmp.Or(org.RawSlug, source.Organization.Slug)
+	seen := map[string]bool{flapsutil.NetworkName(source): true}
+	var extra []string
+	for _, ip := range addresses {
+		if ip.Network == nil || ip.Network.OrgSlug == "" {
+			fmt.Fprintf(iostreams.FromContext(ctx).ErrOut, "Skipping a Flycast address on %s with unknown network ownership.\n", source.Name)
+			continue
+		}
+		// Assignment names already use the API form, including "" for default.
+		name := ip.Network.Name
+		if ip.Network.OrgSlug != slug || seen[name] {
+			continue
+		}
+		seen[name] = true
+		extra = append(extra, name)
+	}
+
+	return flypg.FlycastNetworks{OrgSlug: slug, Names: extra}, nil
+}
+
+// confirmNewNetwork catches typos before provisioning a cluster on a new
+// network. A failed lookup shouldn't block creation.
+func confirmNewNetwork(ctx context.Context, orgSlug, network string) (bool, error) {
 	existing, err := flapsutil.ClientFromContext(ctx).ListApps(ctx, flaps.ListAppsRequest{OrgSlug: orgSlug})
 	if err != nil {
-		return
+		return true, nil
 	}
 
 	for _, app := range existing {
 		if flapsutil.NetworkName(&app) == network {
-			return
+			return true, nil
 		}
 	}
 
 	io := iostreams.FromContext(ctx)
 	fmt.Fprintf(io.ErrOut, "%s No apps in %s are on network %q yet, so a new network will be created. If you meant an existing network, check the name.\n",
 		io.ColorScheme().WarningIcon(), orgSlug, network)
+	if !io.IsInteractive() {
+		return true, nil
+	}
+
+	return prompt.Confirmf(ctx, "Create the cluster on the new network %q?", network)
 }
 
 // CreateCluster creates a Postgres cluster with an optional name. The name will be prompted for if not supplied.
@@ -534,7 +587,8 @@ type ClusterParams struct {
 	ScaleToZero *bool
 	// Network is the custom private network to create the cluster on. Empty
 	// means the organization's default network.
-	Network string
+	Network              string
+	ExtraFlycastNetworks flypg.FlycastNetworks
 }
 
 func postgresConfigurations(manager string) []PostgresConfiguration {
