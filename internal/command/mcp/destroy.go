@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"runtime"
 	"strings"
 
 	"github.com/apex/log"
@@ -71,6 +72,20 @@ func runDestroy(ctx context.Context) error {
 	var selectedConfig *ConfigPath
 	var selectedServer string
 
+	// Resolve the cleanup path before deleting an explicitly named app.
+	var claudePath string
+	if appName != "" && runtime.GOOS == "windows" && (flag.GetBool(ctx, "claude") || flag.IsSpecified(ctx, "config")) {
+		configs, err := ListConfigPaths(ctx, true)
+		if err != nil {
+			return err
+		}
+		for _, c := range configs {
+			if c.windowsClaude() {
+				claudePath = c.Path
+			}
+		}
+	}
+
 	if appName == "" {
 		server, configPaths, err := SelectServerAndConfig(ctx, false)
 		if err != nil {
@@ -133,7 +148,9 @@ func runDestroy(ctx context.Context) error {
 
 	// Remove the MCP server to the MCP client configurations
 	for client := range McpClients {
-		if flag.GetBool(ctx, client) {
+		if client == "claude" && claudePath != "" {
+			args = append(args, "--config", claudePath)
+		} else if flag.GetBool(ctx, client) {
 			args = append(args, "--"+client)
 		}
 	}
