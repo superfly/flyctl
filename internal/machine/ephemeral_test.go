@@ -39,11 +39,13 @@ func TestEphemeralCleanupAfterCancellation(t *testing.T) {
 		WaitFunc: func(ctx context.Context, app string, id string, _ ...flaps.WaitOption) error {
 			require.ErrorIs(t, stopCtx.Err(), context.Canceled)
 			require.NoError(t, ctx.Err())
-			_, hasDeadline := ctx.Deadline()
+			deadline, hasDeadline := ctx.Deadline()
 			require.True(t, hasDeadline)
+			require.Greater(t, time.Until(deadline), 15*time.Second)
 			require.Equal(t, "app", app)
 			require.Equal(t, "m1", id)
 			calls = append(calls, "wait")
+
 			return nil
 		},
 	}
