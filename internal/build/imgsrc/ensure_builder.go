@@ -545,11 +545,28 @@ func (p *Provisioner) createBuilder(ctx context.Context, region, builderName str
 	if err != nil {
 		return nil, nil, err
 	}
-	mach, retErr = flapsClient.Launch(ctx, builderName, fly.LaunchMachineInput{
+	input := fly.LaunchMachineInput{
 		Region:            region,
 		Config:            config,
 		MinSecretsVersion: minvers,
-	})
+	}
+	mach, retErr = backoff.Retry(ctx, func() (*fly.Machine, error) {
+		machine, err := flapsClient.Launch(ctx, builderName, input)
+		if err == nil {
+			return machine, nil
+		}
+		// The new volume can take a moment to reach the launcher. Only
+		// repeat an explicit rejection, never a lost launch response.
+		var apiErr *flaps.FlapsError
+		if p.useVolume && errors.As(err, &apiErr) && apiErr.Error() == "volume not found" {
+			switch apiErr.ResponseStatusCode {
+			case http.StatusBadRequest, http.StatusNotFound, http.StatusUnprocessableEntity:
+				return nil, err
+			}
+		}
+
+		return nil, backoff.Permanent(err)
+	}, backoff.WithMaxTries(5), backoff.WithBackOff(backoff.NewConstantBackOff(time.Second)))
 	if retErr != nil {
 		tracing.RecordError(ctx, span, retErr, "error launching builder machine")
 

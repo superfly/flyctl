@@ -452,9 +452,15 @@ func prepareDeploymentImage(ctx context.Context, app *flaps.App, appConfig *appc
 		// WireGuard; any other build would just run again unchanged.
 		if canRetryBuild(ctx, err) && (noBuilder || (usedWireguard && httpFailover)) {
 			span.SetAttributes(attribute.String("builder.failover_error", err.Error()))
-			span.AddEvent("using http failover")
+			// A private BuildKit builder has no HTTPS endpoint. Keep its
+			// tunnel when retrying a missing app, even before a dial.
+			privateBuildkit := flag.GetBuildkitAddr(ctx) == "" && (flag.GetBool(ctx, "buildkit") || flag.GetBuildkitImage(ctx) != "")
+			retryWG := noBuilder && usingWireguard && privateBuildkit
+			if !retryWG {
+				span.AddEvent("using http failover")
+			}
 			wireguardErr := err
-			img, _, err = determineImage(ctx, app, appConfig, source, false, recreateBuilder, dockerfileMaterializer, depotFallback, &depotProgress)
+			img, _, err = determineImage(ctx, app, appConfig, source, retryWG, recreateBuilder, dockerfileMaterializer, depotFallback, &depotProgress)
 			if !noBuilder {
 				err = httpsFailoverError(wireguardErr, err)
 			}

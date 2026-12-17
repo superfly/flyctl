@@ -419,7 +419,8 @@ func testCreateBuilder(t *testing.T) {
 
 	var waitForAppErr error
 	deleted := 0
-	launchShouldFail := false
+	var launchErr error
+	launchAttempts := 0
 	var launched *fly.MachineConfig
 	var volumeGuest *fly.MachineGuest
 
@@ -480,8 +481,9 @@ func testCreateBuilder(t *testing.T) {
 		LaunchFunc: func(ctx context.Context, appName string, input fly.LaunchMachineInput) (*fly.Machine, error) {
 			assertOrg(ctx)
 			launched = input.Config
-			if launchShouldFail {
-				return nil, errors.New("launch machine failed")
+			launchAttempts++
+			if launchAttempts == 1 && launchErr != nil {
+				return nil, launchErr
 			}
 
 			return &fly.Machine{
@@ -590,9 +592,24 @@ func testCreateBuilder(t *testing.T) {
 	assert.Error(t, err)
 
 	createVolumeShouldFail = false
-	launchShouldFail = true
+	// Ensure a rejected launch can reuse the new volume once it becomes visible.
+	launchAttempts = 0
+	launchErr = fmt.Errorf("failed to launch VM: %w", &flaps.FlapsError{
+		ResponseStatusCode: http.StatusNotFound, OriginalError: errors.New("volume not found"),
+	})
+	before = deleted
 	_, _, err = p.createBuilder(ctx, "ord", "builder")
-	assert.Error(t, err)
+	require.NoError(t, err)
+	require.Equal(t, 2, launchAttempts)
+	require.Equal(t, before, deleted)
+	require.Equal(t, "bigvolume", launched.Mounts[0].Volume)
+
+	// Ensure an ambiguous failure never replays the launch.
+	launchAttempts = 0
+	launchErr = errors.New("connection reset")
+	_, _, err = p.createBuilder(ctx, "ord", "builder")
+	require.ErrorIs(t, err, launchErr)
+	require.Equal(t, 1, launchAttempts)
 }
 
 func TestStartOrRestartBuilderMachine(t *testing.T) {
