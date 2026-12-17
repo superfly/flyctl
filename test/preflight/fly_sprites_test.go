@@ -132,12 +132,12 @@ func TestSprites(t *testing.T) {
 		f := f.WithTest(t)
 
 		// The org decides which kind of sprite it gets, so say which one this
-		// covered.
-		var sprite struct {
-			Backend string `json:"backend"`
+		// covered. Only Sprites 2 has discovery.
+		var info struct {
+			Discovery json.RawMessage `json:"discovery"`
 		}
-		f.Fly("sprites api -o %s /v1/sprites/%s", org, name).StdOutJSON(&sprite)
-		f.Logf("pushing to a %s sprite", sprite.Backend)
+		f.Fly("sprites info %s -o %s --json", name, org).StdOutJSON(&info)
+		f.Logf("pushing to a Sprites 2 sprite: %t", info.Discovery != nil)
 
 		data := make([]byte, 40<<20+1)
 		_, err := rand.Read(data)
