@@ -24,6 +24,12 @@ import (
 	"github.com/tailscale/hujson"
 )
 
+const (
+	envMCPBearerToken = "FLY_MCP_PROXY_BEARER_TOKEN"
+	envMCPUser        = "FLY_MCP_PROXY_USER"
+	envMCPPassword    = "FLY_MCP_PROXY_PASSWORD"
+)
+
 var McpClients = map[string]string{
 	"claude":   "Claude",
 	"vscode":   "VS Code",
@@ -53,7 +59,8 @@ name is replaced. The command fails unless you pass a client flag or
 The server URL is the app's public URL, the app's .flycast address with
 ` + "`--flycast`" + `, or ` + "`--url`" + `. By default a random bearer token is
 generated, stored in the app's FLY_MCP_BEARER_TOKEN secret and written into
-the client entry. With ` + "`--user`" + `, FLY_MCP_USER and FLY_MCP_PASSWORD are
+the client entry's environment instead of the saved proxy command line.
+With ` + "`--user`" + `, FLY_MCP_USER and FLY_MCP_PASSWORD are
 set instead, and you are prompted for the password if ` + "`--password`" + ` is
 not given. Secrets are set with ` + "`fly secrets set`" + `, which restarts the
 app's Machines if it has been deployed.
@@ -209,9 +216,14 @@ func runAdd(ctx context.Context) error {
 
 	args := []string{"mcp", "proxy", "--url", url}
 
+	// Only entries created with authentication opt into reading a client
+	// environment. Older entries must keep their existing behavior.
+	env := map[string]string{}
+
 	user := flag.GetString(ctx, "user")
 	if user != "" {
-		args = append(args, "--user", user)
+		args = append(args, "--auth-from-env", "basic")
+		env[envMCPUser] = user
 
 		password := flag.GetString(ctx, "password")
 		if password == "" {
@@ -223,7 +235,7 @@ func runAdd(ctx context.Context) error {
 				return fmt.Errorf("failed to get password: %w", err)
 			}
 		}
-		args = append(args, "--password", password)
+		env[envMCPPassword] = password
 
 		if err := flyctl("secrets", "set", "FLY_MCP_USER="+user, "FLY_MCP_PASSWORD="+password, "--app", appConfig.AppName); err != nil {
 			return fmt.Errorf("failed to set user/password secrets': %w", err)
@@ -237,7 +249,8 @@ func runAdd(ctx context.Context) error {
 			return fmt.Errorf("failed to generate bearer token: %w", err)
 		}
 		bearerTokenStr := base64.StdEncoding.EncodeToString(b)
-		args = append(args, "--bearer-token", bearerTokenStr)
+		args = append(args, "--auth-from-env", "bearer")
+		env[envMCPBearerToken] = bearerTokenStr
 
 		if err := flyctl("secrets", "set", "FLY_MCP_BEARER_TOKEN="+bearerTokenStr, "--app", appConfig.AppName); err != nil {
 			return fmt.Errorf("failed to set bearer token secret': %w", err)
@@ -258,7 +271,7 @@ func runAdd(ctx context.Context) error {
 	}
 
 	for _, configPath := range configPaths {
-		err = UpdateConfig(ctx, configPath.Path, configPath.ConfigName, server, flyctlExecutable, args)
+		err = updateConfig(ctx, configPath.Path, configPath.ConfigName, server, flyctlExecutable, args, env, true)
 		if err != nil {
 			return fmt.Errorf("failed to update configuration at %s: %w", configPath.Path, err)
 		}
@@ -514,10 +527,10 @@ func selectConfiguredServer(ctx context.Context, configIsArray bool) (string, []
 
 // UpdateConfig updates the configuration at the specified path with the MCP servers
 func UpdateConfig(ctx context.Context, path string, configKey string, server string, command string, args []string) error {
-	return updateConfig(ctx, path, configKey, server, command, args, true)
+	return updateConfig(ctx, path, configKey, server, command, args, nil, true)
 }
 
-func updateConfig(ctx context.Context, path string, configKey string, server string, command string, args []string, replace bool) error {
+func updateConfig(ctx context.Context, path string, configKey string, server string, command string, args []string, env map[string]string, replace bool) error {
 	log.Debugf("Updating configuration at %s", path)
 
 	if configKey == "" {
@@ -583,6 +596,9 @@ func updateConfig(ctx context.Context, path string, configKey string, server str
 	serverMap := map[string]any{
 		"command": command,
 		"args":    args,
+	}
+	if len(env) > 0 {
+		serverMap["env"] = env
 	}
 
 	// Update the server in the existing map
