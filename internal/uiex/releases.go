@@ -58,7 +58,41 @@ const (
 	DeploymentStrategySimple DeploymentStrategy = "SIMPLE"
 )
 
+// ReleaseBuild records the image choice under build. Readers that validate
+// top-level app settings already ignore this client-only section.
+type ReleaseBuild struct {
+	ComposeProjectImage *bool `json:"flyctl_compose_project_image,omitempty"`
+}
+
+// Retain only the fields needed to identify a previous Compose deployment.
+type ReleaseConfig struct {
+	Build      ReleaseBuild `json:"build,omitzero"`
+	Compose    bool         `json:"-"`
+	NonCompose bool         `json:"-"`
+}
+
+func (c *ReleaseConfig) UnmarshalJSON(data []byte) error {
+	var cfg struct {
+		App   string `json:"app"`
+		Build *struct {
+			ReleaseBuild
+			Compose *struct{} `json:"compose"`
+		} `json:"build"`
+	}
+	// Other release consumers do not require a parseable app config.
+	*c = ReleaseConfig{}
+	// A Machine-derived config can include app but omit build entirely.
+	if err := json.Unmarshal(data, &cfg); err == nil && cfg.Build != nil {
+		c.Build = cfg.Build.ReleaseBuild
+		c.Compose = cfg.Build.Compose != nil
+		c.NonCompose = cfg.App != "" && cfg.Build.Compose == nil && c.Build.ComposeProjectImage == nil
+	}
+
+	return nil
+}
+
 type Release struct {
+	Config             ReleaseConfig      `json:"config,omitzero"`
 	ID                 string             `json:"id"`
 	Version            int                `json:"version"`
 	Stable             bool               `json:"stable"`

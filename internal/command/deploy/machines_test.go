@@ -750,9 +750,10 @@ func TestMachineFilesReleaseRoundTrip(t *testing.T) {
 		},
 	})
 	var stored fly.Definition
+	var latest uiex.Release
 	ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
 		ListReleasesFunc: func(context.Context, string, int) ([]uiex.Release, error) {
-			return []uiex.Release{{ImageRef: "example"}}, nil
+			return []uiex.Release{latest}, nil
 		},
 		CreateReleaseFunc: func(_ context.Context, req uiex.CreateReleaseRequest) (*uiex.Release, error) {
 			body, err := json.Marshal(req.Definition)
@@ -761,8 +762,10 @@ func TestMachineFilesReleaseRoundTrip(t *testing.T) {
 			require.NotContains(t, string(body), "bmV3")
 			stored = nil
 			require.NoError(t, json.Unmarshal(body, &stored))
+			latest = uiex.Release{ID: "r1", Status: "complete", ImageRef: req.Image}
+			require.NoError(t, json.Unmarshal(body, &latest.Config))
 
-			return &uiex.Release{ID: "r1"}, nil
+			return &latest, nil
 		},
 	})
 	t.Run("auto detection requires local config", func(t *testing.T) {

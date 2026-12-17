@@ -350,6 +350,7 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 		fault string
 		want  []string
 	}{
+		{"Compose without retries", "started", "compose", []string{"launch", "wait", "destroy", "start", "uncordon"}},
 		{"admission denied", "started", "deny", []string{"launch"}},
 		{"unreachable host", "started", "", []string{"launch", "wait", "destroy", "start", "uncordon"}},
 		{"preserve stopped", "stopped", "", []string{"launch", "wait", "destroy", "uncordon"}},
@@ -384,6 +385,10 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 			desired := *original
 			desired.State = "replacing"
 			desired.Config = &fly.MachineConfig{Image: "new", Metadata: map[string]string{deployUpdateIDMetadataKey: t.Name()}}
+			if tc.fault == "compose" {
+				desired.Config.Metadata = map[string]string{fly.MachineConfigMetadataKeyFlyReleaseId: "attempt"}
+				desired.Config.Containers = []*fly.ContainerConfig{{Name: "app", Image: "web:2"}}
+			}
 			if tc.fault == "schedule" {
 				desired.Config.Schedule = "hourly"
 			}
@@ -416,6 +421,12 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 					require.True(t, input.SkipServiceRegistration)
 					require.Positive(t, input.LeaseTTL)
 					require.Empty(t, input.Config.Schedule)
+					if tc.fault == "compose" {
+						require.Equal(t, "attempt", input.Config.Metadata[composeReplacementReleaseKey])
+						require.NotContains(t, desired.Config.Metadata, composeReplacementReleaseKey)
+					} else {
+						require.NotContains(t, input.Config.Metadata, composeReplacementReleaseKey)
+					}
 					require.False(t, originalDeleted)
 					if tc.fault == "deny" {
 						return nil, &flaps.FlapsError{ResponseStatusCode: 403, OriginalError: fmt.Errorf("Sydney admission denied")}
@@ -584,6 +595,10 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 				flapsClient: client, io: iostreams.FromContext(ctx), app: &flaps.App{Name: "test"},
 				appConfig: &appconfig.Config{AppName: "test"}, img: "new", maxUnavailable: 1,
 				waitTimeout: time.Second, leaseTimeout: time.Minute,
+			}
+			if tc.fault == "compose" {
+				md.releaseId = "attempt"
+				md.composeProjectImage = new(false)
 			}
 			if retryLease || throttle {
 				md.deployRetries = 1

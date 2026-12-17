@@ -152,6 +152,8 @@ type machineDeployment struct {
 	app        *flaps.App
 	appConfig  *appconfig.Config
 	img        string
+	// Only Compose releases record whether the console has a separate image.
+	composeProjectImage *bool
 	// machineSet is this application's machines.
 	machineSet            machine.MachineSet
 	releaseCommandMachine machine.MachineSet
@@ -821,19 +823,53 @@ func (md *machineDeployment) validateVolumeConfig(ctx context.Context) error {
 
 func (md *machineDeployment) setImg(ctx context.Context) error {
 	if md.img != "" {
-		return nil
+		return md.setComposeImageRole(ctx)
 	}
-	release, err := uiexutil.LatestRelease(requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID)), md.uiexClient, md.app.Name)
-	if err == nil && release != nil && release.ImageRef != "" {
-		md.img = release.ImageRef
-
-		return nil
+	ctx = requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID))
+	release, err := uiexutil.LatestRelease(ctx, md.uiexClient, md.app.Name)
+	if err == nil && release != nil {
+		md.img, md.composeProjectImage, err = md.restartImage(ctx, release)
+		if err != nil || md.img != "" {
+			return err
+		}
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	if err == nil {
 		err = errors.New("app has no current release")
 	}
-	if !md.machineSet.IsEmpty() {
-		md.img = md.machineSet.GetMachines()[0].Machine().Config.Image
+	var image string
+	var fallback []*fly.MachineConfig
+	var containers, mixed bool
+	for _, lm := range md.machineSet.GetMachines() {
+		// An unreachable host may only provide an incomplete config.
+		m := lm.Machine()
+		if m.Config == nil || m.Config.Image == "" || temporaryDeployMachine(m) ||
+			(len(m.Config.Containers) > 0 && awaitingCutover(m)) {
+			continue
+		}
+		if image == "" {
+			image = m.Config.Image
+		}
+		fallback = append(fallback, m.Config)
+		containers = containers || len(m.Config.Containers) > 0
+		mixed = mixed || image != m.Config.Image
+	}
+	if image != "" {
+		// Without release history, Machine ordering cannot resolve a partial rollout.
+		if containers && !md.usesMachineConfig() {
+			if mixed {
+				return fmt.Errorf("could not determine the Compose release image from Machines with different images: %w", err)
+			}
+			// Without a release to verify, don't infer a project build from an external image alone.
+			role := composeConfigImage(image, fallback)
+			if role == nil || (*role && appImage(ctx, md.app.Name, image) == nil) {
+				return fmt.Errorf("%w: %w", err, errUnknownComposeImage)
+			}
+			md.composeProjectImage = role
+		}
+		md.img = image
 
 		return nil
 	}
@@ -857,7 +893,7 @@ func (md *machineDeployment) createReleaseInBackend(ctx context.Context) error {
 	resp, err := md.uiexClient.CreateRelease(requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID)), uiex.CreateReleaseRequest{
 		AppName:    md.app.Name,
 		Strategy:   uiex.DeploymentStrategy(strings.ToUpper(md.strategy)),
-		Definition: md.appConfig,
+		Definition: md.releaseDefinition(),
 		Image:      md.img,
 		BuildId:    md.buildID,
 	})
