@@ -2,10 +2,18 @@ package imgsrc
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"net/http/httptrace"
+	"strings"
+	"syscall"
 	"testing"
 	"time"
 
+	dockerclient "github.com/docker/docker/client"
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/flyctl/iostreams"
 	"go.opentelemetry.io/otel/attribute"
@@ -41,7 +49,7 @@ func TestBuilderRequestMilestones(t *testing.T) {
 	require.Contains(t, attrs, attribute.String("builder.http.result", "deadline"))
 }
 
-// Ensure losing the first status stream and recovering on a new build
+// Ensure losing the first connection and recovering on a new build
 // leaves a retry decision and a distinct successful terminal result.
 func TestDepotAttemptResults(t *testing.T) {
 	rec := tracetest.NewSpanRecorder()
@@ -62,8 +70,64 @@ func TestDepotAttemptResults(t *testing.T) {
 	require.NoError(t, err)
 	events := rec.Ended()[0].Events()
 	require.Len(t, events, 2)
-	require.Contains(t, events[0].Attributes, attribute.String("depot.attempt.result", "status_connection_lost"))
+	require.Contains(t, events[0].Attributes, attribute.String("depot.attempt.result", "connection_lost"))
 	require.Contains(t, events[0].Attributes, attribute.Bool("depot.attempt.retrying", true))
 	require.Contains(t, events[1].Attributes, attribute.String("depot.attempt.result", "ok"))
 	require.Contains(t, events[1].Attributes, attribute.Bool("depot.attempt.retrying", false))
+}
+
+// Ensure the same RPC disconnect on Solve and Status is attributable only
+// to the connection, and a retryable closing connection is not a user cancel.
+func TestDepotGRPCResults(t *testing.T) {
+	loss := status.Error(codes.Unavailable, "error reading from server: EOF")
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{fmt.Errorf("failed to solve: %w", loss), "connection_lost"},
+		{fmt.Errorf("failed to receive status: %w", loss), "connection_lost"},
+		{status.Error(codes.Canceled, "grpc: the client connection is closing"), "connection_lost"},
+		{status.Error(codes.Canceled, "context canceled"), "canceled"},
+		{status.Error(codes.DeadlineExceeded, "deadline"), "deadline"},
+		{status.Error(codes.Unavailable, "unrelated"), "other"},
+	} {
+		require.Equal(t, tc.want, depotAttemptResult(tc.err), tc.err.Error())
+	}
+}
+
+// Ensure Docker's client wrappers and net/http's URL error preserve the
+// distinction between a failed dial, a broken body and a protocol failure.
+func TestBuilderClientErrors(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		cause           error
+		heartbeat, info string
+	}{
+		{"refused", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}, "network", "connection_failed"},
+		// Docker wraps all remaining Do errors, including protocol errors.
+		{"protocol", errors.New("unsupported protocol"), "other", "connection_failed"},
+		{"truncated", nil, "ok", "response_read"},
+		{"deadline", context.DeadlineExceeded, "deadline", "deadline"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &http.Client{Transport: builderTransport(func(req *http.Request) (*http.Response, error) {
+				if tc.cause != nil {
+					return nil, tc.cause
+				}
+				return &http.Response{Request: req, StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader("{"))}, nil
+			})}
+			docker, err := dockerclient.NewClientWithOpts(dockerclient.WithHost("tcp://builder.invalid:2375"), dockerclient.WithHTTPClient(client), dockerclient.WithVersion("1.47"))
+			require.NoError(t, err)
+			defer docker.Close()
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://builder.invalid/heartbeat", nil)
+			require.NoError(t, err)
+			resp, err := docker.HTTPClient().Do(req)
+			if resp != nil {
+				resp.Body.Close()
+			}
+			require.Equal(t, tc.heartbeat, builderRequestResult(err))
+			_, err = docker.Info(t.Context())
+			require.Equal(t, tc.info, builderRequestResult(err))
+		})
+	}
 }

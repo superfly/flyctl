@@ -6,9 +6,11 @@ import (
 	"io"
 	"net"
 	"net/http/httptrace"
+	"strings"
 	"sync"
 	"time"
 
+	dockerclient "github.com/docker/docker/client"
 	"github.com/moby/buildkit/util/grpcerrors"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
@@ -67,6 +69,8 @@ func observeBuilderHTTP(ctx context.Context, span trace.Span) (context.Context, 
 
 func builderRequestResult(err error) string {
 	var network net.Error
+	var op *net.OpError
+	var dns *net.DNSError
 	switch {
 	case err == nil:
 		return "ok"
@@ -78,11 +82,39 @@ func builderRequestResult(err error) string {
 		return "closed"
 	case errors.As(err, &network) && network.Timeout():
 		return "timeout"
-	case network != nil:
+	case dockerclient.IsErrConnectionFailed(err):
+		// Docker can replace a refused dial with an opaque daemon error.
+		return "connection_failed"
+	case errors.As(err, &op), errors.As(err, &dns):
+		// url.Error also implements net.Error for non-network failures.
 		return "network"
+	case strings.HasPrefix(err.Error(), "Error reading remote info: "):
+		// Docker Info formats the decoder error with %v, dropping its type.
+		return "response_read"
 	default:
 		return "other"
 	}
+}
+
+func depotAttemptResult(err error) string {
+	if err == nil {
+		return "ok"
+	}
+	// A closing client connection can carry Canceled. Both Solve and
+	// Status can report this loss, so the status alone cannot name the RPC.
+	if isDepotConnectionLoss(err) {
+		return "connection_lost"
+	}
+	if st, ok := grpcerrors.AsGRPCStatus(err); ok {
+		switch st.Code() {
+		case codes.Canceled:
+			return "canceled"
+		case codes.DeadlineExceeded:
+			return "deadline"
+		}
+	}
+
+	return builderRequestResult(err)
 }
 
 // Report what the retry loop decided on the owning build, independent of
@@ -92,15 +124,9 @@ func recordDepotAttempt(ctx context.Context, number int, err error, retryable, r
 	if !span.IsRecording() {
 		return
 	}
-	result := builderRequestResult(err)
-	if err != nil {
-		if st, ok := grpcerrors.AsGRPCStatus(err); ok && st.Code() == codes.Unavailable && isDepotStatusConnectionLoss(st.Message()) {
-			result = "status_connection_lost"
-		}
-	}
 	span.AddEvent("depot.attempt.finished", trace.WithAttributes(
 		attribute.Int("depot.attempt.number", number),
-		attribute.String("depot.attempt.result", result),
+		attribute.String("depot.attempt.result", depotAttemptResult(err)),
 		attribute.Bool("depot.attempt.retryable", retryable),
 		attribute.Bool("depot.attempt.retrying", retrying),
 	))
