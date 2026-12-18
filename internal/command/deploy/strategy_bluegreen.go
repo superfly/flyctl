@@ -1233,10 +1233,24 @@ func (bg *blueGreen) tearDownBlueMachines(ctx context.Context) error {
 // leased calls that cannot reach it. A failed or slow read keeps the listed
 // status.
 func (bg *blueGreen) refreshBlueHostStatus(ctx context.Context) {
+	// Ctrl+C must not wait out queued reads.
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	go func() {
+		select {
+		case <-bg.aborted:
+			stop()
+		case <-ctx.Done():
+		}
+	}()
+
 	p := pool.New().WithMaxGoroutines(max(bg.maxConcurrent, 1))
 	for _, gm := range bg.blueMachines {
 		m := gm.leasableMachine.Machine()
 		p.Go(func() {
+			if ctx.Err() != nil {
+				return
+			}
 			getCtx, cancel := context.WithTimeout(ctx, bg.hostStatusTimeout)
 			defer cancel()
 			fresh, err := bg.flaps.Get(getCtx, bg.app.Name, m.ID)

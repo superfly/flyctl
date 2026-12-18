@@ -438,21 +438,25 @@ func TestTeardownUsesCurrentHostStatus(t *testing.T) {
 		name          string
 		listed, fresh fly.HostStatus
 		getErr        bool
+		noLease       bool
 		wantTeardown  bool // cordoned and stopped through the normal path
 	}{
 		{name: "down at list time, back by teardown", listed: fly.HostStatusUnreachable, fresh: fly.HostStatusOk, wantTeardown: true},
 		{name: "ok at list time, down by teardown", listed: fly.HostStatusOk, fresh: fly.HostStatusUnreachable},
 		{name: "read fails keeps listed down", listed: fly.HostStatusUnreachable, getErr: true},
 		{name: "read fails keeps listed ok", listed: fly.HostStatusOk, getErr: true, wantTeardown: true},
+		{name: "back by teardown without a lease", listed: fly.HostStatusUnreachable, fresh: fly.HostStatusOk, noLease: true, wantTeardown: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			client := &mockFlapsClient{}
+			client := &mockFlapsClient{enforceLeases: true}
 			ctx := flapsutil.NewContextWithClient(context.Background(), client)
 			bg := newBlueGreenStrategy(client, 2)
 			blue := bg.blueMachines[1]
 			m := blue.leasableMachine.Machine()
 			m.HostStatus = tc.listed
-			require.NoError(t, blue.leasableMachine.AcquireLease(ctx, time.Minute))
+			if !tc.noLease {
+				require.NoError(t, blue.leasableMachine.AcquireLease(ctx, time.Minute))
+			}
 			bg.greenMachines = machineUpdateEntries{}
 			client.GetFunc = func(_ context.Context, _, id string) (*fly.Machine, error) {
 				if id != m.ID {
@@ -480,7 +484,8 @@ func TestTeardownUsesCurrentHostStatus(t *testing.T) {
 			// The deploy holds this Machine's lease, so the destroy uses it
 			// whatever the host status (superfly/flyctl#6276).
 			require.Len(t, nonces, 1)
-			require.NotEmpty(t, nonces[0], "destroyed with lease nonce")
+			// With no lease held, flaps takes the calls without a nonce.
+			require.Equal(t, !tc.noLease, nonces[0] != "", "destroyed with lease nonce")
 		})
 	}
 }
@@ -587,6 +592,30 @@ func TestDeployFailsWhenBlueMachineIsNotDestroyed(t *testing.T) {
 	for _, c := range client.destroyCalls {
 		require.Contains(t, []string{"1", "2"}, c.input.ID)
 	}
+}
+
+// Ctrl+C stops the host status re-reads instead of waiting out each one.
+func TestRefreshBlueHostStatusStopsOnAbort(t *testing.T) {
+	client := &mockFlapsClient{}
+	bg := newBlueGreenStrategy(client, 20)
+	t.Cleanup(bg.ctrlcHook.Done)
+	bg.maxConcurrent = 1
+	bg.hostStatusTimeout = 10 * time.Second
+	bg.aborted = make(chan struct{})
+	var gets atomic.Int32
+	client.GetFunc = func(ctx context.Context, _, _ string) (*fly.Machine, error) {
+		gets.Add(1)
+		<-ctx.Done()
+
+		return nil, ctx.Err()
+	}
+	start := time.Now()
+	time.AfterFunc(50*time.Millisecond, func() { close(bg.aborted) })
+
+	bg.refreshBlueHostStatus(context.Background())
+
+	require.Less(t, time.Since(start), 2*time.Second)
+	require.EqualValues(t, 1, gets.Load())
 }
 
 func TestDeployResumesPreviousCleanup(t *testing.T) {
