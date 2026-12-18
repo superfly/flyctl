@@ -105,6 +105,7 @@ func (c *Client) Connect(ctx context.Context) (err error) {
 		if c.attemptID != "" {
 			handshake.SetAttributes(attribute.String("ssh.handshake.close_observed", "local_cancel"))
 		}
+
 		return ctx.Err()
 	}
 	if err != nil {
@@ -117,6 +118,7 @@ func (c *Client) Connect(ctx context.Context) (err error) {
 				handshake.SetAttributes(attribute.String("ssh.handshake.close_observed", "local_closed"))
 			}
 		}
+
 		return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHHandshake)
 	}
 	c.conn = conn
