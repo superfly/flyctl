@@ -199,6 +199,7 @@ func createCheckpoint(ctx context.Context, s *session, name, id, comment string)
 	if err != nil {
 		return "", fmt.Errorf("failed to create checkpoint: %w", err)
 	}
+	defer resp.Body.Close() //nolint:errcheck
 
 	stream := &ndjsonStream{body: resp.Body, dec: json.NewDecoder(resp.Body)}
 
