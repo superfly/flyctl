@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/azazeal/pause"
@@ -62,8 +63,9 @@ func newBuildkitAuthProvider(tokenGetter func() string) *buildkitAuthProvider {
 }
 
 type buildkitAuthProvider struct {
-	tokenGetter func() string
-	ghcrClient  *http.Client
+	tokenGetter           func() string
+	ghcrClient            *http.Client
+	flyCredentialRequests atomic.Int64
 }
 
 func (ap *buildkitAuthProvider) Register(server *grpc.Server) {
@@ -81,6 +83,7 @@ func (ap *buildkitAuthProvider) Credentials(ctx context.Context, req *auth.Crede
 		return &auth.CredentialsResponse{}, nil
 	}
 	if fly := registryAuth(""); host == fly.ServerAddress || host == flyMirrorRegistry() {
+		ap.flyCredentialRequests.Add(1)
 		if ap.tokenGetter != nil {
 			fly.Password = ap.tokenGetter()
 		}
