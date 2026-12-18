@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/avast/retry-go/v4"
@@ -62,7 +63,7 @@ func (state *launchState) createDatabases(ctx context.Context) error {
 		if err != nil {
 			// TODO(Ali): Make error printing here better.
 			fmt.Fprintf(iostreams.FromContext(ctx).ErrOut, "Error creating Managed Postgres cluster: %s\n", err)
-			errs = append(errs, fmt.Errorf("creating Managed Postgres: %w (to add it later, run `fly mpg attach <cluster> -a %s` for a ready cluster from this launch in `fly mpg list`; if there's none, run `fly mpg create` first, after `fly mpg destroy <cluster> --yes` for one that failed)", err, app))
+			errs = append(errs, managedPostgresRecoveryError(err, app))
 		}
 	}
 
@@ -97,6 +98,31 @@ func (state *launchState) createDatabases(ctx context.Context) error {
 	}
 
 	return errors.Join(errs...)
+}
+
+// managedPostgresRecoveryError adds recovery advice to a failed Managed
+// Postgres creation. When the API refused because the organization is at
+// its cluster limit, the useful next step is attaching the cluster it
+// already has: suggesting `fly mpg create` (or destroying a failed
+// cluster first) cannot succeed until a cluster is deleted or the plan
+// is upgraded.
+func managedPostgresRecoveryError(err error, app string) error {
+	if isManagedPostgresClusterLimitError(err) {
+		return fmt.Errorf("creating Managed Postgres: %w (your organization already has a Managed Postgres cluster: to add it later, run `fly mpg attach <cluster> -a %s` for a ready cluster in `fly mpg list`; creating another first requires deleting one or upgrading your plan)", err, app)
+	}
+
+	return fmt.Errorf("creating Managed Postgres: %w (to add it later, run `fly mpg attach <cluster> -a %s` for a ready cluster from this launch in `fly mpg list`; if there's none, run `fly mpg create` first, after `fly mpg destroy <cluster> --yes` for one that failed)", err, app)
+}
+
+// isManagedPostgresClusterLimitError reports whether err is the API
+// refusing a new cluster because the organization is at its plan limit,
+// e.g. "The Free plan includes 1 Managed Postgres cluster. Delete one or
+// upgrade to Pay As You Go to create another."
+func isManagedPostgresClusterLimitError(err error) bool {
+	msg := strings.ToLower(err.Error())
+
+	return strings.Contains(msg, "managed postgres cluster") &&
+		(strings.Contains(msg, "delete one") || strings.Contains(msg, "upgrade"))
 }
 
 func (state *launchState) createFlyPostgres(ctx context.Context) error {

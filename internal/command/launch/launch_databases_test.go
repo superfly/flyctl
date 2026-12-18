@@ -87,3 +87,24 @@ func TestManagedPostgresCreateRetry(t *testing.T) {
 		})
 	}
 }
+
+func TestManagedPostgresRecoveryError(t *testing.T) {
+	limitErr := fmt.Errorf("failed creating managed postgres cluster: %w",
+		flapsError(http.StatusUnprocessableEntity,
+			"The Free plan includes 1 Managed Postgres cluster. Delete one or upgrade to Pay As You Go to create another."))
+	err := managedPostgresRecoveryError(limitErr, "my-app")
+	assert.ErrorIs(t, err, limitErr)
+	// At the plan limit, attaching the existing cluster is the recovery
+	// that can succeed; creating (or destroying a failed cluster first)
+	// cannot.
+	assert.Contains(t, err.Error(), "fly mpg attach <cluster> -a my-app")
+	assert.NotContains(t, err.Error(), "fly mpg destroy")
+	assert.NotContains(t, err.Error(), "run `fly mpg create` first")
+
+	otherErr := errors.New("cluster creation failed")
+	err = managedPostgresRecoveryError(otherErr, "my-app")
+	assert.ErrorIs(t, err, otherErr)
+	assert.Contains(t, err.Error(), "fly mpg attach <cluster> -a my-app")
+	assert.Contains(t, err.Error(), "run `fly mpg create` first")
+	assert.Contains(t, err.Error(), "fly mpg destroy <cluster> --yes")
+}
