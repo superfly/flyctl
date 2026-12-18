@@ -13,6 +13,7 @@ import (
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/mock"
 	"go.opentelemetry.io/otel/attribute"
 )
@@ -189,6 +190,36 @@ func TestBlueGreenStartWaitRefusal(t *testing.T) {
 		if span.Name() == "green_machines_start_wait" {
 			require.Subset(t, span.Attributes(), []attribute.KeyValue{
 				attribute.String("bluegreen.wait.outcome", "error"), attribute.Int("bluegreen.wait.failed", 1), attribute.Int("bluegreen.wait.pending", 0),
+			})
+
+			return
+		}
+	}
+	t.Fatal("no start wait span")
+}
+
+// Ensure a worker deadline and the coordinator timer report the same outcome.
+func TestBlueGreenWorkerTimeout(t *testing.T) {
+	require.Equal(t, "timeout", blueGreenWaitOutcome(machine.WaitTimeoutErr{}))
+	require.Equal(t, blueGreenWaitOutcome(ErrWaitTimeout), blueGreenWaitOutcome(machine.WaitTimeoutErr{}))
+}
+
+// Ensure cancellation leaves the interrupted green wait pending instead of reporting a refusal.
+func TestBlueGreenStartCancellation(t *testing.T) {
+	recorder := recordReadinessSpans(t)
+	client := &mock.FlapsClient{}
+	bg := newBlueGreenStrategy(client, 1)
+	defer bg.ctrlcHook.Done()
+	bg.greenMachines = bg.blueMachines
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		require.ErrorIs(t, bg.WaitForGreenMachinesToBeStarted(flapsutil.NewContextWithClient(ctx, client)), context.Canceled)
+	})
+	for _, span := range recorder.Ended() {
+		if span.Name() == "green_machines_start_wait" {
+			require.Subset(t, span.Attributes(), []attribute.KeyValue{
+				attribute.String("bluegreen.wait.outcome", "canceled"), attribute.Int("bluegreen.wait.failed", 0), attribute.Int("bluegreen.wait.pending", 1),
 			})
 
 			return
