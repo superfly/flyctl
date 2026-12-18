@@ -163,7 +163,7 @@ jobs:
         if: github.ref == 'refs/heads/master'
         # The GitHub release is already out by now; don't fail the job over Sentry.
         continue-on-error: true
-        uses: getsentry/action-release@2e505a70ff06dac263413242aa3617fec90134e5 # v3.9.1
+        uses: getsentry/action-release@83a53cd388fe80bdcb17f99958e3639774b6df01 # v3.9.2
         env:
           SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
           SENTRY_ORG: flyio
