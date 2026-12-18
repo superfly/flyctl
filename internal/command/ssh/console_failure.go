@@ -8,8 +8,10 @@ import (
 	"syscall"
 
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/ssh"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
+	gossh "golang.org/x/crypto/ssh"
 )
 
 // Keep the return site on the command even when child spans are unavailable.
@@ -29,9 +31,17 @@ func consoleFailureKind(err error) string {
 			return "multiple"
 		}
 	}
+	var exit *gossh.ExitError
+	var missing *gossh.ExitMissingError
 	var dns *net.DNSError
 	var nerr *net.OpError
 	switch {
+	case errors.Is(err, ssh.ErrExecRejected):
+		return "exec_rejected"
+	case errors.As(err, &missing):
+		return "exit_missing"
+	case errors.As(err, &exit):
+		return "remote_exit"
 	case errors.Is(err, context.Canceled):
 		return "canceled"
 	case errors.Is(err, context.DeadlineExceeded):

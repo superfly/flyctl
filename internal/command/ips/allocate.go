@@ -14,6 +14,8 @@ import (
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/tracing"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func confirmAlloc(ctx context.Context, msg string) error {
@@ -158,12 +160,18 @@ func runAllocateIPAddress(ctx context.Context, addrType flaps.IPAssignmentType, 
 	appName := appconfig.NameFromContext(ctx)
 
 	res, err := tracing.WorkflowStep(ctx, "allocate_ip", func(ctx context.Context) (*flaps.AssignIPResponse, error) {
-		return flapsClient.AssignIP(ctx, appName, flaps.AssignIPRequest{
+		region := regionForIPType(ctx, addrType)
+		response, err := flapsClient.AssignIP(ctx, appName, flaps.AssignIPRequest{
 			Type:         addrType,
-			Region:       regionForIPType(ctx, addrType),
+			Region:       region,
 			Organization: orgSlug,
 			Network:      network,
 		})
+		if err != nil {
+			recordAllocationFailure(ctx, addrType, region != "")
+		}
+
+		return response, err
 	})
 	if err != nil {
 		return err
@@ -236,4 +244,21 @@ If this is intentional, type Y to continue.`, region)
 	SanityCheckAppScopedEgressIps(ctx, nil, nil, nil, "")
 
 	return nil
+}
+
+// A 422 alone does not identify the type of address or whether allocation
+// was constrained to a region. Never export a network, address or region.
+func recordAllocationFailure(ctx context.Context, t flaps.IPAssignmentType, regional bool) {
+	kind := "unknown"
+	switch t {
+	case flaps.IPAssignmentTypeV4:
+		kind = "dedicated_v4"
+	case flaps.IPAssignmentTypeSharedV4:
+		kind = "shared_v4"
+	case flaps.IPAssignmentTypeV6:
+		kind = "public_v6"
+	case flaps.IPAssignmentTypePrivateV6:
+		kind = "private_v6"
+	}
+	trace.SpanFromContext(ctx).SetAttributes(attribute.String("ip.allocation.type", kind), attribute.Bool("ip.allocation.regional", regional))
 }

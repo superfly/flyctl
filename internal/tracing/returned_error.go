@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -16,16 +17,18 @@ import (
 
 type observedErrorsKey struct{}
 
-// Keep a bounded, command-local history. Only span IDs leave the process.
+// Keep a bounded, command-local history. Never export the errors.
 // The same error may have been observed by several enclosing operations.
 type observedErrors struct {
 	mu        sync.Mutex
 	entries   []observedError
+	seq       int64
 	truncated bool
 }
 type observedError struct {
 	err error
 	id  trace.SpanID
+	seq int64
 }
 
 func withErrorObservations(ctx context.Context, name string) context.Context {
@@ -56,21 +59,31 @@ func recordReturnedError(ctx context.Context, span trace.Span, err error) {
 	// Each call replaces the whole snapshot, including absent fields. A retry
 	// may have already recorded a different error on this span.
 	deadline, hasDeadline := ctx.Deadline()
-	var linked string
+	var chain []error
+	var observed error
+	kind := "unknown"
 	var truncated, multiple bool
 	var status int
 	defer func() {
+		if truncated || multiple {
+			kind = "unknown"
+		}
+		if truncated {
+			chain, observed = nil, nil
+		}
+		seq, ids, refs, evicted := history.observe(span.SpanContext().SpanID(), observed, chain)
 		span.SetAttributes(
 			attribute.String("failure.context_state", state),
 			attribute.Bool("failure.deadline_elapsed", hasDeadline && !time.Now().Before(deadline)),
 			attribute.Int("failure.flaps_status", status),
-			attribute.String("failure.observed_span_ids", linked),
+			attribute.String("failure.observed_span_ids", strings.Join(ids, ",")),
+			attribute.Int64("failure.observation_seq", seq),
+			attribute.String("failure.observed_seqs", strings.Join(refs, ",")),
+			attribute.String("failure.returned_kind", kind),
 			attribute.Bool("failure.multiple_causes", multiple),
-			attribute.Bool("failure.observations_truncated", truncated),
+			attribute.Bool("failure.observations_truncated", truncated || evicted),
 		)
 	}()
-	var chain []error
-	var observed error
 	for cause, depth := err, 0; cause != nil; depth++ {
 		typ := reflect.TypeOf(cause)
 		if depth == 32 || (typ.Kind() == reflect.Pointer && reflect.ValueOf(cause).IsNil()) {
@@ -96,6 +109,9 @@ func recordReturnedError(ctx context.Context, span trace.Span, err error) {
 		} else {
 			next = errors.Unwrap(cause)
 		}
+		if kind == "unknown" {
+			kind = returnedKind(cause)
+		}
 		api, isAPI := cause.(*flaps.FlapsError)
 		if isAPI && status == 0 && api.ResponseStatusCode >= 400 && api.ResponseStatusCode <= 599 {
 			status = api.ResponseStatusCode
@@ -115,33 +131,33 @@ func recordReturnedError(ctx context.Context, span trace.Span, err error) {
 		}
 		cause = next
 	}
-	if len(chain) > 0 {
-		var ids []string
-		ids, truncated = history.observe(span.SpanContext().SpanID(), observed, chain)
-		linked = strings.Join(ids, ",")
-	}
 }
 
-func (h *observedErrors) observe(id trace.SpanID, observed error, chain []error) ([]string, bool) {
+// A later call can replace a span's attributes, even with an untrackable
+// error. Consumers must match both its ID and the corresponding sequence
+// before using that snapshot. Sequences are local to this command.
+func (h *observedErrors) observe(id trace.SpanID, observed error, chain []error) (int64, []string, []string, bool) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	var ids []string
+	h.seq++
+	var ids, refs []string
 	for _, prior := range h.entries {
-		if prior.id != id && slices.Contains(chain, prior.err) && !slices.Contains(ids, prior.id.String()) {
+		if prior.id != id && slices.Contains(chain, prior.err) {
 			ids = append(ids, prior.id.String())
+			refs = append(refs, strconv.FormatInt(prior.seq, 10))
 		}
 	}
-	// Only the error this operation returned, not causes inside its wrapper,
-	// is eligible for a subsequent match.
-	if observed == nil || !id.IsValid() {
-		return ids, h.truncated
-	}
-	const limit = 32
-	if len(h.entries) == limit {
-		h.entries = slices.Delete(h.entries, 0, 1)
-		h.truncated = true
-	}
-	h.entries = append(h.entries, observedError{observed, id})
 
-	return ids, h.truncated
+	// Only the most recent observation can still match the exported span.
+	h.entries = slices.DeleteFunc(h.entries, func(old observedError) bool { return old.id == id })
+	if observed != nil && id.IsValid() {
+		const limit = 32
+		if len(h.entries) == limit {
+			h.entries = slices.Delete(h.entries, 0, 1)
+			h.truncated = true
+		}
+		h.entries = append(h.entries, observedError{observed, id, h.seq})
+	}
+
+	return h.seq, ids, refs, h.truncated
 }
