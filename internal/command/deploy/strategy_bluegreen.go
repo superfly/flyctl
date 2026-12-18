@@ -128,6 +128,10 @@ type blueGreen struct {
 	//     the destroy wrapper treats as a no-op.
 	teardownRetryAttempts uint
 	teardownRetryDelay    time.Duration
+
+	// hostStatusTimeout bounds each re-read of a blue Machine's host status
+	// before teardown.
+	hostStatusTimeout time.Duration
 }
 
 // hostIsOk reports whether the machine's host is confirmed healthy. Anything
@@ -206,6 +210,8 @@ func (bg *blueGreen) initialize() {
 
 	bg.teardownRetryAttempts = 5
 	bg.teardownRetryDelay = 500 * time.Millisecond
+
+	bg.hostStatusTimeout = 10 * time.Second
 }
 
 func (bg *blueGreen) isAborted() bool {
@@ -947,25 +953,39 @@ func (bg *blueGreen) DestroyBlueMachines(ctx context.Context) error {
 			// transient failures directly translates into fewer "hanging blue
 			// machines" support tickets after otherwise-successful deploys.
 			destroyOp := func() error {
-				var err error
-				if hostIsOk(gm.leasableMachine.Machine()) {
-					err = gm.leasableMachine.Destroy(ctx, true)
-				} else {
-					// No lease exists for a machine on a non-ok host (lease
-					// acquisition skips them), so bypass the leasable wrapper and
-					// issue the destroy straight through the flaps API with
-					// kill=true and no nonce — the exact call behind
-					// `fly machine destroy --force`. A stale nonce from the list
-					// response could otherwise make flaps reject the destroy.
-					err = bg.flaps.Destroy(ctx, bg.app.Name, fly.RemoveMachineInput{
-						ID:   gm.leasableMachine.Machine().ID,
+				lm := gm.leasableMachine
+				forceDestroy := func() error {
+					// The exact call behind `fly machine destroy --force`:
+					// kill=true and no nonce.
+					return bg.flaps.Destroy(ctx, bg.app.Name, fly.RemoveMachineInput{
+						ID:   lm.Machine().ID,
 						Kill: true,
 					}, "")
 				}
+				var err error
+				switch {
+				case hostIsOk(lm.Machine()):
+					err = lm.Destroy(ctx, true)
+				case lm.HasLease():
+					// The host status comes from the deploy's machine list, but
+					// the deploy leases every listed Machine. A host that was
+					// briefly down at list time can grant this deploy's lease,
+					// and flaps then rejects a destroy without its nonce. Use
+					// the lease first, and drop it only if flaps refuses it
+					// (for example a stale nonce on a host that is still down).
+					// A transient error goes back to the retry loop with the
+					// lease: the unleased call would turn it into a 409 while
+					// the lease is held.
+					err = lm.Destroy(ctx, true)
+					if err != nil && !isFlapsNotFound(err) && !flapsutil.IsTransientFlapsError(err) {
+						err = forceDestroy()
+					}
+				default:
+					err = forceDestroy()
+				}
 				// 404 after a successful-but-timed-out prior attempt is a silent
 				// success — the machine really is gone, so surface it as such.
-				var flapsErr *flaps.FlapsError
-				if errors.As(err, &flapsErr) && flapsErr.ResponseStatusCode == http.StatusNotFound {
+				if isFlapsNotFound(err) {
 					return nil
 				}
 
@@ -1007,15 +1027,23 @@ func (bg *blueGreen) DestroyBlueMachines(ctx context.Context) error {
 		return err
 	}
 
-	// Machines that could not be destroyed (typically because their host is
-	// down) would otherwise linger silently. Tell the user how to finish the
-	// cleanup by hand.
+	// A Machine left on the old image keeps running it, and the next bluegreen
+	// deploy refuses to start, so fail this one instead of exiting 0.
 	if len(bg.hangingBlueMachines) > 0 {
 		fmt.Fprintf(bg.io.ErrOut, "\n  Failed to destroy %d machine(s). Remove them manually with:\n\n    %s\n\n",
 			len(bg.hangingBlueMachines), formatDestroyCommand(bg.appConfig.AppName, bg.hangingBlueMachines))
+
+		return fmt.Errorf("%d blue machine(s) were not destroyed: %s",
+			len(bg.hangingBlueMachines), strings.Join(bg.hangingBlueMachines, ", "))
 	}
 
 	return nil
+}
+
+func isFlapsNotFound(err error) bool {
+	var flapsErr *flaps.FlapsError
+
+	return errors.As(err, &flapsErr) && flapsErr.ResponseStatusCode == http.StatusNotFound
 }
 
 func (bg *blueGreen) Deploy(ctx context.Context) error {
@@ -1142,6 +1170,10 @@ func (bg *blueGreen) tearDownBlueMachines(ctx context.Context) error {
 		return ErrAborted
 	}
 
+	// Cordon, stop and destroy each pick their calls by host status, and the
+	// listed status can be minutes old by now.
+	bg.refreshBlueHostStatus(ctx)
+
 	// Stop fly-proxy from sending new traffic to the old machines
 	if err := bg.CordonBlueMachines(ctx); err != nil {
 		tracing.RecordError(ctx, span, err, "failed to cordon blue machines")
@@ -1192,6 +1224,45 @@ func (bg *blueGreen) tearDownBlueMachines(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// refreshBlueHostStatus re-reads each blue Machine's host status, which
+// otherwise comes from the list taken when the deploy started. A host that was
+// briefly down then would have its Machine skipped by cordon and stop and
+// destroyed without the deploy's lease, and one that went down since would get
+// leased calls that cannot reach it. A failed or slow read keeps the listed
+// status.
+func (bg *blueGreen) refreshBlueHostStatus(ctx context.Context) {
+	// Ctrl+C must not wait out queued reads.
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	go func() {
+		select {
+		case <-bg.aborted:
+			stop()
+		case <-ctx.Done():
+		}
+	}()
+
+	p := pool.New().WithMaxGoroutines(max(bg.maxConcurrent, 1))
+	for _, gm := range bg.blueMachines {
+		m := gm.leasableMachine.Machine()
+		p.Go(func() {
+			if ctx.Err() != nil {
+				return
+			}
+			getCtx, cancel := context.WithTimeout(ctx, bg.hostStatusTimeout)
+			defer cancel()
+			fresh, err := bg.flaps.Get(getCtx, bg.app.Name, m.ID)
+			if err != nil || fresh == nil || fresh.ID != m.ID || fresh.HostStatus == "" || fresh.HostStatus == m.HostStatus {
+				return
+			}
+			fmt.Fprintf(bg.io.ErrOut, "  Machine %s host status is now %s (was %s)\n",
+				bg.colorize.Bold(gm.leasableMachine.FormattedMachineId()), fresh.HostStatus, m.HostStatus)
+			m.HostStatus = fresh.HostStatus
+		})
+	}
+	p.Wait()
 }
 
 func (bg *blueGreen) printBlueInspection() {
@@ -1278,10 +1349,11 @@ func (bg *blueGreen) resumePreviousCleanup(ctx context.Context) error {
 	bg.blueMachines = old
 	fmt.Fprintln(bg.io.ErrOut, "  Cleaning up Machines marked safe to destroy by the previous deployment")
 	if err := bg.tearDownBlueMachines(ctx); err != nil {
+		if len(bg.hangingBlueMachines) > 0 {
+			return errors.Join(err, ErrResumeCleanup)
+		}
+
 		return err
-	}
-	if len(bg.hangingBlueMachines) > 0 {
-		return ErrResumeCleanup
 	}
 	bg.blueMachines = survivors
 	if bg.isAborted() {

@@ -43,6 +43,7 @@ type session struct {
 	id               id
 	tokens           *tokens.Tokens
 	diagnosticErrors bool
+	trace            *wg.TunnelTrace
 	failureOperation string
 }
 
@@ -110,13 +111,13 @@ func (s *session) runCommand(ctx context.Context) {
 		handler = (*session).kill
 	case "ping":
 		handler = (*session).ping
-	case "establish-diagnostics":
+	case "establish-diagnostics", "establish-trace":
 		s.diagnosticErrors, s.failureOperation = true, "tunnel_establish"
 		handler = (*session).establish
-	case "reestablish-diagnostics":
+	case "reestablish-diagnostics", "reestablish-trace":
 		s.diagnosticErrors, s.failureOperation = true, "tunnel_establish"
 		handler = (*session).reestablish
-	case "probe-diagnostics":
+	case "probe-diagnostics", "probe-trace":
 		s.diagnosticErrors, s.failureOperation = true, "tunnel_probe"
 		handler = (*session).probe
 	case "establish":
@@ -145,6 +146,13 @@ func (s *session) runCommand(ctx context.Context) {
 		return
 	}
 
+	if s.diagnosticErrors && strings.HasSuffix(args[0], "-trace") {
+		if !s.exactArgs(3, args[1:], errors.New("malformed traced command")) {
+			return
+		}
+		ctx, s.trace = wg.WithTunnelTrace(ctx, args[3])
+		args = args[:3]
+	}
 	handler(s, ctx, args[1:]...)
 }
 
@@ -173,6 +181,7 @@ func (s *session) ping(_ context.Context, args ...string) {
 		Background:       s.srv.Background,
 		TokenMode:        s.srv.TokenMode,
 		ErrorDiagnostics: true,
+		TunnelTracing:    true,
 	})
 }
 
@@ -193,7 +202,13 @@ func (s *session) doEstablish(ctx context.Context, recycle bool, args ...string)
 	}
 
 	s.failureOperation = "tunnel_establish"
+	if s.trace != nil {
+		s.trace.Setup.Start = time.Now()
+	}
 	tunnel, err := s.srv.buildTunnel(ctx, org, recycle, args[1], s.getClient(ctx), s.tokens)
+	if s.trace != nil {
+		s.trace.Setup.Finish(err)
+	}
 	if err != nil {
 		s.error(err)
 
@@ -202,10 +217,10 @@ func (s *session) doEstablish(ctx context.Context, recycle bool, args ...string)
 
 	state, cfg := tunnel.StateAndConfig()
 
-	_ = s.marshal(agent.EstablishResponse{
-		WireGuardState: state,
-		TunnelConfig:   cfg,
-	})
+	_ = s.marshal(struct {
+		agent.EstablishResponse
+		Trace *wg.TunnelTrace `json:"trace,omitempty"`
+	}{agent.EstablishResponse{WireGuardState: state, TunnelConfig: cfg}, s.trace})
 }
 
 func (s *session) establish(ctx context.Context, args ...string) {
@@ -218,10 +233,16 @@ func (s *session) reestablish(ctx context.Context, args ...string) {
 
 var errNoSuchOrg = errors.New("no such organization")
 
-func (s *session) fetchOrg(ctx context.Context, slug string) (*fly.Organization, error) {
+func (s *session) fetchOrg(ctx context.Context, slug string) (org *fly.Organization, err error) {
+	if s.trace != nil {
+		var finish func(error)
+		ctx, finish = traceOrganizationLookup(ctx, s.trace)
+		defer func() { finish(err) }()
+	}
+
 	// Listing every organization can fail for tokens restricted to one org.
 	// Tunnel setup only needs the organization the client requested.
-	org, err := s.getClient(ctx).GetOrganizationBySlug(ctx, slug)
+	org, err = s.getClient(ctx).GetOrganizationBySlug(ctx, slug)
 	if isOrgNotFound(err) || (err == nil && org == nil) {
 		return nil, errNoSuchOrg
 	}
@@ -295,6 +316,18 @@ func (s *session) probe(ctx context.Context, args ...string) {
 		return
 	}
 
+	// A probe is the last request on this connection. If the client
+	// disconnects, cancel the lookup before its timeout can arm recovery
+	// for the next caller. On a normal reply runSession closes the socket
+	// and releases the reader.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	go func() {
+		var b [1]byte
+		_, _ = s.conn.Read(b[:])
+		cancel()
+	}()
+
 	s.failureOperation = "organization_lookup"
 	slug, err := s.tunnelSlug(ctx, args[0])
 	if err != nil {
@@ -308,6 +341,10 @@ func (s *session) probe(ctx context.Context, args ...string) {
 		return
 	}
 
+	if s.trace != nil {
+		_ = s.marshal(s.trace)
+		return
+	}
 	_ = s.ok()
 }
 
@@ -689,7 +726,7 @@ func (s *session) error(err error) bool {
 	if s.diagnosticErrors {
 		reason, status := diagnosticFailureReason(err)
 		data, marshalErr := json.Marshal(agent.ErrorDiagnosticsResponse{
-			Message: err.Error(), Operation: s.failureOperation, Reason: reason, HTTPStatusCode: status,
+			Message: err.Error(), Operation: s.failureOperation, Reason: reason, HTTPStatusCode: status, Trace: s.trace,
 		})
 		if marshalErr == nil {
 			return s.reply("err", string(data))

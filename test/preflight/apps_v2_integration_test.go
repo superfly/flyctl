@@ -73,17 +73,8 @@ func TestAppsV2Example(t *testing.T) {
 
 }
 
-func TestAppsV2ConfigChanges(t *testing.T) {
-	runIsolatedAppsTestInParallel(t)
-
-	f := testlib.NewTestEnvFromEnv(t)
-	appName := f.CreateRandomAppName()
-	configFilePath := filepath.Join(f.WorkDir(), appconfig.DefaultConfigFileName)
-
-	launch := f.FlyAllowExitFailure(
-		"launch --vm-size %s --org %s --name %s --region %s --image nginx --internal-port 8080 --ha=false --now --env FOO=BAR",
-		cmp.Or(f.VMSize, "shared-cpu-1x"), f.OrgSlug(), appName, f.PrimaryRegion(),
-	)
+func finishInitialSingleMachineLaunch(t *testing.T, f *testlib.FlyctlTestEnv, appName string, launch *testlib.FlyctlResult) {
+	t.Helper()
 	if launch.ExitCode() != 0 {
 		// The target region can still be missing the new app when launch
 		// creates its first Machine. Resume only that deploy, once.
@@ -96,6 +87,20 @@ func TestAppsV2ConfigChanges(t *testing.T) {
 		require.Empty(t, f.MachinesList(appName), "unexpected Machine after rejected launch")
 		f.Fly("deploy --app %s --ha=false --now", appName)
 	}
+}
+
+func TestAppsV2ConfigChanges(t *testing.T) {
+	runIsolatedAppsTestInParallel(t)
+
+	f := testlib.NewTestEnvFromEnv(t)
+	appName := f.CreateRandomAppName()
+	configFilePath := filepath.Join(f.WorkDir(), appconfig.DefaultConfigFileName)
+
+	launch := f.FlyAllowExitFailure(
+		"launch --vm-size %s --org %s --name %s --region %s --image nginx --internal-port 8080 --ha=false --now --env FOO=BAR",
+		cmp.Or(f.VMSize, "shared-cpu-1x"), f.OrgSlug(), appName, f.PrimaryRegion(),
+	)
+	finishInitialSingleMachineLaunch(t, f, appName, launch)
 
 	f.Fly("config save -a %s -y", appName)
 	configFileBytes, err := os.ReadFile(configFilePath)

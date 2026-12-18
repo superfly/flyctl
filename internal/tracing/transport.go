@@ -8,6 +8,7 @@ import (
 
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 )
@@ -39,10 +40,14 @@ func (t *InstrumentedTransport) RoundTrip(req *http.Request) (*http.Response, er
 
 	resp, err := t.inner.RoundTrip(withDNSTrace(req))
 	if err != nil {
+		recordHTTPFailure(req.Context(), "round_trip", err)
 		RecordCancellation(req.Context(), trace.SpanFromContext(req.Context()))
 		return resp, err
 	}
 
+	if resp != nil {
+		recordHTTPResponse(ctx, resp)
+	}
 	if resp != nil && resp.Body != nil {
 		resp.Body = &cancellationBody{ReadCloser: resp.Body, ctx: req.Context()}
 	}
@@ -53,14 +58,21 @@ func (t *InstrumentedTransport) RoundTrip(req *http.Request) (*http.Response, er
 // Observe cancellation during response reads before otelhttp ends the HTTP span.
 type cancellationBody struct {
 	io.ReadCloser
-	ctx context.Context
+	ctx  context.Context
+	read int64
 }
 
 func (b *cancellationBody) Read(p []byte) (int, error) {
 	n, err := b.ReadCloser.Read(p)
+	b.read += int64(n)
 	if err != nil {
+		if err != io.EOF {
+			recordHTTPFailure(b.ctx, "response_body", err)
+			trace.SpanFromContext(b.ctx).SetAttributes(attribute.Int64("http.client.body_bytes_read", b.read))
+		}
 		RecordCancellation(b.ctx, trace.SpanFromContext(b.ctx))
 	}
+
 	return n, err
 }
 

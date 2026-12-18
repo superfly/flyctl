@@ -197,6 +197,7 @@ type Client struct {
 	dialer             net.Dialer
 	agentRefusedTokens bool
 	errorDiagnostics   atomic.Bool
+	tunnelTracing      atomic.Bool
 	// rejectedPeerIPs are the saved peers web no longer knows.
 	rejectedPeerIPs []string
 }
@@ -290,6 +291,8 @@ type PingResponse struct {
 	TokenMode bool
 	// ErrorDiagnostics advertises opt-in structured tunnel errors.
 	ErrorDiagnostics bool
+	// TunnelTracing advertises traceparent propagation and timed replies.
+	TunnelTracing bool
 }
 
 type errInvalidResponse []byte
@@ -320,6 +323,7 @@ func (c *Client) Ping(ctx context.Context) (res PingResponse, err error) {
 
 	if err == nil {
 		c.errorDiagnostics.Store(res.ErrorDiagnostics)
+		c.tunnelTracing.Store(res.TunnelTracing)
 	}
 
 	return
@@ -365,109 +369,100 @@ func tunnelOrg(state *wg.WireGuardState, fallback string) string {
 	return fallback
 }
 
-func (c *Client) doEstablish(ctx context.Context, slug string, reestablish bool, network string) (*EstablishResponse, error) {
-	return c.doEstablishCommand(ctx, slug, reestablish, network, c.errorDiagnostics.Load())
-}
+// Traced commands extend the diagnostic protocol. Retry an older verb only
+// on a bare unsupported-command reply, never an actual operation failure.
+func (c *Client) tunnelCommand(ctx context.Context, verb, slug, network string) (res *EstablishResponse, err error) {
+	diagnostic := c.errorDiagnostics.Load()
+	var parent string
+	var tr *wg.TunnelTrace
+	if diagnostic && c.tunnelTracing.Load() && trace.SpanFromContext(ctx).IsRecording() {
+		ctx, parent = startTunnelSpan(ctx, verb)
+		defer func() { finishTunnelSpan(ctx, verb, tr, err) }()
+	}
 
-func (c *Client) doEstablishCommand(ctx context.Context, slug string, reestablish bool, network string, diagnostic bool) (res *EstablishResponse, err error) {
-	err = c.do(ctx, func(conn net.Conn) (err error) {
-		verb := "establish"
-		if reestablish {
-			verb = "reestablish"
+	for {
+		command := verb
+		args := []string{slug, network}
+		if parent != "" {
+			command += "-trace"
+			args = append(args, parent)
+		} else if diagnostic {
+			command += "-diagnostics"
 		}
 
-		if diagnostic {
-			verb += "-diagnostics"
-		}
-		if err = proto.Write(conn, verb, slug, network); err != nil {
-			return
-		}
-
-		// this goes out to the API; don't time it out aggressively
 		var data []byte
-		if data, err = proto.Read(conn); err != nil {
-			return
+		err = c.do(ctx, func(conn net.Conn) error {
+			if err := proto.Write(conn, command, args...); err != nil {
+				return err
+			}
+			var readErr error
+			data, readErr = proto.Read(conn)
+
+			return readErr
+		})
+		if err != nil {
+			return nil, err
 		}
 
 		switch {
-		default:
-			err = errInvalidResponse(data)
-		case isOK(data):
-			res = &EstablishResponse{}
-			if err = unmarshal(res, data); err != nil {
-				res = nil
+		case diagnostic && string(data) == errorPrefix+ErrUnsupportedCommand.Error():
+			// The daemon may have been replaced since Ping.
+			if parent != "" {
+				parent = ""
+				c.tunnelTracing.Store(false)
+			} else {
+				diagnostic = false
+				c.errorDiagnostics.Store(false)
 			}
 		case isError(data):
-			if diagnostic {
-				err = extractDiagnosticError(data)
-			} else {
-				err = extractError(data)
+			if !diagnostic {
+				return nil, extractError(data)
 			}
-		}
+			err = extractDiagnosticError(data)
+			if detail, ok := err.(*diagnosticError); ok {
+				tr = detail.detail.Trace
+			}
 
-		return
-	})
+			return nil, err
+		case verb == "probe" && string(data) == "ok":
+			return nil, nil
+		case verb == "probe" && parent != "" && isOK(data):
+			// A telemetry decoding error must not fail a successful probe.
+			_ = unmarshal(&tr, data)
+			return nil, nil
+		case verb != "probe" && isOK(data):
+			var reply struct {
+				EstablishResponse
+				Trace *wg.TunnelTrace
+			}
+			if err = unmarshal(&reply, data); err != nil {
+				return nil, err
+			}
+			tr = reply.Trace
 
-	if diagnostic && err != nil && err.Error() == ErrUnsupportedCommand.Error() {
-		if _, enhanced := err.(*diagnosticError); !enhanced {
-			c.errorDiagnostics.Store(false)
-			return c.doEstablishCommand(ctx, slug, reestablish, network, false)
+			return &reply.EstablishResponse, nil
+		default:
+			return nil, errInvalidResponse(data)
 		}
 	}
-
-	return
 }
 
 func (c *Client) Establish(ctx context.Context, slug, network string) (res *EstablishResponse, err error) {
-	res, err = c.doEstablish(ctx, slug, false, network)
+	res, err = c.tunnelCommand(ctx, "establish", slug, network)
 	// the agent still holds a peer web removed: have it build a new one
 	if err == nil && res != nil && res.WireGuardState != nil && slices.Contains(c.rejectedPeerIPs, res.WireGuardState.Peer.Peerip) {
-		return c.doEstablish(ctx, slug, true, network)
+		return c.tunnelCommand(ctx, "reestablish", slug, network)
 	}
 
 	return
 }
 
 func (c *Client) Reestablish(ctx context.Context, slug, network string) (res *EstablishResponse, err error) {
-	return c.doEstablish(ctx, slug, true, network)
+	return c.tunnelCommand(ctx, "reestablish", slug, network)
 }
 
 func (c *Client) Probe(ctx context.Context, slug, network string) error {
-	return c.probeCommand(ctx, slug, network, c.errorDiagnostics.Load())
-}
-
-func (c *Client) probeCommand(ctx context.Context, slug, network string, diagnostic bool) error {
-	err := c.do(ctx, func(conn net.Conn) error {
-		verb := "probe"
-		if diagnostic {
-			verb += "-diagnostics"
-		}
-		if err := proto.Write(conn, verb, slug, network); err != nil {
-			return err
-		}
-		data, err := proto.Read(conn)
-		if err != nil {
-			return err
-		}
-		switch {
-		case string(data) == "ok":
-			return nil
-		case isError(data):
-			if diagnostic {
-				return extractDiagnosticError(data)
-			}
-			return extractError(data)
-		default:
-			return errInvalidResponse(data)
-		}
-	})
-	if diagnostic && err != nil && err.Error() == ErrUnsupportedCommand.Error() {
-		if _, enhanced := err.(*diagnosticError); !enhanced {
-			c.errorDiagnostics.Store(false)
-			return c.probeCommand(ctx, slug, network, false)
-		}
-	}
-
+	_, err := c.tunnelCommand(ctx, "probe", slug, network)
 	return err
 }
 

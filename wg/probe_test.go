@@ -6,6 +6,7 @@ import (
 	"io"
 	"net"
 	"net/netip"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,9 +22,8 @@ import (
 	"golang.zx2c4.com/wireguard/tun/netstack"
 )
 
-// Forget the gateway's session without removing the configured peer or
-// interrupting its TCP stack. The client's keys still look usable to it.
-func TestProbeAfterGatewayLostSession(t *testing.T) {
+func probeGateway(t *testing.T, psk string) (*WireGuardState, *netstack.Net, string, func()) {
+	t.Helper()
 	pub, priv := testKeypair(t)
 	gwPub, gwPriv := testKeypair(t)
 	var sk PrivateKey
@@ -34,8 +34,13 @@ func TestProbeAfterGatewayLostSession(t *testing.T) {
 	tun, stack, err := netstack.CreateNetTUN([]netip.Addr{ip}, nil, 1420)
 	require.NoError(t, err)
 	gateway := device.NewDevice(tun, conn.NewDefaultBind(), device.NewLogger(device.LogLevelSilent, ""))
-	defer gateway.Close()
+	t.Cleanup(gateway.Close)
 	peer := fmt.Sprintf("public_key=%s\nallowed_ip=fdaa:1:1::100/120\n", pk.ToHex())
+	if psk != "" {
+		var key PresharedKey
+		require.NoError(t, key.UnmarshalText([]byte(psk)))
+		peer += "preshared_key=" + key.ToHex() + "\n"
+	}
 	require.NoError(t, gateway.IpcSet("private_key="+sk.ToHex()+"\n"+peer))
 	require.NoError(t, gateway.Up())
 	conf, err := gateway.IpcGet()
@@ -46,7 +51,7 @@ func TestProbeAfterGatewayLostSession(t *testing.T) {
 
 	listener, err := stack.ListenTCPAddrPort(netip.AddrPortFrom(ip, 53))
 	require.NoError(t, err)
-	defer listener.Close()
+	t.Cleanup(func() { _ = listener.Close() })
 	go func() {
 		for {
 			c, err := listener.Accept()
@@ -62,7 +67,15 @@ func TestProbeAfterGatewayLostSession(t *testing.T) {
 	}()
 
 	state := &WireGuardState{LocalPublic: pub, LocalPrivate: priv, Peer: fly.CreatedWireGuardPeer{Pubkey: gwPub, Peerip: "fdaa:1:1::101"}}
-	tunnel, err := newTunnel(state, state.TunnelConfig(), "127.0.0.1:"+port, nil)
+	// Forget just the gateway's session without interrupting its TCP stack.
+	reset := func() { require.NoError(t, gateway.IpcSet("replace_peers=true\n"+peer)) }
+
+	return state, stack, port, reset
+}
+
+func TestProbeAfterGatewayLostSession(t *testing.T) {
+	state, stack, port, reset := probeGateway(t, "")
+	tunnel, err := newTunnel(state, state.TunnelConfig(), "127.0.0.1:"+port, nil, nil)
 	require.NoError(t, err)
 	defer tunnel.Close()
 	ctx, cancel := context.WithTimeout(t.Context(), 16*time.Second)
@@ -71,15 +84,7 @@ func TestProbeAfterGatewayLostSession(t *testing.T) {
 	require.NoError(t, err)
 	require.Zero(t, tunnel.lastProbeHandshake)
 
-	// Token gateways own their own reconnects.
-	tunnel.lastProbeTimeout = time.Now()
-	tunnel.ephemeral = true
-	_, err = tunnel.Probe(ctx)
-	require.NoError(t, err)
-	require.Zero(t, tunnel.lastProbeHandshake)
-	tunnel.ephemeral = false
-
-	echo, err := stack.ListenTCPAddrPort(netip.AddrPortFrom(ip, 2222))
+	echo, err := stack.ListenTCPAddrPort(netip.MustParseAddrPort("[fdaa:1:1::3]:2222"))
 	require.NoError(t, err)
 	defer echo.Close()
 	stream, err := tunnel.DialContext(ctx, "tcp", "[fdaa:1:1::3]:2222")
@@ -104,14 +109,71 @@ func TestProbeAfterGatewayLostSession(t *testing.T) {
 	require.NoError(t, stream.Close())
 	require.False(t, tunnel.retryProbeHandshake(ctx))
 
-	require.NoError(t, gateway.IpcSet("replace_peers=true\n"+peer))
-	_, err = tunnel.Probe(ctx)
+	reset()
+	first, failed := WithTunnelTrace(ctx, testTraceparent)
+	_, err = tunnel.Probe(first)
 	require.ErrorIs(t, err, context.DeadlineExceeded)
+	require.True(t, failed.DNSDial.Failed)
+	require.Zero(t, failed.DNSExchange.Start)
+	require.NotNil(t, failed.LastHandshake)
+	require.Positive(t, *failed.LastHandshake)
 	require.NotZero(t, tunnel.lastProbeTimeout)
 	require.Zero(t, tunnel.lastProbeHandshake, "a timeout alone should not send anything")
-	_, err = tunnel.Probe(ctx)
+	second, recovered := WithTunnelTrace(ctx, testTraceparent)
+	_, err = tunnel.Probe(second)
 	require.NoError(t, err)
+	require.True(t, recovered.HandshakeRetry)
 	require.NotZero(t, tunnel.lastProbeHandshake)
+}
+
+// NewTokenProbeTunnel exposes the loopback fixture to the external test,
+// which imports the agent (itself a user of wg).
+func NewTokenProbeTunnel(t *testing.T, direct, withPSK bool) (*Tunnel, net.Listener, func()) {
+	t.Helper()
+	var psk string
+	if withPSK {
+		psk = testPresharedKey(t)
+	}
+	state, stack, port, reset := probeGateway(t, psk)
+	result := tokenResult{
+		Type: "ok", PeerIP: state.Peer.Peerip, DNS: "fdaa:1:1::3",
+		PSK: psk, ExpiresAt: time.Now().Add(time.Hour).Unix(),
+	}
+	gw := &fakeTokenGateway{pubkeys: []string{state.Peer.Pubkey}, answers: []tokenResult{result}}
+	if direct {
+		gw.answers[0].Direct = "127.0.0.1"
+		// Tests using the direct gateway port run serially.
+		old := tokenGatewayUDPPort
+		t.Cleanup(func() { tokenGatewayUDPPort = old })
+		n, err := strconv.Atoi(port)
+		require.NoError(t, err)
+		tokenGatewayUDPPort = n
+	} else {
+		udp, err := net.Dial("udp4", "127.0.0.1:"+port)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = udp.Close() })
+		gw.wireguard = udp
+	}
+	startTokenGateway(t, gw)
+
+	// Only the auth exchange can supply the peer and preshared key.
+	client := &WireGuardState{LocalPublic: state.LocalPublic, LocalPrivate: state.LocalPrivate}
+	tunnel, err := ConnectToken(t.Context(), client, gw.endpoint(), &TokenAuth{
+		Token: func() string { return "FlyV1 fm2_test" }, OrgSlug: "acme",
+	}, direct)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = tunnel.Close() })
+	t.Cleanup(func() {
+		require.Equal(t, 1, gw.connections())
+		require.EqualValues(t, 1, gw.active.Load(), "original control connection must stay open")
+	})
+	require.True(t, tunnel.Ephemeral())
+	require.Equal(t, psk, tunnel.Provision().PresharedKey)
+	ln, err := stack.ListenTCPAddrPort(netip.MustParseAddrPort("[fdaa:1:1::3]:22"))
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = ln.Close() })
+
+	return tunnel, ln, reset
 }
 
 func localProbeTunnel(t *testing.T) *Tunnel {
@@ -119,13 +181,13 @@ func localProbeTunnel(t *testing.T) *Tunnel {
 	sink, err := net.ListenPacket("udp4", "127.0.0.1:0")
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = sink.Close() })
-	_, priv := testKeypair(t)
+	pub, priv := testKeypair(t)
 	gwPub, _ := testKeypair(t)
-	state := &WireGuardState{LocalPrivate: priv, Peer: fly.CreatedWireGuardPeer{Pubkey: gwPub, Peerip: "fdaa:1:1::101"}}
+	state := &WireGuardState{LocalPublic: pub, LocalPrivate: priv, Peer: fly.CreatedWireGuardPeer{Pubkey: gwPub, Peerip: "fdaa:1:1::101"}}
 	// Keep DNS inside the tunnel's own TCP stack.
 	cfg := state.TunnelConfig()
 	cfg.DNS = cfg.LocalNetwork.IP
-	tunnel, err := newTunnel(state, cfg, sink.LocalAddr().String(), nil)
+	tunnel, err := newTunnel(state, cfg, sink.LocalAddr().String(), nil, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = tunnel.Close() })
 
@@ -187,6 +249,39 @@ func TestProbeDNSExchange(t *testing.T) {
 	// A DNS read timeout while the caller is still waiting enables recovery.
 	require.ErrorContains(t, probe(t.Context(), func() {}), ":53: i/o timeout")
 	require.True(t, tunnel.retryProbeHandshake(t.Context()))
+}
+
+func TestProbeReprovision(t *testing.T) {
+	tunnel := localProbeTunnel(t)
+	tunnel.wsProxyAddr = tunnel.endpointAddr
+	ctx := t.Context()
+
+	// Both devices will have one success. The count alone can't
+	// distinguish the old device's outstanding probes.
+	tunnel.probeSuccesses = 1
+	oldTimeout, _ := tunnel.beginProbe(ctx)
+	oldSuccess, _ := tunnel.beginProbe(ctx)
+	tunnel.lastProbeTimeout = time.Now()
+	handshake := time.Now()
+	tunnel.lastProbeHandshake = handshake
+
+	pub, _ := testKeypair(t)
+	tunnel.reprovision(&TokenProvision{GatewayPubkey: pub, PeerIP: testTokenPeerIP, DNS: "fdaa:0:18::3"})
+	require.NoError(t, tunnel.Err())
+	require.Zero(t, tunnel.probeSuccesses)
+	require.Zero(t, tunnel.lastProbeTimeout)
+
+	current, _ := tunnel.beginProbe(ctx)
+	tunnel.finishProbe(current, nil, true)
+	tunnel.finishProbe(oldTimeout, context.DeadlineExceeded, true)
+	require.Zero(t, tunnel.lastProbeTimeout)
+
+	current, _ = tunnel.beginProbe(ctx)
+	tunnel.finishProbe(current, context.DeadlineExceeded, true)
+	tunnel.finishProbe(oldSuccess, nil, true)
+	require.NotZero(t, tunnel.lastProbeTimeout)
+	require.Equal(t, handshake, tunnel.lastProbeHandshake)
+	require.False(t, tunnel.retryProbeHandshake(ctx), "cooldown spans device replacements")
 }
 
 func TestProbeTimeoutOrdering(t *testing.T) {

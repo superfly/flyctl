@@ -142,6 +142,12 @@ if [[ -n "$group" ]]; then
         sprites)
             test_pattern="^TestSprites$"
             ;;
+        sprites-2)
+            # The same test in an org whose new sprites are Sprites 2. It
+            # fails if the org gives it any other kind.
+            test_pattern="^TestSprites$"
+            export FLY_PREFLIGHT_TEST_SPRITES_2=true
+            ;;
         misc)
             test_pattern="^Test(ErrOutput|ImageLabel|NoPublicIP)"
             ;;
@@ -151,7 +157,7 @@ if [[ -n "$group" ]]; then
             ;;
         *)
             echo "Unknown test group: $group"
-            echo "Available groups: apps, apps-process-groups, deploy, deploy-builds, deploy-tokens, deploy-wireguard-mode, deploy-detach, deploy-fixtures, bluegreen, deploy-machine-checks, launch, launch-builds, scale, volume, console, logs, machine, postgres, postgres-flex-failover, tokens, wireguard, sprites, misc, harness"
+            echo "Available groups: apps, apps-process-groups, deploy, deploy-builds, deploy-tokens, deploy-wireguard-mode, deploy-detach, deploy-fixtures, bluegreen, deploy-machine-checks, launch, launch-builds, scale, volume, console, logs, machine, postgres, postgres-flex-failover, tokens, wireguard, sprites, sprites-2, misc, harness"
             exit 1
             ;;
     esac

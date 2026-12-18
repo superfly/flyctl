@@ -284,7 +284,7 @@ func (s *server) buildTunnel(ctx context.Context, org *fly.Organization, reestab
 
 	// not checking the region is intentional, it's static during the lifetime of the agent
 	if tunnel = s.tunnels[tk]; tunnel != nil && !reestablish {
-		// tunnel already exists
+		tunnel.RecordTunnelTrace(ctx, true)
 		return
 	}
 
@@ -301,7 +301,15 @@ func (s *server) buildTunnel(ctx context.Context, org *fly.Organization, reestab
 		}
 	} else {
 		var state *wg.WireGuardState
-		if state, err = wireguard.StateForOrg(ctx, client, org.ID, org.Slug, os.Getenv("FLY_AGENT_WG_REGION"), "", reestablish, network); err != nil {
+		tr := wg.TunnelTraceFromContext(ctx)
+		if tr != nil {
+			tr.PeerSetup.Start = time.Now()
+		}
+		state, err = wireguard.StateForOrg(ctx, client, org.ID, org.Slug, os.Getenv("FLY_AGENT_WG_REGION"), "", reestablish, network)
+		if tr != nil {
+			tr.PeerSetup.Finish(err)
+		}
+		if err != nil {
 			return
 		}
 
@@ -332,6 +340,7 @@ func (s *server) buildTunnel(ctx context.Context, org *fly.Organization, reestab
 	}
 
 	s.tunnels[tk] = tunnel
+	tunnel.RecordTunnelTrace(ctx, false)
 
 	if tunnel.Ephemeral() {
 		go s.watchTunnel(tk, tunnel)

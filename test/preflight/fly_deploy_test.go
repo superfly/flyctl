@@ -70,10 +70,11 @@ func TestFlyDeployHA(t *testing.T) {
 
 	appName := f.CreateRandomAppName()
 
-	f.Fly(
+	launch := f.FlyAllowExitFailure(
 		"launch --vm-size shared-cpu-1x --now --org %s --name %s --region %s --image nginx --internal-port 80 --ha=false",
 		f.OrgSlug(), appName, f.PrimaryRegion(),
 	)
+	finishInitialSingleMachineLaunch(t, f, appName, launch)
 	f.Fly("scale count 1 --region %s --yes", f.SecondaryRegion())
 
 	f.WriteFlyToml(`%s

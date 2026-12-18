@@ -23,6 +23,8 @@ import (
 	"github.com/oklog/ulid/v2"
 	"github.com/opencontainers/go-digest"
 	"github.com/spf13/viper"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/flyctl"
 	"github.com/superfly/flyctl/internal/config"
@@ -33,15 +35,17 @@ type recoveryFixture struct {
 	ref                         name.Tag
 	docker                      *dockerclient.Client
 	built, prior                v1.Hash
+	layer                       v1.Layer
 	imageID                     digest.Digest
 	pushes, registryCredentials []string
 	failures, streamEOFFailures int
-	reportedEOFFailures         int
-	reportedEOFMessage          string
+	streamErrors                []string
+	inspectedID                 string
 	expiredCredentialFailures   int
 	cancel                      context.CancelFunc
 	onPush                      func()
 	wrongPush, oldStore, retag  bool
+	staleDescriptor             bool
 }
 
 func newRecoveryFixture(t *testing.T, label string) *recoveryFixture {
@@ -64,7 +68,9 @@ func newRecoveryFixture(t *testing.T, label string) *recoveryFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f := &recoveryFixture{ref: ref}
+	layers, err := built.Layers()
+	require.NoError(t, err)
+	f := &recoveryFixture{ref: ref, layer: layers[0]}
 	f.built, err = built.Digest()
 	if err != nil {
 		t.Fatal(err)
@@ -73,7 +79,9 @@ func newRecoveryFixture(t *testing.T, label string) *recoveryFixture {
 	if err != nil {
 		t.Fatal(err)
 	}
-	f.imageID = digest.FromString("local image config")
+	configID, err := built.ConfigName()
+	require.NoError(t, err)
+	f.imageID = digest.Digest(configID.String())
 	if err := remote.Write(ref, prior); err != nil {
 		t.Fatal(err)
 	}
@@ -90,12 +98,19 @@ func newRecoveryFixture(t *testing.T, label string) *recoveryFixture {
 					return
 				}
 				desc = &v1.Descriptor{Digest: f.built, MediaType: mt}
+				if f.staleDescriptor {
+					desc.Digest = f.prior
+				}
 			}
 			tags := []string{ref.Name()}
 			if staged != "" {
 				tags = append(tags, ref.Context().Tag(staged).Name())
 			}
-			if err := json.NewEncoder(w).Encode(map[string]any{"Id": f.imageID.String(), "RepoTags": tags, "Descriptor": desc}); err != nil {
+			id := f.imageID.String()
+			if f.inspectedID != "" {
+				id = f.inspectedID
+			}
+			if err := json.NewEncoder(w).Encode(map[string]any{"Id": id, "RepoTags": tags, "Descriptor": desc}); err != nil {
 				t.Error(err)
 			}
 		case r.Method == "POST" && path == f.imageID.String()+"/tag":
@@ -124,8 +139,9 @@ func newRecoveryFixture(t *testing.T, label string) *recoveryFixture {
 				fmt.Fprintf(w, `{"errorDetail":{"message":%q},"error":%q}`, message, message)
 				return
 			}
-			if len(f.pushes) <= f.reportedEOFFailures {
-				fmt.Fprintf(w, `{"errorDetail":{"message":%q},"error":%q}`, f.reportedEOFMessage, f.reportedEOFMessage)
+			if len(f.pushes) <= len(f.streamErrors) {
+				message := f.streamErrors[len(f.pushes)-1]
+				fmt.Fprintf(w, `{"errorDetail":{"message":%q},"error":%q}`, message, message)
 				return
 			}
 			if len(f.pushes) <= f.streamEOFFailures {
@@ -420,7 +436,10 @@ func TestPushDeploymentImageRetriesDockerReportedEOF(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newRecoveryFixture(t, tc.label)
-			f.reportedEOFFailures, f.reportedEOFMessage, f.retag = tc.failures, tc.message, tc.retag
+			f.retag = tc.retag
+			for range tc.failures {
+				f.streamErrors = append(f.streamErrors, tc.message)
+			}
 			ios, _, _, _ := iostreams.Test()
 			ctx := config.NewContext(t.Context(), &config.Config{Tokens: tokens.Parse("")})
 
@@ -462,5 +481,254 @@ func TestPushDeploymentImageDoesNotRetryAfterCancellation(t *testing.T) {
 	}
 	if len(f.pushes) != 1 {
 		t.Fatalf("pushes = %v", f.pushes)
+	}
+}
+
+func TestRegistryBlobHeaderTimeout(t *testing.T) {
+	previous := viper.GetString(flyctl.ConfigRegistryHost)
+	viper.Set(flyctl.ConfigRegistryHost, "registry.fly.io")
+	t.Cleanup(func() { viper.Set(flyctl.ConfigRegistryHost, previous) })
+	const tag = "registry.fly.io/demo:latest"
+	head, put := blobTimeoutMessages("registry.fly.io", strings.Repeat("a", 64))
+	require.True(t, registryBlobHeaderTimeout(head, tag))
+	require.True(t, registryBlobHeaderTimeout(put, tag))
+	require.False(t, registryBlobHeaderTimeout(strings.Replace(put, "registry.fly.io", "example.org", 1), "example.org/demo:latest"))
+	for _, message := range []string{head, put} {
+		for _, pair := range [][2]string{
+			{"https:", "http:"}, {"registry.fly.io", "other.example"}, {"registry.fly.io", "user@registry.fly.io"},
+			{"/demo/", "/other/"}, {"/blobs/", "/manifests/"}, {"sha256:", "sha256:0"},
+			{"timeout awaiting response headers", "i/o timeout"}, {"failed to do request", "other: failed to do request"},
+		} {
+			require.False(t, registryBlobHeaderTimeout(strings.Replace(message, pair[0], pair[1], 1), tag), pair[1])
+		}
+		require.False(t, registryBlobHeaderTimeout(message+" trailing", tag))
+	}
+	for _, pair := range [][2]string{
+		{"layer-", "config-"}, {"Put ", "Post "}, {"session", ""}, {"session", "a/b"}, {"session", "%2F"},
+		{"digest=", "digest=bad&digest="}, {"digest=", "other="}, {"%3A", "%xx"}, {"%3A", "%3Ab"},
+		{"_state=example", "_state=%zz"}, {"_state=example", "_state=example#fragment"},
+		{"sha256:aa", "sha256:bb"}, {"sha256%3Aaa", "sha256%3Abb"},
+		{"net/http: timeout awaiting response headers", "write tcp 192.0.2.1:41234->192.0.2.2:443: write: broken pipe"},
+	} {
+		require.False(t, registryBlobHeaderTimeout(strings.Replace(put, pair[0], pair[1], 1), tag), pair[1])
+	}
+}
+
+func blobTimeoutMessages(host, hex string) (string, string) {
+	base := "https://" + host + "/v2/demo/blobs/"
+	const suffix = `": net/http: timeout awaiting response headers`
+	return `failed to do request: Head "` + base + "sha256:" + hex + suffix,
+		`failed commit on ref "layer-sha256:` + hex + `": failed to do request: Put "` + base + "uploads/session?_state=example&digest=sha256%3A" + hex + suffix
+}
+
+func TestPushDeploymentImageBlobTimeout(t *testing.T) {
+	generated := "deployment-" + ulid.Make().String()
+	for _, tc := range []struct {
+		name, label, custom string
+		wantPushes          int
+		wantError           bool
+	}{
+		{"lookup", generated, "", 2, false},
+		{"layer missing", generated, "", 2, false},
+		{"layer committed", generated, "", 2, false},
+		{"layer committed with retag", "release", "release", 2, false},
+		{"retag", "release", "release", 2, false},
+		{"explicit deployment label", generated, generated, 2, false},
+		{"missing identity", "release", "release", 1, true},
+		{"mismatched identity", "release", "release", 1, true},
+		{"descriptor for another image", "release", "release", 2, true},
+		{"invalid descriptor", "release", "release", 1, true},
+		{"repeat", generated, "", 2, true},
+		{"then EOF", "release", "release", 2, true},
+		{"after EOF", generated, "", 2, true},
+		{"then 502", generated, "", 2, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newRecoveryFixture(t, tc.label)
+			f.retag = tc.custom != ""
+			blob, err := f.layer.Digest()
+			require.NoError(t, err)
+			head, put := blobTimeoutMessages(f.ref.RegistryStr(), blob.Hex)
+			f.streamErrors = []string{put}
+			id := f.imageID.String()
+			switch tc.name {
+			case "layer committed", "layer committed with retag":
+				f.onPush = func() {
+					if len(f.pushes) == 1 {
+						// Commit just the layer before Docker reports the lost response.
+						assert.NoError(t, remote.WriteLayer(f.ref.Context(), f.layer))
+
+						return
+					}
+					// Check the partial push before the retry can change the registry.
+					layer, err := remote.Layer(f.ref.Context().Digest(blob.String()))
+					if assert.NoError(t, err) {
+						_, err = layer.Size() // HEAD the blob.
+						assert.NoError(t, err)
+					}
+					desc, err := remote.Head(f.ref)
+					if assert.NoError(t, err) {
+						assert.Equal(t, f.prior, desc.Digest)
+					}
+				}
+			case "lookup":
+				f.streamErrors = []string{head}
+			case "missing identity":
+				id = ""
+			case "invalid descriptor":
+				f.built = v1.Hash{Algorithm: "sha256", Hex: "abcdef"}
+			case "descriptor for another image":
+				f.staleDescriptor = true
+			case "mismatched identity":
+				f.inspectedID = digest.FromString("different").String()
+			case "repeat":
+				f.streamErrors = []string{put, put}
+			case "then EOF":
+				f.streamErrors = []string{put, "EOF"}
+			case "then 502":
+				f.streamErrors = []string{put, "unexpected status from PUT request to https://" + f.ref.RegistryStr() + "/v2/demo/blobs/uploads/session?_state=example: 502"}
+			case "after EOF":
+				f.streamErrors = []string{"EOF", put}
+			}
+			ios, _, _, stderr := iostreams.Test()
+			ctx := config.NewContext(t.Context(), &config.Config{Tokens: tokens.Parse("")})
+			di, pushed, err := pushDeploymentImage(ctx, f.docker, ios, ImageOptions{Tag: f.ref.Name(), ImageLabel: tc.custom}, id)
+			require.Len(t, f.pushes, tc.wantPushes)
+			require.Equal(t, tc.label, f.pushes[0])
+			for _, secret := range []string{"https://", "_state", "digest="} {
+				require.NotContains(t, fmt.Sprint(err)+stderr.String(), secret)
+			}
+			if tc.wantError {
+				require.ErrorIs(t, err, ErrRegistryBlobTimeout)
+				require.Empty(t, pushed)
+				f.checkRegistry(t, f.prior)
+
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, f.built.String(), pushed.String())
+			if tc.custom == "" {
+				require.Equal(t, tc.label, f.pushes[1])
+				require.Equal(t, f.ref.Name(), di.String())
+			} else {
+				require.NotEqual(t, tc.label, f.pushes[1])
+				require.Equal(t, f.ref.Name()+"@"+f.built.String(), di.String())
+			}
+			f.checkRegistry(t, f.built)
+		})
+	}
+}
+
+func TestRejectedBlobTimeoutRedactsUpload(t *testing.T) {
+	f := newRecoveryFixture(t, "deployment-"+ulid.Make().String())
+	_, put := blobTimeoutMessages(f.ref.RegistryStr(), strings.Repeat("a", 64))
+	f.streamErrors = []string{strings.Replace(put, "layer-sha256:aa", "layer-sha256:bb", 1)}
+	ios, _, _, stderr := iostreams.Test()
+	ctx := config.NewContext(t.Context(), &config.Config{Tokens: tokens.Parse("")})
+	_, _, err := pushDeploymentImage(ctx, f.docker, ios, ImageOptions{Tag: f.ref.Name()}, f.imageID.String())
+	require.ErrorContains(t, err, "timeout awaiting response headers")
+	require.NotErrorIs(t, err, ErrRegistryBlobTimeout)
+	require.Len(t, f.pushes, 1)
+	require.NotContains(t, err.Error()+stderr.String(), "https://")
+	require.NotContains(t, err.Error()+stderr.String(), "_state")
+}
+
+func TestPushDeploymentImageLayerWrite(t *testing.T) {
+	generated := "deployment-" + ulid.Make().String()
+	for _, tc := range []struct {
+		name, label, cause, second string
+		missingID                  bool
+	}{
+		{name: "broken pipe", cause: "write: broken pipe"},
+		{name: "reset", label: "custom", cause: "write: connection reset by peer"},
+		{name: "closed explicit deployment label", label: generated, cause: "use of closed network connection"},
+		{name: "no identity", label: "custom", cause: "write: broken pipe", missingID: true},
+		{name: "shared budget", cause: "write: broken pipe", second: "EOF"},
+		{name: "then timeout", cause: "write: broken pipe", second: "timeout"},
+		{name: "second write fails", label: "custom", cause: "write: broken pipe", second: "repeat"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			label := tc.label
+			if label == "" {
+				label = generated
+			}
+			f := newRecoveryFixture(t, label)
+			f.retag = tc.label != ""
+			blob, err := f.layer.Digest()
+			require.NoError(t, err)
+			message := fmt.Sprintf(`failed to copy: failed to do request: Put "https://%s/v2/demo/blobs/uploads/session?_state=private&digest=sha256%%3A%s": write tcp 192.0.2.1:41234->192.0.2.2:443: %s`, f.ref.RegistryStr(), blob.Hex, tc.cause)
+			f.streamErrors = []string{message}
+			switch tc.second {
+			case "timeout":
+				_, put := blobTimeoutMessages(f.ref.RegistryStr(), blob.Hex)
+				f.streamErrors = append(f.streamErrors, put)
+			case "repeat":
+				f.streamErrors = append(f.streamErrors, message)
+			case "EOF":
+				f.streamErrors = append(f.streamErrors, "EOF")
+			}
+			id := f.imageID.String()
+			wantPushes := 2
+			if tc.missingID {
+				id = ""
+				wantPushes = 1
+			}
+			ios, _, _, stderr := iostreams.Test()
+			ctx := config.NewContext(t.Context(), &config.Config{Tokens: tokens.Parse("")})
+			di, pushed, err := pushDeploymentImage(ctx, f.docker, ios, ImageOptions{Tag: f.ref.Name(), ImageLabel: tc.label}, id)
+			diagnostics := stderr.String() + fmt.Sprint(err)
+			if strings.Contains(diagnostics, "/blobs/uploads/") || strings.Contains(diagnostics, "private") {
+				t.Fatal("leaked upload state")
+			}
+			if len(f.pushes) != wantPushes || f.pushes[0] != label {
+				t.Fatalf("pushes = %v", f.pushes)
+			}
+			if tc.second != "" || tc.missingID {
+				if !errors.Is(err, ErrRegistryLayerWrite) || pushed != "" {
+					t.Fatalf("unexpected recovery: %s, %v", pushed, err)
+				}
+				f.checkRegistry(t, f.prior)
+				return
+			}
+			wantTag := f.ref.Name()
+			if tc.label != "" {
+				wantTag += "@" + f.built.String()
+			} else if f.pushes[1] != label {
+				t.Fatalf("changed generated tag: %v", f.pushes)
+			}
+			if err != nil || pushed.String() != f.built.String() || di.Tag != wantTag {
+				t.Fatalf("release = %s, digest = %s, err = %v", di.Tag, pushed, err)
+			}
+			f.checkRegistry(t, f.built)
+		})
+	}
+}
+
+func TestRegistryLayerWriteFailed(t *testing.T) {
+	const host = "registry.fly.io"
+	previous := viper.GetString(flyctl.ConfigRegistryHost)
+	viper.Set(flyctl.ConfigRegistryHost, host)
+	t.Cleanup(func() { viper.Set(flyctl.ConfigRegistryHost, previous) })
+	hex := strings.Repeat("a", 64)
+	message := fmt.Sprintf(`failed to copy: failed to do request: Put "https://%s/v2/demo/blobs/uploads/session?_state=example&digest=sha256%%3A%s": write tcp [2001:db8::1]:41234->[2001:db8::2]:443: write: broken pipe`, host, hex)
+	tag := host + "/demo:custom"
+	if !registryLayerWriteFailed(message, tag) {
+		t.Fatal("rejected IPv6 write")
+	}
+	for _, change := range [][2]string{
+		{"failed to copy: ", "unauthorized: "}, {"Put ", "Post "}, {"https:", "http:"},
+		{host, "other.example"}, {"demo/", "other/"}, {"blobs/uploads", "manifests"},
+		{"session?", "?"}, {"session?", "a/b?"}, {"session?", "%2e%2e?"},
+		{"digest=", "other="}, {"digest=", "digest=bad&digest="}, {hex, "bad"},
+		{hex, hex + "#fragment"}, {"write tcp", "read tcp"}, {"->", " "},
+		{":443:", ":65536:"}, {"write: broken pipe", "i/o timeout"}, {"broken pipe", "broken pipe: EOF"},
+		{`write tcp [2001:db8::1]:41234->[2001:db8::2]:443: write: broken pipe`, "net/http: timeout awaiting response headers"},
+	} {
+		if registryLayerWriteFailed(strings.Replace(message, change[0], change[1], 1), tag) {
+			t.Errorf("accepted %q instead of %q", change[1], change[0])
+		}
+	}
+	if registryLayerWriteFailed(strings.Replace(message, host, "other.example", 1), "other.example/demo:custom") {
+		t.Fatal("matched a non-Fly registry")
 	}
 }

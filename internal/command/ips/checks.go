@@ -9,6 +9,7 @@ import (
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -76,7 +77,7 @@ func SanityCheckAppScopedEgressIps(ctx context.Context, regionFilter map[string]
 	if deploymentStrategy == "" {
 		if cfg := appconfig.ConfigFromContext(ctx); cfg != nil {
 			deploymentStrategy = cfg.DeployStrategy()
-		} else if cfg, err := appconfig.FromRemoteApp(ctx, appName); err == nil && cfg != nil {
+		} else if cfg, err := appconfig.FromRemoteApp(tracing.WithoutMachineFailureSite(ctx), appName); err == nil && cfg != nil {
 			deploymentStrategy = cfg.DeployStrategy()
 		}
 	}

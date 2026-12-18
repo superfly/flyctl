@@ -240,8 +240,6 @@ func testMachineDeploymentForSetMachines(t *testing.T, strategy string, flyLaunc
 // Test any LaunchMachineInput field that must not be set on a machine
 // used to run release command.
 func Test_resolveUpdatedMachineConfig_ReleaseCommand(t *testing.T) {
-	const immutableImage = "super/balloon:latest@sha256:f107dbfaa732063b31ee94aa728c4f5648a672259fd62bfaa245f9b7a53b5479"
-
 	md, err := stabMachineDeployment(&appconfig.Config{
 		AppName: "my-cool-app",
 		Env: map[string]string{
@@ -279,7 +277,6 @@ func Test_resolveUpdatedMachineConfig_ReleaseCommand(t *testing.T) {
 		}},
 	})
 	require.NoError(t, err)
-	md.img = immutableImage
 
 	// New app machine
 	li, err := md.launchInputForLaunch("", nil)
@@ -292,7 +289,7 @@ func Test_resolveUpdatedMachineConfig_ReleaseCommand(t *testing.T) {
 				"OTHER":             "value",
 				"FLY_PROCESS_GROUP": "app",
 			},
-			Image: immutableImage,
+			Image: "super/balloon",
 			Metadata: map[string]string{
 				"fly_platform_version": "v2",
 				"fly_process_group":    "app",
@@ -342,7 +339,7 @@ func Test_resolveUpdatedMachineConfig_ReleaseCommand(t *testing.T) {
 				"RELEASE_COMMAND":   "1",
 				"FLY_PROCESS_GROUP": "fly_app_release_command",
 			},
-			Image: immutableImage,
+			Image: "super/balloon",
 			Metadata: map[string]string{
 				"fly_platform_version": "v2",
 				"fly_process_group":    "fly_app_release_command",
@@ -391,7 +388,7 @@ func Test_resolveUpdatedMachineConfig_ReleaseCommand(t *testing.T) {
 				"RELEASE_COMMAND":   "1",
 				"FLY_PROCESS_GROUP": "fly_app_release_command",
 			},
-			Image: immutableImage,
+			Image: "super/balloon",
 			Metadata: map[string]string{
 				"fly_platform_version": "v2",
 				"fly_process_group":    "fly_app_release_command",
@@ -750,9 +747,10 @@ func TestMachineFilesReleaseRoundTrip(t *testing.T) {
 		},
 	})
 	var stored fly.Definition
+	var latest uiex.Release
 	ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
 		ListReleasesFunc: func(context.Context, string, int) ([]uiex.Release, error) {
-			return []uiex.Release{{ImageRef: "example"}}, nil
+			return []uiex.Release{latest}, nil
 		},
 		CreateReleaseFunc: func(_ context.Context, req uiex.CreateReleaseRequest) (*uiex.Release, error) {
 			body, err := json.Marshal(req.Definition)
@@ -761,8 +759,10 @@ func TestMachineFilesReleaseRoundTrip(t *testing.T) {
 			require.NotContains(t, string(body), "bmV3")
 			stored = nil
 			require.NoError(t, json.Unmarshal(body, &stored))
+			latest = uiex.Release{ID: "r1", Status: "complete", ImageRef: req.Image}
+			require.NoError(t, json.Unmarshal(body, &latest.Config))
 
-			return &uiex.Release{ID: "r1"}, nil
+			return &latest, nil
 		},
 	})
 	t.Run("auto detection requires local config", func(t *testing.T) {

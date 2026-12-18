@@ -101,10 +101,11 @@ func runMachineStart(ctx context.Context) (err error) {
 	if len(args) == 1 {
 		lookup = lookupStartMachine
 	}
-	machines, ctx, err := selectManyMachinesWithLookup(ctx, args, lookup)
+	machines, selectedCtx, err := selectManyMachinesWithLookup(ctx, args, lookup)
 	if err != nil {
-		return err
+		return command.WithLookupTimeout(ctx, "Machine", err)
 	}
+	ctx = selectedCtx
 
 	// appName is added to context by selectManyMachines
 	appName := appconfig.NameFromContext(ctx)
@@ -217,8 +218,6 @@ func startAfterTransition(ctx context.Context, appName string, original *fly.Mac
 			deadline, _ := waitCtx.Deadline()
 			checkCtx, cancel := context.WithDeadline(ctx, deadline)
 			defer cancel()
-			// Extra time to finish the POST must not let the transport replay it.
-			startCtx := fly.WithoutHTTPRetries(ctx)
 			ticker := time.NewTicker(time.Second)
 			defer ticker.Stop()
 			for {
@@ -226,7 +225,7 @@ func startAfterTransition(ctx context.Context, appName string, original *fly.Mac
 					return context.Cause(checkCtx)
 				}
 				var err error
-				confirmed, err = startWithChecks(startCtx, checkCtx, appName, leased, fly.MachineStateStopped)
+				confirmed, err = startWithChecks(ctx, checkCtx, appName, leased, fly.MachineStateStopped)
 				if err == nil || !startRefusedWhileStopping(err) {
 					return err
 				}
@@ -251,11 +250,40 @@ type startRetryError struct{ error }
 
 func (e *startRetryError) Unwrap() error { return e.error }
 
+// Selection can race a guest exit. Send the event we saw only for a
+// running guest or its stopped exit. Builds have a separate handoff.
+func startEventID(machine *fly.Machine) string {
+	if machine.LeaseNonce == "" || machine.Version == "" || machine.HostStatus != fly.HostStatusOk {
+		return ""
+	}
+	for _, event := range machine.Events {
+		if event == nil || event.Status != machine.State {
+			return ""
+		}
+		if machine.State == fly.MachineStateStarted {
+			return event.ID
+		}
+		// Non-status updates inherit the preceding state.
+		switch event.Type {
+		case "metadata_update", "cordon", "uncordon", "promote", "rootfs_usage":
+			continue
+		case "exit", "crash":
+			if machine.State == fly.MachineStateStopped && event.Source == "flyd" {
+				return machine.Events[0].ID
+			}
+		}
+
+		return ""
+	}
+
+	return ""
+}
+
 func startSelected(ctx context.Context, appName string, machine *fly.Machine, confirmedStart bool) error {
 	var err error
 	if !confirmedStart {
 		if err = tracing.WorkflowPhase(ctx, "request_start", func(ctx context.Context) error {
-			err := Start(ctx, appName, machine)
+			err := Start(flapsutil.WithSingleStart(ctx, startEventID(machine)), appName, machine)
 			if machine.Version == "" || err == nil {
 				return err
 			}
@@ -425,7 +453,7 @@ func startWithChecks(ctx, checkCtx context.Context, appName string, machine *fly
 			return false, err
 		}
 
-		return false, Start(startCtx, appName, machine)
+		return false, Start(flapsutil.WithSingleStart(startCtx, ""), appName, machine)
 	default:
 		return false, fmt.Errorf("machine %s is in state %q before retrying start", machine.ID, current.State)
 	}
@@ -474,8 +502,10 @@ func startPreconditionMessage(err error) string {
 func Start(ctx context.Context, appName string, machine *fly.Machine) (err error) {
 	res, err := flapsutil.ClientFromContext(ctx).Start(ctx, appName, machine.ID, machine.LeaseNonce)
 	if err != nil {
-		// TODO(dov): just do the clone
-		if !command.IsLookupNotFound(err) && !startTimedOutWhileStarting(err) && strings.Contains(err.Error(), " for machine") {
+		// A plain clone creates an empty volume. Keep the API's recovery advice for mounted Machines.
+		config := machine.GetConfig()
+		hasVolume := config != nil && len(config.Mounts) > 0
+		if !hasVolume && !command.IsLookupNotFound(err) && !startTimedOutWhileStarting(err) && strings.Contains(err.Error(), " for machine") {
 			return fmt.Errorf("could not start machine due to lack of capacity. Try 'flyctl machine clone %s -a %s'", machine.ID, appconfig.NameFromContext(ctx))
 		}
 

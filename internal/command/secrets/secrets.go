@@ -94,13 +94,13 @@ func DeploySecrets(ctx context.Context, appName string, args DeploymentArgs) err
 	}
 	app, err := flapsClient.GetApp(ctx, appName)
 	if err != nil {
-		return fmt.Errorf("error getting app: %w", err)
+		return tracing.MachineFailureSite(ctx, "secrets.app", fmt.Errorf("error getting app: %w", err))
 	}
 
 	ctx = requestauth.WithOrganizations(ctx, uint64(app.Organization.InternalNumericID))
 	machines, _, err := flapsClient.ListFlyAppsMachines(ctx, app.Name)
 	if err != nil {
-		return err
+		return tracing.MachineFailureSite(ctx, "secrets.machines", err)
 	}
 	if !app.Deployed() && len(machines) == 0 {
 		fmt.Fprintln(out, "Secrets are staged for the first deployment")
@@ -110,9 +110,11 @@ func DeploySecrets(ctx context.Context, appName string, args DeploymentArgs) err
 
 	// It would be confusing for setting secrets to deploy the current fly.toml file.
 	// Instead, we always grab the currently deployed app config
-	cfg, err := appconfig.FromRemoteApp(ctx, app.Name)
+	cfg, err := tracing.WorkflowStep(ctx, "load_configuration", func(ctx context.Context) (*appconfig.Config, error) {
+		return appconfig.FromRemoteApp(ctx, app.Name)
+	})
 	if err != nil {
-		return fmt.Errorf("error loading appv2 config: %w", err)
+		return tracing.MachineFailureSite(ctx, "secrets.config", fmt.Errorf("error loading appv2 config: %w", err))
 	}
 	ctx = appconfig.WithConfig(ctx, cfg)
 
@@ -126,7 +128,7 @@ func DeploySecrets(ctx context.Context, appName string, args DeploymentArgs) err
 	if err != nil {
 		sentry.CaptureExceptionWithFlapsAppInfo(ctx, err, "secrets", app)
 
-		return err
+		return tracing.MachineFailureSite(ctx, "secrets.plan", err)
 	}
 
 	err = tracing.WorkflowPhase(ctx, "rollout_secrets", md.DeployMachinesApp)

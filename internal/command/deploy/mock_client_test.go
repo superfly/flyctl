@@ -23,9 +23,14 @@ type mockFlapsClient struct {
 	breakList          bool
 	omitListedMachines bool
 	breakDestroy       bool
-	destroyFunc        func(string) error
-	breakLease         bool
-	breakGet           bool
+	// cordoned and stopped record the Machine IDs passed to Cordon and Stop.
+	cordoned, stopped []string
+	destroyFunc       func(string) error
+	// enforceLeases makes Destroy refuse a leased Machine unless the call
+	// carries that lease's nonce, as flaps does.
+	enforceLeases bool
+	breakLease    bool
+	breakGet      bool
 	// unhealthyGet, when true, makes Get return a Machine whose health check
 	// status is Critical. Used to simulate an app that starts but whose
 	// checks fail — e.g. because the new config changed the internal_port
@@ -122,6 +127,7 @@ func (m *mockFlapsClient) CheckCertificate(ctx context.Context, appName, hostnam
 func (m *mockFlapsClient) Cordon(ctx context.Context, appName, machineID string, nonce string) (err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.cordoned = append(m.cordoned, machineID)
 
 	if m.cordonTransientFailures > 0 {
 		m.cordonTransientFailures--
@@ -246,8 +252,15 @@ func (m *mockFlapsClient) Destroy(ctx context.Context, appName string, input fly
 			ResponseBody:       []byte("upstream timeout"),
 		}
 	}
+	_, leased := m.leases[input.ID]
 	m.mu.Unlock()
 
+	if m.enforceLeases && leased && nonce != fmt.Sprintf("%x-lease", input.ID) {
+		return &flaps.FlapsError{
+			OriginalError:      fmt.Errorf("aborted: machine ID %s lease currently held", input.ID),
+			ResponseStatusCode: http.StatusConflict,
+		}
+	}
 	if m.destroyFunc != nil {
 		return m.destroyFunc(input.ID)
 	}
@@ -615,6 +628,7 @@ func (m *mockFlapsClient) Start(ctx context.Context, appName, machineID string, 
 func (m *mockFlapsClient) Stop(ctx context.Context, appName string, in fly.StopMachineInput, nonce string) (err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.stopped = append(m.stopped, in.ID)
 
 	if m.stopTransientFailures > 0 {
 		m.stopTransientFailures--
