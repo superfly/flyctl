@@ -8,7 +8,10 @@ import (
 	"time"
 
 	"github.com/moby/buildkit/client"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/internal/uiex"
+	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -26,6 +29,12 @@ func connectDepotSDK(ctx context.Context, getClient func(context.Context) (*clie
 }
 
 func connectDepotSDKWithRetry(ctx context.Context, getClient func(context.Context) (*client.Client, error), meta *uiex.BuilderMeta, retryDelay time.Duration) (c *client.Client, hostname string, err error) {
+	ctx, span := tracing.GetTracer().Start(ctx, "depot.connect_worker")
+	if deadline, ok := ctx.Deadline(); ok {
+		span.SetAttributes(attribute.Int64("depot.connect.budget_ms", max(0, time.Until(deadline).Milliseconds())))
+	}
+	var attempts, probes, dialFailures, tlsFailures, prefaceFailures int
+	var clientTime, probeTime time.Duration
 	var last error
 	var handshakeEOFs int
 	defer func() {
@@ -34,6 +43,21 @@ func connectDepotSDKWithRetry(ctx context.Context, getClient func(context.Contex
 			meta.DepotConnectionStage = "ready"
 		}
 		meta.DepotConnectionOutcome = depotConnectOutcome(ctx, err)
+		span.SetAttributes(
+			attribute.String("depot.connect.stage", meta.DepotConnectionStage),
+			attribute.String("depot.connect.outcome", meta.DepotConnectionOutcome),
+			attribute.Int("depot.connect.attempts", attempts),
+			attribute.Int64("depot.connect.client_duration_ms", clientTime.Milliseconds()),
+			attribute.Int("depot.connect.list_workers_calls", probes),
+			attribute.Int64("depot.connect.list_workers_duration_ms", probeTime.Milliseconds()),
+			attribute.Int("depot.connect.dial_errors", dialFailures),
+			attribute.Int("depot.connect.tls_errors", tlsFailures),
+			attribute.Int("depot.connect.preface_errors", prefaceFailures),
+		)
+		if err != nil {
+			span.SetStatus(otelcodes.Error, "Depot worker connection failed")
+		}
+		span.End()
 	}()
 	for {
 		if ctx.Err() != nil {
@@ -47,12 +71,28 @@ func connectDepotSDKWithRetry(ctx context.Context, getClient func(context.Contex
 			return nil, "", fmt.Errorf("%w: %w", ctx.Err(), last)
 		}
 		// Keep the hostname from the readiness probe to avoid another ListWorkers after Solve.
+		attempts++
+		started := time.Now()
 		c, err = getClient(ctx)
+		clientTime += time.Since(started)
 		if err == nil {
+			probes++
+			started = time.Now()
 			hostname, err = workerHostname(ctx, c)
+			probeTime += time.Since(started)
 		}
 		if err == nil {
 			return c, hostname, nil
+		}
+		// gRPC can reuse a connection error across probes. Count observations,
+		// not physical connections, and leave pending handshakes unattributed.
+		switch depotConnectionStage(err) {
+		case "tcp_connect":
+			dialFailures++
+		case "tls_handshake":
+			tlsFailures++
+		case "post_handshake":
+			prefaceFailures++
 		}
 		// gRPC flattens the dialer's error into Unavailable. Match only
 		// dialDepotProxy's CONNECT refusal, not a 403 from the worker.

@@ -35,6 +35,11 @@ import (
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -292,9 +297,17 @@ func TestDepotFinishLiveParent(t *testing.T) {
 	}
 }
 
-// A retry reuses the SDK client with Release as the sole connection owner, and a
+// Ensure a retry reuses the SDK client with Release as the sole connection owner, and a
 // completed readiness error survives the later deadline.
 func TestDepotSDKReadinessRetry(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	previous := otel.GetTracerProvider()
+	otel.SetTracerProvider(provider)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previous)
+		require.NoError(t, provider.Shutdown(context.Background()))
+	})
 	for _, tc := range []struct {
 		name  string
 		stall bool
@@ -320,7 +333,16 @@ func TestDepotSDKReadinessRetry(t *testing.T) {
 			require.NoError(t, err)
 			defer func() { require.NoError(t, machine.release()) }()
 			meta := &uiex.BuilderMeta{}
+			recorder.Reset()
 			c, _, err := connectDepotSDKWithRetry(ctx, machine.buildkitClient, meta, 10*time.Millisecond)
+			spans := recorder.Ended()
+			require.NotEmpty(t, spans)
+			span := spans[len(spans)-1]
+			require.Equal(t, "depot.connect_worker", span.Name())
+			require.Contains(t, span.Attributes(), attribute.Int("depot.connect.list_workers_calls", 2))
+			require.Contains(t, span.Attributes(), attribute.String("depot.connect.stage", meta.DepotConnectionStage))
+			require.Contains(t, span.Attributes(), attribute.String("depot.connect.outcome", meta.DepotConnectionOutcome))
+			require.Contains(t, span.Attributes(), attribute.Int("depot.connect.tls_errors", 0))
 			require.Equal(t, int32(2), service.calls.Load())
 			if tc.stall {
 				require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -336,6 +358,58 @@ func TestDepotSDKReadinessRetry(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Ensure a final deadline preserves earlier transport observations without exposing the endpoint.
+func TestDepotConnectionTrace(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	previous := otel.GetTracerProvider()
+	otel.SetTracerProvider(provider)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previous)
+		require.NoError(t, provider.Shutdown(context.Background()))
+	})
+	synctest.Test(t, func(t *testing.T) {
+		recorder.Reset()
+		ctx, parent := provider.Tracer("test").Start(t.Context(), "depot_build")
+		defer parent.End()
+		ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		defer cancel()
+		calls := 0
+		_, _, err := connectDepotSDK(ctx, func(ctx context.Context) (*client.Client, error) {
+			calls++
+			switch calls {
+			case 1:
+				return nil, status.Error(codes.Unavailable, "transport: Error while dialing: private-worker")
+			case 2:
+				return nil, status.Error(codes.Unavailable, "transport: authentication handshake failed: private-worker")
+			default:
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+		}, &uiex.BuilderMeta{})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		spans := recorder.Ended()
+		require.Len(t, spans, 1)
+		span := spans[0]
+		require.Equal(t, parent.SpanContext().SpanID(), span.Parent().SpanID())
+		require.Equal(t, otelcodes.Error, span.Status().Code)
+		require.Empty(t, span.Events())
+		require.NotContains(t, fmt.Sprint(span.Attributes(), span.Status()), "private-worker")
+		for _, want := range []attribute.KeyValue{
+			attribute.Int64("depot.connect.budget_ms", 4000),
+			attribute.Int64("depot.connect.client_duration_ms", 2000),
+			attribute.Int("depot.connect.attempts", 3),
+			attribute.Int("depot.connect.list_workers_calls", 0),
+			attribute.Int("depot.connect.dial_errors", 1),
+			attribute.Int("depot.connect.tls_errors", 1),
+			attribute.String("depot.connect.stage", "tls_handshake"),
+			attribute.String("depot.connect.outcome", "deadline_exceeded"),
+		} {
+			require.Contains(t, span.Attributes(), want)
+		}
+	})
 }
 
 func TestDepotProxyRefusalAfterContextEnds(t *testing.T) {
