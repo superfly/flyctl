@@ -724,7 +724,9 @@ func (t *Template) checkConfig(c *checker) {
 }
 
 // checkFiles applies rule 8: the folder holds only what the template needs.
-func (t *Template) checkFiles(c *checker) {
+func (t *Template) checkFiles(parent *checker) {
+	c := &checker{file: "the folder"}
+	defer func() { parent.problems = append(parent.problems, c.problems...) }()
 	allowed := map[string]bool{ConfigFile: true, TemplateFile: true, "README.md": true}
 	if t.Logo != "" {
 		allowed[t.Logo] = true
