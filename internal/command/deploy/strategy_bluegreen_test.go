@@ -485,6 +485,25 @@ func TestDestroyBlueMachinesFallsBackWithoutRejectedLease(t *testing.T) {
 	require.Empty(t, client.destroyCalls[1].nonce)
 }
 
+// A transient error on the leased destroy is retried with the lease, not
+// replaced by an unleased destroy that flaps refuses while the lease is held.
+func TestDestroyBlueMachinesRetriesTransientLeasedFailure(t *testing.T) {
+	client := &mockFlapsClient{enforceLeases: true, destroyTransientFailures: 1}
+	ctx := flapsutil.NewContextWithClient(context.Background(), client)
+	bg := newBlueGreenStrategy(client, 1)
+	m := bg.blueMachines[0].leasableMachine.Machine()
+	m.HostStatus = fly.HostStatusUnreachable
+	bg.blueMachines[0].launchInput.ID = m.ID
+	require.NoError(t, bg.blueMachines[0].leasableMachine.AcquireLease(ctx, time.Minute))
+
+	require.NoError(t, bg.DestroyBlueMachines(ctx))
+	require.Empty(t, bg.hangingBlueMachines)
+	require.Len(t, client.destroyCalls, 2)
+	for _, c := range client.destroyCalls {
+		require.NotEmpty(t, c.nonce, "every attempt must carry the lease")
+	}
+}
+
 // A blue Machine left running must fail the deploy, so the failure shows on
 // the deploy that caused it and not on the next one.
 func TestDeployFailsWhenBlueMachineIsNotDestroyed(t *testing.T) {

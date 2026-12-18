@@ -967,8 +967,11 @@ func (bg *blueGreen) DestroyBlueMachines(ctx context.Context) error {
 					// and flaps then rejects a destroy without its nonce. Use
 					// the lease first, and drop it only if flaps refuses it
 					// (for example a stale nonce on a host that is still down).
+					// A transient error goes back to the retry loop with the
+					// lease: the unleased call would turn it into a 409 while
+					// the lease is held.
 					err = lm.Destroy(ctx, true)
-					if err != nil && !isFlapsNotFound(err) {
+					if err != nil && !isFlapsNotFound(err) && !flapsutil.IsTransientFlapsError(err) {
 						err = forceDestroy()
 					}
 				default:
