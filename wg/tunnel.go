@@ -90,7 +90,7 @@ func doConnect(ctx context.Context, state *WireGuardState, wswg bool) (*Tunnel, 
 	if tr != nil {
 		tr.EndpointLookup.Start = time.Now()
 	}
-	endpointIPs, err := net.LookupIP(endpointHost)
+	endpointIPs, err := net.DefaultResolver.LookupIPAddr(ctx, endpointHost)
 	if tr != nil {
 		tr.EndpointLookup.Finish(err)
 		if err != nil {
@@ -101,7 +101,7 @@ func doConnect(ctx context.Context, state *WireGuardState, wswg bool) (*Tunnel, 
 		return nil, err
 	}
 
-	endpointIP := endpointIPs[rand.Intn(len(endpointIPs))]
+	endpointIP := endpointIPs[rand.Intn(len(endpointIPs))].IP
 	endpointAddr := net.JoinHostPort(endpointIP.String(), endpointPort)
 
 	var wscancel context.CancelFunc
@@ -118,7 +118,7 @@ func doConnect(ctx context.Context, state *WireGuardState, wswg bool) (*Tunnel, 
 		endpointAddr = fmt.Sprintf("127.0.0.1:%d", port)
 	}
 
-	tunnel, err := newTunnel(state, cfg, endpointAddr, wscancel, tr)
+	tunnel, err := newTunnel(ctx, state, cfg, endpointAddr, wscancel)
 	if err != nil {
 		if wscancel != nil {
 			wscancel()
@@ -172,7 +172,7 @@ func ConnectToken(ctx context.Context, state *WireGuardState, endpoint string, a
 	endpointAddr := tokenEndpoint(udp, wsProxyAddr, prov)
 	log.Printf("sending WireGuard for peer %s to %s", prov.PeerIP, endpointAddr)
 
-	tunnel, err := newTunnel(state, tokenTunnelConfig(state, prov), endpointAddr, wscancel, TunnelTraceFromContext(ctx))
+	tunnel, err := newTunnel(ctx, state, tokenTunnelConfig(state, prov), endpointAddr, wscancel)
 	if err != nil {
 		wscancel()
 		wswg.close()
@@ -226,11 +226,16 @@ func tokenTunnelConfig(state *WireGuardState, prov *TokenProvision) *Config {
 	return cfg
 }
 
-func newTunnel(state *WireGuardState, cfg *Config, endpointAddr string, wscancel context.CancelFunc, tr *TunnelTrace) (*Tunnel, error) {
+func newTunnel(ctx context.Context, state *WireGuardState, cfg *Config, endpointAddr string, wscancel context.CancelFunc) (*Tunnel, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	tr := TunnelTraceFromContext(ctx)
 	if tr != nil {
 		tr.DeviceStart.Start = time.Now()
 	}
-	dev, tunDev, gNet, err := startDevice(cfg, endpointAddr, tr)
+	dev, tunDev, gNet, err := startDevice(ctx, cfg, endpointAddr)
 	if tr != nil {
 		tr.DeviceStart.Finish(err)
 	}
@@ -272,7 +277,7 @@ func newTunnel(state *WireGuardState, cfg *Config, endpointAddr string, wscancel
 
 // startDevice builds a userspace WireGuard device (and the netstack behind
 // it) for cfg, pointed at endpointAddr, and brings it up.
-func startDevice(cfg *Config, endpointAddr string, tr *TunnelTrace) (*device.Device, tun.Device, *netstack.Net, error) {
+func startDevice(ctx context.Context, cfg *Config, endpointAddr string) (*device.Device, tun.Device, *netstack.Net, error) {
 	addr, ok := netip.AddrFromSlice(cfg.LocalNetwork.IP)
 	if !ok {
 		return nil, nil, nil, fmt.Errorf("could not generate local network addr from IP %s: ", cfg.LocalNetwork.IP)
@@ -293,8 +298,30 @@ func startDevice(cfg *Config, endpointAddr string, tr *TunnelTrace) (*device.Dev
 		return nil, nil, nil, err
 	}
 
+	// WireGuard startup calls are synchronous. Check between stages and
+	// close the owner of the TUN before returning on cancellation.
+	if err := ctx.Err(); err != nil {
+		_ = tunDev.Close()
+
+		return nil, nil, nil, err
+	}
+
 	// The Linux route listener requires the concrete default bind.
 	wgDev := device.NewDevice(tunDev, conn.NewDefaultBind(), device.NewLogger(cfg.LogLevel, "(fly-ssh) "))
+
+	if err := configureDevice(ctx, wgDev, cfg, endpointAddr); err != nil {
+		wgDev.Close()
+
+		return nil, nil, nil, err
+	}
+
+	return wgDev, tunDev, gNet, nil
+}
+
+func configureDevice(ctx context.Context, wgDev *device.Device, cfg *Config, endpointAddr string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	wgConf := bytes.NewBuffer(nil)
 	fmt.Fprintf(wgConf, "private_key=%s\n", cfg.LocalPrivateKey.ToHex())
@@ -307,12 +334,15 @@ func startDevice(cfg *Config, endpointAddr string, tr *TunnelTrace) (*device.Dev
 	fmt.Fprintf(wgConf, "persistent_keepalive_interval=%d\n", cfg.KeepAlive)
 
 	if err := wgDev.IpcSetOperation(bufio.NewReader(wgConf)); err != nil {
-		wgDev.Close()
-
-		return nil, nil, nil, err
+		return err
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
 	// Netstack may already have triggered Up via EventUp. Time the
 	// explicit call without assuming it performed the socket bind.
+	tr := TunnelTraceFromContext(ctx)
 	if tr != nil {
 		tr.DeviceUp.Start = time.Now()
 	}
@@ -321,7 +351,7 @@ func startDevice(cfg *Config, endpointAddr string, tr *TunnelTrace) (*device.Dev
 		tr.DeviceUp.Finish(upErr)
 	}
 
-	return wgDev, tunDev, gNet, nil
+	return ctx.Err()
 }
 
 var errTunnelClosed = errors.New("tunnel is closed")
@@ -371,7 +401,7 @@ func (t *Tunnel) reprovision(prov *TokenProvision) {
 	// another gateway: over UDP, that's its own direct IP
 	endpointAddr := tokenEndpoint(t.udp, t.wsProxyAddr, prov)
 
-	dev, tunDev, gNet, err := startDevice(cfg, endpointAddr, nil)
+	dev, tunDev, gNet, err := startDevice(context.Background(), cfg, endpointAddr)
 	if err != nil {
 		t.failLocked(&RebuildError{PeerIP: prov.PeerIP, Err: err})
 
