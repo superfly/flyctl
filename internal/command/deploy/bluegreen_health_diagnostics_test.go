@@ -32,7 +32,8 @@ func TestBlueGreenHealthDiagnostics(t *testing.T) {
 		{name: "nonpassing deadline", outcome: "wait_deadline", successes: 1, nonpassing: 1},
 		{name: "grace deadline", outcome: "wait_deadline", unobserved: 1, grace: 1},
 		{name: "inflight deadline", outcome: "wait_deadline", unobserved: 1, inFlight: 1},
-		{name: "parent canceled", outcome: "parent_canceled", failures: 1, unobserved: 1},
+		{name: "parent canceled", outcome: "parent_canceled", inFlight: 1, unobserved: 1},
+		{name: "abort during read", outcome: "aborted", inFlight: 1, unobserved: 1},
 		{name: "skipped", outcome: "passed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -45,6 +46,7 @@ func TestBlueGreenHealthDiagnostics(t *testing.T) {
 			defer cancel()
 			const sensitive = "synthetic-private-check-and-error-body"
 			calls := atomic.Int64{}
+			abort := make(chan struct{})
 			release := make(chan struct{})
 			defer close(release)
 			client := &mockFlapsClient{GetFunc: func(readCtx context.Context, _, _ string) (*fly.Machine, error) {
@@ -68,6 +70,14 @@ func TestBlueGreenHealthDiagnostics(t *testing.T) {
 					return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusNotFound, OriginalError: flaps.ErrFlapsNotFound}
 				case "parent canceled":
 					cancel()
+					// Keep the canceled read in flight until the coordinator returns.
+					<-release
+
+					return nil, readCtx.Err()
+				case "abort during read":
+					close(abort)
+					<-readCtx.Done()
+
 					return nil, readCtx.Err()
 				case "empty deadline":
 					return &fly.Machine{}, nil
@@ -81,6 +91,8 @@ func TestBlueGreenHealthDiagnostics(t *testing.T) {
 				return &fly.Machine{Checks: []*fly.MachineCheckStatus{{Name: sensitive, Status: fly.Passing}}}, nil
 			}}
 			bg := newBlueGreenStrategy(client, 1)
+			defer bg.ctrlcHook.Done()
+			bg.aborted = abort
 			bg.greenMachines = bg.blueMachines
 			interval, grace := time.Millisecond, time.Duration(0)
 			bg.timeout = time.Second
@@ -106,6 +118,8 @@ func TestBlueGreenHealthDiagnostics(t *testing.T) {
 				require.NoError(t, err)
 			case "wait_deadline":
 				require.ErrorIs(t, err, ErrWaitTimeout)
+			case "aborted":
+				require.ErrorIs(t, err, ErrAborted)
 			case "parent_canceled":
 				require.ErrorIs(t, err, context.Canceled)
 			default:

@@ -589,10 +589,11 @@ func (bg *blueGreen) WaitForGreenMachinesToBeHealthy(ctx context.Context) (waitE
 	ctx, span := tracing.GetTracer().Start(ctx, "green_machines_health_wait")
 	defer span.End()
 	diagnostics := &blueGreenHealthDiagnostics{statuses: map[string]*fly.HealthCheckStatus{}}
-	defer func() { diagnostics.record(ctx, span, waitErr) }()
 
 	waitCtx, cancel := context.WithTimeoutCause(ctx, bg.timeout, fmt.Errorf("waiting for green machine health: %w", context.DeadlineExceeded))
 	defer cancel()
+	// Snapshot outstanding reads before cleanup cancels the remaining workers.
+	defer func() { diagnostics.record(ctx, span, waitErr) }()
 	defer func() { tracing.RecordCancellation(waitCtx, span) }()
 
 	// Keep the lookup cause if the health deadline expires before the retry.
