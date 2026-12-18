@@ -30,6 +30,7 @@ func TestRateLimitedStart(t *testing.T) {
 		wantError                   string
 	}{
 		{"retry and wait", 429, 200, startRateLimit, "", true, []string{"start", "start", "wait"}, ""},
+		{"unconfirmed retry", 429, 503, startRateLimit, "unavailable", false, []string{"start", "start"}, "unavailable"},
 		{"still limited", 429, 429, startRateLimit, startRateLimit, false, []string{"start", "start"}, startRateLimit},
 		{"replacement after retry", 429, 412, startRateLimit, "failed_precondition: machine getting replaced, refusing to start", false, []string{"start", "start"}, "machine getting replaced"},
 		{"creation after retry", 429, 412, startRateLimit, "failed_precondition: unable to start machine from current state: 'created'", false, []string{"start", "start"}, "unable to start"},

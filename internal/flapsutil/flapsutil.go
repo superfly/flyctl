@@ -2,6 +2,7 @@ package flapsutil
 
 import (
 	"context"
+	"errors"
 	"net/http"
 
 	fly "github.com/superfly/fly-go"
@@ -37,9 +38,37 @@ func NewClientWithOptions(ctx context.Context, opts flaps.NewClientOpts) (*flaps
 	if opts.Transport == nil {
 		opts.Transport = http.DefaultTransport
 	}
-	opts.Transport = tracing.NewTransport(requestauth.Transport(appLookupTransport{opts.Transport}))
+	opts.Transport = tracing.NewTransport(startTransport{requestauth.Transport(appLookupTransport{opts.Transport})})
 
 	return flaps.NewWithOptions(ctx, opts)
+}
+
+type startEventKey struct{}
+
+// WithSingleStart prevents transport replay, even when the caller has no
+// event to send. A lost response can hide a successful start and quick exit.
+// Only a caller that observed the guest or its exit can opt into cleanup.
+func WithSingleStart(ctx context.Context, event string) context.Context {
+	return context.WithValue(fly.WithoutHTTPRetries(ctx), startEventKey{}, event)
+}
+
+type startTransport struct{ next http.RoundTripper }
+
+func (t startTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if event, ok := req.Context().Value(startEventKey{}).(string); ok {
+		if req.Response != nil {
+			if req.Body != nil {
+				_ = req.Body.Close()
+			}
+			return nil, errors.New("refusing to redirect a Machine start")
+		}
+		if event != "" {
+			req = req.Clone(req.Context())
+			req.Header.Set("Fly-Machine-Start-From-Event", event)
+		}
+	}
+
+	return t.next.RoundTrip(req)
 }
 
 func Launch(ctx context.Context, client FlapsClient, appName string, builder fly.LaunchMachineInput) (out *fly.Machine, err error) {
