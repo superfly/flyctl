@@ -24,14 +24,16 @@ func (s *session) establishOrg(ctx context.Context, slug string) (*fly.Organizat
 	// retries below the GraphQL reset loop so they cannot restart it.
 	ctx = fly.WithoutHTTPRetries(ctx)
 	base := tracing.NewAPITransport(http.DefaultTransport)
+	const maxRetries = 3
 	initial := rehttp.NewTransport(base,
-		rehttp.RetryAll(rehttp.RetryMaxRetries(3), rehttp.RetryTemporaryErr()),
+		rehttp.RetryAll(rehttp.RetryMaxRetries(maxRetries), rehttp.RetryTemporaryErr()),
 		rehttp.ExpJitterDelay(100*time.Millisecond, time.Second))
 	opts := fly.ClientOptions{Tokens: s.getTokens().Copy(), Transport: &fly.Transport{UnderlyingTransport: initial}}
-	var attempts atomic.Int32
+	var attempts, connections atomic.Int32
 	var written, first atomic.Bool
 	hooks := &httptrace.ClientTrace{
 		GetConn:              func(string) { attempts.Add(1) },
+		GotConn:              func(httptrace.GotConnInfo) { connections.Add(1) },
 		WroteRequest:         func(info httptrace.WroteRequestInfo) { written.Store(info.Err == nil) },
 		GotFirstResponseByte: func() { first.Store(true) },
 	}
@@ -43,7 +45,12 @@ func (s *session) establishOrg(ctx context.Context, slug string) (*fly.Organizat
 	// An empty response body also decodes as EOF. Require a transport
 	// EOF after writing the first request and before any response bytes.
 	u, ok := errors.AsType[*url.Error](err)
-	if !ok || u.Err != io.EOF || attempts.Load() != 1 || !written.Load() || first.Load() {
+	if !ok || u.Err != io.EOF || !written.Load() || first.Load() {
+		return org, err
+	}
+	// Failed dials consume the HTTP budget without sending the query.
+	// Don't recover if a previous attempt already got a connection.
+	if attempts.Load() > maxRetries || connections.Load() != 1 {
 		return org, err
 	}
 	if deadline, ok := ctx.Deadline(); ok && !time.Now().Before(deadline) {

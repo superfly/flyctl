@@ -240,18 +240,34 @@ func useOrgTransport(t *testing.T, tr http.RoundTripper) {
 // A temporary dial failure spends the existing HTTP retry budget without
 // sending an organization query.
 func TestOrganizationLookupTemporary(t *testing.T) {
-	for _, failures := range []int32{1, 4} {
-		t.Run(fmt.Sprintf("temporary_dials_%d", failures), func(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		failures int32
+		drop     bool
+		reads    int32
+		wantErr  string
+	}{
+		{"success", 1, false, 1, ""},
+		{"drop after one failure", 1, true, 2, ""},
+		{"last attempt recovers", 2, true, 2, ""},
+		{"drop on last attempt", 3, true, 1, "EOF"},
+		{"all dials fail", 4, false, 0, "temporary failure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			var dials, reads atomic.Int32
 			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				reads.Add(1)
+				io.Copy(io.Discard, r.Body)
+				if reads.Add(1) == 1 && tc.drop {
+					dropOrgResponse(t, w)
+					return
+				}
 				io.WriteString(w, `{"data":{"organization":{"id":"id","slug":"team"}}}`)
 			}))
 			defer api.Close()
 			fly.SetBaseURL(api.URL)
 			defer fly.SetBaseURL("")
 			tr := &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-				if dials.Add(1) <= failures {
+				if dials.Add(1) <= tc.failures {
 					return nil, &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "temporary failure", IsTemporary: true}}
 				}
 				return (&net.Dialer{}).DialContext(ctx, network, addr)
@@ -260,17 +276,14 @@ func TestOrganizationLookupTemporary(t *testing.T) {
 			useOrgTransport(t, tr)
 			s := &session{srv: &server{tokens: tokens.Parse("fo1_agent")}}
 			org, err := s.fetchOrg(t.Context(), "team")
-			if failures == 4 {
-				require.ErrorContains(t, err, "temporary failure")
-				require.Equal(t, int32(4), dials.Load())
-				require.Zero(t, reads.Load())
-
+			require.Equal(t, tc.failures+tc.reads, dials.Load())
+			require.Equal(t, tc.reads, reads.Load())
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
 				return
 			}
 			require.NoError(t, err)
 			require.Equal(t, "team", org.Slug)
-			require.Equal(t, int32(2), dials.Load())
-			require.Equal(t, int32(1), reads.Load())
 		})
 	}
 }
