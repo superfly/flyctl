@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -26,6 +27,35 @@ import (
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/iostreams"
 )
+
+// blueGreenOutputBuffer accepts the real deployment's concurrent output while
+// preserving the fixture's captured text for assertions.
+type blueGreenOutputBuffer struct {
+	mu     sync.Mutex
+	buffer bytes.Buffer
+}
+
+func (b *blueGreenOutputBuffer) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.buffer.Write(p)
+}
+
+func (b *blueGreenOutputBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.buffer.String()
+}
+
+func blueGreenTestStreams() *iostreams.IOStreams {
+	streams, _, _, _ := iostreams.Test()
+	streams.Out = &blueGreenOutputBuffer{}
+	streams.ErrOut = &blueGreenOutputBuffer{}
+
+	return streams
+}
 
 func TestDeployLaunchDoesNotReplayServiceUnavailable(t *testing.T) {
 	for _, strategy := range []string{"planned", "blue-green"} {
@@ -840,7 +870,7 @@ func TestDeployDoesNotResumeCleanupFromStaleMetadata(t *testing.T) {
 }
 
 func TestMarkGreenMachinesAsReadyForTrafficRetries(t *testing.T) {
-	ios, _, _, _ := iostreams.Test()
+	ios := blueGreenTestStreams()
 
 	// makeStrategyWithGreenMachines builds a blueGreen with pre-populated green
 	// machines, letting us test MarkGreenMachinesAsReadyForTraffic in isolation
@@ -954,7 +984,7 @@ func TestMachineHasConfiguredChecks(t *testing.T) {
 // caller specify the state of each blue machine and its SkipLaunch value.
 // This is used to simulate machines that have been auto-stopped.
 func newBlueGreenStrategyWithState(client flapsutil.FlapsClient, machineState string, skipLaunch bool) *blueGreen {
-	ios, _, _, _ := iostreams.Test()
+	ios := blueGreenTestStreams()
 
 	testImageRef := fly.MachineImageRef{Repository: "test-app", Tag: "test"}
 	machines := []*machineUpdateEntry{
@@ -1129,7 +1159,7 @@ func TestCreateGreenMachinesMirrorsBlueSkipLaunchForNonRepresentatives(t *testin
 	ctx := context.Background()
 	ctx = flapsutil.NewContextWithClient(ctx, client)
 
-	ios, _, _, _ := iostreams.Test()
+	ios := blueGreenTestStreams()
 	blues := []*machineUpdateEntry{
 		{
 			leasableMachine: machine.NewLeasableMachine(client, ios, "", &fly.Machine{}, false),
@@ -1264,7 +1294,7 @@ func TestBlueGreenAbortsWhenGreenChecksFailAfterConfigChange(t *testing.T) {
 // specific ImageRef so DetectMultipleImageVersions can be exercised without
 // reaching the rest of the deploy pipeline.
 func newStrategyWithImages(client flapsutil.FlapsClient, images ...fly.MachineImageRef) *blueGreen {
-	ios, _, _, _ := iostreams.Test()
+	ios := blueGreenTestStreams()
 	var machines []*machineUpdateEntry
 	for _, img := range images {
 		machines = append(machines, &machineUpdateEntry{
@@ -1891,7 +1921,7 @@ func TestBlueGreenRollbackAfterPlacementFailure(t *testing.T) {
 	}
 	fixture := newBlueGreenStrategy(client, 5)
 	defer fixture.ctrlcHook.Done()
-	var stderr bytes.Buffer
+	var stderr blueGreenOutputBuffer
 	fixture.io.ErrOut = &stderr
 	md := &machineDeployment{
 		app: fixture.app, io: fixture.io, colorize: fixture.colorize,
