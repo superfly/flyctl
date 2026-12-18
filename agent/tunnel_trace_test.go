@@ -180,3 +180,55 @@ func TestTracedOrganizationFailure(t *testing.T) {
 		require.NotContains(t, exported, "secret.invalid")
 	}
 }
+
+// Ensure a failed lookup reports the requested transport before upgrade, without guessing for older agents.
+func TestTracedEndpointLookupFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		failure   *wg.EndpointLookupFailure
+		transport string
+	}{
+		{"legacy agent", nil, ""},
+		{"websocket", &wg.EndpointLookupFailure{WebSocket: true, DNS: true, NotFound: true}, "websocket"},
+		{"udp", &wg.EndpointLookupFailure{}, "udp"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := tracetest.NewSpanRecorder()
+			provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+			ctx, root := provider.Tracer("test").Start(t.Context(), "command")
+			defer root.End()
+			phase := wg.TracePhase{Start: time.Now(), Duration: time.Millisecond, Failed: true}
+			data, err := json.Marshal(ErrorDiagnosticsResponse{
+				Message: "private lookup error", Operation: "tunnel_establish", Reason: "dial",
+				Trace: &wg.TunnelTrace{Setup: phase, EndpointLookup: phase, EndpointFailure: tc.failure},
+			})
+			require.NoError(t, err)
+			client, _ := traceClient(t, "err "+string(data))
+			client.errorDiagnostics.Store(true)
+			client.tunnelTracing.Store(true)
+			_, err = client.Establish(ctx, "private-org", "")
+			require.Error(t, err)
+			spans := recorder.Ended()
+			require.Len(t, spans, 3)
+			lookup := spans[1]
+			require.Equal(t, "wireguard.endpoint.lookup", lookup.Name())
+			require.Equal(t, codes.Error, lookup.Status().Code)
+			require.Equal(t, spans[2].SpanContext().SpanID(), lookup.Parent().SpanID())
+			attrs := map[string]string{}
+			for _, a := range lookup.Attributes() {
+				attrs[string(a.Key)] = a.Value.Emit()
+			}
+			require.NotContains(t, fmt.Sprint(attrs, lookup.Status(), lookup.Events()), "private")
+			require.Equal(t, tc.transport, attrs["wireguard.endpoint.requested_transport"])
+			if tc.failure == nil {
+				require.Empty(t, attrs)
+			} else if tc.failure.DNS {
+				require.Equal(t, "true", attrs["wireguard.endpoint.dns_not_found"])
+				require.Equal(t, "false", attrs["wireguard.endpoint.dns_timeout"])
+			} else {
+				require.Equal(t, "false", attrs["wireguard.endpoint.dns_error"])
+				require.NotContains(t, attrs, "wireguard.endpoint.dns_not_found")
+			}
+		})
+	}
+}
