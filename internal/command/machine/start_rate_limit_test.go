@@ -16,6 +16,9 @@ import (
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/iostreams"
+	"go.opentelemetry.io/otel/attribute"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 const startRateLimit = "resource_exhausted: rate limit exceeded"
@@ -164,6 +167,11 @@ func runRateLimitFixture(t *testing.T, ctx context.Context, wait bool, initialSt
 			}
 			state := initialState
 			if len(*calls) > 0 {
+				if currentState == "rate-limited" {
+					*calls = append(*calls, "get")
+					status, body = 429, fmt.Sprintf(`{"error":%q}`, startRateLimit)
+					break
+				}
 				state = currentState
 			}
 			body = fmt.Sprintf(`{"id":"test-machine","instance_id":"v1","version":"v1","host_status":"ok","state":%q}`, state)
@@ -289,6 +297,45 @@ func TestStartLookupRateLimit(t *testing.T) {
 				if tc.name == "cancelled" {
 					require.ErrorIs(t, err, context.Canceled)
 				}
+			})
+		})
+	}
+}
+
+// Ensure a throttled safety read after a refused start is distinct from a second start refusal.
+func TestStartRecheckThrottled(t *testing.T) {
+
+	for _, tc := range []struct {
+		state, step string
+		calls       []string
+	}{
+		{"rate-limited", "read_machine", []string{"start", "get"}},
+		{"stopped", "retry_start", []string{"start", "start"}},
+	} {
+		t.Run(tc.step, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				rec := tracetest.NewSpanRecorder()
+				provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
+				defer provider.Shutdown(context.Background())
+				ctx, span := provider.Tracer("test").Start(t.Context(), "start")
+				var calls []string
+				err := runRateLimitFixture(t, ctx, false, "stopped", tc.state, &calls, func(int) (int, string) { return 429, startRateLimit })
+				span.End()
+				require.ErrorContains(t, err, "rate limit exceeded")
+				require.Equal(t, tc.calls, calls)
+				var steps []string
+				for _, event := range rec.Ended()[0].Events() {
+					if event.Name == "machine.start.recheck" {
+						require.Contains(t, event.Attributes, attribute.Bool("machine.start.failed", true))
+						require.Contains(t, event.Attributes, attribute.Bool("machine.start.rate_limited", true))
+						for _, a := range event.Attributes {
+							if a.Key == "machine.start.step" {
+								steps = append(steps, a.Value.AsString())
+							}
+						}
+					}
+				}
+				require.Equal(t, []string{tc.step}, steps)
 			})
 		})
 	}
