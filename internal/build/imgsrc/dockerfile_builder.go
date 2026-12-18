@@ -567,9 +567,11 @@ func runBuildKitBuild(ctx context.Context, docker *dockerclient.Client, opts Ima
 func pushToFlyWithDigest(ctx context.Context, docker *dockerclient.Client, streams *iostreams.IOStreams, tag string) (pushed digest.Digest, err error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "push_image_to_registry", trace.WithAttributes(attribute.String("tag", tag)))
 	defer span.End()
+	phase := "daemon_request"
 
 	defer func() {
 		if err != nil {
+			span.SetAttributes(attribute.String("registry.push.failure_phase", phase))
 			tracing.RecordError(ctx, span, err, "failed to push to fly registry")
 		}
 	}()
@@ -592,6 +594,7 @@ func pushToFlyWithDigest(ctx context.Context, docker *dockerclient.Client, strea
 	defer pushResp.Close() // skipcq: GO-S2307
 	sendImgPushMetrics()
 
+	phase = "status_stream"
 	err = jsonmessage.DisplayJSONMessagesStream(pushResp, streams.ErrOut, streams.StderrFd(), streams.IsStderrTTY(), func(m jsonmessage.JSONMessage) {
 		var result types.PushResult
 		if json.Unmarshal(*m.Aux, &result) == nil && result.Tag != "" && strings.HasSuffix(tag, ":"+result.Tag) {
@@ -604,11 +607,20 @@ func pushToFlyWithDigest(ctx context.Context, docker *dockerclient.Client, strea
 		var msgerr *jsonmessage.JSONError
 
 		if errors.As(err, &msgerr) {
+			phase = "daemon_report"
+			if registryPushResponseClosed(err) {
+				phase = "response_closed"
+			}
 			if registryBlobHeaderTimeout(msgerr.Message, tag) {
 				// Don't forward the upload URL (including its state) to logs or traces.
+				phase = "blob_lookup_headers"
+				if strings.HasPrefix(msgerr.Message, "failed commit on ref ") {
+					phase = "layer_commit_headers"
+				}
 				return "", ErrRegistryBlobTimeout
 			}
 			if registryLayerWriteFailed(msgerr.Message, tag) {
+				phase = "layer_write"
 				return "", ErrRegistryLayerWrite
 			}
 			if registryBlobRequest(err, tag) {
@@ -627,36 +639,62 @@ func pushToFlyWithDigest(ctx context.Context, docker *dockerclient.Client, strea
 	return pushed, nil
 }
 
-func pushDeploymentImage(ctx context.Context, docker *dockerclient.Client, streams *iostreams.IOStreams, opts ImageOptions, imageID string) (DeploymentImage, digest.Digest, error) {
+func pushDeploymentImage(ctx context.Context, docker *dockerclient.Client, streams *iostreams.IOStreams, opts ImageOptions, imageID string) (result DeploymentImage, resultDigest digest.Digest, retErr error) {
 	image := DeploymentImage{Tag: opts.Tag}
 	pushed, err := pushToFlyWithDigest(ctx, docker, streams, opts.Tag)
-	if err == nil || ctx.Err() != nil {
+	if err == nil {
+		return image, pushed, nil
+	}
+	// The digest-pinned path can perform several operations. Summarize the
+	// recovery on the caller once, without retaining the original error text.
+	operation, recovery := "other", "ineligible"
+	defer func() {
+		trace.SpanFromContext(ctx).AddEvent("registry.push.recovery", trace.WithAttributes(
+			attribute.String("registry.push.failure", operation),
+			attribute.String("registry.push.recovery", recovery),
+			attribute.Bool("registry.push.recovered", retErr == nil),
+		))
+	}()
+	if ctx.Err() != nil {
+		recovery = "context_done"
 		return image, pushed, err
 	}
 	var reason string
 	switch {
 	case errors.Is(err, ErrRegistryBlobTimeout):
+		operation = "blob_headers"
 		reason = "Registry blob request timed out."
 	case errors.Is(err, errRegistryBlobBadGateway):
+		operation = "blob_gateway"
 		reason = "Registry returned 502 for a blob."
 	case registryCredentialExpired(err):
+		operation = "credential_expired"
 		reason = "Registry credential expired during the image push."
 	case registryPushResponseClosed(err), errors.Is(err, ErrRegistryLayerWrite):
+		operation = "response_closed"
+		if errors.Is(err, ErrRegistryLayerWrite) {
+			operation = "layer_write"
+		}
 		reason = "Registry connection closed during the image push."
 	default:
 		return image, pushed, err
 	}
 
+	recovery = "tag_ineligible"
 	switch {
 	case opts.ImageLabel == "" && deploymentLabel(opts.Tag):
 		fmt.Fprintln(streams.ErrOut, reason, "Retrying image push once.")
+		recovery = "retry_tag"
 		firstErr := err
 		pushed, err = pushToFlyWithDigest(ctx, docker, streams, opts.Tag)
 		if err != nil && IsRegistryBlobTransportError(firstErr) {
 			return image, "", fmt.Errorf("%w (retry failed: %w)", firstErr, err)
 		}
-	case opts.ImageLabel != "" && imageID != "":
+	case opts.ImageLabel != "" && imageID == "":
+		recovery = "no_image_identity"
+	case opts.ImageLabel != "":
 		fmt.Fprintln(streams.ErrOut, reason, "Retrying the image built by digest.")
+		recovery = "digest_pinned"
 		verified, recoveryErr := pushBuiltManifest(ctx, docker, streams, opts.Tag, imageID)
 		if recoveryErr != nil {
 			return image, "", fmt.Errorf("%w (digest-pinned recovery failed: %w)", err, recoveryErr)

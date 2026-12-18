@@ -205,25 +205,13 @@ func TestSprites(t *testing.T) {
 		var destroyed struct {
 			Destroyed bool `json:"destroyed"`
 		}
-		f.Fly("sprites destroy %s -o %s --yes --json", name, org).StdOutJSON(&destroyed)
+		// Sprites 2 deletes in the background, so wait for it to finish.
+		f.Fly("sprites destroy %s -o %s --yes --wait --json", name, org).StdOutJSON(&destroyed)
 		assert.True(t, destroyed.Destroyed)
 
-		// Sprites 2 cleans up in the background once it has accepted the
-		// destroy, and reports the sprite as deleting until it is gone.
-		res := f.FlyAllowExitFailure("sprites info %s -o %s --json", name, org)
-		if res.ExitCode() == 0 {
-			var info struct {
-				Status string `json:"status"`
-			}
-			res.StdOutJSON(&info)
-			require.Equal(t, "deleting", info.Status, "the sprite is still there after destroy")
-		}
-
-		require.EventuallyWithT(t, func(c *assert.CollectT) {
-			res := f.Collect(c).FlyAllowExitFailure("sprites info %s -o %s", name, org)
-			assert.NotEqual(c, 0, res.ExitCode(), "the sprite is still there after destroy")
-			assert.Contains(c, res.StdErrString(), "sprite not found")
-		}, 2*time.Minute, 2*time.Second)
+		res := f.FlyAllowExitFailure("sprites info %s -o %s", name, org)
+		assert.NotEqual(t, 0, res.ExitCode(), "the sprite is still there after destroy")
+		assert.Contains(t, res.StdErrString(), "sprite not found")
 	})
 }
 
