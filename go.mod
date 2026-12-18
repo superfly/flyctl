@@ -38,7 +38,7 @@ require (
 	github.com/dustin/go-humanize v1.1.0
 	github.com/ejcx/sshcert v1.1.0
 	github.com/fsnotify/fsnotify v1.10.1
-	github.com/getsentry/sentry-go v0.50.0
+	github.com/getsentry/sentry-go v0.50.1
 	github.com/go-logr/logr v1.4.4
 	github.com/gofrs/flock v0.13.2
 	github.com/google/go-cmp v0.7.0
