@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -21,6 +22,8 @@ import (
 	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/agent"
 	"github.com/superfly/flyctl/agent/internal/proto"
+
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/internal/wireguard"
 	"github.com/superfly/flyctl/wg"
 )
@@ -128,6 +131,7 @@ func TestOrganizationLookupStops(t *testing.T) {
 		{"refused", false, 403, "", "403"},
 		{"gateway", false, 502, "", "502"},
 		{"gateway after drop", true, 503, "", "503"},
+		{"redirect after drop", true, 307, "", "retry limit"},
 		{"refused after drop", true, 200, `{"errors":[{"message":"denied"}]}`, "denied"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -138,6 +142,9 @@ func TestOrganizationLookupStops(t *testing.T) {
 					dropOrgResponse(t, w)
 					return
 				}
+				if tc.status == http.StatusTemporaryRedirect && reads.Load() == 2 {
+					w.Header().Set("Location", "/other")
+				}
 				w.WriteHeader(tc.status)
 				io.WriteString(w, tc.body)
 			}))
@@ -146,12 +153,12 @@ func TestOrganizationLookupStops(t *testing.T) {
 			defer fly.SetBaseURL("")
 			s := &session{srv: &server{tokens: tokens.Parse("fo1_agent")}}
 			_, err := s.fetchOrg(t.Context(), "team")
-			require.ErrorContains(t, err, tc.want)
 			want := 1
 			if tc.dropFirst {
 				want++
 			}
 			require.Equal(t, want, int(reads.Load()))
+			require.ErrorContains(t, err, tc.want)
 		})
 	}
 }
@@ -217,13 +224,111 @@ func TestEstablishClientDisconnect(t *testing.T) {
 	require.Empty(t, srv.tunnels)
 }
 
-// fly-go retries resets even when the response body failed after headers.
+// Install the same fixture for the default fly-go client and the
+// lookup-specific transport, so the test also counts unintended retries.
+func useOrgTransport(t *testing.T, tr http.RoundTripper) {
+	t.Helper()
+	base := http.DefaultTransport
+	http.DefaultTransport = tr
+	fly.SetTransport(tracing.NewAPITransport(tr))
+	t.Cleanup(func() {
+		http.DefaultTransport = base
+		fly.SetTransport(base)
+	})
+}
+
+// A temporary dial failure spends the existing HTTP retry budget without
+// sending an organization query.
+func TestOrganizationLookupTemporary(t *testing.T) {
+	for _, failures := range []int32{1, 4} {
+		t.Run(fmt.Sprintf("temporary_dials_%d", failures), func(t *testing.T) {
+			var dials, reads atomic.Int32
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				reads.Add(1)
+				io.WriteString(w, `{"data":{"organization":{"id":"id","slug":"team"}}}`)
+			}))
+			defer api.Close()
+			fly.SetBaseURL(api.URL)
+			defer fly.SetBaseURL("")
+			tr := &http.Transport{DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if dials.Add(1) <= failures {
+					return nil, &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Err: "temporary failure", IsTemporary: true}}
+				}
+				return (&net.Dialer{}).DialContext(ctx, network, addr)
+			}}
+			defer tr.CloseIdleConnections()
+			useOrgTransport(t, tr)
+			s := &session{srv: &server{tokens: tokens.Parse("fo1_agent")}}
+			org, err := s.fetchOrg(t.Context(), "team")
+			if failures == 4 {
+				require.ErrorContains(t, err, "temporary failure")
+				require.Equal(t, int32(4), dials.Load())
+				require.Zero(t, reads.Load())
+
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "team", org.Slug)
+			require.Equal(t, int32(2), dials.Load())
+			require.Equal(t, int32(1), reads.Load())
+		})
+	}
+}
+
+type orgTestTransport func(*http.Request) (*http.Response, error)
+
+func (f orgTestTransport) RoundTrip(req *http.Request) (*http.Response, error) { return f(req) }
+
+// Exercise fly-go's independent query retries through the real lookup.
+// Inject the reset at a precise boundary instead of racing a TCP close.
 func TestOrganizationRecoveryReset(t *testing.T) {
-	reset := &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}
-	body := orgRecoveryBody{io.NopCloser(iotest.ErrReader(reset))}
-	_, err := io.ReadAll(body)
-	require.EqualError(t, err, reset.Error())
-	require.NotErrorIs(t, err, syscall.ECONNRESET)
-	reason, _ := diagnosticFailureReason(err)
-	require.Equal(t, "dial", reason)
+	code := syscall.ECONNRESET
+	if runtime.GOOS == "windows" {
+		code = 10054 // WSAECONNRESET
+	}
+	reset := &net.OpError{Op: "read", Net: "tcp", Err: code}
+	for _, phase := range []string{"headers", "body", "temporary between resets"} {
+		t.Run(phase, func(t *testing.T) {
+			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				io.Copy(io.Discard, r.Body)
+				dropOrgResponse(t, w)
+			}))
+			defer api.Close()
+			fly.SetBaseURL(api.URL)
+			defer fly.SetBaseURL("")
+			var attempts atomic.Int32
+			base := http.DefaultTransport
+			useOrgTransport(t, orgTestTransport(func(req *http.Request) (*http.Response, error) {
+				n := attempts.Add(1)
+				if phase == "temporary between resets" {
+					req.Body.Close()
+					if n == 3 {
+						return nil, &net.DNSError{Err: "temporary failure", IsTemporary: true}
+					}
+
+					return nil, reset
+				}
+				if n == 1 {
+					return base.RoundTrip(req)
+				}
+				req.Body.Close()
+				if phase == "headers" {
+					return nil, reset
+				}
+
+				return &http.Response{StatusCode: 200, Header: make(http.Header), Request: req, Body: io.NopCloser(iotest.ErrReader(reset))}, nil
+			}))
+
+			s := &session{srv: &server{tokens: tokens.Parse("fo1_agent")}}
+			_, err := s.fetchOrg(t.Context(), "team")
+			want := int32(2)
+			if phase == "temporary between resets" {
+				want = 4
+			}
+			require.Equal(t, want, attempts.Load())
+			require.ErrorContains(t, err, reset.Error())
+			reason, _ := diagnosticFailureReason(err)
+			require.Equal(t, "dial", reason)
+		})
+	}
 }
