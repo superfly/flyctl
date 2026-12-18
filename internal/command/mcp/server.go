@@ -32,6 +32,7 @@ var COMMANDS = slices.Concat(
 	mcpServer.LogCommands,
 	mcpServer.MachineCommands,
 	mcpServer.OrgCommands,
+	mcpServer.PagesCommands,
 	mcpServer.PlatformCommands,
 	mcpServer.SecretsCommands,
 	mcpServer.StatusCommands,

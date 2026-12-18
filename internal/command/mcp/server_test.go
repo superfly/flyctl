@@ -214,7 +214,7 @@ func TestProxyHTTPFlagsRemainSupported(t *testing.T) {
 func TestCommandRegistryAccessPolicy(t *testing.T) {
 	full, err := commandsForPolicy(serverPolicyLegacy)
 	require.NoError(t, err)
-	require.Len(t, full, 60)
+	require.Len(t, full, 65)
 
 	explicitWrite, err := commandsForPolicy(serverPolicyAllowWrite)
 	require.NoError(t, err)
@@ -222,7 +222,7 @@ func TestCommandRegistryAccessPolicy(t *testing.T) {
 
 	readOnly, err := commandsForPolicy(serverPolicyReadOnly)
 	require.NoError(t, err)
-	require.Len(t, readOnly, 20)
+	require.Len(t, readOnly, 24)
 	assert.ElementsMatch(t, []string{
 		"fly-apps-list",
 		"fly-apps-releases",
@@ -236,6 +236,10 @@ func TestCommandRegistryAccessPolicy(t *testing.T) {
 		"fly-machine-status",
 		"fly-orgs-list",
 		"fly-orgs-show",
+		"fly-pages-analytics",
+		"fly-pages-sites-list",
+		"fly-pages-sites-show",
+		"fly-pages-usage",
 		"fly-platform-regions",
 		"fly-platform-status",
 		"fly-platform-vm-sizes",
