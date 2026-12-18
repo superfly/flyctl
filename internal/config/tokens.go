@@ -915,3 +915,30 @@ func onlyID(ids map[uint64]struct{}) uint64 {
 
 	return 0
 }
+
+// DockerCredentialExpiration returns the earliest expiration encoded in the
+// credential given to Docker. OAuth tokens and macaroons without validity
+// windows do not expose an expiration locally.
+func DockerCredentialExpiration(credential string) (time.Time, bool) {
+	rawTokens, err := macaroon.Parse(credential)
+	if err != nil {
+		return time.Time{}, false
+	}
+
+	var earliest time.Time
+	for _, rawToken := range rawTokens {
+		token, err := macaroon.Decode(rawToken)
+		if err != nil {
+			return time.Time{}, false
+		}
+
+		for _, validity := range macaroon.GetCaveats[*macaroon.ValidityWindow](&token.UnsafeCaveats) {
+			expiration := time.Unix(validity.NotAfter, 0)
+			if earliest.IsZero() || expiration.Before(earliest) {
+				earliest = expiration
+			}
+		}
+	}
+
+	return earliest, !earliest.IsZero()
+}

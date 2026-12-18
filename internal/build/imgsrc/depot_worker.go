@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -128,6 +129,8 @@ func acquireDepotWorker(ctx context.Context, buildID, token string) (*depotWorke
 	return worker, nil
 }
 
+var errDepotWorkerDeadline = errors.New("timed out acquiring Depot worker")
+
 func waitForDepotWorker(ctx context.Context, rpc cliv1connect.BuildServiceClient, buildID, token string) (_ *cliv1.GetBuildKitConnectionResponse_ActiveConnection, retErr error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "depot.acquire_worker", trace.WithSpanKind(trace.SpanKindClient),
 		trace.WithAttributes(attribute.String("depot.build.id", buildID)))
@@ -138,6 +141,11 @@ func waitForDepotWorker(ctx context.Context, rpc cliv1connect.BuildServiceClient
 	var calls, pendingResponses, lastWaitMs int64
 	var rpcDuration, pendingDuration time.Duration
 	defer func() {
+		if (contextEnded(ctx) && (errors.Is(retErr, context.DeadlineExceeded) || connect.CodeOf(retErr) == connect.CodeDeadlineExceeded)) ||
+			(connect.CodeOf(retErr) == connect.CodeDeadlineExceeded &&
+				(errors.Is(retErr, context.DeadlineExceeded) || errors.Is(retErr, os.ErrDeadlineExceeded))) {
+			retErr = fmt.Errorf("%w: %w", errDepotWorkerDeadline, retErr)
+		}
 		span.SetAttributes(
 			attribute.String("depot.acquire.phase", phase),
 			attribute.String("depot.acquire.outcome", depotConnectOutcome(ctx, retErr)),

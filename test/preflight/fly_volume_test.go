@@ -4,6 +4,7 @@
 package preflight
 
 import (
+	"slices"
 	"testing"
 	"time"
 
@@ -57,13 +58,27 @@ primary_region = "%s"
 	f.Fly("deploy --buildkit --remote-only --ha=false")
 	ml := f.WaitForMachineCount(appName, 1)
 
-	f.Fly("volume extend %s --size 4 --app %s", ml[0].Config.Mounts[0].Volume, appName)
+	f.Fly("volume extend %s --size 2 --app %s", ml[0].Config.Mounts[0].Volume, appName)
 	require.EventuallyWithT(f, func(c *assert.CollectT) {
 		vl := f.Collect(c).VolumeList(appName)
 		if assert.NotEmpty(c, vl) {
-			assert.Equal(c, 4, vl[0].SizeGb)
+			assert.Equal(c, 2, vl[0].SizeGb)
 		}
 	}, time.Minute, 2*time.Second)
+}
+
+// Leave room for app deletion when several polls run in sequence.
+func volumePollTimeout(t *testing.T) time.Duration {
+	t.Helper()
+	const limit = 5 * time.Minute
+	if deadline, ok := t.Deadline(); ok {
+		remaining := time.Until(deadline) - 3*time.Minute
+		require.Positive(t, remaining, "no time left for volume polling before cleanup")
+
+		return min(limit, remaining)
+	}
+
+	return limit
 }
 
 func testVolumeLs(t *testing.T) {
@@ -92,7 +107,7 @@ func testVolumeLs(t *testing.T) {
 		if assert.Lenf(t, ls, 1, "volume %s is still visible", destroyed.ID) {
 			assert.Equal(t, kept.ID, ls[0].ID)
 		}
-	}, 5*time.Minute, 10*time.Second)
+	}, volumePollTimeout(t), 10*time.Second)
 
 	// Deleted volumes should be shown with --all.
 	assert.EventuallyWithT(f, func(t *assert.CollectT) {
@@ -109,7 +124,7 @@ func testVolumeLs(t *testing.T) {
 		}
 		assert.Contains(t, lsAllIds, kept.ID)
 		assert.Contains(t, lsAllIds, destroyed.ID)
-	}, 5*time.Minute, 10*time.Second)
+	}, volumePollTimeout(t), 10*time.Second)
 }
 
 func testVolumeFork(t *testing.T) {
@@ -133,7 +148,8 @@ func testVolumeFork(t *testing.T) {
 func testVolumeCreateFromDestroyedVolSnapshot(tt *testing.T) {
 	t := testLogger{tt}
 
-	f := testlib.NewTestEnvFromEnv(t)
+	// Keep the real test deadline visible to the harness during app cleanup.
+	f := testlib.NewTestEnvFromEnv(tt)
 	appName := f.CreateRandomAppMachines()
 	createRes := f.Fly("volume create test_destroy --size 1 --app %s --region %s --yes --json", appName, f.PrimaryRegion())
 	var vol *fly.Volume
@@ -151,12 +167,9 @@ func testVolumeCreateFromDestroyedVolSnapshot(tt *testing.T) {
 		}
 	}, 1*time.Minute, 1*time.Second, "machine %s never started", machine.ID)
 
-	f.Fly("m destroy --force %s", machine.ID)
-	require.EventuallyWithT(f, func(c *assert.CollectT) {
-		assert.Empty(c, f.Collect(c).MachinesList(appName))
-	}, 5*time.Minute, 10*time.Second, "machine %s never destroyed", machine.ID)
-
-	t.Logf("machine %s is destroyed; Snapshot volume %s", machine.ID, vol.ID)
+	// Keep the source Machine and its mount stable until the asynchronous
+	// snapshot completes. Only the restore needs a deleted source volume.
+	t.Logf("Snapshot volume %s on Machine %s", vol.ID, machine.ID)
 	f.Fly("volume snapshot create %s --app %s --json", vol.ID, appName)
 	var snapshot *fly.VolumeSnapshot
 	lastSnapshotStatus := ""
@@ -172,7 +185,7 @@ func testVolumeCreateFromDestroyedVolSnapshot(tt *testing.T) {
 			}
 
 			currentSnapshotStatus = s.ID + ": " + s.Status
-			if s.Status == "created" {
+			if s.Status == "created" && s.ID != "" {
 				snapshot = s
 				break
 			}
@@ -182,8 +195,21 @@ func testVolumeCreateFromDestroyedVolSnapshot(tt *testing.T) {
 			lastSnapshotStatus = currentSnapshotStatus
 		}
 
-		assert.NotNil(c, snapshot)
-	}, 5*time.Minute, 5*time.Second, "snapshot never made it to created state")
+		assert.NotNil(c, snapshot, "volume %s snapshot status: %s", vol.ID, currentSnapshotStatus)
+	}, volumePollTimeout(tt), 5*time.Second, "snapshot never made it to created state")
+
+	f.Fly("m destroy --force %s", machine.ID)
+	require.EventuallyWithT(f, func(c *assert.CollectT) {
+		fc := f.Collect(c)
+		if !assert.Empty(c, fc.MachinesList(appName)) {
+			return
+		}
+		// The volume can still be detaching after the Machine disappears.
+		var current fly.Volume
+		fc.Fly("volume show %s --app %s --json", vol.ID, appName).StdOutJSON(&current)
+		assert.Equal(c, vol.ID, current.ID)
+		assert.False(c, current.IsAttached())
+	}, volumePollTimeout(tt), 2*time.Second, "volume %s never detached from machine %s", vol.ID, machine.ID)
 
 	// Now destroy a volume (remembering to specify the app name)
 	t.Logf("Destroy volume %s", vol.ID)
@@ -197,15 +223,16 @@ func testVolumeCreateFromDestroyedVolSnapshot(tt *testing.T) {
 		if assert.Len(t, ls, 1) {
 			assert.Contains(t, []string{"scheduling_destroy", "pending_destroy", "destroying", "destroyed"}, ls[0].State)
 		}
-	}, 5*time.Minute, 10*time.Second, "volume %s never made it to a destroy state", vol.ID)
+	}, volumePollTimeout(tt), 10*time.Second, "volume %s never made it to a destroy state", vol.ID)
 
 	ls := f.Fly("volume snapshot ls %s --json --app %s", vol.ID, appName)
 	var snapshots2 []*fly.VolumeSnapshot
 	ls.StdOutJSON(&snapshots2)
-	require.NotEmpty(f, snapshots2)
-	require.Equal(f, snapshot.ID, snapshots2[len(snapshots2)-1].ID)
-	require.Equal(f, snapshot.Size, snapshots2[len(snapshots2)-1].Size)
-	require.Equal(f, snapshot.CreatedAt, snapshots2[len(snapshots2)-1].CreatedAt)
+	// A later snapshot must not change which one this test restores.
+	index := slices.IndexFunc(snapshots2, func(s *fly.VolumeSnapshot) bool { return s.ID == snapshot.ID })
+	require.NotEqual(f, -1, index, "snapshot %s missing after volume deletion", snapshot.ID)
+	require.Equal(f, snapshot.Size, snapshots2[index].Size)
+	require.Equal(f, snapshot.CreatedAt, snapshots2[index].CreatedAt)
 
 	t.Logf("Create volume from %s", snapshot.ID)
 	f.Fly("volume create test --size 1 --app %s --region %s --yes --json --snapshot-id %s", appName, f.PrimaryRegion(), snapshot.ID)
@@ -218,5 +245,5 @@ func testVolumeCreateFromDestroyedVolSnapshot(tt *testing.T) {
 		if assert.Len(t, ls, 1) {
 			assert.Equal(t, "created", ls[0].State)
 		}
-	}, 5*time.Minute, 10*time.Second, "final volume %s never made it to created state", vol.ID)
+	}, volumePollTimeout(tt), 10*time.Second, "final volume %s never made it to created state", vol.ID)
 }

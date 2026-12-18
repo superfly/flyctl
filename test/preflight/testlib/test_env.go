@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -19,7 +20,8 @@ import (
 	"github.com/oklog/ulid/v2"
 	"github.com/pelletier/go-toml/v2"
 	fly "github.com/superfly/fly-go"
-	"github.com/superfly/flyctl/internal/flyerr"
+	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -72,6 +74,11 @@ func (f *FlyctlTestEnv) OrgSlug() string {
 
 func (f *FlyctlTestEnv) WorkDir() string {
 	return f.workDir
+}
+
+// SetWorkDir keeps a starter's build context separate from HOME and tool caches.
+func (f *FlyctlTestEnv) SetWorkDir(dir string) {
+	f.workDir = dir
 }
 
 func (f *FlyctlTestEnv) ID() string {
@@ -258,6 +265,7 @@ func (f *FlyctlTestEnv) FlyBestEffort(timeout time.Duration, flyctlCmd string, v
 }
 
 type FlyCmdConfig struct {
+	stderrObserver         io.Writer
 	NoAssertSuccessfulExit bool
 	// NoAssertDeadline reports a command that exceeds its context deadline
 	// with exit code -1 instead of failing the test.
@@ -294,6 +302,9 @@ func (f *FlyctlTestEnv) FlyContextAndConfig(ctx context.Context, cfg FlyCmdConfi
 	cmd.Stdin = testIostreams.In
 	cmd.Stdout = testIostreams.Out
 	cmd.Stderr = testIostreams.ErrOut
+	if cfg.stderrObserver != nil {
+		cmd.Stderr = io.MultiWriter(cmd.Stderr, cfg.stderrObserver)
+	}
 	start := time.Now()
 	err = cmd.Start()
 	if err == nil {
@@ -302,18 +313,26 @@ func (f *FlyctlTestEnv) FlyContextAndConfig(ctx context.Context, cfg FlyCmdConfi
 		f.Fatalf("failed to start command: %s [error]: %s", res.cmdStr, err)
 	}
 	res.duration = time.Since(start)
-	if err != nil && ctx.Err() != nil {
+	// The process can exit before its last stderr reaches the observer.
+	// Preserve a concrete failure even if the observer cancels the context.
+	var exitErr *exec.ExitError
+	exited := errors.As(err, &exitErr) && exitErr.Exited()
+	if err != nil && ctx.Err() != nil && (cfg.stderrObserver == nil || !exited) {
 		if !cfg.NoAssertDeadline {
 			f.Fatalf("command exceeded its deadline: %s [context error]: %v [stdout]: %s [stderr]: %s", res.cmdStr, ctx.Err(), res.stdOut.String(), res.stdErr.String())
 		}
 		// Record the timeout in stderr so it travels with the result. This may run
 		// in a retry goroutine after the test has finished, where failing the test
 		// would panic.
-		fmt.Fprintf(res.stdErr, "\ncommand exceeded its deadline: %v", ctx.Err())
+		if errors.Is(ctx.Err(), context.Canceled) {
+			fmt.Fprintf(res.stdErr, "\ncommand canceled: %v", context.Cause(ctx))
+		} else {
+			fmt.Fprintf(res.stdErr, "\ncommand exceeded its deadline: %v", ctx.Err())
+		}
 		res.exitCode = -1
 	} else if err == nil {
 		res.exitCode = 0
-	} else if exitErr, ok := err.(*exec.ExitError); ok {
+	} else if exitErr != nil {
 		res.exitCode = exitErr.ExitCode()
 	} else {
 		f.Fatalf("unexpected error waiting on command: %s [error]: %v", res.cmdStr, err)
@@ -376,29 +395,103 @@ func (f *FlyctlTestEnv) verifyTestOrgExists() {
 	}
 }
 
-func (f *FlyctlTestEnv) CreateRandomAppName() string {
+func (f *FlyctlTestEnv) randomAppName() string {
 	prefix := os.Getenv("FLY_PREFLIGHT_TEST_APP_PREFIX")
 	if prefix == "" {
 		prefix = "preflight"
 	}
 
-	appName := randomName(f, prefix)
+	return randomName(f, prefix)
+}
+
+const cleanupProbeTimeout = 15 * time.Second
+
+func (f *FlyctlTestEnv) CreateRandomAppName() string {
+	appName := f.randomAppName()
 	f.Cleanup(func() {
-		timeout := defaultFlyctlCommandTimeout
-		if t, ok := f.t.(*testing.T); ok {
-			if deadline, ok := t.Deadline(); ok {
-				// Leave time to report a timeout and run the remaining cleanup.
-				timeout = min(timeout, time.Until(deadline)-2*time.Second)
+		// Allow the two-minute delete plus setup. Leave time for a
+		// read if the CLI fails without confirming deletion.
+		budget := f.commandBudget(defaultFlyctlCommandTimeout, 2*time.Second)
+		probe := min(cleanupProbeTimeout, budget/5)
+		if err := f.destroyApp(appName, min(150*time.Second, budget-probe)); err != nil {
+			if err := f.checkAppAbsent(appName, err, true); err != nil {
+				f.t.Error(err)
 			}
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), timeout)
-		defer cancel()
-		result := f.FlyContextAndConfig(ctx, FlyCmdConfig{NoAssertSuccessfulExit: true}, "apps destroy --yes %s", appName)
-		if result.ExitCode() == flyerr.ExitCodeDeadlineExceeded {
-			f.Errorf("app cleanup timed out for %s: %s", appName, result.StdErrString())
 		}
 	})
 	return appName
+}
+
+func (f *FlyctlTestEnv) commandBudget(limit, reserve time.Duration) time.Duration {
+	if t, ok := f.t.(*testing.T); ok {
+		if deadline, ok := t.Deadline(); ok {
+			return min(limit, time.Until(deadline)-reserve)
+		}
+	}
+
+	return limit
+}
+
+// CleanupApp registers strict cleanup of a known created app.
+func (f *FlyctlTestEnv) CleanupApp(app string) {
+	f.Cleanup(func() {
+		if err := f.destroyApp(app, defaultFlyctlCommandTimeout); err != nil {
+			f.t.Error(err)
+		}
+	})
+}
+
+func (f *FlyctlTestEnv) destroyApp(app string, limit time.Duration) error {
+	res := f.FlyBestEffort(f.commandBudget(limit, 2*time.Second), "apps destroy --yes %s", app)
+	f.Logf("cleanup of %s exited %d after %s", app, res.ExitCode(), res.duration.Round(time.Millisecond))
+	if res.ExitCode() == 0 {
+		return nil
+	}
+
+	return fmt.Errorf("cleanup of %s exited %d after %s: %s", app, res.ExitCode(), res.duration.Round(time.Millisecond), res.StdErrString())
+}
+
+// Check the exact random name after losing a create or delete response.
+// Never replay a delete or accept a taken name as a successful create.
+func (f *FlyctlTestEnv) checkAppAbsent(app string, commandErr error, retryTimeout bool) error {
+	limit := 10 * time.Second
+	if retryTimeout {
+		limit = cleanupProbeTimeout
+	}
+	probe := f.commandBudget(limit, 2*time.Second)
+	// The CLI runs with an isolated environment. Never send its token to
+	// an endpoint inherited only by the parent test process.
+	if probe <= 0 || f.env["FLY_ACCESS_TOKEN"] == "" || os.Getenv("FLY_FLAPS_BASE_URL") != f.env["FLY_FLAPS_BASE_URL"] {
+		return commandErr
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), probe)
+	defer cancel()
+	client, err := flaps.NewWithOptions(ctx, flaps.NewClientOpts{Tokens: tokens.Parse(f.env["FLY_ACCESS_TOKEN"])})
+	if err != nil {
+		return fmt.Errorf("%w; checking app: %v", commandErr, err)
+	}
+	// A stalled lookup can return "request canceled" even when the probe
+	// timed out. Use the actual deadline and retry only the read, never
+	// the delete. Keep a single lookup before retrying app creation.
+	first := ctx
+	if retryTimeout {
+		var stop context.CancelFunc
+		first, stop = context.WithTimeout(ctx, probe*2/3)
+		defer stop()
+	}
+	available, err := client.AppNameAvailable(first, app)
+	if retryTimeout && err != nil && first.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+		available, err = client.AppNameAvailable(ctx, app)
+	}
+	if err != nil {
+		return fmt.Errorf("%w; checking app: %v", commandErr, err)
+	}
+	if !available {
+		return fmt.Errorf("%w; app name is still taken", commandErr)
+	}
+	f.Logf("confirmed %s is absent", app)
+
+	return nil
 }
 
 // CreateRandomSpriteName returns a name for a sprite in the test org, and
@@ -420,30 +513,35 @@ func (f *FlyctlTestEnv) CreateRandomSpriteName() string {
 
 func (f *FlyctlTestEnv) CreateRandomAppMachines() string {
 	appName := f.CreateRandomAppName()
+	f.createAppMachines(appName, 5*time.Second).AssertSuccessfulExit()
+	return appName
+}
 
-	// Retry app creation to handle intermittent authorization issues
-	// Related to LimitedAccessTokenConnection latency
+func (f *FlyctlTestEnv) createAppMachines(appName string, delay time.Duration) *FlyctlResult {
 	const maxAttempts = 3
-	var result *FlyctlResult
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		result = f.FlyAllowExitFailure("apps create %s --org %s --machines", appName, f.orgSlug)
-		if result.ExitCode() == 0 {
-			break
+	for attempt := 1; ; attempt++ {
+		result := f.FlyAllowExitFailure("apps create %s --org %s --machines", appName, f.orgSlug)
+		if result.ExitCode() == 0 || attempt == maxAttempts {
+			return result
 		}
 
-		// Allow retry for authorization errors (LimitedAccessTokenConnection latency)
 		stderr := result.StdErrString()
-		if !strings.Contains(stderr, "Not authorized") && !strings.Contains(stderr, "LimitedAccessTokenConnection") {
-			result.AssertSuccessfulExit()
+		// A stream reset can arrive after the server committed the create.
+		// Give it time to propagate, then retry only the same, still-free name.
+		reset := strings.Contains(stderr, `/v1/apps?wait=true": stream error: stream ID `) &&
+			strings.Contains(stderr, "; INTERNAL_ERROR; received from peer")
+		if !reset && !strings.Contains(stderr, "Not authorized") && !strings.Contains(stderr, "LimitedAccessTokenConnection") {
+			return result
 		}
 
-		if attempt < maxAttempts {
-			time.Sleep(5 * time.Second)
+		time.Sleep(delay)
+		if reset {
+			if err := f.checkAppAbsent(appName, errors.New("app create response lost"), false); err != nil {
+				f.Logf("cannot retry creation of %s: %v", appName, err)
+				return result
+			}
 		}
 	}
-	result.AssertSuccessfulExit()
-
-	return appName
 }
 
 func (f *FlyctlTestEnv) MachinesList(appName string) []*fly.Machine {

@@ -30,3 +30,12 @@ func AccessTokenFromFile(ctx context.Context) bool {
 
 	return cfg != nil && cfg.AccessTokenFromFile()
 }
+
+// AccessTokenSource returns the label of the selected credential, if known.
+func AccessTokenSource(ctx context.Context) string {
+	cfg, _ := ctx.Value(contextKey{}).(*Config)
+	if cfg == nil {
+		return ""
+	}
+	return cfg.accessTokenSource
+}

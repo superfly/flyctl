@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"syscall"
 
@@ -26,7 +27,13 @@ Paths starting with /v1/ are used as given. Other paths are resolved against
 the target sprite when there is one, so /checkpoints becomes
 /v1/sprites/<sprite>/checkpoints, and against /v1 otherwise.
 
-Everything after the path is passed to curl.
+Everything after the path is passed to curl. When the output is piped, curl
+runs with -sS, so it prints errors but no progress meter or warnings; pass
+--no-silent to get them back.
+
+An HTTP error status (400 or more) exits with status 22, as curl's --fail
+does, but the response body is still printed. Passing your own -D
+(--dump-header) turns that off, since the command reads the status from it.
 `
 	)
 
@@ -84,9 +91,29 @@ func runAPI(ctx context.Context, s *session) error {
 		return fmt.Errorf("failed to write a temporary file: %w", werr)
 	}
 
+	// curl reports an HTTP error status only with --fail, which drops the
+	// body, or --fail-with-body, which needs curl 7.76 and can't be given
+	// with --fail. Have curl write the response headers to a file instead,
+	// and read the status from there.
+	statusFile, err := os.CreateTemp("", "fly-sprites-api-headers-*")
+	if err != nil {
+		return fmt.Errorf("failed to create a temporary file: %w", err)
+	}
+	statusFile.Close()                 //nolint:errcheck
+	defer os.Remove(statusFile.Name()) //nolint:errcheck
+
 	fmt.Fprintf(ios.ErrOut, "URL: %s\n\n", url)
 
-	cmd := exec.CommandContext(ctx, curl, append([]string{"-H", "@" + header.Name(), url}, curlArgs...)...)
+	// curl prints a progress meter when its output is piped. -sS drops it,
+	// and curl's warnings, but keeps its errors. On a terminal curl is left
+	// as it is, so warnings such as the one about binary output still show.
+	// Options after it, such as -v, still apply.
+	curlFlags := []string{"-H", "@" + header.Name(), "-D", statusFile.Name(), url}
+	if !ios.IsStdoutTTY() {
+		curlFlags = append([]string{"-sS"}, curlFlags...)
+	}
+
+	cmd := exec.CommandContext(ctx, curl, append(curlFlags, curlArgs...)...)
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = ios.Out
 	cmd.Stderr = ios.ErrOut
@@ -95,6 +122,18 @@ func runAPI(ctx context.Context, s *session) error {
 
 	switch err := cmd.Run(); {
 	case err == nil:
+		if status := lastHTTPStatus(statusFile.Name()); status >= 400 {
+			if ios.IsStdoutTTY() {
+				// The body may not end in a newline.
+				fmt.Fprintln(ios.ErrOut)
+			}
+
+			fmt.Fprintf(ios.ErrOut, "The Sprites API answered with HTTP %d\n", status)
+
+			// curl's own status for an HTTP error under --fail.
+			return &flyerr.ExitCodeError{Code: 22}
+		}
+
 		return nil
 	case errors.As(err, &exitErr):
 		// curl has already reported what went wrong.
@@ -122,6 +161,32 @@ func localExitCode(ctx context.Context, exitErr *exec.ExitError) int {
 	}
 
 	return 1
+}
+
+// lastHTTPStatus returns the status of the last response in a file of
+// headers curl wrote with -D, the one after any redirects and interim
+// responses. It returns 0 when there is none, as when the user's own -D took
+// the headers elsewhere.
+func lastHTTPStatus(path string) int {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return 0
+	}
+
+	status := 0
+
+	for _, line := range strings.Split(string(data), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 2 || !strings.HasPrefix(fields[0], "HTTP/") {
+			continue
+		}
+
+		if code, err := strconv.Atoi(fields[1]); err == nil {
+			status = code
+		}
+	}
+
+	return status
 }
 
 // apiPath maps the path given to `api` onto an API path.

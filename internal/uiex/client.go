@@ -13,6 +13,7 @@ import (
 	"github.com/superfly/flyctl/internal/httptracing"
 	"github.com/superfly/flyctl/internal/logger"
 	"github.com/superfly/flyctl/internal/requestauth"
+	"github.com/superfly/flyctl/internal/tracing"
 	"go.opentelemetry.io/contrib/instrumentation/net/http/otelhttp"
 	"go.opentelemetry.io/otel/propagation"
 )
@@ -69,8 +70,10 @@ func NewWithOptions(ctx context.Context, opts NewClientOpts) (*Client, error) {
 		billingBaseUrl = &url.URL{Scheme: "https", Host: "fly.io"}
 	}
 
+	// Observe cancellation before otelhttp ends the HTTP span.
+	transport := tracing.NewTransport(requestauth.Transport(opts.Transport))
 	// Clients are constructed before deploy initializes the global propagator.
-	var transport = httptracing.NewTransport(otelhttp.NewTransport(requestauth.Transport(http.DefaultTransport),
+	transport = httptracing.NewTransport(otelhttp.NewTransport(transport,
 		otelhttp.WithPropagators(propagation.NewCompositeTextMapPropagator(
 			propagation.TraceContext{},
 			propagation.Baggage{},

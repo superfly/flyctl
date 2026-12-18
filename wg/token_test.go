@@ -318,10 +318,12 @@ func TestConnectTokenUDPFollowsReprovision(t *testing.T) {
 	pub, priv := testKeypair(t)
 	state := &WireGuardState{Org: "test-org", LocalPublic: pub, LocalPrivate: priv}
 
-	tunnel, err := ConnectToken(context.Background(), state, gateway.endpoint(), &TokenAuth{
+	ctx, cancel := context.WithCancel(t.Context())
+	tunnel, err := ConnectToken(ctx, state, gateway.endpoint(), &TokenAuth{
 		Token:   func() string { return "FlyV1 fm2_test" },
 		OrgSlug: "test-org",
 	}, true)
+	cancel() // The establish command has finished before the gateway drops.
 	require.NoError(t, err)
 	defer tunnel.Close()
 
@@ -329,7 +331,11 @@ func TestConnectTokenUDPFollowsReprovision(t *testing.T) {
 	assert.Equal(t, directUDP("192.0.2.10"), tunnel.sendingTo())
 
 	gateway.drop(0)
-	<-gateway.ready
+	select {
+	case <-gateway.ready:
+	case <-time.After(10 * time.Second):
+		t.Fatal("tunnel did not reconnect after the establish command ended")
+	}
 
 	waitFor(t, "tunnel rebuild", func() bool {
 		st, _ := tunnel.StateAndConfig()

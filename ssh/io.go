@@ -5,11 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"strings"
 	"sync"
 
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/tracing"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/term"
 )
@@ -69,9 +72,13 @@ func (s *SessionIO) attach(ctx context.Context, sess *ssh.Session, cmd string) e
 			width, height = w, h
 		}
 
+		_, finishPTY := tracing.StartSSHPhase(ctx, "pty")
 		if err := sess.RequestPty(s.TermEnv, height, width, modes); err != nil {
-			return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHPTYRequest)
+			err = tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHPTYRequest)
+			finishPTY(err)
+			return err
 		}
+		finishPTY(nil)
 	}
 
 	stdin, err := sess.StdinPipe()
@@ -89,33 +96,88 @@ func (s *SessionIO) attach(ctx context.Context, sess *ssh.Session, cmd string) e
 		return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHSessionIO)
 	}
 
-	return s.attachPipes(ctx, stdin, stdout, stderr, func() error {
-		if cmd == "" {
-			err := sess.Shell()
-			if err == nil && s.OnStarted != nil {
-				s.OnStarted()
-			}
+	// Hallpass never replies to successful shell requests. Timing Shell
+	// would measure the whole session.
+	start := sess.Shell
+	startCode := tracing.WorkflowErrorSSHShellStart
+	resultKey := "ssh.shell.result"
+	var finishExec func(error)
+	if cmd != "" {
+		start = func() error { return sess.Start(cmd) }
+		startCode = tracing.WorkflowErrorSSHExecStart
+		resultKey = "ssh.exec.result"
+		_, finishExec = tracing.StartSSHPhase(ctx, "exec_request")
+	}
 
+	// Neither request takes a context. Cancellation and the server reply
+	// must agree on one outcome, even if the reply arrives after attach returns.
+	var once sync.Once
+	finishRequest := func(err error) (accepted bool) {
+		once.Do(func() {
+			trace.SpanFromContext(ctx).SetAttributes(attribute.String(resultKey, requestResult(err, cmd)))
+			if finishExec != nil {
+				finishExec(tracing.WithWorkflowErrorFallback(err, startCode))
+			}
+			accepted = err == nil
+		})
+
+		return accepted
+	}
+	err = s.attachPipes(ctx, stdin, stdout, stderr, func() error {
+		err := start()
+		// Cancellation can precede a reply even if attachPipes hasn't
+		// returned yet. Leave completion to the cancellation path below.
+		if canceled := ctx.Err(); canceled != nil {
+			return canceled
+		}
+		if !finishRequest(err) {
 			// attachPipes treats a bare EOF as a normal disconnect.
 			if err == io.EOF {
 				return err
 			}
-
-			return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHShellStart)
-		}
-
-		if err := sess.Start(cmd); err != nil {
-			if err == io.EOF {
-				return err
-			}
-			return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHExecStart)
+			return tracing.WithWorkflowErrorFallback(err, startCode)
 		}
 		if s.OnStarted != nil {
 			s.OnStarted()
 		}
+		if cmd == "" {
+			return nil
+		}
 
 		return sess.Wait()
 	})
+	if ctx.Err() != nil {
+		finishRequest(ctx.Err())
+	}
+
+	return err
+}
+
+func requestResult(err error, cmd string) string {
+	var netErr net.Error
+	switch {
+	case err == nil:
+		return "accepted"
+	case cmd == "" && err == io.EOF:
+		return "closed_without_reply"
+	// x/crypto/ssh does not expose typed errors for negative replies.
+	case cmd == "" && err.Error() == "ssh: could not start shell",
+		cmd != "" && err.Error() == "ssh: command "+cmd+" failed":
+		return "rejected"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline"
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, net.ErrClosed):
+		return "closed"
+	case errors.As(err, &netErr):
+		if netErr.Timeout() {
+			return "timeout"
+		}
+		return "transport"
+	default:
+		return "other"
+	}
 }
 
 // ErrExecRejected is returned when the server refuses to run a command.
@@ -153,6 +215,10 @@ func (s *SessionIO) attachPipes(ctx context.Context, stdin io.WriteCloser, stdou
 	cmdC := make(chan error, 1)
 	go func() {
 		err := run()
+		if err != nil && err == ctx.Err() {
+			// Let ctx.Done deliver the forced-close warning.
+			return
+		}
 		if err == io.EOF {
 			err = nil
 		}

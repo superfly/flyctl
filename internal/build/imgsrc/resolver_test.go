@@ -7,9 +7,13 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
+	"connectrpc.com/connect"
+	cliv1 "github.com/depot/depot-go/proto/depot/cli/v1"
 	"github.com/docker/docker/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -25,6 +29,50 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+func TestAutomaticDepotRPCDeadlinesReachDocker(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cause error
+	}{
+		{"context deadline", context.DeadlineExceeded},
+		{"dial deadline", os.ErrDeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := uiexutil.NewContextWithClient(t.Context(), &mock.UiexClient{})
+			streams, _, _, stderr := iostreams.Test()
+			var rpcCalls, depotAttempts, dockerRuns int
+			client := depotAcquisitionClient{get: func(ctx context.Context, _ *connect.Request[cliv1.GetBuildKitConnectionRequest]) (*connect.Response[cliv1.GetBuildKitConnectionResponse], error) {
+				rpcCalls++
+				require.NoError(t, ctx.Err())
+				return nil, connect.NewError(connect.CodeDeadlineExceeded, tc.cause)
+			}}
+			depot := &namedImageBuilder{name: "depot.dev", run: func(ctx context.Context, _ *dockerClientFactory, streams *iostreams.IOStreams, opts ImageOptions, state *build) (*DeploymentImage, string, error) {
+				image, err := depotBuildWithAttempt(ctx, streams, opts, "", state, DepotBuilderScopeOrganization, time.Minute,
+					func(ctx context.Context, _ *iostreams.IOStreams, _ ImageOptions, _ string, state *build, _ depotBuilderScope, _ time.Duration) (*DeploymentImage, bool, error) {
+						depotAttempts++
+						state.BuilderMeta.DepotConnectionStage = "acquire"
+						_, err := waitForDepotWorker(ctx, client, "test-build", "test-token")
+						return nil, true, err
+					})
+
+				return image, "", err
+			}}
+			docker := &namedImageBuilder{name: "Dockerfile", run: func(context.Context, *dockerClientFactory, *iostreams.IOStreams, ImageOptions, *build) (*DeploymentImage, string, error) {
+				dockerRuns++
+				return &DeploymentImage{ID: "sha256:image"}, "", nil
+			}}
+			resolver := &Resolver{appName: "app", dockerFactory: &dockerClientFactory{mode: DockerDaemonTypeDepot | DockerDaemonTypeRemote, appName: "app"}, depotFallback: new(DepotFallback)}
+			image, err := resolver.buildImageWithStrategies(ctx, streams, ImageOptions{AppName: "app"}, []imageBuilder{depot, docker}, nil)
+			require.NoError(t, err)
+			require.Equal(t, "sha256:image", image.ID)
+			require.Equal(t, 2, rpcCalls)
+			require.Equal(t, 2, depotAttempts)
+			require.Equal(t, 1, dockerRuns)
+			require.Contains(t, stderr.String(), "retrying with a Docker builder")
+		})
+	}
+}
+
 type namedImageBuilder struct {
 	name string
 	run  imageBuilderFunc
@@ -36,60 +84,80 @@ func (b *namedImageBuilder) Run(ctx context.Context, factory *dockerClientFactor
 	return b.run(ctx, factory, streams, opts, build)
 }
 
-func TestDepotTLSHandshakeEOFFallback(t *testing.T) {
-	handshakeEOF := status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: EOF"`)
+func TestDepotFallback(t *testing.T) {
+	workerDeadline := &depotFallbackError{err: errDepotWorkerDeadline}
+	reset := status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: read tcp 127.0.0.1:1234->127.0.0.1:443: read: connection reset by peer"`)
+	resetTimeout := &depotFallbackError{err: errors.Join(context.DeadlineExceeded, reset)}
+	handshakeEOF := &depotFallbackError{err: status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: EOF"`)}
+	dockerErr := errors.New("Docker build failed")
 	for _, tc := range []struct {
-		name     string
-		enabled  bool
-		stage    string
-		depotErr error
-		cancel   bool
-		wantRuns int
-		wantErr  bool
+		name       string
+		depotErr   error
+		explicit   bool
+		noDocker   bool
+		cancel     bool
+		wantDocker bool
+		dockerErr  error
 	}{
-		{name: "automatic Depot selection falls back", enabled: true, stage: "tls_handshake", depotErr: handshakeEOF, wantRuns: 1},
-		{name: "explicit Depot selection stays on Depot", stage: "tls_handshake", depotErr: handshakeEOF, wantErr: true},
-		{name: "post-readiness TLS failure does not fall back", enabled: true, stage: "ready", depotErr: handshakeEOF, wantErr: true},
-		{name: "canceled deploy does not fall back", enabled: true, stage: "tls_handshake", depotErr: handshakeEOF, cancel: true, wantErr: true},
-		{name: "other Depot failure does not fall back", enabled: true, stage: "connecting", depotErr: status.Error(codes.Unavailable, "worker unavailable"), wantErr: true},
+		{name: "TLS reset timeout", depotErr: resetTimeout, wantDocker: true},
+		{name: "explicit Depot after TLS resets", depotErr: resetTimeout, explicit: true},
+		{name: "caller canceled after TLS resets", depotErr: resetTimeout, cancel: true},
+		{name: "persistent TLS EOF", depotErr: handshakeEOF, wantDocker: true},
+		{name: "worker deadline", depotErr: workerDeadline, wantDocker: true},
+		{name: "Docker fails after worker deadline", depotErr: workerDeadline, wantDocker: true, dockerErr: dockerErr},
+		{name: "explicit Depot", depotErr: workerDeadline, explicit: true},
+		{name: "no configured Docker strategy", depotErr: workerDeadline, noDocker: true},
+		{name: "caller canceled", depotErr: workerDeadline, cancel: true},
+		{name: "unclassified deadline", depotErr: context.DeadlineExceeded},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{})
 			streams, _, _, stderr := iostreams.Test()
-			var fallbackRuns int
-			depot := &namedImageBuilder{name: "depot.dev", run: func(_ context.Context, _ *dockerClientFactory, _ *iostreams.IOStreams, _ ImageOptions, b *build) (*DeploymentImage, string, error) {
-				b.BuilderMeta.DepotConnectionStage = tc.stage
+			depot := &namedImageBuilder{name: "depot.dev", run: func(context.Context, *dockerClientFactory, *iostreams.IOStreams, ImageOptions, *build) (*DeploymentImage, string, error) {
 				if tc.cancel {
 					cancel()
 				}
-				err := tc.depotErr
-				if isDepotTLSHandshakeEOF(err) {
-					err = &depotTLSHandshakeEOFFallbackError{err: err}
-				}
-
-				return nil, "", err
+				return nil, "", tc.depotErr
 			}}
-			fallback := &namedImageBuilder{name: "dockerfile", run: func(context.Context, *dockerClientFactory, *iostreams.IOStreams, ImageOptions, *build) (*DeploymentImage, string, error) {
-				fallbackRuns++
-				return &DeploymentImage{ID: "sha256:image", Tag: "registry.fly.io/app:deploy"}, "", nil
-			}}
+			strategies := []imageBuilder{depot}
+			var dockerRuns int
+			if !tc.noDocker {
+				strategies = append(strategies, &namedImageBuilder{name: "Dockerfile", run: func(context.Context, *dockerClientFactory, *iostreams.IOStreams, ImageOptions, *build) (*DeploymentImage, string, error) {
+					dockerRuns++
+					if tc.dockerErr != nil {
+						return nil, "", tc.dockerErr
+					}
+					return &DeploymentImage{ID: "sha256:image"}, "", nil
+				}})
+			}
 			resolver := &Resolver{
 				appName:       "app",
-				depotFallback: tc.enabled,
 				dockerFactory: &dockerClientFactory{mode: DockerDaemonTypeDepot | DockerDaemonTypeRemote, appName: "app"},
 			}
-			image, err := resolver.buildImageWithStrategies(ctx, streams, ImageOptions{AppName: "app"}, []imageBuilder{depot, fallback}, nil)
-			if tc.wantErr {
-				require.ErrorIs(t, err, tc.depotErr)
-				require.Nil(t, image)
-			} else {
-				require.NoError(t, err)
-				require.Equal(t, "sha256:image", image.ID)
-				require.Contains(t, stderr.String(), "retrying with a Docker builder")
+			if !tc.explicit {
+				resolver.depotFallback = new(DepotFallback)
 			}
-			require.Equal(t, tc.wantRuns, fallbackRuns)
+			image, err := resolver.buildImageWithStrategies(ctx, streams, ImageOptions{AppName: "app"}, strategies, nil)
+			if !tc.wantDocker {
+				require.Zero(t, dockerRuns)
+				require.NotContains(t, stderr.String(), "retrying with a Docker builder")
+				require.ErrorIs(t, err, tc.depotErr)
+				return
+			}
+			require.Equal(t, 1, dockerRuns)
+			if tc.depotErr == resetTimeout {
+				require.True(t, resolver.depotFallback.usingDocker(), "a transport retry must stay on Docker and preserve the shared builder")
+			}
+			require.Contains(t, stderr.String(), "retrying with a Docker builder")
+			if tc.dockerErr != nil {
+				require.ErrorIs(t, err, tc.dockerErr)
+				require.Nil(t, image)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, "sha256:image", image.ID)
 		})
 	}
 }

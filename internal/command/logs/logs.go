@@ -77,7 +77,7 @@ entry as a JSON object.`
 func run(ctx context.Context) error {
 	client := flyutil.ClientFromContext(ctx)
 
-	regionCode := config.FromContext(ctx).Region
+	regionCode := flag.NormalizeRegionList(config.FromContext(ctx).Region)
 	vmid, err := resolveMachineID(ctx, appconfig.NameFromContext(ctx))
 	if err != nil {
 		return err

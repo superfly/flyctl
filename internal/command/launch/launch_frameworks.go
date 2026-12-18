@@ -194,32 +194,71 @@ func (state *launchState) satisfyScannerAfterDb(ctx context.Context) error {
 	return nil
 }
 
+func shouldOverwriteScannerFile(ctx context.Context, path string) bool {
+	io := iostreams.FromContext(ctx)
+	if flag.GetBool(ctx, "now") {
+		fmt.Fprintf(io.Out, "You specified --now, so not overwriting %s\n", path)
+		return false
+	}
+	if flag.GetBool(ctx, "yes") {
+		fmt.Fprintf(io.Out, "You specified --yes, overwriting %s\n", path)
+		return true
+	}
+	confirm, err := prompt.ConfirmOverwrite(ctx, path)
+	if prompt.IsNonInteractive(err) {
+		fmt.Fprintf(io.Out, "Not overwriting %s when not running interactively; pass --yes to overwrite it\n", path)
+	}
+
+	return confirm && err == nil
+}
+
+func writeDjangoDockerignore(ctx context.Context, path string, contents []byte) error {
+	// Create exclusively so a dangling symlink never counts as a missing file.
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err == nil {
+		_, err = file.Write(contents)
+		return errors.Join(err, file.Close())
+	}
+	if !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+
+	overwrite := shouldOverwriteScannerFile(ctx, path)
+	var info fs.FileInfo
+	if overwrite {
+		info, err = os.Lstat(path)
+	} else {
+		// An existing symlink to a regular file is fine to keep.
+		info, err = os.Stat(path)
+	}
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("cannot generate %s: expected a regular file", path)
+	}
+	if !overwrite {
+		return nil
+	}
+	// Replace the directory entry without following links after confirmation.
+	return helpers.WriteFileAtomically(path, contents, info.Mode().Perm())
+}
+
 func (state *launchState) scannerCreateFiles(ctx context.Context) error {
 	if state.sourceInfo == nil {
 		return nil
 	}
 
-	io := iostreams.FromContext(ctx)
-
 	for _, f := range state.sourceInfo.Files {
 		path := filepath.Join(state.workingDir, f.Path)
-		if helpers.FileExists(path) {
-			if flag.GetBool(ctx, "now") {
-				fmt.Fprintf(io.Out, "You specified --now, so not overwriting %s\n", path)
-
-				continue
+		if state.sourceInfo.Family == "Django" && f.Path == ".dockerignore" {
+			if err := writeDjangoDockerignore(ctx, path, f.Contents); err != nil {
+				return err
 			}
-			if !flag.GetBool(ctx, "yes") {
-				confirm, err := prompt.ConfirmOverwrite(ctx, path)
-				if prompt.IsNonInteractive(err) {
-					fmt.Fprintf(io.Out, "Not overwriting %s when not running interactively; pass --yes to overwrite it\n", path)
-				}
-				if !confirm || err != nil {
-					continue
-				}
-			} else {
-				fmt.Fprintf(io.Out, "You specified --yes, overwriting %s\n", path)
-			}
+			continue
+		}
+		if helpers.FileExists(path) && !shouldOverwriteScannerFile(ctx, path) {
+			continue
 		}
 
 		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {

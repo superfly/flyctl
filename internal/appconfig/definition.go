@@ -26,5 +26,11 @@ func FromDefinition(definition *fly.Definition) (*Config, error) {
 		return nil, err
 	}
 
-	return unmarshalTOML(buf)
+	cfg, err := unmarshalTOML(buf)
+	if err != nil {
+		return nil, err
+	}
+	cfg.MarkStoredRelease()
+
+	return cfg, nil
 }

@@ -159,6 +159,16 @@ func WithTag(key, value string) CaptureOption {
 	}
 }
 
+func AsWarning(scope *sentry.Scope) {
+	scope.SetLevel(sentry.LevelWarning)
+}
+
+func WithFingerprint(parts ...string) CaptureOption {
+	return func(scope *sentry.Scope) {
+		scope.SetFingerprint(parts)
+	}
+}
+
 func WithTraceID(ctx context.Context) CaptureOption {
 	return func(scope *sentry.Scope) {
 		span := trace.SpanContextFromContext(ctx)
@@ -282,59 +292,41 @@ func CaptureExceptionWithAppInfo(ctx context.Context, err error, featureName str
 	)
 }
 
-func CaptureExceptionWithFlapsAppInfo(ctx context.Context, err error, featureName string, app *flaps.App) {
+func CaptureExceptionWithFlapsAppInfo(ctx context.Context, err error, featureName string, app *flaps.App, opts ...CaptureOption) {
 	// See CaptureExceptionWithAppInfo.
 	if ignore(err) {
 		return
 	}
 
+	opts = append([]CaptureOption{WithTag("feature", featureName), WithTraceID(ctx)}, opts...)
 	if app == nil {
-		capture(
-			err,
-			WithTag("feature", featureName),
-			WithTraceID(ctx),
-		)
+		capture(err, opts...)
 
 		return
 	}
+
+	opts = append(opts, WithContexts(map[string]sentry.Context{
+		"app": map[string]any{
+			"name": app.Name,
+		},
+		"organization": map[string]any{
+			"slug": app.Organization.Slug,
+		},
+	}))
 
 	var flapsErr *flaps.FlapsError
 
 	// Report the FlapsError on its own unless it is itself noise: in a
 	// combined error that one is not the failure, so send the whole error.
 	if errors.As(err, &flapsErr) && !ignore(flapsErr) {
-		capture(
-			flapsErr,
-			WithTag("feature", featureName),
-			WithContexts(map[string]sentry.Context{
-				"app": map[string]any{
-					"name": app.Name,
-				},
-				"organization": map[string]any{
-					"slug": app.Organization.Slug,
-				},
-			}),
-			WithTraceID(ctx),
+		err = flapsErr
+		opts = append(opts,
 			WithRequestID(flapsErr.FlyRequestId),
 			WithStatusCode(flapsErr.ResponseStatusCode),
 		)
-
-		return
 	}
 
-	capture(
-		err,
-		WithTag("feature", featureName),
-		WithContexts(map[string]sentry.Context{
-			"app": map[string]any{
-				"name": app.Name,
-			},
-			"organization": map[string]any{
-				"slug": app.Organization.Slug,
-			},
-		}),
-		WithTraceID(ctx),
-	)
+	capture(err, opts...)
 }
 
 // Recover records the given panic to sentry.

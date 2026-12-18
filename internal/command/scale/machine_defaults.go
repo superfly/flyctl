@@ -88,10 +88,17 @@ func newDefaults(appConfig *appconfig.Config, latest fly.Release, machines []*fl
 }
 
 func (d *defaultValues) ToMachineConfig(groupName string) (*fly.MachineConfig, error) {
-	mc, err := d.appConfig.ToMachineConfig(groupName, nil)
+	// Releases store [[files]] without deploy-time overrides. Without a
+	// Machine to copy, keep those files unset.
+	cfg := *d.appConfig
+	if cfg.IsStoredRelease() {
+		cfg.Files = nil
+	}
+	mc, err := cfg.ToMachineConfig(groupName, nil)
 	if err != nil {
 		return nil, err
 	}
+
 	// Respect Guest if set by fly.toml
 	if mc.Guest == nil {
 		mc.Guest = lo.ValueOr(d.guestPerGroup, groupName, d.guest)

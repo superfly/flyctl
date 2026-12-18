@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -67,7 +68,9 @@ func TestFetchOrg(t *testing.T) {
 			if tc.serverTokens {
 				wantToken = "fo1_server"
 			}
+			var reads atomic.Int32
 			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				reads.Add(1)
 				assert.Equal(t, "Bearer "+wantToken, r.Header.Get("Authorization"))
 				var request struct {
 					Query     string
@@ -98,6 +101,7 @@ func TestFetchOrg(t *testing.T) {
 				sess.tokens = tokens.Parse("fo1_session")
 			}
 			org, err := sess.fetchOrg(context.Background(), tc.slug)
+			require.Equal(t, int32(1), reads.Load())
 			if tc.wantError != "" {
 				require.ErrorContains(t, err, tc.wantError)
 				require.Nil(t, org)

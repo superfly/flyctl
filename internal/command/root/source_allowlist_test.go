@@ -60,7 +60,6 @@ var directStdoutAllowlist = map[string]int{
 	"internal/command/mcp/mcp.go":                    1,
 	"internal/command/mcp/proxy.go":                  1,
 	"internal/command/mcp/proxy/passthru.go":         2,
-	"internal/command/mcp/server.go":                 2,
 	"internal/command/ping/ping.go":                  3,
 	"internal/command/postgres/barman.go":            1,
 	"internal/command/postgres/connect.go":           1,
@@ -85,7 +84,6 @@ var directStdinAllowlist = map[string]int{
 	"internal/command/mcp/mcp.go":             1,
 	"internal/command/mcp/proxy.go":           1,
 	"internal/command/mcp/proxy/passthru.go":  1,
-	"internal/command/mcp/server.go":          1,
 	"internal/command/postgres/connect.go":    1,
 	"internal/command/postgres/import.go":     1,
 	"internal/command/secrets/import.go":      1,
@@ -103,7 +101,6 @@ var directStdinAllowlist = map[string]int{
 var osExitAllowlist = map[string]int{
 	"internal/command/launch/plan_builder.go": 1,
 	"internal/command/mcp/proxy/passthru.go":  1,
-	"internal/command/mcp/server.go":          1,
 	"internal/command/mcp/wrap.go":            1,
 	"internal/update/update.go":               2,
 }

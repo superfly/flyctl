@@ -3,12 +3,17 @@ package imgsrc
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
+	"github.com/superfly/macaroon"
+	"go.opentelemetry.io/otel/attribute"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	mobyclient "github.com/moby/moby/client"
 	"github.com/stretchr/testify/require"
@@ -232,4 +237,43 @@ func TestMobyHijackUsesCurrentTokenAndConfiguredDialer(t *testing.T) {
 	t.Cleanup(func() { build.Close() })
 	accepted := <-serverConn
 	t.Cleanup(func() { accepted.Close() })
+}
+
+// Ensure a builder refusal records the credential selected for this push,
+// even when the client's original header contained an older credential.
+func TestBuilderPushAuthTrace(t *testing.T) {
+	token, err := macaroon.New([]byte("private-secret"), "private-name", macaroon.NewSigningKey())
+	require.NoError(t, err)
+	now := time.Now()
+	require.NoError(t, token.Add(&macaroon.ValidityWindow{NotBefore: now.Add(-time.Hour).Unix(), NotAfter: now.Add(3 * time.Minute).Unix()}))
+	encoded, err := token.String()
+	require.NoError(t, err)
+	ctx, span := sdktrace.NewTracerProvider().Tracer("test").Start(t.Context(), "push")
+	defer span.End()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://builder.test/v1.43/images/private-image/push", nil)
+	require.NoError(t, err)
+	req.SetBasicAuth("private-app", "stale")
+	transport := refreshingBasicAuthTransport{
+		hostname: "builder.test", username: "private-app", password: func() string { return encoded },
+		base: builderTransport(func(r *http.Request) (*http.Response, error) {
+			_, password, ok := r.BasicAuth()
+			require.True(t, ok)
+			require.Equal(t, encoded, password)
+			return &http.Response{StatusCode: http.StatusUnauthorized, Body: http.NoBody}, nil
+		}),
+	}
+	res, err := transport.RoundTrip(req)
+	require.NoError(t, err)
+	defer res.Body.Close()
+	require.Equal(t, 401, res.StatusCode)
+	events := span.(sdktrace.ReadOnlySpan).Events()
+	require.Len(t, events, 1)
+	ev := events[0]
+	require.Equal(t, "builder.push.auth", ev.Name)
+	require.Contains(t, ev.Attributes, attribute.Int("builder.auth.status_code", 401))
+	require.Contains(t, ev.Attributes, attribute.Bool("builder.auth.header_changed", true))
+	require.Contains(t, ev.Attributes, attribute.String("builder.auth.remaining_lifetime", "under_five_minutes"))
+	for _, secret := range []string{encoded, "stale", "private-", "builder.test", basicAuth("private-app", encoded)} {
+		require.NotContains(t, fmt.Sprint(ev.Attributes), secret)
+	}
 }

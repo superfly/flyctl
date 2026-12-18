@@ -29,11 +29,20 @@ func (f *FlyctlTestEnv) WaitForMachines(app string, check func(assert.TestingT, 
 	return machines
 }
 
+// WaitForMachineCount waits for complete records. An unreachable host can
+// leave a Machine in the list without the config callers need to inspect.
 func (f *FlyctlTestEnv) WaitForMachineCount(app string, count int) []*fly.Machine {
 	f.Helper()
 
 	return f.WaitForMachines(app, func(t assert.TestingT, machines []*fly.Machine) {
-		assert.Len(t, machines, count)
+		if !assert.Len(t, machines, count) {
+			return
+		}
+		for i, m := range machines {
+			if assert.NotNil(t, m, "Machine at index %d", i) {
+				assert.NotNil(t, m.Config, "missing config for Machine %s (host status %s)", m.ID, m.HostStatus)
+			}
+		}
 	})
 }
 

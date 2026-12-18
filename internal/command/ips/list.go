@@ -60,7 +60,7 @@ func runIPAddressesList(ctx context.Context) error {
 	}
 
 	renderListTable(ctx, appName, ipAddresses)
-	SanityCheckAppScopedEgressIps(ctx, nil, egressIPAddressesByRegion(res.IPs), nil, "")
+	SanityCheckAppScopedEgressIps(ctx, nil, res, nil, "")
 	fmt.Println("Learn more about Fly.io public, private, shared and dedicated IP addresses in our docs: https://docs.fly.io/networking/services")
 
 	return nil
@@ -93,8 +93,7 @@ func ipAssignmentsToIPAddresses(assignments []flaps.IPAssignment) []fly.IPAddres
 	return ipAddresses
 }
 
-// egressIPAddressesByRegion picks the egress IPs out of a list of assignments and groups them by
-// region, in the shape expected by SanityCheckAppScopedEgressIps.
+// egressIPAddressesByRegion groups an app's egress IPs by region.
 func egressIPAddressesByRegion(assignments []flaps.IPAssignment) map[string][]fly.EgressIPAddress {
 	egressIPs := make(map[string][]fly.EgressIPAddress)
 	for _, ip := range assignments {

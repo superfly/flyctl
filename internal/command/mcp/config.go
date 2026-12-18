@@ -24,6 +24,12 @@ import (
 	"github.com/tailscale/hujson"
 )
 
+const (
+	envMCPBearerToken = "FLY_MCP_PROXY_BEARER_TOKEN"
+	envMCPUser        = "FLY_MCP_PROXY_USER"
+	envMCPPassword    = "FLY_MCP_PROXY_PASSWORD"
+)
+
 var McpClients = map[string]string{
 	"claude":   "Claude",
 	"vscode":   "VS Code",
@@ -53,7 +59,8 @@ name is replaced. The command fails unless you pass a client flag or
 The server URL is the app's public URL, the app's .flycast address with
 ` + "`--flycast`" + `, or ` + "`--url`" + `. By default a random bearer token is
 generated, stored in the app's FLY_MCP_BEARER_TOKEN secret and written into
-the client entry. With ` + "`--user`" + `, FLY_MCP_USER and FLY_MCP_PASSWORD are
+the client entry's environment instead of the saved proxy command line.
+With ` + "`--user`" + `, FLY_MCP_USER and FLY_MCP_PASSWORD are
 set instead, and you are prompted for the password if ` + "`--password`" + ` is
 not given. Secrets are set with ` + "`fly secrets set`" + `, which restarts the
 app's Machines if it has been deployed.
@@ -121,9 +128,10 @@ func NewRemove() *cobra.Command {
 changed on Fly.io; to also destroy the app, use ` + "`fly mcp destroy`" + `.
 
 Say which file to change with one client flag (such as ` + "`--claude`" + `), and
-name the entry with ` + "`--server`" + `. Without a client flag, even if you pass
-` + "`--config`" + `, the config files of all known clients are considered, and you
-choose one if more than one has servers. Without ` + "`--server`" + `, the server is
+name the entry with ` + "`--server`" + `. Without a client flag, all known clients are
+considered and you choose one if more than one has servers. On Windows,
+passing ` + "`--config`" + ` without a client flag limits the choice to the files
+you specify. Without ` + "`--server`" + `, the server is
 picked for you if there is only one, or you choose from a list; ` + "`--app`" + `
 doesn't select it. Without a terminal, pass the client flag and ` + "`--server`" + `
 when there is more than one choice.
@@ -182,18 +190,15 @@ func runAdd(ctx context.Context) error {
 		return errors.New("no configuration paths found")
 	}
 
+	appName := appconfig.NameFromContext(ctx)
 	appConfig := appconfig.ConfigFromContext(ctx)
-	// An app named with --app wins over the one in fly.toml.
-	if app := flag.GetApp(ctx); appConfig == nil || (app != "" && app != appConfig.AppName) {
-		appName := appconfig.NameFromContext(ctx)
+	if appConfig == nil || (appName != "" && appName != appConfig.AppName) {
 		if appName == "" {
 			return errors.New("app name is required")
-		} else {
-			var err error
-			appConfig, err = appconfig.FromRemoteApp(ctx, appName)
-			if err != nil {
-				return err
-			}
+		}
+		appConfig, err = appconfig.FromRemoteApp(ctx, appName)
+		if err != nil {
+			return err
 		}
 	}
 
@@ -212,9 +217,14 @@ func runAdd(ctx context.Context) error {
 
 	args := []string{"mcp", "proxy", "--url", url}
 
+	// Only entries created with authentication opt into reading a client
+	// environment. Older entries must keep their existing behavior.
+	env := map[string]string{}
+
 	user := flag.GetString(ctx, "user")
 	if user != "" {
-		args = append(args, "--user", user)
+		args = append(args, "--auth-from-env", "basic")
+		env[envMCPUser] = user
 
 		password := flag.GetString(ctx, "password")
 		if password == "" {
@@ -226,7 +236,7 @@ func runAdd(ctx context.Context) error {
 				return fmt.Errorf("failed to get password: %w", err)
 			}
 		}
-		args = append(args, "--password", password)
+		env[envMCPPassword] = password
 
 		if err := flyctl("secrets", "set", "FLY_MCP_USER="+user, "FLY_MCP_PASSWORD="+password, "--app", appConfig.AppName); err != nil {
 			return fmt.Errorf("failed to set user/password secrets': %w", err)
@@ -240,7 +250,8 @@ func runAdd(ctx context.Context) error {
 			return fmt.Errorf("failed to generate bearer token: %w", err)
 		}
 		bearerTokenStr := base64.StdEncoding.EncodeToString(b)
-		args = append(args, "--bearer-token", bearerTokenStr)
+		args = append(args, "--auth-from-env", "bearer")
+		env[envMCPBearerToken] = bearerTokenStr
 
 		if err := flyctl("secrets", "set", "FLY_MCP_BEARER_TOKEN="+bearerTokenStr, "--app", appConfig.AppName); err != nil {
 			return fmt.Errorf("failed to set bearer token secret': %w", err)
@@ -261,7 +272,7 @@ func runAdd(ctx context.Context) error {
 	}
 
 	for _, configPath := range configPaths {
-		err = UpdateConfig(ctx, configPath.Path, configPath.ConfigName, server, flyctlExecutable, args)
+		err = updateConfig(ctx, configPath.Path, configPath.ConfigName, server, flyctlExecutable, args, env)
 		if err != nil {
 			return fmt.Errorf("failed to update configuration at %s: %w", configPath.Path, err)
 		}
@@ -270,8 +281,12 @@ func runAdd(ctx context.Context) error {
 	return nil
 }
 
-// Build a list of configuration paths to update
+// ListConfigPaths resolves one target per selected client.
 func ListConfigPaths(ctx context.Context, configIsArray bool) ([]ConfigPath, error) {
+	return selectedConfigPaths(ctx, configIsArray, false)
+}
+
+func selectedConfigPaths(ctx context.Context, configIsArray, listAll bool) ([]ConfigPath, error) {
 	log := logger.FromContext(ctx)
 
 	var paths []ConfigPath
@@ -282,57 +297,14 @@ func ListConfigPaths(ctx context.Context, configIsArray bool) ([]ConfigPath, err
 		return nil, fmt.Errorf("failed to get home directory: %w", err)
 	}
 
-	// OS-specific paths
-	var configDir string
-	switch runtime.GOOS {
-	case "darwin":
-		configDir = filepath.Join(home, "Library", "Application Support")
-	case "windows":
-		configDir = filepath.Join(home, "AppData", "Roaming")
-	default:
-		configDir = filepath.Join(home, ".config")
-	}
-
-	// Claude configuration
-	if flag.GetBool(ctx, "claude") {
-		claudePath := filepath.Join(configDir, "Claude", "claude_desktop_config.json")
-		log.Debugf("Adding Claude configuration path: %s", claudePath)
-		paths = append(paths, ConfigPath{ToolName: "claude", Path: claudePath})
-	}
-
-	// VS Code configuration
-	if flag.GetBool(ctx, "vscode") {
-		vscodePath := filepath.Join(configDir, "Code", "User", "settings.json")
-		log.Debugf("Adding VS Code configuration path: %s", vscodePath)
-		paths = append(paths, ConfigPath{ToolName: "vscode", Path: vscodePath, ConfigName: "mcp"})
-	}
-
-	// Cursor configuration
-	if flag.GetBool(ctx, "cursor") {
-		cursorPath := filepath.Join(configDir, "Cursor", "config.json")
-		log.Debugf("Adding Cursor configuration path: %s", cursorPath)
-		paths = append(paths, ConfigPath{ToolName: "cursor", Path: cursorPath})
-	}
-
-	// Neovim configuration
-	if flag.GetBool(ctx, "neovim") {
-		neovimPath := filepath.Join(configDir, "nvim", "init.json")
-		log.Debugf("Adding Neovim configuration path: %s", neovimPath)
-		paths = append(paths, ConfigPath{ToolName: "neovim", Path: neovimPath})
-	}
-
-	// Windsurf configuration
-	if flag.GetBool(ctx, "windsurf") {
-		windsurfPath := filepath.Join(home, ".codeium", "windsurf", "config.json")
-		log.Debugf("Adding Windsurf configuration path: %s", windsurfPath)
-		paths = append(paths, ConfigPath{ToolName: "windsurf", Path: windsurfPath})
-	}
-
-	// Zed configuration
-	if flag.GetBool(ctx, "zed") {
-		zedPath := filepath.Join(home, ".config", "zed", "settings.json")
-		log.Debugf("Adding Zed configuration path: %s", zedPath)
-		paths = append(paths, ConfigPath{ToolName: "zed", Path: zedPath, ConfigName: "context_servers"})
+	for _, path := range legacyConfigPaths(home) {
+		if flag.GetBool(ctx, path.ToolName) {
+			if listAll {
+				paths = append(paths, path.sources(home)...)
+				continue
+			}
+			paths = append(paths, path)
+		}
 	}
 
 	if configIsArray {
@@ -363,7 +335,35 @@ func ListConfigPaths(ctx context.Context, configIsArray bool) ([]ConfigPath, err
 		}
 	}
 
-	return paths, nil
+	if listAll {
+		return paths, nil
+	}
+
+	return resolveClaudeTargets(home, paths)
+}
+
+// legacyConfigPaths also supplies discovery for fly mcp migrate. These are
+// the original writers' paths, which can differ from the hosted client's.
+func legacyConfigPaths(home string) []ConfigPath {
+	// OS-specific paths
+	var configDir string
+	switch runtime.GOOS {
+	case "darwin":
+		configDir = filepath.Join(home, "Library", "Application Support")
+	case "windows":
+		configDir = filepath.Join(home, "AppData", "Roaming")
+	default:
+		configDir = filepath.Join(home, ".config")
+	}
+
+	return []ConfigPath{
+		{ToolName: "claude", Path: filepath.Join(configDir, "Claude", "claude_desktop_config.json"), ConfigName: "mcpServers"},
+		{ToolName: "vscode", Path: filepath.Join(configDir, "Code", "User", "settings.json"), ConfigName: "mcp"},
+		{ToolName: "cursor", Path: filepath.Join(configDir, "Cursor", "config.json"), ConfigName: "mcpServers"},
+		{ToolName: "neovim", Path: filepath.Join(configDir, "nvim", "init.json"), ConfigName: "mcpServers"},
+		{ToolName: "windsurf", Path: filepath.Join(home, ".codeium", "windsurf", "config.json"), ConfigName: "mcpServers"},
+		{ToolName: "zed", Path: filepath.Join(home, ".config", "zed", "settings.json"), ConfigName: "context_servers"},
+	}
 }
 
 func ServerMap(configPaths []ConfigPath) (map[string]any, error) {
@@ -428,22 +428,26 @@ func ServerMap(configPaths []ConfigPath) (map[string]any, error) {
 }
 
 func SelectServerAndConfig(ctx context.Context, configIsArray bool) (string, []ConfigPath, error) {
-	server := flag.GetString(ctx, "server")
-
 	// Check if the user has specified any client flags
 	configSelected := false
 	for client := range McpClients {
 		configSelected = configSelected || flag.GetBool(ctx, client)
 	}
 
-	// if no cllent is selected, select all clients
-	if !configSelected {
+	// On Windows --config disambiguates installations. Never infer an app
+	// from a different client's file if the requested entry is missing.
+	if !configSelected && (runtime.GOOS != "windows" || !flag.IsSpecified(ctx, "config")) {
 		for client := range McpClients {
 			flag.SetString(ctx, client, "true")
 		}
 	}
 
-	// Get a list of config paths
+	return selectConfiguredServer(ctx, configIsArray)
+}
+
+// selectConfiguredServer uses only the clients and paths selected by the caller.
+func selectConfiguredServer(ctx context.Context, configIsArray bool) (string, []ConfigPath, error) {
+	server := flag.GetString(ctx, "server")
 	configPaths, err := ListConfigPaths(ctx, true)
 	if err != nil {
 		return "", nil, err
@@ -536,10 +540,10 @@ func SelectServerAndConfig(ctx context.Context, configIsArray bool) (string, []C
 
 // UpdateConfig updates the configuration at the specified path with the MCP servers
 func UpdateConfig(ctx context.Context, path string, configKey string, server string, command string, args []string) error {
-	return updateConfig(ctx, path, configKey, server, command, args, true)
+	return updateConfig(ctx, path, configKey, server, command, args, nil)
 }
 
-func updateConfig(ctx context.Context, path string, configKey string, server string, command string, args []string, replace bool) error {
+func updateConfig(ctx context.Context, path string, configKey string, server string, command string, args []string, env map[string]string) error {
 	log.Debugf("Updating configuration at %s", path)
 
 	if configKey == "" {
@@ -565,6 +569,8 @@ func updateConfig(ctx context.Context, path string, configKey string, server str
 		err = unmarshalJSONC(fileData, &configData)
 		if err != nil {
 			return fmt.Errorf("failed to parse existing configuration at %s: %w", path, err)
+		} else if configData == nil {
+			return fmt.Errorf("expected a JSON object in %s", path)
 		} else {
 			log.Debugf("Successfully read existing configuration at %s", path)
 		}
@@ -591,11 +597,6 @@ func updateConfig(ctx context.Context, path string, configKey string, server str
 
 	// Merge the new MCP server with existing ones
 	if _, exists := mcpServers[server]; exists {
-		if !replace {
-			log.Debugf("Keeping existing MCP server: %s", server)
-
-			return nil
-		}
 		log.Debugf("Replacing existing MCP server: %s", server)
 	} else {
 		log.Debugf("Adding new MCP server: %s", server)
@@ -605,6 +606,9 @@ func updateConfig(ctx context.Context, path string, configKey string, server str
 	serverMap := map[string]any{
 		"command": command,
 		"args":    args,
+	}
+	if len(env) > 0 {
+		serverMap["env"] = env
 	}
 
 	// Update the server in the existing map
@@ -726,9 +730,7 @@ type MCPServer struct {
 	Command string   `json:"command"`
 }
 
-func configExtract(config ConfigPath, server string) (map[string]any, error) {
-	// Check if the file exists
-	// Read the configuration file
+func readServerEntry(config ConfigPath, server string) (map[string]any, error) {
 	data, err := os.ReadFile(config.Path)
 	if err != nil {
 		return nil, fmt.Errorf("Error reading file: %v", err)
@@ -750,6 +752,19 @@ func configExtract(config ConfigPath, server string) (map[string]any, error) {
 		return nil, fmt.Errorf("Error finding MCP server configuration: %v", err)
 	}
 
+	return serverConfig, nil
+}
+
+func configExtract(config ConfigPath, server string) (map[string]any, error) {
+	serverConfig, err := readServerEntry(config, server)
+	if err != nil {
+		return nil, err
+	}
+
+	return withServerMetadata(serverConfig), nil
+}
+
+func withServerMetadata(serverConfig map[string]any) map[string]any {
 	args, ok := serverConfig["args"].([]any)
 
 	if ok {
@@ -779,7 +794,7 @@ func configExtract(config ConfigPath, server string) (map[string]any, error) {
 		}
 	}
 
-	return serverConfig, nil
+	return serverConfig
 }
 
 // unmarshalJSONC unmarshals JSONC (JSON with line/block comments and trailing
@@ -798,8 +813,7 @@ func unmarshalJSONC(data []byte, v any) error {
 // mcpChoiceRequired is the error for a selection that can't be prompted for.
 // It adds the hint only when the running command registers flagName.
 //
-// The client hint leaves out --config: when no client flag is set every client
-// is selected, so a --config path adds one more choice instead of making one.
+// Outside Windows a --config path can add a choice instead of making one.
 func mcpChoiceRequired(ctx context.Context, flagName, msg, hint string) error {
 	if prompt.HasFlag(ctx, flagName) {
 		msg += ": " + hint

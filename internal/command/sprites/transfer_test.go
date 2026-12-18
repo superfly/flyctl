@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"os"
@@ -17,6 +18,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	sprites "github.com/superfly/sprites-go"
 	"golang.org/x/crypto/ssh"
 
 	"github.com/superfly/flyctl/internal/flyerr"
@@ -102,8 +104,57 @@ func TestFilePushDoesNotRetryPermanentWriteFailure(t *testing.T) {
 	err := runFilePush(e.ctx, api.session())
 
 	require.ErrorContains(t, err, "invalid path")
+	assert.NotContains(t, err.Error(), "HTTP 400")
 	assert.Equal(t, 1, api.fsWriteAttempts)
 	assert.Empty(t, sp.files)
+}
+
+func TestFilePushTooLarge(t *testing.T) {
+	api := newSpritesAPI(t)
+	api.addSprite("dev")
+	api.failFSWrite = 1
+	api.failFSWriteStatus = http.StatusRequestEntityTooLarge
+	api.failFSWriteBody = `{"error":{"code":"file_too_large","message":"Too large","details":{"max_bytes":1234}}}`
+	src := localTree(t, map[string]string{"sub/blob": strings.Repeat("x", 1235)})
+
+	root, err := filepath.EvalSymlinks(src)
+	require.NoError(t, err)
+
+	e := newEnv(t, newFilePush(), "--sprite", "dev", "--recursive", "--json", src, "/tmp/tree")
+	err = runFilePush(e.ctx, api.session())
+
+	require.ErrorContains(t, err, filepath.Join(root, "sub", "blob"))
+	assert.ErrorContains(t, err, "/tmp/tree/sub/blob")
+	assert.ErrorContains(t, err, "Too large (HTTP 413)")
+	assert.ErrorContains(t, err, "fly-request-id: req-write")
+
+	var pathErr *fs.PathError
+	require.ErrorAs(t, err, &pathErr)
+	assert.Equal(t, "/tmp/tree/sub/blob", pathErr.Path)
+	var apiErr *sprites.APIError
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, "req-write", apiErr.RequestID)
+
+	advice := flyerr.GetErrorSuggestion(err)
+	assert.Contains(t, advice, "1,235 bytes")
+	assert.Contains(t, advice, "at most 1,234 bytes")
+	assert.Contains(t, advice, "split")
+	assert.Equal(t, 1, api.fsWriteAttempts)
+	assert.Empty(t, e.out.String())
+}
+
+func TestFilePushUnrelated413(t *testing.T) {
+	api := newSpritesAPI(t)
+	api.addSprite("dev")
+	api.failFSWrite = 1
+	api.failFSWriteStatus = http.StatusRequestEntityTooLarge
+	api.failFSWriteBody = `{"error":{"code":"other","message":"Request rejected","details":{"max_bytes":2}}}`
+	src := localTree(t, map[string]string{"blob": "abc"})
+
+	e := newEnv(t, newFilePush(), "--sprite", "dev", filepath.Join(src, "blob"), "/tmp/blob")
+	err := runFilePush(e.ctx, api.session())
+	require.ErrorContains(t, err, "Request rejected (HTTP 413)")
+	assert.Empty(t, flyerr.GetErrorSuggestion(err))
 }
 
 func TestFilePushIntoDirectory(t *testing.T) {
@@ -180,8 +231,15 @@ func TestFilePushDirectory(t *testing.T) {
 	api := newSpritesAPI(t)
 	sp := api.addSprite("dev")
 
+	var mkdirStdin string
+	api.exec = func(c *execConn) {
+		mkdirStdin = c.readStdin()
+		c.exit(0)
+	}
+
 	src := localTree(t, map[string]string{"a.txt": "A", "sub/b.txt": "B"})
 	require.NoError(t, os.MkdirAll(filepath.Join(src, "empty", "nested"), 0o755))
+	require.NoError(t, os.MkdirAll(filepath.Join(src, "also empty"), 0o755))
 
 	// Without --recursive a directory is refused.
 	e := newEnv(t, newFilePush(), "--sprite", "dev", src, "/tmp/tree")
@@ -195,10 +253,12 @@ func TestFilePushDirectory(t *testing.T) {
 	assert.Equal(t, map[string]string{"/tmp/tree/a.txt": "A", "/tmp/tree/sub/b.txt": "B"}, remoteFiles(sp))
 
 	// Directories with no files in them are made with mkdir in the sprite,
-	// and no placeholder files are left behind.
+	// named on stdin rather than in the URL, and no placeholder files are
+	// left behind.
 	query := api.lastExecQuery()
 	require.NotNil(t, query)
-	assert.Equal(t, []string{"mkdir", "-p", "--", "/tmp/tree/empty/nested"}, query["cmd"])
+	assert.Equal(t, []string{"xargs", "-0", "-r", "mkdir", "-p", "--"}, query["cmd"])
+	assert.Equal(t, "/tmp/tree/also empty\x00/tmp/tree/empty/nested\x00", mkdirStdin)
 }
 
 func TestFilePushFollowsSymlinksToFiles(t *testing.T) {
@@ -498,6 +558,25 @@ func TestFileEditFromStdin(t *testing.T) {
 	assert.Equal(t, "new contents", string(sp.files["/etc/app.conf"].data))
 	assert.Equal(t, "600", sp.files["/etc/app.conf"].mode, "the file keeps its permissions")
 	assert.Contains(t, e.out.String(), "Updated /etc/app.conf")
+}
+
+func TestFileEditTooLargeWithoutLimit(t *testing.T) {
+	api := newSpritesAPI(t)
+	sp := api.addSprite("dev")
+	sp.putFile("/etc/app.conf", "old", "600")
+	api.failFSWrite = 1
+	api.failFSWriteStatus = http.StatusRequestEntityTooLarge
+	api.failFSWriteBody = `{"error":{"code":"file_too_large"}}`
+
+	e := newEnv(t, newFileEdit(), "--sprite", "dev", "/etc/app.conf")
+	e.in.WriteString("new contents")
+	err := runFileEdit(e.ctx, api.session())
+	require.ErrorContains(t, err, "/etc/app.conf")
+	assert.Equal(t, 1, strings.Count(err.Error(), "HTTP 413"))
+	advice := flyerr.GetErrorSuggestion(err)
+	assert.Contains(t, advice, "12 bytes")
+	assert.NotContains(t, advice, "at most")
+	assert.Equal(t, "old", string(sp.files["/etc/app.conf"].data))
 }
 
 func TestFileEditUnchanged(t *testing.T) {
@@ -805,6 +884,7 @@ func TestProxySSHExec(t *testing.T) {
 	assert.Contains(t, cmd, "--user=sprite")
 	assert.Contains(t, cmd, "--preserve-env=LANG")
 	assert.Equal(t, "echo hi", cmd[len(cmd)-1])
+	assert.Equal(t, sshCommandScript, cmd[len(cmd)-3])
 	assert.Equal(t, []string{"LANG=C"}, query["env"])
 	assert.Empty(t, query.Get("tty"))
 }
@@ -848,10 +928,12 @@ func TestProxySSHShellWithTerminal(t *testing.T) {
 	require.NoError(t, session.Wait())
 	assert.Equal(t, "prompt$ ", stdout.String())
 
-	// With no command, the session is the console wrapper on a terminal.
+	// With no command, the session is the console wrapper, or a login shell
+	// where there is none, on a terminal.
 	query := api.lastExecQuery()
 	assert.Equal(t, "true", query.Get("tty"))
 	assert.Equal(t, consoleCommand, query["cmd"][len(query["cmd"])-1])
+	assert.Equal(t, sshShellScript, query["cmd"][len(query["cmd"])-3])
 	assert.Contains(t, query["env"], "TERM=xterm-256color")
 }
 
@@ -975,6 +1057,143 @@ func TestAPICommand(t *testing.T) {
 	// The token reaches curl in a file, which is gone afterwards.
 	leftovers, _ := filepath.Glob(filepath.Join(os.TempDir(), "fly-sprites-api-*"))
 	assert.Empty(t, leftovers)
+}
+
+// Piped output gets no progress meter on stderr, only the URL line.
+func TestAPICommandHasNoProgressMeter(t *testing.T) {
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("curl is not installed")
+	}
+
+	api := newSpritesAPI(t)
+	api.addSprite("dev")
+
+	e := newEnv(t, newAPI(), "--sprite", "dev", "/checkpoints")
+	require.NoError(t, runAPI(e.ctx, api.session()))
+
+	assert.NotEmpty(t, e.out.String())
+	assert.Equal(t, "URL: "+api.URL+"/v1/sprites/dev/checkpoints\n\n", e.errOut.String())
+
+	// On a terminal curl is run as given. The test's stdout is still a
+	// buffer, so curl, which can't tell, prints its meter.
+	e = newEnv(t, newAPI(), "--sprite", "dev", "/checkpoints")
+	e.ios.SetStdoutTTY(true)
+	require.NoError(t, runAPI(e.ctx, api.session()))
+	assert.Contains(t, e.errOut.String(), "% Total")
+}
+
+// curl's own errors still reach stderr when the progress meter is dropped.
+func TestAPICommandKeepsCurlErrors(t *testing.T) {
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("curl is not installed")
+	}
+
+	// Nothing listens on port 1, so curl's connection is refused.
+	s := newSpritesAPI(t).session()
+	s.APIURL = "http://127.0.0.1:1"
+
+	e := newEnv(t, newAPI(), "/v1/sprites")
+	err := runAPI(e.ctx, s)
+
+	assert.Equal(t, 7, exitCode(t, err))
+	assert.Contains(t, e.errOut.String(), "curl: (7)")
+}
+
+// An HTTP error fails the command, as curl's --fail would, but its body is
+// still printed: it says what went wrong.
+func TestAPICommandFailsOnHTTPErrors(t *testing.T) {
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("curl is not installed")
+	}
+
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"error":"already exists"}`))
+	})
+
+	e := newEnv(t, newAPI(), "/v1/sprites", "-X", "POST", "-d", `{"name":"dev"}`)
+	err := runAPI(e.ctx, testSession(api))
+
+	assert.Equal(t, 22, exitCode(t, err))
+	assert.Equal(t, `{"error":"already exists"}`, e.out.String())
+	assert.Contains(t, e.errOut.String(), "The Sprites API answered with HTTP 409\n")
+
+	// curl's own --fail still works, without the body.
+	e = newEnv(t, newAPI(), "/v1/sprites", "--fail")
+	assert.Equal(t, 22, exitCode(t, runAPI(e.ctx, testSession(api))))
+	assert.Empty(t, e.out.String())
+
+	// A redirect followed to a success is a success.
+	ok := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/sprites" {
+			http.Redirect(w, r, "/v1/sprites/", http.StatusTemporaryRedirect)
+			return
+		}
+
+		writeJSONResponse(w, map[string]any{"sprites": []any{}})
+	})
+
+	e = newEnv(t, newAPI(), "/v1/sprites", "-L", "-i")
+	require.NoError(t, runAPI(e.ctx, testSession(ok)))
+	assert.Contains(t, e.out.String(), `{"sprites":[]}`)
+
+	// One followed to an error is an error: the last status counts.
+	missing := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v1/sprites" {
+			http.Redirect(w, r, "/v1/sprites/", http.StatusTemporaryRedirect)
+			return
+		}
+
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte("gone"))
+	})
+
+	e = newEnv(t, newAPI(), "/v1/sprites", "-L")
+	assert.Equal(t, 22, exitCode(t, runAPI(e.ctx, testSession(missing))))
+	assert.Equal(t, "gone", e.out.String())
+
+	leftovers, _ := filepath.Glob(filepath.Join(os.TempDir(), "fly-sprites-api-*"))
+	assert.Empty(t, leftovers)
+}
+
+func TestLastHTTPStatus(t *testing.T) {
+	for _, tc := range []struct {
+		headers string
+		want    int
+	}{
+		{"HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 404 Not Found\r\nServer: x\r\n\r\n", 404},
+		{"HTTP/2 404\r\ncontent-type: text/plain\r\n\r\n", 404},
+		{"HTTP/1.1 200 Connection established\r\n\r\nHTTP/1.1 403 Forbidden\r\n\r\n", 403},
+		{"HTTP/1.1 302 Found\r\nLocation: /x\r\n\r\nHTTP/2 200\r\n\r\n", 200},
+		{"", 0},
+	} {
+		path := filepath.Join(t.TempDir(), "headers")
+		require.NoError(t, os.WriteFile(path, []byte(tc.headers), 0o600))
+		assert.Equal(t, tc.want, lastHTTPStatus(path), tc.headers)
+	}
+
+	assert.Equal(t, 0, lastHTTPStatus(filepath.Join(t.TempDir(), "missing")))
+}
+
+// A -D of the user's own takes curl's header dump, so the status can't be
+// read and the command keeps curl's status, as before.
+func TestAPICommandUserDumpHeader(t *testing.T) {
+	if _, err := exec.LookPath("curl"); err != nil {
+		t.Skip("curl is not installed")
+	}
+
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	})
+
+	headers := filepath.Join(t.TempDir(), "headers")
+	e := newEnv(t, newAPI(), "/v1/sprites/ghost", "-D", headers)
+	require.NoError(t, runAPI(e.ctx, testSession(api)))
+
+	data, err := os.ReadFile(headers)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), "404")
 }
 
 func TestAPICommandWithoutCurl(t *testing.T) {

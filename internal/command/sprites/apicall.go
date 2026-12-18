@@ -15,6 +15,21 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 )
 
+// sprites2APIVersion is the Sprites API version whose request and reply
+// shapes the services and logs commands use. A request without a version
+// header gets the Sprites 1 shapes, even for a Sprites 2 sprite.
+const sprites2APIVersion = "2026-12-01"
+
+// sprites2APIKey marks a context whose API requests ask for sprites2APIVersion.
+type sprites2APIKey struct{}
+
+// withSprites2API returns ctx with every apiCall, apiStream and getJSON made
+// under it sending the Sprites-Api-Version header for sprites2APIVersion.
+// Use it only for requests to a sprite requireSprites2 has let through.
+func withSprites2API(ctx context.Context) context.Context {
+	return context.WithValue(ctx, sprites2APIKey{}, true)
+}
+
 // apiHeaderTimeout bounds how long apiCall waits for the API to start its
 // reply, so a request the API never answers fails rather than hangs.
 var apiHeaderTimeout = 60 * time.Second
@@ -74,6 +89,9 @@ func (s *session) send(ctx context.Context, client *http.Client, method, path st
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
+	if ctx.Value(sprites2APIKey{}) != nil {
+		req.Header.Set("Sprites-Api-Version", sprites2APIVersion)
+	}
 	propagation.TraceContext{}.Inject(ctx, propagation.HeaderCarrier(req.Header))
 
 	resp, err := client.Do(req)
@@ -101,28 +119,12 @@ func (s *session) getJSON(ctx context.Context, path string, v any) error {
 	return json.NewDecoder(resp.Body).Decode(v)
 }
 
-// apiError describes a failed response. The SDK's parser keeps the status,
-// request ID and rate-limit headers, but misreads two shapes newer endpoints
-// use, so start from it and fix the code and message for those; anything
-// else goes to responseError.
+// apiError uses the SDK's structured error parser and adds CLI context
+// for network policy errors with a rule index or key.
 func apiError(resp *http.Response) error {
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 
 	apiErr := sprites.ParseAPIError(resp, body)
-
-	// The code and message nested under "error".
-	var structured struct {
-		Error struct {
-			Code    string `json:"code"`
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-
-	if apiErr != nil && json.Unmarshal(body, &structured) == nil && (structured.Error.Code != "" || structured.Error.Message != "") {
-		apiErr.ErrorCode, apiErr.Message = structured.Error.Code, structured.Error.Message
-
-		return apiErr
-	}
 
 	// A refused network policy names the rule at fault, by its index in
 	// "rules", and the unknown field, next to a flat code.
@@ -146,9 +148,11 @@ func apiError(resp *http.Response) error {
 		return apiErr
 	}
 
-	resp.Body = io.NopCloser(bytes.NewReader(body))
+	if apiErr != nil {
+		return apiErr
+	}
 
-	return responseError(resp)
+	return fmt.Errorf("the Sprites API returned status %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
 }
 
 // spritePath is the API path of a sprite, or of path below it when path is
@@ -167,18 +171,29 @@ func spritePath(name, path string) string {
 // a request for an operation a Sprites 1 sprite lacks would wake it before
 // failing. A sprite the API does not say a backend for is let through.
 func (s *session) requireSprites2(ctx context.Context, name, what string) error {
-	var info struct {
-		Backend string `json:"backend"`
-	}
-	if err := s.getJSON(ctx, spritePath(name, ""), &info); err != nil {
-		return fmt.Errorf("failed to look up sprite %s: %w", name, err)
+	backend, err := s.spriteBackend(ctx, name)
+	if err != nil {
+		return err
 	}
 
-	if info.Backend == "sprites_1" {
+	if backend == "sprites_1" {
 		return fmt.Errorf("%s is not available for sprite %s, which runs on Sprites 1", what, name)
 	}
 
 	return nil
+}
+
+// spriteBackend returns the backend the API says the sprite runs on,
+// "sprites_1" or "sprites_2", or "" when it doesn't say.
+func (s *session) spriteBackend(ctx context.Context, name string) (string, error) {
+	var info struct {
+		Backend string `json:"backend"`
+	}
+	if err := s.getJSON(ctx, spritePath(name, ""), &info); err != nil {
+		return "", fmt.Errorf("failed to look up sprite %s: %w", name, err)
+	}
+
+	return info.Backend, nil
 }
 
 // requireSprites2Org fails when the organization has never had Sprites 2,

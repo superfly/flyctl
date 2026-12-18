@@ -100,7 +100,7 @@ func runPlace(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	region := flag.GetString(ctx, "region")
+	region := flag.GetRegion(ctx)
 	if region == "" {
 		region = "any"
 	}

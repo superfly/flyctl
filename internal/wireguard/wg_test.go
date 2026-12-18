@@ -31,12 +31,12 @@ func TestStateForOrgChecksSavedPeerOrganization(t *testing.T) {
 			saved := &wg.WireGuardState{Org: savedOrg, Name: "saved-peer", Region: "iad"}
 			viper.Set(flyctl.ConfigWireGuardState, wg.States{"personal-b": saved})
 			creates := 0
-			client := &mock.Client{CreateWireGuardPeerFunc: func(_ context.Context, orgID, region, name, pubkey, network string) (*fly.CreatedWireGuardPeer, error) {
+			client := &mock.Client{GenqClientFunc: addPeerGenq(t, func(_ context.Context, orgID, region, name, pubkey, network string) (*fly.CreatedWireGuardPeer, error) {
 				creates++
 				require.Equal(t, "org-b", orgID)
 				require.Empty(t, network)
 				return &fly.CreatedWireGuardPeer{Peerip: "fdaa:0:2::100"}, nil
-			}}
+			})}
 			got, err := StateForOrg(ctx, client, "org-b", "personal-b", "iad", "fresh-peer", false, "")
 			require.NoError(t, err)
 			require.Equal(t, "personal-b", got.Org)

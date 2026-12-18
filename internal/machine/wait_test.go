@@ -299,7 +299,7 @@ func TestVerifyUpdateAppliedRetriesSlowRead(t *testing.T) {
 			}
 			ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
 			defer cancel()
-			current, err := verifyUpdateApplied(ctx, client, "app", &fly.Machine{Version: "previous"}, &fly.Machine{ID: "m1", Version: "target"}, nil, firstReadTimeout)
+			current, _, err := verifyUpdateApplied(ctx, client, "app", &fly.Machine{Version: "previous"}, &fly.Machine{ID: "m1", Version: "target"}, nil, nil, firstReadTimeout)
 			if version == "target" {
 				if err != nil || current == nil || current.Version != version {
 					t.Fatalf("got machine %v, error %v", current, err)
@@ -388,7 +388,7 @@ func TestWaitForUpdateVerifiesCurrentVersion(t *testing.T) {
 			ctx := flapsutil.NewContextWithClient(t.Context(), client)
 			previous := &fly.Machine{ID: "m1", Version: "previous"}
 			target := &fly.Machine{ID: "m1", Version: "target"}
-			current, err := waitForUpdate(ctx, "app", previous, target, time.Second)
+			current, err := waitForUpdate(ctx, "app", previous, target, time.Second, true)
 
 			if tc.wantError != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
@@ -442,7 +442,7 @@ func TestUpdateWaitAfterReplacingTimeout(t *testing.T) {
 		t.Fatal(err)
 	}
 	target := &fly.Machine{ID: "m1", InstanceID: "accepted", Config: &fly.MachineConfig{Restart: &fly.MachineRestart{Policy: fly.MachineRestartPolicyNo}}}
-	m, err := waitForUpdate(flapsutil.NewContextWithClient(t.Context(), client), "app", &fly.Machine{Version: "previous"}, target, 3*time.Second)
+	m, err := waitForUpdate(flapsutil.NewContextWithClient(t.Context(), client), "app", &fly.Machine{Version: "previous"}, target, 3*time.Second, true)
 	if err != nil || m.State != "started" || waits.Load() != 3 || reads.Load() != 2 {
 		t.Fatalf("machine=%v waits=%d reads=%d err=%v", m, waits.Load(), reads.Load(), err)
 	}

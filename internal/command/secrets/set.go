@@ -57,7 +57,7 @@ func runSet(ctx context.Context) (err error) {
 
 	app, err := tracing.WorkflowStepWithCode(ctx, "lookup_app", tracing.WorkflowErrorAppLookup, func(ctx context.Context) (*flaps.App, error) { return flapsClient.GetApp(ctx, appName) })
 	if err != nil {
-		return err
+		return command.AppLookupError(ctx, appName, err)
 	}
 
 	secrets, err := cmdutil.ParseKVStringsToMap(flag.Args(ctx))

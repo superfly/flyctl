@@ -82,6 +82,9 @@ func StartWorkflowPhase(ctx context.Context, name string) (context.Context, func
 		return ctx, func(error) {}
 	}
 	ctx, span := CMDSpan(ctx, "workflow."+name)
+	if metadata, ok := ctx.Value(sshContextKey{}).(sshContext); ok {
+		span.SetAttributes(metadata.attrs...)
+	}
 	var once sync.Once
 
 	return ctx, func(err error) { once.Do(func() { finishWorkflowSpan(ctx, span, err) }) }
@@ -97,6 +100,7 @@ func WorkflowPhase(ctx context.Context, name string, run func(context.Context) e
 func finishWorkflowSpan(ctx context.Context, span trace.Span, err error) {
 	defer span.End()
 	if err != nil {
+		recordReturnedError(ctx, span, err)
 		recordWireGuardFailure(span, err)
 		code := WorkflowErrorCodeFor(err)
 		span.SetAttributes(attribute.String("workflow.error.code", code.String()))

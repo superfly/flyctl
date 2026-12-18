@@ -25,10 +25,10 @@ func TestCreatedPeerSurvivesRestartAfterSaveRetry(t *testing.T) {
 		ctx := state.WithConfigDirectory(context.Background(), dir)
 		viper.SetConfigFile(state.ConfigFile(ctx))
 		require.NoError(t, viper.ReadInConfig())
-		client := &mock.Client{CreateWireGuardPeerFunc: func(context.Context, string, string, string, string, string) (*fly.CreatedWireGuardPeer, error) {
+		client := &mock.Client{GenqClientFunc: addPeerGenq(t, func(context.Context, string, string, string, string, string) (*fly.CreatedWireGuardPeer, error) {
 			t.Fatal("fresh process attempted a second registration")
 			return nil, nil
-		}}
+		})}
 		got, err := StateForOrg(ctx, client, "org-id", "demo", "iad", "peer", false, "")
 		require.NoError(t, err)
 		require.NotEmpty(t, got.LocalPrivate)
@@ -44,10 +44,10 @@ func TestCreatedPeerSurvivesRestartAfterSaveRetry(t *testing.T) {
 	require.NoError(t, config.SetWireGuardState(state.ConfigFile(ctx), wg.States{}))
 	creates, validations := 0, 0
 	client := &mock.Client{
-		CreateWireGuardPeerFunc: func(context.Context, string, string, string, string, string) (*fly.CreatedWireGuardPeer, error) {
+		GenqClientFunc: addPeerGenq(t, func(context.Context, string, string, string, string, string) (*fly.CreatedWireGuardPeer, error) {
 			creates++
 			return &fly.CreatedWireGuardPeer{Peerip: ip}, nil
-		},
+		}),
 		ValidateWireGuardPeersFunc: func(_ context.Context, ips []string) ([]string, error) {
 			validations++
 			require.Equal(t, []string{ip}, ips)

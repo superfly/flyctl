@@ -13,6 +13,7 @@ import (
 	"github.com/superfly/flyctl/internal/command/launch/plan"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/mock"
+	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
 )
@@ -42,18 +43,41 @@ func TestCreateAppRenamesOnlyWhenTheNameIsTaken(t *testing.T) {
 		createErr  error
 		nameSource string
 		wantRename bool
+		recheckErr error
+		wantErr    error
 	}{
 		{
 			name:       "name_taken status",
+			recheckErr: flapsError(http.StatusForbidden, "unauthorized"),
 			createErr:  flapsError(http.StatusUnprocessableEntity, `{"error":"uniqueness constraint violated","status":"name_taken"}`),
 			nameSource: appNameDerivedFromDir,
 			wantRename: true,
 		},
 		{
 			name:       "legacy message without a status",
+			recheckErr: flapsError(http.StatusUnauthorized, "unauthorized"),
 			createErr:  flapsError(http.StatusUnprocessableEntity, `{"error":"Validation failed: Name has already been taken"}`),
 			nameSource: appNameDerivedFromDir,
 			wantRename: true,
+		},
+		{
+			name:       "still missing after the replication wait",
+			createErr:  flapsError(http.StatusUnprocessableEntity, `{"status":"name_taken"}`),
+			nameSource: appNameDerivedFromDir,
+			recheckErr: flaps.ErrFlapsNotFound,
+		},
+		{
+			name:       "recent app is now visible",
+			createErr:  flapsError(http.StatusUnprocessableEntity, `{"status":"name_taken"}`),
+			nameSource: appNameDerivedFromDir,
+			wantErr:    prompt.ErrNonInteractive,
+		},
+		{
+			name:       "failed recheck cannot justify a second app",
+			createErr:  flapsError(http.StatusUnprocessableEntity, `{"status":"name_taken"}`),
+			nameSource: appNameDerivedFromDir,
+			recheckErr: context.DeadlineExceeded,
+			wantErr:    context.DeadlineExceeded,
 		},
 		{
 			name:       "other failure carrying the taken message",
@@ -72,6 +96,13 @@ func TestCreateAppRenamesOnlyWhenTheNameIsTaken(t *testing.T) {
 			ctx := iostreams.NewContext(context.Background(), ios)
 			ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{})
 			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+				GetAppFunc: func(_ context.Context, name string) (*flaps.App, error) {
+					assert.Equal(t, "my-app", name)
+					if tc.recheckErr != nil {
+						return nil, tc.recheckErr
+					}
+					return &flaps.App{Name: name}, nil
+				},
 				CreateAppFunc: func(_ context.Context, req flaps.CreateAppRequest) (*flaps.App, error) {
 					created = append(created, req.Name)
 					if len(created) == 1 {
@@ -88,16 +119,20 @@ func TestCreateAppRenamesOnlyWhenTheNameIsTaken(t *testing.T) {
 					Plan:       &plan.LaunchPlan{AppName: "my-app", OrgSlug: "personal"},
 					PlanSource: &launchPlanSource{appNameSource: tc.nameSource},
 				},
-				planBuildCache: planBuildCache{appConfig: appconfig.NewConfig()},
+				planBuildCache: planBuildCache{appConfig: appconfig.NewConfig(), tentativeAppName: true},
 				cache:          map[string]any{},
 			}
 
 			app, err := state.createApp(ctx)
 
 			if !tc.wantRename {
-				assert.ErrorIs(t, err, tc.createErr)
+				if tc.wantErr == nil {
+					tc.wantErr = tc.createErr
+				}
+				assert.ErrorIs(t, err, tc.wantErr)
 				assert.Equal(t, []string{"my-app"}, created)
 				assert.Equal(t, "my-app", state.Plan.AppName)
+
 				return
 			}
 			require.NoError(t, err)

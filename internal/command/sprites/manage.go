@@ -16,6 +16,8 @@ import (
 
 	"github.com/spf13/cobra"
 	sprites "github.com/superfly/sprites-go"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/superfly/flyctl/internal/env"
 	"github.com/superfly/flyctl/internal/flag"
@@ -220,6 +222,10 @@ func newDestroy() *cobra.Command {
 
 		long = `Permanently destroy a sprite and all of its data, including its checkpoints.
 This cannot be undone.
+
+A Sprites 2 sprite is deleted in the background, and its name can't be used
+again until that finishes. --wait waits up to 2 minutes for the sprite to be
+gone, and fails if it isn't.
 `
 	)
 
@@ -231,6 +237,10 @@ This cannot be undone.
 	flag.Add(cmd,
 		flag.Yes(),
 		flag.JSONOutput(),
+		flag.Bool{
+			Name:        "wait",
+			Description: "Wait for the sprite to be gone, so that its name can be used again",
+		},
 		// --force comes from the standalone sprite CLI, so it still works, but
 		// it's hidden: on fly machine destroy, --force kills a running
 		// Machine rather than skipping the prompt.
@@ -268,6 +278,12 @@ func runDestroy(ctx context.Context, s *session) error {
 		}
 	}
 
+	// Record intent only after confirmation. A missing target fails this
+	// command, unlike an idempotent cleanup of a trial Sprite.
+	trace.SpanFromContext(ctx).SetAttributes(
+		attribute.String("sprites.delete.intent", "explicit"),
+		attribute.Bool("sprites.delete.accept_absent", false),
+	)
 	if err := s.Client.DeleteSprite(ctx, name); err != nil {
 		return fmt.Errorf("failed to destroy sprite: %w", err)
 	}
@@ -282,6 +298,12 @@ func runDestroy(ctx context.Context, s *session) error {
 		}
 	}
 
+	if flag.GetBool(ctx, "wait") {
+		if err := awaitDestroyed(ctx, s, name); err != nil {
+			return err
+		}
+	}
+
 	if jsonOutput(ctx) {
 		return writeJSON(io.Out, struct {
 			Sprite    string `json:"sprite"`
@@ -292,6 +314,89 @@ func runDestroy(ctx context.Context, s *session) error {
 	fmt.Fprintf(io.Out, "%s Sprite %s destroyed\n", colorize.SuccessIcon(), colorize.Bold(name))
 
 	return nil
+}
+
+var (
+	// destroyWait is how long destroy --wait waits for a sprite to be gone.
+	destroyWait = 2 * time.Minute
+
+	// destroyPollInterval is how often destroy checks whether it is.
+	destroyPollInterval = time.Second
+)
+
+// awaitDestroyed waits until a sprite whose destroy the API accepted is gone.
+// Sprites 2 deletes in the background: until that finishes, the sprite is
+// still there with the status "deleting", and its name can't be used again. It
+// returns an error if the sprite isn't seen to be gone within destroyWait, or
+// if the API refuses to say, as with a token that may destroy but not read it.
+func awaitDestroyed(ctx context.Context, s *session, name string) error {
+	waitCtx, cancel := context.WithTimeout(ctx, destroyWait)
+	defer cancel()
+
+	// lastErr is the failure of the last check that ended before the wait
+	// did, reported if the wait runs out.
+	var lastErr error
+
+	for waiting := false; ; {
+		var info struct {
+			Status string `json:"status"`
+		}
+		err := s.getJSON(waitCtx, spritePath(name, ""), &info)
+		if waitCtx.Err() == nil {
+			lastErr = err
+		}
+
+		// A sprite that isn't being deleted is a new one with the same name.
+		if err == nil && info.Status != "deleting" {
+			return nil
+		}
+
+		var apiErr *sprites.APIError
+		if errors.As(err, &apiErr) {
+			switch status := apiErr.StatusCode; {
+			case status == http.StatusNotFound:
+				return nil
+			case status < 500 && status != http.StatusTooManyRequests:
+				return fmt.Errorf("the API accepted the destroy of sprite %s, but flyctl could not check that it is gone: %w", name, err)
+			}
+		}
+
+		// A failure that isn't an answer from the API, such as a certificate
+		// error or a host that doesn't exist, won't pass on a retry. The end of
+		// the wait itself is reported below.
+		if err != nil && apiErr == nil && waitCtx.Err() == nil && !isRetryable(err) {
+			return fmt.Errorf("the API accepted the destroy of sprite %s, but flyctl could not check that it is gone: %w", name, err)
+		}
+
+		if err == nil && !waiting {
+			waiting = true
+			fmt.Fprintf(progressOut(ctx), "Sprite %s is being deleted; waiting for it to finish...\n", name)
+		}
+
+		// Any other failure may pass, so it is tried again.
+		select {
+		case <-waitCtx.Done():
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+
+			check := "fly sprites info " + name
+			if s.Org != "" {
+				check += " --org " + s.Org
+			}
+
+			msg := fmt.Sprintf("the API accepted the destroy of sprite %s, but it was not seen to finish within %s", name, destroyWait)
+			if lastErr != nil {
+				msg += fmt.Sprintf("; the last check failed: %v", lastErr)
+			}
+
+			return flyerr.WithSuggestion(
+				errors.New(msg),
+				"The delete continues without flyctl. Check on it with '"+check+"'.",
+			)
+		case <-time.After(retryWait(err, destroyPollInterval)):
+		}
+	}
 }
 
 // printCancelled says a declined command did nothing: on stdout, unless
@@ -491,6 +596,7 @@ func runInfo(ctx context.Context, s *session) error {
 		out := infoJSON{spriteJSON: spriteToJSON(sprite)}
 		if reach != nil {
 			out.Discovery, out.ServiceGrants = reach.discovery, reach.grants
+			out.SpendLimit = reach.spendLimit
 
 			if reach.connectors != nil {
 				out.Connectors = &reach.connectors
@@ -514,7 +620,7 @@ func runInfo(ctx context.Context, s *session) error {
 	field("Name", sprite.Name())
 	field("Organization", org)
 	field("ID", sprite.ID)
-	field("Status", sprite.Status)
+	field("Status", statusText(sprite.Status, sprite.StopReason))
 	field("Runtime version", s.Client.SpriteVersion())
 
 	if !sprite.CreatedAt.IsZero() {
@@ -533,6 +639,12 @@ func runInfo(ctx context.Context, s *session) error {
 	}
 
 	field("Labels", strings.Join(sprite.Labels, ", "))
+
+	if reach != nil && reach.spendLimit != nil {
+		limit, month := reach.spendLimit.describe(sprite.Name())
+		field("Spend limit", limit)
+		field("This month", month)
+	}
 
 	if reach != nil {
 		printReach(io.Out, reach)
@@ -921,7 +1033,9 @@ func runConfigUpdate(ctx context.Context, s *session) error {
 	// Resources and the access policy go first, in a request of their own:
 	// the API answers them with a stream rather than the sprite, and is
 	// likelier to refuse them, which then leaves the sprite unchanged. So is
-	// a Sprites 1 sprite.
+	// a Sprites 1 sprite. They can't share a request with url_settings
+	// anyway: given url_settings, the API applies only those. If the second
+	// request fails, the error names what the first one changed.
 	var resources json.RawMessage
 	if config != nil || access != nil {
 		if err := s.requireSprites2(ctx, name, "changing resources, idle or access settings"); err != nil {
@@ -968,7 +1082,9 @@ func runConfigUpdate(ctx context.Context, s *session) error {
 		resp, err := s.apiCall(ctx, http.MethodPut, spritePath(name, ""), body)
 		if err != nil {
 			if config != nil || access != nil {
-				return fmt.Errorf("updated sprite %s's resources or access policy, but failed to update its other settings: %w", name, err)
+				return fmt.Errorf("updated sprite %s's %s, but failed to update its %s: %w",
+					name, settingNames(config != nil, "resources", access != nil, "access settings"),
+					settingNames(body["labels"] != nil, "labels", body["url_settings"] != nil, "URL settings"), err)
 			}
 
 			return fmt.Errorf("failed to update sprite: %w", err)
@@ -1001,6 +1117,19 @@ func runConfigUpdate(ctx context.Context, s *session) error {
 	}
 
 	return nil
+}
+
+// settingNames names the settings of a sprite update that are set, a and b,
+// such as "resources", "access settings" or "resources and access settings".
+func settingNames(hasA bool, a string, hasB bool, b string) string {
+	switch {
+	case hasA && hasB:
+		return a + " and " + b
+	case hasA:
+		return a
+	default:
+		return b
+	}
 }
 
 // hasColdStartResources reports whether config changes a resource that only

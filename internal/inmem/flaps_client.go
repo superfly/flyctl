@@ -221,6 +221,10 @@ func (m *FlapsClient) GetPlacements(ctx context.Context, req *flaps.GetPlacement
 	panic("TODO")
 }
 
+func (m *FlapsClient) GetMachineVersion(ctx context.Context, appName, machineID, version string, out any) error {
+	return fmt.Errorf("GetMachineVersion is not implemented")
+}
+
 func (m *FlapsClient) GetProcesses(ctx context.Context, appName, machineID string) (fly.MachinePsResponse, error) {
 	return nil, nil // TODO
 }
@@ -400,5 +404,9 @@ func (m *FlapsClient) Wait(ctx context.Context, appName string, machineID string
 }
 
 func (m *FlapsClient) WaitForApp(ctx context.Context, name string) error {
+	panic("TODO")
+}
+
+func (m *FlapsClient) UpdateCertificate(ctx context.Context, appName, hostname string, req fly.UpdateCertificateRequest) (*fly.CertificateDetailResponse, error) {
 	panic("TODO")
 }

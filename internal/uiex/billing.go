@@ -203,7 +203,7 @@ func (c *Client) GetBillingUsage(ctx context.Context, orgSlug string, q BillingU
 
 		return &out, 0, nil
 	case http.StatusAccepted:
-		return nil, retryAfter(res, 5*time.Second), nil
+		return nil, retryAfter(res.Header, 5*time.Second), nil
 	default:
 		return nil, 0, billingError(res)
 	}
@@ -310,13 +310,13 @@ func billingError(res *billingResponse) error {
 		StatusCode: res.StatusCode,
 		Message:    message,
 		Link:       out.Link,
-		RetryAfter: retryAfter(res, 0),
+		RetryAfter: retryAfter(res.Header, 0),
 		NoAccess:   noAccess,
 	}
 }
 
-func retryAfter(res *billingResponse, fallback time.Duration) time.Duration {
-	if seconds, err := strconv.Atoi(res.Header.Get("Retry-After")); err == nil && seconds > 0 {
+func retryAfter(header http.Header, fallback time.Duration) time.Duration {
+	if seconds, err := strconv.Atoi(header.Get("Retry-After")); err == nil && seconds > 0 {
 		return time.Duration(min(seconds, 3600)) * time.Second
 	}
 	return fallback

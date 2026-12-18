@@ -3,9 +3,11 @@ package scanner
 import (
 	"encoding/json"
 	"fmt"
+	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -57,12 +59,6 @@ func configureDjango(sourceDir string, config *ScannerConfig) (*SourceInfo, erro
 				},
 			},
 		},
-		Statics: []Static{
-			{
-				GuestPath: "/code/static",
-				UrlPrefix: "/static/",
-			},
-		},
 		SkipDeploy:     false,
 		ConsoleCommand: "/code/manage.py shell",
 	}
@@ -91,13 +87,35 @@ func configureDjango(sourceDir string, config *ScannerConfig) (*SourceInfo, erro
 				// it is required to have Major, Minor and Patch (e.g. 3.12.0) to be able to use GT
 				// but only Major and Minor (e.g. 3.12) is used in the Dockerfile
 				if userVersion.GTE(supportedVersion) {
-					v, err := semver.Parse(pythonFullVersion)
-					if err == nil {
-						pythonVersion = fmt.Sprintf("%d.%d", v.Major, v.Minor)
+					// The python3 on PATH is often the system one, not the one
+					// the project uses: macOS still ships 3.9. Don't build on
+					// it when the Django this project asks for can't be
+					// installed there.
+					depsFile := "pyproject.toml"
+					switch {
+					case pipfileHasDjango && checksPass(sourceDir, fileExists("Pipfile.lock")):
+						depsFile = "Pipfile"
+					case pyprojectHasDjango && (legacyPoetry || checksPass(sourceDir, fileExists("poetry.lock"))):
+					case requirementsHasDjango:
+						depsFile = "requirements.txt"
+					case pipfileHasDjango:
+						depsFile = "Pipfile"
 					}
-					s.Notice += fmt.Sprintf(`
+					djangoVersion, djangoPython := djangoRequiredPython(filepath.Join(sourceDir, depsFile))
+					if djangoPython != nil && userVersion.LT(*djangoPython) {
+						s.Notice += fmt.Sprintf(`
+[WARNING] It looks like you have Python %s installed, but Django %s needs Python %d.%d or newer. Using Python %s to build your image instead.
+Make sure to update the Dockerfile to use an image that is compatible with the Python version you are using.
+`, pythonFullVersion, djangoVersion, djangoPython.Major, djangoPython.Minor, pythonVersion)
+					} else {
+						v, err := semver.Parse(pythonFullVersion)
+						if err == nil {
+							pythonVersion = fmt.Sprintf("%d.%d", v.Major, v.Minor)
+						}
+						s.Notice += fmt.Sprintf(`
 %s Python %s was detected. 'python:%s-slim' image will be set in the Dockerfile.
 `, aurora.Faint("[INFO]"), pythonFullVersion, pythonVersion)
+					}
 				} else {
 					s.Notice += fmt.Sprintf(`
 %s It looks like you have Python %s installed, but it has reached its end of support. Using Python %s to build your image instead.
@@ -232,27 +250,10 @@ This module is used on Dockerfile to start the Daphne server process.
 		}
 	}
 
-	// check if settings.py file exists
-	allSettingsFiles, err := zglob.Glob(`./**/settings.py`)
-
-	if err == nil && len(allSettingsFiles) == 0 {
-		// if no settings.py files are found, check if any *prod*.py (e.g. production.py, prod.py, settings_prod.py) exists in 'settings/' folder
-		allSettingsFiles, err = zglob.Glob(`./**/settings/*prod*.py`)
+	settingsFiles, err := djangoSettingsFiles(sourceDir, "**/settings.py")
+	if err == nil && len(settingsFiles) == 0 {
+		settingsFiles, err = djangoSettingsFiles(sourceDir, "**/settings/*prod*.py")
 	}
-	var settingsFiles []string
-	if err == nil && len(allSettingsFiles) > 0 {
-		for _, settingsFile := range allSettingsFiles {
-			// When using a virtual environment to manage the dependencies (e.g. venv),
-			// the 'site-packages/' folder is created within the virtual environment
-			// folder. This folder contains all the (dependencies) packages installed
-			// within the virtual environment.
-			// Exclude dependencies matches that contain 'site-packages'.
-			if !strings.Contains(settingsFile, "site-packages") {
-				settingsFiles = append(settingsFiles, settingsFile)
-			}
-		}
-	}
-
 	if err == nil && len(settingsFiles) > 0 {
 		settingsFilesLen := len(settingsFiles)
 		// check if multiple settings.py files were found; warn the user it's not recommended and what to do instead
@@ -267,10 +268,24 @@ Instead, you can have a 'settings/' folder with the settings files according to 
 In this case, you can specify which settings file to use when running the Django application by setting the 'DJANGO_SETTINGS_MODULE' environment variable to the corresponding settings file.
 `, strings.Join(settingsFiles, ", "))
 		}
-		// check if STATIC_ROOT setting is set in ANY of the settings.py files
 		for _, settingsPath := range settingsFiles {
-			// in production, you must define a STATIC_ROOT directory where collectstatic will copy them.
-			if checksPass(sourceDir, dirContains(settingsPath, "STATIC_ROOT")) {
+			data, err := os.ReadFile(filepath.Join(sourceDir, settingsPath))
+			if err != nil {
+				continue
+			}
+
+			// A dynamic STATIC_ROOT still needs collectstatic, even when we
+			// can't tell fly.toml where to serve the result from.
+			settings := djangoComments.ReplaceAllString(string(data), "")
+			if djangoRootSetting.MatchString(settings) {
+				if settingsFilesLen == 1 && !config.HasStatics {
+					if guestPath := djangoStaticPath(settingsPath, settings); guestPath != "" {
+						s.Statics = []Static{{GuestPath: guestPath, UrlPrefix: "/static/"}}
+					}
+				}
+				if !config.HasStatics && len(s.Statics) == 0 {
+					s.Notice += "Could not determine the path to STATIC_ROOT, so fly launch skipped [[statics]]. To serve these files with Fly, add a [[statics]] entry to fly.toml.\n"
+				}
 				vars["collectStatic"] = true
 				s.DeployDocs = s.DeployDocs + fmt.Sprintf(`
 'STATIC_ROOT' setting was detected in '%s'!
@@ -381,4 +396,223 @@ For detailed documentation, see https://fly.dev/docs/django/
 	s.Runtime = plan.RuntimeStruct{Language: "python", Version: pythonVersion}
 
 	return s, nil
+}
+
+// djangoRequiredPython returns the Django major version that depsFile (the
+// requirements.txt, pyproject.toml or Pipfile the image installs from) asks
+// for, and the oldest Python that version can be installed on.
+//
+// The Python is nil unless the file has exactly one plain Django requirement
+// with a lower bound of Django 5 or later. Anything less certain (no version,
+// only an upper bound, environment markers, several entries) leaves the
+// image as it was.
+// https://docs.djangoproject.com/en/dev/faq/install/#what-python-version-can-i-use-with-django
+func djangoRequiredPython(depsFile string) (string, *semver.Version) {
+	var specs []string
+	var ok bool
+	if filepath.Base(depsFile) == "requirements.txt" {
+		specs, ok = djangoRequirementsTxtSpecs(depsFile)
+	} else {
+		specs, ok = djangoTomlSpecs(depsFile)
+	}
+	// Poetry's "^5.0 || ^4.2" allows either range; we don't work out which
+	// one the local Python would get.
+	if !ok || len(specs) != 1 || strings.Contains(specs[0], "|") {
+		return "", nil
+	}
+
+	major := 0
+	for _, clause := range strings.Split(specs[0], ",") {
+		if m := djangoLowerBound.FindStringSubmatch(strings.TrimSpace(clause)); m != nil {
+			if n, err := strconv.Atoi(m[1]); err == nil && n > major {
+				major = n
+			}
+		}
+	}
+
+	switch {
+	case major >= 6:
+		return strconv.Itoa(major), &semver.Version{Major: 3, Minor: 12}
+	case major == 5:
+		return strconv.Itoa(major), &semver.Version{Major: 3, Minor: 10}
+	}
+
+	return "", nil
+}
+
+// djangoLowerBound matches a version clause that sets a minimum: "==6.0",
+// "~=5.1", ">=5.2", ">5", Poetry's "^5.1" and "~5.1", or a bare "6.0".
+var djangoLowerBound = regexp.MustCompile(`^(?:===?|~=|>=?|\^|~)?\s*v?(\d+)`)
+
+// djangoPEP508 matches a PEP 508 requirement on Django itself and captures
+// what follows the name and any extras. The name has to end there, so that
+// "django-environ" and "django_filter" don't match.
+var djangoPEP508 = regexp.MustCompile(`(?i)^django\s*(?:\[[^\]]*\])?\s*(?:$|([(=~<>!;@].*)$)`)
+
+// djangoPEP508Spec returns the version specifier of a requirement string. It
+// reports found=false when the string is for another package, and
+// plain=false when the requirement has an environment marker or a direct
+// URL, which we don't evaluate.
+func djangoPEP508Spec(requirement string) (spec string, found, plain bool) {
+	m := djangoPEP508.FindStringSubmatch(strings.TrimSpace(requirement))
+	if m == nil {
+		return "", false, false
+	}
+	if strings.ContainsAny(m[1], ";@") {
+		return "", true, false
+	}
+
+	return strings.Trim(m[1], "() \t"), true, true
+}
+
+var requirementsComment = regexp.MustCompile(`(?:^|\s)#.*$`)
+var requirementsOption = regexp.MustCompile(`\s--\S.*$`)
+
+func djangoRequirementsTxtSpecs(file string) ([]string, bool) {
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return nil, false
+	}
+
+	var specs []string
+	for _, line := range strings.Split(string(data), "\n") {
+		line = requirementsComment.ReplaceAllString(strings.TrimRight(line, "\r"), "")
+		line = strings.TrimSuffix(strings.TrimSpace(requirementsOption.ReplaceAllString(line, "")), "\\")
+		spec, found, plain := djangoPEP508Spec(line)
+		if !found {
+			continue
+		}
+		if !plain {
+			return nil, false
+		}
+		specs = append(specs, spec)
+	}
+
+	return specs, true
+}
+
+// djangoTomlSpecs reads the Django requirement from a pyproject.toml
+// (PEP 621 or Poetry) or a Pipfile.
+func djangoTomlSpecs(file string) ([]string, bool) {
+	doc, err := readTomlFile(file)
+	if err != nil {
+		return nil, false
+	}
+
+	var specs []string
+
+	// Poetry's [tool.poetry.dependencies] and Pipenv's [packages] map the
+	// package name to a version string or to a table with a version.
+	tool, _ := doc["tool"].(map[string]any)
+	poetry, _ := tool["poetry"].(map[string]any)
+	for _, table := range []any{poetry["dependencies"], doc["packages"]} {
+		deps, _ := table.(map[string]any)
+		for name, value := range deps {
+			if !strings.EqualFold(name, "django") {
+				continue
+			}
+			switch v := value.(type) {
+			case string:
+				specs = append(specs, v)
+			case map[string]any:
+				version, isString := v["version"].(string)
+				if !isString || v["markers"] != nil || v["python"] != nil {
+					return nil, false
+				}
+				specs = append(specs, version)
+			default:
+				return nil, false
+			}
+		}
+	}
+
+	project, _ := doc["project"].(map[string]any)
+	dependencies, _ := project["dependencies"].([]any)
+	for _, dependency := range dependencies {
+		requirement, _ := dependency.(string)
+		spec, found, plain := djangoPEP508Spec(requirement)
+		if !found {
+			continue
+		}
+		if !plain {
+			return nil, false
+		}
+		specs = append(specs, spec)
+	}
+
+	return specs, true
+}
+
+// Match relative to the build context, which can differ from the current
+// directory when launching with --path.
+func djangoSettingsFiles(sourceDir, pattern string) ([]string, error) {
+	glob, err := zglob.New(pattern)
+	if err != nil {
+		return nil, err
+	}
+
+	var files []string
+	err = fs.WalkDir(os.DirFS(sourceDir), ".", func(name string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() && entry.Name() == "site-packages" {
+			return fs.SkipDir
+		}
+		if !entry.IsDir() && glob.Match(name) {
+			files = append(files, filepath.FromSlash(name))
+		}
+
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return files, nil
+}
+
+const djangoRootPath = `BASE_DIR\s*/\s*["']([\w./-]+)["']`
+
+var (
+	djangoComments     = regexp.MustCompile(`(?s)""".*?"""|'''.*?'''|#[^\n]*`)
+	djangoRootSetting  = regexp.MustCompile(`\bSTATIC_ROOT\b`)
+	djangoPathSettings = regexp.MustCompile(`(?m)(?:^|[:;])[ \t]*(?:BASE_DIR|STATIC_ROOT)\b.*$`)
+	djangoBaseDir      = regexp.MustCompile(`^BASE_DIR\s*=\s*Path\(__file__\)\.resolve\(\)\.parent\.parent\s*$`)
+	djangoLegacyBase   = regexp.MustCompile(`^BASE_DIR\s*=\s*os\.path\.dirname\(os\.path\.dirname\(os\.path\.abspath\(__file__\)\)\)\s*$`)
+	djangoRootDir      = regexp.MustCompile(`^STATIC_ROOT\s*=\s*` + djangoRootPath + `\s*$`)
+	djangoStringRoot   = regexp.MustCompile(`^STATIC_ROOT\s*=\s*str\(` + djangoRootPath + `\)\s*$`)
+	djangoJoinedRoot   = regexp.MustCompile(`^STATIC_ROOT\s*=\s*os\.path\.join\(BASE_DIR,\s*["']([\w./-]+)["']\)\s*$`)
+)
+
+// Only infer a directory for the standard Django BASE_DIR and a literal
+// subdirectory. Never import settings.py or evaluate project code.
+func djangoStaticPath(settingsPath, settings string) string {
+	assignments := djangoPathSettings.FindAllString(settings, 3)
+	if len(assignments) != 2 || filepath.Dir(settingsPath) == "." {
+		return ""
+	}
+	pathBase := djangoBaseDir.MatchString(assignments[0])
+	if !pathBase && !djangoLegacyBase.MatchString(assignments[0]) {
+		return ""
+	}
+	match := djangoJoinedRoot.FindStringSubmatch(assignments[1])
+	if match == nil && pathBase {
+		match = djangoRootDir.FindStringSubmatch(assignments[1])
+		if match == nil {
+			match = djangoStringRoot.FindStringSubmatch(assignments[1])
+		}
+	}
+	if match == nil {
+		return ""
+	}
+	dir := strings.TrimSuffix(match[1], "/")
+	if dir == "." || !fs.ValidPath(dir) {
+		return ""
+	}
+
+	// COPY . /code preserves the directory containing the project package.
+	project := filepath.Dir(filepath.Dir(settingsPath))
+
+	return path.Join("/code", filepath.ToSlash(project), dir)
 }

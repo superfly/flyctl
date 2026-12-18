@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	"github.com/superfly/flyctl/internal/logger"
 )
 
@@ -106,6 +107,28 @@ func TestUnmarshalJSONC(t *testing.T) {
 			t.Fatal("expected error for malformed input, got nil")
 		}
 	})
+}
+
+func TestUpdateConfigDoesNotReplaceUnreadableConfig(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("file modes are not meaningful on windows")
+	}
+
+	path := filepath.Join(t.TempDir(), "mcp.json")
+	contents := []byte(`{"mcpServers":{"other":{"command":"other"}},"unrelated":true}`)
+	require.NoError(t, os.WriteFile(path, contents, 0o600))
+	require.NoError(t, os.Chmod(path, 0o200))
+	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
+	if _, err := os.ReadFile(path); err == nil {
+		t.Skip("this user can read write-only files")
+	}
+
+	err := UpdateConfig(t.Context(), path, "mcpServers", "app", "flyctl", []string{"mcp", "proxy", "--url", "https://app.fly.dev"})
+	require.ErrorContains(t, err, "failed to read existing configuration")
+	require.NoError(t, os.Chmod(path, 0o600))
+	after, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, contents, after)
 }
 
 func TestUpdateConfig_writesConfigAt0600_freshFile(t *testing.T) {

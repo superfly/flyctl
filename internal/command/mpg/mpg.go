@@ -56,6 +56,7 @@ organization, use ` + "`fly postgres`" + `.`
 		newRestore(),
 		newFork(),
 		newDatabases(),
+		newQueries(),
 		newUsers(),
 		newMaintenanceWindow(),
 	)
@@ -278,6 +279,10 @@ func managedClusterFromMachinesAPISummary(cluster flaps.ManagedPostgresClusterSu
 }
 
 func attachedAppsFromMachinesAPI(apps []flaps.ManagedPostgresAttachedApp) []mpg.AttachedApp {
+	if apps == nil {
+		return nil
+	}
+
 	result := make([]mpg.AttachedApp, 0, len(apps))
 	for _, app := range apps {
 		result = append(result, mpg.AttachedApp{Name: app.Name})

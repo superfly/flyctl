@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -15,7 +16,10 @@ import (
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/propagation"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flyerr"
@@ -32,7 +36,7 @@ func TestCommandTree(t *testing.T) {
 		"logs", "services",
 		"fork",
 		"automations", "grants",
-		"usage", "labels", "ssh-keys",
+		"usage", "labels", "spend-limit", "ssh-keys",
 	}
 
 	var got []string
@@ -611,11 +615,20 @@ func TestListWatchStopsWhenCancelled(t *testing.T) {
 	assert.Contains(t, e.out.String(), "Press Ctrl+C to stop")
 }
 
+// Ensure a missing target records strict delete intent without exporting the Sprite name.
 func TestDestroyUnknownSprite(t *testing.T) {
 	api := newSpritesAPI(t)
 
 	e := newEnv(t, newDestroy(), "--force", "ghost")
-	require.ErrorContains(t, runDestroy(e.ctx, api.session()), "failed to destroy sprite")
+	recording := tracetest.NewSpanRecorder()
+	tp := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recording))
+	ctx, span := tp.Tracer("test").Start(e.ctx, "cmd.sprites.destroy")
+	require.ErrorContains(t, runDestroy(ctx, api.session()), "failed to destroy sprite")
+	span.End()
+	attrs := recording.Ended()[0].Attributes()
+	assert.Contains(t, attrs, attribute.String("sprites.delete.intent", "explicit"))
+	assert.Contains(t, attrs, attribute.Bool("sprites.delete.accept_absent", false))
+	assert.NotContains(t, fmt.Sprint(attrs), "ghost")
 }
 
 func TestDestroyKeepsParentDirectorySpriteFile(t *testing.T) {
@@ -694,4 +707,61 @@ func TestSpriteFlagSkipsOrgCheckWithEnvToken(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "other", name)
 	assert.Empty(t, api.requested())
+}
+
+// The SDK's list drops each sprite's labels, so --json read them as missing.
+func TestListJSONKeepsLabels(t *testing.T) {
+	api := newSpritesAPI(t)
+	api.addSprite("alpha").info["labels"] = []string{"env:prod", "team:web"}
+	api.addSprite("beta")
+
+	e := newEnv(t, newList(), "--json")
+	require.NoError(t, runList(e.ctx, api.session()))
+
+	var out struct {
+		Sprites []struct {
+			Name   string   `json:"name"`
+			Labels []string `json:"labels"`
+		} `json:"sprites"`
+	}
+	require.NoError(t, json.Unmarshal(e.out.Bytes(), &out))
+	require.Len(t, out.Sprites, 2)
+	assert.Equal(t, []string{"env:prod", "team:web"}, out.Sprites[0].Labels)
+	assert.Nil(t, out.Sprites[1].Labels)
+}
+
+// The listing follows continuation tokens, as the SDK's did.
+func TestListFollowsPages(t *testing.T) {
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Query().Get("continuation_token") == "" {
+			writeJSONResponse(w, map[string]any{
+				"sprites":                 []map[string]any{{"name": "alpha", "status": "running", "labels": []string{"a"}}},
+				"org":                     map[string]any{"name": "acme", "running": 1, "running_limit": 10},
+				"has_more":                true,
+				"next_continuation_token": "page2",
+			})
+
+			return
+		}
+
+		writeJSONResponse(w, map[string]any{
+			"sprites": []map[string]any{{"name": "beta", "status": "cold", "labels": []string{"b"}}},
+			"org":     map[string]any{"name": "ignored"},
+		})
+	})
+
+	e := newEnv(t, newList(), "--json", "--prefix", "a b")
+	require.NoError(t, runList(e.ctx, testSession(api)))
+
+	assert.Equal(t, []string{
+		"GET /v1/sprites?max_results=100&prefix=a+b",
+		"GET /v1/sprites?continuation_token=page2&max_results=100&prefix=a+b",
+	}, api.requests)
+
+	var out listJSON
+	require.NoError(t, json.Unmarshal(e.out.Bytes(), &out))
+	require.Len(t, out.Sprites, 2)
+	assert.Equal(t, []string{"a"}, out.Sprites[0].Labels)
+	assert.Equal(t, []string{"b"}, out.Sprites[1].Labels)
+	assert.Equal(t, "acme", out.Org.Name, "the first page's totals")
 }

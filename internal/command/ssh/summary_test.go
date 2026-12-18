@@ -3,6 +3,8 @@ package ssh
 import (
 	"context"
 	"errors"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"net/http"
 	"testing"
 
@@ -18,6 +20,7 @@ import (
 	"github.com/superfly/flyctl/iostreams"
 )
 
+// Ensure the terminal confirmation is distinct from retried rate limits and stale summary data.
 func TestSelectMachineAfterListRateLimit(t *testing.T) {
 	for _, tc := range []struct {
 		name, message                 string
@@ -92,7 +95,30 @@ func TestSelectMachineAfterListRateLimit(t *testing.T) {
 					return &current, nil
 				},
 			}
+			recorder := tracetest.NewSpanRecorder()
+			provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+			ctx, span := provider.Tracer("test").Start(ctx, "select_machine")
 			got, err := selectMachine(flapsutil.NewContextWithClient(ctx, client), &flaps.App{Name: "demo"})
+			span.End()
+			attrs := map[string]any{}
+			for _, a := range recorder.Ended()[0].Attributes() {
+				attrs[string(a.Key)] = a.Value.AsInterface()
+			}
+			want := map[string]any{}
+			if gets > 0 {
+				want["ssh.machine_lookup.confirmation_attempts"] = int64(gets)
+				switch {
+				case tc.getRateLimits == 3:
+					want["ssh.machine_lookup.result"] = "confirmation_error"
+					want["ssh.machine_lookup.http_status_code"] = int64(429)
+				case tc.getStatus != 0:
+					want["ssh.machine_lookup.result"] = "confirmation_error"
+					want["ssh.machine_lookup.http_status_code"] = int64(tc.getStatus)
+				case !tc.wantSuccess:
+					want["ssh.machine_lookup.result"] = "summary_mismatch"
+				}
+			}
+			require.Equal(t, want, attrs)
 			if tc.wantSummary {
 				require.Equal(t, 1, summaries)
 				if tc.staleNegative {

@@ -127,16 +127,13 @@ func run(ctx context.Context) error {
 func setupLogger(path string) (logger *log.Logger, close func(), err error) {
 	var out io.Writer
 	if path != "" {
-		f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0o600)
+		w, closeFile, err := openAgentLog(path, defaultMaxAgentLogBytes)
 		if err != nil {
 			return nil, nil, err
 		}
 
-		out = io.MultiWriter(os.Stdout, f)
-		close = func() {
-			_ = f.Sync()
-			_ = f.Close()
-		}
+		out = io.MultiWriter(os.Stdout, w)
+		close = closeFile
 	} else {
 		out = os.Stdout
 		close = func() {}

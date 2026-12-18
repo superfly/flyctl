@@ -7,6 +7,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
+	"github.com/superfly/flyctl/internal/projectfile"
 )
 
 // Usual Config response for fly.GetConfig GQL call
@@ -123,6 +124,7 @@ func TestFromDefinition(t *testing.T) {
 				},
 			},
 		},
+		projectDir:       projectfile.Directory{StoredRelease: true},
 		configFilePath:   "--config path unset--",
 		defaultGroupName: "app",
 	}, cfg)
