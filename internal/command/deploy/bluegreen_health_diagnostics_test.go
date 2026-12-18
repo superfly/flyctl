@@ -14,6 +14,7 @@ import (
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
@@ -35,6 +36,7 @@ func TestBlueGreenHealthDiagnostics(t *testing.T) {
 		{name: "parent canceled", outcome: "parent_canceled", inFlight: 1, unobserved: 1},
 		{name: "abort during read", outcome: "aborted", inFlight: 1, unobserved: 1},
 		{name: "skipped", outcome: "passed"},
+		{name: "no checks", outcome: "passed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			recorder := tracetest.NewSpanRecorder()
@@ -47,8 +49,6 @@ func TestBlueGreenHealthDiagnostics(t *testing.T) {
 			const sensitive = "synthetic-private-check-and-error-body"
 			calls := atomic.Int64{}
 			abort := make(chan struct{})
-			release := make(chan struct{})
-			defer close(release)
 			client := &mockFlapsClient{GetFunc: func(readCtx context.Context, _, _ string) (*fly.Machine, error) {
 				call := calls.Add(1)
 				apiError := func(status int) error {
@@ -70,8 +70,7 @@ func TestBlueGreenHealthDiagnostics(t *testing.T) {
 					return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusNotFound, OriginalError: flaps.ErrFlapsNotFound}
 				case "parent canceled":
 					cancel()
-					// Keep the canceled read in flight until the coordinator returns.
-					<-release
+					<-readCtx.Done()
 
 					return nil, readCtx.Err()
 				case "abort during read":
@@ -84,7 +83,8 @@ func TestBlueGreenHealthDiagnostics(t *testing.T) {
 				case "nonpassing deadline":
 					return &fly.Machine{Checks: []*fly.MachineCheckStatus{{Name: sensitive, Status: fly.Critical}}}, nil
 				case "inflight deadline":
-					<-release
+					<-readCtx.Done()
+
 					return nil, readCtx.Err()
 				}
 
@@ -107,6 +107,9 @@ func TestBlueGreenHealthDiagnostics(t *testing.T) {
 				grace = 500 * time.Millisecond
 			}
 			cfg := &fly.MachineConfig{Checks: map[string]fly.MachineCheck{sensitive: {Interval: &fly.Duration{Duration: interval}, GracePeriod: &fly.Duration{Duration: grace}}}}
+			if tc.name == "no checks" {
+				cfg.Checks = nil
+			}
 			bg.greenMachines[0].launchInput.Config = cfg
 			bg.greenMachines[0].leasableMachine.Machine().Config = cfg
 			if tc.name == "skipped" {
@@ -136,6 +139,13 @@ func TestBlueGreenHealthDiagnostics(t *testing.T) {
 					}
 				}
 			}
+			skipped := int64(0)
+			if tc.name == "no checks" || tc.name == "skipped" {
+				skipped = 1
+			}
+			require.Equal(t, skipped, attrs["health.machines.skipped"])
+			require.Equal(t, 1-skipped, attrs["health.machines.configured"])
+			require.Equal(t, int64(0), attrs["health.poll.context_error_count"])
 			require.Equal(t, tc.outcome, attrs["health.wait.outcome"])
 			require.Equal(t, tc.successes, attrs["health.poll.success_count"])
 			require.Equal(t, tc.failures, attrs["health.poll.error_count"])
@@ -152,4 +162,18 @@ func TestBlueGreenHealthDiagnostics(t *testing.T) {
 			require.Equal(t, tc.successes+tc.failures+tc.inFlight, calls.Load())
 		})
 	}
+}
+
+// Ensure cancellation after a refusal cannot replace the error returned by the health coordinator.
+func TestBlueGreenRefusalAtCancellation(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	t.Cleanup(func() { require.NoError(t, provider.Shutdown(context.Background())) })
+	ctx, cancel := context.WithCancel(t.Context())
+	_, span := provider.Tracer("test").Start(ctx, "health")
+	cancel()
+	var d blueGreenHealthDiagnostics
+	d.record(ctx, span, &flaps.FlapsError{ResponseStatusCode: http.StatusForbidden})
+	span.End()
+	require.Contains(t, recorder.Ended()[0].Attributes(), attribute.String("health.wait.outcome", "api_error"))
 }

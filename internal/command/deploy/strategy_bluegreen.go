@@ -659,11 +659,14 @@ func (bg *blueGreen) WaitForGreenMachinesToBeHealthy(ctx context.Context) (waitE
 
 				diagnostics.pollStarted()
 				updateMachine, err := bg.flaps.Get(waitCtx, bg.app.Name, id)
+				// Keep reads interrupted by the wait outstanding in the snapshot,
+				// whichever goroutine observes cancellation first.
+				if waitCtx.Err() != nil {
+					return
+				}
 				diagnostics.pollFinished(err)
 				delay = interval
 				switch {
-				case waitCtx.Err() != nil:
-					return
 				case errors.Is(err, flaps.ErrFlapsNotFound):
 					err = fmt.Errorf("green Machine %s not found during health check: %w", id, err)
 					bg.healthLock.Lock()

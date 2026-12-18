@@ -95,9 +95,9 @@ func (d *blueGreenHealthDiagnostics) record(parent context.Context, span trace.S
 		outcome = "passed"
 	case errors.Is(err, ErrAborted):
 		outcome = "aborted"
-	case errors.Is(parent.Err(), context.Canceled):
+	case errors.Is(err, context.Canceled) && errors.Is(parent.Err(), context.Canceled):
 		outcome = "parent_canceled"
-	case errors.Is(parent.Err(), context.DeadlineExceeded):
+	case errors.Is(err, context.DeadlineExceeded) && errors.Is(parent.Err(), context.DeadlineExceeded):
 		outcome = "parent_deadline"
 	case errors.Is(err, ErrWaitTimeout):
 		outcome = "wait_deadline"
