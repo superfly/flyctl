@@ -3,6 +3,8 @@ package wg
 import (
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -91,4 +93,18 @@ func TestTraceGatewayUpgrade(t *testing.T) {
 			}
 		}
 	}
+}
+
+// Ensure wrapped resolver errors retain independent flags without sending endpoint details over agent IPC.
+func TestEndpointLookupFailure(t *testing.T) {
+	dns := &net.DNSError{Name: "private.test", Server: "private-resolver", Err: "private error", IsTimeout: true, IsTemporary: true}
+	tr := &TunnelTrace{EndpointFailure: endpointLookupFailure(fmt.Errorf("wrapped: %w", dns), true)}
+	data, err := json.Marshal(tr)
+	require.NoError(t, err)
+	require.NotContains(t, string(data), "private")
+	var decoded TunnelTrace
+	require.NoError(t, json.Unmarshal(data, &decoded))
+	require.Equal(t, &EndpointLookupFailure{WebSocket: true, DNS: true, Timeout: true, Temporary: true}, decoded.EndpointFailure)
+	require.Equal(t, &EndpointLookupFailure{DNS: true, NotFound: true}, endpointLookupFailure(&net.DNSError{IsNotFound: true}, false))
+	require.Equal(t, &EndpointLookupFailure{}, endpointLookupFailure(fmt.Errorf("no such host"), false))
 }

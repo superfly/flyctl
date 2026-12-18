@@ -93,6 +93,9 @@ func doConnect(ctx context.Context, state *WireGuardState, wswg bool) (*Tunnel, 
 	endpointIPs, err := net.LookupIP(endpointHost)
 	if tr != nil {
 		tr.EndpointLookup.Finish(err)
+		if err != nil {
+			tr.EndpointFailure = endpointLookupFailure(err, wswg)
+		}
 	}
 	if err != nil {
 		return nil, err

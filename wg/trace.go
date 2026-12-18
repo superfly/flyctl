@@ -3,6 +3,8 @@ package wg
 import (
 	"bytes"
 	"context"
+	"errors"
+	"net"
 	"strconv"
 	"strings"
 	"time"
@@ -21,6 +23,7 @@ type TunnelTrace struct {
 	HandshakeRetry                       bool
 	LastHandshake                        *int64                   // Unix seconds, zero means never
 	OrganizationLookup                   *OrganizationLookupTrace `json:",omitempty"`
+	EndpointFailure                      *EndpointLookupFailure   `json:",omitempty"`
 	Setup, Upgrade, DNSDial, DNSExchange TracePhase
 
 	PeerSetup, EndpointLookup, ProxyListen TracePhase `json:",omitzero"`
@@ -33,6 +36,22 @@ type TunnelTrace struct {
 type OrganizationLookupTrace struct {
 	TracePhase
 	DNS, TCP, TLS, GotConn, WroteRequest, FirstByte bool
+}
+
+// EndpointLookupFailure records the requested transport and resolver flags
+// before a tunnel exists. Omit the host, server and error text.
+type EndpointLookupFailure struct {
+	WebSocket, DNS, NotFound, Timeout, Temporary bool
+}
+
+func endpointLookupFailure(err error, websocket bool) *EndpointLookupFailure {
+	f := &EndpointLookupFailure{WebSocket: websocket}
+	var dns *net.DNSError
+	if errors.As(err, &dns) {
+		f.DNS, f.NotFound, f.Timeout, f.Temporary = true, dns.IsNotFound, dns.IsTimeout, dns.IsTemporary
+	}
+
+	return f
 }
 
 type TracePhase struct {
