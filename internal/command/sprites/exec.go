@@ -103,6 +103,24 @@ func isTransient(err error) bool {
 	return false
 }
 
+// httpStatus returns the HTTP status the API answered a failed request with, or
+// 0 if it gave no answer.
+func httpStatus(err error) int {
+	var apiErr *sprites.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode
+	}
+
+	m := httpStatusRegex.FindStringSubmatch(err.Error())
+	if m == nil {
+		return 0
+	}
+
+	status, _ := strconv.Atoi(m[1])
+
+	return status
+}
+
 // terminalEnv is the local environment forwarded to TTY sessions so the remote
 // terminal behaves like the local one.
 var terminalEnv = []string{"TERM", "COLORTERM", "LANG", "LC_ALL"}
