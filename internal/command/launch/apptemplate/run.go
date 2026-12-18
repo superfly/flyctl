@@ -452,6 +452,15 @@ func (l *launch) machine(ctx context.Context) error {
 	}
 	fmt.Fprintf(r.errOut, "\nAdded %s to %s\n", added, filepath.Join(r.dir, ConfigFile))
 
+	if l.public {
+		if err := r.run(ctx, "ips", "allocate-v6", "-a", l.app); err != nil {
+			return err
+		}
+		if err := r.run(ctx, "ips", "allocate-v4", "--shared", "-a", l.app); err != nil {
+			return err
+		}
+	}
+
 	if err := r.run(ctx, "config", "validate", "--strict", "-c", ConfigFile); err != nil {
 		fmt.Fprintf(r.errOut, "warning: fly config validate --strict failed: %v\n", err)
 	}
@@ -496,7 +505,12 @@ func (l *launch) writeConfig(env map[string]string) error {
 	}
 	cfg.AppName = l.app
 	cfg.PrimaryRegion = l.region
-	l.public = cfg.HTTPService != nil || len(cfg.Services) > 0
+	l.public = cfg.HTTPService != nil
+	for _, svc := range cfg.Services {
+		if len(svc.Ports) > 0 {
+			l.public = true
+		}
+	}
 	if len(env) > 0 {
 		cfg.SetEnvVariables(env)
 	}
