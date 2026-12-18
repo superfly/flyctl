@@ -29,6 +29,8 @@ import (
 	"github.com/superfly/flyctl/flyctl"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/iostreams"
+	"go.opentelemetry.io/otel/attribute"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
 type recoveryFixture struct {
@@ -675,8 +677,24 @@ func TestPushDeploymentImageLayerWrite(t *testing.T) {
 			}
 			ios, _, _, stderr := iostreams.Test()
 			ctx := config.NewContext(t.Context(), &config.Config{Tokens: tokens.Parse("")})
+			ctx, span := sdktrace.NewTracerProvider().Tracer("test").Start(ctx, "deployment")
+			defer span.End()
 			di, pushed, err := pushDeploymentImage(ctx, f.docker, ios, ImageOptions{Tag: f.ref.Name(), ImageLabel: tc.label}, id)
-			diagnostics := stderr.String() + fmt.Sprint(err)
+			// Ensure each recovery reports the chosen strategy and final result without the upload URL.
+			recovery := "retry_tag"
+			if tc.missingID {
+				recovery = "no_image_identity"
+			} else if tc.label != "" {
+				recovery = "digest_pinned"
+			}
+			events := span.(sdktrace.ReadOnlySpan).Events()
+			require.NotEmpty(t, events)
+			ev := events[len(events)-1]
+			require.Equal(t, "registry.push.recovery", ev.Name)
+			require.Contains(t, ev.Attributes, attribute.String("registry.push.failure", "layer_write"))
+			require.Contains(t, ev.Attributes, attribute.String("registry.push.recovery", recovery))
+			require.Contains(t, ev.Attributes, attribute.Bool("registry.push.recovered", tc.second == "" && !tc.missingID))
+			diagnostics := fmt.Sprint(ev.Attributes) + stderr.String() + fmt.Sprint(err)
 			if strings.Contains(diagnostics, "/blobs/uploads/") || strings.Contains(diagnostics, "private") {
 				t.Fatal("leaked upload state")
 			}
