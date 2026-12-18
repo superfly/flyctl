@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"connectrpc.com/connect"
 	depotbuild "github.com/depot/depot-go/build"
 	"github.com/moby/buildkit/client"
 	"github.com/moby/buildkit/session/secrets/secretsprovider"
@@ -169,7 +170,9 @@ func depotBuildWithAttempt(ctx context.Context, streams *iostreams.IOStreams, op
 	image, retryable, err = attempt(ctx, streams, opts, dockerfilePath, buildState, scope, provisionTimeout)
 	recordDepotAttempt(ctx, 2, err, retryable, false)
 	// Once a worker reached readiness the first attempt may have run customer build steps.
-	acquireDeadline := firstStage != "ready" && errors.Is(err, errDepotWorkerDeadline)
+	firstCode := connect.CodeOf(firstErr)
+	firstAuthRefusal := firstCode == connect.CodeUnauthenticated || firstCode == connect.CodePermissionDenied
+	acquireDeadline := firstStage != "ready" && !firstAuthRefusal && errors.Is(err, errDepotWorkerDeadline)
 	bothHandshakes := firstStage == "tls_handshake" && buildState.BuilderMeta.DepotConnectionStage == "tls_handshake"
 	repeatedEOF := isDepotTLSHandshakeEOF(firstErr) && isDepotTLSHandshakeEOF(err)
 	repeatedReset := isDepotTLSResetTimeout(firstErr) && isDepotTLSResetTimeout(err)

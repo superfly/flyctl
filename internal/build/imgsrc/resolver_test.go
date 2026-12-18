@@ -7,9 +7,13 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
+	"connectrpc.com/connect"
+	cliv1 "github.com/depot/depot-go/proto/depot/cli/v1"
 	"github.com/docker/docker/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -24,6 +28,49 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+func TestAutomaticDepotRPCDeadlinesReachDocker(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		cause error
+	}{
+		{"context deadline", context.DeadlineExceeded},
+		{"dial deadline", os.ErrDeadlineExceeded},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := uiexutil.NewContextWithClient(t.Context(), &mock.UiexClient{})
+			streams, _, _, stderr := iostreams.Test()
+			var rpcCalls, depotAttempts, dockerRuns int
+			client := depotAcquisitionClient{get: func(ctx context.Context, _ *connect.Request[cliv1.GetBuildKitConnectionRequest]) (*connect.Response[cliv1.GetBuildKitConnectionResponse], error) {
+				rpcCalls++
+				require.NoError(t, ctx.Err())
+				return nil, connect.NewError(connect.CodeDeadlineExceeded, tc.cause)
+			}}
+			depot := &namedImageBuilder{name: "depot.dev", run: func(ctx context.Context, _ *dockerClientFactory, streams *iostreams.IOStreams, opts ImageOptions, state *build) (*DeploymentImage, string, error) {
+				image, err := depotBuildWithAttempt(ctx, streams, opts, "", state, DepotBuilderScopeOrganization, time.Minute,
+					func(ctx context.Context, _ *iostreams.IOStreams, _ ImageOptions, _ string, state *build, _ depotBuilderScope, _ time.Duration) (*DeploymentImage, bool, error) {
+						depotAttempts++
+						state.BuilderMeta.DepotConnectionStage = "acquire"
+						_, err := waitForDepotWorker(ctx, client, "test-build", "test-token")
+						return nil, true, err
+					})
+				return image, "", err
+			}}
+			docker := &namedImageBuilder{name: "Dockerfile", run: func(context.Context, *dockerClientFactory, *iostreams.IOStreams, ImageOptions, *build) (*DeploymentImage, string, error) {
+				dockerRuns++
+				return &DeploymentImage{ID: "sha256:image"}, "", nil
+			}}
+			resolver := &Resolver{appName: "app", dockerFactory: &dockerClientFactory{mode: DockerDaemonTypeDepot | DockerDaemonTypeRemote, appName: "app"}, depotFallback: new(DepotFallback)}
+			image, err := resolver.buildImageWithStrategies(ctx, streams, ImageOptions{AppName: "app"}, []imageBuilder{depot, docker}, nil)
+			require.NoError(t, err)
+			require.Equal(t, "sha256:image", image.ID)
+			require.Equal(t, 2, rpcCalls)
+			require.Equal(t, 2, depotAttempts)
+			require.Equal(t, 1, dockerRuns)
+			require.Contains(t, stderr.String(), "retrying with a Docker builder")
+		})
+	}
+}
 
 type namedImageBuilder struct {
 	name string

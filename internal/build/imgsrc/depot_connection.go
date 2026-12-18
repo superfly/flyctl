@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
@@ -166,7 +167,7 @@ func depotConnectOutcome(ctx context.Context, err error) string {
 	switch {
 	case errors.Is(outcomeErr, context.Canceled):
 		return "canceled"
-	case errors.Is(outcomeErr, context.DeadlineExceeded):
+	case errors.Is(outcomeErr, context.DeadlineExceeded), errors.Is(outcomeErr, os.ErrDeadlineExceeded):
 		return "deadline_exceeded"
 	default:
 		return "error"
