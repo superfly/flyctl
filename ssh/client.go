@@ -8,9 +8,12 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/pkg/sftp"
 	"github.com/superfly/flyctl/internal/tracing"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -22,8 +25,9 @@ type Client struct {
 
 	PrivateKey, Certificate string
 
-	Client *ssh.Client
-	conn   ssh.Conn
+	Client    *ssh.Client
+	conn      ssh.Conn
+	attemptID string
 }
 
 func (c *Client) Close() error {
@@ -38,7 +42,10 @@ func (c *Client) Close() error {
 	return nil
 }
 
-func (c *Client) Connect(ctx context.Context) error {
+func (c *Client) Connect(ctx context.Context) (err error) {
+	ctx, c.attemptID = tracing.NewSSHAttempt(ctx)
+	_, finishCredentials := tracing.StartSSHPhase(ctx, "credentials")
+	defer func() { finishCredentials(err) }()
 	pubKey, _, _, _, err := ssh.ParseAuthorizedKey([]byte(c.Certificate))
 	if err != nil {
 		return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHCredentials)
@@ -48,6 +55,7 @@ func (c *Client) Connect(ctx context.Context) error {
 	if !ok {
 		return tracing.WithWorkflowErrorCode(errors.New("SSH public key must be a certificate"), tracing.WorkflowErrorSSHCredentials)
 	}
+	ctx = tracing.WithSSHCertificate(ctx, cert, time.Now())
 
 	keySigner, err := ssh.ParsePrivateKey([]byte(c.PrivateKey))
 	if err != nil {
@@ -58,11 +66,16 @@ func (c *Client) Connect(ctx context.Context) error {
 	if err != nil {
 		return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHCredentials)
 	}
+	finishCredentials(nil)
 
-	tcpConn, err := c.Dial(ctx, "tcp", c.Addr)
+	dialCtx, finishDial := tracing.StartSSHPhase(ctx, "dial")
+	tcpConn, err := c.Dial(dialCtx, "tcp", c.Addr)
 	if err != nil {
-		return tracing.WithWorkflowErrorFallback(fmt.Errorf("dial: %w", err), tracing.WorkflowErrorSSHDial)
+		err = tracing.WithWorkflowErrorFallback(fmt.Errorf("dial: %w", err), tracing.WorkflowErrorSSHDial)
+		finishDial(err)
+		return err
 	}
+	finishDial(nil)
 
 	conf := &ssh.ClientConfig{
 		User: c.User,
@@ -72,6 +85,12 @@ func (c *Client) Connect(ctx context.Context) error {
 		HostKeyCallback:   ssh.InsecureIgnoreHostKey(),
 		HostKeyAlgorithms: []string{ssh.KeyAlgoED25519},
 	}
+	if c.attemptID != "" {
+		conf.ClientVersion = "SSH-2.0-Go fly-attempt=" + c.attemptID
+	}
+	handshakeCtx, finishHandshake := tracing.StartSSHPhase(ctx, "handshake")
+	defer func() { finishHandshake(err) }()
+	handshake := trace.SpanFromContext(handshakeCtx)
 
 	// NewClientConn has no context. Interrupt its I/O on cancellation.
 	stop := context.AfterFunc(ctx, func() { _ = tcpConn.Close() })
@@ -83,9 +102,23 @@ func (c *Client) Connect(ctx context.Context) error {
 
 	// Only hand off the connection if cancellation can no longer close it.
 	if !stop() {
+		if c.attemptID != "" {
+			handshake.SetAttributes(attribute.String("ssh.handshake.close_observed", "local_cancel"))
+		}
+
 		return ctx.Err()
 	}
 	if err != nil {
+		if c.attemptID != "" {
+			// Version exchange can return EOF on either a write or a read.
+			switch {
+			case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+				handshake.SetAttributes(attribute.String("ssh.handshake.close_observed", "eof"))
+			case errors.Is(err, net.ErrClosed):
+				handshake.SetAttributes(attribute.String("ssh.handshake.close_observed", "local_closed"))
+			}
+		}
+
 		return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHHandshake)
 	}
 	c.conn = conn
@@ -117,23 +150,33 @@ func (c *Client) Shell(ctx context.Context, sessIO *SessionIO, cmd string, targe
 	if err := target.validate(); err != nil {
 		return err
 	}
+	ctx = tracing.WithSSHSession(ctx, cmd != "", sessIO.AllocPTY, target.Machine, target.Container != "")
 
 	if c.Client == nil {
 		if err := c.Connect(ctx); err != nil {
 			return err
 		}
 	}
+	ctx = tracing.WithSSHAttempt(ctx, c.attemptID)
 
+	_, finishOpen := tracing.StartSSHPhase(ctx, "session_open")
 	sess, err := c.Client.NewSession()
 	if err != nil {
-		return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHSessionOpen)
+		err = tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHSessionOpen)
+		finishOpen(err)
+		return err
 	}
+	finishOpen(nil)
 
 	defer sess.Close()
 
+	_, finishTarget := tracing.StartSSHPhase(ctx, "session_target")
 	if err := setTarget(sess, target); err != nil {
-		return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHSessionTarget)
+		err = tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHSessionTarget)
+		finishTarget(err)
+		return err
 	}
+	finishTarget(nil)
 
 	return sessIO.attach(ctx, sess, cmd)
 }

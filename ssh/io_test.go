@@ -223,12 +223,12 @@ func TestSessionIOHidesCommandRejectedByServer(t *testing.T) {
 			err = (&SessionIO{AllocPTY: tc.pty}).attach(ctx, sess, tc.command)
 			span.End()
 			attrs := recorder.Ended()[0].Attributes()
-			if tc.name == "exec" {
-				if len(attrs) != 1 || attrs[0].Key != "ssh.exec.result" || attrs[0].Value.AsString() != "rejected" {
-					t.Fatalf("unexpected exec attributes: %v", attrs)
+			if tc.name == "PTY" {
+				if len(attrs) != 0 {
+					t.Fatalf("unexpected request attributes: %v", attrs)
 				}
-			} else if len(attrs) != 0 {
-				t.Fatal("shell or PTY rejection emitted exec attributes")
+			} else if len(attrs) != 1 || string(attrs[0].Key) != "ssh."+tc.name+".result" || attrs[0].Value.AsString() != "rejected" {
+				t.Fatalf("unexpected %s attributes: %v", tc.name, attrs)
 			}
 			if tracing.WorkflowErrorCodeFor(err) != tc.code {
 				t.Fatalf("wrong workflow code for refused %s: %v", tc.name, err)
@@ -275,7 +275,7 @@ func TestExecRequestResult(t *testing.T) {
 		{nil, "accepted"}, {io.EOF, "closed"}, {context.Canceled, "canceled"}, {context.DeadlineExceeded, "deadline"},
 		{errors.New("ssh: command different failed"), "other"}, {errors.New("ssh: command private failed"), "rejected"},
 	} {
-		if got := execRequestResult(tc.err, "private"); got != tc.want {
+		if got := requestResult(tc.err, "private"); got != tc.want {
 			t.Fatalf("got %q, want %q", got, tc.want)
 		}
 	}
