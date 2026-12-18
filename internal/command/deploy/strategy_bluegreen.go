@@ -1426,7 +1426,8 @@ func (bg *blueGreen) Rollback(ctx context.Context, err error) error {
 
 	if bg.CanDestroyGreenMachines(err) {
 		fmt.Fprintf(bg.io.ErrOut, "\nRolling back failed deployment\n")
-		verify := bg.launchTimedOut.Load() || (bg.isAborted() && errors.Is(err, ErrCreateGreenMachine))
+		// An abort can race the last successful POST or its lease release.
+		verify := bg.launchTimedOut.Load() || bg.isAborted()
 		var cleanupErrors []error
 		for _, green := range bg.greenMachines {
 			mach := green.leasableMachine
@@ -1673,7 +1674,8 @@ func (bg *blueGreen) TagBlueMachinesAsSafeForDeletion(ctx context.Context) error
 }
 
 // Retry a rejected launch, or reconcile an ambiguous launch using reads only.
-func (bg *blueGreen) launchGreenMachineWithRetry(ctx context.Context, launchInput *fly.LaunchMachineInput, launchID string) (*fly.Machine, error) {
+func (bg *blueGreen) launchGreenMachineWithRetry(parent context.Context, launchInput *fly.LaunchMachineInput, launchID string) (*fly.Machine, error) {
+	ctx := parent
 	var launchErr error
 	lookupOnly := false
 	requestTimedOut := false
@@ -1776,6 +1778,11 @@ attemptsLoop:
 		launchErr = err
 	}
 	if lookupOnly {
+		// A stalled lookup can exhaust the read budget after any lost response.
+		if ctx.Err() == context.DeadlineExceeded && parent.Err() == nil {
+			bg.launchTimedOut.Store(true)
+		}
+
 		return nil, fmt.Errorf("could not confirm green Machine for launch %s: %w", launchID, launchErr)
 	}
 

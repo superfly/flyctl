@@ -1939,6 +1939,7 @@ func TestGreenLaunchRollbackAfterTimeout(t *testing.T) {
 		{"never visible", time.Minute, 8},
 		{"local deadline", time.Minute, 8},
 		{"abort create", time.Minute, 0},
+		{"stalled lookup after 503", time.Minute, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -1951,6 +1952,9 @@ func TestGreenLaunchRollbackAfterTimeout(t *testing.T) {
 					LaunchFunc: func(ctx context.Context, _ string, input fly.LaunchMachineInput) (*fly.Machine, error) {
 						launches++
 						if launches >= 3 {
+							if tc.name == "stalled lookup after 503" {
+								return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusServiceUnavailable, OriginalError: errors.New("unavailable")}
+							}
 							if tc.name == "abort create" {
 								close(abort)
 							}
@@ -1970,8 +1974,12 @@ func TestGreenLaunchRollbackAfterTimeout(t *testing.T) {
 
 						return m, nil
 					},
-					ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
+					ListFunc: func(ctx context.Context, _, _ string) ([]*fly.Machine, error) {
 						lookups++
+						if tc.name == "stalled lookup after 503" {
+							<-ctx.Done()
+							return nil, ctx.Err()
+						}
 						if clone != nil {
 							return []*fly.Machine{clone}, nil
 						}
@@ -2179,4 +2187,35 @@ func TestGreenLaunchRollbackAfterPartialCutover(t *testing.T) {
 	require.Error(t, bg.MarkGreenMachinesAsReadyForTraffic(t.Context()))
 	require.ErrorContains(t, bg.Rollback(t.Context(), ErrMarkReadyForTraffic), "first")
 	require.Equal(t, []string{"second"}, destroyed)
+}
+
+func TestBlueGreenAbortDuringLeaseRelease(t *testing.T) {
+	client := &mock.FlapsClient{}
+	bg := newBlueGreenStrategy(client, 1)
+	bg.aborted = make(chan struct{})
+	var green fly.Machine
+	client.LaunchFunc = func(_ context.Context, _ string, in fly.LaunchMachineInput) (*fly.Machine, error) {
+		green = fly.Machine{ID: "green", Version: "v1", LeaseNonce: "lease", Cordoned: true, Config: in.Config}
+		return &green, nil
+	}
+	client.ReleaseLeaseFunc = func(ctx context.Context, _, _, _ string) error {
+		close(bg.aborted)
+		<-ctx.Done()
+		assert.ErrorIs(t, ctx.Err(), context.Canceled)
+
+		return ctx.Err()
+	}
+	client.GetFunc = func(context.Context, string, string) (*fly.Machine, error) {
+		changed := green
+		changed.Version = "v2"
+		return &changed, nil
+	}
+	client.DestroyFunc = func(context.Context, string, fly.RemoveMachineInput, string) error {
+		t.Fatal("destroyed a changed green")
+		return nil
+	}
+	bg.rollbackLog.canDeleteGreenMachines = true
+	err := bg.Deploy(t.Context())
+	require.ErrorIs(t, err, ErrAborted)
+	require.ErrorContains(t, bg.Rollback(t.Context(), err), "green machine green changed")
 }
