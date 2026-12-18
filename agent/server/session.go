@@ -194,11 +194,11 @@ func (s *session) doEstablish(ctx context.Context, recycle bool, args ...string)
 	s.logger.Printf("establishing tunnel for %s, %s", args[0], args[1])
 
 	s.failureOperation = "organization_lookup"
-	lookupCtx, cancel := s.commandContext(ctx)
+	ctx, cancel := s.commandContext(ctx)
 	defer cancel()
-	org, err := s.fetchOrg(lookupCtx, args[0])
+	org, err := s.fetchOrg(ctx, args[0])
 	if err == nil {
-		err = lookupCtx.Err()
+		err = ctx.Err()
 	}
 	if err != nil {
 		s.error(err)
