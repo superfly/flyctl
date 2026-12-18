@@ -29,8 +29,10 @@ import (
 	"github.com/superfly/flyctl/flyctl"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/iostreams"
+	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 )
 
 type recoveryFixture struct {
@@ -748,5 +750,46 @@ func TestRegistryLayerWriteFailed(t *testing.T) {
 	}
 	if registryLayerWriteFailed(strings.Replace(message, host, "other.example", 1), "other.example/demo:custom") {
 		t.Fatal("matched a non-Fly registry")
+	}
+}
+
+// Ensure a non-deployment tag blocks a retry despite a known image ID and
+// records exactly which registry operation lost its response headers.
+func TestRegistryPushTraceIneligibleTag(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	previous := otel.GetTracerProvider()
+	otel.SetTracerProvider(provider)
+	defer otel.SetTracerProvider(previous)
+	defer provider.Shutdown(context.Background())
+	for _, phase := range []string{"blob_lookup_headers", "layer_commit_headers"} {
+		t.Run(phase, func(t *testing.T) {
+			recorder.Reset()
+			f := newRecoveryFixture(t, "other")
+			blob, err := f.layer.Digest()
+			require.NoError(t, err)
+			head, put := blobTimeoutMessages(f.ref.RegistryStr(), blob.Hex)
+			f.streamErrors = []string{put}
+			if phase == "blob_lookup_headers" {
+				f.streamErrors = []string{head}
+			}
+			ios, _, _, _ := iostreams.Test()
+			ctx := config.NewContext(t.Context(), &config.Config{Tokens: tokens.Parse("")})
+			ctx, span := provider.Tracer("test").Start(ctx, "deployment")
+			_, _, err = pushDeploymentImage(ctx, f.docker, ios, ImageOptions{Tag: f.ref.Name()}, f.imageID.String())
+			span.End()
+			require.ErrorIs(t, err, ErrRegistryBlobTimeout)
+			require.Len(t, f.pushes, 1)
+			events := span.(sdktrace.ReadOnlySpan).Events()
+			require.NotEmpty(t, events)
+			require.Contains(t, events[len(events)-1].Attributes, attribute.String("registry.push.recovery", "tag_ineligible"))
+			for _, child := range recorder.Ended() {
+				if child.Name() == "push_image_to_registry" {
+					require.Contains(t, child.Attributes(), attribute.String("registry.push.failure_phase", phase))
+					return
+				}
+			}
+			t.Fatal("missing push span")
+		})
 	}
 }

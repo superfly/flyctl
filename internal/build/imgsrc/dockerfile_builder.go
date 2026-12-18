@@ -680,7 +680,7 @@ func pushDeploymentImage(ctx context.Context, docker *dockerclient.Client, strea
 		return image, pushed, err
 	}
 
-	recovery = "no_image_identity"
+	recovery = "tag_ineligible"
 	switch {
 	case opts.ImageLabel == "" && deploymentLabel(opts.Tag):
 		fmt.Fprintln(streams.ErrOut, reason, "Retrying image push once.")
@@ -690,7 +690,9 @@ func pushDeploymentImage(ctx context.Context, docker *dockerclient.Client, strea
 		if err != nil && IsRegistryBlobTransportError(firstErr) {
 			return image, "", fmt.Errorf("%w (retry failed: %w)", firstErr, err)
 		}
-	case opts.ImageLabel != "" && imageID != "":
+	case opts.ImageLabel != "" && imageID == "":
+		recovery = "no_image_identity"
+	case opts.ImageLabel != "":
 		fmt.Fprintln(streams.ErrOut, reason, "Retrying the image built by digest.")
 		recovery = "digest_pinned"
 		verified, recoveryErr := pushBuiltManifest(ctx, docker, streams, opts.Tag, imageID)
