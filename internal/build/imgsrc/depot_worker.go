@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
@@ -140,7 +141,9 @@ func waitForDepotWorker(ctx context.Context, rpc cliv1connect.BuildServiceClient
 	var calls, pendingResponses, lastWaitMs int64
 	var rpcDuration, pendingDuration time.Duration
 	defer func() {
-		if contextEnded(ctx) && (errors.Is(retErr, context.DeadlineExceeded) || connect.CodeOf(retErr) == connect.CodeDeadlineExceeded) {
+		if (contextEnded(ctx) && (errors.Is(retErr, context.DeadlineExceeded) || connect.CodeOf(retErr) == connect.CodeDeadlineExceeded)) ||
+			(connect.CodeOf(retErr) == connect.CodeDeadlineExceeded &&
+				(errors.Is(retErr, context.DeadlineExceeded) || errors.Is(retErr, os.ErrDeadlineExceeded))) {
 			retErr = fmt.Errorf("%w: %w", errDepotWorkerDeadline, retErr)
 		}
 		span.SetAttributes(
