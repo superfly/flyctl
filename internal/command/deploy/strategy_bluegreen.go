@@ -947,25 +947,36 @@ func (bg *blueGreen) DestroyBlueMachines(ctx context.Context) error {
 			// transient failures directly translates into fewer "hanging blue
 			// machines" support tickets after otherwise-successful deploys.
 			destroyOp := func() error {
-				var err error
-				if hostIsOk(gm.leasableMachine.Machine()) {
-					err = gm.leasableMachine.Destroy(ctx, true)
-				} else {
-					// No lease exists for a machine on a non-ok host (lease
-					// acquisition skips them), so bypass the leasable wrapper and
-					// issue the destroy straight through the flaps API with
-					// kill=true and no nonce — the exact call behind
-					// `fly machine destroy --force`. A stale nonce from the list
-					// response could otherwise make flaps reject the destroy.
-					err = bg.flaps.Destroy(ctx, bg.app.Name, fly.RemoveMachineInput{
-						ID:   gm.leasableMachine.Machine().ID,
+				lm := gm.leasableMachine
+				forceDestroy := func() error {
+					// The exact call behind `fly machine destroy --force`:
+					// kill=true and no nonce.
+					return bg.flaps.Destroy(ctx, bg.app.Name, fly.RemoveMachineInput{
+						ID:   lm.Machine().ID,
 						Kill: true,
 					}, "")
 				}
+				var err error
+				switch {
+				case hostIsOk(lm.Machine()):
+					err = lm.Destroy(ctx, true)
+				case lm.HasLease():
+					// The host status comes from the deploy's machine list, but
+					// the deploy leases every listed Machine. A host that was
+					// briefly down at list time can grant this deploy's lease,
+					// and flaps then rejects a destroy without its nonce. Use
+					// the lease first, and drop it only if flaps refuses it
+					// (for example a stale nonce on a host that is still down).
+					err = lm.Destroy(ctx, true)
+					if err != nil && !isFlapsNotFound(err) {
+						err = forceDestroy()
+					}
+				default:
+					err = forceDestroy()
+				}
 				// 404 after a successful-but-timed-out prior attempt is a silent
 				// success — the machine really is gone, so surface it as such.
-				var flapsErr *flaps.FlapsError
-				if errors.As(err, &flapsErr) && flapsErr.ResponseStatusCode == http.StatusNotFound {
+				if isFlapsNotFound(err) {
 					return nil
 				}
 
@@ -1007,15 +1018,23 @@ func (bg *blueGreen) DestroyBlueMachines(ctx context.Context) error {
 		return err
 	}
 
-	// Machines that could not be destroyed (typically because their host is
-	// down) would otherwise linger silently. Tell the user how to finish the
-	// cleanup by hand.
+	// A Machine left on the old image keeps running it, and the next bluegreen
+	// deploy refuses to start, so fail this one instead of exiting 0.
 	if len(bg.hangingBlueMachines) > 0 {
 		fmt.Fprintf(bg.io.ErrOut, "\n  Failed to destroy %d machine(s). Remove them manually with:\n\n    %s\n\n",
 			len(bg.hangingBlueMachines), formatDestroyCommand(bg.appConfig.AppName, bg.hangingBlueMachines))
+
+		return fmt.Errorf("%d blue machine(s) were not destroyed: %s",
+			len(bg.hangingBlueMachines), strings.Join(bg.hangingBlueMachines, ", "))
 	}
 
 	return nil
+}
+
+func isFlapsNotFound(err error) bool {
+	var flapsErr *flaps.FlapsError
+
+	return errors.As(err, &flapsErr) && flapsErr.ResponseStatusCode == http.StatusNotFound
 }
 
 func (bg *blueGreen) Deploy(ctx context.Context) error {
@@ -1278,10 +1297,11 @@ func (bg *blueGreen) resumePreviousCleanup(ctx context.Context) error {
 	bg.blueMachines = old
 	fmt.Fprintln(bg.io.ErrOut, "  Cleaning up Machines marked safe to destroy by the previous deployment")
 	if err := bg.tearDownBlueMachines(ctx); err != nil {
+		if len(bg.hangingBlueMachines) > 0 {
+			return errors.Join(err, ErrResumeCleanup)
+		}
+
 		return err
-	}
-	if len(bg.hangingBlueMachines) > 0 {
-		return ErrResumeCleanup
 	}
 	bg.blueMachines = survivors
 	if bg.isAborted() {
