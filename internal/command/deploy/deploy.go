@@ -452,12 +452,14 @@ func prepareDeploymentImage(ctx context.Context, app *flaps.App, appConfig *appc
 		// BuildKit's cancellation error may not wrap context.Canceled. Keep
 		// the CLI's cancellation exit behavior without attempting another build.
 		err = ctx.Err()
+		recordBuilderFailover(span, usedWireguard, httpFailover, false, false, "none", err)
 	} else if err != nil {
 		noBuilder := strings.Contains(err.Error(), "Could not find App")
 		recreateBuilder = recreateBuilder || noBuilder
 		// Failing over to HTTPS only helps a build that went to its builder over
 		// WireGuard; any other build would just run again unchanged.
-		if canRetryBuild(ctx, err) && (noBuilder || (usedWireguard && httpFailover)) {
+		retryable := canRetryBuild(ctx, err)
+		if retryable && (noBuilder || (usedWireguard && httpFailover)) {
 			span.SetAttributes(attribute.String("builder.failover_error", err.Error()))
 			// A private BuildKit builder has no HTTPS endpoint. Keep its
 			// tunnel when retrying a missing app, even before a dial.
@@ -468,9 +470,16 @@ func prepareDeploymentImage(ctx context.Context, app *flaps.App, appConfig *appc
 			}
 			wireguardErr := err
 			img, _, err = determineImage(ctx, app, appConfig, source, retryWG, recreateBuilder, dockerfileMaterializer, depotFallback, &depotProgress)
+			mode := "https"
+			if retryWG {
+				mode = "wireguard"
+			}
+			recordBuilderFailover(span, usedWireguard, httpFailover, retryable, noBuilder, mode, err)
 			if !noBuilder {
 				err = httpsFailoverError(wireguardErr, err)
 			}
+		} else {
+			recordBuilderFailover(span, usedWireguard, httpFailover, retryable, noBuilder, "none", err)
 		}
 	}
 	if cleanupErr := dockerfileMaterializer.Close(); cleanupErr != nil {
@@ -478,6 +487,32 @@ func prepareDeploymentImage(ctx context.Context, app *flaps.App, appConfig *appc
 	}
 
 	return img, err
+}
+
+// Join the final probe and the retry on the enclosing deploy trace. A
+// requested transport does not imply that a retry reached the builder.
+func recordBuilderFailover(span trace.Span, usedWG, enabled, retryable, missing bool, mode string, err error) {
+	if !span.IsRecording() {
+		return
+	}
+	outcome := "succeeded"
+	switch {
+	case mode == "none":
+		outcome = "skipped"
+	case mode == "https" && imgsrc.IsBuilderHTTPSUnsupported(err):
+		outcome = "https_unsupported"
+	case err != nil:
+		outcome = "failed"
+	}
+	span.AddEvent("builder.failover", trace.WithAttributes(
+		attribute.Bool("builder.failover.used_wireguard", usedWG),
+		attribute.Bool("builder.failover.https_enabled", enabled),
+		attribute.Bool("builder.failover.retryable", retryable),
+		attribute.Bool("builder.failover.missing_builder", missing),
+		attribute.Bool("builder.failover.https_eligible", usedWG && enabled && retryable),
+		attribute.String("builder.failover.requested_transport", mode),
+		attribute.String("builder.failover.outcome", outcome),
+	))
 }
 
 func printDeploySuccess(ctx context.Context, appConfig *appconfig.Config, assignments *flaps.ListIPAssignmentsResponse) {
