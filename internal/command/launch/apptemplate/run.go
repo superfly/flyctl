@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -131,8 +132,8 @@ func Launch(ctx context.Context, ref string) (err error) {
 	if l.target, err = chooseTarget(t, flag.GetString(ctx, "target")); err != nil {
 		return err
 	}
-	if l.target == "sprite" {
-		return errors.New("--target sprite isn't built yet")
+	if l.target == "sprite" && (t.Postgres != nil || t.Redis != nil || t.Storage) {
+		return errors.New("--target sprite: the format has no services on a Sprite")
 	}
 
 	given, err := ParseInputFlags(t, flag.GetStringArray(ctx, "input"))
@@ -145,11 +146,13 @@ func Launch(ctx context.Context, ref string) (err error) {
 		return err
 	}
 	l.org = org.Slug
-	region, err := prompt.Region(ctx, false, prompt.RegionParams{Message: "Choose a region for the app and its services:"})
-	if err != nil {
-		return err
+	if l.target == "machine" {
+		region, err := prompt.Region(ctx, false, prompt.RegionParams{Message: "Choose a region for the app and its services:"})
+		if err != nil {
+			return err
+		}
+		l.region = region.Code
 	}
-	l.region = region.Code
 
 	l.app = flag.GetString(ctx, "name")
 	if l.app == "" {
@@ -197,7 +200,11 @@ func Launch(ctx context.Context, ref string) (err error) {
 	}
 
 	start := time.Now()
-	if err := l.machine(ctx); err != nil {
+	launchTarget := l.machine
+	if l.target == "sprite" {
+		launchTarget = l.sprite
+	}
+	if err := launchTarget(ctx); err != nil {
 		fmt.Fprintf(out, "\nThe launch stopped: %v\nTo remove what it made: fly-wip destroy --template-app %s\n", err, l.app)
 		return err
 	}
@@ -275,13 +282,26 @@ func (l *launch) describe(out io.Writer) {
 	if t.HA {
 		machines = "two Machines for each process"
 	}
+	if l.target == "sprite" {
+		creates = []string{"the Sprite " + l.app}
+		machines = "setup script " + t.Targets.Sprite.Setup
+		if !t.Targets.Sprite.AutoIdle {
+			machines += ", stays awake"
+		}
+	}
 
 	fmt.Fprintf(out, "\nLaunching %s (%s)\n", t.Name, t.ID)
 	fmt.Fprintf(out, "  Organization  %s\n", l.org)
-	fmt.Fprintf(out, "  Region        %s\n", l.region)
+	if l.region != "" {
+		fmt.Fprintf(out, "  Region        %s\n", l.region)
+	}
 	fmt.Fprintf(out, "  Target        %s, %s\n", l.target, machines)
 	fmt.Fprintf(out, "  Creates       %s\n", strings.Join(creates, "\n                "))
-	fmt.Fprintf(out, "  Secrets       %d from [secrets], %d from inputs\n", len(t.Secrets), len(l.inputs))
+	if l.target == "sprite" {
+		fmt.Fprintf(out, "  Inputs        %d, passed to the setup script with PUBLIC_URL\n", len(l.inputs))
+	} else {
+		fmt.Fprintf(out, "  Secrets       %d from [secrets], %d from inputs\n", len(t.Secrets), len(l.inputs))
+	}
 	fmt.Fprintln(out)
 }
 
@@ -468,6 +488,65 @@ func (l *launch) machine(ctx context.Context) error {
 	return r.run(ctx, "deploy", "-a", l.app, "-c", ConfigFile, "--ha="+strconv.FormatBool(t.HA))
 }
 
+// sprite runs the template's setup script on a new Sprite, with each input
+// and PUBLIC_URL as environment variables.
+func (l *launch) sprite(ctx context.Context) error {
+	t, r := l.t, l.r
+
+	args := []string{"sprites", "create", l.app, "-o", l.org, "--skip-console"}
+	if !t.Targets.Sprite.AutoIdle {
+		args = append(args, "--no-auto-idle")
+	}
+	err := r.run(ctx, args...)
+	l.rec.Sprite = l.app
+	if serr := l.save(); serr != nil {
+		return serr
+	}
+	if err != nil {
+		return err
+	}
+
+	out, err := r.capture(ctx, "", "", "sprites", "url", l.app, "-o", l.org, "--json")
+	if err != nil {
+		return err
+	}
+	var info struct {
+		URL string `json:"url"`
+	}
+	if err := json.Unmarshal([]byte(out), &info); err != nil || info.URL == "" {
+		return fmt.Errorf("fly sprites url printed no URL")
+	}
+	l.values.AppURL = strings.TrimRight(info.URL, "/")
+	l.values.AppHost = strings.TrimPrefix(strings.TrimPrefix(l.values.AppURL, "https://"), "http://")
+	l.public = true
+
+	l.rec.shown = map[string]string{}
+	for _, step := range t.Steps {
+		if name, ok := SecretCopy(step.Copy); ok {
+			for _, in := range l.inputs {
+				if in.Input.Name == name {
+					l.rec.shown[name] = in.Value
+				}
+			}
+		}
+	}
+
+	setup := filepath.ToSlash(t.Targets.Sprite.Setup)
+	args = []string{"sprites", "exec", "-o", l.org, "-s", l.app, "--file", setup + ":/home/sprite/setup.sh", "-e", "PUBLIC_URL=" + l.values.AppURL}
+	shown := slices.Clone(args)
+	for _, in := range l.inputs {
+		args = append(args, "-e", in.Input.Name+"="+in.Value)
+		shown = append(shown, "-e", in.Input.Name+"=…")
+	}
+	args = append(args, "--", "bash", "/home/sprite/setup.sh")
+	shown = append(shown, "--", "bash", "/home/sprite/setup.sh")
+
+	r.show("input values not shown", shown...)
+	cmd := exec.CommandContext(ctx, r.self, args...)
+	cmd.Dir, cmd.Stdout, cmd.Stderr = r.dir, r.errOut, r.errOut
+	return cmd.Run()
+}
+
 // secrets fills [secrets] and adds the inputs: the app's secrets, by name.
 func (l *launch) secrets() (map[string]string, error) {
 	out := map[string]string{}
@@ -551,7 +630,11 @@ func (l *launch) finish(out io.Writer, took time.Duration) {
 			}
 			if name, ok := SecretCopy(step.Copy); ok {
 				fmt.Fprintf(out, "%s%s\n", pad, l.rec.shown[name])
-				fmt.Fprintf(out, "%s(shown once; later: fly ssh console -a %s -C \"printenv %s\")\n", pad, l.app, name)
+				if l.target == "sprite" {
+					fmt.Fprintf(out, "%s(shown once)\n", pad)
+				} else {
+					fmt.Fprintf(out, "%s(shown once; later: fly ssh console -a %s -C \"printenv %s\")\n", pad, l.app, name)
+				}
 			} else if step.Copy != "" {
 				copy, _ := l.values.Fill(step.Copy)
 				fmt.Fprintf(out, "%s$ %s\n", pad, copy)
@@ -563,6 +646,10 @@ func (l *launch) finish(out io.Writer, took time.Duration) {
 		}
 	}
 
-	fmt.Fprintf(out, "\nThe work copy of the folder: %s (fly deploy there deploys again)\n", l.r.dir)
+	if l.target == "sprite" {
+		fmt.Fprintf(out, "\nThe Sprite's address is private: fly sprites url %s -o %s shows who may reach it.\n", l.app, l.org)
+	} else {
+		fmt.Fprintf(out, "\nThe work copy of the folder: %s (fly deploy there deploys again)\n", l.r.dir)
+	}
 	fmt.Fprintf(out, "Destroy the app and everything it made: fly-wip destroy --template-app %s\n", l.app)
 }
