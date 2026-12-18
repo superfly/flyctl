@@ -403,7 +403,7 @@ func (bg *blueGreen) renderMachineStates(state map[string]string) func() {
 	}
 }
 
-func (bg *blueGreen) allMachinesStarted(stateMap map[string]string) bool {
+func (bg *blueGreen) notStartedCount(stateMap map[string]string) int {
 	started := 0
 	bg.stateLock.RLock()
 	defer bg.stateLock.RUnlock()
@@ -413,10 +413,35 @@ func (bg *blueGreen) allMachinesStarted(stateMap map[string]string) bool {
 		}
 	}
 
-	return started == len(stateMap)
+	return len(stateMap) - started
 }
 
-func (bg *blueGreen) WaitForGreenMachinesToBeStarted(ctx context.Context) error {
+// Record the last progress observed by the coordinator. Pending includes
+// results that had not been consumed by the time the wait ended.
+func recordBlueGreenWait(span trace.Span, timeout time.Duration, skipped, pending, failed int, err error) {
+	outcome := "complete"
+	switch {
+	case errors.Is(err, ErrAborted):
+		outcome = "aborted"
+	case errors.Is(err, ErrWaitTimeout):
+		outcome = "timeout"
+	case errors.Is(err, context.Canceled):
+		outcome = "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		outcome = "deadline"
+	case err != nil:
+		outcome = "error"
+	}
+	span.SetAttributes(
+		attribute.String("bluegreen.wait.outcome", outcome),
+		attribute.Int64("bluegreen.wait.timeout_ms", timeout.Milliseconds()),
+		attribute.Int("bluegreen.wait.skipped", skipped),
+		attribute.Int("bluegreen.wait.pending", pending),
+		attribute.Int("bluegreen.wait.failed", failed),
+	)
+}
+
+func (bg *blueGreen) WaitForGreenMachinesToBeStarted(ctx context.Context) (retErr error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "green_machines_start_wait")
 	defer span.End()
 
@@ -428,11 +453,19 @@ func (bg *blueGreen) WaitForGreenMachinesToBeStarted(ctx context.Context) error 
 
 	render := bg.renderMachineStates(machineIDToState)
 	errChan := make(chan error)
+	skipped, failed := 0, 0
+	defer func() {
+		if span.IsRecording() {
+			pending := bg.notStartedCount(machineIDToState) - failed
+			recordBlueGreenWait(span, bg.timeout, skipped, pending, failed, retErr)
+		}
+	}()
 
 	for _, gm := range bg.greenMachines {
 		id := gm.leasableMachine.FormattedMachineId()
 
 		if gm.launchInput.SkipLaunch {
+			skipped++
 			bg.stateLock.Lock()
 			machineIDToState[id] = "started"
 			bg.stateLock.Unlock()
@@ -455,7 +488,7 @@ func (bg *blueGreen) WaitForGreenMachinesToBeStarted(ctx context.Context) error 
 	}
 
 	for {
-		if bg.allMachinesStarted(machineIDToState) {
+		if bg.notStartedCount(machineIDToState) == 0 {
 			render()
 
 			return nil
@@ -469,6 +502,7 @@ func (bg *blueGreen) WaitForGreenMachinesToBeStarted(ctx context.Context) error 
 		case <-wait.C:
 			return ErrWaitTimeout
 		case err := <-errChan:
+			failed++
 			return err
 		default:
 			time.Sleep(90 * time.Millisecond)
@@ -886,7 +920,7 @@ func (bg *blueGreen) StopBlueMachines(ctx context.Context) error {
 	return p.Wait()
 }
 
-func (bg *blueGreen) WaitForBlueMachinesToBeStopped(ctx context.Context) error {
+func (bg *blueGreen) WaitForBlueMachinesToBeStopped(ctx context.Context) (retErr error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "blue_machines_stop_wait")
 	defer span.End()
 
@@ -924,6 +958,13 @@ func (bg *blueGreen) WaitForBlueMachinesToBeStopped(ctx context.Context) error {
 	defer refresh.Stop()
 	var merr *multierror.Error
 	remaining := len(waitable)
+	defer func() {
+		failed := 0
+		if merr != nil {
+			failed = len(merr.Errors)
+		}
+		recordBlueGreenWait(span, bg.timeout, len(bg.blueMachines)-len(waitable), remaining, failed, retErr)
+	}()
 	for {
 		// Cancellation and the shared deadline must never become nonfatal
 		// per-Machine errors that let teardown proceed.

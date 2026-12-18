@@ -14,6 +14,7 @@ import (
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/mock"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 func TestBlueGreenWaitForSlowStopWithoutRestart(t *testing.T) {
@@ -130,4 +131,38 @@ func TestBlueGreenStopWaitKeepsIndividualFailures(t *testing.T) {
 	require.Len(t, failures.Errors, 2)
 	require.ErrorContains(t, err, "failed to stop machine 2")
 	require.ErrorContains(t, err, "failed to stop machine 3")
+}
+
+// Ensure a stalled stop is counted separately from a failed wait and a skipped host.
+func TestBlueGreenStopWaitProgress(t *testing.T) {
+	recorder := recordReadinessSpans(t)
+	client := &mock.FlapsClient{WaitFunc: func(ctx context.Context, _, id string, _ ...flaps.WaitOption) error {
+		if id == "1" {
+			return &flaps.FlapsError{ResponseStatusCode: http.StatusBadRequest, OriginalError: errors.New("invalid wait")}
+		}
+		<-ctx.Done()
+		return ctx.Err()
+	}}
+	bg := newBlueGreenStrategy(client, 3)
+	defer bg.ctrlcHook.Done()
+	bg.timeout = 3 * time.Second
+	bg.blueMachines[2].leasableMachine.Machine().HostStatus = "unreachable"
+	synctest.Test(t, func(t *testing.T) {
+		err := bg.WaitForBlueMachinesToBeStopped(flapsutil.NewContextWithClient(t.Context(), client))
+		require.ErrorIs(t, err, ErrWaitTimeout)
+	})
+	for _, span := range recorder.Ended() {
+		if span.Name() == "blue_machines_stop_wait" {
+			require.Subset(t, span.Attributes(), []attribute.KeyValue{
+				attribute.String("bluegreen.wait.outcome", "timeout"),
+				attribute.Int64("bluegreen.wait.timeout_ms", 3000),
+				attribute.Int("bluegreen.wait.pending", 1),
+				attribute.Int("bluegreen.wait.skipped", 1),
+				attribute.Int("bluegreen.wait.failed", 1),
+			})
+
+			return
+		}
+	}
+	t.Fatal("no stop wait span")
 }

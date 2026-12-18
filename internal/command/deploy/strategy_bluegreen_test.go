@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"go.opentelemetry.io/otel/attribute"
 	"io"
 	"net"
 	"net/http"
@@ -324,6 +325,7 @@ func newBlueGreenStrategy(client flapsutil.FlapsClient, numberOfExistingMachines
 }
 
 func TestBlueGreenStartWaitWithSkippedMachine(t *testing.T) {
+	recorder := recordReadinessSpans(t)
 	// Put the skipped Machine last so earlier workers can finish during the loop.
 	const count = 64
 	client := &mock.FlapsClient{}
@@ -344,6 +346,15 @@ func TestBlueGreenStartWaitWithSkippedMachine(t *testing.T) {
 	ctx := flapsutil.NewContextWithClient(t.Context(), client)
 	require.NoError(t, bg.WaitForGreenMachinesToBeStarted(ctx))
 	require.Equal(t, int32(count-1), waits.Load())
+	for _, span := range recorder.Ended() {
+		if span.Name() == "green_machines_start_wait" {
+			require.Contains(t, span.Attributes(), attribute.Int("bluegreen.wait.skipped", 1))
+			require.Contains(t, span.Attributes(), attribute.Int("bluegreen.wait.pending", 0))
+
+			return
+		}
+	}
+	t.Fatal("no start wait span")
 }
 
 func TestBlueGreenHealthRead(t *testing.T) {
