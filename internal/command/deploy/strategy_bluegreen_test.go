@@ -1827,3 +1827,33 @@ func TestLateGreenLaunchRequiresOriginalBlueLeases(t *testing.T) {
 		})
 	}
 }
+
+func TestDeployFailsWhenBlueMachinesAreLeftBehind(t *testing.T) {
+	client := &mockFlapsClient{breakDestroy: true}
+	bg := newBlueGreenStrategy(client, 2)
+	bg.teardownRetryAttempts = 1
+	ctx := flapsutil.NewContextWithClient(context.Background(), client)
+	blueIDs := map[string]bool{}
+	for _, entry := range bg.blueMachines {
+		m := entry.leasableMachine.Machine()
+		entry.launchInput.ID = m.ID
+		blueIDs[m.ID] = true
+		require.NoError(t, entry.leasableMachine.AcquireLease(ctx, time.Minute))
+	}
+	client.GetFunc = func(_ context.Context, _, id string) (*fly.Machine, error) {
+		return &fly.Machine{ID: id, Checks: []*fly.MachineCheckStatus{{Name: "check1", Status: fly.Passing}}}, nil
+	}
+
+	err := bg.Deploy(ctx)
+
+	require.ErrorIs(t, err, ErrDestroyBlueMachines)
+	require.Len(t, bg.hangingBlueMachines, 2)
+
+	// The green Machines took over, so rolling back must leave them alone.
+	destroysBefore := len(client.destroyCalls)
+	require.NoError(t, bg.Rollback(ctx, err))
+	require.Len(t, client.destroyCalls, destroysBefore)
+	for _, call := range client.destroyCalls {
+		require.True(t, blueIDs[call.input.ID], "destroyed non-blue Machine %s", call.input.ID)
+	}
+}

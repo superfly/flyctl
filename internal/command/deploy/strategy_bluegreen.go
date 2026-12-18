@@ -1128,6 +1128,14 @@ func (bg *blueGreen) Deploy(ctx context.Context) error {
 		return err
 	}
 
+	// The green Machines serve traffic, but a blue Machine that's still there
+	// runs the old image, and the next bluegreen deploy refuses to start until
+	// it's gone. Fail, so the deploy that left it behind is the one that goes
+	// red. Rollback leaves the green Machines alone for this error.
+	if len(bg.hangingBlueMachines) > 0 {
+		return ErrDestroyBlueMachines
+	}
+
 	fmt.Fprintf(bg.io.ErrOut, "\nDeployment Complete\n")
 
 	return nil
