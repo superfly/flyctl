@@ -279,9 +279,27 @@ func (bg *blueGreen) forceStartRepresentatives() map[int]bool {
 	return forceStart
 }
 
+func (bg *blueGreen) launchTimeout() time.Duration {
+	if bg.timeout > 0 {
+		return bg.timeout
+	}
+	return DefaultWaitTimeout
+}
+
 func (bg *blueGreen) CreateGreenMachines(ctx context.Context) error {
 	ctx, span := tracing.GetTracer().Start(ctx, "green_machines_create")
 	defer span.End()
+
+	// Interrupt in-flight requests too. Keep the caller's context live for rollback.
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	go func() {
+		select {
+		case <-bg.aborted:
+			cancel(ErrAborted)
+		case <-ctx.Done():
+		}
+	}()
 
 	// Limit launch concurrency to a third of the machines to launch.
 	// It helps workaround a resource allocation race when multiple machines
@@ -325,7 +343,9 @@ func (bg *blueGreen) CreateGreenMachines(ctx context.Context) error {
 			}
 
 			greenMachine := machine.NewLeasableMachine(bg.flaps, bg.io, bg.app.Name, newMachineRaw, true)
-			defer releaseLease(ctx, greenMachine)
+			releaseCtx, cancel := context.WithTimeout(ctx, bg.launchTimeout())
+			defer cancel()
+			defer releaseLease(releaseCtx, greenMachine)
 
 			lock.Lock()
 			defer lock.Unlock()
@@ -657,7 +677,7 @@ func (bg *blueGreen) verifyGreen(ctx context.Context, entry *machineUpdateEntry)
 	}
 	launchID := entry.launchInput.Config.Metadata[flyctlBGLaunchIDMetadataKey]
 	if current == nil || current.ID != want.ID || !current.IsActive() || current.Config == nil ||
-		want.Version == "" || current.Version != want.Version || current.Cordoned != want.Cordoned ||
+		want.Version == "" || current.Version != want.Version || !want.Cordoned || !current.Cordoned ||
 		launchID == "" || current.Config.Metadata[flyctlBGLaunchIDMetadataKey] != launchID {
 		return fmt.Errorf("green machine %s changed during deployment", want.ID)
 	}
@@ -1406,6 +1426,7 @@ func (bg *blueGreen) Rollback(ctx context.Context, err error) error {
 
 	if bg.CanDestroyGreenMachines(err) {
 		fmt.Fprintf(bg.io.ErrOut, "\nRolling back failed deployment\n")
+		verify := bg.launchTimedOut.Load() || (bg.isAborted() && errors.Is(err, ErrCreateGreenMachine))
 		var cleanupErrors []error
 		for _, green := range bg.greenMachines {
 			mach := green.leasableMachine
@@ -1413,7 +1434,7 @@ func (bg *blueGreen) Rollback(ctx context.Context, err error) error {
 				cleanupErrors = append(cleanupErrors, fmt.Errorf("skipped green machine %s: %w", mach.Machine().ID, err))
 				continue
 			}
-			if bg.launchTimedOut.Load() {
+			if verify {
 				if err := bg.verifyGreen(ctx, green); err != nil {
 					cleanupErrors = append(cleanupErrors, err)
 					continue
@@ -1662,23 +1683,36 @@ attemptsLoop:
 	for attempt := uint(0); attempt < attempts && ctx.Err() == nil; attempt++ {
 		if !lookupOnly {
 			var created *fly.Machine
-			created, launchErr = bg.flaps.Launch(fly.WithoutHTTPRetries(ctx), bg.app.Name, *launchInput)
+			postCtx, cancel := context.WithTimeout(ctx, bg.launchTimeout())
+			created, launchErr = bg.flaps.Launch(fly.WithoutHTTPRetries(postCtx), bg.app.Name, *launchInput)
+			localTimeout := postCtx.Err() == context.DeadlineExceeded
+			cancel()
 			if launchErr == nil {
 				return created, nil
 			}
+			if ctx.Err() != nil {
+				return nil, context.Cause(ctx)
+			}
 			lookupOnly = machineWriteOutcomeUnknown(launchErr)
-			// The request can time out while flyd is still publishing the
-			// Machine. Extend only the read-only phase, never the POST budget.
-			var response *flaps.FlapsError
-			requestTimedOut = lookupOnly && errors.As(launchErr, &response) && response.ResponseStatusCode == http.StatusRequestTimeout
+			if lookupOnly {
+				// The Machine may still be appearing. Bound the reads separately
+				// from the POST, under the same caller and abort signal.
+				var stopLookup context.CancelFunc
+				ctx, stopLookup = context.WithTimeoutCause(ctx, min(bg.launchTimeout(), time.Minute), launchErr)
+				defer stopLookup()
+
+				var response *flaps.FlapsError
+				requestTimedOut = localTimeout || (errors.As(launchErr, &response) && response.ResponseStatusCode == http.StatusRequestTimeout)
+			}
 			if requestTimedOut {
 				// Rollback must check siblings even if the first lookup fails.
 				bg.launchTimedOut.Store(true)
+				// The POST alone may have outlasted the original blue leases.
+				if localTimeout {
+					bg.extendedLaunchWait.Store(true)
+				}
 			}
 			if requestTimedOut && bg.timeout > 0 {
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeoutCause(ctx, min(bg.timeout, time.Minute), launchErr)
-				defer cancel()
 				// Eight lookups span about 50 seconds at the default delays.
 				attempts, delay, maxDelay = attempt+8, bg.launchRetryDelay, 15*time.Second
 			}
@@ -1693,6 +1727,9 @@ attemptsLoop:
 				return nil, ErrAborted
 			case <-ctx.Done():
 				break attemptsLoop
+			}
+			if ctx.Err() != nil {
+				break
 			}
 			existing, err := bg.findGreenMachineByLaunchID(ctx, launchID)
 			if ctx.Err() != nil {
@@ -1721,7 +1758,7 @@ attemptsLoop:
 			}
 		}
 		if attempt+1 < attempts {
-			// Only the extra wait requires another lease check before cutover.
+			// A slow lookup after a server timeout can also outlast the leases.
 			if requestTimedOut && attempt+1 == max(bg.launchRetryAttempts, 1) {
 				bg.extendedLaunchWait.Store(true)
 			}
