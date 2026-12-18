@@ -85,9 +85,13 @@ type blueGreen struct {
 	ctrlcHook           ctrlc.Handle
 	appConfig           *appconfig.Config
 	hangingBlueMachines []string
-	timestamp           string
-	maxConcurrent       int
-	app                 *flaps.App
+	// stuckBlueMachines holds why each blue Machine on an ok host couldn't be
+	// destroyed. Those keep the next deploy's image check from passing, unlike
+	// Machines on hosts that aren't ok, which the image check skips.
+	stuckBlueMachines []error
+	timestamp         string
+	maxConcurrent     int
+	app               *flaps.App
 
 	rollbackLog RollbackLog
 
@@ -993,6 +997,9 @@ func (bg *blueGreen) DestroyBlueMachines(ctx context.Context) error {
 			if err != nil {
 				tracing.RecordError(ctx, span, err, "failed to destroy blue machine")
 				bg.hangingBlueMachines = append(bg.hangingBlueMachines, gm.launchInput.ID)
+				if m := gm.leasableMachine.Machine(); hostIsOk(m) {
+					bg.stuckBlueMachines = append(bg.stuckBlueMachines, fmt.Errorf("could not destroy machine %s: %w", m.ID, err))
+				}
 
 				return nil
 			}
@@ -1128,12 +1135,14 @@ func (bg *blueGreen) Deploy(ctx context.Context) error {
 		return err
 	}
 
-	// The green Machines serve traffic, but a blue Machine that's still there
-	// runs the old image, and the next bluegreen deploy refuses to start until
-	// it's gone. Fail, so the deploy that left it behind is the one that goes
-	// red. Rollback leaves the green Machines alone for this error.
-	if len(bg.hangingBlueMachines) > 0 {
-		return ErrDestroyBlueMachines
+	// The green Machines serve traffic, but a blue Machine left on an ok host
+	// still runs the old image, and the next bluegreen deploy refuses to start
+	// until it's gone. Fail, so the deploy that left it behind is the one that
+	// goes red. Rollback leaves the green Machines alone for this error. A blue
+	// Machine on a host that isn't ok doesn't block the next deploy, so it only
+	// gets the warning DestroyBlueMachines already printed.
+	if len(bg.stuckBlueMachines) > 0 {
+		return errors.Join(errors.Join(bg.stuckBlueMachines...), ErrDestroyBlueMachines)
 	}
 
 	fmt.Fprintf(bg.io.ErrOut, "\nDeployment Complete\n")

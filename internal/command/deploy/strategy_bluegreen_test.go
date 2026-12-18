@@ -1829,31 +1829,68 @@ func TestLateGreenLaunchRequiresOriginalBlueLeases(t *testing.T) {
 }
 
 func TestDeployFailsWhenBlueMachinesAreLeftBehind(t *testing.T) {
-	client := &mockFlapsClient{breakDestroy: true}
-	bg := newBlueGreenStrategy(client, 2)
-	bg.teardownRetryAttempts = 1
-	ctx := flapsutil.NewContextWithClient(context.Background(), client)
-	blueIDs := map[string]bool{}
-	for _, entry := range bg.blueMachines {
-		m := entry.leasableMachine.Machine()
-		entry.launchInput.ID = m.ID
-		blueIDs[m.ID] = true
-		require.NoError(t, entry.leasableMachine.AcquireLease(ctx, time.Minute))
-	}
-	client.GetFunc = func(_ context.Context, _, id string) (*fly.Machine, error) {
-		return &fly.Machine{ID: id, Checks: []*fly.MachineCheckStatus{{Name: "check1", Status: fly.Passing}}}, nil
+	run := func(t *testing.T) (*blueGreen, *mockFlapsClient, map[string]bool, error) {
+		client := &mockFlapsClient{breakDestroy: true}
+		bg := newBlueGreenStrategy(client, 2)
+		bg.teardownRetryAttempts = 1
+		ctx := flapsutil.NewContextWithClient(context.Background(), client)
+		blueIDs := map[string]bool{}
+		for _, entry := range bg.blueMachines {
+			m := entry.leasableMachine.Machine()
+			entry.launchInput.ID = m.ID
+			blueIDs[m.ID] = true
+			require.NoError(t, entry.leasableMachine.AcquireLease(ctx, time.Minute))
+		}
+		client.GetFunc = func(_ context.Context, _, id string) (*fly.Machine, error) {
+			return &fly.Machine{ID: id, Checks: []*fly.MachineCheckStatus{{Name: "check1", Status: fly.Passing}}}, nil
+		}
+
+		return bg, client, blueIDs, bg.Deploy(ctx)
 	}
 
-	err := bg.Deploy(ctx)
+	t.Run("blue Machine on an ok host fails the deploy", func(t *testing.T) {
+		bg, client, blueIDs, err := run(t)
 
-	require.ErrorIs(t, err, ErrDestroyBlueMachines)
-	require.Len(t, bg.hangingBlueMachines, 2)
+		require.ErrorIs(t, err, ErrDestroyBlueMachines)
+		require.ErrorContains(t, err, "could not destroy machine 1")
+		require.ErrorContains(t, err, "could not destroy machine 2")
+		require.Len(t, bg.hangingBlueMachines, 2)
 
-	// The green Machines took over, so rolling back must leave them alone.
-	destroysBefore := len(client.destroyCalls)
-	require.NoError(t, bg.Rollback(ctx, err))
-	require.Len(t, client.destroyCalls, destroysBefore)
-	for _, call := range client.destroyCalls {
-		require.True(t, blueIDs[call.input.ID], "destroyed non-blue Machine %s", call.input.ID)
-	}
+		// The green Machines took over, so rolling back must leave them alone.
+		destroysBefore := len(client.destroyCalls)
+		require.NoError(t, bg.Rollback(context.Background(), err))
+		require.Len(t, client.destroyCalls, destroysBefore)
+		for _, call := range client.destroyCalls {
+			require.True(t, blueIDs[call.input.ID], "destroyed non-blue Machine %s", call.input.ID)
+		}
+	})
+
+	t.Run("blue Machine on a host that isn't ok only warns", func(t *testing.T) {
+		client := &mockFlapsClient{}
+		bg := newBlueGreenStrategy(client, 2)
+		bg.teardownRetryAttempts = 1
+		ctx := flapsutil.NewContextWithClient(context.Background(), client)
+		for i, entry := range bg.blueMachines {
+			m := entry.leasableMachine.Machine()
+			entry.launchInput.ID = m.ID
+			if i == 1 {
+				m.HostStatus = fly.HostStatusUnreachable
+				continue
+			}
+			require.NoError(t, entry.leasableMachine.AcquireLease(ctx, time.Minute))
+		}
+		client.GetFunc = func(_ context.Context, _, id string) (*fly.Machine, error) {
+			return &fly.Machine{ID: id, Checks: []*fly.MachineCheckStatus{{Name: "check1", Status: fly.Passing}}}, nil
+		}
+		client.destroyFunc = func(id string) error {
+			if id == "2" {
+				return errors.New("host is down")
+			}
+
+			return nil
+		}
+
+		require.NoError(t, bg.Deploy(ctx))
+		require.Equal(t, []string{"2"}, bg.hangingBlueMachines)
+	})
 }
