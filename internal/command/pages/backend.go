@@ -594,12 +594,12 @@ func runBackendRotateSecret(ctx context.Context) error {
 	fmt.Fprintf(io.Out, "%s new shared secret for %s%s (the site switches to it within a minute)\n", io.ColorScheme().SuccessIcon(), site.Name, b.Prefix)
 	if b.Mode == "signed" && b.App != "" && !flag.GetBool(ctx, "no-set-secret") {
 		fmt.Fprintf(io.ErrOut, "Setting FLYPAGES_SECRET on %s (its Machines restart to pick it up)\n", b.App)
-		if err := setAppSecret(ctx, b.App, b.Secret); err == nil {
+		err := setAppSecret(ctx, b.App, b.Secret)
+		if err == nil {
 			fmt.Fprintf(io.Out, "%s FLYPAGES_SECRET set on %s\n", io.ColorScheme().SuccessIcon(), b.App)
 			return nil
-		} else {
-			fmt.Fprintf(io.ErrOut, "! couldn't set it: %v\n", err)
 		}
+		fmt.Fprintf(io.ErrOut, "! couldn't set it: %v\n", err)
 	}
 	fmt.Fprintf(io.Out, "\nShared secret (shown once). Your backend must accept it from now on:\n  X-Fly-Pages-Secret: %s\n", b.Secret)
 
