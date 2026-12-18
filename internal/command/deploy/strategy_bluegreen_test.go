@@ -435,16 +435,15 @@ func TestDeploy(t *testing.T) {
 // list from the start of the deploy (superfly/flyctl#6279).
 func TestTeardownUsesCurrentHostStatus(t *testing.T) {
 	for _, tc := range []struct {
-		name           string
-		listed, fresh  fly.HostStatus
-		getErr         bool
-		wantTeardown   bool // cordoned and stopped through the normal path
-		wantDestroyKey bool // destroyed with the deploy's lease nonce
+		name          string
+		listed, fresh fly.HostStatus
+		getErr        bool
+		wantTeardown  bool // cordoned and stopped through the normal path
 	}{
-		{name: "down at list time, back by teardown", listed: fly.HostStatusUnreachable, fresh: fly.HostStatusOk, wantTeardown: true, wantDestroyKey: true},
+		{name: "down at list time, back by teardown", listed: fly.HostStatusUnreachable, fresh: fly.HostStatusOk, wantTeardown: true},
 		{name: "ok at list time, down by teardown", listed: fly.HostStatusOk, fresh: fly.HostStatusUnreachable},
 		{name: "read fails keeps listed down", listed: fly.HostStatusUnreachable, getErr: true},
-		{name: "read fails keeps listed ok", listed: fly.HostStatusOk, getErr: true, wantTeardown: true, wantDestroyKey: true},
+		{name: "read fails keeps listed ok", listed: fly.HostStatusOk, getErr: true, wantTeardown: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			client := &mockFlapsClient{}
@@ -478,9 +477,115 @@ func TestTeardownUsesCurrentHostStatus(t *testing.T) {
 					nonces = append(nonces, c.nonce)
 				}
 			}
+			// The deploy holds this Machine's lease, so the destroy uses it
+			// whatever the host status (superfly/flyctl#6276).
 			require.Len(t, nonces, 1)
-			require.Equal(t, tc.wantDestroyKey, nonces[0] != "", "destroyed with lease nonce")
+			require.NotEmpty(t, nonces[0], "destroyed with lease nonce")
 		})
+	}
+}
+
+// The deploy leases every listed Machine, including one whose host looked
+// down when the list was taken. Flaps refuses a destroy without that lease's
+// nonce, so the destroy has to use it (superfly/flyctl#6276).
+func TestDeployDestroysLeasedMachineListedOnNonOkHost(t *testing.T) {
+	client := &mockFlapsClient{enforceLeases: true}
+	ctx := flapsutil.NewContextWithClient(context.Background(), client)
+	bg := newBlueGreenStrategy(client, 2)
+	stale := bg.blueMachines[1].leasableMachine.Machine()
+	stale.HostStatus = fly.HostStatusUnreachable
+	stale.ImageRef = fly.MachineImageRef{}
+	for _, entry := range bg.blueMachines {
+		entry.launchInput.ID = entry.leasableMachine.Machine().ID
+		require.NoError(t, entry.leasableMachine.AcquireLease(ctx, time.Minute))
+	}
+
+	require.NoError(t, bg.Deploy(ctx))
+	require.Empty(t, bg.hangingBlueMachines)
+
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	var nonces []string
+	for _, c := range client.destroyCalls {
+		if c.input.ID == stale.ID {
+			nonces = append(nonces, c.nonce)
+		}
+	}
+	require.Equal(t, []string{fmt.Sprintf("%x-lease", stale.ID)}, nonces)
+}
+
+// A lease nonce that flaps refuses on a non-ok host falls back to the
+// unleased force destroy.
+func TestDestroyBlueMachinesFallsBackWithoutRejectedLease(t *testing.T) {
+	client := &mockFlapsClient{}
+	ctx := flapsutil.NewContextWithClient(context.Background(), client)
+	bg := newBlueGreenStrategy(client, 1)
+	m := bg.blueMachines[0].leasableMachine.Machine()
+	m.HostStatus = fly.HostStatusUnreachable
+	bg.blueMachines[0].launchInput.ID = m.ID
+	require.NoError(t, bg.blueMachines[0].leasableMachine.AcquireLease(ctx, time.Minute))
+	calls := 0
+	client.destroyFunc = func(string) error {
+		calls++
+		if calls == 1 {
+			return &flaps.FlapsError{ResponseStatusCode: http.StatusConflict, OriginalError: errors.New("stale nonce")}
+		}
+
+		return nil
+	}
+
+	require.NoError(t, bg.DestroyBlueMachines(ctx))
+	require.Len(t, client.destroyCalls, 2)
+	require.NotEmpty(t, client.destroyCalls[0].nonce)
+	require.Empty(t, client.destroyCalls[1].nonce)
+}
+
+// A transient error on the leased destroy is retried with the lease, not
+// replaced by an unleased destroy that flaps refuses while the lease is held.
+func TestDestroyBlueMachinesRetriesTransientLeasedFailure(t *testing.T) {
+	client := &mockFlapsClient{enforceLeases: true, destroyTransientFailures: 1}
+	ctx := flapsutil.NewContextWithClient(context.Background(), client)
+	bg := newBlueGreenStrategy(client, 1)
+	m := bg.blueMachines[0].leasableMachine.Machine()
+	m.HostStatus = fly.HostStatusUnreachable
+	bg.blueMachines[0].launchInput.ID = m.ID
+	require.NoError(t, bg.blueMachines[0].leasableMachine.AcquireLease(ctx, time.Minute))
+
+	require.NoError(t, bg.DestroyBlueMachines(ctx))
+	require.Empty(t, bg.hangingBlueMachines)
+	require.Len(t, client.destroyCalls, 2)
+	for _, c := range client.destroyCalls {
+		require.NotEmpty(t, c.nonce, "every attempt must carry the lease")
+	}
+}
+
+// A blue Machine left running must fail the deploy, so the failure shows on
+// the deploy that caused it and not on the next one.
+func TestDeployFailsWhenBlueMachineIsNotDestroyed(t *testing.T) {
+	client := &mockFlapsClient{}
+	ctx := flapsutil.NewContextWithClient(context.Background(), client)
+	bg := newBlueGreenStrategy(client, 2)
+	for _, entry := range bg.blueMachines {
+		entry.launchInput.ID = entry.leasableMachine.Machine().ID
+	}
+	client.destroyFunc = func(id string) error {
+		if id == "2" {
+			return &flaps.FlapsError{ResponseStatusCode: http.StatusConflict, OriginalError: errors.New("lease currently held")}
+		}
+
+		return nil
+	}
+
+	err := bg.Deploy(ctx)
+	require.ErrorIs(t, err, ErrDestroyBlueMachines)
+	require.ErrorContains(t, err, "1 blue machine(s) were not destroyed: 2")
+	require.Equal(t, []string{"2"}, bg.hangingBlueMachines)
+	// The new Machines are serving, so rollback must leave them alone.
+	launched := len(client.launchInputs)
+	require.NoError(t, bg.Rollback(ctx, err))
+	require.Len(t, client.launchInputs, launched)
+	for _, c := range client.destroyCalls {
+		require.Contains(t, []string{"1", "2"}, c.input.ID)
 	}
 }
 
@@ -1470,18 +1575,33 @@ func TestBlueTeardownRetriesTransientFailures(t *testing.T) {
 			"blue machines that were successfully destroyed on retry must NOT be reported as hanging")
 	})
 
-	t.Run("Destroy is non-fatal when retries exhaust", func(t *testing.T) {
-		// Force way more failures than the retry budget: destroy must fail
-		// gracefully (adding the machine to hangingBlueMachines), NOT abort
-		// the deploy.
-		client := &mockFlapsClient{destroyTransientFailures: 100}
-		bg := newBlueGreenStrategy(client, 1)
+	t.Run("Destroy reports machines left when retries exhaust", func(t *testing.T) {
+		// Force way more failures than the retry budget for one Machine. The
+		// others must still be destroyed, and the leftover must fail the
+		// deploy rather than exit 0 (superfly/flyctl#6276).
+		client := &mockFlapsClient{}
+		client.destroyFunc = func(id string) error {
+			if id == "1" {
+				return &flaps.FlapsError{ResponseStatusCode: http.StatusRequestTimeout, OriginalError: errors.New("timeout")}
+			}
+
+			return nil
+		}
+		bg := newBlueGreenStrategy(client, 3)
+		for _, entry := range bg.blueMachines {
+			entry.launchInput.ID = entry.leasableMachine.Machine().ID
+		}
 		bg.teardownRetryAttempts = 3
 
 		err := bg.DestroyBlueMachines(ctx)
-		assert.NoError(t, err, "destroy failure must not abort the pool")
-		assert.Len(t, bg.hangingBlueMachines, 1,
+		assert.ErrorContains(t, err, "1 blue machine(s) were not destroyed: 1")
+		assert.Equal(t, []string{"1"}, bg.hangingBlueMachines,
 			"a machine that couldn't be destroyed must be reported to the user for manual cleanup")
+		destroyed := map[string]bool{}
+		for _, c := range client.destroyCalls {
+			destroyed[c.input.ID] = true
+		}
+		assert.True(t, destroyed["2"] && destroyed["3"], "one failed destroy must not stop the others")
 	})
 
 	t.Run("Cordon warns but continues when retries exhaust", func(t *testing.T) {
