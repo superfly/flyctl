@@ -205,7 +205,10 @@ func Launch(ctx context.Context, ref string) (err error) {
 		launchTarget = l.sprite
 	}
 	if err := launchTarget(ctx); err != nil {
-		fmt.Fprintf(out, "\nThe launch stopped: %v\nTo remove what it made: fly-wip destroy --template-app %s\n", err, l.app)
+		fmt.Fprintf(out, "\nThe launch stopped: %v\n", err)
+		if _, serr := os.Stat(l.recFile); serr == nil {
+			fmt.Fprintf(out, "To remove what it made: fly-wip destroy --template-app %s\n", l.app)
+		}
 		return err
 	}
 
@@ -325,10 +328,17 @@ func (l *launch) machine(ctx context.Context) error {
 	if err := l.writeConfig(nil); err != nil {
 		return err
 	}
-	if err := r.run(ctx, "apps", "create", l.app, "--org", l.org); err != nil {
+	exists, err := appExists(ctx, l.app)
+	if err != nil {
 		return err
 	}
+	if exists {
+		return fmt.Errorf("the app %s exists already: choose another name with --name", l.app)
+	}
 	if err := l.save(); err != nil {
+		return err
+	}
+	if err := r.run(ctx, "apps", "create", l.app, "--org", l.org); err != nil {
 		return err
 	}
 

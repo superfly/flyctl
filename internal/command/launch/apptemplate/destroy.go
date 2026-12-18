@@ -11,10 +11,25 @@ import (
 	"time"
 
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/state"
 	"github.com/superfly/flyctl/iostreams"
+	"github.com/superfly/graphql"
 )
+
+var appExists = func(ctx context.Context, name string) (bool, error) {
+	_, err := flyutil.ClientFromContext(ctx).GetAppCompact(ctx, name)
+	var gqlErr *graphql.GraphQLError
+	switch {
+	case err == nil:
+		return true, nil
+	case errors.As(err, &gqlErr) && gqlErr.Extensions.Code == "NOT_FOUND":
+		return false, nil
+	default:
+		return false, err
+	}
+}
 
 // Record is what a template launch made, kept on this computer so that
 // destroy removes all of it.
@@ -80,13 +95,25 @@ func Destroy(ctx context.Context, app string) error {
 	if rec.Postgres != "" {
 		steps = append(steps, step{"the Postgres cluster " + rec.Postgres, []string{"mpg", "destroy", rec.Postgres, "--yes"}})
 	}
+	appGone := false
 	if rec.Target != "sprite" {
-		steps = append(steps, step{"the app " + rec.App, []string{"apps", "destroy", rec.App, "--yes"}})
+		exists, err := appExists(ctx, rec.App)
+		if err != nil {
+			return err
+		}
+		if exists {
+			steps = append(steps, step{"the app " + rec.App, []string{"apps", "destroy", rec.App, "--yes"}})
+		} else {
+			appGone = true
+		}
 	}
 
 	fmt.Fprintf(out, "%s was launched from %s on %s, in %s. Destroying:\n", rec.App, rec.Template, rec.Created.Format(time.RFC822), rec.Org)
 	for _, s := range steps {
 		fmt.Fprintf(out, "  %s\n", s.what)
+	}
+	if appGone {
+		fmt.Fprintf(out, "  the app %s: already gone\n", rec.App)
 	}
 	if streams.IsInteractive() && !flag.GetYes(ctx) {
 		ok, err := prompt.Confirm(ctx, "Destroy all of it?")
