@@ -192,6 +192,20 @@ func TestLoadAllowsFilesItNeeds(t *testing.T) {
 	assert.True(t, tmpl.Targets.Sprite.AutoIdle)
 }
 
+func TestLoadSpriteOnlyNeedsNoConfig(t *testing.T) {
+	targets := "[targets]\nrecommended = \"sprite\"\n\n[targets.sprite]\nwhy = \"For one person.\"\nsetup = \"sprite/setup.sh\"\n"
+	spec := goodSpec[:strings.Index(goodSpec, "[targets]")] + targets
+	files := map[string]string{TemplateFile: spec, ConfigFile: "", "sprite/setup.sh": "#!/bin/sh\n"}
+
+	tmpl, err := Load(writeTemplate(t, "example", files))
+	require.NoError(t, err)
+	assert.Nil(t, tmpl.Targets.Machine)
+
+	files[TemplateFile] = strings.Replace(spec, `recommended = "sprite"`, "recommended = \"sprite\"\n\n[targets.machine]\nwhy = \"It stays on.\"", 1)
+	_, err = Load(writeTemplate(t, "example", files))
+	assert.ErrorContains(t, err, "fly.toml: missing")
+}
+
 func TestLoadServiceForms(t *testing.T) {
 	spec := strings.Replace(goodSpec, `postgres = "dev-256"`, `postgres = { plan = "dev-256", extensions = ["vector", "pg_stat_statements"] }
 redis = { plan = "pay-as-you-go", eviction = true }

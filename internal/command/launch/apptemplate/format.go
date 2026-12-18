@@ -668,6 +668,9 @@ func (t *Template) checkConfig(c *checker) {
 	defer func() { c.problems = append(c.problems, fc.problems...) }()
 
 	text, err := os.ReadFile(filepath.Join(t.Dir, ConfigFile))
+	if errors.Is(err, fs.ErrNotExist) && t.Targets.Machine == nil {
+		return
+	}
 	if err != nil {
 		fc.add("", "missing")
 		return
