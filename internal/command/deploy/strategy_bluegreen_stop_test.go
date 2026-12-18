@@ -136,11 +136,14 @@ func TestBlueGreenStopWaitKeepsIndividualFailures(t *testing.T) {
 // Ensure a stalled stop is counted separately from a failed wait and a skipped host.
 func TestBlueGreenStopWaitProgress(t *testing.T) {
 	recorder := recordReadinessSpans(t)
+	var release chan struct{}
 	client := &mock.FlapsClient{WaitFunc: func(ctx context.Context, _, id string, _ ...flaps.WaitOption) error {
 		if id == "1" {
 			return &flaps.FlapsError{ResponseStatusCode: http.StatusBadRequest, OriginalError: errors.New("invalid wait")}
 		}
-		<-ctx.Done()
+		// Hold the response until the coordinator has recorded the timeout.
+		<-release
+
 		return ctx.Err()
 	}}
 	bg := newBlueGreenStrategy(client, 3)
@@ -148,6 +151,8 @@ func TestBlueGreenStopWaitProgress(t *testing.T) {
 	bg.timeout = 3 * time.Second
 	bg.blueMachines[2].leasableMachine.Machine().HostStatus = "unreachable"
 	synctest.Test(t, func(t *testing.T) {
+		release = make(chan struct{})
+		defer close(release)
 		err := bg.WaitForBlueMachinesToBeStopped(flapsutil.NewContextWithClient(t.Context(), client))
 		require.ErrorIs(t, err, ErrWaitTimeout)
 	})
@@ -165,4 +170,29 @@ func TestBlueGreenStopWaitProgress(t *testing.T) {
 		}
 	}
 	t.Fatal("no stop wait span")
+}
+
+// Ensure the first failed green wait is not also counted as outstanding.
+func TestBlueGreenStartWaitRefusal(t *testing.T) {
+	recorder := recordReadinessSpans(t)
+	client := &mock.FlapsClient{WaitFunc: func(context.Context, string, string, ...flaps.WaitOption) error {
+		return &flaps.FlapsError{ResponseStatusCode: http.StatusBadRequest, OriginalError: errors.New("invalid wait")}
+	}}
+	bg := newBlueGreenStrategy(client, 1)
+	defer bg.ctrlcHook.Done()
+	bg.greenMachines = bg.blueMachines
+	synctest.Test(t, func(t *testing.T) {
+		err := bg.WaitForGreenMachinesToBeStarted(flapsutil.NewContextWithClient(t.Context(), client))
+		require.ErrorContains(t, err, "invalid wait")
+	})
+	for _, span := range recorder.Ended() {
+		if span.Name() == "green_machines_start_wait" {
+			require.Subset(t, span.Attributes(), []attribute.KeyValue{
+				attribute.String("bluegreen.wait.outcome", "error"), attribute.Int("bluegreen.wait.failed", 1), attribute.Int("bluegreen.wait.pending", 0),
+			})
+
+			return
+		}
+	}
+	t.Fatal("no start wait span")
 }
