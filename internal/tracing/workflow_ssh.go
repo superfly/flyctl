@@ -34,10 +34,10 @@ func workflowSSHErrorDetails(err error) []attribute.KeyValue {
 			channelReason = "resource_shortage"
 		}
 		attrs = append(attrs, attribute.String("ssh.channel_open.reason", channelReason))
-	case errors.Is(err, io.EOF):
-		reason = "eof"
 	case errors.Is(err, io.ErrUnexpectedEOF):
 		reason = "unexpected_eof"
+	case errors.Is(err, io.EOF):
+		reason = "eof"
 	default:
 		// x/crypto/ssh has no exported client authentication error. Recognize
 		// only its complete messages for our none/publickey configuration.
@@ -49,6 +49,11 @@ func workflowSSHErrorDetails(err error) []attribute.KeyValue {
 			"ssh: unable to authenticate, attempted methods [none], no supported methods remain":
 			reason = "authentication_failed"
 		}
+	}
+
+	// Preserve the existing workflow error type for transport closures.
+	if reason == "eof" || reason == "unexpected_eof" {
+		attrs[0] = attribute.String("error.type", reason)
 	}
 
 	return append(attrs, attribute.String("ssh.error.code", reason))

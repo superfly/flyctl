@@ -76,7 +76,11 @@ func TestWorkflowSSHHandshakeDetails(t *testing.T) {
 			ctx, span := provider.Tracer("test").Start(context.Background(), "workflow.connect_ssh")
 			finishWorkflowSpan(ctx, span, WithWorkflowErrorFallback(err, WorkflowErrorSSHHandshake))
 			got := recorder.Ended()[0]
-			if attrValue(got.Attributes(), "ssh.error.code") != tc.want || attrValue(got.Attributes(), "error.type") != "ssh_protocol" {
+			typ := "ssh_protocol"
+			if tc.name == "EOF" {
+				typ = "eof"
+			}
+			if attrValue(got.Attributes(), "ssh.error.code") != tc.want || attrValue(got.Attributes(), "error.type") != typ {
 				t.Fatal(got.Attributes())
 			}
 			if len(got.Attributes()) != 3 || len(got.Events()) != 0 || got.Status().Description != "workflow operation failed" {
