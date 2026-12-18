@@ -110,6 +110,37 @@ func TestDestroyWaitFailsWhenTheSpriteStays(t *testing.T) {
 	assert.NoFileExists(t, filepath.Join(e.workDir, ".sprite"))
 }
 
+func TestDestroyWaitSaysWhyChecksFailedWhenTimeRunsOut(t *testing.T) {
+	fastDestroy(t, 50*time.Millisecond)
+
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodDelete {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+
+		errorReply(http.StatusInternalServerError)(w, r)
+	})
+
+	e := newEnv(t, newDestroy(), "--yes", "--wait", "dev")
+	err := runDestroy(e.ctx, testSession(api))
+	require.ErrorContains(t, err, "not seen to finish within 50ms; the last check failed:")
+	assert.Greater(t, len(api.requests), 2, "a server error is tried again")
+}
+
+func TestDestroyWaitStopsOnAFailureThatWontPass(t *testing.T) {
+	fastDestroy(t, 10*time.Second)
+
+	api := newFakeAPI(t, destroyReplies([]http.HandlerFunc{func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte("not json"))
+	}}))
+
+	e := newEnv(t, newDestroy(), "--yes", "--wait", "dev")
+	require.ErrorContains(t, runDestroy(e.ctx, testSession(api)), "could not check that it is gone")
+	assert.Len(t, api.requests, 2, "an unreadable answer is not tried again")
+}
+
 func TestDestroyWaitWithATokenThatCannotReadTheSprite(t *testing.T) {
 	api := newFakeAPI(t, destroyReplies([]http.HandlerFunc{errorReply(http.StatusForbidden)}))
 

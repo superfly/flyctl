@@ -333,11 +333,18 @@ func awaitDestroyed(ctx context.Context, s *session, name string) error {
 	waitCtx, cancel := context.WithTimeout(ctx, destroyWait)
 	defer cancel()
 
+	// lastErr is the failure of the last check that ended before the wait
+	// did, reported if the wait runs out.
+	var lastErr error
+
 	for waiting := false; ; {
 		var info struct {
 			Status string `json:"status"`
 		}
 		err := s.getJSON(waitCtx, spritePath(name, ""), &info)
+		if waitCtx.Err() == nil {
+			lastErr = err
+		}
 
 		// A sprite that isn't being deleted is a new one with the same name.
 		if err == nil && info.Status != "deleting" {
@@ -352,6 +359,13 @@ func awaitDestroyed(ctx context.Context, s *session, name string) error {
 			case status < 500 && status != http.StatusTooManyRequests:
 				return fmt.Errorf("the API accepted the destroy of sprite %s, but flyctl could not check that it is gone: %w", name, err)
 			}
+		}
+
+		// A failure that isn't an answer from the API, such as a certificate
+		// error or a host that doesn't exist, won't pass on a retry. The end of
+		// the wait itself is reported below.
+		if err != nil && apiErr == nil && waitCtx.Err() == nil && !isRetryable(err) {
+			return fmt.Errorf("the API accepted the destroy of sprite %s, but flyctl could not check that it is gone: %w", name, err)
 		}
 
 		if err == nil && !waiting {
@@ -371,11 +385,16 @@ func awaitDestroyed(ctx context.Context, s *session, name string) error {
 				check += " --org " + s.Org
 			}
 
+			msg := fmt.Sprintf("the API accepted the destroy of sprite %s, but it was not seen to finish within %s", name, destroyWait)
+			if lastErr != nil {
+				msg += fmt.Sprintf("; the last check failed: %v", lastErr)
+			}
+
 			return flyerr.WithSuggestion(
-				fmt.Errorf("the API accepted the destroy of sprite %s, but it was not seen to finish within %s", name, destroyWait),
+				errors.New(msg),
 				"The delete continues without flyctl. Check on it with '"+check+"'.",
 			)
-		case <-time.After(destroyPollInterval):
+		case <-time.After(retryWait(err, destroyPollInterval)):
 		}
 	}
 }
