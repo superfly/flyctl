@@ -24,8 +24,11 @@ type mockFlapsClient struct {
 	omitListedMachines bool
 	breakDestroy       bool
 	destroyFunc        func(string) error
-	breakLease         bool
-	breakGet           bool
+	// enforceLeases makes Destroy refuse a leased Machine unless the call
+	// carries that lease's nonce, as flaps does.
+	enforceLeases bool
+	breakLease    bool
+	breakGet      bool
 	// unhealthyGet, when true, makes Get return a Machine whose health check
 	// status is Critical. Used to simulate an app that starts but whose
 	// checks fail — e.g. because the new config changed the internal_port
@@ -246,8 +249,15 @@ func (m *mockFlapsClient) Destroy(ctx context.Context, appName string, input fly
 			ResponseBody:       []byte("upstream timeout"),
 		}
 	}
+	_, leased := m.leases[input.ID]
 	m.mu.Unlock()
 
+	if m.enforceLeases && leased && nonce != fmt.Sprintf("%x-lease", input.ID) {
+		return &flaps.FlapsError{
+			OriginalError:      fmt.Errorf("aborted: machine ID %s lease currently held", input.ID),
+			ResponseStatusCode: http.StatusConflict,
+		}
+	}
 	if m.destroyFunc != nil {
 		return m.destroyFunc(input.ID)
 	}
