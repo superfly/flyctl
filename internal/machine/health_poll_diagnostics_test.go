@@ -35,6 +35,9 @@ func TestHealthPollDiagnostics(t *testing.T) {
 		{name: "parent canceled", outcome: "parent_canceled", state: "not_observed", lastError: "none", successes: 1},
 		{name: "503 deadline", outcome: "wait_deadline", state: "not_observed", lastError: "http", failures: 1, transient: 1, status: 503, interrupted: true},
 		{name: "404 deadline", outcome: "wait_deadline", state: "not_observed", lastError: "http", failures: 1, transient: 1, status: 404},
+		{name: "503 last deadline", outcome: "wait_deadline", state: "nonpassing", lastError: "http", successes: 1, failures: 2, transient: 2, status: 503, total: 2, passing: 1, interrupted: true},
+		{name: "results last deadline", outcome: "wait_deadline", state: "nonpassing", lastError: "http", successes: 1, failures: 2, transient: 2, status: 503, total: 2, passing: 1, interrupted: true},
+		{name: "sleep deadline", outcome: "wait_deadline", state: "nonpassing", lastError: "none", successes: 1, total: 2, passing: 1},
 		{name: "changed", outcome: "target_changed", state: "not_observed", lastError: "none", successes: 1},
 		{name: "partial deadline", outcome: "wait_deadline", state: "passing", lastError: "none", successes: 2, interrupted: true, total: 1, passing: 1},
 		{name: "read deadline", outcome: "api_error", state: "not_observed", lastError: "deadline", failures: 1},
@@ -83,6 +86,16 @@ func TestHealthPollDiagnostics(t *testing.T) {
 						return nil, &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}
 					}
 					return passing, nil
+				case "503 last deadline", "results last deadline":
+					if (calls == 1 && tc.name == "503 last deadline") || (calls == 3 && tc.name == "results last deadline") {
+						return nonpassing, nil
+					}
+					if calls <= 3 {
+						return nil, apiError(http.StatusServiceUnavailable)
+					}
+					<-readCtx.Done()
+
+					return nil, readCtx.Err()
 				case "503 deadline":
 					if calls == 1 {
 						return nil, apiError(http.StatusServiceUnavailable)
@@ -114,7 +127,7 @@ func TestHealthPollDiagnostics(t *testing.T) {
 					return passing, nil
 				default:
 					if calls == 1 {
-						if tc.name == "nonpassing deadline" {
+						if tc.name == "nonpassing deadline" || tc.name == "sleep deadline" {
 							return nonpassing, nil
 						}
 						return &fly.Machine{ID: "synthetic-machine", State: fly.MachineStateStarted}, nil
@@ -129,6 +142,9 @@ func TestHealthPollDiagnostics(t *testing.T) {
 				machine.Config = nil
 			}
 			lm := newTestLeasableMachine(client, machine)
+			if tc.name == "sleep deadline" {
+				lm.retryDelay = func(time.Duration) time.Duration { return time.Minute }
+			}
 			if tc.name == "404 deadline" {
 				machine.Version = "v1"
 				lm.retryDelay = func(time.Duration) time.Duration { return time.Minute }
@@ -145,7 +161,7 @@ func TestHealthPollDiagnostics(t *testing.T) {
 				require.Error(t, err)
 			}
 			wantCalls := tc.successes + tc.failures
-			if tc.interrupted {
+			if tc.interrupted || tc.name == "sleep deadline" {
 				wantCalls++
 			}
 			require.Equal(t, wantCalls, calls)
@@ -162,6 +178,12 @@ func TestHealthPollDiagnostics(t *testing.T) {
 			}
 			if tc.name == "partial deadline" {
 				require.Equal(t, int64(1), attrs["health.results.pending"])
+			}
+			switch tc.name {
+			case "503 last deadline":
+				require.Equal(t, int64(2), attrs["health.poll.consecutive_errors"])
+			case "results last deadline":
+				require.Equal(t, int64(0), attrs["health.poll.consecutive_errors"])
 			}
 			require.Equal(t, tc.interrupted, attrs["health.poll.interrupted"])
 			require.Equal(t, tc.outcome, attrs["health.wait.outcome"])

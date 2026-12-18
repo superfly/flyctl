@@ -501,10 +501,11 @@ func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeou
 	canRecheck := version != ""
 	unhealthy := make(map[string]bool)
 	for {
+		active := waitCtx.Err() == nil
 		updateMachine, err := lm.flapsClient.Get(waitCtx, lm.appName, target.ID)
-		// A canceled read should not replace the last API failure.
+		// A read after a canceled backoff never had a live request budget.
 		if cause := waitCtx.Err(); cause != nil && errors.Is(err, cause) {
-			diagnostics.interrupted = true
+			diagnostics.interrupted = active
 		} else {
 			diagnostics.observeRead(err)
 		}
