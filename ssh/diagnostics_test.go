@@ -292,25 +292,36 @@ func TestSSHHandshakeWriteEOF(t *testing.T) {
 	t.Fatal("missing handshake span")
 }
 
-// Ensure cancellation ends a pending request before the peer replies, and a
-// late acknowledgement cannot mark the session started or change its result.
+// Ensure a reply after cancellation cannot mark the session started or
+// change its result, even if attachPipes hasn't returned yet.
 func TestSSHPendingRequestCancellation(t *testing.T) {
 	for _, tc := range []struct {
 		mode, cmd, result string
 		code              tracing.WorkflowErrorCode
+		cancelAtReply     bool
 	}{
-		{"shell", "", "canceled", tracing.WorkflowErrorCanceled},
-		{"exec", "private-command", "canceled", tracing.WorkflowErrorCanceled},
-		{"exec", "private-command", "deadline", tracing.WorkflowErrorDeadlineExceeded},
+		{"shell", "", "canceled", tracing.WorkflowErrorCanceled, false},
+		{"exec", "private-command", "canceled", tracing.WorkflowErrorCanceled, false},
+		{"exec", "private-command", "deadline", tracing.WorkflowErrorDeadlineExceeded, false},
+		{"shell", "", "canceled", tracing.WorkflowErrorCanceled, true},
+		{"exec", "private-command", "canceled", tracing.WorkflowErrorCanceled, true},
 	} {
-		t.Run(tc.mode+"/"+tc.result, func(t *testing.T) {
+		name := tc.mode + "/" + tc.result
+		if tc.cancelAtReply {
+			name += "_at_reply"
+		}
+		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				ctx, root, recorder := sshDiagnosticRecorder(t)
 				ctx, _ = tracing.NewSSHAttempt(ctx)
 				ctx, cancel := context.WithTimeout(ctx, time.Second)
 				defer cancel()
 				reply := make(chan struct{})
-				client := &gossh.Client{Conn: delayedReplyConn{reply: reply}}
+				beforeReply := func() { <-reply }
+				if tc.cancelAtReply {
+					beforeReply = cancel
+				}
+				client := &gossh.Client{Conn: delayedReplyConn{beforeReply: beforeReply}}
 				sess, err := client.NewSession()
 				require.NoError(t, err)
 				started := false
@@ -318,7 +329,7 @@ func TestSSHPendingRequestCancellation(t *testing.T) {
 				done := make(chan error, 1)
 				go func() { done <- s.attach(ctx, sess, tc.cmd) }()
 				synctest.Wait()
-				if tc.code == tracing.WorkflowErrorCanceled {
+				if !tc.cancelAtReply && tc.code == tracing.WorkflowErrorCanceled {
 					cancel()
 				}
 				err = <-done
@@ -327,6 +338,7 @@ func TestSSHPendingRequestCancellation(t *testing.T) {
 				synctest.Wait()
 
 				require.Equal(t, tc.code, tracing.WorkflowErrorCodeFor(err))
+				require.ErrorContains(t, err, "the remote process may still be running")
 				if tc.mode == "exec" {
 					require.Len(t, spans, 1)
 					require.Equal(t, "ssh.exec_request", spans[0].Name())
@@ -346,22 +358,24 @@ func TestSSHPendingRequestCancellation(t *testing.T) {
 
 type delayedReplyConn struct {
 	gossh.Conn
-	reply <-chan struct{}
+	beforeReply func()
 }
 
 func (c delayedReplyConn) OpenChannel(string, []byte) (gossh.Channel, <-chan *gossh.Request, error) {
 	requests := make(chan *gossh.Request)
 	close(requests)
-	return delayedReplyChannel{reply: c.reply}, requests, nil
+
+	return delayedReplyChannel{beforeReply: c.beforeReply}, requests, nil
 }
 
 type delayedReplyChannel struct {
 	gossh.Channel
-	reply <-chan struct{}
+	beforeReply func()
 }
 
 func (c delayedReplyChannel) SendRequest(string, bool, []byte) (bool, error) {
-	<-c.reply
+	c.beforeReply()
+
 	return true, nil
 }
 

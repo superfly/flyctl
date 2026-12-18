@@ -125,6 +125,11 @@ func (s *SessionIO) attach(ctx context.Context, sess *ssh.Session, cmd string) e
 	}
 	err = s.attachPipes(ctx, stdin, stdout, stderr, func() error {
 		err := start()
+		// Cancellation can precede a reply even if attachPipes hasn't
+		// returned yet. Leave completion to the cancellation path below.
+		if canceled := ctx.Err(); canceled != nil {
+			return canceled
+		}
 		if !finishRequest(err) {
 			// attachPipes treats a bare EOF as a normal disconnect.
 			if err == io.EOF {
@@ -210,6 +215,10 @@ func (s *SessionIO) attachPipes(ctx context.Context, stdin io.WriteCloser, stdou
 	cmdC := make(chan error, 1)
 	go func() {
 		err := run()
+		if err != nil && err == ctx.Err() {
+			// Let ctx.Done deliver the forced-close warning.
+			return
+		}
 		if err == io.EOF {
 			err = nil
 		}
