@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"html/template"
+	"io"
 	"os"
 	"regexp"
 	"runtime/debug"
@@ -39,6 +40,7 @@ import (
 
 	term2 "github.com/superfly/flyctl/terminal"
 
+	"github.com/superfly/flyctl/internal/command/launch/plan"
 	"github.com/superfly/flyctl/internal/command/root"
 	tracecmd "github.com/superfly/flyctl/internal/command/trace"
 )
@@ -89,6 +91,7 @@ func Run(ctx context.Context, io *iostreams.IOStreams, args ...string) int {
 		}
 	}
 
+	args = normalizeLaunchDB(cmd, args)
 	cmd.SetArgs(args)
 	cmd.SilenceErrors = true
 
@@ -146,6 +149,54 @@ func Run(ctx context.Context, io *iostreams.IOStreams, args ...string) int {
 
 		return 1
 	}
+}
+
+// A bare --db means the default database, so pflag only accepts an explicit
+// value with "=". Join an adjacent database type before pflag loses its position.
+func normalizeLaunchDB(rootCmd *cobra.Command, args []string) []string {
+	if !slices.Contains(args, "--db") {
+		return args
+	}
+	cmd, _, err := rootCmd.Find(args)
+	if err != nil || cmd.Parent() != rootCmd || cmd.Name() != "launch" {
+		return args
+	}
+
+	flags := pflag.NewFlagSet("launch", pflag.ContinueOnError)
+	flags.SetOutput(io.Discard)
+	flags.AddFlagSet(cmd.Flags())
+
+	var out []string
+	start := 0
+	for i, arg := range args {
+		if arg == "--" {
+			break
+		}
+		if arg != "--db" || i+1 == len(args) {
+			continue
+		}
+		db, _ := plan.NormalizeDBFlag(args[i+1])
+		if db != "mpg" && db != "upg" {
+			continue
+		}
+		// Check the prefix without setting any flags. In `--name --db mpg`,
+		// for example, --db is the value of --name.
+		if err := flags.ParseAll(args[start:i], func(*pflag.Flag, string) error { return nil }); err != nil {
+			return args
+		}
+		// The first pair must follow the launch command itself.
+		if start == 0 && !slices.Equal(flags.Args(), []string{"launch"}) {
+			return args
+		}
+		out = append(out, args[start:i]...)
+		out = append(out, "--db="+args[i+1])
+		start = i + 2
+	}
+	if start == 0 {
+		return args
+	}
+
+	return append(out, args[start:]...)
 }
 
 // commandOutcome says how a command ended for its stats. A command that

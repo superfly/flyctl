@@ -628,6 +628,20 @@ func (mr *MockFlapsClientMockRecorder) GetIPAssignments(ctx, appName any) *gomoc
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetIPAssignments", reflect.TypeOf((*MockFlapsClient)(nil).GetIPAssignments), ctx, appName)
 }
 
+// GetMachineVersion mocks base method.
+func (m *MockFlapsClient) GetMachineVersion(ctx context.Context, appName, machineID, version string, out any) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetMachineVersion", ctx, appName, machineID, version, out)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+// GetMachineVersion indicates an expected call of GetMachineVersion.
+func (mr *MockFlapsClientMockRecorder) GetMachineVersion(ctx, appName, machineID, version, out any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetMachineVersion", reflect.TypeOf((*MockFlapsClient)(nil).GetMachineVersion), ctx, appName, machineID, version, out)
+}
+
 // GetManagedPostgresCluster mocks base method.
 func (m *MockFlapsClient) GetManagedPostgresCluster(ctx context.Context, id string) (flaps.ManagedPostgresCluster, error) {
 	m.ctrl.T.Helper()
@@ -1235,6 +1249,21 @@ func (m *MockFlapsClient) UpdateAppSecrets(ctx context.Context, appName string, 
 func (mr *MockFlapsClientMockRecorder) UpdateAppSecrets(ctx, appName, values any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateAppSecrets", reflect.TypeOf((*MockFlapsClient)(nil).UpdateAppSecrets), ctx, appName, values)
+}
+
+// UpdateCertificate mocks base method.
+func (m *MockFlapsClient) UpdateCertificate(ctx context.Context, appName, hostname string, req fly.UpdateCertificateRequest) (*fly.CertificateDetailResponse, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "UpdateCertificate", ctx, appName, hostname, req)
+	ret0, _ := ret[0].(*fly.CertificateDetailResponse)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// UpdateCertificate indicates an expected call of UpdateCertificate.
+func (mr *MockFlapsClientMockRecorder) UpdateCertificate(ctx, appName, hostname, req any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "UpdateCertificate", reflect.TypeOf((*MockFlapsClient)(nil).UpdateCertificate), ctx, appName, hostname, req)
 }
 
 // UpdateManagedPostgresMaintenanceWindow mocks base method.

@@ -20,10 +20,106 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
+	"github.com/superfly/flyctl/internal/command/root"
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/iostreams"
 )
+
+func TestRemovedMCPServer(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "mcp.json")
+	original := []byte(`{"mcpServers":{"other":{"command":"other"}}}`)
+	require.NoError(t, os.WriteFile(path, original, 0o600))
+
+	for _, args := range [][]string{
+		{},
+		{"--read-only"},
+		{"--allow-write", "--access-token", "test-token"},
+		{"--stream", "--port", "8080"},
+		{"--sse", "--inspector"},
+		{"--config", path, "--server", "custom"},
+	} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			code, stdout, stderr := runCLI(t, []string{"FLY_CONFIG_DIR=" + t.TempDir()}, append([]string{"mcp", "server"}, args...)...)
+			require.Equal(t, 1, code)
+			require.Empty(t, stdout)
+			require.Contains(t, stderr, "fly mcp server has been removed")
+			require.Contains(t, stderr, "fly mcp migrate")
+			require.Contains(t, stderr, "https://mcp.fly.io")
+			require.NotContains(t, stderr, "test-token")
+
+			got, err := os.ReadFile(path)
+			require.NoError(t, err)
+			require.Equal(t, original, got)
+		})
+	}
+
+	for _, help := range []string{"--help", "-h"} {
+		code, stdout, _ := runCLI(t, []string{"FLY_CONFIG_DIR=" + t.TempDir()}, "mcp", "server", help)
+		require.Zero(t, code)
+		require.Contains(t, stdout, "fly mcp migrate")
+	}
+}
+
+func TestLaunchDBArgument(t *testing.T) {
+	for _, tc := range []struct{ args, db, extra string }{
+		{"launch --db mpg", "mpg", ""},
+		{"launch --db upg", "upg", ""},
+		{"launch --db legacy", "legacy", ""},
+		{"--verbose launch --name my-app --db managed -y", "managed", ""},
+		{"launch --db=mpg --db unmanaged", "unmanaged", ""},
+		{"launch --db mpg --db upg", "upg", ""},
+		{"launch --db mpg --db=false", "false", ""},
+		{"launch --db --name mpg", "true", ""},
+		{"launch --db", "true", ""},
+		{"launch --db=mpg", "mpg", ""},
+		{"launch --db=upg", "upg", ""},
+		{"launch --db=true upg", "true", "upg"},
+		{"launch --db bogus", "true", "bogus"},
+		{"launch --db false", "true", "false"},
+		{"launch mpg --db", "true", "mpg"},
+		{"launch --db --name example mpg", "true", "mpg"},
+		{"launch --name --db mpg", "", "mpg"},
+		{"launch --db --ha false", "true", "false"},
+		{"launch -o --db upg", "", "upg"},
+	} {
+		t.Run(tc.args, func(t *testing.T) {
+			rootCmd := root.New()
+			args := normalizeLaunchDB(rootCmd, strings.Fields(tc.args))
+			cmd, rest, err := rootCmd.Find(args)
+			require.NoError(t, err)
+			require.Equal(t, "launch", cmd.Name())
+			require.NoError(t, cmd.ParseFlags(rest))
+			require.Equal(t, tc.db, cmd.Flags().Lookup("db").Value.String())
+			err = cmd.ValidateArgs(cmd.Flags().Args())
+			if tc.extra == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, `unknown command "`+tc.extra+`"`)
+			}
+		})
+	}
+}
+
+func TestLaunchDBExtraArgument(t *testing.T) {
+	t.Setenv("FLY_CONFIG_DIR", t.TempDir())
+	ios, _, _, stderr := iostreams.Test()
+	code := Run(t.Context(), ios, "launch", "--db", "mpg", "extra")
+	require.Equal(t, 1, code)
+	require.Contains(t, stderr.String(), `unknown command "extra"`)
+}
+
+func TestLaunchDBLeavesOtherCommandsAndScannerArgsAlone(t *testing.T) {
+	cmd := root.New()
+	for _, line := range []string{
+		"--db mpg launch",
+		"launch -- --db mpg",
+		"launch plan propose --db mpg",
+		"ssh console --command --db mpg",
+	} {
+		require.Equal(t, strings.Fields(line), normalizeLaunchDB(cmd, strings.Fields(line)))
+	}
+}
 
 func TestFlyNoPrompt(t *testing.T) {
 	clearAgentMarkers(t)

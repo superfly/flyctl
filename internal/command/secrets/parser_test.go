@@ -246,6 +246,27 @@ func TestParseSecretsValidEdgeCases(t *testing.T) {
 		{name: "unquoted value with tab before comment", input: "FOO=bar\t# comment", want: map[string]string{"FOO": "bar"}},
 		{name: "multiline closes at EOF", input: "FOO=\"\"\"a\nb\"\"\"", want: map[string]string{"FOO": "a\nb"}},
 		{name: "multiline CRLF", input: "FOO=\"\"\"a\r\nb\"\"\"\r\nBAR=value", want: map[string]string{"FOO": "a\nb", "BAR": "value"}},
+		{name: "single-line triple quotes with trailing spaces", input: "FOO=\"\"\"abc\"\"\"  \nBAR=value", want: map[string]string{"FOO": "abc", "BAR": "value"}},
+		{name: "single-line triple quotes with trailing tab", input: "FOO=\"\"\"abc\"\"\"\t\nBAR=value", want: map[string]string{"FOO": "abc", "BAR": "value"}},
+		{name: "multiline closing quotes with trailing spaces", input: "FOO=\"\"\"a\nb\"\"\"  \nBAR=value", want: map[string]string{"FOO": "a\nb", "BAR": "value"}},
+		{name: "multiline closing quotes alone with trailing tab", input: "FOO=\"\"\"\na\n\"\"\"\t\nBAR=value", want: map[string]string{"FOO": "\na\n", "BAR": "value"}},
+		{name: "comment after multiline", input: "FOO=\"\"\"\na\n\"\"\" # note\nBAR=x\nEND=\"\"\"ok\"\"\"", want: map[string]string{"FOO": "\na\n", "BAR": "x", "END": "ok"}},
+		{name: "hash inside triple quotes", input: `FOO="""a#b""" # note`, want: map[string]string{"FOO": "a#b"}},
+		{name: "empty triple quotes before comment", input: `FOO=""""""# note """`, want: map[string]string{"FOO": ""}},
+		{name: "indented comment outside value", input: " \t# OLD=1\nFOO=x", want: map[string]string{"FOO": "x"}},
+		{name: "indented hash inside value", input: "FOO=\"\"\"\r\n  # OLD=1\r\nx  \"\"\"\t# note\r\n", want: map[string]string{"FOO": "\n  # OLD=1\nx  "}},
+		{name: "quotes in value", input: `FOO="""a"""b"""" # note`, want: map[string]string{"FOO": `a"""b"`}},
+		{name: "unquoted value keeps trailing spaces", input: "FOO=bar  ", want: map[string]string{"FOO": "bar  "}},
+		{name: "byte order mark before first secret", input: "\ufeffFOO=bar\nBAR=baz", want: map[string]string{"FOO": "bar", "BAR": "baz"}},
+		{name: "byte order mark before comment", input: "\ufeff# comment\nFOO=bar", want: map[string]string{"FOO": "bar"}},
+		{name: "byte order mark with CRLF", input: "\ufeffFOO=bar\r\nBAR=baz\r\n", want: map[string]string{"FOO": "bar", "BAR": "baz"}},
+		{name: "export prefix", input: "export FOO=bar", want: map[string]string{"FOO": "bar"}},
+		{name: "export prefix with tab and spaces", input: "export\t  FOO = bar", want: map[string]string{"FOO": "bar"}},
+		{name: "indented export prefix", input: "  export FOO=bar\nBAR=baz", want: map[string]string{"FOO": "bar", "BAR": "baz"}},
+		{name: "export prefix with quoted hash and comment", input: "export FOO='a#b' # comment", want: map[string]string{"FOO": "a#b"}},
+		{name: "export prefix with multiline value", input: "export FOO=\"\"\"a\nb\"\"\"\nBAR=baz", want: map[string]string{"FOO": "a\nb", "BAR": "baz"}},
+		{name: "byte order mark and export prefix", input: "\ufeffexport FOO=bar", want: map[string]string{"FOO": "bar"}},
+		{name: "secret named export", input: "export=bar", want: map[string]string{"export": "bar"}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			secrets, err := parseSecrets(strings.NewReader(tt.input))
@@ -253,6 +274,15 @@ func TestParseSecretsValidEdgeCases(t *testing.T) {
 			assert.Equal(t, tt.want, secrets)
 		})
 	}
+}
+
+// A space after the closing quotes must not keep the multiline value open and
+// swallow the next secret up to its closing quotes.
+func TestParseSecretsTrailingSpaceDoesNotSwallowNextSecret(t *testing.T) {
+	input := "CERT=\"\"\"\nline1\nline2\n\"\"\"  \nOTHER=\"\"\"x\"\"\"\nLAST=v\n"
+	secrets, err := parseSecrets(strings.NewReader(input))
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"CERT": "\nline1\nline2\n", "OTHER": "x", "LAST": "v"}, secrets)
 }
 
 func TestParseSecretsMalformedEntryDiscardsPartialResults(t *testing.T) {

@@ -82,7 +82,7 @@ func isTransient(err error) bool {
 
 	var apiErr *sprites.APIError
 	if errors.As(err, &apiErr) {
-		return unavailable(apiErr.StatusCode)
+		return apiErr.ErrorCode != sprites.ErrCodeFileTooLarge && unavailable(apiErr.StatusCode)
 	}
 
 	msg := err.Error()
@@ -101,6 +101,24 @@ func isTransient(err error) bool {
 	}
 
 	return false
+}
+
+// httpStatus returns the HTTP status the API answered a failed request with, or
+// 0 if it gave no answer.
+func httpStatus(err error) int {
+	var apiErr *sprites.APIError
+	if errors.As(err, &apiErr) {
+		return apiErr.StatusCode
+	}
+
+	m := httpStatusRegex.FindStringSubmatch(err.Error())
+	if m == nil {
+		return 0
+	}
+
+	status, _ := strconv.Atoi(m[1])
+
+	return status
 }
 
 // terminalEnv is the local environment forwarded to TTY sessions so the remote
@@ -256,6 +274,11 @@ func runExec(ctx context.Context, s *session) error {
 		return err
 	}
 
+	// An upload may be what starts the sprite, so the wait counts from
+	// before it.
+	connected := noticeSlowStart(io, sprite.Name())
+	defer connected()
+
 	if err := uploadFiles(ctx, io, sprite, dir, files); err != nil {
 		return err
 	}
@@ -292,8 +315,14 @@ func runExec(ctx context.Context, s *session) error {
 	}
 
 	if post {
+		// The request lasts as long as the command, so the sprite's start
+		// can't be told apart from the command's own run.
+		connected()
+
 		return runExecHTTP(ctx, s, sprite.Name(), opts)
 	}
+
+	opts.connected = connected
 
 	return runRemote(ctx, sprite, opts)
 }
@@ -413,7 +442,7 @@ func uploadFiles(ctx context.Context, io *iostreams.IOStreams, sprite *sprites.S
 			// Keep the local permissions, so an uploaded script stays
 			// executable.
 			if err := fsys.WriteFileContext(gctx, file.dest, data, info.Mode().Perm()); err != nil {
-				return fmt.Errorf("failed to upload %s to %s: %w", file.source, file.dest, err)
+				return uploadError(err, file.source, file.dest, len(data))
 			}
 
 			mu.Lock()
@@ -455,6 +484,10 @@ type remoteOptions struct {
 
 	// timeout, when set, stops the command once it has run this long.
 	timeout time.Duration
+
+	// connected, when set, is called once the command has started, before the
+	// terminal is made raw.
+	connected func()
 }
 
 // runRemote runs a command in a sprite, wiring it to the local terminal, and
@@ -728,6 +761,10 @@ func runRemote(ctx context.Context, sprite *sprites.Sprite, opts remoteOptions) 
 			return &flyerr.ExitCodeError{Code: interruptedExitCode}
 		case <-time.After(delay):
 		}
+	}
+
+	if opts.connected != nil {
+		opts.connected()
 	}
 
 	// The connection in use, which changes when the session is reattached.

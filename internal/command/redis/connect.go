@@ -6,11 +6,13 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
 
+	"github.com/superfly/flyctl/agent"
 	"github.com/superfly/flyctl/iostreams"
 	"github.com/superfly/flyctl/proxy"
 
@@ -38,6 +40,19 @@ already set. redis-cli must be on your PATH. To use another client, run
 	cmd = command.New(usage, short, long, runConnect, command.RequireSession)
 	cmd.Args = cobra.MaximumNArgs(1)
 
+	// The preparers start background tasks and register finalizers on the
+	// command context. They need to live as long as the terminal session.
+	run := cmd.RunE
+	cmd.RunE = func(cmd *cobra.Command, args []string) error {
+		parent := cmd.Context()
+		ctx, stop := redisSessionContext(parent)
+		defer stop()
+		cmd.SetContext(ctx)
+		defer cmd.SetContext(parent)
+
+		return run(cmd, args)
+	}
+
 	flag.Add(cmd,
 		flag.Org(),
 		flag.Region(),
@@ -46,6 +61,49 @@ already set. redis-cli must be on your PATH. To use another client, run
 	_ = cmd.Flags().MarkDeprecated("region", "it is ignored")
 
 	return cmd
+}
+
+type terminalSessionKey struct{}
+
+type terminalSession struct {
+	parent  context.Context
+	handoff chan struct{}
+}
+
+// Keep setup cancellable. Hand off Ctrl-C just before launching redis-cli.
+// SIGTERM must still work after the first Ctrl-C cancels main's context.
+func redisSessionContext(parent context.Context) (context.Context, context.CancelFunc) {
+	if parent.Err() != nil || !iostreams.FromContext(parent).IsStdinTTY() {
+		return parent, func() {}
+	}
+
+	ctx := agent.WithSeparateProcessGroup(context.WithoutCancel(parent))
+	stopDeadline := func() {}
+	if deadline, ok := parent.Deadline(); ok {
+		ctx, stopDeadline = context.WithDeadline(ctx, deadline)
+	}
+	ctx, stopSignals := signal.NotifyContext(ctx, syscall.SIGTERM)
+	ctx, cancel := context.WithCancelCause(ctx)
+	session := &terminalSession{parent: parent, handoff: make(chan struct{})}
+	stop := context.AfterFunc(parent, func() {
+		cause := context.Cause(parent)
+		// main uses signal.NotifyContext, which identifies the signal in the cause.
+		select {
+		case <-session.handoff:
+			if cause.Error() == os.Interrupt.String()+" signal received" {
+				return
+			}
+		default:
+		}
+		cancel(cause)
+	})
+
+	return context.WithValue(ctx, terminalSessionKey{}, session), func() {
+		stop()
+		cancel(nil)
+		stopSignals()
+		stopDeadline()
+	}
 }
 
 func runConnect(ctx context.Context) (err error) {
@@ -63,7 +121,10 @@ func runConnect(ctx context.Context) (err error) {
 		return err
 	}
 
-	err = proxy.Start(ctx, params)
+	sessionCtx, endSession := context.WithCancel(ctx)
+	defer endSession()
+
+	err = proxy.Start(sessionCtx, params)
 	if err != nil {
 		return err
 	}
@@ -79,11 +140,25 @@ func runRedisCLI(ctx context.Context, io *iostreams.IOStreams, path, port, passw
 	cmd.Stderr = io.ErrOut
 	cmd.Stdin = io.In
 
-	err := cmd.Run()
+	if session, ok := ctx.Value(terminalSessionKey{}).(*terminalSession); ok {
+		// Hand off before checking the parent. An earlier interrupt stops
+		// setup here, even if the cancellation callback hasn't run yet.
+		// Once Run begins the child can already be handling Ctrl-C, so
+		// the callback must never kill it for that same interrupt.
+		close(session.handoff)
+		if session.parent.Err() != nil {
+			return nil
+		}
+	}
+
+	return redisCLIResult(ctx, cmd.Run())
+}
+
+func redisCLIResult(ctx context.Context, err error) error {
 	var exitErr *exec.ExitError
 	switch {
 	case err == nil, ctx.Err() != nil:
-		// Leaving redis-cli with Ctrl-C cancels ctx, and isn't a failure.
+		// A canceled flyctl command isn't a redis-cli failure.
 		return nil
 	case !errors.As(err, &exitErr):
 		return fmt.Errorf("could not run redis-cli: %w", err)
@@ -102,23 +177,29 @@ func runRedisCLI(ctx context.Context, io *iostreams.IOStreams, path, port, passw
 	return fmt.Errorf("redis-cli failed: %w", err)
 }
 
-// interruptGrace is how long a failed redis-cli waits for flyctl to see the
-// same Ctrl-C.
-var interruptGrace = 250 * time.Millisecond
-
-// interrupted reports whether redis-cli ended because of Ctrl-C. The terminal
-// sends Ctrl-C to redis-cli and flyctl together. redis-cli either dies of it
-// or catches it and exits 1, and it can do either before flyctl cancels ctx,
-// so a failed exit waits briefly for that.
 func interrupted(ctx context.Context, err *exec.ExitError) bool {
 	if status, ok := err.Sys().(syscall.WaitStatus); ok && status.Signaled() && status.Signal() == syscall.SIGINT {
 		return true
 	}
 
+	// Windows reports STATUS_CONTROL_C_EXIT instead of a signal.
+	if uint32(err.ExitCode()) == 0xc000013a {
+		return true
+	}
+
+	// A terminal interrupt can stop MONITOR without ending redis-cli.
+	// A caught interrupt followed by exit(1) is indistinguishable from
+	// a resumed session failing with status 1. Preserve that status.
+	if err.ExitCode() != 1 || ctx.Value(terminalSessionKey{}) != nil {
+		return false
+	}
+
+	// With piped input Ctrl-C still cancels the whole command. redis-cli
+	// can catch the signal and exit 1 before flyctl sees the cancellation.
 	select {
 	case <-ctx.Done():
 		return true
-	case <-time.After(interruptGrace):
+	case <-time.After(250 * time.Millisecond):
 		return false
 	}
 }

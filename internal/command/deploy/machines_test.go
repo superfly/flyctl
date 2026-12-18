@@ -2,8 +2,13 @@ package deploy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"net/url"
+	"os"
 	"path/filepath"
+	"slices"
+	"sync"
 	"testing"
 
 	"github.com/spf13/pflag"
@@ -18,6 +23,8 @@ import (
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/prompt"
+	"github.com/superfly/flyctl/internal/uiex"
+	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -163,6 +170,26 @@ func TestSetMachinesForDeploymentIgnoresDetachedProcessGroupMachinesOutsideBlueg
 
 	require.NoError(t, err)
 	assert.True(t, md.isFirstDeploy)
+}
+
+func TestSetMachinesForDeploymentSkipsExcludedRegions(t *testing.T) {
+	var machines []*fly.Machine
+	for _, region := range []string{"iad", "ord", "lax"} {
+		m := testFlyLaunchMachine("app-" + region)
+		m.Region = region
+		machines = append(machines, m)
+	}
+	md := testMachineDeploymentForSetMachines(t, "rolling", machines, machines)
+	md.excludeRegions = map[string]bool{"iad": true}
+
+	err := md.setMachinesForDeployment(context.Background())
+
+	require.NoError(t, err)
+	var deployed []string
+	for _, m := range md.machineSet.GetMachines() {
+		deployed = append(deployed, m.Machine().ID)
+	}
+	assert.ElementsMatch(t, []string{"app-ord", "app-lax"}, deployed)
 }
 
 func testFlyLaunchMachine(id string) *fly.Machine {
@@ -703,6 +730,123 @@ func Test_launchInputForRestart_nilConfig(t *testing.T) {
 	assert.ErrorContains(t, err, `can't restart machine unreachable: its host status is "unreachable"`)
 }
 
+func TestMachineFilesReleaseRoundTrip(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.Mkdir("api", 0o700))
+	require.NoError(t, os.WriteFile("api/compose.yaml", []byte("services:\n  web:\n    image: nested\n"), 0o600))
+	require.NoError(t, os.WriteFile("compose.yaml", []byte("services:\n  web:\n    image: root\n"), 0o600))
+	app := &flaps.App{Name: "sample", Status: "deployed"}
+	orig := &fly.Machine{ID: "m1", State: fly.MachineStateStarted, Config: &fly.MachineConfig{
+		Image: "example", Files: []*fly.File{{GuestPath: "/config", RawValue: new("b2xk")}},
+	}}
+	ios, _, _, _ := iostreams.Test()
+	ctx := iostreams.NewContext(t.Context(), ios)
+	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+		ListFlyAppsMachinesFunc: func(context.Context, string) ([]*fly.Machine, *fly.Machine, error) {
+			return []*fly.Machine{orig}, nil, nil
+		},
+	})
+	var stored fly.Definition
+	var latest uiex.Release
+	ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
+		ListReleasesFunc: func(context.Context, string, int) ([]uiex.Release, error) {
+			return []uiex.Release{latest}, nil
+		},
+		CreateReleaseFunc: func(_ context.Context, req uiex.CreateReleaseRequest) (*uiex.Release, error) {
+			body, err := json.Marshal(req.Definition)
+			require.NoError(t, err)
+			require.NotContains(t, string(body), "b2xk")
+			require.NotContains(t, string(body), "bmV3")
+			stored = nil
+			require.NoError(t, json.Unmarshal(body, &stored))
+			latest = uiex.Release{ID: "r1", Status: "complete", ImageRef: req.Image}
+			require.NoError(t, json.Unmarshal(body, &latest.Config))
+
+			return &latest, nil
+		},
+	})
+	t.Run("auto detection requires local config", func(t *testing.T) {
+		cfg := &appconfig.Config{AppName: app.Name, Build: &appconfig.Build{Compose: &appconfig.BuildCompose{}}}
+		cfg.SetConfigFilePath("api/fly.toml")
+		_, err := NewMachineDeployment(appconfig.WithConfig(ctx, cfg), MachineDeploymentArgs{App: app, DeploymentImage: "example"})
+		require.NoError(t, err)
+		reloaded, err := appconfig.FromDefinition(&stored)
+		require.NoError(t, err)
+		// Only an explicitly loaded local config can discover Compose files.
+		_, err = reloaded.ToMachineConfig("app", nil)
+		require.ErrorContains(t, err, "local fly.toml")
+		require.Empty(t, reloaded.Build.Compose.File)
+		require.NoError(t, reloaded.WriteToFile("api/fly.toml"))
+		for _, tc := range []struct{ dir, path, image string }{
+			{".", "api/fly.toml", "root"},
+			{"api", "fly.toml", "nested"},
+		} {
+			t.Run(tc.image, func(t *testing.T) {
+				t.Chdir(tc.dir)
+				saved, err := appconfig.LoadConfig(tc.path)
+				require.NoError(t, err)
+				m, err := saved.ToMachineConfig("app", nil)
+				require.NoError(t, err)
+				require.Len(t, m.Containers, 1)
+				require.Equal(t, tc.image, m.Containers[0].Image)
+			})
+		}
+		t.Chdir(t.TempDir())
+		err, details := reloaded.Validate(ctx)
+		require.Error(t, err)
+		require.Contains(t, details, "local fly.toml")
+		_, err = NewMachineDeployment(appconfig.WithConfig(ctx, reloaded), MachineDeploymentArgs{App: app, RestartOnly: true})
+		require.NoError(t, err)
+		require.Empty(t, reloaded.Build.Compose.File)
+	})
+	t.Run("saved release after file overrides", func(t *testing.T) {
+		declared := []appconfig.File{
+			{GuestPath: "/remove", RawValue: "original"},
+			{GuestPath: "/replace", SecretName: "ORIGINAL"},
+			{GuestPath: "/keep", SecretName: "KEEP"},
+		}
+		cfg := &appconfig.Config{AppName: app.Name, Files: slices.Clone(declared)}
+		replacement := &fly.File{GuestPath: "/replace", RawValue: new("bmV3")}
+		md, err := NewMachineDeployment(appconfig.WithConfig(ctx, cfg), MachineDeploymentArgs{
+			App: app, DeploymentImage: "example",
+			Files: []*fly.File{{GuestPath: "/remove"}, replacement},
+		})
+		require.NoError(t, err)
+		require.Equal(t, declared, cfg.Files)
+		input, err := md.(*machineDeployment).launchInputForLaunch("app", nil)
+		require.NoError(t, err)
+		kept := &fly.File{GuestPath: "/keep", SecretName: new("KEEP")}
+		require.ElementsMatch(t, []*fly.File{replacement, kept}, input.Config.Files)
+
+		reloaded, err := appconfig.FromDefinition(&stored)
+		require.NoError(t, err)
+		require.Equal(t, declared, reloaded.Files)
+		path := filepath.Join(t.TempDir(), "fly.toml")
+		require.NoError(t, reloaded.WriteToFile(path))
+		saved, err := appconfig.LoadConfig(path)
+		require.NoError(t, err)
+		require.Equal(t, declared, saved.Files)
+	})
+	t.Run("restart without the original override", func(t *testing.T) {
+		cfg := &appconfig.Config{AppName: app.Name, MachineConfig: `{"files":[{"guest_path":"/config","local_path":"../external"}]}`}
+		_, err := NewMachineDeployment(appconfig.WithConfig(ctx, cfg), MachineDeploymentArgs{App: app, DeploymentImage: "example", Files: orig.Config.Files})
+		require.NoError(t, err)
+		reloaded, err := appconfig.FromDefinition(&stored)
+		require.NoError(t, err)
+		restartCtx := appconfig.WithConfig(ctx, reloaded)
+		args := MachineDeploymentArgs{App: app, RestartOnly: true}
+		md, err := NewMachineDeployment(restartCtx, args)
+		require.NoError(t, err)
+		input, err := md.(*machineDeployment).launchInputForRestart(orig)
+		require.NoError(t, err)
+		require.Equal(t, orig.Config.Files, input.Config.Files)
+		require.Equal(t, cfg.MachineConfig, stored["machine_config"])
+		reloaded.Processes = map[string]string{"app": "unclosed '"}
+		_, err = NewMachineDeployment(restartCtx, args)
+		require.ErrorContains(t, err, "not valid")
+	})
+}
+
 func TestDetermineAppConfigForMachinesMissingLocalFile(t *testing.T) {
 	cfg := &appconfig.Config{Files: []appconfig.File{{GuestPath: "/fixture", LocalPath: filepath.Join(t.TempDir(), "missing")}}}
 	ctx := appconfig.WithConfig(context.Background(), cfg)
@@ -915,4 +1059,197 @@ func TestProvisionIpsOnFirstDeployPrivateNetwork(t *testing.T) {
 			}}, requests)
 		})
 	}
+}
+
+func TestSetMachinesForDeploymentVerifiesMissingProcessGroups(t *testing.T) {
+	machineIn := func(id, group, region string) *fly.Machine {
+		m := testFlyLaunchMachine(id)
+		m.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = group
+		m.Region = region
+		return m
+	}
+	worker := machineIn("worker", "worker", "iad")
+	replica := machineIn("replica", "replica", "ord")
+	partial := []*fly.Machine{replica}
+	full := []*fly.Machine{replica, worker}
+	for _, tc := range []struct {
+		name             string
+		strategy         string
+		status           string
+		reads            [][]*fly.Machine
+		releaseReads     []*fly.Machine
+		regions          []fly.Region
+		regionalMachines map[string][]*fly.Machine
+		regionsErr       error
+		regionalErr      map[string]error
+		onlyRegions      map[string]bool
+		wantError        string
+		wantRelease      bool
+		wantWorker       bool
+		wantRegional     bool
+	}{
+		{name: "complete global inventory", strategy: "bluegreen", status: "deployed", reads: [][]*fly.Machine{full}},
+		{name: "global refresh recovers", strategy: "bluegreen", status: "deployed", reads: [][]*fly.Machine{partial, full}},
+		{
+			name:             "regional read finds omitted group",
+			strategy:         "bluegreen",
+			status:           "deployed",
+			reads:            [][]*fly.Machine{partial, partial},
+			regions:          []fly.Region{{Code: "iad"}, {Code: "ord"}},
+			regionalMachines: map[string][]*fly.Machine{"iad": {worker}},
+			wantError:        "Machine inventory is incomplete",
+			wantRegional:     true,
+		},
+		{
+			name:         "genuinely empty group",
+			strategy:     "bluegreen",
+			status:       "deployed",
+			reads:        [][]*fly.Machine{partial, partial},
+			regions:      []fly.Region{{Code: "iad"}, {Code: "ord"}},
+			wantWorker:   true,
+			wantRegional: true,
+		},
+		{
+			name:         "refresh preserves release command machine",
+			strategy:     "bluegreen",
+			status:       "deployed",
+			reads:        [][]*fly.Machine{partial, partial},
+			releaseReads: []*fly.Machine{testFlyLaunchMachine("release"), nil},
+			regions:      []fly.Region{{Code: "iad"}},
+			wantRelease:  true,
+			wantWorker:   true,
+			wantRegional: true,
+		},
+		{
+			name:             "deploy filters exclude omitted group machines",
+			strategy:         "bluegreen",
+			status:           "deployed",
+			reads:            [][]*fly.Machine{partial, partial},
+			regions:          []fly.Region{{Code: "iad"}, {Code: "ord"}},
+			regionalMachines: map[string][]*fly.Machine{"iad": {worker}},
+			onlyRegions:      map[string]bool{"ord": true},
+			wantWorker:       true,
+			wantRegional:     true,
+		},
+		{
+			name:         "regional error fails closed",
+			strategy:     "bluegreen",
+			status:       "deployed",
+			reads:        [][]*fly.Machine{partial, partial},
+			regions:      []fly.Region{{Code: "iad"}},
+			regionalErr:  map[string]error{"iad": errors.New("unavailable")},
+			wantError:    "could not verify whether the Machine inventory is complete in iad",
+			wantRegional: true,
+		},
+		{
+			name:       "regions error fails closed",
+			strategy:   "bluegreen",
+			status:     "deployed",
+			reads:      [][]*fly.Machine{partial, partial},
+			regionsErr: errors.New("unavailable"),
+			wantError:  "could not verify whether the Machine inventory is complete",
+		},
+		{
+			name:      "no usable regions fails closed",
+			strategy:  "bluegreen",
+			status:    "deployed",
+			reads:     [][]*fly.Machine{partial, partial},
+			regions:   []fly.Region{{Code: ""}},
+			wantError: "Fly returned no regions",
+		},
+		{name: "first deployment", strategy: "bluegreen", reads: [][]*fly.Machine{nil}, wantWorker: true},
+		{name: "rolling deploy remains unchanged", strategy: "rolling", status: "deployed", reads: [][]*fly.Machine{partial}, wantWorker: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			md := testMachineDeploymentForSetMachines(t, tc.strategy, nil, nil)
+			md.app.Status = tc.status
+			md.appConfig.Processes = map[string]string{"replica": "replica", "worker": "worker"}
+			md.onlyRegions = tc.onlyRegions
+			reads := 0
+			md.flapsClient.(*mock.FlapsClient).ListFlyAppsMachinesFunc = func(context.Context, string) ([]*fly.Machine, *fly.Machine, error) {
+				require.Less(t, reads, len(tc.reads))
+				read := reads
+				reads++
+				var releaseMachine *fly.Machine
+				if read < len(tc.releaseReads) {
+					releaseMachine = tc.releaseReads[read]
+				}
+
+				return tc.reads[read], releaseMachine, nil
+			}
+			regionalReads := make(map[string]int)
+			var regionalReadsMu sync.Mutex
+			md.flapsClient.(*mock.FlapsClient).GetRegionsFunc = func(context.Context) (*flaps.RegionData, error) {
+				return &flaps.RegionData{Regions: tc.regions}, tc.regionsErr
+			}
+			md.flapsClient.(*mock.FlapsClient).ListFunc = func(_ context.Context, _ string, filters string) ([]*fly.Machine, error) {
+				values, parseErr := url.ParseQuery(filters)
+				require.NoError(t, parseErr)
+				region := values.Get("region")
+				regionalReadsMu.Lock()
+				regionalReads[region]++
+				regionalReadsMu.Unlock()
+
+				return tc.regionalMachines[region], tc.regionalErr[region]
+			}
+			err := md.setMachinesForDeployment(t.Context())
+			require.Equal(t, len(tc.reads), reads)
+			regionalReadsMu.Lock()
+			gotRegional := len(regionalReads) > 0
+			regionalReadsMu.Unlock()
+			require.Equal(t, tc.wantRegional, gotRegional)
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				require.Nil(t, md.machineSet)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.wantRelease, !md.releaseCommandMachine.IsEmpty())
+			changes := md.resolveProcessGroupChanges()
+			require.Equal(t, tc.wantWorker, changes.groupsNeedingMachines["worker"])
+		})
+	}
+}
+
+func TestSetMachinesForDeploymentNormalizesDefaultGroupDuringRegionalVerification(t *testing.T) {
+	legacyDefault := testFlyLaunchMachine("legacy-default")
+	delete(legacyDefault.Config.Metadata, fly.MachineConfigMetadataKeyFlyProcessGroup)
+	legacyDefault.Region = "iad"
+
+	md := testMachineDeploymentForSetMachines(t, "bluegreen", nil, nil)
+	md.app.Status = "deployed"
+	md.appConfig.Processes = map[string]string{fly.MachineProcessGroupApp: "server"}
+	md.processGroups = map[string]bool{fly.MachineProcessGroupApp: true}
+	reads := 0
+	client := md.flapsClient.(*mock.FlapsClient)
+	client.ListFlyAppsMachinesFunc = func(context.Context, string) ([]*fly.Machine, *fly.Machine, error) {
+		reads++
+
+		return nil, nil, nil
+	}
+	client.GetRegionsFunc = func(context.Context) (*flaps.RegionData, error) {
+		return &flaps.RegionData{Regions: []fly.Region{{Code: "iad"}}}, nil
+	}
+	client.ListFunc = func(context.Context, string, string) ([]*fly.Machine, error) {
+		return []*fly.Machine{legacyDefault}, nil
+	}
+
+	err := md.setMachinesForDeployment(t.Context())
+	require.Equal(t, 2, reads)
+	require.ErrorContains(t, err, "Machine inventory is incomplete")
+	require.Nil(t, md.machineSet)
+}
+
+func TestSetMachinesForDeploymentNormalizesDefaultGroupBeforeFiltering(t *testing.T) {
+	legacyDefault := testFlyLaunchMachine("legacy-default")
+	delete(legacyDefault.Config.Metadata, fly.MachineConfigMetadataKeyFlyProcessGroup)
+
+	md := testMachineDeploymentForSetMachines(t, "bluegreen", []*fly.Machine{legacyDefault}, nil)
+	md.app.Status = "deployed"
+	md.appConfig.Processes = map[string]string{fly.MachineProcessGroupApp: "server"}
+	md.processGroups = map[string]bool{fly.MachineProcessGroupApp: true}
+
+	require.NoError(t, md.setMachinesForDeployment(t.Context()))
+	require.Len(t, md.machineSet.GetMachines(), 1)
+	require.False(t, md.resolveProcessGroupChanges().groupsNeedingMachines[fly.MachineProcessGroupApp])
 }

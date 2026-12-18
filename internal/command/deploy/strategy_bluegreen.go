@@ -70,7 +70,16 @@ type RollbackLog struct {
 	disableRollback        bool
 }
 
+type pendingGreenLaunch struct {
+	input *fly.LaunchMachineInput
+	// A lookup may return a Machine just as the request is canceled.
+	observed *fly.Machine
+}
+
 type blueGreen struct {
+	launchMu            sync.Mutex
+	pendingLaunches     map[string]pendingGreenLaunch
+	unsafeLaunches      []error
 	greenMachines       machineUpdateEntries
 	blueMachines        machineUpdateEntries
 	flaps               flapsutil.FlapsClient
@@ -110,6 +119,8 @@ type blueGreen struct {
 	launchRetryAttempts uint
 	launchRetryDelay    time.Duration
 	launchLookupDelay   time.Duration
+	launchTimedOut      atomic.Bool
+	extendedLaunchWait  atomic.Bool
 
 	// imageRefRetryAttempts / imageRefRetryDelay control the back-off used when
 	// DetectMultipleImageVersions re-fetches a machine whose ImageRef came back
@@ -126,6 +137,10 @@ type blueGreen struct {
 	//     the destroy wrapper treats as a no-op.
 	teardownRetryAttempts uint
 	teardownRetryDelay    time.Duration
+
+	// hostStatusTimeout bounds each re-read of a blue Machine's host status
+	// before teardown.
+	hostStatusTimeout time.Duration
 }
 
 // hostIsOk reports whether the machine's host is confirmed healthy. Anything
@@ -204,6 +219,8 @@ func (bg *blueGreen) initialize() {
 
 	bg.teardownRetryAttempts = 5
 	bg.teardownRetryDelay = 500 * time.Millisecond
+
+	bg.hostStatusTimeout = 10 * time.Second
 }
 
 func (bg *blueGreen) isAborted() bool {
@@ -271,9 +288,27 @@ func (bg *blueGreen) forceStartRepresentatives() map[int]bool {
 	return forceStart
 }
 
+func (bg *blueGreen) launchTimeout() time.Duration {
+	if bg.timeout > 0 {
+		return bg.timeout
+	}
+	return DefaultWaitTimeout
+}
+
 func (bg *blueGreen) CreateGreenMachines(ctx context.Context) error {
 	ctx, span := tracing.GetTracer().Start(ctx, "green_machines_create")
 	defer span.End()
+
+	// Interrupt in-flight requests too. Keep the caller's context live for rollback.
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	go func() {
+		select {
+		case <-bg.aborted:
+			cancel(ErrAborted)
+		case <-ctx.Done():
+		}
+	}()
 
 	// Limit launch concurrency to a third of the machines to launch.
 	// It helps workaround a resource allocation race when multiple machines
@@ -288,7 +323,6 @@ func (bg *blueGreen) CreateGreenMachines(ctx context.Context) error {
 	// Everything else inherits SkipLaunch from its blue counterpart.
 	forceStart := bg.forceStartRepresentatives()
 
-	var lock sync.Mutex
 	p := pool.New().
 		WithErrors().
 		WithFirstError().
@@ -317,10 +351,12 @@ func (bg *blueGreen) CreateGreenMachines(ctx context.Context) error {
 			}
 
 			greenMachine := machine.NewLeasableMachine(bg.flaps, bg.io, bg.app.Name, newMachineRaw, true)
-			defer releaseLease(ctx, greenMachine)
+			releaseCtx, cancel := context.WithTimeout(ctx, bg.launchTimeout())
+			defer cancel()
+			defer releaseLease(releaseCtx, greenMachine)
 
-			lock.Lock()
-			defer lock.Unlock()
+			bg.launchMu.Lock()
+			defer bg.launchMu.Unlock()
 
 			bg.greenMachines = append(bg.greenMachines, &machineUpdateEntry{leasableMachine: greenMachine, launchInput: launchInput})
 
@@ -367,20 +403,49 @@ func (bg *blueGreen) renderMachineStates(state map[string]string) func() {
 	}
 }
 
-func (bg *blueGreen) allMachinesStarted(stateMap map[string]string) bool {
+func (bg *blueGreen) notStartedCount(stateMap map[string]string) int {
 	started := 0
 	bg.stateLock.RLock()
+	defer bg.stateLock.RUnlock()
 	for _, v := range stateMap {
 		if v == "started" {
 			started += 1
 		}
 	}
-	bg.stateLock.RUnlock()
 
-	return started == len(stateMap)
+	return len(stateMap) - started
 }
 
-func (bg *blueGreen) WaitForGreenMachinesToBeStarted(ctx context.Context) error {
+func blueGreenWaitOutcome(err error) string {
+	var workerTimeout machine.WaitTimeoutErr
+	switch {
+	case err == nil:
+		return "complete"
+	case errors.Is(err, ErrAborted):
+		return "aborted"
+	case errors.Is(err, ErrWaitTimeout), errors.As(err, &workerTimeout):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline"
+	default:
+		return "error"
+	}
+}
+
+// Pending includes unconsumed results and waits interrupted by cancellation or timeout.
+func recordBlueGreenWait(span trace.Span, timeout time.Duration, skipped, pending, failed int, outcome string) {
+	span.SetAttributes(
+		attribute.String("bluegreen.wait.outcome", outcome),
+		attribute.Int64("bluegreen.wait.timeout_ms", timeout.Milliseconds()),
+		attribute.Int("bluegreen.wait.skipped", skipped),
+		attribute.Int("bluegreen.wait.pending", pending),
+		attribute.Int("bluegreen.wait.failed", failed),
+	)
+}
+
+func (bg *blueGreen) WaitForGreenMachinesToBeStarted(ctx context.Context) (retErr error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "green_machines_start_wait")
 	defer span.End()
 
@@ -392,12 +457,28 @@ func (bg *blueGreen) WaitForGreenMachinesToBeStarted(ctx context.Context) error 
 
 	render := bg.renderMachineStates(machineIDToState)
 	errChan := make(chan error)
+	skipped := 0
+	defer func() {
+		if span.IsRecording() {
+			// A worker may report its own timeout before the coordinator observes the ticker.
+			outcome := blueGreenWaitOutcome(retErr)
+			failed := 0
+			if outcome == "error" {
+				failed = 1
+			}
+			pending := bg.notStartedCount(machineIDToState) - failed
+			recordBlueGreenWait(span, bg.timeout, skipped, pending, failed, outcome)
+		}
+	}()
 
 	for _, gm := range bg.greenMachines {
 		id := gm.leasableMachine.FormattedMachineId()
 
 		if gm.launchInput.SkipLaunch {
+			skipped++
+			bg.stateLock.Lock()
 			machineIDToState[id] = "started"
+			bg.stateLock.Unlock()
 
 			continue
 		}
@@ -417,7 +498,7 @@ func (bg *blueGreen) WaitForGreenMachinesToBeStarted(ctx context.Context) error 
 	}
 
 	for {
-		if bg.allMachinesStarted(machineIDToState) {
+		if bg.notStartedCount(machineIDToState) == 0 {
 			render()
 
 			return nil
@@ -488,6 +569,7 @@ func (bg *blueGreen) allMachinesHealthy(stateMap map[string]*fly.HealthCheckStat
 	passed := 0
 
 	bg.healthLock.RLock()
+	defer bg.healthLock.RUnlock()
 	for _, v := range stateMap {
 		// we initialize all machine ids with an empty struct, so all fields are zero'd on init.
 		// without v.hcs.Total != 0, the first call to this function will pass since 0 == 0
@@ -499,7 +581,6 @@ func (bg *blueGreen) allMachinesHealthy(stateMap map[string]*fly.HealthCheckStat
 			passed += 1
 		}
 	}
-	bg.healthLock.RUnlock()
 
 	return passed == len(stateMap)
 }
@@ -508,9 +589,15 @@ func (bg *blueGreen) WaitForGreenMachinesToBeHealthy(ctx context.Context) error 
 	ctx, span := tracing.GetTracer().Start(ctx, "green_machines_health_wait")
 	defer span.End()
 
-	wait := time.NewTicker(bg.timeout)
+	waitCtx, cancel := context.WithTimeoutCause(ctx, bg.timeout, fmt.Errorf("waiting for green machine health: %w", context.DeadlineExceeded))
+	defer cancel()
+	defer func() { tracing.RecordCancellation(waitCtx, span) }()
+
+	// Keep the lookup cause if the health deadline expires before the retry.
+	missing := make(map[string]error) // protected by healthLock
+
 	machineIDToHealthStatus := map[string]*fly.HealthCheckStatus{}
-	errChan := make(chan error)
+	errChan := make(chan error, len(bg.greenMachines))
 	render := bg.renderMachineHealthchecks(machineIDToHealthStatus)
 
 	for _, gm := range bg.greenMachines {
@@ -543,78 +630,155 @@ func (bg *blueGreen) WaitForGreenMachinesToBeHealthy(ctx context.Context) error 
 		}
 
 		go func(m machine.LeasableMachine) {
-			waitCtx, cancel := context.WithTimeoutCause(ctx, bg.timeout, fmt.Errorf("waiting for green machine health: %w", context.DeadlineExceeded))
-			defer cancel()
-			defer func() { tracing.RecordCancellation(waitCtx, trace.SpanFromContext(waitCtx)) }()
-
-			interval, gracePeriod := m.GetMinIntervalAndMinGracePeriod()
-
-			time.Sleep(gracePeriod)
-
+			id := m.Machine().ID
+			interval, delay := m.GetMinIntervalAndMinGracePeriod()
+			// Only this deployment's newly created greens get extra reads on 404.
+			notFoundRetries := 2
 			for {
-				updateMachine, err := bg.flaps.Get(waitCtx, bg.app.Name, m.Machine().ID)
+				select {
+				case <-waitCtx.Done():
+					return
+				case <-time.After(delay):
+				}
+				if waitCtx.Err() != nil {
+					return
+				}
 
+				updateMachine, err := bg.flaps.Get(waitCtx, bg.app.Name, id)
+				delay = interval
 				switch {
 				case waitCtx.Err() != nil:
-					errChan <- waitCtx.Err()
-
 					return
-				case err != nil && flapsutil.IsTransientFlapsError(err):
-					// Transient Get errors during health polling are common
-					// (e.g. flaps' 408 when its call to flyd times out).
-					// Keep polling — the wait context caps total time.
-					time.Sleep(interval)
+				case errors.Is(err, flaps.ErrFlapsNotFound):
+					err = fmt.Errorf("green Machine %s not found during health check: %w", id, err)
+					bg.healthLock.Lock()
+					missing[id] = err
+					bg.healthLock.Unlock()
+					if notFoundRetries == 0 {
+						errChan <- err
+						return
+					}
+					notFoundRetries--
+					delay = 500 * time.Millisecond
 
+					continue
+				case flapsutil.IsTransientFlapsError(err):
 					continue
 				case err != nil:
 					errChan <- err
-
 					return
 				}
 
 				status := updateMachine.AllHealthChecks()
 				bg.healthLock.Lock()
+				delete(missing, id)
 				machineIDToHealthStatus[m.FormattedMachineId()] = status
 				bg.healthLock.Unlock()
 
 				if (status.Total == status.Passing) && (status.Total != 0) {
 					return
 				}
-
-				time.Sleep(interval)
 			}
 		}(gm.leasableMachine)
 	}
 
+	tick := time.NewTicker(90 * time.Millisecond)
+	defer tick.Stop()
 	for {
-
-		if bg.allMachinesHealthy(machineIDToHealthStatus) {
-			render()
-
-			break
+		waitErr := waitCtx.Err()
+		if waitErr == context.Canceled {
+			return waitErr
 		}
+		if ctx.Err() == nil && bg.allMachinesHealthy(machineIDToHealthStatus) {
+			render()
+			return nil
+		}
+		if waitErr != nil {
+			if ctx.Err() == nil {
+				waitErr = ErrWaitTimeout
+			}
+			bg.healthLock.RLock()
+			defer bg.healthLock.RUnlock()
+			for _, err := range missing {
+				waitErr = errors.Join(waitErr, err)
+			}
 
-		if bg.isAborted() {
-			return ErrAborted
+			return waitErr
 		}
 
 		select {
+		case <-bg.aborted:
+			return ErrAborted
 		case err := <-errChan:
 			return err
-		case <-wait.C:
-			return ErrWaitTimeout
-		default:
-			time.Sleep(90 * time.Millisecond)
+		case <-waitCtx.Done():
+		case <-tick.C:
 			render()
 		}
 	}
+}
 
-	return nil
+// Green launch leases are released as each create finishes. A sibling's
+// delayed launch can leave time for another deploy to change this Machine.
+func (bg *blueGreen) verifyGreen(ctx context.Context, entry *machineUpdateEntry) error {
+	want := entry.leasableMachine.Machine()
+	current, err := bg.flaps.Get(ctx, bg.app.Name, want.ID)
+	if err != nil {
+		return fmt.Errorf("could not verify green machine %s: %w", want.ID, err)
+	}
+	launchID := entry.launchInput.Config.Metadata[flyctlBGLaunchIDMetadataKey]
+	if current == nil || current.ID != want.ID || !current.IsActive() || current.State == fly.MachineStateArchived || current.Config == nil ||
+		want.Version == "" || current.Version != want.Version || !want.Cordoned || !current.Cordoned ||
+		launchID == "" || current.Config.Metadata[flyctlBGLaunchIDMetadataKey] != launchID ||
+		current.Config.Metadata[fly.MachineConfigMetadataKeyFlyctlBGTag] != bg.timestamp {
+		return fmt.Errorf("green machine %s changed during deployment", want.ID)
+	}
+
+	return ctx.Err()
 }
 
 func (bg *blueGreen) MarkGreenMachinesAsReadyForTraffic(ctx context.Context) error {
 	ctx, span := tracing.GetTracer().Start(ctx, "mark_green_machines_for_traffic")
 	defer span.End()
+
+	// The extra launch lookups can outlast the original blue leases.
+	// A failed background refresh only warns. Check every blue before
+	// putting any green in service, without acquiring or renewing a lease.
+	if bg.extendedLaunchWait.Load() {
+		checkCtx, cancel := context.WithTimeout(ctx, min(bg.timeout, time.Minute))
+		defer cancel()
+		checks := pool.New().WithMaxGoroutines(bg.maxConcurrent).WithContext(checkCtx).WithFailFast()
+		for _, green := range bg.greenMachines {
+			checks.Go(func(ctx context.Context) error {
+				if bg.isAborted() {
+					return ErrAborted
+				}
+
+				return bg.verifyGreen(ctx, green)
+			})
+		}
+		expires := make([]int64, len(bg.blueMachines))
+		for i, blue := range bg.blueMachines {
+			checks.Go(func(ctx context.Context) error {
+				if bg.isAborted() {
+					return ErrAborted
+				}
+				var err error
+				expires[i], err = blue.leasableMachine.VerifyLease(ctx)
+
+				return err
+			})
+		}
+		if err := checks.Wait(); err != nil {
+			return err
+		}
+		// An early lease read may have expired while the others were pending.
+		for i, expiry := range expires {
+			if expiry <= time.Now().Unix() {
+				return fmt.Errorf("could not confirm a current lease on machine %s", bg.blueMachines[i].leasableMachine.Machine().ID)
+			}
+		}
+	}
 
 	p := pool.New().
 		WithErrors().
@@ -643,6 +807,10 @@ func (bg *blueGreen) MarkGreenMachinesAsReadyForTraffic(ctx context.Context) err
 				return err
 			}
 
+			if bg.launchTimedOut.Load() {
+				// Rollback can still run if another uncordon fails.
+				gm.Machine().Cordoned = false
+			}
 			fmt.Fprintf(bg.io.ErrOut, "  Machine %s now ready\n", bg.colorize.Bold(gm.FormattedMachineId()))
 
 			return nil
@@ -761,7 +929,7 @@ func (bg *blueGreen) StopBlueMachines(ctx context.Context) error {
 	return p.Wait()
 }
 
-func (bg *blueGreen) WaitForBlueMachinesToBeStopped(ctx context.Context) error {
+func (bg *blueGreen) WaitForBlueMachinesToBeStopped(ctx context.Context) (retErr error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "blue_machines_stop_wait")
 	defer span.End()
 
@@ -774,51 +942,70 @@ func (bg *blueGreen) WaitForBlueMachinesToBeStopped(ctx context.Context) error {
 		}
 	}
 
-	wait := time.NewTicker(bg.timeout)
+	deadline := time.Now().Add(bg.timeout)
+	waitCtx, cancel := context.WithDeadline(ctx, deadline)
+	defer cancel()
+
+	// Each worker reports once, even if the caller has timed out or aborted.
+	type stopResult struct {
+		id  string
+		err error
+	}
+	results := make(chan stopResult, len(waitable))
 	machineIDToState := map[string]string{}
-	for _, gm := range waitable.machines() {
-		machineIDToState[gm.FormattedMachineId()] = gm.Machine().State
+	for _, lm := range waitable.machines() {
+		id, m := lm.FormattedMachineId(), lm.Machine()
+		machineIDToState[id] = m.State
+		go func() {
+			err := machine.WaitForStartOrStop(waitCtx, bg.app.Name, m, "stop", bg.timeout)
+			results <- stopResult{id, err}
+		}()
 	}
 
 	render := bg.renderMachineStates(machineIDToState)
-	errChan := make(chan error)
-
-	var done atomic.Uint32
-	for _, gm := range waitable {
-		id := gm.leasableMachine.FormattedMachineId()
-
-		go func(lm machine.LeasableMachine) {
-			err := machine.WaitForStartOrStop(ctx, bg.app.Name, lm.Machine(), "stop", bg.timeout)
-			if err != nil {
-				errChan <- fmt.Errorf("failed to stop machine %s: %v", lm.FormattedMachineId(), err)
-			} else {
-				bg.stateLock.Lock()
-				machineIDToState[id] = "stopped"
-				bg.stateLock.Unlock()
-			}
-			done.Add(1)
-		}(gm.leasableMachine)
-	}
-
+	refresh := time.NewTicker(90 * time.Millisecond)
+	defer refresh.Stop()
 	var merr *multierror.Error
+	remaining := len(waitable)
+	interrupted, failed := 0, 0
+	defer func() {
+		recordBlueGreenWait(span, bg.timeout, len(bg.blueMachines)-len(waitable), remaining+interrupted, failed, blueGreenWaitOutcome(retErr))
+	}()
 	for {
-		if done.Load() == uint32(len(waitable)) {
-			return merr.ErrorOrNil()
-		}
-
+		// Cancellation and the shared deadline must never become nonfatal
+		// per-Machine errors that let teardown proceed.
 		if bg.isAborted() {
 			return ErrAborted
 		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		// Workers with the same deadline can time out before the shared
+		// context's timer runs. Check the deadline before accepting results.
+		if time.Until(deadline) <= 0 {
+			return ErrWaitTimeout
+		}
+		if remaining == 0 {
+			render()
+			return merr.ErrorOrNil()
+		}
 
 		select {
-		case <-wait.C:
-			return ErrWaitTimeout
-		case err := <-errChan:
-			// Collect all the errors to report later. Treat them as not fatal as we are gonna
-			// destroy the machines later anyway
-			merr = multierror.Append(merr, err)
-		default:
-			time.Sleep(90 * time.Millisecond)
+		case <-bg.aborted:
+		case <-waitCtx.Done():
+		case result := <-results:
+			remaining--
+			if result.err != nil {
+				if blueGreenWaitOutcome(result.err) == "error" {
+					failed++
+				} else {
+					interrupted++
+				}
+				merr = multierror.Append(merr, fmt.Errorf("failed to stop machine %s: %v", result.id, result.err))
+			} else {
+				machineIDToState[result.id] = "stopped"
+			}
+		case <-refresh.C:
 			render()
 		}
 	}
@@ -847,25 +1034,39 @@ func (bg *blueGreen) DestroyBlueMachines(ctx context.Context) error {
 			// transient failures directly translates into fewer "hanging blue
 			// machines" support tickets after otherwise-successful deploys.
 			destroyOp := func() error {
-				var err error
-				if hostIsOk(gm.leasableMachine.Machine()) {
-					err = gm.leasableMachine.Destroy(ctx, true)
-				} else {
-					// No lease exists for a machine on a non-ok host (lease
-					// acquisition skips them), so bypass the leasable wrapper and
-					// issue the destroy straight through the flaps API with
-					// kill=true and no nonce — the exact call behind
-					// `fly machine destroy --force`. A stale nonce from the list
-					// response could otherwise make flaps reject the destroy.
-					err = bg.flaps.Destroy(ctx, bg.app.Name, fly.RemoveMachineInput{
-						ID:   gm.leasableMachine.Machine().ID,
+				lm := gm.leasableMachine
+				forceDestroy := func() error {
+					// The exact call behind `fly machine destroy --force`:
+					// kill=true and no nonce.
+					return bg.flaps.Destroy(ctx, bg.app.Name, fly.RemoveMachineInput{
+						ID:   lm.Machine().ID,
 						Kill: true,
 					}, "")
 				}
+				var err error
+				switch {
+				case hostIsOk(lm.Machine()):
+					err = lm.Destroy(ctx, true)
+				case lm.HasLease():
+					// The host status comes from the deploy's machine list, but
+					// the deploy leases every listed Machine. A host that was
+					// briefly down at list time can grant this deploy's lease,
+					// and flaps then rejects a destroy without its nonce. Use
+					// the lease first, and drop it only if flaps refuses it
+					// (for example a stale nonce on a host that is still down).
+					// A transient error goes back to the retry loop with the
+					// lease: the unleased call would turn it into a 409 while
+					// the lease is held.
+					err = lm.Destroy(ctx, true)
+					if err != nil && !isFlapsNotFound(err) && !flapsutil.IsTransientFlapsError(err) {
+						err = forceDestroy()
+					}
+				default:
+					err = forceDestroy()
+				}
 				// 404 after a successful-but-timed-out prior attempt is a silent
 				// success — the machine really is gone, so surface it as such.
-				var flapsErr *flaps.FlapsError
-				if errors.As(err, &flapsErr) && flapsErr.ResponseStatusCode == http.StatusNotFound {
+				if isFlapsNotFound(err) {
 					return nil
 				}
 
@@ -907,15 +1108,23 @@ func (bg *blueGreen) DestroyBlueMachines(ctx context.Context) error {
 		return err
 	}
 
-	// Machines that could not be destroyed (typically because their host is
-	// down) would otherwise linger silently. Tell the user how to finish the
-	// cleanup by hand.
+	// A Machine left on the old image keeps running it, and the next bluegreen
+	// deploy refuses to start, so fail this one instead of exiting 0.
 	if len(bg.hangingBlueMachines) > 0 {
 		fmt.Fprintf(bg.io.ErrOut, "\n  Failed to destroy %d machine(s). Remove them manually with:\n\n    %s\n\n",
 			len(bg.hangingBlueMachines), formatDestroyCommand(bg.appConfig.AppName, bg.hangingBlueMachines))
+
+		return fmt.Errorf("%d blue machine(s) were not destroyed: %s",
+			len(bg.hangingBlueMachines), strings.Join(bg.hangingBlueMachines, ", "))
 	}
 
 	return nil
+}
+
+func isFlapsNotFound(err error) bool {
+	var flapsErr *flaps.FlapsError
+
+	return errors.As(err, &flapsErr) && flapsErr.ResponseStatusCode == http.StatusNotFound
 }
 
 func (bg *blueGreen) Deploy(ctx context.Context) error {
@@ -1042,6 +1251,10 @@ func (bg *blueGreen) tearDownBlueMachines(ctx context.Context) error {
 		return ErrAborted
 	}
 
+	// Cordon, stop and destroy each pick their calls by host status, and the
+	// listed status can be minutes old by now.
+	bg.refreshBlueHostStatus(ctx)
+
 	// Stop fly-proxy from sending new traffic to the old machines
 	if err := bg.CordonBlueMachines(ctx); err != nil {
 		tracing.RecordError(ctx, span, err, "failed to cordon blue machines")
@@ -1092,6 +1305,45 @@ func (bg *blueGreen) tearDownBlueMachines(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// refreshBlueHostStatus re-reads each blue Machine's host status, which
+// otherwise comes from the list taken when the deploy started. A host that was
+// briefly down then would have its Machine skipped by cordon and stop and
+// destroyed without the deploy's lease, and one that went down since would get
+// leased calls that cannot reach it. A failed or slow read keeps the listed
+// status.
+func (bg *blueGreen) refreshBlueHostStatus(ctx context.Context) {
+	// Ctrl+C must not wait out queued reads.
+	ctx, stop := context.WithCancel(ctx)
+	defer stop()
+	go func() {
+		select {
+		case <-bg.aborted:
+			stop()
+		case <-ctx.Done():
+		}
+	}()
+
+	p := pool.New().WithMaxGoroutines(max(bg.maxConcurrent, 1))
+	for _, gm := range bg.blueMachines {
+		m := gm.leasableMachine.Machine()
+		p.Go(func() {
+			if ctx.Err() != nil {
+				return
+			}
+			getCtx, cancel := context.WithTimeout(ctx, bg.hostStatusTimeout)
+			defer cancel()
+			fresh, err := bg.flaps.Get(getCtx, bg.app.Name, m.ID)
+			if err != nil || fresh == nil || fresh.ID != m.ID || fresh.HostStatus == "" || fresh.HostStatus == m.HostStatus {
+				return
+			}
+			fmt.Fprintf(bg.io.ErrOut, "  Machine %s host status is now %s (was %s)\n",
+				bg.colorize.Bold(gm.leasableMachine.FormattedMachineId()), fresh.HostStatus, m.HostStatus)
+			m.HostStatus = fresh.HostStatus
+		})
+	}
+	p.Wait()
 }
 
 func (bg *blueGreen) printBlueInspection() {
@@ -1178,10 +1430,11 @@ func (bg *blueGreen) resumePreviousCleanup(ctx context.Context) error {
 	bg.blueMachines = old
 	fmt.Fprintln(bg.io.ErrOut, "  Cleaning up Machines marked safe to destroy by the previous deployment")
 	if err := bg.tearDownBlueMachines(ctx); err != nil {
+		if len(bg.hangingBlueMachines) > 0 {
+			return errors.Join(err, ErrResumeCleanup)
+		}
+
 		return err
-	}
-	if len(bg.hangingBlueMachines) > 0 {
-		return ErrResumeCleanup
 	}
 	bg.blueMachines = survivors
 	if bg.isAborted() {
@@ -1234,18 +1487,119 @@ func (bg *blueGreen) Rollback(ctx context.Context, err error) error {
 
 	if bg.CanDestroyGreenMachines(err) {
 		fmt.Fprintf(bg.io.ErrOut, "\nRolling back failed deployment\n")
-		for _, mach := range bg.greenMachines.machines() {
-			err := mach.Destroy(ctx, true)
-			if err != nil {
-				tracing.RecordError(ctx, span, err, "failed to destroy green machine")
-
-				return err
+		// An abort can race the last successful POST or its lease release.
+		cleanupErrors := bg.unsafeLaunches
+		verify := bg.launchTimedOut.Load() || bg.isAborted() || len(bg.pendingLaunches) > 0 || len(cleanupErrors) > 0
+		for _, green := range bg.greenMachines {
+			if err := bg.destroyGreen(ctx, green, verify); err != nil {
+				cleanupErrors = append(cleanupErrors, err)
 			}
-			fmt.Fprintf(bg.io.ErrOut, "  Deleted machine %s\n", bg.colorize.Bold(mach.FormattedMachineId()))
 		}
+		if len(bg.pendingLaunches) > 0 {
+			cleanupErrors = append(cleanupErrors, bg.rollbackPendingLaunches(ctx))
+		}
+
+		return errors.Join(cleanupErrors...)
 	}
 
 	return nil
+}
+
+func (bg *blueGreen) destroyGreen(ctx context.Context, green *machineUpdateEntry, verify bool) error {
+	mach := green.leasableMachine
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("skipped green machine %s: %w", mach.Machine().ID, err)
+	}
+	if verify {
+		if err := bg.verifyGreen(ctx, green); err != nil {
+			return err
+		}
+	}
+	if err := mach.Destroy(ctx, true); err != nil {
+		err = fmt.Errorf("could not destroy green machine %s: %w", mach.Machine().ID, err)
+		tracing.RecordError(ctx, trace.SpanFromContext(ctx), err, "failed to destroy green machine")
+
+		return err
+	}
+	fmt.Fprintf(bg.io.ErrOut, "  Deleted machine %s\n", bg.colorize.Bold(mach.FormattedMachineId()))
+
+	return nil
+}
+
+// The create context may already be canceled. Share a short rollback budget
+// and one list per poll across all unresolved POSTs, respecting the caller.
+func (bg *blueGreen) rollbackPendingLaunches(ctx context.Context) error {
+	// Poll immediately, then after 0.5, 1, 2 and 4 seconds. After a timeout
+	// the initial eight reads can finish in 49.5s. One more poll after 8s
+	// covers visibility just beyond a minute without delaying Ctrl+C.
+	polls, budget := 5, 10*time.Second
+	if bg.launchTimedOut.Load() && !bg.isAborted() {
+		polls, budget = 6, 20*time.Second
+	}
+	ctx, cancel := context.WithTimeout(ctx, min(bg.launchTimeout(), budget))
+	defer cancel()
+
+	known := make(map[string]bool)
+	for _, entries := range []machineUpdateEntries{bg.blueMachines, bg.greenMachines} {
+		for _, entry := range entries {
+			if entry.leasableMachine != nil {
+				known[entry.leasableMachine.Machine().ID] = true
+			}
+		}
+	}
+	var errs []error
+poll:
+	for attempt := 0; attempt < polls && ctx.Err() == nil; attempt++ {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				break poll
+			case <-time.After(bg.launchLookupDelay << (attempt - 1)):
+			}
+		}
+		machines, err := bg.flaps.List(ctx, bg.app.Name, "")
+		if err != nil {
+			if flapsutil.IsTransientFlapsError(err) && attempt+1 < polls {
+				continue
+			}
+			errs = append(errs, err)
+			break
+		}
+		for id, pending := range bg.pendingLaunches {
+			m, err := greenMachineByLaunchID(machines, id, true)
+			if m == nil && err == nil {
+				continue
+			}
+			delete(bg.pendingLaunches, id)
+			if err != nil {
+				errs = append(errs, err)
+				continue
+			}
+			first := pending.observed
+			if known[m.ID] || m.Config.Metadata[fly.MachineConfigMetadataKeyFlyctlBGTag] != bg.timestamp ||
+				(first != nil && (first.ID != m.ID || first.Version != m.Version || !first.Cordoned || !first.IsActive() ||
+					first.State == fly.MachineStateArchived || first.Config.Metadata[fly.MachineConfigMetadataKeyFlyctlBGTag] != bg.timestamp)) {
+				errs = append(errs, fmt.Errorf("could not verify green Machine for launch %s", id))
+				continue
+			}
+			known[m.ID] = true
+			entry := &machineUpdateEntry{launchInput: pending.input, leasableMachine: machine.NewLeasableMachine(bg.flaps, bg.io, bg.app.Name, m, true)}
+			if err := bg.destroyGreen(ctx, entry, true); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		if len(bg.pendingLaunches) == 0 {
+			break
+		}
+	}
+	if len(bg.pendingLaunches) > 0 && ctx.Err() != nil {
+		errs = append(errs, ctx.Err())
+	}
+	for id := range bg.pendingLaunches {
+		errs = append(errs, fmt.Errorf("green Machine for launch %s may still appear", id))
+	}
+
+	return errors.Join(errs...)
 }
 
 // imageRefIsEmpty reports whether a machine's ImageRef fields are both empty,
@@ -1466,75 +1820,166 @@ func (bg *blueGreen) TagBlueMachinesAsSafeForDeletion(ctx context.Context) error
 }
 
 // Retry a rejected launch, or reconcile an ambiguous launch using reads only.
-func (bg *blueGreen) launchGreenMachineWithRetry(ctx context.Context, launchInput *fly.LaunchMachineInput, launchID string) (*fly.Machine, error) {
+func (bg *blueGreen) launchGreenMachineWithRetry(parent context.Context, launchInput *fly.LaunchMachineInput, launchID string) (*fly.Machine, error) {
+	ctx := parent
 	var launchErr error
+	var observed *fly.Machine
 	lookupOnly := false
+	requestTimedOut := false
 	attempts := max(bg.launchRetryAttempts, 1)
-	delay := bg.launchRetryDelay
+	delay, maxDelay := bg.launchRetryDelay, 5*time.Second
 attemptsLoop:
 	for attempt := uint(0); attempt < attempts && ctx.Err() == nil; attempt++ {
 		if !lookupOnly {
 			var created *fly.Machine
-			created, launchErr = bg.flaps.Launch(fly.WithoutHTTPRetries(ctx), bg.app.Name, *launchInput)
+			postCtx, cancel := context.WithTimeout(ctx, bg.launchTimeout())
+			created, launchErr = bg.flaps.Launch(fly.WithoutHTTPRetries(postCtx), bg.app.Name, *launchInput)
+			localTimeout := postCtx.Err() == context.DeadlineExceeded
+			cancel()
 			if launchErr == nil {
 				return created, nil
 			}
-			lookupOnly = launchOutcomeUnknown(launchErr)
-			if !lookupOnly && !launchFailedBeforeSend(launchErr) && !flapsutil.IsTransientFlapsError(launchErr) {
+			lookupOnly = machineWriteOutcomeUnknown(launchErr)
+			if ctx.Err() != nil {
+				break
+			}
+			if lookupOnly {
+				// The Machine may still be appearing. Bound the reads separately
+				// from the POST, under the same caller and abort signal.
+				var stopLookup context.CancelFunc
+				ctx, stopLookup = context.WithTimeoutCause(ctx, min(bg.launchTimeout(), time.Minute), launchErr)
+				defer stopLookup()
+
+				var response *flaps.FlapsError
+				requestTimedOut = localTimeout || (errors.As(launchErr, &response) && response.ResponseStatusCode == http.StatusRequestTimeout)
+			}
+			if requestTimedOut {
+				// Rollback must check siblings even if the first lookup fails.
+				bg.launchTimedOut.Store(true)
+				// The POST alone may have outlasted the original blue leases.
+				if localTimeout {
+					bg.extendedLaunchWait.Store(true)
+				}
+			}
+			if requestTimedOut && bg.timeout > 0 {
+				// Eight lookups span about 50 seconds at the default delays.
+				attempts, delay, maxDelay = attempt+8, bg.launchRetryDelay, 15*time.Second
+			}
+			if !lookupOnly && !failedBeforeSend(launchErr) && !flapsutil.IsTransientFlapsError(launchErr) {
 				return nil, launchErr
 			}
 		}
 		if lookupOnly {
 			select {
 			case <-time.After(bg.launchLookupDelay):
+			case <-bg.aborted:
+				launchErr = ErrAborted
+				break attemptsLoop
 			case <-ctx.Done():
 				break attemptsLoop
 			}
-			if existing, err := bg.findGreenMachineByLaunchID(ctx, launchID); err != nil {
+			if ctx.Err() != nil {
+				break
+			}
+			machines, err := bg.flaps.List(ctx, bg.app.Name, "")
+			if err == nil {
+				observed, err = greenMachineByLaunchID(machines, launchID, requestTimedOut || ctx.Err() != nil)
+				if err != nil {
+					// Report unsafe matches even if a different worker failed first.
+					// Rollback must verify siblings but never adopt these launches.
+					bg.launchMu.Lock()
+					bg.unsafeLaunches = append(bg.unsafeLaunches, err)
+					bg.launchMu.Unlock()
+
+					return nil, errors.Join(context.Cause(ctx), err)
+				}
+				if observed != nil && ctx.Err() == nil {
+					return observed, nil
+				}
+			} else if ctx.Err() == nil {
+				if requestTimedOut && bg.timeout > 0 && !flapsutil.IsTransientFlapsError(err) {
+					launchErr = err
+					break
+				}
 				fmt.Fprintf(bg.io.ErrOut, "  Failed to look up green Machine for launch %s: %v\n", launchID, err)
-			} else if existing != nil {
-				return existing, nil
+			}
+			if ctx.Err() != nil {
+				break
 			}
 		}
 		if attempt+1 < attempts {
+			// A slow lookup after a server timeout can also outlast the leases.
+			if requestTimedOut && attempt+1 == max(bg.launchRetryAttempts, 1) {
+				bg.extendedLaunchWait.Store(true)
+			}
 			select {
 			case <-time.After(delay):
+			case <-bg.aborted:
+				launchErr = ErrAborted
+				break attemptsLoop
 			case <-ctx.Done():
 				break attemptsLoop
 			}
-			delay = min(2*delay, 5*time.Second)
+			delay = min(2*delay, maxDelay)
 		}
 	}
-	if err := ctx.Err(); err != nil {
+	if err := context.Cause(ctx); err != nil {
 		launchErr = err
 	}
 	if lookupOnly {
+		// The create pool may be canceled while the server is committing.
+		// Keep every unresolved write for rollback, even if another worker
+		// reported the first error.
+		bg.launchMu.Lock()
+		if bg.pendingLaunches == nil {
+			bg.pendingLaunches = make(map[string]pendingGreenLaunch)
+		}
+		bg.pendingLaunches[launchID] = pendingGreenLaunch{input: launchInput, observed: observed}
+		bg.launchMu.Unlock()
+
+		// A stalled lookup can exhaust the read budget after any lost response.
+		if ctx.Err() == context.DeadlineExceeded && parent.Err() == nil {
+			bg.launchTimedOut.Store(true)
+		}
+
 		return nil, fmt.Errorf("could not confirm green Machine for launch %s: %w", launchID, launchErr)
 	}
 
 	return nil, launchErr
 }
 
-// findGreenMachineByLaunchID scans the app's machines and returns the one
-// whose metadata carries the given launch ID, if any. It's a client-side
-// filter because flaps' List does not (yet) expose a metadata query in the
-// fly-go client interface.
-func (bg *blueGreen) findGreenMachineByLaunchID(ctx context.Context, launchID string) (*fly.Machine, error) {
-	machines, err := bg.flaps.List(ctx, bg.app.Name, "")
-	if err != nil {
-		return nil, err
-	}
-
+// Only a unique match can identify the intended create. A clone can copy
+// the launch tag but normally takes traffic.
+func greenMachineByLaunchID(machines []*fly.Machine, launchID string, requireCordoned bool) (*fly.Machine, error) {
+	var match *fly.Machine
 	for _, m := range machines {
-		if m == nil || m.Config == nil {
+		if m == nil || m.GetMetadataByKey(flyctlBGLaunchIDMetadataKey) != launchID {
 			continue
 		}
-		if m.Config.Metadata[flyctlBGLaunchIDMetadataKey] == launchID {
-			return m, nil
+		if match != nil {
+			return nil, fmt.Errorf("multiple green Machines have the same launch ID %s", launchID)
 		}
+		match = m
 	}
 
-	return nil, nil
+	// Incomplete configs can reveal a duplicate, but do not establish ownership.
+	if match == nil {
+		return nil, nil
+	}
+	if match.Config == nil {
+		return nil, fmt.Errorf("incomplete green Machine for launch %s", launchID)
+	}
+	if !requireCordoned {
+		return match, nil
+	}
+	if !match.Cordoned || !match.IsActive() || match.State == fly.MachineStateArchived || match.ID == "" || match.Version == "" {
+		return nil, fmt.Errorf("could not confirm green Machine for launch %s: expected a cordoned Machine", launchID)
+	}
+	// A List result is not a lease acquired by this deploy.
+	found := *match
+	found.LeaseNonce = ""
+
+	return &found, nil
 }
 
 // This method tags blue-machines with a safe to destroy value.

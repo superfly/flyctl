@@ -130,7 +130,7 @@ func runMachineClone(ctx context.Context) (err error) {
 		}
 	}
 
-	region := flag.GetString(ctx, "region")
+	region := flag.GetRegion(ctx)
 	if vol != nil && region != "" {
 		if vol.Region != region {
 			return fmt.Errorf("specified region %s but volume is in region %s, use the same region as the volume", colorize.Bold(region), colorize.Bold(vol.Region))

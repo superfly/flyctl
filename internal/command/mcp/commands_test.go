@@ -24,13 +24,18 @@ import (
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/spf13/cobra"
 	"github.com/stretchr/testify/require"
+	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/appconfig"
+	"github.com/superfly/flyctl/internal/command"
 	mcpProxy "github.com/superfly/flyctl/internal/command/mcp/proxy"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flag/flagnames"
+	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/logger"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/prompt"
+	"github.com/superfly/flyctl/internal/state"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -43,6 +48,7 @@ func testCommand(t *testing.T, cmd *cobra.Command, args ...string) context.Conte
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
+	t.Setenv("LOCALAPPDATA", filepath.Join(home, "AppData", "Local"))
 
 	require.NoError(t, cmd.Flags().Parse(args))
 	ctx := logger.NewContext(t.Context(), logger.New(os.Stderr, logger.Error, false))
@@ -118,7 +124,17 @@ func TestLegacyDeploymentCommandsRemainCallable(t *testing.T) {
 	require.NotNil(t, wrap.RunE)
 }
 
-func TestLocalServerRemainsCallableButHiddenFromMCPHelp(t *testing.T) {
+func TestProxyHTTPFlagsRemainSupported(t *testing.T) {
+	cmd := NewProxy()
+	for _, name := range []string{"stream", "sse", flagnames.BindAddr} {
+		f := cmd.Flags().Lookup(name)
+		require.NotNil(t, f)
+		require.Empty(t, f.Deprecated)
+		require.Contains(t, cmd.Flags().FlagUsages(), "--"+name)
+	}
+}
+
+func TestRemovedServerIsHiddenFromMCPHelp(t *testing.T) {
 	cmd := New()
 
 	server, _, err := cmd.Find([]string{"server"})
@@ -147,7 +163,7 @@ func TestMCPHelpOmitsLegacyDeploymentCommands(t *testing.T) {
 	require.NotContains(t, out.String(), "launch")
 	require.NotContains(t, out.String(), "wrap")
 	require.Contains(t, out.String(), "fly setup agent")
-	require.Contains(t, out.String(), "local compatibility server")
+	require.Contains(t, out.String(), "fly mcp migrate")
 }
 
 func TestAddWithoutClientLeavesSecretsAlone(t *testing.T) {
@@ -159,16 +175,18 @@ func TestAddWithoutClientLeavesSecretsAlone(t *testing.T) {
 	require.Empty(t, *calls)
 }
 
-func TestAddWritesGivenPassword(t *testing.T) {
+func TestAddWritesGivenPasswordToEnv(t *testing.T) {
 	recordFlyctl(t)
 	config := filepath.Join(t.TempDir(), "mcp.json")
 	ctx := testCommand(t, NewAdd(), "--url", "https://my-mcp.fly.dev", "--config", config, "--user", "bob", "--password", "s3cret")
 	ctx = appconfig.WithConfig(ctx, &appconfig.Config{AppName: "my-mcp"})
 
 	require.NoError(t, runAdd(ctx))
-	args := entryArgs(t, config, "my-mcp")
-	require.Equal(t, "bob", argAfter(args, "--user"))
-	require.Equal(t, "s3cret", argAfter(args, "--password"))
+
+	entry, err := readServerEntry(ConfigPath{Path: config, ConfigName: "mcpServers"}, "my-mcp")
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{envMCPUser: "bob", envMCPPassword: "s3cret"}, entry["env"])
+	require.Equal(t, []string{"mcp", "proxy", "--url", "https://my-mcp.fly.dev", "--auth-from-env", "basic"}, entryArgs(t, config, "my-mcp"))
 }
 
 func TestAddSetsAndStoresSameGeneratedBearerToken(t *testing.T) {
@@ -194,7 +212,10 @@ func TestAddSetsAndStoresSameGeneratedBearerToken(t *testing.T) {
 	decoded, err := base64.StdEncoding.DecodeString(secret)
 	require.NoError(t, err)
 	require.Len(t, decoded, 18)
-	require.Equal(t, secret, argAfter(entryArgs(t, config, "my-mcp"), "--bearer-token"))
+	entry, err := readServerEntry(ConfigPath{Path: config, ConfigName: "mcpServers"}, "my-mcp")
+	require.NoError(t, err)
+	require.Equal(t, map[string]any{envMCPBearerToken: secret}, entry["env"])
+	require.Equal(t, []string{"mcp", "proxy", "--url", "https://my-mcp.fly.dev", "--auth-from-env", "bearer"}, entryArgs(t, config, "my-mcp"))
 }
 
 func TestAddBearerSecretFailureLeavesNoConfig(t *testing.T) {
@@ -212,35 +233,69 @@ func TestAddBearerSecretFailureLeavesNoConfig(t *testing.T) {
 	require.NoFileExists(t, config)
 }
 
-// releaseClient answers the query for an app's released configuration.
-type releaseClient struct{}
-
-func (releaseClient) MakeRequest(_ context.Context, _ *genq.Request, resp *genq.Response) error {
-	return json.Unmarshal([]byte(`{"app":{"currentReleaseUnprocessed":{"configDefinition":{"app":"other"}}}}`), resp.Data)
-}
-
-func TestAddAppFlagWinsOverAppConfig(t *testing.T) {
-	for _, tc := range []struct{ flag, want string }{
-		{"other", "other"},
-		{"web", "web"},
-		{"", "web"},
+func TestAddAppSelection(t *testing.T) {
+	for _, tc := range []struct {
+		name, env, flag, want string
+	}{
+		{"environment overrides fly.toml", "other", "", "other"},
+		{"flag overrides environment", "other", "explicit", "explicit"},
+		{"flag selects local app", "other", "web", "web"},
+		{"environment matches fly.toml", "web", "", "web"},
+		{"fly.toml fallback", "", "", "web"},
+		{"lookup fails", "missing", "", "missing"},
 	} {
-		t.Run("app="+tc.flag, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("FLY_APP", tc.env)
 			calls := recordFlyctl(t)
-			config := filepath.Join(t.TempDir(), "mcp.json")
-			args := []string{"--flycast", "--config", config}
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(dir, "fly.toml"), []byte("app = 'web'\n[http_service]\ninternal_port = 8080\n"), 0o600))
+			config := filepath.Join(dir, "mcp.json")
+			args := []string{"--config", config}
+			wantURL := "https://" + tc.want + ".fly.dev/"
 			if tc.flag != "" {
-				args = append(args, "--app", tc.flag)
+				args = append(args, "--app", tc.flag, "--flycast")
+				wantURL = "http://" + tc.want + ".flycast/"
 			}
 			ctx := testCommand(t, NewAdd(), args...)
-			ctx = appconfig.WithConfig(ctx, &appconfig.Config{AppName: "web"})
-			ctx = appconfig.WithName(ctx, tc.want)
-			ctx = flyutil.NewContextWithClient(ctx, &mock.Client{GenqClientFunc: func() genq.Client { return releaseClient{} }})
+			ctx, err := command.RequireAppName(state.WithWorkingDirectory(ctx, dir))
+			require.NoError(t, err)
 
-			require.NoError(t, runAdd(ctx))
+			var lookups []string
+			release := mock.GraphQLClient(func(_ context.Context, req *genq.Request, resp *genq.Response) error {
+				app := req.Variables.(interface{ GetAppName() string }).GetAppName()
+				lookups = append(lookups, app)
+				if app == "missing" {
+					return errors.New("release unavailable")
+				}
+
+				return json.Unmarshal([]byte(`{"app":{"currentReleaseUnprocessed":{"configDefinition":{"http_service":{"internal_port":8080}}}}}`), resp.Data)
+			})
+			ctx = flyutil.NewContextWithClient(ctx, &mock.Client{GenqClientFunc: func() genq.Client { return release }})
+			lookupErr := errors.New("cannot list machines")
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+				ListFunc: func(_ context.Context, app, _ string) ([]*fly.Machine, error) {
+					require.Equal(t, tc.want, app)
+					return nil, lookupErr
+				},
+			})
+
+			err = runAdd(ctx)
+			if tc.want == "web" {
+				require.Empty(t, lookups)
+			} else {
+				require.Equal(t, []string{tc.want}, lookups)
+			}
+			if tc.want == "missing" {
+				require.ErrorIs(t, err, lookupErr)
+				require.Empty(t, *calls)
+				require.NoFileExists(t, config)
+
+				return
+			}
+			require.NoError(t, err)
 			require.Len(t, *calls, 1)
 			require.Equal(t, tc.want, argAfter((*calls)[0], "--app"))
-			require.Equal(t, "http://"+tc.want+".flycast/", argAfter(entryArgs(t, config, tc.want), "--url"))
+			require.Equal(t, wantURL, argAfter(entryArgs(t, config, tc.want), "--url"))
 		})
 	}
 }
@@ -381,30 +436,114 @@ func TestInspectReadsCredentialsFromEntry(t *testing.T) {
 	require.NotContains(t, entry, "password")
 }
 
-func TestProxyUsesInspectorHandoff(t *testing.T) {
+// captureInspector replaces npx and records the protected handoff. Only
+// the proxy itself should receive the client environment.
+func captureInspector(t *testing.T) func() mcpProxy.ProxyInfo {
+	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("npx is faked with a shell script")
 	}
-
 	bin := t.TempDir()
-	proxyInfoOut := filepath.Join(bin, "proxy-info")
-	script := fmt.Appendf(nil, "#!/bin/sh\nfor arg in \"$@\"; do case \"$arg\" in %s=*) cp \"${arg#*=}\" '%s';; esac; done\n", inspectorProxyInfoFileEnvKey, proxyInfoOut)
+	out := filepath.Join(bin, "proxy-info")
+	script := fmt.Appendf(nil, `#!/bin/sh
+[ -z "$FLY_MCP_PROXY_BEARER_TOKEN$FLY_MCP_PROXY_USER$FLY_MCP_PROXY_PASSWORD" ] || exit 1
+for arg in "$@"; do case "$arg" in %s=*) cp "${arg#*=}" '%s';; esac; done
+`, inspectorProxyInfoFileEnvKey, out)
 	require.NoError(t, os.WriteFile(filepath.Join(bin, "npx"), script, 0o755))
 	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
 
+	return func() mcpProxy.ProxyInfo {
+		t.Helper()
+		data, err := os.ReadFile(out)
+		require.NoError(t, err)
+		require.NoError(t, os.Remove(out))
+		var got mcpProxy.ProxyInfo
+		require.NoError(t, json.Unmarshal(data, &got))
+
+		return got
+	}
+}
+
+func TestProxyUsesInspectorHandoff(t *testing.T) {
+	read := captureInspector(t)
+	t.Setenv(envMCPBearerToken, "client-token")
 	handedOff := mcpProxy.ProxyInfo{Url: "https://handoff.example/mcp", BearerToken: "handoff-secret", Mode: "passthru"}
 	path, cleanup, err := writeInspectorProxyInfo(handedOff)
 	require.NoError(t, err)
 	t.Cleanup(cleanup)
 	t.Setenv(inspectorProxyInfoFileEnvKey, path)
-	ctx := testCommand(t, NewProxy(), "--inspector", "--url", "https://flag.example/mcp")
+	ctx := testCommand(t, NewProxy(), "--inspector", "--auth-from-env", "bearer", "--url", "https://flag.example/mcp")
 
 	require.NoError(t, runProxy(ctx))
-	data, err := os.ReadFile(proxyInfoOut)
+	require.Equal(t, handedOff, read())
+}
+
+func TestProxyClientEnvironment(t *testing.T) {
+	read := captureInspector(t)
+	recordFlyctl(t)
+	t.Setenv(inspectorProxyInfoFileEnvKey, "")
+	require.NoError(t, os.Unsetenv(inspectorProxyInfoFileEnvKey))
+	file := filepath.Join(t.TempDir(), "client.json")
+	const url = "https://app.example"
+	add := testCommand(t, NewAdd(), "--config", file, "--url", url, "--user", "bob", "--password", "-paint")
+	require.NoError(t, runAdd(appconfig.WithConfig(add, &appconfig.Config{AppName: "demo"})))
+
+	entry, err := readServerEntry(ConfigPath{Path: file, ConfigName: "mcpServers"}, "demo")
 	require.NoError(t, err)
-	var got mcpProxy.ProxyInfo
-	require.NoError(t, json.Unmarshal(data, &got))
-	require.Equal(t, handedOff, got)
+	for key, value := range entry["env"].(map[string]any) {
+		t.Setenv(key, value.(string))
+	}
+	args := entryArgs(t, file, "demo")[2:]
+	require.NoError(t, runProxy(testCommand(t, NewProxy(), append(args, "--inspector")...)))
+	want := mcpProxy.ProxyInfo{Url: url, Mode: "passthru", User: "bob", Password: "-paint"}
+	require.Equal(t, want, read())
+
+	t.Setenv(envMCPPassword, "from-shell")
+	require.NoError(t, runInspect(testCommand(t, NewInspect(), "--config", file, "--server", "demo", "-ualice")))
+	want.User = "alice"
+	require.Equal(t, want, read())
+
+	// A cleared password is not permission to reuse the saved password.
+	require.ErrorContains(t, runInspect(testCommand(t, NewInspect(), "--config", file, "--server", "demo", "--password=")), "password")
+
+	// An unmarked entry ignores the ambient environment.
+	require.NoError(t, runProxy(testCommand(t, NewProxy(), "--inspector", "--url", url)))
+	require.Equal(t, mcpProxy.ProxyInfo{Url: url, Mode: "passthru"}, read())
+}
+
+func TestProxyEntryAuthOverrides(t *testing.T) {
+	entry := map[string]any{"args": []any{"mcp", "proxy", "--auth-from-env", "bearer"}}
+	_, err := mcpProxyInfoFromEntry(entry)
+	require.ErrorContains(t, err, envMCPBearerToken)
+	got, err := proxyInfoWithEntry(mcpProxy.ProxyInfo{BearerToken: "override"}, entry, nil)
+	require.NoError(t, err)
+	require.Equal(t, "override", got.BearerToken)
+
+	entry["env"] = map[string]any{envMCPBearerToken: "saved"}
+	got, err = proxyInfoWithEntry(mcpProxy.ProxyInfo{Password: "unused"}, entry, nil)
+	require.NoError(t, err)
+	require.Equal(t, "saved", got.BearerToken)
+
+	entry["args"] = []any{"mcp", "proxy", "--auth-from-env", "basic", "--password="}
+	entry["env"] = map[string]any{envMCPUser: "bob", envMCPPassword: "paint"}
+	_, err = mcpProxyInfoFromEntry(entry)
+	require.ErrorContains(t, err, "password")
+
+	// An Inspector override also wins over an inline value in a mixed entry.
+	entry["args"] = []any{"mcp", "proxy", "--auth-from-env", "basic", "--password=saved"}
+	ctx := testCommand(t, NewInspect(), "--password=")
+	_, err = proxyInfoWithEntry(getInfo(ctx), entry, flag.FromContext(ctx))
+	require.ErrorContains(t, err, "password")
+
+	entry["args"] = []any{"mcp", "proxy", "--auth-from-env="}
+	_, err = mcpProxyInfoFromEntry(entry)
+	require.ErrorContains(t, err, "--auth-from-env")
+
+	// Keep legacy per-field fallback even when the override sets a user.
+	legacy := map[string]any{"args": []any{"mcp", "proxy", "--bearer-token", "old"}}
+	got, err = proxyInfoWithEntry(mcpProxy.ProxyInfo{User: "bob"}, legacy, nil)
+	require.NoError(t, err)
+	require.Equal(t, "old", got.BearerToken)
 }
 
 func TestLaunchInspectorKeepsCredentialsOutOfArguments(t *testing.T) {
@@ -570,9 +709,131 @@ func TestLaunchImageWithoutCmd(t *testing.T) {
 	require.Len(t, *calls, 3)
 	require.Equal(t, "launch", (*calls)[0][0])
 	require.Equal(t, []string{"mcp", "add"}, (*calls)[1][:2])
+	require.Equal(t, "example", argAfter((*calls)[1], "--name"))
 	require.Contains(t, (*calls)[1], "--config")
 	require.Contains(t, (*calls)[1], "--bearer-token")
 	require.Equal(t, "deploy", (*calls)[2][0])
+}
+
+func TestDeriveMCPServerName(t *testing.T) {
+	for _, tc := range []struct {
+		cmdParts []string
+		image    string
+		want     string
+	}{
+		{[]string{"npx", "-y", "@modelcontextprotocol/server-memory"}, "", "server-memory"},
+		{[]string{"npx", "-y", "@modelcontextprotocol/server-memory@1.2.3"}, "", "server-memory"},
+		{[]string{"uvx", "mcp-server-fetch"}, "", "mcp-server-fetch"},
+		// An entrypoint-only image has no CMD to derive from, so the image
+		// names the server instead of every such launch sharing "fly-mcp".
+		{nil, "ghcr.io/acme/weather-mcp:v2", "weather-mcp"},
+		{nil, "weather-mcp", "weather-mcp"},
+		{nil, "acme/west.weather_mcp:latest", "west-weather-mcp"},
+		{[]string{"npx", "forecast"}, "acme/other:latest", "forecast"},
+		{nil, "localhost:5000/acme/weather-mcp@sha256:abc123", "weather-mcp"},
+		{[]string{}, "flyio/mcp", "fly-mcp"},
+		{nil, "", "fly-mcp"},
+	} {
+		got, _ := deriveMCPServerName(tc.cmdParts, tc.image)
+		require.Equal(t, tc.want, got,
+			"cmdParts=%v image=%q", tc.cmdParts, tc.image)
+	}
+}
+
+func TestLaunchImagePreservesExistingClientEntry(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	config := filepath.Join(dir, "client.json")
+	existing := []string{"mcp", "proxy", "--url", "https://first.invalid"}
+	writeServers(t, config, "mcpServers", map[string][]string{"example": existing})
+	ref := pushImage(t, v1.Config{Entrypoint: []string{"server"}})
+	ctx := testCommand(t, NewLaunch(), "--image", ref, "--config", config)
+
+	original := flyctl
+	t.Cleanup(func() { flyctl = original })
+	flyctl = func(args ...string) error {
+		switch args[0] {
+		case "launch", "secrets", "deploy":
+			return nil
+		case "mcp":
+			require.Equal(t, "add", args[1])
+			add := testCommand(t, NewAdd(), append(args[2:], "--url", "https://second.invalid")...)
+			return runAdd(appconfig.WithConfig(add, &appconfig.Config{AppName: "actual-app"}))
+		default:
+			return fmt.Errorf("unexpected command %s", args[0])
+		}
+	}
+
+	require.NoError(t, runLaunch(ctx))
+	require.Equal(t, existing, entryArgs(t, config, "example"))
+	require.Equal(t, "https://second.invalid", argAfter(entryArgs(t, config, "example-2"), "--url"))
+}
+
+func TestLaunchChoosesOneFreeNameAcrossSelectedClients(t *testing.T) {
+	calls := recordFlyctl(t)
+	t.Chdir(t.TempDir())
+	ctx := testCommand(t, NewLaunch(), "--zed", "--config", "mcp.json", "npx -y @scope/weather@1")
+	writeServers(t, zedPath(t), "context_servers", map[string][]string{"weather": {}})
+	require.NoError(t, os.WriteFile("mcp.json", []byte(`{
+        // A custom client already uses the next name.
+        "mcpServers": {"weather-2": {},},
+    }`), 0o600))
+
+	require.NoError(t, runLaunch(ctx))
+	require.Len(t, *calls, 3)
+	require.Equal(t, "weather-3", argAfter((*calls)[1], "--name"))
+	require.Contains(t, (*calls)[1], "--zed")
+	require.Contains(t, (*calls)[1], "--config")
+}
+
+func TestLaunchIgnoresUnselectedClientsAndEmptyPaths(t *testing.T) {
+	calls := recordFlyctl(t)
+	t.Chdir(t.TempDir())
+	ctx := testCommand(t, NewLaunch(), "--config", "", "--config", "client.json", "npx @org/weather")
+	writeServers(t, zedPath(t), "context_servers", map[string][]string{"weather": {}})
+
+	require.NoError(t, runLaunch(ctx))
+	require.Len(t, *calls, 3)
+	require.Equal(t, "weather", argAfter((*calls)[1], "--name"))
+	require.NotContains(t, (*calls)[1], "--zed")
+	require.NotContains(t, (*calls)[1], "")
+}
+
+func TestLaunchKeepsExplicitNames(t *testing.T) {
+	for _, f := range []string{"--name", "--server"} {
+		t.Run(f, func(t *testing.T) {
+			calls := recordFlyctl(t)
+			t.Chdir(t.TempDir())
+			ctx := testCommand(t, NewLaunch(), f, "chosen", "--zed", "npx @org/weather")
+			writeServers(t, zedPath(t), "context_servers", map[string][]string{"chosen": {}})
+
+			require.NoError(t, runLaunch(ctx))
+			require.Len(t, *calls, 3)
+			require.Equal(t, "chosen", argAfter((*calls)[1], "--name"))
+		})
+	}
+}
+
+func TestLaunchKeepsPlainCommandName(t *testing.T) {
+	calls := recordFlyctl(t)
+	t.Chdir(t.TempDir())
+	ctx := testCommand(t, NewLaunch(), "--zed", "npx weather")
+	writeServers(t, zedPath(t), "context_servers", map[string][]string{"weather": {}})
+
+	require.NoError(t, runLaunch(ctx))
+	require.Len(t, *calls, 3)
+	require.Equal(t, "weather", argAfter((*calls)[1], "--name"))
+}
+
+func TestLaunchChecksClientBeforeCreatingApp(t *testing.T) {
+	calls := recordFlyctl(t)
+	t.Chdir(t.TempDir())
+	ctx := testCommand(t, NewLaunch(), "--config", "mcp.json", "npx @org/weather")
+	for _, invalid := range []string{"{", "null", `{"mcpServers":[]}`} {
+		require.NoError(t, os.WriteFile("mcp.json", []byte(invalid), 0o600))
+		require.ErrorContains(t, runLaunch(ctx), "mcp.json")
+		require.Empty(t, *calls)
+	}
 }
 
 func TestLaunchWithoutClientConfiguresAuthentication(t *testing.T) {
@@ -667,4 +928,111 @@ func TestSelectServerAndConfigNonInteractiveHintWorks(t *testing.T) {
 			require.Equal(t, zedPath(t), paths[0].Path)
 		})
 	}
+}
+
+// fly mcp proxy accepts -u/-p and --flag=value, so an entry written that way
+// (by hand, or by another tool) must give fly mcp inspect the same credentials.
+func TestInspectReadsCredentialsInAnyFlagForm(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("npx is faked with a shell script")
+	}
+
+	cases := map[string][]string{
+		"shorthand":          {"-u", "bob", "-p", "s3cret"},
+		"long with equals":   {"--user=bob", "--password=s3cret"},
+		"short with equals":  {"-u=bob", "-p=s3cret"},
+		"short attached":     {"-ubob", "-ps3cret"},
+		"last occurrence":    {"--user=first", "--password", "old", "-ubob", "-ps3cret"},
+		"flag-like instance": {"--user", "bob", "--password", "s3cret", "--instance", "-unrelated"},
+	}
+
+	for name, credentials := range cases {
+		t.Run(name, func(t *testing.T) {
+			bin := t.TempDir()
+			proxyInfoOut := filepath.Join(bin, "proxy-info")
+			script := fmt.Appendf(nil, "#!/bin/sh\nfor arg in \"$@\"; do case \"$arg\" in %s=*) cp \"${arg#*=}\" '%s';; esac; done\n", inspectorProxyInfoFileEnvKey, proxyInfoOut)
+			require.NoError(t, os.WriteFile(filepath.Join(bin, "npx"), script, 0o755))
+			t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+			ctx := testCommand(t, NewInspect(), "--zed", "--server", "my-mcp")
+			writeServers(t, zedPath(t), "context_servers", map[string][]string{
+				"my-mcp": append([]string{"mcp", "proxy", "--url", "https://my-mcp.fly.dev"}, credentials...),
+			})
+
+			require.NoError(t, runInspect(ctx))
+			data, err := os.ReadFile(proxyInfoOut)
+			require.NoError(t, err)
+			var proxyInfo mcpProxy.ProxyInfo
+			require.NoError(t, json.Unmarshal(data, &proxyInfo))
+			require.Equal(t, "bob", proxyInfo.User)
+			require.Equal(t, "s3cret", proxyInfo.Password)
+		})
+	}
+}
+
+func TestProxyEntryParsesValuesAsProxyFlags(t *testing.T) {
+	for _, tc := range []struct {
+		args           []any
+		user, password string
+	}{
+		{[]any{"--user", "blue", "--password", "-umber"}, "blue", "-umber"},
+		{[]any{"--password", "paint", "-u", "-purple"}, "-purple", "paint"},
+		{[]any{"-ublue", "-p", "--user=orange"}, "blue", "--user=orange"},
+		{[]any{"-iublue", "-ppaint", "--"}, "blue", "paint"},
+		{[]any{"--user=blue", "-p="}, "blue", "="},
+		{[]any{"--user=blue", "-ppaint", "--password="}, "blue", ""},
+	} {
+		info, err := mcpProxyInfoFromEntry(map[string]any{"args": append([]any{"mcp", "proxy"}, tc.args...)})
+		require.NoError(t, err)
+		require.Equal(t, tc.user, info.User)
+		require.Equal(t, tc.password, info.Password)
+	}
+}
+
+func TestInspectSelectsCustomClientFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "client,local.json")
+	ctx := testCommand(t, NewInspect(), "--server", "example", "--config", path)
+	writeServers(t, zedPath(t), "context_servers", map[string][]string{"example": {"mcp", "proxy", "--url", "https://other.invalid"}})
+	writeServers(t, path, "mcpServers", map[string][]string{"example": {"mcp", "proxy", "--url=https://example.invalid", "-ublue", "-p", "--bearer-token", "--ping"}})
+
+	require.Empty(t, flag.GetAppConfigFilePath(ctx))
+	server, paths, err := selectInspectServer(ctx)
+	require.NoError(t, err)
+	require.Len(t, paths, 1)
+	require.Equal(t, path, paths[0].Path)
+	entry, err := readServerEntry(paths[0], server)
+	require.NoError(t, err)
+	info, err := mcpProxyInfoFromEntry(entry)
+	require.NoError(t, err)
+	require.Equal(t, "https://example.invalid", info.Url)
+	require.Equal(t, "blue", info.User)
+	require.Equal(t, "--bearer-token", info.Password)
+	require.Empty(t, info.BearerToken)
+}
+
+func TestProxyFlagsOnlyApplyToProxyEntries(t *testing.T) {
+	for _, args := range [][]any{
+		{"-u", "bridge.py", "--url", "https://example.invalid"},
+		{"bridge.py", "--timeout", "30s", "--url", "https://example.invalid"},
+	} {
+		info, err := mcpProxyInfoFromEntry(map[string]any{"command": "python3", "args": args})
+		require.NoError(t, err)
+		require.Empty(t, info.User)
+		require.Equal(t, "https://example.invalid", info.Url)
+	}
+
+	info, err := mcpProxyInfoFromEntry(map[string]any{
+		"command": "/opt/bin/renamed",
+		"args":    []any{"--debug", "mcp", "proxy", "-ublue", "-ppaint"},
+	})
+	require.NoError(t, err)
+	require.Equal(t, "blue", info.User)
+	require.Equal(t, "paint", info.Password)
+}
+
+func TestProxyEntryParseErrorsOmitStoredArguments(t *testing.T) {
+	_, err := mcpProxyInfoFromEntry(map[string]any{"args": []any{"mcp", "proxy", "--timeout", "private-value"}})
+	require.Error(t, err)
+	require.NotContains(t, err.Error(), "private-value")
 }

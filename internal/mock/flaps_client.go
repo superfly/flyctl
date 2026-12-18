@@ -54,6 +54,7 @@ type FlapsClient struct {
 	GetManagedPostgresClusterFunc              func(ctx context.Context, id string) (flaps.ManagedPostgresCluster, error)
 	GetManagedPostgresMaintenanceWindowFunc    func(ctx context.Context, id string) (*flaps.ManagedPostgresMaintenanceWindow, error)
 	GetManagedPostgresUserCredentialsFunc      func(ctx context.Context, id, username string) (flaps.ManagedPostgresUserCredentials, error)
+	GetMachineVersionFunc                      func(ctx context.Context, appName, machineID, version string, out any) error
 	GetManyFunc                                func(ctx context.Context, appName string, machineIDs []string) ([]*fly.Machine, error)
 	GetMetadataFunc                            func(ctx context.Context, appName, machineID string) (map[string]string, error)
 	GetPlacementsFunc                          func(ctx context.Context, req *flaps.GetPlacementsRequest) ([]flaps.RegionPlacement, error)
@@ -90,6 +91,7 @@ type FlapsClient struct {
 	StopFunc                                   func(ctx context.Context, appName string, in fly.StopMachineInput, nonce string) (err error)
 	SuspendFunc                                func(ctx context.Context, appName, machineID, nonce string) error
 	UncordonFunc                               func(ctx context.Context, appName, machineID string, nonce string) (err error)
+	UpdateCertificateFunc                      func(ctx context.Context, appName, hostname string, req fly.UpdateCertificateRequest) (*fly.CertificateDetailResponse, error)
 	UpdateFunc                                 func(ctx context.Context, appName string, builder fly.LaunchMachineInput, nonce string) (out *fly.Machine, err error)
 	UpdateAppSecretsFunc                       func(ctx context.Context, appName string, values map[string]*string) (*fly.UpdateAppSecretsResp, error)
 	UpdateManagedPostgresMaintenanceWindowFunc func(ctx context.Context, id string, req flaps.UpdateManagedPostgresMaintenanceWindowRequest) (*flaps.ManagedPostgresMaintenanceWindow, error)
@@ -272,6 +274,10 @@ func (m *FlapsClient) GetManagedPostgresUserCredentials(ctx context.Context, id,
 	return m.GetManagedPostgresUserCredentialsFunc(ctx, id, username)
 }
 
+func (m *FlapsClient) GetMachineVersion(ctx context.Context, appName, machineID, version string, out any) error {
+	return m.GetMachineVersionFunc(ctx, appName, machineID, version, out)
+}
+
 func (m *FlapsClient) GetMany(ctx context.Context, appName string, machineIDs []string) ([]*fly.Machine, error) {
 	return m.GetManyFunc(ctx, appName, machineIDs)
 }
@@ -446,4 +452,8 @@ func (m *FlapsClient) Wait(ctx context.Context, appName string, machineID string
 
 func (m *FlapsClient) WaitForApp(ctx context.Context, name string) error {
 	return m.WaitForAppFunc(ctx, name)
+}
+
+func (m *FlapsClient) UpdateCertificate(ctx context.Context, appName, hostname string, req fly.UpdateCertificateRequest) (*fly.CertificateDetailResponse, error) {
+	return m.UpdateCertificateFunc(ctx, appName, hostname, req)
 }

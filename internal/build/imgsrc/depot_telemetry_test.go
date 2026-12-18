@@ -35,6 +35,11 @@ import (
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
+	"go.opentelemetry.io/otel"
+	"go.opentelemetry.io/otel/attribute"
+	otelcodes "go.opentelemetry.io/otel/codes"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials"
@@ -97,7 +102,9 @@ func TestDepotFailureReporting(t *testing.T) {
 			listener, err := net.Listen("tcp", "127.0.0.1:0")
 			require.NoError(t, err)
 			done := make(chan struct{})
-			canceled := ctx.Done()
+			// Keep stalled handshakes open until depotBuild has returned.
+			// Closing on ctx.Done races gRPC cancellation with a real TLS EOF.
+			release := make(chan struct{})
 			go func() {
 				defer close(done)
 				for {
@@ -117,12 +124,12 @@ func TestDepotFailureReporting(t *testing.T) {
 						if tc.name == "cancel_handshake" {
 							cancel()
 						}
-						<-canceled
+						<-release
 						conn.Close()
 					}
 				}
 			}()
-			defer func() { listener.Close(); <-done }()
+			defer func() { listener.Close(); close(release); <-done }()
 
 			connection := activeConnection("tcp://"+listener.Addr().String(), "82d1104c0034d8", certPEM, keyPEM)
 			if tc.name == "acquire_timeout" {
@@ -290,9 +297,17 @@ func TestDepotFinishLiveParent(t *testing.T) {
 	}
 }
 
-// A retry reuses the SDK client with Release as the sole connection owner, and a
+// Ensure a retry reuses the SDK client with Release as the sole connection owner, and a
 // completed readiness error survives the later deadline.
 func TestDepotSDKReadinessRetry(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	previous := otel.GetTracerProvider()
+	otel.SetTracerProvider(provider)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previous)
+		require.NoError(t, provider.Shutdown(context.Background()))
+	})
 	for _, tc := range []struct {
 		name  string
 		stall bool
@@ -318,7 +333,16 @@ func TestDepotSDKReadinessRetry(t *testing.T) {
 			require.NoError(t, err)
 			defer func() { require.NoError(t, machine.release()) }()
 			meta := &uiex.BuilderMeta{}
+			recorder.Reset()
 			c, _, err := connectDepotSDKWithRetry(ctx, machine.buildkitClient, meta, 10*time.Millisecond)
+			spans := recorder.Ended()
+			require.NotEmpty(t, spans)
+			span := spans[len(spans)-1]
+			require.Equal(t, "depot.connect_worker", span.Name())
+			require.Contains(t, span.Attributes(), attribute.Int("depot.connect.list_workers_calls", 2))
+			require.Contains(t, span.Attributes(), attribute.String("depot.connect.stage", meta.DepotConnectionStage))
+			require.Contains(t, span.Attributes(), attribute.String("depot.connect.outcome", meta.DepotConnectionOutcome))
+			require.Contains(t, span.Attributes(), attribute.Int("depot.connect.tls_errors", 0))
 			require.Equal(t, int32(2), service.calls.Load())
 			if tc.stall {
 				require.ErrorIs(t, err, context.DeadlineExceeded)
@@ -332,6 +356,89 @@ func TestDepotSDKReadinessRetry(t *testing.T) {
 				require.Equal(t, "ready", meta.DepotConnectionStage)
 				require.Equal(t, "success", meta.DepotConnectionOutcome)
 			}
+		})
+	}
+}
+
+// Ensure a final deadline preserves earlier transport observations without exposing the endpoint.
+func TestDepotConnectionTrace(t *testing.T) {
+	recorder := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+	previous := otel.GetTracerProvider()
+	otel.SetTracerProvider(provider)
+	t.Cleanup(func() {
+		otel.SetTracerProvider(previous)
+		require.NoError(t, provider.Shutdown(context.Background()))
+	})
+	synctest.Test(t, func(t *testing.T) {
+		recorder.Reset()
+		ctx, parent := provider.Tracer("test").Start(t.Context(), "depot_build")
+		defer parent.End()
+		ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+		defer cancel()
+		calls := 0
+		_, _, err := connectDepotSDK(ctx, func(ctx context.Context) (*client.Client, error) {
+			calls++
+			switch calls {
+			case 1:
+				return nil, status.Error(codes.Unavailable, "transport: Error while dialing: private-worker")
+			case 2:
+				return nil, status.Error(codes.Unavailable, "transport: authentication handshake failed: private-worker")
+			default:
+				<-ctx.Done()
+				return nil, ctx.Err()
+			}
+		}, &uiex.BuilderMeta{})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		spans := recorder.Ended()
+		require.Len(t, spans, 1)
+		span := spans[0]
+		require.Equal(t, parent.SpanContext().SpanID(), span.Parent().SpanID())
+		require.Equal(t, otelcodes.Error, span.Status().Code)
+		require.Empty(t, span.Events())
+		require.NotContains(t, fmt.Sprint(span.Attributes(), span.Status()), "private-worker")
+		for _, want := range []attribute.KeyValue{
+			attribute.Int64("depot.connect.budget_ms", 4000),
+			attribute.Int64("depot.connect.client_duration_ms", 2000),
+			attribute.Int("depot.connect.attempts", 3),
+			attribute.Int("depot.connect.list_workers_calls", 0),
+			attribute.Int("depot.connect.dial_errors", 1),
+			attribute.Int("depot.connect.tls_errors", 1),
+			attribute.String("depot.connect.stage", "tls_handshake"),
+			attribute.String("depot.connect.outcome", "deadline_exceeded"),
+		} {
+			require.Contains(t, span.Attributes(), want)
+		}
+	})
+}
+
+func TestDepotProxyRefusalAfterContextEnds(t *testing.T) {
+	refusal := status.Error(codes.Unavailable, `connection error: desc = "transport: Error while dialing: builder proxy CONNECT returned HTTP 403"`)
+	for _, tc := range []struct {
+		outcome string
+		want    error
+	}{
+		{"canceled", context.Canceled},
+		{"deadline_exceeded", context.DeadlineExceeded},
+	} {
+		t.Run(tc.outcome, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				meta := &uiex.BuilderMeta{}
+				_, _, err := connectDepotSDK(ctx, func(ctx context.Context) (*client.Client, error) {
+					if tc.want == context.Canceled {
+						cancel()
+					}
+					<-ctx.Done()
+
+					return nil, fmt.Errorf("failed to list workers: %w", refusal)
+				}, meta)
+				require.ErrorIs(t, err, tc.want)
+				require.ErrorIs(t, err, errDepotProxyForbidden)
+				require.Equal(t, "tcp_connect", meta.DepotConnectionStage)
+				require.Equal(t, tc.outcome, meta.DepotConnectionOutcome)
+			})
 		})
 	}
 }

@@ -6,15 +6,21 @@ import (
 	"embed"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/Khan/genqlient/graphql"
 	control "github.com/moby/buildkit/api/services/control"
+	gatewaypb "github.com/moby/buildkit/frontend/gateway/pb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go"
@@ -22,9 +28,11 @@ import (
 	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/build/imgsrc"
+	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag/flagctx"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/inmem"
 	"github.com/superfly/flyctl/internal/launchdarkly"
@@ -45,6 +53,92 @@ import (
 //go:embed testdata
 var testdata embed.FS
 
+func TestDeployStoredReleaseFiles(t *testing.T) {
+	t.Chdir(t.TempDir())
+	require.NoError(t, os.WriteFile("settings", []byte("unrelated"), 0o600))
+	require.NoError(t, os.WriteFile("selected", []byte("ok"), 0o600))
+	const release = `{"app":{"currentReleaseUnprocessed":{"configDefinition":{
+		"files":[{"guest_path":"/config","local_path":"settings"}]
+	}}}}`
+	for _, override := range []bool{false, true} {
+		cmd := New()
+		args := []string{"--image", "example:latest"}
+		if override {
+			args = append(args, "--file-local", "/config=selected")
+		}
+		require.NoError(t, cmd.ParseFlags(args))
+		ios, _, out, _ := iostreams.Test()
+		ctx := appconfig.WithName(iostreams.NewContext(t.Context(), ios), "sample")
+		ctx = flagctx.NewContext(ctx, cmd.Flags())
+		ctx = state.WithWorkingDirectory(ctx, ".")
+		ctx = flyutil.NewContextWithClient(ctx, &mock.Client{GenqClientFunc: func() graphql.Client {
+			return mock.GraphQLClient(func(_ context.Context, req *graphql.Request, resp *graphql.Response) error {
+				require.Equal(t, "FlyctlConfigCurrentRelease", req.OpName)
+
+				return json.Unmarshal([]byte(release), resp.Data)
+			})
+		}})
+		cfg, err := determineAppConfig(ctx)
+		if !override {
+			require.Error(t, err)
+			require.Contains(t, out.String(), "stored release")
+
+			continue
+		}
+		require.NoError(t, err, out.String())
+		files, err := command.FilesFromCommand(ctx)
+		require.NoError(t, err)
+		cfg, err = determineAppConfigForMachines(appconfig.WithConfig(ctx, cfg), MachineDeploymentArgs{Files: files})
+		require.NoError(t, err)
+		md, err := stabMachineDeployment(cfg)
+		require.NoError(t, err)
+		input, err := md.launchInputForLaunch("app", nil)
+		require.NoError(t, err)
+		require.Equal(t, []*fly.File{{GuestPath: "/config", RawValue: new("b2s=")}}, input.Config.Files)
+	}
+}
+
+func TestDeployMissingApp(t *testing.T) {
+	ios, _, _, _ := iostreams.Test()
+	ctx := appconfig.WithNameSource(iostreams.NewContext(t.Context(), ios), "old-app", "FLY_APP")
+	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+		GetAppFunc: func(_ context.Context, app string) (*flaps.App, error) {
+			require.Equal(t, "old-app", app)
+			return nil, flaps.ErrFlapsNotFound
+		},
+		ListFunc: func(_ context.Context, app, _ string) ([]*fly.Machine, error) {
+			require.Equal(t, "old-app", app)
+			return nil, flaps.ErrFlapsNotFound
+		},
+	})
+	ctx = flyutil.NewContextWithClient(ctx, &mock.Client{GenqClientFunc: func() graphql.Client {
+		return mock.GraphQLClient(func(context.Context, *graphql.Request, *graphql.Response) error {
+			return errors.New("Could not find App")
+		})
+	}})
+
+	// Without a local config, deploy falls back to listing Machines after the release lookup fails.
+	_, remoteErr := determineAppConfig(ctx)
+	localErr := DeployWithConfig(ctx, &appconfig.Config{AppName: "old-app"}, 0, false)
+	for _, err := range []error{remoteErr, localErr} {
+		require.ErrorIs(t, err, flaps.ErrFlapsNotFound)
+		hint := flyerr.GetErrorSuggestion(err)
+		require.Contains(t, hint, `Selected app "old-app" from FLY_APP`)
+		require.Contains(t, hint, "fly apps list")
+	}
+}
+
+type flycastDeployClient struct {
+	*inmem.FlapsClient
+	reads int
+}
+
+func (c *flycastDeployClient) GetIPAssignments(context.Context, string) (*flaps.ListIPAssignmentsResponse, error) {
+	c.reads++
+
+	return &flaps.ListIPAssignmentsResponse{IPs: []flaps.IPAssignment{{IP: "fdaa:0:1::2"}}}, nil
+}
+
 // Ensure deploy succeeds and configuration and finalization own their operation spans.
 func TestCommand_Execute(t *testing.T) {
 	recorder := tracetest.NewSpanRecorder()
@@ -64,7 +158,7 @@ func TestCommand_Execute(t *testing.T) {
 	cmd := New()
 	cmd.SetOut(&stdout)
 	cmd.SetErr(&stderr)
-	cmd.SetArgs([]string{"--image", "test-registry.fly.io/my-image:deployment-00000000000000000000000000", "--smoke-checks=false"})
+	cmd.SetArgs([]string{"--image", "test-registry.fly.io/my-image:deployment-00000000000000000000000000", "--smoke-checks=false", "--no-public-ips"})
 
 	ctx := context.Background()
 	ctx = iostreams.NewContext(ctx, &iostreams.IOStreams{Out: &stdout, ErrOut: &stderr})
@@ -92,7 +186,8 @@ func TestCommand_Execute(t *testing.T) {
 	}
 
 	ctx = flyutil.NewContextWithClient(ctx, server.Client())
-	ctx = flapsutil.NewContextWithClient(ctx, server.FlapsClient("test-basic"))
+	client := &flycastDeployClient{FlapsClient: server.FlapsClient("test-basic")}
+	ctx = flapsutil.NewContextWithClient(ctx, client)
 	ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{})
 
 	provider, err := tracing.InitTraceProvider(ctx, "test-basic")
@@ -103,6 +198,9 @@ func TestCommand_Execute(t *testing.T) {
 	if err := cmd.ExecuteContext(ctx); err != nil {
 		t.Fatal(err)
 	}
+	assert.Equal(t, 1, client.reads)
+	assert.Contains(t, stdout.String(), "Flycast hostname: test-basic.flycast")
+	assert.NotContains(t, stdout.String(), "does not have a public or private IP address")
 	const warning = " may be a potentially sensitive environment variable"
 	assert.Contains(t, stderr.String(), "SECRET_KEY"+warning)
 	output := stdout.String() + stderr.String()
@@ -122,63 +220,242 @@ func TestCommand_Execute(t *testing.T) {
 	assert.Equal(t, spans["finalize_deployment"][0].SpanContext().SpanID(), spans["update_release_in_backend"][1].Parent().SpanID())
 }
 
-// Automatic Depot selection advertises the Docker fallback to the build API;
-// explicit Depot selection remains a single-strategy build.
-func TestDeployWithConfig_DepotFallbackSelection(t *testing.T) {
+func TestPrintDeploySuccess(t *testing.T) {
+	public := flaps.IPAssignment{IP: "192.0.2.1", Shared: true}
+	private := flaps.IPAssignment{IP: "fdaa:0:1::2"}
+	egress := flaps.IPAssignment{IP: "2001:db8::1", Egress: true}
+	const visit = "Visit your newly deployed app at https://demo.fly.dev/"
+	const flycast = "Flycast hostname: demo.flycast"
+	const noIngress = "Your app is deployed with no public or Flycast IP address."
+
 	for _, tc := range []struct {
-		name           string
-		depotFlag      string
-		wantStrategies []string
+		name        string
+		assignments *flaps.ListIPAssignmentsResponse
+		want        string
 	}{
-		{name: "automatic Depot includes Docker fallback", depotFlag: "auto", wantStrategies: []string{"depot.dev", "Dockerfile"}},
-		{name: "explicit Depot stays strict", depotFlag: "true", wantStrategies: []string{"depot.dev"}},
+		{"public", &flaps.ListIPAssignmentsResponse{IPs: []flaps.IPAssignment{public}}, visit},
+		{"private", &flaps.ListIPAssignmentsResponse{IPs: []flaps.IPAssignment{private, egress}}, flycast},
+		{"both", &flaps.ListIPAssignmentsResponse{IPs: []flaps.IPAssignment{private, public}}, visit + " " + flycast},
+		{"none", &flaps.ListIPAssignmentsResponse{}, noIngress},
+		{"egress only", &flaps.ListIPAssignmentsResponse{IPs: []flaps.IPAssignment{egress}}, noIngress},
+		{"unknown", nil, "Your app is deployed."},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			makeTerminalLoggerQuiet(t)
+			ios, _, out, _ := iostreams.Test()
+			cfg := &appconfig.Config{AppName: "demo", HTTPService: &appconfig.HTTPService{InternalPort: 8080}}
+			printDeploySuccess(iostreams.NewContext(t.Context(), ios), cfg, tc.assignments)
+			assert.Equal(t, tc.want, strings.Join(strings.Fields(out.String()), " "))
+		})
+	}
+}
 
-			dir := t.TempDir()
-			fsys, _ := fs.Sub(testdata, "testdata/basic")
-			require.NoError(t, copyFS(fsys, dir))
-			appConfig, err := appconfig.LoadConfig(filepath.Join(dir, "fly.toml"))
-			require.NoError(t, err)
+func TestTriggeredDeployImageFallback(t *testing.T) {
+	t.Setenv("DEPLOY_TRIGGER", "github")
+	daemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == "/_ping":
+			w.Header().Set("API-Version", "1.41")
+		case strings.HasSuffix(r.URL.Path, "/info"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte("{}"))
+		default:
+			t.Errorf("unexpected Docker request: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
+	}))
+	defer daemon.Close()
+	t.Setenv("DOCKER_HOST", "tcp://"+daemon.Listener.Addr().String())
+	t.Setenv("DOCKER_CERT_PATH", "")
+	t.Setenv("DOCKER_TLS_VERIFY", "")
+	server := inmem.NewServer()
+	server.CreateApp(&fly.App{Name: "app", Organization: fly.Organization{Slug: "org"}})
 
+	for _, tc := range []struct {
+		mode      string
+		ref       string
+		wantCalls int
+		wantErr   bool
+	}{
+		{mode: "--remote-only", ref: "--yes", wantErr: true},
+		{mode: "--remote-only", ref: "busybox:RC1", wantCalls: 1},
+		{mode: "--local-only", ref: "--yes", wantErr: true},
+		// The local parser rejects IPv6 registries even though they are valid remotely.
+		{mode: "--local-only", ref: "[::1]:5000/team/app:RC1"},
+	} {
+		t.Run(tc.mode+"/"+tc.ref, func(t *testing.T) {
 			cmd := New()
-			require.NoError(t, cmd.ParseFlags([]string{"--depot=" + tc.depotFlag, "--builder-pool=false"}))
-
-			var buf bytes.Buffer
-			ctx := iostreams.NewContext(t.Context(), &iostreams.IOStreams{Out: &buf, ErrOut: &buf})
-			ctx = config.NewContext(ctx, &config.Config{Tokens: tokens.Parse("test-token")})
-			ctx = launchdarkly.NewContextWithClient(ctx, &launchdarkly.Client{})
+			require.NoError(t, cmd.ParseFlags([]string{"--build-only", tc.mode, "--image=" + tc.ref}))
+			streams, _, _, _ := iostreams.Test()
+			ctx := iostreams.NewContext(t.Context(), streams)
 			ctx = flagctx.NewContext(ctx, cmd.Flags())
-			ctx = appconfig.WithName(ctx, "test-basic")
-			ctx = state.WithWorkingDirectory(ctx, dir)
-
-			server := inmem.NewServer()
-			server.CreateApp(&fly.App{Name: "test-basic", Organization: fly.Organization{Slug: "my-org"}})
-			ctx = flyutil.NewContextWithClient(ctx, server.Client())
-			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{GetAppFunc: func(context.Context, string) (*flaps.App, error) {
-				return &flaps.App{Name: "test-basic", Organization: flaps.AppOrganizationInfo{Slug: "my-org", InternalNumericID: 7}}, nil
-			}})
-			checkOrg := authtest.Organization(t, 7)
-			builds := 0
-			var strategies []string
-			ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
-				CreateBuildFunc: func(ctx context.Context, in uiex.CreateBuildRequest) (*uiex.BuildResponse, error) {
-					checkOrg(ctx)
-					builds++
-					strategies = in.StrategiesAvailable
-					return &uiex.BuildResponse{}, nil
+			ctx = state.WithWorkingDirectory(ctx, t.TempDir())
+			ctx = launchdarkly.NewContextWithClient(ctx, &launchdarkly.Client{})
+			ctx = appconfig.WithName(ctx, "app")
+			ctx = flapsutil.NewContextWithClient(ctx, server.FlapsClient("app"))
+			calls := 0
+			ctx = flyutil.NewContextWithClient(ctx, &mock.Client{
+				ResolveImageForAppFunc: func(context.Context, string, string) (*fly.Image, error) {
+					calls++
+					return nil, errors.New("registry unavailable")
 				},
-				EnsureDepotBuilderFunc: func(context.Context, uiex.EnsureDepotBuilderRequest) (*uiex.EnsureDepotBuilderResponse, error) {
-					return nil, errors.New("build failed")
+			})
+			var report uiex.FinishBuildRequest
+			ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
+				FinishBuildFunc: func(_ context.Context, in uiex.FinishBuildRequest) (*uiex.BuildResponse, error) {
+					report = in
+					return &uiex.BuildResponse{}, nil
 				},
 			})
 
-			err = DeployWithConfig(ctx, appConfig, 0, false)
+			err := DeployWithConfig(ctx, &appconfig.Config{AppName: "app"}, 0, false)
+			if tc.wantErr {
+				assert.ErrorIs(t, err, imgsrc.ErrInvalidImageReference)
+			} else {
+				assert.NoError(t, err)
+			}
+			assert.Equal(t, tc.wantCalls, calls)
+			assert.Equal(t, "failed", report.Status)
+			assert.GreaterOrEqual(t, report.Timings.BuildMs, int64(0))
+			if tc.mode == "--local-only" {
+				require.Len(t, report.StrategiesAttempted, 1)
+				assert.Equal(t, "Local Image Reference", report.StrategiesAttempted[0].Strategy)
+				assert.Contains(t, report.Logs, tc.ref)
+			}
+		})
+	}
+}
 
-			require.ErrorContains(t, err, "build failed")
-			assert.Equal(t, 1, builds)
-			assert.Equal(t, tc.wantStrategies, strategies)
+// Hold both acquisition RPCs until flyctl exhausts its real provisioning budgets
+// on the synthetic clock. An empty protobuf acknowledges health and finish calls.
+type stalledDepotTransport struct{}
+
+func (stalledDepotTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	if req.Body != nil {
+		defer req.Body.Close()
+	}
+	switch filepath.Base(req.URL.Path) {
+	case "settings":
+		return &http.Response{StatusCode: http.StatusNotFound, Header: make(http.Header), Body: http.NoBody}, nil
+	case "GetBuildKitConnection":
+		<-req.Context().Done()
+		return nil, req.Context().Err()
+	case "ReportBuildHealth", "FinishBuild":
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"application/proto"}}, Body: http.NoBody}, nil
+	default:
+		return nil, errors.New("unexpected Depot request: " + req.URL.Path)
+	}
+}
+
+func TestDeployWithConfig_DepotFallbackSelection(t *testing.T) {
+	wireguardErr := errors.New("builder connection failed")
+	runErr := fmt.Errorf("RUN echo Could not find App: %w", &gatewaypb.ExitError{ExitCode: 1})
+	for _, tc := range []struct {
+		name           string
+		depotFlag      string
+		firstDockerErr error
+		missingApp     bool
+		wantStrategies [][]string
+	}{
+		{name: "automatic Depot includes Docker fallback", depotFlag: "auto", firstDockerErr: errors.New("Could not find App"), wantStrategies: [][]string{{"depot.dev", "Dockerfile"}, {"Dockerfile"}}},
+		{name: "Docker transport retry preserves both errors", depotFlag: "auto", firstDockerErr: wireguardErr, wantStrategies: [][]string{{"depot.dev", "Dockerfile"}, {"Dockerfile"}}},
+		{name: "customer build failure mentioning missing app", depotFlag: "auto", firstDockerErr: runErr, wantStrategies: [][]string{{"depot.dev", "Dockerfile"}}},
+		{name: "explicit Depot retries missing app without repeating the hint", depotFlag: "true", missingApp: true, wantStrategies: [][]string{{"depot.dev"}, {"depot.dev"}}},
+		{name: "explicit Depot stays strict", depotFlag: "true", wantStrategies: [][]string{{"depot.dev"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				makeTerminalLoggerQuiet(t)
+				previous := http.DefaultTransport
+				http.DefaultTransport = stalledDepotTransport{}
+				t.Cleanup(func() { http.DefaultTransport = previous })
+				t.Setenv("DEPOT_API_URL", "http://depot.test.invalid")
+
+				dir := t.TempDir()
+				fsys, _ := fs.Sub(testdata, "testdata/basic")
+				require.NoError(t, copyFS(fsys, dir))
+				appConfig, err := appconfig.LoadConfig(filepath.Join(dir, "fly.toml"))
+				require.NoError(t, err)
+
+				cmd := New()
+				require.NoError(t, cmd.ParseFlags([]string{"--depot=" + tc.depotFlag, "--builder-pool=false", "--remote-only", "--wg=true"}))
+
+				streams, _, stdout, stderr := iostreams.Test()
+				ctx := iostreams.NewContext(t.Context(), streams)
+				ctx = config.NewContext(ctx, &config.Config{Tokens: tokens.Parse("test-token")})
+				ctx = launchdarkly.NewContextWithClient(ctx, &launchdarkly.Client{})
+				ctx = flagctx.NewContext(ctx, cmd.Flags())
+				ctx = appconfig.WithName(ctx, "test-basic")
+				ctx = state.WithWorkingDirectory(ctx, dir)
+
+				server := inmem.NewServer()
+				server.CreateApp(&fly.App{Name: "test-basic", Organization: fly.Organization{Slug: "my-org"}})
+				ctx = flyutil.NewContextWithClient(ctx, server.Client())
+				var dockerAttempts int
+				ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{GetAppFunc: func(context.Context, string) (*flaps.App, error) {
+					return &flaps.App{Name: "test-basic", Organization: flaps.AppOrganizationInfo{Slug: "my-org", InternalNumericID: 7}}, nil
+				}, ListAppsFunc: func(context.Context, flaps.ListAppsRequest) ([]flaps.App, error) {
+					dockerAttempts++
+					if dockerAttempts == 1 {
+						return nil, tc.firstDockerErr
+					}
+					return []flaps.App{{Name: "shared-builder"}}, nil
+				}, GetVolumesFunc: func(context.Context, string) ([]fly.Volume, error) { return []fly.Volume{{ID: "vol"}}, nil },
+					ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
+						return []*fly.Machine{{State: "started"}}, nil
+					},
+					DeleteAppFunc: func(context.Context, string) error { t.Fatal("Docker fallback deleted the shared builder"); return nil },
+				})
+				checkOrg := authtest.Organization(t, 7)
+				depotAttempts, wantAttempts := 0, 2
+				if tc.missingApp {
+					wantAttempts = 4
+				}
+				var strategies [][]string
+				ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
+					CreateBuildFunc: func(ctx context.Context, in uiex.CreateBuildRequest) (*uiex.BuildResponse, error) {
+						checkOrg(ctx)
+						strategies = append(strategies, in.StrategiesAvailable)
+						return &uiex.BuildResponse{}, nil
+					},
+					EnsureDepotBuilderFunc: func(context.Context, uiex.EnsureDepotBuilderRequest) (*uiex.EnsureDepotBuilderResponse, error) {
+						depotAttempts++
+						require.LessOrEqual(t, depotAttempts, wantAttempts)
+						if tc.missingApp && depotAttempts <= 2 {
+							time.Sleep(31 * time.Second)
+							return nil, errors.New("Could not find App")
+						}
+
+						return &uiex.EnsureDepotBuilderResponse{BuildId: new("test-build"), BuildToken: new("test-token")}, nil
+					},
+				})
+
+				err = DeployWithConfig(ctx, appConfig, 0, false)
+
+				if tc.firstDockerErr == runErr {
+					require.ErrorIs(t, err, runErr)
+					assert.Equal(t, 1, dockerAttempts)
+				} else if tc.depotFlag == "auto" {
+					require.ErrorContains(t, err, "shared Docker builder shared-builder: builder does not support HTTPS")
+					if tc.firstDockerErr == wireguardErr {
+						require.ErrorIs(t, err, wireguardErr)
+					}
+					assert.Equal(t, 2, dockerAttempts)
+				} else {
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+					assert.Zero(t, dockerAttempts)
+				}
+				assert.Contains(t, stderr.String(), "Waiting for a Depot worker...")
+				assert.Equal(t, 1, strings.Count(stderr.String(), "--depot=false"))
+				assert.Equal(t, 1, strings.Count(stderr.String(), "--image"))
+				assert.NotContains(t, stdout.String(), "Depot")
+				assert.Equal(t, wantAttempts, depotAttempts)
+				if tc.missingApp {
+					assert.Contains(t, stderr.String(), "Requesting a Depot build... (30s elapsed)")
+				} else {
+					assert.Contains(t, stderr.String(), "Waiting for a Depot worker... (30s elapsed)")
+				}
+				assert.Equal(t, tc.wantStrategies, strategies)
+			})
 		})
 	}
 }
@@ -255,6 +532,7 @@ func (testBuildkitControl) Session(stream control.Control_SessionServer) error {
 	return stream.Context().Err()
 }
 
+// Ensure private BuildKit uses WireGuard even on builder recovery, and direct endpoints honor --wg=false.
 func TestDeployBuildkitWireguard(t *testing.T) {
 	makeTerminalLoggerQuiet(t)
 	t.Setenv("BUILDKIT_ADDR", "")
@@ -262,6 +540,7 @@ func TestDeployBuildkitWireguard(t *testing.T) {
 		name       string
 		flags      []string
 		wantLookup bool
+		missingApp bool
 		direct     bool
 		infoErr    error
 		imageEnv   string
@@ -272,6 +551,8 @@ func TestDeployBuildkitWireguard(t *testing.T) {
 		{name: "image environment without buildkit flag", flags: []string{"--wg=false"}, imageEnv: "custom/buildkit", wantAdvice: "omit --buildkit and --buildkit-image and unset BUILDKIT_IMAGE to use the HTTPS remote builder with --wg=false"},
 		{name: "image flag", flags: []string{"--wg=false", "--buildkit-image=custom/buildkit"}, wantAdvice: "omit --buildkit and --buildkit-image and unset BUILDKIT_IMAGE to use the HTTPS remote builder with --wg=false"},
 		{name: "enabled by default", flags: []string{"--buildkit"}, wantLookup: true},
+		{name: "missing builder retry", flags: []string{"--buildkit"}, wantLookup: true, missingApp: true},
+		{name: "missing custom builder retry", imageEnv: "custom/buildkit", wantLookup: true, missingApp: true},
 		{name: "direct connection", flags: []string{"--buildkit", "--wg=false"}, direct: true},
 		{name: "failed direct connection", flags: []string{"--buildkit", "--wg=false"}, direct: true, infoErr: errors.New("direct endpoint unavailable")},
 	} {
@@ -304,6 +585,7 @@ func TestDeployBuildkitWireguard(t *testing.T) {
 			server := inmem.NewServer()
 			server.CreateApp(&fly.App{Name: "test-basic", Organization: fly.Organization{Slug: "my-org"}})
 			ctx = flyutil.NewContextWithClient(ctx, server.Client())
+			lookups := 0
 			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
 				GetAppFunc: func(context.Context, string) (*flaps.App, error) {
 					return &flaps.App{Name: "test-basic", Organization: flaps.AppOrganizationInfo{Slug: "my-org", InternalNumericID: 7}}, nil
@@ -311,6 +593,11 @@ func TestDeployBuildkitWireguard(t *testing.T) {
 				ListAppsFunc: func(_ context.Context, req flaps.ListAppsRequest) ([]flaps.App, error) {
 					require.True(t, tc.wantLookup, "unexpected private builder lookup")
 					require.Equal(t, "remote-docker-builder", req.AppRole)
+					lookups++
+					if tc.missingApp && lookups == 1 {
+						return nil, errors.New("Could not find App")
+					}
+
 					return []flaps.App{{Name: "fly-builder-test", Organization: flaps.AppOrganizationInfo{Slug: "builder-org"}}}, nil
 				},
 			})
@@ -382,15 +669,19 @@ func chdir(tb testing.TB, dir string) {
 	})
 }
 
-func TestDeploySizeFlagsThroughManifest(t *testing.T) {
+func TestDeploySizeAndRegionFlagsThroughManifest(t *testing.T) {
 	makeTerminalLoggerQuiet(t)
 	for _, tc := range []struct {
 		name         string
 		flags        []string
 		cpus, memory int
 	}{
-		{"explicit", []string{"--vm-cpus", "4", "--vm-memory", "1024"}, 4, 1024},
+		{"explicit", []string{
+			"--vm-cpus", "4", "--vm-memory", "1024",
+			"--primary-region", " IAD ", "--regions", " IAD, OrD ", "--exclude-regions", " SJc ",
+		}, 4, 1024},
 		{"omitted", nil, 8, 2048},
+		{"empty regions", []string{"--primary-region=", "--regions=", "--exclude-regions="}, 8, 2048},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			const appName = "test-basic"
@@ -424,12 +715,19 @@ func TestDeploySizeFlagsThroughManifest(t *testing.T) {
 			require.NoError(t, err)
 			var fields map[string]json.RawMessage
 			require.NoError(t, json.Unmarshal(data, &fields))
-			if len(tc.flags) == 0 {
+			if tc.name == "empty regions" {
+				require.NotContains(t, fields, "primary_region_flag")
+			} else {
+				require.JSONEq(t, `"iad"`, string(fields["primary_region_flag"]))
+			}
+			if tc.name != "explicit" {
 				require.NotContains(t, fields, "override_cpus")
 				require.NotContains(t, fields, "override_memory_mb")
 			} else {
 				require.JSONEq(t, "4", string(fields["override_cpus"]))
 				require.JSONEq(t, "1024", string(fields["override_memory_mb"]))
+				require.JSONEq(t, `{"iad":true,"ord":true}`, string(fields["only_regions"]))
+				require.JSONEq(t, `{"sjc":true}`, string(fields["exclude_regions"]))
 			}
 			manifest, err := manifestFromFile(path)
 			require.NoError(t, err)

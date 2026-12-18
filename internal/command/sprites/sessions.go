@@ -71,6 +71,11 @@ func runConsole(ctx context.Context, s *session) error {
 }
 
 func openConsole(ctx context.Context, sprite *sprites.Sprite, portForward bool) error {
+	// Sharing the terminfo entry may be what starts the sprite, so the wait
+	// counts from before it.
+	connected := noticeSlowStart(iostreams.FromContext(ctx), sprite.Name())
+	defer connected()
+
 	var env []string
 
 	for _, key := range shellEnv {
@@ -86,6 +91,7 @@ func openConsole(ctx context.Context, sprite *sprites.Sprite, portForward bool) 
 		env:         env,
 		tty:         true,
 		portForward: portForward,
+		connected:   connected,
 	})
 }
 

@@ -116,16 +116,19 @@ func sftpTestServer(t *testing.T) (client *Client, recorded func() map[string]st
 		}
 	}()
 
-	conn, err := ssh.Dial("tcp", listener.Addr().String(), &ssh.ClientConfig{
-		User:            "root",
-		HostKeyCallback: ssh.InsecureIgnoreHostKey(),
-	})
+	client = connectTestClient(t)
+	client.Addr = listener.Addr().String()
+	client.Dial = (&net.Dialer{}).DialContext
+	// The session must still work after the connection context is canceled.
+	ctx, cancel := context.WithCancel(t.Context())
+	err = client.Connect(ctx)
+	cancel()
 	if err != nil {
-		t.Fatalf("dial: %v", err)
+		t.Fatalf("connect: %v", err)
 	}
-	t.Cleanup(func() { conn.Close() })
+	t.Cleanup(func() { client.Close() })
 
-	return &Client{Client: conn}, func() map[string]string {
+	return client, func() map[string]string {
 			mu.Lock()
 			defer mu.Unlock()
 

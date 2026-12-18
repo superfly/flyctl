@@ -129,26 +129,34 @@ func makeCleanupFunc(ctx context.Context, appName string, machine *fly.Machine) 
 	)
 
 	return func() {
-		const stopTimeout = 15 * time.Second
+		const (
+			stopTimeout = 15 * time.Second
+			// Allow for request and response time in addition to the server timeout.
+			requestTimeout = stopTimeout + 15*time.Second
+		)
 
 		// A canceled console or import still needs to stop the Machine it created.
-		stopCtx, cancel := context.WithTimeoutCause(context.WithoutCancel(ctx), stopTimeout, fmt.Errorf("stopping ephemeral machine: %w", context.DeadlineExceeded))
-		stopCtx, cancel = ctrlc.HookCancelableContext(stopCtx, cancel)
+		cleanupCtx, cancel := ctrlc.HookContext(context.WithoutCancel(ctx))
 		defer cancel()
 
 		stopInput := fly.StopMachineInput{
 			ID:      machine.ID,
 			Timeout: fly.Duration{Duration: stopTimeout},
 		}
-		if err := flapsClient.Stop(stopCtx, appName, stopInput, ""); err != nil {
+		stopCtx, cancelStop := context.WithTimeoutCause(cleanupCtx, requestTimeout, fmt.Errorf("stopping ephemeral machine: %w", context.DeadlineExceeded))
+		err := flapsClient.Stop(stopCtx, appName, stopInput, "")
+		cancelStop()
+		if err != nil {
 			fmt.Fprintf(io.ErrOut, "Failed to stop ephemeral machine %s: %v\n", machine.ID, err)
 			fmt.Fprintln(io.ErrOut, "You may need to destroy it manually (`fly machine destroy`).")
 			return
 		}
 
+		waitCtx, cancelWait := context.WithTimeoutCause(cleanupCtx, requestTimeout, fmt.Errorf("waiting for ephemeral machine destruction: %w", context.DeadlineExceeded))
+		defer cancelWait()
 		if cmdutil.IsTerminal(os.Stdout) {
 			fmt.Fprintf(io.Out, "Waiting for ephemeral machine %s to be destroyed ...", colorize.Bold(machine.ID))
-			if err := flapsClient.Wait(stopCtx, appName, machine.ID, flaps.WithWaitStates(fly.MachineStateDestroyed), flaps.WithWaitTimeout(stopTimeout)); err != nil {
+			if err := flapsClient.Wait(waitCtx, appName, machine.ID, flaps.WithWaitStates(fly.MachineStateDestroyed), flaps.WithWaitTimeout(stopTimeout)); err != nil {
 				fmt.Fprintf(io.Out, " %s!\n", colorize.Red("failed"))
 				terminal.Warnf("Failed to wait for ephemeral machine to be destroyed: %v", err)
 				terminal.Warn("You may need to destroy it manually (`fly machine destroy`).")
@@ -156,7 +164,7 @@ func makeCleanupFunc(ctx context.Context, appName string, machine *fly.Machine) 
 				fmt.Fprintf(io.Out, " %s.\n", colorize.Green("done"))
 			}
 		} else {
-			if err := flapsClient.Wait(stopCtx, appName, machine.ID, flaps.WithWaitStates(fly.MachineStateDestroyed), flaps.WithWaitTimeout(stopTimeout)); err != nil {
+			if err := flapsClient.Wait(waitCtx, appName, machine.ID, flaps.WithWaitStates(fly.MachineStateDestroyed), flaps.WithWaitTimeout(stopTimeout)); err != nil {
 				fmt.Fprintf(io.ErrOut, "Attempt to destroy ephemeral machine %s failed: %v", machine.ID, err)
 				fmt.Fprint(io.ErrOut, "You may need to destroy it manually (`fly machine destroy`).")
 			}

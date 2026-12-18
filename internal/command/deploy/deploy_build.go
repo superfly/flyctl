@@ -13,6 +13,7 @@ import (
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/build/imgsrc"
 	"github.com/superfly/flyctl/internal/cmdutil"
+	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/dockerfileurl"
 	"github.com/superfly/flyctl/internal/env"
 	"github.com/superfly/flyctl/internal/flag"
@@ -55,7 +56,7 @@ func multipleDockerfile(ctx context.Context, appConfig *appconfig.Config) error 
 
 // determineImage picks the deployment strategy, builds the image and returns a
 // DeploymentImage struct
-func determineImage(ctx context.Context, app *flaps.App, appConfig *appconfig.Config, useWG, recreateBuilder bool, dockerfileMaterializer *imgsrc.DockerfileMaterializer) (img *imgsrc.DeploymentImage, usedWireguard bool, err error) {
+func determineImage(ctx context.Context, app *flaps.App, appConfig *appconfig.Config, source composeSource, useWG, recreateBuilder bool, dockerfileMaterializer *imgsrc.DockerfileMaterializer, depotFallback *imgsrc.DepotFallback, depotProgress *imgsrc.DepotProgress) (img *imgsrc.DeploymentImage, usedWireguard bool, err error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "determine_image")
 	defer span.End()
 
@@ -87,6 +88,19 @@ func determineImage(ctx context.Context, app *flaps.App, appConfig *appconfig.Co
 		return nil, false, fmt.Errorf("invalid value for the 'builder-pool' flag. must be 'auto', 'true', or 'false'")
 	}
 
+	if source.image != "" {
+		// Compose images are registry references. ResolveReference could
+		// substitute and push a same-named local Docker image.
+		if flag.GetBool(ctx, "push") {
+			return nil, false, errors.New("no Compose service to build and push. Specify a build or omit --push")
+		}
+		if flag.GetBuildOnly(ctx) {
+			fmt.Fprintln(iostreams.FromContext(ctx).ErrOut, "All Compose services use prebuilt images. Nothing to build.")
+		}
+
+		return &imgsrc.DeploymentImage{ID: source.image, Tag: source.image}, false, nil
+	}
+
 	tb := render.NewTextBlock(ctx, "Building image")
 	daemonType := imgsrc.NewDockerDaemonType(
 		!flag.GetRemoteOnly(ctx),
@@ -111,7 +125,7 @@ func determineImage(ctx context.Context, app *flaps.App, appConfig *appconfig.Co
 	org, err := uiexClient.GetOrganization(ctx, app.Organization.Slug)
 	if err != nil {
 		tracing.RecordError(ctx, span, err, "failed to get organization")
-		return nil, false, err
+		return nil, false, command.WithLookupTimeout(ctx, "organization", err)
 	}
 
 	var provisioner *imgsrc.Provisioner
@@ -130,7 +144,7 @@ func determineImage(ctx context.Context, app *flaps.App, appConfig *appconfig.Co
 		useWG, recreateBuilder,
 		imgsrc.WithProvisioner(provisioner),
 		imgsrc.WithDockerfileMaterializer(dockerfileMaterializer),
-		imgsrc.WithDepotFallback(flag.GetString(ctx, "depot") == "auto"),
+		imgsrc.WithDepotFallback(depotFallback),
 	)
 	defer func() { usedWireguard = resolver.UsedWireguard() }()
 
@@ -155,16 +169,20 @@ func determineImage(ctx context.Context, app *flaps.App, appConfig *appconfig.Co
 		img, err = resolver.ResolveReference(ctx, io, opts)
 		if err != nil {
 			tracing.RecordError(ctx, span, err, "failed to resolve reference for prebuilt docker image")
-			if trigger := os.Getenv("DEPLOY_TRIGGER"); trigger == "" {
+			if os.Getenv("DEPLOY_TRIGGER") == "" || imgsrc.IsRegistryBlobTransportError(err) {
 				return
-			} else {
-				img = &imgsrc.DeploymentImage{
-					ID:  imageRef,
-					Tag: imageRef,
-				}
-				terminal.Debugf("Failed to resolve reference for prebuilt docker image, using imageRef %s: %v\n", img.String(), err)
-				err = nil
 			}
+
+			// Local Docker can fail before the remote resolver checks the fallback reference.
+			if refErr := imgsrc.ValidateRemoteImageReference(imageRef); refErr != nil {
+				return nil, false, refErr
+			}
+			img = &imgsrc.DeploymentImage{
+				ID:  imageRef,
+				Tag: imageRef,
+			}
+			terminal.Debugf("Failed to resolve reference for prebuilt docker image, using imageRef %s: %v\n", img.String(), err)
+			err = nil
 		}
 
 		span.AddEvent("using pre-built docker image")
@@ -172,14 +190,9 @@ func determineImage(ctx context.Context, app *flaps.App, appConfig *appconfig.Co
 		return
 	}
 
-	build := appConfig.Build
-	if build == nil {
-		build = new(appconfig.Build)
-	}
-
 	span.AddEvent("building from source")
 
-	opts, err := validateImageInputs(ctx, appConfig, build)
+	opts, err := validateImageInputs(ctx, appConfig, source)
 	if err != nil {
 		tracing.RecordError(ctx, span, err, "failed to validate image inputs")
 		return nil, false, err
@@ -200,6 +213,7 @@ func determineImage(ctx context.Context, app *flaps.App, appConfig *appconfig.Co
 	metrics.Started(ctx, "remote_build_image")
 	sendDurationMetrics := metrics.StartTiming(ctx, "remote_build_image/duration")
 
+	opts.DepotProgress = depotProgress
 	if img, err = resolver.BuildImage(ctx, io, opts); err == nil && img == nil {
 		err = errors.New("no image specified")
 		tracing.RecordError(ctx, span, err, "no image specified")
@@ -297,10 +311,13 @@ func fetchImageRef(ctx context.Context, cfg *appconfig.Config) (ref string, err 
 }
 
 // validateImageInputs resolves source build options before starting a builder.
-func validateImageInputs(ctx context.Context, appConfig *appconfig.Config, build *appconfig.Build) (opts imgsrc.ImageOptions, err error) {
+func validateImageInputs(ctx context.Context, appConfig *appconfig.Config, source composeSource) (opts imgsrc.ImageOptions, err error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "validate_image_inputs")
 	defer span.End()
-	// We're building from source
+	build := appConfig.Build
+	if build == nil {
+		build = new(appconfig.Build)
+	}
 	opts = imgsrc.ImageOptions{
 		AppName:              appConfig.AppName,
 		WorkingDir:           state.WorkingDirectory(ctx),
@@ -352,16 +369,21 @@ func validateImageInputs(ctx context.Context, appConfig *appconfig.Config, build
 		opts.Label = labels
 	}
 
-	var buildArgs map[string]string
-	if buildArgs, err = mergeBuildArgs(ctx, build.Args); err != nil {
+	args := build.Args
+	if source.contextDir != "" {
+		// Keep CLI overrides and Compose defaults local to this build.
+		args = maps.Clone(args)
+	}
+	if opts.BuildArgs, err = mergeBuildArgs(ctx, args); err != nil {
 		tracing.RecordError(ctx, span, err, "failed to merge build args")
 
 		return
 	}
 
-	opts.BuildArgs = buildArgs
-
-	if opts.DockerfilePath, err = resolveDockerfilePath(ctx, appConfig); err != nil {
+	if source.contextDir != "" {
+		opts.WorkingDir = source.contextDir
+		opts.DockerfilePath = source.dockerfile
+	} else if opts.DockerfilePath, err = resolveDockerfilePath(ctx, appConfig); err != nil {
 		tracing.RecordError(ctx, span, err, "failed to resolveDockerfilePath")
 
 		return
@@ -377,6 +399,9 @@ func validateImageInputs(ctx context.Context, appConfig *appconfig.Config, build
 		opts.Target = target
 	} else if target := flag.GetString(ctx, "build-target"); target != "" {
 		opts.Target = target
+	}
+	if source.contextDir != "" {
+		source.applyBuildDefaults(ctx, &opts)
 	}
 
 	return opts, nil

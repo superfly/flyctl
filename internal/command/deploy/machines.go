@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"net/url"
 	"slices"
 	"strings"
 	"sync"
@@ -28,6 +29,7 @@ import (
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/requestauth"
+	"github.com/superfly/flyctl/internal/state"
 	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/internal/uiexutil"
@@ -35,6 +37,7 @@ import (
 	"github.com/superfly/flyctl/terminal"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/trace"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -44,6 +47,7 @@ const (
 	DefaultMaxUnavailable         = 0.33
 	DefaultVolumeInitialSizeGB    = 1
 	DefaultGPUVolumeInitialSizeGB = 100
+	machineInventoryRegionWorkers = 8
 )
 
 type MachineDeployment interface {
@@ -132,6 +136,10 @@ type machineDeployment struct {
 	recoveryMachines sync.Map
 	// pendingLaunches retains the original error until the tagged Machine is visible.
 	pendingLaunches sync.Map
+	// stagedReplacements maps original IDs to create-first cutovers still in progress.
+	stagedReplacements sync.Map
+	// updateProgress records per-planned-ID outcomes across parallel updates and retries.
+	updateProgress sync.Map
 
 	// apiClient is a client to use web GraphQL.
 	apiClient webClient
@@ -144,6 +152,8 @@ type machineDeployment struct {
 	app        *flaps.App
 	appConfig  *appconfig.Config
 	img        string
+	// Only Compose releases record whether the console has a separate image.
+	composeProjectImage *bool
 	// machineSet is this application's machines.
 	machineSet            machine.MachineSet
 	releaseCommandMachine machine.MachineSet
@@ -217,8 +227,12 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 		return nil, err
 	}
 
+	validationConfig := appConfig
+	if args.RestartOnly {
+		validationConfig = appConfig.WithoutLocalSources()
+	}
 	// TODO: Blend extraInfo into ValidationError and remove this hack
-	if err, extraInfo := appConfig.ValidateGroups(ctx, lo.Keys(args.ProcessGroups)); err != nil {
+	if err, extraInfo := validationConfig.ValidateGroups(ctx, lo.Keys(args.ProcessGroups)); err != nil {
 		fmt.Fprint(io.ErrOut, extraInfo)
 		tracing.RecordError(ctx, span, err, "failed to validate process groups")
 
@@ -379,13 +393,40 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 	ctx, span := tracing.GetTracer().Start(ctx, "set_machines_for_deployment")
 	defer span.End()
 
-	machines, releaseCmdMachine, err := md.flapsClient.ListFlyAppsMachines(requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID)), md.app.Name)
+	listCtx := requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID))
+	machines, releaseCmdMachine, err := md.flapsClient.ListFlyAppsMachines(listCtx, md.app.Name)
 	if err != nil {
 		tracing.RecordError(ctx, span, err, "failed to list machines")
 
 		return err
 	}
 
+	missingGroups := md.missingProcessGroups(machines)
+	if md.strategy == "bluegreen" && len(missingGroups) > 0 && (md.app.Deployed() || md.app.MachineCount > 0 || len(machines) > 0) {
+		terminal.Debugf("Machine list omitted configured process groups %s; refreshing before deploy\n", strings.Join(missingGroups, ", "))
+
+		var refreshedReleaseCmdMachine *fly.Machine
+		machines, refreshedReleaseCmdMachine, err = md.flapsClient.ListFlyAppsMachines(listCtx, md.app.Name)
+		if err != nil {
+			tracing.RecordError(ctx, span, err, "failed to list machines")
+
+			return err
+		}
+		if refreshedReleaseCmdMachine != nil {
+			releaseCmdMachine = refreshedReleaseCmdMachine
+		}
+
+		missingGroups = md.missingProcessGroups(machines)
+		if len(missingGroups) > 0 {
+			if err := md.verifyMissingProcessGroups(listCtx, missingGroups); err != nil {
+				tracing.RecordError(ctx, span, err, "failed to verify machine inventory")
+
+				return err
+			}
+		}
+	}
+
+	nMachines := len(machines)
 	var activeMachines []*fly.Machine
 	activeMachinesLoaded := false
 	loadActiveMachines := func() error {
@@ -394,7 +435,7 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 		}
 
 		var err error
-		activeMachines, err = md.flapsClient.ListActive(requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID)), md.app.Name)
+		activeMachines, err = md.flapsClient.ListActive(listCtx, md.app.Name)
 		if err != nil {
 			tracing.RecordError(ctx, span, err, "failed to list machines")
 
@@ -405,7 +446,6 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 		return nil
 	}
 
-	nMachines := len(machines)
 	if nMachines == 0 {
 		terminal.Debug("Found no machines that are part of Fly Apps Platform. Checking for active machines...")
 		if err := loadActiveMachines(); err != nil {
@@ -468,8 +508,64 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 	return nil
 }
 
+func (md *machineDeployment) missingProcessGroups(machines []*fly.Machine) []string {
+	present := make(map[string]bool)
+	for _, m := range machines {
+		present[md.machineProcessGroup(m)] = true
+	}
+
+	missing := make([]string, 0)
+	for _, group := range md.ProcessNames() {
+		if !present[group] {
+			missing = append(missing, group)
+		}
+	}
+
+	return missing
+}
+
+func (md *machineDeployment) verifyMissingProcessGroups(ctx context.Context, missingGroups []string) error {
+	regionData, err := md.flapsClient.GetRegions(ctx)
+	if err != nil {
+		return fmt.Errorf("could not verify whether the Machine inventory is complete: %w", err)
+	}
+	if regionData == nil {
+		return errors.New("could not verify whether the Machine inventory is complete: Fly returned no regions")
+	}
+	group, scanCtx := errgroup.WithContext(ctx)
+	group.SetLimit(machineInventoryRegionWorkers)
+	seenRegions := make(map[string]bool)
+	for _, region := range regionData.Regions {
+		region := region.Code
+		if region == "" || seenRegions[region] {
+			continue
+		}
+		seenRegions[region] = true
+		group.Go(func() error {
+			machines, err := md.flapsClient.List(scanCtx, md.app.Name, url.Values{"region": {region}}.Encode())
+			if err != nil {
+				return fmt.Errorf("could not verify whether the Machine inventory is complete in %s: %w", region, err)
+			}
+			for _, m := range machines {
+				if m.IsActive() && m.IsFlyAppsPlatform() && !m.IsFlyAppsReleaseCommand() && !m.IsFlyAppsConsole() &&
+					slices.Contains(missingGroups, md.machineProcessGroup(m)) &&
+					!md.machineFilteredFromDeployment(m, map[string]struct{}{}) {
+					return fmt.Errorf("Machine inventory is incomplete: process group %q was missing from the global list but exists in %s; retry the deploy", md.machineProcessGroup(m), region)
+				}
+			}
+
+			return nil
+		})
+	}
+	if len(seenRegions) == 0 {
+		return errors.New("could not verify whether the Machine inventory is complete: Fly returned no regions")
+	}
+
+	return group.Wait()
+}
+
 func (md *machineDeployment) machineFilteredFromDeployment(m *fly.Machine, filtersApplied map[string]struct{}) bool {
-	return md.machineFilteredFromDeploymentByProcessGroup(m, filtersApplied, m.ProcessGroup())
+	return md.machineFilteredFromDeploymentByProcessGroup(m, filtersApplied, md.machineProcessGroup(m))
 }
 
 func (md *machineDeployment) machineFilteredFromDeploymentByProcessGroup(m *fly.Machine, filtersApplied map[string]struct{}, processGroup string) bool {
@@ -727,19 +823,53 @@ func (md *machineDeployment) validateVolumeConfig(ctx context.Context) error {
 
 func (md *machineDeployment) setImg(ctx context.Context) error {
 	if md.img != "" {
-		return nil
+		return md.setComposeImageRole(ctx)
 	}
-	release, err := uiexutil.LatestRelease(requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID)), md.uiexClient, md.app.Name)
-	if err == nil && release != nil && release.ImageRef != "" {
-		md.img = release.ImageRef
-
-		return nil
+	ctx = requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID))
+	release, err := uiexutil.LatestRelease(ctx, md.uiexClient, md.app.Name)
+	if err == nil && release != nil {
+		md.img, md.composeProjectImage, err = md.restartImage(ctx, release)
+		if err != nil || md.img != "" {
+			return err
+		}
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
 	if err == nil {
 		err = errors.New("app has no current release")
 	}
-	if !md.machineSet.IsEmpty() {
-		md.img = md.machineSet.GetMachines()[0].Machine().Config.Image
+	var image string
+	var fallback []*fly.MachineConfig
+	var containers, mixed bool
+	for _, lm := range md.machineSet.GetMachines() {
+		// An unreachable host may only provide an incomplete config.
+		m := lm.Machine()
+		if m.Config == nil || m.Config.Image == "" || temporaryDeployMachine(m) ||
+			(len(m.Config.Containers) > 0 && awaitingCutover(m)) {
+			continue
+		}
+		if image == "" {
+			image = m.Config.Image
+		}
+		fallback = append(fallback, m.Config)
+		containers = containers || len(m.Config.Containers) > 0
+		mixed = mixed || image != m.Config.Image
+	}
+	if image != "" {
+		// Without release history, Machine ordering cannot resolve a partial rollout.
+		if containers && !md.usesMachineConfig() {
+			if mixed {
+				return fmt.Errorf("could not determine the Compose release image from Machines with different images: %w", err)
+			}
+			// Without a release to verify, don't infer a project build from an external image alone.
+			role := composeConfigImage(image, fallback)
+			if role == nil || (*role && appImage(ctx, md.app.Name, image) == nil) {
+				return fmt.Errorf("%w: %w", err, errUnknownComposeImage)
+			}
+			md.composeProjectImage = role
+		}
+		md.img = image
 
 		return nil
 	}
@@ -763,7 +893,7 @@ func (md *machineDeployment) createReleaseInBackend(ctx context.Context) error {
 	resp, err := md.uiexClient.CreateRelease(requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID)), uiex.CreateReleaseRequest{
 		AppName:    md.app.Name,
 		Strategy:   uiex.DeploymentStrategy(strings.ToUpper(md.strategy)),
-		Definition: md.appConfig,
+		Definition: md.releaseDefinition(),
 		Image:      md.img,
 		BuildId:    md.buildID,
 	})
@@ -785,6 +915,8 @@ const (
 	// releaseStatusRetryDelay is the delay before the first retry; it doubles on
 	// each subsequent attempt.
 	releaseStatusRetryDelay = 500 * time.Millisecond
+	// Bound each attempt so a stalled response can be retried.
+	releaseStatusAttemptTimeout = 30 * time.Second
 )
 
 func (md *machineDeployment) updateReleaseInBackend(ctx context.Context, status string, metadata *fly.ReleaseMetadata) error {
@@ -798,11 +930,22 @@ func (md *machineDeployment) updateReleaseInBackend(ctx context.Context, status 
 	// retry. Without this, a single blip anywhere between flyctl and api.fly.io
 	// aborts an otherwise healthy deploy after the image has already been built
 	// and pushed -- the user's only recourse being to run the whole deploy again.
+	ctx = requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID))
+	errAttemptTimeout := fmt.Errorf("updating release status: %w", context.DeadlineExceeded)
 	attempts := 0
 	err := retry.Do(
 		func() error {
 			attempts++
-			_, err := md.uiexClient.UpdateRelease(requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID)), md.releaseId, status, metadata)
+			attemptCtx, cancel := context.WithTimeoutCause(ctx, releaseStatusAttemptTimeout, errAttemptTimeout)
+			defer cancel()
+
+			_, err := md.uiexClient.UpdateRelease(attemptCtx, md.releaseId, status, metadata)
+			// The transport can report a generic cancellation on timeout.
+			// Keep an HTTP status if the response raced the deadline.
+			var statusErr *uiex.StatusError
+			if err != nil && attemptCtx.Err() != nil && !errors.As(err, &statusErr) {
+				return context.Cause(attemptCtx)
+			}
 
 			return err
 		},
@@ -810,9 +953,15 @@ func (md *machineDeployment) updateReleaseInBackend(ctx context.Context, status 
 		retry.Attempts(releaseStatusRetryAttempts),
 		retry.Delay(releaseStatusRetryDelay),
 		retry.DelayType(retry.BackOffDelay),
-		retry.RetryIf(isRetryableReleaseStatusError),
+		retry.RetryIf(func(err error) bool {
+			return ctx.Err() == nil && (err == errAttemptTimeout || isRetryableReleaseStatusError(err))
+		}),
 		retry.LastErrorOnly(true),
 		retry.OnRetry(func(n uint, err error) {
+			// retry-go also calls OnRetry after the last attempt.
+			if n+1 == releaseStatusRetryAttempts {
+				return
+			}
 			terminal.Debugf("retrying release status update to %q (attempt %d/%d): %v\n",
 				status, n+2, releaseStatusRetryAttempts, err)
 		}),
@@ -840,9 +989,8 @@ func (md *machineDeployment) updateReleaseInBackend(ctx context.Context, status 
 // that could not be read or decoded -- carries no status code to judge, so we
 // cannot tell a transient fault from a permanent one. Setting a release status is
 // idempotent and the retry budget is small and bounded, so the default is to try
-// again rather than fail a deploy that might well have succeeded. Context
-// cancellation and deadline expiry are the exceptions: both are explicit
-// instructions to stop.
+// again rather than fail a deploy that might well have succeeded. The caller
+// handles its own per-attempt timeout separately.
 func isRetryableReleaseStatusError(err error) bool {
 	if err == nil {
 		return false
@@ -910,6 +1058,8 @@ func determineAppConfigForMachines(ctx context.Context, args MachineDeploymentAr
 
 	// Restarts reuse the files in each Machine's deployed config.
 	if !args.RestartOnly {
+		// Bind the current selection here, including after decoding a manifest.
+		appConfig.SetWorkingDirectory(state.MaybeWorkingDirectory(ctx))
 		if err := appConfig.MergeFiles(args.Files); err != nil {
 			return nil, err
 		}

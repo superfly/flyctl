@@ -15,6 +15,8 @@ import (
 // healthPollDiagnostics retains only counts and bounded classifications, never
 // check names, outputs, request data, or API/transport error text.
 type healthPollDiagnostics struct {
+	starting, targetChanged            bool
+	pending                            int
 	waitContextStopped                 bool
 	successes, errors, transientErrors int
 	lastErrorKind                      string
@@ -58,6 +60,8 @@ func (d *healthPollDiagnostics) record(parent context.Context, span trace.Span, 
 		outcome = "not_required"
 	case err == nil:
 		outcome = "passed"
+	case d.targetChanged:
+		outcome = "target_changed"
 	case d.waitContextStopped && errors.Is(parent.Err(), context.Canceled):
 		outcome = "parent_canceled"
 	case d.waitContextStopped && errors.Is(parent.Err(), context.DeadlineExceeded):
@@ -90,6 +94,8 @@ func (d *healthPollDiagnostics) record(parent context.Context, span trace.Span, 
 		attribute.String("health.poll.last_error_kind", lastError),
 		attribute.Int("health.poll.last_http_error_status", d.lastHTTPErrorStatus),
 		attribute.Bool("health.results.observed", d.observed),
+		attribute.Bool("health.results.starting", d.starting),
+		attribute.Int("health.results.pending", d.pending),
 		attribute.String("health.results.last_state", result),
 		attribute.Int("health.results.last_total", d.total),
 		attribute.Int("health.results.last_passing", d.passing),

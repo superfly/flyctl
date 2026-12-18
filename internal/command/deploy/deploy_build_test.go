@@ -121,7 +121,7 @@ func TestValidateImageInputsSpan(t *testing.T) {
 	ctx = state.WithWorkingDirectory(ctx, t.TempDir())
 	ctx = launchdarkly.NewContextWithClient(ctx, &launchdarkly.Client{})
 	ctx, parent := provider.Tracer("test").Start(ctx, "determine_image")
-	_, err := validateImageInputs(ctx, &appconfig.Config{}, &appconfig.Build{})
+	_, err := validateImageInputs(ctx, &appconfig.Config{}, composeSource{})
 	parent.End()
 	require.ErrorContains(t, err, "invalid build args")
 	var validation sdktrace.ReadOnlySpan

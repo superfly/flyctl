@@ -64,7 +64,7 @@ func runMachineList(ctx context.Context) (err error) {
 
 	machines, err := flapsClient.List(ctx, appName, "")
 	if err != nil {
-		return err
+		return command.AppLookupError(ctx, appName, err)
 	}
 
 	if cfg.JSONOutput {

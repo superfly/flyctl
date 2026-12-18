@@ -9,7 +9,7 @@ import (
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/appsecrets"
 	"github.com/superfly/flyctl/internal/buildinfo"
-	"github.com/superfly/flyctl/internal/containerconfig"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/terminal"
 )
@@ -120,30 +120,6 @@ func (md *machineDeployment) launchInputForUpdate(origMachineRaw *fly.Machine) (
 		return nil, err
 	}
 
-	// Ensure container files are re-processed if they reference local files
-	// This is necessary because local files may have been updated since initial parsing
-	if (md.appConfig.MachineConfig != "" || (md.appConfig.Build != nil && md.appConfig.Build.Compose != nil)) && hasContainerFiles(mConfig) {
-		// Re-parse the container config to get fresh file content
-		composePath := ""
-		if md.appConfig.Build != nil && md.appConfig.Build.Compose != nil {
-			// DetectComposeFile returns the explicit file if set, otherwise auto-detects
-			composePath = md.appConfig.DetectComposeFile()
-		}
-		tempConfig := &fly.MachineConfig{}
-		err := containerconfig.ParseContainerConfig(tempConfig, composePath, md.appConfig.MachineConfig, md.appConfig.ConfigFilePath(), md.appConfig.Container)
-		if err == nil && len(tempConfig.Containers) > 0 {
-			// Apply container files from the re-parsed config
-			for _, container := range mConfig.Containers {
-				for _, tempContainer := range tempConfig.Containers {
-					if container.Name == tempContainer.Name && len(tempContainer.Files) > 0 {
-						// Update container files with fresh content
-						container.Files = tempContainer.Files
-					}
-				}
-			}
-		}
-	}
-
 	// Mounts needs special treatment:
 	//   * Volumes attached to existings machines can't be swapped by other volumes
 	//   * The only allowed in-place operation is to update its destination mount path
@@ -203,13 +179,22 @@ func (md *machineDeployment) launchInputForUpdate(origMachineRaw *fly.Machine) (
 	}
 
 	if origMachineRaw.HostStatus != fly.HostStatusOk && len(oMounts) > 0 && len(mMounts) > 0 && oMounts[0].Volume == mMounts[0].Volume {
-		// We are attempting to replace an unreachable machine but reusing the volume id that ties it to the dead host
-		// TODO: Link to recovery instructions to manually create a new volume, empty or from snapshot, an only then recreate the machine.
-		return nil, fmt.Errorf(
-			"machine '%s' requires manual intervention, it can't be automatically replaced because its volume '%s' is on an unreachable host",
-			mID,
-			oMounts[0].Volume,
-		)
+		volumeID := oMounts[0].Volume
+		terminal.Debugf("Volume-pinned replacement blocked: host_status=%q config_present=%t same_volume=true\n", origMachineRaw.HostStatus, origMachineRaw.Config != nil)
+		err := fmt.Errorf("can't replace machine %s: volume %s is pinned to its host (host status %q)", mID, volumeID, origMachineRaw.HostStatus)
+		advice := fmt.Sprintf("Check `fly machine status %s -a %s` and retry the deploy when the host status is ok.\n", mID, md.app.Name)
+		if origMachineRaw.HostStatus == fly.HostStatusUnreachable {
+			advice += "If you can't wait for the host to recover, use a snapshot or an existing fork only if it contains the data you need.\n"
+		} else {
+			advice = "Fly couldn't determine whether the host is reachable. This may be temporary.\n" + advice
+		}
+		advice += fmt.Sprintf("Run `fly volumes snapshots list %s -a %s --json` and check `created_at` for snapshots with status `created`.\n"+
+			"Restoring a snapshot excludes writes made after it was taken.\n"+
+			"If you need newer data or have no usable copy, keep the original Machine and volume and contact Fly Support before replacing either.\n"+
+			"An empty volume contains none of the original data.\n"+
+			"Volume recovery: https://docs.fly.io/apps/trouble-host-unavailable#apps-with-one-machine-and-an-attached-volume", volumeID, md.app.Name)
+
+		return nil, flyerr.WithSuggestion(err, advice)
 	}
 
 	// If this is a standby machine that now has a service, then clear
@@ -252,24 +237,20 @@ func (md *machineDeployment) launchInputForUpdate(origMachineRaw *fly.Machine) (
 	}, nil
 }
 
-// hasContainerFiles returns true if any container has file configurations
-// that might need refreshing from local sources
-func hasContainerFiles(mConfig *fly.MachineConfig) bool {
-	for _, container := range mConfig.Containers {
-		if len(container.Files) > 0 {
-			return true
-		}
-	}
-
-	return false
-}
-
 func (md *machineDeployment) setMachineReleaseData(mConfig *fly.MachineConfig) {
+	previous := mConfig.Metadata[fly.MachineConfigMetadataKeyFlyReleaseId]
 	mConfig.Metadata = lo.Assign(mConfig.Metadata, map[string]string{
 		fly.MachineConfigMetadataKeyFlyReleaseId:      md.releaseId,
 		fly.MachineConfigMetadataKeyFlyReleaseVersion: strconv.Itoa(md.releaseVersion),
 		fly.MachineConfigMetadataKeyFlyctlVersion:     buildinfo.Version().String(),
 	})
+
+	// A rolling update or restart copies the previous Machine config.
+	// Only a new green launch should carry a launch ID for this release.
+	if len(mConfig.Containers) > 0 && previous != md.releaseId {
+		delete(mConfig.Metadata, flyctlBGLaunchIDMetadataKey)
+		delete(mConfig.Metadata, composeReplacementReleaseKey)
+	}
 
 	// These defaults should come from appConfig.ToMachineConfig() and set on launch;
 	// leave them here for the moment becase very old machines may not have them

@@ -64,6 +64,41 @@ func TestCreateWithResourcesOnSprites1Fails(t *testing.T) {
 	assert.NotContains(t, flyerr.GetErrorSuggestion(err), "--yes", "destroy still asks")
 }
 
+// An organization without Sprite secrets has the API ignore them, so the
+// create succeeds without them. The reply's secret_env_names says so.
+func TestCreateWithSecretsTheAPIIgnoredFails(t *testing.T) {
+	api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+		writeJSONResponse(w, map[string]any{"name": "dev", "backend": "sprites_2", "secret_env_names": []string{}})
+	})
+
+	e := newEnv(t, newCreate(), "dev", "--secret", "TOKEN=abc", "--secret", "OTHER=def")
+	err := runCreate(e.ctx, testSession(api))
+	require.EqualError(t, err, "created sprite dev, but the Sprites API did not set its secrets OTHER, TOKEN")
+	assert.Contains(t, flyerr.GetErrorSuggestion(err), "'fly sprites destroy dev --org acme'")
+	assert.Equal(t, []string{"POST /v1/sprites"}, api.requests)
+}
+
+func TestCreateWithSecretsTheAPISet(t *testing.T) {
+	for _, reply := range []map[string]any{
+		{"name": "dev", "backend": "sprites_2", "secret_env_names": []string{"OTHER", "TOKEN"}},
+		// A reply without the field can't say, so it is taken at its word.
+		{"name": "dev"},
+	} {
+		api := newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost {
+				w.WriteHeader(http.StatusCreated)
+			}
+
+			writeJSONResponse(w, reply)
+		})
+
+		e := newEnv(t, newCreate(), "dev", "--skip-console", "--secret", "TOKEN=abc", "--secret", "OTHER=def")
+		require.NoError(t, runCreate(e.ctx, testSession(api)), reply)
+		assert.Contains(t, e.out.String(), "Created sprite dev")
+	}
+}
+
 func TestResourceFlagValidation(t *testing.T) {
 	for _, tc := range []struct {
 		args []string
@@ -142,7 +177,29 @@ func TestConfigUpdateResourcesThenSettingsFailing(t *testing.T) {
 
 	e := newEnv(t, newConfigUpdate(), "dev", "--label", "env:prod", "--max-cpus", "2")
 	require.EqualError(t, runConfigUpdate(e.ctx, testSession(api)),
-		"updated sprite dev's resources or access policy, but failed to update its other settings: labels are restricted")
+		"updated sprite dev's resources, but failed to update its labels: labels are restricted")
+}
+
+// The API can't take URL settings in the same request as the access policy,
+// so a refusal of the second names what was and wasn't changed.
+func TestConfigUpdateAccessThenURLSettingsFailing(t *testing.T) {
+	var puts atomic.Int32
+
+	api := newFakeAPI(t, withBackend("sprites_2", func(w http.ResponseWriter, r *http.Request) {
+		if puts.Add(1) == 2 {
+			w.WriteHeader(http.StatusBadRequest)
+			writeJSONResponse(w, map[string]any{"error": "invalid url_settings"})
+
+			return
+		}
+
+		ndjsonReply(w, `{"type":"sprite","name":"dev"}`)
+	}))
+
+	e := newEnv(t, newConfigUpdate(), "dev", "--required-label", "team:web", "--max-cpus", "2",
+		"--url-auth", "public", "--label", "env:prod", "--clear-labels")
+	require.EqualError(t, runConfigUpdate(e.ctx, testSession(api)),
+		"updated sprite dev's resources and access settings, but failed to update its labels and URL settings: invalid url_settings")
 }
 
 func TestConfigUpdateResourcesJSON(t *testing.T) {

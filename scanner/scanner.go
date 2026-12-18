@@ -112,6 +112,7 @@ type Volume = appconfig.Mount
 type ScannerConfig struct {
 	Mode         string
 	ExistingPort int
+	HasStatics   bool
 	Colorize     *iostreams.ColorScheme
 }
 
@@ -147,6 +148,8 @@ func Scan(sourceDir string, config *ScannerConfig) (*SourceInfo, error) {
 		configureStatic,
 		configureDotnet,
 		configureRust,
+		// last, so that it only takes what nothing above recognises
+		configureSvelteKitStarter,
 	}
 
 	for _, scanner := range scanners {

@@ -367,13 +367,12 @@ func runMachineCreate(ctx context.Context) error {
 	return runMachineRun(context.WithValue(ctx, createCommandCtxKey, true))
 }
 
-func runMachineRun(ctx context.Context) error {
+func runMachineRun(ctx context.Context) (err error) {
 	var (
 		appName  = appconfig.NameFromContext(ctx)
 		client   = flyutil.ClientFromContext(ctx)
 		io       = iostreams.FromContext(ctx)
 		colorize = io.ColorScheme()
-		err      error
 		app      *flaps.App
 		isCreate = false
 		interact = false
@@ -400,6 +399,11 @@ func runMachineRun(ctx context.Context) error {
 		}
 
 	case interact && appName == "":
+		// Generated shell app names contain the organization ID.
+		defer func() {
+			err = flapsutil.WithAuthorizationHint(ctx, err, "Using an interactive shell app.",
+				"Check that the token allows this operation on the shell app.")
+		}()
 		app, err = getOrCreateEphemeralShellApp(ctx)
 		if err != nil {
 			return err
@@ -435,6 +439,10 @@ func runMachineRun(ctx context.Context) error {
 		}
 	}
 
+	if appName == "" && !interact {
+		// A prompted name isn't available during command preparation.
+		defer func() { err = flapsutil.WithAppAuthorizationHint(ctx, err, app.Name, "prompt") }()
+	}
 	network := flapsutil.NetworkName(app)
 
 	machineConf := &fly.MachineConfig{
@@ -451,7 +459,7 @@ func runMachineRun(ctx context.Context) error {
 
 	input := fly.LaunchMachineInput{
 		Name:              flag.GetString(ctx, "name"),
-		Region:            flag.GetString(ctx, "region"),
+		Region:            flag.GetRegion(ctx),
 		MinSecretsVersion: minvers,
 	}
 
@@ -633,11 +641,14 @@ func getOrCreateEphemeralShellApp(ctx context.Context) (*flaps.App, error) {
 			Name: shellAppName,
 		})
 		if err != nil {
-			return nil, fmt.Errorf("create interactive shell app: %w", err)
+			return nil, flapsutil.WithAuthorizationHint(ctx, fmt.Errorf("create interactive shell app: %w", err),
+				fmt.Sprintf("Creating an interactive shell app in organization %q.", org.Slug),
+				"An app-scoped token cannot create another app.")
 		}
 
 		if err := flapsClient.WaitForApp(ctx, createdApp.Name); err != nil {
-			return nil, err
+			return nil, flapsutil.WithAuthorizationHint(ctx, err, "Created the interactive shell app, but couldn't read its status.",
+				"Check that the token allows reading the shell app.")
 		}
 		appc = createdApp
 	}
@@ -662,28 +673,31 @@ func createApp(ctx context.Context, message, name string) (*flaps.App, error) {
 		return nil, err
 	}
 
+	source := appconfig.NameSourceFromContext(ctx)
 	if name == "" {
+		source = "prompt"
 		name, err = selectAppName(ctx)
 		if err != nil {
 			return nil, err
 		}
 	}
 
-	flapsClient := flapsutil.ClientFromContext(ctx)
-	app, err := flapsClient.CreateApp(ctx, flaps.CreateAppRequest{
+	app, err := flapsutil.CreateApp(ctx, flaps.CreateAppRequest{
 		Name: name,
 		Org:  org.Slug,
-	})
+	}, source)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := flapsClient.WaitForApp(ctx, app.Name); err != nil {
+	if err := flapsutil.WaitForApp(ctx, app.Name); err != nil {
 		return nil, err
 	}
 
 	// The handle from creation lacks the organization and network.
-	return flapsClient.GetApp(ctx, app.Name)
+	fullApp, err := flapsutil.ClientFromContext(ctx).GetApp(ctx, app.Name)
+
+	return fullApp, flapsutil.WithAppAuthorizationHint(ctx, err, app.Name, source)
 }
 
 func parseKVFlag(ctx context.Context, flagName string, initialMap map[string]string) (parsed map[string]string, err error) {
@@ -718,45 +732,45 @@ type determineMachineConfigInput struct {
 	interact           bool
 }
 
+// applyMachineConfig merges --machine-config and returns the container that
+// will receive the resolved image, if this is a multi-container Machine.
+func applyMachineConfig(ctx context.Context, machineConf *fly.MachineConfig, machineFiles []*fly.File, hasImage bool) (*fly.ContainerConfig, error) {
+	containerName := flag.GetString(ctx, "container")
+	if mc := flag.GetString(ctx, "machine-config"); mc != "" {
+		overrides := config.MachineOverrides{Files: machineFiles, Container: containerName, HasImage: hasImage}
+		if err := config.ParseConfigWithOverrides(machineConf, mc, overrides); err != nil {
+			return nil, err
+		}
+	}
+
+	if len(machineConf.Containers) == 0 {
+		return nil, nil
+	}
+	index := config.ImageContainerIndex(containerName, len(machineConf.Containers), func(i int) string {
+		return machineConf.Containers[i].Name
+	})
+	if index < 0 {
+		return nil, fmt.Errorf("container %q not found", containerName)
+	}
+
+	return machineConf.Containers[index], nil
+}
+
 func determineMachineConfig(
 	ctx context.Context,
 	input *determineMachineConfigInput,
 ) (*fly.MachineConfig, error) {
 	machineConf := mach.CloneConfig(&input.initialMachineConf)
 
-	if mc := flag.GetString(ctx, "machine-config"); mc != "" {
-		if err := config.ParseConfig(machineConf, mc); err != nil {
-			return nil, err
-		}
+	machineFiles, err := command.FilesFromCommand(ctx)
+	if err != nil {
+		return machineConf, tracing.MachineFailureSite(ctx, "machine.files", err)
+	}
+	container, err := applyMachineConfig(ctx, machineConf, machineFiles, input.imageOrPath != "")
+	if err != nil {
+		return nil, tracing.MachineFailureSite(ctx, "machine.container", err)
 	}
 
-	// identify the container to use
-	// if no container is specified, look for "app" or the first container
-	var container *fly.ContainerConfig
-	if len(machineConf.Containers) > 0 {
-		match := flag.GetString(ctx, "container")
-		if match == "" {
-			match = "app"
-		}
-
-		for _, c := range machineConf.Containers {
-			if c.Name == match {
-				container = c
-
-				break
-			}
-		}
-
-		if container == nil {
-			if flag.GetString(ctx, "container") != "" {
-				return nil, fmt.Errorf("container %q not found", flag.GetString(ctx, "container"))
-			} else {
-				container = machineConf.Containers[0]
-			}
-		}
-	}
-
-	var err error
 	machineConf.Guest, err = flag.GetMachineGuest(ctx, machineConf.Guest)
 	if err != nil {
 		return nil, tracing.WithWorkflowErrorCode(err, tracing.WorkflowErrorMachineConfigurationInvalid)
@@ -810,12 +824,12 @@ func determineMachineConfig(
 	}
 
 	if err := applyCacheDiskFlags(ctx, machineConf); err != nil {
-		return machineConf, err
+		return machineConf, tracing.MachineFailureSite(ctx, "machine.cache_disk", err)
 	}
 
 	parsedEnv, err := parseKVFlag(ctx, "env", machineConf.Env)
 	if err != nil {
-		return machineConf, err
+		return machineConf, tracing.MachineFailureSite(ctx, "machine.environment", err)
 	}
 
 	if machineConf.Env == nil {
@@ -864,7 +878,7 @@ func determineMachineConfig(
 	// Metadata
 	parsedMetadata, err := parseKVFlag(ctx, "metadata", machineConf.Metadata)
 	if err != nil {
-		return machineConf, err
+		return machineConf, tracing.MachineFailureSite(ctx, "machine.metadata", err)
 	}
 
 	if machineConf.Metadata == nil {
@@ -875,7 +889,7 @@ func determineMachineConfig(
 
 	services, err := command.DetermineServices(ctx, machineConf.Services)
 	if err != nil {
-		return machineConf, err
+		return machineConf, tracing.MachineFailureSite(ctx, "machine.services", err)
 	}
 	machineConf.Services = services
 
@@ -928,13 +942,13 @@ func determineMachineConfig(
 
 	machineConf.Mounts, err = command.DetermineMounts(ctx, input.appName, machineConf.Mounts, input.region)
 	if err != nil {
-		return machineConf, err
+		return machineConf, tracing.MachineFailureSite(ctx, "machine.mounts", err)
 	}
 
 	if input.imageOrPath != "" {
 		img, err := command.DetermineImage(ctx, input.appName, input.imageOrPath)
 		if err != nil {
-			return machineConf, err
+			return machineConf, tracing.MachineFailureSite(ctx, "machine.image", err)
 		}
 
 		if container != nil {
@@ -967,7 +981,7 @@ func determineMachineConfig(
 			} else {
 				var value fly.MachineAutostop
 				if err := value.UnmarshalText([]byte(asString)); err != nil {
-					return nil, err
+					return nil, tracing.MachineFailureSite(ctx, "machine.autostop", err)
 				}
 				s.Autostop = new(value)
 			}
@@ -980,11 +994,7 @@ func determineMachineConfig(
 
 	applyStandbyForFlag(ctx, machineConf)
 
-	machineFiles, err := command.FilesFromCommand(ctx)
-	if err != nil {
-		return machineConf, err
-	}
-	fly.MergeFiles(machineConf, machineFiles)
+	machineConf.Files = mach.ApplyFileOverrides(machineConf.Files, machineFiles)
 
 	return machineConf, nil
 }

@@ -14,8 +14,10 @@ import (
 	"github.com/superfly/flyctl/internal/appsecrets"
 	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyerr"
 	mach "github.com/superfly/flyctl/internal/machine"
+	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/tracing"
 )
 
@@ -33,7 +35,10 @@ would change, it exits with an error. ` + "`--yes`" + ` applies the update witho
 diff, the prompt or that check, and is required without a terminal. After
 the update, fly waits for the machine to settle and, if it started, for its
 health checks to pass (skip this with ` + "`--skip-health-checks`" + `).
-` + "`--skip-start`" + ` applies the update without starting the machine.`
+` + "`--skip-start`" + ` applies the update without starting the machine.
+
+To read, set or remove metadata keys without a full update, use
+` + "`fly machine metadata`" + `.`
 
 		usage = "update [machine_id]"
 	)
@@ -90,6 +95,25 @@ health checks to pass (skip this with ` + "`--skip-health-checks`" + `).
 	_ = cmd.Flags().MarkDeprecated("detach", "it is ignored by fly machine update; use --skip-health-checks to skip waiting for health checks")
 
 	return cmd
+}
+
+type updateStatusDenied struct {
+	appName   string
+	machineID string
+	submitted *mach.SubmittedUpdateError
+}
+
+func (e updateStatusDenied) Error() string {
+	if e.submitted.VersionConfirmed {
+		return fmt.Sprintf("Machine %s was updated to version %s, but access to its health checks was denied.", e.machineID, e.submitted.Version)
+	}
+	return fmt.Sprintf("Machine %s update was submitted, but fly couldn't confirm version %s because access was denied.", e.machineID, e.submitted.Version)
+}
+
+func (e updateStatusDenied) Unwrap() error { return e.submitted }
+
+func (e updateStatusDenied) Description() string {
+	return fmt.Sprintf("Check your credentials, then run 'fly machine status %s --app %s --json'.", e.machineID, e.appName)
 }
 
 func runUpdate(ctx context.Context) (err error) {
@@ -157,7 +181,16 @@ func runUpdate(ctx context.Context) (err error) {
 	// Prompt user to confirm changes
 	if !autoConfirm {
 		confirmed, err := tracing.WorkflowStepWithCode(ctx, "confirm_update", tracing.WorkflowErrorPrompt, func(ctx context.Context) (bool, error) {
-			return mach.ConfirmConfigChanges(ctx, machine, *machineConf, "")
+			confirmed, err := mach.ConfirmConfigChanges(ctx, machine, *machineConf, "")
+			var noChanges *mach.ErrNoConfigChangesFound
+			switch {
+			case errors.As(err, &noChanges):
+				return confirmed, tracing.MachineFailureSite(ctx, "machine.no_changes", err)
+			case prompt.IsNonInteractive(err):
+				return confirmed, tracing.MachineFailureSite(ctx, "machine.non_interactive", err)
+			default:
+				return confirmed, tracing.MachineFailureSite(ctx, "machine.confirm", err)
+			}
 		})
 		if err != nil {
 			return err
@@ -184,7 +217,11 @@ func runUpdate(ctx context.Context) (err error) {
 		Timeout:           flag.GetInt(ctx, "wait-timeout"),
 		MinSecretsVersion: minvers,
 	}
-	if err := mach.Update(ctx, appName, machine, input); err != nil {
+	if err := mach.UpdateSingle(ctx, appName, machine, input); err != nil {
+		var submitted *mach.SubmittedUpdateError
+		if errors.As(err, &submitted) && flapsutil.IsAuthorizationError(err) {
+			return updateStatusDenied{appName: appName, machineID: machine.ID, submitted: submitted}
+		}
 		var timeoutErr mach.WaitTimeoutErr
 		if errors.As(err, &timeoutErr) {
 			return flyerr.GenericErr{

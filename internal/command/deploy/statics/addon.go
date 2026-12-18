@@ -34,6 +34,7 @@ func FindBucket(ctx context.Context, app *flaps.App, org *uiex.Organization) (*g
 	// Using string comparison here because we might want to use BigInt app IDs in the future.
 	internalAppIdStr := strconv.FormatUint(uint64(app.InternalNumericID), 10)
 
+	var found *gql.StaticsAddOn
 	for _, extension := range response.Organization.AddOns.Nodes {
 		meta, ok := extension.Metadata.(map[string]any)
 		if !ok {
@@ -44,11 +45,35 @@ func FindBucket(ctx context.Context, app *flaps.App, org *uiex.Organization) (*g
 			continue
 		}
 		if appID == internalAppIdStr {
-			return &extension, nil
+			if found != nil {
+				return nil, fmt.Errorf("multiple statics buckets found for %s", app.Name)
+			}
+			found = &extension
 		}
 	}
 
-	return nil, nil
+	return found, nil
+}
+
+func bucketMetadata(bucket *gql.StaticsAddOn) (string, string, error) {
+	meta, _ := bucket.Metadata.(map[string]any)
+	name, _ := meta[staticsMetaBucketName].(string)
+	auth, _ := meta[staticsMetaTokenizedAuth].(string)
+	if name == "" || auth == "" || bucket.Name == "" {
+		return "", "", fmt.Errorf("incomplete statics bucket metadata")
+	}
+
+	options, _ := bucket.Options.(map[string]any)
+	if options["public"] != true && options["public"] != "true" {
+		return "", "", fmt.Errorf("cannot confirm statics bucket %s is public", name)
+	}
+	if shadow := options["shadow_bucket"]; shadow != nil {
+		if config, ok := shadow.(map[string]any); !ok || len(config) > 0 {
+			return "", "", fmt.Errorf("cannot use shadow bucket for statics in %s", name)
+		}
+	}
+
+	return name, auth, nil
 }
 
 func (deployer *DeployerState) ensureBucketCreated(ctx context.Context) (tokenizedAuth string, retErr error) {
@@ -60,10 +85,9 @@ func (deployer *DeployerState) ensureBucketCreated(ctx context.Context) (tokeniz
 		return "", err
 	}
 	if bucket != nil {
-		meta := bucket.Metadata.(map[string]any)
-		deployer.bucket = meta[staticsMetaBucketName].(string)
+		deployer.bucket, tokenizedAuth, err = bucketMetadata(bucket)
 
-		return meta[staticsMetaTokenizedAuth].(string), nil
+		return tokenizedAuth, err
 	}
 
 	// Using string comparison here because we might want to use BigInt app IDs in the future.
@@ -112,17 +136,17 @@ func (deployer *DeployerState) ensureBucketCreated(ctx context.Context) (tokeniz
 
 	defer func() {
 		if retErr != nil {
-			client := flyutil.ClientFromContext(ctx).GenqClient()
-			// Using context.Background() here in case the error is that the context is canceled.
-			_, err := gql.DeleteAddOn(context.Background(), client, extName, string(gql.AddOnTypeTigris))
-			if err != nil {
-				fmt.Fprintf(iostreams.FromContext(ctx).ErrOut, "Failed to delete extension: %v\n", err)
-			}
+			// Registration can succeed even when the response is lost.
+			retErr = fmt.Errorf("left new Tigris add-on %s in place after setup failed: %w", extName, retErr)
 		}
 	}()
 
-	secrets := ext.Data.Environment.(map[string]any)
-
+	secrets, _ := ext.Data.Environment.(map[string]any)
+	for _, key := range []string{"BUCKET_NAME", "AWS_ACCESS_KEY_ID", "AWS_SECRET_ACCESS_KEY"} {
+		if value, _ := secrets[key].(string); value == "" {
+			return "", fmt.Errorf("missing %s in statics bucket setup", key)
+		}
+	}
 	deployer.bucket = secrets["BUCKET_NAME"].(string)
 
 	tokenizedKey, err := deployer.tokenizeTigrisSecrets(secrets)

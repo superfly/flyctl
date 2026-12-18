@@ -233,3 +233,32 @@ func TestRunBackupCreateRejectsOtherTypes(t *testing.T) {
 	ctx = mpgv2.NewContextWithClient(ctx, &mock.MpgV2Client{})
 	require.EqualError(t, RunBackupCreate(ctx, "mpg-123"), "--type must be 'full', 'incr', or 'diff'")
 }
+
+func TestRunBackupListJSONPrintsEmptyArrayWhenThereAreNoBackups(t *testing.T) {
+	ctx, stdout := backupTestContext(t, true, true)
+	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+		ListManagedPostgresBackupsFunc: func(context.Context, string) ([]flaps.ManagedPostgresBackup, error) {
+			return []flaps.ManagedPostgresBackup{}, nil
+		},
+	})
+	ctx = mpgv2.NewContextWithClient(ctx, &mock.MpgV2Client{})
+
+	require.NoError(t, RunBackupList(ctx, "mpg-123"))
+	require.JSONEq(t, `[]`, stdout.String())
+}
+
+func TestRunBackupListJSONPrintsEmptyArrayWhenNoBackupIsRecent(t *testing.T) {
+	ctx, stdout := backupTestContext(t, true, false)
+	public := []flaps.ManagedPostgresBackup{
+		{ID: "old", StartedAt: time.Now().Add(-25 * time.Hour).UTC().Format(time.RFC3339), Type: "full"},
+	}
+	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+		ListManagedPostgresBackupsFunc: func(context.Context, string) ([]flaps.ManagedPostgresBackup, error) {
+			return public, nil
+		},
+	})
+	ctx = mpgv2.NewContextWithClient(ctx, &mock.MpgV2Client{})
+
+	require.NoError(t, RunBackupList(ctx, "mpg-123"))
+	require.JSONEq(t, `[]`, stdout.String())
+}

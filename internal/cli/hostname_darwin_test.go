@@ -3,6 +3,7 @@ package cli
 import (
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 
 	"github.com/superfly/flyctl/iostreams"
@@ -29,6 +30,11 @@ func TestVersionWithoutHostname(t *testing.T) {
 	cmd.Env = []string{child + "=1", "HOME=" + dir, "FLY_CONFIG_DIR=" + dir,
 		"FLY_NO_UPDATE_CHECK=1", "FLY_NO_INCIDENTS_CHECK=1", "FLY_SEND_METRICS=false"}
 	if output, err := cmd.CombinedOutput(); err != nil {
+		// macOS can refuse to apply a second sandbox inside a build sandbox.
+		if exit, ok := err.(*exec.ExitError); ok && exit.ExitCode() == 71 &&
+			strings.TrimSpace(string(output)) == "sandbox-exec: sandbox_apply: Operation not permitted" {
+			t.Skip("sandbox-exec cannot apply the hostname restriction")
+		}
 		t.Fatalf("version without hostname: %v\n%s", err, output)
 	}
 }

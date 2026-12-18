@@ -1,6 +1,7 @@
 package imgsrc
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -10,6 +11,7 @@ import (
 	dockerclient "github.com/docker/docker/client"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
+	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/types"
 	"github.com/oklog/ulid/v2"
@@ -38,10 +40,14 @@ func pushBuiltManifest(ctx context.Context, docker *dockerclient.Client, streams
 	if err != nil {
 		return "", err
 	}
-	if inspect.Descriptor == nil || inspect.Descriptor.Digest.Algorithm() != digest.SHA256 || !types.MediaType(inspect.Descriptor.MediaType).IsImage() {
+	if inspect.Descriptor == nil || !types.MediaType(inspect.Descriptor.MediaType).IsImage() ||
+		inspect.Descriptor.Digest.Validate() != nil || inspect.Descriptor.Digest.Algorithm() != digest.SHA256 {
 		return "", errors.New("daemon did not confirm a single-image manifest for the built image")
 	}
 	expected := inspect.Descriptor.Digest
+	if inspect.ID != imageID && expected != localID {
+		return "", errors.New("daemon returned a different image for the build digest")
+	}
 	staging := ref.Context().Tag("deployment-" + ulid.Make().String())
 	if staging == ref {
 		return "", errors.New("recovery tag matches requested tag")
@@ -60,6 +66,13 @@ func pushBuiltManifest(ctx context.Context, docker *dockerclient.Client, streams
 	}
 	if digest.FromBytes(manifest.Manifest) != expected {
 		return "", errors.New("registry manifest differs from build digest")
+	}
+	// Docker can return the config digest instead of the manifest digest.
+	if localID != expected {
+		image, err := v1.ParseManifest(bytes.NewReader(manifest.Manifest))
+		if err != nil || image.Config.Digest.String() != imageID {
+			return "", errors.New("registry manifest does not reference the built image config")
+		}
 	}
 	if err := promoteManifest(ctx, streams.ErrOut, ref, staging, manifest, opts...); err != nil {
 		return "", err

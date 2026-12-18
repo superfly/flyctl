@@ -151,7 +151,7 @@ func printOverview(w io.Writer, org *organization, summary *uiex.BillingSummary)
 			if credit.ExpiresAt != nil {
 				value += ", expires " + date(*credit.ExpiresAt)
 			}
-			line("Starter Credit", value)
+			line("Welcome Credit", value)
 		}
 		if strings.Contains(unavailable, "credits") {
 			line("Credits", "Not available right now")
@@ -178,12 +178,15 @@ func printOverview(w io.Writer, org *organization, summary *uiex.BillingSummary)
 
 	switch {
 	case outOfPrepaidCredit(org.BillingStatus):
-		next := "fly billing credits buy 25 -o " + org.RawSlug
-		if summary == nil || !summary.Purchase.Checkout || org.ViewerRole != "admin" {
-			next = "fly billing credits buy 10 -o " + org.RawSlug + " --pay-with link"
+		switch {
+		case summary != nil && summary.Purchase.Checkout && org.ViewerRole == "admin":
+			fmt.Fprintf(w, "Buy credit to start again: fly billing credits buy 25 -o %s --pay-with checkout\n", org.RawSlug)
+		case summary != nil && linkAvailable(summary.Purchase.Link):
+			fmt.Fprintf(w, "Buy credit to start again: fly billing credits buy 10 -o %s --pay-with link\n", org.RawSlug)
+		default:
+			fmt.Fprintf(w, "Check billing at https://fly.io/dashboard/%s/billing\n", org.RawSlug)
 		}
-		fmt.Fprintln(w, "Buy credit to start again: "+next)
 	case org.BillingStatus == gql.BillingStatusCreditsExhausted:
-		fmt.Fprintf(w, "Upgrade to Pay As You Go at https://fly.io/dashboard/%s/billing, or wait until the 1st.\n", org.RawSlug)
+		fmt.Fprintf(w, "Upgrade your organization's plan at https://fly.io/dashboard/%s/billing, or wait until the 1st.\n", org.RawSlug)
 	}
 }

@@ -233,6 +233,35 @@ func TestLaunchFlagsReachFlyToml(t *testing.T) {
 	assert.Equal(t, dockerfileApp["Dockerfile"], string(dockerfile))
 }
 
+func TestLaunchAutoStop(t *testing.T) {
+	for _, tc := range []struct {
+		name, mode string
+		args       []string
+		memoryMB   int
+		want       fly.MachineAutostop
+	}{
+		{"large preset", "suspend", []string{"--vm-size", "performance-2x"}, 4096, fly.MachineAutostopStop},
+		{"memory override", "suspend", []string{"--vm-size", "shared-cpu-2x", "--vm-memory", "4096"}, 4096, fly.MachineAutostopStop},
+		{"2GB preset", "suspend", []string{"--vm-size", "performance-1x"}, 2048, fly.MachineAutostopSuspend},
+		{"2GB explicit", "suspend", []string{"--vm-memory", "2048"}, 2048, fly.MachineAutostopSuspend},
+		{"off", "off", []string{"--vm-size", "performance-2x"}, 4096, fly.MachineAutostopOff},
+		{"stop", "stop", []string{"--vm-size", "shared-cpu-1x"}, 256, fly.MachineAutostopStop},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			args := append([]string{"--auto-stop", tc.mode}, tc.args...)
+			res, _, err := newManifestEnv().launchFrom(t, goApp, args...)
+			require.NoError(t, err)
+
+			cfg := loadFlyToml(t, res.dir)
+			machine, err := cfg.ToMachineConfig("app", nil)
+			require.NoError(t, err)
+			require.Equal(t, tc.memoryMB, machine.Guest.MemoryMB)
+			require.NotNil(t, cfg.HTTPService)
+			assert.Equal(t, new(tc.want), cfg.HTTPService.AutoStopMachines)
+		})
+	}
+}
+
 func TestLaunchRetiredRegionReplacements(t *testing.T) {
 	for _, tc := range []struct {
 		requested string
@@ -431,6 +460,110 @@ func TestLaunchDockerignoreForGeneratedDockerfile(t *testing.T) {
 	})
 }
 
+func TestDjangoDockerignore(t *testing.T) {
+	const custom = "private/\n"
+	// Launch with --path from a different directory.
+	t.Chdir(t.TempDir())
+	project := func(t *testing.T) string {
+		dir := filepath.Join(t.TempDir(), "my-app")
+		writeFiles(t, dir, map[string]string{"requirements.txt": "Django\n"})
+		return filepath.Join(dir, ".dockerignore")
+	}
+	launch := func(t *testing.T, ignore string, args ...string) error {
+		t.Helper()
+		res, err := newManifestEnv().buildManifestIn(t, filepath.Dir(ignore), append([]string{"--no-create-app", "--no-deploy"}, args...)...)
+		require.NoError(t, err)
+		require.Equal(t, "Django", res.cache.sourceInfo.Family)
+		_, err = launchPlan(t, res)
+		assert.NoFileExists(t, ".dockerignore")
+
+		return err
+	}
+
+	t.Run("missing", func(t *testing.T) {
+		ignore := project(t)
+		require.NoError(t, launch(t, ignore))
+		got, err := os.ReadFile(ignore)
+		require.NoError(t, err)
+		assert.Contains(t, string(got), "*.sqlite3")
+	})
+	t.Run("existing", func(t *testing.T) {
+		ignore := project(t)
+		require.NoError(t, os.WriteFile(ignore, []byte(custom), 0o600))
+		require.NoError(t, launch(t, ignore))
+		got, err := os.ReadFile(ignore)
+		require.NoError(t, err)
+		assert.Equal(t, custom, string(got))
+	})
+	t.Run("approved replacement", func(t *testing.T) {
+		ignore := project(t)
+		require.NoError(t, os.WriteFile(ignore, []byte(custom), 0o640))
+		other := filepath.Join(t.TempDir(), "other")
+		require.NoError(t, os.Link(ignore, other))
+		require.NoError(t, launch(t, ignore, "--yes"))
+		got, err := os.ReadFile(ignore)
+		require.NoError(t, err)
+		assert.Contains(t, string(got), "*.sqlite3")
+		got, err = os.ReadFile(other)
+		require.NoError(t, err)
+		assert.Equal(t, custom, string(got))
+		before, err := os.Stat(other)
+		require.NoError(t, err)
+		after, err := os.Stat(ignore)
+		require.NoError(t, err)
+		assert.Equal(t, before.Mode().Perm(), after.Mode().Perm())
+	})
+	t.Run("directory", func(t *testing.T) {
+		ignore := project(t)
+		require.NoError(t, os.Mkdir(ignore, 0o700))
+		require.ErrorContains(t, launch(t, ignore), ".dockerignore")
+		require.ErrorContains(t, launch(t, ignore, "--yes"), ".dockerignore")
+		assert.DirExists(t, ignore)
+	})
+	for _, tc := range []struct {
+		name     string
+		existing bool
+		args     []string
+		wantErr  bool
+	}{
+		{"dangling symlink", false, nil, true},
+		{"dangling symlink with --yes", false, []string{"--yes"}, true},
+		{"keep symlink to existing file", true, nil, false},
+		{"symlink to existing file with --yes", true, []string{"--yes"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ignore := project(t)
+			target := filepath.Join(t.TempDir(), "target")
+			if tc.existing {
+				require.NoError(t, os.WriteFile(target, []byte(custom), 0o600))
+			}
+			if err := os.Symlink(target, ignore); err != nil {
+				if runtime.GOOS == "windows" {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+				t.Fatal(err)
+			}
+			err := launch(t, ignore, tc.args...)
+			if tc.wantErr {
+				assert.ErrorContains(t, err, ".dockerignore")
+			} else {
+				require.NoError(t, err)
+			}
+			link, err := os.Readlink(ignore)
+			require.NoError(t, err)
+			assert.Equal(t, target, link)
+			if !tc.existing {
+				_, err := os.Lstat(target)
+				assert.ErrorIs(t, err, os.ErrNotExist)
+				return
+			}
+			got, err := os.ReadFile(target)
+			require.NoError(t, err)
+			assert.Equal(t, custom, string(got))
+		})
+	}
+}
+
 func TestDjangoLaunchArtifacts(t *testing.T) {
 	for _, tc := range []struct {
 		name               string
@@ -494,6 +627,104 @@ func TestDjangoLaunchArtifacts(t *testing.T) {
 			assert.Equal(t, tc.port, cfg.Env["PORT"])
 			assert.Contains(t, string(dockerfile), "EXPOSE "+tc.port)
 			assert.Contains(t, string(dockerfile), "0.0.0.0:"+tc.port)
+		})
+	}
+}
+
+func TestDjangoStaticRoot(t *testing.T) {
+	const base = "from pathlib import Path\nBASE_DIR = Path(__file__).resolve().parent.parent\nSTATIC_URL = 'static/'\n"
+	const legacy = "import os\nBASE_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))\n"
+	const root = "STATIC_ROOT = BASE_DIR / \"staticfiles\"\n"
+	for _, tc := range []struct {
+		name, settings, guestPath string
+		collect                   bool
+	}{
+		{"staticfiles", base + root, "/code/staticfiles", true},
+		{"static", base + "STATIC_ROOT = BASE_DIR / 'static' # assets", "/code/static", true},
+		{"joined", base + "STATIC_ROOT = os.path.join(BASE_DIR, 'static')", "/code/static", true},
+		{"legacy", legacy + "STATIC_ROOT = os.path.join(BASE_DIR, 'static')", "/code/static", true},
+		{"string", base + "STATIC_ROOT = str(BASE_DIR / 'staticfiles')", "/code/staticfiles", true},
+		{"nested", base + "STATIC_ROOT = BASE_DIR / 'public/assets/'", "/code/public/assets", true},
+		{"missing", base, "", false},
+		{"commented out", base + "# " + root, "", false},
+		{"example", base + "'''\n" + root + "'''", "", false},
+		{"dynamic", base + "STATIC_ROOT = os.getenv('ROOT')", "", true},
+		{"unknown base", "BASE_DIR = get_base()\n" + root, "", true},
+		{"override", base + root + "if DEBUG:\n    STATIC_ROOT = other", "", true},
+		{"expression", base + "STATIC_ROOT = BASE_DIR / 'static' / tenant", "", true},
+		{"absolute", base + "STATIC_ROOT = BASE_DIR / '/etc'", "", true},
+		{"parent", base + "STATIC_ROOT = BASE_DIR / '../private'", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{"requirements.txt": "Django\n", "demo/settings.py": tc.settings}
+			res, out, err := newManifestEnv().launchFrom(t, files, "--no-create-app", "--no-db", "--yes")
+			require.NoError(t, err)
+			cfg := loadFlyToml(t, res.dir)
+			assert.Equal(t, tc.collect && tc.guestPath == "", strings.Contains(out, "skipped [[statics]]"))
+			if tc.guestPath == "" {
+				assert.Empty(t, cfg.Statics)
+			} else {
+				assert.Equal(t, []appconfig.Static{{GuestPath: tc.guestPath, UrlPrefix: "/static/"}}, cfg.Statics)
+			}
+			dockerfile, err := os.ReadFile(filepath.Join(res.dir, "Dockerfile"))
+			require.NoError(t, err)
+			assert.Equal(t, tc.collect, strings.Contains(string(dockerfile), "RUN python manage.py collectstatic --noinput"))
+		})
+	}
+
+	for name, settings := range map[string][]string{
+		"project root":      {"settings.py"},
+		"multiple settings": {"demo/settings.py", "other/settings.py"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			files := map[string]string{"requirements.txt": "Django\n"}
+			for _, file := range settings {
+				files[file] = base + root
+			}
+			res, _, err := newManifestEnv().launchFrom(t, files, "--no-create-app", "--yes")
+			require.NoError(t, err)
+			assert.Empty(t, loadFlyToml(t, res.dir).Statics)
+		})
+	}
+
+	t.Run("existing statics", func(t *testing.T) {
+		files := map[string]string{"requirements.txt": "Django\n", "demo/settings.py": base + root}
+		const config = copyConfigBase + "\n[[statics]]\nguest_path = '/custom/public'\nurl_prefix = '/assets/'\n"
+		res, err := newManifestEnv().buildManifestWithFlyToml(t, files, config, "--copy-config", "--no-create-app", "--no-deploy")
+		require.NoError(t, err)
+		original := loadFlyToml(t, res.dir)
+		out, err := launchPlan(t, res)
+		require.NoError(t, err)
+		assert.NotContains(t, out, "skipped [[statics]]")
+		assert.Equal(t, original.Statics, loadFlyToml(t, res.dir).Statics)
+	})
+}
+
+func TestDjangoStaticRootWithPath(t *testing.T) {
+	const settings = "from pathlib import Path\nBASE_DIR = Path(__file__).resolve().parent.parent\nSTATIC_ROOT = BASE_DIR / 'staticfiles'\n"
+	for _, tc := range []struct{ file, guestPath string }{
+		{"demo/settings.py", "/code/staticfiles"},
+		{"demo/settings/production.py", "/code/demo/staticfiles"},
+	} {
+		t.Run(tc.file, func(t *testing.T) {
+			caller := t.TempDir()
+			writeFiles(t, caller, map[string]string{"other/settings.py": "STATIC_ROOT = get_root()\n"})
+			t.Chdir(caller)
+			dir := filepath.Join(t.TempDir(), "my-app")
+			writeFiles(t, dir, map[string]string{
+				"requirements.txt":                          "Django\n",
+				".venv/lib/site-packages/other/settings.py": settings,
+				tc.file: settings,
+			})
+
+			res, err := newManifestEnv().buildManifestIn(t, dir, "--no-create-app", "--no-deploy", "--yes")
+			require.NoError(t, err)
+			_, err = launchPlan(t, res)
+			require.NoError(t, err)
+			assert.Equal(t, []appconfig.Static{{GuestPath: tc.guestPath, UrlPrefix: "/static/"}}, loadFlyToml(t, dir).Statics)
+			dockerfile, err := os.ReadFile(filepath.Join(dir, "Dockerfile"))
+			require.NoError(t, err)
+			assert.Contains(t, string(dockerfile), "RUN python manage.py collectstatic --noinput")
 		})
 	}
 }

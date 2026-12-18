@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -51,6 +52,8 @@ func TestDepotAcquisitionDiagnostics(t *testing.T) {
 		{"pending then RPC deadline", "rpc", "deadline_exceeded", 2, 1, 4000, 1000, 1000},
 		{"RPC error", "rpc", "error", 1, 0, 0, 0, 0},
 		{"server deadline", "rpc", "error", 1, 0, 0, 0, 0},
+		{"transport deadline before provisioning deadline", "rpc", "deadline_exceeded", 1, 0, 0, 0, 0},
+		{"dial deadline before provisioning deadline", "rpc", "deadline_exceeded", 1, 0, 0, 0, 0},
 		{"empty response", "response", "error", 1, 0, 0, 0, 0},
 		{"canceled pending", "pending", "canceled", 1, 1, 0, 0, 1000},
 	} {
@@ -69,6 +72,10 @@ func TestDepotAcquisitionDiagnostics(t *testing.T) {
 						return nil, connect.NewError(connect.CodeUnavailable, errors.New("unavailable"))
 					case tc.name == "server deadline":
 						return nil, connect.NewError(connect.CodeDeadlineExceeded, errors.New("server deadline"))
+					case tc.name == "transport deadline before provisioning deadline":
+						return nil, connect.NewError(connect.CodeDeadlineExceeded, context.DeadlineExceeded)
+					case tc.name == "dial deadline before provisioning deadline":
+						return nil, connect.NewError(connect.CodeDeadlineExceeded, os.ErrDeadlineExceeded)
 					case tc.name == "RPC deadline" || tc.name == "pending then RPC deadline" && calls == 2:
 						<-ctx.Done()
 						return nil, ctx.Err()
@@ -97,6 +104,7 @@ func TestDepotAcquisitionDiagnostics(t *testing.T) {
 						require.ErrorIs(t, err, ctx.Err())
 					}
 				}
+				require.Equal(t, tc.outcome == "deadline_exceeded", errors.Is(err, errDepotWorkerDeadline))
 				require.Equal(t, tc.calls, calls)
 				spans := recorder.Ended()
 				require.Len(t, spans, 2)

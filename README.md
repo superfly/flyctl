@@ -69,6 +69,8 @@ fly status
 fly open
 ```
 
+For private GHCR base images, run `FLY_BUILD_DOCKER_AUTH=ghcr.io fly deploy` to enable local token exchange. Flyctl refuses login-equivalent tokens, so remote BuildKit builds remain unavailable while GHCR returns them.
+
 Commands use the app named in `fly.toml` in the current directory. Pass `-a <app-name>` to act on a different app.
 
 ## Scale
@@ -132,6 +134,16 @@ Set up your local coding agents with Fly's skills and the hosted MCP server:
 ```sh
 fly setup agent
 ```
+
+`fly setup agent` and `fly skills install` separately ask before adding a Fly.io
+rule to global agent instructions. They show the text and paths first and never
+edit project files. For unattended installs, opt in with `--with-instructions`;
+`--yes` alone skips the rule. `fly skills update` refreshes the marked block and
+`fly skills remove` removes it. Both leave locally edited blocks alone.
+For OpenCode, flyctl only updates an existing global `AGENTS.md` so it won't
+disable OpenCode's fallback to `~/.claude/CLAUDE.md`. It skips OpenCode's rule
+when `OPENCODE_CONFIG_DIR` is set. In shared profiles, flyctl skips creating
+`AGENTS.md` if it would hide existing guidance.
 
 ## Reference
 

@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"bufio"
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -16,6 +17,7 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+	"github.com/spf13/pflag"
 	"github.com/superfly/flyctl/helpers"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/command"
@@ -93,6 +95,10 @@ set, the connection goes through ` + "`fly proxy`" + ` over WireGuard, which
 supports only http:// URLs. Requests are passed through as is unless you
 choose ` + "`--sse`" + ` or ` + "`--stream`" + `.
 
+Entries written by ` + "`fly mcp add`" + ` use ` + "`--auth-from-env`" + ` to read
+FLY_MCP_PROXY_BEARER_TOKEN or FLY_MCP_PROXY_USER and FLY_MCP_PROXY_PASSWORD
+from the client. Explicit authentication flags take precedence.
+
 With ` + "`--inspector`" + `, it opens the MCP Inspector through ` + "`npx`" + `
 instead, which needs Node.js installed.
 `
@@ -104,6 +110,10 @@ instead, which needs Node.js installed.
 
 	flag.Add(cmd,
 		sharedProxyFlags,
+		flag.String{
+			Name:        "auth-from-env",
+			Description: "Read bearer or basic authentication from the MCP client environment",
+		},
 		flag.Bool{
 			Name:        "inspector",
 			Description: "Launch MCP inspector: a developer tool for testing and debugging MCP servers",
@@ -123,10 +133,11 @@ connected to a remote MCP server through ` + "`fly mcp proxy`" + `. The Inspecto
 runs through ` + "`npx`" + `, which needs Node.js installed.
 
 The URL and bearer token are read from an entry in an MCP client config
-file, chosen with ` + "`--server`" + ` and one client flag (such as ` + "`--claude`" + `).
+file, chosen with ` + "`--server`" + ` and a client flag such as ` + "`--claude`" + ` or ` + "`--config`" + `.
 Leave either out and it is picked as described in ` + "`fly mcp remove --help`" + `.
 Flags such as ` + "`--url`" + ` and ` + "`--bearer-token`" + ` override the values in the
-entry. For a server that uses HTTP basic auth, pass ` + "`--user`" + ` and
+entry. For a server that uses HTTP basic auth, the entry supplies the
+user and password unless you override them with ` + "`--user`" + ` and
 ` + "`--password`" + `.
 `
 		usage = "inspect"
@@ -141,7 +152,7 @@ entry. For a server that uses HTTP basic auth, pass ` + "`--user`" + ` and
 			Name:        "server",
 			Description: "Name of the MCP server in the MCP client configuration",
 		},
-		flag.String{
+		flag.StringArray{
 			Name:        "config",
 			Description: "Path to the MCP client configuration file",
 		},
@@ -188,9 +199,65 @@ func runProxy(ctx context.Context) error {
 	}
 	if handedOffInfo != nil {
 		proxyInfo = *handedOffInfo
+	} else if err := applyProxyEnvAuth(&proxyInfo, flag.FromContext(ctx), nil, os.Getenv); err != nil {
+		return err
 	}
 
 	return runProxyOrInspect(ctx, proxyInfo, flag.GetBool(ctx, "inspector"))
+}
+
+// applyProxyEnvAuth is shared by the running proxy and the inspector. The
+// inspector must read the selected file, never the invoking shell's values.
+func applyProxyEnvAuth(info *mcpProxy.ProxyInfo, flags, overrides *pflag.FlagSet, lookup func(string) string) error {
+	if !flags.Changed("auth-from-env") {
+		return nil
+	}
+	mode, _ := flags.GetString("auth-from-env")
+	if mode != "basic" && mode != "bearer" {
+		return fmt.Errorf("--auth-from-env must be bearer or basic")
+	}
+	if info.BearerToken != "" {
+		return nil
+	}
+	// An explicitly cleared value must not be refilled from the environment.
+	changed := func(name string) bool {
+		return flags.Changed(name) || (overrides != nil && overrides.Changed(name))
+	}
+	if mode == "bearer" && info.User == "" {
+		if !changed("bearer-token") {
+			info.BearerToken = lookup(envMCPBearerToken)
+		}
+		if info.BearerToken == "" {
+			return fmt.Errorf("missing %s in MCP client environment", envMCPBearerToken)
+		}
+		info.Password = ""
+
+		return nil
+	}
+	if mode == "basic" {
+		if info.User == "" && !changed("user") {
+			info.User = lookup(envMCPUser)
+		}
+		if info.Password == "" && !changed("password") {
+			info.Password = lookup(envMCPPassword)
+		}
+	}
+	if info.User == "" || info.Password == "" {
+		return fmt.Errorf("basic auth requires both a user and a password")
+	}
+
+	return nil
+}
+
+// Keep the proxy's own values out of child tools. The Inspector uses a
+// separate handoff file.
+func proxyChildEnv() []string {
+	env := os.Environ()
+	for _, key := range []string{envMCPBearerToken, envMCPUser, envMCPPassword} {
+		env = withoutEnv(env, key)
+	}
+
+	return env
 }
 
 // entryArg returns the value of a flag in the args of an MCP client
@@ -209,41 +276,124 @@ func entryArg(entry map[string]any, name string) string {
 	return ""
 }
 
-func mcpProxyInfoFromEntry(entry map[string]any) mcpProxy.ProxyInfo {
-	proxyInfo := mcpProxy.ProxyInfo{Mode: "passthru"}
-	proxyInfo.Url, _ = entry["url"].(string)
-	proxyInfo.BearerToken, _ = entry["bearer-token"].(string)
-	proxyInfo.User = entryArg(entry, "--user")
-	proxyInfo.Password = entryArg(entry, "--password")
+func mcpProxyInfoFromEntry(entry map[string]any) (mcpProxy.ProxyInfo, error) {
+	return proxyInfoWithEntry(mcpProxy.ProxyInfo{Mode: "passthru"}, entry, nil)
+}
 
-	return proxyInfo
+// Apply explicit inspector options before looking up any missing fields in
+// the selected entry. An override can supply an absent client value.
+func proxyInfoWithEntry(info mcpProxy.ProxyInfo, entry map[string]any, overrides *pflag.FlagSet) (mcpProxy.ProxyInfo, error) {
+	stored, flags, err := parseProxyEntry(entry)
+	if err != nil {
+		return info, err
+	}
+	info.Url = cmp.Or(info.Url, stored.Url)
+	// For entries using the client environment, clearing an option must
+	// override a saved argument too. Legacy entries keep their old fallback.
+	authValue := func(name, explicit, saved string) string {
+		if flags != nil && flags.Changed("auth-from-env") && overrides != nil && overrides.Changed(name) {
+			return explicit
+		}
+
+		return cmp.Or(explicit, saved)
+	}
+	info.BearerToken = authValue("bearer-token", info.BearerToken, stored.BearerToken)
+	info.User = authValue("user", info.User, stored.User)
+	info.Password = authValue("password", info.Password, stored.Password)
+	if flags != nil {
+		env, _ := entry["env"].(map[string]any)
+		err = applyProxyEnvAuth(&info, flags, overrides, func(name string) string {
+			v, _ := env[name].(string)
+			return v
+		})
+	}
+
+	return info, err
+}
+
+// Parse the proxy arguments together so a value that looks like a flag is
+// consumed by the right option. Keep basic auth out of configExtract, whose
+// result is also used by fly mcp list.
+func parseProxyEntry(entry map[string]any) (mcpProxy.ProxyInfo, *pflag.FlagSet, error) {
+	var info mcpProxy.ProxyInfo
+	info.Url, _ = entry["url"].(string)
+	info.BearerToken, _ = entry["bearer-token"].(string)
+
+	raw, _ := entry["args"].([]any)
+	if len(raw) == 0 {
+		return info, nil, nil
+	}
+	args := make([]string, len(raw))
+	for i, value := range raw {
+		arg, ok := value.(string)
+		if !ok {
+			return info, nil, fmt.Errorf("expected strings in MCP client arguments")
+		}
+		args[i] = arg
+	}
+
+	flags := NewProxy().Flags()
+	// These are normally inherited from the root command.
+	flags.StringP(flagnames.AccessToken, "t", "", "")
+	flags.Bool(flagnames.Verbose, false, "")
+	flags.Bool(flagnames.Debug, false, "")
+	flags.SetOutput(io.Discard)
+	parseErr := flags.Parse(args)
+	// Other executables use -u and -p for unrelated options. Keep the
+	// previous long-form lookup for those entries. The flyctl binary can
+	// be renamed, so use the command words after parsing global flags.
+	words := flags.Args()
+	if len(words) < 2 || words[0] != "mcp" || words[1] != "proxy" {
+		entry = withServerMetadata(entry)
+		info.Url, _ = entry["url"].(string)
+		info.BearerToken, _ = entry["bearer-token"].(string)
+		info.User = entryArg(entry, "--user")
+		info.Password = entryArg(entry, "--password")
+
+		return info, nil, nil
+	}
+	if parseErr != nil {
+		// Parser diagnostics can include the stored arguments.
+		return info, nil, fmt.Errorf("invalid MCP proxy arguments in the client configuration")
+	}
+	info.User, _ = flags.GetString("user")
+	info.Password, _ = flags.GetString("password")
+	if flags.Changed("url") {
+		info.Url, _ = flags.GetString("url")
+	}
+	if flags.Changed("bearer-token") {
+		info.BearerToken, _ = flags.GetString("bearer-token")
+	}
+
+	return info, flags, nil
+}
+
+func selectInspectServer(ctx context.Context) (string, []ConfigPath, error) {
+	// An explicit file must not silently fall back to another client's entry.
+	if flag.IsSpecified(ctx, "config") {
+		return selectConfiguredServer(ctx, false)
+	}
+
+	return SelectServerAndConfig(ctx, false)
 }
 
 func runInspect(ctx context.Context) error {
 	proxyInfo := getInfo(ctx)
 
-	server, configPaths, err := SelectServerAndConfig(ctx, false)
+	server, configPaths, err := selectInspectServer(ctx)
 	if err != nil {
 		return err
 	}
 
 	if len(configPaths) == 1 {
-		mcpConfig, err := configExtract(configPaths[0], server)
+		mcpConfig, err := readServerEntry(configPaths[0], server)
 		if err != nil {
 			return err
 		}
 
-		if proxyInfo.Url == "" {
-			proxyInfo.Url, _ = mcpConfig["url"].(string)
-		}
-		if proxyInfo.BearerToken == "" {
-			proxyInfo.BearerToken, _ = mcpConfig["bearer-token"].(string)
-		}
-		if proxyInfo.User == "" {
-			proxyInfo.User = entryArg(mcpConfig, "--user")
-		}
-		if proxyInfo.Password == "" {
-			proxyInfo.Password = entryArg(mcpConfig, "--password")
+		proxyInfo, err = proxyInfoWithEntry(proxyInfo, mcpConfig, flag.FromContext(ctx))
+		if err != nil {
+			return err
 		}
 	} else if len(configPaths) > 1 {
 		return fmt.Errorf("multiple MCP client configuration files specified. Please specify at most one")
@@ -290,7 +440,7 @@ func runProxyOrInspect(ctx context.Context, proxyInfo mcpProxy.ProxyInfo, inspec
 		}
 		args = append(args, "-e", inspectorProxyInfoFileEnvKey+"="+proxyInfoPath, flyctl, "mcp", "proxy")
 		cmd := exec.Command("npx", args...)
-		cmd.Env = withoutEnv(os.Environ(), inspectorProxyInfoFileEnvKey)
+		cmd.Env = withoutEnv(proxyChildEnv(), inspectorProxyInfoFileEnvKey)
 		cmd.Stdin = os.Stdin
 		cmd.Stdout = os.Stdout
 		cmd.Stderr = os.Stderr
@@ -506,7 +656,7 @@ func resolveProxy(ctx context.Context, originalUrl string) (string, *exec.Cmd, e
 	}
 
 	cmd := exec.Command(flyctl, "proxy", ports, remoteHost, "--quiet", "--app", appName)
-	cmd.Env = append(withoutEnv(os.Environ(), flyProxy.ReadyAddressEnvKey), flyProxy.ReadyAddressEnvKey+"=1")
+	cmd.Env = append(withoutEnv(proxyChildEnv(), flyProxy.ReadyAddressEnvKey), flyProxy.ReadyAddressEnvKey+"=1")
 	cmd.Stdin = nil
 	cmd.Stderr = os.Stderr
 	readyReader, err := cmd.StdoutPipe()
@@ -588,4 +738,16 @@ func waitForProxyReady(ctx context.Context, reader io.Reader) (string, error) {
 
 		return result.address, nil
 	}
+}
+
+func withoutEnv(environ []string, key string) []string {
+	prefix := key + "="
+	filtered := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		if !strings.HasPrefix(entry, prefix) {
+			filtered = append(filtered, entry)
+		}
+	}
+
+	return filtered
 }

@@ -10,10 +10,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// registeredReply answers a register or unregister request with the updated
-// sprite, as the API does.
+// registeredReply answers a register request with the updated sprite, as
+// the API does, and an unregister request as the API did before it answered
+// those with 204.
 func registeredReply(w http.ResponseWriter, r *http.Request) {
 	ndjsonReply(w, `{"type":"sprite","name":"dev","services":{"web":{"endpoint":{"port":8000,"protocol":"http"},"restart":"always"}}}`)
+}
+
+// unregisteredReply answers a service's removal as the API does.
+func unregisteredReply(w http.ResponseWriter, r *http.Request) {
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func TestServicesRegisterFromFlags(t *testing.T) {
@@ -159,7 +165,7 @@ func TestServicesRegisterArgs(t *testing.T) {
 }
 
 func TestServicesUnregister(t *testing.T) {
-	api := newFakeAPI(t, withBackend("sprites_2", registeredReply))
+	api := newFakeAPI(t, withBackend("sprites_2", unregisteredReply))
 
 	e := newEnv(t, newServicesUnregister(), "dev", "worker", "--yes")
 	require.NoError(t, runServicesUnregister(e.ctx, testSession(api)))
@@ -167,6 +173,14 @@ func TestServicesUnregister(t *testing.T) {
 	assert.Equal(t, []string{"GET /v1/sprites/dev", "DELETE /v1/sprites/dev/services/worker"}, api.requests)
 	assert.Contains(t, e.out.String(), "Unregistered service worker from sprite dev")
 	assert.Empty(t, e.errOut.String())
+}
+
+func TestServicesUnregisterStreamedReply(t *testing.T) {
+	api := newFakeAPI(t, withBackend("sprites_2", registeredReply))
+
+	e := newEnv(t, newServicesUnregister(), "dev", "worker", "--yes")
+	require.NoError(t, runServicesUnregister(e.ctx, testSession(api)))
+	assert.Contains(t, e.out.String(), "Unregistered service worker from sprite dev")
 }
 
 func TestServicesUnregisterHTTPRefused(t *testing.T) {
@@ -190,7 +204,7 @@ func TestServicesUnregisterNeedsConfirmation(t *testing.T) {
 }
 
 func TestServicesUnregisterJSON(t *testing.T) {
-	api := newFakeAPI(t, withBackend("sprites_2", registeredReply))
+	api := newFakeAPI(t, withBackend("sprites_2", unregisteredReply))
 
 	e := newEnv(t, newServicesUnregister(), "dev", "worker", "--yes", "--json")
 	require.NoError(t, runServicesUnregister(e.ctx, testSession(api)))

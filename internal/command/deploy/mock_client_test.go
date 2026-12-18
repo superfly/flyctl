@@ -23,8 +23,14 @@ type mockFlapsClient struct {
 	breakList          bool
 	omitListedMachines bool
 	breakDestroy       bool
-	breakLease         bool
-	breakGet           bool
+	// cordoned and stopped record the Machine IDs passed to Cordon and Stop.
+	cordoned, stopped []string
+	destroyFunc       func(string) error
+	// enforceLeases makes Destroy refuse a leased Machine unless the call
+	// carries that lease's nonce, as flaps does.
+	enforceLeases bool
+	breakLease    bool
+	breakGet      bool
 	// unhealthyGet, when true, makes Get return a Machine whose health check
 	// status is Critical. Used to simulate an app that starts but whose
 	// checks fail — e.g. because the new config changed the internal_port
@@ -121,6 +127,7 @@ func (m *mockFlapsClient) CheckCertificate(ctx context.Context, appName, hostnam
 func (m *mockFlapsClient) Cordon(ctx context.Context, appName, machineID string, nonce string) (err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.cordoned = append(m.cordoned, machineID)
 
 	if m.cordonTransientFailures > 0 {
 		m.cordonTransientFailures--
@@ -245,8 +252,18 @@ func (m *mockFlapsClient) Destroy(ctx context.Context, appName string, input fly
 			ResponseBody:       []byte("upstream timeout"),
 		}
 	}
+	_, leased := m.leases[input.ID]
 	m.mu.Unlock()
 
+	if m.enforceLeases && leased && nonce != fmt.Sprintf("%x-lease", input.ID) {
+		return &flaps.FlapsError{
+			OriginalError:      fmt.Errorf("aborted: machine ID %s lease currently held", input.ID),
+			ResponseStatusCode: http.StatusConflict,
+		}
+	}
+	if m.destroyFunc != nil {
+		return m.destroyFunc(input.ID)
+	}
 	if m.breakDestroy {
 		return fmt.Errorf("failed to destroy %s", input.ID)
 	}
@@ -295,7 +312,7 @@ func (m *mockFlapsClient) Get(ctx context.Context, appName, machineID string) (*
 	// unhealthyGet. Health-check loops exit on all-passing; setting Critical
 	// keeps them polling until the strategy's timeout fires.
 	return &fly.Machine{
-		ID: machineID,
+		ID: machineID, State: fly.MachineStateStarted,
 		Checks: []*fly.MachineCheckStatus{
 			{Name: "check1", Status: status},
 		},
@@ -345,6 +362,10 @@ func (m *mockFlapsClient) GetMetadata(ctx context.Context, appName, machineID st
 
 func (m *mockFlapsClient) GetPlacements(ctx context.Context, req *flaps.GetPlacementsRequest) ([]flaps.RegionPlacement, error) {
 	return nil, fmt.Errorf("failed to get placements")
+}
+
+func (m *mockFlapsClient) GetMachineVersion(ctx context.Context, appName, machineID, version string, out any) error {
+	return fmt.Errorf("not implemented")
 }
 
 func (m *mockFlapsClient) GetProcesses(ctx context.Context, appName, machineID string) (fly.MachinePsResponse, error) {
@@ -443,6 +464,8 @@ func (m *mockFlapsClient) Launch(ctx context.Context, appName string, builder fl
 
 	if m.launchSilentSuccessFailures > 0 {
 		m.launchSilentSuccessFailures--
+		created.Version = fmt.Sprintf("v%d", m.nextMachineID)
+		created.Cordoned = builder.SkipServiceRegistration
 
 		// Simulate a 408: the machine was committed on the mock side but the
 		// caller sees a transient error. The idempotency lookup should find
@@ -605,6 +628,7 @@ func (m *mockFlapsClient) Start(ctx context.Context, appName, machineID string, 
 func (m *mockFlapsClient) Stop(ctx context.Context, appName string, in fly.StopMachineInput, nonce string) (err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.stopped = append(m.stopped, in.ID)
 
 	if m.stopTransientFailures > 0 {
 		m.stopTransientFailures--
@@ -692,4 +716,8 @@ func (m *mockFlapsClient) Wait(ctx context.Context, appName string, machineID st
 
 func (m *mockFlapsClient) WaitForApp(ctx context.Context, name string) error {
 	return fmt.Errorf("failed to wait for app %s", name)
+}
+
+func (m *mockFlapsClient) UpdateCertificate(ctx context.Context, appName, hostname string, req fly.UpdateCertificateRequest) (*fly.CertificateDetailResponse, error) {
+	return nil, fmt.Errorf("not implemented")
 }

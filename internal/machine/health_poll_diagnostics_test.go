@@ -29,9 +29,11 @@ func TestHealthPollDiagnostics(t *testing.T) {
 		{name: "recovered", outcome: "passed", state: "passing", lastError: "http", successes: 3, failures: 1, transient: 1, status: 503, total: 2, passing: 2},
 		{name: "transport recovered", outcome: "passed", state: "passing", lastError: "transport", successes: 1, failures: 1, transient: 1, total: 2, passing: 2},
 		{name: "empty deadline", outcome: "wait_deadline", state: "empty", lastError: "deadline", successes: 1, failures: 1},
-		{name: "nonpassing deadline", outcome: "wait_deadline", state: "nonpassing", lastError: "deadline", successes: 1, failures: 1, total: 3, passing: 1},
+		{name: "nonpassing deadline", outcome: "wait_deadline", state: "nonpassing", lastError: "deadline", successes: 1, failures: 1, total: 2, passing: 1},
 		{name: "parent deadline", outcome: "parent_deadline", state: "empty", lastError: "deadline", successes: 1, failures: 1},
 		{name: "parent canceled", outcome: "parent_canceled", state: "not_observed", lastError: "none", successes: 1},
+		{name: "changed", outcome: "target_changed", state: "not_observed", lastError: "none", successes: 1},
+		{name: "partial deadline", outcome: "wait_deadline", state: "passing", lastError: "deadline", successes: 2, failures: 1, total: 1, passing: 1},
 		{name: "read deadline", outcome: "api_error", state: "not_observed", lastError: "deadline", failures: 1},
 		{name: "permanent API refusal", outcome: "api_error", state: "not_observed", lastError: "http", failures: 1, status: 403},
 		{name: "no configured checks", outcome: "not_required", state: "not_observed", lastError: "none"},
@@ -54,8 +56,8 @@ func TestHealthPollDiagnostics(t *testing.T) {
 			}
 			calls := int64(0)
 			const sensitive = "synthetic-private-check-output-and-error-body"
-			passing := &fly.Machine{Checks: []*fly.MachineCheckStatus{{Name: sensitive, Status: fly.Passing}, {Name: "other", Status: fly.Passing}}}
-			nonpassing := &fly.Machine{Checks: []*fly.MachineCheckStatus{{Name: sensitive, Status: fly.Passing}, {Name: "critical", Status: fly.Critical}, {Name: "warning", Status: fly.Warning}}}
+			passing := &fly.Machine{ID: "synthetic-machine", State: fly.MachineStateStarted, Checks: []*fly.MachineCheckStatus{{Name: sensitive, Status: fly.Passing}, {Name: "critical", Status: fly.Passing}}}
+			nonpassing := &fly.Machine{ID: "synthetic-machine", State: fly.MachineStateStarted, Checks: []*fly.MachineCheckStatus{{Name: sensitive, Status: fly.Passing}, {Name: "critical", Status: fly.Critical}}}
 			apiError := func(status int) error {
 				return &flaps.FlapsError{ResponseStatusCode: status, OriginalError: errors.New(sensitive), ResponseBody: []byte(sensitive)}
 			}
@@ -67,7 +69,7 @@ func TestHealthPollDiagnostics(t *testing.T) {
 					case 1:
 						return nil, apiError(http.StatusServiceUnavailable)
 					case 2:
-						return &fly.Machine{}, nil
+						return &fly.Machine{ID: "synthetic-machine", State: fly.MachineStateStarted}, nil
 					case 3:
 						return nonpassing, nil
 					default:
@@ -78,6 +80,19 @@ func TestHealthPollDiagnostics(t *testing.T) {
 						return nil, &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}
 					}
 					return passing, nil
+				case "changed":
+					return &fly.Machine{ID: "different", State: fly.MachineStateStarted}, nil
+				case "partial deadline":
+					switch calls {
+					case 1:
+						return nonpassing, nil
+					case 2:
+						passing.Checks = passing.Checks[:1]
+						return passing, nil
+					}
+					<-readCtx.Done()
+
+					return nil, readCtx.Err()
 				case "read deadline":
 					return nil, context.DeadlineExceeded
 				case "permanent API refusal":
@@ -90,7 +105,7 @@ func TestHealthPollDiagnostics(t *testing.T) {
 						if tc.name == "nonpassing deadline" {
 							return nonpassing, nil
 						}
-						return &fly.Machine{}, nil
+						return &fly.Machine{ID: "synthetic-machine", State: fly.MachineStateStarted}, nil
 					}
 					<-readCtx.Done()
 
@@ -124,6 +139,9 @@ func TestHealthPollDiagnostics(t *testing.T) {
 						}
 					}
 				}
+			}
+			if tc.name == "partial deadline" {
+				require.Equal(t, int64(1), attrs["health.results.pending"])
 			}
 			require.Equal(t, tc.outcome, attrs["health.wait.outcome"])
 			require.Equal(t, tc.successes, attrs["health.poll.success_count"])

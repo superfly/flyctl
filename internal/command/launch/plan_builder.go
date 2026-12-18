@@ -34,8 +34,10 @@ import (
 	"github.com/superfly/flyctl/scanner"
 )
 
+// Field names are also trace values. Keep user-supplied values in base.
 type recoverableInUiError struct {
-	base error
+	field string
+	base  error
 }
 
 func (e recoverableInUiError) String() string {
@@ -74,6 +76,7 @@ type planBuildCache struct {
 	// true means we've checked the app name, but not necessarily that it's okay. only that an error, if present, has been flagged already.
 	// used to skip double-validating in stateFromManifest
 	appNameValidated bool
+	tentativeAppName bool // a directory name that may need a deploy prompt on conflict
 	warnedNoCcHa     bool // true => We have already warned that deploying ha is impossible for an org with no payment method
 	billingChecked   bool // true => buildManifest ran checkBillingStatus; manifests loaded with --from-manifest haven't been checked
 }
@@ -198,7 +201,11 @@ func buildManifest(ctx context.Context, parentConfig *appconfig.Config, recovera
 		return nil, nil, err
 	}
 
-	appName, appNameExplanation, err := determineAppName(ctx, parentConfig, appConfig, configPath)
+	// If project commands run before creation, a deploy prompt on conflict
+	// would come too late. Standalone plans also need the normal wait.
+	fastCheck := plan.GetPlanStep(ctx) == "" && !noCreateApp(ctx) && !flag.GetBool(ctx, "manifest") &&
+		(srcInfo == nil || (srcInfo.PreLaunchCallback == nil && len(srcInfo.PreLaunchCommands) == 0))
+	appName, appNameExplanation, err := determineAppName(ctx, parentConfig, appConfig, configPath, fastCheck)
 	if err != nil {
 		if err := recoverableErrors.tryRecover(err); err != nil {
 			return nil, nil, err
@@ -216,7 +223,7 @@ func buildManifest(ctx context.Context, parentConfig *appconfig.Config, recovera
 	//       understand the "compute" field. We want to move towards supporting the
 	//       full compute definition at some point.
 	appConfig.Compute = compute
-	fakeDefaultMachine, err := appConfig.ToMachineConfig(appConfig.DefaultProcessName(), nil)
+	fakeDefaultMachine, err := appConfig.PreviewMachineConfig(ctx, appConfig.DefaultProcessName())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -278,6 +285,7 @@ func buildManifest(ctx context.Context, parentConfig *appconfig.Config, recovera
 		appConfig:        appConfig,
 		sourceInfo:       srcInfo,
 		appNameValidated: true, // validated in determineAppName
+		tentativeAppName: fastCheck && appNameExplanation == appNameDerivedFromDir && !flag.GetYes(ctx),
 		warnedNoCcHa:     false,
 		billingChecked:   billingChecked,
 	}
@@ -285,40 +293,17 @@ func buildManifest(ctx context.Context, parentConfig *appconfig.Config, recovera
 	buildCache.validateHighAvailability(ctx, lp, org.Billable)
 
 	if srcInfo != nil {
-		mpgEnabled, err := managedPostgresEnabled()
-		if err != nil {
-			return nil, nil, err
-		}
-
 		lp.ScannerFamily = srcInfo.Family
+	}
+
+	// Postgres is planned outside the srcInfo check: --db must be honored
+	// even when the scanner found nothing to launch.
+	if err := planPostgres(ctx, lp, planSource, srcInfo, regionCode); err != nil {
+		return nil, nil, err
+	}
+
+	if srcInfo != nil {
 		const scannerSource = "determined from app source"
-		if !flag.GetBool(ctx, "no-db") {
-			switch srcInfo.DatabaseDesired {
-			case scanner.DatabaseKindPostgres:
-				lp.Postgres, err = plan.DefaultPostgres(ctx, lp, mpgEnabled)
-				if err != nil {
-					return nil, nil, err
-				}
-				planSource.postgresSource = scannerSource
-
-				followManagedPostgresRegion(lp, planSource, regionCode)
-			case scanner.DatabaseKindMySQL:
-				// TODO
-			case scanner.DatabaseKindSqlite:
-				// TODO
-			}
-		}
-		// Force Postgres provisioning if --db flag is set
-		dbFlag := flag.GetString(ctx, "db")
-		if dbFlag != "" {
-			lp.Postgres, err = plan.DefaultPostgres(ctx, lp, mpgEnabled)
-			if err != nil {
-				return nil, nil, err
-			}
-			planSource.postgresSource = "forced by --db flag"
-
-			followManagedPostgresRegion(lp, planSource, regionCode)
-		}
 		if !flag.GetBool(ctx, "no-redis") && srcInfo.RedisDesired {
 			lp.Redis = plan.DefaultRedis(lp)
 			planSource.redisSource = scannerSource
@@ -343,26 +328,69 @@ func buildManifest(ctx context.Context, parentConfig *appconfig.Config, recovera
 	}, buildCache, nil
 }
 
-// Check to see if they own the named app, and if so, prompt them to try deploying instead.
-// Returns a whether or not the app is known to be taken.
-// false doesn't necessarily mean available, just not visible to the user, while true means the app name is definitively taken.
-// free is true only when the lookup came back 404, which means nobody holds the name, so callers need not ask again.
-// Returns an error only if the prompt library encounters an error. (this should never occur)
+// planPostgres adds Postgres to the plan when the scanner wants it or the
+// --db flag forces it. The flag is checked even when srcInfo is nil (the
+// scanner found no runtime and no Dockerfile), so `fly launch --db=mpg` in
+// a blank directory still plans a database instead of silently dropping
+// the request.
+func planPostgres(ctx context.Context, lp *plan.LaunchPlan, planSource *launchPlanSource, srcInfo *scanner.SourceInfo, regionCode string) error {
+	// Force Postgres provisioning if --db flag is set. Values like
+	// --db=false normalize to "" and don't force anything; unrecognized
+	// values were already rejected by validatePostgresFlags.
+	dbFlag, dbFlagOK := plan.NormalizeDBFlag(flag.GetString(ctx, "db"))
+	if !dbFlagOK {
+		return fmt.Errorf("invalid value %q for --db flag", flag.GetString(ctx, "db"))
+	}
+
+	scannerWantsPostgres := srcInfo != nil && !flag.GetBool(ctx, "no-db") &&
+		srcInfo.DatabaseDesired == scanner.DatabaseKindPostgres
+	if dbFlag == "" && !scannerWantsPostgres {
+		return nil
+	}
+
+	// The feature flag only chooses the default provider.
+	var mpgEnabled bool
+	var err error
+	if dbFlag == "" || dbFlag == "true" {
+		mpgEnabled, err = managedPostgresEnabled()
+		if err != nil {
+			return err
+		}
+	}
+
+	lp.Postgres, err = plan.DefaultPostgres(ctx, lp, mpgEnabled)
+	if err != nil {
+		return err
+	}
+
+	if dbFlag != "" {
+		planSource.postgresSource = "forced by --db flag"
+	} else {
+		planSource.postgresSource = "determined from app source"
+	}
+
+	followManagedPostgresRegion(lp, planSource, regionCode)
+
+	return nil
+}
+
+// A visible app warrants a deploy prompt. A 404 lets the caller skip a
+// duplicate availability check, but creation can still report a conflict.
 func nudgeTowardsDeploy(ctx context.Context, appName string) (taken bool, free bool, err error) {
-
-	flapsClient := flapsutil.ClientFromContext(ctx)
-	io := iostreams.FromContext(ctx)
-
 	if flag.GetYes(ctx) {
 		return false, false, nil
 	}
 
-	if _, err := flapsClient.GetApp(ctx, appName); err != nil {
+	if _, err := flapsutil.ClientFromContext(ctx).GetApp(ctx, appName); err != nil {
 		// The user can't see the app. Let them proceed.
 		return false, errors.Is(err, flaps.ErrFlapsNotFound), nil
 	}
 
-	// The user can see the app. Prompt them to deploy.
+	return true, false, confirmNewApp(ctx, appName)
+}
+
+func confirmNewApp(ctx context.Context, appName string) error {
+	io := iostreams.FromContext(ctx)
 	colorize := io.ColorScheme()
 	fmt.Fprintln(io.Out)
 	fmt.Fprintf(io.Out, "%s\n", colorize.Yellow(fmt.Sprintf("App '%s' already exists. You can deploy to it using %s.", appName, colorize.Purple("`fly deploy`"))))
@@ -378,15 +406,15 @@ func nudgeTowardsDeploy(ctx context.Context, appName string) (taken bool, free b
 		// Plan steps (the deployer) run without a terminal and keep getting a
 		// generated name. Anyone else would silently get a second app.
 		if plan.GetPlanStep(ctx) != "" {
-			return true, false, nil
+			return nil
 		}
 
-		return true, false, prompt.NonInteractiveError(fmt.Sprintf("app %s already exists; to deploy to it, run 'fly deploy'. To launch a new app instead, pass --name with a new name or --generate-name", appName))
+		return prompt.NonInteractiveError(fmt.Sprintf("app %s already exists; to deploy to it, run 'fly deploy'. To launch a new app instead, pass --name with a new name or --generate-name", appName))
 	default:
-		return true, false, err
+		return err
 	}
 
-	return true, false, nil
+	return nil
 }
 
 func stateFromManifest(ctx context.Context, m LaunchManifest, optionalCache *planBuildCache, recoverableErrors *recoverableErrorBuilder) (*launchState, error) {
@@ -407,8 +435,10 @@ func stateFromManifest(ctx context.Context, m LaunchManifest, optionalCache *pla
 		}
 	}
 
-	// If we potentially are deploying, launch a remote builder to prepare for deployment.
-	if !flag.GetBool(ctx, "no-deploy") {
+	// A tentative directory name can still redirect the user to deploy.
+	// Let deploy provision the builder on demand for those launches.
+	tentative := optionalCache != nil && optionalCache.tentativeAppName
+	if !tentative && !flag.GetBool(ctx, "no-deploy") {
 		// TODO: determine if eager remote builder is still required here
 		go imgsrc.EagerlyEnsureRemoteBuilder(ctx, org, flag.GetRecreateBuilder(ctx))
 	}
@@ -457,7 +487,7 @@ func stateFromManifest(ctx context.Context, m LaunchManifest, optionalCache *pla
 			}
 		}
 		if taken {
-			err := recoverableErrors.tryRecover(recoverableInUiError{appNameTakenErr(m.Plan.AppName)})
+			err := recoverableErrors.tryRecover(recoverableInUiError{"app_name", appNameTakenErr(m.Plan.AppName)})
 			if err != nil {
 				return nil, err
 			}
@@ -507,9 +537,15 @@ func stateFromManifest(ctx context.Context, m LaunchManifest, optionalCache *pla
 		}
 	}
 
+	var originalCompute *appconfig.Compute
+	if m.Config != nil {
+		originalCompute = m.Config.ComputeForGroup("")
+	}
+
 	return &launchState{
-		workingDir: workingDir,
-		configPath: configPath,
+		originalCompute: originalCompute,
+		workingDir:      workingDir,
+		configPath:      configPath,
 		LaunchManifest: LaunchManifest{
 			m.Plan,
 			m.PlanSource,
@@ -517,9 +553,10 @@ func stateFromManifest(ctx context.Context, m LaunchManifest, optionalCache *pla
 		},
 		env: envVars,
 		planBuildCache: planBuildCache{
-			appConfig:    appConfig,
-			sourceInfo:   srcInfo,
-			warnedNoCcHa: warnedNoCcHa,
+			tentativeAppName: tentative,
+			appConfig:        appConfig,
+			sourceInfo:       srcInfo,
+			warnedNoCcHa:     warnedNoCcHa,
 		},
 		cache: map[string]any{},
 	}, nil
@@ -620,7 +657,7 @@ func validateAppName(appName string) error {
 const appNameDerivedFromDir = "derived from your directory name"
 
 // determineAppName determines the app name from the config file or directory name
-func determineAppName(ctx context.Context, parentConfig *appconfig.Config, appConfig *appconfig.Config, configPath string) (string, string, error) {
+func determineAppName(ctx context.Context, parentConfig *appconfig.Config, appConfig *appconfig.Config, configPath string, fastCheck bool) (string, string, error) {
 	delimiter := "-"
 	findUniqueAppName := func(prefix string) (string, bool) {
 		// Remove any existing haikus so we don't keep adding to the end.
@@ -695,12 +732,15 @@ func determineAppName(ctx context.Context, parentConfig *appconfig.Config, appCo
 	taken := appName == ""
 
 	planStep := plan.GetPlanStep(ctx)
+	// A chosen name has no automatic fallback on a creation conflict.
+	if fastCheck && (cause == appNameDerivedFromDir || taken) {
+		ctx = flaps.WithAppNameCheck(ctx)
+	}
 	if planStep != "" && planStep != "propose" && planStep != "create" {
 		// We're not proposing a plan or creating an app, so we don't need to validate the app name.
 		taken = false
 	} else {
-		// free means nudgeTowardsDeploy's lookup already found the name unused; asking
-		// again is the same request, and each 404 costs flaps several seconds.
+		// Skip a duplicate availability check after a 404 from the deploy nudge.
 		var free bool
 		if !taken && !noCreateApp(ctx) {
 			var err error
@@ -708,7 +748,7 @@ func determineAppName(ctx context.Context, parentConfig *appconfig.Config, appCo
 			// they *probably* want to deploy to that app instead.
 			taken, free, err = nudgeTowardsDeploy(ctx, appName)
 			if err != nil {
-				return "", recoverableSpecifyInUi, recoverableInUiError{fmt.Errorf("failed to validate app name: %w", err)}
+				return "", recoverableSpecifyInUi, recoverableInUiError{"app_name", fmt.Errorf("failed to validate app name: %w", err)}
 			}
 		}
 
@@ -723,14 +763,14 @@ func determineAppName(ctx context.Context, parentConfig *appconfig.Config, appCo
 		cause = "generated"
 
 		if !found {
-			return "", recoverableSpecifyInUi, recoverableInUiError{flyerr.GenericErr{
+			return "", recoverableSpecifyInUi, recoverableInUiError{"app_name", flyerr.GenericErr{
 				Err:     "unable to determine app name",
 				Suggest: "You can specify the app name with the --name flag",
 			}}
 		}
 	}
 	if err := validateAppName(appName); err != nil {
-		return "", recoverableSpecifyInUi, recoverableInUiError{err}
+		return "", recoverableSpecifyInUi, recoverableInUiError{"app_name", err}
 	}
 
 	return appName, cause, nil
@@ -816,7 +856,7 @@ func determineOrg(ctx context.Context, config *appconfig.Config) (*uiex.Organiza
 			return nil, "", errors.New("no personal organization found")
 		}
 
-		return &personal, recoverableSpecifyInUi, recoverableInUiError{fmt.Errorf("organization '%s' not found", orgRequested)}
+		return &personal, recoverableSpecifyInUi, recoverableInUiError{"organization", fmt.Errorf("organization '%s' not found", orgRequested)}
 	}
 
 	return &org, "specified on the command line", nil
@@ -865,6 +905,20 @@ func normalizeLoadedManifest(ctx context.Context, m *LaunchManifest) {
 
 	if m.Plan == nil {
 		return
+	}
+
+	// Generation can override a saved plan without running buildManifest.
+	if plan.GetPlanStep(ctx) == "generate" {
+		if org := flag.GetOrg(ctx); org != "" {
+			m.Plan.OrgSlug = org
+		}
+		if app := flag.GetApp(ctx); app != "" && flag.IsSpecified(ctx, "app") {
+			m.Plan.AppName = app
+			m.PlanSource.appNameSource = "--app"
+		}
+		if region := flag.GetRegion(ctx); region != "" && flag.IsSpecified(ctx, "region") {
+			m.Plan.RegionCode = region
+		}
 	}
 
 	primaryMoved := false
@@ -967,14 +1021,14 @@ func determineRegion(ctx context.Context, config *appconfig.Config, org *uiex.Or
 	})
 	if err != nil {
 		return regionCode, recoverableSpecifyInUi, recoverableInUiError{
-			fmt.Errorf("failed to determine region: %w", nameRegion(err)),
+			"region", fmt.Errorf("failed to determine region: %w", nameRegion(err)),
 		}
 	}
 
 	if len(placements) == 0 {
 		err := errors.New("no regions with capacity for the requested configuration")
 
-		return regionCode, recoverableSpecifyInUi, recoverableInUiError{nameRegion(err)}
+		return regionCode, recoverableSpecifyInUi, recoverableInUiError{"region", nameRegion(err)}
 	}
 
 	return placements[0].Region, explanation, nil
@@ -988,7 +1042,7 @@ func determineRegion(ctx context.Context, config *appconfig.Config, org *uiex.Or
 // become the nearest region; a retired one becomes its replacement, or the
 // closest region still open to new apps.
 func resolveManifestRegion(ctx context.Context, p *plan.LaunchPlan) error {
-	code := strings.ToLower(strings.TrimSpace(p.RegionCode))
+	code := flag.NormalizeRegion(p.RegionCode)
 	if replacement, ok := deprecatedRegionReplacements[code]; ok {
 		p.RegionCode = replacement
 		return nil
@@ -1111,7 +1165,7 @@ func determineCompute(ctx context.Context, config *appconfig.Config, srcInfo *sc
 
 	guest, err := flag.GetMachineGuest(ctx, helpers.Clone(def))
 	if err != nil {
-		return []*appconfig.Compute{guestToCompute(def)}, recoverableSpecifyInUi, recoverableInUiError{err}
+		return []*appconfig.Compute{guestToCompute(def)}, recoverableSpecifyInUi, recoverableInUiError{"compute", err}
 	}
 
 	if def.CPUs != guest.CPUs || def.CPUKind != guest.CPUKind || def.MemoryMB != guest.MemoryMB {

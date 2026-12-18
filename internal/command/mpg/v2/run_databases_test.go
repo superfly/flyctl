@@ -248,3 +248,68 @@ func TestRunDatabasesCreate(t *testing.T) {
 		})
 	}
 }
+
+func TestRunDatabasesDelete(t *testing.T) {
+	const request = "DELETE /v1/postgres/mpg-123/databases/my%2Fdb"
+	deleted := machinesAPIResponse{200, `{"data":{"name":"my/db"}}`}
+
+	for _, tt := range []struct {
+		name       string
+		json       bool
+		database   string
+		yes        bool
+		response   *machinesAPIResponse
+		wantOutput string
+		wantErr    string
+	}{
+		{name: "deletes with --yes", database: "my/db", yes: true, response: &deleted, wantOutput: "Database my/db deleted successfully from cluster mpg-123"},
+		{name: "json", json: true, database: "my/db", yes: true, response: &deleted, wantOutput: "{\n    \"name\": \"my/db\"\n}\n"},
+		{name: "refuses without --yes", database: "my/db", wantErr: "--yes flag must be specified when not running interactively"},
+		{name: "json refuses without --yes", json: true, database: "my/db", wantErr: "--yes flag must be specified when using --json"},
+		{name: "refuses without --name", yes: true, wantErr: "--name flag when not running interactively"},
+		{name: "json refuses without --name", json: true, yes: true, wantErr: "--name flag when using --json"},
+		{name: "never sends a name that is a path step", database: "..", yes: true, wantErr: `invalid database name ".."`},
+		{
+			name: "missing database", database: "my/db", yes: true,
+			response: &machinesAPIResponse{404, `{"error":"Database not found"}`},
+			wantErr:  "database my/db not found in cluster mpg-123",
+		},
+		{
+			name: "token can't change the cluster", database: "my/db", yes: true,
+			response: &machinesAPIResponse{404, `{"error":"Cluster not found"}`},
+			wantErr:  "your token doesn't have access",
+		},
+		{
+			name: "system database", database: "my/db", yes: true,
+			response: &machinesAPIResponse{400, `{"error":"cannot drop system database"}`},
+			wantErr:  "failed to delete database my/db from cluster mpg-123: cannot drop system database",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			responses := map[string]machinesAPIResponse{}
+			if tt.response != nil {
+				responses[request] = *tt.response
+			}
+			ctx, stdout, requests := machinesAPIContext(t, tt.json, responses)
+			flag.FromContext(ctx).Bool("yes", tt.yes, "")
+			require.NoError(t, flag.SetString(ctx, "name", tt.database))
+
+			err := RunDatabasesDelete(ctx, "mpg-123", "my-cluster")
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			if tt.response == nil {
+				require.Empty(t, *requests)
+			} else {
+				require.Equal(t, []string{request}, *requests)
+			}
+			if tt.json && err == nil {
+				require.Equal(t, tt.wantOutput, stdout.String())
+			} else {
+				require.Contains(t, stdout.String(), tt.wantOutput)
+			}
+		})
+	}
+}
