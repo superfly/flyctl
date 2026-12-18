@@ -436,15 +436,19 @@ func buildImageOnce(ctx context.Context, buildkitClient *client.Client, opts Ima
 		for k, v := range opts.BuildSecrets {
 			secrets[k] = []byte(v)
 		}
+		auth := newBuildkitAuthProvider(func() string {
+			return config.Tokens(ctx).Docker()
+		})
 		solverOptions.Session = append(
 			solverOptions.Session,
-			newBuildkitAuthProvider(func() string {
-				return config.Tokens(ctx).Docker()
-			}),
+			auth,
 			secretsprovider.FromMap(secrets),
 		)
 
 		res, err = buildkitClient.Solve(withSolveContexts(ctx, buildCtx), nil, solverOptions, ch)
+		if publish {
+			recordBuildkitPushAuth(trace.SpanFromContext(ctx), opts.Tag, auth.flyCredentialRequests.Load(), err)
+		}
 
 		return err
 	})
