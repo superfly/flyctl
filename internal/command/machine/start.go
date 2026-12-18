@@ -19,6 +19,8 @@ import (
 	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/internal/watch"
 	"github.com/superfly/flyctl/iostreams"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func newStart() *cobra.Command {
@@ -422,28 +424,47 @@ func startIfStillIn(ctx context.Context, appName string, machine *fly.Machine, s
 	return startWithChecks(ctx, ctx, appName, machine, state)
 }
 
-func startWithChecks(ctx, checkCtx context.Context, appName string, machine *fly.Machine, state string) (bool, error) {
+func startWithChecks(ctx, checkCtx context.Context, appName string, machine *fly.Machine, state string) (confirmed bool, retErr error) {
+	// The initial request and its safety checks can return identical refusals.
+	// Describe the last decision without recording Machine or lease details.
+	step := "read_machine"
+	defer func() {
+		span := trace.SpanFromContext(ctx)
+		if span.IsRecording() {
+			span.AddEvent("machine.start.recheck", trace.WithAttributes(
+				attribute.String("machine.start.step", step),
+				attribute.Bool("machine.start.failed", retErr != nil),
+				attribute.Bool("machine.start.rate_limited", flydRateLimited(retErr)),
+			))
+		}
+	}()
+
 	client := flapsutil.ClientFromContext(ctx)
 	current, err := client.Get(checkCtx, appName, machine.ID)
 	if err != nil {
 		return false, err
 	}
 	if current.Version != machine.Version {
+		step = "version_changed"
 		return false, fmt.Errorf("machine %s changed version before retrying start", machine.ID)
 	}
 	switch current.State {
 	case fly.MachineStateStarted:
+		step = "already_started"
 		return true, nil
 	case state:
 		// The start endpoint takes a lease nonce but no version. The lease
 		// acquired before the first request may have expired while waiting.
+		step = "read_lease"
 		lease, err := client.FindLease(checkCtx, appName, machine.ID)
 		if err != nil {
 			return false, err
 		}
 		if lease.Data == nil || machine.LeaseNonce == "" || lease.Data.Nonce != machine.LeaseNonce || lease.Data.Version != machine.Version {
+			step = "lease_changed"
 			return false, fmt.Errorf("machine %s no longer holds the original lease", machine.ID)
 		}
+		step = "check_deadline"
 		if err := checkCtx.Err(); err != nil {
 			return false, err
 		}
@@ -453,8 +474,11 @@ func startWithChecks(ctx, checkCtx context.Context, appName string, machine *fly
 			return false, err
 		}
 
+		step = "retry_start"
+
 		return false, Start(flapsutil.WithSingleStart(startCtx, ""), appName, machine)
 	default:
+		step = "state_changed"
 		return false, fmt.Errorf("machine %s is in state %q before retrying start", machine.ID, current.State)
 	}
 }
