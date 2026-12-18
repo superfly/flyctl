@@ -272,7 +272,7 @@ func runAdd(ctx context.Context) error {
 	}
 
 	for _, configPath := range configPaths {
-		err = updateConfig(ctx, configPath.Path, configPath.ConfigName, server, flyctlExecutable, args, env, true)
+		err = updateConfig(ctx, configPath.Path, configPath.ConfigName, server, flyctlExecutable, args, env)
 		if err != nil {
 			return fmt.Errorf("failed to update configuration at %s: %w", configPath.Path, err)
 		}
@@ -540,10 +540,10 @@ func selectConfiguredServer(ctx context.Context, configIsArray bool) (string, []
 
 // UpdateConfig updates the configuration at the specified path with the MCP servers
 func UpdateConfig(ctx context.Context, path string, configKey string, server string, command string, args []string) error {
-	return updateConfig(ctx, path, configKey, server, command, args, nil, true)
+	return updateConfig(ctx, path, configKey, server, command, args, nil)
 }
 
-func updateConfig(ctx context.Context, path string, configKey string, server string, command string, args []string, env map[string]string, replace bool) error {
+func updateConfig(ctx context.Context, path string, configKey string, server string, command string, args []string, env map[string]string) error {
 	log.Debugf("Updating configuration at %s", path)
 
 	if configKey == "" {
@@ -597,11 +597,6 @@ func updateConfig(ctx context.Context, path string, configKey string, server str
 
 	// Merge the new MCP server with existing ones
 	if _, exists := mcpServers[server]; exists {
-		if !replace {
-			log.Debugf("Keeping existing MCP server: %s", server)
-
-			return nil
-		}
 		log.Debugf("Replacing existing MCP server: %s", server)
 	} else {
 		log.Debugf("Adding new MCP server: %s", server)

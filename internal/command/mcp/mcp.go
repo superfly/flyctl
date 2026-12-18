@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -29,7 +30,7 @@ local MCP client config files.
 	cmd.AddCommand(
 		NewProxy(),
 		NewInspect(),
-		newServer(),
+		removedServer(),
 		newMigrate(),
 		NewWrap(),
 
@@ -45,6 +46,30 @@ local MCP client config files.
 	)
 
 	return cmd
+}
+
+// Recognize old client commands without parsing legacy flags or running
+// the usual command preparers.
+func removedServer() *cobra.Command {
+	const migration = "fly mcp server has been removed. Run 'fly mcp migrate' to switch to hosted Fly MCP " +
+		"or add https://mcp.fly.io manually with OAuth. " +
+		"Verify hosted access before removing the local entry.\n" +
+		"https://docs.fly.io/model-context-protocol/flyctl-server"
+
+	return &cobra.Command{
+		Use:                "server",
+		Short:              "Migrate to the hosted Fly MCP server",
+		Long:               migration,
+		Hidden:             true,
+		DisableFlagParsing: true,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
+				return cmd.Help()
+			}
+
+			return errors.New(migration)
+		},
+	}
 }
 
 // flyctl runs this executable with args. It's a variable so tests can replace it.
