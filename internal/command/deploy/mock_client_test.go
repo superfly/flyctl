@@ -23,9 +23,11 @@ type mockFlapsClient struct {
 	breakList          bool
 	omitListedMachines bool
 	breakDestroy       bool
-	destroyFunc        func(string) error
-	breakLease         bool
-	breakGet           bool
+	// cordoned and stopped record the Machine IDs passed to Cordon and Stop.
+	cordoned, stopped []string
+	destroyFunc       func(string) error
+	breakLease        bool
+	breakGet          bool
 	// unhealthyGet, when true, makes Get return a Machine whose health check
 	// status is Critical. Used to simulate an app that starts but whose
 	// checks fail — e.g. because the new config changed the internal_port
@@ -122,6 +124,7 @@ func (m *mockFlapsClient) CheckCertificate(ctx context.Context, appName, hostnam
 func (m *mockFlapsClient) Cordon(ctx context.Context, appName, machineID string, nonce string) (err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.cordoned = append(m.cordoned, machineID)
 
 	if m.cordonTransientFailures > 0 {
 		m.cordonTransientFailures--
@@ -615,6 +618,7 @@ func (m *mockFlapsClient) Start(ctx context.Context, appName, machineID string, 
 func (m *mockFlapsClient) Stop(ctx context.Context, appName string, in fly.StopMachineInput, nonce string) (err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.stopped = append(m.stopped, in.ID)
 
 	if m.stopTransientFailures > 0 {
 		m.stopTransientFailures--

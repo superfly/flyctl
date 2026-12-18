@@ -128,6 +128,10 @@ type blueGreen struct {
 	//     the destroy wrapper treats as a no-op.
 	teardownRetryAttempts uint
 	teardownRetryDelay    time.Duration
+
+	// hostStatusTimeout bounds each re-read of a blue Machine's host status
+	// before teardown.
+	hostStatusTimeout time.Duration
 }
 
 // hostIsOk reports whether the machine's host is confirmed healthy. Anything
@@ -206,6 +210,8 @@ func (bg *blueGreen) initialize() {
 
 	bg.teardownRetryAttempts = 5
 	bg.teardownRetryDelay = 500 * time.Millisecond
+
+	bg.hostStatusTimeout = 10 * time.Second
 }
 
 func (bg *blueGreen) isAborted() bool {
@@ -1142,6 +1148,10 @@ func (bg *blueGreen) tearDownBlueMachines(ctx context.Context) error {
 		return ErrAborted
 	}
 
+	// Cordon, stop and destroy each pick their calls by host status, and the
+	// listed status can be minutes old by now.
+	bg.refreshBlueHostStatus(ctx)
+
 	// Stop fly-proxy from sending new traffic to the old machines
 	if err := bg.CordonBlueMachines(ctx); err != nil {
 		tracing.RecordError(ctx, span, err, "failed to cordon blue machines")
@@ -1192,6 +1202,31 @@ func (bg *blueGreen) tearDownBlueMachines(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+// refreshBlueHostStatus re-reads each blue Machine's host status, which
+// otherwise comes from the list taken when the deploy started. A host that was
+// briefly down then would have its Machine skipped by cordon and stop and
+// destroyed without the deploy's lease, and one that went down since would get
+// leased calls that cannot reach it. A failed or slow read keeps the listed
+// status.
+func (bg *blueGreen) refreshBlueHostStatus(ctx context.Context) {
+	p := pool.New().WithMaxGoroutines(max(bg.maxConcurrent, 1))
+	for _, gm := range bg.blueMachines {
+		m := gm.leasableMachine.Machine()
+		p.Go(func() {
+			getCtx, cancel := context.WithTimeout(ctx, bg.hostStatusTimeout)
+			defer cancel()
+			fresh, err := bg.flaps.Get(getCtx, bg.app.Name, m.ID)
+			if err != nil || fresh == nil || fresh.ID != m.ID || fresh.HostStatus == "" || fresh.HostStatus == m.HostStatus {
+				return
+			}
+			fmt.Fprintf(bg.io.ErrOut, "  Machine %s host status is now %s (was %s)\n",
+				bg.colorize.Bold(gm.leasableMachine.FormattedMachineId()), fresh.HostStatus, m.HostStatus)
+			m.HostStatus = fresh.HostStatus
+		})
+	}
+	p.Wait()
 }
 
 func (bg *blueGreen) printBlueInspection() {

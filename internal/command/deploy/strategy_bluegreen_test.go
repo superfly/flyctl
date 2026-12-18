@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -428,6 +429,59 @@ func TestDeploy(t *testing.T) {
 		}
 		assert.True(t, destroyed, "the non-ok blue machine must be destroyed via the flaps API")
 	})
+}
+
+// Teardown re-reads each blue Machine's host status instead of trusting the
+// list from the start of the deploy (superfly/flyctl#6279).
+func TestTeardownUsesCurrentHostStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		listed, fresh  fly.HostStatus
+		getErr         bool
+		wantTeardown   bool // cordoned and stopped through the normal path
+		wantDestroyKey bool // destroyed with the deploy's lease nonce
+	}{
+		{name: "down at list time, back by teardown", listed: fly.HostStatusUnreachable, fresh: fly.HostStatusOk, wantTeardown: true, wantDestroyKey: true},
+		{name: "ok at list time, down by teardown", listed: fly.HostStatusOk, fresh: fly.HostStatusUnreachable},
+		{name: "read fails keeps listed down", listed: fly.HostStatusUnreachable, getErr: true},
+		{name: "read fails keeps listed ok", listed: fly.HostStatusOk, getErr: true, wantTeardown: true, wantDestroyKey: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &mockFlapsClient{}
+			ctx := flapsutil.NewContextWithClient(context.Background(), client)
+			bg := newBlueGreenStrategy(client, 2)
+			blue := bg.blueMachines[1]
+			m := blue.leasableMachine.Machine()
+			m.HostStatus = tc.listed
+			require.NoError(t, blue.leasableMachine.AcquireLease(ctx, time.Minute))
+			bg.greenMachines = machineUpdateEntries{}
+			client.GetFunc = func(_ context.Context, _, id string) (*fly.Machine, error) {
+				if id != m.ID {
+					return &fly.Machine{ID: id, HostStatus: fly.HostStatusOk}, nil
+				}
+				if tc.getErr {
+					return nil, errors.New("flaps unavailable")
+				}
+
+				return &fly.Machine{ID: id, HostStatus: tc.fresh}, nil
+			}
+
+			require.NoError(t, bg.tearDownBlueMachines(ctx))
+
+			client.mu.Lock()
+			defer client.mu.Unlock()
+			require.Equal(t, tc.wantTeardown, slices.Contains(client.cordoned, m.ID), "cordoned")
+			require.Equal(t, tc.wantTeardown, slices.Contains(client.stopped, m.ID), "stopped")
+			var nonces []string
+			for _, c := range client.destroyCalls {
+				if c.input.ID == m.ID {
+					nonces = append(nonces, c.nonce)
+				}
+			}
+			require.Len(t, nonces, 1)
+			require.Equal(t, tc.wantDestroyKey, nonces[0] != "", "destroyed with lease nonce")
+		})
+	}
 }
 
 func TestDeployResumesPreviousCleanup(t *testing.T) {
