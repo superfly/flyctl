@@ -23,7 +23,9 @@ type mockFlapsClient struct {
 	breakList          bool
 	omitListedMachines bool
 	breakDestroy       bool
-	destroyFunc        func(string) error
+	// cordoned and stopped record the Machine IDs passed to Cordon and Stop.
+	cordoned, stopped []string
+	destroyFunc       func(string) error
 	// enforceLeases makes Destroy refuse a leased Machine unless the call
 	// carries that lease's nonce, as flaps does.
 	enforceLeases bool
@@ -125,6 +127,7 @@ func (m *mockFlapsClient) CheckCertificate(ctx context.Context, appName, hostnam
 func (m *mockFlapsClient) Cordon(ctx context.Context, appName, machineID string, nonce string) (err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.cordoned = append(m.cordoned, machineID)
 
 	if m.cordonTransientFailures > 0 {
 		m.cordonTransientFailures--
@@ -625,6 +628,7 @@ func (m *mockFlapsClient) Start(ctx context.Context, appName, machineID string, 
 func (m *mockFlapsClient) Stop(ctx context.Context, appName string, in fly.StopMachineInput, nonce string) (err error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	m.stopped = append(m.stopped, in.ID)
 
 	if m.stopTransientFailures > 0 {
 		m.stopTransientFailures--

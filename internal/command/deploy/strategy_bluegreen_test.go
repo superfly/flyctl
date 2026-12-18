@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -430,6 +431,65 @@ func TestDeploy(t *testing.T) {
 	})
 }
 
+// Teardown re-reads each blue Machine's host status instead of trusting the
+// list from the start of the deploy (superfly/flyctl#6279).
+func TestTeardownUsesCurrentHostStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		listed, fresh fly.HostStatus
+		getErr        bool
+		noLease       bool
+		wantTeardown  bool // cordoned and stopped through the normal path
+	}{
+		{name: "down at list time, back by teardown", listed: fly.HostStatusUnreachable, fresh: fly.HostStatusOk, wantTeardown: true},
+		{name: "ok at list time, down by teardown", listed: fly.HostStatusOk, fresh: fly.HostStatusUnreachable},
+		{name: "read fails keeps listed down", listed: fly.HostStatusUnreachable, getErr: true},
+		{name: "read fails keeps listed ok", listed: fly.HostStatusOk, getErr: true, wantTeardown: true},
+		{name: "back by teardown without a lease", listed: fly.HostStatusUnreachable, fresh: fly.HostStatusOk, noLease: true, wantTeardown: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &mockFlapsClient{enforceLeases: true}
+			ctx := flapsutil.NewContextWithClient(context.Background(), client)
+			bg := newBlueGreenStrategy(client, 2)
+			blue := bg.blueMachines[1]
+			m := blue.leasableMachine.Machine()
+			m.HostStatus = tc.listed
+			if !tc.noLease {
+				require.NoError(t, blue.leasableMachine.AcquireLease(ctx, time.Minute))
+			}
+			bg.greenMachines = machineUpdateEntries{}
+			client.GetFunc = func(_ context.Context, _, id string) (*fly.Machine, error) {
+				if id != m.ID {
+					return &fly.Machine{ID: id, HostStatus: fly.HostStatusOk}, nil
+				}
+				if tc.getErr {
+					return nil, errors.New("flaps unavailable")
+				}
+
+				return &fly.Machine{ID: id, HostStatus: tc.fresh}, nil
+			}
+
+			require.NoError(t, bg.tearDownBlueMachines(ctx))
+
+			client.mu.Lock()
+			defer client.mu.Unlock()
+			require.Equal(t, tc.wantTeardown, slices.Contains(client.cordoned, m.ID), "cordoned")
+			require.Equal(t, tc.wantTeardown, slices.Contains(client.stopped, m.ID), "stopped")
+			var nonces []string
+			for _, c := range client.destroyCalls {
+				if c.input.ID == m.ID {
+					nonces = append(nonces, c.nonce)
+				}
+			}
+			// The deploy holds this Machine's lease, so the destroy uses it
+			// whatever the host status (superfly/flyctl#6276).
+			require.Len(t, nonces, 1)
+			// With no lease held, flaps takes the calls without a nonce.
+			require.Equal(t, !tc.noLease, nonces[0] != "", "destroyed with lease nonce")
+		})
+	}
+}
+
 // The deploy leases every listed Machine, including one whose host looked
 // down when the list was taken. Flaps refuses a destroy without that lease's
 // nonce, so the destroy has to use it (superfly/flyctl#6276).
@@ -532,6 +592,30 @@ func TestDeployFailsWhenBlueMachineIsNotDestroyed(t *testing.T) {
 	for _, c := range client.destroyCalls {
 		require.Contains(t, []string{"1", "2"}, c.input.ID)
 	}
+}
+
+// Ctrl+C stops the host status re-reads instead of waiting out each one.
+func TestRefreshBlueHostStatusStopsOnAbort(t *testing.T) {
+	client := &mockFlapsClient{}
+	bg := newBlueGreenStrategy(client, 20)
+	t.Cleanup(bg.ctrlcHook.Done)
+	bg.maxConcurrent = 1
+	bg.hostStatusTimeout = 10 * time.Second
+	bg.aborted = make(chan struct{})
+	var gets atomic.Int32
+	client.GetFunc = func(ctx context.Context, _, _ string) (*fly.Machine, error) {
+		gets.Add(1)
+		<-ctx.Done()
+
+		return nil, ctx.Err()
+	}
+	start := time.Now()
+	time.AfterFunc(50*time.Millisecond, func() { close(bg.aborted) })
+
+	bg.refreshBlueHostStatus(context.Background())
+
+	require.Less(t, time.Since(start), 2*time.Second)
+	require.EqualValues(t, 1, gets.Load())
 }
 
 func TestDeployResumesPreviousCleanup(t *testing.T) {
