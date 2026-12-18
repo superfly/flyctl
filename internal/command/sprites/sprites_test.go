@@ -538,6 +538,29 @@ func TestWithSessionDoesNotRetryOtherErrors(t *testing.T) {
 	assert.Equal(t, 1, calls)
 }
 
+func TestWithSessionNamesOrgOfMissingSprite(t *testing.T) {
+	e := newEnv(t, newList(), "--org", "acme")
+
+	require.NoError(t, spritestate.Save(e.configDir, &spritestate.State{
+		Tokens: map[string]string{spritestate.TokenKey(defaultAPIURL, "acme"): "saved"},
+	}))
+
+	err := withSession(func(context.Context, *session) error {
+		return &spriteNotFoundError{name: "ghost", err: &sprites.APIError{StatusCode: http.StatusNotFound, Message: "sprite not found"}}
+	})(e.ctx)
+
+	assert.EqualError(t, err, "sprite ghost not found in organization acme")
+	assert.Contains(t, flyerr.GetErrorSuggestion(err), "--org")
+}
+
+func TestExplainNotFoundWithSpriteToken(t *testing.T) {
+	err := explainNotFound(&spriteNotFoundError{name: "ghost"}, &session{})
+
+	assert.EqualError(t, err, "sprite ghost not found in organization of the "+tokenEnv+" token")
+	assert.Contains(t, flyerr.GetErrorSuggestion(err), tokenEnv)
+	assert.NotContains(t, flyerr.GetErrorSuggestion(err), "--org")
+}
+
 var listResponse = map[string]any{
 	"sprites": []map[string]any{
 		{"id": "sprite-1", "name": "alpha", "organization": "acme", "status": "running", "url": "https://alpha.sprites.app"},

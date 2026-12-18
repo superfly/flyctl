@@ -212,7 +212,7 @@ func withSession(fn runner) command.Runner {
 		s.close(ctx)
 
 		if err == nil || !s.cached || !isUnauthorized(err) {
-			return explainLimit(err)
+			return explainNotFound(explainLimit(err), s)
 		}
 
 		if err := forgetToken(ctx, s); err != nil {
@@ -224,8 +224,28 @@ func withSession(fn runner) command.Runner {
 		}
 		defer s.close(ctx)
 
-		return explainLimit(fn(ctx, s))
+		return explainNotFound(explainLimit(fn(ctx, s)), s)
 	}
+}
+
+// explainNotFound names the organization that was searched when a command
+// found no sprite by the name it was given, and how to find the right one.
+func explainNotFound(err error, s *session) error {
+	var notFound *spriteNotFoundError
+	if err == nil || !errors.As(err, &notFound) {
+		return err
+	}
+
+	notFound.org = s.orgDisplay()
+
+	// The token decides the organization, and --org is ignored.
+	if s.Org == "" {
+		return flyerr.WithSuggestion(err,
+			"Run 'fly sprites list' to see the sprites "+tokenEnv+" can reach, or use a token for another organization.")
+	}
+
+	return flyerr.WithSuggestion(err,
+		"Run 'fly sprites list' to see the sprites in this organization, or pass --org to look in another.")
 }
 
 // explainLimit adds what the API said about a rate or concurrency limit, and

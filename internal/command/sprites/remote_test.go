@@ -345,6 +345,51 @@ func TestExecDoesNotRetryRejectedRequests(t *testing.T) {
 	assert.Len(t, api.execQueries, 1)
 }
 
+func TestExecNamesMissingSprite(t *testing.T) {
+	api := newSpritesAPI(t)
+
+	e := newEnv(t, newExec(), "--sprite", "ghost", "--no-stdin", "true")
+	err := runExec(e.ctx, api.session())
+
+	var notFound *spriteNotFoundError
+	require.ErrorAs(t, err, &notFound)
+	assert.EqualError(t, err, "sprite ghost not found")
+
+	// The API's answer stays in the chain.
+	var apiErr *sprites.APIError
+	require.ErrorAs(t, err, &apiErr)
+	assert.Equal(t, http.StatusNotFound, apiErr.StatusCode)
+
+	err = explainNotFound(err, api.session())
+	assert.EqualError(t, err, "sprite ghost not found in organization acme")
+	assert.Contains(t, flyerr.GetErrorSuggestion(err), "fly sprites list")
+}
+
+func TestConsoleNamesMissingSprite(t *testing.T) {
+	api := newSpritesAPI(t)
+
+	e := newEnv(t, newConsole(), "--sprite", "ghost")
+	err := runConsole(e.ctx, api.session())
+
+	var notFound *spriteNotFoundError
+	require.ErrorAs(t, err, &notFound)
+	assert.EqualError(t, err, "sprite ghost not found")
+}
+
+func TestExecKeepsOtherNotFoundErrors(t *testing.T) {
+	api := newSpritesAPI(t)
+	api.addSprite("dev")
+	api.failExec, api.failExecStatus = 1, http.StatusNotFound
+
+	e := newEnv(t, newExec(), "--sprite", "dev", "--no-stdin", "true")
+	err := runExec(e.ctx, api.session())
+
+	require.ErrorContains(t, err, "failed to start command")
+
+	var notFound *spriteNotFoundError
+	assert.False(t, errors.As(err, &notFound))
+}
+
 func TestStartAttempts(t *testing.T) {
 	t.Setenv(startAttemptsEnv, "")
 	assert.Equal(t, defaultStartAttempts, startAttempts())
