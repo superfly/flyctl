@@ -1,0 +1,544 @@
+package apptemplate
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/superfly/flyctl/gql"
+	"github.com/superfly/flyctl/internal/appconfig"
+	"github.com/superfly/flyctl/internal/command/mpg"
+	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flyutil"
+	"github.com/superfly/flyctl/internal/prompt"
+	"github.com/superfly/flyctl/iostreams"
+)
+
+func init() {
+	for key := range mpg.MPGPlans {
+		PostgresPlans = append(PostgresPlans, key)
+	}
+	sort.Strings(PostgresPlans)
+}
+
+// runner runs this flyctl binary's own commands, the same ones a person runs
+// by hand, and prints each one first.
+type runner struct {
+	self   string
+	dir    string
+	errOut io.Writer
+}
+
+func newRunner(dir string, errOut io.Writer) (*runner, error) {
+	self, err := os.Executable()
+	if err != nil {
+		return nil, err
+	}
+	return &runner{self: self, dir: dir, errOut: errOut}, nil
+}
+
+func (r *runner) show(note string, args ...string) {
+	quoted := make([]string, len(args))
+	for i, a := range args {
+		if a == "" || strings.ContainsAny(a, " \t\"'$") {
+			quoted[i] = strconv.Quote(a)
+		} else {
+			quoted[i] = a
+		}
+	}
+	line := "→ fly " + strings.Join(quoted, " ")
+	if note != "" {
+		line += "   # " + note
+	}
+	fmt.Fprintf(r.errOut, "\n%s\n", line)
+}
+
+// run runs a command with its output on the terminal.
+func (r *runner) run(ctx context.Context, args ...string) error {
+	r.show("", args...)
+	cmd := exec.CommandContext(ctx, r.self, args...)
+	cmd.Dir, cmd.Stdout, cmd.Stderr = r.dir, r.errOut, r.errOut
+	return cmd.Run()
+}
+
+// capture runs a command and returns its standard output, which holds a
+// password, so it isn't shown. Its errors still reach the terminal.
+func (r *runner) capture(ctx context.Context, note string, stdin string, args ...string) (string, error) {
+	r.show(note, args...)
+	var stdout bytes.Buffer
+	cmd := exec.CommandContext(ctx, r.self, args...)
+	cmd.Dir, cmd.Stdout, cmd.Stderr = r.dir, &stdout, r.errOut
+	if stdin != "" {
+		cmd.Stdin = strings.NewReader(stdin)
+	}
+	err := cmd.Run()
+	if err != nil {
+		return stdout.String(), fmt.Errorf("fly %s: %w", args[0]+" "+args[1], err)
+	}
+	return stdout.String(), nil
+}
+
+type launch struct {
+	t        *Template
+	org      string
+	region   string
+	target   string
+	app      string
+	inputs   []InputValue
+	values   *Values
+	r        *runner
+	rec      *Record
+	recFile  string
+	redisKey string
+}
+
+// Launch launches the template in ref, a folder or an ID in the templates repo.
+func Launch(ctx context.Context, ref string) (err error) {
+	streams := iostreams.FromContext(ctx)
+	out := streams.ErrOut
+	ask := streams.IsInteractive() && !flag.GetYes(ctx)
+
+	dir := ref
+	if IsID(ref) {
+		tmp, err := os.MkdirTemp("", "fly-template-")
+		if err != nil {
+			return err
+		}
+		if dir, err = Download(ctx, ref, tmp); err != nil {
+			return err
+		}
+		fmt.Fprintf(out, "Downloaded %s from %s\n", ref, sourceName())
+	}
+
+	t, err := Load(dir)
+	if err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "%s follows FORMAT.md (format = 1)\n", t.ID)
+
+	l := &launch{t: t}
+	if l.target, err = chooseTarget(t, flag.GetString(ctx, "target")); err != nil {
+		return err
+	}
+	if l.target == "sprite" {
+		return errors.New("--target sprite isn't built yet")
+	}
+
+	given, err := ParseInputFlags(t, flag.GetStringArray(ctx, "input"))
+	if err != nil {
+		return err
+	}
+
+	org, err := prompt.Org(ctx)
+	if err != nil {
+		return err
+	}
+	l.org = org.Slug
+	region, err := prompt.Region(ctx, false, prompt.RegionParams{Message: "Choose a region for the app and its services:"})
+	if err != nil {
+		return err
+	}
+	l.region = region.Code
+
+	l.app = flag.GetString(ctx, "name")
+	if l.app == "" {
+		l.app = t.ID + "-test-" + strings.ToLower(RandomString(4))
+		for strings.ContainsAny(l.app[len(l.app)-4:], "0123456789") {
+			l.app = t.ID + "-test-" + strings.ToLower(RandomString(4))
+		}
+	}
+	l.values = NewValues(l.app)
+
+	if t.Redis != nil {
+		if l.redisKey, err = redisPlanName(ctx, t.Redis.Plan); err != nil {
+			return err
+		}
+	}
+
+	if l.inputs, err = CollectInputs(ctx, t, given, ask, out); err != nil {
+		return err
+	}
+
+	l.describe(out)
+	if ask {
+		ok, err := prompt.ConfirmYes(ctx, "Create all this?")
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return errors.New("nothing was created")
+		}
+	}
+
+	work, err := os.MkdirTemp("", l.app+"-")
+	if err != nil {
+		return err
+	}
+	if err := CopyDir(t.Dir, work); err != nil {
+		return err
+	}
+	if l.r, err = newRunner(work, out); err != nil {
+		return err
+	}
+	l.rec = &Record{App: l.app, Org: l.org, Region: l.region, Template: t.ID, Target: l.target, Dir: work, Created: time.Now().UTC()}
+	if l.recFile, err = recordPath(ctx, l.app); err != nil {
+		return err
+	}
+
+	start := time.Now()
+	if err := l.machine(ctx); err != nil {
+		fmt.Fprintf(out, "\nThe launch stopped: %v\nTo remove what it made: fly-wip destroy --template-app %s\n", err, l.app)
+		return err
+	}
+
+	l.finish(streams.Out, time.Since(start))
+	return nil
+}
+
+func sourceName() string {
+	repo, ref := os.Getenv("FLY_TEMPLATES_REPO"), os.Getenv("FLY_TEMPLATES_REF")
+	if repo == "" {
+		repo = defaultRepo
+	}
+	if ref == "" {
+		ref = defaultRef
+	}
+	return repo + "@" + ref
+}
+
+func chooseTarget(t *Template, target string) (string, error) {
+	if target == "" {
+		target = t.Targets.Recommended
+	}
+	switch target {
+	case "machine":
+		if t.Targets.Machine == nil {
+			return "", errors.New("the template has no [targets.machine]")
+		}
+	case "sprite":
+		if t.Targets.Sprite == nil {
+			return "", errors.New("the template has no [targets.sprite]")
+		}
+	default:
+		return "", fmt.Errorf("--target %q: use machine or sprite", target)
+	}
+	return target, nil
+}
+
+// redisPlanName finds the plan's name for fly redis create, such as "Fixed
+// 250MB" for fixed-250mb, from the plans that fly redis plans lists.
+func redisPlanName(ctx context.Context, key string) (string, error) {
+	client := flyutil.ClientFromContext(ctx).GenqClient()
+	result, err := gql.ListAddOnPlans(ctx, client, gql.AddOnTypeUpstashRedis)
+	if err != nil {
+		return "", fmt.Errorf("listing Redis plans: %w", err)
+	}
+	var keys []string
+	for _, plan := range result.AddOnPlans.Nodes {
+		k := strings.ToLower(strings.Join(strings.Fields(plan.DisplayName), "-"))
+		if k == key {
+			return plan.DisplayName, nil
+		}
+		keys = append(keys, k)
+	}
+	return "", fmt.Errorf("%s: redis plan %q isn't one of %s", TemplateFile, key, strings.Join(keys, ", "))
+}
+
+func (l *launch) describe(out io.Writer) {
+	t := l.t
+	creates := []string{"the app " + l.app}
+	if t.Postgres != nil {
+		pg := fmt.Sprintf("Managed Postgres %s (%s-db)", t.Postgres.Plan, l.app)
+		if len(t.Postgres.Extensions) > 0 {
+			pg += " with " + strings.Join(t.Postgres.Extensions, ", ")
+		}
+		creates = append(creates, pg)
+	}
+	if t.Redis != nil {
+		creates = append(creates, fmt.Sprintf("Upstash Redis %s (%s-redis)", l.redisKey, l.app))
+	}
+	if t.Storage {
+		creates = append(creates, fmt.Sprintf("a Tigris bucket (%s-files)", l.app))
+	}
+	machines := "one Machine for each process"
+	if t.HA {
+		machines = "two Machines for each process"
+	}
+
+	fmt.Fprintf(out, "\nLaunching %s (%s)\n", t.Name, t.ID)
+	fmt.Fprintf(out, "  Organization  %s\n", l.org)
+	fmt.Fprintf(out, "  Region        %s\n", l.region)
+	fmt.Fprintf(out, "  Target        %s, %s\n", l.target, machines)
+	fmt.Fprintf(out, "  Creates       %s\n", strings.Join(creates, "\n                "))
+	fmt.Fprintf(out, "  Secrets       %d from [secrets], %d from inputs\n", len(t.Secrets), len(l.inputs))
+	fmt.Fprintln(out)
+}
+
+func (l *launch) save() error {
+	data, err := json.MarshalIndent(l.rec, "", "  ")
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(l.recFile), 0o700); err != nil {
+		return err
+	}
+	return os.WriteFile(l.recFile, data, 0o600)
+}
+
+func (l *launch) machine(ctx context.Context) error {
+	t, r := l.t, l.r
+
+	if err := l.writeConfig(nil); err != nil {
+		return err
+	}
+	if err := r.run(ctx, "apps", "create", l.app, "--org", l.org); err != nil {
+		return err
+	}
+	if err := l.save(); err != nil {
+		return err
+	}
+
+	setByServices := map[string]bool{}
+
+	if t.Postgres != nil {
+		name := l.app + "-db"
+		out, err := r.capture(ctx, "prints the cluster as JSON", "", "mpg", "create", "--name", name, "--org", l.org, "--region", l.region, "--plan", t.Postgres.Plan, "--json")
+		var created struct {
+			ID string `json:"id"`
+		}
+		if jerr := json.Unmarshal([]byte(out), &created); jerr == nil && created.ID != "" {
+			l.rec.Postgres = created.ID
+			if serr := l.save(); serr != nil {
+				return serr
+			}
+		}
+		if err != nil {
+			return err
+		}
+		if created.ID == "" {
+			return errors.New("fly mpg create printed no cluster ID")
+		}
+
+		out, err = r.capture(ctx, "prints the URL, with its password: not shown", "", "mpg", "attach", created.ID, "-a", l.app)
+		if err != nil {
+			return err
+		}
+		uri := ""
+		for _, line := range strings.Split(out, "\n") {
+			if v, ok := strings.CutPrefix(strings.TrimSpace(line), "DATABASE_URL="); ok {
+				uri = v
+			}
+		}
+		if uri == "" {
+			return errors.New("fly mpg attach printed no DATABASE_URL")
+		}
+		if err := l.values.SetPostgres(uri); err != nil {
+			return err
+		}
+		setByServices["DATABASE_URL"] = true
+
+		for _, ext := range t.Postgres.Extensions {
+			if err := r.run(ctx, "mpg", "databases", "extensions", "enable", ext, "--cluster", created.ID, "--database", l.values.Service["postgres.database"]); err != nil {
+				return err
+			}
+		}
+	}
+
+	if t.Redis != nil {
+		name := l.app + "-redis"
+		args := []string{"redis", "create", "--name", name, "--org", l.org, "--region", l.region, "--plan", l.redisKey}
+		if t.Redis.Eviction {
+			args = append(args, "--enable-eviction")
+		} else {
+			args = append(args, "--disable-eviction")
+		}
+		args = append(args, "--enable-prodpack=false", "--no-replicas")
+		if strings.HasPrefix(t.Redis.Plan, "fixed") {
+			args = append(args, "--enable-auto-upgrade=false")
+		}
+		out, err := r.capture(ctx, "prints the URL, with its password: not shown", "", args...)
+		if strings.Contains(out, name) || err == nil {
+			l.rec.Redis = name
+			if serr := l.save(); serr != nil {
+				return serr
+			}
+		}
+		if err != nil {
+			return err
+		}
+		if err := l.values.SetRedis(out); err != nil {
+			return err
+		}
+	}
+
+	if t.Storage {
+		name := l.app + "-files"
+		out, err := r.capture(ctx, "prints the keys: not shown", "", "storage", "create", "--name", name, "-a", l.app, "--yes")
+		if strings.Contains(out, "AWS_ACCESS_KEY_ID") || err == nil {
+			l.rec.Storage = name
+			if serr := l.save(); serr != nil {
+				return serr
+			}
+		}
+		if err != nil {
+			return err
+		}
+		if err := l.values.SetStorage(out); err != nil {
+			return err
+		}
+		for name := range storageSecretNames {
+			setByServices[name] = true
+		}
+	}
+
+	secrets, err := l.secrets()
+	if err != nil {
+		return err
+	}
+
+	var unset []string
+	for name := range setByServices {
+		if _, named := secrets[name]; !named {
+			unset = append(unset, name)
+		}
+	}
+	if len(unset) > 0 {
+		sort.Strings(unset)
+		args := append([]string{"secrets", "unset", "--stage", "-a", l.app}, unset...)
+		if err := r.run(ctx, args...); err != nil {
+			return err
+		}
+	}
+
+	if len(secrets) > 0 {
+		names := make([]string, 0, len(secrets))
+		var lines strings.Builder
+		for _, name := range sortedKeys(secrets) {
+			names = append(names, name)
+			fmt.Fprintf(&lines, "%s=\"\"\"%s\"\"\"\n", name, secrets[name])
+		}
+		out, err := r.capture(ctx, "standard input: "+strings.Join(names, ", "), lines.String(), "secrets", "import", "--stage", "-a", l.app)
+		fmt.Fprint(r.errOut, out)
+		if err != nil {
+			return err
+		}
+	}
+
+	env := map[string]string{}
+	for _, e := range t.Env {
+		v, err := l.values.Fill(e.Value)
+		if err != nil {
+			return fmt.Errorf("[env] %s: %w", e.Name, err)
+		}
+		env[e.Name] = v
+	}
+	if err := l.writeConfig(env); err != nil {
+		return err
+	}
+	fmt.Fprintf(r.errOut, "\nWrote app, primary_region, %d [env] values%s into %s\n", len(env), map[bool]string{true: " and containers.json inline", false: ""}[t.MachineConfig != ""], filepath.Join(r.dir, ConfigFile))
+
+	if err := r.run(ctx, "config", "validate", "--strict", "-c", ConfigFile); err != nil {
+		fmt.Fprintf(r.errOut, "warning: fly config validate --strict failed: %v\n", err)
+	}
+
+	return r.run(ctx, "deploy", "-a", l.app, "-c", ConfigFile, "--ha="+strconv.FormatBool(t.HA))
+}
+
+// secrets fills [secrets] and adds the inputs: the app's secrets, by name.
+func (l *launch) secrets() (map[string]string, error) {
+	out := map[string]string{}
+	for _, s := range l.t.Secrets {
+		v, err := l.values.Fill(s.Value)
+		if err != nil {
+			return nil, fmt.Errorf("[secrets] %s: %w", s.Name, err)
+		}
+		if strings.ContainsAny(v, "\r\n") || strings.Contains(v, `"""`) {
+			return nil, fmt.Errorf("[secrets] %s: the value can't hold a line break or \"\"\"", s.Name)
+		}
+		out[s.Name] = v
+	}
+	for _, in := range l.inputs {
+		out[in.Input.Name] = in.Value
+	}
+	if l.rec != nil {
+		l.rec.shown = map[string]string{}
+		for _, step := range l.t.Steps {
+			if name, ok := SecretCopy(step.Copy); ok {
+				l.rec.shown[name] = out[name]
+			}
+		}
+	}
+	return out, nil
+}
+
+// writeConfig writes the work copy's fly.toml: the template's, with app,
+// primary_region, the filled-in [env] and containers.json inline.
+func (l *launch) writeConfig(env map[string]string) error {
+	path := filepath.Join(l.r.dir, ConfigFile)
+	cfg, err := appconfig.LoadConfig(filepath.Join(l.t.Dir, ConfigFile))
+	if err != nil {
+		return err
+	}
+	cfg.AppName = l.app
+	cfg.PrimaryRegion = l.region
+	if len(env) > 0 {
+		cfg.SetEnvVariables(env)
+	}
+	if l.t.MachineConfig != "" {
+		data, err := os.ReadFile(filepath.Join(l.t.Dir, l.t.MachineConfig))
+		if err != nil {
+			return err
+		}
+		var compact bytes.Buffer
+		if err := json.Compact(&compact, data); err != nil {
+			return fmt.Errorf("%s: %w", l.t.MachineConfig, err)
+		}
+		cfg.MachineConfig = compact.String()
+	}
+	return cfg.WriteToFile(path)
+}
+
+func (l *launch) finish(out io.Writer, took time.Duration) {
+	fmt.Fprintf(out, "\n%s is deployed at %s, %s after the first command.\n", l.t.Name, l.values.AppURL, took.Round(time.Second))
+
+	if len(l.t.Steps) > 0 {
+		fmt.Fprintln(out, "\nNext steps")
+		for i, step := range l.t.Steps {
+			n := ""
+			if len(l.t.Steps) > 1 {
+				n = fmt.Sprintf("%d. ", i+1)
+			}
+			title, _ := l.values.Fill(step.Title)
+			fmt.Fprintf(out, "\n  %s%s\n", n, title)
+			pad := strings.Repeat(" ", 2+len(n))
+			if step.Text != "" {
+				text, _ := l.values.Fill(step.Text)
+				fmt.Fprintf(out, "%s%s\n", pad, text)
+			}
+			if name, ok := SecretCopy(step.Copy); ok {
+				fmt.Fprintf(out, "%s%s\n", pad, l.rec.shown[name])
+				fmt.Fprintf(out, "%s(shown once; later: fly ssh console -a %s -C \"printenv %s\")\n", pad, l.app, name)
+			} else if step.Copy != "" {
+				copy, _ := l.values.Fill(step.Copy)
+				fmt.Fprintf(out, "%s$ %s\n", pad, copy)
+			}
+			if step.Link != "" {
+				link, _ := l.values.Fill(step.Link)
+				fmt.Fprintf(out, "%s%s: %s\n", pad, step.LinkText, link)
+			}
+		}
+	}
+
+	fmt.Fprintf(out, "\nThe work copy of the folder: %s (fly deploy there deploys again)\n", l.r.dir)
+	fmt.Fprintf(out, "Destroy the app and everything it made: fly-wip destroy --template-app %s\n", l.app)
+}

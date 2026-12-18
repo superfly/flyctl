@@ -21,6 +21,7 @@ import (
 	"github.com/superfly/flyctl/internal/appsecrets"
 	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/command/deploy"
+	"github.com/superfly/flyctl/internal/command/launch/apptemplate"
 	"github.com/superfly/flyctl/internal/command/launch/plan"
 	"github.com/superfly/flyctl/internal/env"
 	"github.com/superfly/flyctl/internal/flag"
@@ -229,6 +230,18 @@ skip those.`
 			Description: "Set of secrets in the form of NAME=VALUE pairs. Can be specified multiple times.",
 		},
 		flag.String{
+			Name:        "template",
+			Description: "Launch an app template: a folder with fly.toml and fly-template.toml, or a template's ID in the templates repo",
+		},
+		flag.StringArray{
+			Name:        "input",
+			Description: "With --template, an input's value as NAME=value. Can be given more than once",
+		},
+		flag.String{
+			Name:        "target",
+			Description: "With --template, where it runs: machine or sprite. Defaults to the template's recommended target",
+		},
+		flag.String{
 			Name:        "db",
 			Description: "Provision Postgres. Use --db for the default, --db mpg or --db=mpg for managed, and --db upg or --db=upg for unmanaged (alias legacy). Use --db=false, --db=no or --db=0 to skip it.",
 			NoOptDefVal: "true",
@@ -354,6 +367,10 @@ func setupFromTemplate(ctx context.Context) (context.Context, *appconfig.Config,
 }
 
 func run(ctx context.Context) (err error) {
+	if ref := flag.GetString(ctx, "template"); ref != "" {
+		return apptemplate.Launch(ctx, ref)
+	}
+
 	io := iostreams.FromContext(ctx)
 
 	tp, err := tracing.InitTraceProviderWithoutApp(ctx)
