@@ -300,7 +300,7 @@ func TestOrganizationRecoveryReset(t *testing.T) {
 		code = 10054 // WSAECONNRESET
 	}
 	reset := &net.OpError{Op: "read", Net: "tcp", Err: code}
-	for _, phase := range []string{"headers", "body", "temporary between resets"} {
+	for _, phase := range []string{"headers", "body", "temporary between resets", "reset then EOF"} {
 		t.Run(phase, func(t *testing.T) {
 			api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				io.Copy(io.Discard, r.Body)
@@ -313,6 +313,15 @@ func TestOrganizationRecoveryReset(t *testing.T) {
 			base := http.DefaultTransport
 			useOrgTransport(t, orgTestTransport(func(req *http.Request) (*http.Response, error) {
 				n := attempts.Add(1)
+				if phase == "reset then EOF" {
+					resp, err := base.RoundTrip(req)
+					if n == 1 && err == io.EOF {
+						// The reset retry already sent the second query.
+						return nil, reset
+					}
+
+					return resp, err
+				}
 				if phase == "temporary between resets" {
 					req.Body.Close()
 					if n == 3 {
@@ -339,7 +348,11 @@ func TestOrganizationRecoveryReset(t *testing.T) {
 				want = 4
 			}
 			require.Equal(t, want, attempts.Load())
-			require.ErrorContains(t, err, reset.Error())
+			if phase == "reset then EOF" {
+				require.ErrorIs(t, err, io.EOF)
+			} else {
+				require.ErrorContains(t, err, reset.Error())
+			}
 			reason, _ := diagnosticFailureReason(err)
 			require.Equal(t, "dial", reason)
 		})
