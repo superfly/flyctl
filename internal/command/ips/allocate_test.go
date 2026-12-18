@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -83,6 +84,7 @@ func TestAllocationRefusal(t *testing.T) {
 		want string
 	}{
 		{api(422, billing), "billing"},
+		{api(422, billing+strings.Repeat(" ", 4096)), "unknown"},
 		{api(422, `{"error":"Org has reached its IP address limit within the last hour"}`), "hourly_limit"},
 		{api(422, `{"error":"reached the maximum (65536) number of ipv6 for your app!"}`), "ipv6_limit"},
 		{api(422, `{"error":"Unable to assign IPv4 in ams region, please contact billing@fly.io"}`), "ipv4_unavailable"},

@@ -49,6 +49,10 @@ func TestReturnedKinds(t *testing.T) {
 		{&net.OpError{Op: "read", Err: syscall.EHOSTUNREACH}, "host_unreachable", "0"},
 		{&net.DNSError{Name: "private", IsNotFound: true}, "dns_not_found", "0"},
 		{&ssh.ExitMissingError{}, "ssh_exit_missing", "0"},
+		{&ssh.ExitError{}, "ssh_remote_exit", "0"},
+		{&ssh.OpenChannelError{}, "ssh_channel_refused", "0"},
+		{&ssh.AlgorithmNegotiationError{}, "ssh_algorithm_mismatch", "0"},
+		{&flaps.FlapsError{ResponseStatusCode: 422, ResponseBody: append([]byte(strings.Repeat(" ", 4096)), api.ResponseBody...)}, "flaps_response", "422"},
 		{errors.New("private: context canceled"), "unknown", "0"},
 		{context.DeadlineExceeded, "deadline", "0"},
 	} {
@@ -89,6 +93,34 @@ func TestReturnedSnapshotReplaced(t *testing.T) {
 	ids = parent.(trace.ReadOnlySpan).Attributes()
 	if returnedValue(ids, "failure.observed_span_ids") != "" || returnedValue(ids, "failure.observed_seqs") != "" {
 		t.Fatal("linked a superseded error")
+	}
+	if returnedValue(ids, "failure.observations_truncated") != "true" {
+		t.Fatal("lost the only matching observation without flagging the gap")
+	}
+}
+
+// Ensure a retry makes only the superseded error's history incomplete. A
+// new failure with the same text must still link to the current snapshot.
+func TestReturnedRetryHistory(t *testing.T) {
+	ctx := withErrorObservations(t.Context(), "cmd.deploy")
+	tracer := trace.NewTracerProvider().Tracer("test")
+	_, child := tracer.Start(ctx, "image")
+	defer child.End()
+	_, cmd := tracer.Start(ctx, "deploy")
+	defer cmd.End()
+	first := fmt.Errorf("wrapped: %w", io.EOF)
+	retry := fmt.Errorf("wrapped: %w", io.EOF)
+	RecordError(ctx, child, first, "failed")
+	RecordError(ctx, child, retry, "failed")
+	RecordError(ctx, cmd, fmt.Errorf("returned: %w", first), "failed")
+	a := cmd.(trace.ReadOnlySpan).Attributes()
+	if returnedValue(a, "failure.observed_span_ids") != "" || returnedValue(a, "failure.observations_truncated") != "true" {
+		t.Fatal("superseded failure was not marked incomplete")
+	}
+	RecordError(ctx, cmd, retry, "failed")
+	a = cmd.(trace.ReadOnlySpan).Attributes()
+	if returnedValue(a, "failure.observed_span_ids") != child.SpanContext().SpanID().String() || returnedValue(a, "failure.observations_truncated") != "false" {
+		t.Fatal("retry inherited a missing link from the first error")
 	}
 }
 
