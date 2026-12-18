@@ -100,6 +100,7 @@ type launch struct {
 	rec      *Record
 	recFile  string
 	redisKey string
+	public   bool
 }
 
 // Launch launches the template in ref, a folder or an ID in the templates repo.
@@ -445,7 +446,11 @@ func (l *launch) machine(ctx context.Context) error {
 	if err := l.writeConfig(env); err != nil {
 		return err
 	}
-	fmt.Fprintf(r.errOut, "\nWrote app, primary_region, %d [env] values%s into %s\n", len(env), map[bool]string{true: " and containers.json inline", false: ""}[t.MachineConfig != ""], filepath.Join(r.dir, ConfigFile))
+	added := fmt.Sprintf("app, primary_region and %d [env] values from %s", len(env), TemplateFile)
+	if t.MachineConfig != "" {
+		added = fmt.Sprintf("app, primary_region, %d [env] values from %s and %s inline", len(env), TemplateFile, t.MachineConfig)
+	}
+	fmt.Fprintf(r.errOut, "\nAdded %s to %s\n", added, filepath.Join(r.dir, ConfigFile))
 
 	if err := r.run(ctx, "config", "validate", "--strict", "-c", ConfigFile); err != nil {
 		fmt.Fprintf(r.errOut, "warning: fly config validate --strict failed: %v\n", err)
@@ -491,6 +496,7 @@ func (l *launch) writeConfig(env map[string]string) error {
 	}
 	cfg.AppName = l.app
 	cfg.PrimaryRegion = l.region
+	l.public = cfg.HTTPService != nil || len(cfg.Services) > 0
 	if len(env) > 0 {
 		cfg.SetEnvVariables(env)
 	}
@@ -509,7 +515,11 @@ func (l *launch) writeConfig(env map[string]string) error {
 }
 
 func (l *launch) finish(out io.Writer, took time.Duration) {
-	fmt.Fprintf(out, "\n%s is deployed at %s, %s after the first command.\n", l.t.Name, l.values.AppURL, took.Round(time.Second))
+	where := "at " + l.values.AppURL
+	if !l.public {
+		where = "as " + l.app + ", with no public address"
+	}
+	fmt.Fprintf(out, "\n%s is deployed %s, %s after the first command.\n", l.t.Name, where, took.Round(time.Second))
 
 	if len(l.t.Steps) > 0 {
 		fmt.Fprintln(out, "\nNext steps")

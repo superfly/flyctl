@@ -25,7 +25,6 @@ from the Fly platform.
 	destroy := command.New(usage, short, long, runDestroy,
 		command.RequireSession)
 	destroy.Hidden = true
-	destroy.Deprecated = "use `fly apps destroy` instead"
 
 	destroy.Args = cobra.MaximumNArgs(1)
 
