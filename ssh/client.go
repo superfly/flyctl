@@ -12,6 +12,8 @@ import (
 
 	"github.com/pkg/sftp"
 	"github.com/superfly/flyctl/internal/tracing"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -38,12 +40,6 @@ func (c *Client) Close() error {
 	c.conn = nil
 
 	return nil
-}
-
-type connResp struct {
-	err    error
-	conn   ssh.Conn
-	client *ssh.Client
 }
 
 func (c *Client) Connect(ctx context.Context) (err error) {
@@ -92,42 +88,41 @@ func (c *Client) Connect(ctx context.Context) (err error) {
 	if c.attemptID != "" {
 		conf.ClientVersion = "SSH-2.0-Go fly-attempt=" + c.attemptID
 	}
-	_, finishHandshake := tracing.StartSSHPhase(ctx, "handshake")
+	handshakeCtx, finishHandshake := tracing.StartSSHPhase(ctx, "handshake")
+	defer func() { finishHandshake(err) }()
+	handshake := trace.SpanFromContext(handshakeCtx)
 
-	respCh := make(chan connResp)
-
-	// ssh.NewClientConn doesn't take a context, so we need to handle cancelation on our end
-	go func() {
-		conn, chans, reqs, err := ssh.NewClientConn(tcpConn, tcpConn.RemoteAddr().String(), conf)
-		if err != nil {
-			respCh <- connResp{err: err}
-
-			return
-		}
-
-		client := ssh.NewClient(conn, chans, reqs)
-
-		respCh <- connResp{nil, conn, client}
-	}()
-
-	for {
-		select {
-		case <-ctx.Done():
-			finishHandshake(ctx.Err())
-			return ctx.Err()
-		case resp := <-respCh:
-			if resp.err != nil {
-				err = tracing.WithWorkflowErrorFallback(resp.err, tracing.WorkflowErrorSSHHandshake)
-				finishHandshake(err)
-				return err
-			}
-			finishHandshake(nil)
-			c.conn = resp.conn
-			c.Client = resp.client
-
-			return nil
-		}
+	// NewClientConn has no context. Interrupt its I/O on cancellation.
+	stop := context.AfterFunc(ctx, func() { _ = tcpConn.Close() })
+	conn, chans, reqs, err := ssh.NewClientConn(tcpConn, tcpConn.RemoteAddr().String(), conf)
+	var client *ssh.Client
+	if err == nil {
+		client = ssh.NewClient(conn, chans, reqs)
 	}
+
+	// Only hand off the connection if cancellation can no longer close it.
+	if !stop() {
+		if c.attemptID != "" {
+			handshake.SetAttributes(attribute.String("ssh.handshake.close_observed", "local_cancel"))
+		}
+		return ctx.Err()
+	}
+	if err != nil {
+		if c.attemptID != "" {
+			// Do not infer the original closer beyond the local transport.
+			switch {
+			case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+				handshake.SetAttributes(attribute.String("ssh.handshake.close_observed", "read_eof"))
+			case errors.Is(err, net.ErrClosed):
+				handshake.SetAttributes(attribute.String("ssh.handshake.close_observed", "local_closed"))
+			}
+		}
+		return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHHandshake)
+	}
+	c.conn = conn
+	c.Client = client
+
+	return nil
 }
 
 // SessionTarget selects where a session runs on the remote machine.

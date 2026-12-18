@@ -26,6 +26,24 @@ type forkError struct{ error }
 
 func (fe forkError) Unwrap() error { return fe.error }
 
+type separateProcessGroupKey struct{}
+
+// WithSeparateProcessGroup keeps a private agent out of the terminal's
+// foreground group when a subprocess owns Ctrl-C. The agent still exits
+// on EOF from its parent.
+func WithSeparateProcessGroup(ctx context.Context) context.Context {
+	return context.WithValue(ctx, separateProcessGroupKey{}, true)
+}
+
+func agentCommand(ctx context.Context, executable, logFile string) *exec.Cmd {
+	cmd := exec.Command(executable, "agent", "run", logFile)
+	if !Isolated() || ctx.Value(separateProcessGroupKey{}) != nil {
+		cmdutil.SetSysProcAttributes(cmd)
+	}
+
+	return cmd
+}
+
 func StartDaemon(ctx context.Context) (*Client, error) {
 	unlock, err := lock(ctx)
 	if err != nil {
@@ -42,7 +60,7 @@ func StartDaemon(ctx context.Context) (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
-	cmd := exec.Command(flyctl, "agent", "run", logFile)
+	cmd := agentCommand(ctx, flyctl, logFile)
 
 	env := os.Environ()
 	env = append(env, "FLY_NO_UPDATE_CHECK=1")
@@ -61,16 +79,13 @@ func StartDaemon(ctx context.Context) (*Client, error) {
 	cmd.Env = env
 
 	if Isolated() {
-		// Run the agent as a plain child of this invocation instead of a
-		// detached daemon. It holds the read end of its stdin pipe: when this
+		// The private agent holds the read end of its stdin pipe: when this
 		// process exits, the OS closes the write end and the agent shuts
 		// itself down on EOF. The write end stays open until then because
 		// the reaping goroutine below keeps cmd (and its pipes) alive.
 		if _, err := cmd.StdinPipe(); err != nil {
 			return nil, fmt.Errorf("failed creating agent stdin pipe: %w", err)
 		}
-	} else {
-		cmdutil.SetSysProcAttributes(cmd)
 	}
 
 	if err := cmd.Start(); err != nil {

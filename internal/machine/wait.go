@@ -88,6 +88,9 @@ func waitForStartOrStop(ctx context.Context, appName string, machine *fly.Machin
 		default:
 			var flapsErr *flaps.FlapsError
 			isFlapsError := errors.As(err, &flapsErr)
+			if action == "settled" && flapsutil.IsAuthorizationError(err) {
+				return "", err
+			}
 			if version != "" && isTerminalVersionWaitError(err) {
 				return "", err
 			}
@@ -116,9 +119,9 @@ func waitForStartOrStop(ctx context.Context, appName string, machine *fly.Machin
 			if terminalNotFound || (waitingForFirstStart && isFlapsError && flapsErr.ResponseStatusCode == http.StatusConflict) {
 				return "", err
 			}
-			// A settled wait accepts stopped and failed, so a poll timeout only means the version is still in transition.
-			if action != "settled" && strings.Contains(err.Error(), "machine failed to reach desired state") && machine.Config != nil && machine.Config.Restart != nil && machine.Config.Restart.Policy == fly.MachineRestartPolicyNo {
-				if action != "start" || machine.Version == "" || !isFlapsError || flapsErr.ResponseStatusCode != http.StatusRequestTimeout ||
+			// A no-restart policy only affects the start decision. Stops and settled waits can span multiple polls.
+			if action == "start" && strings.Contains(err.Error(), "machine failed to reach desired state") && machine.Config != nil && machine.Config.Restart != nil && machine.Config.Restart.Policy == fly.MachineRestartPolicyNo {
+				if machine.Version == "" || !isFlapsError || flapsErr.ResponseStatusCode != http.StatusRequestTimeout ||
 					flapsErr.Error() != "deadline_exceeded: machine failed to reach desired state, started, currently created" {
 					return "", fmt.Errorf("machine failed to reach desired start state, and restart policy was set to %s restart", machine.Config.Restart.Policy)
 				}

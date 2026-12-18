@@ -82,6 +82,22 @@ mutation CreateApp($input: CreateAppInput!) {
 	}
 }
 
+# fly-go's CreateWireGuardPeer can't ask for a preshared key or read one back.
+mutation AddWireGuardPeerWithPresharedKey($organizationId: ID!, $region: String!, $name: String!, $pubkey: String!, $network: String) {
+	addWireGuardPeer(input: {organizationId: $organizationId, region: $region, name: $name, pubkey: $pubkey, network: $network, psk: true}) {
+		peerip
+		endpointip
+		pubkey
+		presharedKey
+	}
+}
+
+mutation ValidatePostgresAttach($appId: ID!, $postgresClusterAppId: ID!) {
+	attachPostgresCluster(input: {appId: $appId, postgresClusterAppId: $postgresClusterAppId, manualEntry: true, dryRun: true}) {
+		dryRun
+	}
+}
+
 mutation CreateTosAgreement($providerName: String!) {
 	createExtensionTosAgreement(input: {addOnProviderName: $providerName}) {
 		clientMutationId
@@ -338,5 +354,11 @@ query OrgTokenCheckPeriodic {
 			# @genqlient(bind: "string")
 			internalNumericId
 		}
+	}
+}
+
+mutation EnablePostgresConsul($appName: ID!, $region: String!) {
+	enablePostgresConsul(input: {appId: $appName, region: $region}) {
+		consulUrl
 	}
 }

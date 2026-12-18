@@ -5,11 +5,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -19,6 +22,7 @@ import (
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/machine"
+	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -55,6 +59,98 @@ func TestDeployLaunchDoesNotReplayServiceUnavailable(t *testing.T) {
 	}
 }
 
+func TestGreenLaunchConfirmationAfterRequestTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+		want    bool
+	}{
+		{"late visibility", 5 * time.Minute, true},
+		{"short wait", 4 * time.Second, false},
+		{"duplicate tag", 5 * time.Minute, false},
+		{"uncordoned clone", 5 * time.Minute, false},
+		{"denied", 5 * time.Minute, false},
+		{"aborted", 5 * time.Minute, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				posts, reads := 0, 0
+				start := time.Now()
+				aborted := make(chan struct{})
+				client := &mock.FlapsClient{
+					LaunchFunc: func(context.Context, string, fly.LaunchMachineInput) (*fly.Machine, error) {
+						posts++
+
+						return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusRequestTimeout, OriginalError: errors.New("timeout")}
+					},
+					ListFunc: func(_ context.Context, app, _ string) ([]*fly.Machine, error) {
+						require.Equal(t, "app", app)
+						reads++
+						switch tc.name {
+						case "denied":
+							return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusForbidden, OriginalError: errors.New("denied")}
+						case "aborted":
+							close(aborted)
+						}
+						if time.Since(start) < 43*time.Second {
+							return nil, nil
+						}
+						cfg := &fly.MachineConfig{Metadata: map[string]string{flyctlBGLaunchIDMetadataKey: "launch"}}
+						found := []*fly.Machine{{ID: "green", Version: "v1", Cordoned: tc.name != "uncordoned clone", Config: cfg}}
+						if tc.name == "duplicate tag" {
+							found = append(found, &fly.Machine{ID: "other", Config: cfg})
+						}
+
+						return found, nil
+					},
+				}
+				bg := &blueGreen{app: &flaps.App{Name: "app"}, flaps: client, timeout: tc.timeout, aborted: aborted,
+					launchRetryAttempts: 3, launchLookupDelay: 500 * time.Millisecond, launchRetryDelay: 500 * time.Millisecond}
+				m, err := bg.launchGreenMachineWithRetry(t.Context(), &fly.LaunchMachineInput{}, "launch")
+				require.Equal(t, 1, posts)
+				require.LessOrEqual(t, time.Since(start), min(tc.timeout, time.Minute))
+				if tc.want {
+					require.NoError(t, err)
+					require.Equal(t, "green", m.ID)
+				} else {
+					require.Error(t, err)
+					require.Nil(t, m)
+				}
+				if tc.name == "denied" || tc.name == "aborted" {
+					require.Equal(t, 1, reads)
+				}
+			})
+		})
+	}
+}
+
+func TestGreenLaunchOtherAmbiguousResponseKeepsLookupBudget(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		posts, reads := 0, 0
+		client := &mock.FlapsClient{
+			LaunchFunc: func(context.Context, string, fly.LaunchMachineInput) (*fly.Machine, error) {
+				posts++
+				return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusServiceUnavailable, OriginalError: errors.New("unavailable")}
+			},
+			ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
+				reads++
+				if reads == 1 {
+					return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusForbidden, OriginalError: errors.New("denied")}
+				}
+				return []*fly.Machine{{ID: "green", Config: &fly.MachineConfig{Metadata: map[string]string{flyctlBGLaunchIDMetadataKey: "launch"}}}}, nil
+			},
+		}
+		io, _, _, _ := iostreams.Test()
+		bg := &blueGreen{app: &flaps.App{Name: "app"}, flaps: client, io: io, aborted: make(chan struct{}),
+			timeout: 5 * time.Minute, launchRetryAttempts: 3, launchLookupDelay: 500 * time.Millisecond, launchRetryDelay: 500 * time.Millisecond}
+		machine, err := bg.launchGreenMachineWithRetry(t.Context(), &fly.LaunchMachineInput{}, "launch")
+		require.NoError(t, err)
+		require.Equal(t, "green", machine.ID)
+		require.Equal(t, 1, posts)
+		require.Equal(t, 2, reads)
+	})
+}
+
 func TestNew(t *testing.T) {
 	strategy := BlueGreenStrategy(&machineDeployment{}, nil)
 	assert.False(t, strategy.isAborted())
@@ -77,6 +173,8 @@ func TestPrintBlueInspection(t *testing.T) {
 func newBlueGreenStrategy(client flapsutil.FlapsClient, numberOfExistingMachines int) *blueGreen {
 	var machines []*machineUpdateEntry
 	ios, _, _, _ := iostreams.Test()
+	// Concurrent rollout workers share this stream. Output tests install their own writer.
+	ios.ErrOut = io.Discard
 
 	// testImageRef is a stable ImageRef used by test helpers. All machines in
 	// a test share the same image so DetectMultipleImageVersions passes without
@@ -124,6 +222,142 @@ func newBlueGreenStrategy(client flapsutil.FlapsClient, numberOfExistingMachines
 	strategy.teardownRetryDelay = 0
 
 	return strategy
+}
+
+func TestBlueGreenStartWaitWithSkippedMachine(t *testing.T) {
+	// Put the skipped Machine last so earlier workers can finish during the loop.
+	const count = 64
+	client := &mock.FlapsClient{}
+	bg := newBlueGreenStrategy(client, count)
+	t.Cleanup(bg.ctrlcHook.Done)
+	bg.greenMachines = bg.blueMachines
+	skipped := bg.greenMachines[count-1]
+	skipped.launchInput.SkipLaunch = true
+
+	var waits atomic.Int32
+	client.WaitFunc = func(_ context.Context, _, id string, _ ...flaps.WaitOption) error {
+		assert.NotEqual(t, skipped.leasableMachine.Machine().ID, id)
+		waits.Add(1)
+
+		return nil
+	}
+
+	ctx := flapsutil.NewContextWithClient(t.Context(), client)
+	require.NoError(t, bg.WaitForGreenMachinesToBeStarted(ctx))
+	require.Equal(t, int32(count-1), waits.Load())
+}
+
+func TestBlueGreenHealthRead(t *testing.T) {
+	missing := fmt.Errorf("get machine: %w", &flaps.FlapsError{
+		ResponseStatusCode: http.StatusNotFound,
+		OriginalError:      errors.New("lookup missed"),
+	})
+	forbidden := &flaps.FlapsError{ResponseStatusCode: http.StatusForbidden, OriginalError: errors.New("forbidden")}
+	type healthRead struct {
+		err             error
+		status          fly.ConsulCheckStatus
+		waitForDeadline bool
+	}
+	miss := healthRead{err: missing}
+	for _, tc := range []struct {
+		name          string
+		reads         []healthRead
+		timeout       time.Duration
+		parentTimeout time.Duration
+		cancelAfter   time.Duration
+		wantErr       error
+		wantMissing   bool
+	}{
+		{name: "404 then unchecked then critical then passing", reads: []healthRead{miss, {}, {status: fly.Critical}, {status: fly.Passing}}, timeout: 535 * time.Millisecond},
+		{name: "persistent 404", reads: []healthRead{miss, miss, miss}, wantErr: missing, wantMissing: true},
+		{name: "health deadline during retry delay", reads: []healthRead{miss}, timeout: 250 * time.Millisecond, wantErr: ErrWaitTimeout, wantMissing: true},
+		{name: "caller deadline during retry delay", reads: []healthRead{miss}, parentTimeout: 250 * time.Millisecond, wantErr: context.DeadlineExceeded, wantMissing: true},
+		{name: "health deadline during retry GET", reads: []healthRead{miss, {waitForDeadline: true, status: fly.Passing}}, timeout: time.Second, wantErr: ErrWaitTimeout, wantMissing: true},
+		{name: "canceled during retry delay", reads: []healthRead{miss}, cancelAfter: 50 * time.Millisecond, wantErr: context.Canceled},
+		{name: "forbidden", reads: []healthRead{{err: forbidden}}, wantErr: forbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &mockFlapsClient{nextMachineID: 0xa0, leases: map[string]struct{}{"a1": {}}}
+			bg := newBlueGreenStrategy(client, 1)
+			t.Cleanup(bg.ctrlcHook.Done)
+			if tc.timeout != 0 {
+				bg.timeout = tc.timeout
+			}
+
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(flapsutil.NewContextWithClient(t.Context(), client))
+				defer cancel()
+				if tc.parentTimeout != 0 {
+					var stop context.CancelFunc
+					ctx, stop = context.WithTimeout(ctx, tc.parentTimeout)
+					defer stop()
+				}
+				var calls atomic.Int32
+				client.GetFunc = func(readCtx context.Context, appName, id string) (*fly.Machine, error) {
+					i := int(calls.Add(1)) - 1
+					if appName != "test-app" || id != "a1" || i >= len(tc.reads) {
+						return nil, fmt.Errorf("unexpected GET %s/%s (call %d)", appName, id, i+1)
+					}
+					if tc.cancelAfter != 0 {
+						time.AfterFunc(tc.cancelAfter, cancel)
+					}
+					read := tc.reads[i]
+					if read.waitForDeadline {
+						<-readCtx.Done()
+					}
+					if read.err != nil {
+						return nil, read.err
+					}
+					m := &fly.Machine{ID: id}
+					if read.status != "" {
+						m.Checks = []*fly.MachineCheckStatus{{Name: "check1", Status: read.status}}
+					}
+
+					return m, nil
+				}
+				require.NoError(t, bg.CreateGreenMachines(ctx))
+				err := bg.WaitForGreenMachinesToBeHealthy(ctx)
+				require.EqualValues(t, len(tc.reads), calls.Load())
+				if tc.wantErr == nil {
+					require.NoError(t, err)
+					return
+				}
+				require.ErrorIs(t, err, tc.wantErr)
+				if tc.wantMissing {
+					require.ErrorIs(t, err, missing)
+					require.ErrorContains(t, err, "a1")
+					require.ErrorContains(t, err, "lookup missed")
+				}
+			})
+		})
+	}
+}
+
+func TestAllMachinesHealthyNeedsEveryCheckPassing(t *testing.T) {
+	status := func(checks ...fly.ConsulCheckStatus) *fly.HealthCheckStatus {
+		m := &fly.Machine{}
+		for i, s := range checks {
+			m.Checks = append(m.Checks, &fly.MachineCheckStatus{Name: fmt.Sprintf("check%d", i+1), Status: s})
+		}
+
+		return m.AllHealthChecks()
+	}
+	for _, tc := range []struct {
+		name   string
+		states map[string]*fly.HealthCheckStatus
+		want   bool
+	}{
+		{name: "every check passing", states: map[string]*fly.HealthCheckStatus{"a1": status(fly.Passing, fly.Passing), "a2": status(fly.Passing)}, want: true},
+		{name: "one of two checks critical", states: map[string]*fly.HealthCheckStatus{"a1": status(fly.Passing, fly.Critical)}},
+		{name: "one of two checks warning", states: map[string]*fly.HealthCheckStatus{"a1": status(fly.Warning, fly.Passing)}},
+		{name: "one green machine still failing", states: map[string]*fly.HealthCheckStatus{"a1": status(fly.Passing, fly.Passing), "a2": status(fly.Critical, fly.Passing)}},
+		{name: "no results yet", states: map[string]*fly.HealthCheckStatus{"a1": {}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bg := &blueGreen{}
+			require.Equal(t, tc.want, bg.allMachinesHealthy(tc.states))
+		})
+	}
 }
 
 func TestDeploy(t *testing.T) {
@@ -195,6 +429,193 @@ func TestDeploy(t *testing.T) {
 		}
 		assert.True(t, destroyed, "the non-ok blue machine must be destroyed via the flaps API")
 	})
+}
+
+// Teardown re-reads each blue Machine's host status instead of trusting the
+// list from the start of the deploy (superfly/flyctl#6279).
+func TestTeardownUsesCurrentHostStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		listed, fresh fly.HostStatus
+		getErr        bool
+		noLease       bool
+		wantTeardown  bool // cordoned and stopped through the normal path
+	}{
+		{name: "down at list time, back by teardown", listed: fly.HostStatusUnreachable, fresh: fly.HostStatusOk, wantTeardown: true},
+		{name: "ok at list time, down by teardown", listed: fly.HostStatusOk, fresh: fly.HostStatusUnreachable},
+		{name: "read fails keeps listed down", listed: fly.HostStatusUnreachable, getErr: true},
+		{name: "read fails keeps listed ok", listed: fly.HostStatusOk, getErr: true, wantTeardown: true},
+		{name: "back by teardown without a lease", listed: fly.HostStatusUnreachable, fresh: fly.HostStatusOk, noLease: true, wantTeardown: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client := &mockFlapsClient{enforceLeases: true}
+			ctx := flapsutil.NewContextWithClient(context.Background(), client)
+			bg := newBlueGreenStrategy(client, 2)
+			blue := bg.blueMachines[1]
+			m := blue.leasableMachine.Machine()
+			m.HostStatus = tc.listed
+			if !tc.noLease {
+				require.NoError(t, blue.leasableMachine.AcquireLease(ctx, time.Minute))
+			}
+			bg.greenMachines = machineUpdateEntries{}
+			client.GetFunc = func(_ context.Context, _, id string) (*fly.Machine, error) {
+				if id != m.ID {
+					return &fly.Machine{ID: id, HostStatus: fly.HostStatusOk}, nil
+				}
+				if tc.getErr {
+					return nil, errors.New("flaps unavailable")
+				}
+
+				return &fly.Machine{ID: id, HostStatus: tc.fresh}, nil
+			}
+
+			require.NoError(t, bg.tearDownBlueMachines(ctx))
+
+			client.mu.Lock()
+			defer client.mu.Unlock()
+			require.Equal(t, tc.wantTeardown, slices.Contains(client.cordoned, m.ID), "cordoned")
+			require.Equal(t, tc.wantTeardown, slices.Contains(client.stopped, m.ID), "stopped")
+			var nonces []string
+			for _, c := range client.destroyCalls {
+				if c.input.ID == m.ID {
+					nonces = append(nonces, c.nonce)
+				}
+			}
+			// The deploy holds this Machine's lease, so the destroy uses it
+			// whatever the host status (superfly/flyctl#6276).
+			require.Len(t, nonces, 1)
+			// With no lease held, flaps takes the calls without a nonce.
+			require.Equal(t, !tc.noLease, nonces[0] != "", "destroyed with lease nonce")
+		})
+	}
+}
+
+// The deploy leases every listed Machine, including one whose host looked
+// down when the list was taken. Flaps refuses a destroy without that lease's
+// nonce, so the destroy has to use it (superfly/flyctl#6276).
+func TestDeployDestroysLeasedMachineListedOnNonOkHost(t *testing.T) {
+	client := &mockFlapsClient{enforceLeases: true}
+	ctx := flapsutil.NewContextWithClient(context.Background(), client)
+	bg := newBlueGreenStrategy(client, 2)
+	stale := bg.blueMachines[1].leasableMachine.Machine()
+	stale.HostStatus = fly.HostStatusUnreachable
+	stale.ImageRef = fly.MachineImageRef{}
+	for _, entry := range bg.blueMachines {
+		entry.launchInput.ID = entry.leasableMachine.Machine().ID
+		require.NoError(t, entry.leasableMachine.AcquireLease(ctx, time.Minute))
+	}
+
+	require.NoError(t, bg.Deploy(ctx))
+	require.Empty(t, bg.hangingBlueMachines)
+
+	client.mu.Lock()
+	defer client.mu.Unlock()
+	var nonces []string
+	for _, c := range client.destroyCalls {
+		if c.input.ID == stale.ID {
+			nonces = append(nonces, c.nonce)
+		}
+	}
+	require.Equal(t, []string{fmt.Sprintf("%x-lease", stale.ID)}, nonces)
+}
+
+// A lease nonce that flaps refuses on a non-ok host falls back to the
+// unleased force destroy.
+func TestDestroyBlueMachinesFallsBackWithoutRejectedLease(t *testing.T) {
+	client := &mockFlapsClient{}
+	ctx := flapsutil.NewContextWithClient(context.Background(), client)
+	bg := newBlueGreenStrategy(client, 1)
+	m := bg.blueMachines[0].leasableMachine.Machine()
+	m.HostStatus = fly.HostStatusUnreachable
+	bg.blueMachines[0].launchInput.ID = m.ID
+	require.NoError(t, bg.blueMachines[0].leasableMachine.AcquireLease(ctx, time.Minute))
+	calls := 0
+	client.destroyFunc = func(string) error {
+		calls++
+		if calls == 1 {
+			return &flaps.FlapsError{ResponseStatusCode: http.StatusConflict, OriginalError: errors.New("stale nonce")}
+		}
+
+		return nil
+	}
+
+	require.NoError(t, bg.DestroyBlueMachines(ctx))
+	require.Len(t, client.destroyCalls, 2)
+	require.NotEmpty(t, client.destroyCalls[0].nonce)
+	require.Empty(t, client.destroyCalls[1].nonce)
+}
+
+// A transient error on the leased destroy is retried with the lease, not
+// replaced by an unleased destroy that flaps refuses while the lease is held.
+func TestDestroyBlueMachinesRetriesTransientLeasedFailure(t *testing.T) {
+	client := &mockFlapsClient{enforceLeases: true, destroyTransientFailures: 1}
+	ctx := flapsutil.NewContextWithClient(context.Background(), client)
+	bg := newBlueGreenStrategy(client, 1)
+	m := bg.blueMachines[0].leasableMachine.Machine()
+	m.HostStatus = fly.HostStatusUnreachable
+	bg.blueMachines[0].launchInput.ID = m.ID
+	require.NoError(t, bg.blueMachines[0].leasableMachine.AcquireLease(ctx, time.Minute))
+
+	require.NoError(t, bg.DestroyBlueMachines(ctx))
+	require.Empty(t, bg.hangingBlueMachines)
+	require.Len(t, client.destroyCalls, 2)
+	for _, c := range client.destroyCalls {
+		require.NotEmpty(t, c.nonce, "every attempt must carry the lease")
+	}
+}
+
+// A blue Machine left running must fail the deploy, so the failure shows on
+// the deploy that caused it and not on the next one.
+func TestDeployFailsWhenBlueMachineIsNotDestroyed(t *testing.T) {
+	client := &mockFlapsClient{}
+	ctx := flapsutil.NewContextWithClient(context.Background(), client)
+	bg := newBlueGreenStrategy(client, 2)
+	for _, entry := range bg.blueMachines {
+		entry.launchInput.ID = entry.leasableMachine.Machine().ID
+	}
+	client.destroyFunc = func(id string) error {
+		if id == "2" {
+			return &flaps.FlapsError{ResponseStatusCode: http.StatusConflict, OriginalError: errors.New("lease currently held")}
+		}
+
+		return nil
+	}
+
+	err := bg.Deploy(ctx)
+	require.ErrorIs(t, err, ErrDestroyBlueMachines)
+	require.ErrorContains(t, err, "1 blue machine(s) were not destroyed: 2")
+	require.Equal(t, []string{"2"}, bg.hangingBlueMachines)
+	// The new Machines are serving, so rollback must leave them alone.
+	launched := len(client.launchInputs)
+	require.NoError(t, bg.Rollback(ctx, err))
+	require.Len(t, client.launchInputs, launched)
+	for _, c := range client.destroyCalls {
+		require.Contains(t, []string{"1", "2"}, c.input.ID)
+	}
+}
+
+// Ctrl+C stops the host status re-reads instead of waiting out each one.
+func TestRefreshBlueHostStatusStopsOnAbort(t *testing.T) {
+	client := &mockFlapsClient{}
+	bg := newBlueGreenStrategy(client, 20)
+	t.Cleanup(bg.ctrlcHook.Done)
+	bg.maxConcurrent = 1
+	bg.hostStatusTimeout = 10 * time.Second
+	bg.aborted = make(chan struct{})
+	var gets atomic.Int32
+	client.GetFunc = func(ctx context.Context, _, _ string) (*fly.Machine, error) {
+		gets.Add(1)
+		<-ctx.Done()
+
+		return nil, ctx.Err()
+	}
+	start := time.Now()
+	time.AfterFunc(50*time.Millisecond, func() { close(bg.aborted) })
+
+	bg.refreshBlueHostStatus(context.Background())
+
+	require.Less(t, time.Since(start), 2*time.Second)
+	require.EqualValues(t, 1, gets.Load())
 }
 
 func TestDeployResumesPreviousCleanup(t *testing.T) {
@@ -1183,18 +1604,33 @@ func TestBlueTeardownRetriesTransientFailures(t *testing.T) {
 			"blue machines that were successfully destroyed on retry must NOT be reported as hanging")
 	})
 
-	t.Run("Destroy is non-fatal when retries exhaust", func(t *testing.T) {
-		// Force way more failures than the retry budget: destroy must fail
-		// gracefully (adding the machine to hangingBlueMachines), NOT abort
-		// the deploy.
-		client := &mockFlapsClient{destroyTransientFailures: 100}
-		bg := newBlueGreenStrategy(client, 1)
+	t.Run("Destroy reports machines left when retries exhaust", func(t *testing.T) {
+		// Force way more failures than the retry budget for one Machine. The
+		// others must still be destroyed, and the leftover must fail the
+		// deploy rather than exit 0 (superfly/flyctl#6276).
+		client := &mockFlapsClient{}
+		client.destroyFunc = func(id string) error {
+			if id == "1" {
+				return &flaps.FlapsError{ResponseStatusCode: http.StatusRequestTimeout, OriginalError: errors.New("timeout")}
+			}
+
+			return nil
+		}
+		bg := newBlueGreenStrategy(client, 3)
+		for _, entry := range bg.blueMachines {
+			entry.launchInput.ID = entry.leasableMachine.Machine().ID
+		}
 		bg.teardownRetryAttempts = 3
 
 		err := bg.DestroyBlueMachines(ctx)
-		assert.NoError(t, err, "destroy failure must not abort the pool")
-		assert.Len(t, bg.hangingBlueMachines, 1,
+		assert.ErrorContains(t, err, "1 blue machine(s) were not destroyed: 1")
+		assert.Equal(t, []string{"1"}, bg.hangingBlueMachines,
 			"a machine that couldn't be destroyed must be reported to the user for manual cleanup")
+		destroyed := map[string]bool{}
+		for _, c := range client.destroyCalls {
+			destroyed[c.input.ID] = true
+		}
+		assert.True(t, destroyed["2"] && destroyed["3"], "one failed destroy must not stop the others")
 	})
 
 	t.Run("Cordon warns but continues when retries exhaust", func(t *testing.T) {
@@ -1301,6 +1737,296 @@ func TestBlueGreenQuotaRejection(t *testing.T) {
 				want = append(want, fmt.Sprintf("green-%d", n))
 			}
 			assert.ElementsMatch(t, want, destroyed, "destroy exactly the created greens, never a blue")
+		})
+	}
+}
+
+func TestBlueGreenRollbackAfterPlacementFailure(t *testing.T) {
+	placementErr := errors.New("machine placement is still in progress")
+	notFound := &flaps.FlapsError{ResponseStatusCode: http.StatusNotFound, OriginalError: errors.New("404 not found")}
+	client := &mockFlapsClient{}
+	launches := 0
+	client.LaunchFunc = func(_ context.Context, _ string, in fly.LaunchMachineInput) (*fly.Machine, error) {
+		launches++
+		if launches == 5 {
+			// Another deploy in the same second can share the timestamp tag.
+			client.machines = []*fly.Machine{{ID: "other-deploy-green", Config: &fly.MachineConfig{
+				Metadata: map[string]string{
+					fly.MachineConfigMetadataKeyFlyctlBGTag: in.Config.Metadata[fly.MachineConfigMetadataKeyFlyctlBGTag],
+					flyctlBGLaunchIDMetadataKey:             "other-launch",
+				},
+			}}}
+
+			return nil, placementErr
+		}
+
+		return &fly.Machine{ID: fmt.Sprintf("green-%d", launches), Config: in.Config}, nil
+	}
+	client.destroyFunc = func(id string) error {
+		switch id {
+		case "green-2":
+			return notFound
+		case "green-3":
+			return errors.New("lease conflict")
+		}
+
+		return nil
+	}
+	fixture := newBlueGreenStrategy(client, 5)
+	defer fixture.ctrlcHook.Done()
+	var stderr bytes.Buffer
+	fixture.io.ErrOut = &stderr
+	md := &machineDeployment{
+		app: fixture.app, io: fixture.io, colorize: fixture.colorize,
+		flapsClient: client, maxConcurrent: 1,
+	}
+	err := md.updateUsingBlueGreenStrategy(t.Context(), fixture.blueMachines)
+	assert.ErrorIs(t, err, placementErr)
+	assert.ErrorIs(t, err, ErrCreateGreenMachine)
+	var attempted []string
+	for _, call := range client.destroyCalls {
+		attempted = append(attempted, call.input.ID)
+	}
+	assert.Equal(t, []string{"green-1", "green-2", "green-3", "green-4"}, attempted)
+	assert.Contains(t, stderr.String(), "green-2: 404 not found")
+	assert.Contains(t, stderr.String(), "green-3: lease conflict")
+	assert.NotContains(t, stderr.String(), "Deleted machine green-2")
+	assert.NotContains(t, stderr.String(), "Deleted machine green-3")
+	assert.Contains(t, stderr.String(), "Deleted machine green-4")
+}
+
+func TestBlueGreenRollbackCancellation(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	client := &mockFlapsClient{}
+	bg := newBlueGreenStrategy(client, 3)
+	defer bg.ctrlcHook.Done()
+	bg.greenMachines, bg.blueMachines = bg.blueMachines, nil
+	client.destroyFunc = func(string) error {
+		cancel()
+		return ctx.Err()
+	}
+	err := bg.Rollback(ctx, ErrCreateGreenMachine)
+	require.ErrorIs(t, err, context.Canceled)
+	require.Len(t, client.destroyCalls, 1)
+	assert.ErrorContains(t, err, "could not destroy green machine 1: context canceled")
+	assert.ErrorContains(t, err, "skipped green machine 2: context canceled")
+	assert.ErrorContains(t, err, "skipped green machine 3: context canceled")
+}
+
+func TestBlueGreenRollbackAfterTrafficSwitch(t *testing.T) {
+	client := &mockFlapsClient{}
+	bg := newBlueGreenStrategy(client, 1)
+	defer bg.ctrlcHook.Done()
+	bg.greenMachines, bg.blueMachines = bg.blueMachines, nil
+	bg.rollbackLog.canDeleteGreenMachines = false
+	for _, cause := range []error{ErrAborted, ErrCordonBlueMachines, ErrDestroyBlueMachines} {
+		require.NoError(t, bg.Rollback(t.Context(), cause))
+	}
+	assert.Empty(t, client.destroyCalls)
+}
+
+func TestGreenLaunchRollbackAfterTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		timeout time.Duration
+		lookups int
+	}{
+		{"third lookup denied", time.Minute, 3},
+		{"deadline before first lookup", 100 * time.Millisecond, 0},
+		{"lookup deadline", 2 * time.Second, 2},
+		{"no extra wait", 0, 3},
+		{"uncordoned clone without extra wait", 0, 1},
+		{"never visible", time.Minute, 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				launches, lookups := 0, 0
+				var destroyed []string
+				greens := map[string]*fly.Machine{}
+				var clone *fly.Machine
+				client := &mock.FlapsClient{
+					LaunchFunc: func(_ context.Context, _ string, input fly.LaunchMachineInput) (*fly.Machine, error) {
+						launches++
+						if launches >= 3 {
+							if tc.name == "uncordoned clone without extra wait" {
+								clone = &fly.Machine{ID: "clone", Version: "other", Config: input.Config}
+							}
+
+							return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusRequestTimeout, OriginalError: errors.New("timeout")}
+						}
+						id := fmt.Sprintf("green-%d", launches)
+						m := &fly.Machine{ID: id, Version: "initial", Cordoned: true, Config: input.Config}
+						greens[id] = m
+
+						return m, nil
+					},
+					ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
+						lookups++
+						if clone != nil {
+							return []*fly.Machine{clone}, nil
+						}
+						if tc.name == "third lookup denied" && lookups == 3 {
+							return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusForbidden, OriginalError: errors.New("denied")}
+						}
+
+						return nil, nil
+					},
+					GetFunc: func(_ context.Context, _, id string) (*fly.Machine, error) {
+						current := *greens[id]
+						if id == "green-1" {
+							current.Version = "updated"
+						}
+
+						return &current, nil
+					},
+					DestroyFunc: func(_ context.Context, _ string, input fly.RemoveMachineInput, _ string) error {
+						destroyed = append(destroyed, input.ID)
+
+						return nil
+					},
+				}
+				ios, _, _, _ := iostreams.Test()
+				bg := &blueGreen{app: &flaps.App{Name: "app"}, flaps: client, io: ios, colorize: ios.ColorScheme(),
+					timeout: tc.timeout, maxConcurrent: 1, launchRetryAttempts: 3,
+					launchLookupDelay: 500 * time.Millisecond, launchRetryDelay: 500 * time.Millisecond}
+				for range 3 {
+					input := &fly.LaunchMachineInput{Config: &fly.MachineConfig{Metadata: map[string]string{}}}
+					bg.blueMachines = append(bg.blueMachines, &machineUpdateEntry{launchInput: input})
+				}
+				err := bg.CreateGreenMachines(t.Context())
+				require.Error(t, err)
+				require.Equal(t, 3, launches)
+				require.Equal(t, tc.lookups, lookups)
+				err = bg.Rollback(t.Context(), errors.Join(err, ErrCreateGreenMachine))
+				require.Equal(t, []string{"green-2"}, destroyed)
+				require.ErrorContains(t, err, "green machine green-1 changed")
+			})
+		})
+	}
+}
+
+// The extra lookup window can outlast the blue leases. Verify the entire
+// blue set before any green takes traffic, even if its own blue is current.
+func TestLateGreenLaunchRequiresOriginalBlueLeases(t *testing.T) {
+	for _, tc := range []string{"held", "other owner", "new version", "expired during checks", "missing", "denied", "early lookup", "green updated", "green uncordoned", "tag removed", "green deleted"} {
+		t.Run(tc, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ios, _, _, _ := iostreams.Test()
+				var ready, reads atomic.Int32
+				lists := 0
+				cfg := &fly.MachineConfig{Metadata: map[string]string{flyctlBGLaunchIDMetadataKey: "launch"}}
+				green := fly.Machine{ID: "green", Version: "new", Cordoned: true, Config: cfg}
+				var destroyed []string
+				client := &mock.FlapsClient{
+					LaunchFunc: func(context.Context, string, fly.LaunchMachineInput) (*fly.Machine, error) {
+						return nil, &flaps.FlapsError{ResponseStatusCode: http.StatusRequestTimeout, OriginalError: errors.New("timeout")}
+					},
+					ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
+						lists++
+						if lists < 4 && tc != "early lookup" {
+							return nil, nil
+						}
+
+						return []*fly.Machine{&green}, nil
+					},
+					GetFunc: func(_ context.Context, app, id string) (*fly.Machine, error) {
+						current := green
+						if app != "app" || id != green.ID {
+							return nil, errors.New("wrong green target")
+						}
+						switch tc {
+						case "green updated":
+							current.Version = "newer"
+						case "green uncordoned":
+							current.Cordoned = false
+						case "tag removed":
+							current.Config = &fly.MachineConfig{}
+						case "green deleted":
+							return nil, flaps.ErrFlapsNotFound
+						}
+
+						return &current, nil
+					},
+					DestroyFunc: func(_ context.Context, _ string, input fly.RemoveMachineInput, _ string) error {
+						destroyed = append(destroyed, input.ID)
+
+						return nil
+					},
+					FindLeaseFunc: func(ctx context.Context, app, id string) (*fly.MachineLease, error) {
+						reads.Add(1)
+						data := &fly.MachineLeaseData{Nonce: id + "-nonce", Version: "old", ExpiresAt: time.Now().Add(time.Minute).Unix()}
+						if tc == "expired during checks" {
+							if id == "first" {
+								data.ExpiresAt = time.Now().Add(time.Second).Unix()
+							} else {
+								time.Sleep(2 * time.Second)
+							}
+						}
+						if app != "app" || (id != "first" && id != "second") {
+							return nil, errors.New("wrong lease target")
+						}
+						if tc == "other owner" && id == "first" {
+							// Canceling a sibling read must not classify the deploy as interrupted.
+							<-ctx.Done()
+
+							return nil, ctx.Err()
+						}
+						if id == "second" {
+							switch tc {
+							case "other owner":
+								data.Nonce = "other"
+							case "new version":
+								data.Version = "changed"
+							case "missing":
+								return nil, nil
+							case "denied":
+								return nil, errors.New("forbidden")
+							}
+						}
+
+						return &fly.MachineLease{Status: "success", Data: data}, nil
+					},
+					UncordonFunc: func(context.Context, string, string, string) error {
+						ready.Add(1)
+
+						return nil
+					},
+				}
+				bg := &blueGreen{app: &flaps.App{Name: "app"}, flaps: client, io: ios, colorize: ios.ColorScheme(), timeout: time.Minute,
+					maxConcurrent: 2, uncordonRetryAttempts: 1, launchRetryAttempts: 3, launchLookupDelay: 500 * time.Millisecond, launchRetryDelay: 500 * time.Millisecond}
+				for _, id := range []string{"first", "second"} {
+					m := &fly.Machine{ID: id, Version: "old", LeaseNonce: id + "-nonce"}
+					bg.blueMachines = append(bg.blueMachines, &machineUpdateEntry{leasableMachine: machine.NewLeasableMachine(client, ios, "app", m, false)})
+				}
+				input := &fly.LaunchMachineInput{Config: cfg}
+				m, err := bg.launchGreenMachineWithRetry(t.Context(), input, "launch")
+				require.NoError(t, err)
+				bg.greenMachines = machineUpdateEntries{{leasableMachine: machine.NewLeasableMachine(client, ios, "app", m, false), launchInput: input}}
+				err = bg.MarkGreenMachinesAsReadyForTraffic(t.Context())
+				if tc == "held" || tc == "early lookup" {
+					require.NoError(t, err)
+					require.EqualValues(t, 1, ready.Load())
+					if tc == "held" {
+						require.EqualValues(t, 2, reads.Load())
+					} else {
+						require.Zero(t, reads.Load())
+					}
+				} else {
+					require.Error(t, err)
+					require.NotErrorIs(t, err, context.Canceled)
+					require.Zero(t, ready.Load())
+					rollbackErr := bg.Rollback(t.Context(), ErrMarkReadyForTraffic)
+					switch tc {
+					case "green updated", "green uncordoned", "tag removed", "green deleted":
+						require.Error(t, rollbackErr)
+						require.Empty(t, destroyed)
+					default:
+						require.NoError(t, rollbackErr)
+						require.Equal(t, []string{"green"}, destroyed)
+					}
+				}
+			})
 		})
 	}
 }

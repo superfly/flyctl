@@ -26,9 +26,9 @@ func statusText(status gql.BillingStatus) string {
 	case gql.BillingStatusCurrent:
 		return "Current"
 	case gql.BillingStatusTrialActive:
-		return "Starter Credit"
+		return "Welcome Credit"
 	case gql.BillingStatusTrialEnded:
-		return "Starter Credit ended: add a card or buy credit"
+		return "Welcome Credit ended: add a card or buy credit"
 	case gql.BillingStatusSourceRequired:
 		return "Payment method required"
 	case gql.BillingStatusPastDue, gql.BillingStatusDelinquent:

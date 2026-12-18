@@ -139,30 +139,42 @@ func depotBuild(ctx context.Context, streams *iostreams.IOStreams, opts ImageOpt
 
 type depotBuildAttemptFunc func(context.Context, *iostreams.IOStreams, ImageOptions, string, *build, depotBuilderScope, time.Duration) (*DeploymentImage, bool, error)
 
-type depotTLSHandshakeEOFFallbackError struct {
+type depotFallbackError struct {
 	err error
 }
 
-func (e *depotTLSHandshakeEOFFallbackError) Error() string { return e.err.Error() }
-func (e *depotTLSHandshakeEOFFallbackError) Unwrap() error { return e.err }
+func (e *depotFallbackError) Error() string { return e.err.Error() }
+func (e *depotFallbackError) Unwrap() error { return e.err }
 
-func isDepotTLSHandshakeEOFFallback(err error) bool {
-	var fallbackErr *depotTLSHandshakeEOFFallbackError
+func isDepotFallbackError(err error) bool {
+	var fallbackErr *depotFallbackError
 
 	return errors.As(err, &fallbackErr)
 }
 
 func depotBuildWithAttempt(ctx context.Context, streams *iostreams.IOStreams, opts ImageOptions, dockerfilePath string, buildState *build, scope depotBuilderScope, provisionTimeout time.Duration, attempt depotBuildAttemptFunc) (*DeploymentImage, error) {
+	if opts.DepotProgress == nil {
+		opts.DepotProgress = new(DepotProgress)
+	}
 	image, retryable, err := attempt(ctx, streams, opts, dockerfilePath, buildState, scope, provisionTimeout)
-	if !retryable || contextEnded(ctx) {
+	retrying := retryable && !contextEnded(ctx)
+	recordDepotAttempt(ctx, 1, err, retryable, retrying)
+	if !retrying {
 		return image, err
 	}
-	firstAttemptTLSHandshakeEOF := buildState.BuilderMeta.DepotConnectionStage == "tls_handshake" && isDepotTLSHandshakeEOF(err)
+	firstStage := buildState.BuilderMeta.DepotConnectionStage
+	firstErr := err
 
 	fmt.Fprintln(streams.ErrOut, "Retrying the image build once with a fresh Depot build...")
-	image, _, err = attempt(ctx, streams, opts, dockerfilePath, buildState, scope, provisionTimeout)
-	if firstAttemptTLSHandshakeEOF && buildState.BuilderMeta.DepotConnectionStage == "tls_handshake" && isDepotTLSHandshakeEOF(err) {
-		err = &depotTLSHandshakeEOFFallbackError{err: err}
+	image, retryable, err = attempt(ctx, streams, opts, dockerfilePath, buildState, scope, provisionTimeout)
+	recordDepotAttempt(ctx, 2, err, retryable, false)
+	// Once a worker reached readiness the first attempt may have run customer build steps.
+	acquireDeadline := firstStage != "ready" && errors.Is(err, errDepotWorkerDeadline)
+	bothHandshakes := firstStage == "tls_handshake" && buildState.BuilderMeta.DepotConnectionStage == "tls_handshake"
+	repeatedEOF := isDepotTLSHandshakeEOF(firstErr) && isDepotTLSHandshakeEOF(err)
+	repeatedReset := isDepotTLSResetTimeout(firstErr) && isDepotTLSResetTimeout(err)
+	if acquireDeadline || (bothHandshakes && (repeatedEOF || repeatedReset)) {
+		err = &depotFallbackError{err: err}
 	}
 
 	return image, err
@@ -172,7 +184,6 @@ func depotBuildAttempt(ctx context.Context, streams *iostreams.IOStreams, opts I
 	ctx, span := tracing.GetTracer().Start(ctx, "depot_build", trace.WithAttributes(opts.ToSpanAttributes()...))
 	defer func() {
 		if retErr != nil {
-			streams.StopProgressIndicator()
 			tracing.RecordErrorEvent(ctx, span, retErr)
 		}
 		span.End()
@@ -182,15 +193,6 @@ func depotBuildAttempt(ctx context.Context, streams *iostreams.IOStreams, opts I
 	buildState.SetBuilderMetaPart1(depotBuilderType, "", "")
 	buildState.BuilderMeta.DepotAcquisitionTarget = ""
 
-	{
-		msg := "Waiting for depot builder...\n"
-		if streams.IsInteractive() {
-			streams.StartProgressIndicatorMsg(msg)
-		} else {
-			fmt.Fprintln(streams.ErrOut, msg)
-		}
-	}
-
 	// The provisioning deadline covers setup. The image build uses the parent context.
 	provisionCtx, cancel := context.WithTimeoutCause(ctx, provisionTimeout, fmt.Errorf("provisioning Depot builder: %w", context.DeadlineExceeded))
 	defer cancel()
@@ -199,7 +201,8 @@ func depotBuildAttempt(ctx context.Context, streams *iostreams.IOStreams, opts I
 	// Start its cleanup budget at the end of this attempt, after a potentially long solve.
 	finishCtx, cancelFinish := context.WithCancel(context.WithoutCancel(ctx))
 	defer cancelFinish()
-	buildkit, build, buildErr := initBuilder(provisionCtx, finishCtx, buildState, opts.AppName, streams, scope)
+	stage, stop := opts.DepotProgress.start(provisionCtx, streams)
+	buildkit, build, buildErr := initBuilder(provisionCtx, finishCtx, buildState, opts.AppName, stage, scope)
 	if build != nil {
 		if build.ID != "" {
 			span.SetAttributes(attribute.String("depot.build.id", build.ID))
@@ -211,6 +214,7 @@ func depotBuildAttempt(ctx context.Context, streams *iostreams.IOStreams, opts I
 		}()
 	}
 	if buildErr != nil {
+		stop()
 		tracing.RecordCancellation(provisionCtx, span)
 		return nil, true, buildErr
 	}
@@ -224,13 +228,13 @@ func depotBuildAttempt(ctx context.Context, streams *iostreams.IOStreams, opts I
 	span.AddEvent("connecting to buildkit")
 	var buildkitClient *client.Client
 	var hostname string
+	stage("Connecting to the Depot worker...")
 	buildkitClient, hostname, buildErr = buildkit.connect(provisionCtx, buildState.BuilderMeta)
+	stop()
 	if buildErr != nil {
 		tracing.RecordCancellation(provisionCtx, span)
-		return nil, true, errors.Wrap(buildErr, "connecting to Depot builder")
+		return nil, !errors.Is(buildErr, errDepotProxyForbidden), errors.Wrap(buildErr, "connecting to Depot builder")
 	}
-
-	streams.StopProgressIndicator()
 
 	tb := render.NewTextBlock(ctx, "Building image with Depot")
 	link := streams.CreateLink("build: ", build.BuildURL)
@@ -259,8 +263,20 @@ func isDepotConnectionLoss(err error) bool {
 		return false
 	}
 
-	return st.Code() == codes.Unavailable && isDepotStatusConnectionLoss(st.Message()) ||
-		st.Code() == codes.Canceled && strings.HasSuffix(st.Message(), ": Canceled: grpc: the client connection is closing")
+	if st.Code() == codes.Unavailable {
+		return isDepotStatusConnectionLoss(st.Message())
+	}
+	if st.Code() != codes.Canceled {
+		return false
+	}
+
+	switch st.Message() {
+	case "grpc: the client connection is closing",
+		"rpc error: code = Canceled desc = grpc: the client connection is closing":
+		return true
+	default:
+		return strings.HasSuffix(st.Message(), ": Canceled: grpc: the client connection is closing")
+	}
 }
 
 func isDepotStatusConnectionLoss(message string) bool {
@@ -298,13 +314,12 @@ func recordDepotAcquisition(meta *uiex.BuilderMeta, serverName string) {
 
 // initBuilder acquires a Depot machine using a new build record.
 // The caller must finish the build record even if acquiring the machine fails.
-func initBuilder(ctx, finishCtx context.Context, buildState *build, appName string, streams *iostreams.IOStreams, builderScope depotBuilderScope) (m *depotWorker, b *depotbuild.Build, retErr error) {
+func initBuilder(ctx, finishCtx context.Context, buildState *build, appName string, stage func(string), builderScope depotBuilderScope) (m *depotWorker, b *depotbuild.Build, retErr error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "init_depot_build")
 	buildState.BuilderMeta.DepotConnectionStage = "ensure_builder"
 
 	defer func() {
 		if retErr != nil {
-			streams.StopProgressIndicator()
 			tracing.RecordErrorEvent(ctx, span, retErr)
 			buildState.BuilderMeta.DepotConnectionOutcome = depotConnectOutcome(ctx, retErr)
 		}
@@ -336,6 +351,7 @@ func initBuilder(ctx, finishCtx context.Context, buildState *build, appName stri
 	span.AddEvent("Acquiring Depot machine")
 	buildState.BuilderMeta.DepotConnectionStage = "acquire"
 
+	stage("Waiting for a Depot worker...")
 	machine, err := acquireDepotWorker(ctx, build.ID, build.Token)
 
 	return machine, &build, err
@@ -385,6 +401,7 @@ func buildImageOnce(ctx context.Context, buildkitClient *client.Client, opts Ima
 	}
 
 	ch := make(chan *client.SolveStatus)
+	buildCtx := ctx
 	eg, ctx := errgroup.WithContext(ctx)
 	eg.Go(func() error {
 		solverOptions := client.SolveOpt{
@@ -424,7 +441,7 @@ func buildImageOnce(ctx context.Context, buildkitClient *client.Client, opts Ima
 			secretsprovider.FromMap(secrets),
 		)
 
-		res, err = buildkitClient.Solve(ctx, nil, solverOptions, ch)
+		res, err = buildkitClient.Solve(withSolveContexts(ctx, buildCtx), nil, solverOptions, ch)
 
 		return err
 	})

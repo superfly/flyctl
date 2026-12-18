@@ -85,13 +85,13 @@ func runScaleCount(ctx context.Context) error {
 		return !slices.Contains(processNames, x)
 	})
 	if len(unknownNames) > 0 {
-		return fmt.Errorf(
+		return tracing.MachineFailureSite(ctx, "scale.process_group", fmt.Errorf(
 			"Attempting to scale unknown process groups %v but valid names are %v.\n"+
 				" Use `fly scale count COUNT --process-group=NAME` \n"+
 				" or multi group syntax `fly scale count NAME1=COUNT1 NAME2=COUNT2 ...`",
 			unknownNames,
 			processNames,
-		)
+		))
 	}
 
 	maxPerRegion := flag.GetInt(ctx, "max-per-region")

@@ -11,9 +11,11 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 
+	"github.com/dustin/go-humanize"
 	"github.com/google/shlex"
 	"github.com/spf13/cobra"
 	sprites "github.com/superfly/sprites-go"
@@ -59,15 +61,27 @@ Relative remote paths are resolved against ` + remoteHome + `.
 type remotePath struct {
 	sprite *sprites.Sprite
 	path   string
+
+	// sprites2 is set when the sprite runs on Sprites 2, which can write
+	// files but not stat, list or read them.
+	sprites2 bool
 }
 
-func (r remotePath) fs() sprites.FS {
-	return r.sprite.FilesystemAt(remoteHome)
+// fs returns the sprite's filesystem. On Sprites 2 its reads run as
+// commands in the sprite; see execReadFS.
+func (r remotePath) fs(ctx context.Context) sprites.FS {
+	fsys := r.sprite.FilesystemAt(remoteHome)
+	if r.sprites2 {
+		return &execReadFS{FS: fsys, ctx: ctx, sprite: r.sprite}
+	}
+
+	return fsys
 }
 
 // parseRemotePath splits an optional "<sprite>:" prefix off a remote path. A
 // path without one uses the command's target sprite, which is resolved once
-// and only when needed.
+// and only when needed. Each sprite is looked up once to see whether it runs
+// on Sprites 2.
 func parseRemotePaths(ctx context.Context, s *session, args []string) ([]remotePath, error) {
 	paths := make([]remotePath, len(args))
 
@@ -89,6 +103,23 @@ func parseRemotePaths(ctx context.Context, s *session, args []string) ([]remoteP
 		}
 
 		paths[i] = remotePath{sprite: fallback, path: arg}
+	}
+
+	backends := map[string]bool{}
+
+	for i := range paths {
+		name := paths[i].sprite.Name()
+
+		sprites2, ok := backends[name]
+		if !ok {
+			// A failed lookup leaves the file API in use, so the command
+			// reports its own error, such as a rejected token.
+			backend, err := s.spriteBackend(ctx, name)
+			sprites2 = err == nil && backend == "sprites_2"
+			backends[name] = sprites2
+		}
+
+		paths[i].sprites2 = sprites2
 	}
 
 	return paths, nil
@@ -122,7 +153,7 @@ func runFileEdit(ctx context.Context, s *session) error {
 	}
 
 	target := targets[0]
-	fsys := target.fs()
+	fsys := target.fs(ctx)
 
 	info, err := fsys.Stat(target.path)
 	if err != nil {
@@ -166,7 +197,7 @@ func runFileEdit(ctx context.Context, s *session) error {
 	}
 
 	if err := fsys.WriteFileContext(ctx, target.path, edited, info.Mode()); err != nil {
-		return fmt.Errorf("failed to upload %s: %w", target.path, err)
+		return uploadError(err, "", target.path, len(edited))
 	}
 
 	fmt.Fprintf(ios.Out, "Updated %s\n", target.path)
@@ -352,7 +383,7 @@ func runFilePush(ctx context.Context, s *session) error {
 	}
 
 	target := targets[0]
-	fsys := target.fs()
+	fsys := target.fs(ctx)
 
 	// Uploads create missing directories, so without --parents check that the
 	// directory the files go into is really there rather than silently
@@ -432,7 +463,7 @@ func runFilePush(ctx context.Context, s *session) error {
 }
 
 func pushDir(ctx context.Context, log *transferLog, target remotePath, localDir, remoteDir string) error {
-	fsys := target.fs()
+	fsys := target.fs(ctx)
 
 	// The source may be a symlink to a directory. WalkDir doesn't follow a
 	// symlinked root, so walk what it resolves to. Links inside it are
@@ -491,11 +522,30 @@ func pushDir(ctx context.Context, log *transferLog, target remotePath, localDir,
 	for dir := range empty {
 		dirs = append(dirs, dir)
 	}
+	sort.Strings(dirs)
+
+	// The directories go to xargs on stdin, NUL-separated, rather than as
+	// arguments: Sprites 2 takes at most 128 arguments to a command and also
+	// limits how long its request URL can be, and a tree can have any number
+	// of empty directories.
+	var list bytes.Buffer
+	for _, dir := range dirs {
+		list.WriteString(dir)
+		list.WriteByte(0)
+	}
 
 	// The file API has no way to make a directory without putting a file in
-	// it, so run mkdir in the sprite.
-	mkdir := target.sprite.CommandContext(ctx, "mkdir", append([]string{"-p", "--"}, dirs...)...)
+	// it, so run mkdir in the sprite. Sprites 2 writes files, and the
+	// directories it makes for them, as root, while commands run as the
+	// sprite user, so there mkdir needs sudo.
+	args := []string{"xargs", "-0", "-r", "mkdir", "-p", "--"}
+	if target.sprites2 {
+		args = append([]string{"sudo", "-n"}, args...)
+	}
+
+	mkdir := target.sprite.CommandContext(ctx, args[0], args[1:]...)
 	mkdir.Dir = remoteHome
+	mkdir.Stdin = &list
 
 	if output, err := mkdir.CombinedOutput(); err != nil {
 		return fmt.Errorf("failed to create empty directories in the sprite: %w: %s", err, strings.TrimSpace(string(output)))
@@ -534,18 +584,64 @@ func pushFile(ctx context.Context, log *transferLog, fsys sprites.FS, local, rem
 		return err
 	}
 
+	if e, ok := fsys.(*execReadFS); ok && info.Size() > maxFileWrite {
+		if err := e.pushLarge(ctx, local, remote, info); err != nil {
+			return uploadError(err, local, remote, int(info.Size()))
+		}
+
+		log.copied(remote)
+
+		return nil
+	}
+
 	data, err := os.ReadFile(local)
 	if err != nil {
 		return err
 	}
 
 	if err := writeFileWithRetry(ctx, fsys, remote, data, info.Mode().Perm()); err != nil {
-		return fmt.Errorf("failed to upload %s to %s: %w", local, remote, err)
+		return uploadError(err, local, remote, len(data))
 	}
 
 	log.copied(remote)
 
 	return nil
+}
+
+func uploadError(err error, local, remote string, size int) error {
+	var apiErr *sprites.APIError
+	// A structured message replaces the SDK's HTTP status. Leave legacy
+	// string errors, which have no code, as they were.
+	if errors.As(err, &apiErr) && apiErr.ErrorCode != "" && apiErr.StatusCode != 0 {
+		status := fmt.Sprintf("HTTP %d", apiErr.StatusCode)
+		if !strings.Contains(apiErr.Message, status) {
+			err = fmt.Errorf("%w (%s)", err, status)
+		}
+	}
+
+	if apiErr == nil || apiErr.ErrorCode != sprites.ErrCodeFileTooLarge {
+		if local == "" {
+			return fmt.Errorf("failed to upload %s: %w", remote, err)
+		}
+
+		return fmt.Errorf("failed to upload %s to %s: %w", local, remote, err)
+	}
+
+	// The SDK's PathError already names the destination.
+	if local != "" {
+		err = fmt.Errorf("failed to upload %s: %w", local, err)
+	}
+
+	if apiErr.RequestID != "" {
+		err = fmt.Errorf("%w\nfly-request-id: %s", err, apiErr.RequestID)
+	}
+
+	reason := fmt.Sprintf("The file is %s bytes", humanize.Comma(int64(size)))
+	if apiErr.MaxBytes > 0 {
+		reason += fmt.Sprintf(" and this write accepts at most %s bytes", humanize.Comma(apiErr.MaxBytes))
+	}
+
+	return flyerr.WithSuggestion(err, reason+". Compress the file or split it into smaller parts and reassemble them on the Sprite.")
 }
 
 func writeFileWithRetry(ctx context.Context, fsys sprites.FS, remote string, data []byte, perm fs.FileMode) error {
@@ -657,7 +753,7 @@ func runFilePull(ctx context.Context, s *session) error {
 	skipped := 0
 
 	for _, source := range sources {
-		fsys := source.fs()
+		fsys := source.fs(ctx)
 
 		info, err := fsys.Stat(source.path)
 		if err != nil {

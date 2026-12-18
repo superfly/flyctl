@@ -97,7 +97,9 @@ func TestDepotFailureReporting(t *testing.T) {
 			listener, err := net.Listen("tcp", "127.0.0.1:0")
 			require.NoError(t, err)
 			done := make(chan struct{})
-			canceled := ctx.Done()
+			// Keep stalled handshakes open until depotBuild has returned.
+			// Closing on ctx.Done races gRPC cancellation with a real TLS EOF.
+			release := make(chan struct{})
 			go func() {
 				defer close(done)
 				for {
@@ -117,12 +119,12 @@ func TestDepotFailureReporting(t *testing.T) {
 						if tc.name == "cancel_handshake" {
 							cancel()
 						}
-						<-canceled
+						<-release
 						conn.Close()
 					}
 				}
 			}()
-			defer func() { listener.Close(); <-done }()
+			defer func() { listener.Close(); close(release); <-done }()
 
 			connection := activeConnection("tcp://"+listener.Addr().String(), "82d1104c0034d8", certPEM, keyPEM)
 			if tc.name == "acquire_timeout" {
@@ -332,6 +334,37 @@ func TestDepotSDKReadinessRetry(t *testing.T) {
 				require.Equal(t, "ready", meta.DepotConnectionStage)
 				require.Equal(t, "success", meta.DepotConnectionOutcome)
 			}
+		})
+	}
+}
+
+func TestDepotProxyRefusalAfterContextEnds(t *testing.T) {
+	refusal := status.Error(codes.Unavailable, `connection error: desc = "transport: Error while dialing: builder proxy CONNECT returned HTTP 403"`)
+	for _, tc := range []struct {
+		outcome string
+		want    error
+	}{
+		{"canceled", context.Canceled},
+		{"deadline_exceeded", context.DeadlineExceeded},
+	} {
+		t.Run(tc.outcome, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				meta := &uiex.BuilderMeta{}
+				_, _, err := connectDepotSDK(ctx, func(ctx context.Context) (*client.Client, error) {
+					if tc.want == context.Canceled {
+						cancel()
+					}
+					<-ctx.Done()
+
+					return nil, fmt.Errorf("failed to list workers: %w", refusal)
+				}, meta)
+				require.ErrorIs(t, err, tc.want)
+				require.ErrorIs(t, err, errDepotProxyForbidden)
+				require.Equal(t, "tcp_connect", meta.DepotConnectionStage)
+				require.Equal(t, tc.outcome, meta.DepotConnectionOutcome)
+			})
 		})
 	}
 }

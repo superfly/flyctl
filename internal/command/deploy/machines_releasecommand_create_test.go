@@ -343,7 +343,7 @@ func TestAcquireRecoveredReleaseCommandLeaseWaitsForLaunchLease(t *testing.T) {
 	require.NoError(t, err)
 
 	md := machineDeployment{app: &flaps.App{Name: "test-app"}, flapsClient: client}
-	lease, err := md.acquireRecoveredReleaseCommandLease(t.Context(), "release-fixture", 120)
+	lease, err := md.acquireLeaseAfterLostLaunch(t.Context(), "release-fixture", 120)
 	require.NoError(t, err)
 	require.Equal(t, "recovered", lease.Data.Nonce)
 	require.Equal(t, 3, attempts)

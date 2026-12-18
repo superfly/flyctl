@@ -100,6 +100,7 @@ func WorkflowPhase(ctx context.Context, name string, run func(context.Context) e
 func finishWorkflowSpan(ctx context.Context, span trace.Span, err error) {
 	defer span.End()
 	if err != nil {
+		recordReturnedError(ctx, span, err)
 		recordWireGuardFailure(span, err)
 		code := WorkflowErrorCodeFor(err)
 		span.SetAttributes(attribute.String("workflow.error.code", code.String()))

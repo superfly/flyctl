@@ -395,11 +395,14 @@ func TestRunMachineStartStoppingReplay(t *testing.T) {
 		underLeaseState, underLeaseVersion, afterRetryVersion string
 		retryError                                            string
 		waitError                                             error
-		batch, noWait, cancelRetry                            bool
-		retryStopping                                         int
+		batch, noWait, cancelRetry, slowStop                  bool
+		retryStopping, retryStatus                            int
 		wantReads, wantWaits, wantStarts                      int
 	}{
 		{name: "default starts after stop", state: "stopped", version: "v1", noWait: true, wantReads: 2, wantWaits: 1, wantStarts: 2},
+		{name: "start finishes after stop wait deadline", state: "stopped", version: "v1", slowStop: true, noWait: true, wantReads: 2, wantWaits: 1, wantStarts: 2},
+		{name: "late 503 does not replay start", state: "stopped", version: "v1", slowStop: true, retryStatus: 503, retryError: "upstream unavailable", noWait: true, wantError: "upstream unavailable", wantReads: 2, wantWaits: 1, wantStarts: 2},
+		{name: "late stopping refusal ends polling", state: "stopped", version: "v1", slowStop: true, retryStopping: 1, noWait: true, wantError: context.DeadlineExceeded.Error(), wantReads: 2, wantWaits: 1, wantStarts: 2},
 		{name: "stop FSM refusal", state: "stopped", version: "v1", startError: "machine still stopping, refusing to start", noWait: true, wantReads: 2, wantWaits: 1, wantStarts: 2},
 		{name: "stop FSM still running", state: "stopped", version: "v1", startError: "machine still stopping, refusing to start", retryStopping: 2, noWait: true, wantReads: 4, wantWaits: 1, wantStarts: 4},
 		{name: "version changes while stop FSM runs", state: "stopped", version: "v1", startError: "machine still stopping, refusing to start", afterRetryVersion: "v2", retryStopping: 1, noWait: true, wantError: "changed version", wantReads: 3, wantWaits: 1, wantStarts: 2},
@@ -408,7 +411,7 @@ func TestRunMachineStartStoppingReplay(t *testing.T) {
 		{name: "same version started after batch release", state: "started", version: "v1", batch: true, wantReads: 2, wantWaits: 1, wantStarts: 1},
 		{name: "started before reacquisition", state: "stopped", version: "v1", underLeaseState: "started", noWait: true, wantReads: 2, wantWaits: 1, wantStarts: 1},
 		{name: "changed before retry", state: "stopped", version: "v1", underLeaseVersion: "v2", noWait: true, wantError: "changed version", wantReads: 2, wantWaits: 1, wantStarts: 1},
-		{name: "retry rate limited", state: "stopped", version: "v1", retryError: "resource_exhausted: rate limit exceeded", noWait: true, wantError: "rate limit exceeded", wantReads: 2, wantWaits: 1, wantStarts: 2},
+		{name: "retry rate limited", state: "stopped", version: "v1", retryStatus: 429, retryError: "resource_exhausted: rate limit exceeded", noWait: true, wantError: "rate limit exceeded", wantReads: 2, wantWaits: 1, wantStarts: 2},
 		{name: "successor started", state: "started", version: "v2", wantError: refusal, wantReads: 1, wantWaits: 1, wantStarts: 1},
 		{name: "ordinary stop times out", waitError: context.DeadlineExceeded, wantError: refusal, wantWaits: 1, wantStarts: 1},
 		{name: "cancel during wait", waitError: context.Canceled, wantError: context.Canceled.Error(), wantWaits: 1, wantStarts: 1},
@@ -480,6 +483,9 @@ func TestRunMachineStartStoppingReplay(t *testing.T) {
 							require.True(t, holds[id])
 							require.Equal(t, []string{"started"}, r.URL.Query()["state"])
 						}
+						if tc.slowStop && waits == 0 {
+							time.Sleep(59 * time.Second)
+						}
 						waits++
 						switch tc.waitError {
 						case context.Canceled:
@@ -500,8 +506,15 @@ func TestRunMachineStartStoppingReplay(t *testing.T) {
 					case "POST start":
 						require.True(t, holds[id])
 						starts[id]++
-						if starts[id] == 2 && tc.retryError != "" {
-							status, body = 429, fmt.Sprintf(`{"error":%q}`, tc.retryError)
+						if starts[id] == 2 && tc.slowStop {
+							select {
+							case <-time.After(2 * time.Second):
+							case <-r.Context().Done():
+								return nil, r.Context().Err()
+							}
+						}
+						if starts[id] == 2 && tc.retryStatus != 0 {
+							status, body = tc.retryStatus, fmt.Sprintf(`{"error":%q}`, tc.retryError)
 							break
 						}
 						if starts[id] > 1 && starts[id] <= 1+tc.retryStopping {

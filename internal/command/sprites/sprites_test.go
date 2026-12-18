@@ -39,6 +39,9 @@ type fakeAPI struct {
 	mu       sync.Mutex
 	requests []string
 	bodies   []string
+	// versions holds each request's Sprites-Api-Version header, "" when
+	// it had none.
+	versions []string
 
 	// orgSettings answers GET /v1/organization/settings, which the fake
 	// serves itself and leaves out of requests, so tests of commands that
@@ -78,6 +81,7 @@ func newFakeAPI(t *testing.T, handler func(w http.ResponseWriter, r *http.Reques
 		api.mu.Lock()
 		api.requests = append(api.requests, r.Method+" "+r.URL.RequestURI())
 		api.bodies = append(api.bodies, string(body))
+		api.versions = append(api.versions, r.Header.Get("Sprites-Api-Version"))
 		api.mu.Unlock()
 
 		assert.Equal(t, "Bearer test-token", r.Header.Get("Authorization"))
@@ -945,6 +949,7 @@ func TestIsTransient(t *testing.T) {
 	for _, err := range []error{
 		&sprites.APIError{StatusCode: http.StatusNotFound},
 		&sprites.APIError{StatusCode: http.StatusGatewayTimeout},
+		&sprites.APIError{StatusCode: http.StatusServiceUnavailable, ErrorCode: sprites.ErrCodeFileTooLarge},
 		errors.New("failed to connect: HTTP 404"),
 		errors.New("read tcp: i/o timeout"),
 		errors.New("read: connection reset by peer"),

@@ -32,6 +32,7 @@ func TestRunReleaseCommandStartTimeout(t *testing.T) {
 	)
 	for _, tc := range []struct {
 		name          string
+		logRegion     string
 		recovered     bool
 		failRenewal   bool
 		failWait      bool
@@ -50,6 +51,7 @@ func TestRunReleaseCommandStartTimeout(t *testing.T) {
 		{name: "destroy wait fails after Start", failWait: true, keepLease: true, wantErr: "to finish running"},
 		{name: "recovered destroy wait fails after Start", recovered: true, failWait: true, keepLease: true, wantErr: "to finish running"},
 		{name: "ordinary start", exit: `{"exit_code":0}`},
+		{name: "blank log region does not block release", logRegion: " \t", exit: `{"exit_code":0}`},
 		{name: "migration failure then start", startStatus: http.StatusConflict, startError: "aborted: machine can't start at the moment", startRefusals: 1, exit: `{"exit_code":0}`, wantStarts: 2},
 		{name: "timeout then exit 0", startError: timedOut, exit: `{"exit_code":0}`, wantExitRead: 1},
 		{name: "timeout then exit 7", startError: timedOut, exit: `{"exit_code":7}`, wantErr: "non-zero status of 7", wantExitRead: 1},
@@ -169,7 +171,7 @@ func TestRunReleaseCommandStartTimeout(t *testing.T) {
 			ios, _, _, _ := iostreams.Test()
 			flags := pflag.NewFlagSet("deploy", pflag.ContinueOnError)
 			flags.Bool("verbose", false, "")
-			ctx := flag.NewContext(config.NewContext(iostreams.NewContext(t.Context(), ios), &config.Config{}), flags)
+			ctx := flag.NewContext(config.NewContext(iostreams.NewContext(t.Context(), ios), &config.Config{Region: tc.logRegion}), flags)
 			ctx = appconfig.WithName(ctx, "test-app")
 			md := machineDeployment{
 				app:       &flaps.App{Name: "test-app"},

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -128,15 +129,25 @@ type writeTarget struct {
 // The accepted parent is opened without following any further symlinks.
 // Missing directories are created relative to those pinned handles.
 func withFileLock(home, path string, fn func(writeTarget) mcpOutcome) mcpOutcome {
-	unlock, err := acquireConfigLock(path)
-	if err != nil {
-		if errors.Is(err, errLockTimeout) {
-			return failed(path, "timed out waiting to update "+path)
-		}
+	return withFileLocks(home, path, path, fn)
+}
 
-		return failed(path, "could not lock "+path+": "+oneLine(err.Error()))
+// Lock both logical paths in the same order for add and remove. Only the
+// file being edited needs a writable directory. Hold both locks through rename.
+func withFileLocks(home, path, other string, fn func(writeTarget) mcpOutcome) mcpOutcome {
+	paths := []string{filepath.Clean(path), filepath.Clean(other)}
+	slices.Sort(paths)
+	for _, logical := range slices.Compact(paths) {
+		unlock, err := acquireConfigLock(logical)
+		if err != nil {
+			if errors.Is(err, errLockTimeout) {
+				return failed(path, "timed out waiting to update "+logical)
+			}
+
+			return failed(path, "could not lock "+logical+": "+oneLine(err.Error()))
+		}
+		defer unlock()
 	}
-	defer unlock()
 
 	target, perm, err := resolveWriteTarget(path)
 	if err != nil {
@@ -219,6 +230,10 @@ func readConfig(wt writeTarget) (data []byte, missing bool, err error) {
 // so any other hard link keeps the previous contents. Writing through the
 // inode would update every name, and would give up the atomic replace.
 func writeConfig(wt writeTarget, data []byte) error {
+	return writeConfigChecked(wt, data, nil)
+}
+
+func writeConfigChecked(wt writeTarget, data []byte, check func() error) error {
 	if beforeWriteHook != nil {
 		beforeWriteHook()
 	}
@@ -243,6 +258,11 @@ func writeConfig(wt writeTarget, data []byte) error {
 	}
 	if err := f.Close(); err != nil {
 		return err
+	}
+	if check != nil {
+		if err := check(); err != nil {
+			return err
+		}
 	}
 	restore, err := prepareReplace(wt.dir, name)
 	if err != nil {

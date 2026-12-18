@@ -50,12 +50,15 @@ func runValidate(ctx context.Context) error {
 		appName := appconfig.NameFromContext(ctx)
 		if appName == "" {
 			return errors.New("app name is required")
-		} else {
-			cfg, err = appconfig.FromRemoteApp(ctx, appName)
-			if err != nil {
-				return err
-			}
 		}
+		if strictMode {
+			return errors.New("--strict requires a local fly.toml to check unrecognized keys")
+		}
+		cfg, err = appconfig.FromRemoteApp(ctx, appName)
+		if err != nil {
+			return err
+		}
+		cfg = cfg.WithoutLocalSources()
 	}
 
 	var rawConfig map[string]any

@@ -24,7 +24,9 @@ func newAttach() *cobra.Command {
 (DATABASE_URL unless --variable-name says otherwise) that holds the
 cluster's connection string. The app and the cluster must be in the same
 organization, and the command fails if the app already has a secret with
-that name. The connection string, including the password, is printed.
+that name. The connection string, including the password, is printed
+unless you pass --hide-connection-string, which prints only the secret's
+name.
 
 With no cluster ID, you pick one from the app's organization in a
 terminal; without a terminal, the cluster ID is required. In a terminal,
@@ -44,7 +46,8 @@ Remove the link with ` + "`fly mpg detach`" + `.`
 	)
 	cmd.Example = `  fly mpg attach <CLUSTER_ID> --app my-app
   fly mpg attach <CLUSTER_ID> --app my-app --database app --username reporting
-  fly mpg attach <CLUSTER_ID> --app my-app --username reporting --variable-name REPORTING_DATABASE_URL`
+  fly mpg attach <CLUSTER_ID> --app my-app --username reporting --variable-name REPORTING_DATABASE_URL
+  fly mpg attach <CLUSTER_ID> --app my-app --hide-connection-string`
 	// cmd.Args = cobra.ExactArgs(1)
 	cmd.Args = cobra.MaximumNArgs(1)
 
@@ -65,6 +68,10 @@ Remove the link with ` + "`fly mpg detach`" + `.`
 			Name:        "username",
 			Shorthand:   "u",
 			Description: "The username to connect as",
+		},
+		flag.Bool{
+			Name:        "hide-connection-string",
+			Description: "Print only the name of the secret, not the connection string and its password",
 		},
 	)
 

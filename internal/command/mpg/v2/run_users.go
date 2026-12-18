@@ -6,7 +6,6 @@ import (
 	"fmt"
 	stdio "io"
 
-	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
@@ -87,7 +86,6 @@ func RunUsersList(ctx context.Context, clusterID string) error {
 
 func RunUsersCreate(ctx context.Context, clusterID string) error {
 	out := iostreams.FromContext(ctx).Out
-	flapsClient := flapsutil.ClientFromContext(ctx)
 
 	username := flag.GetString(ctx, "username")
 	if username == "" {
@@ -129,38 +127,17 @@ func RunUsersCreate(ctx context.Context, clusterID string) error {
 
 	fmt.Fprintf(out, "Creating user %s with role %s in cluster %s...\n", username, role, clusterID)
 
-	input := flaps.CreateManagedPostgresUserRequest{
-		Username: username,
-		Role:     role,
+	user, err := createUserPublicFirst(ctx, flapsutil.ClientFromContext(ctx), mpgv2.ClientFromContext(ctx), clusterID, username, role)
+	if err != nil {
+		return fmt.Errorf("failed to create user: %w", err)
 	}
-
-	// Creating a user isn't idempotent: if a retry follows a 502 or 503 that
-	// came after the user was created, it fails with "already exists".
-	ctx = fly.WithoutHTTPRetries(ctx)
-	response, err := flapsClient.CreateManagedPostgresUser(ctx, clusterID, input)
-	if errors.Is(err, flaps.ErrFlapsNotFound) {
-		legacyResponse, legacyErr := mpgv2.ClientFromContext(ctx).CreateUserWithRole(ctx, clusterID, mpgv2.CreateUserWithRoleInput(input))
-		if legacyErr != nil {
-			return fmt.Errorf("failed to create user: %w", legacyErr)
-		}
-		response = flaps.ManagedPostgresUser{
-			Username: legacyResponse.Data.Name,
-			Role:     flaps.ManagedPostgresUserRole(legacyResponse.Data.Role),
-		}
-	} else if err != nil {
-		return fmt.Errorf("failed to create user: %w", uiexmpg.PublicCreateUserError(clusterID, err))
-	}
-
-	// The public API always names the user on success (see
-	// createUserPublicFirst), so an empty username is an error body sent
-	// with a 2xx, which flaps decodes into an empty user.
-	if response.Username == "" {
+	if user.Name == "" {
 		return fmt.Errorf("failed to create user: %w", uiexmpg.NoUserError(clusterID, 0, nil))
 	}
 
 	fmt.Fprintf(out, "User created successfully!\n")
-	fmt.Fprintf(out, "  Name: %s\n", response.Username)
-	fmt.Fprintf(out, "  Role: %s\n", string(response.Role))
+	fmt.Fprintf(out, "  Name: %s\n", user.Name)
+	fmt.Fprintf(out, "  Role: %s\n", user.Role)
 
 	return nil
 }

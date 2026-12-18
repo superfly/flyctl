@@ -17,6 +17,8 @@ import (
 // but do not spend the full five-minute provisioning deadline on a broken TLS endpoint.
 const depotTLSHandshakeEOFLimit = 30
 
+var errDepotProxyForbidden = errors.New("proxy refused CONNECT (HTTP 403). Check that the proxy allows CONNECT to the Depot worker")
+
 // Keep the one-second readiness retry and retain the last completed error when
 // cancellation wins.
 func connectDepotSDK(ctx context.Context, getClient func(context.Context) (*client.Client, error), meta *uiex.BuilderMeta) (c *client.Client, hostname string, err error) {
@@ -52,6 +54,18 @@ func connectDepotSDKWithRetry(ctx context.Context, getClient func(context.Contex
 		if err == nil {
 			return c, hostname, nil
 		}
+		// gRPC flattens the dialer's error into Unavailable. Match only
+		// dialDepotProxy's CONNECT refusal, not a 403 from the worker.
+		if status.Code(err) == codes.Unavailable && strings.HasSuffix(status.Convert(err).Message(),
+			`connection error: desc = "transport: Error while dialing: builder proxy CONNECT returned HTTP 403"`) {
+			last = err
+			// Keep the refusal non-retryable even if the provisioning deadline won.
+			if ctxErr := ctx.Err(); ctxErr != nil {
+				return nil, "", fmt.Errorf("%w: %w", ctxErr, errDepotProxyForbidden)
+			}
+
+			return nil, "", errDepotProxyForbidden
+		}
 		if isDepotUnknownAuthorityHandshake(err) {
 			last = err
 			return nil, "", err
@@ -84,6 +98,18 @@ func isDepotTLSHandshakeEOF(err error) bool {
 	}
 
 	return strings.Contains(status.Convert(err).Message(), "transport: authentication handshake failed: EOF")
+}
+
+// The provisioning deadline wraps the last completed ListWorkers error.
+// A reset during the TLS handshake happens before the worker can accept a build.
+func isDepotTLSResetTimeout(err error) bool {
+	if !errors.Is(err, context.DeadlineExceeded) || status.Code(err) != codes.Unavailable {
+		return false
+	}
+	message := status.Convert(err).Message()
+	return strings.Contains(message, "transport: authentication handshake failed: read tcp ") &&
+		(strings.HasSuffix(message, `: read: connection reset by peer"`) ||
+			strings.HasSuffix(message, `: wsarecv: An existing connection was forcibly closed by the remote host."`))
 }
 
 func isDepotUnknownAuthorityHandshake(err error) bool {

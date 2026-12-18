@@ -1,6 +1,7 @@
 package ssh
 
 import (
+	"bufio"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -192,4 +193,35 @@ func diagnosticAttr(attrs []attribute.KeyValue, key string) string {
 	}
 
 	return ""
+}
+
+// Ensure a peer closing after the client identification can be correlated with
+// the server's observation without mistaking it for local cancellation.
+func TestSSHHandshakeReadEOF(t *testing.T) {
+	ctx, root, recorder := sshDiagnosticRecorder(t)
+	defer root.End()
+	client, _ := sshDiagnosticClient(t)
+	left, right := net.Pipe()
+	defer left.Close()
+	defer right.Close()
+	require.NoError(t, left.SetDeadline(time.Now().Add(3*time.Second)))
+	client.Dial = func(context.Context, string, string) (net.Conn, error) { return left, nil }
+	banner := make(chan string, 1)
+	go func() {
+		line, _ := bufio.NewReader(right).ReadString('\n')
+		banner <- line
+		_ = right.Close()
+	}()
+	require.Error(t, client.Connect(ctx))
+	line := <-banner
+	for _, span := range recorder.Ended() {
+		if span.Name() == "ssh.handshake" {
+			require.Contains(t, span.Attributes(), attribute.String("ssh.handshake.close_observed", "read_eof"))
+			id := diagnosticAttr(span.Attributes(), "ssh.attempt.id")
+			require.Len(t, id, 32)
+			require.Contains(t, line, "fly-attempt="+id)
+			return
+		}
+	}
+	t.Fatal("missing handshake span")
 }

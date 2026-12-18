@@ -9,6 +9,7 @@ import (
 	"maps"
 	"math"
 	"net"
+	"net/http"
 	"os"
 	"slices"
 	"strconv"
@@ -26,6 +27,7 @@ import (
 	"github.com/superfly/flyctl/helpers"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/buildinfo"
+	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/command/deploy/statics"
 	machcmd "github.com/superfly/flyctl/internal/command/machine"
 	"github.com/superfly/flyctl/internal/flapsutil"
@@ -59,11 +61,12 @@ func (md *machineDeployment) DeployMachinesApp(ctx context.Context) error {
 
 	// TODO(allison): Ensure that if we *aren't* using tigris here, we remove the previously attached bucket from
 	//                the app's services (if one exists).
-	if md.staticsUseTigris(ctx) {
-
+	//
+	// Restarts reuse each Machine's deployed statics without bucket access.
+	if !md.restartOnly && md.staticsUseTigris(ctx) {
 		fullOrg, err := md.uiexClient.GetOrganization(ctx, md.app.Organization.Slug)
 		if err != nil {
-			return err
+			return command.WithLookupTimeout(ctx, "organization", err)
 		}
 
 		md.tigrisStatics = statics.Deployer(md.appConfig, md.app, fullOrg, md.releaseVersion)
@@ -78,17 +81,27 @@ func (md *machineDeployment) DeployMachinesApp(ctx context.Context) error {
 		return fmt.Errorf("failed to set release status to 'running': %w", err)
 	}
 
+	var err error
 	if md.tigrisStatics != nil && !md.restartOnly {
-		if err := md.tigrisStatics.Push(ctx); err != nil {
-			return err
+		// Only consider paths from the Machines selected for this deployment.
+		var previous []*fly.Static
+		for _, m := range md.machineSet.GetMachines() {
+			if cfg := m.Machine().Config; cfg != nil {
+				previous = append(previous, cfg.Statics...)
+			}
 		}
+		err = md.tigrisStatics.Push(ctx, previous...)
 	}
 
-	var err error
-	if md.restartOnly {
-		err = md.restartMachinesApp(ctx)
-	} else {
-		err = md.deployMachinesApp(ctx)
+	// A running release needs a terminal status even when the upload
+	// fails before the first Machine can be updated.
+	staticsFailed := err != nil
+	if !staticsFailed {
+		if md.restartOnly {
+			err = md.restartMachinesApp(ctx)
+		} else {
+			err = md.deployMachinesApp(ctx)
+		}
 	}
 
 	var status string
@@ -107,6 +120,13 @@ func (md *machineDeployment) DeployMachinesApp(ctx context.Context) error {
 		var cancel func()
 		ctx, cancel = context.WithTimeoutCause(onInterruptContext, time.Second, fmt.Errorf("updating deployment release after interruption: %w", context.DeadlineExceeded))
 		defer cancel()
+	case staticsFailed:
+		status = "failed"
+		// Keep local paths and storage errors out of release metadata.
+		metadata.PostDeploymentInfo.Error = "failed to upload statics to Tigris"
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(onInterruptContext, 5*time.Second)
+		defer cancel()
 	default:
 		metadata.PostDeploymentInfo.Error = err.Error()
 		status = "failed"
@@ -124,15 +144,6 @@ func (md *machineDeployment) DeployMachinesApp(ctx context.Context) error {
 			terminal.Warnf("failed to set final release status after successful deployment: %v\n", updateErr)
 		} else {
 			terminal.Warnf("failed to set final release status after deployment failure: %v\n", updateErr)
-		}
-	}
-
-	if md.tigrisStatics != nil && !md.restartOnly {
-		if err == nil {
-			err = md.tigrisStatics.Finalize(finalizationCtx)
-			tracing.RecordError(finalizationCtx, finalizationSpan, err, "failed to finalize statics")
-		} else {
-			md.tigrisStatics.CleanupAfterFailure(finalizationCtx)
 		}
 	}
 
@@ -809,27 +820,14 @@ func (md *machineDeployment) updateExistingMachinesWRecovery(ctx context.Context
 			skipSmokeChecks:  true,
 		})
 	case "canary":
-		// Prefer a started machine as the canary, otherwise take the first machine.
-		canaryIdx := 0
-		for i, m := range oldAppState.Machines {
-			if m.State == "started" {
-				canaryIdx = i
-
-				break
-			}
+		canaryOld, canaryMach := selectCanary(oldAppState.Machines, newAppState.Machines)
+		if canaryOld == nil {
+			return fmt.Errorf("could not find all planned Machines for canary deployment of %s", md.app.Name)
 		}
-		canaryOld := oldAppState.Machines[canaryIdx]
-
 		canaryAppState := *oldAppState
 		canaryAppState.Machines = []*fly.Machine{canaryOld}
 
 		newCanaryAppState := newAppState
-		canaryMach, exists := lo.Find(newAppState.Machines, func(m *fly.Machine) bool {
-			return m.ID == canaryOld.ID
-		})
-		if !exists {
-			return fmt.Errorf("failed to find machine %s under app %s", canaryOld.ID, md.app.Name)
-		}
 		newCanaryAppState.Machines = []*fly.Machine{canaryMach}
 
 		if err := md.updateMachinesWRecovery(ctx, &canaryAppState, &canaryAppState, &newCanaryAppState, nil, updateMachineSettings{
@@ -863,6 +861,31 @@ func (md *machineDeployment) updateExistingMachinesWRecovery(ctx context.Context
 	}
 }
 
+// The live app list can include Machines excluded from this deploy. Prefer
+// the first started target in live order, falling back to the first target.
+func selectCanary(live, planned []*fly.Machine) (current, desired *fly.Machine) {
+	remaining := lo.KeyBy(planned, func(m *fly.Machine) string { return m.ID })
+	if len(remaining) != len(planned) {
+		return nil, nil
+	}
+	for _, m := range live {
+		target, ok := remaining[m.ID]
+		if !ok || !m.IsActive() || m.State == fly.MachineStateArchived {
+			continue
+		}
+		delete(remaining, m.ID)
+		if current == nil || (current.State != fly.MachineStateStarted && m.State == fly.MachineStateStarted) {
+			current, desired = m, target
+		}
+	}
+	// Recovery treats a missing target as a request to create a Machine.
+	if len(remaining) != 0 {
+		return nil, nil
+	}
+
+	return current, desired
+}
+
 func (md *machineDeployment) acquireExistingMachineLeases(ctx context.Context) error {
 	err := md.machineSet.AcquireLeases(ctx, md.leaseTimeout)
 	if md.strategy == "bluegreen" && isMissingLeaseTarget(err) {
@@ -876,9 +899,9 @@ func (md *machineDeployment) updateUsingBlueGreenStrategy(ctx context.Context, u
 	bg := BlueGreenStrategy(md, updateEntries)
 	if err := bg.Deploy(ctx); err != nil {
 		if rollbackErr := bg.Rollback(ctx, err); rollbackErr != nil {
-			fmt.Fprintf(md.io.ErrOut, "Error in rollback: %s\n", rollbackErr)
+			fmt.Fprintf(md.io.ErrOut, "Rollback incomplete: %s\n", rollbackErr)
 
-			return rollbackErr
+			return err
 		}
 
 		return suggestChangeWaitTimeout(err, "wait-timeout")
@@ -1176,11 +1199,22 @@ func (md *machineDeployment) updateMachineByReplace(ctx context.Context, e *mach
 	defer span.End()
 
 	lm := e.leasableMachine
-	// If machine requires replacement, destroy old machine and launch a new one
-	// This can be the case for machines that changes its volumes.
+	if len(lm.Machine().GetConfig().Mounts) == 0 && len(e.launchInput.Config.Mounts) == 0 && e.launchInput.Config.Spot == nil {
+		replacement, err := md.replaceMachineCreateFirst(ctx, lm.Machine().ID, lm, *e.launchInput)
+		if err != nil {
+			return err
+		}
+		e.leasableMachine = machine.NewLeasableMachine(md.flapsClient, md.io, md.app.Name, replacement, false)
+
+		return nil
+	}
+
+	// Volumes can require detachment first, and spot Machines cannot be created stopped.
 	if err := lm.Destroy(ctx, true); err != nil {
 		return err
 	}
+
+	md.updateProgress.Store(lm.Machine().ID, targetRemoved)
 
 	// Acquire a lease on the new machine to ensure external factors can't stop or update it
 	// while we wait for its state and/or health checks
@@ -1198,14 +1232,8 @@ func (md *machineDeployment) updateMachineByReplace(ctx context.Context, e *mach
 	return nil
 }
 
-// updateMachineRetryAttempts / updateMachineRetryDelay control the client-side
-// back-off around leasableMachine.Update. flaps' Update is scoped by the lease
-// nonce, so retrying the same call with the same nonce is safe — flaps will
-// either apply the update (idempotent) or reject it (nonce invalid), in
-// which case the outer deploy-retry loop takes over. Without this a single
-// transient 408 during a rolling or immediate deploy aborts the entire
-// deploy mid-stream even though the operation would have succeeded on a
-// second attempt.
+// A lease prevents another writer from updating the Machine. Each accepted
+// POST under the same lease still creates a new version.
 const (
 	updateMachineRetryAttempts uint          = 3
 	updateMachineRetryDelay    time.Duration = 500 * time.Millisecond
@@ -1215,20 +1243,97 @@ func (md *machineDeployment) updateMachineInPlace(ctx context.Context, e *machin
 	lm := e.leasableMachine
 	e.previousMachine = lm.Machine()
 
-	return retry.Do(
-		func() error { return lm.Update(ctx, *e.launchInput) },
+	// Confirm an ambiguous stopped update without another POST. Limit this
+	// wait to a single immediate target so no queued write waits behind it
+	// under a lease acquired before the timeout.
+	canConfirm := md.strategy == "immediate" && md.deployRetries == 0 && !md.restartOnly &&
+		md.machineSet != nil && len(md.machineSet.GetMachines()) == 1 &&
+		e.launchInput.SkipLaunch && !e.launchInput.RequiresReplacement && md.waitTimeout > 0 &&
+		md.releaseId != "" && e.previousMachine.Version != "" && e.previousMachine.State == fly.MachineStateStopped &&
+		e.launchInput.Config != nil && e.launchInput.Config.Image != "" &&
+		e.launchInput.Config.Metadata[fly.MachineConfigMetadataKeyFlyReleaseId] == md.releaseId &&
+		e.previousMachine.GetMetadataByKey(fly.MachineConfigMetadataKeyFlyReleaseId) != md.releaseId
+	needsConfirmation := func(err error) bool {
+		return canConfirm && errors.Is(err, &flaps.FlapsError{ResponseStatusCode: http.StatusRequestTimeout})
+	}
+	updateCtx := ctx
+	if canConfirm {
+		// Count actual writes. fly-go can otherwise replay a POST after a
+		// 502, 503 or temporary error inside a single retry.Do attempt.
+		updateCtx = fly.WithoutHTTPRetries(ctx)
+	}
+	updateAttempts := 0
+	err := retry.Do(
+		func() error {
+			updateAttempts++
+
+			return lm.Update(updateCtx, *e.launchInput)
+		},
 		retry.Context(ctx),
 		retry.Attempts(updateMachineRetryAttempts),
 		retry.Delay(updateMachineRetryDelay),
 		retry.MaxDelay(5*time.Second),
 		retry.DelayType(retry.BackOffDelay),
-		retry.RetryIf(flapsutil.IsTransientFlapsError),
+		retry.RetryIf(func(err error) bool {
+			return !needsConfirmation(err) && flapsutil.IsTransientFlapsError(err)
+		}),
 		retry.LastErrorOnly(true),
 		retry.OnRetry(func(n uint, err error) {
 			terminal.Debugf("retrying update for machine %s (attempt %d/%d): %v\n",
 				lm.FormattedMachineId(), n+2, updateMachineRetryAttempts, err)
 		}),
 	)
+	if updateAttempts == 1 && needsConfirmation(err) {
+		return md.confirmStoppedUpdate(ctx, e, err)
+	}
+
+	return err
+}
+
+func (md *machineDeployment) confirmStoppedUpdate(ctx context.Context, e *machineUpdateEntry, updateErr error) error {
+	ctx, cancel := context.WithTimeoutCause(ctx, min(md.waitTimeout, 30*time.Second), updateErr)
+	defer cancel()
+
+	old := e.previousMachine
+	for delay := updateMachineRetryDelay; ; delay = min(2*delay, 5*time.Second) {
+		select {
+		case <-ctx.Done():
+			return context.Cause(ctx)
+		case <-time.After(delay):
+		}
+		current, err := md.flapsClient.Get(ctx, md.app.Name, old.ID)
+		if cause := context.Cause(ctx); cause != nil {
+			return cause
+		}
+		if err != nil || current == nil || current.ID != old.ID || current.HostStatus != fly.HostStatusOk || current.Version == "" {
+			return updateErr
+		}
+		if current.Version == old.Version {
+			if current.State == old.State || current.State == "replacing" {
+				continue
+			}
+
+			return updateErr
+		}
+		if current.State != fly.MachineStateStopped || current.Config == nil ||
+			current.GetMetadataByKey(fly.MachineConfigMetadataKeyFlyReleaseId) != md.releaseId ||
+			current.Config.Image != e.launchInput.Config.Image {
+			return updateErr
+		}
+
+		// FindLease returns the live Machine version. Reject a takeover or
+		// a superseding update between the two reads.
+		lease, err := md.flapsClient.FindLease(ctx, md.app.Name, old.ID)
+		if cause := context.Cause(ctx); cause != nil {
+			return cause
+		}
+		if err != nil || lease == nil || lease.Status != "success" || lease.Data == nil ||
+			lease.Data.Version != current.Version || !e.leasableMachine.OwnsLease(lease.Data.Nonce) {
+			return updateErr
+		}
+
+		return nil
+	}
 }
 
 type spawnOptions struct {

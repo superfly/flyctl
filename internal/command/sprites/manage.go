@@ -16,6 +16,8 @@ import (
 
 	"github.com/spf13/cobra"
 	sprites "github.com/superfly/sprites-go"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 
 	"github.com/superfly/flyctl/internal/env"
 	"github.com/superfly/flyctl/internal/flag"
@@ -268,6 +270,12 @@ func runDestroy(ctx context.Context, s *session) error {
 		}
 	}
 
+	// Record intent only after confirmation. A missing target fails this
+	// command, unlike an idempotent cleanup of a trial Sprite.
+	trace.SpanFromContext(ctx).SetAttributes(
+		attribute.String("sprites.delete.intent", "explicit"),
+		attribute.Bool("sprites.delete.accept_absent", false),
+	)
 	if err := s.Client.DeleteSprite(ctx, name); err != nil {
 		return fmt.Errorf("failed to destroy sprite: %w", err)
 	}
@@ -491,6 +499,7 @@ func runInfo(ctx context.Context, s *session) error {
 		out := infoJSON{spriteJSON: spriteToJSON(sprite)}
 		if reach != nil {
 			out.Discovery, out.ServiceGrants = reach.discovery, reach.grants
+			out.SpendLimit = reach.spendLimit
 
 			if reach.connectors != nil {
 				out.Connectors = &reach.connectors
@@ -514,7 +523,7 @@ func runInfo(ctx context.Context, s *session) error {
 	field("Name", sprite.Name())
 	field("Organization", org)
 	field("ID", sprite.ID)
-	field("Status", sprite.Status)
+	field("Status", statusText(sprite.Status, sprite.StopReason))
 	field("Runtime version", s.Client.SpriteVersion())
 
 	if !sprite.CreatedAt.IsZero() {
@@ -533,6 +542,12 @@ func runInfo(ctx context.Context, s *session) error {
 	}
 
 	field("Labels", strings.Join(sprite.Labels, ", "))
+
+	if reach != nil && reach.spendLimit != nil {
+		limit, month := reach.spendLimit.describe(sprite.Name())
+		field("Spend limit", limit)
+		field("This month", month)
+	}
 
 	if reach != nil {
 		printReach(io.Out, reach)
@@ -921,7 +936,9 @@ func runConfigUpdate(ctx context.Context, s *session) error {
 	// Resources and the access policy go first, in a request of their own:
 	// the API answers them with a stream rather than the sprite, and is
 	// likelier to refuse them, which then leaves the sprite unchanged. So is
-	// a Sprites 1 sprite.
+	// a Sprites 1 sprite. They can't share a request with url_settings
+	// anyway: given url_settings, the API applies only those. If the second
+	// request fails, the error names what the first one changed.
 	var resources json.RawMessage
 	if config != nil || access != nil {
 		if err := s.requireSprites2(ctx, name, "changing resources, idle or access settings"); err != nil {
@@ -968,7 +985,9 @@ func runConfigUpdate(ctx context.Context, s *session) error {
 		resp, err := s.apiCall(ctx, http.MethodPut, spritePath(name, ""), body)
 		if err != nil {
 			if config != nil || access != nil {
-				return fmt.Errorf("updated sprite %s's resources or access policy, but failed to update its other settings: %w", name, err)
+				return fmt.Errorf("updated sprite %s's %s, but failed to update its %s: %w",
+					name, settingNames(config != nil, "resources", access != nil, "access settings"),
+					settingNames(body["labels"] != nil, "labels", body["url_settings"] != nil, "URL settings"), err)
 			}
 
 			return fmt.Errorf("failed to update sprite: %w", err)
@@ -1001,6 +1020,19 @@ func runConfigUpdate(ctx context.Context, s *session) error {
 	}
 
 	return nil
+}
+
+// settingNames names the settings of a sprite update that are set, a and b,
+// such as "resources", "access settings" or "resources and access settings".
+func settingNames(hasA bool, a string, hasB bool, b string) string {
+	switch {
+	case hasA && hasB:
+		return a + " and " + b
+	case hasA:
+		return a
+	default:
+		return b
+	}
 }
 
 // hasColdStartResources reports whether config changes a resource that only

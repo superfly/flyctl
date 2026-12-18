@@ -105,6 +105,12 @@ func TestWorkflowSSHDetailBoundaries(t *testing.T) {
 			if attrValue(attrs, "ssh.channel_open.reason") != tc.want {
 				t.Fatal(attrs)
 			}
+			if tc.name == "non SSH EOF" {
+				if len(attrs) != 1 || attrValue(attrs, "error.type") != "eof" {
+					t.Fatal(attrs)
+				}
+				return
+			}
 			if tc.want == "" && len(attrs) != 0 {
 				t.Fatal(attrs)
 			}

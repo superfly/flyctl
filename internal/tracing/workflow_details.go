@@ -2,7 +2,10 @@ package tracing
 
 import (
 	"context"
+	"crypto/x509"
+	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -26,6 +29,23 @@ func workflowErrorDetails(err error) []attribute.KeyValue {
 			break
 		}
 		current = wrapped.Unwrap()
+	}
+	var syntax *json.SyntaxError
+	var mismatch *json.UnmarshalTypeError
+	var untrusted x509.UnknownAuthorityError
+	var hostname x509.HostnameError
+	var invalid x509.CertificateInvalidError
+	switch {
+	case errors.As(err, &syntax):
+		return []attribute.KeyValue{attribute.String("error.type", "json_syntax")}
+	case errors.As(err, &mismatch):
+		return []attribute.KeyValue{attribute.String("error.type", "json_type")}
+	case errors.As(err, &untrusted):
+		return []attribute.KeyValue{attribute.String("error.type", "tls_unknown_authority")}
+	case errors.As(err, &hostname):
+		return []attribute.KeyValue{attribute.String("error.type", "tls_hostname")}
+	case errors.As(err, &invalid):
+		return []attribute.KeyValue{attribute.String("error.type", "tls_certificate_invalid")}
 	}
 	var postgres interface{ SQLState() string }
 	if errors.As(err, &postgres) {
@@ -93,5 +113,15 @@ func workflowErrorDetails(err error) []attribute.KeyValue {
 		return []attribute.KeyValue{attribute.String("error.type", "filesystem"), attribute.String("error.os_code", code)}
 	}
 
-	return workflowSSHErrorDetails(err)
+	if attrs := workflowSSHErrorDetails(err); attrs != nil {
+		return attrs
+	}
+	switch {
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return []attribute.KeyValue{attribute.String("error.type", "unexpected_eof")}
+	case errors.Is(err, io.EOF):
+		return []attribute.KeyValue{attribute.String("error.type", "eof")}
+	}
+
+	return nil
 }

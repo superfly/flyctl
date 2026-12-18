@@ -37,7 +37,7 @@ func TestForkNetwork(t *testing.T) {
 	assert.Empty(t, forkNetwork("", false, &flaps.App{Name: "pg-b", Network: flapsutil.DefaultNetwork}), "a default-network source forks onto the default network")
 }
 
-func TestWarnIfNewNetwork(t *testing.T) {
+func TestConfirmNewNetwork(t *testing.T) {
 	listing := []flaps.App{
 		{Name: "web", Network: "pgnet"},
 		{Name: "api", Network: flapsutil.DefaultNetwork},
@@ -51,7 +51,9 @@ func TestWarnIfNewNetwork(t *testing.T) {
 			},
 		})
 
-		warnIfNewNetwork(ctx, "my-org", "pgnet")
+		confirmed, err := confirmNewNetwork(ctx, "my-org", "pgnet")
+		assert.NoError(t, err)
+		assert.True(t, confirmed)
 		assert.Empty(t, stderr())
 	})
 
@@ -60,7 +62,9 @@ func TestWarnIfNewNetwork(t *testing.T) {
 			ListAppsFunc: func(context.Context, flaps.ListAppsRequest) ([]flaps.App, error) { return listing, nil },
 		})
 
-		warnIfNewNetwork(ctx, "my-org", "pgnte")
+		confirmed, err := confirmNewNetwork(ctx, "my-org", "pgnte")
+		assert.NoError(t, err)
+		assert.True(t, confirmed)
 		assert.Contains(t, stderr(), `No apps in my-org are on network "pgnte" yet, so a new network will be created`)
 	})
 
@@ -72,7 +76,9 @@ func TestWarnIfNewNetwork(t *testing.T) {
 		})
 
 		// A failed lookup must not block creation or print a false warning.
-		warnIfNewNetwork(ctx, "my-org", "pgnet")
+		confirmed, err := confirmNewNetwork(ctx, "my-org", "pgnet")
+		assert.NoError(t, err)
+		assert.True(t, confirmed)
 		assert.Empty(t, stderr())
 	})
 }

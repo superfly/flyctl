@@ -2,6 +2,7 @@ package billing
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -73,7 +74,7 @@ func requestChallenge(ctx context.Context, org *organization, dollars int) (*uie
 	if err != nil {
 		var billingErr *uiex.BillingError
 		if errors.As(err, &billingErr) && billingErr.StatusCode == http.StatusForbidden {
-			return nil, fmt.Errorf("%s can't buy credit with Link. Add a card at https://fly.io/dashboard/%s/billing, or run with --pay-with checkout", org.RawSlug, org.RawSlug)
+			return nil, billingGuidance(org, err)
 		}
 
 		return nil, linkError(org, err)
@@ -114,7 +115,7 @@ func linkError(org *organization, err error) error {
 
 		return fmt.Errorf("Too many purchase attempts for %s. Wait %s, then run the command again. Nothing was charged", org.RawSlug, inWords(wait))
 	case billingErr.StatusCode == http.StatusNotFound && !billingErr.NoAccess:
-		return fmt.Errorf("%s can't buy credit with Link. Run with --pay-with checkout, or buy at https://fly.io/dashboard/%s/billing", org.RawSlug, org.RawSlug)
+		return fmt.Errorf("%s can't buy credit with Link. Check billing at https://fly.io/dashboard/%s/billing", org.RawSlug, org.RawSlug)
 	}
 
 	return err
@@ -193,7 +194,7 @@ func linkSPT(ctx context.Context, org *organization, challenge *uiex.MPPChalleng
 			"--interval=2",
 			"--max-attempts="+strconv.Itoa(int(math.Ceil(left.Seconds()/2))),
 			"--timeout="+strconv.Itoa(int(math.Ceil(left.Seconds()))),
-			"--format", "json",
+			"--format", "jsonl",
 		); err != nil {
 			return "", err
 		}
@@ -204,7 +205,7 @@ func linkSPT(ctx context.Context, org *organization, challenge *uiex.MPPChalleng
 
 	for attempt := 1; ; attempt++ {
 		withToken, err := runLink(ctx, path, errOut, "spend-request", "retrieve", request.ID,
-			"--include=shared_payment_token", "--format", "json")
+			"--include=shared_payment_token", "--format", "jsonl")
 		if err == nil && withToken.spt() != "" {
 			return withToken.spt(), nil
 		}
@@ -226,37 +227,31 @@ func runLink(ctx context.Context, path string, errOut io.Writer, args ...string)
 	stdout, runErr := cmd.Output()
 
 	var request spendRequest
+	var message string
 	dec := json.NewDecoder(bytes.NewReader(stdout))
 	for {
-		var value json.RawMessage
-		if dec.Decode(&value) != nil {
+		// Each value and error comes in an envelope; an option error comes bare.
+		var line struct {
+			Data    spendRequest
+			Error   struct{ Code, Message string }
+			Message string
+		}
+		if dec.Decode(&line) != nil {
 			break
 		}
 
-		var items []spendRequest
-		if json.Unmarshal(value, &items) != nil {
-			var item spendRequest
-			if json.Unmarshal(value, &item) != nil {
-				continue
-			}
-			items = []spendRequest{item}
+		message = cmp.Or(line.Error.Message, line.Message, message)
+		if line.Error.Code == "spend_request_rate_limited" {
+			message += fmt.Sprintf(" To start over, cancel it with `link-cli spend-request cancel %s`, then run this again.", cmp.Or(regexp.MustCompile(`lsrq_\w+`).FindString(message), "<id>"))
 		}
-		for _, item := range items {
-			if item.ID != "" {
-				request.ID = item.ID
-			}
-			if item.Status != "" {
-				request.Status = item.Status
-			}
-			if item.ApprovalURL != "" {
-				request.ApprovalURL = item.ApprovalURL
-			}
-			if len(item.SharedPaymentToken) > 0 && string(item.SharedPaymentToken) != "null" {
-				request.SharedPaymentToken = item.SharedPaymentToken
-			}
+		if line.Data.ID != "" {
+			request = line.Data
 		}
 	}
 
+	if runErr != nil && message != "" {
+		return request, fmt.Errorf("link-cli failed: %s. Nothing was charged", strings.TrimSuffix(message, "."))
+	}
 	if runErr != nil {
 		return request, fmt.Errorf("link-cli failed: %w. Nothing was charged", runErr)
 	}

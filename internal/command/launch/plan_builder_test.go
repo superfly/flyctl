@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -503,9 +504,50 @@ func TestNudgeTowardsDeployNonInteractive(t *testing.T) {
 	})
 }
 
-// A 404 from the deploy nudge's lookup already answers whether the name is
-// free. Asking again is the same GET, and flaps spends about five seconds on
-// every 404, so only other outcomes go on to the availability check.
+func TestLaunchNameCheckWait(t *testing.T) {
+	for _, tc := range []struct {
+		args  []string
+		query string
+	}{
+		{nil, "wait=false"},
+		{[]string{"--yes"}, "wait=false"},
+		{[]string{"--generate-name"}, "wait=false"},
+		{[]string{"--manifest"}, ""},
+		{[]string{"--no-create-app"}, ""},
+		{[]string{"--no-create"}, ""},
+		{[]string{"--name", "chosen"}, ""},
+		{[]string{"--yes", "--name", "chosen"}, ""},
+	} {
+		t.Run("launch "+strings.Join(tc.args, " "), func(t *testing.T) {
+			var queries []string
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				queries = append(queries, r.URL.RawQuery)
+				http.Error(w, "app not found", http.StatusNotFound)
+			}))
+			defer func() {
+				server.Close()
+				assert.Equal(t, []string{tc.query}, queries)
+			}()
+			t.Setenv("FLY_FLAPS_BASE_URL", server.URL)
+			dir := t.TempDir()
+			writeFiles(t, dir, goApp)
+			t.Chdir(dir)
+			ctx, _, _ := newManifestEnv().launchContext(t, dir, append(tc.args, "--no-deploy")...)
+			client, err := flaps.NewWithOptions(ctx, flaps.NewClientOpts{})
+			require.NoError(t, err)
+			fc := flapsutil.ClientFromContext(ctx).(*mock.FlapsClient)
+			fc.GetAppFunc = client.GetApp
+			fc.AppNameAvailableFunc = client.AppNameAvailable
+			m, cache, err := buildManifest(ctx, nil, &recoverableErrorBuilder{})
+			require.NoError(t, err)
+			state, err := stateFromManifest(ctx, *m, cache, &recoverableErrorBuilder{})
+			require.NoError(t, err)
+			assert.Equal(t, tc.args == nil, state.tentativeAppName)
+		})
+	}
+}
+
+// A 404 from the deploy nudge already answers the availability check.
 func TestDetermineAppNameChecksNameOnce(t *testing.T) {
 	notFound := &flaps.FlapsError{ResponseStatusCode: http.StatusNotFound}
 	forbidden := &flaps.FlapsError{ResponseStatusCode: http.StatusForbidden}
@@ -553,7 +595,7 @@ func TestDetermineAppNameChecksNameOnce(t *testing.T) {
 				},
 			})
 
-			appName, _, err := determineAppName(ctx, nil, &appconfig.Config{}, "fly.toml")
+			appName, _, err := determineAppName(ctx, nil, &appconfig.Config{}, "fly.toml", false)
 
 			require.NoError(t, err)
 			if tc.wantName != "" {
@@ -596,7 +638,7 @@ func TestDetermineRegionReplacesDeprecatedRegion(t *testing.T) {
 		},
 		{
 			name:            "from the command line",
-			flagRegion:      "bom",
+			flagRegion:      " BoM ",
 			placements:      []flaps.RegionPlacement{{Region: "sin", Count: 1}},
 			wantAsked:       "sin",
 			wantRegion:      "sin",
@@ -707,6 +749,20 @@ func TestDeprecatedRegionReplacementsAreLive(t *testing.T) {
 // state.Region and fails with "region bom not found".
 func TestNormalizeLoadedManifest(t *testing.T) {
 	const warning = "Warning: region bom is retired, using sin instead\n"
+
+	t.Run("generate overrides the manifest app and its source", func(t *testing.T) {
+		flags := newGenerate().Flags()
+		require.NoError(t, flags.Parse([]string{"plan.json", "--app", "requested", "--org", "owner", "--region", "ord"}))
+		ctx := flagctx.NewContext(context.WithValue(t.Context(), plan.PlanStepKey, "generate"), flags)
+		m := LaunchManifest{Plan: &plan.LaunchPlan{AppName: "original"}}
+
+		normalizeLoadedManifest(ctx, &m)
+
+		require.Equal(t, "requested", m.Plan.AppName)
+		require.Equal(t, "--app", m.PlanSource.appNameSource)
+		require.Equal(t, "owner", m.Plan.OrgSlug)
+		require.Equal(t, "ord", m.Plan.RegionCode)
+	})
 
 	t.Run("moves a retired region", func(t *testing.T) {
 		ctx := newBuildManifestCtx(t)
@@ -969,15 +1025,15 @@ func TestPlanSummaryRegion(t *testing.T) {
 // it or Ctrl-C at the prompt, records them in launch metrics on one line.
 func TestRecoverableErrorsSummary(t *testing.T) {
 	r := &recoverableErrorBuilder{canEnterUi: true}
-	require.NoError(t, r.tryRecover(recoverableInUiError{errors.New("failed to determine region:\n  invalid region")}))
-	require.NoError(t, r.tryRecover(recoverableInUiError{appNameTakenErr("app")}))
+	require.NoError(t, r.tryRecover(recoverableInUiError{"region", errors.New("failed to determine region:\n  invalid region")}))
+	require.NoError(t, r.tryRecover(recoverableInUiError{"app_name", appNameTakenErr("app")}))
 
 	assert.Equal(t, "failed to determine region: invalid region; app name app is already taken", r.summary())
 	assert.Empty(t, (*recoverableErrorBuilder)(nil).summary())
 	assert.Empty(t, (&recoverableErrorBuilder{}).summary())
 
 	long := &recoverableErrorBuilder{canEnterUi: true}
-	require.NoError(t, long.tryRecover(recoverableInUiError{errors.New(strings.Repeat("€", maxSummaryLen))}))
+	require.NoError(t, long.tryRecover(recoverableInUiError{"region", errors.New(strings.Repeat("€", maxSummaryLen))}))
 	s := long.summary()
 	assert.True(t, utf8.ValidString(s))
 	assert.LessOrEqual(t, len(s), maxSummaryLen+len("…"))
@@ -1003,7 +1059,7 @@ func TestResolveManifestRegion(t *testing.T) {
 		{"", "ord"},
 		{" ANY ", "ord"},
 		{"fra", "fra"},
-		{"qro", "dfw"}, // retired, with a known replacement
+		{"qro", "iad"}, // retired, with a known replacement
 		{"bom", "sin"}, // retired, with a known replacement
 		{"xyz", "fra"},
 	} {

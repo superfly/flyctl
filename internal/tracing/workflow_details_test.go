@@ -2,8 +2,11 @@ package tracing
 
 import (
 	"context"
+	"crypto/x509"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"os/exec"
@@ -34,6 +37,11 @@ func TestWorkflowStructuredErrorDetails(t *testing.T) {
 		{"network refusal", &net.OpError{Op: "dial", Net: "tcp", Err: syscall.ECONNREFUSED}, map[string]string{"error.type": "network", "network.error.code": "connection_refused"}},
 		{"DNS lookup", &net.DNSError{Name: "private-host", IsNotFound: true}, map[string]string{"error.type": "network", "network.error.code": "dns_not_found"}},
 		{"wrapped DNS lookup", &net.OpError{Op: "dial", Net: "tcp", Err: &net.DNSError{Name: "private-host", IsNotFound: true}}, map[string]string{"error.type": "network", "network.error.code": "dns_not_found"}},
+		{"json type", &json.UnmarshalTypeError{Field: "private-field"}, map[string]string{"error.type": "json_type"}},
+		{"certificate", fmt.Errorf("private: %w", x509.UnknownAuthorityError{}), map[string]string{"error.type": "tls_unknown_authority"}},
+		{"short read", fmt.Errorf("private: %w", io.ErrUnexpectedEOF), map[string]string{"error.type": "unexpected_eof"}},
+		{"end of stream", io.EOF, map[string]string{"error.type": "eof"}},
+		{"ambiguous stream", errors.Join(io.EOF, io.ErrUnexpectedEOF), nil},
 		{"mixed failures", errors.Join(sqlStateError{"42P01"}, errors.New("private")), nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {

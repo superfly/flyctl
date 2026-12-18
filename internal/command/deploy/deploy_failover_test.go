@@ -9,21 +9,26 @@ import (
 	pkgerrors "github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/superfly/flyctl/internal/build/imgsrc"
 )
 
-func TestCanFailOverToHTTPS(t *testing.T) {
+func TestCanRetryBuild(t *testing.T) {
 	ctx := context.Background()
 
 	// The builder couldn't be reached over WireGuard: HTTPS might work.
-	assert.True(t, canFailOverToHTTPS(ctx, errors.New("failed building options: tunnel unavailable")))
+	assert.True(t, canRetryBuild(ctx, errors.New("failed building options: tunnel unavailable")))
 
 	// The builder ran the build and a RUN step failed: HTTPS would fail the same way.
 	runFailed := pkgerrors.Wrap(&gatewaypb.ExitError{ExitCode: 1}, `process "/bin/sh -c npm run build" did not complete successfully`)
-	assert.False(t, canFailOverToHTTPS(ctx, pkgerrors.Wrap(runFailed, "error building")))
+	assert.False(t, canRetryBuild(ctx, pkgerrors.Wrap(runFailed, "error building")))
+
+	// A registry transport error has already had its one chance to recover the push.
+	assert.False(t, canRetryBuild(ctx, pkgerrors.Wrap(imgsrc.ErrRegistryBlobTimeout, "push failed")))
+	assert.False(t, canRetryBuild(ctx, pkgerrors.Wrap(imgsrc.ErrRegistryLayerWrite, "push failed")))
 
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	assert.False(t, canFailOverToHTTPS(canceled, errors.New("error building: context canceled")))
+	assert.False(t, canRetryBuild(canceled, errors.New("error building: context canceled")))
 }
 
 func TestHTTPSFailoverError(t *testing.T) {

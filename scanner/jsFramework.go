@@ -57,13 +57,97 @@ func detectPortFromSource() int {
 	return 0
 }
 
+// Each scanner can opt in to its own starter without changing scan order.
+type jsStarter uint8
+
+const (
+	noJSStarter jsStarter = iota
+	nuxtStarter
+	svelteKitStarter
+)
+
+// configureSvelteKitStarter picks up a SvelteKit app that has no start
+// script, as in SvelteKit's starter template. The Dockerfile generator
+// switches the app to adapter-node, runs the build and starts ./build/index.js.
+//
+// It runs after every other scanner, so a project that was detected as
+// something else before (its own Dockerfile, a server in another language
+// with a SvelteKit front end, a prebuilt static site) still is.
+func configureSvelteKitStarter(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
+	return scanJSFramework(sourceDir, svelteKitStarter)
+}
+
+// svelteKitMajor captures the major version of a range such as "^3.2.0".
+var svelteKitMajor = regexp.MustCompile(`^[\^~>=v\s]*(\d+)`)
+
+// otherSvelteKitAdapter matches SvelteKit adapter packages by name, official
+// (@sveltejs/adapter-static) and community (svelte-adapter-bun,
+// sveltekit-adapter-x). It does not match unrelated packages such as
+// @prisma/adapter-pg.
+var otherSvelteKitAdapter = regexp.MustCompile(`^@sveltejs/adapter-|(?:^|/)svelte-?kit-adapter-|(?:^|/)svelte-adapter-`)
+
+// isSvelteKitWithoutStartScript reports whether the Dockerfile generator
+// builds and starts package.json as a SvelteKit app without a start script.
+func isSvelteKitWithoutStartScript(packageJson map[string]any) bool {
+	// The generator and the family check below only look in devDependencies.
+	devDeps, _ := packageJson["devDependencies"].(map[string]any)
+	kit, _ := devDeps["@sveltejs/kit"].(string)
+
+	// The generator installs the current adapter-node, which needs
+	// SvelteKit 3 or later; npm refuses it on an older one.
+	m := svelteKitMajor.FindStringSubmatch(kit)
+	if m == nil {
+		return false
+	}
+	if major, err := strconv.Atoi(m[1]); err != nil || major < 3 {
+		return false
+	}
+
+	// The generator starts "main" or "module" in preference to the SvelteKit
+	// build, and neither file is in the image.
+	if packageJson["main"] != nil || packageJson["module"] != nil {
+		return false
+	}
+
+	// The generator only builds the app when there is a build script, and
+	// with a dev script of exactly "vite" it serves a plain Vite site from
+	// nginx instead.
+	scripts, _ := packageJson["scripts"].(map[string]any)
+	build, _ := scripts["build"].(string)
+	if strings.TrimSpace(build) == "" || scripts["dev"] == "vite" {
+		return false
+	}
+
+	// The generator replaces the configured adapter with adapter-node. That
+	// is what the starter's adapter-auto is for; a project that chose a
+	// static, Cloudflare, Bun or other adapter is left alone.
+	deps, _ := packageJson["dependencies"].(map[string]any)
+	hasAdapter := false
+	for _, section := range []map[string]any{deps, devDeps} {
+		for name := range section {
+			switch {
+			case name == "@sveltejs/adapter-auto" || name == "@sveltejs/adapter-node":
+				hasAdapter = true
+			case otherSvelteKitAdapter.MatchString(name):
+				return false
+			}
+		}
+	}
+
+	return hasAdapter
+}
+
 // Handle js frameworks separate from other node applications.  Currently the requirements
 // for a framework is pretty low: to have a "start" script.  Because we are actually
 // going to be running a js application to generate a Dockerfile there is one more
 // criteria: if you are running node, the running node version must be at least 16,
 // for bun the running bun version must be at least 0.5.3.  If there turns out to be
 // demand for earlier versions of node or bun, we can adjust this requirement.
-func configureJsFramework(sourceDir string, config *ScannerConfig) (*SourceInfo, error) {
+func configureJsFramework(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
+	return scanJSFramework(sourceDir, noJSStarter)
+}
+
+func scanJSFramework(sourceDir string, starter jsStarter) (*SourceInfo, error) {
 	// first ensure that there is a package.json
 	if !checksPass(sourceDir, fileExists("package.json")) {
 		return nil, nil
@@ -75,6 +159,7 @@ func configureJsFramework(sourceDir string, config *ScannerConfig) (*SourceInfo,
 	if err != nil {
 		return nil, nil
 	} else {
+		packageJson = nil
 		err = json.Unmarshal(data, &packageJson)
 		if err != nil {
 			return nil, nil
@@ -103,9 +188,20 @@ func configureJsFramework(sourceDir string, config *ScannerConfig) (*SourceInfo,
 			}
 		}
 
+		// Astro's starter templates have no start script; the Dockerfile
+		// generator builds them with "astro build" instead.
+		deps, _ := packageJson["dependencies"].(map[string]any)
+		isAstro := deps["astro"] != nil && !checksPass(sourceDir, fileExists("Dockerfile", "Containerfile"))
+
+		// The generator builds Nuxt starters without a start script. It
+		// recognizes nuxt only in dependencies.
+		build, _ := scripts["build"].(string)
+		isNuxt := starter == nuxtStarter && deps["nuxt"] != nil && build != ""
+		isSvelteKit := starter == svelteKitStarter && isSvelteKitWithoutStartScript(packageJson)
+
 		// bail if no entrypoint can be found, or if there's a package.json but no start script
 		// (this allows static sites with package.json for dev serving to fall through to configureStatic)
-		if main == "" || !hasStartScript {
+		if !isAstro && !isNuxt && !isSvelteKit && (main == "" || !hasStartScript) {
 			return nil, nil
 		}
 	}
@@ -297,8 +393,8 @@ func configureJsFramework(sourceDir string, config *ScannerConfig) (*SourceInfo,
 		srcInfo.Port = 80
 	}
 
-	// Try to detect port from source code if not found in Dockerfile
-	if srcInfo.Port == 0 {
+	// SvelteKit starts its adapter-node build on 3000, even if a stray server.js specifies another port.
+	if srcInfo.Port == 0 && starter != svelteKitStarter {
 		if detectedPort := detectPortFromSource(); detectedPort != 0 {
 			srcInfo.Port = detectedPort
 		}
@@ -346,55 +442,45 @@ func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchP
 		}
 
 		_, err = os.Stat("node_modules")
-		if errors.Is(err, fs.ErrNotExist) {
-			// no existing node_modules directory: run package directly
-			args = []string{"npx", "--yes", "@flydotio/dockerfile@latest"}
-
-			// add additional flags from launch command
-			if len(flags) > 0 {
-				args = append(args, flags...)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			args = []string{"npx", "--yes"}
+		case absFileExists("bun.lockb"):
+			args = []string{"bun", "add", "-d"}
+		case absFileExists("pnpm-lock.yaml"):
+			args = []string{"pnpm", "add", "-D"}
+			if absFileExists("pnpm-workspace.yaml") {
+				args = []string{"pnpm", "add", "-w", "-D"}
 			}
-		} else {
-			// build command to install package using preferred package manager
-			args = []string{"npm", "install", "@flydotio/dockerfile@latest", "--save-dev"}
-
-			_, err = os.Stat("yarn.lock")
-			if !errors.Is(err, fs.ErrNotExist) {
-				args = []string{"yarn", "add", "@flydotio/dockerfile@latest", "--dev"}
-			}
-
-			_, err = os.Stat("pnpm-lock.yaml")
-			if !errors.Is(err, fs.ErrNotExist) {
-
-				_, err = os.Stat("pnpm-workspace.yaml")
-				if errors.Is(err, fs.ErrNotExist) {
-					args = []string{"pnpm", "add", "-D", "@flydotio/dockerfile@latest"}
-				} else {
-					args = []string{"pnpm", "add", "-w", "-D", "@flydotio/dockerfile@latest"}
-				}
-			}
-
-			_, err = os.Stat("bun.lockb")
-			if !errors.Is(err, fs.ErrNotExist) {
-				args = []string{"bun", "add", "-d", "@flydotio/dockerfile@latest"}
-			}
+		case absFileExists("yarn.lock"):
+			args = []string{"yarn", "add", "--dev"}
+		default:
+			args = []string{"npm", "install", "--save-dev"}
 		}
 
-		// check first to see if the package is already installed
-		installed := false
-
-		deps, ok := packageJson["dependencies"].(map[string]any)
-		if ok && deps["@flydotio/dockerfile"] != nil {
-			installed = true
+		deps, _ := packageJson["dependencies"].(map[string]any)
+		devDeps, _ := packageJson["devDependencies"].(map[string]any)
+		declared, _ := deps[nodeGenerator].(string)
+		if declared == "" {
+			declared, _ = devDeps[nodeGenerator].(string)
 		}
 
-		deps, ok = packageJson["devDependencies"].(map[string]any)
-		if ok && deps["@flydotio/dockerfile"] != nil {
-			installed = true
+		spec := latestNodeGenerator
+		if srcInfo.Runtime.Language == "node" {
+			// Use the checked version for both install and npx. npm can
+			// omit devDependencies even when the install succeeds.
+			spec, err = checkNodeGenerator(args[0], srcInfo.Runtime.Version, declared)
+			if err != nil {
+				return err
+			}
 		}
 
 		// install/run command
-		if !installed || args[0] == "npx" {
+		if declared == "" || args[0] == "npx" {
+			args = append(args, spec)
+			if args[0] == "npx" {
+				args = append(args, flags...)
+			}
 			fmt.Printf("installing: %s\n", strings.Join(args[:], " "))
 			cmd := exec.Command(args[0], args[1:]...)
 
@@ -407,7 +493,7 @@ func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchP
 					srcInfo.DeployDocs = "Correct the errors and run 'fly deploy' to deploy your app."
 					fmt.Println()
 				} else {
-					return fmt.Errorf("failed to install @flydotio/dockerfile: %w", err)
+					return nodeGeneratorError(err, "failed to install @flydotio/dockerfile")
 				}
 			}
 		}
@@ -419,12 +505,11 @@ func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchP
 
 			if args[0] == "bun" {
 				xcmd = "bunx"
+				args = []string{"dockerfile"}
 			} else {
 				xcmd = "npx"
+				args = []string{spec}
 			}
-
-			// build a new command
-			args = []string{"dockerfile"}
 
 			// find npx/bunx in path
 			xcmdpath, err := exec.LookPath(xcmd)
@@ -466,7 +551,7 @@ func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchP
 					srcInfo.DeployDocs = "Correct the errors and run 'fly deploy' to deploy your app.\n"
 					fmt.Println()
 				} else {
-					return fmt.Errorf("failed to generate Dockerfile: %w", err)
+					return nodeGeneratorError(err, "failed to generate Dockerfile")
 				}
 			}
 		}

@@ -244,48 +244,122 @@ func TestLaunchWithoutManagedPostgresCluster(t *testing.T) {
 	assert.False(t, state.willCreateManagedPostgresCluster(""))
 }
 
-func TestIsComputeValid(t *testing.T) {
-	tests := []struct {
-		name     string
-		compute  *appconfig.Compute
-		expected bool
-	}{
-		{
-			name:     "nil compute",
-			compute:  nil,
-			expected: false,
-		},
-		{
-			name: "compute with nil MachineGuest",
-			compute: &appconfig.Compute{
-				MachineGuest: nil,
-			},
-			expected: false,
-		},
-		{
-			name: "valid compute with MachineGuest",
-			compute: &appconfig.Compute{
-				MachineGuest: &fly.MachineGuest{
-					CPUKind:  "shared",
-					CPUs:     1,
-					MemoryMB: 256,
-				},
-			},
-			expected: true,
-		},
-		{
-			name: "valid compute with empty MachineGuest",
-			compute: &appconfig.Compute{
-				MachineGuest: &fly.MachineGuest{},
-			},
-			expected: true,
-		},
-	}
+func TestUpdateConfigSuspendAfterPlanEdits(t *testing.T) {
+	flags := New().Flags()
+	require.NoError(t, flags.Parse([]string{"--auto-stop", "suspend"}))
+	ctx := flagctx.NewContext(context.Background(), flags)
 
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result := isComputeValid(tt.compute)
-			assert.Equal(t, tt.expected, result)
+	for _, tc := range []struct {
+		name   string
+		worker *appconfig.Compute
+		want   fly.MachineAutostop
+	}{
+		{"resized app", nil, fly.MachineAutostopSuspend},
+		{"large worker", &appconfig.Compute{Size: "performance-2x"}, fly.MachineAutostopStop},
+		{"memory_mb wins", &appconfig.Compute{Memory: "1gb", MachineGuest: &fly.MachineGuest{CPUs: 2, MemoryMB: 4096}}, fly.MachineAutostopStop},
+		{"GPU with memory override", &appconfig.Compute{Size: "a100-40gb", Memory: "1gb"}, fly.MachineAutostopStop},
+		{"invalid memory", &appconfig.Compute{Memory: "invalid"}, fly.MachineAutostopStop},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The manifest resized the app from 4GB to 1GB.
+			app := &appconfig.Compute{Memory: "4gb", MachineGuest: &fly.MachineGuest{CPUKind: "shared", CPUs: 2}}
+			cfg := appconfig.NewConfig()
+			if tc.worker != nil {
+				cfg.Processes = map[string]string{"app": "run-app", "worker": "run-worker"}
+				app.Processes = []string{"app"}
+				tc.worker.Processes = []string{"worker"}
+			}
+			state := &launchState{
+				LaunchManifest: LaunchManifest{Plan: &plan.LaunchPlan{
+					HttpServicePort: 8080,
+					MemoryMB:        1024,
+					Compute:         []*appconfig.Compute{app, tc.worker},
+				}},
+				planBuildCache: planBuildCache{appConfig: cfg},
+			}
+			state.updateConfig(ctx)
+			assert.Equal(t, "1gb", app.Memory)
+			assert.Equal(t, new(tc.want), cfg.HTTPService.AutoStopMachines)
+		})
+	}
+}
+
+func TestWebUIConfirmsManifestMemoryWithoutCompute(t *testing.T) {
+	ctx := flagctx.NewContext(t.Context(), New().Flags())
+	for _, tc := range []struct {
+		name   string
+		web    *appconfig.Compute
+		reply  string
+		wantMB int
+	}{
+		{"confirm memory", &appconfig.Compute{Memory: "2gb"}, "2048", 2048},
+		{"confirm memory_mb", &appconfig.Compute{Memory: "1gb", MachineGuest: &fly.MachineGuest{MemoryMB: 2048}}, "2048", 2048},
+		{"resize back", &appconfig.Compute{Memory: "2gb"}, "1024", 1024},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := appconfig.NewConfig()
+			cfg.Processes = map[string]string{"web": "serve", "worker": "work"}
+			tc.web.Processes = []string{"web"}
+			cfg.Compute = []*appconfig.Compute{
+				{Processes: []string{"worker"}, MachineGuest: &fly.MachineGuest{CPUs: 1}},
+				tc.web,
+			}
+			state := &launchState{
+				originalCompute: &appconfig.Compute{Memory: "1gb"},
+				LaunchManifest:  LaunchManifest{Plan: &plan.LaunchPlan{MemoryMB: 1024, Compute: cfg.Compute}},
+				planBuildCache:  planBuildCache{appConfig: cfg},
+			}
+			require.NoError(t, state.prepareWebUIMemory())
+			require.Equal(t, 2048, state.Plan.MemoryMB)
+			require.NoError(t, state.applyWebUIPlan(ctx, map[string]any{
+				"vm_memory": tc.reply, "vm_cpus": 1, "vm_cpu_kind": "shared",
+			}))
+			require.NoError(t, state.updateComputeFromDeprecatedGuestFields(ctx))
+			state.updateConfig(ctx)
+			web, err := cfg.ToMachineConfig("web", nil)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantMB, web.Guest.MemoryMB)
+			worker, err := cfg.ToMachineConfig("worker", nil)
+			require.NoError(t, err)
+			assert.Equal(t, 1024, worker.Guest.MemoryMB)
+		})
+	}
+}
+
+func TestWebUIMemoryAfterManifestEdit(t *testing.T) {
+	flags := New().Flags()
+	require.NoError(t, flags.Parse([]string{"--auto-stop", "suspend"}))
+	ctx := flagctx.NewContext(t.Context(), flags)
+
+	for _, tc := range []struct {
+		name, memory string
+		wantMB       int
+		wantAutoStop fly.MachineAutostop
+	}{
+		{"confirm manifest edit", "1024", 1536, fly.MachineAutostopSuspend},
+		{"resize to suspend limit", "2048", 2048, fly.MachineAutostopSuspend},
+		{"resize above suspend limit", "4096", 4096, fly.MachineAutostopStop},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The user edited the VM in the manifest before opening the UI.
+			cfg := appconfig.NewConfig()
+			cfg.Compute = []*appconfig.Compute{{Memory: "1536mb"}}
+			state := &launchState{
+				originalCompute: &appconfig.Compute{Memory: "1gb"},
+				LaunchManifest:  LaunchManifest{Plan: &plan.LaunchPlan{MemoryMB: 1024, Compute: cfg.Compute}},
+				planBuildCache:  planBuildCache{appConfig: cfg},
+			}
+			require.NoError(t, state.applyWebUIPlan(ctx, map[string]any{
+				"compute":           cfg.Compute,
+				"vm_memory":         tc.memory,
+				"http_service_port": 8080,
+			}))
+			state.updateConfig(ctx)
+			machine, err := cfg.ToMachineConfig("", nil)
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantMB, machine.Guest.MemoryMB)
+			require.NotNil(t, cfg.HTTPService)
+			assert.Equal(t, new(tc.wantAutoStop), cfg.HTTPService.AutoStopMachines)
 		})
 	}
 }
@@ -326,6 +400,14 @@ func TestUpdateConfigWritesPlanMemoryOnce(t *testing.T) {
 		assert.Zero(t, got.MemoryMB)
 	})
 
+	t.Run("unchanged plan keeps both memory keys", func(t *testing.T) {
+		compute := &appconfig.Compute{Memory: "2gb", MachineGuest: &fly.MachineGuest{MemoryMB: 1024}}
+		state := newState(compute, 1024)
+		state.updateConfig(context.Background())
+		assert.Equal(t, "2gb", compute.Memory)
+		assert.Equal(t, 1024, compute.MemoryMB)
+	})
+
 	t.Run("an explicit memory_mb is kept", func(t *testing.T) {
 		compute := &appconfig.Compute{MachineGuest: &fly.MachineGuest{CPUKind: "shared", CPUs: 1, MemoryMB: 2048}}
 		state := newState(compute, 1024)
@@ -335,6 +417,36 @@ func TestUpdateConfigWritesPlanMemoryOnce(t *testing.T) {
 		got := state.appConfig.Compute[0]
 		assert.Equal(t, 2048, got.MemoryMB)
 		assert.Empty(t, got.Memory)
+	})
+
+	for _, tc := range []struct {
+		name, size, memory string
+		planMB             int
+		want               string
+	}{
+		{"edited memory", "shared-cpu-1x", "512mb", 1024, "1gb"},
+		{"edit back to preset", "shared-cpu-1x", "512mb", 256, "256mb"},
+		{"equivalent memory", "shared-cpu-1x", "1024mb", 1024, "1024mb"},
+		{"unknown size has no preset defaults", "unknown", "", 1024, "1gb"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			compute := &appconfig.Compute{
+				Size:         tc.size,
+				Memory:       tc.memory,
+				MachineGuest: &fly.MachineGuest{KernelArgs: []string{"quiet"}},
+			}
+			state := newState(compute, tc.planMB)
+			state.updateConfig(context.Background())
+			assert.Equal(t, tc.want, compute.Memory)
+			assert.Zero(t, compute.MemoryMB)
+		})
+	}
+
+	t.Run("edited memory on a size-only block", func(t *testing.T) {
+		compute := &appconfig.Compute{Size: "shared-cpu-1x"}
+		state := newState(compute, 1024)
+		state.updateConfig(context.Background())
+		assert.Equal(t, "1gb", compute.Memory)
 	})
 }
 
@@ -467,7 +579,9 @@ func TestDeployHintKeepsPathsOutOfTheCommand(t *testing.T) {
 // A cluster that exists but failed to attach may already have the app's
 // database and default user: retrying needs --yes and a new user.
 func TestPostgresAttachRetry(t *testing.T) {
-	retry := postgresAttachRetry("my-app-db", "my-app")
+	retry := postgresAttachRetry("my-app-db", "my-app", false)
+	assert.Contains(t, retry, "--superuser=false")
+	assert.Contains(t, postgresAttachRetry("my-app-db", "my-app", true), "--superuser=true")
 
 	assert.Contains(t, retry, "fly postgres attach --app my-app my-app-db")
 	assert.Contains(t, retry, "--yes")
@@ -476,6 +590,7 @@ func TestPostgresAttachRetry(t *testing.T) {
 	err := attachFailed(errors.New("secrets unavailable"), retry)
 	assert.ErrorIs(t, err, errPostgresAttach)
 	assert.ErrorContains(t, err, retry)
+	assert.ErrorContains(t, err, "if DATABASE_URL is unset and there is no attachment")
 }
 
 // Launching onto an existing Managed Postgres cluster sets the URL `fly mpg

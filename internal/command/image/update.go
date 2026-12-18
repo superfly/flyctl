@@ -21,8 +21,10 @@ updated, which can briefly interrupt service. Only images whose versions
 Fly.io tracks, such as Fly Postgres, have newer versions to move to.
 
 When a Machine's image would change, you see the config change and confirm
-it. Pass --yes to skip the prompts; without a terminal it's required. With
---yes, every Machine is updated, even those whose image doesn't change.
+it. Pass --yes to skip the prompts. It's required without a terminal.
+With --yes, fly skips Machines already on the target digest unless you
+specify a different registry, repository or tag. If you pass --image
+without a digest, fly still updates each Machine because tags can move.
 
 For Postgres apps, you confirm once, Machines already on the target image
 are skipped, and replicas are updated before the primary. Machines not

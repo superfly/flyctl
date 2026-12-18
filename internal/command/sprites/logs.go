@@ -77,6 +77,8 @@ func runLogs(ctx context.Context, s *session) error {
 		return err
 	}
 
+	ctx = withSprites2API(ctx)
+
 	query := url.Values{}
 	if service := flag.GetString(ctx, "service"); service != "" {
 		// The API answers a service it doesn't know with no lines, which

@@ -58,7 +58,41 @@ const (
 	DeploymentStrategySimple DeploymentStrategy = "SIMPLE"
 )
 
+// ReleaseBuild records the image choice under build. Readers that validate
+// top-level app settings already ignore this client-only section.
+type ReleaseBuild struct {
+	ComposeProjectImage *bool `json:"flyctl_compose_project_image,omitempty"`
+}
+
+// Retain only the fields needed to identify a previous Compose deployment.
+type ReleaseConfig struct {
+	Build      ReleaseBuild `json:"build,omitzero"`
+	Compose    bool         `json:"-"`
+	NonCompose bool         `json:"-"`
+}
+
+func (c *ReleaseConfig) UnmarshalJSON(data []byte) error {
+	var cfg struct {
+		App   string `json:"app"`
+		Build *struct {
+			ReleaseBuild
+			Compose *struct{} `json:"compose"`
+		} `json:"build"`
+	}
+	// Other release consumers do not require a parseable app config.
+	*c = ReleaseConfig{}
+	// A Machine-derived config can include app but omit build entirely.
+	if err := json.Unmarshal(data, &cfg); err == nil && cfg.Build != nil {
+		c.Build = cfg.Build.ReleaseBuild
+		c.Compose = cfg.Build.Compose != nil
+		c.NonCompose = cfg.App != "" && cfg.Build.Compose == nil && c.Build.ComposeProjectImage == nil
+	}
+
+	return nil
+}
+
 type Release struct {
+	Config             ReleaseConfig      `json:"config,omitzero"`
 	ID                 string             `json:"id"`
 	Version            int                `json:"version"`
 	Stable             bool               `json:"stable"`
@@ -280,6 +314,13 @@ func (c *Client) UpdateRelease(ctx context.Context, releaseID, status string, me
 
 	body, err := io.ReadAll(res.Body)
 	if err != nil {
+		// A stalled body must not turn a known 4xx into a retryable timeout.
+		if res.StatusCode >= http.StatusBadRequest && res.StatusCode < http.StatusInternalServerError {
+			statusErr := &StatusError{Op: "update release", StatusCode: res.StatusCode, Body: "failed to read response body"}
+
+			return nil, fmt.Errorf("%w: %w", statusErr, err)
+		}
+
 		return nil, fmt.Errorf("failed to read response body: %w", err)
 	}
 

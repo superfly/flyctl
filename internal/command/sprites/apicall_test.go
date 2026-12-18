@@ -3,6 +3,7 @@ package sprites
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -11,6 +12,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	sprites "github.com/superfly/sprites-go"
+
+	"github.com/superfly/flyctl/internal/flyerr"
 )
 
 // withBackend answers a request for a sprite's details as the API does for a
@@ -123,5 +126,39 @@ func TestRequireSprites2(t *testing.T) {
 		}
 
 		assert.Equal(t, []string{"GET /v1/sprites/dev"}, api.requests)
+	}
+}
+
+// Ensure running Sprite quotas suggest stopping a Sprite and preserve the retry delay.
+func TestActiveSpriteAdvice(t *testing.T) {
+	body := `{"error":{"code":"org_limit_exceeded","message":"limit","details":{"setting":"max_active_sprites","limit":6}}}`
+	resp := &http.Response{StatusCode: 429, Header: http.Header{"Retry-After": {"9"}}, Body: io.NopCloser(strings.NewReader(body))}
+	err := explainLimit(apiError(resp))
+	require.ErrorContains(t, err, "6 running Sprites")
+	require.ErrorContains(t, err, "Stop an unused Sprite")
+	advice := flyerr.GetErrorSuggestion(err)
+	assert.Contains(t, advice, "Try again in 9s")
+	assert.NotContains(t, advice, "destroy")
+}
+
+// Ensure create, deletion, checkpoint and fork conflicts keep typed codes and recovery text.
+func TestConflictAdvice(t *testing.T) {
+	for _, tc := range []struct {
+		body, code, message, reason string
+		retry                       bool
+	}{
+		{`{"code":"already_exists","error":"Inspect this Sprite."}`, "already_exists", "Inspect this Sprite.", "", false},
+		{`{"code":"name_being_deleted","error":"Retry after deletion.","retryable":true}`, "name_being_deleted", "Retry after deletion.", "", true},
+		{`{"error":{"code":"idempotency_conflict","message":"Inspect the destination.","details":{"reason":"destination_indexed"}}}`, "idempotency_conflict", "Inspect the destination.", "destination_indexed", false},
+		{`{"error":{"code":"checkpoint_already_exists","message":"List checkpoints.","details":{"reason":"id_in_use"}}}`, "checkpoint_already_exists", "List checkpoints.", "id_in_use", false},
+	} {
+		resp := &http.Response{StatusCode: 409, Body: io.NopCloser(strings.NewReader(tc.body))}
+		err := apiError(resp)
+		var e *sprites.APIError
+		require.ErrorAs(t, err, &e)
+		assert.EqualError(t, err, tc.message)
+		assert.Equal(t, tc.code, e.ErrorCode)
+		assert.Equal(t, tc.reason, e.Reason)
+		assert.Equal(t, tc.retry, e.Retryable)
 	}
 }

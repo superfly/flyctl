@@ -284,7 +284,7 @@ func (s *server) buildTunnel(ctx context.Context, org *fly.Organization, reestab
 
 	// not checking the region is intentional, it's static during the lifetime of the agent
 	if tunnel = s.tunnels[tk]; tunnel != nil && !reestablish {
-		// tunnel already exists
+		tunnel.RecordTunnelTrace(ctx, true)
 		return
 	}
 
@@ -301,7 +301,15 @@ func (s *server) buildTunnel(ctx context.Context, org *fly.Organization, reestab
 		}
 	} else {
 		var state *wg.WireGuardState
-		if state, err = wireguard.StateForOrg(ctx, client, org.ID, org.Slug, os.Getenv("FLY_AGENT_WG_REGION"), "", reestablish, network); err != nil {
+		tr := wg.TunnelTraceFromContext(ctx)
+		if tr != nil {
+			tr.PeerSetup.Start = time.Now()
+		}
+		state, err = wireguard.StateForOrg(ctx, client, org.ID, org.Slug, os.Getenv("FLY_AGENT_WG_REGION"), "", reestablish, network)
+		if tr != nil {
+			tr.PeerSetup.Finish(err)
+		}
+		if err != nil {
 			return
 		}
 
@@ -332,6 +340,7 @@ func (s *server) buildTunnel(ctx context.Context, org *fly.Organization, reestab
 	}
 
 	s.tunnels[tk] = tunnel
+	tunnel.RecordTunnelTrace(ctx, false)
 
 	if tunnel.Ephemeral() {
 		go s.watchTunnel(tk, tunnel)
@@ -544,15 +553,11 @@ func (s *server) probeTunnel(ctx context.Context, slug, network string) (err err
 
 	s.printf("probing %q ...", slug)
 
-	caller := ctx
-	ctx, cancel := context.WithTimeoutCause(ctx, 5*time.Second, fmt.Errorf("probing WireGuard tunnel: %w", context.DeadlineExceeded))
-	defer cancel()
-
 	var results []net.IP
-	switch results, err = tunnel.LookupAAAA(ctx, "_api.internal"); {
+	switch results, err = tunnel.Probe(ctx); {
 	case err != nil:
 		// the peer may have been removed on web
-		if !tunnel.Ephemeral() && caller.Err() == nil {
+		if !tunnel.Ephemeral() && ctx.Err() == nil {
 			s.requestPeerValidation()
 		}
 

@@ -30,6 +30,7 @@ func determineSourceInfoWithPort(ctx context.Context, appConfig *appconfig.Confi
 
 	scannerConfig := &scanner.ScannerConfig{
 		ExistingPort: existingPort,
+		HasStatics:   len(appConfig.Statics) > 0,
 		Mode:         "launch",
 		Colorize:     io.ColorScheme(),
 	}

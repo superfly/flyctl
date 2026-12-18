@@ -240,11 +240,22 @@ func readSPT(streams *iostreams.IOStreams) (string, error) {
 	return spt, nil
 }
 
+func billingGuidance(org *organization, err error) error {
+	if strings.Contains(err.Error(), "https://fly.io/") {
+		return err
+	}
+	return fmt.Errorf("%w Check billing at https://fly.io/dashboard/%s/billing", err, org.RawSlug)
+}
+
+func linkAvailable(kind *string) bool {
+	return kind != nil && (*kind == "card" || *kind == "prepaid" || *kind == "first_prepaid")
+}
+
 func checkAmount(method string, dollars int) error {
 	switch method {
 	case "link":
 		if !slices.Contains(linkAmounts, dollars) {
-			return errors.New("Link takes 5, 10, 25, 50 or 100 dollars. For another amount, use --pay-with checkout")
+			return errors.New("Link takes 5, 10, 25, 50 or 100 dollars. Checkout takes 25 to 1,000 dollars where available")
 		}
 	case "checkout":
 		if dollars < minCheckoutDollars || dollars > maxCheckoutDollars {

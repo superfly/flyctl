@@ -63,13 +63,49 @@ Use ` + "`fly machine wait`" + ` or
 	return cmd
 }
 
+// A busy Machine can exhaust flyd's Get allowance before a lease is
+// acquired. Recheck that single target once, before any write.
+func lookupStartMachine(ctx context.Context, appName, id string) (*fly.Machine, error) {
+	client := flapsutil.ClientFromContext(ctx)
+	m, err := client.Get(ctx, appName, id)
+	if !flydRateLimited(err) {
+		return m, err
+	}
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-time.After(2 * time.Second):
+	}
+
+	current, readErr := client.Get(fly.WithoutHTTPRetries(ctx), appName, id)
+	if readErr != nil {
+		return nil, readErr
+	}
+	if current == nil || current.ID != id || current.Version == "" || current.HostStatus != fly.HostStatusOk {
+		return nil, err
+	}
+
+	return current, nil
+}
+
+func flydRateLimited(err error) bool {
+	var limit *flaps.FlapsError
+	return errors.As(err, &limit) && limit.ResponseStatusCode == http.StatusTooManyRequests &&
+		limit.Error() == "resource_exhausted: rate limit exceeded"
+}
+
 func runMachineStart(ctx context.Context) (err error) {
 	args := flag.Args(ctx)
 
-	machines, ctx, err := selectManyMachines(ctx, args)
-	if err != nil {
-		return err
+	var lookup machineLookup
+	if len(args) == 1 {
+		lookup = lookupStartMachine
 	}
+	machines, selectedCtx, err := selectManyMachinesWithLookup(ctx, args, lookup)
+	if err != nil {
+		return command.WithLookupTimeout(ctx, "Machine", err)
+	}
+	ctx = selectedCtx
 
 	// appName is added to context by selectManyMachines
 	appName := appconfig.NameFromContext(ctx)
@@ -96,7 +132,11 @@ func runMachineStart(ctx context.Context) (err error) {
 			err := startSelected(ctx, appName, machine, false)
 			var retryErr *startRetryError
 			if errors.As(err, &retryErr) {
-				return retryErr.Unwrap()
+				if machine.State != fly.MachineStateCreated || startPreconditionMessage(retryErr) != refusedWhileCreated {
+					return retryErr.Unwrap()
+				}
+				pending = append(pending, pendingStart{machine, retryErr.Unwrap()})
+				continue
 			}
 			if machine.Version != "" && (refusedReplacementStart(err) || startRefusedWhileStopping(err)) {
 				pending = append(pending, pendingStart{machine, err})
@@ -113,10 +153,10 @@ func runMachineStart(ctx context.Context) (err error) {
 		return err
 	}
 	for _, start := range pending {
-		if startRefusedWhileStopping(start.refusal) {
-			err = startAfterStopping(ctx, appName, start.machine, start.refusal)
-		} else {
+		if refusedReplacementStart(start.refusal) {
 			err = startReplacement(ctx, appName, start.machine, start.refusal)
+		} else {
+			err = startAfterTransition(ctx, appName, start.machine, start.refusal)
 		}
 		if err != nil {
 			return err
@@ -126,7 +166,7 @@ func runMachineStart(ctx context.Context) (err error) {
 	return nil
 }
 
-func startAfterStopping(ctx context.Context, appName string, original *fly.Machine, refusal error) error {
+func startAfterTransition(ctx context.Context, appName string, original *fly.Machine, refusal error) error {
 	const timeout = time.Minute
 	waitCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
@@ -150,6 +190,14 @@ func startAfterStopping(ctx context.Context, appName string, original *fly.Machi
 	if current.Version != original.Version {
 		return refusal
 	}
+	if startPreconditionMessage(refusal) == refusedWhileCreated {
+		// Creation can finish on its own. The rate-limit retry used our
+		// last Start, so only accept a live confirmation of this version.
+		if current.ID != original.ID || current.HostStatus != fly.HostStatusOk || current.State != fly.MachineStateStarted {
+			return refusal
+		}
+		return finishSelectedStart(ctx, appName, current, true, original.Version)
+	}
 	switch current.State {
 	case fly.MachineStateStarted:
 		return startSelected(ctx, appName, current, true)
@@ -164,18 +212,26 @@ func startAfterStopping(ctx context.Context, appName string, original *fly.Machi
 		}
 
 		var confirmed bool
-		err = tracing.WorkflowPhase(waitCtx, "request_start", func(ctx context.Context) error {
+		err = tracing.WorkflowPhase(ctx, "request_start", func(ctx context.Context) error {
+			// The stop deadline bounds polling and revalidation. Once those
+			// succeed, let Start finish under the caller and lease deadlines.
+			deadline, _ := waitCtx.Deadline()
+			checkCtx, cancel := context.WithDeadline(ctx, deadline)
+			defer cancel()
 			ticker := time.NewTicker(time.Second)
 			defer ticker.Stop()
 			for {
+				if checkCtx.Err() != nil {
+					return context.Cause(checkCtx)
+				}
 				var err error
-				confirmed, err = startIfStillIn(ctx, appName, leased, fly.MachineStateStopped)
+				confirmed, err = startWithChecks(ctx, checkCtx, appName, leased, fly.MachineStateStopped)
 				if err == nil || !startRefusedWhileStopping(err) {
 					return err
 				}
 				select {
-				case <-waitCtx.Done():
-					return context.Cause(waitCtx)
+				case <-checkCtx.Done():
+					return context.Cause(checkCtx)
 				case <-ticker.C:
 				}
 			}
@@ -184,7 +240,7 @@ func startAfterStopping(ctx context.Context, appName string, original *fly.Machi
 			return err
 		}
 
-		return finishSelectedStart(ctx, appName, leased, confirmed)
+		return finishSelectedStart(ctx, appName, leased, confirmed, "")
 	default:
 		return refusal
 	}
@@ -194,17 +250,44 @@ type startRetryError struct{ error }
 
 func (e *startRetryError) Unwrap() error { return e.error }
 
+// Selection can race a guest exit. Send the event we saw only for a
+// running guest or its stopped exit. Builds have a separate handoff.
+func startEventID(machine *fly.Machine) string {
+	if machine.LeaseNonce == "" || machine.Version == "" || machine.HostStatus != fly.HostStatusOk {
+		return ""
+	}
+	for _, event := range machine.Events {
+		if event == nil || event.Status != machine.State {
+			return ""
+		}
+		if machine.State == fly.MachineStateStarted {
+			return event.ID
+		}
+		// Non-status updates inherit the preceding state.
+		switch event.Type {
+		case "metadata_update", "cordon", "uncordon", "promote", "rootfs_usage":
+			continue
+		case "exit", "crash":
+			if machine.State == fly.MachineStateStopped && event.Source == "flyd" {
+				return machine.Events[0].ID
+			}
+		}
+
+		return ""
+	}
+
+	return ""
+}
+
 func startSelected(ctx context.Context, appName string, machine *fly.Machine, confirmedStart bool) error {
 	var err error
 	if !confirmedStart {
 		if err = tracing.WorkflowPhase(ctx, "request_start", func(ctx context.Context) error {
-			err := Start(ctx, appName, machine)
+			err := Start(flapsutil.WithSingleStart(ctx, startEventID(machine)), appName, machine)
 			if machine.Version == "" || err == nil {
 				return err
 			}
-			var rateLimit *flaps.FlapsError
-			if machine.LeaseNonce != "" && errors.As(err, &rateLimit) &&
-				rateLimit.ResponseStatusCode == http.StatusTooManyRequests && rateLimit.Error() == "resource_exhausted: rate limit exceeded" {
+			if machine.LeaseNonce != "" && flydRateLimited(err) {
 				select {
 				case <-ctx.Done():
 					return ctx.Err()
@@ -255,10 +338,10 @@ func startSelected(ctx context.Context, appName string, machine *fly.Machine, co
 		}
 	}
 
-	return finishSelectedStart(ctx, appName, machine, confirmedStart)
+	return finishSelectedStart(ctx, appName, machine, confirmedStart, "")
 }
 
-func finishSelectedStart(ctx context.Context, appName string, machine *fly.Machine, confirmedStart bool) error {
+func finishSelectedStart(ctx context.Context, appName string, machine *fly.Machine, confirmedStart bool, healthVersion string) error {
 	var err error
 	if flag.GetBool(ctx, "wait") {
 		if !confirmedStart {
@@ -270,7 +353,7 @@ func finishSelectedStart(ctx context.Context, appName string, machine *fly.Machi
 		}
 		if len(machine.Checks) > 0 {
 			if err = tracing.WorkflowPhase(ctx, "wait_for_health_checks", func(ctx context.Context) error {
-				return watch.MachinesChecks(ctx, appName, []*fly.Machine{machine})
+				return watch.MachineVersionChecks(ctx, appName, machine, healthVersion)
 			}); err != nil {
 				return err
 			}
@@ -336,8 +419,12 @@ func startReplacement(ctx context.Context, appName string, original *fly.Machine
 // startIfStillIn starts the Machine again only if it is still in state, at the
 // same version, under the original lease. Wait does not return the matched state.
 func startIfStillIn(ctx context.Context, appName string, machine *fly.Machine, state string) (bool, error) {
+	return startWithChecks(ctx, ctx, appName, machine, state)
+}
+
+func startWithChecks(ctx, checkCtx context.Context, appName string, machine *fly.Machine, state string) (bool, error) {
 	client := flapsutil.ClientFromContext(ctx)
-	current, err := client.Get(ctx, appName, machine.ID)
+	current, err := client.Get(checkCtx, appName, machine.ID)
 	if err != nil {
 		return false, err
 	}
@@ -350,12 +437,15 @@ func startIfStillIn(ctx context.Context, appName string, machine *fly.Machine, s
 	case state:
 		// The start endpoint takes a lease nonce but no version. The lease
 		// acquired before the first request may have expired while waiting.
-		lease, err := client.FindLease(ctx, appName, machine.ID)
+		lease, err := client.FindLease(checkCtx, appName, machine.ID)
 		if err != nil {
 			return false, err
 		}
 		if lease.Data == nil || machine.LeaseNonce == "" || lease.Data.Nonce != machine.LeaseNonce || lease.Data.Version != machine.Version {
 			return false, fmt.Errorf("machine %s no longer holds the original lease", machine.ID)
+		}
+		if err := checkCtx.Err(); err != nil {
+			return false, err
 		}
 		startCtx, cancel := context.WithDeadline(ctx, time.Unix(lease.Data.ExpiresAt, 0))
 		defer cancel()
@@ -363,7 +453,7 @@ func startIfStillIn(ctx context.Context, appName string, machine *fly.Machine, s
 			return false, err
 		}
 
-		return false, Start(startCtx, appName, machine)
+		return false, Start(flapsutil.WithSingleStart(startCtx, ""), appName, machine)
 	default:
 		return false, fmt.Errorf("machine %s is in state %q before retrying start", machine.ID, current.State)
 	}
@@ -412,17 +502,14 @@ func startPreconditionMessage(err error) string {
 func Start(ctx context.Context, appName string, machine *fly.Machine) (err error) {
 	res, err := flapsutil.ClientFromContext(ctx).Start(ctx, appName, machine.ID, machine.LeaseNonce)
 	if err != nil {
-		// TODO(dov): just do the clone
-		switch {
-		case !startTimedOutWhileStarting(err) && strings.Contains(err.Error(), " for machine"):
+		// A plain clone creates an empty volume. Keep the API's recovery advice for mounted Machines.
+		config := machine.GetConfig()
+		hasVolume := config != nil && len(config.Mounts) > 0
+		if !hasVolume && !command.IsLookupNotFound(err) && !startTimedOutWhileStarting(err) && strings.Contains(err.Error(), " for machine") {
 			return fmt.Errorf("could not start machine due to lack of capacity. Try 'flyctl machine clone %s -a %s'", machine.ID, appconfig.NameFromContext(ctx))
-		default:
-			if err := rewriteMachineNotFoundErrors(ctx, err, machine.ID); err != nil {
-				return err
-			}
-
-			return fmt.Errorf("could not start machine %s: %w", machine.ID, err)
 		}
+
+		return machineLookupError(ctx, appName, fmt.Errorf("could not start machine %s: %w", machine.ID, err))
 	}
 
 	if res.Status == "error" {

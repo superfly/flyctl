@@ -5,11 +5,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"strings"
 	"sync"
 
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/tracing"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/crypto/ssh"
 	"golang.org/x/term"
 )
@@ -93,7 +96,15 @@ func (s *SessionIO) attach(ctx context.Context, sess *ssh.Session, cmd string) e
 		return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHSessionIO)
 	}
 
-	return s.attachPipes(ctx, stdin, stdout, stderr, func() error {
+	// Start waits for the server without a context. The command may return
+	// first, so only the first observed outcome can annotate the session.
+	var once sync.Once
+	recordExecResult := func(err error) {
+		once.Do(func() {
+			trace.SpanFromContext(ctx).SetAttributes(attribute.String("ssh.exec.result", execRequestResult(err, cmd)))
+		})
+	}
+	err = s.attachPipes(ctx, stdin, stdout, stderr, func() error {
 		if cmd == "" {
 			_, finishRequest := tracing.StartSSHPhase(ctx, "shell_request")
 			err := sess.Shell()
@@ -113,6 +124,7 @@ func (s *SessionIO) attach(ctx context.Context, sess *ssh.Session, cmd string) e
 		_, finishRequest := tracing.StartSSHPhase(ctx, "exec_request")
 		err := sess.Start(cmd)
 		finishRequest(tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHExecStart))
+		recordExecResult(err)
 		if err != nil {
 			if err == io.EOF {
 				return err
@@ -125,6 +137,35 @@ func (s *SessionIO) attach(ctx context.Context, sess *ssh.Session, cmd string) e
 
 		return sess.Wait()
 	})
+	if cmd != "" && ctx.Err() != nil {
+		recordExecResult(ctx.Err())
+	}
+
+	return err
+}
+
+func execRequestResult(err error, cmd string) string {
+	var netErr net.Error
+	switch {
+	case err == nil:
+		return "accepted"
+	// x/crypto/ssh does not expose a typed error for a negative exec reply.
+	case err.Error() == "ssh: command "+cmd+" failed":
+		return "rejected"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline"
+	case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF), errors.Is(err, net.ErrClosed):
+		return "closed"
+	case errors.As(err, &netErr):
+		if netErr.Timeout() {
+			return "timeout"
+		}
+		return "transport"
+	default:
+		return "other"
+	}
 }
 
 // ErrExecRejected is returned when the server refuses to run a command.

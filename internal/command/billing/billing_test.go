@@ -125,10 +125,10 @@ func at(s string) *time.Time {
 func testSummary() *uiex.BillingSummary {
 	return &uiex.BillingSummary{
 		Organization: "acme",
-		Plan:         ptr("Pay As You Go Plan"),
+		Plan:         ptr("Developer Plan"),
 		Credits: []uiex.BillingCredit{
 			{Kind: "purchased", Name: "Purchased credit", RemainingCents: 618, GrantedCents: ptr(1000)},
-			{Kind: "starter", Name: "Starter credit", RemainingCents: 62, GrantedCents: ptr(100), ExpiresAt: at("2026-12-04T18:00:00Z")},
+			{Kind: "starter", Name: "Welcome credit", RemainingCents: 62, GrantedCents: ptr(100), ExpiresAt: at("2026-12-04T18:00:00Z")},
 			{Kind: "other", Name: "Promotional credit", RemainingCents: 2500, GrantedCents: ptr(2500), ExpiresAt: at("2027-02-01T00:00:00Z")},
 		},
 		Period: &uiex.BillingPeriod{
@@ -161,10 +161,10 @@ func TestOverview(t *testing.T) {
 	assert.Equal(t, []string{"personal"}, h.gqlSlugs)
 	assert.Equal(t, `Organization:      acme
 Billing status:    Current
-Plan:              Pay As You Go Plan
+Plan:              Developer Plan
 Payment method:    Card on file
 Purchased credit:  $10.00
-Starter Credit:    $0.62 left, expires Dec 4, 2026
+Welcome Credit:    $0.62 left, expires Dec 4, 2026
 This month:        Nov 1 to Dec 1, 2026: usage $12.40, credit used $10.00, due $2.40
 Spend alert:       $50.00 (not reached)
 `, r.stdout)
@@ -201,7 +201,7 @@ func TestOverviewJSON(t *testing.T) {
 	assert.Equal(t, "PREPAID_CREDITS_EXHAUSTED", got["billing_status"])
 	assert.Equal(t, false, got["card_on_file"])
 	assert.Equal(t, 0.0, got["purchased_credit_cents"], "a negative balance shows as 0")
-	assert.Equal(t, "Pay As You Go Plan", got["plan"])
+	assert.Equal(t, "Developer Plan", got["plan"])
 	assert.NotContains(t, got, "credits_total_cents")
 	assert.Equal(t, 240.0, got["period"].(map[string]any)["total_cents"])
 	assert.Equal(t, 5000.0, got["spend_alert"].(map[string]any)["amount_cents"])
@@ -224,12 +224,18 @@ func TestOverviewOutOfCredit(t *testing.T) {
 	h.orgs = []orgState{{Status: "PREPAID_CREDITS_EXHAUSTED"}}
 	r = h.run(t, runOverview, "", "--org", "acme")
 	require.NoError(t, r.err)
-	assert.Contains(t, r.stdout, "Buy credit to start again: fly billing credits buy 25 -o acme\n", "Checkout takes 25 or more")
+	assert.Contains(t, r.stdout, "Buy credit to start again: fly billing credits buy 25 -o acme --pay-with checkout\n", "Checkout takes 25 or more")
 
 	h.orgs = []orgState{{Status: "PREPAID_CREDITS_EXHAUSTED", Role: "member"}}
 	r = h.run(t, runOverview, "", "--org", "acme")
 	require.NoError(t, r.err)
 	assert.Contains(t, r.stdout, "Buy credit to start again: fly billing credits buy 10 -o acme --pay-with link\n", "Checkout is for admins")
+
+	summary.Purchase = uiex.BillingPurchase{}
+	r = h.run(t, runOverview, "", "--org", "acme")
+	require.NoError(t, r.err)
+	assert.Contains(t, r.stdout, "Check billing at https://fly.io/dashboard/acme/billing")
+	assert.NotContains(t, r.stdout, "credits buy")
 }
 
 func TestOverviewFreePlanCap(t *testing.T) {
@@ -239,7 +245,7 @@ func TestOverviewFreePlanCap(t *testing.T) {
 	r := h.run(t, runOverview, "", "--org", "acme")
 	require.NoError(t, r.err)
 	assert.Contains(t, r.stdout, "Payment method:    No card on file\n")
-	assert.Contains(t, r.stdout, "Upgrade to Pay As You Go at https://fly.io/dashboard/acme/billing, or wait until the 1st.\n")
+	assert.Contains(t, r.stdout, "Upgrade your organization's plan at https://fly.io/dashboard/acme/billing, or wait until the 1st.\n")
 	assert.NotContains(t, r.stdout, "Buy credit", "credit doesn't lift a Free plan cap")
 }
 
@@ -249,7 +255,7 @@ func TestShow(t *testing.T) {
 
 	r := h.run(t, runOverview, "show", "--org", "acme")
 	require.NoError(t, r.err)
-	assert.Contains(t, r.stdout, "Plan:              Pay As You Go Plan\n")
+	assert.Contains(t, r.stdout, "Plan:              Developer Plan\n")
 
 	cmd, _, err := New().Find([]string{"show"})
 	require.NoError(t, err)
@@ -299,7 +305,7 @@ func TestOverviewNamesWhatItCouldntGet(t *testing.T) {
 	r := h.run(t, runOverview, "", "--org", "acme")
 	require.NoError(t, r.err)
 	assert.Contains(t, r.stdout, "Credits:           Not available right now\n")
-	assert.NotContains(t, r.stdout, "Starter Credit")
+	assert.NotContains(t, r.stdout, "Welcome Credit")
 	assert.Contains(t, r.stdout, "This month:        Not available right now\n")
 	assert.Contains(t, r.stdout, "Spend alert:       Not available right now\n")
 
@@ -311,7 +317,7 @@ func TestOverviewNamesWhatItCouldntGet(t *testing.T) {
 }
 
 func TestStatusText(t *testing.T) {
-	assert.Equal(t, "Starter Credit ended: add a card or buy credit", statusText("TRIAL_ENDED"))
+	assert.Equal(t, "Welcome Credit ended: add a card or buy credit", statusText("TRIAL_ENDED"))
 	assert.Equal(t, "Overdue invoices", statusText("DELINQUENT"))
 	assert.Equal(t, "Out of credit. Machines are stopped.", statusText("CREDITS_EXHAUSTED"))
 	assert.Equal(t, "Suspended", statusText("BILLING_SUSPENDED"))
@@ -324,7 +330,7 @@ func TestCredits(t *testing.T) {
 
 	r := h.run(t, runCredits, "credits", "--org", "acme")
 	require.NoError(t, r.err)
-	for _, want := range []string{"Purchased credit", "$6.18", "$10.00", "Starter credit", "Dec 4, 2026", "Promotional credit", "Feb 1, 2027"} {
+	for _, want := range []string{"Purchased credit", "$6.18", "$10.00", "Welcome credit", "Dec 4, 2026", "Promotional credit", "Feb 1, 2027"} {
 		assert.Contains(t, r.stdout, want)
 	}
 	assert.NotContains(t, r.stdout, "Total")

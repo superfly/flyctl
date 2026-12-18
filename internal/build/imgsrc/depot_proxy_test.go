@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,7 +20,10 @@ import (
 	"github.com/miekg/dns"
 	control "github.com/moby/buildkit/api/services/control"
 	"github.com/stretchr/testify/require"
+	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/uiex"
+	"github.com/superfly/flyctl/internal/uiexutil"
+	"github.com/superfly/flyctl/iostreams"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
 )
@@ -53,12 +57,33 @@ func TestDepotProxyConnect(t *testing.T) {
 func TestDepotWorkerThroughProxy(t *testing.T) {
 	const hostname = "worker.invalid"
 	if os.Getenv("FLYCTL_TEST_PROXY_CHILD") == "1" {
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		// Allow for DNS resolution and the worker's initial readiness retry
+		// on busy runners. The proxy request count verifies the route.
+		ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
 		defer cancel()
 		// Only this subprocess uses the test DNS server.
 		net.DefaultResolver = &net.Resolver{PreferGo: true, Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {
 			return (&net.Dialer{}).DialContext(ctx, network, os.Getenv("FLYCTL_TEST_DNS"))
 		}}
+		if os.Getenv("FLYCTL_TEST_PROXY_FORBIDDEN") == "true" {
+			var builds int
+			ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{EnsureDepotBuilderFunc: func(context.Context, uiex.EnsureDepotBuilderRequest) (*uiex.EnsureDepotBuilderResponse, error) {
+				builds++
+				return &uiex.EnsureDepotBuilderResponse{BuildId: new("local-build"), BuildToken: new("local-token")}, nil
+			}})
+			streams, _, _, stderr := iostreams.Test()
+			state := newBuild(42, false)
+			_, err := depotBuild(ctx, streams, ImageOptions{}, "", state, DepotBuilderScopeOrganization, 3*time.Second)
+			require.Equal(t, 1, builds)
+			require.ErrorContains(t, err, "HTTP 403")
+			require.ErrorContains(t, err, "Check that the proxy allows CONNECT")
+			require.NotContains(t, err.Error()+stderr.String(), "private-")
+			require.False(t, isDepotFallbackError(err))
+			require.Equal(t, "tcp_connect", state.BuilderMeta.DepotConnectionStage)
+			require.Equal(t, "error", state.BuilderMeta.DepotConnectionOutcome)
+
+			return
+		}
 		worker, err := acquireDepotWorker(ctx, "local-build", "local-token")
 		require.NoError(t, err)
 		defer worker.release()
@@ -103,11 +128,18 @@ func TestDepotWorkerThroughProxy(t *testing.T) {
 	proxyCert, err := tls.X509KeyPair([]byte(proxyCertPEM), []byte(proxyKeyPEM))
 	require.NoError(t, err)
 	var intercept atomic.Bool
-	var proxyRequests atomic.Int32
+	var proxyRequests, proxyStatus atomic.Int32
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		proxyRequests.Add(1)
 		if r.Method != http.MethodConnect || r.Host != target {
 			http.Error(w, "unexpected target", 400)
+			return
+		}
+		if code := proxyStatus.Load(); code != 0 {
+			if code == http.StatusBadGateway {
+				proxyStatus.Store(0)
+			}
+			http.Error(w, "private-response", int(code))
 			return
 		}
 		upstream, err := net.Dial("tcp", listener.Addr().String())
@@ -134,20 +166,35 @@ func TestDepotWorkerThroughProxy(t *testing.T) {
 	for _, tc := range []struct {
 		name, noProxy, wantError string
 		intercept                bool
+		status                   int32
 	}{
 		{name: "proxied"},
+		{name: "forbidden", status: http.StatusForbidden},
+		{name: "transient bad gateway", status: http.StatusBadGateway},
 		{name: "bypassed", noProxy: hostname},
 		{name: "TLS inspection", intercept: true, wantError: `add "worker.invalid" to NO_PROXY`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			intercept.Store(tc.intercept)
+			proxyStatus.Store(tc.status)
+			forbidden := tc.status == http.StatusForbidden
+			proxyURL := strings.Replace(proxy.URL, "http://", "http://private-user:private-password@", 1)
 			fakeDepotAPI(t, activeConnection("tcp://"+target, "builder.test", certPEM, keyPEM))
 			before := proxyRequests.Load()
 			cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.run=^TestDepotWorkerThroughProxy$")
-			cmd.Env = append(os.Environ(), "SSL_CERT_FILE=/does/not/exist", "FLYCTL_TEST_TLS_ERROR="+tc.wantError, "FLYCTL_TEST_PROXY_CHILD=1", "FLYCTL_TEST_DNS="+packet.LocalAddr().String(), "HTTPS_PROXY="+proxy.URL, "NO_PROXY="+tc.noProxy, "no_proxy="+tc.noProxy)
+			cmd.Env = append(os.Environ(),
+				"SSL_CERT_FILE=/does/not/exist", "FLYCTL_TEST_TLS_ERROR="+tc.wantError,
+				"FLYCTL_TEST_PROXY_CHILD=1", "FLYCTL_TEST_DNS="+packet.LocalAddr().String(),
+				"FLYCTL_TEST_PROXY_FORBIDDEN="+strconv.FormatBool(forbidden),
+				"HTTPS_PROXY="+proxyURL, "NO_PROXY="+tc.noProxy, "no_proxy="+tc.noProxy,
+			)
 			output, err := cmd.CombinedOutput()
 			require.NoError(t, err, string(output))
-			if tc.noProxy != "" {
+			if forbidden {
+				require.Equal(t, before+1, proxyRequests.Load())
+			} else if tc.status == http.StatusBadGateway {
+				require.GreaterOrEqual(t, proxyRequests.Load(), before+2)
+			} else if tc.noProxy != "" {
 				require.Equal(t, before, proxyRequests.Load())
 			} else {
 				require.Greater(t, proxyRequests.Load(), before)

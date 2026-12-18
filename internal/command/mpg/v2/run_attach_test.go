@@ -3,9 +3,15 @@ package cmdv2
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -13,8 +19,11 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/flyctl"
 	"github.com/superfly/flyctl/internal/appconfig"
+	"github.com/superfly/flyctl/internal/appsecrets"
+	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag/flagctx"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/mock"
@@ -48,13 +57,20 @@ func addAttachFlags(fs *pflag.FlagSet) {
 	fs.String("username", "", "")
 	fs.String("database", "", "")
 	fs.String("variable-name", "", "")
+	fs.Bool("hide-connection-string", false, "")
 }
 
 // minimalAttachFlapsClient returns a mock FlapsClient with all methods needed
 // by RunAttach pre-set to succeed or return safe defaults. Callers override
 // specific Func fields as needed.
-func minimalAttachFlapsClient() *mock.FlapsClient {
+func minimalAttachFlapsClient(t *testing.T) *mock.FlapsClient {
+	t.Helper()
+
 	return &mock.FlapsClient{
+		NewRequestFunc: fakeCreateSecretAPI(t, func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusCreated)
+			_, _ = io.WriteString(w, `{"name":"DATABASE_URL","version":7}`)
+		}),
 		ListManagedPostgresUsersFunc: func(_ context.Context, id string) ([]flaps.ManagedPostgresUser, error) {
 			return []flaps.ManagedPostgresUser{{Username: "alice", Role: flaps.ManagedPostgresUserRoleWriter}}, nil
 		},
@@ -74,6 +90,44 @@ func minimalAttachFlapsClient() *mock.FlapsClient {
 			return &fly.UpdateAppSecretsResp{Version: 1}, nil
 		},
 	}
+}
+
+// fakeCreateSecretAPI serves handler as the Machines API and returns a
+// NewRequestFunc for the mock FlapsClient that sends the requests flapsutil
+// builds itself, such as the create-only secret, to it.
+func fakeCreateSecretAPI(t *testing.T, handler http.HandlerFunc) func(context.Context, string, string, any, map[string][]string) (*http.Request, error) {
+	t.Helper()
+	server := httptest.NewServer(handler)
+	t.Cleanup(server.Close)
+	t.Setenv("FLY_FLAPS_BASE_URL", server.URL)
+	client, err := flaps.NewWithOptions(context.Background(), flaps.NewClientOpts{Tokens: tokens.Parse("FlyV1 fake")})
+	require.NoError(t, err)
+
+	return client.NewRequest
+}
+
+// createdSecret is a request the fake create-only route received.
+type createdSecret struct {
+	Path  string
+	Value string
+}
+
+// recordingCreateSecretAPI is fakeCreateSecretAPI with a route that creates
+// every secret it's sent and records the requests in *created.
+func recordingCreateSecretAPI(t *testing.T, created *[]createdSecret) func(context.Context, string, string, any, map[string][]string) (*http.Request, error) {
+	t.Helper()
+
+	return fakeCreateSecretAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		var body fly.SetAppSecretRequest
+		if r.Method != http.MethodPost || json.NewDecoder(r.Body).Decode(&body) != nil {
+			w.WriteHeader(http.StatusBadRequest)
+
+			return
+		}
+		*created = append(*created, createdSecret{Path: r.URL.Path, Value: body.Value})
+		w.WriteHeader(http.StatusCreated)
+		_ = json.NewEncoder(w).Encode(fly.SetAppSecretResp{AppSecret: fly.AppSecret{Name: path.Base(path.Dir(r.URL.Path))}, Version: 7})
+	})
 }
 
 // minimalAttachLegacyClient returns a mock MpgV2Client with the cluster
@@ -113,8 +167,8 @@ func wantSecretOutput(appName, varName, uri string) string {
 }
 
 func TestBuildConnectionUri_invalidBase(t *testing.T) {
-	_, err := buildConnectionUri("postgres://host:notaport/db", "user", "pass", "database")
-	require.Error(t, err)
+	_, err := buildConnectionUri("postgres://default_user:default-pass@host:notaport/db", "user", "pass", "database")
+	require.EqualError(t, err, `invalid port ":notaport" after host`)
 }
 
 // TestRunAttach_publicSuccess verifies the happy path using all public APIs
@@ -124,7 +178,7 @@ func TestRunAttach_publicSuccess(t *testing.T) {
 	require.NoError(t, flags.Set("username", "alice"))
 	require.NoError(t, flags.Set("database", "appdb"))
 
-	flapsClient := minimalAttachFlapsClient()
+	flapsClient := minimalAttachFlapsClient(t)
 	flapsClient.CreateManagedPostgresAttachmentFunc = func(_ context.Context, id string, req flaps.CreateManagedPostgresAttachmentRequest) (flaps.ManagedPostgresAttachment, error) {
 		require.Equal(t, "mpg-123", id)
 		require.Equal(t, "my-app", req.AppName)
@@ -150,7 +204,7 @@ func TestRunAttach_usernameUsesClusterDatabase(t *testing.T) {
 	addAttachFlags(flags)
 	require.NoError(t, flags.Set("username", "alice"))
 
-	ctx = flapsutil.NewContextWithClient(ctx, minimalAttachFlapsClient())
+	ctx = flapsutil.NewContextWithClient(ctx, minimalAttachFlapsClient(t))
 	ctx = mpgv2.NewContextWithClient(ctx, minimalAttachLegacyClient())
 
 	require.NoError(t, RunAttach(ctx, "mpg-123"))
@@ -165,7 +219,7 @@ func TestRunAttach_noUsernameDefaultCredentials(t *testing.T) {
 	addAttachFlags(flags)
 	// No username or database flags set.
 
-	flapsClient := minimalAttachFlapsClient()
+	flapsClient := minimalAttachFlapsClient(t)
 	ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
 	ctx = mpgv2.NewContextWithClient(ctx, minimalAttachLegacyClient())
 
@@ -205,13 +259,9 @@ func TestRunAttach_databaseURL(t *testing.T) {
 			require.NoError(t, flags.Set("username", "alice"))
 			require.NoError(t, flags.Set("database", "appdb"))
 
-			var secrets map[string]*string
-			flapsClient := minimalAttachFlapsClient()
-			flapsClient.UpdateAppSecretsFunc = func(_ context.Context, appName string, values map[string]*string) (*fly.UpdateAppSecretsResp, error) {
-				secrets = values
-
-				return &fly.UpdateAppSecretsResp{Version: 1}, nil
-			}
+			var created []createdSecret
+			flapsClient := minimalAttachFlapsClient(t)
+			flapsClient.NewRequestFunc = recordingCreateSecretAPI(t, &created)
 			legacyClient := minimalAttachLegacyClient()
 			legacyClient.GetClusterByIdFunc = func(context.Context, string) (mpgv2.GetClusterResponse, error) {
 				return mpgv2.GetClusterResponse{
@@ -228,8 +278,7 @@ func TestRunAttach_databaseURL(t *testing.T) {
 			ctx = mpgv2.NewContextWithClient(ctx, legacyClient)
 
 			require.NoError(t, RunAttach(ctx, "mpg-123"))
-			require.Contains(t, secrets, "DATABASE_URL")
-			require.Equal(t, tt.wantUri, *secrets["DATABASE_URL"])
+			require.Equal(t, []createdSecret{{Path: "/v1/apps/my-app/secrets/DATABASE_URL/create", Value: tt.wantUri}}, created)
 			require.Equal(t, wantSecretOutput("my-app", "DATABASE_URL", tt.wantUri), stdout.String())
 			require.Empty(t, stderr.String())
 		})
@@ -243,12 +292,9 @@ func TestRunAttach_customVariableName(t *testing.T) {
 	require.NoError(t, flags.Set("variable-name", "MY_PG_URL"))
 	// No username or database.
 
-	flapsClient := minimalAttachFlapsClient()
-	flapsClient.UpdateAppSecretsFunc = func(_ context.Context, appName string, values map[string]*string) (*fly.UpdateAppSecretsResp, error) {
-		require.Contains(t, values, "MY_PG_URL")
-
-		return &fly.UpdateAppSecretsResp{Version: 1}, nil
-	}
+	var created []createdSecret
+	flapsClient := minimalAttachFlapsClient(t)
+	flapsClient.NewRequestFunc = recordingCreateSecretAPI(t, &created)
 	ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
 	ctx = mpgv2.NewContextWithClient(ctx, minimalAttachLegacyClient())
 
@@ -256,6 +302,7 @@ func TestRunAttach_customVariableName(t *testing.T) {
 	require.NoError(t, err)
 
 	wantUri := "postgres://default_user:default-pass@pooler.fly.dev:5432/default_db"
+	require.Equal(t, []createdSecret{{Path: "/v1/apps/my-app/secrets/MY_PG_URL/create", Value: wantUri}}, created)
 	require.Equal(t, wantSecretOutput("my-app", "MY_PG_URL", wantUri), stdout.String())
 	require.Empty(t, stderr.String())
 }
@@ -265,7 +312,7 @@ func TestRunAttach_secretAlreadySet(t *testing.T) {
 	ctx, _, _, flags := attachTestContext(t)
 	addAttachFlags(flags)
 
-	flapsClient := minimalAttachFlapsClient()
+	flapsClient := minimalAttachFlapsClient(t)
 	flapsClient.ListAppSecretsFunc = func(_ context.Context, appName string, version *uint64, show bool) ([]fly.AppSecret, error) {
 		require.Equal(t, "my-app", appName)
 
@@ -284,7 +331,7 @@ func TestRunAttach_invalidConnectionUriError(t *testing.T) {
 	addAttachFlags(flags)
 	// No username.
 
-	flapsClient := minimalAttachFlapsClient()
+	flapsClient := minimalAttachFlapsClient(t)
 	ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
 	ctx = mpgv2.NewContextWithClient(ctx, &mock.MpgV2Client{
 		GetClusterByIdFunc: func(_ context.Context, id string) (mpgv2.GetClusterResponse, error) {
@@ -324,7 +371,7 @@ func TestRunAttach_waitsForWakingCluster(t *testing.T) {
 
 		return awake.GetClusterByIdFunc(ctx, id)
 	}
-	ctx = flapsutil.NewContextWithClient(ctx, minimalAttachFlapsClient())
+	ctx = flapsutil.NewContextWithClient(ctx, minimalAttachFlapsClient(t))
 	ctx = mpgv2.NewContextWithClient(ctx, legacyClient)
 
 	err := RunAttach(ctx, "mpg-123")
@@ -347,7 +394,7 @@ func TestRunAttach_stillWakingClusterError(t *testing.T) {
 			Credentials: mpgv2.GetClusterCredentialsResponse{Status: mpgv2.CredentialsStatusWaking},
 		}, nil
 	}
-	ctx = flapsutil.NewContextWithClient(ctx, minimalAttachFlapsClient())
+	ctx = flapsutil.NewContextWithClient(ctx, minimalAttachFlapsClient(t))
 	ctx = mpgv2.NewContextWithClient(ctx, legacyClient)
 
 	err := RunAttach(ctx, "mpg-123")
@@ -360,7 +407,7 @@ func TestRunAttach_checksSecretBeforeWaiting(t *testing.T) {
 	ctx, _, _, flags := attachTestContext(t)
 	addAttachFlags(flags)
 
-	flapsClient := minimalAttachFlapsClient()
+	flapsClient := minimalAttachFlapsClient(t)
 	flapsClient.ListAppSecretsFunc = func(context.Context, string, *uint64, bool) ([]fly.AppSecret, error) {
 		return []fly.AppSecret{{Name: "DATABASE_URL"}}, nil
 	}
@@ -402,7 +449,7 @@ func TestRunAttach_interactiveWaitsBeforeListingUsers(t *testing.T) {
 		return awake.GetClusterByIdFunc(ctx, id)
 	}
 	stop := errors.New("users listed")
-	flapsClient := minimalAttachFlapsClient()
+	flapsClient := minimalAttachFlapsClient(t)
 	flapsClient.ListManagedPostgresUsersFunc = func(context.Context, string) ([]flaps.ManagedPostgresUser, error) {
 		require.Equal(t, 2, calls, "users were listed before the cluster was awake")
 
@@ -423,7 +470,7 @@ func TestRunAttach_attachmentWarningOnly(t *testing.T) {
 	require.NoError(t, flags.Set("username", "alice"))
 	require.NoError(t, flags.Set("database", "appdb"))
 
-	flapsClient := minimalAttachFlapsClient()
+	flapsClient := minimalAttachFlapsClient(t)
 	flapsClient.CreateManagedPostgresAttachmentFunc = func(_ context.Context, id string, req flaps.CreateManagedPostgresAttachmentRequest) (flaps.ManagedPostgresAttachment, error) {
 		return flaps.ManagedPostgresAttachment{}, errors.New("attachment failed")
 	}
@@ -443,7 +490,7 @@ func TestRunAttach_attachmentFallbackOnNotFound(t *testing.T) {
 	require.NoError(t, flags.Set("username", "alice"))
 	require.NoError(t, flags.Set("database", "appdb"))
 
-	flapsClient := minimalAttachFlapsClient()
+	flapsClient := minimalAttachFlapsClient(t)
 	flapsClient.CreateManagedPostgresAttachmentFunc = func(_ context.Context, id string, req flaps.CreateManagedPostgresAttachmentRequest) (flaps.ManagedPostgresAttachment, error) {
 		return flaps.ManagedPostgresAttachment{}, flaps.ErrFlapsNotFound
 	}
@@ -475,7 +522,7 @@ func TestRunAttach_userCredentialsFallback(t *testing.T) {
 	require.NoError(t, flags.Set("username", "alice"))
 	require.NoError(t, flags.Set("database", "appdb"))
 
-	flapsClient := minimalAttachFlapsClient()
+	flapsClient := minimalAttachFlapsClient(t)
 	flapsClient.GetManagedPostgresUserCredentialsFunc = func(_ context.Context, id, username string) (flaps.ManagedPostgresUserCredentials, error) {
 		return flaps.ManagedPostgresUserCredentials{}, flaps.ErrFlapsNotFound
 	}
@@ -753,4 +800,213 @@ func TestCreateUserPublicFirstIsNotRetried(t *testing.T) {
 	require.ErrorContains(t, err, "the API returned status 502 for cluster mpg-123")
 	require.ErrorContains(t, err, "fly mpg users list mpg-123")
 	require.Equal(t, 1, hits)
+}
+
+// TestRunAttach_createsSecretWithoutOverwriting verifies that the secret is
+// written through the create-only route, never the overwriting setter, and
+// that its version is kept for later deploys.
+func TestRunAttach_createsSecretWithoutOverwriting(t *testing.T) {
+	ctx, stdout, stderr, flags := attachTestContext(t)
+	addAttachFlags(flags)
+
+	var created []createdSecret
+	flapsClient := minimalAttachFlapsClient(t)
+	flapsClient.NewRequestFunc = recordingCreateSecretAPI(t, &created)
+	flapsClient.UpdateAppSecretsFunc = func(context.Context, string, map[string]*string) (*fly.UpdateAppSecretsResp, error) {
+		t.Fatal("the overwriting setter must not be called when the create-only route exists")
+
+		return nil, nil
+	}
+	ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
+	ctx = mpgv2.NewContextWithClient(ctx, minimalAttachLegacyClient())
+
+	require.NoError(t, RunAttach(ctx, "mpg-123"))
+
+	wantUri := "postgres://default_user:default-pass@pooler.fly.dev:5432/default_db"
+	require.Equal(t, []createdSecret{{Path: "/v1/apps/my-app/secrets/DATABASE_URL/create", Value: wantUri}}, created)
+	minvers, err := appsecrets.GetMinvers("my-app")
+	require.NoError(t, err)
+	require.NotNil(t, minvers)
+	require.Equal(t, uint64(7), *minvers)
+	require.Equal(t, wantSecretOutput("my-app", "DATABASE_URL", wantUri), stdout.String())
+	require.Empty(t, stderr.String())
+}
+
+// TestRunAttach_secretSetDuringAttach verifies that a secret set after the
+// upfront check is left alone and reported like one found by that check.
+func TestRunAttach_secretSetDuringAttach(t *testing.T) {
+	ctx, stdout, _, flags := attachTestContext(t)
+	addAttachFlags(flags)
+
+	flapsClient := minimalAttachFlapsClient(t)
+	flapsClient.NewRequestFunc = fakeCreateSecretAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		_, _ = io.WriteString(w, `{"error":"already_exists"}`)
+	})
+	flapsClient.UpdateAppSecretsFunc = func(context.Context, string, map[string]*string) (*fly.UpdateAppSecretsResp, error) {
+		t.Fatal("a conflict must not fall back to the overwriting setter")
+
+		return nil, nil
+	}
+	ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
+	ctx = mpgv2.NewContextWithClient(ctx, minimalAttachLegacyClient())
+
+	err := RunAttach(ctx, "mpg-123")
+	require.EqualError(t, err, "app my-app already has DATABASE_URL set. Use 'fly secrets unset DATABASE_URL' to remove it first")
+	require.NotContains(t, stdout.String(), "default-pass")
+}
+
+// TestRunAttach_createRouteMissing verifies that attach keeps working with the
+// overwriting setter while the Machines API doesn't have the create-only route,
+// and only then: other failures of the route are returned as they are.
+func TestRunAttach_createRouteMissing(t *testing.T) {
+	wantUri := "postgres://default_user:default-pass@pooler.fly.dev:5432/default_db"
+
+	for _, tt := range []struct {
+		name         string
+		status       int
+		body         string
+		wantFallback bool
+		wantErr      string
+	}{
+		// What the API's router answers for a path it has no route for.
+		{name: "unknown route", status: http.StatusNotFound, body: "404 page not found\n", wantFallback: true},
+		{name: "method not allowed", status: http.StatusMethodNotAllowed, body: "", wantFallback: true},
+		{name: "app not found", status: http.StatusNotFound, body: `{"error":"app not found"}`, wantErr: "app not found"},
+		{name: "permission denied", status: http.StatusForbidden, body: `{"error":"permission_denied"}`, wantErr: "permission_denied"},
+		{name: "unauthorized", status: http.StatusUnauthorized, body: "unauthorized", wantErr: "the API returned status 401: unauthorized"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, stdout, _, flags := attachTestContext(t)
+			addAttachFlags(flags)
+
+			var requests int
+			var updated map[string]*string
+			flapsClient := minimalAttachFlapsClient(t)
+			flapsClient.NewRequestFunc = fakeCreateSecretAPI(t, func(w http.ResponseWriter, r *http.Request) {
+				requests++
+				w.WriteHeader(tt.status)
+				_, _ = io.WriteString(w, tt.body)
+			})
+			flapsClient.UpdateAppSecretsFunc = func(_ context.Context, appName string, values map[string]*string) (*fly.UpdateAppSecretsResp, error) {
+				require.Equal(t, "my-app", appName)
+				updated = values
+
+				return &fly.UpdateAppSecretsResp{Version: 3}, nil
+			}
+			ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
+			ctx = mpgv2.NewContextWithClient(ctx, minimalAttachLegacyClient())
+
+			err := RunAttach(ctx, "mpg-123")
+			require.Equal(t, 1, requests)
+
+			if !tt.wantFallback {
+				require.EqualError(t, err, tt.wantErr)
+				require.Nil(t, updated)
+				require.Empty(t, stdout.String())
+
+				return
+			}
+
+			require.NoError(t, err)
+			require.Len(t, updated, 1)
+			require.Equal(t, wantUri, *updated["DATABASE_URL"])
+			require.Equal(t, wantSecretOutput("my-app", "DATABASE_URL", wantUri), stdout.String())
+		})
+	}
+}
+
+// TestRunAttach_hideConnectionString verifies that --hide-connection-string
+// names the secret without printing its value, whichever way it was set.
+func TestRunAttach_hideConnectionString(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		routeMissing bool
+	}{
+		{name: "create-only route"},
+		{name: "fallback setter", routeMissing: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, stdout, stderr, flags := attachTestContext(t)
+			addAttachFlags(flags)
+			require.NoError(t, flags.Set("username", "alice"))
+			require.NoError(t, flags.Set("hide-connection-string", "true"))
+
+			flapsClient := minimalAttachFlapsClient(t)
+			if tt.routeMissing {
+				flapsClient.NewRequestFunc = fakeCreateSecretAPI(t, http.NotFound)
+			}
+			ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
+			ctx = mpgv2.NewContextWithClient(ctx, minimalAttachLegacyClient())
+
+			require.NoError(t, RunAttach(ctx, "mpg-123"))
+			require.Equal(t, "\nPostgres cluster mpg-123 is being attached to my-app\n"+
+				"The following secret was added to my-app:\n"+
+				"  DATABASE_URL\n", stdout.String())
+			require.NotContains(t, stdout.String(), "alice-pass")
+			require.NotContains(t, stdout.String(), "postgres://")
+			require.Empty(t, stderr.String())
+		})
+	}
+}
+
+// TestRunAttach_versionSaveFailureWarns verifies that once the secret is set,
+// failing to save its version locally only warns: the attachment is still
+// recorded and the result printed, so the secret doesn't block a rerun.
+func TestRunAttach_versionSaveFailureWarns(t *testing.T) {
+	ctx, stdout, stderr, flags := attachTestContext(t)
+	addAttachFlags(flags)
+	dir := t.TempDir()
+	t.Chdir(dir) // the config lock file lands in the working directory under tests
+	// A directory in place of config.yml fails even when tests run as root.
+	require.NoError(t, os.Mkdir(filepath.Join(dir, config.FileName), 0o700))
+	ctx = state.WithConfigDirectory(ctx, dir)
+
+	var attached bool
+	flapsClient := minimalAttachFlapsClient(t)
+	flapsClient.CreateManagedPostgresAttachmentFunc = func(context.Context, string, flaps.CreateManagedPostgresAttachmentRequest) (flaps.ManagedPostgresAttachment, error) {
+		attached = true
+
+		return flaps.ManagedPostgresAttachment{}, nil
+	}
+	ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
+	ctx = mpgv2.NewContextWithClient(ctx, minimalAttachLegacyClient())
+
+	require.NoError(t, RunAttach(ctx, "mpg-123"))
+	require.True(t, attached)
+	require.Contains(t, stderr.String(), "Warning: DATABASE_URL was set, but saving the app's secrets version locally failed")
+	require.Equal(t, wantSecretOutput("my-app", "DATABASE_URL", "postgres://default_user:default-pass@pooler.fly.dev:5432/default_db"), stdout.String())
+}
+
+// TestRunAttach_createdWithUnreadableAnswer verifies that a 201 whose body
+// can't be read counts as created, and that the version is then looked up.
+func TestRunAttach_createdWithUnreadableAnswer(t *testing.T) {
+	ctx, stdout, stderr, flags := attachTestContext(t)
+	addAttachFlags(flags)
+
+	var unset []string
+	flapsClient := minimalAttachFlapsClient(t)
+	flapsClient.NewRequestFunc = fakeCreateSecretAPI(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusCreated)
+	})
+	flapsClient.UpdateAppSecretsFunc = func(_ context.Context, appName string, values map[string]*string) (*fly.UpdateAppSecretsResp, error) {
+		for name, value := range values {
+			require.Nil(t, value, "the secret must not be set again")
+			unset = append(unset, name)
+		}
+
+		return &fly.UpdateAppSecretsResp{Version: 9}, nil
+	}
+	ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
+	ctx = mpgv2.NewContextWithClient(ctx, minimalAttachLegacyClient())
+
+	require.NoError(t, RunAttach(ctx, "mpg-123"))
+	require.Len(t, unset, 1)
+	require.True(t, strings.HasPrefix(unset[0], "BogusDummySecret_"))
+	minvers, err := appsecrets.GetMinvers("my-app")
+	require.NoError(t, err)
+	require.NotNil(t, minvers)
+	require.Equal(t, uint64(9), *minvers)
+	require.Equal(t, wantSecretOutput("my-app", "DATABASE_URL", "postgres://default_user:default-pass@pooler.fly.dev:5432/default_db"), stdout.String())
+	require.Empty(t, stderr.String())
 }
