@@ -65,3 +65,27 @@ func TestRemoteImageReferenceValidation(t *testing.T) {
 		})
 	}
 }
+
+func TestRemoteImagePin(t *testing.T) {
+	const tag = "registry.example/app:v1"
+	requested := "sha256:" + strings.Repeat("a", 64)
+	cached := "sha256:" + strings.Repeat("b", 64)
+	for _, tc := range []struct{ input, guest, pin string }{
+		{tag, tag, ""}, // The release Machine selects the current manifest.
+		{tag + "@" + requested, tag, tag + "@" + requested},
+		{tag + "@" + requested, tag + "@" + requested, ""},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			resolver := remoteImageResolver{flyApi: &mock.Client{ResolveImageForAppFunc: func(_ context.Context, _, ref string) (*fly.Image, error) {
+				require.Equal(t, tc.input, ref)
+				return &fly.Image{ID: "id", Ref: tc.guest, Digest: cached, CompressedSize: "100"}, nil
+			}}}
+			streams, _, _, _ := iostreams.Test()
+			img, _, err := resolver.Run(t.Context(), nil, streams, RefOptions{ImageRef: tc.input}, newBuild(1, false))
+			require.NoError(t, err)
+			require.Equal(t, tc.guest, img.Tag)
+			require.Equal(t, cached, img.Digest)
+			require.Equal(t, tc.pin, img.ImagePin())
+		})
+	}
+}

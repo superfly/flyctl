@@ -153,10 +153,7 @@ func (*builtinBuilder) Run(ctx context.Context, dockerFactory *dockerClientFacto
 	}
 	fmt.Println(img)
 
-	return &DeploymentImage{
-		ID:     img.ID,
-		Tag:    pushedImage.Tag,
-		Digest: pushedImage.Digest,
-		Size:   img.Size,
-	}, "", nil
+	pushedImage.ID = img.ID
+	pushedImage.Size = img.Size
+	return &pushedImage, "", nil
 }

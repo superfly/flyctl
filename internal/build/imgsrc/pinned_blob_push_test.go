@@ -278,11 +278,14 @@ func TestPushDeploymentImage(t *testing.T) {
 			}
 			wantTag, wantDigest := f.ref.Name(), ""
 			if tc.custom != "" {
+				require.Empty(t, di.ImagePin())
 				if len(f.pushes) != 2 || f.pushes[0] != tc.label || !deploymentLabel(f.ref.Context().Tag(f.pushes[1]).Name()) {
 					t.Fatalf("pushes = %v", f.pushes)
 				}
 				wantDigest = f.built.String()
 				wantTag += "@" + wantDigest
+			} else {
+				require.Equal(t, wantTag+"@"+pushed.String(), di.ImagePin())
 			}
 			if di.Tag != wantTag || di.Digest != wantDigest {
 				t.Fatalf("release tag/digest = %q/%q, want %q/%q", di.Tag, di.Digest, wantTag, wantDigest)

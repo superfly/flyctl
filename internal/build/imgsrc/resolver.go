@@ -130,6 +130,17 @@ type DeploymentImage struct {
 	BuildID   int64
 	BuilderID string
 	Labels    map[string]string
+
+	// Only a push receipt or an explicit request can pin the deploy before
+	// release. A registry tag lookup may have returned a cached digest.
+	pinDigest string
+}
+
+func (di *DeploymentImage) ImagePin() string {
+	if di.pinDigest == "" || strings.Contains(di.Tag, "@") {
+		return ""
+	}
+	return di.Tag + "@" + di.pinDigest
 }
 
 func (di *DeploymentImage) String() string {

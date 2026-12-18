@@ -116,16 +116,11 @@ func (*localImageResolver) Run(ctx context.Context, dockerFactory *dockerClientF
 		cmdfmt.PrintDone(streams.ErrOut, "Pushing image done")
 	}
 
-	di := &DeploymentImage{
-		ID:     img.ID,
-		Tag:    pushedImage.Tag,
-		Digest: pushedImage.Digest,
-		Size:   img.Size,
-	}
+	pushedImage.ID = img.ID
+	pushedImage.Size = img.Size
+	span.SetAttributes(pushedImage.ToSpanAttributes()...)
 
-	span.SetAttributes(di.ToSpanAttributes()...)
-
-	return di, "", nil
+	return &pushedImage, "", nil
 }
 
 var imageIDPattern = regexp.MustCompile("[a-f0-9]")
@@ -136,7 +131,7 @@ func findTaggedBuildImage(ctx context.Context, docker *dockerclient.Client, api 
 		return nil, err
 	}
 	if img != nil {
-		return &DeploymentImage{ID: img.ID, Tag: opts.Tag, Size: img.Size}, nil
+		return &DeploymentImage{ID: img.ID, Tag: opts.Tag, Size: img.Size, pinDigest: pushed.String()}, nil
 	}
 	if pushed != "" && api != nil {
 		// Web can cache even tag@digest. Check the live tag through the daemon
