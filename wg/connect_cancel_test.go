@@ -9,6 +9,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
+	"golang.zx2c4.com/wireguard/conn"
+	"golang.zx2c4.com/wireguard/device"
+	"golang.zx2c4.com/wireguard/tun/tuntest"
 )
 
 func cancelTestPeer(t *testing.T, endpoint string) *WireGuardState {
@@ -78,4 +81,27 @@ func TestConnectCanceledDuringDeviceStartup(t *testing.T) {
 	require.ErrorIs(t, err, context.Canceled)
 	require.Nil(t, tunnel)
 	require.True(t, tr.DeviceStart.Failed)
+}
+
+// Both the TUN's initial EventUp and the explicit Up must fail.
+type failingBind struct {
+	conn.Bind
+	err error
+}
+
+func (b failingBind) Open(uint16) ([]conn.ReceiveFunc, uint16, error) {
+	return nil, 0, b.err
+}
+
+func TestConfigureDeviceUpFailure(t *testing.T) {
+	ctx, tr := WithTunnelTrace(t.Context(), testTraceparent)
+	want := errors.New("UDP bind failed")
+	bind := failingBind{Bind: conn.NewDefaultBind(), err: want}
+	dev := device.NewDevice(tuntest.NewChannelTUN().TUN(), bind, device.NewLogger(device.LogLevelSilent, ""))
+	defer dev.Close()
+	cfg := cancelTestPeer(t, "127.0.0.1").TunnelConfig()
+
+	err := configureDevice(ctx, dev, cfg, cfg.Endpoint)
+	require.True(t, tr.DeviceUp.Failed)
+	require.ErrorIs(t, err, want)
 }

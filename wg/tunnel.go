@@ -350,6 +350,9 @@ func configureDevice(ctx context.Context, wgDev *device.Device, cfg *Config, end
 	if tr != nil {
 		tr.DeviceUp.Finish(upErr)
 	}
+	if upErr != nil {
+		return upErr
+	}
 
 	return ctx.Err()
 }
