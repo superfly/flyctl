@@ -155,6 +155,7 @@ func TestLoadRefuses(t *testing.T) {
 		{"unknown postgres plan", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `postgres = "dev-256"`, `postgres = "huge"`, 1)}, `unknown plan "huge"`},
 		{"redis plan in words", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `postgres = "dev-256"`, "postgres = \"dev-256\"\nredis = \"Fixed 250MB\"", 1)}, "lowercase with hyphens"},
 		{"storage not tigris", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `postgres = "dev-256"`, "postgres = \"dev-256\"\nstorage = \"s3\"", 1)}, `the one value is "tigris"`},
+		{"unknown ipv4", "example", map[string]string{TemplateFile: strings.Replace(goodSpec, `postgres = "dev-256"`, "postgres = \"dev-256\"\nipv4 = \"static\"", 1)}, `ipv4: must be "shared" or "dedicated"`},
 		{"app in fly.toml", "example", map[string]string{ConfigFile: "app = \"x\"\n" + goodConfig}, "fly.toml: app: leave it out"},
 		{"primary_region in fly.toml", "example", map[string]string{ConfigFile: "primary_region = \"iad\"\n" + goodConfig}, "primary_region: leave it out"},
 		{"image not pinned", "example", map[string]string{ConfigFile: "[build]\n  image = \"example/app:1.0\"\n"}, "must be pinned by digest"},
@@ -205,6 +206,17 @@ storage = "tigris"`, 1)
 	tmpl, err = Load(writeTemplate(t, "example", map[string]string{TemplateFile: spec}))
 	require.NoError(t, err)
 	assert.Equal(t, &Redis{Plan: "fixed-250mb"}, tmpl.Redis)
+}
+
+func TestLoadIPv4(t *testing.T) {
+	tmpl, err := Load(writeTemplate(t, "example", nil))
+	require.NoError(t, err)
+	assert.Equal(t, "shared", tmpl.IPv4)
+
+	spec := strings.Replace(goodSpec, `postgres = "dev-256"`, "postgres = \"dev-256\"\nipv4 = \"dedicated\"", 1)
+	tmpl, err = Load(writeTemplate(t, "example", map[string]string{TemplateFile: spec}))
+	require.NoError(t, err)
+	assert.Equal(t, "dedicated", tmpl.IPv4)
 }
 
 func TestLoadListsEveryProblem(t *testing.T) {

@@ -39,6 +39,7 @@ type Template struct {
 	Postgres *Postgres
 	Redis    *Redis
 	Storage  bool
+	IPv4     string
 
 	Secrets []Pair
 	Env     []Pair
@@ -118,7 +119,7 @@ var (
 	namePattern = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 	inputHeader = regexp.MustCompile(`(?m)^[ \t]*\[[ \t]*inputs\.([A-Za-z0-9_]+)[ \t]*\]`)
 
-	topFields    = []string{"format", "name", "summary", "category", "logo", "website", "source", "ha", "postgres", "redis", "storage", "secrets", "env", "inputs", "steps", "targets"}
+	topFields    = []string{"format", "name", "summary", "category", "logo", "website", "source", "ha", "postgres", "redis", "storage", "ipv4", "secrets", "env", "inputs", "steps", "targets"}
 	inputFields  = []string{"label", "type", "required", "default", "options", "max_bytes", "help", "link", "link_text"}
 	stepFields   = []string{"title", "text", "copy", "link", "link_text"}
 	categories   = []string{"agents", "ai", "self-hosted", "data"}
@@ -231,6 +232,15 @@ func (t *Template) parseSpec(c *checker, spec map[string]any, text string) {
 	}
 
 	t.parseServices(c, spec)
+
+	t.IPv4 = "shared"
+	if v, ok := spec["ipv4"]; ok {
+		ipv4, _ := v.(string)
+		if ipv4 != "shared" && ipv4 != "dedicated" {
+			c.add("ipv4", "must be \"shared\" or \"dedicated\"")
+		}
+		t.IPv4 = ipv4
+	}
 
 	t.Secrets = stringTable(c, spec, "secrets")
 	t.Env = stringTable(c, spec, "env")

@@ -278,6 +278,9 @@ func (l *launch) describe(out io.Writer) {
 	if t.Storage {
 		creates = append(creates, fmt.Sprintf("a Tigris bucket (%s-files)", l.app))
 	}
+	if t.IPv4 == "dedicated" {
+		creates = append(creates, "a dedicated IPv4 address, if fly.toml has a public service ($2 a month)")
+	}
 	machines := "one Machine for each process"
 	if t.HA {
 		machines = "two Machines for each process"
@@ -473,10 +476,14 @@ func (l *launch) machine(ctx context.Context) error {
 	fmt.Fprintf(r.errOut, "\nAdded %s to %s\n", added, filepath.Join(r.dir, ConfigFile))
 
 	if l.public {
-		if err := r.run(ctx, "ips", "allocate-v6", "-a", l.app); err != nil {
+		v4 := []string{"ips", "allocate-v4", "--shared", "-a", l.app}
+		if t.IPv4 == "dedicated" {
+			v4 = []string{"ips", "allocate-v4", "--yes", "-a", l.app}
+		}
+		if err := r.run(ctx, v4...); err != nil {
 			return err
 		}
-		if err := r.run(ctx, "ips", "allocate-v4", "--shared", "-a", l.app); err != nil {
+		if err := r.run(ctx, "ips", "allocate-v6", "-a", l.app); err != nil {
 			return err
 		}
 	}
