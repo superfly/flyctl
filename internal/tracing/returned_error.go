@@ -81,7 +81,7 @@ func recordReturnedError(ctx context.Context, span trace.Span, err error) {
 			attribute.String("failure.observed_seqs", strings.Join(refs, ",")),
 			attribute.String("failure.returned_kind", kind),
 			attribute.Bool("failure.multiple_causes", multiple),
-			attribute.Bool("failure.observations_truncated", truncated || evicted),
+			attribute.Bool("failure.observations_truncated", truncated || len(chain) > 0 && evicted),
 		)
 	}()
 	for cause, depth := err, 0; cause != nil; depth++ {

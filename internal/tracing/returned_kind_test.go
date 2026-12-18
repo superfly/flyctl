@@ -39,6 +39,8 @@ func TestReturnedKinds(t *testing.T) {
 	}{
 		{fmt.Errorf("private: %w", api), "flaps_insufficient_capacity", "422"},
 		{&flaps.FlapsError{ResponseStatusCode: 422, ResponseBody: []byte(`{"status":"private"}`)}, "flaps_response", "422"},
+		{&flaps.FlapsError{ResponseStatusCode: 200, OriginalError: io.EOF}, "eof", "0"},
+		{&flaps.FlapsError{ResponseStatusCode: 503, OriginalError: context.Canceled}, "flaps_response", "503"},
 		{errors.Join(api, io.EOF), "unknown", "0"},
 		{deep, "unknown", "0"},
 		{nilAPI, "unknown", "0"},
@@ -74,6 +76,10 @@ func TestReturnedSnapshotReplaced(t *testing.T) {
 	linked := returnedValue(ids, "failure.observed_seqs")
 	if returnedValue(ids, "failure.observed_span_ids") != child.SpanContext().SpanID().String() || linked == "" || linked != returnedValue(child.(trace.ReadOnlySpan).Attributes(), "failure.observation_seq") {
 		t.Fatal("missing snapshot")
+	}
+	recordReturnedError(ctx, child, err)
+	if linked == returnedValue(child.(trace.ReadOnlySpan).Attributes(), "failure.observation_seq") {
+		t.Fatal("same pointer did not advance the sequence")
 	}
 	recordReturnedError(ctx, child, context.Canceled)
 	if linked == returnedValue(child.(trace.ReadOnlySpan).Attributes(), "failure.observation_seq") {
@@ -116,5 +122,12 @@ func TestReturnedConcurrentHistory(t *testing.T) {
 		if seq, ok := pairs.Load(id); !ok || seq != refs[i] {
 			t.Fatal("mismatched observation")
 		}
+	}
+
+	// An unlinked sentinel has no missing pointer matches, even after eviction.
+	recordReturnedError(ctx, cmd, io.EOF)
+	attrs = cmd.(trace.ReadOnlySpan).Attributes()
+	if returnedValue(attrs, "failure.observations_truncated") != "false" || returnedValue(attrs, "failure.returned_kind") != "eof" {
+		t.Fatal("a bare sentinel inherited history eviction")
 	}
 }
