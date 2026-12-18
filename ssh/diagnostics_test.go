@@ -2,17 +2,21 @@ package ssh
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"io"
 	"net"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/superfly/flyctl/internal/tracing"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/codes"
@@ -78,15 +82,11 @@ func TestSSHConnectionDiagnostics(t *testing.T) {
 	require.Equal(t, 2, handshakes)
 }
 
-// Ensure command acknowledgement is timed before OnStarted, so a later
-// customer exit status does not turn successful setup into a protocol failure.
-func TestSSHSetupEndsBeforeCommandExit(t *testing.T) {
-	ctx, root, recorder := sshDiagnosticRecorder(t)
-	defer root.End()
+func sshDiagnosticServer(t *testing.T, handle func(gossh.Channel, *gossh.Request)) *Client {
+	t.Helper()
 	client, signer := sshDiagnosticClient(t)
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
-	t.Cleanup(func() { _ = listener.Close() })
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -113,18 +113,36 @@ func TestSSHSetupEndsBeforeCommandExit(t *testing.T) {
 		}
 		defer channel.Close()
 		for req := range reqs {
-			_ = req.Reply(true, nil)
-			if req.Type == "exec" {
-				_, _ = channel.SendRequest("exit-status", false, gossh.Marshal(struct{ Status uint32 }{17}))
+			if req.Type == "exec" || req.Type == "shell" {
+				handle(channel, req)
 				return
 			}
+			_ = req.Reply(true, nil)
 		}
 	}()
 	client.Addr = listener.Addr().String()
+	t.Cleanup(func() {
+		_ = client.Close()
+		_ = listener.Close()
+		<-done
+	})
+
+	return client
+}
+
+// Ensure command acknowledgement is timed before OnStarted, so a later
+// customer exit status does not turn successful setup into a protocol failure.
+func TestSSHSetupEndsBeforeCommandExit(t *testing.T) {
+	ctx, root, recorder := sshDiagnosticRecorder(t)
+	defer root.End()
+	client := sshDiagnosticServer(t, func(channel gossh.Channel, req *gossh.Request) {
+		_ = req.Reply(true, nil)
+		_, _ = channel.SendRequest("exit-status", false, gossh.Marshal(struct{ Status uint32 }{17}))
+	})
 	started := false
 	acknowledged := false
 	ackStatus := codes.Unset
-	err = client.Shell(ctx, &SessionIO{AllocPTY: true, OnStarted: func() {
+	err := client.Shell(ctx, &SessionIO{AllocPTY: true, OnStarted: func() {
 		started = true
 		for _, span := range recorder.Ended() {
 			if span.Name() == "ssh.exec_request" {
@@ -139,7 +157,6 @@ func TestSSHSetupEndsBeforeCommandExit(t *testing.T) {
 	require.True(t, started)
 	require.True(t, acknowledged)
 	require.Equal(t, codes.Ok, ackStatus)
-	<-done
 	names := make(map[string]bool)
 	for _, span := range recorder.Ended() {
 		names[span.Name()] = true
@@ -156,6 +173,33 @@ func TestSSHSetupEndsBeforeCommandExit(t *testing.T) {
 	}
 	for _, name := range []string{"ssh.credentials", "ssh.dial", "ssh.handshake", "ssh.session_open", "ssh.session_target", "ssh.pty", "ssh.exec_request"} {
 		require.True(t, names[name], name)
+	}
+}
+
+// Ensure a working shell that closes without a reply contributes neither a
+// startup failure nor the duration of the interactive session to setup timing.
+func TestSSHShellWithoutReply(t *testing.T) {
+	for name, pty := range map[string]bool{"plain": false, "pty": true} {
+		t.Run(name, func(t *testing.T) {
+			ctx, root, recorder := sshDiagnosticRecorder(t)
+			client := sshDiagnosticServer(t, func(channel gossh.Channel, _ *gossh.Request) {
+				_, _ = io.WriteString(channel, "shell output")
+			})
+			var output bytes.Buffer
+			s := &SessionIO{AllocPTY: pty, Stdout: testWriteCloser{&output}}
+			err := client.Shell(ctx, s, "", SessionTarget{})
+			root.End()
+			require.NoError(t, err)
+			require.Equal(t, "shell output", output.String())
+			spans := recorder.Ended()
+			session := spans[len(spans)-1]
+			require.Equal(t, "closed_without_reply", diagnosticAttr(session.Attributes(), "ssh.shell.result"))
+			require.Empty(t, diagnosticAttr(session.Attributes(), "ssh.exec.result"))
+			for _, span := range spans {
+				require.NotEqual(t, "ssh.shell_request", span.Name())
+				require.NotEqual(t, codes.Error, span.Status().Code)
+			}
+		})
 	}
 }
 
@@ -216,7 +260,7 @@ func TestSSHHandshakeReadEOF(t *testing.T) {
 	line := <-banner
 	for _, span := range recorder.Ended() {
 		if span.Name() == "ssh.handshake" {
-			require.Contains(t, span.Attributes(), attribute.String("ssh.handshake.close_observed", "read_eof"))
+			require.Contains(t, span.Attributes(), attribute.String("ssh.handshake.close_observed", "eof"))
 			id := diagnosticAttr(span.Attributes(), "ssh.attempt.id")
 			require.Len(t, id, 32)
 			require.Contains(t, line, "fly-attempt="+id)
@@ -225,3 +269,101 @@ func TestSSHHandshakeReadEOF(t *testing.T) {
 	}
 	t.Fatal("missing handshake span")
 }
+
+type writeEOFConn struct{ net.Conn }
+
+func (writeEOFConn) Write([]byte) (int, error) { return 0, io.EOF }
+
+// Ensure an EOF writing the client banner isn't attributed to a read.
+func TestSSHHandshakeWriteEOF(t *testing.T) {
+	ctx, root, recorder := sshDiagnosticRecorder(t)
+	defer root.End()
+	client, _ := sshDiagnosticClient(t)
+	local, peer := net.Pipe()
+	defer peer.Close()
+	client.Dial = func(context.Context, string, string) (net.Conn, error) { return writeEOFConn{local}, nil }
+	require.ErrorIs(t, client.Connect(ctx), io.EOF)
+	for _, span := range recorder.Ended() {
+		if span.Name() == "ssh.handshake" {
+			require.Equal(t, "eof", diagnosticAttr(span.Attributes(), "ssh.handshake.close_observed"))
+			return
+		}
+	}
+	t.Fatal("missing handshake span")
+}
+
+// Ensure cancellation ends a pending request before the peer replies, and a
+// late acknowledgement cannot mark the session started or change its result.
+func TestSSHPendingRequestCancellation(t *testing.T) {
+	for _, tc := range []struct {
+		mode, cmd, result string
+		code              tracing.WorkflowErrorCode
+	}{
+		{"shell", "", "canceled", tracing.WorkflowErrorCanceled},
+		{"exec", "private-command", "canceled", tracing.WorkflowErrorCanceled},
+		{"exec", "private-command", "deadline", tracing.WorkflowErrorDeadlineExceeded},
+	} {
+		t.Run(tc.mode+"/"+tc.result, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, root, recorder := sshDiagnosticRecorder(t)
+				ctx, _ = tracing.NewSSHAttempt(ctx)
+				ctx, cancel := context.WithTimeout(ctx, time.Second)
+				defer cancel()
+				reply := make(chan struct{})
+				client := &gossh.Client{Conn: delayedReplyConn{reply: reply}}
+				sess, err := client.NewSession()
+				require.NoError(t, err)
+				started := false
+				s := &SessionIO{OnStarted: func() { started = true }}
+				done := make(chan error, 1)
+				go func() { done <- s.attach(ctx, sess, tc.cmd) }()
+				synctest.Wait()
+				if tc.code == tracing.WorkflowErrorCanceled {
+					cancel()
+				}
+				err = <-done
+				spans := recorder.Ended()
+				close(reply)
+				synctest.Wait()
+
+				require.Equal(t, tc.code, tracing.WorkflowErrorCodeFor(err))
+				if tc.mode == "exec" {
+					require.Len(t, spans, 1)
+					require.Equal(t, "ssh.exec_request", spans[0].Name())
+					require.Equal(t, tc.code.String(), diagnosticAttr(spans[0].Attributes(), "workflow.error.code"))
+				} else {
+					require.Empty(t, spans)
+				}
+				require.False(t, started)
+				root.End()
+				spans = recorder.Ended()
+				require.Equal(t, tc.result, diagnosticAttr(spans[len(spans)-1].Attributes(), "ssh."+tc.mode+".result"))
+				require.Len(t, spans, len(recorder.Started()))
+			})
+		})
+	}
+}
+
+type delayedReplyConn struct {
+	gossh.Conn
+	reply <-chan struct{}
+}
+
+func (c delayedReplyConn) OpenChannel(string, []byte) (gossh.Channel, <-chan *gossh.Request, error) {
+	requests := make(chan *gossh.Request)
+	close(requests)
+	return delayedReplyChannel{reply: c.reply}, requests, nil
+}
+
+type delayedReplyChannel struct {
+	gossh.Channel
+	reply <-chan struct{}
+}
+
+func (c delayedReplyChannel) SendRequest(string, bool, []byte) (bool, error) {
+	<-c.reply
+	return true, nil
+}
+
+func (delayedReplyChannel) CloseWrite() error     { return nil }
+func (delayedReplyChannel) Stderr() io.ReadWriter { return nil }

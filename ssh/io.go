@@ -96,61 +96,68 @@ func (s *SessionIO) attach(ctx context.Context, sess *ssh.Session, cmd string) e
 		return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHSessionIO)
 	}
 
-	// Start waits for the server without a context. The command may return
-	// first, so only the first observed outcome can annotate the session.
+	// Hallpass never replies to successful shell requests. Timing Shell
+	// would measure the whole session.
+	start := sess.Shell
+	startCode := tracing.WorkflowErrorSSHShellStart
+	resultKey := "ssh.shell.result"
+	var finishExec func(error)
+	if cmd != "" {
+		start = func() error { return sess.Start(cmd) }
+		startCode = tracing.WorkflowErrorSSHExecStart
+		resultKey = "ssh.exec.result"
+		_, finishExec = tracing.StartSSHPhase(ctx, "exec_request")
+	}
+
+	// Neither request takes a context. Cancellation and the server reply
+	// must agree on one outcome, even if the reply arrives after attach returns.
 	var once sync.Once
-	recordExecResult := func(err error) {
+	finishRequest := func(err error) (accepted bool) {
 		once.Do(func() {
-			trace.SpanFromContext(ctx).SetAttributes(attribute.String("ssh.exec.result", execRequestResult(err, cmd)))
+			trace.SpanFromContext(ctx).SetAttributes(attribute.String(resultKey, requestResult(err, cmd)))
+			if finishExec != nil {
+				finishExec(tracing.WithWorkflowErrorFallback(err, startCode))
+			}
+			accepted = err == nil
 		})
+
+		return accepted
 	}
 	err = s.attachPipes(ctx, stdin, stdout, stderr, func() error {
-		if cmd == "" {
-			_, finishRequest := tracing.StartSSHPhase(ctx, "shell_request")
-			err := sess.Shell()
-			finishRequest(tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHShellStart))
-			if err == nil && s.OnStarted != nil {
-				s.OnStarted()
-			}
-
+		err := start()
+		if !finishRequest(err) {
 			// attachPipes treats a bare EOF as a normal disconnect.
 			if err == io.EOF {
 				return err
 			}
-
-			return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHShellStart)
-		}
-
-		_, finishRequest := tracing.StartSSHPhase(ctx, "exec_request")
-		err := sess.Start(cmd)
-		finishRequest(tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHExecStart))
-		recordExecResult(err)
-		if err != nil {
-			if err == io.EOF {
-				return err
-			}
-			return tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHExecStart)
+			return tracing.WithWorkflowErrorFallback(err, startCode)
 		}
 		if s.OnStarted != nil {
 			s.OnStarted()
 		}
+		if cmd == "" {
+			return nil
+		}
 
 		return sess.Wait()
 	})
-	if cmd != "" && ctx.Err() != nil {
-		recordExecResult(ctx.Err())
+	if ctx.Err() != nil {
+		finishRequest(ctx.Err())
 	}
 
 	return err
 }
 
-func execRequestResult(err error, cmd string) string {
+func requestResult(err error, cmd string) string {
 	var netErr net.Error
 	switch {
 	case err == nil:
 		return "accepted"
-	// x/crypto/ssh does not expose a typed error for a negative exec reply.
-	case err.Error() == "ssh: command "+cmd+" failed":
+	case cmd == "" && err == io.EOF:
+		return "closed_without_reply"
+	// x/crypto/ssh does not expose typed errors for negative replies.
+	case cmd == "" && err.Error() == "ssh: could not start shell",
+		cmd != "" && err.Error() == "ssh: command "+cmd+" failed":
 		return "rejected"
 	case errors.Is(err, context.Canceled):
 		return "canceled"

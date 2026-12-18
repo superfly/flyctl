@@ -110,10 +110,10 @@ func (c *Client) Connect(ctx context.Context) (err error) {
 	}
 	if err != nil {
 		if c.attemptID != "" {
-			// Do not infer the original closer beyond the local transport.
+			// Version exchange can return EOF on either a write or a read.
 			switch {
 			case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
-				handshake.SetAttributes(attribute.String("ssh.handshake.close_observed", "read_eof"))
+				handshake.SetAttributes(attribute.String("ssh.handshake.close_observed", "eof"))
 			case errors.Is(err, net.ErrClosed):
 				handshake.SetAttributes(attribute.String("ssh.handshake.close_observed", "local_closed"))
 			}

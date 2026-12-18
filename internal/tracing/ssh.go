@@ -110,7 +110,7 @@ func StartSSHPhase(ctx context.Context, phase string) (context.Context, func(err
 		return ctx, func(error) {}
 	}
 	switch phase {
-	case "credentials", "dial", "agent_connect", "tunnel_connect", "handshake", "session_open", "session_target", "pty", "shell_request", "exec_request":
+	case "credentials", "dial", "agent_connect", "tunnel_connect", "handshake", "session_open", "session_target", "pty", "exec_request":
 	default:
 		return ctx, func(error) {}
 	}
