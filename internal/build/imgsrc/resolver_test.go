@@ -54,6 +54,7 @@ func TestAutomaticDepotRPCDeadlinesReachDocker(t *testing.T) {
 						_, err := waitForDepotWorker(ctx, client, "test-build", "test-token")
 						return nil, true, err
 					})
+
 				return image, "", err
 			}}
 			docker := &namedImageBuilder{name: "Dockerfile", run: func(context.Context, *dockerClientFactory, *iostreams.IOStreams, ImageOptions, *build) (*DeploymentImage, string, error) {
