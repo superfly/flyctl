@@ -171,3 +171,33 @@ func TestBuilderInfoBodyCancellation(t *testing.T) {
 		})
 	}
 }
+
+// Ensure the retry retains both failure stages without copying DNS names into the events.
+func TestDepotAttemptSetupFailures(t *testing.T) {
+	rec := tracetest.NewSpanRecorder()
+	provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec))
+	defer provider.Shutdown(context.Background())
+	ctx, span := provider.Tracer("test").Start(t.Context(), "depot_builder")
+	streams, _, _, _ := iostreams.Test()
+	state := newBuild(42, false)
+	calls := 0
+	_, err := depotBuildWithAttempt(ctx, streams, ImageOptions{}, "", state, DepotBuilderScopeOrganization, time.Second, func(context.Context, *iostreams.IOStreams, ImageOptions, string, *build, depotBuilderScope, time.Duration) (*DeploymentImage, bool, error) {
+		calls++
+		if calls == 1 {
+			state.BuilderMeta.DepotConnectionStage = "acquire"
+			return nil, true, fmt.Errorf("wrapped: %w", &net.DNSError{Name: "sensitive.example", IsNotFound: true})
+		}
+		state.BuilderMeta.DepotConnectionStage = "ensure_builder"
+
+		return nil, true, io.ErrUnexpectedEOF
+	})
+	span.End()
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+	events := rec.Ended()[0].Events()
+	require.Len(t, events, 2)
+	require.Contains(t, events[0].Attributes, attribute.String("depot.attempt.connection_stage", "acquire"))
+	require.Contains(t, events[0].Attributes, attribute.String("depot.attempt.dns_error", "not_found"))
+	require.NotContains(t, fmt.Sprint(events), "sensitive.example")
+	require.Contains(t, events[1].Attributes, attribute.String("depot.attempt.connection_stage", "ensure_builder"))
+	require.Contains(t, events[1].Attributes, attribute.String("depot.attempt.dns_error", "none"))
+}

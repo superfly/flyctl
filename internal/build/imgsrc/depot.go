@@ -159,7 +159,7 @@ func depotBuildWithAttempt(ctx context.Context, streams *iostreams.IOStreams, op
 	}
 	image, retryable, err := attempt(ctx, streams, opts, dockerfilePath, buildState, scope, provisionTimeout)
 	retrying := retryable && !contextEnded(ctx)
-	recordDepotAttempt(ctx, 1, err, retryable, retrying)
+	recordDepotAttempt(ctx, 1, buildState.BuilderMeta.DepotConnectionStage, err, retryable, retrying)
 	if !retrying {
 		return image, err
 	}
@@ -168,7 +168,7 @@ func depotBuildWithAttempt(ctx context.Context, streams *iostreams.IOStreams, op
 
 	fmt.Fprintln(streams.ErrOut, "Retrying the image build once with a fresh Depot build...")
 	image, retryable, err = attempt(ctx, streams, opts, dockerfilePath, buildState, scope, provisionTimeout)
-	recordDepotAttempt(ctx, 2, err, retryable, false)
+	recordDepotAttempt(ctx, 2, buildState.BuilderMeta.DepotConnectionStage, err, retryable, false)
 	// Once a worker reached readiness the first attempt may have run customer build steps.
 	firstCode := connect.CodeOf(firstErr)
 	firstAuthRefusal := firstCode == connect.CodeUnauthenticated || firstCode == connect.CodePermissionDenied
@@ -337,11 +337,14 @@ func initBuilder(ctx, finishCtx context.Context, buildState *build, appName stri
 	}
 	span.SetAttributes(attribute.String("depot_builder_region", region))
 
-	buildInfo, err := uiexClient.EnsureDepotBuilder(ctx, uiex.EnsureDepotBuilderRequest{
+	// Scope HTTP milestones to provisioning, before the worker RPC.
+	requestCtx, finishRequest := observeBuilderHTTP(ctx, span)
+	buildInfo, err := uiexClient.EnsureDepotBuilder(requestCtx, uiex.EnsureDepotBuilderRequest{
 		AppName:      &appName,
 		Region:       &region,
 		BuilderScope: new(builderScope.String()),
 	})
+	finishRequest(err)
 	if err != nil {
 		return nil, nil, err
 	}
