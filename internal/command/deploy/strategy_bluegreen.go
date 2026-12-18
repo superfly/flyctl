@@ -403,7 +403,7 @@ func (bg *blueGreen) renderMachineStates(state map[string]string) func() {
 	}
 }
 
-func (bg *blueGreen) allMachinesStarted(stateMap map[string]string) bool {
+func (bg *blueGreen) notStartedCount(stateMap map[string]string) int {
 	started := 0
 	bg.stateLock.RLock()
 	defer bg.stateLock.RUnlock()
@@ -413,10 +413,39 @@ func (bg *blueGreen) allMachinesStarted(stateMap map[string]string) bool {
 		}
 	}
 
-	return started == len(stateMap)
+	return len(stateMap) - started
 }
 
-func (bg *blueGreen) WaitForGreenMachinesToBeStarted(ctx context.Context) error {
+func blueGreenWaitOutcome(err error) string {
+	var workerTimeout machine.WaitTimeoutErr
+	switch {
+	case err == nil:
+		return "complete"
+	case errors.Is(err, ErrAborted):
+		return "aborted"
+	case errors.Is(err, ErrWaitTimeout), errors.As(err, &workerTimeout):
+		return "timeout"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "deadline"
+	default:
+		return "error"
+	}
+}
+
+// Pending includes unconsumed results and waits interrupted by cancellation or timeout.
+func recordBlueGreenWait(span trace.Span, timeout time.Duration, skipped, pending, failed int, outcome string) {
+	span.SetAttributes(
+		attribute.String("bluegreen.wait.outcome", outcome),
+		attribute.Int64("bluegreen.wait.timeout_ms", timeout.Milliseconds()),
+		attribute.Int("bluegreen.wait.skipped", skipped),
+		attribute.Int("bluegreen.wait.pending", pending),
+		attribute.Int("bluegreen.wait.failed", failed),
+	)
+}
+
+func (bg *blueGreen) WaitForGreenMachinesToBeStarted(ctx context.Context) (retErr error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "green_machines_start_wait")
 	defer span.End()
 
@@ -428,11 +457,25 @@ func (bg *blueGreen) WaitForGreenMachinesToBeStarted(ctx context.Context) error 
 
 	render := bg.renderMachineStates(machineIDToState)
 	errChan := make(chan error)
+	skipped := 0
+	defer func() {
+		if span.IsRecording() {
+			// A worker may report its own timeout before the coordinator observes the ticker.
+			outcome := blueGreenWaitOutcome(retErr)
+			failed := 0
+			if outcome == "error" {
+				failed = 1
+			}
+			pending := bg.notStartedCount(machineIDToState) - failed
+			recordBlueGreenWait(span, bg.timeout, skipped, pending, failed, outcome)
+		}
+	}()
 
 	for _, gm := range bg.greenMachines {
 		id := gm.leasableMachine.FormattedMachineId()
 
 		if gm.launchInput.SkipLaunch {
+			skipped++
 			bg.stateLock.Lock()
 			machineIDToState[id] = "started"
 			bg.stateLock.Unlock()
@@ -455,7 +498,7 @@ func (bg *blueGreen) WaitForGreenMachinesToBeStarted(ctx context.Context) error 
 	}
 
 	for {
-		if bg.allMachinesStarted(machineIDToState) {
+		if bg.notStartedCount(machineIDToState) == 0 {
 			render()
 
 			return nil
@@ -886,7 +929,7 @@ func (bg *blueGreen) StopBlueMachines(ctx context.Context) error {
 	return p.Wait()
 }
 
-func (bg *blueGreen) WaitForBlueMachinesToBeStopped(ctx context.Context) error {
+func (bg *blueGreen) WaitForBlueMachinesToBeStopped(ctx context.Context) (retErr error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "blue_machines_stop_wait")
 	defer span.End()
 
@@ -924,6 +967,10 @@ func (bg *blueGreen) WaitForBlueMachinesToBeStopped(ctx context.Context) error {
 	defer refresh.Stop()
 	var merr *multierror.Error
 	remaining := len(waitable)
+	interrupted, failed := 0, 0
+	defer func() {
+		recordBlueGreenWait(span, bg.timeout, len(bg.blueMachines)-len(waitable), remaining+interrupted, failed, blueGreenWaitOutcome(retErr))
+	}()
 	for {
 		// Cancellation and the shared deadline must never become nonfatal
 		// per-Machine errors that let teardown proceed.
@@ -949,6 +996,11 @@ func (bg *blueGreen) WaitForBlueMachinesToBeStopped(ctx context.Context) error {
 		case result := <-results:
 			remaining--
 			if result.err != nil {
+				if blueGreenWaitOutcome(result.err) == "error" {
+					failed++
+				} else {
+					interrupted++
+				}
 				merr = multierror.Append(merr, fmt.Errorf("failed to stop machine %s: %v", result.id, result.err))
 			} else {
 				machineIDToState[result.id] = "stopped"
