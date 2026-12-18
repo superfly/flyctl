@@ -467,7 +467,7 @@ func isNotFoundErr(err error) bool {
 	return errors.As(err, &flapsErr) && flapsErr.ResponseStatusCode == http.StatusNotFound
 }
 
-func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeout time.Duration) error {
+func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeout time.Duration) (waitErr error) {
 	// Count configured checks from the machine config, not the runtime status field.
 	// Machine.Checks (runtime status) is empty for freshly-launched machines and
 	// would cause us to skip health checking entirely if used as the gate.
@@ -482,6 +482,8 @@ func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeou
 	}
 	ctx, span := tracing.GetTracer().Start(ctx, "wait_for_healthchecks", trace.WithAttributes(attribute.Int("num_checks", configuredChecks), attribute.Int64("timeout_ms", timeout.Milliseconds())))
 	defer span.End()
+	diagnostics := healthPollDiagnostics{}
+	defer func() { diagnostics.record(ctx, span, waitErr, configuredChecks) }()
 	if configuredChecks == 0 {
 		return nil
 	}
@@ -499,14 +501,23 @@ func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeou
 	canRecheck := version != ""
 	unhealthy := make(map[string]bool)
 	for {
+		active := waitCtx.Err() == nil
 		updateMachine, err := lm.flapsClient.Get(waitCtx, lm.appName, target.ID)
+		// A read after a canceled backoff never had a live request budget.
+		if cause := waitCtx.Err(); cause != nil && errors.Is(err, cause) {
+			diagnostics.interrupted = active
+		} else {
+			diagnostics.observeRead(err)
+		}
 		var apiErr *flaps.FlapsError
 		switch {
 		case errors.Is(waitCtx.Err(), context.Canceled):
+			diagnostics.waitContextStopped = true
 			tracing.RecordErrorEvent(waitCtx, span, waitCtx.Err())
 
 			return waitCtx.Err()
 		case errors.Is(waitCtx.Err(), context.DeadlineExceeded):
+			diagnostics.waitContextStopped = true
 			tracing.RecordErrorEvent(waitCtx, span, waitCtx.Err())
 
 			return fmt.Errorf("timeout reached waiting for health checks to pass for machine %s: %w", target.ID, waitCtx.Err())
@@ -515,15 +526,18 @@ func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeou
 			// A Flaps replica can miss a Machine that already started. Allow
 			// one more health poll for the same version within this wait.
 			canRecheck = false
+			diagnostics.transientErrors++
 			select {
 			case <-time.After(lm.nextRetryDelay(b)):
 				continue
 			case <-waitCtx.Done():
+				diagnostics.waitContextStopped = true
 				tracing.RecordErrorEvent(waitCtx, span, waitCtx.Err())
 
 				return fmt.Errorf("waiting for health checks on machine %s (%v): %w", target.ID, apiErr, waitCtx.Err())
 			}
 		case err != nil && (errors.Is(err, syscall.EADDRNOTAVAIL) || flapsutil.IsTransientFlapsError(err)):
+			diagnostics.transientErrors++
 			// A transient Get during health polling is common (flaps' 408 when
 			// its call to flyd times out, brief 5xx blips). Sleep and try
 			// again — the outer waitCtx will cap total time.
@@ -542,6 +556,7 @@ func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeou
 		starting := updateMachine.State == "starting"
 		if updateMachine.ID != target.ID || (version != "" && currentVersion != version) ||
 			(updateMachine.State != fly.MachineStateStarted && !starting) {
+			diagnostics.targetChanged = true
 			span.SetAttributes(stoppedHealthAttributes(target, updateMachine)...)
 			err := fmt.Errorf("cannot verify health of machine %s at version %q: got machine %s at version %q in state %q",
 				target.ID, version, updateMachine.ID, currentVersion, updateMachine.State)
@@ -559,6 +574,9 @@ func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeou
 				delete(unhealthy, check.Name)
 			}
 		}
+		diagnostics.observed = true
+		diagnostics.total, diagnostics.passing = checkStatus.Total, checkStatus.Passing
+		diagnostics.starting, diagnostics.pending = starting, len(unhealthy)
 		if starting || checkStatus.Total == 0 || !checkStatus.AllPassing() || len(unhealthy) > 0 {
 			// A partial or starting response can look fully green while we still need to wait.
 			if lm.showLogs && !checkStatus.AllPassing() && (!printedFirst || lm.io.IsInteractive()) {
