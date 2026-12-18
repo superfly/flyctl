@@ -15,14 +15,14 @@ import (
 // healthPollDiagnostics retains only counts and bounded classifications, never
 // check names, outputs, request data, or API/transport error text.
 type healthPollDiagnostics struct {
-	starting, targetChanged            bool
-	pending                            int
-	waitContextStopped                 bool
-	successes, errors, transientErrors int
-	lastErrorKind                      string
-	lastHTTPErrorStatus                int
-	observed                           bool
-	total, passing                     int
+	interrupted, starting, targetChanged bool
+	pending                              int
+	waitContextStopped                   bool
+	successes, errors, transientErrors   int
+	lastErrorKind                        string
+	lastHTTPErrorStatus                  int
+	observed                             bool
+	total, passing                       int
 }
 
 func (d *healthPollDiagnostics) observeRead(err error) {
@@ -88,6 +88,7 @@ func (d *healthPollDiagnostics) record(parent context.Context, span trace.Span, 
 	}
 	span.SetAttributes(
 		attribute.String("health.wait.outcome", outcome),
+		attribute.Bool("health.poll.interrupted", d.interrupted),
 		attribute.Int("health.poll.success_count", d.successes),
 		attribute.Int("health.poll.error_count", d.errors),
 		attribute.Int("health.poll.transient_error_count", d.transientErrors),

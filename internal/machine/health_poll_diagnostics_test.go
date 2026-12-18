@@ -23,17 +23,20 @@ import (
 // Ensure real health polling records missing/failing results, API retries and caller deadlines without exposing check or error text.
 func TestHealthPollDiagnostics(t *testing.T) {
 	for _, tc := range []struct {
+		interrupted                                            bool
 		name, outcome, state, lastError                        string
 		successes, failures, transient, status, total, passing int64
 	}{
 		{name: "recovered", outcome: "passed", state: "passing", lastError: "http", successes: 3, failures: 1, transient: 1, status: 503, total: 2, passing: 2},
 		{name: "transport recovered", outcome: "passed", state: "passing", lastError: "transport", successes: 1, failures: 1, transient: 1, total: 2, passing: 2},
-		{name: "empty deadline", outcome: "wait_deadline", state: "empty", lastError: "deadline", successes: 1, failures: 1},
-		{name: "nonpassing deadline", outcome: "wait_deadline", state: "nonpassing", lastError: "deadline", successes: 1, failures: 1, total: 2, passing: 1},
-		{name: "parent deadline", outcome: "parent_deadline", state: "empty", lastError: "deadline", successes: 1, failures: 1},
+		{name: "empty deadline", outcome: "wait_deadline", state: "empty", lastError: "none", successes: 1, interrupted: true},
+		{name: "nonpassing deadline", outcome: "wait_deadline", state: "nonpassing", lastError: "none", successes: 1, interrupted: true, total: 2, passing: 1},
+		{name: "parent deadline", outcome: "parent_deadline", state: "empty", lastError: "none", successes: 1, interrupted: true},
 		{name: "parent canceled", outcome: "parent_canceled", state: "not_observed", lastError: "none", successes: 1},
+		{name: "503 deadline", outcome: "wait_deadline", state: "not_observed", lastError: "http", failures: 1, transient: 1, status: 503, interrupted: true},
+		{name: "404 deadline", outcome: "wait_deadline", state: "not_observed", lastError: "http", failures: 1, transient: 1, status: 404},
 		{name: "changed", outcome: "target_changed", state: "not_observed", lastError: "none", successes: 1},
-		{name: "partial deadline", outcome: "wait_deadline", state: "passing", lastError: "deadline", successes: 2, failures: 1, total: 1, passing: 1},
+		{name: "partial deadline", outcome: "wait_deadline", state: "passing", lastError: "none", successes: 2, interrupted: true, total: 1, passing: 1},
 		{name: "read deadline", outcome: "api_error", state: "not_observed", lastError: "deadline", failures: 1},
 		{name: "permanent API refusal", outcome: "api_error", state: "not_observed", lastError: "http", failures: 1, status: 403},
 		{name: "no configured checks", outcome: "not_required", state: "not_observed", lastError: "none"},
@@ -80,6 +83,15 @@ func TestHealthPollDiagnostics(t *testing.T) {
 						return nil, &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}
 					}
 					return passing, nil
+				case "503 deadline":
+					if calls == 1 {
+						return nil, apiError(http.StatusServiceUnavailable)
+					}
+					<-readCtx.Done()
+
+					return nil, readCtx.Err()
+				case "404 deadline":
+					return nil, notFoundErr()
 				case "changed":
 					return &fly.Machine{ID: "different", State: fly.MachineStateStarted}, nil
 				case "partial deadline":
@@ -117,6 +129,10 @@ func TestHealthPollDiagnostics(t *testing.T) {
 				machine.Config = nil
 			}
 			lm := newTestLeasableMachine(client, machine)
+			if tc.name == "404 deadline" {
+				machine.Version = "v1"
+				lm.retryDelay = func(time.Duration) time.Duration { return time.Minute }
+			}
 			err := lm.WaitForHealthchecksToPass(ctx, timeout)
 			switch tc.outcome {
 			case "passed", "not_required":
@@ -128,7 +144,11 @@ func TestHealthPollDiagnostics(t *testing.T) {
 			default:
 				require.Error(t, err)
 			}
-			require.Equal(t, tc.successes+tc.failures, calls)
+			wantCalls := tc.successes + tc.failures
+			if tc.interrupted {
+				wantCalls++
+			}
+			require.Equal(t, wantCalls, calls)
 			attrs := map[string]any{}
 			for _, span := range recorder.Ended() {
 				if span.Name() == "wait_for_healthchecks" {
@@ -143,6 +163,7 @@ func TestHealthPollDiagnostics(t *testing.T) {
 			if tc.name == "partial deadline" {
 				require.Equal(t, int64(1), attrs["health.results.pending"])
 			}
+			require.Equal(t, tc.interrupted, attrs["health.poll.interrupted"])
 			require.Equal(t, tc.outcome, attrs["health.wait.outcome"])
 			require.Equal(t, tc.successes, attrs["health.poll.success_count"])
 			require.Equal(t, tc.failures, attrs["health.poll.error_count"])

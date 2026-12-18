@@ -502,7 +502,12 @@ func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeou
 	unhealthy := make(map[string]bool)
 	for {
 		updateMachine, err := lm.flapsClient.Get(waitCtx, lm.appName, target.ID)
-		diagnostics.observeRead(err)
+		// A canceled read should not replace the last API failure.
+		if cause := waitCtx.Err(); cause != nil && errors.Is(err, cause) {
+			diagnostics.interrupted = true
+		} else {
+			diagnostics.observeRead(err)
+		}
 		var apiErr *flaps.FlapsError
 		switch {
 		case errors.Is(waitCtx.Err(), context.Canceled):
@@ -520,6 +525,7 @@ func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeou
 			// A Flaps replica can miss a Machine that already started. Allow
 			// one more health poll for the same version within this wait.
 			canRecheck = false
+			diagnostics.transientErrors++
 			select {
 			case <-time.After(lm.nextRetryDelay(b)):
 				continue
