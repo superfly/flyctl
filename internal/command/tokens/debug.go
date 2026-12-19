@@ -107,6 +107,7 @@ func checkToken(in io.Reader) error {
 			return fmt.Errorf("invalid macaroon segment %d: recopy the complete token", i+1)
 		}
 	}
+
 	return nil
 }
 
@@ -120,5 +121,6 @@ func validMacaroonSegment(segment string) bool {
 		return false
 	}
 	_, err = macaroon.Decode(raw[0])
+
 	return err == nil
 }
