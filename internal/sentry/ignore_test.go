@@ -18,6 +18,10 @@ import (
 
 var machineLimit = &flaps.FlapsError{OriginalError: errors.New("Your organization has reached its machine limit. Please contact billing@fly.io"), ResponseStatusCode: 422}
 
+const deprecatedRegionMessage = "Region ord is deprecated and cannot have new resources provisioned. Please consider using an alternate region such as iad"
+
+var deprecatedRegion = &flaps.FlapsError{OriginalError: errors.New(deprecatedRegionMessage), ResponseStatusCode: 400}
+
 var stepLabel = flyerr.StepLabel(errors.New("could not get all green machines to be healthy"))
 
 func TestIgnore(t *testing.T) {
@@ -28,6 +32,12 @@ func TestIgnore(t *testing.T) {
 	}{
 		{"cancelled", fmt.Errorf("deploy: %w", context.Canceled), true},
 		{"machine limit", fmt.Errorf("could not launch machine: %w", machineLimit), true},
+		{"deprecated region with alternative", fmt.Errorf("launch: %w", deprecatedRegion), true},
+		{"deprecated region without alternative", &flaps.FlapsError{OriginalError: errors.New("Region lax is deprecated and cannot have new resources provisioned. Please use an alternative region (see `fly platform regions`)."), ResponseStatusCode: 400}, true},
+		{"deprecated region text outside the API", errors.New(deprecatedRegionMessage), false},
+		{"deprecated region text in a server error", &flaps.FlapsError{OriginalError: deprecatedRegion.OriginalError, ResponseStatusCode: 500}, false},
+		{"other placement refusal", &flaps.FlapsError{OriginalError: errors.New("Region ord has insufficient capacity"), ResponseStatusCode: 400}, false},
+		{"extra failure detail", &flaps.FlapsError{OriginalError: errors.New(deprecatedRegionMessage + ": lookup failed"), ResponseStatusCode: 400}, false},
 		{"machine limit text outside a flaps error is reported", errors.New("builder failed: Your organization has reached its machine limit"), false},
 		{"machine limit text in a flaps 500 is reported", &flaps.FlapsError{OriginalError: errors.New("panic handling: reached its machine limit"), ResponseStatusCode: 500}, false},
 		{"overdue invoices text without the mark is reported", errors.New("failed to create release (status 403): Your account has overdue invoices."), false},
@@ -95,6 +105,8 @@ func TestAppInfoHelpersFilterTheWholeErrorOnce(t *testing.T) {
 		want string // text the one event must carry; "" for no event
 	}{
 		{"machine limit alone", fmt.Errorf("launch: %w", limit), ""},
+		{"deprecated region alone", deprecatedRegion, ""},
+		{"deprecated region before a server error", errors.Join(deprecatedRegion, internal), "internal error"},
 		{"machine limit beside a real failure", errors.Join(errors.New("nil pointer dereference"), limit), "nil pointer dereference"},
 		{"machine limit before a flaps 500", errors.Join(limit, internal), "internal error"},
 		{"a real flaps error is still reported on its own", fmt.Errorf("launch: %w", internal), "internal error"},
