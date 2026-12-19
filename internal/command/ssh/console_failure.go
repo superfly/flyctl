@@ -20,7 +20,11 @@ func consoleFailure(ctx context.Context, step string, err error) error {
 	span := trace.SpanFromContext(ctx)
 	if span.IsRecording() {
 		span.SetAttributes(attribute.String("ssh.failure.step", step), attribute.String("ssh.failure.kind", consoleFailureKind(err)))
+		if step == "connect_ssh" || step == "open_session" {
+			span.SetAttributes(attribute.String("ssh.failure.target", consoleTarget(ctx)))
+		}
 	}
+
 	return err
 }
 

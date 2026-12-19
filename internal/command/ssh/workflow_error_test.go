@@ -268,3 +268,36 @@ func TestSSHSelectionRefusalTrace(t *testing.T) {
 		})
 	}
 }
+
+// Ensure failed connections and sessions retain the target source without
+// exporting an address, even when the command is the only recorded span.
+func TestConsoleFailureTarget(t *testing.T) {
+	for _, tc := range []struct {
+		step string
+		args []string
+		want string
+	}{
+		{"connect_ssh", nil, "selected_machine"},
+		{"open_session", []string{"--machine", "private-id"}, "selected_machine"},
+		{"connect_ssh", []string{"--address", "private-host"}, "explicit"},
+		{"open_session", []string{"private-host"}, "explicit"},
+	} {
+		flags := pflag.NewFlagSet("ssh", pflag.ContinueOnError)
+		flags.String("address", "", "")
+		flags.String("machine", "", "")
+		require.NoError(t, flags.Parse(tc.args))
+		recorder := tracetest.NewSpanRecorder()
+		provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+		ctx, span := provider.Tracer("test").Start(flag.NewContext(context.Background(), flags), "cmd.ssh.console")
+		cause := fmt.Errorf("private: %w", syscall.ECONNRESET)
+		require.Same(t, cause, consoleFailure(ctx, tc.step, cause))
+		span.End()
+		attrs := map[string]string{}
+		for _, a := range recorder.Ended()[0].Attributes() {
+			attrs[string(a.Key)] = a.Value.AsString()
+		}
+		require.Equal(t, map[string]string{
+			"ssh.failure.target": tc.want, "ssh.failure.step": tc.step, "ssh.failure.kind": "reset",
+		}, attrs)
+	}
+}
