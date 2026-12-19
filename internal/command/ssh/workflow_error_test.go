@@ -28,7 +28,9 @@ import (
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
+	"github.com/superfly/flyctl/ssh"
 	"github.com/superfly/graphql"
+	gossh "golang.org/x/crypto/ssh"
 )
 
 type workflowSelectionClient struct {
@@ -195,4 +197,21 @@ func TestConsoleFailureKinds(t *testing.T) {
 	require.Equal(t, "closed", consoleFailureKind(fmt.Errorf("sensitive detail: %w", io.ErrUnexpectedEOF)))
 	require.Equal(t, "multiple", consoleFailureKind(errors.Join(context.Canceled, io.EOF)))
 	require.Equal(t, "other", consoleFailureKind(errors.New("private text: connection refused")))
+}
+
+// Ensure refused requests, missing exit status and remote exits remain distinct
+// on the command even when the session phase is missing or redacted.
+func TestConsoleFailureRemoteResults(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		kind string
+	}{
+		{fmt.Errorf("private: %w", ssh.ErrExecRejected), "exec_rejected"},
+		{&gossh.ExitMissingError{}, "exit_missing"},
+		{&gossh.ExitError{}, "remote_exit"},
+		{errors.New(ssh.ErrExecRejected.Error()), "other"},
+		{errors.Join(ssh.ErrExecRejected, io.EOF), "multiple"},
+	} {
+		require.Equal(t, tc.kind, consoleFailureKind(tc.err))
+	}
 }
