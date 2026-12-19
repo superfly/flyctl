@@ -696,7 +696,7 @@ func (c *Client) waitForDNS(parent context.Context, dialer Dialer, slug, host, n
 	}
 }
 
-func (c *Client) Instances(ctx context.Context, org, app string) (instances Instances, err error) {
+func (c *Client) Instances(ctx context.Context, org, app string) (Instances, error) {
 	agentChan := make(chan error)
 	gqlChan := make(chan instancesResult)
 	var agentInstances Instances
@@ -728,9 +728,11 @@ func (c *Client) Instances(ctx context.Context, org, app string) (instances Inst
 		gqlChan <- gqlGetInstances(ctx, org, app)
 	}()
 	r, err := compareAndChooseResults(ctx, <-gqlChan, &agentInstances, <-agentChan, org, app)
-	instances = *r
+	if err != nil {
+		return Instances{}, err
+	}
 
-	return
+	return *r, nil
 }
 
 type instancesResult struct {
