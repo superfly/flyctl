@@ -550,11 +550,13 @@ func TestWithSessionNamesOrgOfMissingSprite(t *testing.T) {
 	})(e.ctx)
 
 	assert.EqualError(t, err, "sprite ghost not found in organization acme")
-	assert.Contains(t, flyerr.GetErrorSuggestion(err), "--org")
+	assert.Contains(t, flyerr.GetErrorSuggestion(err), "fly sprites list --org acme")
+	assert.Contains(t, flyerr.GetErrorSuggestion(err), "pass --org")
 }
 
 func TestExplainNotFoundWithSpriteToken(t *testing.T) {
-	err := explainNotFound(&spriteNotFoundError{name: "ghost"}, &session{})
+	e := newEnv(t, newExec(), "--sprite", "ghost", "true")
+	err := explainNotFound(e.ctx, &spriteNotFoundError{name: "ghost"}, &session{})
 
 	assert.EqualError(t, err, "sprite ghost not found in organization of the "+tokenEnv+" token")
 	assert.Contains(t, flyerr.GetErrorSuggestion(err), tokenEnv)

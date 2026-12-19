@@ -360,9 +360,10 @@ func TestExecNamesMissingSprite(t *testing.T) {
 	require.ErrorAs(t, err, &apiErr)
 	assert.Equal(t, http.StatusNotFound, apiErr.StatusCode)
 
-	err = explainNotFound(err, api.session())
+	err = explainNotFound(e.ctx, err, api.session())
 	assert.EqualError(t, err, "sprite ghost not found in organization acme")
-	assert.Contains(t, flyerr.GetErrorSuggestion(err), "fly sprites list")
+	assert.Contains(t, flyerr.GetErrorSuggestion(err), "fly sprites list --org acme")
+	assert.Contains(t, flyerr.GetErrorSuggestion(err), "pass --org")
 }
 
 func TestConsoleNamesMissingSprite(t *testing.T) {
@@ -374,6 +375,28 @@ func TestConsoleNamesMissingSprite(t *testing.T) {
 	var notFound *spriteNotFoundError
 	require.ErrorAs(t, err, &notFound)
 	assert.EqualError(t, err, "sprite ghost not found")
+}
+
+// A .sprite file naming a sprite that has since been destroyed: --org would
+// only conflict with the file, so the suggestion is to pick another sprite.
+func TestExecOnSpriteFromFileThatIsGone(t *testing.T) {
+	api := newSpritesAPI(t)
+
+	e := newEnv(t, newExec(), "--no-stdin", "true")
+	t.Setenv("FLY_ORG", "other")
+	require.NoError(t, writeSpriteFile(e.workDir, "acme", "dev"))
+
+	err := runExec(e.ctx, api.session())
+
+	var notFound *spriteNotFoundError
+	require.ErrorAs(t, err, &notFound)
+
+	err = explainNotFound(e.ctx, err, api.session())
+	assert.EqualError(t, err, "sprite dev not found in organization acme")
+	assert.Contains(t, flyerr.GetErrorSuggestion(err), "fly sprites list --org acme")
+	// FLY_ORG would send both commands to another organization.
+	assert.Contains(t, flyerr.GetErrorSuggestion(err), "fly sprites use --org acme <sprite>")
+	assert.NotContains(t, flyerr.GetErrorSuggestion(err), "pass --org")
 }
 
 func TestExecKeepsOtherNotFoundErrors(t *testing.T) {
