@@ -2,6 +2,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"os"
@@ -153,6 +154,20 @@ func (alreadyStartingError) Error() string {
 	return "another process is already starting the agent"
 }
 
+type startLockError struct{ error }
+
+func (e startLockError) Unwrap() error { return e.error }
+
+func (e startLockError) Error() string {
+	const msg = "failed to acquire agent start lock"
+	// Keep the filesystem reason without including the user's socket path.
+	var pe *os.PathError
+	if errors.As(e.error, &pe) {
+		return msg + ": " + pe.Err.Error()
+	}
+	return msg
+}
+
 func lockPath() string {
 	// keep the lock next to the socket when one invocation-specific socket is
 	// in use so that concurrent isolated invocations don't serialize on the
@@ -171,7 +186,11 @@ func lock(ctx context.Context) (unlock filemu.UnlockFunc, err error) {
 	case ctx.Err() != nil:
 		err = ctx.Err() // parent canceled or deadlined
 	default:
-		err = alreadyStartingError{err}
+		if errors.Is(err, context.DeadlineExceeded) {
+			err = alreadyStartingError{err}
+		} else {
+			err = startLockError{err}
+		}
 
 		sentry.CaptureException(err)
 	}
