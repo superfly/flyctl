@@ -66,6 +66,32 @@ func startAttempts() int {
 // httpStatusRegex finds the status code in the SDK's plain-text errors.
 var httpStatusRegex = regexp.MustCompile(`(?i)\b(?:status|HTTP)[ :]+(\d{3})\b`)
 
+// spriteNotFoundError is a command that could not start because the API has
+// no sprite by that name. withSession adds the organization it looked in.
+type spriteNotFoundError struct {
+	name string
+	org  string
+	err  error
+}
+
+func (e *spriteNotFoundError) Error() string {
+	if e.org == "" {
+		return fmt.Sprintf("sprite %s not found", e.name)
+	}
+
+	return fmt.Sprintf("sprite %s not found in organization %s", e.name, e.org)
+}
+
+func (e *spriteNotFoundError) Unwrap() error { return e.err }
+
+// isSpriteNotFound reports whether err is the API's answer for a sprite that
+// does not exist, as opposed to another 404 such as a session that has ended.
+func isSpriteNotFound(err error) bool {
+	var apiErr *sprites.APIError
+
+	return errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusNotFound && apiErr.Error() == "sprite not found"
+}
+
 // isTransient reports whether a failure to start a command is safe to retry.
 // That means the request provably never reached the sprite: the connection
 // could not be made, or a proxy answered that nothing was there to take it.
@@ -751,6 +777,10 @@ func runRemote(ctx context.Context, sprite *sprites.Sprite, opts remoteOptions) 
 		conn.release()
 
 		if attempt >= startAttempts() || !isTransient(err) {
+			if isSpriteNotFound(err) {
+				return &spriteNotFoundError{name: sprite.Name(), err: err}
+			}
+
 			return fmt.Errorf("failed to start command: %w", err)
 		}
 
