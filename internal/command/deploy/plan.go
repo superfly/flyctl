@@ -1400,6 +1400,7 @@ func (md *machineDeployment) updateMachineConfig(ctx context.Context, oldMachine
 		return nil, err
 	}
 	input.Config = newMachineConfig
+	input.ImagePins = md.imagePins(newMachineConfig)
 	input.RequiresReplacement = input.RequiresReplacement || shouldReplace
 	input.SkipLaunch = skipLaunch
 
@@ -1418,6 +1419,7 @@ func (md *machineDeployment) updateMachineConfig(ctx context.Context, oldMachine
 
 func (md *machineDeployment) createMachine(ctx context.Context, machConfig *fly.MachineConfig, region string, skipLaunch bool) (*fly.Machine, error) {
 	machine, err := md.launchPlannedMachine(ctx, fly.LaunchMachineInput{
+		ImagePins:  md.imagePins(machConfig),
 		Config:     machConfig,
 		Region:     region,
 		SkipLaunch: skipLaunch,

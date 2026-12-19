@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/logrusorgru/aurora"
+	"github.com/opencontainers/go-digest"
 	"github.com/samber/lo"
 	"github.com/sourcegraph/conc/pool"
 	fly "github.com/superfly/fly-go"
@@ -365,6 +366,15 @@ func (md *machineDeployment) createReleaseCommandMachine(ctx context.Context) (f
 		}
 	}
 
+	// A prebuilt Compose service or a push without a receipt can reach
+	// the release command without a digest. Use this Machine version's
+	// resolution for the seed command and app, including recovered creates.
+	if md.needsReleaseImagePin() && releaseCmdMachine.Config != nil && releaseCmdMachine.Config.Image == md.img {
+		if d := releaseCmdMachine.ImageRef.Digest; digest.Digest(d).Validate() == nil {
+			md.imgPin = md.img + "@" + d
+		}
+	}
+
 	statuslogger.Logf(ctx, "Created release_command machine %s", md.colorize.Bold(releaseCmdMachine.ID))
 	md.releaseCommandMachine = machine.NewMachineSet(md.flapsClient, md.io, md.app.Name, []*fly.Machine{releaseCmdMachine}, true)
 	if recoveredStart != nil {
@@ -614,6 +624,10 @@ func (md *machineDeployment) matchesReleaseCommandConfig(cfg *fly.MachineConfig,
 		cfg.ProcessGroup() == fly.MachineProcessGroupFlyAppReleaseCommand
 }
 
+func (md *machineDeployment) needsReleaseImagePin() bool {
+	return !md.restartOnly && md.imgPin == "" && md.img != "" && !strings.Contains(md.img, "@")
+}
+
 func (md *machineDeployment) launchInputForReleaseCommand(origMachineRaw *fly.Machine) (*fly.LaunchMachineInput, error) {
 	if origMachineRaw == nil {
 		origMachineRaw = &fly.Machine{
@@ -624,6 +638,9 @@ func (md *machineDeployment) launchInputForReleaseCommand(origMachineRaw *fly.Ma
 	// if it can't split the command and we test that at initialization
 	mConfig, _ := md.appConfig.ToReleaseMachineConfig()
 	mConfig.Image = md.img
+	if err := md.updateContainerImage(mConfig); err != nil {
+		return nil, err
+	}
 	if mConfig.Guest == nil {
 		mConfig.Guest = md.inferReleaseCommandGuest()
 	}
@@ -639,6 +656,7 @@ func (md *machineDeployment) launchInputForReleaseCommand(origMachineRaw *fly.Ma
 	}
 
 	return &fly.LaunchMachineInput{
+		ImagePins:         md.imagePins(mConfig),
 		Config:            mConfig,
 		Region:            origMachineRaw.Region,
 		SkipLaunch:        true,

@@ -224,6 +224,7 @@ func (md *machineDeployment) launchInputForTestMachine(svc *appconfig.ServiceMac
 	}
 
 	return &fly.LaunchMachineInput{
+		ImagePins:         md.imagePins(mConfig),
 		Config:            mConfig,
 		Region:            origMachineRaw.Region,
 		MinSecretsVersion: minvers,

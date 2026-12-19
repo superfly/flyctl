@@ -42,9 +42,16 @@ func TestPushToFlyWithDigestReadsPushReceipt(t *testing.T) {
 			ios, _, _, _ := iostreams.Test()
 			ctx := config.NewContext(context.Background(), &config.Config{Tokens: tokens.Parse("")})
 
-			got, err := pushToFlyWithDigest(ctx, docker, ios, "registry.fly.io/app:build")
+			const tag = "registry.fly.io/app:build"
+			img, got, err := pushDeploymentImage(ctx, docker, ios, ImageOptions{Tag: tag}, "local-id")
 			require.NoError(t, err)
 			require.Equal(t, tc.want, got)
+			require.Equal(t, tag, img.String())
+			if tc.want == "" {
+				require.Empty(t, img.ImagePin())
+			} else {
+				require.Equal(t, tag+"@"+tc.want.String(), img.ImagePin())
+			}
 		})
 	}
 }

@@ -643,6 +643,7 @@ func pushDeploymentImage(ctx context.Context, docker *dockerclient.Client, strea
 	image := DeploymentImage{Tag: opts.Tag}
 	pushed, err := pushToFlyWithDigest(ctx, docker, streams, opts.Tag)
 	if err == nil {
+		image.pinDigest = pushed.String()
 		return image, pushed, nil
 	}
 	// The digest-pinned path can perform several operations. Summarize the
@@ -687,6 +688,7 @@ func pushDeploymentImage(ctx context.Context, docker *dockerclient.Client, strea
 		recovery = "retry_tag"
 		firstErr := err
 		pushed, err = pushToFlyWithDigest(ctx, docker, streams, opts.Tag)
+		image.pinDigest = pushed.String()
 		if err != nil && IsRegistryBlobTransportError(firstErr) {
 			return image, "", fmt.Errorf("%w (retry failed: %w)", firstErr, err)
 		}

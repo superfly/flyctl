@@ -344,6 +344,7 @@ func TestRollingSiblingCancellationDoesNotReplayLaunch(t *testing.T) {
 }
 
 func TestCreateFirstReplacementCutover(t *testing.T) {
+	const digest = "sha256:f107dbfaa732063b31ee94aa728c4f5648a672259fd62bfaa245f9b7a53b5479"
 	for _, tc := range []struct {
 		name  string
 		state string
@@ -422,9 +423,11 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 					require.Positive(t, input.LeaseTTL)
 					require.Empty(t, input.Config.Schedule)
 					if tc.fault == "compose" {
+						require.Empty(t, input.ImagePins)
 						require.Equal(t, "attempt", input.Config.Metadata[composeReplacementReleaseKey])
 						require.NotContains(t, desired.Config.Metadata, composeReplacementReleaseKey)
 					} else {
+						require.Equal(t, &map[string]string{"new": digest}, input.ImagePins)
 						require.NotContains(t, input.Config.Metadata, composeReplacementReleaseKey)
 					}
 					require.False(t, originalDeleted)
@@ -554,6 +557,7 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 				},
 				UpdateFunc: func(_ context.Context, _ string, input fly.LaunchMachineInput, nonce string) (*fly.Machine, error) {
 					calls = append(calls, "restore")
+					require.Equal(t, &map[string]string{"new": digest}, input.ImagePins)
 					require.True(t, originalDeleted)
 					require.True(t, input.SkipLaunch)
 					require.Equal(t, "replacement", input.ID)
@@ -594,6 +598,7 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 			md := &machineDeployment{
 				flapsClient: client, io: iostreams.FromContext(ctx), app: &flaps.App{Name: "test"},
 				appConfig: &appconfig.Config{AppName: "test"}, img: "new", maxUnavailable: 1,
+				imgPin:      "new@" + digest,
 				waitTimeout: time.Second, leaseTimeout: time.Minute,
 			}
 			if tc.fault == "compose" {

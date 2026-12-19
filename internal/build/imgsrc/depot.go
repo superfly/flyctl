@@ -548,6 +548,7 @@ func newDeploymentImage(ctx context.Context, c *client.Client, res *client.Solve
 		Tag:       tag,
 		Size:      descriptor.Bytes(),
 		BuilderID: builderHostname,
+		pinDigest: descriptor.Digest,
 	}
 
 	return image, nil
