@@ -452,13 +452,16 @@ func lifecycleSummary(op lifecycleOp, result *lifecycleEvent) string {
 
 func newKeepAwake() *cobra.Command {
 	const (
-		short = "Keep a sprite awake, or release it to idle"
+		short = "Keep a sprite awake, release it to idle, or show its hold"
 
 		long = `Hold a sprite awake through work that no exec, console or connection
 covers, such as a long build started in the background. --for starts the
 sprite if needed and holds it for up to an hour, replacing any earlier hold;
 renew it before it ends. --release ends the hold, and the sprite then idles
 as usual. Stopping the sprite also ends it.
+
+Without --for or --release, this command shows the current hold, if there is
+one, and the sprite's idle policy.
 `
 	)
 
@@ -466,6 +469,7 @@ as usual. Stopping the sprite also ends it.
 	setSpriteArgs(cmd, spriteArgsName)
 	cmd.Args = cobra.MaximumNArgs(1)
 	cmd.Example = `  fly sprites keep-awake my-sprite --for 30m
+  fly sprites keep-awake my-sprite
   fly sprites keep-awake --release`
 
 	flag.Add(cmd,
@@ -503,12 +507,12 @@ func runKeepAwake(ctx context.Context, s *session) error {
 		release  = flag.GetBool(ctx, "release")
 	)
 
+	show := !flag.IsSpecified(ctx, "for") && !release
+
 	switch {
 	case duration != 0 && release:
 		return errors.New("--for and --release cannot be combined")
-	case duration == 0 && !release:
-		return errors.New("one of --for or --release is required")
-	case !release && (duration < time.Second || duration > maxKeepAwake):
+	case !show && !release && (duration < time.Second || duration > maxKeepAwake):
 		return fmt.Errorf("invalid --for %s: must be from 1s to 1h, the longest hold the API grants", duration)
 	}
 
@@ -522,12 +526,19 @@ func runKeepAwake(ctx context.Context, s *session) error {
 	}
 
 	method, body := http.MethodPost, any(map[string]any{"duration_ms": duration.Milliseconds()})
-	if release {
+	switch {
+	case release:
 		method, body = http.MethodDelete, nil
+	case show:
+		method, body = http.MethodGet, nil
 	}
 
 	resp, err := s.apiCall(ctx, method, spritePath(name, "keep-awake"), body)
 	if err != nil {
+		if show {
+			return fmt.Errorf("failed to read the keep-awake hold on sprite %s: %w", name, err)
+		}
+
 		return fmt.Errorf("failed to update the keep-awake hold on sprite %s: %w", name, err)
 	}
 	defer resp.Body.Close() //nolint:errcheck
@@ -549,15 +560,26 @@ func runKeepAwake(ctx context.Context, s *session) error {
 		idle = fmt.Sprintf("it stops after %s idle", time.Duration(lease.IdleTimeoutMS)*time.Millisecond)
 	}
 
-	if lease.KeepAwakeUntilMS == nil {
-		fmt.Fprintf(ios.Out, "%s Released sprite %s: %s\n", colorize.SuccessIcon(), colorize.Bold(name), idle)
+	// Showing the hold changes nothing, so it gets no success mark.
+	mark := colorize.SuccessIcon() + " "
+	if show {
+		mark = ""
+	}
+
+	switch {
+	case lease.KeepAwakeUntilMS == nil && show:
+		fmt.Fprintf(ios.Out, "Sprite %s has no keep-awake hold: %s\n", colorize.Bold(name), idle)
+
+		return nil
+	case lease.KeepAwakeUntilMS == nil:
+		fmt.Fprintf(ios.Out, "%sReleased sprite %s: %s\n", mark, colorize.Bold(name), idle)
 
 		return nil
 	}
 
 	until := time.UnixMilli(*lease.KeepAwakeUntilMS)
-	fmt.Fprintf(ios.Out, "%s Sprite %s stays awake until %s (in %s); after that %s\n",
-		colorize.SuccessIcon(), colorize.Bold(name), until.Local().Format(time.Kitchen),
+	fmt.Fprintf(ios.Out, "%sSprite %s stays awake until %s (in %s); after that %s\n",
+		mark, colorize.Bold(name), until.Local().Format(time.Kitchen),
 		time.Until(until).Round(time.Second), idle)
 
 	if lease.MaxKeepAwakeMS > 0 {

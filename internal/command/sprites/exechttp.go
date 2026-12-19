@@ -50,6 +50,9 @@ func runExecHTTP(ctx context.Context, s *session, name string, opts remoteOption
 	if opts.dir != "" {
 		q.Set("dir", opts.dir)
 	}
+	if opts.user != "" {
+		q.Set("user", opts.user)
+	}
 	if opts.stdin != nil {
 		q.Set("stdin", "true")
 	}

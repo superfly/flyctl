@@ -118,12 +118,11 @@ func createOptions(ctx context.Context, config map[string]any) (map[string]any, 
 		set("image_auth", imageAuth)
 	}
 
-	if flag.IsSpecified(ctx, "init") {
-		initMode := flag.GetString(ctx, "init")
-		if initMode != "auto" && initMode != "systemd" && initMode != "none" {
-			return nil, nil, fmt.Errorf(`invalid --init %q: must be "auto", "systemd" or "none"`, initMode)
-		}
-
+	initMode, err := initOption(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	if initMode != "" {
 		set("init", initMode)
 	}
 
@@ -154,6 +153,20 @@ func createOptions(ctx context.Context, config map[string]any) (map[string]any, 
 	}
 
 	return config, extra, nil
+}
+
+// initOption returns the init --init sets, or "" when it is not set.
+func initOption(ctx context.Context) (string, error) {
+	if !flag.IsSpecified(ctx, "init") {
+		return "", nil
+	}
+
+	initMode := flag.GetString(ctx, "init")
+	if initMode != "auto" && initMode != "systemd" && initMode != "none" {
+		return "", fmt.Errorf(`invalid --init %q: must be "auto", "systemd" or "none"`, initMode)
+	}
+
+	return initMode, nil
 }
 
 // accessOptions returns the request fields the access flags set: the access
