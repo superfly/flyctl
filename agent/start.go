@@ -193,7 +193,7 @@ func lock(ctx context.Context) (unlock filemu.UnlockFunc, err error) {
 			err = startLockError{err}
 		}
 
-		sentry.CaptureException(err)
+		sentry.CaptureException(err, sentry.WithTraceID(ctx))
 	}
 
 	return
