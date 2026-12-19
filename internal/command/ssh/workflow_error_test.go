@@ -215,3 +215,56 @@ func TestConsoleFailureRemoteResults(t *testing.T) {
 		require.Equal(t, tc.kind, consoleFailureKind(tc.err))
 	}
 }
+
+// Ensure only live refusals report the states within the requested SSH scope,
+// without leaking API values or treating the first suggestion as the full list.
+func TestSSHSelectionRefusalTrace(t *testing.T) {
+	started := &fly.Machine{ID: "running", Region: "iad", State: fly.MachineStateStarted}
+	stopped := &fly.Machine{ID: "target", Region: "ord", State: fly.MachineStateStopped}
+	starting := &fly.Machine{ID: "other", Region: "ord", State: "starting"}
+	for _, tc := range []struct {
+		name     string
+		machines []*fly.Machine
+		args     []string
+		code     tracing.WorkflowErrorCode
+		state    string
+	}{
+		{"empty", nil, nil, tracing.WorkflowErrorSSHNoStartedMachines, "empty"},
+		{"region", []*fly.Machine{started, stopped}, []string{"--region", "ord"}, tracing.WorkflowErrorSSHNoStartedMachines, "stopped"},
+		{"mixed", []*fly.Machine{stopped, starting}, nil, tracing.WorkflowErrorSSHNoStartedMachines, "mixed"},
+		{"explicit", []*fly.Machine{started, stopped, starting}, []string{"--machine", "other"}, tracing.WorkflowErrorSSHMachineNotStarted, "starting"},
+		{"unreachable", []*fly.Machine{{State: "stopped", HostStatus: fly.HostStatusUnreachable}}, nil, tracing.WorkflowErrorSSHNoStartedMachines, "unconfirmed"},
+		{"unrecognized", []*fly.Machine{{State: "private-state"}}, nil, tracing.WorkflowErrorSSHNoStartedMachines, "other"},
+		{"empty region", []*fly.Machine{started}, []string{"--region", "ord"}, tracing.WorkflowErrorSSHNoMachinesInRegion, ""},
+		{"success", []*fly.Machine{stopped, started}, nil, tracing.WorkflowErrorUnknown, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cmd := newConsole()
+			require.NoError(t, cmd.ParseFlags(tc.args))
+			streams, _, _, _ := iostreams.Test()
+			ctx := flag.NewContext(iostreams.NewContext(t.Context(), streams), cmd.Flags())
+			ctx = flapsutil.NewContextWithClient(ctx, workflowSelectionClient{machines: tc.machines})
+			recorder := tracetest.NewSpanRecorder()
+			provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+			ctx, span := provider.Tracer("test").Start(ctx, "select_machine")
+			got, err := selectMachine(ctx, &flaps.App{Name: "private-app"})
+			span.End()
+			if tc.code == tracing.WorkflowErrorUnknown {
+				require.NoError(t, err)
+				require.Same(t, started, got)
+			} else {
+				require.Nil(t, got)
+				require.Equal(t, tc.code, tracing.WorkflowErrorCodeFor(err))
+			}
+			attrs := recorder.Ended()[0].Attributes()
+			if tc.state == "" {
+				require.Empty(t, attrs)
+			} else {
+				require.Len(t, attrs, 1)
+				require.Equal(t, "ssh.selection.refused_state", string(attrs[0].Key))
+				require.Equal(t, tc.state, attrs[0].Value.AsString())
+			}
+		})
+	}
+}
