@@ -71,7 +71,12 @@ func recordReturnedError(ctx context.Context, span trace.Span, err error) {
 		if truncated {
 			chain, observed = nil, nil
 		}
-		seq, ids, refs, incomplete := history.observe(span.SpanContext().SpanID(), observed, chain)
+		id := span.SpanContext().SpanID()
+		// Workers can share a span. Publish its snapshot in the same order
+		// as the history so an older writer cannot overwrite a newer one.
+		history.mu.Lock()
+		defer history.mu.Unlock()
+		seq, ids, refs, incomplete := history.observeLocked(id, observed, chain)
 		span.SetAttributes(
 			attribute.String("failure.context_state", state),
 			attribute.Bool("failure.deadline_elapsed", hasDeadline && !time.Now().Before(deadline)),
@@ -136,9 +141,7 @@ func recordReturnedError(ctx context.Context, span trace.Span, err error) {
 // A later call can replace a span's attributes, even with an untrackable
 // error. Consumers must match both its ID and the corresponding sequence
 // before using that snapshot. Sequences are local to this command.
-func (h *observedErrors) observe(id trace.SpanID, observed error, chain []error) (int64, []string, []string, bool) {
-	h.mu.Lock()
-	defer h.mu.Unlock()
+func (h *observedErrors) observeLocked(id trace.SpanID, observed error, chain []error) (int64, []string, []string, bool) {
 	h.seq++
 	// An identical observation can reuse its slot. For a different error,
 	// retain the old identity within the same bound. A zero sequence means

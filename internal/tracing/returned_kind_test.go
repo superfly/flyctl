@@ -10,9 +10,12 @@ import (
 	"sync"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/superfly/fly-go/flaps"
+	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/sdk/trace"
+	oteltrace "go.opentelemetry.io/otel/trace"
 	"golang.org/x/crypto/ssh"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -121,6 +124,55 @@ func TestReturnedRetryHistory(t *testing.T) {
 	a = cmd.(trace.ReadOnlySpan).Attributes()
 	if returnedValue(a, "failure.observed_span_ids") != child.SpanContext().SpanID().String() || returnedValue(a, "failure.observations_truncated") != "false" {
 		t.Fatal("retry inherited a missing link from the first error")
+	}
+}
+
+type pausedErrorSpan struct {
+	oteltrace.Span
+	paused, resume chan struct{}
+}
+
+func (s pausedErrorSpan) SetAttributes(attrs ...attribute.KeyValue) {
+	close(s.paused)
+	<-s.resume
+	s.Span.SetAttributes(attrs...)
+}
+
+// Canary workers report failures on the same span. Hold the first write
+// after sequence assignment so an unsynchronized second write can overtake it.
+func TestReturnedConcurrentSameSpan(t *testing.T) {
+	ctx := withErrorObservations(t.Context(), "cmd.deploy")
+	tracer := trace.NewTracerProvider().Tracer("test")
+	ctx, cmd := tracer.Start(ctx, "cmd.deploy")
+	defer cmd.End()
+	ctx, child := tracer.Start(ctx, "deploy_canary")
+	first := fmt.Errorf("launch: %w", io.EOF)
+	second := fmt.Errorf("launch: %w", io.ErrUnexpectedEOF)
+	paused := pausedErrorSpan{child, make(chan struct{}), make(chan struct{})}
+	var wg sync.WaitGroup
+	wg.Go(func() { recordReturnedError(ctx, paused, first) })
+	<-paused.paused
+	done := make(chan struct{})
+	wg.Go(func() {
+		recordReturnedError(ctx, child, second)
+		close(done)
+	})
+	// Release the first writer even when the second is waiting for it.
+	select {
+	case <-done:
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(paused.resume)
+	wg.Wait()
+	child.End()
+
+	recordReturnedError(ctx, cmd, second)
+	a := cmd.(trace.ReadOnlySpan).Attributes()
+	b := child.(trace.ReadOnlySpan).Attributes()
+	if returnedValue(b, "failure.returned_kind") != "unexpected_eof" ||
+		returnedValue(a, "failure.observed_span_ids") != child.SpanContext().SpanID().String() ||
+		returnedValue(a, "failure.observed_seqs") != returnedValue(b, "failure.observation_seq") {
+		t.Fatalf("returned error does not match the completed span: parent=%v child=%v", a, b)
 	}
 }
 
