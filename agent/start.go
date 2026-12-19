@@ -165,6 +165,7 @@ func (e startLockError) Error() string {
 	if errors.As(e.error, &pe) {
 		return msg + ": " + pe.Err.Error()
 	}
+
 	return msg
 }
 
