@@ -83,8 +83,16 @@ func TestCanceledReestablishKeepsTunnel(t *testing.T) {
 			done := make(chan struct{})
 			go func() { defer close(done); runSession(commandCtx, srv, conn, 1) }()
 			require.NoError(t, proto.Write(c, "reestablish", "team", ""))
-			_, err = proto.Read(c)
-			require.Error(t, err)
+			// The command can send its error before runSession closes the pipe.
+			frame, err := proto.Read(c)
+			switch err {
+			case nil:
+				require.True(t, strings.HasPrefix(string(frame), "err "), "expected an error reply")
+			case io.EOF, io.ErrUnexpectedEOF, io.ErrClosedPipe:
+				// The pipe closed before or during the reply.
+			default:
+				t.Fatal(err)
+			}
 			<-done
 			require.Equal(t, int32(1), viewers.Load())
 			require.Same(t, old, srv.tunnels[tk], "replaced the existing tunnel")
