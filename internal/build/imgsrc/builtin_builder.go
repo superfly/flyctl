@@ -155,5 +155,6 @@ func (*builtinBuilder) Run(ctx context.Context, dockerFactory *dockerClientFacto
 
 	pushedImage.ID = img.ID
 	pushedImage.Size = img.Size
+
 	return &pushedImage, "", nil
 }

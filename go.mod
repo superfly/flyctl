@@ -89,7 +89,7 @@ require (
 	github.com/spf13/viper v1.21.0
 	github.com/stretchr/testify v1.12.1
 	github.com/superfly/client-signals/go v0.5.0
-	github.com/superfly/fly-go v0.12.24-0.20261218220634-a9ebf2bdf6ef
+	github.com/superfly/fly-go v0.12.24
 	github.com/superfly/graphql v0.2.6
 	github.com/superfly/macaroon v0.3.6
 	github.com/superfly/sprites-go v0.3.6-0.20261217024757-04c964352edd

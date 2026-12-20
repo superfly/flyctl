@@ -45,11 +45,14 @@ func TestRunReleaseCommandStartTimeout(t *testing.T) {
 		wantExitRead  int
 		wantStarts    int
 		wantNoGuest   bool
+		missingDigest bool
 	}{
 		{name: "recovered start survives renewal outage", recovered: true, failRenewal: true, exit: `{"exit_code":0}`},
 		{name: "accepted Start returns 503", startStatus: 503, startError: "lost response", keepLease: true, wantErr: "lost response"},
 		{name: "destroy wait fails after Start", failWait: true, keepLease: true, wantErr: "to finish running"},
 		{name: "recovered destroy wait fails after Start", recovered: true, failWait: true, keepLease: true, wantErr: "to finish running"},
+		{name: "unresolved release releases its lease", missingDigest: true, exit: `{"exit_code":0}`, wantErr: "cannot verify the release command image"},
+		{name: "unresolved recovered release never acquires a lease", recovered: true, missingDigest: true, exit: `{"exit_code":0}`, wantErr: "cannot verify the release command image"},
 		{name: "ordinary start", exit: `{"exit_code":0}`},
 		{name: "blank log region does not block release", logRegion: " \t", exit: `{"exit_code":0}`},
 		{name: "migration failure then start", startStatus: http.StatusConflict, startError: "aborted: machine can't start at the moment", startRefusals: 1, exit: `{"exit_code":0}`, wantStarts: 2},
@@ -90,6 +93,9 @@ func TestRunReleaseCommandStartTimeout(t *testing.T) {
 					created = fly.Machine{ID: machineID, InstanceID: version, State: fly.MachineStateStopped, Config: input.Config, Events: []*fly.MachineEvent{
 						{ID: "built", Type: "update", Status: "stopped"}, {ID: "created", Type: "launch", Status: "created"}, {ID: "promoted", Type: "promote", Status: "pending", Source: "flyd"}, {ID: "pending", Type: "launch", Status: "pending"},
 					}}
+					if !tc.missingDigest {
+						created.ImageRef.Digest = "sha256:" + strings.Repeat("a", 64)
+					}
 					if tc.recovered {
 						status = http.StatusRequestTimeout
 					} else {
@@ -199,6 +205,17 @@ func TestRunReleaseCommandStartTimeout(t *testing.T) {
 				require.NoError(t, err)
 			} else {
 				require.ErrorContains(t, err, tc.wantErr)
+			}
+			if tc.missingDigest {
+				require.Zero(t, starts)
+				require.Zero(t, guestStarts)
+				if tc.recovered {
+					require.Zero(t, releases)
+				} else {
+					require.Equal(t, 1, releases)
+				}
+
+				return
 			}
 			wantStarts := tc.wantStarts
 			if wantStarts == 0 {

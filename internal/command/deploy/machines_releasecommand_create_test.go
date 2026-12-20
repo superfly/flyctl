@@ -38,6 +38,7 @@ func TestCreateReleaseCommandMachine(t *testing.T) {
 		launchStatus  int
 		resolveAtAPI  bool
 		apiDigest     string
+		rejectImage   bool
 		listMode      string
 		afterLease    bool
 		leaseVersion  string
@@ -61,8 +62,11 @@ func TestCreateReleaseCommandMachine(t *testing.T) {
 		{name: "ordinary create", launchStatus: 200, wantCalls: []string{"create", "lease", "wait"}, wantCreated: true},
 		{name: "pin selected at create", launchStatus: 200, resolveAtAPI: true, apiDigest: digest, wantCalls: []string{"create", "lease", "wait"}, wantCreated: true},
 		{name: "pin selected on recovered create", launchStatus: 408, resolveAtAPI: true, apiDigest: digest, wantCalls: []string{"create", "list", "get", "lease", "get", "start", "lease", "release"}, wantCreated: true},
-		{name: "no digest available", launchStatus: 200, resolveAtAPI: true, wantCalls: []string{"create", "lease", "wait"}, wantCreated: true},
-		{name: "invalid response digest", launchStatus: 200, resolveAtAPI: true, apiDigest: "bad", wantCalls: []string{"create", "lease", "wait"}, wantCreated: true},
+		{name: "no digest available", launchStatus: 200, resolveAtAPI: true, wantCalls: []string{"create"}, rejectImage: true},
+		{name: "invalid response digest", launchStatus: 200, resolveAtAPI: true, apiDigest: "bad", wantCalls: []string{"create"}, rejectImage: true},
+		{name: "recovered without a digest", launchStatus: 408, resolveAtAPI: true, wantCalls: []string{"create", "list", "get"}, rejectImage: true},
+		{name: "create changed image", launchStatus: 200, resolveAtAPI: true, apiDigest: digest, change: func(m *fly.Machine) { m.Config.Image = "other" }, wantCalls: []string{"create"}, rejectImage: true},
+		{name: "create missing config", launchStatus: 200, resolveAtAPI: true, apiDigest: digest, change: func(m *fly.Machine) { m.Config = nil }, wantCalls: []string{"create"}, rejectImage: true},
 		{name: "empty 408 after create", launchStatus: 408, wantCalls: []string{"create", "list", "get", "lease", "get", "start", "lease", "release"}, wantCreated: true},
 		{name: "late visibility", launchStatus: 408, listMode: "late", wantCalls: []string{"create", "list", "list", "get", "lease", "get", "start", "lease", "release"}, wantCreated: true},
 		{name: "duplicate matches", launchStatus: 408, listMode: "duplicate", wantCalls: []string{"create", "list"}},
@@ -154,6 +158,9 @@ func TestCreateReleaseCommandMachine(t *testing.T) {
 					status = tc.launchStatus
 					if status == http.StatusOK {
 						candidate.LeaseNonce = nonce
+						if tc.change != nil {
+							tc.change(&candidate)
+						}
 						body = candidate
 					}
 				case "GET " + machinesPath:
@@ -305,18 +312,24 @@ func TestCreateReleaseCommandMachine(t *testing.T) {
 				md.imgPin = ""
 			}
 			startRecovered, err := md.createReleaseCommandMachine(ctx)
-			if tc.wantCreated {
+			if tc.rejectImage {
+				require.ErrorContains(t, err, "cannot verify the release command image")
+				require.Nil(t, startRecovered)
+				require.Empty(t, md.imgPin)
+				require.Len(t, md.releaseCommandMachine.GetMachines(), 1)
+			} else if tc.wantCreated {
 				require.NoError(t, err)
 				require.Len(t, md.releaseCommandMachine.GetMachines(), 1)
 				require.Equal(t, machineID, md.releaseCommandMachine.GetMachines()[0].Machine().ID)
 				if tc.resolveAtAPI {
+					md.appConfig.Deploy.ReleaseCommand = "seed"
+					seed, err := md.launchInputForReleaseCommand(nil)
+					require.NoError(t, err)
+					require.Equal(t, &map[string]string{tag: digest}, seed.ImagePins)
+					require.Equal(t, tag, seed.Config.Image)
 					app, err := md.launchInputForLaunch("app", nil)
 					require.NoError(t, err)
-					if tc.apiDigest == digest {
-						require.Equal(t, &map[string]string{tag: digest}, app.ImagePins)
-					} else {
-						require.Nil(t, app.ImagePins)
-					}
+					require.Equal(t, &map[string]string{tag: digest}, app.ImagePins)
 				}
 				if tc.launchStatus == http.StatusRequestTimeout {
 					require.NotNil(t, startRecovered)

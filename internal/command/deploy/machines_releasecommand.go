@@ -366,17 +366,18 @@ func (md *machineDeployment) createReleaseCommandMachine(ctx context.Context) (f
 		}
 	}
 
-	// A prebuilt Compose service or a push without a receipt can reach
-	// the release command without a digest. Use this Machine version's
-	// resolution for the seed command and app, including recovered creates.
-	if md.needsReleaseImagePin() && releaseCmdMachine.Config != nil && releaseCmdMachine.Config.Image == md.img {
-		if d := releaseCmdMachine.ImageRef.Digest; digest.Digest(d).Validate() == nil {
-			md.imgPin = md.img + "@" + d
-		}
-	}
-
 	statuslogger.Logf(ctx, "Created release_command machine %s", md.colorize.Bold(releaseCmdMachine.ID))
+	// Save the lease for cleanup even if image selection fails.
 	md.releaseCommandMachine = machine.NewMachineSet(md.flapsClient, md.io, md.app.Name, []*fly.Machine{releaseCmdMachine}, true)
+	if md.needsReleaseImagePin() {
+		// Without a build or explicit digest, this version selects the image
+		// for the seed command and app. Reject an unknown selection before Start.
+		d := releaseCmdMachine.ImageRef.Digest
+		if releaseCmdMachine.Config == nil || releaseCmdMachine.Config.Image != md.img || digest.Digest(d).Validate() != nil {
+			return nil, fmt.Errorf("cannot verify the release command image for %s, retry with an explicit digest", md.img)
+		}
+		md.imgPin = md.img + "@" + d
+	}
 	if recoveredStart != nil {
 		return recoveredStart, nil
 	}

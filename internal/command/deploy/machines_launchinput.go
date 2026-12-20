@@ -65,6 +65,7 @@ func (md *machineDeployment) imagePins(cfg *fly.MachineConfig) *map[string]strin
 	if len(pins) == 0 {
 		return nil
 	}
+
 	return &pins
 }
 
