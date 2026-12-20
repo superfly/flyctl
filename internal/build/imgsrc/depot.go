@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -153,6 +154,12 @@ func isDepotFallbackError(err error) bool {
 	return errors.As(err, &fallbackErr)
 }
 
+func isDepotAcquisitionDNSNotFound(err error) bool {
+	var dnsErr *net.DNSError
+	return connect.CodeOf(err) == connect.CodeUnavailable && errors.As(err, &dnsErr) &&
+		dnsErr.IsNotFound && !dnsErr.IsTimeout && dnsErr.Name == "api.depot.dev"
+}
+
 func depotBuildWithAttempt(ctx context.Context, streams *iostreams.IOStreams, opts ImageOptions, dockerfilePath string, buildState *build, scope depotBuilderScope, provisionTimeout time.Duration, attempt depotBuildAttemptFunc) (*DeploymentImage, error) {
 	if opts.DepotProgress == nil {
 		opts.DepotProgress = new(DepotProgress)
@@ -176,7 +183,9 @@ func depotBuildWithAttempt(ctx context.Context, streams *iostreams.IOStreams, op
 	bothHandshakes := firstStage == "tls_handshake" && buildState.BuilderMeta.DepotConnectionStage == "tls_handshake"
 	repeatedEOF := isDepotTLSHandshakeEOF(firstErr) && isDepotTLSHandshakeEOF(err)
 	repeatedReset := isDepotTLSResetTimeout(firstErr) && isDepotTLSResetTimeout(err)
-	if acquireDeadline || (bothHandshakes && (repeatedEOF || repeatedReset)) {
+	repeatedDNSNotFound := firstStage == "acquire" && buildState.BuilderMeta.DepotConnectionStage == "acquire" &&
+		isDepotAcquisitionDNSNotFound(firstErr) && isDepotAcquisitionDNSNotFound(err)
+	if acquireDeadline || repeatedDNSNotFound || (bothHandshakes && (repeatedEOF || repeatedReset)) {
 		err = &depotFallbackError{err: err}
 	}
 

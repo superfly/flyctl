@@ -73,6 +73,91 @@ func TestAutomaticDepotRPCDeadlinesReachDocker(t *testing.T) {
 	}
 }
 
+func TestAutomaticDepotNegativeDNSFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		explicit       bool
+		noDocker       bool
+		cancel         bool
+		secondSucceeds bool
+		dockerFails    bool
+		wantDocker     bool
+	}{
+		{name: "Docker succeeds", wantDocker: true},
+		{name: "Docker fails", wantDocker: true, dockerFails: true},
+		{name: "second Depot attempt succeeds", secondSucceeds: true},
+		{name: "explicit Depot", explicit: true},
+		{name: "no Docker fallback", noDocker: true},
+		{name: "caller cancellation", cancel: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(uiexutil.NewContextWithClient(t.Context(), &mock.UiexClient{}))
+			defer cancel()
+			streams, _, _, _ := iostreams.Test()
+			var rpcCalls, dockerRuns int
+			fallback := new(DepotFallback)
+			dnsErr := connect.NewError(connect.CodeUnavailable, &net.DNSError{Name: "api.depot.dev", IsNotFound: true})
+			client := depotAcquisitionClient{get: func(context.Context, *connect.Request[cliv1.GetBuildKitConnectionRequest]) (*connect.Response[cliv1.GetBuildKitConnectionResponse], error) {
+				rpcCalls++
+				if tc.cancel && rpcCalls == 2 {
+					cancel()
+				}
+				if tc.secondSucceeds && rpcCalls == 2 {
+					return connect.NewResponse(activeConnection("tcp://worker.test", "worker.test", "cert", "key")), nil
+				}
+
+				return nil, dnsErr
+			}}
+			depot := &namedImageBuilder{name: "depot.dev", run: func(ctx context.Context, _ *dockerClientFactory, streams *iostreams.IOStreams, opts ImageOptions, state *build) (*DeploymentImage, string, error) {
+				image, err := depotBuildWithAttempt(ctx, streams, opts, "", state, DepotBuilderScopeOrganization, time.Minute,
+					func(ctx context.Context, _ *iostreams.IOStreams, _ ImageOptions, _ string, state *build, _ depotBuilderScope, _ time.Duration) (*DeploymentImage, bool, error) {
+						state.BuilderMeta.DepotConnectionStage = "acquire"
+						_, err := waitForDepotWorker(ctx, client, "test-build", "test-token")
+						if err == nil {
+							return &DeploymentImage{ID: "sha256:depot"}, false, nil
+						}
+
+						return nil, true, err
+					})
+
+				return image, "", err
+			}}
+			strategies := []imageBuilder{depot}
+			if !tc.noDocker {
+				strategies = append(strategies, &namedImageBuilder{name: "Dockerfile", run: func(context.Context, *dockerClientFactory, *iostreams.IOStreams, ImageOptions, *build) (*DeploymentImage, string, error) {
+					dockerRuns++
+					require.True(t, fallback.usingDocker(), "preserve the configured Docker builder during fallback")
+					if tc.dockerFails {
+						return nil, "", errors.New("Docker build failed")
+					}
+
+					return &DeploymentImage{ID: "sha256:docker"}, "", nil
+				}})
+			}
+			resolver := &Resolver{appName: "app", dockerFactory: &dockerClientFactory{mode: DockerDaemonTypeDepot | DockerDaemonTypeRemote, appName: "app"}}
+			if !tc.explicit {
+				resolver.depotFallback = fallback
+			}
+			image, err := resolver.buildImageWithStrategies(ctx, streams, ImageOptions{AppName: "app"}, strategies, nil)
+			require.Equal(t, 2, rpcCalls)
+			if tc.secondSucceeds {
+				require.NoError(t, err)
+				require.Equal(t, "sha256:depot", image.ID)
+			} else if tc.wantDocker && !tc.dockerFails {
+				require.NoError(t, err)
+				require.Equal(t, "sha256:docker", image.ID)
+			} else {
+				require.Error(t, err)
+			}
+			if tc.wantDocker {
+				require.Equal(t, 1, dockerRuns)
+			} else {
+				require.Zero(t, dockerRuns)
+			}
+		})
+	}
+}
+
 type namedImageBuilder struct {
 	name string
 	run  imageBuilderFunc
