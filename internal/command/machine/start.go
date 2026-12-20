@@ -459,6 +459,10 @@ func startWithChecks(ctx, checkCtx context.Context, appName string, machine *fly
 	if err != nil {
 		return false, err
 	}
+	if current == nil || current.ID != machine.ID || current.HostStatus != fly.HostStatusOk {
+		step = "machine_unavailable"
+		return false, fmt.Errorf("machine %s could not be confirmed on its host before retrying start", machine.ID)
+	}
 	if current.Version != machine.Version {
 		step = "version_changed"
 		return false, fmt.Errorf("machine %s changed version before retrying start", machine.ID)
