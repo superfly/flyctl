@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"slices"
 	"strconv"
+	"strings"
 
+	"github.com/distribution/reference"
 	"github.com/samber/lo"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/appsecrets"
@@ -13,6 +15,59 @@ import (
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/terminal"
 )
+
+// Compose may spell the deployment tag several ways in one Machine. Bind
+// the same digest to each exact spelling, never replacing an explicit digest.
+func (md *machineDeployment) imagePins(cfg *fly.MachineConfig) *map[string]string {
+	pin := md.imgPin
+	if pin == "" {
+		pin = md.img // an explicit tag@digest can have mutable service aliases
+	}
+	_, digest, ok := strings.Cut(pin, "@")
+	// Only the release command may ask the API to select the digest.
+	// In that case bind its image-backed files to the same selection.
+	if md.restartOnly || (!ok && cfg.ProcessGroup() != fly.MachineProcessGroupFlyAppReleaseCommand) {
+		return nil
+	}
+
+	deployment, _ := reference.ParseNormalizedNamed(md.img)
+	pins := make(map[string]string)
+	bind := func(name string) {
+		if name == "" || strings.Contains(name, "@") {
+			return
+		}
+		if name == md.img || (deployment != nil && matchesComposeImage(deployment, name)) {
+			pins[name] = digest
+		}
+	}
+	bindFiles := func(files []*fly.File) {
+		for _, f := range files {
+			if f != nil && f.ImageConfig != nil {
+				bind(*f.ImageConfig)
+			}
+		}
+	}
+	if len(cfg.Containers) == 0 {
+		bind(cfg.Image)
+	}
+	bindFiles(cfg.Files)
+	for _, c := range cfg.Containers {
+		if c != nil {
+			bind(c.Image)
+			bindFiles(c.Files)
+		}
+	}
+	for _, v := range cfg.Volumes {
+		if v != nil {
+			bind(v.Image)
+		}
+	}
+	if len(pins) == 0 {
+		return nil
+	}
+
+	return &pins
+}
 
 func (md *machineDeployment) launchInputForRestart(origMachineRaw *fly.Machine) (*fly.LaunchMachineInput, error) {
 	// Config is nil when the machine's host isn't reachable.
@@ -90,6 +145,7 @@ func (md *machineDeployment) launchInputForLaunch(processGroup string, inferredG
 
 	return &fly.LaunchMachineInput{
 		Region:            region,
+		ImagePins:         md.imagePins(mConfig),
 		Config:            mConfig,
 		SkipLaunch:        shouldSkipLaunch(nil, mConfig),
 		MinSecretsVersion: minvers,
@@ -229,6 +285,7 @@ func (md *machineDeployment) launchInputForUpdate(origMachineRaw *fly.Machine) (
 
 	return &fly.LaunchMachineInput{
 		ID:                  mID,
+		ImagePins:           md.imagePins(mConfig),
 		Region:              origMachineRaw.Region,
 		Config:              mConfig,
 		SkipLaunch:          shouldSkipLaunch(origMachineRaw, mConfig),
@@ -299,21 +356,23 @@ func shouldSkipLaunch(origMachineRaw *fly.Machine, mConfig *fly.MachineConfig) b
 // updateContainerImage sets container.Image = mConfig.Image in any container where image == "."
 // It also substitutes image_config references of "." in files with the build image.
 func (md *machineDeployment) updateContainerImage(mConfig *fly.MachineConfig) error {
-	for j := range mConfig.Files {
-		if mConfig.Files[j].ImageConfig != nil && *mConfig.Files[j].ImageConfig == "." {
-			mConfig.Files[j].ImageConfig = &mConfig.Image
+	bindFiles := func(files []*fly.File) {
+		for i, f := range files {
+			if f != nil && f.ImageConfig != nil && *f.ImageConfig == "." {
+				// MergedFiles can be shared by the release and app Machines.
+				file := *f
+				file.ImageConfig = &mConfig.Image
+				files[i] = &file
+			}
 		}
 	}
+	bindFiles(mConfig.Files)
 
 	for i := range mConfig.Containers {
 		if mConfig.Containers[i].Image == "." {
 			mConfig.Containers[i].Image = mConfig.Image
 		}
-		for j := range mConfig.Containers[i].Files {
-			if mConfig.Containers[i].Files[j].ImageConfig != nil && *mConfig.Containers[i].Files[j].ImageConfig == "." {
-				mConfig.Containers[i].Files[j].ImageConfig = &mConfig.Image
-			}
-		}
+		bindFiles(mConfig.Containers[i].Files)
 	}
 
 	return nil

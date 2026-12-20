@@ -67,6 +67,7 @@ func testConcurrentReleaseCommands(t *testing.T, cleanupStatus int) {
 				}
 			}
 			m := &fly.Machine{ID: id, InstanceID: id + "-version", State: fly.MachineStateStopped, Config: input.Config}
+			m.ImageRef.Digest = "sha256:" + strings.Repeat("a", 64)
 			if input.LeaseTTL > 0 {
 				m.LeaseNonce = id + "-lease"
 			}

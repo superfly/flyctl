@@ -29,11 +29,16 @@ func TestCreateReleaseCommandMachine(t *testing.T) {
 		machineID    = "release-fixture"
 		machinesPath = "/v1/apps/" + appName + "/machines"
 		attemptKey   = "fly_release_command_attempt"
+		tag          = "registry.example.invalid/test-app:fixture"
+		digest       = "sha256:f107dbfaa732063b31ee94aa728c4f5648a672259fd62bfaa245f9b7a53b5479"
 		nonce        = "fixture-lease"
 	)
 	for _, tc := range []struct {
 		name          string
 		launchStatus  int
+		resolveAtAPI  bool
+		apiDigest     string
+		rejectImage   bool
 		listMode      string
 		afterLease    bool
 		leaseVersion  string
@@ -55,6 +60,13 @@ func TestCreateReleaseCommandMachine(t *testing.T) {
 		launchError   error
 	}{
 		{name: "ordinary create", launchStatus: 200, wantCalls: []string{"create", "lease", "wait"}, wantCreated: true},
+		{name: "pin selected at create", launchStatus: 200, resolveAtAPI: true, apiDigest: digest, wantCalls: []string{"create", "lease", "wait"}, wantCreated: true},
+		{name: "pin selected on recovered create", launchStatus: 408, resolveAtAPI: true, apiDigest: digest, wantCalls: []string{"create", "list", "get", "lease", "get", "start", "lease", "release"}, wantCreated: true},
+		{name: "no digest available", launchStatus: 200, resolveAtAPI: true, wantCalls: []string{"create"}, rejectImage: true},
+		{name: "invalid response digest", launchStatus: 200, resolveAtAPI: true, apiDigest: "bad", wantCalls: []string{"create"}, rejectImage: true},
+		{name: "recovered without a digest", launchStatus: 408, resolveAtAPI: true, wantCalls: []string{"create", "list", "get"}, rejectImage: true},
+		{name: "create changed image", launchStatus: 200, resolveAtAPI: true, apiDigest: digest, change: func(m *fly.Machine) { m.Config.Image = "other" }, wantCalls: []string{"create"}, rejectImage: true},
+		{name: "create missing config", launchStatus: 200, resolveAtAPI: true, apiDigest: digest, change: func(m *fly.Machine) { m.Config = nil }, wantCalls: []string{"create"}, rejectImage: true},
 		{name: "empty 408 after create", launchStatus: 408, wantCalls: []string{"create", "list", "get", "lease", "get", "start", "lease", "release"}, wantCreated: true},
 		{name: "late visibility", launchStatus: 408, listMode: "late", wantCalls: []string{"create", "list", "list", "get", "lease", "get", "start", "lease", "release"}, wantCreated: true},
 		{name: "duplicate matches", launchStatus: 408, listMode: "duplicate", wantCalls: []string{"create", "list"}},
@@ -126,10 +138,16 @@ func TestCreateReleaseCommandMachine(t *testing.T) {
 					}
 					var input fly.LaunchMachineInput
 					require.NoError(t, json.NewDecoder(r.Body).Decode(&input))
+					wantDigest := digest
+					if tc.resolveAtAPI {
+						wantDigest = ""
+					}
+					require.Equal(t, &map[string]string{tag: wantDigest}, input.ImagePins)
 					require.True(t, input.SkipLaunch)
 					require.NotEmpty(t, input.Config.Metadata[attemptKey])
 					candidate = fly.Machine{
 						ID: machineID, InstanceID: "original-version", State: fly.MachineStateStopped, Config: input.Config,
+						ImageRef: fly.MachineImageRef{Digest: tc.apiDigest},
 						Events: []*fly.MachineEvent{
 							{ID: "stop", Type: "update", Status: "stopped"},
 							{ID: "create", Type: "launch", Status: "created"},
@@ -140,6 +158,9 @@ func TestCreateReleaseCommandMachine(t *testing.T) {
 					status = tc.launchStatus
 					if status == http.StatusOK {
 						candidate.LeaseNonce = nonce
+						if tc.change != nil {
+							tc.change(&candidate)
+						}
 						body = candidate
 					}
 				case "GET " + machinesPath:
@@ -279,18 +300,37 @@ func TestCreateReleaseCommandMachine(t *testing.T) {
 				app:         &flaps.App{Name: appName},
 				appConfig:   &appconfig.Config{AppName: appName, Deploy: &appconfig.Deploy{ReleaseCommand: "true"}},
 				flapsClient: client,
-				img:         "registry.example.invalid/test-app:fixture",
+				img:         tag,
+				imgPin:      tag + "@" + digest,
 				io:          ios, colorize: ios.ColorScheme(),
 				machineSet:            machine.NewMachineSet(client, ios, appName, nil, false),
 				releaseCommandMachine: machine.NewMachineSet(client, ios, appName, nil, false),
 				releaseId:             releaseID,
 				waitTimeout:           waitTimeout,
 			}
+			if tc.resolveAtAPI {
+				md.imgPin = ""
+			}
 			startRecovered, err := md.createReleaseCommandMachine(ctx)
-			if tc.wantCreated {
+			if tc.rejectImage {
+				require.ErrorContains(t, err, "cannot verify the release command image")
+				require.Nil(t, startRecovered)
+				require.Empty(t, md.imgPin)
+				require.Len(t, md.releaseCommandMachine.GetMachines(), 1)
+			} else if tc.wantCreated {
 				require.NoError(t, err)
 				require.Len(t, md.releaseCommandMachine.GetMachines(), 1)
 				require.Equal(t, machineID, md.releaseCommandMachine.GetMachines()[0].Machine().ID)
+				if tc.resolveAtAPI {
+					md.appConfig.Deploy.ReleaseCommand = "seed"
+					seed, err := md.launchInputForReleaseCommand(nil)
+					require.NoError(t, err)
+					require.Equal(t, &map[string]string{tag: digest}, seed.ImagePins)
+					require.Equal(t, tag, seed.Config.Image)
+					app, err := md.launchInputForLaunch("app", nil)
+					require.NoError(t, err)
+					require.Equal(t, &map[string]string{tag: digest}, app.ImagePins)
+				}
 				if tc.launchStatus == http.StatusRequestTimeout {
 					require.NotNil(t, startRecovered)
 					err = startRecovered(ctx)

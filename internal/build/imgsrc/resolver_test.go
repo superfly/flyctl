@@ -309,6 +309,7 @@ func TestDeploymentImagePinned(t *testing.T) {
 	assert.Equal(t, image.Tag, image.String())
 
 	image.Digest = "sha256:" + strings.Repeat("b", 64)
+	assert.Empty(t, image.ImagePin(), "a resolved child must not replace an explicit index")
 	assert.Equal(t, "haproxy:latest@"+image.Digest, image.String())
 
 	image.Digest = ""

@@ -804,6 +804,7 @@ func deployToMachines(
 	args := MachineDeploymentArgs{
 		App:                   app,
 		DeploymentImage:       img.Tag,
+		ImagePin:              img.ImagePin(),
 		Strategy:              flag.GetString(ctx, "strategy"),
 		EnvFromFlags:          flag.GetStringArray(ctx, "env"),
 		PrimaryRegionFlag:     status.PrimaryRegion,

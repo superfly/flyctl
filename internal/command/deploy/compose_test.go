@@ -69,17 +69,62 @@ func TestComposeImageOnly(t *testing.T) {
 	}
 }
 
+func TestComposeDeploymentImagePins(t *testing.T) {
+	const image = "docker-hub-mirror.fly.io/library/nginx:latest"
+	const digest = "sha256:f107dbfaa732063b31ee94aa728c4f5648a672259fd62bfaa245f9b7a53b5479"
+	const explicit = "nginx:latest@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	ctx, cfg := composeProject(t, "  app: {image: nginx}\n  also: {image: 'docker.io/library/nginx:latest'}\n"+
+		"  other: {image: 'nginx:next'}\n  external: {image: 'ghcr.io/library/nginx:latest'}\n  fixed: {image: '"+explicit+"'}")
+	cfg.Deploy = &appconfig.Deploy{ReleaseCommand: "migrate"}
+	md, err := stabMachineDeployment(cfg)
+	require.NoError(t, err)
+	md.img, md.imgPin = image, image+"@"+digest
+	require.NoError(t, md.setImg(ctx))
+	release, err := md.launchInputForReleaseCommand(nil)
+	require.NoError(t, err)
+	require.Equal(t, &map[string]string{image: digest}, release.ImagePins)
+	launch, err := md.launchInputForLaunch("app", nil)
+	require.NoError(t, err)
+	want := &map[string]string{"nginx": digest, "docker.io/library/nginx:latest": digest}
+	require.Equal(t, want, launch.ImagePins)
+	images := map[string]string{}
+	for _, c := range launch.Config.Containers {
+		images[c.Name] = c.Image
+	}
+	require.Equal(t, map[string]string{
+		"app": "nginx", "also": "docker.io/library/nginx:latest",
+		"other": "nginx:next", "external": "ghcr.io/library/nginx:latest", "fixed": explicit,
+	}, images)
+
+	md.img, md.imgPin = image+"@"+digest, ""
+	update, err := md.launchInputForUpdate(&fly.Machine{ID: "123", Config: launch.Config, Region: "iad", HostStatus: fly.HostStatusOk})
+	require.NoError(t, err)
+	require.Equal(t, want, update.ImagePins)
+	release, err = md.launchInputForReleaseCommand(nil)
+	require.NoError(t, err)
+	require.Equal(t, image+"@"+digest, release.Config.Image)
+	require.Empty(t, release.ImagePins)
+}
+
 func TestComposeReleaseCommand(t *testing.T) {
 	ctx, cfg := composeProject(t, "  app: {image: 'example/web:1'}")
 	cfg.Deploy = &appconfig.Deploy{ReleaseCommand: "migrate"}
 	img, err := prepareDeploymentImage(ctx, &flaps.App{}, cfg)
 	require.NoError(t, err)
+	require.Empty(t, img.ImagePin())
+	cfg.MergedFiles = []*fly.File{
+		{GuestPath: "/config", ImageConfig: new(".")},
+		{GuestPath: "/alias", ImageConfig: new("docker.io/example/web:1")},
+	}
 	md, err := stabMachineDeployment(cfg)
 	require.NoError(t, err)
 	md.img = img.Tag
 	release, err := md.launchInputForReleaseCommand(nil)
 	require.NoError(t, err)
 	require.Equal(t, "example/web:1", release.Config.Image)
+	require.Equal(t, &map[string]string{"example/web:1": "", "docker.io/example/web:1": ""}, release.ImagePins)
+	require.Equal(t, img.Tag, *release.Config.Files[0].ImageConfig)
+	require.Equal(t, ".", *cfg.MergedFiles[0].ImageConfig)
 
 	require.NoError(t, os.WriteFile("Dockerfile", []byte("FROM migrations"), 0o600))
 	source, err := selectComposeSource(ctx, cfg)

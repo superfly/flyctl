@@ -14,6 +14,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -130,7 +131,15 @@ func TestDeployMissingApp(t *testing.T) {
 
 type flycastDeployClient struct {
 	*inmem.FlapsClient
-	reads int
+	reads      int
+	checkImage func(fly.LaunchMachineInput)
+}
+
+func (c *flycastDeployClient) Launch(ctx context.Context, app string, in fly.LaunchMachineInput) (*fly.Machine, error) {
+	if c.checkImage != nil {
+		c.checkImage(in)
+	}
+	return c.FlapsClient.Launch(ctx, app, in)
 }
 
 func (c *flycastDeployClient) GetIPAssignments(context.Context, string) (*flaps.ListIPAssignmentsResponse, error) {
@@ -143,6 +152,9 @@ func (c *flycastDeployClient) GetIPAssignments(context.Context, string) (*flaps.
 func TestCommand_Execute(t *testing.T) {
 	recorder := tracetest.NewSpanRecorder()
 	makeTerminalLoggerQuiet(t)
+
+	const imageTag = "test-registry.fly.io/my-image:deployment-00000000000000000000000000"
+	const imageDigest = "sha256:f107dbfaa732063b31ee94aa728c4f5648a672259fd62bfaa245f9b7a53b5479"
 
 	// Set FLY_ACCESS_TOKEN to simulate CI/CD environment
 	t.Setenv("FLY_ACCESS_TOKEN", "test-token")
@@ -158,7 +170,7 @@ func TestCommand_Execute(t *testing.T) {
 	cmd := New()
 	cmd.SetOut(&stdout)
 	cmd.SetErr(&stderr)
-	cmd.SetArgs([]string{"--image", "test-registry.fly.io/my-image:deployment-00000000000000000000000000", "--smoke-checks=false", "--no-public-ips"})
+	cmd.SetArgs([]string{"--image", imageTag, "--smoke-checks=false", "--no-public-ips"})
 
 	ctx := context.Background()
 	ctx = iostreams.NewContext(ctx, &iostreams.IOStreams{Out: &stdout, ErrOut: &stderr})
@@ -177,16 +189,22 @@ func TestCommand_Execute(t *testing.T) {
 		Name:         "test-basic",
 		Organization: fly.Organization{Slug: "my-org"},
 	})
-	if err := server.CreateImage(context.Background(), "test-basic", "test-registry.fly.io/my-image:deployment-00000000000000000000000000", &fly.Image{
+	if err := server.CreateImage(context.Background(), "test-basic", imageTag, &fly.Image{
 		ID:             "IMAGE1",
-		Ref:            "test-registry.fly.io/my-image:deployment-00000000000000000000000000",
+		Ref:            imageTag,
+		Digest:         imageDigest,
 		CompressedSize: "1000",
 	}); err != nil {
 		t.Fatal(err)
 	}
 
 	ctx = flyutil.NewContextWithClient(ctx, server.Client())
-	client := &flycastDeployClient{FlapsClient: server.FlapsClient("test-basic")}
+	var checked atomic.Bool
+	client := &flycastDeployClient{FlapsClient: server.FlapsClient("test-basic"), checkImage: func(in fly.LaunchMachineInput) {
+		checked.Store(true)
+		assert.Equal(t, imageTag, in.Config.Image)
+		assert.Nil(t, in.ImagePins, "a cached tag lookup cannot select the deploy image")
+	}}
 	ctx = flapsutil.NewContextWithClient(ctx, client)
 	ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{})
 
@@ -197,6 +215,13 @@ func TestCommand_Execute(t *testing.T) {
 
 	if err := cmd.ExecuteContext(ctx); err != nil {
 		t.Fatal(err)
+	}
+	require.True(t, checked.Load(), "must check the actual launch request")
+	machines, err := server.FlapsClient("test-basic").ListActive(ctx, "test-basic")
+	require.NoError(t, err)
+	require.NotEmpty(t, machines)
+	for _, machine := range machines {
+		assert.Equal(t, imageTag, machine.Config.Image)
 	}
 	assert.Equal(t, 1, client.reads)
 	assert.Contains(t, stdout.String(), "Flycast hostname: test-basic.flycast")

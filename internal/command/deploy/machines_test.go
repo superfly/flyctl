@@ -1,6 +1,7 @@
 package deploy
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -58,6 +59,87 @@ func (c *volumeListFlapsClient) CreateVolume(_ context.Context, _ string, reques
 	c.createRequests = append(c.createRequests, request)
 
 	return &fly.Volume{Name: request.Name, Region: request.Region, State: "created", HostStatus: "ok"}, nil
+}
+
+func TestDeployImagePin(t *testing.T) {
+	const tag = "registry.fly.io/my-app:deployment-01MD23"
+	const digest = "sha256:f107dbfaa732063b31ee94aa728c4f5648a672259fd62bfaa245f9b7a53b5479"
+	const pin = tag + "@" + digest
+	pins := &map[string]string{tag: digest}
+	md, err := stabMachineDeployment(&appconfig.Config{
+		AppName: "my-cool-app",
+		Deploy:  &appconfig.Deploy{ReleaseCommand: "migrate"},
+	})
+	require.NoError(t, err)
+	md.img = tag
+	md.imgPin = pin
+	launch, err := md.launchInputForLaunch("", nil)
+	require.NoError(t, err)
+	orig := &fly.Machine{ID: "123", Config: launch.Config, HostStatus: fly.HostStatusOk, Region: "iad"}
+	update, err := md.launchInputForUpdate(orig)
+	require.NoError(t, err)
+	release, err := md.launchInputForReleaseCommand(nil)
+	require.NoError(t, err)
+	check := &appconfig.ServiceMachineCheck{Command: []string{"true"}}
+	testMachine, err := md.launchInputForTestMachine(check, orig)
+	require.NoError(t, err)
+	for _, in := range []*fly.LaunchMachineInput{launch, update, release, testMachine} {
+		require.Equal(t, tag, in.Config.Image)
+		require.Equal(t, pins, in.ImagePins)
+	}
+	check.Image = "another:check"
+	testMachine, err = md.launchInputForTestMachine(check, orig)
+	require.NoError(t, err)
+	require.Equal(t, check.Image, testMachine.Config.Image)
+	require.Empty(t, testMachine.ImagePins)
+	restart, err := md.launchInputForRestart(orig)
+	require.NoError(t, err)
+	require.Empty(t, restart.ImagePins)
+	require.Equal(t, tag, restart.Config.Image)
+
+	cfg := &fly.MachineConfig{Image: tag, Containers: []*fly.ContainerConfig{{Image: "another:app"}, {Image: tag}}}
+	require.Equal(t, pins, md.imagePins(cfg))
+	cfg.Containers = cfg.Containers[:1]
+	require.Empty(t, md.imagePins(cfg))
+	cfg.Containers[0].Files = []*fly.File{{ImageConfig: new(".")}}
+	require.NoError(t, md.updateContainerImage(cfg))
+	require.Equal(t, pins, md.imagePins(cfg))
+	require.Equal(t, tag, *cfg.Containers[0].Files[0].ImageConfig)
+	cfg.Containers[0].Files = nil
+	cfg.Files = []*fly.File{{ImageConfig: new(".")}}
+	require.NoError(t, md.updateContainerImage(cfg))
+	require.Equal(t, pins, md.imagePins(cfg))
+	cfg.Files = nil
+	cfg.Volumes = []*fly.VolumeConfig{{VolumeResource: fly.VolumeResource{Image: tag}}}
+	require.Equal(t, pins, md.imagePins(cfg))
+	require.Empty(t, md.imagePins(&fly.MachineConfig{Image: "another:app"}))
+
+	for _, imagePin := range []string{"", pin} {
+		m := NewManifest(md.app.Name, md.appConfig, MachineDeploymentArgs{DeploymentImage: tag, ImagePin: imagePin})
+		var b bytes.Buffer
+		require.NoError(t, m.Encode(&b))
+		if imagePin == "" {
+			require.NotContains(t, b.String(), "image_pin")
+		}
+		decoded, err := manifestFromReader(&b)
+		require.NoError(t, err)
+		args := argsFromManifest(decoded, md.app)
+		require.Equal(t, tag, args.DeploymentImage)
+		require.Equal(t, imagePin, args.ImagePin)
+	}
+}
+
+func TestInvalidDeploymentPin(t *testing.T) {
+	ios, _, _, _ := iostreams.Test()
+	ctx := iostreams.NewContext(t.Context(), ios)
+	const tag = "registry.fly.io/demo:latest"
+	const pin = tag + "@sha256:f107dbfaa732063b31ee94aa728c4f5648a672259fd62bfaa245f9b7a53b5479"
+	for _, tc := range []struct{ image, pin string }{
+		{tag, tag + "@no"}, {tag, pin + "@extra"}, {"other:image", pin}, {pin, pin},
+	} {
+		_, err := NewMachineDeployment(ctx, MachineDeploymentArgs{DeploymentImage: tc.image, ImagePin: tc.pin})
+		require.ErrorContains(t, err, "image pin")
+	}
 }
 
 func Test_resolveUpdatedMachineConfig_Basic(t *testing.T) {
@@ -329,6 +411,7 @@ func Test_resolveUpdatedMachineConfig_ReleaseCommand(t *testing.T) {
 
 	// New release command machine
 	assert.Equal(t, &fly.LaunchMachineInput{
+		ImagePins: &map[string]string{"super/balloon": ""},
 		Config: &fly.MachineConfig{
 			Init: fly.MachineInit{
 				Cmd: []string{"touch", "sky"},
@@ -381,6 +464,7 @@ func Test_resolveUpdatedMachineConfig_ReleaseCommand(t *testing.T) {
 	assert.NoError(t, err)
 
 	assert.Equal(t, &fly.LaunchMachineInput{
+		ImagePins: &map[string]string{"super/balloon": ""},
 		Config: &fly.MachineConfig{
 			Env: map[string]string{
 				"PRIMARY_REGION":    "scl",
