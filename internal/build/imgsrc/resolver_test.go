@@ -130,6 +130,7 @@ func TestAutomaticDepotNegativeDNSFallback(t *testing.T) {
 					if tc.dockerFails {
 						return nil, "", errors.New("Docker build failed")
 					}
+
 					return &DeploymentImage{ID: "sha256:docker"}, "", nil
 				}})
 			}
