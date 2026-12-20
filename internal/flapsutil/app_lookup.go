@@ -2,6 +2,7 @@ package flapsutil
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -137,17 +138,24 @@ func (t appLookupTransport) RoundTrip(req *http.Request) (*http.Response, error)
 			base = conn
 		}
 	}
-	var conns atomic.Int32
+	var requested, acquired atomic.Int32
 	var started atomic.Bool
+	var handshakeEOF atomic.Bool
 	trace := &httptrace.ClientTrace{
-		GotConn:              func(httptrace.GotConnInfo) { conns.Add(1) },
+		GotConn:              func(httptrace.GotConnInfo) { acquired.Add(1) },
 		GotFirstResponseByte: func() { started.Store(true) },
+		GetConn:              func(string) { requested.Add(1) },
+		TLSHandshakeDone:     func(_ tls.ConnectionState, err error) { handshakeEOF.Store(errors.Is(err, io.EOF)) },
 	}
 	resp, err := base.RoundTrip(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
 	// ClientConn exposes the read error normally unwrapped by Transport.
 	plainEOF := err == io.EOF || (l.conn != nil && errors.Is(err, io.EOF))
 	// A pooled transport may silently resend a GET on a different connection.
-	singleAttempt := !standard || l.conn != nil || conns.Load() == 1
+	// A TLS EOF can precede GotConn. Count GetConn calls because one HTTPS
+	// proxy connection can involve both proxy and origin TLS handshakes.
+	conns := acquired.Load()
+	singleAttempt := !standard || l.conn != nil || conns == 1 ||
+		(conns == 0 && requested.Load() == 1 && handshakeEOF.Load())
 	l.phase = "before_headers"
 	if resp != nil {
 		l.phase = "response"

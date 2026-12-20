@@ -6,8 +6,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/http/httptrace"
 	"net/url"
+	"sync/atomic"
 	"testing"
 	"testing/iotest"
 	"testing/synctest"
@@ -127,4 +129,46 @@ func TestInitialAppLookup(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestInitialAppLookupHTTPSProxy(t *testing.T) {
+	t.Setenv("FLY_FLAPS_BASE_URL", "https://example.invalid")
+	var tunnels atomic.Int32
+	proxy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect || r.Host != "example.invalid:443" {
+			t.Errorf("unexpected proxy request: %s %s", r.Method, r.Host)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if tunnels.Add(1) == 4 {
+			// The fresh connection must still use the proxy and honor its refusal.
+			w.WriteHeader(http.StatusProxyAuthRequired)
+			return
+		}
+		conn, rw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		// Finish CONNECT, then close during the origin's TLS handshake.
+		if _, err := io.WriteString(conn, "HTTP/1.1 200 OK\r\n\r\n"); err != nil {
+			t.Error(err)
+			return
+		}
+		if _, err := rw.ReadByte(); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer proxy.Close()
+
+	u, err := url.Parse(proxy.URL)
+	require.NoError(t, err)
+	tr := proxy.Client().Transport.(*http.Transport)
+	tr.Proxy = http.ProxyURL(u)
+	client, err := NewClientWithOptions(t.Context(), flaps.NewClientOpts{Tokens: tokens.Parse("test-token"), Transport: tr})
+	require.NoError(t, err)
+	_, err = GetInitialApp(NewContextWithClient(t.Context(), client), "example")
+	require.EqualValues(t, 4, tunnels.Load())
+	require.ErrorContains(t, err, http.StatusText(http.StatusProxyAuthRequired))
 }
