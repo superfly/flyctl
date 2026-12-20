@@ -416,6 +416,7 @@ func TestCriticalCommandProcess(t *testing.T) {
 					}
 					_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 30\r\n")
 					conn.Close()
+
 					return
 				}
 				if tc.Mode == "tls-eof-unauthorized" {
@@ -453,8 +454,10 @@ func TestCriticalCommandProcess(t *testing.T) {
 						var hello [4096]byte
 						_, _ = peer.Read(hello[:])
 					}()
+
 					return client, nil
 				}
+
 				return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
 			}
 			opts.Transport = tr
