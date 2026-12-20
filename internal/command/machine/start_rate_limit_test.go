@@ -155,6 +155,7 @@ func runRateLimitFixture(t *testing.T, ctx context.Context, wait bool, initialSt
 	t.Helper()
 	const path = "/v1/apps/test-app/machines/test-machine"
 	var waited bool
+	var safetyReads int
 	client, err := flaps.NewWithOptions(ctx, flaps.NewClientOpts{Transport: startTransport(func(r *http.Request) (*http.Response, error) {
 		status, body := 200, "{}"
 		switch r.Method + " " + r.URL.Path {
@@ -165,18 +166,54 @@ func runRateLimitFixture(t *testing.T, ctx context.Context, wait bool, initialSt
 				body, afterWait = afterWait[0], afterWait[1:]
 				break
 			}
-			state := initialState
+			state, host, version, id := initialState, "ok", "v1", "test-machine"
 			if len(*calls) > 0 {
 				if currentState == "rate-limited" {
 					*calls = append(*calls, "get")
 					status, body = 429, fmt.Sprintf(`{"error":%q}`, startRateLimit)
 					break
 				}
-				state = currentState
+				if rest, ok := strings.CutPrefix(currentState, "rate-limited-once"); ok {
+					*calls = append(*calls, "get")
+					safetyReads++
+					if safetyReads == 1 {
+						status, body = 429, fmt.Sprintf(`{"error":%q}`, startRateLimit)
+						break
+					}
+					state = strings.TrimPrefix(rest, ":")
+					if state == "" {
+						state = "stopped"
+					}
+					parts := strings.Split(state, ":")
+					state = parts[0]
+					if len(parts) > 1 {
+						switch parts[1] {
+						case "unreachable":
+							host = "unreachable"
+						case "wrong-id":
+							id = "other-machine"
+						case "new-version":
+							version = "v2"
+						case "forbidden":
+							status = http.StatusForbidden
+						}
+					}
+				} else {
+					state = currentState
+				}
 			}
-			body = fmt.Sprintf(`{"id":"test-machine","instance_id":"v1","version":"v1","host_status":"ok","state":%q}`, state)
+			body = fmt.Sprintf(`{"id":%q,"instance_id":"v1","version":%q,"host_status":%q,"state":%q}`, id, version, host, state)
+			if status == http.StatusForbidden {
+				body = `{"error":"denied"}`
+			}
 		case "POST " + path + "/lease", "GET " + path + "/lease":
 			body = fmt.Sprintf(`{"data":{"nonce":"held","version":"v1","expires_at":%d}}`, time.Now().Add(time.Minute).Unix())
+			if r.Method == "GET" && strings.Contains(currentState, ":lease-changed") {
+				body = strings.Replace(body, "held", "other", 1)
+			}
+			if r.Method == "GET" && strings.Contains(currentState, ":lease-expired") {
+				body = fmt.Sprintf(`{"data":{"nonce":"held","version":"v1","expires_at":%d}}`, time.Now().Add(-time.Second).Unix())
+			}
 		case "POST " + path + "/start":
 			*calls = append(*calls, "start")
 			var message string
@@ -309,7 +346,7 @@ func TestStartRecheckThrottled(t *testing.T) {
 		state, step string
 		calls       []string
 	}{
-		{"rate-limited", "read_machine", []string{"start", "get"}},
+		{"rate-limited", "read_machine", []string{"start", "get", "get"}},
 		{"stopped", "retry_start", []string{"start", "start"}},
 	} {
 		t.Run(tc.step, func(t *testing.T) {
@@ -339,4 +376,64 @@ func TestStartRecheckThrottled(t *testing.T) {
 			})
 		})
 	}
+}
+
+// A throttled safety read must not consume the one permitted start retry:
+// after one bounded re-read the usual version/state/lease checks decide.
+func TestRateLimitedStartSafetyReadRecovers(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		current   string
+		wait      bool
+		want      []string
+		wantError string
+	}{
+		{"recovers", "rate-limited-once", false, []string{"start", "get", "get", "start"}, ""},
+		{"recovers and waits", "rate-limited-once", true, []string{"start", "get", "get", "start", "wait"}, ""},
+		{"already started", "rate-limited-once:started", false, []string{"start", "get", "get"}, ""},
+		{"cached started state", "rate-limited-once:started:unreachable", false, []string{"start", "get", "get"}, "could not be confirmed"},
+		{"wrong machine", "rate-limited-once:started:wrong-id", false, []string{"start", "get", "get"}, "could not be confirmed"},
+		{"version changed", "rate-limited-once:stopped:new-version", false, []string{"start", "get", "get"}, "changed version"},
+		{"lease changed", "rate-limited-once:stopped:lease-changed", false, []string{"start", "get", "get"}, "no longer holds"},
+		{"lease expired", "rate-limited-once:stopped:lease-expired", false, []string{"start", "get", "get"}, "deadline exceeded"},
+		{"unrelated refusal", "rate-limited-once:stopped:forbidden", false, []string{"start", "get", "get"}, "denied"},
+		{"state changed", "rate-limited-once:suspended", false, []string{"start", "get", "get"}, "before retrying start"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				before := time.Now()
+				var calls []string
+				err := runRateLimitFixture(t, t.Context(), tc.wait, "stopped", tc.current, &calls, func(attempt int) (int, string) {
+					if attempt == 1 {
+						return 429, startRateLimit
+					}
+					return 200, ""
+				})
+				// One second before the safety read, one more before its re-read.
+				require.Equal(t, 2*time.Second, time.Since(before))
+				require.Equal(t, tc.want, calls)
+				if tc.wantError == "" {
+					require.NoError(t, err)
+				} else {
+					require.ErrorContains(t, err, tc.wantError)
+				}
+			})
+		})
+	}
+}
+
+func TestCancelRateLimitedSafetyRead(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		time.AfterFunc(1500*time.Millisecond, cancel)
+		before := time.Now()
+		var calls []string
+		err := runRateLimitFixture(t, ctx, false, "stopped", "rate-limited-once", &calls, func(int) (int, string) {
+			return 429, startRateLimit
+		})
+		require.ErrorIs(t, err, context.Canceled)
+		require.Equal(t, 1500*time.Millisecond, time.Since(before))
+		require.Equal(t, []string{"start", "get"}, calls)
+	})
 }
