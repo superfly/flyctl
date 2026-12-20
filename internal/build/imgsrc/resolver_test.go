@@ -95,6 +95,7 @@ func TestAutomaticDepotNegativeDNSFallback(t *testing.T) {
 			defer cancel()
 			streams, _, _, _ := iostreams.Test()
 			var rpcCalls, dockerRuns int
+			fallback := new(DepotFallback)
 			dnsErr := connect.NewError(connect.CodeUnavailable, &net.DNSError{Name: "api.depot.dev", IsNotFound: true})
 			client := depotAcquisitionClient{get: func(context.Context, *connect.Request[cliv1.GetBuildKitConnectionRequest]) (*connect.Response[cliv1.GetBuildKitConnectionResponse], error) {
 				rpcCalls++
@@ -125,6 +126,7 @@ func TestAutomaticDepotNegativeDNSFallback(t *testing.T) {
 			if !tc.noDocker {
 				strategies = append(strategies, &namedImageBuilder{name: "Dockerfile", run: func(context.Context, *dockerClientFactory, *iostreams.IOStreams, ImageOptions, *build) (*DeploymentImage, string, error) {
 					dockerRuns++
+					require.True(t, fallback.usingDocker(), "preserve the configured Docker builder during fallback")
 					if tc.dockerFails {
 						return nil, "", errors.New("Docker build failed")
 					}
@@ -133,7 +135,7 @@ func TestAutomaticDepotNegativeDNSFallback(t *testing.T) {
 			}
 			resolver := &Resolver{appName: "app", dockerFactory: &dockerClientFactory{mode: DockerDaemonTypeDepot | DockerDaemonTypeRemote, appName: "app"}}
 			if !tc.explicit {
-				resolver.depotFallback = new(DepotFallback)
+				resolver.depotFallback = fallback
 			}
 			image, err := resolver.buildImageWithStrategies(ctx, streams, ImageOptions{AppName: "app"}, strategies, nil)
 			require.Equal(t, 2, rpcCalls)
