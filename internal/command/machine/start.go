@@ -35,7 +35,9 @@ The command returns once each start request is accepted, unless you pass
 ` + "`--wait`" + `, which waits up to five minutes for each machine to start and then
 for its health checks to pass. If flyd rate-limits the first start, the command
 waits one second and retries once if the machine still has the selected state
-and version and the command still holds its lease. If a machine is still being created, is
+and version and the command still holds its lease. If that safety re-read is
+itself rate-limited, the command waits one more second and re-reads once before
+deciding; it never makes a third start attempt. If a machine is still being created, is
 already starting, is stopping or is being replaced by an update, the command waits up to
 a minute for that either way. After a stop finishes, it starts the same Machine version.
 Use ` + "`fly machine wait`" + ` or
@@ -441,6 +443,19 @@ func startWithChecks(ctx, checkCtx context.Context, appName string, machine *fly
 
 	client := flapsutil.ClientFromContext(ctx)
 	current, err := client.Get(checkCtx, appName, machine.ID)
+	if flydRateLimited(err) {
+		// The safety read itself was throttled, so the one permitted start
+		// retry has not been used yet. Wait once and re-read once, bounded
+		// by checkCtx; the version, state and lease checks below still
+		// gate any second start, and a persistent throttle or an unrelated
+		// refusal is returned without issuing a write.
+		select {
+		case <-checkCtx.Done():
+			return false, checkCtx.Err()
+		case <-time.After(time.Second):
+		}
+		current, err = client.Get(fly.WithoutHTTPRetries(checkCtx), appName, machine.ID)
+	}
 	if err != nil {
 		return false, err
 	}

@@ -155,6 +155,7 @@ func runRateLimitFixture(t *testing.T, ctx context.Context, wait bool, initialSt
 	t.Helper()
 	const path = "/v1/apps/test-app/machines/test-machine"
 	var waited bool
+	var safetyReads int
 	client, err := flaps.NewWithOptions(ctx, flaps.NewClientOpts{Transport: startTransport(func(r *http.Request) (*http.Response, error) {
 		status, body := 200, "{}"
 		switch r.Method + " " + r.URL.Path {
@@ -172,7 +173,20 @@ func runRateLimitFixture(t *testing.T, ctx context.Context, wait bool, initialSt
 					status, body = 429, fmt.Sprintf(`{"error":%q}`, startRateLimit)
 					break
 				}
-				state = currentState
+				if rest, ok := strings.CutPrefix(currentState, "rate-limited-once"); ok {
+					*calls = append(*calls, "get")
+					safetyReads++
+					if safetyReads == 1 {
+						status, body = 429, fmt.Sprintf(`{"error":%q}`, startRateLimit)
+						break
+					}
+					state = strings.TrimPrefix(rest, ":")
+					if state == "" {
+						state = "stopped"
+					}
+				} else {
+					state = currentState
+				}
 			}
 			body = fmt.Sprintf(`{"id":"test-machine","instance_id":"v1","version":"v1","host_status":"ok","state":%q}`, state)
 		case "POST " + path + "/lease", "GET " + path + "/lease":
@@ -309,7 +323,7 @@ func TestStartRecheckThrottled(t *testing.T) {
 		state, step string
 		calls       []string
 	}{
-		{"rate-limited", "read_machine", []string{"start", "get"}},
+		{"rate-limited", "read_machine", []string{"start", "get", "get"}},
 		{"stopped", "retry_start", []string{"start", "start"}},
 	} {
 		t.Run(tc.step, func(t *testing.T) {
@@ -336,6 +350,44 @@ func TestStartRecheckThrottled(t *testing.T) {
 					}
 				}
 				require.Equal(t, []string{tc.step}, steps)
+			})
+		})
+	}
+}
+
+// A throttled safety read must not consume the one permitted start retry:
+// after one bounded re-read the usual version/state/lease checks decide.
+func TestRateLimitedStartSafetyReadRecovers(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		current   string
+		wait      bool
+		want      []string
+		wantError string
+	}{
+		{"recovers", "rate-limited-once", false, []string{"start", "get", "get", "start"}, ""},
+		{"recovers and waits", "rate-limited-once", true, []string{"start", "get", "get", "start", "wait"}, ""},
+		{"already started", "rate-limited-once:started", false, []string{"start", "get", "get"}, ""},
+		{"state changed", "rate-limited-once:suspended", false, []string{"start", "get", "get"}, "before retrying start"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				before := time.Now()
+				var calls []string
+				err := runRateLimitFixture(t, t.Context(), tc.wait, "stopped", tc.current, &calls, func(attempt int) (int, string) {
+					if attempt == 1 {
+						return 429, startRateLimit
+					}
+					return 200, ""
+				})
+				// One second before the safety read, one more before its re-read.
+				require.Equal(t, 2*time.Second, time.Since(before))
+				require.Equal(t, tc.want, calls)
+				if tc.wantError == "" {
+					require.NoError(t, err)
+				} else {
+					require.ErrorContains(t, err, tc.wantError)
+				}
 			})
 		})
 	}
