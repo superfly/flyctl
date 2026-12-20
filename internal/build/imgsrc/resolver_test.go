@@ -104,6 +104,7 @@ func TestAutomaticDepotNegativeDNSFallback(t *testing.T) {
 				if tc.secondSucceeds && rpcCalls == 2 {
 					return connect.NewResponse(activeConnection("tcp://worker.test", "worker.test", "cert", "key")), nil
 				}
+
 				return nil, dnsErr
 			}}
 			depot := &namedImageBuilder{name: "depot.dev", run: func(ctx context.Context, _ *dockerClientFactory, streams *iostreams.IOStreams, opts ImageOptions, state *build) (*DeploymentImage, string, error) {
@@ -114,8 +115,10 @@ func TestAutomaticDepotNegativeDNSFallback(t *testing.T) {
 						if err == nil {
 							return &DeploymentImage{ID: "sha256:depot"}, false, nil
 						}
+
 						return nil, true, err
 					})
+
 				return image, "", err
 			}}
 			strategies := []imageBuilder{depot}
