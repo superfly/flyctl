@@ -285,11 +285,7 @@ func (lm *leasableMachine) WaitForState(ctx context.Context, desiredState string
 		waitOpts = append(waitOpts, flaps.WithWaitVersion(options.version))
 	}
 	for {
-		// The API long-polls for at most a minute. Allow time for the response,
-		// then retry a stalled read within the caller's original wait budget.
-		readCtx, cancelRead := context.WithTimeout(waitCtx, 70*time.Second)
-		err := lm.flapsClient.Wait(readCtx, lm.appName, lm.Machine().ID, waitOpts...)
-		cancelRead()
+		err := waitForStateOnce(waitCtx, lm.flapsClient, lm.appName, lm.Machine().ID, waitOpts...)
 		notFoundResponse := isNotFoundErr(err)
 		switch {
 		case errors.Is(waitCtx.Err(), context.Canceled):
