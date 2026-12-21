@@ -10,6 +10,7 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"slices"
 	"strconv"
@@ -32,6 +33,7 @@ import (
 	machcmd "github.com/superfly/flyctl/internal/command/machine"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyerr"
+	"github.com/superfly/flyctl/internal/haikunator"
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/requestauth"
 	"github.com/superfly/flyctl/internal/statuslogger"
@@ -1375,6 +1377,77 @@ type metadata struct {
 	value string
 }
 
+// A create can outlive the response deadline. Never replay the POST or
+// infer ownership from the process group alone.
+func (md *machineDeployment) launchGroupMachine(ctx context.Context, input fly.LaunchMachineInput) (*fly.Machine, error) {
+	meta := input.Config.Metadata
+	// Canary cleanup destroys the returned Machine and requires the original response.
+	if meta["fly_canary"] == "true" {
+		return md.flapsClient.Launch(ctx, md.app.Name, input)
+	}
+	// Cloning copies the config, including its metadata, but not the name.
+	if input.Name == "" {
+		input.Name = haikunator.Haikunator().Build()
+	}
+	tag := ulid.Make().String()
+	meta[deployUpdateIDMetadataKey] = tag
+	created, err := md.flapsClient.Launch(fly.WithoutHTTPRetries(ctx), md.app.Name, input)
+	if !machineWriteOutcomeUnknown(err) || !flapsutil.IsTransientFlapsError(err) || md.waitTimeout <= 0 {
+		return created, err
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, min(md.waitTimeout, time.Minute))
+	defer cancel()
+	query := url.Values{"metadata." + deployUpdateIDMetadataKey: {tag}}.Encode()
+	matches := func(m *fly.Machine) bool {
+		return m != nil && m.ID != "" && m.Name == input.Name && m.Version != "" && m.InstanceID == m.Version &&
+			m.GetMetadataByKey(deployUpdateIDMetadataKey) == tag &&
+			m.GetMetadataByKey(fly.MachineConfigMetadataKeyFlyReleaseId) == md.releaseId &&
+			m.ProcessGroup() == meta[fly.MachineConfigMetadataKeyFlyProcessGroup]
+	}
+	ticker := time.NewTicker(time.Second)
+	defer ticker.Stop()
+	var observed *fly.Machine
+	for ctx.Err() == nil {
+		machines, listErr := md.flapsClient.List(ctx, md.app.Name, query)
+		if listErr != nil || len(machines) > 1 || ctx.Err() != nil || (observed != nil && len(machines) == 0) {
+			break
+		}
+		if len(machines) == 1 {
+			m := machines[0]
+			if !matches(m) || (observed != nil && (observed.ID != m.ID || observed.Version != m.Version)) {
+				break
+			}
+			observed = m
+			if m.State == fly.MachineStateStarted {
+				fresh, getErr := md.flapsClient.Get(ctx, md.app.Name, m.ID)
+				if getErr != nil || ctx.Err() != nil || !matches(fresh) ||
+					fresh.ID != m.ID || fresh.Version != m.Version ||
+					fresh.State != fly.MachineStateStarted || fresh.HostStatus != fly.HostStatusOk {
+					break
+				}
+				// A read cannot establish ownership of the create lease.
+				found := *fresh
+				found.LeaseNonce = ""
+
+				return &found, nil
+			}
+			if m.State != "pending" && m.State != fly.MachineStateCreated && m.State != "starting" {
+				break
+			}
+		}
+		select {
+		case <-ctx.Done():
+		case <-ticker.C:
+		}
+	}
+	if ctx.Err() == context.Canceled {
+		return nil, ctx.Err()
+	}
+
+	return nil, fmt.Errorf("could not confirm Machine %s for launch %s: %w", input.Name, tag, err)
+}
+
 func (md *machineDeployment) spawnMachineInGroup(ctx context.Context, groupName string, opts ...spawnOptionsFn) (machine.LeasableMachine, error) {
 	var options spawnOptions
 	for _, opt := range opts {
@@ -1398,7 +1471,7 @@ func (md *machineDeployment) spawnMachineInGroup(ctx context.Context, groupName 
 	// while we wait for its state and/or health checks
 	launchInput.LeaseTTL = int(md.waitTimeout.Seconds())
 
-	newMachineRaw, err := md.flapsClient.Launch(ctx, md.app.Name, *launchInput)
+	newMachineRaw, err := md.launchGroupMachine(ctx, *launchInput)
 	if err != nil {
 		// Only a release command Machine that still exists counts towards
 		// the limit: one that finished was destroyed and is no longer tracked.
