@@ -115,28 +115,53 @@ func TestLaunchManagedPostgresCheckUnavailable(t *testing.T) {
 }
 
 func TestLaunchManagedPostgresRefused(t *testing.T) {
-	env := newManifestEnv()
-	res, err := env.buildManifestFrom(t, "my-app", nil, "--db=mpg", "--no-deploy", "-y")
-	require.NoError(t, err)
-	refusal := flapsError(http.StatusBadRequest, "The Free plan includes 1 Managed Postgres cluster. Delete one or upgrade your organization's plan to create another.")
-	creates := 0
-	client := flapsutil.ClientFromContext(res.ctx).(*mock.FlapsClient)
-	client.CreateManagedPostgresClusterFunc = func(_ context.Context, req flaps.CreateManagedPostgresClusterRequest) (flaps.ManagedPostgresCluster, error) {
-		creates++
-		assert.Equal(t, env.org.RawSlug, req.OrgSlug)
-		return flaps.ManagedPostgresCluster{}, refusal
-	}
+	for _, tc := range []struct {
+		name        string
+		status      int
+		body        string
+		planRefusal bool
+	}{
+		{"limit", 400, `{"error":"The Free plan includes 1 Managed Postgres cluster. Delete one or upgrade your organization's plan to create another."}`, true},
+		{"custom limit", 400, `{"error":"The Free plan includes 2 Managed Postgres clusters. Delete one or upgrade your organization's plan to create another."}`, true},
+		{"legacy limit", 422, "The Free plan includes 1 Managed Postgres cluster. Delete one or upgrade to Pay As You Go to create another.", true},
+		{"not included", 400, `{"error":"Managed Postgres isn't included in the Free plan. Upgrade your organization's plan to create a cluster."}`, true},
+		{"plan restricted", 400, `{"error":"The Free plan includes Managed Postgres on the Developer Postgres plan only. Upgrade your organization's plan to use other Postgres plans."}`, true},
+		{"unauthorized", 403, `{"error":"not allowed"}`, false},
+		{"invalid region", 400, `{"error":"region is invalid"}`, false},
+		{"invalid plan", 422, `{"error":"plan is invalid"}`, false},
+		{"plan access", 422, `{"error":"plan is not available"}`, false},
+		{"unrelated status", 400, `{"status":"invalid_region","error":"The Free plan includes 1 Managed Postgres cluster."}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newManifestEnv()
+			res, err := env.buildManifestFrom(t, "my-app", nil, "--db=mpg", "--no-deploy", "-y")
+			require.NoError(t, err)
+			refusal := flapsError(tc.status, tc.body)
+			creates := 0
+			client := flapsutil.ClientFromContext(res.ctx).(*mock.FlapsClient)
+			client.CreateManagedPostgresClusterFunc = func(_ context.Context, req flaps.CreateManagedPostgresClusterRequest) (flaps.ManagedPostgresCluster, error) {
+				creates++
+				assert.Equal(t, env.org.RawSlug, req.OrgSlug)
+				return flaps.ManagedPostgresCluster{}, refusal
+			}
 
-	_, err = launchPlan(t, res)
-	require.ErrorIs(t, err, refusal)
-	assert.Len(t, env.created, 1)
-	assert.Equal(t, 1, creates)
-	assert.FileExists(t, filepath.Join(res.dir, "fly.toml"))
-	assert.ErrorContains(t, err, "fly mpg list")
-	assert.ErrorContains(t, err, "fly mpg attach <cluster> -a my-app")
-	assert.NotContains(t, err.Error(), "from this launch")
-	assert.NotContains(t, err.Error(), "fly mpg create")
-	assert.NotContains(t, err.Error(), "fly mpg destroy")
+			_, err = launchPlan(t, res)
+			require.ErrorIs(t, err, refusal)
+			assert.Len(t, env.created, 1)
+			assert.Equal(t, 1, creates)
+			assert.FileExists(t, filepath.Join(res.dir, "fly.toml"))
+			assert.ErrorContains(t, err, "fly mpg attach <cluster> -a my-app")
+			if tc.planRefusal {
+				assert.ErrorContains(t, err, "fly mpg list --org personal")
+				assert.NotContains(t, err.Error(), "from this launch")
+				assert.NotContains(t, err.Error(), "fly mpg create")
+				assert.NotContains(t, err.Error(), "fly mpg destroy")
+			} else {
+				assert.ErrorContains(t, err, "from this launch")
+				assert.NotContains(t, err.Error(), "fly mpg list --org")
+			}
+		})
+	}
 }
 
 func TestManagedPostgresCreateRetry(t *testing.T) {

@@ -2,11 +2,14 @@ package launch
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/avast/retry-go/v4"
@@ -255,9 +258,29 @@ func (state *launchState) checkManagedPostgresCreation(ctx context.Context, org 
 	return flyerr.GenericErr{Err: reason, Suggest: next + " " + retry + " " + attach}
 }
 
-// A rejected request (for example, a plan limit) has different recovery
-// steps from a cluster that was created but failed to come up.
 var errManagedPostgresRefused = errors.New("Managed Postgres cluster creation refused")
+
+var freePostgresLimit = regexp.MustCompile(`^The Free plan includes [0-9]+ Managed Postgres clusters?\.`)
+
+// The create API returns these Free plan refusals without a status code
+// in the body. Other validation errors share the same HTTP status.
+func isManagedPostgresPlanRefusal(err *flaps.FlapsError) bool {
+	if err.ResponseStatusCode != http.StatusBadRequest && err.ResponseStatusCode != http.StatusUnprocessableEntity {
+		return false
+	}
+
+	var body struct {
+		Error  string `json:"error"`
+		Status string `json:"status"`
+	}
+	if json.Unmarshal(err.ResponseBody, &body) != nil {
+		body.Error = err.ResponseBodyString()
+	}
+
+	return body.Status == "" && (freePostgresLimit.MatchString(body.Error) ||
+		strings.HasPrefix(body.Error, "Managed Postgres isn't included in the Free plan.") ||
+		strings.HasPrefix(body.Error, "The Free plan includes Managed Postgres on the Developer Postgres plan only."))
+}
 
 func (state *launchState) createManagedPostgres(ctx context.Context) error {
 	var (
@@ -299,7 +322,9 @@ func (state *launchState) createManagedPostgres(ctx context.Context) error {
 			if errors.As(retryErr, &apiErr) {
 				status := apiErr.ResponseStatusCode
 				if status/100 == 4 && status != http.StatusRequestTimeout && status != http.StatusTooManyRequests {
-					refusal = retryErr
+					if isManagedPostgresPlanRefusal(apiErr) {
+						refusal = retryErr
+					}
 
 					return retry.Unrecoverable(retryErr)
 				}
