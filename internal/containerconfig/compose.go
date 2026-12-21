@@ -19,7 +19,7 @@ import (
 type ComposeService struct {
 	Image       string              `yaml:"image"`
 	Build       any                 `yaml:"build"`
-	Environment map[string]string   `yaml:"environment"`
+	Environment ComposeEnvironment  `yaml:"environment"`
 	Volumes     []string            `yaml:"volumes"`
 	Ports       []string            `yaml:"ports"`
 	Command     any                 `yaml:"command"`
@@ -33,6 +33,42 @@ type ComposeService struct {
 	DependsOn   any                 `yaml:"depends_on"`
 	Healthcheck *ComposeHealthcheck `yaml:"healthcheck"`
 	Extra       map[string]any      `yaml:",inline"`
+}
+
+// ComposeEnvironment holds a service's environment, written either as a
+// mapping or as a list of KEY=VALUE entries.
+type ComposeEnvironment map[string]string
+
+func (e *ComposeEnvironment) UnmarshalYAML(value *yaml.Node) error {
+	switch value.Kind {
+	case yaml.MappingNode:
+		var env map[string]string
+		if err := value.Decode(&env); err != nil {
+			return err
+		}
+		*e = env
+	case yaml.SequenceNode:
+		env := make(ComposeEnvironment, len(value.Content))
+		for _, item := range value.Content {
+			if item.Kind == yaml.AliasNode {
+				item = item.Alias
+			}
+			if item.Kind != yaml.ScalarNode || item.ShortTag() != "!!str" {
+				return fmt.Errorf("line %d: environment entries must be KEY or KEY=VALUE strings", item.Line)
+			}
+			// A bare KEY is left empty, like KEY: with no value in the mapping form.
+			key, val, _ := strings.Cut(item.Value, "=")
+			if key == "" {
+				return fmt.Errorf("line %d: environment variable name cannot be empty", item.Line)
+			}
+			env[key] = val
+		}
+		*e = env
+	default:
+		return fmt.Errorf("line %d: environment must be a mapping or a list of KEY=VALUE strings", value.Line)
+	}
+
+	return nil
 }
 
 // ComposeDependency represents a service dependency with conditions
