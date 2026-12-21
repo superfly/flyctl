@@ -31,7 +31,8 @@ import (
 var exitEventReadTimeout = 30 * time.Second
 
 const (
-	leaseRequestTimeout = 10 * time.Second
+	// LeaseRequestTimeout bounds a single lease refresh or release request.
+	LeaseRequestTimeout = 10 * time.Second
 
 	// First delay before retrying a failed background refresh.
 	leaseRefreshRetryDelay = 250 * time.Millisecond
@@ -755,7 +756,7 @@ func (lm *leasableMachine) VerifyLease(ctx context.Context) (int64, error) {
 }
 
 func (lm *leasableMachine) RefreshLease(ctx context.Context, duration time.Duration) error {
-	return lm.refreshLease(ctx, duration, leaseRequestTimeout)
+	return lm.refreshLease(ctx, duration, LeaseRequestTimeout)
 }
 
 func (lm *leasableMachine) refreshLease(ctx context.Context, duration, timeout time.Duration) error {
@@ -808,7 +809,7 @@ func (lm *leasableMachine) refreshLeaseUntilCanceled(ctx context.Context, durati
 	}
 	// Refreshes start about a third of the way into the lease. Half of it
 	// tolerates a slow response and leaves time for a retry before expiry.
-	timeout := min(leaseRequestTimeout, max(time.Second, duration/2))
+	timeout := min(LeaseRequestTimeout, max(time.Second, duration/2))
 
 	next := b
 	for {
@@ -865,7 +866,7 @@ func (lm *leasableMachine) ReleaseLease(ctx context.Context) error {
 		return nil
 	}
 
-	timeout := leaseRequestTimeout
+	timeout := LeaseRequestTimeout
 	if errors.Is(ctx.Err(), context.Canceled) {
 		ctx = context.WithoutCancel(ctx)
 		timeout = 500 * time.Millisecond

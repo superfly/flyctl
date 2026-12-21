@@ -1052,7 +1052,7 @@ func (md *machineDeployment) updateMachineWChecks(ctx context.Context, oldMachin
 	checkErr := md.checkUpdatedMachine(ctx, oldMachine, machine, skipLaunch, launchBasisState, sl, io, healthcheckResult)
 	if lease != nil {
 		// A fallback create owns this lease only for its readiness checks.
-		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		releaseCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), mach.LeaseRequestTimeout)
 		defer cancel()
 		if releaseErr := md.flapsClient.ReleaseLease(releaseCtx, md.app.Name, machine.ID, lease.Data.Nonce); releaseErr != nil && !strings.Contains(releaseErr.Error(), "lease not found") {
 			fmt.Fprintf(md.io.ErrOut, "Failed to release create lease on %s: %v\n", machine.ID, releaseErr)
@@ -1240,7 +1240,10 @@ func (md *machineDeployment) clearMachineLease(ctx context.Context, machID, leas
 			// Serialize release with the refresher. A late refresh can recreate a cleared lease.
 			err = owner.ReleaseLease(ctx)
 		} else {
-			err = md.flapsClient.ReleaseLease(ctx, md.app.Name, machID, leaseNonce)
+			// Cleanup runs without the deploy deadline. Bound each direct DELETE.
+			attemptCtx, cancel := context.WithTimeout(ctx, mach.LeaseRequestTimeout)
+			err = md.flapsClient.ReleaseLease(attemptCtx, md.app.Name, machID, leaseNonce)
+			cancel()
 		}
 		if err == nil {
 			return nil

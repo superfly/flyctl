@@ -9,6 +9,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/samber/lo"
@@ -19,6 +20,7 @@ import (
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyerr"
+	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/statuslogger"
 	"github.com/superfly/flyctl/iostreams"
@@ -1198,6 +1200,36 @@ func TestAcquireLeasesDoesNotRecoverPastAnotherLeaseFailure(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestClearMachineLeaseBoundsEachAttempt(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		calls := 0
+		client := &mock.FlapsClient{
+			ReleaseLeaseFunc: func(ctx context.Context, _, _, nonce string) error {
+				calls++
+				require.Equal(t, "held", nonce)
+				deadline, ok := ctx.Deadline()
+				require.True(t, ok, "release attempt %d has no deadline", calls)
+				require.Equal(t, 10*time.Second, time.Until(deadline))
+				if calls == 3 {
+					return nil
+				}
+				// Stall both the owner's release and the first direct retry.
+				<-ctx.Done()
+
+				return ctx.Err()
+			},
+		}
+		ios, _, _, _ := iostreams.Test()
+		md := &machineDeployment{flapsClient: client, app: &flaps.App{Name: "app"}}
+		m := &fly.Machine{ID: "m1", LeaseNonce: "held"}
+		owner := machine.NewLeasableMachine(client, ios, md.app.Name, m, false)
+
+		require.NoError(t, md.clearMachineLease(context.WithoutCancel(t.Context()), m.ID, m.LeaseNonce, owner))
+		require.Equal(t, 3, calls)
+		require.False(t, owner.HasLease())
+	})
 }
 
 func TestVerifyRollingLeasesDuringStagedReplacement(t *testing.T) {
