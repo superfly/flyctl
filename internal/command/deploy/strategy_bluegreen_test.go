@@ -659,6 +659,54 @@ func TestDeployDestroysLeasedMachineListedOnNonOkHost(t *testing.T) {
 	require.Equal(t, []string{fmt.Sprintf("%x-lease", stale.ID)}, nonces)
 }
 
+func TestDestroyBlueMachinesStopsRefreshAfterFallbackOrNotFound(t *testing.T) {
+	for _, tc := range []string{"not found", "force destroy"} {
+		t.Run(tc, func(t *testing.T) {
+			client := &mock.FlapsClient{
+				DestroyFunc: func(_ context.Context, _ string, _ fly.RemoveMachineInput, nonce string) error {
+					if tc == "not found" {
+						return &flaps.FlapsError{ResponseStatusCode: http.StatusNotFound, OriginalError: errors.New("machine not found")}
+					}
+					if nonce != "" {
+						return &flaps.FlapsError{ResponseStatusCode: http.StatusConflict, OriginalError: errors.New("stale nonce")}
+					}
+
+					return nil
+				},
+				ReleaseLeaseFunc: func(context.Context, string, string, string) error {
+					return errors.New("unexpected lease release for a destroyed Machine")
+				},
+			}
+			bg := newBlueGreenStrategy(client, 1)
+			defer bg.ctrlcHook.Done()
+			m := bg.blueMachines[0].leasableMachine.Machine()
+			m.LeaseNonce = "original"
+			if tc == "force destroy" {
+				m.HostStatus = fly.HostStatusUnreachable
+			}
+			lm := machine.NewLeasableMachine(client, bg.io, bg.app.Name, m, false)
+			bg.blueMachines[0].leasableMachine = lm
+			synctest.Test(t, func(t *testing.T) {
+				started := make(chan context.Context)
+				client.RefreshLeaseFunc = func(ctx context.Context, _, _ string, _ *int, _ string) (*fly.MachineLease, error) {
+					started <- ctx
+					<-ctx.Done()
+
+					return nil, ctx.Err()
+				}
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				lm.StartBackgroundLeaseRefresh(ctx, time.Minute, time.Second)
+				refresh := <-started
+				require.NoError(t, bg.DestroyBlueMachines(ctx))
+				require.ErrorIs(t, refresh.Err(), context.Canceled)
+				require.NoError(t, lm.ReleaseLease(ctx))
+				require.False(t, lm.HasLease())
+			})
+		})
+	}
+}
+
 // A lease nonce that flaps refuses on a non-ok host falls back to the
 // unleased force destroy.
 func TestDestroyBlueMachinesFallsBackWithoutRejectedLease(t *testing.T) {

@@ -1084,13 +1084,15 @@ func (bg *blueGreen) DestroyBlueMachines(ctx context.Context) error {
 				default:
 					err = forceDestroy()
 				}
-				// 404 after a successful-but-timed-out prior attempt is a silent
-				// success — the machine really is gone, so surface it as such.
-				if isFlapsNotFound(err) {
-					return nil
+				if err != nil && !isFlapsNotFound(err) {
+					return err
 				}
 
-				return err
+				// A 404 or a successful unleased destroy also means the Machine
+				// is gone. Stop refreshing its lease before deferred cleanup.
+				lm.MarkDestroyed()
+
+				return nil
 			}
 
 			err := retry.Do(
