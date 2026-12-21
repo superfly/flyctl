@@ -1400,34 +1400,62 @@ func (md *machineDeployment) launchGroupMachine(ctx context.Context, input fly.L
 	defer cancel()
 	query := url.Values{"metadata." + deployUpdateIDMetadataKey: {tag}}.Encode()
 	matches := func(m *fly.Machine) bool {
-		return m != nil && m.ID != "" && m.Name == input.Name && m.Version != "" && m.InstanceID == m.Version &&
+		// Older Flaps responses only include instance_id. If both are present they must agree.
+		return m != nil && m.ID != "" && m.Name == input.Name && m.InstanceID != "" &&
+			(m.Version == "" || m.InstanceID == m.Version) &&
 			m.GetMetadataByKey(deployUpdateIDMetadataKey) == tag &&
 			m.GetMetadataByKey(fly.MachineConfigMetadataKeyFlyReleaseId) == md.releaseId &&
 			m.ProcessGroup() == meta[fly.MachineConfigMetadataKeyFlyProcessGroup]
 	}
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
+	retryRead := func(err error) bool {
+		// A permanent 4xx may mention a transport error such as EOF in its body.
+		var response *flaps.FlapsError
+		if errors.As(err, &response) && response.ResponseStatusCode/100 == 4 {
+			return response.ResponseStatusCode == http.StatusRequestTimeout || response.ResponseStatusCode == http.StatusTooManyRequests
+		}
+
+		return flapsutil.IsTransientFlapsError(err)
+	}
+
+	// Retry reads under one deadline. Keep the first identity pinned across read errors.
+	next := time.NewTimer(0)
+	defer next.Stop()
 	var observed *fly.Machine
-	for ctx.Err() == nil {
+	for {
+		select {
+		case <-ctx.Done():
+		case <-next.C:
+		}
+		if ctx.Err() != nil {
+			break
+		}
+		next.Reset(time.Second)
 		machines, listErr := md.flapsClient.List(ctx, md.app.Name, query)
+		if retryRead(listErr) {
+			continue
+		}
 		if listErr != nil || len(machines) > 1 || ctx.Err() != nil || (observed != nil && len(machines) == 0) {
 			break
 		}
 		if len(machines) == 1 {
 			m := machines[0]
-			if !matches(m) || (observed != nil && (observed.ID != m.ID || observed.Version != m.Version)) {
+			if !matches(m) || (observed != nil && (observed.ID != m.ID || observed.InstanceID != m.InstanceID)) {
 				break
 			}
 			observed = m
 			if m.State == fly.MachineStateStarted {
 				fresh, getErr := md.flapsClient.Get(ctx, md.app.Name, m.ID)
+				if retryRead(getErr) {
+					continue
+				}
 				if getErr != nil || ctx.Err() != nil || !matches(fresh) ||
-					fresh.ID != m.ID || fresh.Version != m.Version ||
+					fresh.ID != m.ID || fresh.InstanceID != m.InstanceID ||
 					fresh.State != fly.MachineStateStarted || fresh.HostStatus != fly.HostStatusOk {
 					break
 				}
 				// A read cannot establish ownership of the create lease.
 				found := *fresh
+				found.Version = fresh.InstanceID
 				found.LeaseNonce = ""
 
 				return &found, nil
@@ -1435,10 +1463,6 @@ func (md *machineDeployment) launchGroupMachine(ctx context.Context, input fly.L
 			if m.State != "pending" && m.State != fly.MachineStateCreated && m.State != "starting" {
 				break
 			}
-		}
-		select {
-		case <-ctx.Done():
-		case <-ticker.C:
 		}
 	}
 	if ctx.Err() == context.Canceled {
