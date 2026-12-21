@@ -348,6 +348,7 @@ func TestReleaseLeaseWaitsForHealthyRefresh(t *testing.T) {
 			case <-time.After(50 * time.Millisecond):
 			}
 			refreshed.Store(true)
+
 			return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: nonce}}, nil
 		},
 		ReleaseLeaseFunc: func(context.Context, string, string, string) error {
@@ -430,6 +431,7 @@ func TestBackgroundRefreshKeepsLeaseAlive(t *testing.T) {
 						assert.True(t, time.Now().Before(expires), "the lease expired before refresh %d finished", calls)
 						expires = time.Now().Add(tc.ttl)
 						renewals++
+
 						return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: nonce}}, nil
 					},
 				}
