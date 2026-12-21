@@ -208,8 +208,9 @@ func deploymentLeaseDuration(requested *time.Duration) time.Duration {
 		return DefaultLeaseTtl
 	}
 
-	// Lease TTLs are whole seconds. Reserve one second for renewal before expiry.
-	return max(*requested, 2*time.Second)
+	// Schedule refreshes against the whole-second TTL sent to the Machines API.
+	// Reserve at least one second for renewal before expiry.
+	return max(requested.Truncate(time.Second), 2*time.Second)
 }
 
 func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ MachineDeployment, err error) {
