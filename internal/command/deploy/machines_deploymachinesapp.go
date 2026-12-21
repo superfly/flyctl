@@ -10,7 +10,6 @@ import (
 	"math"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"slices"
 	"strconv"
@@ -33,7 +32,6 @@ import (
 	machcmd "github.com/superfly/flyctl/internal/command/machine"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyerr"
-	"github.com/superfly/flyctl/internal/haikunator"
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/requestauth"
 	"github.com/superfly/flyctl/internal/statuslogger"
@@ -396,7 +394,8 @@ func (md *machineDeployment) deployCanaryMachines(ctx context.Context) (err erro
 	sl := statuslogger.Create(ctx, total, true)
 	defer sl.Destroy(false)
 
-	errors, ctx := errgroup.WithContext(ctx)
+	g, ctx := errgroup.WithContext(ctx)
+	cleanupErrors := make([]error, total)
 
 	for idx, name := range groupsInConfig {
 		ctx := statuslogger.NewContext(ctx, sl.Line(idx))
@@ -409,14 +408,23 @@ func (md *machineDeployment) deployCanaryMachines(ctx context.Context) (err erro
 		// variable name shadowing to make go-vet happy
 		name := name
 		idx := idx
-		errors.Go(func() error {
-			var err error
-			lm, err := md.spawnMachineInGroup(ctx, name,
+		g.Go(func() error {
+			lm, err := md.createGroupMachine(ctx, name,
 				withMeta(metadata{key: "fly_canary", value: "true"}),
 				withGuest(md.inferCanaryGuest(name)),
 				withDns(&fly.DNSConfig{SkipRegistration: true}),
 				withLimitAdvice(canaryLimitHint),
 			)
+			// An identified canary belongs to this deploy even when a check fails
+			// or another group cancels the deployment.
+			if lm != nil {
+				defer func() {
+					cleanupErrors[idx] = md.cleanupCanary(ctx, lm)
+				}()
+			}
+			if err == nil {
+				err = md.checkGroupMachine(ctx, lm)
+			}
 			if err != nil {
 				tracing.RecordError(ctx, span, err, "failed to provision canary machine")
 				firstLine, _, _ := strings.Cut(err.Error(), "\n")
@@ -424,14 +432,6 @@ func (md *machineDeployment) deployCanaryMachines(ctx context.Context) (err erro
 
 				return err
 			}
-
-			defer func() {
-				if err == nil {
-					if destroyErr := machcmd.Destroy(ctx, md.app.Name, lm.Machine(), true); destroyErr != nil {
-						err = destroyErr
-					}
-				}
-			}()
 
 			if err = md.runTestMachines(ctx, lm.Machine(), sl.Line(idx)); err != nil {
 				tracing.RecordError(ctx, span, err, "failed to run test machine for canary machine")
@@ -445,11 +445,10 @@ func (md *machineDeployment) deployCanaryMachines(ctx context.Context) (err erro
 		})
 	}
 
-	if err := errors.Wait(); err != nil {
-		return err
-	}
+	// Retain cleanup failures even if a sibling failed first.
+	err = g.Wait()
 
-	return nil
+	return errors.Join(err, errors.Join(cleanupErrors...))
 }
 
 // Create machines for new process groups
@@ -1377,102 +1376,7 @@ type metadata struct {
 	value string
 }
 
-// A create can outlive the response deadline. Never replay the POST or
-// infer ownership from the process group alone.
-func (md *machineDeployment) launchGroupMachine(ctx context.Context, input fly.LaunchMachineInput) (*fly.Machine, error) {
-	meta := input.Config.Metadata
-	// Canary cleanup destroys the returned Machine and requires the original response.
-	if meta["fly_canary"] == "true" {
-		return md.flapsClient.Launch(ctx, md.app.Name, input)
-	}
-	// Cloning copies the config, including its metadata, but not the name.
-	if input.Name == "" {
-		input.Name = haikunator.Haikunator().Build()
-	}
-	tag := ulid.Make().String()
-	meta[deployUpdateIDMetadataKey] = tag
-	created, err := md.flapsClient.Launch(fly.WithoutHTTPRetries(ctx), md.app.Name, input)
-	if !machineWriteOutcomeUnknown(err) || !flapsutil.IsTransientFlapsError(err) || md.waitTimeout <= 0 {
-		return created, err
-	}
-
-	ctx, cancel := context.WithTimeout(ctx, min(md.waitTimeout, time.Minute))
-	defer cancel()
-	query := url.Values{"metadata." + deployUpdateIDMetadataKey: {tag}}.Encode()
-	matches := func(m *fly.Machine) bool {
-		// Older Flaps responses only include instance_id. If both are present they must agree.
-		return m != nil && m.ID != "" && m.Name == input.Name && m.InstanceID != "" &&
-			(m.Version == "" || m.InstanceID == m.Version) &&
-			m.GetMetadataByKey(deployUpdateIDMetadataKey) == tag &&
-			m.GetMetadataByKey(fly.MachineConfigMetadataKeyFlyReleaseId) == md.releaseId &&
-			m.ProcessGroup() == meta[fly.MachineConfigMetadataKeyFlyProcessGroup]
-	}
-	retryRead := func(err error) bool {
-		// A permanent 4xx may mention a transport error such as EOF in its body.
-		var response *flaps.FlapsError
-		if errors.As(err, &response) && response.ResponseStatusCode/100 == 4 {
-			return response.ResponseStatusCode == http.StatusRequestTimeout || response.ResponseStatusCode == http.StatusTooManyRequests
-		}
-
-		return flapsutil.IsTransientFlapsError(err)
-	}
-
-	// Retry reads under one deadline. Keep the first identity pinned across read errors.
-	next := time.NewTimer(0)
-	defer next.Stop()
-	var observed *fly.Machine
-	for {
-		select {
-		case <-ctx.Done():
-		case <-next.C:
-		}
-		if ctx.Err() != nil {
-			break
-		}
-		next.Reset(time.Second)
-		machines, listErr := md.flapsClient.List(ctx, md.app.Name, query)
-		if retryRead(listErr) {
-			continue
-		}
-		if listErr != nil || len(machines) > 1 || ctx.Err() != nil || (observed != nil && len(machines) == 0) {
-			break
-		}
-		if len(machines) == 1 {
-			m := machines[0]
-			if !matches(m) || (observed != nil && (observed.ID != m.ID || observed.InstanceID != m.InstanceID)) {
-				break
-			}
-			observed = m
-			if m.State == fly.MachineStateStarted {
-				fresh, getErr := md.flapsClient.Get(ctx, md.app.Name, m.ID)
-				if retryRead(getErr) {
-					continue
-				}
-				if getErr != nil || ctx.Err() != nil || !matches(fresh) ||
-					fresh.ID != m.ID || fresh.InstanceID != m.InstanceID ||
-					fresh.State != fly.MachineStateStarted || fresh.HostStatus != fly.HostStatusOk {
-					break
-				}
-				// A read cannot establish ownership of the create lease.
-				found := *fresh
-				found.Version = fresh.InstanceID
-				found.LeaseNonce = ""
-
-				return &found, nil
-			}
-			if m.State != "pending" && m.State != fly.MachineStateCreated && m.State != "starting" {
-				break
-			}
-		}
-	}
-	if ctx.Err() == context.Canceled {
-		return nil, ctx.Err()
-	}
-
-	return nil, fmt.Errorf("could not confirm Machine %s for launch %s: %w", input.Name, tag, err)
-}
-
-func (md *machineDeployment) spawnMachineInGroup(ctx context.Context, groupName string, opts ...spawnOptionsFn) (machine.LeasableMachine, error) {
+func (md *machineDeployment) createGroupMachine(ctx context.Context, groupName string, opts ...spawnOptionsFn) (*groupMachine, error) {
 	var options spawnOptions
 	for _, opt := range opts {
 		opt(&options)
@@ -1491,35 +1395,66 @@ func (md *machineDeployment) spawnMachineInGroup(ctx context.Context, groupName 
 		launchInput.Config.DNS = options.dns
 	}
 
-	// Acquire a lease on the new machine to ensure external factors can't stop or update it
-	// while we wait for its state and/or health checks
-	launchInput.LeaseTTL = int(md.waitTimeout.Seconds())
+	// Keep the initial lease short enough to recover a lost response. Renew it
+	// during checks instead of leaving the Machine locked for --wait-timeout.
+	duration := deploymentLeaseDuration(&md.leaseTimeout)
+	ttl := min(duration, DefaultLeaseTtl)
+	if md.waitTimeout > 0 {
+		ttl = min(ttl, max(2*time.Second, md.waitTimeout/2))
+	}
+	launchInput.LeaseTTL = int(ttl.Seconds())
 
-	newMachineRaw, err := md.launchGroupMachine(ctx, *launchInput)
+	m, err := md.launchGroupMachine(ctx, *launchInput)
 	if err != nil {
-		// Only a release command Machine that still exists counts towards
-		// the limit: one that finished was destroyed and is no longer tracked.
 		releaseMachineExists := md.releaseCommandMachine != nil && !md.releaseCommandMachine.IsEmpty()
-		return nil, fmt.Errorf("error creating a new machine: %w%s", err, machineLimitHint(err, options.limitAdvice, releaseMachineExists))
+		err = fmt.Errorf("error creating a new machine: %w%s", err, machineLimitHint(err, options.limitAdvice, releaseMachineExists))
+		if m == nil {
+			return nil, err
+		}
+	}
+	refresh, stop := context.WithCancel(fly.WithoutHTTPRetries(ctx))
+	lm := &groupMachine{
+		LeasableMachine: machine.NewLeasableMachine(md.flapsClient, md.io, md.app.Name, m, false),
+		skipLaunch:      launchInput.SkipLaunch,
+		stopRefresh:     stop,
+	}
+	statuslogger.Logf(ctx, "Machine %s was created", md.colorize.Bold(lm.FormattedMachineId()))
+	if lm.HasLease() {
+		lm.StartBackgroundLeaseRefresh(refresh, duration, (ttl-time.Second)/3)
 	}
 
-	lm := machine.NewLeasableMachine(md.flapsClient, md.io, md.app.Name, newMachineRaw, false)
-	statuslogger.Logf(ctx, "Machine %s was created", md.colorize.Bold(lm.FormattedMachineId()))
-	defer releaseLease(ctx, lm)
+	return lm, err
+}
 
+func (md *machineDeployment) spawnMachineInGroup(ctx context.Context, groupName string, opts ...spawnOptionsFn) (_ machine.LeasableMachine, err error) {
+	lm, err := md.createGroupMachine(ctx, groupName, opts...)
+	if lm != nil {
+		defer func() {
+			lm.stopRefresh()
+			err = errors.Join(err, releaseGroupLease(ctx, lm))
+		}()
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	return lm.LeasableMachine, md.checkGroupMachine(ctx, lm)
+}
+
+func (md *machineDeployment) checkGroupMachine(ctx context.Context, lm *groupMachine) error {
 	// Don't wait for SkipLaunch machines, they are created but not started
-	if launchInput.SkipLaunch {
-		return lm, nil
+	if lm.skipLaunch {
+		return nil
 	}
 
 	// Roll up as fast as possible when using immediate strategy
 	if md.strategy == "immediate" {
-		return lm, nil
+		return nil
 	}
 
 	// Otherwise wait for the machine to start
 	if err := md.doSmokeChecks(ctx, lm, true); err != nil {
-		return nil, err
+		return err
 	}
 
 	// And wait (or not) for successful health checks
@@ -1528,14 +1463,14 @@ func (md *machineDeployment) spawnMachineInGroup(ctx context.Context, groupName 
 		if err := lm.WaitForState(ctx, fly.MachineStateStarted, md.waitTimeout, machine.WithJustCreated()); err != nil {
 			err = suggestChangeWaitTimeout(err, "wait-timeout")
 
-			return nil, err
+			return err
 		}
 
 		if err := lm.WaitForHealthchecksToPass(ctx, md.waitTimeout); err != nil {
 			md.warnAboutIncorrectListenAddress(ctx, lm)
 			err = suggestChangeWaitTimeout(err, "wait-timeout")
 
-			return nil, err
+			return err
 		}
 
 		statuslogger.LogfStatus(ctx,
@@ -1548,7 +1483,7 @@ func (md *machineDeployment) spawnMachineInGroup(ctx context.Context, groupName 
 
 	md.warnAboutIncorrectListenAddress(ctx, lm)
 
-	return lm, nil
+	return nil
 }
 
 // resolveProcessGroupChanges returns a diff between machines

@@ -14,6 +14,8 @@ import (
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
+	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -24,14 +26,22 @@ func TestGroupLaunchOutcome(t *testing.T) {
 		"wrong release", "failed", "clone", "unreachable", "cancel", "rejected", "unavailable",
 		"legacy list", "legacy get", "legacy changed", "conflicting version", "missing version",
 		"transient list", "transient get", "changed after retry", "read timeout", "forbidden list", "forbidden get",
+		"standby", "standby starting", "ordinary stopped", "host pending", "host unknown", "stopped under lease", "changed under lease", "lease read transient", "slow create", "lease conflict", "lease changed", "lease refused", "release failed",
+		"canary delayed", "canary gateway", "canary clone", "canary marker", "canary cleanup error", "canary failed check", "canary canceled", "canary failed", "canary lost lease", "canary expired lease", "canary pending", "canary slow start", "canary changed under lease",
 	} {
 		t.Run(tc, func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
+			run := func(t *testing.T) {
 				ios, _, _, _ := iostreams.Test()
 				ctx, cancel := context.WithCancel(iostreams.NewContext(t.Context(), ios))
 				defer cancel()
 				var m fly.Machine
 				posts, lists, gets := 0, 0, 0
+				grants, releases, destroys, renewals := 0, 0, 0, 0
+				canary := strings.HasPrefix(tc, "canary ")
+				nonce := "owned"
+				lease := func() *fly.MachineLease {
+					return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: nonce, Version: "v", ExpiresAt: time.Now().Add(13 * time.Second).Unix()}}
+				}
 				client, err := flaps.NewWithOptions(ctx, flaps.NewClientOpts{Transport: updateOutcomeRoundTripFunc(func(req *http.Request) (*http.Response, error) {
 					reply := func(v any) (*http.Response, error) {
 						b, err := json.Marshal(v)
@@ -48,12 +58,88 @@ func TestGroupLaunchOutcome(t *testing.T) {
 						return resp, nil
 					}
 					switch {
-					case req.Method == "POST":
+					case strings.HasSuffix(req.URL.Path, "/machines/m/lease"):
+						switch req.Method {
+						case "POST":
+							if values := req.Header[flaps.NonceHeader]; len(values) == 1 && values[0] == nonce {
+								renewals++
+								live := lease()
+								if tc == "canary lost lease" {
+									live.Data.Nonce = "someone-else"
+								}
+								if tc == "canary expired lease" {
+									live.Data.ExpiresAt = time.Now().Unix()
+								}
+
+								return reply(live)
+							}
+							grants++
+							require.Equal(t, []string{""}, req.Header[flaps.NonceHeader])
+							if tc == "lease conflict" && grants == 1 {
+								resp := machineResponse(req, "{\"error\":\"lease currently held\"}")
+								resp.StatusCode = 409
+								return resp, nil
+							}
+							if tc == "lease refused" {
+								return fail(403)
+							}
+							grant := lease()
+							if tc == "lease changed" {
+								grant.Data.Version = "v2"
+							}
+
+							return reply(grant)
+						case "DELETE":
+							releases++
+							require.Equal(t, []string{nonce}, req.Header[flaps.NonceHeader])
+							if tc == "release failed" {
+								return fail(403)
+							}
+
+							return reply(nil)
+						}
+
+						return fail(405)
+					case req.Method == "DELETE" && strings.HasSuffix(req.URL.Path, "/machines/m"):
+						destroys++
+						require.True(t, canary)
+						require.NoError(t, req.Context().Err())
+						require.Equal(t, []string{nonce}, req.Header[flaps.NonceHeader])
+						require.Equal(t, "true", req.URL.Query().Get("kill"))
+						if tc == "canary cleanup error" {
+							return fail(403)
+						}
+
+						return reply(nil)
+					case req.Method == "GET" && strings.HasSuffix(req.URL.Path, "/machines/m/wait"):
+						require.Equal(t, "canary failed check", tc)
+						cancel()
+						return fail(403)
+					case req.Method == "POST" && strings.HasSuffix(req.URL.Path, "/machines"):
 						posts++
 						var input fly.LaunchMachineInput
 						require.NoError(t, json.NewDecoder(req.Body).Decode(&input))
 						require.NotEmpty(t, input.Name)
 						m = fly.Machine{ID: "m", Name: input.Name, Version: "v", InstanceID: "v", State: "started", HostStatus: fly.HostStatusOk, Config: input.Config}
+						if canary {
+							require.Equal(t, "true", input.Config.Metadata["fly_canary"])
+						}
+						if tc == "canary gateway" {
+							return fail(503)
+						}
+						if tc == "canary canceled" {
+							cancel()
+							return nil, context.Canceled
+						}
+						if tc == "slow create" {
+							time.Sleep(3 * time.Second)
+							m.LeaseNonce = nonce
+							return reply(m)
+						}
+						if tc == "canary failed check" {
+							m.LeaseNonce = nonce
+							return reply(m)
+						}
 						if tc == "fast" {
 							return reply(m)
 						}
@@ -93,7 +179,19 @@ func TestGroupLaunchOutcome(t *testing.T) {
 							return reply([]fly.Machine{})
 						case tc == "duplicate":
 							return reply([]fly.Machine{m, m})
-						case tc == "clone":
+						case tc == "standby" && lists == 1:
+							m.State = fly.MachineStateCreated
+						case tc == "standby" || tc == "ordinary stopped":
+							m.State = fly.MachineStateStopped
+						case tc == "canary delayed" && lists == 1:
+							return reply([]fly.Machine{})
+						case tc == "canary pending" || tc == "canary slow start":
+							m.State = "starting"
+						case tc == "canary failed":
+							m.State = "failed"
+						case tc == "canary marker":
+							delete(m.Config.Metadata, "fly_canary")
+						case tc == "clone" || tc == "canary clone":
 							m.Name = "cloned-machine"
 						case tc == "other attempt":
 							m.Config.Metadata[deployUpdateIDMetadataKey] = "other"
@@ -109,6 +207,22 @@ func TestGroupLaunchOutcome(t *testing.T) {
 					case req.Method == "GET" && strings.HasSuffix(req.URL.Path, "/machines/m"):
 						gets++
 						switch tc {
+						case "canary slow start":
+							if gets >= 17 {
+								m.State = fly.MachineStateStarted
+							}
+						case "stopped under lease":
+							if grants > 0 {
+								m.State = fly.MachineStateStopped
+							}
+						case "changed under lease", "canary changed under lease":
+							if grants > 0 {
+								m.Version, m.InstanceID = "other", "other"
+							}
+						case "lease read transient":
+							if gets == 2 {
+								return fail(500)
+							}
 						case "legacy get":
 							m.Version = ""
 						case "legacy changed":
@@ -126,8 +240,16 @@ func TestGroupLaunchOutcome(t *testing.T) {
 							m.InstanceID = "other"
 						case "wrong release":
 							m.Config.Metadata[fly.MachineConfigMetadataKeyFlyReleaseId] = "other"
-						case "unreachable":
+						case "host pending":
+							if gets == 1 {
+								pending := m
+								pending.HostStatus = fly.HostStatusUnknown
+								return reply(pending)
+							}
+						case "host unknown":
 							m.HostStatus = fly.HostStatusUnknown
+						case "unreachable":
+							m.HostStatus = fly.HostStatusUnreachable
 						}
 						m.LeaseNonce = "not-ours"
 
@@ -139,23 +261,93 @@ func TestGroupLaunchOutcome(t *testing.T) {
 				})})
 				require.NoError(t, err)
 				md := &machineDeployment{app: &flaps.App{Name: "acme"}, appConfig: &appconfig.Config{AppName: "acme"}, img: "example.invalid/app:fixture", io: ios, colorize: ios.ColorScheme(), strategy: "immediate", releaseId: "release", flapsClient: client, waitTimeout: 5 * time.Second}
+				if tc == "canary slow start" {
+					md.waitTimeout = time.Minute
+				}
 				start := time.Now()
-				err = md.deployCreateMachinesForGroups(ctx, ProcessGroupsDiff{groupsNeedingMachines: map[string]bool{"app": true}})
+				if strings.HasPrefix(tc, "standby") {
+					input, buildErr := md.launchInputForLaunch("app", nil)
+					require.NoError(t, buildErr)
+					input.SkipLaunch = true
+					input.LeaseTTL = 2
+					var got *fly.Machine
+					got, err = md.launchGroupMachine(ctx, *input)
+					if err == nil {
+						require.Equal(t, fly.MachineStateStopped, got.State)
+						require.Equal(t, nonce, got.LeaseNonce)
+					}
+				} else if canary {
+					md.strategy = "canary"
+					md.machineSet = machine.NewMachineSet(client, ios, md.app.Name, nil, false)
+					md.skipSmokeChecks = true
+					md.skipHealthChecks = tc != "canary failed check"
+					err = md.deployCanaryMachines(flapsutil.NewContextWithClient(ctx, client))
+				} else {
+					err = md.deployCreateMachinesForGroups(ctx, ProcessGroupsDiff{groupsNeedingMachines: map[string]bool{"app": true}})
+				}
 				require.Equal(t, 1, posts)
 				require.LessOrEqual(t, time.Since(start), md.waitTimeout)
 				switch tc {
+				case "standby":
+					require.NoError(t, err)
+					require.Equal(t, 2, lists)
+				case "canary slow start":
+					require.NoError(t, err)
+					require.GreaterOrEqual(t, renewals, 2)
+					require.Equal(t, 1, destroys)
+				case "canary delayed", "canary gateway":
+					require.NoError(t, err)
+					require.Equal(t, 1, destroys)
+					require.Equal(t, 1, grants)
+					require.Zero(t, releases)
+				case "canary cleanup error", "canary failed check", "canary canceled", "canary failed", "canary pending":
+					require.Error(t, err)
+					require.Equal(t, 1, destroys)
+					if tc == "canary canceled" {
+						require.ErrorIs(t, err, context.Canceled)
+					}
+				case "canary clone", "canary marker", "canary lost lease", "canary expired lease", "canary changed under lease":
+					require.Error(t, err)
+					require.Zero(t, destroys)
+				case "slow create":
+					require.NoError(t, err)
+					require.Equal(t, 1, renewals)
+					require.Equal(t, 1, releases)
+				case "host pending", "lease conflict", "lease read transient":
+					require.NoError(t, err)
+					require.Equal(t, 1, releases)
+					if tc == "lease conflict" {
+						require.Equal(t, 2, grants)
+					} else {
+						require.GreaterOrEqual(t, gets, 2)
+					}
+				case "host unknown":
+					require.Error(t, err)
+					require.Greater(t, gets, 1)
+					require.Equal(t, md.waitTimeout, time.Since(start))
+				case "unreachable":
+					require.Error(t, err)
+					require.Equal(t, 1, gets)
+				case "lease changed", "release failed", "stopped under lease", "changed under lease":
+					require.Error(t, err)
+					require.Equal(t, 1, releases)
+				case "lease refused":
+					require.Error(t, err)
+					require.Zero(t, releases)
 				case "fast":
 					require.NoError(t, err)
 					require.Zero(t, lists)
 				case "delayed", "lost", "legacy list", "legacy get", "transient list":
 					require.NoError(t, err)
-					require.Equal(t, 1, gets)
+					require.Equal(t, 2, gets)
+					require.Equal(t, 1, grants)
+					require.Equal(t, 1, releases)
 					if tc == "delayed" || tc == "transient list" {
 						require.GreaterOrEqual(t, lists, 3)
 					}
 				case "transient get":
 					require.NoError(t, err)
-					require.Equal(t, 2, gets)
+					require.Equal(t, 3, gets)
 					require.Equal(t, 2, lists)
 				case "changed after retry":
 					require.Error(t, err)
@@ -182,7 +374,13 @@ func TestGroupLaunchOutcome(t *testing.T) {
 						require.Greater(t, lists, 1)
 					}
 				}
-			})
+			}
+			if tc == "canary failed check" {
+				// The real state waiter registers process signal handlers.
+				run(t)
+			} else {
+				synctest.Test(t, run)
+			}
 		})
 	}
 }
