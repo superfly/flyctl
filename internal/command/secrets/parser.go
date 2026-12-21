@@ -60,8 +60,8 @@ func parseSecrets(reader io.Reader) (map[string]string, error) {
 			} else {
 				if quoted, ok := cutQuotedComment(value); ok {
 					value = quoted
-				} else if l, _, ok := strings.Cut(value, "#"); ok && strings.Count(l, `"`)%2 == 0 {
-					value = strings.TrimRight(l, " \t")
+				} else {
+					value = trimUnquotedComment(value)
 				}
 				if len(value) >= 2 && strings.HasPrefix(value, `"`) && strings.HasSuffix(value, `"`) {
 					// Remove double quotes
@@ -132,4 +132,33 @@ func cutQuotedComment(value string) (string, bool) {
 	}
 
 	return quoted, true
+}
+
+// trimUnquotedComment keeps hashes inside paired double quotes (e.g. in JSON).
+// Remember the first possible comment until the closing quote confirms it's
+// part of the value. A lone quote shouldn't hide a trailing comment.
+func trimUnquotedComment(value string) string {
+	quoted := false
+	comment := -1
+	for i := 0; i < len(value); i++ {
+		switch value[i] {
+		case '\\':
+			i++ // Skip escaped quotes and backslashes without unescaping the value.
+		case '"':
+			quoted = !quoted
+			comment = -1
+		case '#':
+			if comment < 0 && (i == 0 || value[i-1] == ' ' || value[i-1] == '\t') {
+				comment = i
+			}
+		}
+		if comment >= 0 && !quoted {
+			break
+		}
+	}
+	if comment >= 0 {
+		return strings.TrimRight(value[:comment], " \t")
+	}
+
+	return value
 }
