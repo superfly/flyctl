@@ -430,6 +430,13 @@ func (md *machineDeployment) deployCanaryMachines(ctx context.Context) (err erro
 				firstLine, _, _ := strings.Cut(err.Error(), "\n")
 				statuslogger.LogfStatus(ctx, statuslogger.StatusFailure, "Failed to create canary machine: %s", firstLine)
 
+				// A sibling's failure can cancel us before we can lease a
+				// confirmed canary. Keep its ID and the reason cleanup failed.
+				if lm == nil && ctx.Err() != nil && !errors.Is(err, ctx.Err()) {
+					cleanupErrors[idx] = err
+					return ctx.Err()
+				}
+
 				return err
 			}
 
@@ -1404,7 +1411,7 @@ func (md *machineDeployment) createGroupMachine(ctx context.Context, groupName s
 	}
 	launchInput.LeaseTTL = int(ttl.Seconds())
 
-	m, err := md.launchGroupMachine(ctx, *launchInput)
+	m, recovered, err := md.launchGroupMachine(ctx, *launchInput)
 	if err != nil {
 		releaseMachineExists := md.releaseCommandMachine != nil && !md.releaseCommandMachine.IsEmpty()
 		err = fmt.Errorf("error creating a new machine: %w%s", err, machineLimitHint(err, options.limitAdvice, releaseMachineExists))
@@ -1416,6 +1423,7 @@ func (md *machineDeployment) createGroupMachine(ctx context.Context, groupName s
 	lm := &groupMachine{
 		LeasableMachine: machine.NewLeasableMachine(md.flapsClient, md.io, md.app.Name, m, false),
 		skipLaunch:      launchInput.SkipLaunch,
+		recovered:       recovered,
 		stopRefresh:     stop,
 	}
 	statuslogger.Logf(ctx, "Machine %s was created", md.colorize.Bold(lm.FormattedMachineId()))
@@ -1431,7 +1439,13 @@ func (md *machineDeployment) spawnMachineInGroup(ctx context.Context, groupName 
 	if lm != nil {
 		defer func() {
 			lm.stopRefresh()
-			err = errors.Join(err, releaseGroupLease(ctx, lm))
+			releaseErr := releaseGroupLease(ctx, lm)
+			if releaseErr != nil && !lm.recovered {
+				// A successful direct launch keeps its existing warning behavior.
+				terminal.Warnf("%v\n", releaseErr)
+				return
+			}
+			err = errors.Join(err, releaseErr)
 		}()
 	}
 	if err != nil {
