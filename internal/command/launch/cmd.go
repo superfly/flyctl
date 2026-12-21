@@ -180,6 +180,7 @@ skip those.`
 		},
 		flag.Bool{
 			Name:        "json",
+			Shorthand:   "j",
 			Description: "Generate configuration in JSON format",
 		},
 		flag.Bool{

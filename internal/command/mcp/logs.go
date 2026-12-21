@@ -37,6 +37,7 @@ unless you pass ` + "`--no-tail`" + `.
 		},
 		flag.Bool{
 			Name:        "json",
+			Shorthand:   "j",
 			Description: "Output in JSON format",
 		},
 		flag.Bool{

@@ -172,21 +172,12 @@ var nonKebabFlagAllowlist []string
 // shorthand for a standard flag, or a standard flag's shorthand used for
 // another flag.
 var nonStandardFlagAllowlist = []string{
-	"config save",
-	"launch",
-	"machine exec",
-	"machine place",
-	"machine stop",
-	"mcp inspect",
-	"mcp list",
-	"mcp logs",
-	"mcp proxy",
-	"mpg users create",
-	"mpg users set-role",
-	"postgres events list",
-	"postgres import",
-	"sprites file pull",
-	"sprites file push",
+	// Keep established script spellings even where a shorthand has another meaning elsewhere.
+	"mpg users create",     // -r for --role
+	"mpg users set-role",   // -r for --role
+	"postgres events list", // -o for --all and -e for --event
+	"sprites file pull",    // -r for --recursive
+	"sprites file push",    // -r for --recursive
 }
 
 // Runnable commands with no Example, or whose Example doesn't run them.
