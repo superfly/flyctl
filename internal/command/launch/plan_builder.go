@@ -334,15 +334,15 @@ func buildManifest(ctx context.Context, parentConfig *appconfig.Config, recovera
 // a blank directory still plans a database instead of silently dropping
 // the request.
 func planPostgres(ctx context.Context, lp *plan.LaunchPlan, planSource *launchPlanSource, srcInfo *scanner.SourceInfo, regionCode string) error {
-	// Force Postgres provisioning if --db flag is set. Values like
-	// --db=false normalize to "" and don't force anything; unrecognized
-	// values were already rejected by validatePostgresFlags.
-	dbFlag, dbFlagOK := plan.NormalizeDBFlag(flag.GetString(ctx, "db"))
+	rawDB := flag.GetString(ctx, "db")
+	dbFlag, dbFlagOK := plan.NormalizeDBFlag(rawDB)
 	if !dbFlagOK {
-		return fmt.Errorf("invalid value %q for --db flag", flag.GetString(ctx, "db"))
+		return fmt.Errorf("invalid value %q for --db flag", rawDB)
 	}
 
-	scannerWantsPostgres := srcInfo != nil && !flag.GetBool(ctx, "no-db") &&
+	// Only an omitted value leaves the choice to the scanner. An explicit
+	// false, no or 0 normalizes to "" but opts out just like --no-db.
+	scannerWantsPostgres := rawDB == "" && srcInfo != nil && !flag.GetBool(ctx, "no-db") &&
 		srcInfo.DatabaseDesired == scanner.DatabaseKindPostgres
 	if dbFlag == "" && !scannerWantsPostgres {
 		return nil
