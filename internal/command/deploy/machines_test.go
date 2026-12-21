@@ -67,6 +67,9 @@ func TestFractionalLeaseRetriesBeforeExpiry(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		requested := 2900 * time.Millisecond
 		duration := deploymentLeaseDuration(&requested)
+		delay := deploymentLeaseRefreshDelay(duration)
+		require.Equal(t, time.Second/3, delay)
+
 		// The Machines API grants a two-second lease for this request.
 		ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel()
@@ -74,14 +77,20 @@ func TestFractionalLeaseRetriesBeforeExpiry(t *testing.T) {
 		client := &mock.FlapsClient{
 			RefreshLeaseFunc: func(ctx context.Context, _, _ string, ttl *int, _ string) (*fly.MachineLease, error) {
 				assert.Equal(t, 2, *ttl)
+				if calls == 0 {
+					deadline, ok := ctx.Deadline()
+					assert.True(t, ok)
+					assert.Equal(t, time.Second, time.Until(deadline))
+				}
 				calls++
 				<-ctx.Done()
+
 				return nil, ctx.Err()
 			},
 		}
 		ios, _, _, _ := iostreams.Test()
 		lm := machine.NewLeasableMachine(client, ios, "app", &fly.Machine{ID: "m1", LeaseNonce: "held"}, false)
-		lm.StartBackgroundLeaseRefresh(ctx, duration, (duration-time.Second)/3)
+		lm.StartBackgroundLeaseRefresh(ctx, duration, delay)
 		<-ctx.Done()
 		synctest.Wait()
 		require.GreaterOrEqual(t, calls, 2, "the first stalled refresh left no time to retry")

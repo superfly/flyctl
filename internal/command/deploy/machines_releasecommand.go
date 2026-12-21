@@ -569,7 +569,7 @@ func (md *machineDeployment) startRecoveredReleaseCommandMachine(ctx, ownerCtx c
 func (md *machineDeployment) releaseCommandLeaseRefreshDelay() time.Duration {
 	delay := md.leaseDelayBetween
 	if delay <= 0 {
-		delay = (md.releaseCommandLeaseDuration() - time.Second) / 3
+		delay = deploymentLeaseRefreshDelay(md.releaseCommandLeaseDuration())
 	}
 
 	return delay

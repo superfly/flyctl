@@ -208,9 +208,13 @@ func deploymentLeaseDuration(requested *time.Duration) time.Duration {
 		return DefaultLeaseTtl
 	}
 
-	// Schedule refreshes against the whole-second TTL sent to the Machines API.
-	// Reserve at least one second for renewal before expiry.
-	return max(requested.Truncate(time.Second), 2*time.Second)
+	// Keep the full timeout for lease verification and recovery.
+	return max(*requested, 2*time.Second)
+}
+
+func deploymentLeaseRefreshDelay(duration time.Duration) time.Duration {
+	// The Machines API takes whole seconds. Reserve one second for renewal.
+	return (duration.Truncate(time.Second) - time.Second) / 3
 }
 
 func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ MachineDeployment, err error) {
@@ -286,8 +290,7 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 	}
 
 	leaseTimeout := deploymentLeaseDuration(args.LeaseTimeout)
-
-	leaseDelayBetween := (leaseTimeout - 1*time.Second) / 3
+	leaseDelayBetween := deploymentLeaseRefreshDelay(leaseTimeout)
 	if waitTimeout != DefaultWaitTimeout || leaseTimeout != DefaultLeaseTtl {
 		terminal.Infof("Using wait timeout: %s lease timeout: %s delay between lease refreshes: %s\n", waitTimeout, leaseTimeout, leaseDelayBetween)
 	}

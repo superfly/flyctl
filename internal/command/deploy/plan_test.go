@@ -1232,6 +1232,26 @@ func TestClearMachineLeaseBoundsEachAttempt(t *testing.T) {
 	})
 }
 
+func TestVerifyRollingLeasesKeepsFractionalTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		requested := 2900 * time.Millisecond
+		m := &fly.Machine{ID: "m1", Version: "v1", LeaseNonce: "held", HostStatus: fly.HostStatusOk}
+		client := &mock.FlapsClient{
+			FindLeaseFunc: func(ctx context.Context, _, _ string) (*fly.MachineLease, error) {
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(2500 * time.Millisecond):
+					return &fly.MachineLease{Data: &fly.MachineLeaseData{Version: m.Version, Nonce: m.LeaseNonce}}, nil
+				}
+			},
+		}
+		md := &machineDeployment{flapsClient: client, app: &flaps.App{Name: "app"}, leaseTimeout: deploymentLeaseDuration(&requested)}
+		pairs := []machinePairing{{plannedID: m.ID, oldMachine: m, newMachine: m}}
+		require.NoError(t, md.verifyRollingLeases(t.Context(), pairs, 1))
+	})
+}
+
 func TestVerifyRollingLeasesDuringStagedReplacement(t *testing.T) {
 	original := &fly.Machine{ID: "original", LeaseNonce: "held"}
 	sibling := &fly.Machine{ID: "sibling", LeaseNonce: "held"}
