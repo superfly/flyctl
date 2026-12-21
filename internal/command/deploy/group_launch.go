@@ -1,0 +1,335 @@
+package deploy
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"time"
+
+	"github.com/oklog/ulid/v2"
+	fly "github.com/superfly/fly-go"
+	"github.com/superfly/fly-go/flaps"
+	machcmd "github.com/superfly/flyctl/internal/command/machine"
+	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/haikunator"
+	"github.com/superfly/flyctl/internal/machine"
+)
+
+type groupMachine struct {
+	machine.LeasableMachine
+	skipLaunch  bool
+	recovered   bool
+	stopRefresh context.CancelFunc
+}
+
+// A create can outlive its response. Tag one attempt and never replay the POST.
+// A confirmed canary is returned even on failure so the caller can clean it up.
+func (md *machineDeployment) launchGroupMachine(ctx context.Context, input fly.LaunchMachineInput) (m *fly.Machine, recovered bool, err error) {
+	if err := ctx.Err(); err != nil {
+		return nil, false, err
+	}
+
+	// Cloning copies the config, including its metadata, but not the name.
+	if input.Name == "" {
+		input.Name = haikunator.Haikunator().Build()
+	}
+	meta := input.Config.Metadata
+	meta[deployUpdateIDMetadataKey] = ulid.Make().String()
+	started := time.Now()
+	created, err := md.flapsClient.Launch(fly.WithoutHTTPRetries(ctx), md.app.Name, input)
+	canary := meta["fly_canary"] == "true"
+	if err == nil {
+		// The grant starts on the host before the launch response is sent.
+		// Renew a slow response before relying on its nonce for checks.
+		if created != nil && created.LeaseNonce != "" && time.Since(started) >= (time.Duration(input.LeaseTTL)*time.Second-time.Second)/3 {
+			if _, err := md.renewGroupLease(ctx, created); err != nil {
+				return created, false, err
+			}
+		}
+
+		return created, false, ctx.Err()
+	}
+	// net/http can return the errgroup's cancellation cause. A sibling's
+	// rejection says nothing about whether this canary was created.
+	if ctx.Err() != nil && errors.Is(err, context.Cause(ctx)) {
+		err = ctx.Err()
+	}
+	if !machineWriteOutcomeUnknown(err) || md.waitTimeout <= 0 || (!canary && !transientGroupError(err)) {
+		return nil, false, err
+	}
+
+	m, err = md.recoverGroupMachine(ctx, input, err)
+
+	return m, true, err
+}
+
+func (md *machineDeployment) recoverGroupMachine(ctx context.Context, input fly.LaunchMachineInput, launchErr error) (*fly.Machine, error) {
+	meta := input.Config.Metadata
+	tag, canary := meta[deployUpdateIDMetadataKey], meta["fly_canary"] == "true"
+	// Only discovery and lease acquisition can outlive a canceled canary.
+	// Readiness uses the caller's remaining wait budget, including discovery.
+	wait, stopWait := context.WithTimeout(ctx, md.waitTimeout)
+	defer stopWait()
+	parent := ctx
+	if canary {
+		// A sibling can fail after the create committed. Finish identifying the
+		// canary for cleanup, but never resume a canceled deployment.
+		parent = context.WithoutCancel(ctx)
+	}
+	lookup, cancel := context.WithTimeout(parent, min(md.waitTimeout, time.Minute))
+	defer cancel()
+	match := func(m *fly.Machine) bool {
+		// Older responses have only instance_id. If both are present they must agree.
+		return m != nil && m.ID != "" && m.Name == input.Name && m.InstanceID != "" &&
+			(m.Version == "" || m.InstanceID == m.Version) &&
+			m.GetMetadataByKey(deployUpdateIDMetadataKey) == tag &&
+			m.GetMetadataByKey("fly_canary") == meta["fly_canary"] &&
+			m.GetMetadataByKey(fly.MachineConfigMetadataKeyFlyReleaseId) == md.releaseId &&
+			m.ProcessGroup() == meta[fly.MachineConfigMetadataKeyFlyProcessGroup]
+	}
+	target := fly.MachineStateStarted
+	if input.SkipLaunch {
+		target = fly.MachineStateStopped
+	}
+	found := md.findGroupMachine(lookup, tag, target, canary, match)
+	if found == nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("could not confirm Machine %s for launch %s: %w", input.Name, tag, launchErr)
+	}
+
+	// Only the original response could prove ownership of the create lease.
+	// Wait out that short grant and acquire our own on the same version.
+	lease, leaseErr := md.groupLease(lookup, found.ID, "")
+	if leaseErr != nil {
+		return nil, fmt.Errorf("acquire lease on recovered Machine %s: %w", found.ID, leaseErr)
+	}
+	if lease == nil || lease.Status != "success" || lease.Data == nil || lease.Data.Nonce == "" {
+		return nil, fmt.Errorf("missing lease on recovered Machine %s", found.ID)
+	}
+	owned := *found
+	owned.Version, owned.LeaseNonce = found.InstanceID, lease.Data.Nonce
+	if lease.Data.Version != owned.Version || lease.Data.ExpiresAt <= time.Now().Unix() {
+		lm := machine.NewLeasableMachine(md.flapsClient, md.io, md.app.Name, &owned, false)
+		return nil, errors.Join(fmt.Errorf("could not verify lease for recovered Machine %s at version %s", owned.ID, owned.Version), releaseGroupLease(ctx, lm))
+	}
+
+	// The Machine could have stopped or changed while the lease was held.
+	// Keep cleanup ownership even when the new state fails the deployment.
+	deadline := time.Unix(lease.Data.ExpiresAt, 0).Add(-time.Second)
+	for wait.Err() == nil {
+		if time.Until(deadline) <= DefaultLeaseTtl/3 {
+			deadline, leaseErr = md.renewGroupLease(wait, &owned)
+			if leaseErr != nil {
+				return &owned, leaseErr
+			}
+		}
+		read, stop := context.WithDeadline(wait, deadline)
+		fresh, readErr := md.flapsClient.Get(read, md.app.Name, owned.ID)
+		stop()
+		if readErr == nil {
+			if !match(fresh) || fresh.ID != owned.ID || fresh.InstanceID != owned.Version {
+				lm := machine.NewLeasableMachine(md.flapsClient, md.io, md.app.Name, &owned, false)
+				return nil, errors.Join(fmt.Errorf("Machine %s changed after lease acquisition", owned.ID), releaseGroupLease(ctx, lm))
+			}
+			if fresh.HostStatus == fly.HostStatusOk && fresh.State == target && wait.Err() == nil && time.Until(deadline) > 0 {
+				// A slow Get can leave too little time for the first background refresh.
+				if time.Until(deadline) <= DefaultLeaseTtl/3 {
+					if _, err := md.renewGroupLease(wait, &owned); err != nil {
+						return &owned, err
+					}
+				}
+				ready := *fresh
+				ready.Version, ready.LeaseNonce = owned.Version, owned.LeaseNonce
+
+				return &ready, ctx.Err()
+			}
+			if fresh.HostStatus == fly.HostStatusUnreachable || (fresh.HostStatus != fly.HostStatusUnknown && !launchPending(fresh.State, target)) {
+				break
+			}
+		} else if read.Err() != context.DeadlineExceeded && !retryGroupMachineLookup(readErr) {
+			break
+		}
+		// net/http can report a canceled request when only the read deadline
+		// elapsed. Renew before waiting again if the grant is about to expire.
+		if time.Until(deadline) <= time.Second {
+			continue
+		}
+		select {
+		case <-wait.Done():
+		case <-time.After(time.Second):
+		}
+	}
+
+	if ctx.Err() != nil {
+		return &owned, ctx.Err()
+	}
+
+	return &owned, fmt.Errorf("could not confirm %s Machine %s under lease: %w", target, owned.ID, launchErr)
+}
+
+func launchPending(state, target string) bool {
+	return state == "pending" || state == fly.MachineStateCreated || (target == fly.MachineStateStarted && state == "starting")
+}
+
+func transientGroupError(err error) bool {
+	// A permanent 4xx may mention a transport error such as EOF in its body.
+	var response *flaps.FlapsError
+	if errors.As(err, &response) && response.ResponseStatusCode/100 == 4 {
+		return response.ResponseStatusCode == http.StatusRequestTimeout || response.ResponseStatusCode == http.StatusTooManyRequests
+	}
+	var networkErr net.Error
+
+	return (errors.As(err, &networkErr) && networkErr.Timeout()) || flapsutil.IsTransientFlapsError(err)
+}
+
+// A replica can briefly miss a just-created Machine even after List found it.
+func retryGroupMachineLookup(err error) bool {
+	var response *flaps.FlapsError
+
+	return transientGroupError(err) || (errors.As(err, &response) &&
+		response.ResponseStatusCode == http.StatusNotFound && response.Error() == "machine not found")
+}
+
+func (md *machineDeployment) findGroupMachine(ctx context.Context, tag, target string, canary bool, match func(*fly.Machine) bool) *fly.Machine {
+	query := url.Values{"metadata." + deployUpdateIDMetadataKey: {tag}}.Encode()
+	next := time.NewTimer(0)
+	defer next.Stop()
+	var id, instance string
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-next.C:
+		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		next.Reset(time.Second)
+		machines, err := md.flapsClient.List(ctx, md.app.Name, query)
+		if transientGroupError(err) {
+			continue
+		}
+		if err != nil || ctx.Err() != nil || len(machines) > 1 {
+			return nil
+		}
+		if len(machines) == 0 {
+			if id != "" {
+				return nil
+			}
+			continue
+		}
+		m := machines[0]
+		if !match(m) || (id != "" && (id != m.ID || instance != m.InstanceID)) {
+			return nil
+		}
+		id, instance = m.ID, m.InstanceID
+		fresh, err := md.flapsClient.Get(ctx, md.app.Name, id)
+		if retryGroupMachineLookup(err) {
+			continue
+		}
+		if err != nil || ctx.Err() != nil || !match(fresh) || fresh.ID != id || fresh.InstanceID != instance {
+			return nil
+		}
+		// Once identity is known, wait for startup and host health under lease.
+		if !canary && (fresh.HostStatus == fly.HostStatusUnreachable ||
+			(fresh.State != target && !launchPending(fresh.State, target))) {
+			return nil
+		}
+
+		return fresh
+	}
+}
+
+func releaseGroupLease(ctx context.Context, lm machine.LeasableMachine) error {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	if err := lm.ReleaseLease(fly.WithoutHTTPRetries(cleanup)); err != nil && !isReleaseCommandNotFound(err) {
+		return fmt.Errorf("release lease on Machine %s: %w", lm.Machine().ID, err)
+	}
+
+	return nil
+}
+
+// A lost lease response can leave a live grant. An empty nonce can only
+// acquire a free lease, so wait out conflicts without adopting a read nonce.
+// Reserve time for a second acquisition and confirmation within the lookup.
+func (md *machineDeployment) groupLease(ctx context.Context, id, nonce string) (*fly.MachineLease, error) {
+	if nonce != "" {
+		// Direct launches can renew outside the bounded recovery lookup.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+	}
+	deadline, _ := ctx.Deadline()
+	ttl := int(DefaultLeaseTtl.Seconds())
+	for ctx.Err() == nil {
+		if nonce == "" {
+			ttl = min(ttl, max(2, int(time.Until(deadline)/(3*time.Second))))
+		}
+		attempt, cancel := context.WithTimeout(ctx, time.Duration(min(5, ttl))*time.Second)
+		grant, err := md.flapsClient.RefreshLease(fly.WithoutHTTPRetries(attempt), md.app.Name, id, &ttl, nonce)
+		cancel()
+		conflict := nonce == "" && isReleaseCommandLeaseConflict(err)
+		if !conflict && !retryGroupMachineLookup(err) {
+			return grant, err
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+
+	return nil, ctx.Err()
+}
+
+// Refresh only a grant obtained from a successful create or lease request.
+// Matching the returned version also catches a change during a slow create.
+func (md *machineDeployment) renewGroupLease(ctx context.Context, m *fly.Machine) (time.Time, error) {
+	if m.LeaseNonce == "" {
+		return time.Time{}, fmt.Errorf("missing lease on Machine %s", m.ID)
+	}
+	grant, err := md.groupLease(ctx, m.ID, m.LeaseNonce)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("refresh lease on Machine %s: %w", m.ID, err)
+	}
+	version := m.Version
+	if version == "" {
+		version = m.InstanceID
+	}
+	if version == "" || grant == nil || grant.Status != "success" || grant.Data == nil || grant.Data.Nonce != m.LeaseNonce || grant.Data.Version != version {
+		return time.Time{}, fmt.Errorf("lease or version changed on Machine %s", m.ID)
+	}
+	deadline := time.Unix(grant.Data.ExpiresAt, 0).Add(-time.Second)
+	if !deadline.After(time.Now()) {
+		return time.Time{}, fmt.Errorf("lease expired on Machine %s", m.ID)
+	}
+
+	return deadline, nil
+}
+
+func (md *machineDeployment) cleanupCanary(ctx context.Context, lm *groupMachine) (err error) {
+	lm.stopRefresh()
+	defer func() { err = errors.Join(err, releaseGroupLease(ctx, lm)) }()
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer cancel()
+	m := lm.Machine()
+	// An expired nonce alone does not fence a delete. Renew the same version
+	// and bound the request by the remaining lifetime of the verified lease.
+	deadline, err := md.renewGroupLease(cleanup, m)
+	if err != nil {
+		return fmt.Errorf("could not verify lease before removing canary Machine %s: %w", m.ID, err)
+	}
+	remove, stop := context.WithDeadline(fly.WithoutHTTPRetries(cleanup), deadline)
+	defer stop()
+	if err := machcmd.Destroy(remove, md.app.Name, m, true); err != nil {
+		return fmt.Errorf("remove canary Machine %s: %w", m.ID, err)
+	}
+	lm.MarkDestroyed()
+
+	return nil
+}

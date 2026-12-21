@@ -296,6 +296,13 @@ func (m *mockFlapsClient) Get(ctx context.Context, appName, machineID string) (*
 	m.mu.Lock()
 	getFn := m.GetFunc
 	breakGet := m.breakGet
+	var version string
+	for _, created := range m.machines {
+		if created != nil && created.ID == machineID && created.GetMetadataByKey("fly_canary") == "true" {
+			version = created.Version
+			break
+		}
+	}
 	m.mu.Unlock()
 
 	if getFn != nil {
@@ -312,7 +319,7 @@ func (m *mockFlapsClient) Get(ctx context.Context, appName, machineID string) (*
 	// unhealthyGet. Health-check loops exit on all-passing; setting Critical
 	// keeps them polling until the strategy's timeout fires.
 	return &fly.Machine{
-		ID: machineID, State: fly.MachineStateStarted,
+		ID: machineID, Version: version, InstanceID: version, State: fly.MachineStateStarted,
 		Checks: []*fly.MachineCheckStatus{
 			{Name: "check1", Status: status},
 		},
@@ -460,6 +467,10 @@ func (m *mockFlapsClient) Launch(ctx context.Context, appName string, builder fl
 			},
 		},
 	}
+	if metadata["fly_canary"] == "true" {
+		created.Version = fmt.Sprintf("v%d", m.nextMachineID)
+		created.InstanceID = created.Version
+	}
 	m.machines = append(m.machines, created)
 
 	if m.launchSilentSuccessFailures > 0 {
@@ -564,11 +575,18 @@ func (m *mockFlapsClient) RefreshLease(ctx context.Context, appName, machineID s
 		m.leases = make(map[string]struct{})
 	}
 	m.leases[machineID] = struct{}{}
+	data := &fly.MachineLeaseData{Nonce: nonce}
+	if ttl != nil {
+		data.ExpiresAt = time.Now().Add(time.Duration(*ttl) * time.Second).Unix()
+	}
+	for _, created := range m.machines {
+		if created != nil && created.ID == machineID {
+			data.Version = created.Version
+			break
+		}
+	}
 
-	return &fly.MachineLease{
-		Status: "success",
-		Data:   &fly.MachineLeaseData{Nonce: nonce},
-	}, nil
+	return &fly.MachineLease{Status: "success", Data: data}, nil
 }
 
 func (m *mockFlapsClient) ReleaseLease(ctx context.Context, appName, machineID, nonce string) error {

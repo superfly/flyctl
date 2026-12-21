@@ -394,7 +394,8 @@ func (md *machineDeployment) deployCanaryMachines(ctx context.Context) (err erro
 	sl := statuslogger.Create(ctx, total, true)
 	defer sl.Destroy(false)
 
-	errors, ctx := errgroup.WithContext(ctx)
+	g, ctx := errgroup.WithContext(ctx)
+	cleanupErrors := make([]error, total)
 
 	for idx, name := range groupsInConfig {
 		ctx := statuslogger.NewContext(ctx, sl.Line(idx))
@@ -407,29 +408,37 @@ func (md *machineDeployment) deployCanaryMachines(ctx context.Context) (err erro
 		// variable name shadowing to make go-vet happy
 		name := name
 		idx := idx
-		errors.Go(func() error {
-			var err error
-			lm, err := md.spawnMachineInGroup(ctx, name,
+		g.Go(func() error {
+			lm, err := md.createGroupMachine(ctx, name,
 				withMeta(metadata{key: "fly_canary", value: "true"}),
 				withGuest(md.inferCanaryGuest(name)),
 				withDns(&fly.DNSConfig{SkipRegistration: true}),
 				withLimitAdvice(canaryLimitHint),
 			)
+			// An identified canary belongs to this deploy even when a check fails
+			// or another group cancels the deployment.
+			if lm != nil {
+				defer func() {
+					cleanupErrors[idx] = md.cleanupCanary(ctx, lm)
+				}()
+			}
+			if err == nil {
+				err = md.checkGroupMachine(ctx, lm)
+			}
 			if err != nil {
 				tracing.RecordError(ctx, span, err, "failed to provision canary machine")
 				firstLine, _, _ := strings.Cut(err.Error(), "\n")
 				statuslogger.LogfStatus(ctx, statuslogger.StatusFailure, "Failed to create canary machine: %s", firstLine)
 
+				// A sibling's failure can cancel us before we can lease a
+				// confirmed canary. Keep its ID and the reason cleanup failed.
+				if lm == nil && ctx.Err() != nil && !errors.Is(err, ctx.Err()) {
+					cleanupErrors[idx] = err
+					return ctx.Err()
+				}
+
 				return err
 			}
-
-			defer func() {
-				if err == nil {
-					if destroyErr := machcmd.Destroy(ctx, md.app.Name, lm.Machine(), true); destroyErr != nil {
-						err = destroyErr
-					}
-				}
-			}()
 
 			if err = md.runTestMachines(ctx, lm.Machine(), sl.Line(idx)); err != nil {
 				tracing.RecordError(ctx, span, err, "failed to run test machine for canary machine")
@@ -443,11 +452,10 @@ func (md *machineDeployment) deployCanaryMachines(ctx context.Context) (err erro
 		})
 	}
 
-	if err := errors.Wait(); err != nil {
-		return err
-	}
+	// Retain cleanup failures even if a sibling failed first.
+	err = g.Wait()
 
-	return nil
+	return errors.Join(err, errors.Join(cleanupErrors...))
 }
 
 // Create machines for new process groups
@@ -1375,7 +1383,7 @@ type metadata struct {
 	value string
 }
 
-func (md *machineDeployment) spawnMachineInGroup(ctx context.Context, groupName string, opts ...spawnOptionsFn) (machine.LeasableMachine, error) {
+func (md *machineDeployment) createGroupMachine(ctx context.Context, groupName string, opts ...spawnOptionsFn) (*groupMachine, error) {
 	var options spawnOptions
 	for _, opt := range opts {
 		opt(&options)
@@ -1394,35 +1402,73 @@ func (md *machineDeployment) spawnMachineInGroup(ctx context.Context, groupName 
 		launchInput.Config.DNS = options.dns
 	}
 
-	// Acquire a lease on the new machine to ensure external factors can't stop or update it
-	// while we wait for its state and/or health checks
-	launchInput.LeaseTTL = int(md.waitTimeout.Seconds())
+	// Keep the initial lease short enough to recover a lost response. Renew it
+	// during checks instead of leaving the Machine locked for --wait-timeout.
+	duration := deploymentLeaseDuration(&md.leaseTimeout)
+	ttl := min(duration, DefaultLeaseTtl)
+	if md.waitTimeout > 0 {
+		ttl = min(ttl, max(2*time.Second, md.waitTimeout/2))
+	}
+	launchInput.LeaseTTL = int(ttl.Seconds())
 
-	newMachineRaw, err := md.flapsClient.Launch(ctx, md.app.Name, *launchInput)
+	m, recovered, err := md.launchGroupMachine(ctx, *launchInput)
 	if err != nil {
-		// Only a release command Machine that still exists counts towards
-		// the limit: one that finished was destroyed and is no longer tracked.
 		releaseMachineExists := md.releaseCommandMachine != nil && !md.releaseCommandMachine.IsEmpty()
-		return nil, fmt.Errorf("error creating a new machine: %w%s", err, machineLimitHint(err, options.limitAdvice, releaseMachineExists))
+		err = fmt.Errorf("error creating a new machine: %w%s", err, machineLimitHint(err, options.limitAdvice, releaseMachineExists))
+		if m == nil {
+			return nil, err
+		}
+	}
+	refresh, stop := context.WithCancel(fly.WithoutHTTPRetries(ctx))
+	lm := &groupMachine{
+		LeasableMachine: machine.NewLeasableMachine(md.flapsClient, md.io, md.app.Name, m, false),
+		skipLaunch:      launchInput.SkipLaunch,
+		recovered:       recovered,
+		stopRefresh:     stop,
+	}
+	statuslogger.Logf(ctx, "Machine %s was created", md.colorize.Bold(lm.FormattedMachineId()))
+	if lm.HasLease() {
+		lm.StartBackgroundLeaseRefresh(refresh, duration, (ttl-time.Second)/3)
 	}
 
-	lm := machine.NewLeasableMachine(md.flapsClient, md.io, md.app.Name, newMachineRaw, false)
-	statuslogger.Logf(ctx, "Machine %s was created", md.colorize.Bold(lm.FormattedMachineId()))
-	defer releaseLease(ctx, lm)
+	return lm, err
+}
 
+func (md *machineDeployment) spawnMachineInGroup(ctx context.Context, groupName string, opts ...spawnOptionsFn) (_ machine.LeasableMachine, err error) {
+	lm, err := md.createGroupMachine(ctx, groupName, opts...)
+	if lm != nil {
+		defer func() {
+			lm.stopRefresh()
+			releaseErr := releaseGroupLease(ctx, lm)
+			if releaseErr != nil && !lm.recovered {
+				// A successful direct launch keeps its existing warning behavior.
+				terminal.Warnf("%v\n", releaseErr)
+				return
+			}
+			err = errors.Join(err, releaseErr)
+		}()
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	return lm.LeasableMachine, md.checkGroupMachine(ctx, lm)
+}
+
+func (md *machineDeployment) checkGroupMachine(ctx context.Context, lm *groupMachine) error {
 	// Don't wait for SkipLaunch machines, they are created but not started
-	if launchInput.SkipLaunch {
-		return lm, nil
+	if lm.skipLaunch {
+		return nil
 	}
 
 	// Roll up as fast as possible when using immediate strategy
 	if md.strategy == "immediate" {
-		return lm, nil
+		return nil
 	}
 
 	// Otherwise wait for the machine to start
 	if err := md.doSmokeChecks(ctx, lm, true); err != nil {
-		return nil, err
+		return err
 	}
 
 	// And wait (or not) for successful health checks
@@ -1431,14 +1477,14 @@ func (md *machineDeployment) spawnMachineInGroup(ctx context.Context, groupName 
 		if err := lm.WaitForState(ctx, fly.MachineStateStarted, md.waitTimeout, machine.WithJustCreated()); err != nil {
 			err = suggestChangeWaitTimeout(err, "wait-timeout")
 
-			return nil, err
+			return err
 		}
 
 		if err := lm.WaitForHealthchecksToPass(ctx, md.waitTimeout); err != nil {
 			md.warnAboutIncorrectListenAddress(ctx, lm)
 			err = suggestChangeWaitTimeout(err, "wait-timeout")
 
-			return nil, err
+			return err
 		}
 
 		statuslogger.LogfStatus(ctx,
@@ -1451,7 +1497,7 @@ func (md *machineDeployment) spawnMachineInGroup(ctx context.Context, groupName 
 
 	md.warnAboutIncorrectListenAddress(ctx, lm)
 
-	return lm, nil
+	return nil
 }
 
 // resolveProcessGroupChanges returns a diff between machines
