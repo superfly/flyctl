@@ -52,9 +52,10 @@ reach the stopped state unless you set ` + "`--wait-timeout`" + `, which waits a
 			Shorthand:   "s",
 			Description: "Override the Machine's configured stop signal (SIGINT if none is configured)",
 		},
-		flag.Int{
-			Name:        "timeout",
-			Description: "Seconds to wait before sending SIGKILL to the machine",
+		flag.Duration{
+			Name:             "timeout",
+			Description:      "Time to wait before sending SIGKILL to the machine (e.g. 30s; a bare number is seconds)",
+			AllowBareSeconds: true,
 		},
 		flag.Duration{
 			Name:        "wait-timeout",
@@ -72,7 +73,7 @@ func runMachineStop(ctx context.Context) (err error) {
 		io      = iostreams.FromContext(ctx)
 		args    = flag.Args(ctx)
 		signal  = flag.GetString(ctx, "signal")
-		timeout = flag.GetInt(ctx, "timeout")
+		timeout = int(flag.GetDuration(ctx, "timeout").Seconds())
 	)
 
 	machines, ctx, err := selectManyMachines(ctx, args)

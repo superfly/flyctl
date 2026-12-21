@@ -66,7 +66,6 @@ var missingJSONAllowlist = []string{
 	"machine restart",
 	"machine run",
 	"machine start",
-	"machine stop",
 	"machine suspend",
 	"machine uncordon",
 	"machine update",
@@ -174,7 +173,6 @@ var nonKebabFlagAllowlist []string
 var nonStandardFlagAllowlist = []string{
 	"config save",
 	"launch",
-	"machine exec",
 	"machine place",
 	"machine stop",
 	"mcp inspect",
@@ -185,8 +183,6 @@ var nonStandardFlagAllowlist = []string{
 	"mpg users set-role",
 	"postgres events list",
 	"postgres import",
-	"sprites file pull",
-	"sprites file push",
 }
 
 // Runnable commands with no Example, or whose Example doesn't run them.

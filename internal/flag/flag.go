@@ -4,6 +4,7 @@ package flag
 import (
 	"context"
 	"reflect"
+	"strconv"
 	"time"
 
 	"github.com/spf13/cobra"
@@ -286,14 +287,58 @@ type Duration struct {
 	EnvName     string
 	Hidden      bool
 	Aliases     []string
+	// AllowBareSeconds also accepts a bare integer, read as seconds, for
+	// flags that used to take seconds: --timeout 30 keeps working while
+	// --timeout 30s (and 2m) start working too.
+	AllowBareSeconds bool
 }
+
+// bareSecondsDuration is a pflag value for a duration that also accepts a
+// bare integer number of seconds.
+type bareSecondsDuration struct {
+	value *time.Duration
+}
+
+func (d bareSecondsDuration) String() string {
+	if d.value == nil {
+		return "0s"
+	}
+	return d.value.String()
+}
+
+func (d bareSecondsDuration) Set(s string) error {
+	if seconds, err := strconv.ParseInt(s, 10, 64); err == nil {
+		*d.value = time.Duration(seconds) * time.Second
+		return nil
+	}
+	parsed, err := time.ParseDuration(s)
+	if err != nil {
+		return err
+	}
+	*d.value = parsed
+	return nil
+}
+
+func (d bareSecondsDuration) Type() string { return "duration" }
+
+// Get lets pflag's GetDuration read the value back.
+func (d bareSecondsDuration) Get() interface{} { return *d.value }
 
 func (d Duration) addTo(cmd *cobra.Command) {
 	flags := cmd.Flags()
 
-	if d.Shorthand != "" {
+	switch {
+	case d.AllowBareSeconds:
+		value := d.Default
+		v := bareSecondsDuration{value: &value}
+		if d.Shorthand != "" {
+			flags.VarP(v, d.Name, d.Shorthand, d.Description)
+		} else {
+			flags.Var(v, d.Name, d.Description)
+		}
+	case d.Shorthand != "":
 		_ = flags.DurationP(d.Name, d.Shorthand, d.Default, d.Description)
-	} else {
+	default:
 		_ = flags.Duration(d.Name, d.Default, d.Description)
 	}
 
