@@ -60,7 +60,7 @@ func parseSecrets(reader io.Reader) (map[string]string, error) {
 			} else {
 				if quoted, ok := cutQuotedComment(value); ok {
 					value = quoted
-				} else if l, _, ok := strings.Cut(value, "#"); ok && strings.Count(l, `"`)%2 == 0 {
+				} else if l, ok := cutUnquotedComment(value); ok && strings.Count(l, `"`)%2 == 0 {
 					value = strings.TrimRight(l, " \t")
 				}
 				if len(value) >= 2 && strings.HasPrefix(value, `"`) && strings.HasSuffix(value, `"`) {
@@ -132,4 +132,16 @@ func cutQuotedComment(value string) (string, bool) {
 	}
 
 	return quoted, true
+}
+
+// cutUnquotedComment cuts at the first "#" that starts the value or follows a
+// space or tab, as dotenv does, so a "#" inside a password is kept.
+func cutUnquotedComment(value string) (string, bool) {
+	for i := 0; i < len(value); i++ {
+		if value[i] == '#' && (i == 0 || value[i-1] == ' ' || value[i-1] == '\t') {
+			return value[:i], true
+		}
+	}
+
+	return "", false
 }
