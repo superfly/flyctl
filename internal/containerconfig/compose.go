@@ -53,11 +53,14 @@ func (e *ComposeEnvironment) UnmarshalYAML(value *yaml.Node) error {
 			if item.Kind == yaml.AliasNode {
 				item = item.Alias
 			}
-			if item.Kind != yaml.ScalarNode || item.ShortTag() == "!!null" {
-				return fmt.Errorf("line %d: environment entries must be KEY=VALUE strings", item.Line)
+			if item.Kind != yaml.ScalarNode || item.ShortTag() != "!!str" {
+				return fmt.Errorf("line %d: environment entries must be KEY or KEY=VALUE strings", item.Line)
 			}
 			// A bare KEY is left empty, like KEY: with no value in the mapping form.
 			key, val, _ := strings.Cut(item.Value, "=")
+			if key == "" {
+				return fmt.Errorf("line %d: environment variable name cannot be empty", item.Line)
+			}
 			env[key] = val
 		}
 		*e = env

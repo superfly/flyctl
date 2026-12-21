@@ -113,12 +113,15 @@ func TestComposeEnvironmentForms(t *testing.T) {
 		})
 	}
 
-	for _, env := range []string{" FOO=bar", "\n      - {FOO: bar}", "\n      -"} {
+	for _, env := range []string{
+		" FOO=bar", "\n      - {FOO: bar}", "\n      -",
+		" [true]", " [42]", ` [""]`, " [=bad]",
+	} {
 		path := filepath.Join(t.TempDir(), "compose.yml")
 		data := "services:\n  web:\n    image: nginx\n    environment:" + env + "\n"
 		require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
 		var m fly.MachineConfig
-		require.ErrorContains(t, ParseComposeFileWithPath(&m, path), "environment")
+		require.ErrorContains(t, ParseComposeFileWithPath(&m, path), "environment", "input %q", env)
 	}
 }
 
