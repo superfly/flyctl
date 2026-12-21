@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"io"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -27,17 +29,20 @@ func TestGroupLaunchOutcome(t *testing.T) {
 		"legacy list", "legacy get", "legacy changed", "conflicting version", "missing version",
 		"transient list", "transient get", "changed after retry", "read timeout", "forbidden list", "forbidden get",
 		"standby", "standby starting", "ordinary stopped", "host pending", "host unknown", "stopped under lease", "changed under lease", "lease read transient", "slow create", "lease conflict", "lease changed", "lease refused", "release failed",
-		"canary delayed", "canary gateway", "canary clone", "canary marker", "canary cleanup error", "canary failed check", "canary canceled", "canary failed", "canary lost lease", "canary expired lease", "canary pending", "canary slow start", "canary changed under lease",
+		"canary lease transient", "canary lease timeout", "canary lease lost response", "canary lease stalled", "canary lease changed after retry",
+		"canary lease unavailable", "canary lease denied", "canary lease precondition", "canary renewal transient",
+		"canary delayed", "canary gateway", "canary rejected", "canary sibling rejection", "canary clone", "canary marker", "canary cleanup error", "canary failed check", "canary canceled", "canary failed", "canary lost lease", "canary expired lease", "canary pending", "canary slow start", "canary changed under lease",
 	} {
 		t.Run(tc, func(t *testing.T) {
 			run := func(t *testing.T) {
 				ios, _, _, _ := iostreams.Test()
-				ctx, cancel := context.WithCancel(iostreams.NewContext(t.Context(), ios))
-				defer cancel()
+				ctx, cancel := context.WithCancelCause(iostreams.NewContext(t.Context(), ios))
+				defer cancel(nil)
 				var m fly.Machine
 				posts, lists, gets := 0, 0, 0
 				grants, releases, destroys, renewals := 0, 0, 0, 0
 				canary := strings.HasPrefix(tc, "canary ")
+				var heldUntil time.Time
 				nonce := "owned"
 				lease := func() *fly.MachineLease {
 					return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: nonce, Version: "v", ExpiresAt: time.Now().Add(13 * time.Second).Unix()}}
@@ -63,6 +68,9 @@ func TestGroupLaunchOutcome(t *testing.T) {
 						case "POST":
 							if values := req.Header[flaps.NonceHeader]; len(values) == 1 && values[0] == nonce {
 								renewals++
+								if tc == "canary renewal transient" && renewals == 1 {
+									return fail(503)
+								}
 								live := lease()
 								if tc == "canary lost lease" {
 									live.Data.Nonce = "someone-else"
@@ -75,16 +83,43 @@ func TestGroupLaunchOutcome(t *testing.T) {
 							}
 							grants++
 							require.Equal(t, []string{""}, req.Header[flaps.NonceHeader])
-							if tc == "lease conflict" && grants == 1 {
+							switch tc {
+							case "canary lease lost response", "canary lease stalled":
+								if grants == 1 {
+									// The server committed a lease whose nonce was never returned.
+									ttl, err := strconv.Atoi(req.URL.Query().Get("ttl"))
+									require.NoError(t, err)
+									heldUntil = time.Now().Add(time.Duration(ttl) * time.Second)
+									if tc == "canary lease stalled" {
+										<-req.Context().Done()
+										return nil, req.Context().Err()
+									}
+
+									return nil, io.ErrUnexpectedEOF
+								}
+							case "canary lease transient", "canary lease changed after retry":
+								if grants == 1 {
+									return fail(503)
+								}
+							case "canary lease timeout":
+								if grants == 1 {
+									return nil, &net.DNSError{IsTimeout: true}
+								}
+							case "canary lease unavailable":
+								return fail(503)
+							case "canary lease precondition":
+								return fail(412)
+							}
+							if time.Now().Before(heldUntil) || (tc == "lease conflict" && grants == 1) {
 								resp := machineResponse(req, "{\"error\":\"lease currently held\"}")
 								resp.StatusCode = 409
 								return resp, nil
 							}
-							if tc == "lease refused" {
+							if tc == "lease refused" || tc == "canary lease denied" {
 								return fail(403)
 							}
 							grant := lease()
-							if tc == "lease changed" {
+							if tc == "lease changed" || tc == "canary lease changed after retry" {
 								grant.Data.Version = "v2"
 							}
 
@@ -113,7 +148,7 @@ func TestGroupLaunchOutcome(t *testing.T) {
 						return reply(nil)
 					case req.Method == "GET" && strings.HasSuffix(req.URL.Path, "/machines/m/wait"):
 						require.Equal(t, "canary failed check", tc)
-						cancel()
+						cancel(nil)
 						return fail(403)
 					case req.Method == "POST" && strings.HasSuffix(req.URL.Path, "/machines"):
 						posts++
@@ -127,8 +162,14 @@ func TestGroupLaunchOutcome(t *testing.T) {
 						if tc == "canary gateway" {
 							return fail(503)
 						}
+						if tc == "canary sibling rejection" {
+							// net/http can return the errgroup cancellation cause
+							// even though this request already committed.
+							cancel(&flaps.FlapsError{ResponseStatusCode: http.StatusUnprocessableEntity})
+							return nil, context.Cause(req.Context())
+						}
 						if tc == "canary canceled" {
-							cancel()
+							cancel(nil)
 							return nil, context.Canceled
 						}
 						if tc == "slow create" {
@@ -146,7 +187,7 @@ func TestGroupLaunchOutcome(t *testing.T) {
 						if tc == "lost" {
 							return nil, io.ErrUnexpectedEOF
 						}
-						if tc == "rejected" {
+						if tc == "rejected" || tc == "canary rejected" {
 							return fail(422)
 						}
 						if tc == "unavailable" {
@@ -173,7 +214,7 @@ func TestGroupLaunchOutcome(t *testing.T) {
 						case tc == "missing version":
 							m.Version, m.InstanceID = "", ""
 						case tc == "cancel":
-							cancel()
+							cancel(nil)
 							return reply([]fly.Machine{})
 						case tc == "absent" || tc == "unavailable" || tc == "delayed" && lists == 1:
 							return reply([]fly.Machine{})
@@ -291,6 +332,30 @@ func TestGroupLaunchOutcome(t *testing.T) {
 				case "standby":
 					require.NoError(t, err)
 					require.Equal(t, 2, lists)
+				case "canary lease transient", "canary lease timeout", "canary lease lost response", "canary lease stalled", "canary renewal transient":
+					require.NoError(t, err)
+					require.Equal(t, 1, destroys)
+					require.Zero(t, releases)
+					if tc == "canary renewal transient" {
+						require.Equal(t, 2, renewals)
+					} else {
+						require.GreaterOrEqual(t, grants, 2)
+						require.False(t, time.Now().Before(heldUntil))
+					}
+				case "canary lease unavailable":
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+					require.Equal(t, md.waitTimeout, time.Since(start))
+					require.Greater(t, grants, 1)
+					require.Zero(t, destroys+releases)
+				case "canary lease denied", "canary lease precondition":
+					require.Error(t, err)
+					require.Equal(t, 1, grants)
+					require.Zero(t, destroys+releases)
+				case "canary lease changed after retry":
+					require.Error(t, err)
+					require.Equal(t, 2, grants)
+					require.Equal(t, 1, releases)
+					require.Zero(t, destroys)
 				case "canary slow start":
 					require.NoError(t, err)
 					require.GreaterOrEqual(t, renewals, 2)
@@ -300,10 +365,10 @@ func TestGroupLaunchOutcome(t *testing.T) {
 					require.Equal(t, 1, destroys)
 					require.Equal(t, 1, grants)
 					require.Zero(t, releases)
-				case "canary cleanup error", "canary failed check", "canary canceled", "canary failed", "canary pending":
+				case "canary cleanup error", "canary failed check", "canary canceled", "canary sibling rejection", "canary failed", "canary pending":
 					require.Error(t, err)
 					require.Equal(t, 1, destroys)
-					if tc == "canary canceled" {
+					if tc == "canary canceled" || tc == "canary sibling rejection" {
 						require.ErrorIs(t, err, context.Canceled)
 					}
 				case "canary clone", "canary marker", "canary lost lease", "canary expired lease", "canary changed under lease":
@@ -365,7 +430,7 @@ func TestGroupLaunchOutcome(t *testing.T) {
 				case "cancel":
 					require.ErrorIs(t, err, context.Canceled)
 					require.Equal(t, 1, lists)
-				case "rejected":
+				case "rejected", "canary rejected":
 					require.Error(t, err)
 					require.Zero(t, lists)
 				default:

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"net/url"
 	"time"
@@ -26,6 +27,10 @@ type groupMachine struct {
 // A create can outlive its response. Tag one attempt and never replay the POST.
 // A confirmed canary is returned even on failure so the caller can clean it up.
 func (md *machineDeployment) launchGroupMachine(ctx context.Context, input fly.LaunchMachineInput) (*fly.Machine, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	// Cloning copies the config, including its metadata, but not the name.
 	if input.Name == "" {
 		input.Name = haikunator.Haikunator().Build()
@@ -46,6 +51,11 @@ func (md *machineDeployment) launchGroupMachine(ctx context.Context, input fly.L
 		}
 
 		return created, ctx.Err()
+	}
+	// net/http can return the errgroup's cancellation cause. A sibling's
+	// rejection says nothing about whether this canary was created.
+	if canary && ctx.Err() != nil && errors.Is(err, context.Cause(ctx)) {
+		err = ctx.Err()
 	}
 	if !machineWriteOutcomeUnknown(err) || md.waitTimeout <= 0 || (!canary && !flapsutil.IsTransientFlapsError(err)) {
 		return nil, err
@@ -82,7 +92,7 @@ func (md *machineDeployment) launchGroupMachine(ctx context.Context, input fly.L
 
 	// Only the original response could prove ownership of the create lease.
 	// Wait out that short grant and acquire our own on the same version.
-	lease, leaseErr := md.acquireLeaseAfterLostLaunch(lookup, found.ID, int(DefaultLeaseTtl.Seconds()))
+	lease, leaseErr := md.groupLease(lookup, found.ID, "")
 	if leaseErr != nil {
 		return nil, fmt.Errorf("acquire lease on recovered Machine %s: %w", found.ID, leaseErr)
 	}
@@ -122,7 +132,7 @@ func (md *machineDeployment) launchGroupMachine(ctx context.Context, input fly.L
 			if fresh.HostStatus == fly.HostStatusUnreachable || (fresh.HostStatus != fly.HostStatusUnknown && !launchPending(fresh.State, target)) {
 				break
 			}
-		} else if !retryLaunchRead(readErr) {
+		} else if !transientGroupError(readErr) {
 			break
 		}
 		select {
@@ -138,13 +148,15 @@ func launchPending(state, target string) bool {
 	return state == "pending" || state == fly.MachineStateCreated || (target == fly.MachineStateStarted && state == "starting")
 }
 
-func retryLaunchRead(err error) bool {
+func transientGroupError(err error) bool {
 	// A permanent 4xx may mention a transport error such as EOF in its body.
 	var response *flaps.FlapsError
 	if errors.As(err, &response) && response.ResponseStatusCode/100 == 4 {
 		return response.ResponseStatusCode == http.StatusRequestTimeout || response.ResponseStatusCode == http.StatusTooManyRequests
 	}
-	return flapsutil.IsTransientFlapsError(err)
+	var networkErr net.Error
+
+	return (errors.As(err, &networkErr) && networkErr.Timeout()) || flapsutil.IsTransientFlapsError(err)
 }
 
 func (md *machineDeployment) findGroupMachine(ctx context.Context, tag, target string, canary bool, match func(*fly.Machine) bool) *fly.Machine {
@@ -163,7 +175,7 @@ func (md *machineDeployment) findGroupMachine(ctx context.Context, tag, target s
 		}
 		next.Reset(time.Second)
 		machines, err := md.flapsClient.List(ctx, md.app.Name, query)
-		if retryLaunchRead(err) {
+		if transientGroupError(err) {
 			continue
 		}
 		if err != nil || ctx.Err() != nil || len(machines) > 1 {
@@ -187,7 +199,7 @@ func (md *machineDeployment) findGroupMachine(ctx context.Context, tag, target s
 			return nil
 		}
 		fresh, err := md.flapsClient.Get(ctx, md.app.Name, id)
-		if retryLaunchRead(err) {
+		if transientGroupError(err) {
 			continue
 		}
 		if err != nil || ctx.Err() != nil || !match(fresh) || fresh.ID != id || fresh.InstanceID != instance {
@@ -214,14 +226,45 @@ func releaseGroupLease(ctx context.Context, lm machine.LeasableMachine) error {
 	return nil
 }
 
+// A lost lease response can leave a live grant. An empty nonce can only
+// acquire a free lease, so wait out conflicts without adopting a read nonce.
+// Reserve time for a second acquisition and confirmation within the lookup.
+func (md *machineDeployment) groupLease(ctx context.Context, id, nonce string) (*fly.MachineLease, error) {
+	if nonce != "" {
+		// Direct launches can renew outside the bounded recovery lookup.
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+	}
+	deadline, _ := ctx.Deadline()
+	ttl := int(DefaultLeaseTtl.Seconds())
+	for ctx.Err() == nil {
+		if nonce == "" {
+			ttl = min(ttl, max(2, int(time.Until(deadline)/(3*time.Second))))
+		}
+		attempt, cancel := context.WithTimeout(ctx, time.Duration(min(5, ttl))*time.Second)
+		grant, err := md.flapsClient.RefreshLease(fly.WithoutHTTPRetries(attempt), md.app.Name, id, &ttl, nonce)
+		cancel()
+		conflict := nonce == "" && isReleaseCommandLeaseConflict(err)
+		if !conflict && !transientGroupError(err) {
+			return grant, err
+		}
+		select {
+		case <-ctx.Done():
+		case <-time.After(500 * time.Millisecond):
+		}
+	}
+
+	return nil, ctx.Err()
+}
+
 // Refresh only a grant obtained from a successful create or lease request.
 // Matching the returned version also catches a change during a slow create.
 func (md *machineDeployment) renewGroupLease(ctx context.Context, m *fly.Machine) (time.Time, error) {
 	if m.LeaseNonce == "" {
 		return time.Time{}, fmt.Errorf("missing lease on Machine %s", m.ID)
 	}
-	ttl := int(DefaultLeaseTtl.Seconds())
-	grant, err := md.flapsClient.RefreshLease(fly.WithoutHTTPRetries(ctx), md.app.Name, m.ID, &ttl, m.LeaseNonce)
+	grant, err := md.groupLease(ctx, m.ID, m.LeaseNonce)
 	if err != nil {
 		return time.Time{}, fmt.Errorf("refresh lease on Machine %s: %w", m.ID, err)
 	}
