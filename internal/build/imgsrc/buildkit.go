@@ -135,10 +135,13 @@ func newDisplay(statusCh chan *client.SolveStatus) func() error {
 	}
 }
 
+// Moby includes the HTTP status in the error text from DialHijack.
+const h2cUpgradePrefix = "unable to upgrade to h2c, received "
+
 // h2cUpgradeFailure is how Docker reports an org builder refusing BuildKit's
 // /grpc upgrade. Builders created before their 443 service went TLS-only
-// always refuse it over HTTPS. Docker returns it untyped, so match the text.
-const h2cUpgradeFailure = "unable to upgrade to h2c, received 500"
+// always refuse it over HTTPS.
+const h2cUpgradeFailure = h2cUpgradePrefix + "500"
 
 var errBuilderHTTPSUnsupported = errors.New("builder does not support HTTPS")
 
@@ -226,7 +229,16 @@ func dialDockerBuildkitOnce(ctx context.Context, docker *mobyclient.Client, appN
 		headers.Set("Authorization", "Basic "+basicAuth(appName, password()))
 	}
 	conn, err := docker.DialHijack(ctx, "/grpc", "h2c", headers)
-	if err != nil && err.Error() == h2cUpgradeFailure {
+	if err == nil {
+		return conn, nil
+	}
+
+	// Moby 0.6.4 appends the daemon response or a body read error.
+	// Keep the status alone so a truncated refusal isn't retried as a dial EOF.
+	if status, _, ok := strings.Cut(err.Error(), ": "); ok && strings.HasPrefix(status, h2cUpgradePrefix) {
+		err = errors.New(status)
+	}
+	if err.Error() == h2cUpgradeFailure {
 		host, parseErr := url.Parse(docker.DaemonHost())
 		if parseErr == nil && host.Scheme == "https" && strings.HasSuffix(host.Hostname(), ".fly.dev") {
 			err = fmt.Errorf("%w; if this is an older organization builder, try WireGuard (--wg=true where supported) if it was not already tried; otherwise resolve the original WireGuard failure first. For an organization-builder deploy, add --build-only --recreate-builder to the same fly deploy command after other builds finish; this replaces the builder and discards its build cache", err)

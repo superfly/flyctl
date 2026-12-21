@@ -19,15 +19,19 @@ func TestDialDockerBuildkit(t *testing.T) {
 	for _, tc := range []struct {
 		name, host string
 		status     int
+		body       string
 		advice     bool
 	}{
-		{"legacy public", "https://builder.fly.dev", 500, true},
-		{"TCP endpoint", "tcp://builder.fly.dev:2375", 500, false},
-		{"custom", "https://builder.example.com", 500, false},
-		{"authentication", "https://builder.fly.dev", 401, false},
-		{"unavailable", "https://builder.fly.dev", 503, false},
-		{"success", "https://builder.fly.dev", 101, false},
-		{"canceled", "https://builder.fly.dev", 0, false},
+		{"legacy public", "https://builder.fly.dev", 500, "proof", true},
+		{"TCP endpoint", "tcp://builder.fly.dev:2375", 500, "proof", false},
+		{"custom", "https://builder.example.com", 500, "proof", false},
+		{"authentication", "https://builder.fly.dev", 401, "proof", false},
+		{"unavailable", "https://builder.fly.dev", 503, "proof", false},
+		// A short response body doesn't make a refusal a retryable dial failure.
+		{"truncated authentication", "https://builder.fly.dev", 401, "cut", false},
+		{"truncated legacy public", "https://builder.fly.dev", 500, "cut", true},
+		{"success", "https://builder.fly.dev", 101, "proof", false},
+		{"canceled", "https://builder.fly.dev", 0, "proof", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
@@ -51,7 +55,7 @@ func TestDialDockerBuildkit(t *testing.T) {
 					assert.Equal(t, "/grpc", req.URL.Path)
 					assert.Equal(t, "h2c", req.Header.Get("Upgrade"))
 					assert.Empty(t, req.Header.Get("Authorization"))
-					fmt.Fprintf(server, "HTTP/1.1 %d %s\r\nConnection: Upgrade\r\nUpgrade: h2c\r\nContent-Length: 5\r\n\r\nproof", tc.status, http.StatusText(tc.status))
+					fmt.Fprintf(server, "HTTP/1.1 %d %s\r\nConnection: Upgrade\r\nUpgrade: h2c\r\nContent-Length: 5\r\n\r\n%s", tc.status, http.StatusText(tc.status), tc.body)
 				}()
 
 				return client, nil
