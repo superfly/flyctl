@@ -30,7 +30,15 @@ import (
 // so one stalled read leaves time for another poll.
 var exitEventReadTimeout = 30 * time.Second
 
-const leaseRequestTimeout = 10 * time.Second
+const (
+	leaseRequestTimeout = 10 * time.Second
+
+	// First delay before retrying a failed background refresh.
+	leaseRefreshRetryDelay = 250 * time.Millisecond
+)
+
+// How long a release waits for an in-flight refresh before canceling it.
+var leaseRefreshGracePeriod = 3 * time.Second
 
 type WaitOptions struct {
 	allowInfinite bool
@@ -747,6 +755,10 @@ func (lm *leasableMachine) VerifyLease(ctx context.Context) (int64, error) {
 }
 
 func (lm *leasableMachine) RefreshLease(ctx context.Context, duration time.Duration) error {
+	return lm.refreshLease(ctx, duration, leaseRequestTimeout)
+}
+
+func (lm *leasableMachine) refreshLease(ctx context.Context, duration, timeout time.Duration) error {
 	lm.mu.Lock()
 	defer lm.mu.Unlock()
 
@@ -754,8 +766,6 @@ func (lm *leasableMachine) RefreshLease(ctx context.Context, duration time.Durat
 		return err
 	}
 
-	// Leave time for another renewal before the lease expires.
-	timeout := min(leaseRequestTimeout, max(time.Second, duration/3))
 	ctx, cancel := context.WithTimeoutCause(ctx, timeout, fmt.Errorf("refreshing machine lease: %w", context.DeadlineExceeded))
 	defer cancel()
 
@@ -790,20 +800,31 @@ func (lm *leasableMachine) refreshLeaseUntilCanceled(ctx context.Context, durati
 		Max:    delayBetween + 20*time.Millisecond,
 		Jitter: true,
 	}
+	// Retry a failed refresh soon, while the lease still has time left.
+	retry := &backoff.Backoff{
+		Min:    leaseRefreshRetryDelay,
+		Max:    delayBetween,
+		Factor: 2,
+	}
+	// Refreshes start about a third of the way into the lease. Half of it
+	// tolerates a slow response and leaves time for a retry before expiry.
+	timeout := min(leaseRequestTimeout, max(time.Second, duration/2))
 
+	next := b
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(lm.nextRetryDelay(b)):
+		case <-time.After(lm.nextRetryDelay(next)):
 		}
 		if lm.IsDestroyed() {
 			return
 		}
 
-		switch err := lm.RefreshLease(ctx, duration); {
+		switch err := lm.refreshLease(ctx, duration, timeout); {
 		case err == nil:
-			// good times
+			retry.Reset()
+			next = b
 		case ctx.Err() != nil || errors.Is(err, context.Canceled):
 			return
 		case strings.Contains(err.Error(), "machine not found"):
@@ -811,20 +832,32 @@ func (lm *leasableMachine) refreshLeaseUntilCanceled(ctx context.Context, durati
 			return
 		default:
 			terminal.Warnf("error refreshing lease for machine %s: %v\n", lm.machine.ID, err)
+			next = retry
 		}
 	}
 }
 
 // ReleaseLease releases the lease on this machine.
 func (lm *leasableMachine) ReleaseLease(ctx context.Context) error {
-	// A stalled refresh holds mu across the HTTP request. Cancel it before
-	// waiting for the lock, even if the Machine has already been destroyed.
-	if lm.leaseRefreshCancelFunc != nil {
-		lm.leaseRefreshCancelFunc()
+	stopRefresh := lm.leaseRefreshCancelFunc
+	if stopRefresh == nil {
+		stopRefresh = func() {}
 	}
+	if lm.IsDestroyed() {
+		stopRefresh()
+	}
+
+	// A refresh holds mu across its HTTP request. The server may still process
+	// a canceled refresh after the release and recreate the lease, so let it
+	// finish. Cancel it only if it stalls or the caller gives up.
+	graceCtx, cancelGrace := context.WithTimeout(ctx, leaseRefreshGracePeriod)
+	defer cancelGrace()
+	disarm := context.AfterFunc(graceCtx, stopRefresh)
 
 	lm.mu.Lock()
 	defer lm.mu.Unlock()
+	disarm()
+	stopRefresh()
 
 	nonce := lm.leaseNonce
 	lm.leaseNonce = ""
