@@ -19,8 +19,47 @@ import (
 	"github.com/superfly/flyctl/internal/command/launch/plan"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/mock"
+	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
 )
+
+func TestLaunchWithoutBlockedManagedPostgres(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		keys string
+	}{
+		{"accept", "y\r"},
+		{"decline by default", "\r"},
+		{"interrupt", "\x03"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newManifestEnv()
+			res, err := env.buildManifestFrom(t, "my-app", nil, "--db=mpg", "--no-deploy")
+			require.NoError(t, err)
+			uiexutil.ClientFromContext(res.ctx).(*mock.UiexClient).GetManagedPostgresLaunchBlockFunc = func(context.Context, string, string) (string, error) {
+				return "at_limit", nil
+			}
+			state, err := stateFromManifest(res.ctx, *res.manifest, res.cache, &recoverableErrorBuilder{})
+			require.NoError(t, err)
+			ios, out, _ := mock.PromptIO(tc.keys)
+			err = state.Launch(iostreams.NewContext(res.ctx, ios))
+			assert.Contains(t, out.String(), "Launch the app without the cluster?")
+			switch tc.keys {
+			case "y\r":
+				require.NoError(t, err)
+				assert.Len(t, env.created, 1)
+				assert.Nil(t, state.Plan.Postgres.ManagedPostgres)
+				assert.Contains(t, out.String(), "fly mpg attach")
+			case "\r":
+				require.ErrorContains(t, err, "cluster limit")
+				assert.Empty(t, env.created)
+			case "\x03":
+				require.ErrorIs(t, err, terminal.InterruptErr)
+				assert.Empty(t, env.created)
+			}
+		})
+	}
+}
 
 func TestNudgeTowardsDeployInteractive(t *testing.T) {
 	for _, tc := range []struct {

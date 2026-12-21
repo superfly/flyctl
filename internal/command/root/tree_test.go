@@ -629,3 +629,28 @@ func TestRuleFailures(t *testing.T) {
 		})
 	}
 }
+
+// These shorthands predate the shared flag rules. Keep scripts working even
+// where a shorthand has different meanings in different command families.
+func TestCommandTree_LegacyShorthands(t *testing.T) {
+	for path, pairs := range map[string]map[string]string{
+		"sprites file push":    {"r": "recursive", "s": "sprite"},
+		"sprites file pull":    {"r": "recursive", "s": "sprite"},
+		"ssh console":          {"s": "select"},
+		"proxy":                {"s": "select"},
+		"logs":                 {"s": "select"},
+		"mpg users create":     {"r": "role"},
+		"mpg users set-role":   {"r": "role"},
+		"postgres events list": {"o": "all", "e": "event"},
+	} {
+		cmd, rest, err := rootCmd.Find(strings.Fields(path))
+		if err != nil || len(rest) != 0 {
+			t.Fatalf("%s: %v, remaining args %v", path, err, rest)
+		}
+		for short, long := range pairs {
+			if f := cmd.Flags().ShorthandLookup(short); f == nil || f.Name != long {
+				t.Errorf("%s: -%s should still mean --%s", path, short, long)
+			}
+		}
+	}
+}

@@ -301,3 +301,59 @@ func TestConsoleFailureTarget(t *testing.T) {
 		}, attrs)
 	}
 }
+
+// Ensure the same noninteractive workflow error distinguishes the two prompts
+// without exposing the command, target names, filter values or identifiers.
+func TestSSHSelectionPromptTrace(t *testing.T) {
+	app := &flaps.App{Name: "private-app"}
+	first := &fly.Machine{ID: "private-vm", Region: "iad", State: "started", Config: &fly.MachineConfig{
+		Metadata:   map[string]string{"fly_process_group": "private-group"},
+		Containers: []*fly.ContainerConfig{{Name: "private-app"}, {Name: "private-sidecar"}},
+	}}
+	other := &fly.Machine{ID: "private-other", Region: "ord", State: "started", Config: &fly.MachineConfig{}}
+	for _, tc := range []struct {
+		name                   string
+		args                   []string
+		prompt, mode, machines string
+		code                   tracing.WorkflowErrorCode
+	}{
+		{"two machines", []string{"--select", "--pty", "-C", "private command", "--container", "private-name"}, "machine", "exec", "many", tracing.WorkflowErrorPromptNonInteractive},
+		{"two containers", []string{"--select", "--region", "iad", "--process-group", "private-group"}, "container", "shell", "one", tracing.WorkflowErrorPromptNonInteractive},
+		{"empty filter", []string{"--select", "--region", "ams", "--no-container"}, "", "shell", "zero", tracing.WorkflowErrorSSHNoMachinesInRegion},
+		{"flag conflict", []string{"--select", "--machine", "private-vm"}, "", "shell", "", tracing.WorkflowErrorSSHSelectionFlags},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := newConsole()
+			require.NoError(t, cmd.ParseFlags(tc.args))
+			streams, _, _, _ := iostreams.Test()
+			ctx := flag.NewContext(iostreams.NewContext(t.Context(), streams), cmd.Flags())
+			ctx = flapsutil.NewContextWithClient(ctx, workflowSelectionClient{machines: []*fly.Machine{first, other}})
+			recorder := tracetest.NewSpanRecorder()
+			provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+			ctx, span := provider.Tracer("test").Start(ctx, "workflow.select_machine")
+			_, _, err := lookupAddressAndContainer(ctx, nil, nil, app, true)
+			span.End()
+			require.Equal(t, tc.code, tracing.WorkflowErrorCodeFor(err))
+			attrs := map[string]any{}
+			for _, a := range recorder.Ended()[0].Attributes() {
+				attrs[string(a.Key)] = a.Value.AsInterface()
+			}
+			want := map[string]any{
+				"ssh.selection.mode": tc.mode, "ssh.selection.select": true, "ssh.selection.can_prompt": false,
+				"ssh.selection.pty_requested": tc.mode == "exec", "ssh.selection.machine_specified": tc.code == tracing.WorkflowErrorSSHSelectionFlags,
+				"ssh.selection.container_specified": tc.prompt == "machine", "ssh.selection.no_container": tc.machines == "zero",
+				"ssh.selection.region_filter": tc.prompt == "container" || tc.machines == "zero", "ssh.selection.process_group_filter": tc.prompt == "container",
+			}
+			if tc.machines != "" {
+				want["ssh.selection.machine_choices"] = tc.machines
+			}
+			if tc.prompt != "" {
+				want["ssh.selection.prompt"] = tc.prompt
+			}
+			if tc.prompt == "container" {
+				want["ssh.selection.container_choices"] = "many"
+			}
+			require.Equal(t, want, attrs)
+		})
+	}
+}

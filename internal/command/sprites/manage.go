@@ -74,6 +74,7 @@ for one of those reasons, it says so and prints the command that opens one.
   fly sprites create my-sprite --service web:3000 --service db:5432:tcp --no-start`
 
 	flag.Add(cmd,
+		flag.YesNoop(),
 		flag.JSONOutput(),
 		flag.Bool{
 			Name:        "skip-console",
@@ -902,6 +903,7 @@ cold start. The disk cannot shrink.
   fly sprites config update my-sprite --required-label team:web`
 
 	flag.Add(cmd,
+		flag.YesNoop(),
 		flag.JSONOutput(),
 		flag.String{
 			Name:        "url-auth",

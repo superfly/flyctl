@@ -7,9 +7,76 @@ import (
 	"log"
 	"testing"
 
+	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/tokens"
+	"github.com/superfly/macaroon"
+	"github.com/superfly/macaroon/flyio"
+	"github.com/superfly/macaroon/resset"
 )
+
+func TestTokenModeForSSH(t *testing.T) {
+	// As in tokens create ssh, restrict two copies of one app deploy token.
+	deploy, err := macaroon.New([]byte("test"), flyio.LocationPermission, macaroon.NewSigningKey())
+	require.NoError(t, err)
+	require.NoError(t, deploy.Add(&flyio.Organization{ID: 42, Mask: resset.ActionAll}, &resset.IfPresent{
+		Ifs: macaroon.NewCaveatSet(
+			&flyio.Apps{Apps: resset.ResourceSet[uint64, resset.Action]{7: resset.ActionAll}},
+			&flyio.FeatureSet{Features: resset.ResourceSet[string, resset.Action]{flyio.FeatureWireGuard: resset.ActionAll}},
+		),
+		Else: resset.ActionRead,
+	}))
+	restrict := func(caveats ...macaroon.Caveat) string {
+		t.Helper()
+		m, err := deploy.Clone()
+		require.NoError(t, err)
+		require.NoError(t, m.Add(caveats...))
+		token, err := m.String()
+		require.NoError(t, err)
+
+		return token
+	}
+	readOnly := new(resset.ActionRead)
+	mutations := &flyio.Mutations{Mutations: []string{"issueCertificate", "addWireGuardPeer"}}
+	read := restrict(readOnly)
+	ssh := read + "," + restrict(mutations)
+	s := &server{
+		Options:       Options{Logger: log.New(io.Discard, "", 0)},
+		tokenModeFlag: func(context.Context, int) (bool, error) { return true, nil },
+	}
+	org := &fly.Organization{InternalNumericID: "42"}
+	require.False(t, s.tokenModeFor(t.Context(), org, tokens.Parse(ssh)))
+	require.True(t, s.tokenModeFor(t.Context(), &fly.Organization{InternalNumericID: "43"}, tokens.Parse(ssh)))
+
+	for _, tc := range []struct {
+		name, session string
+	}{
+		{"ssh and login", ssh + ",fo1_user"},
+		{"ssh and deploy", ssh + "," + restrict()},
+		{"malformed extra token", ssh + ",fm2_bad"},
+		{"deploy and read", read + "," + restrict()},
+		{"different mutations", read + "," + restrict(&flyio.Mutations{Mutations: []string{"addWireGuardPeer"}})},
+		{"further restricted", read + "," + restrict(mutations, readOnly)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.True(t, s.tokenModeFor(t.Context(), org, tokens.Parse(tc.session)))
+		})
+	}
+
+	// A discharge for the same token doesn't make this a mixed session.
+	key := macaroon.NewEncryptionKey()
+	require.NoError(t, deploy.Add3P(key, flyio.LocationAuthentication))
+	ticket, err := deploy.ThirdPartyTicket(flyio.LocationAuthentication)
+	require.NoError(t, err)
+	_, discharge, err := macaroon.DischargeTicket(key, flyio.LocationAuthentication, ticket)
+	require.NoError(t, err)
+	auth, err := discharge.String()
+	require.NoError(t, err)
+	s.TokenMode = true
+	require.True(t, s.tokenModeFor(t.Context(), org, tokens.Parse(ssh+","+auth)))
+	withDischarge := restrict(readOnly) + "," + restrict(mutations) + "," + auth
+	require.False(t, s.tokenModeFor(t.Context(), org, tokens.Parse(withDischarge)))
+}
 
 func TestTokenModeFor(t *testing.T) {
 	org := func(id string) *fly.Organization {

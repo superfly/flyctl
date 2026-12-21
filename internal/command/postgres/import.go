@@ -67,6 +67,7 @@ imported.`
 		},
 		flag.String{
 			Name:        "region",
+			Shorthand:   "r",
 			Description: "Region to provision migration machine",
 		},
 		flag.Bool{

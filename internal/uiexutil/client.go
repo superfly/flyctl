@@ -18,6 +18,7 @@ type Client interface {
 	ListOrganizations(ctx context.Context, admin bool) ([]uiex.Organization, error)
 	GetOrganization(ctx context.Context, orgSlug string) (*uiex.Organization, error)
 	GetLaunchChecks(ctx context.Context, orgSlug string) (*uiex.LaunchChecks, error)
+	GetManagedPostgresLaunchBlock(ctx context.Context, orgSlug, plan string) (string, error)
 
 	// Feedback
 	SubmitFeedback(ctx context.Context, in uiex.FeedbackRequest) (*uiex.FeedbackResponse, error)

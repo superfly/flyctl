@@ -285,6 +285,9 @@ func TestBuildManifestOptOutFlags(t *testing.T) {
 	}{
 		{name: "none", wantDB: true, wantRedis: true, wantTigris: true},
 		{name: "--no-db", args: []string{"--no-db"}, wantRedis: true, wantTigris: true},
+		{name: "--db=false", args: []string{"--db=false"}, wantRedis: true, wantTigris: true},
+		{name: "--db=no", args: []string{"--db=no"}, wantRedis: true, wantTigris: true},
+		{name: "--db=0", args: []string{"--db=0"}, wantRedis: true, wantTigris: true},
 		{name: "--no-redis", args: []string{"--no-redis"}, wantDB: true, wantTigris: true},
 		{name: "--no-object-storage", args: []string{"--no-object-storage"}, wantDB: true, wantRedis: true},
 		{name: "all three", args: []string{"--no-db", "--no-redis", "--no-object-storage"}},
@@ -397,14 +400,6 @@ func TestBuildManifestDbFlag(t *testing.T) {
 			assert.Equal(t, "not requested", res.manifest.PlanSource.postgresSource)
 		})
 	}
-
-	t.Run("--db=false doesn't opt out of a database the scanner asked for", func(t *testing.T) {
-		// --db only forces Postgres on; opting out is --no-db's job.
-		res, err := newManifestEnv().buildManifestFrom(t, "my-app", djangoApp, "--db=false")
-		require.NoError(t, err)
-
-		assert.NotNil(t, res.manifest.Plan.Postgres.Provider())
-	})
 
 	t.Run("an unrecognized --db value fails", func(t *testing.T) {
 		_, err := newManifestEnv().buildManifestFrom(t, "my-app", goApp, "--db=bogus")

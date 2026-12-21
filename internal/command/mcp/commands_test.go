@@ -1036,3 +1036,12 @@ func TestProxyEntryParseErrorsOmitStoredArguments(t *testing.T) {
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), "private-value")
 }
+
+func TestProxyTimeoutUnits(t *testing.T) {
+	for _, input := range []string{"120", "2m"} {
+		for _, cmd := range []*cobra.Command{NewProxy(), NewInspect()} {
+			require.NoError(t, cmd.ParseFlags([]string{"--timeout", input}))
+			require.Equal(t, 120, getInfo(flag.NewContext(t.Context(), cmd.Flags())).Timeout)
+		}
+	}
+}

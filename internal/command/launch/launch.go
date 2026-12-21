@@ -55,6 +55,12 @@ func (state *launchState) Launch(ctx context.Context) (err error) {
 	}
 
 	planStep := plan.GetPlanStep(ctx)
+	if planStep == "" && !noCreateApp(ctx) && state.willCreateManagedPostgresCluster(planStep) {
+		if err := state.checkManagedPostgresCreation(ctx, org); err != nil {
+			return err
+		}
+	}
+
 	createdAppName := ""
 	if planStep == "" || planStep == "generate" {
 		if err = state.satisfyScannerBeforeLaunch(ctx); err != nil {
