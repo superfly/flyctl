@@ -94,6 +94,7 @@ func TestConsoleRecoversFromSelectedMachineHandshakeEOF(t *testing.T) {
 			_ = request.Reply(true, nil)
 			_, _ = channel.SendRequest("exit-status", false, gossh.Marshal(struct{ Status uint32 }{}))
 			completed <- nil
+
 			return
 		}
 		completed <- errors.New("missing SSH exec request")
@@ -132,6 +133,7 @@ func TestConsoleRecoversFromSelectedMachineHandshakeEOF(t *testing.T) {
 			if err := cert.SignCert(rand.Reader, hostSigner); err != nil {
 				return nil, err
 			}
+
 			return &fly.IssuedCertificate{Certificate: string(gossh.MarshalAuthorizedKey(cert))}, nil
 		},
 	})

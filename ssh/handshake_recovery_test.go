@@ -91,6 +91,7 @@ func TestHandshakeEOFRecoversBeforeSSHCommand(t *testing.T) {
 			_ = request.Reply(true, nil)
 			_, _ = io.WriteString(channel, "recovered")
 			_, _ = channel.SendRequest("exit-status", false, gossh.Marshal(struct{ Status uint32 }{}))
+
 			return
 		}
 		result.err = errors.New("missing SSH exec request")
@@ -110,12 +111,13 @@ func TestHandshakeEOFRecoversBeforeSSHCommand(t *testing.T) {
 
 func TestHandshakeEOFExhaustionAndAuthRefusal(t *testing.T) {
 	for _, tc := range []struct {
-		name       string
-		closeFirst bool
-		wantDials  int32
-		wantEOF    bool
+		name      string
+		partial   bool
+		wantDials int32
+		wantErr   error
 	}{
-		{name: "persistent EOF", closeFirst: true, wantDials: 2, wantEOF: true},
+		{name: "persistent EOF", wantDials: 2, wantErr: io.EOF},
+		{name: "partial packet", partial: true, wantDials: 2, wantErr: io.ErrUnexpectedEOF},
 		{name: "authentication refusal", wantDials: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -139,9 +141,16 @@ func TestHandshakeEOFExhaustionAndAuthRefusal(t *testing.T) {
 						return
 					}
 					_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-					if tc.closeFirst {
+					if tc.wantErr != nil {
 						_, _ = bufio.NewReader(conn).ReadString('\n')
+						if tc.partial {
+							// End the stream halfway through the first packet length.
+							_, _ = io.WriteString(conn, "SSH-2.0-test\r\n\x00\x00")
+							_ = conn.(*net.TCPConn).CloseWrite()
+							_, _ = io.Copy(io.Discard, conn)
+						}
 						_ = conn.Close()
+
 						continue
 					}
 					config := &gossh.ServerConfig{PublicKeyCallback: func(gossh.ConnMetadata, gossh.PublicKey) (*gossh.Permissions, error) {
@@ -154,8 +163,8 @@ func TestHandshakeEOFExhaustionAndAuthRefusal(t *testing.T) {
 			}()
 			err = client.Connect(t.Context())
 			require.Error(t, err)
-			if tc.wantEOF {
-				require.ErrorIs(t, err, io.EOF)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
 			} else {
 				require.NotErrorIs(t, err, io.EOF)
 			}

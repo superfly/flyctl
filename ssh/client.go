@@ -113,10 +113,11 @@ func (c *Client) connect(ctx context.Context, retryEOF bool) (err error) {
 		return ctx.Err()
 	}
 	if err != nil {
+		handshakeEOF := errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
 		if c.attemptID != "" {
 			// Version exchange can return EOF on either a write or a read.
 			switch {
-			case errors.Is(err, io.EOF), errors.Is(err, io.ErrUnexpectedEOF):
+			case handshakeEOF:
 				handshake.SetAttributes(attribute.String("ssh.handshake.close_observed", "eof"))
 			case errors.Is(err, net.ErrClosed):
 				handshake.SetAttributes(attribute.String("ssh.handshake.close_observed", "local_closed"))
@@ -124,12 +125,13 @@ func (c *Client) connect(ctx context.Context, retryEOF bool) (err error) {
 		}
 
 		err = tracing.WithWorkflowErrorFallback(err, tracing.WorkflowErrorSSHHandshake)
-		if retryEOF && errors.Is(err, io.EOF) && ctx.Err() == nil {
+		if retryEOF && handshakeEOF && ctx.Err() == nil {
 			// The failed handshake closed its connection. Retry only before a session
 			// exists, using the same address and a fresh SSH attempt ID.
 			finishHandshake(err)
 			return c.connect(ctx, false)
 		}
+
 		return err
 	}
 	c.conn = conn
