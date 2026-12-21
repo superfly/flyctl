@@ -5,15 +5,20 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"testing"
 	"testing/synctest"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/command/launch/plan"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/mock"
+	"github.com/superfly/flyctl/internal/requestauth/authtest"
 	"github.com/superfly/flyctl/internal/uiex"
+	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -35,6 +40,103 @@ func TestManagedPostgresClusterRequest(t *testing.T) {
 		DiskSizeGB:     10,
 		PGMajorVersion: "17",
 	}, got)
+}
+
+func TestLaunchChecksManagedPostgresBeforeCreatingApp(t *testing.T) {
+	for _, tc := range []struct {
+		block    string
+		want     string
+		now      bool
+		wantHint string
+	}{
+		{"at_limit", "cluster limit", false, "fly mpg list --org personal"},
+		{"at_limit", "cluster limit", true, "drop --now"},
+		{"plan_unavailable", "basic", false, "fly mpg plans --org personal"},
+	} {
+		t.Run(fmt.Sprintf("%s/now=%t", tc.block, tc.now), func(t *testing.T) {
+			env := newManifestEnv()
+			env.org.InternalNumericID = 7
+			res, err := env.buildManifestFrom(t, "my-app", dockerfileApp, "--no-deploy", "--db=mpg", "-y", fmt.Sprintf("--now=%t", tc.now))
+			require.NoError(t, err)
+			assertOrg := authtest.Organization(t, 7)
+			client := uiexutil.ClientFromContext(res.ctx).(*mock.UiexClient)
+			client.GetManagedPostgresLaunchBlockFunc = func(ctx context.Context, slug, pgPlan string) (string, error) {
+				assertOrg(ctx)
+				assert.Equal(t, env.org.RawSlug, slug)
+				assert.Equal(t, "basic", pgPlan)
+				return tc.block, nil
+			}
+
+			_, err = launchPlan(t, res)
+			require.ErrorContains(t, err, tc.want)
+			assert.Empty(t, env.created)
+			hint := flyerr.GetErrorSuggestion(err)
+			assert.Contains(t, hint, tc.wantHint)
+			assert.Contains(t, hint, "--no-db --no-deploy")
+			assert.Contains(t, hint, "fly mpg attach")
+			assert.NoFileExists(t, filepath.Join(res.dir, "fly.toml"))
+		})
+	}
+}
+
+func TestLaunchManagedPostgresCheckUnavailable(t *testing.T) {
+	for _, cancelLaunch := range []bool{false, true} {
+		t.Run(fmt.Sprintf("cancel launch=%t", cancelLaunch), func(t *testing.T) {
+			env := newManifestEnv()
+			res, err := env.buildManifestFrom(t, "my-app", nil, "--db=mpg", "--no-deploy", "-y")
+			require.NoError(t, err)
+			ctx, cancel := context.WithCancel(res.ctx)
+			defer cancel()
+			res.ctx = ctx
+			client := uiexutil.ClientFromContext(ctx).(*mock.UiexClient)
+			client.GetManagedPostgresLaunchBlockFunc = func(check context.Context, _, _ string) (string, error) {
+				_, bounded := check.Deadline()
+				assert.True(t, bounded)
+				if cancelLaunch {
+					cancel()
+
+					return "", check.Err()
+				}
+
+				return "", context.DeadlineExceeded
+			}
+			atCreate := errors.New("reached app creation")
+			flapsutil.ClientFromContext(ctx).(*mock.FlapsClient).CreateAppFunc = func(context.Context, flaps.CreateAppRequest) (*flaps.App, error) {
+				return nil, atCreate
+			}
+			_, err = launchPlan(t, res)
+			if cancelLaunch {
+				require.ErrorIs(t, err, context.Canceled)
+			} else {
+				require.ErrorIs(t, err, atCreate)
+			}
+		})
+	}
+}
+
+func TestLaunchManagedPostgresRefused(t *testing.T) {
+	env := newManifestEnv()
+	res, err := env.buildManifestFrom(t, "my-app", nil, "--db=mpg", "--no-deploy", "-y")
+	require.NoError(t, err)
+	refusal := flapsError(http.StatusBadRequest, "The Free plan includes 1 Managed Postgres cluster. Delete one or upgrade your organization's plan to create another.")
+	creates := 0
+	client := flapsutil.ClientFromContext(res.ctx).(*mock.FlapsClient)
+	client.CreateManagedPostgresClusterFunc = func(_ context.Context, req flaps.CreateManagedPostgresClusterRequest) (flaps.ManagedPostgresCluster, error) {
+		creates++
+		assert.Equal(t, env.org.RawSlug, req.OrgSlug)
+		return flaps.ManagedPostgresCluster{}, refusal
+	}
+
+	_, err = launchPlan(t, res)
+	require.ErrorIs(t, err, refusal)
+	assert.Len(t, env.created, 1)
+	assert.Equal(t, 1, creates)
+	assert.FileExists(t, filepath.Join(res.dir, "fly.toml"))
+	assert.ErrorContains(t, err, "fly mpg list")
+	assert.ErrorContains(t, err, "fly mpg attach <cluster> -a my-app")
+	assert.NotContains(t, err.Error(), "from this launch")
+	assert.NotContains(t, err.Error(), "fly mpg create")
+	assert.NotContains(t, err.Error(), "fly mpg destroy")
 }
 
 func TestManagedPostgresCreateRetry(t *testing.T) {

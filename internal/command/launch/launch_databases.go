@@ -25,6 +25,7 @@ import (
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/mpgutil"
+	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/requestauth"
 	"github.com/superfly/flyctl/internal/spinner"
 	"github.com/superfly/flyctl/internal/uiex"
@@ -62,7 +63,11 @@ func (state *launchState) createDatabases(ctx context.Context) error {
 		if err != nil {
 			// TODO(Ali): Make error printing here better.
 			fmt.Fprintf(iostreams.FromContext(ctx).ErrOut, "Error creating Managed Postgres cluster: %s\n", err)
-			errs = append(errs, fmt.Errorf("creating Managed Postgres: %w (to add it later, run `fly mpg attach <cluster> -a %s` for a ready cluster from this launch in `fly mpg list`; if there's none, run `fly mpg create` first, after `fly mpg destroy <cluster> --yes` for one that failed)", err, app))
+			if errors.Is(err, errManagedPostgresRefused) {
+				errs = append(errs, fmt.Errorf("%w (to use an existing cluster, find a ready one with `fly mpg list --org %s` and run `fly mpg attach <cluster> -a %s`)", err, state.Plan.OrgSlug, app))
+			} else {
+				errs = append(errs, fmt.Errorf("creating Managed Postgres: %w (to add it later, run `fly mpg attach <cluster> -a %s` for a ready cluster from this launch in `fly mpg list`; if there's none, run `fly mpg create` first, after `fly mpg destroy <cluster> --yes` for one that failed)", err, app))
+			}
 		}
 	}
 
@@ -188,6 +193,72 @@ func managedPostgresClusterRequest(orgSlug string, pgPlan *plan.ManagedPostgresP
 	}
 }
 
+func managedPostgresOrgSlug(org *uiex.Organization) string {
+	if org.Slug == "personal" {
+		return org.RawSlug
+	}
+
+	return org.Slug
+}
+
+// Check the final plan before creating the app. The cluster create still
+// enforces the limit if the server is older, unreachable or the quota changes.
+func (state *launchState) checkManagedPostgresCreation(ctx context.Context, org *uiex.Organization) error {
+	pgPlan := state.Plan.Postgres.ManagedPostgres.Plan
+	checkCtx, cancel := context.WithTimeout(requestauth.WithOrganizations(ctx, org.InternalNumericID), 2*time.Second)
+	defer cancel()
+	block, err := uiexutil.ClientFromContext(ctx).GetManagedPostgresLaunchBlock(checkCtx, managedPostgresOrgSlug(org), pgPlan)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if err != nil {
+		return nil
+	}
+
+	var reason, next string
+	switch block {
+	case "at_limit":
+		reason = fmt.Sprintf("organization %s has reached its Managed Postgres cluster limit", org.Slug)
+		next = fmt.Sprintf("Find a ready cluster with `fly mpg list --org %s`.", org.Slug)
+	case "plan_unavailable":
+		reason = fmt.Sprintf("organization %s can't create a Managed Postgres cluster on the %s plan", org.Slug, pgPlan)
+		next = fmt.Sprintf("Check `fly mpg plans --org %s` for a plan you can create separately.", org.Slug)
+	default:
+		return nil
+	}
+
+	// Keep the choice to launch without the cluster, but ask before
+	// creating an app that would have to be deleted on cancellation.
+	const attach = "Then run `fly mpg attach <cluster> -a <app>`."
+	io := iostreams.FromContext(ctx)
+	if io.IsInteractive() && !flag.GetYes(ctx) {
+		proceed, err := prompt.Confirm(ctx, reason+". Launch the app without the cluster?")
+		if err != nil {
+			return err
+		}
+		if proceed {
+			state.launchWithoutManagedPostgresCluster()
+			fmt.Fprintln(io.Out, next, attach)
+
+			return nil
+		}
+	}
+
+	retry := "Rerun `fly launch` with `--no-db --no-deploy` instead of `--db`."
+	if flag.GetString(ctx, "from-manifest") != "" {
+		retry = "Remove the new cluster from the manifest and relaunch with --no-deploy."
+	}
+	if flag.GetBool(ctx, "now") {
+		retry += " Also drop --now to avoid deploying before you attach."
+	}
+
+	return flyerr.GenericErr{Err: reason, Suggest: next + " " + retry + " " + attach}
+}
+
+// A rejected request (for example, a plan limit) has different recovery
+// steps from a cluster that was created but failed to come up.
+var errManagedPostgresRefused = errors.New("Managed Postgres cluster creation refused")
+
 func (state *launchState) createManagedPostgres(ctx context.Context) error {
 	var (
 		io          = iostreams.FromContext(ctx)
@@ -211,20 +282,15 @@ func (state *launchState) createManagedPostgres(ctx context.Context) error {
 		return err
 	}
 
-	// For ui-ex request we need the real org slug
-	slug := org.Slug
-	if org.Slug == "personal" {
-		slug = org.RawSlug
-	}
-
 	ctx = requestauth.WithOrganizations(ctx, org.InternalNumericID)
 
 	// Create the cluster with retry logic for network errors.
-	input := managedPostgresClusterRequest(slug, pgPlan)
+	input := managedPostgresClusterRequest(managedPostgresOrgSlug(org), pgPlan)
 
 	fmt.Fprintf(io.Out, "Provisioning Managed Postgres cluster...\n")
 
 	var cluster flaps.ManagedPostgresCluster
+	var refusal error
 	err = retry.Do(
 		func() error {
 			var retryErr error
@@ -233,6 +299,8 @@ func (state *launchState) createManagedPostgres(ctx context.Context) error {
 			if errors.As(retryErr, &apiErr) {
 				status := apiErr.ResponseStatusCode
 				if status/100 == 4 && status != http.StatusRequestTimeout && status != http.StatusTooManyRequests {
+					refusal = retryErr
+
 					return retry.Unrecoverable(retryErr)
 				}
 			}
@@ -247,6 +315,9 @@ func (state *launchState) createManagedPostgres(ctx context.Context) error {
 			fmt.Fprintf(io.Out, "Retrying cluster creation (attempt %d) due to: %v\n", n+1, err)
 		}),
 	)
+	if refusal != nil {
+		return fmt.Errorf("%w: %w", errManagedPostgresRefused, refusal)
+	}
 	if err != nil {
 		return fmt.Errorf("failed creating managed postgres cluster: %w", err)
 	}

@@ -24,6 +24,7 @@ type UiexClient struct {
 	FinishBuildFunc                        func(ctx context.Context, in uiex.FinishBuildRequest) (*uiex.BuildResponse, error)
 	EnsureDepotBuilderFunc                 func(ctx context.Context, in uiex.EnsureDepotBuilderRequest) (*uiex.EnsureDepotBuilderResponse, error)
 	CreateFlyManagedBuilderFunc            func(ctx context.Context, orgSlug string, region string) (uiex.CreateFlyManagedBuilderResponse, error)
+	GetManagedPostgresLaunchBlockFunc      func(ctx context.Context, orgSlug, plan string) (string, error)
 	GetAllAppsCurrentReleaseTimestampsFunc func(ctx context.Context, orgSlug string) (*map[string]time.Time, error)
 	ListReleasesFunc                       func(ctx context.Context, appName string, count int) ([]uiex.Release, error)
 	GetCurrentReleaseFunc                  func(ctx context.Context, appName string) (*uiex.Release, error)
@@ -81,6 +82,13 @@ func (m *UiexClient) GetLaunchChecks(ctx context.Context, orgSlug string) (*uiex
 	}
 
 	return &uiex.LaunchChecks{}, nil
+}
+
+func (m *UiexClient) GetManagedPostgresLaunchBlock(ctx context.Context, orgSlug, plan string) (string, error) {
+	if m.GetManagedPostgresLaunchBlockFunc != nil {
+		return m.GetManagedPostgresLaunchBlockFunc(ctx, orgSlug, plan)
+	}
+	return "", nil
 }
 
 func (m *UiexClient) PromoteMachineEgressIP(ctx context.Context, appName string, egressIP string) error {
