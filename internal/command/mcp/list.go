@@ -36,6 +36,7 @@ Use ` + "`--json`" + ` for machine-readable output.
 		},
 		flag.Bool{
 			Name:        "json",
+			Shorthand:   "j",
 			Description: "Output in JSON format",
 		},
 	)

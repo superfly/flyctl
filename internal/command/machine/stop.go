@@ -26,7 +26,7 @@ With no IDs, you pick machines of the app from a list in a terminal; without
 a terminal, IDs are required.
 
 Each machine gets ` + "`--signal`" + ` and is killed if it hasn't exited after
-` + "`--timeout`" + ` seconds. Without them, the machine's configured stop signal and
+` + "`--timeout`" + `. Without them, the machine's configured stop signal and
 kill timeout apply (` + "`kill_signal`" + ` and ` + "`kill_timeout`" + ` in ` + "`fly.toml`" + `), and
 the signal is SIGINT if none is set. The command doesn't wait for machines to
 reach the stopped state unless you set ` + "`--wait-timeout`" + `, which waits at most
@@ -52,10 +52,7 @@ reach the stopped state unless you set ` + "`--wait-timeout`" + `, which waits a
 			Shorthand:   "s",
 			Description: "Override the Machine's configured stop signal (SIGINT if none is configured)",
 		},
-		flag.Int{
-			Name:        "timeout",
-			Description: "Seconds to wait before sending SIGKILL to the machine",
-		},
+		flag.SecondsTimeout("Time to wait before sending SIGKILL to the machine"),
 		flag.Duration{
 			Name:        "wait-timeout",
 			Shorthand:   "w",
@@ -72,7 +69,7 @@ func runMachineStop(ctx context.Context) (err error) {
 		io      = iostreams.FromContext(ctx)
 		args    = flag.Args(ctx)
 		signal  = flag.GetString(ctx, "signal")
-		timeout = flag.GetInt(ctx, "timeout")
+		timeout = flag.TimeoutSeconds(ctx)
 	)
 
 	machines, ctx, err := selectManyMachines(ctx, args)

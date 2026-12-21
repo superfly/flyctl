@@ -60,6 +60,7 @@ the checkpoint holds.
 	cmd.Args = cobra.NoArgs
 
 	flag.Add(cmd,
+		flag.YesNoop(),
 		flag.JSONOutput(),
 		flag.String{
 			Name:        "comment",

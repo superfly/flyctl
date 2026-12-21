@@ -41,6 +41,7 @@ one you're also asked whether to keep it; --yes keeps it.`
 		flag.Yes(),
 		flag.Bool{
 			Name:        "json",
+			Shorthand:   "j",
 			Description: "Output the configuration in JSON format",
 		},
 		flag.Bool{
