@@ -165,6 +165,11 @@ func (lm *leasableMachine) Destroy(ctx context.Context, kill bool) error {
 		return err
 	}
 	lm.destroyed.Store(true)
+	// An in-flight refresh holds mu until its request returns. Stop it now
+	// so ReleaseLease can take mu even if the response never arrives.
+	if lm.leaseRefreshCancelFunc != nil {
+		lm.leaseRefreshCancelFunc()
+	}
 
 	return nil
 }

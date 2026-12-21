@@ -260,6 +260,38 @@ func TestLeasableMachineReleaseLease(t *testing.T) {
 }
 
 func TestLeasableMachineBackgroundLeaseRefresh(t *testing.T) {
+	t.Run("only a successful destroy cancels an in-flight refresh", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			started := make(chan context.Context)
+			destroyErr := errors.New("destroy failed")
+			client := &mock.FlapsClient{
+				DestroyFunc: func(context.Context, string, fly.RemoveMachineInput, string) error {
+					return destroyErr
+				},
+				RefreshLeaseFunc: func(ctx context.Context, _, _ string, _ *int, _ string) (*fly.MachineLease, error) {
+					started <- ctx
+					<-ctx.Done()
+					return nil, ctx.Err()
+				},
+			}
+			lm := newTestLeasableMachine(client, &fly.Machine{ID: "m1"})
+			lm.leaseNonce = "n1"
+			lm.StartBackgroundLeaseRefresh(ctx, time.Minute, time.Second)
+			refresh := <-started
+
+			require.ErrorIs(t, lm.Destroy(ctx, true), destroyErr)
+			require.NoError(t, refresh.Err())
+			destroyErr = nil
+			require.NoError(t, lm.Destroy(ctx, true))
+			require.ErrorIs(t, refresh.Err(), context.Canceled)
+			require.NoError(t, lm.ReleaseLease(ctx))
+			require.False(t, lm.HasLease())
+			require.NoError(t, ctx.Err())
+		})
+	})
+
 	t.Run("destroy during an in-flight refresh stops the next refresh", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			started := make(chan struct{})
