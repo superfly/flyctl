@@ -30,6 +30,17 @@ import (
 // so one stalled read leaves time for another poll.
 var exitEventReadTimeout = 30 * time.Second
 
+const (
+	// LeaseRequestTimeout bounds a single background refresh or lease release.
+	LeaseRequestTimeout = 10 * time.Second
+
+	// First delay before retrying a failed background refresh.
+	leaseRefreshRetryDelay = 250 * time.Millisecond
+)
+
+// How long a release waits for an in-flight refresh before canceling it.
+var leaseRefreshGracePeriod = 3 * time.Second
+
 type WaitOptions struct {
 	allowInfinite bool
 	justCreated   bool
@@ -93,8 +104,7 @@ type leasableMachine struct {
 	showLogs               bool
 	retryDelay             func(time.Duration) time.Duration
 
-	// mu protects leaseNonce. A leasableMachine shouldn't be shared between
-	// goroutines, but StartBackgroundLeaseRefresh breaks the rule.
+	// Serialize refresh and release so a late refresh can't recreate a cleared lease.
 	mu         sync.Mutex
 	leaseNonce string
 }
@@ -792,61 +802,85 @@ func (lm *leasableMachine) refreshLeaseUntilCanceled(ctx context.Context, durati
 		Max:    delayBetween + 20*time.Millisecond,
 		Jitter: true,
 	}
+	// Retry a failed refresh soon, while the lease still has time left.
+	retry := &backoff.Backoff{
+		Min:    leaseRefreshRetryDelay,
+		Max:    delayBetween,
+		Factor: 2,
+	}
+	// Use half the whole-second TTL sent to the API so a stalled background
+	// refresh leaves time for a retry. Direct refreshes use the caller's deadline.
+	ttl := duration.Truncate(time.Second)
+	timeout := min(LeaseRequestTimeout, max(time.Second, ttl/2))
 
+	next := b
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(lm.nextRetryDelay(b)):
+		case <-time.After(lm.nextRetryDelay(next)):
 		}
 		if lm.IsDestroyed() {
 			return
 		}
 
-		switch err := lm.RefreshLease(ctx, duration); {
+		refreshCtx, cancel := context.WithTimeoutCause(ctx, timeout, fmt.Errorf("refreshing machine lease: %w", context.DeadlineExceeded))
+		err := lm.RefreshLease(refreshCtx, duration)
+		cancel()
+		switch {
 		case err == nil:
-			// good times
-		case errors.Is(err, context.Canceled):
+			retry.Reset()
+			next = b
+		case ctx.Err() != nil || errors.Is(err, context.Canceled):
 			return
 		case strings.Contains(err.Error(), "machine not found"):
 			// machine is gone, no need to refresh its lease
 			return
 		default:
 			terminal.Warnf("error refreshing lease for machine %s: %v\n", lm.machine.ID, err)
+			next = retry
 		}
 	}
 }
 
 // ReleaseLease releases the lease on this machine.
 func (lm *leasableMachine) ReleaseLease(ctx context.Context) error {
+	stopRefresh := lm.leaseRefreshCancelFunc
+	if stopRefresh == nil {
+		stopRefresh = func() {}
+	}
+	if lm.IsDestroyed() {
+		stopRefresh()
+	}
+
+	// A refresh holds mu across its HTTP request. The server may still process
+	// a canceled refresh after the release and recreate the lease, so let it
+	// finish. Cancel it only if it stalls or the caller gives up.
+	graceCtx, cancelGrace := context.WithTimeout(ctx, leaseRefreshGracePeriod)
+	defer cancelGrace()
+	disarm := context.AfterFunc(graceCtx, stopRefresh)
+
 	lm.mu.Lock()
 	defer lm.mu.Unlock()
+	disarm()
+	stopRefresh()
 
 	nonce := lm.leaseNonce
-	lm.resetLease()
+	lm.leaseNonce = ""
 	if nonce == "" || lm.IsDestroyed() {
 		return nil
 	}
 
-	// when context is canceled, take 500ms to attempt to release the leases.
-	// The timeout must not derive from ctx itself, or it would already be canceled.
-	contextWasAlreadyCanceled := errors.Is(ctx.Err(), context.Canceled)
-	if contextWasAlreadyCanceled {
-		var cancel context.CancelFunc
-		cancelTimeout := 500 * time.Millisecond
-		ctx, cancel = context.WithTimeoutCause(context.WithoutCancel(ctx), cancelTimeout, fmt.Errorf("releasing machine lease: %w", context.DeadlineExceeded))
-		terminal.Infof("detected canceled context and allowing %s to release machine %s lease\n", cancelTimeout, lm.FormattedMachineId())
-		defer cancel()
+	timeout := LeaseRequestTimeout
+	if errors.Is(ctx.Err(), context.Canceled) {
+		ctx = context.WithoutCancel(ctx)
+		timeout = 500 * time.Millisecond
+		terminal.Infof("detected canceled context and allowing %s to release machine %s lease\n", timeout, lm.FormattedMachineId())
 	}
+	ctx, cancel := context.WithTimeoutCause(ctx, timeout, fmt.Errorf("releasing machine lease: %w", context.DeadlineExceeded))
+	defer cancel()
 
 	return lm.flapsClient.ReleaseLease(ctx, lm.appName, lm.machine.ID, nonce)
-}
-
-func (lm *leasableMachine) resetLease() {
-	lm.leaseNonce = ""
-	if lm.leaseRefreshCancelFunc != nil {
-		lm.leaseRefreshCancelFunc()
-	}
 }
 
 func (lm *leasableMachine) GetMinIntervalAndMinGracePeriod() (time.Duration, time.Duration) {

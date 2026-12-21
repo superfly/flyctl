@@ -250,7 +250,7 @@ func testConcurrentReleaseCommands(t *testing.T, cleanupStatus int) {
 func TestReleaseCommandShortLease(t *testing.T) {
 	for _, ttl := range []time.Duration{time.Millisecond, time.Second, time.Second + time.Nanosecond, 1500 * time.Millisecond} {
 		duration := deploymentLeaseDuration(&ttl)
-		md := machineDeployment{leaseTimeout: duration, leaseDelayBetween: (duration - time.Second) / 3}
+		md := machineDeployment{leaseTimeout: duration, leaseDelayBetween: deploymentLeaseRefreshDelay(duration)}
 		require.Equal(t, 2*time.Second, md.releaseCommandLeaseDuration())
 		require.Equal(t, time.Second/3, md.releaseCommandLeaseRefreshDelay())
 	}

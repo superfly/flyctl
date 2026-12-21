@@ -259,6 +259,210 @@ func TestLeasableMachineReleaseLease(t *testing.T) {
 	})
 }
 
+func setLeaseRefreshGracePeriod(t *testing.T, d time.Duration) {
+	t.Helper()
+	old := leaseRefreshGracePeriod
+	leaseRefreshGracePeriod = d
+	t.Cleanup(func() { leaseRefreshGracePeriod = old })
+}
+
+// The release tests below use real time: synctest's clock doesn't advance
+// while ReleaseLease waits for the mutex.
+func TestReleaseLeaseStopsStalledRefresh(t *testing.T) {
+	const grace = 50 * time.Millisecond
+	for _, tc := range []struct {
+		name         string
+		destroy      bool
+		cancelCaller bool
+		grace        time.Duration
+		releases     int
+	}{
+		{name: "live machine", grace: grace, releases: 1},
+		// These must not wait for the grace period.
+		{name: "destroyed machine", destroy: true, grace: time.Hour},
+		{name: "canceled caller", cancelCaller: true, grace: time.Hour, releases: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setLeaseRefreshGracePeriod(t, tc.grace)
+			started := make(chan struct{})
+			var refreshCanceled atomic.Bool
+			releases := 0
+			client := &mock.FlapsClient{
+				DestroyFunc: func(context.Context, string, fly.RemoveMachineInput, string) error { return nil },
+				RefreshLeaseFunc: func(ctx context.Context, _, _ string, _ *int, _ string) (*fly.MachineLease, error) {
+					close(started)
+					<-ctx.Done()
+					refreshCanceled.Store(errors.Is(ctx.Err(), context.Canceled))
+					return nil, ctx.Err()
+				},
+				ReleaseLeaseFunc: func(ctx context.Context, _, _, nonce string) error {
+					releases++
+					assert.Equal(t, "n1", nonce)
+					assert.True(t, refreshCanceled.Load(), "released the lease before the refresh stopped")
+					return ctx.Err()
+				},
+			}
+			lm := newTestLeasableMachine(client, &fly.Machine{ID: "m1"})
+			lm.leaseNonce = "n1"
+			lm.StartBackgroundLeaseRefresh(t.Context(), time.Minute, time.Second)
+			<-started
+			if tc.destroy {
+				require.NoError(t, lm.Destroy(t.Context(), true))
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.cancelCaller {
+				cancel()
+			}
+
+			start := time.Now()
+			require.NoError(t, lm.ReleaseLease(ctx))
+			elapsed := time.Since(start)
+			if tc.grace == grace {
+				assert.GreaterOrEqual(t, elapsed, grace)
+			}
+			// Well below the refresh's own timeout.
+			assert.Less(t, elapsed, 5*time.Second)
+			assert.True(t, refreshCanceled.Load())
+			assert.False(t, lm.HasLease())
+			assert.Equal(t, tc.releases, releases)
+		})
+	}
+}
+
+// The server may process a canceled refresh after the release and recreate
+// the lease, so a refresh that is making progress must finish first.
+func TestReleaseLeaseWaitsForHealthyRefresh(t *testing.T) {
+	setLeaseRefreshGracePeriod(t, time.Hour)
+	started := make(chan struct{})
+	var refreshes atomic.Int32
+	var refreshed atomic.Bool
+	client := &mock.FlapsClient{
+		RefreshLeaseFunc: func(ctx context.Context, _, _ string, _ *int, nonce string) (*fly.MachineLease, error) {
+			if refreshes.Add(1) == 1 {
+				close(started)
+			}
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(50 * time.Millisecond):
+			}
+			refreshed.Store(true)
+
+			return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: nonce}}, nil
+		},
+		ReleaseLeaseFunc: func(context.Context, string, string, string) error {
+			assert.True(t, refreshed.Load(), "the refresh was canceled instead of finishing")
+			return nil
+		},
+	}
+	lm := newTestLeasableMachine(client, &fly.Machine{ID: "m1"})
+	lm.leaseNonce = "n1"
+	lm.StartBackgroundLeaseRefresh(t.Context(), time.Minute, time.Second)
+	<-started
+	require.NoError(t, lm.ReleaseLease(t.Context()))
+	after := refreshes.Load()
+	time.Sleep(20 * time.Millisecond)
+	assert.Equal(t, after, refreshes.Load(), "refreshing continued after the release")
+}
+
+func TestDirectRefreshLeaseUsesCallerDeadline(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := &mock.FlapsClient{
+			RefreshLeaseFunc: func(ctx context.Context, _, _ string, _ *int, nonce string) (*fly.MachineLease, error) {
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(11 * time.Second):
+					return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: nonce}}, nil
+				}
+			},
+		}
+		lm := newTestLeasableMachine(client, &fly.Machine{ID: "m1"})
+		lm.leaseNonce = "n1"
+
+		// A slow direct refresh must not abort release command setup.
+		require.NoError(t, lm.RefreshLease(t.Context(), 13*time.Second))
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		require.ErrorIs(t, lm.RefreshLease(ctx, 13*time.Second), context.DeadlineExceeded)
+		assert.True(t, lm.HasLease())
+	})
+}
+
+func TestReleaseLeaseTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := &mock.FlapsClient{
+			ReleaseLeaseFunc: func(ctx context.Context, _, _, _ string) error {
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		}
+		lm := newTestLeasableMachine(client, &fly.Machine{ID: "m1"})
+		lm.leaseNonce = "n1"
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+
+		start := time.Now()
+		require.ErrorIs(t, lm.ReleaseLease(ctx), context.DeadlineExceeded)
+		assert.Equal(t, 10*time.Second, time.Since(start))
+		assert.NoError(t, ctx.Err())
+		assert.False(t, lm.HasLease())
+	})
+}
+
+// Uses the delays of a deploy: a refresh starts (ttl-1s)/3 after the last one.
+func TestBackgroundRefreshKeepsLeaseAlive(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		ttl  time.Duration
+		// Response time of each refresh, repeating the last. Zero never answers.
+		responses []time.Duration
+	}{
+		{name: "slow responses", ttl: 13 * time.Second, responses: []time.Duration{5 * time.Second}},
+		{name: "one stalled request", ttl: 13 * time.Second, responses: []time.Duration{0, time.Second}},
+		{name: "one stalled request on the shortest lease", ttl: 2 * time.Second, responses: []time.Duration{0, 100 * time.Millisecond}},
+		{name: "one stalled request on a long lease", ttl: time.Minute, responses: []time.Duration{0, time.Second}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				calls, renewals := 0, 0
+				expires := time.Now().Add(tc.ttl)
+				client := &mock.FlapsClient{
+					RefreshLeaseFunc: func(ctx context.Context, _, _ string, _ *int, nonce string) (*fly.MachineLease, error) {
+						response := tc.responses[min(calls, len(tc.responses)-1)]
+						calls++
+						if response == 0 {
+							<-ctx.Done()
+							return nil, ctx.Err()
+						}
+						select {
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						case <-time.After(response):
+						}
+						assert.True(t, time.Now().Before(expires), "the lease expired before refresh %d finished", calls)
+						expires = time.Now().Add(tc.ttl)
+						renewals++
+
+						return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: nonce}}, nil
+					},
+				}
+				lm := newTestLeasableMachine(client, &fly.Machine{ID: "m1"})
+				lm.retryDelay = nil
+				lm.leaseNonce = "n1"
+				ctx, cancel := context.WithCancel(t.Context())
+				lm.StartBackgroundLeaseRefresh(ctx, tc.ttl, (tc.ttl-time.Second)/3)
+				time.Sleep(3 * tc.ttl)
+				cancel()
+				synctest.Wait()
+				assert.GreaterOrEqual(t, renewals, 3)
+			})
+		})
+	}
+}
+
 func TestLeasableMachineBackgroundLeaseRefresh(t *testing.T) {
 	t.Run("only a successful destroy cancels an in-flight refresh", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
