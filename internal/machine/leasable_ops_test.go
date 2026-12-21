@@ -366,13 +366,34 @@ func TestReleaseLeaseWaitsForHealthyRefresh(t *testing.T) {
 	assert.Equal(t, after, refreshes.Load(), "refreshing continued after the release")
 }
 
-func TestLeaseRequestTimeouts(t *testing.T) {
+func TestDirectRefreshLeaseUsesCallerDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		client := &mock.FlapsClient{
-			RefreshLeaseFunc: func(ctx context.Context, _, _ string, _ *int, _ string) (*fly.MachineLease, error) {
-				<-ctx.Done()
-				return nil, ctx.Err()
+			RefreshLeaseFunc: func(ctx context.Context, _, _ string, _ *int, nonce string) (*fly.MachineLease, error) {
+				select {
+				case <-ctx.Done():
+					return nil, ctx.Err()
+				case <-time.After(11 * time.Second):
+					return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: nonce}}, nil
+				}
 			},
+		}
+		lm := newTestLeasableMachine(client, &fly.Machine{ID: "m1"})
+		lm.leaseNonce = "n1"
+
+		// A slow direct refresh must not abort release command setup.
+		require.NoError(t, lm.RefreshLease(t.Context(), 13*time.Second))
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		require.ErrorIs(t, lm.RefreshLease(ctx, 13*time.Second), context.DeadlineExceeded)
+		assert.True(t, lm.HasLease())
+	})
+}
+
+func TestReleaseLeaseTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := &mock.FlapsClient{
 			ReleaseLeaseFunc: func(ctx context.Context, _, _, _ string) error {
 				<-ctx.Done()
 				return ctx.Err()
@@ -383,14 +404,7 @@ func TestLeaseRequestTimeouts(t *testing.T) {
 		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
 		defer cancel()
 
-		// A short lease must not shorten a direct refresh: callers can treat
-		// its failure as fatal.
 		start := time.Now()
-		require.ErrorIs(t, lm.RefreshLease(ctx, 2*time.Second), context.DeadlineExceeded)
-		assert.Equal(t, 10*time.Second, time.Since(start))
-		assert.True(t, lm.HasLease())
-
-		start = time.Now()
 		require.ErrorIs(t, lm.ReleaseLease(ctx), context.DeadlineExceeded)
 		assert.Equal(t, 10*time.Second, time.Since(start))
 		assert.NoError(t, ctx.Err())

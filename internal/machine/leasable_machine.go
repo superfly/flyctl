@@ -31,7 +31,7 @@ import (
 var exitEventReadTimeout = 30 * time.Second
 
 const (
-	// LeaseRequestTimeout bounds a single lease refresh or release request.
+	// LeaseRequestTimeout bounds a single background refresh or lease release.
 	LeaseRequestTimeout = 10 * time.Second
 
 	// First delay before retrying a failed background refresh.
@@ -756,19 +756,12 @@ func (lm *leasableMachine) VerifyLease(ctx context.Context) (int64, error) {
 }
 
 func (lm *leasableMachine) RefreshLease(ctx context.Context, duration time.Duration) error {
-	return lm.refreshLease(ctx, duration, LeaseRequestTimeout)
-}
-
-func (lm *leasableMachine) refreshLease(ctx context.Context, duration, timeout time.Duration) error {
 	lm.mu.Lock()
 	defer lm.mu.Unlock()
 
 	if err := ctx.Err(); err != nil {
 		return err
 	}
-
-	ctx, cancel := context.WithTimeoutCause(ctx, timeout, fmt.Errorf("refreshing machine lease: %w", context.DeadlineExceeded))
-	defer cancel()
 
 	seconds := int(duration.Seconds())
 	refreshedLease, err := lm.flapsClient.RefreshLease(ctx, lm.appName, lm.machine.ID, &seconds, lm.leaseNonce)
@@ -807,9 +800,10 @@ func (lm *leasableMachine) refreshLeaseUntilCanceled(ctx context.Context, durati
 		Max:    delayBetween,
 		Factor: 2,
 	}
-	// Refreshes start about a third of the way into the lease. Half of it
-	// tolerates a slow response and leaves time for a retry before expiry.
-	timeout := min(LeaseRequestTimeout, max(time.Second, duration/2))
+	// Use half the whole-second TTL sent to the API so a stalled background
+	// refresh leaves time for a retry. Direct refreshes use the caller's deadline.
+	ttl := duration.Truncate(time.Second)
+	timeout := min(LeaseRequestTimeout, max(time.Second, ttl/2))
 
 	next := b
 	for {
@@ -822,7 +816,10 @@ func (lm *leasableMachine) refreshLeaseUntilCanceled(ctx context.Context, durati
 			return
 		}
 
-		switch err := lm.refreshLease(ctx, duration, timeout); {
+		refreshCtx, cancel := context.WithTimeoutCause(ctx, timeout, fmt.Errorf("refreshing machine lease: %w", context.DeadlineExceeded))
+		err := lm.RefreshLease(refreshCtx, duration)
+		cancel()
+		switch {
 		case err == nil:
 			retry.Reset()
 			next = b
