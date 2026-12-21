@@ -42,6 +42,13 @@ func agentCommand(ctx context.Context, executable, logFile string) *exec.Cmd {
 		cmdutil.SetSysProcAttributes(cmd)
 	}
 
+	// The shared agent outlives this command: run it from the config directory so
+	// it doesn't keep the caller's directory in use (Windows won't delete that),
+	// unless a relative config or socket path has to resolve against it.
+	if dir := flyctl.ConfigDir(); !Isolated() && filepath.IsAbs(dir) && filepath.IsAbs(PathToSocket()) {
+		cmd.Dir = dir
+	}
+
 	return cmd
 }
 
