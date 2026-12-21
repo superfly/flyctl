@@ -259,6 +259,88 @@ func TestLeasableMachineReleaseLease(t *testing.T) {
 	})
 }
 
+func TestReleaseLeaseCancelsInFlightRefresh(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		destroy  bool
+		releases int
+	}{
+		{name: "destroyed machine", destroy: true},
+		{name: "live machine", releases: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			started := make(chan struct{})
+			var refreshCanceled atomic.Bool
+			releases := 0
+			client := &mock.FlapsClient{
+				DestroyFunc: func(context.Context, string, fly.RemoveMachineInput, string) error { return nil },
+				RefreshLeaseFunc: func(ctx context.Context, _, _ string, _ *int, _ string) (*fly.MachineLease, error) {
+					close(started)
+					<-ctx.Done()
+					refreshCanceled.Store(errors.Is(ctx.Err(), context.Canceled))
+					return nil, ctx.Err()
+				},
+				ReleaseLeaseFunc: func(ctx context.Context, _, _, nonce string) error {
+					releases++
+					assert.Equal(t, "n1", nonce)
+					assert.True(t, refreshCanceled.Load(), "released the lease before the refresh stopped")
+					return ctx.Err()
+				},
+			}
+			lm := newTestLeasableMachine(client, &fly.Machine{ID: "m1"})
+			lm.leaseNonce = "n1"
+			// The parent deadline only serves to unblock a broken implementation.
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			lm.StartBackgroundLeaseRefresh(ctx, time.Minute, time.Second)
+			select {
+			case <-started:
+			case <-ctx.Done():
+				t.Fatal("refresh never started")
+			}
+			if tc.destroy {
+				require.NoError(t, lm.Destroy(ctx, true))
+			}
+			require.NoError(t, lm.ReleaseLease(ctx))
+			require.NoError(t, ctx.Err(), "cleanup waited for the parent deadline")
+			assert.True(t, refreshCanceled.Load())
+			assert.False(t, lm.HasLease())
+			assert.Equal(t, tc.releases, releases)
+		})
+	}
+}
+
+func TestLeaseRequestTimeouts(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		client := &mock.FlapsClient{
+			RefreshLeaseFunc: func(ctx context.Context, _, _ string, _ *int, _ string) (*fly.MachineLease, error) {
+				<-ctx.Done()
+				return nil, ctx.Err()
+			},
+			ReleaseLeaseFunc: func(ctx context.Context, _, _, _ string) error {
+				<-ctx.Done()
+				return ctx.Err()
+			},
+		}
+		lm := newTestLeasableMachine(client, &fly.Machine{ID: "m1"})
+		lm.leaseNonce = "n1"
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+
+		const ttl = 13 * time.Second
+		start := time.Now()
+		require.ErrorIs(t, lm.RefreshLease(ctx, ttl), context.DeadlineExceeded)
+		assert.Equal(t, ttl/3, time.Since(start))
+		assert.True(t, lm.HasLease())
+
+		start = time.Now()
+		require.ErrorIs(t, lm.ReleaseLease(ctx), context.DeadlineExceeded)
+		assert.Equal(t, 10*time.Second, time.Since(start))
+		assert.NoError(t, ctx.Err())
+		assert.False(t, lm.HasLease())
+	})
+}
+
 func TestLeasableMachineBackgroundLeaseRefresh(t *testing.T) {
 	t.Run("destroy during an in-flight refresh stops the next refresh", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
