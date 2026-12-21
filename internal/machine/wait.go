@@ -34,6 +34,15 @@ func WaitForStartOrStop(ctx context.Context, appName string, machine *fly.Machin
 	return err
 }
 
+// The API long-polls for at most a minute. Allow time for the response,
+// then retry a stalled read within the caller's original wait budget.
+func waitForStateOnce(ctx context.Context, client flapsutil.FlapsClient, appName, machineID string, opts ...flaps.WaitOption) error {
+	readCtx, cancel := context.WithTimeout(ctx, 70*time.Second)
+	defer cancel()
+
+	return client.Wait(readCtx, appName, machineID, opts...)
+}
+
 func waitForStartOrStop(ctx context.Context, appName string, machine *fly.Machine, action string, timeout time.Duration, fromEventID, version string) (string, error) {
 	flapsClient := flapsutil.ClientFromContext(ctx)
 
@@ -69,7 +78,9 @@ func waitForStartOrStop(ctx context.Context, appName string, machine *fly.Machin
 	waitingForFirstStart := false
 	for {
 		err := waitCtx.Err()
-		if err == nil {
+		if err == nil && action == "stop" {
+			err = waitForStateOnce(waitCtx, flapsClient, appName, machine.ID, waitOpts...)
+		} else if err == nil {
 			err = flapsClient.Wait(waitCtx, appName, machine.ID, waitOpts...)
 		}
 		if err == nil {

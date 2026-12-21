@@ -19,6 +19,21 @@ import (
 )
 
 func TestBlueGreenWaitForSlowStopWithoutRestart(t *testing.T) {
+	testBlueGreenSlowStop(t, func(context.Context) error {
+		time.Sleep(time.Minute)
+		return &flaps.FlapsError{ResponseStatusCode: http.StatusRequestTimeout, OriginalError: errors.New("deadline_exceeded: machine failed to reach desired state, stopped, currently stopping")}
+	})
+}
+
+func TestBlueGreenRetriesStalledStopWait(t *testing.T) {
+	testBlueGreenSlowStop(t, func(ctx context.Context) error {
+		<-ctx.Done()
+		return ctx.Err()
+	})
+}
+
+func testBlueGreenSlowStop(t *testing.T, firstWait func(context.Context) error) {
+	t.Helper()
 	// Give the replacement a distinct ID and a launch lease.
 	client := &mockFlapsClient{nextMachineID: 1, leases: map[string]struct{}{"2": {}}}
 	bg := newBlueGreenStrategy(client, 1)
@@ -30,19 +45,18 @@ func TestBlueGreenWaitForSlowStopWithoutRestart(t *testing.T) {
 		var start time.Time
 		calls := 0
 		waits := &mock.FlapsClient{}
-		waits.WaitFunc = func(_ context.Context, _, id string, _ ...flaps.WaitOption) error {
+		waits.WaitFunc = func(ctx context.Context, _, id string, _ ...flaps.WaitOption) error {
 			if id != m.ID {
 				return nil
 			}
 			calls++
 			if calls == 1 {
 				start = time.Now()
-				time.Sleep(time.Minute)
-				return &flaps.FlapsError{ResponseStatusCode: http.StatusRequestTimeout, OriginalError: errors.New("deadline_exceeded: machine failed to reach desired state, stopped, currently stopping")}
+				return firstWait(ctx)
 			}
 			time.Sleep(time.Until(start.Add(71 * time.Second)))
 
-			return nil
+			return ctx.Err()
 		}
 		ctx := flapsutil.NewContextWithClient(t.Context(), waits)
 		require.NoError(t, bg.Deploy(ctx))
