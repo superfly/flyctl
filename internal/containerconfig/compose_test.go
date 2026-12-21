@@ -76,6 +76,52 @@ services:
 	}
 }
 
+func TestComposeEnvironmentForms(t *testing.T) {
+	want := map[string]string{
+		"RACK_ENV": "development",
+		"SHOW":     "true",
+		"PORT":     "8080",
+		"URL":      "postgres://a?b=c",
+		"EMPTY":    "",
+		"UNSET":    "",
+	}
+	for name, env := range map[string]string{
+		"list": `
+      - RACK_ENV=development
+      - &show SHOW=true
+      - PORT=8080
+      - URL=postgres://a?b=c
+      - EMPTY=
+      - UNSET
+      - *show`,
+		"map": `
+      RACK_ENV: development
+      SHOW: true
+      PORT: 8080
+      URL: postgres://a?b=c
+      EMPTY: ""
+      UNSET:`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "compose.yml")
+			data := "services:\n  web:\n    image: nginx\n    environment:" + env + "\n"
+			require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
+			var m fly.MachineConfig
+			require.NoError(t, ParseComposeFileWithPath(&m, path))
+			require.Len(t, m.Containers, 1)
+			require.Equal(t, want, m.Containers[0].ExtraEnv)
+		})
+	}
+
+	for _, env := range []string{" FOO=bar", "\n      - {FOO: bar}", "\n      -"} {
+		path := filepath.Join(t.TempDir(), "compose.yml")
+		data := "services:\n  web:\n    image: nginx\n    environment:" + env + "\n"
+		require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
+		var m fly.MachineConfig
+		require.ErrorContains(t, ParseComposeFileWithPath(&m, path), "environment")
+	}
+}
+
 func TestParseComposeRestartPolicy(t *testing.T) {
 	tests := []struct {
 		name    string
