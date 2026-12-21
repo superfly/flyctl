@@ -69,6 +69,7 @@ type LeasableMachine interface {
 	Start(context.Context) error
 	Stop(context.Context, string) error
 	Destroy(context.Context, bool) error
+	MarkDestroyed()
 	Cordon(context.Context) error
 	WaitForState(context.Context, string, time.Duration, ...WaitOption) error
 	WaitForSmokeChecksToPass(context.Context) error
@@ -164,14 +165,20 @@ func (lm *leasableMachine) Destroy(ctx context.Context, kill bool) error {
 	if err != nil {
 		return err
 	}
+	lm.MarkDestroyed()
+
+	return nil
+}
+
+// MarkDestroyed records a successful deletion even when the caller had to
+// destroy the Machine without its lease.
+func (lm *leasableMachine) MarkDestroyed() {
 	lm.destroyed.Store(true)
 	// An in-flight refresh holds mu until its request returns. Stop it now
 	// so ReleaseLease can take mu even if the response never arrives.
 	if lm.leaseRefreshCancelFunc != nil {
 		lm.leaseRefreshCancelFunc()
 	}
-
-	return nil
 }
 
 func (lm *leasableMachine) Cordon(ctx context.Context) error {
