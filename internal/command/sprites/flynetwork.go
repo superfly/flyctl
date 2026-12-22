@@ -138,8 +138,10 @@ destinations. One of --allow-all, --sprite-label or --name-prefix is required.
 
 Changing the policy ends every open connection through the Fly network
 connection at once, including those of sprites that keep access; they can
-reconnect straight away. Later, a sprite whose labels or name stop matching
-loses its connections within about a minute.
+reconnect straight away. A sprite the new policy lets in can connect within a
+few seconds, or about 30 seconds if it looked up a private name while it was
+blocked. Later, a sprite whose labels or name stop matching loses its
+connections within about a minute.
 `
 	)
 
