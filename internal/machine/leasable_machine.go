@@ -824,10 +824,10 @@ func (lm *leasableMachine) refreshLeaseUntilCanceled(ctx context.Context, durati
 	for {
 		delay := lm.nextRetryDelay(next)
 		if next == retry {
-			// Leave one retry interval for the request without accelerating
-			// sustained failures once this window has passed.
-			if left := time.Until(renewBy) - leaseRefreshRetryDelay; left >= leaseRefreshRetryDelay {
-				delay = min(delay, left)
+			// Reserve a retry interval for the request when possible. Never
+			// shorten the wait below the retry minimum to chase expiry.
+			if left := time.Until(renewBy); left > leaseRefreshRetryDelay {
+				delay = min(delay, max(leaseRefreshRetryDelay, left-leaseRefreshRetryDelay))
 			}
 		}
 		select {

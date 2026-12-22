@@ -92,3 +92,35 @@ func TestBackgroundRefreshBeforeLeaseExpiry(t *testing.T) {
 		})
 	}
 }
+
+func TestBackgroundRefreshLastRetry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		renewBy := time.Now().Add(12 * time.Second)
+		failedAt := renewBy.Add(-400 * time.Millisecond)
+		var attempts []time.Time
+		client := &mock.FlapsClient{
+			RefreshLeaseFunc: func(context.Context, string, string, *int, string) (*fly.MachineLease, error) {
+				attempts = append(attempts, time.Now())
+				switch len(attempts) {
+				case 5:
+					// The next backoff is 4s, but there's still time for one retry.
+					time.Sleep(time.Until(failedAt))
+				case 7:
+					cancel()
+				}
+
+				return nil, fmt.Errorf("unavailable")
+			},
+		}
+		lm := newTestLeasableMachine(client, &fly.Machine{ID: "m1"})
+		lm.leaseNonce = "n1"
+		lm.retryDelay = nil
+		lm.refreshLeaseUntilCanceled(ctx, 13*time.Second, 4*time.Second)
+		require.Len(t, attempts, 7)
+		require.Less(t, attempts[5].Sub(failedAt), 400*time.Millisecond)
+		require.GreaterOrEqual(t, attempts[5].Sub(failedAt), 250*time.Millisecond)
+		require.Equal(t, 4*time.Second, attempts[6].Sub(attempts[5]))
+	})
+}
