@@ -52,6 +52,7 @@ func TestUpdatePreviewSettingsSendsOnlyWhatChanges(t *testing.T) {
 		{"label trigger", PreviewSettingsUpdate{Trigger: &label, Label: &name}, `{"trigger":"label","label":"preview"}`},
 		{"every pull request", PreviewSettingsUpdate{Trigger: &all}, `{"trigger":"all"}`},
 		{"label only", PreviewSettingsUpdate{Label: &name}, `{"label":"preview"}`},
+		{"clear label", PreviewSettingsUpdate{ClearLabel: true, Label: &name}, `{"label":null}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, client := newLaunchChecksTestClient(t, func(w http.ResponseWriter, r *http.Request) {

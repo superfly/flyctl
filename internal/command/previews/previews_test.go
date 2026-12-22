@@ -138,6 +138,8 @@ func TestUpdateSettings(t *testing.T) {
 		{"label trigger", []string{"--trigger", "label", "--label", " preview "}, `{"trigger":"label","label":"preview"}`},
 		{"every pull request", []string{"--trigger", "all"}, `{"trigger":"all"}`},
 		{"label only", []string{"--label", "needs preview"}, `{"label":"needs preview"}`},
+		{"clear label", []string{"--label", ""}, `{"label":null}`},
+		{"clear a blank label", []string{"--trigger", "all", "--label", "  "}, `{"trigger":"all","label":null}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var sent uiex.PreviewSettingsUpdate
@@ -176,7 +178,7 @@ func TestUpdateSettingsRefusesBadLimits(t *testing.T) {
 func TestUpdateSettingsRefusesBadTriggers(t *testing.T) {
 	client := &mock.UiexClient{
 		UpdatePreviewSettingsFunc: func(context.Context, string, uiex.PreviewSettingsUpdate) (*uiex.PreviewSettings, error) {
-			t.Fatal("no request for a bad trigger or label")
+			t.Fatal("no request for a bad trigger")
 			return nil, nil
 		},
 	}
@@ -184,11 +186,6 @@ func TestUpdateSettingsRefusesBadTriggers(t *testing.T) {
 	for _, value := range []string{"", "labels", "ALL"} {
 		r := run(t, client, "--trigger", value)
 		assert.EqualError(t, r.err, `--trigger is "all" or "label"`, value)
-	}
-
-	for _, value := range []string{"", "  "} {
-		r := run(t, client, "--trigger", "label", "--label", value)
-		assert.EqualError(t, r.err, "--label needs a label name", value)
 	}
 }
 

@@ -62,6 +62,7 @@ and --max-running default goes back to the organization's default.
 
 --trigger label previews only pull requests carrying the label set with --label
 (matched case-insensitively), and --trigger all goes back to every pull request.
+--label "" removes the saved label, which needs --trigger all.
 A pull request with a preview keeps it until it closes, label or not. All of
 these need previews on.`
 	)
@@ -86,7 +87,7 @@ these need previews on.`
 		flag.Bool{Name: "public-urls", Description: "Open preview URLs to anyone with the link (--public-urls=false to require a Fly.io login)"},
 		flag.String{Name: "max-running", Description: "How many previews run at once: a positive number, or \"default\""},
 		flag.String{Name: "trigger", Description: "Which pull requests get a preview: \"all\", or \"label\" for those carrying --label"},
-		flag.String{Name: "label", Description: "The GitHub label a pull request needs when --trigger is \"label\""},
+		flag.String{Name: "label", Description: "The GitHub label a pull request needs when --trigger is \"label\" (--label \"\" removes it)"},
 	)
 	cmd.MarkFlagsMutuallyExclusive("enable", "disable")
 
@@ -172,9 +173,10 @@ func settingsUpdate(ctx context.Context) (*uiex.PreviewSettingsUpdate, error) {
 	if flag.IsSpecified(ctx, "label") {
 		value := strings.TrimSpace(flag.GetString(ctx, "label"))
 		if value == "" {
-			return nil, fmt.Errorf("--label needs a label name")
+			update.ClearLabel = true
+		} else {
+			update.Label = &value
 		}
-		update.Label = &value
 		changed = true
 	}
 

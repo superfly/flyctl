@@ -55,7 +55,9 @@ type PreviewSettingsUpdate struct {
 	// Trigger is PreviewTriggerAll or PreviewTriggerLabel. PreviewTriggerLabel
 	// needs a label, given in Label or already set.
 	Trigger *string
-	Label   *string
+	// Label sets the label. ClearLabel removes it and wins over Label.
+	Label      *string
+	ClearLabel bool
 }
 
 func (u PreviewSettingsUpdate) MarshalJSON() ([]byte, error) {
@@ -75,7 +77,10 @@ func (u PreviewSettingsUpdate) MarshalJSON() ([]byte, error) {
 	if u.Trigger != nil {
 		body["trigger"] = *u.Trigger
 	}
-	if u.Label != nil {
+	switch {
+	case u.ClearLabel:
+		body["label"] = nil
+	case u.Label != nil:
 		body["label"] = *u.Label
 	}
 
