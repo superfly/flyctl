@@ -162,6 +162,8 @@ type machineDeployment struct {
 	machineSet            machine.MachineSet
 	releaseCommandMachine machine.MachineSet
 	availableVolumeCounts map[string]map[string]int
+	inventoryRegions      *flaps.RegionData
+	primaryRegionInUse    bool
 	strategy              string
 	releaseId             string
 	releaseVersion        int
@@ -376,6 +378,10 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 		return nil, err
 	}
 
+	if err := md.checkPrimaryRegion(ctx); err != nil {
+		return nil, err
+	}
+
 	// Provisioning must come after setVolumes
 	if err := md.provisionFirstDeploy(ctx, args.AllocIP, args.Org); err != nil {
 		tracing.RecordError(ctx, span, err, "failed to provision first depoloy")
@@ -474,9 +480,18 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 		}
 	}
 
+	// Keep evidence of resources outside the update set. A filtered Machine
+	// stays put, and removing a process group leaves its volumes behind.
+	primary := flag.NormalizeRegion(md.appConfig.PrimaryRegion)
+	md.primaryRegionInUse = false
 	filtersApplied := map[string]struct{}{}
 	machines = slices.DeleteFunc(machines, func(m *fly.Machine) bool {
-		return md.machineFilteredFromDeployment(m, filtersApplied)
+		filtered := md.machineFilteredFromDeployment(m, filtersApplied)
+		if cfg := m.GetConfig(); m.Region == primary && (filtered || (cfg != nil && len(cfg.Mounts) > 0)) {
+			md.primaryRegionInUse = true
+		}
+
+		return filtered
 	})
 
 	if md.strategy == "bluegreen" && len(machines) == 0 {
@@ -489,6 +504,10 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 
 			return err
 		}
+	}
+
+	if slices.ContainsFunc(activeMachines, func(m *fly.Machine) bool { return m.Region == primary }) {
+		md.primaryRegionInUse = true
 	}
 
 	if nMachines == 0 && len(activeMachines) > 0 {
@@ -553,6 +572,7 @@ func (md *machineDeployment) verifyMissingProcessGroups(ctx context.Context, mis
 	if regionData == nil {
 		return errors.New("could not verify whether the Machine inventory is complete: Fly returned no regions")
 	}
+	md.inventoryRegions = regionData
 	group, scanCtx := errgroup.WithContext(ctx)
 	group.SetLimit(machineInventoryRegionWorkers)
 	seenRegions := make(map[string]bool)
@@ -687,6 +707,10 @@ func (md *machineDeployment) setVolumes(ctx context.Context) error {
 		return fmt.Errorf("Error fetching application volumes: %w", err)
 	}
 
+	primary := flag.NormalizeRegion(md.appConfig.PrimaryRegion)
+	if slices.ContainsFunc(volumes, func(v fly.Volume) bool { return v.Region == primary && v.State == "created" }) {
+		md.primaryRegionInUse = true
+	}
 	unattached := lo.Filter(volumes, func(v fly.Volume, _ int) bool {
 		return v.AttachedAllocation == nil && v.AttachedMachine == nil && v.HostStatus == "ok"
 	})

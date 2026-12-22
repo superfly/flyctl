@@ -226,6 +226,11 @@ skip that question, and without a terminal --yes is required. A [mounts]
 source that names a different volume than the Machine's stops the deploy,
 even with --yes.
 
+If your primary region is deprecated, flyctl may ask whether to try
+creating new Machines or volumes there. With --yes or without a terminal,
+it skips the prompt. If flyctl stops before removing old process groups,
+deploy the new groups first or choose a region with --primary-region.
+
 To disable colorized output and show full Docker build output, set the
 environment variable NO_COLOR=1.`
 		short = "Deploy an app"

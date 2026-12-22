@@ -1414,7 +1414,7 @@ func (md *machineDeployment) createGroupMachine(ctx context.Context, groupName s
 	m, recovered, err := md.launchGroupMachine(ctx, *launchInput)
 	if err != nil {
 		releaseMachineExists := md.releaseCommandMachine != nil && !md.releaseCommandMachine.IsEmpty()
-		err = fmt.Errorf("error creating a new machine: %w%s", err, machineLimitHint(err, options.limitAdvice, releaseMachineExists))
+		err = fmt.Errorf("error creating a new machine: %w%s", withRegionAdvice(ctx, err), machineLimitHint(err, options.limitAdvice, releaseMachineExists))
 		if m == nil {
 			return nil, err
 		}
