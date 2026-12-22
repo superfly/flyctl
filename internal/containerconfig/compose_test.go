@@ -142,6 +142,8 @@ func TestComposeCommandForms(t *testing.T) {
 		{name: "shell script", yaml: `{entrypoint: ["/bin/sh", "-c"], command: 'echo ready && echo serving'}`, entrypoint: []string{"/bin/sh", "-c"}, command: []string{"echo ready && echo serving"}},
 		{name: "env shell", yaml: `{entrypoint: ["/usr/bin/env", "sh", "-c"], command: 'echo ready && echo serving'}`, entrypoint: []string{"/usr/bin/env", "sh", "-c"}, command: []string{"echo ready && echo serving"}},
 		{name: "env split string", yaml: `{entrypoint: ["env", "-S", "sh -c"], command: 'echo ready && echo serving'}`, entrypoint: []string{"env", "-S", "sh -c"}, command: []string{"echo ready && echo serving"}},
+		{name: "env escaped separator", yaml: `{entrypoint: ["env", "-S", 'sh\_-c'], command: 'echo ready'}`, entrypoint: []string{"env", "-S", `sh\_-c`}, command: []string{"echo ready"}},
+		{name: "env escaped separator with script", yaml: `{entrypoint: ["env", "-S", 'sh\_-c\_echo'], command: 'one two'}`, entrypoint: []string{"env", "-S", `sh\_-c\_echo`}, command: []string{"one", "two"}},
 		{name: "env attached split string", yaml: `{entrypoint: ["env", "-iSsh -c # start"], command: 'echo ready'}`, entrypoint: []string{"env", "-iSsh -c # start"}, command: []string{"echo ready"}},
 		{name: "env split string with trailing flags", yaml: `{entrypoint: 'env --split-string=bash -ec', command: 'echo ready'}`, entrypoint: []string{"env", "--split-string=bash", "-ec"}, command: []string{"echo ready"}},
 		{name: "env split string with script", yaml: `{entrypoint: ["env", "-S", "sh -c", "echo ok"], command: 'one two'}`, entrypoint: []string{"env", "-S", "sh -c", "echo ok"}, command: []string{"one", "two"}},

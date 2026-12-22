@@ -241,8 +241,10 @@ func envCommand(args []string) []string {
 				}
 				value, args = args[0], args[1:]
 			}
-			// Inspect static words only. Leave variable expansion and
-			// env-specific escapes to the container.
+			// env -S uses \_ to separate words, as in sh\_-c. Normalize
+			// it only for detection and pass the original string to env.
+			value = strings.ReplaceAll(value, `\_`, " ")
+			// Leave variable expansion and other escapes to the container.
 			if strings.ContainsAny(value, "$\\") {
 				return nil
 			}
