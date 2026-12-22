@@ -8,6 +8,7 @@ import (
 	"path"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -20,7 +21,26 @@ import (
 
 // setup django with a postgres database
 func configureDjango(sourceDir string, config *ScannerConfig) (*SourceInfo, error) {
-	requirementsHasDjango := checksPass(sourceDir, dirContains("requirements.txt", "(?i)Django"))
+	// This runs before the Dockerfile scanner. Avoid parsing unrelated
+	// requirements files just because a project has one.
+	var requirements []string
+	if checksPass(sourceDir, dirContains("requirements.txt", "(?i)django")) {
+		var err error
+		requirements, err = readPythonRequirements(filepath.Join(sourceDir, "requirements.txt"))
+		if err != nil {
+			return nil, err
+		}
+	}
+	// Keep matching dependencies like django-redis and psycopg2-binary,
+	// but only on requirement lines that can apply to the Linux image.
+	hasRequirement := func(name string) bool {
+		return slices.ContainsFunc(requirements, func(line string) bool {
+			return strings.Contains(line, name)
+		})
+	}
+	requirementsHasDjango := slices.ContainsFunc(requirements, func(line string) bool {
+		return strings.Contains(strings.ToLower(line), "django")
+	})
 	pipfileHasDjango := checksPass(sourceDir, dirContains("Pipfile", "(?i)Django"))
 	pyprojectHasDjango := checksPass(sourceDir, dirContains("pyproject.toml", "(?i)Django"))
 	if !requirementsHasDjango && !pipfileHasDjango && !pyprojectHasDjango {
@@ -173,35 +193,14 @@ This module is used on Dockerfile to start the Gunicorn server process.
 		}
 	}
 
-	if checksPass(sourceDir, dirContains("requirements.txt", "gunicorn")) ||
-		checksPass(sourceDir, dirContains("Pipfile", "gunicorn")) ||
-		checksPass(sourceDir, dirContains("pyproject.toml", "gunicorn")) {
-		vars["hasGunicorn"] = true
+	hasDependency := func(name string) bool {
+		return hasRequirement(name) || checksPass(sourceDir, dirContains("Pipfile", name), dirContains("pyproject.toml", name))
 	}
-
-	if checksPass(sourceDir, dirContains("requirements.txt", "daphne")) ||
-		checksPass(sourceDir, dirContains("Pipfile", "daphne")) ||
-		checksPass(sourceDir, dirContains("pyproject.toml", "daphne")) {
-		vars["hasDaphne"] = true
-	}
-
-	if checksPass(sourceDir, dirContains("requirements.txt", "uvicorn")) ||
-		checksPass(sourceDir, dirContains("Pipfile", "uvicorn")) ||
-		checksPass(sourceDir, dirContains("pyproject.toml", "uvicorn")) {
-		vars["hasUvicorn"] = true
-	}
-
-	if checksPass(sourceDir, dirContains("requirements.txt", "redis")) ||
-		checksPass(sourceDir, dirContains("Pipfile", "redis")) ||
-		checksPass(sourceDir, dirContains("pyproject.toml", "redis")) {
-		s.RedisDesired = true
-	}
-
-	if checksPass(sourceDir, dirContains("requirements.txt", "boto")) ||
-		checksPass(sourceDir, dirContains("Pipfile", "boto")) ||
-		checksPass(sourceDir, dirContains("pyproject.toml", "boto")) {
-		s.ObjectStorageDesired = true
-	}
+	vars["hasGunicorn"] = hasDependency("gunicorn")
+	vars["hasDaphne"] = hasDependency("daphne")
+	vars["hasUvicorn"] = hasDependency("uvicorn")
+	s.RedisDesired = hasDependency("redis")
+	s.ObjectStorageDesired = hasDependency("boto")
 
 	asgiFiles, err := djangoProjectFiles(sourceDir, "**/asgi.py")
 	if err == nil && len(asgiFiles) > 0 {
@@ -287,14 +286,12 @@ Optionally, you can use django.core.management.utils.get_random_secret_key() to 
 	}
 
 	// check if project has a postgres dependency
-	if checksPass(sourceDir, dirContains("requirements.txt", "psycopg")) ||
-		checksPass(sourceDir, dirContains("Pipfile", "psycopg")) ||
-		checksPass(sourceDir, dirContains("pyproject.toml", "psycopg")) {
+	if hasDependency("psycopg") {
 		vars["hasPostgres"] = true
 		s.ReleaseCmd = "python manage.py migrate --noinput"
 		s.DatabaseDesired = DatabaseKindPostgres
 
-		if !checksPass(sourceDir, dirContains("requirements.txt", "django-environ", "dj-database-url")) {
+		if !hasRequirement("django-environ") && !hasRequirement("dj-database-url") {
 			s.SkipDeploy = true
 			s.DeployDocs = s.DeployDocs + `
 Your Django app is almost ready to deploy!
@@ -313,8 +310,10 @@ For detailed documentation, see https://fly.dev/docs/django/
 	// compute command to run the server
 	var cmd []string
 
-	if vars["asgiFound"] == true && vars["hasUvicorn"] == true {
+	if vars["asgiFound"] == true && vars["hasUvicorn"] == true && vars["hasGunicorn"] == true {
 		cmd = []string{"gunicorn", "--bind", ":" + portString, "--workers", "2", "--worker-class", "uvicorn.workers.UvicornWorker", vars["asgiName"].(string) + ".asgi"}
+	} else if vars["asgiFound"] == true && vars["hasUvicorn"] == true {
+		cmd = []string{"uvicorn", vars["asgiName"].(string) + ".asgi:application", "--host", "0.0.0.0", "--port", portString, "--workers", "2"}
 	} else if vars["asgiFound"] == true && vars["hasDaphne"] == true {
 		cmd = []string{"daphne", "-b", "0.0.0.0", "-p", portString, vars["asgiName"].(string) + ".asgi"}
 	} else if vars["wsgiFound"] == true && vars["hasGunicorn"] == true {
@@ -336,16 +335,11 @@ For detailed documentation, see https://fly.dev/docs/django/
 	vars["cmd"] = string(jsonData)
 
 	// check if project has a celery dependency
-	if len(settingsFiles) == 1 {
-		if checksPass(sourceDir, dirContains("requirements.txt", "celery")) ||
-			checksPass(sourceDir, dirContains("Pipfile", "celery")) ||
-			checksPass(sourceDir, dirContains("pyproject.toml", "celery")) {
-
-			segments := strings.Split(settingsFiles[0], string(os.PathSeparator))
-			s.Processes = map[string]string{
-				"app":    strings.Join(cmd, " "),
-				"celery": "celery -A " + segments[0] + " worker --loglevel=INFO",
-			}
+	if len(settingsFiles) == 1 && hasDependency("celery") {
+		segments := strings.Split(settingsFiles[0], string(os.PathSeparator))
+		s.Processes = map[string]string{
+			"app":    strings.Join(cmd, " "),
+			"celery": "celery -A " + segments[0] + " worker --loglevel=INFO",
 		}
 	}
 
@@ -441,15 +435,14 @@ var requirementsComment = regexp.MustCompile(`(?:^|\s)#.*$`)
 var requirementsOption = regexp.MustCompile(`\s--\S.*$`)
 
 func djangoRequirementsTxtSpecs(file string) ([]string, bool) {
-	data, err := os.ReadFile(file)
+	lines, err := readPythonRequirements(file)
 	if err != nil {
 		return nil, false
 	}
 
 	var specs []string
-	for _, line := range strings.Split(string(data), "\n") {
-		line = requirementsComment.ReplaceAllString(strings.TrimRight(line, "\r"), "")
-		line = strings.TrimSuffix(strings.TrimSpace(requirementsOption.ReplaceAllString(line, "")), "\\")
+	for _, line := range lines {
+		line = requirementsOption.ReplaceAllString(line, "")
 		spec, found, plain := djangoPEP508Spec(line)
 		if !found {
 			continue

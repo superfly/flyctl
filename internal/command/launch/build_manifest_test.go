@@ -287,6 +287,9 @@ func TestBuildManifestPythonPlatform(t *testing.T) {
 		{"Windows-only Flask with app.py", "fastapi[standard]\nFlask==3.0.1; sys_platform == 'win32'", "FastAPI", 8000, false},
 		{"Windows-only storage", "flask==3.0.0\nboto3!=1.34.0; sys_platform == 'win32'", "Flask", 8080, false},
 		{"Linux storage", "flask==3.0.0\nboto3!=1.34.0; sys_platform == 'linux'", "Flask", 8080, true},
+		{"Django with Windows-only storage", "Django==5.0\nboto3; sys_platform == 'win32'", "Django", 8000, false},
+		{"Django with Linux storage", "Django==5.0\nboto3; sys_platform == 'linux'", "Django", 8000, true},
+		{"Windows-only Django", "fastapi[standard]\nDjango; sys_platform == 'win32'", "FastAPI", 8000, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			files := map[string]string{

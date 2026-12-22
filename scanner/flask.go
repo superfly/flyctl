@@ -21,7 +21,7 @@ func configureFlask(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
 		return nil, err
 	}
 	if !slices.ContainsFunc(deps, func(dep string) bool {
-		return strings.Contains(dep, "Flask") && pythonRequirementApplies(dep)
+		return strings.Contains(dep, "Flask")
 	}) {
 		return nil, nil
 	}

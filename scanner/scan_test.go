@@ -215,6 +215,7 @@ func TestScanDjangoLocalPythonTooOldForDjango(t *testing.T) {
 			"requirements.txt": "Django==4.2\n", "poetry.lock": "",
 			"pyproject.toml": "[tool.poetry]\nname = \"x\"\n[tool.poetry.dependencies]\ndjango = \"^6.0\"\n",
 		}, wantFrom: "3.12", wantWarn: true},
+		{name: "Windows-only pin beside Django 5", local: "3.9.6", files: map[string]string{"requirements.txt": "Django==5.2\nDjango==4.2; sys_platform == 'win32'\n"}, wantFrom: "3.12", wantWarn: true},
 		// Projects that run on the local Python keep its image.
 		{name: "one line per Python", local: "3.9.6", files: map[string]string{"requirements.txt": "Django==5.2; python_version >= \"3.10\"\nDjango==4.2; python_version < \"3.10\"\n"}, wantFrom: "3.9"},
 		{name: "only an upper bound", local: "3.9.6", files: map[string]string{"pyproject.toml": "[project]\nname = \"x\"\ndescription = \"built with django ~ 5 in mind\"\ndependencies = [\"Django<4\"]\n[dependency-groups]\nnext = [\"django>=6.0a1\"]\n"}, wantFrom: "3.9"},
@@ -268,6 +269,31 @@ func TestScanDjango(t *testing.T) {
 		assert.True(t, si.ObjectStorageDesired)
 		assert.Equal(t, "python manage.py migrate --noinput", si.ReleaseCmd)
 		assert.False(t, si.SkipDeploy)
+	})
+
+	t.Run("services and commands use only active requirements", func(t *testing.T) {
+		const win = "; sys_platform == 'win32'\n"
+		si := scanFiles(t, map[string]string{
+			"requirements.txt": "Django\ngunicorn\n# boto3\nredis" + win + "psycopg2-binary" + win +
+				"celery" + win + "uvicorn" + win + "daphne" + win,
+			"site/settings.py": "", "site/wsgi.py": "", "site/asgi.py": "",
+		})
+		require.NotNil(t, si)
+		assert.Equal(t, DatabaseKindNone, si.DatabaseDesired)
+		assert.Empty(t, si.ReleaseCmd)
+		assert.False(t, si.RedisDesired)
+		assert.False(t, si.ObjectStorageDesired)
+		assert.Empty(t, si.Processes)
+		assert.Contains(t, string(sourceFile(t, si, "Dockerfile")), "site.wsgi")
+	})
+
+	t.Run("an inactive database URL reader cannot enable deployment", func(t *testing.T) {
+		si := scanFiles(t, map[string]string{
+			"requirements.txt": "Django\npsycopg[binary]\ndj-database-url; os_name == 'nt'\n",
+		})
+		require.NotNil(t, si)
+		assert.Equal(t, DatabaseKindPostgres, si.DatabaseDesired)
+		assert.True(t, si.SkipDeploy)
 	})
 
 	// Without a way to read DATABASE_URL, the settings still point at
@@ -454,6 +480,8 @@ func sourceFile(t *testing.T, si *SourceInfo, path string) []byte {
 func TestDjangoEntrypoints(t *testing.T) {
 	for _, tc := range []struct{ file, server, cmd string }{
 		{"x/wsgi.py", "gunicorn", `CMD ["gunicorn","--bind",":8000","--workers","2","x.wsgi"]`},
+		{"u/asgi.py", "uvicorn\ngunicorn; sys_platform == 'win32'", `CMD ["uvicorn","u.asgi:application","--host","0.0.0.0","--port","8000","--workers","2"]`},
+		{"g/asgi.py", "uvicorn\ngunicorn", `CMD ["gunicorn","--bind",":8000","--workers","2","--worker-class","uvicorn.workers.UvicornWorker","g.asgi"]`},
 		{"a/asgi.py", "daphne", `CMD ["daphne","-b","0.0.0.0","-p","8000","a.asgi"]`},
 	} {
 		t.Run(tc.file, func(t *testing.T) {

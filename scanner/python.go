@@ -123,6 +123,8 @@ func parsePyDep(dep string) string {
 	return strings.ToLower(dep)
 }
 
+// readPythonRequirements returns logical lines that can apply on Linux.
+// Filter here so the Django and Flask scanners see the same dependencies.
 func readPythonRequirements(filename string) ([]string, error) {
 	file, err := os.Open(filename)
 	if err != nil {
@@ -151,7 +153,9 @@ func readPythonRequirements(filename string) ([]string, error) {
 		if strings.Contains(line, "#") {
 			line = requirementsComment.ReplaceAllString(line, "")
 		}
-		lines = append(lines, line)
+		if pythonRequirementApplies(line) {
+			lines = append(lines, line)
+		}
 	}
 
 	return lines, scanner.Err()
