@@ -35,6 +35,14 @@ its machines restart to pick them up; if the app hasn't been deployed
 yet, they take effect on its first deploy. If any of those secrets
 already exist, none are set. The credentials are always printed.
 
+Pass ` + "`--no-default-permissions`" + ` to request a key without Tigris's
+default permissions to list and create buckets or manage keys and
+policies. Bucket ownership, roles, and policies can still grant access.
+
+Keys can remain active after a failed create or a bucket deletion.
+To review them, run ` + "`fly storage dashboard --org <org>`" + ` and open
+Access Keys.
+
 To add a shadow bucket, pass all five of ` + "`--shadow-access-key`" + `,
 ` + "`--shadow-secret-key`" + `, ` + "`--shadow-region`" + `, ` + "`--shadow-name`" + ` and
 ` + "`--shadow-endpoint`" + `.`
@@ -47,6 +55,10 @@ To add a shadow bucket, pass all five of ` + "`--shadow-access-key`" + `,
 		flag.Org(),
 		extensions_core.SharedFlags,
 		SharedFlags,
+		flag.Bool{
+			Name:        "no-default-permissions",
+			Description: "Request an access key without Tigris's default organization permissions",
+		},
 		flag.String{
 			Name:        "name",
 			Shorthand:   "n",
@@ -76,6 +88,9 @@ func runCreate(ctx context.Context) (err error) {
 
 	options["public"] = flag.GetBool(ctx, "public")
 	options["accelerate"] = flag.GetBool(ctx, "accelerate")
+	if flag.GetBool(ctx, "no-default-permissions") {
+		options["access_key_scope"] = "no_default_allow"
+	}
 
 	accessKey := flag.GetString(ctx, "shadow-access-key")
 	secretKey := flag.GetString(ctx, "shadow-secret-key")
