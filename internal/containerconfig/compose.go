@@ -4,12 +4,13 @@ import (
 	"encoding/base64"
 	"fmt"
 	"maps"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
-	"github.com/google/shlex"
+	"github.com/mattn/go-shellwords"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/projectfile"
 	"github.com/superfly/flyctl/terminal"
@@ -185,10 +186,14 @@ func parseDependsOn(dependsOn any) (ServiceDependencies, error) {
 
 // parseCommand parses the string and list forms of command and entrypoint.
 // Compose splits a string into arguments, but doesn't run it in a shell.
-func parseCommand(command any) ([]string, error) {
+func parseCommand(command any, entrypoint []string) ([]string, error) {
 	switch v := command.(type) {
 	case string:
-		return shlex.Split(v)
+		if shellExpectsScript(entrypoint) {
+			return []string{v}, nil
+		}
+		// Use Compose's word splitting without local expansion or execution.
+		return new(shellwords.Parser).Parse(v)
 	case []any:
 		args := make([]string, 0, len(v))
 		for _, arg := range v {
@@ -201,6 +206,42 @@ func parseCommand(command any) ([]string, error) {
 	default:
 		return nil, nil
 	}
+}
+
+// A shell's -c takes the entire next argument as its script. Splitting it
+// would turn everything after the first word into positional parameters.
+func shellExpectsScript(entrypoint []string) bool {
+	if len(entrypoint) < 2 {
+		return false
+	}
+	switch path.Base(entrypoint[0]) {
+	case "sh", "ash", "bash", "dash", "ksh", "zsh":
+	default:
+		return false
+	}
+
+	hasCommand := false
+	for i := 1; i < len(entrypoint); i++ {
+		arg := entrypoint[i]
+		switch {
+		case arg == "--":
+			return hasCommand && i == len(entrypoint)-1
+		case !strings.HasPrefix(arg, "-"):
+			// The entrypoint already supplies a script or file.
+			return false
+		case strings.HasPrefix(arg, "--"):
+			continue
+		}
+		if strings.Contains(arg, "c") {
+			hasCommand = true
+		}
+		// -o and -O take an option name, as in bash -o pipefail -c.
+		if strings.HasSuffix(arg, "o") || strings.HasSuffix(arg, "O") {
+			i++
+		}
+	}
+
+	return hasCommand
 }
 
 // parseVolume parses a Docker Compose volume string
@@ -426,11 +467,11 @@ func composeToMachineConfig(mConfig *fly.MachineConfig, compose *ComposeFile, ro
 		}
 
 		// Handle compose-specific entrypoint/command if specified
-		container.EntrypointOverride, err = parseCommand(service.Entrypoint)
+		container.EntrypointOverride, err = parseCommand(service.Entrypoint, nil)
 		if err != nil {
 			return fmt.Errorf("failed to parse entrypoint for service '%s': %w", serviceName, err)
 		}
-		container.CmdOverride, err = parseCommand(service.Command)
+		container.CmdOverride, err = parseCommand(service.Command, container.EntrypointOverride)
 		if err != nil {
 			return fmt.Errorf("failed to parse command for service '%s': %w", serviceName, err)
 		}
