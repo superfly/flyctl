@@ -47,14 +47,9 @@ func CreateTigrisBucket(ctx context.Context, config *CreateClusterInput) error {
 		var err error
 		extension, err = extensions_core.ProvisionExtension(ctx, params)
 		if err != nil {
-			// The bucket's app name is derived from the cluster's, so a
-			// collision here is expected rather than exceptional: retry under
-			// a numbered name. flaps.IsNameTakenError reads the API's
-			// name_taken code where there is one and falls back to the message
-			// otherwise -- which is what happens here, since extensions are
-			// provisioned over GraphQL and never see a Machines API status
-			// code.
-			if strings.Contains(err.Error(), "unavailable") || flaps.IsNameTakenError(err) {
+			// Try a numbered name for a taken or recently deleted bucket.
+			// The provider itself can also be "unavailable" during an outage.
+			if strings.Contains(err.Error(), "unavailable for creation") || flaps.IsNameTakenError(err) {
 				name := fmt.Sprintf("%s-postgres-%d", config.AppName, index)
 				params.OverrideName = &name
 				index++

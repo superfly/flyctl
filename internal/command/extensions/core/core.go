@@ -16,6 +16,7 @@ import (
 	"github.com/briandowns/spinner"
 	"github.com/samber/lo"
 	"github.com/skratchdot/open-golang/open"
+	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/gql"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/flag"
@@ -209,7 +210,13 @@ func ProvisionExtension(ctx context.Context, params ExtensionParams) (extension 
 	}
 
 	input.Options = params.Options
-	createResp, err := gql.CreateExtension(ctx, client, input)
+	createCtx := ctx
+	if input.Type == gql.AddOnTypeTigris {
+		// Tigris can issue a key even when provisioning fails. Replaying the
+		// mutation after a lost response can issue another one.
+		createCtx = fly.WithoutHTTPRetries(ctx)
+	}
+	createResp, err := gql.CreateExtension(createCtx, client, input)
 
 	if params.ErrorCaptureCallback != nil {
 		err = params.ErrorCaptureCallback(ctx, err, &params)
