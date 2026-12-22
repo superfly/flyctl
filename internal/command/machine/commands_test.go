@@ -541,3 +541,27 @@ func TestMachineStatusWithoutSelectedApp(t *testing.T) {
 		require.NotContains(t, hint, "Selected app")
 	}
 }
+
+func TestMachineTimeoutUnits(t *testing.T) {
+	for _, input := range []string{"120", "2m"} {
+		f := newLeaseFake(t)
+		var execSeconds int
+		var stopTimeout time.Duration
+		f.ExecFunc = func(_ context.Context, _, _ string, in *fly.MachineExecRequest) (*fly.MachineExecResponse, error) {
+			execSeconds = in.Timeout
+
+			return &fly.MachineExecResponse{}, nil
+		}
+		f.StopFunc = func(_ context.Context, _ string, in fly.StopMachineInput, _ string) error {
+			stopTimeout = in.Timeout.Duration
+
+			return nil
+		}
+		_, err := runCommand(t, newMachineExec(), runMachineExec, f, "--timeout", input, "one", "true")
+		require.NoError(t, err)
+		require.Equal(t, 120, execSeconds)
+		_, err = runCommand(t, newStop(), runMachineStop, f, "--timeout", input, "one")
+		require.NoError(t, err)
+		require.Equal(t, 2*time.Minute, stopTimeout)
+	}
+}

@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"connectrpc.com/connect"
 	cliv1 "github.com/depot/depot-go/proto/depot/cli/v1"
 	control "github.com/moby/buildkit/api/services/control"
 	"github.com/stretchr/testify/assert"
@@ -313,7 +314,17 @@ func TestDepotBuildFallbackEligibility(t *testing.T) {
 		{name: "TLS reset then EOF", stages: [2]string{"tls_handshake", "tls_handshake"}, errs: [2]error{resetTimeout, handshakeEOF}},
 		{name: "both workers reach TLS EOF limit", stages: [2]string{"tls_handshake", "tls_handshake"}, errs: [2]error{handshakeEOF, handshakeEOF}, want: true},
 		{name: "pending workers reach acquisition deadline", stages: [2]string{"acquire", "acquire"}, errs: [2]error{errDepotWorkerDeadline, errDepotWorkerDeadline}, want: true},
+		{name: "repeated negative Depot DNS answers", stages: [2]string{"acquire", "acquire"}, errs: [2]error{connect.NewError(connect.CodeUnavailable, &net.DNSError{Name: "api.depot.dev", IsNotFound: true}), connect.NewError(connect.CodeUnavailable, &net.DNSError{Name: "api.depot.dev", IsNotFound: true})}, want: true},
+		{name: "DNS timeout", stages: [2]string{"acquire", "acquire"}, errs: [2]error{connect.NewError(connect.CodeUnavailable, &net.DNSError{Name: "api.depot.dev", IsTimeout: true}), connect.NewError(connect.CodeUnavailable, &net.DNSError{Name: "api.depot.dev", IsTimeout: true})}},
+		{name: "negative DNS during provisioning", stages: [2]string{"ensure_builder", "ensure_builder"}, errs: [2]error{connect.NewError(connect.CodeUnavailable, &net.DNSError{Name: "api.depot.dev", IsNotFound: true}), connect.NewError(connect.CodeUnavailable, &net.DNSError{Name: "api.depot.dev", IsNotFound: true})}},
+		{name: "negative DNS after worker ready", stages: [2]string{"ready", "acquire"}, errs: [2]error{connect.NewError(connect.CodeUnavailable, &net.DNSError{Name: "api.depot.dev", IsNotFound: true}), connect.NewError(connect.CodeUnavailable, &net.DNSError{Name: "api.depot.dev", IsNotFound: true})}},
+		{name: "other DNS name", stages: [2]string{"acquire", "acquire"}, errs: [2]error{connect.NewError(connect.CodeUnavailable, &net.DNSError{Name: "other.example", IsNotFound: true}), connect.NewError(connect.CodeUnavailable, &net.DNSError{Name: "other.example", IsNotFound: true})}},
+		{name: "authentication refusal then negative DNS", stages: [2]string{"acquire", "acquire"}, errs: [2]error{connect.NewError(connect.CodeUnauthenticated, fmt.Errorf("invalid token")), connect.NewError(connect.CodeUnavailable, &net.DNSError{Name: "api.depot.dev", IsNotFound: true})}},
+		{name: "negative DNS then authentication refusal", stages: [2]string{"acquire", "acquire"}, errs: [2]error{connect.NewError(connect.CodeUnavailable, &net.DNSError{Name: "api.depot.dev", IsNotFound: true}), connect.NewError(connect.CodePermissionDenied, fmt.Errorf("forbidden"))}},
+		{name: "negative DNS then other failure", stages: [2]string{"acquire", "acquire"}, errs: [2]error{connect.NewError(connect.CodeUnavailable, &net.DNSError{Name: "api.depot.dev", IsNotFound: true}), io.ErrUnexpectedEOF}},
 		{name: "setup then acquisition deadline", stages: [2]string{"ensure_builder", "acquire"}, errs: [2]error{io.ErrUnexpectedEOF, errDepotWorkerDeadline}, want: true},
+		{name: "authentication refusal then acquisition deadline", stages: [2]string{"acquire", "acquire"}, errs: [2]error{connect.NewError(connect.CodeUnauthenticated, fmt.Errorf("invalid token")), errDepotWorkerDeadline}},
+		{name: "acquisition deadline then authentication refusal", stages: [2]string{"acquire", "acquire"}, errs: [2]error{errDepotWorkerDeadline, connect.NewError(connect.CodeUnauthenticated, fmt.Errorf("invalid token"))}},
 		{name: "build interrupted before acquisition deadline", stages: [2]string{"ready", "acquire"}, errs: [2]error{connectionTimeout, errDepotWorkerDeadline}},
 		{name: "unrelated deadline after acquisition timeout", stages: [2]string{"acquire", "ensure_builder"}, errs: [2]error{errDepotWorkerDeadline, context.DeadlineExceeded}},
 		{name: "first worker has unknown authority", stages: [2]string{"tls_handshake", "tls_handshake"}, errs: [2]error{unknownAuthority, handshakeEOF}},

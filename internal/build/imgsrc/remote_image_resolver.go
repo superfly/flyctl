@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/distribution/reference"
 	"github.com/superfly/fly-go"
@@ -72,11 +73,13 @@ func (s *remoteImageResolver) Run(ctx context.Context, _ *dockerClientFactory, s
 		return nil, "", err
 	}
 
+	_, requestedDigest, _ := strings.Cut(opts.ImageRef, "@")
 	di := &DeploymentImage{
-		ID:     img.ID,
-		Tag:    img.Ref,
-		Digest: img.Digest,
-		Size:   int64(size),
+		pinDigest: requestedDigest,
+		ID:        img.ID,
+		Tag:       img.Ref,
+		Digest:    img.Digest,
+		Size:      int64(size),
 	}
 
 	if img.Manifest != nil && img.Manifest.Annotations != nil {

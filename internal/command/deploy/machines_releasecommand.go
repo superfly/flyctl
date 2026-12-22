@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/logrusorgru/aurora"
+	"github.com/opencontainers/go-digest"
 	"github.com/samber/lo"
 	"github.com/sourcegraph/conc/pool"
 	fly "github.com/superfly/fly-go"
@@ -366,7 +367,17 @@ func (md *machineDeployment) createReleaseCommandMachine(ctx context.Context) (f
 	}
 
 	statuslogger.Logf(ctx, "Created release_command machine %s", md.colorize.Bold(releaseCmdMachine.ID))
+	// Save the lease for cleanup even if image selection fails.
 	md.releaseCommandMachine = machine.NewMachineSet(md.flapsClient, md.io, md.app.Name, []*fly.Machine{releaseCmdMachine}, true)
+	if md.needsReleaseImagePin() {
+		// Without a build or explicit digest, this version selects the image
+		// for the seed command and app. Reject an unknown selection before Start.
+		d := releaseCmdMachine.ImageRef.Digest
+		if releaseCmdMachine.Config == nil || releaseCmdMachine.Config.Image != md.img || digest.Digest(d).Validate() != nil {
+			return nil, fmt.Errorf("cannot verify the release command image for %s, retry with an explicit digest", md.img)
+		}
+		md.imgPin = md.img + "@" + d
+	}
 	if recoveredStart != nil {
 		return recoveredStart, nil
 	}
@@ -558,7 +569,7 @@ func (md *machineDeployment) startRecoveredReleaseCommandMachine(ctx, ownerCtx c
 func (md *machineDeployment) releaseCommandLeaseRefreshDelay() time.Duration {
 	delay := md.leaseDelayBetween
 	if delay <= 0 {
-		delay = (md.releaseCommandLeaseDuration() - time.Second) / 3
+		delay = deploymentLeaseRefreshDelay(md.releaseCommandLeaseDuration())
 	}
 
 	return delay
@@ -614,6 +625,10 @@ func (md *machineDeployment) matchesReleaseCommandConfig(cfg *fly.MachineConfig,
 		cfg.ProcessGroup() == fly.MachineProcessGroupFlyAppReleaseCommand
 }
 
+func (md *machineDeployment) needsReleaseImagePin() bool {
+	return !md.restartOnly && md.imgPin == "" && md.img != "" && !strings.Contains(md.img, "@")
+}
+
 func (md *machineDeployment) launchInputForReleaseCommand(origMachineRaw *fly.Machine) (*fly.LaunchMachineInput, error) {
 	if origMachineRaw == nil {
 		origMachineRaw = &fly.Machine{
@@ -624,6 +639,9 @@ func (md *machineDeployment) launchInputForReleaseCommand(origMachineRaw *fly.Ma
 	// if it can't split the command and we test that at initialization
 	mConfig, _ := md.appConfig.ToReleaseMachineConfig()
 	mConfig.Image = md.img
+	if err := md.updateContainerImage(mConfig); err != nil {
+		return nil, err
+	}
 	if mConfig.Guest == nil {
 		mConfig.Guest = md.inferReleaseCommandGuest()
 	}
@@ -639,6 +657,7 @@ func (md *machineDeployment) launchInputForReleaseCommand(origMachineRaw *fly.Ma
 	}
 
 	return &fly.LaunchMachineInput{
+		ImagePins:         md.imagePins(mConfig),
 		Config:            mConfig,
 		Region:            origMachineRaw.Region,
 		SkipLaunch:        true,

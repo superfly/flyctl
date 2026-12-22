@@ -19,6 +19,8 @@ import (
 	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/internal/watch"
 	"github.com/superfly/flyctl/iostreams"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func newStart() *cobra.Command {
@@ -33,7 +35,9 @@ The command returns once each start request is accepted, unless you pass
 ` + "`--wait`" + `, which waits up to five minutes for each machine to start and then
 for its health checks to pass. If flyd rate-limits the first start, the command
 waits one second and retries once if the machine still has the selected state
-and version and the command still holds its lease. If a machine is still being created, is
+and version and the command still holds its lease. If that safety re-read is
+itself rate-limited, the command waits one more second and re-reads once before
+deciding; it never makes a third start attempt. If a machine is still being created, is
 already starting, is stopping or is being replaced by an update, the command waits up to
 a minute for that either way. After a stop finishes, it starts the same Machine version.
 Use ` + "`fly machine wait`" + ` or
@@ -422,28 +426,64 @@ func startIfStillIn(ctx context.Context, appName string, machine *fly.Machine, s
 	return startWithChecks(ctx, ctx, appName, machine, state)
 }
 
-func startWithChecks(ctx, checkCtx context.Context, appName string, machine *fly.Machine, state string) (bool, error) {
+func startWithChecks(ctx, checkCtx context.Context, appName string, machine *fly.Machine, state string) (confirmed bool, retErr error) {
+	// The initial request and its safety checks can return identical refusals.
+	// Describe the last decision without recording Machine or lease details.
+	step := "read_machine"
+	defer func() {
+		span := trace.SpanFromContext(ctx)
+		if span.IsRecording() {
+			span.AddEvent("machine.start.recheck", trace.WithAttributes(
+				attribute.String("machine.start.step", step),
+				attribute.Bool("machine.start.failed", retErr != nil),
+				attribute.Bool("machine.start.rate_limited", flydRateLimited(retErr)),
+			))
+		}
+	}()
+
 	client := flapsutil.ClientFromContext(ctx)
 	current, err := client.Get(checkCtx, appName, machine.ID)
+	if flydRateLimited(err) {
+		// The safety read itself was throttled, so the one permitted start
+		// retry has not been used yet. Wait once and re-read once, bounded
+		// by checkCtx; the version, state and lease checks below still
+		// gate any second start, and a persistent throttle or an unrelated
+		// refusal is returned without issuing a write.
+		select {
+		case <-checkCtx.Done():
+			return false, checkCtx.Err()
+		case <-time.After(time.Second):
+		}
+		current, err = client.Get(fly.WithoutHTTPRetries(checkCtx), appName, machine.ID)
+	}
 	if err != nil {
 		return false, err
 	}
+	if current == nil || current.ID != machine.ID || current.HostStatus != fly.HostStatusOk {
+		step = "machine_unavailable"
+		return false, fmt.Errorf("machine %s could not be confirmed on its host before retrying start", machine.ID)
+	}
 	if current.Version != machine.Version {
+		step = "version_changed"
 		return false, fmt.Errorf("machine %s changed version before retrying start", machine.ID)
 	}
 	switch current.State {
 	case fly.MachineStateStarted:
+		step = "already_started"
 		return true, nil
 	case state:
 		// The start endpoint takes a lease nonce but no version. The lease
 		// acquired before the first request may have expired while waiting.
+		step = "read_lease"
 		lease, err := client.FindLease(checkCtx, appName, machine.ID)
 		if err != nil {
 			return false, err
 		}
 		if lease.Data == nil || machine.LeaseNonce == "" || lease.Data.Nonce != machine.LeaseNonce || lease.Data.Version != machine.Version {
+			step = "lease_changed"
 			return false, fmt.Errorf("machine %s no longer holds the original lease", machine.ID)
 		}
+		step = "check_deadline"
 		if err := checkCtx.Err(); err != nil {
 			return false, err
 		}
@@ -453,8 +493,11 @@ func startWithChecks(ctx, checkCtx context.Context, appName string, machine *fly
 			return false, err
 		}
 
+		step = "retry_start"
+
 		return false, Start(flapsutil.WithSingleStart(startCtx, ""), appName, machine)
 	default:
+		step = "state_changed"
 		return false, fmt.Errorf("machine %s is in state %q before retrying start", machine.ID, current.State)
 	}
 }

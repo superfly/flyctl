@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/projectfile"
@@ -18,7 +19,7 @@ import (
 type ComposeService struct {
 	Image       string              `yaml:"image"`
 	Build       any                 `yaml:"build"`
-	Environment map[string]string   `yaml:"environment"`
+	Environment ComposeEnvironment  `yaml:"environment"`
 	Volumes     []string            `yaml:"volumes"`
 	Ports       []string            `yaml:"ports"`
 	Command     any                 `yaml:"command"`
@@ -32,6 +33,42 @@ type ComposeService struct {
 	DependsOn   any                 `yaml:"depends_on"`
 	Healthcheck *ComposeHealthcheck `yaml:"healthcheck"`
 	Extra       map[string]any      `yaml:",inline"`
+}
+
+// ComposeEnvironment holds a service's environment, written either as a
+// mapping or as a list of KEY=VALUE entries.
+type ComposeEnvironment map[string]string
+
+func (e *ComposeEnvironment) UnmarshalYAML(value *yaml.Node) error {
+	switch value.Kind {
+	case yaml.MappingNode:
+		var env map[string]string
+		if err := value.Decode(&env); err != nil {
+			return err
+		}
+		*e = env
+	case yaml.SequenceNode:
+		env := make(ComposeEnvironment, len(value.Content))
+		for _, item := range value.Content {
+			if item.Kind == yaml.AliasNode {
+				item = item.Alias
+			}
+			if item.Kind != yaml.ScalarNode || item.ShortTag() != "!!str" {
+				return fmt.Errorf("line %d: environment entries must be KEY or KEY=VALUE strings", item.Line)
+			}
+			// A bare KEY is left empty, like KEY: with no value in the mapping form.
+			key, val, _ := strings.Cut(item.Value, "=")
+			if key == "" {
+				return fmt.Errorf("line %d: environment variable name cannot be empty", item.Line)
+			}
+			env[key] = val
+		}
+		*e = env
+	default:
+		return fmt.Errorf("line %d: environment must be a mapping or a list of KEY=VALUE strings", value.Line)
+	}
+
+	return nil
 }
 
 // ComposeDependency represents a service dependency with conditions
@@ -227,19 +264,34 @@ func convertHealthcheck(composeHC *ComposeHealthcheck) *fly.ContainerHealthcheck
 		}
 	}
 
-	// Parse durations - for now just use defaults
-	// In a real implementation, you'd parse "30s" -> 30, etc.
-	if composeHC.Interval != "" {
-		hc.Interval = 30 // Default 30s
-	}
-	if composeHC.Timeout != "" {
-		hc.Timeout = 10 // Default 10s
-	}
+	hc.Interval = parseHealthcheckDuration("interval", composeHC.Interval)
+	hc.Timeout = parseHealthcheckDuration("timeout", composeHC.Timeout)
+	hc.GracePeriod = parseHealthcheckDuration("start_period", composeHC.StartPeriod)
 	if composeHC.Retries > 0 {
 		hc.FailureThreshold = int32(composeHC.Retries)
 	}
 
 	return hc
+}
+
+// parseHealthcheckDuration converts a Compose duration such as "1m30s" to
+// the whole seconds Fly health checks use. A fraction of a second rounds up,
+// since 0 leaves the setting to Fly, as an empty or invalid value does.
+func parseHealthcheckDuration(field, value string) int64 {
+	if value == "" {
+		return 0
+	}
+	d, err := time.ParseDuration(value)
+	if err != nil || d < 0 {
+		terminal.Warnf("Ignoring Compose healthcheck %s %q. Use a duration such as 30s or 1m30s.", field, value)
+		return 0
+	}
+	seconds := int64(d / time.Second)
+	if d%time.Second != 0 {
+		seconds++
+	}
+
+	return seconds
 }
 
 // parseRestartPolicy converts a Compose service restart policy to the

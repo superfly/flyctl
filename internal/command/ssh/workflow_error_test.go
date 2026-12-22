@@ -28,7 +28,9 @@ import (
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
+	"github.com/superfly/flyctl/ssh"
 	"github.com/superfly/graphql"
+	gossh "golang.org/x/crypto/ssh"
 )
 
 type workflowSelectionClient struct {
@@ -195,4 +197,163 @@ func TestConsoleFailureKinds(t *testing.T) {
 	require.Equal(t, "closed", consoleFailureKind(fmt.Errorf("sensitive detail: %w", io.ErrUnexpectedEOF)))
 	require.Equal(t, "multiple", consoleFailureKind(errors.Join(context.Canceled, io.EOF)))
 	require.Equal(t, "other", consoleFailureKind(errors.New("private text: connection refused")))
+}
+
+// Ensure refused requests, missing exit status and remote exits remain distinct
+// on the command even when the session phase is missing or redacted.
+func TestConsoleFailureRemoteResults(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		kind string
+	}{
+		{fmt.Errorf("private: %w", ssh.ErrExecRejected), "exec_rejected"},
+		{&gossh.ExitMissingError{}, "exit_missing"},
+		{&gossh.ExitError{}, "remote_exit"},
+		{errors.New(ssh.ErrExecRejected.Error()), "other"},
+		{errors.Join(ssh.ErrExecRejected, io.EOF), "multiple"},
+	} {
+		require.Equal(t, tc.kind, consoleFailureKind(tc.err))
+	}
+}
+
+// Ensure only live refusals report the states within the requested SSH scope,
+// without leaking API values or treating the first suggestion as the full list.
+func TestSSHSelectionRefusalTrace(t *testing.T) {
+	started := &fly.Machine{ID: "running", Region: "iad", State: fly.MachineStateStarted}
+	stopped := &fly.Machine{ID: "target", Region: "ord", State: fly.MachineStateStopped}
+	starting := &fly.Machine{ID: "other", Region: "ord", State: "starting"}
+	for _, tc := range []struct {
+		name     string
+		machines []*fly.Machine
+		args     []string
+		code     tracing.WorkflowErrorCode
+		state    string
+	}{
+		{"empty", nil, nil, tracing.WorkflowErrorSSHNoStartedMachines, "empty"},
+		{"region", []*fly.Machine{started, stopped}, []string{"--region", "ord"}, tracing.WorkflowErrorSSHNoStartedMachines, "stopped"},
+		{"mixed", []*fly.Machine{stopped, starting}, nil, tracing.WorkflowErrorSSHNoStartedMachines, "mixed"},
+		{"explicit", []*fly.Machine{started, stopped, starting}, []string{"--machine", "other"}, tracing.WorkflowErrorSSHMachineNotStarted, "starting"},
+		{"unreachable", []*fly.Machine{{State: "stopped", HostStatus: fly.HostStatusUnreachable}}, nil, tracing.WorkflowErrorSSHNoStartedMachines, "unconfirmed"},
+		{"unrecognized", []*fly.Machine{{State: "private-state"}}, nil, tracing.WorkflowErrorSSHNoStartedMachines, "other"},
+		{"empty region", []*fly.Machine{started}, []string{"--region", "ord"}, tracing.WorkflowErrorSSHNoMachinesInRegion, ""},
+		{"success", []*fly.Machine{stopped, started}, nil, tracing.WorkflowErrorUnknown, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			cmd := newConsole()
+			require.NoError(t, cmd.ParseFlags(tc.args))
+			streams, _, _, _ := iostreams.Test()
+			ctx := flag.NewContext(iostreams.NewContext(t.Context(), streams), cmd.Flags())
+			ctx = flapsutil.NewContextWithClient(ctx, workflowSelectionClient{machines: tc.machines})
+			recorder := tracetest.NewSpanRecorder()
+			provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+			ctx, span := provider.Tracer("test").Start(ctx, "select_machine")
+			got, err := selectMachine(ctx, &flaps.App{Name: "private-app"})
+			span.End()
+			if tc.code == tracing.WorkflowErrorUnknown {
+				require.NoError(t, err)
+				require.Same(t, started, got)
+			} else {
+				require.Nil(t, got)
+				require.Equal(t, tc.code, tracing.WorkflowErrorCodeFor(err))
+			}
+			attrs := recorder.Ended()[0].Attributes()
+			if tc.state == "" {
+				require.Empty(t, attrs)
+			} else {
+				require.Len(t, attrs, 1)
+				require.Equal(t, "ssh.selection.refused_state", string(attrs[0].Key))
+				require.Equal(t, tc.state, attrs[0].Value.AsString())
+			}
+		})
+	}
+}
+
+// Ensure failed connections and sessions retain the target source without
+// exporting an address, even when the command is the only recorded span.
+func TestConsoleFailureTarget(t *testing.T) {
+	for _, tc := range []struct {
+		step string
+		args []string
+		want string
+	}{
+		{"connect_ssh", nil, "selected_machine"},
+		{"open_session", []string{"--machine", "private-id"}, "selected_machine"},
+		{"connect_ssh", []string{"--address", "private-host"}, "explicit"},
+		{"open_session", []string{"private-host"}, "explicit"},
+	} {
+		flags := pflag.NewFlagSet("ssh", pflag.ContinueOnError)
+		flags.String("address", "", "")
+		flags.String("machine", "", "")
+		require.NoError(t, flags.Parse(tc.args))
+		recorder := tracetest.NewSpanRecorder()
+		provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+		ctx, span := provider.Tracer("test").Start(flag.NewContext(context.Background(), flags), "cmd.ssh.console")
+		cause := fmt.Errorf("private: %w", syscall.ECONNRESET)
+		require.Same(t, cause, consoleFailure(ctx, tc.step, cause))
+		span.End()
+		attrs := map[string]string{}
+		for _, a := range recorder.Ended()[0].Attributes() {
+			attrs[string(a.Key)] = a.Value.AsString()
+		}
+		require.Equal(t, map[string]string{
+			"ssh.failure.target": tc.want, "ssh.failure.step": tc.step, "ssh.failure.kind": "reset",
+		}, attrs)
+	}
+}
+
+// Ensure the same noninteractive workflow error distinguishes the two prompts
+// without exposing the command, target names, filter values or identifiers.
+func TestSSHSelectionPromptTrace(t *testing.T) {
+	app := &flaps.App{Name: "private-app"}
+	first := &fly.Machine{ID: "private-vm", Region: "iad", State: "started", Config: &fly.MachineConfig{
+		Metadata:   map[string]string{"fly_process_group": "private-group"},
+		Containers: []*fly.ContainerConfig{{Name: "private-app"}, {Name: "private-sidecar"}},
+	}}
+	other := &fly.Machine{ID: "private-other", Region: "ord", State: "started", Config: &fly.MachineConfig{}}
+	for _, tc := range []struct {
+		name                   string
+		args                   []string
+		prompt, mode, machines string
+		code                   tracing.WorkflowErrorCode
+	}{
+		{"two machines", []string{"--select", "--pty", "-C", "private command", "--container", "private-name"}, "machine", "exec", "many", tracing.WorkflowErrorPromptNonInteractive},
+		{"two containers", []string{"--select", "--region", "iad", "--process-group", "private-group"}, "container", "shell", "one", tracing.WorkflowErrorPromptNonInteractive},
+		{"empty filter", []string{"--select", "--region", "ams", "--no-container"}, "", "shell", "zero", tracing.WorkflowErrorSSHNoMachinesInRegion},
+		{"flag conflict", []string{"--select", "--machine", "private-vm"}, "", "shell", "", tracing.WorkflowErrorSSHSelectionFlags},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := newConsole()
+			require.NoError(t, cmd.ParseFlags(tc.args))
+			streams, _, _, _ := iostreams.Test()
+			ctx := flag.NewContext(iostreams.NewContext(t.Context(), streams), cmd.Flags())
+			ctx = flapsutil.NewContextWithClient(ctx, workflowSelectionClient{machines: []*fly.Machine{first, other}})
+			recorder := tracetest.NewSpanRecorder()
+			provider := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(recorder))
+			ctx, span := provider.Tracer("test").Start(ctx, "workflow.select_machine")
+			_, _, err := lookupAddressAndContainer(ctx, nil, nil, app, true)
+			span.End()
+			require.Equal(t, tc.code, tracing.WorkflowErrorCodeFor(err))
+			attrs := map[string]any{}
+			for _, a := range recorder.Ended()[0].Attributes() {
+				attrs[string(a.Key)] = a.Value.AsInterface()
+			}
+			want := map[string]any{
+				"ssh.selection.mode": tc.mode, "ssh.selection.select": true, "ssh.selection.can_prompt": false,
+				"ssh.selection.pty_requested": tc.mode == "exec", "ssh.selection.machine_specified": tc.code == tracing.WorkflowErrorSSHSelectionFlags,
+				"ssh.selection.container_specified": tc.prompt == "machine", "ssh.selection.no_container": tc.machines == "zero",
+				"ssh.selection.region_filter": tc.prompt == "container" || tc.machines == "zero", "ssh.selection.process_group_filter": tc.prompt == "container",
+			}
+			if tc.machines != "" {
+				want["ssh.selection.machine_choices"] = tc.machines
+			}
+			if tc.prompt != "" {
+				want["ssh.selection.prompt"] = tc.prompt
+			}
+			if tc.prompt == "container" {
+				want["ssh.selection.container_choices"] = "many"
+			}
+			require.Equal(t, want, attrs)
+		})
+	}
 }

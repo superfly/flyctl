@@ -20,7 +20,12 @@ func BringUpAgent(ctx context.Context, client wireguard.WebClient, app *fly.AppC
 	slug := app.Organization.Slug
 	name := app.Name
 	if err != nil {
-		captureError(ctx, err, "agent-remote", slug, name)
+		// lock reports these directly, including for callers outside BringUpAgent.
+		switch err.(type) {
+		case alreadyStartingError, startLockError:
+		default:
+			captureError(ctx, err, "agent-remote", slug, name)
+		}
 
 		return nil, nil, tracing.WithWorkflowErrorFallback(errors.Wrap(err, "can't establish agent"), tracing.WorkflowErrorWireGuardAgent)
 	}

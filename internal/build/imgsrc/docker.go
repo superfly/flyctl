@@ -521,7 +521,12 @@ func newRemoteDockerClient(ctx context.Context, apiClient flyutil.Client, flapsC
 		if err != nil {
 			streams.StopProgressIndicator()
 			err = fmt.Errorf("failed building options: %w", err)
-			captureError(err)
+			// BringUpAgent already reported a failed tunnel probe. Other
+			// setup failures, such as looking up the app, still need a report.
+			code := tracing.WorkflowErrorCodeFor(err)
+			if code != tracing.WorkflowErrorWireGuardTunnelProbe && code != tracing.WorkflowErrorWireGuardTunnelUnavailable {
+				captureError(err)
+			}
 
 			if strings.Contains(err.Error(), "timed out") || strings.Contains(err.Error(), "websocket") {
 				return nil, generateBrokenWGError(err)
@@ -615,9 +620,49 @@ func (t *refreshingBasicAuthTransport) RoundTrip(req *http.Request) (*http.Respo
 
 	req = req.Clone(req.Context())
 	req.Header = req.Header.Clone()
-	req.SetBasicAuth(t.username, t.password())
+	password := t.password()
+	previous := req.Header.Get("Authorization")
+	req.SetBasicAuth(t.username, password)
+	// The header is refreshed from the current token set on every request.
+	// A new value does not prove a successful discharge or registry login.
+	span := trace.SpanFromContext(req.Context())
+	if !span.IsRecording() || req.Method != http.MethodPost || !strings.Contains(req.URL.Path, "/images/") || !strings.HasSuffix(req.URL.Path, "/push") {
+		return t.base.RoundTrip(req)
+	}
+	changed := previous != req.Header.Get("Authorization")
+	lifetime := builderCredentialLifetime(password)
+	resp, err := t.base.RoundTrip(req)
+	attrs := []attribute.KeyValue{
+		attribute.String("builder.auth.mode", "https_basic"),
+		attribute.Bool("builder.auth.credential_reread", true),
+		attribute.Bool("builder.auth.header_changed", changed),
+		attribute.String("builder.auth.remaining_lifetime", lifetime),
+		attribute.Bool("builder.auth.response_received", resp != nil),
+	}
+	if resp != nil {
+		attrs = append(attrs, attribute.Int("builder.auth.status_code", resp.StatusCode))
+	}
+	span.AddEvent("builder.push.auth", trace.WithAttributes(attrs...))
 
-	return t.base.RoundTrip(req)
+	return resp, err
+}
+
+func builderCredentialLifetime(credential string) string {
+	expiry, ok := config.DockerCredentialExpiration(credential)
+	if !ok {
+		return "unknown"
+	}
+	remaining := time.Until(expiry)
+	switch {
+	case remaining <= 0:
+		return "expired"
+	case remaining < time.Minute:
+		return "under_minute"
+	case remaining < 5*time.Minute:
+		return "under_five_minutes"
+	default:
+		return "at_least_five_minutes"
+	}
 }
 
 func wireguardlessHTTPClient(host string) (*http.Client, error) {

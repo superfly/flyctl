@@ -53,6 +53,7 @@ terminal.`
 		},
 		flag.String{
 			Name:        "region",
+			Shorthand:   "r",
 			Description: "comma-delimited list of regions to place machines",
 		},
 		flag.String{Name: "volume-name", Description: "name of the volume to place machines"},

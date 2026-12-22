@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -13,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"connectrpc.com/connect"
 	depotbuild "github.com/depot/depot-go/build"
 	"github.com/moby/buildkit/client"
 	"github.com/moby/buildkit/session/secrets/secretsprovider"
@@ -152,13 +154,19 @@ func isDepotFallbackError(err error) bool {
 	return errors.As(err, &fallbackErr)
 }
 
+func isDepotAcquisitionDNSNotFound(err error) bool {
+	var dnsErr *net.DNSError
+	return connect.CodeOf(err) == connect.CodeUnavailable && errors.As(err, &dnsErr) &&
+		dnsErr.IsNotFound && !dnsErr.IsTimeout && dnsErr.Name == "api.depot.dev"
+}
+
 func depotBuildWithAttempt(ctx context.Context, streams *iostreams.IOStreams, opts ImageOptions, dockerfilePath string, buildState *build, scope depotBuilderScope, provisionTimeout time.Duration, attempt depotBuildAttemptFunc) (*DeploymentImage, error) {
 	if opts.DepotProgress == nil {
 		opts.DepotProgress = new(DepotProgress)
 	}
 	image, retryable, err := attempt(ctx, streams, opts, dockerfilePath, buildState, scope, provisionTimeout)
 	retrying := retryable && !contextEnded(ctx)
-	recordDepotAttempt(ctx, 1, err, retryable, retrying)
+	recordDepotAttempt(ctx, 1, buildState.BuilderMeta.DepotConnectionStage, err, retryable, retrying)
 	if !retrying {
 		return image, err
 	}
@@ -167,13 +175,17 @@ func depotBuildWithAttempt(ctx context.Context, streams *iostreams.IOStreams, op
 
 	fmt.Fprintln(streams.ErrOut, "Retrying the image build once with a fresh Depot build...")
 	image, retryable, err = attempt(ctx, streams, opts, dockerfilePath, buildState, scope, provisionTimeout)
-	recordDepotAttempt(ctx, 2, err, retryable, false)
+	recordDepotAttempt(ctx, 2, buildState.BuilderMeta.DepotConnectionStage, err, retryable, false)
 	// Once a worker reached readiness the first attempt may have run customer build steps.
-	acquireDeadline := firstStage != "ready" && errors.Is(err, errDepotWorkerDeadline)
+	firstCode := connect.CodeOf(firstErr)
+	firstAuthRefusal := firstCode == connect.CodeUnauthenticated || firstCode == connect.CodePermissionDenied
+	acquireDeadline := firstStage != "ready" && !firstAuthRefusal && errors.Is(err, errDepotWorkerDeadline)
 	bothHandshakes := firstStage == "tls_handshake" && buildState.BuilderMeta.DepotConnectionStage == "tls_handshake"
 	repeatedEOF := isDepotTLSHandshakeEOF(firstErr) && isDepotTLSHandshakeEOF(err)
 	repeatedReset := isDepotTLSResetTimeout(firstErr) && isDepotTLSResetTimeout(err)
-	if acquireDeadline || (bothHandshakes && (repeatedEOF || repeatedReset)) {
+	repeatedDNSNotFound := firstStage == "acquire" && buildState.BuilderMeta.DepotConnectionStage == "acquire" &&
+		isDepotAcquisitionDNSNotFound(firstErr) && isDepotAcquisitionDNSNotFound(err)
+	if acquireDeadline || repeatedDNSNotFound || (bothHandshakes && (repeatedEOF || repeatedReset)) {
 		err = &depotFallbackError{err: err}
 	}
 
@@ -334,11 +346,14 @@ func initBuilder(ctx, finishCtx context.Context, buildState *build, appName stri
 	}
 	span.SetAttributes(attribute.String("depot_builder_region", region))
 
-	buildInfo, err := uiexClient.EnsureDepotBuilder(ctx, uiex.EnsureDepotBuilderRequest{
+	// Scope HTTP milestones to provisioning, before the worker RPC.
+	requestCtx, finishRequest := observeBuilderHTTP(ctx, span)
+	buildInfo, err := uiexClient.EnsureDepotBuilder(requestCtx, uiex.EnsureDepotBuilderRequest{
 		AppName:      &appName,
 		Region:       &region,
 		BuilderScope: new(builderScope.String()),
 	})
+	finishRequest(err)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -433,15 +448,19 @@ func buildImageOnce(ctx context.Context, buildkitClient *client.Client, opts Ima
 		for k, v := range opts.BuildSecrets {
 			secrets[k] = []byte(v)
 		}
+		auth := newBuildkitAuthProvider(func() string {
+			return config.Tokens(ctx).Docker()
+		})
 		solverOptions.Session = append(
 			solverOptions.Session,
-			newBuildkitAuthProvider(func() string {
-				return config.Tokens(ctx).Docker()
-			}),
+			auth,
 			secretsprovider.FromMap(secrets),
 		)
 
 		res, err = buildkitClient.Solve(withSolveContexts(ctx, buildCtx), nil, solverOptions, ch)
+		if publish {
+			recordBuildkitPushAuth(trace.SpanFromContext(ctx), opts.Tag, auth.flyCredentialRequests.Load(), err)
+		}
 
 		return err
 	})
@@ -538,6 +557,7 @@ func newDeploymentImage(ctx context.Context, c *client.Client, res *client.Solve
 		Tag:       tag,
 		Size:      descriptor.Bytes(),
 		BuilderID: builderHostname,
+		pinDigest: descriptor.Digest,
 	}
 
 	return image, nil

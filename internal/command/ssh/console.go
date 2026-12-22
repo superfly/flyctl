@@ -96,6 +96,9 @@ func quiet(ctx context.Context) bool {
 func lookupAddressAndContainer(ctx context.Context, cli interface {
 	WaitForDNS(context.Context, agent.Dialer, string, string, string) error
 }, dialer agent.Dialer, app *flaps.App, console bool) (addr string, container string, err error) {
+	if console {
+		recordSelectionRequest(ctx)
+	}
 	selectedMachine, err := selectMachine(ctx, app)
 	if err != nil {
 		return "", "", err
@@ -265,6 +268,7 @@ func runConsole(ctx context.Context) error {
 		allocPTY = true
 	}
 
+	ctx = tracing.WithSSHSession(ctx, cmd != "", allocPTY, flag.GetBool(ctx, "no-container"), container != "")
 	params := &ConnectParams{
 		Ctx:            ctx,
 		Org:            org,
@@ -386,7 +390,7 @@ func selectMachine(ctx context.Context, app *flaps.App) (*fly.Machine, error) {
 	client := flapsutil.ClientFromContext(ctx)
 	machines, listErr := client.ListActive(ctx, app.Name)
 	if listErr == nil {
-		selected, err := selectListedMachine(ctx, app, machines)
+		selected, err := selectListedMachine(ctx, app, machines, trace.SpanFromContext(ctx))
 		if err != nil && tracing.WorkflowErrorCodeFor(err) == tracing.WorkflowErrorSSHMachineLookup {
 			trace.SpanFromContext(ctx).SetAttributes(attribute.String("ssh.machine_lookup.result", "graphql_error"))
 		}
@@ -406,7 +410,7 @@ func selectMachine(ctx context.Context, app *flaps.App) (*fly.Machine, error) {
 	machines = lo.Filter(machines, func(m *fly.Machine, _ int) bool {
 		return m != nil && m.GetConfig() != nil && m.IsActive() && !m.IsReleaseCommandMachine() && !m.IsFlyAppsConsole()
 	})
-	selectedMachine, err := selectListedMachine(ctx, app, machines)
+	selectedMachine, err := selectListedMachine(ctx, app, machines, nil)
 	if err != nil {
 		// These outcomes do not depend on the cached row's live state.
 		switch tracing.WorkflowErrorCodeFor(err) {
@@ -466,7 +470,34 @@ func getMachineAfterRateLimit(ctx context.Context, client flapsutil.FlapsClient,
 	return current, err
 }
 
-func selectListedMachine(ctx context.Context, app *flaps.App, machines []*fly.Machine) (*fly.Machine, error) {
+// Record only the matching inventory. The first recovery example need not
+// represent all candidates, and API state strings are not safe trace labels.
+func recordSelectionRefusal(span trace.Span, machines []*fly.Machine) {
+	if span == nil || !span.IsRecording() {
+		return
+	}
+	state := "empty"
+	for _, m := range machines {
+		next := "other"
+		if m.HostStatus == fly.HostStatusUnreachable || m.HostStatus == fly.HostStatusUnknown {
+			next = "unconfirmed"
+		} else {
+			switch m.State {
+			case fly.MachineStateStopped, fly.MachineStateSuspended, fly.MachineStateCreated, "starting", "stopping", "failed":
+				next = m.State
+			}
+		}
+		if state != "empty" && state != next {
+			state = "mixed"
+			break
+		}
+		state = next
+	}
+	span.SetAttributes(attribute.String("ssh.selection.refused_state", state))
+}
+
+// Only pass a live span for ListActive. A cached summary cannot confirm a refusal.
+func selectListedMachine(ctx context.Context, app *flaps.App, machines []*fly.Machine, liveSpan trace.Span) (*fly.Machine, error) {
 	out := iostreams.FromContext(ctx).Out
 	var err error
 	machineID := flag.GetString(ctx, "machine")
@@ -483,6 +514,8 @@ func selectListedMachine(ctx context.Context, app *flaps.App, machines []*fly.Ma
 	}
 
 	if len(machines) == 0 {
+		recordMachineChoices(ctx, liveSpan, 0)
+		recordSelectionRefusal(liveSpan, nil)
 		return nil, tracing.WithWorkflowErrorCode(fmt.Errorf("app %s has no Machines available for SSH. Check with `fly machine list -a %s`. Deploy the app or create a Machine matching your selection, then retry your command", app.Name, app.Name), tracing.WorkflowErrorSSHNoStartedMachines)
 	}
 
@@ -491,6 +524,7 @@ func selectListedMachine(ctx context.Context, app *flaps.App, machines []*fly.Ma
 			return m.Region == region
 		})
 		if len(machines) < 1 {
+			recordMachineChoices(ctx, liveSpan, 0)
 			return nil, tracing.WithWorkflowErrorCode(fmt.Errorf("app %s has no VMs in region %q. Check `fly machine list -a %s`", app.Name, region, app.Name), tracing.WorkflowErrorSSHNoMachinesInRegion)
 		}
 		if selectedMachine != nil && selectedMachine.Region != region {
@@ -503,6 +537,7 @@ func selectListedMachine(ctx context.Context, app *flaps.App, machines []*fly.Ma
 			return m.ProcessGroup() == group
 		})
 		if len(machines) < 1 {
+			recordMachineChoices(ctx, liveSpan, 0)
 			return nil, tracing.WithWorkflowErrorCode(fmt.Errorf("app %s has no VMs in process group %q matching your selection. Check `fly machine list -a %s`", app.Name, group, app.Name), tracing.WorkflowErrorSSHNoMachinesInProcessGroup)
 		}
 		if selectedMachine != nil && selectedMachine.ProcessGroup() != group {
@@ -515,6 +550,7 @@ func selectListedMachine(ctx context.Context, app *flaps.App, machines []*fly.Ma
 
 	if selectedMachine != nil {
 		if selectedMachine.State != fly.MachineStateStarted {
+			recordSelectionRefusal(liveSpan, []*fly.Machine{selectedMachine})
 			return nil, tracing.WithWorkflowErrorCode(errors.New(machineRecoveryHint(ctx, app.Name, selectedMachine)), tracing.WorkflowErrorSSHMachineNotStarted)
 		}
 		return selectedMachine, nil
@@ -523,11 +559,14 @@ func selectListedMachine(ctx context.Context, app *flaps.App, machines []*fly.Ma
 	started := lo.Filter(machines, func(m *fly.Machine, _ int) bool {
 		return m.State == fly.MachineStateStarted
 	})
+	recordMachineChoices(ctx, liveSpan, len(started))
 	if len(started) == 0 {
+		recordSelectionRefusal(liveSpan, machines)
 		hint := machineRecoveryHint(ctx, app.Name, machines[0])
 		if len(machines) > 1 {
 			hint = fmt.Sprintf("no matching Machine is started. Check `fly machine list -a %s` to choose a target. For example, %s", app.Name, hint)
 		}
+
 		return nil, tracing.WithWorkflowErrorCode(errors.New(hint), tracing.WorkflowErrorSSHNoStartedMachines)
 	}
 	if !flag.GetBool(ctx, "select") {
@@ -569,6 +608,7 @@ func selectListedMachine(ctx context.Context, app *flaps.App, machines []*fly.Ma
 	}
 
 	var selected int
+	trace.SpanFromContext(ctx).SetAttributes(attribute.String("ssh.selection.prompt", "machine"))
 	if err := prompt.Select(ctx, &selected, "Select VM:", "", namesWithRegion...); err != nil {
 		if prompt.IsNonInteractive(err) {
 			err = prompt.NonInteractiveError("--select needs a terminal to pick a machine: pass --machine <id> instead (fly machine list shows IDs)")
@@ -624,6 +664,9 @@ func selectContainer(ctx context.Context, machine *fly.Machine) (container strin
 		return "", nil
 	}
 	containers := cfg.Containers
+	if flag.GetBool(ctx, "select") && container == "" && machine.Config != nil {
+		trace.SpanFromContext(ctx).SetAttributes(attribute.String("ssh.selection.container_choices", choiceCount(len(containers))))
+	}
 
 	if len(containers) == 0 {
 		if container == "" {
@@ -647,6 +690,7 @@ func selectContainer(ctx context.Context, machine *fly.Machine) (container strin
 			selected := 0
 			if len(availableContainers) > 1 {
 				if flag.GetBool(ctx, "select") {
+					trace.SpanFromContext(ctx).SetAttributes(attribute.String("ssh.selection.prompt", "container"))
 					if err = prompt.Select(ctx, &selected, "Select container:", "", availableContainers...); err != nil {
 						if prompt.IsNonInteractive(err) {
 							err = prompt.NonInteractiveError(fmt.Sprintf("--select needs a terminal to pick a container: pass --container <name> instead (machine %s has %s)", machine.ID, strings.Join(availableContainers, ", ")))

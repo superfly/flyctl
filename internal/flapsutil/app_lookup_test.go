@@ -6,8 +6,10 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/http/httptrace"
 	"net/url"
+	"sync/atomic"
 	"testing"
 	"testing/iotest"
 	"testing/synctest"
@@ -17,6 +19,8 @@ import (
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/internal/flyerr"
+	"go.opentelemetry.io/otel/attribute"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"golang.org/x/net/http2"
 )
 
@@ -24,6 +28,7 @@ type lookupRoundTrip func(*http.Request) (*http.Response, error)
 
 func (f lookupRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
 
+// Ensure traced recovery decisions agree with actual requests, even on a partial response.
 func TestInitialAppLookup(t *testing.T) {
 	t.Setenv("FLY_FLAPS_BASE_URL", "")
 	timeout := &net.OpError{Op: "dial", Net: "tcp", Err: context.DeadlineExceeded}
@@ -53,6 +58,8 @@ func TestInitialAppLookup(t *testing.T) {
 				deadline := time.Now().Add(3 * time.Second)
 				ctx, cancel := context.WithDeadline(t.Context(), deadline)
 				defer cancel()
+				ctx, span := sdktrace.NewTracerProvider().Tracer("test").Start(ctx, "lookup")
+				defer span.End()
 				calls := 0
 				transport := lookupRoundTrip(func(r *http.Request) (*http.Response, error) {
 					require.Equal(t, "GET", r.Method)
@@ -90,6 +97,20 @@ func TestInitialAppLookup(t *testing.T) {
 				require.NoError(t, err)
 				_, err = GetInitialApp(NewContextWithClient(ctx, client), "example")
 				require.Equal(t, len(tc.sequence), calls)
+				events := span.(sdktrace.ReadOnlySpan).Events()
+				require.NotEmpty(t, events)
+				event := events[len(events)-1]
+				require.Equal(t, "api.lookup.finished", event.Name)
+				require.Contains(t, event.Attributes, attribute.Int("lookup.attempts", calls))
+				switch tc.name {
+				case "persistent":
+					require.Contains(t, event.Attributes, attribute.String("lookup.eof_recovery", "attempted"))
+					require.Contains(t, event.Attributes, attribute.Int("lookup.eligible_eofs", 4))
+				case "partial headers":
+					require.Contains(t, event.Attributes, attribute.String("lookup.eof_recovery", "partial_headers"))
+				case "empty body":
+					require.Contains(t, event.Attributes, attribute.String("lookup.eof_recovery", "response_received"))
+				}
 				if tc.status != 0 {
 					var status *flaps.FlapsError
 					require.ErrorAs(t, err, &status)
@@ -108,4 +129,46 @@ func TestInitialAppLookup(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestInitialAppLookupHTTPSProxy(t *testing.T) {
+	t.Setenv("FLY_FLAPS_BASE_URL", "https://example.invalid")
+	var tunnels atomic.Int32
+	proxy := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodConnect || r.Host != "example.invalid:443" {
+			t.Errorf("unexpected proxy request: %s %s", r.Method, r.Host)
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		if tunnels.Add(1) == 4 {
+			// The fresh connection must still use the proxy and honor its refusal.
+			w.WriteHeader(http.StatusProxyAuthRequired)
+			return
+		}
+		conn, rw, err := http.NewResponseController(w).Hijack()
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer conn.Close()
+		// Finish CONNECT, then close during the origin's TLS handshake.
+		if _, err := io.WriteString(conn, "HTTP/1.1 200 OK\r\n\r\n"); err != nil {
+			t.Error(err)
+			return
+		}
+		if _, err := rw.ReadByte(); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer proxy.Close()
+
+	u, err := url.Parse(proxy.URL)
+	require.NoError(t, err)
+	tr := proxy.Client().Transport.(*http.Transport)
+	tr.Proxy = http.ProxyURL(u)
+	client, err := NewClientWithOptions(t.Context(), flaps.NewClientOpts{Tokens: tokens.Parse("test-token"), Transport: tr})
+	require.NoError(t, err)
+	_, err = GetInitialApp(NewContextWithClient(t.Context(), client), "example")
+	require.EqualValues(t, 4, tunnels.Load())
+	require.ErrorContains(t, err, http.StatusText(http.StatusProxyAuthRequired))
 }

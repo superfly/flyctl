@@ -16,6 +16,7 @@ import (
 	"github.com/google/shlex"
 	"github.com/logrusorgru/aurora"
 	"github.com/morikuni/aec"
+	"github.com/opencontainers/go-digest"
 	"github.com/samber/lo"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
@@ -57,6 +58,7 @@ type MachineDeployment interface {
 type MachineDeploymentArgs struct {
 	App                *flaps.App
 	DeploymentImage    string
+	ImagePin           string
 	Strategy           string
 	EnvFromFlags       []string
 	PrimaryRegionFlag  string
@@ -99,6 +101,7 @@ func argsFromManifest(manifest *DeployManifest, app *flaps.App) MachineDeploymen
 	return MachineDeploymentArgs{
 		App:                   app,
 		DeploymentImage:       manifest.DeploymentImage,
+		ImagePin:              manifest.ImagePin,
 		Strategy:              manifest.Strategy,
 		EnvFromFlags:          manifest.EnvFromFlags,
 		PrimaryRegionFlag:     manifest.PrimaryRegionFlag,
@@ -152,6 +155,7 @@ type machineDeployment struct {
 	app        *flaps.App
 	appConfig  *appconfig.Config
 	img        string
+	imgPin     string
 	// Only Compose releases record whether the console has a separate image.
 	composeProjectImage *bool
 	// machineSet is this application's machines.
@@ -204,8 +208,13 @@ func deploymentLeaseDuration(requested *time.Duration) time.Duration {
 		return DefaultLeaseTtl
 	}
 
-	// Lease TTLs are whole seconds. Reserve one second for renewal before expiry.
+	// Keep the full timeout for lease verification and recovery.
 	return max(*requested, 2*time.Second)
+}
+
+func deploymentLeaseRefreshDelay(duration time.Duration) time.Duration {
+	// The Machines API takes whole seconds. Reserve one second for renewal.
+	return (duration.Truncate(time.Second) - time.Second) / 3
 }
 
 func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ MachineDeployment, err error) {
@@ -219,6 +228,12 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 	}
 	if args.RestartOnly && args.DeploymentImage != "" {
 		return nil, fmt.Errorf("BUG: restartOnly machines deployment created and specified an image")
+	}
+	if args.ImagePin != "" {
+		name, d, ok := strings.Cut(args.ImagePin, "@")
+		if !ok || name == "" || name != args.DeploymentImage || digest.Digest(d).Validate() != nil {
+			return nil, fmt.Errorf("image pin must match the deployment image and include a valid digest")
+		}
 	}
 	appConfig, err := determineAppConfigForMachines(ctx, args)
 	if err != nil {
@@ -275,8 +290,7 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 	}
 
 	leaseTimeout := deploymentLeaseDuration(args.LeaseTimeout)
-
-	leaseDelayBetween := (leaseTimeout - 1*time.Second) / 3
+	leaseDelayBetween := deploymentLeaseRefreshDelay(leaseTimeout)
 	if waitTimeout != DefaultWaitTimeout || leaseTimeout != DefaultLeaseTtl {
 		terminal.Infof("Using wait timeout: %s lease timeout: %s delay between lease refreshes: %s\n", waitTimeout, leaseTimeout, leaseDelayBetween)
 	}
@@ -300,6 +314,7 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 		app:                   args.App,
 		appConfig:             appConfig,
 		img:                   args.DeploymentImage,
+		imgPin:                args.ImagePin,
 		skipSmokeChecks:       args.SkipSmokeChecks,
 		skipHealthChecks:      args.SkipHealthChecks,
 		skipDNSChecks:         args.SkipDNSChecks,

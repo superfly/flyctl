@@ -159,6 +159,7 @@ type server struct {
 	mu            sync.Mutex
 	currentChange time.Time
 	tunnels       map[tunnelKey]*wg.Tunnel
+	superseded    map[tunnelKey]bool // newer peer saved, replacement tunnel not yet up
 
 	// tokMu guards the three below, separately from mu so that code running
 	// under mu (tunnel construction, which presents tokens) can read them.
@@ -280,10 +281,14 @@ func (s *server) buildTunnel(ctx context.Context, org *fly.Organization, reestab
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
 	tk := tunnelKey{orgSlug: org.Slug, networkName: network}
 
 	// not checking the region is intentional, it's static during the lifetime of the agent
-	if tunnel = s.tunnels[tk]; tunnel != nil && !reestablish {
+	if tunnel = s.tunnels[tk]; tunnel != nil && !reestablish && !s.superseded[tk] {
 		tunnel.RecordTunnelTrace(ctx, true)
 		return
 	}
@@ -291,11 +296,17 @@ func (s *server) buildTunnel(ctx context.Context, org *fly.Organization, reestab
 	websocketsOnly := env.IsCI() || os.Getenv("WSWG") != "" || s.ConfigWebsockets
 
 	var transport string
-	if s.tokenModeFor(ctx, org, sessionToks) {
+	tokenMode := s.tokenModeFor(ctx, org, sessionToks)
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if tokenMode {
 		transport = "token"
 
 		if tunnel, err = s.buildTokenTunnel(ctx, org, network, sessionToks, !websocketsOnly); err != nil {
-			s.reportTokenFailure(tk, err, nil)
+			if ctx.Err() == nil {
+				s.reportTokenFailure(tk, err, nil)
+			}
 
 			return
 		}
@@ -309,8 +320,20 @@ func (s *server) buildTunnel(ctx context.Context, org *fly.Organization, reestab
 		if tr != nil {
 			tr.PeerSetup.Finish(err)
 		}
+		// The old peer may have been rejected. Registration replaces it in
+		// memory even if the disk write needs a retry. Keep live connections
+		// until the next establish can use the replacement.
+		if state != nil && reestablish && s.tunnels[tk] != nil {
+			if s.superseded == nil {
+				s.superseded = make(map[tunnelKey]bool)
+			}
+			s.superseded[tk] = true
+		}
 		if err != nil {
 			return
+		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
 
 		transport = "udp"
@@ -327,6 +350,13 @@ func (s *server) buildTunnel(ctx context.Context, org *fly.Organization, reestab
 		}
 	}
 
+	// Until publication the new tunnel belongs to this command. Leave any
+	// previous tunnel available to other clients if setup was canceled.
+	if err := ctx.Err(); err != nil {
+		_ = tunnel.Close()
+		return nil, err
+	}
+
 	// use the agent's run context: the session context may be gone before the
 	// send completes
 	metrics.AgentWireGuardTransport(s.runCtx, transport)
@@ -340,6 +370,7 @@ func (s *server) buildTunnel(ctx context.Context, org *fly.Organization, reestab
 	}
 
 	s.tunnels[tk] = tunnel
+	delete(s.superseded, tk)
 	tunnel.RecordTunnelTrace(ctx, false)
 
 	if tunnel.Ephemeral() {
@@ -444,6 +475,7 @@ func (s *server) watchTunnel(tk tunnelKey, tunnel *wg.Tunnel) {
 	s.mu.Lock()
 	if s.tunnels[tk] == tunnel {
 		delete(s.tunnels, tk)
+		delete(s.superseded, tk)
 	}
 	s.mu.Unlock()
 
@@ -603,6 +635,7 @@ func (s *server) validateTunnelsUnlocked() error {
 
 		if peers[sk] == nil {
 			delete(s.tunnels, slug)
+			delete(s.superseded, slug)
 
 			s.printf("no peer for '%s' in config - closing tunnel ...", slug)
 

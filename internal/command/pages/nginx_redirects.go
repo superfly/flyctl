@@ -62,6 +62,7 @@ func parseNginxMap(text string, force bool) (rules []importedRule, warnings []st
 		}
 		rules = append(rules, importedRule{from: normalizeFrom(from), to: to, status: 301, force: force})
 	}
+
 	return rules, warnings
 }
 
@@ -107,6 +108,7 @@ func parseNginxRewrites(text string, force bool) (rules []importedRule, warnings
 		}
 		rules = append(rules, importedRule{from: normalizeFrom(from), to: target, status: status, force: force})
 	}
+
 	return rules, warnings
 }
 
@@ -140,6 +142,7 @@ func nginxRegexToLiteralPath(re string) (string, bool) {
 	if !strings.HasPrefix(p, "/") {
 		return "", false
 	}
+
 	return p, true
 }
 
@@ -160,6 +163,7 @@ func mergeRules(groups ...[]importedRule) (out []importedRule, warnings []string
 			out = append(out, r)
 		}
 	}
+
 	return out, warnings
 }
 
@@ -189,6 +193,7 @@ func renderRedirects(rules []importedRule, sources []string) string {
 		}
 		fmt.Fprintf(&b, "%-*s  %-*s  %s\n", fromW, r.from, toW, r.to, status)
 	}
+
 	return b.String()
 }
 
@@ -209,6 +214,7 @@ func stripInlineComment(s string) string {
 			return s[:i]
 		}
 	}
+
 	return s
 }
 

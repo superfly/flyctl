@@ -143,6 +143,40 @@ func TestSprites(t *testing.T) {
 		assert.True(t, bytes.Equal(data, got), "the pulled copy differs")
 	})
 
+	// On Sprites 2 this is over the most the file API takes in one write, so it
+	// goes up in parts that are joined in the sprite.
+	t.Run("large file push", func(t *testing.T) {
+		f := f.WithTest(t)
+
+		// The org decides which kind of sprite it gets, so say which one this
+		// covered. Only Sprites 2 has discovery.
+		var info struct {
+			Discovery json.RawMessage `json:"discovery"`
+		}
+		f.Fly("sprites info %s -o %s --json", name, org).StdOutJSON(&info)
+		f.Logf("pushing to a Sprites 2 sprite: %t", info.Discovery != nil)
+
+		data := make([]byte, 40<<20+1)
+		_, err := rand.Read(data)
+		require.NoError(t, err)
+
+		sum := sha256.Sum256(data)
+		local := filepath.Join(f.WorkDir(), "large.bin")
+		require.NoError(t, os.WriteFile(local, data, 0o755))
+
+		f.Fly(`sprites exec %s -- sh -c "mkdir /tmp/large && echo old > /tmp/large/file"`, target)
+		f.Fly("sprites file push %s %s /tmp/large/file", target, local)
+
+		res := f.Fly("sprites exec %s -- sha256sum /tmp/large/file", target)
+		assert.Equal(t, hex.EncodeToString(sum[:]), strings.Fields(res.StdOutString())[0], "the sprite's copy differs")
+
+		res = f.Fly("sprites exec %s -- stat -c %%a /tmp/large/file", target)
+		assert.Equal(t, "755", strings.TrimSpace(res.StdOutString()))
+
+		res = f.Fly("sprites exec %s -- ls -A /tmp/large", target)
+		assert.Equal(t, "file", strings.TrimSpace(res.StdOutString()), "the push left parts behind")
+	})
+
 	t.Run("checkpoint and restore", func(t *testing.T) {
 		f := f.WithTest(t)
 		f.Fly(`sprites exec %s -- sh -c "echo before > /home/sprite/marker"`, target)
@@ -171,25 +205,13 @@ func TestSprites(t *testing.T) {
 		var destroyed struct {
 			Destroyed bool `json:"destroyed"`
 		}
-		f.Fly("sprites destroy %s -o %s --yes --json", name, org).StdOutJSON(&destroyed)
+		// Sprites 2 deletes in the background, so wait for it to finish.
+		f.Fly("sprites destroy %s -o %s --yes --wait --json", name, org).StdOutJSON(&destroyed)
 		assert.True(t, destroyed.Destroyed)
 
-		// Sprites 2 cleans up in the background once it has accepted the
-		// destroy, and reports the sprite as deleting until it is gone.
-		res := f.FlyAllowExitFailure("sprites info %s -o %s --json", name, org)
-		if res.ExitCode() == 0 {
-			var info struct {
-				Status string `json:"status"`
-			}
-			res.StdOutJSON(&info)
-			require.Equal(t, "deleting", info.Status, "the sprite is still there after destroy")
-		}
-
-		require.EventuallyWithT(t, func(c *assert.CollectT) {
-			res := f.Collect(c).FlyAllowExitFailure("sprites info %s -o %s", name, org)
-			assert.NotEqual(c, 0, res.ExitCode(), "the sprite is still there after destroy")
-			assert.Contains(c, res.StdErrString(), "sprite not found")
-		}, 2*time.Minute, 2*time.Second)
+		res := f.FlyAllowExitFailure("sprites info %s -o %s", name, org)
+		assert.NotEqual(t, 0, res.ExitCode(), "the sprite is still there after destroy")
+		assert.Contains(t, res.StdErrString(), "sprite not found")
 	})
 }
 

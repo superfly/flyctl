@@ -72,10 +72,7 @@ var sharedProxyFlags = flag.Set{
 		Name:        "stream",
 		Description: "Use streaming for the MCP connection",
 	},
-	flag.Int{
-		Name:        "timeout",
-		Description: "Timeout in seconds for the MCP connection",
-	},
+	flag.SecondsTimeout("HTTP request timeout for --stream"),
 	flag.Bool{
 		Name:        "ping",
 		Description: "Enable ping for the MCP connection",
@@ -178,7 +175,7 @@ func getInfo(ctx context.Context) mcpProxy.ProxyInfo {
 		Password:    flag.GetString(ctx, "password"),
 		Instance:    flag.GetString(ctx, "instance"),
 		Mode:        "passthru", // Default mode is passthru
-		Timeout:     flag.GetInt(ctx, "timeout"),
+		Timeout:     flag.TimeoutSeconds(ctx),
 		Ping:        flag.GetBool(ctx, "ping"),
 	}
 
@@ -738,4 +735,16 @@ func waitForProxyReady(ctx context.Context, reader io.Reader) (string, error) {
 
 		return result.address, nil
 	}
+}
+
+func withoutEnv(environ []string, key string) []string {
+	prefix := key + "="
+	filtered := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		if !strings.HasPrefix(entry, prefix) {
+			filtered = append(filtered, entry)
+		}
+	}
+
+	return filtered
 }

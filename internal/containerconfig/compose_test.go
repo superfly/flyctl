@@ -76,6 +76,55 @@ services:
 	}
 }
 
+func TestComposeEnvironmentForms(t *testing.T) {
+	want := map[string]string{
+		"RACK_ENV": "development",
+		"SHOW":     "true",
+		"PORT":     "8080",
+		"URL":      "postgres://a?b=c",
+		"EMPTY":    "",
+		"UNSET":    "",
+	}
+	for name, env := range map[string]string{
+		"list": `
+      - RACK_ENV=development
+      - &show SHOW=true
+      - PORT=8080
+      - URL=postgres://a?b=c
+      - EMPTY=
+      - UNSET
+      - *show`,
+		"map": `
+      RACK_ENV: development
+      SHOW: true
+      PORT: 8080
+      URL: postgres://a?b=c
+      EMPTY: ""
+      UNSET:`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "compose.yml")
+			data := "services:\n  web:\n    image: nginx\n    environment:" + env + "\n"
+			require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
+			var m fly.MachineConfig
+			require.NoError(t, ParseComposeFileWithPath(&m, path))
+			require.Len(t, m.Containers, 1)
+			require.Equal(t, want, m.Containers[0].ExtraEnv)
+		})
+	}
+
+	for _, env := range []string{
+		" FOO=bar", "\n      - {FOO: bar}", "\n      -",
+		" [true]", " [42]", ` [""]`, " [=bad]",
+	} {
+		path := filepath.Join(t.TempDir(), "compose.yml")
+		data := "services:\n  web:\n    image: nginx\n    environment:" + env + "\n"
+		require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
+		var m fly.MachineConfig
+		require.ErrorContains(t, ParseComposeFileWithPath(&m, path), "environment", "input %q", env)
+	}
+}
+
 func TestParseComposeRestartPolicy(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -399,8 +448,9 @@ services:
     image: ealen/echo-server
     healthcheck:
       test: ["CMD", "wget", "--spider", "localhost:80"]
-      interval: 30s
-      timeout: 10s
+      interval: 15s
+      timeout: 5s
+      start_period: 20s
       retries: 3
 `
 	if err := os.WriteFile(composePath, []byte(composeContent), 0644); err != nil {
@@ -476,11 +526,14 @@ services:
 			}
 		}
 		// Check intervals
-		if hc.Interval != 30 {
-			t.Errorf("Expected interval 30, got %d", hc.Interval)
+		if hc.Interval != 15 {
+			t.Errorf("Expected interval 15, got %d", hc.Interval)
 		}
-		if hc.Timeout != 10 {
-			t.Errorf("Expected timeout 10, got %d", hc.Timeout)
+		if hc.Timeout != 5 {
+			t.Errorf("Expected timeout 5, got %d", hc.Timeout)
+		}
+		if hc.GracePeriod != 20 {
+			t.Errorf("Expected grace period 20, got %d", hc.GracePeriod)
 		}
 		if hc.FailureThreshold != 3 {
 			t.Errorf("Expected failure threshold 3, got %d", hc.FailureThreshold)
@@ -534,6 +587,67 @@ func TestConvertHealthcheckTestForms(t *testing.T) {
 			}
 			if !slices.Equal(hc.Exec.Command, tt.want) {
 				t.Errorf("Expected health check command %q, got %q", tt.want, hc.Exec.Command)
+			}
+		})
+	}
+}
+
+func TestConvertHealthcheckDurations(t *testing.T) {
+	tests := []struct {
+		name        string
+		yaml        string
+		interval    int64
+		timeout     int64
+		gracePeriod int64
+		warning     string
+	}{
+		{
+			name:        "seconds",
+			yaml:        "interval: 5s\ntimeout: 2s\nstart_period: 40s",
+			interval:    5,
+			timeout:     2,
+			gracePeriod: 40,
+		},
+		{
+			name:     "combined units",
+			yaml:     "interval: 1m30s",
+			interval: 90,
+		},
+		{
+			name:    "rounds up below a second",
+			yaml:    "timeout: 500ms",
+			timeout: 1,
+		},
+		{
+			name: "unset",
+			yaml: "retries: 3",
+		},
+		{
+			name:    "invalid",
+			yaml:    "interval: soon",
+			warning: `interval "soon"`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var warnings bytes.Buffer
+			previous := terminal.DefaultLogger
+			terminal.DefaultLogger = logger.New(&warnings, logger.Warn, false)
+			t.Cleanup(func() { terminal.DefaultLogger = previous })
+
+			var composeHC ComposeHealthcheck
+			require.NoError(t, yaml.Unmarshal([]byte("test: [\"CMD\", \"true\"]\n"+tt.yaml), &composeHC))
+
+			hc := convertHealthcheck(&composeHC)
+			require.NotNil(t, hc)
+			require.Equal(t, tt.interval, hc.Interval)
+			require.Equal(t, tt.timeout, hc.Timeout)
+			require.Equal(t, tt.gracePeriod, hc.GracePeriod)
+			if tt.warning == "" {
+				require.Empty(t, warnings.String())
+			} else {
+				require.Contains(t, warnings.String(), tt.warning)
 			}
 		})
 	}

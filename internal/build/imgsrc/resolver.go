@@ -130,6 +130,17 @@ type DeploymentImage struct {
 	BuildID   int64
 	BuilderID string
 	Labels    map[string]string
+
+	// Only a push receipt or an explicit request can pin the deploy before
+	// release. A registry tag lookup may have returned a cached digest.
+	pinDigest string
+}
+
+func (di *DeploymentImage) ImagePin() string {
+	if di.pinDigest == "" || strings.Contains(di.Tag, "@") {
+		return ""
+	}
+	return di.Tag + "@" + di.pinDigest
 }
 
 func (di *DeploymentImage) String() string {
@@ -347,7 +358,7 @@ func (r *Resolver) buildImageWithStrategies(ctx context.Context, streams *iostre
 			bld.FinishStrategy(s, true /* failed */, err, note)
 			if s.Name() == "depot.dev" && r.depotFallback != nil && i+1 < len(strategies) &&
 				!contextEnded(ctx) && isDepotFallbackError(err) {
-				if errors.Is(err, errDepotWorkerDeadline) || isDepotTLSResetTimeout(err) {
+				if errors.Is(err, errDepotWorkerDeadline) || isDepotTLSResetTimeout(err) || isDepotAcquisitionDNSNotFound(err) {
 					r.depotFallback.dockerOptions = &opts
 				}
 				fmt.Fprintln(streams.ErrOut, "Depot builder setup failed; retrying with a Docker builder...")
@@ -916,7 +927,8 @@ func WithDockerfileMaterializer(materializer *DockerfileMaterializer) func(resol
 }
 
 // DepotFallback is shared across a deploy's builder transport retries. After a
-// worker acquisition or TLS reset timeout, those retries continue the same Docker build.
+// qualifying worker acquisition failure or TLS reset timeout, those retries
+// continue the same Docker build.
 type DepotFallback struct {
 	dockerOptions *ImageOptions
 }

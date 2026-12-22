@@ -165,7 +165,7 @@ func (p *progress) update(e flypages.DeployEvent) {
 
 	if !p.tty {
 		// One line per phase; byte counts would flood a log.
-		if e.Phase != p.phase && !(e.Phase == "upload" && e.Bytes > 0) {
+		if e.Phase != p.phase && (e.Phase != "upload" || e.Bytes <= 0) {
 			fmt.Fprintln(p.io.ErrOut, msg)
 		}
 		p.phase = e.Phase

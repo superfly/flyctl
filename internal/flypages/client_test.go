@@ -157,12 +157,12 @@ func (f *fakeAPI) serve(w http.ResponseWriter, r *http.Request) {
 					Headers: map[string]string{"x-amz-checksum-sha256": "abc", "Content-Length": "999"}})
 			}
 		}
-		json.NewEncoder(w).Encode(map[string]any{
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
 			"created": true, "site": map[string]string{"id": "s1"},
 			"missing": f.missing, "reused": len(in.Files) - len(f.missing), "total": len(in.Files),
 			"uploads": uploads, "limits": map[string]int64{"max_file_bytes": 1 << 20},
 			"commit": "/v1/deploy/commit?name=blog", "upload": "/v1/deploy/archive?name=blog",
-		})
+		}))
 	case "/v1/deploy/commit":
 		var in struct {
 			Files []File `json:"files"`

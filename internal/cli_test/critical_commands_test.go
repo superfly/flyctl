@@ -54,6 +54,9 @@ func TestCriticalCommandsCLI(t *testing.T) {
 		{Name: "start with a volume succeeds", Args: []string{"machine", "start", "one", "-a", "example"}, Mode: "start-volume", Output: "one has been started"},
 		{Name: "restart argument overrides environment", Args: []string{"apps", "restart", "requested"}, Mode: "lookup-refused", App: "requested", EnvApp: "env-app", ConfigApp: "cfg-app", Code: 1, Error: `Selected app "requested" (command argument).`},
 		{Name: "deploy manifest EOF recovery", Args: []string{"deploy", "--from-manifest", "deploy.json"}, Mode: "eof-manifest", ConfigApp: "cfg-app", Code: 1},
+		{Name: "deploy TLS handshake EOF recovery", Args: []string{"deploy", "--app", "example"}, Mode: "tls-eof-recovered", ConfigApp: "example", Code: 1},
+		{Name: "deploy TLS EOF then partial headers", Args: []string{"deploy", "--app", "example"}, Mode: "tls-eof-partial", ConfigApp: "example", Code: 1},
+		{Name: "deploy TLS EOF then unauthorized", Args: []string{"deploy", "--app", "example"}, Mode: "tls-eof-unauthorized", ConfigApp: "example", Code: 1},
 		{Name: "deploy uses manifest app over config", Args: []string{"deploy", "--from-manifest", "deploy.json"}, Mode: "lookup-refused", App: "manifest-app", ConfigApp: "cfg-app", Code: 1, Error: `Selected app "manifest-app" (--from-manifest).`},
 		{Name: "machine start timeout", Args: []string{"machine", "start", "one", "--app", "example"}, Mode: "timeout-machine", Code: 1, Error: "Machine lookup. In PowerShell, run `Test-NetConnection api.machines.dev -Port 443`"},
 		{Name: "ssh refused on selected app", Args: []string{"ssh", "console", "--app", "flag-app", "--access-token", "flag-fixture"}, Mode: "lookup-refused", App: "flag-app", EnvApp: "env-app", ConfigApp: "cfg-app", Code: 1, Error: `Selected app "flag-app" (--app).
@@ -267,9 +270,10 @@ func TestCriticalCommandProcess(t *testing.T) {
 	}
 	ctx = flyutil.NewContextWithClient(ctx, client)
 	closures, eofLookup := map[string]int32{"eof-normal": 0, "eof-once": 1, "eof-recovered": 3, "eof-manifest": 3, "eof-failed": 4}[tc.Mode]
-	var requests, machineLists atomic.Int32
+	tlsEOF := strings.HasPrefix(tc.Mode, "tls-eof-")
+	var requests, machineLists, tlsDials atomic.Int32
 	var server *httptest.Server
-	appLookup := eofLookup || tc.Mode == "dns-recovered" || tc.Mode == "dns-failed"
+	appLookup := eofLookup || tlsEOF || tc.Mode == "dns-recovered" || tc.Mode == "dns-failed"
 	orgLookups := 0
 	ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{ListOrganizationsFunc: func(_ context.Context, _ bool) ([]uiex.Organization, error) {
 		require.Contains(t, []string{"create-refused", "wait-refused", "json-refused", "json-missing", "shell-create", "shell-wait", "shell-get"}, tc.Mode)
@@ -278,7 +282,7 @@ func TestCriticalCommandProcess(t *testing.T) {
 		require.Equal(t, "owner", slug)
 		if appLookup {
 			orgLookups++
-			if eofLookup {
+			if eofLookup || tlsEOF {
 				// An EOF from the next operation must not restart the command.
 				return nil, fmt.Errorf("reached organization lookup: %w", io.EOF)
 			}
@@ -391,7 +395,7 @@ func TestCriticalCommandProcess(t *testing.T) {
 			return &http.Response{Request: r, StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body))}, nil
 		})
 		opts := flaps.NewClientOpts{Tokens: tokens.Parse("test-token"), Transport: transport}
-		if eofLookup {
+		if eofLookup || tlsEOF {
 			server = httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if tc.Mode == "eof-manifest" && r.Method == http.MethodGet && r.URL.Path == "/v1/apps/example/machines" {
 					machineLists.Add(1)
@@ -401,6 +405,23 @@ func TestCriticalCommandProcess(t *testing.T) {
 				if r.Method != http.MethodGet || r.URL.RequestURI() != "/v1/apps/example" {
 					t.Errorf("unexpected request %s %s", r.Method, r.URL)
 					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				if tc.Mode == "tls-eof-partial" {
+					requests.Add(1)
+					conn, _, err := http.NewResponseController(w).Hijack()
+					if err != nil {
+						t.Error(err)
+						return
+					}
+					_, _ = io.WriteString(conn, "HTTP/1.1 200 OK\r\nContent-Length: 30\r\n")
+					conn.Close()
+
+					return
+				}
+				if tc.Mode == "tls-eof-unauthorized" {
+					requests.Add(1)
+					http.Error(w, `{"error":"unauthorized"}`, http.StatusForbidden)
 					return
 				}
 				if requests.Add(1) <= closures {
@@ -422,6 +443,21 @@ func TestCriticalCommandProcess(t *testing.T) {
 				if addr != "api.machines.dev:443" {
 					return nil, fmt.Errorf("unexpected dial to %s", addr)
 				}
+				tlsClosures := int32(3)
+				if tc.Mode == "tls-eof-partial" {
+					tlsClosures = 2
+				}
+				if tlsEOF && tlsDials.Add(1) <= tlsClosures {
+					client, peer := net.Pipe()
+					go func() {
+						defer peer.Close()
+						var hello [4096]byte
+						_, _ = peer.Read(hello[:])
+					}()
+
+					return client, nil
+				}
+
 				return (&net.Dialer{}).DialContext(ctx, network, server.Listener.Addr().String())
 			}
 			opts.Transport = tr
@@ -523,6 +559,23 @@ func TestCriticalCommandProcess(t *testing.T) {
 		require.EqualValues(t, 4, requests.Load(), stderr)
 		require.EqualValues(t, 1, machineLists.Load(), stderr)
 		require.Contains(t, stderr, "reached Machine list")
+		require.Zero(t, mutations)
+	case "tls-eof-recovered":
+		require.EqualValues(t, 4, tlsDials.Load(), stderr)
+		require.EqualValues(t, 1, requests.Load(), stderr)
+		require.Equal(t, 1, orgLookups)
+		require.Contains(t, stderr, "reached organization lookup: EOF")
+		require.Zero(t, mutations)
+	case "tls-eof-partial":
+		require.EqualValues(t, 3, tlsDials.Load(), stderr)
+		require.EqualValues(t, 1, requests.Load(), stderr)
+		require.Zero(t, orgLookups)
+		require.Zero(t, mutations)
+	case "tls-eof-unauthorized":
+		require.EqualValues(t, 4, tlsDials.Load(), stderr)
+		require.EqualValues(t, 1, requests.Load(), stderr)
+		require.Zero(t, orgLookups)
+		require.Contains(t, stderr, "unauthorized")
 		require.Zero(t, mutations)
 	case "eof-normal", "eof-once", "eof-recovered", "eof-failed":
 		require.Equal(t, min(closures+1, 4), requests.Load(), "org calls %d: %s", orgLookups, stderr)

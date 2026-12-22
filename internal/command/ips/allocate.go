@@ -2,8 +2,12 @@ package ips
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"regexp"
 	"slices"
+	"strings"
 
 	"github.com/spf13/cobra"
 	fly "github.com/superfly/fly-go"
@@ -14,6 +18,8 @@ import (
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/tracing"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func confirmAlloc(ctx context.Context, msg string) error {
@@ -158,12 +164,18 @@ func runAllocateIPAddress(ctx context.Context, addrType flaps.IPAssignmentType, 
 	appName := appconfig.NameFromContext(ctx)
 
 	res, err := tracing.WorkflowStep(ctx, "allocate_ip", func(ctx context.Context) (*flaps.AssignIPResponse, error) {
-		return flapsClient.AssignIP(ctx, appName, flaps.AssignIPRequest{
+		region := regionForIPType(ctx, addrType)
+		response, err := flapsClient.AssignIP(ctx, appName, flaps.AssignIPRequest{
 			Type:         addrType,
-			Region:       regionForIPType(ctx, addrType),
+			Region:       region,
 			Organization: orgSlug,
 			Network:      network,
 		})
+		if err != nil {
+			recordAllocationFailure(ctx, addrType, region != "", err)
+		}
+
+		return response, err
 	})
 	if err != nil {
 		return err
@@ -236,4 +248,78 @@ If this is intentional, type Y to continue.`, region)
 	SanityCheckAppScopedEgressIps(ctx, nil, nil, nil, "")
 
 	return nil
+}
+
+// A 422 alone does not identify the type of address or whether allocation
+// was constrained to a region. Never export a network, address or region.
+func recordAllocationFailure(ctx context.Context, t flaps.IPAssignmentType, regional bool, err error) {
+	span := trace.SpanFromContext(ctx)
+	if !span.IsRecording() {
+		return
+	}
+	kind := "unknown"
+	switch t {
+	case flaps.IPAssignmentTypeV4:
+		kind = "dedicated_v4"
+	case flaps.IPAssignmentTypeSharedV4:
+		kind = "shared_v4"
+	case flaps.IPAssignmentTypeV6:
+		kind = "public_v6"
+	case flaps.IPAssignmentTypePrivateV6:
+		kind = "private_v6"
+	}
+	span.SetAttributes(attribute.String("ip.allocation.type", kind), attribute.Bool("ip.allocation.regional", regional),
+		attribute.String("ip.allocation.refusal", allocationRefusal(err)))
+}
+
+var unavailableIPv4 = regexp.MustCompile(`^Unable to assign IPv4 in [a-z0-9-]{1,32} region, please contact billing@fly\.io$`)
+var billingLink = regexp.MustCompile(`^https://fly\.io/dashboard/[a-zA-Z0-9_-]+/billing$`)
+
+// The IP endpoint returns a JSON error string with the same 422 status for
+// quota, billing and address availability. Match only known response shapes.
+// Never attach the response text, billing link or organization slug.
+func allocationRefusal(err error) string {
+	// AssignIP returns a Flaps error, possibly wrapped with operation context.
+	for depth := 0; depth < 8 && err != nil; depth++ {
+		api, ok := err.(*flaps.FlapsError)
+		if !ok {
+			err = errors.Unwrap(err)
+			continue
+		}
+		if api == nil || api.ResponseStatusCode != 422 || len(api.ResponseBody) > 4096 {
+			return "unknown"
+		}
+		var response struct {
+			Error string `json:"error"`
+		}
+		if json.Unmarshal(api.ResponseBody, &response) != nil {
+			return "unknown"
+		}
+		switch response.Error {
+		case "Org has reached its IP address limit within the last hour":
+			return "hourly_limit"
+		case "reached the maximum (65536) number of ipv6 for your app!":
+			return "ipv6_limit"
+		}
+		if unavailableIPv4.MatchString(response.Error) {
+			return "ipv4_unavailable"
+		}
+		message, link, ok := strings.Cut(response.Error, " https://")
+		if !ok || !billingLink.MatchString("https://"+link) {
+			return "unknown"
+		}
+		switch message {
+		case "Your organization has no payment method. Add a payment method to continue:",
+			"Your organization is suspended because it has no payment method. Add a payment method to restore service:",
+			"Your organization is suspended for non-payment. Pay the overdue invoices to restore service:",
+			"Your account has overdue invoices. Please update your payment information:",
+			"We need your payment information to continue! Add a credit card or buy credit:",
+			"Dedicated IPv4 addresses need a card on file. Add one in the dashboard:":
+			return "billing"
+		}
+
+		return "unknown"
+	}
+
+	return "unknown"
 }

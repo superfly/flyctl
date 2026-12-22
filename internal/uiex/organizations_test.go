@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"testing"
@@ -72,6 +73,16 @@ func TestGetOrganizationCancellationTracing(t *testing.T) {
 				wantErr = io.ErrUnexpectedEOF
 			}
 			require.ErrorIs(t, err, wantErr)
+			// Ensure body truncation is distinct from retries before the response.
+			event := parent.(sdktrace.ReadOnlySpan).Events()
+			require.NotEmpty(t, event)
+			attrs := event[len(event)-1].Attributes
+			require.Contains(t, attrs, attribute.Int("lookup.attempts", tc.attempts))
+			if tc.duringRead {
+				require.Contains(t, attrs, attribute.String("lookup.final_phase", "body"))
+			} else if tc.attempts == 2 {
+				require.Contains(t, attrs, attribute.String("lookup.eof_recovery", "attempted"))
+			}
 			spans := recorder.Ended()
 			require.Len(t, spans, tc.attempts)
 			for _, span := range spans {
@@ -189,4 +200,34 @@ func TestGetOrganizationNotFound(t *testing.T) {
 		require.ErrorContains(t, err, fmt.Sprintf("failed to get organization demo (status %d)", tc.status))
 		require.Equal(t, tc.notFound, errors.Is(err, ErrOrganizationNotFound))
 	}
+}
+
+// Ensure a DNS retry inside the HTTP client remains visible after a successful lookup.
+func TestGetOrganizationDNSRetryTrace(t *testing.T) {
+	t.Setenv("FLY_UIEX_BASE_URL", "https://api.fly.io")
+	ctx := config.NewContext(t.Context(), &config.Config{Tokens: &tokens.Tokens{}})
+	ctx, span := sdktrace.NewTracerProvider().Tracer("test").Start(ctx, "lookup")
+	defer span.End()
+	calls := 0
+	client, err := NewWithOptions(ctx, NewClientOpts{Transport: organizationTransport(func(req *http.Request) (*http.Response, error) {
+		calls++
+		if calls == 1 {
+			return nil, &net.OpError{Op: "dial", Err: &net.DNSError{Name: req.URL.Hostname(), Server: "127.0.0.1:53", IsNotFound: true}}
+		}
+		return &http.Response{StatusCode: 200, Request: req, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(`{"organization":{"slug":"demo"}}`))}, nil
+	})})
+	require.NoError(t, err)
+	org, err := client.GetOrganization(ctx, "demo")
+	require.NoError(t, err)
+	require.Equal(t, "demo", org.Slug)
+	require.Equal(t, 2, calls)
+	events := span.(sdktrace.ReadOnlySpan).Events()
+	require.NotEmpty(t, events)
+	event := events[len(events)-1]
+	require.Equal(t, "api.lookup.finished", event.Name)
+	require.Contains(t, event.Attributes, attribute.String("dns.result", "not_found"))
+	require.Contains(t, event.Attributes, attribute.String("dns.resolver_class", "loopback"))
+	require.Contains(t, event.Attributes, attribute.Bool("lookup.retried_after_dns", true))
+	require.Contains(t, event.Attributes, attribute.Bool("lookup.succeeded", true))
+	require.NotContains(t, fmt.Sprint(event.Attributes), "127.0.0.1")
 }

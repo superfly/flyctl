@@ -180,6 +180,7 @@ skip those.`
 		},
 		flag.Bool{
 			Name:        "json",
+			Shorthand:   "j",
 			Description: "Generate configuration in JSON format",
 		},
 		flag.Bool{
@@ -221,7 +222,7 @@ skip those.`
 		},
 		flag.String{
 			Name:        "db",
-			Description: "Provision Postgres. Use --db for the default, --db mpg or --db=mpg for managed, and --db upg or --db=upg for unmanaged (alias legacy).",
+			Description: "Provision Postgres. Use --db for the default, --db mpg or --db=mpg for managed, and --db upg or --db=upg for unmanaged (alias legacy). Use --db=false, --db=no or --db=0 to skip it.",
 			NoOptDefVal: "true",
 		},
 	}
@@ -755,7 +756,7 @@ func validatePostgresFlags(ctx context.Context) error {
 	if !dbFlagOK {
 		return flyerr.GenericErr{
 			Err:     fmt.Sprintf("Invalid value '%s' for --db flag", dbFlag),
-			Suggest: "Valid options: mpg (managed postgres), upg/legacy (unmanaged postgres), or true (default type)",
+			Suggest: "Use mpg (managed), upg or legacy (unmanaged), true (default type), or false, no or 0 (skip Postgres).",
 		}
 	}
 	dbFlag = normalizedDB

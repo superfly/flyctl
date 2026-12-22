@@ -194,7 +194,12 @@ func (s *session) doEstablish(ctx context.Context, recycle bool, args ...string)
 	s.logger.Printf("establishing tunnel for %s, %s", args[0], args[1])
 
 	s.failureOperation = "organization_lookup"
+	ctx, cancel := s.commandContext(ctx)
+	defer cancel()
 	org, err := s.fetchOrg(ctx, args[0])
+	if err == nil {
+		err = ctx.Err()
+	}
 	if err != nil {
 		s.error(err)
 
@@ -233,7 +238,11 @@ func (s *session) reestablish(ctx context.Context, args ...string) {
 
 var errNoSuchOrg = errors.New("no such organization")
 
-func (s *session) fetchOrg(ctx context.Context, slug string) (org *fly.Organization, err error) {
+func (s *session) fetchOrg(ctx context.Context, slug string) (*fly.Organization, error) {
+	return s.resolveOrg(ctx, slug, s.establishOrg)
+}
+
+func (s *session) resolveOrg(ctx context.Context, slug string, lookup func(context.Context, string) (*fly.Organization, error)) (org *fly.Organization, err error) {
 	if s.trace != nil {
 		var finish func(error)
 		ctx, finish = traceOrganizationLookup(ctx, s.trace)
@@ -242,7 +251,7 @@ func (s *session) fetchOrg(ctx context.Context, slug string) (org *fly.Organizat
 
 	// Listing every organization can fail for tokens restricted to one org.
 	// Tunnel setup only needs the organization the client requested.
-	org, err = s.getClient(ctx).GetOrganizationBySlug(ctx, slug)
+	org, err = lookup(ctx, slug)
 	if isOrgNotFound(err) || (err == nil && org == nil) {
 		return nil, errNoSuchOrg
 	}
@@ -276,7 +285,7 @@ func (s *session) tunnelSlug(ctx context.Context, slug string) (string, error) {
 	if slug != "personal" {
 		return slug, nil
 	}
-	org, err := s.fetchOrg(ctx, slug)
+	org, err := s.resolveOrg(ctx, slug, s.getClient(ctx).GetOrganizationBySlug)
 	if err != nil {
 		return "", err
 	}
@@ -309,6 +318,19 @@ func (s *session) tunnels(_ context.Context, args ...string) {
 	_ = s.marshal(s.srv.tunnelStatuses(args[0]))
 }
 
+// Establish and probe are the last commands on their connections. The CLI
+// closes its socket on cancellation. On a normal reply runSession closes it.
+func (s *session) commandContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx, cancel := context.WithCancel(ctx)
+	go func() {
+		var b [1]byte
+		_, _ = s.conn.Read(b[:])
+		cancel()
+	}()
+
+	return ctx, cancel
+}
+
 var errMalformedProbe = errors.New("malformed probe command")
 
 func (s *session) probe(ctx context.Context, args ...string) {
@@ -316,17 +338,8 @@ func (s *session) probe(ctx context.Context, args ...string) {
 		return
 	}
 
-	// A probe is the last request on this connection. If the client
-	// disconnects, cancel the lookup before its timeout can arm recovery
-	// for the next caller. On a normal reply runSession closes the socket
-	// and releases the reader.
-	ctx, cancel := context.WithCancel(ctx)
+	ctx, cancel := s.commandContext(ctx)
 	defer cancel()
-	go func() {
-		var b [1]byte
-		_, _ = s.conn.Read(b[:])
-		cancel()
-	}()
 
 	s.failureOperation = "organization_lookup"
 	slug, err := s.tunnelSlug(ctx, args[0])

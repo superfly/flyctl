@@ -113,6 +113,9 @@ func workflowErrorDetails(err error) []attribute.KeyValue {
 		return []attribute.KeyValue{attribute.String("error.type", "filesystem"), attribute.String("error.os_code", code)}
 	}
 
+	if attrs := workflowSSHErrorDetails(err); attrs != nil {
+		return attrs
+	}
 	switch {
 	case errors.Is(err, io.ErrUnexpectedEOF):
 		return []attribute.KeyValue{attribute.String("error.type", "unexpected_eof")}

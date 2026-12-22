@@ -11,12 +11,12 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
-	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/spf13/viper"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/tokens"
@@ -24,6 +24,7 @@ import (
 	"github.com/superfly/flyctl/agent/internal/proto"
 	"github.com/superfly/flyctl/flyctl"
 	"github.com/superfly/flyctl/internal/config"
+	"github.com/superfly/flyctl/internal/state"
 	"github.com/superfly/flyctl/internal/wireguard"
 	"github.com/superfly/flyctl/wg"
 )
@@ -31,20 +32,7 @@ import (
 // Ensure independent sessions only reuse the correct account's tunnel.
 // All API and WireGuard endpoints are local test fixtures.
 func TestPersonalAccountsUseDistinctTunnels(t *testing.T) {
-	for _, key := range []string{"CI", "GITHUB_ACTIONS", "CONTINUOUS_INTEGRATION", "BUILD_NUMBER", "RUN_ID"} {
-		t.Setenv(key, "")
-		require.NoError(t, os.Unsetenv(key))
-	}
-	t.Setenv("WSWG", "")
-	t.Setenv("FLY_AGENT_WG_REGION", "")
-	viper.Reset()
-	t.Cleanup(viper.Reset)
-	ctx := config.NewContext(context.Background(), &config.Config{})
-	path := filepath.Join(t.TempDir(), "config.yml")
-	require.NoError(t, os.WriteFile(path, nil, 0600))
-	at, err := latestChange(path)
-	require.NoError(t, err)
-
+	ctx, srv := newPersonalServer(t)
 	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		var request struct {
@@ -85,14 +73,6 @@ func TestPersonalAccountsUseDistinctTunnels(t *testing.T) {
 	shared.Org = "shared"
 	// Include the ambiguous pre-upgrade entry as well as canonical entries.
 	viper.Set(flyctl.ConfigWireGuardState, wg.States{"personal": a, "personal-a": a, "personal-b": b, "shared": shared})
-	srv := &server{Options: Options{ConfigFile: path, Logger: log.New(io.Discard, "", 0)},
-		runCtx: ctx, currentChange: at, tokens: tokens.Parse("fo1_a"),
-		tunnels: make(map[tunnelKey]*wg.Tunnel), cancelTokenMonitoring: func() {}}
-	defer func() {
-		for _, tunnel := range srv.tunnels {
-			require.NoError(t, tunnel.Close())
-		}
-	}()
 	establish := func(account, slug string) *agent.EstablishResponse {
 		t.Helper()
 		reply := personalCommand(t, ctx, srv, "fo1_"+account, "establish", slug, "")
@@ -176,6 +156,35 @@ func TestPersonalAccountsUseDistinctTunnels(t *testing.T) {
 	require.Equal(t, "err This command cannot use the updated agent with the personal organization alias. Update flyctl and restart this command.", personalCommand(t, ctx, srv, "", "connect", "personal", "[fdaa:0:1::9]:80", "200", ""))
 	require.Equal(t, "err tunnel unavailable", personalCommand(t, ctx, srv, "", "ping6", "personal"))
 	require.Equal(t, "err tunnel unavailable", personalCommand(t, ctx, srv, "", "connect", "personal-missing", "[fdaa:0:1::9]:80", "200", ""))
+}
+
+func newPersonalServer(t *testing.T) (context.Context, *server) {
+	t.Helper()
+	for _, key := range []string{"CI", "GITHUB_ACTIONS", "CONTINUOUS_INTEGRATION", "BUILD_NUMBER", "RUN_ID"} {
+		t.Setenv(key, "")
+		require.NoError(t, os.Unsetenv(key))
+	}
+	t.Setenv("WSWG", "")
+	t.Setenv("FLY_AGENT_WG_REGION", "")
+	viper.Reset()
+	t.Cleanup(viper.Reset)
+	t.Chdir(t.TempDir())
+	ctx := state.WithConfigDirectory(config.NewContext(t.Context(), &config.Config{}), t.TempDir())
+	path := state.ConfigFile(ctx)
+	require.NoError(t, os.WriteFile(path, nil, 0600))
+	at, err := latestChange(path)
+	require.NoError(t, err)
+
+	srv := &server{Options: Options{ConfigFile: path, Logger: log.New(io.Discard, "", 0)},
+		runCtx: ctx, currentChange: at, tokens: tokens.Parse("fo1_a"),
+		tunnels: make(map[tunnelKey]*wg.Tunnel), cancelTokenMonitoring: func() {}}
+	t.Cleanup(func() {
+		for _, tunnel := range srv.tunnels {
+			assert.NoError(t, tunnel.Close())
+		}
+	})
+
+	return ctx, srv
 }
 
 func personalCommand(t *testing.T, ctx context.Context, srv *server, token, verb string, args ...string) string {

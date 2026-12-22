@@ -128,7 +128,7 @@ func TestStartAfterRefusal(t *testing.T) {
 			starts := 0
 			client := &mock.FlapsClient{
 				GetFunc: func(context.Context, string, string) (*fly.Machine, error) {
-					return &fly.Machine{State: tc.state, Version: tc.version}, nil
+					return &fly.Machine{ID: original.ID, HostStatus: fly.HostStatusOk, State: tc.state, Version: tc.version}, nil
 				},
 				FindLeaseFunc: func(context.Context, string, string) (*fly.MachineLease, error) {
 					return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: tc.nonce, Version: tc.version, ExpiresAt: time.Now().Add(time.Minute).Unix()}}, nil

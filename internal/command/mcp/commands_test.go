@@ -29,6 +29,7 @@ import (
 	"github.com/superfly/flyctl/internal/command"
 	mcpProxy "github.com/superfly/flyctl/internal/command/mcp/proxy"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flag/flagnames"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/logger"
@@ -123,7 +124,17 @@ func TestLegacyDeploymentCommandsRemainCallable(t *testing.T) {
 	require.NotNil(t, wrap.RunE)
 }
 
-func TestLocalServerRemainsCallableButHiddenFromMCPHelp(t *testing.T) {
+func TestProxyHTTPFlagsRemainSupported(t *testing.T) {
+	cmd := NewProxy()
+	for _, name := range []string{"stream", "sse", flagnames.BindAddr} {
+		f := cmd.Flags().Lookup(name)
+		require.NotNil(t, f)
+		require.Empty(t, f.Deprecated)
+		require.Contains(t, cmd.Flags().FlagUsages(), "--"+name)
+	}
+}
+
+func TestRemovedServerIsHiddenFromMCPHelp(t *testing.T) {
 	cmd := New()
 
 	server, _, err := cmd.Find([]string{"server"})
@@ -1024,4 +1035,13 @@ func TestProxyEntryParseErrorsOmitStoredArguments(t *testing.T) {
 	_, err := mcpProxyInfoFromEntry(map[string]any{"args": []any{"mcp", "proxy", "--timeout", "private-value"}})
 	require.Error(t, err)
 	require.NotContains(t, err.Error(), "private-value")
+}
+
+func TestProxyTimeoutUnits(t *testing.T) {
+	for _, input := range []string{"120", "2m"} {
+		for _, cmd := range []*cobra.Command{NewProxy(), NewInspect()} {
+			require.NoError(t, cmd.ParseFlags([]string{"--timeout", input}))
+			require.Equal(t, 120, getInfo(flag.NewContext(t.Context(), cmd.Flags())).Timeout)
+		}
+	}
 }

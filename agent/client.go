@@ -696,7 +696,7 @@ func (c *Client) waitForDNS(parent context.Context, dialer Dialer, slug, host, n
 	}
 }
 
-func (c *Client) Instances(ctx context.Context, org, app string) (instances Instances, err error) {
+func (c *Client) Instances(ctx context.Context, org, app string) (Instances, error) {
 	agentChan := make(chan error)
 	gqlChan := make(chan instancesResult)
 	var agentInstances Instances
@@ -728,9 +728,11 @@ func (c *Client) Instances(ctx context.Context, org, app string) (instances Inst
 		gqlChan <- gqlGetInstances(ctx, org, app)
 	}()
 	r, err := compareAndChooseResults(ctx, <-gqlChan, &agentInstances, <-agentChan, org, app)
-	instances = *r
+	if err != nil {
+		return Instances{}, err
+	}
 
-	return
+	return *r, nil
 }
 
 type instancesResult struct {
@@ -940,9 +942,14 @@ func (d *dialer) Config() *wg.Config {
 }
 
 func (d *dialer) DialContext(ctx context.Context, network, addr string) (conn net.Conn, err error) {
-	if conn, err = d.client.dialContext(ctx); err != nil {
+	agentCtx, finishAgent := tracing.StartSSHPhase(ctx, "agent_connect")
+	conn, err = d.client.dialContext(agentCtx)
+	finishAgent(err)
+	if err != nil {
 		return
 	}
+	_, finishTunnel := tracing.StartSSHPhase(ctx, "tunnel_connect")
+	defer func() { finishTunnel(err) }()
 	defer func() {
 		if err != nil {
 			_ = conn.Close()

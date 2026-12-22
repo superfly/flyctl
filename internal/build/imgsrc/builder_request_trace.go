@@ -128,12 +128,26 @@ func depotAttemptResult(err error) string {
 
 // Report what the retry loop decided on the owning build, independent of
 // the worker's child spans and the final result of the command.
-func recordDepotAttempt(ctx context.Context, number int, err error, retryable, retrying bool) {
+func recordDepotAttempt(ctx context.Context, number int, stage string, err error, retryable, retrying bool) {
 	span := trace.SpanFromContext(ctx)
 	if !span.IsRecording() {
 		return
 	}
+	dnsResult := "none"
+	var dns *net.DNSError
+	if errors.As(err, &dns) && dns != nil {
+		switch {
+		case dns.IsTimeout:
+			dnsResult = "timeout"
+		case dns.IsNotFound:
+			dnsResult = "not_found"
+		default:
+			dnsResult = "other"
+		}
+	}
 	span.AddEvent("depot.attempt.finished", trace.WithAttributes(
+		attribute.String("depot.attempt.connection_stage", stage),
+		attribute.String("depot.attempt.dns_error", dnsResult),
 		attribute.Int("depot.attempt.number", number),
 		attribute.String("depot.attempt.result", depotAttemptResult(err)),
 		attribute.Bool("depot.attempt.retryable", retryable),

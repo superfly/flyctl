@@ -101,6 +101,8 @@ func TestDeploymentImageAfterWorkerDisconnect(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, digest, image.ID)
 	require.Equal(t, "registry.example/app:deploy", image.Tag)
+	require.Equal(t, image.Tag, image.String())
+	require.Equal(t, image.Tag+"@"+digest, image.ImagePin())
 	require.Equal(t, "test-builder", image.BuilderID)
 }
 
@@ -153,6 +155,7 @@ func TestPublishedBuildKitManifestMissingFromWorker(t *testing.T) {
 	image, err := newDeploymentImage(ctx, c, res, tag, "", true)
 	require.NoError(t, err)
 	require.Equal(t, manifestDigest, image.ID)
+	require.Equal(t, tag+"@"+manifestDigest, image.ImagePin())
 	require.Equal(t, tag, image.Tag)
 	require.EqualValues(t, len(manifest)+41+23, image.Size)
 	require.EqualValues(t, 2, reads.Load())

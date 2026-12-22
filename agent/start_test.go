@@ -97,3 +97,20 @@ func TestAgentCommandProcessGroup(t *testing.T) {
 		t.Fatal("terminal interrupts would stop the private agent")
 	}
 }
+
+func TestAgentCommandWorkingDirectory(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("FLY_CONFIG_DIR", dir)
+	t.Setenv(SocketPathEnvKey, "")
+	t.Setenv(IsolatedEnvKey, "0")
+	flyctl.InitConfig()
+
+	if got := agentCommand(t.Context(), "flyctl", "agent.log").Dir; got != dir {
+		t.Fatalf("shared agent runs in %q, want the config directory %q", got, dir)
+	}
+
+	t.Setenv(SocketPathEnvKey, "agent.sock")
+	if got := agentCommand(t.Context(), "flyctl", "agent.log").Dir; got != "" {
+		t.Fatalf("a relative socket path must resolve in the caller's directory, but the agent runs in %q", got)
+	}
+}

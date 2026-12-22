@@ -91,7 +91,25 @@ func finishTunnelSpan(ctx context.Context, verb string, tr *wg.TunnelTrace, err 
 	}
 	phase("wireguard.tunnel.setup", tr.Setup)
 	phase("wireguard.peer.setup", tr.PeerSetup)
-	phase("wireguard.endpoint.lookup", tr.EndpointLookup)
+	var endpointAttrs []attribute.KeyValue
+	if f := tr.EndpointFailure; tr.EndpointLookup.Failed && f != nil {
+		transport := "udp"
+		if f.WebSocket {
+			transport = "websocket"
+		}
+		endpointAttrs = append(endpointAttrs,
+			attribute.String("wireguard.endpoint.requested_transport", transport),
+			attribute.Bool("wireguard.endpoint.dns_error", f.DNS),
+		)
+		if f.DNS {
+			endpointAttrs = append(endpointAttrs,
+				attribute.Bool("wireguard.endpoint.dns_not_found", f.NotFound),
+				attribute.Bool("wireguard.endpoint.dns_timeout", f.Timeout),
+				attribute.Bool("wireguard.endpoint.dns_temporary", f.Temporary),
+			)
+		}
+	}
+	phase("wireguard.endpoint.lookup", tr.EndpointLookup, endpointAttrs...)
 	phase("wireguard.proxy.listen", tr.ProxyListen)
 	phase("wireguard.websocket.upgrade", tr.Upgrade)
 	phase("wireguard.gateway.hello", tr.GatewayHello)

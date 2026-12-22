@@ -74,6 +74,7 @@ for one of those reasons, it says so and prints the command that opens one.
   fly sprites create my-sprite --service web:3000 --service db:5432:tcp --no-start`
 
 	flag.Add(cmd,
+		flag.YesNoop(),
 		flag.JSONOutput(),
 		flag.Bool{
 			Name:        "skip-console",
@@ -222,6 +223,10 @@ func newDestroy() *cobra.Command {
 
 		long = `Permanently destroy a sprite and all of its data, including its checkpoints.
 This cannot be undone.
+
+A Sprites 2 sprite is deleted in the background, and its name can't be used
+again until that finishes. --wait waits up to 2 minutes for the sprite to be
+gone, and fails if it isn't.
 `
 	)
 
@@ -233,6 +238,10 @@ This cannot be undone.
 	flag.Add(cmd,
 		flag.Yes(),
 		flag.JSONOutput(),
+		flag.Bool{
+			Name:        "wait",
+			Description: "Wait for the sprite to be gone, so that its name can be used again",
+		},
 		// --force comes from the standalone sprite CLI, so it still works, but
 		// it's hidden: on fly machine destroy, --force kills a running
 		// Machine rather than skipping the prompt.
@@ -290,6 +299,12 @@ func runDestroy(ctx context.Context, s *session) error {
 		}
 	}
 
+	if flag.GetBool(ctx, "wait") {
+		if err := awaitDestroyed(ctx, s, name); err != nil {
+			return err
+		}
+	}
+
 	if jsonOutput(ctx) {
 		return writeJSON(io.Out, struct {
 			Sprite    string `json:"sprite"`
@@ -300,6 +315,89 @@ func runDestroy(ctx context.Context, s *session) error {
 	fmt.Fprintf(io.Out, "%s Sprite %s destroyed\n", colorize.SuccessIcon(), colorize.Bold(name))
 
 	return nil
+}
+
+var (
+	// destroyWait is how long destroy --wait waits for a sprite to be gone.
+	destroyWait = 2 * time.Minute
+
+	// destroyPollInterval is how often destroy checks whether it is.
+	destroyPollInterval = time.Second
+)
+
+// awaitDestroyed waits until a sprite whose destroy the API accepted is gone.
+// Sprites 2 deletes in the background: until that finishes, the sprite is
+// still there with the status "deleting", and its name can't be used again. It
+// returns an error if the sprite isn't seen to be gone within destroyWait, or
+// if the API refuses to say, as with a token that may destroy but not read it.
+func awaitDestroyed(ctx context.Context, s *session, name string) error {
+	waitCtx, cancel := context.WithTimeout(ctx, destroyWait)
+	defer cancel()
+
+	// lastErr is the failure of the last check that ended before the wait
+	// did, reported if the wait runs out.
+	var lastErr error
+
+	for waiting := false; ; {
+		var info struct {
+			Status string `json:"status"`
+		}
+		err := s.getJSON(waitCtx, spritePath(name, ""), &info)
+		if waitCtx.Err() == nil {
+			lastErr = err
+		}
+
+		// A sprite that isn't being deleted is a new one with the same name.
+		if err == nil && info.Status != "deleting" {
+			return nil
+		}
+
+		var apiErr *sprites.APIError
+		if errors.As(err, &apiErr) {
+			switch status := apiErr.StatusCode; {
+			case status == http.StatusNotFound:
+				return nil
+			case status < 500 && status != http.StatusTooManyRequests:
+				return fmt.Errorf("the API accepted the destroy of sprite %s, but flyctl could not check that it is gone: %w", name, err)
+			}
+		}
+
+		// A failure that isn't an answer from the API, such as a certificate
+		// error or a host that doesn't exist, won't pass on a retry. The end of
+		// the wait itself is reported below.
+		if err != nil && apiErr == nil && waitCtx.Err() == nil && !isRetryable(err) {
+			return fmt.Errorf("the API accepted the destroy of sprite %s, but flyctl could not check that it is gone: %w", name, err)
+		}
+
+		if err == nil && !waiting {
+			waiting = true
+			fmt.Fprintf(progressOut(ctx), "Sprite %s is being deleted; waiting for it to finish...\n", name)
+		}
+
+		// Any other failure may pass, so it is tried again.
+		select {
+		case <-waitCtx.Done():
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+
+			check := "fly sprites info " + name
+			if s.Org != "" {
+				check += " --org " + s.Org
+			}
+
+			msg := fmt.Sprintf("the API accepted the destroy of sprite %s, but it was not seen to finish within %s", name, destroyWait)
+			if lastErr != nil {
+				msg += fmt.Sprintf("; the last check failed: %v", lastErr)
+			}
+
+			return flyerr.WithSuggestion(
+				errors.New(msg),
+				"The delete continues without flyctl. Check on it with '"+check+"'.",
+			)
+		case <-time.After(retryWait(err, destroyPollInterval)):
+		}
+	}
 }
 
 // printCancelled says a declined command did nothing: on stdout, unless
@@ -805,6 +903,7 @@ cold start. The disk cannot shrink.
   fly sprites config update my-sprite --required-label team:web`
 
 	flag.Add(cmd,
+		flag.YesNoop(),
 		flag.JSONOutput(),
 		flag.String{
 			Name:        "url-auth",

@@ -2,6 +2,7 @@ package flapsutil
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,8 @@ import (
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/flyerr"
+	"github.com/superfly/flyctl/internal/tracing"
+	"go.opentelemetry.io/otel/attribute"
 )
 
 type appLookupKey struct{}
@@ -22,27 +25,46 @@ type appLookupKey struct{}
 // Only the synchronous GetApp call owns this state. Count below both fly-go
 // retry layers to exclude mixed failures and EOFs from decoding a response.
 type appLookup struct {
-	attempts, eofs int
-	recovery       bool
-	conn           *http.ClientConn
+	attempts int
+	eofs     int
+	excluded string
+	phase    string
+	recovery bool
+	conn     *http.ClientConn
 }
 
 const flapsAppAttempts = 3 // fly-go's initial GET and two retries
 
 // GetInitialApp gives deploy and SSH console one fresh connection after
 // exhausting the normal GET budget entirely on pre-response EOFs.
-func GetInitialApp(ctx context.Context, name string) (*flaps.App, error) {
+func GetInitialApp(ctx context.Context, name string) (result *flaps.App, retErr error) {
 	client := ClientFromContext(ctx)
-	lookup := new(appLookup)
+	lookup := &appLookup{phase: "request"}
+	ctx, details := tracing.StartLookup(ctx)
+	decision := "not_eof"
+	defer func() {
+		details.Finish(ctx, "initial_app", decision, lookup.phase, retErr,
+			attribute.Int("lookup.eligible_eofs", lookup.eofs),
+			attribute.Bool("lookup.fresh_connection", lookup.conn != nil))
+	}()
 	ctx = context.WithValue(ctx, appLookupKey{}, lookup)
 	app, err := client.GetApp(ctx, name)
-	if !errors.Is(err, io.EOF) || lookup.attempts != flapsAppAttempts || lookup.eofs != flapsAppAttempts {
+	switch {
+	case !errors.Is(err, io.EOF):
+		return app, err
+	case lookup.attempts != flapsAppAttempts:
+		decision = "attempt_count"
+		return app, err
+	case lookup.eofs != flapsAppAttempts:
+		decision = lookup.excluded
 		return app, err
 	}
 	if err := ctx.Err(); err != nil {
+		decision = "context_done"
 		return nil, err
 	}
 
+	decision = "attempted"
 	lookup.recovery = true
 	ctx, cancel := context.WithTimeout(fly.WithoutHTTPRetries(ctx), 5*time.Second)
 	defer cancel()
@@ -94,6 +116,7 @@ func (t appLookupTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		return t.base.RoundTrip(req)
 	}
 	l.attempts++
+	l.phase = "request"
 	base := t.base
 	transport, standard := base.(*http.Transport)
 	if l.recovery {
@@ -106,6 +129,7 @@ func (t appLookupTransport) RoundTrip(req *http.Request) (*http.Response, error)
 		}
 		if standard {
 			// A single ClientConn bypasses the pool and net/http's own retries.
+			l.phase = "connect"
 			conn, err := freshAppConnection(transport, req)
 			if err != nil {
 				return nil, finalLookupError{err}
@@ -114,18 +138,42 @@ func (t appLookupTransport) RoundTrip(req *http.Request) (*http.Response, error)
 			base = conn
 		}
 	}
-	var conns atomic.Int32
+	var requested, acquired atomic.Int32
 	var started atomic.Bool
+	var handshakeEOF atomic.Bool
 	trace := &httptrace.ClientTrace{
-		GotConn:              func(httptrace.GotConnInfo) { conns.Add(1) },
+		GotConn:              func(httptrace.GotConnInfo) { acquired.Add(1) },
 		GotFirstResponseByte: func() { started.Store(true) },
+		GetConn:              func(string) { requested.Add(1) },
+		TLSHandshakeDone:     func(_ tls.ConnectionState, err error) { handshakeEOF.Store(errors.Is(err, io.EOF)) },
 	}
 	resp, err := base.RoundTrip(req.WithContext(httptrace.WithClientTrace(req.Context(), trace)))
 	// ClientConn exposes the read error normally unwrapped by Transport.
 	plainEOF := err == io.EOF || (l.conn != nil && errors.Is(err, io.EOF))
 	// A pooled transport may silently resend a GET on a different connection.
-	singleAttempt := !standard || l.conn != nil || conns.Load() == 1
-	if plainEOF && resp == nil && !started.Load() && singleAttempt && req.Method == http.MethodGet && req.Body == nil {
+	// A TLS EOF can precede GotConn. Count GetConn calls because one HTTPS
+	// proxy connection can involve both proxy and origin TLS handshakes.
+	conns := acquired.Load()
+	singleAttempt := !standard || l.conn != nil || conns == 1 ||
+		(conns == 0 && requested.Load() == 1 && handshakeEOF.Load())
+	l.phase = "before_headers"
+	if resp != nil {
+		l.phase = "response"
+	} else if started.Load() {
+		l.phase = "partial_headers"
+	}
+	switch {
+	case resp != nil:
+		l.excluded = "response_received"
+	case !plainEOF:
+		l.excluded = "other_error"
+	case started.Load():
+		l.excluded = "partial_headers"
+	case !singleAttempt:
+		l.excluded = "connection_count"
+	case req.Method != http.MethodGet || req.Body != nil:
+		l.excluded = "request_shape"
+	default:
 		l.eofs++
 	}
 	if l.recovery {

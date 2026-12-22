@@ -359,7 +359,7 @@ are listed under "skipped" with --json and do not fail the copy.
 	cmd.Example = `  fly sprites file push -s my-sprite ./config.yml /etc/app/config.yml
   fly sprites file push ./config.yml my-sprite:/etc/app/config.yml
   fly sprites file push -s my-sprite ./a.txt ./b.txt /tmp/uploads/
-  fly sprites file push -s my-sprite -r ./dist/ /srv/app/
+  fly sprites file push --sprite my-sprite --recursive ./dist/ /srv/app/
   fly sprites file push -s my-sprite -p ./app.conf /etc/nested/dir/app.conf`
 
 	flag.Add(cmd, transferFlags("in the sprite")...)
@@ -584,6 +584,16 @@ func pushFile(ctx context.Context, log *transferLog, fsys sprites.FS, local, rem
 		return err
 	}
 
+	if e, ok := fsys.(*execReadFS); ok && info.Size() > maxFileWrite {
+		if err := e.pushLarge(ctx, local, remote, info); err != nil {
+			return uploadError(err, local, remote, int(info.Size()))
+		}
+
+		log.copied(remote)
+
+		return nil
+	}
+
 	data, err := os.ReadFile(local)
 	if err != nil {
 		return err
@@ -676,7 +686,7 @@ sprites.
 	cmd.Example = `  fly sprites file pull -s my-sprite /var/log/app.log .
   fly sprites file pull -s my-sprite /etc/app/config.yml ./config.yml
   fly sprites file pull my-sprite:/tmp/a.txt other-sprite:/tmp/b.txt ./downloads/
-  fly sprites file pull -s my-sprite -r /srv/app/dist/ ./dist/
+  fly sprites file pull --sprite my-sprite --recursive /srv/app/dist/ ./dist/
   fly sprites file pull -s my-sprite -p /etc/nested/file.conf ./local/nested/file.conf`
 
 	flag.Add(cmd, transferFlags("locally")...)
