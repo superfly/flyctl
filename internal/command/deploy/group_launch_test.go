@@ -19,8 +19,80 @@ import (
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/mock"
+	"github.com/superfly/flyctl/internal/statuslogger"
 	"github.com/superfly/flyctl/iostreams"
 )
+
+func TestGroupLaunchLeaseRefreshBeforeExpiry(t *testing.T) {
+	for _, path := range []string{"group", "renewed group", "recovered group"} {
+		t.Run(path, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ios, _, _, _ := iostreams.Test()
+				ctx, cleanup := statuslogger.SingleLine(iostreams.NewContext(t.Context(), ios), false)
+				defer cleanup(false)
+				time.Sleep(900 * time.Millisecond)
+				var m fly.Machine
+				// A grant at .900 lasts 12.1s. Three seconds pass before the
+				// refresher starts, and service returns with 600ms left.
+				var granted, renewed time.Time
+				var released string
+				client := &mock.FlapsClient{
+					LaunchFunc: func(_ context.Context, _ string, input fly.LaunchMachineInput) (*fly.Machine, error) {
+						require.Equal(t, 13, input.LeaseTTL)
+						m = fly.Machine{ID: "m", Name: input.Name, Config: input.Config, InstanceID: "v", Version: "v", State: "started", HostStatus: fly.HostStatusOk}
+						switch path {
+						case "recovered group":
+							time.Sleep(14 * time.Second) // The original grant has expired.
+
+							return nil, io.ErrUnexpectedEOF
+						case "renewed group":
+							time.Sleep(8 * time.Second) // Force a synchronous renewal.
+						default:
+							granted = time.Now()
+							time.Sleep(3 * time.Second)
+						}
+						m.LeaseNonce = "owned"
+
+						return &m, nil
+					},
+					ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) { return []*fly.Machine{&m}, nil },
+					GetFunc:  func(context.Context, string, string) (*fly.Machine, error) { return &m, nil },
+					RefreshLeaseFunc: func(_ context.Context, _, _ string, _ *int, nonce string) (*fly.MachineLease, error) {
+						if granted.IsZero() {
+							granted = time.Now()
+							time.Sleep(3 * time.Second)
+						} else if time.Since(granted) < 11500*time.Millisecond {
+							return nil, io.ErrUnexpectedEOF
+						} else if nonce == "owned" {
+							renewed = time.Now()
+						}
+
+						return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: "owned", Version: "v", ExpiresAt: granted.Add(13 * time.Second).Unix()}}, nil
+					},
+					ReleaseLeaseFunc: func(_ context.Context, _, _, nonce string) error {
+						released = nonce
+
+						return nil
+					},
+				}
+				md := &machineDeployment{
+					app: &flaps.App{Name: "acme"}, appConfig: &appconfig.Config{AppName: "acme"},
+					img: "example.invalid/app:fixture", io: ios, colorize: ios.ColorScheme(), flapsClient: client,
+					waitTimeout: time.Minute, leaseTimeout: time.Minute,
+				}
+				lm, err := md.createGroupMachine(ctx, "app")
+				require.NoError(t, err)
+				time.Sleep(time.Until(granted.Add(13 * time.Second).Truncate(time.Second)))
+				lm.stopRefresh()
+				require.NoError(t, releaseGroupLease(ctx, lm))
+				synctest.Wait()
+				require.Equal(t, "owned", released)
+				require.False(t, renewed.IsZero(), "missed the recovery before the launch lease expired")
+				require.True(t, renewed.Before(granted.Add(13*time.Second).Truncate(time.Second)))
+			})
+		})
+	}
+}
 
 func TestGroupLaunchOutcome(t *testing.T) {
 	t.Setenv("FLY_FLAPS_BASE_URL", "http://flaps.test")
@@ -376,7 +448,7 @@ func TestGroupLaunchOutcome(t *testing.T) {
 					require.NoError(t, buildErr)
 					input.SkipLaunch = true
 					input.LeaseTTL = 2
-					var got *fly.Machine
+					var got *groupLaunch
 					got, _, err = md.launchGroupMachine(ctx, *input)
 					if err == nil {
 						require.Equal(t, fly.MachineStateStopped, got.State)
