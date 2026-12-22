@@ -825,7 +825,8 @@ func (lm *leasableMachine) refreshLeaseUntilCanceled(ctx context.Context, durati
 		}
 
 		refreshCtx, cancel := context.WithTimeoutCause(ctx, timeout, fmt.Errorf("refreshing machine lease: %w", context.DeadlineExceeded))
-		err := lm.RefreshLease(refreshCtx, duration)
+		// The loop already retries failures. Avoid a burst of HTTP retries while holding mu.
+		err := lm.RefreshLease(fly.WithoutHTTPRetries(refreshCtx), duration)
 		cancel()
 		switch {
 		case err == nil:
