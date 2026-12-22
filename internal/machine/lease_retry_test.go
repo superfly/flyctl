@@ -78,6 +78,7 @@ func TestBackgroundRefreshBeforeLeaseExpiry(t *testing.T) {
 						}
 						renewed = time.Now()
 						cancel()
+
 						return successLease(nonce, "v1"), nil
 					},
 				}
