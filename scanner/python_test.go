@@ -402,7 +402,7 @@ func TestConfigureRequirementsExcludedVersion(t *testing.T) {
 	t.Chdir(dir)
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "requirements.txt"), []byte("flask!=3.0.1\ngunicorn\n"), 0o644))
 
-	src, err := configRequirements(dir, nil)
+	src, err := configRequirements(dir, nil, "requirements.txt")
 	require.NoError(t, err)
 	require.NotNil(t, src, "flask!=3.0.1 should be detected as a Flask app")
 	assert.Equal(t, "Flask", src.Family)
@@ -451,4 +451,36 @@ func TestPythonTOMLMarkers(t *testing.T) {
 			assert.Equal(t, tc.storage, si.ObjectStorageDesired)
 		})
 	}
+}
+
+func TestPythonRequirementsIncludes(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "app")
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "deps"), 0o755))
+	for name, contents := range map[string]string{
+		"requirements.in": "-rdeps/base.in\n--requirement deps/base.in\n--constraint pins.txt\n-r ../outside.txt\n-r https://example.org/remote.txt\n",
+		"deps/base.in":    "-r ../requirements.in\n-r ../common.in\ngunicorn\n",
+		"common.in":       "redis; sys_platform == 'win32'\nDjango==5.2\n",
+		"pins.txt":        "boto3==1.34\n",
+		"../outside.txt":  "psycopg\n",
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(contents), 0o644))
+	}
+	deps, includes, err := readPythonRequirements(filepath.Join(dir, "requirements.in"))
+	require.NoError(t, err)
+	assert.True(t, includes)
+	assert.ElementsMatch(t, []string{"gunicorn", "Django==5.2"}, deps)
+}
+
+func TestFlaskIncludes(t *testing.T) {
+	si := scanFiles(t, map[string]string{
+		"requirements.txt": "Flask\n-c pins.txt\n",
+		"pins.txt":         "Flask==3.0.0\n",
+		"app.py":           "",
+	})
+	require.NotNil(t, si)
+	require.Equal(t, "Flask", si.Family)
+	before, _, ok := strings.Cut(string(sourceFile(t, si, "Dockerfile")), "pip3 install -r requirements.txt")
+	require.True(t, ok)
+	assert.Contains(t, before, "COPY . .")
 }

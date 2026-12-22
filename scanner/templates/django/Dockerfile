@@ -48,6 +48,9 @@ ENV PATH="/code/.venv/bin:$PATH"
 RUN pip install uv
 COPY pyproject.toml /code/
 RUN uv pip install --system --no-cache -r pyproject.toml
+{{ else if .pipIncludes -}}
+COPY . /code
+RUN pip install --upgrade pip && pip install -r {{ .requirementsFile }} --no-cache-dir
 {{ else -}}
 COPY {{ .requirementsFile }} /tmp/{{ .requirementsFile }}
 RUN set -ex && \
@@ -56,7 +59,9 @@ RUN set -ex && \
     rm -rf /root/.cache/
 {{ end -}}
 
+{{ if not .pipIncludes -}}
 COPY . /code
+{{ end -}}
 {{ if .collectStatic }}
 {{ if not .hasRandomSecretKey -}}
 ENV SECRET_KEY "{{ .randomSecretKey }}"

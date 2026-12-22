@@ -31,14 +31,9 @@ func configureDjango(sourceDir string, config *ScannerConfig) (*SourceInfo, erro
 	if err != nil {
 		return nil, err
 	}
-	// Use requirements.in only as a fallback to existing Django installers.
-	filename := pythonRequirementsFile(sourceDir)
-	var requirements *djangoDeps
-	if filename == "requirements.txt" || (filename == "requirements.in" && pipfile == nil && project == nil) {
-		requirements, err = djangoRequirements(sourceDir, filename)
-		if err != nil {
-			return nil, err
-		}
+	requirements, err := djangoRequirements(sourceDir, "requirements.txt")
+	if err != nil {
+		return nil, err
 	}
 	vars := make(map[string]any)
 	var deps *djangoDeps
@@ -54,7 +49,6 @@ func configureDjango(sourceDir string, config *ScannerConfig) (*SourceInfo, erro
 		vars["poetryUnlocked"] = true
 	case requirements != nil:
 		deps = requirements
-		vars["requirementsFile"] = filename
 	case pipfile != nil:
 		deps = pipfile
 		vars["pipenvUnlocked"] = true
@@ -69,6 +63,14 @@ func configureDjango(sourceDir string, config *ScannerConfig) (*SourceInfo, erro
 		return nil, nil
 	}
 
+	return djangoSource(sourceDir, config, deps, vars)
+}
+
+func djangoSource(sourceDir string, config *ScannerConfig, deps *djangoDeps, vars map[string]any) (*SourceInfo, error) {
+	if deps.isPip() {
+		vars["requirementsFile"] = filepath.Base(deps.path)
+	}
+	vars["pipIncludes"] = deps.pipIncludes
 	port := config.ExistingPort
 	if port <= 0 {
 		port = 8000
@@ -119,7 +121,7 @@ func configureDjango(sourceDir string, config *ScannerConfig) (*SourceInfo, erro
 					// the project uses: macOS still ships 3.9. Don't build on
 					// it when the Django this project asks for can't be
 					// installed there.
-					djangoVersion, djangoPython := djangoRequiredPython(deps.path)
+					djangoVersion, djangoPython := deps.requiredPython()
 					if djangoPython != nil && userVersion.LT(*djangoPython) {
 						s.Notice += fmt.Sprintf(`
 [WARNING] It looks like you have Python %s installed, but Django %s needs Python %d.%d or newer. Using Python %s to build your image instead.
@@ -271,7 +273,7 @@ Optionally, you can use django.core.management.utils.get_random_secret_key() to 
 
 		// Only the pip requirements path has opted into automatic deployment
 		// with a database URL reader. Don't take one from a stale file.
-		if deps != requirements || (!deps.has("django-environ") && !deps.has("dj-database-url")) {
+		if !deps.isPip() || (!deps.has("django-environ") && !deps.has("dj-database-url")) {
 			s.SkipDeploy = true
 			s.DeployDocs = s.DeployDocs + `
 Your Django app is almost ready to deploy!
@@ -348,11 +350,40 @@ type djangoDeps struct {
 	path         string
 	requirements []string
 	legacyPoetry bool
+	pipIncludes  bool
+}
+
+func (d *djangoDeps) isPip() bool {
+	name := filepath.Base(d.path)
+
+	return name == "requirements.txt" || name == "requirements.in"
+}
+
+// Keep the existing add-on heuristic for projects that rely on a transitive
+// Django dependency, but don't let it override an explicit framework.
+func (d *djangoDeps) isDjango() bool {
+	otherFramework := false
+	for _, req := range d.requirements {
+		name := pythonDepName(req)
+		if name == "django" {
+			return true
+		}
+		if slices.Contains(supportedApps, PyApp(name)) {
+			otherFramework = true
+		}
+	}
+
+	return !otherFramework && d.has("django")
 }
 
 // Preserve matches such as django-redis and psycopg2-binary.
 func (d *djangoDeps) has(fragment string) bool {
 	return slices.ContainsFunc(d.requirements, func(req string) bool {
+		// Type stubs such as boto3-stubs[s3] don't use the service.
+		name := pythonDepName(req)
+		if strings.HasSuffix(name, "-stubs") || strings.HasPrefix(name, "types-") {
+			return false
+		}
 		// Keep extras such as celery[redis], but not URLs or marker values.
 		if end := strings.IndexAny(req, "@;=<>~!("); end >= 0 {
 			req = req[:end]
@@ -369,41 +400,33 @@ func djangoRequirements(dir, filename string) (*djangoDeps, error) {
 	}
 	d := &djangoDeps{path: filepath.Join(dir, filename)}
 	var err error
-	if slices.Contains(pythonRequirementsFiles, filename) {
-		d.requirements, err = readPythonRequirements(d.path)
+	if d.isPip() {
+		d.requirements, d.pipIncludes, err = readPythonRequirements(d.path)
 	} else {
 		d.requirements, d.legacyPoetry, err = readPythonTOMLRequirements(d.path)
 	}
-	if err != nil || !d.has("django") {
+	if err != nil || !d.isDjango() {
 		return nil, err
-	}
-	// An input file lists direct dependencies. An add-on such as
-	// django-environ alone shouldn't turn a FastAPI project into Django.
-	if filename == "requirements.in" && !slices.ContainsFunc(d.requirements, func(dep string) bool {
-		return pythonDepName(dep) == "django"
-	}) {
-		return nil, nil
 	}
 
 	return d, nil
 }
 
-// djangoRequiredPython returns the Django major version that depsFile (the
-// pip requirements file, pyproject.toml or Pipfile the image installs from) asks
-// for, and the oldest Python that version can be installed on.
+// requiredPython returns the requested Django major version and the
+// oldest Python that version can be installed on.
 //
 // The Python is nil unless the file has exactly one plain Django requirement
 // with a lower bound of Django 5 or later. Anything less certain (no version,
 // only an upper bound, environment markers, several entries) leaves the
 // image as it was.
 // https://docs.djangoproject.com/en/dev/faq/install/#what-python-version-can-i-use-with-django
-func djangoRequiredPython(depsFile string) (string, *semver.Version) {
+func (d *djangoDeps) requiredPython() (string, *semver.Version) {
 	var specs []string
 	var ok bool
-	if slices.Contains(pythonRequirementsFiles, filepath.Base(depsFile)) {
-		specs, ok = djangoRequirementsTxtSpecs(depsFile)
+	if d.isPip() {
+		specs, ok = djangoPipSpecs(d.requirements)
 	} else {
-		specs, ok = djangoTomlSpecs(depsFile)
+		specs, ok = djangoTomlSpecs(d.path)
 	}
 	// Poetry's "^5.0 || ^4.2" allows either range; we don't work out which
 	// one the local Python would get.
@@ -458,12 +481,7 @@ func djangoPEP508Spec(requirement string) (spec string, found, plain bool) {
 var requirementsComment = regexp.MustCompile(`(?:^|\s)#.*$`)
 var requirementsOption = regexp.MustCompile(`\s--\S.*$`)
 
-func djangoRequirementsTxtSpecs(file string) ([]string, bool) {
-	lines, err := readPythonRequirements(file)
-	if err != nil {
-		return nil, false
-	}
-
+func djangoPipSpecs(lines []string) ([]string, bool) {
 	var specs []string
 	for _, line := range lines {
 		line = requirementsOption.ReplaceAllString(line, "")

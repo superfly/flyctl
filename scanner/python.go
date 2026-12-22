@@ -75,6 +75,7 @@ type PyCfg struct {
 	deps             []string
 	depStyle         PyDepStyle
 	requirementsFile string
+	pipIncludes      bool
 }
 
 func findEntrypoint(dep string) *os.File {
@@ -135,49 +136,12 @@ func pythonDepName(dep string) string {
 	return strings.ToLower(dep)
 }
 
-// readPythonRequirements returns logical lines that can apply on Linux.
-// Filter here so the Django and Flask scanners see the same dependencies.
-func readPythonRequirements(filename string) ([]string, error) {
-	file, err := os.Open(filename)
-	if err != nil {
-		return nil, err
-	}
-	defer file.Close()
-
-	var lines []string
-	var continued strings.Builder
-	scanner := bufio.NewScanner(file)
-	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.HasPrefix(strings.TrimSpace(line), "#") {
-			continue
-		}
-		// pip joins continued lines before reading markers or hash options.
-		if part, more := strings.CutSuffix(line, "\\"); more {
-			continued.WriteString(part)
-			continue
-		}
-		if continued.Len() > 0 {
-			continued.WriteString(line)
-			line = continued.String()
-			continued.Reset()
-		}
-		if strings.Contains(line, "#") {
-			line = requirementsComment.ReplaceAllString(line, "")
-		}
-		if pythonRequirementApplies(line) {
-			lines = append(lines, line)
-		}
-	}
-
-	return lines, scanner.Err()
-}
-
 func intoSource(cfg PyCfg) (*SourceInfo, error) {
 	vars := make(map[string]any)
 	vars["pyVersion"] = cfg.pyVersion
 	vars["appName"] = cfg.appName
 	vars["requirementsFile"] = cfg.requirementsFile
+	vars["pipIncludes"] = cfg.pipIncludes
 	var app PyApp
 	for _, dep := range cfg.deps {
 		if !slices.Contains(supportedApps, PyApp(dep)) || PyApp(dep) == app {
@@ -355,28 +319,28 @@ func configPipfile(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
 	return intoSource(cfg)
 }
 
-var pythonRequirementsFiles = []string{"requirements.txt", "requirements.in"}
-
-func pythonRequirementsFile(sourceDir string) string {
-	for _, filename := range pythonRequirementsFiles {
-		if checksPass(sourceDir, fileExists(filename)) {
-			return filename
-		}
-	}
-
-	return ""
+func configureRequirementsIn(sourceDir string, config *ScannerConfig) (*SourceInfo, error) {
+	return configRequirements(sourceDir, config, "requirements.in")
 }
 
-func configRequirements(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
-	filename := pythonRequirementsFile(sourceDir)
-	if filename == "" {
+func configRequirements(sourceDir string, config *ScannerConfig, filename string) (*SourceInfo, error) {
+	if !checksPass(sourceDir, fileExists(filename)) {
 		return nil, nil
 	}
 	terminal.Info("Detected " + filename)
-	deps, err := readPythonRequirements(filepath.Join(sourceDir, filename))
+	path := filepath.Join(sourceDir, filename)
+	deps, includes, err := readPythonRequirements(path)
 	if err != nil {
 		return nil, err
 	}
+
+	// Django from requirements.in (or an included file) reaches this
+	// fallback after the framework and Dockerfile scanners have run.
+	if slices.ContainsFunc(deps, func(dep string) bool { return pythonDepName(dep) == "django" }) {
+		d := &djangoDeps{path: path, requirements: deps, pipIncludes: includes}
+		return djangoSource(sourceDir, config, d, make(map[string]any))
+	}
+
 	pyVersion, _, err := extractPythonVersion()
 	if err != nil {
 		return nil, err
@@ -387,6 +351,7 @@ func configRequirements(sourceDir string, _ *ScannerConfig) (*SourceInfo, error)
 		deps:             pythonDepNames(deps),
 		depStyle:         Pip,
 		requirementsFile: filename,
+		pipIncludes:      includes,
 	}
 
 	if len(deps) > 0 {
@@ -398,7 +363,7 @@ func configRequirements(sourceDir string, _ *ScannerConfig) (*SourceInfo, error)
 	return pythonBuildpack(sourceDir, cfg), nil
 }
 
-func configurePython(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
+func configurePython(sourceDir string, config *ScannerConfig) (*SourceInfo, error) {
 	src, err := configPoetry(sourceDir, nil)
 	if src != nil || err != nil {
 		return src, err
@@ -411,7 +376,7 @@ func configurePython(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
 	if src != nil || err != nil {
 		return src, err
 	}
-	src, err = configRequirements(sourceDir, nil)
+	src, err = configRequirements(sourceDir, config, "requirements.txt")
 	if src != nil || err != nil {
 		return src, err
 	}

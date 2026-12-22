@@ -564,6 +564,70 @@ func TestDjangoDockerignore(t *testing.T) {
 	}
 }
 
+func TestRequirementsInFallback(t *testing.T) {
+	const api = "[project]\nname='example'\nrequires-python='>=3.12'\ndependencies=['fastapi[standard]']\n"
+	const custom = "FROM python:3.12\nEXPOSE 8181\n"
+	for _, tc := range []struct {
+		name   string
+		files  map[string]string
+		family string
+		port   int
+	}{
+		{"custom image", map[string]string{"Dockerfile": custom}, "Dockerfile", 8181},
+		{"Go", map[string]string{"go.mod": "module example.com/app\n\ngo 1.22\n", "go.sum": "", "main.go": "package main\nfunc main() {}\n"}, "Go", 8080},
+		{"FastAPI", map[string]string{"pyproject.toml": api}, "FastAPI", 8000},
+		{"locked FastAPI", map[string]string{"pyproject.toml": api, "poetry.lock": ""}, "FastAPI", 8000},
+		{"static site", map[string]string{"index.html": "<h1>Hello</h1>"}, "Static", 8080},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tc.files["requirements.in"] = "Django\npsycopg[binary]\nboto3\n"
+			res, _, err := newManifestEnv().launchFrom(t, tc.files, "--yes", "--no-create-app")
+			require.NoError(t, err)
+			p := res.manifest.Plan
+			assert.Equal(t, tc.family, p.ScannerFamily)
+			assert.Equal(t, tc.port, p.HttpServicePort)
+			assert.Nil(t, p.Postgres.Provider())
+			assert.Nil(t, p.ObjectStorage.TigrisObjectStorage)
+			assert.False(t, res.cache.sourceInfo.SkipDeploy)
+			if tc.family == "Dockerfile" {
+				dockerfile, err := os.ReadFile(filepath.Join(res.dir, "Dockerfile"))
+				require.NoError(t, err)
+				assert.Equal(t, custom, string(dockerfile))
+			}
+		})
+	}
+}
+
+func TestLaunchPythonIncludes(t *testing.T) {
+	for _, tc := range []struct {
+		file, framework, family string
+	}{
+		{"requirements.in", "Django==5.2", "Django"},
+		{"requirements.txt", "fastapi[standard]", "FastAPI"},
+	} {
+		t.Run(tc.family, func(t *testing.T) {
+			files := map[string]string{
+				tc.file:           "-r deps/base.in\n" + tc.framework + "\n",
+				"deps/base.in":    "--requirement=storage.in\n-c pins.txt\n",
+				"deps/storage.in": "boto3; sys_platform == 'linux'\nredis; sys_platform == 'win32'\n",
+				"deps/pins.txt":   "psycopg==3.2\n",
+			}
+			res, _, err := newManifestEnv().launchFrom(t, files, "--yes", "--no-create-app")
+			require.NoError(t, err)
+			p := res.manifest.Plan
+			assert.Equal(t, tc.family, p.ScannerFamily)
+			assert.NotNil(t, p.ObjectStorage.TigrisObjectStorage)
+			assert.Nil(t, p.Postgres.Provider())
+			assert.Nil(t, p.Redis.Provider())
+			dockerfile, err := os.ReadFile(filepath.Join(res.dir, "Dockerfile"))
+			require.NoError(t, err)
+			before, _, ok := strings.Cut(string(dockerfile), "pip install -r "+tc.file)
+			require.True(t, ok, string(dockerfile))
+			assert.Contains(t, before, "COPY . ")
+		})
+	}
+}
+
 func TestDjangoRequirementsIn(t *testing.T) {
 	files := map[string]string{
 		"requirements.in": "Django==5.2\ngunicorn\npsycopg[binary]\ndj-database-url\nboto3; sys_platform == 'win32'\n",

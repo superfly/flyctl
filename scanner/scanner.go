@@ -148,8 +148,10 @@ func Scan(sourceDir string, config *ScannerConfig) (*SourceInfo, error) {
 		configureStatic,
 		configureDotnet,
 		configureRust,
-		// last, so that it only takes what nothing above recognises
 		configureSvelteKitStarter,
+		// An input file may be left over from another project. Only use it
+		// if no application or Dockerfile has already been detected.
+		configureRequirementsIn,
 	}
 
 	for _, scanner := range scanners {

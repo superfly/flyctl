@@ -22,7 +22,11 @@ COPY . .
 RUN .venv/bin/pip install .
 {{ else if .pip }}
 RUN python -m venv .venv
+{{ if .pipIncludes -}}
+COPY . .
+{{ else -}}
 COPY {{ .requirementsFile }} ./
+{{ end -}}
 RUN .venv/bin/pip install -r {{ .requirementsFile }}
 {{ end -}}
 

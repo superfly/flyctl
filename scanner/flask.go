@@ -16,7 +16,7 @@ func configureFlask(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
 
 	// Preserve this scanner's precedence for capitalized Flask, but ignore
 	// a Flask requirement that pip will skip in the Linux image.
-	deps, err := readPythonRequirements(filepath.Join(sourceDir, "requirements.txt"))
+	deps, includes, err := readPythonRequirements(filepath.Join(sourceDir, "requirements.txt"))
 	if err != nil {
 		return nil, err
 	}
@@ -26,7 +26,7 @@ func configureFlask(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
 		return nil, nil
 	}
 
-	vars := make(map[string]any)
+	vars := map[string]any{"pipIncludes": includes}
 
 	// Extract Python version
 	// TODO: support pinned versions
