@@ -217,6 +217,12 @@ func deploymentLeaseRefreshDelay(duration time.Duration) time.Duration {
 	return (duration.Truncate(time.Second) - time.Second) / 3
 }
 
+// Launch returns a nonce without an expiry. The grant can't predate the
+// request, and the server rounds its expiry down to whole Unix seconds.
+func launchLeaseDeadline(started time.Time, ttl int) time.Time {
+	return started.Add(time.Duration(ttl-1) * time.Second)
+}
+
 func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ MachineDeployment, err error) {
 	var io = iostreams.FromContext(ctx)
 

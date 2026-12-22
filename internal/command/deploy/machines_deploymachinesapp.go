@@ -1421,13 +1421,13 @@ func (md *machineDeployment) createGroupMachine(ctx context.Context, groupName s
 	}
 	refresh, stop := context.WithCancel(fly.WithoutHTTPRetries(ctx))
 	lm := &groupMachine{
-		LeasableMachine: machine.NewLeasableMachine(md.flapsClient, md.io, md.app.Name, m, false),
+		LeasableMachine: machine.NewLeasableMachineWithExpiry(md.flapsClient, md.io, md.app.Name, m.Machine, false, m.expiresAt),
 		skipLaunch:      launchInput.SkipLaunch,
 		recovered:       recovered,
 		stopRefresh:     stop,
 	}
 	statuslogger.Logf(ctx, "Machine %s was created", md.colorize.Bold(lm.FormattedMachineId()))
-	if lm.HasLease() {
+	if err == nil && lm.HasLease() {
 		lm.StartBackgroundLeaseRefresh(refresh, duration, (ttl-time.Second)/3)
 	}
 

@@ -25,9 +25,14 @@ type groupMachine struct {
 	stopRefresh context.CancelFunc
 }
 
+type groupLaunch struct {
+	*fly.Machine
+	expiresAt time.Time
+}
+
 // A create can outlive its response. Tag one attempt and never replay the POST.
 // A confirmed canary is returned even on failure so the caller can clean it up.
-func (md *machineDeployment) launchGroupMachine(ctx context.Context, input fly.LaunchMachineInput) (m *fly.Machine, recovered bool, err error) {
+func (md *machineDeployment) launchGroupMachine(ctx context.Context, input fly.LaunchMachineInput) (m *groupLaunch, recovered bool, err error) {
 	if err := ctx.Err(); err != nil {
 		return nil, false, err
 	}
@@ -42,15 +47,17 @@ func (md *machineDeployment) launchGroupMachine(ctx context.Context, input fly.L
 	created, err := md.flapsClient.Launch(fly.WithoutHTTPRetries(ctx), md.app.Name, input)
 	canary := meta["fly_canary"] == "true"
 	if err == nil {
+		m = &groupLaunch{Machine: created, expiresAt: launchLeaseDeadline(started, input.LeaseTTL)}
 		// The grant starts on the host before the launch response is sent.
 		// Renew a slow response before relying on its nonce for checks.
 		if created != nil && created.LeaseNonce != "" && time.Since(started) >= (time.Duration(input.LeaseTTL)*time.Second-time.Second)/3 {
-			if _, err := md.renewGroupLease(ctx, created); err != nil {
-				return created, false, err
+			m.expiresAt, err = md.renewGroupLease(ctx, created)
+			if err != nil {
+				return m, false, err
 			}
 		}
 
-		return created, false, ctx.Err()
+		return m, false, ctx.Err()
 	}
 	// net/http can return the errgroup's cancellation cause. A sibling's
 	// rejection says nothing about whether this canary was created.
@@ -66,7 +73,7 @@ func (md *machineDeployment) launchGroupMachine(ctx context.Context, input fly.L
 	return m, true, err
 }
 
-func (md *machineDeployment) recoverGroupMachine(ctx context.Context, input fly.LaunchMachineInput, launchErr error) (*fly.Machine, error) {
+func (md *machineDeployment) recoverGroupMachine(ctx context.Context, input fly.LaunchMachineInput, launchErr error) (*groupLaunch, error) {
 	meta := input.Config.Metadata
 	tag, canary := meta[deployUpdateIDMetadataKey], meta["fly_canary"] == "true"
 	// Only discovery and lease acquisition can outlive a canceled canary.
@@ -120,13 +127,15 @@ func (md *machineDeployment) recoverGroupMachine(ctx context.Context, input fly.
 
 	// The Machine could have stopped or changed while the lease was held.
 	// Keep cleanup ownership even when the new state fails the deployment.
-	deadline := time.Unix(lease.Data.ExpiresAt, 0).Add(-time.Second)
+	result := &groupLaunch{Machine: &owned, expiresAt: time.Unix(lease.Data.ExpiresAt, 0)}
 	for wait.Err() == nil {
+		deadline := result.expiresAt.Add(-time.Second)
 		if time.Until(deadline) <= DefaultLeaseTtl/3 {
-			deadline, leaseErr = md.renewGroupLease(wait, &owned)
+			result.expiresAt, leaseErr = md.renewGroupLease(wait, &owned)
 			if leaseErr != nil {
-				return &owned, leaseErr
+				return result, leaseErr
 			}
+			deadline = result.expiresAt.Add(-time.Second)
 		}
 		read, stop := context.WithDeadline(wait, deadline)
 		fresh, readErr := md.flapsClient.Get(read, md.app.Name, owned.ID)
@@ -139,14 +148,16 @@ func (md *machineDeployment) recoverGroupMachine(ctx context.Context, input fly.
 			if fresh.HostStatus == fly.HostStatusOk && fresh.State == target && wait.Err() == nil && time.Until(deadline) > 0 {
 				// A slow Get can leave too little time for the first background refresh.
 				if time.Until(deadline) <= DefaultLeaseTtl/3 {
-					if _, err := md.renewGroupLease(wait, &owned); err != nil {
-						return &owned, err
+					result.expiresAt, leaseErr = md.renewGroupLease(wait, &owned)
+					if leaseErr != nil {
+						return result, leaseErr
 					}
 				}
 				ready := *fresh
 				ready.Version, ready.LeaseNonce = owned.Version, owned.LeaseNonce
+				result.Machine = &ready
 
-				return &ready, ctx.Err()
+				return result, ctx.Err()
 			}
 			if fresh.HostStatus == fly.HostStatusUnreachable || (fresh.HostStatus != fly.HostStatusUnknown && !launchPending(fresh.State, target)) {
 				break
@@ -166,10 +177,10 @@ func (md *machineDeployment) recoverGroupMachine(ctx context.Context, input fly.
 	}
 
 	if ctx.Err() != nil {
-		return &owned, ctx.Err()
+		return result, ctx.Err()
 	}
 
-	return &owned, fmt.Errorf("could not confirm %s Machine %s under lease: %w", target, owned.ID, launchErr)
+	return result, fmt.Errorf("could not confirm %s Machine %s under lease: %w", target, owned.ID, launchErr)
 }
 
 func launchPending(state, target string) bool {
@@ -304,12 +315,12 @@ func (md *machineDeployment) renewGroupLease(ctx context.Context, m *fly.Machine
 	if version == "" || grant == nil || grant.Status != "success" || grant.Data == nil || grant.Data.Nonce != m.LeaseNonce || grant.Data.Version != version {
 		return time.Time{}, fmt.Errorf("lease or version changed on Machine %s", m.ID)
 	}
-	deadline := time.Unix(grant.Data.ExpiresAt, 0).Add(-time.Second)
-	if !deadline.After(time.Now()) {
+	expiresAt := time.Unix(grant.Data.ExpiresAt, 0)
+	if time.Until(expiresAt) <= time.Second {
 		return time.Time{}, fmt.Errorf("lease expired on Machine %s", m.ID)
 	}
 
-	return deadline, nil
+	return expiresAt, nil
 }
 
 func (md *machineDeployment) cleanupCanary(ctx context.Context, lm *groupMachine) (err error) {
@@ -320,11 +331,11 @@ func (md *machineDeployment) cleanupCanary(ctx context.Context, lm *groupMachine
 	m := lm.Machine()
 	// An expired nonce alone does not fence a delete. Renew the same version
 	// and bound the request by the remaining lifetime of the verified lease.
-	deadline, err := md.renewGroupLease(cleanup, m)
+	expiresAt, err := md.renewGroupLease(cleanup, m)
 	if err != nil {
 		return fmt.Errorf("could not verify lease before removing canary Machine %s: %w", m.ID, err)
 	}
-	remove, stop := context.WithDeadline(fly.WithoutHTTPRetries(cleanup), deadline)
+	remove, stop := context.WithDeadline(fly.WithoutHTTPRetries(cleanup), expiresAt.Add(-time.Second))
 	defer stop()
 	if err := machcmd.Destroy(remove, md.app.Name, m, true); err != nil {
 		return fmt.Errorf("remove canary Machine %s: %w", m.ID, err)

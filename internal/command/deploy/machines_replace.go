@@ -34,6 +34,7 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 	entry, _ := md.stagedReplacements.LoadOrStore(originalID, &stagedReplacement{input: input})
 	stage := entry.(*stagedReplacement)
 	input = stage.input // Keep the original launch intent and secrets version through recovery.
+	var expiresAt time.Time
 	if stage.machine == nil {
 		if stage.launchErr != nil {
 			return nil, stage.launchErr
@@ -48,6 +49,7 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 		stoppedInput.SkipLaunch = true
 		stoppedInput.SkipServiceRegistration = true
 		stoppedInput.LeaseTTL = max(1, int(md.leaseTimeout.Seconds()))
+		expiresAt = launchLeaseDeadline(time.Now(), stoppedInput.LeaseTTL)
 		created, err := md.launchPlannedMachine(ctx, stoppedInput)
 		if err != nil {
 			if !machineWriteOutcomeUnknown(err) {
@@ -63,7 +65,6 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 	}
 
 	replacement := *stage.machine
-	var expiresAt int64
 	if replacement.LeaseNonce == "" {
 		var lease *fly.MachineLease
 		var err error
@@ -80,7 +81,7 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 			return nil, err
 		}
 		replacement.LeaseNonce = lease.Data.Nonce
-		expiresAt = lease.Data.ExpiresAt
+		expiresAt = time.Unix(lease.Data.ExpiresAt, 0)
 		stage.launchErr = nil
 	}
 	stage.machine.LeaseNonce = ""

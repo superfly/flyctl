@@ -608,7 +608,7 @@ func TestCreateFirstReplacementCutover(t *testing.T) {
 			if retryLease || throttle {
 				md.deployRetries = 1
 				md.deployRetryBackoff = func(int) time.Duration { return 0 }
-				md.leaseDelayBetween = time.Hour
+				md.leaseDelayBetween = deploymentLeaseRefreshDelay(md.leaseTimeout)
 			}
 			if tc.fault == "rolling-destroy" || throttle {
 				md.strategy = "rolling"

@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -19,6 +20,7 @@ import (
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/machine"
+	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/statuslogger"
 	"github.com/superfly/flyctl/iostreams"
 )
@@ -358,6 +360,55 @@ func TestCreateReleaseCommandMachine(t *testing.T) {
 			require.Equal(t, tc.wantCalls, calls)
 		})
 	}
+}
+
+func TestRecoveredReleaseLeaseRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ios, _, _, _ := iostreams.Test()
+		ctx := iostreams.NewContext(t.Context(), ios)
+		candidate := &fly.Machine{
+			ID: "m", InstanceID: "v", State: fly.MachineStateStopped,
+			Config: &fly.MachineConfig{AutoDestroy: true, Metadata: map[string]string{
+				releaseCommandAttemptKey: "attempt", fly.MachineConfigMetadataKeyFlyReleaseId: "release",
+				fly.MachineConfigMetadataKeyFlyProcessGroup: fly.MachineProcessGroupFlyAppReleaseCommand,
+			}},
+			Events: []*fly.MachineEvent{{ID: "stop", Type: "update", Status: "stopped"}, {ID: "create", Type: "launch", Status: "created"}},
+		}
+		expires := time.Now().Add(120 * time.Second)
+		var renewed time.Time
+		var attempts []string
+		client := &mock.FlapsClient{
+			GetFunc: func(context.Context, string, string) (*fly.Machine, error) { return candidate, nil },
+			StartFunc: func(context.Context, string, string, string) (*fly.MachineStartResponse, error) {
+				time.Sleep(114 * time.Second)
+
+				return &fly.MachineStartResponse{PreviousState: fly.MachineStateStopped}, nil
+			},
+			RefreshLeaseFunc: func(_ context.Context, _, _ string, _ *int, nonce string) (*fly.MachineLease, error) {
+				attempts = append(attempts, nonce)
+				if nonce == "" {
+					return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: "held", Version: "v", ExpiresAt: expires.Unix()}}, nil
+				}
+				if time.Until(expires) > time.Second {
+					// The foreground renewal fails with only half a second left.
+					time.Sleep(5500 * time.Millisecond)
+
+					return nil, io.ErrUnexpectedEOF
+				}
+				renewed = time.Now()
+
+				return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: nonce, Version: "v", ExpiresAt: renewed.Add(13 * time.Second).Unix()}}, nil
+			},
+			ReleaseLeaseFunc: func(context.Context, string, string, string) error { return nil },
+		}
+		md := &machineDeployment{app: &flaps.App{Name: "acme"}, releaseId: "release", io: ios, flapsClient: client}
+		require.NoError(t, md.startRecoveredReleaseCommandMachine(ctx, ctx, candidate, "attempt"))
+		synctest.Wait()
+		require.NoError(t, md.releaseCommandMachine.ReleaseLeases(ctx))
+		require.Equal(t, []string{"", "held", "held"}, attempts)
+		require.False(t, renewed.IsZero())
+		require.True(t, renewed.Before(expires))
+	})
 }
 
 func TestAcquireRecoveredReleaseCommandLeaseWaitsForLaunchLease(t *testing.T) {

@@ -28,7 +28,7 @@ func AcquireAllLeases(ctx context.Context, appName string) ([]*fly.Machine, rele
 
 type acquiredLease struct {
 	machine   *fly.Machine
-	expiresAt int64
+	expiresAt time.Time
 }
 
 func acquireLeases(ctx context.Context, appName string, machines []*fly.Machine) ([]acquiredLease, error) {
@@ -157,7 +157,7 @@ func acquireLease(ctx context.Context, appName string, machine *fly.Machine) (ac
 	// Set lease nonce before we re-fetch the Machines latest configuration.
 	// This will ensure the lease can still be released in the event the upcoming GET fails.
 	machine.LeaseNonce = lease.Data.Nonce
-	grant := acquiredLease{machine: machine, expiresAt: lease.Data.ExpiresAt}
+	grant := acquiredLease{machine: machine, expiresAt: time.Unix(lease.Data.ExpiresAt, 0)}
 
 	// Return earlier if the lease's machine version matches the machine's version we have
 	if machine.Version == lease.Data.Version {

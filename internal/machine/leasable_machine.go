@@ -108,7 +108,7 @@ type leasableMachine struct {
 	// Serialize refresh and release so a late refresh can't recreate a cleared lease.
 	mu             sync.Mutex
 	leaseNonce     string
-	leaseExpiresAt atomic.Int64
+	leaseExpiresAt time.Time
 }
 
 func (lm *leasableMachine) nextRetryDelay(b *backoff.Backoff) time.Duration {
@@ -124,24 +124,22 @@ func (lm *leasableMachine) nextRetryDelay(b *backoff.Backoff) time.Duration {
 // A lease must be held before calling this function.
 func NewLeasableMachine(flapsClient flapsutil.FlapsClient, io *iostreams.IOStreams, appName string, machine *fly.Machine, showLogs bool) LeasableMachine {
 	// TODO: make sure the other functions handle showLogs correctly
-	return NewLeasableMachineWithExpiry(flapsClient, io, appName, machine, showLogs, 0)
+	return NewLeasableMachineWithExpiry(flapsClient, io, appName, machine, showLogs, time.Time{})
 }
 
-// NewLeasableMachineWithExpiry preserves the Unix expiry from a lease grant.
-func NewLeasableMachineWithExpiry(flapsClient flapsutil.FlapsClient, io *iostreams.IOStreams, appName string, machine *fly.Machine, showLogs bool, expiresAt int64) LeasableMachine {
-	lm := &leasableMachine{
-		flapsClient: flapsClient,
-		io:          io,
-		colorize:    io.ColorScheme(),
-		appName:     appName,
-		machine:     machine,
-		machineID:   machine.ID,
-		leaseNonce:  machine.LeaseNonce,
-		showLogs:    showLogs,
+// NewLeasableMachineWithExpiry keeps the grant expiry or a conservative launch deadline.
+func NewLeasableMachineWithExpiry(flapsClient flapsutil.FlapsClient, io *iostreams.IOStreams, appName string, machine *fly.Machine, showLogs bool, expiresAt time.Time) LeasableMachine {
+	return &leasableMachine{
+		flapsClient:    flapsClient,
+		io:             io,
+		colorize:       io.ColorScheme(),
+		appName:        appName,
+		machine:        machine,
+		machineID:      machine.ID,
+		leaseNonce:     machine.LeaseNonce,
+		leaseExpiresAt: expiresAt,
+		showLogs:       showLogs,
 	}
-	lm.leaseExpiresAt.Store(expiresAt)
-
-	return lm
 }
 
 func (lm *leasableMachine) Update(ctx context.Context, input fly.LaunchMachineInput) error {
@@ -750,8 +748,10 @@ func (lm *leasableMachine) AcquireLease(ctx context.Context, duration time.Durat
 		return fmt.Errorf("missing data from lease response for machine %s, assuming not successful", lm.machine.ID)
 	}
 	terminal.Debugf("got lease on machine %s: %v\n", lm.machine.ID, lease)
+	lm.mu.Lock()
 	lm.leaseNonce = lease.Data.Nonce
-	lm.leaseExpiresAt.Store(lease.Data.ExpiresAt)
+	lm.leaseExpiresAt = time.Unix(lease.Data.ExpiresAt, 0)
+	lm.mu.Unlock()
 
 	return nil
 }
@@ -795,7 +795,7 @@ func (lm *leasableMachine) RefreshLease(ctx context.Context, duration time.Durat
 	} else if refreshedLease.Data.Nonce != lm.leaseNonce {
 		return fmt.Errorf("unexpectedly received a new nonce when trying to refresh lease on machine %s", lm.machineID)
 	}
-	lm.leaseExpiresAt.Store(refreshedLease.Data.ExpiresAt)
+	lm.leaseExpiresAt = time.Unix(refreshedLease.Data.ExpiresAt, 0)
 	terminal.Debugf("got lease on machine %s: %v\n", lm.machineID, refreshedLease)
 
 	return nil
@@ -807,6 +807,21 @@ func (lm *leasableMachine) StartBackgroundLeaseRefresh(ctx context.Context, leas
 		cancel(fmt.Errorf("background lease refresh stopped: %w", context.Canceled))
 	}
 	go lm.refreshLeaseUntilCanceled(ctx, leaseDuration, delayBetween)
+}
+
+// Use the grant's remaining lifetime on the local monotonic clock. A
+// missing expiry or one more than a full TTL away needs a local estimate.
+func (lm *leasableMachine) leaseDeadline(ttl time.Duration) time.Time {
+	lm.mu.Lock()
+	expiry := lm.leaseExpiresAt
+	lm.mu.Unlock()
+	now := time.Now()
+	left := expiry.Sub(now)
+	if expiry.Unix() <= 0 || left > ttl {
+		return time.Time{}
+	}
+
+	return now.Add(left)
 }
 
 func (lm *leasableMachine) refreshLeaseUntilCanceled(ctx context.Context, duration time.Duration, delayBetween time.Duration) {
@@ -826,20 +841,17 @@ func (lm *leasableMachine) refreshLeaseUntilCanceled(ctx context.Context, durati
 	ttl := duration.Truncate(time.Second)
 	timeout := min(LeaseRequestTimeout, max(time.Second, ttl/2))
 
-	// A launch may return only a nonce and use a shorter TTL than renewals.
-	// The server rounds expiry down to Unix seconds.
+	// Only estimates need to account for rounding to whole Unix seconds.
 	window := ttl - time.Second
 	delay := lm.nextRetryDelay(b)
-	renewBy := time.Now().Add(min(window, 3*delayBetween))
-	if expiry := lm.leaseExpiresAt.Load(); expiry > 0 {
+	renewBy := lm.leaseDeadline(ttl)
+	if renewBy.IsZero() {
+		// A launch lease can be shorter than the renewal TTL.
+		renewBy = time.Now().Add(min(window, 3*delayBetween))
+	} else {
 		// Batch acquisition and setup can consume the first interval.
 		// Keep one normal interval in reserve, even if we must start now.
-		now := time.Now()
-		left := min(window, time.Unix(expiry, 0).Sub(now))
-		renewBy = now.Add(left)
-		if left > 0 {
-			delay = min(delay, max(0, left-delayBetween))
-		}
+		delay = min(delay, max(0, time.Until(renewBy)-delayBetween))
 	}
 	for {
 		select {
@@ -858,9 +870,19 @@ func (lm *leasableMachine) refreshLeaseUntilCanceled(ctx context.Context, durati
 		cancel()
 		switch {
 		case err == nil:
-			renewBy = started.Add(window)
+			renewBy = lm.leaseDeadline(ttl)
+			// A fresh grant cannot predate the request, even if the
+			// client clock is ahead of the server's.
+			if earliest := started.Add(window); renewBy.Before(earliest) {
+				renewBy = earliest
+			}
 			retry.Reset()
 			delay = lm.nextRetryDelay(b)
+			// A slow success can consume most of a short grant. Only skip
+			// the next wait if the request itself took a retry interval.
+			if time.Until(renewBy) <= delay && time.Since(started) >= leaseRefreshRetryDelay {
+				delay = 0
+			}
 		case ctx.Err() != nil || errors.Is(err, context.Canceled):
 			return
 		case strings.Contains(err.Error(), "machine not found"):
@@ -902,7 +924,7 @@ func (lm *leasableMachine) ReleaseLease(ctx context.Context) error {
 
 	nonce := lm.leaseNonce
 	lm.leaseNonce = ""
-	lm.leaseExpiresAt.Store(0)
+	lm.leaseExpiresAt = time.Time{}
 	if nonce == "" || lm.IsDestroyed() {
 		return nil
 	}
