@@ -275,6 +275,42 @@ func TestBuildManifestFromSource(t *testing.T) {
 	}
 }
 
+func TestBuildManifestPythonPlatform(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		requirements string
+		wantFamily   string
+		wantPort     int
+		wantTigris   bool
+	}{
+		{"Windows-only framework", "fastapi[standard]\nflask!=3.0.1; sys_platform == 'win32'", "FastAPI", 8000, false},
+		{"Windows-only Flask with app.py", "fastapi[standard]\nFlask==3.0.1; sys_platform == 'win32'", "FastAPI", 8000, false},
+		{"Windows-only storage", "flask==3.0.0\nboto3!=1.34.0; sys_platform == 'win32'", "Flask", 8080, false},
+		{"Linux storage", "flask==3.0.0\nboto3!=1.34.0; sys_platform == 'linux'", "Flask", 8080, true},
+		{"Django with Windows-only storage", "Django==5.0\nboto3; sys_platform == 'win32'", "Django", 8000, false},
+		{"Django with Linux storage", "Django==5.0\nboto3; sys_platform == 'linux'", "Django", 8000, true},
+		{"Windows-only Django", "fastapi[standard]\nDjango; sys_platform == 'win32'", "FastAPI", 8000, false},
+		{"Django add-on with Windows-only Django", "fastapi[standard]\ndjango-environ\nDjango; sys_platform == 'win32'", "FastAPI", 8000, false},
+		{"Django with storage type stubs", "Django\nboto3-stubs[s3]\nboto3; sys_platform == 'win32'", "Django", 8000, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{
+				"requirements.txt": tc.requirements + "\n",
+				"app.py":           "",
+			}
+			res, err := newManifestEnv().buildManifestFrom(t, "my-app", files, "--yes")
+			require.NoError(t, err)
+
+			p := res.manifest.Plan
+			assert.Equal(t, tc.wantFamily, p.ScannerFamily)
+			assert.Equal(t, tc.wantPort, p.HttpServicePort)
+			require.NotNil(t, res.cache.sourceInfo)
+			assert.False(t, res.cache.sourceInfo.SkipDeploy)
+			assert.Equal(t, tc.wantTigris, p.ObjectStorage.TigrisObjectStorage != nil)
+		})
+	}
+}
+
 func TestBuildManifestOptOutFlags(t *testing.T) {
 	for _, tc := range []struct {
 		name       string

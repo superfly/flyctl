@@ -162,6 +162,14 @@ func TestConfigurePythonFallbackProcfile(t *testing.T) {
 			procfile: "# TODO: Modify this Procfile to fit your needs\nweb: python main.py\n",
 		},
 		{
+			name: "Windows-only gunicorn in Pipfile",
+			files: map[string]string{
+				"Pipfile": "[packages]\ngunicorn = {markers=\"os_name == 'nt'\"}\n",
+				"main.py": "",
+			},
+			procfile: "# TODO: Modify this Procfile to fit your needs\nweb: python main.py\n",
+		},
+		{
 			name: "gunicorn in setup.py",
 			files: map[string]string{
 				"setup.py": "install_requires=['gunicorn']\n",
@@ -301,4 +309,178 @@ func TestConfigurePythonPep621CopiesProjectBeforeInstall(t *testing.T) {
 	install := strings.Index(builder, "pip install .")
 	require.NotEqual(t, -1, install, dockerfile)
 	assert.Contains(t, builder[:install], "COPY . .", "project must be copied before pip install .")
+}
+
+// A requirement can be followed by any PEP 508 version operator, an
+// environment marker, a direct reference or extras, and may be indented. The
+// name that is left decides which framework fly launch detects.
+func TestParsePyDep(t *testing.T) {
+	for dep, want := range map[string]string{
+		"flask":                       "flask",
+		"Flask==3.0.0":                "flask",
+		"flask===3.0.0":               "flask",
+		"flask>=3,<4":                 "flask",
+		"flask<=3.0":                  "flask",
+		"flask~=3.0":                  "flask",
+		"flask!=3.0.1":                "flask",
+		"fastapi != 0.100.0":          "fastapi",
+		"fastapi[standard]>=0.100":    "fastapi",
+		"flask>2.1; os_name != 'nt'":  "flask",
+		"flask @ https://example.com": "flask",
+		"flask@https://example.com":   "flask",
+		"  flask==3.0.0":              "flask",
+		"\tflask==3.0.0":              "flask",
+		"flask\t>=3":                  "flask",
+		"flask (>=3.0)":               "flask",
+	} {
+		assert.Equal(t, want, parsePyDep(dep), "dep %q", dep)
+	}
+}
+
+func TestPythonPlatformMarkers(t *testing.T) {
+	for dep, want := range map[string]string{
+		"flask!=3.0.1; sys_platform == 'win32'":                              "",
+		"flask; sys_platform != 'linux'":                                     "",
+		"flask; sys.platform == 'win32'":                                     "",
+		"flask; os.name == 'nt'":                                             "",
+		"flask; 'Windows' == platform_system":                                "",
+		"flask; platform_system == 'Linux'":                                  "flask",
+		"flask; platform_system == 'linux'":                                  "",
+		"flask; os_name == 'nt'":                                             "",
+		"flask; sys_platform in 'win32,darwin'":                              "",
+		"flask; 'lin' not in sys_platform":                                   "",
+		"flask; python_version >= '3.10'":                                    "flask",
+		"flask; python_version >= '3.10' and os_name == 'nt'":                "",
+		"flask; sys_platform == 'win32' or python_version >= '3.10'":         "flask",
+		"flask; (os_name == 'nt' or os_name == 'posix') and os_name == 'nt'": "",
+		"flask; os_name == 'posix' or os_name == 'nt' and os_name == 'nt'":   "flask",
+		"flask; sys_platform == 'win32' or":                                  "flask",
+		"flask@https://example.org/pkg;v=1":                                  "flask",
+		"flask@https://example.org/pkg;v=1 ; sys_platform == 'win32'":        "",
+	} {
+		assert.Equal(t, want, parsePyDep(dep), "dep %q", dep)
+	}
+}
+
+func TestPythonRequirementsMarkers(t *testing.T) {
+	files := map[string]string{
+		"requirements.txt": "Flask; sys_platform == 'win32' \\\n    or sys_platform == 'linux' # use Flask\n" +
+			"fastapi; platform_system == 'Windows' \\\n    --hash=sha256:abc\n",
+	}
+	si := scanFiles(t, files)
+	require.NotNil(t, si)
+	assert.Equal(t, "Flask", si.Family)
+	assert.False(t, si.SkipDeploy)
+
+	files["app.py"] = ""
+	si = scanFiles(t, files)
+	require.NotNil(t, si)
+	assert.Equal(t, "Flask", si.Family)
+	assert.True(t, si.SkipDeploy, "an active Flask requirement still uses the Flask scanner")
+}
+
+func TestPythonRequirementsFile(t *testing.T) {
+	for _, filename := range []string{"requirements.txt", "requirements.in"} {
+		t.Run(filename, func(t *testing.T) {
+			files := map[string]string{filename: "flask!=3.0.1\n"}
+			if filename == "requirements.txt" {
+				files["requirements.in"] = "fastapi\n"
+			}
+			src := scanFiles(t, files)
+			require.NotNil(t, src)
+			require.Equal(t, "Flask", src.Family)
+			dockerfile := string(sourceFile(t, src, "Dockerfile"))
+			assert.Contains(t, dockerfile, "COPY "+filename+" ./")
+			assert.Contains(t, dockerfile, "pip install -r "+filename)
+		})
+	}
+}
+
+// A framework pinned away from one release (flask!=3.0.1) is still Flask.
+func TestConfigureRequirementsExcludedVersion(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "requirements.txt"), []byte("flask!=3.0.1\ngunicorn\n"), 0o644))
+
+	src, err := configRequirements(dir, nil, "requirements.txt")
+	require.NoError(t, err)
+	require.NotNil(t, src, "flask!=3.0.1 should be detected as a Flask app")
+	assert.Equal(t, "Flask", src.Family)
+}
+
+func TestPythonTOMLMarkers(t *testing.T) {
+	const win = "sys_platform == 'win32'"
+	for _, tc := range []struct {
+		name    string
+		files   map[string]string
+		family  string
+		storage bool
+	}{
+		{"PEP 621", map[string]string{
+			"pyproject.toml": "[project]\ndependencies = [\"django\", \"boto3; " + win + "\"]\n",
+		}, "Django", false},
+		{"Windows-only Django", map[string]string{
+			"pyproject.toml": "[project]\ndependencies = [\"fastapi[standard]\", \"Django; " + win + "\"]\n",
+		}, "FastAPI", false},
+		{"Poetry 2 metadata does not override markers", map[string]string{
+			"pyproject.toml": "[project]\ndependencies = [\"fastapi\", \"boto3; " + win + "\"]\n[tool.poetry.dependencies]\nboto3 = {source='private'}\n",
+			"poetry.lock":    "",
+		}, "FastAPI", false},
+		{"Poetry selects one active alternative", map[string]string{
+			"pyproject.toml": "[tool.poetry.dependencies]\ndjango='*'\nboto3 = [{platform='darwin'}, {platform='linux'}]\n",
+		}, "Django", true},
+		{"Poetry excludes all alternatives", map[string]string{
+			"pyproject.toml": "[tool.poetry.dependencies]\ndjango='*'\nboto3 = [{platform='darwin'}, {platform='win32'}]\n",
+		}, "Django", false},
+		{"locked Poetry ignores stale requirements", map[string]string{
+			"pyproject.toml":   "[tool.poetry.dependencies]\ndjango='*'\nboto3 = {markers=\"" + win + "\"}\n",
+			"poetry.lock":      "",
+			"requirements.txt": "django\nboto3\n",
+		}, "Django", false},
+		{"Pipfile", map[string]string{
+			"Pipfile": "[packages]\ndjango='*'\nboto3={version='*', sys_platform=\"== 'win32'\"}\n",
+		}, "Django", false},
+		{"Pipenv Flask", map[string]string{
+			"Pipfile": "[packages]\nflask='*'\nboto3={markers=\"" + win + "\"}\n", "Pipfile.lock": "{}",
+		}, "Flask", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			si := scanFiles(t, tc.files)
+			require.NotNil(t, si)
+			assert.Equal(t, tc.family, si.Family)
+			assert.Equal(t, tc.storage, si.ObjectStorageDesired)
+		})
+	}
+}
+
+func TestPythonRequirementsIncludes(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "app")
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "deps"), 0o755))
+	for name, contents := range map[string]string{
+		"requirements.in": "-rdeps/base.in\n--requirement deps/base.in\n--constraint pins.txt\n-r ../outside.txt\n-r https://example.org/remote.txt\n",
+		"deps/base.in":    "-r ../requirements.in\n-r ../common.in\ngunicorn\n",
+		"common.in":       "redis; sys_platform == 'win32'\nDjango==5.2\n",
+		"pins.txt":        "boto3==1.34\n",
+		"../outside.txt":  "psycopg\n",
+	} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(contents), 0o644))
+	}
+	deps, includes, err := readPythonRequirements(filepath.Join(dir, "requirements.in"))
+	require.NoError(t, err)
+	assert.True(t, includes)
+	assert.ElementsMatch(t, []string{"gunicorn", "Django==5.2"}, deps)
+}
+
+func TestFlaskIncludes(t *testing.T) {
+	si := scanFiles(t, map[string]string{
+		"requirements.txt": "Flask\n-c pins.txt\n",
+		"pins.txt":         "Flask==3.0.0\n",
+		"app.py":           "",
+	})
+	require.NotNil(t, si)
+	require.Equal(t, "Flask", si.Family)
+	before, _, ok := strings.Cut(string(sourceFile(t, si, "Dockerfile")), "pip3 install -r requirements.txt")
+	require.True(t, ok)
+	assert.Contains(t, before, "COPY . .")
 }
