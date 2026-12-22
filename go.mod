@@ -60,7 +60,7 @@ require (
 	github.com/mark3labs/mcp-go v1.9.0
 	github.com/mattn/go-colorable v0.1.16
 	github.com/mattn/go-isatty v0.0.24
-	github.com/mattn/go-zglob v0.0.8
+	github.com/mattn/go-zglob v0.0.9
 	github.com/mgutz/ansi v0.0.0-20200706080929-d51e80ef957d
 	github.com/miekg/dns v1.1.74
 	github.com/moby/buildkit v0.35.2
