@@ -41,6 +41,7 @@ type criticalCommandCase struct {
 	Mode, App, EnvApp, ConfigApp string
 	Code, LookupStatus           int
 	Output, Error                string
+	StderrContains               []string
 }
 
 func TestCriticalCommandsCLI(t *testing.T) {
@@ -98,7 +99,7 @@ FLY_ACCESS_TOKEN overrides your saved login.`},
 		{Name: "tokens require IDs", Args: []string{"tokens", "revoke"}, Code: 1, Error: "no token IDs"},
 		{Name: "set requires arguments", Args: []string{"secrets", "set"}, Code: 1, Error: "requires at least 1 arg"},
 		{Name: "unset requires arguments", Args: []string{"secrets", "unset"}, Code: 1, Error: "requires at least 1 arg"},
-		{Name: "invalid expiry rejected", Args: []string{"tokens", "create", "deploy", "--expiry", "tomorrow"}, Code: 1, Error: "invalid duration"},
+		{Name: "invalid expiry rejected", Args: []string{"tokens", "create", "deploy", "--expiry", "tomorrow"}, Code: 1, Error: "invalid argument", StderrContains: []string{"tomorrow", "--expiry", "duration"}},
 		{Name: "unknown flag rejected", Args: []string{"volumes", "destroy", "--definitely-invalid"}, Code: 1, Error: "unknown flag"},
 	}
 	for _, args := range [][]string{{"ssh", "console"}, {"deploy"}} {
@@ -154,6 +155,9 @@ FLY_ACCESS_TOKEN overrides your saved login.`},
 			if tc.Error != "" {
 				require.Contains(t, stderr.String(), tc.Error)
 				require.NotContains(t, stdout.String(), tc.Error)
+			}
+			for _, part := range tc.StderrContains {
+				require.Contains(t, stderr.String(), part)
 			}
 		})
 	}
