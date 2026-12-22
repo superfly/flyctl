@@ -4,11 +4,13 @@ import (
 	"encoding/base64"
 	"fmt"
 	"maps"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/mattn/go-shellwords"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/projectfile"
 	"github.com/superfly/flyctl/terminal"
@@ -180,6 +182,144 @@ func parseDependsOn(dependsOn any) (ServiceDependencies, error) {
 	}
 
 	return deps, nil
+}
+
+// parseCommand parses the string and list forms of command and entrypoint.
+// Compose splits a string into arguments, but doesn't run it in a shell.
+func parseCommand(command any, entrypoint []string) ([]string, error) {
+	switch v := command.(type) {
+	case string:
+		if shellExpectsScript(entrypoint) {
+			return []string{v}, nil
+		}
+		return splitCommandWords(v, false)
+	case []any:
+		args := make([]string, 0, len(v))
+		for _, arg := range v {
+			if str, ok := arg.(string); ok {
+				args = append(args, str)
+			}
+		}
+
+		return args, nil
+	default:
+		return nil, nil
+	}
+}
+
+func splitCommandWords(s string, comments bool) ([]string, error) {
+	// Without a shell, separators are literal arguments or parts of words.
+	parser := shellwords.Parser{ParseComment: comments}
+	parser.SetExcludeSeparators(';', '&', '|', '<', '>')
+
+	return parser.Parse(s)
+}
+
+// env takes options and NAME=value assignments before the command.
+func envCommand(args []string) []string {
+	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+		opt, value, inline := strings.Cut(args[0], "=")
+		// Short options can carry the split string directly, as in -Ssh.
+		if strings.HasPrefix(args[0], "-S") || strings.HasPrefix(args[0], "-iS") {
+			_, value, _ = strings.Cut(args[0], "S")
+			opt, inline = "-S", value != ""
+		}
+		args = args[1:]
+		if opt == "--" {
+			break
+		}
+		switch opt {
+		case "-", "-i", "--ignore-environment":
+		case "-u", "--unset", "-C", "--chdir":
+			if !inline && len(args) > 0 {
+				args = args[1:]
+			}
+		case "-S", "--split-string":
+			if !inline {
+				if len(args) == 0 {
+					return nil
+				}
+				value, args = args[0], args[1:]
+			}
+			// env -S uses \_ to separate words, as in sh\_-c. Normalize
+			// it only for detection and pass the original string to env.
+			value = strings.ReplaceAll(value, `\_`, " ")
+			// Leave variable expansion and other escapes to the container.
+			if strings.ContainsAny(value, "$\\") {
+				return nil
+			}
+			words, err := splitCommandWords(value, true)
+			if err != nil {
+				return nil
+			}
+			args = append(words, args...)
+		default:
+			return nil
+		}
+	}
+	for len(args) > 0 && strings.Contains(args[0], "=") {
+		args = args[1:]
+	}
+
+	return args
+}
+
+// Follow only wrappers that launch the next command. In "env echo sh -c",
+// the shell name is just an argument to echo.
+func unwrapEntrypoint(args []string) []string {
+	for len(args) > 0 {
+		switch path.Base(args[0]) {
+		case "env":
+			args = envCommand(args[1:])
+		case "busybox":
+			args = args[1:]
+		default:
+			return args
+		}
+	}
+
+	return nil
+}
+
+// A shell's -c takes the entire next argument as its script. Splitting it
+// would turn everything after the first word into positional parameters.
+func shellExpectsScript(entrypoint []string) bool {
+	entrypoint = unwrapEntrypoint(entrypoint)
+	if len(entrypoint) < 2 {
+		return false
+	}
+	shell := path.Base(entrypoint[0])
+	switch shell {
+	case "sh", "ash", "bash", "dash", "ksh", "zsh":
+	default:
+		return false
+	}
+
+	hasCommand := false
+	for i := 1; i < len(entrypoint); i++ {
+		arg := entrypoint[i]
+		switch {
+		case arg == "--":
+			return hasCommand && i == len(entrypoint)-1
+		case !strings.HasPrefix(arg, "-"):
+			// The entrypoint already supplies a script or file.
+			return false
+		case shell == "bash" && (arg == "--rcfile" || arg == "--init-file"):
+			i++ // Skip the startup file path.
+			continue
+		case strings.HasPrefix(arg, "--"):
+			continue
+		}
+		if strings.Contains(arg, "c") {
+			hasCommand = true
+		}
+		// -o and -O take an option name, as in bash -o pipefail -c.
+		if strings.HasSuffix(arg, "o") || strings.HasSuffix(arg, "O") {
+			i++
+		}
+	}
+
+	return hasCommand
 }
 
 // parseVolume parses a Docker Compose volume string
@@ -405,34 +545,13 @@ func composeToMachineConfig(mConfig *fly.MachineConfig, compose *ComposeFile, ro
 		}
 
 		// Handle compose-specific entrypoint/command if specified
-		if service.Entrypoint != nil {
-			switch ep := service.Entrypoint.(type) {
-			case string:
-				container.EntrypointOverride = []string{ep}
-			case []any:
-				epSlice := make([]string, 0, len(ep))
-				for _, e := range ep {
-					if str, ok := e.(string); ok {
-						epSlice = append(epSlice, str)
-					}
-				}
-				container.EntrypointOverride = epSlice
-			}
+		container.EntrypointOverride, err = parseCommand(service.Entrypoint, nil)
+		if err != nil {
+			return fmt.Errorf("failed to parse entrypoint for service '%s': %w", serviceName, err)
 		}
-
-		if service.Command != nil {
-			switch cmd := service.Command.(type) {
-			case string:
-				container.CmdOverride = []string{cmd}
-			case []any:
-				cmdSlice := make([]string, 0, len(cmd))
-				for _, c := range cmd {
-					if str, ok := c.(string); ok {
-						cmdSlice = append(cmdSlice, str)
-					}
-				}
-				container.CmdOverride = cmdSlice
-			}
+		container.CmdOverride, err = parseCommand(service.Command, container.EntrypointOverride)
+		if err != nil {
+			return fmt.Errorf("failed to parse command for service '%s': %w", serviceName, err)
 		}
 
 		// If no entrypoint/command specified in compose, let container use image defaults

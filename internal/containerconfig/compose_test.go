@@ -125,6 +125,62 @@ func TestComposeEnvironmentForms(t *testing.T) {
 	}
 }
 
+func TestComposeCommandForms(t *testing.T) {
+	for _, tt := range []struct {
+		name, yaml          string
+		entrypoint, command []string
+		wantErr             string
+	}{
+		{name: "string command", yaml: `command: redis-server  --appendonly yes`, command: []string{"redis-server", "--appendonly", "yes"}},
+		{name: "folded command", yaml: "command: >\n      echo a\n      b\n", command: []string{"echo", "a", "b"}},
+		{name: "quoted entrypoint", yaml: `entrypoint: sh -c "a && b"`, entrypoint: []string{"sh", "-c", "a && b"}},
+		{name: "lists", yaml: `{entrypoint: ["sh", "-c"], command: ["echo 'a b'", ""]}`, entrypoint: []string{"sh", "-c"}, command: []string{"echo 'a b'", ""}},
+		{name: "hash in command", yaml: `command: 'server --color #ff8800 --port 8080'`, command: []string{"server", "--color", "#ff8800", "--port", "8080"}},
+		{name: "hash in entrypoint", yaml: `entrypoint: 'server --color #ff8800 --port 8080'`, entrypoint: []string{"server", "--color", "#ff8800", "--port", "8080"}},
+		{name: "literal separators in command", yaml: `command: 'tool a&b | cat'`, command: []string{"tool", "a&b", "|", "cat"}},
+		{name: "literal separators in entrypoint", yaml: `entrypoint: 'tool a;b <in 2>out'`, entrypoint: []string{"tool", "a;b", "<in", "2>out"}},
+		{name: "shell script", yaml: `{entrypoint: ["/bin/sh", "-c"], command: 'echo ready && echo serving'}`, entrypoint: []string{"/bin/sh", "-c"}, command: []string{"echo ready && echo serving"}},
+		{name: "env shell", yaml: `{entrypoint: ["/usr/bin/env", "sh", "-c"], command: 'echo ready && echo serving'}`, entrypoint: []string{"/usr/bin/env", "sh", "-c"}, command: []string{"echo ready && echo serving"}},
+		{name: "env split string", yaml: `{entrypoint: ["env", "-S", "sh -c"], command: 'echo ready && echo serving'}`, entrypoint: []string{"env", "-S", "sh -c"}, command: []string{"echo ready && echo serving"}},
+		{name: "env escaped separator", yaml: `{entrypoint: ["env", "-S", 'sh\_-c'], command: 'echo ready'}`, entrypoint: []string{"env", "-S", `sh\_-c`}, command: []string{"echo ready"}},
+		{name: "env escaped separator with script", yaml: `{entrypoint: ["env", "-S", 'sh\_-c\_echo'], command: 'one two'}`, entrypoint: []string{"env", "-S", `sh\_-c\_echo`}, command: []string{"one", "two"}},
+		{name: "env attached split string", yaml: `{entrypoint: ["env", "-iSsh -c # start"], command: 'echo ready'}`, entrypoint: []string{"env", "-iSsh -c # start"}, command: []string{"echo ready"}},
+		{name: "env split string with trailing flags", yaml: `{entrypoint: 'env --split-string=bash -ec', command: 'echo ready'}`, entrypoint: []string{"env", "--split-string=bash", "-ec"}, command: []string{"echo ready"}},
+		{name: "env split string with script", yaml: `{entrypoint: ["env", "-S", "sh -c", "echo ok"], command: 'one two'}`, entrypoint: []string{"env", "-S", "sh -c", "echo ok"}, command: []string{"one", "two"}},
+		{name: "busybox shell", yaml: `{entrypoint: ["busybox", "sh", "-c"], command: 'echo ready && echo serving'}`, entrypoint: []string{"busybox", "sh", "-c"}, command: []string{"echo ready && echo serving"}},
+		{name: "env with options and assignment", yaml: `{entrypoint: 'env -i -u HOME MODE=test /bin/busybox ash -ec', command: 'echo ready'}`, entrypoint: []string{"env", "-i", "-u", "HOME", "MODE=test", "/bin/busybox", "ash", "-ec"}, command: []string{"echo ready"}},
+		{name: "env inline option", yaml: `{entrypoint: 'env --chdir=/app -- sh -c', command: 'echo ready'}`, entrypoint: []string{"env", "--chdir=/app", "--", "sh", "-c"}, command: []string{"echo ready"}},
+		{name: "shell name as argument", yaml: `{entrypoint: 'env echo sh -c', command: 'one two'}`, entrypoint: []string{"env", "echo", "sh", "-c"}, command: []string{"one", "two"}},
+		{name: "shell flags", yaml: `{entrypoint: 'bash -lc', command: 'echo "$HOME" | cat'}`, entrypoint: []string{"bash", "-lc"}, command: []string{`echo "$HOME" | cat`}},
+		{name: "shell option value", yaml: `{entrypoint: ["bash", "-o", "pipefail", "-c"], command: "echo a | cat"}`, entrypoint: []string{"bash", "-o", "pipefail", "-c"}, command: []string{"echo a | cat"}},
+		{name: "bash rcfile", yaml: `{entrypoint: ["bash", "--rcfile", "/dev/null", "-c"], command: "echo ready"}`, entrypoint: []string{"bash", "--rcfile", "/dev/null", "-c"}, command: []string{"echo ready"}},
+		{name: "bash init file", yaml: `{entrypoint: '/bin/bash --init-file /dev/null -c', command: "echo ready"}`, entrypoint: []string{"/bin/bash", "--init-file", "/dev/null", "-c"}, command: []string{"echo ready"}},
+		{name: "end of shell options", yaml: `{entrypoint: ["sh", "-c", "--"], command: "echo ready"}`, entrypoint: []string{"sh", "-c", "--"}, command: []string{"echo ready"}},
+		{name: "shell without command flag", yaml: `{entrypoint: ["bash", "--norc"], command: "run.sh --help"}`, entrypoint: []string{"bash", "--norc"}, command: []string{"run.sh", "--help"}},
+		{name: "script already supplied", yaml: `{entrypoint: ["sh", "-c", "echo ok"], command: 'one two'}`, entrypoint: []string{"sh", "-c", "echo ok"}, command: []string{"one", "two"}},
+		{name: "non-shell flag", yaml: `{entrypoint: ["server", "-c"], command: 'config.yml --verbose'}`, entrypoint: []string{"server", "-c"}, command: []string{"config.yml", "--verbose"}},
+		{name: "empty", yaml: `{entrypoint: "", command: []}`, entrypoint: []string{}, command: []string{}},
+		{name: "unbalanced command", yaml: `command: echo "a`, wantErr: "failed to parse command for service 'web'"},
+		{name: "unbalanced entrypoint", yaml: `entrypoint: echo 'a`, wantErr: "failed to parse entrypoint for service 'web'"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var service ComposeService
+			require.NoError(t, yaml.Unmarshal([]byte(tt.yaml), &service))
+			service.Image = "redis"
+			var m fly.MachineConfig
+			err := composeToMachineConfig(&m, &ComposeFile{Services: map[string]ComposeService{"web": service}}, projectfile.Directory{}, "")
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, m.Containers, 1)
+			require.Equal(t, tt.entrypoint, m.Containers[0].EntrypointOverride)
+			require.Equal(t, tt.command, m.Containers[0].CmdOverride)
+		})
+	}
+}
+
 func TestParseComposeRestartPolicy(t *testing.T) {
 	tests := []struct {
 		name    string
