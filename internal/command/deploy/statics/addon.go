@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"io"
 	"strconv"
-	"strings"
 
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/gql"
@@ -115,21 +114,8 @@ func (deployer *DeployerState) ensureBucketCreated(ctx context.Context) (tokeniz
 		Out:    io.Discard,
 		ErrOut: io.Discard,
 	})
+	// Even a refused create can issue a key. Don't try a second bucket name.
 	ext, err := extensions.ProvisionExtension(extCtx, params)
-	if err != nil {
-		// If the extension name is taken, try again, haikunating the name.
-		// If that fails too, return the original error. Otherwise, continue successfully
-		if strings.Contains(err.Error(), "already exists for app") ||
-			strings.Contains(err.Error(), "unavailable for creation") {
-			extName = fmt.Sprintf("%s-%s", *params.OverrideName, haikunator.Haikunator().String())
-			params.OverrideName = &extName
-			newExt, newErr := extensions.ProvisionExtension(extCtx, params)
-			if newErr == nil {
-				ext = newExt
-				err = nil
-			}
-		}
-	}
 	if err != nil {
 		return "", err
 	}

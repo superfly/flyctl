@@ -15,6 +15,8 @@ import (
 )
 
 func TestCreateTigrisBucketRetries(t *testing.T) {
+	const taken = "Validation failed: Name has already been taken"
+
 	for _, tc := range []struct {
 		message string
 		status  int
@@ -22,10 +24,12 @@ func TestCreateTigrisBucketRetries(t *testing.T) {
 	}{
 		{"service unavailable", http.StatusServiceUnavailable, false},
 		{"The add-on provider is unavailable right now. Please try again in a few minutes.", http.StatusOK, false},
-		{"Name has already been taken", http.StatusOK, true},
-		{"The requested bucket maybe recently deleted and unavailable for creation yet.", http.StatusOK, true},
+		{"The requested bucket maybe recently deleted and unavailable for creation yet.", http.StatusOK, false},
+		{"Name has already been taken", http.StatusOK, false},
+		{taken, http.StatusBadGateway, false},
+		{taken, http.StatusOK, true},
 	} {
-		t.Run(tc.message, func(t *testing.T) {
+		t.Run(fmt.Sprintf("%d %s", tc.status, tc.message), func(t *testing.T) {
 			var mu sync.Mutex
 			var names []string
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -50,7 +54,7 @@ func TestCreateTigrisBucketRetries(t *testing.T) {
 					names = append(names, req.Variables.Input.Name)
 					if len(names) == 1 {
 						w.WriteHeader(tc.status)
-						fmt.Fprintf(w, `{"errors":[{"message":%q}]}`, tc.message)
+						fmt.Fprintf(w, `{"errors":[{"message":%q,"path":["createAddOn"],"extensions":{"code":"UNPROCESSABLE"}}]}`, tc.message)
 						return
 					}
 					fmt.Fprint(w, `{"data":{"createAddOn":{"addOn":{"name":"demo-postgres-1"}}}}`)
@@ -71,8 +75,8 @@ func TestCreateTigrisBucketRetries(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, []string{"demo-postgres", "demo-postgres-1"}, names)
 			} else {
-				require.ErrorContains(t, err, tc.message)
 				require.Equal(t, []string{"demo-postgres"}, names)
+				require.ErrorContains(t, err, tc.message)
 			}
 		})
 	}
