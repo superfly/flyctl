@@ -192,11 +192,7 @@ func parseCommand(command any, entrypoint []string) ([]string, error) {
 		if shellExpectsScript(entrypoint) {
 			return []string{v}, nil
 		}
-		// Without a shell, separators are literal arguments or parts of words.
-		var parser shellwords.Parser
-		parser.SetExcludeSeparators(';', '&', '|', '<', '>')
-
-		return parser.Parse(v)
+		return splitCommandWords(v, false)
 	case []any:
 		args := make([]string, 0, len(v))
 		for _, arg := range v {
@@ -211,10 +207,23 @@ func parseCommand(command any, entrypoint []string) ([]string, error) {
 	}
 }
 
+func splitCommandWords(s string, comments bool) ([]string, error) {
+	// Without a shell, separators are literal arguments or parts of words.
+	parser := shellwords.Parser{ParseComment: comments}
+	parser.SetExcludeSeparators(';', '&', '|', '<', '>')
+
+	return parser.Parse(s)
+}
+
 // env takes options and NAME=value assignments before the command.
 func envCommand(args []string) []string {
 	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
-		opt, _, inline := strings.Cut(args[0], "=")
+		opt, value, inline := strings.Cut(args[0], "=")
+		// Short options can carry the split string directly, as in -Ssh.
+		if strings.HasPrefix(args[0], "-S") || strings.HasPrefix(args[0], "-iS") {
+			_, value, _ = strings.Cut(args[0], "S")
+			opt, inline = "-S", value != ""
+		}
 		args = args[1:]
 		if opt == "--" {
 			break
@@ -225,8 +234,24 @@ func envCommand(args []string) []string {
 			if !inline && len(args) > 0 {
 				args = args[1:]
 			}
+		case "-S", "--split-string":
+			if !inline {
+				if len(args) == 0 {
+					return nil
+				}
+				value, args = args[0], args[1:]
+			}
+			// Inspect static words only. Leave variable expansion and
+			// env-specific escapes to the container.
+			if strings.ContainsAny(value, "$\\") {
+				return nil
+			}
+			words, err := splitCommandWords(value, true)
+			if err != nil {
+				return nil
+			}
+			args = append(words, args...)
 		default:
-			// Other options like -S can change the command itself.
 			return nil
 		}
 	}
