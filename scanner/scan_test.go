@@ -489,3 +489,12 @@ func TestDjangoEntrypointOutsideWorkingDirectory(t *testing.T) {
 	require.NotNil(t, si)
 	assert.Contains(t, string(sourceFile(t, si, "Dockerfile")), "project.wsgi")
 }
+
+func TestDjangoCeleryInSingleLetterPackage(t *testing.T) {
+	si := scanFiles(t, map[string]string{
+		"requirements.txt": "Django==5.0\ncelery\n",
+		"a/settings.py":    "",
+	})
+	require.NotNil(t, si)
+	assert.Equal(t, "celery -A a worker --loglevel=INFO", si.Processes["celery"])
+}
