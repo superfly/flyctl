@@ -49,10 +49,10 @@ RUN pip install uv
 COPY pyproject.toml /code/
 RUN uv pip install --system --no-cache -r pyproject.toml
 {{ else -}}
-COPY requirements.txt /tmp/requirements.txt
+COPY {{ .requirementsFile }} /tmp/{{ .requirementsFile }}
 RUN set -ex && \
     pip install --upgrade pip && \
-    pip install -r /tmp/requirements.txt && \
+    pip install -r /tmp/{{ .requirementsFile }} && \
     rm -rf /root/.cache/
 {{ end -}}
 

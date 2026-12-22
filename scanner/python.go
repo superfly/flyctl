@@ -355,13 +355,22 @@ func configPipfile(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
 	return intoSource(cfg)
 }
 
-func configRequirements(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
-	filename := "requirements.txt"
-	if !checksPass(sourceDir, fileExists(filename)) {
-		filename = "requirements.in"
-		if !checksPass(sourceDir, fileExists(filename)) {
-			return nil, nil
+var pythonRequirementsFiles = []string{"requirements.txt", "requirements.in"}
+
+func pythonRequirementsFile(sourceDir string) string {
+	for _, filename := range pythonRequirementsFiles {
+		if checksPass(sourceDir, fileExists(filename)) {
+			return filename
 		}
+	}
+
+	return ""
+}
+
+func configRequirements(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
+	filename := pythonRequirementsFile(sourceDir)
+	if filename == "" {
+		return nil, nil
 	}
 	terminal.Info("Detected " + filename)
 	deps, err := readPythonRequirements(filepath.Join(sourceDir, filename))

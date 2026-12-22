@@ -23,10 +23,6 @@ import (
 func configureDjango(sourceDir string, config *ScannerConfig) (*SourceInfo, error) {
 	// Choose the dependency file once. The Dockerfile, Python version,
 	// services and start command must all describe the same installation.
-	requirements, err := djangoRequirements(sourceDir, "requirements.txt")
-	if err != nil {
-		return nil, err
-	}
 	pipfile, err := djangoRequirements(sourceDir, "Pipfile")
 	if err != nil {
 		return nil, err
@@ -34,6 +30,15 @@ func configureDjango(sourceDir string, config *ScannerConfig) (*SourceInfo, erro
 	project, err := djangoRequirements(sourceDir, "pyproject.toml")
 	if err != nil {
 		return nil, err
+	}
+	// Use requirements.in only as a fallback to existing Django installers.
+	filename := pythonRequirementsFile(sourceDir)
+	var requirements *djangoDeps
+	if filename == "requirements.txt" || (filename == "requirements.in" && pipfile == nil && project == nil) {
+		requirements, err = djangoRequirements(sourceDir, filename)
+		if err != nil {
+			return nil, err
+		}
 	}
 	vars := make(map[string]any)
 	var deps *djangoDeps
@@ -49,6 +54,7 @@ func configureDjango(sourceDir string, config *ScannerConfig) (*SourceInfo, erro
 		vars["poetryUnlocked"] = true
 	case requirements != nil:
 		deps = requirements
+		vars["requirementsFile"] = filename
 	case pipfile != nil:
 		deps = pipfile
 		vars["pipenvUnlocked"] = true
@@ -263,7 +269,7 @@ Optionally, you can use django.core.management.utils.get_random_secret_key() to 
 		s.ReleaseCmd = "python manage.py migrate --noinput"
 		s.DatabaseDesired = DatabaseKindPostgres
 
-		// Only the requirements.txt path has opted into automatic deployment
+		// Only the pip requirements path has opted into automatic deployment
 		// with a database URL reader. Don't take one from a stale file.
 		if deps != requirements || (!deps.has("django-environ") && !deps.has("dj-database-url")) {
 			s.SkipDeploy = true
@@ -363,7 +369,7 @@ func djangoRequirements(dir, filename string) (*djangoDeps, error) {
 	}
 	d := &djangoDeps{path: filepath.Join(dir, filename)}
 	var err error
-	if filename == "requirements.txt" {
+	if slices.Contains(pythonRequirementsFiles, filename) {
 		d.requirements, err = readPythonRequirements(d.path)
 	} else {
 		d.requirements, d.legacyPoetry, err = readPythonTOMLRequirements(d.path)
@@ -371,12 +377,19 @@ func djangoRequirements(dir, filename string) (*djangoDeps, error) {
 	if err != nil || !d.has("django") {
 		return nil, err
 	}
+	// An input file lists direct dependencies. An add-on such as
+	// django-environ alone shouldn't turn a FastAPI project into Django.
+	if filename == "requirements.in" && !slices.ContainsFunc(d.requirements, func(dep string) bool {
+		return pythonDepName(dep) == "django"
+	}) {
+		return nil, nil
+	}
 
 	return d, nil
 }
 
 // djangoRequiredPython returns the Django major version that depsFile (the
-// requirements.txt, pyproject.toml or Pipfile the image installs from) asks
+// pip requirements file, pyproject.toml or Pipfile the image installs from) asks
 // for, and the oldest Python that version can be installed on.
 //
 // The Python is nil unless the file has exactly one plain Django requirement
@@ -387,7 +400,7 @@ func djangoRequirements(dir, filename string) (*djangoDeps, error) {
 func djangoRequiredPython(depsFile string) (string, *semver.Version) {
 	var specs []string
 	var ok bool
-	if filepath.Base(depsFile) == "requirements.txt" {
+	if slices.Contains(pythonRequirementsFiles, filepath.Base(depsFile)) {
 		specs, ok = djangoRequirementsTxtSpecs(depsFile)
 	} else {
 		specs, ok = djangoTomlSpecs(depsFile)

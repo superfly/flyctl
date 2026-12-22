@@ -80,6 +80,9 @@ func TestScanDetectsFamily(t *testing.T) {
 		{name: "Deno", files: map[string]string{"deno.json": "{}\n"}, wantFamily: "Deno", wantPort: 8080},
 		{name: "static", files: map[string]string{"index.html": "<h1>hi</h1>\n"}, wantFamily: "Static", wantPort: 8080},
 		{name: "Django", files: map[string]string{"requirements.txt": django}, wantFamily: "Django", wantPort: 8000},
+		{name: "ignored Django input beside compiled requirements", files: map[string]string{"requirements.txt": "fastapi[standard]\n", "requirements.in": django}, wantFamily: "FastAPI", wantPort: 8000},
+		{name: "Windows-only Django in requirements.in", files: map[string]string{"requirements.in": "fastapi[standard]\nDjango; sys_platform == 'win32'\n"}, wantFamily: "FastAPI", wantPort: 8000},
+		{name: "Django addon alone in requirements.in", files: map[string]string{"requirements.in": "fastapi[standard]\ndjango-environ\n"}, wantFamily: "FastAPI", wantPort: 8000},
 		{name: "Bridgetown", files: map[string]string{"Gemfile": "gem 'bridgetown'\n"}, wantFamily: "Bridgetown"},
 		{name: "Lucky", files: map[string]string{"shard.yml": "dependencies:\n  lucky:\n"}, wantFamily: "Lucky"},
 
@@ -198,6 +201,7 @@ func TestScanDjangoLocalPythonTooOldForDjango(t *testing.T) {
 	}{
 		{name: "Django 6 on 3.9", local: "3.9.6", files: map[string]string{"requirements.txt": "Django==6.0\n"}, wantFrom: "3.12", wantWarn: true},
 		{name: "Django 6 on 3.11", local: "3.11.9", files: map[string]string{"requirements.txt": "Django==6.1.4\n"}, wantFrom: "3.12", wantWarn: true},
+		{name: "Django 6 in requirements.in", local: "3.11.9", files: map[string]string{"requirements.in": "Django==6.0\n"}, wantFrom: "3.12", wantWarn: true},
 		{name: "Django 6 on 3.13", local: "3.13.1", files: map[string]string{"requirements.txt": "Django==6.0\n"}, wantFrom: "3.13"},
 		{name: "Django 5 on 3.9", local: "3.9.6", files: map[string]string{"requirements.txt": "asgiref==3.8.1\ndjango~=5.1\n"}, wantFrom: "3.12", wantWarn: true},
 		{name: "Django 5 on 3.10", local: "3.10.12", files: map[string]string{"requirements.txt": "Django==5.2\n"}, wantFrom: "3.10"},

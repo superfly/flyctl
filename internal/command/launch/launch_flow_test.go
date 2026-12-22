@@ -564,6 +564,33 @@ func TestDjangoDockerignore(t *testing.T) {
 	}
 }
 
+func TestDjangoRequirementsIn(t *testing.T) {
+	files := map[string]string{
+		"requirements.in": "Django==5.2\ngunicorn\npsycopg[binary]\ndj-database-url\nboto3; sys_platform == 'win32'\n",
+		"manage.py":       "",
+		"demo/wsgi.py":    "",
+	}
+	res, err := newManifestEnv().buildManifestFrom(t, "my-app", files, "--yes")
+	require.NoError(t, err)
+	p := res.manifest.Plan
+	assert.Equal(t, "Django", p.ScannerFamily)
+	assert.Equal(t, 8000, p.HttpServicePort)
+	assert.NotNil(t, p.Postgres.FlyPostgres)
+	assert.Nil(t, p.ObjectStorage.TigrisObjectStorage)
+	assert.False(t, res.cache.sourceInfo.SkipDeploy)
+
+	res, _, err = newManifestEnv().launchFrom(t, files, "--yes", "--no-create-app")
+	require.NoError(t, err)
+	dockerfile, err := os.ReadFile(filepath.Join(res.dir, "Dockerfile"))
+	require.NoError(t, err)
+	assert.Contains(t, string(dockerfile), "COPY requirements.in /tmp/requirements.in")
+	assert.Contains(t, string(dockerfile), "pip install -r /tmp/requirements.in")
+	assert.Contains(t, string(dockerfile), "demo.wsgi")
+	cfg := loadFlyToml(t, res.dir)
+	require.NotNil(t, cfg.Deploy)
+	assert.Equal(t, "python manage.py migrate --noinput", cfg.Deploy.ReleaseCommand)
+}
+
 func TestDjangoLaunchArtifacts(t *testing.T) {
 	for _, tc := range []struct {
 		name               string
@@ -579,6 +606,7 @@ func TestDjangoLaunchArtifacts(t *testing.T) {
 		{name: "legacy Poetry without lock", args: []string{"--yes"}, pyproject: "[tool.poetry]\nname = 'demo'\nversion = '0.1.0'\n[tool.poetry.dependencies]\npython = '^3.12'\ndjango = '^5.1'\n", install: "poetry install --only main --no-root --no-interaction", port: "8000"},
 		{name: "plain project metadata", args: []string{"--yes"}, install: "uv pip install --system --no-cache -r pyproject.toml", port: "8000"},
 		{name: "PEP 621 with uv lock", args: []string{"--yes"}, extra: map[string]string{"uv.lock": ""}, install: "uv sync --frozen --no-install-project --no-dev", port: "8000"},
+		{name: "requirements.in does not override a locked project", args: []string{"--yes"}, extra: map[string]string{"uv.lock": "", "requirements.in": "django\n"}, install: "uv sync --frozen --no-install-project --no-dev", port: "8000"},
 		{name: "PEP 621 with Poetry settings and uv lock", args: []string{"--yes"}, pyproject: "[project] # package metadata\nname = 'demo'\ndependencies = ['django']\n[tool.poetry]\npackage-mode = false\n", extra: map[string]string{"uv.lock": ""}, install: "uv sync --frozen --no-install-project --no-dev", port: "8000"},
 		{name: "unlocked Pipfile does not mask project metadata", args: []string{"--yes"}, extra: map[string]string{"Pipfile": "[packages]\nrequests = '*'\n"}, install: "uv pip install --system --no-cache -r pyproject.toml", port: "8000"},
 		{name: "locked Pipfile does not mask project metadata", args: []string{"--yes"}, extra: map[string]string{"Pipfile": "[packages]\nrequests = '*'\n", "Pipfile.lock": "{}"}, install: "uv pip install --system --no-cache -r pyproject.toml", port: "8000"},
