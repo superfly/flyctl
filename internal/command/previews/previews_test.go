@@ -56,6 +56,7 @@ func settings() *uiex.PreviewSettings {
 	return &uiex.PreviewSettings{
 		Enabled: true, Repository: &repo, PublicRepository: &public,
 		PublicURLs: true, MaxRunning: 10, DefaultMaxRunning: 5,
+		Trigger: uiex.PreviewTriggerAll,
 	}
 }
 
@@ -78,6 +79,7 @@ Previews:     on
 URLs:         public (anyone with the link)
 Forks:        not built
 Max running:  10 (default 5)
+Trigger:      every pull request
 `, r.stdout)
 
 	r = run(t, client, "--json")
@@ -86,6 +88,23 @@ Max running:  10 (default 5)
 	require.NoError(t, json.Unmarshal([]byte(r.stdout), &got))
 	assert.Equal(t, "acme/web", got["repository"])
 	assert.Equal(t, 10.0, got["max_running"])
+}
+
+func TestShowSettingsWithALabelTrigger(t *testing.T) {
+	s := settings()
+	s.Trigger, s.Label = uiex.PreviewTriggerLabel, ptr("preview")
+	client := &mock.UiexClient{GetPreviewSettingsFunc: func(context.Context, string) (*uiex.PreviewSettings, error) { return s, nil }}
+
+	r := run(t, client)
+	require.NoError(t, r.err)
+	assert.Contains(t, r.stdout, "Max running:  10 (default 5)\nTrigger:      pull requests labeled \"preview\"\n")
+
+	r = run(t, client, "--json")
+	require.NoError(t, r.err)
+	var got map[string]any
+	require.NoError(t, json.Unmarshal([]byte(r.stdout), &got))
+	assert.Equal(t, "label", got["trigger"])
+	assert.Equal(t, "preview", got["label"])
 }
 
 func TestShowSettingsOffAndWithoutRepository(t *testing.T) {
@@ -116,6 +135,9 @@ func TestUpdateSettings(t *testing.T) {
 		{"limit", []string{"--max-running", "3"}, `{"max_running":3}`},
 		{"default limit", []string{"--max-running", "default"}, `{"max_running":null}`},
 		{"several", []string{"--enable", "--public-urls", "--max-running", "2"}, `{"enabled":true,"public_urls":true,"max_running":2}`},
+		{"label trigger", []string{"--trigger", "label", "--label", " preview "}, `{"trigger":"label","label":"preview"}`},
+		{"every pull request", []string{"--trigger", "all"}, `{"trigger":"all"}`},
+		{"label only", []string{"--label", "needs preview"}, `{"label":"needs preview"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var sent uiex.PreviewSettingsUpdate
@@ -148,6 +170,25 @@ func TestUpdateSettingsRefusesBadLimits(t *testing.T) {
 	for _, value := range []string{"0", "-1", "two", "1.5"} {
 		r := run(t, client, "--max-running", value)
 		assert.EqualError(t, r.err, `--max-running is a positive number, or "default"`, value)
+	}
+}
+
+func TestUpdateSettingsRefusesBadTriggers(t *testing.T) {
+	client := &mock.UiexClient{
+		UpdatePreviewSettingsFunc: func(context.Context, string, uiex.PreviewSettingsUpdate) (*uiex.PreviewSettings, error) {
+			t.Fatal("no request for a bad trigger or label")
+			return nil, nil
+		},
+	}
+
+	for _, value := range []string{"", "labels", "ALL"} {
+		r := run(t, client, "--trigger", value)
+		assert.EqualError(t, r.err, `--trigger is "all" or "label"`, value)
+	}
+
+	for _, value := range []string{"", "  "} {
+		r := run(t, client, "--trigger", "label", "--label", value)
+		assert.EqualError(t, r.err, "--label needs a label name", value)
 	}
 }
 

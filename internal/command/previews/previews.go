@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -57,8 +58,12 @@ func newSettings() *cobra.Command {
 off, which removes every open preview. --public-urls opens the previews' URLs to
 anyone with the link, running previews included; --public-urls=false puts them
 back behind your Fly.io login. --max-running sets how many previews run at once,
-and --max-running default goes back to the organization's default. Both need
-previews on.`
+and --max-running default goes back to the organization's default.
+
+--trigger label previews only pull requests carrying the label set with --label
+(matched case-insensitively), and --trigger all goes back to every pull request.
+A pull request with a preview keeps it until it closes, label or not. All of
+these need previews on.`
 	)
 
 	cmd := command.New("settings", short, long, runSettings, command.RequireSession, command.RequireAppName)
@@ -67,6 +72,8 @@ previews on.`
   fly previews settings --enable
   fly previews settings --public-urls --max-running 10
   fly previews settings --max-running default
+  fly previews settings --trigger label --label preview
+  fly previews settings --trigger all
   fly previews settings --disable --yes`
 
 	flag.Add(cmd,
@@ -78,6 +85,8 @@ previews on.`
 		flag.Bool{Name: "disable", Description: "Turn previews off, removing every open preview"},
 		flag.Bool{Name: "public-urls", Description: "Open preview URLs to anyone with the link (--public-urls=false to require a Fly.io login)"},
 		flag.String{Name: "max-running", Description: "How many previews run at once: a positive number, or \"default\""},
+		flag.String{Name: "trigger", Description: "Which pull requests get a preview: \"all\", or \"label\" for those carrying --label"},
+		flag.String{Name: "label", Description: "The GitHub label a pull request needs when --trigger is \"label\""},
 	)
 	cmd.MarkFlagsMutuallyExclusive("enable", "disable")
 
@@ -151,6 +160,24 @@ func settingsUpdate(ctx context.Context) (*uiex.PreviewSettingsUpdate, error) {
 		changed = true
 	}
 
+	if flag.IsSpecified(ctx, "trigger") {
+		value := flag.GetString(ctx, "trigger")
+		if value != uiex.PreviewTriggerAll && value != uiex.PreviewTriggerLabel {
+			return nil, fmt.Errorf("--trigger is \"all\" or \"label\"")
+		}
+		update.Trigger = &value
+		changed = true
+	}
+
+	if flag.IsSpecified(ctx, "label") {
+		value := strings.TrimSpace(flag.GetString(ctx, "label"))
+		if value == "" {
+			return nil, fmt.Errorf("--label needs a label name")
+		}
+		update.Label = &value
+		changed = true
+	}
+
 	if !changed {
 		return nil, nil
 	}
@@ -203,6 +230,17 @@ func printSettings(io *iostreams.IOStreams, appName string, s *uiex.PreviewSetti
 		limit += fmt.Sprintf(" (default %d)", s.DefaultMaxRunning)
 	}
 	fmt.Fprintf(io.Out, "Max running:  %s\n", limit)
+
+	switch s.Trigger {
+	case uiex.PreviewTriggerLabel:
+		label := ""
+		if s.Label != nil {
+			label = *s.Label
+		}
+		fmt.Fprintf(io.Out, "Trigger:      pull requests labeled %q\n", label)
+	case uiex.PreviewTriggerAll:
+		fmt.Fprintln(io.Out, "Trigger:      every pull request")
+	}
 }
 
 func visibility(public *bool) string {

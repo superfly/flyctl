@@ -29,7 +29,20 @@ type PreviewSettings struct {
 	// limit when the app sets none.
 	MaxRunning        int `json:"max_running"`
 	DefaultMaxRunning int `json:"default_max_running"`
+	// Trigger says which pull requests start a preview: PreviewTriggerAll, or
+	// PreviewTriggerLabel for only those carrying Label.
+	Trigger string `json:"trigger"`
+	// Label is the label a pull request needs when Trigger is
+	// PreviewTriggerLabel, matched case-insensitively. It may be kept while
+	// Trigger is PreviewTriggerAll.
+	Label *string `json:"label"`
 }
+
+// The values of PreviewSettings.Trigger.
+const (
+	PreviewTriggerAll   = "all"
+	PreviewTriggerLabel = "label"
+)
 
 // PreviewSettingsUpdate changes the settings it names and keeps the others.
 type PreviewSettingsUpdate struct {
@@ -39,6 +52,10 @@ type PreviewSettingsUpdate struct {
 	// and wins over MaxRunning.
 	MaxRunning        *int
 	DefaultMaxRunning bool
+	// Trigger is PreviewTriggerAll or PreviewTriggerLabel. PreviewTriggerLabel
+	// needs a label, given in Label or already set.
+	Trigger *string
+	Label   *string
 }
 
 func (u PreviewSettingsUpdate) MarshalJSON() ([]byte, error) {
@@ -54,6 +71,12 @@ func (u PreviewSettingsUpdate) MarshalJSON() ([]byte, error) {
 		body["max_running"] = nil
 	case u.MaxRunning != nil:
 		body["max_running"] = *u.MaxRunning
+	}
+	if u.Trigger != nil {
+		body["trigger"] = *u.Trigger
+	}
+	if u.Label != nil {
+		body["label"] = *u.Label
 	}
 
 	return json.Marshal(body)

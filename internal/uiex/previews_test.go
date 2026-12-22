@@ -16,7 +16,8 @@ import (
 )
 
 const previewSettingsJSON = `{"data":{"enabled":true,"repository":"acme/web","public_repository":false,
-	"allow_forks":false,"public_urls":true,"max_running":10,"default_max_running":5}}`
+	"allow_forks":false,"public_urls":true,"max_running":10,"default_max_running":5,
+	"trigger":"label","label":"preview"}}`
 
 func TestGetPreviewSettings(t *testing.T) {
 	ctx, client := newLaunchChecksTestClient(t, func(w http.ResponseWriter, r *http.Request) {
@@ -33,10 +34,12 @@ func TestGetPreviewSettings(t *testing.T) {
 	assert.True(t, settings.PublicURLs)
 	assert.Equal(t, 10, settings.MaxRunning)
 	assert.Equal(t, 5, settings.DefaultMaxRunning)
+	assert.Equal(t, PreviewTriggerLabel, settings.Trigger)
+	assert.Equal(t, "preview", *settings.Label)
 }
 
 func TestUpdatePreviewSettingsSendsOnlyWhatChanges(t *testing.T) {
-	yes, three := true, 3
+	yes, three, label, all, name := true, 3, PreviewTriggerLabel, PreviewTriggerAll, "preview"
 
 	for _, tc := range []struct {
 		name   string
@@ -46,6 +49,9 @@ func TestUpdatePreviewSettingsSendsOnlyWhatChanges(t *testing.T) {
 		{"enable", PreviewSettingsUpdate{Enabled: &yes}, `{"enabled":true}`},
 		{"public URLs and a limit", PreviewSettingsUpdate{PublicURLs: &yes, MaxRunning: &three}, `{"public_urls":true,"max_running":3}`},
 		{"default limit", PreviewSettingsUpdate{DefaultMaxRunning: true, MaxRunning: &three}, `{"max_running":null}`},
+		{"label trigger", PreviewSettingsUpdate{Trigger: &label, Label: &name}, `{"trigger":"label","label":"preview"}`},
+		{"every pull request", PreviewSettingsUpdate{Trigger: &all}, `{"trigger":"all"}`},
+		{"label only", PreviewSettingsUpdate{Label: &name}, `{"label":"preview"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx, client := newLaunchChecksTestClient(t, func(w http.ResponseWriter, r *http.Request) {
