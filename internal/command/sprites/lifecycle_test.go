@@ -178,7 +178,7 @@ func TestKeepAwake(t *testing.T) {
 	assert.Equal(t, "POST /v1/sprites/dev/keep-awake", api.requests[1])
 	assert.JSONEq(t, `{"duration_ms":1800000}`, api.bodies[1])
 	assert.Contains(t, e.out.String(), "Sprite dev stays awake until")
-	assert.Contains(t, e.out.String(), "it stops after 30s idle")
+	assert.Contains(t, e.out.String(), "it goes idle after 30s without activity")
 
 	e = newEnv(t, newKeepAwake(), "dev", "--release", "--json")
 	require.NoError(t, runKeepAwake(e.ctx, testSession(api)))
@@ -202,7 +202,7 @@ func TestKeepAwakeShowsTheHold(t *testing.T) {
 	require.NoError(t, runKeepAwake(e.ctx, testSession(api)))
 	assert.Equal(t, []string{"GET /v1/sprites/dev", "GET /v1/sprites/dev/keep-awake"}, api.requests)
 	assert.True(t, strings.HasPrefix(e.out.String(), "Sprite dev stays awake until "), e.out.String())
-	assert.Contains(t, e.out.String(), "after that it stops after 30s idle")
+	assert.Contains(t, e.out.String(), "after that it goes idle after 30s without activity")
 
 	lease = map[string]any{"auto_idle": false, "idle_timeout_ms": 30000, "keep_awake_until_ms": nil, "max_keep_awake_ms": 3600000}
 

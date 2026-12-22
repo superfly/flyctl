@@ -557,7 +557,7 @@ func runKeepAwake(ctx context.Context, s *session) error {
 
 	idle := "it stays running until you stop it"
 	if lease.AutoIdle {
-		idle = fmt.Sprintf("it stops after %s idle", time.Duration(lease.IdleTimeoutMS)*time.Millisecond)
+		idle = fmt.Sprintf("it goes idle after %s without activity", time.Duration(lease.IdleTimeoutMS)*time.Millisecond)
 	}
 
 	// Showing the hold changes nothing, so it gets no success mark.
