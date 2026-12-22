@@ -123,6 +123,7 @@ func TestMoveAppOnMachines(t *testing.T) {
 		name            string
 		badVersions     bool
 		releaseErr      error
+		slowSetup       bool
 		stalledTransfer bool
 		machineFailures bool
 		missingConfig   bool
@@ -133,6 +134,7 @@ func TestMoveAppOnMachines(t *testing.T) {
 		{name: "missing config after lease refresh", missingConfig: true},
 		{name: "missing config on initial list", missingListed: true},
 		{name: "transfer timeout then slow first update", stalledTransfer: true, want: "context deadline exceeded"},
+		{name: "lease ages during statics lookup", slowSetup: true, releaseErr: errors.New("release unavailable"), want: "release unavailable"},
 		{name: "release lookup fails", releaseErr: errors.New("release unavailable"), want: "release unavailable"},
 		{name: "statics and Machine updates fail", machineFailures: true, want: "could not load Machines"},
 	} {
@@ -149,6 +151,7 @@ func TestMoveAppOnMachines(t *testing.T) {
 			ios, _, out, _ := iostreams.Test()
 			ctx := iostreams.NewContext(flag.NewContext(t.Context(), newMove().Flags()), ios)
 			var moves, releases int
+			grantExpiry := time.Now().Add(120 * time.Second)
 			ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
 				GetOrganizationFunc: func(context.Context, string) (*uiex.Organization, error) {
 					return &uiex.Organization{Slug: "source"}, nil
@@ -157,6 +160,9 @@ func TestMoveAppOnMachines(t *testing.T) {
 					releases++
 					require.Equal(t, 1, moves)
 
+					if tc.slowSetup {
+						time.Sleep(27 * time.Second)
+					}
 					if tc.stalledTransfer {
 						<-ctx.Done()
 						return nil, ctx.Err()
@@ -175,6 +181,9 @@ func TestMoveAppOnMachines(t *testing.T) {
 							return nil
 						}
 						require.Equal(t, "ListOrganizationAddOns", req.OpName)
+						if tc.slowSetup {
+							time.Sleep(95 * time.Second)
+						}
 
 						return json.Unmarshal([]byte(`{"organization":{"addOns":{"nodes":[{"name":"old","options":{"public":true},"metadata":{"fly-statics-app-id":"7","fly-statics-tokenized-auth":"test","fly-statics-bucket-name":"old"}}]}}}`), resp.Data)
 					})
@@ -214,9 +223,12 @@ func TestMoveAppOnMachines(t *testing.T) {
 						version = "v2"
 					}
 
-					return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: "lease-" + id, Version: version}}, nil
+					return &fly.MachineLease{Data: &fly.MachineLeaseData{Nonce: "lease-" + id, Version: version, ExpiresAt: grantExpiry.Unix()}}, nil
 				},
 				RefreshLeaseFunc: func(_ context.Context, _, id string, ttl *int, nonce string) (*fly.MachineLease, error) {
+					if tc.slowSetup && time.Until(grantExpiry) > time.Second {
+						return nil, errors.New("unavailable")
+					}
 					if id == "m2" {
 						secondExpiry.Store(time.Now().Unix() + int64(*ttl))
 					}
@@ -270,6 +282,11 @@ func TestMoveAppOnMachines(t *testing.T) {
 			app := &flaps.App{Name: "app", InternalNumericID: 7, Organization: flaps.AppOrganizationInfo{Slug: "source"}}
 			org := &uiex.Organization{ID: "target", Name: "org"}
 			err := runMoveAppOnMachines(ctx, app, org)
+			if tc.slowSetup {
+				// A successful POST after expiry can conceal a gap in ownership.
+				require.Positive(t, secondExpiry.Load())
+				require.Less(t, secondExpiry.Load()-120, grantExpiry.Unix())
+			}
 			if tc.missingConfig || tc.missingListed {
 				require.ErrorContains(t, err, "missing config for Machine m1")
 				require.Zero(t, moves)

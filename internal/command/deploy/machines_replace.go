@@ -63,6 +63,7 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 	}
 
 	replacement := *stage.machine
+	var expiresAt int64
 	if replacement.LeaseNonce == "" {
 		var lease *fly.MachineLease
 		var err error
@@ -79,10 +80,11 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 			return nil, err
 		}
 		replacement.LeaseNonce = lease.Data.Nonce
+		expiresAt = lease.Data.ExpiresAt
 		stage.launchErr = nil
 	}
 	stage.machine.LeaseNonce = ""
-	lm := machine.NewLeasableMachine(md.flapsClient, md.io, md.app.Name, &replacement, false)
+	lm := machine.NewLeasableMachineWithExpiry(md.flapsClient, md.io, md.app.Name, &replacement, false, expiresAt)
 	defer releaseLease(ctx, lm)
 	if md.leaseDelayBetween > 0 {
 		lm.StartBackgroundLeaseRefresh(context.WithoutCancel(ctx), md.leaseTimeout, md.leaseDelayBetween)

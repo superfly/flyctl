@@ -124,3 +124,34 @@ func TestBackgroundRefreshLastRetry(t *testing.T) {
 		require.Equal(t, 4*time.Second, attempts[6].Sub(attempts[5]))
 	})
 }
+
+func TestBackgroundRefreshUsesAcquiredExpiry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		expires := time.Now().Add(13 * time.Second)
+		var renewed time.Time
+		client := &mock.FlapsClient{
+			AcquireLeaseFunc: func(context.Context, string, string, *int) (*fly.MachineLease, error) {
+				lease := successLease("n1", "v1")
+				lease.Data.ExpiresAt = expires.Unix()
+
+				return lease, nil
+			},
+			RefreshLeaseFunc: func(_ context.Context, _, _ string, _ *int, nonce string) (*fly.MachineLease, error) {
+				renewed = time.Now()
+				cancel()
+
+				return successLease(nonce, "v1"), nil
+			},
+		}
+		lm := newTestLeasableMachine(client, &fly.Machine{ID: "m1"})
+		lm.retryDelay = nil
+		require.NoError(t, lm.AcquireLease(ctx, 13*time.Second))
+		// The rest of the batch takes longer than the first refresh interval.
+		time.Sleep(11 * time.Second)
+		lm.refreshLeaseUntilCanceled(ctx, 13*time.Second, 4*time.Second)
+		require.False(t, renewed.IsZero())
+		require.True(t, renewed.Before(expires))
+	})
+}

@@ -106,8 +106,9 @@ type leasableMachine struct {
 	retryDelay             func(time.Duration) time.Duration
 
 	// Serialize refresh and release so a late refresh can't recreate a cleared lease.
-	mu         sync.Mutex
-	leaseNonce string
+	mu             sync.Mutex
+	leaseNonce     string
+	leaseExpiresAt atomic.Int64
 }
 
 func (lm *leasableMachine) nextRetryDelay(b *backoff.Backoff) time.Duration {
@@ -123,7 +124,12 @@ func (lm *leasableMachine) nextRetryDelay(b *backoff.Backoff) time.Duration {
 // A lease must be held before calling this function.
 func NewLeasableMachine(flapsClient flapsutil.FlapsClient, io *iostreams.IOStreams, appName string, machine *fly.Machine, showLogs bool) LeasableMachine {
 	// TODO: make sure the other functions handle showLogs correctly
-	return &leasableMachine{
+	return NewLeasableMachineWithExpiry(flapsClient, io, appName, machine, showLogs, 0)
+}
+
+// NewLeasableMachineWithExpiry preserves the Unix expiry from a lease grant.
+func NewLeasableMachineWithExpiry(flapsClient flapsutil.FlapsClient, io *iostreams.IOStreams, appName string, machine *fly.Machine, showLogs bool, expiresAt int64) LeasableMachine {
+	lm := &leasableMachine{
 		flapsClient: flapsClient,
 		io:          io,
 		colorize:    io.ColorScheme(),
@@ -133,6 +139,9 @@ func NewLeasableMachine(flapsClient flapsutil.FlapsClient, io *iostreams.IOStrea
 		leaseNonce:  machine.LeaseNonce,
 		showLogs:    showLogs,
 	}
+	lm.leaseExpiresAt.Store(expiresAt)
+
+	return lm
 }
 
 func (lm *leasableMachine) Update(ctx context.Context, input fly.LaunchMachineInput) error {
@@ -742,6 +751,7 @@ func (lm *leasableMachine) AcquireLease(ctx context.Context, duration time.Durat
 	}
 	terminal.Debugf("got lease on machine %s: %v\n", lm.machine.ID, lease)
 	lm.leaseNonce = lease.Data.Nonce
+	lm.leaseExpiresAt.Store(lease.Data.ExpiresAt)
 
 	return nil
 }
@@ -785,6 +795,7 @@ func (lm *leasableMachine) RefreshLease(ctx context.Context, duration time.Durat
 	} else if refreshedLease.Data.Nonce != lm.leaseNonce {
 		return fmt.Errorf("unexpectedly received a new nonce when trying to refresh lease on machine %s", lm.machineID)
 	}
+	lm.leaseExpiresAt.Store(refreshedLease.Data.ExpiresAt)
 	terminal.Debugf("got lease on machine %s: %v\n", lm.machineID, refreshedLease)
 
 	return nil
@@ -815,23 +826,22 @@ func (lm *leasableMachine) refreshLeaseUntilCanceled(ctx context.Context, durati
 	ttl := duration.Truncate(time.Second)
 	timeout := min(LeaseRequestTimeout, max(time.Second, ttl/2))
 
-	// The server rounds expiry down to Unix seconds. Estimate the window
-	// from loop startup (acquisition may be earlier), then each successful
-	// request's start so response latency counts against the next window.
+	// A launch may return only a nonce and use a shorter TTL than renewals.
+	// The server rounds expiry down to Unix seconds.
 	window := ttl - time.Second
-	// Deploy may launch with a shorter lease than it requests on renewal.
-	// Its initial refresh delay is one third of the launch window.
+	delay := lm.nextRetryDelay(b)
 	renewBy := time.Now().Add(min(window, 3*delayBetween))
-	next := b
-	for {
-		delay := lm.nextRetryDelay(next)
-		if next == retry {
-			// Reserve a retry interval for the request when possible. Never
-			// shorten the wait below the retry minimum to chase expiry.
-			if left := time.Until(renewBy); left > leaseRefreshRetryDelay {
-				delay = min(delay, max(leaseRefreshRetryDelay, left-leaseRefreshRetryDelay))
-			}
+	if expiry := lm.leaseExpiresAt.Load(); expiry > 0 {
+		// Batch acquisition and setup can consume the first interval.
+		// Keep one normal interval in reserve, even if we must start now.
+		now := time.Now()
+		left := min(window, time.Unix(expiry, 0).Sub(now))
+		renewBy = now.Add(left)
+		if left > 0 {
+			delay = min(delay, max(0, left-delayBetween))
 		}
+	}
+	for {
 		select {
 		case <-ctx.Done():
 			return
@@ -850,7 +860,7 @@ func (lm *leasableMachine) refreshLeaseUntilCanceled(ctx context.Context, durati
 		case err == nil:
 			renewBy = started.Add(window)
 			retry.Reset()
-			next = b
+			delay = lm.nextRetryDelay(b)
 		case ctx.Err() != nil || errors.Is(err, context.Canceled):
 			return
 		case strings.Contains(err.Error(), "machine not found"):
@@ -858,7 +868,12 @@ func (lm *leasableMachine) refreshLeaseUntilCanceled(ctx context.Context, durati
 			return
 		default:
 			terminal.Warnf("error refreshing lease for machine %s: %v\n", lm.machineID, err)
-			next = retry
+			delay = lm.nextRetryDelay(retry)
+			// Reserve a retry interval for the request when possible. Once
+			// the minimum wait won't fit, keep the normal outage backoff.
+			if left := time.Until(renewBy); left > leaseRefreshRetryDelay {
+				delay = min(delay, max(leaseRefreshRetryDelay, left-leaseRefreshRetryDelay))
+			}
 		}
 	}
 }
@@ -887,6 +902,7 @@ func (lm *leasableMachine) ReleaseLease(ctx context.Context) error {
 
 	nonce := lm.leaseNonce
 	lm.leaseNonce = ""
+	lm.leaseExpiresAt.Store(0)
 	if nonce == "" || lm.IsDestroyed() {
 		return nil
 	}

@@ -856,7 +856,7 @@ func (md *machineDeployment) acquireLeases(ctx context.Context, machineTuples []
 		if first >= 0 && (lease.Data.Version != machine.Version || machineTuple.newMachine.Version != machine.Version) {
 			return &unrecoverableError{err: fmt.Errorf("Machine %s changed while acquiring leases, rerun the deploy", machine.ID)}
 		}
-		lm := mach.NewLeasableMachine(md.flapsClient, md.io, md.app.Name, machine, false)
+		lm := mach.NewLeasableMachineWithExpiry(md.flapsClient, md.io, md.app.Name, machine, false, lease.Data.ExpiresAt)
 		machineTuple.leaseOwner = lm
 		lm.StartBackgroundLeaseRefresh(ctx, md.leaseTimeout, md.leaseDelayBetween)
 		// Phase one released its lease. Check the version under the new lease
