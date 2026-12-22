@@ -33,6 +33,40 @@ func TestWaitForTunnelAfterTokenSessionLoss(t *testing.T) {
 	}
 }
 
+// The agent protocol carries DNS dial failures as text. A timed-out dial
+// should get one more probe before the SSH command gives up.
+func TestSSHAfterDNSDialTimeout(t *testing.T) {
+	tunnel, listener, _ := wg.NewTokenProbeTunnel(t, true, false)
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	ios, _, _, _ := iostreams.Test()
+	ctx = iostreams.NewContext(ctx, ios)
+	ctx = config.NewContext(ctx, &config.Config{Tokens: new(tokens.Tokens)})
+
+	var probes atomic.Int32
+	agenttest.StartWithProbe(t, "establish acme ", func() string {
+		if probes.Add(1) == 2 {
+			return `Error contacting Fly.io API when probing "acme": dial: i/o timeout`
+		}
+		_, err := tunnel.Probe(ctx)
+		if err == nil {
+			return ""
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			err = fmt.Errorf("timed out (%w)", err)
+		}
+		return fmt.Sprintf(`Error contacting Fly.io API when probing "acme": %s`, err)
+	})
+	client, err := agent.DefaultClient(ctx)
+	require.NoError(t, err)
+	_, err = client.ConnectToTunnel(ctx, "acme", "", true)
+	require.NoError(t, err)
+	require.EqualValues(t, 1, probes.Load())
+	require.NoError(t, client.WaitForTunnel(ctx, "acme", ""))
+	require.EqualValues(t, 3, probes.Load())
+	checkSSH(t, ctx, tunnel, listener)
+}
+
 func testTokenSessionLoss(t *testing.T, direct, psk bool) {
 	tunnel, listener, reset := wg.NewTokenProbeTunnel(t, direct, psk)
 	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
