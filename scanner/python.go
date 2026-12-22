@@ -109,39 +109,51 @@ func findEntrypoint(dep string) *os.File {
 }
 
 func parsePyDep(dep string) string {
-	// remove all version constraints from a python dependency
-	// e.g. "fastapi>=0.1.0" -> "fastapi"
-	// e.g. "flask" -> "flask"
-	// e.g. "pytest < 5.0.0" -> "pytest"
-	// e.g. "numpy~=1.19.2" -> "numpy"
-	// e.g. "django>2.1; os_name != 'nt'" -> "django"
-	// e.g. "flask!=3.0.1" -> "flask"
-	// e.g. "flask @ https://example.com/flask.zip" -> "flask"
-	dep = strings.ToLower(strings.TrimSpace(dep))
+	// Evaluate markers before folding case. "Linux" and "linux" are
+	// different values in a Python platform comparison.
+	if !pythonRequirementApplies(dep) {
+		return ""
+	}
+	dep = strings.TrimSpace(dep)
 	if end := strings.IndexAny(dep, " \t;[=<>~!@(,"); end >= 0 {
 		dep = dep[:end]
 	}
 
-	return dep
+	return strings.ToLower(dep)
 }
 
-func readLines(filename string) ([]string, error) {
+func readPythonRequirements(filename string) ([]string, error) {
 	file, err := os.Open(filename)
 	if err != nil {
 		return nil, err
 	}
+	defer file.Close()
 
 	var lines []string
+	var continued strings.Builder
 	scanner := bufio.NewScanner(file)
 	for scanner.Scan() {
-		lines = append(lines, scanner.Text())
+		line := scanner.Text()
+		if strings.HasPrefix(strings.TrimSpace(line), "#") {
+			continue
+		}
+		// pip joins continued lines before reading markers or hash options.
+		if part, more := strings.CutSuffix(line, "\\"); more {
+			continued.WriteString(part)
+			continue
+		}
+		if continued.Len() > 0 {
+			continued.WriteString(line)
+			line = continued.String()
+			continued.Reset()
+		}
+		if strings.Contains(line, "#") {
+			line = requirementsComment.ReplaceAllString(line, "")
+		}
+		lines = append(lines, line)
 	}
-	if err := scanner.Err(); err != nil {
-		return nil, err
-	}
-	file.Close()
 
-	return lines, nil
+	return lines, scanner.Err()
 }
 
 func intoSource(cfg PyCfg) (*SourceInfo, error) {
@@ -343,14 +355,14 @@ func configRequirements(sourceDir string, _ *ScannerConfig) (*SourceInfo, error)
 	var deps []string
 	if checksPass(sourceDir, fileExists("requirements.txt")) {
 		terminal.Info("Detected requirements.txt")
-		req_deps, err := readLines("requirements.txt")
+		req_deps, err := readPythonRequirements(filepath.Join(sourceDir, "requirements.txt"))
 		if err != nil {
 			return nil, err
 		}
 		deps = req_deps
 	} else if checksPass(sourceDir, fileExists("requirements.in")) {
 		terminal.Info("Detected requirements.in")
-		req_deps, err := readLines("requirements.in")
+		req_deps, err := readPythonRequirements(filepath.Join(sourceDir, "requirements.in"))
 		if err != nil {
 			return nil, err
 		}
@@ -362,17 +374,15 @@ func configRequirements(sourceDir string, _ *ScannerConfig) (*SourceInfo, error)
 		// The generic Python setup, as for requirements naming no framework.
 		return nil, nil
 	}
-	var depList []string
-	for _, dep := range deps {
-		dep := parsePyDep(dep)
-		depList = append(depList, dep)
+	for i, dep := range deps {
+		deps[i] = parsePyDep(dep)
 	}
 	pyVersion, _, err := extractPythonVersion()
 	if err != nil {
 		return nil, err
 	}
 	appName := filepath.Base(sourceDir)
-	cfg := PyCfg{pyVersion, appName, depList, Pip}
+	cfg := PyCfg{pyVersion, appName, deps, Pip}
 
 	return intoSource(cfg)
 }

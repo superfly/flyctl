@@ -329,6 +329,48 @@ func TestParsePyDep(t *testing.T) {
 	}
 }
 
+func TestPythonPlatformMarkers(t *testing.T) {
+	for dep, want := range map[string]string{
+		"flask!=3.0.1; sys_platform == 'win32'":                              "",
+		"flask; sys_platform != 'linux'":                                     "",
+		"flask; sys.platform == 'win32'":                                     "",
+		"flask; os.name == 'nt'":                                             "",
+		"flask; 'Windows' == platform_system":                                "",
+		"flask; platform_system == 'Linux'":                                  "flask",
+		"flask; platform_system == 'linux'":                                  "",
+		"flask; os_name == 'nt'":                                             "",
+		"flask; sys_platform in 'win32,darwin'":                              "",
+		"flask; 'lin' not in sys_platform":                                   "",
+		"flask; python_version >= '3.10'":                                    "flask",
+		"flask; python_version >= '3.10' and os_name == 'nt'":                "",
+		"flask; sys_platform == 'win32' or python_version >= '3.10'":         "flask",
+		"flask; (os_name == 'nt' or os_name == 'posix') and os_name == 'nt'": "",
+		"flask; os_name == 'posix' or os_name == 'nt' and os_name == 'nt'":   "flask",
+		"flask; sys_platform == 'win32' or":                                  "flask",
+		"flask@https://example.org/pkg;v=1":                                  "flask",
+		"flask@https://example.org/pkg;v=1 ; sys_platform == 'win32'":        "",
+	} {
+		assert.Equal(t, want, parsePyDep(dep), "dep %q", dep)
+	}
+}
+
+func TestPythonRequirementsMarkers(t *testing.T) {
+	files := map[string]string{
+		"requirements.txt": "Flask; sys_platform == 'win32' \\\n    or sys_platform == 'linux' # use Flask\n" +
+			"fastapi; platform_system == 'Windows' \\\n    --hash=sha256:abc\n",
+	}
+	si := scanFiles(t, files)
+	require.NotNil(t, si)
+	assert.Equal(t, "Flask", si.Family)
+	assert.False(t, si.SkipDeploy)
+
+	files["app.py"] = ""
+	si = scanFiles(t, files)
+	require.NotNil(t, si)
+	assert.Equal(t, "Flask", si.Family)
+	assert.True(t, si.SkipDeploy, "an active Flask requirement still uses the Flask scanner")
+}
+
 // A framework pinned away from one release (flask!=3.0.1) is still Flask.
 func TestConfigureRequirementsExcludedVersion(t *testing.T) {
 	dir := t.TempDir()

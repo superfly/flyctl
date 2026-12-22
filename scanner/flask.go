@@ -2,18 +2,27 @@ package scanner
 
 import (
 	"fmt"
+	"path/filepath"
+	"slices"
+	"strings"
 
 	"github.com/superfly/flyctl/internal/command/launch/plan"
 )
 
 func configureFlask(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
-	// require "Flask" to be in requirements.txt
-	if !checksPass(sourceDir, dirContains("requirements.txt", "Flask")) {
+	if !checksPass(sourceDir, fileExists("requirements.txt")) || !checksPass(sourceDir, fileExists("app.py", "wsgi.py")) {
 		return nil, nil
 	}
 
-	// require "app.py" or "wsgi.py" to be in the root directory
-	if !checksPass(sourceDir, fileExists("app.py", "wsgi.py")) {
+	// Preserve this scanner's precedence for capitalized Flask, but ignore
+	// a Flask requirement that pip will skip in the Linux image.
+	deps, err := readPythonRequirements(filepath.Join(sourceDir, "requirements.txt"))
+	if err != nil {
+		return nil, err
+	}
+	if !slices.ContainsFunc(deps, func(dep string) bool {
+		return strings.Contains(dep, "Flask") && pythonRequirementApplies(dep)
+	}) {
 		return nil, nil
 	}
 
