@@ -22,8 +22,8 @@ COPY . .
 RUN .venv/bin/pip install .
 {{ else if .pip }}
 RUN python -m venv .venv
-COPY requirements.txt ./
-RUN .venv/bin/pip install -r requirements.txt
+COPY {{ .requirementsFile }} ./
+RUN .venv/bin/pip install -r {{ .requirementsFile }}
 {{ end -}}
 
 FROM python:{{ .pyVersion }}-slim

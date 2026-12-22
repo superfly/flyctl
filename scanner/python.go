@@ -70,10 +70,11 @@ type PipfileLock struct {
 }
 
 type PyCfg struct {
-	pyVersion string
-	appName   string
-	deps      []string
-	depStyle  PyDepStyle
+	pyVersion        string
+	appName          string
+	deps             []string
+	depStyle         PyDepStyle
+	requirementsFile string
 }
 
 func findEntrypoint(dep string) *os.File {
@@ -160,6 +161,7 @@ func intoSource(cfg PyCfg) (*SourceInfo, error) {
 	vars := make(map[string]any)
 	vars["pyVersion"] = cfg.pyVersion
 	vars["appName"] = cfg.appName
+	vars["requirementsFile"] = cfg.requirementsFile
 	var app PyApp
 	for _, dep := range cfg.deps {
 		if !slices.Contains(supportedApps, PyApp(dep)) || PyApp(dep) == app {
@@ -273,7 +275,7 @@ func configPoetry(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
 			return nil, err
 		}
 	}
-	cfg := PyCfg{pyVersion, appName, depList, Poetry}
+	cfg := PyCfg{pyVersion: pyVersion, appName: appName, deps: depList, depStyle: Poetry}
 
 	return intoSource(cfg)
 }
@@ -311,7 +313,7 @@ func configPyProject(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
 		pyVersion = extracted
 	}
 
-	cfg := PyCfg{pyVersion, appName, depList, Pep621}
+	cfg := PyCfg{pyVersion: pyVersion, appName: appName, deps: depList, depStyle: Pep621}
 
 	return intoSource(cfg)
 }
@@ -346,33 +348,23 @@ func configPipfile(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
 	}
 
 	appName := filepath.Base(sourceDir)
-	cfg := PyCfg{pyVersion, appName, depList, Pipenv}
+	cfg := PyCfg{pyVersion: pyVersion, appName: appName, deps: depList, depStyle: Pipenv}
 
 	return intoSource(cfg)
 }
 
 func configRequirements(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
-	var deps []string
-	if checksPass(sourceDir, fileExists("requirements.txt")) {
-		terminal.Info("Detected requirements.txt")
-		req_deps, err := readPythonRequirements(filepath.Join(sourceDir, "requirements.txt"))
-		if err != nil {
-			return nil, err
+	filename := "requirements.txt"
+	if !checksPass(sourceDir, fileExists(filename)) {
+		filename = "requirements.in"
+		if !checksPass(sourceDir, fileExists(filename)) {
+			return nil, nil
 		}
-		deps = req_deps
-	} else if checksPass(sourceDir, fileExists("requirements.in")) {
-		terminal.Info("Detected requirements.in")
-		req_deps, err := readPythonRequirements(filepath.Join(sourceDir, "requirements.in"))
-		if err != nil {
-			return nil, err
-		}
-		deps = req_deps
-	} else {
-		return nil, nil
 	}
-	if len(deps) == 0 {
-		// The generic Python setup, as for requirements naming no framework.
-		return nil, nil
+	terminal.Info("Detected " + filename)
+	deps, err := readPythonRequirements(filepath.Join(sourceDir, filename))
+	if err != nil || len(deps) == 0 {
+		return nil, err
 	}
 	for i, dep := range deps {
 		deps[i] = parsePyDep(dep)
@@ -381,8 +373,13 @@ func configRequirements(sourceDir string, _ *ScannerConfig) (*SourceInfo, error)
 	if err != nil {
 		return nil, err
 	}
-	appName := filepath.Base(sourceDir)
-	cfg := PyCfg{pyVersion, appName, deps, Pip}
+	cfg := PyCfg{
+		pyVersion:        pyVersion,
+		appName:          filepath.Base(sourceDir),
+		deps:             deps,
+		depStyle:         Pip,
+		requirementsFile: filename,
+	}
 
 	return intoSource(cfg)
 }

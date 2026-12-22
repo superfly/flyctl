@@ -371,6 +371,23 @@ func TestPythonRequirementsMarkers(t *testing.T) {
 	assert.True(t, si.SkipDeploy, "an active Flask requirement still uses the Flask scanner")
 }
 
+func TestPythonRequirementsFile(t *testing.T) {
+	for _, filename := range []string{"requirements.txt", "requirements.in"} {
+		t.Run(filename, func(t *testing.T) {
+			files := map[string]string{filename: "flask!=3.0.1\n"}
+			if filename == "requirements.txt" {
+				files["requirements.in"] = "fastapi\n"
+			}
+			src := scanFiles(t, files)
+			require.NotNil(t, src)
+			require.Equal(t, "Flask", src.Family)
+			dockerfile := string(sourceFile(t, src, "Dockerfile"))
+			assert.Contains(t, dockerfile, "COPY "+filename+" ./")
+			assert.Contains(t, dockerfile, "pip install -r "+filename)
+		})
+	}
+}
+
 // A framework pinned away from one release (flask!=3.0.1) is still Flask.
 func TestConfigureRequirementsExcludedVersion(t *testing.T) {
 	dir := t.TempDir()
