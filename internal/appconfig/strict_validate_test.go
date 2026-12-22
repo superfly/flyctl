@@ -66,6 +66,63 @@ func TestStrictValidate(t *testing.T) {
 			wantUnrecognizedKeys:     map[string][]string{"checks.health_check": {"invalid_key"}},
 		},
 		{
+			name: "unrecognized keys in patched array sections",
+			config: `
+				app = "test-app"
+
+				[[services]]
+					internal_port = 8080
+					protocol = "tcp"
+					bogus_service_key = true
+
+					[[services.ports]]
+						port = 80
+						handlers = ["http"]
+						bogus_port_key = 1
+
+					[[services.tcp_checks]]
+						interval = "10s"
+						timeout = "2s"
+						bogus_tcp_key = "x"
+
+					[[services.http_checks]]
+						interval = "10s"
+						timeout = "2s"
+						path = "/"
+						bogus_http_key = "y"
+
+				[[vm]]
+					size = "shared-cpu-1x"
+					bogus_vm_key = "2gb"
+
+				[[mounts]]
+					source = "data"
+					destination = "/data"
+					bogus_mount_key = "10gb"
+
+				[[metrics]]
+					port = 9091
+					path = "/metrics"
+					bogus_metric_key = true
+
+				[[cache_disk]]
+					size = "1gb"
+					path = "/cache"
+					bogus_cache_key = true
+			`,
+			wantUnrecognizedSections: nil,
+			wantUnrecognizedKeys: map[string][]string{
+				"services[0]":                {"bogus_service_key"},
+				"services[0].ports[0]":       {"bogus_port_key"},
+				"services[0].tcp_checks[0]":  {"bogus_tcp_key"},
+				"services[0].http_checks[0]": {"bogus_http_key"},
+				"vm[0]":                      {"bogus_vm_key"},
+				"mounts[0]":                  {"bogus_mount_key"},
+				"metrics[0]":                 {"bogus_metric_key"},
+				"cache_disk[0]":              {"bogus_cache_key"},
+			},
+		},
+		{
 			name: "real-world example",
 			config: `
 				app = "bla"
@@ -209,4 +266,13 @@ func TestStrictValidateCacheDisk(t *testing.T) {
 	strict := StrictValidate(raw)
 	require.Empty(t, strict.UnrecognizedSections)
 	require.Empty(t, strict.UnrecognizedKeys)
+}
+
+func TestStrictValidateFullReference(t *testing.T) {
+	raw, err := LoadConfigAsMap("./testdata/full-reference.toml")
+	require.NoError(t, err)
+
+	strict := StrictValidate(raw)
+	assert.Empty(t, strict.UnrecognizedSections)
+	assert.Empty(t, strict.UnrecognizedKeys)
 }

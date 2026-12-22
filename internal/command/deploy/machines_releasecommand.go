@@ -544,9 +544,9 @@ func (md *machineDeployment) startRecoveredReleaseCommandMachine(ctx, ownerCtx c
 		releaseLease = false
 		owned := *candidate
 		owned.LeaseNonce = nonce
-		ownedSet := machine.NewMachineSet(md.flapsClient, md.io, appName, []*fly.Machine{&owned}, true)
+		owner := machine.NewLeasableMachineWithExpiry(md.flapsClient, md.io, appName, &owned, true, time.Unix(lease.Data.ExpiresAt, 0))
 		delay := md.releaseCommandLeaseRefreshDelay()
-		if refreshErr := ownedSet.GetMachines()[0].RefreshLease(fly.WithoutHTTPRetries(ownerCtx), md.releaseCommandLeaseDuration()); refreshErr != nil {
+		if refreshErr := owner.RefreshLease(fly.WithoutHTTPRetries(ownerCtx), md.releaseCommandLeaseDuration()); refreshErr != nil {
 			if isReleaseCommandNotFound(refreshErr) {
 				// A fast command can auto-destroy before renewal. Verify its exit normally.
 				return err
@@ -559,8 +559,8 @@ func (md *machineDeployment) startRecoveredReleaseCommandMachine(ctx, ownerCtx c
 			// Only the original recovery lease is confirmed. Retry promptly even for a long configured TTL.
 			delay = min(delay, time.Second)
 		}
-		md.releaseCommandMachine = ownedSet
-		ownedSet.StartBackgroundLeaseRefresh(fly.WithoutHTTPRetries(ownerCtx), md.releaseCommandLeaseDuration(), delay)
+		md.releaseCommandMachine = machine.NewMachineSetFromLeasableMachines(owner)
+		md.releaseCommandMachine.StartBackgroundLeaseRefresh(fly.WithoutHTTPRetries(ownerCtx), md.releaseCommandLeaseDuration(), delay)
 	}
 
 	return err

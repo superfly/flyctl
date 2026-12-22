@@ -34,6 +34,7 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 	entry, _ := md.stagedReplacements.LoadOrStore(originalID, &stagedReplacement{input: input})
 	stage := entry.(*stagedReplacement)
 	input = stage.input // Keep the original launch intent and secrets version through recovery.
+	var expiresAt time.Time
 	if stage.machine == nil {
 		if stage.launchErr != nil {
 			return nil, stage.launchErr
@@ -48,6 +49,7 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 		stoppedInput.SkipLaunch = true
 		stoppedInput.SkipServiceRegistration = true
 		stoppedInput.LeaseTTL = max(1, int(md.leaseTimeout.Seconds()))
+		expiresAt = launchLeaseDeadline(time.Now(), stoppedInput.LeaseTTL)
 		created, err := md.launchPlannedMachine(ctx, stoppedInput)
 		if err != nil {
 			if !machineWriteOutcomeUnknown(err) {
@@ -79,10 +81,11 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 			return nil, err
 		}
 		replacement.LeaseNonce = lease.Data.Nonce
+		expiresAt = time.Unix(lease.Data.ExpiresAt, 0)
 		stage.launchErr = nil
 	}
 	stage.machine.LeaseNonce = ""
-	lm := machine.NewLeasableMachine(md.flapsClient, md.io, md.app.Name, &replacement, false)
+	lm := machine.NewLeasableMachineWithExpiry(md.flapsClient, md.io, md.app.Name, &replacement, false, expiresAt)
 	defer releaseLease(ctx, lm)
 	if md.leaseDelayBetween > 0 {
 		lm.StartBackgroundLeaseRefresh(context.WithoutCancel(ctx), md.leaseTimeout, md.leaseDelayBetween)

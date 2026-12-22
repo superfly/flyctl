@@ -157,6 +157,15 @@ func TestScanGo(t *testing.T) {
 		assert.True(t, si.SkipDeploy)
 	})
 
+	t.Run("go.mod without go directive uses default version", func(t *testing.T) {
+		si := scanFiles(t, map[string]string{"go.mod": "module example.com/app\n", "go.sum": ""})
+		require.NotNil(t, si)
+
+		assert.Equal(t, "1", si.BuildArgs["GO_VERSION"])
+		assert.Equal(t, "1", si.Runtime.Version)
+		assert.False(t, si.SkipDeploy)
+	})
+
 	t.Run("invalid go.mod still launches", func(t *testing.T) {
 		si := scanFiles(t, map[string]string{"go.mod": "not a go.mod\n", "go.sum": ""})
 		require.NotNil(t, si)
@@ -440,4 +449,52 @@ func sourceFile(t *testing.T, si *SourceInfo, path string) []byte {
 	require.Failf(t, "file not generated", "%s", path)
 
 	return nil
+}
+
+func TestDjangoEntrypoints(t *testing.T) {
+	for _, tc := range []struct{ file, server, cmd string }{
+		{"x/wsgi.py", "gunicorn", `CMD ["gunicorn","--bind",":8000","--workers","2","x.wsgi"]`},
+		{"a/asgi.py", "daphne", `CMD ["daphne","-b","0.0.0.0","-p","8000","a.asgi"]`},
+	} {
+		t.Run(tc.file, func(t *testing.T) {
+			si := scanFiles(t, map[string]string{
+				"requirements.txt": "Django==5.0\n" + tc.server + "\n",
+				tc.file:            "",
+				".venv/lib/site-packages/noise/" + filepath.Base(tc.file): "",
+			})
+			require.NotNil(t, si)
+			assert.False(t, si.SkipDeploy)
+			assert.Contains(t, string(sourceFile(t, si, "Dockerfile")), tc.cmd)
+		})
+	}
+	t.Run("ambiguous", func(t *testing.T) {
+		si := scanFiles(t, map[string]string{
+			"requirements.txt": "Django==5.0\ngunicorn\n",
+			"project/wsgi.py":  "", "x/wsgi.py": "",
+		})
+		require.NotNil(t, si)
+		assert.True(t, si.SkipDeploy)
+		assert.Contains(t, si.DeployDocs, "Multiple wsgi.py")
+	})
+}
+
+func TestDjangoEntrypointOutsideWorkingDirectory(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "requirements.txt"), []byte("Django==5.0\ngunicorn\n"), 0644))
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "project"), 0755))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "project", "wsgi.py"), nil, 0644))
+	t.Chdir(t.TempDir())
+	si, err := configureDjango(dir, &ScannerConfig{Mode: "launch"})
+	require.NoError(t, err)
+	require.NotNil(t, si)
+	assert.Contains(t, string(sourceFile(t, si, "Dockerfile")), "project.wsgi")
+}
+
+func TestDjangoCeleryInSingleLetterPackage(t *testing.T) {
+	si := scanFiles(t, map[string]string{
+		"requirements.txt": "Django==5.0\ncelery\n",
+		"a/settings.py":    "",
+	})
+	require.NotNil(t, si)
+	assert.Equal(t, "celery -A a worker --loglevel=INFO", si.Processes["celery"])
 }

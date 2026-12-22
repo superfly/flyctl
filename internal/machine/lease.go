@@ -26,34 +26,41 @@ func AcquireAllLeases(ctx context.Context, appName string) ([]*fly.Machine, rele
 	return AcquireLeases(ctx, appName, machines)
 }
 
-// AcquireLeases works to acquire/attach a lease for each machine specified.
-func AcquireLeases(ctx context.Context, appName string, machines []*fly.Machine) ([]*fly.Machine, releaseLeaseFunc, error) {
+type acquiredLease struct {
+	machine   *fly.Machine
+	expiresAt time.Time
+}
+
+func acquireLeases(ctx context.Context, appName string, machines []*fly.Machine) ([]acquiredLease, error) {
 	// WithCollectErrored keeps every task's result. Without it the pool drops
 	// results after a failed task, and those Machines' leases would never be
 	// released. A failed task still returns its Machine when it holds a lease.
-	acquirePool := pool.NewWithResults[*fly.Machine]().
+	acquirePool := pool.NewWithResults[acquiredLease]().
 		WithErrors().
 		WithCollectErrored().
 		WithMaxGoroutines(maxConcurrentLeases)
 
 	for _, m := range machines {
-		acquirePool.Go(func() (*fly.Machine, error) {
+		acquirePool.Go(func() (acquiredLease, error) {
 			// Skip leasing for unreachable machines
 			if m.HostStatus != fly.HostStatusOk {
-				return m, nil
+				return acquiredLease{machine: m}, nil
 			}
 
-			m, _, err := AcquireLease(ctx, appName, m)
-
-			return m, err
+			return acquireLease(ctx, appName, m)
 		})
 	}
 
-	results, err := acquirePool.Wait()
+	return acquirePool.Wait()
+}
+
+// AcquireLeases works to acquire/attach a lease for each machine specified.
+func AcquireLeases(ctx context.Context, appName string, machines []*fly.Machine) ([]*fly.Machine, releaseLeaseFunc, error) {
+	results, err := acquireLeases(ctx, appName, machines)
 	leaseHoldingMachines := make([]*fly.Machine, 0, len(results))
-	for _, m := range results {
-		if m != nil {
-			leaseHoldingMachines = append(leaseHoldingMachines, m)
+	for _, r := range results {
+		if r.machine != nil {
+			leaseHoldingMachines = append(leaseHoldingMachines, r.machine)
 		}
 	}
 
@@ -66,6 +73,26 @@ func AcquireLeases(ctx context.Context, appName string, machines []*fly.Machine)
 	}
 
 	return leaseHoldingMachines, releaseFunc, err
+}
+
+// AcquireRenewableLeases keeps the grant expiry through config re-reads.
+// Release the returned set even on error, using the same owners that renew it.
+func AcquireRenewableLeases(ctx context.Context, appName string, machines []*fly.Machine) ([]*fly.Machine, MachineSet, error) {
+	results, err := acquireLeases(ctx, appName, machines)
+	leased := make([]*fly.Machine, 0, len(results))
+	set := &machineSet{}
+	for _, r := range results {
+		if r.machine == nil {
+			continue
+		}
+		leased = append(leased, r.machine)
+		if r.machine.LeaseNonce != "" {
+			owner := NewLeasableMachineWithExpiry(flapsutil.ClientFromContext(ctx), iostreams.FromContext(ctx), appName, r.machine, false, r.expiresAt)
+			set.machines = append(set.machines, owner)
+		}
+	}
+
+	return leased, set, err
 }
 
 func releaseLease(ctx context.Context, appName string, machine *fly.Machine) {
@@ -95,6 +122,12 @@ func releaseLease(ctx context.Context, appName string, machine *fly.Machine) {
 // AcquireLease works to acquire/attach a lease for the specified machine.
 // WARNING: Make sure you defer the lease release process.
 func AcquireLease(ctx context.Context, appName string, machine *fly.Machine) (*fly.Machine, releaseLeaseFunc, error) {
+	grant, err := acquireLease(ctx, appName, machine)
+
+	return grant.machine, func() { releaseLease(ctx, appName, grant.machine) }, err
+}
+
+func acquireLease(ctx context.Context, appName string, machine *fly.Machine) (acquiredLease, error) {
 	// if we haven't gotten the lease after 2s, we print a message so users
 	// aren't left wondering.
 	abortStatusUpdate := make(chan struct{})
@@ -115,32 +148,32 @@ func AcquireLease(ctx context.Context, appName string, machine *fly.Machine) (*f
 
 	lease, err := flapsClient.AcquireLease(ctx, appName, machine.ID, new(120))
 	if err != nil {
-		return nil, func() {}, fmt.Errorf("failed to obtain lease: %w", err)
+		return acquiredLease{}, fmt.Errorf("failed to obtain lease: %w", err)
 	}
 	if lease == nil || lease.Data == nil || lease.Data.Nonce == "" {
-		return nil, func() {}, fmt.Errorf("failed to obtain lease on machine %s: %s", machine.ID, describeMissingLease(lease))
+		return acquiredLease{}, fmt.Errorf("failed to obtain lease on machine %s: %s", machine.ID, describeMissingLease(lease))
 	}
-	releaseFunc := func() { releaseLease(ctx, appName, machine) }
 
 	// Set lease nonce before we re-fetch the Machines latest configuration.
 	// This will ensure the lease can still be released in the event the upcoming GET fails.
 	machine.LeaseNonce = lease.Data.Nonce
+	grant := acquiredLease{machine: machine, expiresAt: time.Unix(lease.Data.ExpiresAt, 0)}
 
 	// Return earlier if the lease's machine version matches the machine's version we have
 	if machine.Version == lease.Data.Version {
-		return machine, releaseFunc, nil
+		return grant, nil
 	}
 
 	// Re-query machine post-lease acquisition to ensure we are working against the latest configuration.
 	updatedMachine, err := flapsClient.Get(ctx, appName, machine.ID)
 	if err != nil {
-		return machine, releaseFunc, err
+		return grant, err
 	}
 
 	updatedMachine.LeaseNonce = lease.Data.Nonce
-	releaseFunc = func() { releaseLease(ctx, appName, updatedMachine) }
+	grant.machine = updatedMachine
 
-	return updatedMachine, releaseFunc, nil
+	return grant, nil
 }
 
 // describeMissingLease says why a lease response holds no usable lease,

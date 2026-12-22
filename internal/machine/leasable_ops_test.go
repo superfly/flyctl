@@ -464,6 +464,37 @@ func TestBackgroundRefreshKeepsLeaseAlive(t *testing.T) {
 }
 
 func TestLeasableMachineBackgroundLeaseRefresh(t *testing.T) {
+	t.Run("update while a refresh is in flight", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			started := make(chan struct{})
+			client := &mock.FlapsClient{
+				RefreshLeaseFunc: func(_ context.Context, _, id string, _ *int, nonce string) (*fly.MachineLease, error) {
+					assert.Equal(t, "m1", id)
+					close(started)
+					// Let Update replace the Machine before the response arrives.
+					time.Sleep(time.Second)
+					cancel()
+
+					return successLease(nonce, "v1"), nil
+				},
+				UpdateFunc: func(context.Context, string, fly.LaunchMachineInput, string) (*fly.Machine, error) {
+					return &fly.Machine{ID: "m1", Version: "v2"}, nil
+				},
+			}
+			lm := newTestLeasableMachine(client, &fly.Machine{ID: "m1", Version: "v1"})
+			lm.leaseNonce = "n1"
+			lm.StartBackgroundLeaseRefresh(ctx, 13*time.Second, 4*time.Second)
+			<-started
+			require.NoError(t, lm.Update(ctx, fly.LaunchMachineInput{}))
+			require.NoError(t, ctx.Err(), "update waited for the refresh")
+			<-ctx.Done()
+			synctest.Wait()
+			require.Equal(t, "v2", lm.Machine().Version)
+		})
+	})
+
 	t.Run("only a successful destroy cancels an in-flight refresh", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())

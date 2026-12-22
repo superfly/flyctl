@@ -137,8 +137,17 @@ func runMoveAppOnMachines(ctx context.Context, app *flaps.App, targetOrg *uiex.O
 	if err != nil {
 		return err
 	}
-	machines, releaseLeaseFunc, err := mach.AcquireLeases(ctx, app.Name, listed)
-	defer releaseLeaseFunc()
+	machines, leases, err := mach.AcquireRenewableLeases(ctx, app.Name, listed)
+	defer func() {
+		// Keep the move's five-second cleanup budget after cancellation.
+		cleanup := ctx
+		if ctx.Err() != nil {
+			var cancel context.CancelFunc
+			cleanup, cancel = context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+		}
+		_ = leases.ReleaseLeases(cleanup)
+	}()
 	if err != nil {
 		return err
 	}
@@ -179,15 +188,12 @@ func runMoveAppOnMachines(ctx context.Context, app *flaps.App, targetOrg *uiex.O
 		var cancel context.CancelFunc
 		staticsCtx, cancel = context.WithTimeout(ctx, time.Hour)
 		defer cancel()
-		leaseCtx, stopRenewal := context.WithCancel(ctx)
-		defer stopRenewal()
 		for _, m := range machines {
 			if m.LeaseNonce == "" {
 				return fmt.Errorf("no lease acquired for Machine %s", m.ID)
 			}
-			leased := mach.NewLeasableMachine(flapsutil.ClientFromContext(ctx), io, app.Name, m, false)
-			leased.StartBackgroundLeaseRefresh(leaseCtx, 120*time.Second, 30*time.Second)
 		}
+		leases.StartBackgroundLeaseRefresh(ctx, 120*time.Second, 30*time.Second)
 	}
 
 	if _, err := client.MoveApp(staticsCtx, app.Name, targetOrg.ID); err != nil {

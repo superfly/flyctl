@@ -154,35 +154,22 @@ Make sure to update the Dockerfile to use an image that is compatible with the P
 		vars["pyproject"] = true
 	}
 
-	wsgiFiles, err := zglob.Glob(`./**/wsgi.py`)
-
+	wsgiFiles, err := djangoProjectFiles(sourceDir, "**/wsgi.py")
 	if err == nil && len(wsgiFiles) > 0 {
-		var wsgiFilesProject []string
-		for _, wsgiPath := range wsgiFiles {
-			// when using a virtual environment to manage the dependencies (e.g. venv), the 'site-packages/' folder is created within the virtual environment folder
-			// This folder contains all the (dependencies) packages installed within the virtual environment
-			// exclude dependencies matches that contain 'site-packages' in the path (e.g. .venv/lib/python3.12/site-packages/django/core/handlers/wsgi.py)
-			if !strings.Contains(wsgiPath, "site-packages") {
-				wsgiFilesProject = append(wsgiFilesProject, wsgiPath)
-			}
-		}
-
-		if len(wsgiFilesProject) > 0 {
-			wsgiFilesLen := len(wsgiFilesProject)
-			dirPath, _ := path.Split(wsgiFilesProject[wsgiFilesLen-1])
-			dirName := path.Base(dirPath)
-			vars["wsgiName"] = dirName
-			vars["wsgiFound"] = true
-			if wsgiFilesLen > 1 {
-				// warning: multiple wsgi.py files found
-				s.SkipDeploy = true
-				s.DeployDocs = s.DeployDocs + fmt.Sprintf(`
+		wsgiFilesLen := len(wsgiFiles)
+		dirPath, _ := filepath.Split(wsgiFiles[wsgiFilesLen-1])
+		dirName := filepath.Base(dirPath)
+		vars["wsgiName"] = dirName
+		vars["wsgiFound"] = true
+		if wsgiFilesLen > 1 {
+			// warning: multiple wsgi.py files found
+			s.SkipDeploy = true
+			s.DeployDocs = s.DeployDocs + fmt.Sprintf(`
 Multiple wsgi.py files were found in your Django application:
 [%s]
 Before proceeding, make sure '%s' is the module containing a WSGI application object named 'application'. If not, update your Dockefile.
 This module is used on Dockerfile to start the Gunicorn server process.
-`, strings.Join(wsgiFilesProject, ", "), dirPath)
-			}
+`, strings.Join(wsgiFiles, ", "), dirPath)
 		}
 	}
 
@@ -216,43 +203,28 @@ This module is used on Dockerfile to start the Gunicorn server process.
 		s.ObjectStorageDesired = true
 	}
 
-	asgiFiles, err := zglob.Glob(`./**/asgi.py`)
-
+	asgiFiles, err := djangoProjectFiles(sourceDir, "**/asgi.py")
 	if err == nil && len(asgiFiles) > 0 {
-		var asgiFilesProject []string
-		for _, asgiPath := range asgiFiles {
-			// When using a virtual environment to manage the dependencies (e.g. venv),
-			// the 'site-packages/' folder is created within the virtual environment
-			// folder. This folder contains all the (dependencies) packages installed
-			// within the virtual environment.
-			// Exclude dependencies matches that contain 'site-packages'.
-			if !strings.Contains(asgiPath, "site-packages") {
-				asgiFilesProject = append(asgiFilesProject, asgiPath)
-			}
-		}
-
-		if len(asgiFilesProject) > 0 {
-			asgiFilesLen := len(asgiFilesProject)
-			dirPath, _ := path.Split(asgiFilesProject[asgiFilesLen-1])
-			dirName := path.Base(dirPath)
-			vars["asgiName"] = dirName
-			vars["asgiFound"] = true
-			if asgiFilesLen > 1 {
-				// Warning: multiple asgi.py files found.
-				s.SkipDeploy = true
-				s.DeployDocs = s.DeployDocs + fmt.Sprintf(`
+		asgiFilesLen := len(asgiFiles)
+		dirPath, _ := filepath.Split(asgiFiles[asgiFilesLen-1])
+		dirName := filepath.Base(dirPath)
+		vars["asgiName"] = dirName
+		vars["asgiFound"] = true
+		if asgiFilesLen > 1 {
+			// Warning: multiple asgi.py files found.
+			s.SkipDeploy = true
+			s.DeployDocs = s.DeployDocs + fmt.Sprintf(`
 Multiple asgi.py files were found in your Django application:
 [%s]
 Before proceeding, make sure '%s' is the module containing a ASGI application object named 'application'. If not, update your Dockefile.
 This module is used on Dockerfile to start the Daphne server process.
-`, strings.Join(asgiFilesProject, ", "), dirPath)
-			}
+`, strings.Join(asgiFiles, ", "), dirPath)
 		}
 	}
 
-	settingsFiles, err := djangoSettingsFiles(sourceDir, "**/settings.py")
+	settingsFiles, err := djangoProjectFiles(sourceDir, "**/settings.py")
 	if err == nil && len(settingsFiles) == 0 {
-		settingsFiles, err = djangoSettingsFiles(sourceDir, "**/settings/*prod*.py")
+		settingsFiles, err = djangoProjectFiles(sourceDir, "**/settings/*prod*.py")
 	}
 	if err == nil && len(settingsFiles) > 0 {
 		settingsFilesLen := len(settingsFiles)
@@ -545,7 +517,7 @@ func djangoTomlSpecs(file string) ([]string, bool) {
 
 // Match relative to the build context, which can differ from the current
 // directory when launching with --path.
-func djangoSettingsFiles(sourceDir, pattern string) ([]string, error) {
+func djangoProjectFiles(sourceDir, pattern string) ([]string, error) {
 	glob, err := zglob.New(pattern)
 	if err != nil {
 		return nil, err

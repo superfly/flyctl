@@ -3,6 +3,7 @@ package appconfig
 import (
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
 
 	io "github.com/superfly/flyctl/iostreams"
@@ -48,13 +49,13 @@ type fieldInfo struct {
 	isNested  bool
 }
 
-// getFields extracts all recognized field names from struct tags
+// getFields extracts all recognized field names from struct tags, including
+// fields promoted from embedded and inline structs.
 func getFields(t reflect.Type) map[string]fieldInfo {
 	fields := make(map[string]fieldInfo)
+	var embedded []reflect.Type
 
 	for field := range t.Fields() {
-		field := field
-
 		// Skip unexported fields
 		if !field.IsExported() {
 			continue
@@ -69,13 +70,27 @@ func getFields(t reflect.Type) map[string]fieldInfo {
 			continue
 		}
 
-		// Parse tag to get field name
+		// Parse explicit tag name before any options
 		var fieldName string
 		if tomlTag != "" {
 			fieldName = strings.Split(tomlTag, ",")[0]
 		} else if jsonTag != "" {
 			fieldName = strings.Split(jsonTag, ",")[0]
-		} else {
+		}
+
+		fieldType := field.Type
+		if fieldType.Kind() == reflect.Pointer {
+			fieldType = fieldType.Elem()
+		}
+
+		// Promote fields from inline or untagged anonymous embedded structs
+		if fieldType.Kind() == reflect.Struct && (hasTagOption(tomlTag, "inline") || hasTagOption(jsonTag, "inline") || (field.Anonymous && fieldName == "")) {
+			embedded = append(embedded, fieldType)
+
+			continue
+		}
+
+		if tomlTag == "" && jsonTag == "" {
 			// Use field name if no tags
 			fieldName = strings.ToLower(field.Name)
 		}
@@ -84,23 +99,29 @@ func getFields(t reflect.Type) map[string]fieldInfo {
 			continue
 		}
 
-		// Determine if this is a nested type that needs further validation
-		fieldType := field.Type
-
-		// Dereference pointers
-		if fieldType.Kind() == reflect.Pointer {
-			fieldType = fieldType.Elem()
-		}
-
-		isNested := isNestedType(fieldType)
-
 		fields[fieldName] = fieldInfo{
 			fieldType: fieldType,
-			isNested:  isNested,
+			isNested:  isNestedType(fieldType),
+		}
+	}
+
+	for _, embeddedType := range embedded {
+		for name, info := range getFields(embeddedType) {
+			if _, exists := fields[name]; !exists {
+				fields[name] = info
+			}
 		}
 	}
 
 	return fields
+}
+
+func hasTagOption(tag, option string) bool {
+	if tag == "" {
+		return false
+	}
+
+	return slices.Contains(strings.Split(tag, ",")[1:], option)
 }
 
 func isNestedType(t reflect.Type) bool {
@@ -140,18 +161,16 @@ func isBuiltinType(t reflect.Type) bool {
 
 // validateNestedSection validates keys within a nested section
 func validateNestedSection(sectionName string, value any, expectedType reflect.Type, result *StrictValidateResult) {
-	if valueMap, ok := value.(map[string]any); ok {
-		// Dereference pointer types
-		if expectedType.Kind() == reflect.Pointer {
-			expectedType = expectedType.Elem()
-		}
+	if expectedType.Kind() == reflect.Pointer {
+		expectedType = expectedType.Elem()
+	}
 
+	if valueMap, ok := value.(map[string]any); ok {
 		// For regular structs, validate against struct fields
 		if expectedType.Kind() == reflect.Struct {
 			validateStructKeys(sectionName, valueMap, expectedType, result)
 
 			return
-
 		}
 
 		// For maps, validate each key if it's a nested type
@@ -170,20 +189,27 @@ func validateNestedSection(sectionName string, value any, expectedType reflect.T
 		}
 	}
 
-	// For slices, validate each element if it's a nested type
-	if valueSlice, ok := value.([]any); ok && expectedType.Kind() == reflect.Slice {
+	// For slices, validate each element if it's a nested type.
+	// patchRoot normalizes several sections into []map[string]any instead of []any.
+	if expectedType.Kind() == reflect.Slice {
 		elemType := expectedType.Elem()
 		if elemType.Kind() == reflect.Pointer {
 			elemType = elemType.Elem()
 		}
 
 		if isNestedType(elemType) {
-			for i, elem := range valueSlice {
-				section := fmt.Sprintf("%s[%d]", sectionName, i)
-				validateNestedSection(section, elem, elemType, result)
+			switch valueSlice := value.(type) {
+			case []any:
+				for i, elem := range valueSlice {
+					section := fmt.Sprintf("%s[%d]", sectionName, i)
+					validateNestedSection(section, elem, elemType, result)
+				}
+			case []map[string]any:
+				for i, elem := range valueSlice {
+					section := fmt.Sprintf("%s[%d]", sectionName, i)
+					validateNestedSection(section, elem, elemType, result)
+				}
 			}
-
-			return
 		}
 	}
 }
@@ -192,25 +218,8 @@ func validateNestedSection(sectionName string, value any, expectedType reflect.T
 func validateStructKeys(sectionPath string, data map[string]any, structType reflect.Type, result *StrictValidateResult) {
 	recognizedFields := getFields(structType)
 
-	// Check for inline embedded structs
-	inlineFields := getInlineFields(structType)
-
 	for key, value := range data {
-		// First check regular fields
 		fieldInfo, recognized := recognizedFields[key]
-
-		// If not found in regular fields, check inline embedded fields
-		if !recognized {
-			for _, inlineType := range inlineFields {
-				inlineRecognized := getFields(inlineType)
-				if _, ok := inlineRecognized[key]; ok {
-					recognized = true
-
-					break
-				}
-			}
-		}
-
 		if !recognized {
 			if result.UnrecognizedKeys[sectionPath] == nil {
 				result.UnrecognizedKeys[sectionPath] = []string{}
@@ -221,34 +230,11 @@ func validateStructKeys(sectionPath string, data map[string]any, structType refl
 		}
 
 		// If this field is also nested, validate it recursively
-		if recognized && fieldInfo.isNested && value != nil {
+		if fieldInfo.isNested && value != nil {
 			nestedPath := fmt.Sprintf("%s.%s", sectionPath, key)
 			validateNestedSection(nestedPath, value, fieldInfo.fieldType, result)
 		}
 	}
-}
-
-// getInlineFields finds all fields with inline tags
-func getInlineFields(t reflect.Type) []reflect.Type {
-	var inlineTypes []reflect.Type
-
-	for field := range t.Fields() {
-		field := field
-
-		// Check if field has inline tag
-		tomlTag := field.Tag.Get("toml")
-		jsonTag := field.Tag.Get("json")
-
-		if strings.Contains(tomlTag, "inline") || strings.Contains(jsonTag, "inline") {
-			fieldType := field.Type
-			if fieldType.Kind() == reflect.Pointer {
-				fieldType = fieldType.Elem()
-			}
-			inlineTypes = append(inlineTypes, fieldType)
-		}
-	}
-
-	return inlineTypes
 }
 
 // FormatStrictValidationErrors formats the strict validation results as a user-friendly string
