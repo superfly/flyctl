@@ -140,6 +140,8 @@ func TestComposeCommandForms(t *testing.T) {
 		{name: "shell script", yaml: `{entrypoint: ["/bin/sh", "-c"], command: 'echo ready && echo serving'}`, entrypoint: []string{"/bin/sh", "-c"}, command: []string{"echo ready && echo serving"}},
 		{name: "shell flags", yaml: `{entrypoint: 'bash -lc', command: 'echo "$HOME" | cat'}`, entrypoint: []string{"bash", "-lc"}, command: []string{`echo "$HOME" | cat`}},
 		{name: "shell option value", yaml: `{entrypoint: ["bash", "-o", "pipefail", "-c"], command: "echo a | cat"}`, entrypoint: []string{"bash", "-o", "pipefail", "-c"}, command: []string{"echo a | cat"}},
+		{name: "bash rcfile", yaml: `{entrypoint: ["bash", "--rcfile", "/dev/null", "-c"], command: "echo ready"}`, entrypoint: []string{"bash", "--rcfile", "/dev/null", "-c"}, command: []string{"echo ready"}},
+		{name: "bash init file", yaml: `{entrypoint: '/bin/bash --init-file /dev/null -c', command: "echo ready"}`, entrypoint: []string{"/bin/bash", "--init-file", "/dev/null", "-c"}, command: []string{"echo ready"}},
 		{name: "end of shell options", yaml: `{entrypoint: ["sh", "-c", "--"], command: "echo ready"}`, entrypoint: []string{"sh", "-c", "--"}, command: []string{"echo ready"}},
 		{name: "shell without command flag", yaml: `{entrypoint: ["bash", "--norc"], command: "run.sh --help"}`, entrypoint: []string{"bash", "--norc"}, command: []string{"run.sh", "--help"}},
 		{name: "script already supplied", yaml: `{entrypoint: ["sh", "-c", "echo ok"], command: 'one two'}`, entrypoint: []string{"sh", "-c", "echo ok"}, command: []string{"one", "two"}},

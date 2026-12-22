@@ -214,7 +214,8 @@ func shellExpectsScript(entrypoint []string) bool {
 	if len(entrypoint) < 2 {
 		return false
 	}
-	switch path.Base(entrypoint[0]) {
+	shell := path.Base(entrypoint[0])
+	switch shell {
 	case "sh", "ash", "bash", "dash", "ksh", "zsh":
 	default:
 		return false
@@ -229,6 +230,9 @@ func shellExpectsScript(entrypoint []string) bool {
 		case !strings.HasPrefix(arg, "-"):
 			// The entrypoint already supplies a script or file.
 			return false
+		case shell == "bash" && (arg == "--rcfile" || arg == "--init-file"):
+			i++ // Skip the startup file path.
+			continue
 		case strings.HasPrefix(arg, "--"):
 			continue
 		}
