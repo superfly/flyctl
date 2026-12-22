@@ -30,6 +30,7 @@ func newTestLeasableMachine(client *mock.FlapsClient, m *fly.Machine) *leasableM
 		colorize:    ios.ColorScheme(),
 		appName:     "test-app",
 		machine:     m,
+		machineID:   m.ID,
 		retryDelay:  func(time.Duration) time.Duration { return time.Millisecond },
 	}
 }

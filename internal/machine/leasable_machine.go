@@ -99,6 +99,7 @@ type leasableMachine struct {
 	colorize               *iostreams.ColorScheme
 	appName                string
 	machine                *fly.Machine
+	machineID              string // Update replaces machine while the background refresher is running.
 	leaseRefreshCancelFunc context.CancelFunc
 	destroyed              atomic.Bool // Read by the background lease refresher during teardown.
 	showLogs               bool
@@ -128,6 +129,7 @@ func NewLeasableMachine(flapsClient flapsutil.FlapsClient, io *iostreams.IOStrea
 		colorize:    io.ColorScheme(),
 		appName:     appName,
 		machine:     machine,
+		machineID:   machine.ID,
 		leaseNonce:  machine.LeaseNonce,
 		showLogs:    showLogs,
 	}
@@ -772,18 +774,18 @@ func (lm *leasableMachine) RefreshLease(ctx context.Context, duration time.Durat
 	}
 
 	seconds := int(duration.Seconds())
-	refreshedLease, err := lm.flapsClient.RefreshLease(ctx, lm.appName, lm.machine.ID, &seconds, lm.leaseNonce)
+	refreshedLease, err := lm.flapsClient.RefreshLease(ctx, lm.appName, lm.machineID, &seconds, lm.leaseNonce)
 	if err != nil {
 		return err
 	}
 	if refreshedLease.Status != "success" {
-		return fmt.Errorf("did not acquire lease for machine %s status: %s code: %s message: %s", lm.machine.ID, refreshedLease.Status, refreshedLease.Code, refreshedLease.Message)
+		return fmt.Errorf("did not acquire lease for machine %s status: %s code: %s message: %s", lm.machineID, refreshedLease.Status, refreshedLease.Code, refreshedLease.Message)
 	} else if refreshedLease.Data == nil {
-		return fmt.Errorf("missing data from lease response for machine %s, assuming not successful", lm.machine.ID)
+		return fmt.Errorf("missing data from lease response for machine %s, assuming not successful", lm.machineID)
 	} else if refreshedLease.Data.Nonce != lm.leaseNonce {
-		return fmt.Errorf("unexpectedly received a new nonce when trying to refresh lease on machine %s", lm.machine.ID)
+		return fmt.Errorf("unexpectedly received a new nonce when trying to refresh lease on machine %s", lm.machineID)
 	}
-	terminal.Debugf("got lease on machine %s: %v\n", lm.machine.ID, refreshedLease)
+	terminal.Debugf("got lease on machine %s: %v\n", lm.machineID, refreshedLease)
 
 	return nil
 }
@@ -855,7 +857,7 @@ func (lm *leasableMachine) refreshLeaseUntilCanceled(ctx context.Context, durati
 			// machine is gone, no need to refresh its lease
 			return
 		default:
-			terminal.Warnf("error refreshing lease for machine %s: %v\n", lm.machine.ID, err)
+			terminal.Warnf("error refreshing lease for machine %s: %v\n", lm.machineID, err)
 			next = retry
 		}
 	}
