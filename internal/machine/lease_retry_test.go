@@ -42,6 +42,7 @@ func TestLeaseRefreshHTTPRetries(t *testing.T) {
 			cancel()
 			return time.Hour
 		}
+
 		return 0
 	}
 	lm.refreshLeaseUntilCanceled(ctx, 13*time.Second, 4*time.Second)
