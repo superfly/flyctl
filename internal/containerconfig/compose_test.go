@@ -137,6 +137,8 @@ func TestComposeCommandForms(t *testing.T) {
 		{name: "lists", yaml: `{entrypoint: ["sh", "-c"], command: ["echo 'a b'", ""]}`, entrypoint: []string{"sh", "-c"}, command: []string{"echo 'a b'", ""}},
 		{name: "hash in command", yaml: `command: 'server --color #ff8800 --port 8080'`, command: []string{"server", "--color", "#ff8800", "--port", "8080"}},
 		{name: "hash in entrypoint", yaml: `entrypoint: 'server --color #ff8800 --port 8080'`, entrypoint: []string{"server", "--color", "#ff8800", "--port", "8080"}},
+		{name: "literal separators in command", yaml: `command: 'tool a&b | cat'`, command: []string{"tool", "a&b", "|", "cat"}},
+		{name: "literal separators in entrypoint", yaml: `entrypoint: 'tool a;b <in 2>out'`, entrypoint: []string{"tool", "a;b", "<in", "2>out"}},
 		{name: "shell script", yaml: `{entrypoint: ["/bin/sh", "-c"], command: 'echo ready && echo serving'}`, entrypoint: []string{"/bin/sh", "-c"}, command: []string{"echo ready && echo serving"}},
 		{name: "env shell", yaml: `{entrypoint: ["/usr/bin/env", "sh", "-c"], command: 'echo ready && echo serving'}`, entrypoint: []string{"/usr/bin/env", "sh", "-c"}, command: []string{"echo ready && echo serving"}},
 		{name: "busybox shell", yaml: `{entrypoint: ["busybox", "sh", "-c"], command: 'echo ready && echo serving'}`, entrypoint: []string{"busybox", "sh", "-c"}, command: []string{"echo ready && echo serving"}},

@@ -192,8 +192,11 @@ func parseCommand(command any, entrypoint []string) ([]string, error) {
 		if shellExpectsScript(entrypoint) {
 			return []string{v}, nil
 		}
-		// Use Compose's word splitting without local expansion or execution.
-		return new(shellwords.Parser).Parse(v)
+		// Without a shell, separators are literal arguments or parts of words.
+		var parser shellwords.Parser
+		parser.SetExcludeSeparators(';', '&', '|', '<', '>')
+
+		return parser.Parse(v)
 	case []any:
 		args := make([]string, 0, len(v))
 		for _, arg := range v {
