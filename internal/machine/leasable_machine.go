@@ -813,23 +813,40 @@ func (lm *leasableMachine) refreshLeaseUntilCanceled(ctx context.Context, durati
 	ttl := duration.Truncate(time.Second)
 	timeout := min(LeaseRequestTimeout, max(time.Second, ttl/2))
 
+	// The server rounds expiry down to Unix seconds. Estimate the window
+	// from loop startup (acquisition may be earlier), then each successful
+	// request's start so response latency counts against the next window.
+	window := ttl - time.Second
+	// Deploy may launch with a shorter lease than it requests on renewal.
+	// Its initial refresh delay is one third of the launch window.
+	renewBy := time.Now().Add(min(window, 3*delayBetween))
 	next := b
 	for {
+		delay := lm.nextRetryDelay(next)
+		if next == retry {
+			// Leave one retry interval for the request without accelerating
+			// sustained failures once this window has passed.
+			if left := time.Until(renewBy) - leaseRefreshRetryDelay; left >= leaseRefreshRetryDelay {
+				delay = min(delay, left)
+			}
+		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(lm.nextRetryDelay(next)):
+		case <-time.After(delay):
 		}
 		if lm.IsDestroyed() {
 			return
 		}
 
+		started := time.Now()
 		refreshCtx, cancel := context.WithTimeoutCause(ctx, timeout, fmt.Errorf("refreshing machine lease: %w", context.DeadlineExceeded))
 		// The loop already retries failures. Avoid a burst of HTTP retries while holding mu.
 		err := lm.RefreshLease(fly.WithoutHTTPRetries(refreshCtx), duration)
 		cancel()
 		switch {
 		case err == nil:
+			renewBy = started.Add(window)
 			retry.Reset()
 			next = b
 		case ctx.Err() != nil || errors.Is(err, context.Canceled):

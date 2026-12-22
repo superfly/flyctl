@@ -7,12 +7,14 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/fly-go/tokens"
+	"github.com/superfly/flyctl/internal/mock"
 )
 
 func TestLeaseRefreshHTTPRetries(t *testing.T) {
@@ -54,4 +56,38 @@ func TestLeaseRefreshHTTPRetries(t *testing.T) {
 	attempts.Store(0)
 	require.NoError(t, lm.RefreshLease(t.Context(), 13*time.Second))
 	require.Equal(t, int32(2), attempts.Load())
+}
+
+func TestBackgroundRefreshBeforeLeaseExpiry(t *testing.T) {
+	// Deploy can request a longer TTL on the first renewal after launch.
+	for _, duration := range []time.Duration{13 * time.Second, time.Minute} {
+		t.Run(duration.String(), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				// A 13s lease issued at .900 expires 12.1s later in whole Unix seconds.
+				time.Sleep(900 * time.Millisecond)
+				start := time.Now()
+				expiry := start.Add(13 * time.Second).Truncate(time.Second)
+				var renewed time.Time
+				client := &mock.FlapsClient{
+					RefreshLeaseFunc: func(_ context.Context, _, _ string, _ *int, nonce string) (*fly.MachineLease, error) {
+						if time.Since(start) < 8353*time.Millisecond {
+							time.Sleep(100 * time.Millisecond)
+							return nil, fmt.Errorf("unavailable")
+						}
+						renewed = time.Now()
+						cancel()
+						return successLease(nonce, "v1"), nil
+					},
+				}
+				lm := newTestLeasableMachine(client, &fly.Machine{ID: "m1"})
+				lm.leaseNonce = "n1"
+				lm.retryDelay = nil
+				lm.refreshLeaseUntilCanceled(ctx, duration, 4*time.Second)
+				require.False(t, renewed.IsZero())
+				require.True(t, renewed.Before(expiry), "renewed at %v, expired at %v", renewed, expiry)
+			})
+		})
+	}
 }
