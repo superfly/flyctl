@@ -2,7 +2,6 @@ package pages
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"strconv"
 	"strings"
@@ -491,92 +490,4 @@ func optBytes(n *int64) string {
 	}
 
 	return flypages.HumanBytes(*n)
-}
-
-func newLimits() *cobra.Command {
-	const (
-		short = "Show the Fly Pages plan limits"
-		long  = `Show the limits of each Fly Pages plan, as the API enforces them:
-file and storage sizes, sites, monthly bandwidth, and edge rules.`
-	)
-
-	cmd := command.New("limits", short, long, run(runLimits), requireSession)
-	cmd.Args = cobra.NoArgs
-	cmd.Example = `  fly pages limits
-  fly pages limits --json`
-	flag.Add(cmd, flag.JSONOutput())
-
-	return cmd
-}
-
-func runLimits(ctx context.Context) error {
-	io := iostreams.FromContext(ctx)
-	cfg := config.FromContext(ctx)
-	// The limits are public: no organization needed.
-	client, err := flypages.New(ctx, flypages.Options{BaseURL: cfg.PagesBaseURL})
-	if c, ok := ctx.Value(clientKey{}).(*flypages.Client); ok {
-		client, err = c, nil
-	}
-	if err != nil {
-		return err
-	}
-	raw, err := client.Limits(ctx)
-	if err != nil {
-		return err
-	}
-	if cfg.JSONOutput {
-		return render.JSON(io.Out, raw)
-	}
-
-	var limits struct {
-		DefaultPlan string                    `json:"default_plan"`
-		Plans       map[string]map[string]any `json:"plans"`
-	}
-	if err := json.Unmarshal(raw, &limits); err != nil {
-		return fmt.Errorf("decoding limits: %w", err)
-	}
-	plans := orderedKeys(limits.Plans, []string{"free", "paid"})
-	keys := map[string]bool{}
-	for _, p := range plans {
-		for k := range limits.Plans[p] {
-			if k != "plan" {
-				keys[k] = true
-			}
-		}
-	}
-	rows := [][]string{}
-	for _, k := range orderedKeys(keys, nil) {
-		row := []string{k}
-		for _, p := range plans {
-			row = append(row, limitValue(k, limits.Plans[p][k]))
-		}
-		rows = append(rows, row)
-	}
-
-	return render.Table(io.Out, "Default plan: "+limits.DefaultPlan, rows, append([]string{"Limit"}, plans...)...)
-}
-
-func limitValue(key string, v any) string {
-	switch n := v.(type) {
-	case nil:
-		return "no limit"
-	case []any:
-		parts := make([]string, 0, len(n))
-		for _, p := range n {
-			parts = append(parts, fmt.Sprint(p))
-		}
-
-		return strings.Join(parts, ", ")
-	case float64:
-		if strings.HasSuffix(key, "_bytes") {
-			return flypages.HumanBytes(int64(n))
-		}
-		if strings.HasSuffix(key, "_bytes_per_sec") {
-			return flypages.HumanBytes(int64(n)) + "/s"
-		}
-
-		return strconv.FormatFloat(n, 'f', -1, 64)
-	default:
-		return fmt.Sprint(v)
-	}
 }

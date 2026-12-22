@@ -121,16 +121,6 @@ func (c *Client) Usage(ctx context.Context) (*Usage, json.RawMessage, error) {
 	return &out, raw, nil
 }
 
-// Limits returns the published plan limits (GET /limits.json).
-func (c *Client) Limits(ctx context.Context) (json.RawMessage, error) {
-	var raw json.RawMessage
-	if err := c.do(ctx, http.MethodGet, "/limits.json", nil, nil, &raw); err != nil {
-		return nil, err
-	}
-
-	return raw, nil
-}
-
 // SetVisibility makes a site "public" or "private". Making it private (again)
 // mints a new access token, returned once on the site.
 func (c *Client) SetVisibility(ctx context.Context, siteID, visibility string) (*Site, json.RawMessage, error) {

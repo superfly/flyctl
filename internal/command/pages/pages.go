@@ -51,7 +51,6 @@ Fly Pages is a preview: commands and output may change.`
 		newDomains(),
 		newAnalytics(),
 		newUsage(),
-		newLimits(),
 		newPrivate(),
 		newPublic(),
 		newBackend(),
