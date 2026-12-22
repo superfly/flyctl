@@ -652,7 +652,7 @@ func isTimedOutTunnelProbe(err error) bool {
 		return false
 	}
 
-	return detail == "timed out (context deadline exceeded)" ||
+	return detail == "timed out (context deadline exceeded)" || detail == "dial: i/o timeout" ||
 		(strings.HasPrefix(detail, "read tcp ") && strings.HasSuffix(detail, ":53: i/o timeout"))
 }
 

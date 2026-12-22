@@ -15,6 +15,7 @@ import (
 
 const timedOutProbe = `Error contacting Fly.io API when probing "acme": timed out (context deadline exceeded)`
 const timedOutDNSProbe = `Error contacting Fly.io API when probing "acme": read tcp [fdaa::1]:23099->[fdaa::3]:53: i/o timeout`
+const timedOutDNSDial = `Error contacting Fly.io API when probing "acme": dial: i/o timeout`
 
 func probeClient(t *testing.T, replies ...string) (*Client, *atomic.Int32) {
 	t.Helper()
@@ -59,6 +60,7 @@ func TestWaitForTunnelRetriesTimedOutProbe(t *testing.T) {
 	}{
 		{name: "deadline", probeError: timedOutProbe},
 		{name: "DNS read", probeError: timedOutDNSProbe},
+		{name: "DNS dial", probeError: timedOutDNSDial},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			client, attempts := probeClient(t, tt.probeError, "")
@@ -72,13 +74,20 @@ func TestWaitForTunnelRetriesTimedOutProbe(t *testing.T) {
 }
 
 func TestWaitForTunnelRetriesTimedOutProbeOnce(t *testing.T) {
-	client, attempts := probeClient(t, timedOutProbe, timedOutProbe)
-	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
-	defer cancel()
+	for _, tt := range []struct{ name, probeError string }{
+		{name: "deadline", probeError: timedOutProbe},
+		{name: "DNS dial", probeError: timedOutDNSDial},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			client, attempts := probeClient(t, tt.probeError, tt.probeError)
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
 
-	err := client.WaitForTunnel(ctx, "acme", "")
-	require.ErrorContains(t, err, "timed out")
-	require.EqualValues(t, 2, attempts.Load())
+			err := client.WaitForTunnel(ctx, "acme", "")
+			require.ErrorContains(t, err, tt.probeError)
+			require.EqualValues(t, 2, attempts.Load())
+		})
+	}
 }
 
 func TestWaitForTunnelDoesNotRetryPermanentProbeError(t *testing.T) {
@@ -97,6 +106,10 @@ func TestTimedOutTunnelProbe(t *testing.T) {
 	}{
 		{name: "deadline", err: errors.New(timedOutProbe), want: true},
 		{name: "DNS read", err: errors.New(timedOutDNSProbe), want: true},
+		{name: "DNS dial", err: errors.New(timedOutDNSDial), want: true},
+		{name: "unrelated DNS dial", err: errors.New(`dial: i/o timeout`)},
+		{name: "permanent DNS dial", err: errors.New(`Error contacting Fly.io API when probing "acme": dial: connection refused`)},
+		{name: "aborted DNS connect", err: errors.New(`Error contacting Fly.io API when probing "acme": connect tcp [fdaa::3]:53: operation aborted`)},
 		{name: "caller deadline", err: context.DeadlineExceeded},
 		{name: "canceled", err: context.Canceled},
 		{name: "other probe error", err: errors.New(`Error contacting Fly.io API when probing "acme": network is unreachable`)},

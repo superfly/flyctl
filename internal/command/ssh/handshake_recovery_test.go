@@ -41,34 +41,66 @@ func TestConsoleRecoversFromSelectedMachineHandshakeEOF(t *testing.T) {
 	listener, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer listener.Close()
+	completed, hostSigner := serveConsoleSSH(t, listener, true)
+	var tunnelConnects atomic.Int32
+	startConsoleRecoveryAgent(t, listener.Addr().String(), &tunnelConnects, nil)
+	ctx := consoleRecoveryContext(t, hostSigner)
+	require.NoError(t, runConsole(ctx))
+	require.NoError(t, <-completed)
+	require.EqualValues(t, 2, tunnelConnects.Load())
+}
+
+func TestConsoleRetriesDNSDialTimeout(t *testing.T) {
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer listener.Close()
+	completed, hostSigner := serveConsoleSSH(t, listener, false)
+	var probes, tunnelConnects atomic.Int32
+	startConsoleRecoveryAgent(t, listener.Addr().String(), &tunnelConnects, func() string {
+		if probes.Add(1) == 1 {
+			return `Error contacting Fly.io API when probing "demo": dial: i/o timeout`
+		}
+		return ""
+	})
+	ctx := consoleRecoveryContext(t, hostSigner)
+	require.NoError(t, runConsole(ctx))
+	require.NoError(t, <-completed)
+	require.EqualValues(t, 2, probes.Load())
+	require.EqualValues(t, 1, tunnelConnects.Load())
+}
+
+func serveConsoleSSH(t *testing.T, listener net.Listener, dropFirst bool) (<-chan error, gossh.Signer) {
+	t.Helper()
 	_, hostKey, err := ed25519.GenerateKey(rand.Reader)
 	require.NoError(t, err)
 	hostSigner, err := gossh.NewSignerFromKey(hostKey)
 	require.NoError(t, err)
 	completed := make(chan error, 1)
 	go func() {
-		first, err := listener.Accept()
+		conn, err := listener.Accept()
 		if err != nil {
 			completed <- err
 			return
 		}
-		_ = first.SetDeadline(time.Now().Add(5 * time.Second))
-		_, err = bufio.NewReader(first).ReadString('\n')
-		_ = first.Close()
-		if err != nil {
-			completed <- err
-			return
+		if dropFirst {
+			_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+			_, err = bufio.NewReader(conn).ReadString('\n')
+			_ = conn.Close()
+			if err != nil {
+				completed <- err
+				return
+			}
+			conn, err = listener.Accept()
+			if err != nil {
+				completed <- err
+				return
+			}
 		}
-		second, err := listener.Accept()
-		if err != nil {
-			completed <- err
-			return
-		}
-		defer second.Close()
-		_ = second.SetDeadline(time.Now().Add(5 * time.Second))
+		defer conn.Close()
+		_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 		serverConfig := &gossh.ServerConfig{NoClientAuth: true}
 		serverConfig.AddHostKey(hostSigner)
-		server, channels, requests, err := gossh.NewServerConn(second, serverConfig)
+		server, channels, requests, err := gossh.NewServerConn(conn, serverConfig)
 		if err != nil {
 			completed <- err
 			return
@@ -100,10 +132,13 @@ func TestConsoleRecoversFromSelectedMachineHandshakeEOF(t *testing.T) {
 		completed <- errors.New("missing SSH exec request")
 	}()
 
-	var tunnelConnects atomic.Int32
-	startConsoleRecoveryAgent(t, listener.Addr().String(), &tunnelConnects)
+	return completed, hostSigner
+}
+
+func consoleRecoveryContext(t *testing.T, hostSigner gossh.Signer) context.Context {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
-	defer cancel()
+	t.Cleanup(cancel)
 	streams, _, _, _ := iostreams.Test()
 	ctx = iostreams.NewContext(ctx, streams)
 	ctx = config.NewContext(ctx, &config.Config{Tokens: new(tokens.Tokens)})
@@ -138,12 +173,10 @@ func TestConsoleRecoversFromSelectedMachineHandshakeEOF(t *testing.T) {
 		},
 	})
 
-	require.NoError(t, runConsole(ctx))
-	require.NoError(t, <-completed)
-	require.EqualValues(t, 2, tunnelConnects.Load())
+	return ctx
 }
 
-func startConsoleRecoveryAgent(t *testing.T, sshAddress string, connects *atomic.Int32) {
+func startConsoleRecoveryAgent(t *testing.T, sshAddress string, connects *atomic.Int32, probe func() string) {
 	t.Helper()
 	sockDir, err := os.MkdirTemp("", "fly-agent-")
 	require.NoError(t, err)
@@ -179,6 +212,12 @@ func startConsoleRecoveryAgent(t *testing.T, sshAddress string, connects *atomic
 				case request == "establish demo ":
 					writeAgentReply(conn, "ok "+string(establish))
 				case strings.HasPrefix(request, "probe "):
+					if probe != nil {
+						if reply := probe(); reply != "" {
+							writeAgentReply(conn, "err "+reply)
+							return
+						}
+					}
 					writeAgentReply(conn, "ok")
 				case strings.HasPrefix(request, "connect "):
 					connects.Add(1)
