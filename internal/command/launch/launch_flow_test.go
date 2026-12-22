@@ -728,3 +728,43 @@ func TestDjangoStaticRootWithPath(t *testing.T) {
 		})
 	}
 }
+
+func TestLaunchPythonBuildpackRequirements(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		files                map[string]string
+		wantArg, wantCommand string
+	}{
+		{
+			name:        "requirements.in only",
+			files:       map[string]string{"requirements.in": "gunicorn==23.0.0\n"},
+			wantArg:     "requirements.in",
+			wantCommand: "gunicorn app:app",
+		},
+		{
+			name:        "Windows-only gunicorn",
+			files:       map[string]string{"requirements.in": "gunicorn; sys_platform == 'win32'\n", "app.py": ""},
+			wantArg:     "requirements.in",
+			wantCommand: "python app.py",
+		},
+		{
+			name:        "requirements.txt takes precedence",
+			files:       map[string]string{"requirements.txt": "requests\n", "requirements.in": "gunicorn\n", "main.py": ""},
+			wantCommand: "python main.py",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, _, err := newManifestEnv().launchFrom(t, tc.files, "--yes", "--no-create-app")
+			require.NoError(t, err)
+			require.Equal(t, "Python", res.manifest.Plan.ScannerFamily)
+			assert.True(t, res.cache.sourceInfo.SkipDeploy)
+			cfg := loadFlyToml(t, res.dir)
+			require.NotNil(t, cfg.Build)
+			assert.Equal(t, "paketobuildpacks/builder:base", cfg.Build.Builder)
+			assert.Equal(t, tc.wantArg, cfg.Build.Args["BP_PIP_REQUIREMENT"])
+			procfile, err := os.ReadFile(filepath.Join(res.dir, "Procfile"))
+			require.NoError(t, err)
+			assert.Contains(t, string(procfile), "web: "+tc.wantCommand+"\n")
+		})
+	}
+}

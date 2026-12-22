@@ -363,7 +363,7 @@ func configRequirements(sourceDir string, _ *ScannerConfig) (*SourceInfo, error)
 	}
 	terminal.Info("Detected " + filename)
 	deps, err := readPythonRequirements(filepath.Join(sourceDir, filename))
-	if err != nil || len(deps) == 0 {
+	if err != nil {
 		return nil, err
 	}
 	for i, dep := range deps {
@@ -381,7 +381,13 @@ func configRequirements(sourceDir string, _ *ScannerConfig) (*SourceInfo, error)
 		requirementsFile: filename,
 	}
 
-	return intoSource(cfg)
+	if len(deps) > 0 {
+		if src, err := intoSource(cfg); src != nil || err != nil {
+			return src, err
+		}
+	}
+
+	return pythonBuildpack(sourceDir, cfg), nil
 }
 
 func configurePython(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
@@ -401,7 +407,7 @@ func configurePython(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
 	if src != nil || err != nil {
 		return src, err
 	}
-	if !checksPass(sourceDir, fileExists("requirements.txt", "environment.yml", "poetry.lock", "Pipfile", "setup.py", "setup.cfg")) {
+	if !checksPass(sourceDir, fileExists("environment.yml", "poetry.lock", "Pipfile", "setup.py", "setup.cfg")) {
 		return nil, nil
 	}
 
@@ -410,9 +416,13 @@ func configurePython(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
 		return nil, err
 	}
 
+	return pythonBuildpack(sourceDir, PyCfg{pyVersion: pythonVersion}), nil
+}
+
+func pythonBuildpack(sourceDir string, cfg PyCfg) *SourceInfo {
 	files := templates("templates/python")
 	deployDocs := `We have generated a simple Procfile for you. Modify it to fit your needs and run "fly deploy" to deploy your application.`
-	if cmd := pythonWebCommand(sourceDir); cmd != "" {
+	if cmd := pythonWebCommand(sourceDir, cfg.deps); cmd != "" {
 		files = append(files, SourceFile{
 			Path:     "Procfile",
 			Contents: []byte("# TODO: Modify this Procfile to fit your needs\nweb: " + cmd + "\n"),
@@ -432,17 +442,24 @@ func configurePython(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
 		},
 		SkipDeploy: true,
 		DeployDocs: deployDocs,
-		Runtime:    plan.RuntimeStruct{Language: "python", Version: pythonVersion},
+		Runtime:    plan.RuntimeStruct{Language: "python", Version: cfg.pyVersion},
+	}
+	if cfg.requirementsFile == "requirements.in" {
+		// Paketo looks for requirements.txt unless given the path at build time.
+		s.BuildArgs = map[string]string{"BP_PIP_REQUIREMENT": cfg.requirementsFile}
 	}
 
-	return s, nil
+	return s
 }
 
 // pythonWebCommand picks the Procfile web command for the buildpack fallback.
 // It only uses gunicorn when the app installs it, since the buildpack image
 // contains nothing beyond the app's own dependencies.
-func pythonWebCommand(sourceDir string) string {
-	depFiles := []string{"requirements.txt", "requirements.in", "pyproject.toml", "Pipfile", "setup.py", "setup.cfg", "environment.yml"}
+func pythonWebCommand(sourceDir string, requirements []string) string {
+	if slices.Contains(requirements, "gunicorn") {
+		return "gunicorn app:app"
+	}
+	depFiles := []string{"pyproject.toml", "Pipfile", "setup.py", "setup.cfg", "environment.yml"}
 	for _, f := range depFiles {
 		if checksPass(sourceDir, dirContains(f, "gunicorn")) {
 			return "gunicorn app:app"
