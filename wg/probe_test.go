@@ -2,6 +2,7 @@ package wg
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -303,6 +304,28 @@ func TestProbeTimeoutOrdering(t *testing.T) {
 		tunnel.finishProbe(next, context.DeadlineExceeded, true)
 		require.NotZero(t, tunnel.lastProbeTimeout, "the next timeout must count")
 	})
+}
+
+func TestProbeNetstackDialTimeoutEnablesHandshakeRecovery(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		err          error
+		callerActive bool
+		wantRetry    bool
+	}{
+		{name: "timeout", err: &net.OpError{Op: "dial", Err: errors.New("i/o timeout")}, callerActive: true, wantRetry: true},
+		{name: "caller canceled", err: &net.OpError{Op: "dial", Err: errors.New("i/o timeout")}},
+		{name: "refused", err: &net.OpError{Op: "dial", Err: errors.New("connection refused")}, callerActive: true},
+		{name: "aborted", err: &net.OpError{Op: "connect", Err: errors.New("operation aborted")}, callerActive: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tunnel := localProbeTunnel(t)
+			tunnel.probeSuccesses = 1
+			attempt, _ := tunnel.beginProbe(t.Context())
+			tunnel.finishProbe(attempt, tt.err, tt.callerActive)
+			require.Equal(t, tt.wantRetry, tunnel.retryProbeHandshake(t.Context()))
+		})
+	}
 }
 
 func (t *Tunnel) retryProbeHandshake(ctx context.Context) bool {
