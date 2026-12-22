@@ -208,9 +208,53 @@ func parseCommand(command any, entrypoint []string) ([]string, error) {
 	}
 }
 
+// env takes options and NAME=value assignments before the command.
+func envCommand(args []string) []string {
+	for len(args) > 0 && strings.HasPrefix(args[0], "-") {
+		opt, _, inline := strings.Cut(args[0], "=")
+		args = args[1:]
+		if opt == "--" {
+			break
+		}
+		switch opt {
+		case "-", "-i", "--ignore-environment":
+		case "-u", "--unset", "-C", "--chdir":
+			if !inline && len(args) > 0 {
+				args = args[1:]
+			}
+		default:
+			// Other options like -S can change the command itself.
+			return nil
+		}
+	}
+	for len(args) > 0 && strings.Contains(args[0], "=") {
+		args = args[1:]
+	}
+
+	return args
+}
+
+// Follow only wrappers that launch the next command. In "env echo sh -c",
+// the shell name is just an argument to echo.
+func unwrapEntrypoint(args []string) []string {
+	for len(args) > 0 {
+		switch path.Base(args[0]) {
+		case "env":
+			args = envCommand(args[1:])
+		case "busybox":
+			args = args[1:]
+		default:
+			return args
+		}
+	}
+
+	return nil
+}
+
 // A shell's -c takes the entire next argument as its script. Splitting it
 // would turn everything after the first word into positional parameters.
 func shellExpectsScript(entrypoint []string) bool {
+	entrypoint = unwrapEntrypoint(entrypoint)
 	if len(entrypoint) < 2 {
 		return false
 	}
