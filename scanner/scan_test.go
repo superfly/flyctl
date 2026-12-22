@@ -157,6 +157,15 @@ func TestScanGo(t *testing.T) {
 		assert.True(t, si.SkipDeploy)
 	})
 
+	t.Run("go.mod without go directive uses default version", func(t *testing.T) {
+		si := scanFiles(t, map[string]string{"go.mod": "module example.com/app\n", "go.sum": ""})
+		require.NotNil(t, si)
+
+		assert.Equal(t, "1", si.BuildArgs["GO_VERSION"])
+		assert.Equal(t, "1", si.Runtime.Version)
+		assert.False(t, si.SkipDeploy)
+	})
+
 	t.Run("invalid go.mod still launches", func(t *testing.T) {
 		si := scanFiles(t, map[string]string{"go.mod": "not a go.mod\n", "go.sum": ""})
 		require.NotNil(t, si)
