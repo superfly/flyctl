@@ -302,3 +302,41 @@ func TestConfigurePythonPep621CopiesProjectBeforeInstall(t *testing.T) {
 	require.NotEqual(t, -1, install, dockerfile)
 	assert.Contains(t, builder[:install], "COPY . .", "project must be copied before pip install .")
 }
+
+// A requirement can be followed by any PEP 508 version operator, an
+// environment marker, a direct reference or extras, and may be indented. The
+// name that is left decides which framework fly launch detects.
+func TestParsePyDep(t *testing.T) {
+	for dep, want := range map[string]string{
+		"flask":                       "flask",
+		"Flask==3.0.0":                "flask",
+		"flask===3.0.0":               "flask",
+		"flask>=3,<4":                 "flask",
+		"flask<=3.0":                  "flask",
+		"flask~=3.0":                  "flask",
+		"flask!=3.0.1":                "flask",
+		"fastapi != 0.100.0":          "fastapi",
+		"fastapi[standard]>=0.100":    "fastapi",
+		"flask>2.1; os_name != 'nt'":  "flask",
+		"flask @ https://example.com": "flask",
+		"flask@https://example.com":   "flask",
+		"  flask==3.0.0":              "flask",
+		"\tflask==3.0.0":              "flask",
+		"flask\t>=3":                  "flask",
+		"flask (>=3.0)":               "flask",
+	} {
+		assert.Equal(t, want, parsePyDep(dep), "dep %q", dep)
+	}
+}
+
+// A framework pinned away from one release (flask!=3.0.1) is still Flask.
+func TestConfigureRequirementsExcludedVersion(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "requirements.txt"), []byte("flask!=3.0.1\ngunicorn\n"), 0o644))
+
+	src, err := configRequirements(dir, nil)
+	require.NoError(t, err)
+	require.NotNil(t, src, "flask!=3.0.1 should be detected as a Flask app")
+	assert.Equal(t, "Flask", src.Family)
+}

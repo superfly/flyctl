@@ -115,14 +115,12 @@ func parsePyDep(dep string) string {
 	// e.g. "pytest < 5.0.0" -> "pytest"
 	// e.g. "numpy~=1.19.2" -> "numpy"
 	// e.g. "django>2.1; os_name != 'nt'" -> "django"
-	dep = strings.ToLower(dep)
-	dep = strings.Split(dep, ";")[0]
-	dep = strings.Split(dep, " ")[0]
-	dep = strings.Split(dep, "[")[0]
-	dep = strings.Split(dep, "==")[0]
-	dep = strings.Split(dep, ">")[0]
-	dep = strings.Split(dep, "<")[0]
-	dep = strings.Split(dep, "~=")[0]
+	// e.g. "flask!=3.0.1" -> "flask"
+	// e.g. "flask @ https://example.com/flask.zip" -> "flask"
+	dep = strings.ToLower(strings.TrimSpace(dep))
+	if end := strings.IndexAny(dep, " \t;[=<>~!@(,"); end >= 0 {
+		dep = dep[:end]
+	}
 
 	return dep
 }
