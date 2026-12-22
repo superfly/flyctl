@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/shlex"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/projectfile"
 	"github.com/superfly/flyctl/terminal"
@@ -180,6 +181,26 @@ func parseDependsOn(dependsOn any) (ServiceDependencies, error) {
 	}
 
 	return deps, nil
+}
+
+// parseCommand parses the string and list forms of command and entrypoint.
+// Compose splits a string into arguments, but doesn't run it in a shell.
+func parseCommand(command any) ([]string, error) {
+	switch v := command.(type) {
+	case string:
+		return shlex.Split(v)
+	case []any:
+		args := make([]string, 0, len(v))
+		for _, arg := range v {
+			if str, ok := arg.(string); ok {
+				args = append(args, str)
+			}
+		}
+
+		return args, nil
+	default:
+		return nil, nil
+	}
 }
 
 // parseVolume parses a Docker Compose volume string
@@ -405,34 +426,13 @@ func composeToMachineConfig(mConfig *fly.MachineConfig, compose *ComposeFile, ro
 		}
 
 		// Handle compose-specific entrypoint/command if specified
-		if service.Entrypoint != nil {
-			switch ep := service.Entrypoint.(type) {
-			case string:
-				container.EntrypointOverride = []string{ep}
-			case []any:
-				epSlice := make([]string, 0, len(ep))
-				for _, e := range ep {
-					if str, ok := e.(string); ok {
-						epSlice = append(epSlice, str)
-					}
-				}
-				container.EntrypointOverride = epSlice
-			}
+		container.EntrypointOverride, err = parseCommand(service.Entrypoint)
+		if err != nil {
+			return fmt.Errorf("failed to parse entrypoint for service '%s': %w", serviceName, err)
 		}
-
-		if service.Command != nil {
-			switch cmd := service.Command.(type) {
-			case string:
-				container.CmdOverride = []string{cmd}
-			case []any:
-				cmdSlice := make([]string, 0, len(cmd))
-				for _, c := range cmd {
-					if str, ok := c.(string); ok {
-						cmdSlice = append(cmdSlice, str)
-					}
-				}
-				container.CmdOverride = cmdSlice
-			}
+		container.CmdOverride, err = parseCommand(service.Command)
+		if err != nil {
+			return fmt.Errorf("failed to parse command for service '%s': %w", serviceName, err)
 		}
 
 		// If no entrypoint/command specified in compose, let container use image defaults

@@ -125,6 +125,38 @@ func TestComposeEnvironmentForms(t *testing.T) {
 	}
 }
 
+func TestComposeCommandForms(t *testing.T) {
+	for _, tt := range []struct {
+		name, yaml          string
+		entrypoint, command []string
+		wantErr             string
+	}{
+		{name: "string command", yaml: `command: redis-server  --appendonly yes`, command: []string{"redis-server", "--appendonly", "yes"}},
+		{name: "folded command", yaml: "command: >\n      echo a\n      b\n", command: []string{"echo", "a", "b"}},
+		{name: "quoted entrypoint", yaml: `entrypoint: sh -c "a && b"`, entrypoint: []string{"sh", "-c", "a && b"}},
+		{name: "lists", yaml: `{entrypoint: ["sh", "-c"], command: ["echo 'a b'", ""]}`, entrypoint: []string{"sh", "-c"}, command: []string{"echo 'a b'", ""}},
+		{name: "empty", yaml: `{entrypoint: "", command: []}`, entrypoint: []string{}, command: []string{}},
+		{name: "unbalanced command", yaml: `command: echo "a`, wantErr: "failed to parse command for service 'web'"},
+		{name: "unbalanced entrypoint", yaml: `entrypoint: echo 'a`, wantErr: "failed to parse entrypoint for service 'web'"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var service ComposeService
+			require.NoError(t, yaml.Unmarshal([]byte(tt.yaml), &service))
+			service.Image = "redis"
+			var m fly.MachineConfig
+			err := composeToMachineConfig(&m, &ComposeFile{Services: map[string]ComposeService{"web": service}}, projectfile.Directory{}, "")
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, m.Containers, 1)
+			require.Equal(t, tt.entrypoint, m.Containers[0].EntrypointOverride)
+			require.Equal(t, tt.command, m.Containers[0].CmdOverride)
+		})
+	}
+}
+
 func TestParseComposeRestartPolicy(t *testing.T) {
 	tests := []struct {
 		name    string
