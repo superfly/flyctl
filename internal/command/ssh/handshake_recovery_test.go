@@ -131,6 +131,7 @@ func serveConsoleSSH(t *testing.T, listener net.Listener, dropFirst bool) (<-cha
 		}
 		completed <- errors.New("missing SSH exec request")
 	}()
+
 	return completed, hostSigner
 }
 

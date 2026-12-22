@@ -55,6 +55,7 @@ func TestSSHAfterDNSDialTimeout(t *testing.T) {
 		if errors.Is(err, context.DeadlineExceeded) {
 			err = fmt.Errorf("timed out (%w)", err)
 		}
+
 		return fmt.Sprintf(`Error contacting Fly.io API when probing "acme": %s`, err)
 	})
 	client, err := agent.DefaultClient(ctx)

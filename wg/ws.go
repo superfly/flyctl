@@ -611,6 +611,7 @@ func isTimeout(e error) bool {
 	// WireGuard's netstack wraps an expired dial in a net.OpError whose
 	// inner error is plain text, so net.OpError.Timeout reports false.
 	var opErr *net.OpError
+
 	return errors.As(e, &opErr) && opErr.Op == "dial" && opErr.Err != nil && opErr.Err.Error() == "i/o timeout"
 }
 
