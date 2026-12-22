@@ -21,43 +21,47 @@ import (
 
 // setup django with a postgres database
 func configureDjango(sourceDir string, config *ScannerConfig) (*SourceInfo, error) {
-	// This runs before the Dockerfile scanner. Avoid parsing unrelated
-	// requirements files just because a project has one.
-	var requirements []string
-	if checksPass(sourceDir, dirContains("requirements.txt", "(?i)django")) {
-		var err error
-		requirements, err = readPythonRequirements(filepath.Join(sourceDir, "requirements.txt"))
-		if err != nil {
-			return nil, err
+	// Choose the dependency file once. The Dockerfile, Python version,
+	// services and start command must all describe the same installation.
+	requirements, err := djangoRequirements(sourceDir, "requirements.txt")
+	if err != nil {
+		return nil, err
+	}
+	pipfile, err := djangoRequirements(sourceDir, "Pipfile")
+	if err != nil {
+		return nil, err
+	}
+	project, err := djangoRequirements(sourceDir, "pyproject.toml")
+	if err != nil {
+		return nil, err
+	}
+	vars := make(map[string]any)
+	var deps *djangoDeps
+	switch {
+	case pipfile != nil && checksPass(sourceDir, fileExists("Pipfile.lock")):
+		deps = pipfile
+		vars["pipenv"] = true
+	case project != nil && checksPass(sourceDir, fileExists("poetry.lock")):
+		deps = project
+		vars["poetry"] = true
+	case project != nil && project.legacyPoetry:
+		deps = project
+		vars["poetryUnlocked"] = true
+	case requirements != nil:
+		deps = requirements
+	case pipfile != nil:
+		deps = pipfile
+		vars["pipenvUnlocked"] = true
+	case project != nil:
+		deps = project
+		if checksPass(sourceDir, fileExists("uv.lock")) {
+			vars["uvLock"] = true
+		} else {
+			vars["pyproject"] = true
 		}
-	}
-	// Keep matching dependencies like django-redis and psycopg2-binary,
-	// but only on requirement lines that can apply to the Linux image.
-	hasRequirement := func(name string) bool {
-		return slices.ContainsFunc(requirements, func(line string) bool {
-			return strings.Contains(line, name)
-		})
-	}
-	requirementsHasDjango := slices.ContainsFunc(requirements, func(line string) bool {
-		return strings.Contains(strings.ToLower(line), "django")
-	})
-	pipfileHasDjango := checksPass(sourceDir, dirContains("Pipfile", "(?i)Django"))
-	pyprojectHasDjango := checksPass(sourceDir, dirContains("pyproject.toml", "(?i)Django"))
-	if !requirementsHasDjango && !pipfileHasDjango && !pyprojectHasDjango {
+	default:
 		return nil, nil
 	}
-	var hasPEP621, hasPoetryMetadata bool
-	if pyprojectHasDjango {
-		pyproject, err := readTomlFile(filepath.Join(sourceDir, "pyproject.toml"))
-		if err != nil {
-			return nil, err
-		}
-		_, hasPEP621 = pyproject["project"]
-		if tool, ok := pyproject["tool"].(map[string]any); ok {
-			_, hasPoetryMetadata = tool["poetry"]
-		}
-	}
-	legacyPoetry := !hasPEP621 && hasPoetryMetadata
 
 	port := config.ExistingPort
 	if port <= 0 {
@@ -82,8 +86,6 @@ func configureDjango(sourceDir string, config *ScannerConfig) (*SourceInfo, erro
 		SkipDeploy:     false,
 		ConsoleCommand: "/code/manage.py shell",
 	}
-
-	vars := make(map[string]any)
 
 	// keep `pythonLatestSupported` up to date: https://devguide.python.org/versions/#supported-versions
 	// Keep the default `pythonVersion` as "3.12"
@@ -111,17 +113,7 @@ func configureDjango(sourceDir string, config *ScannerConfig) (*SourceInfo, erro
 					// the project uses: macOS still ships 3.9. Don't build on
 					// it when the Django this project asks for can't be
 					// installed there.
-					depsFile := "pyproject.toml"
-					switch {
-					case pipfileHasDjango && checksPass(sourceDir, fileExists("Pipfile.lock")):
-						depsFile = "Pipfile"
-					case pyprojectHasDjango && (legacyPoetry || checksPass(sourceDir, fileExists("poetry.lock"))):
-					case requirementsHasDjango:
-						depsFile = "requirements.txt"
-					case pipfileHasDjango:
-						depsFile = "Pipfile"
-					}
-					djangoVersion, djangoPython := djangoRequiredPython(filepath.Join(sourceDir, depsFile))
+					djangoVersion, djangoPython := djangoRequiredPython(deps.path)
 					if djangoPython != nil && userVersion.LT(*djangoPython) {
 						s.Notice += fmt.Sprintf(`
 [WARNING] It looks like you have Python %s installed, but Django %s needs Python %d.%d or newer. Using Python %s to build your image instead.
@@ -157,23 +149,6 @@ Make sure to update the Dockerfile to use an image that is compatible with the P
 	vars["pythonVersion"] = pythonVersion
 	vars["pinnedPythonVersion"] = pinned
 
-	switch {
-	case pipfileHasDjango && checksPass(sourceDir, fileExists("Pipfile.lock")):
-		vars["pipenv"] = true
-	case pyprojectHasDjango && checksPass(sourceDir, fileExists("poetry.lock")):
-		vars["poetry"] = true
-	case pyprojectHasDjango && legacyPoetry:
-		vars["poetryUnlocked"] = true
-	case requirementsHasDjango:
-		// The default template path installs requirements.txt.
-	case pipfileHasDjango:
-		vars["pipenvUnlocked"] = true
-	case checksPass(sourceDir, fileExists("uv.lock")):
-		vars["uvLock"] = true
-	default:
-		vars["pyproject"] = true
-	}
-
 	wsgiFiles, err := djangoProjectFiles(sourceDir, "**/wsgi.py")
 	if err == nil && len(wsgiFiles) > 0 {
 		wsgiFilesLen := len(wsgiFiles)
@@ -193,14 +168,11 @@ This module is used on Dockerfile to start the Gunicorn server process.
 		}
 	}
 
-	hasDependency := func(name string) bool {
-		return hasRequirement(name) || checksPass(sourceDir, dirContains("Pipfile", name), dirContains("pyproject.toml", name))
-	}
-	vars["hasGunicorn"] = hasDependency("gunicorn")
-	vars["hasDaphne"] = hasDependency("daphne")
-	vars["hasUvicorn"] = hasDependency("uvicorn")
-	s.RedisDesired = hasDependency("redis")
-	s.ObjectStorageDesired = hasDependency("boto")
+	vars["hasGunicorn"] = deps.has("gunicorn")
+	vars["hasDaphne"] = deps.has("daphne")
+	vars["hasUvicorn"] = deps.has("uvicorn")
+	s.RedisDesired = deps.has("redis")
+	s.ObjectStorageDesired = deps.has("boto")
 
 	asgiFiles, err := djangoProjectFiles(sourceDir, "**/asgi.py")
 	if err == nil && len(asgiFiles) > 0 {
@@ -286,12 +258,14 @@ Optionally, you can use django.core.management.utils.get_random_secret_key() to 
 	}
 
 	// check if project has a postgres dependency
-	if hasDependency("psycopg") {
+	if deps.has("psycopg") {
 		vars["hasPostgres"] = true
 		s.ReleaseCmd = "python manage.py migrate --noinput"
 		s.DatabaseDesired = DatabaseKindPostgres
 
-		if !hasRequirement("django-environ") && !hasRequirement("dj-database-url") {
+		// Only the requirements.txt path has opted into automatic deployment
+		// with a database URL reader. Don't take one from a stale file.
+		if deps != requirements || (!deps.has("django-environ") && !deps.has("dj-database-url")) {
 			s.SkipDeploy = true
 			s.DeployDocs = s.DeployDocs + `
 Your Django app is almost ready to deploy!
@@ -335,7 +309,7 @@ For detailed documentation, see https://fly.dev/docs/django/
 	vars["cmd"] = string(jsonData)
 
 	// check if project has a celery dependency
-	if len(settingsFiles) == 1 && hasDependency("celery") {
+	if len(settingsFiles) == 1 && deps.has("celery") {
 		segments := strings.Split(settingsFiles[0], string(os.PathSeparator))
 		s.Processes = map[string]string{
 			"app":    strings.Join(cmd, " "),
@@ -362,6 +336,43 @@ For detailed documentation, see https://fly.dev/docs/django/
 	s.Runtime = plan.RuntimeStruct{Language: "python", Version: pythonVersion}
 
 	return s, nil
+}
+
+type djangoDeps struct {
+	path         string
+	requirements []string
+	legacyPoetry bool
+}
+
+// Preserve matches such as django-redis and psycopg2-binary.
+func (d *djangoDeps) has(fragment string) bool {
+	return slices.ContainsFunc(d.requirements, func(req string) bool {
+		// Keep extras such as celery[redis], but not URLs or marker values.
+		if end := strings.IndexAny(req, "@;=<>~!("); end >= 0 {
+			req = req[:end]
+		}
+
+		return strings.Contains(strings.ToLower(req), fragment)
+	})
+}
+
+func djangoRequirements(dir, filename string) (*djangoDeps, error) {
+	// Django runs before the Dockerfile scanner. Don't parse unrelated files.
+	if !checksPass(dir, dirContains(filename, "(?i)django")) {
+		return nil, nil
+	}
+	d := &djangoDeps{path: filepath.Join(dir, filename)}
+	var err error
+	if filename == "requirements.txt" {
+		d.requirements, err = readPythonRequirements(d.path)
+	} else {
+		d.requirements, d.legacyPoetry, err = readPythonTOMLRequirements(d.path)
+	}
+	if err != nil || !d.has("django") {
+		return nil, err
+	}
+
+	return d, nil
 }
 
 // djangoRequiredPython returns the Django major version that depsFile (the
@@ -473,7 +484,7 @@ func djangoTomlSpecs(file string) ([]string, bool) {
 	for _, table := range []any{poetry["dependencies"], doc["packages"]} {
 		deps, _ := table.(map[string]any)
 		for name, value := range deps {
-			if !strings.EqualFold(name, "django") {
+			if !strings.EqualFold(name, "django") || !pythonTableEntryApplies(value) {
 				continue
 			}
 			switch v := value.(type) {
@@ -495,6 +506,9 @@ func djangoTomlSpecs(file string) ([]string, bool) {
 	dependencies, _ := project["dependencies"].([]any)
 	for _, dependency := range dependencies {
 		requirement, _ := dependency.(string)
+		if !pythonRequirementApplies(requirement) {
+			continue
+		}
 		spec, found, plain := djangoPEP508Spec(requirement)
 		if !found {
 			continue

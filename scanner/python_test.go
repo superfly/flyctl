@@ -162,6 +162,14 @@ func TestConfigurePythonFallbackProcfile(t *testing.T) {
 			procfile: "# TODO: Modify this Procfile to fit your needs\nweb: python main.py\n",
 		},
 		{
+			name: "Windows-only gunicorn in Pipfile",
+			files: map[string]string{
+				"Pipfile": "[packages]\ngunicorn = {markers=\"os_name == 'nt'\"}\n",
+				"main.py": "",
+			},
+			procfile: "# TODO: Modify this Procfile to fit your needs\nweb: python main.py\n",
+		},
+		{
 			name: "gunicorn in setup.py",
 			files: map[string]string{
 				"setup.py": "install_requires=['gunicorn']\n",
@@ -398,4 +406,49 @@ func TestConfigureRequirementsExcludedVersion(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, src, "flask!=3.0.1 should be detected as a Flask app")
 	assert.Equal(t, "Flask", src.Family)
+}
+
+func TestPythonTOMLMarkers(t *testing.T) {
+	const win = "sys_platform == 'win32'"
+	for _, tc := range []struct {
+		name    string
+		files   map[string]string
+		family  string
+		storage bool
+	}{
+		{"PEP 621", map[string]string{
+			"pyproject.toml": "[project]\ndependencies = [\"django\", \"boto3; " + win + "\"]\n",
+		}, "Django", false},
+		{"Windows-only Django", map[string]string{
+			"pyproject.toml": "[project]\ndependencies = [\"fastapi[standard]\", \"Django; " + win + "\"]\n",
+		}, "FastAPI", false},
+		{"Poetry 2 metadata does not override markers", map[string]string{
+			"pyproject.toml": "[project]\ndependencies = [\"fastapi\", \"boto3; " + win + "\"]\n[tool.poetry.dependencies]\nboto3 = {source='private'}\n",
+			"poetry.lock":    "",
+		}, "FastAPI", false},
+		{"Poetry selects one active alternative", map[string]string{
+			"pyproject.toml": "[tool.poetry.dependencies]\ndjango='*'\nboto3 = [{platform='darwin'}, {platform='linux'}]\n",
+		}, "Django", true},
+		{"Poetry excludes all alternatives", map[string]string{
+			"pyproject.toml": "[tool.poetry.dependencies]\ndjango='*'\nboto3 = [{platform='darwin'}, {platform='win32'}]\n",
+		}, "Django", false},
+		{"locked Poetry ignores stale requirements", map[string]string{
+			"pyproject.toml":   "[tool.poetry.dependencies]\ndjango='*'\nboto3 = {markers=\"" + win + "\"}\n",
+			"poetry.lock":      "",
+			"requirements.txt": "django\nboto3\n",
+		}, "Django", false},
+		{"Pipfile", map[string]string{
+			"Pipfile": "[packages]\ndjango='*'\nboto3={version='*', sys_platform=\"== 'win32'\"}\n",
+		}, "Django", false},
+		{"Pipenv Flask", map[string]string{
+			"Pipfile": "[packages]\nflask='*'\nboto3={markers=\"" + win + "\"}\n", "Pipfile.lock": "{}",
+		}, "Flask", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			si := scanFiles(t, tc.files)
+			require.NotNil(t, si)
+			assert.Equal(t, tc.family, si.Family)
+			assert.Equal(t, tc.storage, si.ObjectStorageDesired)
+		})
+	}
 }

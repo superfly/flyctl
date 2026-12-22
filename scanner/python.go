@@ -115,6 +115,18 @@ func parsePyDep(dep string) string {
 	if !pythonRequirementApplies(dep) {
 		return ""
 	}
+	return pythonDepName(dep)
+}
+
+func pythonDepNames(requirements []string) []string {
+	for i, dep := range requirements {
+		requirements[i] = pythonDepName(dep)
+	}
+
+	return requirements
+}
+
+func pythonDepName(dep string) string {
 	dep = strings.TrimSpace(dep)
 	if end := strings.IndexAny(dep, " \t;[=<>~!@(,"); end >= 0 {
 		dep = dep[:end]
@@ -256,17 +268,7 @@ func configPoetry(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
 	}
 	pyVersion = pythonVersionFromConstraint(pyVersion)
 
-	// Poetry 2 lists dependencies under [project]; [tool.poetry.dependencies]
-	// may then hold only python, or extras and sources for some of them.
-	var depList []string
-	for dep := range deps {
-		if dep != "python" {
-			depList = append(depList, parsePyDep(dep))
-		}
-	}
-	for _, dep := range pyProject.Project.Dependencies {
-		depList = append(depList, parsePyDep(dep))
-	}
+	depList := pythonDepNames(pythonTOMLRequirements(pyProject.Project.Dependencies, deps))
 	if len(depList) == 0 {
 		return nil, nil
 	}
@@ -340,11 +342,7 @@ func configPipfile(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
 		return nil, nil
 	}
 	terminal.Info("Detected Pipfile")
-	var depList []string
-	for dep := range deps {
-		dep := parsePyDep(dep)
-		depList = append(depList, dep)
-	}
+	depList := pythonDepNames(pythonTOMLRequirements(nil, deps))
 
 	pyVersion, _, err := extractPythonVersion()
 	if err != nil {
@@ -370,9 +368,6 @@ func configRequirements(sourceDir string, _ *ScannerConfig) (*SourceInfo, error)
 	if err != nil {
 		return nil, err
 	}
-	for i, dep := range deps {
-		deps[i] = parsePyDep(dep)
-	}
 	pyVersion, _, err := extractPythonVersion()
 	if err != nil {
 		return nil, err
@@ -380,7 +375,7 @@ func configRequirements(sourceDir string, _ *ScannerConfig) (*SourceInfo, error)
 	cfg := PyCfg{
 		pyVersion:        pyVersion,
 		appName:          filepath.Base(sourceDir),
-		deps:             deps,
+		deps:             pythonDepNames(deps),
 		depStyle:         Pip,
 		requirementsFile: filename,
 	}
@@ -463,7 +458,15 @@ func pythonWebCommand(sourceDir string, requirements []string) string {
 	if slices.Contains(requirements, "gunicorn") {
 		return "gunicorn app:app"
 	}
-	depFiles := []string{"pyproject.toml", "Pipfile", "setup.py", "setup.cfg", "environment.yml"}
+	for _, filename := range []string{"pyproject.toml", "Pipfile"} {
+		if checksPass(sourceDir, fileExists(filename)) {
+			deps, _, err := readPythonTOMLRequirements(filepath.Join(sourceDir, filename))
+			if err == nil && slices.Contains(pythonDepNames(deps), "gunicorn") {
+				return "gunicorn app:app"
+			}
+		}
+	}
+	depFiles := []string{"setup.py", "setup.cfg", "environment.yml"}
 	for _, f := range depFiles {
 		if checksPass(sourceDir, dirContains(f, "gunicorn")) {
 			return "gunicorn app:app"

@@ -296,6 +296,17 @@ func TestScanDjango(t *testing.T) {
 		assert.True(t, si.SkipDeploy)
 	})
 
+	t.Run("active dependency extras", func(t *testing.T) {
+		for filename, contents := range map[string]string{
+			"requirements.txt": "Django\ncelery[redis]; sys_platform == 'linux'\n",
+			"pyproject.toml":   "[tool.poetry.dependencies]\ndjango='*'\ncelery={extras=['auth','redis'], platform='linux'}\n",
+		} {
+			si := scanFiles(t, map[string]string{filename: contents})
+			require.NotNil(t, si)
+			assert.True(t, si.RedisDesired, filename)
+		}
+	})
+
 	// Without a way to read DATABASE_URL, the settings still point at
 	// SQLite, so deploying would fail.
 	t.Run("postgres without a DATABASE_URL reader skips the deploy", func(t *testing.T) {
