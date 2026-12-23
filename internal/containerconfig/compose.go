@@ -218,38 +218,53 @@ func splitCommandWords(s string, comments bool) ([]string, error) {
 	}
 	// shellwords 1.0.17 rejects an escaped or quoted dollar before '('.
 	// Retry with just those openers normalized. Both expansion modes stay off.
-	return parser.Parse(literalDollarGroups(s))
+	if normalized := literalDollarGroups(s); normalized != s {
+		return parser.Parse(normalized)
+	}
+	return nil, err
 }
 
-// Only rewrite openers outside quotes and existing $(...) groups.
-// In particular, a single-quoted backslash must survive unchanged.
+// Move the last literal dollar next to an unquoted opening parenthesis,
+// e.g. "pre$"(date) becomes "pre"$(date). Keep quoted arguments intact.
 func literalDollarGroups(s string) string {
 	var out strings.Builder
 	var end byte
+	start, dollar := 0, -1
 	for i := 0; i < len(s); i++ {
-		if end == 0 {
-			switch {
-			case strings.HasPrefix(s[i:], `\$(`):
-				i++
-			case strings.HasPrefix(s[i:], `'$'(`), strings.HasPrefix(s[i:], `"$"(`):
-				out.WriteByte('$')
-				i += 3
-				end = ')'
-			case s[i] == '\'' || s[i] == '"' || s[i] == '`':
-				end = s[i]
+		switch c := s[i]; {
+		case c == '\\' && end != '\'':
+			dollar = -1
+			if i+1 < len(s) && s[i+1] == '$' {
+				dollar = i
 			}
-			if strings.HasPrefix(s[i:], "$(") {
-				end = ')'
-			}
-		} else if s[i] == end {
-			end = 0
-		}
-		if s[i] == '\\' && end != '\'' && i+1 < len(s) {
-			out.WriteByte(s[i])
 			i++
+		case end != 0 && c == end:
+			if end == ')' || end == '`' {
+				dollar = -1
+			}
+			end = 0
+		case end == 0 && (c == '\'' || c == '"' || c == '`'):
+			end = c
+		case c == '$':
+			dollar = i
+		case end == 0 && c == '(' && dollar >= 0:
+			out.WriteString(s[start:dollar])
+			if s[dollar] == '\\' {
+				dollar++
+			}
+			out.WriteString(s[dollar+1 : i])
+			out.WriteByte('$')
+			start = i
+			end = ')'
+			dollar = -1
+		default:
+			dollar = -1
 		}
-		out.WriteByte(s[i])
 	}
+	if start == 0 {
+		return s
+	}
+	out.WriteString(s[start:])
 	return out.String()
 }
 

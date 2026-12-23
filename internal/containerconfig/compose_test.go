@@ -138,7 +138,7 @@ func TestComposeCommandForms(t *testing.T) {
 		{name: "escaped dollar in command", yaml: `command: 'echo \$(date) $HOME'`, command: []string{"echo", "$(date)", "$HOME"}},
 		{name: "escaped dollar in entrypoint", yaml: `entrypoint: 'echo \$(echo hi)'`, entrypoint: []string{"echo", "$(echo hi)"}},
 		{name: "quoted dollars", yaml: `command: >-
-  echo '$'(date) "$"(date) "\$(date)" '\$(date)' \$(date)`, command: []string{"echo", "$(date)", "$(date)", "$(date)", `\$(date)`, "$(date)"}},
+  echo "pre$"(date) "\$"(date) '$'(date) "$"(date) "\$(date)" '\$(date)' \$(date)`, command: []string{"echo", "pre$(date)", "$(date)", "$(date)", "$(date)", "$(date)", `\$(date)`, "$(date)"}},
 		{name: "literal dollar list", yaml: `command: [echo, '\$(date)', '$(date)']`, command: []string{"echo", `\$(date)`, "$(date)"}},
 		{name: "bare parentheses", yaml: `command: 'echo \$(date) (foo)'`, wantErr: "failed to parse command for service 'web'"},
 		{name: "unclosed dollar group", yaml: `command: 'echo \$(date'`, wantErr: "failed to parse command for service 'web'"},
