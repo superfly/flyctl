@@ -34,6 +34,7 @@ import (
 	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/iostreams"
+	"github.com/superfly/flyctl/scanner"
 	"github.com/superfly/flyctl/terminal"
 	"go.opentelemetry.io/otel/attribute"
 )
@@ -618,6 +619,11 @@ func run(ctx context.Context) (err error) {
 		unresolved = &recoverableErrors
 	}
 
+	// Give the user a chance to change the proposal at the existing prompt.
+	if err := state.warnTrialAddOns(ctx, nil); err != nil {
+		return err
+	}
+
 	editInUi := false
 	uiOutcome := "unavailable"
 	if !flag.GetBool(ctx, "yes") && planStep == "" {
@@ -638,6 +644,7 @@ func run(ctx context.Context) (err error) {
 	}
 
 	if editInUi {
+		proposed := state.Plan
 		uiCtx, err := cmdstate.WithLocalHostname(ctx)
 		if err != nil {
 			return err
@@ -649,6 +656,9 @@ func run(ctx context.Context) (err error) {
 		// The plan may have reached the UI with a region placements rejected.
 		status.Region = state.Plan.RegionCode
 		unresolved = nil
+		if err := state.warnTrialAddOns(ctx, proposed); err != nil {
+			return err
+		}
 	} else if unresolved != nil {
 		failure := incompletePlanError{problems: unresolved, uiOutcome: uiOutcome}
 		span.SetAttributes(failure.traceAttributes()...)
@@ -772,6 +782,73 @@ func validatePostgresFlags(ctx context.Context) error {
 	return nil
 }
 
+// A trial can create the app even when an add-on needs a payment method.
+// The API decides whether this organization qualifies.
+func (state *launchState) warnTrialAddOns(ctx context.Context, proposed *plan.LaunchPlan) error {
+	step := plan.GetPlanStep(ctx)
+	tigris := state.Plan.ObjectStorage.TigrisObjectStorage != nil && (step == "" || step == "tigris")
+	redis := state.Plan.Redis.UpstashRedis != nil && (step == "" || step == "redis")
+	if noCreateApp(ctx) || (!tigris && !redis) {
+		return nil
+	}
+	org, err := state.Org(ctx)
+	if err != nil || org.BillingStatus != uiex.BillingStatusTrialActive {
+		return err
+	}
+
+	// Only warn about new selections after an edit. The UI calls the
+	// personal org "personal" even if the manifest used its raw slug.
+	showBilling := true
+	if proposed != nil && (proposed.OrgSlug == org.Slug || proposed.OrgSlug == org.RawSlug) {
+		tigris = tigris && proposed.ObjectStorage.TigrisObjectStorage == nil
+		redis = redis && proposed.Redis.UpstashRedis == nil
+		showBilling = proposed.ObjectStorage.TigrisObjectStorage == nil && proposed.Redis.UpstashRedis == nil
+	}
+
+	var names []string
+	if tigris {
+		names = append(names, "Tigris object storage")
+	}
+	if redis {
+		names = append(names, "Upstash Redis")
+	}
+	if len(names) == 0 {
+		return nil
+	}
+	out := iostreams.FromContext(ctx).ErrOut
+	fmt.Fprintf(out, "On a trial, %s may require a payment method.\n", strings.Join(names, " and "))
+	if showBilling {
+		fmt.Fprintf(out, "To add one, ask an admin or visit https://fly.io/dashboard/%s/billing\n", org.Slug)
+		if step == "" {
+			fmt.Fprintln(out, "If provisioning fails, the app will already exist.")
+		}
+	}
+
+	// The opt-out flags only affect the scanner's defaults.
+	inferred := step == "" && proposed == nil && flag.GetString(ctx, "from-manifest") == ""
+	if tigris && inferred {
+		fmt.Fprintln(out, "If you don't need a bucket, use --no-object-storage to skip it.")
+	}
+	if tigris && state.sourceInfo != nil && state.sourceInfo.DatabaseDesired == scanner.DatabaseKindSqlite {
+		fmt.Fprintln(out, "If you use Litestream to back up SQLite to Tigris, keep the bucket.")
+	}
+	if redis && inferred {
+		fmt.Fprintln(out, "Use --no-redis to skip creating Redis and setting REDIS_URL.")
+	}
+
+	if proposed != nil {
+		proceed, err := prompt.ConfirmYes(ctx, "Create the app with the selected add-ons?")
+		if err != nil {
+			return err
+		}
+		if !proceed {
+			return errors.New("launch canceled")
+		}
+	}
+
+	return nil
+}
+
 // checkBillingStatus stops a launch into an organization that needs a payment
 // method before it can run Machines, and displays appropriate messaging.
 // Without canPrompt it returns payment errors without opening a browser.
@@ -814,8 +891,7 @@ func checkBillingStatusWithConfirm(ctx context.Context, org *uiex.Organization, 
 
 	switch org.BillingStatus {
 	case uiex.BillingStatusTrialActive:
-		// User is on active free trial - celebrate!
-		fmt.Fprintf(io.Out, "%s\n\n", colorize.Purple("✓ Your free trial has you covered - ship it! ✨"))
+		fmt.Fprintf(io.Out, "%s\n\n", colorize.Purple("✓ Your free trial is active."))
 
 	case uiex.BillingStatusSourceRequired, uiex.BillingStatusTrialEnded:
 		// User needs to add a payment method. The returned error carries the
