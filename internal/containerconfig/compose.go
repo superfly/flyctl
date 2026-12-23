@@ -212,7 +212,45 @@ func splitCommandWords(s string, comments bool) ([]string, error) {
 	parser := shellwords.Parser{ParseComment: comments}
 	parser.SetExcludeSeparators(';', '&', '|', '<', '>')
 
-	return parser.Parse(s)
+	args, err := parser.Parse(s)
+	if err == nil || comments || !strings.Contains(s, "$") {
+		return args, err
+	}
+	// shellwords 1.0.17 rejects an escaped or quoted dollar before '('.
+	// Retry with just those openers normalized. Both expansion modes stay off.
+	return parser.Parse(literalDollarGroups(s))
+}
+
+// Only rewrite openers outside quotes and existing $(...) groups.
+// In particular, a single-quoted backslash must survive unchanged.
+func literalDollarGroups(s string) string {
+	var out strings.Builder
+	var end byte
+	for i := 0; i < len(s); i++ {
+		if end == 0 {
+			switch {
+			case strings.HasPrefix(s[i:], `\$(`):
+				i++
+			case strings.HasPrefix(s[i:], `'$'(`), strings.HasPrefix(s[i:], `"$"(`):
+				out.WriteByte('$')
+				i += 3
+				end = ')'
+			case s[i] == '\'' || s[i] == '"' || s[i] == '`':
+				end = s[i]
+			}
+			if strings.HasPrefix(s[i:], "$(") {
+				end = ')'
+			}
+		} else if s[i] == end {
+			end = 0
+		}
+		if s[i] == '\\' && end != '\'' && i+1 < len(s) {
+			out.WriteByte(s[i])
+			i++
+		}
+		out.WriteByte(s[i])
+	}
+	return out.String()
 }
 
 // env takes options and NAME=value assignments before the command.

@@ -137,6 +137,10 @@ func TestComposeCommandForms(t *testing.T) {
 		{name: "lists", yaml: `{entrypoint: ["sh", "-c"], command: ["echo 'a b'", ""]}`, entrypoint: []string{"sh", "-c"}, command: []string{"echo 'a b'", ""}},
 		{name: "escaped dollar in command", yaml: `command: 'echo \$(date) $HOME'`, command: []string{"echo", "$(date)", "$HOME"}},
 		{name: "escaped dollar in entrypoint", yaml: `entrypoint: 'echo \$(echo hi)'`, entrypoint: []string{"echo", "$(echo hi)"}},
+		{name: "quoted dollars", yaml: `command: >-
+  echo '$'(date) "$"(date) "\$(date)" '\$(date)' \$(date)`, command: []string{"echo", "$(date)", "$(date)", "$(date)", `\$(date)`, "$(date)"}},
+		{name: "literal dollar list", yaml: `command: [echo, '\$(date)', '$(date)']`, command: []string{"echo", `\$(date)`, "$(date)"}},
+		{name: "bare parentheses", yaml: `command: 'echo \$(date) (foo)'`, wantErr: "failed to parse command for service 'web'"},
 		{name: "unclosed dollar group", yaml: `command: 'echo \$(date'`, wantErr: "failed to parse command for service 'web'"},
 		{name: "hash in command", yaml: `command: 'server --color #ff8800 --port 8080'`, command: []string{"server", "--color", "#ff8800", "--port", "8080"}},
 		{name: "hash in entrypoint", yaml: `entrypoint: 'server --color #ff8800 --port 8080'`, entrypoint: []string{"server", "--color", "#ff8800", "--port", "8080"}},
