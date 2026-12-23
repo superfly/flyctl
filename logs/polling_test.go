@@ -3,6 +3,7 @@ package logs
 import (
 	"context"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	fly "github.com/superfly/fly-go"
@@ -67,4 +68,26 @@ func TestPollNoTailReturnsBufferedEntries(t *testing.T) {
 	if len(got) != 2 || got[0] != "one" || got[1] != "two" {
 		t.Fatalf("got entries %q, want [one two]", got)
 	}
+}
+
+// fly logs still consumes the current page while it switches to NATS.
+func TestPollFinishesPageOnHandoff(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		client := &pagedLogs{pages: [][]fly.LogEntry{{{Message: "one"}, {Message: "two"}}}}
+		out := make(chan LogEntry)
+		go func() {
+			defer close(out)
+			_ = Poll(ctx, out, client, &LogOptions{})
+		}()
+
+		first := <-out
+		synctest.Wait()
+		cancel()
+		synctest.Wait()
+		if second := <-out; first.Message != "one" || second.Message != "two" {
+			t.Fatalf("got %q, %q, want both entries", first.Message, second.Message)
+		}
+	})
 }

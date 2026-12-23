@@ -108,7 +108,10 @@ func fromNats(ctx context.Context, out chan<- LogEntry, nc *nats.Conn, opts *Log
 			break
 		}
 
-		out <- LogEntry{
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case out <- LogEntry{
 			Instance:  log.Fly.App.Instance,
 			Level:     log.Log.Level,
 			Message:   log.Message,
@@ -119,6 +122,7 @@ func fromNats(ctx context.Context, out chan<- LogEntry, nc *nats.Conn, opts *Log
 				Region:   log.Fly.Region,
 				Event:    struct{ Provider string }{log.Event.Provider},
 			},
+		}:
 		}
 	}
 

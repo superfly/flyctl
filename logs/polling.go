@@ -25,7 +25,7 @@ func (s *pollingStream) Stream(ctx context.Context, opts *LogOptions) <-chan Log
 	go func() {
 		defer close(out)
 
-		s.err = Poll(ctx, out, s.apiClient, opts)
+		s.err = poll(ctx, out, s.apiClient, opts, ctx.Done())
 	}()
 
 	return out
@@ -36,6 +36,12 @@ func (s *pollingStream) Err() error {
 }
 
 func Poll(ctx context.Context, out chan<- LogEntry, client WebClient, opts *LogOptions) error {
+	// fly logs cancels polling when switching to NATS, but still reads
+	// the rest of the current page. Only a stream can abandon the send.
+	return poll(ctx, out, client, opts, nil)
+}
+
+func poll(ctx context.Context, out chan<- LogEntry, client WebClient, opts *LogOptions, stopSending <-chan struct{}) error {
 	const (
 		minWait = time.Millisecond << 6
 		maxWait = minWait << 6
@@ -50,6 +56,10 @@ func Poll(ctx context.Context, out chan<- LogEntry, client WebClient, opts *LogO
 	for {
 		if waitFor > minWait {
 			pause.For(ctx, waitFor)
+		}
+
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 
 		entries, token, err := client.GetAppLogs(ctx, opts.AppName, nextToken, opts.RegionCode, opts.VMID)
@@ -86,13 +96,17 @@ func Poll(ctx context.Context, out chan<- LogEntry, client WebClient, opts *LogO
 		}
 
 		for _, entry := range entries {
-			out <- LogEntry{
+			select {
+			case <-stopSending:
+				return ctx.Err()
+			case out <- LogEntry{
 				Instance:  entry.Instance,
 				Level:     entry.Level,
 				Message:   entry.Message,
 				Region:    entry.Region,
 				Timestamp: entry.Timestamp,
 				Meta:      entry.Meta,
+			}:
 			}
 		}
 
