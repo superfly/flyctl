@@ -19,6 +19,7 @@ import (
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/iostreams"
@@ -46,6 +47,7 @@ func TestRunReleaseCommandStartTimeout(t *testing.T) {
 		startRefusals int
 		exit          string
 		wantErr       string
+		wantExpected  bool
 		wantExitRead  int
 		wantStarts    int
 		wantNoGuest   bool
@@ -59,12 +61,13 @@ func TestRunReleaseCommandStartTimeout(t *testing.T) {
 		{name: "unresolved recovered release never acquires a lease", recovered: true, missingDigest: true, exit: `{"exit_code":0}`, wantErr: "cannot verify the release command image"},
 		{name: "ordinary start", exit: `{"exit_code":0}`},
 		{name: "verbose success", verbose: true, exit: `{"exit_code":0}`, wantLogs: true},
-		{name: "verbose failure", verbose: true, exit: `{"exit_code":7}`, wantErr: "non-zero status of 7", wantLogs: true},
+		{name: "verbose failure", verbose: true, exit: `{"exit_code":7}`, wantErr: "non-zero status of 7", wantExpected: true, wantLogs: true},
+		{name: "negative exit status", exit: `{"exit_code":-1}`, wantErr: "non-zero status of -1", wantLogs: true},
 		{name: "blank log region does not block release", logRegion: " \t", exit: `{"exit_code":0}`},
 		{name: "migration failure then start", startStatus: http.StatusConflict, startError: "aborted: machine can't start at the moment", startRefusals: 1, exit: `{"exit_code":0}`, wantStarts: 2},
 		{name: "timeout then exit 0", startError: timedOut, exit: `{"exit_code":0}`, wantExitRead: 1},
-		{name: "timeout then exit 7", startError: timedOut, exit: `{"exit_code":7}`, wantErr: "non-zero status of 7", wantExitRead: 1, wantLogs: true},
-		{name: "stopped before Start returns with exit 7", startStatus: http.StatusConflict, startError: "aborted: machine failed to start, currently stopped", exit: `{"exit_code":7}`, wantErr: "non-zero status of 7", wantExitRead: 1, wantLogs: true},
+		{name: "timeout then exit 7", startError: timedOut, exit: `{"exit_code":7}`, wantErr: "non-zero status of 7", wantExpected: true, wantExitRead: 1, wantLogs: true},
+		{name: "stopped before Start returns with exit 7", startStatus: http.StatusConflict, startError: "aborted: machine failed to start, currently stopped", exit: `{"exit_code":7}`, wantErr: "non-zero status of 7", wantExpected: true, wantExitRead: 1, wantLogs: true},
 		{name: "timeout then exit without a code", startError: timedOut, exit: `{}`, wantErr: "no explicit exit code", wantExitRead: 1},
 		{name: "other timeout still aborts", startError: "deadline_exceeded: machine still starting", exit: `{"exit_code":0}`, wantErr: "machine still starting"},
 		{name: "recovered create, timeout then exit 0", recovered: true, startError: timedOut, exit: `{"exit_code":0}`, wantExitRead: 1},
@@ -216,6 +219,8 @@ func TestRunReleaseCommandStartTimeout(t *testing.T) {
 				require.ErrorContains(t, err, tc.wantErr)
 				require.NotContains(t, err.Error(), "app output")
 			}
+			// Expected errors stay out of Sentry.
+			require.Equal(t, tc.wantExpected, flyerr.IsExpected(err))
 			require.NotContains(t, stdout.String(), "app output")
 			require.NotContains(t, stderr.String(), "after exit")
 			if tc.wantLogs {
