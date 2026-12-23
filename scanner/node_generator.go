@@ -55,7 +55,17 @@ func registryGeneratorManifest(manager, spec string) ([]byte, error) {
 		return cmd.Output()
 	}
 	if manager != "yarn" {
-		return query("view", spec, "--json")
+		out, err := query("view", spec, "--json")
+		// npm 12 wraps even a single version in an array. Leave other
+		// results unchanged for the manifest checks in checkNodeGenerator.
+		if err == nil && manager == "npm" && bytes.HasPrefix(bytes.TrimSpace(out), []byte("[")) {
+			var manifests []json.RawMessage
+			if json.Unmarshal(out, &manifests) == nil && len(manifests) == 1 {
+				return manifests[0], nil
+			}
+		}
+
+		return out, err
 	}
 	version, err := query("--version")
 	if err != nil {
