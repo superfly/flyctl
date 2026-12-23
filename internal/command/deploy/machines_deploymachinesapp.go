@@ -1218,6 +1218,9 @@ func (md *machineDeployment) updateMachineByReplace(ctx context.Context, e *mach
 	}
 
 	// Volumes can require detachment first, and spot Machines cannot be created stopped.
+	if err := md.checkReplacementRegion(ctx, lm.Machine().ID, e.launchInput.Region); err != nil {
+		return err
+	}
 	if err := lm.Destroy(ctx, true); err != nil {
 		return err
 	}

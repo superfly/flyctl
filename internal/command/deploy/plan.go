@@ -18,6 +18,7 @@ import (
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/ctrlc"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	mach "github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/statuslogger"
 	"github.com/superfly/flyctl/internal/tracing"
@@ -1456,6 +1457,10 @@ func (md *machineDeployment) launchPlannedMachine(ctx context.Context, input fly
 			err = fmt.Errorf("could not confirm Machine for launch %s: %w", tag, err)
 			md.pendingLaunches.Store(tag, err)
 		}
+	}
+
+	if !md.restartOnly && isRegionRefusal(ctx, err) {
+		return m, &unrecoverableError{err: flyerr.WithSuggestion(err, replacementRegionAdvice)}
 	}
 
 	return m, withMachineLimitAdvice(err, orgWideLimitNote)

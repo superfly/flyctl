@@ -5,7 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
@@ -23,6 +25,151 @@ import (
 )
 
 var deprecatedRegions = &flaps.RegionData{Regions: []fly.Region{{Code: "xyz", Deprecated: true}, {Code: "ord"}}}
+
+func TestDeprecatedRegionReplacement(t *testing.T) {
+	for _, retries := range []int{0, 1} {
+		for _, kind := range []string{"spot", "detach", "create first", "lookup failed", "retained volume"} {
+			if retries != 0 && kind == "retained volume" {
+				continue
+			}
+			t.Run(fmt.Sprintf("%s/retries=%d", kind, retries), func(t *testing.T) {
+				cmd := New()
+				require.NoError(t, cmd.ParseFlags([]string{"--yes"}))
+				ctx := flagctx.NewContext(withQuietIOStreams(t.Context()), cmd.Flags())
+				old := testFlyLaunchMachine(t.Name())
+				old.Region, old.HostStatus, old.Config.Image = "xyz", fly.HostStatusOk, "old"
+				t.Cleanup(func() { healthChecksPassed.Delete(old.ID) })
+				md := testMachineDeploymentForSetMachines(t, "immediate", []*fly.Machine{old}, nil)
+				md.appConfig.HTTPService = nil
+				md.appConfig.PrimaryRegion = "ord"
+				md.img, md.deployRetries = "new", retries
+				md.maxConcurrent, md.maxUnavailable = 1, 1
+				md.leaseTimeout, md.leaseDelayBetween, md.waitTimeout = time.Minute, time.Hour, time.Second
+				switch kind {
+				case "spot", "lookup failed":
+					old.Config.Spot = &fly.MachineSpot{MaxPriceFraction: 0.5}
+					md.appConfig.HostDedicationID = "new-host"
+				case "detach", "retained volume":
+					old.Config.Mounts = []fly.MachineMount{{Volume: "vol_old", Name: "data", Path: "/data"}}
+				case "create first":
+					md.appConfig.HostDedicationID = "new-host"
+				}
+				live := *old
+				refusal := &flaps.FlapsError{ResponseStatusCode: 400, OriginalError: errors.New("Region xyz is deprecated and cannot have new resources provisioned. Please consider using an alternate region such as iad")}
+				var calls []string
+				client := md.flapsClient.(*mock.FlapsClient)
+				client.ListFunc = func(context.Context, string, string) ([]*fly.Machine, error) {
+					m := live
+					return []*fly.Machine{&m}, nil
+				}
+				client.GetRegionsFunc = func(context.Context) (*flaps.RegionData, error) {
+					calls = append(calls, "regions")
+					if kind == "lookup failed" {
+						return nil, context.DeadlineExceeded
+					}
+					return deprecatedRegions, nil
+				}
+				client.GetVolumesFunc = func(context.Context, string) ([]fly.Volume, error) {
+					if kind == "retained volume" {
+						return []fly.Volume{{ID: "vol_old", Region: "xyz", State: "created"}}, nil
+					}
+					return []fly.Volume{{Region: "ord", State: "created"}, {Region: "xyz", State: "waiting_for_detach"}}, nil
+				}
+				client.AcquireLeaseFunc = func(context.Context, string, string, *int) (*fly.MachineLease, error) {
+					return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: "held"}}, nil
+				}
+				client.ReleaseLeaseFunc = func(context.Context, string, string, string) error {
+					calls = append(calls, "release")
+					return nil
+				}
+				client.DestroyFunc = func(context.Context, string, fly.RemoveMachineInput, string) error {
+					calls = append(calls, "destroy")
+					return nil
+				}
+				client.LaunchFunc = func(_ context.Context, _ string, in fly.LaunchMachineInput) (*fly.Machine, error) {
+					calls = append(calls, "launch:"+in.Region)
+					if kind == "retained volume" {
+						return &fly.Machine{ID: "replacement", Config: in.Config, LeaseNonce: "new-lease"}, nil
+					}
+					return nil, refusal
+				}
+				require.NoError(t, md.setMachinesForDeployment(ctx))
+				require.NoError(t, md.validateVolumeConfig(ctx))
+				input, err := md.launchInputForUpdate(old)
+				require.NoError(t, err)
+				require.True(t, input.RequiresReplacement)
+				require.Equal(t, "xyz", input.Region)
+				err = md.updateExistingMachines(ctx, []*machineUpdateEntry{{leasableMachine: md.machineSet.GetMachines()[0], launchInput: input}})
+				switch kind {
+				case "retained volume":
+					require.NoError(t, err)
+					require.Equal(t, []string{"regions", "destroy", "launch:xyz", "release"}, calls)
+					return
+				case "create first":
+					require.Equal(t, []string{"launch:xyz", "release"}, calls)
+					require.ErrorIs(t, err, refusal)
+				case "lookup failed":
+					require.Equal(t, []string{"regions", "release"}, calls)
+					require.ErrorContains(t, err, "could not verify")
+				default:
+					require.Equal(t, []string{"regions", "release"}, calls)
+					require.ErrorContains(t, err, "xyz")
+					require.True(t, flyerr.IsExpected(err))
+				}
+				require.Contains(t, flyerr.GetErrorSuggestion(err), "fly platform regions")
+				require.NotContains(t, flyerr.GetErrorSuggestion(err), "fly deploy --primary-region")
+				_, removed := md.updateProgress.Load(old.ID)
+				require.False(t, removed)
+			})
+		}
+	}
+}
+
+func TestDeprecatedRegionConcurrentReplacements(t *testing.T) {
+	md := testMachineDeploymentForSetMachines(t, "immediate", nil, nil)
+	client := md.flapsClient.(*mock.FlapsClient)
+	catalogs, volumes := 0, 0
+	client.GetRegionsFunc = func(context.Context) (*flaps.RegionData, error) {
+		catalogs++
+		return deprecatedRegions, nil
+	}
+	client.GetVolumesFunc = func(context.Context, string) ([]fly.Volume, error) {
+		volumes++
+		return nil, nil
+	}
+	var wg sync.WaitGroup
+	var errs [4]error
+	for i := range errs {
+		wg.Go(func() { errs[i] = md.checkReplacementRegion(t.Context(), fmt.Sprint(i), "xyz") })
+	}
+	wg.Wait()
+	for _, err := range errs {
+		require.ErrorContains(t, err, "deprecated region xyz")
+	}
+	require.NoError(t, md.checkReplacementRegion(t.Context(), "open", "ord"))
+	require.Equal(t, 1, catalogs)
+	require.Equal(t, 1, volumes)
+}
+
+func TestDeprecatedRegionBlueGreen(t *testing.T) {
+	refusal := &flaps.FlapsError{ResponseStatusCode: 400, OriginalError: errors.New("Region xyz is deprecated and cannot have new resources provisioned. Please use an alternative region (see `fly platform regions`).")}
+	client := &mockFlapsClient{}
+	posts := 0
+	client.LaunchFunc = func(context.Context, string, fly.LaunchMachineInput) (*fly.Machine, error) {
+		posts++
+		return nil, refusal
+	}
+	bg := newBlueGreenStrategy(client, 1)
+	bg.blueMachines[0].launchInput.Region = "xyz"
+	err := bg.Deploy(t.Context())
+	require.ErrorIs(t, err, ErrCreateGreenMachine)
+	require.ErrorIs(t, err, refusal)
+	require.NoError(t, bg.Rollback(t.Context(), err))
+	require.Empty(t, client.destroyCalls)
+	require.Equal(t, 1, posts)
+	require.Contains(t, flyerr.GetErrorSuggestion(err), "fly platform regions")
+	require.NotContains(t, flyerr.GetErrorSuggestion(err), "fly deploy --primary-region")
+}
 
 func TestDeprecatedRegionCreates(t *testing.T) {
 	const message = "Region xyz is deprecated and cannot have new resources provisioned. Please consider using an alternate region such as iad"
@@ -164,6 +311,7 @@ func TestDeprecatedRegionGroupChange(t *testing.T) {
 	md := testMachineDeploymentForSetMachines(t, "rolling", []*fly.Machine{old}, nil)
 	md.appConfig.PrimaryRegion = "xyz"
 	client := md.flapsClient.(*mock.FlapsClient)
+	client.GetVolumesFunc = func(context.Context, string) ([]fly.Volume, error) { return nil, nil }
 	client.GetRegionsFunc = func(context.Context) (*flaps.RegionData, error) { return deprecatedRegions, nil }
 	ctx := flagctx.NewContext(iostreams.NewContext(t.Context(), md.io), New().Flags())
 	ctx = flapsutil.NewContextWithClient(ctx, client)
@@ -180,7 +328,15 @@ func TestDeprecatedRegionGroupChange(t *testing.T) {
 	require.Contains(t, flyerr.GetErrorSuggestion(err), "old process groups")
 	require.Zero(t, releases)
 
+	client.GetRegionsFunc = func(context.Context) (*flaps.RegionData, error) {
+		return &flaps.RegionData{Regions: []fly.Region{{Code: "ord"}}}, nil
+	}
+	_, err = NewMachineDeployment(ctx, args)
+	require.ErrorContains(t, err, "could not verify")
+	require.Zero(t, releases)
+
 	// Only adding the new group leaves the previous Machine in place.
+	client.GetRegionsFunc = func(context.Context) (*flaps.RegionData, error) { return deprecatedRegions, nil }
 	args.ProcessGroups = map[string]bool{"app": true}
 	_, err = NewMachineDeployment(ctx, args)
 	require.NoError(t, err)
@@ -202,18 +358,20 @@ func TestDeprecatedRegionSurvivingResources(t *testing.T) {
 			md.excludeMachines = map[string]bool{"keep": true}
 			md.appConfig.PrimaryRegion = "xyz"
 			md.flapsClient.(*mock.FlapsClient).GetRegionsFunc = func(context.Context) (*flaps.RegionData, error) { return deprecatedRegions, nil }
+			md.flapsClient.(*mock.FlapsClient).GetVolumesFunc = func(context.Context, string) ([]fly.Volume, error) {
+				require.NotEqual(t, "excluded Machine", tc, "the excluded Machine is sufficient on its own")
+				return []fly.Volume{{Name: "data", Region: "xyz", State: "created", HostStatus: "ok"}}, nil
+			}
 			require.NoError(t, md.setMachinesForDeployment(t.Context()))
 			if tc == "unattached volume" {
 				md.appConfig.Mounts = []appconfig.Mount{{Source: "data", Destination: "/data"}}
-				md.flapsClient.(*mock.FlapsClient).GetVolumesFunc = func(context.Context, string) ([]fly.Volume, error) {
-					return []fly.Volume{{Name: "data", Region: "xyz", State: "created", HostStatus: "ok"}}, nil
-				}
 				require.NoError(t, md.setVolumes(t.Context()))
 			}
 			diff := md.resolveProcessGroupChanges()
 			require.Len(t, diff.machinesToRemove, 1)
 			require.True(t, diff.groupsNeedingMachines["app"])
 			require.NoError(t, md.checkPrimaryRegion(t.Context()))
+			require.NoError(t, md.checkReplacementRegion(t.Context(), old.ID, "xyz"))
 		})
 	}
 }

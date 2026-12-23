@@ -163,7 +163,10 @@ type machineDeployment struct {
 	releaseCommandMachine machine.MachineSet
 	availableVolumeCounts map[string]map[string]int
 	inventoryRegions      *flaps.RegionData
-	primaryRegionInUse    bool
+	retainedRegions       map[string]bool
+	volumeRegions         map[string]bool
+	replacementRegions    sync.Once
+	replacementVolumes    sync.Once
 	strategy              string
 	releaseId             string
 	releaseVersion        int
@@ -480,15 +483,13 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 		}
 	}
 
-	// Keep evidence of resources outside the update set. A filtered Machine
-	// stays put, and removing a process group leaves its volumes behind.
-	primary := flag.NormalizeRegion(md.appConfig.PrimaryRegion)
-	md.primaryRegionInUse = false
+	// Filtered Machines stay put, including outside the primary region.
+	md.retainedRegions = make(map[string]bool)
 	filtersApplied := map[string]struct{}{}
 	machines = slices.DeleteFunc(machines, func(m *fly.Machine) bool {
 		filtered := md.machineFilteredFromDeployment(m, filtersApplied)
-		if cfg := m.GetConfig(); m.Region == primary && (filtered || (cfg != nil && len(cfg.Mounts) > 0)) {
-			md.primaryRegionInUse = true
+		if filtered {
+			md.retainedRegions[m.Region] = true
 		}
 
 		return filtered
@@ -506,8 +507,8 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 		}
 	}
 
-	if slices.ContainsFunc(activeMachines, func(m *fly.Machine) bool { return m.Region == primary }) {
-		md.primaryRegionInUse = true
+	for _, m := range activeMachines {
+		md.retainedRegions[m.Region] = true
 	}
 
 	if nMachines == 0 && len(activeMachines) > 0 {
@@ -707,10 +708,7 @@ func (md *machineDeployment) setVolumes(ctx context.Context) error {
 		return fmt.Errorf("Error fetching application volumes: %w", err)
 	}
 
-	primary := flag.NormalizeRegion(md.appConfig.PrimaryRegion)
-	if slices.ContainsFunc(volumes, func(v fly.Volume) bool { return v.Region == primary && v.State == "created" }) {
-		md.primaryRegionInUse = true
-	}
+	md.volumeRegions = createdVolumeRegions(volumes)
 	unattached := lo.Filter(volumes, func(v fly.Volume, _ int) bool {
 		return v.AttachedAllocation == nil && v.AttachedMachine == nil && v.HostStatus == "ok"
 	})
