@@ -25,7 +25,7 @@ func (s *pollingStream) Stream(ctx context.Context, opts *LogOptions) <-chan Log
 	go func() {
 		defer close(out)
 
-		s.err = poll(ctx, out, s.apiClient, opts, ctx.Done())
+		s.err = Poll(ctx, out, s.apiClient, opts)
 	}()
 
 	return out
@@ -36,12 +36,13 @@ func (s *pollingStream) Err() error {
 }
 
 func Poll(ctx context.Context, out chan<- LogEntry, client WebClient, opts *LogOptions) error {
-	// fly logs cancels polling when switching to NATS, but still reads
-	// the rest of the current page. Only a stream can abandon the send.
-	return poll(ctx, out, client, opts, nil)
+	return PollWithHandoff(ctx, ctx, out, client, opts)
 }
 
-func poll(ctx context.Context, out chan<- LogEntry, client WebClient, opts *LogOptions, stopSending <-chan struct{}) error {
+// PollWithHandoff stops fetching pages when pollCtx is canceled. During
+// handoff to live logs, finish sending the current page unless the command
+// itself stops. pollCtx must be derived from ctx.
+func PollWithHandoff(ctx, pollCtx context.Context, out chan<- LogEntry, client WebClient, opts *LogOptions) error {
 	const (
 		minWait = time.Millisecond << 6
 		maxWait = minWait << 6
@@ -55,14 +56,14 @@ func poll(ctx context.Context, out chan<- LogEntry, client WebClient, opts *LogO
 
 	for {
 		if waitFor > minWait {
-			pause.For(ctx, waitFor)
+			pause.For(pollCtx, waitFor)
 		}
 
-		if err := ctx.Err(); err != nil {
+		if err := pollCtx.Err(); err != nil {
 			return err
 		}
 
-		entries, token, err := client.GetAppLogs(ctx, opts.AppName, nextToken, opts.RegionCode, opts.VMID)
+		entries, token, err := client.GetAppLogs(pollCtx, opts.AppName, nextToken, opts.RegionCode, opts.VMID)
 		if err != nil {
 			switch errorCount++; {
 			default:
@@ -97,7 +98,7 @@ func poll(ctx context.Context, out chan<- LogEntry, client WebClient, opts *LogO
 
 		for _, entry := range entries {
 			select {
-			case <-stopSending:
+			case <-ctx.Done():
 				return ctx.Err()
 			case out <- LogEntry{
 				Instance:  entry.Instance,
