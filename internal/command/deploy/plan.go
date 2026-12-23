@@ -123,6 +123,7 @@ type updateMachineSettings struct {
 	skipSmokeChecks  bool
 	outerMachines    map[string]*fly.Machine
 	verifyLeases     bool
+	canaryPeers      []*fly.Machine
 }
 
 type updateOutcome int
@@ -447,6 +448,21 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 				return err
 			}
 		}
+		// Rebuild before each parallel batch. A sibling may have disappeared
+		// during recovery, or its refreshed config may now require detachment.
+		md.createFirstByRegion = make(map[string]string)
+		for _, pair := range machineTuples {
+			if pair.oldMachine != nil && pair.oldMachine.LeaseNonce != "" && pair.newMachine != nil {
+				md.recordCreateFirst(pair.oldMachine, pair.newMachine.Config)
+			}
+		}
+		// Only the canary is leased in phase one. Its peers stay untouched
+		// until phase two, provided they're still in the live inventory.
+		for _, peer := range settings.canaryPeers {
+			if peer.ID != newAppState.Machines[0].ID {
+				md.recordCreateFirst(oldMachines[peer.ID], peer.Config)
+			}
+		}
 		updateErr = md.updateMachineGroups(ctx, machPairByProcessGroup, machineLogger)
 	}
 
@@ -499,6 +515,7 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 				skipSmokeChecks:  settings.skipSmokeChecks,
 				outerMachines:    oldMachines,
 				verifyLeases:     settings.verifyLeases,
+				canaryPeers:      settings.canaryPeers,
 			})
 			if err == nil {
 				break

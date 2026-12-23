@@ -164,6 +164,7 @@ type machineDeployment struct {
 	availableVolumeCounts map[string]map[string]int
 	inventoryRegions      *flaps.RegionData
 	retainedRegions       map[string]bool
+	createFirstByRegion   map[string]string
 	volumeRegions         map[string]bool
 	replacementRegions    sync.Once
 	replacementVolumes    sync.Once
@@ -484,12 +485,12 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 	}
 
 	// Filtered Machines stay put, including outside the primary region.
-	md.retainedRegions = make(map[string]bool)
+	md.retainedRegions = nil
 	filtersApplied := map[string]struct{}{}
 	machines = slices.DeleteFunc(machines, func(m *fly.Machine) bool {
 		filtered := md.machineFilteredFromDeployment(m, filtersApplied)
 		if filtered {
-			md.retainedRegions[m.Region] = true
+			md.retainMachineRegion(m)
 		}
 
 		return filtered
@@ -508,7 +509,7 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 	}
 
 	for _, m := range activeMachines {
-		md.retainedRegions[m.Region] = true
+		md.retainMachineRegion(m)
 	}
 
 	if nMachines == 0 && len(activeMachines) > 0 {

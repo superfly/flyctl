@@ -742,6 +742,13 @@ func (md *machineDeployment) updateExistingMachines(ctx context.Context, updateE
 	defer md.machineSet.ReleaseLeases(ctx) // skipcq: GO-S2307
 	md.machineSet.StartBackgroundLeaseRefresh(ctx, md.leaseTimeout, md.leaseDelayBetween)
 
+	md.createFirstByRegion = make(map[string]string)
+	for _, e := range updateEntries {
+		if e.leasableMachine.HasLease() {
+			md.recordCreateFirst(e.leasableMachine.Machine(), e.launchInput.Config)
+		}
+	}
+
 	fmt.Fprintf(md.io.Out, "Updating existing machines in '%s' with %s strategy\n", md.colorize.Bold(md.app.Name), md.strategy)
 
 	switch md.strategy {
@@ -838,7 +845,8 @@ func (md *machineDeployment) updateExistingMachinesWRecovery(ctx context.Context
 		newCanaryAppState := newAppState
 		newCanaryAppState.Machines = []*fly.Machine{canaryMach}
 
-		if err := md.updateMachinesWRecovery(ctx, &canaryAppState, &canaryAppState, &newCanaryAppState, nil, updateMachineSettings{
+		if err := md.updateMachinesWRecovery(ctx, &canaryAppState, oldAppState, &newCanaryAppState, nil, updateMachineSettings{
+			canaryPeers:      newAppState.Machines,
 			pushForward:      true,
 			skipHealthChecks: md.skipHealthChecks,
 			skipSmokeChecks:  md.skipSmokeChecks,
@@ -1207,7 +1215,7 @@ func (md *machineDeployment) updateMachineByReplace(ctx context.Context, e *mach
 	defer span.End()
 
 	lm := e.leasableMachine
-	if len(lm.Machine().GetConfig().Mounts) == 0 && len(e.launchInput.Config.Mounts) == 0 && e.launchInput.Config.Spot == nil {
+	if canCreateFirst(lm.Machine().GetConfig(), e.launchInput.Config) {
 		replacement, err := md.replaceMachineCreateFirst(ctx, lm.Machine().ID, lm, *e.launchInput)
 		if err != nil {
 			return err
@@ -1455,7 +1463,14 @@ func (md *machineDeployment) spawnMachineInGroup(ctx context.Context, groupName 
 		return nil, err
 	}
 
-	return lm.LeasableMachine, md.checkGroupMachine(ctx, lm)
+	err = md.checkGroupMachine(ctx, lm)
+	// Ordinary group launches finish before the update workers start. Temporary
+	// canaries use createGroupMachine directly and never count here.
+	if err == nil {
+		md.retainMachineRegion(lm.Machine())
+	}
+
+	return lm.LeasableMachine, err
 }
 
 func (md *machineDeployment) checkGroupMachine(ctx context.Context, lm *groupMachine) error {

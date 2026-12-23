@@ -40,7 +40,7 @@ func (md *machineDeployment) checkPrimaryRegion(ctx context.Context) error {
 	// Don't warn when we already know of a resource that will stay there.
 	for _, lm := range md.machineSet.GetMachines() {
 		m := lm.Machine()
-		if m.Region == region && diff.groupsToRemove[m.ProcessGroup()] == 0 {
+		if m.Region == region && persistentMachine(m) && diff.groupsToRemove[m.ProcessGroup()] == 0 {
 			return nil
 		}
 	}
@@ -151,12 +151,40 @@ func (md *machineDeployment) hasRegionalVolume(ctx context.Context, region strin
 
 const replacementRegionAdvice = "Changing `--primary-region` won't move existing Machines. Use `fly status` to check their regions and `fly platform regions` to choose a destination. Migrate the affected Machines and any volumes before retrying."
 
+func persistentMachine(m *fly.Machine) bool {
+	return m != nil && m.ID != "" && m.Region != "" && m.IsActive() && m.State != fly.MachineStateArchived &&
+		m.Config != nil && !m.Config.AutoDestroy && m.Config.Metadata["fly_canary"] != "true"
+}
+
+func (md *machineDeployment) retainMachineRegion(m *fly.Machine) {
+	if !persistentMachine(m) {
+		return
+	}
+	if md.retainedRegions == nil {
+		md.retainedRegions = make(map[string]bool)
+	}
+	md.retainedRegions[m.Region] = true
+}
+
+func canCreateFirst(current, desired *fly.MachineConfig) bool {
+	return len(current.Mounts) == 0 && len(desired.Mounts) == 0 && desired.Spot == nil
+}
+
+// Even if the in-place update fails, this Machine will stay in the region
+// until its replacement exists. Never count a second destroy-first target.
+func (md *machineDeployment) recordCreateFirst(m *fly.Machine, desired *fly.MachineConfig) {
+	if persistentMachine(m) && desired != nil && !desired.AutoDestroy && canCreateFirst(m.Config, desired) {
+		md.createFirstByRegion[m.Region] = m.ID
+	}
+}
+
 func (md *machineDeployment) checkReplacementRegion(ctx context.Context, id, region string) error {
 	if md.restartOnly || ctx.Value(deploycontext.IsFirstLaunchKey) == true || region == "" || md.retainedRegions[region] {
 		return ctx.Err()
 	}
-	// Multiple replacements can run in parallel. Never rely on one destroy-first
-	// replacement to keep another eligible, even if both Machines are still listed.
+	if sibling := md.createFirstByRegion[region]; sibling != "" && sibling != id {
+		return ctx.Err()
+	}
 	deprecated, err := md.checkRegion(ctx, region, true)
 	if err != nil {
 		return &unrecoverableError{err: err}
