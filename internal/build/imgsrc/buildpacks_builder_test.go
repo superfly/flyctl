@@ -10,8 +10,7 @@ import (
 	"testing"
 
 	packclient "github.com/buildpacks/pack/pkg/client"
-	dockerclient "github.com/docker/docker/client"
-	mobyclient "github.com/moby/moby/client"
+	dockerclient "github.com/moby/moby/client"
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/flyctl/iostreams"
 )
@@ -33,10 +32,7 @@ func TestBuildpacksBuilderLifecycleErrors(t *testing.T) {
 	factory := &dockerClientFactory{
 		mode: DockerDaemonTypeLocal,
 		buildFn: func(context.Context, *build) (*dockerclient.Client, error) {
-			return dockerclient.NewClientWithOpts(dockerclient.WithHost(host), dockerclient.WithVersion("1.41"))
-		},
-		mobyBuildFn: func(context.Context) (*mobyclient.Client, error) {
-			return mobyclient.New(mobyclient.WithHost(host))
+			return dockerclient.New(dockerclient.WithHost(host), dockerclient.WithAPIVersion("1.41"))
 		},
 	}
 	opts := ImageOptions{Builder: "test/builder", WorkingDir: t.TempDir(), Tag: "test/app:deploy"}

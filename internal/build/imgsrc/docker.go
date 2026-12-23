@@ -16,14 +16,10 @@ import (
 	"time"
 
 	"github.com/azazeal/pause"
-	"github.com/docker/docker/api/types"
-	"github.com/docker/docker/api/types/filters"
-	"github.com/docker/docker/api/types/image"
-	"github.com/docker/docker/api/types/registry"
-	dockerclient "github.com/docker/docker/client"
 	"github.com/docker/go-connections/sockets"
 	"github.com/jpillora/backoff"
-	mobyclient "github.com/moby/moby/client"
+	"github.com/moby/moby/api/types/registry"
+	dockerclient "github.com/moby/moby/client"
 	"github.com/morikuni/aec"
 	"github.com/oklog/ulid/v2"
 	"github.com/pkg/errors"
@@ -52,11 +48,19 @@ import (
 )
 
 var (
-	cachedDocker     *dockerclient.Client
+	cachedDocker     *remoteClient
 	wglessCompatible bool
 )
 
+// The heartbeat uses a different port over WireGuard. Keep the configured
+// HTTP client alongside Moby, which clones it for daemon requests.
+type remoteClient struct {
+	*dockerclient.Client
+	heartbeat *http.Client
+}
+
 type dockerClientFactory struct {
+	remoteFn  func(context.Context, *build) (*remoteClient, error)
 	mode      DockerDaemonType
 	remote    bool
 	buildFn   func(ctx context.Context, build *build) (*dockerclient.Client, error)
@@ -68,13 +72,6 @@ type dockerClientFactory struct {
 	// usedManagedBuilder records the builder path actually selected after
 	// applying the per-user managed-builder override.
 	usedManagedBuilder bool
-	// mobyBuildFn creates a moby client matching the connection config of the
-	// docker client produced by buildFn (same host, dialer, and auth headers).
-	// Callers that need a moby-typed client (e.g. the buildpacks/pack library)
-	// must use this rather than reusing docker.HTTPClient(), because docker
-	// client v27+ wraps its transport with *otelhttp.Transport, and moby
-	// client's WithHost rejects any non-*http.Transport.
-	mobyBuildFn func(ctx context.Context) (*mobyclient.Client, error)
 }
 
 func newDockerClientFactory(daemonType DockerDaemonType, apiClient flyutil.Client, appName string, streams *iostreams.IOStreams, connectOverWireguard, recreateBuilder bool, fallback *DepotFallback) *dockerClientFactory {
@@ -87,7 +84,7 @@ func newDockerClientFactory(daemonType DockerDaemonType, apiClient flyutil.Clien
 			apiClient: apiClient,
 			appName:   appName,
 		}
-		f.buildFn = func(ctx context.Context, build *build) (*dockerclient.Client, error) {
+		f.remoteFn = func(ctx context.Context, build *build) (*remoteClient, error) {
 			cfg := config.FromContext(ctx)
 			var (
 				builderMachine *fly.Machine
@@ -128,37 +125,15 @@ func newDockerClientFactory(daemonType DockerDaemonType, apiClient flyutil.Clien
 				}
 			}
 
-			dc, err := newRemoteDockerClient(ctx, apiClient, flapsClient, appName, streams, build, cachedDocker, connectOverWireguard, fallback.usingDocker(), builderApp, builderMachine)
+			return newRemoteDockerClient(ctx, apiClient, flapsClient, appName, streams, build, cachedDocker, connectOverWireguard, fallback.usingDocker(), builderApp, builderMachine)
+		}
+		f.buildFn = func(ctx context.Context, b *build) (*dockerclient.Client, error) {
+			dc, err := f.remoteFn(ctx, b)
 			if err != nil {
 				return nil, err
 			}
 
-			// Capture the path taken (WG vs wgless) and the final host
-			// (post-FLY_RCHAB_OVERRIDE_HOST) so we can build a parallel moby
-			// client for buildpacks using the same connection config. We
-			// can't reuse docker's HTTPClient() because v27+ wraps its
-			// transport in *otelhttp.Transport, which moby's WithHost
-			// rejects (only *http.Transport is accepted).
-			finalHost := dc.DaemonHost()
-			wg := connectOverWireguard
-			f.mobyBuildFn = func(ctx context.Context) (*mobyclient.Client, error) {
-				var (
-					opts    []mobyclient.Opt
-					optsErr error
-				)
-				if wg {
-					opts, optsErr = buildRemoteMobyOpts(ctx, apiClient, appName, finalHost)
-				} else {
-					opts, optsErr = buildWireguardlessMobyOpts(ctx, finalHost, appName)
-				}
-				if optsErr != nil {
-					return nil, optsErr
-				}
-
-				return mobyclient.New(opts...)
-			}
-
-			return dc, nil
+			return dc.Client, nil
 		}
 
 		return f
@@ -175,9 +150,6 @@ func newDockerClientFactory(daemonType DockerDaemonType, apiClient flyutil.Clien
 					build.SetBuilderMetaPart1(localBuilderType, "", "")
 
 					return c, nil
-				},
-				mobyBuildFn: func(ctx context.Context) (*mobyclient.Client, error) {
-					return mobyclient.New(mobyclient.FromEnv)
 				},
 				appName: appName,
 			}
@@ -311,15 +283,12 @@ func (t DockerDaemonType) PrefersLocal() bool {
 }
 
 func NewLocalDockerClient() (*dockerclient.Client, error) {
-	c, err := dockerclient.NewClientWithOpts(
-		dockerclient.FromEnv,
-		dockerclient.WithAPIVersionNegotiation(),
-	)
+	c, err := dockerclient.New(dockerclient.FromEnv)
 	if err != nil {
 		return nil, err
 	}
 
-	if _, err = c.Ping(context.TODO()); err != nil {
+	if _, err = c.Ping(context.TODO(), dockerclient.PingOptions{NegotiateAPIVersion: true}); err != nil {
 		return nil, err
 	}
 
@@ -334,7 +303,7 @@ func logClearLinesAbove(streams *iostreams.IOStreams, count int) {
 	}
 }
 
-func newRemoteDockerClient(ctx context.Context, apiClient flyutil.Client, flapsClient flapsutil.FlapsClient, appName string, streams *iostreams.IOStreams, build *build, cachedClient *dockerclient.Client, connectOverWireguard, preserveExisting bool, builderApp *flaps.App, builderMachine *fly.Machine) (c *dockerclient.Client, err error) {
+func newRemoteDockerClient(ctx context.Context, apiClient flyutil.Client, flapsClient flapsutil.FlapsClient, appName string, streams *iostreams.IOStreams, build *build, cachedClient *remoteClient, connectOverWireguard, preserveExisting bool, builderApp *flaps.App, builderMachine *fly.Machine) (c *remoteClient, err error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "build_remote_docker_client", trace.WithAttributes(
 		attribute.Bool("connect_over_wireguard", connectOverWireguard),
 	))
@@ -517,7 +486,7 @@ func newRemoteDockerClient(ctx context.Context, apiClient flyutil.Client, flapsC
 	}
 
 	if connectOverWireguard {
-		wireguardOpts, err := buildRemoteClientOpts(ctx, apiClient, appName, host)
+		wireguardOpts, httpClient, err := buildRemoteClientOpts(ctx, apiClient, appName, host)
 		if err != nil {
 			streams.StopProgressIndicator()
 			err = fmt.Errorf("failed building options: %w", err)
@@ -535,7 +504,7 @@ func newRemoteDockerClient(ctx context.Context, apiClient flyutil.Client, flapsC
 			return nil, err
 		}
 
-		wireguardHttpClient, err := dockerclient.NewClientWithOpts(wireguardOpts...)
+		wireguardHttpClient, err := dockerclient.New(wireguardOpts...)
 		if err != nil {
 			streams.StopProgressIndicator()
 
@@ -546,7 +515,7 @@ func newRemoteDockerClient(ctx context.Context, apiClient flyutil.Client, flapsC
 			return nil, err
 		}
 
-		cachedClient = wireguardHttpClient
+		cachedClient = &remoteClient{wireguardHttpClient, httpClient}
 	} else {
 		wireguardlessHttpsClient, err := newWireguardlessDockerClient(ctx, host, appName)
 		if err != nil {
@@ -561,7 +530,7 @@ func newRemoteDockerClient(ctx context.Context, apiClient flyutil.Client, flapsC
 		cachedClient = wireguardlessHttpsClient
 	}
 
-	switch up, err := waitForDaemon(ctx, cachedClient); {
+	switch up, err := waitForDaemon(ctx, cachedClient.Client); {
 	case err != nil:
 		streams.StopProgressIndicator()
 
@@ -606,45 +575,38 @@ func basicAuth(username, password string) string {
 	return base64.StdEncoding.EncodeToString([]byte(auth))
 }
 
-type refreshingBasicAuthTransport struct {
-	base     http.RoundTripper
-	hostname string
-	username string
-	password func() string
+// Moby runs request hooks on a clone, including for hijacked connections.
+// Retain only non-secret diagnostics for the duration of one push.
+type pushAuthKey struct{}
+type pushAuthTrace struct {
+	lifetime string
+	changed  bool
+	status   int
 }
 
-func (t *refreshingBasicAuthTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	if req.URL.Hostname() != t.hostname {
-		return t.base.RoundTrip(req)
+func (a *pushAuthTrace) record(span trace.Span) {
+	if a.lifetime == "" {
+		return
 	}
-
-	req = req.Clone(req.Context())
-	req.Header = req.Header.Clone()
-	password := t.password()
-	previous := req.Header.Get("Authorization")
-	req.SetBasicAuth(t.username, password)
-	// The header is refreshed from the current token set on every request.
-	// A new value does not prove a successful discharge or registry login.
-	span := trace.SpanFromContext(req.Context())
-	if !span.IsRecording() || req.Method != http.MethodPost || !strings.Contains(req.URL.Path, "/images/") || !strings.HasSuffix(req.URL.Path, "/push") {
-		return t.base.RoundTrip(req)
-	}
-	changed := previous != req.Header.Get("Authorization")
-	lifetime := builderCredentialLifetime(password)
-	resp, err := t.base.RoundTrip(req)
 	attrs := []attribute.KeyValue{
 		attribute.String("builder.auth.mode", "https_basic"),
 		attribute.Bool("builder.auth.credential_reread", true),
-		attribute.Bool("builder.auth.header_changed", changed),
-		attribute.String("builder.auth.remaining_lifetime", lifetime),
-		attribute.Bool("builder.auth.response_received", resp != nil),
+		attribute.Bool("builder.auth.header_changed", a.changed),
+		attribute.String("builder.auth.remaining_lifetime", a.lifetime),
+		attribute.Bool("builder.auth.response_received", a.status != 0),
 	}
-	if resp != nil {
-		attrs = append(attrs, attribute.Int("builder.auth.status_code", resp.StatusCode))
+	if a.status != 0 {
+		attrs = append(attrs, attribute.Int("builder.auth.status_code", a.status))
 	}
 	span.AddEvent("builder.push.auth", trace.WithAttributes(attrs...))
+}
 
-	return resp, err
+func recordBuilderResponse(resp *http.Response) {
+	if resp.Request != nil {
+		if a, ok := resp.Request.Context().Value(pushAuthKey{}).(*pushAuthTrace); ok && a.lifetime != "" {
+			a.status = resp.StatusCode
+		}
+	}
 }
 
 func builderCredentialLifetime(credential string) string {
@@ -753,17 +715,23 @@ func dialBuilderTLS(ctx context.Context, hostname string, proxyFor func(*http.Re
 	return secured, nil
 }
 
-func refreshingBasicAuthHook(hostname, appName string, password func() string) mobyclient.RequestHook {
+func refreshingBasicAuthHook(hostname, appName string, password func() string) dockerclient.RequestHook {
 	return func(req *http.Request) error {
 		if req.URL.Hostname() == hostname || req.URL.Hostname() == "" {
-			req.SetBasicAuth(appName, password())
+			previous := req.Header.Get("Authorization")
+			token := password()
+			req.SetBasicAuth(appName, token)
+			if a, ok := req.Context().Value(pushAuthKey{}).(*pushAuthTrace); ok && req.Method == http.MethodPost && strings.HasSuffix(req.URL.Path, "/push") {
+				a.changed = previous != req.Header.Get("Authorization")
+				a.lifetime = builderCredentialLifetime(token)
+			}
 		}
 
 		return nil
 	}
 }
 
-func newWireguardlessDockerClient(ctx context.Context, host, appName string) (*dockerclient.Client, error) {
+func newWireguardlessDockerClient(ctx context.Context, host, appName string) (*remoteClient, error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "build_wgless_client_ops")
 	defer span.End()
 
@@ -775,97 +743,37 @@ func newWireguardlessDockerClient(ctx context.Context, host, appName string) (*d
 	return newWireguardlessDockerClientWithHTTPClient(ctx, host, appName, httpClient)
 }
 
-func newWireguardlessDockerClientWithHTTPClient(ctx context.Context, host, appName string, httpClient *http.Client) (*dockerclient.Client, error) {
+func newWireguardlessDockerClientWithHTTPClient(ctx context.Context, host, appName string, httpClient *http.Client) (*remoteClient, error) {
 	tokens := config.Tokens(ctx)
 	parsedHostURL, err := dockerclient.ParseHostURL(host)
 	if err != nil {
 		return nil, fmt.Errorf("failed to parse host: %w", err)
 	}
 
-	client, err := dockerclient.NewClientWithOpts(
+	client, err := dockerclient.New(
 		dockerclient.WithHost(host),
-		dockerclient.WithAPIVersionNegotiation(),
+		// The builder dialer has already established TLS.
+		dockerclient.WithScheme("http"),
 		dockerclient.WithHTTPHeaders(map[string]string{
 			"Authorization": "Basic " + basicAuth(appName, tokens.Docker()),
 		}),
 		dockerclient.WithHTTPClient(httpClient),
+		dockerclient.WithHTTPRequestHook(refreshingBasicAuthHook(parsedHostURL.Hostname(), appName, tokens.Docker)),
+		dockerclient.WithHTTPResponseHook(recordBuilderResponse),
 	)
 	if err != nil {
 		return nil, err
 	}
 
-	// Docker records the concrete transport during construction for hijacked
-	// connections and cleanup. Wrap the same client only after that happens.
-	httpClient.Transport = &refreshingBasicAuthTransport{
-		base:     httpClient.Transport,
-		hostname: parsedHostURL.Hostname(),
-		username: appName,
-		password: tokens.Docker,
-	}
-
-	return client, nil
+	return &remoteClient{client, httpClient}, nil
 }
 
-// buildWireguardlessMobyOpts mirrors newWireguardlessDockerClient for the moby
-// client type. Keep the two in sync: same host, same TLS dialer to :443, same
-// Basic auth behavior.
-func buildWireguardlessMobyOpts(ctx context.Context, host, appName string) ([]mobyclient.Opt, error) {
-	tokens := config.Tokens(ctx)
-	parsedHostURL, err := dockerclient.ParseHostURL(host)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse host: %w", err)
-	}
-	httpClient, err := wireguardlessHTTPClient(host)
-	if err != nil {
-		return nil, err
-	}
-
-	return []mobyclient.Opt{
-		mobyclient.WithHost(host),
-		mobyclient.WithHTTPHeaders(map[string]string{
-			"Authorization": "Basic " + basicAuth(appName, tokens.Docker()),
-		}),
-		mobyclient.WithHTTPClient(httpClient),
-		mobyclient.WithHTTPRequestHook(refreshingBasicAuthHook(parsedHostURL.Hostname(), appName, tokens.Docker)),
-	}, nil
-}
-
-// buildRemoteMobyOpts mirrors buildRemoteClientOpts for the moby client type.
-// Keep the two in sync: same host, same WireGuard agent dialer (when
-// FLY_REMOTE_BUILDER_HOST_WG is unset).
-func buildRemoteMobyOpts(ctx context.Context, apiClient flyutil.Client, appName, host string) ([]mobyclient.Opt, error) {
-	opts := []mobyclient.Opt{
-		mobyclient.WithHost(host),
-	}
-
-	if os.Getenv("FLY_REMOTE_BUILDER_HOST_WG") != "" {
-		return opts, nil
-	}
-
-	flapClient := flapsutil.ClientFromContext(ctx)
-	app, err := flapClient.GetApp(ctx, appName)
-	if err != nil {
-		return nil, fmt.Errorf("failed to get app: %w", err)
-	}
-
-	_, dialer, err := agent.BringUpAgentOrgSlug(ctx, apiClient, app.Organization.Slug, app.Network, true)
-	if err != nil {
-		return nil, err
-	}
-
-	opts = append(opts, mobyclient.WithDialContext(dialer.DialContext))
-
-	return opts, nil
-}
-
-func buildRemoteClientOpts(ctx context.Context, apiClient flyutil.Client, appName, host string) (opts []dockerclient.Opt, err error) {
+func buildRemoteClientOpts(ctx context.Context, apiClient flyutil.Client, appName, host string) (opts []dockerclient.Opt, httpClient *http.Client, err error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "build_remote_client_ops")
 	defer span.End()
 
-	opts = []dockerclient.Opt{
-		dockerclient.WithAPIVersionNegotiation(),
-		dockerclient.WithHost(host),
-	}
+	httpClient = &http.Client{CheckRedirect: dockerclient.CheckRedirect}
+	opts = []dockerclient.Opt{dockerclient.WithHost(host)}
 
 	if os.Getenv("FLY_REMOTE_BUILDER_HOST_WG") != "" {
 		terminal.Debug("connecting to remote docker daemon over host wireguard tunnel")
@@ -877,35 +785,33 @@ func buildRemoteClientOpts(ctx context.Context, apiClient flyutil.Client, appNam
 	if err != nil {
 		tracing.RecordError(ctx, span, err, "failed to parse remote builder host")
 
-		return nil, fmt.Errorf("failed to parse remote builder host: %w", err)
+		return nil, nil, fmt.Errorf("failed to parse remote builder host: %w", err)
 	}
 	transport := new(http.Transport)
 	sockets.ConfigureTransport(transport, url.Scheme, url.Host)
 	// Do not try to run tunneled connections through proxy
 	transport.Proxy = nil
-	opts = append(opts, dockerclient.WithHTTPClient(&http.Client{
-		Transport:     transport,
-		CheckRedirect: dockerclient.CheckRedirect,
-	}))
 
 	flapClient := flapsutil.ClientFromContext(ctx)
 	app, err := flapClient.GetApp(ctx, appName)
 	if err != nil {
 		tracing.RecordError(ctx, span, err, "failed to get app")
 
-		return nil, fmt.Errorf("failed to get app: %w", err)
+		return nil, nil, fmt.Errorf("failed to get app: %w", err)
 	}
 
 	_, dialer, err := agent.BringUpAgentOrgSlug(ctx, apiClient, app.Organization.Slug, app.Network, true)
 	if err != nil {
 		tracing.RecordError(ctx, span, err, "failed to bring up agent")
 
-		return nil, err
+		return nil, nil, err
 	}
 
-	opts = append(opts, dockerclient.WithDialContext(dialer.DialContext))
+	transport.DialContext = dialer.DialContext
+	httpClient.Transport = transport
+	opts = append(opts, dockerclient.WithHTTPClient(httpClient))
 
-	return opts, nil
+	return opts, httpClient, nil
 }
 
 func waitForDaemon(parent context.Context, client *dockerclient.Client) (up bool, err error) {
@@ -968,25 +874,25 @@ func waitForDaemon(parent context.Context, client *dockerclient.Client) (up bool
 	}
 }
 
-func clientPing(parent context.Context, client *dockerclient.Client) (types.Ping, error) {
+func clientPing(parent context.Context, client *dockerclient.Client) (dockerclient.PingResult, error) {
 	ctx, cancel := context.WithTimeoutCause(parent, 3*time.Second, fmt.Errorf("pinging Docker daemon: %w", context.DeadlineExceeded))
 	defer cancel()
 	defer func() { tracing.RecordCancellation(ctx, trace.SpanFromContext(ctx)) }()
 
-	return client.Ping(ctx)
+	return client.Ping(ctx, dockerclient.PingOptions{NegotiateAPIVersion: true})
 }
 
 func clearDeploymentTags(ctx context.Context, docker *dockerclient.Client, tag string) error {
-	filters := filters.NewArgs(filters.Arg("reference", tag))
+	filters := dockerclient.Filters{}.Add("reference", tag)
 
-	images, err := docker.ImageList(ctx, image.ListOptions{Filters: filters})
+	images, err := docker.ImageList(ctx, dockerclient.ImageListOptions{Filters: filters})
 	if err != nil {
 		return err
 	}
 
-	for _, i := range images {
+	for _, i := range images.Items {
 		for _, tag := range i.RepoTags {
-			_, err := docker.ImageRemove(ctx, tag, image.RemoveOptions{PruneChildren: true})
+			_, err := docker.ImageRemove(ctx, tag, dockerclient.ImageRemoveOptions{PruneChildren: true})
 			if err != nil {
 				terminal.Debug("Error deleting image", err)
 			}

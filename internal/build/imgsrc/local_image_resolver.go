@@ -8,8 +8,8 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/docker/docker/api/types/image"
-	dockerclient "github.com/docker/docker/client"
+	"github.com/moby/moby/api/types/image"
+	dockerclient "github.com/moby/moby/client"
 	dockerparser "github.com/novln/docker-parser"
 	"github.com/opencontainers/go-digest"
 	"github.com/pkg/errors"
@@ -57,7 +57,8 @@ func (*localImageResolver) Run(ctx context.Context, dockerFactory *dockerClientF
 	}
 	defer docker.Close() // skipcq: GO-S2307
 
-	serverInfo, err := docker.Info(ctx)
+	result, err := docker.Info(ctx, dockerclient.InfoOptions{})
+	serverInfo := result.Info
 	if err != nil {
 		span.AddEvent(fmt.Sprintf("error fetching docker server info:%s", err.Error()))
 		terminal.Debug("error fetching docker server info:", err)
@@ -94,7 +95,7 @@ func (*localImageResolver) Run(ctx context.Context, dockerFactory *dockerClientF
 	pushedImage := DeploymentImage{Tag: opts.Tag}
 	if opts.Publish {
 		build.PushStart()
-		err = docker.ImageTag(ctx, img.ID, opts.Tag)
+		_, err = docker.ImageTag(ctx, dockerclient.ImageTagOptions{Source: img.ID, Target: opts.Tag})
 		if err != nil {
 			build.PushFinish()
 			tracing.RecordError(ctx, span, err, "failed to tag image")
@@ -171,7 +172,7 @@ func findImageWithDocker(ctx context.Context, d *dockerclient.Client, imageName 
 
 	isID := imageIDPattern.MatchString(imageName)
 
-	images, err := d.ImageList(ctx, image.ListOptions{})
+	images, err := d.ImageList(ctx, dockerclient.ImageListOptions{})
 	if err != nil {
 		tracing.RecordError(ctx, span, err, "failed to list images")
 
@@ -179,7 +180,7 @@ func findImageWithDocker(ctx context.Context, d *dockerclient.Client, imageName 
 	}
 
 	if isID {
-		for _, img := range images {
+		for _, img := range images.Items {
 			if len(img.ID) < len(imageName)+7 {
 				continue
 			}
@@ -204,7 +205,7 @@ func findImageWithDocker(ctx context.Context, d *dockerclient.Client, imageName 
 
 	span.SetAttributes(attribute.StringSlice("search_terms", searchTerms))
 
-	for _, img := range images {
+	for _, img := range images.Items {
 		for _, tag := range img.RepoTags {
 			// skip <none>:<none>
 			if strings.HasPrefix(tag, "<none>") {

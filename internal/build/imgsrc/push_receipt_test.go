@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	dockerclient "github.com/docker/docker/client"
+	dockerclient "github.com/moby/moby/client"
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -50,7 +50,7 @@ func TestPushToFlyWithDigestReadsPushReceipt(t *testing.T) {
 			}))
 			defer daemon.Close()
 
-			docker, err := dockerclient.NewClientWithOpts(dockerclient.WithHost("tcp://"+daemon.Listener.Addr().String()), dockerclient.WithVersion("1.41"))
+			docker, err := dockerclient.New(dockerclient.WithHost("tcp://"+daemon.Listener.Addr().String()), dockerclient.WithAPIVersion("1.41"))
 			require.NoError(t, err)
 			defer docker.Close()
 

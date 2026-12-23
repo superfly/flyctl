@@ -6,20 +6,18 @@ import (
 	"fmt"
 	"maps"
 
-	dockerclient "github.com/docker/docker/client"
+	dockerclient "github.com/moby/moby/client"
 	"github.com/spf13/cobra"
-	"github.com/superfly/flyctl/internal/flag/completion"
-	"github.com/superfly/flyctl/internal/flyutil"
-
 	"github.com/superfly/flyctl/agent"
-	"github.com/superfly/flyctl/iostreams"
-
 	"github.com/superfly/flyctl/internal/build/imgsrc"
 	"github.com/superfly/flyctl/internal/command"
 	"github.com/superfly/flyctl/internal/command/doctor/diag"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flag/completion"
+	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/render"
+	"github.com/superfly/flyctl/iostreams"
 )
 
 // New initializes and returns a new doctor Command.
@@ -279,7 +277,7 @@ func runLocalDocker(ctx context.Context) (err error) {
 
 	var client *dockerclient.Client
 	if client, err = imgsrc.NewLocalDockerClient(); err == nil {
-		_, err = client.Ping(ctx)
+		_, err = client.Ping(ctx, dockerclient.PingOptions{NegotiateAPIVersion: true})
 	}
 
 	return

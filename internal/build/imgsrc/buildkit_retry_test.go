@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	dockerclient "github.com/docker/docker/client"
+	dockerclient "github.com/moby/moby/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -33,7 +33,7 @@ func TestDialDockerBuildkitRetriesEOF(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			attempts := 0
-			docker, err := dockerclient.NewClientWithOpts(dockerclient.WithHost("tcp://builder.test:2375"), dockerclient.WithDialContext(func(context.Context, string, string) (net.Conn, error) {
+			docker, err := dockerclient.New(dockerclient.WithHost("tcp://builder.test:2375"), dockerclient.WithDialContext(func(context.Context, string, string) (net.Conn, error) {
 				attempts++
 				if attempts == 1 && tc.dialErr != nil {
 					return nil, tc.dialErr
@@ -87,7 +87,7 @@ func TestDialDockerBuildkitStopsRetryingWhenContextEnds(t *testing.T) {
 			ctx, cancel := tc.context(t.Context())
 			defer cancel()
 			attempts := 0
-			docker, err := dockerclient.NewClientWithOpts(dockerclient.WithHost("tcp://builder.test:2375"), dockerclient.WithDialContext(func(context.Context, string, string) (net.Conn, error) {
+			docker, err := dockerclient.New(dockerclient.WithHost("tcp://builder.test:2375"), dockerclient.WithDialContext(func(context.Context, string, string) (net.Conn, error) {
 				attempts++
 				tc.endDial(cancel)
 				return nil, io.EOF
@@ -126,7 +126,7 @@ func TestRunBuildKitBuildCancelsStalledUpgrade(t *testing.T) {
 		_, err := reader.ReadByte()
 		peerErr <- err
 	}()
-	docker, err := dockerclient.NewClientWithOpts(dockerclient.WithHost("tcp://builder.test:2375"), dockerclient.WithDialContext(func(context.Context, string, string) (net.Conn, error) {
+	docker, err := dockerclient.New(dockerclient.WithHost("tcp://builder.test:2375"), dockerclient.WithDialContext(func(context.Context, string, string) (net.Conn, error) {
 		return client, nil
 	}))
 	require.NoError(t, err)

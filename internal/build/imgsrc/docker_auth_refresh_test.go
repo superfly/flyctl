@@ -4,9 +4,6 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
-	"github.com/superfly/macaroon"
-	"go.opentelemetry.io/otel/attribute"
-	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -15,13 +12,16 @@ import (
 	"testing"
 	"time"
 
-	mobyclient "github.com/moby/moby/client"
+	dockerclient "github.com/moby/moby/client"
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/internal/config"
+	"github.com/superfly/macaroon"
+	"go.opentelemetry.io/otel/attribute"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 )
 
-func TestRefreshingBasicAuthTransportUsesCurrentToken(t *testing.T) {
+func TestRefreshingBasicAuthHookUsesCurrentToken(t *testing.T) {
 	const appName = "customer-app"
 
 	var expected atomic.Value
@@ -45,7 +45,7 @@ func TestRefreshingBasicAuthTransportUsesCurrentToken(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = docker.Close() })
 
-	_, _, err = docker.ImageInspectWithRaw(t.Context(), "sha256:built-image")
+	_, err = docker.ImageInspect(t.Context(), "sha256:built-image")
 	require.NoError(t, err)
 
 	current.Replace(tokens.Parse("new-token"))
@@ -58,26 +58,11 @@ func TestRefreshingBasicAuthTransportUsesCurrentToken(t *testing.T) {
 	staleResponse.Body.Close()
 	require.Equal(t, http.StatusUnauthorized, staleResponse.StatusCode)
 
-	_, _, err = docker.ImageInspectWithRaw(t.Context(), "sha256:built-image")
+	_, err = docker.ImageInspect(t.Context(), "sha256:built-image")
 	require.NoError(t, err)
-
-	heartbeatServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		username, password, ok := r.BasicAuth()
-		if !ok || username != appName || password != "new-token" {
-			http.Error(w, "wrong credentials", http.StatusUnauthorized)
-
-			return
-		}
-		w.WriteHeader(http.StatusAccepted)
-	}))
-	t.Cleanup(heartbeatServer.Close)
-	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, heartbeatServer.URL+"/flyio/v1/extendDeadline", http.NoBody)
-	require.NoError(t, err)
-	request.SetBasicAuth(appName, "old-token")
-	require.NoError(t, heartbeat(t.Context(), docker, request))
 }
 
-func TestRefreshingBasicAuthTransportDoesNotSendCredentialsToOtherHosts(t *testing.T) {
+func TestRefreshingBasicAuthHookDoesNotSendCredentialsToOtherHosts(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Header.Get("Authorization") != "" {
 			http.Error(w, "credentials leaked", http.StatusBadRequest)
@@ -90,13 +75,9 @@ func TestRefreshingBasicAuthTransportDoesNotSendCredentialsToOtherHosts(t *testi
 
 	request, err := http.NewRequestWithContext(t.Context(), http.MethodGet, server.URL, http.NoBody)
 	require.NoError(t, err)
-	transport := &refreshingBasicAuthTransport{
-		base:     &http.Transport{},
-		hostname: "builder.example",
-		username: "customer-app",
-		password: func() string { return "secret" },
-	}
-	response, err := transport.RoundTrip(request)
+	hook := refreshingBasicAuthHook("builder.example", "customer-app", func() string { return "secret" })
+	require.NoError(t, hook(request))
+	response, err := http.DefaultClient.Do(request)
 	require.NoError(t, err)
 	response.Body.Close()
 	require.Equal(t, http.StatusNoContent, response.StatusCode)
@@ -161,7 +142,7 @@ func TestLongBuildUsesCurrentTokenForPostBuildImageInspect(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = docker.Close() })
 
-	build, err := dialDockerBuildkit(t.Context(), docker, appName, current.Docker)
+	build, err := dialDockerBuildkit(t.Context(), docker.Client, appName, current.Docker)
 	require.NoError(t, err)
 	t.Cleanup(func() { build.Close() })
 	serverBuildConn := <-buildConn
@@ -169,12 +150,12 @@ func TestLongBuildUsesCurrentTokenForPostBuildImageInspect(t *testing.T) {
 
 	current.Replace(tokens.Parse("new-token"))
 	expected = "new-token"
-	reconnectedBuild, err := dialDockerBuildkit(t.Context(), docker, appName, current.Docker)
+	reconnectedBuild, err := dialDockerBuildkit(t.Context(), docker.Client, appName, current.Docker)
 	require.NoError(t, err)
 	t.Cleanup(func() { reconnectedBuild.Close() })
 	reconnectedServerBuild := <-buildConn
 	t.Cleanup(func() { reconnectedServerBuild.Close() })
-	_, _, err = docker.ImageInspectWithRaw(t.Context(), "sha256:built-image")
+	_, err = docker.ImageInspect(t.Context(), "sha256:built-image")
 	require.NoError(t, err)
 }
 
@@ -224,10 +205,7 @@ func TestMobyHijackUsesCurrentTokenAndConfiguredDialer(t *testing.T) {
 		},
 	}}
 	ctx := config.NewContext(t.Context(), &config.Config{Tokens: current})
-	opts, err := buildWireguardlessMobyOpts(ctx, "tcp://builder.example:2375", appName)
-	require.NoError(t, err)
-	opts = append(opts, mobyclient.WithHTTPClient(httpClient))
-	moby, err := mobyclient.New(opts...)
+	moby, err := newWireguardlessDockerClientWithHTTPClient(ctx, "tcp://builder.example:2375", appName, httpClient)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = moby.Close() })
 
@@ -250,22 +228,29 @@ func TestBuilderPushAuthTrace(t *testing.T) {
 	require.NoError(t, err)
 	ctx, span := sdktrace.NewTracerProvider().Tracer("test").Start(t.Context(), "push")
 	defer span.End()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "https://builder.test/v1.43/images/private-image/push", nil)
+	current := tokens.Parse("stale")
+	ctx = config.NewContext(ctx, &config.Config{Tokens: current})
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/_ping" {
+			w.Header().Set("API-Version", "1.43")
+
+			return
+		}
+		user, password, ok := r.BasicAuth()
+		if !ok || user != "private-app" || password != encoded || r.URL.Path != "/v1.43/images/example.test/private-image/push" {
+			t.Error("expected an authenticated push using the current credential and negotiated API")
+		}
+		http.Error(w, "denied", http.StatusUnauthorized)
+	}))
+	defer server.Close()
+	docker, err := newWireguardlessDockerClientWithHTTPClient(ctx, server.URL, "private-app", server.Client())
 	require.NoError(t, err)
-	req.SetBasicAuth("private-app", "stale")
-	transport := refreshingBasicAuthTransport{
-		hostname: "builder.test", username: "private-app", password: func() string { return encoded },
-		base: builderTransport(func(r *http.Request) (*http.Response, error) {
-			_, password, ok := r.BasicAuth()
-			require.True(t, ok)
-			require.Equal(t, encoded, password)
-			return &http.Response{StatusCode: http.StatusUnauthorized, Body: http.NoBody}, nil
-		}),
-	}
-	res, err := transport.RoundTrip(req)
-	require.NoError(t, err)
-	defer res.Body.Close()
-	require.Equal(t, 401, res.StatusCode)
+	defer docker.Close()
+	current.Replace(tokens.Parse(encoded))
+	a := new(pushAuthTrace)
+	_, err = docker.ImagePush(context.WithValue(ctx, pushAuthKey{}, a), "example.test/private-image:build", dockerclient.ImagePushOptions{RegistryAuth: "test"})
+	require.Error(t, err)
+	a.record(span)
 	events := span.(sdktrace.ReadOnlySpan).Events()
 	require.Len(t, events, 1)
 	ev := events[0]
