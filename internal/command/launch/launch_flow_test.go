@@ -35,7 +35,14 @@ func (e *manifestEnv) launchFrom(t *testing.T, files map[string]string, args ...
 func launchPlan(t *testing.T, res manifestResult) (string, error) {
 	t.Helper()
 
-	ios, _, out, _ := iostreams.Test()
+	out, _, err := launchPlanOutput(t, res)
+	return out, err
+}
+
+func launchPlanOutput(t *testing.T, res manifestResult) (string, string, error) {
+	t.Helper()
+
+	ios, _, out, stderr := iostreams.Test()
 	ctx := iostreams.NewContext(res.ctx, ios)
 
 	state, err := stateFromManifest(ctx, *res.manifest, res.cache, &recoverableErrorBuilder{})
@@ -43,7 +50,7 @@ func launchPlan(t *testing.T, res manifestResult) (string, error) {
 
 	err = state.Launch(ctx)
 
-	return out.String(), err
+	return out.String(), stderr.String(), err
 }
 
 func loadFlyToml(t *testing.T, dir string) *appconfig.Config {
@@ -857,6 +864,59 @@ func TestLaunchPythonBuildpackRequirements(t *testing.T) {
 			procfile, err := os.ReadFile(filepath.Join(res.dir, "Procfile"))
 			require.NoError(t, err)
 			assert.Contains(t, string(procfile), "web: "+tc.wantCommand+"\n")
+		})
+	}
+}
+
+func TestLaunchDeferredBuildFlags(t *testing.T) {
+	files := map[string]string{"Dockerfile": "FROM nginx AS web\nARG MODE\nFROM alpine AS worker\n"}
+	for _, tc := range []struct {
+		name   string
+		flags  []string
+		target string
+		warn   bool
+	}{
+		{"default", nil, "", false},
+		{"target", []string{"--build-target", "web"}, "web", false},
+		{"arg", []string{"--build-arg", "MODE=private-arg"}, "", true},
+		{"both", []string{"--build-target", "web", "--build-arg", "MODE=private-arg", "--build-secret", "TOKEN=private-secret"}, "web", true},
+		{"explicit", []string{"--dockerfile", "Dockerfile", "--build-target", "web"}, "web", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := newManifestEnv().buildManifestFrom(t, "my-app", files, append([]string{"--yes", "--no-deploy"}, tc.flags...)...)
+			require.NoError(t, err)
+			out, stderr, err := launchPlanOutput(t, res)
+			require.NoError(t, err)
+
+			assert.Equal(t, tc.target, loadFlyToml(t, res.dir).DockerBuildTarget())
+			data, err := os.ReadFile(filepath.Join(res.dir, "fly.toml"))
+			require.NoError(t, err)
+			assert.NotContains(t, res.out+res.errOut+out+stderr+string(data), "private-")
+			if tc.warn {
+				assert.Contains(t, stderr, "--build-arg")
+				assert.Contains(t, stderr, "fly deploy")
+				assert.Contains(t, stderr, "[build.args]")
+			} else {
+				assert.NotContains(t, stderr, "--build-arg")
+			}
+		})
+	}
+}
+
+func TestLaunchCopyBuildFlags(t *testing.T) {
+	for _, target := range []string{"", "worker"} {
+		t.Run("previous target="+target, func(t *testing.T) {
+			config := "app = 'old-app'\n[build]\nbuild-target = '" + target + "'\n[build.args]\nMODE = 'original'\n"
+			res, err := newManifestEnv().buildManifestWithFlyToml(t, dockerfileApp, config,
+				"--copy-config", "--no-deploy", "--build-target", "web", "--build-arg", "MODE=override")
+			require.NoError(t, err)
+			_, err = launchPlan(t, res)
+			require.NoError(t, err)
+
+			cfg := loadFlyToml(t, res.dir)
+			require.NotNil(t, cfg.Build)
+			assert.Equal(t, "web", cfg.DockerBuildTarget())
+			assert.Equal(t, "original", cfg.Build.Args["MODE"])
 		})
 	}
 }

@@ -199,6 +199,15 @@ func (state *launchState) Launch(ctx context.Context) (err error) {
 		}
 	}
 
+	// Apply the target after scanning. A saved target counts as a build
+	// strategy and would skip Dockerfile detection on a manifest rescan.
+	if build := state.appConfig.Build; build != nil && flag.IsSpecified(ctx, "build-target") {
+		detected := state.sourceInfo != nil && state.sourceInfo.DockerfilePath != ""
+		if detected || build.Dockerfile != "" || build.DockerBuildTarget != "" {
+			build.DockerBuildTarget = flag.GetString(ctx, "build-target")
+		}
+	}
+
 	// Finally write application configuration to fly.toml
 	configDir, configFile := filepath.Split(state.configPath)
 	configFileOverride := flag.GetString(ctx, flagnames.AppConfigFilePath)
