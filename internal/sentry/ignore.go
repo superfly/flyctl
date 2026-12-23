@@ -11,9 +11,10 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
-// planLimitPrefixes are how flaps starts a refusal when the $1 trial or the
-// Free plan doesn't include what was asked for. The rest of the message tells
-// the user how to raise the limit.
+// planLimitPrefixes are how flaps starts a refusal when a Machine is over the
+// $1 trial's or the Free plan's limit on Machine count, size or performance
+// Machines. The rest of the message tells the user how to raise the limit.
+// Volume size and region refusals are worded differently and still reported.
 var planLimitPrefixes = []string{
 	"The Free plan is limited to ",
 	"Performance Machines aren't included in the Free plan.",

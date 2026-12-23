@@ -42,6 +42,7 @@ func TestIgnore(t *testing.T) {
 		{"free plan performance machines", planLimit("Performance Machines aren't included in the Free plan. Upgrade your organization's plan to use them: https://fly.io/change-plan/acme/pay-as-you-go-plan"), true},
 		{"trial machine limit", planLimit("Your $1 Fly.io trial is limited to 3 Machines. Add a credit card and upgrade your plan to raise the limit: https://fly.io/dashboard/acme/billing"), true},
 		{"trial cpu limit", planLimit("Your $1 Fly.io trial is limited to 2 CPU cores per Machine. Add a credit card to raise the limit: https://fly.io/dashboard/acme/billing"), true},
+		{"trial memory limit", planLimit("Your $1 Fly.io trial is limited to 2048 MB of memory per Machine. Add a credit card to raise the limit: https://fly.io/dashboard/acme/billing"), true},
 		{"trial performance machines", planLimit("Your $1 Fly.io trial can't launch performance Machines. Add a credit card to use them: https://fly.io/dashboard/acme/billing"), true},
 		{"plan limit text outside a flaps error is reported", errors.New(freePlanLimitMessage), false},
 		{"plan limit text in a flaps 500 is reported", &flaps.FlapsError{OriginalError: errors.New(freePlanLimitMessage), ResponseStatusCode: 500}, false},
