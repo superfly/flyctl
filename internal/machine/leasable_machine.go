@@ -526,6 +526,7 @@ func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeou
 	printedFirst := false
 	version := updateVersion(target)
 	canRecheck := version != ""
+	var observedThrough int64
 	unhealthy := make(map[string]bool)
 	for {
 		active := waitCtx.Err() == nil
@@ -584,12 +585,13 @@ func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeou
 		if updateMachine.ID != target.ID || (version != "" && currentVersion != version) ||
 			(updateMachine.State != fly.MachineStateStarted && !starting) {
 			diagnostics.targetChanged = true
-			span.SetAttributes(stoppedHealthAttributes(target, updateMachine)...)
+			stopped := inspectStoppedHealth(target, updateMachine)
+			span.SetAttributes(stopped.attributes()...)
 			err := fmt.Errorf("cannot verify health of machine %s at version %q: got machine %s at version %q in state %q",
 				target.ID, version, updateMachine.ID, currentVersion, updateMachine.State)
 			tracing.RecordErrorEvent(waitCtx, span, err)
 
-			return err
+			return flyerr.WithSuggestion(err, stopped.suggestion(lm.appName, target, updateMachine, observedThrough))
 		}
 		checkStatus := updateMachine.AllHealthChecks()
 		// A partial response can omit a failing check. Wait until that check
@@ -605,6 +607,12 @@ func (lm *leasableMachine) WaitForHealthchecksToPass(ctx context.Context, timeou
 		diagnostics.total, diagnostics.passing = checkStatus.Total, checkStatus.Passing
 		diagnostics.starting, diagnostics.pending = starting, len(unhealthy)
 		if starting || checkStatus.Total == 0 || !checkStatus.AllPassing() || len(unhealthy) > 0 {
+			// A later poll can return an older snapshot of the same version.
+			for _, event := range updateMachine.Events {
+				if event != nil {
+					observedThrough = max(observedThrough, event.Timestamp)
+				}
+			}
 			// A partial or starting response can look fully green while we still need to wait.
 			if lm.showLogs && !checkStatus.AllPassing() && (!printedFirst || lm.io.IsInteractive()) {
 				lm.logHealthCheckStatus(ctx, checkStatus)
