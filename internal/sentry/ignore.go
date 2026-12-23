@@ -11,6 +11,17 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+// planLimitPrefixes are how flaps starts a refusal when a Machine is over the
+// $1 trial's or the Free plan's limit on Machine count, size or performance
+// Machines. The rest of the message tells the user how to raise the limit.
+// Volume size and region refusals are worded differently and still reported.
+var planLimitPrefixes = []string{
+	"The Free plan is limited to ",
+	"Performance Machines aren't included in the Free plan.",
+	"Your $1 Fly.io trial is limited to ",
+	"Your $1 Fly.io trial can't launch performance Machines.",
+}
+
 // machineLimitMessage is how flaps says an organization is at its Machine
 // limit. flaps gives the refusal no status code of its own.
 const machineLimitMessage = "reached its machine limit"
@@ -52,7 +63,7 @@ func ignore(err error) bool {
 				return false
 			}
 
-			if fe.ResponseStatusCode < 500 && strings.Contains(fe.Error(), machineLimitMessage) {
+			if fe.ResponseStatusCode < 500 && isAccountLimit(fe.Error()) {
 				return true
 			}
 			if fe.ResponseStatusCode == http.StatusBadRequest && deprecatedRegionRefusal.MatchString(fe.Error()) {
@@ -73,6 +84,18 @@ func ignore(err error) bool {
 	// cancels with ("interrupt signal received") reports itself as
 	// context.Canceled.
 	return flyerr.IsCancelledError(err)
+}
+
+// isAccountLimit reports whether msg, the text of a flaps error, refuses a
+// request because of the organization's plan or Machine limit.
+func isAccountLimit(msg string) bool {
+	for _, prefix := range planLimitPrefixes {
+		if strings.HasPrefix(msg, prefix) {
+			return true
+		}
+	}
+
+	return strings.Contains(msg, machineLimitMessage)
 }
 
 // ignoreAll reports whether a combined error (errors.Join, multierror) is
