@@ -18,6 +18,8 @@ type natsLogStream struct {
 	err error
 }
 
+// NewNatsStream opens a dedicated connection for one call to Stream.
+// If setup fails before Stream is called, call Close on the returned stream.
 func NewNatsStream(ctx context.Context, apiClient WebClient, flapsClient flapsutil.FlapsClient, opts *LogOptions) (LogStream, error) {
 	app, err := flapsClient.GetApp(ctx, opts.AppName)
 	if err != nil {
@@ -37,12 +39,16 @@ func NewNatsStream(ctx context.Context, apiClient WebClient, flapsClient flapsut
 	return &natsLogStream{nc: nc}, nil
 }
 
-// natsLogStream implements LogStream
+func (s *natsLogStream) Close() {
+	s.nc.Close()
+}
+
 func (s *natsLogStream) Stream(ctx context.Context, opts *LogOptions) <-chan LogEntry {
 	out := make(chan LogEntry)
 
 	go func() {
 		defer close(out)
+		defer s.Close()
 
 		s.err = fromNats(ctx, out, s.nc, opts)
 	}()

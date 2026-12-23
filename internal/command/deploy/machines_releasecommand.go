@@ -120,7 +120,11 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 		return nil
 	})
 	if err = eg.Wait(); err != nil {
-		// Setup failed before this deploy could send Start.
+		// Setup failed before Stream could take ownership of the NATS connection.
+		if closer, ok := stream.(interface{ Close() }); ok {
+			closer.Close()
+		}
+
 		if releaseErr := md.releaseCommandMachine.ReleaseLeases(fly.WithoutHTTPRetries(ctx)); releaseErr != nil {
 			tracing.RecordError(ctx, span, releaseErr, "failed to release release command machine lease")
 		}
