@@ -13,7 +13,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/logrusorgru/aurora"
 	"github.com/opencontainers/go-digest"
 	"github.com/samber/lo"
 	"github.com/sourcegraph/conc/pool"
@@ -130,39 +129,11 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 	}
 	releaseCmdMachine := md.releaseCommandMachine.GetMachines()[0]
 
-	logOpts.VMID = releaseCmdMachine.Machine().ID
-	logsCtx, cancelLogs := context.WithCancelCause(ctx)
-	defer cancelLogs(fmt.Errorf("release command log streaming stopped: %w", context.Canceled))
-	var buf *ring.Ring
-	if !flag.GetBool(ctx, "verbose") {
-		buf = ring.New(100)
-	}
-	go func() {
-		defer cancelLogs(fmt.Errorf("release command log streaming stopped: %w", context.Canceled))
-		if stream == nil {
-			return
-		}
-		for entry := range stream.Stream(logsCtx, logOpts) {
-			ts, parseErr := time.Parse(time.RFC3339Nano, entry.Timestamp)
-			if parseErr != nil {
-				cancelLogs(fmt.Errorf("failed parsing timestamp %q: %w", entry.Timestamp, parseErr))
-
-				return
-			}
-			msg := fmt.Sprintf("%s %s", aurora.Faint(format.Time(ts)), entry.Message)
-			if buf != nil {
-				buf.Value = msg
-				buf = buf.Next()
-			} else {
-				fmt.Fprintln(md.io.ErrOut)
-			}
-			if strings.Contains(entry.Message, "Main child exited normally") {
-				return
-			}
-		}
-	}()
-
 	fmt.Fprintln(md.io.ErrOut, "Starting machine")
+	logOpts.VMID = releaseCmdMachine.Machine().ID
+	verbose := flag.GetBool(ctx, "verbose")
+	waitForLogs, stopLogs := md.streamReleaseCommandLogs(ctx, stream, logOpts, verbose)
+	defer stopLogs()
 
 	if recoveredStart == nil {
 		err = startReleaseCommandMachine(ctx, func(ctx context.Context) error {
@@ -187,7 +158,7 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 			err = nil
 		}
 		if err != nil {
-			fmt.Fprintf(md.io.ErrOut, "error starting %s_command machine: %v\n", commandType, err)
+			md.printReleaseLine(fmt.Sprintf("error starting %s_command machine: %v", commandType, err))
 
 			return
 		}
@@ -213,8 +184,8 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 		}
 	}
 
-	if flag.GetBool(ctx, "verbose") {
-		waitForLogs(md, logsCtx, stream, releaseCmdMachine.Machine().ID)
+	if verbose {
+		waitForLogs()
 	}
 
 	if exitCode != 0 {
@@ -226,14 +197,9 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 		fmt.Fprintf(md.io.ErrOut, "Error release_command failed running on machine %s with exit code %s.\n",
 			md.colorize.Bold(releaseCmdMachine.Machine().ID), md.colorize.Red(strconv.Itoa(exitCode)))
 
-		if !flag.GetBool(ctx, "verbose") {
+		if !verbose {
 			fmt.Fprintf(md.io.ErrOut, "Checking logs: fetching the last 100 lines below:\n")
-			waitForLogs(md, logsCtx, stream, releaseCmdMachine.Machine().ID)
-			buf.Do(func(str any) {
-				if str != nil {
-					fmt.Fprintln(md.io.ErrOut, str)
-				}
-			})
+			waitForLogs()
 		}
 
 		return fmt.Errorf("machine %s exited with non-zero status of %d", releaseCmdMachine.Machine().ID, exitCode)
@@ -248,20 +214,87 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 	return nil
 }
 
-// Wait up to 20 secs to be sure logs have been fully ingested, and log any errors.
-func waitForLogs(md *machineDeployment, ctx context.Context, stream logs.LogStream, id string) {
-	timer := time.NewTimer(20 * time.Second)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-		if fly.IsNotAuthenticatedError(stream.Err()) {
-			fmt.Fprintf(md.io.ErrOut, "Warn: not authorized to retrieve app logs (this can happen when using deploy tokens). Use `fly logs -i %s` or open the monitoring dashboard to see them: https://fly.io/apps/%s/monitoring?region=&instance=%s\n", id, md.appConfig.AppName, id)
-		} else if stream.Err() != nil && !errors.Is(stream.Err(), context.Canceled) {
-			fmt.Fprintf(md.io.ErrOut, "error getting release command logs: %v\n", stream.Err())
-		}
-	case <-timer.C:
-		fmt.Fprintf(md.io.ErrOut, "timeout waiting for release command logs\n")
+func (md *machineDeployment) printReleaseLine(line string) {
+	md.releaseOutputMu.Lock()
+	defer md.releaseOutputMu.Unlock()
+	fmt.Fprintln(md.io.ErrOut, line)
+}
+
+// streamReleaseCommandLogs prints logs as they arrive in verbose mode. Otherwise
+// wait prints the last 100 lines on failure. Always call stop before returning.
+func (md *machineDeployment) streamReleaseCommandLogs(ctx context.Context, stream logs.LogStream, opts *logs.LogOptions, verbose bool) (wait, stop func()) {
+	ctx, cancel := context.WithCancelCause(ctx)
+	stopped := fmt.Errorf("release command log streaming stopped: %w", context.Canceled)
+	entries := stream.Stream(ctx, opts)
+	done := make(chan struct{})
+	var logErr error
+	var buf *ring.Ring
+	if !verbose {
+		buf = ring.New(100)
 	}
+	go func() {
+		defer close(done)
+		defer cancel(stopped)
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case entry, ok := <-entries:
+				if !ok {
+					// Both producers set Err before closing the channel.
+					logErr = stream.Err()
+
+					return
+				}
+				ts, err := time.Parse(time.RFC3339Nano, entry.Timestamp)
+				if err != nil {
+					cancel(errors.New("failed parsing release command log timestamp"))
+
+					return
+				}
+				msg := fmt.Sprintf("%s %s", md.colorize.Gray(format.Time(ts)), entry.Message)
+				if verbose {
+					md.printReleaseLine(msg)
+				} else {
+					buf.Value = msg
+					buf = buf.Next()
+				}
+				if strings.Contains(entry.Message, "Main child exited normally") {
+					return
+				}
+			}
+		}
+	}()
+
+	// Cancellation alone doesn't mean the reader has finished writing.
+	stop = func() {
+		cancel(stopped)
+		<-done
+	}
+	wait = func() {
+		select {
+		case <-done:
+			if fly.IsNotAuthenticatedError(logErr) {
+				id := opts.VMID
+				fmt.Fprintf(md.io.ErrOut, "Warn: not authorized to retrieve app logs (this can happen when using deploy tokens). Use `fly logs -i %s` or open the monitoring dashboard to see them: https://fly.io/apps/%s/monitoring?region=&instance=%s\n", id, md.appConfig.AppName, id)
+			} else if logErr != nil && !errors.Is(logErr, context.Canceled) {
+				fmt.Fprintf(md.io.ErrOut, "error getting release command logs: %v\n", logErr)
+			}
+		case <-time.After(20 * time.Second):
+			stop()
+			fmt.Fprintln(md.io.ErrOut, "timeout waiting for release command logs")
+		}
+
+		if buf != nil {
+			buf.Do(func(str any) {
+				if str != nil {
+					fmt.Fprintln(md.io.ErrOut, str)
+				}
+			})
+		}
+	}
+
+	return wait, stop
 }
 
 // machineHostDedicationID resolves the host dedication ID from whichever machine
@@ -568,7 +601,7 @@ func (md *machineDeployment) startRecoveredReleaseCommandMachine(ctx, ownerCtx c
 			if isReleaseCommandLeaseConflict(refreshErr) || ownerCtx.Err() != nil {
 				return fmt.Errorf("refresh recovered release_command machine lease: %w", refreshErr)
 			}
-			fmt.Fprintf(md.io.ErrOut, "Warning: could not refresh the lease for release_command machine %s: %v. Retrying in the background.\n", candidate.ID, refreshErr)
+			md.printReleaseLine(fmt.Sprintf("Warning: could not refresh the lease for release_command machine %s: %v. Retrying in the background.", candidate.ID, refreshErr))
 			// Only the original recovery lease is confirmed. Retry promptly even for a long configured TTL.
 			delay = min(delay, time.Second)
 		}
