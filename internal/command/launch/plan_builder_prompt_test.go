@@ -5,10 +5,12 @@ package launch
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -16,14 +18,70 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/fly-go/tokens"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/command/launch/plan"
+	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyerr"
+	"github.com/superfly/flyctl/internal/logger"
 	"github.com/superfly/flyctl/internal/mock"
+	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
 )
+
+func TestTrialAdviceBeforeLaunchPrompt(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "my-app")
+	writeFiles(t, dir, djangoApp)
+	t.Chdir(dir)
+	t.Setenv("FLY_TRACE_COLLECTOR_URL", "127.0.0.1")
+	env := newManifestEnv()
+	env.org.BillingStatus = uiex.BillingStatusTrialActive
+	ctx, _, _ := env.launchContext(t, dir, "--no-deploy", "--no-db", "--no-redis")
+	ctx = config.NewContext(ctx, &config.Config{Tokens: tokens.Parse("test-token")})
+	ios, out, _ := mock.PromptIO("n\r")
+	ios.ErrOut = out
+	ctx = iostreams.NewContext(ctx, ios)
+	ctx = logger.NewContext(ctx, logger.New(out, logger.Info, false))
+	atCreate := errors.New("reached app creation")
+	flapsutil.ClientFromContext(ctx).(*mock.FlapsClient).CreateAppFunc = func(context.Context, flaps.CreateAppRequest) (*flaps.App, error) {
+		return nil, atCreate
+	}
+	require.ErrorIs(t, run(ctx), atCreate)
+	before, _, found := strings.Cut(out.String(), "Do you want to tweak")
+	require.True(t, found)
+	require.NotContains(t, before, "has you covered")
+	require.Contains(t, before, "Tigris object storage may require a payment method")
+	require.Contains(t, before, "--no-object-storage")
+	require.NotContains(t, before, "--no-redis")
+	require.NotContains(t, before, "Litestream")
+	require.Equal(t, 1, strings.Count(out.String(), "/personal/billing"))
+}
+
+func TestTrialAddOnsAfterEdit(t *testing.T) {
+	env := newManifestEnv()
+	env.org.BillingStatus = uiex.BillingStatusTrialActive
+	ctx, _, _ := env.launchContext(t, t.TempDir())
+	proposed := &plan.LaunchPlan{OrgSlug: env.org.RawSlug}
+	proposed.Redis = plan.DefaultRedis(proposed)
+	edited := *proposed
+	edited.OrgSlug = env.org.Slug
+	state := &launchState{LaunchManifest: LaunchManifest{Plan: &edited}, cache: map[string]any{}}
+	ios, _, stderr := mock.PromptIO("n\r")
+	ctx = iostreams.NewContext(ctx, ios)
+
+	// No second question for the same add-on. A newly selected bucket
+	// needs its own warning and a chance to stop before app creation.
+	require.NoError(t, state.warnTrialAddOns(ctx, proposed))
+	require.Empty(t, stderr.String())
+	edited.ObjectStorage = plan.DefaultObjectStorage(&edited)
+	require.EqualError(t, state.warnTrialAddOns(ctx, proposed), "launch canceled")
+	require.Contains(t, stderr.String(), "Tigris")
+	require.NotContains(t, stderr.String(), "Redis")
+	require.NotContains(t, stderr.String(), "/billing")
+	require.NotContains(t, stderr.String(), "--no-object-storage")
+}
 
 func TestLaunchWithoutBlockedManagedPostgres(t *testing.T) {
 	for _, tc := range []struct {
