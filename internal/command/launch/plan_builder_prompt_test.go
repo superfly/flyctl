@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 	"time"
 
@@ -18,6 +19,7 @@ import (
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/command/launch/plan"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
@@ -216,6 +218,128 @@ func TestPostgresRegionSwitch(t *testing.T) {
 				require.NotNil(t, pg.ManagedPostgres)
 				assert.Equal(t, tc.wantRegion, pg.ManagedPostgres.Region)
 			}
+		})
+	}
+}
+
+func refuseCDG(ctx context.Context) {
+	client := flapsutil.ClientFromContext(ctx).(*mock.FlapsClient)
+	place := client.GetPlacementsFunc
+	client.GetPlacementsFunc = func(ctx context.Context, req *flaps.GetPlacementsRequest) ([]flaps.RegionPlacement, error) {
+		if req.Region == "cdg" {
+			return nil, placementRefusal(400, deprecatedCDG)
+		}
+
+		return place(ctx, req)
+	}
+}
+
+func TestLaunchDeprecatedRegionChoice(t *testing.T) {
+	for _, tc := range []struct {
+		name, keys string
+		fromConfig bool
+		wantErr    error
+	}{
+		{"accept flag", "y\r", false, nil},
+		{"accept config", "y\r", true, nil},
+		{"decline by default", "\r", true, nil},
+		{"interrupt", "\x03", false, terminal.InterruptErr},
+		{"input closed", "", false, io.EOF},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newManifestEnv()
+			dir := filepath.Join(t.TempDir(), "my-app")
+			writeFiles(t, dir, dockerfileApp)
+			t.Chdir(dir)
+			args := []string{"--region", "cdg"}
+			if tc.fromConfig {
+				writeFiles(t, dir, map[string]string{"fly.toml": "app = 'my-app'\nprimary_region = 'cdg'\n"})
+				env.config = loadFlyToml(t, dir)
+				args = []string{"--copy-config"}
+			}
+			ctx, _, _ := env.launchContext(t, dir, append(args, "--no-deploy")...)
+			refuseCDG(ctx)
+			ios, out, _ := mock.PromptIO(tc.keys)
+			ctx = iostreams.NewContext(ctx, ios)
+			problems := &recoverableErrorBuilder{canEnterUi: launchUiAvailable(ctx)}
+			m, cache, err := buildManifest(ctx, nil, problems)
+			require.ErrorIs(t, err, tc.wantErr)
+			assert.Empty(t, env.created)
+			assert.Contains(t, out.String(), "cdg")
+			assert.Contains(t, out.String(), "Launch in lhr instead?")
+			if tc.wantErr != nil {
+				return
+			}
+			if tc.keys == "\r" {
+				require.Len(t, problems.errors, 1)
+				assert.Equal(t, "cdg", m.Plan.RegionCode)
+				assert.Equal(t, "cdg", loadFlyToml(t, dir).PrimaryRegion)
+
+				return
+			}
+			require.Empty(t, problems.errors)
+			require.Equal(t, "lhr", m.Plan.RegionCode)
+			_, err = launchPlan(t, manifestResult{ctx: ctx, manifest: m, cache: cache})
+			require.NoError(t, err)
+			require.Len(t, env.created, 1)
+			assert.Equal(t, "lhr", loadFlyToml(t, dir).PrimaryRegion)
+		})
+	}
+}
+
+// Keep the original problems for the Launch UI, including when the streams
+// look interactive but can't be used to ask a question.
+func TestLaunchDeprecatedRegionIncompletePlan(t *testing.T) {
+	for _, name := range []string{"my-app", "InvalidName"} {
+		t.Run(name, func(t *testing.T) {
+			env := newManifestEnv()
+			dir := filepath.Join(t.TempDir(), "my-app")
+			writeFiles(t, dir, dockerfileApp)
+			t.Chdir(dir)
+			ctx, _, _ := env.launchContext(t, dir, "--name", name, "--region", "cdg")
+			refuseCDG(ctx)
+			ios := iostreams.FromContext(ctx)
+			ios.SetStdinTTY(true)
+			ios.SetStdoutTTY(true)
+			if name == "InvalidName" {
+				// This answer belongs to the UI prompt.
+				ios, _, _ = mock.PromptIO("y\r")
+				ctx = iostreams.NewContext(ctx, ios)
+			}
+			problems := &recoverableErrorBuilder{canEnterUi: launchUiAvailable(ctx)}
+			m, _, err := buildManifest(ctx, nil, problems)
+			require.NoError(t, err)
+			assert.Equal(t, "cdg", m.Plan.RegionCode)
+			assert.Contains(t, problems.summary(), deprecatedCDG)
+			if name == "InvalidName" {
+				require.Len(t, problems.errors, 2)
+				assert.Equal(t, "app_name", problems.errors[0].field)
+				assert.Empty(t, env.placements, "don't suggest a region for an incomplete plan")
+			}
+		})
+	}
+}
+
+// The first deploy honors --primary-region even after launch writes fly.toml.
+func TestDeprecatedRegionDeployOverride(t *testing.T) {
+	for _, primary := range []string{"cdg", "fra", " LHR "} {
+		t.Run(primary, func(t *testing.T) {
+			env := newManifestEnv()
+			ctx, _, _ := env.launchContext(t, t.TempDir(), "--region", "cdg", "--primary-region", primary)
+			refuseCDG(ctx)
+			ios, out, _ := mock.PromptIO("y\r")
+			ctx = iostreams.NewContext(ctx, ios)
+			region, _, err := determineRegion(ctx, appconfig.NewConfig(), &env.org, nil, true)
+			if primary == " LHR " {
+				require.NoError(t, err)
+				assert.Equal(t, "lhr", region)
+
+				return
+			}
+			require.ErrorContains(t, err, "Region cdg is deprecated")
+			assert.Equal(t, "cdg", region)
+			assert.Contains(t, flyerr.GetErrorSuggestion(err), "remove --primary-region and rerun with --region lhr")
+			assert.NotContains(t, out.String(), "instead?")
 		})
 	}
 }

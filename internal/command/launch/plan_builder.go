@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -229,8 +230,10 @@ func buildManifest(ctx context.Context, parentConfig *appconfig.Config, recovera
 	}
 	guest := fakeDefaultMachine.Guest
 
-	flapsClient := flapsutil.ClientFromContext(ctx)
-	regionCode, regionExplanation, err := determineRegion(ctx, appConfig, org, guest, flapsClient)
+	// If the plan already needs the UI, resolve the problems together.
+	// The organization or compute used for placement may be a placeholder.
+	canOfferAlternative := len(recoverableErrors.errors) == 0
+	regionCode, regionExplanation, err := determineRegion(ctx, appConfig, org, guest, canOfferAlternative)
 	if err != nil {
 		if err := recoverableErrors.tryRecover(err); err != nil {
 			// Return a partial manifest so that metrics events
@@ -972,7 +975,7 @@ func followManagedPostgresRegion(lp *plan.LaunchPlan, planSource *launchPlanSour
 //  1. the region specified on the command line, if specified
 //  2. the primary_region field of the config, if one exists
 //  3. the best available region (by passing "any" to placements)
-func determineRegion(ctx context.Context, config *appconfig.Config, org *uiex.Organization, guest *fly.MachineGuest, flapsClient flapsutil.FlapsClient) (string, string, error) {
+func determineRegion(ctx context.Context, config *appconfig.Config, org *uiex.Organization, guest *fly.MachineGuest, canOfferAlternative bool) (string, string, error) {
 	regionCode := flag.GetRegion(ctx)
 	explanation := "specified on the command line"
 
@@ -1013,16 +1016,50 @@ func determineRegion(ctx context.Context, config *appconfig.Config, org *uiex.Or
 	}
 
 	ctx = requestauth.WithOrganizations(ctx, org.InternalNumericID)
-	placements, err := flapsClient.GetPlacements(ctx, &flaps.GetPlacementsRequest{
+	req := flaps.GetPlacementsRequest{
 		ComputeRequirements: guest,
 		Region:              regionCode,
 		Count:               count,
 		Org:                 org.Slug,
-	})
+	}
+	flapsClient := flapsutil.ClientFromContext(ctx)
+	placements, err := flapsClient.GetPlacements(ctx, &req)
 	if err != nil {
-		return regionCode, recoverableSpecifyInUi, recoverableInUiError{
-			"region", fmt.Errorf("failed to determine region: %w", nameRegion(err)),
+		var alt fly.Region
+		if canOfferAlternative {
+			alt = placementAlternative(ctx, flapsClient, req, org.PaidPlan, err)
 		}
+		if ctx.Err() != nil {
+			return regionCode, "", ctx.Err()
+		}
+		err = fmt.Errorf("failed to determine region: %w", nameRegion(err))
+		if alt.Code == "" {
+			return regionCode, recoverableSpecifyInUi, recoverableInUiError{"region", err}
+		}
+
+		label := alt.Code
+		if alt.Name != "" {
+			label = fmt.Sprintf("%s (%s)", alt.Name, alt.Code)
+		}
+		// A first deploy would override the region launch writes to fly.toml.
+		primary := flag.NormalizeRegionList(flag.GetString(ctx, "primary-region"))
+		canDeploy := !noCreateApp(ctx) && (flag.GetBool(ctx, "now") || !flag.GetBool(ctx, "no-deploy"))
+		switch {
+		case canDeploy && primary != "" && primary != alt.Code:
+			return regionCode, "", flyerr.WithSuggestion(err, fmt.Sprintf("To launch in %s, remove --primary-region and rerun with --region %s.", label, alt.Code))
+		case !launchUiAvailable(ctx):
+			err = flyerr.WithSuggestion(err, fmt.Sprintf("To launch in %s, rerun with --region %s.", label, alt.Code))
+		default:
+			ok, promptErr := prompt.Confirmf(ctx, "Region %s is deprecated. Launch in %s instead?", regionCode, label)
+			if promptErr != nil && !prompt.IsNonInteractive(promptErr) {
+				return regionCode, "", promptErr
+			}
+			if promptErr == nil && ok {
+				return alt.Code, fmt.Sprintf("chosen instead of deprecated region %s", regionCode), nil
+			}
+		}
+
+		return regionCode, recoverableSpecifyInUi, recoverableInUiError{"region", err}
 	}
 
 	if len(placements) == 0 {
@@ -1032,6 +1069,60 @@ func determineRegion(ctx context.Context, config *appconfig.Config, org *uiex.Or
 	}
 
 	return placements[0].Region, explanation, nil
+}
+
+// Placements has no error code for a deprecated region. Only act on its
+// two known refusals, and only for the exact region we requested.
+var deprecatedPlacement = regexp.MustCompile("^Region ([a-z]{3}) is deprecated and cannot have new resources provisioned\\. " +
+	"(?:Please consider using an alternate region such as ([a-z]{3})|Please use an alternative region \\(see `fly platform regions`\\)\\.)$")
+
+// Check the suggested region (or ask placements to pick one) with the same
+// organization, compute and Machine count. If we can't verify it, keep the
+// original error and the usual option to fix the plan in the Launch UI.
+func placementAlternative(ctx context.Context, client flapsutil.FlapsClient, req flaps.GetPlacementsRequest, paid bool, err error) fly.Region {
+	// A refusal joined with another failure must not hide that failure.
+	var fe *flaps.FlapsError
+	for ; err != nil; err = errors.Unwrap(err) {
+		if e, ok := err.(*flaps.FlapsError); ok {
+			fe = e
+			break
+		}
+	}
+	if fe == nil || fe.ResponseStatusCode != http.StatusBadRequest || req.Region == "any" {
+		return fly.Region{}
+	}
+	match := deprecatedPlacement.FindStringSubmatch(fe.Error())
+	if match == nil || match[1] != req.Region || match[2] == req.Region || match[2] == "any" {
+		return fly.Region{}
+	}
+
+	req.Region = match[2]
+	if req.Region == "" {
+		req.Region = "any"
+	}
+	placements, err := client.GetPlacements(ctx, &req)
+	if err != nil || len(placements) == 0 {
+		return fly.Region{}
+	}
+	p := placements[0]
+	if p.Count < int(req.Count) || (req.Region != "any" && p.Region != req.Region) {
+		return fly.Region{}
+	}
+	if _, retired := deprecatedRegionReplacements[p.Region]; retired || p.Region == "any" || p.Region == match[1] {
+		return fly.Region{}
+	}
+
+	data, err := client.GetRegions(ctx)
+	if err != nil {
+		return fly.Region{}
+	}
+	for _, r := range data.Regions {
+		if r.Code == p.Region && !r.Deprecated && (!r.RequiresPaidPlan || paid) {
+			return r
+		}
+	}
+
+	return fly.Region{}
 }
 
 // resolveManifestRegion turns the region of a manifest loaded from a file, or
