@@ -22,6 +22,12 @@ const deprecatedRegionMessage = "Region ord is deprecated and cannot have new re
 
 var deprecatedRegion = &flaps.FlapsError{OriginalError: errors.New(deprecatedRegionMessage), ResponseStatusCode: 400}
 
+const freePlanLimitMessage = "The Free plan is limited to 3 Machines. Upgrade your organization's plan to raise the limit: https://fly.io/change-plan/acme/pay-as-you-go-plan"
+
+func planLimit(message string) error {
+	return &flaps.FlapsError{OriginalError: errors.New(message), ResponseStatusCode: 422}
+}
+
 var stepLabel = flyerr.StepLabel(errors.New("could not get all green machines to be healthy"))
 
 func TestIgnore(t *testing.T) {
@@ -32,6 +38,15 @@ func TestIgnore(t *testing.T) {
 	}{
 		{"cancelled", fmt.Errorf("deploy: %w", context.Canceled), true},
 		{"machine limit", fmt.Errorf("could not launch machine: %w", machineLimit), true},
+		{"free plan machine limit", fmt.Errorf("failed to launch VM: %w", planLimit(freePlanLimitMessage)), true},
+		{"free plan performance machines", planLimit("Performance Machines aren't included in the Free plan. Upgrade your organization's plan to use them: https://fly.io/change-plan/acme/pay-as-you-go-plan"), true},
+		{"trial machine limit", planLimit("Your $1 Fly.io trial is limited to 3 Machines. Add a credit card and upgrade your plan to raise the limit: https://fly.io/dashboard/acme/billing"), true},
+		{"trial cpu limit", planLimit("Your $1 Fly.io trial is limited to 2 CPU cores per Machine. Add a credit card to raise the limit: https://fly.io/dashboard/acme/billing"), true},
+		{"trial performance machines", planLimit("Your $1 Fly.io trial can't launch performance Machines. Add a credit card to use them: https://fly.io/dashboard/acme/billing"), true},
+		{"plan limit text outside a flaps error is reported", errors.New(freePlanLimitMessage), false},
+		{"plan limit text in a flaps 500 is reported", &flaps.FlapsError{OriginalError: errors.New(freePlanLimitMessage), ResponseStatusCode: 500}, false},
+		{"plan limit text inside another flaps error is reported", planLimit("lookup failed: " + freePlanLimitMessage), false},
+		{"missing billing information is still reported", planLimit("We require your billing information, please add it at https://fly.io/dashboard/acme/billing"), false},
 		{"deprecated region with alternative", fmt.Errorf("launch: %w", deprecatedRegion), true},
 		{"deprecated region without alternative", &flaps.FlapsError{OriginalError: errors.New("Region lax is deprecated and cannot have new resources provisioned. Please use an alternative region (see `fly platform regions`)."), ResponseStatusCode: 400}, true},
 		{"deprecated region text outside the API", errors.New(deprecatedRegionMessage), false},
@@ -105,6 +120,8 @@ func TestAppInfoHelpersFilterTheWholeErrorOnce(t *testing.T) {
 		want string // text the one event must carry; "" for no event
 	}{
 		{"machine limit alone", fmt.Errorf("launch: %w", limit), ""},
+		{"plan limit alone", fmt.Errorf("launch: %w", planLimit(freePlanLimitMessage)), ""},
+		{"plan limit before a flaps 500", errors.Join(planLimit(freePlanLimitMessage), internal), "internal error"},
 		{"deprecated region alone", deprecatedRegion, ""},
 		{"deprecated region before a server error", errors.Join(deprecatedRegion, internal), "internal error"},
 		{"machine limit beside a real failure", errors.Join(errors.New("nil pointer dereference"), limit), "nil pointer dereference"},
