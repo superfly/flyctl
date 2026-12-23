@@ -18,21 +18,23 @@ const freshHealthExit = "newer_than_target_history"
 // A stopped health poll can carry exit evidence without another API read.
 // Never borrow a previous exit across a newer start, a version change or a
 // different Machine. Even a matching version can have multiple restarts.
-func inspectStoppedHealth(target, current *fly.Machine, observedThrough int64) stoppedHealthEvidence {
+func inspectStoppedHealth(target, current *fly.Machine) stoppedHealthEvidence {
 	version := updateVersion(target)
 	if target.ID == "" || current.ID != target.ID || current.State != fly.MachineStateStopped ||
-		version == "" || updateVersion(current) != version ||
-		target.InstanceID != "" && target.InstanceID != version ||
-		current.InstanceID != "" && current.InstanceID != version {
+		version == "" || updateVersion(current) != version {
 		return stoppedHealthEvidence{}
 	}
 	if len(current.Events) == 0 {
 		return stoppedHealthEvidence{kind: "missing"}
 	}
 	latest := current.Events[0]
-	if latest == nil || latest.Type != "exit" || latest.Request == nil || latest.Timestamp <= 0 ||
-		latest.Status != "" && latest.Status != fly.MachineStateStopped {
+	if latest == nil || latest.Type != "exit" || latest.Request == nil || latest.Timestamp <= 0 {
 		return stoppedHealthEvidence{kind: "inconclusive"}
+	}
+	for _, event := range current.Events[1:] {
+		if event == nil || event.Timestamp <= 0 || event.Timestamp >= latest.Timestamp {
+			return stoppedHealthEvidence{kind: "inconclusive"}
+		}
 	}
 	// The API may return an exit directly or in the monitor envelope.
 	exit := latest.Request.ExitEvent
@@ -45,27 +47,12 @@ func inspectStoppedHealth(target, current *fly.Machine, observedThrough int64) s
 	if exit == nil {
 		return stoppedHealthEvidence{kind: "missing"}
 	}
-	// Recording the event can lag the exit itself. If both times are
-	// available, neither may predate a start we already observed.
-	exitTime := latest.Timestamp
-	if at := exit.ExitedAt.UnixMilli(); at > 0 {
-		exitTime = min(exitTime, at)
-	}
-	if exitTime <= observedThrough {
-		return stoppedHealthEvidence{kind: "stale"}
-	}
-	for _, event := range current.Events[1:] {
-		if event == nil || event.Timestamp <= 0 || event.Timestamp >= exitTime ||
-			event.ID != "" && event.ID == latest.ID {
-			return stoppedHealthEvidence{kind: "inconclusive"}
-		}
-	}
 	freshness := "unverified"
 	for _, event := range target.Events {
 		if event == nil || event.Timestamp <= 0 {
 			return stoppedHealthEvidence{kind: "inconclusive"}
 		}
-		if event.Timestamp >= exitTime || event.ID != "" && event.ID == latest.ID {
+		if event.Timestamp >= latest.Timestamp || event.ID != "" && event.ID == latest.ID {
 			return stoppedHealthEvidence{kind: "stale"}
 		}
 		freshness = freshHealthExit
@@ -96,12 +83,33 @@ func (e stoppedHealthEvidence) attributes() []attribute.KeyValue {
 	}
 }
 
-func (e stoppedHealthEvidence) suggestion(app, id string) string {
-	if e.kind == "" || app == "" {
+func (e stoppedHealthEvidence) suggestion(app string, target, current *fly.Machine, observedThrough int64) string {
+	version := updateVersion(target)
+	if e.kind == "" || app == "" || target.InstanceID != "" && target.InstanceID != version ||
+		current.InstanceID != "" && current.InstanceID != version {
 		return ""
 	}
-	logs := fmt.Sprintf("Check the logs with `fly logs -a %s --machine %s --no-tail`.", app, id)
+	logs := fmt.Sprintf("Check the logs with `fly logs -a %s --machine %s --no-tail`.", app, target.ID)
 	if e.kind != freshHealthExit {
+		return logs
+	}
+
+	// Traces compare the event to the target history. Before showing it
+	// to the user, also check earlier polls and the time of the exit itself.
+	latest := current.Events[0]
+	if latest.Status != "" && latest.Status != fly.MachineStateStopped {
+		return logs
+	}
+	for _, event := range current.Events[1:] {
+		if event.ID != "" && event.ID == latest.ID {
+			return logs
+		}
+		observedThrough = max(observedThrough, event.Timestamp)
+	}
+	for _, event := range target.Events {
+		observedThrough = max(observedThrough, event.Timestamp)
+	}
+	if at := e.exit.ExitedAt.UnixMilli(); latest.Timestamp <= observedThrough || at > 0 && at <= observedThrough {
 		return logs
 	}
 
