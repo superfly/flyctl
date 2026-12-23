@@ -66,6 +66,35 @@ func TestScanAstroWithoutStartScript(t *testing.T) {
 	})
 }
 
+func TestScanJsFrameworkDockerfilePort(t *testing.T) {
+	if _, err := exec.LookPath("node"); err != nil {
+		t.Skip("node is not installed")
+	}
+
+	for _, tc := range []struct {
+		name       string
+		dockerfile string
+		server     string
+		want       int
+	}{
+		{name: "lowercase", dockerfile: "FROM node:22-slim\n  expose 4000\n", want: 4000},
+		{name: "source port before lowercase", dockerfile: "FROM node:22-slim\nexpose 4000\n", server: "const port = 5000\n", want: 5000},
+		{name: "uppercase before source port", dockerfile: "FROM node:22-slim\nEXPOSE 4000\n", server: "const port = 5000\n", want: 4000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			si := scanFiles(t, map[string]string{
+				"package.json": `{"name": "app", "scripts": {"start": "node server.js"}, "dependencies": {"express": "^5.0.0"}}`,
+				"Dockerfile":   tc.dockerfile,
+				"server.js":    tc.server,
+			})
+
+			require.NotNil(t, si)
+			assert.NotEqual(t, "Dockerfile", si.Family)
+			assert.Equal(t, tc.want, si.Port)
+		})
+	}
+}
+
 func TestScanNuxtWithoutStartScript(t *testing.T) {
 	if _, err := exec.LookPath("node"); err != nil {
 		t.Skip("node is not installed")
