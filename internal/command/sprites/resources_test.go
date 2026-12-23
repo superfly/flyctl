@@ -46,8 +46,10 @@ func TestCreateWithoutResourcesUsesTheSDK(t *testing.T) {
 		writeJSONResponse(w, map[string]any{"name": "dev"})
 	})
 
+	api.orgSettings = map[string]any{"new_sprite_backend": "fly_machine"}
 	e := newEnv(t, newCreate(), "dev")
 	require.NoError(t, runCreate(e.ctx, testSession(api)))
+	assert.Zero(t, api.settingsReads)
 	assert.JSONEq(t, `{"name":"dev"}`, api.bodies[0])
 }
 
@@ -57,9 +59,12 @@ func TestCreateWithResourcesOnSprites1Fails(t *testing.T) {
 		writeJSONResponse(w, map[string]any{"name": "dev", "backend": "sprites_1"})
 	})
 
+	// The default can change between the settings read and the POST.
+	api.orgSettings = map[string]any{"new_sprite_backend": "compute_provider"}
 	e := newEnv(t, newCreate(), "dev", "--secret", "TOKEN=abc")
 	err := runCreate(e.ctx, testSession(api))
-	require.EqualError(t, err, "created sprite dev, but it runs on Sprites 1, which ignores resource, idle, image, service, access and secret settings")
+	assert.Equal(t, 1, api.settingsReads)
+	require.EqualError(t, err, "created sprite dev, but it runs on Sprites 1, which ignores the requested Sprites 2 settings")
 	assert.Contains(t, flyerr.GetErrorSuggestion(err), "'fly sprites destroy dev --org acme'")
 	assert.NotContains(t, flyerr.GetErrorSuggestion(err), "--yes", "destroy still asks")
 }
@@ -245,4 +250,44 @@ func TestConfigUpdateResourcesRefusesSprites1(t *testing.T) {
 	// Nothing changes, not even the labels, when the resources can't.
 	e := newEnv(t, newConfigUpdate(), "dev", "--label", "env:prod", "--max-cpus", "2")
 	require.ErrorContains(t, runConfigUpdate(e.ctx, testSession(api)), "which runs on Sprites 1")
+}
+
+func TestCreateBackend(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		settings map[string]any
+		status   int
+		block    bool
+	}{
+		{"Sprites 1", map[string]any{"new_sprite_backend": "fly_machine"}, 0, true},
+		{"mixed", map[string]any{"new_sprite_backend": "fly_machine", "macaroon_tokens": true}, 0, true},
+		{"Sprites 2", map[string]any{"new_sprite_backend": "compute_provider"}, 0, false},
+		{"scoped token", nil, http.StatusForbidden, false},
+		{"unavailable", nil, http.StatusServiceUnavailable, false},
+		{"missing backend", map[string]any{"macaroon_tokens": false}, 0, false},
+		{"unknown backend", map[string]any{"new_sprite_backend": "other"}, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var api *fakeAPI
+			api = newFakeAPI(t, func(w http.ResponseWriter, r *http.Request) {
+				if r.Method == http.MethodPost {
+					assert.Equal(t, 1, api.settingsReads)
+					w.WriteHeader(http.StatusCreated)
+				}
+				writeJSONResponse(w, map[string]any{"name": "probe", "backend": "sprites_2"})
+			})
+			api.orgSettings, api.settingsStatus = tc.settings, tc.status
+			e := newEnv(t, newCreate(), "probe", "--skip-console", "--max-cpus", "1", "--max-ram-gb", "1", "--idle-timeout", "10s")
+			err := runCreate(e.ctx, testSession(api))
+			assert.Equal(t, 1, api.settingsReads)
+			if tc.block {
+				assert.Empty(t, api.requests)
+				require.ErrorContains(t, err, "requires Sprites 2")
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, []string{"POST /v1/sprites", "GET /v1/sprites/probe"}, api.requests)
+			assert.JSONEq(t, `{"name":"probe","config":{"max_cpus":1,"max_ram_gb":1,"idle_timeout_ms":10000}}`, api.bodies[0])
+		})
+	}
 }
