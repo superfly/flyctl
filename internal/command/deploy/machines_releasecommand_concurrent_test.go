@@ -3,12 +3,14 @@ package deploy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/spf13/pflag"
@@ -27,6 +29,12 @@ func TestConcurrentReleaseCommandsRunSerially(t *testing.T) {
 	testConcurrentReleaseCommands(t, http.StatusConflict)
 }
 
+const cleanupRateLimit = "resource_exhausted: rate limit exceeded"
+
+func TestConcurrentReleaseCommandCleanup429(t *testing.T) {
+	testConcurrentReleaseCommands(t, http.StatusTooManyRequests)
+}
+
 func TestConcurrentReleaseCommandCleanup503(t *testing.T) {
 	testConcurrentReleaseCommands(t, http.StatusServiceUnavailable)
 }
@@ -40,6 +48,8 @@ func testConcurrentReleaseCommands(t *testing.T, cleanupStatus int) {
 		machines     = map[string]*fly.Machine{}
 		starts       = map[string]int{}
 		launches     int
+		nextStatus   = cleanupStatus
+		cleanedUp    bool
 		firstStarted = make(chan struct{})
 		renewed      = make(chan struct{}, 1)
 		destroyTried = make(chan bool, 1)
@@ -62,6 +72,7 @@ func testConcurrentReleaseCommands(t *testing.T, cleanupStatus int) {
 			if launches == 2 {
 				select {
 				case <-finishFirst:
+					secondEarly = !cleanedUp
 				default:
 					secondEarly = true
 				}
@@ -113,13 +124,18 @@ func testConcurrentReleaseCommands(t *testing.T, cleanupStatus int) {
 			m := machines[id]
 			leased := m != nil && m.LeaseNonce != "" && len(r.Header[flaps.NonceHeader]) == 0
 			if leased {
-				status = cleanupStatus
+				status = nextStatus
 				body = map[string]string{"error": http.StatusText(status)}
-				if status == http.StatusConflict {
+				switch status {
+				case http.StatusTooManyRequests:
+					nextStatus = http.StatusConflict
+					body = map[string]string{"error": cleanupRateLimit}
+				case http.StatusConflict:
 					body = map[string]string{"error": "aborted: lease currently held by another deploy"}
 				}
 			} else if m != nil {
 				m.State = fly.MachineStateDestroyed
+				cleanedUp = true
 			}
 			mu.Unlock()
 			select {
@@ -178,6 +194,10 @@ func testConcurrentReleaseCommands(t *testing.T, cleanupStatus int) {
 	client, err := flaps.NewWithOptions(t.Context(), flaps.NewClientOpts{Transport: transport})
 	require.NoError(t, err)
 
+	releaseTimeout := time.Second
+	if cleanupStatus == http.StatusTooManyRequests {
+		releaseTimeout = 5 * time.Second
+	}
 	newDeployment := func(existing []*fly.Machine) (*machineDeployment, context.Context) {
 		ios, _, _, _ := iostreams.Test()
 		flags := pflag.NewFlagSet("deploy", pflag.ContinueOnError)
@@ -192,7 +212,7 @@ func testConcurrentReleaseCommands(t *testing.T, cleanupStatus int) {
 			}},
 			flapsClient: client, io: ios, colorize: ios.ColorScheme(), img: "registry.example.invalid/test-app:fixture",
 			machineSet: machine.NewMachineSet(client, ios, "test-app", nil, false), releaseCommandMachine: machine.NewMachineSet(client, ios, "test-app", existing, true),
-			releaseId: "fixture-release", waitTimeout: time.Second, releaseCmdTimeout: time.Second, leaseTimeout: DefaultLeaseTtl, leaseDelayBetween: 100 * time.Millisecond,
+			releaseId: "fixture-release", waitTimeout: time.Second, releaseCmdTimeout: releaseTimeout, leaseTimeout: DefaultLeaseTtl, leaseDelayBetween: 100 * time.Millisecond,
 		}, ctx
 	}
 
@@ -224,6 +244,19 @@ func testConcurrentReleaseCommands(t *testing.T, cleanupStatus int) {
 	case <-time.After(time.Second):
 		t.Fatal("running command lease was not renewed after Start")
 	}
+	if cleanupStatus == http.StatusTooManyRequests {
+		// Keep the first command running through the retry. It must still own the lease.
+		select {
+		case leased := <-destroyTried:
+			require.True(t, leased)
+		case err := <-secondResult:
+			close(finishFirst)
+			require.NoError(t, <-firstResult)
+			t.Fatalf("second deploy returned before the first finished: %v", err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("second deploy did not retry cleanup")
+		}
+	}
 	if cleanupStatus == http.StatusServiceUnavailable {
 		secondErr := <-secondResult
 		close(finishFirst)
@@ -243,7 +276,7 @@ func testConcurrentReleaseCommands(t *testing.T, cleanupStatus int) {
 	mu.Lock()
 	defer mu.Unlock()
 	require.Equal(t, 2, launches)
-	require.False(t, secondEarly, "second release command launched while the first was running")
+	require.False(t, secondEarly, "second release command launched before the first finished and cleanup succeeded")
 	require.Equal(t, map[string]int{"release-1": 1, "release-2": 1}, starts)
 }
 
@@ -263,6 +296,71 @@ type releaseCommandCleanupProbe struct {
 
 func (p releaseCommandCleanupProbe) Destroy(ctx context.Context, _ bool) error {
 	return p.destroy(ctx)
+}
+
+func (p releaseCommandCleanupProbe) Machine() *fly.Machine {
+	return &fly.Machine{ID: "old-release"}
+}
+
+// Model a parent whose deadline has passed but whose Done channel hasn't closed yet.
+type cleanupDeadlineContext struct {
+	context.Context
+	deadline time.Time
+}
+
+func (c cleanupDeadlineContext) Deadline() (time.Time, bool) {
+	return c.deadline, true
+}
+
+func TestReleaseCommandCleanupRateLimit(t *testing.T) {
+	throttled := &flaps.FlapsError{ResponseStatusCode: 429, OriginalError: errors.New(cleanupRateLimit)}
+	other := &flaps.FlapsError{ResponseStatusCode: 429, OriginalError: errors.New(cleanupRateLimit + " elsewhere")}
+	unavailable := &flaps.FlapsError{ResponseStatusCode: 503, OriginalError: errors.New(cleanupRateLimit)}
+	for _, tc := range []struct {
+		name           string
+		first, second  error
+		timeout        time.Duration
+		cancelAfter    time.Duration
+		parentDeadline time.Duration
+		wantCalls      int
+		wantErr        error
+	}{
+		{name: "auto removed", first: throttled, second: flaps.ErrFlapsNotFound, wantCalls: 2},
+		{name: "still throttled", first: throttled, second: throttled, wantCalls: 2, wantErr: throttled},
+		{name: "other 429", first: other, wantCalls: 1, wantErr: other},
+		{name: "wrong status", first: unavailable, wantCalls: 1, wantErr: unavailable},
+		{name: "short budget", first: throttled, timeout: 50 * time.Millisecond, wantCalls: 1, wantErr: context.DeadlineExceeded},
+		{name: "deadline at retry", first: throttled, parentDeadline: time.Second, wantCalls: 1, wantErr: context.DeadlineExceeded},
+		{name: "canceled", first: throttled, cancelAfter: 100 * time.Millisecond, wantCalls: 1, wantErr: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				if tc.cancelAfter > 0 {
+					time.AfterFunc(tc.cancelAfter, cancel)
+				}
+				start := time.Now()
+				if tc.parentDeadline > 0 {
+					ctx = cleanupDeadlineContext{ctx, start.Add(tc.parentDeadline)}
+				}
+				calls := 0
+				probe := releaseCommandCleanupProbe{destroy: func(context.Context) error {
+					calls++
+					if calls == 1 {
+						return fmt.Errorf("destroy: %w", tc.first)
+					}
+					require.Equal(t, time.Second, time.Since(start))
+
+					return tc.second
+				}}
+				md := machineDeployment{releaseCmdTimeout: tc.timeout}
+				err := md.destroyOldReleaseCommandMachine(ctx, probe)
+				require.ErrorIs(t, err, tc.wantErr)
+				require.Equal(t, tc.wantCalls, calls)
+			})
+		})
+	}
 }
 
 func TestReleaseCommandCleanupWaitBudget(t *testing.T) {

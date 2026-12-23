@@ -307,12 +307,18 @@ func (md *machineDeployment) destroyOldReleaseCommandMachine(ctx context.Context
 	waitCtx, cancel, _ := machine.ResolveWaitTimeoutContext(ctx, md.releaseCmdTimeout, true)
 	defer cancel()
 	delay := releaseCommandLeaseRetryDelay
+	retriedRateLimit := false
 	for {
 		err := m.Destroy(fly.WithoutHTTPRetries(waitCtx), true)
 		if err == nil || isReleaseCommandNotFound(err) {
 			return nil
 		}
-		if !isReleaseCommandLeaseConflict(err) {
+		// This attempt was refused before Destroy ran. Give the limiter
+		// at least a second to refill without shortening the lease backoff.
+		if !retriedRateLimit && isReleaseCommandCleanupRateLimit(err) {
+			retriedRateLimit = true
+			delay = max(delay, time.Second)
+		} else if !isReleaseCommandLeaseConflict(err) {
 			return err
 		}
 		timer := time.NewTimer(delay)
@@ -320,8 +326,15 @@ func (md *machineDeployment) destroyOldReleaseCommandMachine(ctx context.Context
 		select {
 		case <-waitCtx.Done():
 			timer.Stop()
-			return fmt.Errorf("wait for active release_command machine %s: %w", m.Machine().ID, context.Cause(waitCtx))
 		case <-timer.C:
+		}
+		// The timer can fire at the deadline before cancellation is delivered.
+		cause := context.Cause(waitCtx)
+		if deadline, ok := waitCtx.Deadline(); cause == nil && ok && time.Until(deadline) <= 0 {
+			cause = context.DeadlineExceeded
+		}
+		if cause != nil {
+			return fmt.Errorf("wait to clean up release_command machine %s: %w", m.Machine().ID, cause)
 		}
 	}
 }
@@ -597,6 +610,13 @@ func (md *machineDeployment) acquireLeaseAfterLostLaunch(ctx context.Context, ma
 		case <-timer.C:
 		}
 	}
+}
+
+func isReleaseCommandCleanupRateLimit(err error) bool {
+	var apiErr *flaps.FlapsError
+
+	return errors.As(err, &apiErr) && apiErr.ResponseStatusCode == http.StatusTooManyRequests &&
+		apiErr.Error() == "resource_exhausted: rate limit exceeded"
 }
 
 func isReleaseCommandLeaseConflict(err error) bool {
