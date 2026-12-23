@@ -2,17 +2,22 @@ package logs
 
 import (
 	"context"
+	"io"
 	"testing"
+	"testing/synctest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/cmdutil/preparers"
+	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/iostreams"
+	"github.com/superfly/flyctl/logs"
 )
 
 func TestMachineSelectionFlags(t *testing.T) {
@@ -118,4 +123,33 @@ func machineSelectionContext(t *testing.T, client flapsutil.FlapsClient, args ..
 	ctx = iostreams.NewContext(ctx, ios)
 
 	return flapsutil.NewContextWithClient(ctx, client)
+}
+
+func TestForwardStopsWithPendingEntry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		in := make(chan logs.LogEntry)
+		out := make(chan logs.LogEntry)
+		go forward(ctx, out, in)
+		in <- logs.LogEntry{}
+		close(in)
+		cancel()
+		// synctest waits for the forwarder to exit without draining out.
+	})
+}
+
+func TestNoTailReturnsJSONWriteError(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := machineSelectionContext(t, &mock.FlapsClient{}, "--no-tail")
+		ctx = config.NewContext(ctx, &config.Config{JSONOutput: true})
+		ctx = flyutil.NewContextWithClient(ctx, &mock.Client{
+			GetAppLogsFunc: func(context.Context, string, string, string, string) ([]fly.LogEntry, string, error) {
+				return []fly.LogEntry{{Message: "one"}, {Message: "two"}}, "", nil
+			},
+		})
+		reader, writer := io.Pipe()
+		require.NoError(t, reader.Close())
+		iostreams.FromContext(ctx).Out = writer
+		require.ErrorIs(t, run(ctx), io.ErrClosedPipe)
+	})
 }
