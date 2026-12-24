@@ -269,11 +269,17 @@ func (c *Client) doNoTokens(parent context.Context, fn func(net.Conn) error) (er
 		return
 	})
 
-	if err = eg.Wait(); errors.Is(err, errDone) {
-		err = nil
+	err = eg.Wait()
+	switch {
+	case errors.Is(err, errDone):
+		return nil
+	case errors.Is(err, net.ErrClosed) && parent.Err() != nil:
+		// The goroutine above closed conn because the caller's context ended.
+		// Report that, not the read or write it interrupted.
+		return parent.Err()
+	default:
+		return err
 	}
-
-	return
 }
 
 func (c *Client) Kill(ctx context.Context) error {
