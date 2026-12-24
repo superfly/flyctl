@@ -760,7 +760,11 @@ func TestDjangoStaticRoot(t *testing.T) {
 			}
 			dockerfile, err := os.ReadFile(filepath.Join(res.dir, "Dockerfile"))
 			require.NoError(t, err)
-			assert.Equal(t, tc.collect, strings.Contains(string(dockerfile), "RUN python manage.py collectstatic --noinput"))
+			assert.NotContains(t, out, "generated SECRET_KEY")
+			assert.NotContains(t, out, "django-insecure-build-only")
+			assert.NotContains(t, string(dockerfile), "ENV SECRET_KEY")
+			assert.Equal(t, tc.collect, strings.Contains(string(dockerfile), "RUN SECRET_KEY=django-insecure-build-only python manage.py collectstatic --noinput"))
+			assert.Equal(t, tc.collect, strings.Contains(string(dockerfile), "python manage.py collectstatic --noinput"))
 		})
 	}
 
@@ -792,6 +796,19 @@ func TestDjangoStaticRoot(t *testing.T) {
 	})
 }
 
+func TestDjangoCollectStaticWithDefaultKey(t *testing.T) {
+	files := map[string]string{
+		"requirements.txt": "Django\n",
+		"demo/settings.py": "STATIC_ROOT = '/code/static'\nSECRET_KEY = env('SECRET_KEY', default=get_random_secret_key())\n",
+	}
+	res, _, err := newManifestEnv().launchFrom(t, files, "--no-create-app", "--no-db", "--yes")
+	require.NoError(t, err)
+	dockerfile, err := os.ReadFile(filepath.Join(res.dir, "Dockerfile"))
+	require.NoError(t, err)
+	assert.Contains(t, string(dockerfile), "RUN python manage.py collectstatic --noinput")
+	assert.NotContains(t, string(dockerfile), "SECRET_KEY")
+}
+
 func TestDjangoStaticRootWithPath(t *testing.T) {
 	const settings = "from pathlib import Path\nBASE_DIR = Path(__file__).resolve().parent.parent\nSTATIC_ROOT = BASE_DIR / 'staticfiles'\n"
 	for _, tc := range []struct{ file, guestPath string }{
@@ -816,7 +833,7 @@ func TestDjangoStaticRootWithPath(t *testing.T) {
 			assert.Equal(t, []appconfig.Static{{GuestPath: tc.guestPath, UrlPrefix: "/static/"}}, loadFlyToml(t, dir).Statics)
 			dockerfile, err := os.ReadFile(filepath.Join(dir, "Dockerfile"))
 			require.NoError(t, err)
-			assert.Contains(t, string(dockerfile), "RUN python manage.py collectstatic --noinput")
+			assert.Contains(t, string(dockerfile), "RUN SECRET_KEY=django-insecure-build-only python manage.py collectstatic --noinput")
 		})
 	}
 }
