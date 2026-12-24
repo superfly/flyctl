@@ -212,62 +212,70 @@ func splitCommandWords(s string, comments bool) ([]string, error) {
 	parser := shellwords.Parser{ParseComment: comments}
 	parser.SetExcludeSeparators(';', '&', '|', '<', '>')
 
-	args, err := parser.Parse(s)
-	if err == nil || comments || !strings.Contains(s, "$") {
-		return args, err
-	}
-	// shellwords 1.0.17 rejects an escaped or quoted dollar before '('.
-	// Retry with just those openers normalized. Both expansion modes stay off.
-	if normalized := literalDollarGroups(s); normalized != s {
-		return parser.Parse(normalized)
-	}
-
-	return nil, err
-}
-
-// Move the last literal dollar next to an unquoted opening parenthesis,
-// e.g. "pre$"(date) becomes "pre"$(date). Keep quoted arguments intact.
-func literalDollarGroups(s string) string {
-	var out strings.Builder
-	var end byte
-	start, dollar := 0, -1
-	for i := 0; i < len(s); i++ {
-		switch c := s[i]; {
-		case c == '\\' && end != '\'':
-			dollar = -1
-			if i+1 < len(s) && s[i+1] == '$' {
-				dollar = i
-			}
-			i++
-		case end != 0 && c == end:
-			if end == ')' || end == '`' {
-				dollar = -1
-			}
-			end = 0
-		case end == 0 && (c == '\'' || c == '"' || c == '`'):
-			end = c
-		case c == '$':
-			dollar = i
-		case end == 0 && c == '(' && dollar >= 0:
-			out.WriteString(s[start:dollar])
-			if s[dollar] == '\\' {
-				dollar++
-			}
-			out.WriteString(s[dollar+1 : i])
-			out.WriteByte('$')
-			start = i
-			end = ')'
-			dollar = -1
-		default:
-			dollar = -1
+	if !comments && strings.Contains(s, "$") && strings.Contains(s, "(") {
+		var err error
+		s, err = literalDollarGroups(s)
+		if err != nil {
+			return nil, err
 		}
 	}
+
+	return parser.Parse(s)
+}
+
+// shellwords 1.0.15 recognized $(...) from the word after unquoting.
+// 1.0.17 looks at the input instead. Move a quoted or escaped dollar next
+// to the opening parenthesis so "pre$"(date) becomes "pre"$(date).
+func literalDollarGroups(s string) (string, error) {
+	var out strings.Builder
+	var end, prev byte
+	start, dollar := 0, -1
+	for i := 0; i < len(s); i++ {
+		pos, c := i, s[i]
+		switch {
+		case c == '\\' && end != '\'' && i+1 < len(s):
+			i++
+			c = s[i]
+		case end != 0 && c == end:
+			end = 0
+			if c == '\'' || c == '"' {
+				continue
+			}
+		case end == 0 && (c == '\'' || c == '"'):
+			end = c
+			continue
+		case end == 0 && c == '`':
+			end = c
+		case end == 0 && c == '(' && prev == '$':
+			// A backslash that survives unquoting prevents grouping in 1.0.15.
+			if dollar < 0 {
+				return "", fmt.Errorf("invalid command line string")
+			}
+			if dollar != i-1 {
+				out.WriteString(s[start:dollar])
+				if s[dollar] == '\\' {
+					dollar++
+				}
+				out.WriteString(s[dollar+1 : i])
+				out.WriteByte('$')
+				start = i
+			}
+			end = ')'
+		}
+		if c == '$' {
+			dollar = pos
+			if prev == '\\' {
+				dollar = -1
+			}
+		}
+		prev = c
+	}
 	if start == 0 {
-		return s
+		return s, nil
 	}
 	out.WriteString(s[start:])
 
-	return out.String()
+	return out.String(), nil
 }
 
 // env takes options and NAME=value assignments before the command.

@@ -206,6 +206,9 @@ func TestComposeDollarArguments(t *testing.T) {
 		{"escaped dollar in quotes", `echo "\$"(date)`, []string{"echo", "$(date)"}},
 		{"single quotes preserve backslash", `echo '\$(date)' \$(date)`, []string{"echo", `\$(date)`, "$(date)"}},
 		{"double quotes consume backslash", `echo "\$(date)" \$(date)`, []string{"echo", "$(date)", "$(date)"}},
+		{"quoted literal backslash", `echo "\\$(date)" \$(date)`, []string{"echo", `\$(date)`, "$(date)"}},
+		{"backslash in previous word", `echo \\ \$(date)`, []string{"echo", `\`, "$(date)"}},
+		{"dollar followed by empty quotes", `echo $''(date)`, []string{"echo", "$(date)"}},
 		{"nested quotes", `echo "quoted 'a b' $(date)" \$(date)`, []string{"echo", "quoted 'a b' $(date)", "$(date)"}},
 		{"mixed groups", `echo $(date) \$(printf "%s" 'a b')`, []string{"echo", "$(date)", `$(printf "%s" 'a b')`}},
 		{"quotes inside group", `echo \$(echo 'hi') \$(date)`, []string{"echo", "$(echo 'hi')", "$(date)"}},
@@ -220,12 +223,12 @@ func TestComposeDollarArguments(t *testing.T) {
 		{"escaped newline in quotes", "echo \"a\\\nb\" \\$(date)", []string{"echo", "a\nb", "$(date)"}},
 		{"escaped newline in group", "echo \\$(echo a\\\nb)", []string{"echo", "$(echo a\\\nb)"}},
 
-		// These forms were rejected by shellwords 1.0.15. Preserve the literal backslash.
-		{"double backslash", `echo \\$(date)`, []string{"echo", `\$(date)`}},
-		{"triple backslash", `echo \\\$(date)`, []string{"echo", `\$(date)`}},
-		{"quoted backslash", `echo '\'$(date)`, []string{"echo", `\$(date)`}},
-		{"quoted backslash and dollar", `echo '\$'(date)`, []string{"echo", `\$(date)`}},
-		{"quoted backslash before another group", `echo '\$'(date) \$(date)`, []string{"echo", `\$(date)`, "$(date)"}},
+		// A literal backslash before the dollar makes the unquoted '(' invalid.
+		{"double backslash", `echo \\$(date)`, nil},
+		{"triple backslash", `echo \\\$(date)`, nil},
+		{"quoted backslash", `echo '\'$(date)`, nil},
+		{"quoted backslash and dollar", `echo '\$'(date)`, nil},
+		{"quoted backslash before another group", `echo '\$'(date) \$(date)`, nil},
 
 		{"nested group", `echo $(outer $(inner))`, nil},
 		{"escaped nested group", `echo \$(outer $(inner))`, nil},
