@@ -469,11 +469,35 @@ func (md *machineDeployment) deployCreateMachinesForGroups(ctx context.Context, 
 	sl := statuslogger.Create(ctx, total, true)
 	defer sl.Destroy(false)
 
+	// A service check can depend on another new group. Launch one Machine
+	// per group before waiting, keeping each lease refreshed until checked.
+	pending := make([]*groupMachine, total)
+	defer func() {
+		// A later launch or check can fail with other leases still held.
+		for _, lm := range pending {
+			if lm != nil {
+				err = lm.finishLaunch(ctx, err)
+			}
+		}
+	}()
+
 	for idx, name := range groups {
 		ctx := statuslogger.NewContext(ctx, sl.Line(idx))
 		statuslogger.LogStatus(ctx, statuslogger.StatusRunning, "Launching new machine")
 		fmt.Fprintf(md.io.Out, "No machines in group %s, launching a new machine\n", md.colorize.Bold(name))
-		if _, err := md.spawnMachineInGroup(ctx, name); err != nil {
+		pending[idx], err = md.createGroupMachine(ctx, name)
+		if err != nil {
+			statuslogger.Failed(ctx, err)
+			return err
+		}
+	}
+
+	for idx, name := range groups {
+		ctx := statuslogger.NewContext(ctx, sl.Line(idx))
+		lm := pending[idx]
+		checkErr := md.checkGroupMachine(ctx, lm)
+		pending[idx] = nil
+		if err := lm.finishLaunch(ctx, checkErr); err != nil {
 			statuslogger.Failed(ctx, err)
 
 			return err
@@ -1434,19 +1458,21 @@ func (md *machineDeployment) createGroupMachine(ctx context.Context, groupName s
 	return lm, err
 }
 
+func (lm *groupMachine) finishLaunch(ctx context.Context, err error) error {
+	lm.stopRefresh()
+	releaseErr := releaseGroupLease(ctx, lm)
+	if releaseErr != nil && !lm.recovered {
+		// A successful direct launch keeps its existing warning behavior.
+		terminal.Warnf("%v\n", releaseErr)
+		return err
+	}
+	return errors.Join(err, releaseErr)
+}
+
 func (md *machineDeployment) spawnMachineInGroup(ctx context.Context, groupName string, opts ...spawnOptionsFn) (_ machine.LeasableMachine, err error) {
 	lm, err := md.createGroupMachine(ctx, groupName, opts...)
 	if lm != nil {
-		defer func() {
-			lm.stopRefresh()
-			releaseErr := releaseGroupLease(ctx, lm)
-			if releaseErr != nil && !lm.recovered {
-				// A successful direct launch keeps its existing warning behavior.
-				terminal.Warnf("%v\n", releaseErr)
-				return
-			}
-			err = errors.Join(err, releaseErr)
-		}()
+		defer func() { err = lm.finishLaunch(ctx, err) }()
 	}
 	if err != nil {
 		return nil, err
