@@ -656,6 +656,7 @@ func (r *pushReceipt) Read(p []byte) (int, error) {
 	}
 	n := copy(p, r.pending)
 	r.pending = r.pending[n:]
+
 	return n, nil
 }
 
