@@ -1422,6 +1422,7 @@ func (md *machineDeployment) createGroupMachine(ctx context.Context, groupName s
 	}
 	launchInput.LeaseTTL = int(ttl.Seconds())
 
+	canary := launchInput.Config.Metadata["fly_canary"] == "true"
 	m, recovered, err := md.launchGroupMachine(ctx, *launchInput)
 	if err != nil {
 		releaseMachineExists := md.releaseCommandMachine != nil && !md.releaseCommandMachine.IsEmpty()
@@ -1429,6 +1430,10 @@ func (md *machineDeployment) createGroupMachine(ctx context.Context, groupName s
 		if m == nil {
 			return nil, err
 		}
+	} else if !canary {
+		// Both first and HA Machines launch serially before updates. Temporary
+		// canaries launch concurrently and are removed before updates.
+		md.retainMachineRegion(m.Machine)
 	}
 	refresh, stop := context.WithCancel(fly.WithoutHTTPRetries(ctx))
 	lm := &groupMachine{
@@ -1463,14 +1468,7 @@ func (md *machineDeployment) spawnMachineInGroup(ctx context.Context, groupName 
 		return nil, err
 	}
 
-	err = md.checkGroupMachine(ctx, lm)
-	// Ordinary group launches finish before the update workers start. Temporary
-	// canaries use createGroupMachine directly and never count here.
-	if err == nil {
-		md.retainMachineRegion(lm.Machine())
-	}
-
-	return lm.LeasableMachine, err
+	return lm.LeasableMachine, md.checkGroupMachine(ctx, lm)
 }
 
 func (md *machineDeployment) checkGroupMachine(ctx context.Context, lm *groupMachine) error {

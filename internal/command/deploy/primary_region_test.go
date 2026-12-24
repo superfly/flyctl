@@ -19,6 +19,7 @@ import (
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/mock"
+	"github.com/superfly/flyctl/internal/statuslogger"
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
@@ -123,6 +124,26 @@ func TestDeprecatedRegionReplacement(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestDeprecatedRegionGroupLaunch(t *testing.T) {
+	ctx, cleanup := statuslogger.SingleLine(withQuietIOStreams(t.Context()), false)
+	defer cleanup(false)
+	md := testMachineDeploymentForSetMachines(t, "immediate", nil, nil)
+	md.img, md.appConfig.PrimaryRegion = "example", "xyz"
+	md.flapsClient.(*mock.FlapsClient).LaunchFunc = func(_ context.Context, _ string, in fly.LaunchMachineInput) (*fly.Machine, error) {
+		// The response may omit the canary marker or report a different region.
+		return &fly.Machine{ID: in.Name, Region: "ord", Config: &fly.MachineConfig{}}, nil
+	}
+	canary, err := md.createGroupMachine(ctx, "app", withMeta(metadata{key: "fly_canary", value: "true"}))
+	require.NoError(t, err)
+	canary.stopRefresh()
+	require.Empty(t, md.retainedRegions)
+
+	first, err := md.createGroupMachine(ctx, "app")
+	require.NoError(t, err)
+	first.stopRefresh()
+	require.Equal(t, map[string]bool{"ord": true}, md.retainedRegions)
 }
 
 func TestDeprecatedRegionSibling(t *testing.T) {
