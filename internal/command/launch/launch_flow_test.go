@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -35,7 +36,14 @@ func (e *manifestEnv) launchFrom(t *testing.T, files map[string]string, args ...
 func launchPlan(t *testing.T, res manifestResult) (string, error) {
 	t.Helper()
 
-	ios, _, out, _ := iostreams.Test()
+	out, _, err := launchPlanOutput(t, res)
+	return out, err
+}
+
+func launchPlanOutput(t *testing.T, res manifestResult) (string, string, error) {
+	t.Helper()
+
+	ios, _, out, stderr := iostreams.Test()
 	ctx := iostreams.NewContext(res.ctx, ios)
 
 	state, err := stateFromManifest(ctx, *res.manifest, res.cache, &recoverableErrorBuilder{})
@@ -43,7 +51,7 @@ func launchPlan(t *testing.T, res manifestResult) (string, error) {
 
 	err = state.Launch(ctx)
 
-	return out.String(), err
+	return out.String(), stderr.String(), err
 }
 
 func loadFlyToml(t *testing.T, dir string) *appconfig.Config {
@@ -57,7 +65,7 @@ func loadFlyToml(t *testing.T, dir string) *appconfig.Config {
 
 func TestLaunchGoApp(t *testing.T) {
 	env := newManifestEnv()
-	res, out, err := env.launchFrom(t, goApp, "--org", "personal")
+	res, out, err := env.launchFrom(t, goApp, "--org", "personal", "--build-target", "builder")
 	require.NoError(t, err)
 
 	require.Len(t, env.created, 1)
@@ -75,6 +83,7 @@ func TestLaunchGoApp(t *testing.T) {
 	assert.Equal(t, "8080", cfg.Env["PORT"])
 	require.NotNil(t, cfg.Build)
 	assert.Equal(t, "1.22", cfg.Build.Args["GO_VERSION"])
+	assert.Equal(t, "builder", cfg.DockerBuildTarget())
 	require.Len(t, cfg.Compute, 1)
 	assert.Equal(t, "1gb", cfg.Compute[0].Memory)
 
@@ -874,6 +883,129 @@ func TestLaunchPythonBuildpackRequirements(t *testing.T) {
 			procfile, err := os.ReadFile(filepath.Join(res.dir, "Procfile"))
 			require.NoError(t, err)
 			assert.Contains(t, string(procfile), "web: "+tc.wantCommand+"\n")
+		})
+	}
+}
+
+func TestLaunchDeferredBuildFlags(t *testing.T) {
+	files := map[string]string{"Dockerfile": "FROM nginx AS web\nARG MODE\nFROM alpine AS worker\n"}
+	for _, tc := range []struct {
+		name   string
+		flags  []string
+		target string
+	}{
+		{"default", nil, ""},
+		{"target", []string{"--build-target", "web"}, "web"},
+		{"arg", []string{"--build-arg", "MODE=private-arg"}, ""},
+		{"secret", []string{"--build-secret", "PRIVATE_KEY_ID=private-secret"}, ""},
+		{"combined", []string{"--build-target", "web", "--build-arg", "MODE=private-arg", "--build-secret", "PRIVATE_KEY_ID=private-secret"}, "web"},
+		{"explicit", []string{"--dockerfile", "Dockerfile", "--build-target", "web"}, "web"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := newManifestEnv().buildManifestFrom(t, "my-app", files, append([]string{"--yes", "--no-deploy"}, tc.flags...)...)
+			require.NoError(t, err)
+			out, stderr, err := launchPlanOutput(t, res)
+			require.NoError(t, err)
+
+			assert.Equal(t, tc.target, loadFlyToml(t, res.dir).DockerBuildTarget())
+			data, err := os.ReadFile(filepath.Join(res.dir, "fly.toml"))
+			require.NoError(t, err)
+			artifacts := res.out + res.errOut + out + stderr + string(data)
+			assert.NotContains(t, artifacts, "private-")
+			assert.NotContains(t, artifacts, "PRIVATE_KEY_ID")
+			if slices.Contains(tc.flags, "--build-arg") {
+				assert.Contains(t, stderr, "--build-arg")
+				assert.Contains(t, stderr, "fly deploy")
+				assert.Contains(t, stderr, "[build.args]")
+			} else {
+				assert.NotContains(t, stderr, "--build-arg")
+				assert.NotContains(t, stderr, "[build.args]")
+			}
+			if slices.Contains(tc.flags, "--build-secret") {
+				assert.Contains(t, stderr, "Pass --build-secret again on `fly deploy`")
+			} else {
+				assert.NotContains(t, stderr, "--build-secret")
+			}
+		})
+	}
+}
+
+func TestLaunchCopyBuildFlags(t *testing.T) {
+	for _, target := range []string{"", "worker"} {
+		t.Run("previous target="+target, func(t *testing.T) {
+			config := "app = 'old-app'\n[build]\nbuild-target = '" + target + "'\n[build.args]\nMODE = 'original'\n"
+			res, err := newManifestEnv().buildManifestWithFlyToml(t, dockerfileApp, config,
+				"--copy-config", "--no-deploy", "--build-target", "web", "--build-arg", "MODE=override")
+			require.NoError(t, err)
+			_, err = launchPlan(t, res)
+			require.NoError(t, err)
+
+			cfg := loadFlyToml(t, res.dir)
+			require.NotNil(t, cfg.Build)
+			assert.Equal(t, "web", cfg.DockerBuildTarget())
+			assert.Equal(t, "original", cfg.Build.Args["MODE"])
+		})
+	}
+}
+
+func TestLaunchBlankAppWarnsAboutBuildArgs(t *testing.T) {
+	res, err := newManifestEnv().buildManifestFrom(t, "my-app", nil,
+		"--yes", "--no-deploy", "--build-arg", "MODE=private-arg", "--build-secret", "PRIVATE_KEY_ID=private-secret")
+	require.NoError(t, err)
+	require.Nil(t, res.cache.sourceInfo)
+	out, stderr, err := launchPlanOutput(t, res)
+	require.NoError(t, err)
+
+	assert.Contains(t, stderr, "--build-arg")
+	assert.Contains(t, stderr, "[build.args]")
+	assert.Contains(t, stderr, "--build-secret")
+	data, err := os.ReadFile(filepath.Join(res.dir, "fly.toml"))
+	require.NoError(t, err)
+	assert.NotContains(t, res.out+res.errOut+out+stderr+string(data), "private-")
+}
+
+func TestLaunchFrameworkWithExistingDockerfile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses an executable shell fixture")
+	}
+
+	// The JavaScript scanner runs before the Dockerfile scanner.
+	bin := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "node"), []byte("#!/bin/sh\necho v22.0.0\n"), 0o700))
+	t.Setenv("PATH", bin)
+	files := map[string]string{
+		"package.json": `{"scripts":{"start":"node index.js","dev":"vite"}}`,
+		"Dockerfile":   "FROM nginx AS web\nFROM alpine AS worker\n",
+	}
+	res, err := newManifestEnv().buildManifestWithFlyToml(t, files, "app = 'my-app'\n[build.args]\nMODE = 'original'\n",
+		"--yes", "--copy-config", "--no-deploy", "--build-target", "web", "--build-arg", "MODE=override")
+	require.NoError(t, err)
+	require.Equal(t, "Vite", res.manifest.Plan.ScannerFamily)
+	_, err = launchPlan(t, res)
+	require.NoError(t, err)
+
+	cfg := loadFlyToml(t, res.dir)
+	assert.Equal(t, "web", cfg.DockerBuildTarget())
+	require.NotNil(t, cfg.Build)
+	assert.Equal(t, "original", cfg.Build.Args["MODE"])
+}
+
+func TestLaunchCopyBuildArgsWithScannerDefaults(t *testing.T) {
+	for _, tc := range []struct{ name, config, want string }{
+		{"scanner default", "", "1.22"},
+		{"configured version", "GO_VERSION = '1.24'", "1.24"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := newManifestEnv().buildManifestWithFlyToml(t, goApp,
+				"app = 'my-app'\n[build.args]\nMODE = 'original'\n"+tc.config,
+				"--copy-config", "--no-deploy")
+			require.NoError(t, err)
+			_, err = launchPlan(t, res)
+			require.NoError(t, err)
+
+			cfg := loadFlyToml(t, res.dir)
+			require.NotNil(t, cfg.Build)
+			assert.Equal(t, map[string]string{"MODE": "original", "GO_VERSION": tc.want}, cfg.Build.Args)
 		})
 	}
 }

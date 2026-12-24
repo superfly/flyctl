@@ -162,6 +162,10 @@ func determineSourceInfoWithPort(ctx context.Context, appConfig *appconfig.Confi
 			Builder:    srcInfo.Builder,
 			Buildpacks: srcInfo.Buildpacks,
 		}
+	} else if appConfig.Build != nil {
+		// [build.args] alone doesn't select a strategy, so a copied config
+		// can reach either the Dockerfile scanner or a framework scanner.
+		build.Args = appConfig.Build.Args
 	}
 
 	return srcInfo, build, nil
