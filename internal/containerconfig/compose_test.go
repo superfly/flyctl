@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -135,6 +136,18 @@ func TestComposeCommandForms(t *testing.T) {
 		{name: "folded command", yaml: "command: >\n      echo a\n      b\n", command: []string{"echo", "a", "b"}},
 		{name: "quoted entrypoint", yaml: `entrypoint: sh -c "a && b"`, entrypoint: []string{"sh", "-c", "a && b"}},
 		{name: "lists", yaml: `{entrypoint: ["sh", "-c"], command: ["echo 'a b'", ""]}`, entrypoint: []string{"sh", "-c"}, command: []string{"echo 'a b'", ""}},
+		{name: "escaped dollar in command", yaml: `command: 'echo \$(date) $HOME'`, command: []string{"echo", "$(date)", "$HOME"}},
+		{name: "escaped dollar in entrypoint", yaml: `entrypoint: 'echo \$(echo hi)'`, entrypoint: []string{"echo", "$(echo hi)"}},
+		{name: "quoted dollars", yaml: `command: >-
+  echo "pre$"(date) "\$"(date) '$'(date) "$"(date) "\$(date)" '\$(date)' \$(date)`, command: []string{"echo", "pre$(date)", "$(date)", "$(date)", "$(date)", "$(date)", `\$(date)`, "$(date)"}},
+		{name: "literal command list", yaml: `command: [echo, '\$(date)', '$(date)', '$COMPOSE_CHECK']`, command: []string{"echo", `\$(date)`, "$(date)", "$COMPOSE_CHECK"}},
+		{name: "literal entrypoint list", yaml: `entrypoint: [echo, '\$(date)', '$(date)', '$COMPOSE_CHECK']`, entrypoint: []string{"echo", `\$(date)`, "$(date)", "$COMPOSE_CHECK"}},
+		{name: "dollars in shell script", yaml: `{entrypoint: [sh, -c], command: 'echo \$(date) && echo "$COMPOSE_CHECK" | cat'}`,
+			entrypoint: []string{"sh", "-c"}, command: []string{`echo \$(date) && echo "$COMPOSE_CHECK" | cat`}},
+		{name: "dollars in env script", yaml: `{entrypoint: [env, -S, "sh -c"], command: 'echo \$(date) && echo "$COMPOSE_CHECK" | cat'}`,
+			entrypoint: []string{"env", "-S", "sh -c"}, command: []string{`echo \$(date) && echo "$COMPOSE_CHECK" | cat`}},
+		{name: "dollars after env comment", yaml: `{entrypoint: [env, -S, "sh -c # script"], command: 'echo \$(date) && echo "$COMPOSE_CHECK" | cat'}`,
+			entrypoint: []string{"env", "-S", "sh -c # script"}, command: []string{`echo \$(date) && echo "$COMPOSE_CHECK" | cat`}},
 		{name: "hash in command", yaml: `command: 'server --color #ff8800 --port 8080'`, command: []string{"server", "--color", "#ff8800", "--port", "8080"}},
 		{name: "hash in entrypoint", yaml: `entrypoint: 'server --color #ff8800 --port 8080'`, entrypoint: []string{"server", "--color", "#ff8800", "--port", "8080"}},
 		{name: "literal separators in command", yaml: `command: 'tool a&b | cat'`, command: []string{"tool", "a&b", "|", "cat"}},
@@ -178,6 +191,76 @@ func TestComposeCommandForms(t *testing.T) {
 			require.Equal(t, tt.entrypoint, m.Containers[0].EntrypointOverride)
 			require.Equal(t, tt.command, m.Containers[0].CmdOverride)
 		})
+	}
+}
+
+func TestComposeDollarArguments(t *testing.T) {
+	t.Setenv("COMPOSE_CHECK", "from-host")
+	for _, tt := range []struct {
+		name, input string
+		want        []string // nil for a parse error
+	}{
+		{"escaped dollar", `echo \$(date)`, []string{"echo", "$(date)"}},
+		{"spaces inside group", `echo \$(echo hi) end`, []string{"echo", "$(echo hi)", "end"}},
+		{"quoted prefix", `echo "pre$"(date)`, []string{"echo", "pre$(date)"}},
+		{"escaped dollar in quotes", `echo "\$"(date)`, []string{"echo", "$(date)"}},
+		{"single quotes preserve backslash", `echo '\$(date)' \$(date)`, []string{"echo", `\$(date)`, "$(date)"}},
+		{"double quotes consume backslash", `echo "\$(date)" \$(date)`, []string{"echo", "$(date)", "$(date)"}},
+		{"quoted literal backslash", `echo "\\$(date)" \$(date)`, []string{"echo", `\$(date)`, "$(date)"}},
+		{"backslash in previous word", `echo \\ \$(date)`, []string{"echo", `\`, "$(date)"}},
+		{"dollar followed by empty quotes", `echo $''(date)`, []string{"echo", "$(date)"}},
+		{"nested quotes", `echo "quoted 'a b' $(date)" \$(date)`, []string{"echo", "quoted 'a b' $(date)", "$(date)"}},
+		{"mixed groups", `echo $(date) \$(printf "%s" 'a b')`, []string{"echo", "$(date)", `$(printf "%s" 'a b')`}},
+		{"quotes inside group", `echo \$(echo 'hi') \$(date)`, []string{"echo", "$(echo 'hi')", "$(date)"}},
+		{"quoted nested group", `echo "$(outer $(inner))" \$(date)`, []string{"echo", "$(outer $(inner))", "$(date)"}},
+		{"escaped closing parenthesis", `echo \$(a\)b) \$(date)`, []string{"echo", `$(a\)b)`, "$(date)"}},
+		{"adjacent groups", `echo \$(date)\$(uname)`, []string{"echo", "$(date)$(uname)"}},
+		{"empty argument", `echo ''\$(date) ''`, []string{"echo", "$(date)", ""}},
+		{"backticks", "echo \\$(date) `echo a b`", []string{"echo", "$(date)", "`echo a b`"}},
+		{"literal variables and separators", `echo $COMPOSE_CHECK "\$COMPOSE_CHECK" \$(date) #ff8800 a;b 2>out`,
+			[]string{"echo", "$COMPOSE_CHECK", "$COMPOSE_CHECK", "$(date)", "#ff8800", "a;b", "2>out"}},
+		{"escaped newline", "echo a\\\nb \\$(date)", []string{"echo", "a\nb", "$(date)"}},
+		{"escaped newline in quotes", "echo \"a\\\nb\" \\$(date)", []string{"echo", "a\nb", "$(date)"}},
+		{"escaped newline in group", "echo \\$(echo a\\\nb)", []string{"echo", "$(echo a\\\nb)"}},
+
+		// A literal backslash before the dollar makes the unquoted '(' invalid.
+		{"double backslash", `echo \\$(date)`, nil},
+		{"triple backslash", `echo \\\$(date)`, nil},
+		{"quoted backslash", `echo '\'$(date)`, nil},
+		{"quoted backslash and dollar", `echo '\$'(date)`, nil},
+		{"quoted backslash before another group", `echo '\$'(date) \$(date)`, nil},
+
+		{"nested group", `echo $(outer $(inner))`, nil},
+		{"escaped nested group", `echo \$(outer $(inner))`, nil},
+		{"quoted closing parenthesis in group", `echo \$(echo ")")`, nil},
+		{"bare parentheses", `echo \$(date) (bad)`, nil},
+		{"unclosed group", `echo \$(date`, nil},
+		{"unclosed quote", `echo \$(date) "`, nil},
+		{"extra closing parenthesis", `echo \$(date) )`, nil},
+		{"newline before parenthesis", "echo \\$\\\n(date)", nil},
+		{"trailing escape", `echo \$(date) \`, nil},
+	} {
+		for _, field := range []string{"command", "entrypoint"} {
+			t.Run(field+"/"+tt.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "compose.yaml")
+				data := "services:\n  web:\n    image: alpine\n    " + field + ": " + strconv.Quote(tt.input) + "\n"
+				require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
+
+				var m fly.MachineConfig
+				err := ParseComposeFileWithPath(&m, path)
+				if tt.want == nil {
+					require.ErrorContains(t, err, "failed to parse "+field+" for service 'web'")
+					return
+				}
+				require.NoError(t, err)
+				require.Len(t, m.Containers, 1)
+				got := m.Containers[0].CmdOverride
+				if field == "entrypoint" {
+					got = m.Containers[0].EntrypointOverride
+				}
+				require.Equal(t, tt.want, got)
+			})
+		}
 	}
 }
 
