@@ -221,6 +221,7 @@ func splitCommandWords(s string, comments bool) ([]string, error) {
 	if normalized := literalDollarGroups(s); normalized != s {
 		return parser.Parse(normalized)
 	}
+
 	return nil, err
 }
 
@@ -265,6 +266,7 @@ func literalDollarGroups(s string) string {
 		return s
 	}
 	out.WriteString(s[start:])
+
 	return out.String()
 }
 
