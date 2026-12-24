@@ -369,12 +369,8 @@ func validateImageInputs(ctx context.Context, appConfig *appconfig.Config, sourc
 		opts.Label = labels
 	}
 
-	args := build.Args
-	if source.contextDir != "" {
-		// Keep CLI overrides and Compose defaults local to this build.
-		args = maps.Clone(args)
-	}
-	if opts.BuildArgs, err = mergeBuildArgs(ctx, args); err != nil {
+	// Build overrides and Compose defaults must not change the release config.
+	if opts.BuildArgs, err = mergeBuildArgs(ctx, maps.Clone(build.Args)); err != nil {
 		tracing.RecordError(ctx, span, err, "failed to merge build args")
 
 		return

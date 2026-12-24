@@ -105,11 +105,6 @@ func determineSourceInfoWithPort(ctx context.Context, appConfig *appconfig.Confi
 		return nil, nil, err
 	}
 	if srcInfo != nil && srcInfo.DockerfilePath != "" {
-		// [build.args] alone doesn't select a build strategy, so it can
-		// reach the scanner even when copying an existing config.
-		if appConfig.Build != nil {
-			build.Args = appConfig.Build.Args
-		}
 		dockerfilePath, err := filepath.Rel(workingDir, srcInfo.DockerfilePath)
 		if err != nil {
 			return nil, nil, fmt.Errorf("could not resolve Dockerfile path: %w", err)
@@ -167,6 +162,10 @@ func determineSourceInfoWithPort(ctx context.Context, appConfig *appconfig.Confi
 			Builder:    srcInfo.Builder,
 			Buildpacks: srcInfo.Buildpacks,
 		}
+	} else if appConfig.Build != nil {
+		// [build.args] alone doesn't select a strategy, so a copied config
+		// can reach either the Dockerfile scanner or a framework scanner.
+		build.Args = appConfig.Build.Args
 	}
 
 	return srcInfo, build, nil

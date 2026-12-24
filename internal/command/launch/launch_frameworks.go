@@ -536,7 +536,10 @@ func (state *launchState) scannerSetAppconfig(ctx context.Context) error {
 		if appConfig.Build == nil {
 			appConfig.Build = &appconfig.Build{}
 		}
-		appConfig.Build.Args = srcInfo.BuildArgs
+		// Explicitly configured values take precedence over scanner defaults.
+		args := maps.Clone(srcInfo.BuildArgs)
+		maps.Copy(args, appConfig.Build.Args)
+		appConfig.Build.Args = args
 	}
 
 	return nil

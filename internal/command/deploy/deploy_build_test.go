@@ -135,3 +135,17 @@ func TestValidateImageInputsSpan(t *testing.T) {
 	assert.Equal(t, codes.Error, validation.Status().Code)
 	assert.NotEmpty(t, validation.Events())
 }
+
+func TestBuildArgOverridesStayLocalToBuild(t *testing.T) {
+	cmd := New()
+	require.NoError(t, cmd.ParseFlags([]string{"--build-arg", "MODE=override", "--build-arg", "EXTRA=temporary"}))
+	ctx := flag.NewContext(t.Context(), cmd.Flags())
+	ctx = state.WithWorkingDirectory(ctx, t.TempDir())
+	ctx = launchdarkly.NewContextWithClient(ctx, &launchdarkly.Client{})
+	cfg := &appconfig.Config{Build: &appconfig.Build{Args: map[string]string{"MODE": "original"}}}
+
+	opts, err := validateImageInputs(ctx, cfg, composeSource{})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]string{"MODE": "override", "EXTRA": "temporary"}, opts.BuildArgs)
+	assert.Equal(t, map[string]string{"MODE": "original"}, cfg.Build.Args)
+}

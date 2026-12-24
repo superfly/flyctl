@@ -946,3 +946,49 @@ func TestLaunchBlankAppWarnsAboutBuildArgs(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotContains(t, res.out+res.errOut+out+stderr+string(data), "private-")
 }
+
+func TestLaunchFrameworkWithExistingDockerfile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("test uses an executable shell fixture")
+	}
+
+	// The JavaScript scanner runs before the Dockerfile scanner.
+	bin := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(bin, "node"), []byte("#!/bin/sh\necho v22.0.0\n"), 0o700))
+	t.Setenv("PATH", bin)
+	files := map[string]string{
+		"package.json": `{"scripts":{"start":"node index.js","dev":"vite"}}`,
+		"Dockerfile":   "FROM nginx AS web\nFROM alpine AS worker\n",
+	}
+	res, err := newManifestEnv().buildManifestWithFlyToml(t, files, "app = 'my-app'\n[build.args]\nMODE = 'original'\n",
+		"--yes", "--copy-config", "--no-deploy", "--build-target", "web", "--build-arg", "MODE=override")
+	require.NoError(t, err)
+	require.Equal(t, "Vite", res.manifest.Plan.ScannerFamily)
+	_, err = launchPlan(t, res)
+	require.NoError(t, err)
+
+	cfg := loadFlyToml(t, res.dir)
+	assert.Equal(t, "web", cfg.DockerBuildTarget())
+	require.NotNil(t, cfg.Build)
+	assert.Equal(t, "original", cfg.Build.Args["MODE"])
+}
+
+func TestLaunchCopyBuildArgsWithScannerDefaults(t *testing.T) {
+	for _, tc := range []struct{ name, config, want string }{
+		{"scanner default", "", "1.22"},
+		{"configured version", "GO_VERSION = '1.24'", "1.24"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := newManifestEnv().buildManifestWithFlyToml(t, goApp,
+				"app = 'my-app'\n[build.args]\nMODE = 'original'\n"+tc.config,
+				"--copy-config", "--no-deploy")
+			require.NoError(t, err)
+			_, err = launchPlan(t, res)
+			require.NoError(t, err)
+
+			cfg := loadFlyToml(t, res.dir)
+			require.NotNil(t, cfg.Build)
+			assert.Equal(t, map[string]string{"MODE": "original", "GO_VERSION": tc.want}, cfg.Build.Args)
+		})
+	}
+}
