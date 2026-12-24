@@ -258,6 +258,8 @@ func (state *launchState) Launch(ctx context.Context) (err error) {
 		if err := state.firstDeploy(ctx); err != nil {
 			return err
 		}
+	} else {
+		warnUnsavedBuildArgs(ctx)
 	}
 
 	return nil

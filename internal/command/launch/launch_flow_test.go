@@ -921,3 +921,18 @@ func TestLaunchCopyBuildFlags(t *testing.T) {
 		})
 	}
 }
+
+func TestLaunchBlankAppWarnsAboutBuildArgs(t *testing.T) {
+	res, err := newManifestEnv().buildManifestFrom(t, "my-app", nil,
+		"--yes", "--no-deploy", "--build-arg", "MODE=private-arg")
+	require.NoError(t, err)
+	require.Nil(t, res.cache.sourceInfo)
+	out, stderr, err := launchPlanOutput(t, res)
+	require.NoError(t, err)
+
+	assert.Contains(t, stderr, "--build-arg")
+	assert.Contains(t, stderr, "[build.args]")
+	data, err := os.ReadFile(filepath.Join(res.dir, "fly.toml"))
+	require.NoError(t, err)
+	assert.NotContains(t, res.out+res.errOut+out+stderr+string(data), "private-arg")
+}
