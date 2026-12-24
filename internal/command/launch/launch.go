@@ -203,7 +203,7 @@ func (state *launchState) Launch(ctx context.Context) (err error) {
 	// strategy and would skip Dockerfile detection on a manifest rescan.
 	if build := state.appConfig.Build; build != nil && flag.IsSpecified(ctx, "build-target") {
 		detected := state.sourceInfo != nil && state.sourceInfo.DockerfilePath != ""
-		if detected || build.Dockerfile != "" || build.DockerBuildTarget != "" {
+		if detected || state.scannerGeneratedDockerfile() || build.Dockerfile != "" || build.DockerBuildTarget != "" {
 			build.DockerBuildTarget = flag.GetString(ctx, "build-target")
 		}
 	}

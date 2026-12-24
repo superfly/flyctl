@@ -64,7 +64,7 @@ func loadFlyToml(t *testing.T, dir string) *appconfig.Config {
 
 func TestLaunchGoApp(t *testing.T) {
 	env := newManifestEnv()
-	res, out, err := env.launchFrom(t, goApp, "--org", "personal")
+	res, out, err := env.launchFrom(t, goApp, "--org", "personal", "--build-target", "builder")
 	require.NoError(t, err)
 
 	require.Len(t, env.created, 1)
@@ -82,6 +82,7 @@ func TestLaunchGoApp(t *testing.T) {
 	assert.Equal(t, "8080", cfg.Env["PORT"])
 	require.NotNil(t, cfg.Build)
 	assert.Equal(t, "1.22", cfg.Build.Args["GO_VERSION"])
+	assert.Equal(t, "builder", cfg.DockerBuildTarget())
 	require.Len(t, cfg.Compute, 1)
 	assert.Equal(t, "1gb", cfg.Compute[0].Memory)
 
