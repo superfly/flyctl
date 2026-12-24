@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -875,13 +876,13 @@ func TestLaunchDeferredBuildFlags(t *testing.T) {
 		name   string
 		flags  []string
 		target string
-		warn   bool
 	}{
-		{"default", nil, "", false},
-		{"target", []string{"--build-target", "web"}, "web", false},
-		{"arg", []string{"--build-arg", "MODE=private-arg"}, "", true},
-		{"both", []string{"--build-target", "web", "--build-arg", "MODE=private-arg", "--build-secret", "TOKEN=private-secret"}, "web", true},
-		{"explicit", []string{"--dockerfile", "Dockerfile", "--build-target", "web"}, "web", false},
+		{"default", nil, ""},
+		{"target", []string{"--build-target", "web"}, "web"},
+		{"arg", []string{"--build-arg", "MODE=private-arg"}, ""},
+		{"secret", []string{"--build-secret", "PRIVATE_KEY_ID=private-secret"}, ""},
+		{"combined", []string{"--build-target", "web", "--build-arg", "MODE=private-arg", "--build-secret", "PRIVATE_KEY_ID=private-secret"}, "web"},
+		{"explicit", []string{"--dockerfile", "Dockerfile", "--build-target", "web"}, "web"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			res, err := newManifestEnv().buildManifestFrom(t, "my-app", files, append([]string{"--yes", "--no-deploy"}, tc.flags...)...)
@@ -892,13 +893,21 @@ func TestLaunchDeferredBuildFlags(t *testing.T) {
 			assert.Equal(t, tc.target, loadFlyToml(t, res.dir).DockerBuildTarget())
 			data, err := os.ReadFile(filepath.Join(res.dir, "fly.toml"))
 			require.NoError(t, err)
-			assert.NotContains(t, res.out+res.errOut+out+stderr+string(data), "private-")
-			if tc.warn {
+			artifacts := res.out + res.errOut + out + stderr + string(data)
+			assert.NotContains(t, artifacts, "private-")
+			assert.NotContains(t, artifacts, "PRIVATE_KEY_ID")
+			if slices.Contains(tc.flags, "--build-arg") {
 				assert.Contains(t, stderr, "--build-arg")
 				assert.Contains(t, stderr, "fly deploy")
 				assert.Contains(t, stderr, "[build.args]")
 			} else {
 				assert.NotContains(t, stderr, "--build-arg")
+				assert.NotContains(t, stderr, "[build.args]")
+			}
+			if slices.Contains(tc.flags, "--build-secret") {
+				assert.Contains(t, stderr, "Pass --build-secret again on `fly deploy`")
+			} else {
+				assert.NotContains(t, stderr, "--build-secret")
 			}
 		})
 	}
@@ -924,7 +933,7 @@ func TestLaunchCopyBuildFlags(t *testing.T) {
 
 func TestLaunchBlankAppWarnsAboutBuildArgs(t *testing.T) {
 	res, err := newManifestEnv().buildManifestFrom(t, "my-app", nil,
-		"--yes", "--no-deploy", "--build-arg", "MODE=private-arg")
+		"--yes", "--no-deploy", "--build-arg", "MODE=private-arg", "--build-secret", "PRIVATE_KEY_ID=private-secret")
 	require.NoError(t, err)
 	require.Nil(t, res.cache.sourceInfo)
 	out, stderr, err := launchPlanOutput(t, res)
@@ -932,7 +941,8 @@ func TestLaunchBlankAppWarnsAboutBuildArgs(t *testing.T) {
 
 	assert.Contains(t, stderr, "--build-arg")
 	assert.Contains(t, stderr, "[build.args]")
+	assert.Contains(t, stderr, "--build-secret")
 	data, err := os.ReadFile(filepath.Join(res.dir, "fly.toml"))
 	require.NoError(t, err)
-	assert.NotContains(t, res.out+res.errOut+out+stderr+string(data), "private-arg")
+	assert.NotContains(t, res.out+res.errOut+out+stderr+string(data), "private-")
 }

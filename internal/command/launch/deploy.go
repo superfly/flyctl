@@ -87,7 +87,7 @@ func (state *launchState) firstDeploy(ctx context.Context) error {
 		return deploy.DeployWithConfig(ctx, state.appConfig, 0, flag.GetBool(ctx, "now"))
 	}
 
-	warnUnsavedBuildArgs(ctx)
+	warnUnsavedBuildFlags(ctx)
 
 	// Alternative deploy documentation if our standard deploy method is not correct
 	if state.sourceInfo.DeployDocs != "" {
@@ -99,8 +99,11 @@ func (state *launchState) firstDeploy(ctx context.Context) error {
 	return nil
 }
 
-func warnUnsavedBuildArgs(ctx context.Context) {
+func warnUnsavedBuildFlags(ctx context.Context) {
 	if flag.IsSpecified(ctx, "build-arg") {
 		fmt.Fprintln(iostreams.FromContext(ctx).ErrOut, "Warning: fly launch did not save --build-arg values. Pass --build-arg again on `fly deploy` or add non-sensitive values to [build.args].")
+	}
+	if flag.IsSpecified(ctx, "build-secret") {
+		fmt.Fprintln(iostreams.FromContext(ctx).ErrOut, "Warning: fly launch did not save build secrets. Pass --build-secret again on `fly deploy`.")
 	}
 }

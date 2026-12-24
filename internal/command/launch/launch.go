@@ -259,7 +259,7 @@ func (state *launchState) Launch(ctx context.Context) (err error) {
 			return err
 		}
 	} else {
-		warnUnsavedBuildArgs(ctx)
+		warnUnsavedBuildFlags(ctx)
 	}
 
 	return nil
