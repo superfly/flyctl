@@ -702,6 +702,7 @@ func TestDeployNewProcessGroups(t *testing.T) {
 					m := &fly.Machine{ID: id, InstanceID: "v1", Version: "v1", Config: in.Config,
 						State: fly.MachineStateStarted, HostStatus: fly.HostStatusOk, LeaseNonce: "lease-" + id}
 					machines[id] = m
+
 					return m, nil
 				},
 				WaitFunc: func(_ context.Context, _, id string, _ ...flaps.WaitOption) error {
@@ -717,6 +718,7 @@ func TestDeployNewProcessGroups(t *testing.T) {
 						}
 						m.Checks = []*fly.MachineCheckStatus{{Name: "servicecheck-00-http-8080", Status: status}}
 					}
+
 					return &m, nil
 				},
 				RefreshLeaseFunc: func(_ context.Context, _, _ string, _ *int, nonce string) (*fly.MachineLease, error) {

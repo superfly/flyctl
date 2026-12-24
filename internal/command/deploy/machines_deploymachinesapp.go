@@ -1466,6 +1466,7 @@ func (lm *groupMachine) finishLaunch(ctx context.Context, err error) error {
 		terminal.Warnf("%v\n", releaseErr)
 		return err
 	}
+
 	return errors.Join(err, releaseErr)
 }
 
