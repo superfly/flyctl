@@ -12,7 +12,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/azazeal/pause"
@@ -282,8 +284,56 @@ func (t DockerDaemonType) PrefersLocal() bool {
 	return (t & DockerDaemonTypePrefersLocal) != 0
 }
 
+func newDockerClient(opts ...dockerclient.Opt) (*dockerclient.Client, error) {
+	// Moby v0.6.4 assumes its newest API if a proxy strips API-Version.
+	// Recover the missing header once per client and let Moby negotiate as usual.
+	var once sync.Once
+	var version string
+	fillVersion := dockerclient.WithHTTPResponseHook(func(resp *http.Response) {
+		if resp.StatusCode != http.StatusOK || resp.Request == nil || !strings.HasSuffix(resp.Request.URL.Path, "/_ping") {
+			return
+		}
+		if resp.Header.Get("API-Version") == "" {
+			once.Do(func() { version = dockerVersionForPing(resp.Request, opts) })
+			resp.Header.Set("API-Version", version)
+		}
+	})
+
+	return dockerclient.New(append(opts, fillVersion)...)
+}
+
+func dockerVersionForPing(ping *http.Request, opts []dockerclient.Opt) string {
+	// Reuse the daemon's transport settings and auth. Pin only the probe to
+	// skip its own ping, then request /version under the same proxy prefix.
+	ctx, cancel := context.WithTimeout(ping.Context(), 3*time.Second)
+	defer cancel()
+	unversioned := dockerclient.WithHTTPRequestHook(func(req *http.Request) error {
+		req.URL.Path = strings.TrimSuffix(ping.URL.Path, "_ping") + "version"
+
+		return nil
+	})
+	probeOpts := append(slices.Clone(opts), dockerclient.WithAPIVersion(dockerclient.MinAPIVersion), unversioned)
+	probe, err := dockerclient.New(probeOpts...)
+	if err != nil {
+		return dockerclient.MinAPIVersion
+	}
+	defer probe.Close()
+
+	v, err := probe.ServerVersion(ctx, dockerclient.ServerVersionOptions{})
+	if err != nil || v.APIVersion == "" {
+		// A proxy may also block /version. Keep basic image operations available.
+		return dockerclient.MinAPIVersion
+	}
+
+	return v.APIVersion
+}
+
 func NewLocalDockerClient() (*dockerclient.Client, error) {
-	c, err := dockerclient.New(dockerclient.FromEnv)
+	newClient := newDockerClient
+	if strings.TrimSpace(os.Getenv(dockerclient.EnvOverrideAPIVersion)) != "" {
+		newClient = dockerclient.New
+	}
+	c, err := newClient(dockerclient.FromEnv)
 	if err != nil {
 		return nil, err
 	}
@@ -504,7 +554,7 @@ func newRemoteDockerClient(ctx context.Context, apiClient flyutil.Client, flapsC
 			return nil, err
 		}
 
-		wireguardHttpClient, err := dockerclient.New(wireguardOpts...)
+		wireguardHttpClient, err := newDockerClient(wireguardOpts...)
 		if err != nil {
 			streams.StopProgressIndicator()
 
@@ -750,7 +800,7 @@ func newWireguardlessDockerClientWithHTTPClient(ctx context.Context, host, appNa
 		return nil, fmt.Errorf("failed to parse host: %w", err)
 	}
 
-	client, err := dockerclient.New(
+	client, err := newDockerClient(
 		dockerclient.WithHost(host),
 		// The builder dialer has already established TLS.
 		dockerclient.WithScheme("http"),
