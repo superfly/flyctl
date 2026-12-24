@@ -52,7 +52,7 @@ func TestFailureReason(t *testing.T) {
 			want: reasonNoHello,
 		},
 		"tls hostname": {
-			err:  fmt.Errorf("websocket: %w", x509.HostnameError{Host: "gw"}),
+			err:  fmt.Errorf("websocket: %w", (&x509.Certificate{}).VerifyHostname("gw")),
 			want: reasonTLS,
 		},
 		"dial": {
@@ -67,6 +67,7 @@ func TestFailureReason(t *testing.T) {
 
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
+			assert.NotContains(t, tc.err.Error(), "PANIC=Error method")
 			assert.Equal(t, tc.want, failureReason(tc.err))
 		})
 	}
