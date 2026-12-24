@@ -19,5 +19,9 @@ its dashboard with ` + "`fly ext wafris dashboard`" + `.`
 	cmd.Aliases = []string{"waf"}
 	cmd.AddCommand(create(), destroy(), dashboard())
 
+	// Being retired. Hidden rather than removed so existing installs can still be
+	// managed and destroyed.
+	cmd.Hidden = true
+
 	return cmd
 }
