@@ -595,14 +595,8 @@ func pushToFlyWithDigest(ctx context.Context, docker *dockerclient.Client, strea
 	sendImgPushMetrics()
 
 	phase = "status_stream"
-	err = jsonmessage.DisplayJSONMessagesStream(pushResp, streams.ErrOut, streams.StderrFd(), streams.IsStderrTTY(), func(m jsonmessage.JSONMessage) {
-		var result types.PushResult
-		if json.Unmarshal(*m.Aux, &result) == nil && result.Tag != "" && strings.HasSuffix(tag, ":"+result.Tag) {
-			if d, err := digest.Parse(result.Digest); err == nil {
-				pushed = d
-			}
-		}
-	})
+	receipt := &pushReceipt{decoder: json.NewDecoder(pushResp), tag: tag}
+	err = jsonmessage.DisplayJSONMessagesStream(receipt, streams.ErrOut, streams.StderrFd(), streams.IsStderrTTY(), nil)
 	if err != nil {
 		var msgerr *jsonmessage.JSONError
 
@@ -636,7 +630,63 @@ func pushToFlyWithDigest(ctx context.Context, docker *dockerclient.Client, strea
 		return "", errors.Wrap(err, "error rendering push status stream")
 	}
 
-	return pushed, nil
+	return receipt.digest, nil
+}
+
+// Docker's renderer only calls back for aux messages. Inspect one raw message
+// at a time and pass it through unchanged so Docker still renders progress
+// and reports stream errors.
+type pushReceipt struct {
+	decoder  *json.Decoder
+	pending  json.RawMessage
+	tag      string
+	digest   digest.Digest
+	conflict bool
+}
+
+func (r *pushReceipt) Read(p []byte) (int, error) {
+	if len(r.pending) == 0 {
+		if err := r.decoder.Decode(&r.pending); err != nil {
+			return 0, err
+		}
+		var m jsonmessage.JSONMessage
+		if json.Unmarshal(r.pending, &m) == nil {
+			r.observe(m)
+		}
+	}
+	n := copy(p, r.pending)
+	r.pending = r.pending[n:]
+	return n, nil
+}
+
+// The containerd image store can send only this status, without a PushResult.
+var pushStatus = regexp.MustCompile(`^([a-zA-Z0-9_][a-zA-Z0-9_.-]{0,127}): digest: (sha256:[0-9a-f]{64}) size: ([1-9][0-9]*)$`)
+
+func (r *pushReceipt) observe(m jsonmessage.JSONMessage) {
+	var result types.PushResult
+	if m.Aux != nil {
+		if json.Unmarshal(*m.Aux, &result) != nil {
+			return
+		}
+	} else {
+		match := pushStatus.FindStringSubmatch(m.Status)
+		if match == nil || m.ID != "" || m.Progress != nil || m.ProgressMessage != "" || m.Stream != "" {
+			return
+		}
+		if _, err := strconv.ParseInt(match[3], 10, 64); err != nil {
+			return
+		}
+		result.Tag, result.Digest = match[1], match[2]
+	}
+	if r.conflict || result.Tag == "" || strings.Contains(result.Tag, ":") || !strings.HasSuffix(r.tag, ":"+result.Tag) {
+		return
+	}
+	d, err := digest.Parse(result.Digest)
+	if err != nil || (r.digest != "" && r.digest != d) {
+		r.digest, r.conflict = "", true
+		return
+	}
+	r.digest = d
 }
 
 func pushDeploymentImage(ctx context.Context, docker *dockerclient.Client, streams *iostreams.IOStreams, opts ImageOptions, imageID string) (result DeploymentImage, resultDigest digest.Digest, retErr error) {

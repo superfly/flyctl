@@ -19,19 +19,34 @@ import (
 
 func TestPushToFlyWithDigestReadsPushReceipt(t *testing.T) {
 	manifest := digest.FromString("manifest")
+	status := fmt.Sprintf(`{"status":"build: digest: %s size: 523"}`, manifest)
+	aux := fmt.Sprintf(`{"aux":{"Tag":"build","Digest":%q,"Size":523}}`, manifest)
+	other := strings.Replace(status, manifest.String(), digest.FromString("other").String(), 1)
 	for _, tc := range []struct {
-		name string
-		aux  string
-		want digest.Digest
+		name    string
+		stream  string
+		want    digest.Digest
+		wantErr bool
 	}{
-		{"receipt for the pushed tag", fmt.Sprintf(`{"Tag":"build","Digest":%q,"Size":523}`, manifest), manifest},
-		{"receipt for another tag", fmt.Sprintf(`{"Tag":"other","Digest":%q,"Size":523}`, manifest), ""},
-		{"unrelated aux message", fmt.Sprintf(`{"manifestPushedInsteadOfIndex":true,"originalIndex":{"digest":%q}}`, manifest), ""},
+		{"structured receipt", aux, manifest, false},
+		{"other tag", strings.Replace(aux, "build", "other", 1), "", false},
+		{"unrelated aux", fmt.Sprintf(`{"aux":{"manifestPushedInsteadOfIndex":true,"originalIndex":{"digest":%q}}}`, manifest), "", false},
+		{"containerd status", status, manifest, false},
+		{"both receipts", status + "\n" + aux, manifest, false},
+		{"conflicting receipts", other + aux, "", false},
+		{"conflicting statuses", status + other + status, "", false},
+		{"similar tag", strings.Replace(status, "build", "rebuild", 1), "", false},
+		{"layer progress", strings.Replace(status, "{", `{"id":"layer",`, 1), "", false},
+		{"trailing text", strings.Replace(status, "523", "523 extra", 1), "", false},
+		{"invalid size", strings.Replace(status, "523", "-1", 1), "", false},
+		{"invalid digest", strings.Replace(status, manifest.String(), "sha256:abcd", 1), "", false},
+		{"daemon error", status + `{"errorDetail":{"message":"push failed"}}`, "", true},
+		{"truncated response", status + `{"status":`, "", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			daemon := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				assert.True(t, strings.HasSuffix(r.URL.Path, "/images/registry.fly.io/app/push"), r.URL.Path)
-				fmt.Fprintf(w, "{\"status\":\"Pushed\"}\n{\"aux\":%s}\n", tc.aux)
+				fmt.Fprintln(w, tc.stream)
 			}))
 			defer daemon.Close()
 
@@ -44,7 +59,11 @@ func TestPushToFlyWithDigestReadsPushReceipt(t *testing.T) {
 
 			const tag = "registry.fly.io/app:build"
 			img, got, err := pushDeploymentImage(ctx, docker, ios, ImageOptions{Tag: tag}, "local-id")
-			require.NoError(t, err)
+			if tc.wantErr {
+				require.Error(t, err)
+			} else {
+				require.NoError(t, err)
+			}
 			require.Equal(t, tc.want, got)
 			require.Equal(t, tag, img.String())
 			if tc.want == "" {
