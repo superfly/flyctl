@@ -26,6 +26,7 @@ import (
 	"github.com/superfly/flyctl/internal/command/deploy/statics"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/prompt"
@@ -484,6 +485,13 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 		}
 	}
 
+	// Update-only deploys remove obsolete groups without creating new ones.
+	// Count persistent Machines across all regions before applying filters.
+	persistentBefore := 0
+	if md.updateOnly && !md.restartOnly {
+		persistentBefore = lo.CountBy(machines, persistentMachine)
+	}
+
 	// Filtered Machines stay put, including outside the primary region.
 	md.retainedRegions = nil
 	filtersApplied := map[string]struct{}{}
@@ -513,7 +521,9 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 	}
 
 	if nMachines == 0 && len(activeMachines) > 0 {
-		fmt.Fprintf(md.io.ErrOut, "%s Your app doesn't have any Fly Launch machines, so we'll create one now. Learn more at \nhttps://docs.fly.io/launch\n\n", aurora.Yellow("[WARNING]"))
+		if !md.updateOnly {
+			fmt.Fprintf(md.io.ErrOut, "%s Your app doesn't have any Fly Launch machines, so we'll create one now. Learn more at \nhttps://docs.fly.io/launch\n\n", aurora.Yellow("[WARNING]"))
+		}
 		md.isFirstDeploy = true
 	}
 
@@ -541,6 +551,18 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 	}
 
 	md.machineSet = machine.NewMachineSet(md.flapsClient, md.io, md.app.Name, machines, true)
+	if persistentBefore > 0 {
+		removed := lo.CountBy(md.resolveProcessGroupChanges().machinesToRemove, func(lm machine.LeasableMachine) bool {
+			return persistentMachine(lm.Machine())
+		})
+		if removed == persistentBefore {
+			err := errors.New("--update-only would remove all persistent Fly Launch Machines without creating replacements")
+			hint := "Deploy the new group first with `fly deploy --process-groups NEW_GROUP` and omit `--update-only`. To scale down intentionally, use `fly scale count OLD_GROUP=0`."
+
+			return flyerr.Expected(flyerr.WithSuggestion(err, hint))
+		}
+	}
+
 	var releaseCmdSet []*fly.Machine
 	if releaseCmdMachine != nil {
 		releaseCmdSet = []*fly.Machine{releaseCmdMachine}
@@ -548,6 +570,11 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 	md.releaseCommandMachine = machine.NewMachineSet(md.flapsClient, md.io, md.app.Name, releaseCmdSet, true)
 
 	return nil
+}
+
+func persistentMachine(m *fly.Machine) bool {
+	return m != nil && m.ID != "" && m.IsActive() && m.State != fly.MachineStateArchived &&
+		m.Config != nil && !m.Config.AutoDestroy && m.Config.Metadata["fly_canary"] != "true"
 }
 
 func (md *machineDeployment) missingProcessGroups(machines []*fly.Machine) []string {

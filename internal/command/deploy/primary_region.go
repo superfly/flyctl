@@ -151,13 +151,8 @@ func (md *machineDeployment) hasRegionalVolume(ctx context.Context, region strin
 
 const replacementRegionAdvice = "Changing `--primary-region` won't move existing Machines. Use `fly status` to check their regions and `fly platform regions` to choose a destination. Migrate the affected Machines and any volumes before retrying."
 
-func persistentMachine(m *fly.Machine) bool {
-	return m != nil && m.ID != "" && m.Region != "" && m.IsActive() && m.State != fly.MachineStateArchived &&
-		m.Config != nil && !m.Config.AutoDestroy && m.Config.Metadata["fly_canary"] != "true"
-}
-
 func (md *machineDeployment) retainMachineRegion(m *fly.Machine) {
-	if !persistentMachine(m) {
+	if !persistentMachine(m) || m.Region == "" {
 		return
 	}
 	if md.retainedRegions == nil {
@@ -173,7 +168,7 @@ func canCreateFirst(current, desired *fly.MachineConfig) bool {
 // Even if the in-place update fails, this Machine will stay in the region
 // until its replacement exists. Never count a second destroy-first target.
 func (md *machineDeployment) recordCreateFirst(m *fly.Machine, desired *fly.MachineConfig) {
-	if persistentMachine(m) && desired != nil && !desired.AutoDestroy && canCreateFirst(m.Config, desired) {
+	if persistentMachine(m) && m.Region != "" && desired != nil && !desired.AutoDestroy && canCreateFirst(m.Config, desired) {
 		md.createFirstByRegion[m.Region] = m.ID
 	}
 }

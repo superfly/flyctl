@@ -1546,7 +1546,7 @@ func (md *machineDeployment) resolveProcessGroupChanges() ProcessGroupsDiff {
 }
 
 func (md *machineDeployment) warnAboutProcessGroupChanges(diff ProcessGroupsDiff) {
-	willAddMachines := len(diff.groupsNeedingMachines) != 0
+	willAddMachines := !md.updateOnly && len(diff.groupsNeedingMachines) != 0
 	willRemoveMachines := diff.machinesToRemove != nil
 
 	if !willAddMachines && !willRemoveMachines {
@@ -1564,6 +1564,9 @@ func (md *machineDeployment) warnAboutProcessGroupChanges(diff ProcessGroupsDiff
 		for grp, numMach := range diff.groupsToRemove {
 			pluralS := lo.Ternary(numMach == 1, "", "s")
 			fmt.Fprintf(md.io.Out, " %s destroy %d \"%s\" machine%s\n", bullet, numMach, grp, pluralS)
+		}
+		if md.updateOnly && len(diff.groupsNeedingMachines) > 0 {
+			fmt.Fprintln(md.io.Out, "--update-only will leave empty process groups at zero Machines.")
 		}
 	}
 	secondMachines := false
