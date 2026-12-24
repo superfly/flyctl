@@ -520,6 +520,82 @@ func TestComposeDotfileMount(t *testing.T) {
 	require.Equal(t, []*fly.File{{GuestPath: "/app/.env", RawValue: new("YXBp")}}, m.Containers[0].Files)
 }
 
+func TestComposePortForms(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "compose.yml")
+	require.NoError(t, os.WriteFile(path, []byte(`services:
+  web:
+    image: nginx
+    ports:
+      - 9090
+      - "8080:80"
+      - target: 443
+        published: "8443"
+`), 0o600))
+	var m fly.MachineConfig
+	require.NoError(t, ParseComposeFileWithPath(&m, path))
+	require.Len(t, m.Containers, 1)
+}
+
+func TestComposeLongVolumeSyntax(t *testing.T) {
+	var warnings bytes.Buffer
+	previous := terminal.DefaultLogger
+	terminal.DefaultLogger = logger.New(&warnings, logger.Warn, false)
+	t.Cleanup(func() { terminal.DefaultLogger = previous })
+
+	dir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "data"), 0o700))
+	for _, name := range []string{"settings", ".env"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(name), 0o600))
+	}
+	path := filepath.Join(dir, "compose.yml")
+	require.NoError(t, os.WriteFile(path, []byte(`services:
+  web:
+    image: example
+    volumes:
+      - ./settings:/short
+      - {type: bind, source: settings, target: /bare, read_only: true}
+      - {type: bind, source: .env, target: /dotfile}
+      - &absolute {type: bind, source: '`+filepath.Join(dir, "settings")+`', target: /absolute}
+      - {<<: *absolute, target: /merged}
+      - {type: bind, source: ./data, target: /data}
+      - {type: volume, source: declared, target: /declared}
+      - {type: volume, source: long, target: /long}
+      - short:/short
+      - {type: volume, target: /anonymous}
+      - {type: tmpfs, target: /tmpfs}
+      - {type: image, source: busybox, target: /image}
+volumes:
+  declared:
+`), 0o600))
+	var m fly.MachineConfig
+	require.NoError(t, ParseComposeFileWithPath(&m, path))
+	require.Len(t, m.Containers, 1)
+	settings := new(base64.StdEncoding.EncodeToString([]byte("settings")))
+	require.Equal(t, []*fly.File{
+		{GuestPath: "/short", RawValue: settings},
+		{GuestPath: "/bare", RawValue: settings},
+		{GuestPath: "/dotfile", RawValue: new("LmVudg==")},
+		{GuestPath: "/absolute", RawValue: settings},
+		{GuestPath: "/merged", RawValue: settings},
+	}, m.Containers[0].Files)
+	want := []string{
+		`Skipping Compose mount "./data:/data"`,
+		`Skipping named volume "long". To include a local file, use type: bind.`,
+		`Skipping named volume "short". To include a local file, use ./short.`,
+		`Skipping Compose mount "busybox:/image": type "image" is not supported.`,
+	}
+	for _, warning := range want {
+		require.Contains(t, warnings.String(), warning)
+	}
+	require.Equal(t, len(want), strings.Count(warnings.String(), "Skipping"), warnings.String())
+
+	for _, volume := range []string{"{source: ./settings, target: /config}", "{type: bind, source: ./settings}"} {
+		data := "services:\n  web:\n    image: example\n    volumes: [" + volume + "]\n"
+		require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
+		require.ErrorContains(t, ParseComposeFileWithPath(&m, path), "line 4: volume mappings must have a type and a target")
+	}
+}
+
 func TestComposeLargeSource(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "compose.yaml")
 	// Comments are parsed locally and never included in the Machine request.
