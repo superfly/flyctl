@@ -23,6 +23,7 @@ import (
 	"github.com/superfly/flyctl/internal/appsecrets"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/format"
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/statuslogger"
@@ -206,7 +207,14 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 			waitForLogs()
 		}
 
-		return fmt.Errorf("machine %s exited with non-zero status of %d", releaseCmdMachine.Machine().ID, exitCode)
+		err = fmt.Errorf("machine %s exited with non-zero status of %d", releaseCmdMachine.Machine().ID, exitCode)
+		// The user's own command failed. A negative status isn't a real exit
+		// code, so that is still reported.
+		if exitCode > 0 {
+			err = flyerr.Expected(err)
+		}
+
+		return err
 	}
 	statuslogger.LogfStatus(ctx,
 		statuslogger.StatusSuccess,
