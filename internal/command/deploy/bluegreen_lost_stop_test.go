@@ -46,6 +46,7 @@ func TestBlueGreenLostStop(t *testing.T) {
 		"late restart", "host unavailable", "sibling wait failed", "destroy refused", "sibling destroy failed",
 		"both deletes failed", "instance only", "legacy read", "version only", "no version", "conflicting version", "legacy lease mismatch",
 		"queued replacement", "lease lost", "lease expires", "natural exit", "crash",
+		"restart after stop", "monitor restart after stop", "late restart flag",
 		"abort", "cancel", "deadline", "final deadline", "restart pending", "restart stopping",
 	} {
 		t.Run(scenario, func(t *testing.T) {
@@ -227,7 +228,7 @@ func TestBlueGreenLostStop(t *testing.T) {
 					}
 				default:
 					switch scenario {
-					case "late restart", "queued replacement", "lease expires", "lease lost", "final deadline", "legacy lease mismatch":
+					case "late restart", "late restart flag", "queued replacement", "lease expires", "lease lost", "final deadline", "legacy lease mismatch":
 						require.ErrorIs(t, err, ErrDestroyBlueMachines)
 						require.Equal(t, []string{"2"}, ids)
 					default:
@@ -288,6 +289,15 @@ func lostStopSnapshot(ctx context.Context, scenario string, m *fly.Machine, elap
 	case "lease expires":
 		if elapsed >= 3*time.Second {
 			time.Sleep(2 * time.Second)
+		}
+	case "restart after stop":
+		current.Events[0].Request = &fly.MachineRequest{ExitEvent: &fly.MachineExitEvent{Restarting: true}}
+	case "monitor restart after stop", "late restart flag":
+		current.Events[0].Type = "crash"
+		if scenario == "monitor restart after stop" || elapsed >= 3*time.Second {
+			current.Events[0].Request = &fly.MachineRequest{
+				MonitorEvent: &fly.MachineMonitorEvent{ExitEvent: &fly.MachineExitEvent{Restarting: true}},
+			}
 		}
 	case "restart pending":
 		current.Events = current.Events[2:]

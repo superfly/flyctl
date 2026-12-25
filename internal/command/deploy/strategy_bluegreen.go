@@ -995,6 +995,16 @@ func sameBlueRun(want, current *fly.Machine) bool {
 		if event == nil || event.ID == "" {
 			return false
 		}
+		// A newer exit can schedule a restart despite an older stop.
+		// Check both representations before accepting any stop evidence.
+		if req := event.Request; req != nil && (event.Type == "exit" || event.Type == "crash") {
+			if req.ExitEvent != nil && req.ExitEvent.Restarting {
+				return false
+			}
+			if monitor := req.MonitorEvent; monitor != nil && monitor.ExitEvent != nil && monitor.ExitEvent.Restarting {
+				return false
+			}
+		}
 		if event.Type == "stop" {
 			sawStop = true
 		}
