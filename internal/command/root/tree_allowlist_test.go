@@ -365,7 +365,6 @@ var missingExampleAllowlist = []string{
 	"skills remove",
 	"skills status",
 	"skills update",
-	"sprites checkpoint create",
 	"sprites checkpoint list",
 	"sprites checkpoint restore",
 	"sprites config",

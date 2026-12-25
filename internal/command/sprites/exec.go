@@ -159,6 +159,10 @@ your local browser, as the sprite's xdg-open does.
 WebSocket, for networks that block WebSockets. It works only with Sprites 2
 sprites, and cannot be combined with --tty or --timeout. The command is not reattached if the connection drops,
 and the ports it opens are not forwarded.
+
+--user runs the command as another user than the image's default: a user
+name, a uid, or user:group, as in an image's USER. It needs --http-post for
+now, because flyctl's WebSocket exec can't pass a user yet.
 `
 	)
 
@@ -170,6 +174,7 @@ and the ports it opens are not forwarded.
   printf 'hello' | fly sprites exec --stdin -- cat
   fly sprites exec --tty -- /bin/bash
   fly sprites exec --timeout 5m -- make test
+  fly sprites exec --http-post --user root -- apt-get update
   fly sprites exec -o my-org -s my-sprite -- npm start`
 
 	// Stop parsing flags at the command name so its own flags reach it. This
@@ -222,6 +227,10 @@ and the ports it opens are not forwarded.
 			Name:        "http-post",
 			Description: "Use an HTTP POST request instead of a WebSocket (without --tty)",
 		},
+		flag.String{
+			Name:        "user",
+			Description: "Run the command as this user, uid or user:group (needs --http-post)",
+		},
 	)
 
 	return streaming(cmd)
@@ -244,6 +253,7 @@ func runExec(ctx context.Context, s *session) error {
 		noStdin = flag.GetBool(ctx, "no-stdin")
 		dir     = flag.GetString(ctx, "dir")
 		post    = flag.GetBool(ctx, "http-post")
+		user    = flag.GetString(ctx, "user")
 	)
 
 	switch {
@@ -257,6 +267,12 @@ func runExec(ctx context.Context, s *session) error {
 		return errors.New("--http-post is not supported with --tty")
 	case post && flag.IsSpecified(ctx, "timeout"):
 		return errors.New("--http-post is not supported with --timeout")
+	case flag.IsSpecified(ctx, "user") && strings.TrimSpace(user) == "":
+		return errors.New("invalid --user: must not be empty")
+	case user != "" && !post:
+		// The SDK's WebSocket exec has no way to send a user, and running
+		// the command as the default user instead would be worse than failing.
+		return errors.New("--user needs --http-post: flyctl's WebSocket exec can't pass a user yet")
 	}
 
 	timeout := flag.GetDuration(ctx, "timeout")
@@ -307,6 +323,7 @@ func runExec(ctx context.Context, s *session) error {
 		tty:         tty,
 		portForward: !flag.GetBool(ctx, "no-port-forward"),
 		timeout:     timeout,
+		user:        user,
 	}
 
 	// Forward stdin when asked to, or when something is piped in.
@@ -484,6 +501,9 @@ type remoteOptions struct {
 
 	// timeout, when set, stops the command once it has run this long.
 	timeout time.Duration
+
+	// user, when set, runs the command as that user. Only runExecHTTP can.
+	user string
 
 	// connected, when set, is called once the command has started, before the
 	// terminal is made raw.
