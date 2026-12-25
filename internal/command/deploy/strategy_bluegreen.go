@@ -1286,6 +1286,10 @@ func (bg *blueGreen) DestroyBlueMachines(ctx context.Context) error {
 		return err
 	}
 
+	// Guarded deletes return their errors to the pool. Once it succeeds,
+	// only ordinary destroy failures can remain in hangingBlueMachines.
+	clear(bg.stopErrors)
+
 	// A Machine left on the old image keeps running it, and the next bluegreen
 	// deploy refuses to start, so fail this one instead of exiting 0.
 	if len(bg.hangingBlueMachines) > 0 {

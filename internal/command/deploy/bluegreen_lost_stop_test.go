@@ -43,7 +43,7 @@ func (c *lostStopClient) Stop(ctx context.Context, app string, in fly.StopMachin
 func TestBlueGreenLostStop(t *testing.T) {
 	for _, scenario := range []string{
 		"started", "stopped", "stopping", "replaced", "restarted", "missing history",
-		"late restart", "host unavailable", "sibling wait failed", "destroy refused",
+		"late restart", "host unavailable", "sibling wait failed", "destroy refused", "sibling destroy failed",
 		"queued replacement", "lease lost", "lease expires", "natural exit", "crash",
 		"abort", "cancel", "deadline", "final deadline", "restart pending", "restart stopping",
 	} {
@@ -122,11 +122,16 @@ func TestBlueGreenLostStop(t *testing.T) {
 
 					return lostStopSnapshot(ctx, scenario, m, time.Since(start), bg.aborted, cancel)
 				}
-				if scenario == "destroy refused" {
+				if scenario == "destroy refused" || scenario == "sibling destroy failed" {
+					bg.blueMachines[1].launchInput.ID = "2"
 					c.destroyFunc = func(id string) error {
-						if id == "1" {
+						if scenario == "sibling destroy failed" && id == "2" {
+							return errors.New("destroy refused")
+						}
+						if scenario == "destroy refused" && id == "1" {
 							return &flaps.FlapsError{ResponseStatusCode: 408, OriginalError: errors.New("lost destroy response")}
 						}
+
 						return nil
 					}
 				}
@@ -169,8 +174,16 @@ func TestBlueGreenLostStop(t *testing.T) {
 					require.GreaterOrEqual(t, time.Since(start), 3*time.Second)
 				}
 				if err != nil {
+					before := out.String()
 					require.NoError(t, bg.Rollback(t.Context(), err))
-					require.NotContains(t, out.String(), "--force")
+					if scenario == "sibling destroy failed" {
+						rollback := strings.TrimPrefix(out.String(), before)
+						require.Contains(t, rollback, "Failed to destroy blue machines (2)")
+						require.Contains(t, rollback, "fly machines destroy --force")
+						require.NotContains(t, rollback, "fly machine status")
+					} else {
+						require.NotContains(t, out.String(), "--force")
+					}
 				}
 				var ids []string
 				for _, call := range c.destroyCalls {
@@ -181,10 +194,13 @@ func TestBlueGreenLostStop(t *testing.T) {
 					}
 				}
 				switch scenario {
-				case "stopped", "stopping", "destroy refused", "crash":
-					if scenario == "destroy refused" {
+				case "stopped", "stopping", "destroy refused", "crash", "sibling destroy failed":
+					switch scenario {
+					case "sibling destroy failed":
+						require.ErrorIs(t, err, ErrDestroyBlueMachines)
+					case "destroy refused":
 						require.ErrorContains(t, err, "lost destroy response")
-					} else {
+					default:
 						require.NoError(t, err)
 					}
 					require.ElementsMatch(t, []string{"1", "2"}, ids)
