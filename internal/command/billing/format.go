@@ -35,6 +35,8 @@ func statusText(status gql.BillingStatus) string {
 		return "Overdue invoices"
 	case gql.BillingStatusCreditsExhausted, gql.BillingStatusPrepaidCreditsExhausted:
 		return "Out of credit. Machines are stopped."
+	case gql.BillingStatusSpendLimitReached:
+		return "Spend limit reached. Sprites are stopped."
 	case gql.BillingStatusSuspended, gql.BillingStatusBillingSuspended:
 		return "Suspended"
 	default:
