@@ -37,6 +37,7 @@ func TestCommandTree(t *testing.T) {
 		"fork",
 		"automations", "grants",
 		"usage", "labels", "spend-limit", "ssh-keys",
+		"fly-network",
 	}
 
 	var got []string
@@ -55,6 +56,8 @@ func TestCommandTree(t *testing.T) {
 		"sprites ssh-keys list", "sprites ssh-keys revoke",
 		"sprites grants list", "sprites grants get", "sprites grants create",
 		"sprites grants update", "sprites grants delete",
+		"sprites fly-network show", "sprites fly-network connect", "sprites fly-network update",
+		"sprites fly-network rotate-token", "sprites fly-network disconnect",
 	}
 
 	var walk func(cmd *cobra.Command)
@@ -103,6 +106,7 @@ func TestCommandTree(t *testing.T) {
 	assert.ElementsMatch(t, []string{"list", "get", "create", "update", "pause", "resume", "run", "delete"}, subcommands("automations"))
 	assert.ElementsMatch(t, []string{"list", "get", "create", "update", "delete"}, subcommands("grants"))
 	assert.ElementsMatch(t, []string{"list", "find"}, subcommands("connectors"))
+	assert.ElementsMatch(t, []string{"show", "connect", "update", "rotate-token", "disconnect"}, subcommands("fly-network"))
 }
 
 func TestRequireSessionSkipsLoginWithEnvToken(t *testing.T) {
