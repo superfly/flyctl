@@ -938,6 +938,9 @@ func (md *machineDeployment) updateUsingImmediateStrategy(parentCtx context.Cont
 	if md.maxConcurrent > 0 {
 		updatesPool = updatesPool.WithMaxGoroutines(md.maxConcurrent)
 	}
+	if md.maxConcurrent == 1 {
+		parentCtx = withSerialPeers(parentCtx, updateEntries)
+	}
 
 	for i, e := range updateEntries {
 		eCtx := statuslogger.NewContext(parentCtx, sl.Line(i))
@@ -978,12 +981,19 @@ func (md *machineDeployment) updateUsingImmediateStrategy(parentCtx context.Cont
 
 		updatesPool.Go(func(_ context.Context) error {
 			statusRunning()
+			previous := e.leasableMachine.Machine()
 			if err := md.updateMachine(eCtx, e, sl.Line(i)); err != nil {
+				// Immediate keeps processing after errors. Recheck a failed
+				// in-place update only if it never entered replacement.
+				if e.previousMachine != nil {
+					md.replacements.completed(eCtx, previous, previous, false)
+				}
 				tracing.RecordError(eCtx, span, err, "failed to update machine")
 				statusFailure(err)
 
 				return err
 			}
+			md.replacements.completed(eCtx, previous, e.leasableMachine.Machine(), e.leasableMachine.HasLease())
 			statusSuccess()
 
 			return nil
@@ -1093,16 +1103,7 @@ func (md *machineDeployment) updateEntriesGroup(parentCtx context.Context, group
 	))
 	defer span.End()
 
-	var peers regionalPeers
-	if poolSize == 1 && len(entries) > 1 {
-		peers = make(regionalPeers)
-		for _, entry := range entries {
-			if entry.leasableMachine.HasLease() {
-				peers.record(entry.leasableMachine.Machine())
-			}
-		}
-		parentCtx = context.WithValue(parentCtx, rollingPeersKey{}, peers)
-	}
+	serialCtx := withSerialPeers(parentCtx, entries)
 
 	poolCtx, cancelUpdates := context.WithCancelCause(parentCtx)
 	defer cancelUpdates(fmt.Errorf("process group updates finished: %w", context.Canceled))
@@ -1113,7 +1114,12 @@ func (md *machineDeployment) updateEntriesGroup(parentCtx context.Context, group
 		WithCancelOnError()
 
 	for idx, e := range entries {
-		eCtx := statuslogger.NewContext(parentCtx, sl.Line(startIdx+idx))
+		// Only the first update runs alone when the rest can overlap.
+		eCtx := parentCtx
+		if idx == 0 || poolSize == 1 {
+			eCtx = serialCtx
+		}
+		eCtx = statuslogger.NewContext(eCtx, sl.Line(startIdx+idx))
 		fmtID := e.leasableMachine.FormattedMachineId()
 		span.SetAttributes(attribute.String("state", e.leasableMachine.Machine().State))
 
@@ -1195,9 +1201,7 @@ func (md *machineDeployment) updateEntriesGroup(parentCtx context.Context, group
 				return err
 			}
 
-			if peers != nil {
-				peers.updated(previous, e.leasableMachine.Machine())
-			}
+			md.replacements.completed(ctx, previous, e.leasableMachine.Machine(), e.leasableMachine.HasLease())
 			statusSuccess()
 
 			return nil
@@ -1230,6 +1234,10 @@ func (md *machineDeployment) updateMachineByReplace(ctx context.Context, e *mach
 	defer span.End()
 
 	lm := e.leasableMachine
+	// The previous version only applies to in-place updates. Never use
+	// the original as a peer after a lost DELETE or failed launch.
+	e.previousMachine = nil
+	delete(serialPeers(ctx), lm.Machine().ID)
 	if canCreateFirst(lm.Machine().GetConfig(), e.launchInput.Config) {
 		replacement, err := md.replaceMachineCreateFirst(ctx, lm.Machine().ID, lm, *e.launchInput)
 		if err != nil {

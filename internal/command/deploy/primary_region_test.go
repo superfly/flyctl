@@ -299,9 +299,23 @@ func TestDeprecatedRegionRollingSpot(t *testing.T) {
 			{"last", []string{"b"}, []string{"b"}},
 			{"both", []string{"a", "b"}, []string{"a", "b"}},
 			{"different region", []string{"a"}, nil},
-			{"separate groups", []string{"a"}, nil},
-			{"parallel", []string{"a"}, nil},
-			{"stopped peer", []string{"a"}, nil},
+			{"separate groups", []string{"a", "b"}, nil},
+			{"parallel", []string{"a", "b"}, nil},
+			{"rolling queue", []string{"c"}, []string{"c"}},
+			{"immediate queue", []string{"c"}, []string{"c"}},
+			{"rolling lead", []string{"a"}, []string{"a"}},
+			{"rolling follow", []string{"b"}, []string{"b"}},
+			{"immediate first", []string{"a"}, []string{"a"}},
+			{"immediate last", []string{"b"}, []string{"b"}},
+			{"immediate both", []string{"a", "b"}, []string{"a", "b"}},
+			{"lost delete", []string{"a", "b"}, []string{"a"}},
+			{"failed launch", []string{"a", "b"}, []string{"a"}},
+			{"update rejected", []string{"b"}, []string{"b"}},
+			{"rejected peer gone", []string{"b"}, nil},
+			{"queue rejected", []string{"c"}, []string{"c"}},
+			{"rolling retry", []string{"b"}, []string{"b"}},
+			{"immediate retry", []string{"b"}, []string{"b"}},
+			{"stopped peer", []string{"a", "b"}, nil},
 			{"temporary", []string{"a"}, nil},
 			{"replacement elsewhere", []string{"a", "b"}, []string{"a"}},
 			{"create first elsewhere", []string{"a", "b"}, []string{"a"}},
@@ -317,18 +331,37 @@ func TestDeprecatedRegionRollingSpot(t *testing.T) {
 			{"retry volume lookup", []string{"a"}, []string{"a"}},
 		} {
 			retryLookup := tc.name == "retry region lookup" || tc.name == "retry volume lookup"
-			if retries == 0 && (tc.name == "canary peer gone" || tc.name == "canary parallel" || retryLookup) {
+			retryApplied := tc.name == "rolling retry" || tc.name == "immediate retry"
+			if retries == 0 && (tc.name == "canary peer gone" || tc.name == "canary parallel" || retryLookup || retryApplied) {
 				continue
+			}
+			if retries > 0 {
+				switch tc.name {
+				case "rolling lead", "rolling follow", "lost delete", "failed launch", "update rejected", "rejected peer gone", "queue rejected":
+					continue
+				}
 			}
 			t.Run(fmt.Sprintf("%s/retries=%d", tc.name, retries), func(t *testing.T) {
 				ctx := withQuietIOStreams(t.Context())
 				a, b := testFlyLaunchMachine("a"), testFlyLaunchMachine("b")
-				for _, m := range []*fly.Machine{a, b} {
+				machines := []*fly.Machine{a, b}
+				if tc.name == "rolling queue" || tc.name == "immediate queue" || tc.name == "queue rejected" {
+					// With two workers, c starts only after a or b has completed.
+					machines = append(machines, testFlyLaunchMachine("c"))
+				}
+				for _, m := range machines {
 					m.Region, m.Version, m.HostStatus, m.Config.Image = "xyz", "v1", fly.HostStatusOk, "old"
 					m.Config.Spot = &fly.MachineSpot{MaxPriceFraction: 0.5}
 					t.Cleanup(func() { healthChecksPassed.Delete(m.ID) })
 				}
-				md := testMachineDeploymentForSetMachines(t, "rolling", []*fly.Machine{a, b}, nil)
+				if (tc.name == "parallel" || tc.name == "rolling queue") && retries == 0 {
+					// Rolling updates the first Machine alone. Put it in another
+					// region so a and b can overlap without a regional survivor.
+					lead := testFlyLaunchMachine("0")
+					lead.Region, lead.Version, lead.HostStatus, lead.Config.Image = "ord", "v1", fly.HostStatusOk, "old"
+					machines = append(machines, lead)
+				}
+				md := testMachineDeploymentForSetMachines(t, "rolling", machines, nil)
 				md.appConfig.HTTPService = nil
 				md.appConfig.Processes = map[string]string{"app": "run"}
 				md.img, md.deployRetries, md.maxUnavailable = "new", retries, 1
@@ -350,12 +383,16 @@ func TestDeprecatedRegionRollingSpot(t *testing.T) {
 					} else {
 						md.maxUnavailable = 2
 					}
-				case "different region":
+				case "different region", "retry region lookup", "retry volume lookup":
 					b.Region = "ord"
 				case "separate groups":
 					b.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = "web"
 					md.appConfig.Processes["web"] = "serve"
-				case "parallel":
+				case "immediate first", "immediate last", "immediate both", "lost delete", "failed launch", "update rejected", "rejected peer gone":
+					md.strategy, md.maxConcurrent, md.maxUnavailable = "immediate", 1, DefaultMaxUnavailable
+				case "immediate retry", "immediate queue", "queue rejected":
+					md.strategy, md.maxUnavailable, md.maxConcurrent = "immediate", 2, 2
+				case "parallel", "rolling lead", "rolling follow", "rolling retry", "rolling queue":
 					md.maxUnavailable = 2
 				case "stopped peer":
 					b.State = fly.MachineStateStopped
@@ -364,17 +401,25 @@ func TestDeprecatedRegionRollingSpot(t *testing.T) {
 				case "temporary":
 					b.Config.AutoDestroy = true
 				}
-				first, second := *a, *b
+				live := make([]fly.Machine, len(machines))
+				for i, m := range machines {
+					live[i] = *m
+				}
+				first := &live[0]
 				client := md.flapsClient.(*mock.FlapsClient)
 				client.ListFunc = func(context.Context, string, string) ([]*fly.Machine, error) {
-					x, y := first, second
-					return []*fly.Machine{&x, &y}, nil
+					var result []*fly.Machine
+					for _, m := range live {
+						result = append(result, &m)
+					}
+
+					return result, nil
 				}
 				client.GetRegionsFunc = func(context.Context) (*flaps.RegionData, error) { return deprecatedRegions, nil }
 				client.GetVolumesFunc = func(context.Context, string) ([]fly.Volume, error) { return nil, nil }
 				client.FindLeaseFunc = func(_ context.Context, _, id string) (*fly.MachineLease, error) {
 					version := "v1"
-					if md.strategy == "canary" && id == first.ID {
+					if id == first.ID {
 						version = first.Version
 					}
 					return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Version: version, Nonce: "held", ExpiresAt: time.Now().Add(time.Minute).Unix()}}, nil
@@ -396,13 +441,17 @@ func TestDeprecatedRegionRollingSpot(t *testing.T) {
 				client.UncordonFunc = func(context.Context, string, string, string) error { return nil }
 				client.GetFunc = func(_ context.Context, _ string, id string) (*fly.Machine, error) {
 					if id == "new-a" && (tc.name == "replacement gone" || tc.name == "parallel gone" || tc.name == "immediate gone") ||
-						id == "b" && tc.name == "canary peer gone" {
+						id == "b" && tc.name == "canary peer gone" || id == "a" && tc.name == "rejected peer gone" {
 						return nil, flaps.ErrFlapsNotFound
 					}
 
 					return &fly.Machine{ID: id, Version: "v2", Region: "xyz", State: "started", Config: &fly.MachineConfig{}}, nil
 				}
 				client.UpdateFunc = func(_ context.Context, _ string, in fly.LaunchMachineInput, _ string) (*fly.Machine, error) {
+					if (tc.name == "update rejected" || tc.name == "rejected peer gone") && in.ID == "a" ||
+						tc.name == "queue rejected" && in.ID != "c" {
+						return nil, &flaps.FlapsError{ResponseStatusCode: 422, OriginalError: errors.New(tc.name)}
+					}
 					if in.ID == "b" && released != nil {
 						// The original is gone and the replacement is no longer leased.
 						select {
@@ -417,7 +466,7 @@ func TestDeprecatedRegionRollingSpot(t *testing.T) {
 
 					m := fly.Machine{ID: in.ID, Region: in.Region, Version: "v2", Config: in.Config, State: "started"}
 					if md.strategy == "canary" && in.ID == "a" {
-						first = m
+						*first = m
 					}
 
 					return &m, nil
@@ -427,10 +476,16 @@ func TestDeprecatedRegionRollingSpot(t *testing.T) {
 					if in.ID != "temp" {
 						destroyed = append(destroyed, in.ID)
 					}
+					if tc.name == "lost delete" {
+						return errors.New("lost delete response")
+					}
 
 					return nil
 				}
 				client.LaunchFunc = func(_ context.Context, _ string, in fly.LaunchMachineInput) (*fly.Machine, error) {
+					if tc.name == "failed launch" {
+						return nil, errors.New("failed launch")
+					}
 					if in.Config.Metadata["fly_canary"] == "true" {
 						return &fly.Machine{ID: "temp", Region: in.Region, Version: "v1", Config: in.Config, State: "started", LeaseNonce: "temp"}, nil
 					}
@@ -440,7 +495,7 @@ func TestDeprecatedRegionRollingSpot(t *testing.T) {
 
 					m := fly.Machine{ID: "new-" + in.ID, Region: in.Region, Version: "v2", Config: in.Config, State: "started", LeaseNonce: "new"}
 					if md.strategy == "canary" && in.ID == "a" {
-						first = m
+						*first = m
 						first.LeaseNonce = ""
 					}
 
@@ -450,16 +505,59 @@ func TestDeprecatedRegionRollingSpot(t *testing.T) {
 					md.maxUnavailable = 2
 					interruptReplacementLookup(t, client, tc.name == "retry volume lookup")
 				}
+				if retryApplied {
+					retryAfterSpotUpdate(t, client, first)
+				}
 				require.NoError(t, md.setMachinesForDeployment(ctx))
 				err := md.deployMachinesApp(ctx)
-				if len(tc.disabled) == len(tc.destroyed) {
+				if tc.name == "update rejected" || tc.name == "queue rejected" {
+					require.ErrorContains(t, err, tc.name)
+					require.NotContains(t, err.Error(), "deprecated region")
+				} else if len(tc.disabled) == len(tc.destroyed) {
 					require.NoError(t, err)
 				} else {
 					require.ErrorContains(t, err, "deprecated region xyz")
 				}
+				if tc.name == "lost delete" || tc.name == "failed launch" || tc.name == "rejected peer gone" {
+					require.ErrorContains(t, err, tc.name)
+				}
 				require.Equal(t, tc.destroyed, destroyed)
 			})
 		}
+	}
+}
+
+// Fail b once after a's update has been applied. The refreshed inventory
+// includes that update, so a must stay in place when b needs a replacement.
+func retryAfterSpotUpdate(t *testing.T, client *mock.FlapsClient, first *fly.Machine) {
+	t.Helper()
+	applied := make(chan struct{})
+	update := client.UpdateFunc
+	failed := false
+	client.UpdateFunc = func(ctx context.Context, app string, in fly.LaunchMachineInput, nonce string) (*fly.Machine, error) {
+		if in.ID == "a" {
+			if first.Version == "v2" {
+				return nil, errors.New("repeated an applied Spot update")
+			}
+			m, err := update(ctx, app, in, nonce)
+			if err == nil {
+				*first = *m
+				close(applied)
+			}
+
+			return m, err
+		}
+		if !failed {
+			failed = true
+			select {
+			case <-applied:
+				return nil, errors.New("update failed")
+			case <-time.After(3 * time.Second):
+				return nil, errors.New("first update did not finish")
+			}
+		}
+
+		return update(ctx, app, in, nonce)
 	}
 }
 

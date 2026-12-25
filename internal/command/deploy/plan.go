@@ -461,8 +461,8 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 			if current == nil || current.LeaseNonce == "" || pair.newMachine == nil {
 				continue
 			}
-			if md.strategy == "canary" && hasDeployUpdate(current.Config, pair.newMachine.Config) {
-				// Phase two reuses this leased update without replacing it.
+			if hasDeployUpdate(current.Config, pair.newMachine.Config) {
+				// Every strategy reuses an applied update under its lease.
 				md.replacements.peers.record(current)
 			} else {
 				md.recordCreateFirst(current, pair.newMachine.Config)
@@ -630,7 +630,7 @@ func (md *machineDeployment) updateProcessGroup(ctx context.Context, machineTupl
 	ctx, span := tracing.GetTracer().Start(ctx, "update_process_group")
 	defer span.End()
 
-	if poolSize == 1 && len(machineTuples) > 1 && (md.strategy == "rolling" || md.strategy == "canary") {
+	if poolSize == 1 && len(machineTuples) > 1 {
 		peers := make(regionalPeers)
 		for _, pair := range machineTuples {
 			if _, staged := md.stagedReplacements.Load(pair.plannedID); staged {
@@ -640,7 +640,7 @@ func (md *machineDeployment) updateProcessGroup(ctx context.Context, machineTupl
 				peers.record(m)
 			}
 		}
-		ctx = context.WithValue(ctx, rollingPeersKey{}, peers)
+		ctx = context.WithValue(ctx, serialPeersKey{}, peers)
 	}
 
 	group, gCtx := errgroup.WithContext(ctx)
@@ -1092,9 +1092,6 @@ func (md *machineDeployment) updateMachineWChecks(ctx context.Context, oldMachin
 	}
 
 	md.updateProgress.Store(plannedID, appliedUpdate{version: machine.Version})
-	if peers, ok := ctx.Value(rollingPeersKey{}).(regionalPeers); ok {
-		peers.updated(oldMachine, machine)
-	}
 	checkErr := md.checkUpdatedMachine(ctx, oldMachine, machine, skipLaunch, launchBasisState, sl, io, healthcheckResult)
 	if lease != nil {
 		// A fallback create owns this lease only for its readiness checks.
@@ -1103,6 +1100,10 @@ func (md *machineDeployment) updateMachineWChecks(ctx context.Context, oldMachin
 		if releaseErr := md.flapsClient.ReleaseLease(releaseCtx, md.app.Name, machine.ID, lease.Data.Nonce); releaseErr != nil && !strings.Contains(releaseErr.Error(), "lease not found") {
 			fmt.Fprintf(md.io.ErrOut, "Failed to release create lease on %s: %v\n", machine.ID, releaseErr)
 		}
+	}
+
+	if checkErr == nil {
+		md.replacements.completed(ctx, oldMachine, machine, oldMachine != nil && oldMachine.LeaseNonce != "")
 	}
 
 	return checkErr

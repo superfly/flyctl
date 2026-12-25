@@ -236,21 +236,28 @@ func canCreateFirst(current, desired *fly.MachineConfig) bool {
 	return len(current.Mounts) == 0 && len(desired.Mounts) == 0 && desired.Spot == nil
 }
 
-// A serial group can rely on a leased peer until its turn, then on the
-// actual result of that update. Never share this set between process
-// groups, started and stopped batches, or retry attempts.
-type rollingPeersKey struct{}
+// Only a serial worker can rely on the leases of its pending updates.
+// The batch shares completed results across workers.
+type serialPeersKey struct{}
 
-func (peers regionalPeers) updated(previous, current *fly.Machine) {
-	if previous != nil {
-		// Shadow the initial plan even if the result is no longer persistent.
-		peers[previous.ID] = retainedMachine{}
+func withSerialPeers(ctx context.Context, entries []*machineUpdateEntry) context.Context {
+	if len(entries) < 2 {
+		return ctx
 	}
-	if previous != nil && current != nil && previous.ID == current.ID {
-		peers.record(current)
-	} else {
-		peers.recordUnleased(current)
+	peers := make(regionalPeers)
+	for _, e := range entries {
+		if e.leasableMachine.HasLease() {
+			peers.record(e.leasableMachine.Machine())
+		}
 	}
+
+	return context.WithValue(ctx, serialPeersKey{}, peers)
+}
+
+func serialPeers(ctx context.Context) regionalPeers {
+	peers, _ := ctx.Value(serialPeersKey{}).(regionalPeers)
+
+	return peers
 }
 
 // Workers share inventory lookups within one attempt. After they join, a
@@ -286,8 +293,28 @@ func (b *replacementBatch) cutover(originalID string, next *fly.Machine) {
 	}
 }
 
-// Never hold the lock across an API call. The serial group's results take
-// precedence over its initial plan.
+// A successful in-place update keeps its lease through the batch. A new
+// Machine can lose its lease before another worker needs it.
+func (b *replacementBatch) completed(ctx context.Context, previous, current *fly.Machine, leased bool) {
+	if previous != nil {
+		delete(serialPeers(ctx), previous.ID)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.peers == nil {
+		return
+	}
+	if previous != nil {
+		delete(b.peers, previous.ID)
+	}
+	if leased && previous != nil && current != nil && previous.ID == current.ID {
+		b.peers.record(current)
+	} else {
+		b.peers.recordUnleased(current)
+	}
+}
+
+// Never hold the lock across an API call.
 func (b *replacementBatch) snapshot(serial regionalPeers) regionalPeers {
 	b.mu.Lock()
 	peers := maps.Clone(b.peers)
@@ -304,8 +331,7 @@ func (md *machineDeployment) checkReplacementRegion(ctx context.Context, id, reg
 	if md.restartOnly || ctx.Value(deploycontext.IsFirstLaunchKey) == true || region == "" {
 		return ctx.Err()
 	}
-	serial, _ := ctx.Value(rollingPeersKey{}).(regionalPeers)
-	peers := md.replacements.snapshot(serial)
+	peers := md.replacements.snapshot(serialPeers(ctx))
 	if peers.hasPeer(id, region) || md.retainedMachines.hasPeer(id, region) {
 		return ctx.Err()
 	}
