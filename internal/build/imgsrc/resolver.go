@@ -12,13 +12,8 @@ import (
 	"time"
 
 	"github.com/cenkalti/backoff/v5"
+	dockerclient "github.com/moby/moby/client"
 	"github.com/pkg/errors"
-	"github.com/superfly/flyctl/internal/tracing"
-	"github.com/vektah/gqlparser/v2/gqlerror"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/trace"
-
-	dockerclient "github.com/docker/docker/client"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/agent"
 	"github.com/superfly/flyctl/internal/buildinfo"
@@ -28,11 +23,14 @@ import (
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/sentry"
+	"github.com/superfly/flyctl/internal/tracing"
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
-
 	"github.com/superfly/flyctl/terminal"
+	"github.com/vektah/gqlparser/v2/gqlerror"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type ImageOptions struct {
@@ -176,7 +174,7 @@ type Resolver struct {
 	// appName is the name of the app that the resolver is going to build.
 	appName              string
 	apiClient            flyutil.Client
-	heartbeatFn          func(ctx context.Context, client *dockerclient.Client, req *http.Request) error
+	heartbeatFn          func(ctx context.Context, client *http.Client, req *http.Request) error
 	recreateBuilder      bool
 	connectOverWireguard bool
 	// provisioner is responsible for provisioning a builder machine remotely.
@@ -757,7 +755,7 @@ func (e httpError) Error() string {
 	return fmt.Sprintf("%s (http: %d)", e.Body, e.StatusCode)
 }
 
-func heartbeat(ctx context.Context, client *dockerclient.Client, req *http.Request) error {
+func heartbeat(ctx context.Context, client *http.Client, req *http.Request) error {
 	ctx, span := tracing.GetTracer().Start(ctx, "heartbeat")
 	defer span.End()
 
@@ -765,7 +763,7 @@ func heartbeat(ctx context.Context, client *dockerclient.Client, req *http.Reque
 	defer cancel()
 
 	requestCtx, finishHTTP := observeBuilderHTTP(ctx, span)
-	resp, err := client.HTTPClient().Do(req.Clone(requestCtx))
+	resp, err := client.Do(req.Clone(requestCtx))
 	finishHTTP(err)
 	if err != nil {
 		tracing.RecordError(ctx, span, err, "failed to check heartbeat")
@@ -808,13 +806,17 @@ func (r *Resolver) StartHeartbeat(ctx context.Context) (*StopSignal, error) {
 	span.SetAttributes(attribute.String("builder_app_name", r.dockerFactory.appName))
 
 	errMsg := "Failed to start remote builder heartbeat: %v\n"
-	dockerClient, err := r.dockerFactory.buildFn(ctx, nil)
+	dockerClient, err := r.dockerFactory.remoteFn(ctx, nil)
 	if err != nil {
 		terminal.Warnf(errMsg, err)
 
 		return nil, err
 	}
-	heartbeatUrl, err := getHeartbeatUrl(dockerClient)
+	// Moby owns a separate transport. Only the heartbeat client needs to
+	// stay open for the duration of the build.
+	defer dockerClient.Close()
+	heartbeatClient := dockerClient.heartbeat
+	heartbeatUrl, err := getHeartbeatUrl(dockerClient.Client)
 	if err != nil {
 		terminal.Warnf(errMsg, err)
 		tracing.RecordError(ctx, span, err, "failed to get heartbeaturl")
@@ -830,16 +832,21 @@ func (r *Resolver) StartHeartbeat(ctx context.Context) (*StopSignal, error) {
 
 		return nil, err
 	}
-	heartbeatReq.SetBasicAuth(r.dockerFactory.appName, config.Tokens(ctx).Docker())
 	heartbeatReq.Header.Set("User-Agent", fmt.Sprintf("flyctl/%s", buildinfo.Version().String()))
+	sendHeartbeat := func() error {
+		req := heartbeatReq.Clone(ctx)
+		req.SetBasicAuth(r.dockerFactory.appName, config.Tokens(ctx).Docker())
+		return r.heartbeatFn(ctx, heartbeatClient, req)
+	}
 
 	terminal.Debugf("Sending remote builder heartbeat pulse to %s...\n", heartbeatUrl)
 
 	span.AddEvent("sending first heartbeat")
 	_, err = backoff.Retry(ctx, func() (any, error) {
-		return nil, r.heartbeatFn(ctx, dockerClient, heartbeatReq)
+		return nil, sendHeartbeat()
 	}, backoff.WithMaxTries(3))
 	if err != nil {
+		heartbeatClient.CloseIdleConnections()
 		var h *httpError
 		if errors.As(err, &h) {
 			if h.StatusCode == http.StatusNotFound {
@@ -863,7 +870,7 @@ func (r *Resolver) StartHeartbeat(ctx context.Context) (*StopSignal, error) {
 	time.AfterFunc(maxTime, func() { done.Stop() })
 
 	go func() {
-		defer dockerClient.Close() // skipcq: GO-S2307
+		defer heartbeatClient.CloseIdleConnections()
 		pulse := time.NewTicker(pulseInterval)
 		defer pulse.Stop()
 		defer done.Stop()
@@ -878,7 +885,7 @@ func (r *Resolver) StartHeartbeat(ctx context.Context) (*StopSignal, error) {
 				return
 			case <-pulse.C:
 				terminal.Debugf("Sending remote builder heartbeat pulse to %s...\n", heartbeatUrl)
-				err := r.heartbeatFn(ctx, dockerClient, heartbeatReq)
+				err := sendHeartbeat()
 				if err != nil {
 					if errors.Is(err, agent.ErrTunnelUnavailable) {
 						consecutiveTunnelErrors++

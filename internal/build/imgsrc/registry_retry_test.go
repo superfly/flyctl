@@ -8,9 +8,9 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/docker/docker/pkg/jsonmessage"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/v1/empty"
+	"github.com/moby/moby/api/types/jsonstream"
 )
 
 func TestRegistryBlobBadGateway(t *testing.T) {
@@ -26,7 +26,7 @@ func TestRegistryBlobBadGateway(t *testing.T) {
 		{head + ": 502", "registry.fly.io/other:deployment-01M8SCPC83KX7AFGGTSV69RDH7", false},
 		{"unexpected status from PUT request to https://registry.fly.io/v2/demo/manifests/latest: 502", tag, false},
 	} {
-		if got := registryBlobRequest(&jsonmessage.JSONError{Message: tc.message}, tc.tag); got != tc.want {
+		if got := registryBlobRequest(&jsonstream.Error{Message: tc.message}, tc.tag); got != tc.want {
 			t.Errorf("%s with %s: got %t, want %t", tc.message, tc.tag, got, tc.want)
 		}
 	}

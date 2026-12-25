@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/docker/docker/pkg/ioutils"
 	"github.com/mattn/go-colorable"
 	"github.com/spf13/cobra"
 	fly "github.com/superfly/fly-go"
@@ -21,6 +20,7 @@ import (
 	mach "github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/uiexutil"
+	"github.com/superfly/flyctl/iostreams"
 )
 
 func newImport() *cobra.Command {
@@ -220,8 +220,8 @@ func runImport(ctx context.Context) error {
 		Username: ssh.DefaultSshUsername,
 		Cmd:      resolveImportCommand(ctx),
 		Stdin:    os.Stdin,
-		Stdout:   ioutils.NewWriteCloserWrapper(colorable.NewColorableStdout(), func() error { return nil }),
-		Stderr:   ioutils.NewWriteCloserWrapper(colorable.NewColorableStderr(), func() error { return nil }),
+		Stdout:   iostreams.NopWriteCloser(colorable.NewColorableStdout()),
+		Stderr:   iostreams.NopWriteCloser(colorable.NewColorableStderr()),
 	}, machine.PrivateIP)
 	if err != nil {
 		return fmt.Errorf("failed to run ssh: %s", err)
