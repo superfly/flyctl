@@ -978,6 +978,23 @@ func blueStopVersion(m *fly.Machine) string {
 	return m.Version
 }
 
+// The API can return an exit directly or inside a monitor event.
+// Conflicting payloads and scheduled restarts both preclude cleanup.
+func blueExit(req *fly.MachineRequest) (*fly.MachineExitEvent, bool) {
+	if req == nil {
+		return nil, true
+	}
+	exit := req.ExitEvent
+	if monitor := req.MonitorEvent; monitor != nil && monitor.ExitEvent != nil {
+		if exit != nil {
+			return nil, false
+		}
+		exit = monitor.ExitEvent
+	}
+
+	return exit, exit == nil || !exit.Restarting
+}
+
 // A version can restart. Require the original event in the newest-first
 // history. Tagging and cordoning preserve state. A natural exit without a
 // stop can still be followed by an automatic restart.
@@ -990,23 +1007,27 @@ func sameBlueRun(want, current *fly.Machine) bool {
 		return false
 	}
 	// Even the listed Machine can be stopped during restart backoff.
-	sawStop := false
+	var sawStop, sawExit bool
 	for _, event := range current.Events {
 		if event == nil || event.ID == "" {
 			return false
 		}
-		// A newer exit can schedule a restart despite an older stop.
-		// Check both representations before accepting any stop evidence.
-		if req := event.Request; req != nil && (event.Type == "exit" || event.Type == "crash") {
-			if req.ExitEvent != nil && req.ExitEvent.Restarting {
-				return false
-			}
-			if monitor := req.MonitorEvent; monitor != nil && monitor.ExitEvent != nil && monitor.ExitEvent.Restarting {
-				return false
-			}
-		}
-		if event.Type == "stop" {
+		switch event.Type {
+		case "stop":
 			sawStop = true
+		case "exit", "crash":
+			// Two exits cannot establish a single uninterrupted run.
+			exit, ok := blueExit(event.Request)
+			if !ok || sawExit {
+				return false
+			}
+			sawExit = true
+			// A restart in progress can also mark its exit as requested.
+			// Only use an exit alone for a run we saw started.
+			if exit != nil && exit.RequestedStop && event.Type == "exit" && event.Status == fly.MachineStateStopped &&
+				want.State == fly.MachineStateStarted && current.State == fly.MachineStateStopped {
+				sawStop = true
+			}
 		}
 		if event.ID == want.Events[0].ID {
 			return event.Type == want.Events[0].Type && event.Status == want.State &&

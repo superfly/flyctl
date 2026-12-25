@@ -47,6 +47,8 @@ func TestBlueGreenLostStop(t *testing.T) {
 		"both deletes failed", "instance only", "legacy read", "version only", "no version", "conflicting version", "legacy lease mismatch",
 		"queued replacement", "lease lost", "lease expires", "natural exit", "crash",
 		"restart after stop", "monitor restart after stop", "late restart flag",
+		"requested exit", "requested monitor exit", "requested crash", "requested restart", "requested during restart",
+		"conflicting exit payloads", "requested after replacement", "stale requested exit", "requested before crash", "requested after restart",
 		"abort", "cancel", "deadline", "final deadline", "restart pending", "restart stopping",
 	} {
 		t.Run(scenario, func(t *testing.T) {
@@ -73,7 +75,7 @@ func TestBlueGreenLostStop(t *testing.T) {
 			case "restart pending":
 				m.State = "stopped"
 				m.Events[0] = &fly.MachineEvent{ID: "first", Type: "exit", Status: "stopped", Request: &fly.MachineRequest{ExitEvent: &fly.MachineExitEvent{Restarting: true}}}
-			case "restart stopping":
+			case "restart stopping", "requested during restart":
 				m.State = "stopping"
 				m.Events[0] = &fly.MachineEvent{ID: "first", Type: "restart", Status: "stopping"}
 			}
@@ -213,7 +215,7 @@ func TestBlueGreenLostStop(t *testing.T) {
 					}
 				}
 				switch scenario {
-				case "stopped", "stopping", "destroy refused", "crash", "sibling destroy failed", "both deletes failed", "instance only", "legacy read", "version only":
+				case "requested exit", "requested monitor exit", "stopped", "stopping", "destroy refused", "crash", "sibling destroy failed", "both deletes failed", "instance only", "legacy read", "version only":
 					if guardedFailed || siblingFailed {
 						require.ErrorIs(t, err, ErrDestroyBlueMachines)
 						if guardedFailed {
@@ -289,6 +291,31 @@ func lostStopSnapshot(ctx context.Context, scenario string, m *fly.Machine, elap
 	case "lease expires":
 		if elapsed >= 3*time.Second {
 			time.Sleep(2 * time.Second)
+		}
+	case "requested exit", "requested monitor exit", "requested crash", "requested restart", "requested during restart",
+		"conflicting exit payloads", "requested after replacement", "stale requested exit", "requested before crash", "requested after restart":
+		// No separate stop event between the exit and the original Machine.
+		current.Events = append(current.Events[:1], current.Events[2:]...)
+		exit := &fly.MachineExitEvent{RequestedStop: true}
+		event := current.Events[0]
+		event.Request = &fly.MachineRequest{ExitEvent: exit}
+		switch scenario {
+		case "requested monitor exit":
+			event.Request = &fly.MachineRequest{MonitorEvent: &fly.MachineMonitorEvent{ExitEvent: exit}}
+		case "requested crash":
+			event.Type = "crash"
+		case "requested restart":
+			exit.Restarting = true
+		case "conflicting exit payloads":
+			event.Request.MonitorEvent = &fly.MachineMonitorEvent{ExitEvent: &fly.MachineExitEvent{Restarting: true}}
+		case "requested after replacement":
+			current.Version, current.InstanceID = "v2", "v2"
+		case "requested before crash":
+			current.Events = append([]*fly.MachineEvent{{ID: "later", Type: "crash", Status: "stopped"}}, current.Events...)
+		case "requested after restart":
+			current.Events[1] = &fly.MachineEvent{ID: "restart", Type: "restart", Status: "stopping"}
+		case "stale requested exit":
+			current.Events[3] = &fly.MachineEvent{ID: "other", Type: "start", Status: "started"}
 		}
 	case "restart after stop":
 		current.Events[0].Request = &fly.MachineRequest{ExitEvent: &fly.MachineExitEvent{Restarting: true}}
