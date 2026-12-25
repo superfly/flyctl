@@ -487,9 +487,9 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 
 	// Update-only deploys remove obsolete groups without creating new ones.
 	// Count persistent Machines across all regions before applying filters.
-	persistentBefore := 0
+	survivors := 0
 	if md.updateOnly && !md.restartOnly {
-		persistentBefore = lo.CountBy(machines, persistentMachine)
+		survivors = lo.CountBy(machines, persistentMachine)
 	}
 
 	// Filtered Machines stay put, including outside the primary region.
@@ -551,11 +551,20 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 	}
 
 	md.machineSet = machine.NewMachineSet(md.flapsClient, md.io, md.app.Name, machines, true)
-	if persistentBefore > 0 {
-		removed := lo.CountBy(md.resolveProcessGroupChanges().machinesToRemove, func(lm machine.LeasableMachine) bool {
-			return persistentMachine(lm.Machine())
-		})
-		if removed == persistentBefore {
+	if md.updateOnly && !md.restartOnly {
+		// The API can return only incomplete_config for an unreachable
+		// Machine. Protect it from removal, but never rely on it surviving.
+		removing := false
+		for _, lm := range md.resolveProcessGroupChanges().machinesToRemove {
+			m := lm.Machine()
+			if mayBePersistent(m) {
+				removing = true
+				if m.Config != nil {
+					survivors--
+				}
+			}
+		}
+		if removing && survivors == 0 {
 			err := errors.New("--update-only would remove all persistent Fly Launch Machines without creating replacements")
 			hint := "Deploy the new group first with `fly deploy --process-groups NEW_GROUP` and omit `--update-only`. To scale down intentionally, use `fly scale count OLD_GROUP=0`."
 
@@ -573,8 +582,16 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 }
 
 func persistentMachine(m *fly.Machine) bool {
-	return m != nil && m.ID != "" && m.IsActive() && m.State != fly.MachineStateArchived &&
-		m.Config != nil && !m.Config.AutoDestroy && m.Config.Metadata["fly_canary"] != "true"
+	return mayBePersistent(m) && m.Config != nil
+}
+
+func mayBePersistent(m *fly.Machine) bool {
+	if m == nil || m.ID == "" || !m.IsActive() || m.State == fly.MachineStateArchived {
+		return false
+	}
+	cfg := m.GetConfig()
+
+	return cfg == nil || !cfg.AutoDestroy && cfg.Metadata["fly_canary"] != "true"
 }
 
 func (md *machineDeployment) missingProcessGroups(machines []*fly.Machine) []string {

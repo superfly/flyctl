@@ -332,6 +332,12 @@ func TestUpdateOnlyProcessGroups(t *testing.T) {
 	canary.Config.Metadata["fly_canary"], stray.Config.Metadata["fly_canary"] = "true", "true"
 	temporary := newMachine("test", "ord", "app")
 	temporary.Config.AutoDestroy = true
+	incomplete := func(m *fly.Machine) *fly.Machine {
+		copy := *m
+		copy.HostStatus = fly.HostStatusUnreachable
+		copy.IncompleteConfig, copy.Config = m.Config, nil
+		return &copy
+	}
 
 	for _, tc := range []struct {
 		name     string
@@ -341,6 +347,11 @@ func TestUpdateOnlyProcessGroups(t *testing.T) {
 	}{
 		{"rename", []*fly.Machine{old}, "", "block"},
 		{"stopped old group", []*fly.Machine{stoppedOld}, "", "block"},
+		{"unreachable old group", []*fly.Machine{incomplete(old)}, "", "block"},
+		{"unreachable stopped group", []*fly.Machine{incomplete(stoppedOld)}, "", "block"},
+		{"unconfirmed survivor", []*fly.Machine{old, incomplete(app)}, "old", "block"},
+		{"confirmed survivor", []*fly.Machine{incomplete(old), app}, "old", "remove"},
+		{"unreachable leftover canary", []*fly.Machine{incomplete(stray)}, "", "remove"},
 		{"unknown region", []*fly.Machine{newMachine("old", "", "old")}, "", "block"},
 		{"multiple obsolete Machines", []*fly.Machine{old, stoppedOld}, "", "block"},
 		{"temporary canary", []*fly.Machine{old, canary}, "", "block"},
