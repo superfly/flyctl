@@ -23,6 +23,7 @@ import (
 	"github.com/superfly/flyctl/internal/buildinfo"
 	"github.com/superfly/flyctl/internal/flag/flagctx"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/prompt"
@@ -640,6 +641,7 @@ func TestValidateVolumeConfigVolumeNotInConfig(t *testing.T) {
 		err := run(t, false)
 		require.ErrorIs(t, err, prompt.ErrNonInteractive)
 		require.ErrorContains(t, err, "[mounts]")
+		require.True(t, flyerr.IsExpected(err))
 	})
 
 	t.Run("--yes confirms", func(t *testing.T) {
