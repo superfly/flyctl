@@ -1,0 +1,275 @@
+package deploy
+
+import (
+	"context"
+	"errors"
+	"net/http"
+	"strings"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	fly "github.com/superfly/fly-go"
+	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/mock"
+	"golang.org/x/net/http2"
+)
+
+// Only the affected Machine goes through the real stop transport.
+type lostStopClient struct {
+	*mockFlapsClient
+	app   *flaps.App
+	api   *flaps.Client
+	lease *fly.MachineLease
+}
+
+func (c *lostStopClient) FindLease(context.Context, string, string) (*fly.MachineLease, error) {
+	return c.lease, nil
+}
+
+func (c *lostStopClient) Stop(ctx context.Context, app string, in fly.StopMachineInput, nonce string) error {
+	if in.ID == "1" {
+		if c.lease.Data.Nonce == "" {
+			c.lease.Data.Nonce = nonce
+		}
+		return c.api.Stop(ctx, c.app.Name, in, nonce)
+	}
+
+	return c.mockFlapsClient.Stop(ctx, app, in, nonce)
+}
+
+func TestBlueGreenLostStop(t *testing.T) {
+	for _, scenario := range []string{
+		"started", "stopped", "stopping", "replaced", "restarted", "missing history",
+		"late restart", "host unavailable", "sibling wait failed", "destroy refused",
+		"queued replacement", "lease lost", "lease expires", "natural exit", "crash",
+		"abort", "cancel", "deadline", "final deadline", "restart pending", "restart stopping",
+	} {
+		t.Run(scenario, func(t *testing.T) {
+			c := &lostStopClient{mockFlapsClient: &mockFlapsClient{nextMachineID: 2, leases: map[string]struct{}{"3": {}, "4": {}}}}
+			bg := newBlueGreenStrategy(c, 2)
+			bg.timeout = 5 * time.Minute
+			// A network substring in the URL must not trigger another POST.
+			if scenario == "stopped" {
+				bg.app.Name = "geofly"
+			}
+			c.app = bg.app
+			bg.appConfig.AppName = bg.app.Name
+			var out blueGreenOutputBuffer
+			bg.io.ErrOut = &out
+			blue := bg.blueMachines[0].leasableMachine
+			m := blue.Machine()
+			m.State, m.Version, m.InstanceID = "started", "v1", "v1"
+			m.Events = []*fly.MachineEvent{{ID: "first", Type: "start", Status: "started"}}
+			switch scenario {
+			case "restart pending":
+				m.State = "stopped"
+				m.Events[0] = &fly.MachineEvent{ID: "first", Type: "exit", Status: "stopped", Request: &fly.MachineRequest{ExitEvent: &fly.MachineExitEvent{Restarting: true}}}
+			case "restart stopping":
+				m.State = "stopping"
+				m.Events[0] = &fly.MachineEvent{ID: "first", Type: "restart", Status: "stopping"}
+			}
+			require.NoError(t, blue.AcquireLease(t.Context(), time.Hour))
+			if scenario == "queued replacement" {
+				bg.maxConcurrent = 1
+				bg.blueMachines[0], bg.blueMachines[1] = bg.blueMachines[1], bg.blueMachines[0]
+				c.destroyFunc = func(id string) error {
+					if id == "2" {
+						time.Sleep(5 * time.Second)
+					}
+					return nil
+				}
+			}
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				bg.aborted = make(chan struct{})
+				if scenario == "deadline" || scenario == "final deadline" {
+					bg.timeout = 5 * time.Second
+				}
+				c.lease = &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Version: "v1", ExpiresAt: time.Now().Add(time.Hour).Unix()}}
+				if scenario == "lease lost" {
+					c.lease.Data.Nonce = "another"
+				}
+				if scenario == "lease expires" {
+					c.lease.Data.ExpiresAt = time.Now().Add(4 * time.Second).Unix()
+				}
+				var start time.Time
+				posts := 0
+				api, err := flaps.NewWithOptions(t.Context(), flaps.NewClientOpts{Transport: updateOutcomeRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					if r.Method != http.MethodPost || !strings.HasSuffix(r.URL.Path, "/machines/1/stop") {
+						t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					}
+					posts++
+					start = time.Now()
+
+					return nil, http2.StreamError{StreamID: 1, Code: http2.ErrCodeInternal, Cause: errors.New("received from peer")}
+				})})
+				require.NoError(t, err)
+				c.api = api
+				c.GetFunc = func(ctx context.Context, _, id string) (*fly.Machine, error) {
+					if id != m.ID {
+						return (&mockFlapsClient{}).Get(ctx, "", id)
+					}
+					if start.IsZero() {
+						return m, nil // pre-stop host refresh
+					}
+					if !strings.Contains(out.String(), "fly machine status -a "+bg.app.Name+" 1") {
+						t.Error("missing inspection guidance before observation")
+					}
+
+					return lostStopSnapshot(ctx, scenario, m, time.Since(start), bg.aborted, cancel)
+				}
+				if scenario == "destroy refused" {
+					c.destroyFunc = func(id string) error {
+						if id == "1" {
+							return &flaps.FlapsError{ResponseStatusCode: 408, OriginalError: errors.New("lost destroy response")}
+						}
+						return nil
+					}
+				}
+				waits := &mock.FlapsClient{WaitFunc: func(ctx context.Context, _, id string, _ ...flaps.WaitOption) error {
+					switch id {
+					case "1":
+						if scenario == "started" {
+							<-ctx.Done()
+							return ctx.Err()
+						}
+					case "2":
+						select {
+						case <-ctx.Done():
+							return ctx.Err()
+						case <-time.After(3 * time.Second):
+						}
+						if scenario == "sibling wait failed" {
+							return &flaps.FlapsError{ResponseStatusCode: 400, OriginalError: errors.New("invalid wait")}
+						}
+					}
+
+					return nil
+				}}
+				err = bg.Deploy(flapsutil.NewContextWithClient(ctx, waits))
+				t.Log(time.Since(start), err)
+				require.Equal(t, 1, posts)
+				require.Equal(t, []string{"2"}, c.stopped)
+				switch scenario {
+				case "cancel":
+					require.ErrorIs(t, err, context.Canceled)
+				case "abort":
+					require.ErrorIs(t, err, ErrAborted)
+				case "deadline":
+					require.ErrorIs(t, err, ErrWaitTimeout)
+					require.Equal(t, bg.timeout, time.Since(start))
+				case "final deadline":
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+					require.Equal(t, bg.timeout, time.Since(start))
+				default:
+					require.GreaterOrEqual(t, time.Since(start), 3*time.Second)
+				}
+				if err != nil {
+					require.NoError(t, bg.Rollback(t.Context(), err))
+					require.NotContains(t, out.String(), "--force")
+				}
+				var ids []string
+				for _, call := range c.destroyCalls {
+					ids = append(ids, call.input.ID)
+					if call.input.ID == "1" {
+						require.False(t, call.input.Kill)
+						require.NotEmpty(t, call.nonce)
+					}
+				}
+				switch scenario {
+				case "stopped", "stopping", "destroy refused", "crash":
+					if scenario == "destroy refused" {
+						require.ErrorContains(t, err, "lost destroy response")
+					} else {
+						require.NoError(t, err)
+					}
+					require.ElementsMatch(t, []string{"1", "2"}, ids)
+					if scenario == "stopping" {
+						require.GreaterOrEqual(t, time.Since(start), 71*time.Second)
+					}
+				default:
+					switch scenario {
+					case "late restart", "queued replacement", "lease expires", "lease lost", "final deadline":
+						require.ErrorIs(t, err, ErrDestroyBlueMachines)
+						require.Equal(t, []string{"2"}, ids)
+					default:
+						require.Empty(t, ids)
+						require.ErrorIs(t, err, ErrWaitForStoppedState)
+					}
+					var reset http2.StreamError
+					require.ErrorAs(t, err, &reset)
+					require.ErrorContains(t, err, "machine 1")
+					require.ErrorContains(t, err, "INTERNAL_ERROR")
+					require.Less(t, time.Since(start), 30*time.Second)
+				}
+			})
+		})
+	}
+}
+
+func lostStopSnapshot(ctx context.Context, scenario string, m *fly.Machine, elapsed time.Duration, aborted chan struct{}, cancel context.CancelFunc) (*fly.Machine, error) {
+	current := *m
+	current.State = "stopped"
+	stop := &fly.MachineEvent{ID: "stop", Type: "stop", Status: "stopping"}
+	current.Events = []*fly.MachineEvent{
+		{ID: "end", Type: "exit", Status: "stopped"}, stop,
+		{ID: "cordon", Type: "cordon", Status: m.State},
+		{ID: "tag", Type: "metadata_update", Status: m.State}, m.Events[0],
+	}
+	switch scenario {
+	case "abort", "cancel", "deadline":
+		if scenario == "abort" {
+			close(aborted)
+		}
+		if scenario == "cancel" {
+			cancel()
+		}
+		<-ctx.Done()
+
+		return nil, ctx.Err()
+	case "final deadline":
+		if elapsed >= 3*time.Second {
+			<-ctx.Done()
+			return nil, ctx.Err()
+		}
+	case "started", "sibling wait failed":
+		return m, nil
+	case "stopping":
+		if elapsed < 71*time.Second {
+			current.State = "stopping"
+			current.Events = current.Events[1:]
+		}
+	case "late restart":
+		if elapsed >= 3*time.Second {
+			return m, nil
+		}
+	case "queued replacement":
+		if elapsed >= 8*time.Second {
+			current.Version, current.InstanceID = "v2", "v2"
+		}
+	case "lease expires":
+		if elapsed >= 3*time.Second {
+			time.Sleep(2 * time.Second)
+		}
+	case "restart pending":
+		current.Events = current.Events[2:]
+	case "restart stopping", "natural exit":
+		current.Events = append(current.Events[:1], current.Events[2:]...)
+	case "crash":
+		current.Events[0].Type = "crash"
+	case "restarted":
+		current.Events[2] = &fly.MachineEvent{ID: "new", Type: "restart", Status: "starting"}
+	case "missing history":
+		current.Events = nil
+	case "host unavailable":
+		current.HostStatus = fly.HostStatusUnreachable
+	case "replaced":
+		current.Version, current.InstanceID = "v2", "v2"
+	}
+
+	return &current, nil
+}
