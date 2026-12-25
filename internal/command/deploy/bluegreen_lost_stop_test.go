@@ -3,6 +3,8 @@ package deploy
 import (
 	"context"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
@@ -13,6 +15,7 @@ import (
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/mock"
 	"golang.org/x/net/http2"
 )
@@ -378,4 +381,72 @@ func lostStopSnapshot(ctx context.Context, scenario string, m *fly.Machine, elap
 	}
 
 	return &current, nil
+}
+
+// Exercise the real DELETE transport with a verified, stopped Machine.
+// A queued request must not be allowed to outlive the lease we checked.
+func TestBlueGreenLostStopDeleteDeadline(t *testing.T) {
+	for _, tc := range []struct {
+		name                   string
+		lease, budget, elapsed time.Duration
+		deletes                int
+	}{
+		{"lease nearly expired", time.Second, time.Minute, 0, 0},
+		{"lease expires first", 5 * time.Second, time.Minute, 4 * time.Second, 1},
+		{"shared deadline first", time.Minute, 3 * time.Second, 3 * time.Second, 1},
+		{"abort during delete", time.Minute, time.Minute, 0, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bg := newBlueGreenStrategy(&mockFlapsClient{}, 1)
+			defer bg.ctrlcHook.Done()
+			synctest.Test(t, func(t *testing.T) {
+				bg.aborted = make(chan struct{})
+				start := time.Now()
+				deletes := 0
+				api, err := flaps.NewWithOptions(t.Context(), flaps.NewClientOpts{Transport: updateOutcomeRoundTripFunc(func(r *http.Request) (*http.Response, error) {
+					var body string
+					switch {
+					case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/1/lease"):
+						body = fmt.Sprintf(`{"status":"success","data":{"nonce":"held","version":"v1","expires_at":%d}}`, start.Add(tc.lease).Unix())
+					case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/1"):
+						body = `{"id":"1","version":"v1","state":"stopped","host_status":"ok","events":[{"id":"end","type":"stop","status":"stopped"},{"id":"first","type":"start","status":"started"}]}`
+					case r.Method == http.MethodDelete:
+						deletes++
+						if nonce := r.Header[flaps.NonceHeader]; len(nonce) != 1 || nonce[0] != "held" || r.URL.Query().Get("kill") != "false" {
+							t.Error("expected a leased, non-forced delete")
+						}
+						if tc.name == "abort during delete" {
+							close(bg.aborted)
+						}
+						select {
+						case <-r.Context().Done():
+							return nil, r.Context().Err()
+						case <-time.After(2 * time.Minute):
+							return nil, errors.New("delete still pending past lease expiry")
+						}
+					default:
+						return nil, fmt.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+					}
+
+					return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+				})})
+				require.NoError(t, err)
+				bg.flaps = api
+				m := &fly.Machine{ID: "1", State: "started", Version: "v1", LeaseNonce: "held", Events: []*fly.MachineEvent{{ID: "first", Type: "start", Status: "started"}}}
+				lm := machine.NewLeasableMachine(api, bg.io, bg.app.Name, m, false)
+				bg.blueMachines[0].leasableMachine = lm
+				bg.stopDeadline = start.Add(tc.budget)
+				bg.stopErrors = map[string]error{"1": errors.New("lost stop response")}
+				err = bg.DestroyBlueMachines(t.Context())
+				if tc.name == "abort during delete" {
+					require.ErrorIs(t, err, ErrAborted)
+				} else {
+					require.ErrorIs(t, err, context.DeadlineExceeded)
+				}
+				require.Equal(t, tc.deletes, deletes)
+				require.Equal(t, tc.elapsed, time.Since(start))
+				require.Contains(t, bg.stopErrors, "1")
+			})
+		})
+	}
 }

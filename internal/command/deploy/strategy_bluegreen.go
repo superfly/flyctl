@@ -1196,41 +1196,36 @@ func (bg *blueGreen) WaitForBlueMachinesToBeStopped(ctx context.Context) (retErr
 
 // Recheck in the destroy worker: siblings may have spent the remaining
 // wait budget or outlasted our lease while this Machine was queued.
-func (bg *blueGreen) verifyBlueStop(ctx context.Context, lm machine.LeasableMachine) error {
-	deadline := time.Now().Add(10 * time.Second)
-	if bg.stopDeadline.Before(deadline) {
-		deadline = bg.stopDeadline
-	}
-	ctx, cancel := context.WithDeadline(ctx, deadline)
+func (bg *blueGreen) verifyBlueStop(ctx context.Context, lm machine.LeasableMachine) (time.Time, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	go bg.cancelOnAbort(ctx, cancel)
 
 	if err := ctx.Err(); err != nil {
-		return err
+		return time.Time{}, err
 	}
 	// VerifyLease requires a populated Version. Check the live lease
 	// against the same version used for observation, including legacy reads.
 	m := lm.Machine()
 	lease, err := bg.flaps.FindLease(ctx, bg.app.Name, m.ID)
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
 	if lease == nil || lease.Status != "success" || lease.Data == nil || !lm.OwnsLease(lease.Data.Nonce) ||
 		lease.Data.Version == "" || lease.Data.Version != blueStopVersion(m) {
-		return errors.New("lease or machine version changed")
+		return time.Time{}, errors.New("lease or machine version changed")
 	}
 	current, err := bg.flaps.Get(ctx, bg.app.Name, m.ID)
 	if err != nil {
-		return err
+		return time.Time{}, err
 	}
-	if !time.Now().Before(deadline) {
-		return context.DeadlineExceeded
+	if deadline, _ := ctx.Deadline(); !time.Now().Before(deadline) {
+		return time.Time{}, context.DeadlineExceeded
 	}
 	if !sameBlueRun(m, current) || current.State != fly.MachineStateStopped || lease.Data.ExpiresAt <= time.Now().Unix() {
-		return errors.New("could not confirm a stopped machine under the original lease")
+		return time.Time{}, errors.New("could not confirm a stopped machine under the original lease")
 	}
 
-	return ctx.Err()
+	return time.Unix(lease.Data.ExpiresAt, 0), ctx.Err()
 }
 
 func (bg *blueGreen) DestroyBlueMachines(ctx context.Context) error {
@@ -1254,15 +1249,29 @@ func (bg *blueGreen) DestroyBlueMachines(ctx context.Context) error {
 			// Machine that starts again must be allowed to refuse deletion.
 			lm := gm.leasableMachine
 			if cause := bg.stopErrors[lm.Machine().ID]; cause != nil {
-				err := bg.verifyBlueStop(ctx, lm)
+				cleanup, cancel := context.WithDeadline(ctx, bg.stopDeadline)
+				defer cancel()
+				go bg.cancelOnAbort(cleanup, cancel)
+				expires, err := bg.verifyBlueStop(cleanup, lm)
 				if bg.isAborted() {
 					return errors.Join(ErrAborted, cause)
 				}
 				if err != nil {
 					return fmt.Errorf("%w (cleanup skipped: %w)", cause, err)
 				}
-				if err := lm.Destroy(fly.WithoutHTTPRetries(ctx), false); err != nil {
+				// An expired nonce does not prevent deletion. As in canary
+				// cleanup, leave a second of margin on the verified lease.
+				remove, stop := context.WithDeadline(fly.WithoutHTTPRetries(cleanup), expires.Add(-time.Second))
+				defer stop()
+				if err := remove.Err(); err != nil {
+					return fmt.Errorf("%w (cleanup skipped: %w)", cause, err)
+				}
+				if err := lm.Destroy(remove, false); err != nil {
 					if !isFlapsNotFound(err) {
+						if bg.isAborted() {
+							err = errors.Join(err, ErrAborted)
+						}
+
 						return fmt.Errorf("could not remove stopped machine %s: %w", lm.Machine().ID, err)
 					}
 					lm.MarkDestroyed()
