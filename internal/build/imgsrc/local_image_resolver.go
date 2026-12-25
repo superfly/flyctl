@@ -113,6 +113,7 @@ func (*localImageResolver) Run(ctx context.Context, dockerFactory *dockerClientF
 			return nil, "", err
 		}
 
+		pushedImage.PushedLocalImage = true
 		cmdfmt.PrintDone(streams.ErrOut, "Pushing image done")
 	}
 

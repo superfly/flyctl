@@ -313,7 +313,7 @@ func fetchImageRef(ctx context.Context, cfg *appconfig.Config) (ref string, err 
 
 // configForImage names the --image value in a copy of a config that already sets
 // an image. Otherwise the release stores the old one and later deploys restore it.
-func configForImage(ctx context.Context, cfg *appconfig.Config, app *flaps.App, img *imgsrc.DeploymentImage) *appconfig.Config {
+func configForImage(ctx context.Context, cfg *appconfig.Config, img *imgsrc.DeploymentImage) *appconfig.Config {
 	ref := flag.GetString(ctx, "image")
 	if ref == "" || cfg.Build == nil || cfg.Build.Image == "" || cfg.Build.Image == ref {
 		return cfg
@@ -325,7 +325,7 @@ func configForImage(ctx context.Context, cfg *appconfig.Config, app *flaps.App, 
 		}
 	}
 	// An image from local Docker can only be deployed again as pushed.
-	if appImage(ctx, app.Name, img.Tag) != nil {
+	if img.PushedLocalImage {
 		ref = cmp.Or(img.ImagePin(), img.Tag)
 	}
 	updated, build := *cfg, *cfg.Build

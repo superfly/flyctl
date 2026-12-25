@@ -772,7 +772,7 @@ func TestDeployImageInStoredConfig(t *testing.T) {
 		oldImage = "docker.io/example/web:1"
 		newImage = "docker.io/example/web:2@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 		resolved = "docker-hub-mirror.fly.io/example/web:2"
-		pushed   = "registry.fly.io/sample:deployment-1"
+		pushed   = "custom.example/sample:deployment-1"
 	)
 	compose := &appconfig.BuildCompose{File: "compose.yml"}
 	for _, tc := range []struct {
@@ -834,7 +834,8 @@ func TestDeployImageInStoredConfig(t *testing.T) {
 				}
 				cmd := New()
 				require.NoError(t, cmd.ParseFlags(flags))
-				err = deployToMachines(flagctx.NewContext(ctx, cmd.Flags()), cfg, app, &imgsrc.DeploymentImage{Tag: tc.image})
+				img := &imgsrc.DeploymentImage{Tag: tc.image, PushedLocalImage: tc.image == pushed}
+				err = deployToMachines(flagctx.NewContext(ctx, cmd.Flags()), cfg, app, img)
 				if manifest {
 					require.NoError(t, err)
 					saved, manifestErr := manifestFromFile("deploy.json")
