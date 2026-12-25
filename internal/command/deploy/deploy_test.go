@@ -765,3 +765,99 @@ func TestDeploySizeAndRegionFlagsThroughManifest(t *testing.T) {
 		})
 	}
 }
+
+func TestDeployImageInStoredConfig(t *testing.T) {
+	makeTerminalLoggerQuiet(t)
+	const (
+		oldImage = "docker.io/example/web:1"
+		newImage = "docker.io/example/web:2@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		resolved = "docker-hub-mirror.fly.io/example/web:2"
+		pushed   = "custom.example/sample:deployment-1"
+	)
+	compose := &appconfig.BuildCompose{File: "compose.yml"}
+	for _, tc := range []struct {
+		name        string
+		build       *appconfig.Build
+		flags       []string
+		image, want string
+	}{
+		{"image", &appconfig.Build{Image: oldImage}, []string{"--image", newImage}, resolved, newImage},
+		{"compose", &appconfig.Build{Image: oldImage, Compose: compose}, []string{"--image", newImage}, resolved, newImage},
+		{"local Docker image", &appconfig.Build{Image: oldImage}, []string{"--image", "web:dev"}, pushed, pushed},
+		{"same local Docker image", &appconfig.Build{Image: "web:dev"}, []string{"--image", "web:dev"}, pushed, "web:dev"},
+		{"no flag", &appconfig.Build{Image: oldImage}, nil, resolved, oldImage},
+		{"no build", nil, []string{"--image", newImage}, resolved, ""},
+		{"dockerfile", &appconfig.Build{Dockerfile: "Dockerfile"}, []string{"--image", newImage}, resolved, ""},
+		{"process group", &appconfig.Build{Image: oldImage}, []string{"--image", newImage, "--process-groups", "app"}, resolved, oldImage},
+		{"region", &appconfig.Build{Image: oldImage}, []string{"--image", newImage, "--regions", "iad"}, resolved, oldImage},
+		{"other regions", &appconfig.Build{Image: oldImage}, []string{"--image", newImage, "--exclude-regions", "iad"}, resolved, oldImage},
+		{"machine", &appconfig.Build{Image: oldImage}, []string{"--image", newImage, "--only-machines", "m1"}, resolved, oldImage},
+		{"other machines", &appconfig.Build{Image: oldImage}, []string{"--image", newImage, "--exclude-machines", "m1"}, resolved, oldImage},
+	} {
+		for _, manifest := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/manifest=%t", tc.name, manifest), func(t *testing.T) {
+				t.Chdir(t.TempDir())
+				require.NoError(t, os.WriteFile("compose.yml", []byte("services:\n  app: {image: '"+oldImage+"'}\n"), 0o600))
+				server := inmem.NewServer()
+				server.CreateApp(&fly.App{Name: "sample", Organization: fly.Organization{Slug: "my-org"}})
+				client := server.FlapsClient("sample")
+				ios, _, _, _ := iostreams.Test()
+				ctx := iostreams.NewContext(t.Context(), ios)
+				ctx = config.NewContext(ctx, &config.Config{Tokens: tokens.Parse("test-token"), RegistryHost: "registry.fly.io"})
+				ctx = flapsutil.NewContextWithClient(ctx, client)
+				errStop := errors.New("release recorded")
+				var release uiex.CreateReleaseRequest
+				ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
+					CreateReleaseFunc: func(_ context.Context, req uiex.CreateReleaseRequest) (*uiex.Release, error) {
+						release = req
+
+						return nil, errStop
+					},
+				})
+				ctx = flyutil.NewContextWithClient(ctx, &mock.Client{GenqClientFunc: func() graphql.Client {
+					return mock.GraphQLClient(func(_ context.Context, _ *graphql.Request, resp *graphql.Response) error {
+						definition, err := json.Marshal(release.Definition)
+						require.NoError(t, err)
+
+						return json.Unmarshal(fmt.Appendf(nil, `{"app":{"currentReleaseUnprocessed":{"configDefinition":%s}}}`, definition), resp.Data)
+					})
+				}})
+				app, err := client.GetApp(ctx, "sample")
+				require.NoError(t, err)
+				cfg := &appconfig.Config{AppName: "sample", Build: tc.build}
+				before, err := json.Marshal(cfg)
+				require.NoError(t, err)
+
+				flags := append([]string{"--deploy-retries", "0", "--no-public-ips"}, tc.flags...)
+				if manifest {
+					flags = append(flags, "--export-manifest", "deploy.json")
+				}
+				cmd := New()
+				require.NoError(t, cmd.ParseFlags(flags))
+				img := &imgsrc.DeploymentImage{Tag: tc.image, PushedLocalImage: tc.image == pushed}
+				err = deployToMachines(flagctx.NewContext(ctx, cmd.Flags()), cfg, app, img)
+				if manifest {
+					require.NoError(t, err)
+					saved, manifestErr := manifestFromFile("deploy.json")
+					require.NoError(t, manifestErr)
+					err = deployFromManifest(flagctx.NewContext(ctx, New().Flags()), saved)
+				}
+				require.ErrorIs(t, err, errStop)
+				require.Equal(t, tc.image, release.Image)
+				after, err := json.Marshal(cfg)
+				require.NoError(t, err)
+				require.JSONEq(t, string(before), string(after))
+
+				stored, err := appconfig.FromRemoteApp(ctx, "sample")
+				require.NoError(t, err)
+				want := tc.build
+				if want != nil {
+					build := *want
+					build.Image = tc.want
+					want = &build
+				}
+				require.Equal(t, want, stored.Build)
+			})
+		}
+	}
+}

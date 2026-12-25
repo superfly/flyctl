@@ -664,6 +664,7 @@ func deployToMachines(
 
 	ctx, span := tracing.GetTracer().Start(ctx, "deploy_to_machines")
 	defer span.End()
+	cfg = configForImage(ctx, cfg, img)
 	// It's important to push appConfig into context because MachineDeployment will fetch it from there
 	ctx = appconfig.WithConfig(ctx, cfg)
 
