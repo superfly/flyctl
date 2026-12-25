@@ -506,6 +506,41 @@ func interruptReplacementLookup(t *testing.T, client *mock.FlapsClient, volume b
 	}
 }
 
+func TestDeprecatedRegionInterruptedGroup(t *testing.T) {
+	for _, lookup := range []string{"regions", "volumes"} {
+		for _, cause := range []error{errors.New("update failed"), &unrecoverableError{err: errors.New("machine check failed")}} {
+			t.Run(lookup+"/"+cause.Error(), func(t *testing.T) {
+				md := testMachineDeploymentForSetMachines(t, "rolling", nil, nil)
+				client := md.flapsClient.(*mock.FlapsClient)
+				owner, cancel := context.WithCancelCause(t.Context())
+				defer cancel(nil)
+				client.GetRegionsFunc = func(context.Context) (*flaps.RegionData, error) {
+					if lookup == "regions" {
+						cancel(cause)
+						return nil, context.Canceled
+					}
+					return deprecatedRegions, nil
+				}
+				client.GetVolumesFunc = func(context.Context, string) ([]fly.Volume, error) {
+					if lookup == "volumes" {
+						cancel(cause)
+						return nil, context.Canceled
+					}
+					return nil, nil
+				}
+				require.ErrorIs(t, md.checkReplacementRegion(owner, "a", "xyz"), context.Canceled)
+				// A different group may finish first and determine whether the
+				// deployment retries. It must report the original failure.
+				err := md.checkReplacementRegion(t.Context(), "b", "xyz")
+				require.ErrorIs(t, err, cause)
+				require.NotErrorIs(t, err, context.Canceled)
+				var fatal *unrecoverableError
+				require.Equal(t, errors.As(cause, &fatal), errors.As(err, &fatal))
+			})
+		}
+	}
+}
+
 func TestDeprecatedRegionConcurrentReplacements(t *testing.T) {
 	md := testMachineDeploymentForSetMachines(t, "immediate", nil, nil)
 	client := md.flapsClient.(*mock.FlapsClient)

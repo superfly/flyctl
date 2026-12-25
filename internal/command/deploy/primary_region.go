@@ -95,7 +95,12 @@ func (md *machineDeployment) loadRegions(ctx context.Context) {
 // Machine we need either an open region or evidence that a resource stays.
 func (md *machineDeployment) checkRegion(ctx context.Context, region string, removing bool) (bool, error) {
 	if removing {
-		md.replacements.regions.Do(func() { md.loadRegions(ctx) })
+		md.replacements.regions.Do(func() {
+			md.loadRegions(ctx)
+			if md.inventoryRegions == nil {
+				md.replacements.regionCause = context.Cause(ctx)
+			}
+		})
 	} else {
 		md.loadRegions(ctx)
 	}
@@ -148,6 +153,8 @@ func (md *machineDeployment) hasRegionalVolume(ctx context.Context, region strin
 		defer cancel()
 		if volumes, err := md.flapsClient.GetVolumes(lookup, md.app.Name); err == nil {
 			md.volumeRegions = createdVolumeRegions(volumes)
+		} else {
+			md.replacements.volumeCause = context.Cause(ctx)
 		}
 	})
 
@@ -249,9 +256,10 @@ func (peers regionalPeers) updated(previous, current *fly.Machine) {
 // Workers share inventory lookups within one attempt. After they join, a
 // fresh batch can retry interrupted reads while keeping successful results.
 type replacementBatch struct {
-	regions, volumes sync.Once
-	mu               sync.Mutex
-	peers            regionalPeers
+	regions, volumes         sync.Once
+	regionCause, volumeCause error
+	mu                       sync.Mutex
+	peers                    regionalPeers
 }
 
 func (md *machineDeployment) beginReplacementBatch(live map[string]*fly.Machine) {
@@ -302,16 +310,22 @@ func (md *machineDeployment) checkReplacementRegion(ctx context.Context, id, reg
 		return ctx.Err()
 	}
 	deprecated, err := md.checkRegion(ctx, region, true)
-	if err == nil && !deprecated {
+	if ctx.Err() != nil || (err == nil && !deprecated) {
 		return ctx.Err()
 	}
-	if ctx.Err() == nil && len(md.retainedMachines)+len(peers) > 0 {
+	if len(md.retainedMachines)+len(peers) > 0 {
 		scoped := requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID))
 		lookup, cancel := context.WithTimeout(fly.WithoutHTTPRetries(scoped), 2*time.Second)
 		defer cancel()
 		if peers.confirm(lookup, md, id, region) || md.retainedMachines.confirm(lookup, md, id, region) || ctx.Err() != nil {
 			return ctx.Err()
 		}
+	}
+	// Both Once calls completed. Another group can cancel a shared lookup
+	// and finish after us. Preserve its error so recovery makes the same
+	// retry decision whichever group finishes first.
+	if cause := errors.Join(md.replacements.regionCause, md.replacements.volumeCause); cause != nil {
+		return fmt.Errorf("could not verify whether region %s accepts new Machines: %w", region, cause)
 	}
 	if err != nil {
 		return &unrecoverableError{err: err}
