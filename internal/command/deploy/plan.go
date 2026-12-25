@@ -450,6 +450,7 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 		}
 		// Rebuild before each parallel batch. A sibling may have disappeared
 		// during recovery, or its refreshed config may now require detachment.
+		md.refreshRetainedMachines(oldMachines)
 		md.createFirstByRegion = make(map[string]string)
 		for _, pair := range machineTuples {
 			if pair.oldMachine != nil && pair.oldMachine.LeaseNonce != "" && pair.newMachine != nil {
@@ -617,6 +618,16 @@ func (e *missingLeaseTargetError) Unwrap() error {
 func (md *machineDeployment) updateProcessGroup(ctx context.Context, machineTuples []machinePairing, machineLogger *MachineLogger, poolSize int) error {
 	ctx, span := tracing.GetTracer().Start(ctx, "update_process_group")
 	defer span.End()
+
+	if poolSize == 1 && len(machineTuples) > 1 && md.strategy == "rolling" {
+		peers := make(regionalPeers)
+		for _, pair := range machineTuples {
+			if m := pair.oldMachine; m != nil && m.LeaseNonce != "" && pair.newMachine != nil {
+				peers.record(m)
+			}
+		}
+		ctx = context.WithValue(ctx, rollingPeersKey{}, peers)
+	}
 
 	group, gCtx := errgroup.WithContext(ctx)
 	group.SetLimit(poolSize)
@@ -1067,6 +1078,9 @@ func (md *machineDeployment) updateMachineWChecks(ctx context.Context, oldMachin
 	}
 
 	md.updateProgress.Store(plannedID, appliedUpdate{version: machine.Version})
+	if peers, ok := ctx.Value(rollingPeersKey{}).(regionalPeers); ok {
+		peers.updated(oldMachine, machine)
+	}
 	checkErr := md.checkUpdatedMachine(ctx, oldMachine, machine, skipLaunch, launchBasisState, sl, io, healthcheckResult)
 	if lease != nil {
 		// A fallback create owns this lease only for its readiness checks.

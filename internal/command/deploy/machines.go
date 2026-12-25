@@ -164,7 +164,7 @@ type machineDeployment struct {
 	releaseCommandMachine machine.MachineSet
 	availableVolumeCounts map[string]map[string]int
 	inventoryRegions      *flaps.RegionData
-	retainedRegions       map[string]bool
+	retainedMachines      regionalPeers
 	createFirstByRegion   map[string]string
 	volumeRegions         map[string]bool
 	replacementRegions    sync.Once
@@ -493,7 +493,7 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 	}
 
 	// Filtered Machines stay put, including outside the primary region.
-	md.retainedRegions = nil
+	md.retainedMachines = nil
 	filtersApplied := map[string]struct{}{}
 	machines = slices.DeleteFunc(machines, func(m *fly.Machine) bool {
 		filtered := md.machineFilteredFromDeployment(m, filtersApplied)

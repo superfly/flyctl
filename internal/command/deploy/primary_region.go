@@ -21,7 +21,7 @@ import (
 // resources there, even in another app. Only the create can settle that.
 func (md *machineDeployment) checkPrimaryRegion(ctx context.Context) error {
 	region := flag.NormalizeRegion(md.appConfig.PrimaryRegion)
-	if md.restartOnly || ctx.Value(deploycontext.IsFirstLaunchKey) == true || md.retainedRegions[region] || md.volumeRegions[region] {
+	if md.restartOnly || ctx.Value(deploycontext.IsFirstLaunchKey) == true || md.volumeRegions[region] {
 		return nil
 	}
 	if len(region) != 3 || region == "any" || region == "usa" {
@@ -38,6 +38,9 @@ func (md *machineDeployment) checkPrimaryRegion(ctx context.Context) error {
 	}
 
 	// Don't warn when we already know of a resource that will stay there.
+	if md.retainedMachines.hasPeer("", region) {
+		return nil
+	}
 	for _, lm := range md.machineSet.GetMachines() {
 		m := lm.Machine()
 		if m.Region == region && persistentMachine(m) && diff.groupsToRemove[m.ProcessGroup()] == 0 {
@@ -151,18 +154,87 @@ func (md *machineDeployment) hasRegionalVolume(ctx context.Context, region strin
 
 const replacementRegionAdvice = "Changing `--primary-region` won't move existing Machines. Use `fly status` to check their regions and `fly platform regions` to choose a destination. Migrate the affected Machines and any volumes before retrying."
 
+type retainedMachine struct {
+	region string
+	verify bool
+}
+
+type regionalPeers map[string]retainedMachine
+
+func (peers regionalPeers) record(m *fly.Machine) {
+	if persistentMachine(m) && m.Region != "" {
+		peers[m.ID] = retainedMachine{region: m.Region}
+	}
+}
+
+func (peers regionalPeers) hasPeer(target, region string) bool {
+	for id, peer := range peers {
+		if id != target && !peer.verify && peer.region == region {
+			return true
+		}
+	}
+
+	return false
+}
+
 func (md *machineDeployment) retainMachineRegion(m *fly.Machine) {
-	if !persistentMachine(m) || m.Region == "" {
-		return
+	if md.retainedMachines == nil {
+		md.retainedMachines = make(regionalPeers)
 	}
-	if md.retainedRegions == nil {
-		md.retainedRegions = make(map[string]bool)
+	md.retainedMachines.record(m)
+}
+
+// Only the Machines excluded from updates and successful group launches
+// qualify. Reconcile those IDs before each batch, including recovery.
+func (md *machineDeployment) refreshRetainedMachines(live map[string]*fly.Machine) {
+	for id, peer := range md.retainedMachines {
+		if m := live[id]; m != nil {
+			md.retainedMachines[id] = retainedMachine{}
+			md.retainedMachines.record(m)
+		} else {
+			peer.verify = true
+			md.retainedMachines[id] = peer
+		}
 	}
-	md.retainedRegions[m.Region] = true
+}
+
+// The list can lag a group launch. Check unconfirmed IDs only when
+// another resource is needed to keep the region eligible.
+func (peers regionalPeers) confirm(ctx context.Context, md *machineDeployment, target, region string) bool {
+	for id, peer := range peers {
+		if id == target || !peer.verify || peer.region != region {
+			continue
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		m, err := md.flapsClient.Get(ctx, md.app.Name, id)
+		if err == nil && ctx.Err() == nil && persistentMachine(m) && m.ID == id && m.Region == region {
+			return true
+		}
+	}
+
+	return false
 }
 
 func canCreateFirst(current, desired *fly.MachineConfig) bool {
 	return len(current.Mounts) == 0 && len(desired.Mounts) == 0 && desired.Spot == nil
+}
+
+// A rolling group with one worker can rely on a leased peer until its
+// turn, then on the actual result of that update. Never share this set
+// between process groups, started and stopped batches, or retry attempts.
+type rollingPeersKey struct{}
+
+func (peers regionalPeers) updated(previous, current *fly.Machine) {
+	if previous != nil {
+		// The result supersedes the original create-first plan.
+		peers[previous.ID] = retainedMachine{}
+	}
+	if persistentMachine(current) {
+		// Replacements release their leases after cutover.
+		peers[current.ID] = retainedMachine{region: current.Region, verify: previous == nil || previous.ID != current.ID}
+	}
 }
 
 // Even if the in-place update fails, this Machine will stay in the region
@@ -174,18 +246,31 @@ func (md *machineDeployment) recordCreateFirst(m *fly.Machine, desired *fly.Mach
 }
 
 func (md *machineDeployment) checkReplacementRegion(ctx context.Context, id, region string) error {
-	if md.restartOnly || ctx.Value(deploycontext.IsFirstLaunchKey) == true || region == "" || md.retainedRegions[region] {
+	if md.restartOnly || ctx.Value(deploycontext.IsFirstLaunchKey) == true || region == "" {
 		return ctx.Err()
 	}
-	if sibling := md.createFirstByRegion[region]; sibling != "" && sibling != id {
+	peers, _ := ctx.Value(rollingPeersKey{}).(regionalPeers)
+	sibling := md.createFirstByRegion[region]
+	if _, serial := peers[sibling]; !serial && sibling != "" && sibling != id {
+		return ctx.Err()
+	}
+	if peers.hasPeer(id, region) || md.retainedMachines.hasPeer(id, region) {
 		return ctx.Err()
 	}
 	deprecated, err := md.checkRegion(ctx, region, true)
+	if err == nil && !deprecated {
+		return ctx.Err()
+	}
+	if ctx.Err() == nil && len(md.retainedMachines)+len(peers) > 0 {
+		scoped := requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID))
+		lookup, cancel := context.WithTimeout(fly.WithoutHTTPRetries(scoped), 2*time.Second)
+		defer cancel()
+		if peers.confirm(lookup, md, id, region) || md.retainedMachines.confirm(lookup, md, id, region) || ctx.Err() != nil {
+			return ctx.Err()
+		}
+	}
 	if err != nil {
 		return &unrecoverableError{err: err}
-	}
-	if !deprecated {
-		return nil
 	}
 	err = fmt.Errorf("replacing Machine %s would destroy it before creating its replacement in deprecated region %s", id, region)
 

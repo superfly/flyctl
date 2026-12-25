@@ -742,6 +742,8 @@ func (md *machineDeployment) updateExistingMachines(ctx context.Context, updateE
 	defer md.machineSet.ReleaseLeases(ctx) // skipcq: GO-S2307
 	md.machineSet.StartBackgroundLeaseRefresh(ctx, md.leaseTimeout, md.leaseDelayBetween)
 
+	// Without recovery there is no fresh list after the release command.
+	md.refreshRetainedMachines(nil)
 	md.createFirstByRegion = make(map[string]string)
 	for _, e := range updateEntries {
 		if e.leasableMachine.HasLease() {
@@ -1092,6 +1094,17 @@ func (md *machineDeployment) updateEntriesGroup(parentCtx context.Context, group
 	))
 	defer span.End()
 
+	var peers regionalPeers
+	if md.strategy == "rolling" && poolSize == 1 && len(entries) > 1 {
+		peers = make(regionalPeers)
+		for _, entry := range entries {
+			if entry.leasableMachine.HasLease() {
+				peers.record(entry.leasableMachine.Machine())
+			}
+		}
+		parentCtx = context.WithValue(parentCtx, rollingPeersKey{}, peers)
+	}
+
 	poolCtx, cancelUpdates := context.WithCancelCause(parentCtx)
 	defer cancelUpdates(fmt.Errorf("process group updates finished: %w", context.Canceled))
 	updatePool := pool.New().
@@ -1168,7 +1181,8 @@ func (md *machineDeployment) updateEntriesGroup(parentCtx context.Context, group
 				statusRunning()
 			}
 
-			launchBasisState := e.leasableMachine.Machine().State
+			previous := e.leasableMachine.Machine()
+			launchBasisState := previous.State
 			if err := md.updateMachine(ctx, e, sl.Line(startIdx+idx)); err != nil {
 				statusFailure(err)
 				tracing.RecordError(ctx, span, err, "failed to update machine")
@@ -1182,6 +1196,9 @@ func (md *machineDeployment) updateEntriesGroup(parentCtx context.Context, group
 				return err
 			}
 
+			if peers != nil {
+				peers.updated(previous, e.leasableMachine.Machine())
+			}
 			statusSuccess()
 
 			return nil

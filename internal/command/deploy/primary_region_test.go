@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"sync"
 	"testing"
 	"time"
@@ -138,19 +139,20 @@ func TestDeprecatedRegionGroupLaunch(t *testing.T) {
 	canary, err := md.createGroupMachine(ctx, "app", withMeta(metadata{key: "fly_canary", value: "true"}))
 	require.NoError(t, err)
 	canary.stopRefresh()
-	require.Empty(t, md.retainedRegions)
+	require.Empty(t, md.retainedMachines)
 
 	first, err := md.createGroupMachine(ctx, "app")
 	require.NoError(t, err)
 	first.stopRefresh()
-	require.Equal(t, map[string]bool{"ord": true}, md.retainedRegions)
+	require.True(t, md.retainedMachines.hasPeer("", "ord"))
+	require.False(t, md.retainedMachines.hasPeer("", "xyz"))
 }
 
 func TestDeprecatedRegionSibling(t *testing.T) {
 	for _, retries := range []int{0, 1} {
-		kinds := []string{"new group", "other region", "in place", "two spot"}
+		kinds := []string{"new group", "other region", "in place", "two spot", "filtered gone", "new group gone"}
 		if retries > 0 {
-			kinds = append(kinds, "canary", "missing on retry")
+			kinds = append(kinds, "canary", "missing on retry", "filtered on retry", "filtered moved")
 		}
 		for _, kind := range kinds {
 			t.Run(fmt.Sprintf("%s/retries=%d", kind, retries), func(t *testing.T) {
@@ -159,7 +161,7 @@ func TestDeprecatedRegionSibling(t *testing.T) {
 				spot.Region, spot.HostStatus, spot.Config.Image = "xyz", fly.HostStatusOk, "old"
 				spot.Config.Spot = &fly.MachineSpot{MaxPriceFraction: 0.5}
 				machines := []*fly.Machine{spot}
-				if kind != "new group" && kind != "other region" {
+				if kind != "new group" && kind != "new group gone" && kind != "other region" {
 					web := testFlyLaunchMachine(t.Name() + "-web")
 					web.Region, web.HostStatus, web.Config.Image = "xyz", fly.HostStatusOk, "old"
 					web.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = "web"
@@ -177,6 +179,10 @@ func TestDeprecatedRegionSibling(t *testing.T) {
 				md := testMachineDeploymentForSetMachines(t, "immediate", machines, nil)
 				md.appConfig.HTTPService = nil
 				md.appConfig.Processes = map[string]string{"app": "run", "web": "serve"}
+				switch kind {
+				case "filtered gone", "filtered on retry", "filtered moved":
+					md.processGroups = map[string]bool{"app": true}
+				}
 				md.appConfig.PrimaryRegion = "xyz"
 				md.img, md.deployRetries = "new", retries
 				md.maxConcurrent, md.maxUnavailable = 2, 1
@@ -186,10 +192,23 @@ func TestDeprecatedRegionSibling(t *testing.T) {
 				lists := 0
 				client.ListFunc = func(context.Context, string, string) ([]*fly.Machine, error) {
 					lists++
-					if kind == "missing on retry" && lists > 1 {
+					if kind == "filtered gone" || (kind == "missing on retry" || kind == "filtered on retry") && lists > 1 {
 						return live[:1], nil
 					}
+					if kind == "filtered moved" {
+						live[1].Region = "ord"
+					}
+
 					return live, nil
+				}
+				var launched *fly.Machine
+				client.GetFunc = func(_ context.Context, _ string, id string) (*fly.Machine, error) {
+					// The first inventory can omit a just-created Machine.
+					if kind == "new group" && id == launched.ID {
+						return launched, nil
+					}
+
+					return nil, flaps.ErrFlapsNotFound
 				}
 				client.GetRegionsFunc = func(context.Context) (*flaps.RegionData, error) { return deprecatedRegions, nil }
 				client.GetVolumesFunc = func(context.Context, string) ([]fly.Volume, error) { return nil, nil }
@@ -199,7 +218,7 @@ func TestDeprecatedRegionSibling(t *testing.T) {
 				client.ReleaseLeaseFunc = func(context.Context, string, string, string) error { return nil }
 				client.UpdateFunc = func(_ context.Context, _ string, in fly.LaunchMachineInput, _ string) (*fly.Machine, error) {
 					if in.Config.Spot != nil {
-						if kind == "missing on retry" && lists == 1 {
+						if (kind == "missing on retry" || kind == "filtered on retry") && lists == 1 {
 							return nil, errors.New("update failed")
 						}
 						return nil, errors.New("deploys to this host are temporarily disabled")
@@ -224,6 +243,9 @@ func TestDeprecatedRegionSibling(t *testing.T) {
 					}
 					created = append(created, group)
 					m := &fly.Machine{ID: "new-" + group, Region: region, State: "started", Config: in.Config, LeaseNonce: "new"}
+					if group == "web" {
+						launched = m
+					}
 					if kind == "canary" {
 						listed := *m
 						listed.LeaseNonce = ""
@@ -248,7 +270,8 @@ func TestDeprecatedRegionSibling(t *testing.T) {
 				} else {
 					err = md.deployMachinesApp(ctx)
 				}
-				if kind == "two spot" || kind == "other region" || kind == "missing on retry" {
+				switch kind {
+				case "two spot", "other region", "missing on retry", "new group gone", "filtered gone", "filtered on retry", "filtered moved":
 					require.ErrorContains(t, err, "deprecated region xyz")
 					require.Empty(t, destroyed)
 					require.NotContains(t, created, "app")
@@ -257,6 +280,111 @@ func TestDeprecatedRegionSibling(t *testing.T) {
 				require.NoError(t, err)
 				require.Equal(t, []string{spot.ID}, destroyed)
 				require.Contains(t, created, "app")
+			})
+		}
+	}
+}
+
+func TestDeprecatedRegionRollingSpot(t *testing.T) {
+	for _, retries := range []int{0, 1} {
+		for _, tc := range []struct {
+			name      string
+			disabled  []string
+			destroyed []string
+		}{
+			{"first", []string{"a"}, []string{"a"}},
+			{"last", []string{"b"}, []string{"b"}},
+			{"both", []string{"a", "b"}, []string{"a", "b"}},
+			{"different region", []string{"a"}, nil},
+			{"separate groups", []string{"a"}, nil},
+			{"parallel", []string{"a"}, nil},
+			{"stopped peer", []string{"a"}, nil},
+			{"temporary", []string{"a"}, nil},
+			{"replacement elsewhere", []string{"a", "b"}, []string{"a"}},
+			{"create first elsewhere", []string{"a", "b"}, []string{"a"}},
+			{"replacement gone", []string{"a", "b"}, []string{"a"}},
+		} {
+			t.Run(fmt.Sprintf("%s/retries=%d", tc.name, retries), func(t *testing.T) {
+				ctx := withQuietIOStreams(t.Context())
+				a, b := testFlyLaunchMachine("a"), testFlyLaunchMachine("b")
+				for _, m := range []*fly.Machine{a, b} {
+					m.Region, m.Version, m.HostStatus, m.Config.Image = "xyz", "v1", fly.HostStatusOk, "old"
+					m.Config.Spot = &fly.MachineSpot{MaxPriceFraction: 0.5}
+					t.Cleanup(func() { healthChecksPassed.Delete(m.ID) })
+				}
+				md := testMachineDeploymentForSetMachines(t, "rolling", []*fly.Machine{a, b}, nil)
+				md.appConfig.HTTPService = nil
+				md.appConfig.Processes = map[string]string{"app": "run"}
+				md.img, md.deployRetries, md.maxUnavailable = "new", retries, 1
+				md.leaseTimeout, md.leaseDelayBetween, md.waitTimeout = time.Minute, 15*time.Second, time.Second
+				md.skipSmokeChecks, md.skipHealthChecks = true, true
+				switch tc.name {
+				case "different region":
+					b.Region = "ord"
+				case "separate groups":
+					b.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = "web"
+					md.appConfig.Processes["web"] = "serve"
+				case "parallel":
+					md.maxUnavailable = 2
+				case "stopped peer":
+					b.State = fly.MachineStateStopped
+				case "create first elsewhere":
+					a.Config.Spot = nil
+				case "temporary":
+					b.Config.AutoDestroy = true
+				}
+				first, second := *a, *b
+				client := md.flapsClient.(*mock.FlapsClient)
+				client.ListFunc = func(context.Context, string, string) ([]*fly.Machine, error) {
+					return []*fly.Machine{&first, &second}, nil
+				}
+				client.GetRegionsFunc = func(context.Context) (*flaps.RegionData, error) { return deprecatedRegions, nil }
+				client.GetVolumesFunc = func(context.Context, string) ([]fly.Volume, error) { return nil, nil }
+				client.FindLeaseFunc = func(context.Context, string, string) (*fly.MachineLease, error) {
+					return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Version: "v1", Nonce: "held", ExpiresAt: time.Now().Add(time.Minute).Unix()}}, nil
+				}
+				client.AcquireLeaseFunc = func(ctx context.Context, app, id string, _ *int) (*fly.MachineLease, error) {
+					return client.FindLease(ctx, app, id)
+				}
+				client.ReleaseLeaseFunc = func(context.Context, string, string, string) error { return nil }
+				client.WaitFunc = func(context.Context, string, string, ...flaps.WaitOption) error { return nil }
+				client.StartFunc = func(context.Context, string, string, string) (*fly.MachineStartResponse, error) { return nil, nil }
+				client.UncordonFunc = func(context.Context, string, string, string) error { return nil }
+				client.GetFunc = func(_ context.Context, _ string, id string) (*fly.Machine, error) {
+					if id == "new-a" && tc.name == "replacement gone" {
+						return nil, flaps.ErrFlapsNotFound
+					}
+
+					return &fly.Machine{ID: id, Version: "v2", Region: "xyz", State: "started", Config: &fly.MachineConfig{}}, nil
+				}
+				client.UpdateFunc = func(_ context.Context, _ string, in fly.LaunchMachineInput, _ string) (*fly.Machine, error) {
+					if slices.Contains(tc.disabled, in.ID) {
+						return nil, errors.New("deploys to this host are temporarily disabled")
+					}
+
+					return &fly.Machine{ID: in.ID, Region: in.Region, Version: "v2", Config: in.Config, State: "started"}, nil
+				}
+				var destroyed []string
+				client.DestroyFunc = func(_ context.Context, _ string, in fly.RemoveMachineInput, _ string) error {
+					destroyed = append(destroyed, in.ID)
+
+					return nil
+				}
+				client.LaunchFunc = func(_ context.Context, _ string, in fly.LaunchMachineInput) (*fly.Machine, error) {
+					if tc.name == "replacement elsewhere" || tc.name == "create first elsewhere" {
+						in.Region = "ord"
+					}
+
+					return &fly.Machine{ID: "new-" + in.ID, Region: in.Region, Config: in.Config, State: "started", LeaseNonce: "new"}, nil
+				}
+				require.NoError(t, md.setMachinesForDeployment(ctx))
+				err := md.deployMachinesApp(ctx)
+				if len(tc.disabled) == len(tc.destroyed) {
+					require.NoError(t, err)
+				} else {
+					require.ErrorContains(t, err, "deprecated region xyz")
+				}
+				require.Equal(t, tc.destroyed, destroyed)
 			})
 		}
 	}
