@@ -225,6 +225,13 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 				oldMachines[target.ID] = &refreshed
 			}
 		}
+		// LIST can replay an earlier version, including our own deploy tag.
+		// Check before reusing the outer lease or counting a regional peer.
+		if current := oldMachines[target.ID]; current != nil && target.ID == planned.ID {
+			if err := md.checkRelistedMachine(ctx, current); err != nil {
+				return err
+			}
+		}
 		// A lease 404 and a partial list can both miss a live Machine.
 		// Look it up before filtering leases so a live target is leased
 		// just like one that reappeared in the list.
@@ -279,8 +286,6 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 				}
 			case !current.IsActive() || current.State == fly.MachineStateArchived:
 				return fmt.Errorf("Machine %s is no longer active during canary deployment", target.ID)
-			case progress == targetRemoved && target.ID == planned.ID:
-				return fmt.Errorf("removed Machine %s still listed during canary deployment", target.ID)
 			case applied:
 				if !hasDeployUpdate(current.Config, target.Config) && !compareConfigs(ctx, current.Config, target.Config) {
 					return fmt.Errorf("cannot confirm applied canary update on Machine %s", target.ID)
@@ -472,7 +477,13 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 		// before a destructive fallback, even if the list included them.
 		for _, peer := range settings.canaryPeers {
 			if peer.ID != newAppState.Machines[0].ID {
-				md.replacements.peers.recordUnleased(oldMachines[peer.ID])
+				current := oldMachines[peer.ID]
+				if current == nil {
+					// A retry list can omit an untouched peer. Use the planned
+					// ID only to request a live confirmation before deletion.
+					current = peer
+				}
+				md.replacements.peers.recordUnleased(current)
 			}
 		}
 		updateErr = md.updateMachineGroups(ctx, machPairByProcessGroup, machineLogger)
@@ -722,6 +733,28 @@ func (md *machineDeployment) updateProcessGroup(ctx context.Context, machineTupl
 	}
 
 	return nil
+}
+
+func (md *machineDeployment) checkRelistedMachine(ctx context.Context, current *fly.Machine) error {
+	if progress, _ := md.updateProgress.Load(current.ID); progress == targetRemoved {
+		return fmt.Errorf("removed Machine %s still listed during %s deployment", current.ID, md.strategy)
+	}
+	if _, uncertain := md.unconfirmedDeletes.Load(current.ID); !uncertain {
+		return nil
+	}
+
+	lookup, cancel := context.WithTimeout(fly.WithoutHTTPRetries(ctx), 2*time.Second)
+	defer cancel()
+	live, err := md.flapsClient.Get(lookup, md.app.Name, current.ID)
+	if err != nil {
+		return fmt.Errorf("checking Machine %s after failed deletion: %w", current.ID, err)
+	}
+	if !persistentMachine(live) || live.ID != current.ID || live.Region != current.Region ||
+		live.Version == "" || live.Version != current.Version {
+		return fmt.Errorf("cannot confirm Machine %s after failed deletion", current.ID)
+	}
+
+	return lookup.Err()
 }
 
 func (md *machineDeployment) lookupOmittedTarget(ctx context.Context, planned *fly.Machine, nonce string) (*fly.Machine, error) {

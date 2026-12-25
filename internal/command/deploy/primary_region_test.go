@@ -152,7 +152,7 @@ func TestDeprecatedRegionSibling(t *testing.T) {
 	for _, retries := range []int{0, 1} {
 		kinds := []string{"new group", "other region", "in place", "two spot", "filtered gone", "new group gone"}
 		if retries > 0 {
-			kinds = append(kinds, "canary", "missing on retry", "filtered on retry", "filtered moved")
+			kinds = append(kinds, "canary", "missing on retry", "omitted on retry", "filtered on retry", "filtered moved", "filtered stale", "filtered live")
 		}
 		for _, kind := range kinds {
 			t.Run(fmt.Sprintf("%s/retries=%d", kind, retries), func(t *testing.T) {
@@ -180,7 +180,7 @@ func TestDeprecatedRegionSibling(t *testing.T) {
 				md.appConfig.HTTPService = nil
 				md.appConfig.Processes = map[string]string{"app": "run", "web": "serve"}
 				switch kind {
-				case "filtered gone", "filtered on retry", "filtered moved":
+				case "filtered gone", "filtered on retry", "filtered moved", "filtered stale", "filtered live":
 					md.processGroups = map[string]bool{"app": true}
 				}
 				md.appConfig.PrimaryRegion = "xyz"
@@ -189,10 +189,11 @@ func TestDeprecatedRegionSibling(t *testing.T) {
 				md.leaseTimeout, md.leaseDelayBetween, md.waitTimeout = time.Minute, 15*time.Second, time.Second
 				md.skipSmokeChecks, md.skipHealthChecks = true, true
 				client := md.flapsClient.(*mock.FlapsClient)
+				retryCanary := kind == "missing on retry" || kind == "omitted on retry"
 				lists := 0
 				client.ListFunc = func(context.Context, string, string) ([]*fly.Machine, error) {
 					lists++
-					if kind == "filtered gone" || (kind == "missing on retry" || kind == "filtered on retry") && lists > 1 {
+					if kind == "filtered gone" || (retryCanary || kind == "filtered on retry") && lists == 2 {
 						return live[:1], nil
 					}
 					if kind == "filtered moved" {
@@ -207,7 +208,7 @@ func TestDeprecatedRegionSibling(t *testing.T) {
 					if kind == "new group" && id == launched.ID {
 						return launched, nil
 					}
-					if kind == "canary" && id == live[1].ID {
+					if (kind == "canary" || kind == "omitted on retry" || kind == "filtered live") && id == live[1].ID {
 						return live[1], nil
 					}
 
@@ -221,7 +222,7 @@ func TestDeprecatedRegionSibling(t *testing.T) {
 				client.ReleaseLeaseFunc = func(context.Context, string, string, string) error { return nil }
 				client.UpdateFunc = func(_ context.Context, _ string, in fly.LaunchMachineInput, _ string) (*fly.Machine, error) {
 					if in.Config.Spot != nil {
-						if (kind == "missing on retry" || kind == "filtered on retry") && lists == 1 {
+						if (retryCanary || kind == "filtered on retry") && lists == 1 {
 							return nil, errors.New("update failed")
 						}
 						return nil, errors.New("deploys to this host are temporarily disabled")
@@ -249,7 +250,7 @@ func TestDeprecatedRegionSibling(t *testing.T) {
 					if group == "web" {
 						launched = m
 					}
-					if kind == "canary" {
+					if kind == "canary" || kind == "omitted on retry" {
 						listed := *m
 						listed.LeaseNonce = ""
 						live[0] = &listed
@@ -259,7 +260,7 @@ func TestDeprecatedRegionSibling(t *testing.T) {
 				}
 				require.NoError(t, md.setMachinesForDeployment(ctx))
 				var err error
-				if kind == "canary" || kind == "missing on retry" {
+				if kind == "canary" || retryCanary {
 					// Exercise the two update phases after temporary canary cleanup.
 					md.strategy = "canary"
 					var entries machineUpdateEntries
@@ -269,12 +270,16 @@ func TestDeprecatedRegionSibling(t *testing.T) {
 						entries = append(entries, &machineUpdateEntry{leasableMachine: lm, launchInput: input})
 					}
 					err = md.updateExistingMachines(ctx, entries)
-					require.Equal(t, 2, lists)
+					if kind == "omitted on retry" {
+						require.Equal(t, 3, lists)
+					} else {
+						require.Equal(t, 2, lists)
+					}
 				} else {
 					err = md.deployMachinesApp(ctx)
 				}
 				switch kind {
-				case "two spot", "other region", "missing on retry", "new group gone", "filtered gone", "filtered on retry", "filtered moved":
+				case "two spot", "other region", "missing on retry", "new group gone", "filtered gone", "filtered on retry", "filtered moved", "filtered stale":
 					require.ErrorContains(t, err, "deprecated region xyz")
 					require.Empty(t, destroyed)
 					require.NotContains(t, created, "app")
@@ -302,6 +307,7 @@ func TestDeprecatedRegionRollingSpot(t *testing.T) {
 			{"separate groups", []string{"a", "b"}, nil},
 			{"parallel", []string{"a", "b"}, nil},
 			{"rolling queue", []string{"c"}, []string{"c"}},
+			{"rolling stop", []string{"b"}, nil},
 			{"immediate queue", []string{"c"}, []string{"c"}},
 			{"rolling lead", []string{"a"}, []string{"a"}},
 			{"rolling follow", []string{"b"}, []string{"b"}},
@@ -315,6 +321,11 @@ func TestDeprecatedRegionRollingSpot(t *testing.T) {
 			{"queue rejected", []string{"c"}, []string{"c"}},
 			{"rolling retry", []string{"b"}, []string{"b"}},
 			{"immediate retry", []string{"b"}, []string{"b"}},
+			{"relisted after delete", []string{"a", "b"}, []string{"b"}},
+			{"relisted after lost reply", []string{"a", "b"}, []string{"b"}},
+			{"relisted after rejection", []string{"a", "b"}, []string{"b", "a", "b"}},
+			{"stale tag", []string{"a", "b"}, []string{"a"}},
+			{"stale tag lost reply", []string{"a", "b"}, []string{"a"}},
 			{"stopped peer", []string{"a", "b"}, nil},
 			{"temporary", []string{"a"}, nil},
 			{"replacement elsewhere", []string{"a", "b"}, []string{"a"}},
@@ -332,7 +343,9 @@ func TestDeprecatedRegionRollingSpot(t *testing.T) {
 		} {
 			retryLookup := tc.name == "retry region lookup" || tc.name == "retry volume lookup"
 			retryApplied := tc.name == "rolling retry" || tc.name == "immediate retry"
-			if retries == 0 && (tc.name == "canary peer gone" || tc.name == "canary parallel" || retryLookup || retryApplied) {
+			staleTag := tc.name == "stale tag" || tc.name == "stale tag lost reply"
+			relisted := staleTag || tc.name == "relisted after delete" || tc.name == "relisted after lost reply" || tc.name == "relisted after rejection"
+			if retries == 0 && (tc.name == "canary peer gone" || tc.name == "canary parallel" || retryLookup || retryApplied || relisted) {
 				continue
 			}
 			if retries > 0 {
@@ -345,7 +358,7 @@ func TestDeprecatedRegionRollingSpot(t *testing.T) {
 				ctx := withQuietIOStreams(t.Context())
 				a, b := testFlyLaunchMachine("a"), testFlyLaunchMachine("b")
 				machines := []*fly.Machine{a, b}
-				if tc.name == "rolling queue" || tc.name == "immediate queue" || tc.name == "queue rejected" {
+				if tc.name == "rolling queue" || tc.name == "immediate queue" || tc.name == "queue rejected" || tc.name == "rolling stop" {
 					// With two workers, c starts only after a or b has completed.
 					machines = append(machines, testFlyLaunchMachine("c"))
 				}
@@ -368,7 +381,13 @@ func TestDeprecatedRegionRollingSpot(t *testing.T) {
 				md.leaseTimeout, md.leaseDelayBetween, md.waitTimeout = time.Minute, 15*time.Second, time.Second
 				md.skipSmokeChecks, md.skipHealthChecks = true, true
 				var released chan struct{}
+				if relisted {
+					md.deployRetryBackoff = func(int) time.Duration { return 0 }
+					md.strategy = "immediate"
+				}
 				switch tc.name {
+				case "rolling stop":
+					a.Region, machines[2].Region = "ord", "ord"
 				case "canary first", "canary last", "canary parallel", "canary peer gone":
 					md.strategy, md.appConfig.PrimaryRegion = "canary", "xyz"
 					ctx = flapsutil.NewContextWithClient(ctx, md.flapsClient)
@@ -406,8 +425,16 @@ func TestDeprecatedRegionRollingSpot(t *testing.T) {
 					live[i] = *m
 				}
 				first := &live[0]
+				lists := 0
+				var applied *fly.Machine
 				client := md.flapsClient.(*mock.FlapsClient)
 				client.ListFunc = func(context.Context, string, string) ([]*fly.Machine, error) {
+					lists++
+					// After a rollback, a later list can replay the original
+					// success even though a has since been deleted.
+					if staleTag && lists > 2 {
+						return []*fly.Machine{applied, &live[1]}, nil
+					}
 					var result []*fly.Machine
 					for _, m := range live {
 						result = append(result, &m)
@@ -440,7 +467,12 @@ func TestDeprecatedRegionRollingSpot(t *testing.T) {
 				client.StartFunc = func(context.Context, string, string, string) (*fly.MachineStartResponse, error) { return nil, nil }
 				client.UncordonFunc = func(context.Context, string, string, string) error { return nil }
 				client.GetFunc = func(_ context.Context, _ string, id string) (*fly.Machine, error) {
-					if id == "new-a" && (tc.name == "replacement gone" || tc.name == "parallel gone" || tc.name == "immediate gone") ||
+					if id == "b" && tc.name == "relisted after rejection" {
+						return &live[1], nil
+					}
+					if id == "a" && staleTag && lists > 2 ||
+						id == "b" && tc.name == "relisted after lost reply" ||
+						id == "new-a" && (tc.name == "replacement gone" || tc.name == "parallel gone" || tc.name == "immediate gone") ||
 						id == "b" && tc.name == "canary peer gone" || id == "a" && tc.name == "rejected peer gone" {
 						return nil, flaps.ErrFlapsNotFound
 					}
@@ -448,7 +480,8 @@ func TestDeprecatedRegionRollingSpot(t *testing.T) {
 					return &fly.Machine{ID: id, Version: "v2", Region: "xyz", State: "started", Config: &fly.MachineConfig{}}, nil
 				}
 				client.UpdateFunc = func(_ context.Context, _ string, in fly.LaunchMachineInput, _ string) (*fly.Machine, error) {
-					if (tc.name == "update rejected" || tc.name == "rejected peer gone") && in.ID == "a" ||
+					if staleTag && in.ID == "b" && lists == 1 ||
+						(tc.name == "update rejected" || tc.name == "rejected peer gone") && in.ID == "a" ||
 						tc.name == "queue rejected" && in.ID != "c" {
 						return nil, &flaps.FlapsError{ResponseStatusCode: 422, OriginalError: errors.New(tc.name)}
 					}
@@ -460,11 +493,17 @@ func TestDeprecatedRegionRollingSpot(t *testing.T) {
 							return nil, errors.New("replacement lease was not released")
 						}
 					}
-					if slices.Contains(tc.disabled, in.ID) {
+					// The retry list still shows both originals. This time a
+					// also hits a disabled host, before b gets another turn.
+					firstUpdate := relisted && in.ID == "a" && lists == 1
+					if slices.Contains(tc.disabled, in.ID) && !firstUpdate {
 						return nil, errors.New("deploys to this host are temporarily disabled")
 					}
 
 					m := fly.Machine{ID: in.ID, Region: in.Region, Version: "v2", Config: in.Config, State: "started"}
+					if staleTag {
+						applied = &m
+					}
 					if md.strategy == "canary" && in.ID == "a" {
 						*first = m
 					}
@@ -476,13 +515,24 @@ func TestDeprecatedRegionRollingSpot(t *testing.T) {
 					if in.ID != "temp" {
 						destroyed = append(destroyed, in.ID)
 					}
-					if tc.name == "lost delete" {
+					if tc.name == "lost delete" || tc.name == "stale tag lost reply" && in.ID == "a" {
 						return errors.New("lost delete response")
+					}
+					if in.ID == "b" && lists == 1 {
+						switch tc.name {
+						case "relisted after lost reply":
+							return errors.New("lost delete response")
+						case "relisted after rejection":
+							return &flaps.FlapsError{ResponseStatusCode: 422, OriginalError: errors.New("delete rejected")}
+						}
 					}
 
 					return nil
 				}
 				client.LaunchFunc = func(_ context.Context, _ string, in fly.LaunchMachineInput) (*fly.Machine, error) {
+					if tc.name == "relisted after delete" && lists == 1 || tc.name == "stale tag" && lists == 2 {
+						return nil, &flaps.FlapsError{ResponseStatusCode: 422, OriginalError: errors.New("launch failed")}
+					}
 					if tc.name == "failed launch" {
 						return nil, errors.New("failed launch")
 					}
@@ -510,13 +560,29 @@ func TestDeprecatedRegionRollingSpot(t *testing.T) {
 				}
 				require.NoError(t, md.setMachinesForDeployment(ctx))
 				err := md.deployMachinesApp(ctx)
-				if tc.name == "update rejected" || tc.name == "queue rejected" {
+				if tc.name == "relisted after rejection" {
+					require.NoError(t, err)
+				} else if relisted {
+					require.Equal(t, 3, lists)
+					switch tc.name {
+					case "relisted after delete":
+						require.ErrorContains(t, err, "launch failed")
+					case "relisted after lost reply":
+						require.ErrorContains(t, err, "lost delete response")
+					default:
+						require.ErrorContains(t, err, tc.name)
+					}
+				} else if tc.name == "update rejected" || tc.name == "queue rejected" {
 					require.ErrorContains(t, err, tc.name)
 					require.NotContains(t, err.Error(), "deprecated region")
 				} else if len(tc.disabled) == len(tc.destroyed) {
 					require.NoError(t, err)
 				} else {
 					require.ErrorContains(t, err, "deprecated region xyz")
+					if tc.name == "rolling stop" {
+						require.NotErrorIs(t, err, context.Canceled)
+						require.Contains(t, flyerr.GetErrorSuggestion(err), "fly platform regions")
+					}
 				}
 				if tc.name == "lost delete" || tc.name == "failed launch" || tc.name == "rejected peer gone" {
 					require.ErrorContains(t, err, tc.name)
@@ -637,6 +703,181 @@ func TestDeprecatedRegionInterruptedGroup(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestDeprecatedRegionRollingCancellation(t *testing.T) {
+	for _, kind := range []string{"queued", "in flight", "user"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(withQuietIOStreams(t.Context()), 5*time.Second)
+			defer cancel()
+			machines := []*fly.Machine{testFlyLaunchMachine("a"), testFlyLaunchMachine("b1"), testFlyLaunchMachine("b2"), testFlyLaunchMachine("b3")}
+			for _, m := range machines {
+				m.HostStatus, m.Config.Image, m.Region = fly.HostStatusOk, "old", "ord"
+			}
+			a := machines[0]
+			a.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = "worker"
+			a.Config.Spot, a.Region = &fly.MachineSpot{MaxPriceFraction: 0.5}, "xyz"
+			md := testMachineDeploymentForSetMachines(t, "rolling", machines, nil)
+			md.appConfig.HTTPService = nil
+			md.appConfig.Processes = map[string]string{"app": "run", "worker": "work"}
+			md.img, md.maxUnavailable = "new", 1
+			md.skipSmokeChecks, md.skipHealthChecks = true, true
+			md.leaseTimeout, md.leaseDelayBetween, md.waitTimeout = time.Minute, 15*time.Second, time.Second
+			if kind == "in flight" {
+				md.maxUnavailable = 2
+			}
+			client := md.flapsClient.(*mock.FlapsClient)
+			client.GetRegionsFunc = func(context.Context) (*flaps.RegionData, error) { return deprecatedRegions, nil }
+			client.GetVolumesFunc = func(context.Context, string) ([]fly.Volume, error) { return nil, nil }
+			client.AcquireLeaseFunc = func(context.Context, string, string, *int) (*fly.MachineLease, error) {
+				return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: "held"}}, nil
+			}
+			client.ReleaseLeaseFunc = func(context.Context, string, string, string) error { return nil }
+			client.WaitFunc = func(context.Context, string, string, ...flaps.WaitOption) error { return nil }
+			deleting, updating := make(chan struct{}), make(chan struct{})
+			var cutover context.Context
+			client.UpdateFunc = func(call context.Context, _ string, in fly.LaunchMachineInput, _ string) (*fly.Machine, error) {
+				switch in.ID {
+				case "a":
+					select {
+					case <-deleting:
+					case <-call.Done():
+						return nil, call.Err()
+					}
+					if kind == "in flight" {
+						select {
+						case <-updating:
+						case <-call.Done():
+							return nil, call.Err()
+						}
+					}
+					if kind == "user" {
+						cancel()
+						return nil, call.Err()
+					}
+				case "b1":
+					return &fly.Machine{ID: in.ID, Region: in.Region, Config: in.Config, State: "started"}, nil
+				case "b2":
+					cutover = call
+				case "b3":
+					close(updating)
+					<-call.Done()
+					return nil, call.Err()
+				}
+
+				return nil, errors.New("deploys to this host are temporarily disabled")
+			}
+			client.LaunchFunc = func(_ context.Context, _ string, in fly.LaunchMachineInput) (*fly.Machine, error) {
+				return &fly.Machine{ID: "staged", Region: in.Region, Config: in.Config, State: "stopped", LeaseNonce: "new"}, nil
+			}
+			client.DestroyFunc = func(context.Context, string, fly.RemoveMachineInput, string) error {
+				close(deleting)
+				<-cutover.Done()
+				return flaps.ErrFlapsNotFound
+			}
+			require.NoError(t, md.setMachinesForDeployment(ctx))
+			err := md.deployMachinesApp(ctx)
+			require.ErrorContains(t, err, "leaving replacement staged stopped and cordoned")
+			if kind == "user" {
+				require.ErrorIs(t, err, context.Canceled)
+			} else {
+				require.NotErrorIs(t, err, context.Canceled)
+				require.ErrorContains(t, err, "deprecated region xyz")
+				require.Contains(t, flyerr.GetErrorSuggestion(err), "fly platform regions")
+			}
+		})
+	}
+}
+
+func TestDeprecatedRegionPeerFinishedDuringLookup(t *testing.T) {
+	md := testMachineDeploymentForSetMachines(t, "immediate", nil, nil)
+	md.beginReplacementBatch(nil)
+	client := md.flapsClient.(*mock.FlapsClient)
+	peer := testFlyLaunchMachine("peer")
+	peer.Region = "xyz"
+	client.GetRegionsFunc = func(ctx context.Context) (*flaps.RegionData, error) {
+		// A parallel update completed in place and still owns its lease.
+		md.replacements.completed(ctx, peer, peer, true)
+		return deprecatedRegions, nil
+	}
+	client.GetVolumesFunc = func(context.Context, string) ([]fly.Volume, error) { return nil, nil }
+	require.NoError(t, md.checkReplacementRegion(t.Context(), "target", "xyz"))
+}
+
+func TestDeprecatedRegionStaleVolume(t *testing.T) {
+	md := testMachineDeploymentForSetMachines(t, "immediate", nil, nil)
+	client := md.flapsClient.(*mock.FlapsClient)
+	client.GetRegionsFunc = func(context.Context) (*flaps.RegionData, error) { return deprecatedRegions, nil }
+	client.GetVolumesFunc = func(context.Context, string) ([]fly.Volume, error) {
+		return []fly.Volume{{State: "created", Region: "xyz"}}, nil
+	}
+	md.beginReplacementBatch(nil)
+	require.NoError(t, md.checkReplacementRegion(t.Context(), "target", "xyz"))
+	client.GetVolumesFunc = func(context.Context, string) ([]fly.Volume, error) { return nil, nil }
+	md.beginReplacementBatch(nil)
+	require.ErrorContains(t, md.checkReplacementRegion(t.Context(), "target", "xyz"), "deprecated region xyz")
+}
+
+func TestDeprecatedRegionGroupRemoval(t *testing.T) {
+	for _, kind := range []string{"gone", "kept", "volume gone", "update-only gone", "update-only kept", "open"} {
+		t.Run(kind, func(t *testing.T) {
+			old, peer := testFlyLaunchMachine("old"), testFlyLaunchMachine("web")
+			old.Region, peer.Region = "xyz", "xyz"
+			old.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = "old"
+			peer.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = "web"
+			peer.State = fly.MachineStateStopped
+			md := testMachineDeploymentForSetMachines(t, "rolling", []*fly.Machine{old, peer}, nil)
+			md.appConfig.PrimaryRegion = "xyz"
+			md.excludeMachines = map[string]bool{peer.ID: true}
+			md.updateOnly = kind == "update-only gone" || kind == "update-only kept"
+			if md.updateOnly || kind == "volume gone" {
+				peer.Region = "ord"
+			}
+			client := md.flapsClient.(*mock.FlapsClient)
+			ctx := flapsutil.NewContextWithClient(withQuietIOStreams(t.Context()), client)
+			client.GetRegionsFunc = func(context.Context) (*flaps.RegionData, error) {
+				if kind == "open" {
+					return &flaps.RegionData{Regions: []fly.Region{{Code: "xyz"}}}, nil
+				}
+				return deprecatedRegions, nil
+			}
+			client.GetVolumesFunc = func(context.Context, string) ([]fly.Volume, error) { return nil, nil }
+			client.GetFunc = func(_ context.Context, _, id string) (*fly.Machine, error) {
+				require.Equal(t, peer.ID, id)
+				if kind == "kept" || kind == "update-only kept" {
+					return peer, nil
+				}
+				return nil, flaps.ErrFlapsNotFound
+			}
+			stopped := errors.New("stop at first delete")
+			client.DestroyFunc = func(context.Context, string, fly.RemoveMachineInput, string) error { return stopped }
+			if kind == "volume gone" {
+				md.volumeRegions = map[string]bool{"xyz": true}
+			}
+			require.NoError(t, md.setMachinesForDeployment(ctx))
+			require.NoError(t, md.checkPrimaryRegion(ctx))
+			err := md.deployMachinesApp(ctx)
+			switch kind {
+			case "update-only gone":
+				require.ErrorContains(t, err, "--update-only")
+			case "gone", "volume gone":
+				require.ErrorContains(t, err, "deprecated region xyz")
+			default:
+				require.ErrorIs(t, err, stopped)
+			}
+		})
+	}
+}
+
+func TestDeprecatedRegionPartialCanary(t *testing.T) {
+	m := testFlyLaunchMachine("partial")
+	m.HostStatus = fly.HostStatusUnreachable
+	m.IncompleteConfig, m.Config = m.Config, nil
+	m.IncompleteConfig.Guest = &fly.MachineGuest{CPUs: 2, CPUKind: "shared", MemoryMB: 512}
+	md := testMachineDeploymentForSetMachines(t, "canary", []*fly.Machine{m}, nil)
+	require.NoError(t, md.setMachinesForDeployment(t.Context()))
+	require.Equal(t, m.IncompleteConfig.Guest, md.inferCanaryGuest("app"))
+	require.Equal(t, md.machineGuest, md.inferCanaryGuest("worker"))
 }
 
 func TestDeprecatedRegionConcurrentReplacements(t *testing.T) {

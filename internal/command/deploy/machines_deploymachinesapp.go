@@ -365,16 +365,14 @@ func (md *machineDeployment) restartMachinesApp(ctx context.Context) error {
 func (md *machineDeployment) inferCanaryGuest(processGroup string) *fly.MachineGuest {
 	canaryGuest := md.machineGuest
 	for _, lm := range md.machineSet.GetMachines() {
-		machine := lm.Machine()
-		machineGuest := machine.Config.Guest
-		switch {
-		case machine.ProcessGroup() != processGroup:
+		// Unreachable hosts can return only incomplete_config.
+		cfg := lm.Machine().GetConfig()
+		if cfg == nil || cfg.ProcessGroup() != processGroup || cfg.Guest == nil {
 			continue
-		case machineGuest == nil: // shouldn't be possible but just in case
-			continue
-		case canaryGuest == nil, machineGuest.CPUKind != canaryGuest.CPUKind,
-			machineGuest.CPUs != canaryGuest.CPUs,
-			machineGuest.MemoryMB != canaryGuest.MemoryMB:
+		}
+		machineGuest := cfg.Guest
+		if canaryGuest == nil || machineGuest.CPUKind != canaryGuest.CPUKind ||
+			machineGuest.CPUs != canaryGuest.CPUs || machineGuest.MemoryMB != canaryGuest.MemoryMB {
 			return machineGuest
 		}
 		canaryGuest = machineGuest
@@ -605,6 +603,9 @@ func (md *machineDeployment) deployMachinesApp(ctx context.Context) error {
 	}
 
 	// Destroy machines that don't fit the current process groups
+	if err := md.checkGroupRemoval(ctx, processGroupMachineDiff); err != nil {
+		return err
+	}
 	if err := md.machineSet.RemoveMachines(ctx, processGroupMachineDiff.machinesToRemove); err != nil {
 		return err
 	}
@@ -1078,6 +1079,10 @@ func (md *machineDeployment) updateUsingRollingStrategy(parentCtx context.Contex
 	}
 
 	err := groupsPool.Wait()
+	// Report a real interruption once, alongside any cutover errors.
+	if parentCtx.Err() == context.Canceled {
+		err = errors.Join(err, parentCtx.Err())
+	}
 	if err != nil {
 		tracing.RecordErrorEvent(groupsCtx, span, err)
 	}
@@ -1166,6 +1171,11 @@ func (md *machineDeployment) updateEntriesGroup(parentCtx context.Context, group
 		}
 		updateFunc := func(poolCtx context.Context) (err error) {
 			defer func() {
+				// Filter sibling cancellations before the pool joins errors.
+				// A different worker may still report a failed replacement.
+				if parentCtx.Err() == context.Canceled && errors.Is(err, context.Canceled) {
+					err = nil
+				}
 				if err != nil {
 					cancelUpdates(err)
 				}
@@ -1181,7 +1191,9 @@ func (md *machineDeployment) updateEntriesGroup(parentCtx context.Context, group
 				tracing.RecordCancellation(poolCtx, span)
 				statusSkipped()
 
-				return poolCtx.Err()
+				// A skipped update adds no error of its own. The worker
+				// that stopped the pool reports the original failure.
+				return parentCtx.Err()
 			default:
 				statusRunning()
 			}
@@ -1253,6 +1265,7 @@ func (md *machineDeployment) updateMachineByReplace(ctx context.Context, e *mach
 		return err
 	}
 	if err := lm.Destroy(ctx, true); err != nil {
+		md.unconfirmedDeletes.Store(lm.Machine().ID, true)
 		return err
 	}
 

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"sync"
 	"time"
 
@@ -15,6 +16,7 @@ import (
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flag/flagctx"
 	"github.com/superfly/flyctl/internal/flyerr"
+	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/requestauth"
 )
@@ -58,10 +60,7 @@ func (md *machineDeployment) checkPrimaryRegion(ctx context.Context) error {
 		return err
 	}
 	if removing {
-		err := fmt.Errorf("deploy would remove existing Machines before creating new ones in deprecated region %s", region)
-		hint := "Keep the old process groups until the new ones are running, or change the primary region. "
-
-		return flyerr.Expected(flyerr.WithSuggestion(err, hint+regionAdvice(ctx)))
+		return groupRemovalError(ctx, region)
 	}
 
 	fmt.Fprintf(md.io.ErrOut, "Warning: Primary region %s is deprecated. Your organization may not be able to create Machines or volumes there.\n", region)
@@ -76,6 +75,61 @@ func (md *machineDeployment) checkPrimaryRegion(ctx context.Context) error {
 	}
 
 	return ctx.Err()
+}
+
+func groupRemovalError(ctx context.Context, region string) error {
+	err := fmt.Errorf("deploy would remove existing Machines before creating new ones in deprecated region %s", region)
+	hint := "Keep the old process groups until the new ones are running, or change the primary region. "
+
+	return flyerr.Expected(flyerr.WithSuggestion(err, hint+regionAdvice(ctx)))
+}
+
+// The release command and canaries run after preflight. No lease protects
+// the Machines we expect to remain when we remove obsolete process groups.
+func (md *machineDeployment) checkGroupRemoval(ctx context.Context, diff ProcessGroupsDiff) error {
+	if len(diff.machinesToRemove) == 0 || md.restartOnly {
+		return nil
+	}
+	region := flag.NormalizeRegion(md.appConfig.PrimaryRegion)
+	if md.updateOnly {
+		if !slices.ContainsFunc(diff.machinesToRemove, func(m machine.LeasableMachine) bool {
+			return mayBePersistent(m.Machine())
+		}) {
+			return nil
+		}
+		region = "" // A surviving managed Machine in any region is enough.
+	} else if len(diff.groupsNeedingMachines) == 0 || ctx.Value(deploycontext.IsFirstLaunchKey) == true ||
+		len(region) != 3 || region == "any" || region == "usa" {
+		return nil
+	}
+
+	md.beginReplacementBatch(nil)
+	var err error
+	if !md.updateOnly {
+		var deprecated bool
+		deprecated, err = md.checkRegion(ctx, region, true)
+		if ctx.Err() != nil || (err == nil && !deprecated) {
+			return ctx.Err()
+		}
+	}
+	peers := md.replacements.peers
+	for _, lm := range md.machineSet.GetMachines() {
+		if m := lm.Machine(); diff.groupsToRemove[m.ProcessGroup()] == 0 {
+			peers.recordUnleased(m)
+		}
+	}
+	if md.confirmPeer(ctx, peers, "", region) || ctx.Err() != nil {
+		return ctx.Err()
+	}
+	if md.updateOnly {
+		return flyerr.WithSuggestion(errors.New("--update-only could not confirm a persistent Fly Launch Machine would remain after removing obsolete groups"),
+			"Check `fly status` and deploy the new group first with `fly deploy --process-groups NEW_GROUP`.")
+	}
+	if err != nil {
+		return err
+	}
+
+	return groupRemovalError(ctx, region)
 }
 
 // Bluegreen may already have listed regions to verify missing groups.
@@ -161,7 +215,7 @@ func (md *machineDeployment) hasRegionalVolume(ctx context.Context, region strin
 	return md.volumeRegions[region]
 }
 
-const replacementRegionAdvice = "Changing `--primary-region` won't move existing Machines. Use `fly status` to check their regions and `fly platform regions` to choose a destination. Migrate the affected Machines and any volumes before retrying."
+const replacementRegionAdvice = "Changing `--primary-region` won't move existing Machines. Check `fly status`. If another Machine stays in this region, retry after its update finishes. Otherwise choose a destination with `fly platform regions` and migrate the affected Machines and volumes."
 
 type retainedMachine struct {
 	region string
@@ -171,13 +225,13 @@ type retainedMachine struct {
 type regionalPeers map[string]retainedMachine
 
 func (peers regionalPeers) record(m *fly.Machine) {
-	if persistentMachine(m) && m.Region != "" {
+	if persistentMachine(m) {
 		peers[m.ID] = retainedMachine{region: m.Region}
 	}
 }
 
 func (peers regionalPeers) recordUnleased(m *fly.Machine) {
-	if persistentMachine(m) && m.Region != "" {
+	if persistentMachine(m) {
 		peers[m.ID] = retainedMachine{region: m.Region, verify: true}
 	}
 }
@@ -205,7 +259,7 @@ func (md *machineDeployment) refreshRetainedMachines(live map[string]*fly.Machin
 	for id, peer := range md.retainedMachines {
 		if m := live[id]; m != nil {
 			md.retainedMachines[id] = retainedMachine{}
-			md.retainedMachines.record(m)
+			md.retainedMachines.recordUnleased(m)
 		} else {
 			peer.verify = true
 			md.retainedMachines[id] = peer
@@ -213,18 +267,30 @@ func (md *machineDeployment) refreshRetainedMachines(live map[string]*fly.Machin
 	}
 }
 
-// The list can lag a group launch. Check unconfirmed IDs only when
-// another resource is needed to keep the region eligible.
+// Bound all peer reads together. An unleased Machine may have disappeared
+// even if it was present in the list at the beginning of the batch.
+func (md *machineDeployment) confirmPeer(ctx context.Context, peers regionalPeers, target, region string) bool {
+	scoped := requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID))
+	lookup, cancel := context.WithTimeout(fly.WithoutHTTPRetries(scoped), 2*time.Second)
+	defer cancel()
+
+	return peers.confirm(lookup, md, target, region) || md.retainedMachines.confirm(lookup, md, target, region)
+}
+
 func (peers regionalPeers) confirm(ctx context.Context, md *machineDeployment, target, region string) bool {
 	for id, peer := range peers {
-		if id == target || !peer.verify || peer.region != region {
+		if id == target || !peer.verify || region != "" && peer.region != region {
 			continue
 		}
 		if ctx.Err() != nil {
 			return false
 		}
 		m, err := md.flapsClient.Get(ctx, md.app.Name, id)
-		if err == nil && ctx.Err() == nil && persistentMachine(m) && m.ID == id && m.Region == region {
+		if err != nil || ctx.Err() != nil || !persistentMachine(m) || m.ID != id {
+			continue
+		}
+		if region == "" && m.IsFlyAppsPlatform() && !m.IsFlyAppsReleaseCommand() && !m.IsFlyAppsConsole() ||
+			region != "" && m.Region == region {
 			return true
 		}
 	}
@@ -261,7 +327,7 @@ func serialPeers(ctx context.Context) regionalPeers {
 }
 
 // Workers share inventory lookups within one attempt. After they join, a
-// fresh batch can retry interrupted reads while keeping successful results.
+// fresh batch can retry interrupted reads and refresh volume inventory.
 type replacementBatch struct {
 	regions, volumes         sync.Once
 	regionCause, volumeCause error
@@ -271,6 +337,7 @@ type replacementBatch struct {
 
 func (md *machineDeployment) beginReplacementBatch(live map[string]*fly.Machine) {
 	md.refreshRetainedMachines(live)
+	md.volumeRegions = nil
 	md.replacements = replacementBatch{peers: make(regionalPeers)}
 }
 
@@ -339,13 +406,10 @@ func (md *machineDeployment) checkReplacementRegion(ctx context.Context, id, reg
 	if ctx.Err() != nil || (err == nil && !deprecated) {
 		return ctx.Err()
 	}
-	if len(md.retainedMachines)+len(peers) > 0 {
-		scoped := requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID))
-		lookup, cancel := context.WithTimeout(fly.WithoutHTTPRetries(scoped), 2*time.Second)
-		defer cancel()
-		if peers.confirm(lookup, md, id, region) || md.retainedMachines.confirm(lookup, md, id, region) || ctx.Err() != nil {
-			return ctx.Err()
-		}
+	// A parallel update may have completed during the inventory reads.
+	peers = md.replacements.snapshot(serialPeers(ctx))
+	if peers.hasPeer(id, region) || md.confirmPeer(ctx, peers, id, region) || ctx.Err() != nil {
+		return ctx.Err()
 	}
 	// Both Once calls completed. Another group can cancel a shared lookup
 	// and finish after us. Preserve its error so recovery makes the same
