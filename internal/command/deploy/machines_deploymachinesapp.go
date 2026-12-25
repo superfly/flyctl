@@ -1032,6 +1032,9 @@ func (md *machineDeployment) updateUsingRollingStrategy(parentCtx context.Contex
 			return e.leasableMachine.Machine().State != "started"
 		})
 
+		// Reserve each group's status lines before the groups run concurrently.
+		coldIdx, warmIdx := startIdx, startIdx+len(coldMachines)
+		startIdx += len(entries)
 		groupsPool.Go(func(ctx context.Context) (err error) {
 			defer func() {
 				if err != nil {
@@ -1040,7 +1043,6 @@ func (md *machineDeployment) updateUsingRollingStrategy(parentCtx context.Contex
 			}()
 			eg, ctx := errgroup.WithContext(ctx)
 
-			coldIdx := startIdx
 			if len(coldMachines) > 0 {
 				eg.Go(func() error {
 					// Capping the size just in case, it may be okay to stop all of them at once.
@@ -1049,9 +1051,7 @@ func (md *machineDeployment) updateUsingRollingStrategy(parentCtx context.Contex
 					return md.updateEntriesGroup(ctx, group, coldMachines, sl, coldIdx, chunk)
 				})
 			}
-			startIdx += len(coldMachines)
 
-			warmIdx := startIdx
 			if len(warmMachines) > 0 {
 				eg.Go(func() error {
 					// Since these machines are still receiving traffic, the chunk size here is more conservative (lower)
@@ -1061,7 +1061,6 @@ func (md *machineDeployment) updateUsingRollingStrategy(parentCtx context.Contex
 					return md.updateEntriesGroup(ctx, group, warmMachines, sl, warmIdx, chunk)
 				})
 			}
-			startIdx += len(warmMachines)
 
 			return eg.Wait()
 		})
