@@ -1,6 +1,7 @@
 package deploy
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -308,6 +309,30 @@ func fetchImageRef(ctx context.Context, cfg *appconfig.Config) (ref string, err 
 	}
 
 	return ref, nil
+}
+
+// configForImage names the --image value in a copy of a config that already sets
+// an image. Otherwise the release stores the old one and later deploys restore it.
+func configForImage(ctx context.Context, cfg *appconfig.Config, app *flaps.App, img *imgsrc.DeploymentImage) *appconfig.Config {
+	ref := flag.GetString(ctx, "image")
+	if ref == "" || cfg.Build == nil || cfg.Build.Image == "" || cfg.Build.Image == ref {
+		return cfg
+	}
+	// The other Machines still run the image in the config.
+	for _, name := range []string{"process-groups", "regions", "exclude-regions", "only-machines", "exclude-machines"} {
+		if len(flag.GetNonEmptyStringSlice(ctx, name)) > 0 {
+			return cfg
+		}
+	}
+	// An image from local Docker can only be deployed again as pushed.
+	if appImage(ctx, app.Name, img.Tag) != nil {
+		ref = cmp.Or(img.ImagePin(), img.Tag)
+	}
+	updated, build := *cfg, *cfg.Build
+	build.Image = ref
+	updated.Build = &build
+
+	return &updated
 }
 
 // validateImageInputs resolves source build options before starting a builder.
