@@ -207,6 +207,9 @@ func TestDeprecatedRegionSibling(t *testing.T) {
 					if kind == "new group" && id == launched.ID {
 						return launched, nil
 					}
+					if kind == "canary" && id == live[1].ID {
+						return live[1], nil
+					}
 
 					return nil, flaps.ErrFlapsNotFound
 				}
@@ -303,7 +306,20 @@ func TestDeprecatedRegionRollingSpot(t *testing.T) {
 			{"replacement elsewhere", []string{"a", "b"}, []string{"a"}},
 			{"create first elsewhere", []string{"a", "b"}, []string{"a"}},
 			{"replacement gone", []string{"a", "b"}, []string{"a"}},
+			{"immediate gone", []string{"a", "b"}, []string{"a"}},
+			{"parallel gone", []string{"a", "b"}, []string{"a"}},
+			{"parallel live", []string{"a", "b"}, []string{"a", "b"}},
+			{"canary first", []string{"a"}, []string{"a"}},
+			{"canary last", []string{"b"}, []string{"b"}},
+			{"canary parallel", []string{"b"}, []string{"b"}},
+			{"canary peer gone", []string{"a"}, nil},
+			{"retry region lookup", []string{"a"}, []string{"a"}},
+			{"retry volume lookup", []string{"a"}, []string{"a"}},
 		} {
+			retryLookup := tc.name == "retry region lookup" || tc.name == "retry volume lookup"
+			if retries == 0 && (tc.name == "canary peer gone" || tc.name == "canary parallel" || retryLookup) {
+				continue
+			}
 			t.Run(fmt.Sprintf("%s/retries=%d", tc.name, retries), func(t *testing.T) {
 				ctx := withQuietIOStreams(t.Context())
 				a, b := testFlyLaunchMachine("a"), testFlyLaunchMachine("b")
@@ -318,7 +334,22 @@ func TestDeprecatedRegionRollingSpot(t *testing.T) {
 				md.img, md.deployRetries, md.maxUnavailable = "new", retries, 1
 				md.leaseTimeout, md.leaseDelayBetween, md.waitTimeout = time.Minute, 15*time.Second, time.Second
 				md.skipSmokeChecks, md.skipHealthChecks = true, true
+				var released chan struct{}
 				switch tc.name {
+				case "canary first", "canary last", "canary parallel", "canary peer gone":
+					md.strategy, md.appConfig.PrimaryRegion = "canary", "xyz"
+					ctx = flapsutil.NewContextWithClient(ctx, md.flapsClient)
+					if tc.name == "canary parallel" {
+						md.maxUnavailable = 2
+					}
+				case "immediate gone", "parallel gone", "parallel live":
+					a.Config.Spot = nil
+					released = make(chan struct{})
+					if tc.name == "immediate gone" {
+						md.strategy, md.maxConcurrent = "immediate", 1
+					} else {
+						md.maxUnavailable = 2
+					}
 				case "different region":
 					b.Region = "ord"
 				case "separate groups":
@@ -336,46 +367,88 @@ func TestDeprecatedRegionRollingSpot(t *testing.T) {
 				first, second := *a, *b
 				client := md.flapsClient.(*mock.FlapsClient)
 				client.ListFunc = func(context.Context, string, string) ([]*fly.Machine, error) {
-					return []*fly.Machine{&first, &second}, nil
+					x, y := first, second
+					return []*fly.Machine{&x, &y}, nil
 				}
 				client.GetRegionsFunc = func(context.Context) (*flaps.RegionData, error) { return deprecatedRegions, nil }
 				client.GetVolumesFunc = func(context.Context, string) ([]fly.Volume, error) { return nil, nil }
-				client.FindLeaseFunc = func(context.Context, string, string) (*fly.MachineLease, error) {
-					return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Version: "v1", Nonce: "held", ExpiresAt: time.Now().Add(time.Minute).Unix()}}, nil
+				client.FindLeaseFunc = func(_ context.Context, _, id string) (*fly.MachineLease, error) {
+					version := "v1"
+					if md.strategy == "canary" && id == first.ID {
+						version = first.Version
+					}
+					return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Version: version, Nonce: "held", ExpiresAt: time.Now().Add(time.Minute).Unix()}}, nil
 				}
 				client.AcquireLeaseFunc = func(ctx context.Context, app, id string, _ *int) (*fly.MachineLease, error) {
 					return client.FindLease(ctx, app, id)
 				}
-				client.ReleaseLeaseFunc = func(context.Context, string, string, string) error { return nil }
+				client.RefreshLeaseFunc = func(_ context.Context, _, _ string, _ *int, nonce string) (*fly.MachineLease, error) {
+					return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: nonce, Version: "v1", ExpiresAt: time.Now().Add(time.Minute).Unix()}}, nil
+				}
+				client.ReleaseLeaseFunc = func(_ context.Context, _, id, _ string) error {
+					if released != nil && id == "new-a" {
+						close(released)
+					}
+					return nil
+				}
 				client.WaitFunc = func(context.Context, string, string, ...flaps.WaitOption) error { return nil }
 				client.StartFunc = func(context.Context, string, string, string) (*fly.MachineStartResponse, error) { return nil, nil }
 				client.UncordonFunc = func(context.Context, string, string, string) error { return nil }
 				client.GetFunc = func(_ context.Context, _ string, id string) (*fly.Machine, error) {
-					if id == "new-a" && tc.name == "replacement gone" {
+					if id == "new-a" && (tc.name == "replacement gone" || tc.name == "parallel gone" || tc.name == "immediate gone") ||
+						id == "b" && tc.name == "canary peer gone" {
 						return nil, flaps.ErrFlapsNotFound
 					}
 
 					return &fly.Machine{ID: id, Version: "v2", Region: "xyz", State: "started", Config: &fly.MachineConfig{}}, nil
 				}
 				client.UpdateFunc = func(_ context.Context, _ string, in fly.LaunchMachineInput, _ string) (*fly.Machine, error) {
+					if in.ID == "b" && released != nil {
+						// The original is gone and the replacement is no longer leased.
+						select {
+						case <-released:
+						case <-time.After(3 * time.Second):
+							return nil, errors.New("replacement lease was not released")
+						}
+					}
 					if slices.Contains(tc.disabled, in.ID) {
 						return nil, errors.New("deploys to this host are temporarily disabled")
 					}
 
-					return &fly.Machine{ID: in.ID, Region: in.Region, Version: "v2", Config: in.Config, State: "started"}, nil
+					m := fly.Machine{ID: in.ID, Region: in.Region, Version: "v2", Config: in.Config, State: "started"}
+					if md.strategy == "canary" && in.ID == "a" {
+						first = m
+					}
+
+					return &m, nil
 				}
 				var destroyed []string
 				client.DestroyFunc = func(_ context.Context, _ string, in fly.RemoveMachineInput, _ string) error {
-					destroyed = append(destroyed, in.ID)
+					if in.ID != "temp" {
+						destroyed = append(destroyed, in.ID)
+					}
 
 					return nil
 				}
 				client.LaunchFunc = func(_ context.Context, _ string, in fly.LaunchMachineInput) (*fly.Machine, error) {
+					if in.Config.Metadata["fly_canary"] == "true" {
+						return &fly.Machine{ID: "temp", Region: in.Region, Version: "v1", Config: in.Config, State: "started", LeaseNonce: "temp"}, nil
+					}
 					if tc.name == "replacement elsewhere" || tc.name == "create first elsewhere" {
 						in.Region = "ord"
 					}
 
-					return &fly.Machine{ID: "new-" + in.ID, Region: in.Region, Config: in.Config, State: "started", LeaseNonce: "new"}, nil
+					m := fly.Machine{ID: "new-" + in.ID, Region: in.Region, Version: "v2", Config: in.Config, State: "started", LeaseNonce: "new"}
+					if md.strategy == "canary" && in.ID == "a" {
+						first = m
+						first.LeaseNonce = ""
+					}
+
+					return &m, nil
+				}
+				if retryLookup {
+					md.maxUnavailable = 2
+					interruptReplacementLookup(t, client, tc.name == "retry volume lookup")
 				}
 				require.NoError(t, md.setMachinesForDeployment(ctx))
 				err := md.deployMachinesApp(ctx)
@@ -387,6 +460,49 @@ func TestDeprecatedRegionRollingSpot(t *testing.T) {
 				require.Equal(t, tc.destroyed, destroyed)
 			})
 		}
+	}
+}
+
+// Fail the other update only when the first worker is inside the lookup.
+// Recovery must read the interrupted inventory again before deleting a.
+func interruptReplacementLookup(t *testing.T, client *mock.FlapsClient, volume bool) {
+	t.Helper()
+	started := make(chan struct{})
+	reads := 0
+	lookup := func(ctx context.Context) error {
+		reads++
+		if reads == 1 {
+			close(started)
+			<-ctx.Done()
+			return ctx.Err()
+		}
+
+		return nil
+	}
+	t.Cleanup(func() { require.Equal(t, 2, reads) })
+	if volume {
+		client.GetVolumesFunc = func(ctx context.Context, _ string) ([]fly.Volume, error) {
+			return []fly.Volume{{State: "created", Region: "xyz"}}, lookup(ctx)
+		}
+	} else {
+		client.GetRegionsFunc = func(ctx context.Context) (*flaps.RegionData, error) {
+			return &flaps.RegionData{Regions: []fly.Region{{Code: "xyz"}}}, lookup(ctx)
+		}
+	}
+	update := client.UpdateFunc
+	failed := false
+	client.UpdateFunc = func(ctx context.Context, app string, in fly.LaunchMachineInput, nonce string) (*fly.Machine, error) {
+		if in.ID == "b" && !failed {
+			failed = true
+			select {
+			case <-started:
+				return nil, errors.New("update failed")
+			case <-time.After(3 * time.Second):
+				return nil, errors.New("replacement lookup did not start")
+			}
+		}
+
+		return update(ctx, app, in, nonce)
 	}
 }
 

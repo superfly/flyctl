@@ -450,18 +450,29 @@ func (md *machineDeployment) updateMachinesWRecovery(ctx context.Context, origin
 		}
 		// Rebuild before each parallel batch. A sibling may have disappeared
 		// during recovery, or its refreshed config may now require detachment.
-		md.refreshRetainedMachines(oldMachines)
-		md.createFirstByRegion = make(map[string]string)
+		md.beginReplacementBatch(oldMachines)
 		for _, pair := range machineTuples {
-			if pair.oldMachine != nil && pair.oldMachine.LeaseNonce != "" && pair.newMachine != nil {
-				md.recordCreateFirst(pair.oldMachine, pair.newMachine.Config)
+			if stage, ok := md.stagedReplacements.Load(pair.plannedID); ok {
+				// A previous attempt may already have deleted the original.
+				md.replacements.peers.recordUnleased(stage.(*stagedReplacement).machine)
+				continue
+			}
+			current := pair.oldMachine
+			if current == nil || current.LeaseNonce == "" || pair.newMachine == nil {
+				continue
+			}
+			if md.strategy == "canary" && hasDeployUpdate(current.Config, pair.newMachine.Config) {
+				// Phase two reuses this leased update without replacing it.
+				md.replacements.peers.record(current)
+			} else {
+				md.recordCreateFirst(current, pair.newMachine.Config)
 			}
 		}
-		// Only the canary is leased in phase one. Its peers stay untouched
-		// until phase two, provided they're still in the live inventory.
+		// Phase one leaves its peers untouched but unleased. Confirm them
+		// before a destructive fallback, even if the list included them.
 		for _, peer := range settings.canaryPeers {
 			if peer.ID != newAppState.Machines[0].ID {
-				md.recordCreateFirst(oldMachines[peer.ID], peer.Config)
+				md.replacements.peers.recordUnleased(oldMachines[peer.ID])
 			}
 		}
 		updateErr = md.updateMachineGroups(ctx, machPairByProcessGroup, machineLogger)
@@ -619,9 +630,12 @@ func (md *machineDeployment) updateProcessGroup(ctx context.Context, machineTupl
 	ctx, span := tracing.GetTracer().Start(ctx, "update_process_group")
 	defer span.End()
 
-	if poolSize == 1 && len(machineTuples) > 1 && md.strategy == "rolling" {
+	if poolSize == 1 && len(machineTuples) > 1 && (md.strategy == "rolling" || md.strategy == "canary") {
 		peers := make(regionalPeers)
 		for _, pair := range machineTuples {
+			if _, staged := md.stagedReplacements.Load(pair.plannedID); staged {
+				continue
+			}
 			if m := pair.oldMachine; m != nil && m.LeaseNonce != "" && pair.newMachine != nil {
 				peers.record(m)
 			}

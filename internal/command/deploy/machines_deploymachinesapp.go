@@ -743,8 +743,7 @@ func (md *machineDeployment) updateExistingMachines(ctx context.Context, updateE
 	md.machineSet.StartBackgroundLeaseRefresh(ctx, md.leaseTimeout, md.leaseDelayBetween)
 
 	// Without recovery there is no fresh list after the release command.
-	md.refreshRetainedMachines(nil)
-	md.createFirstByRegion = make(map[string]string)
+	md.beginReplacementBatch(nil)
 	for _, e := range updateEntries {
 		if e.leasableMachine.HasLease() {
 			md.recordCreateFirst(e.leasableMachine.Machine(), e.launchInput.Config)
@@ -1095,7 +1094,7 @@ func (md *machineDeployment) updateEntriesGroup(parentCtx context.Context, group
 	defer span.End()
 
 	var peers regionalPeers
-	if md.strategy == "rolling" && poolSize == 1 && len(entries) > 1 {
+	if poolSize == 1 && len(entries) > 1 {
 		peers = make(regionalPeers)
 		for _, entry := range entries {
 			if entry.leasableMachine.HasLease() {

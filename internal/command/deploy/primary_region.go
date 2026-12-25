@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"sync"
 	"time"
 
 	fly "github.com/superfly/fly-go"
@@ -93,7 +95,7 @@ func (md *machineDeployment) loadRegions(ctx context.Context) {
 // Machine we need either an open region or evidence that a resource stays.
 func (md *machineDeployment) checkRegion(ctx context.Context, region string, removing bool) (bool, error) {
 	if removing {
-		md.replacementRegions.Do(func() { md.loadRegions(ctx) })
+		md.replacements.regions.Do(func() { md.loadRegions(ctx) })
 	} else {
 		md.loadRegions(ctx)
 	}
@@ -137,7 +139,7 @@ func createdVolumeRegions(volumes []fly.Volume) map[string]bool {
 // Removing the last mount skips setVolumes. A volume still attached to a
 // Machine may already be scheduled for deletion and no longer count.
 func (md *machineDeployment) hasRegionalVolume(ctx context.Context, region string) bool {
-	md.replacementVolumes.Do(func() {
+	md.replacements.volumes.Do(func() {
 		if md.volumeRegions != nil {
 			return
 		}
@@ -164,6 +166,12 @@ type regionalPeers map[string]retainedMachine
 func (peers regionalPeers) record(m *fly.Machine) {
 	if persistentMachine(m) && m.Region != "" {
 		peers[m.ID] = retainedMachine{region: m.Region}
+	}
+}
+
+func (peers regionalPeers) recordUnleased(m *fly.Machine) {
+	if persistentMachine(m) && m.Region != "" {
+		peers[m.ID] = retainedMachine{region: m.Region, verify: true}
 	}
 }
 
@@ -221,39 +229,75 @@ func canCreateFirst(current, desired *fly.MachineConfig) bool {
 	return len(current.Mounts) == 0 && len(desired.Mounts) == 0 && desired.Spot == nil
 }
 
-// A rolling group with one worker can rely on a leased peer until its
-// turn, then on the actual result of that update. Never share this set
-// between process groups, started and stopped batches, or retry attempts.
+// A serial group can rely on a leased peer until its turn, then on the
+// actual result of that update. Never share this set between process
+// groups, started and stopped batches, or retry attempts.
 type rollingPeersKey struct{}
 
 func (peers regionalPeers) updated(previous, current *fly.Machine) {
 	if previous != nil {
-		// The result supersedes the original create-first plan.
+		// Shadow the initial plan even if the result is no longer persistent.
 		peers[previous.ID] = retainedMachine{}
 	}
-	if persistentMachine(current) {
-		// Replacements release their leases after cutover.
-		peers[current.ID] = retainedMachine{region: current.Region, verify: previous == nil || previous.ID != current.ID}
+	if previous != nil && current != nil && previous.ID == current.ID {
+		peers.record(current)
+	} else {
+		peers.recordUnleased(current)
 	}
 }
 
-// Even if the in-place update fails, this Machine will stay in the region
-// until its replacement exists. Never count a second destroy-first target.
+// Workers share inventory lookups within one attempt. After they join, a
+// fresh batch can retry interrupted reads while keeping successful results.
+type replacementBatch struct {
+	regions, volumes sync.Once
+	mu               sync.Mutex
+	peers            regionalPeers
+}
+
+func (md *machineDeployment) beginReplacementBatch(live map[string]*fly.Machine) {
+	md.refreshRetainedMachines(live)
+	md.replacements = replacementBatch{peers: make(regionalPeers)}
+}
+
+// The caller holds a lease. Even if an update fails, this Machine stays
+// until its replacement exists. Never count another destroy-first plan.
 func (md *machineDeployment) recordCreateFirst(m *fly.Machine, desired *fly.MachineConfig) {
 	if persistentMachine(m) && m.Region != "" && desired != nil && !desired.AutoDestroy && canCreateFirst(m.Config, desired) {
-		md.createFirstByRegion[m.Region] = m.ID
+		md.replacements.peers[m.ID] = retainedMachine{region: m.Region}
 	}
+}
+
+// Switch identities before DELETE, including when its response is lost.
+// The replacement can lose its lease before a sibling checks it.
+func (b *replacementBatch) cutover(originalID string, next *fly.Machine) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if _, ok := b.peers[originalID]; ok {
+		delete(b.peers, originalID)
+		b.peers.recordUnleased(next)
+	}
+}
+
+// Never hold the lock across an API call. The serial group's results take
+// precedence over its initial plan.
+func (b *replacementBatch) snapshot(serial regionalPeers) regionalPeers {
+	b.mu.Lock()
+	peers := maps.Clone(b.peers)
+	b.mu.Unlock()
+	if len(peers) == 0 {
+		return serial
+	}
+	maps.Copy(peers, serial)
+
+	return peers
 }
 
 func (md *machineDeployment) checkReplacementRegion(ctx context.Context, id, region string) error {
 	if md.restartOnly || ctx.Value(deploycontext.IsFirstLaunchKey) == true || region == "" {
 		return ctx.Err()
 	}
-	peers, _ := ctx.Value(rollingPeersKey{}).(regionalPeers)
-	sibling := md.createFirstByRegion[region]
-	if _, serial := peers[sibling]; !serial && sibling != "" && sibling != id {
-		return ctx.Err()
-	}
+	serial, _ := ctx.Value(rollingPeersKey{}).(regionalPeers)
+	peers := md.replacements.snapshot(serial)
 	if peers.hasPeer(id, region) || md.retainedMachines.hasPeer(id, region) {
 		return ctx.Err()
 	}

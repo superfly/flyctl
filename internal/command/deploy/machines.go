@@ -165,10 +165,8 @@ type machineDeployment struct {
 	availableVolumeCounts map[string]map[string]int
 	inventoryRegions      *flaps.RegionData
 	retainedMachines      regionalPeers
-	createFirstByRegion   map[string]string
+	replacements          replacementBatch
 	volumeRegions         map[string]bool
-	replacementRegions    sync.Once
-	replacementVolumes    sync.Once
 	strategy              string
 	releaseId             string
 	releaseVersion        int
