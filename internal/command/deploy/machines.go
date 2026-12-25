@@ -26,6 +26,7 @@ import (
 	"github.com/superfly/flyctl/internal/command/deploy/statics"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/prompt"
@@ -763,21 +764,23 @@ func (md *machineDeployment) validateVolumeConfig(ctx context.Context) error {
 					fmt.Fprintln(md.io.ErrOut, md.colorize.Red(msg))
 
 					if md.ignoreYesFlag || !flag.GetYes(ctx) {
+						// Whether to detach the volume is the user's choice. Declining, or a run
+						// that can't prompt, is not sent to Sentry.
 						switch confirmed, err := prompt.Confirm(ctx, "Do you still want to continue and detach the volume? This will replace the machine."); {
 						case err == nil:
 							if !confirmed {
-								return fmt.Errorf(
+								return flyerr.Expected(fmt.Errorf(
 									"deployment cancelled: machine %s [%s] has a volume mounted but app config does not specify a volume; "+
 										"remove the volume from the machine or add a [mounts] section to fly.toml",
 									m.ID, groupName,
-								)
+								))
 							}
 						case prompt.IsNonInteractive(err):
-							return prompt.NonInteractiveError(fmt.Sprintf(
+							return flyerr.Expected(prompt.NonInteractiveError(fmt.Sprintf(
 								"machine %s [%s] has a volume mounted but app config does not specify a volume; "+
 									"add a [mounts] section to fly.toml, or run 'fly deploy --yes' to detach the volume and replace the machine",
 								m.ID, groupName,
-							))
+							)))
 						default:
 							return err
 						}
