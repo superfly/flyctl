@@ -43,6 +43,8 @@ func (c *lostStopClient) Stop(ctx context.Context, app string, in fly.StopMachin
 func TestBlueGreenLostStop(t *testing.T) {
 	for _, scenario := range []string{
 		"started", "stopped", "stopping", "replaced", "restarted", "missing history",
+		"delayed stop", "started with stop event", "started after stop", "started after exit", "started after crash", "started between stops",
+		"stop marked started", "exit marked started", "stop after exit",
 		"late restart", "host unavailable", "sibling wait failed", "destroy refused", "sibling destroy failed",
 		"both deletes failed", "instance only", "legacy read", "version only", "no version", "conflicting version", "legacy lease mismatch",
 		"queued replacement", "lease lost", "lease expires", "natural exit", "crash",
@@ -215,7 +217,7 @@ func TestBlueGreenLostStop(t *testing.T) {
 					}
 				}
 				switch scenario {
-				case "requested exit", "requested monitor exit", "stopped", "stopping", "destroy refused", "crash", "sibling destroy failed", "both deletes failed", "instance only", "legacy read", "version only":
+				case "delayed stop", "requested exit", "requested monitor exit", "stopped", "stopping", "destroy refused", "crash", "sibling destroy failed", "both deletes failed", "instance only", "legacy read", "version only":
 					if guardedFailed || siblingFailed {
 						require.ErrorIs(t, err, ErrDestroyBlueMachines)
 						if guardedFailed {
@@ -273,8 +275,35 @@ func lostStopSnapshot(ctx context.Context, scenario string, m *fly.Machine, elap
 			<-ctx.Done()
 			return nil, ctx.Err()
 		}
+	case "stop marked started":
+		stop.Status = "started"
+	case "exit marked started", "stop after exit":
+		stop.Status = "stopped"
+		current.Events[0], current.Events[1] = stop, current.Events[0]
+		if scenario == "exit marked started" {
+			current.Events[1].Status = "started"
+		}
 	case "started", "sibling wait failed":
 		return m, nil
+	case "delayed stop", "started with stop event", "started after stop", "started after exit", "started after crash", "started between stops":
+		// The next read looks stopped. Never discard evidence of an
+		// intervening restart just because the version stayed the same.
+		if elapsed < time.Second {
+			current.State = "started"
+			current.Events = current.Events[2:]
+			switch scenario {
+			case "started with stop event":
+				current.Events[0].Type = "stop"
+			case "started after stop":
+				current.Events[1] = stop
+			case "started after exit", "started after crash":
+				current.Events[1] = &fly.MachineEvent{ID: "earlier", Type: strings.TrimPrefix(scenario, "started after "), Status: "stopped"}
+			case "started between stops":
+				current.State = "stopped"
+				current.Events[1] = stop
+				current.Events = append([]*fly.MachineEvent{{ID: "later", Type: "stop", Status: "stopped"}}, current.Events...)
+			}
+		}
 	case "stopping":
 		if elapsed < 71*time.Second {
 			current.State = "stopping"

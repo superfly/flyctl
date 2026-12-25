@@ -1008,33 +1008,48 @@ func sameBlueRun(want, current *fly.Machine) bool {
 	}
 	// Even the listed Machine can be stopped during restart backoff.
 	var sawStop, sawExit bool
-	for _, event := range current.Events {
+	for i, event := range current.Events {
 		if event == nil || event.ID == "" {
 			return false
 		}
 		switch event.Type {
 		case "stop":
+			if event.Status != "stopping" && event.Status != fly.MachineStateStopped {
+				return false
+			}
 			sawStop = true
 		case "exit", "crash":
-			// Two exits cannot establish a single uninterrupted run.
+			// An exit must be the last transition of this run.
 			exit, ok := blueExit(event.Request)
-			if !ok || sawExit {
+			if !ok || sawExit || sawStop || event.Status != fly.MachineStateStopped {
 				return false
 			}
 			sawExit = true
 			// A restart in progress can also mark its exit as requested.
 			// Only use an exit alone for a run we saw started.
-			if exit != nil && exit.RequestedStop && event.Type == "exit" && event.Status == fly.MachineStateStopped &&
+			if exit != nil && exit.RequestedStop && event.Type == "exit" &&
 				want.State == fly.MachineStateStarted && current.State == fly.MachineStateStopped {
 				sawStop = true
 			}
 		}
 		if event.ID == want.Events[0].ID {
-			return event.Type == want.Events[0].Type && event.Status == want.State &&
-				(current.State == fly.MachineStateStarted || sawStop)
+			if event.Type != want.Events[0].Type || event.Status != want.State {
+				return false
+			}
+			if current.State == fly.MachineStateStarted {
+				return want.State == fly.MachineStateStarted && !sawStop && !sawExit
+			}
+
+			return sawStop
 		}
 		switch event.Type {
-		case "metadata_update", "cordon", "exit", "crash", "stop":
+		case "metadata_update", "cordon":
+			// These events preserve state. A change here implies a missing
+			// transition, even if the Machine has since stopped again.
+			if i+1 == len(current.Events) || current.Events[i+1] == nil || current.Events[i+1].Status != event.Status {
+				return false
+			}
+		case "exit", "crash", "stop":
 		default:
 			return false
 		}
