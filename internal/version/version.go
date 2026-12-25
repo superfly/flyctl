@@ -228,7 +228,8 @@ func Parse(version string) (Version, error) {
 	if parts[0] != "0" {
 		// if any part is zero padded, return an error
 		for _, part := range parts {
-			if part[0] == '0' {
+			// Empty parts are left for strconv.Atoi to report.
+			if part != "" && part[0] == '0' {
 				return Version{}, &InvalidVersionError{version, "date parts cannot be zero padded"}
 			}
 		}
