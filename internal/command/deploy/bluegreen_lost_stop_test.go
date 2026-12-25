@@ -44,6 +44,7 @@ func TestBlueGreenLostStop(t *testing.T) {
 	for _, scenario := range []string{
 		"started", "stopped", "stopping", "replaced", "restarted", "missing history",
 		"late restart", "host unavailable", "sibling wait failed", "destroy refused", "sibling destroy failed",
+		"both deletes failed", "instance only", "legacy read", "version only", "no version", "conflicting version", "legacy lease mismatch",
 		"queued replacement", "lease lost", "lease expires", "natural exit", "crash",
 		"abort", "cancel", "deadline", "final deadline", "restart pending", "restart stopping",
 	} {
@@ -64,6 +65,10 @@ func TestBlueGreenLostStop(t *testing.T) {
 			m.State, m.Version, m.InstanceID = "started", "v1", "v1"
 			m.Events = []*fly.MachineEvent{{ID: "first", Type: "start", Status: "started"}}
 			switch scenario {
+			case "instance only", "legacy lease mismatch":
+				m.Version = ""
+			case "version only":
+				m.InstanceID = ""
 			case "restart pending":
 				m.State = "stopped"
 				m.Events[0] = &fly.MachineEvent{ID: "first", Type: "exit", Status: "stopped", Request: &fly.MachineRequest{ExitEvent: &fly.MachineExitEvent{Restarting: true}}}
@@ -90,6 +95,9 @@ func TestBlueGreenLostStop(t *testing.T) {
 					bg.timeout = 5 * time.Second
 				}
 				c.lease = &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Version: "v1", ExpiresAt: time.Now().Add(time.Hour).Unix()}}
+				if scenario == "legacy lease mismatch" {
+					c.lease.Data.Version = "v2"
+				}
 				if scenario == "lease lost" {
 					c.lease.Data.Nonce = "another"
 				}
@@ -122,13 +130,14 @@ func TestBlueGreenLostStop(t *testing.T) {
 
 					return lostStopSnapshot(ctx, scenario, m, time.Since(start), bg.aborted, cancel)
 				}
-				if scenario == "destroy refused" || scenario == "sibling destroy failed" {
-					bg.blueMachines[1].launchInput.ID = "2"
+				guardedFailed := scenario == "destroy refused" || scenario == "both deletes failed"
+				siblingFailed := scenario == "sibling destroy failed" || scenario == "both deletes failed"
+				if guardedFailed || siblingFailed {
 					c.destroyFunc = func(id string) error {
-						if scenario == "sibling destroy failed" && id == "2" {
+						if siblingFailed && id == "2" {
 							return errors.New("destroy refused")
 						}
-						if scenario == "destroy refused" && id == "1" {
+						if guardedFailed && id == "1" {
 							return &flaps.FlapsError{ResponseStatusCode: 408, OriginalError: errors.New("lost destroy response")}
 						}
 
@@ -176,12 +185,21 @@ func TestBlueGreenLostStop(t *testing.T) {
 				if err != nil {
 					before := out.String()
 					require.NoError(t, bg.Rollback(t.Context(), err))
-					if scenario == "sibling destroy failed" {
-						rollback := strings.TrimPrefix(out.String(), before)
+					rollback := strings.TrimPrefix(out.String(), before)
+					if siblingFailed {
+						require.ErrorContains(t, err, "1 blue machine(s) were not destroyed: 2")
+						require.Contains(t, before, formatDestroyCommand(bg.app.Name, []string{"2"}))
+					}
+					switch scenario {
+					case "both deletes failed":
+						require.Contains(t, rollback, "fly machine status -a test-app 1")
+						require.NotContains(t, rollback, "fly machine status -a test-app 2")
+						require.NotContains(t, rollback, "--force")
+					case "sibling destroy failed":
 						require.Contains(t, rollback, "Failed to destroy blue machines (2)")
 						require.Contains(t, rollback, "fly machines destroy --force")
 						require.NotContains(t, rollback, "fly machine status")
-					} else {
+					default:
 						require.NotContains(t, out.String(), "--force")
 					}
 				}
@@ -194,13 +212,13 @@ func TestBlueGreenLostStop(t *testing.T) {
 					}
 				}
 				switch scenario {
-				case "stopped", "stopping", "destroy refused", "crash", "sibling destroy failed":
-					switch scenario {
-					case "sibling destroy failed":
+				case "stopped", "stopping", "destroy refused", "crash", "sibling destroy failed", "both deletes failed", "instance only", "legacy read", "version only":
+					if guardedFailed || siblingFailed {
 						require.ErrorIs(t, err, ErrDestroyBlueMachines)
-					case "destroy refused":
-						require.ErrorContains(t, err, "lost destroy response")
-					default:
+						if guardedFailed {
+							require.ErrorContains(t, err, "lost destroy response")
+						}
+					} else {
 						require.NoError(t, err)
 					}
 					require.ElementsMatch(t, []string{"1", "2"}, ids)
@@ -209,7 +227,7 @@ func TestBlueGreenLostStop(t *testing.T) {
 					}
 				default:
 					switch scenario {
-					case "late restart", "queued replacement", "lease expires", "lease lost", "final deadline":
+					case "late restart", "queued replacement", "lease expires", "lease lost", "final deadline", "legacy lease mismatch":
 						require.ErrorIs(t, err, ErrDestroyBlueMachines)
 						require.Equal(t, []string{"2"}, ids)
 					default:
@@ -283,6 +301,12 @@ func lostStopSnapshot(ctx context.Context, scenario string, m *fly.Machine, elap
 		current.Events = nil
 	case "host unavailable":
 		current.HostStatus = fly.HostStatusUnreachable
+	case "legacy read":
+		current.Version = ""
+	case "conflicting version":
+		current.InstanceID = "v2"
+	case "no version":
+		current.Version, current.InstanceID = "", ""
 	case "replaced":
 		current.Version, current.InstanceID = "v2", "v2"
 	}
