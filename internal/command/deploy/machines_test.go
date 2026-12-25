@@ -23,6 +23,7 @@ import (
 	"github.com/superfly/flyctl/internal/buildinfo"
 	"github.com/superfly/flyctl/internal/flag/flagctx"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/prompt"
@@ -315,6 +316,87 @@ func testFlyLaunchMachine(id string) *fly.Machine {
 		fly.MachineConfigMetadataKeyFlyPlatformVersion: fly.MachineFlyPlatformVersion2,
 		fly.MachineConfigMetadataKeyFlyProcessGroup:    fly.MachineProcessGroupApp,
 	})
+}
+
+func TestUpdateOnlyProcessGroups(t *testing.T) {
+	newMachine := func(id, region, group string) *fly.Machine {
+		return testProcessGroupMachine(id, region, map[string]string{fly.MachineConfigMetadataKeyFlyProcessGroup: group})
+	}
+	old := newMachine("old", "xyz", "old")
+	app := newMachine("app", "ord", "app")
+	stoppedOld := newMachine("stopped", "xyz", "old")
+	stoppedApp := newMachine("stopped", "ord", "app")
+	stoppedOld.State, stoppedApp.State = fly.MachineStateStopped, fly.MachineStateStopped
+	canary := newMachine("canary", "ord", "app")
+	stray := newMachine("stray", "xyz", "old")
+	canary.Config.Metadata["fly_canary"], stray.Config.Metadata["fly_canary"] = "true", "true"
+	temporary := newMachine("test", "ord", "app")
+	temporary.Config.AutoDestroy = true
+	incomplete := func(m *fly.Machine) *fly.Machine {
+		copy := *m
+		copy.HostStatus = fly.HostStatusUnreachable
+		copy.IncompleteConfig, copy.Config = m.Config, nil
+		return &copy
+	}
+
+	for _, tc := range []struct {
+		name     string
+		machines []*fly.Machine
+		filter   string
+		want     string
+	}{
+		{"rename", []*fly.Machine{old}, "", "block"},
+		{"stopped old group", []*fly.Machine{stoppedOld}, "", "block"},
+		{"unreachable old group", []*fly.Machine{incomplete(old)}, "", "block"},
+		{"unreachable stopped group", []*fly.Machine{incomplete(stoppedOld)}, "", "block"},
+		{"unconfirmed survivor", []*fly.Machine{old, incomplete(app)}, "old", "block"},
+		{"confirmed survivor", []*fly.Machine{incomplete(old), app}, "old", "remove"},
+		{"unreachable leftover canary", []*fly.Machine{incomplete(stray)}, "", "remove"},
+		{"unknown region", []*fly.Machine{newMachine("old", "", "old")}, "", "block"},
+		{"multiple obsolete Machines", []*fly.Machine{old, stoppedOld}, "", "block"},
+		{"temporary canary", []*fly.Machine{old, canary}, "", "block"},
+		{"filtered auto destroy", []*fly.Machine{old, temporary}, "old", "block"},
+		{"leftover canary only", []*fly.Machine{stray}, "", "remove"},
+		{"filtered survivor", []*fly.Machine{old, app}, "old", "remove"},
+		{"stopped survivor", []*fly.Machine{old, stoppedApp}, "", "remove"},
+		{"scaled to zero worker", []*fly.Machine{app}, "", "skip"},
+		{"selected new group", []*fly.Machine{old}, "worker", "skip"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			md := testMachineDeploymentForSetMachines(t, "rolling", tc.machines, nil)
+			md.updateOnly = true
+			md.appConfig.Processes = map[string]string{"app": "serve", "worker": "work"}
+			switch tc.filter {
+			case "old":
+				md.onlyMachines = map[string]bool{"old": true}
+			case "worker":
+				md.processGroups = map[string]bool{"worker": true}
+			}
+			ios, _, out, _ := iostreams.Test()
+			md.io = ios
+			err := md.setMachinesForDeployment(t.Context())
+			if tc.want == "block" {
+				require.ErrorContains(t, err, "--update-only")
+				require.True(t, flyerr.IsExpected(err))
+				require.Contains(t, flyerr.GetErrorSuggestion(err), "fly deploy --process-groups")
+				require.Contains(t, flyerr.GetErrorSuggestion(err), "fly scale count")
+
+				return
+			}
+			require.NoError(t, err)
+			diff := md.resolveProcessGroupChanges()
+			md.warnAboutProcessGroupChanges(diff)
+			require.NotContains(t, out.String(), "create")
+			if tc.want == "remove" {
+				require.Len(t, diff.machinesToRemove, 1)
+				require.Contains(t, out.String(), `destroy 1 "old" machine`)
+				require.Contains(t, out.String(), "--update-only")
+			} else {
+				require.Empty(t, diff.machinesToRemove)
+				require.Empty(t, out.String())
+			}
+		})
+	}
 }
 
 func testProcessGroupMachine(id, region string, metadata map[string]string) *fly.Machine {

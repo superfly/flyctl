@@ -2,8 +2,6 @@ package sentry
 
 import (
 	"errors"
-	"net/http"
-	"regexp"
 	"strings"
 
 	"github.com/superfly/fly-go/flaps"
@@ -25,11 +23,6 @@ var planLimitPrefixes = []string{
 // machineLimitMessage is how flaps says an organization is at its Machine
 // limit. flaps gives the refusal no status code of its own.
 const machineLimitMessage = "reached its machine limit"
-
-// The API gives this refusal no separate error code. Match only the two
-// complete suggestions it returns when a region is closed to new resources.
-var deprecatedRegionRefusal = regexp.MustCompile("^Region [a-z]{3} is deprecated and cannot have new resources provisioned\\. " +
-	"(Please consider using an alternate region such as [a-z]{3}|Please use an alternative region \\(see `fly platform regions`\\)\\.)$")
 
 // ignore reports whether err is an expected outcome that should not be sent
 // to Sentry.
@@ -66,7 +59,7 @@ func ignore(err error) bool {
 			if fe.ResponseStatusCode < 500 && isAccountLimit(fe.Error()) {
 				return true
 			}
-			if fe.ResponseStatusCode == http.StatusBadRequest && deprecatedRegionRefusal.MatchString(fe.Error()) {
+			if flyerr.IsDeprecatedRegionRefusal(fe) {
 				return true
 			}
 		}

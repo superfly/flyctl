@@ -78,6 +78,7 @@ type pendingGreenLaunch struct {
 }
 
 type blueGreen struct {
+	restartOnly         bool
 	launchMu            sync.Mutex
 	pendingLaunches     map[string]pendingGreenLaunch
 	unsafeLaunches      []error
@@ -171,6 +172,7 @@ func machineHasConfiguredChecks(cfg *fly.MachineConfig) bool {
 
 func BlueGreenStrategy(md *machineDeployment, blueMachines []*machineUpdateEntry) *blueGreen {
 	bg := &blueGreen{
+		restartOnly:         md.restartOnly,
 		greenMachines:       machineUpdateEntries{},
 		blueMachines:        blueMachines,
 		flaps:               md.flapsClient,
@@ -2134,6 +2136,9 @@ attemptsLoop:
 				attempts, delay, maxDelay = attempt+8, bg.launchRetryDelay, 15*time.Second
 			}
 			if !lookupOnly && !failedBeforeSend(launchErr) && !flapsutil.IsTransientFlapsError(launchErr) {
+				if !bg.restartOnly && isRegionRefusal(parent, launchErr) {
+					return nil, flyerr.WithSuggestion(launchErr, replacementRegionAdvice)
+				}
 				return nil, launchErr
 			}
 		}

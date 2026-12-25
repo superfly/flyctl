@@ -226,6 +226,13 @@ skip that question, and without a terminal --yes is required. A [mounts]
 source that names a different volume than the Machine's stops the deploy,
 even with --yes.
 
+If your primary region is deprecated, flyctl may ask whether to try
+creating new Machines or volumes there. With --yes or without a terminal,
+it skips the prompt. If flyctl stops before removing old process groups,
+deploy the new groups first or choose a region with --primary-region.
+Replacing an existing Machine uses its current region. If deleting it
+first could prevent its replacement there, flyctl stops even with --yes.
+
 To disable colorized output and show full Docker build output, set the
 environment variable NO_COLOR=1.`
 		short = "Deploy an app"
@@ -250,7 +257,7 @@ environment variable NO_COLOR=1.`
 		// Not in CommonFlags because it's not relevant to a first deploy
 		flag.Bool{
 			Name:        "update-only",
-			Description: "Do not create Machines for new process groups",
+			Description: "Do not create Machines for new process groups. Stop if removing obsolete groups would delete the last persistent Fly Launch Machine.",
 			Default:     false,
 		},
 		flag.Bool{

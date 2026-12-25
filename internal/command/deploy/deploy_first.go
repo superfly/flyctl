@@ -22,7 +22,7 @@ func (md *machineDeployment) provisionFirstDeploy(ctx context.Context, ipType st
 		fmt.Fprintf(md.io.ErrOut, "Failed to provision IP addresses. Use `fly ips` commands to remediate it. ERROR: %s", err)
 	}
 	if err := md.provisionVolumesOnFirstDeploy(ctx); err != nil {
-		return fmt.Errorf("failed to provision seed volumes: %w", err)
+		return fmt.Errorf("failed to provision seed volumes: %w", withRegionAdvice(ctx, err))
 	}
 
 	return nil
