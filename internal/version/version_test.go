@@ -258,3 +258,16 @@ func TestNestedJSONMarshalling(t *testing.T) {
 	assert.Equal(t, a, b)
 	// assert.True(t, v1.Equal(v2))
 }
+
+func TestParseEmptyPart(t *testing.T) {
+	for _, s := range []string{"2023.1.", "1..2", ".1.2", "v..", "2023.8.-stable.1"} {
+		t.Run(s, func(t *testing.T) {
+			_, err := Parse(s)
+			var verr *InvalidVersionError
+			assert.ErrorAs(t, err, &verr)
+		})
+	}
+
+	var v Version
+	assert.Error(t, json.Unmarshal([]byte(`"2023.1."`), &v))
+}
