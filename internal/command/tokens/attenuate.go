@@ -28,8 +28,9 @@ with no API call.
 
 The token to restrict is the one fly is using, normally passed with ` + "`-t`" + `
 or ` + "`FLY_API_TOKEN`" + `. Caveats are a JSON-encoded caveat set read from
-` + "`--file`" + ` or standard input. See https://github.com/superfly/macaroon
-for the caveat format.` + tokenFormatNote + `
+` + "`--file`" + ` or standard input. See
+https://docs.fly.io/security/token-caveats for every type of caveat and its
+options, with examples.` + tokenFormatNote + `
 
 To narrow a Sprites API token instead, pass any of the Sprites narrowing
 flags. The token comes from ` + "`SPRITE_TOKEN`" + `, or else ` + "`--access-token`" + `
