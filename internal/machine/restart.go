@@ -59,5 +59,6 @@ func restartInput(m *fly.Machine, input fly.RestartMachineInput) fly.RestartMach
 	if input.Timeout == 0 && stop.Timeout != nil {
 		input.Timeout = stop.Timeout.Duration
 	}
+
 	return input
 }
