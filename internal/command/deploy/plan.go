@@ -1460,7 +1460,7 @@ func (md *machineDeployment) launchPlannedMachine(ctx context.Context, input fly
 	}
 
 	if !md.restartOnly && isRegionRefusal(ctx, err) {
-		return m, &unrecoverableError{err: flyerr.WithSuggestion(err, replacementRegionAdvice)}
+		return m, flyerr.WithSuggestion(err, replacementRegionAdvice)
 	}
 
 	return m, withMachineLimitAdvice(err, orgWideLimitNote)
