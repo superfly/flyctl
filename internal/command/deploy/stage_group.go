@@ -52,9 +52,19 @@ func (md *machineDeployment) stageGroup(ctx context.Context, name string, origin
 	}
 	// The release and new launch can take time. Recheck ownership and
 	// version for both identities before committing to the cutover.
-	lease, err := md.acquireMachineLease(ctx, original.ID)
+	// A force delete can wait for shutdown well beyond the default 13s
+	// launch lease. Cover the supported stop window and the response.
+	shutdown := time.Minute
+	if stop := original.Config.StopConfig; stop != nil && stop.Timeout != nil {
+		shutdown = min(5*time.Minute, max(shutdown, stop.Timeout.Duration))
+	}
+	ttl := int(shutdown/time.Second) + 30
+	lease, err := md.flapsClient.AcquireLease(ctx, md.app.Name, original.ID, &ttl)
 	if err != nil {
 		return lm, err
+	}
+	if lease == nil || lease.Data == nil || lease.Data.Nonce == "" {
+		return lm, fmt.Errorf("missing lease on original Machine %s", original.ID)
 	}
 	old := *original
 	old.LeaseNonce = lease.Data.Nonce
@@ -67,13 +77,12 @@ func (md *machineDeployment) stageGroup(ctx context.Context, name string, origin
 	if lease.Status != "success" || lease.Data.Version != old.Version {
 		return lm, fmt.Errorf("original Machine %s changed during deploy", old.ID)
 	}
-	expires, err := md.renewGroupLease(ctx, m)
-	if err != nil {
+	if _, err := md.renewGroupLease(ctx, m); err != nil {
 		return lm, err
 	}
-	deadline := min(lease.Data.ExpiresAt, expires.Unix()) - 1
-	if deadline <= time.Now().Unix() {
-		return lm, errors.New("lease expired before process group change")
+	deadline := time.Unix(lease.Data.ExpiresAt-1, 0)
+	if time.Until(deadline) < shutdown+5*time.Second {
+		return lm, errors.New("insufficient lease time for process group change")
 	}
 	if err := ctx.Err(); err != nil {
 		return lm, err
@@ -81,7 +90,7 @@ func (md *machineDeployment) stageGroup(ctx context.Context, name string, origin
 
 	// Once DELETE starts, finish activation even if the caller cancels.
 	// An unknown outcome must never start a second copy of a worker.
-	remove, stop := context.WithDeadline(fly.WithoutHTTPRetries(context.WithoutCancel(ctx)), time.Unix(deadline, 0))
+	remove, stop := context.WithDeadline(fly.WithoutHTTPRetries(context.WithoutCancel(ctx)), deadline)
 	defer stop()
 	if err := machcmd.Destroy(remove, md.app.Name, &old, true); err != nil {
 		return lm, err
@@ -93,11 +102,23 @@ func (md *machineDeployment) stageGroup(ctx context.Context, name string, origin
 	}
 	activate, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
+	if _, err := md.renewGroupLease(activate, m); err != nil {
+		return lm, err
+	}
 	if _, err := md.flapsClient.Start(activate, md.app.Name, m.ID, m.LeaseNonce); err != nil {
 		return lm, fmt.Errorf("starting staged Machine %s: %w", m.ID, err)
 	}
+	if _, err := md.renewGroupLease(activate, m); err != nil {
+		return lm, err
+	}
 	if err := md.flapsClient.Uncordon(activate, md.app.Name, m.ID, m.LeaseNonce); err != nil {
 		return lm, fmt.Errorf("uncordoning staged Machine %s: %w", m.ID, err)
+	}
+	// A future manual cordon must not look like an interrupted rename.
+	cleanup, done := context.WithTimeout(fly.WithoutHTTPRetries(activate), 2*time.Second)
+	defer done()
+	if err := md.flapsClient.DeleteMetadata(cleanup, md.app.Name, m.ID, stagedGroupKey); err != nil {
+		fmt.Fprintf(md.io.ErrOut, "Warning: Machine %s is active but its staging marker could not be cleared: %v\n", m.ID, err)
 	}
 	lm.skipLaunch = false
 

@@ -26,17 +26,13 @@ func (md *machineDeployment) checkPrimaryRegion(ctx context.Context) error {
 	if md.restartOnly || ctx.Value(deploycontext.IsFirstLaunchKey) == true {
 		return nil
 	}
-	diff := md.resolveProcessGroupChanges()
 	// An interrupted rename can leave the new group present but cordoned.
-	// A later manual cordon after the old Machine is gone is unrelated.
+	// The old Machine may already be gone. A normal update of a stopped
+	// Machine would leave it stopped and report success.
 	for _, lm := range md.machineSet.GetMachines() {
 		m := lm.Machine()
 		if original := m.GetMetadataByKey(stagedGroupKey); original != "" && m.Cordoned {
-			for _, old := range diff.machinesToRemove {
-				if old.Machine().ID == original {
-					return unfinishedGroup(m.ID, original)
-				}
-			}
+			return unfinishedGroup(m.ID, original)
 		}
 	}
 	if md.volumeRegions[region] {
@@ -46,6 +42,7 @@ func (md *machineDeployment) checkPrimaryRegion(ctx context.Context) error {
 		return nil
 	}
 
+	diff := md.resolveProcessGroupChanges()
 	newGroups := !md.updateOnly && len(diff.groupsNeedingMachines) > 0
 	release := !md.skipReleaseCommand && md.appConfig.Deploy != nil && md.appConfig.Deploy.ReleaseCommand != ""
 	canary := md.strategy == "canary" && !md.isFirstDeploy

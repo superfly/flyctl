@@ -12,16 +12,18 @@ import (
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/mock"
+	"github.com/superfly/flyctl/internal/uiex"
 )
 
 func TestStageGroup(t *testing.T) {
-	for _, kind := range []string{"allowed", "catalog unavailable", "refusal", "wrong group", "changed original", "changed replacement", "cancel before deletion", "delete failed", "cancel during deletion", "start failed", "uncordon failed"} {
+	for _, kind := range []string{"allowed", "catalog unavailable", "refusal", "wrong group", "changed original", "changed replacement", "cancel before deletion", "delete failed", "cancel during deletion", "start failed", "uncordon failed", "changed after start"} {
 		t.Run(kind, func(t *testing.T) {
 			old := testFlyLaunchMachine("old")
 			old.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = "worker"
 			old.Region, old.Version = "xyz", "v1"
 			md := testMachineDeploymentForSetMachines(t, "immediate", []*fly.Machine{old}, nil)
 			md.img, md.appConfig.PrimaryRegion = "example", "xyz"
+			md.releaseId = "attempt"
 			md.appConfig.HTTPService = nil
 			md.waitTimeout, md.leaseTimeout = time.Minute, time.Minute
 			client := md.flapsClient.(*mock.FlapsClient)
@@ -50,6 +52,7 @@ func TestStageGroup(t *testing.T) {
 					return nil, refusal
 				}
 				staged = &fly.Machine{ID: "new", Version: "v2", State: "stopped", Cordoned: true, Region: in.Region, Config: in.Config, LeaseNonce: "new-lease"}
+				require.False(t, composeReleaseMachine(staged, &uiex.Release{ID: "attempt", Status: "failed"}))
 				if kind == "wrong group" {
 					staged.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = "other"
 				}
@@ -64,20 +67,24 @@ func TestStageGroup(t *testing.T) {
 			grant := func(id, version string) *fly.MachineLease {
 				return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: id + "-lease", Version: version, ExpiresAt: time.Now().Add(time.Minute).Unix()}}
 			}
-			client.AcquireLeaseFunc = func(_ context.Context, _, id string, _ *int) (*fly.MachineLease, error) {
+			client.AcquireLeaseFunc = func(_ context.Context, _, id string, ttl *int) (*fly.MachineLease, error) {
 				require.Equal(t, "old", id)
 				if kind == "changed original" {
 					return grant(id, "other"), nil
 				}
 
-				return grant(id, old.Version), nil
+				g := grant(id, old.Version)
+				g.Data.ExpiresAt = time.Now().Unix() + int64(*ttl)
+
+				return g, nil
 			}
+			started := false
 			client.RefreshLeaseFunc = func(_ context.Context, _, id string, _ *int, nonce string) (*fly.MachineLease, error) {
 				require.Equal(t, "new-lease", nonce)
 				if kind == "cancel before deletion" {
 					cancel()
 				}
-				if kind == "changed replacement" {
+				if kind == "changed replacement" || kind == "changed after start" && started {
 					return grant(id, "other"), nil
 				}
 
@@ -89,7 +96,9 @@ func TestStageGroup(t *testing.T) {
 
 				return nil
 			}
-			client.DestroyFunc = func(_ context.Context, _ string, in fly.RemoveMachineInput, nonce string) error {
+			client.DestroyFunc = func(c context.Context, _ string, in fly.RemoveMachineInput, nonce string) error {
+				deadline, ok := c.Deadline()
+				require.True(t, ok && time.Until(deadline) > 65*time.Second)
 				calls = append(calls, "delete:"+in.ID)
 				require.Equal(t, "old-lease", nonce)
 				if kind == "cancel during deletion" {
@@ -102,6 +111,7 @@ func TestStageGroup(t *testing.T) {
 				return nil
 			}
 			client.StartFunc = func(c context.Context, _, id, nonce string) (*fly.MachineStartResponse, error) {
+				started = true
 				calls = append(calls, "start:"+id)
 				require.NoError(t, c.Err())
 				require.Equal(t, "new-lease", nonce)
@@ -121,6 +131,13 @@ func TestStageGroup(t *testing.T) {
 
 				return nil
 			}
+			client.DeleteMetadataFunc = func(_ context.Context, _, id, key string) error {
+				require.Equal(t, "new", id)
+				require.Equal(t, stagedGroupKey, key)
+				delete(staged.Config.Metadata, key)
+
+				return nil
+			}
 			require.NoError(t, md.setMachinesForDeployment(ctx))
 			require.NoError(t, md.checkPrimaryRegion(ctx))
 			err := md.deployMachinesApp(ctx)
@@ -136,11 +153,12 @@ func TestStageGroup(t *testing.T) {
 				require.Equal(t, []string{"launch", "wait:new", "release:old", "release:new"}, calls)
 			case "delete failed":
 				require.Equal(t, []string{"launch", "wait:new", "delete:old", "release:old", "release:new"}, calls)
-			case "start failed":
+			case "start failed", "changed after start":
 				require.Equal(t, []string{"launch", "wait:new", "delete:old", "start:new", "release:new"}, calls)
 			default:
 				require.Equal(t, []string{"launch", "wait:new", "delete:old", "start:new", "uncordon:new", "release:new"}, calls)
 				if kind != "uncordon failed" {
+					require.Empty(t, staged.GetMetadataByKey(stagedGroupKey))
 					if kind != "cancel during deletion" {
 						require.NoError(t, err)
 					}
@@ -148,7 +166,11 @@ func TestStageGroup(t *testing.T) {
 				}
 			}
 			require.ErrorContains(t, err, "staged to replace old")
-			retry := testMachineDeploymentForSetMachines(t, "immediate", []*fly.Machine{old, staged}, nil)
+			remaining := []*fly.Machine{old, staged}
+			if kind == "start failed" || kind == "uncordon failed" || kind == "changed after start" {
+				remaining = []*fly.Machine{staged}
+			}
+			retry := testMachineDeploymentForSetMachines(t, "immediate", remaining, nil)
 			require.NoError(t, retry.setMachinesForDeployment(t.Context()))
 			require.ErrorContains(t, retry.checkPrimaryRegion(t.Context()), "staged to replace old")
 		})
