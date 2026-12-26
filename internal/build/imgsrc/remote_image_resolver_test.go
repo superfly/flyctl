@@ -80,12 +80,33 @@ func TestRemoteImagePin(t *testing.T) {
 				require.Equal(t, tc.input, ref)
 				return &fly.Image{ID: "id", Ref: tc.guest, Digest: cached, CompressedSize: "100"}, nil
 			}}}
-			streams, _, _, _ := iostreams.Test()
+			streams, _, _, errBuf := iostreams.Test()
 			img, _, err := resolver.Run(t.Context(), nil, streams, RefOptions{ImageRef: tc.input}, newBuild(1, false))
 			require.NoError(t, err)
 			require.Equal(t, tc.guest, img.Tag)
 			require.Equal(t, cached, img.Digest)
 			require.Equal(t, tc.pin, img.ImagePin())
+			if strings.Contains(tc.input, "@") && requested != cached {
+				require.Contains(t, errBuf.String(), "Warning:")
+				require.Contains(t, errBuf.String(), requested)
+				require.Contains(t, errBuf.String(), cached)
+			} else {
+				require.NotContains(t, errBuf.String(), "Warning:")
+			}
 		})
 	}
+}
+
+func TestRemoteImageMatchingDigestDoesNotWarn(t *testing.T) {
+	const tag = "registry.example/app:v1"
+	digest := "sha256:" + strings.Repeat("a", 64)
+	resolver := remoteImageResolver{flyApi: &mock.Client{ResolveImageForAppFunc: func(_ context.Context, _, ref string) (*fly.Image, error) {
+		require.Equal(t, tag+"@"+digest, ref)
+		return &fly.Image{ID: "id", Ref: tag, Digest: digest, CompressedSize: "100"}, nil
+	}}}
+	streams, _, _, errBuf := iostreams.Test()
+	img, _, err := resolver.Run(t.Context(), nil, streams, RefOptions{ImageRef: tag + "@" + digest}, newBuild(1, false))
+	require.NoError(t, err)
+	require.Equal(t, tag+"@"+digest, img.ImagePin())
+	require.NotContains(t, errBuf.String(), "Warning:")
 }
