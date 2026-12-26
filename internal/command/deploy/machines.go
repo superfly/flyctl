@@ -449,6 +449,17 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 		}
 	}
 
+	// Include stopped and filtered Machines, but only those returned by
+	// ListFlyAppsMachines. A release command cannot keep an app running.
+	var candidates []string
+	if md.updateOnly && !md.restartOnly {
+		for _, m := range machines {
+			if mayBePersistent(m) && m.Config != nil {
+				candidates = append(candidates, m.ID)
+			}
+		}
+	}
+
 	nMachines := len(machines)
 	var activeMachines []*fly.Machine
 	activeMachinesLoaded := false
@@ -473,17 +484,6 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 		terminal.Debug("Found no machines that are part of Fly Apps Platform. Checking for active machines...")
 		if err := loadActiveMachines(); err != nil {
 			return err
-		}
-	}
-
-	// Include stopped and filtered Machines, but only those returned by
-	// ListFlyAppsMachines. A release command cannot keep an app running.
-	var candidates []string
-	if md.updateOnly && !md.restartOnly {
-		for _, m := range machines {
-			if mayBePersistent(m) && m.Config != nil {
-				candidates = append(candidates, m.ID)
-			}
 		}
 	}
 

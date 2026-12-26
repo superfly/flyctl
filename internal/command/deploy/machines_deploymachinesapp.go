@@ -626,11 +626,10 @@ func (md *machineDeployment) deployMachinesApp(ctx context.Context) error {
 		}
 	}
 
+	// Destroy machines that don't fit the current process groups
 	if err := md.confirmUpdateOnlyRemoval(ctx); err != nil {
 		return err
 	}
-
-	// Destroy machines that don't fit the current process groups
 	if err := md.machineSet.RemoveMachines(ctx, processGroupMachineDiff.machinesToRemove); err != nil {
 		return err
 	}

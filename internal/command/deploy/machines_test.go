@@ -320,7 +320,11 @@ func testFlyLaunchMachine(id string) *fly.Machine {
 
 func TestUpdateOnlyProcessGroups(t *testing.T) {
 	newMachine := func(id, region, group string) *fly.Machine {
-		return testProcessGroupMachine(id, region, map[string]string{fly.MachineConfigMetadataKeyFlyProcessGroup: group})
+		m := testFlyLaunchMachine(id)
+		m.Region = region
+		m.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = group
+
+		return m
 	}
 	old := newMachine("old", "xyz", "old")
 	app := newMachine("app", "ord", "app")
@@ -1517,6 +1521,7 @@ func TestUpdateOnlyPartialCanary(t *testing.T) {
 	m.IncompleteConfig, m.Config = m.Config, nil
 	m.IncompleteConfig.Guest = &fly.MachineGuest{CPUs: 2, CPUKind: "shared", MemoryMB: 512}
 	md := testMachineDeploymentForSetMachines(t, "canary", []*fly.Machine{m}, nil)
+	md.updateOnly = true
 	require.NoError(t, md.setMachinesForDeployment(t.Context()))
 	require.Equal(t, m.IncompleteConfig.Guest, md.inferCanaryGuest("app"))
 	require.Equal(t, md.machineGuest, md.inferCanaryGuest("worker"))
