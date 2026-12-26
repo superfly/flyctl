@@ -625,11 +625,15 @@ func (md *machineDeployment) deployMachinesApp(ctx context.Context) error {
 			return err
 		}
 	}
+	if len(md.updateOnlySurvivors) > 0 && len(processGroupMachineDiff.machinesToRemove) > 0 {
+		if err := md.removeWithSurvivor(ctx, processGroupMachineDiff.machinesToRemove); err != nil {
+			return err
+		}
+
+		return md.updateRemainingMachines(ctx)
+	}
 
 	// Destroy machines that don't fit the current process groups
-	if err := md.confirmUpdateOnlyRemoval(ctx); err != nil {
-		return err
-	}
 	if err := md.machineSet.RemoveMachines(ctx, processGroupMachineDiff.machinesToRemove); err != nil {
 		return err
 	}
@@ -645,6 +649,10 @@ func (md *machineDeployment) deployMachinesApp(ctx context.Context) error {
 		}
 	}
 
+	return md.updateRemainingMachines(ctx)
+}
+
+func (md *machineDeployment) updateRemainingMachines(ctx context.Context) error {
 	var machineUpdateEntries []*machineUpdateEntry
 	for _, lm := range md.machineSet.GetMachines() {
 		li, err := md.launchInputForUpdate(lm.Machine())

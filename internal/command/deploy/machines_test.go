@@ -1465,7 +1465,7 @@ func TestSetMachinesForDeploymentNormalizesDefaultGroupBeforeFiltering(t *testin
 }
 
 func TestUpdateOnlyBeforeRemoval(t *testing.T) {
-	for _, kind := range []string{"gone", "kept", "cancelled", "unmanaged", "temporary", "unconfirmed"} {
+	for _, kind := range []string{"gone", "kept", "cancelled", "unmanaged", "temporary", "unconfirmed", "busy", "changed", "expired", "archived", "release failed"} {
 		t.Run(kind, func(t *testing.T) {
 			old, peer := testFlyLaunchMachine("old"), testFlyLaunchMachine("web")
 			old.Region, peer.Region = "xyz", "xyz"
@@ -1480,6 +1480,37 @@ func TestUpdateOnlyBeforeRemoval(t *testing.T) {
 			client := md.flapsClient.(*mock.FlapsClient)
 			ctx, cancel := context.WithCancel(flapsutil.NewContextWithClient(withQuietIOStreams(t.Context()), client))
 			defer cancel()
+			peer.Version = "v1"
+			peer.LeaseNonce = "not ours"
+			held := false
+			var deletes, releases int
+			releaseErr := errors.New("release failed")
+			client.RefreshLeaseFunc = func(_ context.Context, _, id string, ttl *int, nonce string) (*fly.MachineLease, error) {
+				require.Empty(t, nonce)
+				require.Equal(t, peer.ID, id)
+				if kind == "busy" {
+					return nil, errors.New("leased by another deploy")
+				}
+				held = true
+				until := time.Now().Add(time.Duration(*ttl) * time.Second)
+				if kind == "expired" {
+					until = time.Now().Add(-time.Second)
+				}
+
+				return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: "ours", Version: "v1", ExpiresAt: until.Unix()}}, nil
+			}
+			client.ReleaseLeaseFunc = func(cleanup context.Context, _, id, nonce string) error {
+				require.NoError(t, cleanup.Err())
+				require.Equal(t, peer.ID, id)
+				require.Equal(t, "ours", nonce)
+				releases++
+				held = false
+				if kind == "release failed" {
+					return releaseErr
+				}
+
+				return nil
+			}
 			client.GetFunc = func(read context.Context, _, id string) (*fly.Machine, error) {
 				require.Equal(t, peer.ID, id)
 				_, bounded := read.Deadline()
@@ -1495,15 +1526,45 @@ func TestUpdateOnlyBeforeRemoval(t *testing.T) {
 					peer.Config.AutoDestroy = true
 				case "unconfirmed":
 					return nil, context.DeadlineExceeded
+				case "changed":
+					peer.Version = "v2"
+				case "archived":
+					peer.State = fly.MachineStateArchived
 				}
 
 				return peer, nil
 			}
 			stopped := errors.New("stop at first delete")
-			client.DestroyFunc = func(context.Context, string, fly.RemoveMachineInput, string) error { return stopped }
+			client.DestroyFunc = func(call context.Context, _ string, in fly.RemoveMachineInput, nonce string) error {
+				require.Equal(t, old.ID, in.ID)
+				require.Empty(t, nonce, "the survivor grant must never be sent to the obsolete Machine")
+				deletes++
+				// A competing scale-down arrives after the final GET.
+				if !held {
+					peer.State = fly.MachineStateDestroyed
+				}
+				_, bounded := call.Deadline()
+				assert.True(t, bounded)
+
+				return stopped
+			}
 			require.NoError(t, md.setMachinesForDeployment(ctx))
 			err := md.deployMachinesApp(ctx)
+			require.NotEqual(t, fly.MachineStateDestroyed, peer.State, "competing removal succeeded during DELETE")
+			require.False(t, held)
+			require.Equal(t, "not ours", peer.LeaseNonce)
+			if kind == "busy" {
+				require.Zero(t, releases)
+			} else {
+				require.Equal(t, 1, releases)
+			}
+			if kind != "kept" && kind != "release failed" {
+				require.Zero(t, deletes)
+			}
 			switch kind {
+			case "release failed":
+				require.ErrorIs(t, err, releaseErr)
+				require.ErrorIs(t, err, stopped)
 			case "kept":
 				require.ErrorIs(t, err, stopped)
 			case "cancelled":
@@ -1511,6 +1572,106 @@ func TestUpdateOnlyBeforeRemoval(t *testing.T) {
 			default:
 				require.ErrorContains(t, err, "--update-only")
 			}
+		})
+	}
+}
+
+func TestUpdateOnlySurvivorAcrossDeletes(t *testing.T) {
+	for _, kind := range []string{"renew", "busy first", "lost nonce", "lost version", "expired", "cancel", "slow renewal"} {
+		t.Run(kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a, b, peer := testFlyLaunchMachine("a"), testFlyLaunchMachine("b"), testFlyLaunchMachine("peer")
+				a.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = "old"
+				b.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = "old"
+				peer.InstanceID = "v1" // Older GET responses use instance_id.
+				md := testMachineDeploymentForSetMachines(t, "rolling", []*fly.Machine{a, b, peer}, nil)
+				md.updateOnly = true
+				md.excludeMachines = map[string]bool{peer.ID: true}
+				client := md.flapsClient.(*mock.FlapsClient)
+				ctx, cancel := context.WithCancel(flapsutil.NewContextWithClient(withQuietIOStreams(t.Context()), client))
+				defer cancel()
+				require.NoError(t, md.setMachinesForDeployment(ctx))
+				if kind == "busy first" {
+					md.updateOnlySurvivors = append([]string{"busy"}, md.updateOnlySurvivors...)
+				}
+				var held bool
+				var expiry time.Time
+				var deletes, renewals, releases int
+				client.RefreshLeaseFunc = func(call context.Context, _, id string, ttl *int, nonce string) (*fly.MachineLease, error) {
+					if id == "busy" {
+						return nil, errors.New("lease conflict")
+					}
+					require.Equal(t, peer.ID, id)
+					version, granted := "v1", "ours"
+					if held {
+						require.Equal(t, "ours", nonce)
+						require.NoError(t, call.Err())
+						renewals++
+						switch kind {
+						case "lost nonce":
+							granted = "someone-else"
+						case "lost version":
+							version = "v2"
+						case "slow renewal":
+							time.Sleep(time.Until(expiry) + time.Second)
+						}
+					} else {
+						require.Empty(t, nonce)
+						held = true
+					}
+					expiry = time.Now().Add(time.Duration(*ttl) * time.Second)
+
+					return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: granted, Version: version, ExpiresAt: expiry.Unix()}}, nil
+				}
+				client.GetFunc = func(context.Context, string, string) (*fly.Machine, error) {
+					require.True(t, held)
+
+					return peer, nil
+				}
+				client.ReleaseLeaseFunc = func(cleanup context.Context, _, id, nonce string) error {
+					require.NoError(t, cleanup.Err())
+					require.Equal(t, peer.ID, id)
+					require.Equal(t, "ours", nonce)
+					held = false
+					releases++
+
+					return nil
+				}
+				client.DestroyFunc = func(call context.Context, _ string, in fly.RemoveMachineInput, _ string) error {
+					require.True(t, held)
+					require.NotEqual(t, peer.ID, in.ID)
+					require.NoError(t, call.Err())
+					deadline, ok := call.Deadline()
+					require.True(t, ok && deadline.Before(expiry))
+					deletes++
+					if deletes == 1 {
+						switch kind {
+						case "expired":
+							time.Sleep(time.Until(expiry) + time.Second)
+						case "cancel":
+							cancel()
+						default:
+							time.Sleep(35 * time.Second)
+						}
+					}
+
+					return nil
+				}
+				err := md.deployMachinesApp(ctx)
+				require.Equal(t, 1, releases)
+				require.False(t, held)
+				if kind == "renew" || kind == "busy first" {
+					require.NoError(t, err)
+					require.Equal(t, 1, renewals)
+					require.Equal(t, 2, deletes)
+				} else {
+					require.Error(t, err)
+					require.Equal(t, 1, deletes)
+					if kind == "cancel" {
+						require.ErrorIs(t, err, context.Canceled)
+					}
+				}
+			})
 		})
 	}
 }
