@@ -2,6 +2,7 @@ package scale
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/docker/go-units"
 	"github.com/spf13/cobra"
@@ -43,6 +44,9 @@ func runScaleMemory(ctx context.Context) error {
 	memoryMB, err := helpers.ParseSize(flag.FirstArg(ctx), units.RAMInBytes, units.MiB)
 	if err != nil {
 		return err
+	}
+	if memoryMB <= 0 {
+		return fmt.Errorf("memory must be greater than zero, got: %d", memoryMB)
 	}
 
 	return scaleVertically(ctx, group, "", memoryMB)
