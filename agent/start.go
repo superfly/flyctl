@@ -27,6 +27,19 @@ type forkError struct{ error }
 
 func (fe forkError) Unwrap() error { return fe.error }
 
+// IsReportedStartError reports whether StartDaemon handles Sentry reporting
+// for this failure. Stop at a joined error so another failure stays visible.
+func IsReportedStartError(err error) bool {
+	for ; err != nil; err = errors.Unwrap(err) {
+		switch err.(type) {
+		case alreadyStartingError, startLockError, forkError, *startError:
+			return true
+		}
+	}
+
+	return false
+}
+
 type separateProcessGroupKey struct{}
 
 // WithSeparateProcessGroup keeps a private agent out of the terminal's
