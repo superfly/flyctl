@@ -297,6 +297,15 @@ func TestDepotFinishLiveParent(t *testing.T) {
 	}
 }
 
+// Let the client timeout cancel the stalled RPC through Done. Forwarding the
+// deadline to gRPC starts a separate server timer that can fire first and
+// trigger another retry before the client context expires.
+type depotClientOnlyDeadline struct{ context.Context }
+
+func (depotClientOnlyDeadline) Deadline() (time.Time, bool) {
+	return time.Time{}, false
+}
+
 // Ensure a retry reuses the SDK client with Release as the sole connection owner, and a
 // completed readiness error survives the later deadline.
 func TestDepotSDKReadinessRetry(t *testing.T) {
@@ -334,6 +343,9 @@ func TestDepotSDKReadinessRetry(t *testing.T) {
 			defer func() { require.NoError(t, machine.release()) }()
 			meta := &uiex.BuilderMeta{}
 			recorder.Reset()
+			if tc.stall {
+				ctx = depotClientOnlyDeadline{ctx}
+			}
 			c, _, err := connectDepotSDKWithRetry(ctx, machine.buildkitClient, meta, 10*time.Millisecond)
 			spans := recorder.Ended()
 			require.NotEmpty(t, spans)
