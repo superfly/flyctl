@@ -23,6 +23,7 @@ import (
 	"github.com/superfly/flyctl/internal/buildinfo"
 	"github.com/superfly/flyctl/internal/flag/flagctx"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/prompt"
@@ -315,6 +316,91 @@ func testFlyLaunchMachine(id string) *fly.Machine {
 		fly.MachineConfigMetadataKeyFlyPlatformVersion: fly.MachineFlyPlatformVersion2,
 		fly.MachineConfigMetadataKeyFlyProcessGroup:    fly.MachineProcessGroupApp,
 	})
+}
+
+func TestUpdateOnlyProcessGroups(t *testing.T) {
+	newMachine := func(id, region, group string) *fly.Machine {
+		return testProcessGroupMachine(id, region, map[string]string{fly.MachineConfigMetadataKeyFlyProcessGroup: group})
+	}
+	old := newMachine("old", "xyz", "old")
+	app := newMachine("app", "ord", "app")
+	stoppedOld := newMachine("stopped", "xyz", "old")
+	stoppedApp := newMachine("stopped", "ord", "app")
+	stoppedOld.State, stoppedApp.State = fly.MachineStateStopped, fly.MachineStateStopped
+	canary := newMachine("canary", "ord", "app")
+	stray := newMachine("stray", "xyz", "old")
+	canary.Config.Metadata["fly_canary"], stray.Config.Metadata["fly_canary"] = "true", "true"
+	temporary := newMachine("test", "ord", "app")
+	temporary.Config.AutoDestroy = true
+	incomplete := func(m *fly.Machine) *fly.Machine {
+		copy := *m
+		copy.HostStatus = fly.HostStatusUnreachable
+		copy.IncompleteConfig, copy.Config = m.Config, nil
+		return &copy
+	}
+
+	for _, tc := range []struct {
+		name     string
+		machines []*fly.Machine
+		filter   string
+		want     string
+	}{
+		{"rename", []*fly.Machine{old}, "", "block"},
+		{"selected obsolete group", []*fly.Machine{old}, "obsolete", "block"},
+		{"intentional scale to zero before deploy", nil, "", "skip"},
+		{"stopped old group", []*fly.Machine{stoppedOld}, "", "block"},
+		{"unreachable old group", []*fly.Machine{incomplete(old)}, "", "block"},
+		{"unreachable stopped group", []*fly.Machine{incomplete(stoppedOld)}, "", "block"},
+		{"unconfirmed survivor", []*fly.Machine{old, incomplete(app)}, "old", "block"},
+		{"confirmed survivor", []*fly.Machine{incomplete(old), app}, "old", "remove"},
+		{"unreachable leftover canary", []*fly.Machine{incomplete(stray)}, "", "remove"},
+		{"unknown region", []*fly.Machine{newMachine("old", "", "old")}, "", "block"},
+		{"multiple obsolete Machines", []*fly.Machine{old, stoppedOld}, "", "block"},
+		{"temporary canary", []*fly.Machine{old, canary}, "", "block"},
+		{"filtered auto destroy", []*fly.Machine{old, temporary}, "old", "block"},
+		{"leftover canary only", []*fly.Machine{stray}, "", "remove"},
+		{"filtered survivor", []*fly.Machine{old, app}, "old", "remove"},
+		{"stopped survivor", []*fly.Machine{old, stoppedApp}, "", "remove"},
+		{"scaled to zero worker", []*fly.Machine{app}, "", "skip"},
+		{"selected new group", []*fly.Machine{old}, "worker", "skip"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			md := testMachineDeploymentForSetMachines(t, "rolling", tc.machines, nil)
+			md.updateOnly = true
+			md.appConfig.Processes = map[string]string{"app": "serve", "worker": "work"}
+			switch tc.filter {
+			case "obsolete":
+				md.processGroups = map[string]bool{"old": true}
+			case "old":
+				md.onlyMachines = map[string]bool{"old": true}
+			case "worker":
+				md.processGroups = map[string]bool{"worker": true}
+			}
+			ios, _, out, _ := iostreams.Test()
+			md.io = ios
+			err := md.setMachinesForDeployment(t.Context())
+			if tc.want == "block" {
+				require.ErrorContains(t, err, "--update-only")
+				require.True(t, flyerr.IsExpected(err))
+				require.Contains(t, flyerr.GetErrorSuggestion(err), "fly deploy --process-groups")
+				require.Contains(t, flyerr.GetErrorSuggestion(err), "fly scale count")
+
+				return
+			}
+			require.NoError(t, err)
+			diff := md.resolveProcessGroupChanges()
+			md.warnAboutProcessGroupChanges(diff)
+			require.NotContains(t, out.String(), "create")
+			if tc.want == "remove" {
+				require.Len(t, diff.machinesToRemove, 1)
+				require.Contains(t, out.String(), `destroy 1 "old" machine`)
+				require.Contains(t, out.String(), "--update-only")
+			} else {
+				require.Empty(t, diff.machinesToRemove)
+				require.Empty(t, out.String())
+			}
+		})
+	}
 }
 
 func testProcessGroupMachine(id, region string, metadata map[string]string) *fly.Machine {
@@ -1372,4 +1458,65 @@ func TestSetMachinesForDeploymentNormalizesDefaultGroupBeforeFiltering(t *testin
 	require.NoError(t, md.setMachinesForDeployment(t.Context()))
 	require.Len(t, md.machineSet.GetMachines(), 1)
 	require.False(t, md.resolveProcessGroupChanges().groupsNeedingMachines[fly.MachineProcessGroupApp])
+}
+
+func TestUpdateOnlyBeforeRemoval(t *testing.T) {
+	for _, kind := range []string{"gone", "kept", "cancelled", "unmanaged", "temporary", "unconfirmed"} {
+		t.Run(kind, func(t *testing.T) {
+			old, peer := testFlyLaunchMachine("old"), testFlyLaunchMachine("web")
+			old.Region, peer.Region = "xyz", "xyz"
+			old.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = "old"
+			peer.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = "web"
+			peer.State = fly.MachineStateStopped
+			md := testMachineDeploymentForSetMachines(t, "rolling", []*fly.Machine{old, peer}, nil)
+			md.appConfig.PrimaryRegion = "xyz"
+			md.excludeMachines = map[string]bool{peer.ID: true}
+			md.updateOnly = true
+			peer.Region = "ord"
+			client := md.flapsClient.(*mock.FlapsClient)
+			ctx, cancel := context.WithCancel(flapsutil.NewContextWithClient(withQuietIOStreams(t.Context()), client))
+			defer cancel()
+			client.GetFunc = func(read context.Context, _, id string) (*fly.Machine, error) {
+				require.Equal(t, peer.ID, id)
+				_, bounded := read.Deadline()
+				require.True(t, bounded)
+				switch kind {
+				case "cancelled":
+					cancel()
+				case "gone":
+					return nil, flaps.ErrFlapsNotFound
+				case "unmanaged":
+					delete(peer.Config.Metadata, fly.MachineConfigMetadataKeyFlyPlatformVersion)
+				case "temporary":
+					peer.Config.AutoDestroy = true
+				case "unconfirmed":
+					return nil, context.DeadlineExceeded
+				}
+				return peer, nil
+			}
+			stopped := errors.New("stop at first delete")
+			client.DestroyFunc = func(context.Context, string, fly.RemoveMachineInput, string) error { return stopped }
+			require.NoError(t, md.setMachinesForDeployment(ctx))
+			err := md.deployMachinesApp(ctx)
+			switch kind {
+			case "kept":
+				require.ErrorIs(t, err, stopped)
+			case "cancelled":
+				require.ErrorIs(t, err, context.Canceled)
+			default:
+				require.ErrorContains(t, err, "--update-only")
+			}
+		})
+	}
+}
+
+func TestUpdateOnlyPartialCanary(t *testing.T) {
+	m := testFlyLaunchMachine("partial")
+	m.HostStatus = fly.HostStatusUnreachable
+	m.IncompleteConfig, m.Config = m.Config, nil
+	m.IncompleteConfig.Guest = &fly.MachineGuest{CPUs: 2, CPUKind: "shared", MemoryMB: 512}
+	md := testMachineDeploymentForSetMachines(t, "canary", []*fly.Machine{m}, nil)
+	require.NoError(t, md.setMachinesForDeployment(t.Context()))
+	require.Equal(t, m.IncompleteConfig.Guest, md.inferCanaryGuest("app"))
+	require.Equal(t, md.machineGuest, md.inferCanaryGuest("worker"))
 }

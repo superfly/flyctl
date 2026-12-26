@@ -185,6 +185,7 @@ type machineDeployment struct {
 	increasedAvailability bool
 	listenAddressChecked  sync.Map
 	updateOnly            bool
+	updateOnlySurvivors   []string
 	excludeRegions        map[string]bool
 	onlyRegions           map[string]bool
 	excludeMachines       map[string]bool
@@ -475,6 +476,17 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 		}
 	}
 
+	// Include stopped and filtered Machines, but only those returned by
+	// ListFlyAppsMachines. A release command cannot keep an app running.
+	var candidates []string
+	if md.updateOnly && !md.restartOnly {
+		for _, m := range machines {
+			if mayBePersistent(m) && m.Config != nil {
+				candidates = append(candidates, m.ID)
+			}
+		}
+	}
+
 	filtersApplied := map[string]struct{}{}
 	machines = slices.DeleteFunc(machines, func(m *fly.Machine) bool {
 		return md.machineFilteredFromDeployment(m, filtersApplied)
@@ -493,7 +505,9 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 	}
 
 	if nMachines == 0 && len(activeMachines) > 0 {
-		fmt.Fprintf(md.io.ErrOut, "%s Your app doesn't have any Fly Launch machines, so we'll create one now. Learn more at \nhttps://docs.fly.io/launch\n\n", aurora.Yellow("[WARNING]"))
+		if !md.updateOnly {
+			fmt.Fprintf(md.io.ErrOut, "%s Your app doesn't have any Fly Launch machines, so we'll create one now. Learn more at \nhttps://docs.fly.io/launch\n\n", aurora.Yellow("[WARNING]"))
+		}
 		md.isFirstDeploy = true
 	}
 
@@ -521,6 +535,11 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 	}
 
 	md.machineSet = machine.NewMachineSet(md.flapsClient, md.io, md.app.Name, machines, true)
+	if md.updateOnly && !md.restartOnly {
+		if err := md.planUpdateOnlyRemoval(candidates); err != nil {
+			return err
+		}
+	}
 	var releaseCmdSet []*fly.Machine
 	if releaseCmdMachine != nil {
 		releaseCmdSet = []*fly.Machine{releaseCmdMachine}

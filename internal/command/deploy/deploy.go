@@ -250,7 +250,7 @@ environment variable NO_COLOR=1.`
 		// Not in CommonFlags because it's not relevant to a first deploy
 		flag.Bool{
 			Name:        "update-only",
-			Description: "Do not create Machines for new process groups",
+			Description: "Do not create Machines for new process groups. To remove the last Fly Launch Machine, use fly scale count instead.",
 			Default:     false,
 		},
 		flag.Bool{
