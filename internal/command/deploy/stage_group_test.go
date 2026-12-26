@@ -172,7 +172,9 @@ func TestStageGroup(t *testing.T) {
 			}
 			retry := testMachineDeploymentForSetMachines(t, "immediate", remaining, nil)
 			require.NoError(t, retry.setMachinesForDeployment(t.Context()))
-			require.ErrorContains(t, retry.checkPrimaryRegion(t.Context()), "staged to replace old")
+			retryErr := retry.checkPrimaryRegion(t.Context())
+			require.ErrorContains(t, retryErr, "staged to replace old")
+			require.Contains(t, flyerr.GetErrorSuggestion(retryErr), "Another replacement may already be running")
 		})
 	}
 }

@@ -24,7 +24,7 @@ func canStageGroupChange(diff ProcessGroupsDiff) bool {
 
 func unfinishedGroup(id, original string) error {
 	return flyerr.WithSuggestion(fmt.Errorf("Machine %s was staged to replace %s and may still be stopped or cordoned", id, original),
-		"Check both Machines with `fly status`. If the original still exists, keep it and remove the staged Machine before retrying. If the original is gone, start and uncordon the staged Machine.")
+		"Check `fly status`, `fly releases` and both Machine versions with `fly machine status ID`. Wait for competing deploys to finish. Verify which Machine should serve this group before starting, uncordoning or removing anything. Another replacement may already be running even if the original is gone.")
 }
 
 // Only the create can settle eligibility. Reuse the tagged group launch
