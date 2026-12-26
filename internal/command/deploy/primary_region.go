@@ -117,6 +117,8 @@ func (md *machineDeployment) checkGroupRemoval(ctx context.Context, diff Process
 		return nil
 	}
 
+	// Preflight may have run before a long release command or canary.
+	md.inventoryRegions = nil
 	md.volumeRegions = nil
 	deprecated, err := md.checkRegion(ctx, region, true)
 	if ctx.Err() != nil || (err == nil && !deprecated) {

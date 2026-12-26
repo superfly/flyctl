@@ -25,7 +25,7 @@ import (
 var deprecatedRegions = &flaps.RegionData{Regions: []fly.Region{{Code: "xyz", Deprecated: true}, {Code: "ord"}}}
 
 func TestDeprecatedRegionGroupRemoval(t *testing.T) {
-	for _, kind := range []string{"gone", "kept", "volume gone", "open"} {
+	for _, kind := range []string{"gone", "kept", "volume gone", "open", "newly deprecated"} {
 		t.Run(kind, func(t *testing.T) {
 			old, peer := testFlyLaunchMachine("old"), testFlyLaunchMachine("web")
 			old.Region, peer.Region = "xyz", "xyz"
@@ -36,7 +36,7 @@ func TestDeprecatedRegionGroupRemoval(t *testing.T) {
 			md.appConfig.PrimaryRegion = "xyz"
 			md.excludeMachines = map[string]bool{peer.ID: true}
 
-			if kind == "volume gone" {
+			if kind == "volume gone" || kind == "newly deprecated" {
 				peer.Region = "ord"
 			}
 			client := md.flapsClient.(*mock.FlapsClient)
@@ -60,12 +60,15 @@ func TestDeprecatedRegionGroupRemoval(t *testing.T) {
 			if kind == "volume gone" {
 				md.volumeRegions = map[string]bool{"xyz": true}
 			}
+			if kind == "newly deprecated" {
+				md.inventoryRegions = &flaps.RegionData{Regions: []fly.Region{{Code: "xyz"}}}
+			}
 			require.NoError(t, md.setMachinesForDeployment(ctx))
 			require.NoError(t, md.checkPrimaryRegion(ctx))
 			err := md.deployMachinesApp(ctx)
 			switch kind {
 
-			case "gone", "volume gone":
+			case "gone", "volume gone", "newly deprecated":
 				require.ErrorContains(t, err, "deprecated region xyz")
 			default:
 				require.ErrorIs(t, err, stopped)
