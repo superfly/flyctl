@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	dockerclient "github.com/docker/docker/client"
+	dockerclient "github.com/moby/moby/client"
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -37,6 +37,9 @@ func TestPushToFlyWithDigestReadsPushReceipt(t *testing.T) {
 		{"conflicting statuses", status + other + status, "", false},
 		{"similar tag", strings.Replace(status, "build", "rebuild", 1), "", false},
 		{"layer progress", strings.Replace(status, "{", `{"id":"layer",`, 1), "", false},
+		{"legacy progress", strings.Replace(status, "{", `{"progress":"pushing",`, 1), "", false},
+		{"progress detail", strings.Replace(status, "{", `{"progressDetail":{"current":1},`, 1), "", false},
+		{"malformed receipt size", strings.Replace(aux, "523", `"invalid"`, 1), "", false},
 		{"trailing text", strings.Replace(status, "523", "523 extra", 1), "", false},
 		{"invalid size", strings.Replace(status, "523", "-1", 1), "", false},
 		{"invalid digest", strings.Replace(status, manifest.String(), "sha256:abcd", 1), "", false},
@@ -50,7 +53,7 @@ func TestPushToFlyWithDigestReadsPushReceipt(t *testing.T) {
 			}))
 			defer daemon.Close()
 
-			docker, err := dockerclient.NewClientWithOpts(dockerclient.WithHost("tcp://"+daemon.Listener.Addr().String()), dockerclient.WithVersion("1.41"))
+			docker, err := dockerclient.New(dockerclient.WithHost("tcp://"+daemon.Listener.Addr().String()), dockerclient.WithAPIVersion("1.41"))
 			require.NoError(t, err)
 			defer docker.Close()
 

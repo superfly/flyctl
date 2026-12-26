@@ -8,7 +8,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/docker/docker/pkg/fileutils"
 	"github.com/moby/buildkit/frontend/dockerfile/dockerignore"
 	"github.com/moby/go-archive"
 	"github.com/moby/go-archive/compression"
@@ -83,9 +82,20 @@ func archiveDirectory(options archiveOptions) (io.ReadCloser, error) {
 		opts.Compression = compression.Gzip
 	}
 
-	sourcePath, err := fileutils.ReadSymlinkedDirectory(options.sourcePath)
+	sourcePath, err := filepath.Abs(options.sourcePath)
 	if err != nil {
 		return nil, err
+	}
+	sourcePath, err = filepath.EvalSymlinks(sourcePath)
+	if err != nil {
+		return nil, err
+	}
+	info, err := os.Stat(sourcePath)
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() {
+		return nil, errors.Errorf("build context is not a directory: %s", sourcePath)
 	}
 	r, err := archive.TarWithOptions(sourcePath, opts)
 	if err != nil {

@@ -12,7 +12,6 @@ import (
 	"unicode"
 
 	surveyterminal "github.com/AlecAivazis/survey/v2/terminal"
-	"github.com/docker/docker/pkg/ioutils"
 	"github.com/mattn/go-colorable"
 	"github.com/pkg/errors"
 	"github.com/samber/lo"
@@ -336,8 +335,8 @@ func Console(ctx context.Context, sshClient *ssh.Client, cmd string, allocPTY bo
 		// Otherwise, virtual terminal emulation provided by the package will break UTF-8 encoding.
 		// If flyctl targets Windows 10+ only then we can avoid using this package at all
 		// because Windows 10+ already provides virtual terminal support.
-		Stdout:   ioutils.NewWriteCloserWrapper(colorable.NewColorableStdout(), func() error { return nil }),
-		Stderr:   ioutils.NewWriteCloserWrapper(colorable.NewColorableStderr(), func() error { return nil }),
+		Stdout:   iostreams.NopWriteCloser(colorable.NewColorableStdout()),
+		Stderr:   iostreams.NopWriteCloser(colorable.NewColorableStderr()),
 		AllocPTY: allocPTY,
 		TermEnv:  determineTermEnv(),
 		OnStarted: func() {

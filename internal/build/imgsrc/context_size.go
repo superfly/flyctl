@@ -231,7 +231,7 @@ func analyzeBuildContext(workingDir, dockerfile, ignoreFile string) (buildContex
 // canSkipExcludedDir reports whether an excluded directory can be skipped
 // entirely, i.e. no negated (re-include) pattern could match a file beneath it.
 // This mirrors the directory-skipping logic in
-// github.com/docker/docker/pkg/archive so our estimate matches what is sent.
+// github.com/moby/go-archive so our estimate matches what is sent.
 func canSkipExcludedDir(pm *patternmatcher.PatternMatcher, relDir string) bool {
 	if !pm.Exclusions() {
 		return true

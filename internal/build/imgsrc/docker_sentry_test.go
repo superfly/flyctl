@@ -3,6 +3,8 @@ package imgsrc
 import (
 	"context"
 	"errors"
+	"os"
+	"path/filepath"
 	"testing"
 
 	getsentry "github.com/getsentry/sentry-go"
@@ -21,7 +23,7 @@ import (
 	"github.com/superfly/flyctl/iostreams"
 )
 
-func TestRemoteBuilderProbeReportedOnce(t *testing.T) {
+func TestRemoteBuilderSetupReportedOnce(t *testing.T) {
 	t.Setenv("FLY_REMOTE_BUILDER_HOST_WG", "")
 	t.Setenv("FLY_RCHAB_OVERRIDE_HOST", "tcp://[fd00::1]:2375")
 	const probe = `Error contacting Fly.io API when probing "personal": timed out (context deadline exceeded)`
@@ -44,18 +46,23 @@ func TestRemoteBuilderProbeReportedOnce(t *testing.T) {
 	machine := &fly.Machine{PrivateIP: "fd00::1"}
 	unavailable := tracing.WithWorkflowErrorCode(agent.ErrTunnelUnavailable, tracing.WorkflowErrorWireGuardTunnelUnavailable)
 	for _, tc := range []struct {
-		name        string
-		lookupErr   error
-		wantFeature string
-		wantError   string
+		name           string
+		lookupErr      error
+		wantFeature    string
+		wantError      string
+		missingLockDir bool
 	}{
-		{"probe", nil, "agent-remote", probe},
-		{"unavailable", unavailable, "agent-remote", agent.ErrTunnelUnavailable.Error()},
-		{"app lookup", errors.New("lookup failed"), "remote-build", "lookup failed"},
+		{"probe", nil, "agent-remote", probe, false},
+		{"unavailable", unavailable, "agent-remote", agent.ErrTunnelUnavailable.Error(), false},
+		{"app lookup", errors.New("lookup failed"), "remote-build", "lookup failed", false},
+		{"agent start lock", nil, "", "failed to acquire agent start lock", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			features = nil
-			if tc.lookupErr == nil {
+			if tc.missingLockDir {
+				t.Setenv(agent.TokenModeEnvKey, "1")
+				t.Setenv(agent.SocketPathEnvKey, filepath.Join(t.TempDir(), "missing", "agent.sock"))
+			} else if tc.lookupErr == nil {
 				agenttest.Start(t, "establish personal ", probe)
 			}
 			api := &mock.FlapsClient{GetAppFunc: func(context.Context, string) (*flaps.App, error) {
@@ -70,6 +77,9 @@ func TestRemoteBuilderProbeReportedOnce(t *testing.T) {
 			ctx := flapsutil.NewContextWithClient(ctx, api)
 			_, err := newRemoteDockerClient(ctx, nil, api, "test", ios, nil, nil, true, false, app, machine)
 			require.ErrorContains(t, err, tc.wantError)
+			if tc.missingLockDir {
+				require.ErrorIs(t, err, os.ErrNotExist)
+			}
 			if tc.lookupErr != nil {
 				require.ErrorIs(t, err, tc.lookupErr)
 			}

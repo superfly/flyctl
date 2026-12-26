@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"os"
 
-	"github.com/docker/docker/pkg/ioutils"
 	"github.com/mattn/go-colorable"
 	"github.com/spf13/cobra"
 	"github.com/superfly/fly-go/flaps"
@@ -18,6 +17,7 @@ import (
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/internal/uiexutil"
+	"github.com/superfly/flyctl/iostreams"
 )
 
 func newConnect() *cobra.Command {
@@ -121,7 +121,7 @@ func runMachineConnect(ctx context.Context, app *flaps.App, org *uiex.Organizati
 		Username: ssh.DefaultSshUsername,
 		Cmd:      fmt.Sprintf("connect %s %s %s", database, user, password),
 		Stdin:    os.Stdin,
-		Stdout:   ioutils.NewWriteCloserWrapper(colorable.NewColorableStdout(), func() error { return nil }),
-		Stderr:   ioutils.NewWriteCloserWrapper(colorable.NewColorableStderr(), func() error { return nil }),
+		Stdout:   iostreams.NopWriteCloser(colorable.NewColorableStdout()),
+		Stderr:   iostreams.NopWriteCloser(colorable.NewColorableStderr()),
 	}, leader.PrivateIP)
 }

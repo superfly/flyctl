@@ -513,8 +513,8 @@ func (c *Config) computeToGuest(compute *Compute, existing *fly.MachineGuest) (*
 		switch {
 		case err != nil:
 			return nil, err
-		case mb == 0:
-			return nil, fmt.Errorf("memory cannot be zero")
+		case mb <= 0:
+			return nil, fmt.Errorf("memory must be greater than zero, got: %d", mb)
 		default:
 			guest.MemoryMB = mb
 		}
