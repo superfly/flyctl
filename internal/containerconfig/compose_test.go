@@ -758,9 +758,10 @@ services:
 
 func TestConvertHealthcheckTestForms(t *testing.T) {
 	tests := []struct {
-		name string
-		yaml string
-		want []string
+		name    string
+		yaml    string
+		want    []string
+		warning string
 	}{
 		{
 			name: "exec form",
@@ -781,16 +782,49 @@ func TestConvertHealthcheckTestForms(t *testing.T) {
 			name: "disabled",
 			yaml: `test: ["NONE"]`,
 		},
+		{
+			name: "disable",
+			yaml: `disable: true`,
+		},
+		{
+			name: "disable wins over test",
+			yaml: "test: [\"CMD\", \"true\"]\ndisable: true",
+		},
+		{
+			name: "disable as a string",
+			yaml: "test: [\"CMD\", \"true\"]\ndisable: \"True\"",
+		},
+		{
+			name: "disable set to false",
+			yaml: "test: [\"CMD\", \"true\"]\ndisable: false",
+			want: []string{"true"},
+		},
+		{
+			name:    "disable from a variable",
+			yaml:    "test: [\"CMD\", \"true\"]\ndisable: ${NO_HEALTHCHECK}",
+			want:    []string{"true"},
+			warning: `disable "${NO_HEALTHCHECK}"`,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			var warnings bytes.Buffer
+			previous := terminal.DefaultLogger
+			terminal.DefaultLogger = logger.New(&warnings, logger.Warn, false)
+			t.Cleanup(func() { terminal.DefaultLogger = previous })
+
 			var composeHC ComposeHealthcheck
 			if err := yaml.Unmarshal([]byte(tt.yaml), &composeHC); err != nil {
 				t.Fatalf("Failed to parse healthcheck: %v", err)
 			}
 
 			hc := convertHealthcheck(&composeHC)
+			if tt.warning == "" {
+				require.Empty(t, warnings.String())
+			} else {
+				require.Contains(t, warnings.String(), tt.warning)
+			}
 			if tt.want == nil {
 				if hc != nil {
 					t.Fatalf("Expected no health check, got %#v", hc)
@@ -805,6 +839,79 @@ func TestConvertHealthcheckTestForms(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestComposeHealthcheckDisabledOverAnchor(t *testing.T) {
+	composePath := filepath.Join(t.TempDir(), "compose.yml")
+	require.NoError(t, os.WriteFile(composePath, []byte(`services:
+  web:
+    image: nginx:latest
+    healthcheck: &default
+      test: ["CMD", "curl", "-f", "http://localhost"]
+      interval: 30s
+  worker:
+    image: nginx:latest
+    healthcheck:
+      <<: *default
+      disable: true
+`), 0644))
+
+	mConfig := &fly.MachineConfig{}
+	require.NoError(t, ParseComposeFileWithPath(mConfig, composePath))
+
+	healthchecks := map[string]int{}
+	for _, container := range mConfig.Containers {
+		healthchecks[container.Name] = len(container.Healthchecks)
+	}
+	require.Equal(t, map[string]int{"web": 1, "worker": 0}, healthchecks)
+}
+
+func TestComposeDependencyOnDisabledHealthcheck(t *testing.T) {
+	composePath := filepath.Join(t.TempDir(), "compose.yml")
+	require.NoError(t, os.WriteFile(composePath, []byte(`services:
+  app:
+    image: nginx:latest
+    depends_on:
+      db:
+        condition: service_healthy
+      cache:
+        condition: service_healthy
+      proxy:
+        condition: service_healthy
+      image-check:
+        condition: service_healthy
+  db:
+    image: postgres:latest
+    healthcheck:
+      test: ["CMD", "pg_isready"]
+      disable: true
+  cache:
+    image: redis:latest
+    healthcheck:
+      test: ["NONE"]
+  proxy:
+    image: nginx:latest
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost"]
+  image-check:
+    image: example/healthy:latest
+`), 0644))
+
+	mConfig := &fly.MachineConfig{}
+	require.NoError(t, ParseComposeFileWithPath(mConfig, composePath))
+
+	conditions := map[string]fly.ContainerDependencyCondition{}
+	for _, container := range mConfig.Containers {
+		for _, dep := range container.DependsOn {
+			conditions[dep.Name] = dep.Condition
+		}
+	}
+	require.Equal(t, map[string]fly.ContainerDependencyCondition{
+		"db":          fly.Started,
+		"cache":       fly.Started,
+		"proxy":       fly.Healthy,
+		"image-check": fly.Healthy,
+	}, conditions)
 }
 
 func TestConvertHealthcheckDurations(t *testing.T) {
