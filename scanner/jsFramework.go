@@ -73,8 +73,8 @@ const (
 // It runs after every other scanner, so a project that was detected as
 // something else before (its own Dockerfile, a server in another language
 // with a SvelteKit front end, a prebuilt static site) still is.
-func configureSvelteKitStarter(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
-	return scanJSFramework(sourceDir, svelteKitStarter)
+func configureSvelteKitStarter(sourceDir string, config *ScannerConfig) (*SourceInfo, error) {
+	return scanJSFramework(sourceDir, config, svelteKitStarter)
 }
 
 // svelteKitMajor captures the major version of a range such as "^3.2.0".
@@ -143,11 +143,11 @@ func isSvelteKitWithoutStartScript(packageJson map[string]any) bool {
 // criteria: if you are running node, the running node version must be at least 16,
 // for bun the running bun version must be at least 0.5.3.  If there turns out to be
 // demand for earlier versions of node or bun, we can adjust this requirement.
-func configureJsFramework(sourceDir string, _ *ScannerConfig) (*SourceInfo, error) {
-	return scanJSFramework(sourceDir, noJSStarter)
+func configureJsFramework(sourceDir string, config *ScannerConfig) (*SourceInfo, error) {
+	return scanJSFramework(sourceDir, config, noJSStarter)
 }
 
-func scanJSFramework(sourceDir string, starter jsStarter) (*SourceInfo, error) {
+func scanJSFramework(sourceDir string, config *ScannerConfig, starter jsStarter) (*SourceInfo, error) {
 	// first ensure that there is a package.json
 	if !checksPass(sourceDir, fileExists("package.json")) {
 		return nil, nil
@@ -398,6 +398,10 @@ func scanJSFramework(sourceDir string, starter jsStarter) (*SourceInfo, error) {
 		if detectedPort := detectPortFromSource(); detectedPort != 0 {
 			srcInfo.Port = detectedPort
 		}
+	}
+
+	if srcInfo.Port == 0 && !config.CopiedConfig {
+		srcInfo.Port = parseDockerfilePort(dockerfile)
 	}
 
 	if srcInfo.Port == 0 {

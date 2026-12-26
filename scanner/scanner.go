@@ -113,6 +113,7 @@ type ScannerConfig struct {
 	Mode         string
 	ExistingPort int
 	HasStatics   bool
+	CopiedConfig bool // launching with an existing fly.toml or a saved manifest
 	Colorize     *iostreams.ColorScheme
 }
 

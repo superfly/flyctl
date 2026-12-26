@@ -3,12 +3,15 @@ package launch
 import (
 	"context"
 	"encoding/json"
+	"os/exec"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/command/launch/plan"
+	"github.com/superfly/flyctl/internal/flag"
 )
 
 const copyConfigBase = `app = 'copied-app'
@@ -160,6 +163,106 @@ func TestLaunchCopyConfigServiceModes(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Only the EXPOSE and VOLUME forms launch has always read may replace what a
+// copied fly.toml says.
+func TestLaunchCopyConfigKeepsPortAndMounts(t *testing.T) {
+	const service = copyConfigBase + "\n[http_service]\n  internal_port = 4000\n"
+	const mounts = `
+[[mounts]]
+  source = 'app_storage'
+  destination = '/var/lib/my-data'
+  initial_size = '10gb'
+`
+	jsApp := map[string]string{
+		"package.json": `{"name": "app", "scripts": {"start": "node server.js"}, "dependencies": {"express": "^5.0.0"}}`,
+		"Dockerfile":   "FROM node\nexpose 5000\n",
+	}
+
+	for _, tc := range []struct {
+		name       string
+		files      map[string]string
+		config     string
+		wantPort   int
+		wantMounts []appconfig.Mount
+		needsNode  bool
+	}{
+		{name: "lowercase EXPOSE", files: map[string]string{"Dockerfile": "FROM nginx\nexpose 3000\n"}, config: service, wantPort: 4000},
+		{name: "indented EXPOSE", files: map[string]string{"Dockerfile": "FROM nginx\n  EXPOSE 3000\n"}, config: service, wantPort: 4000},
+		{name: "lowercase EXPOSE in a JavaScript app", files: jsApp, config: strings.Replace(service, "4000", "3000", 1), wantPort: 3000, needsNode: true},
+		{
+			name: "mounts", files: map[string]string{"Dockerfile": "FROM nginx\nVOLUME /var/lib/my-data\n"}, config: service + mounts, wantPort: 4000,
+			wantMounts: []appconfig.Mount{{Source: "app_storage", Destination: "/var/lib/my-data", InitialSize: "10gb"}},
+		},
+		// A canary deploy can't use a mount.
+		{name: "no mounts", files: map[string]string{"Dockerfile": "FROM nginx\nVOLUME /var/lib/my-data\n"}, config: service + "\n[deploy]\n  strategy = 'canary'\n", wantPort: 4000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := exec.LookPath("node"); tc.needsNode && err != nil {
+				t.Skip("node is not installed")
+			}
+
+			res, err := newManifestEnv().buildManifestWithFlyToml(t, tc.files, tc.config, "--copy-config", "--no-deploy")
+			require.NoError(t, err)
+			_, err = launchPlan(t, res)
+			require.NoError(t, err)
+
+			cfg := loadFlyToml(t, res.dir)
+			assert.Equal(t, tc.wantPort, cfg.HTTPService.InternalPort)
+			assert.Equal(t, tc.wantMounts, cfg.Mounts)
+			require.NoError(t, cfg.SetMachinesPlatform())
+			err, extra := cfg.Validate(res.ctx)
+			assert.NoError(t, err, extra)
+		})
+	}
+}
+
+// A saved manifest may hold a copied fly.toml, but no longer says so.
+func TestLaunchCopyConfigManifestKeepsMounts(t *testing.T) {
+	const service = copyConfigBase + "\n[http_service]\n  internal_port = 4000\n"
+	for _, tc := range []struct {
+		name       string
+		config     string
+		wantMounts []appconfig.Mount
+	}{
+		{
+			name: "mounts", config: service + "\n[[mounts]]\n  source = 'app_storage'\n  destination = '/var/lib/my-data'\n  initial_size = '10gb'\n",
+			wantMounts: []appconfig.Mount{{Source: "app_storage", Destination: "/var/lib/my-data", InitialSize: "10gb"}},
+		},
+		{name: "no mounts", config: service + "\n[deploy]\n  strategy = 'canary'\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			files := map[string]string{"Dockerfile": "FROM nginx\nexpose 3000\nVOLUME /var/lib/my-data\n"}
+			res, err := newManifestEnv().buildManifestWithFlyToml(t, files, tc.config, "--copy-config", "--no-deploy")
+			require.NoError(t, err)
+			data, err := json.Marshal(res.manifest)
+			require.NoError(t, err)
+			var loaded LaunchManifest
+			require.NoError(t, json.Unmarshal(data, &loaded))
+
+			require.NoError(t, flag.SetString(res.ctx, "from-manifest", "manifest.json"))
+			state, err := stateFromManifest(res.ctx, loaded, &planBuildCache{appConfig: loaded.Config}, &recoverableErrorBuilder{})
+			require.NoError(t, err)
+			require.NoError(t, state.Launch(res.ctx))
+
+			cfg := loadFlyToml(t, res.dir)
+			assert.Equal(t, 4000, cfg.HTTPService.InternalPort)
+			assert.Equal(t, tc.wantMounts, cfg.Mounts)
+		})
+	}
+}
+
+func TestLaunchDockerfileVolume(t *testing.T) {
+	res, _, err := newManifestEnv().launchFrom(t, map[string]string{"Dockerfile": "FROM nginx\nexpose 3000\nVOLUME /var/lib/my-data/\n"})
+	require.NoError(t, err)
+
+	cfg := loadFlyToml(t, res.dir)
+	assert.Equal(t, 3000, cfg.HTTPService.InternalPort)
+	assert.Equal(t, []appconfig.Mount{{Source: "my_data", Destination: "/var/lib/my-data"}}, cfg.Mounts)
+	require.NoError(t, cfg.SetMachinesPlatform())
+	err, extra := cfg.Validate(res.ctx)
+	assert.NoError(t, err, extra)
 }
 
 // An existing HTTP service must still receive scanner ports, retaining its

@@ -31,6 +31,7 @@ func determineSourceInfoWithPort(ctx context.Context, appConfig *appconfig.Confi
 	scannerConfig := &scanner.ScannerConfig{
 		ExistingPort: existingPort,
 		HasStatics:   len(appConfig.Statics) > 0,
+		CopiedConfig: copyConfig,
 		Mode:         "launch",
 		Colorize:     io.ColorScheme(),
 	}
@@ -44,6 +45,11 @@ func determineSourceInfoWithPort(ctx context.Context, appConfig *appconfig.Confi
 	// already setup and we only need fly.toml config changes.
 	if copyConfig && flag.GetBool(ctx, "now") {
 		scannerConfig.Mode = "clone"
+	}
+	// A saved manifest doesn't say whether its config was copied. The generate
+	// step doesn't use that config.
+	if flag.GetString(ctx, "from-manifest") != "" && plan.GetPlanStep(ctx) != "generate" {
+		scannerConfig.CopiedConfig = true
 	}
 
 	if img := flag.GetString(ctx, "image"); img != "" {
