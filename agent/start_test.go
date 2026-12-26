@@ -2,6 +2,7 @@ package agent
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +12,22 @@ import (
 	"github.com/superfly/flyctl/flyctl"
 	"github.com/superfly/flyctl/internal/flyerr"
 )
+
+func TestIsReportedStartError(t *testing.T) {
+	cause := errors.New("startup failed")
+	for _, err := range []error{
+		alreadyStartingError{cause}, startLockError{cause},
+		fmt.Errorf("failed starting agent process: %w", forkError{cause}),
+		&startError{error: cause},
+	} {
+		if !IsReportedStartError(fmt.Errorf("can't establish agent: %w", err)) {
+			t.Errorf("missed reported startup error %T", err)
+		}
+		if IsReportedStartError(errors.New(err.Error())) || IsReportedStartError(errors.Join(err, cause)) {
+			t.Errorf("unexpectedly ignored another failure alongside %T", err)
+		}
+	}
+}
 
 func TestSetupLogDirectoryPrunesLogs(t *testing.T) {
 	tempDir := t.TempDir()

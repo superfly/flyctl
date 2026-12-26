@@ -10,14 +10,12 @@ import (
 	"runtime"
 	"syscall"
 
-	dockerclient "github.com/docker/docker/client"
-	dockeropts "github.com/docker/docker/opts"
-
-	"github.com/superfly/flyctl/iostreams"
-
+	dockeropts "github.com/docker/cli/opts"
+	dockerclient "github.com/moby/moby/client"
 	"github.com/superfly/flyctl/internal/buildinfo"
 	"github.com/superfly/flyctl/internal/cli"
 	"github.com/superfly/flyctl/internal/sentry"
+	"github.com/superfly/flyctl/iostreams"
 )
 
 func main() {
@@ -71,7 +69,7 @@ func guessDockerHost() {
 		return // host is well defined
 	}
 
-	host, err := dockeropts.ParseHost(false, false, host)
+	host, err := dockeropts.ParseHost(false, host)
 	if err != nil {
 		return
 	}

@@ -36,8 +36,8 @@ func GetMachineGuest(ctx context.Context, guest *fly.MachineGuest) (*fly.Machine
 		switch {
 		case err != nil:
 			return nil, err
-		case memoryMB == 0:
-			return nil, fmt.Errorf("--vm-memory cannot be zero")
+		case memoryMB <= 0:
+			return nil, fmt.Errorf("--vm-memory must be greater than zero, got: %d", memoryMB)
 		default:
 			guest.MemoryMB = memoryMB
 		}
@@ -49,8 +49,8 @@ func GetMachineGuest(ctx context.Context, guest *fly.MachineGuest) (*fly.Machine
 		switch {
 		case err != nil:
 			return nil, err
-		case maxMemoryMB == 0:
-			return nil, fmt.Errorf("--vm-max-memory cannot be zero")
+		case maxMemoryMB <= 0:
+			return nil, fmt.Errorf("--vm-max-memory must be greater than zero, got: %d", maxMemoryMB)
 		default:
 			guest.MaxMemoryMB = maxMemoryMB
 		}

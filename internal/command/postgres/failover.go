@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/avast/retry-go/v4"
-	"github.com/docker/docker/pkg/ioutils"
 	"github.com/mattn/go-colorable"
 	"github.com/spf13/cobra"
 	fly "github.com/superfly/fly-go"
@@ -258,8 +257,8 @@ func flexFailover(ctx context.Context, machines []*fly.Machine, app *flaps.App, 
 		Username: "postgres",
 		Dialer:   agent.DialerFromContext(ctx),
 		Cmd:      cmd,
-		Stdout:   ioutils.NewWriteCloserWrapper(colorable.NewColorableStdout(), func() error { return nil }),
-		Stderr:   ioutils.NewWriteCloserWrapper(colorable.NewColorableStderr(), func() error { return nil }),
+		Stdout:   iostreams.NopWriteCloser(colorable.NewColorableStdout()),
+		Stderr:   iostreams.NopWriteCloser(colorable.NewColorableStderr()),
 		Stdin:    nil,
 	}, newLeader.PrivateIP)
 	if err != nil {
