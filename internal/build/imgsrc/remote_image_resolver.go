@@ -74,6 +74,9 @@ func (s *remoteImageResolver) Run(ctx context.Context, _ *dockerClientFactory, s
 	}
 
 	_, requestedDigest, _ := strings.Cut(opts.ImageRef, "@")
+	if requestedDigest != "" && img.Digest != "" && requestedDigest != img.Digest {
+		fmt.Fprintf(streams.ErrOut, "Warning: requested digest %s does not match resolved image digest %s\n", requestedDigest, img.Digest)
+	}
 	di := &DeploymentImage{
 		pinDigest: requestedDigest,
 		ID:        img.ID,
