@@ -1492,6 +1492,7 @@ func TestUpdateOnlyBeforeRemoval(t *testing.T) {
 				case "unconfirmed":
 					return nil, context.DeadlineExceeded
 				}
+
 				return peer, nil
 			}
 			stopped := errors.New("stop at first delete")

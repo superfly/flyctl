@@ -67,6 +67,7 @@ func (md *machineDeployment) confirmUpdateOnlyRemoval(ctx context.Context) error
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+
 	return flyerr.WithSuggestion(errors.New("--update-only could not confirm a persistent Fly Launch Machine would remain after removing obsolete groups"),
 		"Check `fly status` and deploy the new group first with `fly deploy --process-groups NEW_GROUP`.")
 }
