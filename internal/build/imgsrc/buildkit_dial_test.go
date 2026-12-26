@@ -10,7 +10,7 @@ import (
 	"net/http"
 	"testing"
 
-	dockerclient "github.com/docker/docker/client"
+	dockerclient "github.com/moby/moby/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -40,7 +40,7 @@ func TestDialDockerBuildkit(t *testing.T) {
 				cancel()
 			}
 			attempts := 0
-			docker, err := dockerclient.NewClientWithOpts(dockerclient.WithHost(tc.host), dockerclient.WithDialContext(func(ctx context.Context, _, _ string) (net.Conn, error) {
+			docker, err := dockerclient.New(dockerclient.WithHost(tc.host), dockerclient.WithDialContext(func(ctx context.Context, _, _ string) (net.Conn, error) {
 				attempts++
 				if ctx.Err() != nil {
 					return nil, ctx.Err()

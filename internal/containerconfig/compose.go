@@ -22,8 +22,8 @@ type ComposeService struct {
 	Image       string              `yaml:"image"`
 	Build       any                 `yaml:"build"`
 	Environment ComposeEnvironment  `yaml:"environment"`
-	Volumes     []string            `yaml:"volumes"`
-	Ports       []string            `yaml:"ports"`
+	Volumes     []ComposeVolume     `yaml:"volumes"`
+	Ports       []any               `yaml:"ports"`
 	Command     any                 `yaml:"command"`
 	Entrypoint  any                 `yaml:"entrypoint"`
 	WorkingDir  string              `yaml:"working_dir"`
@@ -71,6 +71,49 @@ func (e *ComposeEnvironment) UnmarshalYAML(value *yaml.Node) error {
 	}
 
 	return nil
+}
+
+// ComposeVolume holds a service's volume entry, written either as a
+// [HOST:]CONTAINER[:ro|:rw] string or as a mapping.
+type ComposeVolume struct {
+	Type   string `yaml:"type"`
+	Source string `yaml:"source"`
+	Target string `yaml:"target"`
+	short  string
+}
+
+func (v *ComposeVolume) UnmarshalYAML(value *yaml.Node) error {
+	if value.Kind == yaml.MappingNode {
+		type mapping ComposeVolume
+		if err := value.Decode((*mapping)(v)); err != nil {
+			return err
+		}
+		if v.Type == "" || v.Target == "" {
+			return fmt.Errorf("line %d: volume mappings must have a type and a target", value.Line)
+		}
+
+		return nil
+	}
+
+	if err := value.Decode(&v.short); err != nil {
+		return err
+	}
+	v.Type = "volume"
+	v.Source, v.Target, _ = parseVolume(v.short)
+	// Compose treats a leading dot as a path even without a separator.
+	if strings.HasPrefix(v.Source, ".") || strings.ContainsAny(v.Source, `/\`) {
+		v.Type = "bind"
+	}
+
+	return nil
+}
+
+func (v ComposeVolume) String() string {
+	if v.short != "" {
+		return v.short
+	}
+
+	return v.Source + ":" + v.Target
 }
 
 // ComposeDependency represents a service dependency with conditions
@@ -212,7 +255,70 @@ func splitCommandWords(s string, comments bool) ([]string, error) {
 	parser := shellwords.Parser{ParseComment: comments}
 	parser.SetExcludeSeparators(';', '&', '|', '<', '>')
 
+	if !comments && strings.Contains(s, "$") && strings.Contains(s, "(") {
+		var err error
+		s, err = literalDollarGroups(s)
+		if err != nil {
+			return nil, err
+		}
+	}
+
 	return parser.Parse(s)
+}
+
+// shellwords 1.0.15 recognized $(...) from the word after unquoting.
+// 1.0.17 looks at the input instead. Move a quoted or escaped dollar next
+// to the opening parenthesis so "pre$"(date) becomes "pre"$(date).
+func literalDollarGroups(s string) (string, error) {
+	var out strings.Builder
+	var end, prev byte
+	start, dollar := 0, -1
+	for i := 0; i < len(s); i++ {
+		pos, c := i, s[i]
+		switch {
+		case c == '\\' && end != '\'' && i+1 < len(s):
+			i++
+			c = s[i]
+		case end != 0 && c == end:
+			end = 0
+			if c == '\'' || c == '"' {
+				continue
+			}
+		case end == 0 && (c == '\'' || c == '"'):
+			end = c
+			continue
+		case end == 0 && c == '`':
+			end = c
+		case end == 0 && c == '(' && prev == '$':
+			// A backslash that survives unquoting prevents grouping in 1.0.15.
+			if dollar < 0 {
+				return "", fmt.Errorf("invalid command line string")
+			}
+			if dollar != i-1 {
+				out.WriteString(s[start:dollar])
+				if s[dollar] == '\\' {
+					dollar++
+				}
+				out.WriteString(s[dollar+1 : i])
+				out.WriteByte('$')
+				start = i
+			}
+			end = ')'
+		}
+		if c == '$' {
+			dollar = pos
+			if prev == '\\' {
+				dollar = -1
+			}
+		}
+		prev = c
+	}
+	if start == 0 {
+		return s, nil
+	}
+	out.WriteString(s[start:])
+
+	return out.String(), nil
 }
 
 // env takes options and NAME=value assignments before the command.
@@ -566,25 +672,33 @@ func composeToMachineConfig(mConfig *fly.MachineConfig, compose *ComposeFile, ro
 
 		// Handle volume mounts
 		for _, vol := range service.Volumes {
-			hostPath, containerPath, _ := parseVolume(vol)
-			if hostPath == "" {
-				continue
-			}
-			// Compose treats a leading dot as a path even without a separator.
-			if !strings.HasPrefix(hostPath, ".") && !strings.ContainsAny(hostPath, `/\`) {
-				if _, declared := compose.Volumes[hostPath]; !declared {
-					terminal.Warnf("Skipping named volume %q. To include a local file, use ./%s.", hostPath, hostPath)
+			switch vol.Type {
+			case "bind":
+			case "volume":
+				if _, declared := compose.Volumes[vol.Source]; vol.Source != "" && !declared {
+					hint := "./" + vol.Source
+					if vol.short == "" {
+						hint = "type: bind"
+					}
+					terminal.Warnf("Skipping named volume %q. To include a local file, use %s.", vol.Source, hint)
 				}
+
+				continue
+			case "tmpfs":
+				// Nothing to copy, like an anonymous volume.
+				continue
+			default:
+				terminal.Warnf("Skipping Compose mount %q: type %q is not supported.", vol, vol.Type)
 				continue
 			}
-			content, err := root.Read(base, hostPath)
+			content, err := root.Read(base, vol.Source)
 			if err != nil {
 				terminal.Warnf("Skipping Compose mount %q: %v. To include a file, use a readable path inside the project.", vol, err)
 
 				continue
 			}
 			files = append(files, &fly.File{
-				GuestPath: containerPath,
+				GuestPath: vol.Target,
 				RawValue:  new(base64.StdEncoding.EncodeToString(content)),
 			})
 		}

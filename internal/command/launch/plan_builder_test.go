@@ -711,7 +711,8 @@ func TestDetermineRegionReplacesDeprecatedRegion(t *testing.T) {
 			config := appconfig.NewConfig()
 			config.PrimaryRegion = tc.primaryRegion
 
-			region, explanation, err := determineRegion(ctx, config, &uiex.Organization{Slug: "personal", InternalNumericID: 7}, &fly.MachineGuest{}, flapsClient)
+			ctx = flapsutil.NewContextWithClient(ctx, flapsClient)
+			region, explanation, err := determineRegion(ctx, config, &uiex.Organization{Slug: "personal", InternalNumericID: 7}, &fly.MachineGuest{}, true)
 
 			assert.Equal(t, tc.wantAsked, asked)
 			assert.Equal(t, tc.wantRegion, region)
@@ -1076,4 +1077,81 @@ func TestResolveManifestRegion(t *testing.T) {
 		require.Error(t, err)
 		assert.Contains(t, err.Error(), "fly platform regions")
 	})
+}
+
+const deprecatedCDG = "Region cdg is deprecated and cannot have new resources provisioned. Please consider using an alternate region such as lhr"
+
+func placementRefusal(status int, message string) error {
+	return fmt.Errorf("failed to get placements: %w", &flaps.FlapsError{
+		ResponseStatusCode: status, OriginalError: errors.New(message),
+	})
+}
+
+func TestLaunchDeprecatedRegionHeadless(t *testing.T) {
+	refusal := placementRefusal(400, deprecatedCDG)
+	generic := placementRefusal(400, "Region cdg is deprecated and cannot have new resources provisioned. Please use an alternative region (see `fly platform regions`).")
+	lhr := fly.Region{Code: "lhr", Name: "London"}
+	paid := fly.Region{Code: "lhr", Name: "London", RequiresPaidPlan: true}
+	for _, tc := range []struct {
+		name     string
+		err      error
+		check    string
+		region   fly.Region
+		paid     bool
+		count    int
+		wantHint bool
+	}{
+		{"suggested region", refusal, "lhr", lhr, false, 2, true},
+		{"no suggestion", generic, "any", lhr, false, 2, true},
+		{"paid plan", refusal, "lhr", paid, true, 2, true},
+		{"paid plan required", refusal, "lhr", paid, false, 2, false},
+		{"also deprecated", refusal, "lhr", fly.Region{Code: "lhr", Deprecated: true}, false, 2, false},
+		{"not listed", refusal, "lhr", fly.Region{Code: "ord"}, false, 2, false},
+		{"not enough for HA", refusal, "lhr", lhr, false, 1, false},
+		{"wrong status", placementRefusal(500, deprecatedCDG), "", lhr, false, 0, false},
+		{"another failure", errors.Join(refusal, errors.New("lookup failed")), "", lhr, false, 0, false},
+		{"unrelated text", errors.New(deprecatedCDG), "", lhr, false, 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := newBuildManifestCtx(t)
+			require.NoError(t, flag.FromContext(ctx).Parse([]string{"--region", "cdg", "--yes", "--ha"}))
+			ios := iostreams.FromContext(ctx)
+			ios.SetStdinTTY(true)
+			ios.SetStdoutTTY(true)
+			org := &uiex.Organization{Slug: "personal", InternalNumericID: 7, PaidPlan: tc.paid}
+			guest := &fly.MachineGuest{MemoryMB: 768}
+			checkOrg := authtest.Organization(t, 7)
+			var asked []string
+			client := &mock.FlapsClient{
+				GetPlacementsFunc: func(ctx context.Context, req *flaps.GetPlacementsRequest) ([]flaps.RegionPlacement, error) {
+					checkOrg(ctx)
+					asked = append(asked, req.Region)
+					if len(asked) == 1 {
+						return nil, tc.err
+					}
+					require.Equal(t, &flaps.GetPlacementsRequest{Org: org.Slug, Region: tc.check, Count: 2, ComputeRequirements: guest}, req)
+
+					return []flaps.RegionPlacement{{Region: "lhr", Count: tc.count}}, nil
+				},
+				GetRegionsFunc: func(ctx context.Context) (*flaps.RegionData, error) {
+					checkOrg(ctx)
+					return &flaps.RegionData{Regions: []fly.Region{tc.region}}, nil
+				},
+			}
+			ctx = flapsutil.NewContextWithClient(ctx, client)
+			region, _, err := determineRegion(ctx, appconfig.NewConfig(), org, guest, true)
+			require.ErrorIs(t, err, tc.err)
+			assert.Equal(t, "cdg", region)
+			want := []string{"cdg"}
+			if tc.check != "" {
+				want = append(want, tc.check)
+			}
+			assert.Equal(t, want, asked)
+			if tc.wantHint {
+				assert.Contains(t, flyerr.GetErrorSuggestion(err), "--region lhr")
+			} else {
+				assert.Empty(t, flyerr.GetErrorSuggestion(err))
+			}
+		})
+	}
 }

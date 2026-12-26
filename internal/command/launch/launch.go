@@ -16,6 +16,7 @@ import (
 	"github.com/superfly/flyctl/helpers"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/appsecrets"
+	"github.com/superfly/flyctl/internal/build/imgsrc"
 	"github.com/superfly/flyctl/internal/command/launch/plan"
 	"github.com/superfly/flyctl/internal/command/mpg"
 	"github.com/superfly/flyctl/internal/flag"
@@ -199,6 +200,16 @@ func (state *launchState) Launch(ctx context.Context) (err error) {
 		}
 	}
 
+	// Apply the target after scanning. A saved target counts as a build
+	// strategy and would skip Dockerfile detection on a manifest rescan.
+	if build := state.appConfig.Build; build != nil && flag.IsSpecified(ctx, "build-target") {
+		// Framework callbacks can use or create a Dockerfile without listing it in the scan.
+		implicit := len(state.appConfig.BuildStrategies()) == 0 && imgsrc.ResolveDockerfile(state.workingDir) != ""
+		if implicit || build.Dockerfile != "" || build.DockerBuildTarget != "" {
+			build.DockerBuildTarget = flag.GetString(ctx, "build-target")
+		}
+	}
+
 	// Finally write application configuration to fly.toml
 	configDir, configFile := filepath.Split(state.configPath)
 	configFileOverride := flag.GetString(ctx, flagnames.AppConfigFilePath)
@@ -249,6 +260,8 @@ func (state *launchState) Launch(ctx context.Context) (err error) {
 		if err := state.firstDeploy(ctx); err != nil {
 			return err
 		}
+	} else {
+		warnUnsavedBuildFlags(ctx)
 	}
 
 	return nil

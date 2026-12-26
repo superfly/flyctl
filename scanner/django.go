@@ -242,23 +242,7 @@ In this case, you can specify which settings file to use when running the Django
 'STATIC_ROOT' setting was detected in '%s'!
 Static files will be collected during build time by running 'python manage.py collectstatic' on Dockerfile.
 `, settingsPath)
-				// check if django.core.management.utils.get_random_secret_key() is used to set a default secret key
-				// if not found, set a random SECRET_KEY for building purposes
-				if checksPass(sourceDir, dirContains(settingsPath, "default=get_random_secret_key()")) {
-					vars["hasRandomSecretKey"] = true
-				} else {
-					// generate a random 50 character random string usable as a SECRET_KEY setting value on Dockerfile
-					// based on https://github.com/django/django/blob/main/django/core/management/utils.py#L79
-					randomSecretKey, err := helpers.RandString(50)
-					if err == nil {
-						vars["randomSecretKey"] = randomSecretKey
-						s.DeployDocs = s.DeployDocs + fmt.Sprintf(`
-A default SECRET_KEY was not detected in '%s'!
-A generated SECRET_KEY "%s" was set on Dockerfile for building purposes.
-Optionally, you can use django.core.management.utils.get_random_secret_key() to set the SECRET_KEY default value in your %s.
-`, settingsPath, randomSecretKey, settingsPath)
-					}
-				}
+				vars["hasRandomSecretKey"] = checksPass(sourceDir, dirContains(settingsPath, "default=get_random_secret_key()"))
 
 				break
 			}

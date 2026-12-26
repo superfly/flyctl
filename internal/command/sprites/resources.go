@@ -171,6 +171,30 @@ func createRequest(name string, labels []string, config map[string]any, secrets 
 	return body
 }
 
+// Only the extended create request needs Sprites 2. An organization can
+// keep macaroon tokens after switching new sprites back to Sprites 1.
+func (s *session) checkCreateBackend(ctx context.Context) error {
+	var reply struct {
+		Settings struct {
+			NewSpriteBackend string `json:"new_sprite_backend"`
+		} `json:"settings"`
+	}
+
+	// A token may allow creation but not reading settings. Bound the
+	// optional lookup and still check the actual backend after creation.
+	lookup, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := s.getJSON(lookup, "/v1/organization/settings", &reply); err != nil {
+		return ctx.Err()
+	}
+
+	if reply.Settings.NewSpriteBackend == "fly_machine" {
+		return fmt.Errorf("creating a sprite with these settings requires Sprites 2, but organization %s creates Sprites 1 sprites", s.orgDisplay())
+	}
+
+	return nil
+}
+
 // createTimeout bounds how long a create waits for the API to reply. It is
 // a variable so tests need not wait for it.
 var createTimeout = 10 * time.Minute
@@ -231,7 +255,7 @@ func createSprite(ctx context.Context, s *session, body map[string]any) (*sprite
 		}
 
 		return nil, flyerr.WithSuggestion(
-			fmt.Errorf("created sprite %s, but it runs on Sprites 1, which ignores resource, idle, image, service, access and secret settings", name),
+			fmt.Errorf("created sprite %s, but it runs on Sprites 1, which ignores the requested Sprites 2 settings", name),
 			fmt.Sprintf("If it needs them, destroy it with '%s'.", destroy),
 		)
 	}

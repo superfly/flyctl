@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strings"
 
+	dockerclient "github.com/moby/moby/client"
 	"github.com/spf13/cobra"
 	"github.com/superfly/flyctl/internal/build/imgsrc"
 	"github.com/superfly/flyctl/internal/buildinfo"
@@ -246,7 +247,7 @@ func fetchLocalDiag(ctx context.Context, z *zip.Writer) error {
 
 	client, err := imgsrc.NewLocalDockerClient()
 	if err == nil {
-		_, err = client.Ping(ctx)
+		_, err = client.Ping(ctx, dockerclient.PingOptions{NegotiateAPIVersion: true})
 	}
 	if err == nil {
 		diags["docker"] = "present"

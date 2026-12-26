@@ -4,13 +4,61 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/superfly/flyctl/internal/command/launch/plan"
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/iostreams"
+	"github.com/superfly/flyctl/scanner"
 )
+
+func TestTrialAddOnAdvice(t *testing.T) {
+	const both = "Tigris object storage and Upstash Redis"
+	for _, tc := range []struct {
+		name, step string
+		args       []string
+		status     uiex.BillingStatus
+		want       string
+		inferred   bool
+	}{
+		{"both", "", nil, uiex.BillingStatusTrialActive, both, true},
+		{"yes", "", []string{"--yes"}, uiex.BillingStatusTrialActive, both, true},
+		{"current", "", nil, uiex.BillingStatusCurrent, "", false},
+		{"local only", "", []string{"--no-create-app"}, uiex.BillingStatusTrialActive, "", false},
+		{"manifest", "", []string{"--from-manifest", "plan.json"}, uiex.BillingStatusTrialActive, both, false},
+		{"create only", "create", nil, uiex.BillingStatusTrialActive, "", false},
+		{"bucket only", "tigris", nil, uiex.BillingStatusTrialActive, "Tigris object storage", false},
+		{"redis only", "redis", nil, uiex.BillingStatusTrialActive, "Upstash Redis", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newManifestEnv()
+			env.org.BillingStatus = tc.status
+			ctx, _, stderr := env.launchContext(t, t.TempDir(), tc.args...)
+			ctx = context.WithValue(ctx, plan.PlanStepKey, tc.step)
+			p := &plan.LaunchPlan{OrgSlug: env.org.Slug}
+			p.ObjectStorage, p.Redis = plan.DefaultObjectStorage(p), plan.DefaultRedis(p)
+			state := &launchState{LaunchManifest: LaunchManifest{Plan: p}, cache: map[string]any{}}
+			if tc.step == "" {
+				state.sourceInfo = &scanner.SourceInfo{DatabaseDesired: scanner.DatabaseKindSqlite}
+			}
+			require.NoError(t, state.warnTrialAddOns(ctx, nil))
+			got := stderr.String()
+			if tc.want == "" {
+				require.Empty(t, got)
+				return
+			}
+			require.Equal(t, 1, strings.Count(got, "https://fly.io/dashboard/personal/billing"))
+			require.Contains(t, got, "On a trial, "+tc.want+" may require a payment method")
+			require.Equal(t, tc.inferred, strings.Contains(got, "--no-object-storage"))
+			require.Equal(t, tc.inferred, strings.Contains(got, "--no-redis"))
+			require.Equal(t, tc.step == "", strings.Contains(got, "Litestream"))
+			require.Equal(t, tc.step == "", strings.Contains(got, "app will already exist"))
+		})
+	}
+}
 
 func TestHeadlessLaunchBillingErrors(t *testing.T) {
 	for _, tc := range []struct {

@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -135,6 +136,18 @@ func TestComposeCommandForms(t *testing.T) {
 		{name: "folded command", yaml: "command: >\n      echo a\n      b\n", command: []string{"echo", "a", "b"}},
 		{name: "quoted entrypoint", yaml: `entrypoint: sh -c "a && b"`, entrypoint: []string{"sh", "-c", "a && b"}},
 		{name: "lists", yaml: `{entrypoint: ["sh", "-c"], command: ["echo 'a b'", ""]}`, entrypoint: []string{"sh", "-c"}, command: []string{"echo 'a b'", ""}},
+		{name: "escaped dollar in command", yaml: `command: 'echo \$(date) $HOME'`, command: []string{"echo", "$(date)", "$HOME"}},
+		{name: "escaped dollar in entrypoint", yaml: `entrypoint: 'echo \$(echo hi)'`, entrypoint: []string{"echo", "$(echo hi)"}},
+		{name: "quoted dollars", yaml: `command: >-
+  echo "pre$"(date) "\$"(date) '$'(date) "$"(date) "\$(date)" '\$(date)' \$(date)`, command: []string{"echo", "pre$(date)", "$(date)", "$(date)", "$(date)", "$(date)", `\$(date)`, "$(date)"}},
+		{name: "literal command list", yaml: `command: [echo, '\$(date)', '$(date)', '$COMPOSE_CHECK']`, command: []string{"echo", `\$(date)`, "$(date)", "$COMPOSE_CHECK"}},
+		{name: "literal entrypoint list", yaml: `entrypoint: [echo, '\$(date)', '$(date)', '$COMPOSE_CHECK']`, entrypoint: []string{"echo", `\$(date)`, "$(date)", "$COMPOSE_CHECK"}},
+		{name: "dollars in shell script", yaml: `{entrypoint: [sh, -c], command: 'echo \$(date) && echo "$COMPOSE_CHECK" | cat'}`,
+			entrypoint: []string{"sh", "-c"}, command: []string{`echo \$(date) && echo "$COMPOSE_CHECK" | cat`}},
+		{name: "dollars in env script", yaml: `{entrypoint: [env, -S, "sh -c"], command: 'echo \$(date) && echo "$COMPOSE_CHECK" | cat'}`,
+			entrypoint: []string{"env", "-S", "sh -c"}, command: []string{`echo \$(date) && echo "$COMPOSE_CHECK" | cat`}},
+		{name: "dollars after env comment", yaml: `{entrypoint: [env, -S, "sh -c # script"], command: 'echo \$(date) && echo "$COMPOSE_CHECK" | cat'}`,
+			entrypoint: []string{"env", "-S", "sh -c # script"}, command: []string{`echo \$(date) && echo "$COMPOSE_CHECK" | cat`}},
 		{name: "hash in command", yaml: `command: 'server --color #ff8800 --port 8080'`, command: []string{"server", "--color", "#ff8800", "--port", "8080"}},
 		{name: "hash in entrypoint", yaml: `entrypoint: 'server --color #ff8800 --port 8080'`, entrypoint: []string{"server", "--color", "#ff8800", "--port", "8080"}},
 		{name: "literal separators in command", yaml: `command: 'tool a&b | cat'`, command: []string{"tool", "a&b", "|", "cat"}},
@@ -178,6 +191,76 @@ func TestComposeCommandForms(t *testing.T) {
 			require.Equal(t, tt.entrypoint, m.Containers[0].EntrypointOverride)
 			require.Equal(t, tt.command, m.Containers[0].CmdOverride)
 		})
+	}
+}
+
+func TestComposeDollarArguments(t *testing.T) {
+	t.Setenv("COMPOSE_CHECK", "from-host")
+	for _, tt := range []struct {
+		name, input string
+		want        []string // nil for a parse error
+	}{
+		{"escaped dollar", `echo \$(date)`, []string{"echo", "$(date)"}},
+		{"spaces inside group", `echo \$(echo hi) end`, []string{"echo", "$(echo hi)", "end"}},
+		{"quoted prefix", `echo "pre$"(date)`, []string{"echo", "pre$(date)"}},
+		{"escaped dollar in quotes", `echo "\$"(date)`, []string{"echo", "$(date)"}},
+		{"single quotes preserve backslash", `echo '\$(date)' \$(date)`, []string{"echo", `\$(date)`, "$(date)"}},
+		{"double quotes consume backslash", `echo "\$(date)" \$(date)`, []string{"echo", "$(date)", "$(date)"}},
+		{"quoted literal backslash", `echo "\\$(date)" \$(date)`, []string{"echo", `\$(date)`, "$(date)"}},
+		{"backslash in previous word", `echo \\ \$(date)`, []string{"echo", `\`, "$(date)"}},
+		{"dollar followed by empty quotes", `echo $''(date)`, []string{"echo", "$(date)"}},
+		{"nested quotes", `echo "quoted 'a b' $(date)" \$(date)`, []string{"echo", "quoted 'a b' $(date)", "$(date)"}},
+		{"mixed groups", `echo $(date) \$(printf "%s" 'a b')`, []string{"echo", "$(date)", `$(printf "%s" 'a b')`}},
+		{"quotes inside group", `echo \$(echo 'hi') \$(date)`, []string{"echo", "$(echo 'hi')", "$(date)"}},
+		{"quoted nested group", `echo "$(outer $(inner))" \$(date)`, []string{"echo", "$(outer $(inner))", "$(date)"}},
+		{"escaped closing parenthesis", `echo \$(a\)b) \$(date)`, []string{"echo", `$(a\)b)`, "$(date)"}},
+		{"adjacent groups", `echo \$(date)\$(uname)`, []string{"echo", "$(date)$(uname)"}},
+		{"empty argument", `echo ''\$(date) ''`, []string{"echo", "$(date)", ""}},
+		{"backticks", "echo \\$(date) `echo a b`", []string{"echo", "$(date)", "`echo a b`"}},
+		{"literal variables and separators", `echo $COMPOSE_CHECK "\$COMPOSE_CHECK" \$(date) #ff8800 a;b 2>out`,
+			[]string{"echo", "$COMPOSE_CHECK", "$COMPOSE_CHECK", "$(date)", "#ff8800", "a;b", "2>out"}},
+		{"escaped newline", "echo a\\\nb \\$(date)", []string{"echo", "a\nb", "$(date)"}},
+		{"escaped newline in quotes", "echo \"a\\\nb\" \\$(date)", []string{"echo", "a\nb", "$(date)"}},
+		{"escaped newline in group", "echo \\$(echo a\\\nb)", []string{"echo", "$(echo a\\\nb)"}},
+
+		// A literal backslash before the dollar makes the unquoted '(' invalid.
+		{"double backslash", `echo \\$(date)`, nil},
+		{"triple backslash", `echo \\\$(date)`, nil},
+		{"quoted backslash", `echo '\'$(date)`, nil},
+		{"quoted backslash and dollar", `echo '\$'(date)`, nil},
+		{"quoted backslash before another group", `echo '\$'(date) \$(date)`, nil},
+
+		{"nested group", `echo $(outer $(inner))`, nil},
+		{"escaped nested group", `echo \$(outer $(inner))`, nil},
+		{"quoted closing parenthesis in group", `echo \$(echo ")")`, nil},
+		{"bare parentheses", `echo \$(date) (bad)`, nil},
+		{"unclosed group", `echo \$(date`, nil},
+		{"unclosed quote", `echo \$(date) "`, nil},
+		{"extra closing parenthesis", `echo \$(date) )`, nil},
+		{"newline before parenthesis", "echo \\$\\\n(date)", nil},
+		{"trailing escape", `echo \$(date) \`, nil},
+	} {
+		for _, field := range []string{"command", "entrypoint"} {
+			t.Run(field+"/"+tt.name, func(t *testing.T) {
+				path := filepath.Join(t.TempDir(), "compose.yaml")
+				data := "services:\n  web:\n    image: alpine\n    " + field + ": " + strconv.Quote(tt.input) + "\n"
+				require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
+
+				var m fly.MachineConfig
+				err := ParseComposeFileWithPath(&m, path)
+				if tt.want == nil {
+					require.ErrorContains(t, err, "failed to parse "+field+" for service 'web'")
+					return
+				}
+				require.NoError(t, err)
+				require.Len(t, m.Containers, 1)
+				got := m.Containers[0].CmdOverride
+				if field == "entrypoint" {
+					got = m.Containers[0].EntrypointOverride
+				}
+				require.Equal(t, tt.want, got)
+			})
+		}
 	}
 }
 
@@ -435,6 +518,82 @@ func TestComposeDotfileMount(t *testing.T) {
 	require.NoError(t, ParseContainerConfig(&m, projectfile.Directory{}, "api/compose.yaml", "", "", nil))
 	require.Len(t, m.Containers, 1)
 	require.Equal(t, []*fly.File{{GuestPath: "/app/.env", RawValue: new("YXBp")}}, m.Containers[0].Files)
+}
+
+func TestComposePortForms(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "compose.yml")
+	require.NoError(t, os.WriteFile(path, []byte(`services:
+  web:
+    image: nginx
+    ports:
+      - 9090
+      - "8080:80"
+      - target: 443
+        published: "8443"
+`), 0o600))
+	var m fly.MachineConfig
+	require.NoError(t, ParseComposeFileWithPath(&m, path))
+	require.Len(t, m.Containers, 1)
+}
+
+func TestComposeLongVolumeSyntax(t *testing.T) {
+	var warnings bytes.Buffer
+	previous := terminal.DefaultLogger
+	terminal.DefaultLogger = logger.New(&warnings, logger.Warn, false)
+	t.Cleanup(func() { terminal.DefaultLogger = previous })
+
+	dir := t.TempDir()
+	require.NoError(t, os.Mkdir(filepath.Join(dir, "data"), 0o700))
+	for _, name := range []string{"settings", ".env"} {
+		require.NoError(t, os.WriteFile(filepath.Join(dir, name), []byte(name), 0o600))
+	}
+	path := filepath.Join(dir, "compose.yml")
+	require.NoError(t, os.WriteFile(path, []byte(`services:
+  web:
+    image: example
+    volumes:
+      - ./settings:/short
+      - {type: bind, source: settings, target: /bare, read_only: true}
+      - {type: bind, source: .env, target: /dotfile}
+      - &absolute {type: bind, source: '`+filepath.Join(dir, "settings")+`', target: /absolute}
+      - {<<: *absolute, target: /merged}
+      - {type: bind, source: ./data, target: /data}
+      - {type: volume, source: declared, target: /declared}
+      - {type: volume, source: long, target: /long}
+      - short:/short
+      - {type: volume, target: /anonymous}
+      - {type: tmpfs, target: /tmpfs}
+      - {type: image, source: busybox, target: /image}
+volumes:
+  declared:
+`), 0o600))
+	var m fly.MachineConfig
+	require.NoError(t, ParseComposeFileWithPath(&m, path))
+	require.Len(t, m.Containers, 1)
+	settings := new(base64.StdEncoding.EncodeToString([]byte("settings")))
+	require.Equal(t, []*fly.File{
+		{GuestPath: "/short", RawValue: settings},
+		{GuestPath: "/bare", RawValue: settings},
+		{GuestPath: "/dotfile", RawValue: new("LmVudg==")},
+		{GuestPath: "/absolute", RawValue: settings},
+		{GuestPath: "/merged", RawValue: settings},
+	}, m.Containers[0].Files)
+	want := []string{
+		`Skipping Compose mount "./data:/data"`,
+		`Skipping named volume "long". To include a local file, use type: bind.`,
+		`Skipping named volume "short". To include a local file, use ./short.`,
+		`Skipping Compose mount "busybox:/image": type "image" is not supported.`,
+	}
+	for _, warning := range want {
+		require.Contains(t, warnings.String(), warning)
+	}
+	require.Equal(t, len(want), strings.Count(warnings.String(), "Skipping"), warnings.String())
+
+	for _, volume := range []string{"{source: ./settings, target: /config}", "{type: bind, source: ./settings}"} {
+		data := "services:\n  web:\n    image: example\n    volumes: [" + volume + "]\n"
+		require.NoError(t, os.WriteFile(path, []byte(data), 0o600))
+		require.ErrorContains(t, ParseComposeFileWithPath(&m, path), "line 4: volume mappings must have a type and a target")
+	}
 }
 
 func TestComposeLargeSource(t *testing.T) {

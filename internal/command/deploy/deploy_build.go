@@ -1,6 +1,7 @@
 package deploy
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -310,6 +311,30 @@ func fetchImageRef(ctx context.Context, cfg *appconfig.Config) (ref string, err 
 	return ref, nil
 }
 
+// configForImage names the --image value in a copy of a config that already sets
+// an image. Otherwise the release stores the old one and later deploys restore it.
+func configForImage(ctx context.Context, cfg *appconfig.Config, img *imgsrc.DeploymentImage) *appconfig.Config {
+	ref := flag.GetString(ctx, "image")
+	if ref == "" || cfg.Build == nil || cfg.Build.Image == "" || cfg.Build.Image == ref {
+		return cfg
+	}
+	// The other Machines still run the image in the config.
+	for _, name := range []string{"process-groups", "regions", "exclude-regions", "only-machines", "exclude-machines"} {
+		if len(flag.GetNonEmptyStringSlice(ctx, name)) > 0 {
+			return cfg
+		}
+	}
+	// An image from local Docker can only be deployed again as pushed.
+	if img.PushedLocalImage {
+		ref = cmp.Or(img.ImagePin(), img.Tag)
+	}
+	updated, build := *cfg, *cfg.Build
+	build.Image = ref
+	updated.Build = &build
+
+	return &updated
+}
+
 // validateImageInputs resolves source build options before starting a builder.
 func validateImageInputs(ctx context.Context, appConfig *appconfig.Config, source composeSource) (opts imgsrc.ImageOptions, err error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "validate_image_inputs")
@@ -369,12 +394,8 @@ func validateImageInputs(ctx context.Context, appConfig *appconfig.Config, sourc
 		opts.Label = labels
 	}
 
-	args := build.Args
-	if source.contextDir != "" {
-		// Keep CLI overrides and Compose defaults local to this build.
-		args = maps.Clone(args)
-	}
-	if opts.BuildArgs, err = mergeBuildArgs(ctx, args); err != nil {
+	// Build overrides and Compose defaults must not change the release config.
+	if opts.BuildArgs, err = mergeBuildArgs(ctx, maps.Clone(build.Args)); err != nil {
 		tracing.RecordError(ctx, span, err, "failed to merge build args")
 
 		return

@@ -23,21 +23,20 @@ var untypedNonInteractiveAllowlist = map[string]int{
 
 // Colors from aurora's package functions instead of iostreams' ColorScheme.
 var auroraColorAllowlist = map[string]int{
-	"internal/appconfig/validation.go":                   6,
-	"internal/cmdfmt/messages.go":                        2,
-	"internal/command/deploy/deploy.go":                  1,
-	"internal/command/deploy/machines_releasecommand.go": 1,
-	"internal/command/deploy/machines.go":                1,
-	"internal/command/launch/cmd.go":                     2,
-	"internal/command/launch/sourceinfo.go":              4,
-	"internal/command/mpg/v1/run_connect.go":             1,
-	"internal/command/mpg/v2/run_connect.go":             1,
-	"internal/flyerr/flyerr.go":                          1,
-	"internal/logger/logger.go":                          5,
-	"internal/render/logs.go":                            10,
-	"internal/render/render.go":                          3,
-	"internal/sentry/sentry.go":                          1,
-	"scanner/django.go":                                  7,
+	"internal/appconfig/validation.go":       6,
+	"internal/cmdfmt/messages.go":            2,
+	"internal/command/deploy/deploy.go":      1,
+	"internal/command/deploy/machines.go":    1,
+	"internal/command/launch/cmd.go":         2,
+	"internal/command/launch/sourceinfo.go":  4,
+	"internal/command/mpg/v1/run_connect.go": 1,
+	"internal/command/mpg/v2/run_connect.go": 1,
+	"internal/flyerr/flyerr.go":              1,
+	"internal/logger/logger.go":              5,
+	"internal/render/logs.go":                10,
+	"internal/render/render.go":              3,
+	"internal/sentry/sentry.go":              1,
+	"scanner/django.go":                      7,
 }
 
 // fmt.Print*, println, os.Stdout or colorable stdout in commands and renderers.

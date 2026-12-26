@@ -79,9 +79,11 @@ func TestNodeGeneratorPreflight(t *testing.T) {
 	originalPackage := packageJson
 	t.Cleanup(func() { packageJson = originalPackage })
 
+	const npm12 = `[{"version":"2.0.0","engines":{"node":">=24"}}]`
 	for _, tc := range []struct {
 		name                                         string
 		node                                         string
+		npmView                                      string
 		declared, installedAt                        string
 		modules, dockerfile, postgres, lookupFailure bool
 		wantError                                    string
@@ -91,6 +93,15 @@ func TestNodeGeneratorPreflight(t *testing.T) {
 		{name: "install unsupported", modules: true, node: "20.8.9", wantError: "requires a different Node.js version", wantCalls: "view\n"},
 		{name: "run checked version even if npm omits dev dependencies", modules: true, node: "20.9.0", wantCalls: "view\ninstall --save-dev @flydotio/dockerfile@2.0.0\nrun @flydotio/dockerfile@2.0.0\n"},
 		{name: "direct compatible", node: "22.0.0", wantCalls: "view\nrun --yes @flydotio/dockerfile@2.0.0\n"},
+		{name: "npm 12 direct", node: "26.4.0", npmView: npm12, wantCalls: "view\nrun --yes @flydotio/dockerfile@2.0.0\n"},
+		{name: "npm 12 install", modules: true, node: "26.4.0", npmView: npm12, wantCalls: "view\ninstall --save-dev @flydotio/dockerfile@2.0.0\nrun @flydotio/dockerfile@2.0.0\n"},
+		{name: "npm 12 incompatible", modules: true, node: "22.23.1", npmView: npm12, wantError: "requires a different Node.js version", wantCalls: "view\n"},
+		{name: "npm 12 wrong pin", declared: "1.0.0", node: "26.4.0", npmView: npm12, wantError: "does not match package.json", wantCalls: "view\n"},
+		{name: "no results", node: "26.4.0", npmView: `[]`, wantError: "invalid @flydotio/dockerfile package metadata", wantCalls: "view\n"},
+		{name: "multiple results", node: "26.4.0", npmView: `[{"version":"1.0.0"},{"version":"2.0.0"}]`, wantError: "invalid @flydotio/dockerfile package metadata", wantCalls: "view\n"},
+		{name: "trailing JSON", node: "26.4.0", npmView: npm12 + " {}", wantError: "invalid @flydotio/dockerfile package metadata", wantCalls: "view\n"},
+		{name: "invalid version", node: "26.4.0", npmView: `[{"version":"bad"}]`, wantError: "invalid @flydotio/dockerfile package version", wantCalls: "view\n"},
+		{name: "invalid engine", node: "26.4.0", npmView: `[{"version":"2.0.0","engines":{"node":"???"}}]`, wantError: "invalid Node engine requirement", wantCalls: "view\n"},
 		{name: "local generator incompatible", modules: true, declared: "^1.0.0", installedAt: ".", node: "20.9.0", wantError: "requires a different Node.js version"},
 		{name: "local generator compatible", modules: true, declared: "^1.0.0", installedAt: ".", node: "18.0.0", wantCalls: "run @flydotio/dockerfile@1.0.0\n"},
 		{name: "hoisted generator", declared: "^1.0.0", installedAt: "..", node: "18.0.0", wantCalls: "run --yes @flydotio/dockerfile@1.0.0\n"},
@@ -143,10 +154,12 @@ func TestNodeGeneratorPreflight(t *testing.T) {
 			}
 			bin := t.TempDir()
 			write(filepath.Join(bin, "node"), "#!/bin/sh\necho v"+tc.node+"\n")
+			t.Setenv("NPM_VIEW", tc.npmView)
 			write(filepath.Join(bin, "npm"), `#!/bin/sh
 if [ "$1" = view ]; then
   echo view >> calls
   if [ "$FAIL_LOOKUP" = 1 ]; then exit 1; fi
+  if [ -n "$NPM_VIEW" ]; then echo "$NPM_VIEW"; exit 0; fi
   if [ "$2" = "@flydotio/dockerfile@1.0.0" ]; then
     echo '{"version":"1.0.0","engines":{"node":"18.x"}}'
     exit 0

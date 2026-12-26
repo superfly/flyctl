@@ -63,10 +63,7 @@ RUN set -ex && \
 COPY . /code
 {{ end -}}
 {{ if .collectStatic }}
-{{ if not .hasRandomSecretKey -}}
-ENV SECRET_KEY "{{ .randomSecretKey }}"
-{{ end -}}
-RUN python manage.py collectstatic --noinput
+RUN {{ if not .hasRandomSecretKey }}SECRET_KEY=django-insecure-build-only {{ end }}python manage.py collectstatic --noinput
 {{ end }}
 EXPOSE {{ .port }}
 

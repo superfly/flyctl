@@ -292,7 +292,7 @@ func TestPrintBlueInspection(t *testing.T) {
 	var out bytes.Buffer
 	strategy.io.ErrOut = &out
 
-	strategy.printBlueInspection()
+	strategy.printBlueInspection(nil)
 
 	assert.Contains(t, out.String(), "Blue machines may still need cleanup")
 	assert.Contains(t, out.String(), "fly machine status -a test-app 1")

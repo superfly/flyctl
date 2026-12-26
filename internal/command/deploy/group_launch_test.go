@@ -3,6 +3,7 @@ package deploy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
 	"net/http"
@@ -650,4 +651,114 @@ func TestDirectGroupReleaseWarning(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"web", "worker"}, created)
 	require.Equal(t, created, released)
+}
+
+// Web's HTTP check needs worker, which sorts after web.
+func TestDeployNewProcessGroups(t *testing.T) {
+	for _, tc := range []struct {
+		name                                  string
+		first, ha, mounted                    bool
+		unhealthy, rejectWorker, cancelWorker bool
+		wantErr                               string
+	}{
+		{name: "first deploy", first: true, ha: true},
+		{name: "adding selected groups without HA"},
+		{name: "mounted web", ha: true, mounted: true},
+		{name: "failed check", ha: true, unhealthy: true, wantErr: "timeout reached waiting for health checks"},
+		{name: "later launch rejected", rejectWorker: true, wantErr: "worker rejected"},
+		{name: "canceled after launch", cancelWorker: true, wantErr: "context canceled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ios, _, _, _ := iostreams.Test()
+			ctx, cancel := context.WithCancel(iostreams.NewContext(t.Context(), ios))
+			defer cancel()
+			cfg := &appconfig.Config{
+				AppName: "acme", PrimaryRegion: "ord",
+				Processes: map[string]string{"web": "serve", "worker": "consume"},
+				HTTPService: &appconfig.HTTPService{
+					InternalPort: 8080, Processes: []string{"web"},
+					HTTPChecks: []*appconfig.ServiceHTTPCheck{{HTTPPath: fly.StringPointer("/ready")}},
+				},
+			}
+			if tc.mounted {
+				cfg.Mounts = []appconfig.Mount{{Source: "data", Destination: "/data", Processes: []string{"web"}}}
+			}
+			machines := map[string]*fly.Machine{}
+			var created, released, waited []string
+			client := &mock.FlapsClient{
+				LaunchFunc: func(_ context.Context, _ string, in fly.LaunchMachineInput) (*fly.Machine, error) {
+					id := in.Config.ProcessGroup()
+					if id == "worker" {
+						if tc.rejectWorker {
+							return nil, errors.New("worker rejected")
+						}
+						if tc.cancelWorker {
+							cancel()
+						}
+					} else if machines[id] != nil {
+						id += "-ha"
+					}
+					created = append(created, id)
+					m := &fly.Machine{ID: id, InstanceID: "v1", Version: "v1", Config: in.Config,
+						State: fly.MachineStateStarted, HostStatus: fly.HostStatusOk, LeaseNonce: "lease-" + id}
+					machines[id] = m
+
+					return m, nil
+				},
+				WaitFunc: func(_ context.Context, _, id string, _ ...flaps.WaitOption) error {
+					waited = append(waited, id)
+					return nil
+				},
+				GetFunc: func(_ context.Context, _, id string) (*fly.Machine, error) {
+					m := *machines[id]
+					if m.Config.ProcessGroup() == "web" {
+						status := fly.Passing
+						if machines["worker"] == nil || tc.unhealthy {
+							status = fly.Critical
+						}
+						m.Checks = []*fly.MachineCheckStatus{{Name: "servicecheck-00-http-8080", Status: status}}
+					}
+
+					return &m, nil
+				},
+				RefreshLeaseFunc: func(_ context.Context, _, _ string, _ *int, nonce string) (*fly.MachineLease, error) {
+					return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: nonce, Version: "v1", ExpiresAt: time.Now().Add(time.Minute).Unix()}}, nil
+				},
+				ReleaseLeaseFunc: func(ctx context.Context, _, id, nonce string) error {
+					require.NoError(t, ctx.Err())
+					require.Equal(t, "lease-"+id, nonce)
+					released = append(released, id)
+					return nil
+				},
+			}
+			md := &machineDeployment{
+				app: &flaps.App{Name: cfg.AppName}, appConfig: cfg, img: "example.invalid/app:v1",
+				io: ios, colorize: ios.ColorScheme(), strategy: "rolling", flapsClient: client,
+				waitTimeout: time.Second, skipReleaseCommand: true, skipSmokeChecks: true,
+				isFirstDeploy: tc.first, increasedAvailability: tc.ha,
+				machineSet: machine.NewMachineSet(client, ios, cfg.AppName, nil, false),
+			}
+			if !tc.first {
+				cfg.Processes["other"] = "other"
+				md.processGroups = map[string]bool{"web": true, "worker": true}
+			}
+			md.listenAddressChecked.Store("web", struct{}{})
+			err := md.deployMachinesApp(ctx)
+			want := []string{"web", "worker"}
+			if tc.rejectWorker {
+				want = []string{"web"}
+			}
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+			} else {
+				require.NoError(t, err)
+				if tc.ha && !tc.mounted {
+					want = append(want, "web-ha")
+				}
+				require.ElementsMatch(t, want, waited)
+			}
+			require.Equal(t, want, created)
+			require.ElementsMatch(t, created, released)
+		})
+	}
 }

@@ -14,7 +14,7 @@ import (
 	"testing/synctest"
 	"time"
 
-	dockerclient "github.com/docker/docker/client"
+	dockerclient "github.com/moby/moby/client"
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/flyctl/iostreams"
 	"go.opentelemetry.io/otel/attribute"
@@ -118,17 +118,17 @@ func TestBuilderClientErrors(t *testing.T) {
 				}
 				return &http.Response{Request: req, StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: io.NopCloser(strings.NewReader("{"))}, nil
 			})}
-			docker, err := dockerclient.NewClientWithOpts(dockerclient.WithHost("tcp://builder.invalid:2375"), dockerclient.WithHTTPClient(client), dockerclient.WithVersion("1.47"))
+			docker, err := dockerclient.New(dockerclient.WithHost("tcp://builder.invalid:2375"), dockerclient.WithHTTPClient(client), dockerclient.WithAPIVersion("1.47"))
 			require.NoError(t, err)
 			defer docker.Close()
 			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://builder.invalid/heartbeat", nil)
 			require.NoError(t, err)
-			resp, err := docker.HTTPClient().Do(req)
+			resp, err := client.Do(req)
 			if resp != nil {
 				resp.Body.Close()
 			}
 			require.Equal(t, tc.heartbeat, builderRequestResult(err))
-			_, err = docker.Info(t.Context())
+			_, err = docker.Info(t.Context(), dockerclient.InfoOptions{})
 			require.Equal(t, tc.info, builderRequestResult(err))
 		})
 	}
@@ -159,10 +159,10 @@ func TestBuilderInfoBodyCancellation(t *testing.T) {
 
 					return &http.Response{Request: req, StatusCode: 200, Header: http.Header{"Content-Type": {"application/json"}}, Body: reader}, nil
 				})}
-				docker, err := dockerclient.NewClientWithOpts(dockerclient.WithHost("tcp://builder.invalid:2375"), dockerclient.WithHTTPClient(client), dockerclient.WithVersion("1.47"))
+				docker, err := dockerclient.New(dockerclient.WithHost("tcp://builder.invalid:2375"), dockerclient.WithHTTPClient(client), dockerclient.WithAPIVersion("1.47"))
 				require.NoError(t, err)
 				defer docker.Close()
-				_, err = docker.Info(ctx)
+				_, err = docker.Info(ctx, dockerclient.InfoOptions{})
 				require.Error(t, err)
 				finish(err)
 				span.End()

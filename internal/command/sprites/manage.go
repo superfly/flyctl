@@ -56,6 +56,11 @@ demand. An image needs an explicit tag other than "latest", or a digest; a
 private one needs registry credentials from --image-auth or
 --image-auth-from-docker.
 
+These options require Sprites 2: --max-cpus, --max-ram-gb, --max-disk-gb,
+--ephemeral-disk, --idle-timeout, --no-auto-idle, --image and its auth
+options, --init, --service, --no-start, --required-label and
+--external-group-id. You can use --label on either version.
+
 After creating the sprite, this command opens a console in it unless
 --skip-console or --json is passed or flyctl isn't running interactively: no
 terminal, FLY_NO_PROMPT=1, or a coding agent ran it. When it skips the console
@@ -130,6 +135,12 @@ func runCreate(ctx context.Context, s *session) error {
 	}
 
 	labels := flag.GetStringArray(ctx, "label")
+	body := createRequest(name, labels, config, secrets, extra)
+	if body != nil {
+		if err := s.checkCreateBackend(ctx); err != nil {
+			return err
+		}
+	}
 
 	jsonOut := jsonOutput(ctx)
 	progress := progressOut(ctx)
@@ -139,7 +150,7 @@ func runCreate(ctx context.Context, s *session) error {
 	start := time.Now()
 
 	var sprite *sprites.Sprite
-	if body := createRequest(name, labels, config, secrets, extra); body != nil {
+	if body != nil {
 		// createSprite says itself what failed: the sprite may exist.
 		if sprite, err = createSprite(ctx, s, body); err != nil {
 			return err

@@ -105,13 +105,13 @@ func run(ctx context.Context) error {
 	var streams []<-chan logs.LogEntry
 	if opts.NoTail {
 		streams = []<-chan logs.LogEntry{
-			poll(ctx, eg, client, opts),
+			poll(ctx, ctx, eg, client, opts),
 		}
 	} else {
 		pollingCtx, cancelPollingCause := context.WithCancelCause(ctx)
 		cancelPolling := func() { cancelPollingCause(fmt.Errorf("log polling replaced by streaming: %w", context.Canceled)) }
 		streams = []<-chan logs.LogEntry{
-			poll(pollingCtx, eg, client, opts),
+			poll(ctx, pollingCtx, eg, client, opts),
 			nats(ctx, eg, client, flapsClient, opts, cancelPolling),
 		}
 	}
@@ -158,13 +158,13 @@ func resolveMachineID(ctx context.Context, appName string) (string, error) {
 	return machines[selected].ID, nil
 }
 
-func poll(ctx context.Context, eg *errgroup.Group, client flyutil.Client, opts *logs.LogOptions) <-chan logs.LogEntry {
+func poll(ctx, pollingCtx context.Context, eg *errgroup.Group, client flyutil.Client, opts *logs.LogOptions) <-chan logs.LogEntry {
 	c := make(chan logs.LogEntry)
 
 	eg.Go(func() (err error) {
 		defer close(c)
 
-		if err = logs.Poll(ctx, c, client, opts); errors.Is(err, context.Canceled) {
+		if err = logs.PollWithHandoff(ctx, pollingCtx, c, client, opts); errors.Is(err, context.Canceled) {
 			// if the parent context is cancelled then the errorgroup will return
 			// context.Canceled because nats and/or printStreams will return it.
 			err = nil
@@ -197,14 +197,22 @@ func nats(ctx context.Context, eg *errgroup.Group, client flyutil.Client, flapsC
 		pause.For(ctx, 2*time.Second)
 		cancelPolling()
 
-		for entry := range stream.Stream(ctx, opts) {
-			c <- entry
-		}
+		forward(ctx, c, stream.Stream(ctx, opts))
 
 		return nil
 	})
 
 	return c
+}
+
+func forward(ctx context.Context, out chan<- logs.LogEntry, in <-chan logs.LogEntry) {
+	for entry := range in {
+		select {
+		case out <- entry:
+		case <-ctx.Done():
+			return
+		}
+	}
 }
 
 func printStreams(ctx context.Context, streams ...<-chan logs.LogEntry) error {
