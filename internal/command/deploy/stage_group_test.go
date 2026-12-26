@@ -1,0 +1,156 @@
+package deploy
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	fly "github.com/superfly/fly-go"
+	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
+	"github.com/superfly/flyctl/internal/mock"
+)
+
+func TestStageGroup(t *testing.T) {
+	for _, kind := range []string{"allowed", "catalog unavailable", "refusal", "wrong group", "changed original", "changed replacement", "cancel before deletion", "delete failed", "cancel during deletion", "start failed", "uncordon failed"} {
+		t.Run(kind, func(t *testing.T) {
+			old := testFlyLaunchMachine("old")
+			old.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = "worker"
+			old.Region, old.Version = "xyz", "v1"
+			md := testMachineDeploymentForSetMachines(t, "immediate", []*fly.Machine{old}, nil)
+			md.img, md.appConfig.PrimaryRegion = "example", "xyz"
+			md.appConfig.HTTPService = nil
+			md.waitTimeout, md.leaseTimeout = time.Minute, time.Minute
+			client := md.flapsClient.(*mock.FlapsClient)
+			ctx, cancel := context.WithCancel(flapsutil.NewContextWithClient(withQuietIOStreams(t.Context()), client))
+			defer cancel()
+			var calls []string
+			fail := errors.New("failed")
+			refusal := &flaps.FlapsError{ResponseStatusCode: 400, OriginalError: errors.New("Region xyz is deprecated and cannot have new resources provisioned. Please consider using an alternate region such as iad")}
+			client.GetRegionsFunc = func(context.Context) (*flaps.RegionData, error) {
+				if kind == "catalog unavailable" {
+					return nil, fail
+				}
+
+				return deprecatedRegions, nil
+			}
+			client.GetVolumesFunc = func(context.Context, string) ([]fly.Volume, error) { return nil, nil }
+			var staged *fly.Machine
+			client.LaunchFunc = func(_ context.Context, _ string, in fly.LaunchMachineInput) (*fly.Machine, error) {
+				calls = append(calls, "launch")
+				require.True(t, in.SkipLaunch && in.SkipServiceRegistration)
+				require.Equal(t, "xyz", in.Region)
+				require.Equal(t, "app", in.Config.ProcessGroup())
+				require.NotEmpty(t, in.Config.Metadata[deployUpdateIDMetadataKey])
+				require.Equal(t, "old", in.Config.Metadata[stagedGroupKey])
+				if kind == "refusal" {
+					return nil, refusal
+				}
+				staged = &fly.Machine{ID: "new", Version: "v2", State: "stopped", Cordoned: true, Region: in.Region, Config: in.Config, LeaseNonce: "new-lease"}
+				if kind == "wrong group" {
+					staged.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = "other"
+				}
+
+				return staged, nil
+			}
+			client.WaitFunc = func(_ context.Context, _, id string, _ ...flaps.WaitOption) error {
+				calls = append(calls, "wait:"+id)
+
+				return nil
+			}
+			grant := func(id, version string) *fly.MachineLease {
+				return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: id + "-lease", Version: version, ExpiresAt: time.Now().Add(time.Minute).Unix()}}
+			}
+			client.AcquireLeaseFunc = func(_ context.Context, _, id string, _ *int) (*fly.MachineLease, error) {
+				require.Equal(t, "old", id)
+				if kind == "changed original" {
+					return grant(id, "other"), nil
+				}
+
+				return grant(id, old.Version), nil
+			}
+			client.RefreshLeaseFunc = func(_ context.Context, _, id string, _ *int, nonce string) (*fly.MachineLease, error) {
+				require.Equal(t, "new-lease", nonce)
+				if kind == "cancel before deletion" {
+					cancel()
+				}
+				if kind == "changed replacement" {
+					return grant(id, "other"), nil
+				}
+
+				return grant(id, "v2"), nil
+			}
+			client.ReleaseLeaseFunc = func(_ context.Context, _, id, nonce string) error {
+				require.Equal(t, id+"-lease", nonce)
+				calls = append(calls, "release:"+id)
+
+				return nil
+			}
+			client.DestroyFunc = func(_ context.Context, _ string, in fly.RemoveMachineInput, nonce string) error {
+				calls = append(calls, "delete:"+in.ID)
+				require.Equal(t, "old-lease", nonce)
+				if kind == "cancel during deletion" {
+					cancel()
+				}
+				if kind == "delete failed" {
+					return fail
+				}
+
+				return nil
+			}
+			client.StartFunc = func(c context.Context, _, id, nonce string) (*fly.MachineStartResponse, error) {
+				calls = append(calls, "start:"+id)
+				require.NoError(t, c.Err())
+				require.Equal(t, "new-lease", nonce)
+				if kind == "start failed" {
+					return nil, fail
+				}
+
+				return &fly.MachineStartResponse{}, nil
+			}
+			client.UncordonFunc = func(c context.Context, _, id, nonce string) error {
+				calls = append(calls, "uncordon:"+id)
+				require.NoError(t, c.Err())
+				require.Equal(t, "new-lease", nonce)
+				if kind == "uncordon failed" {
+					return fail
+				}
+
+				return nil
+			}
+			require.NoError(t, md.setMachinesForDeployment(ctx))
+			require.NoError(t, md.checkPrimaryRegion(ctx))
+			err := md.deployMachinesApp(ctx)
+			switch kind {
+			case "refusal":
+				require.ErrorIs(t, err, refusal)
+				require.Contains(t, flyerr.GetErrorSuggestion(err), "--primary-region")
+				require.Equal(t, []string{"launch"}, calls)
+				return
+			case "wrong group":
+				require.Equal(t, []string{"launch", "release:new"}, calls)
+			case "changed original", "changed replacement", "cancel before deletion":
+				require.Equal(t, []string{"launch", "wait:new", "release:old", "release:new"}, calls)
+			case "delete failed":
+				require.Equal(t, []string{"launch", "wait:new", "delete:old", "release:old", "release:new"}, calls)
+			case "start failed":
+				require.Equal(t, []string{"launch", "wait:new", "delete:old", "start:new", "release:new"}, calls)
+			default:
+				require.Equal(t, []string{"launch", "wait:new", "delete:old", "start:new", "uncordon:new", "release:new"}, calls)
+				if kind != "uncordon failed" {
+					if kind != "cancel during deletion" {
+						require.NoError(t, err)
+					}
+					return
+				}
+			}
+			require.ErrorContains(t, err, "staged to replace old")
+			retry := testMachineDeploymentForSetMachines(t, "immediate", []*fly.Machine{old, staged}, nil)
+			require.NoError(t, retry.setMachinesForDeployment(t.Context()))
+			require.ErrorContains(t, retry.checkPrimaryRegion(t.Context()), "staged to replace old")
+		})
+	}
+}

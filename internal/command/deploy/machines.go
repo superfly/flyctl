@@ -26,7 +26,6 @@ import (
 	"github.com/superfly/flyctl/internal/command/deploy/statics"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
-	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/prompt"
@@ -144,8 +143,6 @@ type machineDeployment struct {
 	stagedReplacements sync.Map
 	// updateProgress records per-planned-ID outcomes across parallel updates and retries.
 	updateProgress sync.Map
-	// A failed destroy-first DELETE can still have removed the Machine.
-	unconfirmedDeletes sync.Map
 
 	// apiClient is a client to use web GraphQL.
 	apiClient webClient
@@ -167,8 +164,8 @@ type machineDeployment struct {
 	releaseOutputMu       sync.Mutex // Live logs and start warnings share stderr.
 	availableVolumeCounts map[string]map[string]int
 	inventoryRegions      *flaps.RegionData
+	stageGroupChange      bool
 	retainedMachines      regionalPeers
-	replacements          replacementBatch
 	volumeRegions         map[string]bool
 	strategy              string
 	releaseId             string
@@ -486,13 +483,6 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 		}
 	}
 
-	// Update-only deploys remove obsolete groups without creating new ones.
-	// Count persistent Machines across all regions before applying filters.
-	survivors := 0
-	if md.updateOnly && !md.restartOnly {
-		survivors = lo.CountBy(machines, persistentMachine)
-	}
-
 	// Filtered Machines stay put, including outside the primary region.
 	md.retainedMachines = nil
 	filtersApplied := map[string]struct{}{}
@@ -522,9 +512,7 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 	}
 
 	if nMachines == 0 && len(activeMachines) > 0 {
-		if !md.updateOnly {
-			fmt.Fprintf(md.io.ErrOut, "%s Your app doesn't have any Fly Launch machines, so we'll create one now. Learn more at \nhttps://docs.fly.io/launch\n\n", aurora.Yellow("[WARNING]"))
-		}
+		fmt.Fprintf(md.io.ErrOut, "%s Your app doesn't have any Fly Launch machines, so we'll create one now. Learn more at \nhttps://docs.fly.io/launch\n\n", aurora.Yellow("[WARNING]"))
 		md.isFirstDeploy = true
 	}
 
@@ -552,27 +540,6 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 	}
 
 	md.machineSet = machine.NewMachineSet(md.flapsClient, md.io, md.app.Name, machines, true)
-	if md.updateOnly && !md.restartOnly {
-		// The API can return only incomplete_config for an unreachable
-		// Machine. Protect it from removal, but never rely on it surviving.
-		removing := false
-		for _, lm := range md.resolveProcessGroupChanges().machinesToRemove {
-			m := lm.Machine()
-			if mayBePersistent(m) {
-				removing = true
-				if m.Config != nil {
-					survivors--
-				}
-			}
-		}
-		if removing && survivors == 0 {
-			err := errors.New("--update-only would remove all persistent Fly Launch Machines without creating replacements")
-			hint := "Deploy the new group first with `fly deploy --process-groups NEW_GROUP` and omit `--update-only`. To scale down intentionally, use `fly scale count OLD_GROUP=0`."
-
-			return flyerr.Expected(flyerr.WithSuggestion(err, hint))
-		}
-	}
-
 	var releaseCmdSet []*fly.Machine
 	if releaseCmdMachine != nil {
 		releaseCmdSet = []*fly.Machine{releaseCmdMachine}
@@ -583,16 +550,8 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 }
 
 func persistentMachine(m *fly.Machine) bool {
-	return mayBePersistent(m) && m.Config != nil
-}
-
-func mayBePersistent(m *fly.Machine) bool {
-	if m == nil || m.ID == "" || !m.IsActive() || m.State == fly.MachineStateArchived {
-		return false
-	}
-	cfg := m.GetConfig()
-
-	return cfg == nil || !cfg.AutoDestroy && cfg.Metadata["fly_canary"] != "true"
+	return m != nil && m.ID != "" && m.IsActive() && m.State != fly.MachineStateArchived &&
+		m.Config != nil && !m.Config.AutoDestroy && m.Config.Metadata["fly_canary"] != "true"
 }
 
 func (md *machineDeployment) missingProcessGroups(machines []*fly.Machine) []string {

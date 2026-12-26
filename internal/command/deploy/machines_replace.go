@@ -110,7 +110,6 @@ func (md *machineDeployment) replaceMachineCreateFirst(ctx context.Context, orig
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), timeout)
 	defer cancel()
 
-	md.replacements.cutover(originalID, &replacement)
 	if !stage.destroyed {
 		destroy := func(ctx context.Context) error {
 			if original != nil && original.Machine().HostStatus != fly.HostStatusUnreachable {
