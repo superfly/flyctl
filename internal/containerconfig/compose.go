@@ -142,6 +142,7 @@ type ComposeHealthcheck struct {
 	Timeout     string `yaml:"timeout"`
 	Retries     int    `yaml:"retries"`
 	StartPeriod string `yaml:"start_period"`
+	Disable     any    `yaml:"disable"`
 }
 
 // ComposeFile represents a Docker Compose file structure
@@ -460,7 +461,7 @@ func parseVolume(volume string) (hostPath, containerPath string, readOnly bool) 
 
 // convertHealthcheck converts a compose healthcheck to Fly healthcheck
 func convertHealthcheck(composeHC *ComposeHealthcheck) *fly.ContainerHealthcheck {
-	if composeHC == nil {
+	if composeHC == nil || healthcheckDisabled(composeHC.Disable) {
 		return nil
 	}
 
@@ -518,6 +519,27 @@ func convertHealthcheck(composeHC *ComposeHealthcheck) *fly.ContainerHealthcheck
 	}
 
 	return hc
+}
+
+// healthcheckDisabled reports whether disable turns the health check off.
+// Compose also takes it as a string, including the YAML 1.1 yes, on and y.
+func healthcheckDisabled(disable any) bool {
+	switch v := disable.(type) {
+	case nil:
+		return false
+	case bool:
+		return v
+	case string:
+		switch strings.ToLower(v) {
+		case "true", "y", "yes", "on":
+			return true
+		case "false", "n", "no", "off":
+			return false
+		}
+	}
+	terminal.Warnf("Ignoring Compose healthcheck disable \"%v\". Use true or false.", disable)
+
+	return false
 }
 
 // parseHealthcheckDuration converts a Compose duration such as "1m30s" to
@@ -597,14 +619,16 @@ func composeToMachineConfig(mConfig *fly.MachineConfig, compose *ComposeFile, ro
 		mConfig.Restart = &fly.MachineRestart{}
 	}
 
-	// Parse dependencies for all services
+	// Parse dependencies and health checks for all services
 	serviceDependencies := make(map[string]ServiceDependencies)
+	healthchecks := make(map[string]*fly.ContainerHealthcheck)
 	for serviceName, service := range compose.Services {
 		deps, err := parseDependsOn(service.DependsOn)
 		if err != nil {
 			return fmt.Errorf("failed to parse dependencies for service '%s': %w", serviceName, err)
 		}
 		serviceDependencies[serviceName] = deps
+		healthchecks[serviceName] = convertHealthcheck(service.Healthcheck)
 	}
 
 	// Create containers for all services
@@ -706,11 +730,8 @@ func composeToMachineConfig(mConfig *fly.MachineConfig, compose *ComposeFile, ro
 		container.Files = files
 
 		// Handle health checks
-		if service.Healthcheck != nil {
-			healthcheck := convertHealthcheck(service.Healthcheck)
-			if healthcheck != nil {
-				container.Healthchecks = []fly.ContainerHealthcheck{*healthcheck}
-			}
+		if healthcheck := healthchecks[serviceName]; healthcheck != nil {
+			container.Healthchecks = []fly.ContainerHealthcheck{*healthcheck}
 		}
 
 		// Handle dependencies
@@ -723,6 +744,11 @@ func composeToMachineConfig(mConfig *fly.MachineConfig, compose *ComposeFile, ro
 					condition = fly.Started
 				case DependencyConditionHealthy:
 					condition = fly.Healthy
+					// A disabled health check can't report the container healthy.
+					if compose.Services[depName].Healthcheck != nil && healthchecks[depName] == nil {
+						terminal.Warnf("Service %q only waits for %q to start, because its health check is disabled.", serviceName, depName)
+						condition = fly.Started
+					}
 				case DependencyConditionCompletedSuccessfully:
 					condition = fly.ExitedSuccessfully
 				default:
