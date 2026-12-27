@@ -415,20 +415,33 @@ func TestMachineListPinnedImageJSON(t *testing.T) {
 		{"missing digest", image, pin, "", "28.5.0"},
 		{"invalid marker", image, image + "@invalid", child, "28.5.0"},
 	} {
-		t.Run(tc.name, func(t *testing.T) {
-			m := &fly.Machine{ID: "m1", ImageRef: fly.MachineImageRef{Repository: "gitea/gitea", Tag: "28.5.0", Digest: tc.selected},
-				Config: &fly.MachineConfig{Image: tc.configured, Metadata: map[string]string{"fly_explicit_image_pin": tc.recorded}}}
-			client := &mock.FlapsClient{ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) { return []*fly.Machine{m}, nil }}
-			out, err := runCommand(t, newList(), runMachineList, client, "--json")
-			require.NoError(t, err)
-			var got []fly.Machine
-			require.NoError(t, json.Unmarshal([]byte(out), &got))
-			require.Len(t, got, 1)
-			require.Equal(t, tc.wantTag, got[0].ImageRef.Tag)
-			require.Equal(t, tc.selected, got[0].ImageRef.Digest)
-			require.Equal(t, tc.configured, got[0].Config.Image)
-			require.Equal(t, "28.5.0", m.ImageRef.Tag)
-		})
+		for _, incomplete := range []bool{false, true} {
+			name := tc.name
+			if incomplete {
+				name += "/incomplete"
+			}
+			t.Run(name, func(t *testing.T) {
+				m := &fly.Machine{ID: "m1", ImageRef: fly.MachineImageRef{Repository: "gitea/gitea", Tag: "28.5.0", Digest: tc.selected},
+					Config: &fly.MachineConfig{Image: tc.configured, Metadata: map[string]string{"fly_explicit_image_pin": tc.recorded}}}
+				if incomplete {
+					m.HostStatus = fly.HostStatusUnreachable
+					m.IncompleteConfig, m.Config = m.Config, nil
+				}
+				client := &mock.FlapsClient{ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) { return []*fly.Machine{m}, nil }}
+				out, err := runCommand(t, newList(), runMachineList, client, "--json")
+				require.NoError(t, err)
+				var got []fly.Machine
+				require.NoError(t, json.Unmarshal([]byte(out), &got))
+				require.Len(t, got, 1)
+				require.Equal(t, tc.wantTag, got[0].ImageRef.Tag)
+				require.Equal(t, tc.selected, got[0].ImageRef.Digest)
+				if incomplete {
+					require.Nil(t, got[0].Config)
+				}
+				require.Equal(t, tc.configured, got[0].GetConfig().Image)
+				require.Equal(t, "28.5.0", m.ImageRef.Tag)
+			})
+		}
 	}
 }
 

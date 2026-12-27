@@ -60,12 +60,16 @@ Show one machine in detail with ` + "`fly machine status`" + `.`
 // An explicit pin can be inline or separate to preserve FLY_IMAGE_REF.
 // An index pin can select a different platform digest.
 func hasExplicitImagePin(m *fly.Machine) bool {
-	if m == nil || m.Config == nil || m.ImageRef.Tag == "" || m.ImageRef.Digest == "" {
+	if m == nil || m.ImageRef.Tag == "" || m.ImageRef.Digest == "" {
 		return false
 	}
-	recorded := m.Config.Metadata[machine.ExplicitImagePinKey]
+	cfg := m.GetConfig()
+	if cfg == nil {
+		return false
+	}
+	recorded := cfg.Metadata[machine.ExplicitImagePinKey]
 	name, pin, ok := strings.Cut(recorded, "@")
-	if !ok || (m.Config.Image != name && m.Config.Image != recorded) {
+	if !ok || (cfg.Image != name && cfg.Image != recorded) {
 		return false
 	}
 
