@@ -865,15 +865,19 @@ func TestDeployImageInStoredConfig(t *testing.T) {
 func TestDeployTaggedDigest(t *testing.T) {
 	const tag = "docker.io/gitea/gitea:28.5.0"
 	pin := "sha256:" + strings.Repeat("a", 64)
+	config := "sha256:" + strings.Repeat("c", 64)
 	child := "sha256:" + strings.Repeat("b", 64)
 	for _, tc := range []struct {
-		name, input, resolved, digest string
-		warn                          bool
+		name, input, resolved, digest, tagConfig string
+		different                                bool
 	}{
-		{"cached pin after tag edit", tag + "@" + pin, tag, pin, true},
-		{"index and platform manifest", tag + "@" + pin, tag, child, true},
-		{"tag only", tag, tag, child, false},
-		{"digest only", "localhost:5000/app@" + pin, "localhost:5000/app@" + pin, pin, false},
+		{"cached pin after tag edit", tag + "@" + pin, tag, pin, "sha256:" + strings.Repeat("d", 64), true},
+		{"same image", tag + "@" + pin, tag, pin, config, false},
+		{"index and platform manifest", tag + "@" + pin, tag, child, config, false},
+		{"lookup unavailable", tag + "@" + pin, tag, child, "", false},
+		{"malformed result", tag + "@" + pin, tag, child, "unknown", false},
+		{"tag only", tag, tag, child, "", false},
+		{"digest only", "localhost:5000/app@" + pin, "localhost:5000/app@" + pin, pin, "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := New()
@@ -883,7 +887,22 @@ func TestDeployTaggedDigest(t *testing.T) {
 			ctx = state.WithWorkingDirectory(ctx, t.TempDir())
 			ctx = launchdarkly.NewContextWithClient(ctx, &launchdarkly.Client{})
 			ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{})
+			compared := false
 			ctx = flyutil.NewContextWithClient(ctx, &mock.Client{
+				GenqClientFunc: func() graphql.Client {
+					return mock.GraphQLClient(func(ctx context.Context, req *graphql.Request, resp *graphql.Response) error {
+						compared = true
+						_, bounded := ctx.Deadline()
+						require.True(t, bounded)
+						vars, err := json.Marshal(req.Variables)
+						require.NoError(t, err)
+						require.JSONEq(t, `{"appName":"app","tag":"docker.io/gitea/gitea:28.5.0","pin":"docker.io/gitea/gitea@`+pin+`"}`, string(vars))
+						if tc.tagConfig == "" {
+							return errors.New("unavailable")
+						}
+						return json.Unmarshal(fmt.Appendf(nil, `{"app":{"tag":{"configDigest":%q},"pin":{"configDigest":%q}}}`, tc.tagConfig, config), resp.Data)
+					})
+				},
 				ResolveImageForAppFunc: func(_ context.Context, _, ref string) (*fly.Image, error) {
 					require.Equal(t, tc.input, ref)
 					return &fly.Image{ID: "id", Ref: tc.resolved, Digest: tc.digest, CompressedSize: "100"}, nil
@@ -892,11 +911,20 @@ func TestDeployTaggedDigest(t *testing.T) {
 			cfg := &appconfig.Config{AppName: "app", Build: &appconfig.Build{Image: tc.input}}
 			img, err := prepareDeploymentImage(ctx, &flaps.App{Name: "app"}, cfg)
 			require.NoError(t, err)
-			assert.Equal(t, tc.warn, strings.Contains(stderr.String(), "Changing the tag alone"))
-			if tc.warn {
-				assert.Contains(t, stderr.String(), "pinned to "+pin)
-				assert.NotContains(t, stderr.String(), child)
-				assert.Equal(t, tc.input, img.ImagePin())
+			paired := tc.input == tag+"@"+pin
+			require.Equal(t, paired, compared)
+			if !paired {
+				require.NotContains(t, stderr.String(), "Warning:")
+				return
+			}
+			require.Equal(t, tc.input, img.ImagePin())
+			require.Contains(t, stderr.String(), pin)
+			if tc.different {
+				require.Contains(t, stderr.String(), "different images")
+				require.Contains(t, stderr.String(), "may be cached")
+			} else {
+				require.NotContains(t, stderr.String(), "different images")
+				require.Contains(t, stderr.String(), "Changing the tag alone")
 			}
 		})
 	}
