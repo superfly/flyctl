@@ -130,11 +130,12 @@ func TestDeprecatedRegionGroupRemoval(t *testing.T) {
 			}
 			client.GetVolumesFunc = func(context.Context, string) ([]fly.Volume, error) { return nil, nil }
 			held, deletes, releases := false, 0, 0
+			busy := &flaps.FlapsError{ResponseStatusCode: http.StatusConflict, OriginalError: errors.New("already leased")}
 			client.RefreshLeaseFunc = func(_ context.Context, _, id string, ttl *int, nonce string) (*fly.MachineLease, error) {
 				require.Equal(t, peer.ID, id)
 				require.Empty(t, nonce)
 				if kind == "busy" {
-					return nil, errors.New("busy")
+					return nil, busy
 				}
 				held = true
 				expiry := time.Now().Add(time.Duration(*ttl) * time.Second)
@@ -224,6 +225,10 @@ func TestDeprecatedRegionGroupRemoval(t *testing.T) {
 			default:
 				require.Zero(t, deletes)
 				require.ErrorContains(t, err, "deprecated region xyz")
+				require.Contains(t, flyerr.GetErrorSuggestion(err), "fly platform regions")
+				if kind == "busy" {
+					require.ErrorIs(t, err, busy)
+				}
 			}
 		})
 	}

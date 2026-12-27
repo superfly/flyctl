@@ -172,7 +172,13 @@ func (md *machineDeployment) checkGroupRemoval(ctx context.Context, diff Process
 		err = groupRemovalError(ctx, region)
 	}
 
-	return nil, errors.Join(cause, err)
+	// The CLI uses the first suggestion, even if a lease error supplies
+	// an empty one. Keep specific recovery steps for an interrupted stage.
+	if flyerr.GetErrorSuggestion(cause) != "" {
+		return nil, errors.Join(cause, err)
+	}
+
+	return nil, errors.Join(err, cause)
 }
 
 // Bluegreen may already have listed regions to verify missing groups.
