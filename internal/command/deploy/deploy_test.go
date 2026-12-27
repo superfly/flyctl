@@ -861,3 +861,43 @@ func TestDeployImageInStoredConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestDeployTaggedDigest(t *testing.T) {
+	const tag = "docker.io/gitea/gitea:28.5.0"
+	pin := "sha256:" + strings.Repeat("a", 64)
+	child := "sha256:" + strings.Repeat("b", 64)
+	for _, tc := range []struct {
+		name, input, resolved, digest string
+		warn                          bool
+	}{
+		{"cached pin after tag edit", tag + "@" + pin, tag, pin, true},
+		{"index and platform manifest", tag + "@" + pin, tag, child, true},
+		{"tag only", tag, tag, child, false},
+		{"digest only", "localhost:5000/app@" + pin, "localhost:5000/app@" + pin, pin, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := New()
+			require.NoError(t, cmd.ParseFlags([]string{"--remote-only"}))
+			streams, _, _, stderr := iostreams.Test()
+			ctx := flagctx.NewContext(iostreams.NewContext(t.Context(), streams), cmd.Flags())
+			ctx = state.WithWorkingDirectory(ctx, t.TempDir())
+			ctx = launchdarkly.NewContextWithClient(ctx, &launchdarkly.Client{})
+			ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{})
+			ctx = flyutil.NewContextWithClient(ctx, &mock.Client{
+				ResolveImageForAppFunc: func(_ context.Context, _, ref string) (*fly.Image, error) {
+					require.Equal(t, tc.input, ref)
+					return &fly.Image{ID: "id", Ref: tc.resolved, Digest: tc.digest, CompressedSize: "100"}, nil
+				},
+			})
+			cfg := &appconfig.Config{AppName: "app", Build: &appconfig.Build{Image: tc.input}}
+			img, err := prepareDeploymentImage(ctx, &flaps.App{Name: "app"}, cfg)
+			require.NoError(t, err)
+			assert.Equal(t, tc.warn, strings.Contains(stderr.String(), "Changing the tag alone"))
+			if tc.warn {
+				assert.Contains(t, stderr.String(), "pinned to "+pin)
+				assert.NotContains(t, stderr.String(), child)
+				assert.Equal(t, tc.input, img.ImagePin())
+			}
+		})
+	}
+}

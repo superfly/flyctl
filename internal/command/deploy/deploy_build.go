@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/distribution/reference"
 	"github.com/dustin/go-humanize"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
@@ -184,6 +185,15 @@ func determineImage(ctx context.Context, app *flaps.App, appConfig *appconfig.Co
 			}
 			terminal.Debugf("Failed to resolve reference for prebuilt docker image, using imageRef %s: %v\n", img.String(), err)
 			err = nil
+		}
+
+		// A lookup can return a cached result or a platform manifest for an
+		// index. Neither tells us whether the tag still names the pinned image.
+		ref, _ := reference.ParseNormalizedNamed(imageRef)
+		tagged, hasTag := ref.(reference.Tagged)
+		pinned, hasDigest := ref.(reference.Digested)
+		if hasTag && hasDigest {
+			fmt.Fprintf(io.ErrOut, "Warning: This image is pinned to %s. Changing the tag alone won't update it. Machines may still show the tag %q. To upgrade, update the digest too.\n", pinned.Digest(), tagged.Tag())
 		}
 
 		span.AddEvent("using pre-built docker image")
