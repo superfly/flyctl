@@ -19,6 +19,14 @@ func mayBePersistent(m *fly.Machine) bool {
 	return cfg == nil || !cfg.AutoDestroy && cfg.Metadata["fly_canary"] != "true"
 }
 
+// Apply the same check to the initial list and the read under the lease.
+// A stopped Machine can survive, but a staged launch may still roll back.
+func updateOnlySurvivor(m *fly.Machine) bool {
+	return mayBePersistent(m) && m.Config != nil && m.IsFlyAppsPlatform() &&
+		!m.IsFlyAppsReleaseCommand() && !m.IsFlyAppsConsole() &&
+		stagedOriginal(m) == "" && !awaitingCutover(m)
+}
+
 // A selected obsolete group can be the only target. In particular,
 // --process-groups can hide every empty group in the new config.
 func (md *machineDeployment) planUpdateOnlyRemoval(candidates []string) error {
@@ -50,7 +58,7 @@ func (md *machineDeployment) planUpdateOnlyRemoval(candidates []string) error {
 // Release the survivor before the normal update phase acquires its own leases.
 func (md *machineDeployment) removeWithSurvivor(ctx context.Context, removed []machine.LeasableMachine) (err error) {
 	survivor, cause := md.leaseRemovalSurvivor(ctx, removed[0].Machine(), md.updateOnlySurvivors, func(m *fly.Machine) (bool, error) {
-		return mayBePersistent(m) && stagedOriginal(m) == "" && m.IsFlyAppsPlatform() && !m.IsFlyAppsReleaseCommand() && !m.IsFlyAppsConsole(), nil
+		return updateOnlySurvivor(m), nil
 	})
 	if survivor == nil {
 		if ctx.Err() != nil {

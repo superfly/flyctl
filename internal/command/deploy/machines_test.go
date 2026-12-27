@@ -336,6 +336,18 @@ func TestUpdateOnlyProcessGroups(t *testing.T) {
 	canary.Config.Metadata["fly_canary"], stray.Config.Metadata["fly_canary"] = "true", "true"
 	temporary := newMachine("test", "ord", "app")
 	temporary.Config.AutoDestroy = true
+	green := newMachine("green", "ord", "app")
+	green.Cordoned = true
+	green.Config.Metadata[flyctlBGLaunchIDMetadataKey] = "launch"
+	replacement := newMachine("replacement", "ord", "app")
+	replacement.Cordoned = true
+	replacement.State = fly.MachineStateStopped
+	replacement.Config.Metadata[fly.MachineConfigMetadataKeyFlyReleaseId] = "current"
+	replacement.Config.Metadata[composeReplacementReleaseKey] = "current"
+	previous := newMachine("previous", "ord", "app")
+	previous.Cordoned = true
+	previous.Config.Metadata[fly.MachineConfigMetadataKeyFlyReleaseId] = "current"
+	previous.Config.Metadata[composeReplacementReleaseKey] = "older"
 	incomplete := func(m *fly.Machine) *fly.Machine {
 		copy := *m
 		copy.HostStatus = fly.HostStatusUnreachable
@@ -362,6 +374,10 @@ func TestUpdateOnlyProcessGroups(t *testing.T) {
 		{"multiple obsolete Machines", []*fly.Machine{old, stoppedOld}, "", "block"},
 		{"temporary canary", []*fly.Machine{old, canary}, "", "block"},
 		{"filtered auto destroy", []*fly.Machine{old, temporary}, "old", "block"},
+		{"cordoned green", []*fly.Machine{old, green}, "old", "block"},
+		{"staged replacement", []*fly.Machine{old, replacement}, "old", "block"},
+		{"older replacement marker", []*fly.Machine{old, previous}, "old", "remove"},
+		{"staged with stopped survivor", []*fly.Machine{old, green, stoppedApp}, "old", "remove"},
 		{"leftover canary only", []*fly.Machine{stray}, "", "remove"},
 		{"filtered survivor", []*fly.Machine{old, app}, "old", "remove"},
 		{"stopped survivor", []*fly.Machine{old, stoppedApp}, "", "remove"},
@@ -1465,7 +1481,7 @@ func TestSetMachinesForDeploymentNormalizesDefaultGroupBeforeFiltering(t *testin
 }
 
 func TestUpdateOnlyBeforeRemoval(t *testing.T) {
-	for _, kind := range []string{"gone", "kept", "cancelled", "unmanaged", "temporary", "unconfirmed", "busy", "changed", "expired", "archived", "unknown host", "missing host", "unreachable host", "staged", "release failed"} {
+	for _, kind := range []string{"gone", "kept", "cancelled", "unmanaged", "temporary", "unconfirmed", "busy", "changed", "expired", "archived", "unknown host", "missing host", "unreachable host", "staged", "green", "replacement", "cut over", "release failed"} {
 		t.Run(kind, func(t *testing.T) {
 			old, peer := testFlyLaunchMachine("old"), testFlyLaunchMachine("web")
 			old.Region, peer.Region = "xyz", "xyz"
@@ -1540,6 +1556,13 @@ func TestUpdateOnlyBeforeRemoval(t *testing.T) {
 				case "staged":
 					peer.Cordoned = true
 					peer.Config.Metadata[stagedGroupKey] = "other"
+				case "green", "cut over":
+					peer.Cordoned = kind == "green"
+					peer.Config.Metadata[flyctlBGLaunchIDMetadataKey] = "launch"
+				case "replacement":
+					peer.Cordoned = true
+					peer.Config.Metadata[fly.MachineConfigMetadataKeyFlyReleaseId] = "current"
+					peer.Config.Metadata[composeReplacementReleaseKey] = "current"
 				}
 
 				return peer, nil
@@ -1568,18 +1591,19 @@ func TestUpdateOnlyBeforeRemoval(t *testing.T) {
 			} else {
 				require.Equal(t, 1, releases)
 			}
-			if kind != "kept" && kind != "release failed" {
-				require.Zero(t, deletes)
-			}
 			switch kind {
 			case "release failed":
+				require.Equal(t, 1, deletes)
 				require.ErrorIs(t, err, releaseErr)
 				require.ErrorIs(t, err, stopped)
-			case "kept":
+			case "kept", "cut over":
+				require.Equal(t, 1, deletes)
 				require.ErrorIs(t, err, stopped)
 			case "cancelled":
+				require.Zero(t, deletes)
 				require.ErrorIs(t, err, context.Canceled)
 			default:
+				require.Zero(t, deletes)
 				require.ErrorContains(t, err, "--update-only")
 			}
 		})
