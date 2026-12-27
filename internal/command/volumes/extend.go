@@ -83,6 +83,9 @@ func runExtend(ctx context.Context) error {
 	if sizeGB == 0 {
 		return fmt.Errorf("Volume size must be specified")
 	}
+	if sizeGB < 0 {
+		return fmt.Errorf("volume size must be greater than zero, got: %d", sizeGB)
+	}
 
 	if volID == "" {
 		volume, err := selectVolume(ctx, flapsClient, appName)
