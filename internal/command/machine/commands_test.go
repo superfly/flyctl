@@ -399,9 +399,11 @@ func TestRunLeaseClear(t *testing.T) {
 }
 
 func TestRunMachineList(t *testing.T) {
+	const digest = "sha256:f107dbfaa732063b31ee94aa728c4f5648a672259fd62bfaa245f9b7a53b5479"
 	machines := []*fly.Machine{
 		{
 			ID: "m1", Name: "web", State: "started", Region: "ord", HostStatus: fly.HostStatusOk, PrivateIP: "fdaa::1",
+			ImageRef: fly.MachineImageRef{Repository: "gitea/gitea", Tag: "28.5.0", Digest: digest},
 			Config: &fly.MachineConfig{
 				Guest:    &fly.MachineGuest{CPUKind: "shared", CPUs: 1, MemoryMB: 256},
 				Mounts:   []fly.MachineMount{{Volume: "vol_data"}},
@@ -409,7 +411,7 @@ func TestRunMachineList(t *testing.T) {
 			},
 			Checks: []*fly.MachineCheckStatus{{Name: "http", Status: fly.Passing}, {Name: "role", Status: fly.Critical, Output: "replica"}},
 		},
-		{ID: "m2", Name: "lost", State: "started", Region: "iad", HostStatus: fly.HostStatusUnreachable, PrivateIP: "fdaa::2"},
+		{ID: "m2", Name: "lost", State: "started", Region: "iad", HostStatus: fly.HostStatusUnreachable, PrivateIP: "fdaa::2", ImageRef: fly.MachineImageRef{Digest: "sha256:unreachable"}},
 	}
 	client := &mock.FlapsClient{ListFunc: func(_ context.Context, app, state string) ([]*fly.Machine, error) {
 		require.Equal(t, testApp, app)
@@ -420,6 +422,9 @@ func TestRunMachineList(t *testing.T) {
 	out, err := runCommand(t, newList(), runMachineList, client)
 	require.NoError(t, err)
 	require.Contains(t, out, "2 machines have been retrieved from app test-app")
+	require.Contains(t, out, "gitea/gitea:28.5.0")
+	require.Contains(t, out, "f107dbfaa732")
+	require.NotContains(t, out, "unreachable")
 	require.Contains(t, out, "1/2", "checks summary counts passing checks")
 	require.Contains(t, out, "vol_data")
 	require.Contains(t, out, "shared-cpu-1x:256MB")
@@ -439,6 +444,7 @@ func TestRunMachineList(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(out), &got))
 	require.Len(t, got, 2)
 	require.Equal(t, "m1", got[0].ID)
+	require.Equal(t, machines[0].ImageRef, got[0].ImageRef)
 
 	client.ListFunc = func(context.Context, string, string) ([]*fly.Machine, error) { return nil, nil }
 	out, err = runCommand(t, newList(), runMachineList, client)

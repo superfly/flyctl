@@ -3,6 +3,7 @@ package machine
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/samber/lo"
 	"github.com/spf13/cobra"
@@ -141,6 +142,13 @@ func runMachineList(ctx context.Context) (err error) {
 				checksSummary = fmt.Sprintf("%d/%d", checksPassing, checksTotal)
 			}
 
+			// The tag is also the selector for destroy --image. Show the
+			// selected manifest separately because a pin can override the tag.
+			digest := machine.ImageRef.Digest
+			if sha, ok := strings.CutPrefix(digest, "sha256:"); ok && len(sha) == 64 {
+				digest = sha[:12]
+			}
+
 			rows = append(rows, []string{
 				machine.ID + note,
 				machine.Name,
@@ -149,6 +157,7 @@ func runMachineList(ctx context.Context) (err error) {
 				machine.Region,
 				role,
 				lo.Ternary(unreachable, "", machine.ImageRefWithVersion()),
+				lo.Ternary(unreachable, "", digest),
 				lo.Ternary(unreachable, "", machine.PrivateIP),
 				volName,
 				lo.Ternary(unreachable, "", machine.CreatedAt),
@@ -166,6 +175,7 @@ func runMachineList(ctx context.Context) (err error) {
 			"Region",
 			"Role",
 			"Image",
+			"Digest",
 			"IP Address",
 			"Volume",
 			"Created",
