@@ -315,7 +315,7 @@ func warnTaggedDigest(ctx context.Context, client flyutil.Client, appName, image
 
 	out := iostreams.FromContext(ctx).ErrOut
 	pin := pinned.Digest()
-	if client != nil && imageConfigsDiffer(ctx, client, appName, ref.Name(), tagged.Tag(), pin) {
+	if client != nil && !flag.GetBuildOnly(ctx) && imageConfigsDiffer(ctx, client, appName, ref.Name(), tagged.Tag(), pin) {
 		fmt.Fprintf(out, "Warning: Fly returned different images for tag %q and digest %s. These results may be cached. The digest takes precedence. Update it to upgrade.\n", tagged.Tag(), pin)
 		return
 	}
