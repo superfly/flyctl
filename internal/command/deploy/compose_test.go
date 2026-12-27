@@ -78,6 +78,7 @@ func TestComposeTaggedDigest(t *testing.T) {
 	img, err := prepareDeploymentImage(iostreams.NewContext(ctx, streams), &flaps.App{}, cfg)
 	require.NoError(t, err)
 	require.Equal(t, image, img.Tag)
+	require.True(t, img.ExplicitPin)
 	require.Contains(t, stderr.String(), "pinned to "+pin)
 	require.Contains(t, stderr.String(), "Changing the tag alone")
 

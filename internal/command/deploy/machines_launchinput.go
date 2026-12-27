@@ -1,6 +1,7 @@
 package deploy
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strconv"
@@ -304,8 +305,8 @@ func (md *machineDeployment) setMachineReleaseData(mConfig *fly.MachineConfig) {
 
 	if !md.restartOnly {
 		delete(mConfig.Metadata, machine.ExplicitImagePinKey)
-		if md.explicitPin && md.imgPin != "" && mConfig.Image == md.img {
-			mConfig.Metadata[machine.ExplicitImagePinKey] = md.imgPin
+		if md.explicitPin && mConfig.Image == md.img {
+			mConfig.Metadata[machine.ExplicitImagePinKey] = cmp.Or(md.imgPin, md.img)
 		}
 	}
 

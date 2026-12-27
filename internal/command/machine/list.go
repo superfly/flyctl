@@ -26,7 +26,8 @@ func newList() *cobra.Command {
 		long  = `List the Fly Machines of the app from ` + "`--app`" + `, ` + "`FLY_APP`" + ` or ` + "`fly.toml`" + `, with
 each machine's state, region, image, size, health checks, volume and process
 group. ` + "`--quiet`" + ` prints only machine IDs, and ` + "`--json`" + ` prints the full
-machine records.
+machine records. For explicitly pinned deploys, the requested tag stays in
+config.image and image_ref identifies the selected image by digest.
 
 Show one machine in detail with ` + "`fly machine status`" + `.`
 
@@ -62,13 +63,10 @@ func hasExplicitImagePin(m *fly.Machine) bool {
 	if m == nil || m.Config == nil || m.ImageRef.Tag == "" || m.ImageRef.Digest == "" {
 		return false
 	}
-	name, pin, inline := strings.Cut(m.Config.Image, "@")
-	if !inline {
-		var ok bool
-		pin, ok = strings.CutPrefix(m.Config.Metadata[machine.ExplicitImagePinKey], name+"@")
-		if !ok {
-			return false
-		}
+	recorded := m.Config.Metadata[machine.ExplicitImagePinKey]
+	name, pin, ok := strings.Cut(recorded, "@")
+	if !ok || (m.Config.Image != name && m.Config.Image != recorded) {
+		return false
 	}
 
 	return strings.HasSuffix(name, ":"+m.ImageRef.Tag) && digest.Digest(pin).Validate() == nil

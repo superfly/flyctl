@@ -408,7 +408,8 @@ func TestMachineListPinnedImageJSON(t *testing.T) {
 	}{
 		{"edited tag", image, pin, index, ""},
 		{"platform child", image, pin, child, ""},
-		{"inline pin", pin, "", child, ""},
+		{"inline pin", pin, pin, child, ""},
+		{"machine run or clone", pin, "", child, "28.5.0"},
 		{"ordinary tag", image, "", child, "28.5.0"},
 		{"different image", image, "other:tag@" + index, child, "28.5.0"},
 		{"missing digest", image, pin, "", "28.5.0"},

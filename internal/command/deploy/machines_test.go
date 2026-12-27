@@ -191,6 +191,11 @@ func TestExplicitImagePinMetadata(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, pin, update.Config.Metadata[machine.ExplicitImagePinKey])
 	require.Equal(t, tag, update.Config.Image)
+
+	md.img, md.imgPin = pin, ""
+	launch, err = md.launchInputForLaunch("", nil)
+	require.NoError(t, err)
+	require.Equal(t, pin, launch.Config.Metadata[machine.ExplicitImagePinKey])
 }
 
 func TestInvalidDeploymentPin(t *testing.T) {

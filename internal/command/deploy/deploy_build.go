@@ -8,6 +8,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/distribution/reference"
@@ -105,7 +106,7 @@ func determineImage(ctx context.Context, app *flaps.App, appConfig *appconfig.Co
 
 		warnTaggedDigest(ctx, flyutil.ClientFromContext(ctx), appConfig.AppName, source.image)
 
-		return &imgsrc.DeploymentImage{ID: source.image, Tag: source.image}, false, nil
+		return &imgsrc.DeploymentImage{ID: source.image, Tag: source.image, ExplicitPin: strings.Contains(source.image, "@")}, false, nil
 	}
 
 	tb := render.NewTextBlock(ctx, "Building image")
@@ -185,8 +186,9 @@ func determineImage(ctx context.Context, app *flaps.App, appConfig *appconfig.Co
 				return nil, false, refErr
 			}
 			img = &imgsrc.DeploymentImage{
-				ID:  imageRef,
-				Tag: imageRef,
+				ID:          imageRef,
+				Tag:         imageRef,
+				ExplicitPin: strings.Contains(imageRef, "@"),
 			}
 			terminal.Debugf("Failed to resolve reference for prebuilt docker image, using imageRef %s: %v\n", img.String(), err)
 			err = nil
