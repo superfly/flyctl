@@ -900,6 +900,7 @@ func TestDeployTaggedDigest(t *testing.T) {
 						if tc.tagConfig == "" {
 							return errors.New("unavailable")
 						}
+
 						return json.Unmarshal(fmt.Appendf(nil, `{"app":{"tag":{"configDigest":%q},"pin":{"configDigest":%q}}}`, tc.tagConfig, config), resp.Data)
 					})
 				},

@@ -333,6 +333,7 @@ func imageConfigsDiffer(ctx context.Context, client flyutil.Client, appName, rep
 		return false
 	}
 	a, b := digest.Digest(result.App.Tag.ConfigDigest), digest.Digest(result.App.Pin.ConfigDigest)
+
 	return a.Validate() == nil && b.Validate() == nil && a != b
 }
 
