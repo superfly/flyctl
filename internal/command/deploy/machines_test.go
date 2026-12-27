@@ -1465,7 +1465,7 @@ func TestSetMachinesForDeploymentNormalizesDefaultGroupBeforeFiltering(t *testin
 }
 
 func TestUpdateOnlyBeforeRemoval(t *testing.T) {
-	for _, kind := range []string{"gone", "kept", "cancelled", "unmanaged", "temporary", "unconfirmed", "busy", "changed", "expired", "archived", "release failed"} {
+	for _, kind := range []string{"gone", "kept", "cancelled", "unmanaged", "temporary", "unconfirmed", "busy", "changed", "expired", "archived", "unknown host", "missing host", "unreachable host", "release failed"} {
 		t.Run(kind, func(t *testing.T) {
 			old, peer := testFlyLaunchMachine("old"), testFlyLaunchMachine("web")
 			old.Region, peer.Region = "xyz", "xyz"
@@ -1481,6 +1481,7 @@ func TestUpdateOnlyBeforeRemoval(t *testing.T) {
 			ctx, cancel := context.WithCancel(flapsutil.NewContextWithClient(withQuietIOStreams(t.Context()), client))
 			defer cancel()
 			peer.Version = "v1"
+			peer.HostStatus = fly.HostStatusOk
 			peer.LeaseNonce = "not ours"
 			held := false
 			var deletes, releases int
@@ -1530,6 +1531,12 @@ func TestUpdateOnlyBeforeRemoval(t *testing.T) {
 					peer.Version = "v2"
 				case "archived":
 					peer.State = fly.MachineStateArchived
+				case "unknown host":
+					peer.HostStatus = fly.HostStatusUnknown
+				case "missing host":
+					peer.HostStatus = ""
+				case "unreachable host":
+					peer.HostStatus = fly.HostStatusUnreachable
 				}
 
 				return peer, nil
@@ -1584,6 +1591,7 @@ func TestUpdateOnlySurvivorAcrossDeletes(t *testing.T) {
 				a.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = "old"
 				b.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = "old"
 				peer.InstanceID = "v1" // Older GET responses use instance_id.
+				peer.HostStatus = fly.HostStatusOk
 				md := testMachineDeploymentForSetMachines(t, "rolling", []*fly.Machine{a, b, peer}, nil)
 				md.updateOnly = true
 				md.excludeMachines = map[string]bool{peer.ID: true}

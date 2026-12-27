@@ -129,7 +129,7 @@ func (md *machineDeployment) leaseUpdateOnlySurvivor(ctx context.Context, first 
 		s := &updateOnlyLease{id: id, nonce: grant.Data.Nonce, version: grant.Data.Version}
 		m, err := md.flapsClient.Get(lookup, md.app.Name, id)
 		if err == nil && lookup.Err() == nil && mayBePersistent(m) && m.Config != nil && m.ID == id &&
-			m.HostStatus != fly.HostStatusUnreachable && m.IsFlyAppsPlatform() && !m.IsFlyAppsReleaseCommand() && !m.IsFlyAppsConsole() &&
+			m.HostStatus == fly.HostStatusOk && m.IsFlyAppsPlatform() && !m.IsFlyAppsReleaseCommand() && !m.IsFlyAppsConsole() &&
 			blueStopVersion(m) == s.version && s.confirm(start, ttl, grant) && time.Until(s.until) > window+10*time.Second {
 			return s, nil
 		}
