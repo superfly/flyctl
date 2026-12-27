@@ -914,6 +914,7 @@ func TestDeployTaggedDigest(t *testing.T) {
 			require.NoError(t, err)
 			paired := tc.input == tag+"@"+pin
 			require.Equal(t, paired, compared)
+			require.Equal(t, strings.Contains(tc.input, "@"), img.ExplicitPin)
 			if !paired {
 				require.NotContains(t, stderr.String(), "Warning:")
 				return

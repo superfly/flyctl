@@ -398,6 +398,39 @@ func TestRunLeaseClear(t *testing.T) {
 	require.EqualError(t, err, "release failed")
 }
 
+func TestMachineListPinnedImageJSON(t *testing.T) {
+	const image = "docker.io/gitea/gitea:28.5.0"
+	const index = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const child = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	const pin = image + "@" + index
+	for _, tc := range []struct {
+		name, configured, recorded, selected, wantTag string
+	}{
+		{"edited tag", image, pin, index, ""},
+		{"platform child", image, pin, child, ""},
+		{"inline pin", pin, "", child, ""},
+		{"ordinary tag", image, "", child, "28.5.0"},
+		{"different image", image, "other:tag@" + index, child, "28.5.0"},
+		{"missing digest", image, pin, "", "28.5.0"},
+		{"invalid marker", image, image + "@invalid", child, "28.5.0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &fly.Machine{ID: "m1", ImageRef: fly.MachineImageRef{Repository: "gitea/gitea", Tag: "28.5.0", Digest: tc.selected},
+				Config: &fly.MachineConfig{Image: tc.configured, Metadata: map[string]string{"fly_explicit_image_pin": tc.recorded}}}
+			client := &mock.FlapsClient{ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) { return []*fly.Machine{m}, nil }}
+			out, err := runCommand(t, newList(), runMachineList, client, "--json")
+			require.NoError(t, err)
+			var got []fly.Machine
+			require.NoError(t, json.Unmarshal([]byte(out), &got))
+			require.Len(t, got, 1)
+			require.Equal(t, tc.wantTag, got[0].ImageRef.Tag)
+			require.Equal(t, tc.selected, got[0].ImageRef.Digest)
+			require.Equal(t, tc.configured, got[0].Config.Image)
+			require.Equal(t, "28.5.0", m.ImageRef.Tag)
+		})
+	}
+}
+
 func TestRunMachineList(t *testing.T) {
 	const digest = "sha256:f107dbfaa732063b31ee94aa728c4f5648a672259fd62bfaa245f9b7a53b5479"
 	machines := []*fly.Machine{

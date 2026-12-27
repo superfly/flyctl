@@ -302,6 +302,13 @@ func (md *machineDeployment) setMachineReleaseData(mConfig *fly.MachineConfig) {
 		fly.MachineConfigMetadataKeyFlyctlVersion:     buildinfo.Version().String(),
 	})
 
+	if !md.restartOnly {
+		delete(mConfig.Metadata, machine.ExplicitImagePinKey)
+		if md.explicitPin && md.imgPin != "" && mConfig.Image == md.img {
+			mConfig.Metadata[machine.ExplicitImagePinKey] = md.imgPin
+		}
+	}
+
 	// A rolling update or restart copies the previous Machine config.
 	// Only a new green launch should carry a launch ID for this release.
 	if len(mConfig.Containers) > 0 && previous != md.releaseId {

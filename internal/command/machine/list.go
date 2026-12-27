@@ -3,8 +3,10 @@ package machine
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
+	"github.com/opencontainers/go-digest"
 	"github.com/samber/lo"
 	"github.com/spf13/cobra"
 	fly "github.com/superfly/fly-go"
@@ -13,6 +15,7 @@ import (
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/render"
 	"github.com/superfly/flyctl/iostreams"
 )
@@ -53,6 +56,24 @@ Show one machine in detail with ` + "`fly machine status`" + `.`
 	return cmd
 }
 
+// An explicit pin can be inline or separate to preserve FLY_IMAGE_REF.
+// An index pin can select a different platform digest.
+func hasExplicitImagePin(m *fly.Machine) bool {
+	if m == nil || m.Config == nil || m.ImageRef.Tag == "" || m.ImageRef.Digest == "" {
+		return false
+	}
+	name, pin, inline := strings.Cut(m.Config.Image, "@")
+	if !inline {
+		var ok bool
+		pin, ok = strings.CutPrefix(m.Config.Metadata[machine.ExplicitImagePinKey], name+"@")
+		if !ok {
+			return false
+		}
+	}
+
+	return strings.HasSuffix(name, ":"+m.ImageRef.Tag) && digest.Digest(pin).Validate() == nil
+}
+
 func runMachineList(ctx context.Context) (err error) {
 	var (
 		appName = appconfig.NameFromContext(ctx)
@@ -69,7 +90,18 @@ func runMachineList(ctx context.Context) (err error) {
 	}
 
 	if cfg.JSONOutput {
-		return render.JSON(io.Out, machines)
+		records := slices.Clone(machines)
+		for i, m := range records {
+			if !hasExplicitImagePin(m) {
+				continue
+			}
+			// Keep the requested tag in config.image, not the resolved image_ref.
+			record := *m
+			record.ImageRef.Tag = ""
+			records[i] = &record
+		}
+
+		return render.JSON(io.Out, records)
 	}
 
 	if len(machines) == 0 {

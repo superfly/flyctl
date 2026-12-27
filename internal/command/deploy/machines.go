@@ -59,6 +59,7 @@ type MachineDeploymentArgs struct {
 	App                *flaps.App
 	DeploymentImage    string
 	ImagePin           string
+	ExplicitPin        bool
 	Strategy           string
 	EnvFromFlags       []string
 	PrimaryRegionFlag  string
@@ -102,6 +103,7 @@ func argsFromManifest(manifest *DeployManifest, app *flaps.App) MachineDeploymen
 		App:                   app,
 		DeploymentImage:       manifest.DeploymentImage,
 		ImagePin:              manifest.ImagePin,
+		ExplicitPin:           manifest.ExplicitPin,
 		Strategy:              manifest.Strategy,
 		EnvFromFlags:          manifest.EnvFromFlags,
 		PrimaryRegionFlag:     manifest.PrimaryRegionFlag,
@@ -149,13 +151,14 @@ type machineDeployment struct {
 	// flapsClient is a client to use flaps.
 	flapsClient flapsutil.FlapsClient
 	// uiexClient is a client to use api.fly.io, which is implemented by both ui-ex and web.
-	uiexClient uiexutil.Client
-	io         *iostreams.IOStreams
-	colorize   *iostreams.ColorScheme
-	app        *flaps.App
-	appConfig  *appconfig.Config
-	img        string
-	imgPin     string
+	uiexClient  uiexutil.Client
+	io          *iostreams.IOStreams
+	colorize    *iostreams.ColorScheme
+	app         *flaps.App
+	appConfig   *appconfig.Config
+	img         string
+	imgPin      string
+	explicitPin bool
 	// Only Compose releases record whether the console has a separate image.
 	composeProjectImage *bool
 	// machineSet is this application's machines.
@@ -322,6 +325,7 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 		appConfig:             appConfig,
 		img:                   args.DeploymentImage,
 		imgPin:                args.ImagePin,
+		explicitPin:           args.ExplicitPin,
 		skipSmokeChecks:       args.SkipSmokeChecks,
 		skipHealthChecks:      args.SkipHealthChecks,
 		skipDNSChecks:         args.SkipDNSChecks,
