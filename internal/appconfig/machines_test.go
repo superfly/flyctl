@@ -910,3 +910,10 @@ func TestPartialVMWithConfiguredSizeUsesPresetDefaults(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, &fly.MachineGuest{CPUKind: "performance", CPUs: 2, MemoryMB: 4096, KernelArgs: []string{"new"}}, got.Guest)
 }
+
+func TestGuestForComputeRejectsNonPositiveMemory(t *testing.T) {
+	for _, memory := range []string{"0", "-512"} {
+		_, err := (&Config{}).GuestForCompute(&Compute{Memory: memory})
+		assert.ErrorContains(t, err, "memory must be greater than zero", "for %s", memory)
+	}
+}

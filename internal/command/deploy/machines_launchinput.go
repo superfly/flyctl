@@ -1,6 +1,7 @@
 package deploy
 
 import (
+	"cmp"
 	"fmt"
 	"slices"
 	"strconv"
@@ -301,6 +302,13 @@ func (md *machineDeployment) setMachineReleaseData(mConfig *fly.MachineConfig) {
 		fly.MachineConfigMetadataKeyFlyReleaseVersion: strconv.Itoa(md.releaseVersion),
 		fly.MachineConfigMetadataKeyFlyctlVersion:     buildinfo.Version().String(),
 	})
+
+	if !md.restartOnly {
+		delete(mConfig.Metadata, machine.ExplicitImagePinKey)
+		if md.explicitPin && mConfig.Image == md.img {
+			mConfig.Metadata[machine.ExplicitImagePinKey] = cmp.Or(md.imgPin, md.img)
+		}
+	}
 
 	// A rolling update or restart copies the previous Machine config.
 	// Only a new green launch should carry a launch ID for this release.

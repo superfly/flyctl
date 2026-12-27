@@ -36,3 +36,21 @@ func TestExtendWithoutIDNonInteractive(t *testing.T) {
 		})
 	}
 }
+
+func TestExtendRejectsNegativeSize(t *testing.T) {
+	cmd := newExtend()
+	require.NoError(t, cmd.Flags().Parse([]string{"--size", "-5", "vol_one"}))
+	ios, _, _, _ := iostreams.Test()
+	ctx := iostreams.NewContext(context.Background(), ios)
+	ctx = config.NewContext(ctx, &config.Config{})
+	ctx = appconfig.WithName(ctx, "my-app")
+	ctx = flag.NewContext(ctx, cmd.Flags())
+	ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+		GetAppFunc: func(context.Context, string) (*flaps.App, error) { return &flaps.App{}, nil },
+		ExtendVolumeFunc: func(context.Context, string, string, int) (*fly.Volume, bool, error) {
+			t.Error("must not send a negative size")
+			return &fly.Volume{}, false, nil
+		},
+	})
+	require.EqualError(t, runExtend(ctx), "volume size must be greater than zero, got: -5")
+}

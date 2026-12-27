@@ -152,7 +152,7 @@ func TestDeployImagePin(t *testing.T) {
 	require.Empty(t, md.imagePins(&fly.MachineConfig{Image: "another:app"}))
 
 	for _, imagePin := range []string{"", pin} {
-		m := NewManifest(md.app.Name, md.appConfig, MachineDeploymentArgs{DeploymentImage: tag, ImagePin: imagePin})
+		m := NewManifest(md.app.Name, md.appConfig, MachineDeploymentArgs{DeploymentImage: tag, ImagePin: imagePin, ExplicitPin: imagePin != ""})
 		var b bytes.Buffer
 		require.NoError(t, m.Encode(&b))
 		if imagePin == "" {
@@ -163,7 +163,40 @@ func TestDeployImagePin(t *testing.T) {
 		args := argsFromManifest(decoded, md.app)
 		require.Equal(t, tag, args.DeploymentImage)
 		require.Equal(t, imagePin, args.ImagePin)
+		require.Equal(t, imagePin != "", args.ExplicitPin)
 	}
+}
+
+func TestExplicitImagePinMetadata(t *testing.T) {
+	const tag = "docker.io/gitea/gitea:28.5.0"
+	const pin = tag + "@sha256:f107dbfaa732063b31ee94aa728c4f5648a672259fd62bfaa245f9b7a53b5479"
+	md, err := stabMachineDeployment(&appconfig.Config{AppName: "app"})
+	require.NoError(t, err)
+	md.img, md.imgPin, md.explicitPin = tag, pin, true
+	launch, err := md.launchInputForLaunch("", nil)
+	require.NoError(t, err)
+	require.Equal(t, pin, launch.Config.Metadata[machine.ExplicitImagePinKey])
+	orig := &fly.Machine{ID: "123", Config: launch.Config, HostStatus: fly.HostStatusOk, Region: "iad"}
+	md.restartOnly = true
+	md.explicitPin = false
+	restart, err := md.launchInputForRestart(orig)
+	require.NoError(t, err)
+	require.Equal(t, pin, restart.Config.Metadata[machine.ExplicitImagePinKey])
+	md.restartOnly = false
+	update, err := md.launchInputForUpdate(orig)
+	require.NoError(t, err)
+	require.NotContains(t, update.Config.Metadata, machine.ExplicitImagePinKey)
+	md.explicitPin = true
+	orig.Config = update.Config
+	update, err = md.launchInputForUpdate(orig)
+	require.NoError(t, err)
+	require.Equal(t, pin, update.Config.Metadata[machine.ExplicitImagePinKey])
+	require.Equal(t, tag, update.Config.Image)
+
+	md.img, md.imgPin = pin, ""
+	launch, err = md.launchInputForLaunch("", nil)
+	require.NoError(t, err)
+	require.Equal(t, pin, launch.Config.Metadata[machine.ExplicitImagePinKey])
 }
 
 func TestInvalidDeploymentPin(t *testing.T) {

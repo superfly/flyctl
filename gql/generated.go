@@ -666,6 +666,45 @@ var AllBillingStatus = []BillingStatus{
 	BillingStatusTrialEnded,
 }
 
+// CompareImageConfigsApp includes the requested fields of the GraphQL type App.
+type CompareImageConfigsApp struct {
+	// Resolve an image from a reference
+	Tag CompareImageConfigsAppTagImage `json:"tag"`
+	// Resolve an image from a reference
+	Pin CompareImageConfigsAppPinImage `json:"pin"`
+}
+
+// GetTag returns CompareImageConfigsApp.Tag, and is useful for accessing the field via an interface.
+func (v *CompareImageConfigsApp) GetTag() CompareImageConfigsAppTagImage { return v.Tag }
+
+// GetPin returns CompareImageConfigsApp.Pin, and is useful for accessing the field via an interface.
+func (v *CompareImageConfigsApp) GetPin() CompareImageConfigsAppPinImage { return v.Pin }
+
+// CompareImageConfigsAppPinImage includes the requested fields of the GraphQL type Image.
+type CompareImageConfigsAppPinImage struct {
+	ConfigDigest string `json:"configDigest"`
+}
+
+// GetConfigDigest returns CompareImageConfigsAppPinImage.ConfigDigest, and is useful for accessing the field via an interface.
+func (v *CompareImageConfigsAppPinImage) GetConfigDigest() string { return v.ConfigDigest }
+
+// CompareImageConfigsAppTagImage includes the requested fields of the GraphQL type Image.
+type CompareImageConfigsAppTagImage struct {
+	ConfigDigest string `json:"configDigest"`
+}
+
+// GetConfigDigest returns CompareImageConfigsAppTagImage.ConfigDigest, and is useful for accessing the field via an interface.
+func (v *CompareImageConfigsAppTagImage) GetConfigDigest() string { return v.ConfigDigest }
+
+// CompareImageConfigsResponse is returned by CompareImageConfigs on success.
+type CompareImageConfigsResponse struct {
+	// Find an app by name
+	App CompareImageConfigsApp `json:"app"`
+}
+
+// GetApp returns CompareImageConfigsResponse.App, and is useful for accessing the field via an interface.
+func (v *CompareImageConfigsResponse) GetApp() CompareImageConfigsApp { return v.App }
+
 // CreateAddOnCreateAddOnCreateAddOnPayload includes the requested fields of the GraphQL type CreateAddOnPayload.
 // The GraphQL type's documentation follows.
 //
@@ -3955,6 +3994,22 @@ type __AllAppsInput struct {
 // GetOrgSlug returns __AllAppsInput.OrgSlug, and is useful for accessing the field via an interface.
 func (v *__AllAppsInput) GetOrgSlug() string { return v.OrgSlug }
 
+// __CompareImageConfigsInput is used internally by genqlient
+type __CompareImageConfigsInput struct {
+	AppName string `json:"appName"`
+	Tag     string `json:"tag"`
+	Pin     string `json:"pin"`
+}
+
+// GetAppName returns __CompareImageConfigsInput.AppName, and is useful for accessing the field via an interface.
+func (v *__CompareImageConfigsInput) GetAppName() string { return v.AppName }
+
+// GetTag returns __CompareImageConfigsInput.Tag, and is useful for accessing the field via an interface.
+func (v *__CompareImageConfigsInput) GetTag() string { return v.Tag }
+
+// GetPin returns __CompareImageConfigsInput.Pin, and is useful for accessing the field via an interface.
+func (v *__CompareImageConfigsInput) GetPin() string { return v.Pin }
+
 // __CreateAddOnInput is used internally by genqlient
 type __CreateAddOnInput struct {
 	Input CreateAddOnInput `json:"input"`
@@ -4475,6 +4530,49 @@ func AllApps(
 	}
 
 	data_ = &AllAppsResponse{}
+	resp_ := &graphql.Response{Data: data_}
+
+	err_ = client_.MakeRequest(
+		ctx_,
+		req_,
+		resp_,
+	)
+
+	return data_, err_
+}
+
+// The query executed by CompareImageConfigs.
+const CompareImageConfigs_Operation = `
+query CompareImageConfigs ($appName: String!, $tag: String!, $pin: String!) {
+	app(name: $appName) {
+		tag: image(ref: $tag) {
+			configDigest
+		}
+		pin: image(ref: $pin) {
+			configDigest
+		}
+	}
+}
+`
+
+func CompareImageConfigs(
+	ctx_ context.Context,
+	client_ graphql.Client,
+	appName string,
+	tag string,
+	pin string,
+) (data_ *CompareImageConfigsResponse, err_ error) {
+	req_ := &graphql.Request{
+		OpName: "CompareImageConfigs",
+		Query:  CompareImageConfigs_Operation,
+		Variables: &__CompareImageConfigsInput{
+			AppName: appName,
+			Tag:     tag,
+			Pin:     pin,
+		},
+	}
+
+	data_ = &CompareImageConfigsResponse{}
 	resp_ := &graphql.Response{Data: data_}
 
 	err_ = client_.MakeRequest(

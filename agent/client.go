@@ -28,6 +28,7 @@ import (
 	"github.com/superfly/flyctl/internal/buildinfo"
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/flyutil"
 	"github.com/superfly/flyctl/internal/logger"
 	"github.com/superfly/flyctl/internal/sentry"
@@ -369,6 +370,20 @@ func tunnelOrg(state *wg.WireGuardState, fallback string) string {
 	return fallback
 }
 
+// Either the closing goroutine or the interrupted read/write can finish first.
+func canceledAgentSocket(ctx context.Context, err error) bool {
+	// A custom cause can include both cancellation and a real failure.
+	if ctx.Err() != context.Canceled || context.Cause(ctx) != context.Canceled {
+		return false
+	}
+
+	if op, ok := err.(*net.OpError); ok && (op.Op == "read" || op.Op == "write") {
+		return op.Err == net.ErrClosed
+	}
+
+	return err == net.ErrClosed
+}
+
 // Traced commands extend the diagnostic protocol. Retry an older verb only
 // on a bare unsupported-command reply, never an actual operation failure.
 func (c *Client) tunnelCommand(ctx context.Context, verb, slug, network string) (res *EstablishResponse, err error) {
@@ -401,6 +416,12 @@ func (c *Client) tunnelCommand(ctx context.Context, verb, slug, network string) 
 			return readErr
 		})
 		if err != nil {
+			// doNoTokens closes our socket to interrupt a canceled exchange.
+			// Keep the transport error for callers and report timeouts as before.
+			if canceledAgentSocket(ctx, err) {
+				return nil, flyerr.Expected(err)
+			}
+
 			return nil, err
 		}
 

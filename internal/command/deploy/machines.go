@@ -59,6 +59,7 @@ type MachineDeploymentArgs struct {
 	App                *flaps.App
 	DeploymentImage    string
 	ImagePin           string
+	ExplicitPin        bool
 	Strategy           string
 	EnvFromFlags       []string
 	PrimaryRegionFlag  string
@@ -102,6 +103,7 @@ func argsFromManifest(manifest *DeployManifest, app *flaps.App) MachineDeploymen
 		App:                   app,
 		DeploymentImage:       manifest.DeploymentImage,
 		ImagePin:              manifest.ImagePin,
+		ExplicitPin:           manifest.ExplicitPin,
 		Strategy:              manifest.Strategy,
 		EnvFromFlags:          manifest.EnvFromFlags,
 		PrimaryRegionFlag:     manifest.PrimaryRegionFlag,
@@ -149,13 +151,14 @@ type machineDeployment struct {
 	// flapsClient is a client to use flaps.
 	flapsClient flapsutil.FlapsClient
 	// uiexClient is a client to use api.fly.io, which is implemented by both ui-ex and web.
-	uiexClient uiexutil.Client
-	io         *iostreams.IOStreams
-	colorize   *iostreams.ColorScheme
-	app        *flaps.App
-	appConfig  *appconfig.Config
-	img        string
-	imgPin     string
+	uiexClient  uiexutil.Client
+	io          *iostreams.IOStreams
+	colorize    *iostreams.ColorScheme
+	app         *flaps.App
+	appConfig   *appconfig.Config
+	img         string
+	imgPin      string
+	explicitPin bool
 	// Only Compose releases record whether the console has a separate image.
 	composeProjectImage *bool
 	// machineSet is this application's machines.
@@ -163,6 +166,11 @@ type machineDeployment struct {
 	releaseCommandMachine machine.MachineSet
 	releaseOutputMu       sync.Mutex // Live logs and start warnings share stderr.
 	availableVolumeCounts map[string]map[string]int
+	inventoryRegions      *flaps.RegionData
+	stageGroupChange      bool
+	filteredStages        []*fly.Machine
+	retainedMachines      regionalPeers
+	volumeRegions         map[string]bool
 	strategy              string
 	releaseId             string
 	releaseVersion        int
@@ -323,6 +331,7 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 		appConfig:             appConfig,
 		img:                   args.DeploymentImage,
 		imgPin:                args.ImagePin,
+		explicitPin:           args.ExplicitPin,
 		skipSmokeChecks:       args.SkipSmokeChecks,
 		skipHealthChecks:      args.SkipHealthChecks,
 		skipDNSChecks:         args.SkipDNSChecks,
@@ -375,6 +384,10 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 	if err := md.setFirstDeploy(ctx); err != nil {
 		tracing.RecordError(ctx, span, err, "failed to set first depoyment")
 
+		return nil, err
+	}
+
+	if err := md.checkPrimaryRegion(ctx); err != nil {
 		return nil, err
 	}
 
@@ -487,9 +500,17 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 		}
 	}
 
+	// Filtered Machines stay put, including outside the primary region.
+	md.retainedMachines = nil
+	md.filteredStages = nil
 	filtersApplied := map[string]struct{}{}
 	machines = slices.DeleteFunc(machines, func(m *fly.Machine) bool {
-		return md.machineFilteredFromDeployment(m, filtersApplied)
+		filtered := md.machineFilteredFromDeployment(m, filtersApplied)
+		if filtered {
+			md.retainFilteredMachine(m)
+		}
+
+		return filtered
 	})
 
 	if md.strategy == "bluegreen" && len(machines) == 0 {
@@ -502,6 +523,10 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 
 			return err
 		}
+	}
+
+	for _, m := range activeMachines {
+		md.retainFilteredMachine(m)
 	}
 
 	if nMachines == 0 && len(activeMachines) > 0 {
@@ -549,6 +574,11 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 	return nil
 }
 
+func persistentMachine(m *fly.Machine) bool {
+	return m != nil && m.ID != "" && m.IsActive() && m.State != fly.MachineStateArchived &&
+		m.Config != nil && !m.Config.AutoDestroy && m.Config.Metadata["fly_canary"] != "true"
+}
+
 func (md *machineDeployment) missingProcessGroups(machines []*fly.Machine) []string {
 	present := make(map[string]bool)
 	for _, m := range machines {
@@ -573,6 +603,7 @@ func (md *machineDeployment) verifyMissingProcessGroups(ctx context.Context, mis
 	if regionData == nil {
 		return errors.New("could not verify whether the Machine inventory is complete: Fly returned no regions")
 	}
+	md.inventoryRegions = regionData
 	group, scanCtx := errgroup.WithContext(ctx)
 	group.SetLimit(machineInventoryRegionWorkers)
 	seenRegions := make(map[string]bool)
@@ -707,6 +738,7 @@ func (md *machineDeployment) setVolumes(ctx context.Context) error {
 		return fmt.Errorf("Error fetching application volumes: %w", err)
 	}
 
+	md.volumeRegions = createdVolumeRegions(volumes)
 	unattached := lo.Filter(volumes, func(v fly.Volume, _ int) bool {
 		return v.AttachedAllocation == nil && v.AttachedMachine == nil && v.HostStatus == "ok"
 	})

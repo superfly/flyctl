@@ -142,6 +142,11 @@ func (c *flycastDeployClient) Launch(ctx context.Context, app string, in fly.Lau
 	return c.FlapsClient.Launch(ctx, app, in)
 }
 
+// The app has no Machines yet, but its organization can still create in ord.
+func (c *flycastDeployClient) GetRegions(context.Context) (*flaps.RegionData, error) {
+	return &flaps.RegionData{Regions: []fly.Region{{Code: "ord", Deprecated: true}}}, nil
+}
+
 func (c *flycastDeployClient) GetIPAssignments(context.Context, string) (*flaps.ListIPAssignmentsResponse, error) {
 	c.reads++
 
@@ -221,8 +226,10 @@ func TestCommand_Execute(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, machines)
 	for _, machine := range machines {
+		assert.Equal(t, "ord", machine.Region)
 		assert.Equal(t, imageTag, machine.Config.Image)
 	}
+	assert.Contains(t, stderr.String(), "ord is deprecated")
 	assert.Equal(t, 1, client.reads)
 	assert.Contains(t, stdout.String(), "Flycast hostname: test-basic.flycast")
 	assert.NotContains(t, stdout.String(), "does not have a public or private IP address")
@@ -859,5 +866,75 @@ func TestDeployImageInStoredConfig(t *testing.T) {
 				require.Equal(t, want, stored.Build)
 			})
 		}
+	}
+}
+
+func TestDeployTaggedDigest(t *testing.T) {
+	const tag = "docker.io/gitea/gitea:28.5.0"
+	pin := "sha256:" + strings.Repeat("a", 64)
+	config := "sha256:" + strings.Repeat("c", 64)
+	child := "sha256:" + strings.Repeat("b", 64)
+	for _, tc := range []struct {
+		name, input, resolved, digest, tagConfig string
+		different                                bool
+	}{
+		{"cached pin after tag edit", tag + "@" + pin, tag, pin, "sha256:" + strings.Repeat("d", 64), true},
+		{"same image", tag + "@" + pin, tag, pin, config, false},
+		{"index and platform manifest", tag + "@" + pin, tag, child, config, false},
+		{"lookup unavailable", tag + "@" + pin, tag, child, "", false},
+		{"malformed result", tag + "@" + pin, tag, child, "unknown", false},
+		{"tag only", tag, tag, child, "", false},
+		{"digest only", "localhost:5000/app@" + pin, "localhost:5000/app@" + pin, pin, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := New()
+			require.NoError(t, cmd.ParseFlags([]string{"--remote-only"}))
+			streams, _, _, stderr := iostreams.Test()
+			ctx := flagctx.NewContext(iostreams.NewContext(t.Context(), streams), cmd.Flags())
+			ctx = state.WithWorkingDirectory(ctx, t.TempDir())
+			ctx = launchdarkly.NewContextWithClient(ctx, &launchdarkly.Client{})
+			ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{})
+			compared := false
+			ctx = flyutil.NewContextWithClient(ctx, &mock.Client{
+				GenqClientFunc: func() graphql.Client {
+					return mock.GraphQLClient(func(ctx context.Context, req *graphql.Request, resp *graphql.Response) error {
+						compared = true
+						_, bounded := ctx.Deadline()
+						require.True(t, bounded)
+						vars, err := json.Marshal(req.Variables)
+						require.NoError(t, err)
+						require.JSONEq(t, `{"appName":"app","tag":"docker.io/gitea/gitea:28.5.0","pin":"docker.io/gitea/gitea@`+pin+`"}`, string(vars))
+						if tc.tagConfig == "" {
+							return errors.New("unavailable")
+						}
+
+						return json.Unmarshal(fmt.Appendf(nil, `{"app":{"tag":{"configDigest":%q},"pin":{"configDigest":%q}}}`, tc.tagConfig, config), resp.Data)
+					})
+				},
+				ResolveImageForAppFunc: func(_ context.Context, _, ref string) (*fly.Image, error) {
+					require.Equal(t, tc.input, ref)
+					return &fly.Image{ID: "id", Ref: tc.resolved, Digest: tc.digest, CompressedSize: "100"}, nil
+				},
+			})
+			cfg := &appconfig.Config{AppName: "app", Build: &appconfig.Build{Image: tc.input}}
+			img, err := prepareDeploymentImage(ctx, &flaps.App{Name: "app"}, cfg)
+			require.NoError(t, err)
+			paired := tc.input == tag+"@"+pin
+			require.Equal(t, paired, compared)
+			require.Equal(t, strings.Contains(tc.input, "@"), img.ExplicitPin)
+			if !paired {
+				require.NotContains(t, stderr.String(), "Warning:")
+				return
+			}
+			require.Equal(t, tc.input, img.ImagePin())
+			require.Contains(t, stderr.String(), pin)
+			if tc.different {
+				require.Contains(t, stderr.String(), "different images")
+				require.Contains(t, stderr.String(), "may be cached")
+			} else {
+				require.NotContains(t, stderr.String(), "different images")
+				require.Contains(t, stderr.String(), "Changing the tag alone")
+			}
+		})
 	}
 }

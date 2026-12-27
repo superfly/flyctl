@@ -75,11 +75,12 @@ func (s *remoteImageResolver) Run(ctx context.Context, _ *dockerClientFactory, s
 
 	_, requestedDigest, _ := strings.Cut(opts.ImageRef, "@")
 	di := &DeploymentImage{
-		pinDigest: requestedDigest,
-		ID:        img.ID,
-		Tag:       img.Ref,
-		Digest:    img.Digest,
-		Size:      int64(size),
+		pinDigest:   requestedDigest,
+		ExplicitPin: requestedDigest != "",
+		ID:          img.ID,
+		Tag:         img.Ref,
+		Digest:      img.Digest,
+		Size:        int64(size),
 	}
 
 	if img.Manifest != nil && img.Manifest.Annotations != nil {
