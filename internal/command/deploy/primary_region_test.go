@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
@@ -24,15 +25,95 @@ import (
 
 var deprecatedRegions = &flaps.RegionData{Regions: []fly.Region{{Code: "xyz", Deprecated: true}, {Code: "ord"}}}
 
+func TestFilteredStagedGroup(t *testing.T) {
+	for _, kind := range []string{"only", "exclude", "group", "region", "active", "untagged", "restart", "first launch"} {
+		t.Run(kind, func(t *testing.T) {
+			old, next := testFlyLaunchMachine("old"), testFlyLaunchMachine("staged")
+			old.Region, next.Region = "ord", "xyz"
+			old.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = "old"
+			next.Config.Metadata[stagedGroupKey] = old.ID
+			next.State, next.Cordoned = fly.MachineStateStopped, true
+			md := testMachineDeploymentForSetMachines(t, "rolling", []*fly.Machine{old, next}, nil)
+			md.appConfig.PrimaryRegion = "xyz"
+			ctx := t.Context()
+			switch kind {
+			case "only":
+				md.onlyMachines = map[string]bool{old.ID: true}
+			case "group":
+				md.processGroups = map[string]bool{"old": true}
+			case "region":
+				md.onlyRegions = map[string]bool{"ord": true}
+			default:
+				md.excludeMachines = map[string]bool{next.ID: true}
+			}
+			switch kind {
+			case "active":
+				next.Cordoned = false
+			case "untagged":
+				delete(next.Config.Metadata, stagedGroupKey)
+			case "restart":
+				md.restartOnly = true
+			case "first launch":
+				ctx = context.WithValue(ctx, deploycontext.IsFirstLaunchKey, true)
+			}
+			require.NoError(t, md.setMachinesForDeployment(ctx))
+			require.Len(t, md.machineSet.GetMachines(), 1)
+			err := md.checkPrimaryRegion(ctx)
+			switch kind {
+			case "active", "untagged", "restart", "first launch":
+				require.NoError(t, err)
+			default:
+				require.ErrorContains(t, err, "staged to replace old")
+				require.Contains(t, flyerr.GetErrorSuggestion(err), "fly machine status")
+			}
+		})
+	}
+}
+
+func TestFilteredStageScope(t *testing.T) {
+	for _, kind := range []string{"web only", "update only", "missing original", "fallback inventory"} {
+		t.Run(kind, func(t *testing.T) {
+			web, staged := testFlyLaunchMachine("web"), testFlyLaunchMachine("next")
+			web.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = "web"
+			staged.Config.Metadata[stagedGroupKey] = "gone"
+			staged.Region, staged.Cordoned, staged.State = "xyz", true, fly.MachineStateStopped
+			listed := []*fly.Machine{web, staged}
+			if kind == "fallback inventory" {
+				listed = nil
+			}
+			md := testMachineDeploymentForSetMachines(t, "rolling", listed, []*fly.Machine{staged})
+			md.appConfig.PrimaryRegion = "xyz"
+			md.appConfig.Processes = map[string]string{"web": "serve", "app": "work"}
+			md.onlyMachines = map[string]bool{"web": true}
+			md.volumeRegions = map[string]bool{"xyz": true}
+			if kind == "web only" {
+				md.processGroups = map[string]bool{"web": true}
+			}
+			md.updateOnly = kind == "update only"
+			require.NoError(t, md.setMachinesForDeployment(t.Context()))
+			err := md.checkPrimaryRegion(t.Context())
+			if kind == "web only" || kind == "update only" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, "staged to replace gone")
+			}
+			require.NotContains(t, md.retainedMachines, staged.ID)
+		})
+	}
+}
+
 func TestDeprecatedRegionGroupRemoval(t *testing.T) {
-	for _, kind := range []string{"gone", "kept", "volume gone", "open", "newly deprecated"} {
+	for _, kind := range []string{"gone", "kept", "through launch", "busy", "unknown", "moved", "changed", "expired", "interrupted", "volume gone", "open", "newly deprecated"} {
 		t.Run(kind, func(t *testing.T) {
 			old, peer := testFlyLaunchMachine("old"), testFlyLaunchMachine("web")
 			old.Region, peer.Region = "xyz", "xyz"
 			old.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = "old"
 			peer.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = "web"
 			peer.State = fly.MachineStateStopped
+			peer.HostStatus, peer.Version = fly.HostStatusOk, "v1"
 			md := testMachineDeploymentForSetMachines(t, "rolling", []*fly.Machine{old, peer}, nil)
+			md.img = "example"
+			md.appConfig.HTTPService = nil
 			md.appConfig.PrimaryRegion = "xyz"
 			md.excludeMachines = map[string]bool{peer.ID: true}
 
@@ -48,15 +129,71 @@ func TestDeprecatedRegionGroupRemoval(t *testing.T) {
 				return deprecatedRegions, nil
 			}
 			client.GetVolumesFunc = func(context.Context, string) ([]fly.Volume, error) { return nil, nil }
+			held, deletes, releases := false, 0, 0
+			client.RefreshLeaseFunc = func(_ context.Context, _, id string, ttl *int, nonce string) (*fly.MachineLease, error) {
+				require.Equal(t, peer.ID, id)
+				require.Empty(t, nonce)
+				if kind == "busy" {
+					return nil, errors.New("busy")
+				}
+				held = true
+				expiry := time.Now().Add(time.Duration(*ttl) * time.Second)
+				if kind == "expired" {
+					expiry = time.Now()
+				}
+
+				return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Version: "v1", Nonce: "ours", ExpiresAt: expiry.Unix()}}, nil
+			}
+			client.ReleaseLeaseFunc = func(c context.Context, _, id, nonce string) error {
+				require.NoError(t, c.Err())
+				require.Equal(t, peer.ID, id)
+				require.Equal(t, "ours", nonce)
+				require.True(t, held)
+				held = false
+				releases++
+
+				return nil
+			}
 			client.GetFunc = func(_ context.Context, _, id string) (*fly.Machine, error) {
 				require.Equal(t, peer.ID, id)
-				if kind == "kept" {
-					return peer, nil
+				switch kind {
+				case "gone":
+					return nil, flaps.ErrFlapsNotFound
+				case "unknown":
+					peer.HostStatus = fly.HostStatusUnknown
+				case "moved":
+					peer.Region = "ord"
+				case "changed":
+					peer.Version = "v2"
+				case "interrupted":
+					peer.Cordoned = true
+					peer.Config.Metadata[stagedGroupKey] = old.ID
 				}
-				return nil, flaps.ErrFlapsNotFound
+
+				return peer, nil
 			}
 			stopped := errors.New("stop at first delete")
-			client.DestroyFunc = func(context.Context, string, fly.RemoveMachineInput, string) error { return stopped }
+			launchErr := errors.New("stop at first launch")
+			client.LaunchFunc = func(context.Context, string, fly.LaunchMachineInput) (*fly.Machine, error) {
+				require.True(t, held, "the peer must survive until the new group is admitted")
+
+				return nil, launchErr
+			}
+			client.DestroyFunc = func(c context.Context, _ string, in fly.RemoveMachineInput, nonce string) error {
+				deletes++
+				require.Equal(t, old.ID, in.ID)
+				require.Empty(t, nonce)
+				if kind != "open" {
+					_, bounded := c.Deadline()
+					require.True(t, held, "a competing removal could delete the last peer")
+					require.True(t, bounded)
+				}
+				if kind == "through launch" {
+					return nil
+				}
+
+				return stopped
+			}
 			if kind == "volume gone" {
 				md.volumeRegions = map[string]bool{"xyz": true}
 			}
@@ -66,12 +203,27 @@ func TestDeprecatedRegionGroupRemoval(t *testing.T) {
 			require.NoError(t, md.setMachinesForDeployment(ctx))
 			require.NoError(t, md.checkPrimaryRegion(ctx))
 			err := md.deployMachinesApp(ctx)
+			require.False(t, held)
 			switch kind {
-
-			case "gone", "volume gone", "newly deprecated":
-				require.ErrorContains(t, err, "deprecated region xyz")
+			case "kept", "through launch", "gone", "moved", "changed", "expired", "unknown", "interrupted":
+				require.Equal(t, 1, releases)
 			default:
+				require.Zero(t, releases)
+			}
+			switch kind {
+			case "kept", "open":
+				require.Equal(t, 1, deletes)
 				require.ErrorIs(t, err, stopped)
+			case "through launch":
+				require.Equal(t, 1, deletes)
+				require.ErrorIs(t, err, launchErr)
+			case "interrupted":
+				require.Zero(t, deletes)
+				require.ErrorContains(t, err, "staged to replace old")
+				require.Contains(t, flyerr.GetErrorSuggestion(err), "fly machine status")
+			default:
+				require.Zero(t, deletes)
+				require.ErrorContains(t, err, "deprecated region xyz")
 			}
 		})
 	}

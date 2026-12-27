@@ -632,26 +632,8 @@ func (md *machineDeployment) deployMachinesApp(ctx context.Context) error {
 		}
 	}
 
-	if err := md.checkGroupRemoval(ctx, processGroupMachineDiff); err != nil {
+	if err := md.changeProcessGroups(ctx, processGroupMachineDiff); err != nil {
 		return err
-	}
-	// Destroy machines that don't fit the current process groups
-	if err := md.machineSet.RemoveMachines(ctx, processGroupMachineDiff.machinesToRemove); err != nil {
-		return err
-	}
-	// A staged rename removes the old Machine only after the new one is ready.
-	if !md.stageGroupChange {
-		for _, mach := range processGroupMachineDiff.machinesToRemove {
-			if err := machcmd.Destroy(ctx, md.app.Name, mach.Machine(), true); err != nil {
-				return err
-			}
-		}
-	}
-
-	if !md.updateOnly {
-		if err := md.deployCreateMachinesForGroups(ctx, processGroupMachineDiff); err != nil {
-			return err
-		}
 	}
 
 	var machineUpdateEntries []*machineUpdateEntry
@@ -664,6 +646,52 @@ func (md *machineDeployment) deployMachinesApp(ctx context.Context) error {
 	}
 
 	return md.updateExistingMachines(ctx, machineUpdateEntries)
+}
+
+// Release any regional peer before normal updates acquire their own leases.
+func (md *machineDeployment) changeProcessGroups(ctx context.Context, diff ProcessGroupsDiff) (err error) {
+	peer, err := md.checkGroupRemoval(ctx, diff)
+	if err != nil {
+		return err
+	}
+	var owner machine.LeasableMachine
+	if peer != nil {
+		defer func() {
+			if owner != nil {
+				err = errors.Join(err, releaseGroupLease(ctx, owner))
+			} else {
+				err = errors.Join(err, peer.release(ctx, md))
+			}
+		}()
+	}
+	if err := md.machineSet.RemoveMachines(ctx, diff.machinesToRemove); err != nil {
+		return err
+	}
+	// A staged rename removes the old Machine only after the new one is ready.
+	if !md.stageGroupChange {
+		for _, mach := range diff.machinesToRemove {
+			if peer != nil {
+				err = peer.remove(ctx, md, mach.Machine())
+			} else {
+				err = machcmd.Destroy(ctx, md.app.Name, mach.Machine(), true)
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if md.updateOnly {
+		return nil
+	}
+	if peer != nil {
+		// Keep the verified grant through admission, including a slow
+		// launch. No more destructive operations depend on its renewal.
+		m := &fly.Machine{ID: peer.id, Version: peer.version, LeaseNonce: peer.nonce}
+		owner = machine.NewLeasableMachineWithExpiry(md.flapsClient, md.io, md.app.Name, m, false, peer.until)
+		owner.StartBackgroundLeaseRefresh(ctx, time.Minute, deploymentLeaseRefreshDelay(time.Minute))
+	}
+
+	return md.deployCreateMachinesForGroups(ctx, diff)
 }
 
 type machineUpdateEntry struct {

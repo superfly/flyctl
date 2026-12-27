@@ -12,8 +12,6 @@ import (
 	"github.com/superfly/flyctl/internal/machine"
 )
 
-const stagedGroupKey = "fly_flyctl_staged_for"
-
 func canStageGroupChange(diff ProcessGroupsDiff) bool {
 	if len(diff.machinesToRemove) != 1 || len(diff.groupsNeedingMachines) != 1 {
 		return false

@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"maps"
 	"time"
 
 	fly "github.com/superfly/fly-go"
@@ -26,13 +25,23 @@ func (md *machineDeployment) checkPrimaryRegion(ctx context.Context) error {
 	if md.restartOnly || ctx.Value(deploycontext.IsFirstLaunchKey) == true {
 		return nil
 	}
-	// An interrupted rename can leave the new group present but cordoned.
-	// The old Machine may already be gone. A normal update of a stopped
-	// Machine would leave it stopped and report success.
+	// A filter can hide an unfinished rename. Do not recreate its group
+	// or change the original, but allow unrelated targeted updates.
+	diff := md.resolveProcessGroupChanges()
 	for _, lm := range md.machineSet.GetMachines() {
-		m := lm.Machine()
-		if original := m.GetMetadataByKey(stagedGroupKey); original != "" && m.Cordoned {
-			return unfinishedGroup(m.ID, original)
+		if err := checkStagedGroup(lm.Machine()); err != nil {
+			return err
+		}
+	}
+	for _, staged := range md.filteredStages {
+		original := stagedOriginal(staged)
+		if !md.updateOnly && diff.groupsNeedingMachines[md.machineProcessGroup(staged)] {
+			return unfinishedGroup(staged.ID, original)
+		}
+		for _, lm := range md.machineSet.GetMachines() {
+			if lm.Machine().ID == original {
+				return unfinishedGroup(staged.ID, original)
+			}
 		}
 	}
 	if md.volumeRegions[region] {
@@ -42,7 +51,6 @@ func (md *machineDeployment) checkPrimaryRegion(ctx context.Context) error {
 		return nil
 	}
 
-	diff := md.resolveProcessGroupChanges()
 	newGroups := !md.updateOnly && len(diff.groupsNeedingMachines) > 0
 	release := !md.skipReleaseCommand && md.appConfig.Deploy != nil && md.appConfig.Deploy.ReleaseCommand != ""
 	canary := md.strategy == "canary" && !md.isFirstDeploy
@@ -105,40 +113,66 @@ func groupRemovalError(ctx context.Context, region string) error {
 	return flyerr.Expected(flyerr.WithSuggestion(err, hint+regionAdvice(ctx)))
 }
 
-// The release command and canaries run after preflight. No lease protects
-// the Machines we expect to remain when we remove obsolete process groups.
-func (md *machineDeployment) checkGroupRemoval(ctx context.Context, diff ProcessGroupsDiff) error {
+func (md *machineDeployment) retainFilteredMachine(m *fly.Machine) {
+	if stagedOriginal(m) != "" {
+		md.filteredStages = append(md.filteredStages, m)
+		return
+	}
+	md.retainMachineRegion(m)
+}
+
+func checkStagedGroup(m *fly.Machine) error {
+	if original := stagedOriginal(m); original != "" {
+		return unfinishedGroup(m.ID, original)
+	}
+
+	return nil
+}
+
+// Release commands and canaries may take time. Recheck the region and
+// reserve a surviving Machine before any removal that depends on it.
+func (md *machineDeployment) checkGroupRemoval(ctx context.Context, diff ProcessGroupsDiff) (*removalLease, error) {
 	if len(diff.machinesToRemove) == 0 || md.restartOnly || md.stageGroupChange {
-		return nil
+		return nil, nil
 	}
 	region := flag.NormalizeRegion(md.appConfig.PrimaryRegion)
 	if md.updateOnly || len(diff.groupsNeedingMachines) == 0 || ctx.Value(deploycontext.IsFirstLaunchKey) == true ||
 		len(region) != 3 || region == "any" || region == "usa" {
-		return nil
+		return nil, nil
 	}
 
-	// Preflight may have run before a long release command or canary.
 	md.inventoryRegions = nil
 	md.volumeRegions = nil
 	deprecated, err := md.checkRegion(ctx, region, true)
 	if ctx.Err() != nil || (err == nil && !deprecated) {
-		return ctx.Err()
+		return nil, ctx.Err()
 	}
-	peers := make(regionalPeers)
-	maps.Copy(peers, md.retainedMachines)
-	for _, lm := range md.machineSet.GetMachines() {
-		if m := lm.Machine(); persistentMachine(m) && diff.groupsToRemove[m.ProcessGroup()] == 0 {
-			peers[m.ID] = m.Region
+	var candidates []string
+	for id, current := range md.retainedMachines {
+		if current == region {
+			candidates = append(candidates, id)
 		}
 	}
-	if md.confirmPeer(ctx, peers, region) || ctx.Err() != nil {
-		return ctx.Err()
+	for _, lm := range md.machineSet.GetMachines() {
+		if m := lm.Machine(); m.Region == region && persistentMachine(m) && diff.groupsToRemove[m.ProcessGroup()] == 0 {
+			candidates = append(candidates, m.ID)
+		}
 	}
-	if err != nil {
-		return err
+	scoped := requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID))
+	survivor, cause := md.leaseRemovalSurvivor(scoped, diff.machinesToRemove[0].Machine(), candidates, func(m *fly.Machine) (bool, error) {
+		return persistentMachine(m) && m.Region == region, checkStagedGroup(m)
+	})
+	if survivor != nil {
+		return survivor, nil
+	}
+	if ctx.Err() != nil {
+		return nil, errors.Join(ctx.Err(), cause)
+	}
+	if err == nil {
+		err = groupRemovalError(ctx, region)
 	}
 
-	return groupRemovalError(ctx, region)
+	return nil, errors.Join(cause, err)
 }
 
 // Bluegreen may already have listed regions to verify missing groups.
@@ -221,26 +255,6 @@ func (md *machineDeployment) retainMachineRegion(m *fly.Machine) {
 		}
 		md.retainedMachines[m.ID] = m.Region
 	}
-}
-
-func (md *machineDeployment) confirmPeer(ctx context.Context, peers regionalPeers, region string) bool {
-	scoped := requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID))
-	lookup, cancel := context.WithTimeout(fly.WithoutHTTPRetries(scoped), 2*time.Second)
-	defer cancel()
-	for id, current := range peers {
-		if lookup.Err() != nil {
-			break
-		}
-		if current != region {
-			continue
-		}
-		m, err := md.flapsClient.Get(lookup, md.app.Name, id)
-		if err == nil && lookup.Err() == nil && persistentMachine(m) && m.ID == id && m.Region == region {
-			return true
-		}
-	}
-
-	return false
 }
 
 func regionAdvice(ctx context.Context) string {
