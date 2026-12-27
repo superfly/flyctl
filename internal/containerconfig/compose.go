@@ -744,8 +744,11 @@ func composeToMachineConfig(mConfig *fly.MachineConfig, compose *ComposeFile, ro
 					condition = fly.Started
 				case DependencyConditionHealthy:
 					condition = fly.Healthy
-					// A disabled health check can't report the container healthy.
+					// An omitted check may come from the image. Only an explicit disable conflicts.
 					if compose.Services[depName].Healthcheck != nil && healthchecks[depName] == nil {
+						if dep.Required {
+							return fmt.Errorf("service %q requires %q to be healthy (service_healthy), but its health check is disabled", serviceName, depName)
+						}
 						terminal.Warnf("Service %q only waits for %q to start, because its health check is disabled.", serviceName, depName)
 						condition = fly.Started
 					}

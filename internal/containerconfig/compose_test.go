@@ -866,6 +866,27 @@ func TestComposeHealthcheckDisabledOverAnchor(t *testing.T) {
 	require.Equal(t, map[string]int{"web": 1, "worker": 0}, healthchecks)
 }
 
+func TestComposeRequiredDisabledHealthcheck(t *testing.T) {
+	for _, tc := range []struct{ name, dependency, check string }{
+		{"default", "{condition: service_healthy}", "{disable: true}"},
+		{"explicit", "{condition: service_healthy, required: true}", "{test: [NONE]}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "compose.yml")
+			require.NoError(t, os.WriteFile(path, []byte(`services:
+  web:
+    image: nginx
+    depends_on:
+      db: `+tc.dependency+`
+  db:
+    image: postgres
+    healthcheck: `+tc.check), 0600))
+			err := ParseComposeFileWithPath(&fly.MachineConfig{}, path)
+			require.ErrorContains(t, err, `service "web" requires "db" to be healthy (service_healthy), but its health check is disabled`)
+		})
+	}
+}
+
 func TestComposeDependencyOnDisabledHealthcheck(t *testing.T) {
 	composePath := filepath.Join(t.TempDir(), "compose.yml")
 	require.NoError(t, os.WriteFile(composePath, []byte(`services:
@@ -874,8 +895,10 @@ func TestComposeDependencyOnDisabledHealthcheck(t *testing.T) {
     depends_on:
       db:
         condition: service_healthy
+        required: false
       cache:
         condition: service_healthy
+        required: false
       proxy:
         condition: service_healthy
       image-check:
