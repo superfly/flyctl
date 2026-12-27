@@ -142,6 +142,11 @@ func (c *flycastDeployClient) Launch(ctx context.Context, app string, in fly.Lau
 	return c.FlapsClient.Launch(ctx, app, in)
 }
 
+// The app has no Machines yet, but its organization can still create in ord.
+func (c *flycastDeployClient) GetRegions(context.Context) (*flaps.RegionData, error) {
+	return &flaps.RegionData{Regions: []fly.Region{{Code: "ord", Deprecated: true}}}, nil
+}
+
 func (c *flycastDeployClient) GetIPAssignments(context.Context, string) (*flaps.ListIPAssignmentsResponse, error) {
 	c.reads++
 
@@ -221,8 +226,10 @@ func TestCommand_Execute(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, machines)
 	for _, machine := range machines {
+		assert.Equal(t, "ord", machine.Region)
 		assert.Equal(t, imageTag, machine.Config.Image)
 	}
+	assert.Contains(t, stderr.String(), "ord is deprecated")
 	assert.Equal(t, 1, client.reads)
 	assert.Contains(t, stdout.String(), "Flycast hostname: test-basic.flycast")
 	assert.NotContains(t, stdout.String(), "does not have a public or private IP address")

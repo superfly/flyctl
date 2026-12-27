@@ -485,7 +485,11 @@ func (md *machineDeployment) deployCreateMachinesForGroups(ctx context.Context, 
 		ctx := statuslogger.NewContext(ctx, sl.Line(idx))
 		statuslogger.LogStatus(ctx, statuslogger.StatusRunning, "Launching new machine")
 		fmt.Fprintf(md.io.Out, "No machines in group %s, launching a new machine\n", md.colorize.Bold(name))
-		pending[idx], err = md.createGroupMachine(ctx, name)
+		if md.stageGroupChange {
+			pending[idx], err = md.stageGroup(ctx, name, processGroupMachineDiff.machinesToRemove[0].Machine())
+		} else {
+			pending[idx], err = md.createGroupMachine(ctx, name)
+		}
 		if err != nil {
 			statuslogger.Failed(ctx, err)
 			return err
@@ -628,20 +632,8 @@ func (md *machineDeployment) deployMachinesApp(ctx context.Context) error {
 		}
 	}
 
-	// Destroy machines that don't fit the current process groups
-	if err := md.machineSet.RemoveMachines(ctx, processGroupMachineDiff.machinesToRemove); err != nil {
+	if err := md.changeProcessGroups(ctx, processGroupMachineDiff); err != nil {
 		return err
-	}
-	for _, mach := range processGroupMachineDiff.machinesToRemove {
-		if err := machcmd.Destroy(ctx, md.app.Name, mach.Machine(), true); err != nil {
-			return err
-		}
-	}
-
-	if !md.updateOnly {
-		if err := md.deployCreateMachinesForGroups(ctx, processGroupMachineDiff); err != nil {
-			return err
-		}
 	}
 
 	var machineUpdateEntries []*machineUpdateEntry
@@ -654,6 +646,52 @@ func (md *machineDeployment) deployMachinesApp(ctx context.Context) error {
 	}
 
 	return md.updateExistingMachines(ctx, machineUpdateEntries)
+}
+
+// Release any regional peer before normal updates acquire their own leases.
+func (md *machineDeployment) changeProcessGroups(ctx context.Context, diff ProcessGroupsDiff) (err error) {
+	peer, err := md.checkGroupRemoval(ctx, diff)
+	if err != nil {
+		return err
+	}
+	var owner machine.LeasableMachine
+	if peer != nil {
+		defer func() {
+			if owner != nil {
+				err = errors.Join(err, releaseGroupLease(ctx, owner))
+			} else {
+				err = errors.Join(err, peer.release(ctx, md))
+			}
+		}()
+	}
+	if err := md.machineSet.RemoveMachines(ctx, diff.machinesToRemove); err != nil {
+		return err
+	}
+	// A staged rename removes the old Machine only after the new one is ready.
+	if !md.stageGroupChange {
+		for _, mach := range diff.machinesToRemove {
+			if peer != nil {
+				err = peer.remove(ctx, md, mach.Machine())
+			} else {
+				err = machcmd.Destroy(ctx, md.app.Name, mach.Machine(), true)
+			}
+			if err != nil {
+				return err
+			}
+		}
+	}
+	if md.updateOnly {
+		return nil
+	}
+	if peer != nil {
+		// Keep the verified grant through admission, including a slow
+		// launch. No more destructive operations depend on its renewal.
+		m := &fly.Machine{ID: peer.id, Version: peer.version, LeaseNonce: peer.nonce}
+		owner = machine.NewLeasableMachineWithExpiry(md.flapsClient, md.io, md.app.Name, m, false, peer.until)
+		owner.StartBackgroundLeaseRefresh(ctx, time.Minute, deploymentLeaseRefreshDelay(time.Minute))
+	}
+
+	return md.deployCreateMachinesForGroups(ctx, diff)
 }
 
 type machineUpdateEntry struct {
@@ -1369,9 +1407,10 @@ func (md *machineDeployment) confirmStoppedUpdate(ctx context.Context, e *machin
 }
 
 type spawnOptions struct {
-	meta  []metadata
-	guest *fly.MachineGuest
-	dns   *fly.DNSConfig
+	stageFor string
+	meta     []metadata
+	guest    *fly.MachineGuest
+	dns      *fly.DNSConfig
 	// limitAdvice is added to a Machine limit error; see machineLimitHint.
 	limitAdvice string
 }
@@ -1418,6 +1457,19 @@ func (md *machineDeployment) createGroupMachine(ctx context.Context, groupName s
 		return nil, fmt.Errorf("error creating machine configuration: %w", err)
 	}
 
+	if options.stageFor != "" {
+		cfg := launchInput.Config
+		if cfg.Spot != nil || len(cfg.Mounts) != 0 || cfg.Schedule != "" || len(cfg.Standbys) != 0 || cfg.AutoDestroy {
+			return nil, flyerr.WithSuggestion(errors.New("cannot safely stage this process group stopped before removing the old Machine"), "Deploy the new group separately with `fly deploy --process-groups NEW_GROUP` if both groups can run together. "+regionAdvice(ctx))
+		}
+		cfg.Metadata[stagedGroupKey] = options.stageFor
+		if md.releaseId != "" {
+			cfg.Metadata[composeReplacementReleaseKey] = md.releaseId
+		}
+		launchInput.SkipLaunch = true
+		launchInput.SkipServiceRegistration = true
+	}
+
 	for _, m := range options.meta {
 		launchInput.Config.Metadata[m.key] = m.value
 	}
@@ -1438,12 +1490,18 @@ func (md *machineDeployment) createGroupMachine(ctx context.Context, groupName s
 	m, recovered, err := md.launchGroupMachine(ctx, *launchInput)
 	if err != nil {
 		releaseMachineExists := md.releaseCommandMachine != nil && !md.releaseCommandMachine.IsEmpty()
-		err = fmt.Errorf("error creating a new machine: %w%s", err, machineLimitHint(err, options.limitAdvice, releaseMachineExists))
+		err = fmt.Errorf("error creating a new machine: %w%s", withRegionAdvice(ctx, err), machineLimitHint(err, options.limitAdvice, releaseMachineExists))
 		if m == nil {
 			return nil, err
 		}
 	}
-	refresh, stop := context.WithCancel(fly.WithoutHTTPRetries(ctx))
+	refreshCtx := ctx
+	if options.stageFor != "" {
+		// finishLaunch stops the refresh. Keep the lease if the caller
+		// cancels while the old Machine is being removed.
+		refreshCtx = context.WithoutCancel(ctx)
+	}
+	refresh, stop := context.WithCancel(fly.WithoutHTTPRetries(refreshCtx))
 	lm := &groupMachine{
 		LeasableMachine: machine.NewLeasableMachineWithExpiry(md.flapsClient, md.io, md.app.Name, m.Machine, false, m.expiresAt),
 		skipLaunch:      launchInput.SkipLaunch,
