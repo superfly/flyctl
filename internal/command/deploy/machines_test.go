@@ -437,6 +437,7 @@ func TestUpdateOnlyProcessGroups(t *testing.T) {
 				require.True(t, flyerr.IsExpected(err))
 				require.Contains(t, flyerr.GetErrorSuggestion(err), "fly deploy --process-groups")
 				require.Contains(t, flyerr.GetErrorSuggestion(err), "fly scale count")
+				require.Contains(t, flyerr.GetErrorSuggestion(err), "If both groups can run together")
 
 				return
 			}
@@ -1513,8 +1514,42 @@ func TestSetMachinesForDeploymentNormalizesDefaultGroupBeforeFiltering(t *testin
 	require.False(t, md.resolveProcessGroupChanges().groupsNeedingMachines[fly.MachineProcessGroupApp])
 }
 
+func TestUpdateOnlyInterruptedRename(t *testing.T) {
+	for _, filter := range []string{"all", "only", "exclude", "process group", "unrelated"} {
+		t.Run(filter, func(t *testing.T) {
+			old, next := testFlyLaunchMachine("original"), testFlyLaunchMachine("next")
+			old.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = "old"
+			next.State, next.Cordoned = fly.MachineStateStopped, true
+			next.Config.Metadata[stagedGroupKey] = old.ID
+			md := testMachineDeploymentForSetMachines(t, "rolling", []*fly.Machine{old, next}, nil)
+			md.updateOnly = true
+			switch filter {
+			case "only", "unrelated":
+				md.onlyMachines = map[string]bool{old.ID: true}
+			case "exclude":
+				md.excludeMachines = map[string]bool{next.ID: true}
+			case "process group":
+				md.processGroups = map[string]bool{"old": true}
+			}
+			if filter == "unrelated" {
+				next.Config.Metadata[stagedGroupKey] = "other"
+			}
+			err := md.setMachinesForDeployment(t.Context())
+			if filter == "unrelated" {
+				require.ErrorContains(t, err, "--update-only")
+				require.NotContains(t, err.Error(), "staged to replace")
+
+				return
+			}
+			require.ErrorContains(t, err, "Machine next was staged to replace original")
+			require.Contains(t, flyerr.GetErrorSuggestion(err), "fly machine status")
+			require.NotContains(t, flyerr.GetErrorSuggestion(err), "fly scale count")
+		})
+	}
+}
+
 func TestUpdateOnlyBeforeRemoval(t *testing.T) {
-	for _, kind := range []string{"gone", "kept", "cancelled", "unmanaged", "temporary", "unconfirmed", "busy", "changed", "expired", "archived", "unknown host", "missing host", "unreachable host", "staged", "green", "replacement", "cut over", "release failed"} {
+	for _, kind := range []string{"gone", "kept", "cancelled", "unmanaged", "temporary", "unconfirmed", "busy", "changed", "expired", "archived", "unknown host", "missing host", "unreachable host", "staged", "interrupted", "green", "replacement", "cut over", "release failed"} {
 		t.Run(kind, func(t *testing.T) {
 			old, peer := testFlyLaunchMachine("old"), testFlyLaunchMachine("web")
 			old.Region, peer.Region = "xyz", "xyz"
@@ -1589,6 +1624,9 @@ func TestUpdateOnlyBeforeRemoval(t *testing.T) {
 				case "staged":
 					peer.Cordoned = true
 					peer.Config.Metadata[stagedGroupKey] = "other"
+				case "interrupted":
+					peer.Cordoned = true
+					peer.Config.Metadata[stagedGroupKey] = old.ID
 				case "green", "cut over":
 					peer.Cordoned = kind == "green"
 					peer.Config.Metadata[flyctlBGLaunchIDMetadataKey] = "launch"
@@ -1635,9 +1673,15 @@ func TestUpdateOnlyBeforeRemoval(t *testing.T) {
 			case "cancelled":
 				require.Zero(t, deletes)
 				require.ErrorIs(t, err, context.Canceled)
+			case "interrupted":
+				require.Zero(t, deletes)
+				require.ErrorContains(t, err, "Machine web was staged to replace old")
+				require.Contains(t, flyerr.GetErrorSuggestion(err), "fly machine status")
+				require.NotContains(t, flyerr.GetErrorSuggestion(err), "--process-groups")
 			default:
 				require.Zero(t, deletes)
 				require.ErrorContains(t, err, "--update-only")
+				require.Contains(t, flyerr.GetErrorSuggestion(err), "If both groups can run together")
 			}
 		})
 	}
