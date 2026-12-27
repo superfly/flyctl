@@ -104,6 +104,7 @@ func determineImage(ctx context.Context, app *flaps.App, appConfig *appconfig.Co
 		}
 
 		warnTaggedDigest(ctx, flyutil.ClientFromContext(ctx), appConfig.AppName, source.image)
+
 		return &imgsrc.DeploymentImage{ID: source.image, Tag: source.image}, false, nil
 	}
 
