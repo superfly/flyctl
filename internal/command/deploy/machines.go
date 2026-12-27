@@ -454,7 +454,7 @@ func (md *machineDeployment) setMachinesForDeployment(ctx context.Context) error
 	var candidates []string
 	if md.updateOnly && !md.restartOnly {
 		for _, m := range machines {
-			if mayBePersistent(m) && m.Config != nil {
+			if mayBePersistent(m) && m.Config != nil && stagedOriginal(m) == "" {
 				candidates = append(candidates, m.ID)
 			}
 		}

@@ -1465,7 +1465,7 @@ func TestSetMachinesForDeploymentNormalizesDefaultGroupBeforeFiltering(t *testin
 }
 
 func TestUpdateOnlyBeforeRemoval(t *testing.T) {
-	for _, kind := range []string{"gone", "kept", "cancelled", "unmanaged", "temporary", "unconfirmed", "busy", "changed", "expired", "archived", "unknown host", "missing host", "unreachable host", "release failed"} {
+	for _, kind := range []string{"gone", "kept", "cancelled", "unmanaged", "temporary", "unconfirmed", "busy", "changed", "expired", "archived", "unknown host", "missing host", "unreachable host", "staged", "release failed"} {
 		t.Run(kind, func(t *testing.T) {
 			old, peer := testFlyLaunchMachine("old"), testFlyLaunchMachine("web")
 			old.Region, peer.Region = "xyz", "xyz"
@@ -1537,6 +1537,9 @@ func TestUpdateOnlyBeforeRemoval(t *testing.T) {
 					peer.HostStatus = ""
 				case "unreachable host":
 					peer.HostStatus = fly.HostStatusUnreachable
+				case "staged":
+					peer.Cordoned = true
+					peer.Config.Metadata[stagedGroupKey] = "other"
 				}
 
 				return peer, nil
