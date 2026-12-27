@@ -100,6 +100,7 @@ func determineImage(ctx context.Context, app *flaps.App, appConfig *appconfig.Co
 			fmt.Fprintln(iostreams.FromContext(ctx).ErrOut, "All Compose services use prebuilt images. Nothing to build.")
 		}
 
+		warnTaggedDigest(ctx, source.image)
 		return &imgsrc.DeploymentImage{ID: source.image, Tag: source.image}, false, nil
 	}
 
@@ -187,14 +188,7 @@ func determineImage(ctx context.Context, app *flaps.App, appConfig *appconfig.Co
 			err = nil
 		}
 
-		// A lookup can return a cached result or a platform manifest for an
-		// index. Neither tells us whether the tag still names the pinned image.
-		ref, _ := reference.ParseNormalizedNamed(imageRef)
-		tagged, hasTag := ref.(reference.Tagged)
-		pinned, hasDigest := ref.(reference.Digested)
-		if hasTag && hasDigest {
-			fmt.Fprintf(io.ErrOut, "Warning: This image is pinned to %s. Changing the tag alone won't update it. Machines may still show the tag %q. To upgrade, update the digest too.\n", pinned.Digest(), tagged.Tag())
-		}
+		warnTaggedDigest(ctx, imageRef)
 
 		span.AddEvent("using pre-built docker image")
 
@@ -305,6 +299,17 @@ func mergeBuildArgs(ctx context.Context, args map[string]string) (map[string]str
 	maps.Copy(args, cliBuildArgs)
 
 	return args, nil
+}
+
+func warnTaggedDigest(ctx context.Context, imageRef string) {
+	// A lookup can return a cached result or a platform manifest for an
+	// index. Neither tells us whether the tag still names the pinned image.
+	ref, _ := reference.ParseNormalizedNamed(imageRef)
+	tagged, hasTag := ref.(reference.Tagged)
+	pinned, hasDigest := ref.(reference.Digested)
+	if hasTag && hasDigest {
+		fmt.Fprintf(iostreams.FromContext(ctx).ErrOut, "Warning: This image is pinned to %s. Changing the tag alone won't update it. Machines may still show the tag %q. To upgrade, update the digest too.\n", pinned.Digest(), tagged.Tag())
+	}
 }
 
 func fetchImageRef(ctx context.Context, cfg *appconfig.Config) (ref string, err error) {

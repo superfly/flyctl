@@ -69,6 +69,18 @@ func TestComposeImageOnly(t *testing.T) {
 	}
 }
 
+func TestComposeTaggedDigest(t *testing.T) {
+	const pin = "sha256:f107dbfaa732063b31ee94aa728c4f5648a672259fd62bfaa245f9b7a53b5479"
+	const image = "docker.io/gitea/gitea:28.5.0@" + pin
+	ctx, cfg := composeProject(t, "  app: {image: '"+image+"'}")
+	streams, _, _, stderr := iostreams.Test()
+	img, err := prepareDeploymentImage(iostreams.NewContext(ctx, streams), &flaps.App{}, cfg)
+	require.NoError(t, err)
+	require.Equal(t, image, img.Tag)
+	require.Contains(t, stderr.String(), "pinned to "+pin)
+	require.Contains(t, stderr.String(), "Changing the tag alone")
+}
+
 func TestComposeDeploymentImagePins(t *testing.T) {
 	const image = "docker-hub-mirror.fly.io/library/nginx:latest"
 	const digest = "sha256:f107dbfaa732063b31ee94aa728c4f5648a672259fd62bfaa245f9b7a53b5479"
