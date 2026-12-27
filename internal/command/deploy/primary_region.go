@@ -25,24 +25,9 @@ func (md *machineDeployment) checkPrimaryRegion(ctx context.Context) error {
 	if md.restartOnly || ctx.Value(deploycontext.IsFirstLaunchKey) == true {
 		return nil
 	}
-	// A filter can hide an unfinished rename. Do not recreate its group
-	// or change the original, but allow unrelated targeted updates.
 	diff := md.resolveProcessGroupChanges()
-	for _, lm := range md.machineSet.GetMachines() {
-		if err := checkStagedGroup(lm.Machine()); err != nil {
-			return err
-		}
-	}
-	for _, staged := range md.filteredStages {
-		original := stagedOriginal(staged)
-		if !md.updateOnly && diff.groupsNeedingMachines[md.machineProcessGroup(staged)] {
-			return unfinishedGroup(staged.ID, original)
-		}
-		for _, lm := range md.machineSet.GetMachines() {
-			if lm.Machine().ID == original {
-				return unfinishedGroup(staged.ID, original)
-			}
-		}
+	if err := md.checkStagedGroups(diff); err != nil {
+		return err
 	}
 	if md.volumeRegions[region] {
 		return nil
@@ -119,6 +104,41 @@ func (md *machineDeployment) retainFilteredMachine(m *fly.Machine) {
 		return
 	}
 	md.retainMachineRegion(m)
+}
+
+// A filter can hide an unfinished rename. Do not recreate its group
+// or change the original, but allow unrelated targeted updates.
+func (md *machineDeployment) checkStagedGroups(diff ProcessGroupsDiff) error {
+	for _, lm := range md.machineSet.GetMachines() {
+		if err := checkStagedGroup(lm.Machine()); err != nil {
+			return err
+		}
+	}
+	for _, staged := range md.filteredStages {
+		if !md.updateOnly && diff.groupsNeedingMachines[md.machineProcessGroup(staged)] {
+			return unfinishedGroup(staged.ID, stagedOriginal(staged))
+		}
+		if err := md.checkStagedTarget(staged); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// A survivor read under a lease can reveal a stage absent from the list.
+func (md *machineDeployment) checkStagedTarget(m *fly.Machine) error {
+	original := stagedOriginal(m)
+	if original == "" {
+		return nil
+	}
+	for _, lm := range md.machineSet.GetMachines() {
+		if id := lm.Machine().ID; id == original || id == m.ID {
+			return unfinishedGroup(m.ID, original)
+		}
+	}
+
+	return nil
 }
 
 func checkStagedGroup(m *fly.Machine) error {

@@ -23,6 +23,7 @@ import (
 	"github.com/superfly/flyctl/internal/buildinfo"
 	"github.com/superfly/flyctl/internal/flag/flagctx"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/prompt"
@@ -348,6 +349,112 @@ func testFlyLaunchMachine(id string) *fly.Machine {
 		fly.MachineConfigMetadataKeyFlyPlatformVersion: fly.MachineFlyPlatformVersion2,
 		fly.MachineConfigMetadataKeyFlyProcessGroup:    fly.MachineProcessGroupApp,
 	})
+}
+
+func TestUpdateOnlyProcessGroups(t *testing.T) {
+	newMachine := func(id, region, group string) *fly.Machine {
+		m := testFlyLaunchMachine(id)
+		m.Region = region
+		m.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = group
+
+		return m
+	}
+	old := newMachine("old", "xyz", "old")
+	app := newMachine("app", "ord", "app")
+	stoppedOld := newMachine("stopped", "xyz", "old")
+	stoppedApp := newMachine("stopped", "ord", "app")
+	stoppedOld.State, stoppedApp.State = fly.MachineStateStopped, fly.MachineStateStopped
+	canary := newMachine("canary", "ord", "app")
+	stray := newMachine("stray", "xyz", "old")
+	canary.Config.Metadata["fly_canary"], stray.Config.Metadata["fly_canary"] = "true", "true"
+	temporary := newMachine("test", "ord", "app")
+	temporary.Config.AutoDestroy = true
+	green := newMachine("green", "ord", "app")
+	green.Cordoned = true
+	green.Config.Metadata[flyctlBGLaunchIDMetadataKey] = "launch"
+	replacement := newMachine("replacement", "ord", "app")
+	replacement.Cordoned = true
+	replacement.State = fly.MachineStateStopped
+	replacement.Config.Metadata[fly.MachineConfigMetadataKeyFlyReleaseId] = "current"
+	replacement.Config.Metadata[composeReplacementReleaseKey] = "current"
+	previous := newMachine("previous", "ord", "app")
+	previous.Cordoned = true
+	previous.Config.Metadata[fly.MachineConfigMetadataKeyFlyReleaseId] = "current"
+	previous.Config.Metadata[composeReplacementReleaseKey] = "older"
+	incomplete := func(m *fly.Machine) *fly.Machine {
+		copy := *m
+		copy.HostStatus = fly.HostStatusUnreachable
+		copy.IncompleteConfig, copy.Config = m.Config, nil
+		return &copy
+	}
+
+	for _, tc := range []struct {
+		name     string
+		machines []*fly.Machine
+		filter   string
+		want     string
+	}{
+		{"rename", []*fly.Machine{old}, "", "block"},
+		{"selected obsolete group", []*fly.Machine{old}, "obsolete", "block"},
+		{"intentional scale to zero before deploy", nil, "", "skip"},
+		{"stopped old group", []*fly.Machine{stoppedOld}, "", "block"},
+		{"unreachable old group", []*fly.Machine{incomplete(old)}, "", "block"},
+		{"unreachable stopped group", []*fly.Machine{incomplete(stoppedOld)}, "", "block"},
+		{"unconfirmed survivor", []*fly.Machine{old, incomplete(app)}, "old", "block"},
+		{"confirmed survivor", []*fly.Machine{incomplete(old), app}, "old", "remove"},
+		{"unreachable leftover canary", []*fly.Machine{incomplete(stray)}, "", "remove"},
+		{"unknown region", []*fly.Machine{newMachine("old", "", "old")}, "", "block"},
+		{"multiple obsolete Machines", []*fly.Machine{old, stoppedOld}, "", "block"},
+		{"temporary canary", []*fly.Machine{old, canary}, "", "block"},
+		{"filtered auto destroy", []*fly.Machine{old, temporary}, "old", "block"},
+		{"cordoned green", []*fly.Machine{old, green}, "old", "block"},
+		{"staged replacement", []*fly.Machine{old, replacement}, "old", "block"},
+		{"older replacement marker", []*fly.Machine{old, previous}, "old", "remove"},
+		{"staged with stopped survivor", []*fly.Machine{old, green, stoppedApp}, "old", "remove"},
+		{"leftover canary only", []*fly.Machine{stray}, "", "remove"},
+		{"filtered survivor", []*fly.Machine{old, app}, "old", "remove"},
+		{"stopped survivor", []*fly.Machine{old, stoppedApp}, "", "remove"},
+		{"scaled to zero worker", []*fly.Machine{app}, "", "skip"},
+		{"selected new group", []*fly.Machine{old}, "worker", "skip"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			md := testMachineDeploymentForSetMachines(t, "rolling", tc.machines, nil)
+			md.updateOnly = true
+			md.appConfig.Processes = map[string]string{"app": "serve", "worker": "work"}
+			switch tc.filter {
+			case "obsolete":
+				md.processGroups = map[string]bool{"old": true}
+			case "old":
+				md.onlyMachines = map[string]bool{"old": true}
+			case "worker":
+				md.processGroups = map[string]bool{"worker": true}
+			}
+			ios, _, out, _ := iostreams.Test()
+			md.io = ios
+			err := md.setMachinesForDeployment(t.Context())
+			if tc.want == "block" {
+				require.ErrorContains(t, err, "--update-only")
+				require.True(t, flyerr.IsExpected(err))
+				require.Contains(t, flyerr.GetErrorSuggestion(err), "fly deploy --process-groups")
+				require.Contains(t, flyerr.GetErrorSuggestion(err), "fly scale count")
+				require.Contains(t, flyerr.GetErrorSuggestion(err), "If both groups can run together")
+
+				return
+			}
+			require.NoError(t, err)
+			diff := md.resolveProcessGroupChanges()
+			md.warnAboutProcessGroupChanges(diff)
+			require.NotContains(t, out.String(), "create")
+			if tc.want == "remove" {
+				require.Len(t, diff.machinesToRemove, 1)
+				require.Contains(t, out.String(), `destroy 1 "old" machine`)
+				require.Contains(t, out.String(), "--update-only")
+			} else {
+				require.Empty(t, diff.machinesToRemove)
+				require.Empty(t, out.String())
+			}
+		})
+	}
 }
 
 func testProcessGroupMachine(id, region string, metadata map[string]string) *fly.Machine {
@@ -1405,4 +1512,290 @@ func TestSetMachinesForDeploymentNormalizesDefaultGroupBeforeFiltering(t *testin
 	require.NoError(t, md.setMachinesForDeployment(t.Context()))
 	require.Len(t, md.machineSet.GetMachines(), 1)
 	require.False(t, md.resolveProcessGroupChanges().groupsNeedingMachines[fly.MachineProcessGroupApp])
+}
+
+func TestUpdateOnlyInterruptedRename(t *testing.T) {
+	for _, filter := range []string{"all", "only", "exclude", "process group", "unrelated"} {
+		t.Run(filter, func(t *testing.T) {
+			old, next := testFlyLaunchMachine("original"), testFlyLaunchMachine("next")
+			old.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = "old"
+			next.State, next.Cordoned = fly.MachineStateStopped, true
+			next.Config.Metadata[stagedGroupKey] = old.ID
+			md := testMachineDeploymentForSetMachines(t, "rolling", []*fly.Machine{old, next}, nil)
+			md.updateOnly = true
+			switch filter {
+			case "only", "unrelated":
+				md.onlyMachines = map[string]bool{old.ID: true}
+			case "exclude":
+				md.excludeMachines = map[string]bool{next.ID: true}
+			case "process group":
+				md.processGroups = map[string]bool{"old": true}
+			}
+			if filter == "unrelated" {
+				next.Config.Metadata[stagedGroupKey] = "other"
+			}
+			err := md.setMachinesForDeployment(t.Context())
+			if filter == "unrelated" {
+				require.ErrorContains(t, err, "--update-only")
+				require.NotContains(t, err.Error(), "staged to replace")
+
+				return
+			}
+			require.ErrorContains(t, err, "Machine next was staged to replace original")
+			require.Contains(t, flyerr.GetErrorSuggestion(err), "fly machine status")
+			require.NotContains(t, flyerr.GetErrorSuggestion(err), "fly scale count")
+		})
+	}
+}
+
+func TestUpdateOnlyBeforeRemoval(t *testing.T) {
+	for _, kind := range []string{"gone", "kept", "cancelled", "unmanaged", "temporary", "unconfirmed", "busy", "changed", "expired", "archived", "unknown host", "missing host", "unreachable host", "staged", "interrupted", "green", "replacement", "cut over", "release failed"} {
+		t.Run(kind, func(t *testing.T) {
+			old, peer := testFlyLaunchMachine("old"), testFlyLaunchMachine("web")
+			old.Region, peer.Region = "xyz", "xyz"
+			old.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = "old"
+			peer.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = "web"
+			peer.State = fly.MachineStateStopped
+			md := testMachineDeploymentForSetMachines(t, "rolling", []*fly.Machine{old, peer}, nil)
+			md.appConfig.PrimaryRegion = "xyz"
+			md.excludeMachines = map[string]bool{peer.ID: true}
+			md.updateOnly = true
+			peer.Region = "ord"
+			client := md.flapsClient.(*mock.FlapsClient)
+			ctx, cancel := context.WithCancel(flapsutil.NewContextWithClient(withQuietIOStreams(t.Context()), client))
+			defer cancel()
+			peer.Version = "v1"
+			peer.HostStatus = fly.HostStatusOk
+			peer.LeaseNonce = "not ours"
+			held := false
+			var deletes, releases int
+			releaseErr := errors.New("release failed")
+			client.RefreshLeaseFunc = func(_ context.Context, _, id string, ttl *int, nonce string) (*fly.MachineLease, error) {
+				require.Empty(t, nonce)
+				require.Equal(t, peer.ID, id)
+				if kind == "busy" {
+					return nil, errors.New("leased by another deploy")
+				}
+				held = true
+				until := time.Now().Add(time.Duration(*ttl) * time.Second)
+				if kind == "expired" {
+					until = time.Now().Add(-time.Second)
+				}
+
+				return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: "ours", Version: "v1", ExpiresAt: until.Unix()}}, nil
+			}
+			client.ReleaseLeaseFunc = func(cleanup context.Context, _, id, nonce string) error {
+				require.NoError(t, cleanup.Err())
+				require.Equal(t, peer.ID, id)
+				require.Equal(t, "ours", nonce)
+				releases++
+				held = false
+				if kind == "release failed" {
+					return releaseErr
+				}
+
+				return nil
+			}
+			client.GetFunc = func(read context.Context, _, id string) (*fly.Machine, error) {
+				require.Equal(t, peer.ID, id)
+				_, bounded := read.Deadline()
+				require.True(t, bounded)
+				switch kind {
+				case "cancelled":
+					cancel()
+				case "gone":
+					return nil, flaps.ErrFlapsNotFound
+				case "unmanaged":
+					delete(peer.Config.Metadata, fly.MachineConfigMetadataKeyFlyPlatformVersion)
+				case "temporary":
+					peer.Config.AutoDestroy = true
+				case "unconfirmed":
+					return nil, context.DeadlineExceeded
+				case "changed":
+					peer.Version = "v2"
+				case "archived":
+					peer.State = fly.MachineStateArchived
+				case "unknown host":
+					peer.HostStatus = fly.HostStatusUnknown
+				case "missing host":
+					peer.HostStatus = ""
+				case "unreachable host":
+					peer.HostStatus = fly.HostStatusUnreachable
+				case "staged":
+					peer.Cordoned = true
+					peer.Config.Metadata[stagedGroupKey] = "other"
+				case "interrupted":
+					peer.Cordoned = true
+					peer.Config.Metadata[stagedGroupKey] = old.ID
+				case "green", "cut over":
+					peer.Cordoned = kind == "green"
+					peer.Config.Metadata[flyctlBGLaunchIDMetadataKey] = "launch"
+				case "replacement":
+					peer.Cordoned = true
+					peer.Config.Metadata[fly.MachineConfigMetadataKeyFlyReleaseId] = "current"
+					peer.Config.Metadata[composeReplacementReleaseKey] = "current"
+				}
+
+				return peer, nil
+			}
+			stopped := errors.New("stop at first delete")
+			client.DestroyFunc = func(call context.Context, _ string, in fly.RemoveMachineInput, nonce string) error {
+				require.Equal(t, old.ID, in.ID)
+				require.Empty(t, nonce, "the survivor grant must never be sent to the obsolete Machine")
+				deletes++
+				// A competing scale-down arrives after the final GET.
+				if !held {
+					peer.State = fly.MachineStateDestroyed
+				}
+				_, bounded := call.Deadline()
+				assert.True(t, bounded)
+
+				return stopped
+			}
+			require.NoError(t, md.setMachinesForDeployment(ctx))
+			err := md.deployMachinesApp(ctx)
+			require.NotEqual(t, fly.MachineStateDestroyed, peer.State, "competing removal succeeded during DELETE")
+			require.False(t, held)
+			require.Equal(t, "not ours", peer.LeaseNonce)
+			if kind == "busy" {
+				require.Zero(t, releases)
+			} else {
+				require.Equal(t, 1, releases)
+			}
+			switch kind {
+			case "release failed":
+				require.Equal(t, 1, deletes)
+				require.ErrorIs(t, err, releaseErr)
+				require.ErrorIs(t, err, stopped)
+			case "kept", "cut over":
+				require.Equal(t, 1, deletes)
+				require.ErrorIs(t, err, stopped)
+			case "cancelled":
+				require.Zero(t, deletes)
+				require.ErrorIs(t, err, context.Canceled)
+			case "interrupted":
+				require.Zero(t, deletes)
+				require.ErrorContains(t, err, "Machine web was staged to replace old")
+				require.Contains(t, flyerr.GetErrorSuggestion(err), "fly machine status")
+				require.NotContains(t, flyerr.GetErrorSuggestion(err), "--process-groups")
+			default:
+				require.Zero(t, deletes)
+				require.ErrorContains(t, err, "--update-only")
+				require.Contains(t, flyerr.GetErrorSuggestion(err), "If both groups can run together")
+			}
+		})
+	}
+}
+
+func TestUpdateOnlySurvivorAcrossDeletes(t *testing.T) {
+	for _, kind := range []string{"renew", "busy first", "lost nonce", "lost version", "expired", "cancel", "slow renewal"} {
+		t.Run(kind, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a, b, peer := testFlyLaunchMachine("a"), testFlyLaunchMachine("b"), testFlyLaunchMachine("peer")
+				a.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = "old"
+				b.Config.Metadata[fly.MachineConfigMetadataKeyFlyProcessGroup] = "old"
+				peer.InstanceID = "v1" // Older GET responses use instance_id.
+				peer.HostStatus = fly.HostStatusOk
+				md := testMachineDeploymentForSetMachines(t, "rolling", []*fly.Machine{a, b, peer}, nil)
+				md.updateOnly = true
+				md.excludeMachines = map[string]bool{peer.ID: true}
+				client := md.flapsClient.(*mock.FlapsClient)
+				ctx, cancel := context.WithCancel(flapsutil.NewContextWithClient(withQuietIOStreams(t.Context()), client))
+				defer cancel()
+				require.NoError(t, md.setMachinesForDeployment(ctx))
+				if kind == "busy first" {
+					md.updateOnlySurvivors = append([]string{"busy"}, md.updateOnlySurvivors...)
+				}
+				var held bool
+				var expiry time.Time
+				var deletes, renewals, releases int
+				client.RefreshLeaseFunc = func(call context.Context, _, id string, ttl *int, nonce string) (*fly.MachineLease, error) {
+					if id == "busy" {
+						return nil, errors.New("lease conflict")
+					}
+					require.Equal(t, peer.ID, id)
+					version, granted := "v1", "ours"
+					if held {
+						require.Equal(t, "ours", nonce)
+						require.NoError(t, call.Err())
+						renewals++
+						switch kind {
+						case "lost nonce":
+							granted = "someone-else"
+						case "lost version":
+							version = "v2"
+						case "slow renewal":
+							time.Sleep(time.Until(expiry) + time.Second)
+						}
+					} else {
+						require.Empty(t, nonce)
+						held = true
+					}
+					expiry = time.Now().Add(time.Duration(*ttl) * time.Second)
+
+					return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: granted, Version: version, ExpiresAt: expiry.Unix()}}, nil
+				}
+				client.GetFunc = func(context.Context, string, string) (*fly.Machine, error) {
+					require.True(t, held)
+
+					return peer, nil
+				}
+				client.ReleaseLeaseFunc = func(cleanup context.Context, _, id, nonce string) error {
+					require.NoError(t, cleanup.Err())
+					require.Equal(t, peer.ID, id)
+					require.Equal(t, "ours", nonce)
+					held = false
+					releases++
+
+					return nil
+				}
+				client.DestroyFunc = func(call context.Context, _ string, in fly.RemoveMachineInput, _ string) error {
+					require.True(t, held)
+					require.NotEqual(t, peer.ID, in.ID)
+					require.NoError(t, call.Err())
+					deadline, ok := call.Deadline()
+					require.True(t, ok && deadline.Before(expiry))
+					deletes++
+					if deletes == 1 {
+						switch kind {
+						case "expired":
+							time.Sleep(time.Until(expiry) + time.Second)
+						case "cancel":
+							cancel()
+						default:
+							time.Sleep(35 * time.Second)
+						}
+					}
+
+					return nil
+				}
+				err := md.deployMachinesApp(ctx)
+				require.Equal(t, 1, releases)
+				require.False(t, held)
+				if kind == "renew" || kind == "busy first" {
+					require.NoError(t, err)
+					require.Equal(t, 1, renewals)
+					require.Equal(t, 2, deletes)
+				} else {
+					require.Error(t, err)
+					require.Equal(t, 1, deletes)
+					if kind == "cancel" {
+						require.ErrorIs(t, err, context.Canceled)
+					}
+				}
+			})
+		})
+	}
+}
+
+func TestUpdateOnlyPartialCanary(t *testing.T) {
+	m := testFlyLaunchMachine("partial")
+	m.HostStatus = fly.HostStatusUnreachable
+	m.IncompleteConfig, m.Config = m.Config, nil
+	m.IncompleteConfig.Guest = &fly.MachineGuest{CPUs: 2, CPUKind: "shared", MemoryMB: 512}
+	md := testMachineDeploymentForSetMachines(t, "canary", []*fly.Machine{m}, nil)
+	md.updateOnly = true
+	require.NoError(t, md.setMachinesForDeployment(t.Context()))
+	require.Equal(t, m.IncompleteConfig.Guest, md.inferCanaryGuest("app"))
+	require.Equal(t, md.machineGuest, md.inferCanaryGuest("worker"))
 }
