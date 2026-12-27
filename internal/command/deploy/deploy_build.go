@@ -8,9 +8,14 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"strings"
+	"time"
 
+	"github.com/distribution/reference"
 	"github.com/dustin/go-humanize"
+	"github.com/opencontainers/go-digest"
 	"github.com/superfly/fly-go/flaps"
+	"github.com/superfly/flyctl/gql"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/build/imgsrc"
 	"github.com/superfly/flyctl/internal/cmdutil"
@@ -99,7 +104,9 @@ func determineImage(ctx context.Context, app *flaps.App, appConfig *appconfig.Co
 			fmt.Fprintln(iostreams.FromContext(ctx).ErrOut, "All Compose services use prebuilt images. Nothing to build.")
 		}
 
-		return &imgsrc.DeploymentImage{ID: source.image, Tag: source.image}, false, nil
+		warnTaggedDigest(ctx, flyutil.ClientFromContext(ctx), appConfig.AppName, source.image)
+
+		return &imgsrc.DeploymentImage{ID: source.image, Tag: source.image, ExplicitPin: strings.Contains(source.image, "@")}, false, nil
 	}
 
 	tb := render.NewTextBlock(ctx, "Building image")
@@ -179,12 +186,16 @@ func determineImage(ctx context.Context, app *flaps.App, appConfig *appconfig.Co
 				return nil, false, refErr
 			}
 			img = &imgsrc.DeploymentImage{
-				ID:  imageRef,
-				Tag: imageRef,
+				ID:          imageRef,
+				Tag:         imageRef,
+				ExplicitPin: strings.Contains(imageRef, "@"),
 			}
 			terminal.Debugf("Failed to resolve reference for prebuilt docker image, using imageRef %s: %v\n", img.String(), err)
 			err = nil
+			client = nil // Do not retry image resolution on the triggered deploy fallback.
 		}
+
+		warnTaggedDigest(ctx, client, appConfig.AppName, imageRef)
 
 		span.AddEvent("using pre-built docker image")
 
@@ -295,6 +306,38 @@ func mergeBuildArgs(ctx context.Context, args map[string]string) (map[string]str
 	maps.Copy(args, cliBuildArgs)
 
 	return args, nil
+}
+
+func warnTaggedDigest(ctx context.Context, client flyutil.Client, appName, imageRef string) {
+	ref, _ := reference.ParseNormalizedNamed(imageRef)
+	tagged, hasTag := ref.(reference.Tagged)
+	pinned, hasDigest := ref.(reference.Digested)
+	if !hasTag || !hasDigest {
+		return
+	}
+
+	out := iostreams.FromContext(ctx).ErrOut
+	pin := pinned.Digest()
+	if client != nil && !flag.GetBuildOnly(ctx) && imageConfigsDiffer(ctx, client, appName, ref.Name(), tagged.Tag(), pin) {
+		fmt.Fprintf(out, "Warning: Fly returned different images for tag %q and digest %s. These results may be cached. The digest takes precedence. Update it to upgrade.\n", tagged.Tag(), pin)
+		return
+	}
+	fmt.Fprintf(out, "Warning: This image is pinned to %s. Changing the tag alone won't update it. Machines may still show the tag %q. To upgrade, update the digest too.\n", pin, tagged.Tag())
+}
+
+// Compare the selected platform configs, since an index and its child have
+// different manifest digests. A cached match cannot rule out a moved tag.
+func imageConfigsDiffer(ctx context.Context, client flyutil.Client, appName, repo, tag string, pin digest.Digest) bool {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+
+	result, err := gql.CompareImageConfigs(ctx, client.GenqClient(), appName, repo+":"+tag, repo+"@"+pin.String())
+	if err != nil {
+		return false
+	}
+	a, b := digest.Digest(result.App.Tag.ConfigDigest), digest.Digest(result.App.Pin.ConfigDigest)
+
+	return a.Validate() == nil && b.Validate() == nil && a != b
 }
 
 func fetchImageRef(ctx context.Context, cfg *appconfig.Config) (ref string, err error) {

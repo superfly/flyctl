@@ -398,10 +398,59 @@ func TestRunLeaseClear(t *testing.T) {
 	require.EqualError(t, err, "release failed")
 }
 
+func TestMachineListPinnedImageJSON(t *testing.T) {
+	const image = "docker.io/gitea/gitea:28.5.0"
+	const index = "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	const child = "sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+	const pin = image + "@" + index
+	for _, tc := range []struct {
+		name, configured, recorded, selected, wantTag string
+	}{
+		{"edited tag", image, pin, index, ""},
+		{"platform child", image, pin, child, ""},
+		{"inline pin", pin, pin, child, ""},
+		{"machine run or clone", pin, "", child, "28.5.0"},
+		{"ordinary tag", image, "", child, "28.5.0"},
+		{"different image", image, "other:tag@" + index, child, "28.5.0"},
+		{"missing digest", image, pin, "", "28.5.0"},
+		{"invalid marker", image, image + "@invalid", child, "28.5.0"},
+	} {
+		for _, incomplete := range []bool{false, true} {
+			name := tc.name
+			if incomplete {
+				name += "/incomplete"
+			}
+			t.Run(name, func(t *testing.T) {
+				m := &fly.Machine{ID: "m1", ImageRef: fly.MachineImageRef{Repository: "gitea/gitea", Tag: "28.5.0", Digest: tc.selected},
+					Config: &fly.MachineConfig{Image: tc.configured, Metadata: map[string]string{"fly_explicit_image_pin": tc.recorded}}}
+				if incomplete {
+					m.HostStatus = fly.HostStatusUnreachable
+					m.IncompleteConfig, m.Config = m.Config, nil
+				}
+				client := &mock.FlapsClient{ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) { return []*fly.Machine{m}, nil }}
+				out, err := runCommand(t, newList(), runMachineList, client, "--json")
+				require.NoError(t, err)
+				var got []fly.Machine
+				require.NoError(t, json.Unmarshal([]byte(out), &got))
+				require.Len(t, got, 1)
+				require.Equal(t, tc.wantTag, got[0].ImageRef.Tag)
+				require.Equal(t, tc.selected, got[0].ImageRef.Digest)
+				if incomplete {
+					require.Nil(t, got[0].Config)
+				}
+				require.Equal(t, tc.configured, got[0].GetConfig().Image)
+				require.Equal(t, "28.5.0", m.ImageRef.Tag)
+			})
+		}
+	}
+}
+
 func TestRunMachineList(t *testing.T) {
+	const digest = "sha256:f107dbfaa732063b31ee94aa728c4f5648a672259fd62bfaa245f9b7a53b5479"
 	machines := []*fly.Machine{
 		{
 			ID: "m1", Name: "web", State: "started", Region: "ord", HostStatus: fly.HostStatusOk, PrivateIP: "fdaa::1",
+			ImageRef: fly.MachineImageRef{Repository: "gitea/gitea", Tag: "28.5.0", Digest: digest},
 			Config: &fly.MachineConfig{
 				Guest:    &fly.MachineGuest{CPUKind: "shared", CPUs: 1, MemoryMB: 256},
 				Mounts:   []fly.MachineMount{{Volume: "vol_data"}},
@@ -409,7 +458,7 @@ func TestRunMachineList(t *testing.T) {
 			},
 			Checks: []*fly.MachineCheckStatus{{Name: "http", Status: fly.Passing}, {Name: "role", Status: fly.Critical, Output: "replica"}},
 		},
-		{ID: "m2", Name: "lost", State: "started", Region: "iad", HostStatus: fly.HostStatusUnreachable, PrivateIP: "fdaa::2"},
+		{ID: "m2", Name: "lost", State: "started", Region: "iad", HostStatus: fly.HostStatusUnreachable, PrivateIP: "fdaa::2", ImageRef: fly.MachineImageRef{Digest: "sha256:unreachable"}},
 	}
 	client := &mock.FlapsClient{ListFunc: func(_ context.Context, app, state string) ([]*fly.Machine, error) {
 		require.Equal(t, testApp, app)
@@ -420,6 +469,9 @@ func TestRunMachineList(t *testing.T) {
 	out, err := runCommand(t, newList(), runMachineList, client)
 	require.NoError(t, err)
 	require.Contains(t, out, "2 machines have been retrieved from app test-app")
+	require.Contains(t, out, "gitea/gitea:28.5.0")
+	require.Contains(t, out, "f107dbfaa732")
+	require.NotContains(t, out, "unreachable")
 	require.Contains(t, out, "1/2", "checks summary counts passing checks")
 	require.Contains(t, out, "vol_data")
 	require.Contains(t, out, "shared-cpu-1x:256MB")
@@ -439,6 +491,7 @@ func TestRunMachineList(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(out), &got))
 	require.Len(t, got, 2)
 	require.Equal(t, "m1", got[0].ID)
+	require.Equal(t, machines[0].ImageRef, got[0].ImageRef)
 
 	client.ListFunc = func(context.Context, string, string) ([]*fly.Machine, error) { return nil, nil }
 	out, err = runCommand(t, newList(), runMachineList, client)

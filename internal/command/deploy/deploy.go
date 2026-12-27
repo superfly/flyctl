@@ -813,6 +813,7 @@ func deployToMachines(
 		App:                   app,
 		DeploymentImage:       img.Tag,
 		ImagePin:              img.ImagePin(),
+		ExplicitPin:           img.ExplicitPin,
 		Strategy:              flag.GetString(ctx, "strategy"),
 		EnvFromFlags:          flag.GetStringArray(ctx, "env"),
 		PrimaryRegionFlag:     status.PrimaryRegion,

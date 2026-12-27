@@ -123,6 +123,7 @@ func (ro RefOptions) ToSpanAttributes() []attribute.KeyValue {
 type DeploymentImage struct {
 	// A local Docker reference was retagged and pushed.
 	PushedLocalImage bool `json:"-"`
+	ExplicitPin      bool `json:"-"`
 
 	ID        string
 	Tag       string
