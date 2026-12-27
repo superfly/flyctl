@@ -201,32 +201,75 @@ func (md *machineDeployment) checkGroupRemoval(ctx context.Context, diff Process
 	return nil, errors.Join(err, cause)
 }
 
-// Bluegreen may already have listed regions to verify missing groups.
-func (md *machineDeployment) loadRegions(ctx context.Context) {
-	if md.inventoryRegions != nil {
-		return
+// Spot Machines cannot be staged stopped. Check the replacement's region,
+// not the primary region or a catalog cached before the build completed.
+func (md *machineDeployment) spotReplacementPeer(ctx context.Context, old *fly.Machine, region string) (*removalLease, error) {
+	match := findRegion(md.fetchRegions(ctx), region)
+	if ctx.Err() != nil || (match != nil && !match.Deprecated) {
+		return nil, ctx.Err()
 	}
+
+	// A parallel update may itself replace its target. Only consider Machines
+	// outside this deploy. Spot eviction ignores leases, even on a healthy host.
+	var candidates []string
+	for id, r := range md.retainedMachines {
+		if r == region && id != old.ID {
+			candidates = append(candidates, id)
+		}
+	}
+	peer, cause := md.leaseRemovalSurvivor(ctx, old, candidates, func(m *fly.Machine) (bool, error) {
+		return updateOnlySurvivor(m) && m.Region == region && m.Config.Spot == nil, nil
+	})
+	if peer != nil {
+		return peer, nil
+	}
+	if ctx.Err() != nil {
+		return nil, errors.Join(ctx.Err(), cause)
+	}
+
+	reason := "the region is deprecated"
+	hint := fmt.Sprintf("If this app has a non-Spot Fly Launch Machine in %s, retry the deploy or regenerate its manifest with `--only-machines %s --process-groups %s`. Otherwise, migrate to an open region.", region, old.ID, md.machineProcessGroup(old))
+	if match == nil {
+		reason = "could not verify the region"
+		hint = "Check `fly platform regions` and retry. " + hint
+	}
+	err := fmt.Errorf("cannot safely replace Spot Machine %s in %s: %s and deleting it could prevent creating its replacement", old.ID, region, reason)
+
+	return nil, flyerr.WithSuggestion(errors.Join(flyerr.Expected(err), cause), hint)
+}
+
+func (md *machineDeployment) fetchRegions(ctx context.Context) *flaps.RegionData {
 	scoped := requestauth.WithOrganizations(ctx, uint64(md.app.Organization.InternalNumericID))
 	lookup, cancel := context.WithTimeout(fly.WithoutHTTPRetries(scoped), 2*time.Second)
 	defer cancel()
-	if regions, err := md.flapsClient.GetRegions(lookup); err == nil {
-		md.inventoryRegions = regions
+	regions, err := md.flapsClient.GetRegions(lookup)
+	if err != nil || lookup.Err() != nil {
+		return nil
 	}
+
+	return regions
+}
+
+func findRegion(data *flaps.RegionData, region string) *fly.Region {
+	if data != nil {
+		for _, r := range data.Regions {
+			if r.Code == region {
+				return &r
+			}
+		}
+	}
+
+	return nil
 }
 
 // An optional warning can be skipped on lookup failure. Before deleting a
 // Machine we need either an open region or evidence that a resource stays.
 func (md *machineDeployment) checkRegion(ctx context.Context, region string, removing bool) (bool, error) {
-	md.loadRegions(ctx)
-	var match *fly.Region
-	if md.inventoryRegions != nil {
-		for _, r := range md.inventoryRegions.Regions {
-			if r.Code == region {
-				match = &r
-				break
-			}
-		}
+	// Bluegreen may already have listed regions to verify missing groups.
+	if md.inventoryRegions == nil {
+		md.inventoryRegions = md.fetchRegions(ctx)
 	}
+	match := findRegion(md.inventoryRegions, region)
 	if ctx.Err() != nil || (match != nil && !match.Deprecated) {
 		return false, ctx.Err()
 	}

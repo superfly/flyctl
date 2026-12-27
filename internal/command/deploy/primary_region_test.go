@@ -497,3 +497,119 @@ func TestDeprecatedRegionLookupFailure(t *testing.T) {
 	}
 	require.ErrorIs(t, md.checkPrimaryRegion(ctx), context.Canceled)
 }
+
+func TestSpotReplacementRegion(t *testing.T) {
+	for _, kind := range []string{
+		"last", "catalog unavailable", "also targeted", "busy", "spot", "moved", "staged",
+		"peer", "delete failed", "launch failed", "cancel before delete", "cancel during delete",
+	} {
+		t.Run(kind, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			old, peer := testFlyLaunchMachine("old"), testFlyLaunchMachine("peer")
+			old.Region, old.Config.Spot = "xyz", &fly.MachineSpot{MaxPriceFraction: 0.5}
+			peer.Region, peer.HostStatus, peer.Version = "xyz", fly.HostStatusOk, "v1"
+			machines := []*fly.Machine{old, peer}
+			if kind == "last" || kind == "catalog unavailable" {
+				machines = machines[:1]
+			}
+			md := testMachineDeploymentForSetMachines(t, "rolling", machines, nil)
+			md.appConfig.PrimaryRegion = "ord"
+			md.inventoryRegions = &flaps.RegionData{Regions: []fly.Region{{Code: old.Region}}}
+			if kind != "also targeted" {
+				md.onlyMachines = map[string]bool{old.ID: true}
+			}
+			require.NoError(t, md.setMachinesForDeployment(ctx))
+			client := md.flapsClient.(*mock.FlapsClient)
+			client.GetRegionsFunc = func(context.Context) (*flaps.RegionData, error) {
+				if kind == "catalog unavailable" {
+					return nil, errors.New("catalog offline")
+				}
+				return deprecatedRegions, nil
+			}
+			var calls []string
+			client.RefreshLeaseFunc = func(_ context.Context, _, id string, ttl *int, nonce string) (*fly.MachineLease, error) {
+				require.Equal(t, peer.ID, id)
+				require.Empty(t, nonce)
+				if kind == "busy" {
+					return nil, errors.New("busy")
+				}
+				calls = append(calls, "lease")
+
+				return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Version: "v1", Nonce: "held", ExpiresAt: time.Now().Unix() + int64(*ttl)}}, nil
+			}
+			client.GetFunc = func(context.Context, string, string) (*fly.Machine, error) {
+				switch kind {
+				case "spot":
+					peer.Config.Spot = old.Config.Spot
+				case "moved":
+					peer.Region = "ord"
+				case "staged":
+					peer.Cordoned = true
+					peer.Config.Metadata[flyctlBGLaunchIDMetadataKey] = "pending"
+				case "cancel before delete":
+					cancel()
+				}
+
+				return peer, nil
+			}
+			client.ReleaseLeaseFunc = func(c context.Context, _, id, nonce string) error {
+				require.NoError(t, c.Err())
+				if id == peer.ID {
+					require.Equal(t, "held", nonce)
+					calls = append(calls, "release")
+				}
+
+				return nil
+			}
+			client.DestroyFunc = func(_ context.Context, _ string, input fly.RemoveMachineInput, _ string) error {
+				require.Equal(t, old.ID, input.ID)
+				calls = append(calls, "delete")
+				if kind == "delete failed" {
+					return errors.New("delete rejected")
+				}
+				if kind == "cancel during delete" {
+					cancel()
+				}
+
+				return nil
+			}
+			client.LaunchFunc = func(c context.Context, _ string, in fly.LaunchMachineInput) (*fly.Machine, error) {
+				require.NoError(t, c.Err())
+				require.False(t, in.SkipLaunch)
+				calls = append(calls, "launch")
+				if kind == "launch failed" {
+					return nil, errors.New("launch rejected")
+				}
+
+				return &fly.Machine{ID: "new", Config: in.Config, LeaseNonce: "new-lease"}, nil
+			}
+			entry := &machineUpdateEntry{leasableMachine: md.machineSet.GetMachines()[0], launchInput: &fly.LaunchMachineInput{Config: old.Config, Region: old.Region}}
+			err := md.updateMachineByReplace(ctx, entry)
+			switch kind {
+			case "peer", "launch failed", "cancel during delete":
+				if kind == "launch failed" {
+					require.ErrorContains(t, err, "launch rejected")
+				} else {
+					require.NoError(t, err)
+				}
+				require.Equal(t, []string{"lease", "delete", "launch", "release"}, calls)
+			case "delete failed":
+				require.ErrorContains(t, err, "delete rejected")
+				require.Equal(t, []string{"lease", "delete", "release"}, calls)
+			case "cancel before delete":
+				require.ErrorIs(t, err, context.Canceled)
+				require.Equal(t, []string{"lease", "release"}, calls)
+			default:
+				require.NotContains(t, calls, "delete")
+				require.NotContains(t, calls, "launch")
+				require.ErrorContains(t, err, "Spot Machine old")
+				require.ErrorContains(t, err, old.Region)
+				require.Contains(t, flyerr.GetErrorSuggestion(err), "--only-machines old --process-groups")
+				if kind == "spot" || kind == "moved" || kind == "staged" {
+					require.Equal(t, []string{"lease", "release"}, calls)
+				}
+			}
+		})
+	}
+}

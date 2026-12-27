@@ -695,12 +695,17 @@ func (md *machineDeployment) changeProcessGroups(ctx context.Context, diff Proce
 	if peer != nil {
 		// Keep the verified grant through admission, including a slow
 		// launch. No more destructive operations depend on its renewal.
-		m := &fly.Machine{ID: peer.id, Version: peer.version, LeaseNonce: peer.nonce}
-		owner = machine.NewLeasableMachineWithExpiry(md.flapsClient, md.io, md.app.Name, m, false, peer.until)
-		owner.StartBackgroundLeaseRefresh(ctx, time.Minute, deploymentLeaseRefreshDelay(time.Minute))
+		owner = md.keepRemovalLease(ctx, peer)
 	}
 
 	return md.deployCreateMachinesForGroups(ctx, diff)
+}
+
+func (md *machineDeployment) keepRemovalLease(ctx context.Context, peer *removalLease) machine.LeasableMachine {
+	m := &fly.Machine{ID: peer.id, Version: peer.version, LeaseNonce: peer.nonce}
+	owner := machine.NewLeasableMachineWithExpiry(md.flapsClient, md.io, md.app.Name, m, false, peer.until)
+	owner.StartBackgroundLeaseRefresh(ctx, time.Minute, deploymentLeaseRefreshDelay(time.Minute))
+	return owner
 }
 
 type machineUpdateEntry struct {
@@ -1286,6 +1291,24 @@ func (md *machineDeployment) updateMachineByReplace(ctx context.Context, e *mach
 		e.leasableMachine = machine.NewLeasableMachine(md.flapsClient, md.io, md.app.Name, replacement, false)
 
 		return nil
+	}
+
+	if !md.restartOnly && e.launchInput.Config.Spot != nil {
+		peer, err := md.spotReplacementPeer(ctx, lm.Machine(), e.launchInput.Region)
+		if err != nil {
+			return err
+		}
+		if peer != nil {
+			// Once DELETE starts, finish the launch under the same grant even
+			// if another worker cancels this group.
+			if err := ctx.Err(); err != nil {
+				return errors.Join(err, peer.release(ctx, md))
+			}
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), DefaultWaitTimeout)
+			defer cancel()
+			defer releaseLease(context.WithoutCancel(ctx), md.keepRemovalLease(ctx, peer))
+		}
 	}
 
 	// Volumes can require detachment first, and spot Machines cannot be created stopped.
