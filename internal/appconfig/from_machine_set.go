@@ -160,6 +160,12 @@ fly.toml only supports one mount per machine at this time. These mounts will be 
 const specialCharsToQuote = "!\"#$&'()*,;<=>?[]\\^`{}|~"
 
 func quotePosixOneWord(w string) string {
+	// A single quote cannot be written inside single quotes, so double quote
+	// such a word and escape what double quotes would otherwise interpret.
+	if strings.ContainsRune(w, '\'') {
+		return `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`, `$`, `\$`, "`", "\\`").Replace(w) + `"`
+	}
+
 	var builder strings.Builder
 	needToQuote := false
 	needSingleQuotes := false
@@ -185,7 +191,13 @@ func quotePosixOneWord(w string) string {
 func quotePosixWords(words []string) []string {
 	var quoted []string
 	for _, w := range words {
-		quoted = append(quoted, quotePosixOneWord(w))
+		q := quotePosixOneWord(w)
+		// An empty argument has to be written out, or it is lost when the
+		// command is split again.
+		if q == "" && len(words) > 1 {
+			q = `""`
+		}
+		quoted = append(quoted, q)
 	}
 
 	return quoted
