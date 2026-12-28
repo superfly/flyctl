@@ -616,6 +616,49 @@ func TestSpotReplacementRegion(t *testing.T) {
 	}
 }
 
+func TestRestartSpotMachineOnDisabledHost(t *testing.T) {
+	for _, tc := range []struct{ state, region, want string }{
+		{fly.MachineStateStarted, "xyz", "cannot safely replace Spot Machine old in xyz"},
+		{fly.MachineStateStopped, "ord", "keep it stopped"},
+	} {
+		t.Run(tc.state, func(t *testing.T) {
+			old := testFlyLaunchMachine("old")
+			old.State, old.Region, old.LeaseNonce = tc.state, tc.region, "held"
+			old.Config.Spot = &fly.MachineSpot{MaxPriceFraction: 0.5}
+			md := testMachineDeploymentForSetMachines(t, "rolling", []*fly.Machine{old}, nil)
+			md.restartOnly = true
+			md.maxUnavailable = 1
+			md.leaseDelayBetween = time.Minute
+			ctx := iostreams.NewContext(t.Context(), md.io)
+			require.NoError(t, md.setMachinesForDeployment(ctx))
+
+			client := md.flapsClient.(*mock.FlapsClient)
+			client.GetRegionsFunc = func(context.Context) (*flaps.RegionData, error) { return deprecatedRegions, nil }
+			var calls []string
+			client.UpdateFunc = func(context.Context, string, fly.LaunchMachineInput, string) (*fly.Machine, error) {
+				calls = append(calls, "update")
+				return nil, errors.New("deploys to this host are temporarily disabled")
+			}
+			client.DestroyFunc = func(context.Context, string, fly.RemoveMachineInput, string) error {
+				calls = append(calls, "delete")
+				return nil
+			}
+			client.LaunchFunc = func(context.Context, string, fly.LaunchMachineInput) (*fly.Machine, error) {
+				calls = append(calls, "launch")
+				return nil, errors.New("replacement refused")
+			}
+			client.ReleaseLeaseFunc = func(_ context.Context, _, id, _ string) error {
+				calls = append(calls, "release "+id)
+				return nil
+			}
+
+			err := md.restartMachinesApp(ctx)
+			require.Equal(t, []string{"update", "release old"}, calls)
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+}
+
 func TestSpotReplacementsShareRegionalPeer(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		peer := testFlyLaunchMachine("peer")

@@ -1294,7 +1294,7 @@ func (md *machineDeployment) updateMachineByReplace(ctx context.Context, e *mach
 		return nil
 	}
 
-	if !md.restartOnly && e.launchInput.Config.Spot != nil {
+	if e.launchInput.Config.Spot != nil {
 		if e.launchInput.SkipLaunch {
 			return flyerr.Expected(fmt.Errorf("cannot replace Machine %s and keep it stopped: Spot Machines must start when created", lm.Machine().ID))
 		}
