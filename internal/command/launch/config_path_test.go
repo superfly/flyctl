@@ -123,3 +123,28 @@ func TestAbsoluteConfigChangedDuringLaunch(t *testing.T) {
 		})
 	}
 }
+
+func TestLaunchScannerDeployDocsWithAbsoluteConfig(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	writeFiles(t, dir, map[string]string{
+		"app.py":           "from flask import Flask\napp = Flask(__name__)\n",
+		"requirements.txt": "Flask\ngunicorn\n",
+		"conf/dev.toml":    "app = 'my-app'\n",
+	})
+	input := filepath.Join(dir, "conf", "dev.toml")
+	cfg, err := appconfig.LoadConfig(input)
+	require.NoError(t, err)
+	env := newManifestEnv()
+	env.config = cfg
+
+	res, err := env.buildManifestIn(t, dir, "--config", input, "--json", "--no-deploy")
+	require.NoError(t, err)
+	out, err := launchPlan(t, res)
+	require.NoError(t, err)
+	output := filepath.Join(dir, "conf", "dev.json")
+	require.FileExists(t, output)
+	require.Contains(t, out, "Modify it to fit your needs")
+	require.Contains(t, out, "set `--config` to "+output)
+	require.NotContains(t, out, "Your app is ready!")
+}
