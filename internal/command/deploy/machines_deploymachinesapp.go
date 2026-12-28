@@ -42,6 +42,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 	"golang.org/x/net/http/httpproxy"
 	"golang.org/x/sync/errgroup"
+	"golang.org/x/sync/semaphore"
 )
 
 type ProcessGroupsDiff struct {
@@ -695,12 +696,17 @@ func (md *machineDeployment) changeProcessGroups(ctx context.Context, diff Proce
 	if peer != nil {
 		// Keep the verified grant through admission, including a slow
 		// launch. No more destructive operations depend on its renewal.
-		m := &fly.Machine{ID: peer.id, Version: peer.version, LeaseNonce: peer.nonce}
-		owner = machine.NewLeasableMachineWithExpiry(md.flapsClient, md.io, md.app.Name, m, false, peer.until)
-		owner.StartBackgroundLeaseRefresh(ctx, time.Minute, deploymentLeaseRefreshDelay(time.Minute))
+		owner = md.keepRemovalLease(ctx, peer)
 	}
 
 	return md.deployCreateMachinesForGroups(ctx, diff)
+}
+
+func (md *machineDeployment) keepRemovalLease(ctx context.Context, peer *removalLease) machine.LeasableMachine {
+	m := &fly.Machine{ID: peer.id, Version: peer.version, LeaseNonce: peer.nonce}
+	owner := machine.NewLeasableMachineWithExpiry(md.flapsClient, md.io, md.app.Name, m, false, peer.until)
+	owner.StartBackgroundLeaseRefresh(ctx, time.Minute, deploymentLeaseRefreshDelay(time.Minute))
+	return owner
 }
 
 type machineUpdateEntry struct {
@@ -1286,6 +1292,43 @@ func (md *machineDeployment) updateMachineByReplace(ctx context.Context, e *mach
 		e.leasableMachine = machine.NewLeasableMachine(md.flapsClient, md.io, md.app.Name, replacement, false)
 
 		return nil
+	}
+
+	if !md.restartOnly && e.launchInput.Config.Spot != nil {
+		if e.launchInput.SkipLaunch {
+			return flyerr.Expected(fmt.Errorf("cannot replace Machine %s and keep it stopped: Spot Machines must start when created", lm.Machine().ID))
+		}
+		// Check the target region again after the build, even if a preflight
+		// already checked the primary region.
+		region := e.launchInput.Region
+		match := findRegion(md.fetchRegions(ctx), region)
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if match == nil || match.Deprecated {
+			// Wait for our own worker to release the peer, then acquire and
+			// verify it afresh. A lease held by another deploy still blocks us.
+			v, _ := md.spotReplacements.LoadOrStore(region, semaphore.NewWeighted(1))
+			gate := v.(*semaphore.Weighted)
+			if err := gate.Acquire(ctx, 1); err != nil {
+				return err
+			}
+			defer gate.Release(1)
+
+			peer, err := md.leaseSpotPeer(ctx, lm.Machine(), region, match != nil)
+			if err != nil {
+				return err
+			}
+			// Once DELETE starts, finish the launch under the same grant even
+			// if another worker cancels this group.
+			if err := ctx.Err(); err != nil {
+				return errors.Join(err, peer.release(ctx, md))
+			}
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(context.WithoutCancel(ctx), DefaultWaitTimeout)
+			defer cancel()
+			defer releaseLease(context.WithoutCancel(ctx), md.keepRemovalLease(ctx, peer))
+		}
 	}
 
 	// Volumes can require detachment first, and spot Machines cannot be created stopped.

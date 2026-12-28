@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -17,6 +18,7 @@ import (
 	"github.com/superfly/flyctl/internal/flag/flagctx"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyerr"
+	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/internal/uiexutil"
@@ -496,4 +498,221 @@ func TestDeprecatedRegionLookupFailure(t *testing.T) {
 		return nil, context.Canceled
 	}
 	require.ErrorIs(t, md.checkPrimaryRegion(ctx), context.Canceled)
+}
+
+func TestSpotReplacementRegion(t *testing.T) {
+	for _, kind := range []string{
+		"last", "catalog unavailable", "also targeted", "busy", "spot", "moved", "staged",
+		"peer", "delete failed", "launch failed", "cancel before delete", "cancel during delete",
+	} {
+		t.Run(kind, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			old, peer := testFlyLaunchMachine("old"), testFlyLaunchMachine("peer")
+			old.Region, old.Config.Spot = "xyz", &fly.MachineSpot{MaxPriceFraction: 0.5}
+			peer.Region, peer.HostStatus, peer.Version = "xyz", fly.HostStatusOk, "v1"
+			machines := []*fly.Machine{old, peer}
+			if kind == "last" || kind == "catalog unavailable" {
+				machines = machines[:1]
+			}
+			md := testMachineDeploymentForSetMachines(t, "rolling", machines, nil)
+			md.appConfig.PrimaryRegion = "ord"
+			md.inventoryRegions = &flaps.RegionData{Regions: []fly.Region{{Code: old.Region}}}
+			if kind != "also targeted" {
+				md.onlyMachines = map[string]bool{old.ID: true}
+			}
+			require.NoError(t, md.setMachinesForDeployment(ctx))
+			client := md.flapsClient.(*mock.FlapsClient)
+			client.GetRegionsFunc = func(context.Context) (*flaps.RegionData, error) {
+				if kind == "catalog unavailable" {
+					return nil, errors.New("catalog offline")
+				}
+				return deprecatedRegions, nil
+			}
+			var calls []string
+			client.RefreshLeaseFunc = func(_ context.Context, _, id string, ttl *int, nonce string) (*fly.MachineLease, error) {
+				require.Equal(t, peer.ID, id)
+				require.Empty(t, nonce)
+				if kind == "busy" {
+					return nil, errors.New("busy")
+				}
+				calls = append(calls, "lease")
+
+				return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Version: "v1", Nonce: "held", ExpiresAt: time.Now().Unix() + int64(*ttl)}}, nil
+			}
+			client.GetFunc = func(context.Context, string, string) (*fly.Machine, error) {
+				switch kind {
+				case "spot":
+					peer.Config.Spot = old.Config.Spot
+				case "moved":
+					peer.Region = "ord"
+				case "staged":
+					peer.Cordoned = true
+					peer.Config.Metadata[flyctlBGLaunchIDMetadataKey] = "pending"
+				case "cancel before delete":
+					cancel()
+				}
+
+				return peer, nil
+			}
+			client.ReleaseLeaseFunc = func(c context.Context, _, id, nonce string) error {
+				require.NoError(t, c.Err())
+				if id == peer.ID {
+					require.Equal(t, "held", nonce)
+					calls = append(calls, "release")
+				}
+
+				return nil
+			}
+			client.DestroyFunc = func(_ context.Context, _ string, input fly.RemoveMachineInput, _ string) error {
+				require.Equal(t, old.ID, input.ID)
+				calls = append(calls, "delete")
+				if kind == "delete failed" {
+					return errors.New("delete rejected")
+				}
+				if kind == "cancel during delete" {
+					cancel()
+				}
+
+				return nil
+			}
+			client.LaunchFunc = func(c context.Context, _ string, in fly.LaunchMachineInput) (*fly.Machine, error) {
+				require.NoError(t, c.Err())
+				require.False(t, in.SkipLaunch)
+				calls = append(calls, "launch")
+				if kind == "launch failed" {
+					return nil, errors.New("launch rejected")
+				}
+
+				return &fly.Machine{ID: "new", Config: in.Config, LeaseNonce: "new-lease"}, nil
+			}
+			entry := &machineUpdateEntry{leasableMachine: md.machineSet.GetMachines()[0], launchInput: &fly.LaunchMachineInput{Config: old.Config, Region: old.Region}}
+			err := md.updateMachineByReplace(ctx, entry)
+			switch kind {
+			case "peer", "launch failed", "cancel during delete":
+				if kind == "launch failed" {
+					require.ErrorContains(t, err, "launch rejected")
+				} else {
+					require.NoError(t, err)
+				}
+				require.Equal(t, []string{"lease", "delete", "launch", "release"}, calls)
+			case "delete failed":
+				require.ErrorContains(t, err, "delete rejected")
+				require.Equal(t, []string{"lease", "delete", "release"}, calls)
+			case "cancel before delete":
+				require.ErrorIs(t, err, context.Canceled)
+				require.Equal(t, []string{"lease", "release"}, calls)
+			default:
+				require.NotContains(t, calls, "delete")
+				require.NotContains(t, calls, "launch")
+				require.ErrorContains(t, err, "Spot Machine old")
+				require.ErrorContains(t, err, old.Region)
+				require.Contains(t, flyerr.GetErrorSuggestion(err), "--only-machines old --process-groups")
+				if kind == "spot" || kind == "moved" || kind == "staged" {
+					require.Equal(t, []string{"lease", "release"}, calls)
+				}
+			}
+		})
+	}
+}
+
+func TestSpotReplacementsShareRegionalPeer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		peer := testFlyLaunchMachine("peer")
+		peer.Region, peer.Version, peer.HostStatus = "xyz", "v1", fly.HostStatusOk
+		md := testMachineDeploymentForSetMachines(t, "immediate", nil, nil)
+		md.retainMachineRegion(peer)
+		client := md.flapsClient.(*mock.FlapsClient)
+		client.GetRegionsFunc = func(context.Context) (*flaps.RegionData, error) { return deprecatedRegions, nil }
+
+		var calls []string
+		var held bool
+		client.RefreshLeaseFunc = func(_ context.Context, _, id string, ttl *int, nonce string) (*fly.MachineLease, error) {
+			if held || id != peer.ID || nonce != "" {
+				return nil, errors.New("unexpected lease request")
+			}
+			held = true
+			calls = append(calls, "lease")
+
+			return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: "held", Version: "v1", ExpiresAt: time.Now().Unix() + int64(*ttl)}}, nil
+		}
+		client.GetFunc = func(context.Context, string, string) (*fly.Machine, error) {
+			calls = append(calls, "verify")
+
+			return peer, nil
+		}
+		client.DestroyFunc = func(_ context.Context, _ string, in fly.RemoveMachineInput, _ string) error {
+			calls = append(calls, "delete "+in.ID)
+
+			return nil
+		}
+		launched := make(chan struct{})
+		client.LaunchFunc = func(_ context.Context, _ string, in fly.LaunchMachineInput) (*fly.Machine, error) {
+			<-launched
+			calls = append(calls, "launch")
+
+			return &fly.Machine{ID: "new-" + in.ID, Config: in.Config}, nil
+		}
+		finish := make(chan struct{})
+		client.ReleaseLeaseFunc = func(_ context.Context, _, id, nonce string) error {
+			if id != peer.ID || nonce != "held" {
+				return errors.New("wrong peer lease")
+			}
+			<-finish
+			calls = append(calls, "release")
+			held = false
+
+			return nil
+		}
+		replace := func(ctx context.Context, id string) <-chan error {
+			target := testFlyLaunchMachine(id)
+			target.Region, target.Config.Spot = peer.Region, &fly.MachineSpot{MaxPriceFraction: 0.5}
+			e := &machineUpdateEntry{
+				leasableMachine: machine.NewLeasableMachine(client, md.io, md.app.Name, target, false),
+				launchInput:     &fly.LaunchMachineInput{ID: id, Config: target.Config, Region: target.Region},
+			}
+			done := make(chan error, 1)
+			go func() { done <- md.updateMachineByReplace(ctx, e) }()
+			synctest.Wait()
+
+			return done
+		}
+
+		first := replace(t.Context(), "one")
+		ctx, cancel := context.WithCancel(t.Context())
+		canceled := replace(ctx, "canceled")
+		cancel()
+		close(launched)
+		synctest.Wait()
+		// A sibling must wait even after launch, until the peer is released.
+		second := replace(t.Context(), "two")
+		close(finish)
+		require.NoError(t, <-first)
+		require.NoError(t, <-second)
+		require.ErrorIs(t, <-canceled, context.Canceled)
+		require.Equal(t, []string{"lease", "verify", "delete one", "launch", "release", "lease", "verify", "delete two", "launch", "release"}, calls)
+	})
+}
+
+func TestStoppedMachineToSpotReplacement(t *testing.T) {
+	old := testFlyLaunchMachine("old")
+	old.State, old.Region, old.HostStatus = fly.MachineStateStopped, "ord", fly.HostStatusOk
+	old.Config.Mounts = []fly.MachineMount{{Name: "data", Volume: "vol-test", Path: "/data"}}
+	md := testMachineDeploymentForSetMachines(t, "immediate", []*fly.Machine{old}, nil)
+	md.appConfig.HTTPService = nil
+	md.appConfig.MachineConfig = `{"spot":{"max_price_fraction":0.5}}`
+	require.NoError(t, md.setMachinesForDeployment(t.Context()))
+	input, err := md.launchInputForUpdate(old)
+	require.NoError(t, err)
+	require.True(t, input.RequiresReplacement)
+	require.True(t, input.SkipLaunch)
+	require.NotNil(t, input.Config.Spot)
+
+	client := md.flapsClient.(*mock.FlapsClient)
+	client.GetRegionsFunc = func(context.Context) (*flaps.RegionData, error) { return deprecatedRegions, nil }
+	client.DestroyFunc = func(context.Context, string, fly.RemoveMachineInput, string) error {
+		return errors.New("unexpected delete")
+	}
+	entry := &machineUpdateEntry{leasableMachine: md.machineSet.GetMachines()[0], launchInput: input}
+	require.ErrorContains(t, md.updateMachineByReplace(t.Context(), entry), "Spot Machines must start when created")
 }

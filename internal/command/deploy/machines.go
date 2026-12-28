@@ -145,6 +145,8 @@ type machineDeployment struct {
 	stagedReplacements sync.Map
 	// updateProgress records per-planned-ID outcomes across parallel updates and retries.
 	updateProgress sync.Map
+	// spotReplacements serializes use of survivor leases by region in this deploy.
+	spotReplacements sync.Map
 
 	// apiClient is a client to use web GraphQL.
 	apiClient webClient
