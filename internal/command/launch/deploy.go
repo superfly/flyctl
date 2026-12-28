@@ -92,6 +92,8 @@ func (state *launchState) firstDeploy(ctx context.Context) error {
 	// Alternative deploy documentation if our standard deploy method is not correct
 	if state.sourceInfo.DeployDocs != "" {
 		fmt.Fprintln(io.Out, state.sourceInfo.DeployDocs)
+	} else if state.absoluteConfig != nil {
+		fmt.Fprintf(io.Out, "Your app is ready! Deploy with %s\n", deployHint(state.workingDir, state.configPath))
 	} else {
 		fmt.Fprintln(io.Out, "Your app is ready! Deploy with `flyctl deploy`")
 	}
