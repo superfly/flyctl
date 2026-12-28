@@ -33,7 +33,7 @@ require (
 	github.com/containerd/platforms v1.0.0-rc.5
 	github.com/depot/depot-go v0.5.4
 	github.com/distribution/reference v0.6.0
-	github.com/docker/cli v29.10.1+incompatible
+	github.com/docker/cli v29.10.2+incompatible
 	github.com/docker/docker-credential-helpers v0.9.14
 	github.com/docker/go-connections v0.8.2
 	github.com/docker/go-units v0.5.0
