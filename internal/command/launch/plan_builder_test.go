@@ -3,6 +3,7 @@ package launch
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -1081,6 +1082,40 @@ func TestResolveManifestRegion(t *testing.T) {
 
 const deprecatedCDG = "Region cdg is deprecated and cannot have new resources provisioned. Please consider using an alternate region such as lhr"
 
+const deprecatedForPlacement = "the requested region is deprecated for placement. See `fly platform regions` for alternatives"
+
+// Get the wrapped error launch sees from the placements endpoint.
+func placementAPIError(t *testing.T, code any, message string) error {
+	t.Helper()
+	body := map[string]any{"error": message}
+	if code != nil {
+		body["status"] = code
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "/v1/platform/placements", r.URL.Path)
+		w.WriteHeader(http.StatusBadRequest)
+		assert.NoError(t, json.NewEncoder(w).Encode(body))
+	}))
+	defer server.Close()
+	t.Setenv("FLY_FLAPS_BASE_URL", server.URL)
+	client, err := flaps.NewWithOptions(t.Context(), flaps.NewClientOpts{})
+	require.NoError(t, err)
+	_, err = client.GetPlacements(t.Context(), &flaps.GetPlacementsRequest{Region: "cdg", Org: "personal", Count: 2})
+	var fe *flaps.FlapsError
+	require.ErrorAs(t, err, &fe)
+	require.Equal(t, http.StatusBadRequest, fe.ResponseStatusCode)
+	require.Equal(t, message, fe.Error())
+
+	return err
+}
+
+func TestPlacementRefusalRequiresSingleDifferentRegion(t *testing.T) {
+	err := placementAPIError(t, "deprecated_region", deprecatedForPlacement+" or choose lhr explicitly")
+	for _, requested := range []string{"any", "usa", "cdg,ord", "us", "lhr"} {
+		assert.Empty(t, placementRetryRegion(requested, err), requested)
+	}
+}
+
 func placementRefusal(status int, message string) error {
 	return fmt.Errorf("failed to get placements: %w", &flaps.FlapsError{
 		ResponseStatusCode: status, OriginalError: errors.New(message),
@@ -1088,7 +1123,9 @@ func placementRefusal(status int, message string) error {
 }
 
 func TestLaunchDeprecatedRegionHeadless(t *testing.T) {
-	refusal := placementRefusal(400, deprecatedCDG)
+	suggested := deprecatedForPlacement + " or choose lhr explicitly"
+	placement := placementAPIError(t, "deprecated_region", suggested)
+	refusal := placementAPIError(t, nil, deprecatedCDG)
 	generic := placementRefusal(400, "Region cdg is deprecated and cannot have new resources provisioned. Please use an alternative region (see `fly platform regions`).")
 	lhr := fly.Region{Code: "lhr", Name: "London"}
 	paid := fly.Region{Code: "lhr", Name: "London", RequiresPaidPlan: true}
@@ -1101,6 +1138,14 @@ func TestLaunchDeprecatedRegionHeadless(t *testing.T) {
 		count    int
 		wantHint bool
 	}{
+		{"placement suggestion", placement, "lhr", lhr, false, 2, true},
+		{"placement without suggestion", placementAPIError(t, "deprecated_region", deprecatedForPlacement), "any", lhr, false, 2, true},
+		{"invalid suggestion", placementAPIError(t, "deprecated_region", suggested+"!"), "", lhr, false, 0, false},
+		{"conflicting status", placementAPIError(t, "invalid_region", deprecatedCDG), "", lhr, false, 0, false},
+		{"malformed status", placementAPIError(t, 42, deprecatedCDG), "", lhr, false, 0, false},
+		{"unrelated status", placementAPIError(t, "placement_region_limit", suggested), "", lhr, false, 0, false},
+		{"missing status", placementAPIError(t, nil, suggested), "", lhr, false, 0, false},
+		{"joined placement failure", errors.Join(placement, errors.New("lookup failed")), "", lhr, false, 0, false},
 		{"suggested region", refusal, "lhr", lhr, false, 2, true},
 		{"no suggestion", generic, "any", lhr, false, 2, true},
 		{"paid plan", refusal, "lhr", paid, true, 2, true},

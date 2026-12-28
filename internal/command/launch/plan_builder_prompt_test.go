@@ -280,12 +280,12 @@ func TestPostgresRegionSwitch(t *testing.T) {
 	}
 }
 
-func refuseCDG(ctx context.Context) {
+func refuseCDG(ctx context.Context, refusal error) {
 	client := flapsutil.ClientFromContext(ctx).(*mock.FlapsClient)
 	place := client.GetPlacementsFunc
 	client.GetPlacementsFunc = func(ctx context.Context, req *flaps.GetPlacementsRequest) ([]flaps.RegionPlacement, error) {
 		if req.Region == "cdg" {
-			return nil, placementRefusal(400, deprecatedCDG)
+			return nil, refusal
 		}
 
 		return place(ctx, req)
@@ -293,6 +293,7 @@ func refuseCDG(ctx context.Context) {
 }
 
 func TestLaunchDeprecatedRegionChoice(t *testing.T) {
+	refusal := placementAPIError(t, "deprecated_region", deprecatedForPlacement+" or choose lhr explicitly")
 	for _, tc := range []struct {
 		name, keys string
 		fromConfig bool
@@ -316,7 +317,7 @@ func TestLaunchDeprecatedRegionChoice(t *testing.T) {
 				args = []string{"--copy-config"}
 			}
 			ctx, _, _ := env.launchContext(t, dir, append(args, "--no-deploy")...)
-			refuseCDG(ctx)
+			refuseCDG(ctx, refusal)
 			ios, out, _ := mock.PromptIO(tc.keys)
 			ctx = iostreams.NewContext(ctx, ios)
 			problems := &recoverableErrorBuilder{canEnterUi: launchUiAvailable(ctx)}
@@ -355,7 +356,7 @@ func TestLaunchDeprecatedRegionIncompletePlan(t *testing.T) {
 			writeFiles(t, dir, dockerfileApp)
 			t.Chdir(dir)
 			ctx, _, _ := env.launchContext(t, dir, "--name", name, "--region", "cdg")
-			refuseCDG(ctx)
+			refuseCDG(ctx, placementRefusal(400, deprecatedCDG))
 			ios := iostreams.FromContext(ctx)
 			ios.SetStdinTTY(true)
 			ios.SetStdoutTTY(true)
@@ -384,7 +385,7 @@ func TestDeprecatedRegionDeployOverride(t *testing.T) {
 		t.Run(primary, func(t *testing.T) {
 			env := newManifestEnv()
 			ctx, _, _ := env.launchContext(t, t.TempDir(), "--region", "cdg", "--primary-region", primary)
-			refuseCDG(ctx)
+			refuseCDG(ctx, placementRefusal(400, deprecatedCDG))
 			ios, out, _ := mock.PromptIO("y\r")
 			ctx = iostreams.NewContext(ctx, ios)
 			region, _, err := determineRegion(ctx, appconfig.NewConfig(), &env.org, nil, true)
