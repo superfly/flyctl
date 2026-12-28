@@ -153,6 +153,19 @@ func isDepotTLSResetTimeout(err error) bool {
 			strings.HasSuffix(message, `: wsarecv: An existing connection was forcibly closed by the remote host."`))
 }
 
+// The provisioning deadline and the handshake deadline are distinct. Match
+// the original ListWorkers status without the text added by error wrappers.
+func isDepotTLSHandshakeDeadline(err error) bool {
+	var rpcErr interface{ GRPCStatus() *status.Status }
+	if !errors.Is(err, context.DeadlineExceeded) || !errors.As(err, &rpcErr) {
+		return false
+	}
+	st := rpcErr.GRPCStatus()
+
+	return st.Code() == codes.Unavailable &&
+		st.Message() == `connection error: desc = "transport: authentication handshake failed: context deadline exceeded"`
+}
+
 func isDepotUnknownAuthorityHandshake(err error) bool {
 	if err == nil {
 		return false

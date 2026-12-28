@@ -171,6 +171,7 @@ func (b *namedImageBuilder) Run(ctx context.Context, factory *dockerClientFactor
 
 func TestDepotFallback(t *testing.T) {
 	workerDeadline := &depotFallbackError{err: errDepotWorkerDeadline}
+	tlsTimeout := &depotFallbackError{err: errors.Join(context.DeadlineExceeded, status.Error(codes.Unavailable, depotHandshakeDeadlineMessage))}
 	reset := status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: read tcp 127.0.0.1:1234->127.0.0.1:443: read: connection reset by peer"`)
 	resetTimeout := &depotFallbackError{err: errors.Join(context.DeadlineExceeded, reset)}
 	handshakeEOF := &depotFallbackError{err: status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: EOF"`)}
@@ -184,6 +185,10 @@ func TestDepotFallback(t *testing.T) {
 		wantDocker bool
 		dockerErr  error
 	}{
+		{name: "TLS handshake deadline", depotErr: tlsTimeout, wantDocker: true},
+		{name: "Docker fails after TLS handshake deadline", depotErr: tlsTimeout, wantDocker: true, dockerErr: dockerErr},
+		{name: "explicit Depot after TLS handshake deadline", depotErr: tlsTimeout, explicit: true},
+		{name: "caller canceled after TLS handshake deadline", depotErr: tlsTimeout, cancel: true},
 		{name: "TLS reset timeout", depotErr: resetTimeout, wantDocker: true},
 		{name: "explicit Depot after TLS resets", depotErr: resetTimeout, explicit: true},
 		{name: "caller canceled after TLS resets", depotErr: resetTimeout, cancel: true},
@@ -232,7 +237,7 @@ func TestDepotFallback(t *testing.T) {
 				return
 			}
 			require.Equal(t, 1, dockerRuns)
-			if tc.depotErr == resetTimeout {
+			if tc.depotErr == resetTimeout || tc.depotErr == tlsTimeout {
 				require.True(t, resolver.depotFallback.usingDocker(), "a transport retry must stay on Docker and preserve the shared builder")
 			}
 			require.Contains(t, stderr.String(), "retrying with a Docker builder")
