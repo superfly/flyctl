@@ -1,8 +1,10 @@
 package appconfig
 
 import (
+	"strings"
 	"testing"
 
+	"github.com/google/shlex"
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/flyctl/internal/machine"
@@ -49,6 +51,20 @@ func TestQuotePosixWords(t *testing.T) {
 	for _, tc := range tests {
 		result := quotePosixWords(tc.input)
 		require.EqualValues(t, tc.expected, result)
+	}
+}
+
+// The saved command is split with shlex again on the next deploy.
+func TestQuotePosixWordsRoundTrip(t *testing.T) {
+	for _, words := range [][]string{
+		{"sh", "-c", "echo 'hello world'"},
+		{"echo", "it's"},
+		{"sh", "-c", `echo "$HOME" 'a\b'`},
+		{"redis-server", "--save", "", "--appendonly", "yes"},
+	} {
+		got, err := shlex.Split(strings.Join(quotePosixWords(words), " "))
+		require.NoError(t, err)
+		require.Equal(t, words, got)
 	}
 }
 
