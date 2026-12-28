@@ -110,6 +110,7 @@ func TestGroupLaunchOutcome(t *testing.T) {
 		"canary removal slow", "canary removal recovered", "canary removal missing", "canary removal stuck", "canary removal canceled",
 		"canary removal changed", "canary removal other attempt", "canary removal unreachable", "canary removal hook", "canary removal stalled read",
 		"canary removal clone", "canary removal missing marker", "canary removal conflicting version", "canary removal stopped",
+		"canary removal legacy", "canary removal legacy changed", "canary removal missing instance",
 		"canary delayed", "canary gateway", "canary rejected", "canary sibling rejection", "canary clone", "canary marker", "canary cleanup error", "canary failed check", "canary canceled", "canary failed", "canary lost lease", "canary expired lease", "canary pending", "canary slow start", "canary changed under lease",
 	} {
 		t.Run(tc, func(t *testing.T) {
@@ -378,7 +379,10 @@ func TestGroupLaunchOutcome(t *testing.T) {
 							confirmations++
 							m.State = fly.MachineStateDestroyed
 							switch tc {
-							case "canary removal slow", "canary removal recovered":
+							case "canary removal slow", "canary removal recovered", "canary removal legacy":
+								if tc == "canary removal legacy" {
+									m.Version = ""
+								}
 								if time.Since(removing) < 18*time.Second {
 									m.State = fly.MachineStateDestroying
 								}
@@ -392,6 +396,10 @@ func TestGroupLaunchOutcome(t *testing.T) {
 								m.Version, m.InstanceID = "v2", "v2"
 							case "canary removal conflicting version":
 								m.Version = "other"
+							case "canary removal legacy changed":
+								m.Version, m.InstanceID = "", "v2"
+							case "canary removal missing instance":
+								m.InstanceID = ""
 							case "canary removal clone":
 								m.ID = "other"
 							case "canary removal stopped":
@@ -531,7 +539,7 @@ func TestGroupLaunchOutcome(t *testing.T) {
 						require.Zero(t, grants)
 					}
 					switch tc {
-					case "canary removal slow", "canary removal recovered":
+					case "canary removal slow", "canary removal recovered", "canary removal legacy":
 						require.NoError(t, err)
 						require.GreaterOrEqual(t, time.Since(removing), 18*time.Second)
 						require.Zero(t, releases)

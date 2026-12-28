@@ -376,7 +376,7 @@ func (md *machineDeployment) confirmCanaryDestroyed(ctx context.Context, m *fly.
 			return false
 		}
 		if current.ID != m.ID || current.Name != m.Name || current.ImageRef.Labels["fly.pg-manager"] != "" ||
-			current.InstanceID != m.InstanceID || current.Version != m.InstanceID ||
+			current.InstanceID != m.InstanceID || (current.Version != "" && current.Version != m.InstanceID) ||
 			current.Config == nil || !maps.Equal(current.Config.Metadata, m.Config.Metadata) {
 			return false
 		}
