@@ -443,14 +443,12 @@ func stateFromManifest(ctx context.Context, m LaunchManifest, optionalCache *pla
 		return nil, err
 	}
 	planStep := plan.GetPlanStep(ctx)
-	input := flag.GetAppConfigFilePath(ctx)
-	configPath := launchConfigPath(ctx, workingDir, input)
-	var dest *absoluteConfig
-	if (planStep == "" || planStep == "generate") && filepath.IsAbs(input) {
-		dest, err = checkAbsoluteConfig(workingDir, input, configPath)
-		if err != nil {
-			return nil, err
-		}
+	configPath := filepath.Join(workingDir, appconfig.DefaultConfigFileName)
+	dest, err := launchConfigDestination(ctx, workingDir)
+	if err != nil {
+		return nil, err
+	}
+	if dest != nil {
 		// Use the same resolved file for validation, deploy and its -c hint.
 		configPath = filepath.Join(workingDir, dest.name)
 	}
@@ -559,7 +557,7 @@ func stateFromManifest(ctx context.Context, m LaunchManifest, optionalCache *pla
 		originalCompute: originalCompute,
 		workingDir:      workingDir,
 		configPath:      configPath,
-		absoluteConfig:  dest,
+		configDest:      dest,
 		LaunchManifest: LaunchManifest{
 			m.Plan,
 			m.PlanSource,

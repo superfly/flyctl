@@ -53,9 +53,9 @@ type LaunchManifest struct {
 }
 
 type launchState struct {
-	workingDir     string
-	configPath     string
-	absoluteConfig *absoluteConfig
+	workingDir string
+	configPath string
+	configDest *configDestination
 	LaunchManifest
 	env map[string]string
 	planBuildCache

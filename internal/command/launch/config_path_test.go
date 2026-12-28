@@ -15,15 +15,37 @@ import (
 	"github.com/superfly/flyctl/internal/state"
 )
 
-// Run launch from outside --path. A successful exit alone isn't enough:
-// joining --path to an absolute -c can silently write a second config.
+// Exercise the CLI config loader and the launch workflow with fake services.
+func (e *manifestEnv) launchWithConfig(t *testing.T, dir string, args ...string) (string, string, error) {
+	t.Helper()
+	cwd, err := os.Getwd()
+	require.NoError(t, err)
+	args = append(args, "--no-deploy", "--yes", "--name", "new-app", "--org", "personal")
+	ctx, out, stderr := e.launchContext(t, dir, args...)
+	ctx = state.WithWorkingDirectory(ctx, cwd)
+	ctx = config.NewContext(ctx, &config.Config{Tokens: tokens.Parse("test-token")})
+	ctx = logger.NewContext(ctx, logger.New(stderr, logger.Info, false))
+	t.Setenv("FLY_TRACE_COLLECTOR_URL", "127.0.0.1")
+	ctx, err = command.LoadAppConfigIfPresent(ctx)
+	require.NoError(t, err)
+	err = run(ctx)
+
+	return out.String(), stderr.String(), err
+}
+
+// A successful exit alone isn't enough: joining --path to an absolute -c
+// can silently write a second config.
 func TestLaunchConfigPath(t *testing.T) {
 	for _, tc := range []struct {
 		name, input, output, format, wantErr string
 	}{
 		{"nested", "app/conf/dev.toml", "conf/dev.toml", "", ""},
 		{"symlink parent", "app/conf/dev.toml", "conf/dev.toml", "", ""},
-		{"relative template", "conf/dev.toml", "conf/dev.toml", "", ""},
+		{"relative template", "new/conf/dev.toml", "new/conf/dev.toml", "", ""},
+		{"template collision", "dev.toml", "dev.toml", "", "already exists"},
+		{"relative in place", "app/conf/dev.toml", "conf/dev.toml", "", ""},
+		{"relative conversion", "app/conf/dev.toml", "conf/dev.json", "--json", ""},
+		{"relative collision", "app/conf/dev.toml", "conf/dev.yaml", "--yaml", "already exists"},
 		{"no extension", "app/conf/dev", "conf/dev", "", ""},
 		{"convert", "app/conf/dev.toml", "conf/dev.json", "--json", ""},
 		{"outside", "app-other/dev.toml", "", "", "outside"},
@@ -46,8 +68,14 @@ func TestLaunchConfigPath(t *testing.T) {
 
 			arg := input
 			switch tc.name {
-			case "relative template":
+			case "relative template", "template collision":
 				arg = tc.input
+			case "relative in place":
+				t.Chdir(dir)
+				arg = "../app/conf/dev.toml"
+			case "relative conversion", "relative collision":
+				t.Chdir(dir)
+				arg = "./conf/dev.toml"
 			case "symlink parent":
 				if runtime.GOOS == "windows" {
 					t.Skip("Windows cleans .. before resolving links")
@@ -58,18 +86,11 @@ func TestLaunchConfigPath(t *testing.T) {
 			}
 
 			env := newManifestEnv()
-			args := []string{"-c", arg, "--no-deploy", "--yes", "--name", "new-app", "--org", "personal"}
+			args := []string{"-c", arg}
 			if tc.format != "" {
 				args = append(args, tc.format)
 			}
-			ctx, out, stderr := env.launchContext(t, dir, args...)
-			ctx = state.WithWorkingDirectory(ctx, root)
-			ctx = config.NewContext(ctx, &config.Config{Tokens: tokens.Parse("test-token")})
-			ctx = logger.NewContext(ctx, logger.New(stderr, logger.Info, false))
-			t.Setenv("FLY_TRACE_COLLECTOR_URL", "127.0.0.1")
-			ctx, err := command.LoadAppConfigIfPresent(ctx)
-			require.NoError(t, err)
-			err = run(ctx)
+			out, stderr, err := env.launchWithConfig(t, dir, args...)
 
 			for _, name := range []string{"fly.toml", "dev.toml", "conf/dev.yaml"} {
 				data, err := os.ReadFile(filepath.Join(dir, name))
@@ -94,28 +115,96 @@ func TestLaunchConfigPath(t *testing.T) {
 			require.Equal(t, "new-app", written.AppName)
 			require.Equal(t, "yes", written.Env["KEPT"])
 			require.NoFileExists(t, filepath.Join(dir, output))
-			if filepath.IsAbs(arg) {
-				require.Contains(t, out.String(), "Wrote config file "+output)
-				require.Contains(t, out.String(), "with -c "+filepath.FromSlash(tc.output))
-			}
-			require.Contains(t, stderr.String(), "Validating "+output)
+			require.Contains(t, out, "Wrote config file "+output)
+			require.Contains(t, out, "with -c "+filepath.FromSlash(tc.output))
+			require.Contains(t, stderr, "Validating "+output)
 		})
 	}
 }
 
-func TestAbsoluteConfigChangedDuringLaunch(t *testing.T) {
-	for _, name := range []string{"dev.toml", "dev.yaml"} {
-		t.Run(name, func(t *testing.T) {
+func TestLaunchConfigConversionCollision(t *testing.T) {
+	for _, tc := range []struct {
+		input, output string
+		args          []string
+	}{
+		{"conf/dev.toml", "conf/dev.json", []string{"--config", "conf/dev.toml", "--json"}},
+		{"fly.toml", "fly.json", []string{"--copy-config", "--json"}},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Chdir(dir)
+			writeFiles(t, dir, dockerfileApp)
+			const original = "app = 'old'\n"
+			files := map[string]string{tc.input: original, tc.output: "unrelated"}
+			writeFiles(t, dir, files)
+
+			env := newManifestEnv()
+			out, _, err := env.launchWithConfig(t, dir, tc.args...)
+			require.ErrorContains(t, err, "already exists")
+			require.Empty(t, env.created)
+			require.NotContains(t, out, "Wrote config file")
+			for name, want := range files {
+				data, err := os.ReadFile(name)
+				require.NoError(t, err)
+				require.Equal(t, want, string(data))
+			}
+		})
+	}
+}
+
+func TestLaunchSavedManifestDoesNotReplaceDiscoveredConfig(t *testing.T) {
+	dir := t.TempDir()
+	t.Chdir(dir)
+	writeFiles(t, dir, dockerfileApp)
+	env := newManifestEnv()
+	manifest, _, err := env.launchWithConfig(t, dir, "--manifest")
+	require.NoError(t, err)
+	const other = `{"app":"other-app"}`
+	writeFiles(t, dir, map[string]string{"plan.json": manifest, "fly.json": other})
+
+	_, _, err = env.launchWithConfig(t, dir, "--from-manifest", "plan.json", "--json")
+	require.ErrorContains(t, err, "already exists")
+	require.Empty(t, env.created)
+	data, err := os.ReadFile("fly.json")
+	require.NoError(t, err)
+	require.Equal(t, other, string(data))
+}
+
+func TestLaunchDoesNotOverwriteHardLinkedTemplate(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	dir := filepath.Join(root, "app")
+	writeFiles(t, dir, dockerfileApp)
+	const original = "app = 'old'\n"
+	writeFiles(t, root, map[string]string{"dev.toml": original})
+	require.NoError(t, os.Link("dev.toml", filepath.Join(dir, "dev.toml")))
+
+	env := newManifestEnv()
+	_, _, err := env.launchWithConfig(t, dir, "-c", "dev.toml")
+	require.ErrorContains(t, err, "already exists")
+	require.Empty(t, env.created)
+	data, err := os.ReadFile("dev.toml")
+	require.NoError(t, err)
+	require.Equal(t, original, string(data))
+}
+
+func TestConfigChangedDuringLaunch(t *testing.T) {
+	for _, change := range []string{"replaced", "edited", "created"} {
+		t.Run(change, func(t *testing.T) {
 			dir := t.TempDir()
 			writeFiles(t, dir, map[string]string{"dev.toml": "original"})
-			input, output := filepath.Join(dir, "dev.toml"), filepath.Join(dir, name)
-			dest, err := checkAbsoluteConfig(dir, input, output)
+			input := filepath.Join(dir, "dev.toml")
+			output := input
+			if change == "created" {
+				output = filepath.Join(dir, "dev.yaml")
+			}
+			dest, err := checkConfigDestination(dir, input, output)
 			require.NoError(t, err)
 
-			if input == output {
+			if change == "replaced" {
 				require.NoError(t, os.Rename(input, input+".saved"))
 			}
-			writeFiles(t, dir, map[string]string{name: "unrelated"})
+			require.NoError(t, os.WriteFile(output, []byte("unrelated"), 0o600))
 			require.Error(t, dest.write([]byte("new config")))
 			data, err := os.ReadFile(output)
 			require.NoError(t, err)

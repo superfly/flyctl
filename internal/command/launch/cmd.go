@@ -63,9 +63,12 @@ it out.
 --path sets the directory to scan and to write fly.toml in. An existing
 fly.toml is looked for only in the working directory (or at --config), so
 one in a different --path directory is overwritten without asking, and the
-image is still built from the working directory. An absolute --config must
-be inside the launch directory. To use a template from elsewhere, copy it
-there first and pass the copy to --config.
+image is still built from the working directory.
+
+A relative --config is read from the working directory and written under
+--path. An absolute --config must be inside the launch directory. Launch
+can update that config in place, but won't overwrite a different file when
+copying it or changing formats with --json or --yaml.
 
 If a fly.toml already exists, you're asked whether to launch with it; with
 --yes or without a terminal, pass --copy-config to use it or
