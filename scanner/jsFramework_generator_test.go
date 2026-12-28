@@ -322,22 +322,28 @@ if [ "$tool" = npx ]; then echo 'FROM scratch' > Dockerfile; fi
 		pnpm     = "pnpm view @flydotio/dockerfile@latest --json\npnpm add -D @flydotio/dockerfile@2.0.0\n"
 		npm      = "npm view @flydotio/dockerfile@latest --json\nnpm install --save-dev @flydotio/dockerfile@2.0.0\n"
 		run      = "npx @flydotio/dockerfile@2.0.0\n"
+		direct   = "npm view @flydotio/dockerfile@latest --json\nnpx --yes @flydotio/dockerfile@2.0.0\n"
 		declared = `"packageManager":"pnpm@10.0.0",`
-		member   = declared + `"dependencies":{"lib":"workspace:*"},`
+		sibling  = `"dependencies":{"lib":"workspace:*"},`
+		member   = declared + sibling
 	)
 	for _, tc := range []struct {
-		name, fields, lock, want string
-		workspaceAdvice, failAdd bool
+		name, fields, lock, want        string
+		clean, workspaceAdvice, failAdd bool
 	}{
-		{"member with sibling", member, "", pnpm + run, true, false},
-		{"member with pinned generator", member + `"devDependencies":{"@flydotio/dockerfile":"2.0.0"},`, "", "npm view @flydotio/dockerfile@2.0.0 --json\n" + run, true, false},
-		{"self-contained member", `"packageManager":"pnpm@10.0.0+sha512.abc",`, "", pnpm + run, false, false},
-		{"no declaration", "", "", npm + run, false, false},
-		{"invalid version", `"packageManager":"pnpm@bad",`, "", npm + run, false, false},
-		{"local npm lock", declared, "package-lock.json", npm + run, false, false},
-		{"npm shrinkwrap", declared, "npm-shrinkwrap.json", npm + run, false, false},
-		{"workspace root", declared, "pnpm-workspace.yaml", strings.Replace(pnpm, "add -D", "add -w -D", 1) + run, false, false},
-		{"pnpm refused install", declared, "", pnpm, false, true},
+		{name: "member with sibling", fields: member, want: pnpm + run, workspaceAdvice: true},
+		{name: "clean member", fields: member, clean: true, want: direct, workspaceAdvice: true},
+		{name: "local pnpm lock", fields: sibling, lock: "pnpm-lock.yaml", want: pnpm + run, workspaceAdvice: true},
+		{name: "clean with local pnpm lock", fields: sibling, lock: "pnpm-lock.yaml", clean: true, want: direct, workspaceAdvice: true},
+		{name: "member with pinned generator", fields: member + `"devDependencies":{"@flydotio/dockerfile":"2.0.0"},`, want: "npm view @flydotio/dockerfile@2.0.0 --json\n" + run, workspaceAdvice: true},
+		{name: "self-contained member", fields: `"packageManager":"pnpm@10.0.0+sha512.abc",`, want: pnpm + run},
+		{name: "self-contained with local pnpm lock", lock: "pnpm-lock.yaml", clean: true, want: direct},
+		{name: "no declaration", fields: sibling, want: npm + run},
+		{name: "invalid version", fields: `"packageManager":"pnpm@bad",`, want: npm + run},
+		{name: "local npm lock", fields: member, lock: "package-lock.json", want: npm + run},
+		{name: "npm shrinkwrap", fields: declared, lock: "npm-shrinkwrap.json", want: npm + run},
+		{name: "workspace root", fields: member, lock: "pnpm-workspace.yaml", want: strings.Replace(pnpm, "add -D", "add -w -D", 1) + run, workspaceAdvice: true},
+		{name: "pnpm refused install", fields: declared, want: pnpm, failAdd: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Chdir(t.TempDir())
@@ -346,8 +352,11 @@ if [ "$tool" = npx ]; then echo 'FROM scratch' > Dockerfile; fi
 			}
 			write("pnpm-workspace.yaml", "packages: ['web']\n")
 			write("pnpm-lock.yaml", "")
-			require.NoError(t, os.MkdirAll("web/node_modules", 0o755))
+			require.NoError(t, os.Mkdir("web", 0o755))
 			t.Chdir("web")
+			if !tc.clean {
+				require.NoError(t, os.Mkdir("node_modules", 0o755))
+			}
 			write("package.json", `{`+tc.fields+`"scripts":{"start":"node app.js"}}`)
 			if tc.lock != "" {
 				write(tc.lock, "")

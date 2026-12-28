@@ -462,26 +462,27 @@ func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchP
 	newDockerfile := errors.Is(err, fs.ErrNotExist)
 	if newDockerfile || srcInfo.DatabaseDesired == DatabaseKindSqlite || srcInfo.DatabaseDesired == DatabaseKindPostgres {
 		var args []string
-		var needsWorkspace bool
 
 		// add --skip flag if Dockerfile already exists
 		if err == nil {
 			flags = append([]string{"--skip"}, flags...)
 		}
 
-		pnpmLock := absFileExists("pnpm-lock.yaml")
+		// A clean checkout runs the generator with npx regardless of the
+		// package manager the app uses.
+		bunLock := absFileExists("bun.lockb")
+		usesPNPM := !bunLock && (absFileExists("pnpm-lock.yaml") || useDeclaredPNPM(packageJson))
 		_, err = os.Stat("node_modules")
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
 			args = []string{"npx", "--yes"}
-		case absFileExists("bun.lockb"):
+		case bunLock:
 			args = []string{"bun", "add", "-d"}
-		case pnpmLock || useDeclaredPNPM(packageJson):
+		case usesPNPM:
 			args = []string{"pnpm", "add", "-D"}
 			if absFileExists("pnpm-workspace.yaml") {
 				args = []string{"pnpm", "add", "-w", "-D"}
 			}
-			needsWorkspace = newDockerfile && !pnpmLock && hasWorkspaceDependency(packageJson)
 		case absFileExists("yarn.lock"):
 			args = []string{"yarn", "add", "--dev"}
 		default:
@@ -586,8 +587,8 @@ func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchP
 			}
 		}
 
-		// Installing with pnpm doesn't put sibling packages in the build context.
-		if needsWorkspace && !srcInfo.SkipDeploy {
+		// Even a local lockfile can link to packages outside the build context.
+		if newDockerfile && usesPNPM && !srcInfo.SkipDeploy && hasWorkspaceDependency(packageJson) {
 			srcInfo.Notice = "This app uses workspace: dependencies. Check that the Dockerfile installs them with pnpm and includes the required workspace packages."
 			srcInfo.DeployDocs = "Run 'fly deploy' from the workspace root with --config and --dockerfile pointing to this app's files."
 		}
