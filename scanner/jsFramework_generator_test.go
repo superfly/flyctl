@@ -323,12 +323,14 @@ if [ "$tool" = npx ]; then echo 'FROM scratch' > Dockerfile; fi
 		npm      = "npm view @flydotio/dockerfile@latest --json\nnpm install --save-dev @flydotio/dockerfile@2.0.0\n"
 		run      = "npx @flydotio/dockerfile@2.0.0\n"
 		declared = `"packageManager":"pnpm@10.0.0",`
+		member   = declared + `"dependencies":{"lib":"workspace:*"},`
 	)
 	for _, tc := range []struct {
 		name, fields, lock, want string
 		workspaceAdvice, failAdd bool
 	}{
-		{"member with sibling", declared + `"dependencies":{"lib":"workspace:*"},`, "", pnpm + run, true, false},
+		{"member with sibling", member, "", pnpm + run, true, false},
+		{"member with pinned generator", member + `"devDependencies":{"@flydotio/dockerfile":"2.0.0"},`, "", "npm view @flydotio/dockerfile@2.0.0 --json\n" + run, true, false},
 		{"self-contained member", `"packageManager":"pnpm@10.0.0+sha512.abc",`, "", pnpm + run, false, false},
 		{"no declaration", "", "", npm + run, false, false},
 		{"invalid version", `"packageManager":"pnpm@bad",`, "", npm + run, false, false},

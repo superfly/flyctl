@@ -587,7 +587,7 @@ func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchP
 		}
 
 		// Installing with pnpm doesn't put sibling packages in the build context.
-		if needsWorkspace && declared == "" && !srcInfo.SkipDeploy {
+		if needsWorkspace && !srcInfo.SkipDeploy {
 			srcInfo.Notice = "This app uses workspace: dependencies. Check that the Dockerfile installs them with pnpm and includes the required workspace packages."
 			srcInfo.DeployDocs = "Run 'fly deploy' from the workspace root with --config and --dockerfile pointing to this app's files."
 		}
