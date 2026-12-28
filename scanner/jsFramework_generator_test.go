@@ -379,6 +379,7 @@ if [ "$tool" = npx ]; then echo 'FROM scratch' > Dockerfile; fi
 			require.Equal(t, tc.want, string(calls))
 			require.False(t, info.SkipDeploy)
 			require.Equal(t, tc.workspaceAdvice, strings.Contains(info.Notice, "workspace:"))
+			require.Equal(t, tc.workspaceAdvice, info.DeployFromWorkspaceRoot)
 			if tc.workspaceAdvice {
 				require.Contains(t, info.DeployDocs, "workspace root")
 			}

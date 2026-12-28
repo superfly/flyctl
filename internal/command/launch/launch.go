@@ -20,7 +20,6 @@ import (
 	"github.com/superfly/flyctl/internal/command/launch/plan"
 	"github.com/superfly/flyctl/internal/command/mpg"
 	"github.com/superfly/flyctl/internal/flag"
-	"github.com/superfly/flyctl/internal/flag/flagnames"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/haikunator"
@@ -210,23 +209,7 @@ func (state *launchState) Launch(ctx context.Context) (err error) {
 		}
 	}
 
-	// Finally write application configuration to fly.toml
-	configDir, configFile := filepath.Split(state.configPath)
-	configFileOverride := flag.GetString(ctx, flagnames.AppConfigFilePath)
-	if configFileOverride != "" {
-		configFile = configFileOverride
-	}
-
-	// Resolve config format flags if applicable
-	if flag.GetBool(ctx, "json") {
-		configFile = strings.TrimSuffix(configFile, filepath.Ext(configFile)) + ".json"
-	} else if flag.GetBool(ctx, "yaml") {
-		configFile = strings.TrimSuffix(configFile, filepath.Ext(configFile)) + ".yaml"
-	}
-
-	configPath := filepath.Join(configDir, configFile)
-	state.appConfig.SetConfigFilePath(configPath)
-	if err := state.appConfig.WriteToDisk(ctx, configPath); err != nil {
+	if err := state.writeConfig(ctx); err != nil {
 		return err
 	}
 
@@ -249,7 +232,12 @@ func (state *launchState) Launch(ctx context.Context) (err error) {
 	}
 
 	if dbErr != nil {
-		return fmt.Errorf("app %s was created, but provisioning failed:\n%w\n`fly deploy` won't retry these provisioning steps. Finish them before running %s, or run it now to deploy without them.", state.Plan.AppName, dbErr, deployHint(state.workingDir, configPath))
+		hint := "Run " + deployHint(state.workingDir, state.configPath)
+		if state.sourceInfo != nil && state.sourceInfo.DeployFromWorkspaceRoot {
+			hint = state.workspaceDeployHint()
+		}
+
+		return fmt.Errorf("app %s was created, but provisioning failed:\n%w\n`fly deploy` won't retry these provisioning steps. Finish them before deploying, or deploy now without them.\n%s", state.Plan.AppName, dbErr, hint)
 	}
 
 	if state.sourceInfo != nil {
@@ -696,7 +684,7 @@ func deployHint(workingDir, configPath string) string {
 		if err != nil {
 			rel = config
 		}
-		hint += " with -c " + rel
+		hint += configHint(rel)
 	}
 
 	return hint

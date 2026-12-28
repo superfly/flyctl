@@ -438,6 +438,21 @@ func stateFromManifest(ctx context.Context, m LaunchManifest, optionalCache *pla
 		}
 	}
 
+	workingDir, err := filepath.Abs(flag.GetString(ctx, "path"))
+	if err != nil {
+		return nil, err
+	}
+	planStep := plan.GetPlanStep(ctx)
+	configPath := filepath.Join(workingDir, appconfig.DefaultConfigFileName)
+	dest, err := launchConfigDestination(ctx, workingDir)
+	if err != nil {
+		return nil, err
+	}
+	if dest != nil {
+		// Use the same resolved file for validation, deploy and its -c hint.
+		configPath = dest.path
+	}
+
 	// A tentative directory name can still redirect the user to deploy.
 	// Let deploy provision the builder on demand for those launches.
 	tentative := optionalCache != nil && optionalCache.tentativeAppName
@@ -498,13 +513,6 @@ func stateFromManifest(ctx context.Context, m LaunchManifest, optionalCache *pla
 		}
 	}
 
-	workingDir := flag.GetString(ctx, "path")
-	if absDir, err := filepath.Abs(workingDir); err == nil {
-		workingDir = absDir
-	}
-	configPath := filepath.Join(workingDir, appconfig.DefaultConfigFileName)
-
-	planStep := plan.GetPlanStep(ctx)
 	if planStep == "" || planStep == "create" {
 		fmt.Fprintln(io.Out, "Creating app in", workingDir)
 	}
@@ -549,6 +557,7 @@ func stateFromManifest(ctx context.Context, m LaunchManifest, optionalCache *pla
 		originalCompute: originalCompute,
 		workingDir:      workingDir,
 		configPath:      configPath,
+		configDest:      dest,
 		LaunchManifest: LaunchManifest{
 			m.Plan,
 			m.PlanSource,

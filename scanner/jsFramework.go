@@ -590,6 +590,7 @@ func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchP
 		// Even a local lockfile can link to packages outside the build context.
 		if newDockerfile && usesPNPM && !srcInfo.SkipDeploy && hasWorkspaceDependency(packageJson) {
 			srcInfo.Notice = "This app uses workspace: dependencies. Check that the Dockerfile installs them with pnpm and includes the required workspace packages."
+			srcInfo.DeployFromWorkspaceRoot = true
 			srcInfo.DeployDocs = "Run 'fly deploy' from the workspace root with --config and --dockerfile pointing to this app's files."
 		}
 	}
