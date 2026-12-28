@@ -116,9 +116,75 @@ func TestLaunchConfigPath(t *testing.T) {
 			require.Equal(t, "yes", written.Env["KEPT"])
 			require.NoFileExists(t, filepath.Join(dir, output))
 			require.Contains(t, out, "Wrote config file "+output)
-			require.Contains(t, out, "with -c "+filepath.FromSlash(tc.output))
+			require.Contains(t, out, "\nSet `--config` to "+filepath.FromSlash(tc.output))
 			require.Contains(t, stderr, "Validating "+output)
 		})
+	}
+}
+
+// --image needs no source tree. The output directory, including --path
+// itself, may be missing until launch writes the config.
+func TestLaunchNewConfigDirectory(t *testing.T) {
+	for _, tc := range []struct {
+		name, output string
+		args         []string
+	}{
+		{"default", "fly.toml", nil},
+		{"json", "fly.json", []string{"--json"}},
+		{"yaml", "fly.yaml", []string{"--yaml"}},
+		{"template", "conf/dev.toml", []string{"-c", "conf/dev.toml"}},
+		{"template with dot dot", "conf/dev.toml", []string{"-c", "conf/unused/../dev.toml"}},
+		{"converted template", "conf/dev.json", []string{"--config", "conf/dev.toml", "--json"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Chdir(root)
+			dir := filepath.Join(root, "new", "app")
+			const original = "app = 'old'\n[env]\nKEPT = 'yes'\n"
+			writeFiles(t, root, map[string]string{"conf/dev.toml": original})
+			require.NoError(t, os.Mkdir("conf/unused", 0o755))
+
+			env := newManifestEnv()
+			_, _, err := env.launchWithConfig(t, dir, append(tc.args, "--image", "nginx")...)
+			require.NoError(t, err)
+			require.Len(t, env.created, 1)
+			cfg, err := appconfig.LoadConfig(filepath.Join(dir, tc.output))
+			require.NoError(t, err)
+			require.Equal(t, "new-app", cfg.AppName)
+			require.Equal(t, "nginx", cfg.Build.Image)
+			if filepath.Dir(tc.output) == "conf" {
+				require.Equal(t, "yes", cfg.Env["KEPT"])
+			}
+			data, err := os.ReadFile("conf/dev.toml")
+			require.NoError(t, err)
+			require.Equal(t, original, string(data))
+		})
+	}
+}
+
+func TestLaunchNewDirectoryRedirected(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlinks require privileges on Windows")
+	}
+	for _, exists := range []bool{false, true} {
+		root := t.TempDir()
+		link := filepath.Join(root, "new")
+		dir := filepath.Join(link, "app")
+		if exists {
+			require.NoError(t, os.Mkdir(filepath.Join(root, "original"), 0o755))
+			require.NoError(t, os.Symlink("original", link))
+		}
+		dest, err := checkConfigDestination(dir, "", "fly.json")
+		require.NoError(t, err)
+		require.NoDirExists(t, dir)
+		if exists {
+			require.NoError(t, os.Remove(link))
+		}
+		require.NoError(t, os.Mkdir(filepath.Join(root, "other"), 0o755))
+		require.NoError(t, os.Symlink("other", link))
+		require.Error(t, dest.write([]byte("{}")))
+		require.NoDirExists(t, filepath.Join(root, "other", "app"))
+		require.NoDirExists(t, filepath.Join(root, "original", "app"))
 	}
 }
 
@@ -239,7 +305,7 @@ func TestLaunchDeployHintWithPath(t *testing.T) {
 			if tc.custom {
 				writeFiles(t, dir, map[string]string{"conf/dev.toml": "app = 'my-app'\n"})
 				args = []string{"--config", filepath.Join(dir, "conf", "dev.toml"), "--json"}
-				want += " with -c " + filepath.Join("conf", "dev.json")
+				want += "\nSet `--config` to " + filepath.Join("conf", "dev.json")
 			}
 
 			out, _, err := newManifestEnv().launchWithConfig(t, dir, args...)

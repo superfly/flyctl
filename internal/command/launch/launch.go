@@ -232,12 +232,12 @@ func (state *launchState) Launch(ctx context.Context) (err error) {
 	}
 
 	if dbErr != nil {
-		hint := deployHint(state.workingDir, state.configPath)
+		hint := "Run " + deployHint(state.workingDir, state.configPath)
 		if state.sourceInfo != nil && state.sourceInfo.DeployFromWorkspaceRoot {
-			hint = fmt.Sprintf("`fly deploy` from the workspace root with --config %s and --dockerfile pointing to this app's Dockerfile", state.configPath)
+			hint = state.workspaceDeployHint()
 		}
 
-		return fmt.Errorf("app %s was created, but provisioning failed:\n%w\n`fly deploy` won't retry these provisioning steps. Finish them before running %s, or run it now to deploy without them.", state.Plan.AppName, dbErr, hint)
+		return fmt.Errorf("app %s was created, but provisioning failed:\n%w\n`fly deploy` won't retry these provisioning steps. Finish them before deploying, or deploy now without them.\n%s", state.Plan.AppName, dbErr, hint)
 	}
 
 	if state.sourceInfo != nil {
@@ -684,7 +684,7 @@ func deployHint(workingDir, configPath string) string {
 		if err != nil {
 			rel = config
 		}
-		hint += " with -c " + rel
+		hint += configHint(rel)
 	}
 
 	return hint

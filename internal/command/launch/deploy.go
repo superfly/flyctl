@@ -92,11 +92,11 @@ func (state *launchState) firstDeploy(ctx context.Context) error {
 	// Keep the scanner's setup instructions. A workspace member builds
 	// from the workspace root, so its config path must work from there.
 	hint := deployHint(state.workingDir, state.configPath)
-	if docs := state.sourceInfo.DeployDocs; docs != "" {
+	if state.sourceInfo.DeployFromWorkspaceRoot {
+		fmt.Fprintln(io.Out, state.workspaceDeployHint())
+	} else if docs := state.sourceInfo.DeployDocs; docs != "" {
 		fmt.Fprintln(io.Out, docs)
-		if state.sourceInfo.DeployFromWorkspaceRoot {
-			fmt.Fprintf(io.Out, "Set `--config` to %s\n", state.configPath)
-		} else if hint != "`fly deploy`" {
+		if hint != "`fly deploy`" {
 			fmt.Fprintf(io.Out, "For this app, run %s\n", hint)
 		}
 	} else {
@@ -104,6 +104,15 @@ func (state *launchState) firstDeploy(ctx context.Context) error {
 	}
 
 	return nil
+}
+
+func (state *launchState) workspaceDeployHint() string {
+	return state.sourceInfo.DeployDocs + configHint(state.configPath)
+}
+
+// Show paths separately so shell expansion cannot change a pasted command.
+func configHint(path string) string {
+	return "\nSet `--config` to " + path
 }
 
 func warnUnsavedBuildFlags(ctx context.Context) {

@@ -47,12 +47,13 @@ func launchConfigDestination(ctx context.Context, dir string) (*configDestinatio
 }
 
 type configDestination struct {
-	dir, name string
-	original  fs.FileInfo
+	path               string // the path launch and deploy use
+	dir, name          string // the existing ancestor and the path below it
+	ancestor, original fs.FileInfo
 }
 
 func checkConfigDestination(dir, input, output string) (*configDestination, error) {
-	base, err := filepath.EvalSymlinks(dir)
+	base, _, err := configParent(dir)
 	if err != nil {
 		return nil, err
 	}
@@ -73,17 +74,29 @@ func checkConfigDestination(dir, input, output string) (*configDestination, erro
 	if err != nil {
 		return nil, err
 	}
-	name, err := filepath.Rel(base, filepath.Join(parent, file))
-	if err != nil || !filepath.IsLocal(name) {
+	target := filepath.Join(parent, file)
+	rel, err := filepath.Rel(base, target)
+	if err != nil || !filepath.IsLocal(rel) {
 		return nil, fmt.Errorf("--config %s is outside the launch directory %s. Copy it there and pass the copy to --config", input, dir)
 	}
-	root, err := os.OpenRoot(base)
+
+	// --path itself can be new (for example with --image). Keep the
+	// containment check above relative to the intended app directory,
+	// but anchor filesystem operations at the closest existing parent.
+	name, err := filepath.Rel(existing, target)
+	if err != nil {
+		return nil, err
+	}
+	root, err := os.OpenRoot(existing)
 	if err != nil {
 		return nil, err
 	}
 	defer root.Close()
-
-	dest := &configDestination{dir: base, name: name}
+	ancestor, err := root.Stat(".")
+	if err != nil {
+		return nil, err
+	}
+	dest := &configDestination{path: filepath.Join(dir, rel), dir: existing, name: name, ancestor: ancestor}
 	var source fs.FileInfo
 	if input != "" {
 		source, err = os.Lstat(input)
@@ -138,10 +151,19 @@ func sameConfigPath(input, parent, file string) bool {
 // Probe the closest existing parent now and create the rest only at write time.
 func configParent(dir string) (parent, existing string, err error) {
 	var missing string
+	var retrace bool
 	for {
 		resolved, err := filepath.EvalSymlinks(dir)
 		if err == nil {
-			return filepath.Join(resolved, missing), resolved, nil
+			parent = filepath.Join(resolved, missing)
+			if retrace {
+				// A missing component followed by .. can lead back to
+				// an existing directory. Resolve that path before use.
+				dir, missing, retrace = parent, "", false
+				continue
+			}
+
+			return parent, resolved, nil
 		}
 		if !errors.Is(err, fs.ErrNotExist) {
 			return "", "", err
@@ -153,9 +175,10 @@ func configParent(dir string) (parent, existing string, err error) {
 		}
 		var part string
 		dir, part = filepath.Split(path)
-		if part == "" || part == ".." {
+		if part == "" {
 			return "", "", err
 		}
+		retrace = retrace || part == ".."
 		missing = filepath.Join(part, missing)
 	}
 }
@@ -186,11 +209,30 @@ func (state *launchState) writeConfig(ctx context.Context) error {
 // The launch UI and scanner callbacks can run between checking and writing.
 // Create exclusively or verify the original file before truncating it.
 func (dest *configDestination) write(data []byte) (err error) {
+	// --path may itself go through a link. Don't write the original
+	// tree if the path handed to deploy now points somewhere else.
+	parent, _, err := configParent(filepath.Dir(dest.path))
+	if err != nil {
+		return err
+	}
+	expected := filepath.Join(dest.dir, filepath.Dir(dest.name))
+	if rel, err := filepath.Rel(expected, parent); err != nil || rel != "." {
+		return fmt.Errorf("config directory for %s changed during launch", dest.path)
+	}
+
 	root, err := os.OpenRoot(dest.dir)
 	if err != nil {
 		return err
 	}
 	defer root.Close()
+
+	ancestor, err := root.Stat(".")
+	if err != nil {
+		return err
+	}
+	if !os.SameFile(ancestor, dest.ancestor) {
+		return fmt.Errorf("config directory %s changed during launch", dest.dir)
+	}
 
 	flags := os.O_WRONLY
 	if dest.original == nil {

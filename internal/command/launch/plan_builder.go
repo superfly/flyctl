@@ -450,7 +450,7 @@ func stateFromManifest(ctx context.Context, m LaunchManifest, optionalCache *pla
 	}
 	if dest != nil {
 		// Use the same resolved file for validation, deploy and its -c hint.
-		configPath = filepath.Join(workingDir, dest.name)
+		configPath = dest.path
 	}
 
 	// A tentative directory name can still redirect the user to deploy.

@@ -62,6 +62,13 @@ func TestLaunchStopsBeforeDeployWhenProvisioningFails(t *testing.T) {
 		})
 
 		dir = t.TempDir()
+		info := &scanner.SourceInfo{SkipDeploy: true}
+		if workspace {
+			info.DeployFromWorkspaceRoot = true
+			info.DeployDocs = "Run 'fly deploy' from the workspace root with --config and --dockerfile pointing to this app's files."
+			dir = filepath.Join(dir, "my $app & %app%")
+			require.NoError(t, os.Mkdir(dir, 0o755))
+		}
 		state := &launchState{
 			workingDir: dir,
 			configPath: filepath.Join(dir, "fly.toml"),
@@ -73,7 +80,7 @@ func TestLaunchStopsBeforeDeployWhenProvisioningFails(t *testing.T) {
 				appConfig: appconfig.NewConfig(),
 				// With SkipDeploy, reaching the deploy step prints
 				// "Your app is ready!" instead of deploying.
-				sourceInfo: &scanner.SourceInfo{SkipDeploy: true, DeployFromWorkspaceRoot: workspace},
+				sourceInfo: info,
 			},
 			cache: map[string]any{},
 		}
@@ -107,8 +114,10 @@ func TestLaunchStopsBeforeDeployWhenProvisioningFails(t *testing.T) {
 		_, _, dir, err := launch(t, true)
 
 		require.ErrorContains(t, err, "fly redis create")
-		assert.ErrorContains(t, err, "from the workspace root with --config "+filepath.Join(dir, "fly.toml"))
+		assert.ErrorContains(t, err, "from the workspace root")
 		assert.ErrorContains(t, err, "--dockerfile")
+		assert.ErrorContains(t, err, "\nSet `--config` to "+filepath.Join(dir, "fly.toml"))
+		assert.NotContains(t, err.Error(), "--config "+dir)
 	})
 
 	t.Run("a later failure keeps the provisioning error", func(t *testing.T) {
@@ -579,9 +588,11 @@ func TestDeployHintKeepsPathsOutOfTheCommand(t *testing.T) {
 	dir := filepath.Join(t.TempDir(), "my $app")
 
 	assert.Equal(t, "`fly deploy` in "+dir, deployHint(dir, filepath.Join(dir, "fly.toml")))
-	assert.Equal(t, "`fly deploy` in "+dir+" with -c staging.toml", deployHint(dir, filepath.Join(dir, "staging.toml")))
+	assert.Equal(t, "`fly deploy` in "+dir+"\nSet `--config` to staging.toml", deployHint(dir, filepath.Join(dir, "staging.toml")))
+	special := "test $app & %app%.toml"
+	assert.Equal(t, "`fly deploy` in "+dir+"\nSet `--config` to "+special, deployHint(dir, filepath.Join(dir, special)))
 	// The source directory is the build context, wherever the config lives.
-	assert.Equal(t, "`fly deploy` in "+dir+" with -c "+filepath.Join("deploy", "staging.toml"), deployHint(dir, filepath.Join(dir, "deploy", "staging.toml")))
+	assert.Equal(t, "`fly deploy` in "+dir+"\nSet `--config` to "+filepath.Join("deploy", "staging.toml"), deployHint(dir, filepath.Join(dir, "deploy", "staging.toml")))
 }
 
 // A cluster that exists but failed to attach may already have the app's
