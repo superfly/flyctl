@@ -60,7 +60,7 @@ func checkConfigDestination(dir, input, output string) (*configDestination, erro
 
 	// LoadAppConfigIfPresent reads relative names from the current directory.
 	// Launch writes them under --path, which may be a different directory.
-	// Resolve links before cleaning link/../dev.toml, just as the loader does.
+	// Resolve link/../dev.toml in the same order as the OS when loading it.
 	if !filepath.IsAbs(output) {
 		// Reject Windows drive-relative and rooted paths. Check containment
 		// after resolution so ../app/dev.toml works from inside app.
@@ -153,7 +153,7 @@ func configParent(dir string) (parent, existing string, err error) {
 	var missing string
 	var retrace bool
 	for {
-		resolved, err := filepath.EvalSymlinks(dir)
+		resolved, err := resolveConfigDir(dir)
 		if err == nil {
 			parent = filepath.Join(resolved, missing)
 			if retrace {

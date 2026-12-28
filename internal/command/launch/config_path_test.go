@@ -1,9 +1,11 @@
 package launch
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
+	"syscall"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -41,6 +43,7 @@ func TestLaunchConfigPath(t *testing.T) {
 	}{
 		{"nested", "app/conf/dev.toml", "conf/dev.toml", "", ""},
 		{"symlink parent", "app/conf/dev.toml", "conf/dev.toml", "", ""},
+		{"symlink conversion", "app/conf/dev.toml", "conf/dev.json", "--json", ""},
 		{"relative template", "new/conf/dev.toml", "new/conf/dev.toml", "", ""},
 		{"template collision", "dev.toml", "dev.toml", "", "already exists"},
 		{"relative in place", "app/conf/dev.toml", "conf/dev.toml", "", ""},
@@ -53,7 +56,6 @@ func TestLaunchConfigPath(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
-			t.Chdir(root)
 			dir := filepath.Join(root, "app")
 			input := filepath.Join(root, tc.input)
 			output := filepath.Join(dir, tc.output)
@@ -66,25 +68,26 @@ func TestLaunchConfigPath(t *testing.T) {
 				"app/conf/dev.yaml": "unrelated",
 			})
 
-			arg := input
+			cwd, arg := root, input
 			switch tc.name {
 			case "relative template", "template collision":
 				arg = tc.input
 			case "relative in place":
-				t.Chdir(dir)
-				arg = "../app/conf/dev.toml"
+				cwd, arg = dir, "../app/conf/dev.toml"
 			case "relative conversion", "relative collision":
-				t.Chdir(dir)
-				arg = "./conf/dev.toml"
-			case "symlink parent":
-				if runtime.GOOS == "windows" {
-					t.Skip("Windows cleans .. before resolving links")
-				}
+				cwd, arg = dir, "./conf/dev.toml"
+			case "symlink parent", "symlink conversion":
 				require.NoError(t, os.Mkdir(filepath.Join(dir, "conf", "sub"), 0o755))
-				require.NoError(t, os.Symlink("conf/sub", filepath.Join(dir, "link")))
+				symlinkConfigDir(t, "conf/sub", filepath.Join(dir, "link"))
 				arg = dir + "/link/../dev.toml"
+				if runtime.GOOS == "windows" {
+					// Windows consumes .. before following link. Both spellings
+					// must select the same conf/dev.toml the loader reads.
+					arg = dir + "/link/../conf/dev.toml"
+				}
 			}
 
+			t.Chdir(cwd)
 			env := newManifestEnv()
 			args := []string{"-c", arg}
 			if tc.format != "" {
@@ -162,17 +165,24 @@ func TestLaunchNewConfigDirectory(t *testing.T) {
 	}
 }
 
-func TestLaunchNewDirectoryRedirected(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("symlinks require privileges on Windows")
+func symlinkConfigDir(t *testing.T, target, link string) {
+	t.Helper()
+	err := os.Symlink(target, link)
+	// ERROR_PRIVILEGE_NOT_HELD on Windows without developer mode or elevation.
+	if runtime.GOOS == "windows" && errors.Is(err, syscall.Errno(1314)) {
+		t.Skip(err)
 	}
+	require.NoError(t, err)
+}
+
+func TestLaunchNewDirectoryRedirected(t *testing.T) {
 	for _, exists := range []bool{false, true} {
 		root := t.TempDir()
 		link := filepath.Join(root, "new")
 		dir := filepath.Join(link, "app")
 		if exists {
 			require.NoError(t, os.Mkdir(filepath.Join(root, "original"), 0o755))
-			require.NoError(t, os.Symlink("original", link))
+			symlinkConfigDir(t, "original", link)
 		}
 		dest, err := checkConfigDestination(dir, "", "fly.json")
 		require.NoError(t, err)
@@ -181,7 +191,7 @@ func TestLaunchNewDirectoryRedirected(t *testing.T) {
 			require.NoError(t, os.Remove(link))
 		}
 		require.NoError(t, os.Mkdir(filepath.Join(root, "other"), 0o755))
-		require.NoError(t, os.Symlink("other", link))
+		symlinkConfigDir(t, "other", link)
 		require.Error(t, dest.write([]byte("{}")))
 		require.NoDirExists(t, filepath.Join(root, "other", "app"))
 		require.NoDirExists(t, filepath.Join(root, "original", "app"))
