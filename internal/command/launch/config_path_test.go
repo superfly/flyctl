@@ -213,27 +213,71 @@ func TestConfigChangedDuringLaunch(t *testing.T) {
 	}
 }
 
-func TestLaunchScannerDeployDocsWithAbsoluteConfig(t *testing.T) {
-	dir := t.TempDir()
-	t.Chdir(dir)
-	writeFiles(t, dir, map[string]string{
-		"app.py":           "from flask import Flask\napp = Flask(__name__)\n",
-		"requirements.txt": "Flask\ngunicorn\n",
-		"conf/dev.toml":    "app = 'my-app'\n",
-	})
-	input := filepath.Join(dir, "conf", "dev.toml")
+func TestLaunchDeployHintWithPath(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		flask, custom bool
+	}{
+		{"scanner with converted config", true, true},
+		{"scanner with default config", true, false},
+		{"default config", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			t.Chdir(root)
+			dir := filepath.Join(root, "my $app")
+			files := dockerfileApp
+			if tc.flask {
+				files = map[string]string{
+					"app.py":           "from flask import Flask\napp = Flask(__name__)\n",
+					"requirements.txt": "Flask\ngunicorn\n",
+				}
+			}
+			writeFiles(t, dir, files)
+			var args []string
+			want := "`fly deploy` in " + dir
+			if tc.custom {
+				writeFiles(t, dir, map[string]string{"conf/dev.toml": "app = 'my-app'\n"})
+				args = []string{"--config", filepath.Join(dir, "conf", "dev.toml"), "--json"}
+				want += " with -c " + filepath.Join("conf", "dev.json")
+			}
+
+			out, _, err := newManifestEnv().launchWithConfig(t, dir, args...)
+			require.NoError(t, err)
+			require.Contains(t, out, want)
+			require.FileExists(t, filepath.Join(dir, "Dockerfile"))
+			if tc.custom {
+				require.FileExists(t, filepath.Join(dir, "conf", "dev.json"))
+			}
+			if tc.flask {
+				require.Contains(t, out, "Modify it to fit your needs")
+				require.NotContains(t, out, "Your app is ready!")
+			}
+		})
+	}
+}
+
+// A config relative to the app directory would point to a different file
+// when following the scanner's instruction to run from the workspace root.
+func TestLaunchWorkspaceDeployHint(t *testing.T) {
+	root := t.TempDir()
+	t.Chdir(root)
+	dir := filepath.Join(root, "web")
+	writeFiles(t, dir, dockerfileApp)
+	writeFiles(t, dir, map[string]string{"dev.toml": "app = 'my-app'\n"})
+	input := filepath.Join(dir, "dev.toml")
+	env := newManifestEnv()
 	cfg, err := appconfig.LoadConfig(input)
 	require.NoError(t, err)
-	env := newManifestEnv()
 	env.config = cfg
-
-	res, err := env.buildManifestIn(t, dir, "--config", input, "--json", "--no-deploy")
+	res, err := env.buildManifestIn(t, dir, "--config", input, "--no-deploy")
 	require.NoError(t, err)
+	res.cache.sourceInfo.DeployFromWorkspaceRoot = true
+	res.cache.sourceInfo.DeployDocs = "Deploy from the workspace root with --config and --dockerfile."
+
 	out, err := launchPlan(t, res)
 	require.NoError(t, err)
-	output := filepath.Join(dir, "conf", "dev.json")
-	require.FileExists(t, output)
-	require.Contains(t, out, "Modify it to fit your needs")
-	require.Contains(t, out, "set `--config` to "+output)
-	require.NotContains(t, out, "Your app is ready!")
+	require.Contains(t, out, res.cache.sourceInfo.DeployDocs)
+	require.Contains(t, out, "Set `--config` to "+input)
+	require.NotContains(t, out, "`fly deploy` in "+dir)
 }

@@ -89,16 +89,18 @@ func (state *launchState) firstDeploy(ctx context.Context) error {
 
 	warnUnsavedBuildFlags(ctx)
 
-	// Alternative deploy documentation if our standard deploy method is not correct
-	if state.sourceInfo.DeployDocs != "" {
-		fmt.Fprintln(io.Out, state.sourceInfo.DeployDocs)
-		if state.configDest != nil {
-			fmt.Fprintf(io.Out, "When running `fly deploy`, set `--config` to %s\n", state.configPath)
+	// Keep the scanner's setup instructions. A workspace member builds
+	// from the workspace root, so its config path must work from there.
+	hint := deployHint(state.workingDir, state.configPath)
+	if docs := state.sourceInfo.DeployDocs; docs != "" {
+		fmt.Fprintln(io.Out, docs)
+		if state.sourceInfo.DeployFromWorkspaceRoot {
+			fmt.Fprintf(io.Out, "Set `--config` to %s\n", state.configPath)
+		} else if hint != "`fly deploy`" {
+			fmt.Fprintf(io.Out, "For this app, run %s\n", hint)
 		}
-	} else if state.configDest != nil {
-		fmt.Fprintf(io.Out, "Your app is ready! Deploy with %s\n", deployHint(state.workingDir, state.configPath))
 	} else {
-		fmt.Fprintln(io.Out, "Your app is ready! Deploy with `flyctl deploy`")
+		fmt.Fprintf(io.Out, "Your app is ready! Deploy with %s\n", hint)
 	}
 
 	return nil

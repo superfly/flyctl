@@ -42,7 +42,7 @@ import (
 // stop before the deploy, with fly.toml written so `fly deploy` works once
 // the failure is fixed.
 func TestLaunchStopsBeforeDeployWhenProvisioningFails(t *testing.T) {
-	launch := func(t *testing.T, args ...string) (out, errOut *bytes.Buffer, dir string, err error) {
+	launch := func(t *testing.T, workspace bool, args ...string) (out, errOut *bytes.Buffer, dir string, err error) {
 		t.Helper()
 		regionsErr := errors.New("regions unavailable")
 
@@ -73,7 +73,7 @@ func TestLaunchStopsBeforeDeployWhenProvisioningFails(t *testing.T) {
 				appConfig: appconfig.NewConfig(),
 				// With SkipDeploy, reaching the deploy step prints
 				// "Your app is ready!" instead of deploying.
-				sourceInfo: &scanner.SourceInfo{SkipDeploy: true},
+				sourceInfo: &scanner.SourceInfo{SkipDeploy: true, DeployFromWorkspaceRoot: workspace},
 			},
 			cache: map[string]any{},
 		}
@@ -82,7 +82,7 @@ func TestLaunchStopsBeforeDeployWhenProvisioningFails(t *testing.T) {
 	}
 
 	t.Run("stops with recovery steps", func(t *testing.T) {
-		out, errOut, dir, err := launch(t)
+		out, errOut, dir, err := launch(t, false)
 
 		assert.ErrorContains(t, err, "regions unavailable")
 		assert.ErrorContains(t, err, "app my-app was created")
@@ -103,8 +103,16 @@ func TestLaunchStopsBeforeDeployWhenProvisioningFails(t *testing.T) {
 		assert.FileExists(t, filepath.Join(dir, "fly.toml"))
 	})
 
+	t.Run("workspace recovery uses the workspace root", func(t *testing.T) {
+		_, _, dir, err := launch(t, true)
+
+		require.ErrorContains(t, err, "fly redis create")
+		assert.ErrorContains(t, err, "from the workspace root with --config "+filepath.Join(dir, "fly.toml"))
+		assert.ErrorContains(t, err, "--dockerfile")
+	})
+
 	t.Run("a later failure keeps the provisioning error", func(t *testing.T) {
-		_, _, _, err := launch(t, "--secret", "no-equals-sign")
+		_, _, _, err := launch(t, false, "--secret", "no-equals-sign")
 
 		assert.ErrorContains(t, err, "invalid secret format")
 		assert.ErrorContains(t, err, "regions unavailable")
