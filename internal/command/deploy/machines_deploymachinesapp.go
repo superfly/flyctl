@@ -1295,8 +1295,11 @@ func (md *machineDeployment) updateMachineByReplace(ctx context.Context, e *mach
 	}
 
 	if !md.restartOnly && e.launchInput.Config.Spot != nil {
-		// Spot cannot be staged stopped. Check the target region again after
-		// the build, even if a preflight already checked the primary region.
+		if e.launchInput.SkipLaunch {
+			return flyerr.Expected(fmt.Errorf("cannot replace Machine %s and keep it stopped: Spot Machines must start when created", lm.Machine().ID))
+		}
+		// Check the target region again after the build, even if a preflight
+		// already checked the primary region.
 		region := e.launchInput.Region
 		match := findRegion(md.fetchRegions(ctx), region)
 		if err := ctx.Err(); err != nil {

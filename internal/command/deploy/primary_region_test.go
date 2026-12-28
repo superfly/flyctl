@@ -693,3 +693,26 @@ func TestSpotReplacementsShareRegionalPeer(t *testing.T) {
 		require.Equal(t, []string{"lease", "verify", "delete one", "launch", "release", "lease", "verify", "delete two", "launch", "release"}, calls)
 	})
 }
+
+func TestStoppedMachineToSpotReplacement(t *testing.T) {
+	old := testFlyLaunchMachine("old")
+	old.State, old.Region, old.HostStatus = fly.MachineStateStopped, "ord", fly.HostStatusOk
+	old.Config.Mounts = []fly.MachineMount{{Name: "data", Volume: "vol-test", Path: "/data"}}
+	md := testMachineDeploymentForSetMachines(t, "immediate", []*fly.Machine{old}, nil)
+	md.appConfig.HTTPService = nil
+	md.appConfig.MachineConfig = `{"spot":{"max_price_fraction":0.5}}`
+	require.NoError(t, md.setMachinesForDeployment(t.Context()))
+	input, err := md.launchInputForUpdate(old)
+	require.NoError(t, err)
+	require.True(t, input.RequiresReplacement)
+	require.True(t, input.SkipLaunch)
+	require.NotNil(t, input.Config.Spot)
+
+	client := md.flapsClient.(*mock.FlapsClient)
+	client.GetRegionsFunc = func(context.Context) (*flaps.RegionData, error) { return deprecatedRegions, nil }
+	client.DestroyFunc = func(context.Context, string, fly.RemoveMachineInput, string) error {
+		return errors.New("unexpected delete")
+	}
+	entry := &machineUpdateEntry{leasableMachine: md.machineSet.GetMachines()[0], launchInput: input}
+	require.ErrorContains(t, md.updateMachineByReplace(t.Context(), entry), "Spot Machines must start when created")
+}
