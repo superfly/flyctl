@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/http"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/require"
@@ -17,6 +18,7 @@ import (
 	"github.com/superfly/flyctl/internal/flag/flagctx"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyerr"
+	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/mock"
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/internal/uiexutil"
@@ -612,4 +614,82 @@ func TestSpotReplacementRegion(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSpotReplacementsShareRegionalPeer(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		peer := testFlyLaunchMachine("peer")
+		peer.Region, peer.Version, peer.HostStatus = "xyz", "v1", fly.HostStatusOk
+		md := testMachineDeploymentForSetMachines(t, "immediate", nil, nil)
+		md.retainMachineRegion(peer)
+		client := md.flapsClient.(*mock.FlapsClient)
+		client.GetRegionsFunc = func(context.Context) (*flaps.RegionData, error) { return deprecatedRegions, nil }
+
+		var calls []string
+		var held bool
+		client.RefreshLeaseFunc = func(_ context.Context, _, id string, ttl *int, nonce string) (*fly.MachineLease, error) {
+			if held || id != peer.ID || nonce != "" {
+				return nil, errors.New("unexpected lease request")
+			}
+			held = true
+			calls = append(calls, "lease")
+
+			return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: "held", Version: "v1", ExpiresAt: time.Now().Unix() + int64(*ttl)}}, nil
+		}
+		client.GetFunc = func(context.Context, string, string) (*fly.Machine, error) {
+			calls = append(calls, "verify")
+
+			return peer, nil
+		}
+		client.DestroyFunc = func(_ context.Context, _ string, in fly.RemoveMachineInput, _ string) error {
+			calls = append(calls, "delete "+in.ID)
+
+			return nil
+		}
+		launched := make(chan struct{})
+		client.LaunchFunc = func(_ context.Context, _ string, in fly.LaunchMachineInput) (*fly.Machine, error) {
+			<-launched
+			calls = append(calls, "launch")
+
+			return &fly.Machine{ID: "new-" + in.ID, Config: in.Config}, nil
+		}
+		finish := make(chan struct{})
+		client.ReleaseLeaseFunc = func(_ context.Context, _, id, nonce string) error {
+			if id != peer.ID || nonce != "held" {
+				return errors.New("wrong peer lease")
+			}
+			<-finish
+			calls = append(calls, "release")
+			held = false
+
+			return nil
+		}
+		replace := func(ctx context.Context, id string) <-chan error {
+			target := testFlyLaunchMachine(id)
+			target.Region, target.Config.Spot = peer.Region, &fly.MachineSpot{MaxPriceFraction: 0.5}
+			e := &machineUpdateEntry{
+				leasableMachine: machine.NewLeasableMachine(client, md.io, md.app.Name, target, false),
+				launchInput:     &fly.LaunchMachineInput{ID: id, Config: target.Config, Region: target.Region},
+			}
+			done := make(chan error, 1)
+			go func() { done <- md.updateMachineByReplace(ctx, e) }()
+			synctest.Wait()
+
+			return done
+		}
+
+		first := replace(t.Context(), "one")
+		ctx, cancel := context.WithCancel(t.Context())
+		canceled := replace(ctx, "canceled")
+		cancel()
+		close(launched)
+		synctest.Wait()
+		// A sibling must wait even after launch, until the peer is released.
+		second := replace(t.Context(), "two")
+		close(finish)
+		require.NoError(t, <-first)
+		require.NoError(t, <-second)
+		require.ErrorIs(t, <-canceled, context.Canceled)
+		require.Equal(t, []string{"lease", "verify", "delete one", "launch", "release", "lease", "verify", "delete two", "launch", "release"}, calls)
+	})
 }

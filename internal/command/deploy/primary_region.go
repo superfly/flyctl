@@ -201,14 +201,7 @@ func (md *machineDeployment) checkGroupRemoval(ctx context.Context, diff Process
 	return nil, errors.Join(err, cause)
 }
 
-// Spot Machines cannot be staged stopped. Check the replacement's region,
-// not the primary region or a catalog cached before the build completed.
-func (md *machineDeployment) spotReplacementPeer(ctx context.Context, old *fly.Machine, region string) (*removalLease, error) {
-	match := findRegion(md.fetchRegions(ctx), region)
-	if ctx.Err() != nil || (match != nil && !match.Deprecated) {
-		return nil, ctx.Err()
-	}
-
+func (md *machineDeployment) leaseSpotPeer(ctx context.Context, old *fly.Machine, region string, knownDeprecated bool) (*removalLease, error) {
 	// A parallel update may itself replace its target. Only consider Machines
 	// outside this deploy. Spot eviction ignores leases, even on a healthy host.
 	var candidates []string
@@ -229,7 +222,7 @@ func (md *machineDeployment) spotReplacementPeer(ctx context.Context, old *fly.M
 
 	reason := "the region is deprecated"
 	hint := fmt.Sprintf("If this app has a non-Spot Fly Launch Machine in %s, retry the deploy or regenerate its manifest with `--only-machines %s --process-groups %s`. Otherwise, migrate to an open region.", region, old.ID, md.machineProcessGroup(old))
-	if match == nil {
+	if !knownDeprecated {
 		reason = "could not verify the region"
 		hint = "Check `fly platform regions` and retry. " + hint
 	}
