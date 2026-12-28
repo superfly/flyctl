@@ -45,6 +45,7 @@ const (
 	DefaultWaitTimeout            = 5 * time.Minute
 	DefaultReleaseCommandTimeout  = 5 * time.Minute
 	DefaultLeaseTtl               = 13 * time.Second
+	DefaultBluegreenProxyWait     = 10 * time.Second
 	DefaultMaxUnavailable         = 0.33
 	DefaultVolumeInitialSizeGB    = 1
 	DefaultGPUVolumeInitialSizeGB = 100
@@ -73,6 +74,7 @@ type MachineDeploymentArgs struct {
 	// deployment's prompts, for commands that take --yes for other reasons.
 	IgnoreYesFlag         bool
 	WaitTimeout           *time.Duration
+	BluegreenProxyWait    *time.Duration
 	StopSignal            string
 	LeaseTimeout          *time.Duration
 	ReleaseCmdTimeout     *time.Duration
@@ -114,6 +116,7 @@ func argsFromManifest(manifest *DeployManifest, app *flaps.App) MachineDeploymen
 		MaxUnavailable:        manifest.MaxUnavailable,
 		RestartOnly:           manifest.RestartOnly,
 		WaitTimeout:           manifest.WaitTimeout,
+		BluegreenProxyWait:    manifest.BluegreenProxyWait,
 		StopSignal:            manifest.StopSignal,
 		LeaseTimeout:          manifest.LeaseTimeout,
 		ReleaseCmdTimeout:     manifest.ReleaseCmdTimeout,
@@ -184,6 +187,7 @@ type machineDeployment struct {
 	restartOnly           bool
 	ignoreYesFlag         bool
 	waitTimeout           time.Duration
+	bluegreenProxyWait    time.Duration
 	stopSignal            string
 	leaseTimeout          time.Duration
 	leaseDelayBetween     time.Duration
@@ -307,6 +311,11 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 		releaseCmdTimeout = DefaultReleaseCommandTimeout
 	}
 
+	bluegreenProxyWait := DefaultBluegreenProxyWait
+	if args.BluegreenProxyWait != nil {
+		bluegreenProxyWait = *args.BluegreenProxyWait
+	}
+
 	leaseTimeout := deploymentLeaseDuration(args.LeaseTimeout)
 	leaseDelayBetween := deploymentLeaseRefreshDelay(leaseTimeout)
 	if waitTimeout != DefaultWaitTimeout || leaseTimeout != DefaultLeaseTtl {
@@ -342,6 +351,7 @@ func NewMachineDeployment(ctx context.Context, args MachineDeploymentArgs) (_ Ma
 		ignoreYesFlag:         args.IgnoreYesFlag,
 		maxUnavailable:        maxUnavailable,
 		waitTimeout:           waitTimeout,
+		bluegreenProxyWait:    bluegreenProxyWait,
 		stopSignal:            args.StopSignal,
 		leaseTimeout:          leaseTimeout,
 		leaseDelayBetween:     leaseDelayBetween,

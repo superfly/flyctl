@@ -25,6 +25,8 @@ import (
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/machine"
 	"github.com/superfly/flyctl/internal/mock"
+	"github.com/superfly/flyctl/internal/uiex"
+	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
 )
 
@@ -284,6 +286,54 @@ func TestGreenLaunchOtherAmbiguousResponseKeepsLookupBudget(t *testing.T) {
 func TestNew(t *testing.T) {
 	strategy := BlueGreenStrategy(&machineDeployment{}, nil)
 	assert.False(t, strategy.isAborted())
+}
+
+func TestBluegreenProxyWait(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		arg  *time.Duration
+		want time.Duration
+	}{
+		{"default", nil, 10 * time.Second},
+		{"custom", new(3 * time.Second), 3 * time.Second},
+		{"disabled", new(time.Duration(0)), 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ios, _, _, _ := iostreams.Test()
+			ctx := iostreams.NewContext(t.Context(), ios)
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+				ListFlyAppsMachinesFunc: func(context.Context, string) ([]*fly.Machine, *fly.Machine, error) {
+					return nil, nil, nil
+				},
+				ListActiveFunc: func(context.Context, string) ([]*fly.Machine, error) { return nil, nil },
+			})
+			ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
+				ListReleasesFunc: func(context.Context, string, int) ([]uiex.Release, error) {
+					return nil, nil
+				},
+				CreateReleaseFunc: func(context.Context, uiex.CreateReleaseRequest) (*uiex.Release, error) {
+					return &uiex.Release{}, nil
+				},
+			})
+			cfg := &appconfig.Config{AppName: "test-app"}
+
+			// A deploy resumed with --from-manifest must keep the wait of the original deploy.
+			var buf bytes.Buffer
+			require.NoError(t, NewManifest("test-app", cfg, MachineDeploymentArgs{
+				DeploymentImage:    "example",
+				BluegreenProxyWait: tc.arg,
+			}).Encode(&buf))
+			saved, err := manifestFromReader(&buf)
+			require.NoError(t, err)
+			args := argsFromManifest(saved, &flaps.App{Name: "test-app", Status: "deployed"})
+
+			md, err := NewMachineDeployment(appconfig.WithConfig(ctx, cfg), args)
+			require.NoError(t, err)
+			bg := BlueGreenStrategy(md.(*machineDeployment), nil)
+			assert.Equal(t, tc.want, bg.waitBeforeCordon)
+			assert.Equal(t, tc.want, bg.waitBeforeStop)
+		})
+	}
 }
 
 func TestPrintBlueInspection(t *testing.T) {

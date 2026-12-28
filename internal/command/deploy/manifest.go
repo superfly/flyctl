@@ -38,6 +38,7 @@ type DeployManifest struct {
 	MaxUnavailable        *float64                  `json:"max_unavailable,omitempty"`
 	RestartOnly           bool                      `json:"restart_only,omitempty"`
 	WaitTimeout           *time.Duration            `json:"wait_timeout,omitempty"`
+	BluegreenProxyWait    *time.Duration            `json:"bluegreen_proxy_wait,omitempty"`
 	StopSignal            string                    `json:"stop_signal,omitempty"`
 	LeaseTimeout          *time.Duration            `json:"lease_timeout,omitempty"`
 	ReleaseCmdTimeout     *time.Duration            `json:"release_cmd_timeout,omitempty"`
@@ -78,6 +79,7 @@ func NewManifest(AppName string, config *appconfig.Config, args MachineDeploymen
 		MaxUnavailable:        args.MaxUnavailable,
 		RestartOnly:           args.RestartOnly,
 		WaitTimeout:           args.WaitTimeout,
+		BluegreenProxyWait:    args.BluegreenProxyWait,
 		StopSignal:            args.StopSignal,
 		LeaseTimeout:          args.LeaseTimeout,
 		ReleaseCmdTimeout:     args.ReleaseCmdTimeout,

@@ -178,6 +178,8 @@ func BlueGreenStrategy(md *machineDeployment, blueMachines []*machineUpdateEntry
 		flaps:               md.flapsClient,
 		appConfig:           md.appConfig,
 		timeout:             md.waitTimeout,
+		waitBeforeStop:      md.bluegreenProxyWait,
+		waitBeforeCordon:    md.bluegreenProxyWait,
 		stopSignal:          md.stopSignal,
 		io:                  md.io,
 		colorize:            md.colorize,
@@ -203,9 +205,6 @@ func (bg *blueGreen) initialize() {
 	bg.ctrlcHook = ctrlc.Hook(sync.OnceFunc(func() {
 		close(bg.aborted)
 	}))
-
-	bg.waitBeforeStop = 10 * time.Second
-	bg.waitBeforeCordon = 10 * time.Second
 
 	bg.uncordonRetryAttempts = 5
 	bg.uncordonRetryDelay = 500 * time.Millisecond

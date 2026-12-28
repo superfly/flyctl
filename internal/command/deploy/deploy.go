@@ -75,6 +75,12 @@ var CommonFlags = flag.Set{
 		Default:     DefaultWaitTimeout.String(),
 	},
 	flag.String{
+		Name: "bluegreen-proxy-wait",
+		Description: "With the bluegreen strategy, time duration to wait for fly-proxy to see a change," +
+			" once before cordoning the old machines and once before stopping them. Use 'none' to disable.",
+		Default: DefaultBluegreenProxyWait.String(),
+	},
+	flag.String{
 		Name:        "release-command-timeout",
 		Description: "Time duration to wait for a release command finish running, or 'none' to disable.",
 		Default:     DefaultReleaseCommandTimeout.String(),
@@ -708,6 +714,11 @@ func deployToMachines(
 		return err
 	}
 
+	bluegreenProxyWait, err := parseDurationFlag(ctx, "bluegreen-proxy-wait")
+	if err != nil {
+		return err
+	}
+
 	files, err := command.FilesFromCommand(ctx)
 	if err != nil {
 		return err
@@ -822,6 +833,7 @@ func deployToMachines(
 		SkipDNSChecks:         flag.GetDetach(ctx) || !flag.GetBool(ctx, "dns-checks"),
 		SkipReleaseCommand:    flag.GetBool(ctx, "skip-release-command"),
 		WaitTimeout:           waitTimeout,
+		BluegreenProxyWait:    bluegreenProxyWait,
 		StopSignal:            flag.GetString(ctx, "signal"),
 		ReleaseCmdTimeout:     releaseCmdTimeout,
 		LeaseTimeout:          leaseTimeout,
