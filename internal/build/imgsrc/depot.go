@@ -183,9 +183,10 @@ func depotBuildWithAttempt(ctx context.Context, streams *iostreams.IOStreams, op
 	bothHandshakes := firstStage == "tls_handshake" && buildState.BuilderMeta.DepotConnectionStage == "tls_handshake"
 	repeatedEOF := isDepotTLSHandshakeEOF(firstErr) && isDepotTLSHandshakeEOF(err)
 	repeatedReset := isDepotTLSResetTimeout(firstErr) && isDepotTLSResetTimeout(err)
+	repeatedDeadline := isDepotTLSHandshakeDeadline(firstErr) && isDepotTLSHandshakeDeadline(err)
 	repeatedDNSNotFound := firstStage == "acquire" && buildState.BuilderMeta.DepotConnectionStage == "acquire" &&
 		isDepotAcquisitionDNSNotFound(firstErr) && isDepotAcquisitionDNSNotFound(err)
-	if acquireDeadline || repeatedDNSNotFound || (bothHandshakes && (repeatedEOF || repeatedReset)) {
+	if acquireDeadline || repeatedDNSNotFound || (bothHandshakes && (repeatedEOF || repeatedReset || repeatedDeadline)) {
 		err = &depotFallbackError{err: err}
 	}
 
