@@ -77,3 +77,24 @@ func TestCacheDiskFromMachine(t *testing.T) {
 		})
 	}
 }
+
+func TestProcessGroupsFromMachineSetPortRange(t *testing.T) {
+	ios, _, _, _ := iostreams.Test()
+	newMachine := func(id string, port fly.MachinePort) *fly.Machine {
+		service := fly.MachineService{Protocol: "udp", InternalPort: 5000, Ports: []fly.MachinePort{port}}
+
+		return &fly.Machine{ID: id, Config: &fly.MachineConfig{Services: []fly.MachineService{service}}}
+	}
+	single := fly.MachinePort{Port: new(80)}
+	portRange := fly.MachinePort{StartPort: new(5000), EndPort: new(5010)}
+	ms := machine.NewMachineSet(nil, ios, "test", []*fly.Machine{
+		newMachine("a", single),
+		newMachine("b", single),
+		newMachine("c", portRange),
+	}, false)
+
+	groups, warning := processGroupsFromMachineSet(t.Context(), ms)
+
+	require.Len(t, groups.services, 1)
+	require.Contains(t, warning, "udp:5000-5010 -> 5000")
+}

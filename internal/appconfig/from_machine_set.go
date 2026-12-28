@@ -251,9 +251,10 @@ Commands they are running:
 		for _, m := range serviceReport.otherValues {
 			for _, s := range m.Machine().Config.Services {
 				for _, p := range s.Ports {
-					if *p.Port > 0 {
+					// A port has either Port, or StartPort and EndPort.
+					if p.Port != nil && *p.Port > 0 {
 						otherServices[fmt.Sprintf("    %s:%d -> %d\n", s.Protocol, *p.Port, s.InternalPort)] = struct{}{}
-					} else if *p.StartPort > 0 {
+					} else if p.StartPort != nil && p.EndPort != nil && *p.StartPort > 0 {
 						otherServices[fmt.Sprintf("    %s:%d-%d -> %d\n", s.Protocol, *p.StartPort, *p.EndPort, s.InternalPort)] = struct{}{}
 					}
 				}
