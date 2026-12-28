@@ -295,3 +295,82 @@ npm error A complete log of this run can be found in: /private/example`
 		})
 	}
 }
+
+func TestNodeGeneratorPNPMWorkspace(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("uses shell fixtures")
+	}
+	original := packageJson
+	t.Cleanup(func() { packageJson = original })
+
+	bin := t.TempDir()
+	t.Setenv("PATH", bin)
+	for _, tool := range []string{"node", "npm", "pnpm", "npx"} {
+		const script = `#!/bin/sh
+tool=${0##*/}
+if [ "$tool" = node ]; then echo v22.0.0; exit 0; fi
+echo "$tool $*" >> calls
+case "$1" in
+  view) echo '{"version":"2.0.0"}' ;;
+  add) exit "${PNPM_TEST_ADD_STATUS:-0}" ;;
+esac
+if [ "$tool" = npx ]; then echo 'FROM scratch' > Dockerfile; fi
+`
+		require.NoError(t, os.WriteFile(filepath.Join(bin, tool), []byte(script), 0o755))
+	}
+	const (
+		pnpm     = "pnpm view @flydotio/dockerfile@latest --json\npnpm add -D @flydotio/dockerfile@2.0.0\n"
+		npm      = "npm view @flydotio/dockerfile@latest --json\nnpm install --save-dev @flydotio/dockerfile@2.0.0\n"
+		run      = "npx @flydotio/dockerfile@2.0.0\n"
+		declared = `"packageManager":"pnpm@10.0.0",`
+	)
+	for _, tc := range []struct {
+		name, fields, lock, want string
+		workspaceAdvice, failAdd bool
+	}{
+		{"member with sibling", declared + `"dependencies":{"lib":"workspace:*"},`, "", pnpm + run, true, false},
+		{"self-contained member", `"packageManager":"pnpm@10.0.0+sha512.abc",`, "", pnpm + run, false, false},
+		{"no declaration", "", "", npm + run, false, false},
+		{"invalid version", `"packageManager":"pnpm@bad",`, "", npm + run, false, false},
+		{"local npm lock", declared, "package-lock.json", npm + run, false, false},
+		{"npm shrinkwrap", declared, "npm-shrinkwrap.json", npm + run, false, false},
+		{"workspace root", declared, "pnpm-workspace.yaml", strings.Replace(pnpm, "add -D", "add -w -D", 1) + run, false, false},
+		{"pnpm refused install", declared, "", pnpm, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			write := func(path, value string) {
+				require.NoError(t, os.WriteFile(path, []byte(value), 0o644))
+			}
+			write("pnpm-workspace.yaml", "packages: ['web']\n")
+			write("pnpm-lock.yaml", "")
+			require.NoError(t, os.MkdirAll("web/node_modules", 0o755))
+			t.Chdir("web")
+			write("package.json", `{`+tc.fields+`"scripts":{"start":"node app.js"}}`)
+			if tc.lock != "" {
+				write(tc.lock, "")
+			}
+			if tc.failAdd {
+				t.Setenv("PNPM_TEST_ADD_STATUS", "42")
+			}
+
+			info, err := configureJsFramework(".", &ScannerConfig{})
+			require.NoError(t, err)
+			require.NotNil(t, info)
+			err = info.Callback("web", info, &plan.LaunchPlan{}, nil)
+			if tc.failAdd {
+				require.ErrorContains(t, err, "failed to install")
+			} else {
+				require.NoError(t, err)
+			}
+			calls, err := os.ReadFile("calls")
+			require.NoError(t, err)
+			require.Equal(t, tc.want, string(calls))
+			require.False(t, info.SkipDeploy)
+			require.Equal(t, tc.workspaceAdvice, strings.Contains(info.Notice, "workspace:"))
+			if tc.workspaceAdvice {
+				require.Contains(t, info.DeployDocs, "workspace root")
+			}
+		})
+	}
+}

@@ -407,6 +407,32 @@ func scanJSFramework(sourceDir string, starter jsStarter) (*SourceInfo, error) {
 	return srcInfo, nil
 }
 
+// A pnpm workspace member can share the root lockfile. Use its own
+// packageManager declaration only when no local lockfile takes precedence.
+func useDeclaredPNPM(pkg map[string]any) bool {
+	manager, _ := pkg["packageManager"].(string)
+	version, ok := strings.CutPrefix(manager, "pnpm@")
+	if !ok {
+		return false
+	}
+	_, err := semver.Parse(version)
+
+	return err == nil && !absFileExists("package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "bun.lock")
+}
+
+func hasWorkspaceDependency(pkg map[string]any) bool {
+	for _, field := range []string{"dependencies", "devDependencies", "optionalDependencies", "peerDependencies"} {
+		deps, _ := pkg[field].(map[string]any)
+		for _, dep := range deps {
+			if spec, ok := dep.(string); ok && strings.HasPrefix(spec, "workspace:") {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
 func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchPlan, flags []string) error {
 	// create temporary fly.toml for merge purposes
 	flyToml := "fly.toml"
@@ -433,25 +459,29 @@ func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchP
 
 	// run dockerfile-node if Dockerfile doesn't already exist, or there is a database to be set up
 	_, err = os.Stat("Dockerfile")
-	if errors.Is(err, fs.ErrNotExist) || srcInfo.DatabaseDesired == DatabaseKindSqlite || srcInfo.DatabaseDesired == DatabaseKindPostgres {
+	newDockerfile := errors.Is(err, fs.ErrNotExist)
+	if newDockerfile || srcInfo.DatabaseDesired == DatabaseKindSqlite || srcInfo.DatabaseDesired == DatabaseKindPostgres {
 		var args []string
+		var needsWorkspace bool
 
 		// add --skip flag if Dockerfile already exists
 		if err == nil {
 			flags = append([]string{"--skip"}, flags...)
 		}
 
+		pnpmLock := absFileExists("pnpm-lock.yaml")
 		_, err = os.Stat("node_modules")
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
 			args = []string{"npx", "--yes"}
 		case absFileExists("bun.lockb"):
 			args = []string{"bun", "add", "-d"}
-		case absFileExists("pnpm-lock.yaml"):
+		case pnpmLock || useDeclaredPNPM(packageJson):
 			args = []string{"pnpm", "add", "-D"}
 			if absFileExists("pnpm-workspace.yaml") {
 				args = []string{"pnpm", "add", "-w", "-D"}
 			}
+			needsWorkspace = newDockerfile && !pnpmLock && hasWorkspaceDependency(packageJson)
 		case absFileExists("yarn.lock"):
 			args = []string{"yarn", "add", "--dev"}
 		default:
@@ -486,7 +516,7 @@ func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchP
 
 			if err := runGenerator(cmd, !srcInfo.NonInteractive); err != nil {
 				var exitError *exec.ExitError
-				if errors.As(err, &exitError) && exitError.ExitCode() == 42 {
+				if args[0] == "npx" && errors.As(err, &exitError) && exitError.ExitCode() == 42 {
 					// generator exited with code 42, which means existing
 					// Dockerfile contains errors which will prevent deployment.
 					srcInfo.SkipDeploy = true
@@ -554,6 +584,12 @@ func JsFrameworkCallback(appName string, srcInfo *SourceInfo, plan *plan.LaunchP
 					return nodeGeneratorError(err, "failed to generate Dockerfile")
 				}
 			}
+		}
+
+		// Installing with pnpm doesn't put sibling packages in the build context.
+		if needsWorkspace && declared == "" && !srcInfo.SkipDeploy {
+			srcInfo.Notice = "This app uses workspace: dependencies. Check that the Dockerfile installs them with pnpm and includes the required workspace packages."
+			srcInfo.DeployDocs = "Run 'fly deploy' from the workspace root with --config and --dockerfile pointing to this app's files."
 		}
 	}
 
