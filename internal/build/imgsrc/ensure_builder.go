@@ -8,11 +8,13 @@ import (
 	"strings"
 	"time"
 
+	"github.com/azazeal/pause"
 	"github.com/cenkalti/backoff/v5"
 	"github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appsecrets"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/haikunator"
 	"github.com/superfly/flyctl/internal/requestauth"
 	"github.com/superfly/flyctl/internal/tracing"
@@ -106,6 +108,19 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, recreate
 		}
 
 		builderMachine, err := p.validateBuilder(ctx, builderApp)
+		if !p.preserveExisting && (err == NoBuilderVolume || err == NoBuilderMachine) {
+			waitCtx, cancel := context.WithTimeout(ctx, time.Minute)
+			defer cancel()
+			builderMachine, err = p.waitForBuilder(waitCtx, builderApp)
+			if err != nil {
+				err = fmt.Errorf("%w %s: %w", ErrWaitingForBuilder, builderApp.Name, err)
+				if waitCtx.Err() == context.DeadlineExceeded && ctx.Err() == nil {
+					err = flyerr.WithSuggestion(err, "Retry the deploy. If the builder is still incomplete and no other builds are running, use --recreate-builder to replace it and discard its cache.")
+				}
+
+				return nil, nil, err
+			}
+		}
 		if err == nil {
 			span.AddEvent("builder app already exists and is valid")
 
@@ -179,6 +194,45 @@ func (p *Provisioner) EnsureBuilder(ctx context.Context, region string, recreate
 	return machine, app, nil
 }
 
+// ErrWaitingForBuilder means a transport retry would repeat the same setup wait.
+var ErrWaitingForBuilder = errors.New("waiting for shared builder")
+
+// createBuilder publishes the app before creating its volume and Machine.
+// An empty listing can't tell us whether the creator has abandoned the app,
+// even after a timeout. Never send this caller down the replacement path.
+func (p *Provisioner) waitForBuilder(ctx context.Context, app *flaps.App) (*fly.Machine, error) {
+	for {
+		pause.For(ctx, 2*time.Second)
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+
+		machine, err := p.validateBuilder(ctx, app)
+		if err == NoBuilderVolume || err == NoBuilderMachine {
+			continue
+		}
+		if err == BuilderMachineNotStarted {
+			// The creator owns the launch. Only wait for it to finish.
+			err = flapsutil.ClientFromContext(ctx).Wait(ctx, app.Name, machine.ID, flaps.WithWaitStates("started"))
+		}
+		if err != nil {
+			return nil, err
+		}
+
+		// Validation reads by name. Check the org still has the same builder
+		// before using the Machine we found.
+		current, err := p.GetRemoteBuilderApp(ctx)
+		if err != nil {
+			return nil, err
+		}
+		if current == nil || current.Name != app.Name || current.ID != app.ID {
+			return nil, errors.New("the shared builder changed during setup, retry the deploy")
+		}
+
+		return machine, nil
+	}
+}
+
 func isAppNotFound(err error) bool {
 	var flapsErr *flaps.FlapsError
 
@@ -207,6 +261,8 @@ func (e ValidateBuilderError) Error() string {
 		return "no builder app"
 	case NoBuilderVolume:
 		return "no builder volume"
+	case NoBuilderMachine:
+		return "no builder machine"
 	case InvalidMachineCount:
 		return "invalid machine count"
 	case BuilderMachineNotStarted:
@@ -224,6 +280,7 @@ const (
 	InvalidMachineCount
 	BuilderMachineNotStarted
 	ShouldReplaceBuilderMachine
+	NoBuilderMachine
 
 	buildkitGRPCPort = 1234
 )
@@ -312,7 +369,10 @@ func validateBuilderVolumes(ctx context.Context, flapsClient flapsutil.FlapsClie
 
 				return nil, err
 			}
-			time.Sleep(1 * time.Second)
+			pause.For(ctx, time.Second)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 		} else {
 			tracing.RecordError(ctx, span, err, "error getting volumes")
 
@@ -354,7 +414,10 @@ func validateBuilderMachines(ctx context.Context, flapsClient flapsutil.FlapsCli
 
 				return nil, err
 			}
-			time.Sleep(1 * time.Second)
+			pause.For(ctx, time.Second)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
 		} else {
 			tracing.RecordError(ctx, span, err, "error listing machines")
 
@@ -362,6 +425,9 @@ func validateBuilderMachines(ctx context.Context, flapsClient flapsutil.FlapsCli
 		}
 	}
 
+	if len(machines) == 0 {
+		return nil, NoBuilderMachine
+	}
 	if len(machines) != 1 {
 		span.AddEvent(fmt.Sprintf("invalid machine count %d", len(machines)))
 		tracing.RecordError(ctx, span, InvalidMachineCount, "the existing builder app has an invalid number of machines")

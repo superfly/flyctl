@@ -69,7 +69,7 @@ func TestValidateBuilder(t *testing.T) {
 
 	hasVolumes = true
 	_, err = p.validateBuilder(ctx, &flaps.App{})
-	assert.EqualError(t, err, InvalidMachineCount.Error())
+	assert.ErrorIs(t, err, NoBuilderMachine)
 
 	hasMachines = true
 	_, err = p.validateBuilder(ctx, &flaps.App{})
@@ -276,7 +276,12 @@ func TestEnsureBuilderContinuesWhenInvalidBuilderWasAlreadyDeleted(t *testing.T)
 				ListAppsFunc: func(context.Context, flaps.ListAppsRequest) ([]flaps.App, error) {
 					return []flaps.App{{Name: "old-builder"}}, nil
 				},
-				GetVolumesFunc: func(context.Context, string) ([]fly.Volume, error) { return nil, nil },
+				GetVolumesFunc: func(context.Context, string) ([]fly.Volume, error) {
+					return []fly.Volume{{ID: "vol"}}, nil
+				},
+				ListFunc: func(context.Context, string, string) ([]*fly.Machine, error) {
+					return []*fly.Machine{{ID: "one"}, {ID: "two"}}, nil
+				},
 				DeleteAppFunc: func(_ context.Context, name string) error {
 					require.Equal(t, "old-builder", name)
 					deleted = true
