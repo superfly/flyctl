@@ -5,6 +5,7 @@ package cmdv2
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
 	"github.com/spf13/pflag"
@@ -145,6 +146,39 @@ func TestCreateRoleQuestion(t *testing.T) {
 
 			require.NoError(t, RunUsersCreate(ctx, "mpg-123"))
 			require.Equal(t, []string{tt.wantRole}, got)
+			require.Empty(t, input.keys)
+		})
+	}
+}
+
+// A custom user's databases are only asked about when no flag names them.
+func TestCreateCustomUserDatabasesQuestion(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		flags map[string]string
+		keys  []string
+		want  []string
+	}{
+		{name: "no flag asks", keys: []string{keyEnter}},
+		{name: "--all-databases", flags: map[string]string{"all-databases": "true"}},
+		{name: "--database", flags: map[string]string{"database": "app1"}, want: []string{"app1"}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, _, _ := usersTestContext(t, false)
+			setFlags(t, ctx, map[string]string{"username": "x", "role": "custom"})
+			setFlags(t, ctx, tt.flags)
+			ctx, input, stdout := withKeys(ctx, tt.keys...)
+			var requests []flaps.CreateManagedPostgresUserRequest
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{CreateManagedPostgresUserFunc: func(_ context.Context, _ string, req flaps.CreateManagedPostgresUserRequest) (flaps.ManagedPostgresUser, error) {
+				requests = append(requests, req)
+
+				return flaps.ManagedPostgresUser{Username: req.Username, Role: flaps.ManagedPostgresUserRole(req.Role)}, nil
+			}})
+			ctx = mpgv2.NewContextWithClient(ctx, nil)
+
+			require.NoError(t, RunUsersCreate(ctx, "mpg-123"))
+			require.Equal(t, []flaps.CreateManagedPostgresUserRequest{{Username: "x", Role: "custom", Databases: tt.want}}, requests)
+			require.Equal(t, len(tt.keys) > 0, strings.Contains(stdout.String(), "Which databases can the user connect to?"))
 			require.Empty(t, input.keys)
 		})
 	}

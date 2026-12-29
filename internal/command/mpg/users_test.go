@@ -170,14 +170,23 @@ func TestUsersEmptyDatabaseRefusedBeforeLookup(t *testing.T) {
 	}
 }
 
-func TestUsersSetDatabasesBothFlagsRefusedFirst(t *testing.T) {
-	cmd := newUsersSetDatabases()
-	require.NoError(t, cmd.Flags().Parse([]string{"mpg-123", "-u", "x", "--database", "a", "--all-databases"}))
-	io, _, stdout, _ := iostreams.Test()
-	ctx := iostreams.NewContext(context.Background(), io)
-	ctx = config.NewContext(ctx, &config.Config{JSONOutput: true})
-	ctx = flagctx.NewContext(ctx, cmd.Flags())
-	// No client context: a cluster lookup would panic.
-	require.EqualError(t, runUsersSetDatabases(ctx), "use either --database or --all-databases")
-	require.Empty(t, stdout.String())
+func TestUsersBothDatabasesFlagsRefusedFirst(t *testing.T) {
+	for name, tc := range map[string]struct {
+		cmd *cobra.Command
+		run func(context.Context) error
+	}{
+		"create":        {newUsersCreate(), runUsersCreate},
+		"set-databases": {newUsersSetDatabases(), runUsersSetDatabases},
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.NoError(t, tc.cmd.Flags().Parse([]string{"mpg-123", "-u", "x", "--database", "a", "--all-databases"}))
+			io, _, stdout, _ := iostreams.Test()
+			ctx := iostreams.NewContext(context.Background(), io)
+			ctx = config.NewContext(ctx, &config.Config{JSONOutput: true})
+			ctx = flagctx.NewContext(ctx, tc.cmd.Flags())
+			// No client context: a cluster lookup would panic.
+			require.EqualError(t, tc.run(ctx), "use either --database or --all-databases")
+			require.Empty(t, stdout.String())
+		})
+	}
 }

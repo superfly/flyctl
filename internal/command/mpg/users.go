@@ -102,7 +102,9 @@ schema_admin, writer and reader reach every database. custom users get no
 access until you give it with fly mpg users grant, or add them to a group
 role with fly mpg roles add-member. Only they can be limited to some
 databases with --database, so --database without --role means --role custom.
-custom users need a v2 cluster.
+--all-databases gives them every database, including ones created later.
+Without either flag, you're asked in a terminal; without a terminal, they get
+every database. custom users need a v2 cluster.
 
 With no cluster ID, you pick an organization (unless FLY_ORG is set) and a
 cluster from lists in a terminal; without a terminal, the cluster ID is
@@ -119,7 +121,7 @@ To give an app a connection string for the new user, use
 		requireMacaroonToken,
 	)
 	cmd.Example = `  fly mpg users create <CLUSTER_ID> --username reporting --role reader
-  fly mpg users create <CLUSTER_ID> --username analyst --role custom
+  fly mpg users create <CLUSTER_ID> --username analyst --role custom --all-databases
   fly mpg users create <CLUSTER_ID> --username analyst --role custom --database app1 --database app2`
 
 	cmd.Args = cobra.MaximumNArgs(1)
@@ -140,6 +142,10 @@ To give an app a connection string for the new user, use
 			Shorthand:   "d",
 			Description: "Limit a custom user to this database; repeat for more (default: every database, including new ones)",
 		},
+		flag.Bool{
+			Name:        "all-databases",
+			Description: "Let the user connect to every database, including ones created later",
+		},
 	)
 
 	return cmd
@@ -149,6 +155,9 @@ func runUsersCreate(ctx context.Context) error {
 	// Refused before any lookup or prompt: no answer can make them valid.
 	if err := cmdv2.CheckDatabasesFlag(ctx); err != nil {
 		return err
+	}
+	if flag.IsSpecified(ctx, "database") && flag.GetBool(ctx, "all-databases") {
+		return errors.New("use either --database or --all-databases")
 	}
 	role := flag.GetString(ctx, "role")
 	if flag.IsSpecified(ctx, "database") && role != "" && role != string(flaps.ManagedPostgresUserRoleCustom) {
