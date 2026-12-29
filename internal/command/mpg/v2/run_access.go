@@ -217,7 +217,8 @@ func selectAccessLevel(ctx context.Context) (string, error) {
 
 // withAddDatabaseHint adds, to a refused grant, the command that lets a
 // limited user connect to database. set-databases replaces the whole list, so
-// the command names every database the user has now.
+// the command names every database the user has now. It is only added for a
+// database the cluster lists: it would fail for any other one.
 func withAddDatabaseHint(ctx context.Context, clusterID, username, database string, err error) error {
 	var flapsErr *flaps.FlapsError
 	if !errors.As(err, &flapsErr) || flapsErr.ResponseStatusCode != http.StatusBadRequest {
@@ -225,6 +226,10 @@ func withAddDatabaseHint(ctx context.Context, clusterID, username, database stri
 	}
 	user, listErr := findLimitedUser(ctx, clusterID, username)
 	if listErr != nil || user == nil || slices.Contains(user.Databases, database) {
+		return err
+	}
+	databases, listErr := listDatabasesPublicFirst(ctx, flapsutil.ClientFromContext(ctx), mpgv2.ClientFromContext(ctx), clusterID)
+	if listErr != nil || !slices.ContainsFunc(databases, func(d mpgv2.Database) bool { return d.Name == database }) {
 		return err
 	}
 

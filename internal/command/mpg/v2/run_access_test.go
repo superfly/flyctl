@@ -110,24 +110,43 @@ func TestRunAccessGrant(t *testing.T) {
 }
 
 // A user limited to databases can't be given access to another one. The
-// error names the command that adds it, with the databases it has now.
+// error names the command that adds it, with the databases it has now, when
+// the cluster has that database.
 func TestRunAccessGrantRefusedForLimitedUser(t *testing.T) {
 	const cantConnect = `user "analyst" can't connect to database "app"; add the database to the user first`
+	limited := flaps.ManagedPostgresUser{Username: "analyst", Role: flaps.ManagedPostgresUserRoleCustom, DatabasesLimited: true, Databases: []string{"app1"}}
 
 	for _, tt := range []struct {
-		name     string
-		body     string
-		user     flaps.ManagedPostgresUser
-		listErr  error
-		wantErr  string
-		wantHint string
+		name         string
+		body         string
+		user         flaps.ManagedPostgresUser
+		listErr      error
+		databases    []flaps.ManagedPostgresDatabase
+		databasesErr error
+		wantErr      string
+		wantHint     string
 	}{
 		{
-			name:     "limited user",
-			body:     `{"error":"user \"analyst\" can't connect to database \"app\"; add the database to the user first"}`,
-			user:     flaps.ManagedPostgresUser{Username: "analyst", Role: flaps.ManagedPostgresUserRoleCustom, DatabasesLimited: true, Databases: []string{"app1"}},
-			wantErr:  cantConnect,
-			wantHint: "Add it with: fly mpg users set-databases mpg-123 --username analyst --database app1 --database app",
+			name:      "limited user",
+			body:      `{"error":"user \"analyst\" can't connect to database \"app\"; add the database to the user first"}`,
+			user:      limited,
+			databases: []flaps.ManagedPostgresDatabase{{Name: "app"}, {Name: "app1"}},
+			wantErr:   cantConnect,
+			wantHint:  "Add it with: fly mpg users set-databases mpg-123 --username analyst --database app1 --database app",
+		},
+		{
+			name:      "no such database",
+			body:      `{"error":"database \"app\" does not exist"}`,
+			user:      limited,
+			databases: []flaps.ManagedPostgresDatabase{{Name: "app1"}},
+			wantErr:   `database "app" does not exist`,
+		},
+		{
+			name:         "the databases list fails",
+			body:         `{"error":"another refusal"}`,
+			user:         limited,
+			databasesErr: apiAnswer(500, `{"error":"boom"}`),
+			wantErr:      "another refusal",
 		},
 		{
 			name:    "400 for a user that is not limited",
@@ -154,6 +173,9 @@ func TestRunAccessGrantRefusedForLimitedUser(t *testing.T) {
 					lists++
 
 					return flaps.ManagedPostgresUserList{Users: []flaps.ManagedPostgresUser{tt.user}}, tt.listErr
+				},
+				ListManagedPostgresDatabasesFunc: func(context.Context, string) ([]flaps.ManagedPostgresDatabase, error) {
+					return tt.databases, tt.databasesErr
 				},
 			})
 
