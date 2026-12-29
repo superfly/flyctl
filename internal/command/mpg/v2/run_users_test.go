@@ -462,6 +462,57 @@ func TestRunUsersSetRoleRouting(t *testing.T) {
 	}
 }
 
+// The API's refusal of a limited user doesn't name the command to run first,
+// so set-role looks the user up and adds it.
+func TestRunUsersSetRoleLimitedUser(t *testing.T) {
+	const limited = `{"error":"user \"analyst\" is limited to databases; give it every database before changing its role"}`
+	for _, tt := range []struct {
+		name           string
+		body           string
+		user           flaps.ManagedPostgresUser
+		wantErr        string
+		wantSuggestion string
+	}{
+		{
+			name:           "limited user from --username",
+			body:           limited,
+			user:           flaps.ManagedPostgresUser{Username: "analyst", Role: flaps.ManagedPostgresUserRoleCustom, DatabasesLimited: true, Databases: []string{"app1"}},
+			wantErr:        `failed to update user role: user "analyst" is limited to databases; give it every database before changing its role`,
+			wantSuggestion: "Give it every database first: fly mpg users set-databases mpg-123 --username analyst --all-databases",
+		},
+		{
+			name:    "400 for a user that is not limited",
+			body:    `{"error":"another refusal"}`,
+			user:    flaps.ManagedPostgresUser{Username: "analyst", Role: flaps.ManagedPostgresUserRoleWriter},
+			wantErr: "failed to update user role: another refusal",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, _, _ := usersTestContext(t, false)
+			require.NoError(t, flag.SetString(ctx, "username", "analyst"))
+			require.NoError(t, flag.SetString(ctx, "role", "reader"))
+			lists := 0
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+				ListManagedPostgresUsersWithSupportFunc: func(context.Context, string) (flaps.ManagedPostgresUserList, error) {
+					lists++
+
+					return flaps.ManagedPostgresUserList{Users: []flaps.ManagedPostgresUser{tt.user}}, nil
+				},
+				UpdateManagedPostgresUserRoleFunc: func(context.Context, string, string, flaps.UpdateManagedPostgresUserRoleRequest) error {
+					require.Zero(t, lists, "no list before the update")
+
+					return apiAnswer(400, tt.body)
+				},
+			})
+
+			err := RunUsersSetRole(ctx, "mpg-123")
+			require.EqualError(t, err, tt.wantErr)
+			require.Equal(t, tt.wantSuggestion, flyerr.GetErrorSuggestion(err))
+			require.Equal(t, 1, lists)
+		})
+	}
+}
+
 // A user with a built-in role that becomes custom loses all access, so
 // set-role asks first. A user without one has nothing to lose.
 func TestRunUsersSetRoleCustomConfirmation(t *testing.T) {

@@ -176,6 +176,11 @@ A user with a built-in role that becomes custom loses all access until an
 admin user grants it with SQL, so you're asked to confirm unless you pass
 --yes; without a terminal, --yes is then required.
 
+A custom user that is limited to some databases, or that was given access,
+can't change role. First give it every database with fly mpg users
+set-databases --all-databases, and remove its access with fly mpg users
+revoke.
+
 With no cluster ID, you pick an organization (unless FLY_ORG is set) and a
 cluster from lists in a terminal; without a terminal, the cluster ID is
 required.`

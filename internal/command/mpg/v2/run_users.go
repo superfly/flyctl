@@ -408,6 +408,15 @@ func RunUsersSetRole(ctx context.Context, clusterID string) error {
 		return err
 	}
 
+	// Only custom users can be limited to databases.
+	toBuiltIn := role != string(flaps.ManagedPostgresUserRoleCustom)
+	if toBuiltIn && user != nil && user.DatabasesLimited {
+		return flyerr.WithSuggestion(
+			fmt.Errorf("user %s is limited to some databases, and only custom users can be", username),
+			limitedUserHint(clusterID, username),
+		)
+	}
+
 	if role == string(flaps.ManagedPostgresUserRoleCustom) && !flag.GetYes(ctx) {
 		confirmed, err := confirmSetRoleCustom(ctx, clusterID, username, user)
 		if err != nil || !confirmed {
@@ -430,6 +439,14 @@ func RunUsersSetRole(ctx context.Context, clusterID string) error {
 		},
 	)
 	if err != nil {
+		// A user named with --username wasn't listed, so look at it now.
+		var flapsErr *flaps.FlapsError
+		if toBuiltIn && user == nil && errors.As(err, &flapsErr) && flapsErr.ResponseStatusCode == http.StatusBadRequest {
+			if limited, listErr := findLimitedUser(ctx, clusterID, username); listErr == nil && limited != nil {
+				return flyerr.WithSuggestion(err, limitedUserHint(clusterID, username))
+			}
+		}
+
 		return err
 	}
 
@@ -463,6 +480,11 @@ func writeUser(ctx context.Context, what, clusterID string, public, legacy func(
 	}
 
 	return flyerr.WithSuggestion(err, writeAccessHint)
+}
+
+// limitedUserHint names the command that lifts a user's database limit.
+func limitedUserHint(clusterID, username string) string {
+	return fmt.Sprintf("Give it every database first: fly mpg users set-databases %s --username %s --all-databases", clusterID, username)
 }
 
 // builtInUserRoles are the roles that give access to every database on their
