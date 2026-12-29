@@ -492,6 +492,52 @@ func TestDeployWithConfig_DepotFallbackSelection(t *testing.T) {
 	}
 }
 
+func TestDeployWaitsForSharedBuilder(t *testing.T) {
+	for _, missing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("missing on first lookup=%t", missing), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				makeTerminalLoggerQuiet(t)
+				dir := t.TempDir()
+				fsys, _ := fs.Sub(testdata, "testdata/basic")
+				require.NoError(t, copyFS(fsys, dir))
+				cfg, err := appconfig.LoadConfig(filepath.Join(dir, "fly.toml"))
+				require.NoError(t, err)
+				cmd := New()
+				require.NoError(t, cmd.ParseFlags([]string{"--depot=false", "--remote-only", "--wg=true", "--builder-pool=false"}))
+				streams, _, _, _ := iostreams.Test()
+				ctx := iostreams.NewContext(t.Context(), streams)
+				ctx = config.NewContext(ctx, &config.Config{Tokens: tokens.Parse("test-token")})
+				ctx = launchdarkly.NewContextWithClient(ctx, &launchdarkly.Client{})
+				ctx = flagctx.NewContext(ctx, cmd.Flags())
+				ctx = appconfig.WithName(ctx, cfg.AppName)
+				ctx = state.WithWorkingDirectory(ctx, dir)
+				ctx = flyutil.NewContextWithClient(ctx, inmem.NewServer().Client())
+				ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{})
+				app := &flaps.App{Name: cfg.AppName, Organization: flaps.AppOrganizationInfo{Slug: "org"}}
+				lookups := 0
+				ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+					GetAppFunc: func(context.Context, string) (*flaps.App, error) { return app, nil },
+					ListAppsFunc: func(context.Context, flaps.ListAppsRequest) ([]flaps.App, error) {
+						lookups++
+						if missing && lookups == 1 {
+							return nil, errors.New("Could not find App")
+						}
+						return []flaps.App{{Name: "shared-builder"}}, nil
+					},
+					GetVolumesFunc: func(context.Context, string) ([]fly.Volume, error) { return nil, nil },
+					DeleteAppFunc:  func(context.Context, string) error { t.Fatal("deleted a provisioning builder"); return nil },
+				})
+
+				start := time.Now()
+				_, err = prepareDeploymentImage(ctx, app, cfg)
+				require.ErrorContains(t, err, "shared-builder")
+				require.Contains(t, flyerr.GetErrorSuggestion(err), "--recreate-builder")
+				require.Equal(t, time.Minute, time.Since(start), "switching to HTTPS should not repeat the wait")
+			})
+		})
+	}
+}
+
 func TestDeployWithConfig_CanceledWireguardBuildDoesNotRetry(t *testing.T) {
 	makeTerminalLoggerQuiet(t)
 

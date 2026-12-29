@@ -461,8 +461,9 @@ func prepareDeploymentImage(ctx context.Context, app *flaps.App, appConfig *appc
 		err = ctx.Err()
 		recordBuilderFailover(span, usedWireguard, httpFailover, false, false, "none", err)
 	} else if err != nil {
+		// Retry a missing app with a fresh lookup. Another deploy may already
+		// be provisioning its replacement. Only --recreate-builder forces it.
 		noBuilder := strings.Contains(err.Error(), "Could not find App")
-		recreateBuilder = recreateBuilder || noBuilder
 		// Failing over to HTTPS only helps a build that went to its builder over
 		// WireGuard; any other build would just run again unchanged.
 		retryable := canRetryBuild(ctx, err)
@@ -617,7 +618,8 @@ func printDeploySuccess(ctx context.Context, appConfig *appconfig.Config, assign
 // Changing the builder transport cannot fix a failed RUN step or a registry
 // transport failure after the build. Never start a new build after cancellation.
 func canRetryBuild(ctx context.Context, err error) bool {
-	return ctx.Err() == nil && !imgsrc.IsBuildFailure(err) && !imgsrc.IsRegistryBlobTransportError(err)
+	return ctx.Err() == nil && !errors.Is(err, imgsrc.ErrWaitingForBuilder) &&
+		!imgsrc.IsBuildFailure(err) && !imgsrc.IsRegistryBlobTransportError(err)
 }
 
 // httpsFailoverError picks the error to report when a build failed over
