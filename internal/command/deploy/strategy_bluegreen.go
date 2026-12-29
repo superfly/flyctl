@@ -568,24 +568,29 @@ func (bg *blueGreen) renderMachineHealthchecks(state map[string]*fly.HealthCheck
 	}
 }
 
-func (bg *blueGreen) allMachinesHealthy(stateMap map[string]*fly.HealthCheckStatus) bool {
-	passed := 0
+// Protected by healthLock. A normal poll can finish its worker with less
+// evidence than we need to move the whole deployment forward early.
+type greenHealthResults struct {
+	checks         map[string]*fly.HealthCheckStatus
+	earlyUntil     map[string]time.Time
+	unverifiedPass bool
+}
 
+func (bg *blueGreen) allMachinesHealthy(results *greenHealthResults) bool {
 	bg.healthLock.RLock()
 	defer bg.healthLock.RUnlock()
-	for _, v := range stateMap {
-		// we initialize all machine ids with an empty struct, so all fields are zero'd on init.
-		// without v.hcs.Total != 0, the first call to this function will pass since 0 == 0
-		if v.Total == 0 {
-			continue
+	for _, until := range results.earlyUntil {
+		if results.unverifiedPass || !time.Now().Before(until) {
+			return false
 		}
-
-		if v.Passing == v.Total {
-			passed += 1
+	}
+	for _, status := range results.checks {
+		if status.Total == 0 || !status.AllPassing() {
+			return false
 		}
 	}
 
-	return passed == len(stateMap)
+	return true
 }
 
 func (bg *blueGreen) WaitForGreenMachinesToBeHealthy(ctx context.Context) (waitErr error) {
@@ -602,14 +607,17 @@ func (bg *blueGreen) WaitForGreenMachinesToBeHealthy(ctx context.Context) (waitE
 	// Keep the lookup cause if the health deadline expires before the retry.
 	missing := make(map[string]error) // protected by healthLock
 
-	machineIDToHealthStatus := map[string]*fly.HealthCheckStatus{}
+	results := &greenHealthResults{
+		checks:     make(map[string]*fly.HealthCheckStatus),
+		earlyUntil: make(map[string]time.Time),
+	}
 	errChan := make(chan error, len(bg.greenMachines))
-	render := bg.renderMachineHealthchecks(machineIDToHealthStatus)
+	render := bg.renderMachineHealthchecks(results.checks)
 
 	for _, gm := range bg.greenMachines {
 		if gm.launchInput.SkipLaunch {
 			diagnostics.skipped++
-			machineIDToHealthStatus[gm.leasableMachine.FormattedMachineId()] = &fly.HealthCheckStatus{Total: 1, Passing: 1}
+			results.checks[gm.leasableMachine.FormattedMachineId()] = &fly.HealthCheckStatus{Total: 1, Passing: 1}
 
 			continue
 		}
@@ -622,7 +630,7 @@ func (bg *blueGreen) WaitForGreenMachinesToBeHealthy(ctx context.Context) (waitE
 			continue
 		}
 
-		machineIDToHealthStatus[gm.leasableMachine.FormattedMachineId()] = &fly.HealthCheckStatus{}
+		results.checks[gm.leasableMachine.FormattedMachineId()] = &fly.HealthCheckStatus{}
 		diagnostics.statuses[gm.leasableMachine.FormattedMachineId()] = nil
 	}
 
@@ -638,15 +646,15 @@ func (bg *blueGreen) WaitForGreenMachinesToBeHealthy(ctx context.Context) (waitE
 			continue
 		}
 
-		go func(m machine.LeasableMachine) {
+		go func(gm *machineUpdateEntry) {
+			m := gm.leasableMachine
 			id := m.Machine().ID
 			interval, delay := m.GetMinIntervalAndMinGracePeriod()
 			grace := delay
-			firstPoll := true
 			diagnostics.graceStarted(grace)
 			// Only this deployment's newly created greens get extra reads on 404.
 			notFoundRetries := 2
-			for {
+			for firstPoll := true; ; firstPoll = false {
 				select {
 				case <-waitCtx.Done():
 					return
@@ -654,7 +662,6 @@ func (bg *blueGreen) WaitForGreenMachinesToBeHealthy(ctx context.Context) (waitE
 				}
 				if firstPoll {
 					diagnostics.graceFinished(grace)
-					firstPoll = false
 				}
 				if waitCtx.Err() != nil {
 					return
@@ -692,17 +699,36 @@ func (bg *blueGreen) WaitForGreenMachinesToBeHealthy(ctx context.Context) (waitE
 				}
 
 				status := updateMachine.AllHealthChecks()
-				diagnostics.observeChecks(m.FormattedMachineId(), status)
+				passing := status.Total > 0 && status.AllPassing()
+				unverified := passing && !verifiedGreenChecks(m.Machine(), updateMachine, greenCheckNames(gm.launchInput.Config))
+				key := m.FormattedMachineId()
+				diagnostics.observeChecks(key, status)
 				bg.healthLock.Lock()
 				delete(missing, id)
-				machineIDToHealthStatus[m.FormattedMachineId()] = status
+				delete(results.earlyUntil, key)
+				results.checks[key] = status
+				results.unverifiedPass = results.unverifiedPass || unverified
 				bg.healthLock.Unlock()
 
-				if (status.Total == status.Passing) && (status.Total != 0) {
+				if passing {
 					return
 				}
+
+				// Allow one second to wait and one to read, without moving the next
+				// regular poll. Keep that poll if other greens still aren't ready.
+				if firstPoll && status.Total == 0 && interval > 2*time.Second {
+					next := time.Now().Add(interval)
+					if early := bg.recheckGreenHealth(waitCtx, gm, diagnostics); early != nil {
+						diagnostics.observeChecks(key, early)
+						bg.healthLock.Lock()
+						results.checks[key] = early
+						results.earlyUntil[key] = next
+						bg.healthLock.Unlock()
+					}
+					delay = time.Until(next)
+				}
 			}
-		}(gm.leasableMachine)
+		}(gm)
 	}
 
 	tick := time.NewTicker(90 * time.Millisecond)
@@ -712,7 +738,7 @@ func (bg *blueGreen) WaitForGreenMachinesToBeHealthy(ctx context.Context) (waitE
 		if waitErr == context.Canceled {
 			return waitErr
 		}
-		if ctx.Err() == nil && bg.allMachinesHealthy(machineIDToHealthStatus) {
+		if ctx.Err() == nil && bg.allMachinesHealthy(results) {
 			render()
 			return nil
 		}
