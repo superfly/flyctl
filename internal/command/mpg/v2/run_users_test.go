@@ -407,6 +407,7 @@ func TestRunUsersSetRoleRouting(t *testing.T) {
 		{name: "token without write access", publicErr: apiAnswer(404, clusterNotFoundBody), legacyErr: errors.New("legacy boom"), wantLegacy: true, wantExactErr: "failed to update user role: legacy boom", wantSuggestion: "Your token may not have write access to this cluster."},
 		{name: "one prefix only", role: "custom", publicErr: fmt.Errorf("failed to update Managed Postgres user role: %w", apiAnswer(400, `{"error":"another refusal"}`)), wantExactErr: "failed to update user role: another refusal"},
 		{name: "waking cluster", wakingFirst: true},
+		{name: "change did not finish", publicErr: apiAnswer(500, `{"error":"the backend's text"}`), wantErr: "the backend's text"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			role := tt.role
@@ -571,7 +572,6 @@ func TestRunUsersSetRoleCustomConfirmation(t *testing.T) {
 }
 
 func TestRunUsersSetDatabases(t *testing.T) {
-	const appliedNote = "Note: the change may already be in place. It is safe to run the same command again."
 	for _, tt := range []struct {
 		name           string
 		username       string
@@ -584,7 +584,6 @@ func TestRunUsersSetDatabases(t *testing.T) {
 		wantErr        string
 		wantNotChanged string
 		wantStdout     []string
-		wantStderr     []string
 	}{
 		{
 			name:       "limit to databases",
@@ -656,23 +655,30 @@ func TestRunUsersSetDatabases(t *testing.T) {
 			wantErr:   `isn't a custom user`,
 		},
 		{
-			name:       "server error after limiting may have applied",
-			username:   "analyst",
-			databases:  []string{"app1"},
-			yes:        true,
-			publicErr:  apiAnswer(500, `{"error":"failed to end sessions"}`),
-			wantReq:    &flaps.SetManagedPostgresUserDatabasesRequest{DatabasesLimited: true, Databases: []string{"app1"}},
-			wantErr:    "failed to update databases for user analyst",
-			wantStderr: []string{appliedNote, "running the command again ends them"},
+			name:      "no answer in time",
+			username:  "analyst",
+			databases: []string{"app1"},
+			yes:       true,
+			publicErr: apiAnswer(503, `{"error":"The cluster did not answer in time. The change may have been applied. Check before trying again."}`),
+			wantReq:   &flaps.SetManagedPostgresUserDatabasesRequest{DatabasesLimited: true, Databases: []string{"app1"}},
+			wantErr:   "The cluster did not answer in time. The change may have been applied. Check before trying again.",
 		},
 		{
-			name:       "transport error may have applied",
-			username:   "analyst",
-			all:        true,
-			publicErr:  errors.New("connection reset"),
-			wantReq:    &flaps.SetManagedPostgresUserDatabasesRequest{},
-			wantErr:    "connection reset",
-			wantStderr: []string{appliedNote},
+			name:      "change did not finish",
+			username:  "analyst",
+			databases: []string{"app1"},
+			yes:       true,
+			publicErr: apiAnswer(500, `{"error":"the backend's text"}`),
+			wantReq:   &flaps.SetManagedPostgresUserDatabasesRequest{DatabasesLimited: true, Databases: []string{"app1"}},
+			wantErr:   "the backend's text",
+		},
+		{
+			name:      "transport error",
+			username:  "analyst",
+			all:       true,
+			publicErr: errors.New("connection reset"),
+			wantReq:   &flaps.SetManagedPostgresUserDatabasesRequest{},
+			wantErr:   "failed to update databases for user analyst: connection reset",
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -727,17 +733,10 @@ func TestRunUsersSetDatabases(t *testing.T) {
 			for _, want := range tt.wantStdout {
 				require.Contains(t, stdout.String(), want)
 			}
-			switch {
-			case tt.wakingFirst:
+			if tt.wakingFirst {
 				require.Equal(t, wakingNotice, stderr.String())
-			case tt.wantStderr == nil:
+			} else {
 				require.Empty(t, stderr.String())
-			}
-			for _, want := range tt.wantStderr {
-				require.Contains(t, stderr.String(), want)
-			}
-			if tt.wantReq != nil && !tt.wantReq.DatabasesLimited {
-				require.NotContains(t, stderr.String(), "running the command again ends them")
 			}
 		})
 	}
@@ -811,6 +810,7 @@ func TestRunUsersDeleteRoutingAndYes(t *testing.T) {
 		{name: "missing user is the API's answer", publicErr: apiAnswer(404, `{"error":"User not found"}`), wantExactErr: "failed to delete user: User not found"},
 		{name: "token without write access", publicErr: apiAnswer(404, clusterNotFoundBody), legacyErr: errors.New("legacy boom"), wantLegacy: true, wantExactErr: "failed to delete user: legacy boom", wantSuggestion: "Your token may not have write access to this cluster."},
 		{name: "waking cluster", wakingFirst: true},
+		{name: "deleted but sessions left", publicErr: apiAnswer(500, `{"error":"user \"analyst\" deleted, but ending its sessions failed; retry to end them: boom"}`), wantErr: "deleted, but ending its sessions failed"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx, stdout, stderr := usersTestContext(t, false)

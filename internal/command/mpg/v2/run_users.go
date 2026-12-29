@@ -581,18 +581,6 @@ func lookupCustomUser(ctx context.Context, clusterID, username string) (mpgv2.Us
 	return users[i], nil
 }
 
-// setDatabasesMayHaveApplied reports whether a failed set-databases call may
-// still have changed the user. The server applies the change before it ends
-// the user's sessions, so a server error can come after the change.
-func setDatabasesMayHaveApplied(err error) bool {
-	var flapsErr *flaps.FlapsError
-	if !errors.As(err, &flapsErr) {
-		return true
-	}
-
-	return flapsErr.ResponseStatusCode >= 500 && flapsErr.ResponseStatusCode != http.StatusNotImplemented
-}
-
 // userDatabasesJSON is the access set-databases leaves in place, printed with
 // --json.
 type userDatabasesJSON struct {
@@ -674,13 +662,6 @@ func RunUsersSetDatabases(ctx context.Context, clusterID string) error {
 		return flapsClient.SetManagedPostgresUserDatabases(ctx, clusterID, username, req)
 	})
 	if err != nil {
-		if setDatabasesMayHaveApplied(err) {
-			fmt.Fprintln(io.ErrOut, "Note: the change may already be in place. It is safe to run the same command again.")
-			if req.DatabasesLimited {
-				fmt.Fprintln(io.ErrOut, "Sessions in other databases may still be open; running the command again ends them.")
-			}
-		}
-
 		return apiCallError(fmt.Sprintf("failed to update databases for user %s", username), clusterID, true, err)
 	}
 
