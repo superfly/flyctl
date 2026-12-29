@@ -44,10 +44,34 @@ func isDepotGracefulStop(err error) bool {
 		st.Message() == `closing transport due to: connection error: desc = "error reading from server: EOF", received prior goaway: code: NO_ERROR, debug data: "graceful_stop"`
 }
 
+// Keep the first stream error, but let an in-flight Solve report the same
+// shutdown before canceling it. Caller cancellation always reaches Solve
+// directly. A missing response at the deadline is not evidence for a retry.
+func (s *depotSolve) solveContext(ctx, groupCtx context.Context) (context.Context, context.CancelFunc) {
+	solveCtx, cancel := context.WithCancelCause(ctx)
+	stop := context.AfterFunc(groupCtx, func() {
+		cause := context.Cause(groupCtx)
+		if !s.inputRequested.Load() && isDepotGracefulStop(cause) {
+			select {
+			case <-solveCtx.Done():
+				return
+			case <-time.After(time.Second):
+				cause = context.Canceled
+			}
+		}
+		cancel(cause)
+	})
+
+	return solveCtx, func() {
+		stop()
+		cancel(context.Canceled)
+	}
+}
+
 // Client.Solve returns the first error from Solve, Status or Session. Use the
 // same connection's control API for Depot's single Dockerfile image export so
 // we can check the unary result even when the status stream fails first.
-func (s *depotSolve) run(ctx context.Context, c *client.Client, opt client.SolveOpt, ch chan *client.SolveStatus) (*client.SolveResponse, error) {
+func (s *depotSolve) run(ctx context.Context, c *client.Client, opt client.SolveOpt, ch chan *client.SolveStatus, displayDone <-chan struct{}) (*client.SolveResponse, error) {
 	defer close(ch)
 
 	// As in BuildKit, drain progress independently of Solve cancellation.
@@ -57,9 +81,15 @@ func (s *depotSolve) run(ctx context.Context, c *client.Client, opt client.Solve
 	if err != nil {
 		return nil, errors.Wrap(err, "failed to create session")
 	}
+	group, groupCtx := errgroup.WithContext(ctx)
 	sess.Allow(filesync.NewFSSyncProvider(filesync.StaticDirSource(opt.LocalMounts), func(_ string, filter *fsutil.FilterOpt) error {
 		// dockerfile.v0 must request local files before executing any steps.
 		s.inputRequested.Store(true)
+		// During the grace period collect only the pending result. A live
+		// session must not start feeding a build after Status failed.
+		if err := groupCtx.Err(); err != nil {
+			return err
+		}
 		// Match the ownership of Client.Solve's local mounts.
 		filter.Map = func(_ string, st *fstypes.Stat) fsutil.MapResult {
 			st.Uid, st.Gid = 0, 0
@@ -87,7 +117,8 @@ func (s *depotSolve) run(ctx context.Context, c *client.Client, opt client.Solve
 		ExporterAttrsDeprecated: export.Attrs,
 	}
 	api := c.ControlClient()
-	group, solveCtx := errgroup.WithContext(ctx)
+	solveCtx, cancelSolve := s.solveContext(ctx, groupCtx)
+	defer cancelSolve()
 	group.Go(func() error { return sess.Run(streamCtx, c.Dialer()) })
 	activity := make(chan struct{}, 1)
 	var resp *control.SolveResponse
@@ -116,8 +147,12 @@ func (s *depotSolve) run(ctx context.Context, c *client.Client, opt client.Solve
 			case activity <- struct{}{}:
 			default:
 			}
-			// newDisplay drains through close, even after caller cancellation.
-			ch <- client.NewSolveStatus(msg)
+			// Caller cancellation still allows final progress to drain.
+			select {
+			case ch <- client.NewSolveStatus(msg):
+			case <-displayDone:
+				return nil
+			}
 		}
 	})
 	if err := group.Wait(); err != nil {

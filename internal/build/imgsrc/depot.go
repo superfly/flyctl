@@ -418,6 +418,7 @@ func buildImageOnce(ctx context.Context, buildkitClient *client.Client, opts Ima
 	}
 
 	ch := make(chan *client.SolveStatus)
+	displayDone := make(chan struct{})
 	buildCtx := ctx
 	eg, ctx := errgroup.WithContext(ctx)
 	eg.Go(func() error {
@@ -461,7 +462,7 @@ func buildImageOnce(ctx context.Context, buildkitClient *client.Client, opts Ima
 
 		solveCtx := withSolveContexts(ctx, buildCtx)
 		if depot != nil {
-			res, err = depot.run(solveCtx, buildkitClient, solverOptions, ch)
+			res, err = depot.run(solveCtx, buildkitClient, solverOptions, ch, displayDone)
 		} else {
 			res, err = buildkitClient.Solve(solveCtx, nil, solverOptions, ch)
 		}
@@ -471,7 +472,10 @@ func buildImageOnce(ctx context.Context, buildkitClient *client.Client, opts Ima
 
 		return err
 	})
-	eg.Go(newDisplay(ch))
+	eg.Go(func() error {
+		defer close(displayDone)
+		return newDisplay(ch)()
+	})
 
 	if err := eg.Wait(); err != nil {
 		return nil, err
