@@ -142,6 +142,7 @@ type ComposeHealthcheck struct {
 	Timeout     string `yaml:"timeout"`
 	Retries     int    `yaml:"retries"`
 	StartPeriod string `yaml:"start_period"`
+	Disable     any    `yaml:"disable"`
 }
 
 // ComposeFile represents a Docker Compose file structure
@@ -255,9 +256,9 @@ func splitCommandWords(s string, comments bool) ([]string, error) {
 	parser := shellwords.Parser{ParseComment: comments}
 	parser.SetExcludeSeparators(';', '&', '|', '<', '>')
 
-	if !comments && strings.Contains(s, "$") && strings.Contains(s, "(") {
+	if !comments && (strings.Contains(s, "\\\n") || strings.Contains(s, "(")) {
 		var err error
-		s, err = literalDollarGroups(s)
+		s, err = quoteCommandLiterals(s)
 		if err != nil {
 			return nil, err
 		}
@@ -266,19 +267,35 @@ func splitCommandWords(s string, comments bool) ([]string, error) {
 	return parser.Parse(s)
 }
 
-// shellwords 1.0.15 recognized $(...) from the word after unquoting.
-// 1.0.17 looks at the input instead. Move a quoted or escaped dollar next
-// to the opening parenthesis so "pre$"(date) becomes "pre"$(date).
-func literalDollarGroups(s string) (string, error) {
+// In flyctl's Compose arguments, a backslash-newline contributes a newline
+// and $(...) is literal up to the first unescaped ')'. Since 1.0.18,
+// shellwords joins lines and parses nested groups unless we quote them.
+func quoteCommandLiterals(s string) (string, error) {
 	var out strings.Builder
-	var end, prev byte
-	start, dollar := 0, -1
+	var end, prev, beforePrev byte
+	start := 0
 	for i := 0; i < len(s); i++ {
-		pos, c := i, s[i]
+		c := s[i]
 		switch {
 		case c == '\\' && end != '\'' && i+1 < len(s):
 			i++
 			c = s[i]
+			if c == '\n' && (end == 0 || end == '"') {
+				// Spell the newline as \n so shellwords keeps it in the word.
+				out.WriteString(s[start:i])
+				out.WriteByte('n')
+				start = i + 1
+			}
+		case end == ')' && c == '(':
+			return "", fmt.Errorf("invalid command line string")
+		case end == ')' && c == ')':
+			// Quote just the parentheses and their contents, leaving
+			// the dollar as written. Even an unmatched apostrophe is data.
+			out.WriteByte('\'')
+			out.WriteString(strings.ReplaceAll(s[start:i+1], "'", `'\''`))
+			out.WriteByte('\'')
+			start = i + 1
+			end = 0
 		case end != 0 && c == end:
 			end = 0
 			if c == '\'' || c == '"' {
@@ -290,28 +307,19 @@ func literalDollarGroups(s string) (string, error) {
 		case end == 0 && c == '`':
 			end = c
 		case end == 0 && c == '(' && prev == '$':
-			// A backslash that survives unquoting prevents grouping in 1.0.15.
-			if dollar < 0 {
+			// The dollar can be quoted or escaped, but a backslash
+			// that survives unquoting prevents grouping.
+			if beforePrev == '\\' {
 				return "", fmt.Errorf("invalid command line string")
 			}
-			if dollar != i-1 {
-				out.WriteString(s[start:dollar])
-				if s[dollar] == '\\' {
-					dollar++
-				}
-				out.WriteString(s[dollar+1 : i])
-				out.WriteByte('$')
-				start = i
-			}
+			out.WriteString(s[start:i])
+			start = i
 			end = ')'
 		}
-		if c == '$' {
-			dollar = pos
-			if prev == '\\' {
-				dollar = -1
-			}
-		}
-		prev = c
+		beforePrev, prev = prev, c
+	}
+	if end == ')' {
+		return "", fmt.Errorf("invalid command line string")
 	}
 	if start == 0 {
 		return s, nil
@@ -460,7 +468,7 @@ func parseVolume(volume string) (hostPath, containerPath string, readOnly bool) 
 
 // convertHealthcheck converts a compose healthcheck to Fly healthcheck
 func convertHealthcheck(composeHC *ComposeHealthcheck) *fly.ContainerHealthcheck {
-	if composeHC == nil {
+	if composeHC == nil || healthcheckDisabled(composeHC.Disable) {
 		return nil
 	}
 
@@ -518,6 +526,27 @@ func convertHealthcheck(composeHC *ComposeHealthcheck) *fly.ContainerHealthcheck
 	}
 
 	return hc
+}
+
+// healthcheckDisabled reports whether disable turns the health check off.
+// Compose also takes it as a string, including the YAML 1.1 yes, on and y.
+func healthcheckDisabled(disable any) bool {
+	switch v := disable.(type) {
+	case nil:
+		return false
+	case bool:
+		return v
+	case string:
+		switch strings.ToLower(v) {
+		case "true", "y", "yes", "on":
+			return true
+		case "false", "n", "no", "off":
+			return false
+		}
+	}
+	terminal.Warnf("Ignoring Compose healthcheck disable \"%v\". Use true or false.", disable)
+
+	return false
 }
 
 // parseHealthcheckDuration converts a Compose duration such as "1m30s" to
@@ -597,14 +626,16 @@ func composeToMachineConfig(mConfig *fly.MachineConfig, compose *ComposeFile, ro
 		mConfig.Restart = &fly.MachineRestart{}
 	}
 
-	// Parse dependencies for all services
+	// Parse dependencies and health checks for all services
 	serviceDependencies := make(map[string]ServiceDependencies)
+	healthchecks := make(map[string]*fly.ContainerHealthcheck)
 	for serviceName, service := range compose.Services {
 		deps, err := parseDependsOn(service.DependsOn)
 		if err != nil {
 			return fmt.Errorf("failed to parse dependencies for service '%s': %w", serviceName, err)
 		}
 		serviceDependencies[serviceName] = deps
+		healthchecks[serviceName] = convertHealthcheck(service.Healthcheck)
 	}
 
 	// Create containers for all services
@@ -706,11 +737,8 @@ func composeToMachineConfig(mConfig *fly.MachineConfig, compose *ComposeFile, ro
 		container.Files = files
 
 		// Handle health checks
-		if service.Healthcheck != nil {
-			healthcheck := convertHealthcheck(service.Healthcheck)
-			if healthcheck != nil {
-				container.Healthchecks = []fly.ContainerHealthcheck{*healthcheck}
-			}
+		if healthcheck := healthchecks[serviceName]; healthcheck != nil {
+			container.Healthchecks = []fly.ContainerHealthcheck{*healthcheck}
 		}
 
 		// Handle dependencies
@@ -723,6 +751,14 @@ func composeToMachineConfig(mConfig *fly.MachineConfig, compose *ComposeFile, ro
 					condition = fly.Started
 				case DependencyConditionHealthy:
 					condition = fly.Healthy
+					// An omitted check may come from the image. Only an explicit disable conflicts.
+					if compose.Services[depName].Healthcheck != nil && healthchecks[depName] == nil {
+						if dep.Required {
+							return fmt.Errorf("service %q requires %q to be healthy (service_healthy), but its health check is disabled", serviceName, depName)
+						}
+						terminal.Warnf("Service %q only waits for %q to start, because its health check is disabled.", serviceName, depName)
+						condition = fly.Started
+					}
 				case DependencyConditionCompletedSuccessfully:
 					condition = fly.ExitedSuccessfully
 				default:

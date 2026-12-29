@@ -196,6 +196,7 @@ func runMachineStatus(ctx context.Context) (err error) {
 			machine.Version,
 			machine.State,
 			machine.ImageRefWithVersion(),
+			machine.ImageRef.Digest,
 			machine.Name,
 			machine.PrivateIP,
 			machine.Region,
@@ -210,7 +211,7 @@ func runMachineStatus(ctx context.Context) (err error) {
 		},
 	}
 
-	cols := []string{"ID", "Version", "State", "Image", "Name", "Private IP", "Region", "Process Group", "CPU Kind", "vCPUs", "Memory", "Created", "Updated", "Entrypoint", "Command"}
+	cols := []string{"ID", "Version", "State", "Image", "Image Digest", "Name", "Private IP", "Region", "Process Group", "CPU Kind", "vCPUs", "Memory", "Created", "Updated", "Entrypoint", "Command"}
 	cols = append(cols, "RootFS Size")
 	obj[0] = append(obj[0], rootfsUsageSummary(machine))
 

@@ -14,7 +14,7 @@ import (
 
 	"connectrpc.com/connect"
 	cliv1 "github.com/depot/depot-go/proto/depot/cli/v1"
-	"github.com/docker/docker/client"
+	"github.com/moby/moby/client"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go/flaps"
@@ -171,6 +171,7 @@ func (b *namedImageBuilder) Run(ctx context.Context, factory *dockerClientFactor
 
 func TestDepotFallback(t *testing.T) {
 	workerDeadline := &depotFallbackError{err: errDepotWorkerDeadline}
+	tlsTimeout := &depotFallbackError{err: errors.Join(context.DeadlineExceeded, status.Error(codes.Unavailable, depotHandshakeDeadlineMessage))}
 	reset := status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: read tcp 127.0.0.1:1234->127.0.0.1:443: read: connection reset by peer"`)
 	resetTimeout := &depotFallbackError{err: errors.Join(context.DeadlineExceeded, reset)}
 	handshakeEOF := &depotFallbackError{err: status.Error(codes.Unavailable, `connection error: desc = "transport: authentication handshake failed: EOF"`)}
@@ -184,10 +185,16 @@ func TestDepotFallback(t *testing.T) {
 		wantDocker bool
 		dockerErr  error
 	}{
+		{name: "TLS handshake deadline", depotErr: tlsTimeout, wantDocker: true},
+		{name: "Docker fails after TLS handshake deadline", depotErr: tlsTimeout, wantDocker: true, dockerErr: dockerErr},
+		{name: "explicit Depot after TLS handshake deadline", depotErr: tlsTimeout, explicit: true},
+		{name: "caller canceled after TLS handshake deadline", depotErr: tlsTimeout, cancel: true},
 		{name: "TLS reset timeout", depotErr: resetTimeout, wantDocker: true},
 		{name: "explicit Depot after TLS resets", depotErr: resetTimeout, explicit: true},
 		{name: "caller canceled after TLS resets", depotErr: resetTimeout, cancel: true},
 		{name: "persistent TLS EOF", depotErr: handshakeEOF, wantDocker: true},
+		{name: "Docker fails after persistent TLS EOF", depotErr: handshakeEOF, wantDocker: true, dockerErr: dockerErr},
+		{name: "unclassified TLS EOF", depotErr: handshakeEOF.err},
 		{name: "worker deadline", depotErr: workerDeadline, wantDocker: true},
 		{name: "Docker fails after worker deadline", depotErr: workerDeadline, wantDocker: true, dockerErr: dockerErr},
 		{name: "explicit Depot", depotErr: workerDeadline, explicit: true},
@@ -224,17 +231,17 @@ func TestDepotFallback(t *testing.T) {
 			if !tc.explicit {
 				resolver.depotFallback = new(DepotFallback)
 			}
-			image, err := resolver.buildImageWithStrategies(ctx, streams, ImageOptions{AppName: "app"}, strategies, nil)
+			opts := ImageOptions{AppName: "app", Tag: "registry.example/app:deploy", Target: "release"}
+			image, err := resolver.buildImageWithStrategies(ctx, streams, opts, strategies, nil)
 			if !tc.wantDocker {
 				require.Zero(t, dockerRuns)
+				require.False(t, resolver.depotFallback.usingDocker())
 				require.NotContains(t, stderr.String(), "retrying with a Docker builder")
 				require.ErrorIs(t, err, tc.depotErr)
 				return
 			}
 			require.Equal(t, 1, dockerRuns)
-			if tc.depotErr == resetTimeout {
-				require.True(t, resolver.depotFallback.usingDocker(), "a transport retry must stay on Docker and preserve the shared builder")
-			}
+			require.Equal(t, &opts, resolver.depotFallback.dockerOptions, "a transport retry must reuse the Docker build options")
 			require.Contains(t, stderr.String(), "retrying with a Docker builder")
 			if tc.dockerErr != nil {
 				require.ErrorIs(t, err, tc.dockerErr)
@@ -317,15 +324,9 @@ func TestDeploymentImagePinned(t *testing.T) {
 }
 
 func TestHeartbeat(t *testing.T) {
-	dc, err := client.NewClientWithOpts(client.WithHost("tcp://127.0.0.1:2375"))
-	assert.NoError(t, err)
-
-	ctx := context.Background()
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "", http.NoBody)
-	assert.NoError(t, err)
-
-	err = heartbeat(ctx, dc, req)
-	assert.Error(t, err)
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "", http.NoBody)
+	require.NoError(t, err)
+	assert.Error(t, heartbeat(t.Context(), &http.Client{}, req))
 }
 
 func TestStartHeartbeat(t *testing.T) {
@@ -334,20 +335,20 @@ func TestStartHeartbeat(t *testing.T) {
 		Tokens: &tokens.Tokens{},
 	})
 
-	dc, err := client.NewClientWithOpts(client.WithHost("tcp://127.0.0.1:2375"))
+	dc, err := client.New(client.WithHost("tcp://127.0.0.1:2375"))
 	assert.NoError(t, err)
 
 	resolver := Resolver{
 		dockerFactory: &dockerClientFactory{
 			remote: true,
-			buildFn: func(ctx context.Context, build *build) (*client.Client, error) {
-				return dc, nil
+			remoteFn: func(ctx context.Context, build *build) (*remoteClient, error) {
+				return &remoteClient{dc, &http.Client{}}, nil
 			},
 			apiClient: nil,
 			appName:   "myapp",
 		},
 		apiClient: nil,
-		heartbeatFn: func(ctx context.Context, client *client.Client, req *http.Request) error {
+		heartbeatFn: func(ctx context.Context, client *http.Client, req *http.Request) error {
 			return nil
 		},
 		provisioner: &Provisioner{},
@@ -402,9 +403,9 @@ func TestStartHeartbeatOverWireGuardlessTransport(t *testing.T) {
 
 	resolver := Resolver{
 		dockerFactory: &dockerClientFactory{
-			remote:  true,
-			buildFn: func(context.Context, *build) (*client.Client, error) { return dc, nil },
-			appName: "myapp",
+			remote:   true,
+			remoteFn: func(context.Context, *build) (*remoteClient, error) { return dc, nil },
+			appName:  "myapp",
 		},
 		heartbeatFn: heartbeat,
 		provisioner: &Provisioner{},
@@ -425,10 +426,10 @@ func TestStartHeartbeatOverWireGuardlessTransport(t *testing.T) {
 func TestStartHeartbeatFirstRetry(t *testing.T) {
 	ctx := context.Background()
 	ctx = config.NewContext(ctx, &config.Config{
-		Tokens: &tokens.Tokens{},
+		Tokens: tokens.Parse("first"),
 	})
 
-	dc, err := client.NewClientWithOpts(client.WithHost("tcp://127.0.0.1:2375"))
+	dc, err := client.New(client.WithHost("tcp://127.0.0.1:2375"))
 	assert.NoError(t, err)
 
 	numCalls := 0
@@ -436,26 +437,33 @@ func TestStartHeartbeatFirstRetry(t *testing.T) {
 	resolver := Resolver{
 		dockerFactory: &dockerClientFactory{
 			remote: true,
-			buildFn: func(ctx context.Context, build *build) (*client.Client, error) {
-				return dc, nil
+			remoteFn: func(ctx context.Context, build *build) (*remoteClient, error) {
+				return &remoteClient{dc, &http.Client{}}, nil
 			},
 			apiClient: nil,
 			appName:   "myapp",
 		},
 		apiClient: nil,
-		heartbeatFn: func(ctx context.Context, client *client.Client, req *http.Request) error {
+		heartbeatFn: func(ctx context.Context, client *http.Client, req *http.Request) error {
 			if numCalls == 0 {
+				_, password, _ := req.BasicAuth()
+				assert.Equal(t, "first", password)
+				config.Tokens(ctx).Replace(tokens.Parse("second"))
 				numCalls += 1
 
 				return errors.New("first error")
 			}
+
+			_, password, _ := req.BasicAuth()
+			assert.Equal(t, "second", password)
 
 			return nil
 		},
 		provisioner: &Provisioner{},
 	}
 
-	_, err = resolver.StartHeartbeat(ctx)
+	stop, err := resolver.StartHeartbeat(ctx)
+	defer stop.Stop()
 	assert.NoError(t, err)
 }
 
@@ -465,20 +473,20 @@ func TestStartHeartbeatNoEndpoint(t *testing.T) {
 		Tokens: &tokens.Tokens{},
 	})
 
-	dc, err := client.NewClientWithOpts(client.WithHost("tcp://127.0.0.1:2375"))
+	dc, err := client.New(client.WithHost("tcp://127.0.0.1:2375"))
 	assert.NoError(t, err)
 
 	resolver := Resolver{
 		dockerFactory: &dockerClientFactory{
 			remote: true,
-			buildFn: func(ctx context.Context, build *build) (*client.Client, error) {
-				return dc, nil
+			remoteFn: func(ctx context.Context, build *build) (*remoteClient, error) {
+				return &remoteClient{dc, &http.Client{}}, nil
 			},
 			apiClient: nil,
 			appName:   "myapp",
 		},
 		apiClient: nil,
-		heartbeatFn: func(ctx context.Context, client *client.Client, req *http.Request) error {
+		heartbeatFn: func(ctx context.Context, client *http.Client, req *http.Request) error {
 			return &httpError{
 				StatusCode: http.StatusNotFound,
 			}
@@ -496,20 +504,20 @@ func TestStartHeartbeatWError(t *testing.T) {
 		Tokens: &tokens.Tokens{},
 	})
 
-	dc, err := client.NewClientWithOpts()
+	dc, err := client.New()
 	assert.NoError(t, err)
 
 	resolver := Resolver{
 		dockerFactory: &dockerClientFactory{
 			remote: true,
-			buildFn: func(ctx context.Context, build *build) (*client.Client, error) {
-				return dc, nil
+			remoteFn: func(ctx context.Context, build *build) (*remoteClient, error) {
+				return &remoteClient{dc, &http.Client{}}, nil
 			},
 			apiClient: nil,
 			appName:   "myapp",
 		},
 		apiClient: nil,
-		heartbeatFn: func(ctx context.Context, client *client.Client, req *http.Request) error {
+		heartbeatFn: func(ctx context.Context, client *http.Client, req *http.Request) error {
 			return &httpError{
 				StatusCode: http.StatusBadRequest,
 			}

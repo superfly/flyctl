@@ -671,6 +671,10 @@ func TestReplacementWithHeldLease(t *testing.T) {
 			defer cancel()
 			var calls []string
 			client := &mock.FlapsClient{
+				GetRegionsFunc: func(context.Context) (*flaps.RegionData, error) {
+					require.NotNil(t, tc.spot)
+					return deprecatedRegions, nil
+				},
 				AcquireLeaseFunc: func(context.Context, string, string, *int) (*fly.MachineLease, error) {
 					return &fly.MachineLease{Status: "success", Data: &fly.MachineLeaseData{Nonce: "held"}}, nil
 				},
@@ -709,9 +713,9 @@ func TestReplacementWithHeldLease(t *testing.T) {
 			}
 			md := &machineDeployment{flapsClient: client, io: iostreams.FromContext(ctx), app: &flaps.App{Name: "test"}, leaseTimeout: time.Minute}
 			cfg := &fly.MachineConfig{Spot: tc.spot}
-			lm := machine.NewLeasableMachine(client, md.io, "test", &fly.Machine{ID: "old", Config: cfg, HostStatus: fly.HostStatusOk}, false)
+			lm := machine.NewLeasableMachine(client, md.io, "test", &fly.Machine{ID: "old", Region: "ord", Config: cfg, HostStatus: fly.HostStatusOk}, false)
 			require.NoError(t, lm.AcquireLease(ctx, md.leaseTimeout))
-			entry := &machineUpdateEntry{leasableMachine: lm, launchInput: &fly.LaunchMachineInput{Config: cfg}}
+			entry := &machineUpdateEntry{leasableMachine: lm, launchInput: &fly.LaunchMachineInput{Region: "ord", Config: cfg}}
 			require.NoError(t, md.updateMachineByReplace(ctx, entry))
 			require.Equal(t, tc.want, calls)
 		})

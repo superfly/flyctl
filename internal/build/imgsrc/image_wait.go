@@ -7,9 +7,9 @@ import (
 	"io"
 	"time"
 
-	"github.com/docker/docker/api/types/registry"
-	dockerclient "github.com/docker/docker/client"
-	"github.com/docker/docker/errdefs"
+	"github.com/containerd/errdefs"
+	"github.com/moby/moby/api/types/registry"
+	dockerclient "github.com/moby/moby/client"
 	"github.com/superfly/fly-go"
 	"github.com/superfly/graphql"
 )
@@ -50,10 +50,10 @@ func inspectPushedTag(ctx context.Context, docker *dockerclient.Client, tag, aut
 	defer cancel()
 
 	return waitForImage(ctx, "Registry lookup for "+tag+" has not succeeded yet", w, out, func() (registry.DistributionInspect, error, bool) {
-		current, err := docker.DistributionInspect(ctx, tag, auth)
+		current, err := docker.DistributionInspect(ctx, tag, dockerclient.DistributionInspectOptions{EncodedRegistryAuth: auth})
 		retry := errdefs.IsNotFound(err) || errdefs.IsUnavailable(err) || dockerclient.IsErrConnectionFailed(err)
 
-		return current, err, retry
+		return current.DistributionInspect, err, retry
 	})
 }
 

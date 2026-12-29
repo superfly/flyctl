@@ -15,6 +15,15 @@ import (
 	"github.com/superfly/flyctl/iostreams"
 )
 
+func TestMachineStatusImageDigest(t *testing.T) {
+	const digest = "sha256:f107dbfaa732063b31ee94aa728c4f5648a672259fd62bfaa245f9b7a53b5479"
+	m := &fly.Machine{ID: "abc", Config: &fly.MachineConfig{}, ImageRef: fly.MachineImageRef{Repository: "gitea/gitea", Tag: "28.5.0", Digest: digest}}
+	client := &mock.FlapsClient{GetFunc: func(context.Context, string, string) (*fly.Machine, error) { return m, nil }}
+	out, err := runCommand(t, newStatus(), runMachineStatus, client, m.ID)
+	require.NoError(t, err)
+	require.Contains(t, out, digest)
+}
+
 func TestMachineStatusCacheDisk(t *testing.T) {
 	for _, tc := range []struct {
 		name, path string

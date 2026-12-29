@@ -230,7 +230,7 @@ func (m *FlapsClient) GetProcesses(ctx context.Context, appName, machineID strin
 }
 
 func (m *FlapsClient) GetRegions(ctx context.Context) (*flaps.RegionData, error) {
-	panic("TODO")
+	return &flaps.RegionData{}, nil
 }
 
 func (m *FlapsClient) GetVolume(ctx context.Context, appName, volumeId string) (*fly.Volume, error) {

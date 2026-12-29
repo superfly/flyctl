@@ -19,8 +19,8 @@ import (
 	"github.com/superfly/flyctl/internal/build/imgsrc"
 	"github.com/superfly/flyctl/internal/command/launch/plan"
 	"github.com/superfly/flyctl/internal/command/mpg"
+	"github.com/superfly/flyctl/internal/env"
 	"github.com/superfly/flyctl/internal/flag"
-	"github.com/superfly/flyctl/internal/flag/flagnames"
 	"github.com/superfly/flyctl/internal/flapsutil"
 	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/haikunator"
@@ -210,23 +210,7 @@ func (state *launchState) Launch(ctx context.Context) (err error) {
 		}
 	}
 
-	// Finally write application configuration to fly.toml
-	configDir, configFile := filepath.Split(state.configPath)
-	configFileOverride := flag.GetString(ctx, flagnames.AppConfigFilePath)
-	if configFileOverride != "" {
-		configFile = configFileOverride
-	}
-
-	// Resolve config format flags if applicable
-	if flag.GetBool(ctx, "json") {
-		configFile = strings.TrimSuffix(configFile, filepath.Ext(configFile)) + ".json"
-	} else if flag.GetBool(ctx, "yaml") {
-		configFile = strings.TrimSuffix(configFile, filepath.Ext(configFile)) + ".yaml"
-	}
-
-	configPath := filepath.Join(configDir, configFile)
-	state.appConfig.SetConfigFilePath(configPath)
-	if err := state.appConfig.WriteToDisk(ctx, configPath); err != nil {
+	if err := state.writeConfig(ctx); err != nil {
 		return err
 	}
 
@@ -249,7 +233,12 @@ func (state *launchState) Launch(ctx context.Context) (err error) {
 	}
 
 	if dbErr != nil {
-		return fmt.Errorf("app %s was created, but provisioning failed:\n%w\n`fly deploy` won't retry these provisioning steps. Finish them before running %s, or run it now to deploy without them.", state.Plan.AppName, dbErr, deployHint(state.workingDir, configPath))
+		hint := "Run " + deployHint(state.workingDir, state.configPath)
+		if state.sourceInfo != nil && state.sourceInfo.DeployFromWorkspaceRoot {
+			hint = state.workspaceDeployHint()
+		}
+
+		return fmt.Errorf("app %s was created, but provisioning failed:\n%w\n`fly deploy` won't retry these provisioning steps. Finish them before deploying, or deploy now without them.\n%s", state.Plan.AppName, dbErr, hint)
 	}
 
 	if state.sourceInfo != nil {
@@ -609,7 +598,10 @@ func (state *launchState) createApp(ctx context.Context) (*fly.App, error) {
 	}
 
 	appCtx := requestauth.WithOrganizations(ctx, org.InternalNumericID)
-	app, err := flapsutil.CreateApp(appCtx, flaps.CreateAppRequest{
+	// A 502 or 503 can hide a successful create. Replaying the POST
+	// could turn our own success into a name conflict.
+	createCtx := fly.WithoutHTTPRetries(appCtx)
+	app, err := flapsutil.CreateApp(createCtx, flaps.CreateAppRequest{
 		Name: state.Plan.AppName,
 		Org:  org.Slug,
 	}, state.appNameSource())
@@ -624,9 +616,19 @@ func (state *launchState) createApp(ctx context.Context) (*fly.App, error) {
 					return nil, err
 				}
 			case errors.Is(lookupErr, flaps.ErrFlapsNotFound):
-				// Creation says the name is taken, but we still can't tell
-				// whether it's ours. Preserve the conflict instead of guessing.
-				return nil, err
+				// We still can't tell whether the app is ours. Only create
+				// a different app if the user explicitly asks for one.
+				err = flyerr.WithSuggestion(err, "App names are unique across Fly.io. To create a new app, pass --generate-name or choose another name with --name.")
+				if !iostreams.FromContext(ctx).IsInteractive() || env.IsCI() {
+					return nil, err
+				}
+				confirmed, promptErr := prompt.Confirmf(ctx, "The name %q is taken, but we couldn't find the app. Create a new app with a generated name?", state.Plan.AppName)
+				if promptErr != nil {
+					return nil, promptErr
+				}
+				if !confirmed {
+					return nil, err
+				}
 			case !flapsutil.IsAuthorizationError(lookupErr):
 				return nil, lookupErr
 			}
@@ -648,7 +650,7 @@ func (state *launchState) createApp(ctx context.Context) (*fly.App, error) {
 			state.appConfig.AppName = name
 			state.PlanSource.appNameSource = "generated"
 
-			app, err = flapsutil.CreateApp(appCtx, flaps.CreateAppRequest{Name: name, Org: org.Slug}, state.appNameSource())
+			app, err = flapsutil.CreateApp(createCtx, flaps.CreateAppRequest{Name: name, Org: org.Slug}, state.appNameSource())
 		}
 	}
 	if err != nil {
@@ -696,7 +698,7 @@ func deployHint(workingDir, configPath string) string {
 		if err != nil {
 			rel = config
 		}
-		hint += " with -c " + rel
+		hint += configHint(rel)
 	}
 
 	return hint

@@ -65,12 +65,19 @@ fly.toml is looked for only in the working directory (or at --config), so
 one in a different --path directory is overwritten without asking, and the
 image is still built from the working directory.
 
+A relative --config is read from the working directory and written under
+--path. An absolute --config must be inside the launch directory. Launch
+can update that config in place, but won't overwrite a different file when
+copying it or changing formats with --json or --yaml.
+
 If a fly.toml already exists, you're asked whether to launch with it; with
 --yes or without a terminal, pass --copy-config to use it or
 --copy-config=false to replace it. If an app you can access already has the
 name, you're asked whether to continue, since ` + "`fly deploy`" + ` deploys to an
-existing app; without a terminal that stops the launch. A name that's taken
-otherwise, or under --yes, gets a generated suffix.
+existing app. Without a terminal that stops the launch. If creation fails
+because the directory name is taken but a second lookup finds no app,
+fly asks before generating a new name. In scripts, use --generate-name or
+specify a different --name. With --yes, fly can add a suffix automatically.
 
 An app with no volume or database runs on two Machines (--ha) that stop when
 idle (--auto-stop). If the app keeps data in memory or in a local SQLite

@@ -8,12 +8,12 @@ import (
 	"io"
 	"time"
 
-	dockerclient "github.com/docker/docker/client"
 	"github.com/google/go-containerregistry/pkg/authn"
 	"github.com/google/go-containerregistry/pkg/name"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
 	"github.com/google/go-containerregistry/pkg/v1/types"
+	dockerclient "github.com/moby/moby/client"
 	"github.com/oklog/ulid/v2"
 	"github.com/opencontainers/go-digest"
 	"github.com/superfly/flyctl/internal/config"
@@ -52,7 +52,7 @@ func pushBuiltManifest(ctx context.Context, docker *dockerclient.Client, streams
 	if staging == ref {
 		return "", errors.New("recovery tag matches requested tag")
 	}
-	if err := docker.ImageTag(ctx, imageID, staging.Name()); err != nil {
+	if _, err := docker.ImageTag(ctx, dockerclient.ImageTagOptions{Source: imageID, Target: staging.Name()}); err != nil {
 		return "", err
 	}
 	// Keep the daemon tag: Docker cannot atomically untag only if another tag remains.

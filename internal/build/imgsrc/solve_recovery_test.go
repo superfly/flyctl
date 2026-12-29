@@ -12,8 +12,8 @@ import (
 	"testing"
 	"time"
 
-	dockerclient "github.com/docker/docker/client"
 	control "github.com/moby/buildkit/api/services/control"
+	dockerclient "github.com/moby/moby/client"
 	"github.com/opencontainers/go-digest"
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go/tokens"
@@ -215,7 +215,7 @@ func TestDisconnectedDockerSolve(t *testing.T) {
 				http.NotFound(w, r)
 			}))
 			defer server.Close()
-			docker, err := dockerclient.NewClientWithOpts(dockerclient.WithHost("tcp://"+strings.TrimPrefix(server.URL, "http://")), dockerclient.WithVersion("1.47"))
+			docker, err := dockerclient.New(dockerclient.WithHost("tcp://"+strings.TrimPrefix(server.URL, "http://")), dockerclient.WithAPIVersion("1.47"))
 			require.NoError(t, err)
 			defer docker.Close()
 			dir := t.TempDir()

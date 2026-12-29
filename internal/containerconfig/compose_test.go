@@ -134,6 +134,14 @@ func TestComposeCommandForms(t *testing.T) {
 	}{
 		{name: "string command", yaml: `command: redis-server  --appendonly yes`, command: []string{"redis-server", "--appendonly", "yes"}},
 		{name: "folded command", yaml: "command: >\n      echo a\n      b\n", command: []string{"echo", "a", "b"}},
+		{name: "escaped newlines", yaml: `command: |-
+  worker --label=first\
+  second \
+   --flag`, command: []string{"worker", "--label=first\nsecond", "\n", "--flag"}},
+		{name: "literal backslashes", yaml: `entrypoint: |-
+  worker 'first\
+  second' end\\
+  next`, entrypoint: []string{"worker", "first\\\nsecond", "end\\", "next"}},
 		{name: "quoted entrypoint", yaml: `entrypoint: sh -c "a && b"`, entrypoint: []string{"sh", "-c", "a && b"}},
 		{name: "lists", yaml: `{entrypoint: ["sh", "-c"], command: ["echo 'a b'", ""]}`, entrypoint: []string{"sh", "-c"}, command: []string{"echo 'a b'", ""}},
 		{name: "escaped dollar in command", yaml: `command: 'echo \$(date) $HOME'`, command: []string{"echo", "$(date)", "$HOME"}},
@@ -212,6 +220,7 @@ func TestComposeDollarArguments(t *testing.T) {
 		{"nested quotes", `echo "quoted 'a b' $(date)" \$(date)`, []string{"echo", "quoted 'a b' $(date)", "$(date)"}},
 		{"mixed groups", `echo $(date) \$(printf "%s" 'a b')`, []string{"echo", "$(date)", `$(printf "%s" 'a b')`}},
 		{"quotes inside group", `echo \$(echo 'hi') \$(date)`, []string{"echo", "$(echo 'hi')", "$(date)"}},
+		{"apostrophe inside group", `echo $(don't stop)`, []string{"echo", "$(don't stop)"}},
 		{"quoted nested group", `echo "$(outer $(inner))" \$(date)`, []string{"echo", "$(outer $(inner))", "$(date)"}},
 		{"escaped closing parenthesis", `echo \$(a\)b) \$(date)`, []string{"echo", `$(a\)b)`, "$(date)"}},
 		{"adjacent groups", `echo \$(date)\$(uname)`, []string{"echo", "$(date)$(uname)"}},
@@ -222,6 +231,7 @@ func TestComposeDollarArguments(t *testing.T) {
 		{"escaped newline", "echo a\\\nb \\$(date)", []string{"echo", "a\nb", "$(date)"}},
 		{"escaped newline in quotes", "echo \"a\\\nb\" \\$(date)", []string{"echo", "a\nb", "$(date)"}},
 		{"escaped newline in group", "echo \\$(echo a\\\nb)", []string{"echo", "$(echo a\\\nb)"}},
+		{"escaped newline in backticks", "echo `a\\\nb`", []string{"echo", "`a\\\nb`"}},
 
 		// A literal backslash before the dollar makes the unquoted '(' invalid.
 		{"double backslash", `echo \\$(date)`, nil},
@@ -238,6 +248,7 @@ func TestComposeDollarArguments(t *testing.T) {
 		{"unclosed quote", `echo \$(date) "`, nil},
 		{"extra closing parenthesis", `echo \$(date) )`, nil},
 		{"newline before parenthesis", "echo \\$\\\n(date)", nil},
+		{"newline after plain dollar", "echo $\\\n(date)", nil},
 		{"trailing escape", `echo \$(date) \`, nil},
 	} {
 		for _, field := range []string{"command", "entrypoint"} {
@@ -758,9 +769,10 @@ services:
 
 func TestConvertHealthcheckTestForms(t *testing.T) {
 	tests := []struct {
-		name string
-		yaml string
-		want []string
+		name    string
+		yaml    string
+		want    []string
+		warning string
 	}{
 		{
 			name: "exec form",
@@ -781,16 +793,49 @@ func TestConvertHealthcheckTestForms(t *testing.T) {
 			name: "disabled",
 			yaml: `test: ["NONE"]`,
 		},
+		{
+			name: "disable",
+			yaml: `disable: true`,
+		},
+		{
+			name: "disable wins over test",
+			yaml: "test: [\"CMD\", \"true\"]\ndisable: true",
+		},
+		{
+			name: "disable as a string",
+			yaml: "test: [\"CMD\", \"true\"]\ndisable: \"True\"",
+		},
+		{
+			name: "disable set to false",
+			yaml: "test: [\"CMD\", \"true\"]\ndisable: false",
+			want: []string{"true"},
+		},
+		{
+			name:    "disable from a variable",
+			yaml:    "test: [\"CMD\", \"true\"]\ndisable: ${NO_HEALTHCHECK}",
+			want:    []string{"true"},
+			warning: `disable "${NO_HEALTHCHECK}"`,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			var warnings bytes.Buffer
+			previous := terminal.DefaultLogger
+			terminal.DefaultLogger = logger.New(&warnings, logger.Warn, false)
+			t.Cleanup(func() { terminal.DefaultLogger = previous })
+
 			var composeHC ComposeHealthcheck
 			if err := yaml.Unmarshal([]byte(tt.yaml), &composeHC); err != nil {
 				t.Fatalf("Failed to parse healthcheck: %v", err)
 			}
 
 			hc := convertHealthcheck(&composeHC)
+			if tt.warning == "" {
+				require.Empty(t, warnings.String())
+			} else {
+				require.Contains(t, warnings.String(), tt.warning)
+			}
 			if tt.want == nil {
 				if hc != nil {
 					t.Fatalf("Expected no health check, got %#v", hc)
@@ -805,6 +850,102 @@ func TestConvertHealthcheckTestForms(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestComposeHealthcheckDisabledOverAnchor(t *testing.T) {
+	composePath := filepath.Join(t.TempDir(), "compose.yml")
+	require.NoError(t, os.WriteFile(composePath, []byte(`services:
+  web:
+    image: nginx:latest
+    healthcheck: &default
+      test: ["CMD", "curl", "-f", "http://localhost"]
+      interval: 30s
+  worker:
+    image: nginx:latest
+    healthcheck:
+      <<: *default
+      disable: true
+`), 0644))
+
+	mConfig := &fly.MachineConfig{}
+	require.NoError(t, ParseComposeFileWithPath(mConfig, composePath))
+
+	healthchecks := map[string]int{}
+	for _, container := range mConfig.Containers {
+		healthchecks[container.Name] = len(container.Healthchecks)
+	}
+	require.Equal(t, map[string]int{"web": 1, "worker": 0}, healthchecks)
+}
+
+func TestComposeRequiredDisabledHealthcheck(t *testing.T) {
+	for _, tc := range []struct{ name, dependency, check string }{
+		{"default", "{condition: service_healthy}", "{disable: true}"},
+		{"explicit", "{condition: service_healthy, required: true}", "{test: [NONE]}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "compose.yml")
+			require.NoError(t, os.WriteFile(path, []byte(`services:
+  web:
+    image: nginx
+    depends_on:
+      db: `+tc.dependency+`
+  db:
+    image: postgres
+    healthcheck: `+tc.check), 0600))
+			err := ParseComposeFileWithPath(&fly.MachineConfig{}, path)
+			require.ErrorContains(t, err, `service "web" requires "db" to be healthy (service_healthy), but its health check is disabled`)
+		})
+	}
+}
+
+func TestComposeDependencyOnDisabledHealthcheck(t *testing.T) {
+	composePath := filepath.Join(t.TempDir(), "compose.yml")
+	require.NoError(t, os.WriteFile(composePath, []byte(`services:
+  app:
+    image: nginx:latest
+    depends_on:
+      db:
+        condition: service_healthy
+        required: false
+      cache:
+        condition: service_healthy
+        required: false
+      proxy:
+        condition: service_healthy
+      image-check:
+        condition: service_healthy
+  db:
+    image: postgres:latest
+    healthcheck:
+      test: ["CMD", "pg_isready"]
+      disable: true
+  cache:
+    image: redis:latest
+    healthcheck:
+      test: ["NONE"]
+  proxy:
+    image: nginx:latest
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost"]
+  image-check:
+    image: example/healthy:latest
+`), 0644))
+
+	mConfig := &fly.MachineConfig{}
+	require.NoError(t, ParseComposeFileWithPath(mConfig, composePath))
+
+	conditions := map[string]fly.ContainerDependencyCondition{}
+	for _, container := range mConfig.Containers {
+		for _, dep := range container.DependsOn {
+			conditions[dep.Name] = dep.Condition
+		}
+	}
+	require.Equal(t, map[string]fly.ContainerDependencyCondition{
+		"db":          fly.Started,
+		"cache":       fly.Started,
+		"proxy":       fly.Healthy,
+		"image-check": fly.Healthy,
+	}, conditions)
 }
 
 func TestConvertHealthcheckDurations(t *testing.T) {

@@ -27,6 +27,7 @@ type DeployManifest struct {
 	Config                *appconfig.Config         `json:"config"`
 	DeploymentImage       string                    `json:"deployment_image,omitempty"`
 	ImagePin              string                    `json:"image_pin,omitempty"`
+	ExplicitPin           bool                      `json:"explicit_pin,omitempty"`
 	Strategy              string                    `json:"strategy,omitempty"`
 	EnvFromFlags          []string                  `json:"env_from_flags,omitempty"`
 	PrimaryRegionFlag     string                    `json:"primary_region_flag,omitempty"`
@@ -66,6 +67,7 @@ func NewManifest(AppName string, config *appconfig.Config, args MachineDeploymen
 		StoredRelease:         config != nil && config.IsStoredRelease(),
 		DeploymentImage:       args.DeploymentImage,
 		ImagePin:              args.ImagePin,
+		ExplicitPin:           args.ExplicitPin,
 		Strategy:              args.Strategy,
 		EnvFromFlags:          args.EnvFromFlags,
 		PrimaryRegionFlag:     args.PrimaryRegionFlag,

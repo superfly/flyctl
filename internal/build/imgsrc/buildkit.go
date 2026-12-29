@@ -17,14 +17,13 @@ import (
 	"time"
 
 	"github.com/azazeal/pause"
-	"github.com/docker/docker/api/types"
-	dockerclient "github.com/docker/docker/client"
 	"github.com/moby/buildkit/client"
 	gatewaypb "github.com/moby/buildkit/frontend/gateway/pb"
 	"github.com/moby/buildkit/session/auth"
 	"github.com/moby/buildkit/util/grpcerrors"
 	"github.com/moby/buildkit/util/progress/progressui"
-	mobyclient "github.com/moby/moby/client"
+	dockerbuild "github.com/moby/moby/api/types/build"
+	dockerclient "github.com/moby/moby/client"
 	"github.com/superfly/flyctl/internal/flyerr"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -32,12 +31,12 @@ import (
 )
 
 func buildkitEnabled(docker *dockerclient.Client) (buildkitEnabled bool, err error) {
-	ping, err := docker.Ping(context.Background())
+	ping, err := docker.Ping(context.Background(), dockerclient.PingOptions{NegotiateAPIVersion: true})
 	if err != nil {
 		return false, err
 	}
 
-	buildkitEnabled = ping.BuilderVersion == types.BuilderBuildKit
+	buildkitEnabled = ping.BuilderVersion == dockerbuild.BuilderBuildKit
 	if buildkitEnv := os.Getenv("DOCKER_BUILDKIT"); buildkitEnv != "" {
 		buildkitEnabled, err = strconv.ParseBool(buildkitEnv)
 		if err != nil {
@@ -195,12 +194,12 @@ func dialDockerBuildkit(ctx context.Context, docker *dockerclient.Client, appNam
 	// Use Moby's cancellable upgrade with the Docker client's existing dialer,
 	// which already handles the builder's proxy, TLS, or WireGuard connection.
 	dial := docker.Dialer()
-	upgrader, err := mobyclient.New(
-		mobyclient.WithHost(docker.DaemonHost()),
-		mobyclient.WithDialContext(func(ctx context.Context, _, _ string) (net.Conn, error) {
+	upgrader, err := dockerclient.New(
+		dockerclient.WithHost(docker.DaemonHost()),
+		dockerclient.WithDialContext(func(ctx context.Context, _, _ string) (net.Conn, error) {
 			return dial(ctx)
 		}),
-		mobyclient.WithUserAgent(""),
+		dockerclient.WithUserAgent(""),
 	)
 	if err != nil {
 		return nil, err
@@ -222,7 +221,7 @@ func dialDockerBuildkit(ctx context.Context, docker *dockerclient.Client, appNam
 
 // Keep recovery advice at the failed upgrade: classic Docker and buildpacks
 // can still use an older builder's HTTP service without BuildKit RPCs.
-func dialDockerBuildkitOnce(ctx context.Context, docker *mobyclient.Client, appName string, password func() string) (net.Conn, error) {
+func dialDockerBuildkitOnce(ctx context.Context, docker *dockerclient.Client, appName string, password func() string) (net.Conn, error) {
 	var headers http.Header
 	if password != nil {
 		headers = make(http.Header)

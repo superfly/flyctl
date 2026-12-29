@@ -69,6 +69,10 @@ type SourceInfo struct {
 	DeployDocs string
 	Notice     string
 	SkipDeploy bool
+
+	// A workspace member may need files outside the app's directory to build.
+	DeployFromWorkspaceRoot bool
+
 	// NonInteractive is set when no one can answer a Dockerfile generator's
 	// questions. fly launch sets it from IOStreams.CanPromptSubprocess() before
 	// running Callback. Generators then get an empty stdin and take their

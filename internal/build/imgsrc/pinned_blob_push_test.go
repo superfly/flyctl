@@ -13,13 +13,13 @@ import (
 	"strings"
 	"testing"
 
-	dockerclient "github.com/docker/docker/client"
-	"github.com/docker/docker/pkg/jsonmessage"
 	"github.com/google/go-containerregistry/pkg/name"
 	"github.com/google/go-containerregistry/pkg/registry"
 	v1 "github.com/google/go-containerregistry/pkg/v1"
 	"github.com/google/go-containerregistry/pkg/v1/random"
 	"github.com/google/go-containerregistry/pkg/v1/remote"
+	"github.com/moby/moby/api/types/jsonstream"
+	dockerclient "github.com/moby/moby/client"
 	"github.com/oklog/ulid/v2"
 	"github.com/opencontainers/go-digest"
 	"github.com/spf13/viper"
@@ -197,7 +197,7 @@ func newRecoveryFixture(t *testing.T, label string) *recoveryFixture {
 		}
 	}))
 	t.Cleanup(daemon.Close)
-	f.docker, err = dockerclient.NewClientWithOpts(dockerclient.WithHost("tcp://"+daemon.Listener.Addr().String()), dockerclient.WithVersion("1.51"))
+	f.docker, err = dockerclient.New(dockerclient.WithHost("tcp://"+daemon.Listener.Addr().String()), dockerclient.WithAPIVersion("1.51"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -347,11 +347,11 @@ func TestRegistryPushResponseClosed(t *testing.T) {
 		t.Fatal("matched response closure by error text")
 	}
 	for _, message := range []string{"EOF", "unexpected EOF"} {
-		if !registryPushResponseClosed(&jsonmessage.JSONError{Message: message}) {
+		if !registryPushResponseClosed(&jsonstream.Error{Message: message}) {
 			t.Fatalf("Docker-reported %q was not retryable", message)
 		}
 	}
-	if registryPushResponseClosed(&jsonmessage.JSONError{Message: "request failed: EOF"}) {
+	if registryPushResponseClosed(&jsonstream.Error{Message: "request failed: EOF"}) {
 		t.Fatal("matched a non-exact Docker error message")
 	}
 }
@@ -414,13 +414,13 @@ func TestPushDeploymentImageRetriesExpiredRegistryCredential(t *testing.T) {
 }
 
 func TestRegistryCredentialExpired(t *testing.T) {
-	if !registryCredentialExpired(&jsonmessage.JSONError{Message: "unauthorized: token expired"}) {
+	if !registryCredentialExpired(&jsonstream.Error{Message: "unauthorized: token expired"}) {
 		t.Fatal("exact token expiry was not retryable")
 	}
 	for _, err := range []error{
 		errors.New("unauthorized: token expired"),
-		&jsonmessage.JSONError{Message: "unauthorized: authentication required"},
-		&jsonmessage.JSONError{Message: "token expired"},
+		&jsonstream.Error{Message: "unauthorized: authentication required"},
+		&jsonstream.Error{Message: "token expired"},
 	} {
 		if registryCredentialExpired(err) {
 			t.Fatalf("classified %q as an expired registry credential", err)

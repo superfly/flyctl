@@ -4,6 +4,10 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"net/http/httptest"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -30,6 +34,44 @@ func flapsError(status int, body string) error {
 		OriginalError:      errors.New(body),
 		ResponseStatusCode: status,
 		ResponseBody:       []byte(body),
+	}
+}
+
+func TestLaunchDoesNotReplayCreate(t *testing.T) {
+	for _, tc := range []struct {
+		args   []string
+		status int
+	}{
+		{[]string{"--name", "chosen"}, http.StatusBadGateway},
+		{[]string{"--generate-name"}, http.StatusServiceUnavailable},
+		{[]string{"--name", "chosen", "--force-name"}, http.StatusServiceUnavailable},
+	} {
+		t.Run(strings.Join(tc.args, " "), func(t *testing.T) {
+			res, err := newManifestEnv().buildManifestFrom(t, "my-app", dockerfileApp, append(tc.args, "--no-deploy")...)
+			require.NoError(t, err)
+
+			// The app was created, but the gateway lost the response.
+			// A second POST would report our own app as a name conflict.
+			var posts atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, http.MethodPost, r.Method)
+				if posts.Add(1) == 1 {
+					http.Error(w, "lost response", tc.status)
+					return
+				}
+				http.Error(w, `{"status":"name_taken"}`, http.StatusUnprocessableEntity)
+			}))
+			t.Cleanup(server.Close)
+			t.Setenv("FLY_FLAPS_BASE_URL", server.URL)
+			client, err := flaps.NewWithOptions(res.ctx, flaps.NewClientOpts{})
+			require.NoError(t, err)
+			flapsutil.ClientFromContext(res.ctx).(*mock.FlapsClient).CreateAppFunc = client.CreateApp
+
+			_, err = launchPlan(t, res)
+			assert.Equal(t, int32(1), posts.Load())
+			assert.ErrorIs(t, err, flapsError(tc.status, "lost response"))
+			assert.NoFileExists(t, filepath.Join(res.dir, "fly.toml"))
+		})
 	}
 }
 

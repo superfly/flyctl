@@ -18,6 +18,10 @@ import (
 	mpgv2 "github.com/superfly/flyctl/internal/uiex/mpg/v2"
 )
 
+func TestRestoreRegionFlag(t *testing.T) {
+	require.NotNil(t, newRestore().Flags().Lookup("region"))
+}
+
 func TestRunRestore(t *testing.T) {
 	const (
 		clusterID = "cluster-123"
@@ -30,6 +34,7 @@ func TestRunRestore(t *testing.T) {
 		clusterVersion  int
 		backupID        string
 		pitrTime        string
+		region          string
 		wantErr         string
 		wantErrContains string
 		wantLookup      bool
@@ -89,9 +94,26 @@ func TestRunRestore(t *testing.T) {
 			wantV2Restore:  true,
 		},
 		{
+			name:           "rejects a region for v1 before request",
+			clusterVersion: 1,
+			backupID:       backupID,
+			region:         "iad",
+			wantErr:        "--region is not supported for this cluster",
+			wantLookup:     true,
+		},
+		{
+			name:           "sends the region to v2",
+			clusterVersion: 2,
+			backupID:       backupID,
+			region:         "iad",
+			wantLookup:     true,
+			wantV2Restore:  true,
+		},
+		{
 			name:           "forwards point in time offset unchanged to v2",
 			clusterVersion: 2,
 			pitrTime:       "2026-06-01T14:00:00+02:00",
+			region:         "sjc",
 			wantLookup:     true,
 			wantV2Restore:  true,
 		},
@@ -104,6 +126,7 @@ func TestRunRestore(t *testing.T) {
 			flagSet.String("backup-id", tt.backupID, "")
 			flagSet.String("name", "", "")
 			flagSet.String("pitr-time", tt.pitrTime, "")
+			flagSet.String("region", tt.region, "")
 			require.NoError(t, flagSet.Parse([]string{clusterID}))
 			ctx = flagctx.NewContext(ctx, flagSet)
 
@@ -152,6 +175,7 @@ func TestRunRestore(t *testing.T) {
 					assert.Equal(t, clusterID, gotClusterID)
 					assert.Equal(t, tt.backupID, input.BackupID)
 					assert.Equal(t, tt.pitrTime, input.PITRTime)
+					assert.Equal(t, tt.region, input.Region)
 
 					return flaps.ManagedPostgresCluster{}, nil
 				},
@@ -231,7 +255,7 @@ func TestRunRestoreV2Serialization(t *testing.T) {
 			}
 			ctx = mpgv2.NewContextWithClient(ctx, client)
 
-			require.NoError(t, cmdv2.RunRestore(ctx, clusterID, tt.backupID, tt.restoreName, tt.pitrTime))
+			require.NoError(t, cmdv2.RunRestore(ctx, clusterID, tt.backupID, tt.restoreName, tt.pitrTime, ""))
 			assert.Equal(t, tt.backupID, capturedInput.BackupId)
 			assert.Equal(t, tt.restoreName, capturedInput.Name)
 			assert.Equal(t, tt.pitrTime, capturedInput.PitrTime)

@@ -15,6 +15,10 @@ import (
 	"github.com/superfly/flyctl/iostreams"
 )
 
+// ExplicitImagePinKey records a user-supplied pin separately from the
+// guest image name. A build receipt or release-selected pin is not one.
+const ExplicitImagePinKey = "fly_explicit_image_pin"
+
 type ErrNoConfigChangesFound struct{}
 
 func (e *ErrNoConfigChangesFound) Error() string {

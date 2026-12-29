@@ -107,6 +107,10 @@ func TestGroupLaunchOutcome(t *testing.T) {
 		"standby", "standby starting", "ordinary stopped", "host pending", "host unknown", "stopped under lease", "changed under lease", "lease read transient", "slow create", "lease conflict", "lease changed", "lease refused", "release failed",
 		"canary lease transient", "canary lease timeout", "canary lease lost response", "canary lease stalled", "canary lease changed after retry",
 		"canary lease unavailable", "canary lease denied", "canary lease precondition", "canary renewal transient",
+		"canary removal slow", "canary removal recovered", "canary removal missing", "canary removal stuck", "canary removal canceled",
+		"canary removal changed", "canary removal other attempt", "canary removal unreachable", "canary removal hook", "canary removal stalled read",
+		"canary removal clone", "canary removal missing marker", "canary removal conflicting version", "canary removal stopped",
+		"canary removal legacy", "canary removal legacy changed", "canary removal missing instance",
 		"canary delayed", "canary gateway", "canary rejected", "canary sibling rejection", "canary clone", "canary marker", "canary cleanup error", "canary failed check", "canary canceled", "canary failed", "canary lost lease", "canary expired lease", "canary pending", "canary slow start", "canary changed under lease",
 	} {
 		t.Run(tc, func(t *testing.T) {
@@ -118,6 +122,9 @@ func TestGroupLaunchOutcome(t *testing.T) {
 				posts, lists, gets := 0, 0, 0
 				grants, releases, destroys, renewals := 0, 0, 0, 0
 				canary := strings.HasPrefix(tc, "canary ")
+				slowRemoval := strings.HasPrefix(tc, "canary removal ")
+				var removing time.Time
+				var confirmations int
 				var heldUntil, launchedAt time.Time
 				nonce := "owned"
 				lease := func() *fly.MachineLease {
@@ -245,6 +252,13 @@ func TestGroupLaunchOutcome(t *testing.T) {
 						if tc == "canary cleanup error" {
 							return fail(403)
 						}
+						if slowRemoval {
+							removing = time.Now()
+							<-req.Context().Done()
+							require.LessOrEqual(t, time.Since(removing), 10*time.Second)
+
+							return nil, req.Context().Err()
+						}
 
 						return reply(nil)
 					case req.Method == "GET" && strings.HasSuffix(req.URL.Path, "/machines/m/wait"):
@@ -260,6 +274,14 @@ func TestGroupLaunchOutcome(t *testing.T) {
 						m = fly.Machine{ID: "m", Name: input.Name, Version: "v", InstanceID: "v", State: "started", HostStatus: fly.HostStatusOk, Config: input.Config}
 						if canary {
 							require.Equal(t, "true", input.Config.Metadata["fly_canary"])
+						}
+						if slowRemoval && tc != "canary removal recovered" {
+							m.LeaseNonce = nonce
+							if tc == "canary removal hook" {
+								m.ImageRef.Labels = map[string]string{"fly.pg-manager": "repmgr"}
+							}
+
+							return reply(m)
 						}
 						if tc == "canary gateway" {
 							return fail(503)
@@ -353,6 +375,48 @@ func TestGroupLaunchOutcome(t *testing.T) {
 						return reply([]fly.Machine{m})
 					case req.Method == "GET" && strings.HasSuffix(req.URL.Path, "/machines/m"):
 						gets++
+						if !removing.IsZero() {
+							confirmations++
+							m.State = fly.MachineStateDestroyed
+							switch tc {
+							case "canary removal slow", "canary removal recovered", "canary removal legacy":
+								if tc == "canary removal legacy" {
+									m.Version = ""
+								}
+								if time.Since(removing) < 18*time.Second {
+									m.State = fly.MachineStateDestroying
+								}
+							case "canary removal missing":
+								return fail(404)
+							case "canary removal stuck":
+								m.State = fly.MachineStateDestroying
+							case "canary removal canceled":
+								cancel(nil)
+							case "canary removal changed":
+								m.Version, m.InstanceID = "v2", "v2"
+							case "canary removal conflicting version":
+								m.Version = "other"
+							case "canary removal legacy changed":
+								m.Version, m.InstanceID = "", "v2"
+							case "canary removal missing instance":
+								m.InstanceID = ""
+							case "canary removal clone":
+								m.ID = "other"
+							case "canary removal stopped":
+								m.State = fly.MachineStateStopped
+							case "canary removal missing marker":
+								delete(m.Config.Metadata, "fly_canary")
+							case "canary removal other attempt":
+								m.Config.Metadata[deployUpdateIDMetadataKey] = "other"
+							case "canary removal unreachable":
+								m.HostStatus = fly.HostStatusUnreachable
+							case "canary removal stalled read":
+								<-req.Context().Done()
+								return nil, req.Context().Err()
+							}
+
+							return reply(m)
+						}
 						switch tc {
 						case "cancel under lease", "canary cancel under lease":
 							if gets == 2 {
@@ -440,7 +504,7 @@ func TestGroupLaunchOutcome(t *testing.T) {
 				})})
 				require.NoError(t, err)
 				md := &machineDeployment{app: &flaps.App{Name: "acme"}, appConfig: &appconfig.Config{AppName: "acme"}, img: "example.invalid/app:fixture", io: ios, colorize: ios.ColorScheme(), strategy: "immediate", releaseId: "release", flapsClient: client, waitTimeout: 5 * time.Second}
-				if tc == "canary slow start" || tc == "slow start" || strings.HasSuffix(tc, " confirmation") {
+				if slowRemoval || tc == "canary slow start" || tc == "slow start" || strings.HasSuffix(tc, " confirmation") {
 					md.waitTimeout = DefaultWaitTimeout
 				}
 				start := time.Now()
@@ -465,6 +529,36 @@ func TestGroupLaunchOutcome(t *testing.T) {
 					err = md.deployCreateMachinesForGroups(ctx, ProcessGroupsDiff{groupsNeedingMachines: map[string]bool{"app": true}})
 				}
 				require.Equal(t, 1, posts)
+				if slowRemoval {
+					require.Equal(t, 1, renewals)
+					require.Equal(t, 1, destroys)
+					require.LessOrEqual(t, time.Since(start), 25*time.Second)
+					if tc == "canary removal recovered" {
+						require.Equal(t, 1, grants)
+					} else {
+						require.Zero(t, grants)
+					}
+					switch tc {
+					case "canary removal slow", "canary removal recovered", "canary removal legacy":
+						require.NoError(t, err)
+						require.GreaterOrEqual(t, time.Since(removing), 18*time.Second)
+						require.Zero(t, releases)
+						require.Greater(t, confirmations, 1)
+					default:
+						require.ErrorIs(t, err, context.DeadlineExceeded)
+						require.Equal(t, 1, releases)
+						switch tc {
+						case "canary removal hook":
+							require.Zero(t, confirmations)
+						case "canary removal stuck":
+							require.Equal(t, 5, confirmations)
+						default:
+							require.Equal(t, 1, confirmations)
+						}
+					}
+
+					return
+				}
 				require.LessOrEqual(t, time.Since(start), md.waitTimeout)
 				switch tc {
 				case "standby":

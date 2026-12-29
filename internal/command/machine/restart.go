@@ -44,12 +44,12 @@ then waits for its health checks to pass, unless you pass
 		flag.String{
 			Name:        "signal",
 			Shorthand:   "s",
-			Description: "Signal to stop the machine with (default: SIGINT)",
+			Description: "Signal to stop the machine with (default: the machine's configured kill signal, or SIGINT)",
 		},
 
 		flag.Int{
 			Name:        "time",
-			Description: "Seconds to wait before killing the machine",
+			Description: "Seconds to wait before killing the machine (default: the machine's configured kill timeout)",
 		},
 		flag.Bool{
 			Name:        "force",

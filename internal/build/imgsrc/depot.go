@@ -183,9 +183,10 @@ func depotBuildWithAttempt(ctx context.Context, streams *iostreams.IOStreams, op
 	bothHandshakes := firstStage == "tls_handshake" && buildState.BuilderMeta.DepotConnectionStage == "tls_handshake"
 	repeatedEOF := isDepotTLSHandshakeEOF(firstErr) && isDepotTLSHandshakeEOF(err)
 	repeatedReset := isDepotTLSResetTimeout(firstErr) && isDepotTLSResetTimeout(err)
+	repeatedDeadline := isDepotTLSHandshakeDeadline(firstErr) && isDepotTLSHandshakeDeadline(err)
 	repeatedDNSNotFound := firstStage == "acquire" && buildState.BuilderMeta.DepotConnectionStage == "acquire" &&
 		isDepotAcquisitionDNSNotFound(firstErr) && isDepotAcquisitionDNSNotFound(err)
-	if acquireDeadline || repeatedDNSNotFound || (bothHandshakes && (repeatedEOF || repeatedReset)) {
+	if acquireDeadline || repeatedDNSNotFound || (bothHandshakes && (repeatedEOF || repeatedReset || repeatedDeadline)) {
 		err = &depotFallbackError{err: err}
 	}
 
@@ -253,13 +254,11 @@ func depotBuildAttempt(ctx context.Context, streams *iostreams.IOStreams, opts I
 	tb.Done(link)
 
 	buildState.BuildAndPushStart()
-	res, buildErr := buildDepotImage(ctx, buildkitClient, opts, dockerfilePath)
-	if buildErr != nil {
-		buildState.BuildAndPushFinish()
-
-		return nil, isDepotConnectionLoss(buildErr), buildErr
-	}
+	res, retryable, buildErr := buildDepotImage(ctx, buildkitClient, opts, dockerfilePath)
 	buildState.BuildAndPushFinish()
+	if buildErr != nil {
+		return nil, retryable, buildErr
+	}
 
 	link = streams.CreateLink("Build Summary: ", build.BuildURL)
 	tb.Done(link)
@@ -375,7 +374,7 @@ func initBuilder(ctx, finishCtx context.Context, buildState *build, appName stri
 func buildImage(ctx context.Context, buildkitClient *client.Client, opts ImageOptions, dockerfilePath string) (*client.SolveResponse, error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "depot_build_image", trace.WithAttributes(opts.ToSpanAttributes()...))
 	defer span.End()
-	res, err := buildImageOnce(ctx, buildkitClient, opts, dockerfilePath, opts.Compression, opts.Publish)
+	res, err := buildImageOnce(ctx, buildkitClient, opts, dockerfilePath, opts.Compression, opts.Publish, nil)
 	if err != nil {
 		tracing.RecordErrorEvent(ctx, span, err)
 	}
@@ -383,23 +382,26 @@ func buildImage(ctx context.Context, buildkitClient *client.Client, opts ImageOp
 	return res, err
 }
 
-func buildDepotImage(ctx context.Context, buildkitClient *client.Client, opts ImageOptions, dockerfilePath string) (*client.SolveResponse, error) {
+func buildDepotImage(ctx context.Context, buildkitClient *client.Client, opts ImageOptions, dockerfilePath string) (*client.SolveResponse, bool, error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "depot_build_image", trace.WithAttributes(opts.ToSpanAttributes()...))
 	defer span.End()
+	var solve depotSolve
 	res, retried, err := solveImageWithCompressionFallback(ctx, opts, func(compression string, publish bool) (*client.SolveResponse, error) {
-		return buildImageOnce(ctx, buildkitClient, opts, dockerfilePath, compression, publish)
+		return buildImageOnce(ctx, buildkitClient, opts, dockerfilePath, compression, publish, &solve)
 	})
 	if retried {
 		span.AddEvent("retried after decoding compression blobs")
 	}
 	if err != nil {
 		tracing.RecordErrorEvent(ctx, span, err)
+
+		return nil, solve.retryable(err, retried), err
 	}
 
-	return res, err
+	return res, false, nil
 }
 
-func buildImageOnce(ctx context.Context, buildkitClient *client.Client, opts ImageOptions, dockerfilePath, compression string, publish bool) (*client.SolveResponse, error) {
+func buildImageOnce(ctx context.Context, buildkitClient *client.Client, opts ImageOptions, dockerfilePath, compression string, publish bool, depot *depotSolve) (*client.SolveResponse, error) {
 	var (
 		res *client.SolveResponse
 		err error
@@ -416,6 +418,7 @@ func buildImageOnce(ctx context.Context, buildkitClient *client.Client, opts Ima
 	}
 
 	ch := make(chan *client.SolveStatus)
+	displayDone := make(chan struct{})
 	buildCtx := ctx
 	eg, ctx := errgroup.WithContext(ctx)
 	eg.Go(func() error {
@@ -457,14 +460,22 @@ func buildImageOnce(ctx context.Context, buildkitClient *client.Client, opts Ima
 			secretsprovider.FromMap(secrets),
 		)
 
-		res, err = buildkitClient.Solve(withSolveContexts(ctx, buildCtx), nil, solverOptions, ch)
+		solveCtx := withSolveContexts(ctx, buildCtx)
+		if depot != nil {
+			res, err = depot.run(solveCtx, buildkitClient, solverOptions, ch, displayDone)
+		} else {
+			res, err = buildkitClient.Solve(solveCtx, nil, solverOptions, ch)
+		}
 		if publish {
 			recordBuildkitPushAuth(trace.SpanFromContext(ctx), opts.Tag, auth.flyCredentialRequests.Load(), err)
 		}
 
 		return err
 	})
-	eg.Go(newDisplay(ch))
+	eg.Go(func() error {
+		defer close(displayDone)
+		return newDisplay(ch)()
+	})
 
 	if err := eg.Wait(); err != nil {
 		return nil, err

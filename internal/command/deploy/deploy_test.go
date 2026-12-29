@@ -142,6 +142,11 @@ func (c *flycastDeployClient) Launch(ctx context.Context, app string, in fly.Lau
 	return c.FlapsClient.Launch(ctx, app, in)
 }
 
+// The app has no Machines yet, but its organization can still create in ord.
+func (c *flycastDeployClient) GetRegions(context.Context) (*flaps.RegionData, error) {
+	return &flaps.RegionData{Regions: []fly.Region{{Code: "ord", Deprecated: true}}}, nil
+}
+
 func (c *flycastDeployClient) GetIPAssignments(context.Context, string) (*flaps.ListIPAssignmentsResponse, error) {
 	c.reads++
 
@@ -221,8 +226,10 @@ func TestCommand_Execute(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEmpty(t, machines)
 	for _, machine := range machines {
+		assert.Equal(t, "ord", machine.Region)
 		assert.Equal(t, imageTag, machine.Config.Image)
 	}
+	assert.Contains(t, stderr.String(), "ord is deprecated")
 	assert.Equal(t, 1, client.reads)
 	assert.Contains(t, stdout.String(), "Flycast hostname: test-basic.flycast")
 	assert.NotContains(t, stdout.String(), "does not have a public or private IP address")
@@ -480,6 +487,52 @@ func TestDeployWithConfig_DepotFallbackSelection(t *testing.T) {
 					assert.Contains(t, stderr.String(), "Waiting for a Depot worker... (30s elapsed)")
 				}
 				assert.Equal(t, tc.wantStrategies, strategies)
+			})
+		})
+	}
+}
+
+func TestDeployWaitsForSharedBuilder(t *testing.T) {
+	for _, missing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("missing on first lookup=%t", missing), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				makeTerminalLoggerQuiet(t)
+				dir := t.TempDir()
+				fsys, _ := fs.Sub(testdata, "testdata/basic")
+				require.NoError(t, copyFS(fsys, dir))
+				cfg, err := appconfig.LoadConfig(filepath.Join(dir, "fly.toml"))
+				require.NoError(t, err)
+				cmd := New()
+				require.NoError(t, cmd.ParseFlags([]string{"--depot=false", "--remote-only", "--wg=true", "--builder-pool=false"}))
+				streams, _, _, _ := iostreams.Test()
+				ctx := iostreams.NewContext(t.Context(), streams)
+				ctx = config.NewContext(ctx, &config.Config{Tokens: tokens.Parse("test-token")})
+				ctx = launchdarkly.NewContextWithClient(ctx, &launchdarkly.Client{})
+				ctx = flagctx.NewContext(ctx, cmd.Flags())
+				ctx = appconfig.WithName(ctx, cfg.AppName)
+				ctx = state.WithWorkingDirectory(ctx, dir)
+				ctx = flyutil.NewContextWithClient(ctx, inmem.NewServer().Client())
+				ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{})
+				app := &flaps.App{Name: cfg.AppName, Organization: flaps.AppOrganizationInfo{Slug: "org"}}
+				lookups := 0
+				ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+					GetAppFunc: func(context.Context, string) (*flaps.App, error) { return app, nil },
+					ListAppsFunc: func(context.Context, flaps.ListAppsRequest) ([]flaps.App, error) {
+						lookups++
+						if missing && lookups == 1 {
+							return nil, errors.New("Could not find App")
+						}
+						return []flaps.App{{Name: "shared-builder"}}, nil
+					},
+					GetVolumesFunc: func(context.Context, string) ([]fly.Volume, error) { return nil, nil },
+					DeleteAppFunc:  func(context.Context, string) error { t.Fatal("deleted a provisioning builder"); return nil },
+				})
+
+				start := time.Now()
+				_, err = prepareDeploymentImage(ctx, app, cfg)
+				require.ErrorContains(t, err, "shared-builder")
+				require.Contains(t, flyerr.GetErrorSuggestion(err), "--recreate-builder")
+				require.Equal(t, time.Minute, time.Since(start), "switching to HTTPS should not repeat the wait")
 			})
 		})
 	}
@@ -762,6 +815,172 @@ func TestDeploySizeAndRegionFlagsThroughManifest(t *testing.T) {
 			require.Len(t, machines, 1)
 			require.Equal(t, tc.cpus, machines[0].Config.Guest.CPUs)
 			require.Equal(t, tc.memory, machines[0].Config.Guest.MemoryMB)
+		})
+	}
+}
+
+func TestDeployImageInStoredConfig(t *testing.T) {
+	makeTerminalLoggerQuiet(t)
+	const (
+		oldImage = "docker.io/example/web:1"
+		newImage = "docker.io/example/web:2@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+		resolved = "docker-hub-mirror.fly.io/example/web:2"
+		pushed   = "custom.example/sample:deployment-1"
+	)
+	compose := &appconfig.BuildCompose{File: "compose.yml"}
+	for _, tc := range []struct {
+		name        string
+		build       *appconfig.Build
+		flags       []string
+		image, want string
+	}{
+		{"image", &appconfig.Build{Image: oldImage}, []string{"--image", newImage}, resolved, newImage},
+		{"compose", &appconfig.Build{Image: oldImage, Compose: compose}, []string{"--image", newImage}, resolved, newImage},
+		{"local Docker image", &appconfig.Build{Image: oldImage}, []string{"--image", "web:dev"}, pushed, pushed},
+		{"same local Docker image", &appconfig.Build{Image: "web:dev"}, []string{"--image", "web:dev"}, pushed, "web:dev"},
+		{"no flag", &appconfig.Build{Image: oldImage}, nil, resolved, oldImage},
+		{"no build", nil, []string{"--image", newImage}, resolved, ""},
+		{"dockerfile", &appconfig.Build{Dockerfile: "Dockerfile"}, []string{"--image", newImage}, resolved, ""},
+		{"process group", &appconfig.Build{Image: oldImage}, []string{"--image", newImage, "--process-groups", "app"}, resolved, oldImage},
+		{"region", &appconfig.Build{Image: oldImage}, []string{"--image", newImage, "--regions", "iad"}, resolved, oldImage},
+		{"other regions", &appconfig.Build{Image: oldImage}, []string{"--image", newImage, "--exclude-regions", "iad"}, resolved, oldImage},
+		{"machine", &appconfig.Build{Image: oldImage}, []string{"--image", newImage, "--only-machines", "m1"}, resolved, oldImage},
+		{"other machines", &appconfig.Build{Image: oldImage}, []string{"--image", newImage, "--exclude-machines", "m1"}, resolved, oldImage},
+	} {
+		for _, manifest := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/manifest=%t", tc.name, manifest), func(t *testing.T) {
+				t.Chdir(t.TempDir())
+				require.NoError(t, os.WriteFile("compose.yml", []byte("services:\n  app: {image: '"+oldImage+"'}\n"), 0o600))
+				server := inmem.NewServer()
+				server.CreateApp(&fly.App{Name: "sample", Organization: fly.Organization{Slug: "my-org"}})
+				client := server.FlapsClient("sample")
+				ios, _, _, _ := iostreams.Test()
+				ctx := iostreams.NewContext(t.Context(), ios)
+				ctx = config.NewContext(ctx, &config.Config{Tokens: tokens.Parse("test-token"), RegistryHost: "registry.fly.io"})
+				ctx = flapsutil.NewContextWithClient(ctx, client)
+				errStop := errors.New("release recorded")
+				var release uiex.CreateReleaseRequest
+				ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{
+					CreateReleaseFunc: func(_ context.Context, req uiex.CreateReleaseRequest) (*uiex.Release, error) {
+						release = req
+
+						return nil, errStop
+					},
+				})
+				ctx = flyutil.NewContextWithClient(ctx, &mock.Client{GenqClientFunc: func() graphql.Client {
+					return mock.GraphQLClient(func(_ context.Context, _ *graphql.Request, resp *graphql.Response) error {
+						definition, err := json.Marshal(release.Definition)
+						require.NoError(t, err)
+
+						return json.Unmarshal(fmt.Appendf(nil, `{"app":{"currentReleaseUnprocessed":{"configDefinition":%s}}}`, definition), resp.Data)
+					})
+				}})
+				app, err := client.GetApp(ctx, "sample")
+				require.NoError(t, err)
+				cfg := &appconfig.Config{AppName: "sample", Build: tc.build}
+				before, err := json.Marshal(cfg)
+				require.NoError(t, err)
+
+				flags := append([]string{"--deploy-retries", "0", "--no-public-ips"}, tc.flags...)
+				if manifest {
+					flags = append(flags, "--export-manifest", "deploy.json")
+				}
+				cmd := New()
+				require.NoError(t, cmd.ParseFlags(flags))
+				img := &imgsrc.DeploymentImage{Tag: tc.image, PushedLocalImage: tc.image == pushed}
+				err = deployToMachines(flagctx.NewContext(ctx, cmd.Flags()), cfg, app, img)
+				if manifest {
+					require.NoError(t, err)
+					saved, manifestErr := manifestFromFile("deploy.json")
+					require.NoError(t, manifestErr)
+					err = deployFromManifest(flagctx.NewContext(ctx, New().Flags()), saved)
+				}
+				require.ErrorIs(t, err, errStop)
+				require.Equal(t, tc.image, release.Image)
+				after, err := json.Marshal(cfg)
+				require.NoError(t, err)
+				require.JSONEq(t, string(before), string(after))
+
+				stored, err := appconfig.FromRemoteApp(ctx, "sample")
+				require.NoError(t, err)
+				want := tc.build
+				if want != nil {
+					build := *want
+					build.Image = tc.want
+					want = &build
+				}
+				require.Equal(t, want, stored.Build)
+			})
+		}
+	}
+}
+
+func TestDeployTaggedDigest(t *testing.T) {
+	const tag = "docker.io/gitea/gitea:28.5.0"
+	pin := "sha256:" + strings.Repeat("a", 64)
+	config := "sha256:" + strings.Repeat("c", 64)
+	child := "sha256:" + strings.Repeat("b", 64)
+	for _, tc := range []struct {
+		name, input, resolved, digest, tagConfig string
+		different                                bool
+	}{
+		{"cached pin after tag edit", tag + "@" + pin, tag, pin, "sha256:" + strings.Repeat("d", 64), true},
+		{"same image", tag + "@" + pin, tag, pin, config, false},
+		{"index and platform manifest", tag + "@" + pin, tag, child, config, false},
+		{"lookup unavailable", tag + "@" + pin, tag, child, "", false},
+		{"malformed result", tag + "@" + pin, tag, child, "unknown", false},
+		{"tag only", tag, tag, child, "", false},
+		{"digest only", "localhost:5000/app@" + pin, "localhost:5000/app@" + pin, pin, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := New()
+			require.NoError(t, cmd.ParseFlags([]string{"--remote-only"}))
+			streams, _, _, stderr := iostreams.Test()
+			ctx := flagctx.NewContext(iostreams.NewContext(t.Context(), streams), cmd.Flags())
+			ctx = state.WithWorkingDirectory(ctx, t.TempDir())
+			ctx = launchdarkly.NewContextWithClient(ctx, &launchdarkly.Client{})
+			ctx = uiexutil.NewContextWithClient(ctx, &mock.UiexClient{})
+			compared := false
+			ctx = flyutil.NewContextWithClient(ctx, &mock.Client{
+				GenqClientFunc: func() graphql.Client {
+					return mock.GraphQLClient(func(ctx context.Context, req *graphql.Request, resp *graphql.Response) error {
+						compared = true
+						_, bounded := ctx.Deadline()
+						require.True(t, bounded)
+						vars, err := json.Marshal(req.Variables)
+						require.NoError(t, err)
+						require.JSONEq(t, `{"appName":"app","tag":"docker.io/gitea/gitea:28.5.0","pin":"docker.io/gitea/gitea@`+pin+`"}`, string(vars))
+						if tc.tagConfig == "" {
+							return errors.New("unavailable")
+						}
+
+						return json.Unmarshal(fmt.Appendf(nil, `{"app":{"tag":{"configDigest":%q},"pin":{"configDigest":%q}}}`, tc.tagConfig, config), resp.Data)
+					})
+				},
+				ResolveImageForAppFunc: func(_ context.Context, _, ref string) (*fly.Image, error) {
+					require.Equal(t, tc.input, ref)
+					return &fly.Image{ID: "id", Ref: tc.resolved, Digest: tc.digest, CompressedSize: "100"}, nil
+				},
+			})
+			cfg := &appconfig.Config{AppName: "app", Build: &appconfig.Build{Image: tc.input}}
+			img, err := prepareDeploymentImage(ctx, &flaps.App{Name: "app"}, cfg)
+			require.NoError(t, err)
+			paired := tc.input == tag+"@"+pin
+			require.Equal(t, paired, compared)
+			require.Equal(t, strings.Contains(tc.input, "@"), img.ExplicitPin)
+			if !paired {
+				require.NotContains(t, stderr.String(), "Warning:")
+				return
+			}
+			require.Equal(t, tc.input, img.ImagePin())
+			require.Contains(t, stderr.String(), pin)
+			if tc.different {
+				require.Contains(t, stderr.String(), "different images")
+				require.Contains(t, stderr.String(), "may be cached")
+			} else {
+				require.NotContains(t, stderr.String(), "different images")
+				require.Contains(t, stderr.String(), "Changing the tag alone")
+			}
 		})
 	}
 }

@@ -42,3 +42,15 @@ func TestGetMachineGuestWithoutGPUFlags(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, 2, guest.CPUs)
 }
+
+func TestGetMachineGuestRejectsNonPositiveMemory(t *testing.T) {
+	for _, args := range [][]string{
+		{"--vm-memory", "0"},
+		{"--vm-memory", "-512"},
+		{"--vm-max-memory", "0"},
+		{"--vm-max-memory", "-512"},
+	} {
+		_, err := GetMachineGuest(ctxWithFlags(t, args...), nil)
+		assert.ErrorContains(t, err, args[0]+" must be greater than zero", "for %v", args)
+	}
+}

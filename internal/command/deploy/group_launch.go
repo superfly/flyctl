@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -338,9 +339,51 @@ func (md *machineDeployment) cleanupCanary(ctx context.Context, lm *groupMachine
 	remove, stop := context.WithDeadline(fly.WithoutHTTPRetries(cleanup), expiresAt.Add(-time.Second))
 	defer stop()
 	if err := machcmd.Destroy(remove, md.app.Name, m, true); err != nil {
-		return fmt.Errorf("remove canary Machine %s: %w", m.ID, err)
+		if remove.Err() != context.DeadlineExceeded || !errors.Is(err, context.DeadlineExceeded) || !md.confirmCanaryDestroyed(ctx, m) {
+			return fmt.Errorf("remove canary Machine %s: %w", m.ID, err)
+		}
 	}
 	lm.MarkDestroyed()
 
 	return nil
+}
+
+// Destruction can outlive the DELETE. Never replay it or extend the lease.
+// A missing Machine doesn't prove deletion, so read the current version by ID.
+func (md *machineDeployment) confirmCanaryDestroyed(ctx context.Context, m *fly.Machine) bool {
+	// A timed-out Destroy hasn't run the Postgres deletion hook.
+	if m.ImageRef.Labels["fly.pg-manager"] != "" || m.Config == nil ||
+		m.Config.Metadata["fly_canary"] != "true" || m.Config.Metadata[deployUpdateIDMetadataKey] == "" ||
+		m.ID == "" || m.Name == "" || m.InstanceID == "" || (m.Version != "" && m.Version != m.InstanceID) {
+		return false
+	}
+
+	ctx, cancel := context.WithTimeout(fly.WithoutHTTPRetries(ctx), 15*time.Second)
+	defer cancel()
+	for attempt := range 5 {
+		if attempt > 0 {
+			select {
+			case <-ctx.Done():
+				return false
+			case <-time.After(3 * time.Second):
+			}
+		}
+		if ctx.Err() != nil {
+			return false
+		}
+		current, err := md.flapsClient.Get(ctx, md.app.Name, m.ID)
+		if err != nil || ctx.Err() != nil || current == nil || current.HostStatus != fly.HostStatusOk {
+			return false
+		}
+		if current.ID != m.ID || current.Name != m.Name || current.ImageRef.Labels["fly.pg-manager"] != "" ||
+			current.InstanceID != m.InstanceID || (current.Version != "" && current.Version != m.InstanceID) ||
+			current.Config == nil || !maps.Equal(current.Config.Metadata, m.Config.Metadata) {
+			return false
+		}
+		if current.State != fly.MachineStateDestroying {
+			return current.State == fly.MachineStateDestroyed
+		}
+	}
+
+	return false
 }

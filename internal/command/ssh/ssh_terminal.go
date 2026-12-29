@@ -10,9 +10,9 @@ import (
 	"io"
 	"net"
 
-	"github.com/docker/docker/pkg/ioutils"
 	"github.com/pkg/errors"
 	"github.com/superfly/flyctl/agent"
+	"github.com/superfly/flyctl/iostreams"
 	"github.com/superfly/flyctl/ssh"
 	"github.com/superfly/flyctl/terminal"
 )
@@ -34,9 +34,9 @@ func RunSSHCommand(ctx context.Context, org OrganizationImpl, appName string, di
 	var inBuf bytes.Buffer
 	var errBuf bytes.Buffer
 	var outBuf bytes.Buffer
-	stdoutWriter := ioutils.NewWriteCloserWrapper(&outBuf, func() error { return nil })
-	stderrWriter := ioutils.NewWriteCloserWrapper(&errBuf, func() error { return nil })
-	inReader := ioutils.NewReadCloserWrapper(&inBuf, func() error { return nil })
+	stdoutWriter := iostreams.NopWriteCloser(&outBuf)
+	stderrWriter := iostreams.NopWriteCloser(&errBuf)
+	inReader := io.NopCloser(&inBuf)
 
 	err := SSHConnect(&SSHParams{
 		Ctx:            ctx,

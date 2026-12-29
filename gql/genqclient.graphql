@@ -362,3 +362,16 @@ mutation EnablePostgresConsul($appName: ID!, $region: String!) {
 		consulUrl
 	}
 }
+
+query CompareImageConfigs($appName: String!, $tag: String!, $pin: String!) {
+	app(name: $appName) {
+		tag: image(ref: $tag) {
+			# @genqlient(bind: "string")
+			configDigest
+		}
+		pin: image(ref: $pin) {
+			# @genqlient(bind: "string")
+			configDigest
+		}
+	}
+}

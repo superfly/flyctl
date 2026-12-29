@@ -226,6 +226,13 @@ skip that question, and without a terminal --yes is required. A [mounts]
 source that names a different volume than the Machine's stops the deploy,
 even with --yes.
 
+If your primary region is deprecated, flyctl may ask whether to try
+creating new Machines or volumes there. With --yes or without a terminal,
+it skips the prompt. If eligibility is uncertain during a process group
+rename, flyctl can create a stopped Machine before removing the old one.
+This needs room for both Machines. For larger changes, deploy new groups
+first with --process-groups if both groups can run together.
+
 To disable colorized output and show full Docker build output, set the
 environment variable NO_COLOR=1.`
 		short = "Deploy an app"
@@ -250,7 +257,7 @@ environment variable NO_COLOR=1.`
 		// Not in CommonFlags because it's not relevant to a first deploy
 		flag.Bool{
 			Name:        "update-only",
-			Description: "Do not create Machines for new process groups",
+			Description: "Do not create Machines for new process groups. To remove the last Fly Launch Machine, use fly scale count instead.",
 			Default:     false,
 		},
 		flag.Bool{
@@ -454,8 +461,9 @@ func prepareDeploymentImage(ctx context.Context, app *flaps.App, appConfig *appc
 		err = ctx.Err()
 		recordBuilderFailover(span, usedWireguard, httpFailover, false, false, "none", err)
 	} else if err != nil {
+		// Retry a missing app with a fresh lookup. Another deploy may already
+		// be provisioning its replacement. Only --recreate-builder forces it.
 		noBuilder := strings.Contains(err.Error(), "Could not find App")
-		recreateBuilder = recreateBuilder || noBuilder
 		// Failing over to HTTPS only helps a build that went to its builder over
 		// WireGuard; any other build would just run again unchanged.
 		retryable := canRetryBuild(ctx, err)
@@ -610,7 +618,8 @@ func printDeploySuccess(ctx context.Context, appConfig *appconfig.Config, assign
 // Changing the builder transport cannot fix a failed RUN step or a registry
 // transport failure after the build. Never start a new build after cancellation.
 func canRetryBuild(ctx context.Context, err error) bool {
-	return ctx.Err() == nil && !imgsrc.IsBuildFailure(err) && !imgsrc.IsRegistryBlobTransportError(err)
+	return ctx.Err() == nil && !errors.Is(err, imgsrc.ErrWaitingForBuilder) &&
+		!imgsrc.IsBuildFailure(err) && !imgsrc.IsRegistryBlobTransportError(err)
 }
 
 // httpsFailoverError picks the error to report when a build failed over
@@ -664,6 +673,7 @@ func deployToMachines(
 
 	ctx, span := tracing.GetTracer().Start(ctx, "deploy_to_machines")
 	defer span.End()
+	cfg = configForImage(ctx, cfg, img)
 	// It's important to push appConfig into context because MachineDeployment will fetch it from there
 	ctx = appconfig.WithConfig(ctx, cfg)
 
@@ -805,6 +815,7 @@ func deployToMachines(
 		App:                   app,
 		DeploymentImage:       img.Tag,
 		ImagePin:              img.ImagePin(),
+		ExplicitPin:           img.ExplicitPin,
 		Strategy:              flag.GetString(ctx, "strategy"),
 		EnvFromFlags:          flag.GetStringArray(ctx, "env"),
 		PrimaryRegionFlag:     status.PrimaryRegion,
