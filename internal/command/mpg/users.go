@@ -20,8 +20,9 @@ func newUsers() *cobra.Command {
 	const (
 		short = "Manage users in a Managed Postgres cluster"
 		long  = `List, create and delete database users in a Managed Postgres cluster,
-change their roles, limit custom users to some databases, and rotate their
-passwords. Each user has one role: schema_admin, writer, reader or custom.`
+change their roles, limit custom users to some databases, give custom
+users access to databases, and rotate their passwords. Each user has one
+role: schema_admin, writer, reader or custom.`
 	)
 
 	cmd := command.New("users", short, long, nil)
@@ -93,9 +94,10 @@ them when asked in a terminal; without a terminal, --username is required,
 and so is --role unless you pass --database.
 
 schema_admin, writer and reader reach every database. custom users get no
-access until an admin user grants it with SQL; only they can be limited to
-some databases with --database, so --database without --role means
---role custom.
+access until you give it with fly mpg users grant, or add them to a group
+role with fly mpg roles add-member. Only they can be limited to some
+databases with --database, so --database without --role means --role custom.
+custom users need a v2 cluster.
 
 With no cluster ID, you pick an organization (unless FLY_ORG is set) and a
 cluster from lists in a terminal; without a terminal, the cluster ID is
@@ -111,7 +113,9 @@ To give an app a connection string for the new user, use
 		command.RequireSession,
 		requireMacaroonToken,
 	)
-	cmd.Example = `  fly mpg users create <CLUSTER_ID> --username reporting --role reader`
+	cmd.Example = `  fly mpg users create <CLUSTER_ID> --username reporting --role reader
+  fly mpg users create <CLUSTER_ID> --username analyst --role custom
+  fly mpg users create <CLUSTER_ID> --username analyst --role custom --database app1 --database app2`
 
 	cmd.Args = cobra.MaximumNArgs(1)
 
@@ -172,9 +176,10 @@ func newUsersSetRole() *cobra.Command {
 schema_admin, writer, reader or custom. Pass --username and --role, or pick them
 from lists in a terminal; without a terminal, both are required.
 
-A user with a built-in role that becomes custom loses all access until an
-admin user grants it with SQL, so you're asked to confirm unless you pass
---yes; without a terminal, --yes is then required.
+A user with a built-in role that becomes custom loses all access until you
+give it some with fly mpg users grant, so you're asked to confirm unless
+you pass --yes; without a terminal, --yes is then required. custom needs a
+v2 cluster.
 
 A custom user that is limited to some databases, or that was given access,
 can't change role. First give it every database with fly mpg users
@@ -192,7 +197,8 @@ required.`
 		command.RequireSession,
 		requireMacaroonToken,
 	)
-	cmd.Example = `  fly mpg users set-role <CLUSTER_ID> --username reporting --role writer`
+	cmd.Example = `  fly mpg users set-role <CLUSTER_ID> --username reporting --role writer
+  fly mpg users set-role <CLUSTER_ID> --username reporting --role custom --yes`
 
 	cmd.Aliases = []string{"update-role"}
 	cmd.Args = cobra.MaximumNArgs(1)
