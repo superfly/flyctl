@@ -834,7 +834,7 @@ func TestValidateVolumeConfigReplacementChecksCountByRegion(t *testing.T) {
 	err = md.validateVolumeConfig(context.Background())
 	require.ErrorContains(t, err, "Process group 'worker' needs volumes with name 'data'")
 	require.ErrorContains(t, err, "qmx=1")
-	require.True(t, flyerr.IsExpected(err))
+	require.False(t, flyerr.IsExpected(err))
 
 	md.availableVolumeCounts["data"]["qmx"] = 2
 	require.NoError(t, md.validateVolumeConfig(context.Background()))

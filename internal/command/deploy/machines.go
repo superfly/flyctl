@@ -821,12 +821,12 @@ func (md *machineDeployment) validateVolumeConfig(ctx context.Context) error {
 				}
 				if len(missing) > 0 {
 					// TODO: May change this by a prompt to create new volumes right away (?)
-					// The user has to create the volumes, so this is not sent to Sentry.
-					return flyerr.Expected(fmt.Errorf(
+					// A matching volume may be on an unreachable host.
+					return fmt.Errorf(
 						"Process group '%s' needs volumes with name '%s' to fulfill mounts defined in fly.toml; "+
 							"Run `fly volume create %s -r REGION -n COUNT` for the following regions and counts: %s",
 						groupName, volSrc, volSrc, strings.Join(missing, " "),
-					))
+					)
 				}
 			}
 
