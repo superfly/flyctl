@@ -14,7 +14,8 @@ import (
 
 func rolesNotAvailable() error {
 	return &flaps.FlapsError{
-		ResponseStatusCode: 501,
+		ResponseStatusCode: 422,
+		ResponseBody:       []byte(`{"status":"maintenance_required"}`),
 		OriginalError:      errors.New("Customer roles are not available on this cluster yet"),
 	}
 }
@@ -49,11 +50,11 @@ func TestRunRolesList(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx, stdout, _ := usersTestContext(t, tt.jsonOutput)
 			calls := 0
-			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{ListManagedPostgresRolesFunc: func(_ context.Context, id string) ([]flaps.ManagedPostgresRole, error) {
+			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{ListManagedPostgresRolesFunc: func(_ context.Context, id string) (flaps.ManagedPostgresRoleList, error) {
 				calls++
 				require.Equal(t, "mpg-123", id)
 
-				return tt.roles, tt.err
+				return flaps.ManagedPostgresRoleList{Roles: tt.roles}, tt.err
 			}})
 
 			err := RunRolesList(ctx, "mpg-123")

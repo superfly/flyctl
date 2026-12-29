@@ -539,6 +539,10 @@ func (m *mockFlapsClient) ListManagedPostgresUsers(ctx context.Context, id strin
 	return nil, fmt.Errorf("not implemented")
 }
 
+func (m *mockFlapsClient) ListManagedPostgresUsersWithSupport(ctx context.Context, id string) (flaps.ManagedPostgresUserList, error) {
+	return flaps.ManagedPostgresUserList{}, fmt.Errorf("not implemented")
+}
+
 func (m *mockFlapsClient) ListManagedPostgresBackups(ctx context.Context, id string) ([]flaps.ManagedPostgresBackup, error) {
 	return nil, fmt.Errorf("not implemented")
 }
@@ -551,12 +555,40 @@ func (m *mockFlapsClient) ListManagedPostgresPlans(ctx context.Context, orgSlug 
 	return nil, fmt.Errorf("not implemented")
 }
 
-func (m *mockFlapsClient) ListManagedPostgresRoles(ctx context.Context, id string) ([]flaps.ManagedPostgresRole, error) {
-	return nil, fmt.Errorf("not implemented")
+func (m *mockFlapsClient) ListManagedPostgresRoles(ctx context.Context, id string) (flaps.ManagedPostgresRoleList, error) {
+	return flaps.ManagedPostgresRoleList{}, fmt.Errorf("not implemented")
 }
 
 func (m *mockFlapsClient) ListManagedPostgresRoleMembers(ctx context.Context, id, role string) ([]flaps.ManagedPostgresRoleMember, error) {
 	return nil, fmt.Errorf("not implemented")
+}
+
+func (m *mockFlapsClient) CreateManagedPostgresRole(ctx context.Context, id, name string) (flaps.ManagedPostgresRole, error) {
+	return flaps.ManagedPostgresRole{}, fmt.Errorf("not implemented")
+}
+
+func (m *mockFlapsClient) DeleteManagedPostgresRole(ctx context.Context, id, role string) error {
+	return fmt.Errorf("not implemented")
+}
+
+func (m *mockFlapsClient) AddManagedPostgresRoleMember(ctx context.Context, id, role, member string) error {
+	return fmt.Errorf("not implemented")
+}
+
+func (m *mockFlapsClient) RemoveManagedPostgresRoleMember(ctx context.Context, id, role, member string) error {
+	return fmt.Errorf("not implemented")
+}
+
+func (m *mockFlapsClient) ListManagedPostgresAccess(ctx context.Context, id, grantee string) ([]flaps.ManagedPostgresAccess, error) {
+	return nil, fmt.Errorf("not implemented")
+}
+
+func (m *mockFlapsClient) SetManagedPostgresAccess(ctx context.Context, id string, req flaps.SetManagedPostgresAccessRequest) error {
+	return fmt.Errorf("not implemented")
+}
+
+func (m *mockFlapsClient) RemoveManagedPostgresAccess(ctx context.Context, id, grantee, database string, schema *string) error {
+	return fmt.Errorf("not implemented")
 }
 
 func (m *mockFlapsClient) ListAppSecrets(ctx context.Context, appName string, version *uint64, showSecrets bool) ([]fly.AppSecret, error) {

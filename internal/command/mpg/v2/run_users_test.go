@@ -203,7 +203,8 @@ func TestRunUsersList(t *testing.T) {
 
 func notImplemented() error {
 	return &flaps.FlapsError{
-		ResponseStatusCode: 501,
+		ResponseStatusCode: 422,
+		ResponseBody:       []byte(`{"status":"maintenance_required"}`),
 		OriginalError:      errors.New("Custom users and database limits are not available on this cluster yet"),
 	}
 }
@@ -211,7 +212,7 @@ func notImplemented() error {
 // requireClusterUpdateHint checks that err is a 501 carrying the hint.
 func requireClusterUpdateHint(t *testing.T, err error) {
 	t.Helper()
-	require.ErrorIs(t, err, flaps.ErrFlapsNotImplemented)
+	require.True(t, flaps.IsMaintenanceRequiredError(err))
 	require.ErrorContains(t, err, "not available on this cluster yet")
 	require.Equal(t, clusterUpdateHint, flyerr.GetErrorSuggestion(err))
 }

@@ -75,11 +75,19 @@ type FlapsClient struct {
 	ListManagedPostgresClustersFunc            func(ctx context.Context, req flaps.ListManagedPostgresClustersRequest) ([]flaps.ManagedPostgresClusterSummary, error)
 	ListManagedPostgresDatabasesFunc           func(ctx context.Context, id string) ([]flaps.ManagedPostgresDatabase, error)
 	ListManagedPostgresUsersFunc               func(ctx context.Context, id string) ([]flaps.ManagedPostgresUser, error)
+	ListManagedPostgresUsersWithSupportFunc    func(ctx context.Context, id string) (flaps.ManagedPostgresUserList, error)
 	ListManagedPostgresBackupsFunc             func(ctx context.Context, id string) ([]flaps.ManagedPostgresBackup, error)
 	ListManagedPostgresExtensionsFunc          func(ctx context.Context, id, database string) ([]flaps.ManagedPostgresExtension, error)
 	ListManagedPostgresPlansFunc               func(ctx context.Context, orgSlug string) ([]flaps.ManagedPostgresPlan, error)
-	ListManagedPostgresRolesFunc               func(ctx context.Context, id string) ([]flaps.ManagedPostgresRole, error)
+	ListManagedPostgresRolesFunc               func(ctx context.Context, id string) (flaps.ManagedPostgresRoleList, error)
 	ListManagedPostgresRoleMembersFunc         func(ctx context.Context, id, role string) ([]flaps.ManagedPostgresRoleMember, error)
+	CreateManagedPostgresRoleFunc              func(ctx context.Context, id, name string) (flaps.ManagedPostgresRole, error)
+	DeleteManagedPostgresRoleFunc              func(ctx context.Context, id, role string) error
+	AddManagedPostgresRoleMemberFunc           func(ctx context.Context, id, role, member string) error
+	RemoveManagedPostgresRoleMemberFunc        func(ctx context.Context, id, role, member string) error
+	ListManagedPostgresAccessFunc              func(ctx context.Context, id, grantee string) ([]flaps.ManagedPostgresAccess, error)
+	SetManagedPostgresAccessFunc               func(ctx context.Context, id string, req flaps.SetManagedPostgresAccessRequest) error
+	RemoveManagedPostgresAccessFunc            func(ctx context.Context, id, grantee, database string, schema *string) error
 	ListSecretKeysFunc                         func(ctx context.Context, appName string, version *uint64) ([]fly.SecretKey, error)
 	NewRequestFunc                             func(ctx context.Context, method, path string, in any, headers map[string][]string) (*http.Request, error)
 	RefreshLeaseFunc                           func(ctx context.Context, appName, machineID string, ttl *int, nonce string) (*fly.MachineLease, error)
@@ -361,6 +369,10 @@ func (m *FlapsClient) ListManagedPostgresUsers(ctx context.Context, id string) (
 	return m.ListManagedPostgresUsersFunc(ctx, id)
 }
 
+func (m *FlapsClient) ListManagedPostgresUsersWithSupport(ctx context.Context, id string) (flaps.ManagedPostgresUserList, error) {
+	return m.ListManagedPostgresUsersWithSupportFunc(ctx, id)
+}
+
 func (m *FlapsClient) ListManagedPostgresBackups(ctx context.Context, id string) ([]flaps.ManagedPostgresBackup, error) {
 	return m.ListManagedPostgresBackupsFunc(ctx, id)
 }
@@ -373,12 +385,40 @@ func (m *FlapsClient) ListManagedPostgresPlans(ctx context.Context, orgSlug stri
 	return m.ListManagedPostgresPlansFunc(ctx, orgSlug)
 }
 
-func (m *FlapsClient) ListManagedPostgresRoles(ctx context.Context, id string) ([]flaps.ManagedPostgresRole, error) {
+func (m *FlapsClient) ListManagedPostgresRoles(ctx context.Context, id string) (flaps.ManagedPostgresRoleList, error) {
 	return m.ListManagedPostgresRolesFunc(ctx, id)
 }
 
 func (m *FlapsClient) ListManagedPostgresRoleMembers(ctx context.Context, id, role string) ([]flaps.ManagedPostgresRoleMember, error) {
 	return m.ListManagedPostgresRoleMembersFunc(ctx, id, role)
+}
+
+func (m *FlapsClient) CreateManagedPostgresRole(ctx context.Context, id, name string) (flaps.ManagedPostgresRole, error) {
+	return m.CreateManagedPostgresRoleFunc(ctx, id, name)
+}
+
+func (m *FlapsClient) DeleteManagedPostgresRole(ctx context.Context, id, role string) error {
+	return m.DeleteManagedPostgresRoleFunc(ctx, id, role)
+}
+
+func (m *FlapsClient) AddManagedPostgresRoleMember(ctx context.Context, id, role, member string) error {
+	return m.AddManagedPostgresRoleMemberFunc(ctx, id, role, member)
+}
+
+func (m *FlapsClient) RemoveManagedPostgresRoleMember(ctx context.Context, id, role, member string) error {
+	return m.RemoveManagedPostgresRoleMemberFunc(ctx, id, role, member)
+}
+
+func (m *FlapsClient) ListManagedPostgresAccess(ctx context.Context, id, grantee string) ([]flaps.ManagedPostgresAccess, error) {
+	return m.ListManagedPostgresAccessFunc(ctx, id, grantee)
+}
+
+func (m *FlapsClient) SetManagedPostgresAccess(ctx context.Context, id string, req flaps.SetManagedPostgresAccessRequest) error {
+	return m.SetManagedPostgresAccessFunc(ctx, id, req)
+}
+
+func (m *FlapsClient) RemoveManagedPostgresAccess(ctx context.Context, id, grantee, database string, schema *string) error {
+	return m.RemoveManagedPostgresAccessFunc(ctx, id, grantee, database, schema)
 }
 
 func (m *FlapsClient) ListSecretKeys(ctx context.Context, appName string, version *uint64) ([]fly.SecretKey, error) {

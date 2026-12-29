@@ -315,6 +315,10 @@ func (m *FlapsClient) ListManagedPostgresUsers(ctx context.Context, id string) (
 	panic("TODO")
 }
 
+func (m *FlapsClient) ListManagedPostgresUsersWithSupport(ctx context.Context, id string) (flaps.ManagedPostgresUserList, error) {
+	panic("TODO")
+}
+
 func (m *FlapsClient) ListManagedPostgresBackups(ctx context.Context, id string) ([]flaps.ManagedPostgresBackup, error) {
 	panic("TODO")
 }
@@ -327,11 +331,39 @@ func (m *FlapsClient) ListManagedPostgresPlans(ctx context.Context, orgSlug stri
 	panic("TODO")
 }
 
-func (m *FlapsClient) ListManagedPostgresRoles(ctx context.Context, id string) ([]flaps.ManagedPostgresRole, error) {
+func (m *FlapsClient) ListManagedPostgresRoles(ctx context.Context, id string) (flaps.ManagedPostgresRoleList, error) {
 	panic("TODO")
 }
 
 func (m *FlapsClient) ListManagedPostgresRoleMembers(ctx context.Context, id, role string) ([]flaps.ManagedPostgresRoleMember, error) {
+	panic("TODO")
+}
+
+func (m *FlapsClient) CreateManagedPostgresRole(ctx context.Context, id, name string) (flaps.ManagedPostgresRole, error) {
+	panic("TODO")
+}
+
+func (m *FlapsClient) DeleteManagedPostgresRole(ctx context.Context, id, role string) error {
+	panic("TODO")
+}
+
+func (m *FlapsClient) AddManagedPostgresRoleMember(ctx context.Context, id, role, member string) error {
+	panic("TODO")
+}
+
+func (m *FlapsClient) RemoveManagedPostgresRoleMember(ctx context.Context, id, role, member string) error {
+	panic("TODO")
+}
+
+func (m *FlapsClient) ListManagedPostgresAccess(ctx context.Context, id, grantee string) ([]flaps.ManagedPostgresAccess, error) {
+	panic("TODO")
+}
+
+func (m *FlapsClient) SetManagedPostgresAccess(ctx context.Context, id string, req flaps.SetManagedPostgresAccessRequest) error {
+	panic("TODO")
+}
+
+func (m *FlapsClient) RemoveManagedPostgresAccess(ctx context.Context, id, grantee, database string, schema *string) error {
 	panic("TODO")
 }
 

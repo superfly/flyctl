@@ -18,10 +18,11 @@ func RunRolesList(ctx context.Context, clusterID string) error {
 	cfg := config.FromContext(ctx)
 	out := iostreams.FromContext(ctx).Out
 
-	roles, err := flapsutil.ClientFromContext(ctx).ListManagedPostgresRoles(ctx, clusterID)
+	list, err := flapsutil.ClientFromContext(ctx).ListManagedPostgresRoles(ctx, clusterID)
 	if err != nil {
 		return fmt.Errorf("failed to list roles for cluster %s: %w", clusterID, withClusterUpdateHint(err))
 	}
+	roles := list.Roles
 
 	if cfg.JSONOutput {
 		return render.JSON(out, roles)
@@ -58,10 +59,11 @@ func RunRolesMembers(ctx context.Context, clusterID string) error {
 			return prompt.NonInteractiveError("role must be specified with --role flag when not running interactively")
 		}
 
-		roles, err := flapsClient.ListManagedPostgresRoles(ctx, clusterID)
+		list, err := flapsClient.ListManagedPostgresRoles(ctx, clusterID)
 		if err != nil {
 			return fmt.Errorf("failed to list roles for cluster %s: %w", clusterID, withClusterUpdateHint(err))
 		}
+		roles := list.Roles
 		if len(roles) == 0 {
 			return fmt.Errorf("no roles found in cluster %s", clusterID)
 		}

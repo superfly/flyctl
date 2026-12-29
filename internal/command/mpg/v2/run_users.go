@@ -76,7 +76,7 @@ const clusterUpdateHint = "It arrives with a scheduled update in the cluster's m
 
 // withClusterUpdateHint explains a 501: the cluster is too old for the call.
 func withClusterUpdateHint(err error) error {
-	if errors.Is(err, flaps.ErrFlapsNotImplemented) {
+	if flaps.IsMaintenanceRequiredError(err) {
 		return flyerr.WithSuggestion(err, clusterUpdateHint)
 	}
 
