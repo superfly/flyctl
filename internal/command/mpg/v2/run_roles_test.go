@@ -3,9 +3,12 @@ package cmdv2
 import (
 	"context"
 	"fmt"
+	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
@@ -129,8 +132,8 @@ func TestRunRolesListAccess(t *testing.T) {
 	for _, tt := range []struct {
 		name       string
 		jsonOutput bool
-		err        error // of every access call
-		wantCalls  []string
+		err        error    // of the access call for analytics
+		wantCalls  []string // ops may be asked about too when that fails
 		wantRows   [][]string
 		wantJSON   string
 		wantErrOut string
@@ -173,19 +176,25 @@ func TestRunRolesListAccess(t *testing.T) {
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx, stdout, stderr := usersTestContext(t, tt.jsonOutput)
+			var mu sync.Mutex
 			var calls []string
 			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
 				ListManagedPostgresRolesFunc: func(context.Context, string) (flaps.ManagedPostgresRoleList, error) {
 					return flaps.ManagedPostgresRoleList{Roles: []flaps.ManagedPostgresRole{{Name: "analytics", MemberCount: 2}, {Name: "ops"}}, RoleCreationEnabled: true}, nil
 				},
-				ListManagedPostgresAccessFunc: func(_ context.Context, id, grantee string) ([]flaps.ManagedPostgresAccess, error) {
-					require.Equal(t, "mpg-123", id)
+				ListManagedPostgresAccessFunc: func(ctx context.Context, id, grantee string) ([]flaps.ManagedPostgresAccess, error) {
+					assert.Equal(t, "mpg-123", id)
+					mu.Lock()
 					calls = append(calls, grantee)
-					if tt.err != nil {
-						return nil, tt.err
-					}
+					mu.Unlock()
 					if grantee == "analytics" {
-						return analytics, nil
+						return analytics, tt.err
+					}
+					if tt.err != nil {
+						// Ends only when it is told to stop.
+						<-ctx.Done()
+
+						return nil, ctx.Err()
 					}
 
 					return nil, nil
@@ -193,13 +202,98 @@ func TestRunRolesListAccess(t *testing.T) {
 			})
 
 			require.NoError(t, RunRolesList(ctx, "mpg-123"))
-			require.Equal(t, tt.wantCalls, calls)
+			if tt.err != nil {
+				require.Subset(t, calls, tt.wantCalls)
+			} else {
+				require.ElementsMatch(t, tt.wantCalls, calls)
+			}
 			require.Equal(t, tt.wantErrOut, stderr.String())
 			if tt.wantJSON != "" {
 				require.JSONEq(t, tt.wantJSON, stdout.String())
 			} else {
 				require.Equal(t, tt.wantRows, tableCells(stdout.String()))
 			}
+		})
+	}
+}
+
+// Access is looked up for a few roles at a time, and the list keeps its order.
+func TestRunRolesListManyRoles(t *testing.T) {
+	const count = 100
+	roles := make([]flaps.ManagedPostgresRole, count)
+	for i := range roles {
+		roles[i].Name = fmt.Sprintf("role-%03d", i)
+	}
+
+	for _, tt := range []struct {
+		name string
+		// failing is the role whose lookup fails, if any.
+		failing    string
+		wantErrOut string
+	}{
+		{name: "every lookup works"},
+		{
+			name:    "the first lookup fails",
+			failing: "role-000",
+			wantErrOut: "Warning: failed to list access for role-000 in cluster mpg-123: boom\n" +
+				"The access of the remaining 99 group roles was not checked, so - doesn't mean no access.\n",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, stdout, stderr := usersTestContext(t, false)
+				var mu sync.Mutex
+				calls, running, mostRunning := 0, 0, 0
+				ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+					ListManagedPostgresRolesFunc: func(context.Context, string) (flaps.ManagedPostgresRoleList, error) {
+						return flaps.ManagedPostgresRoleList{Roles: roles, RoleCreationEnabled: true}, nil
+					},
+					ListManagedPostgresAccessFunc: func(ctx context.Context, _, grantee string) ([]flaps.ManagedPostgresAccess, error) {
+						mu.Lock()
+						calls++
+						running++
+						mostRunning = max(mostRunning, running)
+						mu.Unlock()
+						defer func() {
+							mu.Lock()
+							running--
+							mu.Unlock()
+						}()
+						if grantee == tt.failing {
+							return nil, apiAnswer(500, `{"error":"boom"}`)
+						}
+						select {
+						case <-ctx.Done():
+							return nil, ctx.Err()
+						case <-time.After(time.Second):
+						}
+
+						return []flaps.ManagedPostgresAccess{{Database: "db-" + grantee, Level: flaps.ManagedPostgresAccessLevelRead}}, nil
+					},
+				})
+
+				start := time.Now()
+				require.NoError(t, RunRolesList(ctx, "mpg-123"))
+				require.Equal(t, tt.wantErrOut, stderr.String())
+				require.LessOrEqual(t, mostRunning, 20)
+
+				wantRows := [][]string{{"NAME", "MEMBERS", "ACCESS"}}
+				for _, role := range roles {
+					access := "-"
+					if tt.failing == "" {
+						access = "db-" + role.Name + " (read)"
+					}
+					wantRows = append(wantRows, []string{role.Name, "0", access})
+				}
+				require.Equal(t, wantRows, tableCells(stdout.String()))
+				if tt.failing == "" {
+					require.Equal(t, count, calls)
+					require.Less(t, time.Since(start), count*time.Second/2)
+				} else {
+					require.Less(t, calls, count/2)
+					require.Zero(t, time.Since(start))
+				}
+			})
 		})
 	}
 }

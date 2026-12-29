@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"sync"
 
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
@@ -18,6 +19,7 @@ import (
 	"github.com/superfly/flyctl/internal/render"
 	mpgv2 "github.com/superfly/flyctl/internal/uiex/mpg/v2"
 	"github.com/superfly/flyctl/iostreams"
+	"golang.org/x/sync/errgroup"
 )
 
 // GranteeKind is what a command gives access to. Its value is the name of the
@@ -81,31 +83,41 @@ func accessCell(access []accessJSON) string {
 	return strings.Join(cells, ", ")
 }
 
+// maxAccessLookups is how many grantees' access a list looks up at a time.
+const maxAccessLookups = 10
+
 // accessByGrantee looks up the access of each grantee of a list. what names
 // them in messages, such as "group role". A grantee is missing from the result
 // when its access isn't known, and stderr says why: the list itself is never
 // lost to a failed lookup. A grantee deleted since the list was read is
-// skipped. Any other failure stops the lookups.
+// skipped. Any other failure stops the lookups, those under way included.
 func accessByGrantee(ctx context.Context, clusterID, what string, grantees []string) (map[string][]accessJSON, error) {
 	known := make(map[string][]accessJSON, len(grantees))
 	deleted := make(map[string]error)
-	var failure error
+	var mu sync.Mutex // guards known and deleted
+	group, groupCtx := errgroup.WithContext(ctx)
+	group.SetLimit(maxAccessLookups)
 	for _, grantee := range grantees {
-		access, err := listAccess(ctx, clusterID, grantee)
-		if err == nil {
-			known[grantee] = access
+		group.Go(func() error {
+			if groupCtx.Err() != nil {
+				return groupCtx.Err()
+			}
+			access, err := listAccess(groupCtx, clusterID, grantee)
+			mu.Lock()
+			defer mu.Unlock()
+			switch {
+			case err == nil:
+				known[grantee] = access
+			case granteeNotFound(err):
+				deleted[grantee] = err
+			default:
+				return err
+			}
 
-			continue
-		}
-		if granteeNotFound(err) {
-			deleted[grantee] = err
-
-			continue
-		}
-		failure = err
-
-		break
+			return nil
+		})
 	}
+	failure := group.Wait()
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}

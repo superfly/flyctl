@@ -10,11 +10,13 @@ import (
 	"net/http/httptest"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/spf13/pflag"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
@@ -117,9 +119,12 @@ func TestRunUsersList(t *testing.T) {
 		wantJSON     string
 		wantStderr   string
 		// access is what each grantee was given, and accessErrs the answers
-		// that are errors. wantAccess is who was asked about.
+		// that are errors. wantAccess is who was asked about. With stops, the
+		// lookups under way end only when they are told to, and wantAccess is
+		// who is always asked about.
 		access     map[string][]flaps.ManagedPostgresAccess
 		accessErrs map[string]error
+		stops      bool
 		wantAccess []string
 	}{
 		{name: "public table", publicUsers: []flaps.ManagedPostgresUser{{Username: "app_user", Role: flaps.ManagedPostgresUserRoleWriter}}, wantContains: []string{"NAME", "ROLE", "app_user", "writer"}, wantStderr: rolesNote},
@@ -201,6 +206,7 @@ func TestRunUsersList(t *testing.T) {
 			name:        "cluster without access yet",
 			publicUsers: threeCustom,
 			accessErrs:  map[string]error{"analyst": notUpdatedYetError(accessNotAvailable)},
+			stops:       true,
 			wantAccess:  []string{"analyst"},
 			wantRows:    threeCustomRows("-", "-", "-"),
 			wantStderr:  "This cluster doesn't report access yet.",
@@ -228,6 +234,7 @@ func TestRunUsersList(t *testing.T) {
 			name:        "access call fails",
 			publicUsers: threeCustom,
 			accessErrs:  map[string]error{"analyst": apiAnswer(500, `{"error":"boom"}`)},
+			stops:       true,
 			wantAccess:  []string{"analyst"},
 			wantRows:    threeCustomRows("-", "-", "-"),
 			wantStderr: "Warning: failed to list access for analyst in cluster mpg-123: boom\n" +
@@ -238,6 +245,7 @@ func TestRunUsersList(t *testing.T) {
 			jsonOutput:  true,
 			publicUsers: threeCustom,
 			accessErrs:  map[string]error{"analyst": apiAnswer(500, `{"error":"boom"}`)},
+			stops:       true,
 			wantAccess:  []string{"analyst"},
 			wantJSON:    threeCustomJSON("null", "null", "null"),
 			wantStderr: "Warning: failed to list access for analyst in cluster mpg-123: boom\n" +
@@ -247,6 +255,7 @@ func TestRunUsersList(t *testing.T) {
 			name:        "the 404 is about the cluster",
 			publicUsers: threeCustom,
 			accessErrs:  map[string]error{"analyst": apiAnswer(404, clusterNotFoundBody)},
+			stops:       true,
 			wantAccess:  []string{"analyst"},
 			wantRows:    threeCustomRows("-", "-", "-"),
 			wantStderr: "Warning: failed to list access for analyst in cluster mpg-123: the cluster was not found, or your token doesn't have access to do this\n" +
@@ -256,6 +265,7 @@ func TestRunUsersList(t *testing.T) {
 			name:        "the last access call fails",
 			publicUsers: threeCustom[:1],
 			accessErrs:  map[string]error{"analyst": apiAnswer(500, `{"error":"boom"}`)},
+			stops:       true,
 			wantAccess:  []string{"analyst"},
 			wantRows:    threeCustomRows("-", "-", "-")[:2],
 			wantStderr:  "Warning: failed to list access for analyst in cluster mpg-123: boom",
@@ -278,6 +288,7 @@ func TestRunUsersList(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx, stdout, stderr := usersTestContext(t, tt.jsonOutput)
 			publicCalls, legacyCalls := 0, 0
+			var mu sync.Mutex
 			var accessCalls []string
 			ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
 				ListManagedPostgresUsersWithSupportFunc: func(_ context.Context, id string) (flaps.ManagedPostgresUserList, error) {
@@ -286,9 +297,16 @@ func TestRunUsersList(t *testing.T) {
 
 					return flaps.ManagedPostgresUserList{Users: tt.publicUsers}, tt.publicErr
 				},
-				ListManagedPostgresAccessFunc: func(_ context.Context, id, grantee string) ([]flaps.ManagedPostgresAccess, error) {
-					require.Equal(t, "mpg-123", id)
+				ListManagedPostgresAccessFunc: func(ctx context.Context, id, grantee string) ([]flaps.ManagedPostgresAccess, error) {
+					assert.Equal(t, "mpg-123", id)
+					mu.Lock()
 					accessCalls = append(accessCalls, grantee)
+					mu.Unlock()
+					if tt.stops && tt.accessErrs[grantee] == nil {
+						<-ctx.Done()
+
+						return nil, ctx.Err()
+					}
 
 					return tt.access[grantee], tt.accessErrs[grantee]
 				},
@@ -308,7 +326,11 @@ func TestRunUsersList(t *testing.T) {
 			}
 			require.Equal(t, 1, publicCalls)
 			require.Equal(t, tt.wantLegacy, legacyCalls == 1)
-			require.Equal(t, tt.wantAccess, accessCalls)
+			if tt.stops {
+				require.Subset(t, accessCalls, tt.wantAccess)
+			} else {
+				require.ElementsMatch(t, tt.wantAccess, accessCalls)
+			}
 			for _, want := range tt.wantContains {
 				require.Contains(t, stdout.String(), want)
 			}
