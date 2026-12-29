@@ -89,14 +89,17 @@ func RunRolesList(ctx context.Context, clusterID string) error {
 	if err != nil {
 		return err
 	}
-	column := accessColumn{clusterID: clusterID}
+	names := make([]string, 0, len(list.Roles))
+	for _, role := range list.Roles {
+		names = append(names, role.Name)
+	}
+	access, err := accessByGrantee(ctx, clusterID, "group role", names)
+	if err != nil {
+		return err
+	}
 	roles := make([]roleJSON, 0, len(list.Roles))
 	for _, role := range list.Roles {
-		access, err := column.of(ctx, role.Name)
-		if err != nil {
-			return err
-		}
-		roles = append(roles, roleJSON{Name: role.Name, MemberCount: role.MemberCount, Access: access})
+		roles = append(roles, roleJSON{Name: role.Name, MemberCount: role.MemberCount, Access: access[role.Name]})
 	}
 
 	if cfg.JSONOutput {

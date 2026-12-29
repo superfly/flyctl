@@ -81,15 +81,28 @@ func TestRunUsersList(t *testing.T) {
 		{Username: "app_user", Role: flaps.ManagedPostgresUserRoleWriter, Roles: []string{}},
 		{Username: "analyst", Role: flaps.ManagedPostgresUserRoleCustom, Roles: []string{}},
 	}
-	twoCustom := []flaps.ManagedPostgresUser{
+	threeCustom := []flaps.ManagedPostgresUser{
 		{Username: "analyst", Role: flaps.ManagedPostgresUserRoleCustom, Roles: []string{}},
 		{Username: "builder", Role: flaps.ManagedPostgresUserRoleCustom, Roles: []string{}},
+		{Username: "carol", Role: flaps.ManagedPostgresUserRoleCustom, Roles: []string{}},
 	}
-	twoCustomUnknown := [][]string{
-		{"NAME", "ROLE", "ROLES", "DATABASES", "ACCESS"},
-		{"analyst", "custom", "-", "all", "-"},
-		{"builder", "custom", "-", "all", "-"},
+	threeCustomRows := func(analyst, builder, carol string) [][]string {
+		return [][]string{
+			{"NAME", "ROLE", "ROLES", "DATABASES", "ACCESS"},
+			{"analyst", "custom", "-", "all", analyst},
+			{"builder", "custom", "-", "all", builder},
+			{"carol", "custom", "-", "all", carol},
+		}
 	}
+	threeCustomJSON := func(analyst, builder, carol string) string {
+		return fmt.Sprintf(`[
+			{"name":"analyst","role":"custom","roles":[],"databases_limited":false,"databases":[],"access":%s},
+			{"name":"builder","role":"custom","roles":[],"databases_limited":false,"databases":[],"access":%s},
+			{"name":"carol","role":"custom","roles":[],"databases_limited":false,"databases":[],"access":%s}
+		]`, analyst, builder, carol)
+	}
+	noAnalyst := apiAnswer(404, `{"error":"\"analyst\" does not exist"}`)
+	const noAnalystWarning = `Warning: failed to list access for analyst in cluster mpg-123: "analyst" does not exist`
 	tests := []struct {
 		name         string
 		jsonOutput   bool
@@ -103,10 +116,10 @@ func TestRunUsersList(t *testing.T) {
 		wantRows     [][]string
 		wantJSON     string
 		wantStderr   string
-		// access is what each grantee was given; accessErr answers every
-		// access call instead. wantAccess is who was asked about, in order.
+		// access is what each grantee was given, and accessErrs the answers
+		// that are errors. wantAccess is who was asked about.
 		access     map[string][]flaps.ManagedPostgresAccess
-		accessErr  error
+		accessErrs map[string]error
 		wantAccess []string
 	}{
 		{name: "public table", publicUsers: []flaps.ManagedPostgresUser{{Username: "app_user", Role: flaps.ManagedPostgresUserRoleWriter}}, wantContains: []string{"NAME", "ROLE", "app_user", "writer"}, wantStderr: rolesNote},
@@ -186,31 +199,66 @@ func TestRunUsersList(t *testing.T) {
 		},
 		{
 			name:        "cluster without access yet",
-			publicUsers: twoCustom,
-			accessErr:   notUpdatedYetError(accessNotAvailable),
+			publicUsers: threeCustom,
+			accessErrs:  map[string]error{"analyst": notUpdatedYetError(accessNotAvailable)},
 			wantAccess:  []string{"analyst"},
-			wantRows:    twoCustomUnknown,
+			wantRows:    threeCustomRows("-", "-", "-"),
 			wantStderr:  "This cluster doesn't report access yet.",
 		},
 		{
+			name:        "a user deleted since the list was read",
+			publicUsers: threeCustom,
+			access:      map[string][]flaps.ManagedPostgresAccess{"builder": appRead},
+			accessErrs:  map[string]error{"analyst": noAnalyst},
+			wantAccess:  []string{"analyst", "builder", "carol"},
+			wantRows:    threeCustomRows("-", "app (read)", "none"),
+			wantStderr:  noAnalystWarning,
+		},
+		{
+			name:        "a user deleted since the list was read, json",
+			jsonOutput:  true,
+			publicUsers: threeCustom,
+			access:      map[string][]flaps.ManagedPostgresAccess{"builder": appRead},
+			accessErrs:  map[string]error{"analyst": noAnalyst},
+			wantAccess:  []string{"analyst", "builder", "carol"},
+			wantJSON:    threeCustomJSON("null", `[{"database":"app","schema":null,"level":"read"}]`, "[]"),
+			wantStderr:  noAnalystWarning,
+		},
+		{
 			name:        "access call fails",
-			publicUsers: twoCustom,
-			accessErr:   apiAnswer(404, `{"error":"\"analyst\" does not exist"}`),
+			publicUsers: threeCustom,
+			accessErrs:  map[string]error{"analyst": apiAnswer(500, `{"error":"boom"}`)},
 			wantAccess:  []string{"analyst"},
-			wantRows:    twoCustomUnknown,
-			wantStderr:  `Warning: failed to list access for analyst in cluster mpg-123: "analyst" does not exist`,
+			wantRows:    threeCustomRows("-", "-", "-"),
+			wantStderr: "Warning: failed to list access for analyst in cluster mpg-123: boom\n" +
+				"The access of the remaining 2 custom users was not checked, so - doesn't mean no access.",
 		},
 		{
 			name:        "access call fails, json",
 			jsonOutput:  true,
-			publicUsers: twoCustom,
-			accessErr:   apiAnswer(404, `{"error":"\"analyst\" does not exist"}`),
+			publicUsers: threeCustom,
+			accessErrs:  map[string]error{"analyst": apiAnswer(500, `{"error":"boom"}`)},
 			wantAccess:  []string{"analyst"},
-			wantJSON: `[
-				{"name":"analyst","role":"custom","roles":[],"databases_limited":false,"databases":[],"access":null},
-				{"name":"builder","role":"custom","roles":[],"databases_limited":false,"databases":[],"access":null}
-			]`,
-			wantStderr: `Warning: failed to list access for analyst in cluster mpg-123: "analyst" does not exist`,
+			wantJSON:    threeCustomJSON("null", "null", "null"),
+			wantStderr: "Warning: failed to list access for analyst in cluster mpg-123: boom\n" +
+				"The access of the remaining 2 custom users was not checked, so null doesn't mean no access.",
+		},
+		{
+			name:        "the 404 is about the cluster",
+			publicUsers: threeCustom,
+			accessErrs:  map[string]error{"analyst": apiAnswer(404, clusterNotFoundBody)},
+			wantAccess:  []string{"analyst"},
+			wantRows:    threeCustomRows("-", "-", "-"),
+			wantStderr: "Warning: failed to list access for analyst in cluster mpg-123: the cluster was not found, or your token doesn't have access to do this\n" +
+				"The access of the remaining 2 custom users was not checked, so - doesn't mean no access.",
+		},
+		{
+			name:        "the last access call fails",
+			publicUsers: threeCustom[:1],
+			accessErrs:  map[string]error{"analyst": apiAnswer(500, `{"error":"boom"}`)},
+			wantAccess:  []string{"analyst"},
+			wantRows:    threeCustomRows("-", "-", "-")[:2],
+			wantStderr:  "Warning: failed to list access for analyst in cluster mpg-123: boom",
 		},
 		{
 			name:        "list from the older API",
@@ -242,7 +290,7 @@ func TestRunUsersList(t *testing.T) {
 					require.Equal(t, "mpg-123", id)
 					accessCalls = append(accessCalls, grantee)
 
-					return tt.access[grantee], tt.accessErr
+					return tt.access[grantee], tt.accessErrs[grantee]
 				},
 			})
 			ctx = mpgv2.NewContextWithClient(ctx, &mock.MpgV2Client{ListUsersFunc: func(_ context.Context, id string) (mpgv2.ListUsersResponse, error) {

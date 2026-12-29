@@ -2,6 +2,7 @@ package cmdv2
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
 
@@ -114,7 +115,8 @@ func TestRunRolesList(t *testing.T) {
 func TestRunRolesListAccess(t *testing.T) {
 	const (
 		notYet = "This cluster doesn't report access yet.\n"
-		failed = "Warning: failed to list access for analytics in cluster mpg-123: Failed to list access (status 500)\n"
+		failed = "Warning: failed to list access for analytics in cluster mpg-123: Failed to list access (status 500)\n" +
+			"The access of the remaining 1 group role was not checked, so %s doesn't mean no access.\n"
 	)
 	analytics := []flaps.ManagedPostgresAccess{
 		{Database: "app", Level: flaps.ManagedPostgresAccessLevelRead},
@@ -165,9 +167,9 @@ func TestRunRolesListAccess(t *testing.T) {
 			err:        serverError,
 			wantCalls:  []string{"analytics"},
 			wantRows:   [][]string{{"NAME", "MEMBERS", "ACCESS"}, {"analytics", "2", "-"}, {"ops", "0", "-"}},
-			wantErrOut: failed,
+			wantErrOut: fmt.Sprintf(failed, "-"),
 		},
-		{name: "access call fails, json", jsonOutput: true, err: serverError, wantCalls: []string{"analytics"}, wantJSON: unknownJSON, wantErrOut: failed},
+		{name: "access call fails, json", jsonOutput: true, err: serverError, wantCalls: []string{"analytics"}, wantJSON: unknownJSON, wantErrOut: fmt.Sprintf(failed, "null")},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx, stdout, stderr := usersTestContext(t, tt.jsonOutput)

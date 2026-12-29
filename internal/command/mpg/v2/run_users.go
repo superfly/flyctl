@@ -292,16 +292,19 @@ func RunUsersList(ctx context.Context, clusterID string) error {
 
 	// Only custom users are given access of their own, and the older API has
 	// no routes for it.
-	column := accessColumn{clusterID: clusterID, stopped: list.Legacy}
+	var customUsers []string
+	for _, user := range list.Users {
+		if user.Role == string(flaps.ManagedPostgresUserRoleCustom) && !list.Legacy {
+			customUsers = append(customUsers, user.Name)
+		}
+	}
+	access, err := accessByGrantee(ctx, clusterID, "custom user", customUsers)
+	if err != nil {
+		return err
+	}
 	users := make([]userJSON, 0, len(list.Users))
 	for _, user := range list.Users {
-		row := userJSON{User: user}
-		if user.Role == string(flaps.ManagedPostgresUserRoleCustom) {
-			if row.Access, err = column.of(ctx, user.Name); err != nil {
-				return err
-			}
-		}
-		users = append(users, row)
+		users = append(users, userJSON{User: user, Access: access[user.Name]})
 	}
 
 	if cfg.JSONOutput {
