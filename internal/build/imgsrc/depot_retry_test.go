@@ -19,6 +19,9 @@ import (
 	"connectrpc.com/connect"
 	cliv1 "github.com/depot/depot-go/proto/depot/cli/v1"
 	control "github.com/moby/buildkit/api/services/control"
+	"github.com/moby/buildkit/session"
+	"github.com/moby/buildkit/session/filesync"
+	"github.com/moby/buildkit/session/grpchijack"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go/tokens"
@@ -27,6 +30,7 @@ import (
 	"github.com/superfly/flyctl/internal/uiex"
 	"github.com/superfly/flyctl/internal/uiexutil"
 	"github.com/superfly/flyctl/iostreams"
+	fstypes "github.com/tonistiigi/fsutil/types"
 	"go.opentelemetry.io/otel"
 	sdktrace "go.opentelemetry.io/otel/sdk/trace"
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
@@ -36,6 +40,23 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
+
+const gracefulStopMessage = `closing transport due to: connection error: desc = "error reading from server: EOF", received prior goaway: code: NO_ERROR, debug data: "graceful_stop"`
+
+func TestDepotStatusAfterSolve(t *testing.T) {
+	shutdown := status.Error(codes.Unavailable, gracefulStopMessage)
+	statusErr := fmt.Errorf("failed to receive status: %w", shutdown)
+	var solve depotSolve
+	require.False(t, solve.retryable(statusErr, false), "successful or unobserved Solve")
+	solve.rpcErr = status.Error(codes.Canceled, "context canceled")
+	require.False(t, solve.retryable(statusErr, false))
+	solve.rpcErr = shutdown
+	require.True(t, solve.retryable(statusErr, false))
+	require.False(t, solve.retryable(statusErr, true))
+	solve.inputRequested.Store(true)
+	require.False(t, solve.retryable(statusErr, false))
+	require.False(t, solve.retryable(status.Error(codes.Unavailable, "error reading from server: EOF"), false))
+}
 
 // Ensure Depot setup failures and build connection losses get one fresh attempt
 // while the deploy is active. Each attempt records its own IDs and finishes its
@@ -50,6 +71,7 @@ func TestDepotBuildRetry(t *testing.T) {
 		assert.NoError(t, provider.Shutdown(context.Background()))
 	})
 
+	drained := status.Error(codes.Unavailable, gracefulStopMessage)
 	eof := status.Error(codes.Unavailable, "error reading from server: EOF")
 	timedOut := status.Error(codes.Unavailable, "error reading from server: read tcp 192.168.1.5:64108->149.248.212.172:443: read: operation timed out")
 	connectionTimedOut := status.Error(codes.Unavailable, "error reading from server: read tcp 10.0.0.2:54123->147.75.40.42:443: read: connection timed out")
@@ -69,6 +91,8 @@ func TestDepotBuildRetry(t *testing.T) {
 		firstErr         error
 		secondErr        error
 		firstStatusErr   bool
+		syncDockerfile   bool
+		publish          bool
 		firstBadCA       bool
 		secondBadCA      bool
 		sameWorker       bool
@@ -81,6 +105,14 @@ func TestDepotBuildRetry(t *testing.T) {
 		{name: "recovered from acquisition error", firstAcquireErr: true, wantAttempts: 2},
 		{name: "recovered from worker readiness timeout", firstNotReady: true, wantAttempts: 2},
 		{name: "canceled during provisioning", firstEnsureErr: io.ErrUnexpectedEOF, cancelAfterFirst: true, wantAttempts: 1, wantError: "unexpected EOF"},
+		{name: "graceful shutdown during solve", firstErr: drained, publish: true, wantAttempts: 2},
+		{name: "graceful shutdown after inputs", firstErr: drained, syncDockerfile: true, publish: true, wantAttempts: 1, wantError: "graceful_stop"},
+		{name: "graceful shutdown retry limit", firstErr: drained, secondErr: drained, wantAttempts: 2, wantError: "graceful_stop"},
+		{name: "graceful shutdown after cancellation", firstErr: drained, cancelAfterFirst: true, wantAttempts: 1, wantError: "graceful_stop"},
+		{name: "graceful shutdown on status alone", firstErr: drained, firstStatusErr: true, wantAttempts: 1, wantError: "failed to receive status"},
+		{name: "other goaway", firstErr: status.Error(codes.Unavailable, strings.Replace(gracefulStopMessage, "graceful_stop", "other", 1)), wantAttempts: 1, wantError: "prior goaway"},
+		{name: "shutdown text in build output", firstErr: status.Error(codes.Unavailable, "RUN: "+gracefulStopMessage), wantAttempts: 1, wantError: "graceful_stop"},
+		{name: "wrong shutdown code", firstErr: status.Error(codes.Unknown, gracefulStopMessage), wantAttempts: 1, wantError: "graceful_stop"},
 		{name: "recovered from status EOF", firstErr: eof, firstStatusErr: true, wantAttempts: 2},
 		{name: "recovered from status timeout", firstErr: timedOut, firstStatusErr: true, wantAttempts: 2},
 		{name: "recovered from connection timeout", firstErr: connectionTimedOut, firstStatusErr: true, wantAttempts: 2},
@@ -131,6 +163,12 @@ func TestDepotBuildRetry(t *testing.T) {
 			}
 			digest := "sha256:" + strings.Repeat("a", 64)
 			firstWorker := &depotRetryWorker{solveErr: tc.firstErr}
+			if tc.syncDockerfile {
+				manager, err := session.NewManager()
+				require.NoError(t, err)
+				firstWorker.sessions = manager
+				firstWorker.dest = t.TempDir()
+			}
 			if tc.firstStatusErr {
 				firstWorker.statusErr = tc.firstErr
 			}
@@ -237,7 +275,7 @@ func TestDepotBuildRetry(t *testing.T) {
 				}
 				return depotBuildAttempt(ctx, streams, opts, dockerfilePath, state, scope, timeout)
 			}
-			image, err := depotBuildWithAttempt(ctx, streams, ImageOptions{WorkingDir: dir, DockerfilePath: dockerfile, Tag: "registry.example/app:deploy"}, dockerfile, newBuild(42, false), DepotBuilderScopeOrganization, depotProvisionTimeout, attempt)
+			image, err := depotBuildWithAttempt(ctx, streams, ImageOptions{WorkingDir: dir, DockerfilePath: dockerfile, Tag: "registry.example/app:deploy", Publish: tc.publish}, dockerfile, newBuild(42, false), DepotBuilderScopeOrganization, depotProvisionTimeout, attempt)
 			if tc.wantError == "" {
 				require.NoError(t, err)
 				require.Equal(t, digest, image.ID)
@@ -246,6 +284,11 @@ func TestDepotBuildRetry(t *testing.T) {
 				require.Nil(t, image)
 			}
 			require.Equal(t, tc.wantAttempts, attempts)
+			if tc.syncDockerfile {
+				data, readErr := os.ReadFile(filepath.Join(firstWorker.dest, "Dockerfile"))
+				require.NoError(t, readErr)
+				require.Equal(t, "FROM scratch\n", string(data))
+			}
 			require.Len(t, finished, len(created))
 			require.Equal(t, tc.wantAttempts-1, strings.Count(stderr.String(), "Retrying the image build once"))
 			if tc.firstBadCA || tc.firstNotReady || tc.firstAcquireErr {
@@ -478,6 +521,8 @@ type depotRetryWorker struct {
 	statusErr  error
 	digest     string
 	solveCalls int
+	sessions   *session.Manager
+	dest       string
 }
 
 func (w *depotRetryWorker) ListWorkers(ctx context.Context, req *control.ListWorkersRequest) (*control.ListWorkersResponse, error) {
@@ -487,8 +532,24 @@ func (w *depotRetryWorker) ListWorkers(ctx context.Context, req *control.ListWor
 	return w.namedDepotWorker.ListWorkers(ctx, req)
 }
 
-func (w *depotRetryWorker) Solve(ctx context.Context, _ *control.SolveRequest) (*control.SolveResponse, error) {
+func (w *depotRetryWorker) Solve(ctx context.Context, req *control.SolveRequest) (*control.SolveResponse, error) {
 	w.solveCalls++
+	if w.sessions != nil {
+		caller, err := w.sessions.Get(ctx, req.Session, false)
+		if err != nil {
+			return nil, err
+		}
+		if err := filesync.FSSync(ctx, caller, filesync.FSSendRequestOpt{
+			Name: "dockerfile", DestDir: w.dest,
+			Filter: func(_ string, st *fstypes.Stat) bool {
+				st.Uid, st.Gid = uint32(os.Getuid()), uint32(os.Getgid())
+
+				return true
+			},
+		}); err != nil {
+			return nil, err
+		}
+	}
 	if w.statusErr != nil {
 		<-ctx.Done()
 		return nil, ctx.Err()
@@ -508,8 +569,22 @@ func (w *depotRetryWorker) Status(*control.StatusRequest, control.Control_Status
 	return w.statusErr
 }
 
-func (*depotRetryWorker) Session(control.Control_SessionServer) error {
-	return nil
+func (w *depotRetryWorker) Session(stream control.Control_SessionServer) error {
+	if w.sessions == nil {
+		return nil
+	}
+	conn, closed, opts := grpchijack.Hijack(stream)
+	ctx, cancel := context.WithCancel(stream.Context())
+	defer cancel()
+	go func() {
+		select {
+		case <-closed:
+			cancel()
+		case <-ctx.Done():
+		}
+	}()
+
+	return w.sessions.HandleConn(ctx, conn, opts)
 }
 
 func serveDepotRetryWorker(t *testing.T, worker *depotRetryWorker, serverName string) *cliv1.GetBuildKitConnectionResponse {
