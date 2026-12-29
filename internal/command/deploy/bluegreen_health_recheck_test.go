@@ -48,6 +48,7 @@ func TestBlueGreenHealthRecheck(t *testing.T) {
 		{"regular unrelated", regular, nil},
 		{"regular wrong version", regular, nil},
 		{"regular starting", regular, nil},
+		{"regular missing start", regular, nil},
 		{"regular after restart", regular, nil},
 		{"start no longer visible", regular, ErrWaitTimeout},
 		{"short interval", []time.Duration{second, 3 * second}, nil},
@@ -122,6 +123,8 @@ func TestBlueGreenHealthRecheck(t *testing.T) {
 						switch tc.name {
 						case "critical":
 							got.Checks[0].Status = fly.Critical
+						case "ambiguous names":
+							got.Checks = got.Checks[:1]
 						case "partial service checks":
 							// The compatibility copy cannot replace a missing named check.
 							got.Checks = got.Checks[:3]
@@ -133,6 +136,8 @@ func TestBlueGreenHealthRecheck(t *testing.T) {
 							got.InstanceID = "v0"
 						case "regular starting":
 							got.State = "starting"
+						case "regular missing start":
+							got.Events = nil
 						case "regular after restart":
 							old := start.Add(-second)
 							got.Checks[1].UpdatedAt = &old
@@ -205,6 +210,99 @@ func TestBlueGreenHealthRecheck(t *testing.T) {
 				if tc.name == "failed recheck" {
 					require.Contains(t, output.String(), "1/2 passing")
 				}
+			})
+		})
+	}
+}
+
+type greenHistoryClient struct {
+	*mockFlapsClient
+	events []*fly.MachineEvent
+	reads  int
+	slow   bool
+}
+
+func (c *greenHistoryClient) GetMachineEvents(ctx context.Context, _, _ string, _ int, out any) error {
+	c.reads++
+	if c.slow {
+		<-ctx.Done()
+
+		return ctx.Err()
+	}
+	*out.(*[]*fly.MachineEvent) = c.events
+
+	return nil
+}
+
+func TestBlueGreenHealthTruncatedHistory(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		wantPolls   int
+		wantHistory int
+	}{
+		{"pass after metadata", 1, 0},
+		{"pass before metadata", 1, 1},
+		{"pass before restart", 2, 1},
+		{"history changed", 2, 1},
+		{"history timeout", 2, 1},
+		{"deadline after 404 recovery", 2, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			retry := tc.name == "deadline after 404 recovery"
+			client := &greenHistoryClient{mockFlapsClient: &mockFlapsClient{}, slow: tc.name == "history timeout" || retry}
+			bg := newBlueGreenStrategy(client, 1)
+			t.Cleanup(bg.ctrlcHook.Done)
+			bg.greenMachines = bg.blueMachines
+			bg.timeout = 20 * time.Second
+			if retry {
+				bg.timeout = 1750 * time.Millisecond
+			}
+			entry := bg.greenMachines[0]
+			cfg := entry.launchInput.Config
+			cfg.Checks["check1"] = fly.MachineCheck{Interval: fly.MustParseDuration("15s")}
+			m := entry.leasableMachine.Machine()
+			m.Config, m.Version = cfg, "v1"
+
+			synctest.Test(t, func(t *testing.T) {
+				now := time.Now()
+				start := now.Add(-time.Minute)
+				var polls []time.Duration
+				client.GetFunc = func(_ context.Context, _, id string) (*fly.Machine, error) {
+					polls = append(polls, time.Since(now))
+					if retry && len(polls) == 1 {
+						return nil, flaps.ErrFlapsNotFound
+					}
+					got := passingGreen(id, start, "check1")
+					client.events = got.Events
+					for i, key := range []string{"a", "b", "c", "d", "e"} {
+						event := &fly.MachineEvent{ID: key, Type: "metadata_update", Status: "started", Timestamp: start.Add(time.Duration(i+1) * time.Second).UnixMilli()}
+						client.events = append([]*fly.MachineEvent{event}, client.events...)
+					}
+					got.Events = client.events[:5]
+					if (len(polls) == 1 || retry) && tc.name != "pass after metadata" {
+						stamp := start.Add(time.Millisecond)
+						switch tc.name {
+						case "pass before restart":
+							stamp = start.Add(-time.Second)
+						case "history changed":
+							client.events = append([]*fly.MachineEvent{{ID: "new", Status: "started"}}, client.events...)
+						}
+						got.Checks[0].UpdatedAt = &stamp
+					}
+
+					return got, nil
+				}
+				err := bg.WaitForGreenMachinesToBeHealthy(t.Context())
+				synctest.Wait()
+				require.Equal(t, tc.wantHistory, client.reads)
+				if retry {
+					require.ErrorIs(t, err, ErrWaitTimeout)
+					require.NotErrorIs(t, err, flaps.ErrFlapsNotFound)
+					require.Equal(t, []time.Duration{time.Second, 1500 * time.Millisecond}, polls)
+					return
+				}
+				require.NoError(t, err)
+				require.Equal(t, []time.Duration{time.Second, 16 * time.Second}[:tc.wantPolls], polls)
 			})
 		})
 	}
