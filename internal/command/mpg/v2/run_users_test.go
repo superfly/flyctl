@@ -297,9 +297,9 @@ func TestRunUsersCreateRoutingAndValidation(t *testing.T) {
 		wantContains   []string
 		wantMissing    []string
 	}{
-		{name: "public success", username: "new_user", role: "writer", wantPublic: true, wantContains: []string{"Databases: all"}, wantMissing: []string{"grants access with SQL"}},
-		{name: "custom accepted with every database", username: "analyst", role: "custom", wantPublic: true, wantContains: []string{"Role: custom", "Databases: all", "custom users can't read or write anything until an admin user grants access with SQL."}},
-		{name: "custom limited to databases", username: "analyst", role: "custom", databases: []string{"app1", "app2"}, wantPublic: true, wantContains: []string{"Databases: app1, app2", "grants access with SQL"}},
+		{name: "public success", username: "new_user", role: "writer", wantPublic: true, wantContains: []string{"Databases: all"}, wantMissing: []string{"until they get access"}},
+		{name: "custom accepted with every database", username: "analyst", role: "custom", wantPublic: true, wantContains: []string{"Role: custom", "Databases: all", "custom users can't read or write anything until they get access. Give it with:\n  fly mpg users grant mpg-123 --username analyst --database <database> --level read\n"}},
+		{name: "custom limited to databases", username: "analyst", role: "custom", databases: []string{"app1", "app2"}, wantPublic: true, wantContains: []string{"Databases: app1, app2", "fly mpg users grant mpg-123 --username analyst --database <database> --level read"}},
 		{name: "databases sorted and sent once", username: "analyst", role: "custom", databases: []string{"b", "a", "b"}, wantDatabases: []string{"a", "b"}, wantPublic: true, wantContains: []string{"Databases: a, b"}},
 		{name: "--role given: no support check", username: "x", role: "custom", wantPublic: true},
 		{name: "database without role means custom", username: "analyst", databases: []string{"app1"}, wantPublic: true, wantContains: []string{"Using role custom", "Role: custom", "Databases: app1"}},

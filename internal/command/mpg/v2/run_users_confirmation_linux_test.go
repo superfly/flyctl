@@ -126,7 +126,7 @@ func TestRunUsersSetRoleCustomInteractiveConfirmation(t *testing.T) {
 					return nil
 				},
 			})
-			const question = "Change app_user from writer to custom in cluster mpg-123? It loses all access until an admin user grants it with SQL."
+			const question = "Change app_user from writer to custom in cluster mpg-123? It loses all access until you give it some with fly mpg users grant."
 			require.Contains(t, answerInTerminal(t, ctx, func(ctx context.Context) error { return RunUsersSetRole(ctx, "mpg-123") }, question, answer), question)
 			if answer == "n" {
 				require.Zero(t, calls)

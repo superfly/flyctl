@@ -40,7 +40,7 @@ func roleOptionLabels(roles []string) []string {
 	for i, role := range roles {
 		labels[i] = role
 		if role == string(flaps.ManagedPostgresUserRoleCustom) {
-			labels[i] = role + " (no access until granted with SQL)"
+			labels[i] = role + " (no access until you give it some)"
 		}
 	}
 
@@ -379,7 +379,8 @@ func RunUsersCreate(ctx context.Context, clusterID string) error {
 	fmt.Fprintf(out, "  Role: %s\n", user.Role)
 	fmt.Fprintf(out, "  Databases: %s\n", userDatabasesCell(user.DatabasesLimited, user.Databases, user.Role))
 	if isCustom {
-		fmt.Fprintln(out, "custom users can't read or write anything until an admin user grants access with SQL.")
+		fmt.Fprintln(out, "custom users can't read or write anything until they get access. Give it with:")
+		fmt.Fprintf(out, "  fly mpg users grant %s --username %s --database <database> --level read\n", clusterID, user.Name)
 	}
 
 	return nil
@@ -538,7 +539,7 @@ func confirmSetRoleCustom(ctx context.Context, clusterID, username string, user 
 		return true, nil
 	}
 
-	confirmed, err := prompt.Confirmf(ctx, "Change %s from %s to custom in cluster %s? It loses all access until an admin user grants it with SQL.", username, user.Role, clusterID)
+	confirmed, err := prompt.Confirmf(ctx, "Change %s from %s to custom in cluster %s? It loses all access until you give it some with fly mpg users grant.", username, user.Role, clusterID)
 	if prompt.IsNonInteractive(err) {
 		return false, prompt.NonInteractiveError("--yes flag must be specified when not running interactively")
 	}
