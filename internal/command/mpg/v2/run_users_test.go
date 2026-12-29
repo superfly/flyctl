@@ -74,7 +74,7 @@ func tableCells(out string) [][]string {
 }
 
 func TestRunUsersList(t *testing.T) {
-	const rolesNote = "This cluster doesn't report customer roles yet. It arrives with a scheduled update in the cluster's maintenance window."
+	const rolesNote = "This cluster doesn't report group roles yet."
 	tests := []struct {
 		name         string
 		jsonOutput   bool
@@ -201,20 +201,26 @@ func TestRunUsersList(t *testing.T) {
 	}
 }
 
-func notImplemented() error {
+// customNotAvailable is the API's text for a cluster that can't have custom
+// users or database limits yet.
+const customNotAvailable = "Custom users and database limits are not available on this cluster yet"
+
+// notUpdatedYetError is the API's answer for a cluster that can't do this yet.
+func notUpdatedYetError(text string) error {
 	return &flaps.FlapsError{
 		ResponseStatusCode: 422,
-		ResponseBody:       []byte(`{"status":"maintenance_required"}`),
-		OriginalError:      errors.New("Custom users and database limits are not available on this cluster yet"),
+		ResponseBody:       []byte(fmt.Sprintf(`{"error":%q,"status":"maintenance_required"}`, text)),
+		OriginalError:      errors.New(text),
 	}
 }
 
-// requireClusterUpdateHint checks that err is a 501 carrying the hint.
-func requireClusterUpdateHint(t *testing.T, err error) {
+// requireNotChanged checks that err carries the API's text for a cluster that
+// isn't updated yet, and says nothing was changed.
+func requireNotChanged(t *testing.T, err error, text string) {
 	t.Helper()
-	require.True(t, flaps.IsMaintenanceRequiredError(err))
-	require.ErrorContains(t, err, "not available on this cluster yet")
-	require.Equal(t, clusterUpdateHint, flyerr.GetErrorSuggestion(err))
+	require.ErrorContains(t, err, text)
+	require.NotContains(t, err.Error(), "may have been created")
+	require.Equal(t, "Nothing was changed.", flyerr.GetErrorSuggestion(err))
 }
 
 func setDatabases(t *testing.T, ctx context.Context, databases ...string) {
@@ -235,7 +241,7 @@ func TestRunUsersCreateRoutingAndValidation(t *testing.T) {
 		wantPublic     bool
 		wantLegacy     bool
 		wantErr        string
-		wantHint       bool
+		wantNotChanged string
 		wantSuggestion string
 		wantContains   []string
 		wantMissing    []string
@@ -247,7 +253,7 @@ func TestRunUsersCreateRoutingAndValidation(t *testing.T) {
 		{name: "404 with databases does not fall back", username: "analyst", role: "custom", databases: []string{"app1"}, publicErr: wrappedNotFound(), wantPublic: true, wantErr: "failed to create user: limiting a user to databases isn't available yet", wantSuggestion: "Leave out --database to give the user every database, or try again later."},
 		{name: "wrapped 404 fallback", username: "new_user", role: "reader", publicErr: wrappedNotFound(), wantPublic: true, wantLegacy: true},
 		{name: "custom 404 without databases falls back", username: "analyst", role: "custom", publicErr: wrappedNotFound(), wantPublic: true, wantLegacy: true},
-		{name: "old cluster gets the update hint", username: "analyst", role: "custom", databases: []string{"app1"}, publicErr: notImplemented(), wantPublic: true, wantErr: "failed to create user", wantHint: true},
+		{name: "cluster not updated yet", username: "analyst", role: "custom", databases: []string{"app1"}, publicErr: notUpdatedYetError(customNotAvailable), wantPublic: true, wantErr: "failed to create user", wantNotChanged: customNotAvailable},
 		{name: "conflict authoritative", username: "new_user", role: "writer", publicErr: &flaps.FlapsError{ResponseStatusCode: 409, OriginalError: errors.New("exists")}, wantPublic: true, wantErr: "failed to create user"},
 		{name: "username required first", role: "writer", wantErr: "username must be specified"},
 		{name: "role required", username: "new_user", wantErr: "user role must be specified"},
@@ -297,8 +303,8 @@ func TestRunUsersCreateRoutingAndValidation(t *testing.T) {
 				require.Contains(t, stdout.String(), "User created successfully!")
 			}
 			switch {
-			case tt.wantHint:
-				requireClusterUpdateHint(t, err)
+			case tt.wantNotChanged != "":
+				requireNotChanged(t, err, tt.wantNotChanged)
 			case tt.wantSuggestion != "":
 				require.Equal(t, tt.wantSuggestion, flyerr.GetErrorSuggestion(err))
 			default:
@@ -318,14 +324,14 @@ func TestRunUsersCreateRoutingAndValidation(t *testing.T) {
 
 func TestRunUsersSetRoleRouting(t *testing.T) {
 	for _, tt := range []struct {
-		name         string
-		role         string
-		publicErr    error
-		legacyErr    error
-		wantLegacy   bool
-		wantErr      string
-		wantExactErr string
-		wantHint     bool
+		name           string
+		role           string
+		publicErr      error
+		legacyErr      error
+		wantLegacy     bool
+		wantErr        string
+		wantExactErr   string
+		wantNotChanged string
 	}{
 		{name: "public success"},
 		{name: "custom reaches the public API", role: "custom"},
@@ -333,7 +339,7 @@ func TestRunUsersSetRoleRouting(t *testing.T) {
 		{name: "wrapped 404 fallback", publicErr: wrappedNotFound(), wantLegacy: true},
 		{name: "wrapped 404 legacy failure", publicErr: wrappedNotFound(), legacyErr: errors.New("legacy update boom"), wantLegacy: true, wantExactErr: "failed to update user role: legacy update boom"},
 		{name: "server error authoritative", publicErr: &flaps.FlapsError{ResponseStatusCode: 500, OriginalError: errors.New("boom")}, wantErr: "failed to update user role"},
-		{name: "old cluster gets the update hint", role: "custom", publicErr: notImplemented(), wantErr: "failed to update user role", wantHint: true},
+		{name: "cluster not updated yet", role: "custom", publicErr: notUpdatedYetError(customNotAvailable), wantErr: "failed to update user role", wantNotChanged: customNotAvailable},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			role := tt.role
@@ -370,8 +376,8 @@ func TestRunUsersSetRoleRouting(t *testing.T) {
 				require.NoError(t, err)
 				require.Contains(t, stdout.String(), "User role updated successfully!")
 			}
-			if tt.wantHint {
-				requireClusterUpdateHint(t, err)
+			if tt.wantNotChanged != "" {
+				requireNotChanged(t, err, tt.wantNotChanged)
 			}
 			require.Equal(t, 1, publicCalls)
 			require.Equal(t, tt.wantLegacy, legacyCalls == 1)
@@ -439,17 +445,17 @@ func TestRunUsersSetRoleCustomConfirmation(t *testing.T) {
 func TestRunUsersSetDatabases(t *testing.T) {
 	const appliedNote = "Note: the change may already be in place. It is safe to run the same command again."
 	for _, tt := range []struct {
-		name       string
-		username   string
-		databases  []string
-		all        bool
-		yes        bool
-		publicErr  error
-		wantReq    *flaps.SetManagedPostgresUserDatabasesRequest
-		wantErr    string
-		wantHint   bool
-		wantStdout []string
-		wantStderr []string
+		name           string
+		username       string
+		databases      []string
+		all            bool
+		yes            bool
+		publicErr      error
+		wantReq        *flaps.SetManagedPostgresUserDatabasesRequest
+		wantErr        string
+		wantNotChanged string
+		wantStdout     []string
+		wantStderr     []string
 	}{
 		{
 			name:       "limit to databases",
@@ -471,14 +477,14 @@ func TestRunUsersSetDatabases(t *testing.T) {
 		{name: "username required", all: true, wantErr: "username must be specified with --username flag"},
 		{name: "limiting needs yes", username: "analyst", databases: []string{"app1"}, wantErr: "--yes flag must be specified when not running interactively"},
 		{
-			name:      "old cluster gets the update hint",
-			username:  "analyst",
-			databases: []string{"app1"},
-			yes:       true,
-			publicErr: notImplemented(),
-			wantReq:   &flaps.SetManagedPostgresUserDatabasesRequest{DatabasesLimited: true, Databases: []string{"app1"}},
-			wantErr:   "failed to update databases for user analyst",
-			wantHint:  true,
+			name:           "cluster not updated yet",
+			username:       "analyst",
+			databases:      []string{"app1"},
+			yes:            true,
+			publicErr:      notUpdatedYetError(customNotAvailable),
+			wantReq:        &flaps.SetManagedPostgresUserDatabasesRequest{DatabasesLimited: true, Databases: []string{"app1"}},
+			wantErr:        "failed to update databases for user analyst",
+			wantNotChanged: customNotAvailable,
 		},
 		{
 			name:      "404 does not fall back",
@@ -550,8 +556,8 @@ func TestRunUsersSetDatabases(t *testing.T) {
 				require.NoError(t, err)
 			}
 			require.Equal(t, tt.wantReq, gotReq)
-			if tt.wantHint {
-				requireClusterUpdateHint(t, err)
+			if tt.wantNotChanged != "" {
+				requireNotChanged(t, err, tt.wantNotChanged)
 			}
 			for _, want := range tt.wantStdout {
 				require.Contains(t, stdout.String(), want)

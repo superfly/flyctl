@@ -13,7 +13,6 @@ import (
 	"github.com/superfly/flyctl/internal/config"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
-	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/prompt"
 	"github.com/superfly/flyctl/internal/render"
 	"github.com/superfly/flyctl/internal/tracing"
@@ -70,17 +69,6 @@ func promptUserRole(ctx context.Context, role string) (string, error) {
 	}
 
 	return managedPostgresUserRoleOptions[roleIndex], nil
-}
-
-const clusterUpdateHint = "It arrives with a scheduled update in the cluster's maintenance window."
-
-// withClusterUpdateHint explains a 501: the cluster is too old for the call.
-func withClusterUpdateHint(err error) error {
-	if flaps.IsMaintenanceRequiredError(err) {
-		return flyerr.WithSuggestion(err, clusterUpdateHint)
-	}
-
-	return err
 }
 
 const (
@@ -268,7 +256,7 @@ func RunUsersList(ctx context.Context, clusterID string) error {
 		return err
 	}
 	if !rolesReported {
-		fmt.Fprintln(io.ErrOut, "This cluster doesn't report customer roles yet. "+clusterUpdateHint)
+		fmt.Fprintln(io.ErrOut, "This cluster doesn't report group roles yet.")
 	}
 
 	return nil
@@ -315,7 +303,7 @@ func RunUsersCreate(ctx context.Context, clusterID string) error {
 
 	user, err := createUserPublicFirst(ctx, flapsutil.ClientFromContext(ctx), mpgv2.ClientFromContext(ctx), clusterID, username, role, databases)
 	if err != nil {
-		return fmt.Errorf("failed to create user: %w", withClusterUpdateHint(err))
+		return fmt.Errorf("failed to create user: %w", withNotChangedHint(err))
 	}
 	if user.Name == "" {
 		return fmt.Errorf("failed to create user: %w", uiexmpg.NoUserError(clusterID, 0, nil))
@@ -395,7 +383,7 @@ func RunUsersSetRole(ctx context.Context, clusterID string) error {
 		err = mpgv2.ClientFromContext(ctx).UpdateUserRole(ctx, clusterID, username, mpgv2.UpdateUserRoleInput(input))
 	}
 	if err != nil {
-		return fmt.Errorf("failed to update user role: %w", withClusterUpdateHint(err))
+		return fmt.Errorf("failed to update user role: %w", withNotChangedHint(err))
 	}
 
 	fmt.Fprintf(out, "User role updated successfully!\n")
@@ -596,7 +584,7 @@ func RunUsersSetDatabases(ctx context.Context, clusterID string) error {
 			}
 		}
 
-		return fmt.Errorf("failed to update databases for user %s: %w", username, withClusterUpdateHint(err))
+		return fmt.Errorf("failed to update databases for user %s: %w", username, withNotChangedHint(err))
 	}
 
 	if jsonOutput {

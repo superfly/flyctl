@@ -2,22 +2,18 @@ package cmdv2
 
 import (
 	"context"
-	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/flag"
 	"github.com/superfly/flyctl/internal/flapsutil"
+	"github.com/superfly/flyctl/internal/flyerr"
 	"github.com/superfly/flyctl/internal/mock"
 )
 
 func rolesNotAvailable() error {
-	return &flaps.FlapsError{
-		ResponseStatusCode: 422,
-		ResponseBody:       []byte(`{"status":"maintenance_required"}`),
-		OriginalError:      errors.New("Customer roles are not available on this cluster yet"),
-	}
+	return notUpdatedYetError("Customer roles are not available on this cluster yet")
 }
 
 func TestRunRolesList(t *testing.T) {
@@ -30,7 +26,6 @@ func TestRunRolesList(t *testing.T) {
 		wantOut    string
 		wantJSON   string
 		wantErr    string
-		wantHint   bool
 	}{
 		{
 			name:  "table",
@@ -45,7 +40,7 @@ func TestRunRolesList(t *testing.T) {
 		{name: "json", jsonOutput: true, roles: []flaps.ManagedPostgresRole{{Name: "analytics", MemberCount: 3}}, wantJSON: `[{"name":"analytics","member_count":3}]`},
 		{name: "empty", roles: []flaps.ManagedPostgresRole{}, wantOut: "No roles found in cluster mpg-123\n"},
 		{name: "empty json", jsonOutput: true, roles: []flaps.ManagedPostgresRole{}, wantJSON: `[]`},
-		{name: "old cluster gets the update hint", err: rolesNotAvailable(), wantErr: "failed to list roles for cluster mpg-123: Customer roles are not available on this cluster yet", wantHint: true},
+		{name: "cluster not updated yet", err: rolesNotAvailable(), wantErr: "failed to list roles for cluster mpg-123: Customer roles are not available on this cluster yet"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx, stdout, _ := usersTestContext(t, tt.jsonOutput)
@@ -61,11 +56,9 @@ func TestRunRolesList(t *testing.T) {
 			require.Equal(t, 1, calls)
 			if tt.wantErr != "" {
 				require.EqualError(t, err, tt.wantErr)
+				require.Empty(t, flyerr.GetErrorSuggestion(err))
 			} else {
 				require.NoError(t, err)
-			}
-			if tt.wantHint {
-				requireClusterUpdateHint(t, err)
 			}
 			if tt.wantRows != nil {
 				require.Equal(t, tt.wantRows, tableCells(stdout.String()))
@@ -92,7 +85,6 @@ func TestRunRolesMembers(t *testing.T) {
 		wantOut    string
 		wantJSON   string
 		wantErr    string
-		wantHint   bool
 	}{
 		{
 			name:     "table, role sent verbatim",
@@ -107,7 +99,7 @@ func TestRunRolesMembers(t *testing.T) {
 		{name: "role required when not interactive", wantErr: "role must be specified with --role flag when not running interactively"},
 		{name: "role required with json", jsonOutput: true, wantErr: "role must be specified with --role flag when using --json"},
 		{name: "missing role", role: "gone", err: flaps.ErrFlapsNotFound, wantCall: true, wantErr: "failed to list members of role gone in cluster mpg-123"},
-		{name: "old cluster gets the update hint", role: "analytics", err: rolesNotAvailable(), wantCall: true, wantErr: "failed to list members of role analytics in cluster mpg-123", wantHint: true},
+		{name: "cluster not updated yet", role: "analytics", err: rolesNotAvailable(), wantCall: true, wantErr: "failed to list members of role analytics in cluster mpg-123: Customer roles are not available on this cluster yet"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx, stdout, _ := usersTestContext(t, tt.jsonOutput)
@@ -127,12 +119,10 @@ func TestRunRolesMembers(t *testing.T) {
 			require.Equal(t, tt.wantCall, calls == 1)
 			if tt.wantErr != "" {
 				require.ErrorContains(t, err, tt.wantErr)
+				require.Empty(t, flyerr.GetErrorSuggestion(err))
 				require.Empty(t, stdout.String())
 			} else {
 				require.NoError(t, err)
-			}
-			if tt.wantHint {
-				requireClusterUpdateHint(t, err)
 			}
 			if tt.wantRows != nil {
 				require.Equal(t, tt.wantRows, tableCells(stdout.String()))

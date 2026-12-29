@@ -20,7 +20,7 @@ func RunRolesList(ctx context.Context, clusterID string) error {
 
 	list, err := flapsutil.ClientFromContext(ctx).ListManagedPostgresRoles(ctx, clusterID)
 	if err != nil {
-		return fmt.Errorf("failed to list roles for cluster %s: %w", clusterID, withClusterUpdateHint(err))
+		return fmt.Errorf("failed to list roles for cluster %s: %w", clusterID, err)
 	}
 	roles := list.Roles
 
@@ -61,7 +61,7 @@ func RunRolesMembers(ctx context.Context, clusterID string) error {
 
 		list, err := flapsClient.ListManagedPostgresRoles(ctx, clusterID)
 		if err != nil {
-			return fmt.Errorf("failed to list roles for cluster %s: %w", clusterID, withClusterUpdateHint(err))
+			return fmt.Errorf("failed to list roles for cluster %s: %w", clusterID, err)
 		}
 		roles := list.Roles
 		if len(roles) == 0 {
@@ -86,7 +86,7 @@ func RunRolesMembers(ctx context.Context, clusterID string) error {
 
 	members, err := flapsClient.ListManagedPostgresRoleMembers(ctx, clusterID, role)
 	if err != nil {
-		return fmt.Errorf("failed to list members of role %s in cluster %s: %w", role, clusterID, withClusterUpdateHint(err))
+		return fmt.Errorf("failed to list members of role %s in cluster %s: %w", role, clusterID, err)
 	}
 
 	if cfg.JSONOutput {
