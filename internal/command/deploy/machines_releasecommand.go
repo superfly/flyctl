@@ -56,22 +56,6 @@ func (md *machineDeployment) runReleaseCommands(ctx context.Context) error {
 	return err
 }
 
-// Only classify an ordinary command exit. Start recovery can return a status
-// without the accompanying Machine exit details, so keep reporting those errors.
-func releaseCommandFailedNormally(req *fly.MachineRequest) bool {
-	exit := req.ExitEvent
-	if req.MonitorEvent != nil {
-		if exit != nil {
-			return false
-		}
-		exit = req.MonitorEvent.ExitEvent
-	}
-
-	return exit != nil && exit.ExitCode > 0 && exit.GuestExitCode == 0 &&
-		exit.Signal <= 0 && exit.GuestSignal <= 0 &&
-		!exit.OOMKilled && !exit.RequestedStop && !exit.Restarting
-}
-
 func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType string) (err error) {
 	ctx, span := tracing.GetTracer().Start(ctx, "run_"+commandType+"_cmd")
 	defer func() {
@@ -166,11 +150,10 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 		err = recoveredStart(ctx)
 		releaseCmdMachine = md.releaseCommandMachine.GetMachines()[0]
 	}
-	exitCode := 0
-	var commandFailed bool
+	var exit *releaseExitReceipt
 	var verifiedExit *verifiedReleaseExitError
 	if errors.As(err, &verifiedExit) {
-		exitCode = verifiedExit.exitCode
+		exit = verifiedExit.exit
 		if err = md.waitForReleaseCommandDestroyed(ctx, releaseCmdMachine); err != nil {
 			return err
 		}
@@ -197,10 +180,9 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 			return fmt.Errorf("error finding the %s_command machine %s exit event: %w", commandType, releaseCmdMachine.Machine().ID, err)
 		}
 		if startTimedOut {
-			exitCode, err = md.explicitReleaseExitCode(ctx, releaseCmdMachine.Machine(), lastExitEvent.ID)
+			exit, err = md.explicitReleaseExit(ctx, releaseCmdMachine.Machine(), lastExitEvent.ID)
 		} else {
-			exitCode, err = lastExitEvent.Request.GetExitCode()
-			commandFailed = releaseCommandFailedNormally(lastExitEvent.Request)
+			exit, err = releaseExitFromRequest(lastExitEvent.Request)
 		}
 		if err != nil {
 			return fmt.Errorf("error get %s_command machine %s exit code: %w", commandType, releaseCmdMachine.Machine().ID, err)
@@ -211,23 +193,29 @@ func (md *machineDeployment) runReleaseCommand(ctx context.Context, commandType 
 		waitForLogs()
 	}
 
-	if exitCode != 0 {
+	exitCode, reason := *exit.ExitCode, exit.abnormalReason()
+	if exitCode != 0 || reason != "" {
 		statuslogger.LogStatus(ctx, statuslogger.StatusFailure, commandType+"_command failed")
 
 		// Preemptive cleanup of the logger so that the logs have a clean place to write to
 		loggerCleanup(false)
 
-		fmt.Fprintf(md.io.ErrOut, "Error release_command failed running on machine %s with exit code %s.\n",
-			md.colorize.Bold(releaseCmdMachine.Machine().ID), md.colorize.Red(strconv.Itoa(exitCode)))
+		id := releaseCmdMachine.Machine().ID
+		if exitCode == 0 {
+			err = fmt.Errorf("machine %s stopped abnormally: %s", id, reason)
+			fmt.Fprintf(md.io.ErrOut, "Error %s_command failed: %v.\n", commandType, err)
+		} else {
+			fmt.Fprintf(md.io.ErrOut, "Error release_command failed running on machine %s with exit code %s.\n",
+				md.colorize.Bold(id), md.colorize.Red(strconv.Itoa(exitCode)))
+			err = fmt.Errorf("machine %s exited with non-zero status of %d", id, exitCode)
+			if exitCode > 0 && reason == "" {
+				err = flyerr.Expected(err)
+			}
+		}
 
 		if !verbose {
 			fmt.Fprintf(md.io.ErrOut, "Checking logs: fetching the last 100 lines below:\n")
 			waitForLogs()
-		}
-
-		err = fmt.Errorf("machine %s exited with non-zero status of %d", releaseCmdMachine.Machine().ID, exitCode)
-		if commandFailed {
-			err = flyerr.Expected(err)
 		}
 
 		return err

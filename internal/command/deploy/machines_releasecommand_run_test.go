@@ -26,18 +26,18 @@ import (
 	"github.com/superfly/flyctl/logs"
 )
 
-func TestReleaseCommandFailedNormally(t *testing.T) {
-	exit := &fly.MachineExitEvent{ExitCode: 7, Signal: -1, GuestSignal: -1}
-	req := &fly.MachineRequest{MonitorEvent: &fly.MachineMonitorEvent{ExitEvent: exit}}
-	require.True(t, releaseCommandFailedNormally(req))
-	exit.Restarting = true
-	require.False(t, releaseCommandFailedNormally(req))
-	exit.Restarting = false
-	exit.GuestSignal = 9
-	require.False(t, releaseCommandFailedNormally(req))
-	exit.GuestSignal = -1
+func TestReleaseExitFromRequest(t *testing.T) {
+	x := &fly.MachineExitEvent{ExitCode: 7, Signal: -1, GuestSignal: -1}
+	req := &fly.MachineRequest{MonitorEvent: &fly.MachineMonitorEvent{ExitEvent: x}}
+	exit, err := releaseExitFromRequest(req)
+	require.NoError(t, err)
+	require.Equal(t, 7, *exit.ExitCode)
+	require.Empty(t, exit.abnormalReason())
 	req.ExitEvent = &fly.MachineExitEvent{ExitCode: 1}
-	require.False(t, releaseCommandFailedNormally(req))
+	_, err = releaseExitFromRequest(req)
+	require.ErrorContains(t, err, "conflicting")
+	_, err = releaseExitFromRequest(nil)
+	require.Error(t, err)
 }
 
 func TestRunReleaseCommandStartTimeout(t *testing.T) {
@@ -84,8 +84,19 @@ func TestRunReleaseCommandStartTimeout(t *testing.T) {
 		{name: "blank log region does not block release", logRegion: " \t", exit: `{"exit_code":0}`},
 		{name: "migration failure then start", startStatus: http.StatusConflict, startError: "aborted: machine can't start at the moment", startRefusals: 1, exit: `{"exit_code":0}`, wantStarts: 2},
 		{name: "timeout then exit 0", startError: timedOut, exit: `{"exit_code":0}`, wantExitRead: 1},
-		{name: "timeout then exit 7", startError: timedOut, exit: `{"exit_code":7}`, wantErr: "non-zero status of 7", wantExitRead: 1, wantLogs: true},
-		{name: "stopped before Start returns with exit 7", startStatus: http.StatusConflict, startError: "aborted: machine failed to start, currently stopped", exit: `{"exit_code":7}`, wantErr: "non-zero status of 7", wantExitRead: 1, wantLogs: true},
+		{name: "timeout then exit 7", startError: timedOut, exit: `{"exit_code":7}`, wantErr: "non-zero status of 7", wantExpected: true, wantExitRead: 1, wantLogs: true},
+		{name: "stopped before Start returns with exit 7", startStatus: http.StatusConflict, startError: "aborted: machine failed to start, currently stopped", exit: `{"exit_code":7}`, wantErr: "non-zero status of 7", wantExpected: true, wantExitRead: 1, wantLogs: true},
+		{name: "zero with OOM", exit: `{"exit_code":0,"oom_killed":true}`, wantErr: "out of memory", wantLogs: true},
+		{name: "zero with signal", exit: `{"exit_code":0,"signal":15}`, wantErr: "signal 15", wantLogs: true},
+		{name: "zero with VM signal", exit: `{"exit_code":0,"guest_signal":9}`, wantErr: "signal 9", wantLogs: true},
+		{name: "zero with requested stop", exit: `{"exit_code":0,"requested_stop":true}`, wantErr: "stop was requested", wantLogs: true},
+		{name: "zero with restart", exit: `{"exit_code":0,"restarting":true}`, wantErr: "restarting", wantLogs: true},
+		{name: "zero with VM failure", exit: `{"exit_code":0,"guest_exit_code":1}`, wantErr: "VM exited with status 1", wantLogs: true},
+		{name: "timeout then zero with OOM", startError: timedOut, exit: `{"exit_code":0,"oom_killed":true}`, wantErr: "out of memory", wantExitRead: 1, wantLogs: true},
+		{name: "timeout then exit 7 with VM error", startError: timedOut, exit: `{"exit_code":7,"guest_error":"app output"}`, wantErr: "non-zero status of 7", wantExitRead: 1, wantLogs: true},
+		{name: "stopped before Start returns with OOM", startStatus: http.StatusConflict, startError: "aborted: machine failed to start, currently stopped", exit: `{"exit_code":137,"oom_killed":true}`, wantErr: "non-zero status of 137", wantExitRead: 1, wantLogs: true},
+		{name: "timeout then zero with machine error", startError: timedOut, exit: `{"exit_code":0,"error":"app output"}`, wantErr: "Machine reported an exit error", wantExitRead: 1, wantLogs: true},
+		{name: "destroy wait fails after verified exit 7", startStatus: http.StatusConflict, startError: "aborted: machine exited abruptly", exit: `{"exit_code":7}`, failWait: true, keepLease: true, wantErr: "to finish running", wantExitRead: 1},
 		{name: "timeout then exit without a code", startError: timedOut, exit: `{}`, wantErr: "no explicit exit code", wantExitRead: 1},
 		{name: "other timeout still aborts", startError: "deadline_exceeded: machine still starting", exit: `{"exit_code":0}`, wantErr: "machine still starting"},
 		{name: "recovered create, timeout then exit 0", recovered: true, startError: timedOut, exit: `{"exit_code":0}`, wantExitRead: 1},

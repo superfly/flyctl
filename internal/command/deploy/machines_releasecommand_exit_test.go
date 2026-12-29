@@ -67,9 +67,9 @@ func TestReleaseCommandStartTimeoutContinuesToSuccessfulExit(t *testing.T) {
 	require.NoError(t, md.waitForReleaseCommandToFinish(ctx, lm))
 	event, err := lm.WaitForEventTypeAfterType(ctx, "exit", "start", time.Second, true)
 	require.NoError(t, err)
-	exitCode, err := md.explicitReleaseExitCode(ctx, m, event.ID)
+	exit, err := md.explicitReleaseExit(ctx, m, event.ID)
 	require.NoError(t, err)
-	require.Zero(t, exitCode)
+	require.Zero(t, *exit.ExitCode)
 	require.Equal(t, 1, starts)
 	require.Equal(t, 2, waits)
 	require.Equal(t, 2, reads)
@@ -114,13 +114,14 @@ func TestExplicitReleaseExitCode(t *testing.T) {
 			client, err := flaps.NewWithOptions(t.Context(), flaps.NewClientOpts{Transport: transport})
 			require.NoError(t, err)
 			md := machineDeployment{app: &flaps.App{Name: "test-app"}, flapsClient: client}
-			code, err := md.explicitReleaseExitCode(t.Context(), &fly.Machine{ID: "release-fixture", InstanceID: "release-version"}, "exit")
+			exit, err := md.explicitReleaseExit(t.Context(), &fly.Machine{ID: "release-fixture", InstanceID: "release-version"}, "exit")
 			if tc.wantError {
 				require.Error(t, err)
+				require.Nil(t, exit)
 			} else {
 				require.NoError(t, err)
+				require.Equal(t, tc.wantCode, *exit.ExitCode)
 			}
-			require.Equal(t, tc.wantCode, code)
 		})
 	}
 }
@@ -327,9 +328,11 @@ func TestFinishReleaseCommandStart(t *testing.T) {
 			defer cancel()
 
 			_, startErr := client.Start(fly.WithoutHTTPRetries(ctx), md.app.Name, machineID, "fixture-lease")
-			exitCode, fastExit, err := md.finishReleaseCommandStart(ctx, &expected, startErr)
-			require.Equal(t, tc.wantExitCode, exitCode)
-			require.Equal(t, tc.wantFastExit, fastExit)
+			receipt, err := md.finishReleaseCommandStart(ctx, &expected, startErr)
+			require.Equal(t, tc.wantFastExit, receipt != nil)
+			if receipt != nil {
+				require.Equal(t, tc.wantExitCode, *receipt.ExitCode)
+			}
 			if tc.wantFastExit || tc.status == http.StatusOK {
 				require.NoError(t, err)
 			} else {
