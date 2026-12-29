@@ -360,10 +360,7 @@ func (r *Resolver) buildImageWithStrategies(ctx context.Context, streams *iostre
 			bld.FinishStrategy(s, true /* failed */, err, note)
 			if s.Name() == "depot.dev" && r.depotFallback != nil && i+1 < len(strategies) &&
 				!contextEnded(ctx) && isDepotFallbackError(err) {
-				if errors.Is(err, errDepotWorkerDeadline) || isDepotAcquisitionDNSNotFound(err) ||
-					isDepotTLSResetTimeout(err) || isDepotTLSHandshakeDeadline(err) {
-					r.depotFallback.dockerOptions = &opts
-				}
+				r.depotFallback.dockerOptions = &opts
 				fmt.Fprintln(streams.ErrOut, "Depot builder setup failed; retrying with a Docker builder...")
 
 				continue
@@ -939,9 +936,8 @@ func WithDockerfileMaterializer(materializer *DockerfileMaterializer) func(resol
 	}
 }
 
-// DepotFallback is shared across a deploy's builder transport retries. After a
-// qualifying worker acquisition failure or TLS handshake timeout, those retries
-// continue the same Docker build.
+// DepotFallback keeps transport retries on the same Docker build once an
+// automatic Depot build falls back to Docker.
 type DepotFallback struct {
 	dockerOptions *ImageOptions
 }
