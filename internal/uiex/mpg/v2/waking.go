@@ -44,7 +44,7 @@ func WithWakeWait(ctx context.Context, wait WakeWait) context.Context {
 	return context.WithValue(ctx, wakeWaitContextKey{}, wait)
 }
 
-func wakeWaitFromContext(ctx context.Context) WakeWait {
+func WakeWaitFromContext(ctx context.Context) WakeWait {
 	if wait, ok := ctx.Value(wakeWaitContextKey{}).(WakeWait); ok {
 		return wait
 	}
@@ -58,7 +58,7 @@ func wakeWaitFromContext(ctx context.Context) WakeWait {
 // so once on out. It returns ErrClusterWaking when the cluster is still
 // waking after that, and ErrClusterPaused for a pause the lookup doesn't wake.
 func GetAwakeClusterById(ctx context.Context, client ClientV2, id string, out io.Writer) (GetClusterResponse, error) {
-	wait := wakeWaitFromContext(ctx)
+	wait := WakeWaitFromContext(ctx)
 	deadline := time.Now().Add(wait.Timeout)
 	announced := false
 
