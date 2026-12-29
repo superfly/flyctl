@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strings"
 
+	fly "github.com/superfly/fly-go"
 	"github.com/superfly/fly-go/flaps"
 	"github.com/superfly/flyctl/internal/appconfig"
 	"github.com/superfly/flyctl/internal/appsecrets"
@@ -316,7 +317,9 @@ func createUserPublicFirst(ctx context.Context, flapsClient flapsutil.FlapsClien
 		Databases: databases,
 	}
 
-	created, err := uiexmpg.RetryCreateV2User(ctx, func(ctx context.Context) (flaps.ManagedPostgresUser, error) {
+	// An answer that isn't the waking one may mean the user was created, so
+	// the HTTP client must not send the request again on its own.
+	created, err := whileWaking(fly.WithoutHTTPRetries(ctx), clusterID, func(ctx context.Context) (flaps.ManagedPostgresUser, error) {
 		created, err := flapsClient.CreateManagedPostgresUser(ctx, clusterID, req)
 
 		return created, uiexmpg.PublicCreateUserError(clusterID, err)

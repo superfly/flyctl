@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -1489,9 +1490,14 @@ func TestRunUsersCreateIsNotRetried(t *testing.T) {
 }
 
 func TestRunUsersCreateWakingCluster(t *testing.T) {
-	const waking = `{"error":"The cluster is waking up. Please retry shortly."}`
 	const unavailable = `{"error":"The cluster's pg-admin service is temporarily unavailable. Please retry shortly."}`
 	const listHint = "fly mpg users list mpg-123"
+	// The first call, and one every 5 seconds until 45 seconds have passed.
+	var untilLimit []time.Duration
+	for at := time.Duration(0); at <= 45*time.Second; at += 5 * time.Second {
+		untilLimit = append(untilLimit, at)
+	}
+	stillWaking := slices.Repeat([]string{wakingBody}, len(untilLimit))
 	for _, tc := range []struct {
 		name     string
 		status   int
@@ -1501,21 +1507,22 @@ func TestRunUsersCreateWakingCluster(t *testing.T) {
 		wantErr  string
 		wantHint bool
 	}{
-		{name: "recovers", status: 503, bodies: []string{waking}, wantAt: []time.Duration{0, 5 * time.Second}},
-		{name: "attempt limit", status: 503, bodies: []string{waking, waking, waking}, wantAt: []time.Duration{0, 5 * time.Second, 10 * time.Second}, wantErr: "The cluster is waking up."},
+		{name: "recovers", status: 503, bodies: []string{wakingBody}, wantAt: []time.Duration{0, 5 * time.Second}},
+		{name: "still waking at the limit", status: 503, bodies: stillWaking, wantAt: untilLimit, wantErr: "The cluster is waking up."},
 		{name: "ambiguous 503", status: 503, bodies: []string{unavailable}, wantAt: []time.Duration{0}, wantErr: "temporarily unavailable", wantHint: true},
-		{name: "waking text outside error field", status: 503, bodies: []string{`{"message":"The cluster is waking up. Please retry shortly."}`}, wantAt: []time.Duration{0}, wantErr: "The cluster is waking up.", wantHint: true},
-		{name: "ambiguous 502", status: 502, bodies: []string{waking}, wantAt: []time.Duration{0}, wantErr: "status 502", wantHint: true},
-		{name: "ambiguous after waking", status: 503, bodies: []string{waking, unavailable}, wantAt: []time.Duration{0, 5 * time.Second}, wantErr: "temporarily unavailable", wantHint: true},
-		{name: "deadline during wait", status: 503, bodies: []string{waking}, timeout: time.Second, wantAt: []time.Duration{0}, wantErr: "context deadline exceeded"},
-		{name: "waking 409 recovers", status: 409, bodies: []string{waking}, wantAt: []time.Duration{0, 5 * time.Second}},
-		{name: "waking 409 attempt limit", status: 409, bodies: []string{waking, waking, waking}, wantAt: []time.Duration{0, 5 * time.Second, 10 * time.Second}, wantErr: "The cluster is waking up."},
+		{name: "waking text without the status", status: 503, bodies: []string{`{"message":"The cluster is waking up. Please retry shortly."}`}, wantAt: []time.Duration{0}, wantErr: "The cluster is waking up.", wantHint: true},
+		{name: "ambiguous 502", status: 502, bodies: []string{wakingBody}, wantAt: []time.Duration{0}, wantErr: "status 502", wantHint: true},
+		{name: "ambiguous after waking", status: 503, bodies: []string{wakingBody, unavailable}, wantAt: []time.Duration{0, 5 * time.Second}, wantErr: "temporarily unavailable", wantHint: true},
+		{name: "deadline during wait", status: 503, bodies: []string{wakingBody}, timeout: time.Second, wantAt: []time.Duration{0}, wantErr: "context deadline exceeded"},
+		{name: "waking 409 recovers", status: 409, bodies: []string{wakingBody}, wantAt: []time.Duration{0, 5 * time.Second}},
+		{name: "still waking 409 at the limit", status: 409, bodies: stillWaking, wantAt: untilLimit, wantErr: "The cluster is waking up."},
+		{name: "wakes after 30 seconds", status: 409, bodies: stillWaking[:6], wantAt: untilLimit[:7]},
 		{name: "paused 409", status: 409, bodies: []string{`{"error":"The cluster is paused."}`}, wantAt: []time.Duration{0}, wantErr: "The cluster is paused."},
 		{name: "user exists 409", status: 409, bodies: []string{`{"error":"User already exists"}`}, wantAt: []time.Duration{0}, wantErr: "User already exists"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				ctx, stdout, _ := usersTestContext(t, false)
+				ctx, stdout, stderr := usersTestContext(t, false)
 				if tc.timeout != 0 {
 					var cancel context.CancelFunc
 					ctx, cancel = context.WithTimeout(ctx, tc.timeout)
@@ -1556,6 +1563,11 @@ func TestRunUsersCreateWakingCluster(t *testing.T) {
 					}
 				}
 				require.Equal(t, tc.wantAt, calls)
+				wantNotice := ""
+				if len(tc.wantAt) > 1 || tc.timeout != 0 {
+					wantNotice = wakingNotice
+				}
+				require.Equal(t, wantNotice, stderr.String())
 			})
 		})
 	}

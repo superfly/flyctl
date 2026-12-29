@@ -35,6 +35,22 @@ func withNotChangedHint(err error) error {
 	return err
 }
 
+// clusterWaking reports whether err is the API's answer for a waking cluster,
+// a 409, or a 503 when the wake-up request failed. Any other status can come
+// from a proxy, after the call may have applied.
+func clusterWaking(err error) bool {
+	var flapsErr *flaps.FlapsError
+	if !errors.As(err, &flapsErr) {
+		return false
+	}
+	switch flapsErr.ResponseStatusCode {
+	case http.StatusConflict, http.StatusServiceUnavailable:
+		return flapsutil.HasErrorStatusCode(err, statusClusterWaking)
+	default:
+		return false
+	}
+}
+
 // whileWaking runs call again while the API answers that the cluster is
 // waking up, for as long as GetAwakeClusterById waits for credentials. The
 // API answers that before the request reaches the database, so a write is
@@ -46,7 +62,7 @@ func whileWaking[T any](ctx context.Context, clusterID string, call func(context
 
 	for {
 		result, err := call(ctx)
-		if !flapsutil.HasErrorStatusCode(err, statusClusterWaking) || time.Until(deadline) <= 0 {
+		if !clusterWaking(err) || time.Until(deadline) <= 0 {
 			return result, err
 		}
 
@@ -64,7 +80,6 @@ func whileWaking[T any](ctx context.Context, clusterID string, call func(context
 }
 
 // writeWhileWaking is whileWaking for a call that returns only an error.
-// Every write uses it.
 func writeWhileWaking(ctx context.Context, clusterID string, call func(context.Context) error) error {
 	_, err := whileWaking(ctx, clusterID, func(ctx context.Context) (struct{}, error) {
 		return struct{}{}, call(ctx)
