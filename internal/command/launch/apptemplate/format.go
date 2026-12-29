@@ -539,8 +539,6 @@ func (t *Template) parseSteps(c *checker, spec map[string]any) {
 	}
 }
 
-var secretCopy = regexp.MustCompile(`^\$\{secrets\.([A-Za-z0-9_]+)\}$`)
-
 func (t *Template) checkStep(c *checker, n int, step Step) {
 	where := fmt.Sprintf("[[steps]] %d", n)
 	if step.Title == "" {
@@ -553,19 +551,10 @@ func (t *Template) checkStep(c *checker, n int, step Step) {
 		c.add(where, "link and link_text go together")
 	}
 
-	if m := secretCopy.FindStringSubmatch(step.Copy); m != nil {
-		name := m[1]
-		named := slices.ContainsFunc(t.Secrets, func(s Pair) bool { return s.Name == name }) ||
-			slices.ContainsFunc(t.Inputs, func(in Input) bool { return in.Name == name })
-		if !named {
-			c.add(where, "copy names ${secrets.%s}, which is neither a secret nor an input", name)
-		}
-	} else {
-		checkValue(c, where+" copy", step.Copy, inStep, t)
-	}
+	checkValue(c, where+" copy", step.Copy, inStepValue, t)
 	checkValue(c, where+" link", step.Link, inStep, t)
 	checkValue(c, where+" title", step.Title, inStep, t)
-	checkValue(c, where+" text", step.Text, inStep, t)
+	checkValue(c, where+" text", step.Text, inStepValue, t)
 }
 
 func (t *Template) parseTargets(c *checker, spec map[string]any) {

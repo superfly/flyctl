@@ -90,6 +90,21 @@ func TestFillLeavesSecretsPlaceholder(t *testing.T) {
 	assert.False(t, ok)
 }
 
+func TestFillStep(t *testing.T) {
+	v := NewValues("a")
+	v.OrgSlug = "acme"
+	shown := map[string]string{"TOKEN": "abc123", "PHRASE": "two words"}
+
+	for value, want := range map[string]string{
+		"fly sprites proxy -o ${org.slug} -s ${app.name}":   "fly sprites proxy -o acme -s a",
+		"curl '${app.url}/?t=${secrets.TOKEN}' ${inputs.X}": "curl 'https://a.fly.dev/?t=abc123' <X>",
+		"login -p ${inputs.PHRASE}":                         "login -p <PHRASE>",
+	} {
+		assert.Equal(t, want, v.FillStep(value, shown, true))
+	}
+	assert.Equal(t, "Your phrase is two words.", v.FillStep("Your phrase is ${secrets.PHRASE}.", shown, false))
+}
+
 func TestSecretsWithLineBreaks(t *testing.T) {
 	l := &launch{t: &Template{Secrets: []Pair{{Name: "PEM", Value: "first\nsecond\n"}}}, values: NewValues("a")}
 	got, err := l.secrets()

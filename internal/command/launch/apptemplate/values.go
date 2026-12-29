@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -17,11 +18,12 @@ const (
 	inEnv
 	inDefault
 	inStep
+	inStepValue
 )
 
 type placeholder struct {
 	raw     string
-	kind    string // random, hex, app, postgres, redis, storage, secrets
+	kind    string // random, hex, app, org, postgres, redis, storage, secrets, inputs
 	arg     string
 	secret  bool
 	unknown bool
@@ -31,6 +33,7 @@ var placeholderPattern = regexp.MustCompile(`\$\{([^}]*)\}`)
 
 var serviceParts = map[string]map[string]bool{
 	"app":      {"name": false, "host": false, "url": false},
+	"org":      {"slug": false},
 	"postgres": {"url": true, "host": false, "port": false, "user": false, "password": true, "database": false},
 	"redis":    {"url": true},
 	"storage":  {"bucket": false, "endpoint": false, "region": false, "access_key_id": true, "secret_access_key": true},
@@ -56,7 +59,7 @@ func parsePlaceholder(raw string) placeholder {
 		return p
 	}
 	p.kind, p.arg = kind, arg
-	if kind == "secrets" {
+	if kind == "secrets" || kind == "inputs" {
 		p.secret = true
 		p.unknown = !namePattern.MatchString(arg)
 		return p
@@ -90,35 +93,50 @@ func checkValue(c *checker, where, value string, ctx valueContext, t *Template) 
 
 		switch ctx {
 		case inSecrets:
-			if p.kind == "secrets" {
-				c.add(where, "%s goes only in a step's copy", raw)
+			switch p.kind {
+			case "secrets", "inputs":
+				c.add(where, "%s goes only in a step's copy or text", raw)
+			case "org":
+				c.add(where, "%s goes only in a step", raw)
 			}
 		case inEnv:
 			if p.secret {
 				c.add(where, "%s is a secret value: it goes only in [secrets], since [env] ends up in fly.toml", raw)
+			} else if p.kind == "org" {
+				c.add(where, "%s goes only in a step", raw)
 			}
 		case inDefault:
 			if p.kind != "random" && p.kind != "hex" {
 				c.add(where, "a default is plain text, ${random:N} or ${hex:N}, not %s", raw)
 			}
-		case inStep:
+		case inStep, inStepValue:
+			isInput := slices.ContainsFunc(t.Inputs, func(in Input) bool { return in.Name == p.arg })
+			isSecret := slices.ContainsFunc(t.Secrets, func(s Pair) bool { return s.Name == p.arg })
 			switch p.kind {
-			case "app":
-			case "secrets":
-				c.add(where, "%s must be the whole copy, with nothing around it", raw)
+			case "app", "org":
+			case "secrets", "inputs":
+				switch {
+				case ctx == inStep:
+					c.add(where, "%s goes only in a step's copy or text", raw)
+				case p.kind == "inputs" && !isInput:
+					c.add(where, "%s isn't an input", raw)
+				case !isInput && !isSecret:
+					c.add(where, "%s is neither a secret nor an input", raw)
+				}
 			default:
-				c.add(where, "a step can hold ${app.name}, ${app.host} and ${app.url}, not %s", raw)
+				c.add(where, "a step can hold ${app.name}, ${app.host}, ${app.url} and ${org.slug}, not %s", raw)
 			}
 		}
 	}
 }
 
 // Values holds what the launch knows when it fills a value: the app's name and
-// address and each service's details, such as "postgres.host".
+// address, its organization and each service's details, such as "postgres.host".
 type Values struct {
 	AppName string
 	AppHost string
 	AppURL  string
+	OrgSlug string
 	Service map[string]string
 }
 
@@ -132,7 +150,8 @@ func NewValues(app string) *Values {
 }
 
 // Fill replaces each placeholder in a checked value. ${random:N} and ${hex:N}
-// give a new value each time. ${secrets.NAME} is left as it is.
+// give a new value each time. ${secrets.NAME} and ${inputs.NAME} are left as
+// they are.
 func (v *Values) Fill(value string) (string, error) {
 	var err error
 	out := placeholderPattern.ReplaceAllStringFunc(value, func(raw string) string {
@@ -157,7 +176,9 @@ func (v *Values) Fill(value string) (string, error) {
 			default:
 				return v.AppURL
 			}
-		case "secrets":
+		case "org":
+			return v.OrgSlug
+		case "secrets", "inputs":
 			return raw
 		}
 		filled, ok := v.Service[p.kind+"."+p.arg]
@@ -275,11 +296,42 @@ var ansiPattern = regexp.MustCompile(`\x1b\[[0-9;]*m`)
 
 func stripANSI(s string) string { return ansiPattern.ReplaceAllString(s, "") }
 
-// SecretCopy names the secret when a step's copy is one ${secrets.NAME}.
+var (
+	stepValue = regexp.MustCompile(`\$\{(?:secrets|inputs)\.([A-Za-z0-9_]+)\}`)
+	// plainInShell matches a value that a shell reads as text and nothing more.
+	plainInShell = regexp.MustCompile(`^[A-Za-z0-9_@%+=:,./-]+$`)
+)
+
+// StepNames lists the secrets and inputs that a step's copy or text names.
+func StepNames(value string) []string {
+	var names []string
+	for _, m := range stepValue.FindAllStringSubmatch(value, -1) {
+		names = append(names, m[1])
+	}
+	return names
+}
+
+// SecretCopy names the secret when a step's copy is one ${secrets.NAME} or
+// ${inputs.NAME}.
 func SecretCopy(copy string) (string, bool) {
-	m := secretCopy.FindStringSubmatch(copy)
-	if m == nil {
+	m := stepValue.FindStringSubmatch(copy)
+	if m == nil || m[0] != copy {
 		return "", false
 	}
 	return m[1], true
+}
+
+// FillStep fills a step's copy or text, with shown holding the secrets and
+// inputs by name. A value that isn't in shown becomes <NAME>, and so does a
+// value in a command that a shell would read as more than text.
+func (v *Values) FillStep(value string, shown map[string]string, command bool) string {
+	filled, _ := v.Fill(value)
+	return stepValue.ReplaceAllStringFunc(filled, func(raw string) string {
+		name := stepValue.FindStringSubmatch(raw)[1]
+		got, ok := shown[name]
+		if !ok || (command && !plainInShell.MatchString(got)) {
+			return "<" + name + ">"
+		}
+		return got
+	})
 }

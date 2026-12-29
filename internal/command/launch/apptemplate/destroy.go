@@ -45,8 +45,6 @@ type Record struct {
 	Sprite   string    `json:"sprite,omitempty"`
 	Dir      string    `json:"dir"`
 	Created  time.Time `json:"created"`
-
-	shown map[string]string
 }
 
 func recordPath(ctx context.Context, app string) (string, error) {

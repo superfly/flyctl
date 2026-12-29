@@ -100,6 +100,7 @@ type launch struct {
 	r        *runner
 	rec      *Record
 	recFile  string
+	shown    map[string]string
 	redisKey string
 	public   bool
 }
@@ -162,6 +163,7 @@ func Launch(ctx context.Context, ref string) (err error) {
 		}
 	}
 	l.values = NewValues(l.app)
+	l.values.OrgSlug = l.org
 
 	if t.Redis != nil {
 		if l.redisKey, err = redisPlanName(ctx, t.Redis.Plan); err != nil {
@@ -537,16 +539,11 @@ func (l *launch) sprite(ctx context.Context) error {
 	l.values.AppHost = strings.TrimPrefix(strings.TrimPrefix(l.values.AppURL, "https://"), "http://")
 	l.public = true
 
-	l.rec.shown = map[string]string{}
-	for _, step := range t.Steps {
-		if name, ok := SecretCopy(step.Copy); ok {
-			for _, in := range l.inputs {
-				if in.Input.Name == name {
-					l.rec.shown[name] = in.Value
-				}
-			}
-		}
+	given := map[string]string{}
+	for _, in := range l.inputs {
+		given[in.Input.Name] = in.Value
 	}
+	l.keepShown(given)
 
 	setup := filepath.ToSlash(t.Targets.Sprite.Setup)
 	if err := os.Chmod(filepath.Join(r.dir, filepath.FromSlash(setup)), 0o644); err != nil {
@@ -583,15 +580,20 @@ func (l *launch) secrets() (map[string]string, error) {
 	for _, in := range l.inputs {
 		out[in.Input.Name] = in.Value
 	}
-	if l.rec != nil {
-		l.rec.shown = map[string]string{}
-		for _, step := range l.t.Steps {
-			if name, ok := SecretCopy(step.Copy); ok {
-				l.rec.shown[name] = out[name]
+	l.keepShown(out)
+	return out, nil
+}
+
+// keepShown keeps the values that the steps name, for finish to print once.
+func (l *launch) keepShown(values map[string]string) {
+	l.shown = map[string]string{}
+	for _, step := range l.t.Steps {
+		for _, name := range StepNames(step.Copy + " " + step.Text) {
+			if v, ok := values[name]; ok {
+				l.shown[name] = v
 			}
 		}
 	}
-	return out, nil
 }
 
 // writeConfig writes the work copy's fly.toml: the template's, with app,
@@ -645,19 +647,17 @@ func (l *launch) finish(out io.Writer, took time.Duration) {
 			fmt.Fprintf(out, "\n  %s%s\n", n, title)
 			pad := strings.Repeat(" ", 2+len(n))
 			if step.Text != "" {
-				text, _ := l.values.Fill(step.Text)
-				fmt.Fprintf(out, "%s%s\n", pad, text)
+				fmt.Fprintf(out, "%s%s\n", pad, l.values.FillStep(step.Text, l.shown, false))
 			}
 			if name, ok := SecretCopy(step.Copy); ok {
-				fmt.Fprintf(out, "%s%s\n", pad, l.rec.shown[name])
+				fmt.Fprintf(out, "%s%s\n", pad, l.shown[name])
 				if l.target == "sprite" {
 					fmt.Fprintf(out, "%s(shown once)\n", pad)
 				} else {
 					fmt.Fprintf(out, "%s(shown once; later: fly ssh console -a %s -C \"printenv %s\")\n", pad, l.app, name)
 				}
 			} else if step.Copy != "" {
-				copy, _ := l.values.Fill(step.Copy)
-				fmt.Fprintf(out, "%s$ %s\n", pad, copy)
+				fmt.Fprintf(out, "%s$ %s\n", pad, l.values.FillStep(step.Copy, l.shown, true))
 			}
 			if step.Link != "" {
 				link, _ := l.values.Fill(step.Link)
