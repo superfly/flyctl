@@ -156,6 +156,9 @@ func runUsersCreate(ctx context.Context) error {
 		if flag.IsSpecified(ctx, "database") {
 			return fmt.Errorf("--database is not supported for v1 clusters; migrate the cluster to v2 first")
 		}
+		if flag.GetString(ctx, "role") == string(flaps.ManagedPostgresUserRoleCustom) {
+			return fmt.Errorf("--role custom is not supported for v1 clusters; migrate the cluster to v2 first")
+		}
 
 		return cmdv1.RunUsersCreate(ctx, cluster.Id)
 	}
@@ -214,6 +217,10 @@ func runUsersSetRole(ctx context.Context) error {
 	}
 
 	if cluster.Version == mpg.VersionV1 {
+		if flag.GetString(ctx, "role") == string(flaps.ManagedPostgresUserRoleCustom) {
+			return fmt.Errorf("--role custom is not supported for v1 clusters; migrate the cluster to v2 first")
+		}
+
 		return cmdv1.RunUsersSetRole(ctx, cluster.Id)
 	}
 

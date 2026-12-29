@@ -65,6 +65,16 @@ func TestUsersDatabaseLimitsRefusedOnV1(t *testing.T) {
 	require.EqualError(t, runUsersSetDatabases(ctx), "'fly mpg users set-databases' is not supported for v1 clusters; migrate the cluster to v2 first")
 }
 
+func TestUsersCustomRoleRefusedOnV1(t *testing.T) {
+	const want = "--role custom is not supported for v1 clusters; migrate the cluster to v2 first"
+
+	ctx := v1ClusterContext(t, newUsersCreate(), "mpg-v1", "-u", "x", "--role", "custom")
+	require.EqualError(t, runUsersCreate(ctx), want)
+
+	ctx = v1ClusterContext(t, newUsersSetRole(), "mpg-v1", "-u", "x", "--role", "custom")
+	require.EqualError(t, runUsersSetRole(ctx), want)
+}
+
 func TestRolesRefusedOnV1(t *testing.T) {
 	ctx := v1ClusterContext(t, newRolesList(), "mpg-v1")
 	require.EqualError(t, runRolesList(ctx), "'fly mpg roles list' is not supported for v1 clusters; migrate the cluster to v2 first")
