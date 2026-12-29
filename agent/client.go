@@ -370,18 +370,34 @@ func tunnelOrg(state *wg.WireGuardState, fallback string) string {
 	return fallback
 }
 
-// Either the closing goroutine or the interrupted read/write can finish first.
-func canceledAgentSocket(ctx context.Context, err error) bool {
-	// A custom cause can include both cancellation and a real failure.
-	if ctx.Err() != context.Canceled || context.Cause(ctx) != context.Canceled {
-		return false
-	}
-
+// doNoTokens closes the socket to interrupt an exchange. Either the closing
+// goroutine or the interrupted read/write can finish first.
+func tunnelCommandError(ctx context.Context, err error) error {
 	if op, ok := err.(*net.OpError); ok && (op.Op == "read" || op.Op == "write") {
-		return op.Err == net.ErrClosed
+		if op.Err != net.ErrClosed {
+			return err
+		}
+	} else if err != net.ErrClosed {
+		return err
 	}
 
-	return err == net.ErrClosed
+	switch ctx.Err() {
+	case context.DeadlineExceeded:
+		return context.DeadlineExceeded
+	case context.Canceled:
+		cause := context.Cause(ctx)
+		if cause == context.Canceled {
+			return flyerr.Expected(err)
+		}
+		// main uses signal.NotifyContext. Other causes can include both
+		// cancellation and a real failure, so keep the socket error for those.
+		if errors.Is(cause, context.Canceled) &&
+			(cause.Error() == os.Interrupt.String()+" signal received" || cause.Error() == syscall.SIGTERM.String()+" signal received") {
+			return cause
+		}
+	}
+
+	return err
 }
 
 // Traced commands extend the diagnostic protocol. Retry an older verb only
@@ -416,13 +432,7 @@ func (c *Client) tunnelCommand(ctx context.Context, verb, slug, network string) 
 			return readErr
 		})
 		if err != nil {
-			// doNoTokens closes our socket to interrupt a canceled exchange.
-			// Keep the transport error for callers and report timeouts as before.
-			if canceledAgentSocket(ctx, err) {
-				return nil, flyerr.Expected(err)
-			}
-
-			return nil, err
+			return nil, tunnelCommandError(ctx, err)
 		}
 
 		switch {

@@ -12,6 +12,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/superfly/flyctl/agent/internal/proto"
+	"github.com/superfly/flyctl/internal/flyerr"
 )
 
 const timedOutProbe = `Error contacting Fly.io API when probing "acme": timed out (context deadline exceeded)`
@@ -64,19 +65,26 @@ func TestCanceledAgentSocket(t *testing.T) {
 	mixed, stopMixed := context.WithCancelCause(t.Context())
 	stopMixed(errors.Join(context.Canceled, errors.New("tunnel failed")))
 
-	require.False(t, canceledAgentSocket(t.Context(), net.ErrClosed))
-	require.False(t, canceledAgentSocket(expired, net.ErrClosed))
-	require.False(t, canceledAgentSocket(failed, net.ErrClosed))
-	require.False(t, canceledAgentSocket(mixed, net.ErrClosed))
-	require.False(t, canceledAgentSocket(ctx, io.EOF))
+	require.ErrorIs(t, tunnelCommandError(expired, net.ErrClosed), context.DeadlineExceeded)
+	for _, other := range []context.Context{t.Context(), failed, mixed} {
+		require.Equal(t, net.ErrClosed, tunnelCommandError(other, net.ErrClosed))
+	}
 
-	require.True(t, canceledAgentSocket(ctx, net.ErrClosed))
-	require.True(t, canceledAgentSocket(ctx, &net.OpError{Op: "read", Err: net.ErrClosed}))
-	require.True(t, canceledAgentSocket(ctx, &net.OpError{Op: "write", Err: net.ErrClosed}))
-	require.False(t, canceledAgentSocket(ctx, &net.OpError{Op: "dial", Err: net.ErrClosed}))
-	require.False(t, canceledAgentSocket(ctx, &net.OpError{Op: "read", Err: context.DeadlineExceeded}))
-	require.False(t, canceledAgentSocket(ctx, errors.New(net.ErrClosed.Error())))
-	require.False(t, canceledAgentSocket(ctx, errors.Join(net.ErrClosed, errors.New("agent failed"))))
+	for _, err := range []error{net.ErrClosed, &net.OpError{Op: "read", Err: net.ErrClosed}, &net.OpError{Op: "write", Err: net.ErrClosed}} {
+		got := tunnelCommandError(ctx, err)
+		require.ErrorIs(t, got, err)
+		require.True(t, flyerr.IsExpected(got))
+	}
+	for _, err := range []error{
+		io.EOF,
+		&net.OpError{Op: "dial", Err: net.ErrClosed},
+		&net.OpError{Op: "read", Err: context.DeadlineExceeded},
+		errors.New(net.ErrClosed.Error()),
+		errors.Join(net.ErrClosed, errors.New("agent failed")),
+	} {
+		require.Equal(t, err, tunnelCommandError(ctx, err))
+		require.Equal(t, err, tunnelCommandError(expired, err))
+	}
 }
 
 func TestWaitForTunnelRetriesTimedOutProbe(t *testing.T) {
