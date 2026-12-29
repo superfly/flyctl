@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net"
+	"os"
 	"testing"
 	"time"
 
@@ -44,11 +45,16 @@ func waitForHangup(conn net.Conn) {
 	_, _ = conn.Read(make([]byte, 1))
 }
 
-func TestCommandReportsCancellation(t *testing.T) {
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
+type interruptCause struct{}
+
+func (interruptCause) Error() string        { return os.Interrupt.String() + " signal received" }
+func (interruptCause) Is(target error) bool { return target == context.Canceled }
+
+func TestCommandReportsInterrupt(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(t.Context())
+	defer cancel(nil)
 	client := commandClient(t, func(conn net.Conn) {
-		cancel()
+		cancel(interruptCause{})
 		waitForHangup(conn)
 	})
 
