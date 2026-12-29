@@ -182,9 +182,10 @@ schema_admin, writer, reader or custom. Pass --username and --role, or pick them
 from lists in a terminal; without a terminal, both are required.
 
 A user with a built-in role that becomes custom loses all access until you
-give it some with fly mpg users grant, so you're asked to confirm unless
-you pass --yes; without a terminal, --yes is then required. custom needs a
-v2 cluster.
+give it some with fly mpg users grant. A user without one may lose access it
+has through schema public. You're asked to confirm unless the user is
+already custom or you pass --yes; without a terminal, --yes is then
+required. custom needs a v2 cluster.
 
 A custom user that is limited to some databases, or that was given access,
 can't change role. First give it every database with fly mpg users

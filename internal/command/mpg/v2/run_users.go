@@ -574,10 +574,11 @@ var builtInUserRoles = []string{
 	string(flaps.ManagedPostgresUserRoleReader),
 }
 
-// confirmSetRoleCustom asks before a user with a built-in role becomes
-// custom, which takes away all of its access. user is the picked user, or nil
-// to look it up by name. A user without a built-in role has no access to
-// lose, so it isn't asked about.
+// confirmSetRoleCustom asks before a user becomes custom, which takes away
+// access, unless the user is known to be custom already. user is the picked
+// user, or nil to look it up by name. The list leaves out some users that have
+// a role, and a user without a built-in role still has what schema public
+// gives everyone, so both are asked about too.
 func confirmSetRoleCustom(ctx context.Context, clusterID, username string, user *mpgv2.User) (bool, error) {
 	if user == nil {
 		users, err := listUsers(ctx, clusterID)
@@ -588,16 +589,14 @@ func confirmSetRoleCustom(ctx context.Context, clusterID, username string, user 
 			user = &users[i]
 		}
 	}
-	if user == nil || !slices.Contains(builtInUserRoles, user.Role) {
+	switch {
+	case user != nil && user.Role == string(flaps.ManagedPostgresUserRoleCustom):
 		return true, nil
+	case user != nil && slices.Contains(builtInUserRoles, user.Role):
+		return confirmed(ctx, "Change %s from %s to custom in cluster %s? It loses all access until you give it some with fly mpg users grant.", username, user.Role, clusterID)
+	default:
+		return confirmed(ctx, "Change %s to custom in cluster %s? It may lose access it has through schema public or its current role.", username, clusterID)
 	}
-
-	confirmed, err := prompt.Confirmf(ctx, "Change %s from %s to custom in cluster %s? It loses all access until you give it some with fly mpg users grant.", username, user.Role, clusterID)
-	if prompt.IsNonInteractive(err) {
-		return false, prompt.NonInteractiveError("--yes flag must be specified when not running interactively")
-	}
-
-	return confirmed, err
 }
 
 // userDatabasesLabel describes a user's databases in a picker.

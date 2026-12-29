@@ -69,6 +69,49 @@ func TestSetRoleNamesPickedUsersAccess(t *testing.T) {
 	require.Empty(t, input.keys)
 }
 
+// The question says what the user can lose, as far as that is known.
+func TestSetRoleCustomQuestion(t *testing.T) {
+	const mayLose = "Change app_user to custom in cluster mpg-123? It may lose access it has through schema public or its current role."
+	for _, tt := range []struct {
+		name  string
+		users []flaps.ManagedPostgresUser
+		want  string
+	}{
+		{
+			name:  "built-in role",
+			users: []flaps.ManagedPostgresUser{{Username: "app_user", Role: flaps.ManagedPostgresUserRoleWriter}},
+			want:  "Change app_user from writer to custom in cluster mpg-123? It loses all access until you give it some with fly mpg users grant.",
+		},
+		{name: "no built-in role", users: []flaps.ManagedPostgresUser{{Username: "app_user"}}, want: mayLose},
+		{name: "not listed", want: mayLose},
+	} {
+		for answer, wantUpdates := range map[string]int{"n": 0, "y": 1} {
+			t.Run(tt.name+"/"+answer, func(t *testing.T) {
+				ctx, _, _ := usersTestContext(t, false)
+				require.NoError(t, flag.SetString(ctx, "username", "app_user"))
+				require.NoError(t, flag.SetString(ctx, "role", "custom"))
+				ctx, input, stdout := withKeys(ctx, confirmKeys(answer)...)
+				updates := 0
+				ctx = flapsutil.NewContextWithClient(ctx, &mock.FlapsClient{
+					ListManagedPostgresUsersWithSupportFunc: func(context.Context, string) (flaps.ManagedPostgresUserList, error) {
+						return flaps.ManagedPostgresUserList{Users: tt.users}, nil
+					},
+					UpdateManagedPostgresUserRoleFunc: func(context.Context, string, string, flaps.UpdateManagedPostgresUserRoleRequest) error {
+						updates++
+
+						return nil
+					},
+				})
+
+				require.NoError(t, RunUsersSetRole(ctx, "mpg-123"))
+				require.Contains(t, stdout.String(), tt.want)
+				require.Equal(t, wantUpdates, updates)
+				require.Empty(t, input.keys)
+			})
+		}
+	}
+}
+
 // The role question offers custom only when the cluster supports it, and
 // still offers it when the users can't be listed.
 func TestCreateRoleQuestion(t *testing.T) {

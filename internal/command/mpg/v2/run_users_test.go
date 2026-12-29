@@ -642,14 +642,15 @@ func TestUserRoleOptions(t *testing.T) {
 	require.Equal(t, []string{"schema_admin", "writer", "reader", "custom"}, userRoleOptions(true))
 }
 
-// A user with a built-in role that becomes custom loses all access, so
-// set-role asks first. A user without one has nothing to lose.
+// Only a user already known to be custom has nothing to lose by becoming
+// custom, so set-role asks about every other one first.
 func TestRunUsersSetRoleCustomConfirmation(t *testing.T) {
 	for _, tt := range []struct {
 		name        string
 		role        string
 		currentRole string
 		yes         bool
+		jsonOutput  bool
 		listErr     error
 		wantErr     string
 		wantList    bool
@@ -658,13 +659,17 @@ func TestRunUsersSetRoleCustomConfirmation(t *testing.T) {
 		{name: "built-in to custom without a terminal", role: "custom", currentRole: "writer", wantList: true, wantErr: "--yes flag must be specified when not running interactively"},
 		{name: "built-in to custom with yes", role: "custom", currentRole: "writer", yes: true, wantUpdate: true},
 		{name: "already custom", role: "custom", currentRole: "custom", wantList: true, wantUpdate: true},
-		{name: "no built-in role", role: "custom", wantList: true, wantUpdate: true},
-		{name: "user not listed", role: "custom", currentRole: "-", wantList: true, wantUpdate: true},
+		{name: "already custom, json", role: "custom", currentRole: "custom", jsonOutput: true, wantList: true, wantUpdate: true},
+		{name: "built-in to custom, json", role: "custom", currentRole: "writer", jsonOutput: true, wantList: true, wantErr: "--yes flag must be specified when using --json"},
+		{name: "no built-in role", role: "custom", wantList: true, wantErr: "--yes flag must be specified when not running interactively"},
+		{name: "no built-in role with yes", role: "custom", yes: true, wantUpdate: true},
+		{name: "user not listed", role: "custom", currentRole: "-", wantList: true, wantErr: "--yes flag must be specified when not running interactively"},
+		{name: "user not listed with yes", role: "custom", currentRole: "-", yes: true, wantUpdate: true},
 		{name: "to a built-in role", role: "reader", currentRole: "writer", wantUpdate: true},
 		{name: "list failure", role: "custom", listErr: errors.New("list boom"), wantList: true, wantErr: "failed to list users: list boom"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx, stdout, _ := usersTestContext(t, false)
+			ctx, stdout, _ := usersTestContext(t, tt.jsonOutput)
 			require.NoError(t, flag.SetString(ctx, "username", "app_user"))
 			require.NoError(t, flag.SetString(ctx, "role", tt.role))
 			require.NoError(t, flag.FromContext(ctx).Set("yes", fmt.Sprint(tt.yes)))
