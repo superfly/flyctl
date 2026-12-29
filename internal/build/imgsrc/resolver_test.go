@@ -193,6 +193,8 @@ func TestDepotFallback(t *testing.T) {
 		{name: "explicit Depot after TLS resets", depotErr: resetTimeout, explicit: true},
 		{name: "caller canceled after TLS resets", depotErr: resetTimeout, cancel: true},
 		{name: "persistent TLS EOF", depotErr: handshakeEOF, wantDocker: true},
+		{name: "Docker fails after persistent TLS EOF", depotErr: handshakeEOF, wantDocker: true, dockerErr: dockerErr},
+		{name: "unclassified TLS EOF", depotErr: handshakeEOF.err},
 		{name: "worker deadline", depotErr: workerDeadline, wantDocker: true},
 		{name: "Docker fails after worker deadline", depotErr: workerDeadline, wantDocker: true, dockerErr: dockerErr},
 		{name: "explicit Depot", depotErr: workerDeadline, explicit: true},
@@ -229,17 +231,17 @@ func TestDepotFallback(t *testing.T) {
 			if !tc.explicit {
 				resolver.depotFallback = new(DepotFallback)
 			}
-			image, err := resolver.buildImageWithStrategies(ctx, streams, ImageOptions{AppName: "app"}, strategies, nil)
+			opts := ImageOptions{AppName: "app", Tag: "registry.example/app:deploy", Target: "release"}
+			image, err := resolver.buildImageWithStrategies(ctx, streams, opts, strategies, nil)
 			if !tc.wantDocker {
 				require.Zero(t, dockerRuns)
+				require.False(t, resolver.depotFallback.usingDocker())
 				require.NotContains(t, stderr.String(), "retrying with a Docker builder")
 				require.ErrorIs(t, err, tc.depotErr)
 				return
 			}
 			require.Equal(t, 1, dockerRuns)
-			if tc.depotErr == resetTimeout || tc.depotErr == tlsTimeout {
-				require.True(t, resolver.depotFallback.usingDocker(), "a transport retry must stay on Docker and preserve the shared builder")
-			}
+			require.Equal(t, &opts, resolver.depotFallback.dockerOptions, "a transport retry must reuse the Docker build options")
 			require.Contains(t, stderr.String(), "retrying with a Docker builder")
 			if tc.dockerErr != nil {
 				require.ErrorIs(t, err, tc.dockerErr)
