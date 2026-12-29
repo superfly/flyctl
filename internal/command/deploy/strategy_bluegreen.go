@@ -1476,6 +1476,9 @@ func (bg *blueGreen) Deploy(ctx context.Context) error {
 	// after this point, a rollback should never delete green machines.
 	bg.rollbackLog.canDeleteGreenMachines = false
 
+	// Fly Proxy can discover all green Machines while we checkpoint the blue ones.
+	cordonAfter := time.Now().Add(bg.waitBeforeCordon)
+
 	if bg.isAborted() {
 		return ErrAborted
 	}
@@ -1491,7 +1494,7 @@ func (bg *blueGreen) Deploy(ctx context.Context) error {
 		return ErrAborted
 	}
 
-	if err := bg.tearDownBlueMachines(ctx); err != nil {
+	if err := bg.tearDownBlueMachines(ctx, time.Until(cordonAfter)); err != nil {
 		return err
 	}
 
@@ -1500,13 +1503,14 @@ func (bg *blueGreen) Deploy(ctx context.Context) error {
 	return nil
 }
 
-func (bg *blueGreen) tearDownBlueMachines(ctx context.Context) error {
+func (bg *blueGreen) tearDownBlueMachines(ctx context.Context, waitBeforeCordon time.Duration) error {
 	span := trace.SpanFromContext(ctx)
 
-	// Wait a bit to let fly-proxy see the new machines
-	fmt.Fprintf(bg.io.ErrOut, "\nWaiting before cordoning all blue machines\n")
-	if bg.sleepAbortable(bg.waitBeforeCordon) {
-		return ErrAborted
+	if waitBeforeCordon > 0 {
+		fmt.Fprintf(bg.io.ErrOut, "\nWaiting before cordoning all blue machines\n")
+		if bg.sleepAbortable(waitBeforeCordon) {
+			return ErrAborted
+		}
 	}
 
 	// Cordon, stop and destroy each pick their calls by host status, and the
@@ -1694,7 +1698,8 @@ func (bg *blueGreen) resumePreviousCleanup(ctx context.Context) error {
 
 	bg.blueMachines = old
 	fmt.Fprintln(bg.io.ErrOut, "  Cleaning up Machines marked safe to destroy by the previous deployment")
-	if err := bg.tearDownBlueMachines(ctx); err != nil {
+	// We don't know when the previous deploy uncordoned its last Machine.
+	if err := bg.tearDownBlueMachines(ctx, bg.waitBeforeCordon); err != nil {
 		if len(bg.hangingBlueMachines) > 0 {
 			return errors.Join(err, ErrResumeCleanup)
 		}
